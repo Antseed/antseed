@@ -1050,3 +1050,28 @@ test('fal endpoints that share a trailing segment stay separate models and route
   assert.deepEqual(models.map(model => model.id).sort(), Object.keys(ids).sort())
   assert.equal(findAdvertisedServiceOffer(peer, 'fal', 'bytedance/seedance-2.5/text-to-video')?.serviceId, 'bytedance/seedance-2.5/text-to-video')
 })
+
+test('a model offer exposes its cache-write price and context tiers', () => {
+  const tiers = [{ aboveInputTokens: 200_000, inputUsdPerMillion: 6, outputUsdPerMillion: 22.5, cachedInputUsdPerMillion: 0.6 }]
+  const seller = makePeer({
+    peerId: 'e'.repeat(40),
+    providers: ['openai'],
+    providerPricing: {
+      openai: {
+        defaults: { inputUsdPerMillion: 1, outputUsdPerMillion: 2 },
+        services: { 'qwen3-coder': { inputUsdPerMillion: 3, outputUsdPerMillion: 15, cachedInputUsdPerMillion: 0.3, cacheWriteUsdPerMillion: 3.75, contextTiers: tiers } },
+      },
+    },
+    providerServiceApiProtocols: { openai: { services: { 'qwen3-coder': ['openai-chat-completions'] } } },
+  })
+  const offer = buildNetworkModels([seller, textSeller], NOW_MS)
+    .flatMap((model) => model.peers)
+    .find((peer) => peer.peerId === seller.peerId)
+  assert.ok(offer)
+  assert.equal(offer.cacheWriteUsdPerMillion, 3.75)
+  assert.deepEqual(offer.contextTiers, tiers)
+  // A flat seller's offer carries neither.
+  const flat = buildNetworkModels([textSeller], NOW_MS)[0]!.peers[0]!
+  assert.equal('cacheWriteUsdPerMillion' in flat, false)
+  assert.equal('contextTiers' in flat, false)
+})

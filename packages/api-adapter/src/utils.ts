@@ -135,13 +135,18 @@ export function toNonNegativeInt(value: unknown): number {
 }
 
 export interface TokenUsage {
-  /** Total logical input tokens, including cached input tokens when reported. */
+  /**
+   * Total logical input tokens: fresh input, cache reads and cache writes.
+   * Always `freshInputTokens + cachedInputTokens + cacheWriteInputTokens`.
+   */
   inputTokens: number;
   outputTokens: number;
-  /** Fresh (non-cached) input tokens. Always independent of cachedInputTokens. */
+  /** Fresh input tokens: neither read from nor written to the prompt cache. */
   freshInputTokens: number;
-  /** Cached input tokens (prompt cache hits). Independent count, never overlaps freshInputTokens. */
+  /** Cached input tokens (prompt cache reads). Independent count, never overlaps the other two. */
   cachedInputTokens: number;
+  /** Input tokens written to the prompt cache. Independent count, never overlaps the other two. */
+  cacheWriteInputTokens: number;
 }
 
 /**
@@ -252,7 +257,6 @@ export function extractUsage(parsed: Record<string, unknown>): TokenUsage {
 
   const hasPromptTokens = usage.prompt_tokens !== undefined && usage.prompt_tokens !== null;
   const baseInput = toNonNegativeInt(usage.prompt_tokens ?? usage.input_tokens);
-  const cacheCreationInputTokens = toNonNegativeInt(usage.cache_creation_input_tokens);
   const outputTokens = toNonNegativeInt(usage.completion_tokens ?? usage.output_tokens);
 
   // Cache hits arrive in two competing shapes:
@@ -276,15 +280,51 @@ export function extractUsage(parsed: Record<string, unknown>): TokenUsage {
 
   const isSubsetShape = hasPromptTokens || inputDetails.cached_tokens !== undefined;
   const cachedInputTokens = Math.max(subsetCached, separateCached);
-  const rawInput = isSubsetShape ? baseInput : baseInput + cacheCreationInputTokens;
-  const freshInputTokens = isSubsetShape
-    ? Math.max(0, rawInput - cachedInputTokens)
-    : rawInput;
-  const inputTokens = isSubsetShape
-    ? rawInput
-    : rawInput + cachedInputTokens;
 
-  return { inputTokens, outputTokens, freshInputTokens, cachedInputTokens };
+  if (isSubsetShape) {
+    // Cache writes are a part of the total here, like cache reads. A reported write count
+    // can never take the total above what was reported, so nothing is counted twice.
+    // `cached_creation_tokens` (an alias some upstreams add) is never read.
+    const rawInput = baseInput;
+    const reportedWrites = toNonNegativeInt(promptDetails.cache_write_tokens ?? inputDetails.cache_write_tokens);
+    const cacheWriteInputTokens = Math.min(reportedWrites, Math.max(0, rawInput - cachedInputTokens));
+    const freshInputTokens = Math.max(0, rawInput - cachedInputTokens - cacheWriteInputTokens);
+    return {
+      // A cached count above the total (shouldn't happen) is kept as reported; the total
+      // then follows the parts so the split stays exact.
+      inputTokens: freshInputTokens + cachedInputTokens + cacheWriteInputTokens,
+      outputTokens,
+      freshInputTokens,
+      cachedInputTokens,
+      cacheWriteInputTokens,
+    };
+  }
+
+  // Separate shape (Anthropic): input_tokens excludes cache reads and cache writes.
+  // Writes come as the scalar `cache_creation_input_tokens`, or only as the per-TTL
+  // `cache_creation` sub-object; the scalar wins when both are present.
+  const freshInputTokens = baseInput;
+  const cacheWriteInputTokens = typeof usage.cache_creation_input_tokens === 'number'
+    && Number.isFinite(usage.cache_creation_input_tokens)
+    ? toNonNegativeInt(usage.cache_creation_input_tokens)
+    : ephemeralCacheWriteTokens(usage.cache_creation);
+  return {
+    inputTokens: freshInputTokens + cachedInputTokens + cacheWriteInputTokens,
+    outputTokens,
+    freshInputTokens,
+    cachedInputTokens,
+    cacheWriteInputTokens,
+  };
+}
+
+/** The sum of Anthropic's per-TTL cache write counts (`cache_creation.ephemeral_*_input_tokens`). */
+function ephemeralCacheWriteTokens(value: unknown): number {
+  if (!value || typeof value !== 'object' || Array.isArray(value)) return 0;
+  let total = 0;
+  for (const [key, count] of Object.entries(value as Record<string, unknown>)) {
+    if (/^ephemeral_\w+_input_tokens$/.test(key)) total += toNonNegativeInt(count);
+  }
+  return total;
 }
 
 export function extractProviderResponseFacts(parsed: Record<string, unknown>): ProviderResponseFacts {
@@ -787,7 +827,7 @@ export function createChatStreamParser(
   const streamDecoder = new TextDecoder();
   let id = fallbacks?.id ?? '';
   let model = fallbacks?.model ?? 'unknown';
-  let usage: ReportedUsage = { inputTokens: 0, outputTokens: 0, freshInputTokens: 0, cachedInputTokens: 0 };
+  let usage: ReportedUsage = { inputTokens: 0, outputTokens: 0, freshInputTokens: 0, cachedInputTokens: 0, cacheWriteInputTokens: 0 };
   let finishReason: string | null = null;
   const toolCalls = new Map<number, { id: string; name: string; arguments: string }>();
   // Upstream `index` -> our tool call slot. Some OpenAI-compatible upstreams

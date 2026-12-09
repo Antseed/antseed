@@ -20,6 +20,9 @@ import {
   serviceMatchesTagFilter,
 } from './tag-filter.js';
 import { formatUsdPerMillion as formatUsdPerMillionRaw } from './pricing-format.js';
+import { extendedPricingLines } from '../../../config/pricing-display.js';
+
+type PeerServicePricing = NonNullable<NonNullable<PeerInfo['providerPricing']>[string]['services']>[string];
 
 interface PeerOptions {
   json?: boolean;
@@ -38,6 +41,8 @@ interface MatchingServiceEntry {
   inputUsdPerMillion: number | null;
   outputUsdPerMillion: number | null;
   cachedInputUsdPerMillion: number | null;
+  cacheWriteUsdPerMillion?: number;
+  contextTiers?: PeerServicePricing['contextTiers'];
   tags: string[];
   protocols: string[];
 }
@@ -154,6 +159,8 @@ function collectMatchingServices(peer: PeerInfo, requestedTags: Set<string>): Ma
         inputUsdPerMillion: Number.isFinite(servicePricing.inputUsdPerMillion) ? servicePricing.inputUsdPerMillion : null,
         outputUsdPerMillion: Number.isFinite(servicePricing.outputUsdPerMillion) ? servicePricing.outputUsdPerMillion : null,
         cachedInputUsdPerMillion: servicePricing.cachedInputUsdPerMillion ?? null,
+        ...(servicePricing.cacheWriteUsdPerMillion !== undefined ? { cacheWriteUsdPerMillion: servicePricing.cacheWriteUsdPerMillion } : {}),
+        ...(servicePricing.contextTiers !== undefined ? { contextTiers: servicePricing.contextTiers } : {}),
         tags: collectServiceTags(peer, providerName, serviceName),
         protocols: (peer.providerServiceApiProtocols?.[providerName]?.services?.[serviceName] ?? []).slice(),
       });
@@ -292,6 +299,7 @@ function printPeerDetail(peer: PeerInfo, requestedTags: Set<string>): void {
           parts.push(chalk.dim('tags: ') + rendered);
         }
         console.log(`    ${serviceName.padEnd(28)} ${parts.join('  ')}`);
+        for (const line of extendedPricingLines(s)) console.log(`      ${line}`);
       }
     }
     if (requestedTags.size > 0 && !renderedAnyProvider) {

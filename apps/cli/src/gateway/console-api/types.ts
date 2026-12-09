@@ -1487,6 +1487,10 @@ export interface SellerServicePricing {
   inputUsdPerMillion: number | null
   outputUsdPerMillion: number | null
   cachedInputUsdPerMillion: number | null
+  /** Price of input written to the upstream's prompt cache, when it differs from input. */
+  cacheWriteUsdPerMillion?: number
+  /** Long-context price levels: every token of a request whose input is above `aboveInputTokens` is priced at the highest one it passes. */
+  contextTiers?: Array<{ aboveInputTokens: number; inputUsdPerMillion: number; outputUsdPerMillion: number; cachedInputUsdPerMillion?: number; cacheWriteUsdPerMillion?: number }>
   /** Priced by the provider's defaults (no price of its own). */
   inherited: boolean
   /** Charges anything (a token price or a priced unit-billing model); free models fall under the seller-wide program. */

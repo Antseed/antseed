@@ -8,6 +8,7 @@ import type { Signer } from 'ethers';
 import {
   CONNECTION_CAPABILITY_COOPERATIVE_CLOSE_V1,
   CONNECTION_CAPABILITY_RESPONSE_AUTH_V1,
+  CONNECTION_CAPABILITY_TOKEN_PRICING_EXT_V1,
   ConnectionState,
   FrameDecoder,
   MessageType,
@@ -37,6 +38,13 @@ export interface ConnectionOptions {
   iceServers?: (string | RTCIceServer)[];
   /** Pass 'relay' to force TURN-only paths (privacy: hides the client IP from the seller). */
   iceTransportPolicy?: RTCIceTransportPolicy;
+  /**
+   * Connection capabilities announced to the seller in the `hello`. Replaces
+   * the defaults (response auth, cooperative close and token pricing
+   * extensions) rather than adding to them: a list without
+   * `payments.token-pricing-ext.v1` makes sellers refuse services with a
+   * cache-write price or long-context tiers (`pricing_upgrade_required`).
+   */
   capabilities?: string[];
   /**
    * Called once after the DataChannel opens with the selected path kind.
@@ -59,6 +67,8 @@ const DEFAULT_ICE_SERVERS: RTCIceServer[] = [
 const DEFAULT_CAPABILITIES = [
   CONNECTION_CAPABILITY_RESPONSE_AUTH_V1,
   CONNECTION_CAPABILITY_COOPERATIVE_CLOSE_V1,
+  // buyer-core prices cache writes and long-context tiers.
+  CONNECTION_CAPABILITY_TOKEN_PRICING_EXT_V1,
 ];
 
 type StateListener = (state: ConnectionState) => void;

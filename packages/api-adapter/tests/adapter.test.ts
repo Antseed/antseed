@@ -826,6 +826,7 @@ describe('createStreamingAdapter chat to anthropic', () => {
       input_tokens: 32,
       output_tokens: 7,
       cache_read_input_tokens: 10,
+      cache_creation_input_tokens: 0,
     });
   });
 
@@ -847,6 +848,7 @@ describe('createStreamingAdapter chat to anthropic', () => {
       input_tokens: 0,
       output_tokens: 7,
       cache_read_input_tokens: 42,
+      cache_creation_input_tokens: 0,
     });
   });
 
@@ -877,8 +879,11 @@ describe('createStreamingAdapter chat to anthropic', () => {
       })),
     }, { streamRequested: false, fallbackModel: 'claude-sonnet' });
 
-    expect(streamed).toEqual({ input_tokens: 0, output_tokens: 7, cache_read_input_tokens: 50 });
-    expect((JSON.parse(new TextDecoder().decode(nonStreamed.body)) as { usage: unknown }).usage).toEqual(streamed);
+    // message_delta writes the cache counts even at 0, so a count message_start showed can't
+    // outlive the final split; the non-streamed answer leaves a zero write count out.
+    expect(streamed).toEqual({ input_tokens: 0, output_tokens: 7, cache_read_input_tokens: 50, cache_creation_input_tokens: 0 });
+    const { cache_creation_input_tokens: _writes, ...streamedWithoutWrites } = streamed as Record<string, unknown>;
+    expect((JSON.parse(new TextDecoder().decode(nonStreamed.body)) as { usage: unknown }).usage).toEqual(streamedWithoutWrites);
   });
 
   it('does not invent input tokens in message_delta when the chat stream reports no usage', () => {
@@ -2590,6 +2595,7 @@ describe('createStreamingAdapter responses to anthropic', () => {
       input_tokens: 32,
       output_tokens: 7,
       cache_read_input_tokens: 10,
+      cache_creation_input_tokens: 0,
     });
   });
 
@@ -2639,8 +2645,11 @@ describe('createStreamingAdapter responses to anthropic', () => {
       body: new TextEncoder().encode(JSON.stringify({ id: 'resp_co', model: 'gpt-4.1', status: 'completed', output, usage })),
     }, { streamRequested: false, fallbackModel: 'claude-sonnet' });
 
-    expect(streamed).toEqual({ input_tokens: 0, output_tokens: 7, cache_read_input_tokens: 50 });
-    expect((JSON.parse(new TextDecoder().decode(nonStreamed.body)) as { usage: unknown }).usage).toEqual(streamed);
+    // message_delta writes the cache counts even at 0, so a count message_start showed can't
+    // outlive the final split; the non-streamed answer leaves a zero write count out.
+    expect(streamed).toEqual({ input_tokens: 0, output_tokens: 7, cache_read_input_tokens: 50, cache_creation_input_tokens: 0 });
+    const { cache_creation_input_tokens: _writes, ...streamedWithoutWrites } = streamed as Record<string, unknown>;
+    expect((JSON.parse(new TextDecoder().decode(nonStreamed.body)) as { usage: unknown }).usage).toEqual(streamedWithoutWrites);
   });
 
   it('takes the input split from response.completed when response.created also carried usage', () => {
@@ -2670,24 +2679,24 @@ describe('createStreamingAdapter responses to anthropic', () => {
       '{"input_tokens":42,"input_tokens_details":{"cached_tokens":0},"output_tokens":0}',
       '{"input_tokens":42,"input_tokens_details":{"cached_tokens":42},"output_tokens":7}',
     )).toEqual({
-      delta: { input_tokens: 0, output_tokens: 7, cache_read_input_tokens: 42 },
-      final: { input_tokens: 0, output_tokens: 7, cache_read_input_tokens: 42 },
+      delta: { input_tokens: 0, output_tokens: 7, cache_read_input_tokens: 42, cache_creation_input_tokens: 0 },
+      final: { input_tokens: 0, output_tokens: 7, cache_read_input_tokens: 42, cache_creation_input_tokens: 0 },
     });
     // A cache count message_start showed is overwritten, not left to add to the final input.
     expect(render(
       '{"input_tokens":42,"input_tokens_details":{"cached_tokens":10},"output_tokens":0}',
       '{"input_tokens":42,"input_tokens_details":{"cached_tokens":0},"output_tokens":7}',
     )).toEqual({
-      delta: { input_tokens: 42, output_tokens: 7, cache_read_input_tokens: 0 },
-      final: { input_tokens: 42, output_tokens: 7, cache_read_input_tokens: 0 },
+      delta: { input_tokens: 42, output_tokens: 7, cache_read_input_tokens: 0, cache_creation_input_tokens: 0 },
+      final: { input_tokens: 42, output_tokens: 7, cache_read_input_tokens: 0, cache_creation_input_tokens: 0 },
     });
     // A completed event without input counts keeps the ones response.created reported.
     expect(render(
       '{"input_tokens":42,"input_tokens_details":{"cached_tokens":10},"output_tokens":0}',
       '{"input_tokens":0,"output_tokens":7}',
     )).toEqual({
-      delta: { input_tokens: 32, output_tokens: 7, cache_read_input_tokens: 10 },
-      final: { input_tokens: 32, output_tokens: 7, cache_read_input_tokens: 10 },
+      delta: { input_tokens: 32, output_tokens: 7, cache_read_input_tokens: 10, cache_creation_input_tokens: 0 },
+      final: { input_tokens: 32, output_tokens: 7, cache_read_input_tokens: 10, cache_creation_input_tokens: 0 },
     });
   });
 

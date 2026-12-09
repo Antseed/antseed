@@ -38,7 +38,13 @@ import type { SellerAddressResolver } from './seller-address-resolver.js';
 import { SellerAuthorizationError } from './seller-address-resolver.js';
 import { parseResponseUsage } from './response-usage.js';
 import { usageForBilling } from './estimated-usage.js';
-import { computeCostUsdc, estimateTokensFromBytesSampled, type ServicePricing } from './pricing.js';
+import {
+  estimateMaxTokenCostUsdc,
+  estimateTokensFromBytesSampled,
+  quantizeUsdPerMillion,
+  tryComputeTokenCostUsdc,
+  type ServicePricing,
+} from './pricing.js';
 import { formatUsdc } from './usdc-utils.js';
 import { parseJsonObject, tryParseJsonObject } from '@antseed/protocol/json-codec';
 import { nativeVideoAcceptance, nativeVideoRoute } from '@antseed/api-adapter';
@@ -115,6 +121,7 @@ interface LastResponseCost {
   inputTokens: bigint;
   outputTokens: bigint;
   cachedInputTokens: bigint;
+  cacheWriteInputTokens: bigint;
   unitUsage?: UnitBillingUsage;
   cumulativeCost: bigint;
   inputContent: Uint8Array;
@@ -164,6 +171,41 @@ function parseOneOffPlan(value: unknown): OneOffChannelPlan | null {
   } catch {
     return null;
   }
+}
+
+/** A PaymentRequired price the buyer can use: a number that prices exactly; anything else is absent. */
+function usablePrice(value: unknown): number | undefined {
+  return typeof value === 'number' && quantizeUsdPerMillion(value) !== null ? value : undefined;
+}
+
+/**
+ * The session's default token pricing from a seller's PaymentRequired, else
+ * from the peer's metadata. A PaymentRequired price that isn't a usable number
+ * (not finite, negative, or can't be priced exactly) counts as absent, so it
+ * never overwrites the defaults. Exported for tests.
+ */
+export function paymentRequiredTokenPricing(
+  requirements: Pick<PaymentRequiredPayload, 'inputUsdPerMillion' | 'outputUsdPerMillion' | 'cachedInputUsdPerMillion'>,
+  peer: Pick<BuyerPeerView, 'defaultInputUsdPerMillion' | 'defaultOutputUsdPerMillion' | 'defaultCachedInputUsdPerMillion'>,
+): ServicePricing | undefined {
+  const requiredInput = usablePrice(requirements.inputUsdPerMillion);
+  const requiredOutput = usablePrice(requirements.outputUsdPerMillion);
+  const requiredCached = usablePrice(requirements.cachedInputUsdPerMillion);
+  if (requiredInput != null || requiredOutput != null) {
+    return {
+      inputUsdPerMillion: requiredInput ?? peer.defaultInputUsdPerMillion ?? 0,
+      outputUsdPerMillion: requiredOutput ?? peer.defaultOutputUsdPerMillion ?? 0,
+      cachedInputUsdPerMillion: requiredCached ?? peer.defaultCachedInputUsdPerMillion,
+    };
+  }
+  if (peer.defaultInputUsdPerMillion != null || peer.defaultOutputUsdPerMillion != null) {
+    return {
+      inputUsdPerMillion: peer.defaultInputUsdPerMillion ?? 0,
+      outputUsdPerMillion: peer.defaultOutputUsdPerMillion ?? 0,
+      cachedInputUsdPerMillion: peer.defaultCachedInputUsdPerMillion,
+    };
+  }
+  return undefined;
 }
 
 function sameOneOffPlan(a: OneOffChannelPlan, b: OneOffChannelPlan): boolean {
@@ -654,13 +696,25 @@ export class BuyerPaymentNegotiator {
     const reportedInputTokens = lastCost?.inputTokens;
     const reportedOutputTokens = lastCost?.outputTokens;
     const reportedCachedInputTokens = lastCost?.cachedInputTokens;
+    const reportedCacheWriteInputTokens = lastCost?.cacheWriteInputTokens;
     const unitUsage = lastCost?.unitUsage;
     const service = lastCost?.service;
     const requestId = lastCost?.requestId;
     try {
       const { payload, topUpNeeded } = await this._bpm.signPerRequestAuth(
         peer.peerId,
-        { inputBytes, outputBytes, sellerClaimedCost, reportedInputTokens, reportedOutputTokens, reportedCachedInputTokens, unitUsage, service, requestId },
+        {
+          inputBytes,
+          outputBytes,
+          sellerClaimedCost,
+          reportedInputTokens,
+          reportedOutputTokens,
+          reportedCachedInputTokens,
+          reportedCacheWriteInputTokens,
+          unitUsage,
+          service,
+          requestId,
+        },
       );
       pmux.sendSpendingAuth(payload);
       // Release held content to free memory — no longer needed after signing
@@ -1149,8 +1203,9 @@ export class BuyerPaymentNegotiator {
    * The caller aborted a paid attempt after it was sent. The seller is not
    * told, so it may finish the generation and bill it. Record the most it can
    * honestly bill: the prompt plus the output the request allows or, without
-   * an output limit, what had arrived. Unit-billed and video requests are
-   * priced only on delivery.
+   * an output limit, what had arrived, at the worst level within twice the
+   * prompt's estimated tokens. Unit-billed and video requests are priced only
+   * on delivery.
    */
   estimateCostFromPartialResponse(
     peer: BuyerPeerView,
@@ -1164,7 +1219,18 @@ export class BuyerPaymentNegotiator {
         ?? this._peerDefaultPricing(peer);
     if (partial.statusCode >= 400 || !pricing || billingEntry?.unitModel || billingEntry?.requestFacts?.kind === 'video') return;
     const outputTokens = Math.max(estimateTokensFromBytesSampled(partial.body), requestedMaxOutputTokens(request.body));
-    const costUsdc = computeCostUsdc(estimateTokensFromBytesSampled(request.body), outputTokens, pricing);
+    // An upper bound: the prompt's input split is unknown, so it is priced at
+    // the worst level the prompt can reach. Tiers count up to twice the
+    // buyer's own estimate, which covers an estimate short by up to half near
+    // a threshold, while a small prompt is never bounded by a distant tier a
+    // seller could claim it crossed.
+    const promptEstimate = estimateTokensFromBytesSampled(request.body);
+    const maxReachableInputTokens = Math.max(1, Math.ceil(promptEstimate * 2));
+    const upperBound = estimateMaxTokenCostUsdc(promptEstimate, outputTokens, pricing, maxReachableInputTokens);
+    if (upperBound === null) {
+      debugWarn(`[BuyerNegotiator] ${peer.peerId.slice(0, 12)}... pricing can't be priced exactly; recording no cost for the cut-off attempt`);
+    }
+    const costUsdc = upperBound ?? 0n;
     debugLog(
       `[BuyerNegotiator] ${peer.peerId.slice(0, 12)}... may bill up to ${costUsdc} for ${request.requestId.slice(0, 8)}, ` +
       `cut off after ${partial.body.length}b`,
@@ -1235,14 +1301,20 @@ export class BuyerPaymentNegotiator {
     if (unitBilling && requestId) {
       this._bpm.recordObservedUnitUsage(requestId, unitBilling.usage);
     }
-    const usage = unitBilling?.tokenUsage
-      ?? (requestBody ? usageForBilling(requestBody, response).usage : parseResponseUsage(response.body));
+    const billed = unitBilling
+      ? { usage: unitBilling.tokenUsage, estimated: false }
+      : requestBody ? usageForBilling(requestBody, response) : { usage: parseResponseUsage(response.body), estimated: false };
+    const { usage } = billed;
     const pricing = billingEntry?.tokenPricing
       ?? this._bpm.getSessionPricing(peer.peerId, service)
         ?? this._peerDefaultPricing(peer);
-    const tokenCostUsdc = pricing
-      ? computeCostUsdc(usage.freshInputTokens, usage.outputTokens, pricing, usage.cachedInputTokens)
-      : 0n;
+    // The exact cost of the counts, whether the answer reported them or they were
+    // estimated from its bytes: the seller bills estimated counts the same way, and
+    // this record is what the buyer signs on its own. The worst-level upper bound is
+    // for pre-checks and limits only; recording it would let an unreached tier set
+    // the price. Pricing that can't be priced exactly counts 0, so the claim can't
+    // be verified.
+    const tokenCostUsdc = !pricing ? 0n : (tryComputeTokenCostUsdc(usage, pricing) ?? 0n);
     const unitCostUsdc = unitBilling?.costUsdc ?? 0n;
     const costUsdc = tokenCostUsdc + unitCostUsdc;
     if (costUsdc <= 0n && !pricing && !unitBilling) return;
@@ -1256,6 +1328,7 @@ export class BuyerPaymentNegotiator {
       usage: {
         inputTokens: BigInt(usage.inputTokens),
         cachedInputTokens: BigInt(usage.cachedInputTokens),
+        cacheWriteInputTokens: BigInt(usage.cacheWriteInputTokens),
         outputTokens: BigInt(usage.outputTokens),
         ...(unitBilling ? { unitUsage: unitBilling.usage } : {}),
       },
@@ -1265,6 +1338,7 @@ export class BuyerPaymentNegotiator {
       inputTokens: BigInt(usage.inputTokens),
       outputTokens: BigInt(usage.outputTokens),
       cachedInputTokens: BigInt(usage.cachedInputTokens),
+      cacheWriteInputTokens: BigInt(usage.cacheWriteInputTokens),
       ...(unitBilling ? { unitUsage: unitBilling.usage } : {}),
       cumulativeCost: 0n,
       inputContent: new Uint8Array(0),
@@ -1276,7 +1350,7 @@ export class BuyerPaymentNegotiator {
 
     debugLog(
       `[BuyerNegotiator] Estimated cost for ${peer.peerId.slice(0, 12)}...: ` +
-      `cost=${costUsdc} token=${tokenCostUsdc} unit=${unitCostUsdc} (in=${usage.freshInputTokens} cached=${usage.cachedInputTokens} out=${usage.outputTokens})`,
+      `cost=${costUsdc} token=${tokenCostUsdc} unit=${unitCostUsdc} (in=${usage.freshInputTokens} cached=${usage.cachedInputTokens} cacheWrite=${usage.cacheWriteInputTokens} out=${usage.outputTokens})`,
     );
 
     this._bpm.recordAndPersistTokens(peer.peerId, usage.inputTokens, usage.outputTokens);
@@ -1585,6 +1659,8 @@ export class BuyerPaymentNegotiator {
               inputUsdPerMillion: sp.inputUsdPerMillion,
               outputUsdPerMillion: sp.outputUsdPerMillion,
               cachedInputUsdPerMillion: sp.cachedInputUsdPerMillion,
+              ...(sp.cacheWriteUsdPerMillion !== undefined ? { cacheWriteUsdPerMillion: sp.cacheWriteUsdPerMillion } : {}),
+              ...(sp.contextTiers !== undefined ? { contextTiers: sp.contextTiers.map((tier) => ({ ...tier })) } : {}),
             };
           }
         }
@@ -1673,19 +1749,7 @@ export class BuyerPaymentNegotiator {
     });
 
     // Extract pricing from seller's PaymentRequired or peer metadata
-    const pricing = (requirements.inputUsdPerMillion != null || requirements.outputUsdPerMillion != null)
-      ? {
-          inputUsdPerMillion: requirements.inputUsdPerMillion ?? peer.defaultInputUsdPerMillion ?? 0,
-          outputUsdPerMillion: requirements.outputUsdPerMillion ?? peer.defaultOutputUsdPerMillion ?? 0,
-          cachedInputUsdPerMillion: requirements.cachedInputUsdPerMillion ?? peer.defaultCachedInputUsdPerMillion,
-        }
-      : (peer.defaultInputUsdPerMillion != null || peer.defaultOutputUsdPerMillion != null)
-        ? {
-            inputUsdPerMillion: peer.defaultInputUsdPerMillion ?? 0,
-            outputUsdPerMillion: peer.defaultOutputUsdPerMillion ?? 0,
-            cachedInputUsdPerMillion: peer.defaultCachedInputUsdPerMillion,
-          }
-        : undefined;
+    const pricing = paymentRequiredTokenPricing(requirements, peer);
 
     // Build full pricing map from peer metadata (defaults + all per-service overrides)
     const pricingMap = this._buildPricingMap(peer);

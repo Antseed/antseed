@@ -303,6 +303,34 @@ describe('BuyerRequestHandler free allowance on a priced service', () => {
   });
 });
 
+describe('BuyerRequestHandler token prices it cannot price exactly', () => {
+  it('sends nothing to a seller whose token prices cannot be priced exactly, and says why', async () => {
+    const { handler, sendProxyRequest, negotiator } = makeHandler([response(200, { ok: true })]);
+    for (const pricing of [
+      { inputUsdPerMillion: 4e-7, outputUsdPerMillion: 2 },
+      { inputUsdPerMillion: Number.NaN, outputUsdPerMillion: 2 },
+      { inputUsdPerMillion: 1, outputUsdPerMillion: 2, contextTiers: [{ aboveInputTokens: 10, inputUsdPerMillion: -1, outputUsdPerMillion: 2 }] },
+    ]) {
+      const error = await handler.sendRequest(chatPeer(pricing), chatRequest()).then(() => null, (err: unknown) => err);
+      expect(faultCodeOf(error), JSON.stringify(pricing)).toBe('pricing-unusable');
+    }
+    expect(sendProxyRequest).not.toHaveBeenCalled();
+    expect(negotiator.trackRequestBillingContext).not.toHaveBeenCalled();
+  });
+
+  it('still sends to a seller with cache-write and long-context prices', async () => {
+    const { handler, sendProxyRequest } = makeHandler([response(200, { ok: true })]);
+    const pricing = {
+      inputUsdPerMillion: 1,
+      outputUsdPerMillion: 2,
+      cacheWriteUsdPerMillion: 1.25,
+      contextTiers: [{ aboveInputTokens: 200_000, inputUsdPerMillion: 2, outputUsdPerMillion: 4 }],
+    };
+    expect((await handler.sendRequest(chatPeer(pricing as never), chatRequest())).statusCode).toBe(200);
+    expect(sendProxyRequest).toHaveBeenCalledOnce();
+  });
+});
+
 describe('BuyerRequestHandler payment demand on a route chosen as free', () => {
   const peer = (extra: Partial<BuyerPeerView> = {}): BuyerPeerView => ({
     peerId: toPeerId('5'.repeat(40)),

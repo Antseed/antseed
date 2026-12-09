@@ -7,6 +7,7 @@ import { resolveConfigPath } from '../../../config/loader.js';
 import type { FreeTierProgramView, SellerFreeTierProgramPatch, SellerLogDetail, SellerSettingsPatch, SellerSettingsService, SellerUnitComponent } from '../../../gateway/console-api/types.js';
 import { SellerMonitor } from '../../../seller-monitor/service.js';
 import { unitPriceText } from '../../../seller-monitor/card.js';
+import { extendedPricingLines } from '../../../config/pricing-display.js';
 import { getGlobalOptions } from '../types.js';
 
 /**
@@ -392,6 +393,11 @@ export function registerSellerMonitorCommands(sellerCmd: Command): void {
         table.push([service.enabled ? service.service : chalk.dim(`${service.service} (off)`), service.provider, ...tokens, service.ownFreeTier ? free : chalk.dim(free)]);
       }
       console.log(table.toString());
+      // Cache-write prices and context tiers don't fit the table's columns: one line each, under it.
+      for (const service of view.services) {
+        const lines = extendedPricingLines(service);
+        if (lines.length > 0) console.log(`${service.provider}/${service.service}: ${lines.join('; ')}`);
+      }
     }));
 
   settings

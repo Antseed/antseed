@@ -1,7 +1,8 @@
 import { describe, expect, it, vi } from 'vitest';
 import { Wallet } from 'ethers';
 import { makeChannelsDomain, signReserveAuth } from '@antseed/protocol/signatures';
-import { BuyerPaymentNegotiator } from './buyer-payment-negotiator.js';
+import { BuyerPaymentNegotiator, paymentRequiredTokenPricing } from './buyer-payment-negotiator.js';
+import { estimateMaxTokenCostUsdc, estimateTokensFromBytesSampled, tryComputeTokenCostUsdc, type ServicePricing } from './pricing.js';
 import { BuyerPaymentManager } from './buyer-payment-manager.js';
 import type { BuyerConnection, BuyerPeerView } from './interfaces.js';
 import { ConnectionState, toPeerId } from '@antseed/protocol';
@@ -448,6 +449,165 @@ describe('BuyerPaymentNegotiator', () => {
       negotiator.trackRequestBillingContext(request, 'wan-2.5', route);
       expect(bpm.trackRequestBilling).toHaveBeenCalledTimes(2);
       expect(bpm.trackRequestBilling.mock.calls[0]![1]).toMatchObject({ estimatedCostUsdc: 800_000n });
+    });
+  });
+
+  describe('cache-write and long-context token pricing', () => {
+    const TIERED: ServicePricing = {
+      inputUsdPerMillion: 3,
+      outputUsdPerMillion: 15,
+      cachedInputUsdPerMillion: 0.3,
+      cacheWriteUsdPerMillion: 3.75,
+      contextTiers: [{ aboveInputTokens: 200_000, inputUsdPerMillion: 6, outputUsdPerMillion: 22.5, cachedInputUsdPerMillion: 0.6 }],
+    };
+    const peerWith = (overrides: Partial<BuyerPeerView> = {}): BuyerPeerView => ({
+      peerId: toPeerId('6'.repeat(40)),
+      defaultInputUsdPerMillion: 1,
+      defaultOutputUsdPerMillion: 2,
+      defaultCachedInputUsdPerMillion: 0.5,
+      ...overrides,
+    });
+    const bare = () => Object.create(BuyerPaymentNegotiator.prototype) as BuyerPaymentNegotiator & Record<string, unknown>;
+
+    it('copies a service\'s cache-write price and context tiers into the session pricing map, and keeps defaults flat', () => {
+      const negotiator = bare();
+      const peer = peerWith({
+        providerPricing: {
+          example: { defaults: { inputUsdPerMillion: 1, outputUsdPerMillion: 2 }, services: { 'example-model': TIERED, 'flat-model': { inputUsdPerMillion: 1, outputUsdPerMillion: 2 } } },
+        },
+      });
+      const map = (negotiator as unknown as { _buildPricingMap(p: BuyerPeerView): { defaults: ServicePricing; services: Record<string, ServicePricing> } })._buildPricingMap(peer);
+      expect(map.services['example-model']).toEqual(TIERED);
+      // A copy: the session never shares tier objects with the peer view.
+      expect(map.services['example-model']!.contextTiers).not.toBe(TIERED.contextTiers);
+      expect(map.services['flat-model']).not.toHaveProperty('cacheWriteUsdPerMillion');
+      expect(map.services['flat-model']).not.toHaveProperty('contextTiers');
+      expect(Object.keys(map.defaults).sort()).toEqual(['cachedInputUsdPerMillion', 'inputUsdPerMillion', 'outputUsdPerMillion']);
+      const defaults = (negotiator as unknown as { _peerDefaultPricing(p: BuyerPeerView): ServicePricing })._peerDefaultPricing(peer);
+      expect(Object.keys(defaults).sort()).toEqual(['cachedInputUsdPerMillion', 'inputUsdPerMillion', 'outputUsdPerMillion']);
+    });
+
+    it('drops PaymentRequired prices it cannot use instead of overwriting the defaults', () => {
+      const peer = peerWith();
+      expect(paymentRequiredTokenPricing({ inputUsdPerMillion: 3, outputUsdPerMillion: 15, cachedInputUsdPerMillion: 0.3 }, peer))
+        .toEqual({ inputUsdPerMillion: 3, outputUsdPerMillion: 15, cachedInputUsdPerMillion: 0.3 });
+      // One unusable price: the default stands for it.
+      for (const bad of [Number.NaN, Number.POSITIVE_INFINITY, -1, 4e-7, 1e10, '3' as unknown as number]) {
+        expect(paymentRequiredTokenPricing({ inputUsdPerMillion: bad, outputUsdPerMillion: 15, cachedInputUsdPerMillion: bad }, peer), String(bad))
+          .toEqual({ inputUsdPerMillion: 1, outputUsdPerMillion: 15, cachedInputUsdPerMillion: 0.5 });
+      }
+      // No usable price at all: the peer's defaults.
+      expect(paymentRequiredTokenPricing({ inputUsdPerMillion: Number.NaN, outputUsdPerMillion: -2 }, peer))
+        .toEqual({ inputUsdPerMillion: 1, outputUsdPerMillion: 2, cachedInputUsdPerMillion: 0.5 });
+      expect(paymentRequiredTokenPricing({}, { })).toBeUndefined();
+      expect(paymentRequiredTokenPricing({ inputUsdPerMillion: Number.NaN }, { })).toBeUndefined();
+    });
+
+    function negotiatorWithBpm(pricing: ServicePricing | null) {
+      const negotiator = bare();
+      const bpm = {
+        getRequestBilling: vi.fn(() => undefined),
+        getSessionPricing: vi.fn(() => pricing),
+        recordDeliveredResponse: vi.fn(),
+        recordAndPersistTokens: vi.fn(),
+      };
+      Object.assign(negotiator as object, { _bpm: bpm, _lastResponseCost: new Map() });
+      return { negotiator, bpm };
+    }
+
+    it('records the cache writes of a response and prices them exactly', () => {
+      const { negotiator, bpm } = negotiatorWithBpm(TIERED);
+      const peer = peerWith();
+      const body = new TextEncoder().encode(JSON.stringify({
+        id: 'msg_1', type: 'message', role: 'assistant', content: [{ type: 'text', text: 'Done.' }],
+        usage: { input_tokens: 100_000, cache_read_input_tokens: 50_000, cache_creation_input_tokens: 40_000, output_tokens: 10_000 },
+      }));
+      negotiator.estimateCostFromResponse(peer, { requestId: 'r1', statusCode: 200, headers: {}, body }, 'example-model', 'r1');
+      // 100k × 3 + 50k × 0.3 + 40k × 3.75 + 10k × 15, all at the base level (T = 190k).
+      expect(bpm.recordDeliveredResponse).toHaveBeenCalledWith(peer.peerId, 'r1', expect.objectContaining({
+        costUsdc: 615_000n,
+        usage: expect.objectContaining({ inputTokens: 190_000n, cachedInputTokens: 50_000n, cacheWriteInputTokens: 40_000n, outputTokens: 10_000n }),
+      }));
+      const last = (negotiator as unknown as { _lastResponseCost: Map<string, { costUsdc: bigint; cacheWriteInputTokens: bigint }> })._lastResponseCost.get(peer.peerId);
+      expect(last).toMatchObject({ costUsdc: 615_000n, cacheWriteInputTokens: 40_000n });
+    });
+
+    it('records a chat answer with no usage figure at the exact cost of its estimated counts, not an unreached tier', () => {
+      // A cheap base with a tier no real request reaches, priced far above it.
+      const UNREACHED: ServicePricing = {
+        inputUsdPerMillion: 3,
+        outputUsdPerMillion: 15,
+        contextTiers: [{ aboveInputTokens: 10_000_000, inputUsdPerMillion: 900, outputUsdPerMillion: 900 }],
+      };
+      const { negotiator, bpm } = negotiatorWithBpm(UNREACHED);
+      const peer = peerWith();
+      const requestBody = new TextEncoder().encode(JSON.stringify({ model: 'example-model', messages: [{ role: 'user', content: 'hello '.repeat(50) }] }));
+      const body = new TextEncoder().encode(JSON.stringify({
+        id: 'chatcmpl-1', object: 'chat.completion', model: 'example-model',
+        choices: [{ index: 0, message: { role: 'assistant', content: 'Bonjour. '.repeat(20) }, finish_reason: 'stop' }],
+      }));
+      negotiator.estimateCostFromResponse(peer, { requestId: 'r3', statusCode: 200, headers: {}, body }, 'example-model', 'r3', requestBody);
+      const recorded = bpm.recordDeliveredResponse.mock.calls[0]![2] as { costUsdc: bigint; usage: { inputTokens: bigint; outputTokens: bigint } };
+      const inputTokens = Number(recorded.usage.inputTokens);
+      const outputTokens = Number(recorded.usage.outputTokens);
+      expect(inputTokens).toBeGreaterThan(0);
+      expect(outputTokens).toBeGreaterThan(0);
+      // The base level, as the seller bills the same estimated counts.
+      const base = tryComputeTokenCostUsdc(
+        { freshInputTokens: inputTokens, cachedInputTokens: 0, cacheWriteInputTokens: 0, outputTokens },
+        { inputUsdPerMillion: 3, outputUsdPerMillion: 15 },
+      );
+      expect(recorded.costUsdc).toBe(base);
+      expect(recorded.costUsdc).toBeLessThan(estimateMaxTokenCostUsdc(inputTokens, outputTokens, UNREACHED)!);
+      const last = (negotiator as unknown as { _lastResponseCost: Map<string, { costUsdc: bigint }> })._lastResponseCost.get(peer.peerId);
+      expect(last?.costUsdc).toBe(base);
+    });
+
+    it('records no token cost for a response whose pricing cannot be priced exactly', () => {
+      const { negotiator, bpm } = negotiatorWithBpm({ inputUsdPerMillion: Number.NaN, outputUsdPerMillion: 1 });
+      const body = new TextEncoder().encode(JSON.stringify({ usage: { prompt_tokens: 10, completion_tokens: 5 } }));
+      expect(() => negotiator.estimateCostFromResponse(peerWith(), { requestId: 'r2', statusCode: 200, headers: {}, body }, 'm', 'r2')).not.toThrow();
+      expect(bpm.recordDeliveredResponse).toHaveBeenCalledWith(expect.anything(), 'r2', expect.objectContaining({ costUsdc: 0n }));
+    });
+
+    it('bounds a cut-off attempt at the worst level its prompt can reach', () => {
+      const { negotiator, bpm } = negotiatorWithBpm(TIERED);
+      const requestBody = new TextEncoder().encode(JSON.stringify({ model: 'example-model', max_tokens: 1_000, messages: [{ role: 'user', content: 'hello '.repeat(200) }] }));
+      const partial = { requestId: 'cut', statusCode: 200, headers: {}, body: new TextEncoder().encode('data: {"choices":[]}\n\n') };
+      negotiator.estimateCostFromPartialResponse(peerWith(), { requestId: 'cut', body: requestBody }, partial, 'example-model');
+      const promptTokens = estimateTokensFromBytesSampled(requestBody);
+      // The 200k tier is far beyond twice this small prompt: the base level,
+      // input side at the cache-write price 3.75 per million, output 15.
+      const expected = estimateMaxTokenCostUsdc(promptTokens, 1_000, TIERED, promptTokens * 2);
+      expect(expected).toBe(BigInt(Math.round(promptTokens * 3.75 + 1_000 * 15)));
+      expect(expected).toBeLessThan(estimateMaxTokenCostUsdc(promptTokens, 1_000, TIERED)!);
+      expect(bpm.recordDeliveredResponse).toHaveBeenCalledWith(expect.anything(), 'cut', { costUsdc: expected, cutOff: true });
+    });
+
+    it('counts a tier within twice the prompt estimate for a cut-off attempt, and none beyond it', () => {
+      const requestBody = new TextEncoder().encode(JSON.stringify({ model: 'example-model', max_tokens: 1_000, messages: [{ role: 'user', content: 'hello '.repeat(200) }] }));
+      const promptTokens = estimateTokensFromBytesSampled(requestBody);
+      const partial = { requestId: 'cut', statusCode: 200, headers: {}, body: new Uint8Array(0) };
+      const tierAbove = (aboveInputTokens: number): ServicePricing => ({
+        inputUsdPerMillion: 1,
+        outputUsdPerMillion: 1,
+        contextTiers: [{ aboveInputTokens, inputUsdPerMillion: 4, outputUsdPerMillion: 4 }],
+      });
+      // An estimate short by up to half still reaches the next tier.
+      const near = negotiatorWithBpm(tierAbove(promptTokens * 2 - 1));
+      near.negotiator.estimateCostFromPartialResponse(peerWith(), { requestId: 'cut', body: requestBody }, partial, 'example-model');
+      expect(near.bpm.recordDeliveredResponse).toHaveBeenCalledWith(expect.anything(), 'cut', { costUsdc: BigInt((promptTokens + 1_000) * 4), cutOff: true });
+      // At twice the estimate it is out of reach: strict `>`.
+      const far = negotiatorWithBpm(tierAbove(promptTokens * 2));
+      far.negotiator.estimateCostFromPartialResponse(peerWith(), { requestId: 'cut', body: requestBody }, partial, 'example-model');
+      expect(far.bpm.recordDeliveredResponse).toHaveBeenCalledWith(expect.anything(), 'cut', { costUsdc: BigInt(promptTokens + 1_000), cutOff: true });
+    });
+
+    it('records a cut-off attempt at 0 when its pricing cannot be priced exactly', () => {
+      const { negotiator, bpm } = negotiatorWithBpm({ inputUsdPerMillion: 1, outputUsdPerMillion: 1, cacheWriteUsdPerMillion: -1 });
+      const requestBody = new TextEncoder().encode(JSON.stringify({ model: 'm', max_tokens: 10, messages: [] }));
+      negotiator.estimateCostFromPartialResponse(peerWith(), { requestId: 'cut2', body: requestBody }, { requestId: 'cut2', statusCode: 200, headers: {}, body: new Uint8Array(0) }, 'm');
+      expect(bpm.recordDeliveredResponse).toHaveBeenCalledWith(expect.anything(), 'cut2', { costUsdc: 0n, cutOff: true });
     });
   });
 });

@@ -16,6 +16,74 @@ import {
   type ScoringWeights,
 } from '@antseed/router-core';
 
+/**
+ * A copy of `DEFAULT_CACHE_WRITE_CAP_INPUT_MULTIPLE` in `@antseed/protocol/token-pricing`:
+ * with no cache-write cap of its own, a buyer caps the cache-write price at
+ * this multiple of its input cap. Kept local because this plugin must load
+ * with an older `@antseed/node` that lacks the export; `router.test.ts` checks
+ * it matches.
+ */
+export const DEFAULT_CACHE_WRITE_CAP_INPUT_MULTIPLE = 2;
+
+/** One long-context price level of an offer (v20 metadata). */
+export interface OfferContextTier {
+  aboveInputTokens: number;
+  inputUsdPerMillion: number;
+  outputUsdPerMillion: number;
+  cachedInputUsdPerMillion?: number;
+  cacheWriteUsdPerMillion?: number;
+}
+
+/** A seller's token prices, with the cache-write price and long-context tiers it may announce. */
+export interface OfferTokenPricing extends TokenPricingUsdPerMillion {
+  cacheWriteUsdPerMillion?: number;
+  contextTiers?: readonly OfferContextTier[];
+}
+
+/** The highest price of each kind over an offer's levels; cached and cache-write only over the levels that announce one. */
+export interface LocalMaxLevelPrices {
+  input: number;
+  output: number;
+  cached?: number;
+  cacheWrite?: number;
+}
+
+function isTierObject(tier: unknown): tier is OfferContextTier {
+  return tier !== null && typeof tier === 'object' && !Array.isArray(tier);
+}
+
+function tiersOf(offer: OfferTokenPricing): readonly OfferContextTier[] {
+  return Array.isArray(offer.contextTiers) ? offer.contextTiers.filter(isTierObject) : [];
+}
+
+/**
+ * A copy of `maxLevelPrices` in `@antseed/protocol/token-pricing`, local for
+ * the same reason as `DEFAULT_CACHE_WRITE_CAP_INPUT_MULTIPLE`: the highest
+ * input and output price over the base level and every tier, and the highest
+ * cached and cache-write price over the levels that announce one (absent when
+ * none does). `router.test.ts` checks both agree.
+ */
+export function maxLevelPricesLocal(offer: OfferTokenPricing): LocalMaxLevelPrices {
+  const levels: Array<{ input: number; output: number; cached?: number; cacheWrite?: number }> = [
+    { input: offer.inputUsdPerMillion, output: offer.outputUsdPerMillion, cached: offer.cachedInputUsdPerMillion, cacheWrite: offer.cacheWriteUsdPerMillion },
+    ...tiersOf(offer).map((tier) => ({
+      input: tier.inputUsdPerMillion,
+      output: tier.outputUsdPerMillion,
+      cached: tier.cachedInputUsdPerMillion,
+      cacheWrite: tier.cacheWriteUsdPerMillion,
+    })),
+  ];
+  const result: LocalMaxLevelPrices = {
+    input: Math.max(...levels.map((level) => level.input)),
+    output: Math.max(...levels.map((level) => level.output)),
+  };
+  const cached = levels.flatMap((level) => (level.cached != null ? [level.cached] : []));
+  const cacheWrite = levels.flatMap((level) => (level.cacheWrite != null ? [level.cacheWrite] : []));
+  if (cached.length > 0) result.cached = Math.max(...cached);
+  if (cacheWrite.length > 0) result.cacheWrite = Math.max(...cacheWrite);
+  return result;
+}
+
 export interface BuyerMaxPricingConfig {
   defaults: TokenPricingUsdPerMillion;
   providers?: Record<string, {
@@ -252,7 +320,7 @@ export class LocalRouter implements Router {
     peer: PeerInfo,
     provider: string,
     service: string | null,
-  ): TokenPricingUsdPerMillion | null {
+  ): OfferTokenPricing | null {
     const providerPricing = peer.providerPricing?.[provider];
 
     if (service) {
@@ -305,12 +373,25 @@ export class LocalRouter implements Router {
     return typeof value === 'number' && Number.isFinite(value) && value >= 0;
   }
 
-  private _isValidOffer(offer: TokenPricingUsdPerMillion): boolean {
+  /** Every price of every level finite and >= 0, and no level's cached price above its input price. */
+  private _isValidOffer(offer: OfferTokenPricing): boolean {
+    if (!this._isValidLevel(offer)) return false;
+    const tiers = offer.contextTiers as unknown;
+    if (tiers === undefined) return true;
+    if (!Array.isArray(tiers)) return false;
+    return tiers.every((tier: unknown) => isTierObject(tier) && this._isValidLevel(tier));
+  }
+
+  private _isValidLevel(level: TokenPricingUsdPerMillion & { cacheWriteUsdPerMillion?: number }): boolean {
     return (
-      this._isValidBuyerMaxPrice(offer) &&
+      this._isValidBuyerMaxPrice(level) &&
       (
-        offer.cachedInputUsdPerMillion === undefined ||
-        offer.cachedInputUsdPerMillion <= offer.inputUsdPerMillion
+        level.cachedInputUsdPerMillion === undefined ||
+        level.cachedInputUsdPerMillion <= level.inputUsdPerMillion
+      ) &&
+      (
+        level.cacheWriteUsdPerMillion === undefined ||
+        this._isFiniteNonNegative(level.cacheWriteUsdPerMillion)
       )
     );
   }
@@ -326,17 +407,26 @@ export class LocalRouter implements Router {
     );
   }
 
-  /** Which of the offer's prices exceeds the buyer's cap, or null when none does. */
-  private _maxPriceRejection(offer: TokenPricingUsdPerMillion, max: TokenPricingUsdPerMillion): string | null {
+  /**
+   * Which of the offer's prices exceeds the buyer's cap, or null when none does. Every level
+   * counts, long-context tiers included; a cache-write price is capped at
+   * `DEFAULT_CACHE_WRITE_CAP_INPUT_MULTIPLE` times the input cap.
+   */
+  private _maxPriceRejection(offer: OfferTokenPricing, max: TokenPricingUsdPerMillion): string | null {
+    const prices = maxLevelPricesLocal(offer);
     const maxCachedInput = max.cachedInputUsdPerMillion ?? max.inputUsdPerMillion;
-    if (offer.inputUsdPerMillion > max.inputUsdPerMillion) {
-      return `input price ${formatUsd(offer.inputUsdPerMillion)} over buyer cap ${formatUsd(max.inputUsdPerMillion)}`;
+    const maxCacheWrite = DEFAULT_CACHE_WRITE_CAP_INPUT_MULTIPLE * max.inputUsdPerMillion;
+    if (prices.input > max.inputUsdPerMillion) {
+      return `input price ${formatUsd(prices.input)} over buyer cap ${formatUsd(max.inputUsdPerMillion)}`;
     }
-    if (offer.outputUsdPerMillion > max.outputUsdPerMillion) {
-      return `output price ${formatUsd(offer.outputUsdPerMillion)} over buyer cap ${formatUsd(max.outputUsdPerMillion)}`;
+    if (prices.output > max.outputUsdPerMillion) {
+      return `output price ${formatUsd(prices.output)} over buyer cap ${formatUsd(max.outputUsdPerMillion)}`;
     }
-    if (offer.cachedInputUsdPerMillion != null && offer.cachedInputUsdPerMillion > maxCachedInput) {
-      return `cached input price ${formatUsd(offer.cachedInputUsdPerMillion)} over buyer cap ${formatUsd(maxCachedInput)}`;
+    if (prices.cached != null && prices.cached > maxCachedInput) {
+      return `cached input price ${formatUsd(prices.cached)} over buyer cap ${formatUsd(maxCachedInput)}`;
+    }
+    if (prices.cacheWrite != null && prices.cacheWrite > maxCacheWrite) {
+      return `cache write price ${formatUsd(prices.cacheWrite)} over buyer cap ${formatUsd(maxCacheWrite)} (${DEFAULT_CACHE_WRITE_CAP_INPUT_MULTIPLE}× input cap)`;
     }
     return null;
   }

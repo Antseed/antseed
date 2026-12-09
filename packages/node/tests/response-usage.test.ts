@@ -42,6 +42,7 @@ describe('parseResponseUsage', () => {
       outputTokens: 100,
       freshInputTokens: 200,
       cachedInputTokens: 800,
+      cacheWriteInputTokens: 0,
     });
   });
 
@@ -68,11 +69,12 @@ describe('parseResponseUsage', () => {
       outputTokens: 21747,
       freshInputTokens: 23,
       cachedInputTokens: 15000,
+      cacheWriteInputTokens: 0,
     });
   });
 
   describe('an event written over several data lines', () => {
-    const USAGE = { inputTokens: 3, outputTokens: 2, freshInputTokens: 3, cachedInputTokens: 0 };
+    const USAGE = { inputTokens: 3, outputTokens: 2, freshInputTokens: 3, cachedInputTokens: 0, cacheWriteInputTokens: 0 };
 
     it('joins the data lines of one event into one payload', () => {
       const sse = [
@@ -114,7 +116,7 @@ describe('parseResponseUsage', () => {
 
   it('returns zeros when the body has no usage field', () => {
     const usage = parseResponseUsage(enc.encode(JSON.stringify({ model: 'foo' })));
-    expect(usage).toEqual({ inputTokens: 0, outputTokens: 0, freshInputTokens: 0, cachedInputTokens: 0 });
+    expect(usage).toEqual({ inputTokens: 0, outputTokens: 0, freshInputTokens: 0, cachedInputTokens: 0, cacheWriteInputTokens: 0 });
   });
 });
 

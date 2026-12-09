@@ -1,6 +1,7 @@
 import { buildNetworkServiceOffers, evaluateUnitBilling, isRouteFreeByPrice, routingProtocolOf, routingWireProtocol, validateUnitBillingModelForProtocolV1, type AntseedNode, type PeerInfo, type RoutingProtocol, type RoutingServiceTarget } from '@antseed/node'
-import { candidatePricing, routerModelResolver, routingClientAdapter, type ModelRoutingClientApi } from '@antseed/router-core'
+import { routerModelResolver, routingClientAdapter, type ModelRoutingClientApi } from '@antseed/router-core'
 import { RoutingModelsCache } from './router-execution.js'
+import { worstCaseRouterPricing, type TokenPricedOffer } from './offer-pricing.js'
 
 type PeerProvider = NonNullable<PeerInfo['metadata']>['providers'][number]
 
@@ -92,9 +93,11 @@ export async function buildRoutingServices(
   }))
 }
 
-/** Candidate pricing for an offer, when it has token prices; the router's price limits only apply to priced offers. */
-function offerPricing(offer: { inputUsdPerMillion?: number; outputUsdPerMillion?: number; cachedInputUsdPerMillion?: number }) {
-  if (offer.inputUsdPerMillion === undefined || offer.outputUsdPerMillion === undefined) return undefined
-  return candidatePricing({ inputUsdPerMillion: offer.inputUsdPerMillion, outputUsdPerMillion: offer.outputUsdPerMillion,
-    ...(offer.cachedInputUsdPerMillion !== undefined ? { cachedInputUsdPerMillion: offer.cachedInputUsdPerMillion } : {}) })
+/**
+ * The pricing a router's price limits judge an offer by, when it has token
+ * prices: its worst case over every context tier (a router's limit must hold
+ * for every request the offer may price). Unpriced offers have no limit to meet.
+ */
+function offerPricing(offer: TokenPricedOffer) {
+  return worstCaseRouterPricing(offer)
 }

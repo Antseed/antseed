@@ -9,6 +9,193 @@ export function parseNonNegativeNumber(raw: string | undefined, key: string, fal
   return parsed;
 }
 
+/**
+ * Token pricing limits and rules, copied from `@antseed/protocol/token-pricing`
+ * (re-exported by `@antseed/node`). Installed plugins pin this package but run
+ * against whatever `@antseed/node` the seller's CLI has, which may predate the
+ * token pricing exports, so this file must not value-import them. Keep both
+ * sides equal: `config-utils.test.ts` checks the constants and the validator
+ * against the protocol's on a shared case table.
+ */
+export const LOCAL_MAX_CONTEXT_PRICING_TIERS = 4;
+export const LOCAL_MAX_CONTEXT_TIER_THRESHOLD = 10_000_000;
+export const LOCAL_MAX_TOKEN_USD_PER_MILLION = 1_000_000;
+
+/** One long-context tier as the seller configures it (the protocol's `ContextPricingTier`). */
+export interface LocalContextPricingTier {
+  aboveInputTokens: number;
+  inputUsdPerMillion: number;
+  outputUsdPerMillion: number;
+  cachedInputUsdPerMillion?: number;
+  cacheWriteUsdPerMillion?: number;
+}
+
+/** A service's token pricing (the protocol's `TokenPricingUsdPerMillion`). */
+export interface LocalTokenPricing {
+  inputUsdPerMillion: number;
+  outputUsdPerMillion: number;
+  cachedInputUsdPerMillion?: number;
+  cacheWriteUsdPerMillion?: number;
+  contextTiers?: readonly LocalContextPricingTier[];
+}
+
+function localQuantizeUsdPerMillion(p: number): bigint | null {
+  if (typeof p !== 'number' || !Number.isFinite(p) || p < 0) return null;
+  const travelled = Math.fround(p);
+  if (!Number.isFinite(travelled)) return null;
+  const micro = Math.round(travelled * 1_000_000);
+  if (!Number.isSafeInteger(micro)) return null;
+  if (p > 0 && micro === 0) return null;
+  return BigInt(micro);
+}
+
+function localSameF32(a: number, b: number): boolean {
+  return Math.fround(a) === Math.fround(b);
+}
+
+function isLocalTierObject(tier: unknown): tier is LocalContextPricingTier {
+  return tier !== null && typeof tier === 'object' && !Array.isArray(tier);
+}
+
+/**
+ * The protocol's `normalizeTokenPricing`: a copy with every cache-write price
+ * dropped that equals its level's input price once both are f32, and
+ * `contextTiers` dropped when empty. Tier order is kept.
+ */
+export function normalizeTokenPricingLocal(p: LocalTokenPricing): LocalTokenPricing {
+  const out: LocalTokenPricing = {
+    inputUsdPerMillion: p.inputUsdPerMillion,
+    outputUsdPerMillion: p.outputUsdPerMillion,
+  };
+  if (p.cachedInputUsdPerMillion !== undefined) out.cachedInputUsdPerMillion = p.cachedInputUsdPerMillion;
+  if (p.cacheWriteUsdPerMillion !== undefined && !localSameF32(p.cacheWriteUsdPerMillion, p.inputUsdPerMillion)) {
+    out.cacheWriteUsdPerMillion = p.cacheWriteUsdPerMillion;
+  }
+  const tiers = p.contextTiers as unknown;
+  if (Array.isArray(tiers)) {
+    if (tiers.length > 0) {
+      out.contextTiers = tiers.map((tier: unknown) => {
+        if (!isLocalTierObject(tier)) return tier as LocalContextPricingTier;
+        const copy: LocalContextPricingTier = {
+          aboveInputTokens: tier.aboveInputTokens,
+          inputUsdPerMillion: tier.inputUsdPerMillion,
+          outputUsdPerMillion: tier.outputUsdPerMillion,
+        };
+        if (tier.cachedInputUsdPerMillion !== undefined) copy.cachedInputUsdPerMillion = tier.cachedInputUsdPerMillion;
+        if (tier.cacheWriteUsdPerMillion !== undefined && !localSameF32(tier.cacheWriteUsdPerMillion, tier.inputUsdPerMillion)) {
+          copy.cacheWriteUsdPerMillion = tier.cacheWriteUsdPerMillion;
+        }
+        return copy;
+      });
+    }
+  } else if (tiers !== undefined) {
+    out.contextTiers = tiers as readonly LocalContextPricingTier[];
+  }
+  return out;
+}
+
+function hasTokenPricingExtensionLocal(p: LocalTokenPricing): boolean {
+  const normalized = normalizeTokenPricingLocal(p);
+  return normalized.cacheWriteUsdPerMillion !== undefined || normalized.contextTiers !== undefined;
+}
+
+function pricingPath(path: string, key: string): string {
+  return path ? `${path}.${key}` : key;
+}
+
+function localPriceProblem(value: unknown, where: string, bounded: boolean): string | null {
+  if (typeof value !== 'number' || !Number.isFinite(value) || value < 0) {
+    return `${where} must be a finite number >= 0`;
+  }
+  if (bounded && value > LOCAL_MAX_TOKEN_USD_PER_MILLION) {
+    return `${where} must be at most ${LOCAL_MAX_TOKEN_USD_PER_MILLION}`;
+  }
+  if (localQuantizeUsdPerMillion(value) === null) {
+    return `${where} must be 0 or at least 0.0000005 USD per million tokens, and small enough to price exactly`;
+  }
+  return null;
+}
+
+/**
+ * The protocol's `validateTokenPricing`, message for message: problems with a
+ * token pricing, empty when it is valid. See that function for the rules.
+ */
+export function validateTokenPricingLocal(p: LocalTokenPricing, path: string): string[] {
+  if (!p || typeof p !== 'object' || Array.isArray(p)) return [`${path || 'pricing'} must be an object`];
+  const problems: string[] = [];
+  const push = (problem: string | null) => { if (problem) problems.push(problem); };
+
+  push(localPriceProblem(p.inputUsdPerMillion, pricingPath(path, 'inputUsdPerMillion'), false));
+  push(localPriceProblem(p.outputUsdPerMillion, pricingPath(path, 'outputUsdPerMillion'), false));
+  if (p.cachedInputUsdPerMillion !== undefined && p.cachedInputUsdPerMillion !== null) {
+    const problem = localPriceProblem(p.cachedInputUsdPerMillion, pricingPath(path, 'cachedInputUsdPerMillion'), false);
+    push(problem);
+    if (!problem && typeof p.inputUsdPerMillion === 'number' && p.cachedInputUsdPerMillion > p.inputUsdPerMillion) {
+      problems.push(`${pricingPath(path, 'cachedInputUsdPerMillion')} must not exceed ${pricingPath(path, 'inputUsdPerMillion')}`);
+    }
+  }
+  if (p.cacheWriteUsdPerMillion !== undefined) {
+    push(localPriceProblem(p.cacheWriteUsdPerMillion, pricingPath(path, 'cacheWriteUsdPerMillion'), true));
+  }
+
+  const tiers = p.contextTiers as unknown;
+  if (tiers !== undefined) {
+    const tiersPath = pricingPath(path, 'contextTiers');
+    if (!Array.isArray(tiers)) {
+      problems.push(`${tiersPath} must be an array`);
+    } else if (tiers.length === 0) {
+      problems.push(`${tiersPath} must not be empty`);
+    } else if (tiers.length > LOCAL_MAX_CONTEXT_PRICING_TIERS) {
+      problems.push(`${tiersPath} must have at most ${LOCAL_MAX_CONTEXT_PRICING_TIERS} tiers`);
+    } else {
+      let previous: number | null = null;
+      tiers.forEach((tier: unknown, index: number) => {
+        const tierPath = `${tiersPath}[${index}]`;
+        if (!isLocalTierObject(tier)) {
+          problems.push(`${tierPath} must be an object`);
+          previous = null;
+          return;
+        }
+        const threshold = tier.aboveInputTokens;
+        if (!Number.isSafeInteger(threshold) || threshold < 1 || threshold > LOCAL_MAX_CONTEXT_TIER_THRESHOLD) {
+          problems.push(`${tierPath}.aboveInputTokens must be an integer from 1 to ${LOCAL_MAX_CONTEXT_TIER_THRESHOLD}`);
+          previous = null;
+        } else {
+          if (previous !== null && threshold <= previous) {
+            problems.push(`${tierPath}.aboveInputTokens must be greater than the tier before it`);
+          }
+          previous = threshold;
+        }
+        const inputProblem = localPriceProblem(tier.inputUsdPerMillion, `${tierPath}.inputUsdPerMillion`, true);
+        push(inputProblem);
+        push(localPriceProblem(tier.outputUsdPerMillion, `${tierPath}.outputUsdPerMillion`, true));
+        if (tier.cachedInputUsdPerMillion !== undefined) {
+          const problem = localPriceProblem(tier.cachedInputUsdPerMillion, `${tierPath}.cachedInputUsdPerMillion`, true);
+          push(problem);
+          if (!problem && !inputProblem && tier.cachedInputUsdPerMillion > tier.inputUsdPerMillion) {
+            problems.push(`${tierPath}.cachedInputUsdPerMillion must not exceed ${tierPath}.inputUsdPerMillion`);
+          }
+        }
+        if (tier.cacheWriteUsdPerMillion !== undefined) {
+          push(localPriceProblem(tier.cacheWriteUsdPerMillion, `${tierPath}.cacheWriteUsdPerMillion`, true));
+        }
+      });
+    }
+  }
+
+  if (p.inputUsdPerMillion === 0 && p.outputUsdPerMillion === 0 && hasTokenPricingExtensionLocal(p)) {
+    problems.push(`${path || 'pricing'} has a cache-write price or context tiers on a free base price; they need a paid base level`);
+  }
+  return problems;
+}
+
+/**
+ * Parses `ANTSEED_SERVICE_PRICING_JSON`: a map of service -> token pricing,
+ * including the optional cache-write price and long-context tiers. Each entry
+ * is validated by the same rules the node announces with (quantisation,
+ * cached <= input at every level, tier bounds and order, extensions only on a
+ * paid base level) and returned normalised.
+ */
 export function parseServicePricingJson(raw: string | undefined): Provider['pricing']['services'] {
   if (!raw) return undefined;
 
@@ -28,23 +215,35 @@ export function parseServicePricingJson(raw: string | undefined): Provider['pric
     if (!pricing || typeof pricing !== 'object' || Array.isArray(pricing)) {
       throw new Error(`Service pricing for "${service}" must be an object`);
     }
-    const input = (pricing as Record<string, unknown>)['inputUsdPerMillion'];
-    const output = (pricing as Record<string, unknown>)['outputUsdPerMillion'];
+    const record = pricing as Record<string, unknown>;
+    const input = record['inputUsdPerMillion'];
+    const output = record['outputUsdPerMillion'];
     if (typeof input !== 'number' || !Number.isFinite(input) || input < 0) {
       throw new Error(`Service pricing for "${service}" requires non-negative inputUsdPerMillion`);
     }
     if (typeof output !== 'number' || !Number.isFinite(output) || output < 0) {
       throw new Error(`Service pricing for "${service}" requires non-negative outputUsdPerMillion`);
     }
-    const cached = (pricing as Record<string, unknown>)['cachedInputUsdPerMillion'];
+    const cached = record['cachedInputUsdPerMillion'];
     if (cached != null && (typeof cached !== 'number' || !Number.isFinite(cached) || cached < 0)) {
       throw new Error(`Service pricing for "${service}" cachedInputUsdPerMillion must be a non-negative number`);
     }
-    out[service] = {
+    const candidate: LocalTokenPricing = {
       inputUsdPerMillion: input,
       outputUsdPerMillion: output,
       ...(typeof cached === 'number' ? { cachedInputUsdPerMillion: cached } : {}),
+      ...(record['cacheWriteUsdPerMillion'] !== undefined
+        ? { cacheWriteUsdPerMillion: record['cacheWriteUsdPerMillion'] as number }
+        : {}),
+      ...(record['contextTiers'] !== undefined
+        ? { contextTiers: record['contextTiers'] as readonly LocalContextPricingTier[] }
+        : {}),
     };
+    const problems = validateTokenPricingLocal(candidate, '');
+    if (problems.length > 0) {
+      throw new Error(`Service pricing for "${service}" is invalid: ${problems.join('; ')}`);
+    }
+    out[service] = normalizeTokenPricingLocal(candidate);
   }
 
   return Object.keys(out).length > 0 ? out : undefined;

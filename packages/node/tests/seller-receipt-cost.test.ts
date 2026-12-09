@@ -24,7 +24,7 @@ function track(receipts: UsageReceipt[]): SellerSessionTracker {
 
 async function receiptCost(
   pricing: ProviderTokenPricingUsdPerMillion,
-  providerUsage: { inputTokens: number; outputTokens: number; freshInputTokens?: number; cachedInputTokens?: number },
+  providerUsage: { inputTokens: number; outputTokens: number; freshInputTokens?: number; cachedInputTokens?: number; cacheWriteInputTokens?: number },
 ): Promise<number> {
   const receipts: UsageReceipt[] = [];
   const tracker = track(receipts);
@@ -66,6 +66,43 @@ describe('seller receipt cost', () => {
       { inputTokens: 100_000, outputTokens: 1_000, freshInputTokens: 10_000, cachedInputTokens: 90_000 },
     );
     expect(cost).toBe(11);
+  });
+});
+
+describe('seller receipt cost with cache-write prices and context tiers', () => {
+  it('prices cache writes at the cache-write rate', async () => {
+    // 1M writes × $5/M = $5.
+    const cost = await receiptCost(
+      { inputUsdPerMillion: 1, outputUsdPerMillion: 10, cacheWriteUsdPerMillion: 5 },
+      { inputTokens: 1_000_000, outputTokens: 0, freshInputTokens: 0, cachedInputTokens: 0, cacheWriteInputTokens: 1_000_000 },
+    );
+    expect(cost).toBe(500);
+  });
+
+  it('takes fresh input as input minus reads and writes when the usage leaves it out', async () => {
+    // 200K fresh × $1/M + 800K writes × $5/M = $4.2.
+    const cost = await receiptCost(
+      { inputUsdPerMillion: 1, outputUsdPerMillion: 10, cacheWriteUsdPerMillion: 5 },
+      { inputTokens: 1_000_000, outputTokens: 0, cachedInputTokens: 0, cacheWriteInputTokens: 800_000 },
+    );
+    expect(cost).toBe(420);
+  });
+
+  it('prices every token of a request above a tier threshold at the tier', async () => {
+    // T = 300K > 200K: 300K × $2/M + 10K × $20/M = $0.8.
+    const cost = await receiptCost(
+      { inputUsdPerMillion: 1, outputUsdPerMillion: 10, contextTiers: [{ aboveInputTokens: 200_000, inputUsdPerMillion: 2, outputUsdPerMillion: 20 }] },
+      { inputTokens: 300_000, outputTokens: 10_000, freshInputTokens: 300_000, cachedInputTokens: 0 },
+    );
+    expect(cost).toBe(80);
+  });
+
+  it('records 0 instead of throwing when the pricing cannot price the usage', async () => {
+    // Positive but below half a µUSD per million: it can't be priced exactly.
+    await expect(receiptCost(
+      { inputUsdPerMillion: 1e-9, outputUsdPerMillion: 1 },
+      { inputTokens: 1_000, outputTokens: 1_000, freshInputTokens: 1_000, cachedInputTokens: 0 },
+    )).resolves.toBe(0);
   });
 });
 

@@ -1761,3 +1761,99 @@ test('an edit is refused when it leaves a service of a unit-priced plugin withou
     if (previous !== undefined) process.env['ANTSEED_SERVICE_UNIT_BILLING_MODELS_JSON'] = previous;
   }
 });
+
+/* ── Cache-write prices and context tiers ─────────────────────────────── */
+
+const TIERED_PRICING = {
+  inputUsdPerMillion: 3,
+  outputUsdPerMillion: 15,
+  cachedInputUsdPerMillion: 0.3,
+  cacheWriteUsdPerMillion: 3.75,
+  contextTiers: [
+    { aboveInputTokens: 200_000, inputUsdPerMillion: 6, outputUsdPerMillion: 22.5, cachedInputUsdPerMillion: 0.6 },
+    { aboveInputTokens: 1_000_000, inputUsdPerMillion: 12, outputUsdPerMillion: 30, cacheWriteUsdPerMillion: 15 },
+  ],
+};
+
+function sellerWith(provider: Record<string, unknown>, buyer?: Record<string, unknown>): unknown {
+  return { seller: { providers: { open: { plugin: 'openai', ...provider } } }, ...(buyer ? { buyer } : {}) };
+}
+
+function tieredService(pricing: Record<string, unknown>): Record<string, unknown> {
+  return { services: { 'qwen3-coder': { pricing } } };
+}
+
+test('configFromObject keeps a service\'s cache-write price and context tiers', () => {
+  const config = configFromObject(sellerWith(tieredService(TIERED_PRICING)));
+  assert.deepEqual(config.seller.providers['open']!.services['qwen3-coder']!.pricing, TIERED_PRICING);
+});
+
+test('configFromObject keeps extended provider defaults when the provider lists services', () => {
+  const config = configFromObject(sellerWith({ defaults: TIERED_PRICING, services: { 'qwen3-coder': {} } }));
+  assert.deepEqual(config.seller.providers['open']!.defaults, TIERED_PRICING);
+});
+
+test('configFromObject refuses a contextTiers that is not an array instead of dropping it', () => {
+  assert.throws(
+    () => configFromObject(sellerWith(tieredService({ inputUsdPerMillion: 3, outputUsdPerMillion: 15, contextTiers: { aboveInputTokens: 200_000 } }))),
+    /contextTiers must be an array/,
+  );
+});
+
+for (const [name, tiers, message] of [
+  ['thresholds not ascending', [{ aboveInputTokens: 300, inputUsdPerMillion: 6, outputUsdPerMillion: 20 }, { aboveInputTokens: 200, inputUsdPerMillion: 9, outputUsdPerMillion: 25 }], /greater than the tier before it/],
+  ['more than 4 tiers', [1, 2, 3, 4, 5].map((n) => ({ aboveInputTokens: n * 100, inputUsdPerMillion: 6, outputUsdPerMillion: 20 })), /at most 4 tiers/],
+  ['a threshold of 0', [{ aboveInputTokens: 0, inputUsdPerMillion: 6, outputUsdPerMillion: 20 }], /aboveInputTokens must be an integer from 1/],
+  ['a non-integer threshold', [{ aboveInputTokens: 1.5, inputUsdPerMillion: 6, outputUsdPerMillion: 20 }], /aboveInputTokens must be an integer from 1/],
+  ['a tier with cached above input', [{ aboveInputTokens: 200, inputUsdPerMillion: 6, outputUsdPerMillion: 20, cachedInputUsdPerMillion: 7 }], /contextTiers\[0\]\.cachedInputUsdPerMillion must not exceed/],
+  ['an empty list', [], /contextTiers must not be empty/],
+] as const) {
+  test(`configFromObject refuses context tiers with ${name}`, () => {
+    assert.throws(() => configFromObject(sellerWith(tieredService({ inputUsdPerMillion: 3, outputUsdPerMillion: 15, contextTiers: tiers }))), message);
+  });
+}
+
+test('configFromObject refuses a positive price too small to bill', () => {
+  assert.throws(
+    () => configFromObject(sellerWith(tieredService({ inputUsdPerMillion: 1e-7, outputUsdPerMillion: 15 }))),
+    /inputUsdPerMillion must be 0 or at least 0.0000005/,
+  );
+});
+
+test('configFromObject refuses extended defaults on a provider that lists no services', () => {
+  assert.throws(
+    () => configFromObject(sellerWith({ defaults: TIERED_PRICING, services: {} })),
+    /defaults has a cache-write price or context tiers, but the provider lists no services/,
+  );
+});
+
+test('configFromObject refuses a cache-write price or tiers on a free base price', () => {
+  assert.throws(
+    () => configFromObject(sellerWith(tieredService({ inputUsdPerMillion: 0, outputUsdPerMillion: 0, contextTiers: TIERED_PRICING.contextTiers }))),
+    /free base price/,
+  );
+  assert.throws(
+    () => configFromObject(sellerWith(tieredService({ inputUsdPerMillion: 0, outputUsdPerMillion: 0, cacheWriteUsdPerMillion: 1 }))),
+    /free base price/,
+  );
+});
+
+test('configFromObject refuses cached above input on extended pricing but only warns on flat pricing', () => {
+  assert.throws(
+    () => configFromObject(sellerWith(tieredService({ inputUsdPerMillion: 1, outputUsdPerMillion: 2, cachedInputUsdPerMillion: 2, cacheWriteUsdPerMillion: 3 }))),
+    /cachedInputUsdPerMillion must not exceed/,
+  );
+  // A flat price buyers would skip stays a start warning, as before.
+  assert.doesNotThrow(() => configFromObject(sellerWith(tieredService({ inputUsdPerMillion: 1, outputUsdPerMillion: 2, cachedInputUsdPerMillion: 2 }))));
+});
+
+test('configFromObject refuses a cache-write price or tiers in buyer.maxPricing', () => {
+  assert.throws(
+    () => configFromObject({ buyer: { maxPricing: { defaults: { inputUsdPerMillion: 5, outputUsdPerMillion: 10, contextTiers: TIERED_PRICING.contextTiers } } } }),
+    /buyer\.maxPricing\.defaults\.contextTiers is not supported/,
+  );
+  assert.throws(
+    () => configFromObject({ buyer: { maxPricing: { defaults: { inputUsdPerMillion: 5, outputUsdPerMillion: 10, cacheWriteUsdPerMillion: 10 } } } }),
+    /buyer\.maxPricing\.defaults\.cacheWriteUsdPerMillion is not supported/,
+  );
+});

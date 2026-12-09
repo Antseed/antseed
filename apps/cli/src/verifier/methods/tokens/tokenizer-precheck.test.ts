@@ -14,6 +14,7 @@ import {
   cacheShownInCount,
   createTokenizerPrecheckScreen,
   describeTokenizerMismatch,
+  describeTokenizerTierCrossing,
   generateTokenizerProbe,
   judgeTokenizerPrecheck,
   judgeTokenizerRound,
@@ -34,6 +35,7 @@ import {
   type TokenizerReferenceAskV1,
 } from './tokenizer-precheck.js'
 import type { SellerClock } from '../shared/seller-clock.js'
+import { TOKENS_CHECK } from './method.js'
 
 /**
  * The first-round pair of a seller of the model that counts like the reference, signed by `peerId`: what a
@@ -1503,4 +1505,49 @@ test('a pre-check that decides nothing leaves the seller to its questions, which
   assert.ok(questionRequests.length > 0)
   assert.deepEqual(result.tokenizerPrecheck, { rule: TOKENIZER_PRECHECK_RULE.id, outcome: 'inconclusive' })
   assert.match(evidence.tokenizerPrecheck!.reason!, /could not be read/)
+})
+
+// ── a context tier the inflated count reaches ───────────────────────────────────────────────────
+
+test('a DIFF names a context tier the inflated input count crosses, and nothing when both counts select one level', async () => {
+  // Counts every token of the text twice: off the model's count the same way in every round.
+  const record = await precheck(seller({ usage: (content) => 12 + 2 * MODEL_TOKENIZER(content) }))
+  assert.equal(record.outcome, 'mismatch')
+  const round = record.rounds[0]!
+  const ask = round.seller[0]!
+  const signed = ask.probed!.signedInputTokens!
+  // What the seller signed for A + B, less the excess this check measured on B.
+  const honest = signed - (ask.delta! - round.reference.delta!)
+  assert.ok(honest > 0 && honest < signed)
+  const base = { inputUsdPerMillion: 3, outputUsdPerMillion: 15 }
+  const plain = describeTokenizerMismatch(record)
+
+  // The threshold at the honest count: it selects the base price, the inflated count the tier.
+  const crossing = { ...base, contextTiers: [{ aboveInputTokens: honest, inputUsdPerMillion: 6, outputUsdPerMillion: 22.5 }] }
+  const note = `tier crossed: in round 1 the seller signed ${signed} input tokens, which selects the tier above ${honest} input tokens, `
+    + `where the model's count (${honest}) selects the base price, so every token of such a request is overcharged`
+  assert.equal(describeTokenizerTierCrossing(record, crossing), note)
+  assert.equal(describeTokenizerMismatch(record, crossing), `${plain}; ${note}`)
+  // As the audit's verdict reason gives it.
+  assert.equal(TOKENS_CHECK.describeFlag(record, { pricing: crossing }), `${plain}; ${note}`)
+
+  // Both counts above the threshold, or both below it: one level, nothing to name.
+  for (const aboveInputTokens of [1, 10_000_000]) {
+    const sameTier = { ...base, contextTiers: [{ aboveInputTokens, inputUsdPerMillion: 6, outputUsdPerMillion: 22.5 }] }
+    assert.equal(describeTokenizerTierCrossing(record, sameTier), null, String(aboveInputTokens))
+    assert.equal(describeTokenizerMismatch(record, sameTier), plain)
+  }
+  // Flat pricing, or none kept: the reason as before.
+  assert.equal(describeTokenizerTierCrossing(record, base), null)
+  assert.equal(describeTokenizerMismatch(record, base), plain)
+  assert.equal(describeTokenizerMismatch(record, null), plain)
+  assert.equal(TOKENS_CHECK.describeFlag(record), plain)
+})
+
+test('a seller counting below the model never gets a tier-crossing note', async () => {
+  const record = await precheck(belowSeller())
+  assert.equal(record.outcome, 'mismatch')
+  const signed = record.rounds[0]!.seller[0]!.probed!.signedInputTokens!
+  const tiered = { inputUsdPerMillion: 3, outputUsdPerMillion: 15, contextTiers: [{ aboveInputTokens: Math.max(1, signed - 1), inputUsdPerMillion: 6, outputUsdPerMillion: 22.5 }] }
+  assert.equal(describeTokenizerTierCrossing(record, tiered), null)
 })

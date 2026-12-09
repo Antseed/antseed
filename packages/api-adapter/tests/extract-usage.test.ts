@@ -4,21 +4,21 @@ import { extractImageRequestFacts, extractProviderResponseFacts, extractRequestB
 describe('extractUsage', () => {
   it('returns zeros for empty usage', () => {
     const result = extractUsage({});
-    expect(result).toEqual({ inputTokens: 0, outputTokens: 0, freshInputTokens: 0, cachedInputTokens: 0 });
+    expect(result).toEqual({ inputTokens: 0, outputTokens: 0, freshInputTokens: 0, cachedInputTokens: 0, cacheWriteInputTokens: 0 });
   });
 
   it('parses OpenAI-style usage (no cache)', () => {
     const result = extractUsage({
       usage: { prompt_tokens: 100, completion_tokens: 50 },
     });
-    expect(result).toEqual({ inputTokens: 100, outputTokens: 50, freshInputTokens: 100, cachedInputTokens: 0 });
+    expect(result).toEqual({ inputTokens: 100, outputTokens: 50, freshInputTokens: 100, cachedInputTokens: 0, cacheWriteInputTokens: 0 });
   });
 
   it('parses Anthropic-style usage (no cache)', () => {
     const result = extractUsage({
       usage: { input_tokens: 100, output_tokens: 50 },
     });
-    expect(result).toEqual({ inputTokens: 100, outputTokens: 50, freshInputTokens: 100, cachedInputTokens: 0 });
+    expect(result).toEqual({ inputTokens: 100, outputTokens: 50, freshInputTokens: 100, cachedInputTokens: 0, cacheWriteInputTokens: 0 });
   });
 
   it('parses OpenAI-style cached tokens (prompt_tokens includes cached subset)', () => {
@@ -34,6 +34,7 @@ describe('extractUsage', () => {
       outputTokens: 200,
       freshInputTokens: 200,  // 1000 - 800
       cachedInputTokens: 800,
+      cacheWriteInputTokens: 0,
     });
   });
 
@@ -50,6 +51,7 @@ describe('extractUsage', () => {
       outputTokens: 100,
       freshInputTokens: 200,    // already fresh-only
       cachedInputTokens: 800,
+      cacheWriteInputTokens: 0,
     });
   });
 
@@ -66,10 +68,11 @@ describe('extractUsage', () => {
       outputTokens: 75,
       freshInputTokens: 150,
       cachedInputTokens: 600,
+      cacheWriteInputTokens: 0,
     });
   });
 
-  it('counts Anthropic cache creation tokens as fresh input', () => {
+  it('counts Anthropic cache creation tokens as cache writes, apart from fresh input', () => {
     const result = extractUsage({
       usage: {
         input_tokens: 150,
@@ -81,8 +84,9 @@ describe('extractUsage', () => {
     expect(result).toEqual({
       inputTokens: 800,
       outputTokens: 75,
-      freshInputTokens: 200,
+      freshInputTokens: 150,
       cachedInputTokens: 600,
+      cacheWriteInputTokens: 50,
     });
   });
 
@@ -122,6 +126,7 @@ describe('extractUsage', () => {
       outputTokens: 20,
       freshInputTokens: 22,
       cachedInputTokens: 0,
+      cacheWriteInputTokens: 0,
     });
   });
 
@@ -141,6 +146,7 @@ describe('extractUsage', () => {
       outputTokens: 100,
       freshInputTokens: 250,    // 1000 - 750
       cachedInputTokens: 750,
+      cacheWriteInputTokens: 0,
     });
   });
 
@@ -165,6 +171,7 @@ describe('extractUsage', () => {
       outputTokens: 6,
       freshInputTokens: 310,    // 15926 - 15616, NOT 15926
       cachedInputTokens: 15616,
+      cacheWriteInputTokens: 0,
     });
   });
 
@@ -193,6 +200,7 @@ describe('extractUsage', () => {
       outputTokens: 1,
       freshInputTokens: 23,
       cachedInputTokens: 15000,
+      cacheWriteInputTokens: 0,
     });
   });
 
@@ -209,6 +217,118 @@ describe('extractUsage', () => {
     });
     expect(result.freshInputTokens).toBe(200);   // 1000 - 800
     expect(result.cachedInputTokens).toBe(800);
+  });
+});
+
+describe('extractUsage cache writes', () => {
+  it('splits Anthropic cache writes from fresh input and cache reads', () => {
+    expect(extractUsage({
+      usage: { input_tokens: 100, cache_read_input_tokens: 50, cache_creation_input_tokens: 30, output_tokens: 7 },
+    })).toEqual({ inputTokens: 180, outputTokens: 7, freshInputTokens: 100, cachedInputTokens: 50, cacheWriteInputTokens: 30 });
+  });
+
+  it('sums the per-TTL cache_creation counts when the scalar is absent', () => {
+    expect(extractUsage({
+      usage: { input_tokens: 100, cache_creation: { ephemeral_5m_input_tokens: 20, ephemeral_1h_input_tokens: 10 } },
+    })).toEqual({ inputTokens: 130, outputTokens: 0, freshInputTokens: 100, cachedInputTokens: 0, cacheWriteInputTokens: 30 });
+  });
+
+  it('ignores cache_creation keys that are not per-TTL input counts', () => {
+    const result = extractUsage({
+      usage: { input_tokens: 100, cache_creation: { ephemeral_5m_input_tokens: 20, total: 999, ephemeral_1h_output_tokens: 5 } },
+    });
+    expect(result.cacheWriteInputTokens).toBe(20);
+    expect(result.inputTokens).toBe(120);
+  });
+
+  it('takes the scalar cache_creation_input_tokens when it and the sub-object disagree', () => {
+    expect(extractUsage({
+      usage: {
+        input_tokens: 100,
+        cache_creation_input_tokens: 30,
+        cache_creation: { ephemeral_5m_input_tokens: 70, ephemeral_1h_input_tokens: 70 },
+      },
+    })).toEqual({ inputTokens: 130, outputTokens: 0, freshInputTokens: 100, cachedInputTokens: 0, cacheWriteInputTokens: 30 });
+  });
+
+  it('reads prompt_tokens_details.cache_write_tokens as a part of prompt_tokens', () => {
+    expect(extractUsage({
+      usage: { prompt_tokens: 802, completion_tokens: 3, prompt_tokens_details: { cached_tokens: 0, cache_write_tokens: 770 } },
+    })).toEqual({ inputTokens: 802, outputTokens: 3, freshInputTokens: 32, cachedInputTokens: 0, cacheWriteInputTokens: 770 });
+  });
+
+  it('never reads the cached_creation_tokens alias', () => {
+    expect(extractUsage({
+      usage: { prompt_tokens: 802, prompt_tokens_details: { cached_tokens: 0, cached_creation_tokens: 770 } },
+    })).toEqual({ inputTokens: 802, outputTokens: 0, freshInputTokens: 802, cachedInputTokens: 0, cacheWriteInputTokens: 0 });
+    // With both, the write count is read once, from cache_write_tokens.
+    expect(extractUsage({
+      usage: { prompt_tokens: 802, prompt_tokens_details: { cached_tokens: 0, cache_write_tokens: 770, cached_creation_tokens: 770 } },
+    }).cacheWriteInputTokens).toBe(770);
+  });
+
+  it('reads input_tokens_details.cache_write_tokens in the Responses subset shape', () => {
+    expect(extractUsage({
+      response: { usage: { input_tokens: 1000, input_tokens_details: { cached_tokens: 600, cache_write_tokens: 300 }, output_tokens: 5 } },
+    })).toEqual({ inputTokens: 1000, outputTokens: 5, freshInputTokens: 100, cachedInputTokens: 600, cacheWriteInputTokens: 300 });
+  });
+
+  it('leaves OpenAI Chat and Responses usage with only cached_tokens unchanged', () => {
+    expect(extractUsage({ usage: { prompt_tokens: 1000, prompt_tokens_details: { cached_tokens: 800 } } }))
+      .toEqual({ inputTokens: 1000, outputTokens: 0, freshInputTokens: 200, cachedInputTokens: 800, cacheWriteInputTokens: 0 });
+    expect(extractUsage({ response: { usage: { input_tokens: 1000, input_tokens_details: { cached_tokens: 750 } } } }))
+      .toEqual({ inputTokens: 1000, outputTokens: 0, freshInputTokens: 250, cachedInputTokens: 750, cacheWriteInputTokens: 0 });
+  });
+
+  it('clamps a cache_write_tokens above the uncached part of the total', () => {
+    expect(extractUsage({
+      usage: { prompt_tokens: 1000, prompt_tokens_details: { cached_tokens: 800, cache_write_tokens: 500 } },
+    })).toEqual({ inputTokens: 1000, outputTokens: 0, freshInputTokens: 0, cachedInputTokens: 800, cacheWriteInputTokens: 200 });
+  });
+
+  it('does not read input_tokens_details.cache_write_tokens outside the subset shape', () => {
+    // No cached_tokens and no prompt_tokens: Anthropic-style separate shape, where this field means nothing.
+    expect(extractUsage({
+      usage: { input_tokens: 100, input_tokens_details: { cache_write_tokens: 40 } },
+    })).toEqual({ inputTokens: 100, outputTokens: 0, freshInputTokens: 100, cachedInputTokens: 0, cacheWriteInputTokens: 0 });
+  });
+
+  it('does not read the Anthropic scalar in the subset shape', () => {
+    expect(extractUsage({
+      usage: { prompt_tokens: 500, prompt_tokens_details: { cached_tokens: 100 }, cache_creation_input_tokens: 200 },
+    })).toEqual({ inputTokens: 500, outputTokens: 0, freshInputTokens: 400, cachedInputTokens: 100, cacheWriteInputTokens: 0 });
+  });
+
+  it('keeps input equal to fresh + cached + cache writes for every shape', () => {
+    const fixtures: Record<string, unknown>[] = [
+      {},
+      { usage: { prompt_tokens: 100, completion_tokens: 50 } },
+      { usage: { input_tokens: 100, output_tokens: 50 } },
+      { usage: { prompt_tokens: 1000, prompt_tokens_details: { cached_tokens: 800 } } },
+      { usage: { input_tokens: 200, cache_read_input_tokens: 800 } },
+      { usage: { input_tokens: 150, prompt_cache_hit_tokens: 600 } },
+      { usage: { input_tokens: 150, cache_creation_input_tokens: 50, cache_read_input_tokens: 600 } },
+      { usage: { prompt_tokens: 50, prompt_tokens_details: { cached_tokens: 100 } } },
+      { usage: { prompt_tokens: 50, prompt_tokens_details: { cached_tokens: 100, cache_write_tokens: 30 } } },
+      { response: { usage: { input_tokens: 22, input_tokens_details: { cached_tokens: 0 } } } },
+      { usage: { prompt_tokens: 15926, prompt_tokens_details: { cached_tokens: 15616 }, cache_read_input_tokens: 15616 } },
+      { message: { usage: { input_tokens: 23, cache_creation_input_tokens: 0, cache_read_input_tokens: 15000 } } },
+      { usage: { input_tokens: 100, cache_read_input_tokens: 50, cache_creation_input_tokens: 30 } },
+      { usage: { input_tokens: 100, cache_creation: { ephemeral_5m_input_tokens: 20, ephemeral_1h_input_tokens: 10 } } },
+      { usage: { input_tokens: 100, cache_creation_input_tokens: 30, cache_creation: { ephemeral_5m_input_tokens: 70 } } },
+      { usage: { prompt_tokens: 802, prompt_tokens_details: { cached_tokens: 0, cache_write_tokens: 770, cached_creation_tokens: 770 } } },
+      { usage: { prompt_tokens: 1000, prompt_tokens_details: { cached_tokens: 800, cache_write_tokens: 500 } } },
+      { usage: { input_tokens: 100, input_tokens_details: { cache_write_tokens: 40 } } },
+      { usage: { input_tokens: -5, cache_creation_input_tokens: -3, cache_read_input_tokens: Number.NaN } },
+      { usage: { input_tokens: 10.7, cache_creation_input_tokens: 2.2, cache_read_input_tokens: '4' } },
+    ];
+    for (const fixture of fixtures) {
+      const usage = extractUsage(fixture);
+      expect(usage.inputTokens, JSON.stringify(fixture)).toBe(usage.freshInputTokens + usage.cachedInputTokens + usage.cacheWriteInputTokens);
+      for (const count of [usage.inputTokens, usage.freshInputTokens, usage.cachedInputTokens, usage.cacheWriteInputTokens, usage.outputTokens]) {
+        expect(Number.isSafeInteger(count) && count >= 0, JSON.stringify(fixture)).toBe(true);
+      }
+    }
   });
 });
 

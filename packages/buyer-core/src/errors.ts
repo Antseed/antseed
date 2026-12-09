@@ -7,6 +7,8 @@ const ERROR_CODES = [
   'buyer-deposits-insufficient', 'buyer-reserve-topup-timeout', 'buyer-transport-closed',
   'buyer-tee-connection-changed', 'invalid-spending-auth-header',
   'chain-rpc-unavailable', 'peer-not-authorized', 'peer-protocol-violation',
+  /** The seller's token prices can't be turned into an exact cost, so the request isn't sent to it. */
+  'pricing-unusable',
 ] as const;
 
 export type AntseedErrorCode = (typeof ERROR_CODES)[number];

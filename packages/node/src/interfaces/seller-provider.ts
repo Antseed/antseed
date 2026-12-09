@@ -1,13 +1,24 @@
 import type { SerializedHttpRequest, SerializedHttpResponse, SerializedHttpResponseChunk } from '../types/http.js';
 import type { ServiceApiProtocol } from '../types/service-api.js';
 import type { ServiceUnitBillingModelsV1 } from '../types/billing.js';
-import type { ServiceCapabilities, ServiceHealth } from '../discovery/peer-metadata.js';
+import type { ContextPricingTier, ServiceCapabilities, ServiceHealth } from '../discovery/peer-metadata.js';
 
 export interface ProviderTokenPricingUsdPerMillion {
   inputUsdPerMillion: number;
   outputUsdPerMillion: number;
   /** Price per million cached input tokens. Defaults to inputUsdPerMillion if not set. */
   cachedInputUsdPerMillion?: number;
+  /**
+   * Price per million cache-write input tokens. Defaults to inputUsdPerMillion
+   * if not set. Service pricing only: provider defaults never carry it.
+   */
+  cacheWriteUsdPerMillion?: number;
+  /**
+   * Long-context price levels, strictly ascending by `aboveInputTokens`. The
+   * highest tier below a request's total input prices all of its tokens.
+   * Service pricing only: provider defaults never carry them.
+   */
+  contextTiers?: readonly ContextPricingTier[];
 }
 
 export interface ProviderPricing {

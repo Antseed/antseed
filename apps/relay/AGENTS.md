@@ -16,6 +16,7 @@ The relay that lets a browser buyer (`packages/web-sdk`) reach an unmodified sel
 | It dials only peers in the cache, so it is never an open TCP proxy. Unknown peer is 404, malformed id 400. | `src/server.test.ts` |
 | Discovered addresses are attacker-announced: private ranges are refused at upgrade and again at DNS resolution (no rebinding). Only static, operator-configured sellers skip the guard. | `src/server.test.ts` (address guard and dial cases) |
 | `/metrics` holds no client IPs, seller ids, SDP or ICE data. | `src/server.test.ts` ("privacy-safe aggregate metrics") |
+| `/sellers` leaves out services with a cache-write price or long-context tiers (and a seller left with no provider) unless the client sends `?tokenPricingExt=1`, because older web SDKs can't price them. | `src/server.test.ts` ("extended token pricing") |
 | Behind a TLS terminator with `RELAY_TRUST_PROXY=1`, the per-IP cap keys on the last `X-Forwarded-For` entry. | `src/server.test.ts` |
 
 ## Connections

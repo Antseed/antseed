@@ -1024,3 +1024,139 @@ test('announcedPricedServices counts unit prices set in the seller config (image
     ['qwen-image'],
   );
 });
+
+/* ── Cache-write prices and context tiers (D10, metadata v20) ─────────── */
+
+import { tryComputeTokenCostUsdc, type Provider } from '@antseed/node';
+import { getMetadataCodec } from '@antseed/node/discovery';
+import { applyServicePricingExtensions, extendedMetadataSizeProblem } from './service-pricing-ext.js';
+
+const TIERS = [
+  { aboveInputTokens: 200_000, inputUsdPerMillion: 6, outputUsdPerMillion: 22.5, cachedInputUsdPerMillion: 0.6 },
+  { aboveInputTokens: 1_000_000, inputUsdPerMillion: 12, outputUsdPerMillion: 30, cacheWriteUsdPerMillion: 15 },
+];
+
+/** A plugin on an older provider-core: its parser keeps the three flat prices only. */
+function oldParserPricing(raw: string): NonNullable<Provider['pricing']['services']> {
+  const parsed = JSON.parse(raw) as Record<string, { inputUsdPerMillion: number; outputUsdPerMillion: number; cachedInputUsdPerMillion?: number }>;
+  return Object.fromEntries(Object.entries(parsed).map(([id, p]) => [id, {
+    inputUsdPerMillion: p.inputUsdPerMillion,
+    outputUsdPerMillion: p.outputUsdPerMillion,
+    ...(p.cachedInputUsdPerMillion !== undefined ? { cachedInputUsdPerMillion: p.cachedInputUsdPerMillion } : {}),
+  }]));
+}
+
+function tieredSellerConfig() {
+  const config = createDefaultConfig();
+  config.seller.providers = {
+    open: {
+      plugin: 'openai',
+      defaults: { inputUsdPerMillion: 1, outputUsdPerMillion: 2, cacheWriteUsdPerMillion: 1.25 },
+      services: {
+        'qwen3-coder': { pricing: { inputUsdPerMillion: 3, outputUsdPerMillion: 15, cacheWriteUsdPerMillion: 3.75, contextTiers: TIERS } },
+        'glm-5': {},
+        'kimi-k2': { pricing: { inputUsdPerMillion: 0.5, outputUsdPerMillion: 2 } },
+      },
+    },
+  };
+  return config;
+}
+
+function stubProvider(services: string[], pricing: Provider['pricing']): Provider {
+  return { name: 'open', services, pricing, maxConcurrency: 4 } as unknown as Provider;
+}
+
+test('buildSellerPluginRuntimeEnv sends extended pricing for every listed service that has it, and flat pricing as before', () => {
+  const env = buildSellerPluginRuntimeEnv(tieredSellerConfig().seller, 'open');
+  assert.deepEqual(JSON.parse(env['ANTSEED_SERVICE_PRICING_JSON']!), {
+    'qwen3-coder': { inputUsdPerMillion: 3, outputUsdPerMillion: 15, cacheWriteUsdPerMillion: 3.75, contextTiers: TIERS },
+    // Inherits extended defaults, so it gets an entry of its own (the wire carries them per service).
+    'glm-5': { inputUsdPerMillion: 1, outputUsdPerMillion: 2, cacheWriteUsdPerMillion: 1.25 },
+    'kimi-k2': { inputUsdPerMillion: 0.5, outputUsdPerMillion: 2 },
+  });
+  assert.equal(env['ANTSEED_INPUT_USD_PER_MILLION'], '1');
+});
+
+test('the CLI writes cache-write prices and tiers onto a plugin whose parser drops them, and they bill', () => {
+  const seller = tieredSellerConfig().seller;
+  const env = buildSellerPluginRuntimeEnv(seller, 'open');
+  const provider = stubProvider(['qwen3-coder', 'glm-5', 'kimi-k2'], {
+    defaults: { inputUsdPerMillion: 1, outputUsdPerMillion: 2 },
+    services: oldParserPricing(env['ANTSEED_SERVICE_PRICING_JSON']!),
+  });
+  assert.deepEqual(applyServicePricingExtensions('open', seller.providers['open']!, provider), []);
+  assert.deepEqual(provider.pricing.services!['qwen3-coder'], { inputUsdPerMillion: 3, outputUsdPerMillion: 15, cacheWriteUsdPerMillion: 3.75, contextTiers: TIERS });
+  assert.deepEqual(provider.pricing.services!['glm-5'], { inputUsdPerMillion: 1, outputUsdPerMillion: 2, cacheWriteUsdPerMillion: 1.25 });
+  assert.deepEqual(provider.pricing.services!['kimi-k2'], { inputUsdPerMillion: 0.5, outputUsdPerMillion: 2 });
+  // Billed at the second tier: 300k fresh input at $6/M and 1k output at $22.5/M.
+  assert.equal(tryComputeTokenCostUsdc({ freshInputTokens: 300_000, cachedInputTokens: 0, cacheWriteInputTokens: 0, outputTokens: 1_000 }, provider.pricing.services!['qwen3-coder']!), 1_822_500n);
+  // Announced: the v20 document carries them and decodes back.
+  const metadata = {
+    peerId: 'a'.repeat(40), version: 20, region: 'unknown', timestamp: 1, signature: '0'.repeat(130),
+    providers: [{ provider: 'open', services: provider.services, defaultPricing: provider.pricing.defaults, servicePricing: provider.pricing.services, maxConcurrency: 4, currentLoad: 0 }],
+  };
+  const codec = getMetadataCodec(20);
+  const body = codec.encodeBody(metadata as never);
+  const decoded = codec.decode(new Uint8Array([...body, ...new Uint8Array(65)]));
+  // Prices travel as f32.
+  const asF32 = (tier: object) => Object.fromEntries(Object.entries(tier as Record<string, number>).map(([key, value]) => [key, key === 'aboveInputTokens' ? value : Math.fround(value)]));
+  assert.deepEqual(decoded.providers[0]!.servicePricing?.['qwen3-coder']?.contextTiers, TIERS.map(asF32));
+});
+
+test('the CLI removes extensions a plugin parsed for a service the config prices flat', () => {
+  const seller = tieredSellerConfig().seller;
+  const provider = stubProvider(['kimi-k2'], {
+    defaults: { inputUsdPerMillion: 1, outputUsdPerMillion: 2 },
+    services: { 'kimi-k2': { inputUsdPerMillion: 0.5, outputUsdPerMillion: 2, contextTiers: TIERS } },
+  });
+  seller.providers['open']!.services = { 'kimi-k2': seller.providers['open']!.services['kimi-k2']! };
+  seller.providers['open']!.defaults = { inputUsdPerMillion: 1, outputUsdPerMillion: 2 };
+  assert.deepEqual(applyServicePricingExtensions('open', seller.providers['open']!, provider), []);
+  assert.deepEqual(provider.pricing.services!['kimi-k2'], { inputUsdPerMillion: 0.5, outputUsdPerMillion: 2 });
+});
+
+test('seller start fails when the plugin\'s pricing can\'t be written, or the plugin does not list the service', () => {
+  const seller = tieredSellerConfig().seller;
+  const frozen = stubProvider(['qwen3-coder', 'glm-5', 'kimi-k2'], Object.freeze({
+    defaults: { inputUsdPerMillion: 1, outputUsdPerMillion: 2 },
+    services: Object.freeze({}),
+  }) as Provider['pricing']);
+  const problems = applyServicePricingExtensions('open', seller.providers['open']!, frozen);
+  assert.ok(problems.some((problem) => /open\/qwen3-coder: the plugin's pricing is not writable/.test(problem)), problems.join('\n'));
+  const unlisted = stubProvider(['kimi-k2'], { defaults: { inputUsdPerMillion: 1, outputUsdPerMillion: 2 } });
+  assert.ok(applyServicePricingExtensions('open', seller.providers['open']!, unlisted)
+    .some((problem) => /open\/qwen3-coder: .*does not list "qwen3-coder"/.test(problem)));
+});
+
+test('seller start fails when the v20 metadata with extended prices is over the size limit', () => {
+  const tiers = [1, 2, 3, 4].map((n) => ({ aboveInputTokens: n * 100_000, inputUsdPerMillion: n + 1, outputUsdPerMillion: n + 2, cachedInputUsdPerMillion: 0.5, cacheWriteUsdPerMillion: n + 3 }));
+  const providers = [0, 1, 2].map((p) => {
+    const services = Array.from({ length: 500 }, (_, i) => `model-${p}-${i}-${'x'.repeat(48)}`);
+    return { ...stubProvider(services, {
+      defaults: { inputUsdPerMillion: 1, outputUsdPerMillion: 2 },
+      services: Object.fromEntries(services.map((id) => [id, { inputUsdPerMillion: 1, outputUsdPerMillion: 2, cacheWriteUsdPerMillion: 2.5, contextTiers: tiers }])),
+    }), name: `open-${p}` } as Provider;
+  });
+  assert.match(extendedMetadataSizeProblem(providers) ?? '', /above the 131072-byte limit/);
+  // A seller well within the limit, or with no extended prices, passes.
+  assert.equal(extendedMetadataSizeProblem(providers.slice(0, 1).map((provider) => ({ ...provider, services: provider.services.slice(0, 10), pricing: { defaults: provider.pricing.defaults, services: Object.fromEntries(Object.entries(provider.pricing.services!).slice(0, 10)) } }))), null);
+  assert.equal(extendedMetadataSizeProblem([stubProvider(['kimi-k2'], { defaults: { inputUsdPerMillion: 1, outputUsdPerMillion: 2 } })]), null);
+  assert.match(extendedMetadataSizeProblem(providers) ?? '', /Service health and performance add more bytes at run time/);
+});
+
+test('extended metadata that cannot be encoded stops the seller with the encoder\'s reason', () => {
+  const unencodable = stubProvider(['qwen3-coder'], {
+    defaults: { inputUsdPerMillion: 1, outputUsdPerMillion: 2 },
+    services: {
+      // Six tiers, more than the format carries: the announcer could only serve v19 without this service.
+      'qwen3-coder': {
+        inputUsdPerMillion: 3,
+        outputUsdPerMillion: 15,
+        contextTiers: Array.from({ length: 6 }, (_tier, index) => ({ aboveInputTokens: (index + 1) * 1_000, inputUsdPerMillion: 6, outputUsdPerMillion: 20 })),
+      },
+    },
+  });
+  const problem = extendedMetadataSizeProblem([unencodable]);
+  assert.ok(problem, 'an encoding failure is reported, never passed over');
+  assert.match(problem!, /^The seller's metadata with cache-write and context-tier prices can't be encoded \(.+\), so buyers would not see those services/);
+});

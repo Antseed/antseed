@@ -309,7 +309,9 @@ export class AntseedWebClient {
   }
 
   async sellers(): Promise<SellerSummary[]> {
-    const res = await fetch(`${this.options.relayUrl.replace(/\/$/, '')}/sellers`);
+    // Opt in to services with a cache-write price or long-context tiers: this
+    // buyer prices them, and a relay hides them from clients that don't ask.
+    const res = await fetch(`${this.options.relayUrl.replace(/\/$/, '')}/sellers?tokenPricingExt=1`);
     if (!res.ok) throw new Error(`relay /sellers failed: ${res.status}`);
     const body = (await res.json()) as {
       peers: PeerMetadata[];

@@ -41,13 +41,17 @@ import type {
   SerializedHttpResponse,
 } from './types/http.js';
 import {
-  computeCostUsdc,
+  estimateMaxTokenCostUsdc,
   estimateTokensFromBytesSampled,
+  hasTokenPricingExtension,
+  normalizeTokenPricing,
+  tryComputeTokenCostUsdc,
 } from './payments/pricing.js';
 import { debugLog, debugWarn, isContentFreeLogging } from './utils/debug.js';
 import { formatRpcErrorForLog } from './payments/rpc-error-log.js';
 import {
   CONNECTION_CAPABILITY_RESPONSE_AUTH_V1,
+  CONNECTION_CAPABILITY_TOKEN_PRICING_EXT_V1,
   DEFAULT_FIRST_SIGN_CAP,
   DEFAULT_TOP_UP_SETTLED_THRESHOLD_BPS,
   computeOneOffChannelPlan,
@@ -128,7 +132,9 @@ export function assertSameNameUpstreamsAgree(providers: readonly Provider[]): vo
     for (const service of provider.services) {
       const video = provider.serviceApiProtocols?.[service]?.some(isNativeVideoProtocol) ?? false;
       const announced = canonicalJson({
-        pricing: provider.pricing.services?.[service] ?? provider.pricing.defaults,
+        // Normalised, so an explicit cache-write price equal to the input price
+        // matches one left out; context tiers compare in their order.
+        pricing: normalizeTokenPricing(provider.pricing.services?.[service] ?? provider.pricing.defaults),
         protocols: [...(provider.serviceApiProtocols?.[service] ?? [])].sort(),
         unitBilling: provider.serviceUnitBillingModels?.[service] ?? null,
         capabilities: comparableCapabilities(provider.serviceCapabilities?.[service]),
@@ -309,6 +315,8 @@ export class SellerRequestHandler {
   private _metadataRefreshTimer: ReturnType<typeof setTimeout> | null = null;
   /** Request bodies in memory on every connection: uploads still arriving and requests being served. */
   private readonly _inFlightRequestBytes: ByteBudget;
+  /** Services whose token pricing could not price a served request, logged once each. */
+  private readonly _unpriceableServicesLogged = new Set<string>();
 
   constructor(deps: SellerRequestHandlerDeps) {
     this._deps = deps;
@@ -518,6 +526,15 @@ export class SellerRequestHandler {
 
 
       const requestPricing = this.resolveProviderPricing(provider, request);
+      // A buyer that can't price cache writes or long-context tiers would reject
+      // every claim for such a service (or underpay it): refuse it before any
+      // billing, admission or payment step. This also covers an old buyer that
+      // pins the service without having seen it in metadata.
+      if (hasTokenPricingExtension(requestPricing) && !conn.hasRemoteCapability(CONNECTION_CAPABILITY_TOKEN_PRICING_EXT_V1)) {
+        this._sendJsonError(mux, request.requestId, 400, 'pricing_upgrade_required',
+          'This service uses cache-write or long-context pricing, which this buyer does not support. Update the buyer to use it.');
+        return;
+      }
       let requestBilling: SellerBillingContext | null;
       let unitBillingModel: UnitBillingModelV1 | undefined;
       try {
@@ -1091,7 +1108,7 @@ export class SellerRequestHandler {
       let responseForAuth: SerializedHttpResponse | null = null;
       let streamAuthStatusCode = 0;
       let streamAuthHeaders: Record<string, string> | null = null;
-      let responseUsage: import('./utils/response-usage.js').ResponseUsage = { inputTokens: 0, outputTokens: 0, freshInputTokens: 0, cachedInputTokens: 0 };
+      let responseUsage: import('./utils/response-usage.js').ResponseUsage = { inputTokens: 0, outputTokens: 0, freshInputTokens: 0, cachedInputTokens: 0, cacheWriteInputTokens: 0 };
       let billingUsageReport: UnitBillingUsageReportV1 | null = null;
       let unitCostUsdc = 0n;
       // Hold the channel open for the whole billable span — provider call,
@@ -1312,7 +1329,7 @@ export class SellerRequestHandler {
         // A failed request is never charged: the buyer got an error, not an answer,
         // even when the error body carries a usage figure or a unit adapter prices it.
         if (statusCode >= 400) {
-          responseUsage = { inputTokens: 0, outputTokens: 0, freshInputTokens: 0, cachedInputTokens: 0 };
+          responseUsage = { inputTokens: 0, outputTokens: 0, freshInputTokens: 0, cachedInputTokens: 0, cacheWriteInputTokens: 0 };
           unitCostUsdc = 0n;
         }
 
@@ -1350,12 +1367,13 @@ export class SellerRequestHandler {
         // The buyer validates the cost independently and responds with SpendingAuth.
         if (spm && isBillable) {
           const usage = responseUsage;
-          const tokenCostUsdc = computeCostUsdc(
-            usage.freshInputTokens,
-            usage.outputTokens,
-            requestPricing,
-            usage.cachedInputTokens,
-          );
+          // Pricing is validated at start and announce, so this is never null in
+          // practice; if it is, the request is billed 0 rather than left to throw.
+          let tokenCostUsdc = tryComputeTokenCostUsdc(usage, requestPricing);
+          if (tokenCostUsdc === null) {
+            this._logUnpriceableOnce(provider.name, requestedModel);
+            tokenCostUsdc = 0n;
+          }
           const costUsdc = tokenCostUsdc + unitCostUsdc;
           // Only the channel that admitted this request, never one that replaced it.
           const current = spm.getChannelByPeer(buyerPeerId);
@@ -1382,7 +1400,10 @@ export class SellerRequestHandler {
               inputTokens: String(usage.inputTokens),
               outputTokens: String(usage.outputTokens),
               cachedInputTokens: String(usage.cachedInputTokens),
-              freshInputTokens: String(usage.freshInputTokens),
+              // Legacy meaning on the wire: every input token but cache reads,
+              // writes included. `cacheWriteInputTokens` says how many were writes.
+              freshInputTokens: String(usage.freshInputTokens + usage.cacheWriteInputTokens),
+              ...(usage.cacheWriteInputTokens > 0 ? { cacheWriteInputTokens: String(usage.cacheWriteInputTokens) } : {}),
               service: this._extractRequestedService(request) ?? undefined,
               billingUsage: billingUsageReport ?? undefined,
             }, buyerPeerId, 'post-response');
@@ -1421,7 +1442,7 @@ export class SellerRequestHandler {
       } finally {
         this.adjustProviderLoad(provider.name, -1);
         if (isBillable) spm!.endBillableRequest(buyerPeerId);
-        const reportedUsage = responseUsage.freshInputTokens + responseUsage.outputTokens;
+        const reportedUsage = responseUsage.freshInputTokens + responseUsage.cacheWriteInputTokens + responseUsage.outputTokens;
         // A served answer with no usage figure, reported or estimated, counts as what was reserved for it.
         usageHold.tokens = statusCode < 400 && reportedUsage + responseUsage.cachedInputTokens === 0 ? usageHold.estimate : reportedUsage;
       }
@@ -1827,6 +1848,14 @@ export class SellerRequestHandler {
     return provider;
   }
 
+  private _logUnpriceableOnce(providerName: string, service: string): void {
+    const key = sameNameServiceKey(providerName, service);
+    if (this._unpriceableServicesLogged.has(key)) return;
+    this._unpriceableServicesLogged.add(key);
+    console.error(`[SellerHandler] The token pricing of ${providerName}/${service} cannot price a served request; it is billed 0. Check the service's prices.`);
+  }
+
+  /** The service's own pricing, whole (cache-write price and tiers included), else the provider defaults. */
   resolveProviderPricing(
     provider: Provider,
     request: SerializedHttpRequest,
@@ -2029,8 +2058,12 @@ export class SellerRequestHandler {
     }
 
     const inputTokens = this._estimatedPromptTokens(request);
+    // An upper bound: every input token at the worst level's input or
+    // cache-write price, whichever is higher.
+    const cost = estimateMaxTokenCostUsdc(inputTokens, maxOutputTokens, pricing);
+    if (cost === null) throw new Error('its token prices cannot be priced exactly');
     return {
-      cost: computeCostUsdc(inputTokens, maxOutputTokens, pricing),
+      cost,
       inputTokens,
       maxOutputTokens,
     };
@@ -2280,10 +2313,11 @@ function concatBytes(parts: Uint8Array[]): Uint8Array {
   return out;
 }
 
-/** What the seller charges for these tokens, in USD: `computeCostUsdc` before rounding to USDC units. */
-function tokenCostUsd(usage: ResponseUsage, pricing: ProviderTokenPricing): number {
-  const cachedPrice = pricing.cachedInputUsdPerMillion ?? pricing.inputUsdPerMillion;
-  return (usage.freshInputTokens * pricing.inputUsdPerMillion
-    + usage.cachedInputTokens * cachedPrice
-    + usage.outputTokens * pricing.outputUsdPerMillion) / 1_000_000;
+/**
+ * What the seller charges for these tokens, in USD: the exact USDC cost billing
+ * uses. Undefined when the pricing can't price them, and the body then shows no cost.
+ */
+function tokenCostUsd(usage: ResponseUsage, pricing: ProviderTokenPricing): number | undefined {
+  const cost = tryComputeTokenCostUsdc(usage, pricing);
+  return cost === null ? undefined : Number(cost) / 1_000_000;
 }

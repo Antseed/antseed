@@ -16,6 +16,8 @@ import type { Duplex } from 'node:stream';
 import { WebSocketServer, createWebSocketStream, type WebSocket } from 'ws';
 import { guardedLookup, isForbiddenIp } from './address-guard.js';
 import type { SellerCache, SellerEndpoint } from './seller-cache.js';
+import { withoutExtendedTokenPricing } from '@antseed/node/discovery';
+import type { PeerMetadata } from '@antseed/node';
 
 export interface RelayServerConfig {
   port: number;
@@ -119,8 +121,14 @@ export class RelayServer {
       return;
     }
     if (url.pathname === '/sellers') {
+      const snapshot = this.cache.snapshot();
+      // Services with a cache-write price or long-context tiers are shown only to
+      // clients that ask for them: an older browser buyer can't price them.
+      const body = url.searchParams.get('tokenPricingExt') === '1'
+        ? snapshot
+        : { ...snapshot, peers: withoutExtendedPricedServices(snapshot.peers) };
       res.writeHead(200, { 'content-type': 'application/json', ...corsHeaders() });
-      res.end(JSON.stringify(this.cache.snapshot()));
+      res.end(JSON.stringify(body));
       return;
     }
     res.writeHead(404, corsHeaders()).end();
@@ -264,4 +272,22 @@ function corsHeaders(): Record<string, string> {
 function rejectUpgrade(socket: Duplex, status: number, reason: string): void {
   socket.write(`HTTP/1.1 ${status} ${reason}\r\nConnection: close\r\n\r\n`);
   socket.destroy();
+}
+
+/**
+ * `peers` without the services that need extended token pricing, and without a
+ * peer left with no provider by that. The web SDK does not verify signatures,
+ * so the edited documents are fine to serve.
+ */
+export function withoutExtendedPricedServices(peers: PeerMetadata[]): PeerMetadata[] {
+  const kept: PeerMetadata[] = [];
+  for (const peer of peers) {
+    if (!Array.isArray(peer.providers) || peer.providers.length === 0) {
+      kept.push(peer);
+      continue;
+    }
+    const visible = withoutExtendedTokenPricing(peer);
+    if (visible.providers.length > 0) kept.push(visible);
+  }
+  return kept;
 }

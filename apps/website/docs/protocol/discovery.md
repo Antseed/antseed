@@ -73,7 +73,7 @@ Each seller runs an HTTP server exposing `GET /metadata` which returns JSON-seri
 ```json title="metadata structure"
 {
   "peerId": "<peerId>",
-  "version": 16,
+  "version": 20,
   "displayName": "Example Inference",
   "publicAddress": "peer.example.com:6882",
   "providers": [{
@@ -85,7 +85,15 @@ Each seller runs an HTTP server exposing `GET /metadata` which returns JSON-seri
       "outputUsdPerMillion": 2.5
     },
     "servicePricing": {
-      "kimi-k2.6": { "inputUsdPerMillion": 0.6, "cachedInputUsdPerMillion": 0.06, "outputUsdPerMillion": 2.5 },
+      "kimi-k2.6": {
+        "inputUsdPerMillion": 0.6,
+        "cachedInputUsdPerMillion": 0.06,
+        "cacheWriteUsdPerMillion": 0.75,
+        "outputUsdPerMillion": 2.5,
+        "contextTiers": [
+          { "aboveInputTokens": 128000, "inputUsdPerMillion": 1.2, "cachedInputUsdPerMillion": 0.12, "outputUsdPerMillion": 5 }
+        ]
+      },
       "deepseek-v4-flash": { "inputUsdPerMillion": 0.25, "cachedInputUsdPerMillion": 0.025, "outputUsdPerMillion": 1 }
     },
     "serviceCategories": {
@@ -125,6 +133,8 @@ Each seller runs an HTTP server exposing `GET /metadata` which returns JSON-seri
 
 Recommended category tags: `privacy`, `legal`, `uncensored`, `coding`, `finance`, `tee` (custom tags are allowed).
 
+From metadata v20, a service's own pricing may add `cacheWriteUsdPerMillion`, the price of input written to the prompt cache, and `contextTiers`, up to 4 higher price levels for long requests. A request's total input is its fresh input plus cache reads plus cache writes. The highest tier whose `aboveInputTokens` is strictly below that total prices every token of the request; otherwise the base prices do. In the example, a request with 128,001 input tokens pays 1.2 USD per million for input and 5 for output. A missing cached or cache-write price falls back to the input price of the same level. `defaultPricing` never carries these fields, and a service with them must be listed in `services` and have a paid base price. Sellers set them in their [configuration](/docs/provide/config#cache-write-and-long-context-pricing).
+
 Metadata v11 added `serviceUnitBillingModels`; v12 adds `serviceCapabilities` and widens service catalog and service-map counts to support up to 512 entries. Image providers advertise `openai-images` and may attach an `output_images` billing model:
 
 ```json
@@ -154,7 +164,7 @@ Capability fields are optional; absence means unknown. `inputs` and `outputs` de
 
 Capabilities are hints, not enforced contracts. The buyer proxy performs one advisory check: when a peer announces `supportedParameters` for the routed service and the request body carries parameters outside that list, the proxy logs a warning and forwards the request unchanged. The upstream provider remains the authority on which parameters it accepts.
 
-Buyers accept metadata versions from 10 up to the newest version their release understands, and reject newer ones. Version 13 added `serviceHealth`, the seller's own health check result for each service, version 14 added `servicePerformance`, how each service served the seller's buyers in the last hour, and version 15 adds speech services (the `openai-audio-speech` protocol, the `input_characters` billing unit and a `speech` capability block; see [Speech services](/docs/provide/media#speech-services)), and version 16 adds video prices by aspect ratio and audio (`aspect_ratio` and `audio` match keys, and up to 64 components per billing model instead of 8; see [Prices by aspect ratio and audio](/docs/provide/media#prices-by-aspect-ratio-and-audio)), version 17 adds the `reference_video` match key (see [Reference videos](/docs/provide/media#reference-videos)), version 18 adds the `input_images` match key (see [Edit input images](/docs/provide/media#edit-input-images)), and version 19 adds the `reasoningEfforts` capability. The newest version is `METADATA_VERSION` in [`packages/protocol/src/peer-metadata.ts`](https://github.com/Antseed/antseed/blob/main/packages/protocol/src/peer-metadata.ts); it is 19 in current releases.
+Buyers accept metadata versions from 10 up to the newest version their release understands, and reject newer ones. Version 13 added `serviceHealth`, the seller's own health check result for each service, version 14 added `servicePerformance`, how each service served the seller's buyers in the last hour, and version 15 adds speech services (the `openai-audio-speech` protocol, the `input_characters` billing unit and a `speech` capability block; see [Speech services](/docs/provide/media#speech-services)), and version 16 adds video prices by aspect ratio and audio (`aspect_ratio` and `audio` match keys, and up to 64 components per billing model instead of 8; see [Prices by aspect ratio and audio](/docs/provide/media#prices-by-aspect-ratio-and-audio)), version 17 adds the `reference_video` match key (see [Reference videos](/docs/provide/media#reference-videos)), version 18 adds the `input_images` match key (see [Edit input images](/docs/provide/media#edit-input-images)), version 19 adds the `reasoningEfforts` capability, and version 20 adds cache-write prices and long-context price tiers. The newest version is `METADATA_VERSION` in [`packages/protocol/src/peer-metadata.ts`](https://github.com/Antseed/antseed/blob/main/packages/protocol/src/peer-metadata.ts); it is 20.
 
 ```json
 "serviceHealth": {
@@ -177,7 +187,7 @@ The seller measures these on its own buyer traffic over the last hour: every buy
 
 Buyers use these figures as their starting point for a seller they have not used yet. Without them, a new seller is assumed to succeed 80% of the time and to be as fast as the sellers the buyer has measured. With them, the buyer starts from the reported success rate (once it covers at least 10 requests, and never above 95%, since sellers grade themselves) and the reported speed. A seller reporting failures is tried after healthier ones from the first request. The buyer's own requests quickly outweigh what the seller reports.
 
-Buyers ask for the version they understand with the `x-antseed-metadata-version` request header. Sellers sign one document for each version they serve (`SERVED_METADATA_VERSIONS`, currently v12 to v19) and answer with the newest one the buyer understands; a buyer that sends no header gets v12, without the services that are failing. Each older document leaves out what its version can't carry, such as speech services before v15, video option prices before v16, or a service's reasoning effort list before v19 (the service itself stays).
+Buyers ask for the version they understand with the `x-antseed-metadata-version` request header. Sellers sign one document for each version they serve (`SERVED_METADATA_VERSIONS`, currently v12 to v20) and answer with the newest one the buyer understands; a buyer that sends no header gets v12, without the services that are failing. Each older document leaves out what its version can't carry, such as speech services before v15, video option prices before v16, a service's reasoning effort list before v19 (the service itself stays), or a service with a cache-write price or context tiers before v20 (the service is left out).
 
 `publicAddress` is optional. When present, buyers should prefer it over the raw host learned from the DHT announcement. This is intended for deployments where DHT traffic exits from one IP but buyers must connect to another address, such as a Kubernetes load balancer.
 

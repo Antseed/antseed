@@ -362,3 +362,62 @@ describe('parseStaticSellers', () => {
 });
 
 const sellerSockets: net.Socket[] = [];
+
+describe('RelayServer /sellers and extended token pricing', () => {
+  const MIXED_PEER = '11'.repeat(20);
+  const TIERS_ONLY_PEER = '12'.repeat(20);
+  const NO_PROVIDERS_PEER = '13'.repeat(20);
+  const tiers = [{ aboveInputTokens: 200_000, inputUsdPerMillion: 6, outputUsdPerMillion: 22.5 }];
+  let relay: RelayServer;
+  let relayPort: number;
+
+  beforeAll(async () => {
+    const cache = new SellerCache({ dht: false, pollIntervalMs: 60_000, staticSellers: [] });
+    const discovered = (cache as unknown as { discovered: Map<string, unknown> }).discovered;
+    const peer = (peerId: string, providers: unknown[]) => ({
+      peerId, version: 20, region: 'global', timestamp: Date.now(), signature: '00', publicAddress: '203.0.113.7:6882', providers,
+    });
+    discovered.set(MIXED_PEER, peer(MIXED_PEER, [{
+      provider: 'example', services: ['flat-model', 'long-model'], defaultPricing: { inputUsdPerMillion: 1, outputUsdPerMillion: 2 },
+      servicePricing: {
+        'flat-model': { inputUsdPerMillion: 1, outputUsdPerMillion: 2 },
+        'long-model': { inputUsdPerMillion: 3, outputUsdPerMillion: 15, cacheWriteUsdPerMillion: 3.75, contextTiers: tiers },
+      },
+      serviceCategories: { 'long-model': ['coding'] },
+      maxConcurrency: 1, currentLoad: 0,
+    }]));
+    discovered.set(TIERS_ONLY_PEER, peer(TIERS_ONLY_PEER, [{
+      provider: 'example', services: ['long-model'], defaultPricing: { inputUsdPerMillion: 1, outputUsdPerMillion: 2 },
+      servicePricing: { 'long-model': { inputUsdPerMillion: 3, outputUsdPerMillion: 15, contextTiers: tiers } },
+      maxConcurrency: 1, currentLoad: 0,
+    }]));
+    discovered.set(NO_PROVIDERS_PEER, peer(NO_PROVIDERS_PEER, []));
+    relay = new RelayServer(cache, { port: 0 });
+    await relay.start();
+    relayPort = relay.address().port;
+  });
+
+  afterAll(async () => {
+    await relay.stop();
+  });
+
+  type Body = { peers: Array<{ peerId: string; providers: Array<{ services: string[]; servicePricing?: Record<string, unknown>; serviceCategories?: Record<string, unknown> }> }> };
+  const sellers = async (query = '') => (await (await fetch(`http://127.0.0.1:${relayPort}/sellers${query}`)).json()) as Body;
+
+  it('hides services with a cache-write price or context tiers by default, and a peer left with none', async () => {
+    const body = await sellers();
+    expect(body.peers.map((peer) => peer.peerId).sort()).toEqual([MIXED_PEER, NO_PROVIDERS_PEER]);
+    const provider = body.peers.find((peer) => peer.peerId === MIXED_PEER)!.providers[0]!;
+    expect(provider.services).toEqual(['flat-model']);
+    expect(Object.keys(provider.servicePricing ?? {})).toEqual(['flat-model']);
+    expect(provider.serviceCategories).toBeUndefined();
+  });
+
+  it('shows them to a client that asks with ?tokenPricingExt=1', async () => {
+    const body = await sellers('?tokenPricingExt=1');
+    expect(body.peers.map((peer) => peer.peerId).sort()).toEqual([MIXED_PEER, TIERS_ONLY_PEER, NO_PROVIDERS_PEER]);
+    const provider = body.peers.find((peer) => peer.peerId === MIXED_PEER)!.providers[0]!;
+    expect(provider.services).toEqual(['flat-model', 'long-model']);
+    expect(provider.servicePricing?.['long-model']).toMatchObject({ cacheWriteUsdPerMillion: 3.75, contextTiers: tiers });
+  });
+});

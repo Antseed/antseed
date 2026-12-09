@@ -182,7 +182,7 @@ describe('reasoning token count read from a stream', () => {
     const usage = { prompt_tokens: 1000, completion_tokens: 300, total_tokens: 1300, prompt_tokens_details: { cached_tokens: 800 }, completion_tokens_details: { reasoning_tokens: 250 } };
     const sse = chatChunk([{ index: 0, delta: { role: 'assistant', content: 'Done.' }, finish_reason: null }])
       + chatChunk([{ index: 0, delta: {}, finish_reason: 'stop' }]) + chatChunk([], { usage }) + 'data: [DONE]\n\n';
-    expect(streamedUsage(CHAT, MESSAGES, sse)).toEqual({ input_tokens: 200, cache_read_input_tokens: 800, output_tokens: 300, output_tokens_details: { thinking_tokens: 250 } });
+    expect(streamedUsage(CHAT, MESSAGES, sse)).toEqual({ input_tokens: 200, cache_read_input_tokens: 800, cache_creation_input_tokens: 0, output_tokens: 300, output_tokens_details: { thinking_tokens: 250 } });
     expect(streamedUsage(CHAT, RESPONSES, sse)).toEqual({ input_tokens: 1000, output_tokens: 300, total_tokens: 1300, input_tokens_details: { cached_tokens: 800 }, output_tokens_details: { reasoning_tokens: 250 } });
   });
 
@@ -246,8 +246,8 @@ describe('a reasoning token count and the output total it belongs to', () => {
 });
 
 describe('the usage billing reads', () => {
-  it.each(PROTOCOLS)('is the same four counts for a %s answer, with or without a reasoning count', (protocol) => {
-    const expected = { inputTokens: 10, outputTokens: 300, freshInputTokens: 10, cachedInputTokens: 0 };
+  it.each(PROTOCOLS)('is the same five counts for a %s answer, with or without a reasoning count', (protocol) => {
+    const expected = { inputTokens: 10, outputTokens: 300, freshInputTokens: 10, cachedInputTokens: 0, cacheWriteInputTokens: 0 };
     expect(extractUsage(sellerJson(protocol, 250))).toEqual(expected);
     expect(extractUsage(sellerJson(protocol, undefined))).toEqual(expected);
   });

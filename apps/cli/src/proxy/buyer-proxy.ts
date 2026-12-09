@@ -221,6 +221,8 @@ import {
   routingServicePolicy,
   type PolicyPeerFacts,
 } from './route-policy.js'
+import { estimatedRequestInputTokens, requestLevelPrices, worstCaseOfferPrices } from './offer-pricing.js'
+import { buyerMaxPricingRejection } from './max-pricing.js'
 
 // Re-export for backward compatibility (used by tests and other consumers)
 export { selectCandidatePeersForRouting, type CandidatePeerRouteSelection } from './routing.js'
@@ -285,8 +287,10 @@ export interface BuyerProxyConfig {
   /** `buyer.minPeerReputation`, so gateway policies narrow under it (also enforced by the router plugin). */
   minPeerReputation?: number
   /**
-   * The effective `buyer.maxPricing.defaults` the router plugin enforces. Only recorded in
-   * buyer.state.json (`settings`), so `verifier run` can check it audits under the same limits.
+   * The effective `buyer.maxPricing.defaults`. The proxy enforces it itself, on every level
+   * of an offer (context tiers and cache-write prices included), before any router plugin
+   * judges a peer; the router plugin enforces it too. Also recorded in buyer.state.json
+   * (`settings`), so `verifier run` can check it audits under the same limits.
    */
   maxPricing?: TokenPricingUsdPerMillion
   /** `payments.maxReserveAmountUsdc` (USDC base units) each new payment channel reserves; recorded like `maxPricing`. */
@@ -1872,6 +1876,16 @@ export class BuyerProxy {
   }
 
   /**
+   * Why `buyer.maxPricing` refuses this peer for this request, or null. The
+   * proxy's own check, run before the router plugin's, on the worst level of
+   * the offer: an older or third-party router that compares base prices only
+   * can't let a context tier or a cache-write price past the caps.
+   */
+  private _maxPricingRejection(request: SerializedHttpRequest, peer: PeerInfo): string | null {
+    return this._maxPricing ? buyerMaxPricingRejection({ defaults: this._maxPricing }, request, peer) : null
+  }
+
+  /**
    * The buyer's hard limits (min reputation, required verifier), which judge
    * every request, pinned ones included.
    */
@@ -1926,14 +1940,18 @@ export class BuyerProxy {
     const freeBillingRoute = includeFreeOnly
       ? isOfferFreeByPrice(peer, offer, options.targetProtocol)
       : undefined
+    const worst = offer ? worstCaseOfferPrices(offer) : { input: null, output: null, cached: null, cacheWrite: null }
     return {
       peerId: peer.peerId,
       trustScore: modelTrust.trust,
       ...(modelTrust.cut ? { trustPenalty: diffTrustPenalty(modelTrust.raw) } : {}),
       reputation: score,
-      inputUsdPerMillion: offer?.inputUsdPerMillion ?? null,
-      outputUsdPerMillion: offer?.outputUsdPerMillion ?? null,
-      cachedInputUsdPerMillion: offer?.cachedInputUsdPerMillion ?? null,
+      // Caps judge the most an offer can charge: its worst context tier, and the
+      // cached and cache-write prices of the levels that advertise them.
+      inputUsdPerMillion: worst.input,
+      outputUsdPerMillion: worst.output,
+      cachedInputUsdPerMillion: worst.cached,
+      cacheWriteUsdPerMillion: worst.cacheWrite,
       imageUsdPerImage: imageOfferForRequest ? (offer.maxImageUsdPerImage ?? offer.minImageUsdPerImage ?? null) : null,
       ...(freeBillingRoute !== undefined ? { freeBillingRoute } : {}),
       unverifiedReason: this._unverifiedReason(peer),
@@ -2089,6 +2107,9 @@ export class BuyerProxy {
       }
       return cached
     }
+    // Estimated once, and only when an offer has token prices to pick a level from.
+    let inputTokenEstimate: number | null = null
+    const estimatedInputTokens = (): number => (inputTokenEstimate ??= estimatedRequestInputTokens(request.body))
     for (const peer of modelPeers) {
       const plan = modelPlans.get(peer.peerId)
         ?? resolvePeerRoutePlan(peer, requestProtocol, requestedService, explicitProvider, { voice, preferFreeRoutes: freeOnlyPlan, requiredParameters })
@@ -2114,13 +2135,15 @@ export class BuyerProxy {
       const requestForPolicy = routedRequestFor(plan.serviceId)
       // Price policy against the provider this route sends through, not the router's own pick.
       const policyRequest = withProviderHeader(requestForPolicy, plan.provider)
-      if (!peerAllowedByPolicy(policyRouter, policyRequest, peer)) {
-        verdict.reasons.push(buyerConfigReason(policyRouter?.explainPolicyRejection?.(policyRequest, peer) ?? 'outside buyer pricing/reputation limits'))
+      const capRejection = this._maxPricingRejection(policyRequest, peer)
+      if (capRejection !== null || !peerAllowedByPolicy(policyRouter, policyRequest, peer)) {
+        verdict.reasons.push(buyerConfigReason(capRejection ?? policyRouter?.explainPolicyRejection?.(policyRequest, peer) ?? 'outside buyer pricing/reputation limits'))
         continue
       }
       const nativeBillingReason = freeOnlyPlan
         ? this._nativeBillingExclusion(peer, policyRequest, plan.selection?.requiresTransform === true)
         : null
+      const requestLevel = requestLevelPrices(offer, estimatedInputTokens())
       routeCandidates.push({
         offer,
         peer,
@@ -2131,8 +2154,10 @@ export class BuyerProxy {
         reputation: normalizedModelReputationScore(peer) ?? -1,
         hasCachedInputPricing: offer.cachedInputUsdPerMillion !== undefined,
         hasDiffVerdict: hasLiveDiffVerdict(peer, plan.serviceId, this._now()),
-        inputUsdPerMillion: offer.inputUsdPerMillion ?? null,
-        outputUsdPerMillion: offer.outputUsdPerMillion ?? null,
+        // Ranked by the level this request is priced at (a long prompt reaches a
+        // seller's context tier), estimated the same way for every seller.
+        inputUsdPerMillion: requestLevel?.inputUsdPerMillion ?? offer.inputUsdPerMillion ?? null,
+        outputUsdPerMillion: requestLevel?.outputUsdPerMillion ?? offer.outputUsdPerMillion ?? null,
         minImageUsdPerImage: offer.minImageUsdPerImage ?? null,
         speechUsdPerCharacter: speechOfferUsdPerCharacter(offer),
       })
@@ -2163,7 +2188,7 @@ export class BuyerProxy {
       // Exclusions from the merged chain, reported per level: the gateway's
       // policy on raw trust, the buyer's preferences on the effective trust
       // its own automatic routing uses. (The buyer's hard limits were
-      // already applied by the router plugin above.) Excluded by the merged
+      // already applied above, by the proxy and the router plugin.) Excluded by the merged
       // policy exactly when excluded by either level.
       const buyerPreferences = this._buyerPreferencePolicy()
       const includeFreeOnlyPricing = isFreeOnlyPolicy(requestPolicy)
@@ -4863,7 +4888,8 @@ export class BuyerProxy {
       }
       // The router may only recommend destinations the buyer's own policies allow.
       const candidates = withServiceCatalogMemo(() => eligibleRouterCandidates(request, peers, requiredParameters, this._routingPreferences,
-        (policyRequest, peer) => peerAllowedByPolicy(this._node.router as BuyerPolicyRouter | null, policyRequest, peer)
+        (policyRequest, peer) => this._maxPricingRejection(policyRequest, peer) === null
+          && peerAllowedByPolicy(this._node.router as BuyerPolicyRouter | null, policyRequest, peer)
           && this._routerCandidateAllowedByRequestPolicy(requestPolicy, policyRequest, peer)
           && !isCoolingDown(this._peerHealth.get(peer.peerId), this._now()),
         { preferFreeRoutes: isFreeOnlyPolicy(requestPolicy) }))
@@ -5743,8 +5769,13 @@ export class BuyerProxy {
         }))
       }
     }
-    if (!peerAllowedByPolicy(policyRouter, pinnedRequest, selectedPeer)) {
-      log(`Pinned peer ${selectedPeer.peerId.slice(0, 12)}... filtered out by buyer routing policy`)
+    // Caps are judged against the provider this pin sends through.
+    const pinnedCapRejection = this._maxPricingRejection(
+      selectedPlan ? withProviderHeader(pinnedRequest, selectedPlan.provider) : pinnedRequest,
+      selectedPeer,
+    )
+    if (pinnedCapRejection !== null || !peerAllowedByPolicy(policyRouter, pinnedRequest, selectedPeer)) {
+      log(`Pinned peer ${selectedPeer.peerId.slice(0, 12)}... filtered out by buyer routing policy${pinnedCapRejection ? ` (${pinnedCapRejection})` : ''}`)
       return dispatchFailure(502, { 'content-type': 'text/plain' },
         `Pinned peer ${selectedPeer.peerId.slice(0, 12)}... is outside your buyer routing policy. `
         + 'Pick a different service in Discover or adjust your buyer pricing/reputation limits.',

@@ -1,4 +1,4 @@
-import { computeCostUsdc, isExposedResponseHeader, usageForBilling, type PeerInfo, type SerializedHttpRequest, type SerializedHttpResponse } from '@antseed/node'
+import { isExposedResponseHeader, selectPricingLevel, tryComputeTokenCostUsdc, usageForBilling, type PeerInfo, type SerializedHttpRequest, type SerializedHttpResponse, type TokenPricingUsdPerMillion } from '@antseed/node'
 import { ROUTE_SELECTION_HEADER } from './route-selection.js'
 import { pickProviderForPeer } from './routing.js'
 import { extractRequestedService } from './request-utils.js'
@@ -14,10 +14,12 @@ export function coveredByFreeAllowance(headers: Record<string, string | string[]
 export type TokenUsageSummary = {
   /** Total input tokens, cache hits included. */
   inputTokens: number
-  /** Input tokens billed at the full rate (total minus cache hits). */
+  /** Input tokens billed at the full rate (total minus cache hits and cache writes). */
   freshInputTokens: number
   /** Input tokens served from the provider's prompt cache. */
   cachedInputTokens: number
+  /** Input tokens written to the provider's prompt cache. */
+  cacheWriteInputTokens: number
   outputTokens: number
   totalTokens: number
   source: 'usage' | 'estimated'
@@ -66,6 +68,9 @@ type ResolvedPricing = {
   inputUsdPerMillion: number | null
   outputUsdPerMillion: number | null
   cachedInputUsdPerMillion: number | null
+  /** Carried so the cost is priced like the buyer prices it; not sent as a header. */
+  cacheWriteUsdPerMillion?: number
+  contextTiers?: TokenPricingUsdPerMillion['contextTiers']
 }
 
 function setPricingHeaders(headers: Record<string, string>, pricing: ResolvedPricing): void {
@@ -95,6 +100,9 @@ function resolvePeerPricing(peer: PeerInfo, provider: string, service: string | 
         inputUsdPerMillion: toFiniteNumberOrNull(servicePricing.inputUsdPerMillion),
         outputUsdPerMillion: toFiniteNumberOrNull(servicePricing.outputUsdPerMillion),
         cachedInputUsdPerMillion: toFiniteNumberOrNull(servicePricing.cachedInputUsdPerMillion),
+        // Cache-write prices and context tiers are service-level only (provider defaults never carry them).
+        ...(servicePricing.cacheWriteUsdPerMillion !== undefined ? { cacheWriteUsdPerMillion: servicePricing.cacheWriteUsdPerMillion } : {}),
+        ...(servicePricing.contextTiers !== undefined ? { contextTiers: servicePricing.contextTiers } : {}),
       }
     }
     return {
@@ -128,34 +136,49 @@ export function computeResponseTelemetry(
   const totalTokens = billed.inputTokens + billed.outputTokens
   const usage: TokenUsageSummary = { ...billed, totalTokens, source: estimated || totalTokens === 0 ? 'estimated' : 'usage' }
 
-  let estimatedCostUsd: number | null = null
-  if (response.statusCode >= 400 || coveredByFreeAllowance(response.headers)) {
-    // Nothing is signed for an error reply, nor charged for one the seller's free allowance covered.
-    estimatedCostUsd = 0
-  } else if (
+  // The full prices, when the offer has a usable input and output price.
+  const prices: TokenPricingUsdPerMillion | null =
     pricing.inputUsdPerMillion !== null &&
     pricing.outputUsdPerMillion !== null &&
     Number.isFinite(pricing.inputUsdPerMillion) &&
     Number.isFinite(pricing.outputUsdPerMillion)
-  ) {
-    // Priced and rounded to base units as the buyer signs: a seller that advertises
-    // no cached rate charges cache hits as fresh input.
-    const prices = {
-      inputUsdPerMillion: pricing.inputUsdPerMillion,
-      outputUsdPerMillion: pricing.outputUsdPerMillion,
-      ...(pricing.cachedInputUsdPerMillion !== null ? { cachedInputUsdPerMillion: pricing.cachedInputUsdPerMillion } : {}),
-    }
-    estimatedCostUsd = Number(computeCostUsdc(usage.freshInputTokens, usage.outputTokens, prices, usage.cachedInputTokens)) / 1_000_000
+      ? {
+        inputUsdPerMillion: pricing.inputUsdPerMillion,
+        outputUsdPerMillion: pricing.outputUsdPerMillion,
+        ...(pricing.cachedInputUsdPerMillion !== null ? { cachedInputUsdPerMillion: pricing.cachedInputUsdPerMillion } : {}),
+        ...(pricing.cacheWriteUsdPerMillion !== undefined ? { cacheWriteUsdPerMillion: pricing.cacheWriteUsdPerMillion } : {}),
+        ...(pricing.contextTiers !== undefined ? { contextTiers: pricing.contextTiers } : {}),
+      }
+      : null
+
+  let estimatedCostUsd: number | null = null
+  if (response.statusCode >= 400 || coveredByFreeAllowance(response.headers)) {
+    // Nothing is signed for an error reply, nor charged for one the seller's free allowance covered.
+    estimatedCostUsd = 0
+  } else if (prices) {
+    // Priced and rounded to base units as the buyer records it: the exact cost of
+    // the counts, whether the answer reported them or they were estimated from its
+    // bytes (a seller that advertises no cached or cache-write rate charges those at
+    // its input rate, at the level the total input selects). A price that can't be
+    // priced exactly gives no cost, and no cost header.
+    const costUsdc = tryComputeTokenCostUsdc(usage, prices)
+    estimatedCostUsd = costUsdc === null ? null : Number(costUsdc) / 1_000_000
   }
+
+  // The price headers show the level this request is priced at, so they reconcile
+  // with the cost header. For flat pricing that is the advertised prices.
+  const level = prices
+    ? selectPricingLevel(prices, usage.freshInputTokens + usage.cachedInputTokens + usage.cacheWriteInputTokens)
+    : null
 
   return {
     usage,
     pricing: {
       provider,
       service,
-      inputUsdPerMillion: pricing.inputUsdPerMillion,
-      outputUsdPerMillion: pricing.outputUsdPerMillion,
-      cachedInputUsdPerMillion: pricing.cachedInputUsdPerMillion,
+      inputUsdPerMillion: level ? level.input : pricing.inputUsdPerMillion,
+      outputUsdPerMillion: level ? level.output : pricing.outputUsdPerMillion,
+      cachedInputUsdPerMillion: level ? (level.advertisesCached ? level.cached : null) : pricing.cachedInputUsdPerMillion,
     },
     estimatedCostUsd,
   }

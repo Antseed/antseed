@@ -52,6 +52,10 @@ export type NetworkModelPeerOffer = {
   inputUsdPerMillion?: number
   outputUsdPerMillion?: number
   cachedInputUsdPerMillion?: number
+  /** Price of input written to the upstream's prompt cache, when the seller sets one apart from input. */
+  cacheWriteUsdPerMillion?: number
+  /** Long-context price levels, ascending: a request whose input is above a tier's `aboveInputTokens` is priced wholly at the highest such tier. */
+  contextTiers?: NetworkServiceOffer['contextTiers']
   minImageUsdPerImage?: number
   maxImageUsdPerImage?: number
   /** A video offer's cheapest price per second of video for a plain create, as its billing prices it (`video-price.ts`). */
@@ -380,6 +384,8 @@ export function buildNetworkModels(
       ...(offer.inputUsdPerMillion !== undefined ? { inputUsdPerMillion: offer.inputUsdPerMillion } : {}),
       ...(offer.outputUsdPerMillion !== undefined ? { outputUsdPerMillion: offer.outputUsdPerMillion } : {}),
       ...(offer.cachedInputUsdPerMillion !== undefined ? { cachedInputUsdPerMillion: offer.cachedInputUsdPerMillion } : {}),
+      ...(offer.cacheWriteUsdPerMillion !== undefined ? { cacheWriteUsdPerMillion: offer.cacheWriteUsdPerMillion } : {}),
+      ...(offer.contextTiers !== undefined ? { contextTiers: offer.contextTiers.map((tier) => ({ ...tier })) } : {}),
       ...(offer.minImageUsdPerImage !== undefined ? { minImageUsdPerImage: offer.minImageUsdPerImage } : {}),
       ...(offer.maxImageUsdPerImage !== undefined ? { maxImageUsdPerImage: offer.maxImageUsdPerImage } : {}),
       ...(video ? { videoUsdPerSecond: video.perSecondUsd, ...(video.perVideoUsd > 0 ? { videoUsdPerVideo: video.perVideoUsd } : {}) } : {}),

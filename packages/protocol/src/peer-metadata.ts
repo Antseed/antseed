@@ -17,7 +17,7 @@ import {
 } from './service-api.js';
 
 /** Newest metadata version this build signs and understands. */
-export const METADATA_VERSION = 19;
+export const METADATA_VERSION = 20;
 /** Oldest announced metadata version buyers still accept from sellers. */
 export const MIN_SUPPORTED_METADATA_VERSION = 10;
 /**
@@ -62,6 +62,12 @@ export const REFERENCE_VIDEO_PRICING_METADATA_VERSION = 17;
 export const INPUT_IMAGE_PRICING_METADATA_VERSION = 18;
 /** v19: services may announce the reasoning efforts they support. */
 export const REASONING_EFFORTS_METADATA_VERSION = 19;
+/**
+ * v20: a service may announce a cache-write price and long-context price tiers
+ * (`cacheWriteUsdPerMillion`, `contextTiers`). Older documents leave such
+ * services out.
+ */
+export const EXTENDED_TOKEN_PRICING_METADATA_VERSION = 20;
 export const WELL_KNOWN_SERVICE_CATEGORIES = [
   "privacy",
   "legal",
@@ -73,10 +79,31 @@ export const WELL_KNOWN_SERVICE_CATEGORIES = [
 export { WELL_KNOWN_SERVICE_API_PROTOCOLS };
 export type { ServiceApiProtocol };
 
+/**
+ * A long-context price level. It prices every token of a request whose total
+ * input (fresh + cache reads + cache writes) is strictly greater than
+ * `aboveInputTokens`, when it is the highest tier that applies.
+ */
+export interface ContextPricingTier {
+  /** Applies when T = fresh + cached + cacheWrite is strictly greater than this. */
+  aboveInputTokens: number;
+  inputUsdPerMillion: number;
+  outputUsdPerMillion: number;
+  /** Omitted: this tier's input price. */
+  cachedInputUsdPerMillion?: number;
+  /** Omitted: this tier's input price. */
+  cacheWriteUsdPerMillion?: number;
+}
+
 export interface TokenPricingUsdPerMillion {
   inputUsdPerMillion: number;
   outputUsdPerMillion: number;
+  /** Price of cache reads. Omitted: the input price. */
   cachedInputUsdPerMillion?: number;
+  /** Price of cache writes. Omitted: the input price. Service-level only on the wire (v20). */
+  cacheWriteUsdPerMillion?: number;
+  /** Long-context levels, strictly ascending by `aboveInputTokens`. Service-level only on the wire (v20). */
+  contextTiers?: readonly ContextPricingTier[];
 }
 
 export const SERVICE_CAPABILITY_MODALITIES = ["text", "image", "audio", "video", "pdf"] as const;
@@ -638,6 +665,15 @@ function describedServices(upstreams: readonly ProviderAnnouncement[]): Set<stri
   ]));
 }
 
+/** Provider default pricing as buyers read it: input, output and the cached price, never the v20 extensions. */
+function flatDefaultPricing(defaults: TokenPricingUsdPerMillion): TokenPricingUsdPerMillion {
+  return {
+    inputUsdPerMillion: defaults.inputUsdPerMillion,
+    outputUsdPerMillion: defaults.outputUsdPerMillion,
+    ...(defaults.cachedInputUsdPerMillion != null ? { cachedInputUsdPerMillion: defaults.cachedInputUsdPerMillion } : {}),
+  };
+}
+
 /**
  * Merges a peer's announcements per provider name. Several upstreams can
  * share a name; a seller refuses to start unless they announce a service with
@@ -656,14 +692,7 @@ export function mergeProviderAnnouncements(providers: readonly ProviderAnnouncem
     providerServicePerformance: dict(),
   };
   for (const [name, upstreams] of upstreamsByProvider(providers)) {
-    const { defaultPricing } = upstreams[0]!;
-    const pricing: ProviderPricingMatrixEntry = {
-      defaults: {
-        inputUsdPerMillion: defaultPricing.inputUsdPerMillion,
-        outputUsdPerMillion: defaultPricing.outputUsdPerMillion,
-        ...(defaultPricing.cachedInputUsdPerMillion != null ? { cachedInputUsdPerMillion: defaultPricing.cachedInputUsdPerMillion } : {}),
-      },
-    };
+    const pricing: ProviderPricingMatrixEntry = { defaults: flatDefaultPricing(upstreams[0]!.defaultPricing) };
     matrices.providerPricing[name] = pricing;
 
     for (const service of describedServices(upstreams)) {
@@ -671,7 +700,10 @@ export function mergeProviderAnnouncements(providers: readonly ProviderAnnouncem
       const serving = listing.length > 0 ? listing : upstreams;
       const owner = preferHealthyUpstream(serving, service)!;
       if (owner.services.includes(service)) {
-        (pricing.services ??= dict())[service] = own(owner.servicePricing, service) ?? owner.defaultPricing;
+        // A service's own pricing passes whole, cache-write price and context tiers included;
+        // provider defaults never carry those, so a service that falls back to them gets three fields.
+        const servicePricing = own(owner.servicePricing, service);
+        (pricing.services ??= dict())[service] = servicePricing ? { ...servicePricing } : flatDefaultPricing(owner.defaultPricing);
       }
       setServiceEntry(matrices.providerServiceCategories, name, service, own(owner.serviceCategories, service)?.slice());
       setServiceEntry(matrices.providerServiceCapabilities, name, service, own(owner.serviceCapabilities, service));

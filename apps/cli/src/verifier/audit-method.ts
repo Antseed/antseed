@@ -1,4 +1,5 @@
 import type { KbfReferenceV1 } from '@antseed/fingerprints'
+import type { TokenPricingUsdPerMillion } from '@antseed/node'
 import type { ResolvedThinking, TestThinking } from './audit-thinking.js'
 import type { CountedTestId } from './audit-test-counts.js'
 import type { AuditTaskLimiter } from './audit-concurrency.js'
@@ -112,6 +113,12 @@ export interface CheckScreens {
   outputEcho: Pick<OutputEchoScreen<KbfReferenceV1>, 'ready' | 'check'>
   /** The randomness check of this model's sellers (`flips.ts`); absent when it does not run. */
   flips: Pick<FlipsScreen<KbfReferenceV1>, 'check'> & Partial<Pick<FlipsScreen<KbfReferenceV1>, 'probing' | 'probeSettings' | 'warm' | 'ruleId' | 'referenceDecision'>>
+}
+
+/** What a check's flag description may read beside its record (`RecordCheck.describeFlag`). */
+export interface FlagContext {
+  /** The audited offer's token pricing, when the run kept it; absent on results from before it was kept. */
+  pricing?: TokenPricingUsdPerMillion | null
 }
 
 /** A summary whose every member may be missing, and whose texts may be any text. */
@@ -260,8 +267,11 @@ export interface RecordCheckBody<Slot extends CheckSlot = CheckSlot> {
   requests(record: CheckRecords[Slot]): StoredRequest[]
   /** Every request the check paid for, in the order its cost is summed. */
   paid(record: CheckRecords[Slot]): PaidRequest[]
-  /** What a flag of this record found, in plain words, as the audit's verdict reason gives it. */
-  describeFlag(record: CheckRecords[Slot]): string
+  /**
+   * What a flag of this record found, in plain words, as the audit's verdict reason gives it. `context.pricing` is
+   * the audited offer's token pricing when the run kept it, so a test can name what the flag costs a buyer.
+   */
+  describeFlag(record: CheckRecords[Slot], context?: FlagContext): string
   /**
    * A flag of one of the test's findings in a model report's reason, from the test's summary: what the test saw, with
    * its rule. Null where the report names the finding by its label alone. The report asks only for a finding that

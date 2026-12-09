@@ -59,6 +59,27 @@ describe('ExposedSseStream', () => {
     expect(events[1].usage.estimated_cost).toBe(0.00024);
   });
 
+  it('takes a stream\'s input split whole from one report, never a maximum per count across reports', () => {
+    // $1/M fresh, $0.5/M cache reads, $2/M cache writes, $4/M output.
+    const withWrites: SellerCost = (usage) =>
+      (usage.freshInputTokens * 1 + usage.cachedInputTokens * 0.5 + usage.cacheWriteInputTokens * 2 + usage.outputTokens * 4) / 1_000_000;
+    const stream = new ExposedSseStream(withWrites);
+    const first = `data: ${JSON.stringify({ type: 'message_start', message: { usage: { input_tokens: 100, cache_creation_input_tokens: 30, output_tokens: 1 } } })}\n`;
+    // A later report with more input in total but less fresh input and no writes.
+    const second = `data: ${JSON.stringify({ type: 'message_delta', usage: { input_tokens: 10, cache_read_input_tokens: 200, output_tokens: 5 } })}\n`;
+    const events = decode(stream.push(encode(first + second))).split('\n').filter(Boolean).map((line) => JSON.parse(line.slice(6)));
+    // First: 100 fresh + 30 writes × 2 + 1 output × 4.
+    expect(events[0].message.usage.estimated_cost).toBe(0.000164);
+    // Second: its own split (10 fresh, 200 reads, no writes) and the larger output,
+    // not 100 fresh + 200 reads + 30 writes from mixing the two reports.
+    expect(events[1].usage.estimated_cost).toBe(0.00013);
+  });
+
+  it('shows no seller price when the cost function cannot price the usage', () => {
+    const body = JSON.parse(decode(exposedJsonBody(encode(upstreamCompletion), () => undefined)));
+    expect(body.usage).toEqual({ prompt_tokens: 600, completion_tokens: 300 });
+  });
+
   it('prices an event whose JSON spans several data lines, split across chunks', () => {
     const stream = new ExposedSseStream(cost);
     const text = 'data: {"choices":[{"delta":{"content":"ok"}}]}\n\n'

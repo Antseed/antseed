@@ -12,6 +12,7 @@ import {
   type PolicyPeerFacts,
 } from './route-policy.js'
 import { narrowPolicy, policyAllowsModel } from '../routing-policy/policy.js'
+import { requestLevelPrices, worstCaseOfferPrices, worstCaseRouterPricing } from './offer-pricing.js'
 
 const id = (c: string): string => c.repeat(40)
 
@@ -23,6 +24,7 @@ function facts(overrides: Partial<PolicyPeerFacts> = {}): PolicyPeerFacts {
     inputUsdPerMillion: 1,
     outputUsdPerMillion: 2,
     cachedInputUsdPerMillion: null,
+    cacheWriteUsdPerMillion: null,
     imageUsdPerImage: null,
     unverifiedReason: null,
     teeCapable: false,
@@ -194,4 +196,50 @@ test('model routes and allowedModels match like the gateway: case, variants, pee
   assert.equal(policyAllowsModel(policy, 'gpt-56-sol'), true)
   assert.equal(policyAllowsModel(policy, `${id('b')}@gpt-5.6-sol`), true)
   assert.deepEqual(pinnedPeerExclusionReasons(policy, facts(), 'gpt-56-sol'), ['not in strict route for this model'])
+})
+
+test('price caps judge the worst context tier and cap an advertised cache-write price at twice the input cap', () => {
+  const offer = (extra: Record<string, unknown>) => ({ inputUsdPerMillion: 3, outputUsdPerMillion: 15, ...extra })
+  const factsOf = (extra: Record<string, unknown>): PolicyPeerFacts => {
+    const worst = worstCaseOfferPrices(offer(extra))
+    return facts({ inputUsdPerMillion: worst.input, outputUsdPerMillion: worst.output, cachedInputUsdPerMillion: worst.cached, cacheWriteUsdPerMillion: worst.cacheWrite })
+  }
+  const policy = { maxInputUsdPerMillion: 4, maxOutputUsdPerMillion: 20 }
+  // A tier above the input cap is excluded, though the base price is within it.
+  assert.deepEqual(
+    policyExclusionReasons(policy, factsOf({ contextTiers: [{ aboveInputTokens: 200_000, inputUsdPerMillion: 6, outputUsdPerMillion: 18 }] })),
+    ['input price $6 over cap $4'],
+  )
+  // Cache writes at 2.5× the input cap are excluded; at 1.25× they are kept.
+  assert.deepEqual(policyExclusionReasons(policy, factsOf({ cacheWriteUsdPerMillion: 10 })), ['cache write price $10 over 2× input cap $8'])
+  assert.deepEqual(policyExclusionReasons(policy, factsOf({ cacheWriteUsdPerMillion: 5 })), [])
+  // A tier's cache-write price counts too.
+  assert.deepEqual(
+    policyExclusionReasons(policy, factsOf({ contextTiers: [{ aboveInputTokens: 200_000, inputUsdPerMillion: 4, outputUsdPerMillion: 18, cacheWriteUsdPerMillion: 9 }] })),
+    ['cache write price $9 over 2× input cap $8'],
+  )
+  // A seller that advertises no cached price, at any level, is not checked against the cached cap.
+  const noCached = factsOf({ contextTiers: [{ aboveInputTokens: 200_000, inputUsdPerMillion: 4, outputUsdPerMillion: 18 }] })
+  assert.equal(noCached.cachedInputUsdPerMillion, null)
+  assert.deepEqual(policyExclusionReasons({ ...policy, maxCachedInputUsdPerMillion: 0.1 }, noCached), [])
+  // Without an input cap there is nothing to derive a cache-write cap from.
+  assert.deepEqual(policyExclusionReasons({}, factsOf({ cacheWriteUsdPerMillion: 1_000 })), [])
+})
+
+test('ranking and router candidates use the level a request is priced at; router limits use the worst case', () => {
+  const offer = {
+    inputUsdPerMillion: 3, outputUsdPerMillion: 15, cachedInputUsdPerMillion: 0.3,
+    contextTiers: [
+      { aboveInputTokens: 200_000, inputUsdPerMillion: 6, outputUsdPerMillion: 22.5 },
+      { aboveInputTokens: 1_000_000, inputUsdPerMillion: 12, outputUsdPerMillion: 30, cachedInputUsdPerMillion: 1.2 },
+    ],
+  }
+  assert.deepEqual(requestLevelPrices(offer, 200_000), { inputUsdPerMillion: 3, outputUsdPerMillion: 15, cachedInputUsdPerMillion: 0.3 })
+  // The first tier advertises no cached price: reads bill at its input, and the candidate names none.
+  assert.deepEqual(requestLevelPrices(offer, 200_001), { inputUsdPerMillion: 6, outputUsdPerMillion: 22.5 })
+  assert.deepEqual(requestLevelPrices(offer, 2_000_000), { inputUsdPerMillion: 12, outputUsdPerMillion: 30, cachedInputUsdPerMillion: 1.2 })
+  assert.deepEqual(worstCaseRouterPricing(offer), { inputUsdPerMillion: 12, cachedInputUsdPerMillion: 1.2, outputUsdPerMillion: 30 })
+  // Flat offers are unchanged.
+  assert.deepEqual(requestLevelPrices({ inputUsdPerMillion: 1, outputUsdPerMillion: 2 }, 5_000_000), { inputUsdPerMillion: 1, outputUsdPerMillion: 2 })
+  assert.deepEqual(worstCaseRouterPricing({ inputUsdPerMillion: 1, outputUsdPerMillion: 2 }), { inputUsdPerMillion: 1, cachedInputUsdPerMillion: 1, outputUsdPerMillion: 2 })
 })

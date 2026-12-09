@@ -3,6 +3,7 @@ import test from 'node:test';
 import { createDefaultConfig } from '../../../config/defaults.js';
 import { resolvePluginPackage } from '../../../plugins/registry.js';
 import {
+  applyServicePriceEdit,
   isDynamicKey,
   redactConfig,
   removeSellerService,
@@ -201,3 +202,40 @@ test('remove-service refuses the last service of any provider, whatever its plug
   assert.deepEqual(Object.keys(edited.openai.services), ['chat']);
 });
 
+
+test('add-service price flags keep a service\'s own tiers and refuse one that inherits extended defaults', () => {
+  const tiers = [{ aboveInputTokens: 200_000, inputUsdPerMillion: 6, outputUsdPerMillion: 22.5 }];
+  const own = { pricing: { inputUsdPerMillion: 3, outputUsdPerMillion: 15, cachedInputUsdPerMillion: 0.3, cacheWriteUsdPerMillion: 3.75, contextTiers: tiers } };
+  applyServicePriceEdit('open', 'qwen3-coder', {}, own, { output: 16 });
+  assert.deepEqual(own.pricing, { inputUsdPerMillion: 3, outputUsdPerMillion: 16, cachedInputUsdPerMillion: 0.3, cacheWriteUsdPerMillion: 3.75, contextTiers: tiers });
+  const inheriting = {};
+  assert.throws(
+    () => applyServicePriceEdit('open', 'glm-5', { defaults: { inputUsdPerMillion: 3, outputUsdPerMillion: 15, contextTiers: tiers } }, inheriting, { input: 4 }),
+    /open\/glm-5: this service inherits cache-write or tier pricing from the provider defaults; edit config\.json/,
+  );
+  assert.deepEqual(inheriting, {});
+  // Flat defaults are no reason to refuse.
+  const fresh: Parameters<typeof applyServicePriceEdit>[3] = {};
+  applyServicePriceEdit('open', 'kimi-k2', { defaults: { inputUsdPerMillion: 1, outputUsdPerMillion: 2 } }, fresh, { input: 4, output: 5 });
+  assert.deepEqual(fresh.pricing, { inputUsdPerMillion: 4, outputUsdPerMillion: 5 });
+});
+
+test('config seller set can set a service\'s cache-write price and context tiers', async () => {
+  const path = writeSellerConfig();
+  await set(path, 'seller.providers.inference.services.kimi-k2.6.pricing.cacheWriteUsdPerMillion', '0.75');
+  await set(path, 'seller.providers.inference.services.kimi-k2.6.pricing.contextTiers', JSON.stringify([{ aboveInputTokens: 200000, inputUsdPerMillion: 1.2, outputUsdPerMillion: 5 }]));
+  assert.deepEqual(readServices(path)['kimi-k2.6']!['pricing'], {
+    inputUsdPerMillion: 0.6,
+    outputUsdPerMillion: 2.5,
+    cacheWriteUsdPerMillion: 0.75,
+    contextTiers: [{ aboveInputTokens: 200000, inputUsdPerMillion: 1.2, outputUsdPerMillion: 5 }],
+  });
+  // Validation runs after every set: tiers that are not ascending are refused, and the file is left alone.
+  await assert.rejects(
+    set(path, 'seller.providers.inference.services.kimi-k2.6.pricing.contextTiers', JSON.stringify([
+      { aboveInputTokens: 300000, inputUsdPerMillion: 1.2, outputUsdPerMillion: 5 },
+      { aboveInputTokens: 200000, inputUsdPerMillion: 2, outputUsdPerMillion: 6 },
+    ])),
+    /greater than the tier before it/,
+  );
+});

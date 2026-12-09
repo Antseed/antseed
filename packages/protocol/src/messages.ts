@@ -65,6 +65,13 @@ export const CONNECTION_CAPABILITY_SIGNED_SDP_V1 = 'transport.signed-sdp.v1' as 
 export const CONNECTION_CAPABILITY_TCP_ENC_V1 = 'transport.tcp-enc.v1' as const;
 /** Peer has a working WebRTC stack and accepts `hello` signaling. */
 export const CONNECTION_CAPABILITY_WEBRTC_V1 = 'transport.webrtc.v1' as const;
+/**
+ * Buyer understands cache-write prices and long-context price tiers
+ * (`cacheWriteUsdPerMillion`, `contextTiers`) and the NeedAuth
+ * `cacheWriteInputTokens` field. A seller serves a service priced with them
+ * only to buyers that announce this.
+ */
+export const CONNECTION_CAPABILITY_TOKEN_PRICING_EXT_V1 = 'payments.token-pricing-ext.v1' as const;
 
 export function peerRelaysSweeps(peer: { capabilities?: string[]; metadata?: { capabilities?: string[] } }): boolean {
   return peer.capabilities?.includes(CONNECTION_CAPABILITY_RELAYS_SWEEPS_V1) === true
@@ -326,6 +333,12 @@ export interface NeedAuthPayload {
    * convention) for backward compat with older sellers.
    */
   freshInputTokens?: string;
+  /**
+   * Input tokens written to the prompt cache by the last request: a part of
+   * `freshInputTokens`, priced at the service's cache-write price. Absent
+   * means 0 (sellers before cache-write pricing never send it).
+   */
+  cacheWriteInputTokens?: string;
   /** Service/model name for service-specific pricing validation. */
   service?: string;
   /** Compact v1 unit billing evidence for cost validation. */

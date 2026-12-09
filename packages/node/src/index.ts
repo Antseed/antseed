@@ -187,7 +187,10 @@ export {
   VIDEO_OPTION_PRICING_METADATA_VERSION,
   REFERENCE_VIDEO_PRICING_METADATA_VERSION,
   INPUT_IMAGE_PRICING_METADATA_VERSION,
+  EXTENDED_TOKEN_PRICING_METADATA_VERSION,
   speechVoiceProblem,
+  type ContextPricingTier,
+  type TokenPricingUsdPerMillion,
   type PeerMetadata,
   type PeerVerifications,
   type ProviderAnnouncement,
@@ -255,6 +258,28 @@ export {
   estimateTokensFromText,
   type ServicePricing,
 } from './payments/pricing.js';
+// The shared token pricing math, re-exported so callers of @antseed/node run
+// the same implementation buyers and sellers bill with.
+export {
+  DEFAULT_CACHE_WRITE_CAP_INPUT_MULTIPLE,
+  MAX_CONTEXT_PRICING_TIERS,
+  MAX_CONTEXT_TIER_THRESHOLD,
+  MAX_TOKEN_USD_PER_MILLION,
+  TokenPricingError,
+  computeTokenCostUsdc,
+  estimateMaxTokenCostUsdc,
+  hasTokenPricingExtension,
+  maxLevelPrices,
+  normalizeTokenPricing,
+  quantizeUsdPerMillion,
+  selectPricingLevel,
+  tryComputeTokenCostUsdc,
+  validateTokenPricing,
+  type BillableTokens,
+  type MaxLevelPrices,
+  type PricingLevel,
+  type ValidateTokenPricingOptions,
+} from '@antseed/protocol/token-pricing';
 export { DepositsClient, type DepositsClientConfig, type BuyerBalanceInfo } from './payments/evm/deposits-client.js';
 export {
   DepositRelayClient,

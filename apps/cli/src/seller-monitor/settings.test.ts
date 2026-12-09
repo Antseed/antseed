@@ -458,3 +458,23 @@ test('the dashboard leaves a price only the seller\'s environment would supply f
   } } }
   assert.doesNotThrow(() => applySellerSettingsPatch(raw, { pricing: [{ provider: 'runware', service: 'kling', enabled: true }] }))
 })
+
+test('a price edit keeps a model\'s own cache-write price and context tiers, and refuses a model that inherits them', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'seller-settings-'))
+  const configPath = join(dir, 'config.json')
+  const tiers = [{ aboveInputTokens: 200_000, inputUsdPerMillion: 6, outputUsdPerMillion: 22.5 }]
+  writeFileSync(configPath, JSON.stringify({ seller: { providers: {
+    own: { plugin: 'openai', services: { 'qwen3-coder': { pricing: { inputUsdPerMillion: 3, outputUsdPerMillion: 15, cacheWriteUsdPerMillion: 3.75, contextTiers: tiers } } } },
+    inherited: { plugin: 'openai', defaults: { inputUsdPerMillion: 3, outputUsdPerMillion: 15, contextTiers: tiers }, services: { 'glm-5': {} } },
+  } } }))
+  const view = (await updateSellerSettings(configPath, dir, { pricing: [{ provider: 'own', service: 'qwen3-coder', outputUsdPerMillion: 16 }] })).settings
+  assert.deepEqual(JSON.parse(readFileSync(configPath, 'utf8')).seller.providers.own.services['qwen3-coder'].pricing,
+    { inputUsdPerMillion: 3, outputUsdPerMillion: 16, cacheWriteUsdPerMillion: 3.75, contextTiers: tiers })
+  const shown = view.services.find((service) => service.service === 'qwen3-coder')!
+  assert.deepEqual([shown.cacheWriteUsdPerMillion, shown.contextTiers], [3.75, tiers])
+  await assert.rejects(
+    updateSellerSettings(configPath, dir, { pricing: [{ provider: 'inherited', service: 'glm-5', inputUsdPerMillion: 4, outputUsdPerMillion: 15 }] }),
+    /inherits cache-write or tier pricing from the provider defaults/,
+  )
+  assert.equal(JSON.parse(readFileSync(configPath, 'utf8')).seller.providers.inherited.services['glm-5'].pricing, undefined)
+})

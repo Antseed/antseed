@@ -1,6 +1,6 @@
 import { describe, it, expect } from 'vitest';
 import type { PeerInfo, SerializedHttpRequest } from '@antseed/node';
-import { LocalRouter } from './router.js';
+import { DEFAULT_CACHE_WRITE_CAP_INPUT_MULTIPLE, LocalRouter, maxLevelPricesLocal, type OfferTokenPricing } from './router.js';
 
 function makePeer(overrides?: Partial<PeerInfo>): PeerInfo {
   return {
@@ -499,5 +499,82 @@ describe('LocalRouter', () => {
   it('returns null when no peers are available', () => {
     const router = new LocalRouter();
     expect(router.selectPeer(makeRequest(), [])).toBeNull();
+  });
+});
+
+describe('LocalRouter with cache-write prices and context tiers', () => {
+  // The protocol's helper, from the workspace dev dependency: the plugin keeps a
+  // local copy so it loads with an older @antseed/node, and this checks they agree.
+  it('keeps its local max-level helper and cache-write cap equal to the protocol\'s', async () => {
+    const node = await import('@antseed/node');
+    expect(DEFAULT_CACHE_WRITE_CAP_INPUT_MULTIPLE).toBe(node.DEFAULT_CACHE_WRITE_CAP_INPUT_MULTIPLE);
+    const table: OfferTokenPricing[] = [
+      { inputUsdPerMillion: 1, outputUsdPerMillion: 2 },
+      { inputUsdPerMillion: 1, outputUsdPerMillion: 2, cachedInputUsdPerMillion: 0.1 },
+      { inputUsdPerMillion: 1, outputUsdPerMillion: 2, cacheWriteUsdPerMillion: 1.25 },
+      { inputUsdPerMillion: 3, outputUsdPerMillion: 15, contextTiers: [{ aboveInputTokens: 200_000, inputUsdPerMillion: 6, outputUsdPerMillion: 22.5 }] },
+      {
+        inputUsdPerMillion: 3, outputUsdPerMillion: 15, cachedInputUsdPerMillion: 0.3, cacheWriteUsdPerMillion: 3.75,
+        contextTiers: [
+          { aboveInputTokens: 200_000, inputUsdPerMillion: 6, outputUsdPerMillion: 22.5, cachedInputUsdPerMillion: 0.6 },
+          { aboveInputTokens: 1_000_000, inputUsdPerMillion: 2, outputUsdPerMillion: 30, cacheWriteUsdPerMillion: 9 },
+        ],
+      },
+      { inputUsdPerMillion: 3, outputUsdPerMillion: 15, contextTiers: [{ aboveInputTokens: 10, inputUsdPerMillion: 1, outputUsdPerMillion: 1, cachedInputUsdPerMillion: 0 }] },
+    ];
+    for (const offer of table) {
+      expect(maxLevelPricesLocal(offer)).toEqual(node.maxLevelPrices(offer));
+    }
+  });
+
+  const router = new LocalRouter({ maxPricing: { defaults: { inputUsdPerMillion: 10, outputUsdPerMillion: 20 } } });
+  const offering = (pricing: OfferTokenPricing): PeerInfo => makePeer({
+    providerPricing: { anthropic: { defaults: { inputUsdPerMillion: 1, outputUsdPerMillion: 1 }, services: { 'model-x': pricing } } },
+  });
+  const base = { inputUsdPerMillion: 5, outputUsdPerMillion: 10 };
+
+  it('rejects an offer whose tier is above the input or output cap', () => {
+    const overInput = offering({ ...base, contextTiers: [{ aboveInputTokens: 200_000, inputUsdPerMillion: 11, outputUsdPerMillion: 10 }] });
+    const overOutput = offering({ ...base, contextTiers: [{ aboveInputTokens: 200_000, inputUsdPerMillion: 10, outputUsdPerMillion: 21 }] });
+    const within = offering({ ...base, contextTiers: [{ aboveInputTokens: 200_000, inputUsdPerMillion: 10, outputUsdPerMillion: 20 }] });
+    expect(router.selectPeer(makeRequest('model-x'), [overInput])).toBeNull();
+    expect(router.explainPolicyRejection(makeRequest('model-x'), overInput)).toMatch(/^input price \$11 over buyer cap \$10/);
+    expect(router.selectPeer(makeRequest('model-x'), [overOutput])).toBeNull();
+    expect(router.selectPeer(makeRequest('model-x'), [within])).not.toBeNull();
+  });
+
+  it('skips an offer whose tier prices cached input above its input', () => {
+    const peer = offering({ ...base, contextTiers: [{ aboveInputTokens: 200_000, inputUsdPerMillion: 6, outputUsdPerMillion: 12, cachedInputUsdPerMillion: 7 }] });
+    expect(router.selectPeer(makeRequest('model-x'), [peer])).toBeNull();
+    expect(router.allowsPeerForPolicy(makeRequest('model-x'), peer)).toBe(false);
+  });
+
+  it('skips an offer with a negative or non-finite tier price', () => {
+    for (const tier of [
+      { aboveInputTokens: 200_000, inputUsdPerMillion: -1, outputUsdPerMillion: 12 },
+      { aboveInputTokens: 200_000, inputUsdPerMillion: 6, outputUsdPerMillion: Number.NaN },
+      { aboveInputTokens: 200_000, inputUsdPerMillion: 6, outputUsdPerMillion: 12, cacheWriteUsdPerMillion: Number.POSITIVE_INFINITY },
+    ]) {
+      expect(router.selectPeer(makeRequest('model-x'), [offering({ ...base, contextTiers: [tier] })])).toBeNull();
+    }
+  });
+
+  it('caps a cache-write price at twice the input cap', () => {
+    const tooDear = offering({ ...base, cacheWriteUsdPerMillion: 25 });
+    const fine = offering({ ...base, cacheWriteUsdPerMillion: 12.5 });
+    expect(router.selectPeer(makeRequest('model-x'), [tooDear])).toBeNull();
+    expect(router.explainPolicyRejection(makeRequest('model-x'), tooDear)).toMatch(/^cache write price \$25 over buyer cap \$20/);
+    expect(router.selectPeer(makeRequest('model-x'), [fine])).not.toBeNull();
+    // A tier's cache-write price counts too.
+    const tierTooDear = offering({ ...base, contextTiers: [{ aboveInputTokens: 200_000, inputUsdPerMillion: 6, outputUsdPerMillion: 12, cacheWriteUsdPerMillion: 25 }] });
+    expect(router.selectPeer(makeRequest('model-x'), [tierTooDear])).toBeNull();
+  });
+
+  it('checks a tier\'s cached price against the cached cap only when it announces one', () => {
+    const capped = new LocalRouter({ maxPricing: { defaults: { inputUsdPerMillion: 10, outputUsdPerMillion: 20, cachedInputUsdPerMillion: 1 } } });
+    const noCached = offering({ ...base, contextTiers: [{ aboveInputTokens: 200_000, inputUsdPerMillion: 6, outputUsdPerMillion: 12 }] });
+    const dearCached = offering({ ...base, contextTiers: [{ aboveInputTokens: 200_000, inputUsdPerMillion: 6, outputUsdPerMillion: 12, cachedInputUsdPerMillion: 2 }] });
+    expect(capped.selectPeer(makeRequest('model-x'), [noCached])).not.toBeNull();
+    expect(capped.selectPeer(makeRequest('model-x'), [dearCached])).toBeNull();
   });
 });

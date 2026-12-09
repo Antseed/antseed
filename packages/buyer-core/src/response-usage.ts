@@ -28,10 +28,26 @@ function isEstimatedUsage(value: Record<string, unknown>): boolean {
 }
 
 /**
- * The token usage of a stream's events. The input, its fresh part and its cache hits come together
- * from one report, the one with the most input tokens: an Anthropic `message_start` beats a
- * `message_delta` that repeats less. Output is the largest count any event reports. A report marked
- * `estimated` counts only when the stream reports nothing else.
+ * One more usage report of the same answer folded into the usage so far. The input and its split
+ * (fresh, cache reads, cache writes) come together from one report, the one with the most input
+ * tokens, so a split is never mixed from two reports and nothing is summed across them. Output is
+ * the largest count any report gives.
+ */
+export function foldUsageReport(total: TokenUsage, next: TokenUsage): TokenUsage {
+  const input = next.inputTokens > 0 && next.inputTokens >= total.inputTokens ? next : total;
+  return {
+    inputTokens: input.inputTokens,
+    outputTokens: Math.max(total.outputTokens, next.outputTokens),
+    freshInputTokens: input.freshInputTokens,
+    cachedInputTokens: input.cachedInputTokens,
+    cacheWriteInputTokens: input.cacheWriteInputTokens,
+  };
+}
+
+/**
+ * The token usage of a stream's events, folded with `foldUsageReport`: an Anthropic `message_start`
+ * beats a `message_delta` that repeats less. A report marked `estimated` counts only when the stream
+ * reports nothing else.
  */
 export function streamUsage(events: Iterable<StreamEvent>): ResponseUsage {
   const reports: Array<{ usage: ResponseUsage; estimated: boolean }> = [];
@@ -43,15 +59,8 @@ export function streamUsage(events: Iterable<StreamEvent>): ResponseUsage {
     }
   }
   const final = reports.some((report) => !report.estimated) ? reports.filter((report) => !report.estimated) : reports;
-  const total: ResponseUsage = { inputTokens: 0, outputTokens: 0, freshInputTokens: 0, cachedInputTokens: 0 };
-  for (const { usage } of final) {
-    if (usage.inputTokens > 0 && usage.inputTokens >= total.inputTokens) {
-      total.inputTokens = usage.inputTokens;
-      total.freshInputTokens = usage.freshInputTokens;
-      total.cachedInputTokens = usage.cachedInputTokens;
-    }
-    total.outputTokens = Math.max(total.outputTokens, usage.outputTokens);
-  }
+  let total: ResponseUsage = { inputTokens: 0, outputTokens: 0, freshInputTokens: 0, cachedInputTokens: 0, cacheWriteInputTokens: 0 };
+  for (const { usage } of final) total = foldUsageReport(total, usage);
   return total;
 }
 

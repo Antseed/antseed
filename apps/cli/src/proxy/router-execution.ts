@@ -1,10 +1,11 @@
 import { QueryClient } from '@tanstack/query-core'
-import { buildNetworkServiceOffers, effectiveModelReputationScore, hasLiveDiffVerdict, isModelRouteEligible, isRequestFreeByPrice, normalizedModelReputationScore, type AntseedNode, type RouterModelEntry, type ModelRoutingPreferences, type PeerInfo, type RouteCandidate, type RouteRecommendation, type SerializedHttpRequest } from '@antseed/node'
+import { buildNetworkServiceOffers, effectiveModelReputationScore, hasLiveDiffVerdict, isModelRouteEligible, isRequestFreeByPrice, normalizedModelReputationScore, type AntseedNode, type RouterModelEntry, type ModelRoutingPreferences, type PeerInfo, type RouteCandidate, type RouteRecommendation, type RouterPricing, type SerializedHttpRequest } from '@antseed/node'
 import { detectRequestServiceApiProtocol } from './service-api-adapter.js'
 import { findExactAdvertisedServiceOffer, findMissingRouteParameters, getExplicitProviderOverride, narrowOfferToFreeProtocols, resolvePeerRoutePlan } from './routing.js'
 import { overrideRoutedModelInBody, withProviderHeader } from './request-utils.js'
+import { estimatedRequestInputTokens, requestLevelPrices, worstCaseRouterPricing } from './offer-pricing.js'
 import type { RoutingSelection, RoutingServiceTarget } from '@antseed/node'
-import { candidatePricing, InvalidRouterOptionsError, RouterCannotRankError, routerModelResolver, routingClientAdapter, routingProtocolOfTarget, validateRouterOptions, type ModelRoutingClientApi } from '@antseed/router-core'
+import { InvalidRouterOptionsError, RouterCannotRankError, routerModelResolver, routingClientAdapter, routingProtocolOfTarget, validateRouterOptions, type ModelRoutingClientApi } from '@antseed/router-core'
 
 const MODELS_TIMEOUT_MS = 5_000
 
@@ -51,7 +52,12 @@ function modelsKey(target: RoutingServiceTarget): readonly [string, string, stri
   return [target.peerId, target.provider, target.serviceId]
 }
 
-type ExecutionCandidate = RouteCandidate & { peer: PeerInfo }
+/**
+ * A destination the router may rank. `routerPricing` is the offer's worst case,
+ * which the router's price limits judge it by; it stays on the buyer side and
+ * is never sent. The candidate's own prices are the level this request is priced at.
+ */
+type ExecutionCandidate = RouteCandidate & { peer: PeerInfo; routerPricing: RouterPricing }
 
 /**
  * Build the text-model destinations this buyer's policies allow. The router chooses among them.
@@ -86,6 +92,8 @@ export function eligibleRouterCandidates(
   // As in automatic routing, a missing cached-input price lowers a seller's effective reputation
   // only when some seller of the same request does advertise one.
   const preferCachedPricing = offers.some(offer => offer.type === 'text' && offer.cachedInputUsdPerMillion !== undefined)
+  let inputTokenEstimate: number | null = null
+  const estimatedInputTokens = (): number => (inputTokenEstimate ??= estimatedRequestInputTokens(request.body))
   for (const offer of offers) {
     // Keep only available, priced text services compatible with the request and required parameters.
     const peer = peerById.get(offer.peerId)
@@ -104,10 +112,14 @@ export function eligibleRouterCandidates(
     // Check peer policy against the model/provider we would actually send, not the automatic alias.
     const policyRequest = withProviderHeader({ ...request, body: rewritten.body, headers: rewritten.headers }, offer.provider)
     if (!allowsPeer(policyRequest, peer)) continue
+    // The IRP candidate carries the prices of the level this request is priced at
+    // (a long prompt reaches a context tier); the router's price limits judge the worst case.
+    const level = requestLevelPrices(selectedOffer, estimatedInputTokens())!
     const candidate = {
       peer, peerId: peer.peerId, provider: offer.provider, serviceId: plan.serviceId,
-      inputUsdPerMillion: selectedOffer.inputUsdPerMillion, outputUsdPerMillion: selectedOffer.outputUsdPerMillion,
-      ...(selectedOffer.cachedInputUsdPerMillion !== undefined ? { cachedInputUsdPerMillion: selectedOffer.cachedInputUsdPerMillion } : {}),
+      inputUsdPerMillion: level.inputUsdPerMillion, outputUsdPerMillion: level.outputUsdPerMillion,
+      ...(level.cachedInputUsdPerMillion !== undefined ? { cachedInputUsdPerMillion: level.cachedInputUsdPerMillion } : {}),
+      routerPricing: worstCaseRouterPricing(selectedOffer)!,
     }
     const effectiveReputationScore = effectiveModelReputationScore(
       normalizedModelReputationScore(peer),
@@ -210,8 +222,8 @@ export async function executeRouterSelection(args: {
         model.provider === candidate.provider && model.serviceId === candidate.serviceId))
     if (!allowed.length && allowedModels !== undefined) throw new NoEligibleCandidatesError('None of the allowed models is in this router’s model allow list.')
     // Send only models the router lists, within its price limits, named the way the router names them.
-    const candidates: RouteCandidate[] = allowed.flatMap(({ peer: _peer, ...candidate }) => {
-      const model = routerModel(candidate.serviceId, candidatePricing(candidate))
+    const candidates: RouteCandidate[] = allowed.flatMap(({ peer: _peer, routerPricing, ...candidate }) => {
+      const model = routerModel(candidate.serviceId, routerPricing)
       return model ? [{ ...candidate, routerModel: model }] : []
     })
     if (!candidates.length) throw new NoEligibleCandidatesError('None of the allowed models can be ranked by this router.')

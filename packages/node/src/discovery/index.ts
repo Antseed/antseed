@@ -78,4 +78,4 @@ export {
   type NetworkServiceCatalogPeer,
   type NetworkServiceOffer,
 } from './service-catalog.js';
-export { getMetadataCodec, negotiateMetadataVersion, SERVED_METADATA_VERSIONS, type MetadataVersionCodec } from './metadata-codec.js';
+export { getMetadataCodec, negotiateMetadataVersion, SERVED_METADATA_VERSIONS, withoutExtendedTokenPricing, type MetadataVersionCodec } from './metadata-codec.js';

@@ -8,7 +8,7 @@ import type { MeteringStorage } from './storage.js';
 import type { ReceiptGenerator } from './receipt-generator.js';
 import { debugLog, debugWarn, isContentFreeLogging, upstreamErrorCode } from '../utils/debug.js';
 import { parseResponseUsage } from '../utils/response-usage.js';
-import { computeCostUsdc } from '../payments/pricing.js';
+import { computeTokenCostUsdc } from '../payments/pricing.js';
 import { estimatePromptTokens } from '@antseed/buyer-core';
 
 export interface SellerSessionState {
@@ -157,7 +157,7 @@ export class SellerSessionTracker {
     outputBytes: number;
     responseBody: Uint8Array;
     /** Pre-computed usage from parseResponseUsage — avoids re-parsing the same body. */
-    providerUsage?: { inputTokens: number; outputTokens: number; freshInputTokens?: number; cachedInputTokens?: number };
+    providerUsage?: { inputTokens: number; outputTokens: number; freshInputTokens?: number; cachedInputTokens?: number; cacheWriteInputTokens?: number };
     /** Service (model id) the buyer asked for, recorded for the seller's request log. */
     service?: string;
     /** Why the request failed, when the status code does not carry it (the provider call threw). */
@@ -230,13 +230,25 @@ export class SellerSessionTracker {
     }
 
     if (this._receiptGenerator) {
-      // Price cached input at the cached rate, as the channel charge does.
-      const cachedInputTokens = tokens.method === 'provider-usage' ? providerUsage.cachedInputTokens ?? 0 : 0;
-      const freshInputTokens = tokens.method === 'provider-usage'
-        ? providerUsage.freshInputTokens ?? Math.max(0, tokens.inputTokens - cachedInputTokens)
+      // Price cache reads and writes at their own rates, as the channel charge does.
+      const reported = tokens.method === 'provider-usage';
+      const cachedInputTokens = reported ? providerUsage.cachedInputTokens ?? 0 : 0;
+      const cacheWriteInputTokens = reported ? providerUsage.cacheWriteInputTokens ?? 0 : 0;
+      const freshInputTokens = reported
+        ? providerUsage.freshInputTokens ?? Math.max(0, tokens.inputTokens - cachedInputTokens - cacheWriteInputTokens)
         : tokens.inputTokens;
-      const estimatedCostUsd =
-        Number(computeCostUsdc(freshInputTokens, tokens.outputTokens, providerPricingUsdPerMillion, cachedInputTokens)) / 1_000_000;
+      // Metering runs before billing and is awaited by it, so a price that can't
+      // be computed records 0 here instead of throwing past a served request.
+      let costUsdc = 0n;
+      try {
+        costUsdc = computeTokenCostUsdc(
+          { freshInputTokens, cachedInputTokens, cacheWriteInputTokens, outputTokens: tokens.outputTokens },
+          providerPricingUsdPerMillion,
+        );
+      } catch (err) {
+        debugWarn(`[SessionTracker] Could not price usage receipt; recorded at 0: ${err instanceof Error ? err.message : err}`);
+      }
+      const estimatedCostUsd = Number(costUsdc) / 1_000_000;
       const effectiveUsdPerThousandTokens =
         tokens.totalTokens > 0 ? (estimatedCostUsd / tokens.totalTokens) * 1000 : 0;
       const unitPriceCentsPerThousandTokens = Math.max(0, effectiveUsdPerThousandTokens * 100);

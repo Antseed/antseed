@@ -7,7 +7,7 @@ import { resolveGasRefuelConfig } from '../config/gas-refuel.js'
 import { configFromObject, resolveConfigPath } from '../config/loader.js'
 import { isPricedSellerService } from '../config/effective.js'
 import type { AntseedConfig, SellerFreeTierCLIConfig, TokenPricingUsdPerMillion } from '../config/types.js'
-import { cachedPriceProblem, problemsAdded } from '../config/validation.js'
+import { cachedPriceProblem, inheritedExtendedPricingRefusal, problemsAdded } from '../config/validation.js'
 import { sellerUnitPricingProblems, startProblemsAdded } from '../config/seller-start.js'
 import { ConsoleError } from '../console-error.js'
 import type { FreeTierProgramView, SellerUnitComponent, SellerAlertSettings, SellerAlertsPatch, SellerFreeTierProgramSettings, SellerSettings, SellerSettingsPatch } from '../gateway/console-api/types.js'
@@ -168,6 +168,9 @@ function settingsView(raw: JsonObject, config: AntseedConfig, configPath: string
         inputUsdPerMillion: pricing?.inputUsdPerMillion ?? null,
         outputUsdPerMillion: pricing?.outputUsdPerMillion ?? null,
         cachedInputUsdPerMillion: pricing?.cachedInputUsdPerMillion ?? null,
+        // Only when set, so a flat model's view is unchanged.
+        ...(pricing?.cacheWriteUsdPerMillion !== undefined ? { cacheWriteUsdPerMillion: pricing.cacheWriteUsdPerMillion } : {}),
+        ...(pricing?.contextTiers ? { contextTiers: pricing.contextTiers.map((tier) => ({ ...tier })) } : {}),
         inherited: !serviceConfig.pricing,
         paid,
         unitPrice: unitPriceOf(serviceConfig.unitBillingModels),
@@ -367,6 +370,13 @@ function applySellerSettingsChanges(raw: JsonObject, body: unknown): string[] {
       if (!service) bad(`pricing: no service ${String(item.service)} under provider ${String(item.provider)} in the config file`)
       const priceKeys = ['inputUsdPerMillion', 'outputUsdPerMillion', 'cachedInputUsdPerMillion'] as const
       if (priceKeys.some((key) => item[key] !== undefined)) {
+        const providerDefaults = (provider as { defaults?: unknown } | undefined)?.defaults
+        const inheritedRefusal = inheritedExtendedPricingRefusal(
+          service.pricing && typeof service.pricing === 'object' ? service.pricing as unknown as TokenPricingUsdPerMillion : undefined,
+          providerDefaults && typeof providerDefaults === 'object' ? providerDefaults as TokenPricingUsdPerMillion : undefined,
+        )
+        if (inheritedRefusal) bad(`pricing: ${String(item.service)}: ${inheritedRefusal}`)
+        // Spread: the service's own cache-write price and context tiers survive a price edit.
         const current = (service.pricing && typeof service.pricing === 'object' ? service.pricing : {}) as JsonObject
         const next: JsonObject = { ...current }
         for (const key of priceKeys) {

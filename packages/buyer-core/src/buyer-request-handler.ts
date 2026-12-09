@@ -35,6 +35,7 @@ import {
 } from '@antseed/api-adapter';
 import { CONNECTION_CAPABILITY_RESPONSE_AUTH_V1 } from '@antseed/protocol/messages';
 import { buyerFault, peerFault } from './errors.js';
+import { estimateMaxTokenCostUsdc } from './pricing.js';
 import { adaptPeerFaultErrorResponse } from './peer-error-response.js';
 
 export interface RequestStreamResponseMetadata {
@@ -260,6 +261,13 @@ export class BuyerRequestHandler {
         ) {
           throw new Error(
             `Cannot send paid ${requestProtocol} request for service "${requestedService}" without service unit billing metadata`,
+          );
+        }
+        // An offer whose token prices can't be priced exactly can't be checked or paid: never send to it.
+        if (billingRoute?.tokenPricing && estimateMaxTokenCostUsdc(0, 0, billingRoute.tokenPricing) === null) {
+          throw peerFault(
+            `Peer ${peer.peerId.slice(0, 12)}... announces token prices for "${requestedService}" that can't be priced exactly`,
+            'pricing-unusable',
           );
         }
         const price = negotiator.trackRequestBillingContext(req, requestedService, billingRoute, options?.maxVideoCostUsdc);
