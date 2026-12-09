@@ -2,11 +2,10 @@ import { execFileSync } from 'node:child_process';
 import { existsSync } from 'node:fs';
 import path from 'node:path';
 
+const npmCliAt = (...root) => path.resolve(...root, 'node_modules', 'npm', 'bin', 'npm-cli.js');
+
 function windowsNpmCliCandidates(dir) {
-  return [
-    path.resolve(dir, 'node_modules', 'npm', 'bin', 'npm-cli.js'),
-    path.resolve(dir, '..', 'node_modules', 'npm', 'bin', 'npm-cli.js'),
-  ];
+  return [npmCliAt(dir), npmCliAt(dir, '..')];
 }
 
 function resolveNpmCli() {
@@ -37,7 +36,7 @@ function resolveNpmCli() {
     ).trim();
     const prefixCandidates = process.platform === 'win32'
       ? windowsNpmCliCandidates(prefix)
-      : [path.resolve(prefix, 'lib', 'node_modules', 'npm', 'bin', 'npm-cli.js')];
+      : [npmCliAt(prefix, 'lib')];
     for (const candidate of prefixCandidates) {
       if (existsSync(candidate)) {
         return candidate;
@@ -50,9 +49,9 @@ function resolveNpmCli() {
   const commonCandidates = process.platform === 'win32'
     ? windowsNpmCliCandidates(path.dirname(process.execPath))
     : [
-        '/usr/local/lib/node_modules/npm/bin/npm-cli.js',
-        '/opt/homebrew/lib/node_modules/npm/bin/npm-cli.js',
-        path.resolve(path.dirname(process.execPath), '..', 'lib', 'node_modules', 'npm', 'bin', 'npm-cli.js'),
+        npmCliAt('/usr/local/lib'),
+        npmCliAt('/opt/homebrew/lib'),
+        npmCliAt(path.dirname(process.execPath), '..', 'lib'),
       ];
   return commonCandidates.find((candidate) => existsSync(candidate));
 }

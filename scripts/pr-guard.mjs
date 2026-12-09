@@ -230,16 +230,19 @@ function tarballProblem(id, match, actual) {
   return actual !== expected ? `does not fetch ${id} from the registry's ${expected}` : undefined;
 }
 
+/** Why a lockfile integrity field is missing or empty, or undefined. */
+const integrityProblem = (id, value) => (typeof value !== 'string' || !value ? `has no integrity for ${id}` : undefined);
+
 /** Why one lockfile package entry is not a registry package fetched by its own name and version, or undefined. */
 function registryEntryProblem(id, entry) {
   const match = id.match(REGISTRY_KEY);
-  if (!match) return `has "${id}", which is not a registry package name and version`;
+  if (!match) return 'has an entry that is not a registry package name and version';
   const resolution = entry instanceof Map ? entry.get('resolution') : undefined;
   if (!(resolution instanceof Map)) return `has no resolution the guard can read for ${id}`;
   const other = [...resolution.keys()].filter((name) => name !== 'integrity' && name !== 'tarball');
   if (other.length) return `resolves ${id} by ${other.map(String).join(', ')}, not from the npm registry`;
-  const integrity = resolution.get('integrity');
-  if (typeof integrity !== 'string' || !integrity) return `has no integrity for ${id}`;
+  const integrityError = integrityProblem(id, resolution.get('integrity'));
+  if (integrityError) return integrityError;
   const tarball = resolution.get('tarball');
   if (tarball === undefined) return undefined;
   return tarballProblem(id, match, tarball);
@@ -271,10 +274,9 @@ export function npmLockfileEntries(path, lock) {
     if (key === '') continue;   // the guard's own package.json
     const id = `${key.replace(/^(.*\/)?node_modules\//, '')}@${entry?.version}`;
     const match = key.startsWith('node_modules/') ? id.match(REGISTRY_KEY) : null;
-    if (!match) { out.push({ path, message: `has "${key}", which is not a registry package name and version` }); continue; }
-    const problem = tarballProblem(id, match, entry.resolved);
+    if (!match) { out.push({ path, message: 'has an entry that is not a registry package name and version' }); continue; }
+    const problem = tarballProblem(id, match, entry.resolved) ?? integrityProblem(id, entry.integrity);
     if (problem) out.push({ path, message: problem });
-    else if (typeof entry.integrity !== 'string' || !entry.integrity) out.push({ path, message: `has no integrity for ${id}` });
   }
   return out;
 }
@@ -387,24 +389,25 @@ function lockfileFindings({ before, after }) {
   return { failures, install };
 }
 
-/** Checks pnpm hooks, pnpm-managed files, the root workspace file, and the root lockfile for one diff entry. */
-function checkPnpmFiles(file, renamedFrom, { read, yaml, base, head }) {
-  const failures = [];
-  const install = [];
-  const readYamlAt = (ref, path) => {
+/** A root pnpm YAML file at both ends: before is what the base branch has; after is absent if the file left this path,
+ * and null if it can't be checked (a symlink, or a file that can't be parsed). */
+function readYamlChange(file, path, { read, yaml, base, head }) {
+  const readYamlAt = (ref) => {
     const source = read(ref, path);
     return source === null ? null : readYaml(source, yaml);
   };
-  // A root pnpm file at both ends: before is what the base branch has; after is absent if the file left this path,
-  // and null if it can't be checked (a symlink, or a file that can't be parsed).
-  const readYamlChange = (path) => {
-    const before = file.status === 'added' ? NO_FILE() : readYamlAt(base, path);
-    let after;
-    if (file.status === 'deleted' || file.path !== path) after = NO_FILE();
-    else if (file.symlink) after = null;
-    else after = readYamlAt(head, path);
-    return { before, after };
-  };
+  const before = file.status === 'added' ? NO_FILE() : readYamlAt(base);
+  let after;
+  if (file.status === 'deleted' || file.path !== path) after = NO_FILE();
+  else if (file.symlink) after = null;
+  else after = readYamlAt(head);
+  return { before, after };
+}
+
+/** Checks pnpm hooks, pnpm-managed files, the root workspace file, and the root lockfile for one diff entry. */
+function checkPnpmFiles(file, renamedFrom, context) {
+  const failures = [];
+  const install = [];
   const verb = ({ added: 'adds', deleted: 'deletes' })[file.status] ?? 'changes';
   const paths = [file.path, renamedFrom].filter(Boolean);
 
@@ -416,9 +419,9 @@ function checkPnpmFiles(file, renamedFrom, { read, yaml, base, head }) {
     const kind = PNPM_FILES.find(([pattern]) => pattern.test(path))?.[1];
     if (kind) install.push({ path, message: `${path === file.path ? verb : 'renames away'} ${kind}` });
   }
-  if (paths.includes(WORKSPACE)) install.push(...workspaceFindings(readYamlChange(WORKSPACE)));
+  if (paths.includes(WORKSPACE)) install.push(...workspaceFindings(readYamlChange(file, WORKSPACE, context)));
   if (paths.includes(LOCKFILE)) {
-    const lockfile = lockfileFindings(readYamlChange(LOCKFILE));
+    const lockfile = lockfileFindings(readYamlChange(file, LOCKFILE, context));
     failures.push(...lockfile.failures);
     install.push(...lockfile.install);
   }

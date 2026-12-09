@@ -364,8 +364,8 @@ test('lockfile packages must be registry packages fetched by their own name and 
     ['  a@1.0.0:\n    resolution: {url: https://github.com/x/a/releases/a.tar.gz, integrity: sha512-a}', 'resolves a@1.0.0 by url, not from the npm registry'],
     ['  a@1.0.0:\n    resolution: {tarball: https://registry.npmjs.org/a/-/a-1.0.0.tgz}', 'has no integrity for a@1.0.0'],
     ['  a@1.0.0:\n    version: 1.0.0', 'has no resolution the guard can read for a@1.0.0'],
-    ['  a@file:vendor/a:\n    resolution: {directory: vendor/a, type: directory}', 'has "a@file:vendor/a", which is not a registry package name and version'],
-    ['  a@work:1.0.0:\n    resolution: {integrity: sha512-a}', 'has "a@work:1.0.0", which is not a registry package name and version'],
+    ['  a@file:vendor/a:\n    resolution: {directory: vendor/a, type: directory}', 'has an entry that is not a registry package name and version'],
+    ['  a@work:1.0.0:\n    resolution: {integrity: sha512-a}', 'has an entry that is not a registry package name and version'],
   ]) {
     assert.deepEqual(entries(entry), [message], entry);
     const files = [changed('pnpm-lock.yaml')];
@@ -423,8 +423,8 @@ test('the npm lockfiles CI installs from must fetch registry packages by their o
     [lock({ 'node_modules/yaml': { ...yaml, resolved: 'https://registry.npmjs.org/yaml/-/yaml-2.8.0.tgz' } }), wrongTarball],
     [lock({ 'node_modules/yaml': { version: '2.9.1' } }), wrongTarball],
     [lock({ 'node_modules/yaml': { ...yaml, integrity: '' } }), 'has no integrity for yaml@2.9.1'],
-    [lock({ 'node_modules/yaml': { resolved: '../vendor/yaml', link: true } }), 'has "node_modules/yaml", which is not a registry package name and version'],
-    [lock({ 'vendor/yaml': yaml }), 'has "vendor/yaml", which is not a registry package name and version'],
+    [lock({ 'node_modules/yaml': { resolved: '../vendor/yaml', link: true } }), 'has an entry that is not a registry package name and version'],
+    [lock({ 'vendor/yaml': yaml }), 'has an entry that is not a registry package name and version'],
     ['{ not json', "can't be read, so where its packages come from can't be checked"],
   ]) {
     const files = [changed(path)];
@@ -442,7 +442,7 @@ test('the npm lockfiles CI installs from must fetch registry packages by their o
   assert.deepEqual(npmLockfileEntries(path, JSON.parse(lock({ 'node_modules/yaml': yaml, 'node_modules/yaml/node_modules/@scope/b': scoped }))), []);
 });
 
-test('rejected lockfile URLs are omitted from annotations and the job summary', () => {
+test('rejected lockfile URLs and package keys are omitted from annotations and the job summary', () => {
   const credential = 'placeholder-signed-token';
   const signedUrl = `https://user:${credential}@mirror.example/a-1.0.0.tgz?sig=${credential}`;
   const npmLock = JSON.stringify({
@@ -450,18 +450,24 @@ test('rejected lockfile URLs are omitted from annotations and the job summary', 
     packages: {
       '': { dependencies: { yaml: '2.9.1' } },
       'node_modules/yaml': { version: '2.9.1', resolved: signedUrl, integrity: 'sha512-y' },
+      [`vendor/${credential}/yaml`]: { version: '2.9.1', resolved: signedUrl, integrity: 'sha512-y' },
     },
   });
   const result = reviewAs(true, [changed('pnpm-lock.yaml'), changed('scripts/pr-guard/package-lock.json')], {
     base: { 'pnpm-lock.yaml': lockfile('12.26.0') },
     head: {
-      'pnpm-lock.yaml': lockfile('12.26.0', `  a@1.0.0:\n    resolution: {integrity: sha512-a, tarball: "${signedUrl}"}\n`),
+      'pnpm-lock.yaml': lockfile('12.26.0', [
+        `  a@1.0.0:\n    resolution: {integrity: sha512-a, tarball: "${signedUrl}"}`,
+        `  'b@${signedUrl}':\n    resolution: {integrity: sha512-b, tarball: "${signedUrl}"}`,
+      ].join('\n\n') + '\n'),
       'scripts/pr-guard/package-lock.json': npmLock,
     },
   });
   assert.deepEqual(result.failures, [
     { path: 'pnpm-lock.yaml', message: "does not fetch a@1.0.0 from the registry's https://registry.npmjs.org/a/-/a-1.0.0.tgz" },
+    { path: 'pnpm-lock.yaml', message: 'has an entry that is not a registry package name and version' },
     { path: 'scripts/pr-guard/package-lock.json', message: "does not fetch yaml@2.9.1 from the registry's https://registry.npmjs.org/yaml/-/yaml-2.9.1.tgz" },
+    { path: 'scripts/pr-guard/package-lock.json', message: 'has an entry that is not a registry package name and version' },
   ]);
   for (const finding of result.failures) {
     const line = annotation('error', finding);

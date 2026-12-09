@@ -55,7 +55,7 @@ jobs:
       - name: Install the guard's YAML parser from its lockfile
         run: |
           if [ -f scripts/pr-guard/package-lock.json ]; then
-            npm ci --prefix scripts/pr-guard --ignore-scripts --no-audit --no-fund
+            npm run setup:pr-guard
           fi
 
       - name: Check the PR's diff with the base branch's guard
