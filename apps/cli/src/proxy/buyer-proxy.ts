@@ -564,6 +564,7 @@ function requestShape(request: SerializedHttpRequest): RouteRequestShape {
   return {
     inputTokens: Math.round(request.body.length / 4),
     outputTokens: Math.min(cap ?? 400, 2_000),
+    streamed: requestWantsStreaming(request.headers, request.body, fields),
   }
 }
 /**
@@ -2042,14 +2043,6 @@ export class BuyerProxy {
     return serviceId ? policyModelKey(serviceId) : null
   }
 
-  private _peerLatency(peerId: string, serviceId: string | null): number | null {
-    return this._sellerHealth.stats(peerId, this._healthServiceKey(serviceId), this._now())?.firstTokenMs ?? null
-  }
-
-  private _peerThroughput(peerId: string, serviceId: string | null): number | null {
-    return this._sellerHealth.stats(peerId, this._healthServiceKey(serviceId), this._now())?.tokensPerSecond ?? null
-  }
-
   /**
    * Sellers the paying identity already has an open payment channel with, so
    * routing can spread traffic without reserving funds on new sellers. Null
@@ -2065,12 +2058,12 @@ export class BuyerProxy {
     }
   }
 
-  private _attemptTimeoutMs(timedLike: { peerId: string; serviceId: string }, request: SerializedHttpRequest): number | null {
-    return adaptiveFirstTokenTimeoutMs(
-      this._sellerHealth.stats(timedLike.peerId, this._healthServiceKey(timedLike.serviceId), this._now()),
-      requestShape(request).outputTokens,
-      requestWantsStreaming(request.headers, request.body),
-    )
+  private _attemptTimeoutMs(
+    timedLike: { peerId: string; serviceId: string },
+    shape: Pick<RouteRequestShape, 'outputTokens' | 'streamed'>,
+  ): number | null {
+    const stats = this._sellerHealth.stats(timedLike.peerId, this._healthServiceKey(timedLike.serviceId), this._now())
+    return adaptiveFirstTokenTimeoutMs(stats, shape.outputTokens, shape.streamed === true)
   }
 
   /** A seller answered: count the success and how fast the answer came. */
@@ -2096,8 +2089,8 @@ export class BuyerProxy {
 
   /**
    * Candidate selection and ranking for a model-only request. The real
-   * routing path and `GET /_antseed/route-preview` both call this, so the
-   * preview shows exactly what routing would do. `verdicts` lists every
+   * routing path and `GET /_antseed/route-preview` both call this; the preview
+   * plans a made-up streamed request. `verdicts` lists every
    * seller advertising the model with why it is (in)eligible; `candidates`
    * are the eligible ones in dispatch order.
    */
@@ -2105,6 +2098,8 @@ export class BuyerProxy {
     modelPeers: PeerInfo[]
     modelPlans: Map<string, PeerProtocolRoutePlan>
     request: SerializedHttpRequest
+    /** `requestShape(request)`, read once by the caller, which plans the same request more than once. */
+    shape: RouteRequestShape
     requestProtocol: ServiceApiProtocol | null
     requestedService: string
     explicitProvider: string | null
@@ -2118,7 +2113,7 @@ export class BuyerProxy {
     /** The buyer's open-channel sellers, when the caller plans many models and read them once. */
     openChannels?: () => Set<string> | null
   }) {
-    const { modelPeers, modelPlans, request, requestProtocol, requestedService, explicitProvider, requiredParameters } = input
+    const { modelPeers, modelPlans, request, shape, requestProtocol, requestedService, explicitProvider, requiredParameters } = input
     const policyRouter = this._node.router as BuyerPolicyRouter | null | undefined
     const requestPolicy = input.requestPolicy
     // Under a gateway policy the buyer's config is the top level of the
@@ -2284,7 +2279,7 @@ export class BuyerProxy {
       saturated: typeof candidate.peer.maxConcurrency === 'number' && candidate.peer.maxConcurrency > 0
         && (this._inFlightBySeller.get(candidate.peerId.toLowerCase()) ?? 0) >= candidate.peer.maxConcurrency,
       reported: candidate.offer.performance ?? null,
-    }), this._sellerHealth, requestShape(request), {
+    }), this._sellerHealth, shape, {
       now,
       affinityKey: input.affinityKey ?? null,
       ...this._adaptiveRouting,
@@ -2309,7 +2304,7 @@ export class BuyerProxy {
         peerId: (candidate) => candidate.peerId,
         totalPrice: (candidate) => modelRouteTotalPrice(candidate),
         trustScore: (candidate) => this._modelTrust(candidate.peer, candidate.serviceId).trust,
-        latencyMs: (candidate) => this._peerLatency(candidate.peerId, candidate.serviceId),
+        latencyMs: (candidate) => healthOf(candidate).observedFirstTokenMs,
         coolingDown: isCooling,
         unhealthy: (candidate) => healthOf(candidate).unhealthy,
       })
@@ -2370,9 +2365,10 @@ export class BuyerProxy {
         basis = reported && reportedSuccessPrior(reported) !== null ? ` (seller reports ${reported.requests} requests in the last hour)` : ' (no data yet)'
       }
       verdict.reasons.push(`success ~${Math.round(health.successProbability * 100)}%${basis}`)
-      const latency = this._peerLatency(candidate.peerId, candidate.serviceId)
+      // The figures the expected time counted: none where it used the seller's reported or the network's.
+      const latency = health.observedFirstTokenMs
       if (latency !== null) verdict.reasons.push(`first token ~${Math.round(latency)}ms`)
-      const throughput = this._peerThroughput(candidate.peerId, candidate.serviceId)
+      const throughput = health.observedTokensPerSecond
       if (throughput !== null) verdict.reasons.push(`~${Math.round(throughput)} tok/s`)
       const healthKey = this._healthServiceKey(candidate.serviceId)
       const stats = health.stats
@@ -3823,7 +3819,9 @@ export class BuyerProxy {
           successes: Math.round(stats.successes * 100) / 100,
           failures: Math.round(stats.failures * 100) / 100,
           firstTokenMs: stats.firstTokenMs === null ? null : Math.round(stats.firstTokenMs),
+          streamFirstTokenMs: stats.streamFirstTokenMs == null ? null : Math.round(stats.streamFirstTokenMs),
           tokensPerSecond: stats.tokensPerSecond === null ? null : Math.round(stats.tokensPerSecond),
+          provenTokensPerSecond: stats.provenTokensPerSecond == null ? null : Math.round(stats.provenTokensPerSecond),
           lastSuccessAt: stats.lastSuccessAt,
           lastFailureAt: stats.lastFailureAt,
           lastFailureReason: stats.lastFailureReason,
@@ -4562,7 +4560,9 @@ export class BuyerProxy {
       method: 'POST',
       path: '/v1/chat/completions',
       headers: { 'content-type': 'application/json' },
-      body: new TextEncoder().encode(JSON.stringify({ model })),
+      // There is no client request to read the delivery mode from: plan for a streamed one, as chat clients
+      // send. A request without a stream can rank the same sellers differently.
+      body: new TextEncoder().encode(JSON.stringify({ model, stream: true })),
     }
     const freeOnly = isFreeOnlyPolicy(requestPolicy)
     const { candidatePeers, routePlanByPeerId } = selectCandidatePeersForRouting(peers, requestProtocol, model, null, { preferFreeRoutes: freeOnly })
@@ -4570,6 +4570,7 @@ export class BuyerProxy {
       modelPeers: candidatePeers,
       modelPlans: routePlanByPeerId,
       request,
+      shape: requestShape(request),
       requestProtocol,
       requestedService: model,
       explicitProvider: null,
@@ -5430,10 +5431,12 @@ export class BuyerProxy {
       // Conversations the client identifies (session id, prompt-cache key)
       // stay on one seller so its prompt cache keeps paying off.
       const affinityKey = routingConversationKey ?? promptCacheKey(serializedReq)
+      const shape = requestShape(serializedReq)
       const planRoutes = (selection: CandidatePeerRouteSelection, deterministic = false) => this._planModelRoutes({
         modelPeers: selection.candidatePeers,
         modelPlans: selection.routePlanByPeerId,
         request: serializedReq,
+        shape,
         requestProtocol,
         requestedService,
         explicitProvider,
@@ -5658,7 +5661,7 @@ export class BuyerProxy {
               // probe of a seller with no recent data waits no longer than the
               // seller it stands in for would.
               attemptTimeoutMs: unmarkedAfter && !nativeVideo
-                ? this._attemptTimeoutMs(selected === explored ? candidates[index + 1]! : selected, serializedReq)
+                ? this._attemptTimeoutMs(selected === explored ? candidates[index + 1]! : selected, shape)
                 : null,
               teeBinding,
             },
