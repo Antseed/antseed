@@ -6,6 +6,11 @@ This project uses selective package publishing. Each release entry lists the pub
 
 ## Unreleased
 
+### Changed
+
+- Source builds: building from source needs pnpm 12 (`packageManager` pins 12.26.0; pnpm 9 no longer gets fixes). The settings that were in `package.json#pnpm` and `.npmrc` now live in `pnpm-workspace.yaml`, and the dependencies allowed to run install scripts are the ones set to `true` under its `allowBuilds`. The Nix flake builds the same pnpm release.
+- PR guard: the `PR guard` check now also fails, for authors outside the team, on a change to a workspace setting other than `packages`, `catalog` and `catalogs`, on a pnpm settings file, lockfile, `.npmrc`, pnpmfile or `binding.gyp` anywhere but the root workspace file and lockfile, on a change to the pnpm version or a runtime in a `package.json` or in the lockfile, on an added or changed install script pnpm 12 runs, and on YAML in the workspace file that pnpm could read differently. For every author, it fails on a package in `pnpm-lock.yaml`, or in the npm lockfiles of the guard and the TEE seller image, that does not come from the npm registry under its own name and version.
+
 ### Fixed
 
 - Verifier (`@antseed/antseed-verifier`): raise the minimum `@phala/dcap-qvl` version to `0.5.4` to fix [GHSA-hm75-537v-xx2c](https://github.com/Phala-Network/dcap-qvl/security/advisories/GHSA-hm75-537v-xx2c) in TDX quote verification.
