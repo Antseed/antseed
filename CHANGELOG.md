@@ -6,6 +6,10 @@ This project uses selective package publishing. Each release entry lists the pub
 
 ## Unreleased
 
+### Fixed
+
+- Connected apps (desktop, `@antseed/connected-apps`): an app that picks only from the model list in its config (OpenCode, pi, Crush, Hermes, Zed, Droid, goose) is no longer left with no models while its card says connected. Connecting it while the gateway's model list can't be read now fails with the reason, writes nothing, and the card offers Connect again. When a reconnect (at launch, or after a gateway, key or privacy change) can't read the list and such an app has no models saved yet, for example after quit took a local gateway's patch off, the desktop reads the list again in the background (after 5, 15, 30, 60 and 120 seconds) and re-patches the app once the gateway answers, then shows the error if it never does. Models already saved are still kept through a failed read.
+
 ## 2026-12-08 — CLI 0.1.278, Node 0.2.203, Desktop 0.2.110
 
 ### Packages

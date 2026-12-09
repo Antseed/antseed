@@ -20,6 +20,7 @@ import {
   backupConfigFile,
   expandTilde,
   forgetSelection,
+  keptModels,
   parseJsoncObject,
   pickModel,
   pickModels,
@@ -425,7 +426,28 @@ export type ConfigPatchTarget = {
 export type WrittenModels = {
   readonly modelIds: readonly string[];
   readonly defaulted: readonly string[];
+  /**
+   * For a write without the gateway's model list (`modelsLoaded` false) to a
+   * tool that keeps a static list (`configPatchListsModels`): whether every
+   * config it wrote still lists the models saved there before. False when one
+   * has none (a first connect, or after quit took the patch off): that tool
+   * has nothing to pick until the list is read. Unset otherwise.
+   */
+  readonly savedModelsKept?: boolean;
 };
+
+/**
+ * Formats whose tool picks only from the model list written into its config,
+ * so a config written without the gateway's list and with none saved leaves
+ * the tool with nothing to use. Codex keeps its catalog, and the others need
+ * no list.
+ */
+const STATIC_MODEL_LIST_FORMATS: ReadonlySet<string> = new Set(['opencode', 'droid', 'pi', 'crush', 'goose', 'hermes', 'zed']);
+
+/** Whether the tool can use only the models its config lists (see STATIC_MODEL_LIST_FORMATS). */
+export function configPatchListsModels(patch: ConfigPatchDef): boolean {
+  return STATIC_MODEL_LIST_FORMATS.has(patch.format ?? 'opencode');
+}
 
 /** A ConfigPatchTarget (or legacy buyer port) normalized for the writers. */
 export type ResolvedTarget = {
@@ -443,6 +465,8 @@ export type ResolvedTarget = {
   readonly loopback: boolean;
   /** Told what each `pickModels` call chose, so `writeConfigPatch` can report it. */
   readonly recordPick?: (pick: { modelIds: readonly string[]; defaulted: readonly string[] }) => void;
+  /** Told how many saved models a static-list writer kept when the list wasn't read (`keptModels`). */
+  readonly recordKept?: (count: number) => void;
   /** Resolves a profile baseURL template (`http://localhost:{buyerPort}[/v1]`). */
   baseUrl(template: string): string;
 };
@@ -544,6 +568,8 @@ export function writeConfigPatch(patch: ConfigPatchDef, target: ConfigPatchTarge
   const modelIds = new Set<string>();
   const defaulted = new Set<string>();
   let picked = false;
+  // One count per config written (native and each WSL distro).
+  const kept: number[] = [];
   const t: ResolvedTarget = {
     ...resolveTarget(target),
     recordPick: (pick) => {
@@ -551,12 +577,14 @@ export function writeConfigPatch(patch: ConfigPatchDef, target: ConfigPatchTarge
       for (const id of pick.modelIds) modelIds.add(id);
       for (const id of pick.defaulted) defaulted.add(id);
     },
+    recordKept: (count) => { kept.push(count); },
   };
   writeConfigPatchFor(patch, t, wslTargetsFile);
   // A writer that doesn't pick (it lists the target's models and selects none) writes the target's list.
   return {
     modelIds: [...(picked ? modelIds : t.modelIds)].sort(),
     defaulted: [...defaulted].sort(),
+    ...(kept.length > 0 ? { savedModelsKept: kept.every((count) => count > 0) } : {}),
   };
 }
 
@@ -827,7 +855,7 @@ function applyOpencodeProviderToFile(filePath: string, patch: OpencodeConfigPatc
         ...(model.reasoning ? { reasoning: true } : {}),
         limit: { context: ANTSEED_MODEL_CONTEXT_WINDOW, output: ANTSEED_MODEL_MAX_OUTPUT_TOKENS },
       }]))
-      : asObject(asObject(providers[patch.providerKey])['models']),
+      : keptModels(t, asObject(asObject(providers[patch.providerKey])['models'])),
   };
   config['provider'] = providers;
   const selected = pick.selected;
@@ -1101,6 +1129,8 @@ function applyDroidModelToFile(filePath: string, patch: DroidConfigPatchDef, bas
       ...(model.reasoning ? { reasoningEffort: DROID_DEFAULT_REASONING } : {}),
       apiKey: t.apiKey,
     }));
+  // No list read and none saved (no state yet): the entries are all this write has.
+  if (!state && !t.legacy && !t.modelsLoaded) keptModels(t, entries);
   const newIds = entries.map((entry) => entry.id);
   // Membership is checked per model; a gateway can list hundreds.
   const newIdSet = new Set(newIds);
@@ -1123,6 +1153,7 @@ function applyDroidModelToFile(filePath: string, patch: DroidConfigPatchDef, bas
   // keep them rather than lose the way back to the user's own default. They
   // still move to the current gateway and key.
   if (state && !t.legacy && !t.modelsLoaded) {
+    keptModels(t, customModels.filter((model) => isManagedDroidModel(model, patch, managedIdSet)));
     config['customModels'] = customModels.map((model) => (isManagedDroidModel(model, patch, managedIdSet)
       ? { ...(model as JsonObject), baseUrl: baseURL, apiKey: t.apiKey, ...headerFields }
       : model));
@@ -1352,7 +1383,7 @@ function applyPiProviderToFiles(modelsPath: string, settingsPath: string, patch:
         contextWindow: ANTSEED_MODEL_CONTEXT_WINDOW,
         maxTokens: ANTSEED_MODEL_MAX_OUTPUT_TOKENS,
       }))
-      : savedList(asObject(providers[patch.providerKey])['models']),
+      : keptModels(t, savedList(asObject(providers[patch.providerKey])['models'])),
   };
   config['providers'] = providers;
   writeJsonFile(modelsPath, config);
@@ -1468,7 +1499,7 @@ function applyCrushProviderToFile(filePath: string, patch: CrushConfigPatchDef, 
           ? { can_reason: true, reasoning_levels: [...CONNECTED_APP_REASONING_LEVELS], default_reasoning_effort: CONNECTED_APP_DEFAULT_REASONING }
           : {}),
       }))
-      : savedList(asObject(providers[patch.providerKey])['models']),
+      : keptModels(t, savedList(asObject(providers[patch.providerKey])['models'])),
   };
   config['providers'] = providers;
   const replaced: JsonObject = {};
@@ -1583,7 +1614,7 @@ function applyHermesConfigPatch(patch: HermesConfigPatchDef, t: ResolvedTarget):
     ? Object.fromEntries(pick.models.map((model) => [model.id, {
       context_length: ANTSEED_MODEL_CONTEXT_WINDOW,
     }]))
-    : asObject(saved['models']);
+    : keptModels(t, asObject(saved['models']));
   document.setIn(['providers', patch.providerKey], {
     name: HERMES_PROVIDER_NAME,
     api: t.baseUrl(patch.baseURL),
@@ -1688,7 +1719,7 @@ function applyZedConfigPatch(patch: ZedConfigPatchDef, t: ResolvedTarget): void 
       ? pick.models.map((model) => (
         { name: model.id, display_name: modelLabel(model), max_tokens: ANTSEED_MODEL_CONTEXT_WINDOW }
       ))
-      : savedList(asObject(compatible[patch.providerName])['available_models']),
+      : keptModels(t, savedList(asObject(compatible[patch.providerName])['available_models'])),
   };
   languageModels['openai_compatible'] = compatible;
   config['language_models'] = languageModels;

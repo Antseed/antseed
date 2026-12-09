@@ -12,7 +12,7 @@ import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { parse, parseDocument } from 'yaml';
 
-import { finishConfigPatch, removeConfigPatch, writeConfigPatch, type ConfigPatchDef, type ConfigPatchModel, type ConfigPatchTarget } from './config-patch.js';
+import { configPatchListsModels, finishConfigPatch, removeConfigPatch, writeConfigPatch, type ConfigPatchDef, type ConfigPatchModel, type ConfigPatchTarget } from './config-patch.js';
 
 const KEY = 'antseed_test_0123456789';
 const A = { id: 'model-a', label: 'Model A' };
@@ -252,6 +252,31 @@ for (const writer of LISTING_WRITERS) {
     });
   });
 }
+
+for (const writer of LISTING_WRITERS) {
+  test(`${writer.name}: a write without the list says whether the config still has saved models`, async () => {
+    await withDir(async (dir) => {
+      const patch = writer.patch(dir);
+      const unread = { ...target([]), modelsLoaded: false };
+      // A first connect while the list can't be read: nothing saved, so the tool has nothing to pick.
+      assert.equal(writeConfigPatch(patch, unread).savedModelsKept, false);
+      assert.deepEqual(await writer.listed(dir), []);
+      // Once the list loads it is written, and a later failed read keeps it.
+      assert.equal(writeConfigPatch(patch, target([A, B])).savedModelsKept, undefined);
+      assert.equal(writeConfigPatch(patch, unread).savedModelsKept, true);
+      assert.deepEqual(await writer.listed(dir), [A.id, B.id]);
+      removeConfigPatch(patch);
+    });
+  });
+}
+
+test('only the tools that pick from a list in their config need the gateway\'s list to be usable', async () => {
+  await withDir(async (dir) => {
+    for (const writer of WRITERS) {
+      assert.equal(configPatchListsModels(writer.patch(dir)), LISTING_WRITERS.includes(writer), writer.name);
+    }
+  });
+});
 
 test('T3 Code: a gateway serving no text models empties the list; one that could not be read keeps it', async () => {
   await withDir(async (dir) => {

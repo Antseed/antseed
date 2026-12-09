@@ -81,6 +81,9 @@ test('a list that could not be read is told apart from an empty one', async () =
   const failed = await read(async () => { throw new Error('HTTP 502'); });
   assert.deepEqual(failed.models, []);
   assert.equal(failed.modelsLoaded, false);
+  // Why, for the error an explicit connect shows.
+  assert.equal(failed.loadError, 'HTTP 502');
+  assert.equal(empty.loadError, undefined);
 });
 
 test('the patch target carries the models, the unlisted models and whether the list loaded', () => {

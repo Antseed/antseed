@@ -11,7 +11,7 @@
  */
 import { existsSync, readFileSync, rmSync } from 'node:fs';
 import { mkdir, writeFile } from 'node:fs/promises';
-import { finishConfigPatch, isConfigPatchConnected, removeConfigPatch, writeConfigPatch, type ConfigPatchDef } from '@antseed/connected-apps/config-patch';
+import { finishConfigPatch, isConfigPatchConnected, removeConfigPatch, writeConfigPatch, type ConfigPatchDef, type WrittenModels } from '@antseed/connected-apps/config-patch';
 import { RETIRED_APP_PROFILES } from '@antseed/connected-apps/defaults';
 import { readWslTargets } from '@antseed/connected-apps/wsl';
 import type { AppLaunchTarget } from '../launch-settings.js';
@@ -24,7 +24,8 @@ import { patchesComeOffAtQuit, relayTarget } from './relay-target.js';
 import { createSerialQueue } from '../../serial-queue.js';
 import { createConfigChangeLog } from './config-changes.js';
 import { fetchGatewayModelEntries } from '../../gateway/models.js';
-import { appModelsReader, patchTarget, type AppModels } from './app-models.js';
+import { appModelsReader, patchTarget, unloadedModelsError, type AppModels } from './app-models.js';
+import { createModelRetry } from './model-retry.js';
 import { getGatewaySettings } from '../../gateway/settings.js';
 import {
   claudeGatewaySlotsPath,
@@ -57,6 +58,30 @@ let errors: Record<string, string> = {};
 const configChanges = createConfigChangeLog();
 /** Serializes connects so concurrent clicks don't interleave config writes. */
 const queue = createSerialQueue();
+/**
+ * Reads the model list again for an app a reconnect left with none
+ * (`WrittenModels.savedModelsKept` false). Cleared on disconnect and quit.
+ */
+const modelRetry = createModelRetry({
+  retry: (name) => {
+    void serialized(async () => {
+      if (!connected.includes(name) || machineWideChangesDisabled()) {
+        modelRetry.clear(name);
+        return;
+      }
+      log(`${findConnectableProfile(name)?.label ?? name}: reading the gateway's models again`);
+      await applyPatches([name], undefined, { freshModels: true, retrying: true });
+      await persist();
+    }).catch(() => {
+      // Closing: quit cleared the retries.
+    });
+  },
+  giveUp: (name) => {
+    const label = findConnectableProfile(name)?.label ?? name;
+    errors[name] = `Could not load the gateway's models, so ${label} has none to use. Connect it again to retry.`;
+    log(`${label}: still no model list from the gateway; gave up reading it again`);
+  },
+});
 
 export function initConnectedApps(deps: ConnectedAppsDeps): void {
   injected = deps;
@@ -184,13 +209,25 @@ async function restartApps(profileNames: string[]): Promise<void> {
   }
 }
 
-/** Patches one app; throws on failure. */
-async function patchApp(name: string, modelsFor: (endpoint: GatewayEndpoint) => Promise<AppModels>): Promise<void> {
+/**
+ * Patches one app; throws on failure. `requireModels` (an explicit connect)
+ * fails before writing anything when the list can't be read and the app
+ * needs one (`unloadedModelsError`).
+ */
+async function patchApp(
+  name: string,
+  modelsFor: (endpoint: GatewayEndpoint) => Promise<AppModels>,
+  { requireModels = false }: { requireModels?: boolean } = {},
+): Promise<WrittenModels> {
   const profile = findConnectableProfile(name);
   if (!profile?.configPatch) throw new Error(`Unknown app: ${name}`);
   const endpoint = await getGatewayEndpoint({ name, label: profile.label });
   // Per-app keys can have their own policy, so the list must be the one this key sees.
   const models = await modelsFor(endpoint);
+  if (requireModels) {
+    const missing = unloadedModelsError(profile.configPatch, profile.label, models);
+    if (missing) throw missing;
+  }
   // The awaits above may have spanned the start of quit.
   if (shuttingDown) throw new Error('Antseed Desktop is closing');
   // A failed write keeps the WSL rows: a distro patched before the failure
@@ -202,6 +239,7 @@ async function patchApp(name: string, modelsFor: (endpoint: GatewayEndpoint) => 
   // thread, and dropped if quit starts before it lands.
   await finishConfigPatch(profile.configPatch, target, { isCurrent: () => !shuttingDown });
   log(`${profile.label}: connected to the gateway at ${endpoint.origin}`);
+  return written;
 }
 
 /** WSL distros reach a gateway on this computer's loopback through a relay; one elsewhere needs none. */
@@ -221,13 +259,21 @@ async function syncRelays(): Promise<void> {
  * caller is adding) fails, it is rethrown after the rest are wired, so the
  * click that asked for it sees the error.
  */
-async function applyPatches(names: string[], requiredApp?: string, options: { freshModels?: boolean } = {}): Promise<void> {
+async function applyPatches(names: string[], requiredApp?: string, options: { freshModels?: boolean; retrying?: boolean } = {}): Promise<void> {
   const modelsFor = appModelsReader(options, { fetchEntries: fetchGatewayModelEntries, log });
   let addError: Error | null = null;
   for (const name of names) {
     try {
-      await patchApp(name, modelsFor);
+      const written = await patchApp(name, modelsFor, { requireModels: name === requiredApp });
       delete errors[name];
+      // Written without the list and with none saved: the app has nothing to
+      // pick until the list is read again. Saved models kept, or a list read: nothing to retry.
+      if (written.savedModelsKept === false) {
+        log(`${findConnectableProfile(name)?.label ?? name}: written without models; reading the gateway's list again shortly`);
+        modelRetry.schedule(name, { continued: options.retrying === true });
+      } else {
+        modelRetry.clear(name);
+      }
     } catch (err) {
       const message = err instanceof Error ? err.message : String(err);
       errors[name] = message;
@@ -294,6 +340,7 @@ export function disconnectApp(name: string): Promise<ConnectedAppsState> {
     }
     connected = connected.filter((entry) => entry !== name);
     delete errors[name];
+    modelRetry.clear(name);
     configChanges.forget(name);
     await persist();
     await syncRelays();
@@ -328,6 +375,7 @@ export function resumeConnectedAppsAfterAbortedQuit(): void {
 /** Quit path. A local gateway stops with the desktop, so its patches come out; a remote one keeps them. */
 export async function releaseConnectedAppsOnQuit(): Promise<void> {
   shuttingDown = true;
+  modelRetry.clearAll();
   // Work already running finishes first; shutting down stops it writing more.
   await Promise.race([
     queue.whenSettled(),
