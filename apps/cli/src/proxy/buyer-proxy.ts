@@ -3,6 +3,7 @@ import { ResourceRoutes } from './resource-routes.js'
 import { prepareVideoRequest, recordVideoAcceptance } from './native-video-proxy.js'
 import { downloadVideo, VideoDownloadSlots } from './video-download.js'
 import { createServer, type Server, type IncomingMessage, type ServerResponse } from 'node:http'
+import { isIP } from 'node:net'
 import { BUYER_SHUTDOWN_DRAIN_MS } from '../shutdown-timeouts.js'
 import { randomUUID } from 'node:crypto'
 import { buildRoutingServices, findPinnedRoutingService, routingServiceFreeStatus } from './routing-services.js'
@@ -169,7 +170,6 @@ import { DEPOSIT_WATCH_ACTIVE_TTL_MS, supersedesSweepReceipt, type AttributedSwe
 import { DepositLog, type DepositLogEntry } from './deposit-log.js'
 import {
   PEER_HEALTH_MAX_ENTRIES,
-  PEER_HEALTH_RETENTION_MS,
   recordPeerFailureEntry,
   clearPeerHealthEntry,
   markPeerAnswered,
@@ -1579,6 +1579,9 @@ function buyerIdentityName(value: string | undefined): string {
 function sendUnknownBuyerIdentity(res: ServerResponse): void {
   sendJson(res, 404, { ok: false, error: 'Unknown buyer identity' })
 }
+
+const VERIFIED_PROBE_ENDPOINT_TTL_MS = 60 * 60_000
+const STREAM_REACHABILITY_REFRESH_MS = 1_000
 
 function peerPublicHost(peer: Pick<PeerInfo, 'publicAddress'> | undefined): string | undefined {
   return peer?.publicAddress ? parsePublicAddress(peer.publicAddress)?.host : undefined
@@ -3373,6 +3376,10 @@ export class BuyerProxy {
     return peerPublicHost(this._cachedPeers.find((p) => p.peerId === peerId))
   }
 
+  private _isLoopbackPeer(peer: PeerInfo): boolean {
+    return isLoopbackHost(peerPublicHost(peer) ?? this._peerHost(peer.peerId))
+  }
+
   private _recordTransportEscalation(
     peerId: string,
     previous: PeerHealthEntry | undefined,
@@ -3401,21 +3408,19 @@ export class BuyerProxy {
     excludeHost: string | undefined,
     now: number,
   ): Array<{ host: string; port: number }> {
-    const excluded = excludeHost?.trim().toLowerCase()
+    const excluded = excludeHost?.trim()
     const seenHosts = new Set<string>()
-    const candidates: Array<{ host: string; port: number; at: number }> = []
-    for (const [peerId, ep] of this._verifiedPeerEndpoints) {
+    const endpoints: Array<{ host: string; port: number }> = []
+    for (const [peerId, ep] of [...this._verifiedPeerEndpoints.entries()].reverse()) {
       if (peerId === failedPeerId) continue
-      if (ep.at > now || now - ep.at > PEER_HEALTH_RETENTION_MS) continue
-      const hostKey = ep.host.toLowerCase()
-      if (excluded && hostKey === excluded) continue
-      if (!isPublicIP(ep.host)) continue
-      if (seenHosts.has(hostKey)) continue
-      seenHosts.add(hostKey)
-      candidates.push(ep)
+      if (ep.at > now || now - ep.at > VERIFIED_PROBE_ENDPOINT_TTL_MS) continue
+      if (excluded && ep.host === excluded) continue
+      if (seenHosts.has(ep.host)) continue
+      seenHosts.add(ep.host)
+      endpoints.push({ host: ep.host, port: ep.port })
+      if (endpoints.length >= 2) break
     }
-    candidates.sort((a, b) => b.at - a.at)
-    return candidates.slice(0, 2).map(({ host, port }) => ({ host, port }))
+    return endpoints
   }
 
   private _triggerConnectivityProbe(
@@ -3605,12 +3610,11 @@ export class BuyerProxy {
     peerId: string,
     statusCode: number,
     path: string,
-    options?: { peerHost?: string; peerEndpoint?: { host: string; port: number }; streamFailed?: boolean },
+    options?: { peerEndpoint?: { host: string; port: number }; streamFailed?: boolean },
   ): void {
-    const peerHost = options?.peerHost
     const peerEndpoint = options?.peerEndpoint
     if (isControlPlaneServicesPath(path)) {
-      if (isProofOfLife(statusCode)) this._rememberSuccessfulPeer(peerId, peerHost, peerEndpoint)
+      if (isProofOfLife(statusCode)) this._rememberSuccessfulPeer(peerId, peerEndpoint)
       return
     }
 
@@ -3620,14 +3624,14 @@ export class BuyerProxy {
       // A stream that carried an error or was cut off reached the peer, but
       // shows no recovery: its streak and cooldown stay as they are.
       if (options?.streamFailed) {
-        this._rememberPeerAnswerWithoutRecovery(peerId, peerHost, peerEndpoint)
+        this._rememberPeerAnswerWithoutRecovery(peerId, peerEndpoint)
         this._schedulePeerStatePersist()
         return
       }
       // A 402, a 400, even a 429 — the peer answered, so it is alive and any
       // cooldown is stale. Throttling still gets stamped as the last reason so
       // "alive but refusing work" stays visible in diagnostics.
-      this._rememberSuccessfulPeer(peerId, peerHost, peerEndpoint)
+      this._rememberSuccessfulPeer(peerId, peerEndpoint)
       if (reason) {
         const entry = this._peerHealth.get(peerId)
         if (entry) {
@@ -3641,19 +3645,18 @@ export class BuyerProxy {
       // A 5xx or 408 shows the buyer can reach the peer, so stamp reachability
       // and buyer connectivity proof, but never clear a cooldown — the peer is
       // still failing.
-      this._rememberPeerAnswerWithoutRecovery(peerId, peerHost, peerEndpoint)
-      this._recordPeerFailure(peerId, reason, 'peer', peerHost)
+      this._rememberPeerAnswerWithoutRecovery(peerId, peerEndpoint)
+      this._recordPeerFailure(peerId, reason, 'peer', peerEndpoint?.host)
     }
   }
 
   /** A peer answered without recovering: stamp its reach and the answer, leaving its streak and cooldown as they are. */
   private _rememberPeerAnswerWithoutRecovery(
     peerId: string,
-    peerHost?: string,
     peerEndpoint?: { host: string; port: number },
   ): void {
     const now = this._now()
-    this._rememberReachedPeer(peerId, now, peerHost, peerEndpoint)
+    this._rememberReachedPeer(peerId, now, peerEndpoint)
     this._peerHealth.set(peerId, markPeerAnswered(this._peerHealth.get(peerId), now))
   }
 
@@ -3696,7 +3699,7 @@ export class BuyerProxy {
     { rollbackFrom }: { rollbackFrom?: number } = {},
   ): void {
     const now = this._now()
-    let changed = false
+    let rolledBack = 0
     for (const peerId of peerIds) {
       let preEpisode: PeerHealthEntry | null = null
       if (rollbackFrom === undefined) {
@@ -3720,16 +3723,16 @@ export class BuyerProxy {
         }
         if (didFailureEpisodeChange(entry, restored) || restored.lastReason !== entry.lastReason) {
           this._peerHealth.set(peerId, restored)
-          changed = true
+          rolledBack += 1
         }
         continue
       }
 
       this._peerHealth.set(peerId, resetPeerFailureStreak(entry))
-      changed = true
+      rolledBack += 1
     }
-    if (changed) {
-      log(`Cleared peer cooldowns for ${peerIds.length} peer(s): ${why}.`)
+    if (rolledBack > 0) {
+      log(`Cleared peer cooldowns for ${rolledBack} peer(s): ${why}.`)
       this._schedulePeerStatePersist()
     }
   }
@@ -3769,13 +3772,12 @@ export class BuyerProxy {
    */
   private _rememberSuccessfulPeer(
     peerId: string,
-    peerHost?: string,
     peerEndpoint?: { host: string; port: number },
   ): void {
     this._pendingProbeReplay.delete(peerId)
     this._transportEscalations.delete(peerId)
     const now = this._now()
-    this._rememberReachedPeer(peerId, now, peerHost, peerEndpoint)
+    this._rememberReachedPeer(peerId, now, peerEndpoint)
 
     const previous = this._peerHealth.get(peerId)
     if (previous && (previous.failureStreak > 0 || previous.cooldownUntil > 0)) {
@@ -3793,24 +3795,24 @@ export class BuyerProxy {
    * grows stale. Persisted so the signal survives restarts.
    *
    * A peer response establishes that the buyer can reach that peer over P2P.
-   * A non-loopback response also supplies external connectivity evidence; it
-   * does not independently establish DHT, RPC, or wallet health. Loopback
-   * replies are excluded from external connectivity probe short-circuiting and
-   * external outage clearing.
+   * A public response also supplies external connectivity evidence; it does
+   * not independently establish DHT, RPC, or wallet health. Loopback and
+   * non-public IPv4 replies are excluded from external connectivity probe
+   * short-circuiting and external outage clearing.
    *
    * The caller owns the peer-health update and schedules the state write.
    */
   private _rememberReachedPeer(
     peerId: string,
     now: number,
-    peerHost?: string,
     peerEndpoint?: { host: string; port: number },
   ): void {
     const cached = this._cachedPeers.find((p) => p.peerId === peerId)
-    const host = peerHost ?? peerEndpoint?.host ?? peerPublicHost(cached)
+    const host = peerEndpoint?.host ?? peerPublicHost(cached)
     const loopback = isLoopbackHost(host)
-    this._attribution.recordSuccess(peerId, now, { loopback })
-    if (this._activeConnectivityProbe && !loopback) {
+    const external = !loopback && !(host !== undefined && isIP(host) === 4 && !isPublicIP(host))
+    this._attribution.recordSuccess(peerId, now, { loopback, external })
+    if (this._activeConnectivityProbe && external) {
       this._activeConnectivityProbe.reachedPeer = true
     }
 
@@ -6020,7 +6022,7 @@ export class BuyerProxy {
               failedSellers.set(selected.peer.peerId, {
                 serviceId: selected.serviceId,
                 failure: { description: streamFailureDescription(result.reason), sellerOnly: true, weight: 1 },
-                loopback: isLoopbackHost(peerPublicHost(selected.peer) ?? this._peerHost(selected.peer.peerId)),
+                loopback: this._isLoopbackPeer(selected.peer),
               })
             }
             const answered = isDispatchAnswer(result, res.statusCode)
@@ -6046,7 +6048,7 @@ export class BuyerProxy {
             failedSellers.set(selected.peer.peerId, {
               serviceId: selected.serviceId,
               failure,
-              loopback: isLoopbackHost(peerPublicHost(selected.peer) ?? this._peerHost(selected.peer.peerId)),
+              loopback: this._isLoopbackPeer(selected.peer),
             })
             if (!failure.sellerOnly && result.statusCode !== 429) {
               comparisonUsed = true
@@ -6338,9 +6340,7 @@ export class BuyerProxy {
     if (
       !result.done
       && !isBuyerFault(result)
-      && this._attribution.isBuyerHealthy(this._now(), {
-        loopback: isLoopbackHost(peerPublicHost(selectedPeer) ?? this._peerHost(selectedPeer.peerId)),
-      })
+      && this._attribution.isBuyerHealthy(this._now(), { loopback: this._isLoopbackPeer(selectedPeer) })
     ) {
       const failure = classifyFailedAttempt(result)
       if (failure.sellerOnly) this._recordSellerFailure(selectedPeer.peerId, pinnedServiceId ?? requestedService, failure.description, failure.weight)
@@ -6695,7 +6695,6 @@ export class BuyerProxy {
           healthStatusFor(dispatchResponse),
           requestForPeer.path,
           {
-            peerHost: selectedPeerHost,
             peerEndpoint: selectedPeerEndpoint,
             ...(options?.streamFailed ? { streamFailed: true } : {}),
           },
@@ -6703,15 +6702,18 @@ export class BuyerProxy {
       }
     }
     let streamProvesReachability = false
-    const refreshStreamReachability = (): void => {
-      if (streamProvesReachability) {
-        this._rememberReachedPeer(selectedPeer.peerId, this._now(), selectedPeerHost, selectedPeerEndpoint)
-      }
+    let lastStreamReachAt = -Infinity
+    const refreshStreamReachability = (force = false): void => {
+      if (!streamProvesReachability) return
+      const now = this._now()
+      if (!force && now - lastStreamReachAt < STREAM_REACHABILITY_REFRESH_MS) return
+      lastStreamReachAt = now
+      this._rememberReachedPeer(selectedPeer.peerId, now, selectedPeerEndpoint)
     }
     const noteStreamStart = (response: SerializedHttpResponse): void => {
       if (responseFaultAttribution(response) === 'buyer') return
       streamProvesReachability = true
-      refreshStreamReachability()
+      refreshStreamReachability(true)
     }
 
     // Forward through P2P
@@ -6934,9 +6936,7 @@ export class BuyerProxy {
             // request has no other attempts, so count it here.
             if (
               pinned
-              && this._attribution.isBuyerHealthy(this._now(), {
-                loopback: isLoopbackHost(selectedPeerHost ?? this._peerHost(selectedPeer.peerId)),
-              })
+              && this._attribution.isBuyerHealthy(this._now(), { loopback: this._isLoopbackPeer(selectedPeer) })
             ) {
               this._recordSellerFailure(selectedPeer.peerId, latencyServiceId, streamFailureDescription(interruptionReason))
             }
@@ -7095,12 +7095,11 @@ export class BuyerProxy {
       // gates decide.
       const fault = faultAttributionOf(err)
       const faultCode = faultCodeOf(err)
-      const peerHost = fault !== 'buyer' ? selectedPeerHost : undefined
       this._recordPeerFailure(
         selectedPeer.peerId,
         fault === 'buyer' ? 'buyer-local' : 'request-failed',
         fault,
-        peerHost,
+        selectedPeerHost,
       )
 
       if (res.headersSent) {

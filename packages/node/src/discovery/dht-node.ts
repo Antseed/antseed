@@ -516,7 +516,6 @@ export class DHTNode {
     for (const cancel of [...this.activeProbes]) {
       cancel();
     }
-    this.activeProbes.clear();
     await this.saveKnownNodes();
     return new Promise<void>((resolve) => {
       if (!this.dht) {

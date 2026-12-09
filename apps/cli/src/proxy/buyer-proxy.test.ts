@@ -9346,7 +9346,7 @@ test('link-down diagnostic failure just before the 5-minute boundary does not ma
     hasExternalNetworkInterface: () => linkUp,
     probeConnectivity: async () => 'indeterminate',
   })
-  ;(proxy as any)._rememberSuccessfulPeer(b.peerId, '203.0.113.11')
+  ;(proxy as any)._rememberSuccessfulPeer(b.peerId)
   ;(proxy as any)._node.sendRequest = async () => { throw new Error('Connection refused') }
 
   await failRepeatedly(proxy, a, clock, 2)
@@ -9402,6 +9402,38 @@ test('external outage does not stop unfinished loopback streams from counting ag
   }
   await invokeProxy(proxy, modelRequest())
   assert.ok(sellerHealthOf(proxy, local, clock.now()).failures >= 2, 'auto-routed loopback 503 must count against loopback seller during external outage')
+})
+
+test('private LAN peer answer does not short-circuit an external probe online or clear external-outage suppression', async () => {
+  const clock = makeTestClock()
+  const remote = makeConnectivityPeer('a', '203.0.113.10:6881', 95)
+  const lanPeer = makeConnectivityPeer('b', '192.168.1.25:6882', 90)
+  const probe = makeControlledProbe()
+  const proxy = makeConnectivityProxy([remote, lanPeer], clock, {
+    hasExternalNetworkInterface: () => true,
+    probeConnectivity: probe.probeConnectivity,
+  })
+  ;(proxy as any)._node.sendRequest = async (peer: PeerInfo, request: { requestId: string }) => {
+    if (peer.peerId === remote.peerId) throw new Error('Request timed out')
+    return jsonResponse(request.requestId, 200, answer())
+  }
+
+  // Remote peer fails and starts an external probe; LAN peer answers while probe is in flight.
+  await invokeProxy(proxy, makeProxyRequest({ headers: { 'x-antseed-pin-peer': remote.peerId } }))
+  assert.equal((await invokeProxy(proxy, makeProxyRequest({ headers: { 'x-antseed-pin-peer': lanPeer.peerId } }))).statusCode, 200)
+
+  // External probe resolves offline -> LAN reply must NOT have flipped it online.
+  await probe.finish('offline')
+  assert.equal(healthOf(proxy, remote)?.failureStreak, 0, 'LAN reply must not flip external probe online')
+  assert.equal((proxy as any)._attribution.snapshot(clock.now()).lastSuppressedBy, 'connectivity-probe-offline')
+
+  // Another LAN reply during external-outage suppression must NOT clear connectivity-probe-offline.
+  clock.advance(5_000)
+  await invokeProxy(proxy, makeProxyRequest({ headers: { 'x-antseed-pin-peer': lanPeer.peerId } }))
+  assert.ok(
+    (proxy as any)._attribution.snapshot(clock.now()).suppressedUntil > clock.now(),
+    'LAN reply must not clear external connectivity-probe-offline suppression',
+  )
 })
 
 test('a translated Responses stream longer than 4 MiB whose last event is named only by its event line is a whole answer', async (t) => {

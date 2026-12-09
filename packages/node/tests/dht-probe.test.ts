@@ -4,6 +4,7 @@ import { afterEach, describe, expect, it, vi } from 'vitest';
 import {
   DEFAULT_DHT_CONFIG,
   DHTNode,
+  isPublicIP,
   type DHTNodeConfig,
 } from '../src/discovery/dht-node.js';
 import { AntseedNode } from '../src/node.js';
@@ -238,5 +239,22 @@ describe('DHTNode.probeReachability', () => {
       timeoutMs: 250,
       fallbackTcpEndpoints: [{ host: '', port: 0 }],
     })).toBe('indeterminate');
+  });
+
+  it('isPublicIP rejects private, loopback, link-local, CGNAT, benchmark, multicast, reserved, and non-IPv4 hosts', () => {
+    for (const host of [
+      '0.0.0.0', '10.0.0.1', '100.64.0.1', '100.127.255.254', '127.0.0.1',
+      '169.254.1.1', '172.16.0.1', '172.31.255.254', '192.168.1.1',
+      '198.18.0.1', '198.19.255.254', '224.0.0.1', '255.255.255.255',
+      '::1', 'localhost', 'example.com', '203.0.113.999',
+    ]) {
+      expect(isPublicIP(host), host).toBe(false);
+    }
+    for (const host of [
+      '1.1.1.1', '100.63.255.255', '100.128.0.1',
+      '172.15.255.255', '172.32.0.1', '198.51.100.20', '203.0.113.10',
+    ]) {
+      expect(isPublicIP(host), host).toBe(true);
+    }
   });
 });

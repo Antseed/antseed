@@ -827,7 +827,7 @@ export class AntseedNode extends EventEmitter {
     }
     const { fallbackTcpEndpoints, allowPrivateIPs, ...dhtOptions } = options ?? {};
     const dhtResult: ConnectivityProbeResult = this._dht
-      ? await this._dht.probeReachability(options ? dhtOptions : undefined)
+      ? await this._dht.probeReachability(dhtOptions)
       : "indeterminate";
     if (this._stopping) {
       return "indeterminate";
@@ -1017,10 +1017,9 @@ export class AntseedNode extends EventEmitter {
   }
 
   async stop(): Promise<void> {
-    for (const cancel of this._activeConnectivityProbes) {
+    for (const cancel of [...this._activeConnectivityProbes]) {
       cancel();
     }
-    this._activeConnectivityProbes.clear();
     if (!this._started) {
       return;
     }

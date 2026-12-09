@@ -146,7 +146,7 @@ const MAX_TRACKED_SUCCESS_PEERS = 512
  * against the peer?" and hands back the set of peers whose recent failures the
  * caller should roll back when it turns out the buyer was the problem.
  */
-type SuccessMark = { at: number; loopback: boolean }
+type SuccessMark = { at: number; external: boolean }
 
 type SuppressionRecord<Reason extends AttributionSuppressionReason> = {
   until: number
@@ -171,16 +171,20 @@ export class PeerAttributionTracker {
    * RPC, or wallet health. Loopback responses vouch for other loopback peers
    * without clearing external-outage suppression or proving external connectivity.
    */
-  recordSuccess(peerId: string, now: number, { loopback = false }: { loopback?: boolean } = {}): void {
+  recordSuccess(
+    peerId: string,
+    now: number,
+    { loopback = false, external = !loopback }: { loopback?: boolean; external?: boolean } = {},
+  ): void {
     // Re-insert so map order stays least-recently-successful first.
     this._lastSuccessByPeer.delete(peerId)
-    this._lastSuccessByPeer.set(peerId, { at: now, loopback })
+    this._lastSuccessByPeer.set(peerId, { at: now, external })
     while (this._lastSuccessByPeer.size > MAX_TRACKED_SUCCESS_PEERS) {
       const oldest = this._lastSuccessByPeer.keys().next()
       if (oldest.done) break
       this._lastSuccessByPeer.delete(oldest.value)
     }
-    this._recordConnectivitySuccess(now, !loopback)
+    this._recordConnectivitySuccess(now, external)
   }
 
   /**
@@ -196,12 +200,8 @@ export class PeerAttributionTracker {
    * Whether another peer or an active reachability probe proved the buyer is
    * online recently enough to skip probing again.
    */
-  hasFreshConnectivityProof(
-    failedPeerId: string,
-    now: number,
-    { loopback = false }: { loopback?: boolean } = {},
-  ): boolean {
-    return this._hasConnectivityProof(failedPeerId, now, FRESH_PROOF_OF_LIFE_MS, loopback)
+  hasFreshConnectivityProof(failedPeerId: string, now: number): boolean {
+    return this._hasConnectivityProof(failedPeerId, now, FRESH_PROOF_OF_LIFE_MS, false)
   }
 
   /**
@@ -428,7 +428,7 @@ export class PeerAttributionTracker {
     }
     for (const [peerId, mark] of this._lastSuccessByPeer) {
       if (failedPeerId !== null && peerId === failedPeerId) continue
-      if (!forLoopback && mark.loopback) continue
+      if (!forLoopback && !mark.external) continue
       if (mark.at <= now && now - mark.at <= maxAgeMs) return true
     }
     return false
