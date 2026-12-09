@@ -225,9 +225,9 @@ export function workspaceSettingChanges(before, after) {
 const registryTarball = (name, version) => `${ALLOWED_REGISTRY}${name}/-/${name.split('/').pop()}-${version}.tgz`;
 
 /** Why a tarball URL does not match the registry's canonical URL for a package, or undefined. */
-function tarballProblem(id, match, actual, shown = actual) {
+function tarballProblem(id, match, actual) {
   const expected = registryTarball(match[1], match[2]);
-  return actual !== expected ? `fetches ${id} from ${shown}, not the registry's ${expected}` : undefined;
+  return actual !== expected ? `does not fetch ${id} from the registry's ${expected}` : undefined;
 }
 
 /** Why one lockfile package entry is not a registry package fetched by its own name and version, or undefined. */
@@ -242,7 +242,7 @@ function registryEntryProblem(id, entry) {
   if (typeof integrity !== 'string' || !integrity) return `has no integrity for ${id}`;
   const tarball = resolution.get('tarball');
   if (tarball === undefined) return undefined;
-  return tarballProblem(id, match, tarball, tarball === '' ? 'an empty URL' : tarball);
+  return tarballProblem(id, match, tarball);
 }
 
 /** Lockfile packages that don't come from the npm registry by their own name and version. pnpm fetches a package
@@ -272,7 +272,7 @@ export function npmLockfileEntries(path, lock) {
     const id = `${key.replace(/^(.*\/)?node_modules\//, '')}@${entry?.version}`;
     const match = key.startsWith('node_modules/') ? id.match(REGISTRY_KEY) : null;
     if (!match) { out.push({ path, message: `has "${key}", which is not a registry package name and version` }); continue; }
-    const problem = tarballProblem(id, match, entry.resolved, entry.resolved ?? 'no URL');
+    const problem = tarballProblem(id, match, entry.resolved);
     if (problem) out.push({ path, message: problem });
     else if (typeof entry.integrity !== 'string' || !entry.integrity) out.push({ path, message: `has no integrity for ${id}` });
   }
@@ -388,7 +388,9 @@ function lockfileFindings({ before, after }) {
 }
 
 /** Checks pnpm hooks, pnpm-managed files, the root workspace file, and the root lockfile for one diff entry. */
-function checkPnpmFiles(file, renamedFrom, { read, yaml, base, head, failures, installFindings }) {
+function checkPnpmFiles(file, renamedFrom, { read, yaml, base, head }) {
+  const failures = [];
+  const install = [];
   const readYamlAt = (ref, path) => {
     const source = read(ref, path);
     return source === null ? null : readYaml(source, yaml);
@@ -407,19 +409,20 @@ function checkPnpmFiles(file, renamedFrom, { read, yaml, base, head, failures, i
   const paths = [file.path, renamedFrom].filter(Boolean);
 
   if (paths.some((path) => PNPMFILE.test(path))) {
-    installFindings.push({ path: file.path, message: 'changes a pnpm install hook' });
+    install.push({ path: file.path, message: 'changes a pnpm install hook' });
   }
   for (const path of paths) {
     if (path === WORKSPACE || path === LOCKFILE) continue;
     const kind = PNPM_FILES.find(([pattern]) => pattern.test(path))?.[1];
-    if (kind) installFindings.push({ path, message: `${path === file.path ? verb : 'renames away'} ${kind}` });
+    if (kind) install.push({ path, message: `${path === file.path ? verb : 'renames away'} ${kind}` });
   }
-  if (paths.includes(WORKSPACE)) installFindings.push(...workspaceFindings(readYamlChange(WORKSPACE)));
+  if (paths.includes(WORKSPACE)) install.push(...workspaceFindings(readYamlChange(WORKSPACE)));
   if (paths.includes(LOCKFILE)) {
     const lockfile = lockfileFindings(readYamlChange(LOCKFILE));
     failures.push(...lockfile.failures);
-    installFindings.push(...lockfile.install);
+    install.push(...lockfile.install);
   }
+  return { failures, install };
 }
 
 /** Everything the guard reports for one PR: { failures, warnings }. `read(ref, path)` returns a file's text at a ref,
@@ -431,7 +434,9 @@ export function review({ files, read, yaml, base, head, external }) {
   const readJson = (ref, path) => { try { return JSON.parse(read(ref, path)); } catch { return null; } };
   for (const file of files) {
     const renamedFrom = file.previousPath && file.previousPath !== file.path ? file.previousPath : undefined;
-    checkPnpmFiles(file, renamedFrom, { read, yaml, base, head, failures, installFindings });
+    const pnpm = checkPnpmFiles(file, renamedFrom, { read, yaml, base, head });
+    failures.push(...pnpm.failures);
+    installFindings.push(...pnpm.install);
 
     // A package.json deleted or renamed away no longer pins anything at its path.
     const gone = file.status === 'deleted' ? file.path : renamedFrom;

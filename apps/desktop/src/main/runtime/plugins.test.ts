@@ -80,24 +80,12 @@ test('an npm.cmd without node.exe beside it runs npm-cli.js on this runtime; wit
   assert.deepEqual(windowsNpmInvocation(`${global}\\npm.cmd`, () => false), { bin: `${global}\\npm.cmd`, leadingArgs: [], shell: true });
 });
 
-/** Runs `fn` with `npm_execpath` set to `value`, as a package manager sets it for the scripts it starts. */
-function withNpmExecPath<T>(value: string, fn: () => T): T {
-  const saved = process.env['npm_execpath'];
-  process.env['npm_execpath'] = value;
-  try {
-    return fn();
-  } finally {
-    if (saved === undefined) delete process.env['npm_execpath'];
-    else process.env['npm_execpath'] = saved;
-  }
-}
-
 test('a package manager executable in npm_execpath is not run as npm', () => {
   // pnpm 12 sets npm_execpath to its own native executable for the commands it runs, such as `pnpm exec electron`.
   const pnpm = path.join(tempRoot, 'pnpm-home', 'pnpm');
   mkdirSync(path.dirname(pnpm), { recursive: true });
   writeFileSync(pnpm, '');
-  const npm = withNpmExecPath(pnpm, () => resolveNpmInvocation());
+  const npm = resolveNpmInvocation(pnpm);
   assert.ok(npm.bin !== pnpm && !npm.leadingArgs.includes(pnpm), `runs ${npm.bin} ${npm.leadingArgs.join(' ')}`);
 });
 
@@ -105,7 +93,7 @@ test('npm_execpath that names npm-cli.js runs on this runtime', () => {
   const npmCli = path.join(tempRoot, 'npm-home', 'node_modules', 'npm', 'bin', 'npm-cli.js');
   mkdirSync(path.dirname(npmCli), { recursive: true });
   writeFileSync(npmCli, '');
-  const npm = withNpmExecPath(npmCli, () => resolveNpmInvocation());
+  const npm = resolveNpmInvocation(npmCli);
   assert.equal(npm.bin, process.execPath);
   assert.deepEqual(npm.leadingArgs, [npmCli]);
 });

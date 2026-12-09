@@ -352,18 +352,14 @@ test('lockfile packages must be registry packages fetched by their own name and 
     '  a@1.0.0:\n    resolution: {integrity: sha512-a}',
     "  '@scope/b@2.0.0-rc.1':\n    resolution: {integrity: sha512-b, tarball: https://registry.npmjs.org/@scope/b/-/b-2.0.0-rc.1.tgz}",
   ].join('\n\n')), []);
+  const wrongTarball = "does not fetch a@1.0.0 from the registry's https://registry.npmjs.org/a/-/a-1.0.0.tgz";
   for (const [entry, message] of [
-    ['  a@1.0.0:\n    resolution: {integrity: sha512-a, tarball: https://registry.npmjs.org/b/-/b-2.0.0.tgz}',
-      "fetches a@1.0.0 from https://registry.npmjs.org/b/-/b-2.0.0.tgz, not the registry's https://registry.npmjs.org/a/-/a-1.0.0.tgz"],
-    ['  a@1.0.0:\n    resolution: {integrity: sha512-a, tarball: https://mirror.example/a-1.0.0.tgz}',
-      "fetches a@1.0.0 from https://mirror.example/a-1.0.0.tgz, not the registry's https://registry.npmjs.org/a/-/a-1.0.0.tgz"],
+    ['  a@1.0.0:\n    resolution: {integrity: sha512-a, tarball: https://registry.npmjs.org/b/-/b-2.0.0.tgz}', wrongTarball],
+    ['  a@1.0.0:\n    resolution: {integrity: sha512-a, tarball: https://mirror.example/a-1.0.0.tgz}', wrongTarball],
     // Quoted keys, as the JSON-like lockfile format writes them.
-    ['  "a@1.0.0": {"resolution": {"integrity": "sha512-a", "tarball": "https://mirror.example/a.tgz"}}',
-      "fetches a@1.0.0 from https://mirror.example/a.tgz, not the registry's https://registry.npmjs.org/a/-/a-1.0.0.tgz"],
-    ['  a@1.0.0:\n    resolution: {integrity: sha512-a, tarball: "https://mirror.example/a-1.0.0.tgz"}',
-      "fetches a@1.0.0 from https://mirror.example/a-1.0.0.tgz, not the registry's https://registry.npmjs.org/a/-/a-1.0.0.tgz"],
-    ["  a@1.0.0:\n    resolution: {integrity: sha512-a, tarball: ''}",
-      "fetches a@1.0.0 from an empty URL, not the registry's https://registry.npmjs.org/a/-/a-1.0.0.tgz"],
+    ['  "a@1.0.0": {"resolution": {"integrity": "sha512-a", "tarball": "https://mirror.example/a.tgz"}}', wrongTarball],
+    ['  a@1.0.0:\n    resolution: {integrity: sha512-a, tarball: "https://mirror.example/a-1.0.0.tgz"}', wrongTarball],
+    ["  a@1.0.0:\n    resolution: {integrity: sha512-a, tarball: ''}", wrongTarball],
     ['  a@1.0.0:\n    resolution: {commit: abc, repo: https://github.com/x/a, type: git}', 'resolves a@1.0.0 by commit, repo, type, not from the npm registry'],
     ['  a@1.0.0:\n    resolution: {url: https://github.com/x/a/releases/a.tar.gz, integrity: sha512-a}', 'resolves a@1.0.0 by url, not from the npm registry'],
     ['  a@1.0.0:\n    resolution: {tarball: https://registry.npmjs.org/a/-/a-1.0.0.tgz}', 'has no integrity for a@1.0.0'],
@@ -421,13 +417,11 @@ test('the npm lockfiles CI installs from must fetch registry packages by their o
   const lock = (entry) => JSON.stringify({ lockfileVersion: 3, packages: { '': { dependencies: { yaml: '2.9.1' } }, ...entry } });
   const yaml = { version: '2.9.1', resolved: 'https://registry.npmjs.org/yaml/-/yaml-2.9.1.tgz', integrity: 'sha512-y' };
   const base = lock({ 'node_modules/yaml': yaml });
+  const wrongTarball = "does not fetch yaml@2.9.1 from the registry's https://registry.npmjs.org/yaml/-/yaml-2.9.1.tgz";
   for (const [head, message] of [
-    [lock({ 'node_modules/yaml': { ...yaml, resolved: 'https://mirror.example/yaml-2.9.1.tgz' } }),
-      "fetches yaml@2.9.1 from https://mirror.example/yaml-2.9.1.tgz, not the registry's https://registry.npmjs.org/yaml/-/yaml-2.9.1.tgz"],
-    [lock({ 'node_modules/yaml': { ...yaml, resolved: 'https://registry.npmjs.org/yaml/-/yaml-2.8.0.tgz' } }),
-      "fetches yaml@2.9.1 from https://registry.npmjs.org/yaml/-/yaml-2.8.0.tgz, not the registry's https://registry.npmjs.org/yaml/-/yaml-2.9.1.tgz"],
-    [lock({ 'node_modules/yaml': { version: '2.9.1' } }),
-      "fetches yaml@2.9.1 from no URL, not the registry's https://registry.npmjs.org/yaml/-/yaml-2.9.1.tgz"],
+    [lock({ 'node_modules/yaml': { ...yaml, resolved: 'https://mirror.example/yaml-2.9.1.tgz' } }), wrongTarball],
+    [lock({ 'node_modules/yaml': { ...yaml, resolved: 'https://registry.npmjs.org/yaml/-/yaml-2.8.0.tgz' } }), wrongTarball],
+    [lock({ 'node_modules/yaml': { version: '2.9.1' } }), wrongTarball],
     [lock({ 'node_modules/yaml': { ...yaml, integrity: '' } }), 'has no integrity for yaml@2.9.1'],
     [lock({ 'node_modules/yaml': { resolved: '../vendor/yaml', link: true } }), 'has "node_modules/yaml", which is not a registry package name and version'],
     [lock({ 'vendor/yaml': yaml }), 'has "vendor/yaml", which is not a registry package name and version'],
@@ -441,11 +435,42 @@ test('the npm lockfiles CI installs from must fetch registry packages by their o
   for (const other of ['scripts/pr-guard/npm-shrinkwrap.json', 'deploy/tee-seller/package-lock.json']) {
     for (const external of [true, false]) {
       assert.deepEqual(messages(reviewAs(external, [changed(other, 'added')], { head: { [other]: mirrored } }).failures),
-        ["fetches yaml@2.9.1 from https://mirror.example/yaml-2.9.1.tgz, not the registry's https://registry.npmjs.org/yaml/-/yaml-2.9.1.tgz"], other);
+        [wrongTarball], other);
     }
   }
   const scoped = { version: '1.0.0', resolved: 'https://registry.npmjs.org/@scope/b/-/b-1.0.0.tgz', integrity: 'sha512-b' };
   assert.deepEqual(npmLockfileEntries(path, JSON.parse(lock({ 'node_modules/yaml': yaml, 'node_modules/yaml/node_modules/@scope/b': scoped }))), []);
+});
+
+test('rejected lockfile URLs are omitted from annotations and the job summary', () => {
+  const credential = 'placeholder-signed-token';
+  const signedUrl = `https://user:${credential}@mirror.example/a-1.0.0.tgz?sig=${credential}`;
+  const npmLock = JSON.stringify({
+    lockfileVersion: 3,
+    packages: {
+      '': { dependencies: { yaml: '2.9.1' } },
+      'node_modules/yaml': { version: '2.9.1', resolved: signedUrl, integrity: 'sha512-y' },
+    },
+  });
+  const result = reviewAs(true, [changed('pnpm-lock.yaml'), changed('scripts/pr-guard/package-lock.json')], {
+    base: { 'pnpm-lock.yaml': lockfile('12.26.0') },
+    head: {
+      'pnpm-lock.yaml': lockfile('12.26.0', `  a@1.0.0:\n    resolution: {integrity: sha512-a, tarball: "${signedUrl}"}\n`),
+      'scripts/pr-guard/package-lock.json': npmLock,
+    },
+  });
+  assert.deepEqual(result.failures, [
+    { path: 'pnpm-lock.yaml', message: "does not fetch a@1.0.0 from the registry's https://registry.npmjs.org/a/-/a-1.0.0.tgz" },
+    { path: 'scripts/pr-guard/package-lock.json', message: "does not fetch yaml@2.9.1 from the registry's https://registry.npmjs.org/yaml/-/yaml-2.9.1.tgz" },
+  ]);
+  for (const finding of result.failures) {
+    const line = annotation('error', finding);
+    assert.ok(!line.includes(credential), line);
+    assert.ok(!line.includes('mirror.example'), line);
+  }
+  const text = summary(result, true);
+  assert.ok(!text.includes(credential), text);
+  assert.ok(!text.includes('mirror.example'), text);
 });
 
 test('the job summary shows text from the PR as literal Markdown on one line', () => {
@@ -504,7 +529,7 @@ test('guard reads both ends of a git diff as blobs', (t) => {
     'pnpm-workspace.yaml': 'packages:\n  - "apps/*"\nnodeLinker: isolated\ncatalog:\n  typescript: ^7.0.2\n',
     'pnpm-lock.yaml': lockfile('12.26.0', '  a@1.0.0:\n    resolution: {integrity: sha512-a, tarball: https://mirror.example/a.tgz}\n'),
   });
-  const entry = "fetches a@1.0.0 from https://mirror.example/a.tgz, not the registry's https://registry.npmjs.org/a/-/a-1.0.0.tgz";
+  const entry = "does not fetch a@1.0.0 from the registry's https://registry.npmjs.org/a/-/a-1.0.0.tgz";
   const install = ['changes workspace settings other than packages and catalogs: nodeLinker', 'changes "packageManager" from "pnpm@12.26.0" to "pnpm@11.27.0"'];
 
   const outside = guard({ base, head, association: 'NONE', cwd: dir });

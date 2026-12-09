@@ -54,18 +54,12 @@ function resolveNpmCli() {
         '/opt/homebrew/lib/node_modules/npm/bin/npm-cli.js',
         path.resolve(path.dirname(process.execPath), '..', 'lib', 'node_modules', 'npm', 'bin', 'npm-cli.js'),
       ];
-  for (const candidate of commonCandidates) {
-    if (existsSync(candidate)) {
-      return candidate;
-    }
-  }
-
-  return '';
+  return commonCandidates.find((candidate) => existsSync(candidate));
 }
 
 export function rebuildNativeModule(packageDir, moduleName) {
   const npmCli = resolveNpmCli();
-  if (!existsSync(npmCli)) {
+  if (npmCli === undefined) {
     throw new Error(`Unable to locate npm-cli.js for runtime ${process.execPath}`);
   }
 
