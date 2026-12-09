@@ -140,6 +140,25 @@ test('an empty input list is an announcement, and no announcement leaves image i
   assert.equal('images' in (byId['says-nothing'] ?? {}), false);
 });
 
+test('a seller\'s input list says more than its multimodal category', () => {
+  const endpoint = { mode: 'local', origin: 'http://127.0.0.1:1', apiKey: 'key' } as GatewayEndpoint;
+  const entries: GatewayModelEntry[] = [
+    // The gateway lists what every seller takes: text only, whatever the category says.
+    {
+      id: 'text-by-gateway', type: 'text', architecture: { input_modalities: ['text'] },
+      peers: [seller('a', { ...trusted, ...paid, categories: ['multimodal'], capabilities: { inputs: ['text'] } })],
+    },
+    // No gateway list: the seller's own list wins over its category.
+    { id: 'text-by-seller', type: 'text', peers: [seller('b', { ...trusted, ...paid, categories: ['multimodal'], capabilities: { inputs: ['text'] } })] },
+    // A category alone still counts when the seller lists nothing.
+    { id: 'category-only', type: 'text', peers: [seller('c', { ...trusted, ...paid, categories: ['multimodal'] })] },
+  ];
+  const byId = Object.fromEntries(patchTarget(endpoint, appModelsFromEntries(entries)).models.map((model) => [model.id, model]));
+  assert.equal(byId['text-by-gateway']?.images, false);
+  assert.equal(byId['text-by-seller']?.images, false);
+  assert.equal(byId['category-only']?.images, true);
+});
+
 test('the apps are asked for the reply limit the chat asks for: at most 32,000, and 16,384 while a quiet seller may answer', () => {
   const endpoint = { mode: 'local', origin: 'http://127.0.0.1:1', apiKey: 'key' } as GatewayEndpoint;
   const entries: GatewayModelEntry[] = [

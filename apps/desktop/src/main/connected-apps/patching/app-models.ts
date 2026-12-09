@@ -15,22 +15,16 @@ import { oncePerGatewayKey } from './once-per-key.js';
  * chat reads it (`readEntryCapabilities`), so an app is told the same window,
  * reply limit and image input the chat uses for that model.
  */
-export type AppModel = GatewayModel & {
-  /** The lowest window its sellers announce; unset when none does. */
-  contextWindow?: number;
-  /**
-   * The reply limit the chat asks for in Auto (`cappedMaxOutputTokens`): the
-   * lowest its sellers announce, at most the chat's ceiling, and at most its
-   * default while a seller that announces none may answer. Unset when none does.
-   */
-  maxOutputTokens?: number;
-  /**
-   * Whether every seller it may be routed to takes images. Unset when no
-   * seller says what it takes: the app keeps image input, as before.
-   */
-  images?: boolean;
-};
+export type AppModel = GatewayModel & Pick<ConfigPatchModel, 'contextWindow' | 'maxOutputTokens' | 'images'>;
 
+/**
+ * The window is the lowest its sellers announce. The reply limit is the one
+ * the chat asks for in Auto (`cappedMaxOutputTokens`): the lowest its sellers
+ * announce, at most the chat's ceiling, and at most its default while a seller
+ * that announces none may answer. Image input is whether every seller it may
+ * be routed to takes images. Each is unset when no seller says: the app keeps
+ * the default, as before.
+ */
 function toAppModel(entry: GatewayModelEntry): AppModel {
   const { context, output, supportsImages, announcesInputs } = readEntryCapabilities(entry);
   return {

@@ -112,16 +112,13 @@ function entryType(entry: GatewayModelEntry, protocols: string[]): string {
 }
 
 /**
- * Image input: the gateway's guaranteed input modalities include `image`, or
- * every peer serving the model advertises image input / the `multimodal`
- * category — the gateway may route to any of them.
+ * Image input: the gateway's input modalities (what every seller takes) when
+ * it lists them, otherwise every peer serving the model takes images (the
+ * gateway may route to any of them). An input list says more than a category.
  */
 function entrySupportsImages(entry: GatewayModelEntry, peers: Array<Record<string, unknown>>): boolean {
-  const architecture = entry['architecture'];
-  if (architecture && typeof architecture === 'object'
-    && strings((architecture as Record<string, unknown>)['input_modalities']).includes('image')) {
-    return true;
-  }
+  const inputs = record(entry['architecture'])['input_modalities'];
+  if (Array.isArray(inputs)) return strings(inputs).includes('image');
   return peers.length > 0 && peers.every(peerTakesImages);
 }
 
@@ -144,12 +141,11 @@ function sellerIds(peers: Array<Record<string, unknown>>, keep: (peer: Record<st
     .flatMap((peer) => (typeof peer['peerId'] === 'string' ? [normalizeSellerId(peer['peerId'])] : []));
 }
 
+/** A seller's own input list when it has one; the `multimodal` category only when it says nothing more exact. */
 function peerTakesImages(peer: Record<string, unknown>): boolean {
-  const capabilities = peer['capabilities'];
-  const inputs = capabilities && typeof capabilities === 'object'
-    ? strings((capabilities as Record<string, unknown>)['inputs'])
-    : [];
-  return inputs.includes('image') || strings(peer['categories']).includes('multimodal');
+  const inputs = record(peer['capabilities'])['inputs'];
+  if (Array.isArray(inputs)) return strings(inputs).includes('image');
+  return strings(peer['categories']).includes('multimodal');
 }
 
 function imageInputSellerIds(peers: Array<Record<string, unknown>>): string[] {

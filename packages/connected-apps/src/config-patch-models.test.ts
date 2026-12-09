@@ -12,7 +12,7 @@ import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { parse, parseDocument } from 'yaml';
 
-import { finishConfigPatch, removeConfigPatch, writeConfigPatch, type ConfigPatchDef, type ConfigPatchModel, type ConfigPatchTarget } from './config-patch.js';
+import { finishConfigPatch, removeConfigPatch, writeConfigPatch, type ConfigPatchDef, type ConfigPatchModel, type ConfigPatchTarget, type WrittenModels } from './config-patch.js';
 
 const KEY = 'antseed_test_0123456789';
 const A = { id: 'model-a', label: 'Model A' };
@@ -260,16 +260,21 @@ for (const writer of WRITERS) {
   test(`${writer.name}: a write reports the models the config got, not the target's`, async () => {
     await withDir(async (dir) => {
       const patch = writer.patch(dir);
+      // The models and the default; the capabilities have their own test.
+      const writeModels = (t: ConfigPatchTarget) => {
+        const { modelIds, defaulted } = writeConfigPatch(patch, t);
+        return { modelIds, defaulted };
+      };
       // A first write selects the default: the tool had none.
-      assert.deepEqual(writeConfigPatch(patch, target([A, B], { unlistedModels: [C] })), { modelIds: [A.id, B.id], defaulted: [A.id] });
+      assert.deepEqual(writeModels(target([A, B], { unlistedModels: [C] })), { modelIds: [A.id, B.id], defaulted: [A.id] });
       // On a listed model: unlisted ones and the default don't reach the config.
       await writer.select(dir, B.id);
-      assert.deepEqual(writeConfigPatch(patch, target([A, B], { unlistedModels: [C], defaultModel: A.id })), { modelIds: [A.id, B.id], defaulted: [] });
+      assert.deepEqual(writeModels(target([A, B], { unlistedModels: [C], defaultModel: A.id })), { modelIds: [A.id, B.id], defaulted: [] });
       // On an unlisted model: it is listed, and only it.
       writeConfigPatch(patch, target([A, B, C]));
       await writer.select(dir, C.id);
       const extra = { id: 'model-d', label: 'Model D' };
-      assert.deepEqual(writeConfigPatch(patch, target([A, B], { unlistedModels: [C, extra] })), { modelIds: [A.id, B.id, C.id], defaulted: [] });
+      assert.deepEqual(writeModels(target([A, B], { unlistedModels: [C, extra] })), { modelIds: [A.id, B.id, C.id], defaulted: [] });
       removeConfigPatch(patch);
     });
   });
@@ -354,8 +359,10 @@ type CodexHarness = {
   configPath: string;
   catalogPath: string;
   patch: ConfigPatchDef;
-  /** A patch as the desktop runs it: the config write, then the catalog. */
-  apply: (t: ConfigPatchTarget) => Promise<void>;
+  /** A patch as the desktop runs it: the config write, then the catalog. Returns what each reported. */
+  apply: (t: ConfigPatchTarget) => Promise<{ written: WrittenModels; catalog: WrittenModels['capabilities'] | undefined }>;
+  /** From now on Codex accepts (true) or rejects the catalogs it is asked to check. */
+  acceptCatalogs: (accept: boolean) => Promise<void>;
   /** The top-level `model_context_window` as written, or undefined when the config has none. */
   contextWindow: () => Promise<string | undefined>;
   /** Each catalog model's window by slug. */
@@ -371,9 +378,12 @@ async function withCodexPatch(fn: (codex: CodexHarness) => Promise<void>, { vali
   await withDir(async (dir) => {
     const bin = path.join(dir, 'bin');
     await mkdir(bin);
+    const verdict = path.join(dir, 'validate-exit');
+    const acceptCatalogs = (accept: boolean) => writeFile(verdict, accept ? '0' : '1', 'utf8');
+    await acceptCatalogs(validate);
     await writeFile(path.join(bin, 'codex'), `#!/bin/sh
 if [ "$3" = "--bundled" ]; then echo '{"models":[{"base_instructions":"be good","truncation_policy":{"mode":"tokens","limit":1}}]}'; exit 0; fi
-exit ${validate ? 0 : 1}
+exit $(cat '${verdict}')
 `, { mode: 0o755 });
     const originalPath = process.env['PATH'];
     process.env['PATH'] = `${bin}${path.delimiter}${originalPath}`;
@@ -386,9 +396,10 @@ exit ${validate ? 0 : 1}
         catalogPath,
         patch,
         apply: async (t) => {
-          writeConfigPatch(patch, t);
-          await finishConfigPatch(patch, t);
+          const written = writeConfigPatch(patch, t);
+          return { written, catalog: await finishConfigPatch(patch, t) };
         },
+        acceptCatalogs,
         contextWindow: async () => /^model_context_window = (\S+)$/m.exec(await readFile(configPath, 'utf8'))?.[1],
         catalogWindows: async () => Object.fromEntries((await readJson(catalogPath))['models']
           .map((model: { slug: string; context_window: number }) => [model.slug, model.context_window])),
@@ -439,7 +450,7 @@ for (const writer of WRITERS) {
   if (!readCaps) continue;
   test(`${writer.name}: each model is listed with the window, reply limit and image input the gateway reports`, async () => {
     await withDir(async (dir) => {
-      writeConfigPatch(writer.patch(dir), target([SMALL, ROOMY, TIGHT, PLAIN]));
+      const reported = writeConfigPatch(writer.patch(dir), target([SMALL, ROOMY, TIGHT, PLAIN])).capabilities;
       const caps = Object.fromEntries(await readCaps(dir));
       for (const [id, expected] of Object.entries(EXPECTED_CAPS)) {
         // Each app keeps only some of the fields; compare those it writes.
@@ -448,15 +459,33 @@ for (const writer of WRITERS) {
         for (const field of Object.keys(written) as Array<keyof Caps>) {
           assert.equal(written[field], expected[field], `${writer.name} ${id} ${field}`);
         }
+        // The write reports what the config states, and only that: the restart check compares it.
+        const stated = reported[id] ?? {};
+        assert.deepEqual(
+          { context: stated.contextWindow, output: stated.maxOutputTokens, images: stated.images },
+          { context: written.context, output: written.output, images: written.images },
+          `${writer.name} ${id} reported`,
+        );
       }
+    });
+  });
+}
+
+for (const writer of WRITERS.filter((writer) => !writer.caps)) {
+  test(`${writer.name}: a config that states no window, reply limit or image input reports none`, async () => {
+    await withDir(async (dir) => {
+      assert.deepEqual(writeConfigPatch(writer.patch(dir), target([SMALL, ROOMY])).capabilities, {});
     });
   });
 }
 
 test('Codex: with the catalog in use each model gets its own window, and no top-level window overrides it', { skip: process.platform === 'win32' }, async () => {
   await withCodexPatch(async ({ configPath, patch, apply, contextWindow, catalogWindows }) => {
-    await apply(target([SMALL, ROOMY, PLAIN]));
+    const { written, catalog } = await apply(target([SMALL, ROOMY, PLAIN]));
     assert.deepEqual(await catalogWindows(), { [SMALL.id]: 32_768, [ROOMY.id]: 200_000, [PLAIN.id]: 280_000 });
+    // The config itself states no window; the catalog that landed states each model's.
+    assert.deepEqual(written.capabilities, {});
+    assert.deepEqual(catalog, { [SMALL.id]: { contextWindow: 32_768 }, [ROOMY.id]: { contextWindow: 200_000 }, [PLAIN.id]: { contextWindow: 280_000 } });
     // Codex applies a top-level window to whatever model the session is on,
     // over the catalog's: with none, a switch to SMALL gets 32,768 and back to ROOMY 200,000.
     assert.equal(await contextWindow(), undefined);
@@ -494,11 +523,25 @@ test('Codex: a window the user had is theirs again on disconnect, and one they s
 
 test('Codex: a catalog Codex rejects goes, and the fallback window comes back with it', { skip: process.platform === 'win32' }, async () => {
   await withCodexPatch(async ({ catalogPath, patch, apply, contextWindow }) => {
-    await apply(target([SMALL, ROOMY]));
+    const { catalog } = await apply(target([SMALL, ROOMY]));
     assert.equal(existsSync(catalogPath), false);
     assert.equal(await contextWindow(), '280000');
+    // No catalog in use: Codex reads no window of a model from it.
+    assert.equal(catalog, undefined);
     removeConfigPatch(patch);
   }, { validate: false });
+});
+
+test('Codex: a refreshed catalog Codex rejects leaves a window the user set while connected', { skip: process.platform === 'win32' }, async () => {
+  await withCodexPatch(async ({ configPath, catalogPath, patch, apply, acceptCatalogs, contextWindow }) => {
+    await apply(target([SMALL, ROOMY]));
+    await writeFile(configPath, (await readFile(configPath, 'utf8')).replace(/^(model_provider = .*)$/m, '$1\nmodel_context_window = 64000'), 'utf8');
+    await acceptCatalogs(false);
+    await apply(target([SMALL, ROOMY]));
+    assert.equal(existsSync(catalogPath), false);
+    assert.equal(await contextWindow(), '64000');
+    removeConfigPatch(patch);
+  });
 });
 
 test('Codex: the legacy buyer proxy gets no catalog and keeps the fallback window', { skip: process.platform === 'win32' }, async () => {

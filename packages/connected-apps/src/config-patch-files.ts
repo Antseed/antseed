@@ -61,14 +61,24 @@ export function modelMaxOutputTokens(model: ConfigPatchModel): number {
   return Math.max(1, Math.min(output, Math.floor(modelContextWindow(model) / 2)));
 }
 
+/** A model's window, reply limit and image input as a config states them. */
+export type ModelCapabilities = { contextWindow: number; maxOutputTokens: number; images: boolean };
+export type ModelCapabilityField = keyof ModelCapabilities;
+
 /**
  * What the writers put in an app's config for the model, defaults applied:
  * its window, reply limit and whether it takes images. A caller that compares
  * two writes (the desktop's restart check) compares these, so a value left
  * unset and its default count as the same.
  */
-export function writtenModelCapabilities(model: ConfigPatchModel): { contextWindow: number; maxOutputTokens: number; images: boolean } {
+export function writtenModelCapabilities(model: ConfigPatchModel): ModelCapabilities {
   return { contextWindow: modelContextWindow(model), maxOutputTokens: modelMaxOutputTokens(model), images: model.images ?? true };
+}
+
+/** The `fields` of `writtenModelCapabilities`: what an app that keeps only those is told. */
+export function writtenModelCapabilityFields(model: ConfigPatchModel, fields: readonly ModelCapabilityField[]): Partial<ModelCapabilities> {
+  const all = writtenModelCapabilities(model);
+  return Object.fromEntries(fields.map((field) => [field, all[field]]));
 }
 
 /** Effort levels offered for a reasoning model, where an app lets its config name them. */
