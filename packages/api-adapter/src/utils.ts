@@ -6,6 +6,13 @@ import { isSpeechAudio } from './speech-audio.js';
 const encoder = new TextEncoder();
 const decoder = new TextDecoder();
 
+export type StreamingResponseOutcome =
+  | 'completed'
+  | 'incomplete'
+  | 'no_answer'
+  | 'error'
+  | 'cut_off';
+
 export interface StreamingResponseAdapter {
   adaptStart(response: SerializedHttpResponse): SerializedHttpResponse;
   adaptChunk(chunk: SerializedHttpResponseChunk): SerializedHttpResponseChunk[];
@@ -19,6 +26,11 @@ export interface StreamingResponseAdapter {
    * or cut off). A transport fault after this did not interrupt the answer the client received.
    */
   finished?(): boolean;
+  /**
+   * Structured terminal outcome of the translated stream in the client's protocol, or `null`
+   * until the stream has ended.
+   */
+  outcome?(): StreamingResponseOutcome | null;
 }
 
 export interface ParsedSseEvent {
@@ -690,26 +702,50 @@ export function openAIResponsesEnding(finishReason: string | null): {
 
 /**
  * The status of one item of a Responses answer, streamed or not. An answer cut at a limit was cut in the item it
- * was writing (`writtenLast`), and in any tool call whose arguments stop mid-value; the other items are whole.
+ * was writing (`writtenLast`), and in any tool call whose arguments stop mid-value or never arrived (`toolClosed`
+ * marks a closed no-argument Anthropic tool block whose empty streamed arguments are complete); the other items
+ * are whole.
  */
 export function openAIResponsesItemStatus(
   ending: { status: 'completed' | 'incomplete' },
   writtenLast: boolean,
   toolArguments?: unknown,
+  toolClosed = false,
 ): 'completed' | 'incomplete' {
   if (ending.status === 'completed') return 'completed';
-  return writtenLast || !toolArgumentsWhole(toolArguments) ? 'incomplete' : 'completed';
+  return writtenLast || !toolArgumentsWhole(toolArguments, toolClosed) ? 'incomplete' : 'completed';
 }
 
-/** Whether a tool call's arguments end where they should: none at all, or one whole JSON value. */
-function toolArgumentsWhole(args: unknown): boolean {
-  if (typeof args !== 'string' || args.trim() === '') return true;
+/** Whether a tool call's arguments end where they should: a structured object, a closed no-arg block, or one whole JSON value. */
+function toolArgumentsWhole(args: unknown, allowEmpty = false): boolean {
+  if (typeof args !== 'string') return true;
+  if (args.trim() === '') return allowEmpty;
   try {
     JSON.parse(args);
     return true;
   } catch {
     return false;
   }
+}
+
+export function anthropicStopReasonToCanonical(stopReason: unknown): string | null {
+  if (typeof stopReason !== 'string' || stopReason.length === 0) return null;
+  if (stopReason === 'end_turn') return 'stop';
+  if (stopReason === 'max_tokens' || stopReason === 'model_context_window_exceeded') return 'length';
+  if (stopReason === 'tool_use') return 'tool_calls';
+  return stopReason;
+}
+
+export function openAIResponsesUsage(usage: ReportedUsage): Record<string, unknown> {
+  return {
+    input_tokens: usage.inputTokens,
+    output_tokens: usage.outputTokens,
+    total_tokens: usage.inputTokens + usage.outputTokens,
+    ...(usage.cachedInputTokens > 0
+      ? { input_tokens_details: { cached_tokens: usage.cachedInputTokens } }
+      : {}),
+    ...reasoningUsageFields(usage, 'openai-responses'),
+  };
 }
 
 export function mapFinishReasonToAnthropicStopReason(value: unknown): string | null {

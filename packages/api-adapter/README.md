@@ -136,16 +136,21 @@ Pass the stream's last chunk with `done: true`. That is where a stream that
 stopped without saying how it ended is reported as cut off, and where a Chat
 Completions source's finish is rendered, so without it neither gets an ending.
 
-One ending is changed on purpose: an answer with no text and no tool call that
-stopped normally (nothing at all, only reasoning, or only whitespace) reaches a
+One ending is changed on purpose: an answer with no text and no tool call whose
+finish reason is a normal end (`stop` / `end_turn`, `tool_calls` / `tool_use`,
+or none — nothing at all, only reasoning, or only whitespace) reaches a
 streaming Responses client as `response.failed` with `server_error`, not as an
-empty `response.completed`, so an agent asks again instead of ending its turn.
-This holds for a stream and for a whole answer rendered as one
-(`transformResponse` with `streamRequested`). A stop at the output limit or by a
-content filter stays `incomplete`, and a refusal stays an answer. The Responses
-stream adapter's `noAnswer()` says whether its stream ended with no answer, and
-every streaming adapter's `finished()` says whether the stream ended as
-completed or incomplete (not failed, cut off, or ended with no answer).
+empty `response.completed`, letting the client retry instead of ending its turn
+silently. This holds for a stream and for a whole answer rendered as one
+(`transformResponse` with `streamRequested`). A stop at the output or context
+limit (`length` / `max_tokens` / `model_context_window_exceeded`) or by a
+content filter stays `incomplete`, an explicit `stop_sequence` or `pause_turn`
+retains its own outcome, and a refusal stays an answer. The Responses stream
+adapter's `noAnswer()` says whether its stream ended with no answer,
+`finished()` says whether the stream finished in the client's protocol (not
+failed or cut off), and `outcome()` reports the structured terminal state
+(`'completed'`, `'incomplete'`, `'no_answer'`, `'error'`, `'cut_off'`, or
+`null` until the stream ends).
 
 ## API Reference
 
@@ -221,11 +226,14 @@ interface ServiceApiResponseTransformResult {
   noAnswer?: boolean;
 }
 
+type StreamingResponseOutcome = 'completed' | 'incomplete' | 'no_answer' | 'error' | 'cut_off';
+
 interface StreamingResponseAdapter {
   adaptStart(response: SerializedHttpResponse): SerializedHttpResponse;
   adaptChunk(chunk: SerializedHttpResponseChunk): SerializedHttpResponseChunk[];
   noAnswer?(): boolean;
   finished?(): boolean;
+  outcome?(): StreamingResponseOutcome | null;
 }
 ```
 

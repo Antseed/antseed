@@ -1,6 +1,7 @@
 import type { SerializedHttpResponseChunk, ServiceApiProtocol } from './types.js';
 import {
   adapterThinkingSignature,
+  anthropicStopReasonToCanonical,
   createChatStreamParser,
   encodeSseEvents,
   extractErrorMessage,
@@ -15,9 +16,11 @@ import {
   openAIResponsesFunctionCallId,
   openAIResponsesMessageId,
   openAIResponsesStopReason,
+  openAIResponsesUsage,
   parseJsonSafe,
   parseSseBuffer,
   type StreamingResponseAdapter,
+  type StreamingResponseOutcome,
   endedWithoutAnswer,
   NO_ANSWER_ERROR,
   reasoningUsageFields,
@@ -48,6 +51,8 @@ type CanonicalStreamEvent =
   | { type: 'reasoning_delta'; delta: string }
   | { type: 'tool_call_start'; index: number; id: string; name: string }
   | { type: 'tool_call_delta'; index: number; argumentsDelta: string }
+  // The source explicitly closed a tool call block (e.g. Anthropic `content_block_stop`).
+  | { type: 'tool_call_done'; index: number }
   | {
     type: 'response_done';
     id: string;
@@ -115,7 +120,9 @@ export function createStreamingAdapter(
   const renderer = createRenderer(internals);
   // A stream ends exactly once, and says how. Normalizers report what the source said: the first ending
   // stands, nothing after it reaches the client, and a source that stopped without one was cut off.
-  let ending: 'done' | 'error' | null = null;
+  let ending: StreamingResponseOutcome | null = null;
+  let sawText = false;
+  let sawToolCall = false;
   const adaptChunk = (chunk: SerializedHttpResponseChunk): SerializedHttpResponseChunk[] => {
     // Once ended, the source is no longer read; the renderer still gets the final chunk.
     if (ending !== null) return renderer.render([], chunk);
@@ -125,8 +132,21 @@ export function createStreamingAdapter(
     for (const event of reported) {
       if (ending !== null) break;
       events.push(event);
-      if (event.type === 'response_done') ending = 'done';
-      else if (event.type === 'response_error') ending = 'error';
+      if (event.type === 'text_delta' && event.delta.trim().length > 0) {
+        sawText = true;
+      } else if (event.type === 'tool_call_start' || event.type === 'tool_call_delta') {
+        sawToolCall = true;
+      } else if (event.type === 'response_done') {
+        if (endedWithoutAnswer(sawText ? 'x' : '', sawToolCall || event.toolCalls.length > 0 ? 1 : 0, event.finishReason)) {
+          ending = 'no_answer';
+        } else if (openAIResponsesEnding(event.finishReason).status === 'incomplete') {
+          ending = 'incomplete';
+        } else {
+          ending = 'completed';
+        }
+      } else if (event.type === 'response_error') {
+        ending = event === STREAM_CUT_OFF ? 'cut_off' : 'error';
+      }
     }
     return renderer.render(events, chunk);
   };
@@ -146,7 +166,8 @@ export function createStreamingAdapter(
       return { ...start, body };
     },
     adaptChunk,
-    finished: () => ending === 'done' && !renderer.noAnswer?.(),
+    finished: () => ending === 'completed' || ending === 'incomplete' || (ending === 'no_answer' && !renderer.noAnswer?.()),
+    outcome: () => ending,
     ...(renderer.noAnswer ? { noAnswer: () => renderer.noAnswer!() } : {}),
   };
 }
@@ -336,6 +357,14 @@ function createAnthropicStreamNormalizer(options: StreamTransformInternals): Pro
             toolCalls.set(index, { ...existing, arguments: existing.arguments + delta.partial_json });
             emitted.push({ type: 'tool_call_delta', index, argumentsDelta: delta.partial_json });
           }
+          continue;
+        }
+
+        if (type === 'content_block_stop') {
+          if (finishReason !== null) continue;
+          const blockIndex = typeof data.index === 'number' ? data.index : 0;
+          const index = toolBlockIndexes.get(blockIndex);
+          if (index !== undefined) emitted.push({ type: 'tool_call_done', index });
           continue;
         }
 
@@ -856,6 +885,7 @@ function createResponsesStreamRenderer(options: StreamTransformInternals): Proto
   let responseModel = options.fallbackModel ?? 'unknown';
   const createdAt = Math.floor(Date.now() / 1000);
   const toolCalls = new Map<number, CanonicalStreamToolCall>();
+  const closedToolCalls = new Set<number>();
   // The item the answer opened or wrote to last, its text or a tool call's index: where a cut at a limit fell.
   let lastWritten: 'text' | number | null = null;
   // Each output item takes the next output_index when it first appears, whatever the order: reasoning,
@@ -916,7 +946,7 @@ function createResponsesStreamRenderer(options: StreamTransformInternals): Proto
           call_id: toolCall.id,
           name: toolCall.name,
           arguments: toolCall.arguments,
-          status: openAIResponsesItemStatus(ending, toolCall.index === lastWritten, toolCall.arguments),
+          status: openAIResponsesItemStatus(ending, toolCall.index === lastWritten, toolCall.arguments, closedToolCalls.has(toolCall.index)),
         },
       });
     }
@@ -1054,6 +1084,7 @@ function createResponsesStreamRenderer(options: StreamTransformInternals): Proto
             arguments: '',
           };
           toolCalls.set(event.index, toolCall);
+          closedToolCalls.delete(event.index);
           lastWritten = event.index;
           const itemId = openAIResponsesFunctionCallId(toolCall.id);
           pushEvent(emitted, 'response.output_item.added', {
@@ -1086,6 +1117,11 @@ function createResponsesStreamRenderer(options: StreamTransformInternals): Proto
             call_id: toolCall.id,
             delta: event.argumentsDelta,
           });
+          continue;
+        }
+
+        if (event.type === 'tool_call_done') {
+          closedToolCalls.add(event.index);
           continue;
         }
 
@@ -1262,18 +1298,6 @@ function openAIChatUsage(usage: ReportedUsage): Record<string, unknown> {
   };
 }
 
-function openAIResponsesUsage(usage: ReportedUsage): Record<string, unknown> {
-  return {
-    input_tokens: usage.inputTokens,
-    output_tokens: usage.outputTokens,
-    total_tokens: usage.inputTokens + usage.outputTokens,
-    ...(usage.cachedInputTokens > 0
-      ? { input_tokens_details: { cached_tokens: usage.cachedInputTokens } }
-      : {}),
-    ...reasoningUsageFields(usage, 'openai-responses'),
-  };
-}
-
 function anthropicUsage(usage: ReportedUsage): Record<string, unknown> {
   return {
     input_tokens: usage.freshInputTokens,
@@ -1285,14 +1309,6 @@ function anthropicUsage(usage: ReportedUsage): Record<string, unknown> {
 
 function sortedToolCalls(toolCalls: Map<number, CanonicalStreamToolCall>): CanonicalStreamToolCall[] {
   return [...toolCalls.values()].sort((a, b) => a.index - b.index);
-}
-
-function anthropicStopReasonToCanonical(stopReason: unknown): string | null {
-  if (typeof stopReason !== 'string' || stopReason.length === 0) return null;
-  if (stopReason === 'end_turn') return 'stop';
-  if (stopReason === 'max_tokens') return 'length';
-  if (stopReason === 'tool_use') return 'tool_calls';
-  return stopReason;
 }
 
 function fallbackAnthropicId(fallbackModel: string | null): string {

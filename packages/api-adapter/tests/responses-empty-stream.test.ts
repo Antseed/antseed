@@ -208,4 +208,51 @@ describe('a whole chat answer streamed to a Responses client', () => {
     expect(finishedOf('anthropic-messages', chunk({ role: 'assistant', content: 'Hi.' }) + chunk({}, 'stop'))).toBe(true);
     expect(finishedOf('anthropic-messages', chunk({ role: 'assistant', content: 'Half' }))).toBe(false);
   });
+
+  it('reports structured outcome() for every terminal state across target protocols', () => {
+    const outcomeOf = (
+      from: 'openai-chat-completions' | 'anthropic-messages' | 'openai-responses',
+      to: 'openai-responses' | 'anthropic-messages' | 'openai-chat-completions',
+      stream: string,
+    ) => {
+      const adapter = createStreamingAdapter({ from, to, fallbackModel: 'example-model' })!;
+      adapter.adaptChunk({ requestId: 'r', data: encoder.encode(stream), done: false });
+      const beforeDone = adapter.outcome?.() ?? null;
+      adapter.adaptChunk({ requestId: 'r', data: new Uint8Array(0), done: true });
+      return { beforeDone, afterDone: adapter.outcome?.() ?? null };
+    };
+
+    // Chat Completions finishes are rendered on `done: true` so trailing usage can be collected first.
+    expect(outcomeOf('openai-chat-completions', 'openai-responses', chunk({ role: 'assistant', content: 'Hi.' }) + chunk({}, 'stop') + 'data: [DONE]\n\n'))
+      .toEqual({ beforeDone: null, afterDone: 'completed' });
+    expect(outcomeOf('openai-chat-completions', 'anthropic-messages', chunk({ role: 'assistant', content: 'Hi.' }) + chunk({}, 'stop') + 'data: [DONE]\n\n'))
+      .toEqual({ beforeDone: null, afterDone: 'completed' });
+    expect(outcomeOf('openai-chat-completions', 'openai-responses', chunk({ role: 'assistant' }) + chunk({}, 'length') + 'data: [DONE]\n\n'))
+      .toEqual({ beforeDone: null, afterDone: 'incomplete' });
+    expect(outcomeOf('openai-chat-completions', 'openai-responses', chunk({ role: 'assistant' }) + chunk({}, 'content_filter') + 'data: [DONE]\n\n'))
+      .toEqual({ beforeDone: null, afterDone: 'incomplete' });
+    expect(outcomeOf('openai-chat-completions', 'openai-responses', chunk({ role: 'assistant' }) + chunk({}, 'stop') + 'data: [DONE]\n\n'))
+      .toEqual({ beforeDone: null, afterDone: 'no_answer' });
+    expect(outcomeOf('openai-chat-completions', 'anthropic-messages', chunk({ role: 'assistant' }) + chunk({}, 'stop') + 'data: [DONE]\n\n'))
+      .toEqual({ beforeDone: null, afterDone: 'no_answer' });
+    expect(outcomeOf('openai-chat-completions', 'anthropic-messages', ': keepalive\n\n'))
+      .toEqual({ beforeDone: null, afterDone: 'cut_off' });
+    expect(outcomeOf('openai-chat-completions', 'openai-responses', chunk({ role: 'assistant', content: 'Half' })))
+      .toEqual({ beforeDone: null, afterDone: 'cut_off' });
+    expect(outcomeOf('openai-chat-completions', 'anthropic-messages', 'event: error\ndata: upstream failed\n\n'))
+      .toEqual({ beforeDone: 'error', afterDone: 'error' });
+
+    const anthropicStopSeq = `event: message_start\ndata: ${JSON.stringify({ type: 'message_start', message: { id: 'msg_1', type: 'message', role: 'assistant', model: 'example-model', content: [], usage: { input_tokens: 5, output_tokens: 0 } } })}\n\n`
+      + `event: message_delta\ndata: ${JSON.stringify({ type: 'message_delta', delta: { stop_reason: 'stop_sequence', stop_sequence: 'END' }, usage: { output_tokens: 0 } })}\n\n`
+      + `event: message_stop\ndata: {"type":"message_stop"}\n\n`;
+    expect(outcomeOf('anthropic-messages', 'openai-responses', anthropicStopSeq))
+      .toEqual({ beforeDone: 'completed', afterDone: 'completed' });
+
+    const completedThenStrayError = `event: response.created\ndata: ${JSON.stringify({ type: 'response.created', response: { id: 'resp_1', model: 'example-model', status: 'in_progress', output: [] } })}\n\n`
+      + `event: response.output_text.delta\ndata: ${JSON.stringify({ type: 'response.output_text.delta', delta: 'Done.' })}\n\n`
+      + `event: response.completed\ndata: ${JSON.stringify({ type: 'response.completed', response: { id: 'resp_1', model: 'example-model', status: 'completed', output: [], usage: { input_tokens: 5, output_tokens: 2 } } })}\n\n`
+      + `event: response.failed\ndata: ${JSON.stringify({ type: 'response.failed', response: { id: 'resp_1', status: 'failed', error: { code: 'server_error', message: 'stray' } } })}\n\n`;
+    expect(outcomeOf('openai-responses', 'anthropic-messages', completedThenStrayError))
+      .toEqual({ beforeDone: 'completed', afterDone: 'completed' });
+  });
 });

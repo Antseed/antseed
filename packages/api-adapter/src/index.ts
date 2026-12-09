@@ -65,6 +65,7 @@ export {
   toNonNegativeInt,
   isEncryptedReasoning,
   type StreamingResponseAdapter,
+  type StreamingResponseOutcome,
 } from './utils.js';
 
 export {

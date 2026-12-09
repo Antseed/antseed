@@ -1,6 +1,7 @@
 import {
   adapterThinkingSignature,
   adapterThinkingTextFor,
+  anthropicStopReasonToCanonical,
   chatReasoningText,
   extractReportedUsage,
   hasReasoningText,
@@ -11,6 +12,7 @@ import {
   openAIResponsesMessageId,
   openAIResponsesReasoningItem,
   openAIResponsesStopReason,
+  openAIResponsesUsage,
   parseJsonSafe,
   reasoningUsageFields,
   responsesEndTurn,
@@ -790,7 +792,7 @@ export function normalizeAnthropicMessagesResponseBody(
   }
 
   const usage = extractReportedUsage(body, 'anthropic-messages');
-  const stopReason = anthropicStopReasonToOpenAI(body.stop_reason);
+  const stopReason = anthropicStopReasonToCanonical(body.stop_reason);
   const reasoning = thoughts.join('\n');
   return {
     id,
@@ -924,18 +926,6 @@ function openAIChatUsage(usage: ReportedUsage): Record<string, unknown> {
       ? { prompt_tokens_details: { cached_tokens: usage.cachedInputTokens } }
       : {}),
     ...reasoningUsageFields(usage, 'openai-chat-completions'),
-  };
-}
-
-function openAIResponsesUsage(usage: ReportedUsage): Record<string, unknown> {
-  return {
-    input_tokens: usage.inputTokens,
-    output_tokens: usage.outputTokens,
-    total_tokens: usage.inputTokens + usage.outputTokens,
-    ...(usage.cachedInputTokens > 0
-      ? { input_tokens_details: { cached_tokens: usage.cachedInputTokens } }
-      : {}),
-    ...reasoningUsageFields(usage, 'openai-responses'),
   };
 }
 
@@ -1346,14 +1336,6 @@ function renderCanonicalToolChoiceToOpenAIChat(toolChoice: CanonicalToolChoice |
     return { type: 'function', function: { name: toolChoice.name } };
   }
   return undefined;
-}
-
-function anthropicStopReasonToOpenAI(stopReason: unknown): string | null {
-  if (typeof stopReason !== 'string' || stopReason.length === 0) return null;
-  if (stopReason === 'end_turn') return 'stop';
-  if (stopReason === 'max_tokens') return 'length';
-  if (stopReason === 'tool_use') return 'tool_calls';
-  return stopReason;
 }
 
 function renderCanonicalToolChoiceToOpenAIResponses(toolChoice: CanonicalToolChoice | undefined): unknown {

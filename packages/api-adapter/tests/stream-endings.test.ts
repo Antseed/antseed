@@ -529,6 +529,7 @@ describe('an answer cut at a limit, for a Responses client', () => {
     ['Chat length', CHAT, chatBody('length'), chatStream('length'), 'max_output_tokens'],
     ['Chat content_filter', CHAT, chatBody('content_filter'), chatStream('content_filter'), 'content_filter'],
     ['Messages max_tokens', MESSAGES, messagesBody('max_tokens'), messagesStream('max_tokens'), 'max_output_tokens'],
+    ['Messages model_context_window_exceeded', MESSAGES, messagesBody('model_context_window_exceeded'), messagesStream('model_context_window_exceeded'), 'max_output_tokens'],
   ];
 
   it.each(CASES)('reports %s in a not-streamed answer', (_label, from, body, _frames, reason) => {
@@ -633,6 +634,43 @@ describe('an answer cut at a limit, for a Responses client', () => {
     // An answer that finished on its own says its items are whole, whatever the arguments look like.
     const finished = JSON.parse(translate(CHAT, RESPONSES, calls('tool_calls')).at(-2)!.data) as Json;
     expect(statuses(finished.response.output)).toEqual([['call_1', 'completed'], ['call_2', 'completed']]);
+  });
+
+  it('marks parallel Chat tool calls with empty arguments incomplete when cut at a limit', () => {
+    const frames = [
+      chatChunk({ role: 'assistant', content: '' }),
+      chatChunk({ tool_calls: [{ index: 0, id: 'call_1', type: 'function', function: { name: 'read', arguments: '' } }] }),
+      chatChunk({ tool_calls: [{ index: 1, id: 'call_2', type: 'function', function: { name: 'write', arguments: '' } }] }),
+      chatChunk({}, 'length'),
+      frame('[DONE]'),
+    ];
+    const events = translate(CHAT, RESPONSES, frames);
+    const final = JSON.parse(events.at(-2)!.data) as Json;
+    expect(final.type).toBe('response.incomplete');
+    expect(final.response.output.map((item: Json) => [item.call_id, item.status])).toEqual([
+      ['call_1', 'incomplete'],
+      ['call_2', 'incomplete'],
+    ]);
+    const done = jsonFrames(events).filter((body) => body.type === 'response.output_item.done');
+    expect(done.map((body) => [body.item.call_id, body.item.status])).toEqual([
+      ['call_1', 'incomplete'],
+      ['call_2', 'incomplete'],
+    ]);
+
+    const body = chatBody('length');
+    body.choices[0].message = {
+      role: 'assistant',
+      content: null,
+      tool_calls: [
+        { id: 'call_1', type: 'function', function: { name: 'read', arguments: '' } },
+        { id: 'call_2', type: 'function', function: { name: 'write', arguments: '' } },
+      ],
+    };
+    const answer = JSON.parse(decoder.decode(transformResponse(response(body), { from: CHAT, to: RESPONSES, fallbackModel: 'm' })!.body)) as Json;
+    expect(answer.output.map((item: Json) => [item.call_id, item.status])).toEqual([
+      ['call_1', 'incomplete'],
+      ['call_2', 'incomplete'],
+    ]);
   });
 
   it('leaves a finished tool call that takes no arguments completed', () => {
