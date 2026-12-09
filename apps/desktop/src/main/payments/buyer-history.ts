@@ -1,6 +1,7 @@
 import { mkdirSync, readFileSync, renameSync, writeFileSync } from 'node:fs';
 import path from 'node:path';
 import type { KeyUsage } from '../gateway/key-info.js';
+import type { GatewaySavings } from '../../shared/gateway-types.js';
 import { compareBuyerSigner, fetchBuyerJson, liveBuyerAddress } from '../gateway/buyer-signer.js';
 import { usdcFromMicros, usdcToMicros } from './usdc-decimal.js';
 
@@ -11,7 +12,8 @@ import { usdcFromMicros, usdcToMicros } from './usdc-decimal.js';
  * buyer's lifetime usage on the wallet less the gateway's own totals for the
  * wallet's keys. It needs no request times, which the buyer doesn't keep:
  * a channel used on both sides of the switch, or settled after it, counts
- * once. Home adds it to the gateway's totals.
+ * once. Home adds it to the gateway's totals. For Home's savings it also keeps
+ * the buyer's lifetime savings, which the gateway's keys can't price.
  *
  * Known limit, accepted: the gateway doesn't record which wallet paid, so
  * after importing another signer the earlier wallet's gateway usage is
@@ -108,6 +110,10 @@ function parseSaved(raw: unknown): SavedHistory | null {
 /** How often the history is worked out again while Home is open. */
 const REFRESH_EVERY_MS = 30_000;
 
+/** How often the lifetime savings are priced again: each pricing reads the chain and retail prices. A failed one is tried again sooner. */
+const SAVINGS_EVERY_MS = 10 * 60_000;
+const SAVINGS_RETRY_MS = 60_000;
+
 /**
  * The usage from before the gateway. It is worked out again from both sides
  * every so often rather than frozen: a request still in flight (counted by the
@@ -120,11 +126,17 @@ export class BuyerHistory {
   private memory: SavedHistory | null = null;
   private refreshing: Promise<void> | null = null;
   private lastRefreshAt = -Infinity;
+  private lifetime: { wallet: string; savings: GatewaySavings } | null = null;
+  private nextSavingsAt = -Infinity;
 
-  /** `file` gives where the result is saved; null keeps it in memory only. */
+  /**
+   * `file` gives where the result is saved; null keeps it in memory only.
+   * `lifetimeSavings` prices the buyer's lifetime usage on its default wallet.
+   */
   constructor(
     private readonly file: () => string | null,
     private readonly refreshEveryMs = REFRESH_EVERY_MS,
+    private readonly lifetimeSavings: (() => Promise<GatewaySavings | null>) | null = null,
   ) {}
 
   /**
@@ -149,6 +161,11 @@ export class BuyerHistory {
     return this.memory?.usage ?? null;
   }
 
+  /** The buyer's lifetime savings from the last pricing for `walletAddress`, or null before there is one. Never waits. */
+  savings(walletAddress: string): GatewaySavings | null {
+    return this.lifetime?.wallet === walletAddress.toLowerCase() ? this.lifetime.savings : null;
+  }
+
   /** The refresh in progress, if any (for tests). */
   settled(): Promise<void> {
     return this.refreshing ?? Promise.resolve();
@@ -162,6 +179,13 @@ export class BuyerHistory {
       || this.memory.usage.requests !== next.usage.requests || this.memory.usage.spentUsd !== next.usage.spentUsd;
     this.memory = next;
     if (changed) this.save(next);
+    // Priced only when the buyer has spend the gateway didn't count; a failed pricing keeps the last one.
+    if (!this.lifetimeSavings || usdcToMicros(next.usage.spentUsd) <= 0n || Date.now() < this.nextSavingsAt) return;
+    this.nextSavingsAt = Date.now() + SAVINGS_RETRY_MS;
+    const savings = await this.lifetimeSavings().catch(() => null);
+    if (!savings) return;
+    this.lifetime = { wallet: next.wallet, savings };
+    this.nextSavingsAt = Date.now() + SAVINGS_EVERY_MS;
   }
 
   private load(): SavedHistory | null {

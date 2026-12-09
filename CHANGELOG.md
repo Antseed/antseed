@@ -6,6 +6,10 @@ This project uses selective package publishing. Each release entry lists the pub
 
 ## Unreleased
 
+### Fixed
+
+- Desktop: Home's savings count all your usage on this computer, as **Requests** and **Spent, all time** already do. Before, they priced only what went through the gateway's keys, so tools pointed straight at the local buyer proxy, or usage from before the gateway, could leave "<$0.01 saved" next to a large spend. A remote gateway shows its own figures, as before.
+
 ## 2026-12-08 — CLI 0.1.278, Node 0.2.203, Desktop 0.2.110
 
 ### Packages

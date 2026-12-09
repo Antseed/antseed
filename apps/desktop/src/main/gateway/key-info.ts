@@ -116,6 +116,21 @@ export function sumSavings(list: ReadonlyArray<GatewaySavings | null>): GatewayS
   return { retailUsd, paidUsd, savedUsd: Math.max(0, retailUsd - paidUsd), matchedRequests: present.reduce((sum, entry) => sum + entry.matchedRequests, 0) };
 }
 
+/** The `savings` of `antseed buyer activity --json`: the buyer's lifetime usage. Null when it has none. */
+export function parseActivitySavings(payload: unknown): GatewaySavings | null {
+  const savings = record(record(payload)['savings']);
+  const retailUsd = finiteNumber(savings['baselineUsd']);
+  const paidUsd = finiteNumber(savings['actualUsd']);
+  if (retailUsd === null || paidUsd === null || retailUsd <= 0 || paidUsd < 0) return null;
+  return { retailUsd, paidUsd, savedUsd: Math.max(0, retailUsd - paidUsd), matchedRequests: 0 };
+}
+
+/** The savings over more usage, by retail value. Never a sum: the buyer's lifetime already includes what the gateway sent from its wallet. */
+export function largerSavings(gateway: GatewaySavings | null, buyer: GatewaySavings | null): GatewaySavings | null {
+  if (!gateway || !buyer) return gateway ?? buyer;
+  return buyer.retailUsd > gateway.retailUsd ? buyer : gateway;
+}
+
 /**
  * The desktop key's info with requests and spend summed over every key that
  * shares its wallet (apps with a key of their own), so Home's usage counts

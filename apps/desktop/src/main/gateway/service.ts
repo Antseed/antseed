@@ -6,7 +6,7 @@
  */
 import { DEFAULT_BUYER_IDENTITY } from '@antseed/node';
 import { PARENT_PID_ENV, STOP_ON_STDIN_CLOSE_ENV } from '@antseed/node/gateway-process';
-import { parseGatewayKeyInfo, parseKeyRewards, parseKeySavings, parseRetiredUsage, parseWalletKeyUsage, sumSavings, withUsageOf, type KeyUsage } from './key-info.js';
+import { largerSavings, parseActivitySavings, parseGatewayKeyInfo, parseKeyRewards, parseKeySavings, parseRetiredUsage, parseWalletKeyUsage, sumSavings, withUsageOf, type KeyUsage } from './key-info.js';
 import { BuyerHistory } from '../payments/buyer-history.js';
 import { readConfig } from '../runtime/config-io.js';
 import type { GatewayKeyInfo, GatewayPrivacy, GatewayRewardsSummary, GatewaySavings, GatewayStatus } from '../../shared/gateway-types.js';
@@ -508,8 +508,22 @@ async function readKeyInfo(origin: string, apiKey: string, fresh = false): Promi
   return read.missing ? null : parseGatewayKeyInfo(read.body);
 }
 
+/** The buyer's lifetime savings, as `antseed buyer activity` prices them; null when they can't be read. */
+async function readBuyerLifetimeSavings(): Promise<GatewaySavings | null> {
+  try {
+    const result = await deps().processManager.runCliCommand(
+      ['--config', ACTIVE_CONFIG_PATH, '--data-dir', resolveConnectDataDir(), 'buyer', 'activity', '--json'],
+      'gateway',
+      { logStdout: false },
+    );
+    return parseActivitySavings(JSON.parse(result.stdout));
+  } catch {
+    return null;
+  }
+}
+
 /** Usage from before the local gateway, kept up to date and saved next to the desktop's gateway settings. */
-const buyerHistory = new BuyerHistory(() => path.join(resolveConnectDataDir(), 'desktop-usage-history.json'));
+const buyerHistory = new BuyerHistory(() => path.join(resolveConnectDataDir(), 'desktop-usage-history.json'), undefined, readBuyerLifetimeSavings);
 
 /** What the gateway has sent through the default wallet's buyer: every key paying from it, revoked ones included, read as the owner. */
 async function readWalletKeyUsage(): Promise<KeyUsage | null> {
@@ -573,8 +587,10 @@ export async function getGatewayKeyRewards(): Promise<GatewayRewardsSummary | nu
 /**
  * Retail vs paid from the gateway. On the local gateway it covers every key
  * the desktop made (the chat and apps with keys of their own), like Home's
- * request and spend tiles; on a remote one, the desktop's key. Null when the
- * gateway has none or predates `/v1/key/savings`.
+ * request and spend tiles, or the buyer's lifetime savings when they cover
+ * more, so usage that didn't go through the gateway counts too; on a remote
+ * one, the desktop's key. Null when there are none or the gateway predates
+ * `/v1/key/savings`.
  */
 export async function getGatewayKeySavings(): Promise<{ origin: string; savings: GatewaySavings | null }> {
   const { mode, origin, apiKey } = await getGatewayEndpoint();
@@ -584,7 +600,10 @@ export async function getGatewayKeySavings(): Promise<{ origin: string; savings:
       .then((read) => (read.missing ? null : parseKeySavings(read.body)), () => null))),
     mode === 'local' ? readRetiredUsage() : Promise.resolve(null),
   ]);
-  return { origin, savings: sumSavings([...answers, retired?.savings ?? null]) };
+  const savings = sumSavings([...answers, retired?.savings ?? null]);
+  if (mode !== 'local') return { origin, savings };
+  const wallet = getSecureIdentity()?.wallet.address;
+  return { origin, savings: largerSavings(savings, wallet ? buyerHistory.savings(wallet) : null) };
 }
 
 /**

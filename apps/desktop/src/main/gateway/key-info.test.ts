@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { parseGatewayKeyInfo, parseKeyRewards, parseKeySavings, parseRetiredUsage, parseWalletKeyUsage, sumSavings, withUsageOf } from './key-info.js';
+import { largerSavings, parseActivitySavings, parseGatewayKeyInfo, parseKeyRewards, parseKeySavings, parseRetiredUsage, parseWalletKeyUsage, sumSavings, withUsageOf } from './key-info.js';
 
 test('key info is read from inside the gateway\'s data envelope', () => {
   assert.deepEqual(parseGatewayKeyInfo({
@@ -85,4 +85,24 @@ test('the gateway\'s totals for a wallet cover every key paying from it, revoked
   assert.deepEqual(parseWalletKeyUsage([null, { identity: 'default', requests: 'x', spentUsd: null }, { identity: 'default', requests: -4 }], 'default'), { requests: 0, spentUsd: '0' });
   assert.equal(parseWalletKeyUsage({ keys }, 'default'), null);
   assert.equal(parseWalletKeyUsage(null, 'default'), null);
+});
+
+test('the buyer\'s lifetime savings are read from `buyer activity`, and none when it has none', () => {
+  const payload = { usage: {}, savings: { pct: 67, actualUsd: 3, baselineUsd: 9, matchedServices: 2 }, channels: [] };
+  assert.deepEqual(parseActivitySavings(payload), { retailUsd: 9, paidUsd: 3, savedUsd: 6, matchedRequests: 0 });
+  assert.deepEqual(parseActivitySavings({ savings: { actualUsd: 2, baselineUsd: 1 } }), { retailUsd: 1, paidUsd: 2, savedUsd: 0, matchedRequests: 0 });
+  assert.equal(parseActivitySavings({ savings: null }), null);
+  for (const garbage of [null, 'x', [], { savings: { actualUsd: '3', baselineUsd: '9' } }, { savings: { actualUsd: -1, baselineUsd: 9 } }, { savings: { actualUsd: 0, baselineUsd: 0 } }]) {
+    assert.equal(parseActivitySavings(garbage), null);
+  }
+});
+
+test('Home shows the savings over more usage, never their sum', () => {
+  const gateway = { retailUsd: 1, paidUsd: 0.5, savedUsd: 0.5, matchedRequests: 4 };
+  const buyer = { retailUsd: 9, paidUsd: 3, savedUsd: 6, matchedRequests: 0 };
+  assert.deepEqual(largerSavings(gateway, buyer), buyer);
+  assert.deepEqual(largerSavings({ ...gateway, retailUsd: 10 }, buyer), { ...gateway, retailUsd: 10 });
+  assert.deepEqual(largerSavings(gateway, null), gateway);
+  assert.deepEqual(largerSavings(null, buyer), buyer);
+  assert.equal(largerSavings(null, null), null);
 });
