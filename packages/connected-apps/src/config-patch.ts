@@ -428,25 +428,38 @@ export type WrittenModels = {
   readonly defaulted: readonly string[];
   /**
    * For a write without the gateway's model list (`modelsLoaded` false) to a
-   * tool that keeps a static list (`configPatchListsModels`): whether every
-   * config it wrote still lists the models saved there before. False when one
-   * has none (a first connect, or after quit took the patch off): that tool
-   * has nothing to pick until the list is read. Unset otherwise.
+   * tool whose config lists models: whether every config it wrote still lists
+   * the models saved there before. False when one has none (a first connect,
+   * or after quit took the patch off). Unset otherwise. Whether that leaves
+   * the tool with nothing to pick is `configPatchNeedsModelList`.
    */
   readonly savedModelsKept?: boolean;
 };
 
 /**
- * Formats whose tool picks only from the model list written into its config,
- * so a config written without the gateway's list and with none saved leaves
- * the tool with nothing to use. Codex keeps its catalog, and the others need
- * no list.
+ * Whether the tool picks only from the model list written into its config, so
+ * a config written without the gateway's list and with none saved leaves it
+ * with nothing to use. Every format decides: a new one must say. goose and
+ * Hermes list models too, but discover them from the gateway when their
+ * config has none; Codex keeps its catalog, and the others need no list.
  */
-const STATIC_MODEL_LIST_FORMATS: ReadonlySet<string> = new Set(['opencode', 'droid', 'pi', 'crush', 'goose', 'hermes', 'zed']);
+const NEEDS_MODEL_LIST = {
+  opencode: true,
+  droid: true,
+  pi: true,
+  crush: true,
+  zed: true,
+  goose: false,
+  hermes: false,
+  codex: false,
+  'claude-code': false,
+  t3code: false,
+  'claude-desktop': false,
+} satisfies Record<NonNullable<ConfigPatchDef['format']>, boolean>;
 
-/** Whether the tool can use only the models its config lists (see STATIC_MODEL_LIST_FORMATS). */
-export function configPatchListsModels(patch: ConfigPatchDef): boolean {
-  return STATIC_MODEL_LIST_FORMATS.has(patch.format ?? 'opencode');
+/** Whether the tool can use only the models its config lists (see NEEDS_MODEL_LIST). */
+export function configPatchNeedsModelList(patch: ConfigPatchDef): boolean {
+  return NEEDS_MODEL_LIST[patch.format ?? 'opencode'];
 }
 
 /** A ConfigPatchTarget (or legacy buyer port) normalized for the writers. */
@@ -465,8 +478,8 @@ export type ResolvedTarget = {
   readonly loopback: boolean;
   /** Told what each `pickModels` call chose, so `writeConfigPatch` can report it. */
   readonly recordPick?: (pick: { modelIds: readonly string[]; defaulted: readonly string[] }) => void;
-  /** Told how many saved models a static-list writer kept when the list wasn't read (`keptModels`). */
-  readonly recordKept?: (count: number) => void;
+  /** Told whether a listing writer kept any saved model when the list wasn't read (`keptModels`). */
+  readonly recordKept?: (hasModels: boolean) => void;
   /** Resolves a profile baseURL template (`http://localhost:{buyerPort}[/v1]`). */
   baseUrl(template: string): string;
 };
@@ -568,8 +581,8 @@ export function writeConfigPatch(patch: ConfigPatchDef, target: ConfigPatchTarge
   const modelIds = new Set<string>();
   const defaulted = new Set<string>();
   let picked = false;
-  // One count per config written (native and each WSL distro).
-  const kept: number[] = [];
+  // Folded over every config written (native and each WSL distro); unset when no writer reported.
+  let savedModelsKept: boolean | undefined;
   const t: ResolvedTarget = {
     ...resolveTarget(target),
     recordPick: (pick) => {
@@ -577,14 +590,14 @@ export function writeConfigPatch(patch: ConfigPatchDef, target: ConfigPatchTarge
       for (const id of pick.modelIds) modelIds.add(id);
       for (const id of pick.defaulted) defaulted.add(id);
     },
-    recordKept: (count) => { kept.push(count); },
+    recordKept: (hasModels) => { savedModelsKept = (savedModelsKept ?? true) && hasModels; },
   };
   writeConfigPatchFor(patch, t, wslTargetsFile);
   // A writer that doesn't pick (it lists the target's models and selects none) writes the target's list.
   return {
     modelIds: [...(picked ? modelIds : t.modelIds)].sort(),
     defaulted: [...defaulted].sort(),
-    ...(kept.length > 0 ? { savedModelsKept: kept.every((count) => count > 0) } : {}),
+    ...(savedModelsKept !== undefined ? { savedModelsKept } : {}),
   };
 }
 
@@ -1153,10 +1166,13 @@ function applyDroidModelToFile(filePath: string, patch: DroidConfigPatchDef, bas
   // keep them rather than lose the way back to the user's own default. They
   // still move to the current gateway and key.
   if (state && !t.legacy && !t.modelsLoaded) {
-    keptModels(t, customModels.filter((model) => isManagedDroidModel(model, patch, managedIdSet)));
-    config['customModels'] = customModels.map((model) => (isManagedDroidModel(model, patch, managedIdSet)
-      ? { ...(model as JsonObject), baseUrl: baseURL, apiKey: t.apiKey, ...headerFields }
-      : model));
+    let hasModels = false;
+    config['customModels'] = customModels.map((model) => {
+      if (!ours(model)) return model;
+      hasModels = true;
+      return { ...(model as JsonObject), baseUrl: baseURL, apiKey: t.apiKey, ...headerFields };
+    });
+    t.recordKept?.(hasModels);
     writeJsonFile(filePath, config);
     return;
   }

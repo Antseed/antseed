@@ -14,7 +14,7 @@ import {
 import { BrandIcon, isThemeAwareAppBrand, Modal, resolveBrandKey, useCopyFeedback } from '@antseed/ui';
 import type { ConnectedAppProfile, GatewayEndpointInfo, InstalledAppEntry } from '../../../types/bridge';
 import { ZED_APP, useZedKeyPaste } from './zed-key-paste';
-import { offersConnectAnyway } from './app-card-actions';
+import { errorCardActions, offersConnectAnyway } from './app-card-actions';
 import { appsResource, gatewayResource, installedAppsResource } from '../../../modules/app/vpr-resources';
 import { copyFreshKey, createEndpointReads, readKeyToCopy } from './endpoint-reads';
 import { useCachedResource } from '../../../modules/app/cached-resource';
@@ -207,13 +207,35 @@ function AppCardFooter({ profile, busy, notInstalled, needsKey, needsAttention, 
     return <span className={styles.appBusy} role="status" aria-label={`${connected ? 'Disconnecting' : 'Connecting'} ${profile.displayName}`} />;
   }
   if (profile.error) {
-    return (
+    const status = (
+      <span className={styles.appStatusWarn} title={profile.error}>
+        <span className={styles.restartDot} aria-hidden="true" />
+        {shortError(profile.error)}
+      </span>
+    );
+    const action = (kind: 'connect' | 'retry' | 'disconnect') => (
+      <button
+        key={kind}
+        type="button"
+        className={styles.appChip}
+        disabled={busy !== null}
+        onClick={kind === 'disconnect' ? onDisconnect : onConnect}
+        aria-label={kind === 'retry' ? `Retry connecting ${profile.displayName}` : kind === 'disconnect' ? `Disconnect ${profile.displayName}` : undefined}
+      >
+        {kind === 'connect' ? 'Connect' : kind === 'retry' ? 'Retry' : 'Disconnect'}
+      </button>
+    );
+    const actions = errorCardActions(connected);
+    // Connected: the actions take over from the error while the card is hovered or focused, as Disconnect does.
+    return connected ? (
+      <span className={styles.appConnectedRow}>
+        {status}
+        <div className={styles.appErrorActions}>{actions.map(action)}</div>
+      </span>
+    ) : (
       <>
-        <span className={styles.appStatusWarn} title={profile.error}>
-          <span className={styles.restartDot} aria-hidden="true" />
-          {shortError(profile.error)}
-        </span>
-        {!connected && <button type="button" className={styles.appChip} disabled={busy !== null} onClick={onConnect}>Connect</button>}
+        {status}
+        {actions.map(action)}
       </>
     );
   }

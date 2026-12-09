@@ -5,7 +5,7 @@
 import { APP_MODEL_MIN_TRUST, fetchGatewayModelEntries, toGatewayModel, type GatewayModel, type GatewayModelEntry } from '../../gateway/models.js';
 import { recommendAppModels, toTrustedChatModels, type ChatModel } from '../../gateway/catalog.js';
 import { listedModels } from '../../../shared/chat-model-ranking.js';
-import { configPatchListsModels, type ConfigPatchDef, type ConfigPatchModel, type ConfigPatchTarget } from '@antseed/connected-apps/config-patch';
+import { configPatchNeedsModelList, type ConfigPatchDef, type ConfigPatchModel, type ConfigPatchTarget } from '@antseed/connected-apps/config-patch';
 import type { GatewayEndpoint } from '../../gateway/service.js';
 import { oncePerGatewayKey } from './once-per-key.js';
 
@@ -82,7 +82,7 @@ export function appModelsReader(options: { freshModels?: boolean }, deps: AppMod
  * this, and the app's card offers Connect again.
  */
 export function unloadedModelsError(patch: ConfigPatchDef, label: string, models: AppModels): Error | null {
-  if (models.modelsLoaded || !configPatchListsModels(patch)) return null;
+  if (models.modelsLoaded || !configPatchNeedsModelList(patch)) return null;
   const reason = models.loadError ? ` (${models.loadError})` : '';
   return new Error(`Could not load the gateway's models${reason}, so ${label} would have none to use. Try connecting again.`);
 }

@@ -10,70 +10,61 @@ import type { GatewayEndpoint } from '../../gateway/service.js';
 import { appModelsReader, patchTarget, unloadedModelsError, type AppModels } from './app-models.js';
 import { createModelRetry, MODEL_RETRY_DELAYS_MS } from './model-retry.js';
 
-/** Timers the test fires by hand, in the order they were set. */
-function fakeTimers() {
-  const pending: Array<{ run: () => void; ms: number; cleared: boolean }> = [];
-  return {
-    setTimer: (run: () => void, ms: number) => {
-      const timer = { run, ms, cleared: false };
-      pending.push(timer);
-      return timer;
-    },
-    clearTimer: (timer: unknown) => { (timer as { cleared: boolean }).cleared = true; },
-    /** Delays of the timers still waiting. */
-    waiting: () => pending.filter((timer) => !timer.cleared).map((timer) => timer.ms),
-    fireNext: () => {
-      const timer = pending.find((candidate) => !candidate.cleared);
-      assert.ok(timer, 'a retry is waiting');
-      timer.cleared = true;
-      timer.run();
-    },
-  };
-}
-
-test('each retry waits longer than the last, and the app shows the error once they run out', () => {
-  const timers = fakeTimers();
-  const retried: string[] = [];
+test('each retry waits longer than the last, and the app shows the error once they run out', (t) => {
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  let retried = 0;
   const gaveUp: string[] = [];
-  const retry = createModelRetry({ retry: (name) => retried.push(name), giveUp: (name) => gaveUp.push(name), ...timers });
+  const retry = createModelRetry({
+    retry: (name) => {
+      retried += 1;
+      // The retry's write still has no list: it schedules the next one.
+      retry.schedule(name, { continued: true });
+    },
+    giveUp: (name) => gaveUp.push(name),
+  });
   retry.schedule('opencode');
-  for (const delay of MODEL_RETRY_DELAYS_MS) {
-    assert.deepEqual(timers.waiting(), [delay]);
-    timers.fireNext();
-    // The retry's write still has no list: it schedules the next one.
-    retry.schedule('opencode', { continued: true });
+  for (const [index, delay] of MODEL_RETRY_DELAYS_MS.entries()) {
+    t.mock.timers.tick(delay - 1);
+    assert.equal(retried, index, `not before ${delay} ms`);
+    t.mock.timers.tick(1);
+    assert.equal(retried, index + 1, `at ${delay} ms`);
   }
-  assert.equal(retried.length, MODEL_RETRY_DELAYS_MS.length);
   assert.deepEqual(gaveUp, ['opencode']);
-  assert.deepEqual(timers.waiting(), []);
-  assert.equal(retry.pending('opencode'), false);
+  // Nothing waits after giving up.
+  t.mock.timers.tick(Math.max(...MODEL_RETRY_DELAYS_MS) * 2);
+  assert.equal(retried, MODEL_RETRY_DELAYS_MS.length);
 });
 
-test('a write that is not a retry starts over at the first delay', () => {
-  const timers = fakeTimers();
-  const retry = createModelRetry({ retry: () => {}, giveUp: () => {}, ...timers });
+test('a write that is not a retry starts over at the first delay', (t) => {
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  let retried = 0;
+  const retry = createModelRetry({ retry: () => { retried += 1; }, giveUp: () => assert.fail('no retry ran out') });
   retry.schedule('opencode');
-  timers.fireNext();
+  t.mock.timers.tick(MODEL_RETRY_DELAYS_MS[0]!);
   retry.schedule('opencode', { continued: true });
-  assert.deepEqual(timers.waiting(), [MODEL_RETRY_DELAYS_MS[1]]);
   // A reconnect after a key change: back to the first delay, with one retry waiting, not two.
   retry.schedule('opencode');
-  assert.deepEqual(timers.waiting(), [MODEL_RETRY_DELAYS_MS[0]]);
+  t.mock.timers.tick(MODEL_RETRY_DELAYS_MS[0]!);
+  assert.equal(retried, 2);
+  t.mock.timers.tick(MODEL_RETRY_DELAYS_MS[1]!);
+  assert.equal(retried, 2);
 });
 
-test('a disconnect, a write with the list or quit leaves no retry waiting', () => {
-  const timers = fakeTimers();
+test('a disconnect, a write with the list or quit leaves no retry waiting', (t) => {
+  t.mock.timers.enable({ apis: ['setTimeout'] });
   const retried: string[] = [];
-  const retry = createModelRetry({ retry: (name) => retried.push(name), giveUp: () => {}, ...timers });
+  const retry = createModelRetry({ retry: (name) => retried.push(name), giveUp: () => {} });
   retry.schedule('opencode');
   retry.schedule('pi');
   retry.schedule('zed');
   retry.clear('opencode');
-  assert.equal(retry.pending('opencode'), false);
-  assert.equal(retry.pending('pi'), true);
+  t.mock.timers.tick(MODEL_RETRY_DELAYS_MS[0]!);
+  assert.deepEqual(retried.sort(), ['pi', 'zed']);
+  retry.schedule('pi', { continued: true });
+  retry.schedule('zed', { continued: true });
   retry.clearAll();
-  assert.deepEqual(timers.waiting(), []);
-  assert.deepEqual(retried, []);
+  t.mock.timers.tick(Math.max(...MODEL_RETRY_DELAYS_MS) * 2);
+  assert.deepEqual(retried.sort(), ['pi', 'zed']);
 });
 
 // The desktop's path for one app, on a real OpenCode config: read the list as
@@ -115,29 +106,33 @@ test('connecting while the model list cannot be read fails with why, and writes 
   });
 });
 
-test('a reconnect that leaves an app with no models reads the list again and patches it once the gateway answers', async () => {
+test('a reconnect that leaves an app with no models reads the list again and patches it once the gateway answers', async (t) => {
   await withOpencode(async (patch, readModels) => {
-    const timers = fakeTimers();
+    t.mock.timers.enable({ apis: ['setTimeout'] });
+    let retries = 0;
+    const retryOnce = async (): Promise<void> => {
+      retries += 1;
+      const written = writeConfigPatch(patch, patchTarget(endpoint, await working()));
+      if (written.savedModelsKept === false) retry.schedule('opencode', { continued: true });
+      else retry.clear('opencode');
+    };
+    let retryWrite: Promise<void> | undefined;
     const retry = createModelRetry({
-      retry: () => {
-        void (async () => {
-          const written = writeConfigPatch(patch, patchTarget(endpoint, await working()));
-          if (written.savedModelsKept === false) retry.schedule('opencode', { continued: true });
-          else retry.clear('opencode');
-        })();
-      },
+      retry: () => { retryWrite = retryOnce(); },
       giveUp: () => assert.fail('the list loaded on the first retry'),
-      ...timers,
     });
     // At launch after quit took the patch off: the list can't be read and nothing is saved.
     const written = writeConfigPatch(patch, patchTarget(endpoint, await failing()));
     assert.equal(written.savedModelsKept, false);
     assert.deepEqual(await readModels(), {});
     retry.schedule('opencode');
-    timers.fireNext();
-    await new Promise((resolve) => setImmediate(resolve));
+    t.mock.timers.tick(MODEL_RETRY_DELAYS_MS[0]!);
+    assert.ok(retryWrite);
+    await retryWrite;
     assert.deepEqual(Object.keys((await readModels()) ?? {}), ['model-a']);
-    assert.equal(retry.pending('opencode'), false);
+    // The write had the list: no further retry.
+    t.mock.timers.tick(Math.max(...MODEL_RETRY_DELAYS_MS) * 2);
+    assert.equal(retries, 1);
   });
 });
 
@@ -153,4 +148,9 @@ test('a transient failure keeps the models already saved, with nothing to retry'
 test('an app that needs no static list connects without one', async () => {
   const codex: ConfigPatchDef = { format: 'codex', configPath: '/nonexistent/config.toml', providerKey: 'antseed', providerName: 'Antseed', baseURL: 'http://127.0.0.1:{buyerPort}/v1' };
   assert.equal(unloadedModelsError(codex, 'Codex', await failing()), null);
+  // goose and Hermes find the gateway's models themselves when their config lists none.
+  const goose: ConfigPatchDef = { format: 'goose', configPath: '/nonexistent/config.yaml', providerKey: 'openai', baseURL: 'http://127.0.0.1:{buyerPort}' };
+  const hermes: ConfigPatchDef = { format: 'hermes', configPath: '/nonexistent/hermes.yaml', providerKey: 'antseed', baseURL: 'http://127.0.0.1:{buyerPort}/v1' };
+  assert.equal(unloadedModelsError(goose, 'goose', await failing()), null);
+  assert.equal(unloadedModelsError(hermes, 'Hermes', await failing()), null);
 });

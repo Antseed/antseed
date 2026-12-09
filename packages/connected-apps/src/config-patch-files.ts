@@ -29,12 +29,12 @@ export type ConfigPatchModel = {
 };
 
 /**
- * The saved list a static-list writer keeps when the gateway's could not be
- * read, reported to `recordKept` (see `WrittenModels.savedModelsKept`) and
- * returned as is.
+ * The saved list a listing writer keeps when the gateway's could not be read:
+ * whether it has any model is reported to `recordKept` (see
+ * `WrittenModels.savedModelsKept`), and the list is returned as is.
  */
 export function keptModels<T extends readonly unknown[] | JsonObject>(t: ResolvedTarget, models: T): T {
-  t.recordKept?.(Array.isArray(models) ? models.length : Object.keys(models).length);
+  t.recordKept?.(Array.isArray(models) ? models.length > 0 : Object.keys(models).length > 0);
   return models;
 }
 

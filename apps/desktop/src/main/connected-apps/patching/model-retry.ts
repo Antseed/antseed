@@ -18,9 +18,6 @@ export type ModelRetryDeps = {
   retry: (name: string) => void;
   /** Every retry is used up. */
   giveUp: (name: string) => void;
-  delaysMs?: readonly number[];
-  setTimer?: (run: () => void, ms: number) => unknown;
-  clearTimer?: (timer: unknown) => void;
 };
 
 export type ModelRetry = {
@@ -33,26 +30,14 @@ export type ModelRetry = {
   clear: (name: string) => void;
   /** Quit: no retry for any app. */
   clearAll: () => void;
-  /** Whether a retry is waiting for `name`. */
-  pending: (name: string) => boolean;
 };
 
-export function createModelRetry({
-  retry,
-  giveUp,
-  delaysMs = MODEL_RETRY_DELAYS_MS,
-  setTimer = (run, ms) => {
-    const timer = setTimeout(run, ms);
-    timer.unref?.();
-    return timer;
-  },
-  clearTimer = (timer) => clearTimeout(timer as ReturnType<typeof setTimeout>),
-}: ModelRetryDeps): ModelRetry {
+export function createModelRetry({ retry, giveUp }: ModelRetryDeps): ModelRetry {
   // `attempt` is the index of the delay last scheduled; it survives the timer firing so the retry's write can continue from it.
-  const retries = new Map<string, { attempt: number; timer: unknown | null }>();
+  const retries = new Map<string, { attempt: number; timer: ReturnType<typeof setTimeout> | null }>();
   const clear = (name: string): void => {
     const entry = retries.get(name);
-    if (entry?.timer) clearTimer(entry.timer);
+    if (entry?.timer) clearTimeout(entry.timer);
     retries.delete(name);
   };
   return {
@@ -60,22 +45,23 @@ export function createModelRetry({
       const previous = retries.get(name);
       const attempt = continued && previous ? previous.attempt + 1 : 0;
       clear(name);
-      const delay = delaysMs[attempt];
+      const delay = MODEL_RETRY_DELAYS_MS[attempt];
       if (delay === undefined) {
         giveUp(name);
         return;
       }
-      const entry: { attempt: number; timer: unknown | null } = { attempt, timer: null };
-      entry.timer = setTimer(() => {
+      const entry: { attempt: number; timer: ReturnType<typeof setTimeout> | null } = { attempt, timer: null };
+      entry.timer = setTimeout(() => {
         entry.timer = null;
         retry(name);
       }, delay);
+      // Waiting for a retry never keeps the desktop from quitting.
+      entry.timer.unref?.();
       retries.set(name, entry);
     },
     clear,
     clearAll() {
       for (const name of [...retries.keys()]) clear(name);
     },
-    pending: (name) => retries.get(name)?.timer != null,
   };
 }

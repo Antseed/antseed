@@ -11,7 +11,7 @@
  */
 import { existsSync, readFileSync, rmSync } from 'node:fs';
 import { mkdir, writeFile } from 'node:fs/promises';
-import { finishConfigPatch, isConfigPatchConnected, removeConfigPatch, writeConfigPatch, type ConfigPatchDef, type WrittenModels } from '@antseed/connected-apps/config-patch';
+import { configPatchNeedsModelList, finishConfigPatch, isConfigPatchConnected, removeConfigPatch, writeConfigPatch, type ConfigPatchDef, type WrittenModels } from '@antseed/connected-apps/config-patch';
 import { RETIRED_APP_PROFILES } from '@antseed/connected-apps/defaults';
 import { readWslTargets } from '@antseed/connected-apps/wsl';
 import type { AppLaunchTarget } from '../launch-settings.js';
@@ -64,24 +64,64 @@ const queue = createSerialQueue();
  */
 const modelRetry = createModelRetry({
   retry: (name) => {
-    void serialized(async () => {
-      if (!connected.includes(name) || machineWideChangesDisabled()) {
-        modelRetry.clear(name);
-        return;
-      }
-      log(`${findConnectableProfile(name)?.label ?? name}: reading the gateway's models again`);
-      await applyPatches([name], undefined, { freshModels: true, retrying: true });
-      await persist();
-    }).catch(() => {
-      // Closing: quit cleared the retries.
+    void retryModels(name).catch((err: unknown) => {
+      // Closing (quit cleared the retries), or the gateway's address or key couldn't be had: the card shows the error.
+      if (shuttingDown) return;
+      errors[name] = err instanceof Error ? err.message : String(err);
     });
   },
   giveUp: (name) => {
     const label = findConnectableProfile(name)?.label ?? name;
-    errors[name] = `Could not load the gateway's models, so ${label} has none to use. Connect it again to retry.`;
+    // Still connected, with its error: the card offers Retry and Disconnect.
+    errors[name] = `Could not load the gateway's models, so ${label} has none to use. Retry once the gateway is up.`;
     log(`${label}: still no model list from the gateway; gave up reading it again`);
   },
 });
+
+/**
+ * Fresh model reads for retries, one per gateway and key at a time, so apps
+ * sharing a key ask once. They run outside the config-write queue: a gateway
+ * that stalls holds no Disconnect or Connect behind it.
+ */
+const retryReads = new Map<string, Promise<AppModels>>();
+
+function readModelsForRetry(endpoint: GatewayEndpoint): Promise<AppModels> {
+  const key = `${endpoint.origin}\n${endpoint.apiKey}`;
+  let read = retryReads.get(key);
+  if (!read) {
+    read = appModelsReader({ freshModels: true }, { fetchEntries: fetchGatewayModelEntries, log })(endpoint)
+      .finally(() => retryReads.delete(key));
+    retryReads.set(key, read);
+  }
+  return read;
+}
+
+/**
+ * One retry: reads the list outside the queue, then patches the app with it
+ * in the queue, if the app is still connected to the same gateway and key.
+ * A disconnect or reconnect while the list was read stands: a reconnect
+ * already wrote the app and scheduled its own retry if it needs one.
+ */
+async function retryModels(name: string): Promise<void> {
+  const profile = findConnectableProfile(name);
+  if (!profile || !connected.includes(name) || machineWideChangesDisabled() || shuttingDown) {
+    modelRetry.clear(name);
+    return;
+  }
+  const endpoint = await getGatewayEndpoint({ name, label: profile.label });
+  log(`${profile.label}: reading the gateway's models again`);
+  const models = await readModelsForRetry(endpoint);
+  await serialized(async () => {
+    if (!connected.includes(name)) {
+      modelRetry.clear(name);
+      return;
+    }
+    const current = await getGatewayEndpoint({ name, label: profile.label });
+    if (current.origin !== endpoint.origin || current.apiKey !== endpoint.apiKey) return;
+    await applyPatches([name], undefined, { retrying: true, modelsFor: async () => models });
+    await persist();
+  });
+}
 
 export function initConnectedApps(deps: ConnectedAppsDeps): void {
   injected = deps;
@@ -259,16 +299,23 @@ async function syncRelays(): Promise<void> {
  * caller is adding) fails, it is rethrown after the rest are wired, so the
  * click that asked for it sees the error.
  */
-async function applyPatches(names: string[], requiredApp?: string, options: { freshModels?: boolean; retrying?: boolean } = {}): Promise<void> {
-  const modelsFor = appModelsReader(options, { fetchEntries: fetchGatewayModelEntries, log });
+async function applyPatches(
+  names: string[],
+  requiredApp?: string,
+  options: { freshModels?: boolean; retrying?: boolean; modelsFor?: (endpoint: GatewayEndpoint) => Promise<AppModels> } = {},
+): Promise<void> {
+  const modelsFor = options.modelsFor ?? appModelsReader(options, { fetchEntries: fetchGatewayModelEntries, log });
   let addError: Error | null = null;
   for (const name of names) {
     try {
       const written = await patchApp(name, modelsFor, { requireModels: name === requiredApp });
       delete errors[name];
-      // Written without the list and with none saved: the app has nothing to
-      // pick until the list is read again. Saved models kept, or a list read: nothing to retry.
-      if (written.savedModelsKept === false) {
+      // Written without the list and with none saved: an app that picks only
+      // from its config's list has nothing to pick until the list is read
+      // again. Saved models kept, a list read, or an app that discovers its
+      // models (goose, Hermes): nothing to retry.
+      const patch = findConnectableProfile(name)?.configPatch;
+      if (written.savedModelsKept === false && patch && configPatchNeedsModelList(patch)) {
         log(`${findConnectableProfile(name)?.label ?? name}: written without models; reading the gateway's list again shortly`);
         modelRetry.schedule(name, { continued: options.retrying === true });
       } else {
