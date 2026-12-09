@@ -47,11 +47,11 @@ describe('instructions sent as Chat Completions messages', () => {
     expect(body.messages).toEqual([{ role: 'user', content: [{ type: 'text', text: 'hi' }] }]);
   });
 
-  it('become the instructions of a Responses request', () => {
+  it('open a Responses request as its leading developer message', () => {
     const body = translate(CHAT, RESPONSES, developer);
 
-    expect(body.instructions).toBe('Answer in French.');
-    expect(body.input).toEqual([userItem('hi')]);
+    expect(body.instructions).toBeUndefined();
+    expect(body.input).toEqual([developerItem('Answer in French.'), userItem('hi')]);
   });
 
   it.each([
@@ -94,8 +94,9 @@ describe('instructions sent as Chat Completions messages', () => {
       ],
     });
 
-    expect(body.instructions).toBe('First rule.\n\nSecond rule.');
+    expect(body.instructions).toBeUndefined();
     expect(body.input).toEqual([
+      developerItem('First rule.\n\nSecond rule.'),
       userItem('one'),
       assistantItem('two'),
       userItem('three'),
@@ -332,15 +333,30 @@ describe('instructions sent as Responses input items', () => {
     expect(body.messages).toEqual(translate(RESPONSES, MESSAGES, { model: 'm', input: turns }).messages);
   });
 
-  it('come before what the translation adds for tools', () => {
+  it('end pending reasoning so it does not leak onto a later assistant turn', () => {
     const body = translate(RESPONSES, CHAT, {
-      ...instructed,
-      tools: [{ type: 'function', name: 'shell', parameters: { type: 'object', properties: {} } }],
+      model: 'm',
+      input: [
+        userItem('one'),
+        {
+          type: 'reasoning',
+          id: 'rs_1',
+          summary: [],
+          content: [{ type: 'reasoning_text', text: 'stale thought' }],
+          encrypted_content: 'antseed.reasoning.v1:m',
+        },
+        developerItem('Rule.'),
+        assistantItem('two'),
+        userItem('three'),
+      ],
     });
-    const [system] = body.messages as Array<{ role: string; content: string }>;
 
-    expect(system!.role).toBe('system');
-    expect(system!.content.startsWith(`${joined}\n\n`)).toBe(true);
+    expect(body.messages).toEqual([
+      { role: 'system', content: 'Rule.' },
+      { role: 'user', content: 'one' },
+      { role: 'assistant', content: 'two' },
+      { role: 'user', content: 'three' },
+    ]);
   });
 
   it('lose an image, which a system prompt cannot carry, without inventing a user turn', () => {

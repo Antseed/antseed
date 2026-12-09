@@ -4980,84 +4980,33 @@ test('non-stream transformed responses requests force upstream stream without st
   assert.equal(body.content?.[0]?.text, 'hi')
 })
 
-/** What a seller that speaks only that protocol answers. */
-const UPSTREAM_ANSWERS = {
-  'anthropic-messages': {
-    id: 'msg_1',
-    type: 'message',
-    role: 'assistant',
-    model: 'test-model',
-    content: [{ type: 'text', text: 'hi' }],
-    stop_reason: 'end_turn',
-    usage: { input_tokens: 1, output_tokens: 1 },
-  },
-  'openai-chat-completions': {
-    id: 'chatcmpl-1',
-    object: 'chat.completion',
-    model: 'test-model',
-    choices: [{ index: 0, finish_reason: 'stop', message: { role: 'assistant', content: 'hi' } }],
-    usage: { prompt_tokens: 1, completion_tokens: 1, total_tokens: 2 },
-  },
-}
-
-/** Forwards one request to a seller that speaks only `protocol`, and returns the body the seller got. */
-async function forwardedBodyFor(
-  protocol: keyof typeof UPSTREAM_ANSWERS,
-  clientRequest: { path: string; body: Record<string, unknown> },
-): Promise<Record<string, unknown>> {
-  const peer = makePeer('a', ['seller'])
-  peer.providerServiceApiProtocols = { seller: { services: { [String(clientRequest.body['model'])]: [protocol] } } }
-  const forwarded: Array<Record<string, unknown>> = []
-  const proxy = makeBuyerProxyWithPeers([peer], [peer])
-  ;(proxy as any)._node.sendRequest = async (_peer: PeerInfo, request: { requestId: string; body: Uint8Array }) => {
-    forwarded.push(parseJsonBody(request.body))
-    return {
-      requestId: request.requestId,
-      statusCode: 200,
-      headers: { 'content-type': 'application/json' },
-      body: Buffer.from(JSON.stringify(UPSTREAM_ANSWERS[protocol])),
-    }
-  }
-
-  const res = await invokeProxy(proxy, makeProxyRequest({
-    ...clientRequest,
-    headers: { 'x-antseed-pin-peer': peer.peerId },
-  }))
-
-  assert.equal(res.statusCode, 200, res.body)
-  assert.equal(forwarded.length, 1)
-  return forwarded[0]!
-}
-
 test('a Chat Completions developer message reaches a Messages-only seller as the system prompt', async () => {
-  const forwarded = await forwardedBodyFor('anthropic-messages', {
-    path: '/v1/chat/completions',
-    body: {
-      model: 'test-model',
-      messages: [
-        { role: 'developer', content: 'Answer in French.' },
-        { role: 'user', content: 'hi' },
-      ],
-    },
-  })
+  const peer = makePeer('a', ['seller'])
+  peer.providerServiceApiProtocols = { seller: { services: { 'test-model': ['anthropic-messages'] } } }
+  const forwarded = JSON.parse(await bytesSentToPeer(peer, JSON.stringify({
+    model: 'test-model',
+    messages: [
+      { role: 'developer', content: 'Answer in French.' },
+      { role: 'user', content: 'hi' },
+    ],
+  }), '/v1/chat/completions')) as Record<string, unknown>
 
   assert.equal(forwarded['system'], 'Answer in French.')
   assert.deepEqual(forwarded['messages'], [{ role: 'user', content: [{ type: 'text', text: 'hi' }] }])
 })
 
 test('Responses developer and system input items reach a Chat-only seller as one system message', async () => {
-  const forwarded = await forwardedBodyFor('openai-chat-completions', {
-    path: '/v1/responses',
-    body: {
-      model: 'test-model',
-      instructions: 'Base.',
-      input: [
-        { type: 'message', role: 'developer', content: [{ type: 'input_text', text: 'Stay in the sandbox.' }] },
-        { role: 'system', content: 'Read only.' },
-        { type: 'message', role: 'user', content: [{ type: 'input_text', text: 'hi' }] },
-      ],
-    },
-  })
+  const peer = makePeer('a', ['seller'])
+  peer.providerServiceApiProtocols = { seller: { services: { 'test-model': ['openai-chat-completions'] } } }
+  const forwarded = JSON.parse(await bytesSentToPeer(peer, JSON.stringify({
+    model: 'test-model',
+    instructions: 'Base.',
+    input: [
+      { type: 'message', role: 'developer', content: [{ type: 'input_text', text: 'Stay in the sandbox.' }] },
+      { role: 'system', content: 'Read only.' },
+      { type: 'message', role: 'user', content: [{ type: 'input_text', text: 'hi' }] },
+    ],
+  }))) as Record<string, unknown>
 
   assert.deepEqual(forwarded['messages'], [
     { role: 'system', content: 'Base.\n\nStay in the sandbox.\n\nRead only.' },

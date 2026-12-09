@@ -626,6 +626,7 @@ export function normalizeOpenAIResponsesRequestBody(body: Record<string, unknown
       if (type !== 'message' && typeof msg.role !== 'string') continue;
 
       if (isInstructionRole(msg.role)) {
+        reasoning.take();
         instructionMessages.push({ itemsBefore: request.input.length, content: canonicalContentFromOpenAIResponses(msg.content) });
         continue;
       }
