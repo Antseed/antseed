@@ -413,8 +413,27 @@ function createResponsesStreamNormalizer(options: StreamTransformInternals): Pro
   let streamedText = false;
   const doneTextByOutput = new Map<number, string>();
   const toolOutputIndexes = new Map<number, number>();
+  const toolCallIds = new Map<string, number>();
+  const slotCallIds = new Map<number, Set<string>>();
   const toolItemIds = new Map<string, number>();
   const toolCalls = new Map<number, CanonicalStreamToolCall>();
+
+  const recordExplicitCallId = (slot: number, explicitCallId: string | null): void => {
+    if (!explicitCallId) return;
+    if (!toolCallIds.has(explicitCallId)) toolCallIds.set(explicitCallId, slot);
+    let ids = slotCallIds.get(slot);
+    if (!ids) {
+      ids = new Set();
+      slotCallIds.set(slot, ids);
+    }
+    ids.add(explicitCallId);
+  };
+
+  const callIdConflicts = (slot: number, explicitCallId: string | null): boolean => {
+    if (!explicitCallId) return false;
+    const ids = slotCallIds.get(slot);
+    return ids !== undefined && ids.size > 0 && !ids.has(explicitCallId);
+  };
 
   const toolIndexForOutput = (outputIndex: number): number => {
     const existing = toolOutputIndexes.get(outputIndex);
@@ -440,25 +459,23 @@ function createResponsesStreamNormalizer(options: StreamTransformInternals): Pro
     explicitCallId: string | null,
     rawItemId: unknown,
     trustOutputIndex: boolean,
+    claimed?: Set<number>,
   ): number | undefined => {
     const itemId = typeof rawItemId === 'string' && rawItemId.length > 0 ? rawItemId : null;
-    if (trustOutputIndex) {
-      const mapped = toolOutputIndexes.get(outputIndex);
-      if (mapped !== undefined) return mapped;
-    }
+    const mapped = toolOutputIndexes.get(outputIndex);
+    if (trustOutputIndex && mapped !== undefined) return mapped;
     if (explicitCallId) {
-      for (const [existingIndex, existingCall] of toolCalls) {
-        if (existingCall.id === explicitCallId) return existingIndex;
-      }
+      const byCallId = toolCallIds.get(explicitCallId);
+      if (byCallId !== undefined) return byCallId;
     }
     if (itemId) {
       const byItemId = toolItemIds.get(itemId);
-      if (byItemId !== undefined) return byItemId;
+      if (byItemId !== undefined && !claimed?.has(byItemId) && !callIdConflicts(byItemId, explicitCallId)) {
+        return byItemId;
+      }
     }
-    const mapped = toolOutputIndexes.get(outputIndex);
-    if (mapped !== undefined) {
-      const existing = toolCalls.get(mapped);
-      if (!explicitCallId || !existing?.id || existing.id === explicitCallId) return mapped;
+    if (!trustOutputIndex && mapped !== undefined && !claimed?.has(mapped) && !callIdConflicts(mapped, explicitCallId)) {
+      return mapped;
     }
     return undefined;
   };
@@ -471,15 +488,18 @@ function createResponsesStreamNormalizer(options: StreamTransformInternals): Pro
     rawArguments: unknown,
     trustOutputIndex: boolean,
     emitted: CanonicalStreamEvent[],
+    claimed?: Set<number>,
   ): void => {
     const explicitId = typeof rawCallId === 'string' && rawCallId.length > 0
       ? responseToolCallId(rawCallId, 0)
       : null;
-    let index = findExistingToolCallIndex(outputIndex, explicitId, rawItemId, trustOutputIndex);
+    let index = findExistingToolCallIndex(outputIndex, explicitId, rawItemId, trustOutputIndex, claimed);
     if (index === undefined) {
       index = toolCalls.size;
-      if (!toolOutputIndexes.has(outputIndex)) toolOutputIndexes.set(outputIndex, index);
+      if (trustOutputIndex && !toolOutputIndexes.has(outputIndex)) toolOutputIndexes.set(outputIndex, index);
     }
+    claimed?.add(index);
+    recordExplicitCallId(index, explicitId);
     if (typeof rawItemId === 'string' && rawItemId.length > 0 && !toolItemIds.has(rawItemId)) {
       toolItemIds.set(rawItemId, index);
     }
@@ -555,13 +575,15 @@ function createResponsesStreamNormalizer(options: StreamTransformInternals): Pro
 
         if (type === 'response.function_call_arguments.done') {
           if (typeof data.arguments === 'string' && data.arguments.length > 0) {
-            const outputIndex = typeof data.output_index === 'number' ? data.output_index : 0;
+            const hasOutputIndex = typeof data.output_index === 'number';
+            const outputIndex = hasOutputIndex ? (data.output_index as number) : 0;
             const explicitCallId = typeof data.call_id === 'string' && data.call_id.length > 0
               ? responseToolCallId(data.call_id, 0)
               : null;
-            const index = findExistingToolCallIndex(outputIndex, explicitCallId, data.item_id, true);
+            const index = findExistingToolCallIndex(outputIndex, explicitCallId, data.item_id, hasOutputIndex);
             const existing = index !== undefined ? toolCalls.get(index) : undefined;
             if (existing && existing.arguments.length === 0) {
+              recordExplicitCallId(existing.index, explicitCallId);
               toolCalls.set(existing.index, { ...existing, arguments: data.arguments });
               emitStart(emitted);
               emitted.push({ type: 'tool_call_delta', index: existing.index, argumentsDelta: data.arguments });
@@ -571,13 +593,14 @@ function createResponsesStreamNormalizer(options: StreamTransformInternals): Pro
         }
 
         if (type === 'response.output_item.done') {
-          const outputIndex = typeof data.output_index === 'number' ? data.output_index : 0;
+          const hasOutputIndex = typeof data.output_index === 'number';
+          const outputIndex = hasOutputIndex ? (data.output_index as number) : 0;
           const item = objectValue(data.item);
           if (item.type === 'message' && !doneTextByOutput.has(outputIndex)) {
             const text = textFromResponsesContent(item.content);
             if (text.trim().length > 0) doneTextByOutput.set(outputIndex, text);
           } else if (item.type === 'function_call') {
-            upsertCompletedToolCall(outputIndex, item.call_id, item.id, item.name, item.arguments, true, emitted);
+            upsertCompletedToolCall(outputIndex, item.call_id, item.id, item.name, item.arguments, hasOutputIndex, emitted);
           }
           continue;
         }
@@ -592,6 +615,10 @@ function createResponsesStreamNormalizer(options: StreamTransformInternals): Pro
             emitStart(emitted);
             const outputIndex = typeof data.output_index === 'number' ? data.output_index : 0;
             const index = toolIndexForOutput(outputIndex);
+            const explicitCallId = typeof item.call_id === 'string' && item.call_id.length > 0
+              ? responseToolCallId(item.call_id, 0)
+              : null;
+            recordExplicitCallId(index, explicitCallId);
             if (typeof item.id === 'string' && item.id.length > 0 && !toolItemIds.has(item.id)) {
               toolItemIds.set(item.id, index);
             }
@@ -637,11 +664,12 @@ function createResponsesStreamNormalizer(options: StreamTransformInternals): Pro
             }
           }
           const items = Array.isArray(response.output) ? response.output : [];
+          const claimed = new Set<number>();
           for (const [outputIndex, rawItem] of items.entries()) {
             if (!rawItem || typeof rawItem !== 'object') continue;
             const item = rawItem as Record<string, unknown>;
             if (item.type !== 'function_call') continue;
-            upsertCompletedToolCall(outputIndex, item.call_id, item.id, item.name, item.arguments, false, emitted);
+            upsertCompletedToolCall(outputIndex, item.call_id, item.id, item.name, item.arguments, false, emitted, claimed);
           }
           const terminalResponse = type === 'response.incomplete' && typeof response.status !== 'string'
             ? { ...response, status: 'incomplete' }

@@ -517,4 +517,55 @@ describe('a whole chat answer streamed to a Responses client', () => {
       expect(chatToolStarts).toHaveLength(1);
     }
   });
+
+  it('tracks explicit call_ids across events without item id and keeps distinct calls separate when output_index or item id is omitted/reused', () => {
+    const countCalls = (stream: string) => {
+      const msgAdapter = createStreamingAdapter({ from: 'openai-responses', to: 'anthropic-messages', fallbackModel: 'example-model' })!;
+      const msgOut = [
+        ...msgAdapter.adaptChunk({ requestId: 'r', data: encoder.encode(stream), done: false }),
+        ...msgAdapter.adaptChunk({ requestId: 'r', data: new Uint8Array(0), done: true }),
+      ].map((c) => decoder.decode(c.data)).join('');
+      const msgCount = parseSseBuffer(msgOut).events.filter((e) => e.event === 'content_block_start').length;
+
+      const chatAdapter = createStreamingAdapter({ from: 'openai-responses', to: 'openai-chat-completions', fallbackModel: 'example-model' })!;
+      const chatOut = [
+        ...chatAdapter.adaptChunk({ requestId: 'r', data: encoder.encode(stream), done: false }),
+        ...chatAdapter.adaptChunk({ requestId: 'r', data: new Uint8Array(0), done: true }),
+      ].map((c) => decoder.decode(c.data)).join('');
+      const chatCount = parseSseBuffer(chatOut).events
+        .filter((e) => e.data !== '[DONE]')
+        .map((e) => JSON.parse(e.data))
+        .flatMap((chunk) => chunk.choices?.[0]?.delta?.tool_calls ?? [])
+        .filter((tc: { id?: string }) => tc.id).length;
+      return { msgCount, chatCount };
+    };
+
+    // Table 1 row 1: added has no id; done and terminal carry call_id without item id -> 1 call.
+    const addedNoId = `event: response.created\ndata: ${JSON.stringify({ type: 'response.created', response: { id: 'resp_t1', model: 'example-model', status: 'in_progress', output: [] } })}\n\n`
+      + `event: response.output_item.added\ndata: ${JSON.stringify({ type: 'response.output_item.added', output_index: 0, item: { type: 'function_call', name: 'lookup', arguments: '' } })}\n\n`
+      + `event: response.function_call_arguments.delta\ndata: ${JSON.stringify({ type: 'response.function_call_arguments.delta', output_index: 0, delta: '{"q":"a"}' })}\n\n`
+      + `event: response.output_item.done\ndata: ${JSON.stringify({ type: 'response.output_item.done', output_index: 0, item: { type: 'function_call', call_id: 'call_abc', name: 'lookup', arguments: '{"q":"a"}' } })}\n\n`
+      + `event: response.completed\ndata: ${JSON.stringify({ type: 'response.completed', response: { id: 'resp_t1', model: 'example-model', status: 'completed', output: [{ type: 'function_call', call_id: 'call_abc', name: 'lookup', arguments: '{"q":"a"}' }], usage: { input_tokens: 5, output_tokens: 4 } } })}\n\n`;
+    expect(countCalls(addedNoId)).toEqual({ msgCount: 1, chatCount: 1 });
+
+    // Table 1 row 3: call_id changes from call_tmp to call_abc across done + terminal with no item id -> 1 call.
+    const changedCallId = `event: response.created\ndata: ${JSON.stringify({ type: 'response.created', response: { id: 'resp_t2', model: 'example-model', status: 'in_progress', output: [] } })}\n\n`
+      + `event: response.output_item.added\ndata: ${JSON.stringify({ type: 'response.output_item.added', output_index: 0, item: { type: 'function_call', call_id: 'call_tmp', name: 'lookup', arguments: '' } })}\n\n`
+      + `event: response.function_call_arguments.delta\ndata: ${JSON.stringify({ type: 'response.function_call_arguments.delta', output_index: 0, delta: '{"q":"a"}' })}\n\n`
+      + `event: response.output_item.done\ndata: ${JSON.stringify({ type: 'response.output_item.done', output_index: 0, item: { type: 'function_call', call_id: 'call_abc', name: 'lookup', arguments: '{"q":"a"}' } })}\n\n`
+      + `event: response.completed\ndata: ${JSON.stringify({ type: 'response.completed', response: { id: 'resp_t2', model: 'example-model', status: 'completed', output: [{ type: 'function_call', call_id: 'call_abc', name: 'lookup', arguments: '{"q":"a"}' }], usage: { input_tokens: 5, output_tokens: 4 } } })}\n\n`;
+    expect(countCalls(changedCallId)).toEqual({ msgCount: 1, chatCount: 1 });
+
+    // Table 2 row 1: two output_item.done calls with no output_index and no added -> 2 calls.
+    const twoDoneNoIndex = `event: response.created\ndata: ${JSON.stringify({ type: 'response.created', response: { id: 'resp_t3', model: 'example-model', status: 'in_progress', output: [] } })}\n\n`
+      + `event: response.output_item.done\ndata: ${JSON.stringify({ type: 'response.output_item.done', item: { type: 'function_call', call_id: 'call_a', name: 'lookup', arguments: '{"a":1}' } })}\n\n`
+      + `event: response.output_item.done\ndata: ${JSON.stringify({ type: 'response.output_item.done', item: { type: 'function_call', call_id: 'call_b', name: 'other', arguments: '{"b":2}' } })}\n\n`
+      + `event: response.completed\ndata: ${JSON.stringify({ type: 'response.completed', response: { id: 'resp_t3', model: 'example-model', status: 'completed', output: [], usage: { input_tokens: 5, output_tokens: 4 } } })}\n\n`;
+    expect(countCalls(twoDoneNoIndex)).toEqual({ msgCount: 2, chatCount: 2 });
+
+    // Table 2 row 3: two terminal-only calls sharing one item id -> 2 calls.
+    const twoTerminalSharedItemId = `event: response.created\ndata: ${JSON.stringify({ type: 'response.created', response: { id: 'resp_t4', model: 'example-model', status: 'in_progress', output: [] } })}\n\n`
+      + `event: response.completed\ndata: ${JSON.stringify({ type: 'response.completed', response: { id: 'resp_t4', model: 'example-model', status: 'completed', output: [{ type: 'function_call', id: 'fc_same', call_id: 'call_a', name: 'lookup', arguments: '{"a":1}' }, { type: 'function_call', id: 'fc_same', call_id: 'call_b', name: 'other', arguments: '{"b":2}' }], usage: { input_tokens: 5, output_tokens: 4 } } })}\n\n`;
+    expect(countCalls(twoTerminalSharedItemId)).toEqual({ msgCount: 2, chatCount: 2 });
+  });
 });
