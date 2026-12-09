@@ -28,6 +28,16 @@ export type ConfigPatchModel = {
   readonly reasoning?: boolean;
 };
 
+/**
+ * The saved list a listing writer keeps when the gateway's could not be read:
+ * whether it has any model is reported to `recordKept` (see
+ * `WrittenModels.savedModelsKept`), and the list is returned as is.
+ */
+export function keptModels<T extends readonly unknown[] | JsonObject>(t: ResolvedTarget, models: T): T {
+  t.recordKept?.(Array.isArray(models) ? models.length > 0 : Object.keys(models).length > 0);
+  return models;
+}
+
 /** Effort levels offered for a reasoning model, where an app lets its config name them. */
 export const CONNECTED_APP_REASONING_LEVELS: readonly string[] = ['low', 'medium', 'high', 'xhigh'];
 export const CONNECTED_APP_DEFAULT_REASONING = 'medium';
