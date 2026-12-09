@@ -408,6 +408,7 @@ function createResponsesStreamNormalizer(options: StreamTransformInternals): Pro
   let usage: ReportedUsage = ZERO_USAGE;
   let responseStarted = false;
   let streamedText = false;
+  let doneFallbackText = '';
   const toolOutputIndexes = new Map<number, number>();
   const toolCalls = new Map<number, CanonicalStreamToolCall>();
 
@@ -460,8 +461,25 @@ function createResponsesStreamNormalizer(options: StreamTransformInternals): Pro
         if (type === 'response.output_text.delta' || type === 'response.refusal.delta') {
           emitStart(emitted);
           if (typeof data.delta === 'string') {
-            if (data.delta.length > 0) streamedText = true;
+            if (data.delta.trim().length > 0) streamedText = true;
             emitted.push({ type: 'text_delta', delta: data.delta });
+          }
+          continue;
+        }
+
+        if (type === 'response.output_text.done' || type === 'response.refusal.done') {
+          const text = type === 'response.output_text.done'
+            ? (typeof data.text === 'string' ? data.text : '')
+            : (typeof data.refusal === 'string' ? data.refusal : '');
+          if (text.trim().length > 0) doneFallbackText = doneFallbackText ? `${doneFallbackText}\n${text}` : text;
+          continue;
+        }
+
+        if (type === 'response.output_item.done') {
+          const item = objectValue(data.item);
+          if (item.type === 'message' && doneFallbackText.length === 0) {
+            const text = textFromResponsesContent(item.content);
+            if (text.trim().length > 0) doneFallbackText = text;
           }
           continue;
         }
@@ -505,15 +523,15 @@ function createResponsesStreamNormalizer(options: StreamTransformInternals): Pro
           if (typeof response.id === 'string') responseId = response.id;
           if (typeof response.model === 'string') responseModel = response.model;
           usage = mergeUsage(usage, extractReportedUsage({ usage: response.usage }, 'openai-responses'));
-          emitCompletedResponseOutput(response.output, toolCalls, toolOutputIndexes);
           emitStart(emitted);
           if (!streamedText) {
-            const terminalText = extractCompletedResponseText(response);
+            const terminalText = extractCompletedResponseText(response) || doneFallbackText;
             if (terminalText.length > 0) {
               streamedText = true;
               emitted.push({ type: 'text_delta', delta: terminalText });
             }
           }
+          emitCompletedResponseOutput(response.output, toolCalls, toolOutputIndexes, emitted);
           emitted.push({
             type: 'response_done',
             id: responseId,
@@ -1249,6 +1267,7 @@ function emitCompletedResponseOutput(
   output: unknown,
   toolCalls: Map<number, CanonicalStreamToolCall>,
   toolOutputIndexes: Map<number, number>,
+  emitted: CanonicalStreamEvent[],
 ): void {
   const items = Array.isArray(output) ? output : [];
   for (const [outputIndex, rawItem] of items.entries()) {
@@ -1257,12 +1276,19 @@ function emitCompletedResponseOutput(
     if (item.type !== 'function_call') continue;
     const index = toolIndexForCompletedOutput(outputIndex, toolOutputIndexes);
     const existing = toolCalls.get(index);
-    toolCalls.set(index, {
+    const call: CanonicalStreamToolCall = {
       index,
       id: responseToolCallId(item.call_id ?? item.id, index),
       name: typeof item.name === 'string' ? item.name : existing?.name ?? 'tool',
       arguments: typeof item.arguments === 'string' ? item.arguments : existing?.arguments ?? '',
-    });
+    };
+    toolCalls.set(index, call);
+    if (!existing) {
+      emitted.push({ type: 'tool_call_start', index, id: call.id, name: call.name });
+      if (call.arguments.length > 0) {
+        emitted.push({ type: 'tool_call_delta', index, argumentsDelta: call.arguments });
+      }
+    }
   }
 }
 

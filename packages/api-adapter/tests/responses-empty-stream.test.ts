@@ -302,5 +302,31 @@ describe('a whole chat answer streamed to a Responses client', () => {
       expect(result.noAnswer).toBe(false);
       expect(decoder.decode(result.response.body)).toContain('I cannot help with that.');
     }
+
+    // Text only in `.done` events (with empty terminal `output`), and a terminal-only function call.
+    const doneOnlyStream = `event: response.created\ndata: ${JSON.stringify({ type: 'response.created', response: { id: 'resp_done', model: 'example-model', status: 'in_progress', output: [] } })}\n\n`
+      + `event: response.output_item.done\ndata: ${JSON.stringify({ type: 'response.output_item.done', output_index: 0, item: { type: 'message', id: 'msg_1', role: 'assistant', status: 'completed', content: [{ type: 'output_text', text: 'From done event.' }] } })}\n\n`
+      + `event: response.completed\ndata: ${JSON.stringify({ type: 'response.completed', response: { id: 'resp_done', model: 'example-model', status: 'completed', output: [], usage: { input_tokens: 5, output_tokens: 3 } } })}\n\n`;
+    for (const to of ['anthropic-messages', 'openai-chat-completions'] as const) {
+      const adapter = createStreamingAdapter({ from: 'openai-responses', to, fallbackModel: 'example-model' })!;
+      const out = [
+        ...adapter.adaptChunk({ requestId: 'r', data: encoder.encode(doneOnlyStream), done: false }),
+        ...adapter.adaptChunk({ requestId: 'r', data: new Uint8Array(0), done: true }),
+      ].map((c) => decoder.decode(c.data)).join('');
+      expect(adapter.outcome!()).toBe('completed');
+      expect(out).toContain('From done event.');
+    }
+
+    const terminalToolStream = `event: response.created\ndata: ${JSON.stringify({ type: 'response.created', response: { id: 'resp_tool', model: 'example-model', status: 'in_progress', output: [] } })}\n\n`
+      + `event: response.completed\ndata: ${JSON.stringify({ type: 'response.completed', response: { id: 'resp_tool', model: 'example-model', status: 'completed', output: [{ type: 'function_call', id: 'fc_1', call_id: 'call_1', name: 'lookup', arguments: '{"q":"a"}' }], usage: { input_tokens: 5, output_tokens: 4 } } })}\n\n`;
+    for (const to of ['anthropic-messages', 'openai-chat-completions'] as const) {
+      const adapter = createStreamingAdapter({ from: 'openai-responses', to, fallbackModel: 'example-model' })!;
+      const out = [
+        ...adapter.adaptChunk({ requestId: 'r', data: encoder.encode(terminalToolStream), done: false }),
+        ...adapter.adaptChunk({ requestId: 'r', data: new Uint8Array(0), done: true }),
+      ].map((c) => decoder.decode(c.data)).join('');
+      expect(adapter.outcome!()).toBe('completed');
+      expect(out).toContain('lookup');
+    }
   });
 });

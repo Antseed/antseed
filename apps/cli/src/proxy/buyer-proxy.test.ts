@@ -8302,6 +8302,23 @@ test('buffered and streamed non-normal empty stops agree across translated targe
   assert.equal(sellerHealthOf(proxy, cheap, clock.now())?.failures ?? 0, 0)
   assert.equal((proxy as any)._emptyAnswerSellers.size, 0)
 
+  // Streamed Chat content_filter (empty) to Messages agrees with buffered: seller success, not avoided.
+  const streamedFilterBody = `data: ${JSON.stringify({ id: 'chatcmpl-filter', object: 'chat.completion.chunk', model: 'gpt-5', choices: [{ index: 0, delta: { role: 'assistant' }, finish_reason: null }] })}\n\n`
+    + `data: ${JSON.stringify({ id: 'chatcmpl-filter', object: 'chat.completion.chunk', model: 'gpt-5', choices: [{ index: 0, delta: {}, finish_reason: 'content_filter' }] })}\n\n`
+    + 'data: [DONE]\n\n'
+  attempts.length = 0
+  ;(proxy as any)._node.sendRequestStream = streamingSellers(attempts, () => streamedFilterBody)
+  const streamedFilter = await invokeProxy(proxy, makeProxyRequest({
+    path: '/v1/messages',
+    headers: { accept: 'text/event-stream', 'anthropic-version': '2023-06-01', 'x-claude-code-session-id': '99999999-aaaa-4bbb-8ccc-dddddddddddd' },
+    body: { model: 'gpt-5', max_tokens: 100, stream: true, messages: [{ role: 'user', content: 'hi' }] },
+  }))
+  assert.equal(streamedFilter.statusCode, 200)
+  assert.deepEqual(attempts, [cheap.peerId])
+  assert.equal(sellerHealthOf(proxy, cheap, clock.now())?.successes ?? 0, 2)
+  assert.equal(sellerHealthOf(proxy, cheap, clock.now())?.failures ?? 0, 0)
+  assert.equal((proxy as any)._emptyAnswerSellers.size, 0)
+
   // Anthropic stop_sequence (empty) to Chat: buffered and streamed both treat it as a normal stop, not empty failure.
   const { cheap: anthCheap, pricier: anthPricier } = makeModelSellers()
   anthCheap.providerServiceApiProtocols = { openai: { services: { 'gpt-5': ['anthropic-messages'] } } }
@@ -8323,6 +8340,22 @@ test('buffered and streamed non-normal empty stops agree across translated targe
   assert.equal(stopSeqRes.statusCode, 200)
   assert.deepEqual(anthAttempts, [anthCheap.peerId])
   assert.equal(sellerHealthOf(anthProxy, anthCheap, clock.now())?.successes ?? 0, 1)
+  assert.equal(sellerHealthOf(anthProxy, anthCheap, clock.now())?.failures ?? 0, 0)
+  assert.equal((anthProxy as any)._emptyAnswerSellers.size, 0)
+
+  const streamedStopSeq = `event: message_start\ndata: ${JSON.stringify({ type: 'message_start', message: { id: 'msg_stop', type: 'message', role: 'assistant', model: 'gpt-5', content: [], usage: { input_tokens: 5, output_tokens: 0 } } })}\n\n`
+    + `event: message_delta\ndata: ${JSON.stringify({ type: 'message_delta', delta: { stop_reason: 'stop_sequence', stop_sequence: 'END' }, usage: { output_tokens: 0 } })}\n\n`
+    + 'event: message_stop\ndata: {"type":"message_stop"}\n\n'
+  anthAttempts.length = 0
+  ;(anthProxy as any)._node.sendRequestStream = streamingSellers(anthAttempts, () => streamedStopSeq)
+  const streamedStopSeqRes = await invokeProxy(anthProxy, makeProxyRequest({
+    path: '/v1/chat/completions',
+    headers: { accept: 'text/event-stream' },
+    body: { model: 'gpt-5', stream: true, messages: [{ role: 'user', content: 'hi' }], prompt_cache_key: 'stop-seq-conv' },
+  }))
+  assert.equal(streamedStopSeqRes.statusCode, 200)
+  assert.deepEqual(anthAttempts, [anthCheap.peerId])
+  assert.equal(sellerHealthOf(anthProxy, anthCheap, clock.now())?.successes ?? 0, 2)
   assert.equal(sellerHealthOf(anthProxy, anthCheap, clock.now())?.failures ?? 0, 0)
   assert.equal((anthProxy as any)._emptyAnswerSellers.size, 0)
 })
