@@ -495,6 +495,17 @@ describe('seller health', () => {
     for (const s of [a, b]) expect(generationSeconds(book, s)).toBeCloseTo(500 / 50);
   });
 
+  it('non-finite or negative output token counts do not poison latency or speed', () => {
+    const book = new SellerHealthBook();
+    const a = seller('a', 0, 0), b = seller('b', 0, 0), c = seller('c', 0, 0);
+    book.recordSuccess(a.peerId, a.serviceId, NOW, { firstTokenMs: 1_000, streamed: false, outputTokens: Number.NaN });
+    book.recordSuccess(b.peerId, b.serviceId, NOW, { firstTokenMs: 1_000, streamed: false, outputTokens: -50 });
+    book.recordSuccess(c.peerId, c.serviceId, NOW, { firstTokenMs: 500, streamMs: 1_000, streamed: true, outputTokens: Number.POSITIVE_INFINITY });
+    expect(book.stats(a.peerId, a.serviceId, NOW)).toMatchObject({ firstTokenMs: 1_000, provenTokensPerSecond: null });
+    expect(book.stats(b.peerId, b.serviceId, NOW)).toMatchObject({ firstTokenMs: 1_000, provenTokensPerSecond: null });
+    expect(book.stats(c.peerId, c.serviceId, NOW)).toMatchObject({ firstTokenMs: 500, streamFirstTokenMs: 500, tokensPerSecond: null, provenTokensPerSecond: null });
+  });
+
   it('an answer with no time for its start, or for all of it, proves no speed', () => {
     const book = new SellerHealthBook();
     const a = seller('a', 0, 0), b = seller('b', 0, 0);

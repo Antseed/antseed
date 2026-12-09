@@ -174,7 +174,7 @@ export class SellerHealthBook {
     this._update(peerId, serviceId, now, (stats) => {
       const next = { ...stats, successes: stats.successes + 1, lastSuccessAt: now }
       if (!timing) return next
-      const outputTokens = timing.outputTokens ?? 0
+      const outputTokens = finiteNonNegative(timing.outputTokens) ? timing.outputTokens : 0
       // Time to the first frame for a stream, or time to the full reply otherwise.
       const initialResponseMs = finiteNonNegative(timing.firstTokenMs) ? timing.firstTokenMs : null
       const streamMs = finiteNonNegative(timing.streamMs) ? timing.streamMs : null
