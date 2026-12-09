@@ -3334,6 +3334,29 @@ test('overlapping explicit-pin turns in preflight always keep the newer pin rega
   }
 })
 
+test('explicitly reaffirming the current pin fences an earlier switch waiting in preflight from overwriting lastAnsweredBy', { timeout: 10_000 }, async () => {
+  const { proxy, other, ranked, sendTurn, turn } = makeTwoSellerChatProxy()
+  const session = 'reaffirm-fences-earlier-switch'
+  const id = `vpr:${session}`
+  assert.equal(await turn(session, {}, `${ranked.peerId}@kimi-k3`), ranked.peerId)
+
+  // Turn 1 requests an explicit switch to `other` and pauses in preflight.
+  const switchGate = holdNextPreflight(proxy)
+  const earlierSwitch = sendTurn(session, {}, `${other.peerId}@kimi-k3`, 'switch')
+  await switchGate.entered
+
+  // Turn 2 explicitly reaffirms `ranked` and completes first.
+  assert.equal(await turn(session, {}, `${ranked.peerId}@kimi-k3`), ranked.peerId)
+
+  // Turn 1 resumes and completes on `other`, but must not replace the pin or lastAnsweredBy.
+  switchGate.release()
+  assert.equal((await earlierSwitch).statusCode, 200)
+  const store = conversationStoreForTest(proxy)
+  assert.equal(store.get(id)?.pinnedModel, `${ranked.peerId}@kimi-k3`)
+  assert.equal(store.lastAnsweredBy(id), `${ranked.peerId}@kimi-k3`)
+  assert.equal(await turn(session), ranked.peerId)
+})
+
 test('an inherited alias or system-routed turn does not cancel an explicit seller switch waiting in preflight', { timeout: 10_000 }, async () => {
   for (const kind of ['alias', 'system-routed'] as const) {
     const { proxy, other, ranked, sendTurn, turn } = makeTwoSellerChatProxy()

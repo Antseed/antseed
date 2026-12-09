@@ -137,11 +137,6 @@ type TouchInput = {
   lastModel?: string | null
 }
 
-type ControlWriteOptions = {
-  /** When set, the write succeeds only if the entry still belongs to the same chat lifetime. */
-  expectedTurn?: ConversationTurn
-}
-
 type TurnState = {
   readonly id: string
   generation: number
@@ -278,18 +273,14 @@ export class ConversationStore {
     return this._deletedGenerations.get(id) ?? this._minUnknownGeneration
   }
 
-  private _controlTurnMismatch(entry: StoredEntry, expectedTurn?: ConversationTurn): boolean {
-    if (!expectedTurn) return false
-    const state = this._turnStates.get(expectedTurn)
-    if (!state || state.entryCreation === null) return true
-    return entry.createdGeneration !== state.entryCreation
-  }
-
-  private _resolveControlEntry(id: string, options: ControlWriteOptions): StoredEntry | null {
+  private _resolveControlEntry(id: string, expectedTurn?: ConversationTurn): StoredEntry | null {
     this._prune()
     const entry = this._entries.get(id)
     if (!entry) return null
-    if (this._controlTurnMismatch(entry, options.expectedTurn)) return null
+    if (expectedTurn) {
+      const state = this._turnStates.get(expectedTurn)
+      if (!state || state.entryCreation === null || entry.createdGeneration !== state.entryCreation) return null
+    }
     return entry
   }
 
@@ -303,37 +294,6 @@ export class ConversationStore {
 
   private _routeGenerationsMatch(entry: StoredEntry, state: TurnState): boolean {
     return state.generation === entry.generation && state.controlGeneration === entry.controlGeneration
-  }
-
-  private _applySpend(id: string, entry: StoredEntry, delta: SpendDelta, countRequest: boolean): void {
-    const existing = entry.record
-    let amount: bigint
-    let input: bigint
-    let cachedInput: bigint
-    let output: bigint
-    try {
-      amount = BigInt(delta.amountUsdc || '0')
-      input = BigInt(delta.inputTokens || '0')
-      cachedInput = BigInt(delta.cachedInputTokens || '0')
-      output = BigInt(delta.outputTokens || '0')
-    } catch {
-      return
-    }
-    // Cached input is a subset of input, so a delta reporting only cached
-    // tokens is malformed — clamp rather than let the subset exceed the whole.
-    if (cachedInput > input) cachedInput = input
-    if (amount <= 0n && input <= 0n && output <= 0n) return
-    this._entries.set(id, {
-      ...entry,
-      record: {
-        ...existing,
-        spentUsdc: (BigInt(existing.spentUsdc) + (amount > 0n ? amount : 0n)).toString(),
-        inputTokens: (BigInt(existing.inputTokens) + (input > 0n ? input : 0n)).toString(),
-        cachedInputTokens: (BigInt(existing.cachedInputTokens) + (cachedInput > 0n ? cachedInput : 0n)).toString(),
-        outputTokens: (BigInt(existing.outputTokens) + (output > 0n ? output : 0n)).toString(),
-        requestCount: existing.requestCount + (countRequest ? 1 : 0),
-      },
-    })
   }
 
   /**
@@ -381,9 +341,9 @@ export class ConversationStore {
     const currentGen = existing ? existing.generation : this._unknownGeneration(id)
     let modelInput = input.lastModel
     if (!existing) {
-      // For an unseen ID, `state.generation` is the arrival deletion watermark; reject only if
-      // this ID was deleted (or tombstone history rolled past that watermark) after arrival.
-      if (currentGen > state.generation) return null
+      // A turn that already saw this chat must never resurrect it after deletion/eviction;
+      // for an unseen ID, reject only if a deletion or tombstone rollover passed its arrival watermark.
+      if (state.entryCreation !== null || currentGen > state.generation) return null
     } else if (state.entryCreation !== null) {
       if (existing.createdGeneration !== state.entryCreation) return null
       if (!this._routeGenerationsMatch(existing, state)) {
@@ -471,10 +431,15 @@ export class ConversationStore {
     if (pinnedModel.length > MAX_ROUTE_LENGTH) return existing
     const next = modelPinFields(existing, pinnedModel, 'user')
     if (isSameNonEmptyPin(existing, next)) {
-      if (explicit) {
-        this._entries.set(state.id, { ...entry, lastPinTurnSequence: state.turnSequence })
-      }
-      state.generation = entry.generation
+      // Reaffirming the active user pin keeps lastAnsweredBy and controlGeneration intact
+      // while bumping generation so rejected earlier switches or older turns cannot overwrite them.
+      const nextGeneration = this._nextGeneration++
+      this._entries.set(state.id, {
+        ...entry,
+        generation: nextGeneration,
+        lastPinTurnSequence: state.turnSequence,
+      })
+      state.generation = nextGeneration
       return existing
     }
     const committed = this._commitRouteEdit(state.id, entry, { ...existing, ...next }, {
@@ -536,7 +501,35 @@ export class ConversationStore {
   addTurnSpend(turn: ConversationTurn, delta: SpendDelta, countRequest = true): void {
     const resolved = this._resolveTurnEntry(turn)
     if (!resolved) return
-    this._applySpend(resolved.state.id, resolved.entry, delta, countRequest)
+    const { state, entry } = resolved
+    const existing = entry.record
+    let amount: bigint
+    let input: bigint
+    let cachedInput: bigint
+    let output: bigint
+    try {
+      amount = BigInt(delta.amountUsdc || '0')
+      input = BigInt(delta.inputTokens || '0')
+      cachedInput = BigInt(delta.cachedInputTokens || '0')
+      output = BigInt(delta.outputTokens || '0')
+    } catch {
+      return
+    }
+    // Cached input is a subset of input, so a delta reporting only cached
+    // tokens is malformed — clamp rather than let the subset exceed the whole.
+    if (cachedInput > input) cachedInput = input
+    if (amount <= 0n && input <= 0n && output <= 0n) return
+    this._entries.set(state.id, {
+      ...entry,
+      record: {
+        ...existing,
+        spentUsdc: (BigInt(existing.spentUsdc) + (amount > 0n ? amount : 0n)).toString(),
+        inputTokens: (BigInt(existing.inputTokens) + (input > 0n ? input : 0n)).toString(),
+        cachedInputTokens: (BigInt(existing.cachedInputTokens) + (cachedInput > 0n ? cachedInput : 0n)).toString(),
+        outputTokens: (BigInt(existing.outputTokens) + (output > 0n ? output : 0n)).toString(),
+        requestCount: existing.requestCount + (countRequest ? 1 : 0),
+      },
+    })
   }
 
   /** Up to `MAX_LISTED_CONVERSATIONS` chats, newest-activity first (stable sort over reversed
@@ -571,7 +564,7 @@ export class ConversationStore {
   }
 
   setLabel(id: string, label: string | null): StoredConversation | null {
-    const entry = this._resolveControlEntry(id, {})
+    const entry = this._resolveControlEntry(id)
     if (!entry) return null
     const clean = label?.replace(/\s+/g, ' ').trim().slice(0, MAX_LABEL_CHARS) || null
     const record = { ...entry.record, label: clean }
@@ -584,7 +577,7 @@ export class ConversationStore {
     pinnedModel: string | null,
     peerSource: 'auto' | 'user' = 'auto',
   ): StoredConversation | null {
-    const entry = this._resolveControlEntry(id, {})
+    const entry = this._resolveControlEntry(id)
     if (!entry) return null
     const existing = entry.record
     if (pinnedModel && pinnedModel.length > MAX_ROUTE_LENGTH) return existing
@@ -599,12 +592,12 @@ export class ConversationStore {
   setRoutingSelection(
     id: string,
     selection: ConversationRouterSelection | null,
-    options: ControlWriteOptions = {},
+    options: { expectedTurn?: ConversationTurn } = {},
   ): StoredConversation | null {
     if (selection !== null && (!isRoutingSelection(selection) || selection.kind !== 'router' || !selection.service)) {
       throw new Error('Conversation routing requires a router and an exact routing-service target')
     }
-    const entry = this._resolveControlEntry(id, options)
+    const entry = this._resolveControlEntry(id, options.expectedTurn)
     if (!entry) return null
     const existing = entry.record
     if (existing.pinnedModel === null
