@@ -6,7 +6,7 @@ import { createServer } from 'node:http'
 import type { AddressInfo } from 'node:net'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
-import { invokeProxy, makeProxyRequest, makeProxyResponse, repeatSseFrameBeyondInspectionLimit, streamingSellerStub } from './proxy-test-support.js'
+import { deferred, invokeProxy, makeProxyRequest, makeProxyResponse, repeatSseFrameBeyondInspectionLimit, seedConversation, streamingSellerStub } from './proxy-test-support.js'
 import test, { type TestContext } from 'node:test'
 import localPlugin from '@antseed/router-local'
 import type { ModelRoutingClientApi } from '@antseed/router-core'
@@ -34,9 +34,10 @@ import { parseRetailPrices } from '@antseed/node/retail-prices'
 
 import { DEFAULT_BUYER_PEER_REFRESH_INTERVAL_MS } from '../config/defaults.js'
 import { TeeVerification } from './tee-verification.js'
-import { ConversationStore } from './conversation-store.js'
+import { ConversationStore, MAX_CONVERSATION_KEY_LENGTH, MAX_IDLE_MS, MAX_LISTED_CONVERSATIONS } from './conversation-store.js'
 import { isCoolingDown } from './peer-health.js'
 import { SseStreamTracker, type SseStreamSummary } from './response-quality.js'
+import { SPEND_ATTRIBUTION_HEADER } from './spend-attribution.js'
 import { findFailingServiceOffers, resolvePeerRoutePlan } from './routing.js'
 import {
   BuyerProxy,
@@ -257,7 +258,7 @@ test('the buyer and chat router selections pass their cost/quality tradeoff to t
   assert.equal(contexts[0]!.options?.cost_quality_tradeoff, 0)
   assert.deepEqual(contexts[0]!.routingService, target)
   assert.equal((await invokeProxy(proxy, makeProxyRequest({ path: '/_antseed/route', body: routeBody({ kind: 'router', service: target }) }))).statusCode, 200)
-  store.touch({ tool: 'vpr', sessionKey: 'client-chat' })
+  seedConversation(store, { tool: 'vpr', sessionKey: 'client-chat' })
   const selectChat = (costQualityTradeoff: number) => invokeProxy(proxy, makeProxyRequest({
     path: '/_antseed/conversations/update', body: { id: 'vpr:client-chat', routingSelection: { kind: 'router', service: target, options: { cost_quality_tradeoff: costQualityTradeoff } } },
   }))
@@ -334,7 +335,13 @@ function routedAttempts(requests: Array<{ peer: PeerInfo; request: SerializedHtt
   return requests.map(entry => [entry.peer.peerId, JSON.parse(Buffer.from(entry.request.body).toString()).model])
 }
 
-function makeRankedRoutingFixture(statuses: number[] = [503, 200], recommendations?: RouteRecommendation[]) {
+const COMPLETE_CHAT_REPLY = JSON.stringify({ choices: [{ message: { role: 'assistant', content: 'ok' } }] })
+
+function makeRankedRoutingFixture(
+  statuses: number[] = [503, 200],
+  recommendations?: RouteRecommendation[],
+  successBody = '{"choices":[]}',
+) {
   const peers = ['a', 'b', 'c'].map(seed => {
     const peer = makePeer(seed, ['openai'])
     peer.reputationScore = 90
@@ -362,7 +369,7 @@ function makeRankedRoutingFixture(statuses: number[] = [503, 200], recommendatio
     const statusCode = statuses[calls.requests.length] ?? 200
     calls.requests.push({ peer, request })
     return { requestId: request.requestId, statusCode, headers: { 'content-type': 'application/json' },
-      body: Buffer.from(statusCode >= 400 ? '{"error":{"message":"upstream unavailable"}}' : '{"choices":[]}') }
+      body: Buffer.from(statusCode >= 400 ? '{"error":{"message":"upstream unavailable"}}' : successBody) }
   }
   return { proxy, peers, calls, client }
 }
@@ -397,7 +404,7 @@ function makeConversationRoutingFixture() {
   const captured: RouteSelectionContext[] = []
   const select = client.selectRoute!
   client.selectRoute = (request, peers, routing) => { captured.push(routing); return select(request, peers, routing) }
-  for (const sessionKey of ['chat-a', 'chat-b', 'chat-c']) store.touch({ tool: 'vpr', sessionKey })
+  for (const sessionKey of ['chat-a', 'chat-b', 'chat-c']) seedConversation(store, { tool: 'vpr', sessionKey })
   const update = (session: string, routingSelection: unknown) => invokeProxy(fixture.proxy, makeProxyRequest({
     path: '/_antseed/conversations/update', body: { id: `vpr:${session}`, routingSelection },
   }))
@@ -628,7 +635,7 @@ test('a chat pinned to a router is ranked on every turn, through the alias and t
   const store = conversationStoreForTest(proxy)
   ;(proxy as any)._mergeStateFile = async () => {}
   setDefaultModel(proxy, 'model-b')
-  store.touch({ tool: 'vpr', sessionKey: 'chat-r' })
+  seedConversation(store, { tool: 'vpr', sessionKey: 'chat-r' })
   const pin = await invokeProxy(proxy, makeProxyRequest({ path: '/_antseed/conversations/update',
     body: { id: 'vpr:chat-r', pinnedModel: model, peerSource: 'user' } }))
   assert.equal(pin.statusCode, 200, pin.body)
@@ -653,7 +660,7 @@ test('a chat\'s own router wins over a router pinned as the default route', asyn
   const store = conversationStoreForTest(proxy)
   ;(proxy as any)._mergeStateFile = async () => {}
   setDefaultModel(proxy, model)
-  store.touch({ tool: 'vpr', sessionKey: 'chat-b' })
+  seedConversation(store, { tool: 'vpr', sessionKey: 'chat-b' })
   const chatSelection = chatRouterSelection('e', 9)
   const update = await invokeProxy(proxy, makeProxyRequest({ path: '/_antseed/conversations/update',
     body: { id: 'vpr:chat-b', routingSelection: chatSelection } }))
@@ -867,7 +874,7 @@ test('gateway routing policy limits which sellers and models the router may reco
     body: Buffer.from(JSON.stringify({ model: 'antseed', messages: [{ role: 'user', content: 'Hello' }] })) }
   const dispatch = (requestPolicy: unknown) => (proxy as any)._dispatchViaModelRouter(makeProxyResponse(), {
     request, requiredParameters: [], requestPolicy, signal: new AbortController().signal,
-    conversationIdentity: null, storedConversation: null, routingConversationKey: null,
+    conversationIdentity: null, routingConversationKey: null, isTitleTurn: false, trackedRequestIds: [],
   }, chatRouterSelection('a', 5), peers)
   await dispatch(null)
   await dispatch({ allowedPeerIds: [peers[1]!.peerId], allowedModels: ['model-b'] })
@@ -1341,7 +1348,7 @@ function makeRoutingSpendFixture(options: { late?: boolean; rejected?: boolean; 
       if (!options.late && !options.rejected) spend(request.requestId, '1000', '9', '3')
       const tracked = (fixture.proxy as any)._requestConversations.get(request.requestId)
       if (tracked) {
-        const conversation = (fixture.proxy as any)._conversations.get(tracked.convId)
+        const conversation = (fixture.proxy as any)._conversations.get(tracked.turn.id)
         snapshots.push({ spentUsdc: conversation.spentUsdc, requestCount: conversation.requestCount })
       }
       return { requestId: request.requestId, statusCode: 200, headers: {}, body: new Uint8Array() }
@@ -1449,13 +1456,18 @@ test('ordinary requests keep attributing spend after the conversation already ex
 
 test('model and routing requests use the same duplicate tracking guard', () => {
   const proxy = makeBuyerProxyWithPeers([]) as any
-  for (const purpose of [undefined, 'routing']) {
+  for (const purpose of [undefined, 'routing'] as const) {
     const requestId = randomUUID()
-    proxy._trackRequestConversation(requestId, 'first-chat', [], { purpose })
+    const firstTurn = proxy._conversations.beginTurn('first-chat')
+    const otherTurn = proxy._conversations.beginTurn('other-chat')
+    proxy._trackRequestConversation(requestId, firstTurn, [], { purpose })
     const original = proxy._requestConversations.get(requestId)
-    assert.throws(() => proxy._trackRequestConversation(requestId, 'other-chat', [], { purpose }), /Request ID already tracked/)
+    assert.throws(
+      () => proxy._trackRequestConversation(requestId, otherTurn, [], { purpose }),
+      /Request ID already tracked/,
+    )
     assert.equal(proxy._requestConversations.get(requestId), original)
-    assert.equal(original.convId, 'first-chat')
+    assert.equal(original.turn.id, 'first-chat')
   }
 })
 
@@ -1467,7 +1479,7 @@ test('reused routing IDs cannot move a late payment into another conversation', 
     body: { model: 'antseed', messages: [{ role: 'user', content: 'Hello' }] } }))
   assert.equal(firstResponse.statusCode, 200)
   const routingId = [...(proxy as any)._requestConversations.entries()]
-    .find(([, entry]: any) => entry.convId === `vpr:${first}` && entry.purpose === 'routing')![0]
+    .find(([, entry]: any) => entry.turn.id === `vpr:${first}` && entry.purpose === 'routing')![0]
   const secondResponse = await invokeProxy(proxy, makeProxyRequest({ headers: { 'x-vpr-session-id': second },
     body: { model: 'antseed', messages: [{ role: 'user', content: 'Hello' }] } }))
   assert.equal(secondResponse.statusCode, 502)
@@ -2872,6 +2884,876 @@ test('conversation routing keeps the actual peer as a soft preference and fails 
   }))
   assert.equal(route.statusCode, 200)
   assert.equal(JSON.parse(route.body).conversation.lastModel, `${rankedFirst.peerId}@Kimi K3`)
+})
+
+/** Two sellers of one model, `ranked` ranked first; chat turns record which seller each went to. */
+function makeTwoSellerChatProxy(now?: () => number) {
+  const ranked = makePeer('d', ['openai'])
+  ranked.reputationScore = 95
+  ranked.providerServiceApiProtocols = { openai: { services: { 'kimi-k3': ['openai-chat-completions'] } } }
+  const other = makePeer('c', ['openai'])
+  other.reputationScore = 70
+  other.providerServiceApiProtocols = { openai: { services: { 'kimi-k3': ['openai-chat-completions'] } } }
+  const proxy = makeBuyerProxyWithPeers([ranked, other], [ranked, other], permissiveRouter(), now)
+  const attempts: string[] = []
+  ;(proxy as any)._node.sendRequest = async (peer: PeerInfo, request: { requestId: string }) => {
+    attempts.push(peer.peerId)
+    return {
+      requestId: request.requestId,
+      statusCode: 200,
+      headers: { 'content-type': 'application/json' },
+      body: Buffer.from(COMPLETE_CHAT_REPLY),
+    }
+  }
+  const sendTurn = (session: string, headers: Record<string, string> = {}, model = 'kimi-k3', content = 'hello') =>
+    invokeProxy(proxy, makeProxyRequest({
+      headers: { 'x-vpr-session-id': session, ...headers },
+      body: { model, messages: [{ role: 'user', content }] },
+    }))
+  const turn = async (session: string, headers: Record<string, string> = {}, model = 'kimi-k3'): Promise<string | undefined> => {
+    attempts.length = 0
+    const response = await sendTurn(session, headers, model)
+    assert.equal(response.statusCode, 200, response.body)
+    return attempts[0]
+  }
+  /** Open enough newer chats to push earlier ones out of the visible list. */
+  const crowdOut = async (prefix: string): Promise<void> => {
+    for (let i = 0; i < MAX_LISTED_CONVERSATIONS; i += 1) await turn(`${prefix}-${i}`)
+  }
+  return { proxy, ranked, other, sendTurn, turn, crowdOut }
+}
+
+/** Pause the next preflight call until the test releases it, restoring immediately so later turns pass through. */
+function holdNextPreflight(
+  proxy: BuyerProxy,
+  method: '_resolvePinnedRouter' | '_getPeers' = '_resolvePinnedRouter',
+): { entered: Promise<void>; release: () => void } {
+  const entered = deferred()
+  const held = deferred()
+  const original = (proxy as any)[method]
+  ;(proxy as any)[method] = async (...args: unknown[]) => {
+    ;(proxy as any)[method] = original
+    entered.resolve()
+    await held.promise
+    return original.apply(proxy, args)
+  }
+  return { entered: entered.promise, release: held.resolve }
+}
+
+test('a chat pushed past the 50 listed chats still goes to the seller that answered its last turn', async () => {
+  const clock = makeTestClock()
+  const { proxy, ranked, other, turn, crowdOut } = makeTwoSellerChatProxy(clock.now)
+  assert.equal(await turn('kept-chat', { 'x-antseed-prefer-peer': other.peerId }), other.peerId)
+  assert.equal(await turn('expired-chat', { 'x-antseed-prefer-peer': other.peerId }), other.peerId)
+  await crowdOut('crowd')
+  const store = conversationStoreForTest(proxy)
+  assert.equal(store.list().length, MAX_LISTED_CONVERSATIONS)
+  assert.equal(store.list().some((c) => c.id === 'vpr:kept-chat'), false)
+
+  // The 51st live chat's next turn.
+  assert.equal(await turn('kept-chat'), other.peerId)
+
+  // A chat idle past MAX_IDLE_MS is pruned.
+  clock.advance(MAX_IDLE_MS)
+  assert.equal(store.get('vpr:expired-chat'), null)
+  assert.equal(await turn('expired-chat'), ranked.peerId)
+})
+
+test('a chat answered through a pin keeps its pin past 50 other chats and can still be cleared', async () => {
+  const { proxy, other, ranked, turn, crowdOut } = makeTwoSellerChatProxy()
+  assert.equal(await turn('pinned-chat'), ranked.peerId)
+  assert.equal(await turn('pinned-chat', {}, `${other.peerId}@kimi-k3`), other.peerId)
+  await crowdOut('crowd')
+  const store = conversationStoreForTest(proxy)
+  assert.equal(store.list().some((c) => c.id === 'vpr:pinned-chat'), false)
+  // The user pin itself survived beyond the 50 listed chats (not degraded to soft affinity).
+  assert.equal(store.get('vpr:pinned-chat')?.peerSource, 'user')
+  assert.equal(store.get('vpr:pinned-chat')?.pinnedModel, `${other.peerId}@kimi-k3`)
+  assert.equal(await turn('pinned-chat'), other.peerId)
+
+  // Clearing a chat past the 50 listed chats still succeeds (200, not 404) and drops the route.
+  await crowdOut('crowd-2')
+  assert.equal(store.list().some((c) => c.id === 'vpr:pinned-chat'), false)
+  const cleared = await invokeProxy(proxy, makeProxyRequest({
+    path: '/_antseed/conversations/update',
+    body: { id: 'vpr:pinned-chat', pinnedModel: '' },
+  }))
+  assert.equal(cleared.statusCode, 200, cleared.body)
+  assert.equal(await turn('pinned-chat'), ranked.peerId)
+})
+
+test('a chat whose route the user cleared is not steered to its last seller', async () => {
+  const { proxy, other, ranked, turn } = makeTwoSellerChatProxy()
+  assert.equal(await turn('cleared-chat', { 'x-antseed-prefer-peer': other.peerId }), other.peerId)
+  const cleared = await invokeProxy(proxy, makeProxyRequest({
+    path: '/_antseed/conversations/update',
+    body: { id: 'vpr:cleared-chat', pinnedModel: '' },
+  }))
+  assert.equal(cleared.statusCode, 200, cleared.body)
+  assert.equal(await turn('cleared-chat'), ranked.peerId)
+})
+
+for (const [name, session, update] of [
+  ['an answer that comes after the user cleared the chat\'s route does not bring it back', 'cleared-in-flight', { pinnedModel: '' }],
+  ['an answer that comes after the user deleted the chat does not bring its seller back', 'deleted-in-flight', { delete: true }],
+] as const) {
+  test(name, async () => {
+    const { proxy, other, ranked, turn } = makeTwoSellerChatProxy()
+    assert.equal(await turn(session, { 'x-antseed-prefer-peer': other.peerId }), other.peerId)
+    const send = (proxy as any)._node.sendRequest
+    ;(proxy as any)._node.sendRequest = async (peer: PeerInfo, request: { requestId: string }) => {
+      const updated = await invokeProxy(proxy, makeProxyRequest({
+        path: '/_antseed/conversations/update',
+        body: { id: `vpr:${session}`, ...update },
+      }))
+      assert.equal(updated.statusCode, 200, updated.body)
+      ;(proxy as any)._node.sendRequest = send
+      return send(peer, request)
+    }
+    assert.equal(await turn(session), other.peerId)
+    assert.equal(await turn(session), ranked.peerId)
+  })
+}
+
+test('an unfinished reply does not replace the seller of a chat\'s last whole reply', async () => {
+  const { proxy, other, ranked, turn, crowdOut } = makeTwoSellerChatProxy()
+  assert.equal(await turn('cut-chat', { 'x-antseed-prefer-peer': other.peerId }), other.peerId)
+  // The ranked seller streams some text and stops without an end signal.
+  let streamedBy: string | null = null
+  ;(proxy as any)._node.sendRequestStream = async (
+    peer: PeerInfo,
+    request: { requestId: string },
+    callbacks: { onResponseStart: (...args: unknown[]) => void; onResponseChunk: (chunk: unknown) => void },
+  ) => {
+    streamedBy = peer.peerId
+    const headers = { 'content-type': 'text/event-stream' }
+    callbacks.onResponseStart({ requestId: request.requestId, statusCode: 200, headers, body: new Uint8Array() }, { streaming: true })
+    const frame = `data: ${JSON.stringify({ id: 'chatcmpl-1', object: 'chat.completion.chunk', choices: [{ index: 0, delta: { role: 'assistant', content: 'Half an' }, finish_reason: null }] })}\n\n`
+    callbacks.onResponseChunk({ requestId: request.requestId, data: Buffer.from(frame), done: true })
+    return { requestId: request.requestId, statusCode: 200, headers, body: new Uint8Array() }
+  }
+  const cut = await invokeProxy(proxy, makeProxyRequest({
+    headers: { 'x-vpr-session-id': 'cut-chat', 'x-antseed-prefer-peer': ranked.peerId },
+    body: { model: 'kimi-k3', stream: true, messages: [{ role: 'user', content: 'hello' }] },
+  }))
+  assert.equal(cut.statusCode, 200, cut.body)
+  assert.equal(streamedBy, ranked.peerId)
+  await crowdOut('crowd')
+  assert.equal(conversationStoreForTest(proxy).list().some((c) => c.id === 'vpr:cut-chat'), false)
+  assert.equal(await turn('cut-chat'), other.peerId)
+})
+
+test('a chat deleted while its turn is ranked does not get its last seller back', async () => {
+  const { proxy, calls, client } = makeRankedRoutingFixture([200], undefined, COMPLETE_CHAT_REPLY)
+  const turn = () => invokeProxy(proxy, makeProxyRequest({
+    headers: { 'x-vpr-session-id': 'ranked-chat' },
+    body: { model: 'antseed', messages: [{ role: 'user', content: 'Hello' }] },
+  }))
+  const store = conversationStoreForTest(proxy)
+  const remembered = () => store.lastAnsweredBy('vpr:ranked-chat') !== null
+  assert.equal((await turn()).statusCode, 200)
+  assert.equal(remembered(), true)
+
+  const select = client.selectRoute!
+  client.selectRoute = async (...args) => {
+    const deleted = await invokeProxy(proxy, makeProxyRequest({
+      path: '/_antseed/conversations/update',
+      body: { id: 'vpr:ranked-chat', delete: true },
+    }))
+    assert.equal(deleted.statusCode, 200, deleted.body)
+    client.selectRoute = select
+    return select(...args)
+  }
+  assert.equal((await turn()).statusCode, 200)
+  assert.equal(calls.requests.length, 2)
+  assert.equal(remembered(), false)
+  assert.equal(store.get('vpr:ranked-chat'), null)
+})
+
+test('of two overlapping turns of a chat, the seller whose whole reply finished last is remembered', { timeout: 10_000 }, async () => {
+  const { proxy, other, ranked, sendTurn, turn, crowdOut } = makeTwoSellerChatProxy()
+  assert.equal(await turn('overlap', { 'x-antseed-prefer-peer': other.peerId }), other.peerId)
+  const send = (proxy as any)._node.sendRequest
+  const held = deferred()
+  const started = deferred()
+  ;(proxy as any)._node.sendRequest = async (peer: PeerInfo, request: { requestId: string }) => {
+    if (peer.peerId === other.peerId) {
+      started.resolve()
+      await held.promise
+    }
+    return send(peer, request)
+  }
+  // The chat's own seller is slow; a turn sent meanwhile to the other seller finishes first.
+  const slow = sendTurn('overlap')
+  await started.promise
+  const quick = await sendTurn('overlap', { 'x-antseed-prefer-peer': ranked.peerId })
+  assert.equal(quick.statusCode, 200, quick.body)
+  held.resolve()
+  const late = await slow
+  assert.equal(late.statusCode, 200, late.body)
+  ;(proxy as any)._node.sendRequest = send
+  await crowdOut('crowd')
+  assert.equal(conversationStoreForTest(proxy).list().some((c) => c.id === 'vpr:overlap'), false)
+  assert.equal(await turn('overlap'), other.peerId)
+})
+
+test('a route change forgets only its own chat\'s last seller, whatever other chat ids contain', async () => {
+  const { proxy, other, ranked, turn, crowdOut } = makeTwoSellerChatProxy()
+  // The second chat's id ends with the first one's, after a NUL.
+  assert.equal(await turn('gw', { 'x-antseed-prefer-peer': other.peerId }), other.peerId)
+  assert.equal(await turn('lookalike\0vpr:gw', { 'x-antseed-prefer-peer': other.peerId }), other.peerId)
+  const cleared = await invokeProxy(proxy, makeProxyRequest({
+    path: '/_antseed/conversations/update',
+    body: { id: 'vpr:gw', pinnedModel: '' },
+  }))
+  assert.equal(cleared.statusCode, 200, cleared.body)
+  await crowdOut('crowd')
+  assert.equal(conversationStoreForTest(proxy).list().some((c) => c.id === 'vpr:lookalike\0vpr:gw'), false)
+  assert.equal(await turn('lookalike\0vpr:gw'), other.peerId)
+  assert.equal(await turn('gw'), ranked.peerId)
+})
+
+test('a chat deleted during router preflight is not recreated and does not get its last seller back', async () => {
+  const { proxy, calls } = makeRankedRoutingFixture([200], undefined, COMPLETE_CHAT_REPLY)
+  const turn = () => invokeProxy(proxy, makeProxyRequest({
+    headers: { 'x-vpr-session-id': 'preflight-chat' },
+    body: { model: 'antseed', messages: [{ role: 'user', content: 'Hello' }] },
+  }))
+  const store = conversationStoreForTest(proxy)
+  const remembered = () => store.lastAnsweredBy('vpr:preflight-chat') !== null
+  assert.equal((await turn()).statusCode, 200)
+  assert.equal(remembered(), true)
+
+  const getPeers = (proxy as any)._getPeers
+  ;(proxy as any)._getPeers = async (...args: unknown[]) => {
+    ;(proxy as any)._getPeers = getPeers
+    const deleted = await invokeProxy(proxy, makeProxyRequest({
+      path: '/_antseed/conversations/update',
+      body: { id: 'vpr:preflight-chat', delete: true },
+    }))
+    assert.equal(deleted.statusCode, 200, deleted.body)
+    return getPeers.apply(proxy, args)
+  }
+  assert.equal((await turn()).statusCode, 200)
+  assert.equal(calls.requests.length, 2)
+  assert.equal(remembered(), false)
+  assert.equal(store.get('vpr:preflight-chat'), null)
+})
+
+test('a routed turn delayed in preflight does not overwrite lastRouter after a newer direct turn clears it', { timeout: 10_000 }, async () => {
+  const { proxy, peers } = makeRankedRoutingFixture([200, 200], undefined, COMPLETE_CHAT_REPLY)
+  const seller = peers[1]!
+  const store = conversationStoreForTest(proxy)
+  const routedReq = () => invokeProxy(proxy, makeProxyRequest({
+    headers: { 'x-vpr-session-id': 'stale-router-meta' },
+    body: { model: 'antseed', messages: [{ role: 'user', content: 'Hello' }] },
+  }))
+  assert.equal((await routedReq()).statusCode, 200)
+  assert.ok(store.get('vpr:stale-router-meta')?.lastRouter)
+
+  // Pause the next routed turn in router preflight (`_getPeers`).
+  const gate = holdNextPreflight(proxy, '_getPeers')
+  const delayedRouted = routedReq()
+  await gate.entered
+
+  // Switch the chat to a direct pin and complete a direct turn, clearing `lastRouter`.
+  const directTurn = await invokeProxy(proxy, makeProxyRequest({
+    headers: { 'x-vpr-session-id': 'stale-router-meta' },
+    body: { model: `${seller.peerId}@kimi-k2.5`, messages: [{ role: 'user', content: 'Direct' }] },
+  }))
+  assert.equal(directTurn.statusCode, 200, directTurn.body)
+  assert.equal(store.get('vpr:stale-router-meta')?.lastRouter, null)
+
+  // Resuming the stale routed turn must not restore the old `lastRouter`.
+  gate.release()
+  assert.equal((await delayedRouted).statusCode, 200)
+  assert.equal(store.get('vpr:stale-router-meta')?.lastRouter, null)
+})
+
+test('pinning a chat to its automatic seller stops an older reply from replacing it', { timeout: 10_000 }, async () => {
+  const { proxy, other, ranked, sendTurn, turn, crowdOut } = makeTwoSellerChatProxy()
+  assert.equal(await turn('soft-hard', { 'x-antseed-prefer-peer': other.peerId }), other.peerId)
+  const send = (proxy as any)._node.sendRequest
+  const held = deferred()
+  const started = deferred()
+  ;(proxy as any)._node.sendRequest = async (peer: PeerInfo, request: { requestId: string }) => {
+    if (peer.peerId === ranked.peerId) {
+      started.resolve()
+      await held.promise
+    }
+    return send(peer, request)
+  }
+  // An older turn is still on the other seller when the user pins the chat's automatic seller.
+  const older = sendTurn('soft-hard', { 'x-antseed-prefer-peer': ranked.peerId })
+  await started.promise
+  const pinned = await sendTurn('soft-hard', {}, `${other.peerId}@kimi-k3`)
+  assert.equal(pinned.statusCode, 200, pinned.body)
+  held.resolve()
+  assert.equal((await older).statusCode, 200)
+  ;(proxy as any)._node.sendRequest = send
+  await crowdOut('crowd')
+  assert.equal(conversationStoreForTest(proxy).list().some((c) => c.id === 'vpr:soft-hard'), false)
+  assert.equal(await turn('soft-hard'), other.peerId)
+})
+
+test('a stale explicit-pin turn waiting in preflight does not wipe a newer route change or answer', { timeout: 10_000 }, async () => {
+  const { proxy, other, ranked, sendTurn, turn } = makeTwoSellerChatProxy()
+  assert.equal(await turn('stale-pin', { 'x-antseed-prefer-peer': other.peerId }), other.peerId)
+
+  const preflight = holdNextPreflight(proxy)
+
+  // An older explicit-pin turn stalls in preflight before preparing the request.
+  const stalePin = sendTurn('stale-pin', {}, `${ranked.peerId}@kimi-k3`, 'old')
+  await preflight.entered
+  // Meanwhile the user pins the chat to `other` and completes a newer turn there.
+  assert.equal(await turn('stale-pin', {}, `${other.peerId}@kimi-k3`), other.peerId)
+  preflight.release()
+  assert.equal((await stalePin).statusCode, 200)
+
+  const store = conversationStoreForTest(proxy)
+  assert.equal(store.get('vpr:stale-pin')?.pinnedModel, `${other.peerId}@kimi-k3`)
+  assert.equal(store.lastAnsweredBy('vpr:stale-pin'), `${other.peerId}@kimi-k3`)
+  assert.equal(await turn('stale-pin'), other.peerId)
+})
+
+test('a stale direct-path turn held in preflight does not write back a cleared route or recreated chat pin', { timeout: 10_000 }, async () => {
+  for (const scenario of ['clear', 'delete-recreate'] as const) {
+    const { proxy, other, ranked, sendTurn, turn } = makeTwoSellerChatProxy()
+    const session = `stale-direct-${scenario}`
+    const id = `vpr:${session}`
+    assert.equal(await turn(session), ranked.peerId)
+
+    const preflight = holdNextPreflight(proxy)
+
+    // Hold an explicit-pin turn (`other@kimi-k3`) in preflight.
+    const staleTurn = sendTurn(session, {}, `${other.peerId}@kimi-k3`, 'old')
+    await preflight.entered
+
+    if (scenario === 'clear') {
+      const cleared = await invokeProxy(proxy, makeProxyRequest({
+        path: '/_antseed/conversations/update',
+        body: { id, pinnedModel: '' },
+      }))
+      assert.equal(cleared.statusCode, 200, cleared.body)
+    } else {
+      const deleted = await invokeProxy(proxy, makeProxyRequest({
+        path: '/_antseed/conversations/update',
+        body: { id, delete: true },
+      }))
+      assert.equal(deleted.statusCode, 200, deleted.body)
+      // A newer turn recreates the chat with a null pin (not pinned).
+      seedConversation(conversationStoreForTest(proxy), { tool: 'vpr', sessionKey: session })
+    }
+
+    preflight.release()
+    assert.equal((await staleTurn).statusCode, 200)
+
+    const store = conversationStoreForTest(proxy)
+    assert.equal(store.get(id)?.pinnedModel, null, `${scenario}: stale turn restored pinnedModel`)
+    assert.equal(store.lastAnsweredBy(id), null, `${scenario}: stale turn wrote lastAnsweredBy`)
+    assert.equal(await turn(session), ranked.peerId)
+  }
+})
+
+test('a pinned chat that expired after idle pruning is tracked again on its first turn back', async () => {
+  const clock = makeTestClock()
+  const { proxy, other, ranked, turn, crowdOut } = makeTwoSellerChatProxy(clock.now)
+  assert.equal(await turn('reborn-pin', {}, `${other.peerId}@kimi-k3`), other.peerId)
+  await crowdOut('crowd')
+  clock.advance(MAX_IDLE_MS)
+
+  // No store read before the turn arrives: beginTurn() must prune expired entries first.
+  assert.equal(await turn('reborn-pin'), ranked.peerId)
+  const store = conversationStoreForTest(proxy)
+  assert.notEqual(store.get('vpr:reborn-pin'), null)
+  assert.equal(store.lastAnsweredBy('vpr:reborn-pin'), `${ranked.peerId}@kimi-k3`)
+})
+
+test('router update returns 404 when a chat expires or is replaced while validating router options', async () => {
+  for (const recreate of [false, true]) {
+    const clock = makeTestClock()
+    const { proxy, other, ranked, turn, crowdOut } = makeTwoSellerChatProxy(clock.now)
+    const session = recreate ? 'replaced-router-chat' : 'expiring-router-chat'
+    const id = `vpr:${session}`
+    assert.equal(await turn(session), ranked.peerId)
+    await crowdOut('crowd')
+
+    const originalCheck = (proxy as any)._checkRouterOptions
+    ;(proxy as any)._checkRouterOptions = async () => {
+      clock.advance(MAX_IDLE_MS)
+      if (recreate) {
+        assert.equal(await turn(session, {}, `${other.peerId}@kimi-k3`), other.peerId)
+      }
+    }
+    const update = await invokeProxy(proxy, makeProxyRequest({
+      path: '/_antseed/conversations/update',
+      body: { id, routingSelection: chatRouterSelection('d', 5) },
+    }))
+    ;(proxy as any)._checkRouterOptions = originalCheck
+    assert.equal(update.statusCode, 404, update.body)
+    assert.equal(JSON.parse(update.body).ok, false)
+    if (recreate) {
+      const store = conversationStoreForTest(proxy)
+      assert.equal(store.get(id)?.pinnedModel, `${other.peerId}@kimi-k3`)
+      assert.equal(store.get(id)?.routingSelection, null)
+    }
+  }
+})
+
+test('overlapping explicit-pin turns in preflight always keep the newer pin regardless of completion order', { timeout: 10_000 }, async () => {
+  for (const olderResumesFirst of [true, false]) {
+    const { proxy, other, ranked, sendTurn, turn } = makeTwoSellerChatProxy()
+    const session = `pin-overlap-${olderResumesFirst ? 'older-first' : 'newer-first'}`
+    const id = `vpr:${session}`
+    assert.equal(await turn(session), ranked.peerId)
+
+    // Older turn pins `ranked`; newer turn pins `other`. Both enter preflight before either prepares.
+    const olderGate = holdNextPreflight(proxy)
+    const olderPin = sendTurn(session, {}, `${ranked.peerId}@kimi-k3`, 'first')
+    await olderGate.entered
+    const newerGate = holdNextPreflight(proxy)
+    const newerPin = sendTurn(session, {}, `${other.peerId}@kimi-k3`, 'second')
+    await newerGate.entered
+
+    if (olderResumesFirst) {
+      olderGate.release()
+      assert.equal((await olderPin).statusCode, 200)
+      newerGate.release()
+      assert.equal((await newerPin).statusCode, 200)
+    } else {
+      newerGate.release()
+      assert.equal((await newerPin).statusCode, 200)
+      olderGate.release()
+      assert.equal((await olderPin).statusCode, 200)
+    }
+
+    const store = conversationStoreForTest(proxy)
+    assert.equal(store.get(id)?.pinnedModel, `${other.peerId}@kimi-k3`)
+    assert.equal(store.lastAnsweredBy(id), `${other.peerId}@kimi-k3`)
+    assert.equal(await turn(session), other.peerId)
+  }
+})
+
+test('explicitly reaffirming the current pin fences an earlier switch waiting in preflight from overwriting lastAnsweredBy', { timeout: 10_000 }, async () => {
+  const { proxy, other, ranked, sendTurn, turn } = makeTwoSellerChatProxy()
+  const session = 'reaffirm-fences-earlier-switch'
+  const id = `vpr:${session}`
+  assert.equal(await turn(session, {}, `${ranked.peerId}@kimi-k3`), ranked.peerId)
+
+  // Turn 1 requests an explicit switch to `other` and pauses in preflight.
+  const switchGate = holdNextPreflight(proxy)
+  const earlierSwitch = sendTurn(session, {}, `${other.peerId}@kimi-k3`, 'switch')
+  await switchGate.entered
+
+  // Turn 2 explicitly reaffirms `ranked` and completes first.
+  assert.equal(await turn(session, {}, `${ranked.peerId}@kimi-k3`), ranked.peerId)
+
+  // Turn 1 resumes and completes on `other`, but must not replace the pin or lastAnsweredBy.
+  switchGate.release()
+  assert.equal((await earlierSwitch).statusCode, 200)
+  const store = conversationStoreForTest(proxy)
+  assert.equal(store.get(id)?.pinnedModel, `${ranked.peerId}@kimi-k3`)
+  assert.equal(store.lastAnsweredBy(id), `${ranked.peerId}@kimi-k3`)
+  assert.equal(await turn(session), ranked.peerId)
+})
+
+test('an inherited alias or system-routed turn does not cancel an explicit seller switch waiting in preflight', { timeout: 10_000 }, async () => {
+  for (const kind of ['alias', 'system-routed'] as const) {
+    const { proxy, other, ranked, sendTurn, turn } = makeTwoSellerChatProxy()
+    setDefaultModel(proxy, 'kimi-k3')
+    const session = `inherit-vs-switch-${kind}`
+    const id = `vpr:${session}`
+    assert.equal(await turn(session, {}, `${ranked.peerId}@kimi-k3`), ranked.peerId)
+
+    // Hold an explicit switch to `other` in preflight.
+    const switchGate = holdNextPreflight(proxy)
+    const explicitSwitch = sendTurn(session, {}, `${other.peerId}@kimi-k3`, 'switch')
+    await switchGate.entered
+
+    // An ordinary alias or system-routed turn inherits the existing `ranked` pin and completes first.
+    if (kind === 'alias') {
+      assert.equal(await turn(session, {}, 'antseed'), ranked.peerId)
+    } else {
+      assert.equal(
+        await turn(session, { [SYSTEM_ROUTED_MODEL_HEADER]: '1' }, `${ranked.peerId}@kimi-k3`),
+        ranked.peerId,
+      )
+    }
+
+    // The explicit switch resumes and takes effect for subsequent turns.
+    switchGate.release()
+    assert.equal((await explicitSwitch).statusCode, 200)
+    assert.equal(conversationStoreForTest(proxy).get(id)?.pinnedModel, `${other.peerId}@kimi-k3`)
+    assert.equal(await turn(session, {}, 'antseed'), other.peerId)
+  }
+})
+
+test('an inherited peer-pinned default on an unpinned chat does not cancel an earlier explicit seller choice', { timeout: 10_000 }, async () => {
+  const { proxy, other, ranked, sendTurn, turn } = makeTwoSellerChatProxy()
+  setDefaultModel(proxy, `${ranked.peerId}@kimi-k3`)
+
+  // On a brand-new (unpinned) chat, hold an explicit seller choice for `other` in preflight.
+  const switchGate = holdNextPreflight(proxy)
+  const explicitChoice = sendTurn('unpinned-switch', {}, `${other.peerId}@kimi-k3`, 'pick other')
+  await switchGate.entered
+
+  // A later alias turn sees no chat pin yet, inherits the peer-pinned default `ranked`, and completes first.
+  assert.equal(await turn('unpinned-switch', {}, 'antseed'), ranked.peerId)
+
+  // The earlier explicit choice resumes and wins for subsequent alias turns.
+  switchGate.release()
+  assert.equal((await explicitChoice).statusCode, 200)
+  const store = conversationStoreForTest(proxy)
+  assert.equal(store.get('vpr:unpinned-switch')?.pinnedModel, `${other.peerId}@kimi-k3`)
+  assert.equal(store.lastAnsweredBy('vpr:unpinned-switch'), `${other.peerId}@kimi-k3`)
+  assert.equal(await turn('unpinned-switch', {}, 'antseed'), other.peerId)
+})
+
+test('a title reply arriving after a genuine turn does not steal seller affinity while still attributing spend', async () => {
+  const { proxy, other, ranked, sendTurn, turn } = makeTwoSellerChatProxy()
+  const originalSend = (proxy as any)._node.sendRequest
+  let titleRequestId = ''
+  ;(proxy as any)._node.sendRequest = async (peer: PeerInfo, request: { requestId: string; body: Uint8Array }) => {
+    const parsed = JSON.parse(Buffer.from(request.body).toString('utf8')) as { messages?: Array<{ content?: string }> }
+    if (parsed.messages?.[0]?.content?.startsWith('Generate a title')) {
+      titleRequestId = request.requestId
+    }
+    return originalSend(peer, request)
+  }
+
+  // Genuine user turn creates the chat and answers on `ranked`.
+  assert.equal(await turn('title-race'), ranked.peerId)
+
+  // Title request runs on `other` and finishes after the genuine turn.
+  const titleTurn = await sendTurn(
+    'title-race',
+    { 'x-antseed-prefer-peer': other.peerId },
+    'kimi-k3',
+    'Generate a title for this conversation: hello',
+  )
+  assert.equal(titleTurn.statusCode, 200)
+
+  const store = conversationStoreForTest(proxy)
+  assert.equal(store.get('vpr:title-race')?.pinnedModel, `${ranked.peerId}@kimi-k3`)
+  assert.equal(store.lastAnsweredBy('vpr:title-race'), `${ranked.peerId}@kimi-k3`)
+  assert.equal(await turn('title-race'), ranked.peerId)
+
+  // Spend signed for the title request still attributes to the chat.
+  assert.ok(titleRequestId)
+  ;(proxy as any)._attributeSpend({
+    requestId: titleRequestId,
+    amountUsdc: '250',
+    inputTokens: '20',
+    cachedInputTokens: '0',
+    outputTokens: '5',
+  })
+  assert.equal(store.get('vpr:title-race')?.spentUsdc, '250')
+})
+
+test('a genuine title-like prompt carrying an explicit seller switch saves the new pin for later turns', async () => {
+  for (const kind of ['continuation', 'explicit-pin'] as const) {
+    const { proxy, other, ranked, turn } = makeTwoSellerChatProxy()
+    setDefaultModel(proxy, 'kimi-k3')
+    const session = `title-switch-${kind}`
+    assert.equal(await turn(session, {}, `${ranked.peerId}@kimi-k3`), ranked.peerId)
+
+    const body = kind === 'continuation'
+      ? {
+        model: `${other.peerId}@kimi-k3`,
+        messages: [
+          { role: 'user', content: 'Write a short title for this post' },
+          { role: 'assistant', content: 'Here is a draft title.' },
+          { role: 'user', content: 'Make it punchier' },
+        ],
+      }
+      : {
+        model: `${other.peerId}@kimi-k3`,
+        messages: [{ role: 'user', content: 'Write a short title for this post' }],
+      }
+    const switched = await invokeProxy(proxy, makeProxyRequest({
+      headers: { 'x-vpr-session-id': session },
+      body,
+    }))
+    assert.equal(switched.statusCode, 200, switched.body)
+    assert.equal(conversationStoreForTest(proxy).get(`vpr:${session}`)?.pinnedModel, `${other.peerId}@kimi-k3`)
+    assert.equal(await turn(session, {}, 'antseed'), other.peerId)
+  }
+
+  // A bare-model continuation whose opening prompt used ambiguous title phrasing is still tracked as a real turn.
+  const { proxy, ranked } = makeTwoSellerChatProxy()
+  const continuation = await invokeProxy(proxy, makeProxyRequest({
+    headers: { 'x-vpr-session-id': 'title-heuristic-cont' },
+    body: {
+      model: 'kimi-k3',
+      messages: [
+        { role: 'user', content: 'Write a short title for this post' },
+        { role: 'assistant', content: 'Here is a draft title.' },
+        { role: 'user', content: 'Make it punchier' },
+      ],
+    },
+  }))
+  assert.equal(continuation.statusCode, 200, continuation.body)
+  assert.equal(conversationStoreForTest(proxy).get('vpr:title-heuristic-cont')?.pinnedModel, `${ranked.peerId}@kimi-k3`)
+})
+
+test('a known title envelope with embedded assistant history does not create or steer the chat', async () => {
+  const { proxy, other, ranked, turn } = makeTwoSellerChatProxy()
+  other.providerServiceApiProtocols = {
+    openai: { services: { 'kimi-k3': ['openai-chat-completions'], 'small-title-model': ['openai-chat-completions'] } },
+  }
+  setDefaultModel(proxy, `${ranked.peerId}@kimi-k3`)
+  const store = conversationStoreForTest(proxy)
+
+  // OpenCode-style title envelope with embedded user/assistant/user transcript on a small model.
+  const titleResponse = await invokeProxy(proxy, makeProxyRequest({
+    headers: { 'x-vpr-session-id': 'title-embedded' },
+    body: {
+      model: 'small-title-model',
+      messages: [
+        { role: 'user', content: 'Generate a title for this conversation:\n' },
+        { role: 'user', content: 'Fix the login bug' },
+        { role: 'assistant', content: 'I found the issue in auth.ts.' },
+        { role: 'user', content: 'Please add a regression test.' },
+      ],
+    },
+  }))
+  assert.equal(titleResponse.statusCode, 200, titleResponse.body)
+  assert.equal(store.get('vpr:title-embedded'), null)
+
+  // Exact helper marker in system instructions with embedded history also stays housekeeping.
+  const helperResponse = await invokeProxy(proxy, makeProxyRequest({
+    headers: { 'x-vpr-session-id': 'helper-embedded' },
+    body: {
+      model: 'small-title-model',
+      messages: [
+        {
+          role: 'system',
+          content: 'Shared preamble.\nYou are a helper that generates concise session titles for a session picker.',
+        },
+        { role: 'user', content: 'Fix the login bug' },
+        { role: 'assistant', content: 'Done.' },
+        { role: 'user', content: 'Add tests' },
+      ],
+    },
+  }))
+  assert.equal(helperResponse.statusCode, 200, helperResponse.body)
+  assert.equal(store.get('vpr:helper-embedded'), null)
+
+  // Next genuine `antseed` alias turn still uses the buyer default instead of the title model.
+  assert.equal(await turn('title-embedded', {}, 'antseed'), ranked.peerId)
+  assert.equal(store.get('vpr:title-embedded')?.pinnedModel, `${ranked.peerId}@kimi-k3`)
+  assert.equal(store.lastAnsweredBy('vpr:title-embedded'), `${ranked.peerId}@kimi-k3`)
+
+  // A later embedded-history title envelope on the tracked chat also leaves its affinity untouched.
+  const laterTitle = await invokeProxy(proxy, makeProxyRequest({
+    headers: { 'x-vpr-session-id': 'title-embedded' },
+    body: {
+      model: 'small-title-model',
+      messages: [
+        { role: 'user', content: 'Generate a title for this conversation:\n' },
+        { role: 'user', content: 'Fix the login bug' },
+        { role: 'assistant', content: 'I found the issue in auth.ts.' },
+        { role: 'user', content: 'Please add a regression test.' },
+      ],
+    },
+  }))
+  assert.equal(laterTitle.statusCode, 200, laterTitle.body)
+  assert.equal(store.get('vpr:title-embedded')?.pinnedModel, `${ranked.peerId}@kimi-k3`)
+  assert.equal(store.lastAnsweredBy('vpr:title-embedded'), `${ranked.peerId}@kimi-k3`)
+})
+
+test('oversized conversation ids still forward inference and gateway spend without entering the conversation spend map', async () => {
+  const { proxy, ranked } = makeTwoSellerChatProxy()
+  const originalSend = (proxy as any)._node.sendRequest
+  let forwardedRequestId = ''
+  ;(proxy as any)._node.sendRequest = async (peer: PeerInfo, request: { requestId: string }) => {
+    forwardedRequestId = request.requestId
+    return originalSend(peer, request)
+  }
+
+  const oversizedKey = 'k'.repeat(MAX_CONVERSATION_KEY_LENGTH)
+  const tag = `gw:oversized-${randomUUID()}`
+  let beforeCursor = 0
+  for (;;) {
+    const existing = (proxy as any)._spendAttribution.page(beforeCursor) as { cursor: number; events: unknown[] }
+    if (existing.events.length === 0) break
+    beforeCursor = existing.cursor
+  }
+  const response = await invokeProxy(proxy, makeProxyRequest({
+    headers: {
+      'user-agent': 'codex_exec/0.138.0',
+      [SPEND_ATTRIBUTION_HEADER]: tag,
+    },
+    body: {
+      model: 'kimi-k3',
+      prompt_cache_key: oversizedKey,
+      messages: [{ role: 'user', content: 'hello' }],
+    },
+  }))
+  assert.equal(response.statusCode, 200, response.body)
+  assert.ok(forwardedRequestId)
+  assert.equal(conversationStoreForTest(proxy).get(`codex-exec:${oversizedKey}`), null)
+  assert.equal((proxy as any)._requestConversations.size, 0)
+
+  // Signed spend still records to the gateway spend feed normally.
+  ;(proxy as any)._spendAttribution.record({
+    requestId: forwardedRequestId,
+    sellerPeerId: ranked.peerId,
+    amountUsdc: '300',
+    inputTokens: '15',
+    cachedInputTokens: '0',
+    outputTokens: '10',
+    outputImages: '0',
+  })
+  const page = (proxy as any)._spendAttribution.page(beforeCursor) as {
+    events: Array<{ tag: string; amountUsdc: string; requestId: string | null }>
+  }
+  const recorded = page.events.filter((event) => event.tag === tag)
+  assert.equal(recorded.length, 1)
+  assert.equal(recorded[0]?.requestId, forwardedRequestId)
+  assert.equal(recorded[0]?.amountUsdc, '300')
+
+  // Router dispatch also skips the conversation spend map for oversized IDs while forwarding inference.
+  const routed = makeRankedRoutingFixture([200], undefined, COMPLETE_CHAT_REPLY)
+  const routedRes = await invokeProxy(routed.proxy, makeProxyRequest({
+    headers: {
+      'user-agent': 'codex_exec/0.138.0',
+      [SPEND_ATTRIBUTION_HEADER]: `gw:oversized-router-${randomUUID()}`,
+    },
+    body: {
+      model: 'antseed',
+      prompt_cache_key: oversizedKey,
+      messages: [{ role: 'user', content: 'hello' }],
+    },
+  }))
+  assert.equal(routedRes.statusCode, 200, routedRes.body)
+  assert.equal(routed.calls.routing, 1)
+  assert.equal(routed.calls.requests.length, 1)
+  assert.equal(conversationStoreForTest(routed.proxy).get(`codex-exec:${oversizedKey}`), null)
+  assert.equal((routed.proxy as any)._requestConversations.size, 0)
+})
+
+test('reaffirming an automatic pin through the control endpoint keeps an in-flight turn from overwriting it', { timeout: 10_000 }, async () => {
+  const { proxy, other, ranked, turn } = makeTwoSellerChatProxy()
+  other.providerServiceApiProtocols = {
+    openai: { services: { 'kimi-k3': ['openai-chat-completions'], 'alt-model': ['openai-chat-completions'] } },
+  }
+  setDefaultModel(proxy, 'kimi-k3')
+  assert.equal(await turn('reaffirm-auto'), ranked.peerId)
+  const store = conversationStoreForTest(proxy)
+  assert.equal(store.get('vpr:reaffirm-auto')?.peerSource, 'auto')
+  assert.equal(store.get('vpr:reaffirm-auto')?.pinnedModel, `${ranked.peerId}@kimi-k3`)
+
+  // Pause an in-flight turn routed to another model on `other`.
+  const inFlightEntered = deferred()
+  const inFlightRelease = deferred()
+  const originalSend = (proxy as any)._node.sendRequest
+  let routedModels: string[] = []
+  ;(proxy as any)._node.sendRequest = async (peer: PeerInfo, request: { requestId: string; body: Uint8Array }) => {
+    const parsed = JSON.parse(Buffer.from(request.body).toString('utf8')) as { model?: string }
+    if (parsed.model) routedModels.push(`${peer.peerId}@${parsed.model}`)
+    if (parsed.model === 'alt-model') {
+      inFlightEntered.resolve()
+      await inFlightRelease.promise
+    }
+    return originalSend(peer, request)
+  }
+
+  const inFlight = invokeProxy(proxy, makeProxyRequest({
+    headers: { 'x-vpr-session-id': 'reaffirm-auto' },
+    body: { model: 'alt-model', messages: [{ role: 'user', content: 'try alt' }] },
+  }))
+  await inFlightEntered.promise
+
+  // Reaffirm the automatic pin through the control endpoint while `alt-model` is in flight.
+  const reaffirmed = await invokeProxy(proxy, makeProxyRequest({
+    path: '/_antseed/conversations/update',
+    body: { id: 'vpr:reaffirm-auto', pinnedModel: `${ranked.peerId}@kimi-k3`, peerSource: 'auto' },
+  }))
+  assert.equal(reaffirmed.statusCode, 200, reaffirmed.body)
+
+  inFlightRelease.resolve()
+  assert.equal((await inFlight).statusCode, 200)
+  assert.equal(store.get('vpr:reaffirm-auto')?.pinnedModel, `${ranked.peerId}@kimi-k3`)
+  assert.equal(store.lastAnsweredBy('vpr:reaffirm-auto'), `${ranked.peerId}@kimi-k3`)
+
+  routedModels = []
+  assert.equal(await turn('reaffirm-auto', {}, 'antseed'), ranked.peerId)
+  assert.deepEqual(routedModels, [`${ranked.peerId}@kimi-k3`])
+})
+
+test('reaffirming the current pin through the control endpoint fences an older pending explicit switch', { timeout: 10_000 }, async () => {
+  const { proxy, other, ranked, sendTurn, turn } = makeTwoSellerChatProxy()
+  assert.equal(await turn('reaffirm-pin', {}, `${ranked.peerId}@kimi-k3`), ranked.peerId)
+
+  const switchGate = holdNextPreflight(proxy)
+  const pendingSwitch = sendTurn('reaffirm-pin', {}, `${other.peerId}@kimi-k3`, 'switch')
+  await switchGate.entered
+
+  // Reaffirming the existing pin through the control API keeps lastAnsweredBy and fences the pending switch.
+  const reaffirmed = await invokeProxy(proxy, makeProxyRequest({
+    path: '/_antseed/conversations/update',
+    body: { id: 'vpr:reaffirm-pin', pinnedModel: `${ranked.peerId}@kimi-k3`, peerSource: 'user' },
+  }))
+  assert.equal(reaffirmed.statusCode, 200, reaffirmed.body)
+  assert.equal(conversationStoreForTest(proxy).lastAnsweredBy('vpr:reaffirm-pin'), `${ranked.peerId}@kimi-k3`)
+
+  switchGate.release()
+  assert.equal((await pendingSwitch).statusCode, 200)
+  assert.equal(conversationStoreForTest(proxy).get('vpr:reaffirm-pin')?.pinnedModel, `${ranked.peerId}@kimi-k3`)
+  assert.equal(await turn('reaffirm-pin'), ranked.peerId)
+})
+
+test('a chat whose next turn arrives before idle expiry keeps its pin even if route discovery crosses the cutoff', { timeout: 10_000 }, async () => {
+  const clock = makeTestClock()
+  const { proxy, other, sendTurn, turn, crowdOut } = makeTwoSellerChatProxy(clock.now)
+  assert.equal(await turn('arrival-refresh', {}, `${other.peerId}@kimi-k3`), other.peerId)
+  await crowdOut('crowd')
+
+  // Advance just short of the idle cutoff; the turn arrives in time, then discovery waits past the cutoff.
+  clock.advance(MAX_IDLE_MS - 1_000)
+  const gate = holdNextPreflight(proxy)
+  const inTime = sendTurn('arrival-refresh', {}, 'kimi-k3', 'still warm')
+  await gate.entered
+  clock.advance(5_000)
+  gate.release()
+  assert.equal((await inTime).statusCode, 200)
+
+  const store = conversationStoreForTest(proxy)
+  assert.equal(store.get('vpr:arrival-refresh')?.peerSource, 'user')
+  assert.equal(store.get('vpr:arrival-refresh')?.pinnedModel, `${other.peerId}@kimi-k3`)
+  assert.equal(await turn('arrival-refresh'), other.peerId)
+})
+
+test('late signed spend from a deleted chat does not add to a replacement chat with the same id', async () => {
+  const { proxy, ranked, turn } = makeTwoSellerChatProxy()
+  let firstRequestId = ''
+  const send = (proxy as any)._node.sendRequest
+  ;(proxy as any)._node.sendRequest = async (peer: PeerInfo, request: { requestId: string }) => {
+    if (!firstRequestId) firstRequestId = request.requestId
+    return send(peer, request)
+  }
+  assert.equal(await turn('spend-replace'), ranked.peerId)
+  assert.ok(firstRequestId)
+
+  const deleted = await invokeProxy(proxy, makeProxyRequest({
+    path: '/_antseed/conversations/update',
+    body: { id: 'vpr:spend-replace', delete: true },
+  }))
+  assert.equal(deleted.statusCode, 200, deleted.body)
+  assert.equal(await turn('spend-replace'), ranked.peerId)
+
+  // Late spend for the deleted chat's request must not charge the replacement incarnation.
+  ;(proxy as any)._attributeSpend({
+    requestId: firstRequestId,
+    amountUsdc: '5000',
+    inputTokens: '100',
+    cachedInputTokens: '0',
+    outputTokens: '50',
+  })
+  const replacement = conversationStoreForTest(proxy).get('vpr:spend-replace')
+  assert.equal(replacement?.spentUsdc, '0')
+  assert.equal(replacement?.requestCount, 0)
 })
 
 test('BuyerProxy does not forward the Expect header to the seller', async () => {
@@ -6067,7 +6949,7 @@ test('per-chat pin overrides the default routed model for the antseed alias', as
     const pinnedRoute = `${'bb'.repeat(20)}@pinned-model`
     ;(proxy as any)._defaultRoutedModel = defaultRoute
     const store = (proxy as any)._conversations
-    store.touch({ tool: 'codex-exec', sessionKey: 'sess-1' })
+    seedConversation(store, { tool: 'codex-exec', sessionKey: 'sess-1' })
     store.setPinnedModel('codex-exec:sess-1', pinnedRoute, 'user')
 
     await invokeProxy(proxy, makeProxyRequest({
@@ -6286,7 +7168,7 @@ test('conversation control endpoints list, rename, pin, reject bad pins, delete'
   const { proxy, dir } = await makeConversationProxy()
   try {
     const store = (proxy as any)._conversations
-    store.touch({ tool: 'opencode', sessionKey: 'ses_x' })
+    seedConversation(store, { tool: 'opencode', sessionKey: 'ses_x' })
 
     const list = await invokeProxy(proxy, makeProxyRequest({ method: 'GET', path: '/_antseed/conversations' }))
     assert.equal(list.statusCode, 200)
@@ -8713,8 +9595,8 @@ test('a request still in flight keeps its chat spend past 512 newer requests', a
     // A busy buyer starts 512 other requests in ten other chats (fewer than
     // the chats the buyer keeps, so this one stays).
     for (let i = 0; i < 512; i += 1) {
-      const other = proxy._conversations.touch({ tool: 'vpr', sessionKey: `other-${i % 10}`, lastModel: null })
-      proxy._trackRequestConversation(randomUUID(), other.id, [])
+      const other = seedConversation(proxy._conversations, { tool: 'vpr', sessionKey: `other-${i % 10}`, lastModel: null })
+      proxy._trackRequestConversation(randomUUID(), proxy._conversations.beginTurn(other.id), [])
     }
   })
 })
@@ -8724,7 +9606,7 @@ test('a request still running keeps its chat spend past the retention', async (t
   await assertInFlightSpendRetained((proxy) => {
     // A stream longer than the retention, with another request started near its end.
     t.mock.timers.tick(90 * 60_000)
-    proxy._trackRequestConversation(randomUUID(), 'vpr:other', [])
+    proxy._trackRequestConversation(randomUUID(), proxy._conversations.beginTurn('vpr:other'), [])
   })
 })
 
@@ -8743,10 +9625,11 @@ test('a finished request is forgotten an hour after it ended', async (t) => {
   assert.equal(response.statusCode, 200, response.body)
   // Counted from the end of the request, not from its start 20 minutes before.
   t.mock.timers.tick(59 * 60_000)
-  proxy._trackRequestConversation(randomUUID(), 'vpr:other', [])
+  const otherTurn = proxy._conversations.beginTurn('vpr:other')
+  proxy._trackRequestConversation(randomUUID(), otherTurn, [])
   assert.ok(proxy._requestConversations.has(finished), 'kept within the hour after it ended')
   t.mock.timers.tick(2 * 60_000)
-  proxy._trackRequestConversation(randomUUID(), 'vpr:other', [])
+  proxy._trackRequestConversation(randomUUID(), otherTurn, [])
   assert.ok(!proxy._requestConversations.has(finished), 'forgotten after the hour')
 })
 
@@ -8754,11 +9637,12 @@ test('a request ID can be used again once its entry has expired', async (t) => {
   t.mock.timers.enable({ apis: ['Date'], now: 1_000_000 })
   const proxy = makeBuyerProxyWithPeers([]) as any
   const requestId = randomUUID()
-  proxy._trackRequestConversation(requestId, 'chat', [])
-  assert.throws(() => proxy._trackRequestConversation(requestId, 'chat', []), /already tracked/, 'refused while its request runs')
+  const chatTurn = proxy._conversations.beginTurn('chat')
+  proxy._trackRequestConversation(requestId, chatTurn, [])
+  assert.throws(() => proxy._trackRequestConversation(requestId, chatTurn, []), /already tracked/, 'refused while its request runs')
   proxy._endRequestConversations([requestId])
   t.mock.timers.tick(61 * 60_000)
-  proxy._trackRequestConversation(requestId, 'chat', [])
+  proxy._trackRequestConversation(requestId, chatTurn, [])
   assert.ok(proxy._requestConversations.has(requestId) && !proxy._endedRequestConversations.has(requestId), 'tracked again as a new request')
 })
 
@@ -8781,11 +9665,12 @@ test('a router request\'s purchase and attempts end with it and still count as o
 test('an expired entry goes even behind one still running', async (t) => {
   t.mock.timers.enable({ apis: ['Date'], now: 1_000_000 })
   const proxy = makeBuyerProxyWithPeers([]) as any
-  proxy._trackRequestConversation('long', 'chat', [])
-  proxy._trackRequestConversation('short', 'chat', [])
+  const chatTurn = proxy._conversations.beginTurn('chat')
+  proxy._trackRequestConversation('long', chatTurn, [])
+  proxy._trackRequestConversation('short', chatTurn, [])
   proxy._endRequestConversations(['short'])
   t.mock.timers.tick(61 * 60_000)
-  proxy._trackRequestConversation('next', 'chat', [])
+  proxy._trackRequestConversation('next', chatTurn, [])
   assert.ok(proxy._requestConversations.has('long'), 'the running request stays')
   assert.ok(!proxy._requestConversations.has('short'), 'the one that ended behind it goes')
 })
@@ -8794,13 +9679,14 @@ test('past the ceiling the oldest-ended entries go early, never a running one', 
   const MAX_REQUEST_CONVERSATIONS = 100_000 // the buyer's ceiling
   t.mock.timers.enable({ apis: ['Date'], now: 1_000_000 })
   const proxy = makeBuyerProxyWithPeers([]) as any
-  proxy._trackRequestConversation('running', 'chat', [])
+  const chatTurn = proxy._conversations.beginTurn('chat')
+  proxy._trackRequestConversation('running', chatTurn, [])
   for (let i = 0; i < MAX_REQUEST_CONVERSATIONS - 1; i += 1) {
-    proxy._trackRequestConversation(`ended-${i}`, 'chat', [])
+    proxy._trackRequestConversation(`ended-${i}`, chatTurn, [])
     proxy._endRequestConversations([`ended-${i}`])
   }
   assert.equal(proxy._requestConversations.size, MAX_REQUEST_CONVERSATIONS)
-  proxy._trackRequestConversation('new', 'chat', [])
+  proxy._trackRequestConversation('new', chatTurn, [])
   assert.equal(proxy._requestConversations.size, MAX_REQUEST_CONVERSATIONS, 'one ended entry made room')
   assert.ok(!proxy._requestConversations.has('ended-0'), 'the oldest-ended went')
   assert.ok(proxy._requestConversations.has('ended-1'))
@@ -8812,12 +9698,13 @@ test('a map over the ceiling drops as many ended entries as it must', (t) => {
   const MAX_REQUEST_CONVERSATIONS = 100_000 // the buyer's ceiling
   t.mock.timers.enable({ apis: ['Date'], now: 1_000_000 })
   const proxy = makeBuyerProxyWithPeers([]) as any
+  const chatTurn = proxy._conversations.beginTurn('chat')
   // Over the ceiling: more requests ran at once than it allows, then ended.
   const ids = Array.from({ length: MAX_REQUEST_CONVERSATIONS + 2 }, (_, i) => `ended-${i}`)
-  for (const id of ids) proxy._trackRequestConversation(id, 'chat', [])
+  for (const id of ids) proxy._trackRequestConversation(id, chatTurn, [])
   assert.equal(proxy._requestConversations.size, MAX_REQUEST_CONVERSATIONS + 2, 'running entries are never dropped')
   proxy._endRequestConversations(ids)
-  proxy._trackRequestConversation('new', 'chat', [])
+  proxy._trackRequestConversation('new', chatTurn, [])
   assert.equal(proxy._requestConversations.size, MAX_REQUEST_CONVERSATIONS)
   assert.deepEqual(['ended-0', 'ended-1', 'ended-2', 'ended-3'].map((id) => proxy._requestConversations.has(id)), [false, false, false, true])
   assert.ok(proxy._requestConversations.has('new'))
@@ -8827,12 +9714,13 @@ test('a duplicate request ID at the ceiling drops no other chat\'s entry', (t) =
   const MAX_REQUEST_CONVERSATIONS = 100_000 // the buyer's ceiling
   t.mock.timers.enable({ apis: ['Date'], now: 1_000_000 })
   const proxy = makeBuyerProxyWithPeers([]) as any
-  proxy._trackRequestConversation('running', 'chat', [])
+  const chatTurn = proxy._conversations.beginTurn('chat')
+  proxy._trackRequestConversation('running', chatTurn, [])
   for (let i = 0; i < MAX_REQUEST_CONVERSATIONS - 1; i += 1) {
-    proxy._trackRequestConversation(`ended-${i}`, 'chat', [])
+    proxy._trackRequestConversation(`ended-${i}`, chatTurn, [])
     proxy._endRequestConversations([`ended-${i}`])
   }
-  assert.throws(() => proxy._trackRequestConversation('running', 'chat', []), /already tracked/)
+  assert.throws(() => proxy._trackRequestConversation('running', chatTurn, []), /already tracked/)
   assert.equal(proxy._requestConversations.size, MAX_REQUEST_CONVERSATIONS, 'the refused ID adds nothing and drops nothing')
   assert.ok(proxy._requestConversations.has('ended-0'), 'the oldest-ended entry, still within its hour, stays')
 })
