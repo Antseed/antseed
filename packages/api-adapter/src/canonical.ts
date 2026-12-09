@@ -615,7 +615,7 @@ export function normalizeOpenAIResponsesRequestBody(body: Record<string, unknown
   if (typeof body.instructions === 'string' && body.instructions.length > 0) {
     request.instructions = body.instructions;
   }
-  // Reserve retired plain tool names from history and tool_choice so a new namespaced tool cannot take them.
+  // Reserve retired plain tool names from replayed history so a new namespaced tool cannot take them.
   const reservedPlainNames = collectResponsesPlainToolNames(body);
   // Read first: a namespace call in the history goes to the seller under the flat name its tool has here.
   if (Array.isArray(body.tools)) request.tools = normalizeResponsesTools(body.tools, reservedPlainNames);
@@ -1295,6 +1295,21 @@ function normalizeChatTools(tools: unknown[]): CanonicalFunctionTool[] | undefin
   return out.length > 0 ? out : undefined;
 }
 
+/** Plain (non-namespaced) function call names present in replayed Responses input history. */
+function collectResponsesPlainToolNames(body: Record<string, unknown>): Set<string> {
+  const names = new Set<string>();
+  if (!Array.isArray(body.input)) return names;
+  for (const item of body.input) {
+    if (!item || typeof item !== 'object' || Array.isArray(item)) continue;
+    const obj = item as Record<string, unknown>;
+    if (obj.type !== 'function_call') continue;
+    if (typeof obj.name !== 'string' || obj.name.length === 0) continue;
+    if (typeof obj.namespace === 'string' && obj.namespace.length > 0) continue;
+    names.add(obj.name);
+  }
+  return names;
+}
+
 /**
  * A Responses request's function tools, as functions any target can offer.
  *
@@ -1306,30 +1321,7 @@ function normalizeChatTools(tools: unknown[]): CanonicalFunctionTool[] | undefin
  *   `computer_use_preview`, `mcp`, `local_shell`, ...) and freeform `custom` tools are dropped: a Chat
  *   Completions or Messages seller can run none of them, and an unknown tool type would fail the request.
  */
-function collectResponsesPlainToolNames(body: Record<string, unknown>): Set<string> {
-  const names = new Set<string>();
-  const addIfPlain = (item: unknown): void => {
-    if (!item || typeof item !== 'object' || Array.isArray(item)) return;
-    const obj = item as Record<string, unknown>;
-    if (typeof obj.name !== 'string' || obj.name.length === 0) return;
-    if (typeof obj.namespace === 'string' && obj.namespace.length > 0) return;
-    names.add(obj.name);
-  };
-  if (Array.isArray(body.input)) {
-    for (const item of body.input) {
-      if (item && typeof item === 'object' && !Array.isArray(item) && (item as Record<string, unknown>).type === 'function_call') {
-        addIfPlain(item);
-      }
-    }
-  }
-  if (body.tool_choice && typeof body.tool_choice === 'object' && !Array.isArray(body.tool_choice)
-    && (body.tool_choice as Record<string, unknown>).type === 'function') {
-    addIfPlain(body.tool_choice);
-  }
-  return names;
-}
-
-function normalizeResponsesTools(tools: unknown[], reservedPlainNames?: ReadonlySet<string>): CanonicalFunctionTool[] | undefined {
+function normalizeResponsesTools(tools: unknown[], reservedPlainNames: ReadonlySet<string>): CanonicalFunctionTool[] | undefined {
   const functionTool = (tool: Record<string, unknown>): CanonicalFunctionTool | null => {
     if (tool.type !== 'function' || typeof tool.name !== 'string' || tool.name.length === 0) return null;
     const entry: CanonicalFunctionTool = { name: tool.name, parameters: toolParameters(tool.parameters) };
@@ -1373,7 +1365,7 @@ type FlatToolNamer = (namespace: string, name: string) => string;
  * history) gets a prefixed name no offered tool has, the same each time, so the seller never reads an old call
  * and its result as a call of an unrelated tool offered now.
  */
-function flatToolNamer(tools: CanonicalFunctionTool[] | undefined, reservedPlainNames?: ReadonlySet<string>): FlatToolNamer {
+function flatToolNamer(tools: CanonicalFunctionTool[] | undefined, reservedPlainNames: ReadonlySet<string>): FlatToolNamer {
   const taken = new Set<string>(reservedPlainNames);
   for (const tool of tools ?? []) taken.add(tool.name);
   const retired = new Map<string, string>();
@@ -1503,6 +1495,7 @@ function anthropicStopReasonToOpenAI(stopReason: unknown): string | null {
   if (stopReason === 'end_turn') return 'stop';
   if (stopReason === 'max_tokens') return 'length';
   if (stopReason === 'tool_use') return 'tool_calls';
+  if (stopReason === 'refusal') return 'content_filter';
   return stopReason;
 }
 

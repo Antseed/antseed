@@ -903,7 +903,6 @@ export function createChatStreamParser(
   let id = fallbacks?.id ?? '';
   let model = fallbacks?.model ?? 'unknown';
   let seenId = false;
-  let seenModel = false;
   let usage: ReportedUsage = { inputTokens: 0, outputTokens: 0, freshInputTokens: 0, cachedInputTokens: 0 };
   let finishReason: string | null = null;
   const toolCalls = new Map<number, { id: string; name: string; arguments: string }>();
@@ -965,10 +964,7 @@ export function createChatStreamParser(
           id = p.id;
           seenId = true;
         }
-        if (typeof p.model === 'string' && p.model.length > 0) {
-          model = p.model;
-          seenModel = true;
-        }
+        if (typeof p.model === 'string' && p.model.length > 0) model = p.model;
 
         if (p.usage && typeof p.usage === 'object') {
           usage = extractReportedUsage(p, 'openai-chat-completions');
@@ -977,7 +973,7 @@ export function createChatStreamParser(
         const choices = Array.isArray(p.choices) ? p.choices : [];
         const firstChoice = choices[0] && typeof choices[0] === 'object'
           ? choices[0] as Record<string, unknown> : null;
-        if (firstChoice && seenId && seenModel) callbacks.onChoice?.();
+        if (firstChoice && seenId) callbacks.onChoice?.();
         const delta = firstChoice?.delta && typeof firstChoice.delta === 'object'
           ? firstChoice.delta as Record<string, unknown> : null;
 

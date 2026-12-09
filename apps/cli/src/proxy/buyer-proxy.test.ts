@@ -4991,7 +4991,7 @@ test('a translated stream flushes HTTP headers on start even before the seller s
     return { requestId: request.requestId, statusCode: 200, headers, body: new Uint8Array() }
   }
 
-  const res = makeProxyResponse() as ReturnType<typeof makeProxyResponse> & { flushHeaders?: () => void }
+  const res = makeProxyResponse()
   res.flushHeaders = () => { flushed = true }
   await (proxy as any)._handleRequest(makeProxyRequest({
     path: '/v1/responses',

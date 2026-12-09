@@ -3,7 +3,7 @@ import { transformResponse } from '../src/response-transform.js';
 import { createStreamingAdapter } from '../src/stream-transform.js';
 import type { ServiceApiProtocol } from '../src/types.js';
 import { parseSseBuffer } from '../src/utils.js';
-import { createLeadingThinkMarkupFilter } from '../src/think-markup.js';
+import { createLeadingThinkMarkupFilter, MAX_LEADING_WHITESPACE_CHARS } from '../src/think-markup.js';
 import { translateChatBody, translateChatStream } from './chat-stream-support.js';
 
 // Some chat sellers leak the model's think markup into `content`: a lone closing tag (`</mm:think>`, as one
@@ -330,17 +330,15 @@ describe('a long think block that does not close', () => {
     expect(pieces.filter((p) => p.kind === 'text').map((p) => p.text).join('')).toBe('Done.');
   });
 
-  it('bounds leading whitespace and scans each whitespace delta once', () => {
+  it('bounds leading whitespace and flushes once the bound is exceeded', () => {
     const filter = createLeadingThinkMarkupFilter();
-    const pieces = [];
-    const started = performance.now();
-    for (let i = 0; i < 40_000; i++) pieces.push(...filter.push(' '));
-    // Flushes as text once the leading-whitespace bound is crossed, without waiting for end().
-    expect(pieces.length).toBeGreaterThan(0);
-    expect(performance.now() - started).toBeLessThan(500);
-    pieces.push(...filter.push('Hello'), ...filter.end(true));
-    expect(pieces.every((p) => p.kind === 'text')).toBe(true);
-    expect(pieces.map((p) => p.text).join('')).toBe(`${' '.repeat(40_000)}Hello`);
+    for (let i = 0; i < MAX_LEADING_WHITESPACE_CHARS; i++) {
+      expect(filter.push(' ')).toEqual([]);
+    }
+    const flushed = filter.push(' ');
+    expect(flushed).toEqual([{ kind: 'text', text: ' '.repeat(MAX_LEADING_WHITESPACE_CHARS + 1) }]);
+    expect(filter.push('Hello')).toEqual([{ kind: 'text', text: 'Hello' }]);
+    expect(filter.end(true)).toEqual([]);
   });
 
 });

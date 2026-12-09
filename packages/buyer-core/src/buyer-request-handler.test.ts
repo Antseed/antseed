@@ -826,14 +826,14 @@ describe('BuyerRequestHandler seller timing', () => {
     const peer: BuyerPeerView = {
       peerId: toPeerId('6'.repeat(40)),
       providers: ['openai'],
-      providerServiceApiProtocols: { openai: { services: { 'gpt-4o': ['openai-chat-completions'] } } },
+      providerServiceApiProtocols: { openai: { services: { 'model-a': ['openai-chat-completions'] } } },
     };
     const req: SerializedHttpRequest = {
       requestId: 'slow-stream-1',
       method: 'POST',
       path: '/v1/chat/completions',
       headers: { 'content-type': 'application/json' },
-      body: Buffer.from(JSON.stringify({ model: 'gpt-4o', stream: true, messages: [] })),
+      body: Buffer.from(JSON.stringify({ model: 'model-a', stream: true, messages: [] })),
     };
 
     const finished = handler.sendRequest(peer, req, { onResponseStart: () => {}, onResponseChunk: () => {} });

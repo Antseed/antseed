@@ -109,15 +109,13 @@ export interface RequestExecutionOptions {
 
 export interface BuyerRequestHandlerConfig {
   requestTimeoutMs?: number;
-  /** Idle deadline between chunks once a stream has started. Default: 20 minutes (aligned with stream keep-alive ceiling). */
-  streamIdleTimeoutMs?: number;
   maxStreamBufferBytes?: number;
   maxStreamDurationMs?: number;
   responseAuthTimeoutMs?: number;
 }
 
 const DEFAULT_REQUEST_TIMEOUT_MS = 5 * 60_000;
-export const DEFAULT_STREAM_IDLE_TIMEOUT_MS = 20 * 60_000;
+const DEFAULT_STREAM_IDLE_TIMEOUT_MS = 20 * 60_000;
 const DEFAULT_MAX_STREAM_DURATION_MS = 30 * 60_000;
 const DEFAULT_RESPONSE_AUTH_GRACE_MS = 30_000;
 
@@ -300,7 +298,7 @@ export class BuyerRequestHandler {
       const maxStreamBufferBytes = Math.max(1, this._config.maxStreamBufferBytes ?? 16 * 1024 * 1024);
       const maxStreamDurationMs = Math.max(1, this._config.maxStreamDurationMs ?? DEFAULT_MAX_STREAM_DURATION_MS);
       const streamInitialResponseTimeoutMs = callbacks ? Math.max(timeoutMs, 90_000) : timeoutMs;
-      const streamIdleTimeoutMs = this._config.streamIdleTimeoutMs ?? Math.max(timeoutMs, DEFAULT_STREAM_IDLE_TIMEOUT_MS);
+      const streamIdleTimeoutMs = Math.max(timeoutMs, DEFAULT_STREAM_IDLE_TIMEOUT_MS);
       let settled = false;
       let streamStarted = false;
       let streamStartedAtMs = 0;

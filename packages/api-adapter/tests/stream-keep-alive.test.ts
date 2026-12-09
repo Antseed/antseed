@@ -127,5 +127,19 @@ describe('a chat seller that opens with only the assistant role, then pauses', (
         expect(first.data.message).toMatchObject({ id: 'chatcmpl-real', model: 'real-model' });
       }
     });
+
+    it(`still opens ${to} on a role-only frame carrying an id even when model is omitted`, () => {
+      const adapter = adapterFor(to);
+      const opening = feed(adapter, `data: ${JSON.stringify({ id: 'chatcmpl-id-only', choices: [{ index: 0, delta: { role: 'assistant' }, finish_reason: null }] })}\n\n`);
+      const first = events(opening)[0]!;
+      if (to === 'openai-responses') {
+        expect(first.event).toBe('response.created');
+        expect(first.data.response).toMatchObject({ id: 'chatcmpl-id-only', model: 'example-model' });
+      } else {
+        expect(first.event).toBe('message_start');
+        expect(first.data.message).toMatchObject({ id: 'chatcmpl-id-only', model: 'example-model' });
+      }
+      expect(keepAlive(adapter)).not.toBeNull();
+    });
   }
 });

@@ -326,4 +326,13 @@ describe('parallel_tool_calls and a Messages seller or client', () => {
     const historyCall = chat.messages.find((m: Json) => m.role === 'assistant')?.tool_calls?.[0];
     expect(historyCall?.function.name).toBe('search');
   });
+
+  it('does not reserve a plain tool_choice name when no plain tool with that name exists', () => {
+    const { chat } = translate(request(
+      [{ type: 'namespace', name: 'web', tools: [fn('search')] }],
+      { tool_choice: { type: 'function', name: 'search' } },
+    ));
+    expect(toolNames(chat)).toEqual(['search']);
+    expect(chat.tool_choice).toEqual({ type: 'function', function: { name: 'search' } });
+  });
 });

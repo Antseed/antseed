@@ -6433,22 +6433,15 @@ export class BuyerProxy {
             streamingHeaders['content-type'] = streamContentType(streamingHeaders['content-type'])
             if (streamResponseAdapter) clientTracker = new SseStreamTracker(streamingHeaders['content-type'])
             res.writeHead(adaptedStartResponse.statusCode, streamingHeaders)
-            let wroteStartBytes = false
-            if (adaptedStartResponse.body.length > 0) {
-              writeToClient(adaptedStartResponse.body)
-              wroteStartBytes = true
-            }
+            res.flushHeaders()
+            writeToClient(adaptedStartResponse.body)
             // A seller's first SSE bytes can come with the start response (a Messages seller's message_start).
             // A translated stream reads them like any chunk, so its client stream opens now, not at the next chunk.
             if (streamResponseAdapter && startResponse.body.length > 0) {
               for (const adaptedChunk of streamResponseAdapter.adaptChunk({ requestId: startResponse.requestId, data: startResponse.body, done: false })) {
-                if (adaptedChunk.data.length > 0) {
-                  writeToClient(adaptedChunk.data)
-                  wroteStartBytes = true
-                }
+                writeToClient(adaptedChunk.data)
               }
             }
-            if (!wroteStartBytes) res.flushHeaders?.()
             tracker.feed(startResponse.body)
             const adapterKeepAlive = streamResponseAdapter?.keepAlive?.bind(streamResponseAdapter)
             if (adapterKeepAlive) {
