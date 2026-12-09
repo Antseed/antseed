@@ -6,17 +6,111 @@ This project uses selective package publishing. Each release entry lists the pub
 
 ## Unreleased
 
+### Fixed
+
+- Verifier (`@antseed/antseed-verifier`): raise the minimum `@phala/dcap-qvl` version to `0.5.4` to fix [GHSA-hm75-537v-xx2c](https://github.com/Phala-Network/dcap-qvl/security/advisories/GHSA-hm75-537v-xx2c) in TDX quote verification.
+- Node, CLI: the buyer proxy now checks local network interfaces and probes live DHT routing-table nodes on transport failures when it has no fresh proof of connectivity, so a buyer internet drop stops cooling down healthy sellers even in one- or two-seller pools or on pinned routes (without rolling back seller 5xx cooldowns), and a genuinely unreachable seller still cools down after the buyer has been idle for more than ten minutes.
+
+## 2026-12-08 — CLI 0.1.278, Node 0.2.203, Desktop 0.2.110
+
+### Packages
+
+- `@antseed/cli@0.1.278`
+- `@antseed/node@0.2.203`
+- `@antseed/ants@0.1.89`
+- `@antseed/api-adapter@0.1.74`
+- `@antseed/buyer-core@0.1.64`
+- `@antseed/payments@0.1.130`
+- `@antseed/provider-alibaba-video@0.1.23`
+- `@antseed/provider-fal-image@0.1.19`
+- `@antseed/provider-fal-video@0.1.35`
+- `@antseed/provider-runware-image@0.1.5`
+- `@antseed/provider-runware-video@0.1.4`
+- `@antseed/provider-venice-video@0.1.36`
+- `@antseed/web-sdk@0.1.58`
+
+### Desktop
+
+- `@antseed/desktop@0.2.110`
+
+### Fixed
+
+- Gateway, CLI buyer: an API key with a $0 spend limit (on the key, its member or its workspace) can use free sellers again. Every request was refused with `402 spend_limit_reached` before it reached the buyer, free models included. The gateway now holds such a key to free sellers only (every price cap at $0) and, on a verified connection to a buyer advertising `free-only-routing`, admits its non-video requests without holding room under the limit; a key whose routing policy already caps every price at $0 is admitted the same way, even once its budget is spent. If the buyer cannot apply routing policies or predates free-only enforcement, these requests fail closed instead of routing unrestricted. Video creates keep normal spend-limit checks and already-committed video jobs remain retrievable after a limit is lowered to $0. Under free-only price caps the buyer also allows verified zero-cost speech offers, and refuses paid or unknown routing services, image sellers with token charges, and paid unit billing on the protocol a request uses.
+
+## 2026-12-08 — CLI 0.1.277, Desktop 0.2.109
+
+### Packages
+
+- `@antseed/cli@0.1.277`
+- `@antseed/gateway-console@0.1.41`
+
+### Desktop
+
+- `@antseed/desktop@0.2.109`
+
+### Fixed
+
+- Gateway console, CLI: the Rewards page no longer keeps showing "Ready to claim" after a claim went through. The gateway keeps a rewards read for up to 10 minutes and did not drop it when a claim finished, so the page refetched the old amount. The console now asks for a fresh read after a claim (`GET /workspaces/:id/rewards?fresh=1`), which the gateway answers from the chain.
+
+## 2026-12-08 — CLI 0.1.276, Desktop 0.2.108
+
+### Packages
+
+- `@antseed/cli@0.1.276`
+
+### Desktop
+
+- `@antseed/desktop@0.2.108`
+
+### Changed
+
+- CLI seller: `antseed config seller remove-service` now refuses a provider's last service whatever its plugin and the shell's environment, since `seller start` stops on a provider with no services; remove the provider or turn the service off instead. It used to refuse only for plugins that need their services listed, and only when the shell didn't set `ANTSEED_ALLOWED_SERVICES`, and otherwise removed the service with a warning that the seller would start the provider from its environment or its plugin's defaults. The `--skip-prereq-check` help and the prerequisites error now say it skips the on-chain readiness checks only (gas balance, registration, and stake), and that service checks still apply. `scripts/deploy-provider.sh`, which deployed a seller configured only through `ANTSEED_ALLOWED_SERVICES`, is removed. A seller it set up starts again only once its provider and services are in the CLI config: as the user its `antseed-provider` systemd unit runs as, add them with `antseed config seller add-provider <name> --plugin <plugin>` and `antseed config seller add-service <name> <serviceId> --input <usd> --output <usd>` (or its unit prices), and you can then drop the unit's `ANTSEED_ALLOWED_SERVICES` line. After that, update the CLI the way its `--update-only` mode did: run `antseed update` on the server, or install `@antseed/cli@latest` the way it was installed, and restart the seller's service ([Updating](apps/website/docs/reference/commands.md#updating)).
+
+### Fixed
+
+- CLI seller: `antseed seller start --min-settle-delta` now parses its USDC amount exactly, the same way as `buyer deposit` and `buyer withdraw`. It went through a float, so `0.0000004` became 0 base units (a settle for every delta), `5abc` became 5 USDC, `1e3` became 1000 USDC and a seventh decimal was rounded; `0`, `abc` and `0,5` fell back to the default without a word. A value that is not a positive amount with at most 6 decimals now stops the start with an error.
+
+## 2026-12-08 — CLI 0.1.275, Node 0.2.202
+
+### Packages
+
+- `@antseed/cli@0.1.275`
+- `@antseed/node@0.2.202`
+- `@antseed/ants@0.1.88`
+- `@antseed/api-adapter@0.1.73`
+- `@antseed/buyer-core@0.1.63`
+- `@antseed/connected-apps@0.1.17`
+- `@antseed/payments@0.1.129`
+- `@antseed/protocol@0.1.23`
+- `@antseed/provider-alibaba-video@0.1.22`
+- `@antseed/provider-anthropic@0.1.68`
+- `@antseed/provider-claude-code@0.1.68`
+- `@antseed/provider-claude-oauth@0.1.74`
+- `@antseed/provider-core@0.2.74`
+- `@antseed/provider-fal-image@0.1.18`
+- `@antseed/provider-fal-video@0.1.34`
+- `@antseed/provider-local-llm@0.1.68`
+- `@antseed/provider-openai@0.2.67`
+- `@antseed/provider-openai-responses@0.1.63`
+- `@antseed/provider-runware-image@0.1.4`
+- `@antseed/provider-runware-video@0.1.3`
+- `@antseed/provider-typesafe@0.1.20`
+- `@antseed/provider-venice-video@0.1.35`
+- `@antseed/web-sdk@0.1.57`
+
 ### Changed
 
 - CLI: a seller whose streamed answer ends without its protocol's end signal (no finish reason or end marker, and no error event) is no longer counted as having answered. The buyer proxy counts it against the seller like a broken stream: automatic routing moves away from a seller that cuts answers off, an automatically routed chat no longer takes that seller as its route, and telemetry and the buyer's router plugin see the request as failed.
 
 ### Fixed
 
+- CLI buyer (`@antseed/cli`, and the gateway through it): a video job submitted under a service name the seller does not use itself (a pinned `peer@alias`, or a catalog id that merges sellers' differently named services, such as `video-model-text-to-video` for a seller's `vendor/video-model/text-to-video`) is now retrieved from the service the seller actually accepted it under. The buyer saved the job's route under the requested name, so every later retrieve failed at once with 502 `seller_unreachable` (`video_download_failed`) without reaching the seller, and the job was never delivered. A job already saved under the alias still fails until it is repaired.
+- Provider plugins (`@antseed/provider-core`): a seller no longer forwards the buyer's `User-Agent` to its upstream. Unless the plugin supplies its own `User-Agent` via `extraHeadersProvider`, `extraHeaders`, or `defaultHeaders`, `HttpRelay` names none, so the upstream sees Node's default (`node`) and nothing about the buyer's client or Antseed. The testing-only `claude-code` and `openai-responses` plugins still send a Claude Code (`claude-cli/...`) or Codex (`codex...`) buyer's own `User-Agent`, since those logins belong to that app and Anthropic rejects newer models by the Claude Code version in it; any other buyer `User-Agent` is dropped there too. An upstream behind Cloudflare bot protection could refuse a buyer's script client (such as `Python-urllib`) with HTTP 403 while other clients succeeded. This reaches sellers once their provider plugins are republished with the new `@antseed/provider-core`.
+- Node (`@antseed/node`): when an upstream 403 is a Cloudflare block (`error code: 1xxx`, Cloudflare's error or challenge page, or its JSON error with `cloudflare_error`), the seller log names Cloudflare's refusal with reason `blocked` instead of `account`; the buyer still receives the same 503 `upstream_unavailable` response. This reaches sellers with the next `@antseed/node` release.
 - Sellers (`@antseed/node`, CLI): a seller no longer closes a buyer's channel because a top-up it sent was reported as dropped or replaced although it landed on chain. Before treating such a top-up as failed, the seller reads the channel; when it is active, not asked to close and its deposit holds the new amount, the seller takes the new ceiling from the chain and keeps serving. A deposit still short of the new amount is read once more about 2 seconds later, since the RPC node that answered may be a block behind. Otherwise, or when the read fails, it blocks and closes the channel as before.
 - Payment channels (`@antseed/node`, `@antseed/buyer-core`): a payment channel's stored deadline now follows the latest reserve. The channel store kept the deadline from the channel's opening, so the buyer's channel list API (`GET /_antseed/channels`) returned that deadline after a top-up had extended it, and the gateway console could call a channel expired while a re-signed opening reserve could still land. A header passed in `x-antseed-spending-auth` sets the stored deadline only when it is the buyer's own signed ReserveAuth over that deadline; any other keeps the stored one. A seller that learns of a landed top-up from the chain (after a restart, or when its receipt was missed) now stores the chain's new deadline with the new ceiling, and at its next start it corrects the deadline of a channel topped up before this release.
 - CLI buyer (`@antseed/cli`, `@antseed/buyer-core`, `@antseed/node`, and the desktop and gateway through it): seller first-token timing now starts when the answered attempt goes out, so 402 payment negotiation and channel opening no longer count against a seller or lock it out of routing. An attempt sent while a seller's opening reserve is still unconfirmed still counts as a success and contributes streaming speed, without updating first-token time. The seller-specific failover deadline pauses during 402 negotiation and restarts on each attempt (including untimed attempts).
 - CLI: a seller cooling down no longer has its cooldown cleared by a server error (5xx) or seller timeout (408). Any pinned or failover request that reached a cooling seller and got a 5xx used to wipe its cooldown, so automatic routing went back to a seller that was still failing. Server errors and 408s still record that the buyer reached the seller, without releasing its cooldown; only a healthy or client-error response (such as 2xx, 400, 402 or 429) clears it. A failure while a cooldown is still live also continues the seller's failure streak even after the 5-minute failure window, so a cooldown of up to 8 minutes is no longer cut short by the seller's next error.
-- Node, CLI: the buyer proxy now checks local network interfaces and probes live DHT routing-table nodes on transport failures when it has no fresh proof of connectivity, so a buyer internet drop stops cooling down healthy sellers even in one- or two-seller pools or on pinned routes (without rolling back seller 5xx cooldowns), and a genuinely unreachable seller still cools down after the buyer has been idle for more than ten minutes.
 
 ## 2026-12-07 — Desktop 0.2.107
 
