@@ -32,13 +32,20 @@ function assertOutsideFailureAndTeamWarning(files, refs, expected, label) {
 const messages = (findings) => findings.map((f) => f.message);
 const changed = (path, status = 'modified') => ({ path, status, added: [] });
 
-/** A pnpm lockfile: the document that pins pnpm, then the dependency tree with the given `packages` entries. */
-const lockfile = (pnpm, packages = "  a@1.0.0:\n    resolution: {integrity: sha512-a}\n") => [
+/** The first document of a pnpm lockfile, which pins pnpm and config dependencies. */
+const pinningDocument = (pnpm) => [
   '---', "lockfileVersion: '9.0'", '', 'importers:', '', '  .:', '    configDependencies: {}',
   '    packageManagerDependencies:', '      pnpm:', `        specifier: ${pnpm}`, `        version: ${pnpm}`, '',
   'packages:', '', `  pnpm@${pnpm}:`, `    resolution: {integrity: sha512-pnpm-${pnpm}}`, '',
+].join('\n');
+
+/** The second document of a pnpm lockfile, with the given `packages` entries. */
+const dependencyDocument = (packages = "  a@1.0.0:\n    resolution: {integrity: sha512-a}\n") => [
   '---', "lockfileVersion: '9.0'", '', 'packages:', '', packages,
 ].join('\n');
+
+/** A pnpm lockfile: the document that pins pnpm, then the dependency tree with the given `packages` entries. */
+const lockfile = (pnpm, packages) => `${pinningDocument(pnpm)}\n${dependencyDocument(packages)}`;
 
 test('annotations keep the path and message of a finding inside one workflow command', () => {
   assert.equal(annotation('warning', { path: 'a.ts', line: 3, message: 'starts a process' }), '::warning file=a.ts,line=3::starts a process');
@@ -329,7 +336,7 @@ test('a change to the lockfile document that pins pnpm fails for outside authors
   for (const [head, status] of [
     [lockfile('11.27.0'), 'modified'],                               // another pnpm version
     [base.replace('configDependencies: {}', 'configDependencies:\n      pnpm-plugin-example:\n        specifier: 1.0.0\n        version: 1.0.0'), 'modified'],
-    [base.slice(base.indexOf('---', 3)), 'modified'],                 // the pinning document removed
+    [dependencyDocument(), 'modified'],                                  // the pinning document removed
     [null, 'deleted'],
   ]) {
     assert.deepEqual(check(true, head, status).failures, [{ path: 'pnpm-lock.yaml', message }]);
@@ -378,7 +385,7 @@ test('a lockfile the guard cannot read, or YAML in it that pnpm could read diffe
     ['packages: [\n', "can't be read, so where its packages come from can't be checked"],
     ['...\n', "can't be read, so where its packages come from can't be checked"],   // no document, an error on the stream
     ['', "can't be read, so where its packages come from can't be checked"],
-    [`${base.slice(0, base.indexOf('---', 3))}---\n- not-a-mapping\n`, "can't be read, so where its packages come from can't be checked"],
+    [`${pinningDocument('12.26.0')}\n---\n- not-a-mapping\n`, "can't be read, so where its packages come from can't be checked"],
     [`${base}\n---\nlockfileVersion: '9.0'\n`, 'uses more than two YAML documents, which pnpm could read differently from this check'],
     [lockfile('12.26.0', '  a@1.0.0:\n    resolution: &r {integrity: sha512-a}\n\n  b@1.0.0:\n    resolution: *r\n'),
       'uses an anchor, an alias, which pnpm could read differently from this check'],

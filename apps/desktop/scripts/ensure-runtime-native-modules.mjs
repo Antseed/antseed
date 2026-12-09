@@ -5,7 +5,7 @@ import { existsSync, readFileSync, writeFileSync } from 'node:fs';
 import { createRequire } from 'node:module';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { rebuildNativeModule } from '../../../packages/node/scripts/resolve-npm-cli.mjs';
+import { rebuildNativeModule } from '../../../packages/node/scripts/rebuild-native-module.mjs';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);

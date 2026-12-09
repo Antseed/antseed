@@ -14,9 +14,10 @@
 //     workspace file, pnpm lockfile, package.yaml/package.json5 or binding.gyp anywhere but the root workspace file
 //     and lockfile; the pnpm version or a runtime pnpm downloads changed, or unset by deleting or renaming away a
 //     package.json; a change to the lockfile's first document (the pnpm version and config dependencies it pins);
-//     and YAML in the workspace file that another parser could read differently (anchors, aliases, merge keys,
-//     tags, duplicate keys, directives, more than one document, line breaks other than a newline and control
-//     characters).
+//     and YAML that another parser could read differently (anchors, aliases, merge keys, tags, duplicate keys,
+//     directives, extra documents, line breaks other than a newline and control characters). Unreadable or ambiguous
+//     workspace YAML fails for outside authors and warns for team authors; unreadable or ambiguous root lockfile YAML
+//     fails for every author.
 // It WARNS, for a maintainer to read, on changes to sensitive paths (CI, agent instructions, install and build
 // tooling, contracts, dependencies) and on added lines that look like hidden behavior (eval, child_process,
 // long encoded strings). For an author on the team, the outside-author failures above are warnings too. A warning
@@ -223,6 +224,12 @@ export function workspaceSettingChanges(before, after) {
 /** The registry's tarball URL for a package name and version. */
 const registryTarball = (name, version) => `${ALLOWED_REGISTRY}${name}/-/${name.split('/').pop()}-${version}.tgz`;
 
+/** Why a tarball URL does not match the registry's canonical URL for a package, or undefined. */
+function tarballProblem(id, match, actual, shown = actual) {
+  const expected = registryTarball(match[1], match[2]);
+  return actual !== expected ? `fetches ${id} from ${shown}, not the registry's ${expected}` : undefined;
+}
+
 /** Why one lockfile package entry is not a registry package fetched by its own name and version, or undefined. */
 function registryEntryProblem(id, entry) {
   const match = id.match(REGISTRY_KEY);
@@ -235,9 +242,7 @@ function registryEntryProblem(id, entry) {
   if (typeof integrity !== 'string' || !integrity) return `has no integrity for ${id}`;
   const tarball = resolution.get('tarball');
   if (tarball === undefined) return undefined;
-  const expected = registryTarball(match[1], match[2]);
-  if (tarball !== expected) return `fetches ${id} from ${tarball === '' ? 'an empty URL' : tarball}, not the registry's ${expected}`;
-  return undefined;
+  return tarballProblem(id, match, tarball, tarball === '' ? 'an empty URL' : tarball);
 }
 
 /** Lockfile packages that don't come from the npm registry by their own name and version. pnpm fetches a package
@@ -267,8 +272,8 @@ export function npmLockfileEntries(path, lock) {
     const id = `${key.replace(/^(.*\/)?node_modules\//, '')}@${entry?.version}`;
     const match = key.startsWith('node_modules/') ? id.match(REGISTRY_KEY) : null;
     if (!match) { out.push({ path, message: `has "${key}", which is not a registry package name and version` }); continue; }
-    const expected = registryTarball(match[1], match[2]);
-    if (entry.resolved !== expected) out.push({ path, message: `fetches ${id} from ${entry.resolved ?? 'no URL'}, not the registry's ${expected}` });
+    const problem = tarballProblem(id, match, entry.resolved, entry.resolved ?? 'no URL');
+    if (problem) out.push({ path, message: problem });
     else if (typeof entry.integrity !== 'string' || !entry.integrity) out.push({ path, message: `has no integrity for ${id}` });
   }
   return out;

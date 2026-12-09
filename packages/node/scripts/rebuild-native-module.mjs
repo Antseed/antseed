@@ -9,7 +9,7 @@ function windowsNpmCliCandidates(dir) {
   ];
 }
 
-export function resolveNpmCli() {
+function resolveNpmCli() {
   // Only npm's own CLI: pnpm 12 sets npm_execpath to its native executable, which is not a Node script.
   const envNpmExecPath = process.env.npm_execpath;
   if (envNpmExecPath && path.basename(envNpmExecPath) === 'npm-cli.js' && existsSync(envNpmExecPath)) {
