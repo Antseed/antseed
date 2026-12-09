@@ -872,7 +872,7 @@ test('gateway routing policy limits which sellers and models the router may reco
   const dispatch = (requestPolicy: unknown) => (proxy as any)._dispatchViaModelRouter(makeProxyResponse(), {
     request, requiredParameters: [], requestPolicy, signal: new AbortController().signal,
     conversationIdentity: null, routingConversationKey: null, isTitleTurn: false,
-  }, chatRouterSelection('a', 5))
+  }, chatRouterSelection('a', 5), peers)
   await dispatch(null)
   await dispatch({ allowedPeerIds: [peers[1]!.peerId], allowedModels: ['model-b'] })
   assert.equal(offered[0]!.length, 6)
@@ -1628,6 +1628,28 @@ test('native video retrieves use the buyer identity that created the job', async
     { path: '/api/v1/video/queue', identity: 'team-a' },
     { path: '/api/v1/video/retrieve', identity: 'team-a' },
   ])
+})
+
+test('native video retrieves pin the seller service id even when the job was created under an alias', async () => {
+  const peer = makePeer('a', ['fal'])
+  peer.providerServiceApiProtocols = { fal: { services: { 'vendor/video-model/text-to-video': ['fal-video'] } } }
+  const proxy = makeBuyerProxyWithPeers([peer], [peer], permissiveRouter())
+  ;(proxy as any)._persistResourceRoutes = async () => {}
+  const pinned: Array<{ path: string; service: string | undefined }> = []
+  ;(proxy as any)._node.sendRequest = async (_peer: PeerInfo, request: SerializedHttpRequest) => {
+    pinned.push({ path: request.path, service: request.headers['x-antseed-service'] })
+    return { requestId: request.requestId, statusCode: 200, headers: { 'content-type': 'application/json' }, body: Buffer.from(JSON.stringify({ request_id: 'job' })) }
+  }
+  ;(proxy as any)._node.sendRequestStream = async (_peer: PeerInfo, request: SerializedHttpRequest) => {
+    pinned.push({ path: request.path, service: request.headers['x-antseed-service'] })
+    return { requestId: request.requestId, statusCode: 200, headers: { 'content-type': 'application/json' }, body: Buffer.from(JSON.stringify({ status: 'PROCESSING' })) }
+  }
+  const queued = await invokeProxy(proxy, makeProxyRequest({ path: '/fal/v1/video/queue', body: { model: `${peer.peerId}@video-model-text-to-video`, prompt: 'cat' } }))
+  assert.equal(queued.statusCode, 200, queued.body)
+  const status = await invokeProxy(proxy, makeProxyRequest({ method: 'POST', path: '/fal/v1/video/retrieve', body: { model: `${peer.peerId}@video-model-text-to-video`, request_id: 'job' } }))
+  assert.equal(status.statusCode, 200, status.body)
+  assert.equal(pinned[1]?.path, '/fal/v1/video/retrieve')
+  assert.equal(pinned[1]?.service, 'vendor/video-model/text-to-video')
 })
 
 test('a video create passes the caller spend cap to the buyer and never to the seller', async () => {
@@ -2427,12 +2449,12 @@ test('automatic routing skips a model the seller announces as failing, and a pin
   healthyPeer.providerPricing = { openai: { defaults: { inputUsdPerMillion: 2, outputUsdPerMillion: 2 }, services: { 'gpt-6-sol': { inputUsdPerMillion: 2, outputUsdPerMillion: 2 } } } }
   healthyPeer.providerServiceApiProtocols = { openai: { services: { 'gpt-6-sol': ['openai-chat-completions'] } } }
 
-  const strict = selectCandidatePeersForRouting([failingPeer, healthyPeer], 'openai-chat-completions', 'gpt-6-sol', null, 'strict')
+  const strict = selectCandidatePeersForRouting([failingPeer, healthyPeer], 'openai-chat-completions', 'gpt-6-sol', null, { serviceFilterMode: 'strict' })
   assert.deepEqual(strict.candidatePeers.map((peer) => peer.peerId), [healthyPeer.peerId])
   // Model-only requests are ranked from a strict plan per peer, which a failing model never gets.
-  assert.equal(resolvePeerRoutePlan(failingPeer, null, 'gpt-6-sol', null, 'strict'), null)
-  assert.equal(resolvePeerRoutePlan(healthyPeer, null, 'gpt-6-sol', null, 'strict')?.serviceId, 'gpt-6-sol')
-  const pinned = selectCandidatePeersForRouting([failingPeer], 'openai-chat-completions', 'gpt-6-sol', null, 'lenient')
+  assert.equal(resolvePeerRoutePlan(failingPeer, null, 'gpt-6-sol', null, { serviceFilterMode: 'strict' }), null)
+  assert.equal(resolvePeerRoutePlan(healthyPeer, null, 'gpt-6-sol', null, { serviceFilterMode: 'strict' })?.serviceId, 'gpt-6-sol')
+  const pinned = selectCandidatePeersForRouting([failingPeer], 'openai-chat-completions', 'gpt-6-sol', null, { serviceFilterMode: 'lenient' })
   assert.equal(pinned.routePlanByPeerId.get(failingPeer.peerId)?.serviceId, 'gpt-6-sol')
 })
 
@@ -2447,11 +2469,11 @@ test('a pinned request prefers the provider whose health check passes, even when
     openrouter: { services: { 'gpt-6-sol': ['openai-chat-completions'] } },
   }
   peer.providerServiceHealth = { openai: { services: { 'gpt-6-sol': { status: 'failing', reason: 'timeout' } } } }
-  assert.equal(resolvePeerRoutePlan(peer, 'openai-chat-completions', 'gpt-6-sol', null, 'lenient')?.provider, 'openrouter')
-  assert.equal(resolvePeerRoutePlan(peer, null, 'gpt-6-sol', null, 'lenient')?.provider, 'openrouter')
+  assert.equal(resolvePeerRoutePlan(peer, 'openai-chat-completions', 'gpt-6-sol', null, { serviceFilterMode: 'lenient' })?.provider, 'openrouter')
+  assert.equal(resolvePeerRoutePlan(peer, null, 'gpt-6-sol', null, { serviceFilterMode: 'lenient' })?.provider, 'openrouter')
   // With only failing providers left, the pin still reaches the seller.
   peer.providerServiceHealth.openrouter = { services: { 'gpt-6-sol': { status: 'failing' } } }
-  assert.equal(resolvePeerRoutePlan(peer, 'openai-chat-completions', 'gpt-6-sol', null, 'lenient')?.provider, 'openai')
+  assert.equal(resolvePeerRoutePlan(peer, 'openai-chat-completions', 'gpt-6-sol', null, { serviceFilterMode: 'lenient' })?.provider, 'openai')
   assert.deepEqual(findFailingServiceOffers([peer], 'gpt-6-sol').map((offer) => offer.provider).sort(), ['openai', 'openrouter'])
   assert.deepEqual(findFailingServiceOffers([peer], 'other-model'), [])
 })
@@ -2471,10 +2493,10 @@ test('selectCandidatePeersForRouting in lenient mode keeps a peer whose advertis
     },
   }
 
-  const strict = selectCandidatePeersForRouting([peer], 'anthropic-messages', 'claude-4', null, 'strict')
+  const strict = selectCandidatePeersForRouting([peer], 'anthropic-messages', 'claude-4', null, { serviceFilterMode: 'strict' })
   assert.equal(strict.candidatePeers.length, 0, 'strict mode should drop the peer on service mismatch')
 
-  const lenient = selectCandidatePeersForRouting([peer], 'anthropic-messages', 'claude-4', null, 'lenient')
+  const lenient = selectCandidatePeersForRouting([peer], 'anthropic-messages', 'claude-4', null, { serviceFilterMode: 'lenient' })
   assert.equal(lenient.candidatePeers.length, 1, 'lenient mode should keep the peer on service mismatch')
   const plan = lenient.routePlanByPeerId.get(peer.peerId)
   assert.ok(plan, 'expected a route plan for the lenient-kept peer')
@@ -2503,7 +2525,7 @@ test('selectCandidatePeersForRouting in lenient mode prefers exact service match
     'openai-chat-completions',
     'llama',
     null,
-    'lenient',
+    { serviceFilterMode: 'lenient' },
   )
 
   assert.equal(result.candidatePeers.length, 1)
@@ -4641,9 +4663,9 @@ test('pinned proxy request dispatches when stale metadata misses the requested m
 test('a pinned request naming a provider its peer does not announce uses the peer\'s own provider', () => {
   const pinnedPeer = makePeer('a', ['local-llm'])
   pinnedPeer.providerServiceApiProtocols = { 'local-llm': { services: { llama: ['openai-chat-completions'] } } }
-  const plan = resolvePeerRoutePlan(pinnedPeer, 'openai-chat-completions', 'llama', 'openai', 'lenient')
+  const plan = resolvePeerRoutePlan(pinnedPeer, 'openai-chat-completions', 'llama', 'openai', { serviceFilterMode: 'lenient' })
   assert.equal(plan?.provider, 'local-llm')
-  assert.equal(resolvePeerRoutePlan(pinnedPeer, 'openai-chat-completions', 'llama', 'openai', 'strict'), null)
+  assert.equal(resolvePeerRoutePlan(pinnedPeer, 'openai-chat-completions', 'llama', 'openai', { serviceFilterMode: 'strict' }), null)
 })
 
 test('pinned proxy request reports protocol or service mismatch when provider is available', async () => {

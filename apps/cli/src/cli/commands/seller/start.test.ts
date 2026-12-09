@@ -28,6 +28,7 @@ test('media runtime configuration maps each seller endpoint to its credentials a
     }
   }
 });
+import { DEFAULT_MIN_SETTLE_DELTA_STR } from '@antseed/node/payments';
 import { createDefaultConfig } from '../../../config/defaults.js';
 import { resolveEffectiveSellerConfig } from '../../../config/effective.js';
 import { requireCryptoConfig, resolveBaseFallbackRpcUrls, resolveBaseRpcUrlOverride } from '../../payment-utils.js';
@@ -48,6 +49,7 @@ import {
   mergeSellerRuntimeEnv,
   parseOptionalNonNegativeIntegerEnv,
   parseOptionalPositiveIntegerEnv,
+  resolveMinSettleDelta,
   restartSupervisor,
   selectSellerProviderNames,
   summarizeUnreachableRpc,
@@ -483,6 +485,26 @@ test('parseOptionalNonNegativeIntegerEnv accepts 0 and positive integer env valu
   assert.equal(parseOptionalNonNegativeIntegerEnv(undefined), undefined);
   assert.equal(parseOptionalNonNegativeIntegerEnv('-1'), undefined);
   assert.equal(parseOptionalNonNegativeIntegerEnv('30m'), undefined);
+});
+
+test('resolveMinSettleDelta parses --min-settle-delta exactly and rejects amounts it cannot represent', () => {
+  assert.equal(resolveMinSettleDelta('0.002', undefined), '2000');
+  assert.equal(resolveMinSettleDelta(' 1.5 ', '9'), '1500000');
+  assert.equal(resolveMinSettleDelta('.5', undefined), '500000');
+  // Without the flag the config's base-unit string applies, then the node default.
+  assert.equal(resolveMinSettleDelta(undefined, '7000'), '7000');
+  assert.equal(resolveMinSettleDelta(undefined, undefined), DEFAULT_MIN_SETTLE_DELTA_STR);
+  // Excess precision is rejected rather than rounded, even below one base unit (rounded to 0, it
+  // would settle every delta); trailing text, a decimal comma and exponent notation were read as
+  // the number before them; a value that is not an amount fell back to the default without a word.
+  for (const amount of ['0.0000004', '0.0025005', '5abc', '0,5', '1e3', 'abc']) {
+    assert.throws(
+      () => resolveMinSettleDelta(amount, undefined),
+      /at most 6 decimals/,
+      `should reject ${JSON.stringify(amount)}`,
+    );
+  }
+  assert.throws(() => resolveMinSettleDelta('0', undefined), /^Error: Amount must be a positive number\.$/);
 });
 
 test('isPublicRpcUrl detects built-in public Base RPC endpoints', () => {

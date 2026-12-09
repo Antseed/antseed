@@ -444,7 +444,7 @@ export function isImageEditPath(path: string): boolean {
   return path.split('?')[0]?.toLowerCase() === '/v1/images/edits';
 }
 
-interface MultipartPart {
+export interface MultipartPart {
   name: string;
   /** Whether the part names a filename (a file part). */
   isFile: boolean;
@@ -454,7 +454,7 @@ interface MultipartPart {
 }
 
 /** Calls `visit` for each part of a multipart/form-data body; false when the content type names no boundary. */
-function forEachMultipartPart(
+export function forEachMultipartPart(
   body: Uint8Array,
   contentType: string | undefined,
   visit: (part: MultipartPart) => void,

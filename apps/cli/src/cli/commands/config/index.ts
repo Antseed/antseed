@@ -584,35 +584,25 @@ async function setRoleScopedValue(
  * Applies `edit` to the config's seller providers, refuses it as `assertNoNewSellerServiceProblems` does (an invalid config
  * too), and saves it. Returns the warnings about the edit, to print after reporting it.
  */
-async function saveSellerProvidersEdit(configPath: string, config: AntseedConfig, edit: (providers: AntseedConfig['seller']['providers']) => string[] | void): Promise<string[]> {
+async function saveSellerProvidersEdit(configPath: string, config: AntseedConfig, edit: (providers: AntseedConfig['seller']['providers']) => void): Promise<string[]> {
   const before = structuredClone(config.seller.providers);
-  const editWarnings = edit(config.seller.providers) ?? [];
+  edit(config.seller.providers);
   assertValidConfig(config);
   const warnings = assertNoNewSellerServiceProblems(before, config.seller.providers);
   await saveConfig(configPath, config);
-  return [...editWarnings, ...warnings];
+  return warnings;
 }
 
 /**
- * Removes a provider's service, and returns warnings about it. With its last service gone, a provider takes its services
- * from the seller environment's `ANTSEED_ALLOWED_SERVICES`, or its plugin's default: one whose plugin needs its services
- * listed and priced (unit-priced plugins) has neither unless that variable is set, and the seller would stop with it, so
- * that removal is refused when this shell doesn't set it either, and warned about otherwise. `env` stands in for the
- * seller's environment.
+ * Removes a provider's service. Its last service is refused, whatever the plugin and the environment: `seller start`
+ * stops on a provider with no services, so the provider is removed or the service turned off instead.
  */
-export function removeSellerService(providers: AntseedConfig['seller']['providers'], providerName: string, serviceId: string, env: NodeJS.ProcessEnv = process.env): string[] {
-  const provider = providers[providerName];
-  const services = provider?.services ?? {};
-  const last = Object.keys(services).length === 1 && Object.hasOwn(services, serviceId);
-  const listed = requiredUnitBillingProtocol(provider?.plugin?.trim() ?? '') !== undefined;
-  if (last && listed && !env['ANTSEED_ALLOWED_SERVICES']?.trim()) {
-    throw new Error(`${serviceId} is the last service of ${providerName}, whose plugin starts only with its services listed, and the seller does not start with it empty. Remove the provider (antseed config seller remove-provider ${providerName}), or turn the service off (antseed config seller set providers.${providerName}.services.${serviceId}.enabled false)`);
+export function removeSellerService(providers: AntseedConfig['seller']['providers'], providerName: string, serviceId: string): void {
+  const services = providers[providerName]?.services ?? {};
+  if (Object.keys(services).length === 1 && Object.hasOwn(services, serviceId)) {
+    throw new Error(`${serviceId} is the last service of ${providerName}, and the seller does not start a provider with no services. Remove the provider (antseed config seller remove-provider ${providerName}), or turn the service off (antseed config seller set providers.${providerName}.services.${serviceId}.enabled false)`);
   }
   delete services[serviceId];
-  if (!last) return [];
-  return [listed
-    ? `${providerName} has no services left: the seller starts it only if its own environment sets ANTSEED_ALLOWED_SERVICES (and prices them), as this shell does`
-    : `${providerName} has no services left: its plugin starts with its default services or the seller environment's ANTSEED_ALLOWED_SERVICES`];
 }
 
 /** Saves one validated config value (only this key changes in the file) and reports it, with any warnings about it. */
