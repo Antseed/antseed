@@ -713,7 +713,7 @@ export function mapFinishReasonToAnthropicStopReason(value: unknown): string | n
  */
 export function splitSseBlocks(buffer: string): { blocks: string[]; remainder: string } {
   // A line ends at CRLF, LF or CR.
-  const blocks = buffer.replaceAll('\r\n', '\n').replaceAll('\r', '\n').split('\n\n');
+  const blocks = buffer.replace(/\r\n?/g, '\n').split('\n\n');
   const tail = blocks.pop() ?? '';
   // A CR at the very end has ended its line, but it may be half of a CRLF whose
   // LF is in the next chunk, so it stays a CR until that chunk arrives.

@@ -79,11 +79,10 @@ export function usageCost(price = {}, { prompt = 0, completion = 0, images = 0 }
  * `random` only seeds the mock: each request draws from its own stream keyed by tag and attempt, so what a request
  * gets does not depend on the order concurrent requests arrive in. The ledger records the drawn `latencyMs`.
  *
- * `compactSse` writes SSE lines with no space after the colon (`data:{...}`), which the standard allows.
  * `reasoningEfforts` (`{ model: ['low', ...] }`) lists those models' reasoning levels in `/v1/models` the way xAI
  * does (`capabilities.reasoning_effort`); every other model is listed without levels.
  */
-export async function startMock({ models, label = 'mock', latencyMs = 0, usage = 'fixed', latencyRangeMs = [50, 3000], outTokens = [100, 4000], fault500Rate = 0, disconnectRate = 0, compactSse = false, pricing = {}, reasoningEfforts = {}, random = Math.random }) {
+export async function startMock({ models, label = 'mock', latencyMs = 0, usage = 'fixed', latencyRangeMs = [50, 3000], outTokens = [100, 4000], fault500Rate = 0, disconnectRate = 0, pricing = {}, reasoningEfforts = {}, random = Math.random }) {
   const png = await readFile(FIXTURE_PNG);
   const state = { latencyMs, faults: { fault500Rate, disconnectRate }, requests: [], deliveries: new Map(), active: 0, maxActive: 0 };
   const known = new Set(models);
@@ -118,14 +117,13 @@ export async function startMock({ models, label = 'mock', latencyMs = 0, usage =
     const id = `chatcmpl-${tag}`;
     const created = Math.floor(Date.now() / 1000);
     // One Chat Completions stream chunk, for every streamed answer below.
-    const dataField = compactSse ? 'data:' : 'data: ';
-    const chunk = (choices, usageChunk = null) => `${dataField}${JSON.stringify({ id, object: 'chat.completion.chunk', created, model: body.model, choices, usage: usageChunk })}\n\n`;
+    const chunk = (choices, usageChunk = null) => `data: ${JSON.stringify({ id, object: 'chat.completion.chunk', created, model: body.model, choices, usage: usageChunk })}\n\n`;
     // Ends every streamed answer below: its finish frame, usage only when the request asks for it (as the OpenAI spec
     // says), and the end marker.
     const finishStream = (finishReason, usage = usageBody) => {
       response.write(chunk([{ index: 0, delta: {}, finish_reason: finishReason }]));
       if (reportsUsage && body.stream_options?.include_usage === true) response.write(chunk([], usage));
-      response.end(`${dataField}[DONE]\n\n`);
+      response.end('data: [DONE]\n\n');
       entry.status = 'ok';
     };
     // Opens every streamed answer below once `waitMs` has passed, with its tool calls counted in the ledger: false

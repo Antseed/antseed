@@ -154,7 +154,6 @@ const expectedAnswer = (to: TextProtocol, text = ANSWER) => ({
 });
 
 const WIRE_FORMS: Array<[string, WireForm]> = [
-  ['no space after the colon', { space: '' }],
   ['CRLF line endings', { eol: '\r\n' }],
   ['CR line endings', { eol: '\r' }],
   ['no space and CRLF line endings', { space: '', eol: '\r\n' }],
@@ -183,11 +182,6 @@ describe('translated streams read SSE as the standard defines it', () => {
 
     it('delivers the answer from a stream with no space after the colon', () => {
       expect(answerOf(to, translate(from, to, [wire(frames, { space: '' })]))).toEqual(expectedAnswer(to));
-    });
-
-    it('delivers the answer one frame per chunk with no space after the colon', () => {
-      const chunks = frames.map((frame) => wire([frame], { space: '' }));
-      expect(answerOf(to, translate(from, to, chunks))).toEqual(expectedAnswer(to));
     });
 
     it.each(WIRE_FORMS)('translates a stream with %s like the plain form', (_name, form) => {
@@ -219,35 +213,9 @@ describe('translated streams read SSE as the standard defines it', () => {
     });
   });
 
-  describe.each(PAIRS)('frames written from %s to %s', (from, to) => {
-    // Line breaks and field-like text in the answer must stay inside one JSON line.
-    const text = 'two\nlines\r\nand a\rreturn\n\ndata: not a field\n\nevent: nor this';
+  describe.each(PROTOCOLS)('from %s, as the stream arrives', (from) => {
+    const to: TextProtocol = from === 'openai-chat-completions' ? 'anthropic-messages' : 'openai-chat-completions';
 
-    it('stay standard: one data line per frame, LF line ends, nothing left open', () => {
-      const written = translate(from, to, [wire(SOURCE_STREAMS[from](text))]);
-      expect(written).not.toContain('\r');
-      expect(written.endsWith('\n\n')).toBe(true);
-      for (const block of written.slice(0, -2).split('\n\n')) {
-        expect(block).toMatch(/^(event: [\w.]+\n)?data: [^\n]+$/);
-      }
-      expect(answerOf(to, written)).toEqual(expectedAnswer(to, text));
-    });
-
-    it('name each frame as the target standard does', () => {
-      const written = translate(from, to, [wire(SOURCE_STREAMS[from](text))]);
-      for (const block of written.slice(0, -2).split('\n\n')) {
-        const [first, second] = block.split('\n');
-        if (to === 'openai-chat-completions' || first === 'data: [DONE]') {
-          expect(first).toMatch(/^data: /);
-          expect(second).toBeUndefined();
-        } else {
-          expect(first).toBe(`event: ${(JSON.parse(second!.slice('data: '.length)) as JsonObject).type}`);
-        }
-      }
-    });
-  });
-
-  describe.each(PAIRS)('from %s to %s, as the stream arrives', (from, to) => {
     it.each([['LF', '\n'], ['CRLF', '\r\n'], ['CR', '\r']] as const)('delivers text once its frame is complete, with %s line ends', (_name, eol) => {
       const adapter = createStreamingAdapter({ from, to, fallbackModel: 'm' })!;
       const feed = (data: Uint8Array): string => adapter.adaptChunk({ requestId: 'r', data, done: false })

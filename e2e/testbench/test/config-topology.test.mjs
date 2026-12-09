@@ -198,7 +198,6 @@ describe('topology', () => {
     assert.throws(() => normalizeTopology({ sellers: Array.from({ length: MAX_SELLERS + 1 }, (_, i) => ({ id: `s${i}` })) }, source), /At most/);
     assert.throws(() => normalizeTopology({ sellers: [{ id: 'Bad Id' }] }, source), /Invalid seller id/);
     assert.throws(() => normalizeTopology({ sellers: [{ id: 'a', mock: { latencyMs: -1 } }] }, source), /latencyMs/);
-    assert.throws(() => normalizeTopology({ sellers: [{ id: 'a', mock: { compactSse: 'yes' } }] }, source), /compactSse/);
     assert.throws(() => normalizeTopology({ sellers: [{ id: 'a', mock: { reasoningEfforts: ['high'] } }] }, source), /mock.reasoningEfforts must map model ids/);
     assert.throws(() => normalizeTopology({ sellers: [{ id: 'a', mock: { reasoningEfforts: { m: [] } } }] }, source), /mock.reasoningEfforts.m must be a non-empty list/);
     assert.throws(() => normalizeTopology({ buyer: { peerRefreshIntervalMs: 500 } }, source), /peerRefreshIntervalMs must be 1000-3600000/);
@@ -231,7 +230,6 @@ describe('topology', () => {
       'chain.blockTimeSec': { chain: { blockTimeSec: 3 } },
       'sellers.0.mock.latencyMs': { sellers: [{ id: 'seller', mock: { latencyMs: 250 } }] },
       'sellers.0.mock.fault500Rate': { sellers: [{ id: 'seller', mock: { fault500Rate: 0.1 } }] },
-      'sellers.0.mock.compactSse': { sellers: [{ id: 'seller', mock: { compactSse: true } }] },
       'sellers.0.mock.reasoningEfforts': { sellers: [{ id: 'seller', mock: { reasoningEfforts: { m: ['high'] } } }] },
       'sellers.0.env': { sellers: [{ id: 'seller', env: { ANTSEED_DEBUG: '1' } }] },
     };
