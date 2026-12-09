@@ -34,7 +34,8 @@ import { parseRetailPrices } from '@antseed/node/retail-prices'
 
 import { DEFAULT_BUYER_PEER_REFRESH_INTERVAL_MS } from '../config/defaults.js'
 import { TeeVerification } from './tee-verification.js'
-import { ConversationStore, MAX_IDLE_MS, MAX_LISTED_CONVERSATIONS } from './conversation-store.js'
+import { ConversationStore, MAX_CONVERSATION_KEY_LENGTH, MAX_IDLE_MS, MAX_LISTED_CONVERSATIONS } from './conversation-store.js'
+import { SPEND_ATTRIBUTION_HEADER } from './spend-attribution.js'
 import { findFailingServiceOffers, resolvePeerRoutePlan } from './routing.js'
 import {
   BuyerProxy,
@@ -2911,7 +2912,7 @@ function makeTwoSellerChatProxy(now?: () => number) {
 /** Pause the next preflight call until the test releases it, restoring immediately so later turns pass through. */
 function holdNextPreflight(
   proxy: BuyerProxy,
-  method: '_resolvePinnedRouter' | '_routerRefusal' = '_resolvePinnedRouter',
+  method: '_resolvePinnedRouter' | '_getPeers' = '_resolvePinnedRouter',
 ): { entered: Promise<void>; release: () => void } {
   const entered = deferred()
   const held = deferred()
@@ -3109,15 +3110,15 @@ test('a chat deleted during router preflight is not recreated and does not get i
   assert.equal((await turn()).statusCode, 200)
   assert.equal(remembered(), true)
 
-  const refusal = (proxy as any)._routerRefusal
-  ;(proxy as any)._routerRefusal = async (...args: unknown[]) => {
+  const getPeers = (proxy as any)._getPeers
+  ;(proxy as any)._getPeers = async (...args: unknown[]) => {
+    ;(proxy as any)._getPeers = getPeers
     const deleted = await invokeProxy(proxy, makeProxyRequest({
       path: '/_antseed/conversations/update',
       body: { id: 'vpr:preflight-chat', delete: true },
     }))
     assert.equal(deleted.statusCode, 200, deleted.body)
-    ;(proxy as any)._routerRefusal = refusal
-    return refusal.apply(proxy, args)
+    return getPeers.apply(proxy, args)
   }
   assert.equal((await turn()).statusCode, 200)
   assert.equal(calls.requests.length, 2)
@@ -3136,8 +3137,8 @@ test('a routed turn delayed in preflight does not overwrite lastRouter after a n
   assert.equal((await routedReq()).statusCode, 200)
   assert.ok(store.get('vpr:stale-router-meta')?.lastRouter)
 
-  // Pause the next routed turn in `_routerRefusal` preflight.
-  const gate = holdNextPreflight(proxy, '_routerRefusal')
+  // Pause the next routed turn in router preflight (`_getPeers`).
+  const gate = holdNextPreflight(proxy, '_getPeers')
   const delayedRouted = routedReq()
   await gate.entered
 
@@ -3440,6 +3441,141 @@ test('a genuine title-like prompt carrying an explicit seller switch saves the n
     assert.equal(conversationStoreForTest(proxy).get(`vpr:${session}`)?.pinnedModel, `${other.peerId}@kimi-k3`)
     assert.equal(await turn(session, {}, 'antseed'), other.peerId)
   }
+})
+
+test('a known title envelope with embedded assistant history does not create or steer the chat', async () => {
+  const { proxy, other, ranked, turn } = makeTwoSellerChatProxy()
+  other.providerServiceApiProtocols = {
+    openai: { services: { 'kimi-k3': ['openai-chat-completions'], 'small-title-model': ['openai-chat-completions'] } },
+  }
+  setDefaultModel(proxy, `${ranked.peerId}@kimi-k3`)
+  const store = conversationStoreForTest(proxy)
+
+  // OpenCode-style title envelope with embedded user/assistant/user transcript on a small model.
+  const titleResponse = await invokeProxy(proxy, makeProxyRequest({
+    headers: { 'x-vpr-session-id': 'title-embedded' },
+    body: {
+      model: 'small-title-model',
+      messages: [
+        { role: 'user', content: 'Generate a title for this conversation:\n' },
+        { role: 'user', content: 'Fix the login bug' },
+        { role: 'assistant', content: 'I found the issue in auth.ts.' },
+        { role: 'user', content: 'Please add a regression test.' },
+      ],
+    },
+  }))
+  assert.equal(titleResponse.statusCode, 200, titleResponse.body)
+  assert.equal(store.get('vpr:title-embedded'), null)
+
+  // Exact helper marker in system instructions with embedded history also stays housekeeping.
+  const helperResponse = await invokeProxy(proxy, makeProxyRequest({
+    headers: { 'x-vpr-session-id': 'helper-embedded' },
+    body: {
+      model: 'small-title-model',
+      messages: [
+        {
+          role: 'system',
+          content: 'Shared preamble.\nYou are a helper that generates concise session titles for a session picker.',
+        },
+        { role: 'user', content: 'Fix the login bug' },
+        { role: 'assistant', content: 'Done.' },
+        { role: 'user', content: 'Add tests' },
+      ],
+    },
+  }))
+  assert.equal(helperResponse.statusCode, 200, helperResponse.body)
+  assert.equal(store.get('vpr:helper-embedded'), null)
+
+  // Next genuine `antseed` alias turn still uses the buyer default instead of the title model.
+  assert.equal(await turn('title-embedded', {}, 'antseed'), ranked.peerId)
+  assert.equal(store.get('vpr:title-embedded')?.pinnedModel, `${ranked.peerId}@kimi-k3`)
+  assert.equal(store.lastAnsweredBy('vpr:title-embedded'), `${ranked.peerId}@kimi-k3`)
+
+  // A later embedded-history title envelope on the tracked chat also leaves its affinity untouched.
+  const laterTitle = await invokeProxy(proxy, makeProxyRequest({
+    headers: { 'x-vpr-session-id': 'title-embedded' },
+    body: {
+      model: 'small-title-model',
+      messages: [
+        { role: 'user', content: 'Generate a title for this conversation:\n' },
+        { role: 'user', content: 'Fix the login bug' },
+        { role: 'assistant', content: 'I found the issue in auth.ts.' },
+        { role: 'user', content: 'Please add a regression test.' },
+      ],
+    },
+  }))
+  assert.equal(laterTitle.statusCode, 200, laterTitle.body)
+  assert.equal(store.get('vpr:title-embedded')?.pinnedModel, `${ranked.peerId}@kimi-k3`)
+  assert.equal(store.lastAnsweredBy('vpr:title-embedded'), `${ranked.peerId}@kimi-k3`)
+})
+
+test('oversized conversation ids still forward inference and gateway spend without entering the conversation spend map', async () => {
+  const { proxy, ranked } = makeTwoSellerChatProxy()
+  const originalSend = (proxy as any)._node.sendRequest
+  let forwardedRequestId = ''
+  ;(proxy as any)._node.sendRequest = async (peer: PeerInfo, request: { requestId: string }) => {
+    forwardedRequestId = request.requestId
+    return originalSend(peer, request)
+  }
+
+  const oversizedKey = 'k'.repeat(MAX_CONVERSATION_KEY_LENGTH)
+  const tag = `gw:oversized-${randomUUID()}`
+  let beforeCursor = 0
+  for (;;) {
+    const existing = (proxy as any)._spendAttribution.page(beforeCursor) as { cursor: number; events: unknown[] }
+    if (existing.events.length === 0) break
+    beforeCursor = existing.cursor
+  }
+  const response = await invokeProxy(proxy, makeProxyRequest({
+    headers: {
+      'user-agent': 'codex_exec/0.138.0',
+      [SPEND_ATTRIBUTION_HEADER]: tag,
+    },
+    body: {
+      model: 'kimi-k3',
+      prompt_cache_key: oversizedKey,
+      messages: [{ role: 'user', content: 'hello' }],
+    },
+  }))
+  assert.equal(response.statusCode, 200, response.body)
+  assert.ok(forwardedRequestId)
+  assert.equal(conversationStoreForTest(proxy).get(`codex-exec:${oversizedKey}`), null)
+  assert.equal((proxy as any)._requestConversations.size, 0)
+
+  // Signed spend still records to the gateway spend feed normally.
+  ;(proxy as any)._spendAttribution.record({
+    requestId: forwardedRequestId,
+    sellerPeerId: ranked.peerId,
+    amountUsdc: '300',
+    inputTokens: '15',
+    cachedInputTokens: '0',
+    outputTokens: '10',
+    outputImages: '0',
+  })
+  const page = (proxy as any)._spendAttribution.page(beforeCursor) as {
+    events: Array<{ tag: string; amountUsdc: string; requestId: string | null }>
+  }
+  const recorded = page.events.filter((event) => event.tag === tag)
+  assert.equal(recorded.length, 1)
+  assert.equal(recorded[0]?.requestId, forwardedRequestId)
+  assert.equal(recorded[0]?.amountUsdc, '300')
+
+  // Router dispatch also skips the conversation spend map for oversized IDs while forwarding inference.
+  const routed = makeRankedRoutingFixture([200], undefined, COMPLETE_CHAT_REPLY)
+  const routedRes = await invokeProxy(routed.proxy, makeProxyRequest({
+    headers: {
+      'user-agent': 'codex_exec/0.138.0',
+      [SPEND_ATTRIBUTION_HEADER]: `gw:oversized-router-${randomUUID()}`,
+    },
+    body: {
+      model: 'antseed',
+      prompt_cache_key: oversizedKey,
+      messages: [{ role: 'user', content: 'hello' }],
+    },
+  }))
+  assert.equal(routedRes.statusCode, 200, routedRes.body)
+  assert.equal(conversationStoreForTest(routed.proxy).get(`codex-exec:${oversizedKey}`), null)
+  assert.equal((routed.proxy as any)._requestConversations.size, 0)
 })
 
 test('reaffirming an automatic pin through the control endpoint keeps an in-flight turn from overwriting it', { timeout: 10_000 }, async () => {

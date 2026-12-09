@@ -147,18 +147,19 @@ import {
 } from './telemetry.js'
 import { DEFAULT_BUYER_PEER_REFRESH_INTERVAL_MS } from '../config/defaults.js'
 import {
+  classifyTitleGenerationRequest,
   extractConversationIdentity,
   requestClientTool,
   hasEarlierTurns,
   trackedSessionKey,
   isCompletionRequestPath,
-  isTitleGenerationRequest,
   parseRequestBodyObject,
   withUpstreamSessionHeader,
   type ConversationIdentity,
 } from './conversation-identity.js'
 import {
   ConversationStore,
+  MAX_CONVERSATION_KEY_LENGTH,
   MAX_ROUTE_LENGTH,
   conversationId,
   removeLegacyConversationFiles,
@@ -854,7 +855,8 @@ type BuyerDispatchContext = {
   signal: AbortSignal
   systemRoutedModel: boolean
   conversationIdentity: ConversationIdentity | null
-  conversationBody: Record<string, unknown> | null
+  /** Original `<peerId>@<service>` model string from the request body, or null if not peer-pinned. */
+  requestedPeerModel: string | null
   effectivePinnedPeer: string | null
   effectiveRoutedModel: string | null
   chatPinnedModel: string | null
@@ -1513,6 +1515,18 @@ export async function mergeJsonStateFile(stateDir: string, stateFile: string, pa
 function sendJson(res: ServerResponse, status: number, body: unknown): void {
   res.writeHead(status, { 'content-type': 'application/json' })
   res.end(JSON.stringify(body))
+}
+
+async function readBoundedBody(req: IncomingMessage, maxBytes: number): Promise<Buffer | null> {
+  const chunks: Buffer[] = []
+  let totalSize = 0
+  for await (const chunk of req) {
+    const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk)
+    totalSize += buf.length
+    if (totalSize > maxBytes) return null
+    chunks.push(buf)
+  }
+  return Buffer.concat(chunks)
 }
 
 /** A requested buyer identity name as stored ('' when none is named). */
@@ -3784,21 +3798,16 @@ export class BuyerProxy {
     }
 
     if (path === '/_antseed/route' && method === 'POST') {
-      const chunks: Buffer[] = []
-      let totalSize = 0
-      for await (const chunk of req) {
-        totalSize += (chunk as Buffer).length
-        if (totalSize > 8192) {
-          res.writeHead(413, { 'content-type': 'application/json' })
-          res.end(JSON.stringify({ ok: false, error: 'Request body too large' }))
-          return
-        }
-        chunks.push(chunk as Buffer)
+      const rawBody = await readBoundedBody(req, 8192)
+      if (!rawBody) {
+        res.writeHead(413, { 'content-type': 'application/json' })
+        res.end(JSON.stringify({ ok: false, error: 'Request body too large' }))
+        return
       }
       let body: Record<string, unknown>
       let model: string
       try {
-        body = JSON.parse(Buffer.concat(chunks).toString()) as Record<string, unknown>
+        body = JSON.parse(rawBody.toString()) as Record<string, unknown>
         model = typeof body.model === 'string' ? body.model.trim() : ''
       } catch {
         res.writeHead(400, { 'content-type': 'application/json' })
@@ -3854,20 +3863,15 @@ export class BuyerProxy {
     }
 
     if (path === '/_antseed/connect' && method === 'POST') {
-      const chunks: Buffer[] = []
-      let totalSize = 0
-      for await (const chunk of req) {
-        totalSize += (chunk as Buffer).length
-        if (totalSize > 8192) {
-          res.writeHead(413, { 'content-type': 'application/json' })
-          res.end(JSON.stringify({ ok: false, error: 'Request body too large' }))
-          return
-        }
-        chunks.push(chunk as Buffer)
+      const rawBody = await readBoundedBody(req, 8192)
+      if (!rawBody) {
+        res.writeHead(413, { 'content-type': 'application/json' })
+        res.end(JSON.stringify({ ok: false, error: 'Request body too large' }))
+        return
       }
       let peerId: string
       try {
-        const body = JSON.parse(Buffer.concat(chunks).toString())
+        const body = JSON.parse(rawBody.toString())
         peerId = String(body.peerId ?? '')
       } catch {
         res.writeHead(400, { 'content-type': 'application/json' })
@@ -4677,8 +4681,8 @@ export class BuyerProxy {
       ? conversationId(conversationIdentity.tool, trackedSessionKey(conversationIdentity))
       : null
     // Begin tracking this turn in one store lookup before any async route discovery wait,
-    // refreshing recency only for an existing user thread.
-    const conversationTurn = trackedConversationId
+    // refreshing recency only for an existing user thread. Skip oversized IDs that the store cannot retain.
+    const conversationTurn = trackedConversationId && trackedConversationId.length <= MAX_CONVERSATION_KEY_LENGTH
       ? this._conversations.beginTurn(trackedConversationId, {
         refreshActivity: conversationIdentity?.isUserThread === true,
       })
@@ -4779,19 +4783,21 @@ export class BuyerProxy {
     const activeSelection: RouterSelection | null = baseSelection && Object.keys(routingOptions).length > 0
       ? { ...baseSelection, options: { ...baseSelection.options, ...routingOptions } }
       : baseSelection
+    const rawBodyModel = typeof conversationBody?.['model'] === 'string' ? conversationBody['model'] : ''
+    const requestedPeerModel = parsePeerPinnedService(rawBodyModel) ? rawBodyModel : null
+    const titleKind = classifyTitleGenerationRequest(conversationBody)
     const context: BuyerDispatchContext = {
       request: serializedReq, requiredParameters, requestPolicy, signal: clientAbortController.signal,
-      systemRoutedModel, conversationIdentity, conversationBody,
+      systemRoutedModel, conversationIdentity, requestedPeerModel,
       effectivePinnedPeer, effectiveRoutedModel, chatPinnedModel,
       preferredConversationPeerId,
       // Cache-reuse observations only feed a router, so skip them when none is configured.
       routingConversationKey: activeSelection ? routingConversationKey : null,
       spendAttributionTag,
-      // Only classify first-turn housekeeping title prompts without an explicit seller pin; a genuine
-      // continuation or an explicit `<peerId>@<model>` selection must still record its route.
-      isTitleTurn: isTitleGenerationRequest(conversationBody)
-        && !hasEarlierTurns(conversationBody)
-        && (systemRoutedModel || parsePeerPinnedService(typeof conversationBody?.['model'] === 'string' ? conversationBody['model'] : '') === null),
+      // Known tool title envelopes and exact helper markers stay housekeeping even when they embed
+      // earlier turns; ambiguous user phrasing only counts on a first turn without an explicit seller pin.
+      isTitleTurn: titleKind === 'envelope'
+        || (titleKind === 'heuristic' && !hasEarlierTurns(conversationBody) && (systemRoutedModel || requestedPeerModel === null)),
       conversationTurn,
     }
 
@@ -4993,19 +4999,14 @@ export class BuyerProxy {
 
   /** Handle `POST /_antseed/conversations/update`: delete, pin, router selection, or label updates. */
   private async _handleConversationUpdate(req: IncomingMessage, res: ServerResponse): Promise<void> {
-    const chunks: Buffer[] = []
-    let totalSize = 0
-    for await (const chunk of req) {
-      totalSize += (chunk as Buffer).length
-      if (totalSize > 8192) {
-        sendJson(res, 413, { ok: false, error: 'Request body too large' })
-        return
-      }
-      chunks.push(chunk as Buffer)
+    const rawBody = await readBoundedBody(req, 8192)
+    if (!rawBody) {
+      sendJson(res, 413, { ok: false, error: 'Request body too large' })
+      return
     }
     let parsed: Record<string, unknown>
     try {
-      parsed = JSON.parse(Buffer.concat(chunks).toString()) as Record<string, unknown>
+      parsed = JSON.parse(rawBody.toString()) as Record<string, unknown>
       if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) throw new Error('Invalid conversation update')
     } catch {
       sendJson(res, 400, { ok: false, error: 'Invalid JSON body' })
@@ -5093,18 +5094,16 @@ export class BuyerProxy {
     rewrite: { source: 'alias' | 'chat-pin'; model: string | null } | null,
   ): ConversationTurn | null {
     const { chatPinnedModel, systemRoutedModel,
-      conversationIdentity, conversationBody, isTitleTurn, conversationTurn } = context
+      conversationIdentity, requestedPeerModel, isTitleTurn, conversationTurn } = context
     if (!conversationIdentity?.isUserThread || !conversationTurn) {
       return conversationTurn?.record ? conversationTurn : null
     }
-    const rawModel = typeof conversationBody?.['model'] === 'string' ? conversationBody['model'] : ''
-    const rawModelPin = parsePeerPinnedService(rawModel)
-    const resolvedModel = rewrite ? rewrite.model : (rawModelPin ? rawModel : null)
+    const resolvedModel = rewrite ? rewrite.model : requestedPeerModel
     // Some tools (T3/Claude) fire title-only requests when a new chat opens.
     // Route them normally, but do not create a blank Antseed conversation row
     // until the first genuine user turn arrives.
     if (isTitleTurn && !this._conversations.get(conversationTurn.id)) {
-      return conversationTurn.record ? conversationTurn : null
+      return null
     }
     const touched = this._conversations.touchTurn(conversationTurn, {
       tool: conversationIdentity.tool,
@@ -5115,7 +5114,7 @@ export class BuyerProxy {
     // An explicit peer pin participates in turn-sequence switch ordering; an alias or system-routed
     // turn initializing a pinless chat from a peer-pinned default writes a user pin without
     // advancing pin ordering, so an earlier explicit seller choice waiting in preflight still wins.
-    const explicitPeerPin = !systemRoutedModel && rawModelPin !== null
+    const explicitPeerPin = !systemRoutedModel && requestedPeerModel !== null
     const inheritedPeerPin = !explicitPeerPin && !chatPinnedModel
       && (rewrite?.source === 'alias' || systemRoutedModel)
       && resolvedModel !== null

@@ -223,10 +223,14 @@ export class ConversationStore {
     }
   }
 
-  private _touchOrder(id: string, entry: StoredEntry): void {
+  private _moveToMostRecent(id: string, entry: StoredEntry): void {
     this._noteActivityTimestamp(entry.record.lastActiveAt)
     this._entries.delete(id)
     this._entries.set(id, entry)
+  }
+
+  private _touchOrder(id: string, entry: StoredEntry): void {
+    this._moveToMostRecent(id, entry)
     this._prune()
   }
 
@@ -234,7 +238,7 @@ export class ConversationStore {
     id: string,
     entry: StoredEntry,
     record: StoredConversation,
-    options: { controlEdit: boolean; lastPinTurnSequence: number },
+    edit: { kind: 'control' } | { kind: 'turn'; pinSequence: number },
   ): { record: StoredConversation; generation: number } {
     const nextGeneration = this._nextGeneration++
     // Route edits are not chat activity; keep this entry in place.
@@ -243,8 +247,8 @@ export class ConversationStore {
       record,
       lastAnsweredBy: null,
       generation: nextGeneration,
-      controlGeneration: options.controlEdit ? nextGeneration : entry.controlGeneration,
-      lastPinTurnSequence: options.lastPinTurnSequence,
+      controlGeneration: edit.kind === 'control' ? nextGeneration : entry.controlGeneration,
+      lastPinTurnSequence: edit.kind === 'control' ? 0 : edit.pinSequence,
     })
     return { record, generation: nextGeneration }
   }
@@ -416,11 +420,8 @@ export class ConversationStore {
     this._prune()
     let current = this._entries.get(id)
     if (current && options.refreshActivity) {
-      const now = this._now()
-      this._noteActivityTimestamp(now)
-      current = { ...current, record: { ...current.record, lastActiveAt: now } }
-      this._entries.delete(id)
-      this._entries.set(id, current)
+      current = { ...current, record: { ...current.record, lastActiveAt: this._now() } }
+      this._moveToMostRecent(id, current)
     }
     // For unseen IDs, capture the latest generation issued before arrival so unrelated rollover of older
     // tombstones cannot invalidate this turn while still fencing deletions made after arrival.
@@ -442,13 +443,14 @@ export class ConversationStore {
 
   /**
    * Record activity for a turn, creating the chat on first sight.
-   * Returns null if the chat was deleted, evicted, or replaced since `beginTurn()`.
+   * Returns null if the chat ID exceeds `MAX_CONVERSATION_KEY_LENGTH`, or if the
+   * chat was deleted, evicted, or replaced since `beginTurn()`.
    */
   touchTurn(turn: ConversationTurn, input: TouchInput): StoredConversation | null {
     const state = this._turnStates.get(turn)
     if (!state) return null
     const id = conversationId(input.tool, input.sessionKey)
-    if (id !== state.id) return null
+    if (id !== state.id || id.length > MAX_CONVERSATION_KEY_LENGTH) return null
     return this._touchEntry(state.id, input, state)?.record ?? null
   }
 
@@ -486,8 +488,8 @@ export class ConversationStore {
       return existing
     }
     const committed = this._commitRouteEdit(state.id, entry, { ...existing, ...next }, {
-      controlEdit: false,
-      lastPinTurnSequence: explicit ? state.turnSequence : entry.lastPinTurnSequence,
+      kind: 'turn',
+      pinSequence: explicit ? state.turnSequence : entry.lastPinTurnSequence,
     })
     state.generation = committed.generation
     return committed.record
@@ -613,7 +615,7 @@ export class ConversationStore {
       && (next.peerSource === 'user' || entry.lastAnsweredBy === null || entry.lastAnsweredBy === next.pinnedModel)) {
       return this._reaffirmControlRoute(id, entry)
     }
-    return this._commitRouteEdit(id, entry, { ...existing, ...next }, { controlEdit: true, lastPinTurnSequence: 0 }).record
+    return this._commitRouteEdit(id, entry, { ...existing, ...next }, { kind: 'control' }).record
   }
 
   setRoutingSelection(
@@ -639,7 +641,7 @@ export class ConversationStore {
       pinnedModel: null,
       peerSource: 'auto',
     }
-    return this._commitRouteEdit(id, entry, record, { controlEdit: true, lastPinTurnSequence: 0 }).record
+    return this._commitRouteEdit(id, entry, record, { kind: 'control' }).record
   }
 
   remove(id: string): boolean {

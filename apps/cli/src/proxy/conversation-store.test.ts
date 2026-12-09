@@ -158,9 +158,12 @@ test('lists at most 50 chats, retains up to 10,000 until idle expiry, and skips 
   assert.equal(store.get('codex:burst-0'), null)
   assert.notEqual(store.get(`codex:burst-${MAX_CONVERSATIONS}`), null)
 
-  // Oversized keys are returned to the caller but not stored.
+  // Oversized keys are not stored, and touchTurn returns null so turns are never tracked.
   const oversized = 'x'.repeat(MAX_CONVERSATION_KEY_LENGTH)
   store.touch({ tool: 'codex', sessionKey: oversized })
+  assert.equal(store.get(`codex:${oversized}`), null)
+  const oversizedTurn = store.beginTurn(`codex:${oversized}`)
+  assert.equal(store.touchTurn(oversizedTurn, { tool: 'codex', sessionKey: oversized }), null)
   assert.equal(store.get(`codex:${oversized}`), null)
 })
 
@@ -197,7 +200,7 @@ test('turn tokens reject stale route, router, and answer writes across route cha
   assert.equal(store.lastAnsweredBy(id), `${'c'.repeat(40)}@gpt-5`)
 })
 
-test('route edits keep lastActiveAt, unchanged routes do not wipe lastAnsweredBy, and live turns survive tombstone churn', () => {
+test('route edits keep lastActiveAt and unchanged routes do not wipe lastAnsweredBy', () => {
   let now = 1_000
   const store = new ConversationStore(() => now)
   const first = store.touch({ tool: 'codex', sessionKey: 'first' })
@@ -219,6 +222,12 @@ test('route edits keep lastActiveAt, unchanged routes do not wipe lastAnsweredBy
   store.recordTurnAnswer(turnBeforeReaffirm, pinRoute)
   store.setPinnedModel(first.id, pinRoute, 'user')
   assert.equal(store.lastAnsweredBy(first.id), pinRoute)
+})
+
+test('tombstone rollover preserves live and newly arrived turns', () => {
+  const store = new ConversationStore()
+  const route = `${'a'.repeat(40)}@gpt-5`
+  store.touch({ tool: 'codex', sessionKey: 'second' })
 
   // Deleting > MAX_CONVERSATIONS other chats does not invalidate a live chat's turn token,
   // and the tombstone watermark still blocks a pre-churn turn from recreating a deleted chat.

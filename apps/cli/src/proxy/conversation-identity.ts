@@ -54,21 +54,30 @@ const NON_PROMPT_PREFIXES = [
   '<workspace',
 ]
 
-/** Tool-injected title/summary instructions (OpenCode fires a same-session
+/** Tool-injected title/summary envelopes (OpenCode fires a same-session
     "Generate a title for this conversation:" request concurrently with the
-    first real turn; Claude Code sends "Please write a 5-10 word title...").
-    These are housekeeping, never a chat's first turn. */
-const TITLE_REQUEST_PREFIXES = [
-  'generate a title',
-  'generate a brief title',
+    first real turn or with embedded transcript history; Claude Code sends
+    "Please write a 5-10 word title..."). Unambiguous housekeeping, never a
+    chat's real turn even when the titled conversation is embedded. */
+const KNOWN_TITLE_ENVELOPE_PREFIXES = [
+  'generate a title for this conversation',
+  'generate a brief title for this conversation',
   'please write a 5-10 word title',
   'you write concise thread titles',
   'write a 5-10 word title',
-  'write a short title',
   'summarize this conversation in a title',
   'summarize this coding conversation',
   // Claude Desktop titles each new chat from a session of its own.
   'you are coming up with a succinct title',
+]
+
+/** Generic title phrasing that can appear either as a tool's title turn or
+    as a genuine user prompt ("Write a short title for this post"). Treated as
+    housekeeping only on a first turn without an explicit seller pin. */
+const AMBIGUOUS_TITLE_REQUEST_PREFIXES = [
+  'generate a title',
+  'generate a brief title',
+  'write a short title',
 ]
 
 /** Some integrations prepend shared provider instructions before their title
@@ -313,9 +322,15 @@ function looksLikeRecommendedPlugins(text: string): boolean {
   return RECOMMENDED_PLUGINS_PATTERN.test(normalized)
 }
 
-function looksLikeTitleRequest(text: string): boolean {
+function classifyTitlePrefix(text: string): TitleGenerationRequestKind | null {
   const start = text.trimStart().toLowerCase()
-  return TITLE_REQUEST_PREFIXES.some((prefix) => start.startsWith(prefix))
+  if (KNOWN_TITLE_ENVELOPE_PREFIXES.some((prefix) => start.startsWith(prefix))) return 'envelope'
+  if (AMBIGUOUS_TITLE_REQUEST_PREFIXES.some((prefix) => start.startsWith(prefix))) return 'heuristic'
+  return null
+}
+
+function looksLikeTitleRequest(text: string): boolean {
+  return classifyTitlePrefix(text) !== null
 }
 
 function containsKnownTitleInstructionMarker(text: string): boolean {
@@ -367,10 +382,17 @@ function instructionTextsFromMessageList(list: unknown): string[] {
   return texts
 }
 
+/** How strongly a request matches a tool's title/summary housekeeping turn. */
+export type TitleGenerationRequestKind = 'envelope' | 'heuristic'
+
 /**
- * True when the request is a tool's title/summary housekeeping turn rather
- * than a chat turn. Exact known helper markers may appear in instruction
- * roles; generic title phrasing must be the *leading* user message.
+ * Classify whether the request is a tool's title/summary housekeeping turn:
+ * - `'envelope'`: exact known helper marker in instruction roles or a known
+ *   tool title envelope prefix on the leading user message (remains
+ *   housekeeping even when the titled conversation history is embedded).
+ * - `'heuristic'`: ambiguous generic title phrasing on the leading user
+ *   message (only housekeeping on a first turn without an explicit seller pin).
+ * - `null`: not a title request.
  *
  * Keyed on the first message because OpenCode sends
  * `[{"Generate a title for this conversation:"}, ...the real conversation]`,
@@ -383,17 +405,17 @@ function instructionTextsFromMessageList(list: unknown): string[] {
  * model — and that becomes the chat's pin, outranking the selected model for
  * the rest of the session.
  */
-export function isTitleGenerationRequest(
+export function classifyTitleGenerationRequest(
   parsedBody: Record<string, unknown> | null,
-): boolean {
-  if (!parsedBody) return false
+): TitleGenerationRequestKind | null {
+  if (!parsedBody) return null
   const instructions = parsedBody['instructions']
   const instructionCandidates: string[] = typeof instructions === 'string'
     ? [instructions]
     : []
   instructionCandidates.push(...instructionTextsFromMessageList(parsedBody['messages']))
   instructionCandidates.push(...instructionTextsFromMessageList(parsedBody['input']))
-  if (instructionCandidates.some(containsKnownTitleInstructionMarker)) return true
+  if (instructionCandidates.some(containsKnownTitleInstructionMarker)) return 'envelope'
 
   const candidates: string[] = []
   candidates.push(...userTextsFromMessageList(parsedBody['messages']))
@@ -402,7 +424,14 @@ export function isTitleGenerationRequest(
   else candidates.push(...userTextsFromMessageList(input))
 
   const first = candidates.find((text) => text.trim().length > 0)
-  return first !== undefined && looksLikeTitleRequest(first)
+  return first !== undefined ? classifyTitlePrefix(first) : null
+}
+
+/** True when the request is a tool's title/summary housekeeping turn rather than a chat turn. */
+export function isTitleGenerationRequest(
+  parsedBody: Record<string, unknown> | null,
+): boolean {
+  return classifyTitleGenerationRequest(parsedBody) !== null
 }
 
 /** The session a request's chat is tracked under: a subagent's requests roll up into the parent chat. */

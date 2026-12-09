@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
 import {
+  classifyTitleGenerationRequest,
   hasEarlierTurns,
   extractConversationIdentity,
   isCompletionRequestPath,
@@ -304,6 +305,34 @@ test('real turns are not mistaken for title turns', () => {
   }), false)
   assert.equal(isTitleGenerationRequest(null), false)
   assert.equal(isTitleGenerationRequest({ model: 'x' }), false)
+})
+
+test('classifyTitleGenerationRequest separates known envelopes from ambiguous user phrasing', () => {
+  assert.equal(classifyTitleGenerationRequest({
+    messages: [
+      { role: 'user', content: 'Generate a title for this conversation:\n' },
+      { role: 'user', content: 'hi' },
+      { role: 'assistant', content: 'hello' },
+      { role: 'user', content: 'next' },
+    ],
+  }), 'envelope')
+  assert.equal(classifyTitleGenerationRequest({
+    messages: [
+      { role: 'system', content: 'You are a helper that generates concise session titles for a session picker.' },
+      { role: 'user', content: 'hi' },
+      { role: 'assistant', content: 'hello' },
+      { role: 'user', content: 'next' },
+    ],
+  }), 'envelope')
+  assert.equal(classifyTitleGenerationRequest({
+    messages: [{ role: 'user', content: 'Write a short title for this post' }],
+  }), 'heuristic')
+  assert.equal(classifyTitleGenerationRequest({
+    messages: [{ role: 'user', content: 'Generate a title for my blog post' }],
+  }), 'heuristic')
+  assert.equal(classifyTitleGenerationRequest({
+    messages: [{ role: 'user', content: 'fix the failing tests' }],
+  }), null)
 })
 
 test('upstream session header: the conversation key under session_id, whatever the client called it', () => {
