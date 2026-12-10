@@ -64,8 +64,9 @@ export interface Provider {
 
   /**
    * Handle an incoming inference request and return the response.
+   * An optional `signal` aborts while the request is waiting in local admission before upstream work starts.
    */
-  handleRequest(req: SerializedHttpRequest): Promise<SerializedHttpResponse>;
+  handleRequest(req: SerializedHttpRequest, signal?: AbortSignal): Promise<SerializedHttpResponse>;
 
   /**
    * Optional local check of a request the provider would refuse anyway,

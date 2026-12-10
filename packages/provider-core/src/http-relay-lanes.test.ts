@@ -272,4 +272,142 @@ describe('HttpRelay with seller lanes', () => {
       expect(provider.checkRequest(chat('check', 'b'))).toBeNull();
     });
   });
+
+  it('keeps a service-specific fallback 429 from cutting shared cap or dropping an unrelated service waiter', async () => {
+    const responses: SerializedHttpResponse[] = [];
+    const relay = new HttpRelay(config({
+      maxConcurrency: 2,
+      allowedServices: ['model-a', 'model-b'],
+      fallbackUpstreams: [{ baseUrl: 'https://fallback-a.example.com', services: ['model-a'] }],
+    }), { onResponse: (response) => responses.push(response) });
+    const reqFor = (requestId: string, buyer: string, model: string): SerializedHttpRequest => ({
+      requestId,
+      method: 'POST',
+      path: '/v1/chat/completions',
+      headers: { 'content-type': 'application/json', 'x-antseed-buyer-peer-id': buyer },
+      body: new TextEncoder().encode(JSON.stringify({ model, messages: [{ role: 'user', content: 'hi' }] })),
+    });
+    let finishHold!: (response: Response) => void;
+    let finishAFallback!: (response: Response) => void;
+    fetchMock.mockImplementation((url: string) => {
+      if (url.startsWith('https://fallback-a.example.com')) {
+        return new Promise<Response>((resolve) => { finishAFallback = resolve; });
+      }
+      if (fetchMock.mock.calls.length === 1) {
+        return new Promise<Response>((resolve) => { finishHold = resolve; });
+      }
+      if (fetchMock.mock.calls.length === 2) {
+        return Promise.resolve(json(503));
+      }
+      return Promise.resolve(json(200));
+    });
+    const holdB = relay.handleRequest(reqFor('hold-b', 'h', 'model-b'));
+    const failA = relay.handleRequest(reqFor('fail-a', 'a', 'model-a'));
+    await vi.waitFor(() => expect(finishAFallback).toBeDefined());
+    // Queue an unrelated model-b request while both slots are busy.
+    const queuedB = relay.handleRequest(reqFor('queued-b', 'b', 'model-b'));
+    expect(lanesOf(relay).queued).toBe(1);
+    // model-a's service-specific fallback returns 429: shared cap stays 2 and model-b stays queued and gets served.
+    finishAFallback(json(429));
+    await failA;
+    expect(lanesOf(relay).cap).toBe(2);
+    await queuedB;
+    expect(responses.find((r) => r.requestId === 'queued-b')?.statusCode).toBe(200);
+    finishHold(json(200));
+    await holdB;
+  });
+
+  it('cancels a queued request when the buyer disconnects and never calls upstream for it', async () => {
+    const responses: SerializedHttpResponse[] = [];
+    const relay = new HttpRelay(config({ maxConcurrency: 2 }), { onResponse: (response) => responses.push(response) });
+    let finishFirst!: (response: Response) => void;
+    let finishSecond!: (response: Response) => void;
+    fetchMock
+      .mockReturnValueOnce(new Promise<Response>((resolve) => { finishFirst = resolve; }))
+      .mockReturnValueOnce(new Promise<Response>((resolve) => { finishSecond = resolve; }));
+    const first = relay.handleRequest(chat('first', 'a'));
+    const second = relay.handleRequest(chat('second', 'c'));
+    await vi.waitFor(() => expect(fetchMock).toHaveBeenCalledTimes(2));
+    // With maxConcurrency=2 and mu=2000, predicted cold wait is 2000ms <= 3000ms, so buyer b queues.
+    const ac = new AbortController();
+    const queuedCancelled = relay.handleRequest(chat('gone', 'b'), ac.signal);
+    expect(lanesOf(relay).queued).toBe(1);
+    ac.abort();
+    await expect(queuedCancelled).rejects.toMatchObject({ name: 'AbortError' });
+    expect(lanesOf(relay).queued).toBe(0);
+    fetchMock.mockResolvedValue(json(200));
+    finishFirst(json(200));
+    finishSecond(json(200));
+    await Promise.all([first, second]);
+    expect(fetchMock).toHaveBeenCalledTimes(2);
+    expect(responses.find((r) => r.requestId === 'gone')).toBeUndefined();
+  });
+
+  it('does not warm the prompt or update mu on an HTTP 200 SSE stream that emits response.failed and closes cleanly', async () => {
+    const relay = new HttpRelay(config({ maxConcurrency: 1 }), { onResponse: () => undefined, onResponseChunk: () => undefined });
+    const sse = 'event: response.failed\ndata: {"type":"response.failed","response":{"status":"failed","error":{"message":"upstream boom"}}}\n\n';
+    fetchMock.mockResolvedValueOnce(new Response(sse, { status: 200, headers: { 'content-type': 'text/event-stream' } }));
+    const beforeMu = lanesOf(relay).mu;
+    const req = chat('sse-fail', 'a');
+    await relay.handleRequest(req);
+    expect(lanesOf(relay).mu).toBe(beforeMu);
+    expect(lanesOf(relay).classify('a', promptBoundariesOf(req)).warm).toBe(false);
+  });
+
+  it('isolates per-service caps on multi-service relays across cooldown flips, per-service fallbacks, and single-upstream 429s', async () => {
+    const reqFor = (requestId: string, buyer: string, model: string): SerializedHttpRequest => ({
+      requestId,
+      method: 'POST',
+      path: '/v1/chat/completions',
+      headers: { 'content-type': 'application/json', 'x-antseed-buyer-peer-id': buyer, 'x-antseed-service': model },
+      body: new TextEncoder().encode(JSON.stringify({ model, messages: [{ role: 'user', content: 'hi' }] })),
+    });
+
+    // (a) Request 2 cooldown flip: primary + fallback-a; primary fails then fallback-a returns 429,
+    // then on request 2 fallback-a returns 429 and fails over to primary (which also returns 503).
+    // Global cap and model-b's cap must stay at 4.
+    const relayA = new HttpRelay(config({
+      maxConcurrency: 4,
+      allowedServices: ['model-a', 'model-b'],
+      fallbackUpstreams: [{ baseUrl: 'https://fallback-a.example.com', services: ['model-a'] }],
+    }), { onResponse: () => undefined });
+    fetchMock.mockImplementation((url: string) =>
+      Promise.resolve(json(url.startsWith('https://fallback-a.example.com') ? 429 : 503)),
+    );
+    await relayA.handleRequest(reqFor('a1', 'buyer-1', 'model-a'));
+    await relayA.handleRequest(reqFor('a2', 'buyer-1', 'model-a'));
+    expect(lanesOf(relayA).cap).toBe(4);
+    expect(lanesOf(relayA).serviceCap('model-a')).toBeLessThan(4);
+    expect(lanesOf(relayA).serviceCap('model-b')).toBe(4);
+    expect(relayA.checkRequest(reqFor('b-check', 'buyer-2', 'model-b'))).toBeNull();
+
+    // (b) Primary fails for model-a while model-b has a healthy fallback-b.
+    const responsesB: SerializedHttpResponse[] = [];
+    const relayB = new HttpRelay(config({
+      maxConcurrency: 4,
+      allowedServices: ['model-a', 'model-b'],
+      fallbackUpstreams: [{ baseUrl: 'https://fallback-b.example.com', services: ['model-b'] }],
+    }), { onResponse: (r) => responsesB.push(r) });
+    fetchMock.mockImplementation((url: string) =>
+      Promise.resolve(json(url.startsWith('https://fallback-b.example.com') ? 200 : 429)),
+    );
+    await relayB.handleRequest(reqFor('a-fail', 'buyer-1', 'model-a'));
+    await relayB.handleRequest(reqFor('b-ok', 'buyer-2', 'model-b'));
+    expect(lanesOf(relayB).cap).toBe(4);
+    expect(lanesOf(relayB).serviceCap('model-b')).toBe(4);
+    expect(responsesB.find((r) => r.requestId === 'b-ok')?.statusCode).toBe(200);
+
+    // (c) Single-upstream multi-service: repeated model-a 429s throttle model-a while model-b stays uncapped.
+    const relaySingle = new HttpRelay(config({
+      maxConcurrency: 4,
+      allowedServices: ['model-a', 'model-b'],
+    }), { onResponse: () => undefined });
+    fetchMock.mockResolvedValue(json(429));
+    await relaySingle.handleRequest(reqFor('s1', 'buyer-1', 'model-a'));
+    await relaySingle.handleRequest(reqFor('s2', 'buyer-1', 'model-a'));
+    expect(lanesOf(relaySingle).cap).toBe(4);
+    expect(lanesOf(relaySingle).serviceCap('model-a')).toBe(2);
+    expect(lanesOf(relaySingle).serviceCap('model-b')).toBe(4);
+    expect(relaySingle.checkRequest(reqFor('b-still-ok', 'buyer-2', 'model-b'))).toBeNull();
+  });
 });

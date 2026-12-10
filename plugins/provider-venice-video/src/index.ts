@@ -1,4 +1,4 @@
-import type { AntseedProviderPlugin, Provider, ProviderRequestRefusal, SerializedHttpRequest, ServiceCapabilities, ServiceHealthStatus, UpstreamAccountStatus, VideoInputKind, VideoOptions } from '@antseed/node';
+import type { AntseedProviderPlugin, Provider, ProviderRequestRefusal, SerializedHttpRequest, SerializedHttpResponse, ServiceCapabilities, ServiceHealthStatus, UpstreamAccountStatus, VideoInputKind, VideoOptions } from '@antseed/node';
 import { isContentFreeLogging, validateServiceCapabilityFields } from '@antseed/node';
 import { nativeVideoRoute, parseJsonObject, referenceVideoPriceProblem, requestService, videoSourceLengthProblem } from '@antseed/api-adapter';
 import {
@@ -493,7 +493,7 @@ const plugin: AntseedProviderPlugin = {
       return undefined;
     };
 
-    const handleRequest: Provider['handleRequest'] = async (request) => {
+    const handleCreate = async (request: SerializedHttpRequest, signal?: AbortSignal): Promise<SerializedHttpResponse> => {
       const { videoRoute, service } = route(request);
       if (videoRoute?.action !== 'create' || !service) return error(request, 400, 'unsupported_video_request', 'Unsupported video endpoint or service');
       // The seller checks this before payment too (checkRequest).
@@ -505,7 +505,7 @@ const plugin: AntseedProviderPlugin = {
         ...request,
         path: new URL(request.path, 'http://local').pathname,
         ...(priced ? { body: Buffer.from(JSON.stringify(priced)) } : {}),
-      });
+      }, signal);
       if (response.statusCode === 413) {
         // Venice answers an oversized body with an HTML page.
         return error(request, 413, 'request_too_large', `Venice accepts request bodies up to ${VENICE_MAX_BODY_BYTES / 1_000_000} MB; send a smaller file or a public https URL`);
@@ -517,6 +517,7 @@ const plugin: AntseedProviderPlugin = {
       const headers = Object.fromEntries(Object.entries(response.headers).filter(([key]) => key.toLowerCase() !== 'content-length'));
       return { ...response, headers, body: Buffer.from(JSON.stringify(rest)) };
     };
+    const handleRequest: Provider['handleRequest'] = (request) => handleCreate(request);
 
     const streamUpstream = createVideoResponseStreamer(maxDownloads);
 
@@ -550,7 +551,7 @@ const plugin: AntseedProviderPlugin = {
       },
       async handleRequestStream(request, callbacks) {
         const { videoRoute, service } = route(request);
-        if (videoRoute?.action !== 'retrieve') return handleRequest(request);
+        if (videoRoute?.action !== 'retrieve') return handleCreate(request, callbacks.signal);
         if (!service || !videoRoute.resourceId) return error(request, 400, 'unsupported_video_request', 'Unsupported video service or queue_id');
         const queueId = videoRoute.resourceId;
         return retrieveVideo(request, callbacks, streamUpstream, 'Venice', async (signal) => {

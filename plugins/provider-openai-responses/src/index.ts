@@ -44,6 +44,13 @@ const SESSION_ID_HEADER = 'session_id';
 // Codex itself now sends the hyphenated form.
 const CLIENT_SESSION_ID_HEADER = 'session-id';
 
+/** The upstream prompt-cache session on a prepared Responses request, or null when sessionless. */
+function effectiveCacheSession(headers: Record<string, string>): string | null {
+  return getHeader(headers, SESSION_ID_HEADER).trim()
+    || getHeader(headers, CLIENT_SESSION_ID_HEADER).trim()
+    || null;
+}
+
 function expandHome(path: string): string {
   if (path === '~') return homedir();
   if (path.startsWith('~/')) return resolve(homedir(), path.slice(2));
@@ -732,6 +739,8 @@ class OpenAIResponsesProvider implements Provider {
         retryStatusCodes: [429],
         // The login is the Codex CLI's: a Codex buyer's own agent (`codex_cli_rs/...`) goes on as before.
         forwardClientUserAgent: /^codex/i,
+        // Scope warm prompt-cache priority to the effective upstream cache session (null skips warm cache for sessionless requests).
+        laneWarmScope: (request) => effectiveCacheSession(request.headers),
       },
     });
 
@@ -796,7 +805,7 @@ class OpenAIResponsesProvider implements Provider {
       return prepared.response;
     }
     if (prepared.forcedStream) {
-      return finishResponse(await this.inner.handleRequest(prepared.request), prepared);
+      return finishResponse(await this.inner.handleRequest(prepared.request, callbacks.signal), prepared);
     }
     const { movedInstructions } = prepared;
     if (movedInstructions === undefined) {

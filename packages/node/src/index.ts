@@ -229,11 +229,17 @@ export {
   SELLER_SELF_HEALTH_FAILING_CODE,
   SELF_HEALTH_ERROR_STATUS,
   buildSelfHealthErrorResponse,
+  buildSellerBusyResponse,
   describeServiceHealth,
+  laneRefusalOf,
+  SellerLaneRefusalError,
+  sellerLaneRefusalErrorOf,
   VIDEO_DOWNLOAD_BUSY_CODE,
   LANE_REFUSAL_HEADER,
   SELLER_BUSY_CODE,
+  type LaneRefusal,
 } from './health/self-health-error.js';
+export { StreamOutcome } from './health/stream-outcome.js';
 export {
   buildNetworkServiceOffers,
   withServiceCatalogMemo,

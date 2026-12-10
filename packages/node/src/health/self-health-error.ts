@@ -210,6 +210,37 @@ export function parseLaneRefusalHeader(headers: Record<string, string> | undefin
 }
 
 /**
+ * The lane a 429 refusal or provider response names, or null when it is not a 429 or names no known lane.
+ */
+export function laneRefusalOf(
+  result: { statusCode: number; headers?: Record<string, string> } | null | undefined,
+): LaneRefusal | null {
+  return result?.statusCode === 429 ? parseLaneRefusalHeader(result.headers) : null;
+}
+
+/**
+ * Thrown by a streaming wrapper (such as an agent tool loop) when a later iteration is refused by
+ * the seller's own priority lanes after 200 headers were already sent to the buyer, so the seller
+ * terminates the stream without counting the refusal against upstream health or performance.
+ */
+export class SellerLaneRefusalError extends Error {
+  constructor(readonly laneRefusal: LaneRefusal, message: string) {
+    super(message);
+    this.name = 'SellerLaneRefusalError';
+  }
+}
+
+/** Extracts the lane refusal from a {@link SellerLaneRefusalError} (works across realms). */
+export function sellerLaneRefusalErrorOf(err: unknown): LaneRefusal | null {
+  if (err instanceof SellerLaneRefusalError) return err.laneRefusal;
+  if (err instanceof Error && err.name === 'SellerLaneRefusalError') {
+    const lane = (err as { laneRefusal?: unknown }).laneRefusal;
+    if (typeof lane === 'string' && LANE_REFUSALS.has(lane)) return lane as LaneRefusal;
+  }
+  return null;
+}
+
+/**
  * What a buyer gets for a lane refusal: a 429 that names the lane, with no `retry-after`, since a slot frees in
  * seconds. It is the seller's own answer, never reported as the upstream's rate limit.
  */

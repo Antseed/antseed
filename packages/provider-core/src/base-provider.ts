@@ -158,7 +158,7 @@ export class BaseProvider implements Provider {
     }
   }
 
-  async handleRequest(req: SerializedHttpRequest): Promise<SerializedHttpResponse> {
+  async handleRequest(req: SerializedHttpRequest, signal?: AbortSignal): Promise<SerializedHttpResponse> {
     this._activeCount++;
     try {
       const responsePromise = new Promise<SerializedHttpResponse>((resolve, reject) => {
@@ -169,8 +169,9 @@ export class BaseProvider implements Provider {
           streamChunks: [],
         });
       });
+      responsePromise.catch(() => {});
 
-      await this._relay.handleRequest(req);
+      await this._relay.handleRequest(req, signal);
 
       return await responsePromise;
     } catch (err) {
@@ -200,8 +201,9 @@ export class BaseProvider implements Provider {
           streamCallbacks: callbacks,
         });
       });
+      responsePromise.catch(() => {});
 
-      await this._relay.handleRequest(req);
+      await this._relay.handleRequest(req, callbacks.signal);
 
       return await responsePromise;
     } catch (err) {

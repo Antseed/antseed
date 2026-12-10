@@ -1719,4 +1719,66 @@ describe('the check before payment', () => {
       rmSync(dirname(authFile), { recursive: true, force: true });
     }
   });
+
+  it('scopes warm priority to the effective upstream cache session and skips sessionless requests', async () => {
+    const authFile = writeAuthFile({ tokens: { access_token: makeJwt({}), account_id: 'acct-file' } });
+    const sse = 'event: response.completed\ndata: {"type":"response.completed","response":{"id":"resp_1","object":"response","status":"completed","output":[]}}\n\n';
+    const answer = () => new Response(sse, { status: 200, headers: { 'content-type': 'text/event-stream' } });
+    const fetchMock = vi.fn().mockImplementation(async () => answer());
+    globalThis.fetch = fetchMock as unknown as typeof fetch;
+    const provider = plugin.createProvider({
+      OPENAI_RESPONSES_AUTH_FILE: authFile,
+      ANTSEED_ALLOWED_SERVICES: 'gpt-5.5',
+      ANTSEED_MAX_CONCURRENCY: '1',
+    });
+    const turn1 = [{ role: 'user', content: `first ${'u'.repeat(12_000)}` }];
+    const turn2 = [...turn1, { role: 'assistant', content: 'ok' }, { role: 'user', content: 'next?' }];
+    const makeReq = (
+      requestId: string,
+      buyer: string,
+      input: unknown[],
+      opts: { headerSession?: string; promptCacheKey?: string } = {},
+    ) => ({
+      requestId,
+      method: 'POST',
+      path: '/v1/responses',
+      headers: {
+        'content-type': 'application/json',
+        'x-antseed-buyer-peer-id': buyer,
+        ...(opts.headerSession ? { 'session-id': opts.headerSession } : {}),
+      },
+      body: new TextEncoder().encode(JSON.stringify({
+        model: 'gpt-5.5',
+        instructions: 'Be brief.',
+        ...(opts.promptCacheKey ? { prompt_cache_key: opts.promptCacheKey } : {}),
+        input,
+      })),
+    });
+    try {
+      // Complete one sessionless request and one session-scoped request for buyer 'a'.
+      await provider.handleRequest(makeReq('no-sess-1', 'a', turn1));
+      await provider.handleRequest(makeReq('sess-1', 'a', turn1, { headerSession: 'sess-A' }));
+
+      // Fill the cold lane with holder + waiter.
+      let finish!: (response: Response) => void;
+      fetchMock.mockReturnValueOnce(new Promise<Response>((resolve) => { finish = resolve; }));
+      const busy = provider.handleRequest(makeReq('busy', 'holder', [{ role: 'user', content: 'hold' }], { headerSession: 'h' }));
+      await vi.waitFor(() => expect(fetchMock).toHaveBeenCalledTimes(3));
+      const queued = provider.handleRequest(makeReq('queued', 'q', [{ role: 'user', content: 'wait' }], { headerSession: 'q' }));
+
+      // Same buyer + same session (via header OR promoted prompt_cache_key) -> warm (not refused).
+      expect(provider.checkRequest!(makeReq('same-hdr', 'a', turn2, { headerSession: 'sess-A' }))).toBeNull();
+      expect(provider.checkRequest!(makeReq('same-key', 'a', turn2, { promptCacheKey: 'sess-A' }))).toBeNull();
+      // Same buyer + different session -> cold (refused).
+      expect(provider.checkRequest!(makeReq('diff-sess', 'a', turn2, { headerSession: 'sess-B' }))).toMatchObject({ statusCode: 429, code: 'seller_busy' });
+      // Same buyer + no session -> cold (refused; sessionless turn1 did not seed warm index).
+      expect(provider.checkRequest!(makeReq('no-sess-2', 'a', turn2))).toMatchObject({ statusCode: 429, code: 'seller_busy' });
+
+      fetchMock.mockImplementation(async () => answer());
+      finish(answer());
+      await Promise.all([busy, queued]);
+    } finally {
+      rmSync(dirname(authFile), { recursive: true, force: true });
+    }
+  });
 });

@@ -81,7 +81,7 @@ import { ExposedSseStream, exposedJsonBody, type SellerCost } from './utils/resp
 import { usageForBilling } from '@antseed/buyer-core';
 import { isCanonicalRequestPath } from './proxy/request-path.js';
 import { SERVICE_REQUIRED, billedRequestBody, requestedMaxOutputTokens, type BilledRequestBody } from './requested-service.js';
-import { buildSelfHealthErrorResponse, buildSellerBusyResponse, buildUpstreamRateLimitedResponse, buildUpstreamUnavailableResponse, describeUpstreamError, isUpstreamAccountError, isUpstreamFailureStatus, isVideoDownloadBusy, parseLaneRefusalHeader, upstreamBotBlock, type LaneRefusal } from './health/self-health-error.js';
+import { buildSelfHealthErrorResponse, buildSellerBusyResponse, buildUpstreamRateLimitedResponse, buildUpstreamUnavailableResponse, describeUpstreamError, isUpstreamAccountError, isUpstreamFailureStatus, isVideoDownloadBusy, laneRefusalOf, sellerLaneRefusalErrorOf, upstreamBotBlock, type LaneRefusal } from './health/self-health-error.js';
 import type { ServicePerformanceTracker } from './health/service-performance.js';
 import { StreamOutcome } from './health/stream-outcome.js';
 import { routingProtocolForPath, routingProtocolOf, routingRequestOf, routingWireProtocol, ROUTING_PROTOCOLS, type RoutingProtocol } from '@antseed/protocol/routing';
@@ -352,6 +352,15 @@ export class SellerRequestHandler {
       maxUploadBodyBytes: this._deps.maxUploadBodyBytes,
       sharedUploadBudget: this._inFlightRequestBytes,
     });
+    const connAbort = new AbortController();
+    const abortIfDisconnected = (state: ConnectionState): void => {
+      if (state === ConnectionState.Closing || state === ConnectionState.Closed || state === ConnectionState.Failed) {
+        conn.off?.('stateChange', abortIfDisconnected);
+        if (!connAbort.signal.aborted) connAbort.abort(new Error('Buyer disconnected'));
+      }
+    };
+    abortIfDisconnected(conn.state);
+    if (!connAbort.signal.aborted) conn.on?.('stateChange', abortIfDisconnected);
 
     /** A request's buyer-limit reservation, finished with the tokens it used however the request ends. */
     const handleProxyRequest = async (request: SerializedHttpRequest, usageHold: BuyerUsageHold): Promise<void> => {
@@ -518,18 +527,19 @@ export class SellerRequestHandler {
       }
       if (refusal) {
         // A full lane is answered as after payment; any other refusal carries no header of the provider's.
-        const lane = refusal.statusCode === 429 ? parseLaneRefusalHeader(refusal.headers) : null;
+        const lane = laneRefusalOf(refusal);
         if (!lane) {
           this._sendJsonError(mux, request.requestId, refusal.statusCode, refusal.code, refusal.message);
           return;
         }
+        const spm = this._deps.sellerPaymentManager;
+        const oneOff = spm?.getOneOffChannelForRequest(buyerPeerId, request.requestId) ?? null;
         const busyResponse = buildSellerBusyResponse(request.requestId, lane);
         const refusedAt = Date.now();
         mux.sendProxyResponse(busyResponse);
         // The buyer retries a busy answer with the same request id, and pairs each answer with the
         // ResponseAuth of that id: without one here, the retry's answer would be checked against this one.
         if (conn.hasRemoteCapability(CONNECTION_CAPABILITY_RESPONSE_AUTH_V1)) {
-          const spm = this._deps.sellerPaymentManager;
           this._sendResponseAuthBestEffort(
             verificationMux,
             { ...request, headers: wireHeaders, body: wireBody },
@@ -541,11 +551,16 @@ export class SellerRequestHandler {
               responseStartedAt: refusedAt,
               responseCompletedAt: refusedAt,
               // The channel the buyer expects: a video create's own one-off channel once it is open, else its session.
-              channelId: spm?.getOneOffChannelForRequest(buyerPeerId, request.requestId)?.sessionId
+              channelId: oneOff?.sessionId
                 ?? spm?.getChannelByPeer(buyerPeerId)?.sessionId
                 ?? null,
             },
           );
+        }
+        // If this retry already opened a one-off channel for a video create, retire and close it at zero
+        // without touching a channel another attempt already claimed, so the buyer's reserve unlocks at once.
+        if (oneOff && nativeVideoRoute(request)?.action === 'create' && spm?.claimOneOffChannel?.(oneOff.sessionId)) {
+          this._closeOneOffBestEffort(oneOff.sessionId, 'video create refused: seller busy');
         }
         return;
       }
@@ -1170,7 +1185,7 @@ export class SellerRequestHandler {
           const sellerCost: SellerCost | undefined = unitBillingModel ? undefined
             : isServedFree ? () => 0 : (usage) => tokenCostUsd(usage, requestPricing);
           let response = await this._executeRequest(provider, request, sellerCost, {
-            signal: isDownload ? mux.downloadSignal(request.requestId) : undefined,
+            signal: isDownload ? mux.downloadSignal(request.requestId) : connAbort.signal,
             onResponseStart: (streamResponseStart) => {
               markFreeAllowance(streamResponseStart.headers, coveredByAllowance);
               if (isDownload) downloadHash = createStreamingResponseHash(streamResponseStart);
@@ -1215,7 +1230,7 @@ export class SellerRequestHandler {
           // The provider's own lanes refused it without calling the upstream: it says nothing about the upstream's
           // health, and the buyer is told the seller is busy, with no retry-after. A 429 whose header names no
           // known lane is the upstream's.
-          laneRefusal = !streamedResponseStarted && statusCode === 429 ? parseLaneRefusalHeader(response.headers) : null;
+          laneRefusal = !streamedResponseStarted ? laneRefusalOf(response) : null;
           if (!laneRefusal) {
             this._deps.emit('provider:response', { provider, service: requestedModel, statusCode, body: upstreamError, billable: videoRoute?.action !== 'retrieve' });
           }
@@ -1285,10 +1300,18 @@ export class SellerRequestHandler {
             });
           }
         } catch (err) {
+          if (!isDownload && connAbort.signal.aborted && err instanceof Error && err.name === 'AbortError') {
+            debugLog(`[SellerHandler] Request cancelled after buyer disconnected (reqId=${request.requestId.slice(0, 8)})`);
+            if (videoRoute?.action === 'create') this._closeOneOffBestEffort(oneOffChannelId, 'buyer disconnected before upstream');
+            return;
+          }
           const message = err instanceof Error ? err.message : "Internal error";
           // An exception can quote the upstream's answer; content-free mode keeps only that it failed.
           failureMessage = isContentFreeLogging() ? 'provider call failed' : message;
-          this._deps.emit('provider:failure', { provider, service: requestedModel, billable: videoRoute?.action !== 'retrieve' });
+          laneRefusal = sellerLaneRefusalErrorOf(err);
+          if (!laneRefusal) {
+            this._deps.emit('provider:failure', { provider, service: requestedModel, billable: videoRoute?.action !== 'retrieve' });
+          }
           debugWarn(`[SellerHandler] Provider exception: provider="${provider.name}" model="${requestedModel}" buyer=${buyerPeerId.slice(0, 12)}... (${Date.now() - startTime}ms) ${message}`);
           if (videoRoute?.action === 'create') this._closeOneOffBestEffort(oneOffChannelId, 'video create failed');
           // The exception can quote the upstream (its account, its answer): the buyer only learns the request failed.

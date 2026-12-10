@@ -312,4 +312,93 @@ describe('runAgentLoopStream — chunk-boundary handling', () => {
     expect(events.filter(e => e.includes('event: message_stop'))).toHaveLength(1);
     expect(text).toContain('Final answer');
   });
+
+  it('throws on a buffered 429 lane refusal during a streamed tool follow-up once headers are sent', async () => {
+    let call = 0;
+    const busy429 = (requestId: string): SerializedHttpResponse => ({
+      requestId,
+      statusCode: 429,
+      headers: { 'content-type': 'application/json', 'x-antseed-lane-refusal': 'cold_full' },
+      body: encoder.encode(JSON.stringify({ error: { type: 'seller_busy', code: 'seller_busy', message: 'Max concurrency reached' } })),
+    });
+    const inner: Provider = {
+      name: 'fake',
+      services: ['claude-sonnet-4-5-20250929'],
+      pricing: { defaults: { inputUsdPerMillion: 3, outputUsdPerMillion: 15 } },
+      maxConcurrency: 1,
+      getCapacity: () => ({ current: 0, max: 1 }),
+      handleRequest: async () => { throw new Error('unexpected non-streaming call'); },
+      handleRequestStream: async (req, callbacks) => {
+        call += 1;
+        if (call === 1) {
+          callbacks.onResponseStart({ requestId: req.requestId, statusCode: 200, headers: { 'content-type': 'text/event-stream' }, body: new Uint8Array(0) });
+          callbacks.onResponseChunk({ requestId: req.requestId, data: encoder.encode(ITER1_SSE), done: true });
+          return { requestId: req.requestId, statusCode: 200, headers: { 'content-type': 'text/event-stream' }, body: encoder.encode(ITER1_SSE) };
+        }
+        // Buffered non-streaming lane 429: resolves without calling stream callbacks.
+        return busy429(req.requestId);
+      },
+    };
+    const resolved = { definition: AGENT, tools: [knowledgeTool(KNOWLEDGE)] };
+    // Mid-loop tool follow-up refusal (maxIterations=5) throws SellerLaneRefusalError.
+    await expect(runAgentLoopStream(inner, makeReq(), () => resolved, {
+      onResponseStart: () => {},
+      onResponseChunk: () => {},
+    }, { maxIterations: 5 })).rejects.toMatchObject({ name: 'SellerLaneRefusalError', laneRefusal: 'cold_full' });
+
+    // Final call refusal after maxIterations=1 throws SellerLaneRefusalError.
+    call = 0;
+    await expect(runAgentLoopStream(inner, makeReq(), () => resolved, {
+      onResponseStart: () => {},
+      onResponseChunk: () => {},
+    }, { maxIterations: 1 })).rejects.toMatchObject({ name: 'SellerLaneRefusalError', laneRefusal: 'cold_full' });
+
+    // First-iteration buffered 429 before headers are sent: preserved as plain 429 response.
+    let started = false;
+    const firstBusyInner: Provider = {
+      ...inner,
+      handleRequestStream: async (req) => busy429(req.requestId),
+    };
+    const plain = await runAgentLoopStream(firstBusyInner, makeReq(), () => resolved, {
+      onResponseStart: () => { started = true; },
+      onResponseChunk: () => {},
+    });
+    expect(started).toBe(false);
+    expect(plain.statusCode).toBe(429);
+    expect(plain.headers['x-antseed-lane-refusal']).toBe('cold_full');
+  });
+
+  it('returns iteration-1 error responses that call onResponseStart (held 429, 404 JSON, streamed 500) without throwing', async () => {
+    const resolved = { definition: AGENT, tools: [knowledgeTool(KNOWLEDGE)] };
+    for (const [statusCode, contentType] of [
+      [429, 'text/event-stream'],
+      [404, 'application/json'],
+      [500, 'text/event-stream'],
+    ] as const) {
+      const inner: Provider = {
+        name: 'fake',
+        services: ['claude-sonnet-4-5-20250929'],
+        pricing: { defaults: { inputUsdPerMillion: 3, outputUsdPerMillion: 15 } },
+        maxConcurrency: 1,
+        getCapacity: () => ({ current: 0, max: 1 }),
+        handleRequest: async () => { throw new Error('unexpected non-streaming call'); },
+        handleRequestStream: async (req, callbacks) => {
+          const res: SerializedHttpResponse = {
+            requestId: req.requestId,
+            statusCode,
+            headers: { 'content-type': contentType },
+            body: encoder.encode(JSON.stringify({ error: { message: `status ${statusCode}` } })),
+          };
+          callbacks.onResponseStart(res);
+          callbacks.onResponseChunk({ requestId: req.requestId, data: res.body, done: true });
+          return res;
+        },
+      };
+      const result = await runAgentLoopStream(inner, makeReq(), () => resolved, {
+        onResponseStart: () => {},
+        onResponseChunk: () => {},
+      });
+      expect(result.statusCode).toBe(statusCode);
+    }
+  });
 });

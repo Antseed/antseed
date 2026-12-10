@@ -80,8 +80,8 @@ class ClaudeOAuthProvider extends BaseProvider {
     return super.checkRequest(req, addClaudeCodeIdentity);
   }
 
-  override handleRequest(req: SerializedHttpRequest): Promise<SerializedHttpResponse> {
-    return super.handleRequest(addClaudeCodeIdentity(req));
+  override handleRequest(req: SerializedHttpRequest, signal?: AbortSignal): Promise<SerializedHttpResponse> {
+    return super.handleRequest(addClaudeCodeIdentity(req), signal);
   }
 
   override handleRequestStream(

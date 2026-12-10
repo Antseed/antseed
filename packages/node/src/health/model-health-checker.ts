@@ -5,7 +5,7 @@ import type { SerializedHttpRequest } from '../types/http.js';
 import { isAudioSpeechProtocol, isNativeVideoProtocol, isRoutingProtocol, type ServiceApiProtocol } from '../types/service-api.js';
 import { debugLog, debugWarn, isContentFreeLogging, upstreamErrorCode } from '../utils/debug.js';
 import { isLiveResponseOutOfCredit, isUpstreamOutOfCredit } from './upstream-credit.js';
-import { parseLaneRefusalHeader } from './self-health-error.js';
+import { laneRefusalOf } from './self-health-error.js';
 
 /** Default sweep interval. Each sweep sends one 1-token probe per service without recent buyer traffic. */
 export const DEFAULT_HEALTH_CHECK_INTERVAL_MS = 5 * 60_000;
@@ -466,8 +466,18 @@ export class ModelHealthChecker {
     const state = this._stateFor(provider, service);
     if (state.probeInFlight) return;
     state.probeInFlight = true;
+    const previousProbeAt = state.lastProbeAt;
     const probeStartedAt = Date.now();
     state.lastProbeAt = probeStartedAt;
+
+    const skipIfLaneRefused = (result: { statusCode: number; headers?: Record<string, string> } | null | undefined): boolean => {
+      if (!laneRefusalOf(result)) return false;
+      state.lastProbeAt = previousProbeAt;
+      state.lastStatusCode = 429;
+      state.lastDetail = 'Skipped: the provider is at its working limit';
+      debugLog(`[ModelHealth] ${provider.name}/${service}: ${state.lastDetail}`);
+      return true;
+    };
 
     let outcome: ProbeOutcome;
     let reason: ServiceHealthReason;
@@ -482,12 +492,8 @@ export class ModelHealthChecker {
       }
       const request = buildHealthProbeRequest(service, protocol);
       // A provider whose lanes would refuse the probe at once is at its working limit: the probe would only wait
-      // for a slot a paying buyer needs. No result either way.
-      const refused = probeProvider.checkRequest?.(request);
-      if (refused?.statusCode === 429 && parseLaneRefusalHeader(refused.headers)) {
-        state.lastStatusCode = refused.statusCode;
-        state.lastDetail = 'Skipped: the provider is at its working limit';
-        debugLog(`[ModelHealth] ${provider.name}/${service}: ${state.lastDetail}`);
+      // for a slot a paying buyer needs. No result either way, and recovery backoff is not restarted.
+      if (skipIfLaneRefused(probeProvider.checkRequest?.(request))) {
         return;
       }
       const response = await withTimeout(
@@ -495,13 +501,10 @@ export class ModelHealthChecker {
         this._probeTimeoutMs,
         `health probe for ${service} timed out after ${this._probeTimeoutMs}ms`,
       );
-      state.lastStatusCode = response.statusCode;
-      if (response.statusCode === 429 && parseLaneRefusalHeader(response.headers)) {
-        // The provider's own lanes refused the probe without calling the upstream: no result either way.
-        state.lastDetail = 'Skipped: the provider is at its working limit';
-        debugLog(`[ModelHealth] ${provider.name}/${service}: ${state.lastDetail}`);
+      if (skipIfLaneRefused(response)) {
         return;
       }
+      state.lastStatusCode = response.statusCode;
       outcome = classifyProbeStatus(response.statusCode);
       reason = reasonForStatus(response.statusCode);
       // Classified on the body itself, not the 200-byte summary: a billing code can follow a long message.

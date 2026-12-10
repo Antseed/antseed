@@ -883,4 +883,78 @@ describe('SellerLanes', () => {
     expect(warn.mock.calls[0]![0]).toContain('"of"');
     warn.mockRestore();
   });
+
+  describe('server-side conversation history', () => {
+    it('returns null for prompts with previous_response_id or conversation, keeping distinct stored histories out of the warm lane', () => {
+      const instructions = 'i'.repeat(12_000);
+      const input = [{ role: 'user', content: 'short turn' }];
+      expect(promptBoundaries({ model: 'm', instructions, input, previous_response_id: 'resp_1' })).toBeNull();
+      expect(promptBoundaries({ model: 'm', instructions, input, conversation: 'conv_1' })).toBeNull();
+      // Explicit null means no server-side chain and still classifies normally.
+      const unchained = promptBoundaries({ model: 'm', instructions, input, previous_response_id: null, conversation: null });
+      expect(unchained).not.toBeNull();
+      const lanes = new SellerLanes(1);
+      lanes.recordCompleted('a', promptBoundaries({ model: 'm', instructions, input, previous_response_id: 'resp_1' }));
+      expect(lanes.classify('a', unchained).warm).toBe(false);
+      lanes.recordCompleted('a', unchained);
+      expect(lanes.classify('a', promptBoundaries({ model: 'm', instructions, input, previous_response_id: 'resp_2' })).warm).toBe(false);
+    });
+  });
+
+  describe('service-scoped overload feedback', () => {
+    it('does not cut shared cap or drop unrelated service waiters when a non-shared upstream fails', async () => {
+      vi.useFakeTimers();
+      try {
+        const lanes = new SellerLanes(4);
+        const slots = fill(lanes, 4);
+        const coldA = waits(lanes.acquire({ ...cold('a'), service: 'model-a' }));
+        const coldB = waits(lanes.acquire({ ...cold('b'), service: 'model-b' }));
+        const warmA = waits(lanes.acquire({ ...warm('wa'), service: 'model-a' }));
+        const warmB = waits(lanes.acquire({ ...warm('wb'), service: 'model-b' }));
+        lanes.upstreamStatus(429, { service: 'model-a', sharedCapacity: false });
+        expect(lanes.cap).toBe(4);
+        expect(await coldA).toMatchObject({ admitted: false, refusal: 'cold_full' });
+        // Second 429 on model-a within 3 s also drops model-a's warm waiter, leaving model-b's queues intact.
+        vi.advanceTimersByTime(500);
+        lanes.upstreamStatus(429, { service: 'model-a', sharedCapacity: false });
+        expect(lanes.cap).toBe(4);
+        expect(await warmA).toMatchObject({ admitted: false, refusal: 'warm_full' });
+        expect(lanes.queued).toBe(2);
+        lanes.release(slots[0], 200);
+        lanes.release(slots[1], 200);
+        expect(await warmB).toMatchObject({ admitted: true });
+        expect(await coldB).toMatchObject({ admitted: true });
+        lanes.close();
+      } finally {
+        vi.useRealTimers();
+      }
+    });
+  });
+
+  describe('cancellation while queued', () => {
+    it('removes a cancelled waiter immediately and frees its queue place without consuming a slot', async () => {
+      vi.useFakeTimers();
+      try {
+        const lanes = new SellerLanes(1);
+        const [slot] = fill(lanes, 1);
+        const aborted = new AbortController();
+        aborted.abort();
+        expect(lanes.acquire(cold('already-gone'), aborted.signal)).toMatchObject({ admitted: false, cancelled: true });
+
+        const ac = new AbortController();
+        const queuedCancelled = waits(lanes.acquire(warm('gone'), ac.signal));
+        const queuedLive = waits(lanes.acquire(warm('live')));
+        expect(lanes.queued).toBe(2);
+        ac.abort();
+        expect(await queuedCancelled).toMatchObject({ admitted: false, cancelled: true });
+        expect(lanes.queued).toBe(1);
+        lanes.release(slot, 200);
+        expect(await queuedLive).toMatchObject({ admitted: true });
+        expect(vi.getTimerCount()).toBe(0);
+        lanes.close();
+      } finally {
+        vi.useRealTimers();
+      }
+    });
+  });
 });

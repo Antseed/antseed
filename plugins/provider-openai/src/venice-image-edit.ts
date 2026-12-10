@@ -308,14 +308,24 @@ export class VeniceImageEditProvider implements Provider {
     await this.afterInit?.();
   }
 
-  async handleRequest(request: SerializedHttpRequest): Promise<SerializedHttpResponse> {
+  async handleRequest(request: SerializedHttpRequest, signal?: AbortSignal): Promise<SerializedHttpResponse> {
+    if (signal?.aborted) {
+      const err = new Error('Request cancelled: buyer disconnected');
+      err.name = 'AbortError';
+      throw err;
+    }
     if (!isImageEditRequest(request)) {
-      return this.delegate.handleRequest(request);
+      return this.delegate.handleRequest(request, signal);
     }
 
     const result = await adaptRequest(request, this.editModelMap);
     if ('response' in result) return result.response;
-    const response = await this.delegate.handleRequest(result.adapted);
+    if (signal?.aborted) {
+      const err = new Error('Request cancelled: buyer disconnected');
+      err.name = 'AbortError';
+      throw err;
+    }
+    const response = await this.delegate.handleRequest(result.adapted, signal);
     return adaptResponse(response);
   }
 
@@ -326,7 +336,7 @@ export class VeniceImageEditProvider implements Provider {
     if (!isImageEditRequest(request) && this.delegate.handleRequestStream) {
       return this.delegate.handleRequestStream(request, callbacks);
     }
-    return this.handleRequest(request);
+    return this.handleRequest(request, callbacks.signal);
   }
 
   /** The delegate's check, so its lanes can refuse a request before payment. */

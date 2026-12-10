@@ -1,9 +1,11 @@
-import type {
-  Provider,
-  SerializedHttpRequest,
-  SerializedHttpResponse,
-  SerializedHttpResponseChunk,
-  ProviderStreamCallbacks,
+import {
+  laneRefusalOf,
+  SellerLaneRefusalError,
+  type Provider,
+  type SerializedHttpRequest,
+  type SerializedHttpResponse,
+  type SerializedHttpResponseChunk,
+  type ProviderStreamCallbacks,
 } from '@antseed/node';
 import type { AntAgentDefinition } from './loader.js';
 import type { AntAgentTool } from './tools.js';
@@ -315,8 +317,11 @@ export async function runAgentLoopStream(
     // For Anthropic format: suppress message_start on non-first iterations and
     // message_stop on non-final iterations to maintain one continuous SSE envelope.
     // For all formats: suppress antseed_* tool call events.
+    const hadHeadersBeforeCall = headersSent;
+    let startedWithSuccess = false;
     let streamResponse: SerializedHttpResponse;
     let suppressingChunks = false;
+    let iterationDoneSent = false;
     const eventBuffer = createSseEventBuffer();
     const forwardEvent = (event: string): void => {
       if (suppressingChunks) return;
@@ -337,28 +342,42 @@ export async function runAgentLoopStream(
     };
     try {
       streamResponse = await inner.handleRequestStream!(augReq, {
+        signal: callbacks.signal,
         onResponseStart: (res) => {
           if (!headersSent) {
             callbacks.onResponseStart(res);
             headersSent = true;
+            startedWithSuccess = res.statusCode < 400;
           }
         },
         onResponseChunk: (chunk) => {
           // Once suppression starts, drop everything of this iteration, including the provider's done chunk.
           if (suppressingChunks) return;
           forwardChunkAsEvents(chunk, eventBuffer, forwardEvent, (c) => {
-            if (!suppressingChunks) callbacks.onResponseChunk(c);
+            if (!suppressingChunks) {
+              if (c.done) iterationDoneSent = true;
+              callbacks.onResponseChunk(c);
+            }
           });
         },
       });
     } catch (err) {
+      if (callbacks.signal?.aborted) {
+        throw err;
+      }
       // If streaming fails, try non-streaming fallback with tool call stripping
       debugLog(`${reqTag}: stream failed, falling back to non-streaming`);
       const augReqNonStream: SerializedHttpRequest = {
         ...req,
         body: encoder.encode(JSON.stringify({ ...body, stream: false })),
       };
-      const response = await inner.handleRequest(augReqNonStream);
+      const response = await inner.handleRequest(augReqNonStream, callbacks.signal);
+      if ((hadHeadersBeforeCall || startedWithSuccess) && response.statusCode >= 400) {
+        const lane = laneRefusalOf(response);
+        throw lane
+          ? new SellerLaneRefusalError(lane, `Agent follow-up refused by seller lane (${lane})`)
+          : new Error(`Agent follow-up failed with HTTP ${response.statusCode}`);
+      }
       let responseBody: Uint8Array = response.body;
       try {
         const parsed = JSON.parse(decoder.decode(response.body)) as Record<string, unknown>;
@@ -374,20 +393,36 @@ export async function runAgentLoopStream(
       return cleanedResponse;
     }
 
+    // An unsuccessful follow-up after 200 headers were already sent (such as a buffered lane 429)
+    // must propagate to the seller's stream-failure path so the buyer gets an error event and terminal chunk.
+    // On the initial call when no 200 stream started (including held 429s or JSON 4xx errors), return as-is.
+    if (streamResponse.statusCode >= 400) {
+      if (hadHeadersBeforeCall || startedWithSuccess) {
+        const lane = laneRefusalOf(streamResponse);
+        throw lane
+          ? new SellerLaneRefusalError(lane, `Agent tool follow-up refused by seller lane (${lane})`)
+          : new Error(`Agent tool follow-up failed with HTTP ${streamResponse.statusCode}`);
+      }
+      return streamResponse;
+    }
+
     // Parse the buffered SSE response to check for tool calls
     let responseBody: Record<string, unknown>;
     try {
       responseBody = parseSSEResponse(streamResponse.body, format);
     } catch {
+      if (headersSent && !iterationDoneSent) {
+        callbacks.onResponseChunk({ requestId: req.requestId, data: new Uint8Array(0), done: true });
+      }
       // Can't parse — treat as done
       return streamResponse;
     }
 
     const action = inspectResponse(responseBody, format);
     if (action.type === 'done') {
-      if (suppressingChunks) {
-        // We suppressed chunks (detected internal tool call) but inspectResponse
-        // resolved as done (e.g. mixed buyer+internal calls). Close the buyer's stream.
+      if (suppressingChunks || (headersSent && !iterationDoneSent)) {
+        // We suppressed chunks (detected internal tool call) or received a non-streaming answer
+        // after headers were already sent. Close the buyer's stream.
         callbacks.onResponseChunk({ requestId: req.requestId, data: new Uint8Array(0), done: true });
       }
       debugLog(`${reqTag}: stream iteration ${i + 1} done (no internal tool calls)`);
@@ -419,14 +454,36 @@ export async function runAgentLoopStream(
     if (format === 'openai-responses' && messageStartSent && eventHasResponseCreated(event)) return;
     callbacks.onResponseChunk({ requestId: req.requestId, data: encoder.encode(event), done: false });
   };
-  return inner.handleRequestStream!(finalReq, {
+  const hadHeadersBeforeFinal = headersSent;
+  let finalStartedWithSuccess = false;
+  let finalDoneSent = false;
+  const finalResponse = await inner.handleRequestStream!(finalReq, {
+    signal: callbacks.signal,
     onResponseStart: (res) => {
       if (!headersSent) {
         callbacks.onResponseStart(res);
+        headersSent = true;
+        finalStartedWithSuccess = res.statusCode < 400;
       }
     },
     onResponseChunk: (chunk) => {
-      forwardChunkAsEvents(chunk, finalEventBuffer, forwardFinalEvent, (c) => { callbacks.onResponseChunk(c); });
+      forwardChunkAsEvents(chunk, finalEventBuffer, forwardFinalEvent, (c) => {
+        if (c.done) finalDoneSent = true;
+        callbacks.onResponseChunk(c);
+      });
     },
   });
+  if (finalResponse.statusCode >= 400) {
+    if (hadHeadersBeforeFinal || finalStartedWithSuccess) {
+      const lane = laneRefusalOf(finalResponse);
+      throw lane
+        ? new SellerLaneRefusalError(lane, `Agent final follow-up refused by seller lane (${lane})`)
+        : new Error(`Agent final follow-up failed with HTTP ${finalResponse.statusCode}`);
+    }
+    return finalResponse;
+  }
+  if (headersSent && !finalDoneSent) {
+    callbacks.onResponseChunk({ requestId: req.requestId, data: new Uint8Array(0), done: true });
+  }
+  return finalResponse;
 }

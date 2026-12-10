@@ -270,6 +270,65 @@ describe('reasoning efforts from the upstream model listing', () => {
     expect(wrapped.checkRequest(request)).toBeNull();
   });
 
+  it('forwards callbacks.signal through VeniceImageEditProvider to cancel a queued image edit on disconnect', async () => {
+    let finishFirst!: (response: Response) => void;
+    let finishSecond!: (response: Response) => void;
+    let calls = 0;
+    const fetchMock = mockFetch(() => {
+      calls += 1;
+      if (calls === 1) return new Promise<Response>((resolve) => { finishFirst = resolve; });
+      if (calls === 2) return new Promise<Response>((resolve) => { finishSecond = resolve; });
+      return Promise.resolve(json({ ok: true }));
+    });
+    const delegate = await plugin.createProvider({
+      OPENAI_API_KEY: 'sk-test-key',
+      OPENAI_BASE_URL: 'https://upstream.example',
+      ANTSEED_ALLOWED_SERVICES: 'edit-svc',
+      ANTSEED_MAX_CONCURRENCY: '2',
+    });
+    const wrapped = new VeniceImageEditProvider(delegate, { 'edit-svc': 'venice-edit' });
+    const hold = (id: string, buyer: string) => wrapped.handleRequest({
+      requestId: id,
+      method: 'POST',
+      path: '/v1/chat/completions',
+      headers: { 'content-type': 'application/json', 'x-antseed-buyer-peer-id': buyer },
+      body: new TextEncoder().encode(JSON.stringify({ model: 'edit-svc', messages: [{ role: 'user', content: 'hold' }] })),
+    });
+    const first = hold('h1', 'a');
+    const second = hold('h2', 'b');
+    await vi.waitFor(() => expect(fetchMock).toHaveBeenCalledTimes(2));
+
+    const form = new FormData();
+    form.append('model', 'edit-svc');
+    form.append('prompt', 'add sunglasses');
+    form.append('image', new Blob([new Uint8Array([1, 2, 3])], { type: 'image/png' }), 'in.png');
+    const encoded = new Response(form);
+    const editReq = {
+      requestId: 'edit-1',
+      method: 'POST',
+      path: '/v1/images/edits',
+      headers: {
+        'content-type': encoded.headers.get('content-type')!,
+        'x-antseed-buyer-peer-id': 'c',
+      },
+      body: new Uint8Array(await encoded.arrayBuffer()),
+    };
+    const ac = new AbortController();
+    const pendingEdit = wrapped.handleRequestStream(editReq, {
+      signal: ac.signal,
+      onResponseStart: () => {},
+      onResponseChunk: () => {},
+    });
+    // Wait until adaptRequest completes and edit-1 queues in SellerLanes, then disconnect.
+    await new Promise((r) => setTimeout(r, 20));
+    ac.abort();
+    await expect(pendingEdit).rejects.toMatchObject({ name: 'AbortError' });
+    finishFirst(json({ ok: true }));
+    finishSecond(json({ ok: true }));
+    await Promise.all([first, second]);
+    expect(fetchMock).toHaveBeenCalledTimes(2);
+  });
+
   it('fills Venice chat services from its model listing, through the image edit wrapper, and leaves image services alone', async () => {
     const fetchMock = mockFetch(() => json(veniceListing));
     const provider = await plugin.createProvider({
