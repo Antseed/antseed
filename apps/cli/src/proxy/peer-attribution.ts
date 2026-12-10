@@ -123,7 +123,7 @@ export type AttributionInput = {
   fault?: 'buyer' | 'peer' | 'unknown'
   /** True when the OS reports no external network interface. */
   networkOffline?: boolean
-  /** True when the peer is on a loopback host (exempt from external connectivity outage suppression and rollback). */
+  /** True when the peer is on a loopback host (exempt from OS link-down and external outage suppression/rollback). */
   loopback?: boolean
   /** True when the peer's host is externally routable (public IP or hostname). Defaults to `!loopback`. */
   external?: boolean
@@ -162,6 +162,7 @@ export class PeerAttributionTracker {
   private _recentFailures: FailureMark[] = []
   private _suspendSuppression: SuppressionRecord<'suspend-detected'> | null = null
   private _remoteSuppression: SuppressionRecord<ExternalOutageReason | 'correlated-failure'> | null = null
+  private _lanSuppression: SuppressionRecord<'correlated-failure'> | null = null
   private _loopbackSuppression: SuppressionRecord<'correlated-failure'> | null = null
   private _lastSuppressedBy: AttributionSuppressionReason | null = null
   private _lastHeartbeatAt: number | null = null
@@ -208,11 +209,12 @@ export class PeerAttributionTracker {
   }
 
   /**
-   * Suppress transport-failure escalation after an OS link-down or offline probe
-   * signal, and return peers with recent transport failures to roll back along
-   * with the cutoff timestamp used to select them.
+   * Suppress transport-failure escalation after an OS link-down or offline
+   * public probe signal, and return peers with recent transport failures to
+   * roll back along with the cutoff timestamp used to select them.
    * Non-transport marks (e.g. HTTP 5xx where a seller answered) and loopback
-   * marks are preserved across external connectivity outages.
+   * marks are preserved across external outages; public-probe outages also
+   * preserve LAN marks.
    */
   recordConnectivityOutage(
     now: number,
@@ -286,15 +288,12 @@ export class PeerAttributionTracker {
       }
     }
 
-    // Active domain-scoped quarantine: loopback and remote domains keep
-    // independent suppression timers, and public-only probe outages apply only
-    // to external peers so reachable LAN sellers still attribute normally.
-    const domainSuppression = loopback ? this._loopbackSuppression : this._remoteSuppression
-    if (
-      domainSuppression
-      && now < domainSuppression.until
-      && !(domainSuppression.reason === 'connectivity-probe-offline' && !external)
-    ) {
+    // Active domain-scoped quarantine: loopback, LAN, and public external
+    // domains keep independent correlation timers, and public-only probe
+    // outages apply only to external peers while OS link-down covers all
+    // non-loopback peers.
+    const domainSuppression = this._activeDomainSuppression(now, loopback, external)
+    if (domainSuppression) {
       return {
         verdict: { escalate: false, suppressedBy: domainSuppression.reason },
         rollbackPeerIds: [],
@@ -304,12 +303,13 @@ export class PeerAttributionTracker {
     // Gate 1b: several distinct peers failing at once in the same network domain
     // means the common factor is us. Only transport failures count here — an
     // HTTP 5xx/408 (`fault: 'peer'`) arrived over the network, so the buyer was
-    // reachable and must not be rolled back. Loopback and remote failures are
-    // tracked separately so one domain never rolls back or suppresses the other.
+    // reachable and must not be rolled back. Loopback, LAN, and external
+    // failures are tracked separately so one domain never rolls back or
+    // suppresses another.
     if (transport) {
       const distinctTransportPeers = new Set<string>()
       for (const mark of this._recentFailures) {
-        if (mark.transport && mark.loopback === loopback) {
+        if (mark.transport && mark.loopback === loopback && mark.external === external) {
           distinctTransportPeers.add(mark.peerId)
         }
       }
@@ -320,8 +320,10 @@ export class PeerAttributionTracker {
         }
         if (loopback) {
           this._loopbackSuppression = record
-        } else {
+        } else if (external) {
           this._remoteSuppression = record
+        } else {
+          this._lanSuppression = record
         }
         this._lastSuppressedBy = 'correlated-failure'
         return {
@@ -403,20 +405,47 @@ export class PeerAttributionTracker {
     }
     const loopback = options.loopback ?? false
     const external = options.external ?? !loopback
-    const domainSuppression = loopback ? this._loopbackSuppression : this._remoteSuppression
-    if (
-      domainSuppression
-      && now < domainSuppression.until
-      && !(domainSuppression.reason === 'connectivity-probe-offline' && !external)
-    ) {
+    if (this._activeDomainSuppression(now, loopback, external)) {
       return false
     }
     return this._hasConnectivityProof(null, now, CORROBORATION_WINDOW_MS, loopback || !external)
   }
 
+  private _activeDomainSuppression(
+    now: number,
+    loopback: boolean,
+    external: boolean,
+  ): SuppressionRecord<AttributionSuppressionReason> | null {
+    if (loopback) {
+      return this._loopbackSuppression && now < this._loopbackSuppression.until
+        ? this._loopbackSuppression
+        : null
+    }
+    if (external) {
+      return this._remoteSuppression && now < this._remoteSuppression.until
+        ? this._remoteSuppression
+        : null
+    }
+    if (
+      this._remoteSuppression
+      && now < this._remoteSuppression.until
+      && this._remoteSuppression.reason === 'network-interface-down'
+    ) {
+      return this._remoteSuppression
+    }
+    return this._lanSuppression && now < this._lanSuppression.until
+      ? this._lanSuppression
+      : null
+  }
+
   private _activeSuppression(now: number): SuppressionRecord<AttributionSuppressionReason> | null {
     let active: SuppressionRecord<AttributionSuppressionReason> | null = null
-    for (const record of [this._suspendSuppression, this._remoteSuppression, this._loopbackSuppression]) {
+    for (const record of [
+      this._suspendSuppression,
+      this._remoteSuppression,
+      this._lanSuppression,
+      this._loopbackSuppression,
+    ]) {
       if (record && now < record.until && (!active || record.until > active.until)) {
         active = record
       }

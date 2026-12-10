@@ -578,11 +578,22 @@ test('connectivity-probe-offline scopes suppression and rollback to external pee
   const outage = tracker.recordConnectivityOutage(1_002_000, 'connectivity-probe-offline', 1_001_000)
   assert.deepEqual(outage.rollbackPeerIds, [PUB_A])
 
-  // During connectivity-probe-offline, external peers are suppressed while LAN peers still escalate and score healthy.
+  // During connectivity-probe-offline, two suppressed public failures plus one LAN transport failure
+  // must NOT pool into Gate 1b or overwrite connectivity-probe-offline; LAN peers still escalate.
   assert.deepEqual(
     tracker.classify({ peerId: PUB_A, reasonEscalates: true, fault: 'unknown', loopback: false, external: true, now: 1_003_000 }).verdict,
     { escalate: false, suppressedBy: 'connectivity-probe-offline' },
   )
+  assert.deepEqual(
+    tracker.classify({ peerId: PUB_B, reasonEscalates: true, fault: 'unknown', loopback: false, external: true, now: 1_003_050 }).verdict,
+    { escalate: false, suppressedBy: 'connectivity-probe-offline' },
+  )
+  const lanTransport = tracker.classify({
+    peerId: LAN_A, reasonEscalates: true, fault: 'unknown', loopback: false, external: false, now: 1_003_075,
+  })
+  assert.deepEqual(lanTransport.verdict, { escalate: true })
+  assert.deepEqual(lanTransport.rollbackPeerIds, [])
+  assert.equal(tracker.snapshot(1_003_080).lastSuppressedBy, 'connectivity-probe-offline')
   assert.deepEqual(
     tracker.classify({ peerId: LAN_A, reasonEscalates: true, fault: 'peer', loopback: false, external: false, now: 1_003_100 }).verdict,
     { escalate: true },
@@ -592,7 +603,7 @@ test('connectivity-probe-offline scopes suppression and rollback to external pee
 
   // OS network-interface-down suppresses and rolls back both external and LAN peers.
   const linkDown = tracker.recordConnectivityOutage(1_004_000, 'network-interface-down', 1_001_000)
-  assert.deepEqual([...linkDown.rollbackPeerIds].sort(), [LAN_A, PUB_A].sort())
+  assert.deepEqual([...linkDown.rollbackPeerIds].sort(), [LAN_A, PUB_A, PUB_B].sort())
   assert.deepEqual(
     tracker.classify({ peerId: LAN_A, reasonEscalates: true, fault: 'peer', loopback: false, external: false, now: 1_004_100 }).verdict,
     { escalate: false, suppressedBy: 'network-interface-down' },

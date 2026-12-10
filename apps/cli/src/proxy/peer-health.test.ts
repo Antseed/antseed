@@ -123,6 +123,11 @@ test('a backwards clock jump resets the window rather than compounding', () => {
   const backwards = recordPeerFailureEntry(twoFailures, 'request-failed', NOW - 60_000, true)
   assert.equal(backwards.failureStreak, 1)
   assert.equal(backwards.cooldownUntil, 0)
+
+  const cooling = escalatingFailures(3)
+  const backwardsCooling = recordPeerFailureEntry(cooling, 'request-failed', NOW - 60_000, true)
+  assert.equal(backwardsCooling.failureStreak, 1)
+  assert.equal(backwardsCooling.cooldownUntil, 0)
 })
 
 test('a success clears the streak and releases the cooldown', () => {

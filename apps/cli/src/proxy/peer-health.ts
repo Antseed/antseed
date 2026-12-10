@@ -109,10 +109,13 @@ export function recordPeerFailureEntry(
 
   // Age the streak against the last counted episode, never diagnostic-only
   // failures (e.g. link-down or suppressed probes), so outages cannot extend
-  // a prior failure window. A failure while a cooldown is live continues the
-  // streak, so a peer that is still failing is not released early.
-  const windowLapsed =
-    !isWithinPeerFailureWindow(episodeStartedAt, now) && !isCoolingDown(prev, now)
+  // a prior failure window.
+  const windowLapsed = episodeStartedAt <= 0
+    // Clock stepped backwards; the old window is meaningless.
+    || now < episodeStartedAt
+    // A cooldown can outlast the window. A failure while it is live continues
+    // the streak, so a peer that is still failing is not released early.
+    || (!isWithinPeerFailureWindow(episodeStartedAt, now) && !isCoolingDown(prev, now))
 
   const failureStreak = windowLapsed ? 1 : prev.failureStreak + 1
   const cooldownMs = computeCooldownMs(failureStreak)
