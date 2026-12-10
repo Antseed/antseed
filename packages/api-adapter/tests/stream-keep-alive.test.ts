@@ -166,6 +166,7 @@ describe('keep-alives after 2xx SSE headers before the first seller event', () =
     expect(all.filter((e) => e.event === 'response.created')).toHaveLength(1);
     expect(all.filter((e) => e.event === 'response.in_progress')).toHaveLength(2);
     const createdId = all.find((e) => e.event === 'response.created')!.data.response.id;
+    expect(createdId).toBe('resp_r');
     for (const ev of all.filter((e) => e.data.response)) {
       expect(ev.data.response.id).toBe(createdId);
     }
@@ -173,6 +174,13 @@ describe('keep-alives after 2xx SSE headers before the first seller event', () =
     expect(all.at(-1)!.event).toBe('response.completed');
     expect(all.at(-1)!.data.response.output_text).toBe('Hello.');
     expect(keepAlive(adapter)).toBeNull();
+
+    // Two slow-starting streams for the same model lock distinct per-request response IDs.
+    const second = adapterFor('openai-responses');
+    second.adaptStart({ ...start200, requestId: 'r-2' });
+    const secondCreatedId = events(keepAlive(second)!).find((e) => e.event === 'response.created')!.data.response.id;
+    expect(secondCreatedId).toBe('resp_r-2');
+    expect(secondCreatedId).not.toBe(createdId);
   });
 
   it('sends Anthropic ping before message_start and preserves the seller id/model when message_start arrives', () => {

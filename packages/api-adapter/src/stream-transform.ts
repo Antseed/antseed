@@ -81,8 +81,8 @@ interface ProtocolStreamNormalizer {
 
 interface ProtocolStreamRenderer {
   render(events: CanonicalStreamEvent[], chunk: SerializedHttpResponseChunk): SerializedHttpResponseChunk[];
-  /** See `StreamingResponseAdapter.keepAlive`. `streamStarted` is true once 2xx SSE headers were flushed. */
-  keepAlive?(streamStarted?: boolean): Uint8Array | null;
+  /** See `StreamingResponseAdapter.keepAlive`. `streamRequestId` is set once 2xx SSE headers were flushed. */
+  keepAlive?(streamRequestId?: string | null): Uint8Array | null;
 }
 
 const ZERO_USAGE: ReportedUsage = { inputTokens: 0, outputTokens: 0, freshInputTokens: 0, cachedInputTokens: 0 };
@@ -120,12 +120,14 @@ export function createStreamingAdapter(
   // Only a Chat Completions server leaks think markup into the answer; other sellers' text is the answer.
   const thinkMarkup = isChatSource ? createLeadingThinkMarkupFilter() : null;
 
-  let sseStarted = false;
+  let sseStartedRequestId: string | null = null;
   const renderKeepAlive = renderer.keepAlive;
   return {
     adaptStart(start) {
       const adapted = makeStreamingStartResponse(start);
-      if (adapted.statusCode >= 200 && adapted.statusCode < 300) sseStarted = true;
+      if (adapted.statusCode >= 200 && adapted.statusCode < 300) {
+        sseStartedRequestId = start.requestId;
+      }
       return adapted;
     },
     adaptChunk(chunk) {
@@ -137,7 +139,7 @@ export function createStreamingAdapter(
       );
       return renderer.render(events, chunk);
     },
-    ...(renderKeepAlive ? { keepAlive: () => renderKeepAlive(sseStarted) } : {}),
+    ...(renderKeepAlive ? { keepAlive: () => renderKeepAlive(sseStartedRequestId) } : {}),
   };
 }
 
@@ -849,8 +851,8 @@ function createAnthropicStreamRenderer(options: StreamTransformInternals): Proto
       return [];
     },
     // Anthropic's own keep-alive, which its API sends during a stream (even before message_start) and its SDKs skip.
-    keepAlive(streamStarted = false) {
-      if ((!messageStarted && !streamStarted) || messageStopped) return null;
+    keepAlive(streamRequestId = null) {
+      if ((!messageStarted && streamRequestId === null) || messageStopped) return null;
       return encodeSseEvents([{ event: 'ping', data: { type: 'ping' } }]);
     },
   };
@@ -948,6 +950,7 @@ function createResponsesStreamRenderer(options: StreamTransformInternals): Proto
   const ensureResponseCreated = (
     emitted: Array<{ event?: string; data: unknown | string }>,
     event: Extract<CanonicalStreamEvent, { type: 'response_start' }> | null,
+    fallbackId?: string,
   ): void => {
     // Once response.created has been emitted (e.g. by a pre-event keep-alive), lock id and model so later
     // seller frames cannot introduce a conflicting response ID mid-stream.
@@ -956,7 +959,7 @@ function createResponsesStreamRenderer(options: StreamTransformInternals): Proto
       if (event.id.length > 0) responseId = event.id;
       if (event.model.length > 0) responseModel = event.model;
     }
-    if (!responseId) responseId = fallbackResponsesId(options.fallbackModel);
+    if (!responseId) responseId = fallbackId ? `resp_${fallbackId}` : fallbackResponsesId(options.fallbackModel);
     responseCreated = true;
     pushEvent(emitted, 'response.created', {
       response: {
@@ -1152,11 +1155,11 @@ function createResponsesStreamRenderer(options: StreamTransformInternals): Proto
     },
     // `response.in_progress`: a Responses event that carries no output, which the openai SDK, Codex and pi-ai
     // read without changing the answer. Once 2xx SSE headers have been flushed, the first heartbeat opens the
-    // stream with a locked fallback ID so pauses before the first seller frame still reset client idle timers.
-    keepAlive(streamStarted = false) {
-      if ((!responseCreated && !streamStarted) || outputDone) return null;
+    // stream with a locked per-request ID so pauses before the first seller frame still reset client idle timers.
+    keepAlive(streamRequestId = null) {
+      if ((!responseCreated && streamRequestId === null) || outputDone) return null;
       const emitted: Array<{ event?: string; data: unknown | string }> = [];
-      if (!responseCreated) ensureResponseCreated(emitted, null);
+      if (!responseCreated) ensureResponseCreated(emitted, null, streamRequestId || undefined);
       pushEvent(emitted, 'response.in_progress', { response: inProgressResponse() });
       return encodeSseEvents(emitted);
     },
