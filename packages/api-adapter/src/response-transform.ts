@@ -91,23 +91,18 @@ export function transformResponseWithOutcome(
     ? canonicalEndedWithoutAnswer(canonical)
     : undefined;
 
-  if (options.streamRequested) {
-    return {
-      response: {
-        ...response,
+  const rendered = options.streamRequested
+    ? {
         headers: streamHeaders(response.headers),
         body: renderCanonicalResponseStream(options.to, body, canonical, options.to === 'openai-responses' && noAnswer === true),
-      },
-      ...(noAnswer !== undefined ? { noAnswer } : {}),
-    };
-  }
+      }
+    : {
+        headers: jsonHeaders(response.headers),
+        body: encodeJson(body),
+      };
 
   return {
-    response: {
-      ...response,
-      headers: jsonHeaders(response.headers),
-      body: encodeJson(body),
-    },
+    response: { ...response, ...rendered },
     ...(noAnswer !== undefined ? { noAnswer } : {}),
   };
 }

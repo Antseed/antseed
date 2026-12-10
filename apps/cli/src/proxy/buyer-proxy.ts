@@ -179,7 +179,6 @@ import {
   type PeerHealthEntry,
 } from './peer-health.js'
 import { PeerAttributionTracker, HEARTBEAT_MS } from './peer-attribution.js'
-import { EmptyAnswerMemory } from './empty-answer-memory.js'
 import { classifySellerStream, isEmptyAnswer, isSellerVerificationFailure, SseStreamTracker, summarizeStreamedReply, type SellerStreamVerdict } from './response-quality.js'
 import { completedStreamDispatch, dispatchInterruption, type CompletedPeerDispatch } from './dispatch-result.js'
 import { estimateAnthropicPromptTokens, isCountTokensPath } from './count-tokens.js'
@@ -889,8 +888,6 @@ type BuyerDispatchContext = {
   chatPinnedModel: string | null
   preferredConversationPeerId: string | null
   routingConversationKey: string | null
-  /** The conversation, per paying buyer, that sellers which answered it empty are remembered for. */
-  emptyAnswerKey: string | null
   /** Gateway spend tag of the client request; router purchases and attempts get new IDs and inherit it. */
   spendAttributionTag: string | null
   /** Request IDs tracked for chat spend while this client request runs; ended when it is done. */
@@ -1582,8 +1579,6 @@ export class BuyerProxy {
   private readonly _routingModels = new RoutingModelsCache()
   private readonly _modelRoutingClient: ModelRoutingClientApi
   private readonly _conversations = new ConversationStore()
-  /** Conversation (per buyer) → sellers whose answers to it the client got empty. */
-  private readonly _emptyAnswerSellers = new EmptyAnswerMemory()
   /**
    * Wall-clock of the last model-request activity (dispatch or streamed
    * frame). Exposed on /_antseed/buyer-usage so the desktop pill can show a
@@ -2123,8 +2118,6 @@ export class BuyerProxy {
     deterministic?: boolean
     /** Stable key of the conversation, so all its turns go to the seller holding its prompt cache. */
     affinityKey?: string | null
-    /** Sellers that just answered this conversation empty: tried after the other ready sellers. */
-    avoidPeerIds?: ReadonlySet<string>
     /** The buyer's open-channel sellers, when the caller plans many models and read them once. */
     openChannels?: () => Set<string> | null
   }) {
@@ -2337,37 +2330,20 @@ export class BuyerProxy {
     }
     // Conversation affinity is a soft preference: it only reorders sellers the
     // policy already allows, and yields to an explicit per-model route.
-    const hasExplicitModelRoute = Boolean(findModelRoute(effectivePolicy, requestedService))
-    const isReady = (candidate: (typeof candidates)[number]): boolean =>
-      !isCooling(candidate) && !healthOf(candidate).unhealthy && !isRateLimited(candidate)
-    const avoidPeerIds = input.avoidPeerIds
-    const preferredPeerId = input.preferredPeerId && avoidPeerIds?.has(input.preferredPeerId.toLowerCase()) ? null : input.preferredPeerId
+    const preferredPeerId = input.preferredPeerId
     let conversationFirst = false
-    if (preferredPeerId && !hasExplicitModelRoute) {
+    if (preferredPeerId && !findModelRoute(effectivePolicy, requestedService)) {
       const preferredIndex = candidates.findIndex((candidate) => (
-        candidate.peer.peerId.toLowerCase() === preferredPeerId && isReady(candidate)
+        candidate.peer.peerId.toLowerCase() === preferredPeerId
+        && !isCoolingDown(this._peerHealth.get(candidate.peer.peerId), now)
+        && !healthOf(candidate).unhealthy
+        && !isRateLimited(candidate)
       ))
       if (preferredIndex > 0) {
         const [preferred] = candidates.splice(preferredIndex, 1)
         if (preferred) candidates.unshift(preferred)
       }
       conversationFirst = preferredIndex >= 0
-    }
-    // The client is likely asking again because these sellers just answered it
-    // with nothing; affinity would send the retry straight back to one. They go
-    // after the other ready sellers (before any cooling down, rate-limited or failing).
-    // Like affinity, this yields to an explicit per-model route.
-    const movedBack = new Set<(typeof candidates)[number]>()
-    if (avoidPeerIds?.size && !hasExplicitModelRoute) {
-      for (const candidate of candidates) {
-        if (avoidPeerIds.has(candidate.peer.peerId.toLowerCase()) && isReady(candidate)) movedBack.add(candidate)
-      }
-      if (movedBack.size > 0 && candidates.some((candidate) => isReady(candidate) && !movedBack.has(candidate))) {
-        const others = candidates.filter((candidate) => !movedBack.has(candidate))
-        const firstNotReady = others.findIndex((candidate) => !isReady(candidate))
-        others.splice(firstNotReady < 0 ? others.length : firstNotReady, 0, ...movedBack)
-        candidates = others
-      } else movedBack.clear()
     }
     // How the eligible sellers were put in order. Only the buyer's adaptive
     // order, unsorted by the policy and with no route chain, spreads traffic.
@@ -2387,7 +2363,6 @@ export class BuyerProxy {
       const position = chainPosition?.get(normalizePolicyPeerId(candidate.peerId))
       if (position !== undefined) verdict.reasons.push(`route chain #${position + 1}`)
       const health = healthOf(candidate)
-      if (movedBack.has(candidate)) verdict.reasons.push('answered this conversation empty just now (tried after the other ready sellers)')
       if (isCooling(candidate)) verdict.reasons.push('cooling down (tried last)')
       else if (health.unhealthy) verdict.reasons.push(`failing lately: ${health.stats?.lastFailureReason ?? 'failed requests'} (tried after healthy sellers)`)
       if (pool.length > 1 && pool.includes(candidate)) verdict.reasons.push(`shares traffic with ${pool.length - 1} other seller(s)`)
@@ -3361,7 +3336,7 @@ export class BuyerProxy {
     fault: FaultAttribution = 'unknown',
   ): void {
     const now = this._now()
-    const { verdict, rollbackPeerIds, untrustedFrom } = this._attribution.classify({
+    const { verdict, rollbackPeerIds } = this._attribution.classify({
       peerId,
       reasonEscalates: reasonEscalates(reason),
       fault,
@@ -3373,7 +3348,7 @@ export class BuyerProxy {
     this._peerHealth.set(peerId, entry)
 
     if (rollbackPeerIds.length > 0) {
-      this._rollbackPeerHealth(rollbackPeerIds, 'buyer-side outage detected', untrustedFrom)
+      this._rollbackPeerHealth(rollbackPeerIds, 'buyer-side outage detected')
     }
 
     if (verdict.escalate && isCoolingDown(entry, now)) {
@@ -3452,7 +3427,7 @@ export class BuyerProxy {
    * a dropped network — the failures recorded during that window blamed the
    * wrong party, so the streaks they created are wound back to zero.
    */
-  private _rollbackPeerHealth(peerIds: readonly string[], why: string, avoidanceCutoff?: number): void {
+  private _rollbackPeerHealth(peerIds: readonly string[], why: string): void {
     let changed = false
     for (const peerId of peerIds) {
       const entry = this._peerHealth.get(peerId)
@@ -3463,11 +3438,6 @@ export class BuyerProxy {
     if (changed) {
       log(`Cleared peer cooldowns for ${peerIds.length} peer(s): ${why}.`)
       this._schedulePeerStatePersist()
-    }
-    // When rolling back a detected buyer-side outage or suspend, also undo empty-answer
-    // avoidance recorded since `avoidanceCutoff`. Manual peer-health clears omit the cutoff.
-    if (avoidanceCutoff !== undefined) {
-      this._emptyAnswerSellers.rollback(peerIds, avoidanceCutoff)
     }
   }
 
@@ -3544,19 +3514,17 @@ export class BuyerProxy {
    * On wake every pending timeout and keepalive fires at once, so without this
    * a single closed lid would cool down every peer the buyer knows.
    */
-  private _checkSuspendHeartbeat(): void {
-    const result = this._attribution.onHeartbeat(this._now())
-    if (result && result.rollbackPeerIds.length > 0) {
-      this._rollbackPeerHealth(result.rollbackPeerIds, 'machine resumed from sleep', result.untrustedFrom)
-    } else if (result) {
-      log('Detected a wall-clock jump; suspending peer cooldowns briefly.')
-    }
-  }
-
   private _startSuspendHeartbeat(): void {
     if (this._heartbeatHandle) return
     this._attribution.onHeartbeat(this._now())
-    this._heartbeatHandle = setInterval(() => this._checkSuspendHeartbeat(), HEARTBEAT_MS)
+    this._heartbeatHandle = setInterval(() => {
+      const result = this._attribution.onHeartbeat(this._now())
+      if (result && result.rollbackPeerIds.length > 0) {
+        this._rollbackPeerHealth(result.rollbackPeerIds, 'machine resumed from sleep')
+      } else if (result) {
+        log('Detected a wall-clock jump; suspending peer cooldowns briefly.')
+      }
+    }, HEARTBEAT_MS)
     this._heartbeatHandle.unref?.()
   }
 
@@ -4995,8 +4963,6 @@ export class BuyerProxy {
     const activeSelection: RouterSelection | null = baseSelection && Object.keys(routingOptions).length > 0
       ? { ...baseSelection, options: { ...baseSelection.options, ...routingOptions } }
       : baseSelection
-    // Any client's conversation, router or not: its tracked identity, else its prompt-cache key.
-    const emptyAnswerConversation = trackedConversationId ?? promptCacheKey(serializedReq)
     const context: BuyerDispatchContext = {
       request: serializedReq, requiredParameters, requestPolicy, signal: clientAbortController.signal,
       systemRoutedModel, conversationIdentity, conversationBody, storedConversation,
@@ -5004,7 +4970,6 @@ export class BuyerProxy {
       preferredConversationPeerId,
       // Cache-reuse observations only feed a router, so skip them when none is configured.
       routingConversationKey: activeSelection ? routingConversationKey : null,
-      emptyAnswerKey: emptyAnswerConversation ? `${buyerIdentity ?? ''}\0${emptyAnswerConversation}` : null,
       spendAttributionTag,
       trackedRequestIds: [],
     }
@@ -5102,25 +5067,11 @@ export class BuyerProxy {
       return
     }
 
-    // A seller that just answered this conversation empty stays a fallback,
-    // not an exclusion: move its recommendations stably behind the others
-    // while preserving each recommendation's original router rank.
-    const avoided = this._emptyAnswerSellers.activeSellers(context.emptyAnswerKey, this._now())
-    let rankedRecommendations = recommendations.map((recommendation, index) => ({ recommendation, routerRank: index + 1 }))
-    if (avoided.size > 0 && rankedRecommendations.length > 1) {
-      const isAvoided = ({ recommendation }: { recommendation: RouteRecommendation }): boolean =>
-        Boolean(recommendation.peerId && avoided.has(recommendation.peerId.toLowerCase()))
-      rankedRecommendations = [
-        ...rankedRecommendations.filter((entry) => !isAvoided(entry)),
-        ...rankedRecommendations.filter(isAvoided),
-      ]
-    }
-
     let lastFailure: DispatchFailure | null = null
-    for (const { recommendation, routerRank } of rankedRecommendations) {
+    for (const [index, recommendation] of recommendations.entries()) {
       // Never switch sellers once the user has disconnected or a response has started.
       if (signal.aborted || res.headersSent || res.writableEnded) return
-      res.setHeader(ROUTER_RANK_HEADER, String(routerRank))
+      res.setHeader(ROUTER_RANK_HEADER, String(index + 1))
       // Each attempt has its own billing ID, but all attempts count as one chat turn.
       const attempt = requestForRecommendation(request, recommendation, randomUUID())
       if (spendAttributionTag) this._spendAttribution.track(attempt.requestId, spendAttributionTag)
@@ -5378,13 +5329,7 @@ export class BuyerProxy {
     const nativeVideo = nativeVideoRoute(request)
     let serializedReq = request
     const { requiredParameters, requestPolicy, signal, effectivePinnedPeer,
-      preferredConversationPeerId, routingConversationKey, emptyAnswerKey } = context
-    // The client got no answer from this seller: its next requests try others first.
-    const onNoAnswer = (peerId: string): void => this._emptyAnswerSellers.remember(emptyAnswerKey, peerId, this._now())
-    // Afterwards: a complete answer takes the seller back.
-    const noteOutcome = (peerId: string, result: PeerDispatchResult): void => {
-      if (result.done && isCompleteDispatchAnswer(result, res.statusCode)) this._emptyAnswerSellers.forget(emptyAnswerKey, peerId, this._now())
-    }
+      preferredConversationPeerId, routingConversationKey } = context
     const {
       body: servicePinBody,
       headers: servicePinHeaders,
@@ -5521,7 +5466,6 @@ export class BuyerProxy {
         requestPolicy,
         preferredPeerId: preferredConversationPeerId,
         affinityKey,
-        avoidPeerIds: this._emptyAnswerSellers.activeSellers(emptyAnswerKey, this._now()),
         ...(deterministic ? { deterministic } : {}),
       })
       let plan = planRoutes(selection)
@@ -5733,7 +5677,6 @@ export class BuyerProxy {
               gatewayRouted: requestPolicy !== null,
               freeOnly,
               routingConversationKey,
-              onNoAnswer: () => onNoAnswer(selected.peer.peerId),
               extraAttempt: !comparisonUsed && index + 1 < candidates.length,
               // With another seller to fall back on, don't wait far longer than
               // this one usually takes; the last seller gets the full timeout. A
@@ -5765,7 +5708,6 @@ export class BuyerProxy {
               this._rateLimitedUntil.delete(rateLimitKey)
             }
             countFailures(answered ? selected.peer.peerId : null)
-            noteOutcome(selected.peer.peerId, result)
             // Only a seller that answered becomes the chat's route: an error
             // must not pin later turns to it.
             if (trackedConversationId && answered) {
@@ -6053,11 +5995,9 @@ export class BuyerProxy {
       router,
       true,
       signal,
-      { routingConversationKey, onNoAnswer: () => onNoAnswer(selectedPeer.peerId), teeBinding, freeOnly: isFreeOnlyPolicy(pinnedPolicy) },
+      { routingConversationKey, teeBinding, freeOnly: isFreeOnlyPolicy(pinnedPolicy) },
     )
     trace?.noteAttemptResult(result, res.statusCode, Date.now())
-    // A router's pick is pinned too: its next pick should not be the same empty seller.
-    noteOutcome(selectedPeer.peerId, result)
     const interruption = result.done ? dispatchInterruption(result) : null
     if (trace && interruption) trace.interrupted = interruption
     // A cancelled, broken, empty or failed answer still leaves the chat on its
@@ -6220,7 +6160,6 @@ export class BuyerProxy {
       gatewayRouted = false,
       freeOnly = false,
       routingConversationKey = null,
-      onNoAnswer = () => {},
       extraAttempt = false,
       attemptTimeoutMs = null,
       teeBinding = null,
@@ -6228,8 +6167,6 @@ export class BuyerProxy {
       gatewayRouted?: boolean
       freeOnly?: boolean
       routingConversationKey?: string | null
-      /** The client is getting no answer from this seller (called before the answer's end is written). */
-      onNoAnswer?: () => void
       extraAttempt?: boolean
       /** Give up on this seller if it has not started answering by then, so the next one can be tried. */
       attemptTimeoutMs?: number | null
@@ -6315,8 +6252,6 @@ export class BuyerProxy {
           ? adaptedNoAnswer
           : isEmptyAnswer(response.headers['content-type'], response.body)
       )
-      // Remember the seller whenever it answered empty, whether held back for retry or sent to the client.
-      if (recognizedEmptyAnswer) onNoAnswer()
       // Only an automatically chosen seller's empty answer is retried or counted against it.
       const emptyAutoRoutedAnswer = recognizedEmptyAnswer && !pinned
       const retryEmptyAnswer = extraAttempt && emptyAutoRoutedAnswer
@@ -6494,16 +6429,7 @@ export class BuyerProxy {
       ...(buyerIdentity ? { buyerIdentity } : {}),
       ...(teeBinding ? { channelBinding: teeBinding } : {}),
     }
-    // A Responses client's adapter judges the answer: its verdict is noted
-    // before the end it chose is written, as the client may ask again at once.
-    // Non-2xx streams and client-cancelled requests never count against the seller.
-    let notedNoAnswer = false
     let streamedStatusCode = 0
-    const rememberNoAnswer = (): void => {
-      if (notedNoAnswer) return
-      notedNoAnswer = true
-      onNoAnswer()
-    }
     // What the client got, read to tell whether it got a whole answer: only
     // when the adapter rewrites the stream, otherwise it is the seller's own.
     let clientTracker = null as SseStreamTracker | null
@@ -6511,10 +6437,6 @@ export class BuyerProxy {
       if (bytes.length === 0) return
       res.write(Buffer.from(bytes))
       clientTracker?.feed(bytes)
-    }
-    const noteNoAnswer = (): void => {
-      if (notedNoAnswer || !streamResponseAdapter?.noAnswer || streamedStatusCode <= 0 || streamedStatusCode >= 300 || requestSignal.aborted) return
-      if (streamResponseAdapter.noAnswer()) rememberNoAnswer()
     }
     const sellerKey = selectedPeer.peerId.toLowerCase()
     this._inFlightBySeller.set(sellerKey, (this._inFlightBySeller.get(sellerKey) ?? 0) + 1)
@@ -6548,7 +6470,6 @@ export class BuyerProxy {
             streamingHeaders['content-type'] = streamContentType(streamingHeaders['content-type'])
             if (streamResponseAdapter) clientTracker = new SseStreamTracker(streamingHeaders['content-type'])
             res.writeHead(adaptedStartResponse.statusCode, streamingHeaders)
-            noteNoAnswer()
             writeToClient(adaptedStartResponse.body)
             tracker.feed(startResponse.body)
           },
@@ -6559,9 +6480,7 @@ export class BuyerProxy {
             if (!streamResponseAdapter) {
               writeToClient(chunk.data)
             } else {
-              const adaptedChunks = streamResponseAdapter.adaptChunk(chunk)
-              noteNoAnswer()
-              for (const adaptedChunk of adaptedChunks) {
+              for (const adaptedChunk of streamResponseAdapter.adaptChunk(chunk)) {
                 writeToClient(adaptedChunk.data)
               }
             }
@@ -6664,8 +6583,6 @@ export class BuyerProxy {
         }
 
         if (started) {
-          // An empty answer moves its seller back (once-guarded if a Responses adapter already noted it).
-          if (!requestSignal.aborted && sellerStream === 'empty') rememberNoAnswer()
           // Already sent, so there is nothing to compare against: an empty
           // answer counts against an automatically chosen seller by itself.
           if (streamResult.outcome === 'empty' && !pinned) this._recordSellerFailure(selectedPeer.peerId, latencyServiceId, 'streamed an answer with no text or tool call')
@@ -6828,7 +6745,6 @@ export class BuyerProxy {
           // No final chunk came, so a translated stream has not ended in the client's protocol yet. The adapter
           // ends it: as cut off, unless the answer had already finished.
           const ending = streamResponseAdapter?.adaptChunk({ requestId: requestForPeer.requestId, data: new Uint8Array(0), done: true }) ?? []
-          if (fault !== 'buyer' && this._attribution.snapshot(this._now()).suppressedUntil === 0) noteNoAnswer()
           for (const chunk of ending) {
             writeToClient(chunk.data)
           }
@@ -6852,7 +6768,6 @@ export class BuyerProxy {
           )
         }
         if (adapterOutcome === 'no_answer') {
-          rememberNoAnswer()
           if (!pinned) this._recordSellerFailure(selectedPeer.peerId, latencyServiceId, 'streamed an answer with no text or tool call')
           return { done: true, outcome: 'empty' }
         }

@@ -116,6 +116,7 @@ if (!adapter) throw new Error('Unsupported stream transform');
 // On first response headers:
 const startResponse = adapter.adaptStart(providerResponse);
 // startResponse.headers['content-type'] === 'text/event-stream'
+// Forward startResponse.body when non-empty (providers may send initial SSE events with headers)
 
 // On each incoming SSE chunk:
 const outChunks = adapter.adaptChunk(incomingChunk);
@@ -145,8 +146,7 @@ silently. This holds for a stream and for a whole answer rendered as one
 (`transformResponse` with `streamRequested`). A stop at the output or context
 limit (`length` / `max_tokens` / `model_context_window_exceeded`) or by a
 content filter stays `incomplete`, an explicit `stop_sequence` or `pause_turn`
-retains its own outcome, and a refusal stays an answer. The Responses stream
-adapter's `noAnswer()` says whether its stream ended with no answer, and
+retains its own outcome, and a refusal stays an answer. The streaming adapter's
 `outcome()` reports the canonical terminal verdict
 (`'completed'`, `'incomplete'`, `'no_answer'`, `'error'`, `'cut_off'`, or
 `null` until the stream ends — for a Responses client `'no_answer'` ends the
@@ -232,7 +232,6 @@ type StreamingResponseOutcome = 'completed' | 'incomplete' | 'no_answer' | 'erro
 interface StreamingResponseAdapter {
   adaptStart(response: SerializedHttpResponse): SerializedHttpResponse;
   adaptChunk(chunk: SerializedHttpResponseChunk): SerializedHttpResponseChunk[];
-  noAnswer?(): boolean;
   outcome?(): StreamingResponseOutcome | null;
 }
 ```

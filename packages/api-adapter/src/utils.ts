@@ -17,11 +17,6 @@ export interface StreamingResponseAdapter {
   adaptStart(response: SerializedHttpResponse): SerializedHttpResponse;
   adaptChunk(chunk: SerializedHttpResponseChunk): SerializedHttpResponseChunk[];
   /**
-   * Present when the adapter judges the answer itself (a Responses client): true once the stream
-   * has ended, normally or not, with no text and no tool call, and so ended as failed.
-   */
-  noAnswer?(): boolean;
-  /**
    * Canonical terminal verdict of the translated stream, or `null` until the stream has ended.
    * For a Responses client `'no_answer'` ends the stream as `response.failed`; Messages and
    * Chat Completions clients still receive their normal closing frames.

@@ -69,20 +69,17 @@ describe('a translated Responses stream with no answer in it', () => {
   });
 
   it('tells its caller how a stream with no answer ended', () => {
-    const noAnswerOf = (stream: string): unknown => {
+    const outcomeOf = (stream: string): unknown => {
       const adapter = createStreamingAdapter({ from: 'openai-chat-completions', to: 'openai-responses', fallbackModel: 'example-model' })!;
       adapter.adaptChunk({ requestId: 'r', data: encoder.encode(stream), done: false });
-      const beforeEnd = adapter.noAnswer!();
+      const beforeEnd = adapter.outcome!();
       adapter.adaptChunk({ requestId: 'r', data: new Uint8Array(0), done: true });
-      return [beforeEnd, adapter.noAnswer!()];
+      return [beforeEnd, adapter.outcome!()];
     };
-    expect(noAnswerOf(chunk({ role: 'assistant' }) + chunk({}, 'stop'))).toEqual([false, true]);
-    expect(noAnswerOf(chunk({ role: 'assistant' }))).toEqual([false, true]);
-    expect(noAnswerOf(chunk({ role: 'assistant', content: 'Hi.' }) + chunk({}, 'stop'))).toEqual([false, false]);
-    // A stream cut off after text: a failure, but the client got an answer.
-    expect(noAnswerOf(chunk({ role: 'assistant', content: 'Hi.' }))).toEqual([false, false]);
-    // Only a Responses client's adapter judges the answer.
-    expect(createStreamingAdapter({ from: 'openai-chat-completions', to: 'anthropic-messages' })!.noAnswer).toBeUndefined();
+    expect(outcomeOf(chunk({ role: 'assistant' }) + chunk({}, 'stop'))).toEqual([null, 'no_answer']);
+    expect(outcomeOf(chunk({ role: 'assistant' }))).toEqual([null, 'cut_off']);
+    expect(outcomeOf(chunk({ role: 'assistant', content: 'Hi.' }) + chunk({}, 'stop'))).toEqual([null, 'completed']);
+    expect(outcomeOf(chunk({ role: 'assistant', content: 'Hi.' }))).toEqual([null, 'cut_off']);
   });
 
   it('keeps an answer the seller sent in the stream\'s opening frame', () => {
@@ -127,7 +124,7 @@ describe('an Anthropic stream with no answer, rendered for a Responses client', 
     expect(terminal(anthropicEvents('end_turn')).map((e) => e.type)).toEqual(['response.failed']);
   });
 
-  it('ends a stream that broke off before any answer as failed, and says it had no answer', () => {
+  it('ends a stream that broke off before any answer as failed with an error outcome', () => {
     const stream = frame({ type: 'message_start', message: { id: 'msg_1', type: 'message', role: 'assistant', model: 'example-model', content: [], usage: { input_tokens: 5, output_tokens: 0 } } })
       + 'event: error\ndata: {"type":"error","error":{"type":"overloaded_error","message":"Overloaded"}}\n\n';
     const adapter = createStreamingAdapter({ from: 'anthropic-messages', to: 'openai-responses', fallbackModel: 'example-model' })!;
@@ -136,7 +133,7 @@ describe('an Anthropic stream with no answer, rendered for a Responses client', 
       ...adapter.adaptChunk({ requestId: 'r', data: new Uint8Array(0), done: true }),
     ].map((c) => decoder.decode(c.data)).join('');
     expect(terminal(parseEvents(out)).map((e) => e.type)).toEqual(['response.failed']);
-    expect(adapter.noAnswer!()).toBe(true);
+    expect(adapter.outcome!()).toBe('error');
   });
 
   it('ends an empty text block as failed, and keeps one with text in it', () => {
@@ -387,6 +384,13 @@ describe('a whole chat answer streamed to a Responses client', () => {
     const adapter = createStreamingAdapter({ from: 'openai-responses', to: 'anthropic-messages', fallbackModel: 'example-model' })!;
     adapter.adaptChunk({ requestId: 'r', data: encoder.encode(streamed), done: false });
     adapter.adaptChunk({ requestId: 'r', data: new Uint8Array(0), done: true });
-    expect(adapter.outcome!()).not.toBe('no_answer');
+    expect(adapter.outcome!()).toBe('incomplete');
+
+    const streamedNoDetails = `event: response.created\ndata: ${JSON.stringify({ type: 'response.created', response: { id: 'resp_nodet', model: 'example-model', status: 'in_progress', output: [] } })}\n\n`
+      + `event: response.incomplete\ndata: ${JSON.stringify({ type: 'response.incomplete', response: { id: 'resp_nodet', model: 'example-model', status: 'incomplete', output: [], usage: { input_tokens: 5, output_tokens: 0 } } })}\n\n`;
+    const noDetailsAdapter = createStreamingAdapter({ from: 'openai-responses', to: 'anthropic-messages', fallbackModel: 'example-model' })!;
+    noDetailsAdapter.adaptChunk({ requestId: 'r', data: encoder.encode(streamedNoDetails), done: false });
+    noDetailsAdapter.adaptChunk({ requestId: 'r', data: new Uint8Array(0), done: true });
+    expect(noDetailsAdapter.outcome!()).toBe('incomplete');
   });
 });

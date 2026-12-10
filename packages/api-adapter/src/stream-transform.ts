@@ -59,6 +59,7 @@ type CanonicalStreamEvent =
     id: string;
     model: string;
     finishReason: string | null;
+    incomplete?: boolean;
     endTurn?: boolean;
     usage: ReportedUsage;
     toolCalls: CanonicalStreamToolCall[];
@@ -136,10 +137,10 @@ export function createStreamingAdapter(
       } else if (event.type === 'tool_call_start' || event.type === 'tool_call_delta') {
         sawToolCall = true;
       } else if (event.type === 'response_done') {
-        if (endedWithoutAnswer(sawText, sawToolCall || event.toolCalls.length > 0, event.finishReason)) {
-          ending = 'no_answer';
-        } else if (openAIResponsesEnding(event.finishReason).status === 'incomplete') {
+        if (event.incomplete || openAIResponsesEnding(event.finishReason).status === 'incomplete') {
           ending = 'incomplete';
+        } else if (endedWithoutAnswer(sawText, sawToolCall || event.toolCalls.length > 0, event.finishReason)) {
+          ending = 'no_answer';
         } else {
           ending = 'completed';
         }
@@ -155,22 +156,11 @@ export function createStreamingAdapter(
       const start = makeStreamingStartResponse(response);
       // A seller may send the stream's first events in its opening frame: they are part of the answer.
       if (response.body.length === 0) return start;
-      const parts = adaptChunk({ requestId: response.requestId, data: response.body, done: false }).map((part) => part.data);
-      if (parts.length <= 1) return parts.length === 1 ? { ...start, body: parts[0]! } : start;
-      const body = new Uint8Array(parts.reduce((total, part) => total + part.length, 0));
-      let offset = 0;
-      for (const part of parts) {
-        body.set(part, offset);
-        offset += part.length;
-      }
-      return { ...start, body };
+      const [part] = adaptChunk({ requestId: response.requestId, data: response.body, done: false });
+      return part ? { ...start, body: part.data } : start;
     },
     adaptChunk,
     outcome: () => ending,
-    ...(options.to === 'openai-responses' ? {
-      noAnswer: () => ending === 'no_answer'
-        || ((ending === 'error' || ending === 'cut_off') && !sawText && !sawToolCall),
-    } : {}),
   };
 }
 
@@ -529,6 +519,7 @@ function createResponsesStreamNormalizer(options: StreamTransformInternals): Pro
             id: responseId,
             model: responseModel,
             finishReason: openAIResponsesStopReason(terminalResponse, toolCalls.size > 0),
+            ...(terminalResponse.status === 'incomplete' ? { incomplete: true } : {}),
             usage,
             toolCalls: sortedToolCalls(toolCalls),
           });
