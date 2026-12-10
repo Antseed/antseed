@@ -33,7 +33,8 @@ contract AntseedAuditorRegistry is IAntseedAuditorRegistry, Ownable2Step {
     uint32 public constant override ROLE_STATE_WITNESS = 1 << 2;
     uint32 public constant override ROLE_FRAUD_PROVER = 1 << 3;
     uint32 public constant override ROLE_TEE_ATTESTATION = 1 << 4;
-    uint32 public constant ALL_ROLES = (1 << 5) - 1;
+    uint32 public constant override ROLE_BILLING = 1 << 5;
+    uint32 public constant ALL_ROLES = (1 << 6) - 1;
     uint256 public constant MAX_AUDITORS = 256;
     uint256 public constant MAX_PROFILE_NAME_BYTES = 64;
     uint256 public constant MAX_PROFILE_URI_BYTES = 256;

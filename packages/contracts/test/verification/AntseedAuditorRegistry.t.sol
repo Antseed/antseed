@@ -55,7 +55,8 @@ contract AntseedAuditorRegistryTest is Test {
         assertEq(witness, 4);
         assertEq(registry.ROLE_FRAUD_PROVER(), 8);
         assertEq(registry.ROLE_TEE_ATTESTATION(), 16);
-        assertEq(registry.ALL_ROLES(), 31);
+        assertEq(registry.ROLE_BILLING(), 32);
+        assertEq(registry.ALL_ROLES(), 63);
         assertEq(registry.currentEpoch(), EPOCH);
     }
 
@@ -99,7 +100,7 @@ contract AntseedAuditorRegistryTest is Test {
         vm.expectRevert(AntseedAuditorRegistry.InvalidAddress.selector);
         registry.setAuditorRoles(address(0), kbf);
         vm.expectRevert(AntseedAuditorRegistry.InvalidValue.selector);
-        registry.setAuditorRoles(auditor, 32);
+        registry.setAuditorRoles(auditor, 64);
         vm.expectRevert(AntseedAuditorRegistry.InvalidValue.selector);
         registry.setAuditorRoles(auditor, 0);
 
@@ -204,7 +205,7 @@ contract AntseedAuditorRegistryTest is Test {
         vm.expectRevert(AntseedAuditorRegistry.InvalidAddress.selector);
         registry.setRegistrar(address(0), kbf);
         vm.expectRevert(AntseedAuditorRegistry.InvalidValue.selector);
-        registry.setRegistrar(registrar, 32);
+        registry.setRegistrar(registrar, 64);
         vm.prank(address(0xBAD));
         vm.expectRevert();
         registry.setRegistrar(registrar, kbf);

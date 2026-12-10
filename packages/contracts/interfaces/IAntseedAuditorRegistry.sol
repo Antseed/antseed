@@ -44,6 +44,7 @@ interface IAntseedAuditorRegistry {
     function ROLE_STATE_WITNESS() external view returns (uint32);
     function ROLE_FRAUD_PROVER() external view returns (uint32);
     function ROLE_TEE_ATTESTATION() external view returns (uint32);
+    function ROLE_BILLING() external view returns (uint32);
 
     function currentEpoch() external view returns (uint256);
     /// @notice Bumped on every suspension, so audits can drop reports waiting on a suspended auditor.
