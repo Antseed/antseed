@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: MIT
 pragma solidity ^0.8.24;
 
-import { IAntseedActivityStore } from "../../interfaces/IAntseedActivityStore.sol";
+import { IAntseedVerificationResultsV2 } from "../../interfaces/IAntseedVerificationResultsV2.sol";
 import { AntseedActivityStateAudits } from "../../verification/AntseedActivityStateAudits.sol";
 import { MockActivityDeposits } from "../mocks/MockActivity.sol";
 import { ActivityTestBase } from "./ActivityTestBase.sol";
@@ -16,10 +16,10 @@ contract AntseedActivityStateAuditsTest is ActivityTestBase {
     uint256 private constant OTHER_B = 102;
     uint256 private constant OTHER_C = 103;
 
-    IAntseedActivityStore.VerdictKind private constant NONE = IAntseedActivityStore.VerdictKind.NONE;
-    IAntseedActivityStore.VerdictKind private constant GOOD = IAntseedActivityStore.VerdictKind.GOOD;
-    IAntseedActivityStore.VerdictKind private constant BAD = IAntseedActivityStore.VerdictKind.BAD;
-    IAntseedActivityStore.VerdictKind private constant EVIDENCE = IAntseedActivityStore.VerdictKind.EVIDENCE;
+    IAntseedVerificationResultsV2.VerdictKind private constant NONE = IAntseedVerificationResultsV2.VerdictKind.NONE;
+    IAntseedVerificationResultsV2.VerdictKind private constant GOOD = IAntseedVerificationResultsV2.VerdictKind.GOOD;
+    IAntseedVerificationResultsV2.VerdictKind private constant BAD = IAntseedVerificationResultsV2.VerdictKind.BAD;
+    IAntseedVerificationResultsV2.VerdictKind private constant EVIDENCE = IAntseedVerificationResultsV2.VerdictKind.EVIDENCE;
 
     address private operator = address(0x0FE8);
     MockActivityDeposits private deposits;
@@ -27,27 +27,29 @@ contract AntseedActivityStateAuditsTest is ActivityTestBase {
     uint256 private buyerSeq;
 
     function setUp() public {
-        _deployStore();
+        _deployResults();
         _enterEpoch(NOW_EPOCH, 1_000);
         deposits = new MockActivityDeposits();
-        audits = new AntseedActivityStateAudits(address(store), address(accounting), address(deposits), address(this));
+        audits = new AntseedActivityStateAudits(
+            address(registry), address(results), address(accounting), address(deposits), address(this)
+        );
 
-        IAntseedActivityStore.ModuleConfig memory captive =
-            _module(IAntseedActivityStore.AuditKind.STATE, address(audits));
+        IAntseedVerificationResultsV2.ModuleConfig memory captive =
+            _module(IAntseedVerificationResultsV2.AuditKind.STATE, address(audits));
         captive.maxTier = 2;
         captive.goodBpsPerTier = 0;
         captive.disqualifiesStanding = true;
         captive.zeroesCaptiveBuyerOnBad = true;
         captive.minEpochPoints = 100e6;
-        store.setModule(CAPTIVE, captive);
-        IAntseedActivityStore.ModuleConfig memory established =
-            _module(IAntseedActivityStore.AuditKind.STATE, address(audits));
+        results.setModule(CAPTIVE, captive);
+        IAntseedVerificationResultsV2.ModuleConfig memory established =
+            _module(IAntseedVerificationResultsV2.AuditKind.STATE, address(audits));
         established.escalateTier = 0;
-        store.setModule(ESTABLISHED, established);
+        results.setModule(ESTABLISHED, established);
 
         audits.setModuleRule(CAPTIVE, AntseedActivityStateAudits.StateRule.CAPTIVE_BASE);
         audits.setModuleRule(ESTABLISHED, AntseedActivityStateAudits.StateRule.ESTABLISHED_BUYERS);
-        audits.setWitnessOperator(operator, true);
+        _addAuditor(operator, registry.ROLE_STATE_WITNESS());
 
         for (uint256 e = 0; e <= NOW_EPOCH; ++e) {
             _goodOthersAt(e);
@@ -112,7 +114,7 @@ contract AntseedActivityStateAuditsTest is ActivityTestBase {
         address[] memory buyers,
         uint256[][] memory others,
         uint256 chunkSize
-    ) private returns (IAntseedActivityStore.VerdictKind verdict, uint8 tier, bytes32 subId) {
+    ) private returns (IAntseedVerificationResultsV2.VerdictKind verdict, uint8 tier, bytes32 subId) {
         vm.startPrank(operator);
         subId = audits.stageStateAudit(epoch, agentId, moduleIdx);
         for (uint256 offset; offset < buyers.length; offset += chunkSize) {
@@ -150,7 +152,7 @@ contract AntseedActivityStateAuditsTest is ActivityTestBase {
 
     function _auditCaptiveEpoch(uint256 epoch, uint256 agentId, uint256 totalPoints, uint256 captivePoints)
         private
-        returns (IAntseedActivityStore.VerdictKind verdict, uint8 tier)
+        returns (IAntseedVerificationResultsV2.VerdictKind verdict, uint8 tier)
     {
         (address[] memory buyers, uint256[][] memory others) =
             _captiveEpoch(epoch, agentId, totalPoints, 4, captivePoints, 0);
@@ -188,7 +190,7 @@ contract AntseedActivityStateAuditsTest is ActivityTestBase {
 
     function test_multiChunkWitness_over100Buyers() public {
         (address[] memory buyers, uint256[][] memory others) = _captiveEpoch(AUDITED, AGENT, 1_200e6, 120, 1_200e6, 0);
-        (IAntseedActivityStore.VerdictKind verdict, uint8 tier, bytes32 subId) =
+        (IAntseedVerificationResultsV2.VerdictKind verdict, uint8 tier, bytes32 subId) =
             _run(AUDITED, AGENT, CAPTIVE, buyers, others, 40);
         assertEq(uint8(verdict), uint8(BAD), "100% captive is an immediate BAD");
         assertEq(tier, 1);
@@ -197,13 +199,13 @@ contract AntseedActivityStateAuditsTest is ActivityTestBase {
         assertEq(sub.witnessedEpochPoints, 1_200e6);
         assertEq(sub.matchedEpochPoints, 1_200e6);
         assertTrue(sub.finalized);
-        assertEq(uint8(store.verdictAt(AUDITED, AGENT, CAPTIVE).verdict), uint8(BAD));
-        assertEq(store.evidenceHashAt(AUDITED, AGENT, CAPTIVE) != bytes32(0), true);
+        assertEq(uint8(results.verdictAt(AUDITED, AGENT, CAPTIVE).verdict), uint8(BAD));
+        assertEq(results.evidenceHashAt(AUDITED, AGENT, CAPTIVE) != bytes32(0), true);
     }
 
     function test_organicDollarAnchor() public {
         // High-organic seller farmed by outside captive buyers: 95% captive, but 1,000 organic points.
-        (IAntseedActivityStore.VerdictKind verdict,) = _auditCaptiveEpoch(AUDITED, AGENT, 20_000e6, 19_000e6);
+        (IAntseedVerificationResultsV2.VerdictKind verdict,) = _auditCaptiveEpoch(AUDITED, AGENT, 20_000e6, 19_000e6);
         assertEq(uint8(verdict), uint8(NONE), "organic volume above the anchor is immune");
         // Low-organic captive seller at the same share is caught.
         (verdict,) = _auditCaptiveEpoch(AUDITED, AGENT + 1, 2_000e6, 1_900e6);
@@ -220,7 +222,7 @@ contract AntseedActivityStateAuditsTest is ActivityTestBase {
         buyers[0] = _diversifiedBuyer(AUDITED, 21, 1_000e6, 600, 400, 0, firstAt);
         others[0] = new uint256[](1);
         others[0][0] = OTHER_A;
-        (IAntseedActivityStore.VerdictKind verdict,,) = _run(AUDITED, 21, CAPTIVE, buyers, others, 1);
+        (IAntseedVerificationResultsV2.VerdictKind verdict,,) = _run(AUDITED, 21, CAPTIVE, buyers, others, 1);
         assertEq(uint8(verdict), uint8(BAD), "one other seller is not enough");
 
         // Two good others, 20% each: non-captive.
@@ -260,14 +262,14 @@ contract AntseedActivityStateAuditsTest is ActivityTestBase {
 
     function test_rollingWindow_twoMarkersInFourEpochs() public {
         // 88% captive: a marker, not an immediate BAD.
-        (IAntseedActivityStore.VerdictKind verdict,) = _auditCaptiveEpoch(10, AGENT, 1_000e6, 880e6);
+        (IAntseedVerificationResultsV2.VerdictKind verdict,) = _auditCaptiveEpoch(10, AGENT, 1_000e6, 880e6);
         assertEq(uint8(verdict), uint8(EVIDENCE), "first marker only");
         (verdict,) = _auditCaptiveEpoch(11, AGENT, 1_000e6, 880e6);
         assertEq(uint8(verdict), uint8(BAD), "second marker in the window");
     }
 
     function test_rollingWindow_alternatingBypassCaught() public {
-        (IAntseedActivityStore.VerdictKind verdict,) = _auditCaptiveEpoch(10, AGENT, 1_000e6, 880e6);
+        (IAntseedVerificationResultsV2.VerdictKind verdict,) = _auditCaptiveEpoch(10, AGENT, 1_000e6, 880e6);
         assertEq(uint8(verdict), uint8(EVIDENCE));
         (verdict,) = _auditCaptiveEpoch(11, AGENT, 1_000e6, 100e6);
         assertEq(uint8(verdict), uint8(NONE), "clean epoch");
@@ -278,19 +280,19 @@ contract AntseedActivityStateAuditsTest is ActivityTestBase {
     }
 
     function test_immediateThreshold() public {
-        (IAntseedActivityStore.VerdictKind verdict,) = _auditCaptiveEpoch(10, AGENT, 1_000e6, 920e6);
+        (IAntseedVerificationResultsV2.VerdictKind verdict,) = _auditCaptiveEpoch(10, AGENT, 1_000e6, 920e6);
         assertEq(uint8(verdict), uint8(BAD), "92% fires at once");
         (verdict,) = _auditCaptiveEpoch(10, AGENT + 1, 1_000e6, 910e6);
         assertEq(uint8(verdict), uint8(EVIDENCE));
     }
 
     function test_freshEscalationAndProbation() public {
-        uint256 fresh = store.epochStartTime(10) - 1 days;
+        uint256 fresh = results.epochStartTime(10) - 1 days;
         (address[] memory buyers, uint256[][] memory others) = _captiveEpoch(10, AGENT, 1_000e6, 8, 1_000e6, fresh);
-        (IAntseedActivityStore.VerdictKind verdict, uint8 tier,) = _run(10, AGENT, CAPTIVE, buyers, others, 8);
+        (IAntseedVerificationResultsV2.VerdictKind verdict, uint8 tier,) = _run(10, AGENT, CAPTIVE, buyers, others, 8);
         assertEq(uint8(verdict), uint8(BAD));
         assertEq(tier, 2, "fresh captive buyers escalate to a zeroing BAD");
-        assertTrue(store.isOnProbation(14, AGENT));
+        assertTrue(results.isOnProbation(14, AGENT));
 
         // After the BAD expires, a single 86% marker during probation is BAD at once.
         (verdict,) = _auditCaptiveEpoch(14, AGENT, 1_000e6, 860e6);
@@ -302,7 +304,7 @@ contract AntseedActivityStateAuditsTest is ActivityTestBase {
     }
 
     function test_freshEscalationNeedsLowNonCaptive() public {
-        uint256 fresh = store.epochStartTime(10) - 1 days;
+        uint256 fresh = results.epochStartTime(10) - 1 days;
         // 92% fresh captive but 2,000 non-captive points: tier 1 only.
         (address[] memory buyers, uint256[][] memory others) = _captiveEpoch(10, AGENT, 25_000e6, 8, 23_000e6, fresh);
         AntseedActivityStateAudits.CaptiveParams memory p;
@@ -321,19 +323,19 @@ contract AntseedActivityStateAuditsTest is ActivityTestBase {
         ) = audits.captiveParams();
         p.maxNonCaptivePoints = 3_000e6;
         audits.setCaptiveParams(p);
-        (IAntseedActivityStore.VerdictKind verdict, uint8 tier,) = _run(10, AGENT, CAPTIVE, buyers, others, 8);
+        (IAntseedVerificationResultsV2.VerdictKind verdict, uint8 tier,) = _run(10, AGENT, CAPTIVE, buyers, others, 8);
         assertEq(uint8(verdict), uint8(BAD));
         assertEq(tier, 1);
     }
 
     function test_firstChannelAtZeroIsNeverFresh() public {
         (address[] memory buyers, uint256[][] memory others) = _captiveEpoch(10, AGENT, 1_000e6, 8, 1_000e6, 0);
-        (IAntseedActivityStore.VerdictKind verdict, uint8 tier, bytes32 subId) =
+        (IAntseedVerificationResultsV2.VerdictKind verdict, uint8 tier, bytes32 subId) =
             _run(10, AGENT, CAPTIVE, buyers, others, 8);
         assertEq(uint8(verdict), uint8(BAD));
         assertEq(tier, 1, "no first channel recorded: not fresh");
         assertEq(audits.submission(subId).freshEpochPoints, 0);
-        assertFalse(store.isOnProbation(11, AGENT), "tier 1 sets no probation");
+        assertFalse(results.isOnProbation(11, AGENT), "tier 1 sets no probation");
     }
 
     // ── witness validation ───────────────────────────────────────────
@@ -429,7 +431,7 @@ contract AntseedActivityStateAuditsTest is ActivityTestBase {
         accounting.setAgentEpochPoints(AUDITED, AGENT, 1_000e6);
         vm.prank(operator);
         bytes32 subId = audits.stageStateAudit(AUDITED, AGENT, CAPTIVE);
-        store.setModule(CAPTIVE, store.moduleConfig(CAPTIVE));
+        results.setModule(CAPTIVE, results.moduleConfig(CAPTIVE));
         vm.prank(operator);
         vm.expectRevert(AntseedActivityStateAudits.ConfigChanged.selector);
         audits.finalizeStateAudit(subId);
@@ -441,9 +443,10 @@ contract AntseedActivityStateAuditsTest is ActivityTestBase {
         audits.stageStateAudit(AUDITED, AGENT, ESTABLISHED);
     }
 
-    function test_noAuditorCreditsAndNoResultsLayer() public view {
-        // The contract holds no reference to the verification results layer at all.
-        assertEq(address(audits.store()), address(store));
+    function test_noAuditorCreditsAndOnlyActivityScope() public view {
+        // No rewards contract: state audits earn no credits; they write only activity verdicts.
+        assertEq(address(audits.results()), address(results));
+        assertEq(address(audits.auditorRegistry()), address(registry));
         assertEq(address(audits.usageAccounting()), address(accounting));
         assertEq(address(audits.deposits()), address(deposits));
     }
@@ -451,7 +454,7 @@ contract AntseedActivityStateAuditsTest is ActivityTestBase {
     // ── established-buyers ───────────────────────────────────────────
 
     function test_established_tiersAndUpgrade() public {
-        uint256 old = store.epochStartTime(AUDITED) - 60 days;
+        uint256 old = results.epochStartTime(AUDITED) - 60 days;
         accounting.setAgentEpochPoints(AUDITED, AGENT, 1_000e6);
         address[] memory buyers = new address[](10);
         uint256[][] memory others = new uint256[][](10);
@@ -466,33 +469,33 @@ contract AntseedActivityStateAuditsTest is ActivityTestBase {
             half[i] = buyers[i];
             halfOthers[i] = others[i];
         }
-        (IAntseedActivityStore.VerdictKind verdict, uint8 tier,) = _runAsAnyone(AUDITED, AGENT, half, halfOthers);
+        (IAntseedVerificationResultsV2.VerdictKind verdict, uint8 tier,) = _runAsAnyone(AUDITED, AGENT, half, halfOthers);
         assertEq(uint8(verdict), uint8(GOOD));
         assertEq(tier, 1, "50% qualified");
 
         (verdict, tier,) = _runAsAnyone(AUDITED, AGENT, buyers, others);
         assertEq(tier, 3, "full witness upgrades the tier");
-        assertEq(store.verdictAt(AUDITED, AGENT, ESTABLISHED).tier, 3);
+        assertEq(results.verdictAt(AUDITED, AGENT, ESTABLISHED).tier, 3);
 
         (verdict, tier,) = _runAsAnyone(AUDITED, AGENT, half, halfOthers);
-        assertEq(store.verdictAt(AUDITED, AGENT, ESTABLISHED).tier, 3, "partial witness cannot downgrade");
+        assertEq(results.verdictAt(AUDITED, AGENT, ESTABLISHED).tier, 3, "partial witness cannot downgrade");
     }
 
     function test_established_youngOrUnknownBuyersDoNotQualify() public {
         accounting.setAgentEpochPoints(AUDITED, AGENT, 1_000e6);
         address[] memory buyers = new address[](2);
         uint256[][] memory others = new uint256[][](2);
-        buyers[0] = _diversifiedBuyer(AUDITED, AGENT, 500e6, 500, 300, 200, store.epochStartTime(AUDITED) - 10 days);
+        buyers[0] = _diversifiedBuyer(AUDITED, AGENT, 500e6, 500, 300, 200, results.epochStartTime(AUDITED) - 10 days);
         buyers[1] = _diversifiedBuyer(AUDITED, AGENT, 500e6, 500, 300, 200, 0);
         others[0] = _othersAB();
         others[1] = _othersAB();
-        (IAntseedActivityStore.VerdictKind verdict,,) = _runAsAnyone(AUDITED, AGENT, buyers, others);
+        (IAntseedVerificationResultsV2.VerdictKind verdict,,) = _runAsAnyone(AUDITED, AGENT, buyers, others);
         assertEq(uint8(verdict), uint8(NONE));
     }
 
     function _runAsAnyone(uint256 epoch, uint256 agentId, address[] memory buyers, uint256[][] memory others)
         private
-        returns (IAntseedActivityStore.VerdictKind verdict, uint8 tier, bytes32 subId)
+        returns (IAntseedVerificationResultsV2.VerdictKind verdict, uint8 tier, bytes32 subId)
     {
         vm.startPrank(address(0xA11CE));
         subId = audits.stageStateAudit(epoch, agentId, ESTABLISHED);
@@ -522,7 +525,7 @@ contract AntseedActivityStateAuditsTest is ActivityTestBase {
     /// @dev Stages, witnesses in one chunk and finalizes as `stager`.
     function _runAs(address stager, uint256 agentId, address[] memory buyers, uint256[][] memory others)
         private
-        returns (IAntseedActivityStore.VerdictKind verdict)
+        returns (IAntseedVerificationResultsV2.VerdictKind verdict)
     {
         vm.startPrank(stager);
         bytes32 subId = audits.stageStateAudit(AUDITED, agentId, CAPTIVE);
@@ -534,7 +537,7 @@ contract AntseedActivityStateAuditsTest is ActivityTestBase {
     function test_captive_provablyCaptiveBuyersArePermissionless() public {
         (address[] memory buyers, uint256[][] memory others) = _captiveEpoch(AUDITED, AGENT, 1_000e6, 3, 1_000e6, 0);
         address anyone = address(0xA11CE);
-        assertFalse(audits.witnessOperators(anyone));
+        assertFalse(registry.canActAt(anyone, NOW_EPOCH, registry.ROLE_STATE_WITNESS()));
         assertEq(uint8(_runAs(anyone, AGENT, buyers, others)), uint8(BAD), "on-chain totals alone prove it");
     }
 
@@ -575,7 +578,7 @@ contract AntseedActivityStateAuditsTest is ActivityTestBase {
         bytes32 subId = audits.stageStateAudit(AUDITED, AGENT, CAPTIVE);
         vm.prank(operator);
         audits.addCaptiveWitnessChunk(subId, buyers, others);
-        audits.setWitnessOperator(operator, false);
+        registry.setSuspended(operator, true);
 
         vm.startPrank(operator);
         address[] memory more = new address[](1);

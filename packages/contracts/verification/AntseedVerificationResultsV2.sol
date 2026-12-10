@@ -5,40 +5,37 @@ import { Ownable } from "@openzeppelin/contracts/access/Ownable.sol";
 import { Ownable2Step } from "@openzeppelin/contracts/access/Ownable2Step.sol";
 import { Pausable } from "@openzeppelin/contracts/utils/Pausable.sol";
 
-import { IAntseedActivityStore } from "../interfaces/IAntseedActivityStore.sol";
 import { IAntseedEpochClaimGate } from "../interfaces/IAntseedEpochClaimGate.sol";
 import { IAntseedEpochSchedule } from "../interfaces/IAntseedEpochSchedule.sol";
 import { IAntseedSellerPools } from "../interfaces/IAntseedSellerPools.sol";
 import { IAntseedUsageAccounting } from "../interfaces/IAntseedUsageAccounting.sol";
+import { IAntseedVerificationResultsV2 } from "../interfaces/IAntseedVerificationResultsV2.sol";
 import { EpochBoundaryLib } from "./EpochBoundaryLib.sol";
 
-/// @notice Seller activity verdicts and the settlement multiplier they imply. See `IAntseedActivityStore`.
+/// @notice The unified verdict ledger. See `IAntseedVerificationResultsV2`. It holds no rewards:
+///         credits and payouts live in `AntseedVerificationRewards`.
 ///
-///         Model verification stays in `AntseedVerificationResults`; nothing here reads or writes it.
-///         Audit contracts write verdicts through owner-configured module slots, and
-///         `AntseedActivityPointsPolicy` reads `activityMultiplierBps` on every settlement.
+///         Model scope (as `AntseedVerificationResults`): each (agent, service) keeps its latest
+///         verdict, the epoch it was given in and the epoch it stops counting in. SAME and DIFF are
+///         counted per expiry epoch, so an agent's status sums only verdicts that have not expired
+///         and older ones drop out without cleanup. Only `modelAuditContract` writes it.
 ///
-///         Hot path: an agent without any GOOD or BAD verdict costs one storage read
-///         (`_agentModuleMask`). Each set bit adds the module's packed config and the agent's
-///         latest verdict for that module.
+///         Activity scope (as the earlier activity store): verdicts per module slot, with standing,
+///         probation, epoch boundaries and the epoch claim gate for reward controllers.
 ///
-///         Multiplier rules, over the agent's live verdicts (enabled module, same config version,
-///         `currentEpoch < validUntilEpoch`):
-///         - a severe BAD (`zeroesSellerOnBad`, or tier at or above `escalateTier`) zeroes seller
-///           points, and buyer points of buyers without spend at other sellers when the module
-///           zeroes captive buyers or the tier escalated;
-///         - a moderate BAD subtracts `badPenaltyBps` from the seller and from captive buyers;
-///         - buyers with spend at other sellers are never cut;
-///         - with no live BAD, GOOD tiers add `tier * goodBpsPerTier` (capped at `maxGoodBonusBps`)
-///           to both sides, but only when the buyer also spends at other sellers.
-contract AntseedActivityStore is IAntseedActivityStore, Ownable2Step, Pausable {
+///         Hot path: `verificationAssessment` of an agent with no model verdict and no activity
+///         verdict ever costs two storage reads and no epoch lookup.
+contract AntseedVerificationResultsV2 is IAntseedVerificationResultsV2, Ownable2Step, Pausable {
     uint256 public constant BPS = 10_000;
+    /// @notice Upper bound on how long a model verdict counts (52 weekly epochs, about a year).
+    uint256 public constant MAX_VERDICT_EPOCHS = 52;
     uint8 public constant MAX_MODULES = 16;
     uint8 public constant MAX_VALIDITY_EPOCHS = 52;
     uint8 public constant MAX_TIER = 7;
     uint8 public constant MAX_LOOKBACK_EPOCHS = 16;
     uint16 public constant MAX_GOOD_BONUS_BPS = 5_000;
     uint256 public constant MAX_PENALIZED_PER_EPOCH = 32;
+    uint256 public constant MAX_CLEARS_PER_CALL = 64;
 
     IAntseedEpochSchedule public immutable emissionsGate;
     IAntseedUsageAccounting public immutable usageAccounting;
@@ -48,7 +45,20 @@ contract AntseedActivityStore is IAntseedActivityStore, Ownable2Step, Pausable {
     uint256 public immutable override genesis;
     uint256 public immutable override epochDuration;
 
-    // ── standing and penalty parameters ──
+    // ── model scope ──
+    address public override modelAuditContract;
+
+    struct ExpiryCounts {
+        uint32 same;
+        uint32 diff;
+    }
+
+    mapping(uint256 agentId => mapping(bytes32 serviceHash => ModelServiceStatus status)) private _services;
+    mapping(uint256 agentId => mapping(uint256 validUntilEpoch => ExpiryCounts counts)) private _expiryCounts;
+    mapping(uint256 agentId => mapping(bytes32 serviceHash => uint256 changes)) public override diffChanges;
+    mapping(uint256 agentId => mapping(bytes32 serviceHash => uint256 clears)) public override serviceClears;
+
+    // ── activity scope ──
     uint256 public minStandingStake = 25_000e18;
     uint8 public standingLookbackEpochs = 4;
     uint8 public standingMinActiveEpochs = 3;
@@ -56,7 +66,7 @@ contract AntseedActivityStore is IAntseedActivityStore, Ownable2Step, Pausable {
     /// @notice Epochs after a severe BAD stops counting during which the agent stays on probation.
     uint8 public probationEpochs = 4;
     uint16 public maxGoodBonusBps = 2_000;
-    /// @notice Epochs after an epoch ends before its claim shares are final.
+    /// @notice Epochs after an epoch ends before seller reward controllers treat its shares as final.
     uint8 public claimDelayEpochs = 1;
 
     struct Probation {
@@ -65,10 +75,16 @@ contract AntseedActivityStore is IAntseedActivityStore, Ownable2Step, Pausable {
     }
 
     ModuleConfig[16] private _modules;
-    /// @dev Hot path only: modules with the agent's latest GOOD or BAD. History reads use `_configuredModules`.
-    mapping(uint256 agentId => uint16 mask) private _agentModuleMask;
-    /// @dev Every module slot ever configured; history reads iterate it so clearing one verdict never
-    ///      hides an agent's other verdicts.
+    /// @dev Both scopes' hot-path state of an agent in one slot, so a clean agent costs one read.
+    struct AgentHot {
+        /// @dev Modules with the agent's latest GOOD or BAD. History reads use `_configuredModules`.
+        uint16 moduleMask;
+        /// @dev The latest expiry any of the agent's SAME or DIFF verdicts ever had; 0 while it has none.
+        uint64 lastModelExpiry;
+    }
+
+    mapping(uint256 agentId => AgentHot hot) private _hot;
+    /// @dev Every module slot ever configured, so clearing one verdict never hides an agent's other verdicts.
     uint16 private _configuredModules;
     mapping(uint256 agentId => mapping(uint8 moduleIdx => StoredVerdict verdict)) private _latest;
     mapping(uint256 epoch => mapping(uint256 agentId => mapping(uint8 moduleIdx => StoredVerdict verdict))) private
@@ -91,6 +107,7 @@ contract AntseedActivityStore is IAntseedActivityStore, Ownable2Step, Pausable {
     error InvalidValue();
     error InvalidModule();
     error InvalidTier();
+    error NotModelAudit();
     error NotSubmitter();
     error ModuleDisabled();
     error FutureEpoch();
@@ -120,6 +137,28 @@ contract AntseedActivityStore is IAntseedActivityStore, Ownable2Step, Pausable {
     // ═══════════════════════════════════════════════════════════════════
     //                        ADMIN
     // ═══════════════════════════════════════════════════════════════════
+
+    /// @notice The one contract that may record model verdicts.
+    function setModelAuditContract(address audit) external onlyOwner {
+        if (audit.code.length == 0) revert InvalidAddress();
+        modelAuditContract = audit;
+        emit ModelAuditContractSet(audit);
+    }
+
+    /// @notice Remediation for wrong model verdicts: resets each listed service of `agentId` and bumps
+    ///         its `serviceClears`, so the model audit can drop reports made before the clear.
+    function clearModelServiceStatuses(uint256 agentId, bytes32[] calldata serviceHashes) external onlyOwner {
+        uint256 count = serviceHashes.length;
+        if (count == 0 || count > MAX_CLEARS_PER_CALL) revert InvalidValue();
+        uint256 epoch = currentEpoch();
+        for (uint256 i; i < count; ++i) {
+            bytes32 serviceHash = serviceHashes[i];
+            uint256 clears = serviceClears[agentId][serviceHash] + 1;
+            serviceClears[agentId][serviceHash] = clears;
+            _resetService(agentId, serviceHash, _services[agentId][serviceHash], epoch);
+            emit ModelServiceCleared(agentId, serviceHash, epoch, clears);
+        }
+    }
 
     /// @notice Configures module `moduleIdx`. Its `configVersion` is bumped (the passed value is
     ///         ignored), so every verdict recorded under the old config stops counting at once.
@@ -185,18 +224,18 @@ contract AntseedActivityStore is IAntseedActivityStore, Ownable2Step, Pausable {
         emit ClaimDelayEpochsSet(epochs);
     }
 
-    /// @notice Emergency removal of a wrong verdict. Also drops it as the agent's latest verdict
-    ///         for the module when it is that one. Probation it caused stays until `clearProbation`.
-    function clearVerdict(uint256 epoch, uint256 agentId, uint8 moduleIdx) external onlyOwner {
+    /// @notice Emergency removal of a wrong activity verdict. Also drops it as the agent's latest
+    ///         verdict for the module when it is that one. Probation it caused stays until `clearProbation`.
+    function clearActivityVerdict(uint256 epoch, uint256 agentId, uint8 moduleIdx) external onlyOwner {
         if (moduleIdx >= MAX_MODULES) revert InvalidModule();
         delete _verdicts[epoch][agentId][moduleIdx];
         delete _evidence[epoch][agentId][moduleIdx];
         StoredVerdict storage latest = _latest[agentId][moduleIdx];
         if (latest.verdict != VerdictKind.NONE && latest.auditedEpoch == epoch) {
             delete _latest[agentId][moduleIdx];
-            _agentModuleMask[agentId] &= ~(uint16(1) << moduleIdx);
+            _hot[agentId].moduleMask &= ~(uint16(1) << moduleIdx);
         }
-        emit VerdictCleared(epoch, agentId, moduleIdx);
+        emit ActivityVerdictCleared(epoch, agentId, moduleIdx);
     }
 
     function clearProbation(uint256 agentId) external onlyOwner {
@@ -256,7 +295,72 @@ contract AntseedActivityStore is IAntseedActivityStore, Ownable2Step, Pausable {
     }
 
     // ═══════════════════════════════════════════════════════════════════
-    //                        VERDICTS
+    //                        MODEL SCOPE
+    // ═══════════════════════════════════════════════════════════════════
+
+    function recordModelVerdict(
+        uint256 agentId,
+        bytes32 serviceHash,
+        bytes32 modelHash,
+        ModelVerdict verdict,
+        uint64 validUntilEpoch
+    ) external override whenNotPaused {
+        if (msg.sender != modelAuditContract) revert NotModelAudit();
+        if (agentId == 0 || serviceHash == bytes32(0) || modelHash == bytes32(0) || verdict == ModelVerdict.NONE) {
+            revert InvalidValue();
+        }
+        uint256 epoch = currentEpoch();
+        if (validUntilEpoch <= epoch || validUntilEpoch > epoch + MAX_VERDICT_EPOCHS) revert InvalidValue();
+        ModelServiceStatus storage service = _services[agentId][serviceHash];
+        if (service.modelHash != modelHash) {
+            if (service.modelHash != bytes32(0)) _resetService(agentId, serviceHash, service, epoch);
+            service.modelHash = modelHash;
+        }
+        // The same verdict again in the same epoch, counting as long, changes nothing.
+        if (service.verdict == verdict && service.epoch == epoch && service.validUntilEpoch == validUntilEpoch) return;
+        ModelVerdict previous = _liveModel(service, epoch);
+        uint64 previousValidUntil = service.validUntilEpoch;
+        _uncount(agentId, service);
+        // Only SAME and DIFF are counted, so only they extend the status sum.
+        if (verdict != ModelVerdict.UNDETERMINED && validUntilEpoch > _hot[agentId].lastModelExpiry) {
+            _hot[agentId].lastModelExpiry = validUntilEpoch;
+        }
+        ExpiryCounts storage counts = _expiryCounts[agentId][validUntilEpoch];
+        if (verdict == ModelVerdict.SAME) counts.same += 1;
+        else if (verdict == ModelVerdict.DIFF) counts.diff += 1;
+        service.verdict = verdict;
+        service.epoch = uint64(epoch);
+        service.validUntilEpoch = validUntilEpoch;
+        if (previous != verdict) service.updatedAt = uint64(block.timestamp);
+        else if (previousValidUntil == validUntilEpoch) return;
+        _emitModelChange(agentId, serviceHash, service, previous, epoch);
+    }
+
+    function serviceStatus(uint256 agentId, bytes32 serviceHash)
+        external
+        view
+        override
+        returns (ModelServiceStatus memory)
+    {
+        return _services[agentId][serviceHash];
+    }
+
+    function liveModelVerdict(uint256 agentId, bytes32 serviceHash) external view override returns (ModelVerdict) {
+        return _liveModel(_services[agentId][serviceHash], currentEpoch());
+    }
+
+    function modelStatus(uint256 agentId) public view override returns (uint32 sameCount, uint32 diffCount) {
+        if (_hot[agentId].lastModelExpiry == 0) return (0, 0);
+        return _modelStatusAt(agentId, currentEpoch());
+    }
+
+    function isModelVerified(uint256 agentId) external view override returns (bool) {
+        (uint32 same, uint32 diff) = modelStatus(agentId);
+        return same > 0 && diff == 0;
+    }
+
+    // ═══════════════════════════════════════════════════════════════════
+    //                        ACTIVITY SCOPE
     // ═══════════════════════════════════════════════════════════════════
 
     function moduleConfig(uint8 moduleIdx) external view override returns (ModuleConfig memory) {
@@ -264,14 +368,14 @@ contract AntseedActivityStore is IAntseedActivityStore, Ownable2Step, Pausable {
         return _modules[moduleIdx];
     }
 
-    function recordVerdict(
+    function recordActivityVerdict(
         uint256 epoch,
         uint256 agentId,
         uint8 moduleIdx,
         VerdictKind verdict,
         uint8 tier,
         bytes32 evidenceHash
-    ) external override whenNotPaused returns (bool written) {
+    ) external override whenNotPaused returns (bool recorded) {
         if (moduleIdx >= MAX_MODULES) revert InvalidModule();
         ModuleConfig storage config = _modules[moduleIdx];
         if (msg.sender != config.submitter) revert NotSubmitter();
@@ -299,7 +403,7 @@ contract AntseedActivityStore is IAntseedActivityStore, Ownable2Step, Pausable {
             StoredVerdict storage latest = _latest[agentId][moduleIdx];
             if (latest.verdict == VerdictKind.NONE || latest.configVersion != version || epoch >= latest.auditedEpoch) {
                 _latest[agentId][moduleIdx] = stored;
-                _agentModuleMask[agentId] |= (uint16(1) << moduleIdx);
+                _hot[agentId].moduleMask |= (uint16(1) << moduleIdx);
             }
         }
         if (verdict == VerdictKind.BAD) {
@@ -308,7 +412,9 @@ contract AntseedActivityStore is IAntseedActivityStore, Ownable2Step, Pausable {
                 _extendProbation(agentId, uint64(epoch + 1), stored.validUntilEpoch + probationEpochs);
             }
         }
-        emit VerdictRecorded(epoch, agentId, moduleIdx, verdict, tier, version, stored.validUntilEpoch, evidenceHash);
+        emit ActivityVerdictRecorded(
+            epoch, agentId, moduleIdx, verdict, tier, version, stored.validUntilEpoch, evidenceHash
+        );
         return true;
     }
 
@@ -330,56 +436,8 @@ contract AntseedActivityStore is IAntseedActivityStore, Ownable2Step, Pausable {
     }
 
     function agentModuleMask(uint256 agentId) external view override returns (uint16) {
-        return _agentModuleMask[agentId];
+        return _hot[agentId].moduleMask;
     }
-
-    function activityMultiplierBps(uint256 agentId, bool buyerHasExternalSpend)
-        external
-        view
-        override
-        returns (uint16 sellerBps, uint16 buyerBps)
-    {
-        uint256 mask = _agentModuleMask[agentId];
-        if (mask == 0) return (uint16(BPS), uint16(BPS));
-
-        uint256 epoch = currentEpoch();
-        uint256 seller = BPS;
-        uint256 captiveBuyer = BPS;
-        uint256 goodBonus;
-        bool anyBad;
-        for (uint8 moduleIdx; mask != 0; ++moduleIdx) {
-            if (mask & 1 != 0) {
-                ModuleConfig storage config = _modules[moduleIdx];
-                StoredVerdict memory latest = _latest[agentId][moduleIdx];
-                if (config.enabled && latest.configVersion == config.configVersion && epoch < latest.validUntilEpoch) {
-                    if (latest.verdict == VerdictKind.BAD) {
-                        anyBad = true;
-                        uint256 penalty = config.badPenaltyBps;
-                        bool escalated = _escalated(config, latest.tier);
-                        if (config.zeroesSellerOnBad || escalated) {
-                            seller = 0;
-                            captiveBuyer =
-                                (config.zeroesCaptiveBuyerOnBad || escalated) ? 0 : _sub(captiveBuyer, penalty);
-                        } else {
-                            seller = _sub(seller, penalty);
-                            captiveBuyer = _sub(captiveBuyer, penalty);
-                        }
-                    } else if (latest.verdict == VerdictKind.GOOD) {
-                        goodBonus += uint256(latest.tier) * config.goodBpsPerTier;
-                    }
-                }
-            }
-            mask >>= 1;
-        }
-        if (anyBad) return (uint16(seller), buyerHasExternalSpend ? uint16(BPS) : uint16(captiveBuyer));
-        if (!buyerHasExternalSpend || goodBonus == 0) return (uint16(BPS), uint16(BPS));
-        if (goodBonus > maxGoodBonusBps) goodBonus = maxGoodBonusBps;
-        return (uint16(BPS + goodBonus), uint16(BPS + goodBonus));
-    }
-
-    // ═══════════════════════════════════════════════════════════════════
-    //                        STANDING AND WINDOWS
-    // ═══════════════════════════════════════════════════════════════════
 
     function isInGoodStanding(uint256 epoch, uint256 agentId) external view override returns (bool) {
         if (agentId == 0) return false;
@@ -407,22 +465,20 @@ contract AntseedActivityStore is IAntseedActivityStore, Ownable2Step, Pausable {
         return true;
     }
 
-    function badEpochCountInWindow(uint256 endEpoch, uint256 agentId, uint8 moduleIdx, uint8 window)
-        external
-        view
-        override
-        returns (uint8)
-    {
-        return _countInWindow(endEpoch, agentId, moduleIdx, window, false);
-    }
-
     function badOrEvidenceCountInWindow(uint256 endEpoch, uint256 agentId, uint8 moduleIdx, uint8 window)
         external
         view
         override
-        returns (uint8)
+        returns (uint8 count)
     {
-        return _countInWindow(endEpoch, agentId, moduleIdx, window, true);
+        if (moduleIdx >= MAX_MODULES || window == 0) return 0;
+        uint32 version = _modules[moduleIdx].configVersion;
+        uint256 first = endEpoch + 1 >= window ? endEpoch + 1 - window : 0;
+        for (uint256 e = first; e <= endEpoch; ++e) {
+            StoredVerdict memory stored = _verdicts[e][agentId][moduleIdx];
+            if (stored.configVersion != version) continue;
+            if (stored.verdict == VerdictKind.BAD || stored.verdict == VerdictKind.EVIDENCE) ++count;
+        }
     }
 
     function isOnProbation(uint256 epoch, uint256 agentId) external view override returns (bool) {
@@ -447,7 +503,7 @@ contract AntseedActivityStore is IAntseedActivityStore, Ownable2Step, Pausable {
     }
 
     /// @inheritdoc IAntseedEpochClaimGate
-    /// @dev Uses the verdicts about `epoch` itself, so later verdicts never change an earlier
+    /// @dev Uses the activity verdicts about `epoch` itself, so later verdicts never change an earlier
     ///      epoch's share. Only BAD verdicts of enabled, current-config modules cut it.
     function agentClaimBps(uint256 agentId, uint256 epoch) external view override returns (uint16) {
         uint256 mask = _configuredModules;
@@ -474,7 +530,129 @@ contract AntseedActivityStore is IAntseedActivityStore, Ownable2Step, Pausable {
     }
 
     // ═══════════════════════════════════════════════════════════════════
-    //                        INTERNAL
+    //                        ASSESSMENT
+    // ═══════════════════════════════════════════════════════════════════
+
+    /// @notice Both scopes' live state of `agentId`, for points policies.
+    function verificationAssessment(uint256 agentId)
+        external
+        view
+        override
+        returns (VerificationAssessment memory assessment)
+    {
+        AgentHot memory hot = _hot[agentId];
+        uint256 lastModelExpiry = hot.lastModelExpiry;
+        uint256 mask = hot.moduleMask;
+        if (lastModelExpiry == 0 && mask == 0) return assessment;
+
+        uint256 epoch = currentEpoch();
+        if (lastModelExpiry > epoch) {
+            (assessment.modelSame, assessment.modelDiff) = _modelStatusAt(agentId, epoch);
+        }
+        if (mask == 0) return assessment;
+
+        uint256 sellerPenalty;
+        uint256 captivePenalty;
+        uint256 goodBonus;
+        for (uint8 moduleIdx; mask != 0; ++moduleIdx) {
+            if (mask & 1 != 0) {
+                ModuleConfig storage config = _modules[moduleIdx];
+                StoredVerdict memory latest = _latest[agentId][moduleIdx];
+                if (config.enabled && latest.configVersion == config.configVersion && epoch < latest.validUntilEpoch) {
+                    if (latest.verdict == VerdictKind.BAD) {
+                        assessment.hasActivityBad = true;
+                        bool escalated = _escalated(config, latest.tier);
+                        if (config.zeroesSellerOnBad || escalated) {
+                            assessment.zeroesSeller = true;
+                            if (config.zeroesCaptiveBuyerOnBad || escalated) assessment.zeroesCaptiveBuyer = true;
+                            else captivePenalty += config.badPenaltyBps;
+                        } else {
+                            sellerPenalty += config.badPenaltyBps;
+                            captivePenalty += config.badPenaltyBps;
+                        }
+                    } else if (latest.verdict == VerdictKind.GOOD) {
+                        goodBonus += uint256(latest.tier) * config.goodBpsPerTier;
+                    }
+                }
+            }
+            mask >>= 1;
+        }
+        uint256 maxBonus = maxGoodBonusBps;
+        assessment.sellerPenaltyBps = uint16(sellerPenalty > BPS ? BPS : sellerPenalty);
+        assessment.captivePenaltyBps = uint16(captivePenalty > BPS ? BPS : captivePenalty);
+        assessment.activityGoodBonusBps = uint16(goodBonus > maxBonus ? maxBonus : goodBonus);
+    }
+
+    // ═══════════════════════════════════════════════════════════════════
+    //                        INTERNAL: MODEL
+    // ═══════════════════════════════════════════════════════════════════
+
+    function _resetService(uint256 agentId, bytes32 serviceHash, ModelServiceStatus storage service, uint256 epoch)
+        private
+    {
+        ModelVerdict previous = _liveModel(service, epoch);
+        _uncount(agentId, service);
+        service.verdict = ModelVerdict.NONE;
+        service.epoch = 0;
+        service.validUntilEpoch = 0;
+        service.updatedAt = uint64(block.timestamp);
+        if (previous != ModelVerdict.NONE) _emitModelChange(agentId, serviceHash, service, previous, epoch);
+    }
+
+    /// @dev Removes the service's stored verdict from the counter of the epoch it stops counting in.
+    function _uncount(uint256 agentId, ModelServiceStatus storage service) private {
+        ModelVerdict stored = service.verdict;
+        if (stored != ModelVerdict.SAME && stored != ModelVerdict.DIFF) return;
+        ExpiryCounts storage counts = _expiryCounts[agentId][service.validUntilEpoch];
+        if (stored == ModelVerdict.SAME) counts.same -= 1;
+        else counts.diff -= 1;
+    }
+
+    function _liveModel(ModelServiceStatus storage service, uint256 epoch) private view returns (ModelVerdict) {
+        ModelVerdict stored = service.verdict;
+        if (stored == ModelVerdict.NONE || epoch >= service.validUntilEpoch) return ModelVerdict.NONE;
+        return stored;
+    }
+
+    /// @dev Sums the counters of the verdicts still live in `epoch`, up to the agent's latest expiry
+    ///      (never more than `MAX_VERDICT_EPOCHS` ahead), saturating at uint32.
+    function _modelStatusAt(uint256 agentId, uint256 epoch) private view returns (uint32, uint32) {
+        uint256 same;
+        uint256 diff;
+        uint256 last = _hot[agentId].lastModelExpiry;
+        for (uint256 until = epoch + 1; until <= last; ++until) {
+            ExpiryCounts storage counts = _expiryCounts[agentId][until];
+            same += counts.same;
+            diff += counts.diff;
+        }
+        return (
+            uint32(same > type(uint32).max ? type(uint32).max : same),
+            uint32(diff > type(uint32).max ? type(uint32).max : diff)
+        );
+    }
+
+    function _emitModelChange(
+        uint256 agentId,
+        bytes32 serviceHash,
+        ModelServiceStatus storage service,
+        ModelVerdict previous,
+        uint256 epoch
+    ) private {
+        // Counted for audit writes and owner clears alike, so report rounds start over whenever the
+        // service's DIFF state moves, whoever moved it.
+        ModelVerdict current = service.verdict;
+        if (previous != current && (previous == ModelVerdict.DIFF || current == ModelVerdict.DIFF)) {
+            diffChanges[agentId][serviceHash] += 1;
+        }
+        emit ModelServiceStatusChanged(
+            agentId, serviceHash, service.modelHash, previous, current, epoch, service.validUntilEpoch
+        );
+        (uint32 same, uint32 diff) = _modelStatusAt(agentId, epoch);
+        emit ModelStatusChanged(agentId, same, diff);
+    }
+
+    // ═══════════════════════════════════════════════════════════════════
+    //                        INTERNAL: ACTIVITY
     // ═══════════════════════════════════════════════════════════════════
 
     /// @dev Whether a new verdict replaces the stored one for the same epoch.
@@ -498,8 +676,8 @@ contract AntseedActivityStore is IAntseedActivityStore, Ownable2Step, Pausable {
     }
 
     /// @dev A current-config BAD of a standing-disqualifying module that audits `epoch - 1` or is
-    ///      still live in `epoch` from an earlier epoch. Reads the per-epoch history only, so a later verdict
-    ///      never changes an earlier epoch's standing.
+    ///      still live in `epoch` from an earlier epoch. Reads the per-epoch history only, so a later
+    ///      verdict never changes an earlier epoch's standing.
     function _disqualifies(uint256 epoch, uint256 agentId, uint8 moduleIdx) private view returns (bool) {
         ModuleConfig storage config = _modules[moduleIdx];
         if (epoch == 0 || !config.disqualifiesStanding || !config.enabled) return false;
@@ -514,23 +692,6 @@ contract AntseedActivityStore is IAntseedActivityStore, Ownable2Step, Pausable {
             ) return true;
         }
         return false;
-    }
-
-    function _countInWindow(uint256 endEpoch, uint256 agentId, uint8 moduleIdx, uint8 window, bool withEvidence)
-        private
-        view
-        returns (uint8 count)
-    {
-        if (moduleIdx >= MAX_MODULES || window == 0) return 0;
-        uint32 version = _modules[moduleIdx].configVersion;
-        uint256 first = endEpoch + 1 >= window ? endEpoch + 1 - window : 0;
-        for (uint256 e = first; e <= endEpoch; ++e) {
-            StoredVerdict memory stored = _verdicts[e][agentId][moduleIdx];
-            if (stored.configVersion != version) continue;
-            if (stored.verdict == VerdictKind.BAD || (withEvidence && stored.verdict == VerdictKind.EVIDENCE)) {
-                ++count;
-            }
-        }
     }
 
     function _markPenalized(uint256 epoch, uint256 agentId) private {

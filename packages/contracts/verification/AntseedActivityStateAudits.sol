@@ -4,19 +4,20 @@ pragma solidity ^0.8.24;
 import { Ownable } from "@openzeppelin/contracts/access/Ownable.sol";
 import { Ownable2Step } from "@openzeppelin/contracts/access/Ownable2Step.sol";
 
-import { IAntseedActivityStore } from "../interfaces/IAntseedActivityStore.sol";
+import { IAntseedAuditorRegistry } from "../interfaces/IAntseedAuditorRegistry.sol";
 import { IAntseedDepositsView } from "../interfaces/IAntseedDepositsView.sol";
 import { IAntseedUsageAccounting } from "../interfaces/IAntseedUsageAccounting.sol";
+import { IAntseedVerificationResultsV2 } from "../interfaces/IAntseedVerificationResultsV2.sol";
 
 /// @notice State audits: activity verdicts computed from on-chain usage alone, with a witness that
-///         lists a seller's buyers for a finished epoch. Earns no auditor credits and never touches
-///         `AntseedVerificationResults`.
+///         lists a seller's buyers for a finished epoch. Earns no auditor credits (it has no rewards
+///         contract) and writes only its own activity modules in the results ledger.
 ///
 ///         An audit is staged for (epoch, agent, module), fed with buyer witness chunks in strictly
 ///         ascending buyer order (so no buyer counts twice, across any number of chunks), then
-///         finalized into one verdict in `AntseedActivityStore`. Each witnessed buyer comes with the
-///         other agents it claims to spend at, strictly ascending; only agents in good standing
-///         (`store.isInGoodStanding`) count. Points of buyers missing from the witness count as
+///         finalized into one verdict in `AntseedVerificationResultsV2`. Each witnessed buyer comes with
+///         the other agents it claims to spend at, strictly ascending; only agents in good standing
+///         (`results.isInGoodStanding`) count. Points of buyers missing from the witness count as
 ///         if they were organic, so leaving buyers out can only weaken a BAD finding.
 ///
 ///         Rules (per module, owner-assigned):
@@ -31,10 +32,10 @@ import { IAntseedUsageAccounting } from "../interfaces/IAntseedUsageAccounting.s
 ///           `freshEscalationBps` of the points and non-captive points stay under
 ///           `freshMaxNonCaptivePoints`. Anyone can stage it. A buyer whose spend at other agents
 ///           is below `minExternalWeightedBps` of its lifetime weighted points is captive from
-///           on-chain totals alone. Any other buyer counts as non-captive, unless the stager is an
-///           owner-approved witness operator, whose `otherGoodAgents` list then decides it (a list
-///           that omits a buyer's other sellers would make it look captive, so only operators get
-///           that trust, checked again on every chunk and at finalization).
+///           on-chain totals alone. Any other buyer counts as non-captive, unless the stager is a witness
+///           operator (`ROLE_STATE_WITNESS` in the auditor registry), whose `otherGoodAgents` list then
+///           decides it (a list that omits a buyer's other sellers would make it look captive, so only
+///           operators get that trust, checked again on every chunk and at finalization).
 ///         - ESTABLISHED_BUYERS: a buyer qualifies when its first channel is at least
 ///           `minBuyerAgeSec` older than the epoch and other good standing agents hold enough of its
 ///           weighted points. GOOD at tier 1, 2 or 3 as qualified buyers reach the tier thresholds.
@@ -92,14 +93,15 @@ contract AntseedActivityStateAudits is Ownable2Step {
         uint256 witnessedEpochPoints;
     }
 
-    IAntseedActivityStore public immutable store;
+    IAntseedAuditorRegistry public immutable auditorRegistry;
+    IAntseedVerificationResultsV2 public immutable results;
     IAntseedUsageAccounting public immutable usageAccounting;
     IAntseedDepositsView public immutable deposits;
+    uint32 private immutable _roleWitness;
 
     CaptiveParams public captiveParams;
     EstablishedParams public establishedParams;
     mapping(uint8 moduleIdx => StateRule rule) public moduleRule;
-    mapping(address operator => bool approved) public witnessOperators;
 
     mapping(bytes32 subId => Submission submission) private _submissions;
     // Good-standing lookups cached per submission: 1 = good, 2 = not.
@@ -109,7 +111,6 @@ contract AntseedActivityStateAudits is Ownable2Step {
     uint32 public paramsVersion;
 
     event ModuleRuleSet(uint8 indexed moduleIdx, StateRule rule);
-    event WitnessOperatorSet(address indexed operator, bool approved);
     event CaptiveParamsSet(CaptiveParams params);
     event EstablishedParamsSet(EstablishedParams params);
     event StateAuditStaged(
@@ -121,7 +122,7 @@ contract AntseedActivityStateAudits is Ownable2Step {
         uint256 indexed epoch,
         uint256 indexed agentId,
         uint8 moduleIdx,
-        IAntseedActivityStore.VerdictKind verdict,
+        IAntseedVerificationResultsV2.VerdictKind verdict,
         uint8 tier,
         uint256 shareBps,
         uint256 agentEpochPoints,
@@ -147,15 +148,22 @@ contract AntseedActivityStateAudits is Ownable2Step {
     error BuyerNotActive(address buyer);
     error OtherAgentsNotAscending();
 
-    constructor(address store_, address usageAccounting_, address deposits_, address initialOwner)
-        Ownable(initialOwner)
-    {
-        if (store_.code.length == 0 || usageAccounting_.code.length == 0 || deposits_.code.length == 0) {
-            revert InvalidAddress();
-        }
-        store = IAntseedActivityStore(store_);
+    constructor(
+        address auditorRegistry_,
+        address results_,
+        address usageAccounting_,
+        address deposits_,
+        address initialOwner
+    ) Ownable(initialOwner) {
+        if (
+            auditorRegistry_.code.length == 0 || results_.code.length == 0 || usageAccounting_.code.length == 0
+                || deposits_.code.length == 0
+        ) revert InvalidAddress();
+        auditorRegistry = IAntseedAuditorRegistry(auditorRegistry_);
+        results = IAntseedVerificationResultsV2(results_);
         usageAccounting = IAntseedUsageAccounting(usageAccounting_);
         deposits = IAntseedDepositsView(deposits_);
+        _roleWitness = IAntseedAuditorRegistry(auditorRegistry_).ROLE_STATE_WITNESS();
         _setCaptiveParams(
             CaptiveParams({
                 minOtherGoodSellers: 2,
@@ -193,12 +201,6 @@ contract AntseedActivityStateAudits is Ownable2Step {
         emit ModuleRuleSet(moduleIdx, rule);
     }
 
-    function setWitnessOperator(address operator, bool approved) external onlyOwner {
-        if (operator == address(0)) revert InvalidAddress();
-        witnessOperators[operator] = approved;
-        emit WitnessOperatorSet(operator, approved);
-    }
-
     function setCaptiveParams(CaptiveParams calldata params) external onlyOwner {
         _setCaptiveParams(params);
     }
@@ -213,10 +215,11 @@ contract AntseedActivityStateAudits is Ownable2Step {
 
     /// @notice Opens a state audit of `agentId` for the finished `epoch` under `moduleIdx`.
     function stageStateAudit(uint256 epoch, uint256 agentId, uint8 moduleIdx) external returns (bytes32 subId) {
-        if (epoch >= store.currentEpoch()) revert EpochNotFinished();
-        IAntseedActivityStore.ModuleConfig memory config = store.moduleConfig(moduleIdx);
+        uint256 nowEpoch = results.currentEpoch();
+        if (epoch >= nowEpoch) revert EpochNotFinished();
+        IAntseedVerificationResultsV2.ModuleConfig memory config = results.moduleConfig(moduleIdx);
         if (
-            !config.enabled || config.kind != IAntseedActivityStore.AuditKind.STATE || config.submitter != address(this)
+            !config.enabled || config.kind != IAntseedVerificationResultsV2.AuditKind.STATE || config.submitter != address(this)
         ) {
             revert NotStateModule();
         }
@@ -232,7 +235,7 @@ contract AntseedActivityStateAudits is Ownable2Step {
             moduleIdx: moduleIdx,
             rule: rule,
             finalized: false,
-            operatorMode: witnessOperators[msg.sender],
+            operatorMode: _isWitness(nowEpoch),
             configVersion: config.configVersion,
             paramsVersion: paramsVersion,
             buyerCount: 0,
@@ -265,10 +268,10 @@ contract AntseedActivityStateAudits is Ownable2Step {
     ///         means the epoch is clean for this rule.
     function finalizeStateAudit(bytes32 subId)
         external
-        returns (IAntseedActivityStore.VerdictKind verdict, uint8 tier)
+        returns (IAntseedVerificationResultsV2.VerdictKind verdict, uint8 tier)
     {
         Submission storage sub = _open(subId);
-        IAntseedActivityStore.ModuleConfig memory config = _checkConfig(sub);
+        IAntseedVerificationResultsV2.ModuleConfig memory config = _checkConfig(sub);
         sub.finalized = true;
 
         uint256 points = sub.agentEpochPoints;
@@ -282,10 +285,11 @@ contract AntseedActivityStateAudits is Ownable2Step {
         if (tier > config.maxTier) tier = config.maxTier;
 
         bool recorded;
-        if (verdict != IAntseedActivityStore.VerdictKind.NONE) {
+        if (verdict != IAntseedVerificationResultsV2.VerdictKind.NONE) {
             bytes32 evidenceHash =
                 keccak256(abi.encode(subId, sub.buyerCount, sub.witnessedEpochPoints, matched, sub.freshEpochPoints));
-            recorded = store.recordVerdict(sub.epoch, sub.agentId, sub.moduleIdx, verdict, tier, evidenceHash);
+            recorded =
+                results.recordActivityVerdict(sub.epoch, sub.agentId, sub.moduleIdx, verdict, tier, evidenceHash);
         }
         emit StateAuditFinalized(
             subId,
@@ -321,7 +325,7 @@ contract AntseedActivityStateAudits is Ownable2Step {
 
         uint256 epoch = sub.epoch;
         uint256 agentId = sub.agentId;
-        uint256 epochStart = store.epochStartTime(epoch);
+        uint256 epochStart = results.epochStartTime(epoch);
         address last = sub.lastBuyer;
         bool captive = rule == StateRule.CAPTIVE_BASE;
         CaptiveParams memory cp;
@@ -439,7 +443,7 @@ contract AntseedActivityStateAudits is Ownable2Step {
     function _goodStanding(bytes32 subId, uint256 epoch, uint256 agentId) private returns (bool) {
         uint8 cached = _standing[subId][agentId];
         if (cached != 0) return cached == 1;
-        bool good = store.isInGoodStanding(epoch, agentId);
+        bool good = results.isInGoodStanding(epoch, agentId);
         _standing[subId][agentId] = good ? 1 : 2;
         return good;
     }
@@ -447,36 +451,36 @@ contract AntseedActivityStateAudits is Ownable2Step {
     function _captiveVerdict(Submission storage sub, uint256 points, uint256 captive, uint256 shareBps)
         private
         view
-        returns (IAntseedActivityStore.VerdictKind, uint8)
+        returns (IAntseedVerificationResultsV2.VerdictKind, uint8)
     {
         CaptiveParams memory p = captiveParams;
         uint256 nonCaptive = points - captive;
         if (shareBps < p.captiveThresholdBps || nonCaptive >= p.maxNonCaptivePoints) {
-            return (IAntseedActivityStore.VerdictKind.NONE, 0);
+            return (IAntseedVerificationResultsV2.VerdictKind.NONE, 0);
         }
         uint256 epoch = sub.epoch;
         uint256 agentId = sub.agentId;
         uint256 earlier;
         if (epoch > 0 && p.window > 1) {
-            earlier = store.badOrEvidenceCountInWindow(epoch - 1, agentId, sub.moduleIdx, p.window - 1);
+            earlier = results.badOrEvidenceCountInWindow(epoch - 1, agentId, sub.moduleIdx, p.window - 1);
         }
         bool bad =
-            shareBps >= p.immediateCaptiveBps || earlier + 1 >= p.windowCount || store.isOnProbation(epoch, agentId);
-        if (!bad) return (IAntseedActivityStore.VerdictKind.EVIDENCE, 0);
+            shareBps >= p.immediateCaptiveBps || earlier + 1 >= p.windowCount || results.isOnProbation(epoch, agentId);
+        if (!bad) return (IAntseedVerificationResultsV2.VerdictKind.EVIDENCE, 0);
         uint256 fresh = sub.freshEpochPoints > points ? points : sub.freshEpochPoints;
         uint256 freshBps = (fresh * BPS) / points;
         uint8 tier = (freshBps >= p.freshEscalationBps && nonCaptive < p.freshMaxNonCaptivePoints) ? 2 : 1;
-        return (IAntseedActivityStore.VerdictKind.BAD, tier);
+        return (IAntseedVerificationResultsV2.VerdictKind.BAD, tier);
     }
 
-    function _establishedVerdict(uint256 shareBps) private view returns (IAntseedActivityStore.VerdictKind, uint8) {
+    function _establishedVerdict(uint256 shareBps) private view returns (IAntseedVerificationResultsV2.VerdictKind, uint8) {
         EstablishedParams memory p = establishedParams;
         uint8 tier;
         if (shareBps >= p.tier3Bps) tier = 3;
         else if (shareBps >= p.tier2Bps) tier = 2;
         else if (shareBps >= p.tier1Bps) tier = 1;
-        if (tier == 0) return (IAntseedActivityStore.VerdictKind.NONE, 0);
-        return (IAntseedActivityStore.VerdictKind.GOOD, tier);
+        if (tier == 0) return (IAntseedVerificationResultsV2.VerdictKind.NONE, 0);
+        return (IAntseedVerificationResultsV2.VerdictKind.GOOD, tier);
     }
 
     function _open(bytes32 subId) private view returns (Submission storage sub) {
@@ -489,14 +493,19 @@ contract AntseedActivityStateAudits is Ownable2Step {
     function _checkConfig(Submission storage sub)
         private
         view
-        returns (IAntseedActivityStore.ModuleConfig memory config)
+        returns (IAntseedVerificationResultsV2.ModuleConfig memory config)
     {
-        config = store.moduleConfig(sub.moduleIdx);
+        config = results.moduleConfig(sub.moduleIdx);
         if (!config.enabled || config.configVersion != sub.configVersion || sub.paramsVersion != paramsVersion) {
             revert ConfigChanged();
         }
-        // An operator's witness is trusted only while the operator still is one.
-        if (sub.operatorMode && !witnessOperators[msg.sender]) revert NotWitnessOperator();
+        // An operator's witness is trusted only while the operator still is one (role held now, not
+        // suspended, attestation live).
+        if (sub.operatorMode && !_isWitness(results.currentEpoch())) revert NotWitnessOperator();
+    }
+
+    function _isWitness(uint256 epoch) private view returns (bool) {
+        return auditorRegistry.canActAt(msg.sender, epoch, _roleWitness);
     }
 
     function _setCaptiveParams(CaptiveParams memory p) private {

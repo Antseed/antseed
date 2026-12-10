@@ -3,8 +3,10 @@ pragma solidity ^0.8.24;
 
 import { Test } from "forge-std/Test.sol";
 
-import { IAntseedActivityStore } from "../../interfaces/IAntseedActivityStore.sol";
-import { AntseedActivityStore } from "../../verification/AntseedActivityStore.sol";
+import { IAntseedVerificationResultsV2 } from "../../interfaces/IAntseedVerificationResultsV2.sol";
+import { AntseedAuditorRegistry } from "../../verification/AntseedAuditorRegistry.sol";
+import { AntseedVerificationResultsV2 } from "../../verification/AntseedVerificationResultsV2.sol";
+import { AntseedVerificationRewards } from "../../verification/AntseedVerificationRewards.sol";
 import { MockActivityAccounting, MockActivityBlockhashStore, MockActivitySellerPools } from "../mocks/MockActivity.sol";
 import { MockVerificationEmissionsGate } from "../mocks/MockVerificationEmissionsGate.sol";
 
@@ -73,9 +75,9 @@ library TestHeaders {
     }
 }
 
-/// @notice Shared wiring for activity audit tests: a mock gate on a fixed schedule, mock usage
-///         accounting and seller pools, a real `AntseedActivityStore`, and helpers to move through
-///         epochs and record epoch boundaries.
+/// @notice Shared wiring for verification tests: a mock gate on a fixed schedule, mock usage
+///         accounting and seller pools, the real results ledger, auditor registry and rewards, and
+///         helpers to move through epochs and record epoch boundaries.
 abstract contract ActivityTestBase is Test {
     uint256 internal constant GENESIS = 1_000_000;
     uint256 internal constant EPOCH_DURATION = 7 days;
@@ -85,18 +87,29 @@ abstract contract ActivityTestBase is Test {
     MockActivityAccounting internal accounting;
     MockActivitySellerPools internal pools;
     MockActivityBlockhashStore internal blockhashStore;
-    AntseedActivityStore internal store;
+    AntseedVerificationResultsV2 internal results;
+    AntseedAuditorRegistry internal registry;
+    AntseedVerificationRewards internal rewards;
 
-    function _deployStore() internal {
+    bytes32 internal constant MINTER_ID = keccak256("example-verification-minter");
+
+    function _deployResults() internal {
         gate = new MockVerificationEmissionsGate();
         gate.setSchedule(GENESIS, EPOCH_DURATION);
         accounting = new MockActivityAccounting();
         pools = new MockActivitySellerPools();
         accounting.setSellerPools(address(pools));
         blockhashStore = new MockActivityBlockhashStore();
-        store = new AntseedActivityStore(
+        results = new AntseedVerificationResultsV2(
             address(gate), address(accounting), address(pools), address(blockhashStore), address(this)
         );
+        registry = new AntseedAuditorRegistry(address(gate), address(this));
+        rewards = new AntseedVerificationRewards(address(gate), MINTER_ID, address(registry), address(this));
+    }
+
+    /// @notice Gives `auditor` `roleMask` from the current epoch on.
+    function _addAuditor(address auditor, uint32 roleMask) internal {
+        registry.setAuditorRolesImmediate(auditor, roleMask);
     }
 
     /// @notice Moves to `epoch`, `elapsedBps` of the way through it.
@@ -106,10 +119,10 @@ abstract contract ActivityTestBase is Test {
     }
 
     /// @notice A module config with the given kind and submitter; the rest are neutral defaults.
-    function _module(IAntseedActivityStore.AuditKind kind, address submitter)
+    function _module(IAntseedVerificationResultsV2.AuditKind kind, address submitter)
         internal
         pure
-        returns (IAntseedActivityStore.ModuleConfig memory config)
+        returns (IAntseedVerificationResultsV2.ModuleConfig memory config)
     {
         config.kind = kind;
         config.enabled = true;
@@ -122,17 +135,17 @@ abstract contract ActivityTestBase is Test {
         config.submitter = submitter;
     }
 
-    /// @notice Records the boundary of `epoch` through the store with headers whose canonical hash
+    /// @notice Records the boundary of `epoch` through the results ledger with headers whose canonical hash
     ///         is served by `blockhash` (tier 1). Returns the first block's hash.
     function _recordBoundary(uint256 epoch) internal returns (bytes32 firstHash) {
-        uint256 start = store.epochStartTime(epoch);
+        uint256 start = results.epochStartTime(epoch);
         uint256 number = 1_000 + epoch * 100;
         bytes memory previous = TestHeaders.header(keccak256(abi.encode("parent", epoch)), number - 1, start - 1);
         bytes memory first = TestHeaders.header(keccak256(previous), number, start);
         firstHash = keccak256(first);
         if (block.number <= number) vm.roll(number + 1);
         vm.setBlockhash(number, firstHash);
-        store.recordEpochStartBlock(epoch, first, previous);
+        results.recordEpochStartBlock(epoch, first, previous);
     }
 
     /// @notice Makes `agentId` pass `isInGoodStanding` for epochs up to `epoch`.
