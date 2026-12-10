@@ -4,7 +4,7 @@ import type {CompareRow} from '../../parts/CompareTable';
 export const ROWS: readonly CompareRow[] = [
   {label: 'Architecture', cells: ['Peer-to-peer network. Requests go direct from buyer to provider.', 'Centralized aggregator. Every request flows through their servers.']},
   {label: 'Provider onboarding', cells: ["Permissionless. Run the node binary; you're live.", 'Approval-based. Models curated by the platform.']},
-  {label: 'Payments', cells: ['On-chain USDC, per request, settled directly to provider wallet.', 'Credit card top-ups. Platform holds earnings until payout.']},
+  {label: 'Payments', cells: ['Card or USDC, per request. USDC settles onchain directly to the provider wallet.', 'Credit card top-ups. Platform holds earnings until payout.']},
   {label: 'Account required', cells: ['No. No email, no API keys issued by a platform.', 'Yes. Sign-up, API key issuance, account-level limits.']},
   {label: 'Platform fee', cells: ['Provider sets the price. Network fees may support ecosystem mechanisms.', 'Platform fee on top of provider pricing.']},
   {
