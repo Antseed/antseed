@@ -22,7 +22,6 @@ export type {
   SellerResponse,
   UpstreamPolicyRequest,
   AllowedUpstreamRoute,
-  ProviderRequirement,
 } from './antseed-node-types.js'
 
 // Self-hosted TDX quote minting — for provider tooling that adopts antseed-rd-v1.

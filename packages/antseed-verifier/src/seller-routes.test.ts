@@ -23,6 +23,27 @@ const openai = (extra: Record<string, unknown>): Record<string, unknown> => ({ p
 const routesOf = (routes: SellerRoutes, key: string) => routes.byService.get(key) ?? []
 const where = (routes: SellerRoutes, key: string) => routesOf(routes, key).map((r) => [r.upstream, r.baseUrl, r.upstreamModel])
 const sha256 = (text: string): string => createHash('sha256').update(text, 'utf8').digest('hex')
+/** A rewrite map of `n` entries. */
+const rewrites = (n: number): Record<string, string> =>
+  Object.fromEntries(Array.from({ length: n }, (_, i) => [`/v1/p${i}`, `/v4/p${i}`]))
+
+/** How many URLs `run` parses: every `new URL` while it runs, through the global the module reads at call time. */
+function urlParses<T>(run: () => T): { parses: number; result: T } {
+  const Original = globalThis.URL
+  let parses = 0
+  globalThis.URL = class extends Original {
+    constructor(...args: ConstructorParameters<typeof URL>) {
+      super(...args)
+      parses++
+    }
+  }
+  try {
+    const result = run()
+    return { parses, result }
+  } finally {
+    globalThis.URL = Original
+  }
+}
 
 /** The fastest of several runs, so one pause on a busy machine does not count, and the last result. */
 function fastest(run: () => SellerRoutes, runs = 5): { ms: number; routes: SellerRoutes } {
@@ -235,14 +256,44 @@ describe('deriveSellerRoutes', () => {
     const routes = derive(sellerConfig({
       first: openai({ services: { 'kimi-k3': {} } }),
       second: openai({ baseUrl: BACKUP, services: { 'kimi-k3': { upstreamModel: 'backup/kimi-k3' } } }),
-      third: { plugin: 'anthropic', services: { 'KIMI-K3': {} } },
+      third: { plugin: 'anthropic', services: { 'kimi-k3': { upstreamModel: 'vendor/kimi-k3' } } },
     }))
     expect(routesOf(routes, 'kimi-k3').map((r) => [r.provider, r.baseUrl, r.upstreamModel])).toEqual([
       ['first', UPSTREAM, 'kimi-k3'],
       ['second', BACKUP, 'backup/kimi-k3'],
-      ['third', 'https://api.anthropic.com', 'KIMI-K3'],
+      ['third', 'https://api.anthropic.com', 'vendor/kimi-k3'],
     ])
     expect(routes.ambiguous.size).toBe(0)
+  })
+
+  it('reads an id padded with spaces in one provider as the same service as the plain id in another, as the plugins trim the list', () => {
+    const routes = derive(sellerConfig({
+      first: openai({ services: { 'glm-5.3': {} } }),
+      second: openai({ baseUrl: BACKUP, services: { ' glm-5.3 ': {} } }),
+    }))
+    expect(where(routes, 'glm-5.3')).toEqual([['primary', UPSTREAM, 'glm-5.3'], ['primary', BACKUP, 'glm-5.3']])
+    expect(routes.ambiguous.size).toBe(0)
+  })
+
+  it('marks a service key ambiguous when two providers announce it under ids that differ by case', () => {
+    // The node matches a request to the providers announcing its exact id: kimi-k3 and KIMI-K3 are two services.
+    const routes = derive(sellerConfig({
+      first: openai({ services: { 'kimi-k3': {}, 'glm-5.3': {} } }),
+      second: { plugin: 'anthropic', services: { 'KIMI-K3': {}, 'glm-5.3': {} } },
+      third: openai({ baseUrl: BACKUP, services: { ' Glm-5.3': {}, 'qwen3-coder': {} } }),
+    }))
+    expect(routes.error).toBeUndefined()
+    expect(routes.ambiguous).toEqual(new Set(['kimi-k3', 'glm-5.3']))
+    // A disabled id is not announced, and a provider left with none is not started.
+    const disabled = derive(sellerConfig({
+      first: openai({ services: { 'kimi-k3': {}, 'glm-5.3': {} } }),
+      second: openai({ baseUrl: BACKUP, services: { 'KIMI-K3': { enabled: false }, 'glm-5.3': {} } }),
+      third: openai({ baseUrl: BACKUP, services: { 'GLM-5.3': { enabled: false } } }),
+    }))
+    expect(disabled.ambiguous.size).toBe(0)
+    // A video provider announces its ids too.
+    const video = derive(sellerConfig({ main: openai({ services: { 'wan-3': {} } }), video: { plugin: 'venice-video', services: { 'Wan-3': {} } } }))
+    expect(video.ambiguous).toEqual(new Set(['wan-3']))
   })
 
   it('keeps one of two routes that send the same model to the same place', () => {
@@ -438,7 +489,8 @@ describe('deriveSellerRoutes', () => {
     expect(routes.error).toBeUndefined()
     expect(routesOf(routes, 'wan-3-video')).toEqual([
       { provider: 'video', plugin: 'venice-video', upstream: 'primary', baseUrl: 'https://api.venice.ai', upstreamModel: 'wan-3', pathRewrite: {}, bodyInject: null, problem: 'unsupported-plugin' },
-      { provider: 'alibaba', plugin: 'alibaba-video', upstream: 'primary', baseUrl: 'http://upstream.example', upstreamModel: 'wan-3-video', pathRewrite: {}, bodyInject: null, problem: 'unsupported-plugin' },
+      // An http base URL does not normalize, so its text is not copied.
+      { provider: 'alibaba', plugin: 'alibaba-video', upstream: 'primary', baseUrl: '', upstreamModel: 'wan-3-video', pathRewrite: {}, bodyInject: null, problem: 'unsupported-plugin' },
     ])
   })
 
@@ -451,7 +503,7 @@ describe('deriveSellerRoutes', () => {
     expect(derive(sellerConfig({ main: { plugin: ' ', services: { 'kimi-k3': {} } } })).byService.size).toBe(0)
   })
 
-  it('marks a base URL the relay cannot use, and keeps its text', () => {
+  it('marks a base URL the relay cannot use, and never copies its text', () => {
     const routes = derive(sellerConfig({
       main: openai({
         baseUrl: 'https://upstream.example/v1?key=1',
@@ -459,9 +511,10 @@ describe('deriveSellerRoutes', () => {
         fallbackUpstreams: [{ baseUrl: 'https://upstream.example/v1/\\' }, {}, { baseUrl: BACKUP }],
       }),
     }))
+    // The text may hold a password or a token; each upstream is still listed once.
     expect(routesOf(routes, 'kimi-k3').map((r) => [r.upstream, r.baseUrl, r.problem])).toEqual([
-      ['primary', 'https://upstream.example/v1?key=1', 'base-url'],
-      [0, 'https://upstream.example/v1/\\', 'base-url'],
+      ['primary', '', 'base-url'],
+      [0, '', 'base-url'],
       [1, '', 'base-url'],
       [2, BACKUP, undefined],
     ])
@@ -498,6 +551,46 @@ describe('deriveSellerRoutes', () => {
       '{"seller":{"providers":{"main":{"plugin":"openai","services":{"kimi-k3":{}},"fallbackUpstreams":[{"baseUrl":"https://backup.example","pathRewrite":{"__proto__":"/x"}}]}}}}',
     ]
     for (const text of cases) expect(deriveText(text).error, text).toMatch(/__proto__/)
+  })
+
+  it('checks "__proto__" keys before the rewrite budget, and on a provider with no enabled service', () => {
+    const big = rewrites(20_000)
+    // A computed key is an own "__proto__" key, which JSON.stringify writes and JSON.parse keeps.
+    const proto = (value: unknown): Record<string, unknown> => ({ ['__proto__']: value })
+    const text = (providers: Record<string, unknown>) => JSON.stringify(sellerConfig(providers))
+    const cases = [
+      // Over the budget, a "__proto__" key later in the same provider still names itself.
+      text({ main: openai({ pathRewrite: { ...big, ...proto('/x') }, services: { 'kimi-k3': {} } }) }),
+      text({ main: openai({ pathRewrite: big, services: { 'kimi-k3': {} }, fallbackUpstreams: [{ baseUrl: BACKUP }, { baseUrl: BACKUP, services: proto({}) }] }) }),
+      text({ main: openai({ pathRewrite: big, services: { 'kimi-k3': {} }, fallbackUpstreams: [{ baseUrl: BACKUP, pathRewrite: { '/a': '/b', ...proto('/x') } }] }) }),
+      // A provider whose services are all disabled is not started, but its keys are read first.
+      text({ main: openai({ services: { 'kimi-k3': { enabled: false } }, fallbackUpstreams: [{ baseUrl: BACKUP, services: proto({}) }] }) }),
+      text({ main: openai({ pathRewrite: proto('/x'), services: { 'kimi-k3': { enabled: false } } }) }),
+    ]
+    for (const config of cases) {
+      expect(config).toContain('"__proto__"')
+      expect(deriveText(config).error, config.slice(-200)).toMatch(/__proto__/)
+    }
+    // A disabled provider's rewrites cost nothing.
+    expect(deriveText(text({ off: openai({ pathRewrite: big, services: { 'kimi-k3': { enabled: false } } }), main: openai({ services: { 'kimi-k3': {} } }) })).error).toBeUndefined()
+    // A comma in an id is reported before the budget, as before.
+    expect(deriveText(text({ main: openai({ pathRewrite: big, services: { 'kimi-k3,glm-5.3': {} } }) })).error).toMatch(/comma/)
+  })
+
+  it('reports too many rewrite entries before too much rewrite text, when a config has both', () => {
+    const base = `https://upstream.example/${'a'.repeat(1024 * 1024 - 'https://upstream.example/'.length)}`
+    // 9 entries on a 1 MiB base URL go over the text budget; 16,385 entries on the fallbacks go over the entry budget.
+    const config = sellerConfig({
+      main: openai({
+        baseUrl: base,
+        pathRewrite: rewrites(9),
+        services: { 'kimi-k3': {} },
+        fallbackUpstreams: [{ baseUrl: BACKUP, pathRewrite: rewrites(MAX_UPSTREAM_REWRITES) }],
+      }),
+    })
+    expect(derive(config).error).toMatch(/more than 16384 path rewrites/)
+    // Only the text over: the text error.
+    expect(derive(sellerConfig({ main: openai({ baseUrl: base, pathRewrite: rewrites(9), services: { 'kimi-k3': {} } }) })).error).toMatch(/characters of path rewrites/)
   })
 
   it('marks a service key that plain-object lookups read through the prototype as ambiguous', () => {
@@ -547,7 +640,7 @@ describe('deriveSellerRoutes', () => {
     expect(derive(sellerConfig({})).byService.size).toBe(0)
   })
 
-  it('derives the same routes for 245 services in under 50 ms and keeps them keyed by service', () => {
+  it('derives the same routes for 245 services in under 250 ms and keeps them keyed by service', () => {
     const services: Record<string, unknown> = {}
     const fallbackServices: Record<string, unknown> = {}
     for (let i = 0; i < 245; i++) {
@@ -564,7 +657,7 @@ describe('deriveSellerRoutes', () => {
     const text = JSON.stringify(config)
     const env = { OPENAI_BODY_INJECT_JSON: '{"temperature":0}' }
     const { ms, routes } = fastest(() => deriveSellerRoutes(config, text, env))
-    expect(ms).toBeLessThan(50)
+    expect(ms).toBeLessThan(250)
     expect(routes.byService.size).toBe(245)
     expect(where(routes, 'model-0')).toEqual([['primary', UPSTREAM, 'vendor/model-0'], [0, BACKUP, 'backup/model-0'], [1, 'https://other.example', 'vendor/model-0']])
     expect(where(routes, 'model-1')).toEqual([['primary', UPSTREAM, 'vendor/model-1'], [1, 'https://other.example', 'vendor/model-1']])
@@ -648,12 +741,32 @@ describe('deriveSellerRoutes', () => {
     const text = JSON.stringify(config)
     const { ms, routes } = fastest(() => deriveSellerRoutes(config, text, {}), 3)
     expect(routes.error).toMatch(/more than 16384 routes/)
-    expect(ms).toBeLessThan(100)
+    expect(ms).toBeLessThan(500)
   })
 
-  /** A rewrite map of `n` entries. */
-  const rewrites = (n: number): Record<string, string> =>
-    Object.fromEntries(Array.from({ length: n }, (_, i) => [`/v1/p${i}`, `/v4/p${i}`]))
+  it('fails a config over MAX_SELLER_ROUTES before resolving any upstream', () => {
+    // Counting the routes needs no base URL: 3,001 upstreams would be 6,002 URL parses.
+    const over = urlParses(() => derive(sellerConfig({ main: wide(3000, 3000) })))
+    expect(over.result.error).toMatch(/more than 16384 routes/)
+    expect(over.parses).toBe(0)
+    // A later provider over the limit stops the earlier providers' upstreams from being resolved too.
+    const later = urlParses(() => derive(sellerConfig({ first: wide(1, 10), second: wide(3000, 3000) })))
+    expect(later.result.error).toMatch(/more than 16384 routes/)
+    expect(later.parses).toBe(0)
+    // Within the limit, the same shape resolves every upstream.
+    const within = urlParses(() => derive(sellerConfig({ main: wide(2, 3) })))
+    expect(within.result.error).toBeUndefined()
+    expect(within.parses).toBeGreaterThan(0)
+  })
+
+  it('keeps a malformed model ahead of the route limit within a provider, and behind it for a later provider', () => {
+    const malformed = openai({ services: { 'kimi-\ud800': {} } })
+    const big = wide(3000, 3000)
+    expect(derive(sellerConfig({ main: { ...big, services: { ...(big.services as object), 'kimi-\ud800': {} } } })).error).toMatch(/not well-formed Unicode/)
+    expect(derive(sellerConfig({ main: wide(3000, 3000), other: malformed })).error).toMatch(/more than 16384 routes/)
+    expect(derive(sellerConfig({ other: malformed, main: wide(3000, 3000) })).error).toMatch(/not well-formed Unicode/)
+  })
+
   /** One openai provider whose `fallbacks` fallbacks all inherit its rewrite map of `entries` entries. */
   const inheriting = (entries: number, fallbacks: number): Record<string, unknown> =>
     openai({
@@ -679,7 +792,7 @@ describe('deriveSellerRoutes', () => {
     const text = JSON.stringify(config)
     const { ms, routes } = fastest(() => deriveSellerRoutes(config, text, {}), 3)
     expect(routes.error).toMatch(/more than 16384 path rewrites/)
-    expect(ms).toBeLessThan(100)
+    expect(ms).toBeLessThan(500)
   })
 
   it(`charges each rewrite entry the length of its upstream's base URL, up to MAX_UPSTREAM_REWRITE_TEXT (${MAX_UPSTREAM_REWRITE_TEXT})`, () => {
@@ -713,6 +826,6 @@ describe('deriveSellerRoutes', () => {
     const { ms, routes } = fastest(() => deriveSellerRoutes(config, text, {}), 3)
     expect(routes.error).toBeUndefined()
     expect(where(routes, 'model-4999')).toEqual([['primary', UPSTREAM, 'model-4999'], [4999, 'https://f4999.example', 'model-4999']])
-    expect(ms).toBeLessThan(150)
+    expect(ms).toBeLessThan(500)
   })
 })

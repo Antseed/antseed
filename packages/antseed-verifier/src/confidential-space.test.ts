@@ -2,7 +2,7 @@ import { describe, it, expect } from 'vitest'
 import { createHash, randomBytes } from 'node:crypto'
 import { SignJWT, createLocalJWKSet, exportJWK, generateKeyPair, jwtVerify, type JWTPayload } from 'jose'
 import { CS_AUDIENCE, CS_ISSUER, CS_SECRETS_ENV, CS_SELLER_CONFIG_ENV, CS_STATE_ENV, checkConfidentialSpaceClaims, confidentialSpaceNonce, parseStateLocation } from './confidential-space.js'
-import { NODE_TEE_CAP_ID, NODE_UPSTREAMS_CLAIM, encodeConfidentialSpaceEvidence, nodeTeeCapability, providerTeeCapability, verifyTdxEvidence } from './caps/tee-tdx.js'
+import { NODE_TEE_CAP_ID, NODE_UPSTREAMS_CLAIM, encodeConfidentialSpaceEvidence, nodeTeeCapability, providerTeeCapability, verifyTdxEvidence, type ParsedTdxQuote } from './caps/tee-tdx.js'
 import { UPSTREAM_POLICY_CAP_ID, makeUpstreamPolicyCapability } from './caps/upstream-policy.js'
 import type { VerifyRound } from './capability.js'
 import { claimId, computeReportData } from './shared.js'
@@ -248,6 +248,26 @@ describe('seller node on Confidential Space', () => {
     expect(listedOnly.claims[1]).toMatchObject({ ok: false, detail: expect.stringMatching(/^fail unsupported-image: /) })
     const beforeFloor = await verify({ imageBuild: record, images: [], floor: '2026-11-08T00:00:00Z' })
     expect(beforeFloor.claims[1]).toMatchObject({ ok: false, detail: expect.stringMatching(/^fail unsupported-image: /) })
+  })
+
+  it('takes a caller-built quote whose built image has no build time, and does not count that image for the upstream policy', async () => {
+    const { sign, verifyToken } = await signer()
+    const built = 'sha256:74972a3ce21531fcfc4bdd48a3cac95d20afe39f234cb7c472fae2e004e605bc'
+    const { iss: _i, aud: _a, ...payload } = claims({}, { [CS_SELLER_CONFIG_ENV]: POLICY_CONFIG_TEXT })
+    payload.submods.container.image_digest = built
+    const evidence = encodeConfidentialSpaceEvidence(await sign(payload))
+    const verified = await verifyTdxEvidence(evidence, async () => { throw new Error('no quote') }, 0, verifyToken)
+    // ParsedTdxQuote is public: a caller may build one with an image entry that has no `builtAt`.
+    const parsedQuote: ParsedTdxQuote = { ...verified, builtImages: [{ version: '0.0.0-caller', digest: built }] }
+    const round: VerifyRound = {}
+    const node = await nodeTeeCapability.verify({ nonce: NONCE, peerId: PEER, evidence, parsedQuote, policy: { os: [], images: [] }, channelBinding: BINDING, round })
+    expect((Array.isArray(node) ? node : [node])[0]?.ok).toBe(true)
+    expect(round.sellerNode).toBeDefined()
+    expect(round.sellerNode).not.toHaveProperty('imageBuiltAt')
+    const cap = makeUpstreamPolicyCapability({ imagesBuiltAfter: '2026-11-07T00:00:00Z' })
+    const policy = { version: 1, id: 'ab'.repeat(32), services: { 'kimi-k3': [{ baseUrl: 'https://upstream.example/v1', upstreamModel: 'vendor/kimi-k3' }] } }
+    const out = await cap.verify({ nonce: NONCE, peerId: PEER, policy, round })
+    expect((Array.isArray(out) ? out : [out])[1]).toMatchObject({ ok: false, detail: expect.stringMatching(/^fail unsupported-image: /) })
   })
 
   it('is not accepted as provider evidence', async () => {

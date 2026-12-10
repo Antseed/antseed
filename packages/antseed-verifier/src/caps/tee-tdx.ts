@@ -110,8 +110,13 @@ export interface ParsedTdxQuote {
   appCompose?: string
   /** Claims of a verified Google Confidential Space token, when the evidence was one instead of a quote. */
   confidentialSpace?: JWTPayload
-  /** The seller images the evidence's verified build record approves (image-provenance.ts). */
-  builtImages?: BuiltSellerImage[]
+  /**
+   * The seller images the evidence's verified build record approves (image-provenance.ts).
+   * `builtAt` is optional here so callers that build a ParsedTdxQuote themselves need not set it;
+   * an entry without it gives the seller node no build time, so the upstream policy does not count
+   * its image.
+   */
+  builtImages?: Array<ApprovedSellerImage & Partial<Pick<BuiltSellerImage, 'builtAt'>>>
   /** Why the evidence's build record approves no image, when it carried one. */
   imageBuildError?: string
   /** Provider evidence: the https origin the seller fetched it from (TeeTdxEvidence.origin). */

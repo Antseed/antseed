@@ -1,7 +1,7 @@
 import { describe, it, expect } from 'vitest'
 import type { AllowedUpstreamRoute, ClaimResult, UpstreamPolicyRequest } from '../antseed-node-types.js'
 import type { Capability, VerifyRound } from '../capability.js'
-import type { SellerRoute, SellerRoutes } from '../seller-routes.js'
+import { deriveSellerRoutes, type SellerRoute, type SellerRoutes } from '../seller-routes.js'
 import { UPSTREAM_POLICY_LIMITS, evaluateService, readUpstreamPolicyRequest } from '../upstream-policy.js'
 import { UPSTREAM_POLICY_CAP_ID, makeUpstreamPolicyCapability, upstreamPolicyCapability } from './upstream-policy.js'
 import { claimId } from '../shared.js'
@@ -38,6 +38,8 @@ function policy(services: Record<string, AllowedUpstreamRoute[]>): UpstreamPolic
 
 const KIMI_PRIMARY: AllowedUpstreamRoute = { baseUrl: PRIMARY, upstreamModel: 'vendor/kimi-k3' }
 const KIMI_BACKUP: AllowedUpstreamRoute = { baseUrl: BACKUP, upstreamModel: 'kimi-k3:vendor_flag=false' }
+/** A route as an untyped caller may pass it: version 1 routes have no `provider` and always a `baseUrl`. */
+const untyped = (r: Record<string, unknown>): AllowedUpstreamRoute => r as unknown as AllowedUpstreamRoute
 
 /**
  * Verify a policy against a seller node the round verified with these routes. `routes: null`
@@ -353,6 +355,27 @@ describe('seller-node-upstream-policy', () => {
     expect(read).toEqual({ error: { code: 'invalid-policy', id: POLICY_ID, text: expect.stringMatching(/allowBodyInject\[0\] must be a JSON object .* 4096 bytes$/) } })
   })
 
+  it('accepts a body inject of exactly 4096 bytes of compact JSON and refuses one of 4097', () => {
+    const at = { a: 'x'.repeat(4088) }
+    const over = { a: 'x'.repeat(4089) }
+    expect(JSON.stringify(at)).toHaveLength(4096)
+    expect(JSON.stringify(over)).toHaveLength(4097)
+    expect(readUpstreamPolicyRequest(policy({ 'kimi-k3': [{ ...KIMI_PRIMARY, allowBodyInject: [at] }] }))).toHaveProperty('request')
+    expect(readUpstreamPolicyRequest(policy({ 'kimi-k3': [{ ...KIMI_PRIMARY, allowBodyInject: [over] }] }))).toEqual({
+      error: { code: 'invalid-policy', id: POLICY_ID, text: expect.stringMatching(/allowBodyInject\[0\] is over 4096 bytes$/) },
+    })
+  })
+
+  it('stops reading a body inject at an oversized string, before writing it as JSON', () => {
+    const huge = 'x'.repeat(10_000_000)
+    const walkLimit = /allowBodyInject\[0\] must be a JSON object .* 4096 bytes$/
+    // A last string value, and a last key: the walk refuses them itself, so the inject is never written as JSON.
+    for (const inject of [{ a: huge }, { a: 1, b: huge }, { a: [1, huge] }, { [huge]: 1 }]) {
+      const read = readUpstreamPolicyRequest(policy({ 'kimi-k3': [{ ...KIMI_PRIMARY, allowBodyInject: [inject] }] }))
+      expect(read).toEqual({ error: { code: 'invalid-policy', id: POLICY_ID, text: expect.stringMatching(walkLimit) } })
+    }
+  })
+
   it('cuts an oversized unknown key before quoting it', () => {
     const key = 'k'.repeat(100_000)
     const read = readUpstreamPolicyRequest(policy({ 'kimi-k3': [{ ...KIMI_PRIMARY, [key]: 1 } as AllowedUpstreamRoute] }))
@@ -377,6 +400,47 @@ describe('seller-node-upstream-policy', () => {
     }
   })
 
+  it('a seller base URL with a credential in its query, user info or fragment never appears in a route or a verdict', async () => {
+    const secret = 'super-secret-token'
+    const config = {
+      seller: {
+        providers: {
+          p1: {
+            plugin: 'openai',
+            baseUrl: `https://upstream.example/v1?api_key=${secret}`,
+            services: { 'kimi-k3': { upstreamModel: 'vendor/kimi-k3' } },
+            fallbackUpstreams: [{ baseUrl: `https://user:${secret}@backup.example/api` }, { baseUrl: `https://backup.example/api#${secret}` }],
+          },
+        },
+      },
+    }
+    const routes = deriveSellerRoutes(config, JSON.stringify(config), {})
+    const derived = routes.byService.get('kimi-k3') ?? []
+    expect(derived.map((r) => [r.upstream, r.baseUrl, r.problem])).toEqual([['primary', '', 'base-url'], [0, '', 'base-url'], [1, '', 'base-url']])
+    expect(JSON.stringify(derived)).not.toContain(secret)
+    // Even a policy that names the same text cannot match it, and the verdict never quotes it.
+    const verdict = evaluateService(routes, 'kimi-k3', [KIMI_PRIMARY, KIMI_BACKUP])
+    expect(verdict).toEqual({ ok: false, code: 'base-url', text: 'provider "p1" primary base URL is not a plain https base URL without credentials, query or fragment' })
+    for (const capability of [cap, upstreamPolicyCapability]) {
+      const claims = await run(policy({ 'kimi-k3': [KIMI_PRIMARY] }), routes, { capability })
+      expect(claims).toHaveLength(2)
+      expect(claims[1]?.ok).toBe(false)
+      expect(JSON.stringify(claims)).not.toContain(secret)
+    }
+    expect(find(await run(policy({ 'kimi-k3': [KIMI_PRIMARY] }), routes), sub('kimi-k3'))?.detail).toMatch(/^fail base-url: /)
+  })
+
+  it('takes the policy runVerify already read without reading the raw policy again', async () => {
+    const read = readUpstreamPolicyRequest(policy({ 'kimi-k3': [KIMI_PRIMARY] }))
+    const round: VerifyRound = { sellerNode: { upstreams: [], routes: () => sellerRoutes({ 'kimi-k3': [route()] }), imageBuiltAt: BUILT_AFTER_FLOOR } }
+    // A raw policy that would fail is ignored when the checked read is given.
+    const out = await cap.verify({ nonce: new Uint8Array(32), peerId: 'f'.repeat(40), policy: { version: 2 }, upstreamPolicyRead: read, round })
+    expect((Array.isArray(out) ? out : [out]).map((c) => [c.claim, c.ok])).toEqual([[SUMMARY, true], [sub('kimi-k3'), true]])
+    // A refused read is answered with its one summary claim.
+    const refused = await cap.verify({ nonce: new Uint8Array(32), peerId: 'f'.repeat(40), upstreamPolicyRead: readUpstreamPolicyRequest({ version: 2 }), round })
+    expect(refused).toEqual([{ claim: SUMMARY, ok: false, detail: expect.stringMatching(/^v1 policy=invalid error=invalid-policy: /) }])
+  })
+
   it('a build time that is not a number is not covered', async () => {
     const claims = await run(policy({ 'kimi-k3': [KIMI_PRIMARY] }), sellerRoutes({ 'kimi-k3': [route()] }), { imageBuiltAt: NaN })
     expect(find(claims, sub('kimi-k3'))).toMatchObject({ ok: false, detail: expect.stringMatching(/^fail unsupported-image: /) })
@@ -397,7 +461,7 @@ describe('seller-node-upstream-policy', () => {
 
   it('a route with a provider block is refused as invalid-policy', async () => {
     for (const provider of [{}, { gpu: true }, { measurements: [{ mrtd: '00'.repeat(48) }] }]) {
-      const request = policy({ 'kimi-k3': [{ ...KIMI_PRIMARY, provider }] })
+      const request = policy({ 'kimi-k3': [untyped({ ...KIMI_PRIMARY, provider })] })
       expect(readUpstreamPolicyRequest(request)).toEqual({ error: { code: 'invalid-policy', id: POLICY_ID, text: expect.stringMatching(/provider block is not supported yet/) } })
       expect(await run(request, sellerRoutes({ 'kimi-k3': [route()] }))).toEqual([
         { claim: SUMMARY, ok: false, detail: expect.stringMatching(new RegExp(`^v1 policy=${POLICY_ID} error=invalid-policy: .*provider block is not supported yet`)) },
@@ -408,17 +472,50 @@ describe('seller-node-upstream-policy', () => {
   it('evaluateService matches nothing with a route without baseUrl or with a provider block, even when called directly', () => {
     const routes = sellerRoutes({ 'kimi-k3': [route()] })
     const notAllowed = { ok: false, code: 'route-not-allowed', text: `provider "p1" primary sends "vendor/kimi-k3" to ${PRIMARY}, which the policy does not list` }
-    expect(evaluateService(routes, 'kimi-k3', [{ upstreamModel: 'vendor/kimi-k3' }])).toEqual(notAllowed)
-    expect(evaluateService(routes, 'kimi-k3', [{ upstreamModel: 'vendor/kimi-k3', provider: {} }])).toEqual(notAllowed)
-    expect(evaluateService(routes, 'kimi-k3', [{ ...KIMI_PRIMARY, provider: {} }])).toEqual(notAllowed)
-    expect(evaluateService(routes, 'kimi-k3', [{ ...KIMI_PRIMARY, provider: { gpu: true } }])).toEqual(notAllowed)
+    expect(evaluateService(routes, 'kimi-k3', [untyped({ upstreamModel: 'vendor/kimi-k3' })])).toEqual(notAllowed)
+    expect(evaluateService(routes, 'kimi-k3', [untyped({ upstreamModel: 'vendor/kimi-k3', baseUrl: 42 })])).toEqual(notAllowed)
+    expect(evaluateService(routes, 'kimi-k3', [untyped({ upstreamModel: 'vendor/kimi-k3', provider: {} })])).toEqual(notAllowed)
+    expect(evaluateService(routes, 'kimi-k3', [untyped({ ...KIMI_PRIMARY, provider: {} })])).toEqual(notAllowed)
+    expect(evaluateService(routes, 'kimi-k3', [untyped({ ...KIMI_PRIMARY, provider: { gpu: true } })])).toEqual(notAllowed)
     // The same route without the provider block matches.
     expect(evaluateService(routes, 'kimi-k3', [KIMI_PRIMARY])).toEqual({ ok: true, routes: 1 })
   })
 
+  it('evaluateService matches nothing with a route whose upstreamModel is not a string, even when called directly', () => {
+    const routes = sellerRoutes({ 'kimi-k3': [route()] })
+    const notAllowed = { ok: false, code: 'route-not-allowed', text: `provider "p1" primary sends "vendor/kimi-k3" to ${PRIMARY}, which the policy does not list` }
+    for (const upstreamModel of [undefined, null, 42, ['vendor/kimi-k3'], { toString: () => 'vendor/kimi-k3' }]) {
+      const r = untyped({ baseUrl: KIMI_PRIMARY.baseUrl, upstreamModel })
+      expect(() => evaluateService(routes, 'kimi-k3', [r]), String(upstreamModel)).not.toThrow()
+      expect(evaluateService(routes, 'kimi-k3', [r]), String(upstreamModel)).toEqual(notAllowed)
+    }
+    // Beside a route that matches, the service still passes.
+    expect(evaluateService(routes, 'kimi-k3', [untyped({ baseUrl: KIMI_PRIMARY.baseUrl, upstreamModel: 42 }), KIMI_PRIMARY])).toEqual({ ok: true, routes: 1 })
+  })
+
+  it('evaluateService matches nothing with a route that is not an object or has a malformed allowBodyInject or pathRewrite, even when called directly', () => {
+    const routes = sellerRoutes({ 'kimi-k3': [route()] })
+    const notAllowed = { ok: false, code: 'route-not-allowed', text: `provider "p1" primary sends "vendor/kimi-k3" to ${PRIMARY}, which the policy does not list` }
+    const cyclic: Record<string, unknown> = {}
+    cyclic.self = cyclic
+    const bad: unknown[] = [
+      null, undefined, 'route', 42, [KIMI_PRIMARY],
+      { ...KIMI_PRIMARY, allowBodyInject: 'x' }, { ...KIMI_PRIMARY, allowBodyInject: { a: 1 } }, { ...KIMI_PRIMARY, allowBodyInject: null },
+      { ...KIMI_PRIMARY, pathRewrite: 'x' }, { ...KIMI_PRIMARY, pathRewrite: ['/a'] }, { ...KIMI_PRIMARY, pathRewrite: null },
+      { ...KIMI_PRIMARY, allowBodyInject: [cyclic] }, { ...KIMI_PRIMARY, allowBodyInject: [{ n: 10n }] },
+    ]
+    for (const [i, r] of bad.entries()) {
+      const label = `bad route ${i}`
+      expect(() => evaluateService(routes, 'kimi-k3', [r as AllowedUpstreamRoute]), label).not.toThrow()
+      expect(evaluateService(routes, 'kimi-k3', [r as AllowedUpstreamRoute]), label).toEqual(notAllowed)
+      // Beside a route that matches, the service still passes.
+      expect(evaluateService(routes, 'kimi-k3', [r as AllowedUpstreamRoute, KIMI_PRIMARY]), label).toEqual({ ok: true, routes: 1 })
+    }
+  })
+
   it('a route without baseUrl is refused as invalid-policy', async () => {
     for (const r of [{ upstreamModel: 'vendor/kimi-k3' }, { upstreamModel: 'vendor/kimi-k3', provider: { gpu: true } }]) {
-      const request = policy({ 'kimi-k3': [r] })
+      const request = policy({ 'kimi-k3': [untyped(r)] })
       expect(readUpstreamPolicyRequest(request)).toMatchObject({ error: { code: 'invalid-policy', id: POLICY_ID } })
       expect(await run(request, sellerRoutes({ 'kimi-k3': [route()] }))).toEqual([
         { claim: SUMMARY, ok: false, detail: expect.stringMatching(new RegExp(`^v1 policy=${POLICY_ID} error=invalid-policy: `)) },
@@ -461,6 +558,7 @@ describe('seller-node-upstream-policy', () => {
     expect(find(claims, SUMMARY)?.detail).toBe(`v1 policy=${POLICY_ID} config=${CONFIG_DIGEST} inject=none pass=0 fail=3`)
     expect(find(claims, sub('kimi-k3'))?.detail).toMatch(/^fail route-not-allowed: provider "p1\?v1 policy=0+ config=0+ inject=none pass=1 fail=0" primary sends "vendor\/kimi-k3\?\\" ok \\"\?\?\? x" to /)
     expect(find(claims, sub('glm-5.3'))?.detail).toMatch(/^fail unsupported-plugin: provider "p\?\?\?2" uses the "venice-video\?pass routes=1" plugin/)
-    expect(find(claims, sub('qwen-4'))?.detail).toMatch(/^fail base-url: provider "p1" primary base URL "https:\/\/upstream\.example\/v1\?\?\?evil" /)
+    // A rejected base URL is never quoted, whatever it holds.
+    expect(find(claims, sub('qwen-4'))?.detail).toBe('fail base-url: provider "p1" primary base URL is not a plain https base URL without credentials, query or fragment')
   })
 })

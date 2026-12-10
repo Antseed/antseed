@@ -1,7 +1,7 @@
 import type { AllowedUpstreamRoute, UpstreamPolicyRequest } from './antseed-node-types.js'
 import { canonicalJson, normalizeBaseUrl, serviceKey, type RouteProblem, type SellerRoute, type SellerRoutes } from './seller-routes.js'
 
-export type { AllowedUpstreamRoute, ProviderRequirement, UpstreamPolicyRequest } from './antseed-node-types.js'
+export type { AllowedUpstreamRoute, UpstreamPolicyRequest } from './antseed-node-types.js'
 
 /**
  * An upstream policy names, per seller service, the upstream routes the caller allows. The
@@ -48,6 +48,7 @@ const SERVICE_ID = /^[\x20-\x7e]+$/
 /** In a `u` regex, a surrogate that is not half of a pair is a code point of its own. */
 const LONE_SURROGATE = /\p{Cs}/u
 const REQUEST_KEYS = new Set(['version', 'id', 'services'])
+/** `provider` is not a version 1 key: it is known only to refuse it with a clearer reason than an unknown key. */
 const ROUTE_KEYS = new Set(['baseUrl', 'upstreamModel', 'allowBodyInject', 'pathRewrite', 'provider'])
 
 class PolicyError extends Error {}
@@ -101,6 +102,8 @@ function readBodyInject(entry: unknown, where: string, budget: Budget): Record<s
     if (value === null || typeof value === 'boolean') return value
     if (typeof value === 'string') {
       size += value.length
+      // Checked here too, so a last string over the limit is refused before the inject is written as JSON.
+      if (size > L.maxBodyInjectBytes) notJson()
       return value
     }
     if (typeof value === 'number') return Number.isFinite(value) ? value : notJson()
@@ -114,6 +117,7 @@ function readBodyInject(entry: unknown, where: string, budget: Budget): Record<s
       const out: Record<string, unknown> = Object.create(null)
       for (const key of Object.keys(value)) {
         size += key.length
+        if (size > L.maxBodyInjectBytes) notJson()
         out[key] = copy(value[key], depth + 1)
       }
       return out
@@ -277,7 +281,8 @@ function sameRewrite(a: Record<string, string>, b: Record<string, string>): bool
 function routeFailure(d: SellerRoute & { problem: RouteProblem }): ServiceVerdict & { ok: false } {
   switch (d.problem) {
     case 'base-url':
-      return { ok: false, code: 'base-url', text: `${where(d)} base URL ${q(d.baseUrl)} is not a plain https base URL without query or fragment` }
+      // Never the URL itself: a rejected base URL may hold a password or a token in its credentials, query or fragment.
+      return { ok: false, code: 'base-url', text: `${where(d)} base URL is not a plain https base URL without credentials, query or fragment` }
     case 'path-rewrite':
       return { ok: false, code: 'path-rewrite', text: `${where(d)} has a path rewrite the verifier cannot read` }
     case 'body-inject-model':
@@ -308,21 +313,38 @@ export function evaluateService(routes: SellerRoutes, key: string, allowed: read
   if (unsupported) return unsupportedPlugin(unsupported)
 
   const policyRoutes = allowed.map((a) => {
-    // Provider checks are not implemented, so a route that needs one (or names no base URL)
-    // matches nothing, as does a base URL that does not normalize. readUpstreamPolicyRequest
-    // refuses all three first; this keeps a direct caller from widening the match.
-    const url = a.baseUrl === undefined || a.provider !== undefined ? undefined : normalizeBaseUrl(a.baseUrl)
+    // A version 1 route names a base URL and nothing attests the upstream. An untyped caller that
+    // skips readUpstreamPolicyRequest may still pass a route that is not an object, has a provider
+    // block or no base URL, or an allowBodyInject that is not a list or a pathRewrite that is not an
+    // object, or an inject that cannot be written as JSON: such a route matches nothing, as does a
+    // base URL that does not normalize or a model that is not a string. readUpstreamPolicyRequest
+    // refuses all of them first; this keeps a direct caller from widening the match or throwing.
+    const untyped: { baseUrl?: unknown; provider?: unknown; upstreamModel?: unknown; pathRewrite?: unknown; allowBodyInject?: unknown } =
+      isPlainObject(a) ? a : {}
+    let shapeOk = isPlainObject(a)
+      && untyped.provider === undefined
+      && (untyped.allowBodyInject === undefined || Array.isArray(untyped.allowBodyInject))
+      && (untyped.pathRewrite === undefined || isPlainObject(untyped.pathRewrite))
+    let injects: string[] = []
+    if (shapeOk && Array.isArray(untyped.allowBodyInject)) {
+      try {
+        injects = untyped.allowBodyInject.map((e) => canonicalJson(e))
+      } catch {
+        shapeOk = false
+      }
+    }
+    const url = shapeOk && typeof untyped.baseUrl === 'string' ? normalizeBaseUrl(untyped.baseUrl) : undefined
     return {
       baseUrl: url !== undefined && 'url' in url ? url.url : null,
-      upstreamModel: a.upstreamModel.trim(),
-      pathRewrite: a.pathRewrite ?? {},
-      injects: (a.allowBodyInject ?? []).map((e) => canonicalJson(e)),
+      upstreamModel: typeof untyped.upstreamModel === 'string' ? untyped.upstreamModel.trim() : null,
+      pathRewrite: shapeOk && isPlainObject(untyped.pathRewrite) ? (untyped.pathRewrite as Record<string, string>) : {},
+      injects,
     }
   })
 
   for (const d of derived) {
     if (d.problem) return routeFailure({ ...d, problem: d.problem })
-    const sameTarget = policyRoutes.filter((a) => a.baseUrl !== null && a.baseUrl === d.baseUrl && a.upstreamModel === d.upstreamModel)
+    const sameTarget = policyRoutes.filter((a) => a.baseUrl !== null && a.baseUrl === d.baseUrl && a.upstreamModel !== null && a.upstreamModel === d.upstreamModel)
     if (sameTarget.length === 0) {
       return { ok: false, code: 'route-not-allowed', text: `${where(d)} sends ${q(d.upstreamModel)} to ${asciiText(d.baseUrl)}, which the policy does not list` }
     }

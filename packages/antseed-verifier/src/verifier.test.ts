@@ -17,7 +17,7 @@ import { encodeTeeTdxEvidence, type TdMeasurements, type VerifyQuoteFn } from '.
 import { evmAddressFromPrivateKey, signerFromPrivateKey } from './caps/seller-bound.js'
 import { PROVIDER_CLAIMS_CAP_ID, claimsReportData } from './caps/provider-claims.js'
 import { appCompose, bootEvents, referenceCompose, testBuilds } from './dstack-build.fixture.js'
-import { upstreamPolicyCapability } from './caps/upstream-policy.js'
+import { UPSTREAM_POLICY_MAX_DETAIL, upstreamPolicyCapability } from './caps/upstream-policy.js'
 
 /** Counts route derivations, to show that a round without an upstream policy never derives routes. */
 const derived = vi.hoisted(() => ({ calls: 0 }))
@@ -465,6 +465,43 @@ describe('runVerify — upstream policy from the verify context', () => {
       expect(derived.calls).toBe(0)
     } finally {
       spy.mockRestore()
+    }
+  })
+
+  it('says why a required upstream policy capability fails when no policy is passed', async () => {
+    const noPolicy = { claim: POLICY, ok: false, detail: 'v1 policy=none error=no-policy: the upstream policy capability is required but no policy was passed' }
+    const menu = [
+      'seller-node-tee-genuine',
+      'seller-provider-tee-genuine',
+      'seller-provider-gpu-cc',
+      'seller-provider-claims',
+      'seller-bound',
+      'seller-provider-measured-image',
+    ]
+    process.env['ANTSEED_VERIFIER_REQUIRED_CAPS'] = 'seller-node-tee-genuine,seller-bound,seller-node-upstream-policy'
+    const spy = vi.spyOn(upstreamPolicyCapability, 'verify')
+    derived.calls = 0
+    try {
+      const { ctx, seen } = makeCtx(async (nonce) => ok200(await nodeEvidence(nonce)))
+      const r = await runVerify(ctx, okVerify)
+      expect(r.ok).toBe(false)
+      // Every other claim passes: the policy claim alone says why ok is false.
+      expect(r.claims.filter((c) => c.claim !== POLICY).every((c) => c.ok || c.claim === MEASURED)).toBe(true)
+      expect(r.claims.filter((c) => c.claim.startsWith(POLICY))).toEqual([noPolicy])
+      expect(noPolicy.detail.length).toBeLessThanOrEqual(UPSTREAM_POLICY_MAX_DETAIL)
+      // The request is today's, byte for byte, and neither the capability nor the route derivation runs.
+      expect(seen.req?.body).toEqual(encodeAttestRequest(seen.nonce!, menu, true))
+      expect(spy).not.toHaveBeenCalled()
+      expect(derived.calls).toBe(0)
+      // A round that ends before any evidence is checked says the same.
+      const unavailable = makeCtx(() => ({ statusCode: 503, headers: {}, body: new Uint8Array() }))
+      const ended = await runVerify(unavailable.ctx, okVerify)
+      expect(ended.ok).toBe(false)
+      expect(ended.claims.filter((c) => c.claim.startsWith(POLICY))).toEqual([noPolicy])
+      expect(ended.claims.filter((c) => c.claim !== POLICY).map((c) => c.detail)).toEqual(['attestation service returned HTTP 503', 'attestation service returned HTTP 503'])
+    } finally {
+      spy.mockRestore()
+      delete process.env['ANTSEED_VERIFIER_REQUIRED_CAPS']
     }
   })
 

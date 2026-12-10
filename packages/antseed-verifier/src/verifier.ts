@@ -12,7 +12,7 @@ import {
   type VerifyQuoteFn,
 } from './caps/tee-tdx.js'
 import { PROVIDER_CLAIMS_CAP_ID } from './caps/provider-claims.js'
-import { UPSTREAM_POLICY_CAP_ID, upstreamPolicyNotJudged } from './caps/upstream-policy.js'
+import { UPSTREAM_POLICY_CAP_ID, upstreamPolicyMissing, upstreamPolicyNotJudged } from './caps/upstream-policy.js'
 import { readUpstreamPolicyRequest, type UpstreamPolicyRead } from './upstream-policy.js'
 import { readFileSync } from 'node:fs'
 import type { MeasuredImagePolicy } from './caps/measured-image.js'
@@ -93,12 +93,16 @@ export function readMeasuredImagePolicy(): MeasuredImagePolicy | undefined {
 
 /**
  * When no evidence is available, fail every required cap with the same reason. A caller's
- * upstream policy still gets its one summary claim, saying why no service was judged.
+ * upstream policy still gets its one summary claim, saying why no service was judged, and a
+ * required upstream policy capability without a policy says that none was passed.
  */
 function failAll(detail: string, requiredCaps: string[], policyRead: UpstreamPolicyRead | undefined): VerifyResult {
-  const claims: ClaimResult[] = requiredCaps.map((id) => ({ claim: claimId(id), ok: false, detail }))
-  if (policyRead === undefined) return { ok: false, claims }
-  return { ok: false, claims: [...claims.filter((c) => c.claim !== claimId(UPSTREAM_POLICY_CAP_ID)), upstreamPolicyNotJudged(policyRead)] }
+  const claims: ClaimResult[] = requiredCaps
+    .filter((id) => id !== UPSTREAM_POLICY_CAP_ID)
+    .map((id) => ({ claim: claimId(id), ok: false, detail }))
+  if (policyRead !== undefined) claims.push(upstreamPolicyNotJudged(policyRead))
+  else if (requiredCaps.includes(UPSTREAM_POLICY_CAP_ID)) claims.push(upstreamPolicyMissing())
+  return { ok: false, claims }
 }
 
 /**
@@ -187,7 +191,12 @@ export async function runVerify(
     if (!wanted.has(capId)) continue
     const cap = getCapability(capId)
     if (!cap) continue
-    // A refused policy is answered here, from the reading taken at entry.
+    // A refused policy is answered here, from the reading taken at entry, and so is a required
+    // capability without a policy (the capability is then wanted only because it is required).
+    if (capId === UPSTREAM_POLICY_CAP_ID && policyRead === undefined) {
+      claims.push(upstreamPolicyMissing())
+      continue
+    }
     if (capId === UPSTREAM_POLICY_CAP_ID && policyRead !== undefined && 'error' in policyRead) {
       claims.push(upstreamPolicyNotJudged(policyRead))
       continue
@@ -196,11 +205,11 @@ export async function runVerify(
     const parsed = source ? parsedByCap.get(source) : undefined
     const policy = capId === MEASURED_IMAGE_ID ? measuredImagePolicy
       : capId === NODE_TEE_CAP_ID ? approvedNodeBuilds
-      // The checked copy: reading it again gives the same request.
-      : capId === UPSTREAM_POLICY_CAP_ID && policyRead !== undefined && 'request' in policyRead ? policyRead.request
       : undefined
+    // The checked copy read at entry, so the cap neither reads nor copies the caller's object again.
+    const upstreamPolicyRead = capId === UPSTREAM_POLICY_CAP_ID ? policyRead : undefined
     try {
-      const out = await cap.verify({ nonce, peerId, evidence: evidence[capId], parsedQuote: parsed, evidenceBundle: evidence, policy, channelBinding, round })
+      const out = await cap.verify({ nonce, peerId, evidence: evidence[capId], parsedQuote: parsed, evidenceBundle: evidence, policy, upstreamPolicyRead, channelBinding, round })
       claims.push(...(Array.isArray(out) ? out : [out]))
     } catch (err) {
       claims.push({ claim: claimId(capId), ok: false, detail: `verify threw: ${msg(err)}` })

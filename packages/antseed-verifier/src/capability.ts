@@ -1,5 +1,6 @@
 import type { ClaimResult } from './antseed-node-types.js'
 import type { SellerRoutes } from './seller-routes.js'
+import type { UpstreamPolicyRead } from './upstream-policy.js'
 
 /**
  * A Capability is one independent seller attestation. The SDK offers a menu of them.
@@ -24,6 +25,11 @@ export interface CapabilityVerifyInput {
   parsedQuote?: unknown
   /** Buyer policy for this capability (e.g. approved measurements). Data, never fetched. */
   policy?: unknown
+  /**
+   * The upstream policy cap's policy as runVerify already read and checked it, so the cap does not
+   * read it again. A direct caller of that cap may pass `policy` instead.
+   */
+  upstreamPolicyRead?: UpstreamPolicyRead
   /**
    * Session hash of the buyer's own connection that carried this round (64 hex), when the
    * buyer's node has one. The node cap requires its quote to commit to it.

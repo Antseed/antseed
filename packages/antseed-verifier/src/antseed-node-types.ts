@@ -56,7 +56,8 @@ export interface VerifyContext {
   /**
    * The upstream routes the caller allows per seller service. When present, the verifier
    * reports whether each named service sends requests only to allowed routes. Absent: no
-   * upstream policy claim at all.
+   * upstream policy claim, unless `seller-node-upstream-policy` is required (then one failed
+   * `no-policy` claim).
    */
   upstreamPolicy?: UpstreamPolicyRequest
 }
@@ -70,28 +71,20 @@ export interface UpstreamPolicyRequest {
   services: Record<string, AllowedUpstreamRoute[]>
 }
 
-/** One upstream a service may send requests to, with what it may send there. */
+/**
+ * One upstream a service may send requests to, with what it may send there. Version 1 names
+ * every route by its base URL; routes the upstream must attest itself are not part of it yet, and
+ * the verifier refuses a route with any other key.
+ */
 export interface AllowedUpstreamRoute {
-  /** Absent: any base URL; `provider` is then required. */
-  baseUrl?: string
+  /** The https base URL the seller sends to (no credentials, query or fragment). */
+  baseUrl: string
   /** The exact model name the seller may send to that base URL. */
   upstreamModel: string
   /** The body injects the route may carry, each compared whole. Absent or empty: none. */
   allowBodyInject?: Record<string, unknown>[]
   /** The exact path rewrite map the route may carry. Absent: none. */
   pathRewrite?: Record<string, string>
-  /** The upstream must attest itself in the same round. */
-  provider?: ProviderRequirement
-}
-
-/** What an upstream's own attestation must show. */
-export interface ProviderRequirement {
-  /** The quote's measurements must equal one entry: mrtd, and each RTMR the entry gives. */
-  measurements?: { mrtd: string; rtmr0?: string; rtmr1?: string; rtmr2?: string; rtmr3?: string }[]
-  /** Requires a passing GPU attestation in the round. */
-  gpu?: boolean
-  /** Named provider claims, each attested by the quote and equal to the given value. */
-  claims?: Record<string, string>
 }
 
 /** Buyer half (the default export). */

@@ -1,5 +1,5 @@
 import { createHash } from 'node:crypto'
-import teeProviderPlugins from './tee-provider-plugins.json' with { type: 'json' }
+import { isObj, PLUGINS, type Obj } from './seller-config-rules.js'
 
 /**
  * Where each service of a TEE seller sends its requests, and which model name it sends there, read
@@ -30,7 +30,10 @@ export interface SellerRoute {
   plugin: string
   /** A number is the index in fallbackUpstreams. */
   upstream: 'primary' | number
-  /** Normalized, or the raw text when `problem` is 'base-url'. */
+  /**
+   * Normalized, or '' when the configured base URL does not normalize: the rejected text may hold a
+   * password or a token, so it is never copied here.
+   */
   baseUrl: string
   upstreamModel: string
   /** {} when none. */
@@ -53,9 +56,6 @@ export interface SellerRoutes {
   /** sha256 hex of the OPENAI_BODY_INJECT_JSON text, or null when it is absent or empty. */
   injectDigest: string | null
 }
-
-type PluginSpec = { defaultUrl: string; baseUrl: boolean; fallbacks?: boolean }
-const PLUGINS: Readonly<Record<string, PluginSpec>> = teeProviderPlugins
 
 /**
  * The plugins whose request path this module models. Any other plugin of tee-provider-plugins.json
@@ -88,9 +88,6 @@ const ROUTE_ENVS = [
 /** The config cannot be modelled; the message becomes `SellerRoutes.error`. */
 class ConfigError extends Error {}
 
-type Obj = Record<string, unknown>
-/** The CLI loader's own `isRecord`: arrays are not objects. */
-const isRecord = (value: unknown): value is Obj => typeof value === 'object' && value !== null && !Array.isArray(value)
 const hasOwn = (value: object, key: string): boolean => Object.prototype.hasOwnProperty.call(value, key)
 const sha256 = (text: string): string => createHash('sha256').update(text, 'utf8').digest('hex')
 
@@ -152,7 +149,7 @@ export function canonicalJson(value: unknown): string {
   if (Array.isArray(value)) {
     return `[${value.map((entry) => (entry === undefined || typeof entry === 'function' ? 'null' : canonicalJson(entry))).join(',')}]`
   }
-  if (isRecord(value)) {
+  if (isObj(value)) {
     const fields = Object.keys(value)
       .sort()
       .filter((key) => value[key] !== undefined && typeof value[key] !== 'function')
@@ -170,7 +167,7 @@ interface BodyInject {
 
 function hasProtoKey(value: unknown): boolean {
   if (Array.isArray(value)) return value.some(hasProtoKey)
-  if (!isRecord(value)) return false
+  if (!isObj(value)) return false
   return Object.keys(value).some((key) => key === '__proto__' || hasProtoKey(value[key]))
 }
 
@@ -182,7 +179,7 @@ function readBodyInject(raw: string | undefined): BodyInject {
   } catch {
     return { json: null, problem: 'body-inject-invalid' }
   }
-  if (!isRecord(parsed)) return { json: null, problem: 'body-inject-invalid' }
+  if (!isObj(parsed)) return { json: null, problem: 'body-inject-invalid' }
   // The relay merges with `out[key] = value`: a "__proto__" key sets a prototype, which is not sent,
   // at the top level always and further down only when the request has that object too. What is
   // sent then depends on the request, so such an inject never matches.
@@ -206,15 +203,38 @@ function checkKey(key: string, what: string): void {
   if (key === '__proto__') throw new ConfigError(`the config uses the key "__proto__" as ${what}`)
 }
 
-/** A path rewrite map as the loader keeps it (`normalizeStringMap`): string values only, absent when none is left. */
-function readPathRewrite(value: unknown, where: string, trimValues: boolean): Record<string, string> | undefined {
-  if (!isRecord(value)) return undefined
-  const out: Record<string, string> = {}
-  for (const [from, to] of Object.entries(value)) {
-    checkKey(from, `a pathRewrite path of ${where}`)
-    if (typeof to === 'string') out[from] = trimValues ? to.trim() : to
+/**
+ * The loader's check of a path rewrite map's keys (`normalizeStringMap` writes each with `out[key] = ...`).
+ * JSON.parse keeps a "__proto__" key as an own key, so one lookup finds it, however large the map.
+ */
+function checkRewriteKeys(value: unknown, where: string): void {
+  if (isObj(value) && hasOwn(value, '__proto__')) checkKey('__proto__', `a pathRewrite path of ${where}`)
+}
+
+/** The string entries of a rewrite map and their text (values trimmed with `trim`), counted up to `limit` + 1 entries. */
+function rewriteSize(value: unknown, trim: boolean, limit: number): { entries: number; text: number } {
+  const size = { entries: 0, text: 0 }
+  if (!isObj(value)) return size
+  for (const from of Object.keys(value)) {
+    const to = value[from]
+    if (typeof to !== 'string') continue
+    size.entries++
+    size.text += from.length + (trim ? to.trim().length : to.length)
+    // Past the limit the config fails, so the rest of the map is not read.
+    if (size.entries > limit) break
   }
-  return Object.keys(out).length > 0 ? out : undefined
+  return size
+}
+
+/** A path rewrite map as the loader keeps it (`normalizeStringMap`): string values only. Read after its size passed the budget. */
+function copyRewrite(value: unknown, trim: boolean): Record<string, string> {
+  const out: Record<string, string> = {}
+  if (!isObj(value)) return out
+  for (const from of Object.keys(value)) {
+    const to = value[from]
+    if (typeof to === 'string') out[from] = trim ? to.trim() : to
+  }
+  return out
 }
 
 /**
@@ -291,8 +311,6 @@ interface Upstream {
   problem?: RouteProblem
   /** Base URL, rewrites, inject and problem as one string: routes through two upstreams with the same identity and model are one route. */
   identity: string
-  /** Service keys this upstream serves; null serves every service. */
-  serves: ReadonlySet<string> | null
   /** This upstream's own model per service key (a fallback's `services.<id>.upstreamModel`). */
   models: ReadonlyMap<string, string>
 }
@@ -303,11 +321,11 @@ function resolveUpstream(
   rewrite: Record<string, string>,
   plugin: string,
   inject: BodyInject,
-  serves: ReadonlySet<string> | null,
   models: ReadonlyMap<string, string>,
 ): Upstream {
   const normalized = normalizeBaseUrl(rawBase)
-  const baseUrl = 'url' in normalized ? normalized.url : rawBase
+  // A base URL that does not normalize is never copied into a route: it may hold a password or a token.
+  const baseUrl = 'url' in normalized ? normalized.url : ''
   let problem: RouteProblem | undefined
   if (!MODELLED_PLUGINS.has(plugin)) problem = 'unsupported-plugin'
   else if (!('url' in normalized)) problem = 'base-url'
@@ -322,9 +340,9 @@ function resolveUpstream(
     bodyInject,
     ...(problem ? { problem } : {}),
     // One derivation has one inject, so whether the upstream carries it is enough, and its text is
-    // not copied once per upstream.
-    identity: JSON.stringify([baseUrl, canonicalJson(pathRewrite), bodyInject !== null, problem ?? null]),
-    serves,
+    // not copied once per upstream. A rejected base URL keeps its own identity through its text,
+    // which stays inside this module.
+    identity: JSON.stringify(['url' in normalized ? baseUrl : { rejected: rawBase }, canonicalJson(pathRewrite), bodyInject !== null, problem ?? null]),
     models,
   }
 }
@@ -367,7 +385,6 @@ function markAmbiguous(ids: readonly string[], table: RouteTable): void {
 
 /** An enabled service of a provider, as `seller start` hands it to the plugin. */
 interface PlannedService {
-  id: string
   key: string
   /** The model sent when the upstream has none of its own: the trimmed upstreamModel, else the trimmed id. */
   model: string
@@ -375,46 +392,69 @@ interface PlannedService {
   editModel: string
 }
 
-/** A started provider: its upstreams in order, its services, and how many routes they make. */
-interface ProviderPlan {
-  name: string
-  plugin: string
-  services: PlannedService[]
+/** A started provider's upstreams, resolved. */
+interface ResolvedUpstreams {
   /** Upstreams that serve every service, in order (the primary first). */
   open: Upstream[]
   /** Upstreams that serve only the keys they name, per key, in order. */
   restricted: Map<string, Upstream[]>
-  /** Routes before duplicates are dropped. */
-  routeCount: number
 }
 
-/** A started provider as read, before any upstream is resolved: what its rewrites cost, and how to go on. */
+/** A started provider: its services, how many routes they make, and its upstreams once resolved. */
+interface ProviderPlan {
+  name: string
+  plugin: string
+  services: PlannedService[]
+  /** Routes before duplicates are dropped. */
+  routeCount: number
+  /** Resolves the upstreams (two URL parses each); called only once every provider's routes are counted. */
+  resolve: () => ResolvedUpstreams
+}
+
+/** A started provider as read, before any upstream is resolved. */
 interface ProviderRead {
-  rewriteEntries: number
-  rewriteText: number
-  /** Resolves the upstreams and counts the routes. */
+  /** The service ids the plugin announces: the enabled ids, trimmed, as it splits the CLI's list. */
+  advertised: string[]
+  /** Counts the routes, without resolving an upstream. */
   plan: () => ProviderPlan
 }
 
-/** Entry count and text length of one rewrite map, read once however many upstreams carry it. */
-function rewriteSize(rewrite: Record<string, string>, sizes: Map<object, { entries: number; text: number }>): { entries: number; text: number } {
-  let size = sizes.get(rewrite)
-  if (!size) {
-    size = { entries: 0, text: 0 }
-    for (const [from, to] of Object.entries(rewrite)) {
-      size.entries++
-      size.text += from.length + to.length
-    }
-    sizes.set(rewrite, size)
-  }
-  return size
+/** The path rewrites every started provider's upstreams carry so far: entries, and text as MAX_UPSTREAM_REWRITE_TEXT counts it. */
+interface RewriteBudget {
+  entries: number
+  text: number
 }
 
-/** Reads one provider without resolving its upstreams; undefined when `seller start` would not start it. */
-function readProvider(name: string, cfg: unknown, inject: BodyInject, table: RouteTable): ProviderRead | undefined {
+/** The models of a fallback that names no services: one empty map, never written. */
+const NO_MODELS: Map<string, string> = new Map()
+
+/** A fallback upstream as read and checked, before its rewrites are copied. */
+interface FallbackRead {
+  index: number
+  /** The fallback object of the config. */
+  raw: Obj
+  rawBase: string
+  /** Service keys it serves; null serves every service. */
+  serves: Set<string> | null
+  models: Map<string, string>
+  /** The keys of its `services` object, as written. */
+  ids: string[]
+}
+
+/**
+ * Reads one provider without resolving its upstreams, and charges its path rewrites to `budget`;
+ * undefined when `seller start` would not start it.
+ *
+ * Within a provider, every check that can fail the config (a `__proto__` key included) runs in the
+ * order the loader meets it, before the provider's rewrites are counted; an earlier provider's
+ * rewrites can still exhaust the budget first. A rewrite map is then counted once however many upstreams carry it, and only up to the
+ * entries the budget has left, and copied only once the budget holds: a map of a million entries
+ * costs one pass of its keys, and a config over the budget fails without one copy.
+ */
+function readProvider(name: string, cfg: unknown, inject: BodyInject, table: RouteTable, budget: RewriteBudget): ProviderRead | undefined {
   checkKey(name, 'a provider name')
   // The loader drops a provider that is not an object or names no plugin.
-  if (!isRecord(cfg) || typeof cfg['plugin'] !== 'string' || cfg['plugin'].trim() === '') return undefined
+  if (!isObj(cfg) || typeof cfg['plugin'] !== 'string' || cfg['plugin'].trim() === '') return undefined
   const pluginText = cfg['plugin'].trim()
   const plugin = pluginText.replace(/^@antseed\/provider-/, '')
   if (!hasOwn(PLUGINS, plugin)) throw new ConfigError(`provider ${name} uses plugin "${pluginText}", which a TEE seller cannot use`)
@@ -422,38 +462,41 @@ function readProvider(name: string, cfg: unknown, inject: BodyInject, table: Rou
 
   // Services as the loader keeps them: object entries only, of an object `services`.
   const services: Array<[string, Obj]> = []
-  for (const [id, service] of isRecord(cfg['services']) ? Object.entries(cfg['services']) : []) {
+  for (const [id, service] of isObj(cfg['services']) ? Object.entries(cfg['services']) : []) {
     checkKey(id, `a service id of provider ${name}`)
     if (serviceKey(id) === '__proto__') throw new ConfigError(`provider ${name} has a service id that reads as "__proto__"`)
-    if (isRecord(service)) services.push([id, service])
+    if (isObj(service)) services.push([id, service])
   }
 
-  const providerRewrite = readPathRewrite(cfg['pathRewrite'], `provider ${name}`, false)
-  const fallbacks = spec.fallbacks === true && Array.isArray(cfg['fallbackUpstreams']) ? cfg['fallbackUpstreams'] : []
-  const fallbackSpecs = fallbacks.flatMap((fallback, index) => {
-    if (!isRecord(fallback)) return []
+  checkRewriteKeys(cfg['pathRewrite'], `provider ${name}`)
+  const fallbacks: FallbackRead[] = []
+  const rawFallbacks = spec.fallbacks === true && Array.isArray(cfg['fallbackUpstreams']) ? cfg['fallbackUpstreams'] : []
+  for (let index = 0; index < rawFallbacks.length; index++) {
+    const fallback: unknown = rawFallbacks[index]
+    if (!isObj(fallback)) continue
     const where = `provider ${name} fallbackUpstreams[${index}]`
-    const ownRewrite = readPathRewrite(fallback['pathRewrite'], where, true)
+    checkRewriteKeys(fallback['pathRewrite'], where)
     let serves: Set<string> | null = null
-    const models = new Map<string, string>()
-    const ids = isRecord(fallback['services']) ? Object.keys(fallback['services']) : []
-    if (isRecord(fallback['services'])) {
+    let models: Map<string, string> = NO_MODELS
+    const fallbackServices = fallback['services']
+    const ids = isObj(fallbackServices) ? Object.keys(fallbackServices) : []
+    if (isObj(fallbackServices)) {
       serves = new Set()
+      models = new Map()
       for (const id of ids) {
         checkKey(id, `a service of ${where}`)
         const key = serviceKey(id)
         if (key === '__proto__') throw new ConfigError(`${where} has a service that reads as "__proto__"`)
         serves.add(key)
-        const service = fallback['services'][id]
-        const model = isRecord(service) && typeof service['upstreamModel'] === 'string' ? service['upstreamModel'].trim() : ''
+        const service = fallbackServices[id]
+        const model = isObj(service) && typeof service['upstreamModel'] === 'string' ? service['upstreamModel'].trim() : ''
         // `seller start` keeps a fallback model only when it is not empty; the last of a key wins.
         if (model) models.set(key, model)
       }
     }
     const rawBase = typeof fallback['baseUrl'] === 'string' ? fallback['baseUrl'].trim() : ''
-    // A fallback without rewrites of its own (none, or none the loader keeps) uses the provider's.
-    return [{ index, rawBase, pathRewrite: ownRewrite ?? providerRewrite ?? {}, serves, models, ids }]
-  })
+    fallbacks.push({ index, raw: fallback, rawBase, serves, models, ids })
+  }
 
   // `seller start` drops disabled services; a provider left with none is not started.
   const enabled = services.filter(([, service]) => service['enabled'] !== false)
@@ -461,25 +504,50 @@ function readProvider(name: string, cfg: unknown, inject: BodyInject, table: Rou
   // Ids that share a key share one alias, disabled ones included: a fallback may name a disabled id.
   markAmbiguous(services.map(([id]) => id), table)
   // Keys of one fallback that share a service key share one entry of its alias map.
-  for (const fallback of fallbackSpecs) markAmbiguous(fallback.ids, table)
+  for (const fallback of fallbacks) markAmbiguous(fallback.ids, table)
   // The services reach the plugin as one comma-separated list, which the plugin splits.
   const withComma = enabled.find(([id]) => id.includes(','))
   if (withComma) throw new ConfigError(`provider ${name} has a service id with a comma: ${JSON.stringify(withComma[0])}`)
 
   const configuredBase = spec.baseUrl && typeof cfg['baseUrl'] === 'string' && cfg['baseUrl'].trim() !== '' ? cfg['baseUrl'].trim() : undefined
   const rawBase = configuredBase ?? spec.defaultUrl
-  const pathRewrite = plugin === 'openai' ? providerRewrite ?? {} : {}
 
-  // What resolving the upstreams will parse, from each map's size (an inherited map is one object).
-  const sizes = new Map<object, { entries: number; text: number }>()
-  let rewriteEntries = 0
-  let rewriteText = 0
-  for (const [rewrite, base] of [[pathRewrite, rawBase] as const, ...fallbackSpecs.map((f) => [f.pathRewrite, f.rawBase] as const)]) {
-    const size = rewriteSize(rewrite, sizes)
-    rewriteEntries += size.entries
-    rewriteText += size.entries * base.length + size.text
+  // What resolving the upstreams will parse: per upstream, its map's entries, and their text with
+  // the upstream's base URL once per entry. A fallback without rewrites of its own (none, or none
+  // the loader keeps) carries the provider's map, which is counted once.
+  let providerSize: { entries: number; text: number } | undefined
+  const providerMapSize = () => (providerSize ??= rewriteSize(cfg['pathRewrite'], false, MAX_UPSTREAM_REWRITES - budget.entries))
+  const charge = (size: { entries: number; text: number }, base: string): void => {
+    budget.entries += size.entries
+    budget.text += size.entries * base.length + size.text
+    // Entries are checked per upstream, so a large map fails before the next upstream is read; text after the provider, as entries come first.
+    if (budget.entries > MAX_UPSTREAM_REWRITES) throw new ConfigError(`the seller config's upstreams carry more than ${MAX_UPSTREAM_REWRITES} path rewrites`)
   }
-  return { rewriteEntries, rewriteText, plan: () => planUpstreams(name, plugin, configuredBase, rawBase, pathRewrite, fallbackSpecs, enabled, inject) }
+  if (plugin === 'openai') charge(providerMapSize(), rawBase)
+  const ownRewrite: boolean[] = []
+  for (const fallback of fallbacks) {
+    const own = rewriteSize(fallback.raw['pathRewrite'], true, MAX_UPSTREAM_REWRITES - budget.entries)
+    ownRewrite.push(own.entries > 0)
+    charge(own.entries > 0 ? own : providerMapSize(), fallback.rawBase)
+  }
+  if (budget.text > MAX_UPSTREAM_REWRITE_TEXT) {
+    throw new ConfigError(`the seller config's upstreams carry more than ${MAX_UPSTREAM_REWRITE_TEXT} characters of path rewrites`)
+  }
+
+  // Within the budget: copy the maps the upstreams carry.
+  let providerRewrite: Record<string, string> | undefined
+  const providerMap = () => (providerRewrite ??= copyRewrite(cfg['pathRewrite'], false))
+  const pathRewrite = plugin === 'openai' ? providerMap() : {}
+  const fallbackSpecs: FallbackSpec[] = fallbacks.map((f, i) => ({
+    index: f.index,
+    rawBase: f.rawBase,
+    pathRewrite: ownRewrite[i] ? copyRewrite(f.raw['pathRewrite'], true) : providerMap(),
+    serves: f.serves,
+    models: f.models,
+  }))
+  // The plugin trims each id of the list and drops empty ones.
+  const advertised = enabled.map(([id]) => id.trim()).filter((id) => id !== '')
+  return { advertised, plan: () => planUpstreams(name, plugin, configuredBase, rawBase, pathRewrite, fallbackSpecs, enabled, inject) }
 }
 
 interface FallbackSpec {
@@ -490,7 +558,11 @@ interface FallbackSpec {
   models: Map<string, string>
 }
 
-/** Resolves a provider's upstreams and counts the routes of its services, without building them. */
+/**
+ * Counts the routes of a provider's services, without resolving an upstream or building a route.
+ * The count needs only which upstreams serve a key and whether the service sends an edit model, so
+ * a config over MAX_SELLER_ROUTES fails before any upstream is resolved.
+ */
 function planUpstreams(
   name: string,
   plugin: string,
@@ -501,25 +573,23 @@ function planUpstreams(
   enabled: ReadonlyArray<[string, Obj]>,
   inject: BodyInject,
 ): ProviderPlan {
-  const open: Upstream[] = [resolveUpstream('primary', rawBase, pathRewrite, plugin, inject, null, new Map())]
-  const restricted = new Map<string, Upstream[]>()
+  // The primary and every fallback that names no services serve every key.
+  let openCount = 1
+  const restrictedCount = new Map<string, number>()
   // Keys whose model on some fallback is not well-formed Unicode.
   const malformed = new Set<string>()
   for (const f of fallbackSpecs) {
-    const upstream = resolveUpstream(f.index, f.rawBase, f.pathRewrite, plugin, inject, f.serves, f.models)
     if (!f.serves) {
-      open.push(upstream)
+      openCount++
       continue
     }
-    for (const key of f.serves) {
-      const list = restricted.get(key)
-      if (list) list.push(upstream)
-      else restricted.set(key, [upstream])
-    }
+    for (const key of f.serves) restrictedCount.set(key, (restrictedCount.get(key) ?? 0) + 1)
     for (const [key, model] of f.models) if (!wellFormed(model)) malformed.add(key)
   }
   // On the Venice flavor an image edit is sent with the service's edit model, on every upstream.
-  const venice = plugin === 'openai' && openAiFlavor(configuredBase) === 'venice'
+  // The flavor parses the base URL, so it is read only for a service that names an edit model.
+  let venice: boolean | undefined
+  const isVenice = (): boolean => (venice ??= plugin === 'openai' && openAiFlavor(configuredBase) === 'venice')
 
   const planned: PlannedService[] = []
   let routeCount = 0
@@ -528,37 +598,57 @@ function planUpstreams(
     if (key === '') continue
     const alias = typeof service['upstreamModel'] === 'string' && service['upstreamModel'].trim() !== '' ? service['upstreamModel'].trim() : undefined
     const model = alias ?? id.trim()
-    const editModel = venice && typeof service['imageEditModel'] === 'string' ? service['imageEditModel'].trim() : ''
+    const rawEdit = typeof service['imageEditModel'] === 'string' ? service['imageEditModel'].trim() : ''
+    const editModel = rawEdit !== '' && isVenice() ? rawEdit : ''
     // A multipart body is written with TextEncoder, which sends an unpaired surrogate as U+FFFD: the
     // model sent would not be the string a policy names. The primary always sends `model`.
     if (!wellFormed(model) || !wellFormed(editModel) || malformed.has(key)) {
       throw new ConfigError(`provider ${name} service ${JSON.stringify(id)} sends a model name that is not well-formed Unicode`)
     }
-    planned.push({ id, key, model, editModel })
-    routeCount += (open.length + (restricted.get(key)?.length ?? 0)) * (editModel ? 2 : 1)
+    planned.push({ key, model, editModel })
+    routeCount += (openCount + (restrictedCount.get(key) ?? 0)) * (editModel ? 2 : 1)
   }
-  return { name, plugin, services: planned, open, restricted, routeCount }
+
+  const resolve = (): ResolvedUpstreams => {
+    const open: Upstream[] = [resolveUpstream('primary', rawBase, pathRewrite, plugin, inject, new Map())]
+    const restricted = new Map<string, Upstream[]>()
+    for (const f of fallbackSpecs) {
+      const upstream = resolveUpstream(f.index, f.rawBase, f.pathRewrite, plugin, inject, f.models)
+      if (!f.serves) {
+        open.push(upstream)
+        continue
+      }
+      for (const key of f.serves) {
+        const list = restricted.get(key)
+        if (list) list.push(upstream)
+        else restricted.set(key, [upstream])
+      }
+    }
+    return { open, restricted }
+  }
+  return { name, plugin, services: planned, routeCount, resolve }
 }
 
 const position = (upstream: Upstream): number => (upstream.upstream === 'primary' ? -1 : upstream.upstream)
 
 /** The upstreams that serve `key`, in the provider's order: the open ones and the key's own, merged. */
-function upstreamsFor(plan: ProviderPlan, key: string): Upstream[] {
-  const own = plan.restricted.get(key)
-  if (!own) return plan.open
+function upstreamsFor({ open, restricted }: ResolvedUpstreams, key: string): Upstream[] {
+  const own = restricted.get(key)
+  if (!own) return open
   const out: Upstream[] = []
   let i = 0
   let j = 0
-  while (i < plan.open.length || j < own.length) {
-    if (j >= own.length || (i < plan.open.length && position(plan.open[i]!) < position(own[j]!))) out.push(plan.open[i++]!)
+  while (i < open.length || j < own.length) {
+    if (j >= own.length || (i < open.length && position(open[i]!) < position(own[j]!))) out.push(open[i++]!)
     else out.push(own[j++]!)
   }
   return out
 }
 
 function buildProvider(plan: ProviderPlan, table: RouteTable): void {
+  const resolved = plan.resolve()
   for (const { key, model, editModel } of plan.services) {
-    const upstreams = upstreamsFor(plan, key)
+    const upstreams = upstreamsFor(resolved, key)
     const route = (upstream: Upstream, upstreamModel: string): SellerRoute => ({
       provider: plan.name,
       plugin: plan.plugin,
@@ -577,34 +667,35 @@ function buildProvider(plan: ProviderPlan, table: RouteTable): void {
 /** Never throws, whatever JSON value `config` is. */
 export function deriveSellerRoutes(config: unknown, configText: string, env: Readonly<Record<string, string>>): SellerRoutes {
   const configDigest = sha256(typeof configText === 'string' ? configText : '')
-  const rawInject = isRecord(env) && hasOwn(env, BODY_INJECT_ENV) ? env[BODY_INJECT_ENV] : undefined
+  const rawInject = isObj(env) && hasOwn(env, BODY_INJECT_ENV) ? env[BODY_INJECT_ENV] : undefined
   const injectDigest = typeof rawInject === 'string' && rawInject !== '' ? sha256(rawInject) : null
   try {
     if (rawInject !== undefined && typeof rawInject !== 'string') throw new ConfigError(`${BODY_INJECT_ENV} is not a string`)
-    const routeEnv = isRecord(env) ? ROUTE_ENVS.find((key) => hasOwn(env, key)) : undefined
+    const routeEnv = isObj(env) ? ROUTE_ENVS.find((key) => hasOwn(env, key)) : undefined
     if (routeEnv) throw new ConfigError(`the environment sets ${routeEnv}, which changes routes outside the config`)
-    if (!isRecord(config)) throw new ConfigError('the seller config is not an object')
+    if (!isObj(config)) throw new ConfigError('the seller config is not an object')
     const seller = config['seller']
-    if (!isRecord(seller)) throw new ConfigError('the seller config has no seller section')
+    if (!isObj(seller)) throw new ConfigError('the seller config has no seller section')
     const providers = seller['providers']
-    if (!isRecord(providers)) throw new ConfigError('the seller config has no providers')
+    if (!isObj(providers)) throw new ConfigError('the seller config has no providers')
     const inject = readBodyInject(rawInject)
     const table = new RouteTable()
-    // Every provider is read and its rewrites counted before any upstream is resolved, and every
-    // provider's routes are counted before any route is built.
+    // Every provider is read and its rewrites counted, then every provider's routes are counted,
+    // before any upstream is resolved or any route is built.
     const reads: ProviderRead[] = []
-    let rewriteEntries = 0
-    let rewriteText = 0
+    const budget: RewriteBudget = { entries: 0, text: 0 }
+    // The node matches a request to the providers that announce its exact service id, while the
+    // routes are listed per service key: providers that announce one key under two spellings serve
+    // two services the key cannot tell apart. The same id from several providers is one service.
+    const announced = new Map<string, string>()
     for (const [name, cfg] of Object.entries(providers)) {
-      const read = readProvider(name, cfg, inject, table)
+      const read = readProvider(name, cfg, inject, table, budget)
       if (!read) continue
-      rewriteEntries += read.rewriteEntries
-      rewriteText += read.rewriteText
-      if (rewriteEntries > MAX_UPSTREAM_REWRITES) {
-        throw new ConfigError(`the seller config's upstreams carry more than ${MAX_UPSTREAM_REWRITES} path rewrites`)
-      }
-      if (rewriteText > MAX_UPSTREAM_REWRITE_TEXT) {
-        throw new ConfigError(`the seller config's upstreams carry more than ${MAX_UPSTREAM_REWRITE_TEXT} characters of path rewrites`)
+      for (const id of read.advertised) {
+        const key = serviceKey(id)
+        const first = announced.get(key)
+        if (first === undefined) announced.set(key, id)
+        else if (first !== id) table.ambiguous.add(key)
       }
       reads.push(read)
     }

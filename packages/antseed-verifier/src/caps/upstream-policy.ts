@@ -8,8 +8,9 @@ import { asciiText, evaluateService, readUpstreamPolicyRequest, type ServiceVerd
  * The buyer's upstream policy, judged against the seller node verified in the same round: one
  * summary claim and one sub-claim per requested service, saying whether the service's every
  * route, fallbacks included, is one the policy lists. It has no evidence of its own and runs
- * only when the caller passes a policy (the verify input's `policy`). It is not a required
- * capability by default, so the caller reads its claims rather than the verdict's `ok`.
+ * only when the caller passes a policy (the verify input's `upstreamPolicyRead`, or a raw `policy`). It is not a required
+ * capability by default, so the caller reads its claims rather than the verdict's `ok`; a buyer that
+ * requires it and passes no policy gets one failed `no-policy` summary claim (upstreamPolicyMissing).
  */
 export const UPSTREAM_POLICY_CAP_ID = 'seller-node-upstream-policy'
 
@@ -52,16 +53,25 @@ export function upstreamPolicyNotJudged(read: UpstreamPolicyRead): ClaimResult {
   return { claim, ok: false, detail: `v1 policy=${read.request.id} error=node-not-verified: the seller node claim did not pass in this round` }
 }
 
+/**
+ * The one summary claim of a round whose buyer requires the capability but passed no policy, so
+ * the verdict's `ok` fails with a reason. runVerify answers with it; the capability is not called.
+ */
+export function upstreamPolicyMissing(): ClaimResult {
+  return { claim: claimId(UPSTREAM_POLICY_CAP_ID), ok: false, detail: 'v1 policy=none error=no-policy: the upstream policy capability is required but no policy was passed' }
+}
+
 /** Mint the capability with its image floor; tests pass their own, the registered one uses the constant. */
 export function makeUpstreamPolicyCapability(opts: { imagesBuiltAfter: string | null }): Capability {
   return {
     id: UPSTREAM_POLICY_CAP_ID,
 
     verify(input: CapabilityVerifyInput): ClaimResult[] {
+      // runVerify hands over the copy it read and checked; a direct caller may pass the raw policy.
+      const read = input.upstreamPolicyRead ?? (input.policy === undefined ? undefined : readUpstreamPolicyRequest(input.policy))
       // No policy from the caller: no claim at all, whatever the seller sent under this id.
-      if (input.policy === undefined) return []
+      if (read === undefined) return []
       const summary = claimId(UPSTREAM_POLICY_CAP_ID)
-      const read = readUpstreamPolicyRequest(input.policy)
       const node = input.round?.sellerNode
       if ('error' in read || !node?.routes) return [upstreamPolicyNotJudged(read)]
       const { request } = read

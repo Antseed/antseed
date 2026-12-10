@@ -28,7 +28,7 @@ no provider-specific hosts or schemas, and it is self-contained (no peer depende
 | `seller-provider-gpu-cc` | the provider's GPUs run NVIDIA Confidential Computing (NVIDIA NRAS verifies it, nonce-bound) | informational |
 | `seller-provider-measured-image` | the provider quote's MRTD/RTMR match a buyer allow-list | informational |
 | `seller-provider-claims` | named provider claims against a frozen SDK menu. Each claim is `asserted` (self-vouched) or `tdx-quote` (TEE-attested) | informational |
-| `seller-node-upstream-policy` | for each service the caller names, every upstream route the seller node's measured config allows (fallbacks, the upstream model name, path rewrites and the injected body included) is one the caller's policy lists. Verify only: the seller produces no evidence for it and it is not offered to the seller. Present only when the caller passes `VerifyContext.upstreamPolicy` | informational (not a required capability by default) |
+| `seller-node-upstream-policy` | for each service the caller names, every upstream route the seller node's measured config allows (fallbacks, the upstream model name, path rewrites and the injected body included) is one the caller's policy lists. Verify only: the seller produces no evidence for it and it is not offered to the seller. Present when the caller passes `VerifyContext.upstreamPolicy`, or when required via `ANTSEED_VERIFIER_REQUIRED_CAPS` (then a failed `no-policy` claim without a policy) | informational (not a required capability by default) |
 
 The two required capabilities together prove one thing: *a genuine Intel TDX seller node,
 minted fresh this round and cryptographically tied to the seller's marketplace identity.*
@@ -84,13 +84,14 @@ await verifier.verify({
 })
 ```
 
-A route has `baseUrl` (https, no credentials, query or fragment; compared after normalization:
+A route has `baseUrl` (required; https, no credentials, query or fragment; compared after normalization:
 lowercase host, no default port, no trailing `/`, path included), `upstreamModel` (compared exactly
 after trimming), and optionally `allowBodyInject` (the `OPENAI_BODY_INJECT_JSON` objects allowed,
 each compared whole) and `pathRewrite` (the exact rewrite map allowed). Absent, they allow none.
 A service passes when the measured config serves it and **every** route it can take, fallbacks
-included, matches one allowed route. Routes with a `provider` block (an upstream that attests
-itself) are not checked yet: a route with one, or without `baseUrl`, makes the policy invalid.
+included, matches one allowed route. Routes that require the upstream to attest itself are not part
+of version 1: a route with any other key (such as `provider`), or without `baseUrl`, makes the
+policy invalid.
 
 Limits: `version` 1; `id` 64 lowercase hex; 1 to 512 services; service ids 1 to 64 printable
 ASCII characters, not all spaces, no two equal after trimming and lowercasing; 1 to 16 routes per
@@ -107,9 +108,11 @@ Claims, each detail one ASCII line of at most 900 characters:
   `v1 policy=<id> config=<sha256 of the seller config> inject=<sha256 of OPENAI_BODY_INJECT_JSON|none> pass=<n> fail=<m>`.
   Not evaluated: `ok: false`, no sub-claims, detail `v1 policy=<id|invalid> error=<code>: <text>`,
   with `invalid-policy`, `too-many-services` or `node-not-verified` (the seller node claim did not
-  pass this round, including a round that ended before any evidence was checked). An error never
-  repeats a policy base URL, which may hold a password.
-- One sub-claim per requested service, `antseed-verifier:seller-node-upstream-policy/<service id, trimmed and lowercased>`:
+  pass this round, including a round that ended before any evidence was checked). No detail
+  repeats a policy base URL, or a seller base URL the check rejects, either of which may hold a password.
+  A buyer that adds `seller-node-upstream-policy` to `ANTSEED_VERIFIER_REQUIRED_CAPS` but passes no policy gets
+  this summary alone, `ok: false`, with detail `v1 policy=none error=no-policy: ...`, so the verdict's `ok` fails with a reason.
+- When evaluated, the summary is followed by one sub-claim per requested service, `antseed-verifier:seller-node-upstream-policy/<service id, trimmed and lowercased>`:
   `pass routes=<k>`, or `fail <code>: <text>` with one of these codes:
 
 | Code | Meaning |
@@ -120,8 +123,8 @@ Claims, each detail one ASCII line of at most 900 characters:
 | `body-inject` | `OPENAI_BODY_INJECT_JSON` is set and the route does not allow that exact object |
 | `body-inject-model` | the body inject sets `model` or `service`, which replaces the upstream model; never allowed |
 | `body-inject-invalid` | `OPENAI_BODY_INJECT_JSON` is not a JSON object, or has a `__proto__` key at any depth |
-| `base-url` | a route's base URL is not a plain https base URL |
-| `ambiguous-service` | two services of the measured config differ only by case or spaces |
+| `base-url` | a route's base URL is not a plain https base URL (the detail never repeats it, as it may hold a password or a token) |
+| `ambiguous-service` | two services of the measured config differ only by case or spaces, in one provider, or across providers that announce the id under two spellings |
 | `unsupported-plugin` | the service is served by a plugin the policy does not cover (the video plugins) |
 | `unsupported-image` | the seller image is not one the policy counts for (below) |
 | `unsupported-config` | the config cannot be modelled (for example a service id with a comma) |
