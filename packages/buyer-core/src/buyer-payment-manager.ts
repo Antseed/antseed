@@ -194,13 +194,18 @@ export interface BuyerRequestBillingEntry {
 }
 
 interface StoredBuyerRequestBillingEntry extends BuyerRequestBillingEntry {
-  createdAtMs: number;
+  retentionStartedAtMs: number;
   /** True while the request is in flight: prevents TTL or cache-size eviction before billing completes. */
   inFlight?: boolean;
   /** Video jobs only: the one-off channel that pays for the job. */
   oneOffChannelId?: string;
   /** A video retrieve the buyer did not take as the job's delivery: no NeedAuth for it waits for one. */
   notDelivered?: boolean;
+}
+
+interface StoredVideoJobEntry extends BuyerRequestBillingEntry {
+  createdAtMs: number;
+  oneOffChannelId?: string;
 }
 
 /** Identity of a not-yet-opened buyer channel: fresh salt, derived channelId, auth deadline. */
@@ -376,7 +381,7 @@ export class BuyerPaymentManager {
    * that has not been delivered yet. Its price is signed only after the buyer
    * receives the finished video.
    */
-  private readonly _videoJobs = new Map<string, StoredBuyerRequestBillingEntry>();
+  private readonly _videoJobs = new Map<string, StoredVideoJobEntry>();
   /** Delivered jobs whose stored copy could not be cleared yet, by job key: their one-off channel. */
   private readonly _unsavedVideoDeliveries = new Map<string, string>();
   /** One-off channels keyed by channelId. Never a seller's session channel. */
@@ -1062,7 +1067,7 @@ export class BuyerPaymentManager {
   private _cleanupRequestBillingCache(now = Date.now()): void {
     for (const [requestId, entry] of this._requestBillingEntries) {
       if (entry.inFlight) continue;
-      if (now - entry.createdAtMs > REQUEST_BILLING_TTL_MS) {
+      if (now - entry.retentionStartedAtMs > REQUEST_BILLING_TTL_MS) {
         this.clearRequestBilling(requestId);
       }
     }
@@ -1603,7 +1608,7 @@ export class BuyerPaymentManager {
       if (entry) {
         entry.inFlight = false;
         // Start the post-request retention window now so trailing NeedAuth validation sees the entry.
-        entry.createdAtMs = Date.now();
+        entry.retentionStartedAtMs = Date.now();
       }
     }
     if (requestId && !answered && !this._requestLedgers.get(sellerPeerId)?.has(requestId)) {
@@ -2881,7 +2886,7 @@ export class BuyerPaymentManager {
     this._requestService.track(requestId, entry.context.service);
     this._requestBillingEntries.set(requestId, {
       ...entry,
-      createdAtMs: Date.now(),
+      retentionStartedAtMs: Date.now(),
     });
     this._trimRequestBillingCache(requestId);
   }
@@ -2941,7 +2946,7 @@ export class BuyerPaymentManager {
     this._cleanupRequestBillingCache();
     const entry = this._requestBillingEntries.get(requestId);
     if (!entry) return undefined;
-    const { createdAtMs: _createdAtMs, inFlight: _inFlight, ...publicEntry } = entry;
+    const { retentionStartedAtMs: _retentionStartedAtMs, inFlight: _inFlight, ...publicEntry } = entry;
     return publicEntry;
   }
 

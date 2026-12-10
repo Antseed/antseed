@@ -767,22 +767,19 @@ export function openAIResponsesItemStatus(
 }
 
 /**
- * The finish reason of an answer, corrected for a seller that calls an answer its output cap cut inside a tool
- * call finished (`tool_calls`, `stop`, or omitted): when the answer used the whole cap the request set and any
- * tool call's arguments stop mid-value (or never began, when `allowEmpty` is false), the cap cut it (`length`).
- * Without a known cap nothing is guessed.
+ * Whether an answer that used the full requested output cap was cut inside a tool call even though the seller
+ * called it finished (`tool_calls`, `stop`, or omitted): any call whose arguments were omitted or stop mid-value
+ * (unless explicitly closed as an empty Anthropic `tool_use` block) indicates truncation.
  */
-export function finishReasonWithCutToolCall(
+export function isToolCallCutAtCap(
   finishReason: string | null,
-  toolArguments: readonly unknown[],
+  calls: readonly { arguments: unknown; closed?: boolean; missingArguments?: boolean }[],
   outputTokens: number,
   maxOutputTokens: number | null | undefined,
-  allowEmpty = false,
-): string | null {
-  if (finishReason !== 'tool_calls' && finishReason !== 'stop' && finishReason !== null) return finishReason;
-  if (typeof maxOutputTokens !== 'number' || maxOutputTokens <= 0 || outputTokens < maxOutputTokens) return finishReason;
-  if (!toolArguments.some((args) => typeof args === 'string' && !toolArgumentsWhole(args, allowEmpty))) return finishReason;
-  return 'length';
+): boolean {
+  if (finishReason !== 'tool_calls' && finishReason !== 'stop' && finishReason !== null) return false;
+  if (typeof maxOutputTokens !== 'number' || maxOutputTokens <= 0 || outputTokens < maxOutputTokens) return false;
+  return calls.some((call) => call.missingArguments === true || !toolArgumentsWhole(call.arguments, call.closed === true));
 }
 
 /** Whether a tool call's arguments end where they should: a structured object, a closed no-arg block, or one whole JSON value. */
@@ -1064,8 +1061,10 @@ export function createChatStreamParser(
   let finishReason: string | null = null;
   let sawDoneMarker = false;
   const toolCalls = new Map<number, { id: string; name: string; arguments: string; started: boolean }>();
-  const flushPendingToolCalls = () => {
-    for (const [idx, tc] of [...toolCalls.entries()].sort((a, b) => a[0] - b[0])) {
+  const flushPendingToolCalls = (
+    sortedCalls: Array<[number, { id: string; name: string; arguments: string; started: boolean }]>,
+  ) => {
+    for (const [idx, tc] of sortedCalls) {
       if (tc.started) continue;
       tc.started = true;
       callbacks.onToolCallStart(idx, tc.id, tc.name);
@@ -1219,9 +1218,9 @@ export function createChatStreamParser(
       if (done) {
         flushHeldReasoning();
         if (finishReason !== null || sawDoneMarker) {
-          flushPendingToolCalls();
-          const sorted = [...toolCalls.entries()]
-            .sort((a, b) => a[0] - b[0])
+          const sortedCalls = [...toolCalls.entries()].sort((a, b) => a[0] - b[0]);
+          flushPendingToolCalls(sortedCalls);
+          const sorted = sortedCalls
             .map(([index, { id: callId, name, arguments: args }]) => ({ index, id: callId, name, arguments: args }));
           callbacks.onFinish({ id, model, usage, finishReason, toolCalls: sorted });
         }

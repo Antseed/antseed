@@ -16,7 +16,7 @@ import {
   encodeText,
   endedWithoutAnswer,
   extractErrorMessage,
-  finishReasonWithCutToolCall,
+  isToolCallCutAtCap,
   hasReasoningText,
   NO_ANSWER_ERROR,
   openAIChatFinishReason,
@@ -100,7 +100,6 @@ export function transformResponseWithOutcome(
   const normalized = withCutToolCall(
     isChatSource ? withoutLeadingThinkMarkup(read, options.fallbackModel ?? null) : read,
     options.maxOutputTokens,
-    !isChatSource,
   );
   const { reasoning: _reasoning, reasoningModel: _reasoningModel, ...withoutReasoning } = normalized;
   const canonical: CanonicalLlmResponse = withNamespacedCalls(
@@ -176,22 +175,14 @@ function withoutLeadingThinkMarkup(response: CanonicalLlmResponse, requestedMode
   };
 }
 
-/** The answer, reported as cut by the cap when its seller called a tool call the cap cut finished (see `finishReasonWithCutToolCall`). */
+/** The answer, reported as cut by the cap when its seller called a tool call the cap cut finished (see `isToolCallCutAtCap`). */
 function withCutToolCall(
   response: CanonicalLlmResponse,
   maxOutputTokens: number | null | undefined,
-  allowEmpty = false,
 ): CanonicalLlmResponse {
   const calls = response.output.filter((item) => item.type === 'function_call');
-  const stopReason = finishReasonWithCutToolCall(
-    response.stopReason,
-    calls.map((call) => call.arguments),
-    response.usage.outputTokens,
-    maxOutputTokens,
-    allowEmpty,
-  );
-  if (stopReason === response.stopReason) return response;
-  return { ...response, stopReason, inferredCut: true, ...(response.endTurn !== undefined ? { endTurn: responsesEndTurn(calls.length, stopReason) } : {}) };
+  if (!isToolCallCutAtCap(response.stopReason, calls, response.usage.outputTokens, maxOutputTokens)) return response;
+  return { ...response, stopReason: 'length', inferredCut: true, ...(response.endTurn !== undefined ? { endTurn: false } : {}) };
 }
 
 /** A call to a flattened namespace function as the client defined it: the tool's own name and its namespace. */

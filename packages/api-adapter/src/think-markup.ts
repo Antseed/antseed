@@ -32,6 +32,7 @@ export interface LeadingThinkMarkupFilter {
 }
 
 const LEADING_WHITESPACE = /^\s*/;
+const LEADING_NEWLINES = /^[\r\n]+/;
 
 /**
  * How much leading whitespace is held while waiting for a possible leaked think tag. Past this bound the
@@ -49,7 +50,7 @@ export const MAX_HELD_BLOCK_CHARS = 32_768;
 export function createLeadingThinkMarkupFilter(): LeadingThinkMarkupFilter {
   // start: still deciding whether the text opens with a tag. block: inside a leading <tag>…</tag>, held whole
   // until it closes or exceeds the hold bound. thinking: a block settled as reasoning past the hold bound, still open.
-  // afterTag: a tag was dropped; whitespace after it is dropped too. text: the rest passes as it comes.
+  // afterTag: a tag was dropped; formatting newlines right after it are dropped, spaces/tabs stay. text: passes as it comes.
   let state: 'start' | 'block' | 'thinking' | 'afterTag' | 'text' = 'start';
   let held = '';
   let closeTag = '';
@@ -62,7 +63,7 @@ export function createLeadingThinkMarkupFilter(): LeadingThinkMarkupFilter {
 
   const afterTag = (rest: string, pieces: ThinkMarkupPiece[]): void => {
     state = 'afterTag';
-    const text = rest.replace(LEADING_WHITESPACE, '');
+    const text = rest.replace(LEADING_NEWLINES, '');
     if (text.length === 0) return;
     state = 'text';
     pieces.push({ kind: 'text', text });

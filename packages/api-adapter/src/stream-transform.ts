@@ -28,7 +28,7 @@ import {
   endedWithoutAnswer,
   NO_ANSWER_ERROR,
   reasoningUsageFields,
-  finishReasonWithCutToolCall,
+  isToolCallCutAtCap,
   responsesEndTurn,
   textFromResponsesContent,
   toolArgumentsWhole,
@@ -52,6 +52,8 @@ interface CanonicalStreamToolCall {
   id: string;
   name: string;
   arguments: string;
+  /** True when the source explicitly closed this tool block (e.g. Anthropic `content_block_stop`). */
+  closed?: boolean;
   /** The Responses namespace of the client's tool, whose own name `name` then is. */
   namespace?: string;
 }
@@ -156,7 +158,6 @@ export function createStreamingAdapter(
     const transformed = withCutToolCall(
       thinkMarkup ? withoutLeadingThinkMarkup(fed, thinkMarkup) : fed,
       options.maxOutputTokens,
-      !isChatSource,
     );
     const events: CanonicalStreamEvent[] = [];
     for (const event of transformed) {
@@ -204,26 +205,18 @@ export function createStreamingAdapter(
   };
 }
 
-/** The end of an answer, reported as cut by the cap when its seller called a tool call the cap cut finished (see `finishReasonWithCutToolCall`). */
+/** The end of an answer, reported as cut by the cap when its seller called a tool call the cap cut finished (see `isToolCallCutAtCap`). */
 function withCutToolCall(
   events: CanonicalStreamEvent[],
   maxOutputTokens: number | null | undefined,
-  allowEmpty = false,
 ): CanonicalStreamEvent[] {
   let out: CanonicalStreamEvent[] | null = null;
   for (let i = 0; i < events.length; i++) {
     const event = events[i]!;
     if (event.type !== 'response_done') continue;
-    const finishReason = finishReasonWithCutToolCall(
-      event.finishReason,
-      event.toolCalls.map((call) => call.arguments),
-      event.usage.outputTokens,
-      maxOutputTokens,
-      allowEmpty,
-    );
-    if (finishReason === event.finishReason) continue;
+    if (!isToolCallCutAtCap(event.finishReason, event.toolCalls, event.usage.outputTokens, maxOutputTokens)) continue;
     const updated = (out ??= events.slice());
-    updated[i] = { ...event, finishReason, inferredCut: true, ...(event.endTurn !== undefined ? { endTurn: responsesEndTurn(event.toolCalls.length, finishReason) } : {}) };
+    updated[i] = { ...event, finishReason: 'length', inferredCut: true, ...(event.endTurn !== undefined ? { endTurn: false } : {}) };
   }
   return out ?? events;
 }
@@ -451,7 +444,11 @@ function createAnthropicStreamNormalizer(options: StreamTransformInternals): Pro
           if (finishReason !== null) continue;
           const blockIndex = typeof data.index === 'number' ? data.index : 0;
           const index = toolBlockIndexes.get(blockIndex);
-          if (index !== undefined) emitted.push({ type: 'tool_call_done', index });
+          if (index !== undefined) {
+            const existing = toolCalls.get(index);
+            if (existing) toolCalls.set(index, { ...existing, closed: true });
+            emitted.push({ type: 'tool_call_done', index });
+          }
           continue;
         }
 
@@ -734,7 +731,6 @@ function createChatStreamRenderer(options: StreamTransformInternals): ProtocolSt
 
 function createAnthropicStreamRenderer(options: StreamTransformInternals): ProtocolStreamRenderer {
   let messageStarted = false;
-  let messageStopped = false;
   // Each block takes the next index when it first appears, whatever the order: thinking, text, each
   // tool call, and text again after a call.
   let nextBlockIndex = 0;
@@ -957,12 +953,10 @@ function createAnthropicStreamRenderer(options: StreamTransformInternals): Proto
             },
           });
           emitted.push({ event: 'message_stop', data: { type: 'message_stop' } });
-          messageStopped = true;
           continue;
         }
 
         if (event.type === 'response_error') {
-          messageStopped = true;
           emitted.push({ event: 'error', data: { type: 'error', error: { type: 'api_error', message: event.message } } });
         }
       }
@@ -977,7 +971,7 @@ function createAnthropicStreamRenderer(options: StreamTransformInternals): Proto
     },
     // Anthropic's own keep-alive, which its API sends during a stream (even before message_start) and its SDKs skip.
     keepAlive(streamRequestId = null) {
-      if ((!messageStarted && streamRequestId === null) || messageStopped) return null;
+      if (!messageStarted && streamRequestId === null) return null;
       return encodeSseEvents([{ event: 'ping', data: { type: 'ping' } }]);
     },
   };

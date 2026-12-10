@@ -18,12 +18,14 @@ const DEFAULT_STREAM_IDLE_TIMEOUT_MS = 20 * 60_000;
  * so `HttpRelay`'s own `AbortController` enforces both the 5-minute header/body deadline and the 20-minute SSE
  * stream idle deadline.
  */
-let upstreamDispatcherPromise: Promise<Dispatcher> | undefined;
-function getUpstreamDispatcher(): Promise<Dispatcher> {
-  return (upstreamDispatcherPromise ??= import('undici').then(({ getGlobalDispatcher }) => ({
+type UpstreamDispatcher = Pick<Dispatcher, 'dispatch'>;
+
+let upstreamDispatcherPromise: Promise<UpstreamDispatcher> | undefined;
+function getUpstreamDispatcher(): Promise<UpstreamDispatcher> {
+  return (upstreamDispatcherPromise ??= import('undici').then<UpstreamDispatcher>(({ getGlobalDispatcher }) => ({
     dispatch: (opts, handler) =>
       getGlobalDispatcher().dispatch({ ...opts, bodyTimeout: 0, headersTimeout: 0 }, handler),
-  }) as Dispatcher));
+  })));
 }
 
 /** OpenAI Chat Completions or legacy Completions, at whatever prefix an upstream serves them. */

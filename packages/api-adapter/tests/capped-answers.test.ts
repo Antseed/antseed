@@ -278,7 +278,23 @@ describe('a tool call the cap cut, which the seller calls finished', () => {
     expect(bufferedWithCap(answer('', 200), 600)).toMatchObject({ status: 'completed' });
     expect(streamedWithCap(frames('', 200), 600)).toMatchObject({ event: 'response.completed' });
 
-    // A Messages seller's native empty tool_use input ({}, with no input_json_delta) remains completed at the cap.
+    // Omitted buffered Chat function.arguments at the cap is still detected as truncated (not masked by `{}`),
+    // while under the cap it stays completed with the `{}` fallback.
+    const omittedBody: Json = {
+      id: 'chatcmpl-c', object: 'chat.completion', model: 'example-model',
+      choices: [{ index: 0, message: { role: 'assistant', content: null, tool_calls: [{ id: 'call_1', type: 'function', function: { name: 'write' } }] }, finish_reason: 'tool_calls' }],
+      usage: { prompt_tokens: 9, completion_tokens: 600 },
+    };
+    expect(bufferedWithCap(omittedBody, 600)).toMatchObject({
+      status: 'incomplete', incomplete_details: { reason: 'max_output_tokens' }, end_turn: false,
+      output: [{ type: 'function_call', status: 'incomplete' }],
+    });
+    expect(bufferedWithCap({ ...omittedBody, usage: { prompt_tokens: 9, completion_tokens: 200 } }, 600)).toMatchObject({
+      status: 'completed', output: [{ type: 'function_call', arguments: '{}', status: 'completed' }],
+    });
+
+    // A Messages seller's native empty tool_use input ({}, with content_block_stop) remains completed at the cap,
+    // while an unclosed empty tool_use block without content_block_stop at the cap is inferred as cut.
     const msgAdapter = createStreamingAdapter({ from: MESSAGES, to: RESPONSES, fallbackModel: 'example-model', maxOutputTokens: 600 })!;
     const msgSse = [
       `event: message_start\ndata: ${JSON.stringify({ type: 'message_start', message: { id: 'msg_e', model: 'example-model', usage: { input_tokens: 5, output_tokens: 0 } } })}\n\n`,
@@ -289,6 +305,20 @@ describe('a tool call the cap cut, which the seller calls finished', () => {
     ].join('');
     const msgOut = msgAdapter.adaptChunk({ requestId: 'r', data: encoder.encode(msgSse), done: true }).map((c) => decoder.decode(c.data)).join('');
     expect(lastResponseEvent(sseEvents(msgOut))).toMatchObject({ event: 'response.completed' });
+
+    const unclosedMsgAdapter = createStreamingAdapter({ from: MESSAGES, to: RESPONSES, fallbackModel: 'example-model', maxOutputTokens: 600 })!;
+    const unclosedMsgSse = [
+      `event: message_start\ndata: ${JSON.stringify({ type: 'message_start', message: { id: 'msg_u', model: 'example-model', usage: { input_tokens: 5, output_tokens: 0 } } })}\n\n`,
+      `event: content_block_start\ndata: ${JSON.stringify({ type: 'content_block_start', index: 0, content_block: { type: 'tool_use', id: 'tu_1', name: 'write', input: {} } })}\n\n`,
+      `event: message_delta\ndata: ${JSON.stringify({ type: 'message_delta', delta: { stop_reason: 'tool_use' }, usage: { output_tokens: 600 } })}\n\n`,
+      `event: message_stop\ndata: ${JSON.stringify({ type: 'message_stop' })}\n\n`,
+    ].join('');
+    const unclosedMsgOut = unclosedMsgAdapter.adaptChunk({ requestId: 'r', data: encoder.encode(unclosedMsgSse), done: true }).map((c) => decoder.decode(c.data)).join('');
+    expect(lastResponseEvent(sseEvents(unclosedMsgOut))).toMatchObject({
+      event: 'response.incomplete',
+      data: { response: { status: 'incomplete', incomplete_details: { reason: 'max_output_tokens' }, output: [{ type: 'function_call', status: 'incomplete' }] } },
+    });
+
     const msgBuffered = JSON.parse(decoder.decode(transformResponse(
       {
         requestId: 'r', statusCode: 200, headers: { 'content-type': 'application/json' },
@@ -301,6 +331,46 @@ describe('a tool call the cap cut, which the seller calls finished', () => {
       { from: MESSAGES, to: RESPONSES, fallbackModel: 'example-model', maxOutputTokens: 600 },
     )!.body)) as Json;
     expect(msgBuffered).toMatchObject({ status: 'completed', output: [{ type: 'function_call', status: 'completed' }] });
+
+    // A Responses seller tool call with empty/omitted arguments at the cap is inferred as truncated for Messages and Chat clients.
+    const responsesEmptySse = [
+      `event: response.created\ndata: ${JSON.stringify({ type: 'response.created', response: { id: 'resp_e', model: 'example-model', status: 'in_progress', output: [] } })}\n\n`,
+      `event: response.output_item.added\ndata: ${JSON.stringify({ type: 'response.output_item.added', output_index: 0, item: { type: 'function_call', id: 'fc_1', call_id: 'call_1', name: 'write', arguments: '' } })}\n\n`,
+      `event: response.completed\ndata: ${JSON.stringify({
+        type: 'response.completed',
+        response: {
+          id: 'resp_e', model: 'example-model', status: 'completed',
+          output: [{ type: 'function_call', id: 'fc_1', call_id: 'call_1', name: 'write', arguments: '' }],
+          usage: { input_tokens: 9, output_tokens: 600 },
+        },
+      })}\n\n`,
+    ].join('');
+    const respToMsg = createStreamingAdapter({ from: RESPONSES, to: MESSAGES, fallbackModel: 'example-model', maxOutputTokens: 600 })!;
+    const respToMsgSse = respToMsg.adaptChunk({ requestId: 'r', data: encoder.encode(responsesEmptySse), done: true }).map((c) => decoder.decode(c.data)).join('');
+    expect(sseEvents(respToMsgSse).find((e) => e.event === 'message_delta')?.data.delta.stop_reason).toBe('max_tokens');
+
+    const respToChat = createStreamingAdapter({ from: RESPONSES, to: 'openai-chat-completions', fallbackModel: 'example-model', maxOutputTokens: 600 })!;
+    const respToChatSse = respToChat.adaptChunk({ requestId: 'r', data: encoder.encode(responsesEmptySse), done: true }).map((c) => decoder.decode(c.data)).join('');
+    const respChatPayloads = parseSseBuffer(respToChatSse).events.filter((e) => e.data !== '[DONE]').map((e) => JSON.parse(e.data) as Json);
+    expect(respChatPayloads.some((p) => p.choices?.[0]?.finish_reason === 'length')).toBe(true);
+
+    for (const argsField of [{ arguments: '' }, {}]) {
+      const respBufferedBody = encoder.encode(JSON.stringify({
+        id: 'resp_e', object: 'response', model: 'example-model', status: 'completed',
+        output: [{ type: 'function_call', id: 'fc_1', call_id: 'call_1', name: 'write', ...argsField }],
+        usage: { input_tokens: 9, output_tokens: 600 },
+      }));
+      const toMsgJson = JSON.parse(decoder.decode(transformResponse(
+        { requestId: 'r', statusCode: 200, headers: { 'content-type': 'application/json' }, body: respBufferedBody },
+        { from: RESPONSES, to: MESSAGES, fallbackModel: 'example-model', maxOutputTokens: 600 },
+      )!.body)) as Json;
+      expect(toMsgJson.stop_reason).toBe('max_tokens');
+      const toChatJson = JSON.parse(decoder.decode(transformResponse(
+        { requestId: 'r', statusCode: 200, headers: { 'content-type': 'application/json' }, body: respBufferedBody },
+        { from: RESPONSES, to: 'openai-chat-completions', fallbackModel: 'example-model', maxOutputTokens: 600 },
+      )!.body)) as Json;
+      expect(toChatJson.choices[0].finish_reason).toBe('length');
+    }
   });
 
   it('stays finished when its arguments are whole, when it stayed under the cap, or when no cap was set', () => {

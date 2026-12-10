@@ -489,3 +489,84 @@ for (const resumable of [true, false]) {
     }
   })
 }
+
+test('gateway flushes SSE headers when a retry claims a retained stream before any body bytes arrive', async () => {
+  const { store, dir, cleanup } = tempDataDir()
+  let releaseBody!: () => void
+  const bodyGate = new Promise<void>((resolve) => { releaseBody = resolve })
+  let buyerRequests = 0
+  const buyer = http.createServer((req, res) => {
+    if (req.url?.startsWith('/_antseed/attributed-spend')) {
+      res.writeHead(200, { 'content-type': 'application/json' }).end(JSON.stringify({
+        ok: true, bootId: 'retry-flush-buyer', oldestSeq: 1, cursor: 0, events: [], capabilities: [FREE_ONLY_ROUTING_CAPABILITY],
+      }))
+      return
+    }
+    buyerRequests++
+    req.resume()
+    req.on('end', () => {
+      res.writeHead(200, { 'content-type': 'text/event-stream', 'x-antseed-request-id': 'req-retry-flush' })
+      res.flushHeaders()
+      void bodyGate.then(() => res.end('data: [DONE]\n\n'))
+    })
+  })
+  await new Promise<void>((resolve) => buyer.listen(0, '127.0.0.1', resolve))
+  const buyerPort = (buyer.address() as { port: number }).port
+  const resume = new StreamResumeStore({ dir: join(dir, 'stream-resume') })
+  resume.prepare()
+  const gw = await startGateway(store, buyerPort, resume)
+  try {
+    const key = store.createKey({ label: 'RetryFlush', buyerIdentity: DEFAULT_BUYER_IDENTITY, limits: NO_LIMITS, expiresAt: null })
+    // First client gets flushed headers, then disconnects before any body bytes arrive.
+    await new Promise<void>((resolve, reject) => {
+      const deadline = setTimeout(() => reject(new Error('timed out waiting for initial headers')), 2_000)
+      const req = http.request({
+        hostname: '127.0.0.1',
+        port: gw.port,
+        path: '/v1/chat/completions',
+        method: 'POST',
+        headers: { authorization: `Bearer ${key.secret}`, 'content-type': 'application/json' },
+      }, (res) => {
+        clearTimeout(deadline)
+        assert.equal(res.statusCode, 200)
+        req.destroy()
+        resolve()
+      })
+      req.on('error', () => {})
+      req.end(BODY)
+    })
+    await waitFor(() => resume.size === 1)
+
+    // Retry claims the retained stream while bodyGate is still held and must receive headers immediately.
+    const retryResult = await new Promise<{ status: number; contentType: string | undefined; body: string }>((resolve, reject) => {
+      const deadline = setTimeout(() => reject(new Error('timed out waiting for retry flushed SSE headers')), 2_000)
+      const req = http.request({
+        hostname: '127.0.0.1',
+        port: gw.port,
+        path: '/v1/chat/completions',
+        method: 'POST',
+        headers: { authorization: `Bearer ${key.secret}`, 'content-type': 'application/json' },
+      }, (res) => {
+        clearTimeout(deadline)
+        const status = res.statusCode ?? 0
+        const contentType = res.headers['content-type']
+        releaseBody()
+        const chunks: Buffer[] = []
+        res.on('data', (chunk: Buffer) => chunks.push(chunk))
+        res.on('end', () => resolve({ status, contentType, body: Buffer.concat(chunks).toString('utf8') }))
+      })
+      req.on('error', (err) => { clearTimeout(deadline); reject(err) })
+      req.end(BODY)
+    })
+    assert.equal(buyerRequests, 1, 'retry claimed the retained stream instead of starting a new buyer request')
+    assert.equal(retryResult.status, 200)
+    assert.ok(retryResult.contentType?.startsWith('text/event-stream'))
+    assert.equal(retryResult.body, 'data: [DONE]\n\n')
+  } finally {
+    releaseBody()
+    await gw.stop()
+    resume.disposeAll()
+    await new Promise<void>((resolve) => { buyer.closeAllConnections(); buyer.close(() => resolve()) })
+    cleanup()
+  }
+})

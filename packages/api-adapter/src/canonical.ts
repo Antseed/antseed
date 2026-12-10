@@ -181,7 +181,15 @@ function assignToolsAndToolChoice(
 
 export type CanonicalOutputItem =
   | { type: 'text'; text: string; phase?: CanonicalResponseMessagePhase }
-  | { type: 'function_call'; id: string; name: string; arguments: Record<string, unknown> | string; namespace?: string };
+  | {
+    type: 'function_call';
+    id: string;
+    name: string;
+    arguments: Record<string, unknown> | string;
+    /** True when the seller omitted `arguments` completely (kept distinct from `{}` for cap inference). */
+    missingArguments?: boolean;
+    namespace?: string;
+  };
 
 export interface CanonicalLlmResponse {
   id: string;
@@ -749,6 +757,7 @@ export function normalizeOpenAIChatResponseBody(
       id: typeof toolCall.id === 'string' && toolCall.id.length > 0 ? toolCall.id : `call_${index + 1}`,
       name: typeof fn.name === 'string' ? fn.name : '',
       arguments: typeof fn.arguments === 'string' ? fn.arguments : JSON.stringify(fn.arguments ?? {}),
+      ...(fn.arguments == null ? { missingArguments: true } : {}),
     });
   }
 
@@ -792,6 +801,7 @@ export function normalizeOpenAIResponsesResponseBody(
         id: chatFunctionCallId(idValue),
         name: typeof item.name === 'string' ? item.name : '',
         arguments: typeof item.arguments === 'string' ? item.arguments : JSON.stringify(item.arguments ?? {}),
+        ...(item.arguments == null ? { missingArguments: true } : {}),
       });
     }
   }
@@ -922,7 +932,7 @@ export function renderCanonicalResponseToOpenAIResponsesBody(response: Canonical
       name: item.name,
       ...(item.namespace ? { namespace: item.namespace } : {}),
       arguments: stringifyToolArguments(item.arguments),
-      status: openAIResponsesItemStatus(ending, markLast && item === last, item.arguments),
+      status: openAIResponsesItemStatus(ending, markLast && item === last, item.missingArguments ? '' : item.arguments),
     });
   }
 
