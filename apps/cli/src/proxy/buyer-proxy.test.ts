@@ -4980,6 +4980,40 @@ test('non-stream transformed responses requests force upstream stream without st
   assert.equal(body.content?.[0]?.text, 'hi')
 })
 
+test('a Chat Completions developer message reaches a Messages-only seller as the system prompt', async () => {
+  const peer = makePeer('a', ['seller'])
+  peer.providerServiceApiProtocols = { seller: { services: { 'test-model': ['anthropic-messages'] } } }
+  const forwarded = JSON.parse(await bytesSentToPeer(peer, JSON.stringify({
+    model: 'test-model',
+    messages: [
+      { role: 'developer', content: 'Answer in French.' },
+      { role: 'user', content: 'hi' },
+    ],
+  }), '/v1/chat/completions')) as Record<string, unknown>
+
+  assert.equal(forwarded['system'], 'Answer in French.')
+  assert.deepEqual(forwarded['messages'], [{ role: 'user', content: [{ type: 'text', text: 'hi' }] }])
+})
+
+test('Responses developer and system input items reach a Chat-only seller as one system message', async () => {
+  const peer = makePeer('a', ['seller'])
+  peer.providerServiceApiProtocols = { seller: { services: { 'test-model': ['openai-chat-completions'] } } }
+  const forwarded = JSON.parse(await bytesSentToPeer(peer, JSON.stringify({
+    model: 'test-model',
+    instructions: 'Base.',
+    input: [
+      { type: 'message', role: 'developer', content: [{ type: 'input_text', text: 'Stay in the sandbox.' }] },
+      { role: 'system', content: 'Read only.' },
+      { type: 'message', role: 'user', content: [{ type: 'input_text', text: 'hi' }] },
+    ],
+  }))) as Record<string, unknown>
+
+  assert.deepEqual(forwarded['messages'], [
+    { role: 'system', content: 'Base.\n\nStay in the sandbox.\n\nRead only.' },
+    { role: 'user', content: 'hi' },
+  ])
+})
+
 test('accept-sse transformed responses requests stream adapted client events without body stream flag', async () => {
   const peer = makePeer('a', ['openai-responses'])
   peer.providerServiceApiProtocols = {
