@@ -2,7 +2,7 @@ import { describe, expect, it } from 'vitest';
 import { transformResponse } from '../src/response-transform.js';
 import { createStreamingAdapter } from '../src/stream-transform.js';
 import type { ServiceApiProtocol } from '../src/types.js';
-import { createLeadingThinkMarkupFilter, MAX_LEADING_WHITESPACE_CHARS } from '../src/think-markup.js';
+import { createLeadingThinkMarkupFilter, MAX_HELD_BLOCK_CHARS, MAX_LEADING_WHITESPACE_CHARS } from '../src/think-markup.js';
 import { translateChatBody, translateChatStream } from './chat-stream-support.js';
 
 // Some chat sellers leak the model's think markup into `content`: a lone closing tag (`</mm:think>`, as some
@@ -390,6 +390,63 @@ describe('a long think block that does not close', () => {
     const answer = buffered('openai-responses', chatBody('<think>check if n <', undefined, true));
     const reasoning = answer.output.find((item: Json) => item.type === 'reasoning');
     expect(reasoning?.content?.[0]?.text).toBe('check if n <');
+  });
+
+  it('preserves a balanced leading think block followed by inline prose as literal answer text across splits and buffered delivery', () => {
+    const cases = [
+      '<think> is a tag name.</think> describes markup',
+      '<think> and </think> wrap reasoning.',
+      '<think>example</think> is how some models mark their reasoning.',
+      '<think>example</think>.',
+    ];
+    for (const literal of cases) {
+      for (const includeReasoning of [true, false]) {
+        const closeAt = literal.indexOf('</think>') + '</think>'.length;
+        const splits = [[literal], [literal.slice(0, closeAt), literal.slice(closeAt)], [literal.slice(0, closeAt + 1), literal.slice(closeAt + 1)], [...literal]];
+        for (const deltas of splits) {
+          const events = translateChatStream('openai-responses', contentFrames(deltas), includeReasoning);
+          const final = events.find((e) => e.event === 'response.completed')!.data.response as Json;
+          expect({ literal, includeReasoning, deltas, output_text: final.output_text }).toEqual({ literal, includeReasoning, deltas, output_text: literal });
+          expect(final.output.map((item: Json) => item.type)).toEqual(['message']);
+        }
+        const answer = JSON.parse(decoder.decode(translateChatBody('openai-responses', chatBody(literal), false, includeReasoning))) as Json;
+        expect(answer.output_text).toBe(literal);
+        expect(answer.output.map((item: Json) => item.type)).toEqual(['message']);
+      }
+    }
+  });
+
+  it('applies MAX_HELD_BLOCK_CHARS consistently to a long balanced block across buffered, single-delta, and split-delta delivery', () => {
+    const body = 'a'.repeat(MAX_HELD_BLOCK_CHARS + 10);
+    const full = `<think>${body}</think>`;
+    for (const includeReasoning of [true, false]) {
+      const bufferedAnswer = JSON.parse(decoder.decode(translateChatBody('openai-responses', chatBody(full), false, includeReasoning))) as Json;
+      const singleEvents = translateChatStream('openai-responses', contentFrames([full]), includeReasoning);
+      const singleFinal = singleEvents.find((e) => e.event === 'response.completed')!.data.response as Json;
+      const splitEvents = translateChatStream('openai-responses', contentFrames([`<think>${body}`, '</think>']), includeReasoning);
+      const splitFinal = splitEvents.find((e) => e.event === 'response.completed')!.data.response as Json;
+      const splitInCloseEvents = translateChatStream('openai-responses', contentFrames([`<think>${body}</th`, 'ink>']), includeReasoning);
+      const splitInCloseFinal = splitInCloseEvents.find((e) => e.event === 'response.completed')!.data.response as Json;
+
+      for (const final of [bufferedAnswer, singleFinal, splitFinal, splitInCloseFinal]) {
+        expect(final.output_text).toBe('');
+        expect(final.output.map((item: Json) => item.type)).toEqual(includeReasoning ? ['reasoning'] : []);
+        if (includeReasoning) expect(final.output[0].content).toEqual([{ type: 'reasoning_text', text: body }]);
+      }
+    }
+  });
+
+  it('switches to plain text after release() flushes an open think block so post-tool text is not swallowed as reasoning', () => {
+    const longBody = 'x'.repeat(MAX_HELD_BLOCK_CHARS + 10);
+    const seen = responsesStream([
+      frame({ role: 'assistant' }),
+      frame({ content: `<think>${longBody}</th` }),
+      TOOL_CALL,
+      frame({ content: 'After tool call.' }),
+      frame({}, 'tool_calls'),
+    ]);
+    expect(seen.reasoning).toBe(`${longBody}</th`);
+    expect(seen.text).toBe('After tool call.');
   });
 
   it('switches to plain text when release() flushes non-whitespace partial-tag text before a tool call', () => {

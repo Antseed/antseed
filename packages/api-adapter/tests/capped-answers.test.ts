@@ -161,12 +161,15 @@ describe('a tool call the cap cut, which the seller calls finished', () => {
     { requestId: 'r', statusCode: 200, headers: { 'content-type': 'application/json' }, body: encoder.encode(JSON.stringify(body)) },
     { from: 'openai-chat-completions', to: RESPONSES, fallbackModel: 'example-model', includeReasoning: true, maxOutputTokens },
   )!.body)) as Json;
-  const streamedWithCap = (f: string[], maxOutputTokens: number | null): Json => {
+  const streamedEventsWithCap = (f: string[], maxOutputTokens: number | null) => {
     const adapter = createStreamingAdapter({ from: 'openai-chat-completions', to: RESPONSES, fallbackModel: 'example-model', includeReasoning: true, maxOutputTokens })!;
     let sse = '';
     for (const x of [...f, 'data: [DONE]\n\n']) for (const out of adapter.adaptChunk({ requestId: 'r', data: encoder.encode(x), done: x.startsWith('data: [DONE]') })) sse += decoder.decode(out.data);
-    const last = parseSseBuffer(sse).events.filter((e) => e.data !== '[DONE]').at(-1)!;
-    return { event: last.event, ...(JSON.parse(last.data) as Json).response };
+    return sseEvents(sse);
+  };
+  const streamedWithCap = (f: string[], maxOutputTokens: number | null): Json => {
+    const last = streamedEventsWithCap(f, maxOutputTokens).at(-1)!;
+    return { event: last.event, ...last.data.response };
   };
 
   it('is reported as cut by the cap when it used the whole cap and its arguments stop mid-value, streamed and buffered', () => {
@@ -210,14 +213,21 @@ describe('a tool call the cap cut, which the seller calls finished', () => {
     expect(streamedWithCap(nullFinishFrames, 600)).toMatchObject({ event: 'response.incomplete', status: 'incomplete', incomplete_details: { reason: 'max_output_tokens' }, end_turn: false });
   });
 
-  it('reports cut by the cap when an earlier parallel call is truncated even if the last call is complete', () => {
+  it('reports cut by the cap when an earlier parallel call is truncated even if the last call is complete, marking only the truncated call incomplete', () => {
     const parallelFrames = [
       frame({ role: 'assistant', tool_calls: [{ index: 0, id: 'call_1', type: 'function', function: { name: 'write', arguments: '{"path":' } }] }),
       frame({ tool_calls: [{ index: 1, id: 'call_2', type: 'function', function: { name: 'write', arguments: '{"path":"b"}' } }] }),
       frame({}, 'tool_calls'),
       `data: ${JSON.stringify({ id: 'chatcmpl-c', model: 'example-model', choices: [], usage: { prompt_tokens: 9, completion_tokens: 600 } })}\n\n`,
     ];
-    expect(streamedWithCap(parallelFrames, 600)).toMatchObject({ event: 'response.incomplete', status: 'incomplete', incomplete_details: { reason: 'max_output_tokens' }, end_turn: false });
+    const events = streamedEventsWithCap(parallelFrames, 600);
+    const streamed = lastResponseEvent(events);
+    expect({ event: streamed.event, ...streamed.data.response }).toMatchObject({
+      event: 'response.incomplete', status: 'incomplete', incomplete_details: { reason: 'max_output_tokens' }, end_turn: false,
+    });
+    const statusesById = (items: Json[]) => Object.fromEntries(items.filter((item) => item.type === 'function_call').map((item) => [item.call_id, item.status]));
+    expect(statusesById(streamed.data.response.output)).toEqual({ call_1: 'incomplete', call_2: 'completed' });
+    expect(statusesById(events.filter((e) => e.event === 'response.output_item.done').map((e) => e.data.item))).toEqual({ call_1: 'incomplete', call_2: 'completed' });
 
     const parallelBody: Json = {
       id: 'chatcmpl-c', object: 'chat.completion', model: 'example-model',
@@ -235,7 +245,9 @@ describe('a tool call the cap cut, which the seller calls finished', () => {
       }],
       usage: { prompt_tokens: 9, completion_tokens: 600 },
     };
-    expect(bufferedWithCap(parallelBody, 600)).toMatchObject({ status: 'incomplete', incomplete_details: { reason: 'max_output_tokens' }, end_turn: false });
+    const buffered = bufferedWithCap(parallelBody, 600);
+    expect(buffered).toMatchObject({ status: 'incomplete', incomplete_details: { reason: 'max_output_tokens' }, end_turn: false });
+    expect(statusesById(buffered.output)).toEqual({ call_1: 'incomplete', call_2: 'completed' });
   });
 
   it('stays finished when its arguments are whole, when it stayed under the cap, or when no cap was set', () => {

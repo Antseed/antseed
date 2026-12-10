@@ -1,6 +1,7 @@
 import {
   adapterThinkingSignature,
   adapterThinkingTextFor,
+  anthropicStopReasonToOpenAI,
   chatReasoningText,
   extractReportedUsage,
   hasReasoningText,
@@ -183,6 +184,8 @@ export interface CanonicalLlmResponse {
   model: string;
   output: CanonicalOutputItem[];
   stopReason: string | null;
+  /** True when `stopReason` was promoted to `'length'` from a truncated tool call rather than an explicit cap stop. */
+  inferredCut?: boolean;
   endTurn?: boolean;
   /** The model's reasoning beside its answer: a chat model's `reasoning_content`, or a Messages model's `thinking`. */
   reasoning?: string;
@@ -891,8 +894,10 @@ export function renderCanonicalResponseToOpenAIResponsesBody(response: Canonical
   const text = textItems.map((item) => item.text).join('');
   const phase = textItems.find((item) => item.phase)?.phase;
   const ending = openAIResponsesEnding(response.stopReason);
-  // The item the answer was writing when it ended.
+  // The item the answer was writing when it ended. When truncation was inferred from a cut tool call rather
+  // than an explicit length stop, only calls with incomplete arguments are marked incomplete.
   const last = response.output.at(-1);
+  const markLast = response.inferredCut !== true;
 
   if (response.reasoning) {
     output.push(openAIResponsesReasoningItem(response.id, response.reasoning, response.reasoningModel ?? response.model));
@@ -903,7 +908,7 @@ export function renderCanonicalResponseToOpenAIResponsesBody(response: Canonical
       type: 'message',
       id: openAIResponsesMessageId(response.id),
       role: 'assistant',
-      status: openAIResponsesItemStatus(ending, last?.type === 'text'),
+      status: openAIResponsesItemStatus(ending, markLast && last?.type === 'text'),
       content: [{ type: 'output_text', text, annotations: [] }],
       ...(phase ? { phase } : {}),
     });
@@ -918,7 +923,7 @@ export function renderCanonicalResponseToOpenAIResponsesBody(response: Canonical
       name: item.name,
       ...(item.namespace ? { namespace: item.namespace } : {}),
       arguments: stringifyToolArguments(item.arguments),
-      status: openAIResponsesItemStatus(ending, item === last, item.arguments),
+      status: openAIResponsesItemStatus(ending, markLast && item === last, item.arguments),
     });
   }
 
@@ -1348,9 +1353,12 @@ function normalizeResponsesTools(tools: unknown[], reservedPlainNames: ReadonlyS
       const inner = functionTool(raw as Record<string, unknown>);
       if (!inner) continue;
       const origin = { namespace: tool.name, name: inner.name };
-      const name = taken.has(inner.name)
-        ? uniquePrefixedToolName(tool.name, inner.name, taken)
-        : (taken.add(inner.name), inner.name);
+      let name = inner.name;
+      if (taken.has(name)) {
+        name = uniquePrefixedToolName(tool.name, name, taken);
+      } else {
+        taken.add(name);
+      }
       out.push({ ...inner, name, origin });
     }
   }
@@ -1498,15 +1506,6 @@ function renderCanonicalToolChoiceToOpenAIChat(toolChoice: CanonicalToolChoice |
     return { type: 'function', function: { name: toolChoice.name } };
   }
   return undefined;
-}
-
-function anthropicStopReasonToOpenAI(stopReason: unknown): string | null {
-  if (typeof stopReason !== 'string' || stopReason.length === 0) return null;
-  if (stopReason === 'end_turn') return 'stop';
-  if (stopReason === 'max_tokens') return 'length';
-  if (stopReason === 'tool_use') return 'tool_calls';
-  if (stopReason === 'refusal') return 'content_filter';
-  return stopReason;
 }
 
 function renderCanonicalToolChoiceToOpenAIResponses(toolChoice: CanonicalToolChoice | undefined): unknown {

@@ -3,6 +3,7 @@ import { createLeadingThinkMarkupFilter, type LeadingThinkMarkupFilter, type Thi
 import type { SerializedHttpResponseChunk, ServiceApiProtocol } from './types.js';
 import {
   adapterThinkingSignature,
+  anthropicStopReasonToOpenAI,
   createChatStreamParser,
   encodeSseEvents,
   extractReportedUsage,
@@ -56,6 +57,8 @@ type CanonicalStreamEvent =
     model: string;
     finishReason: string | null;
     endTurn?: boolean;
+    /** True when `length` was inferred from truncated tool arguments rather than reported explicitly by the seller. */
+    inferredCut?: boolean;
     usage: ReportedUsage;
     toolCalls: CanonicalStreamToolCall[];
   };
@@ -136,7 +139,7 @@ function withCutToolCall(events: CanonicalStreamEvent[], maxOutputTokens: number
       maxOutputTokens,
     );
     if (finishReason === event.finishReason) return event;
-    return { ...event, finishReason, ...(event.endTurn !== undefined ? { endTurn: responsesEndTurn(event.toolCalls.length, finishReason) } : {}) };
+    return { ...event, finishReason, inferredCut: true, ...(event.endTurn !== undefined ? { endTurn: responsesEndTurn(event.toolCalls.length, finishReason) } : {}) };
   });
 }
 
@@ -342,7 +345,7 @@ function createAnthropicStreamNormalizer(options: StreamTransformInternals): Pro
           const delta = data.delta && typeof data.delta === 'object'
             ? data.delta as Record<string, unknown>
             : {};
-          finishReason = anthropicStopReasonToCanonical(delta.stop_reason);
+          finishReason = anthropicStopReasonToOpenAI(delta.stop_reason);
           // Some Anthropic-compatible upstreams report input and cache reads only here, not in message_start.
           const reported = usageFields(data.usage);
           rawUsage = { ...rawUsage, ...reported };
@@ -888,20 +891,23 @@ function createResponsesStreamRenderer(options: StreamTransformInternals): Proto
   type AnswerItem =
     | { type: 'message'; id: string; role: 'assistant'; status: 'completed' | 'incomplete'; content: Array<{ type: 'output_text'; text: string; annotations: unknown[] }>; phase?: 'commentary' }
     | { type: 'function_call'; id: string; call_id: string; name: string; namespace?: string; arguments: string; status: 'completed' | 'incomplete' };
-  const answerItems = (ending: ReturnType<typeof openAIResponsesEnding>): Array<{ index: number; item: AnswerItem }> => {
+  const answerItems = (
+    ending: ReturnType<typeof openAIResponsesEnding>,
+    inferredCut = false,
+  ): Array<{ index: number; item: AnswerItem }> => {
     const phase = toolCalls.size > 0 ? { phase: 'commentary' as const } : {};
     const items: Array<{ index: number; item: AnswerItem }> = [];
     if (outputStarted) {
       items.push({
         index: getMessageOutputIndex(),
-        item: { type: 'message', id: getMessageId(), role: 'assistant', status: openAIResponsesItemStatus(ending, lastWritten === 'text'), content: [{ type: 'output_text', text: textBuffer, annotations: [] }], ...phase },
+        item: { type: 'message', id: getMessageId(), role: 'assistant', status: openAIResponsesItemStatus(ending, !inferredCut && lastWritten === 'text'), content: [{ type: 'output_text', text: textBuffer, annotations: [] }], ...phase },
       });
     }
     for (const toolCall of sortedToolCalls(toolCalls)) {
       const outputIndex = getToolOutputIndex(toolCall.index);
       items.push({
         index: outputIndex,
-        item: { type: 'function_call', id: openAIResponsesFunctionCallId(toolCall.id), call_id: toolCall.id, name: toolCall.name, ...namespaceOf(toolCall), arguments: toolCall.arguments, status: openAIResponsesItemStatus(ending, lastWritten === toolCall.index, toolCall.arguments) },
+        item: { type: 'function_call', id: openAIResponsesFunctionCallId(toolCall.id), call_id: toolCall.id, name: toolCall.name, ...namespaceOf(toolCall), arguments: toolCall.arguments, status: openAIResponsesItemStatus(ending, !inferredCut && lastWritten === toolCall.index, toolCall.arguments) },
       });
     }
     return items.sort((a, b) => a.index - b.index);
@@ -1053,7 +1059,7 @@ function createResponsesStreamRenderer(options: StreamTransformInternals): Proto
           ensureResponseCreated(emitted, null);
           const ending = openAIResponsesEnding(event.finishReason);
           // The finished message and tool calls, built once for their `.done` events and the final response.
-          const finished = answerItems(ending);
+          const finished = answerItems(ending, event.inferredCut === true);
           if (!outputDone) {
             outputDone = true;
             const msgId = getMessageId();
@@ -1256,15 +1262,6 @@ function anthropicUsage(usage: ReportedUsage): Record<string, unknown> {
 
 function sortedToolCalls(toolCalls: Map<number, CanonicalStreamToolCall>): CanonicalStreamToolCall[] {
   return [...toolCalls.values()].sort((a, b) => a.index - b.index);
-}
-
-function anthropicStopReasonToCanonical(stopReason: unknown): string | null {
-  if (typeof stopReason !== 'string' || stopReason.length === 0) return null;
-  if (stopReason === 'end_turn') return 'stop';
-  if (stopReason === 'max_tokens') return 'length';
-  if (stopReason === 'tool_use') return 'tool_calls';
-  if (stopReason === 'refusal') return 'content_filter';
-  return stopReason;
 }
 
 function fallbackAnthropicId(fallbackModel: string | null): string {

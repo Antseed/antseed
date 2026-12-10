@@ -770,6 +770,15 @@ export function mapFinishReasonToAnthropicStopReason(value: unknown): string | n
   return value;
 }
 
+export function anthropicStopReasonToOpenAI(stopReason: unknown): string | null {
+  if (typeof stopReason !== 'string' || stopReason.length === 0) return null;
+  if (stopReason === 'end_turn') return 'stop';
+  if (stopReason === 'max_tokens') return 'length';
+  if (stopReason === 'tool_use') return 'tool_calls';
+  if (stopReason === 'refusal') return 'content_filter';
+  return stopReason;
+}
+
 export function parseSseBuffer(buffer: string): { events: ParsedSseEvent[]; remainder: string } {
   const normalized = buffer.replace(/\r\n/g, '\n');
   const blocks = normalized.split('\n\n');

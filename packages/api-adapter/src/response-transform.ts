@@ -151,7 +151,7 @@ function withCutToolCall(response: CanonicalLlmResponse, maxOutputTokens: number
     maxOutputTokens,
   );
   if (stopReason === response.stopReason) return response;
-  return { ...response, stopReason, ...(response.endTurn !== undefined ? { endTurn: responsesEndTurn(calls.length, stopReason) } : {}) };
+  return { ...response, stopReason, inferredCut: true, ...(response.endTurn !== undefined ? { endTurn: responsesEndTurn(calls.length, stopReason) } : {}) };
 }
 
 /** A call to a flattened namespace function as the client defined it: the tool's own name and its namespace. */

@@ -19,7 +19,8 @@ export interface LeadingThinkMarkupFilter {
   push(delta: string): ThinkMarkupPiece[];
   /**
    * What is held, now that a tool call starts, so it keeps its place before the call. Text so far is text; an
-   * open block is reasoning (the model thought, then acted), and so is what follows until it closes.
+   * open block is settled and flushed as reasoning (the model thought, then acted), and text after the call
+   * passes through normally.
    */
   release(): ThinkMarkupPiece[];
   /**
@@ -31,6 +32,12 @@ export interface LeadingThinkMarkupFilter {
 }
 
 const LEADING_WHITESPACE = /^\s*/;
+/**
+ * Matches inline prose right after an opening or closing think tag (e.g. `<think> is a tag name.</think>
+ * describes markup`, `<think> and </think> wrap…`, `<think>example</think>.`) so literal explanations of the
+ * tags stay visible answer text rather than being stripped as leaked reasoning.
+ */
+const INLINE_TAG_PROSE = /^(?:[ \t]+[a-z]|[,.;:!?)\]`'"])/;
 
 /**
  * How much leading whitespace is held while waiting for a possible leaked think tag. Past this bound the
@@ -47,7 +54,7 @@ export const MAX_HELD_BLOCK_CHARS = 32_768;
 /** Strips a leading think block or a lone closing think tag from an answer's text, streamed delta by delta. */
 export function createLeadingThinkMarkupFilter(): LeadingThinkMarkupFilter {
   // start: still deciding whether the text opens with a tag. block: inside a leading <tag>…</tag>, held whole
-  // until it closes or a tool call settles it. thinking: a block a tool call settled as reasoning, still open.
+  // until it closes or exceeds the hold bound. thinking: a block settled as reasoning past the hold bound, still open.
   // afterTag: a tag was dropped; whitespace after it is dropped too. text: the rest passes as it comes.
   let state: 'start' | 'block' | 'thinking' | 'afterTag' | 'text' = 'start';
   let held = '';
@@ -83,6 +90,13 @@ export function createLeadingThinkMarkupFilter(): LeadingThinkMarkupFilter {
       }
       return;
     }
+    if (pendingBlock && (INLINE_TAG_PROSE.test(pendingBlock.reasoning) || INLINE_TAG_PROSE.test(pendingBlock.trailingWs + rest))) {
+      const literal = pendingBlock.raw + pendingBlock.trailingWs + rest;
+      pendingBlock = null;
+      state = 'text';
+      pieces.push({ kind: 'text', text: literal });
+      return;
+    }
     flushPendingAsReasoning(pieces);
     state = 'text';
     pieces.push({ kind: 'text', text });
@@ -95,7 +109,7 @@ export function createLeadingThinkMarkupFilter(): LeadingThinkMarkupFilter {
     if (end >= 0) {
       const reasoning = held.slice(0, end);
       const rest = held.slice(end + closeTag.length);
-      const raw = state === 'block' ? blockOpening + held.slice(0, end + closeTag.length) : '';
+      const raw = state === 'block' && end <= MAX_HELD_BLOCK_CHARS ? blockOpening + held.slice(0, end + closeTag.length) : '';
       held = '';
       searched = 0;
       blockOpening = '';
@@ -107,13 +121,13 @@ export function createLeadingThinkMarkupFilter(): LeadingThinkMarkupFilter {
       afterTag(rest, pieces);
       return;
     }
-    if (state === 'block' && held.length <= MAX_HELD_BLOCK_CHARS) return;
+    const keep = partialSuffixLength(held, closeTag);
+    if (state === 'block' && held.length - keep <= MAX_HELD_BLOCK_CHARS) return;
     if (state === 'block') {
       state = 'thinking';
       blockOpening = '';
     }
     // Settled as reasoning: it streams, holding back only what could be the start of the closing tag.
-    const keep = partialSuffixLength(held, closeTag);
     if (held.length > keep) pieces.push({ kind: 'reasoning', text: held.slice(0, held.length - keep) });
     held = held.slice(held.length - keep);
     searched = held.length;
@@ -167,7 +181,7 @@ export function createLeadingThinkMarkupFilter(): LeadingThinkMarkupFilter {
     },
     release() {
       if (state === 'block' || state === 'thinking') {
-        state = 'thinking';
+        state = 'text';
         blockOpening = '';
         const text = held;
         held = '';
