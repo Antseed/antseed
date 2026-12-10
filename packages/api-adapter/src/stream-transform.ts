@@ -137,7 +137,7 @@ export function createStreamingAdapter(
       } else if (event.type === 'response_done') {
         if (event.incomplete || openAIResponsesEnding(event.finishReason).status === 'incomplete') {
           ending = 'incomplete';
-        } else if (endedWithoutAnswer(sawText, sawToolCall || event.toolCalls.length > 0, event.finishReason)) {
+        } else if (endedWithoutAnswer(sawText, sawToolCall, event.finishReason)) {
           ending = 'no_answer';
         } else {
           ending = 'completed';
@@ -460,12 +460,8 @@ function createResponsesStreamNormalizer(options: StreamTransformInternals): Pro
         if (type === 'response.output_text.delta' || type === 'response.refusal.delta') {
           emitStart(emitted);
           if (typeof data.delta === 'string') {
-            if (data.delta.trim().length > 0) {
-              streamedText = true;
-              streamedWhitespacePrefix = '';
-            } else if (!streamedText) {
-              streamedWhitespacePrefix += data.delta;
-            }
+            if (data.delta.trim().length > 0) streamedText = true;
+            else if (!streamedText) streamedWhitespacePrefix += data.delta;
             emitted.push({ type: 'text_delta', delta: data.delta });
           }
           continue;
@@ -518,8 +514,7 @@ function createResponsesStreamNormalizer(options: StreamTransformInternals): Pro
                 ? terminalText.slice(streamedWhitespacePrefix.length)
                 : terminalText;
               streamedText = true;
-              streamedWhitespacePrefix = '';
-              if (remainder.length > 0) emitted.push({ type: 'text_delta', delta: remainder });
+              emitted.push({ type: 'text_delta', delta: remainder });
             }
           }
           emitCompletedResponseOutput(response.output, toolCalls, toolOutputIndexes, emitted);
@@ -1265,18 +1260,9 @@ function emitCompletedResponseOutput(
     const item = rawItem as Record<string, unknown>;
     if (item.type !== 'function_call') continue;
     const rawId = item.call_id ?? item.id;
-    const normalizedId = typeof rawId === 'string' && rawId.length > 0 ? responseToolCallId(rawId, 0) : null;
-    let existingIndex: number | undefined;
-    if (normalizedId !== null) {
-      for (const [idx, call] of toolCalls) {
-        if (call.id === normalizedId) {
-          existingIndex = idx;
-          break;
-        }
-      }
-    } else {
-      existingIndex = toolOutputIndexes.get(outputIndex);
-    }
+    const existingIndex = typeof rawId === 'string' && rawId.length > 0
+      ? [...toolCalls.values()].find((call) => call.id === responseToolCallId(rawId, 0))?.index
+      : toolOutputIndexes.get(outputIndex);
     const index = existingIndex ?? toolCalls.size;
     const existing = toolCalls.get(index);
     const id = responseToolCallId(rawId, index);
