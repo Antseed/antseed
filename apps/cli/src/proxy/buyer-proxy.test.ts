@@ -8006,6 +8006,63 @@ test('buffered and streamed non-normal empty stops agree across translated targe
   assert.equal(sellerHealthOf(anthProxy, anthCheap, clock.now())?.failures ?? 0, 0)
 })
 
+test('auto-routed translated no-answer replies report router failure and never clear local router streak or cooldown', async () => {
+  const clock = makeTestClock()
+  const { cheap } = makeModelSellers()
+  const router = await localPlugin.createRouter({})
+  // Seed a 3-failure streak + cooldown on the seller in LocalRouter's metrics tracker.
+  for (let i = 0; i < 3; i++) router.onResult(cheap, { success: false, latencyMs: 50, tokens: 0 })
+  const metricsOf = () => (router as any)._metrics.getMetrics(cheap.peerId) as { failureStreak: number; cooldownUntil?: number }
+  assert.equal(metricsOf().failureStreak, 3)
+  assert.ok((metricsOf().cooldownUntil ?? 0) > 0)
+
+  const proxy = makeBuyerProxyWithPeers([cheap], [cheap], router, clock.now, priceAndTrustPreferences)
+  const emptyChatStream = `data: ${JSON.stringify({ id: 'chatcmpl-e', object: 'chat.completion.chunk', model: 'gpt-5', choices: [{ index: 0, delta: { role: 'assistant' }, finish_reason: null }] })}\n\n`
+    + `data: ${JSON.stringify({ id: 'chatcmpl-e', object: 'chat.completion.chunk', model: 'gpt-5', choices: [{ index: 0, delta: {}, finish_reason: 'stop' }] })}\n\n`
+    + 'data: [DONE]\n\n'
+  ;(proxy as any)._node.sendRequestStream = streamingSellers([], () => emptyChatStream)
+
+  // 1) Streamed translated Responses no_answer -> response.failed
+  const streamedRes = await invokeProxy(proxy, makeProxyRequest({
+    path: '/v1/responses',
+    headers: { accept: 'text/event-stream' },
+    body: { model: 'gpt-5', stream: true, input: 'hi' },
+  }))
+  assert.equal(streamedRes.statusCode, 200)
+  assert.match(streamedRes.body, /event: response\.failed/)
+  assert.equal(metricsOf().failureStreak, 4)
+  assert.ok((metricsOf().cooldownUntil ?? 0) > 0)
+
+  // 2) Buffered-to-streaming translated Responses no_answer -> response.failed
+  ;(proxy as any)._node.sendRequestStream = async (_peer: PeerInfo, request: SerializedHttpRequest) => jsonResponse(request.requestId, 200, {
+    id: 'chatcmpl-e', object: 'chat.completion', model: 'gpt-5',
+    choices: [{ index: 0, message: { role: 'assistant', content: '' }, finish_reason: 'stop' }],
+  })
+  const bufferedToStreamRes = await invokeProxy(proxy, makeProxyRequest({
+    path: '/v1/responses',
+    headers: { accept: 'text/event-stream' },
+    body: { model: 'gpt-5', stream: true, input: 'hi' },
+  }))
+  assert.equal(bufferedToStreamRes.statusCode, 200)
+  assert.match(bufferedToStreamRes.body, /event: response\.failed/)
+  assert.equal(metricsOf().failureStreak, 5)
+  assert.ok((metricsOf().cooldownUntil ?? 0) > 0)
+
+  // 3) Buffered translated Messages no_answer
+  ;(proxy as any)._node.sendRequest = async (_peer: PeerInfo, request: SerializedHttpRequest) => jsonResponse(request.requestId, 200, {
+    id: 'chatcmpl-e', object: 'chat.completion', model: 'gpt-5',
+    choices: [],
+  })
+  const bufferedMessagesRes = await invokeProxy(proxy, makeProxyRequest({
+    path: '/v1/messages',
+    headers: { 'anthropic-version': '2023-06-01' },
+    body: { model: 'gpt-5', max_tokens: 100, messages: [{ role: 'user', content: 'hi' }] },
+  }))
+  assert.equal(bufferedMessagesRes.statusCode, 200)
+  assert.equal(metricsOf().failureStreak, 6)
+  assert.ok((metricsOf().cooldownUntil ?? 0) > 0)
+})
+
 test('a transport reset after a translated Responses stream finished empty counts as an empty seller failure without peer transport failure', async () => {
   const clock = makeTestClock()
   const { cheap, extra } = makeModelSellers()

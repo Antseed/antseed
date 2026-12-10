@@ -268,6 +268,39 @@ describe('a whole chat answer streamed to a Responses client', () => {
       expect(out).toContain('Final only.');
     }
 
+    const terminalOnlyToolStream = `event: response.created\ndata: ${JSON.stringify({ type: 'response.created', response: { id: 'resp_term_tool', model: 'example-model', status: 'in_progress', output: [] } })}\n\n`
+      + `event: response.completed\ndata: ${JSON.stringify({ type: 'response.completed', response: { id: 'resp_term_tool', model: 'example-model', status: 'completed', output: [{ type: 'function_call', id: 'fc_call_9', call_id: 'call_9', name: 'lookup', arguments: '{"q":"a"}' }], usage: { input_tokens: 5, output_tokens: 4 } } })}\n\n`;
+
+    const msgToolAdapter = createStreamingAdapter({ from: 'openai-responses', to: 'anthropic-messages', fallbackModel: 'example-model' })!;
+    const msgToolOut = [
+      ...msgToolAdapter.adaptChunk({ requestId: 'r', data: encoder.encode(terminalOnlyToolStream), done: false }),
+      ...msgToolAdapter.adaptChunk({ requestId: 'r', data: new Uint8Array(0), done: true }),
+    ].map((c) => decoder.decode(c.data)).join('');
+    expect(msgToolAdapter.outcome!()).toBe('completed');
+    const msgToolEvents = parseSseBuffer(msgToolOut).events.map((e) => ({ event: e.event, data: JSON.parse(e.data) }));
+    const msgToolStarts = msgToolEvents.filter((e) => e.event === 'content_block_start' && e.data.content_block?.type === 'tool_use');
+    expect(msgToolStarts).toHaveLength(1);
+    expect(msgToolStarts[0]!.data.content_block).toMatchObject({ id: 'call_9', name: 'lookup' });
+    const msgToolArgs = msgToolEvents
+      .filter((e) => e.event === 'content_block_delta' && e.data.delta?.type === 'input_json_delta')
+      .map((e) => e.data.delta.partial_json)
+      .join('');
+    expect(msgToolArgs).toBe('{"q":"a"}');
+
+    const chatToolAdapter = createStreamingAdapter({ from: 'openai-responses', to: 'openai-chat-completions', fallbackModel: 'example-model' })!;
+    const chatToolOut = [
+      ...chatToolAdapter.adaptChunk({ requestId: 'r', data: encoder.encode(terminalOnlyToolStream), done: false }),
+      ...chatToolAdapter.adaptChunk({ requestId: 'r', data: new Uint8Array(0), done: true }),
+    ].map((c) => decoder.decode(c.data)).join('');
+    expect(chatToolAdapter.outcome!()).toBe('completed');
+    const chatToolChunks = parseSseBuffer(chatToolOut).events
+      .filter((e) => e.data !== '[DONE]')
+      .map((e) => JSON.parse(e.data));
+    const chatToolCalls = chatToolChunks.flatMap((c) => c.choices?.[0]?.delta?.tool_calls ?? []);
+    expect(chatToolCalls.filter((tc: Record<string, unknown>) => tc.id)).toHaveLength(1);
+    expect(chatToolCalls.find((tc: Record<string, unknown>) => tc.id)).toMatchObject({ id: 'call_9', function: { name: 'lookup' } });
+    expect(chatToolCalls.map((tc: { function?: { arguments?: string } }) => tc.function?.arguments ?? '').join('')).toBe('{"q":"a"}');
+
     const bufferedRefusal = {
       id: 'resp_ref',
       object: 'response',
@@ -327,6 +360,34 @@ describe('a whole chat answer streamed to a Responses client', () => {
       .filter((e) => e.event === 'content_block_start')
       .map((e) => JSON.parse(e.data).content_block.type);
     expect(blockTypes).toEqual(['text', 'tool_use']);
+
+    // When visible text only arrives in the terminal message after a streamed whitespace prefix,
+    // do not duplicate the leading whitespace.
+    const wsPrefixWithVisibleTerminal = `event: response.created\ndata: ${JSON.stringify({ type: 'response.created', response: { id: 'resp_ws_vis', model: 'example-model', status: 'in_progress', output: [] } })}\n\n`
+      + `event: response.output_text.delta\ndata: ${JSON.stringify({ type: 'response.output_text.delta', output_index: 0, delta: '\n' })}\n\n`
+      + `event: response.completed\ndata: ${JSON.stringify({ type: 'response.completed', response: { id: 'resp_ws_vis', model: 'example-model', status: 'completed', output: [{ type: 'message', id: 'msg_1', role: 'assistant', status: 'completed', content: [{ type: 'output_text', text: '\nVisible.' }] }], usage: { input_tokens: 5, output_tokens: 3 } } })}\n\n`;
+
+    const msgVisAdapter = createStreamingAdapter({ from: 'openai-responses', to: 'anthropic-messages', fallbackModel: 'example-model' })!;
+    const msgVisOut = [
+      ...msgVisAdapter.adaptChunk({ requestId: 'r', data: encoder.encode(wsPrefixWithVisibleTerminal), done: false }),
+      ...msgVisAdapter.adaptChunk({ requestId: 'r', data: new Uint8Array(0), done: true }),
+    ].map((c) => decoder.decode(c.data)).join('');
+    const msgVisText = parseSseBuffer(msgVisOut).events
+      .filter((e) => e.event === 'content_block_delta')
+      .map((e) => JSON.parse(e.data).delta?.text ?? '')
+      .join('');
+    expect(msgVisText).toBe('\nVisible.');
+
+    const chatVisAdapter = createStreamingAdapter({ from: 'openai-responses', to: 'openai-chat-completions', fallbackModel: 'example-model' })!;
+    const chatVisOut = [
+      ...chatVisAdapter.adaptChunk({ requestId: 'r', data: encoder.encode(wsPrefixWithVisibleTerminal), done: false }),
+      ...chatVisAdapter.adaptChunk({ requestId: 'r', data: new Uint8Array(0), done: true }),
+    ].map((c) => decoder.decode(c.data)).join('');
+    const chatVisText = parseSseBuffer(chatVisOut).events
+      .filter((e) => e.data !== '[DONE]')
+      .map((e) => JSON.parse(e.data).choices?.[0]?.delta?.content ?? '')
+      .join('');
+    expect(chatVisText).toBe('\nVisible.');
   });
 
   it('treats response.incomplete without an explicit status field as incomplete', () => {
