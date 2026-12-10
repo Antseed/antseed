@@ -208,6 +208,12 @@ function prepareBody(
   return { body, agent, reqTag };
 }
 
+/** The request the inner provider gets first: the agent's prompt and tools added. Null when it is sent unchanged. */
+export function prepareAgentRequest(req: SerializedHttpRequest, resolve: AgentResolver): SerializedHttpRequest | null {
+  const prepared = prepareBody(req, resolve);
+  return prepared ? { ...req, body: encoder.encode(JSON.stringify(prepared.body)) } : null;
+}
+
 /**
  * Non-streaming agent loop. Runs tool iterations buffered, returns final response.
  */

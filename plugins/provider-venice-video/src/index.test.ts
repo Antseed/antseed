@@ -602,3 +602,27 @@ it('refuses reference videos before payment unless the service prices them', asy
   expect(priced.checkRequest!(create({ reference_video_urls: ['https://x/v.mp4'] }))).toBeNull();
   expect((await priced.handleRequest(create({ reference_video_urls: ['https://x/v.mp4'] }))).statusCode).toBe(200);
 });
+
+it('refuses a create the busy relay would refuse before payment, after the checks of its options', async () => {
+  let finish!: (response: Response) => void;
+  const fetchMock = vi.fn().mockReturnValueOnce(new Promise<Response>((resolve) => { finish = resolve; }));
+  vi.stubGlobal('fetch', fetchMock);
+  const provider = plugin.createProvider({ ...config, ANTSEED_MAX_CONCURRENCY: '1' }) as Provider;
+  const create = (buyer: string, body: object = {}) =>
+    request('/api/v1/video/queue', { model: 'wan-2.5', prompt: 'dance', duration: '5s', ...body }, { 'x-antseed-buyer-peer-id': buyer });
+  expect(provider.checkRequest!(create('b'))).toBeNull();
+  // One create holds the only slot: another one would wait longer than the cold lane allows.
+  const running = provider.handleRequest(create('a'));
+  await vi.waitFor(() => expect(fetchMock).toHaveBeenCalledTimes(1));
+  expect(provider.checkRequest!(create('b'))).toMatchObject({
+    statusCode: 429,
+    code: 'seller_busy',
+    headers: { 'x-antseed-lane-refusal': 'cold_full' },
+  });
+  // A create the seller can't price is still refused for that first.
+  expect(provider.checkRequest!(create('b', { reference_image_urls: ['https://x/i.png'], reference_video_urls: ['https://x/v.mp4'] })))
+    .toMatchObject({ statusCode: 400, code: 'unsupported_video_input' });
+  finish(Response.json({ model: 'wan-2.5', queue_id: 'queue-1' }));
+  expect((await running).statusCode).toBe(200);
+  expect(provider.checkRequest!(create('b'))).toBeNull();
+});

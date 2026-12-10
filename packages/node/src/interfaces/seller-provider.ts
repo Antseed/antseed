@@ -149,7 +149,11 @@ export interface ProviderRequestRefusal {
   statusCode: number;
   code: string;
   message: string;
-  /** Extra `x-antseed-*` response headers, such as which lane refused it. */
+  /**
+   * Response headers. Only one is read: on a 429, `x-antseed-lane-refusal` (`warm_full` or `cold_full`) makes the
+   * refusal a seller-busy answer (`buildSellerBusyResponse`) that carries that header. Every other header, and the
+   * header with any other status or value, is ignored.
+   */
   headers?: Record<string, string>;
 }
 

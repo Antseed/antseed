@@ -481,6 +481,15 @@ export class ModelHealthChecker {
         return;
       }
       const request = buildHealthProbeRequest(service, protocol);
+      // A provider whose lanes would refuse the probe at once is at its working limit: the probe would only wait
+      // for a slot a paying buyer needs. No result either way.
+      const refused = probeProvider.checkRequest?.(request);
+      if (refused?.statusCode === 429 && parseLaneRefusalHeader(refused.headers)) {
+        state.lastStatusCode = refused.statusCode;
+        state.lastDetail = 'Skipped: the provider is at its working limit';
+        debugLog(`[ModelHealth] ${provider.name}/${service}: ${state.lastDetail}`);
+        return;
+      }
       const response = await withTimeout(
         probeProvider.handleRequest(request),
         this._probeTimeoutMs,

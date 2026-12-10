@@ -215,6 +215,50 @@ describe('AntAgentProvider — provider metadata', () => {
   });
 });
 
+describe('AntAgentProvider — the check before payment', () => {
+  const refusal = { statusCode: 429, code: 'seller_busy', message: 'Max concurrency reached' };
+  /** An inner provider whose check refuses a request without the agent's persona in its system prompt. */
+  const checking = (refuseAll = false) => {
+    const inner = mockProvider({ responses: [] });
+    const checked: Record<string, unknown>[] = [];
+    inner.checkRequest = (req) => {
+      let body: Record<string, unknown> = {};
+      try { body = parseBody(req.body); } catch { /* not JSON */ }
+      checked.push(body);
+      return refuseAll || !JSON.stringify(body.system ?? '').includes('social media advisor') ? refusal : null;
+    };
+    return { inner, checked };
+  };
+  const req = makeReq({ model: 'claude-sonnet-4-5-20250929', system: 'Be brief.', messages: [{ role: 'user', content: 'Hi' }] });
+
+  it('is none when the inner provider has none', () => {
+    expect(new AntAgentProvider(mockProvider({ responses: [] }), personaOnlyAgent()).checkRequest(req)).toBeNull();
+  });
+
+  it('passes the buyer\'s request when the inner provider accepts it', () => {
+    const { inner, checked } = checking();
+    inner.checkRequest = (request) => { checked.push(parseBody(request.body)); return null; };
+    expect(new AntAgentProvider(inner, personaOnlyAgent()).checkRequest(req)).toBeNull();
+    expect(checked).toEqual([parseBody(req.body)]);
+  });
+
+  it('checks a refused request again with the agent\'s prompt, the one the inner provider gets', () => {
+    const { inner, checked } = checking();
+    expect(new AntAgentProvider(inner, personaOnlyAgent()).checkRequest(req)).toBeNull();
+    expect(checked).toHaveLength(2);
+    expect(JSON.stringify(checked[1]!.system)).toContain('social media advisor');
+    expect(JSON.stringify(checked[1]!.system)).toContain('Be brief.');
+  });
+
+  it('gives the inner provider\'s refusal of the agent\'s request', () => {
+    const { inner } = checking(true);
+    expect(new AntAgentProvider(inner, personaOnlyAgent()).checkRequest(req)).toEqual(refusal);
+    // A body the agent leaves alone is refused as it is.
+    expect(new AntAgentProvider(inner, personaOnlyAgent()).checkRequest({ ...req, body: new TextEncoder().encode('not json') }))
+      .toEqual(refusal);
+  });
+});
+
 describe('AntAgentProvider — persona only (no knowledge)', () => {
   it('injects persona + guardrails into system prompt', async () => {
     const inner = mockProvider({ responses: [makeAnthropicTextResponse('hello')] });

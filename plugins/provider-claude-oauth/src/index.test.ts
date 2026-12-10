@@ -217,6 +217,20 @@ describe('Claude Code identity system prompt', () => {
     await Promise.all([busy, queued]);
   });
 
+  it('reads no request body before payment while the seller has room', () => {
+    const provider = plugin.createProvider({ CLAUDE_ACCESS_TOKEN: 'test-access-token' });
+    const parse = vi.spyOn(JSON, 'parse');
+    expect(provider.checkRequest!({
+      requestId: 'idle',
+      method: 'POST',
+      path: '/v1/messages',
+      headers: { 'content-type': 'application/json', 'x-antseed-buyer-peer-id': 'a' },
+      body: new TextEncoder().encode(JSON.stringify({ model: 'claude-sonnet-4-5', max_tokens: 16, messages: [{ role: 'user', content: 'hi' }] })),
+    })).toBeNull();
+    expect(parse).not.toHaveBeenCalled();
+    parse.mockRestore();
+  });
+
   it('applies to streaming requests', async () => {
     expect(await upstreamSystem([{ type: 'text', text: 'App instructions' }], true)).toEqual([
       identityBlock,

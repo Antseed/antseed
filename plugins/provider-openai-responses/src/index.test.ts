@@ -1660,3 +1660,63 @@ describe('reasoning efforts from the Codex model list', () => {
   });
 });
 
+
+describe('the check before payment', () => {
+  it('judges the request the relay gets, so a warm follow-up with moved instructions is not refused', async () => {
+    const authFile = writeAuthFile({ tokens: { access_token: makeJwt({}), account_id: 'acct-file' } });
+    const sse = 'event: response.completed\ndata: {"type":"response.completed","response":{"id":"resp_1","object":"response","status":"completed","output":[]}}\n\n';
+    const answer = () => new Response(sse, { status: 200, headers: { 'content-type': 'text/event-stream' } });
+    const fetchMock = vi.fn().mockImplementationOnce(async () => answer());
+    globalThis.fetch = fetchMock as unknown as typeof fetch;
+    const provider = plugin.createProvider({
+      OPENAI_RESPONSES_AUTH_FILE: authFile,
+      ANTSEED_ALLOWED_SERVICES: 'gpt-5.5',
+      ANTSEED_MAX_CONCURRENCY: '1',
+    });
+    const turn1 = [{ role: 'user', content: `first ${'u'.repeat(12_000)}` }];
+    const turn2 = [...turn1, { role: 'assistant', content: 'ok' }, { role: 'user', content: 'and then?' }];
+    const request = (requestId: string, buyer: string, input: unknown[]) => ({
+      requestId,
+      method: 'POST',
+      path: '/v1/responses',
+      headers: { 'content-type': 'application/json', 'x-antseed-buyer-peer-id': buyer },
+      // With a session the instructions go to the upstream as the opening input message.
+      body: new TextEncoder().encode(JSON.stringify({ model: 'gpt-5.5', instructions: 'Be brief.', prompt_cache_key: 'conv-1', input })),
+    });
+    try {
+      await provider.handleRequest(request('turn1', 'a', turn1));
+      // Another buyer holds the only slot and a third waits for it, so the cold lane is full.
+      let finish!: (response: Response) => void;
+      fetchMock.mockReturnValueOnce(new Promise<Response>((resolve) => { finish = resolve; }));
+      const busy = provider.handleRequest(request('busy', 'holder', [{ role: 'user', content: 'hold' }]));
+      await vi.waitFor(() => expect(fetchMock).toHaveBeenCalledTimes(2));
+      const queued = provider.handleRequest(request('queued', 'q', [{ role: 'user', content: 'wait' }]));
+      expect(provider.checkRequest!(request('turn2', 'other', turn2))).toMatchObject({ statusCode: 429, code: 'seller_busy' });
+      expect(provider.checkRequest!(request('turn2', 'a', turn2))).toBeNull();
+      fetchMock.mockImplementation(async () => answer());
+      finish(answer());
+      await Promise.all([busy, queued]);
+    } finally {
+      rmSync(dirname(authFile), { recursive: true, force: true });
+    }
+  });
+
+  it('reads no request body while the seller has room', () => {
+    const authFile = writeAuthFile({ tokens: { access_token: makeJwt({}), account_id: 'acct-file' } });
+    const provider = plugin.createProvider({ OPENAI_RESPONSES_AUTH_FILE: authFile, ANTSEED_ALLOWED_SERVICES: 'gpt-5.5' });
+    const parse = vi.spyOn(JSON, 'parse');
+    try {
+      expect(provider.checkRequest!({
+        requestId: 'idle',
+        method: 'POST',
+        path: '/v1/responses',
+        headers: { 'content-type': 'application/json', 'x-antseed-buyer-peer-id': 'a' },
+        body: new TextEncoder().encode('{"model":"gpt-5.5","input":"hi"}'),
+      })).toBeNull();
+      expect(parse).not.toHaveBeenCalled();
+    } finally {
+      parse.mockRestore();
+      rmSync(dirname(authFile), { recursive: true, force: true });
+    }
+  });
+});

@@ -312,7 +312,7 @@ export class HttpRelay {
   private readonly _loggedOmissions = new Set<string>();
   private _activeCount = 0;
   private readonly _lanes: SellerLanes | null;
-  private _lanesLoggedAt = 0;
+  private _lanesLoggedAt = -Infinity;
   private _lanesLoggedStats = '';
 
   constructor(config: RelayConfig, callbacks: RelayCallbacks) {
@@ -372,13 +372,21 @@ export class HttpRelay {
   /**
    * Whether the lanes would refuse this request at once, asked before the seller negotiates payment: a cold request
    * from a buyer is refused when the cold lane is full. A warm request is never refused here.
+   *
+   * `prepareRequest` turns the request into the one `handleRequest` gets (null: none, nothing to refuse). It runs only
+   * when the cold lane would refuse, so a provider that rewrites its requests reads no body while it has room.
    */
-  checkRequest(request: SerializedHttpRequest): ProviderRequestRefusal | null {
+  checkRequest(
+    request: SerializedHttpRequest,
+    prepareRequest?: (request: SerializedHttpRequest) => SerializedHttpRequest | null,
+  ): ProviderRequestRefusal | null {
     const lanes = this._lanes;
     if (!lanes) return null;
     const buyer = laneBuyerOf(request);
     if (!lanes.wouldRefuseCold(buyer)) return null;
-    if (lanes.classify(buyer, lanePromptOf(request, new JsonBody(request))).warm) return null;
+    const prepared = prepareRequest ? prepareRequest(request) : request;
+    if (!prepared) return null;
+    if (lanes.classify(buyer, lanePromptOf(prepared, new JsonBody(prepared))).warm) return null;
     return { statusCode: 429, code: SELLER_BUSY_CODE, message: LANE_BUSY_MESSAGE, headers: { [LANE_REFUSAL_HEADER]: 'cold_full' } };
   }
 
@@ -473,10 +481,12 @@ export class HttpRelay {
           }
           // Only the answer the buyer gets tells the lanes the upstream is busy: one that failed over did not.
           lanes?.upstreamStatus(attempt.response.status);
-          await this._deliver(request, attempt);
-          deliveredStatus = attempt.response.status;
-          // A completed answer: the upstream now caches this prompt for this buyer.
-          if (lanes && deliveredStatus >= 200 && deliveredStatus < 300) lanes.recordCompleted(laneBuyer, lanePrompt);
+          // A stream the upstream cut is neither a completed prompt nor a service time.
+          if (await this._deliver(request, attempt)) {
+            deliveredStatus = attempt.response.status;
+            // A completed answer: the upstream now caches this prompt for this buyer.
+            if (lanes && deliveredStatus >= 200 && deliveredStatus < 300) lanes.recordCompleted(laneBuyer, lanePrompt);
+          }
           return;
         } finally {
           // fetch() resolves at headers, not at the end of the body. Keep its
@@ -802,7 +812,8 @@ export class HttpRelay {
     }
   }
 
-  private async _deliver(request: SerializedHttpRequest, attempt: UpstreamAttempt): Promise<void> {
+  /** Delivers the answer: false when the upstream's stream broke off and the buyer got an `event: error` frame. */
+  private async _deliver(request: SerializedHttpRequest, attempt: UpstreamAttempt): Promise<boolean> {
     const { response: fetchResponse, url } = attempt;
     const isSSE = isStreamingAttempt(attempt);
 
@@ -824,6 +835,7 @@ export class HttpRelay {
       let totalStreamBytes = 0;
       /** The last two bytes streamed (LF is 10): whether a cut stream left a line or an event open. */
       let tail: number[] = [10, 10];
+      let completed = true;
       try {
         while (true) {
           const { done, value } = await reader.read();
@@ -845,6 +857,7 @@ export class HttpRelay {
           }
         }
       } catch (err) {
+        completed = false;
         const error = attempt.signal.aborted ? attempt.signal.reason : err;
         await this._deliverClosingChunk({
           requestId: request.requestId,
@@ -867,6 +880,7 @@ export class HttpRelay {
         data: new Uint8Array(0),
         done: true,
       });
+      return completed;
     } else {
       // Complete response
       const body = attempt.body ?? await readUpstreamBody(attempt);
@@ -876,6 +890,7 @@ export class HttpRelay {
         headers: responseHeaders,
         body,
       });
+      return true;
     }
   }
 }

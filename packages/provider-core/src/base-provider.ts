@@ -141,11 +141,15 @@ export class BaseProvider implements Provider {
   }
 
   /**
-   * The relay's lanes refuse a cold request before payment when its lane is full. A subclass that rewrites the
-   * request before `handleRequest` must pass the rewritten request here too, or its warm requests look cold.
+   * The relay's lanes refuse a cold request before payment when its lane is full. A provider that rewrites the
+   * request before `handleRequest` passes that rewrite as `prepareRequest`, or its warm requests look cold; it runs
+   * only when the cold lane would refuse (null: nothing to refuse).
    */
-  checkRequest(req: SerializedHttpRequest): ProviderRequestRefusal | null {
-    return this._relay.checkRequest(req);
+  checkRequest(
+    req: SerializedHttpRequest,
+    prepareRequest?: (req: SerializedHttpRequest) => SerializedHttpRequest | null,
+  ): ProviderRequestRefusal | null {
+    return this._relay.checkRequest(req, prepareRequest);
   }
 
   async init(): Promise<void> {

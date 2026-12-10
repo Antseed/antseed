@@ -2,7 +2,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { LANE_REFUSAL_HEADER as NODE_LANE_REFUSAL_HEADER, SELLER_BUSY_CODE as NODE_SELLER_BUSY_CODE, type SerializedHttpRequest, type SerializedHttpResponse } from '@antseed/node';
 import { BaseProvider } from './base-provider.js';
 import { HttpRelay, type RelayConfig } from './http-relay.js';
-import { LANE_REFUSAL_HEADER, SELLER_BUSY_CODE, type SellerLanes } from './seller-lanes.js';
+import { LANE_REFUSAL_HEADER, SELLER_BUSY_CODE, promptBoundaries, type SellerLanes } from './seller-lanes.js';
 
 const SERVICE = 'test-model';
 const text = (tokens: number, seed = 'x') => seed.repeat(tokens * 4);
@@ -31,6 +31,7 @@ function config(overrides: Partial<RelayConfig> = {}): RelayConfig {
   };
 }
 
+const promptBoundariesOf = (request: SerializedHttpRequest) => promptBoundaries(JSON.parse(new TextDecoder().decode(request.body)));
 const lanesOf = (relay: HttpRelay): SellerLanes => (relay as unknown as { _lanes: SellerLanes })._lanes;
 const json = (status: number) => new Response('{"ok":true}', { status, headers: { 'content-type': 'application/json' } });
 
@@ -169,7 +170,60 @@ describe('HttpRelay with seller lanes', () => {
     expect(lanes.stats.admittedWarm).toBe(1);
   });
 
+  it('learns no prompt and no service time from a stream the upstream cuts', async () => {
+    const chunks: string[] = [];
+    const relay = new HttpRelay(config(), { onResponse: () => undefined, onResponseChunk: (chunk) => { chunks.push(new TextDecoder().decode(chunk.data)); } });
+    const lanes = lanesOf(relay);
+    vi.spyOn(console, 'warn').mockImplementation(() => undefined);
+    fetchMock.mockResolvedValueOnce(new Response(new ReadableStream<Uint8Array>({
+      start(controller) {
+        controller.enqueue(new TextEncoder().encode('data: {"choices":[]}\n\n'));
+        controller.error(new Error('connection reset'));
+      },
+    }), { status: 200, headers: { 'content-type': 'text/event-stream' } }));
+    await relay.handleRequest(chat('r1', 'a'));
+    expect(chunks.join('')).toContain('event: error');
+    expect(lanes.mu).toBe(2000);
+    expect(lanes.active).toBe(0);
+    // The next turn is cold: the cut answer was not recorded.
+    expect(lanes.classify('a', promptBoundariesOf(chat('r2', 'a', 2))).warm).toBe(false);
+
+    // The same stream, complete: recorded, and its time counts.
+    fetchMock.mockResolvedValueOnce(new Response('data: {"choices":[]}\n\ndata: [DONE]\n\n', { status: 200, headers: { 'content-type': 'text/event-stream' } }));
+    await relay.handleRequest(chat('r1', 'a'));
+    expect(lanes.mu).toBeLessThan(2000);
+    expect(lanes.classify('a', promptBoundariesOf(chat('r2', 'a', 2))).warm).toBe(true);
+  });
+
+  it('logs the first request even when the clock reads under 10 s', async () => {
+    const log = vi.spyOn(console, 'log').mockImplementation(() => undefined);
+    const dateNow = vi.spyOn(Date, 'now').mockImplementation(() => 5000);
+    try {
+      const relay = new HttpRelay(config(), { onResponse: () => undefined });
+      fetchMock.mockResolvedValueOnce(json(200));
+      await relay.handleRequest(chat('r1', 'a'));
+      expect(log).toHaveBeenCalledOnce();
+    } finally {
+      log.mockRestore();
+      dateNow.mockRestore();
+    }
+  });
+
   describe('checkRequest (before payment)', () => {
+    it('prepares the request only when the cold lane would refuse it', async () => {
+      const relay = new HttpRelay(config(), { onResponse: () => undefined });
+      const prepare = vi.fn((request: SerializedHttpRequest) => request);
+      expect(relay.checkRequest(chat('idle', 'b'), prepare)).toBeNull();
+      expect(prepare).not.toHaveBeenCalled();
+      const { relay: busy, first, finish } = await busyRelay();
+      expect(busy.checkRequest(chat('check', 'b'), prepare)).toMatchObject({ statusCode: 429 });
+      expect(prepare).toHaveBeenCalledOnce();
+      // A request the provider would not relay has nothing to refuse.
+      expect(busy.checkRequest(chat('check', 'b'), () => null)).toBeNull();
+      finish(json(200));
+      await first;
+    });
+
     it('refuses a cold request while the cold lane is full, with the lane header and no retry-after', async () => {
       const { relay, first, finish } = await busyRelay();
       const before = JSON.stringify(lanesOf(relay).stats);

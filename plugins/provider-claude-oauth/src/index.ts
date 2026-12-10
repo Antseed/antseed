@@ -74,9 +74,10 @@ function addClaudeCodeIdentity(req: SerializedHttpRequest): SerializedHttpReques
 }
 
 class ClaudeOAuthProvider extends BaseProvider {
-  // The lanes judge the body the upstream gets, so a warm follow-up matches the prompt the relay recorded.
+  // The lanes judge the body the upstream gets, so a warm follow-up matches the prompt the relay recorded. The body is
+  // rewritten only when the cold lane would refuse.
   override checkRequest(req: SerializedHttpRequest): ProviderRequestRefusal | null {
-    return super.checkRequest(addClaudeCodeIdentity(req));
+    return super.checkRequest(req, addClaudeCodeIdentity);
   }
 
   override handleRequest(req: SerializedHttpRequest): Promise<SerializedHttpResponse> {

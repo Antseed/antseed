@@ -244,6 +244,29 @@ describe('ModelHealthChecker', () => {
     expect(entry().consecutiveFailures).toBe(1);
   });
 
+  it('skips a probe the provider\'s lanes would refuse before it reaches them, so it never waits for a slot', async () => {
+    let busy = true;
+    let probes = 0;
+    const provider = makeProvider({
+      checkRequest: () => (busy
+        ? { statusCode: 429, code: 'seller_busy', message: 'busy', headers: { 'x-antseed-lane-refusal': 'cold_full' } }
+        : null),
+      onRequest: async (req) => { probes += 1; return jsonResponse(req.requestId, 200); },
+    });
+    const checker = new ModelHealthChecker({ targets: [{ provider }], failureThreshold: 2 });
+    await checker.runSweep();
+    expect(probes).toBe(0);
+    expect(checker.getSnapshot().find((e) => e.service === 'model-a')).toMatchObject({
+      consecutiveFailures: 0,
+      lastStatusCode: 429,
+      lastDetail: 'Skipped: the provider is at its working limit',
+    });
+    // With room again, the probes run.
+    busy = false;
+    await checker.runSweep();
+    expect(probes).toBe(2);
+  });
+
   it('counts a 429 whose lane header names no lane as the upstream\'s failure', async () => {
     const provider = makeProvider({
       onRequest: async (req) => {

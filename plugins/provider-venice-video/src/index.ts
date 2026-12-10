@@ -417,11 +417,12 @@ const plugin: AntseedProviderPlugin = {
       return option ? { statusCode: 422, code: 'unsupported_video_option', message: option } : null;
     };
 
-    // Run before any payment, so a refused create costs the buyer nothing.
+    // Run before any payment, so a refused create costs the buyer nothing: a create the seller can't price first,
+    // then one the relay's lanes would refuse while it is busy, before the buyer opens a channel for it.
     const checkRequest = (request: SerializedHttpRequest): ProviderRequestRefusal | null => {
       const { videoRoute, service } = route(request);
       if (videoRoute?.action !== 'create' || !service) return null;
-      return createRefusal(request, service, parseJsonObject(request.body));
+      return createRefusal(request, service, parseJsonObject(request.body)) ?? relay.checkRequest(request);
     };
 
     // Announces the queue fields each model takes, so buyers send only those.

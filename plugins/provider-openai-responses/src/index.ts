@@ -5,6 +5,7 @@ import { resolve } from 'node:path';
 import type {
   AntseedProviderPlugin,
   Provider,
+  ProviderRequestRefusal,
   SerializedHttpRequest,
   SerializedHttpResponse,
   ServiceApiProtocol,
@@ -758,6 +759,18 @@ class OpenAIResponsesProvider implements Provider {
 
   getCapacity(): { current: number; max: number } {
     return this.inner.getCapacity();
+  }
+
+  /**
+   * The relay's lanes refuse a cold request before payment while they are busy. They judge the request the relay
+   * gets (model rewritten, instructions moved), so a warm follow-up matches the prompt they recorded; it is prepared
+   * only when the cold lane would refuse.
+   */
+  checkRequest(req: SerializedHttpRequest): ProviderRequestRefusal | null {
+    return this.inner.checkRequest(req, (request) => {
+      const prepared = this.prepareRequest(request);
+      return 'response' in prepared ? null : prepared.request;
+    });
   }
 
   async handleRequest(req: SerializedHttpRequest): Promise<SerializedHttpResponse> {
