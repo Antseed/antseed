@@ -111,7 +111,11 @@ export type CanonicalInputItem =
  * OpenAI protocols cache prefixes automatically. Carrying the positions
  * through canonical form lets an Anthropic client's own breakpoints survive a
  * round trip, and lets a request that arrived without any get a standard set
- * on the way out to an Anthropic seller — which otherwise caches nothing.
+ * on the way out to an Anthropic seller — which otherwise caches nothing. It
+ * also lets those breakpoints be kept toward a Chat Completions upstream that
+ * reads Anthropic-style markers (`renderCanonicalRequestToOpenAIChatBody`,
+ * `cacheControl`). A breakpoint closes the whole system prompt, the last tool
+ * definition, or the item that holds the block the client marked.
  */
 export interface CanonicalCacheBreakpoints {
   /** End the cacheable prefix after the system prompt. */
@@ -189,23 +193,56 @@ export function renderCanonicalRequestToOpenAIChatBody(
     groupAssistantToolCallsWithPreviousMessage?: boolean;
     /** Send an assistant turn's reasoning back as `reasoning_content`, as chat models that write it read it. */
     reasoningContent?: boolean;
+    /**
+     * Keep the breakpoints the client declared (`cacheBreakpoints`) as `cache_control: { type: 'ephemeral' }`,
+     * for a Chat Completions upstream that reads Anthropic-style markers. A marker closes the whole system
+     * prompt, the last tool definition, or the message that holds the marked block (on its last text part).
+     * Images and empty or whitespace-only text are never marked, so a message with nothing else keeps none.
+     * A text-only system, assistant or tool message that gets one is sent as content parts instead of a
+     * string. Off by default for standalone callers: a strict OpenAI upstream may reject the unknown field or
+     * that shape, and nothing here sends the request again without them. Breakpoints are only kept, never
+     * synthesized, and `cache_control.ttl` is not carried.
+     */
+    cacheControl?: boolean;
   } = {},
 ): Record<string, unknown> {
   const messages: unknown[] = [];
   const reasoningOf = (item: { reasoning?: string }): string | undefined => (options.reasoningContent ? item.reasoning : undefined);
+  const breakpoints = options.cacheControl === true ? request.cacheBreakpoints : undefined;
+  const breakpointInputIndices = breakpoints && breakpoints.inputIndices.length > 0
+    ? new Set(breakpoints.inputIndices)
+    : undefined;
+  // A breakpoint closes the prefix at the message its input item was rendered into, which may be one it merged into.
+  const markLatestIfBreakpoint = (index: number): void => {
+    if (!breakpointInputIndices?.has(index)) return;
+    const latest = messages[messages.length - 1];
+    if (latest && typeof latest === 'object') markChatMessageCacheControl(latest as Record<string, unknown>);
+  };
   if (request.instructions !== undefined && request.instructions.length > 0) {
-    messages.push({ role: 'system', content: request.instructions });
+    messages.push({
+      role: 'system',
+      content: breakpoints?.instructions && request.instructions.trim().length > 0
+        ? [{ type: 'text', text: request.instructions, cache_control: ephemeralCacheControl() }]
+        : request.instructions,
+    });
   }
 
-  for (const item of request.input) {
+  for (const [index, item] of request.input.entries()) {
     if (item.type === 'message') {
       if (options.groupAssistantToolCallsWithPreviousMessage && item.role === 'assistant') {
         const previous = messages[messages.length - 1];
         const text = textFromCanonicalContent(item.content);
         if (isAssistantMessageWithToolCalls(previous)) {
-          const existingContent = typeof previous.content === 'string' ? previous.content : '';
-          previous.content = existingContent.length > 0 && text.length > 0 ? `${existingContent}\n${text}` : existingContent || text;
+          // Only a breakpoint splits a text message into marked parts, so any other message renders as before.
+          if (hasCacheControlPart(previous.content)) {
+            // Already split into parts by an earlier breakpoint: append, so that marker stays where it was.
+            if (text.length > 0) previous.content.push({ type: 'text', text });
+          } else {
+            const existingContent = typeof previous.content === 'string' ? previous.content : '';
+            previous.content = existingContent.length > 0 && text.length > 0 ? `${existingContent}\n${text}` : existingContent || text;
+          }
           addReasoningContent(previous, reasoningOf(item));
+          markLatestIfBreakpoint(index);
           continue;
         }
       }
@@ -214,6 +251,7 @@ export function renderCanonicalRequestToOpenAIChatBody(
         content: renderCanonicalContentToOpenAIChat(item.content),
         ...(item.role === 'assistant' && reasoningOf(item) ? { reasoning_content: item.reasoning } : {}),
       });
+      markLatestIfBreakpoint(index);
       continue;
     }
     if (item.type === 'function_call') {
@@ -230,6 +268,7 @@ export function renderCanonicalRequestToOpenAIChatBody(
         const toolCalls = Array.isArray(previous.tool_calls) ? previous.tool_calls : [];
         previous.tool_calls = [...toolCalls, toolCall];
         addReasoningContent(previous, reasoningOf(item));
+        markLatestIfBreakpoint(index);
         continue;
       }
       messages.push({
@@ -238,9 +277,11 @@ export function renderCanonicalRequestToOpenAIChatBody(
         ...(reasoningOf(item) ? { reasoning_content: item.reasoning } : {}),
         tool_calls: [toolCall],
       });
+      // No marker here: this message's content is '' or null, and an empty text part is invalid.
       continue;
     }
     messages.push({ role: 'tool', tool_call_id: item.callId, content: item.output });
+    markLatestIfBreakpoint(index);
   }
 
   const body: Record<string, unknown> = {
@@ -255,6 +296,10 @@ export function renderCanonicalRequestToOpenAIChatBody(
   if (typeof request.topP === 'number') body.top_p = request.topP;
   if (request.stop !== undefined) body.stop = request.stop;
   const tools = renderCanonicalToolsToOpenAIChat(request.tools);
+  if (tools && breakpoints?.tools) {
+    const lastTool = tools[tools.length - 1];
+    if (lastTool) lastTool.cache_control = ephemeralCacheControl();
+  }
   const toolChoice = renderCanonicalToolChoiceToOpenAIChat(request.toolChoice);
   assignToolsAndToolChoice(body, tools, toolChoice);
   if (request.metadata) body.metadata = request.metadata;
@@ -331,7 +376,45 @@ export function renderCanonicalRequestToOpenAIResponsesBody(
   return body;
 }
 
-const EPHEMERAL_CACHE_CONTROL = { type: 'ephemeral' } as const;
+/** A fresh marker each time, so a caller that changes one rendered marker changes no other. */
+const ephemeralCacheControl = (): { type: 'ephemeral' } => ({ type: 'ephemeral' });
+
+/** Whether a Chat Completions message's content is parts one of which carries a `cache_control` marker. */
+function hasCacheControlPart(content: unknown): content is unknown[] {
+  return Array.isArray(content) && content.some((part) => (
+    part !== null && typeof part === 'object' && 'cache_control' in (part as Record<string, unknown>)
+  ));
+}
+
+/** Whether this is a text value a cache marker may close: not empty and not only whitespace. */
+function isMarkableText(text: unknown): text is string {
+  return typeof text === 'string' && text.trim().length > 0;
+}
+
+/**
+ * Closes a Chat Completions message with a cache breakpoint: plain text becomes one marked text part, and an
+ * array of parts gets the marker on its last text part that holds more than whitespace, since Chat Completions
+ * upstreams read it only on text. A message with no such text (empty, whitespace only, or only images) is left as
+ * it is: a marker on empty or blank text is one Anthropic-backed upstreams reject, and so is one on `image_url`.
+ */
+function markChatMessageCacheControl(message: Record<string, unknown>): void {
+  if (typeof message.content === 'string') {
+    if (isMarkableText(message.content)) {
+      message.content = [{ type: 'text', text: message.content, cache_control: ephemeralCacheControl() }];
+    }
+    return;
+  }
+  if (!Array.isArray(message.content)) return;
+  for (let index = message.content.length - 1; index >= 0; index -= 1) {
+    const part: unknown = message.content[index];
+    if (!part || typeof part !== 'object' || Array.isArray(part)) continue;
+    const record = part as Record<string, unknown>;
+    if (record.type === 'text' && isMarkableText(record.text)) {
+      record.cache_control = ephemeralCacheControl();
+      return;
+    }
+  }
+}
 
 /**
  * Below Anthropic's minimum cacheable prompt a breakpoint buys nothing, and a
@@ -388,7 +471,7 @@ export function renderCanonicalRequestToAnthropicMessagesBody(request: Canonical
     const lastMessage = messages[messages.length - 1];
     const lastBlock = lastMessage?.content[lastMessage.content.length - 1];
     if (lastBlock && typeof lastBlock === 'object') {
-      (lastBlock as Record<string, unknown>).cache_control = EPHEMERAL_CACHE_CONTROL;
+      (lastBlock as Record<string, unknown>).cache_control = ephemeralCacheControl();
     }
   };
 
@@ -419,7 +502,7 @@ export function renderCanonicalRequestToAnthropicMessagesBody(request: Canonical
   };
   if (request.instructions !== undefined) {
     body.system = breakpoints.instructions
-      ? [{ type: 'text', text: request.instructions, cache_control: EPHEMERAL_CACHE_CONTROL }]
+      ? [{ type: 'text', text: request.instructions, cache_control: ephemeralCacheControl() }]
       : request.instructions;
   }
   body.max_tokens = typeof request.maxOutputTokens === 'number'
@@ -433,7 +516,7 @@ export function renderCanonicalRequestToAnthropicMessagesBody(request: Canonical
   if (tools) {
     if (breakpoints.tools) {
       const lastTool = tools[tools.length - 1];
-      if (lastTool) lastTool.cache_control = EPHEMERAL_CACHE_CONTROL;
+      if (lastTool) lastTool.cache_control = ephemeralCacheControl();
     }
   }
   const toolChoice = renderCanonicalToolChoiceToAnthropic(request.toolChoice);
@@ -463,10 +546,7 @@ export function normalizeAnthropicMessagesRequestBody(body: Record<string, unkno
     const role = message.role === 'assistant' ? 'assistant' : 'user';
 
     if (Array.isArray(message.content)) {
-      const cached = appendAnthropicContentBlocks(request.input, role, message.content, request.model);
-      // Blocks coalesce into items, so the marker lands on the item the
-      // message ends with — the position a client's breakpoint means.
-      if (cached && request.input.length > 0) breakpoints.inputIndices.push(request.input.length - 1);
+      appendAnthropicContentBlocks(request.input, role, message.content, request.model, breakpoints.inputIndices);
       continue;
     }
 
@@ -1162,14 +1242,17 @@ function textFromContent(value: unknown): string {
   return String(value);
 }
 
+/** True when this block carries an ephemeral `cache_control` marker. `null` declares none. */
+function hasAnthropicCacheControlBlock(block: unknown): boolean {
+  if (block === null || typeof block !== 'object' || Array.isArray(block)) return false;
+  const marker = (block as Record<string, unknown>).cache_control;
+  return marker !== null && typeof marker === 'object' && !Array.isArray(marker)
+    && (marker as Record<string, unknown>).type === 'ephemeral';
+}
+
 /** True when any block in this value carries a `cache_control` marker. */
 function hasAnthropicCacheControl(value: unknown): boolean {
-  if (!Array.isArray(value)) return false;
-  return value.some((block) => (
-    block !== null
-    && typeof block === 'object'
-    && (block as Record<string, unknown>).cache_control !== undefined
-  ));
+  return Array.isArray(value) && value.some(hasAnthropicCacheControlBlock);
 }
 
 /**
@@ -1190,22 +1273,32 @@ function pendingReasoning(): { add(text: string): void; take(): { reasoning?: st
   };
 }
 
-/** Returns whether the message declared a cache breakpoint on any of its blocks. */
+/**
+ * Appends a message's blocks as canonical items, and records in `breakpointInputIndices` the index of each item
+ * that holds a block the client marked with `cache_control`. A marked block that adds no item (empty text, a
+ * result without a call id) records nothing, so its breakpoint never moves onto another item.
+ */
 function appendAnthropicContentBlocks(
   input: CanonicalInputItem[],
   role: 'user' | 'assistant',
   blocks: unknown[],
   model: string | null,
-): boolean {
-  const startLength = input.length;
+  breakpointInputIndices: number[],
+): void {
   let contentParts: CanonicalContentPart[] = [];
+  let pendingMessageCached = false;
   // Thoughts the adapter made for this model ride on the text or call they led to; thoughts nothing
   // follows in the message are dropped (see normalizeOpenAIResponsesRequestBody).
   const reasoning = pendingReasoning();
   const flushMessage = (): void => {
-    if (contentParts.length === 0) return;
+    if (contentParts.length === 0) {
+      pendingMessageCached = false;
+      return;
+    }
     input.push({ type: 'message', role, content: contentParts, ...reasoning.take() });
+    if (pendingMessageCached) breakpointInputIndices.push(input.length - 1);
     contentParts = [];
+    pendingMessageCached = false;
   };
 
   for (const blockRaw of blocks) {
@@ -1228,6 +1321,7 @@ function appendAnthropicContentBlocks(
           ? block.input as Record<string, unknown>
           : {},
       });
+      if (hasAnthropicCacheControlBlock(block)) breakpointInputIndices.push(input.length - 1);
       continue;
     }
 
@@ -1236,22 +1330,28 @@ function appendAnthropicContentBlocks(
       const callId = typeof block.tool_use_id === 'string' ? block.tool_use_id : '';
       if (callId.length > 0) {
         input.push({ type: 'function_call_output', callId, output: toStringContent(block.content) });
+        if (hasAnthropicCacheControlBlock(block)) breakpointInputIndices.push(input.length - 1);
       }
       continue;
     }
 
     if (role === 'user' && block.type === 'image') {
       const image = canonicalImageFromAnthropicSource(block.source);
-      if (image) contentParts.push(image);
+      if (image) {
+        contentParts.push(image);
+        if (hasAnthropicCacheControlBlock(block)) pendingMessageCached = true;
+      }
       continue;
     }
 
     const text = toStringContent(block);
-    if (text.length > 0) contentParts.push({ type: 'text', text });
+    if (text.length > 0) {
+      contentParts.push({ type: 'text', text });
+      if (hasAnthropicCacheControlBlock(block)) pendingMessageCached = true;
+    }
   }
 
   flushMessage();
-  return input.length > startLength && hasAnthropicCacheControl(blocks);
 }
 
 function normalizeAnthropicTools(toolsRaw: unknown): CanonicalFunctionTool[] | undefined {
@@ -1310,7 +1410,7 @@ function renderCanonicalToolsToAnthropic(
   }));
 }
 
-function renderCanonicalToolsToOpenAIChat(tools: CanonicalFunctionTool[] | undefined): unknown[] | undefined {
+function renderCanonicalToolsToOpenAIChat(tools: CanonicalFunctionTool[] | undefined): Array<Record<string, unknown>> | undefined {
   if (!tools || tools.length === 0) return undefined;
   return tools.map((tool) => ({
     type: 'function',

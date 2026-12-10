@@ -6291,6 +6291,7 @@ export class BuyerProxy {
         from: strategy.from,
         to: strategy.to,
         streamRequested: clientWantsStreaming,
+        chatCacheControl: strategy.from === 'anthropic-messages' && strategy.to === 'openai-chat-completions',
       })
       if (!transformed) {
         res.writeHead(502, { 'content-type': 'text/plain' })

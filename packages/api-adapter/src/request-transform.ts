@@ -36,6 +36,17 @@ export interface ServiceApiRequestTransformOptions {
   from: ServiceApiProtocol;
   to: ServiceApiProtocol;
   streamRequested?: boolean;
+  /**
+   * For an `openai-chat-completions` target: keep the prompt cache breakpoints the client declared as
+   * Anthropic-style `cache_control: { type: 'ephemeral' }` markers. A marker closes the whole system prompt,
+   * the last tool definition, or the message that holds the marked block, on its last text part; empty or
+   * whitespace-only text and images are never marked. A text-only system, assistant or tool message that gets
+   * one is sent as content parts instead of a string. Many Chat Completions upstreams read them, but a strict
+   * one may reject the unknown field or that shape, and nothing here sends the request again without them, so
+   * this is off by default for standalone callers. Breakpoints are only kept, never synthesized, and
+   * `cache_control.ttl` is not carried.
+   */
+  chatCacheControl?: boolean;
 }
 
 const CLIENT_STREAM_REQUESTED_HEADER = 'x-antseed-client-stream-requested';
@@ -63,6 +74,7 @@ const REQUEST_RENDERERS: Partial<Record<ServiceApiProtocol, RequestRenderer>> = 
       // A model's own earlier reasoning, which a Responses or Messages client returns, goes back to it
       // (see normalizeOpenAIResponsesRequestBody, adapterThinkingTextFor); a plain rendering leaves it out.
       reasoningContent: true,
+      cacheControl: options.chatCacheControl === true,
     },
   ),
   'openai-responses': (request, options) => renderCanonicalRequestToOpenAIResponsesBody(
