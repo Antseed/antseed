@@ -59,6 +59,7 @@ export interface WebPaymentConfig {
   maxPerRequestUsdc?: bigint;
   maxReserveAmountUsdc?: bigint;
   defaultAuthDurationSecs?: number;
+  /** Max ratio of a seller's claimed cost to the buyer's own cost of the response, before rounding. Default: 1. A video is always paid exactly its price. */
   costToleranceMultiplier?: number;
 }
 

@@ -207,7 +207,7 @@ describe('review probes: the buyer\'s record of what it has paid', () => {
     expect(signed(), 'paid on a channel that was not live when the response arrived').toBe(0n);
   });
 
-  it('adversarial seller, every kind of attempt and frame: never verified past 1.4x what the buyer recorded, nor signed past one window above that, however many buyer 402 retries (300 random sessions)', async () => {
+  it('adversarial seller, every kind of attempt and frame: never verified past what the buyer recorded (plus a base unit of rounding each), nor signed past one window above that, however many buyer 402 retries (300 random sessions)', async () => {
     /** mulberry32, so a failing sequence can be replayed by its seed. */
     const prng = (seed: number): (() => number) => {
       let state = seed >>> 0;
@@ -319,7 +319,7 @@ describe('review probes: the buyer\'s record of what it has paid', () => {
           manager.markRequestCovered(sellerPeerId, named);
           log.push(`covered ${named}`);
         }
-        const verifiable = (recorded * 14n + 9n) / 10n + BigInt(records);
+        const verifiable = recorded + BigInt(records) + recorded / 10_000_000n;
         expect(verified(), `seed ${seed}: verified ${verified()} past what the buyer recorded (${recorded})\n${log.join('\n')}`)
           .toBeLessThanOrEqual(verifiable);
         expect(signed(), `seed ${seed}: signed past verified + window\n${log.join('\n')}`).toBeLessThanOrEqual(verified() + WINDOW);
@@ -350,7 +350,7 @@ describe('review probes: the buyer\'s record of what it has paid', () => {
       await sellerSends(claim(`timed-out-${i}`, cap * 2n, signed() + cap * 2n));
     }
     console.log(`[probe] 20 requests that timed out with nothing received, limit ${cap} each: signed=${signed()} verified=${verified()}`);
-    expect(verified()).toBe(20n * (cap * 14n / 10n));
+    expect(verified()).toBe(20n * (cap + 1n));
     expect(signed()).toBeLessThanOrEqual(verified() + WINDOW);
   });
 

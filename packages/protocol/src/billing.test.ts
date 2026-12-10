@@ -1,6 +1,7 @@
 import { describe, expect, it } from 'vitest';
 import {
   UNIT_BILLING_UNITS_V1,
+  maxAcceptableClaim,
   validateUnitBillingUsage,
   type UnitBillingContext,
   type UnitBillingModelV1,
@@ -51,5 +52,75 @@ describe('unit billing registry', () => {
       1,
       { units: { video_seconds: 9 } },
     )).toThrow('Seller reported video_seconds=9 but request allowed 8');
+  });
+});
+
+describe('maxAcceptableClaim', () => {
+  it('allows the buyer\'s own cost and one base unit of rounding, and no more', () => {
+    expect(maxAcceptableClaim(100_000n, 1)).toBe(100_001n);
+    expect(maxAcceptableClaim(1n, 1)).toBe(2n);
+  });
+
+  it('allows a little more rounding on a very large cost (32-bit float prices)', () => {
+    expect(maxAcceptableClaim(50_000_000n, 1)).toBe(50_000_006n);
+    // A 32-bit float price is within ~6e-8 of the configured one: the allowance covers it.
+    const configured = 50_000_000n;
+    const fromF32 = BigInt(Math.ceil(Number(configured) * (1 + 6e-8)));
+    expect(fromF32).toBeLessThanOrEqual(maxAcceptableClaim(configured, 1));
+  });
+
+  it('applies a multiplier before the rounding allowance', () => {
+    expect(maxAcceptableClaim(100_000n, 1.4)).toBe(140_001n);
+  });
+
+  it('accepts nothing for work the buyer prices at zero or less', () => {
+    expect(maxAcceptableClaim(0n, 1)).toBe(0n);
+    expect(maxAcceptableClaim(0n, 1.4)).toBe(0n);
+    expect(maxAcceptableClaim(-5n, 1)).toBe(0n);
+  });
+
+  it('accepts nothing for a multiplier that is zero, negative or not a number', () => {
+    expect(maxAcceptableClaim(100_000n, 0)).toBe(0n);
+    expect(maxAcceptableClaim(100_000n, -1)).toBe(0n);
+    expect(maxAcceptableClaim(100_000n, Number.NaN)).toBe(0n);
+    expect(maxAcceptableClaim(100_000n, Number.POSITIVE_INFINITY)).toBe(0n);
+  });
+
+  it('accepts nothing when a finite multiplier overflows the scaled cost', () => {
+    expect(maxAcceptableClaim(100_000n, Number.MAX_VALUE)).toBe(0n);
+  });
+});
+
+describe('validateUnitBillingUsage at a multiplier of 1', () => {
+  const model: UnitBillingModelV1 = { version: 1, components: [{ unit: 'output_images', priceUsd: 0.04 }] };
+  const context: UnitBillingContext = {
+    sellerPeerId: 'a'.repeat(40),
+    provider: 'openai',
+    service: 'image',
+    serviceApiProtocol: 'openai-images',
+    unitLimits: { output_images: 1 },
+  };
+  const oneImage = { version: 1 as const, units: { output_images: '1' } };
+  const observed = { units: { output_images: 1 } };
+
+  it('accepts the buyer\'s price and one base unit of rounding above it', () => {
+    expect(validateUnitBillingUsage(model, context, oneImage, 40_000n, 1, observed)).toBe(40_000n);
+    expect(validateUnitBillingUsage(model, context, oneImage, 40_001n, 1, observed)).toBe(40_000n);
+  });
+
+  it('refuses two base units above the buyer\'s price', () => {
+    expect(() => validateUnitBillingUsage(model, context, oneImage, 40_002n, 1, observed))
+      .toThrow('Seller unit billing cost 40002 exceeds buyer estimate 40000');
+  });
+
+  it('refuses a positive cost for units that price to zero', () => {
+    expect(() => validateUnitBillingUsage(
+      model,
+      context,
+      { version: 1, units: { output_images: '0' } },
+      1n,
+      1,
+      { units: { output_images: 0 } },
+    )).toThrow('Positive unit billing cost recomputed to zero');
   });
 });

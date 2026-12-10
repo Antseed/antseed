@@ -209,6 +209,22 @@ export function unitUsageFromReport(report: UnitBillingUsageReportV1): UnitBilli
   return { units };
 }
 
+/**
+ * The most a seller may claim for work the buyer prices at `buyerCost` itself:
+ * that cost times `multiplier`, plus room for rounding. Announced prices travel
+ * as 32-bit floats while a seller prices with the values it configured, so an
+ * honest claim can round one base unit above the buyer's own figure, and a
+ * little more on a very large one. Nothing is acceptable for work the buyer
+ * prices at zero.
+ */
+export function maxAcceptableClaim(buyerCost: bigint, multiplier: number): bigint {
+  if (buyerCost <= 0n || !Number.isFinite(multiplier) || multiplier <= 0) return 0n;
+  const scaled = Math.ceil(Number(buyerCost) * multiplier);
+  // A finite but absurd multiplier can still overflow the product: fail closed.
+  if (!Number.isFinite(scaled)) return 0n;
+  return BigInt(scaled) + 1n + buyerCost / 10_000_000n;
+}
+
 export function validateUnitBillingUsage(
   model: UnitBillingModelV1,
   context: UnitBillingContext,
@@ -234,8 +250,7 @@ export function validateUnitBillingUsage(
     throw new Error('Positive unit billing cost recomputed to zero');
   }
 
-  const maxAcceptable = BigInt(Math.ceil(Number(buyerEstimate) * costToleranceMultiplier));
-  if (sellerCost > maxAcceptable) {
+  if (sellerCost > maxAcceptableClaim(buyerEstimate, costToleranceMultiplier)) {
     throw new Error(`Seller unit billing cost ${sellerCost} exceeds buyer estimate ${buyerEstimate}`);
   }
   return buyerEstimate;
