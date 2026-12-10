@@ -5003,6 +5003,64 @@ test('a translated stream flushes HTTP headers on start even before the seller s
   assert.equal(flushedBeforeFirstChunk, true)
 })
 
+test('a translated stream sends protocol keep-alives during a pause after SSE headers before the first seller event', async () => {
+  const peer = makePeer('a', ['openai'])
+  peer.providerServiceApiProtocols = { openai: { services: { 'model-a': ['openai-chat-completions'] } } }
+  const clientIdleTimeoutMs = 150
+  const proxy = makeBuyerProxyWithPeers([peer], [peer], null, undefined, undefined, undefined, { streamKeepAliveMs: 30 })
+
+  for (const [path, body, expectedHeartbeat, expectedEnd] of [
+    ['/v1/responses', { model: 'model-a', stream: true, input: 'hi' }, 'response.in_progress', 'response.completed'],
+    ['/v1/messages', { model: 'model-a', stream: true, max_tokens: 16, messages: [{ role: 'user', content: 'hi' }] }, 'ping', 'message_stop'],
+  ] as const) {
+    ;(proxy as any)._node.sendRequest = async () => { throw new Error('not buffered') }
+    ;(proxy as any)._node.sendRequestStream = async (
+      _peer: PeerInfo,
+      request: { requestId: string },
+      callbacks: { onResponseStart: (...args: unknown[]) => void; onResponseChunk: (chunk: unknown) => void },
+    ) => {
+      const headers = { 'content-type': 'text/event-stream' }
+      callbacks.onResponseStart({ requestId: request.requestId, statusCode: 200, headers, body: new Uint8Array() }, { streaming: true })
+      // Pause longer than the simulated client idle deadline BEFORE sending any seller SSE event.
+      await new Promise((resolve) => setTimeout(resolve, clientIdleTimeoutMs + 70))
+      const frame = (delta: Record<string, unknown>, finish: string | null = null) => Buffer.from(`data: ${JSON.stringify({
+        id: 'chatcmpl-late', object: 'chat.completion.chunk', model: 'model-a', choices: [{ index: 0, delta, finish_reason: finish }],
+      })}\n\n`)
+      callbacks.onResponseChunk({ requestId: request.requestId, data: frame({ role: 'assistant', content: 'Hi' }), done: false })
+      callbacks.onResponseChunk({ requestId: request.requestId, data: frame({}, 'stop'), done: false })
+      callbacks.onResponseChunk({ requestId: request.requestId, data: Buffer.from('data: [DONE]\n\n'), done: true })
+      return { requestId: request.requestId, statusCode: 200, headers, body: new Uint8Array() }
+    }
+
+    const res = makeProxyResponse()
+    const writes: number[] = []
+    res.flushHeaders = () => { writes.push(Date.now()) }
+    const write = res.write.bind(res)
+    res.write = (chunk) => {
+      writes.push(Date.now())
+      return write(chunk)
+    }
+    await (proxy as any)._handleRequest(makeProxyRequest({
+      path,
+      headers: { 'x-antseed-pin-peer': peer.peerId },
+      body,
+    }), res)
+
+    assert.equal(res.statusCode, 200)
+    const names = res.body.split('\n').filter((line) => line.startsWith('event: ')).map((line) => line.slice('event: '.length))
+    assert.ok(names.includes(expectedHeartbeat), `${path}: expected ${expectedHeartbeat} during pre-event pause, got ${names.join(', ')}`)
+    assert.equal(names.at(-1), expectedEnd)
+    const longestSilence = Math.max(...writes.slice(1).map((at, i) => at - writes[i]!))
+    assert.ok(longestSilence < clientIdleTimeoutMs, `${path}: longest silence ${longestSilence} ms exceeded ${clientIdleTimeoutMs} ms`)
+    if (path === '/v1/responses') {
+      assert.equal(names.filter((n) => n === 'response.created').length, 1)
+      const payloads = res.body.split('\n\n').filter((b) => b.includes('data: {')).map((b) => JSON.parse(b.split('data: ')[1]!))
+      const responseIds = new Set(payloads.filter((p) => p.response?.id).map((p) => p.response.id))
+      assert.equal(responseIds.size, 1, 'pre-event heartbeat and completion must share one response.id')
+    }
+  }
+})
+
 test('a tool call the output cap cut is reported cut, even when a chat seller calls it finished', async () => {
   const peer = makePeer('a', ['openai'])
   peer.providerServiceApiProtocols = { openai: { services: { 'model-a': ['openai-chat-completions'] } } }

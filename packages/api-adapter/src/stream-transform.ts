@@ -71,6 +71,8 @@ interface StreamTransformInternals {
   includeReasoning: boolean;
   /** The request's flattened namespace functions: a Responses client gets a call to one under its own name and namespace. */
   namespacedTools: NamespacedToolNames;
+  /** True for protocols whose tool arguments are always JSON text, so empty strings count as truncated. */
+  emptyArgumentsIncomplete: boolean;
 }
 
 interface ProtocolStreamNormalizer {
@@ -79,8 +81,8 @@ interface ProtocolStreamNormalizer {
 
 interface ProtocolStreamRenderer {
   render(events: CanonicalStreamEvent[], chunk: SerializedHttpResponseChunk): SerializedHttpResponseChunk[];
-  /** See `StreamingResponseAdapter.keepAlive`. */
-  keepAlive?(): Uint8Array | null;
+  /** See `StreamingResponseAdapter.keepAlive`. `streamStarted` is true once 2xx SSE headers were flushed. */
+  keepAlive?(streamStarted?: boolean): Uint8Array | null;
 }
 
 const ZERO_USAGE: ReportedUsage = { inputTokens: 0, outputTokens: 0, freshInputTokens: 0, cachedInputTokens: 0 };
@@ -106,41 +108,61 @@ export function createStreamingAdapter(
   const createRenderer = STREAM_RENDERERS[options.to];
   if (!createNormalizer || !createRenderer) return null;
 
-  const internals = {
+  const isChatSource = options.from === 'openai-chat-completions';
+  const internals: StreamTransformInternals = {
     fallbackModel: options.fallbackModel ?? null,
     includeReasoning: options.includeReasoning === true,
     namespacedTools: options.namespacedTools ?? {},
+    emptyArgumentsIncomplete: isChatSource,
   };
   const normalizer = createNormalizer(internals);
   const renderer = createRenderer(internals);
   // Only a Chat Completions server leaks think markup into the answer; other sellers' text is the answer.
-  const thinkMarkup = options.from === 'openai-chat-completions' ? createLeadingThinkMarkupFilter() : null;
+  const thinkMarkup = isChatSource ? createLeadingThinkMarkupFilter() : null;
 
+  let sseStarted = false;
   const renderKeepAlive = renderer.keepAlive;
   return {
-    adaptStart: makeStreamingStartResponse,
+    adaptStart(start) {
+      const adapted = makeStreamingStartResponse(start);
+      if (adapted.statusCode >= 200 && adapted.statusCode < 300) sseStarted = true;
+      return adapted;
+    },
     adaptChunk(chunk) {
       const fed = normalizer.feed(chunk);
-      const events = withCutToolCall(thinkMarkup ? withoutLeadingThinkMarkup(fed, thinkMarkup) : fed, options.maxOutputTokens);
+      const events = withCutToolCall(
+        thinkMarkup ? withoutLeadingThinkMarkup(fed, thinkMarkup) : fed,
+        options.maxOutputTokens,
+        isChatSource,
+      );
       return renderer.render(events, chunk);
     },
-    ...(renderKeepAlive ? { keepAlive: () => renderKeepAlive() } : {}),
+    ...(renderKeepAlive ? { keepAlive: () => renderKeepAlive(sseStarted) } : {}),
   };
 }
 
 /** The end of an answer, reported as cut by the cap when its seller called a tool call the cap cut finished (see `finishReasonWithCutToolCall`). */
-function withCutToolCall(events: CanonicalStreamEvent[], maxOutputTokens: number | null | undefined): CanonicalStreamEvent[] {
-  return events.map((event) => {
-    if (event.type !== 'response_done') return event;
+function withCutToolCall(
+  events: CanonicalStreamEvent[],
+  maxOutputTokens: number | null | undefined,
+  emptyArgumentsIncomplete = false,
+): CanonicalStreamEvent[] {
+  let out: CanonicalStreamEvent[] | null = null;
+  for (let i = 0; i < events.length; i++) {
+    const event = events[i]!;
+    if (event.type !== 'response_done') continue;
     const finishReason = finishReasonWithCutToolCall(
       event.finishReason,
       event.toolCalls.map((call) => call.arguments),
       event.usage.outputTokens,
       maxOutputTokens,
+      emptyArgumentsIncomplete,
     );
-    if (finishReason === event.finishReason) return event;
-    return { ...event, finishReason, inferredCut: true, ...(event.endTurn !== undefined ? { endTurn: responsesEndTurn(event.toolCalls.length, finishReason) } : {}) };
-  });
+    if (finishReason === event.finishReason) continue;
+    const updated = (out ??= events.slice());
+    updated[i] = { ...event, finishReason, inferredCut: true, ...(event.endTurn !== undefined ? { endTurn: responsesEndTurn(event.toolCalls.length, finishReason) } : {}) };
+  }
+  return out ?? events;
 }
 
 /**
@@ -826,9 +848,9 @@ function createAnthropicStreamRenderer(options: StreamTransformInternals): Proto
       }
       return [];
     },
-    // Anthropic's own keep-alive, which its API sends during a stream and its SDKs skip.
-    keepAlive() {
-      if (!messageStarted || messageStopped) return null;
+    // Anthropic's own keep-alive, which its API sends during a stream (even before message_start) and its SDKs skip.
+    keepAlive(streamStarted = false) {
+      if ((!messageStarted && !streamStarted) || messageStopped) return null;
       return encodeSseEvents([{ event: 'ping', data: { type: 'ping' } }]);
     },
   };
@@ -907,31 +929,38 @@ function createResponsesStreamRenderer(options: StreamTransformInternals): Proto
       const outputIndex = getToolOutputIndex(toolCall.index);
       items.push({
         index: outputIndex,
-        item: { type: 'function_call', id: openAIResponsesFunctionCallId(toolCall.id), call_id: toolCall.id, name: toolCall.name, ...namespaceOf(toolCall), arguments: toolCall.arguments, status: openAIResponsesItemStatus(ending, !inferredCut && lastWritten === toolCall.index, toolCall.arguments) },
+        item: { type: 'function_call', id: openAIResponsesFunctionCallId(toolCall.id), call_id: toolCall.id, name: toolCall.name, ...namespaceOf(toolCall), arguments: toolCall.arguments, status: openAIResponsesItemStatus(ending, !inferredCut && lastWritten === toolCall.index, toolCall.arguments, options.emptyArgumentsIncomplete) },
       });
     }
     return items.sort((a, b) => a.index - b.index);
   };
 
+  const inProgressResponse = (): Record<string, unknown> => ({
+    id: getResponseId(),
+    object: 'response',
+    model: responseModel,
+    status: 'in_progress',
+    created_at: createdAt,
+    output: [],
+    output_text: '',
+  });
+
   const ensureResponseCreated = (
     emitted: Array<{ event?: string; data: unknown | string }>,
     event: Extract<CanonicalStreamEvent, { type: 'response_start' }> | null,
   ): void => {
+    // Once response.created has been emitted (e.g. by a pre-event keep-alive), lock id and model so later
+    // seller frames cannot introduce a conflicting response ID mid-stream.
+    if (responseCreated) return;
     if (event) {
       if (event.id.length > 0) responseId = event.id;
       if (event.model.length > 0) responseModel = event.model;
     }
-    if (responseCreated) return;
+    if (!responseId) responseId = fallbackResponsesId(options.fallbackModel);
     responseCreated = true;
     pushEvent(emitted, 'response.created', {
       response: {
-        id: getResponseId(),
-        object: 'response',
-        model: responseModel,
-        status: 'in_progress',
-        created_at: createdAt,
-        output: [],
-        output_text: '',
+        ...inProgressResponse(),
         usage: openAIResponsesUsage(event?.usage ?? ZERO_USAGE),
       },
     });
@@ -1122,22 +1151,13 @@ function createResponsesStreamRenderer(options: StreamTransformInternals): Proto
       return [];
     },
     // `response.in_progress`: a Responses event that carries no output, which the openai SDK, Codex and pi-ai
-    // read without changing the answer. A comment line would not do: SSE parsers drop comments, so a client's
-    // idle timer never sees them.
-    keepAlive() {
-      if (!responseCreated || outputDone) return null;
+    // read without changing the answer. Once 2xx SSE headers have been flushed, the first heartbeat opens the
+    // stream with a locked fallback ID so pauses before the first seller frame still reset client idle timers.
+    keepAlive(streamStarted = false) {
+      if ((!responseCreated && !streamStarted) || outputDone) return null;
       const emitted: Array<{ event?: string; data: unknown | string }> = [];
-      pushEvent(emitted, 'response.in_progress', {
-        response: {
-          id: getResponseId(),
-          object: 'response',
-          model: responseModel,
-          status: 'in_progress',
-          created_at: createdAt,
-          output: [],
-          output_text: '',
-        },
-      });
+      if (!responseCreated) ensureResponseCreated(emitted, null);
+      pushEvent(emitted, 'response.in_progress', { response: inProgressResponse() });
       return encodeSseEvents(emitted);
     },
   };

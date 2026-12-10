@@ -39,8 +39,9 @@ export interface ServiceApiRequestTransformResult {
    */
   namespacedTools: NamespacedToolNames;
   /**
-   * The output cap the request set, or null. Pass it to `createStreamingAdapter` and `transformResponse`: an
-   * answer that used all of it and whose last tool call stops mid-value was cut, whatever the seller says.
+   * The output cap the request set, or null. Pass it to `createStreamingAdapter` and `transformResponse`:
+   * if the reply reaches the cap and any tool call's arguments are incomplete, the response adapters can
+   * infer a length stop when the seller reports `tool_calls`, `stop`, or no finish reason.
    */
   maxOutputTokens: number | null;
 }

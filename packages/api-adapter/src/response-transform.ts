@@ -67,9 +67,11 @@ export function transformResponse(
     requestedModel: options.fallbackModel ?? null,
   });
   // Only a Chat Completions server leaks think markup into the answer; other sellers' text is the answer.
+  const isChatSource = options.from === 'openai-chat-completions';
   const normalized = withCutToolCall(
-    options.from === 'openai-chat-completions' ? withoutLeadingThinkMarkup(read, options.fallbackModel ?? null) : read,
+    isChatSource ? { ...withoutLeadingThinkMarkup(read, options.fallbackModel ?? null), emptyArgumentsIncomplete: true } : read,
     options.maxOutputTokens,
+    isChatSource,
   );
   const { reasoning: _reasoning, reasoningModel: _reasoningModel, ...withoutReasoning } = normalized;
   const canonical: CanonicalLlmResponse = withNamespacedCalls(
@@ -142,13 +144,18 @@ function withoutLeadingThinkMarkup(response: CanonicalLlmResponse, requestedMode
 }
 
 /** The answer, reported as cut by the cap when its seller called a tool call the cap cut finished (see `finishReasonWithCutToolCall`). */
-function withCutToolCall(response: CanonicalLlmResponse, maxOutputTokens: number | null | undefined): CanonicalLlmResponse {
+function withCutToolCall(
+  response: CanonicalLlmResponse,
+  maxOutputTokens: number | null | undefined,
+  emptyArgumentsIncomplete = false,
+): CanonicalLlmResponse {
   const calls = response.output.filter((item) => item.type === 'function_call');
   const stopReason = finishReasonWithCutToolCall(
     response.stopReason,
     calls.map((call) => call.arguments),
     response.usage.outputTokens,
     maxOutputTokens,
+    emptyArgumentsIncomplete,
   );
   if (stopReason === response.stopReason) return response;
   return { ...response, stopReason, inferredCut: true, ...(response.endTurn !== undefined ? { endTurn: responsesEndTurn(calls.length, stopReason) } : {}) };

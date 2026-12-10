@@ -33,12 +33,10 @@ export interface LeadingThinkMarkupFilter {
 
 const LEADING_WHITESPACE = /^\s*/;
 /**
- * Matches inline prose right after an opening or closing think tag (e.g. `<think> is a tag name.</think>
- * describes markup`, `<think> and </think> wrap…`, `<think>example</think>.`) so literal explanations of the
- * tags stay visible answer text rather than being stripped as leaked reasoning. Quotes and backticks are
- * excluded so leaked thoughts opening with a quote or answers opening with a quote/code fence still strip.
+ * Matches inline prose right after a closing think tag (e.g. `<think> is a tag name.</think> describes markup`,
+ * `<think>example</think>.`, `</think> closes a thinking block.`) so literal explanations of the tags stay
+ * visible answer text rather than being stripped as leaked reasoning.
  */
-const INLINE_OPEN_PROSE = /^[ \t]+[a-z]/;
 const INLINE_CLOSE_PROSE = /^(?:[ \t]+[a-z]|[.,;:!?])/;
 
 /**
@@ -67,39 +65,45 @@ export function createLeadingThinkMarkupFilter(): LeadingThinkMarkupFilter {
   let searched = 0;
   // How many leading whitespace characters in `held` have already been scanned while in `start`.
   let leadingWs = 0;
-  // A closed leading block held while waiting to see whether answer text or a tool call follows.
-  // If the turn ends with nothing after it, the block was the answer's literal text and comes back whole.
-  let pendingBlock: { raw: string; reasoning: string; trailingWs: string } | null = null;
+  // A closed leading block or lone closing tag held while waiting to see whether inline prose follows.
+  // When the turn ends with nothing after it, a closed block (`keepAtEnd: true`) stays literal text,
+  // while a lone closing tag (`keepAtEnd: false`) is stripped.
+  let pendingTag: { raw: string; reasoning: string; trailingWs: string; keepAtEnd: boolean } | null = null;
 
   const flushPendingAsReasoning = (pieces: ThinkMarkupPiece[]): void => {
-    if (!pendingBlock) return;
-    if (pendingBlock.reasoning.length > 0) pieces.push({ kind: 'reasoning', text: pendingBlock.reasoning });
-    pendingBlock = null;
+    if (!pendingTag) return;
+    if (pendingTag.reasoning.length > 0) pieces.push({ kind: 'reasoning', text: pendingTag.reasoning });
+    pendingTag = null;
   };
 
   const afterTag = (rest: string, pieces: ThinkMarkupPiece[]): void => {
     state = 'afterTag';
-    const text = rest.replace(LEADING_WHITESPACE, '');
-    if (text.length === 0) {
-      if (pendingBlock) {
-        pendingBlock.trailingWs += rest;
-        if (pendingBlock.trailingWs.length > MAX_LEADING_WHITESPACE_CHARS) {
-          const ws = pendingBlock.trailingWs;
-          flushPendingAsReasoning(pieces);
-          state = 'text';
-          pieces.push({ kind: 'text', text: ws });
-        }
+    const leading = rest.match(LEADING_WHITESPACE)![0];
+    const text = rest.slice(leading.length);
+    if (pendingTag) {
+      const wsLen = pendingTag.trailingWs.length + leading.length;
+      if (wsLen > MAX_LEADING_WHITESPACE_CHARS) {
+        const out = pendingTag.trailingWs + rest;
+        flushPendingAsReasoning(pieces);
+        state = 'text';
+        if (out.length > 0) pieces.push({ kind: 'text', text: out });
+        return;
       }
+      if (text.length === 0) {
+        pendingTag.trailingWs += rest;
+        return;
+      }
+      if (INLINE_CLOSE_PROSE.test(pendingTag.trailingWs + rest)) {
+        const literal = pendingTag.raw + pendingTag.trailingWs + rest;
+        pendingTag = null;
+        state = 'text';
+        pieces.push({ kind: 'text', text: literal });
+        return;
+      }
+      flushPendingAsReasoning(pieces);
+    } else if (text.length === 0) {
       return;
     }
-    if (pendingBlock && (INLINE_OPEN_PROSE.test(pendingBlock.reasoning) || INLINE_CLOSE_PROSE.test(pendingBlock.trailingWs + rest))) {
-      const literal = pendingBlock.raw + pendingBlock.trailingWs + rest;
-      pendingBlock = null;
-      state = 'text';
-      pieces.push({ kind: 'text', text: literal });
-      return;
-    }
-    flushPendingAsReasoning(pieces);
     state = 'text';
     pieces.push({ kind: 'text', text });
   };
@@ -116,7 +120,7 @@ export function createLeadingThinkMarkupFilter(): LeadingThinkMarkupFilter {
       searched = 0;
       blockOpening = '';
       if (raw.length > 0) {
-        pendingBlock = { raw, reasoning, trailingWs: '' };
+        pendingTag = { raw, reasoning, trailingWs: '', keepAtEnd: true };
       } else if (reasoning.length > 0) {
         pieces.push({ kind: 'reasoning', text: reasoning });
       }
@@ -140,9 +144,11 @@ export function createLeadingThinkMarkupFilter(): LeadingThinkMarkupFilter {
       const start = held.slice(leadingWs);
       for (const tag of THINK_TAGS) {
         if (start.startsWith(`</${tag}>`)) {
+          pendingTag = { raw: held.slice(0, leadingWs + tag.length + 3), reasoning: '', trailingWs: '', keepAtEnd: false };
+          const rest = start.slice(tag.length + 3);
           held = '';
           leadingWs = 0;
-          afterTag(start.slice(tag.length + 3), pieces);
+          afterTag(rest, pieces);
           return;
         }
         if (start.startsWith(`<${tag}>`)) {
@@ -190,7 +196,7 @@ export function createLeadingThinkMarkupFilter(): LeadingThinkMarkupFilter {
         searched = 0;
         return text.length > 0 ? [{ kind: 'reasoning', text }] : [];
       }
-      if (state === 'afterTag' && pendingBlock) {
+      if (state === 'afterTag' && pendingTag) {
         const pieces: ThinkMarkupPiece[] = [];
         flushPendingAsReasoning(pieces);
         return pieces;
@@ -205,11 +211,11 @@ export function createLeadingThinkMarkupFilter(): LeadingThinkMarkupFilter {
       return [{ kind: 'text', text }];
     },
     end(turnEnded) {
-      if (state === 'afterTag' && pendingBlock) {
-        const block = pendingBlock;
-        pendingBlock = null;
-        if (turnEnded) return [{ kind: 'text', text: block.raw + block.trailingWs }];
-        return block.reasoning.length > 0 ? [{ kind: 'reasoning', text: block.reasoning }] : [];
+      if (state === 'afterTag' && pendingTag) {
+        const tag = pendingTag;
+        pendingTag = null;
+        if (turnEnded && tag.keepAtEnd) return [{ kind: 'text', text: tag.raw + tag.trailingWs }];
+        return tag.reasoning.length > 0 ? [{ kind: 'reasoning', text: tag.reasoning }] : [];
       }
       const open = state === 'block' || state === 'thinking';
       const asText = state === 'block' && turnEnded;

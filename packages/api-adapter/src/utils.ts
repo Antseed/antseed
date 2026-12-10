@@ -728,31 +728,35 @@ export function openAIResponsesItemStatus(
   ending: { status: 'completed' | 'incomplete' },
   writtenLast: boolean,
   toolArguments?: unknown,
+  emptyArgumentsIncomplete = false,
 ): 'completed' | 'incomplete' {
   if (ending.status === 'completed') return 'completed';
-  return writtenLast || !toolArgumentsWhole(toolArguments) ? 'incomplete' : 'completed';
+  return writtenLast || !toolArgumentsWhole(toolArguments, emptyArgumentsIncomplete) ? 'incomplete' : 'completed';
 }
 
 /**
  * The finish reason of an answer, corrected for a seller that calls an answer its output cap cut inside a tool
  * call finished (`tool_calls`, `stop`, or omitted): when the answer used the whole cap the request set and any
- * tool call's arguments stop mid-value, the cap cut it (`length`). Without a known cap nothing is guessed.
+ * tool call's arguments stop mid-value (or never began, for protocols where arguments are always JSON text),
+ * the cap cut it (`length`). Without a known cap nothing is guessed.
  */
 export function finishReasonWithCutToolCall(
   finishReason: string | null,
   toolArguments: readonly unknown[],
   outputTokens: number,
   maxOutputTokens: number | null | undefined,
+  emptyArgumentsIncomplete = false,
 ): string | null {
   if (finishReason !== 'tool_calls' && finishReason !== 'stop' && finishReason !== null) return finishReason;
   if (typeof maxOutputTokens !== 'number' || maxOutputTokens <= 0 || outputTokens < maxOutputTokens) return finishReason;
-  if (!toolArguments.some((args) => typeof args === 'string' && !toolArgumentsWhole(args))) return finishReason;
+  if (!toolArguments.some((args) => typeof args === 'string' && !toolArgumentsWhole(args, emptyArgumentsIncomplete))) return finishReason;
   return 'length';
 }
 
-/** Whether a tool call's arguments end where they should: none at all, or one whole JSON value. */
-function toolArgumentsWhole(args: unknown): boolean {
-  if (typeof args !== 'string' || args.trim() === '') return true;
+/** Whether a tool call's arguments end where they should: non-string, valid JSON, or empty when allowed. */
+function toolArgumentsWhole(args: unknown, emptyIsIncomplete = false): boolean {
+  if (typeof args !== 'string') return true;
+  if (args.trim() === '') return !emptyIsIncomplete;
   try {
     JSON.parse(args);
     return true;
@@ -912,7 +916,15 @@ export function createChatStreamParser(
   let seenId = false;
   let usage: ReportedUsage = { inputTokens: 0, outputTokens: 0, freshInputTokens: 0, cachedInputTokens: 0 };
   let finishReason: string | null = null;
-  const toolCalls = new Map<number, { id: string; name: string; arguments: string }>();
+  const toolCalls = new Map<number, { id: string; name: string; arguments: string; started: boolean }>();
+  const flushPendingToolCalls = () => {
+    for (const [idx, tc] of [...toolCalls.entries()].sort((a, b) => a[0] - b[0])) {
+      if (tc.started) continue;
+      tc.started = true;
+      callbacks.onToolCallStart(idx, tc.id, tc.name);
+      if (tc.arguments.length > 0) callbacks.onToolCallDelta(idx, tc.id, tc.arguments);
+    }
+  };
   // Upstream `index` -> our tool call slot. Some OpenAI-compatible upstreams
   // send parallel calls under one index (or none) and tell them apart only by
   // `id`: an id seen before resumes its call, a new one starts a new call
@@ -1022,18 +1034,22 @@ export function createChatStreamParser(
           const tcName = typeof fn.name === 'string' && fn.name.length > 0
             ? fn.name : (existing?.name ?? '');
           const argsDelta = typeof fn.arguments === 'string' ? fn.arguments : '';
-
-          if (!existing) {
-            callbacks.onToolCallStart(idx, tcId, tcName);
-          }
+          const nextArgs = (existing?.arguments ?? '') + argsDelta;
+          const wasStarted = existing?.started === true;
+          // Defer onToolCallStart until a name arrives so namespace lookups see the flattened name.
+          const started = wasStarted || tcName.length > 0;
 
           toolCalls.set(idx, {
             id: tcId,
             name: tcName,
-            arguments: (existing?.arguments ?? '') + argsDelta,
+            arguments: nextArgs,
+            started,
           });
 
-          if (argsDelta.length > 0) {
+          if (!wasStarted && started) {
+            callbacks.onToolCallStart(idx, tcId, tcName);
+            if (nextArgs.length > 0) callbacks.onToolCallDelta(idx, tcId, nextArgs);
+          } else if (wasStarted && argsDelta.length > 0) {
             callbacks.onToolCallDelta(idx, tcId, argsDelta);
           }
         }
@@ -1041,9 +1057,10 @@ export function createChatStreamParser(
 
       if (done) {
         flushHeldReasoning();
+        flushPendingToolCalls();
         const sorted = [...toolCalls.entries()]
           .sort((a, b) => a[0] - b[0])
-          .map(([index, tc]) => ({ index, ...tc }));
+          .map(([index, { id: callId, name, arguments: args }]) => ({ index, id: callId, name, arguments: args }));
         callbacks.onFinish({ id, model, usage, finishReason, toolCalls: sorted });
       }
     },

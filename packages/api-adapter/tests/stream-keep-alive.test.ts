@@ -143,3 +143,63 @@ describe('a chat seller that opens with only the assistant role, then pauses', (
     });
   }
 });
+
+describe('keep-alives after 2xx SSE headers before the first seller event', () => {
+  const start200 = { requestId: 'r', statusCode: 200, headers: { 'content-type': 'text/event-stream' }, body: new Uint8Array() };
+  const start500 = { requestId: 'r', statusCode: 500, headers: { 'content-type': 'application/json' }, body: new Uint8Array() };
+
+  it('opens a Responses stream with a locked response ID on the first heartbeat and keeps it consistent through completion', () => {
+    const adapter = adapterFor('openai-responses');
+    expect(keepAlive(adapter)).toBeNull();
+    adapter.adaptStart(start200);
+    const firstHb = keepAlive(adapter)!;
+    const secondHb = keepAlive(adapter)!;
+    expect(firstHb).not.toBeNull();
+    expect(secondHb).not.toBeNull();
+
+    let sse = firstHb + secondHb;
+    sse += feed(adapter, frame({ role: 'assistant', content: 'Hello.' }));
+    sse += feed(adapter, frame({}, 'stop'));
+    sse += feed(adapter, 'data: [DONE]\n\n', true);
+
+    const all = events(sse);
+    expect(all.filter((e) => e.event === 'response.created')).toHaveLength(1);
+    expect(all.filter((e) => e.event === 'response.in_progress')).toHaveLength(2);
+    const createdId = all.find((e) => e.event === 'response.created')!.data.response.id;
+    for (const ev of all.filter((e) => e.data.response)) {
+      expect(ev.data.response.id).toBe(createdId);
+    }
+    expect(all.map((e) => e.data.sequence_number)).toEqual(all.map((_, i) => i));
+    expect(all.at(-1)!.event).toBe('response.completed');
+    expect(all.at(-1)!.data.response.output_text).toBe('Hello.');
+    expect(keepAlive(adapter)).toBeNull();
+  });
+
+  it('sends Anthropic ping before message_start and preserves the seller id/model when message_start arrives', () => {
+    const adapter = adapterFor('anthropic-messages');
+    expect(keepAlive(adapter)).toBeNull();
+    adapter.adaptStart(start200);
+    const hb = keepAlive(adapter)!;
+    expect(hb).toBe('event: ping\ndata: {"type":"ping"}\n\n');
+
+    let sse = hb;
+    sse += feed(adapter, frame({ role: 'assistant', content: 'Hello.' }));
+    sse += feed(adapter, frame({}, 'stop'));
+    sse += feed(adapter, 'data: [DONE]\n\n', true);
+
+    const all = events(sse);
+    expect(all[0]!.event).toBe('ping');
+    const start = all.find((e) => e.event === 'message_start')!;
+    expect(start.data.message).toMatchObject({ id: 'chatcmpl-k', model: 'example-model' });
+    expect(all.at(-1)!.event).toBe('message_stop');
+    expect(keepAlive(adapter)).toBeNull();
+  });
+
+  it('does not send keep-alives after a non-2xx start response', () => {
+    for (const to of ['openai-responses', 'anthropic-messages'] as ServiceApiProtocol[]) {
+      const adapter = adapterFor(to);
+      adapter.adaptStart(start500);
+      expect(keepAlive(adapter)).toBeNull();
+    }
+  });
+});

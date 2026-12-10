@@ -250,6 +250,59 @@ describe('a tool call the cap cut, which the seller calls finished', () => {
     expect(statusesById(buffered.output)).toEqual({ call_1: 'incomplete', call_2: 'completed' });
   });
 
+  it('is reported as cut by the cap when a Chat tool call has empty or whitespace arguments at the cap, while preserving native empty Messages inputs', () => {
+    for (const emptyArgs of ['', '   ']) {
+      expect(bufferedWithCap(answer(emptyArgs, 600), 600)).toMatchObject({
+        status: 'incomplete', incomplete_details: { reason: 'max_output_tokens' }, end_turn: false,
+        output: [{ type: 'function_call', status: 'incomplete' }],
+      });
+      const streamed = streamedWithCap(frames(emptyArgs, 600), 600);
+      expect(streamed).toMatchObject({
+        event: 'response.incomplete', status: 'incomplete', incomplete_details: { reason: 'max_output_tokens' }, end_turn: false,
+        output: [{ type: 'function_call', status: 'incomplete' }],
+      });
+    }
+
+    // Parallel call cut before its first argument byte while a sibling is complete marks only the empty call incomplete.
+    const parallelEmpty = [
+      frame({ role: 'assistant', tool_calls: [{ index: 0, id: 'call_1', type: 'function', function: { name: 'write', arguments: '' } }] }),
+      frame({ tool_calls: [{ index: 1, id: 'call_2', type: 'function', function: { name: 'write', arguments: '{"path":"b"}' } }] }),
+      frame({}, 'tool_calls'),
+      `data: ${JSON.stringify({ id: 'chatcmpl-c', model: 'example-model', choices: [], usage: { prompt_tokens: 9, completion_tokens: 600 } })}\n\n`,
+    ];
+    const parallelStream = streamedWithCap(parallelEmpty, 600);
+    expect(parallelStream).toMatchObject({ event: 'response.incomplete', status: 'incomplete', incomplete_details: { reason: 'max_output_tokens' } });
+    expect(Object.fromEntries(parallelStream.output.map((item: Json) => [item.call_id, item.status]))).toEqual({ call_1: 'incomplete', call_2: 'completed' });
+
+    // Under the cap, an empty Chat argument string is untouched.
+    expect(bufferedWithCap(answer('', 200), 600)).toMatchObject({ status: 'completed' });
+    expect(streamedWithCap(frames('', 200), 600)).toMatchObject({ event: 'response.completed' });
+
+    // A Messages seller's native empty tool_use input ({}, with no input_json_delta) remains completed at the cap.
+    const msgAdapter = createStreamingAdapter({ from: MESSAGES, to: RESPONSES, fallbackModel: 'example-model', maxOutputTokens: 600 })!;
+    const msgSse = [
+      `event: message_start\ndata: ${JSON.stringify({ type: 'message_start', message: { id: 'msg_e', model: 'example-model', usage: { input_tokens: 5, output_tokens: 0 } } })}\n\n`,
+      `event: content_block_start\ndata: ${JSON.stringify({ type: 'content_block_start', index: 0, content_block: { type: 'tool_use', id: 'tu_1', name: 'ping', input: {} } })}\n\n`,
+      `event: content_block_stop\ndata: ${JSON.stringify({ type: 'content_block_stop', index: 0 })}\n\n`,
+      `event: message_delta\ndata: ${JSON.stringify({ type: 'message_delta', delta: { stop_reason: 'tool_use' }, usage: { output_tokens: 600 } })}\n\n`,
+      `event: message_stop\ndata: ${JSON.stringify({ type: 'message_stop' })}\n\n`,
+    ].join('');
+    const msgOut = msgAdapter.adaptChunk({ requestId: 'r', data: encoder.encode(msgSse), done: true }).map((c) => decoder.decode(c.data)).join('');
+    expect(lastResponseEvent(sseEvents(msgOut))).toMatchObject({ event: 'response.completed' });
+    const msgBuffered = JSON.parse(decoder.decode(transformResponse(
+      {
+        requestId: 'r', statusCode: 200, headers: { 'content-type': 'application/json' },
+        body: encoder.encode(JSON.stringify({
+          id: 'msg_e', type: 'message', role: 'assistant', model: 'example-model',
+          content: [{ type: 'tool_use', id: 'tu_1', name: 'ping', input: {} }],
+          stop_reason: 'tool_use', usage: { input_tokens: 5, output_tokens: 600 },
+        })),
+      },
+      { from: MESSAGES, to: RESPONSES, fallbackModel: 'example-model', maxOutputTokens: 600 },
+    )!.body)) as Json;
+    expect(msgBuffered).toMatchObject({ status: 'completed', output: [{ type: 'function_call', status: 'completed' }] });
+  });
+
   it('stays finished when its arguments are whole, when it stayed under the cap, or when no cap was set', () => {
     expect(bufferedWithCap(answer('{"path":"a"}', 600), 600)).toMatchObject({ status: 'completed' });
     expect(bufferedWithCap(answer('{"path":', 200), 600)).toMatchObject({ status: 'completed' });

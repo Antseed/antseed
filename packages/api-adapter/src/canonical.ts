@@ -186,6 +186,8 @@ export interface CanonicalLlmResponse {
   stopReason: string | null;
   /** True when `stopReason` was promoted to `'length'` from a truncated tool call rather than an explicit cap stop. */
   inferredCut?: boolean;
+  /** True for protocols whose tool call arguments are always JSON text, so empty strings indicate truncation. */
+  emptyArgumentsIncomplete?: boolean;
   endTurn?: boolean;
   /** The model's reasoning beside its answer: a chat model's `reasoning_content`, or a Messages model's `thinking`. */
   reasoning?: string;
@@ -923,7 +925,7 @@ export function renderCanonicalResponseToOpenAIResponsesBody(response: Canonical
       name: item.name,
       ...(item.namespace ? { namespace: item.namespace } : {}),
       arguments: stringifyToolArguments(item.arguments),
-      status: openAIResponsesItemStatus(ending, markLast && item === last, item.arguments),
+      status: openAIResponsesItemStatus(ending, markLast && item === last, item.arguments, response.emptyArgumentsIncomplete === true),
     });
   }
 

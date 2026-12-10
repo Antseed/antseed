@@ -254,6 +254,31 @@ describe('a chat seller\'s calls to flattened namespace tools, returned to a Res
     expect(argsDone).toEqual(['spawn_agent', 'wait_agent', 'spawn_agent', 'unknown_tool']);
   });
 
+  it('restores the tool\'s own name and namespace when the id arrives in an earlier delta than the flattened name', () => {
+    const adapter = createStreamingAdapter({ from: 'openai-chat-completions', to: 'openai-responses', namespacedTools })!;
+    const frame = (delta: Json, finish: string | null = null) => `data: ${JSON.stringify({ id: 'chatcmpl-n', model: 'm', choices: [{ index: 0, delta, finish_reason: finish }] })}\n\n`;
+    let sse = '';
+    const feed = (data: string, done = false) => {
+      for (const out of adapter.adaptChunk({ requestId: 'r', data: encoder.encode(data), done })) sse += decoder.decode(out.data);
+    };
+    feed(frame({ role: 'assistant' }));
+    feed(frame({ tool_calls: [{ index: 0, id: 'call_1', type: 'function', function: { name: '', arguments: '{"mes' } }] }));
+    feed(frame({ tool_calls: [{ index: 0, function: { name: 'multi_agent_v1__spawn_agent', arguments: 'sage":"hi"}' } }] }));
+    feed(frame({}, 'tool_calls'));
+    feed('data: [DONE]\n\n', true);
+
+    const events = sseEvents(sse);
+    const added = events.filter((e) => e.event === 'response.output_item.added').map((e) => e.data.item);
+    expect(callsOf(added)).toEqual([{ call_id: 'call_1', name: 'spawn_agent', namespace: 'multi_agent_v1', arguments: '' }]);
+    expect(callsOf(events.filter((e) => e.event === 'response.output_item.done').map((e) => e.data.item))).toEqual([
+      { call_id: 'call_1', name: 'spawn_agent', namespace: 'multi_agent_v1', arguments: '{"message":"hi"}' },
+    ]);
+    const completed = events.find((e) => e.event === 'response.completed')!.data.response;
+    expect(callsOf(completed.output)).toEqual([
+      { call_id: 'call_1', name: 'spawn_agent', namespace: 'multi_agent_v1', arguments: '{"message":"hi"}' },
+    ]);
+  });
+
   const chatAnswer = {
     id: 'chatcmpl-n',
     object: 'chat.completion',
