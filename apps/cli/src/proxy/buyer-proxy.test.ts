@@ -8112,6 +8112,26 @@ test('a translated Responses stream with only a hosted tool call does not penali
   assert.equal(sellerHealthOf(proxy, cheap, clock.now())?.failures ?? 0, 0)
   assert.equal(sellerHealthOf(proxy, cheap, clock.now())?.successes ?? 0, 1)
   assert.deepEqual(results, [{ done: true, outcome: 'incomplete-client-answer', reason: 'empty' }])
+
+  // Buffered twin: a JSON Responses reply with only a hosted tool call preserves incomplete-client attribution without blaming the seller.
+  ;(proxy as any)._node.sendRequest = async (_peer: PeerInfo, request: SerializedHttpRequest) => jsonResponse(request.requestId, 200, {
+    id: 'resp_ws_buf', object: 'response', model: 'gpt-5', status: 'completed',
+    output: [{ type: 'web_search_call', id: 'ws_1', status: 'completed' }],
+    usage: { input_tokens: 5, output_tokens: 2 },
+  })
+  const bufferedRes = await invokeProxy(proxy, makeProxyRequest({
+    path: '/v1/messages',
+    headers: { 'anthropic-version': '2023-06-01' },
+    body: { model: 'gpt-5', max_tokens: 100, messages: [{ role: 'user', content: 'search' }] },
+  }))
+  assert.equal(bufferedRes.statusCode, 200)
+  assert.deepEqual(routerResults, [true, true])
+  assert.equal(sellerHealthOf(proxy, cheap, clock.now())?.failures ?? 0, 0)
+  assert.equal(sellerHealthOf(proxy, cheap, clock.now())?.successes ?? 0, 2)
+  assert.deepEqual(results, [
+    { done: true, outcome: 'incomplete-client-answer', reason: 'empty' },
+    { done: true, outcome: 'incomplete-client-answer', reason: 'empty' },
+  ])
 })
 
 test('a refusal is an answer: not retried and not counted against the seller', async () => {

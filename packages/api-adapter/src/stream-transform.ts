@@ -504,7 +504,7 @@ function createResponsesStreamNormalizer(options: StreamTransformInternals): Pro
 
         if (type === 'response.output_item.done') {
           const item = objectValue(data.item);
-          if (typeof item.type === 'string') {
+          if (item.type === 'message' || item.type === 'function_call') {
             const outputIndex = typeof data.output_index === 'number' ? data.output_index : doneItems.size;
             doneItems.set(outputIndex, item);
           }
