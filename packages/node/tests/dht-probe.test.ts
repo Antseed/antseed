@@ -303,6 +303,24 @@ describe('DHTNode.probeReachability', () => {
       nodes: { toArray: () => [{ host: '198.51.100.10', port: 6881 }] },
     };
     expect(await buyer.probeReachability({ timeoutMs: 40, publicOnly: true })).toBe('offline');
+
+    // A ping that was queued at submission and leaves the queue just before the deadline
+    // without completing must stay 'indeterminate', not 'offline'.
+    const latePending: unknown[] = [];
+    (buyer as any).dht = {
+      toJSON: () => ({ nodes: [{ host: '198.51.100.10', port: 6881 }] }),
+      _rpc: { pending: latePending },
+      _sendPing: (node: { host: string; port: number }, cb: (err: Error | null) => void) => {
+        latePending.push([node, { q: 'ping' }, cb]);
+      },
+      destroy: (cb?: () => void) => cb?.(),
+      nodes: { toArray: () => [{ host: '198.51.100.10', port: 6881 }] },
+    };
+    const lateProbe = buyer.probeReachability({ timeoutMs: 50, publicOnly: true });
+    setTimeout(() => {
+      latePending.shift();
+    }, 15);
+    expect(await lateProbe).toBe('indeterminate');
   });
 
   it('treats local TCP socket errors like EMFILE and EACCES as indeterminate while ENETUNREACH confirms offline', async () => {
@@ -372,16 +390,38 @@ describe('DHTNode.probeReachability', () => {
     expect(connectSpy).not.toHaveBeenCalled();
   });
 
-  it('AntseedNode.getPeerRemoteAddress returns the connected socket remoteAddress and probeConnectivity reports onOnline host', async () => {
+  it('AntseedNode.getPeerRemoteAddress isolates default vs named/removed identities and probeConnectivity isolates throwing onOnline observers', async () => {
     const node = new AntseedNode({ role: 'buyer' });
     const peerId = toPeerId('a'.repeat(40));
     expect(node.getPeerRemoteAddress(peerId)).toBeNull();
-    expect(node.getPeerRemoteAddress(peerId, 'removed-workspace')).toBeNull();
     (node as any)._connectionManager = {
       getConnection: (id: string) => (id === peerId ? { remoteAddress: '192.168.1.25' } : undefined),
     };
+    (node as any)._buyerIdentities.set('workspace-a', {
+      getPeerRemoteAddress: (id: string) => (id === peerId ? '203.0.113.42' : null),
+    });
     expect(node.getPeerRemoteAddress(peerId)).toBe('192.168.1.25');
+    expect(node.getPeerRemoteAddress(peerId, 'workspace-a')).toBe('203.0.113.42');
+    expect(node.getPeerRemoteAddress(peerId, 'removed-workspace')).toBeNull();
 
+    // Throwing onOnline observer on UDP DHT pong must still resolve 'online'.
+    const buyer = await startNode('0');
+    await new Promise<void>((resolve) => (buyer as any).dht.destroy(() => resolve()));
+    (buyer as any).dht = {
+      toJSON: () => ({ nodes: [{ host: '198.51.100.10', port: 6881 }] }),
+      _sendPing: (target: { host: string; port: number }, cb: (err: Error | null, pong?: { id: Buffer; host: string; port: number }) => void) => {
+        queueMicrotask(() => cb(null, { id: Buffer.alloc(20), host: target.host, port: target.port }));
+      },
+      destroy: (cb?: () => void) => cb?.(),
+      nodes: { toArray: () => [{ host: '198.51.100.10', port: 6881 }] },
+    };
+    expect(await buyer.probeReachability({
+      timeoutMs: 100,
+      publicOnly: true,
+      onOnline: () => { throw new Error('observer failed'); },
+    })).toBe('online');
+
+    // TCP fallback reports responding host and isolates throwing onOnline observer.
     (node as any)._dht = { probeReachability: vi.fn(async () => 'offline' as const) };
     (node as any)._connectTcp = () => {
       const sock = Object.assign(new EventEmitter(), {
@@ -399,5 +439,12 @@ describe('DHTNode.probeReachability', () => {
       onOnline: (host) => responders.push(host),
     })).toBe('online');
     expect(responders).toEqual(['198.51.100.20']);
+
+    expect(await node.probeConnectivity({
+      timeoutMs: 100,
+      publicOnly: true,
+      fallbackTcpEndpoints: [{ host: '198.51.100.20', port: 7001 }],
+      onOnline: () => { throw new Error('tcp observer failed'); },
+    })).toBe('online');
   });
 });

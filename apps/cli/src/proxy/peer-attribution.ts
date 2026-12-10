@@ -205,6 +205,17 @@ type SuppressionRecord<Reason extends AttributionSuppressionReason> = {
   reason: Reason
 }
 
+/** Insert or refresh `key` as the most recent entry in a bounded Map, evicting the oldest entries past `maxEntries`. */
+export function setMostRecent<K, V>(map: Map<K, V>, key: K, value: V, maxEntries: number): void {
+  map.delete(key)
+  map.set(key, value)
+  while (map.size > maxEntries) {
+    const oldest = map.keys().next()
+    if (oldest.done) break
+    map.delete(oldest.value)
+  }
+}
+
 export class PeerAttributionTracker {
   private _lastAnySuccessAt = 0
   private _lastProbeSuccess: { at: number; host?: string } | null = null
@@ -212,7 +223,7 @@ export class PeerAttributionTracker {
   private _recentFailures: FailureMark[] = []
   private _suspendSuppression: SuppressionRecord<'suspend-detected'> | null = null
   private _remoteSuppression: SuppressionRecord<ExternalOutageReason | 'correlated-failure'> | null = null
-  private _lanSuppression: SuppressionRecord<'correlated-failure'> | null = null
+  private _lanSuppression: SuppressionRecord<'network-interface-down' | 'correlated-failure'> | null = null
   private _loopbackSuppression: SuppressionRecord<'correlated-failure'> | null = null
   private _lastSuppressedBy: AttributionSuppressionReason | null = null
   private _lastHeartbeatAt: number | null = null
@@ -220,25 +231,18 @@ export class PeerAttributionTracker {
   /**
    * Record proof of reachability. Any peer response establishes that the buyer
    * can reach that peer over P2P. A public response (`external: true`) also
-   * supplies external connectivity evidence; it does not independently
-   * establish DHT, RPC, or wallet health. Non-external responses vouch for
-   * other non-external peers without clearing external-outage suppression or
-   * proving external connectivity.
+   * supplies external connectivity evidence and clears external outage
+   * suppression; a LAN response (`!loopback && !external`) clears stale OS
+   * link-down suppression for the LAN domain without proving external internet
+   * reachability; a loopback response clears neither.
    */
   recordSuccess(
     peerId: string,
     now: number,
-    { external = true }: { external?: boolean } = {},
+    { external = true, loopback = false }: { external?: boolean; loopback?: boolean } = {},
   ): void {
-    // Re-insert so map order stays least-recently-successful first.
-    this._lastSuccessByPeer.delete(peerId)
-    this._lastSuccessByPeer.set(peerId, { at: now, external })
-    while (this._lastSuccessByPeer.size > MAX_TRACKED_SUCCESS_PEERS) {
-      const oldest = this._lastSuccessByPeer.keys().next()
-      if (oldest.done) break
-      this._lastSuccessByPeer.delete(oldest.value)
-    }
-    this._recordConnectivitySuccess(now, external)
+    setMostRecent(this._lastSuccessByPeer, peerId, { at: now, external }, MAX_TRACKED_SUCCESS_PEERS)
+    this._recordConnectivitySuccess(now, { clearsExternalOutage: external, clearsLanLinkDown: !loopback })
   }
 
   /**
@@ -249,7 +253,7 @@ export class PeerAttributionTracker {
   recordProbeSuccess(now: number, respondedHost?: string): void {
     const normalized = normalizePeerHost(respondedHost)
     this._lastProbeSuccess = normalized ? { at: now, host: normalized } : { at: now }
-    this._recordConnectivitySuccess(now, true)
+    this._recordConnectivitySuccess(now, { clearsExternalOutage: true, clearsLanLinkDown: true })
   }
 
   /**
@@ -284,6 +288,9 @@ export class PeerAttributionTracker {
       return { rollbackPeerIds: [], rollbackFrom: untrustedFrom }
     }
     this._remoteSuppression = { until: now + CORRELATION_SUPPRESSION_MS, reason }
+    if (reason === 'network-interface-down') {
+      this._lanSuppression = { until: now + CORRELATION_SUPPRESSION_MS, reason: 'network-interface-down' }
+    }
     this._lastSuppressedBy = reason
 
     const rollbackSet = new Set<string>()
@@ -463,7 +470,10 @@ export class PeerAttributionTracker {
    * suppression and connectivity evidence; when omitted (diagnostics), requires
    * no suppression active in either domain.
    */
-  isBuyerHealthy(now: number, options?: { loopback?: boolean; external?: boolean; peerHost?: string }): boolean {
+  isBuyerHealthy(
+    now: number,
+    options?: { loopback?: boolean; external?: boolean; peerId?: string; peerHost?: string },
+  ): boolean {
     if (options?.loopback === undefined && options?.external === undefined) {
       return this._activeSuppression(now) === null
         && this._lastAnySuccessAt > 0
@@ -478,7 +488,7 @@ export class PeerAttributionTracker {
       return false
     }
     return this._hasConnectivityProof(
-      null,
+      options.peerId ?? null,
       now,
       CORROBORATION_WINDOW_MS,
       loopback || !external,
@@ -501,13 +511,6 @@ export class PeerAttributionTracker {
         ? this._remoteSuppression
         : null
     }
-    if (
-      this._remoteSuppression
-      && now < this._remoteSuppression.until
-      && this._remoteSuppression.reason === 'network-interface-down'
-    ) {
-      return this._remoteSuppression
-    }
     return this._lanSuppression && now < this._lanSuppression.until
       ? this._lanSuppression
       : null
@@ -528,7 +531,10 @@ export class PeerAttributionTracker {
     return active
   }
 
-  private _recordConnectivitySuccess(now: number, clearsExternalOutage: boolean): void {
+  private _recordConnectivitySuccess(
+    now: number,
+    { clearsExternalOutage, clearsLanLinkDown }: { clearsExternalOutage: boolean; clearsLanLinkDown: boolean },
+  ): void {
     if (now > this._lastAnySuccessAt) this._lastAnySuccessAt = now
     if (
       clearsExternalOutage
@@ -538,6 +544,10 @@ export class PeerAttributionTracker {
       const reason = this._remoteSuppression.reason
       this._remoteSuppression = null
       this._recentFailures = this._recentFailures.filter((m) => !isOutageTransportMark(m, reason))
+    }
+    if (clearsLanLinkDown && this._lanSuppression?.reason === 'network-interface-down') {
+      this._lanSuppression = null
+      this._recentFailures = this._recentFailures.filter((m) => !(m.transport && !m.loopback && !m.external))
     }
   }
 

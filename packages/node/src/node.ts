@@ -33,6 +33,7 @@ import {
   beginProbe,
   isPublicProbeIP,
   normalizeProbeTimeoutMs,
+  notifyProbeOnline,
   type ConnectivityProbeResult,
   type DHTNodeConfig,
   type DHTPeerEndpoint,
@@ -920,7 +921,7 @@ export class AntseedNode extends EventEmitter {
         sockets.add(socket);
         attempted += 1;
         socket.once("connect", () => {
-          if (!isSettled()) onOnline?.(target.host);
+          if (!isSettled()) notifyProbeOnline(onOnline, target.host);
           finish("online");
         });
         socket.once("error", (err: NodeJS.ErrnoException) => {

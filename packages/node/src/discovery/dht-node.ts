@@ -40,6 +40,18 @@ export function normalizeProbeTimeoutMs(
     : defaultMs;
 }
 
+export function notifyProbeOnline(
+  onOnline: ((host: string) => void) | undefined,
+  host: string,
+): void {
+  if (!onOnline) return;
+  try {
+    onOnline(host);
+  } catch {
+    // Observer errors must never prevent a successful probe from settling online.
+  }
+}
+
 export function beginProbe(
   activeProbes: Set<() => void>,
   timeoutMs: number,
@@ -663,16 +675,13 @@ export class DHTNode {
     const pendingQueue = Array.isArray(rpc?.pending) ? rpc.pending : null;
     const queuedEntries: unknown[] = [];
     let dispatchedImmediately = 0;
-    const hasDispatchedPing = (): boolean => {
-      if (dispatchedImmediately > 0) return true;
-      if (!pendingQueue || queuedEntries.length === 0) return false;
-      return queuedEntries.some((entry) => !pendingQueue.includes(entry));
-    };
+    let completedFailure = false;
+    const hasReliableOfflineEvidence = (): boolean => dispatchedImmediately > 0 || completedFailure;
 
     const { promise, finish, isSettled } = beginProbe(
       this.activeProbes,
       timeoutMs,
-      () => (hasDispatchedPing() ? "offline" : "indeterminate"),
+      () => (hasReliableOfflineEvidence() ? "offline" : "indeterminate"),
       () => {
         if (!pendingQueue || queuedEntries.length === 0) return;
         for (const entry of queuedEntries) {
@@ -691,13 +700,14 @@ export class DHTNode {
           callbackRan = true;
           if (isSettled()) return;
           if (!err && pong) {
-            options.onOnline?.(pong.host ?? target.host);
+            notifyProbeOnline(options.onOnline, pong.host ?? target.host);
             finish("online");
             return;
           }
+          completedFailure = true;
           remaining -= 1;
           if (remaining <= 0) {
-            finish(dispatchedImmediately > 0 || callbackRan || hasDispatchedPing() ? "offline" : "indeterminate");
+            finish("offline");
           }
         });
         if (!callbackRan && pendingQueue && pendingBefore >= 0 && pendingQueue.length > pendingBefore) {
@@ -710,7 +720,7 @@ export class DHTNode {
       }
     }
     if (!isSettled() && remaining <= 0) {
-      finish(hasDispatchedPing() ? "offline" : "indeterminate");
+      finish(hasReliableOfflineEvidence() ? "offline" : "indeterminate");
     }
     return promise;
   }

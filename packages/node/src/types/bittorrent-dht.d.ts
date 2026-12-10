@@ -25,9 +25,7 @@ declare module "bittorrent-dht" {
     ): void;
     /** Internal k-rpc state exposed by bittorrent-dht for slot-contention checks. */
     _rpc?: {
-      concurrency?: number;
       pending?: unknown[];
-      socket?: { inflight?: number };
     };
     toJSON(): { nodes: Array<{ host: string; port: number }> };
   }

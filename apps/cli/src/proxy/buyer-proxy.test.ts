@@ -8787,7 +8787,7 @@ test('idle buyer (>10 min) probes online, replays dead seller failure once, dedu
     invokeProxy(proxy, makeProxyRequest({ headers: { 'x-antseed-pin-peer': a.peerId } })),
   ])
   assert.equal(probe.calls, 1)
-  assert.equal((proxy as any)._pendingProbeReplay.size, 1, 'concurrent failures on A should deduplicate to one replay entry')
+  assert.equal((proxy as any)._activeConnectivityProbe?.pendingReplays.size, 1, 'concurrent failures on A should deduplicate to one replay entry')
   assert.equal(healthOf(proxy, a)?.failureStreak, 0)
 
   await probe.finish('online')
@@ -9865,6 +9865,243 @@ test('external Gate 1b correlated-failure mid-probe discards deferred sellerHeal
     assert.equal(healthOf(proxy, peer)?.failureStreak ?? 0, 0, 'Gate 1b must roll back peerHealth')
     assert.equal(sellerHealthOf(proxy, peer, clock.now())?.failures ?? 0, 0, 'Gate 1b mid-probe must drop deferred sellerHealth penalties')
   }
+})
+
+test('confirmed offline probe rolls back sellerHealth transport penalties written just before the probe started while preserving prior HTTP 503 penalties', async () => {
+  const clock = makeTestClock()
+  const pubA = makeConnectivityPeer('a', '203.0.113.10:6881', 95)
+  const pubB = makeConnectivityPeer('b', '203.0.113.11:6881', 90)
+  const probe = makeControlledProbe()
+  const proxy = makeConnectivityProxy([pubA, pubB], clock, {
+    hasExternalNetworkInterface: () => true,
+    probeConnectivity: probe.probeConnectivity,
+  })
+  // Fresh public corroboration (<10s) skips probing on the first transport failure,
+  // writing immediately to both peerHealth and sellerHealth.
+  ;(proxy as any)._rememberSuccessfulPeer('f'.repeat(40))
+  clock.advance(2_000)
+  ;(proxy as any)._node.sendRequest = async () => { throw new Error('Request timed out') }
+  await invokeProxy(proxy, makeProxyRequest({ headers: { 'x-antseed-pin-peer': pubA.peerId } }))
+  assert.equal(probe.calls, 0, 'fresh proof (<10s) should skip probing on first failure')
+  assert.equal(healthOf(proxy, pubA)?.failureStreak, 1)
+  assert.ok((sellerHealthOf(proxy, pubA, clock.now())?.failures ?? 0) > 0)
+
+  // 9s later (11s after corroboration, still within the 15s outage rollback lookback),
+  // pubB fails and starts a probe that confirms 'offline'.
+  clock.advance(9_000)
+  await invokeProxy(proxy, makeProxyRequest({ headers: { 'x-antseed-pin-peer': pubB.peerId } }))
+  assert.equal(probe.calls, 1)
+  await probe.finish('offline')
+
+  assert.equal(healthOf(proxy, pubA)?.failureStreak ?? 0, 0, 'offline probe must roll back earlier peerHealth penalty')
+  assert.equal(sellerHealthOf(proxy, pubA, clock.now())?.failures ?? 0, 0, 'offline probe must also roll back earlier sellerHealth transport penalty')
+  assert.equal(healthOf(proxy, pubB)?.failureStreak ?? 0, 0)
+  assert.equal(sellerHealthOf(proxy, pubB, clock.now())?.failures ?? 0, 0)
+})
+
+test('LAN-only pool cools down a LAN seller returning 503s immediately after Wi-Fi reconnects from network-interface-down', async () => {
+  const clock = makeTestClock()
+  const lanFailing = makeConnectivityPeer('a', '192.168.1.10:6881', 95)
+  const lanHealthy = makeConnectivityPeer('b', '192.168.1.11:6882', 90)
+  let linkUp = false
+  const proxy = makeConnectivityProxy([lanFailing, lanHealthy], clock, {
+    hasExternalNetworkInterface: () => linkUp,
+    probeConnectivity: async () => 'indeterminate',
+  })
+
+  // While Wi-Fi is down, a LAN transport failure activates 60s network-interface-down suppression.
+  ;(proxy as any)._node.sendRequest = async () => { throw new Error('ENETUNREACH') }
+  await invokeProxy(proxy, makeProxyRequest({ headers: { 'x-antseed-pin-peer': lanFailing.peerId } }))
+  assert.equal((proxy as any)._attribution.snapshot(clock.now()).lastSuppressedBy, 'network-interface-down')
+
+  // Wi-Fi reconnects 2s later (well within the 60s suppression window) and lanFailing answers HTTP 503 three times.
+  clock.advance(2_000)
+  linkUp = true
+  ;(proxy as any)._node.sendRequest = async (_peer: PeerInfo, request: { requestId: string }) =>
+    jsonResponse(request.requestId, 503, { error: { message: 'lan seller broken' } })
+  await failRepeatedly(proxy, lanFailing, clock, 3)
+
+  assert.equal(healthOf(proxy, lanFailing)?.failureStreak, 3, 'LAN seller 503s after link recovery must not stay masked by stale link-down suppression')
+  assert.ok((healthOf(proxy, lanFailing)?.cooldownUntil ?? 0) > clock.now(), 'LAN seller must enter cooldown after 3 confirmed 503s')
+})
+
+test('deferred sellerHealth penalty requires independent proof at settlement when B prior reply expires and only B answers TCP fallback', async () => {
+  const clock = makeTestClock()
+  const sellerA = makeConnectivityPeer('a', '203.0.113.10:6881', 95)
+  const sellerB = makeConnectivityPeer('b', '203.0.113.20:6882', 90)
+  const node = new AntseedNode({ role: 'buyer' })
+  node.setRouter(permissiveRouter() as any)
+  let releaseDht!: () => void
+  const dhtGate = new Promise<void>((resolve) => { releaseDht = resolve })
+  ;(node as any)._dht = {
+    probeReachability: async () => {
+      await dhtGate
+      return 'offline' as const
+    },
+  }
+  ;(node as any)._connectTcp = ({ host }: { host: string }) => {
+    const sock = Object.assign(new EventEmitter(), {
+      unref: () => sock,
+      destroy: () => sock,
+    })
+    queueMicrotask(() => {
+      if (host === '203.0.113.20') {
+        sock.emit('connect')
+      } else {
+        sock.emit('error', Object.assign(new Error('ETIMEDOUT'), { code: 'ETIMEDOUT' }))
+      }
+    })
+    return sock
+  }
+  const proxy = new BuyerProxy({
+    adaptiveRouting: { spreadTolerance: 0, explorationRate: 0 },
+    port: 0,
+    dataDir: '/tmp/antseed-deferred-self-corroborate-test',
+    hasExternalNetworkInterface: () => true,
+    node,
+    now: clock.now,
+  })
+  ;(proxy as any)._getPeers = async () => [sellerA, sellerB]
+  ;(proxy as any)._cachedPeers = [sellerA, sellerB]
+  ;(proxy as any)._cacheLastUpdatedAtMs = Date.now()
+
+  // Seller B supplies the only public reply at t=0.
+  ;(proxy as any)._node.sendRequest = async (_peer: PeerInfo, request: { requestId: string }) =>
+    jsonResponse(request.requestId, 200, answer())
+  await invokeProxy(proxy, makeProxyRequest({ headers: { 'x-antseed-pin-peer': sellerB.peerId } }))
+
+  // At 9m58s (just inside 10m corroboration window), seller A fails (starts probe with B in TCP fallback),
+  // and seller B fails pinned (still inside 10m window so B's penalty could enqueue).
+  clock.advance(9 * 60_000 + 58_000)
+  ;(proxy as any)._node.sendRequest = async () => { throw new Error('Request timed out') }
+  await invokeProxy(proxy, makeProxyRequest({ headers: { 'x-antseed-pin-peer': sellerA.peerId } }))
+  await invokeProxy(proxy, makeProxyRequest({ headers: { 'x-antseed-pin-peer': sellerB.peerId } }))
+
+  // B's prior reply expires (>10m) before the probe settles via B's own TCP listener.
+  clock.advance(5_000)
+  releaseDht()
+  await new Promise((r) => setImmediate(r))
+  await new Promise((r) => setImmediate(r))
+
+  assert.ok((sellerHealthOf(proxy, sellerA, clock.now())?.failures ?? 0) > 0, 'B TCP listener corroborates seller A deferred penalty')
+  assert.equal(sellerHealthOf(proxy, sellerB, clock.now())?.failures ?? 0, 0, 'B own TCP listener must NOT commit B deferred sellerHealth penalty')
+})
+
+test('hostname-addressed LAN seller preserves LAN classification after socket closes so another LAN seller corroborates its failures', async () => {
+  const clock = makeTestClock()
+  const lanByName = makeConnectivityPeer('a', 'lan-a.local:6881', 95)
+  const lanHealthy = makeConnectivityPeer('b', '192.168.1.20:6882', 90)
+  let lanAConnectedIp: string | null = '192.168.1.10'
+  const proxy = makeConnectivityProxy([lanByName, lanHealthy], clock, {
+    hasExternalNetworkInterface: () => true,
+    probeConnectivity: async () => 'indeterminate',
+  })
+  ;(proxy as any)._node.getPeerRemoteAddress = (peerId: string) =>
+    peerId === lanByName.peerId ? lanAConnectedIp : '192.168.1.20'
+
+  // Both LAN sellers answer once while connected -> lanByName's resolved LAN IP is observed.
+  ;(proxy as any)._node.sendRequest = async (_peer: PeerInfo, request: { requestId: string }) =>
+    jsonResponse(request.requestId, 200, answer())
+  assert.equal((await invokeProxy(proxy, makeProxyRequest({ headers: { 'x-antseed-pin-peer': lanByName.peerId } }))).statusCode, 200)
+  assert.equal((await invokeProxy(proxy, makeProxyRequest({ headers: { 'x-antseed-pin-peer': lanHealthy.peerId } }))).statusCode, 200)
+
+  // lanByName's socket closes (connection manager deletes it -> getPeerRemoteAddress returns null).
+  lanAConnectedIp = null
+  ;(proxy as any)._node.sendRequest = async () => { throw new Error('ECONNREFUSED') }
+  await failRepeatedly(proxy, lanByName, clock, 3)
+
+  assert.equal(healthOf(proxy, lanByName)?.failureStreak, 3, 'disconnected hostname LAN seller must keep LAN classification and be corroborated by lanHealthy')
+  assert.ok((healthOf(proxy, lanByName)?.cooldownUntil ?? 0) > clock.now(), 'unreachable hostname LAN seller must enter cooldown')
+})
+
+test('outage rollback preserves transport snapshot across a coalesced HTTP 503 and retains a separate HTTP 503 strike', async () => {
+  // Case 1: transport timeout raises strike 2 -> 3, coalesced 503 arrives within 1s, then link drops -> rollback restores strike 2.
+  const clock1 = makeTestClock()
+  const a1 = makeConnectivityPeer('a', '203.0.113.10:6881', 95)
+  const b1 = makeConnectivityPeer('b', '203.0.113.11:6881', 90)
+  let linkUp1 = true
+  const proxy1 = makeConnectivityProxy([a1, b1], clock1, {
+    hasExternalNetworkInterface: () => linkUp1,
+    probeConnectivity: async () => 'indeterminate',
+  })
+  ;(proxy1 as any)._rememberSuccessfulPeer(b1.peerId)
+  ;(proxy1 as any)._node.sendRequest = async () => { throw new Error('Request timed out') }
+  await failRepeatedly(proxy1, a1, clock1, 2)
+  assert.equal(healthOf(proxy1, a1)?.failureStreak, 2)
+
+  // Advance past ROLLBACK_LOOKBACK_MS (15s) so strikes 1 & 2 predate the outage window,
+  // then strike 3 lands from a transport timeout and a coalesced HTTP 503 lands 200ms later.
+  clock1.advance(20_000)
+  await invokeProxy(proxy1, makeProxyRequest({ headers: { 'x-antseed-pin-peer': a1.peerId } }))
+  assert.equal(healthOf(proxy1, a1)?.failureStreak, 3)
+  assert.ok((healthOf(proxy1, a1)?.cooldownUntil ?? 0) > clock1.now())
+  clock1.advance(200)
+  ;(proxy1 as any)._node.sendRequest = async (_peer: PeerInfo, request: { requestId: string }) =>
+    jsonResponse(request.requestId, 503, { error: { message: 'upstream 503' } })
+  await invokeProxy(proxy1, makeProxyRequest({ headers: { 'x-antseed-pin-peer': a1.peerId } }))
+  assert.equal(healthOf(proxy1, a1)?.failureStreak, 3)
+
+  // Interface drops -> rollback must still undo the strike-3 transport episode back to strike 2.
+  clock1.advance(1_000)
+  linkUp1 = false
+  ;(proxy1 as any)._node.sendRequest = async () => { throw new Error('ENETUNREACH') }
+  await invokeProxy(proxy1, makeProxyRequest({ headers: { 'x-antseed-pin-peer': b1.peerId } }))
+  assert.equal(healthOf(proxy1, a1)?.failureStreak, 2, 'coalesced 503 must not erase transport rollback snapshot')
+  assert.equal(healthOf(proxy1, a1)?.cooldownUntil, 0)
+
+  // Case 2: transport timeout (strike 1), then separate HTTP 503 episode 2s later (strike 2), then outage -> strike 1 (the real 503) stays.
+  const clock2 = makeTestClock()
+  const a2 = makeConnectivityPeer('a', '203.0.113.10:6881', 95)
+  const b2 = makeConnectivityPeer('b', '203.0.113.11:6881', 90)
+  let linkUp2 = true
+  const proxy2 = makeConnectivityProxy([a2, b2], clock2, {
+    hasExternalNetworkInterface: () => linkUp2,
+    probeConnectivity: async () => 'indeterminate',
+  })
+  ;(proxy2 as any)._rememberSuccessfulPeer(b2.peerId)
+  ;(proxy2 as any)._node.sendRequest = async () => { throw new Error('Request timed out') }
+  await invokeProxy(proxy2, makeProxyRequest({ headers: { 'x-antseed-pin-peer': a2.peerId } }))
+  assert.equal(healthOf(proxy2, a2)?.failureStreak, 1)
+
+  clock2.advance(2_000)
+  ;(proxy2 as any)._node.sendRequest = async (_peer: PeerInfo, request: { requestId: string }) =>
+    jsonResponse(request.requestId, 503, { error: { message: 'upstream 503' } })
+  await invokeProxy(proxy2, makeProxyRequest({ headers: { 'x-antseed-pin-peer': a2.peerId } }))
+  assert.equal(healthOf(proxy2, a2)?.failureStreak, 2)
+
+  clock2.advance(1_000)
+  linkUp2 = false
+  ;(proxy2 as any)._node.sendRequest = async () => { throw new Error('ENETUNREACH') }
+  await invokeProxy(proxy2, makeProxyRequest({ headers: { 'x-antseed-pin-peer': b2.peerId } }))
+  assert.equal(healthOf(proxy2, a2)?.failureStreak, 1, 'outage rollback must remove transport strike while retaining separate HTTP 503 strike')
+  assert.equal(healthOf(proxy2, a2)?.lastReason, 'seller-5xx')
+})
+
+test('clearing peer health while a connectivity probe is in flight discards that seller deferred sellerHealth penalties', async () => {
+  const clock = makeTestClock()
+  const pubA = makeConnectivityPeer('a', '203.0.113.10:6881', 95)
+  const probe = makeControlledProbe()
+  const proxy = makeConnectivityProxy([pubA], clock, {
+    hasExternalNetworkInterface: () => true,
+    probeConnectivity: probe.probeConnectivity,
+  })
+  ;(proxy as any)._rememberSuccessfulPeer('f'.repeat(40))
+  clock.advance(60_000)
+  ;(proxy as any)._node.sendRequest = async () => { throw new Error('Request timed out') }
+  await invokeProxy(proxy, makeProxyRequest({ headers: { 'x-antseed-pin-peer': pubA.peerId } }))
+  assert.equal(probe.calls, 1)
+
+  // User resets peer health before the probe settles.
+  const clearRes = await invokeProxy(proxy, makeProxyRequest({
+    method: 'POST',
+    path: '/_antseed/peer-health/clear',
+    body: { peerId: pubA.peerId },
+  }))
+  assert.equal(clearRes.statusCode, 200)
+
+  await probe.finish('online')
+  assert.equal(healthOf(proxy, pubA)?.failureStreak ?? 0, 0)
+  assert.equal(sellerHealthOf(proxy, pubA, clock.now())?.failures ?? 0, 0, 'cleared seller must not have deferred sellerHealth penalty restored when probe settles')
 })
 
 test('a translated Responses stream longer than 4 MiB whose last event is named only by its event line is a whole answer', async (t) => {
