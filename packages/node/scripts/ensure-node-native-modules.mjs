@@ -1,10 +1,10 @@
 #!/usr/bin/env node
 
-import { execFileSync } from 'node:child_process';
 import { existsSync, readFileSync, writeFileSync } from 'node:fs';
 import { createRequire } from 'node:module';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { rebuildNativeModule } from './rebuild-native-module.mjs';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -56,86 +56,6 @@ function loadBetterSqlite3() {
   }
 }
 
-function resolveNpmCli() {
-  const envNpmExecPath = process.env.npm_execpath;
-  if (envNpmExecPath && existsSync(envNpmExecPath)) {
-    return envNpmExecPath;
-  }
-
-  try {
-    const resolved = execFileSync(
-      process.execPath,
-      ['-p', "require.resolve('npm/bin/npm-cli.js')"],
-      { encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'] },
-    ).trim();
-    if (resolved.length > 0 && existsSync(resolved)) {
-      return resolved;
-    }
-  } catch {
-    // fall through
-  }
-
-  try {
-    const prefix = execFileSync(
-      'npm',
-      ['config', 'get', 'prefix'],
-      { encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'] },
-    ).trim();
-    const prefixCandidates = process.platform === 'win32'
-      ? [
-          path.resolve(prefix, 'node_modules', 'npm', 'bin', 'npm-cli.js'),
-          path.resolve(prefix, '..', 'node_modules', 'npm', 'bin', 'npm-cli.js'),
-        ]
-      : [path.resolve(prefix, 'lib', 'node_modules', 'npm', 'bin', 'npm-cli.js')];
-    for (const candidate of prefixCandidates) {
-      if (existsSync(candidate)) {
-        return candidate;
-      }
-    }
-  } catch {
-    // fall through
-  }
-
-  const commonCandidates = process.platform === 'win32'
-    ? [
-        path.resolve(path.dirname(process.execPath), 'node_modules', 'npm', 'bin', 'npm-cli.js'),
-        path.resolve(path.dirname(process.execPath), '..', 'node_modules', 'npm', 'bin', 'npm-cli.js'),
-      ]
-    : [
-        '/usr/local/lib/node_modules/npm/bin/npm-cli.js',
-        '/opt/homebrew/lib/node_modules/npm/bin/npm-cli.js',
-        path.resolve(path.dirname(process.execPath), '..', 'lib', 'node_modules', 'npm', 'bin', 'npm-cli.js'),
-      ];
-  for (const candidate of commonCandidates) {
-    if (existsSync(candidate)) {
-      return candidate;
-    }
-  }
-
-  return '';
-}
-
-function rebuildBetterSqlite3() {
-  const npmCli = resolveNpmCli();
-  if (!existsSync(npmCli)) {
-    throw new Error(`Unable to locate npm-cli.js for runtime ${process.execPath}`);
-  }
-
-  execFileSync(
-    process.execPath,
-    [npmCli, 'rebuild', 'better-sqlite3', '--build-from-source'],
-    {
-      cwd: nodePackageDir,
-      stdio: 'inherit',
-      env: {
-        ...process.env,
-        npm_config_arch: process.arch,
-        npm_config_build_from_source: 'true',
-      },
-    },
-  );
-}
-
 if (!existsSync(path.resolve(nodePackageDir, 'node_modules', 'better-sqlite3'))) {
   console.log('[native] better-sqlite3 not installed; skipping.');
   process.exit(0);
@@ -153,7 +73,7 @@ if (markerMatches(marker)) {
 const before = loadBetterSqlite3();
 if (!before.ok) {
   console.log(`[native] rebuilding better-sqlite3 for Node ${runtime.nodeVersion} (${runtime.nodeArch})...`);
-  rebuildBetterSqlite3();
+  rebuildNativeModule(nodePackageDir, 'better-sqlite3');
 }
 
 const after = loadBetterSqlite3();

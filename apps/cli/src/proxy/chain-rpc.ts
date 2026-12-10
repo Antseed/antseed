@@ -26,6 +26,7 @@
 import { Interface, JsonRpcProvider, Network, type JsonRpcPayload, type JsonRpcResult } from 'ethers'
 import { replaceHttpUrls, withUrlCredentials } from '@antseed/node/payments'
 import { recordRpcCall } from './rpc-sources.js'
+import { parseRetryAfter } from './retry-after.js'
 
 export interface RpcTransportResponse {
   status: number
@@ -526,10 +527,9 @@ export function redactUrlsIn(text: string): string {
 
 function retryAfter(value: string | null | undefined): number | null {
   if (!value) return null
-  const seconds = Number(value)
-  if (Number.isFinite(seconds)) return Math.max(0, seconds * 1000)
-  const at = Date.parse(value)
-  return Number.isFinite(at) ? Math.max(0, at - Date.now()) : null
+  const parsed = parseRetryAfter(value)
+  if (!parsed) return null
+  return Math.max(0, parsed.kind === 'seconds' ? parsed.seconds * 1000 : parsed.at - Date.now())
 }
 
 /**

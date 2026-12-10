@@ -1,25 +1,9 @@
-import { EventEmitter } from 'node:events';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { PeerConnection, SEND_HIGH_WATER_BYTES, SEND_STALL_TIMEOUT_MS } from '../src/p2p/connection-manager.js';
 import { ConnectionState } from '../src/types/connection.js';
+import { fakeSocket } from './helpers/fake-socket.js';
 
 const MiB = 1024 * 1024;
-
-/** A TCP socket that keeps `socket.writableLength` bytes unsent. */
-function fakeSocket(writableLength = 0) {
-  const socket = Object.assign(new EventEmitter(), {
-    writableLength,
-    writable: true,
-    destroyed: false,
-    written: 0,
-    setKeepAlive: () => {},
-    write(data: Uint8Array) { socket.written += data.length; return true; },
-    end: () => {},
-    destroy: () => { socket.destroyed = true; },
-    removeAllListeners: () => socket,
-  });
-  return socket;
-}
 
 function openConnection(socket: unknown): PeerConnection {
   const conn = new PeerConnection({ remotePeerId: 'aa'.repeat(20) as never, isInitiator: false });

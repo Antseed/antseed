@@ -16,9 +16,9 @@ export interface ParsedSseEvent {
   data: string;
 }
 
-export function parseJsonObject(body: Uint8Array): Record<string, unknown> | null {
+export function parseJsonObject(body: Uint8Array | string): Record<string, unknown> | null {
   try {
-    const parsed = JSON.parse(decoder.decode(body)) as unknown;
+    const parsed = JSON.parse(typeof body === 'string' ? body : decoder.decode(body)) as unknown;
     if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
       return null;
     }
@@ -116,6 +116,53 @@ export function responsesReasoningTextFor(item: Record<string, unknown>, model: 
 
 export function openAIResponsesFunctionCallId(callId: string): string {
   return callId.startsWith('fc_') ? callId : `fc_${callId}`;
+}
+
+/** Whether an SSE event type or name reports a failure: an Anthropic `error` or an OpenAI Responses `response.failed`. */
+export function isStreamErrorType(type: unknown): boolean {
+  return type === 'error' || type === 'response.failed';
+}
+
+/** Whether a parsed stream event reports a failure: an error event in the OpenAI chat, OpenAI Responses or Anthropic Messages stream. */
+export function isStreamError(event: Record<string, unknown>): boolean {
+  const error = event.error;
+  return isStreamErrorType(event.type) || (Boolean(error) && typeof error === 'object' && !Array.isArray(error));
+}
+
+/**
+ * Splits streamed SSE text into line fragments across chunk boundaries,
+ * handling LF (`\n`), bare CR (`\r`), and CRLF (`\r\n`) split across chunks.
+ * Calls `onFragment(start, end, endsLine)` for each slice `text.slice(start, end)`
+ * without its line terminator; `endsLine` is true when a line break ended it.
+ * Empty input is a no-op so an empty chunk between `\r` and `\n` keeps them one break.
+ */
+export class SseLineScanner {
+  private _pendingCr = false;
+
+  push(text: string, onFragment: (start: number, end: number, endsLine: boolean) => void): void {
+    if (text.length === 0) return;
+    let i = 0;
+    if (this._pendingCr) {
+      this._pendingCr = false;
+      if (text.charCodeAt(0) === 0x0a) i = 1;
+    }
+    while (i < text.length) {
+      let end = i;
+      while (end < text.length) {
+        const code = text.charCodeAt(end);
+        if (code === 0x0a || code === 0x0d) break;
+        end += 1;
+      }
+      const endsLine = end < text.length;
+      onFragment(i, end, endsLine);
+      if (!endsLine) return;
+      if (text.charCodeAt(end) === 0x0d) {
+        if (end + 1 === text.length) this._pendingCr = true;
+        else if (text.charCodeAt(end + 1) === 0x0a) end += 1;
+      }
+      i = end + 1;
+    }
+  }
 }
 
 export function parseJsonSafe(raw: string): unknown {
@@ -444,7 +491,7 @@ export function isImageEditPath(path: string): boolean {
   return path.split('?')[0]?.toLowerCase() === '/v1/images/edits';
 }
 
-interface MultipartPart {
+export interface MultipartPart {
   name: string;
   /** Whether the part names a filename (a file part). */
   isFile: boolean;
@@ -454,7 +501,7 @@ interface MultipartPart {
 }
 
 /** Calls `visit` for each part of a multipart/form-data body; false when the content type names no boundary. */
-function forEachMultipartPart(
+export function forEachMultipartPart(
   body: Uint8Array,
   contentType: string | undefined,
   visit: (part: MultipartPart) => void,

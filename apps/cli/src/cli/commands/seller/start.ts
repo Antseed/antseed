@@ -31,6 +31,7 @@ import {
   type Prover,
   type ConfigField,
   type ReserveFailure,
+  type SweepRelayFailure,
   resolveChainConfig,
   loadOrCreateIdentity,
 } from '@antseed/node'
@@ -40,6 +41,7 @@ import {
   ANTSEED_BASE_RPC_URL_ENV,
   createIdentityClient,
   createStakingClient,
+  parseUsdcToBaseUnits,
   requireCryptoConfig,
   resolveBaseFallbackRpcUrls,
   resolveBaseRpcUrlOverride,
@@ -59,7 +61,8 @@ import { UNIT_BILLING_MODELS_CONFIG_FIELD } from '@antseed/provider-core'
 import { AntAgentProvider, loadAntAgent, type AntAgentDefinition } from '@antseed/ant-agent'
 import { resolvePluginPackage } from '../../../plugins/registry.js'
 import { startupReachabilityWarning } from './reachability.js'
-import { initializeProvider } from './provider-init.js'
+import { fillProviders, initializeProvider } from './provider-init.js'
+import { restoreDivergedCapabilities } from './same-name-capabilities.js'
 import { redact, redactUrlsIn, sharedChainProvider } from '../../../proxy/chain-rpc.js'
 import { rpcUsage, withRpcSource } from '../../../proxy/rpc-sources.js'
 import { DEFAULT_LOW_BALANCE_USD, SellerAlerts, type SellerAlertsOptions } from '../../../seller-alerts/alerts.js'
@@ -271,7 +274,7 @@ export async function assertSellerPrerequisites(input: {
     }
     console.error('')
   }
-  console.error(chalk.dim('Run `antseed seller setup` for a guided walkthrough, or pass --skip-prereq-check to bypass all checks (not recommended).'))
+  console.error(chalk.dim('Run `antseed seller setup` for a guided walkthrough, or pass --skip-prereq-check to skip the on-chain readiness checks (gas balance, registration, and stake; not recommended, service checks still apply).'))
   throw new Error('seller prerequisites not met')
 }
 
@@ -357,6 +360,16 @@ function toUSDCBaseUnits(value: string | undefined, fallbackBaseUnits: string): 
   const parsed = Number.parseFloat(value.trim())
   if (!Number.isFinite(parsed) || parsed <= 0) return fallbackBaseUnits
   return String(Math.round(parsed * 1_000_000))
+}
+
+/**
+ * Convert a positive --min-settle-delta value from decimal USDC to base units without rounding;
+ * reject values with more than six decimal places. If the flag is omitted, use the config's
+ * base-unit string or the node default.
+ */
+export function resolveMinSettleDelta(flag: string | undefined, configured: string | undefined): string {
+  if (flag === undefined) return configured ?? DEFAULT_MIN_SETTLE_DELTA_STR
+  return parseUsdcToBaseUnits(flag).toString()
 }
 
 /** A whole number from an env var, 0 included (it turns a setting off); undefined when unset or malformed. */
@@ -638,7 +651,7 @@ export function registerSellerStartCommand(sellerCmd: Command): void {
     .option('--signaling-port <number>', 'TCP port for P2P signaling (default: 6882)', parseInt)
     .option('--min-settle-delta <usdc>', 'minimum unsettled delta (USDC decimal, e.g. 0.002) before idle settle submits a tx')
     .option('--base-rpc-url <url>', `runtime-only Base JSON-RPC URL override (also ${ANTSEED_BASE_RPC_URL_ENV})`)
-    .option('--skip-prereq-check', 'skip pre-flight checks (services configured, on-chain registration + stake). Use only for local testing.')
+    .option('--skip-prereq-check', 'skip on-chain readiness checks (gas balance, registration, and stake); service checks still apply. Use only for local testing.')
     .option('--no-dashboard', 'do not serve the local seller dashboard (on by default, 127.0.0.1 only)')
     .option('--dashboard-port <port>', `seller dashboard port (default: ${DEFAULT_SELLER_DASHBOARD_PORT}; another free port if taken)`, parseInt)
     .option('--verifiers <ids>', `comma-separated verifier SDK ids this seller supports (first is default; also ${ANTSEED_VERIFIER_SDKS_ENV})`)
@@ -666,6 +679,13 @@ export function registerSellerStartCommand(sellerCmd: Command): void {
         })
       } catch (err) {
         console.error(chalk.red(`Error: ${(err as Error).message}`))
+        process.exit(1)
+      }
+      let minSettleDelta: string
+      try {
+        minSettleDelta = resolveMinSettleDelta(options.minSettleDelta as string | undefined, config.payments.minSettleDelta)
+      } catch (err) {
+        console.error(chalk.red(`Error: --min-settle-delta: ${(err as Error).message}`))
         process.exit(1)
       }
 
@@ -715,7 +735,7 @@ export function registerSellerStartCommand(sellerCmd: Command): void {
       )
       await ensurePluginsUpToDate(selectedProviderPackages)
 
-      const providers: Provider[] = []
+      const started: { name: string; provider: Provider; ready: boolean }[] = []
       for (const providerName of selectedProviderNames) {
         const providerCfg = effectiveSellerConfig.providers[providerName]!
         const packageName = resolvePluginPackage(providerCfg.plugin)
@@ -740,20 +760,32 @@ export function registerSellerStartCommand(sellerCmd: Command): void {
             ANTSEED_DATA_DIR: globalOpts.dataDir,
           }
           const provider = await plugin.createProvider(pluginConfig)
+          let ready = true
           if (provider.init) {
             spinner.text = `Validating credentials for "${providerName}"...`
-            const ready = await initializeProvider(provider, effectiveSellerConfig.healthCheck?.enabled !== false)
+            ready = await initializeProvider(provider, effectiveSellerConfig.healthCheck?.enabled !== false)
             if (!ready) {
               spinner.warn(chalk.yellow(`Provider "${providerName}" OAuth unavailable; services hidden until health checks recover`))
             }
           }
-          providers.push(provider)
+          started.push({ name: providerName, provider, ready })
           spinner.succeed(chalk.green(`Provider "${providerName}" loaded via ${packageName}`))
         } catch (err) {
           spinner.fail(chalk.red(`Failed to load provider "${providerName}": ${(err as Error).message}`))
           process.exit(1)
         }
       }
+      // Every ready provider fills what the config left unset from its upstream, all at the same time.
+      const fillSpinner = ora('Reading capabilities from the upstreams...')
+      if (started.some(({ provider, ready }) => ready && provider.fillCapabilities)) fillSpinner.start()
+      const filled = await fillProviders(started)
+      for (const [index, { fillFailure }] of filled.entries()) {
+        if (fillFailure) fillSpinner.warn(chalk.yellow(`Provider "${started[index]!.name}": ${fillFailure}`))
+      }
+      fillSpinner.stop()
+      // Same-name providers whose upstreams filled a shared service differently announce what the config sets.
+      for (const warning of restoreDivergedCapabilities(filled)) console.log(chalk.yellow(`  ${warning}`))
+      const providers = filled.map(({ provider }) => provider)
 
       const bootstrapNodes = config.network.bootstrapNodes.length > 0
         ? toBootstrapConfig(parseBootstrapList(config.network.bootstrapNodes))
@@ -918,11 +950,6 @@ export function registerSellerStartCommand(sellerCmd: Command): void {
       if (paymentConfig?.crypto?.rpcUrl) {
         for (const line of describeBaseRpc(paymentConfig.crypto.rpcUrl, baseRpcUrlOverride ? 'runtime override' : 'config/default')) console.log(line)
       }
-      // CLI flag (decimal USDC) overrides config JSON (base-unit string).
-      const minSettleDeltaFlag = options.minSettleDelta as string | undefined
-      const minSettleDelta = minSettleDeltaFlag !== undefined
-        ? toUSDCBaseUnits(minSettleDeltaFlag, DEFAULT_MIN_SETTLE_DELTA_STR)
-        : (config.payments.minSettleDelta ?? DEFAULT_MIN_SETTLE_DELTA_STR)
       console.log(chalk.dim(`  min settle delta: ${minSettleDelta} base units`))
       if (config.payments.serveWhileClosePending) {
         console.log(chalk.yellow('  Warning: serveWhileClosePending is enabled. Channels whose buyer already requested close on-chain will still be served, and their withdraw timer may already have matured — work served on them can become uncollectible.'))
@@ -1427,6 +1454,13 @@ export function registerSellerStartCommand(sellerCmd: Command): void {
       node.on('payment:reserve-failed', ({ buyerPeerId, channelId, error }: ReserveFailure) => {
         const reason = redactUrlsIn(error).replace(/\s+/g, ' ').slice(0, 300)
         console.log(chalk.yellow(`Could not open a payment channel on-chain for buyer ${buyerPeerId.slice(0, 12)}… (channel ${channelId.slice(0, 10)}…): ${reason}`))
+      })
+      // Relaying buyer deposits needs ETH for gas; without this line a dry wallet only shows up as buyers' stuck top-ups.
+      node.on('sweep:relay-failed', ({ buyer, reason, detail }: SweepRelayFailure) => {
+        const text = redactUrlsIn(detail).replace(/\s+/g, ' ').slice(0, 300)
+        console.log(chalk.yellow(reason === 'insufficient-gas'
+          ? `Declined to relay a deposit for buyer wallet ${buyer.slice(0, 10)}…: ${text}. Add ETH on Base to this seller's wallet to relay deposits.`
+          : `Could not send a relayed deposit for buyer wallet ${buyer.slice(0, 10)}…: ${text}`))
       })
       node.on('connection', scheduleDaemonStateWrite)
       node.on('session:updated', scheduleDaemonStateWrite)
