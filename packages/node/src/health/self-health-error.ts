@@ -184,6 +184,29 @@ export function isVideoDownloadBusy(statusCode: number, text: string): boolean {
   return (error as { code?: unknown }).code === VIDEO_DOWNLOAD_BUSY_CODE;
 }
 
+/**
+ * Header on a provider's own 429 when its priority lanes refused the request (`warm_full`, `cold_full`) without
+ * calling the upstream. provider-core's `LANE_REFUSAL_HEADER` sets it.
+ */
+export const LANE_REFUSAL_HEADER = 'x-antseed-lane-refusal';
+/** Error code of a lane refusal: the seller's slots are busy right now. */
+export const SELLER_BUSY_CODE = 'seller_busy';
+
+/**
+ * What a buyer gets for a lane refusal: a 429 that names the lane, with no `retry-after`, since a slot frees in
+ * seconds. It is the seller's own answer, never reported as the upstream's rate limit.
+ */
+export function buildSellerBusyResponse(requestId: string, laneRefusal: string): SerializedHttpResponse {
+  return {
+    requestId,
+    statusCode: 429,
+    headers: { 'content-type': 'application/json', [LANE_REFUSAL_HEADER]: laneRefusal },
+    body: new TextEncoder().encode(JSON.stringify({
+      error: { type: SELLER_BUSY_CODE, code: SELLER_BUSY_CODE, message: 'Max concurrency reached' },
+    })),
+  };
+}
+
 /** Error code a seller answers with when its upstream rate or usage limits a request. */
 export const UPSTREAM_RATE_LIMITED_CODE = 'upstream_rate_limited';
 

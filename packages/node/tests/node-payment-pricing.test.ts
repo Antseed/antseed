@@ -1240,6 +1240,51 @@ function makeAttestHarness(channelBinding: string | null = null) {
   };
 }
 
+describe('a provider\'s lane refusal before payment', () => {
+  const buyer = 'b'.repeat(40);
+
+  /** A priced seller and a buyer with no channel yet: a request it serves would get a 402 first. */
+  async function send(checkRequest: Provider['checkRequest']) {
+    const provider = makeProvider(1, 1, { name: 'p', services: ['test-model'] });
+    provider.handleRequest = vi.fn(provider.handleRequest);
+    provider.checkRequest = vi.fn(checkRequest);
+    const sendPaymentRequired = vi.fn();
+    const handler = makeSellerRequestHandler({
+      providers: [provider], sellerPaymentManager: makeSpmMock({ hasSession: () => false }),
+      sessionTracker: null, channelsClient: {} as any, announcer: null, emit: () => false,
+    });
+    const frames: Uint8Array[] = [];
+    const { mux } = handler.handleConnection(makeConn(frames), buyer, { sendNeedAuth: vi.fn(), sendPaymentRequired } as any);
+    await mux.handleFrame({ type: MessageType.HttpRequest, messageId: 1, payload: encodeHttpRequest({
+      requestId: 'req-lanes', method: 'POST', path: '/v1/chat/completions',
+      headers: { 'content-type': 'application/json', 'X-Antseed-Buyer-Peer-Id': 'spoofed' },
+      body: Buffer.from(JSON.stringify({ model: 'test-model', messages: [{ role: 'user', content: 'hi' }] })),
+    }) });
+    const response = decodeHttpResponse(decodeFrame(frames.at(-1)!)!.message.payload);
+    return { provider, response, sendPaymentRequired };
+  }
+
+  it('answers a full cold lane with 429 and the lane header, before any 402, knowing the buyer', async () => {
+    const { provider, response, sendPaymentRequired } = await send((request) => (
+      request.headers['x-antseed-buyer-peer-id'] === buyer
+        ? { statusCode: 429, code: 'seller_busy', message: 'Max concurrency reached', headers: { 'X-Antseed-Lane-Refusal': 'cold_full', 'retry-after': '30', 'content-type': 'text/plain' } }
+        : null
+    ));
+    expect(provider.checkRequest).toHaveBeenCalledOnce();
+    expect(response.statusCode).toBe(429);
+    expect(response.headers).toEqual({ 'content-type': 'application/json', 'x-antseed-lane-refusal': 'cold_full' });
+    expect(JSON.parse(new TextDecoder().decode(response.body))).toEqual({ error: { code: 'seller_busy', message: 'Max concurrency reached' } });
+    expect(sendPaymentRequired).not.toHaveBeenCalled();
+    expect(provider.handleRequest).not.toHaveBeenCalled();
+  });
+
+  it('goes on to payment when the provider admits the request', async () => {
+    const { provider, response } = await send(() => null);
+    expect(provider.checkRequest).toHaveBeenCalledOnce();
+    expect(response.statusCode).toBe(402);
+  });
+});
+
 describe('SellerRequestHandler payment pricing selection', () => {
   it('routes GET /v1/models to the local handler even when a query string is appended', async () => {
     const provider = makeProvider(1, 1, {

@@ -1,0 +1,178 @@
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { LANE_REFUSAL_HEADER as NODE_LANE_REFUSAL_HEADER, SELLER_BUSY_CODE as NODE_SELLER_BUSY_CODE, type SerializedHttpRequest, type SerializedHttpResponse } from '@antseed/node';
+import { BaseProvider } from './base-provider.js';
+import { HttpRelay, type RelayConfig } from './http-relay.js';
+import { LANE_REFUSAL_HEADER, SELLER_BUSY_CODE, type SellerLanes } from './seller-lanes.js';
+
+const SERVICE = 'test-model';
+const text = (tokens: number, seed = 'x') => seed.repeat(tokens * 4);
+
+/** A chat request from `buyer`; `turns` user messages of 3000 tokens each, so a later turn extends an earlier one. */
+function chat(requestId: string, buyer: string, turns = 1): SerializedHttpRequest {
+  const messages = Array.from({ length: turns }, (_, i) => ({ role: 'user', content: `${i} ${text(i === 0 ? 3000 : 1000)}` }));
+  return {
+    requestId,
+    method: 'POST',
+    path: '/v1/chat/completions',
+    headers: { 'content-type': 'application/json', 'x-antseed-buyer-peer-id': buyer },
+    body: new TextEncoder().encode(JSON.stringify({ model: SERVICE, messages })),
+  };
+}
+
+function config(overrides: Partial<RelayConfig> = {}): RelayConfig {
+  return {
+    baseUrl: 'https://primary.example.com',
+    authHeaderName: 'authorization',
+    authHeaderValue: 'Bearer key',
+    maxConcurrency: 1,
+    allowedServices: [SERVICE],
+    lanes: {},
+    ...overrides,
+  };
+}
+
+const lanesOf = (relay: HttpRelay): SellerLanes => (relay as unknown as { _lanes: SellerLanes })._lanes;
+const json = (status: number) => new Response('{"ok":true}', { status, headers: { 'content-type': 'application/json' } });
+
+describe('HttpRelay with seller lanes', () => {
+  let fetchMock: ReturnType<typeof vi.fn>;
+  const originalFetch = globalThis.fetch;
+  beforeEach(() => {
+    fetchMock = vi.fn();
+    globalThis.fetch = fetchMock as unknown as typeof fetch;
+  });
+  afterEach(() => {
+    globalThis.fetch = originalFetch;
+  });
+
+  /** A relay whose one slot is held by an upstream call until `finish` is called. */
+  async function busyRelay(overrides: Partial<RelayConfig> = {}) {
+    const responses: SerializedHttpResponse[] = [];
+    const relay = new HttpRelay(config(overrides), { onResponse: (response) => responses.push(response) });
+    let finish!: (response: Response) => void;
+    fetchMock.mockReturnValueOnce(new Promise<Response>((resolve) => { finish = resolve; }));
+    const first = relay.handleRequest(chat('busy', 'holder'));
+    await vi.waitFor(() => expect(fetchMock).toHaveBeenCalledTimes(1));
+    return { relay, responses, first, finish };
+  }
+
+  it('shares its lane constants with the node, which passes its refusals on', () => {
+    expect(LANE_REFUSAL_HEADER).toBe(NODE_LANE_REFUSAL_HEADER);
+    expect(SELLER_BUSY_CODE).toBe(NODE_SELLER_BUSY_CODE);
+  });
+
+  it('refuses a cold request at the limit with a seller-busy 429 that names the lane and has no retry-after', async () => {
+    const { relay, responses, first, finish } = await busyRelay();
+    await relay.handleRequest(chat('cold', 'b'));
+    const refusal = responses.find((response) => response.requestId === 'cold')!;
+    expect(refusal.statusCode).toBe(429);
+    expect(refusal.headers).toEqual({ 'content-type': 'application/json', [LANE_REFUSAL_HEADER]: 'cold_full' });
+    expect(JSON.parse(new TextDecoder().decode(refusal.body))).toEqual({
+      error: { type: 'seller_busy', code: 'seller_busy', message: 'Max concurrency reached' },
+    });
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+    finish(json(200));
+    await first;
+  });
+
+  it('runs the plain limit when lanes are off', async () => {
+    const { relay, responses, first, finish } = await busyRelay({ lanes: null });
+    expect(lanesOf(relay)).toBeNull();
+    expect(relay.checkRequest(chat('check', 'b'))).toBeNull();
+    await relay.handleRequest(chat('cold', 'b'));
+    const refusal = responses.find((response) => response.requestId === 'cold')!;
+    expect(refusal.statusCode).toBe(429);
+    expect(refusal.headers).toEqual({ 'content-type': 'application/json' });
+    finish(json(200));
+    await first;
+  });
+
+  it('cuts its limit for a 429 from the upstream the buyer gets, not from one it failed over from', async () => {
+    const relay = new HttpRelay(config({
+      maxConcurrency: 4,
+      fallbackUpstreams: [{ baseUrl: 'https://backup.example.com' }],
+    }), { onResponse: () => undefined });
+    vi.spyOn(console, 'warn').mockImplementation(() => undefined);
+    fetchMock.mockResolvedValueOnce(json(429)).mockResolvedValueOnce(json(200));
+    await relay.handleRequest(chat('r1', 'a'));
+    expect(fetchMock).toHaveBeenCalledTimes(2);
+    expect(lanesOf(relay).cap).toBe(4);
+    expect(lanesOf(relay).stats.ceffDrops).toBe(0);
+
+    // Both upstreams answer 429: the buyer gets the backup's, and the limit drops.
+    fetchMock.mockResolvedValueOnce(json(429)).mockResolvedValueOnce(json(429));
+    await relay.handleRequest(chat('r2', 'a'));
+    expect(lanesOf(relay).cap).toBe(2);
+    expect(lanesOf(relay).stats.ceffDrops).toBe(1);
+  });
+
+  it('measures service time from 2xx answers only, and learns a prompt only from a 2xx', async () => {
+    const relay = new HttpRelay(config(), { onResponse: () => undefined });
+    const lanes = lanesOf(relay);
+    fetchMock.mockResolvedValueOnce(json(500));
+    await relay.handleRequest(chat('r1', 'a'));
+    fetchMock.mockRejectedValueOnce(new Error('connection reset'));
+    await relay.handleRequest(chat('r2', 'a'));
+    expect(lanes.mu).toBe(2000);
+    expect(lanes.active).toBe(0);
+    expect(relay.checkRequest(chat('r3', 'a', 2))).toBeNull();
+    expect(lanes.stats.admittedWarm).toBe(0);
+
+    fetchMock.mockResolvedValueOnce(json(200));
+    await relay.handleRequest(chat('r3', 'a'));
+    expect(lanes.mu).toBeLessThan(2000);
+    fetchMock.mockResolvedValueOnce(json(200));
+    await relay.handleRequest(chat('r4', 'a', 2));
+    expect(lanes.stats.admittedWarm).toBe(1);
+  });
+
+  describe('checkRequest (before payment)', () => {
+    it('refuses a cold request while the cold lane is full, with the lane header and no retry-after', async () => {
+      const { relay, first, finish } = await busyRelay();
+      const before = JSON.stringify(lanesOf(relay).stats);
+      expect(relay.checkRequest(chat('check', 'b'))).toEqual({
+        statusCode: 429,
+        code: 'seller_busy',
+        message: 'Max concurrency reached',
+        headers: { [LANE_REFUSAL_HEADER]: 'cold_full' },
+      });
+      // A check changes nothing in the lanes.
+      expect(JSON.stringify(lanesOf(relay).stats)).toBe(before);
+      finish(json(200));
+      await first;
+      expect(relay.checkRequest(chat('check', 'b'))).toBeNull();
+    });
+
+    it('never refuses a warm request', async () => {
+      const responses: SerializedHttpResponse[] = [];
+      const relay = new HttpRelay(config(), { onResponse: (response) => responses.push(response) });
+      fetchMock.mockResolvedValueOnce(json(200));
+      await relay.handleRequest(chat('turn1', 'a'));
+      let finish!: (response: Response) => void;
+      fetchMock.mockReturnValueOnce(new Promise<Response>((resolve) => { finish = resolve; }));
+      const busy = relay.handleRequest(chat('busy', 'holder'));
+      await vi.waitFor(() => expect(fetchMock).toHaveBeenCalledTimes(2));
+      // One cold waiter fills the cold lane: a second cold request would wait too long.
+      const queued = relay.handleRequest(chat('queued', 'q'));
+      expect(lanesOf(relay).queued).toBe(1);
+      expect(lanesOf(relay).wouldRefuseCold('a')).toBe(true);
+      expect(relay.checkRequest(chat('turn2', 'a', 2))).toBeNull();
+      expect(relay.checkRequest(chat('turn2', 'other', 2))).toMatchObject({ statusCode: 429 });
+      fetchMock.mockResolvedValue(json(200));
+      finish(json(200));
+      await Promise.all([busy, queued]);
+    });
+
+    it('is what BaseProvider checks', async () => {
+      const provider = new BaseProvider({ name: 'p', services: [SERVICE], pricing: { defaults: { inputUsdPerMillion: 1, outputUsdPerMillion: 1 } }, relay: config() });
+      let finish!: (response: Response) => void;
+      fetchMock.mockReturnValueOnce(new Promise<Response>((resolve) => { finish = resolve; }));
+      const busy = provider.handleRequest(chat('busy', 'holder'));
+      await vi.waitFor(() => expect(fetchMock).toHaveBeenCalledTimes(1));
+      expect(provider.checkRequest(chat('check', 'b'))).toMatchObject({ statusCode: 429, code: 'seller_busy', headers: { [LANE_REFUSAL_HEADER]: 'cold_full' } });
+      finish(json(200));
+      await busy;
+      expect(provider.checkRequest(chat('check', 'b'))).toBeNull();
+    });
+  });
+});

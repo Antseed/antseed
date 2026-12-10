@@ -6,6 +6,10 @@ This project uses selective package publishing. Each release entry lists the pub
 
 ## Unreleased
 
+### Added
+
+- Sellers (`@antseed/provider-core`, `@antseed/node`): priority lanes share a seller's concurrency slots between warm requests, which continue a prompt this seller recently completed for the same buyer (at least 2048 tokens and half of the prompt), and cold ones. Every request is served at once while a slot is free. At the limit a warm request waits up to 5 seconds, and a cold one waits up to 3 seconds when its predicted wait is short enough, else it is refused at once; while both wait, freed slots alternate between them. Cold waiters are served fairly across buyers, so one buyer's burst cannot hold another buyer's request behind all of it. An upstream 429 or 503 lowers the seller's working limit (it climbs back one slot per 15 quiet seconds) and refuses the queued cold requests; a second one within 3 seconds also refuses the warm ones. A refusal is a 429 with `x-antseed-lane-refusal` (`warm_full` or `cold_full`), error code `seller_busy` and no `retry-after`, passed to the buyer as the seller's own answer, not as an upstream rate limit, and not counted against the upstream's health. A cold request the lanes would refuse is answered before any payment step, so the buyer opens no channel for it. `ANTSEED_SELLER_LANES=off` keeps the plain concurrency limit, and `fifo` serves cold waiters in arrival order.
+
 ### Changed
 
 - Source builds: building from source needs pnpm 12 (`packageManager` pins 12.26.0; pnpm 9 no longer gets fixes). The settings that were in `package.json#pnpm` and `.npmrc` now live in `pnpm-workspace.yaml`, and the dependencies allowed to run install scripts are the ones set to `true` under its `allowBuilds`. The Nix flake builds the same pnpm release.
@@ -14,6 +18,7 @@ This project uses selective package publishing. Each release entry lists the pub
 
 ### Fixed
 
+- Sellers (`@antseed/node`): a provider whose load passes its `maxConcurrency` (it counts requests it holds in a queue) no longer fails its signed metadata check; the announced load is kept within 0 and `maxConcurrency`.
 - Buyer proxy (`@antseed/api-adapter`, CLI, gateway, desktop): a streamed answer that is translated for the client, or adapted by the AI VPN's system proxy, is read with an optional space after each SSE field's colon (`data:{...}` and `data: {...}` are the same line), CRLF or LF line endings (including CRLF split across chunks), and colonless fields as empty values. The system proxy also keeps a character whose bytes arrive in two network chunks, which it used to garble.
 - Buyer proxy (`@antseed/api-adapter`, CLI, gateway, desktop): instructions sent as messages stay instructions when a request is translated for a seller that speaks another protocol. A Chat Completions `developer` message was dropped, and a Responses input item with role `developer` or `system` became a user turn. Both now join the seller's system prompt, after `instructions` and in the order sent, wherever they sit among the turns. Instructions that end a request after an assistant turn, or make up all of it, stay at the end as a user turn, since they are what the model answers.
 - Verifier (`@antseed/antseed-verifier`): raise the minimum `@phala/dcap-qvl` version to `0.5.4` to fix [GHSA-hm75-537v-xx2c](https://github.com/Phala-Network/dcap-qvl/security/advisories/GHSA-hm75-537v-xx2c) in TDX quote verification.

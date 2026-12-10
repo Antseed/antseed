@@ -69,6 +69,27 @@ describe('PeerAnnouncer live load metadata', () => {
     expect(valid).toBe(true);
   });
 
+  it('announces a load within 0..maxConcurrency when the reported load is outside it', async () => {
+    // A provider that queues requests counts them in its load, so the load can pass its slots.
+    const { config, dht } = makeConfig();
+    const announcer = new PeerAnnouncer(config);
+
+    announcer.updateLoad('anthropic', 12);
+    await expect(announcer.announce()).resolves.toBeUndefined();
+    expect(dht.announce).toHaveBeenCalled();
+    expect(announcer.getLatestMetadata()!.providers[0]!.currentLoad).toBe(5);
+
+    announcer.updateLoad('anthropic', -2);
+    await expect(announcer.refreshMetadata()).resolves.toBeUndefined();
+    const refreshed = announcer.getLatestMetadata()!;
+    expect(refreshed.providers[0]!.currentLoad).toBe(0);
+    expect(verifySignature(refreshed.peerId, hexToBytes(refreshed.signature), encodeMetadataForSigning(refreshed))).toBe(true);
+
+    announcer.updateLoad('anthropic', 4);
+    await announcer.refreshMetadata();
+    expect(announcer.getLatestMetadata()!.providers[0]!.currentLoad).toBe(4);
+  });
+
   it('preserves wildcard service metadata entries when provider services are wildcard', async () => {
     const { config } = makeConfig();
     config.providers = [

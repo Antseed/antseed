@@ -149,6 +149,8 @@ export interface ProviderRequestRefusal {
   statusCode: number;
   code: string;
   message: string;
+  /** Extra `x-antseed-*` response headers, such as which lane refused it. */
+  headers?: Record<string, string>;
 }
 
 export interface ProviderStreamCallbacks {

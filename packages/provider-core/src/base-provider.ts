@@ -1,5 +1,6 @@
 import type {
   Provider,
+  ProviderRequestRefusal,
   ProviderStreamCallbacks,
   SerializedHttpRequest,
   SerializedHttpResponse,
@@ -137,6 +138,11 @@ export class BaseProvider implements Provider {
     } catch (err) {
       skipped(err);
     }
+  }
+
+  /** The relay's lanes refuse a cold request before payment when its lane is full. */
+  checkRequest(req: SerializedHttpRequest): ProviderRequestRefusal | null {
+    return this._relay.checkRequest(req);
   }
 
   async init(): Promise<void> {

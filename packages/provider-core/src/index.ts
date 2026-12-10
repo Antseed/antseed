@@ -1,5 +1,19 @@
 export { HttpRelay, fallbackServesService, getHeader, type RelayConfig, type RelayCallbacks, type RelayFallbackUpstream } from './http-relay.js';
 export { DEFAULT_HTTP_TIMEOUT_MS, DEFAULT_UPSTREAM_COOLDOWN_MS, FAILOVER_STATUS_CODES } from './http-relay.js';
+export {
+  LANE_REFUSAL_HEADER,
+  SELLER_BUSY_CODE,
+  SellerLanes,
+  promptBoundaries,
+  sellerLaneOptionsFromEnv,
+  type LaneAdmission,
+  type LaneColdFairness,
+  type LaneColdGate,
+  type LaneRefusal,
+  type LaneRequest,
+  type PromptBoundaries,
+  type SellerLaneOptions,
+} from './seller-lanes.js';
 export { swapAuthHeader, validateRequestService, KNOWN_AUTH_HEADERS } from './auth-swap.js';
 export { StaticTokenProvider, OAuthTokenProvider, createTokenProvider, type AuthType } from './token-providers.js';
 export { OAuthRefreshError } from './token-providers.js';

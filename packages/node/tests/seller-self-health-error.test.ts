@@ -355,6 +355,41 @@ describe('what a seller tells buyers about its upstream', () => {
     expect(response.headers).toEqual({ 'content-type': 'application/json', 'retry-after': '2' });
   });
 
+  it('passes a lane refusal on as the seller\'s own busy answer, not as an upstream rate limit or failure', async () => {
+    const provider = makeProvider('p', 429);
+    // Even while its health check marks the model failing, a lane refusal is not masked as an upstream failure.
+    provider.serviceHealth = { 'test-model': { status: 'failing', reason: 'timeout', consecutiveFailures: 3, failingSince: 1_700_000_000_000 } };
+    provider.handleRequest = vi.fn(async (req) => ({
+      requestId: req.requestId,
+      statusCode: 429,
+      headers: { 'content-type': 'application/json', 'x-antseed-lane-refusal': 'warm_full' },
+      body: new TextEncoder().encode(JSON.stringify({ error: { type: 'seller_busy', code: 'seller_busy', message: 'Max concurrency reached' } })),
+    }));
+    const events: string[] = [];
+    const response = await serve([provider], (event) => { events.push(event); return true; });
+    expect(response.statusCode).toBe(429);
+    expect(response.headers).toEqual({ 'content-type': 'application/json', 'x-antseed-lane-refusal': 'warm_full' });
+    expect(JSON.parse(new TextDecoder().decode(response.body))).toEqual({
+      error: { type: 'seller_busy', code: 'seller_busy', message: 'Max concurrency reached' },
+    });
+    // The upstream was never called: nothing for the health checker, nothing masked.
+    expect(events).not.toContain('provider:response');
+    expect(events).not.toContain('provider:error-masked');
+  });
+
+  it('never shows an upstream body behind a lane refusal header, and adds no retry-after', async () => {
+    const provider = makeProvider('p', 429);
+    provider.handleRequest = vi.fn(async (req) => ({
+      requestId: req.requestId,
+      statusCode: 429,
+      headers: { 'content-type': 'application/json', 'x-antseed-lane-refusal': 'cold_full', 'retry-after': '600' },
+      body: new TextEncoder().encode(JSON.stringify({ error: { message: 'plan limit resets at noon' } })),
+    }));
+    const response = await serve([provider]);
+    expect(response.headers).toEqual({ 'content-type': 'application/json', 'x-antseed-lane-refusal': 'cold_full' });
+    expect(new TextDecoder().decode(response.body)).not.toContain('plan limit');
+  });
+
   it('passes on its own busy video download answer unchanged, not as an upstream rate limit', async () => {
     const busy = JSON.stringify({ error: { code: 'video_download_busy', message: 'Too many concurrent video downloads; retry shortly' } });
     const provider = makeProvider('p', 429);

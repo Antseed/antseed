@@ -296,7 +296,9 @@ export class PeerAnnouncer {
           services: p.services,
           defaultPricing: pricing.defaults,
           maxConcurrency: p.maxConcurrency,
-          currentLoad: this.loadMap.get(p.provider) ?? 0,
+          // The load counts requests a provider holds in its queue too, so it can pass its slots; the metadata
+          // allows 0..maxConcurrency, and a value outside that would fail the whole announcement.
+          currentLoad: Math.min(p.maxConcurrency, Math.max(0, this.loadMap.get(p.provider) ?? 0)),
         };
         if (pricing.services) {
           providerAnnouncement.servicePricing = pricing.services;

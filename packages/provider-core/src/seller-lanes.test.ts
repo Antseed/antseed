@@ -1,0 +1,545 @@
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import {
+  LANE_REFUSAL_HEADER,
+  SellerLanes,
+  promptBoundaries,
+  sellerLaneOptionsFromEnv,
+  type LaneAdmission,
+  type LaneRequest,
+} from './seller-lanes.js';
+
+/** `tokens` tokens of text at 4 characters a token. */
+const text = (tokens: number, seed = 'x') => seed.repeat(tokens * 4);
+/** A chat prompt of a session: a 1000-token system prompt, a first user turn, then `extra` more exchanges. */
+const turn = (session: string, extra: number, tokens = 3000) => {
+  const messages: unknown[] = [{ role: 'system', content: text(1000, 's') }, { role: 'user', content: `${session} ${text(tokens, 'u')}` }];
+  for (let i = 0; i < extra; i += 1) messages.push({ role: 'assistant', content: text(300, 'a') }, { role: 'user', content: `${session}:${i} ${text(800, 'v')}` });
+  return { model: 'm', messages };
+};
+const warm = (buyer: string, matchedTokens = 4000): LaneRequest => ({ buyer, warm: true, matchedTokens });
+const cold = (buyer: string): LaneRequest => ({ buyer, warm: false, matchedTokens: 0 });
+/** An admission acquire() gave at once. */
+const now = (result: LaneAdmission | Promise<LaneAdmission>): LaneAdmission => {
+  expect(result).not.toBeInstanceOf(Promise);
+  return result as LaneAdmission;
+};
+/** A queue wait acquire() gave. */
+const waits = (result: LaneAdmission | Promise<LaneAdmission>): Promise<LaneAdmission> => {
+  expect(result).toBeInstanceOf(Promise);
+  return result as Promise<LaneAdmission>;
+};
+/** Fill `count` slots with cold requests, one buyer each (`f0`, `f1`, ...): their admissions. */
+const fill = (lanes: SellerLanes, count: number, prefix = 'f') => Array.from({ length: count }, (_, i) => {
+  const admission = now(lanes.acquire(cold(`${prefix}${i}`)));
+  expect(admission.admitted).toBe(true);
+  return admission;
+});
+const settle = async () => { for (let i = 0; i < 5; i += 1) await Promise.resolve(); };
+/** Records the label of each waiter as it gets a slot, and keeps its admission. */
+const watcher = () => {
+  const order: string[] = [];
+  const held = new Map<string, LaneAdmission>();
+  const watch = (label: string, result: LaneAdmission | Promise<LaneAdmission>) => {
+    void Promise.resolve(result).then((admission) => {
+      if (admission.admitted) { order.push(label); held.set(label, admission); }
+    });
+  };
+  return { order, held, watch };
+};
+/** Lanes whose `mu` is at its floor (400 ms): eight quick successful requests on four slots. */
+const fastLanes = (announced: number, coldFairness: 'drr' | 'fifo' = 'drr') => {
+  const lanes = new SellerLanes(announced, { coldFairness });
+  for (let round = 0; round < 8; round += 1) for (const admission of fill(lanes, announced)) lanes.release(admission, 200);
+  expect(lanes.mu).toBe(400);
+  return lanes;
+};
+
+describe('SellerLanes', () => {
+  beforeEach(() => { vi.useFakeTimers(); vi.setSystemTime(1_000_000); });
+  afterEach(() => { vi.useRealTimers(); });
+
+  describe('warm classification', () => {
+    it('is warm on the buyer\'s own completed prefix of >= 2048 tokens covering >= half of the prompt', () => {
+      const lanes = new SellerLanes(10);
+      lanes.recordCompleted('a', promptBoundaries(turn('s1', 1)));
+      expect(lanes.classify('a', promptBoundaries(turn('s1', 2)))).toEqual({ warm: true, matchedTokens: expect.any(Number) });
+      expect(lanes.classify('a', promptBoundaries(turn('s1', 2))).matchedTokens).toBeGreaterThanOrEqual(2048);
+      // Another buyer with the same prompt, and the same buyer in another session, are cold.
+      expect(lanes.classify('b', promptBoundaries(turn('s1', 2))).warm).toBe(false);
+      expect(lanes.classify('a', promptBoundaries(turn('s2', 0))).warm).toBe(false);
+    });
+
+    it('never indexes a prefix under 2048 tokens', () => {
+      const lanes = new SellerLanes(10);
+      const short = { model: 'm', messages: [{ role: 'user', content: text(1500) }] };
+      lanes.recordCompleted('a', promptBoundaries(short));
+      const longer = { model: 'm', messages: [{ role: 'user', content: text(1500) }, { role: 'user', content: text(10) }] };
+      expect(lanes.classify('a', promptBoundaries(longer))).toEqual({ warm: false, matchedTokens: 0 });
+    });
+
+    it('needs the match to cover half of the prompt', () => {
+      const lanes = new SellerLanes(10);
+      const base = [{ role: 'user', content: text(3000) }];
+      lanes.recordCompleted('a', promptBoundaries({ model: 'm', messages: base }));
+      // 3000 matched of ~6000: warm. 3000 matched of ~9000: cold, though the match is reported.
+      expect(lanes.classify('a', promptBoundaries({ model: 'm', messages: [...base, { role: 'user', content: text(2990) }] })).warm).toBe(true);
+      const tooLong = lanes.classify('a', promptBoundaries({ model: 'm', messages: [...base, { role: 'user', content: text(6000) }] }));
+      expect(tooLong.warm).toBe(false);
+      expect(tooLong.matchedTokens).toBeGreaterThan(3000);
+    });
+
+    it('forgets a prefix after 5 minutes', () => {
+      const lanes = new SellerLanes(10);
+      lanes.recordCompleted('a', promptBoundaries(turn('s1', 1)));
+      vi.advanceTimersByTime(5 * 60_000 - 1);
+      expect(lanes.classify('a', promptBoundaries(turn('s1', 2))).warm).toBe(true);
+      vi.advanceTimersByTime(1);
+      expect(lanes.classify('a', promptBoundaries(turn('s1', 2))).warm).toBe(false);
+    });
+
+    it('evicts the least recently completed prefix past 50,000 entries', () => {
+      const lanes = new SellerLanes(10);
+      const prompt = (i: number) => ({ hashes: [`h${i}`], tokens: [2100], promptTokens: 2100 });
+      lanes.recordCompleted('a', prompt(0));
+      lanes.recordCompleted('a', prompt(1));
+      for (let i = 2; i < 50_001; i += 1) lanes.recordCompleted('b', prompt(i));
+      // 50,001 entries: the oldest (buyer a's prompt 0) is gone, prompt 1 is still there.
+      expect(lanes.classify('a', prompt(0)).warm).toBe(false);
+      expect(lanes.classify('a', prompt(1)).warm).toBe(true);
+    });
+
+    it('reads Anthropic system prompts and Responses input, and nothing from a non-chat body', () => {
+      expect(promptBoundaries({ model: 'm', system: 'be brief', messages: [{ role: 'user', content: 'hi' }] })!.hashes).toHaveLength(2);
+      expect(promptBoundaries({ model: 'm', input: [{ role: 'user', content: 'hi' }] })!.hashes).toHaveLength(1);
+      expect(promptBoundaries({ model: 'm', input: 'hi' })!.promptTokens).toBe(1);
+      expect(promptBoundaries({ model: 'm', prompt: 'a cat' })).toBeNull();
+      expect(promptBoundaries([1, 2])).toBeNull();
+      expect(promptBoundaries(null)).toBeNull();
+      // The model is part of every boundary.
+      expect(promptBoundaries({ model: 'a', input: 'hi' })!.hashes[0]).not.toBe(promptBoundaries({ model: 'b', input: 'hi' })!.hashes[0]);
+    });
+  });
+
+  describe('admission and the warm queue', () => {
+    it('admits every request at once while a slot is free, with no reserve', () => {
+      const lanes = new SellerLanes(3);
+      for (const buyer of ['a', 'b', 'c']) expect(now(lanes.acquire(cold(buyer))).admitted).toBe(true);
+      expect(lanes.active).toBe(3);
+    });
+
+    it('holds a warm request at the limit for up to 5000 ms', async () => {
+      const lanes = new SellerLanes(1);
+      fill(lanes, 1);
+      const held = waits(lanes.acquire(warm('w')));
+      vi.advanceTimersByTime(4999);
+      await settle();
+      expect(lanes.stats.warmQueueTimeouts).toBe(0);
+      vi.advanceTimersByTime(1);
+      expect(await held).toEqual({ admitted: false, refusal: 'warm_full', heldMs: 5000 });
+      expect(lanes.queued).toBe(0);
+    });
+
+    it('refuses a warm request at once when max(4, C_eff) warm requests already wait', () => {
+      const lanes = new SellerLanes(2);
+      fill(lanes, 2);
+      for (let i = 0; i < 4; i += 1) waits(lanes.acquire(warm(`w${i}`)));
+      expect(now(lanes.acquire(warm('w4')))).toEqual({ admitted: false, refusal: 'warm_full', heldMs: 0 });
+      expect(lanes.stats.refusedWarmFull).toBe(1);
+      lanes.close();
+    });
+
+    it('wakes warm waiters by fewest warm-queue admissions, then fewest slots, then oldest', async () => {
+      const lanes = new SellerLanes(3);
+      const slots = [now(lanes.acquire(cold('a'))), now(lanes.acquire(cold('x'))), now(lanes.acquire(cold('y')))];
+      const { order, watch } = watcher();
+      watch('a1', waits(lanes.acquire(warm('a'))));
+      vi.advanceTimersByTime(10);
+      watch('b1', waits(lanes.acquire(warm('b'))));
+      vi.advanceTimersByTime(10);
+      watch('b2', waits(lanes.acquire(warm('b'))));
+      vi.advanceTimersByTime(10);
+      watch('c1', waits(lanes.acquire(warm('c'))));
+      // a holds a slot and b does not: b first though a waited longer; then c (b was served); then a, whose slot
+      // freed, before b's second waiter (b was served).
+      for (const admission of [slots[1], slots[2], slots[0]]) { lanes.release(admission, 200); await settle(); }
+      expect(order).toEqual(['b1', 'c1', 'a1']);
+      lanes.close();
+    });
+
+    it('within a buyer serves the longest matched prefix, unless a waiter is past 500 ms', async () => {
+      const lanes = new SellerLanes(1);
+      let slot = fill(lanes, 1)[0]!;
+      const { order, held, watch } = watcher();
+      watch('short', waits(lanes.acquire(warm('a', 2100))));
+      watch('long', waits(lanes.acquire(warm('a', 9000))));
+      lanes.release(slot, 200);
+      await settle();
+      expect(order).toEqual(['long']);
+      vi.advanceTimersByTime(100);
+      watch('longer', waits(lanes.acquire(warm('a', 20_000))));
+      vi.advanceTimersByTime(400);
+      // `short` has waited 500 ms: it goes before the longer prefix.
+      slot = held.get('long')!;
+      lanes.release(slot, 200);
+      await settle();
+      expect(order).toEqual(['long', 'short']);
+      lanes.close();
+    });
+  });
+
+  describe('the cold front door', () => {
+    it('lets the first cold waiter predict up to 3000 ms and wait 3000 ms; refuses a second over 2400 ms', async () => {
+      const lanes = new SellerLanes(2);
+      fill(lanes, 2);
+      // mu 2000, C_eff 2: slotMs 1000, coldShare 0.5, coldStepMs 2000. Position 1: 2000 <= 3000; 2: 4000 > 2400.
+      const first = waits(lanes.acquire(cold('c')));
+      expect(now(lanes.acquire(cold('d')))).toEqual({ admitted: false, refusal: 'cold_full', heldMs: 0 });
+      expect(lanes.stats.sojourn_full).toBe(1);
+      vi.advanceTimersByTime(2999);
+      await settle();
+      expect(lanes.stats.coldQueueTimeouts).toBe(0);
+      vi.advanceTimersByTime(1);
+      expect(await first).toEqual({ admitted: false, refusal: 'cold_full', heldMs: 3000 });
+      expect(lanes.stats.refusedColdFull).toBe(2);
+    });
+
+    it('refuses even the first cold waiter when its predicted wait is over 3000 ms', () => {
+      const lanes = new SellerLanes(1);
+      fill(lanes, 1);
+      // slotMs 2000, coldStepMs 4000 > 3000.
+      expect(now(lanes.acquire(cold('c'))).admitted).toBe(false);
+      expect(lanes.stats.sojourn_full).toBe(1);
+    });
+
+    it('stops at max(4, C_eff) waiters once the predicted wait would allow more (hard_full)', () => {
+      const lanes = fastLanes(8);
+      fill(lanes, 8);
+      for (let i = 0; i < 8; i += 1) waits(lanes.acquire(cold(`q${i}`)));
+      expect(now(lanes.acquire(cold('q9'))).admitted).toBe(false);
+      expect(lanes.stats.hard_full).toBe(1);
+      expect(lanes.queued).toBe(8);
+      lanes.close();
+    });
+
+    it('caps one buyer\'s waiters so another buyer still finds a place (buyer_fair_cap)', () => {
+      const lanes = new SellerLanes(8);
+      fill(lanes, 8);
+      // slotMs 250, coldStepMs 500: Q_eff = floor(2400 / 500) = 4.
+      for (let i = 0; i < 3; i += 1) waits(lanes.acquire(cold('a')));
+      expect(now(lanes.acquire(cold('a'))).admitted).toBe(false); // free 1 < 2
+      expect(lanes.stats.buyer_fair_cap).toBe(1);
+      waits(lanes.acquire(cold('b'))); // a new buyer: position 4, 2000 <= 2400
+      expect(now(lanes.acquire(cold('c'))).admitted).toBe(false); // position 5: 2500 > 2400
+      expect(lanes.stats.sojourn_full).toBe(1);
+      lanes.close();
+    });
+  });
+
+  it('alternates warm and cold 1:1 while both queues wait', async () => {
+    const lanes = new SellerLanes(2);
+    const running = fill(lanes, 2);
+    const { order, held, watch } = watcher();
+    watch('c', waits(lanes.acquire(cold('c'))));
+    for (const buyer of ['w1', 'w2', 'w3']) watch(buyer, waits(lanes.acquire(warm(buyer))));
+    lanes.release(running[0], 200);
+    await settle();
+    lanes.release(running[1], 200);
+    await settle();
+    lanes.release(held.get('w1'), 200);
+    await settle();
+    expect(order).toEqual(['w1', 'c', 'w2']);
+    expect(lanes.stats.antiStarvation).toBe(1);
+    lanes.close();
+  });
+
+  describe('fair cold dequeue', () => {
+    /** A bursty buyer queues three cold requests, then a polite buyer one; four slots free one at a time. */
+    const contention = async (coldFairness: 'drr' | 'fifo') => {
+      const lanes = new SellerLanes(8, { coldFairness });
+      const running = fill(lanes, 8);
+      const { order, watch } = watcher();
+      for (const label of ['hog1', 'hog2', 'hog3']) watch(label, waits(lanes.acquire(cold('hog'))));
+      watch('polite1', waits(lanes.acquire(cold('polite'))));
+      for (const admission of running.slice(0, 4)) { lanes.release(admission, 200); await settle(); }
+      return order;
+    };
+
+    it('serves the polite buyer second, not behind the bursty buyer\'s whole burst', async () => {
+      expect(await contention('drr')).toEqual(['hog1', 'polite1', 'hog2', 'hog3']);
+    });
+
+    it('in fifo mode serves arrival order', async () => {
+      expect(await contention('fifo')).toEqual(['hog1', 'hog2', 'hog3', 'polite1']);
+    });
+
+    it('counts slots a buyer already holds, keeps arrival order within a buyer, and forgets once the queue empties', async () => {
+      const lanes = new SellerLanes(8);
+      const running = [
+        now(lanes.acquire(cold('hog'))), now(lanes.acquire(cold('hog'))), now(lanes.acquire(cold('hog'))),
+        ...fill(lanes, 5),
+      ];
+      const { order, held, watch } = watcher();
+      watch('hog1', waits(lanes.acquire(cold('hog'))));
+      watch('polite1', waits(lanes.acquire(cold('polite'))));
+      watch('polite2', waits(lanes.acquire(cold('polite'))));
+      // hog holds three slots: polite's waiters go first (scores 0, then 1 + 1), in their own order.
+      for (const admission of running.slice(3, 6)) { lanes.release(admission, 200); await settle(); }
+      expect(order).toEqual(['polite1', 'polite2', 'hog1']);
+      expect(lanes.queued).toBe(0);
+      // The queue emptied: the counts start over, so the oldest waiter of two idle buyers goes first.
+      for (const label of ['polite1', 'polite2', 'hog1']) lanes.release(held.get(label), 200);
+      for (const admission of running.slice(0, 3)) lanes.release(admission, 200);
+      fill(lanes, 8 - lanes.active, 'g');
+      watch('polite3', waits(lanes.acquire(cold('polite'))));
+      watch('hog2', waits(lanes.acquire(cold('hog'))));
+      lanes.release(running[6], 200);
+      await settle();
+      expect(order.at(-1)).toBe('polite3');
+      lanes.close();
+    });
+  });
+
+  describe('service time', () => {
+    it('updates mu only for a 2xx answer', () => {
+      const lanes = new SellerLanes(4);
+      for (const status of [429, 500, 400, 503, undefined]) {
+        const admission = now(lanes.acquire(cold('a')));
+        vi.advanceTimersByTime(10);
+        lanes.release(admission, status);
+        expect(lanes.mu).toBe(2000);
+      }
+      const admission = now(lanes.acquire(cold('a')));
+      vi.advanceTimersByTime(1000);
+      lanes.release(admission, 200);
+      expect(lanes.mu).toBe(0.8 * 2000 + 0.2 * 1000);
+    });
+
+    it('keeps mu within [400, 10000] ms', () => {
+      const lanes = new SellerLanes(1);
+      for (let i = 0; i < 30; i += 1) {
+        const admission = now(lanes.acquire(cold('a')));
+        vi.advanceTimersByTime(60_000);
+        lanes.release(admission, 200);
+      }
+      expect(lanes.mu).toBe(10_000);
+      for (let i = 0; i < 30; i += 1) lanes.release(now(lanes.acquire(cold('a'))), 204);
+      expect(lanes.mu).toBe(400);
+    });
+
+    it('updates the warm share on every release', () => {
+      const lanes = new SellerLanes(1);
+      lanes.release(now(lanes.acquire(warm('a'))), 500);
+      expect(lanes.wShare).toBeCloseTo(0.55);
+      lanes.release(now(lanes.acquire(cold('a'))), undefined);
+      expect(lanes.wShare).toBeCloseTo(0.495);
+    });
+  });
+
+  describe('upstream limits', () => {
+    it('cuts C_eff and drops only the cold queue on a first 429; a second within 3 s drops the warm queue too', async () => {
+      const lanes = new SellerLanes(4);
+      fill(lanes, 4);
+      const warmWait = waits(lanes.acquire(warm('w')));
+      const coldWait = waits(lanes.acquire(cold('c')));
+      lanes.upstreamStatus(429);
+      expect(lanes.cap).toBe(3);
+      expect(await coldWait).toMatchObject({ admitted: false, refusal: 'cold_full' });
+      let warmSettled = false;
+      void warmWait.then(() => { warmSettled = true; });
+      await settle();
+      expect(warmSettled).toBe(false);
+      expect(lanes.queued).toBe(1);
+      vi.advanceTimersByTime(3000);
+      lanes.upstreamStatus(503);
+      expect(await warmWait).toMatchObject({ admitted: false, refusal: 'warm_full' });
+      expect(lanes.queued).toBe(0);
+      expect(lanes.stats.queueDropped).toBe(2);
+    });
+
+    it('at its floor still drops the cold queue on a 429, and both queues on a repeat', async () => {
+      const lanes = new SellerLanes(2);
+      fill(lanes, 2);
+      expect(lanes.cap).toBe(2);
+      const warmWait = waits(lanes.acquire(warm('w')));
+      const coldWait = waits(lanes.acquire(cold('c')));
+      lanes.upstreamStatus(429);
+      expect(lanes.cap).toBe(2);
+      expect(await coldWait).toMatchObject({ admitted: false });
+      expect(lanes.queued).toBe(1);
+      vi.advanceTimersByTime(4000);
+      // More than 3 s later: a first 429 again, the warm waiter stays.
+      const coldAgain = waits(lanes.acquire(cold('c')));
+      lanes.upstreamStatus(429);
+      expect(await coldAgain).toMatchObject({ admitted: false });
+      expect(lanes.queued).toBe(1);
+      lanes.upstreamStatus(429);
+      expect(await warmWait).toMatchObject({ admitted: false, refusal: 'warm_full' });
+    });
+
+    it('ignores other statuses', () => {
+      const lanes = new SellerLanes(4);
+      fill(lanes, 4);
+      for (const status of [200, 400, 500, 502]) lanes.upstreamStatus(status);
+      expect(lanes.cap).toBe(4);
+    });
+
+    it('raises C_eff by one after 15 s without a cut, giving the new slot to a waiter before the arrival', async () => {
+      const lanes = new SellerLanes(4);
+      const running = fill(lanes, 4);
+      lanes.upstreamStatus(429);
+      expect(lanes.cap).toBe(3);
+      lanes.release(running[0], 200);
+      lanes.release(running[1], 200);
+      expect(lanes.active).toBe(2);
+      // At the limit (3) with a warm waiter: an arrival 14.999 s after the cut raises nothing.
+      fill(lanes, 1, 'g');
+      expect(lanes.active).toBe(3);
+      vi.advanceTimersByTime(14_000);
+      const { order, watch } = watcher();
+      watch('w', waits(lanes.acquire(warm('w'))));
+      vi.advanceTimersByTime(999);
+      waits(lanes.acquire(warm('w2')));
+      expect(lanes.cap).toBe(3);
+      vi.advanceTimersByTime(1);
+      // 15 s after the cut: the arrival raises C_eff, the new slot goes to the oldest waiter.
+      const late = lanes.acquire(warm('w3'));
+      expect(lanes.cap).toBe(4);
+      expect(lanes.stats.ceffRaises).toBe(1);
+      await settle();
+      expect(order).toEqual(['w']);
+      expect(late).toBeInstanceOf(Promise);
+      lanes.close();
+    });
+  });
+
+  describe('wouldRefuseCold', () => {
+    const snapshot = (lanes: SellerLanes) => JSON.stringify({ stats: lanes.stats, cap: lanes.cap, queued: lanes.queued, active: lanes.active });
+
+    it('is false while a slot is free', () => {
+      const lanes = new SellerLanes(2);
+      expect(lanes.wouldRefuseCold('a')).toBe(false);
+      fill(lanes, 1);
+      expect(lanes.wouldRefuseCold('a')).toBe(false);
+    });
+
+    it('matches what acquire would do, for each check, and changes nothing', () => {
+      // sojourn_full: one slot, coldStepMs 4000.
+      const one = new SellerLanes(1);
+      fill(one, 1);
+      const before = snapshot(one);
+      expect(one.wouldRefuseCold('a')).toBe(true);
+      expect(snapshot(one)).toBe(before);
+      expect(now(one.acquire(cold('a'))).admitted).toBe(false);
+      expect(one.stats.sojourn_full).toBe(1);
+
+      // buyer_fair_cap: a's fourth waiter is refused, b's first is not.
+      const eight = new SellerLanes(8);
+      fill(eight, 8);
+      expect(eight.wouldRefuseCold('a')).toBe(false);
+      for (let i = 0; i < 3; i += 1) waits(eight.acquire(cold('a')));
+      const queued = snapshot(eight);
+      expect(eight.wouldRefuseCold('a')).toBe(true);
+      expect(eight.wouldRefuseCold('b')).toBe(false);
+      expect(snapshot(eight)).toBe(queued);
+      eight.close();
+
+      // hard_full.
+      const fast = fastLanes(8);
+      fill(fast, 8);
+      for (let i = 0; i < 8; i += 1) waits(fast.acquire(cold(`q${i}`)));
+      expect(fast.wouldRefuseCold('z')).toBe(true);
+      expect(fast.stats.hard_full).toBe(0);
+      fast.close();
+    });
+
+    it('is false when an arrival would raise C_eff', () => {
+      const lanes = new SellerLanes(4);
+      const running = fill(lanes, 4);
+      lanes.upstreamStatus(429);
+      lanes.release(running[0]);
+      expect(lanes.cap).toBe(3);
+      expect(lanes.active).toBe(3);
+      vi.advanceTimersByTime(14_000);
+      // slotMs 667, coldStepMs 1333: one waiter fits, a second would wait 2667 ms > 2400.
+      waits(lanes.acquire(cold('q')));
+      expect(lanes.wouldRefuseCold('a')).toBe(true);
+      vi.advanceTimersByTime(1000);
+      expect(lanes.wouldRefuseCold('a')).toBe(false);
+      expect(lanes.cap).toBe(3);
+      lanes.close();
+    });
+  });
+
+  describe('cleanup', () => {
+    it('frees a slot once when the same admission is released twice', async () => {
+      const lanes = new SellerLanes(2);
+      const [a, b] = fill(lanes, 2);
+      const { order, watch } = watcher();
+      watch('w1', waits(lanes.acquire(warm('w1'))));
+      watch('w2', waits(lanes.acquire(warm('w2'))));
+      lanes.release(a, 200);
+      lanes.release(a, 200);
+      await settle();
+      expect(order).toEqual(['w1']);
+      expect(lanes.active).toBe(2);
+      expect(lanes.mu).toBeCloseTo(0.8 * 2000);
+      lanes.release(b, 200);
+      lanes.release(undefined);
+      lanes.release({ admitted: false, refusal: 'cold_full', heldMs: 0 });
+      await settle();
+      expect(order).toEqual(['w1', 'w2']);
+      lanes.close();
+    });
+
+    it('keeps the slots by buyer right after a double release: the buyer still holding one is served later', async () => {
+      const lanes = new SellerLanes(3);
+      const a1 = now(lanes.acquire(cold('a')));
+      now(lanes.acquire(cold('a')));
+      const x = now(lanes.acquire(cold('x')));
+      lanes.release(a1, 200);
+      lanes.release(a1, 200);
+      now(lanes.acquire(cold('y')));
+      const { order, watch } = watcher();
+      // a still holds one slot, b none: b's warm waiter goes first though a's is older.
+      watch('a', waits(lanes.acquire(warm('a'))));
+      vi.advanceTimersByTime(10);
+      watch('b', waits(lanes.acquire(warm('b'))));
+      lanes.release(x, 200);
+      await settle();
+      expect(order).toEqual(['b']);
+      lanes.close();
+    });
+
+    it('leaves no timer behind: admitted, timed-out, dropped and closed waiters', async () => {
+      const lanes = new SellerLanes(1);
+      const [slot] = fill(lanes, 1);
+      const handedOver = waits(lanes.acquire(warm('w1')));
+      lanes.release(slot, 200);
+      expect(await handedOver).toMatchObject({ admitted: true });
+      expect(vi.getTimerCount()).toBe(0);
+      const timedOut = waits(lanes.acquire(warm('w2')));
+      vi.advanceTimersByTime(5000);
+      expect(await timedOut).toMatchObject({ admitted: false });
+      expect(vi.getTimerCount()).toBe(0);
+      const closed = waits(lanes.acquire(warm('w3')));
+      lanes.close();
+      expect(await closed).toMatchObject({ admitted: false, refusal: 'warm_full' });
+      expect(vi.getTimerCount()).toBe(0);
+      expect(lanes.queued).toBe(0);
+    });
+  });
+
+  it('names its cold fairness in its log line and refuses with the lane header only', () => {
+    expect(new SellerLanes(2).describe()).toContain('coldFairness=drr');
+    expect(new SellerLanes(2, { coldFairness: 'fifo' }).describe()).toContain('coldFairness=fifo');
+    expect(new SellerLanes(2).refusalHeaders('cold_full')).toEqual({ [LANE_REFUSAL_HEADER]: 'cold_full' });
+  });
+
+  it('reads ANTSEED_SELLER_LANES', () => {
+    for (const value of [undefined, '', 'on', 'drr', ' DRR ', 'anything']) {
+      expect(sellerLaneOptionsFromEnv({ ANTSEED_SELLER_LANES: value })).toEqual({ coldFairness: 'drr' });
+    }
+    expect(sellerLaneOptionsFromEnv({ ANTSEED_SELLER_LANES: 'fifo' })).toEqual({ coldFairness: 'fifo' });
+    for (const value of ['off', '0', 'false', 'OFF']) expect(sellerLaneOptionsFromEnv({ ANTSEED_SELLER_LANES: value })).toBeNull();
+  });
+});

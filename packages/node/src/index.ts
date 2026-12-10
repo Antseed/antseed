@@ -231,6 +231,8 @@ export {
   buildSelfHealthErrorResponse,
   describeServiceHealth,
   VIDEO_DOWNLOAD_BUSY_CODE,
+  LANE_REFUSAL_HEADER,
+  SELLER_BUSY_CODE,
 } from './health/self-health-error.js';
 export {
   buildNetworkServiceOffers,

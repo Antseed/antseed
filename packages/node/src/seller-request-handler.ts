@@ -81,7 +81,7 @@ import { ExposedSseStream, exposedJsonBody, type SellerCost } from './utils/resp
 import { usageForBilling } from '@antseed/buyer-core';
 import { isCanonicalRequestPath } from './proxy/request-path.js';
 import { SERVICE_REQUIRED, billedRequestBody, requestedMaxOutputTokens, type BilledRequestBody } from './requested-service.js';
-import { buildSelfHealthErrorResponse, buildUpstreamRateLimitedResponse, buildUpstreamUnavailableResponse, describeUpstreamError, isUpstreamAccountError, isUpstreamFailureStatus, isVideoDownloadBusy, upstreamBotBlock } from './health/self-health-error.js';
+import { LANE_REFUSAL_HEADER, buildSelfHealthErrorResponse, buildSellerBusyResponse, buildUpstreamRateLimitedResponse, buildUpstreamUnavailableResponse, describeUpstreamError, isUpstreamAccountError, isUpstreamFailureStatus, isVideoDownloadBusy, upstreamBotBlock } from './health/self-health-error.js';
 import type { ServicePerformanceTracker } from './health/service-performance.js';
 import { StreamOutcome } from './health/stream-outcome.js';
 import { routingProtocolForPath, routingProtocolOf, routingRequestOf, routingWireProtocol, ROUTING_PROTOCOLS, type RoutingProtocol } from '@antseed/protocol/routing';
@@ -211,6 +211,13 @@ function setTrustedHeader(headers: Record<string, string>, name: string, value: 
 function markFreeAllowance(headers: Record<string, string>, covered: boolean): void {
   takeHeader(headers, FREE_TIER_SERVED_HEADER);
   if (covered) setTrustedHeader(headers, FREE_TIER_SERVED_HEADER, FREE_TIER_SERVED_COVERED);
+}
+
+/** Only Antseed's own headers of a provider's refusal: it cannot set the content type or a retry-after. */
+function antseedHeaders(headers: Record<string, string> | undefined): Record<string, string> {
+  return Object.fromEntries(Object.entries(headers ?? {})
+    .map(([name, value]) => [name.toLowerCase(), value] as const)
+    .filter(([name]) => name.startsWith('x-antseed-')));
 }
 
 /** Remove a header in any letter case and return its value. */
@@ -502,6 +509,11 @@ export class SellerRequestHandler {
         }
       }
 
+      // Tell the provider who the buyer really is (from the authenticated connection), before its request check:
+      // a provider's lanes judge a request by its buyer. Video jobs belong to one buyer too: a provider that checks
+      // job ownership by this header must not see a buyer-sent copy with different casing.
+      setTrustedHeader(request.headers, 'x-antseed-buyer-peer-id', buyerPeerId);
+
       // A request the provider refuses anyway is answered before any payment step.
       let refusal: ProviderRequestRefusal | null;
       try {
@@ -512,7 +524,7 @@ export class SellerRequestHandler {
         return;
       }
       if (refusal) {
-        this._sendJsonError(mux, request.requestId, refusal.statusCode, refusal.code, refusal.message);
+        this._sendJsonError(mux, request.requestId, refusal.statusCode, refusal.code, refusal.message, antseedHeaders(refusal.headers));
         return;
       }
 
@@ -1067,11 +1079,6 @@ export class SellerRequestHandler {
       // Track active seller session at request start
       this._deps.sessionTracker?.getOrCreateSession(buyerPeerId, provider.name);
 
-      // Tell the provider who the buyer really is (from the authenticated connection).
-      // Needed now that video jobs belong to one buyer: a provider that checks job
-      // ownership by this header must not see a buyer-sent copy with different casing.
-      setTrustedHeader(request.headers, 'x-antseed-buyer-peer-id', buyerPeerId);
-
       const requestedModel = this._extractRequestedService(request) ?? 'unknown';
       debugLog(`[SellerHandler] Routing to provider "${provider.name}" model="${requestedModel}"`);
       const startTime = Date.now();
@@ -1181,10 +1188,19 @@ export class SellerRequestHandler {
           // Polling or downloading a video already paid for says nothing about the account's credit.
           const upstreamBody = response.body ?? new Uint8Array(0);
           const upstreamError = statusCode >= 400 ? new TextDecoder().decode(upstreamBody.slice(0, 2_000)) : '';
-          this._deps.emit('provider:response', { provider, service: requestedModel, statusCode, body: upstreamError, billable: videoRoute?.action !== 'retrieve' });
+          // The provider's own lanes refused it without calling the upstream: it says nothing about the upstream's
+          // health, and the buyer is told the seller is busy, with no retry-after.
+          const laneRefusal = !streamedResponseStarted && statusCode === 429
+            ? takeHeader({ ...response.headers }, LANE_REFUSAL_HEADER)
+            : undefined;
+          if (!laneRefusal) {
+            this._deps.emit('provider:response', { provider, service: requestedModel, statusCode, body: upstreamError, billable: videoRoute?.action !== 'retrieve' });
+          }
           const upstreamStatusCode = statusCode;
           let maskedAs: 'account' | 'blocked' | 'self-health' | null = null;
-          if (!streamedResponseStarted && isUpstreamAccountError(statusCode, upstreamError)) {
+          if (laneRefusal) {
+            response = buildSellerBusyResponse(request.requestId, laneRefusal);
+          } else if (!streamedResponseStarted && isUpstreamAccountError(statusCode, upstreamError)) {
             // A Cloudflare block is masked too: it refused the seller's request, and its page names the upstream.
             maskedAs = upstreamBotBlock(statusCode, upstreamError) ? 'blocked' : 'account';
             response = buildUpstreamUnavailableResponse(request.requestId, requestedModel);
@@ -1193,7 +1209,7 @@ export class SellerRequestHandler {
             response = buildUpstreamRateLimitedResponse(request.requestId, requestedModel, takeHeader({ ...response.headers }, 'retry-after'));
           }
           const health = serviceHealthOf(provider.serviceHealth, requestedModel);
-          if (!streamedResponseStarted && isServiceHealthFailing(health) && isUpstreamFailureStatus(statusCode)) {
+          if (!laneRefusal && !streamedResponseStarted && isServiceHealthFailing(health) && isUpstreamFailureStatus(statusCode)) {
             response = buildSelfHealthErrorResponse(request.requestId, requestedModel, health, response);
             statusCode = response.statusCode;
             maskedAs ??= 'self-health';
