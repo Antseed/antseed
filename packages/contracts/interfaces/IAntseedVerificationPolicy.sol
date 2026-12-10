@@ -16,6 +16,6 @@ interface IAntseedVerificationPolicy is IAntseedEpochClaimGate {
     function markActive(uint256 agentId) external;
 
     /// @notice Called by a registered module when it cut `agentId`'s reward for `epoch`. Ignored once
-    ///         the epoch is claimable.
+    ///         the epoch is claimable, and from a slot that is disabled or cannot cut the seller.
     function markPenalized(uint256 epoch, uint256 agentId) external;
 }

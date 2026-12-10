@@ -26,7 +26,8 @@ import { IVerificationModule, VerificationEffects } from "../interfaces/IVerific
 ///         Verdicts (as `AntseedKbfAudits`): a verdict is recorded once `requiredReports[verdict]`
 ///         distinct reporters report it for the same (agent, service, model) in the same epoch and
 ///         report round (defaults: SAME 1, DIFF 2, UNDETERMINED 1); replacing a live DIFF needs
-///         `diffReplacementReports`. A round moves on whenever the service's DIFF state moves, the
+///         `diffReplacementReports`. A reporter repeating its report confirms a verdict that already
+///         has enough reports (after `requiredReports` was lowered) once per round. A round moves on whenever the service's DIFF state moves, the
 ///         owner clears it, or any auditor is suspended (`revocationNonce`). Each (agent, service)
 ///         keeps its latest verdict and the epoch it stops counting in; SAME and DIFF are counted per
 ///         expiry epoch, so an agent's status sums only live verdicts.
@@ -35,7 +36,9 @@ import { IVerificationModule, VerificationEffects } from "../interfaces/IVerific
 ///         penaltyBpsPerDiffSq)` and diversified buyers by `diversifiedBuyerPenaltyShareBps` of that,
 ///         and flag a fault; otherwise live SAMEs give `min(same * bonusBpsPerSame, maxBonusBps)`.
 ///         The first DIFF recorded for a service in an epoch also cuts the agent's claim for that
-///         epoch; the cut is fixed when recorded and never moves once the epoch is claimable.
+///         epoch; the cut is fixed when recorded and never moves once the epoch is claimable. Only an
+///         agent with pool power in the epoch gets a claim cut or a penalized-list entry, so unstaked
+///         agents cannot crowd the list.
 ///
 ///         Credits (to `rewards.credit`, which never blocks a verdict), only for models that are
 ///         creditable (allowlisted, or with their own credit rate, unless the allowlist is off):
@@ -43,7 +46,8 @@ import { IVerificationModule, VerificationEffects } from "../interfaces/IVerific
 ///           `minRealResultsBps` of its staked agents' results are SAME or DIFF, for the first
 ///           `maxCreditedAuditsPerModelPerEpoch` such submissions per (epoch, model).
 ///         - DIFF confirmation: the reports that first confirm a DIFF for (epoch, agent, service,
-///           model) each earn `confirmedDiffBonusCredits`; DIFF reports after that earn nothing.
+///           model) of an agent with pool power each earn `confirmedDiffBonusCredits`; DIFF reports
+///           after that, and DIFFs of unstaked agents, earn nothing.
 contract AntseedKbfAuditsV2 is IVerificationModule, Ownable2Step {
     uint256 public constant BPS = 10_000;
     uint256 public constant MAX_RESULTS_PER_AUDIT = 256;
@@ -129,6 +133,8 @@ contract AntseedKbfAuditsV2 is IVerificationModule, Ownable2Step {
     mapping(bytes32 reportKey => mapping(address reporter => ModelVerdict verdict)) private _reports;
     mapping(bytes32 reportKey => address[] auditors) private _diffReporters;
     mapping(bytes32 reportKey => mapping(address reporter => bool listed)) private _diffListed;
+    /// @dev Bit `verdict` is set once that verdict was recorded from the key.
+    mapping(bytes32 reportKey => uint8 verdicts) private _recordedVerdicts;
 
     // ── verdicts ──
     mapping(uint256 agentId => mapping(bytes32 serviceHash => ModelServiceStatus status)) private _services;
@@ -405,7 +411,7 @@ contract AntseedKbfAuditsV2 is IVerificationModule, Ownable2Step {
                 ++staked;
                 if (result.verdict == ModelVerdict.SAME || result.verdict == ModelVerdict.DIFF) ++real;
             }
-            _report(result.agentId, result.serviceHash, modelHash, result.verdict, epoch, reporter);
+            _report(result.agentId, result.serviceHash, modelHash, result.verdict, epoch, reporter, stakedAgent);
         }
 
         emit ModelAudited(modelHash, msg.sender, epoch, evidenceHash, evidenceUri, count, staked, real);
@@ -531,7 +537,8 @@ contract AntseedKbfAuditsV2 is IVerificationModule, Ownable2Step {
         bytes32 modelHash,
         ModelVerdict verdict,
         uint256 epoch,
-        address reporter
+        address reporter,
+        bool stakedAgent
     ) private {
         uint256 round = reportRound(agentId, serviceHash);
         bytes32 key = reportKey(epoch, agentId, serviceHash, modelHash, round);
@@ -555,23 +562,34 @@ contract AntseedKbfAuditsV2 is IVerificationModule, Ownable2Step {
             required = diffReplacementReports;
         }
         emit ServiceAudited(agentId, serviceHash, msg.sender, modelHash, verdict, round, reports, required);
-        if (reports < required || (!addsSupport && required != 1)) return;
+        if (reports < required) return;
+        // A repeat confirms only a verdict this key has not recorded yet (`requiredReports` lowered),
+        // so one reporter can never flip a service back and forth.
+        uint8 bit = uint8(1) << uint8(verdict);
+        uint8 recorded = _recordedVerdicts[key];
+        if (!addsSupport && recorded & bit != 0) return;
+        _recordedVerdicts[key] = recorded | bit;
 
-        _record(agentId, serviceHash, modelHash, verdict, epoch);
-        if (diff) _confirmDiff(key, epoch, agentId, serviceHash, modelHash);
+        _record(agentId, serviceHash, modelHash, verdict, epoch, stakedAgent);
+        if (diff) _confirmDiff(key, epoch, agentId, serviceHash, modelHash, stakedAgent);
     }
 
     /// @dev The first confirmation of a DIFF for (epoch, agent, service, model) pays every auditor
     ///      whose reporter still reports DIFF in the confirming round, when the model is creditable.
-    function _confirmDiff(bytes32 key, uint256 epoch, uint256 agentId, bytes32 serviceHash, bytes32 modelHash)
-        private
-    {
+    function _confirmDiff(
+        bytes32 key,
+        uint256 epoch,
+        uint256 agentId,
+        bytes32 serviceHash,
+        bytes32 modelHash,
+        bool stakedAgent
+    ) private {
         bytes32 confirmation = confirmationKey(epoch, agentId, serviceHash, modelHash);
         if (diffConfirmed[confirmation]) return;
         diffConfirmed[confirmation] = true;
         address[] storage auditors = _diffReporters[key];
         uint256 count = auditors.length;
-        uint256 bonus = isCreditableModel(modelHash) ? confirmedDiffBonusCredits : 0;
+        uint256 bonus = stakedAgent && isCreditableModel(modelHash) ? confirmedDiffBonusCredits : 0;
         uint256 paid;
         for (uint256 i; i < count; ++i) {
             address auditor = auditors[i];
@@ -604,15 +622,20 @@ contract AntseedKbfAuditsV2 is IVerificationModule, Ownable2Step {
     //                        INTERNAL: VERDICTS
     // ═══════════════════════════════════════════════════════════════════
 
-    function _record(uint256 agentId, bytes32 serviceHash, bytes32 modelHash, ModelVerdict verdict, uint256 epoch)
-        private
-    {
+    function _record(
+        uint256 agentId,
+        bytes32 serviceHash,
+        bytes32 modelHash,
+        ModelVerdict verdict,
+        uint256 epoch,
+        bool stakedAgent
+    ) private {
         ModelServiceStatus storage service = _services[agentId][serviceHash];
         if (service.modelHash != modelHash) {
             if (service.modelHash != bytes32(0)) _resetService(agentId, serviceHash, service, epoch);
             service.modelHash = modelHash;
         }
-        if (verdict == ModelVerdict.DIFF) _recordEpochDiff(epoch, agentId, serviceHash);
+        if (verdict == ModelVerdict.DIFF && stakedAgent) _recordEpochDiff(epoch, agentId, serviceHash);
         uint64 validUntilEpoch = uint64(epoch + validityEpochs);
         // The same verdict again in the same epoch, counting as long, changes nothing.
         if (service.verdict == verdict && service.epoch == epoch && service.validUntilEpoch == validUntilEpoch) return;

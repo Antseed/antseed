@@ -24,6 +24,11 @@ import { AntseedStateAuditBase } from "./AntseedStateAuditBase.sol";
 ///         agent is on probation. A penalty counts for `validityEpochs` from the audited epoch, costs
 ///         good standing, cuts the claim of the audited epoch while it is not claimable, and a severe
 ///         one puts the agent on probation.
+///
+///         The captive share compares buyer points with seller points, so a penalty keeps the seller
+///         and captive buyer caps equal: unequal caps would skew the next epoch's share while it is
+///         live. A record the owner clears after its epoch is final keeps its claim cut but no longer
+///         counts as a hit or costs standing.
 contract AntseedCaptiveBaseAudits is AntseedStateAuditBase, IVerificationModule {
     struct CaptiveParams {
         uint8 minOtherGoodSellers;
@@ -69,6 +74,8 @@ contract AntseedCaptiveBaseAudits is AntseedStateAuditBase, IVerificationModule 
     mapping(uint256 epoch => mapping(uint256 agentId => CaptiveRecord record)) private _records;
     mapping(uint256 agentId => CaptiveRecord record) private _latestPenalty;
     mapping(uint256 agentId => Probation probation) private _probation;
+    /// @notice Records cleared after their epoch was final: kept for the claim cut, ignored otherwise.
+    mapping(uint256 epoch => mapping(uint256 agentId => bool cleared)) public recordCleared;
 
     event ParamsSet(CaptiveParams params, uint32 paramsVersion);
     event CaptiveAuditFinalized(
@@ -120,13 +127,14 @@ contract AntseedCaptiveBaseAudits is AntseedStateAuditBase, IVerificationModule 
         _setParams(params_);
     }
 
-    /// @notice Emergency removal of a wrong record. Its live effect always goes; the record (claim
-    ///         cut, standing, window) only while `epoch` is not claimable, so a final epoch never moves.
-    ///         Probation it caused stays until `clearProbation`.
+    /// @notice Emergency removal of a wrong record. Its live effect, standing cost and window hit
+    ///         always go; the record itself (and its claim cut) only while `epoch` is not claimable, so
+    ///         a final epoch's claim never moves. Probation it caused stays until `clearProbation`.
     function clearRecord(uint256 epoch, uint256 agentId) external onlyOwner {
         if (_latestPenalty[agentId].auditedEpoch == epoch) delete _latestPenalty[agentId];
         bool historyCleared = !policy.claimableAt(epoch);
         if (historyCleared) delete _records[epoch][agentId];
+        else recordCleared[epoch][agentId] = true;
         emit RecordCleared(epoch, agentId, historyCleared);
     }
 
@@ -186,7 +194,7 @@ contract AntseedCaptiveBaseAudits is AntseedStateAuditBase, IVerificationModule 
             CaptiveRecord memory record = _records[e][agentId];
             if (
                 record.penalized && record.paramsVersion == version
-                    && (e + 1 == epoch || epoch < record.validUntilEpoch)
+                    && (e + 1 == epoch || epoch < record.validUntilEpoch) && !recordCleared[e][agentId]
             ) return true;
         }
         return false;
@@ -221,7 +229,7 @@ contract AntseedCaptiveBaseAudits is AntseedStateAuditBase, IVerificationModule 
         uint256 first = endEpoch + 1 >= window ? endEpoch + 1 - window : 0;
         for (uint256 e = first; e <= endEpoch; ++e) {
             CaptiveRecord memory record = _records[e][agentId];
-            if (record.captiveHit && record.paramsVersion == version) ++hits;
+            if (record.captiveHit && record.paramsVersion == version && !recordCleared[e][agentId]) ++hits;
         }
     }
 
@@ -355,7 +363,8 @@ contract AntseedCaptiveBaseAudits is AntseedStateAuditBase, IVerificationModule 
                 || p.windowEpochs > MAX_WINDOW_EPOCHS || p.requiredWindowCount == 0
                 || p.requiredWindowCount > p.windowEpochs || p.validityEpochs < 2
                 || p.validityEpochs > MAX_VALIDITY_EPOCHS || p.probationEpochs > MAX_VALIDITY_EPOCHS
-                || p.moderateSellerCapBps > BPS || p.severeSellerCapBps > BPS || p.severeCaptiveBuyerCapBps > BPS
+                || p.moderateSellerCapBps > BPS || p.severeSellerCapBps > BPS
+                || p.severeCaptiveBuyerCapBps != p.severeSellerCapBps
         ) revert InvalidValue();
         params = p;
         _bumpParams();

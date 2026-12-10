@@ -4,7 +4,7 @@ pragma solidity ^0.8.24;
 /// @notice Credits and payouts for every verification method. It holds no verdicts.
 ///
 ///         Approved audit contracts credit auditors for the epoch they audited. Credits are kept per
-///         payout recipient (`AntseedAuditorRegistry.payoutOf`), so a rotated enclave key keeps its
+///         payout recipient of the audited epoch (`AntseedAuditorRegistry.payoutOfAt`), so a rotated enclave key keeps its
 ///         operator's credits and several keys paying one wallet share one per-auditor cap. An
 ///         epoch's rewards become claimable `claimDelayEpochs` after the grace epoch in which late
 ///         credits for it may still arrive; until then the owner may forfeit a recipient's credits.
@@ -59,8 +59,10 @@ interface IAntseedVerificationRewards {
         view
         returns (uint256 reward, uint256 overflowToReserve);
 
-    /// @notice Claims `payoutOf(msg.sender)`'s reward and sends it to that recipient, so either the
-    ///         operator wallet or its enclave key can claim and funds always land with the operator.
+    /// @notice Claims the reward of `payoutOfAt(msg.sender, epoch)`, the caller's recipient in the
+    ///         claimed epoch, and sends it to that recipient: either the operator wallet or its enclave
+    ///         key can claim, funds always land with the epoch's operator, and a later payout change
+    ///         never strands earlier credits.
     function claimAuditorReward(address audit, uint256 epoch) external returns (uint256 claimedAmount);
 
     /// @notice `claimAuditorReward` for each (audits[i], epochs[i]); entries with nothing to claim are skipped.

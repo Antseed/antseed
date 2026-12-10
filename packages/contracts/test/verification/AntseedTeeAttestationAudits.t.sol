@@ -319,4 +319,98 @@ contract AntseedTeeAttestationAuditsTest is ActivityTestBase {
         vm.expectRevert(AntseedTeeAttestationAudits.InvalidAddress.selector);
         new AntseedTeeAttestationAudits(address(registry), address(policy), address(0x1234), address(this));
     }
+
+    // ── hardening ────────────────────────────────────────────────────
+
+    function _moreAuditors(uint256 count) private {
+        for (uint256 i; i < count; ++i) {
+            auditors.push(address(uint160(0x7EF0 + i)));
+            _addAuditor(auditors[auditors.length - 1], roleTee);
+        }
+    }
+
+    /// @dev M-02: a report from a key suspended before the quorum completed never counts.
+    function test_m02_suspensionStartsANewRound() public {
+        _attest(auditors[0], FULL, IMAGE);
+        registry.setSuspended(auditors[0], true);
+        assertEq(tee.currentRound(agentId), 1);
+        _attest(auditors[1], FULL, IMAGE);
+        assertEq(_bonus(), 0, "the suspended key's report is in the old round");
+        _attest(auditors[2], FULL, IMAGE);
+        assertEq(_bonus(), 1_000);
+    }
+
+    /// @dev M-03: while the allowlist is on an unapproved image is refused, and within an epoch a
+    ///      confirmed attestation is replaced only by a higher level or over an unapproved image.
+    function test_m03_unapprovedImageNeverReplacesSameLevel() public {
+        bytes32 other = keccak256("example-other-image");
+        _moreAuditors(2);
+        tee.setRequireApprovedMeasurement(true);
+        bytes32[] memory images = new bytes32[](1);
+        images[0] = IMAGE;
+        tee.setApprovedMeasurements(images, true);
+        vm.prank(auditors[0]);
+        vm.expectRevert(AntseedTeeAttestationAudits.MeasurementNotApproved.selector);
+        tee.submitTeeAttestation(EPOCH, agentId, NODE, other, EVIDENCE, EVIDENCE_URI);
+        _attest(auditors[0], NODE, IMAGE);
+        _attest(auditors[1], NODE, IMAGE);
+        assertEq(_bonus(), 500);
+
+        tee.setRequireApprovedMeasurement(false);
+        _attest(auditors[2], NODE, other);
+        _attest(auditors[3], NODE, other);
+        assertEq(tee.latestAttestation(agentId).imageDigest, IMAGE, "same level, other image: kept");
+        assertEq(tee.attestationAt(EPOCH, agentId).imageDigest, IMAGE);
+        tee.setRequireApprovedMeasurement(true);
+        assertEq(_bonus(), 500);
+    }
+
+    function test_m03_approvedImageReplacesUnapprovedOne() public {
+        bytes32 other = keccak256("example-other-image");
+        _moreAuditors(2);
+        _attest(auditors[0], NODE, other);
+        _attest(auditors[1], NODE, other);
+        tee.setRequireApprovedMeasurement(true);
+        bytes32[] memory images = new bytes32[](1);
+        images[0] = IMAGE;
+        tee.setApprovedMeasurements(images, true);
+        assertEq(_bonus(), 0);
+        _attest(auditors[2], NODE, IMAGE);
+        _attest(auditors[3], NODE, IMAGE);
+        assertEq(tee.latestAttestation(agentId).imageDigest, IMAGE);
+        assertEq(_bonus(), 500);
+    }
+
+    /// @dev L-02: a late revocation of an earlier epoch never touches a newer attestation or its round.
+    function test_l02_lateRevocationKeepsNewerAttestation() public {
+        _enterEpoch(EPOCH + 1, 0);
+        vm.prank(auditors[0]);
+        tee.submitTeeAttestation(EPOCH + 1, agentId, FULL, IMAGE, EVIDENCE, EVIDENCE_URI);
+        vm.prank(auditors[1]);
+        tee.submitTeeAttestation(EPOCH + 1, agentId, FULL, IMAGE, EVIDENCE, EVIDENCE_URI);
+        _attest(auditors[0], NONE, bytes32(0));
+        _attest(auditors[1], NONE, bytes32(0));
+        assertEq(_bonus(), 1_000);
+        assertEq(tee.revocationRound(agentId), 0);
+        AntseedTeeAttestationAudits.TeeAttestation memory revoked = tee.attestationAt(EPOCH, agentId);
+        assertEq(uint8(revoked.level), uint8(NONE));
+        assertEq(revoked.evidenceHash, EVIDENCE);
+        assertEq(revoked.validUntilEpoch, 0);
+    }
+
+    function test_l02_clearDropsTheEpochRecord() public {
+        _attest(auditors[0], FULL, IMAGE);
+        _attest(auditors[1], FULL, IMAGE);
+        tee.clearAttestation(agentId);
+        assertEq(uint8(tee.attestationAt(EPOCH, agentId).level), uint8(NONE));
+        assertEq(tee.attestationAt(EPOCH, agentId).imageDigest, bytes32(0));
+    }
+
+    /// @dev I-02: a verifier cannot record an agent that does not exist.
+    function test_i02_verifierNeedsAKnownAgent() public {
+        MockTeeQuoteVerifier verifier = new MockTeeQuoteVerifier();
+        tee.setAttestationVerifier(address(verifier), true);
+        vm.expectRevert(AntseedTeeAttestationAudits.UnknownAgent.selector);
+        verifier.record(tee, EPOCH, 999, IMAGE);
+    }
 }

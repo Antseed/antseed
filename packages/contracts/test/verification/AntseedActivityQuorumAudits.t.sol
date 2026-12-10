@@ -707,4 +707,42 @@ contract AntseedActivityQuorumAuditsTest is ActivityTestBase {
         _bad(auditors[0]);
         assertFalse(quorum.canReport(EPOCH, agentId, auditors[0]));
     }
+
+    /// @dev M-02: a BAD from a key suspended before the quorum completed never counts or earns.
+    function test_m02_suspendedReporterNeverCompletesQuorum() public {
+        _bad(auditors[0]);
+        registry.setSuspended(auditors[0], true);
+        _bad(auditors[1]);
+        assertEq(_verdict(), 0, "the suspended key's BAD no longer counts");
+        _bad(auditors[2]);
+        assertEq(_verdict(), BAD);
+        assertEq(_credits(auditors[0]), 0);
+        assertEq(_credits(auditors[1]), 2);
+        assertEq(_credits(auditors[2]), 2);
+    }
+
+    /// @dev L-01: lowering `validityEpochs` never hides a BAD that is still live from standing.
+    function test_l01_loweredValidityStillCostsStanding() public {
+        quorum.setVerdictParams(4, 4, 0, 0);
+        _bad(auditors[0]);
+        _bad(auditors[1]);
+        quorum.setVerdictParams(2, 4, 0, 0);
+        assertEq(quorum.maxValidityEpochsUsed(), 4);
+        assertTrue(quorum.disqualifiesStandingAt(agentId, EPOCH + 3), "live until EPOCH + 4");
+        assertFalse(quorum.disqualifiesStandingAt(agentId, EPOCH + 4));
+    }
+
+    /// @dev L-04: a verdict cleared after its epoch is final keeps its claim cut, not its standing cost.
+    function test_l04_clearAfterFinalRestoresStanding() public {
+        quorum.setVerdictParams(3, 4, 0, 0);
+        _bad(auditors[0]);
+        _bad(auditors[1]);
+        _enterEpoch(EPOCH + 2, 0);
+        assertTrue(policy.claimableAt(EPOCH));
+        assertTrue(quorum.disqualifiesStandingAt(agentId, EPOCH + 2));
+        quorum.clearVerdict(EPOCH, agentId);
+        assertFalse(quorum.disqualifiesStandingAt(agentId, EPOCH + 2));
+        assertTrue(quorum.verdictAt(EPOCH, agentId).cleared);
+        assertEq(policy.agentClaimBps(agentId, EPOCH), 0, "a final epoch keeps its claim cut");
+    }
 }

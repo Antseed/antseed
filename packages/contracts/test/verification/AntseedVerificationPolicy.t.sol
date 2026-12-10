@@ -98,8 +98,12 @@ contract AntseedVerificationPolicyTest is ActivityTestBase {
         vm.expectRevert(AntseedVerificationPolicy.InvalidValue.selector);
         policy.setClaimDelayEpochs(0);
         policy.setClaimDelayEpochs(2);
-        assertFalse(policy.claimableAt(EPOCH - 2));
-        assertTrue(policy.claimableAt(EPOCH - 3));
+        assertTrue(policy.claimableAt(EPOCH - 2), "already final");
+        assertFalse(policy.claimableAt(EPOCH - 1));
+        _enterEpoch(EPOCH + 1, 0);
+        assertFalse(policy.claimableAt(EPOCH - 1), "two epochs behind now");
+        _enterEpoch(EPOCH + 2, 0);
+        assertTrue(policy.claimableAt(EPOCH - 1));
     }
 
     // ── module registry ──────────────────────────────────────────────
@@ -153,9 +157,13 @@ contract AntseedVerificationPolicyTest is ActivityTestBase {
         _mark(moduleA);
         _mark(moduleA);
         assertEq(policy.agentActiveMask(AGENT), 3);
+
+        // M-01: pause stops point adjustments, never audit intake.
         policy.pause();
-        vm.expectRevert();
-        _mark(moduleA);
+        moduleA.mark(policy, 8);
+        moduleA.penalize(policy, EPOCH, 8);
+        assertEq(policy.agentActiveMask(8), 1);
+        assertEq(policy.penalizedAgents(EPOCH)[0], 8);
     }
 
     function test_markPenalized_dedupedCappedAndFinal() public {
@@ -375,12 +383,14 @@ contract AntseedVerificationPolicyTest is ActivityTestBase {
         assertEq(b, RAW);
     }
 
-    function test_unreadableAccountingLeavesPoints() public {
+    /// @dev I-05: a buyer whose history cannot be read counts as captive: the penalty still applies.
+    function test_i05_unreadableAccountingCountsAsCaptive() public {
         _mark(moduleA);
-        moduleA.setLive(0, 0, 0, 0, 1);
+        moduleA.setLive(5_000, 4_000, 10_000, 1_000, 0);
         accounting.setReverts(true);
-        (uint256 s,) = _points(captiveBuyer);
-        assertEq(s, RAW);
+        (uint256 s, uint256 b) = _points(diversifiedBuyer);
+        assertEq(s, (RAW * 5_000) / BPS);
+        assertEq(b, (RAW * 4_000) / BPS);
     }
 
     // ── claim gate ───────────────────────────────────────────────────
@@ -424,6 +434,128 @@ contract AntseedVerificationPolicyTest is ActivityTestBase {
 
         pools.setReverts(true);
         assertFalse(policy.isInGoodStanding(EPOCH, AGENT), "unreadable stake");
+    }
+
+    // ── hardening ────────────────────────────────────────────────────
+
+    /// @dev H-04: only an enabled slot that can cut the seller adds to the penalized list.
+    function test_h04_penalizedListOnlyFromSlotsThatCutSellers() public {
+        policy.setModuleEnabled(0, false);
+        moduleA.penalize(policy, EPOCH, AGENT);
+        assertEq(policy.penalizedAgents(EPOCH).length, 0, "disabled slot");
+        AntseedVerificationPolicy.ModuleGuardrails memory g = _openGuardrails();
+        g.minSellerCapBps = 10_000;
+        policy.setModule(1, address(moduleB), g);
+        moduleB.penalize(policy, EPOCH, AGENT);
+        assertEq(policy.penalizedAgents(EPOCH).length, 0, "bonus-only slot");
+    }
+
+    /// @dev H-04: raising the claim delay never reopens a final epoch.
+    function test_h04_raisingClaimDelayNeverReopensFinalEpochs() public {
+        assertTrue(policy.claimableAt(EPOCH - 2));
+        policy.setClaimDelayEpochs(3);
+        assertEq(policy.highestFinalizedEpochPlusOne(), EPOCH - 1);
+        assertTrue(policy.claimableAt(EPOCH - 2), "stays final");
+        assertFalse(policy.claimableAt(EPOCH - 1));
+        _enterEpoch(EPOCH + 2, 0);
+        assertFalse(policy.claimableAt(EPOCH - 1));
+        _enterEpoch(EPOCH + 3, 0);
+        assertTrue(policy.claimableAt(EPOCH - 1));
+        policy.setClaimDelayEpochs(1);
+        assertTrue(policy.claimableAt(EPOCH + 1));
+        assertFalse(policy.claimableAt(EPOCH + 2));
+    }
+
+    function test_h04_genesisEpochIsNotFinal() public {
+        _enterEpoch(0, 0);
+        assertFalse(policy.claimableAt(0));
+        policy.setClaimDelayEpochs(2);
+        assertEq(policy.highestFinalizedEpochPlusOne(), 0);
+        assertFalse(policy.claimableAt(0));
+    }
+
+    /// @dev H-04: enabling, disabling, re-guarding or removing a slot never moves a final epoch's claim.
+    function test_h04_moduleChangesNeverMoveFinalClaims() public {
+        moduleA.setEpoch(6_400);
+        _enterEpoch(EPOCH + 3, 0);
+        assertTrue(policy.claimableAt(EPOCH));
+        assertEq(policy.agentClaimBps(AGENT, EPOCH), 6_400);
+        assertEq(policy.agentClaimBps(AGENT, EPOCH + 2), 6_400);
+
+        policy.setModuleEnabled(0, false);
+        assertEq(policy.agentClaimBps(AGENT, EPOCH), 6_400, "final epoch kept");
+        assertEq(policy.agentClaimBps(AGENT, EPOCH + 2), BPS, "open epoch follows");
+
+        policy.setModuleEnabled(0, true);
+        AntseedVerificationPolicy.ModuleGuardrails memory g = _openGuardrails();
+        g.minSellerCapBps = 8_000;
+        policy.setModule(0, address(moduleA), g);
+        assertEq(policy.agentClaimBps(AGENT, EPOCH), 6_400);
+        assertEq(policy.agentClaimBps(AGENT, EPOCH + 2), 8_000);
+
+        policy.removeModule(0);
+        assertEq(policy.agentClaimBps(AGENT, EPOCH), 6_400);
+        assertEq(policy.agentClaimBps(AGENT, EPOCH + 2), BPS);
+        (address module, bool enabled, uint16 minCap) = policy.claimConfigAt(0, EPOCH);
+        assertEq(module, address(moduleA));
+        assertTrue(enabled);
+        assertEq(minCap, 0);
+        (module, enabled,) = policy.claimConfigAt(0, EPOCH + 2);
+        assertEq(module, address(0));
+        assertFalse(enabled);
+        assertEq(policy.agentClaimBps(AGENT, EPOCH - 2), BPS, "before any module");
+    }
+
+    function test_removeModule() public {
+        _mark(moduleA);
+        moduleA.setLive(0, 0, 0, 0, 1);
+        policy.removeModule(0);
+        assertEq(policy.moduleSlotPlusOne(address(moduleA)), 0);
+        assertEq(policy.moduleSlot(0).module, address(0));
+        assertEq(policy.configuredSlots(), 2);
+        (uint256 s,) = _points(captiveBuyer);
+        assertEq(s, RAW);
+        vm.expectRevert(AntseedVerificationPolicy.NotModule.selector);
+        moduleA.mark(policy, AGENT);
+        vm.expectRevert(AntseedVerificationPolicy.InvalidSlot.selector);
+        policy.removeModule(0);
+        vm.expectRevert(AntseedVerificationPolicy.InvalidSlot.selector);
+        policy.removeModule(16);
+        vm.prank(address(0xBAD));
+        vm.expectRevert();
+        policy.removeModule(1);
+
+        // L-03: moved to another slot, its live agents are marked again with `syncActive`.
+        policy.setModule(2, address(moduleA), _openGuardrails());
+        (s,) = _points(captiveBuyer);
+        assertEq(s, RAW, "the old slot's bit no longer reaches it");
+        assertTrue(policy.syncActive(2, AGENT));
+        (s,) = _points(captiveBuyer);
+        assertEq(s, 0);
+    }
+
+    /// @dev L-03: anyone may mark an agent a slot's module has a live effect on.
+    function test_l03_syncActive() public {
+        vm.prank(address(0xA11CE));
+        assertFalse(policy.syncActive(0, AGENT), "neutral");
+        assertEq(policy.agentActiveMask(AGENT), 0);
+        moduleA.setLive(5_000, 10_000, 10_000, 0, 0);
+        vm.prank(address(0xA11CE));
+        assertTrue(policy.syncActive(0, AGENT));
+        assertEq(policy.agentActiveMask(AGENT), 1);
+        moduleB.setMode(MockVerificationModule.Mode.REVERT);
+        assertFalse(policy.syncActive(1, AGENT), "a failing module marks nothing");
+        vm.expectRevert(AntseedVerificationPolicy.InvalidSlot.selector);
+        policy.syncActive(2, AGENT);
+        vm.expectRevert(AntseedVerificationPolicy.InvalidSlot.selector);
+        policy.syncActive(16, AGENT);
+    }
+
+    /// @dev I-01: the usage accounting must report the same emissions gate.
+    function test_i01_constructorRejectsAccountingOnAnotherGate() public {
+        accounting.setEmissionsGate(address(0x1234));
+        vm.expectRevert(AntseedVerificationPolicy.GateMismatch.selector);
+        new AntseedVerificationPolicy(address(gate), address(accounting), address(pools), address(0), address(this));
     }
 
     // ── epoch boundaries ─────────────────────────────────────────────

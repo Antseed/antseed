@@ -216,7 +216,8 @@ contract AntseedVerificationRewards is IAntseedVerificationRewards, Ownable2Step
         returns (uint256 claimedAmount)
     {
         if (!isClaimable(epoch)) revert EpochNotClaimable();
-        address recipient = auditorRegistry.payoutOf(msg.sender);
+        // Credits sit with the recipient of the audited epoch, so resolve it at that epoch.
+        address recipient = auditorRegistry.payoutOfAt(msg.sender, epoch);
         if (claimed[audit][epoch][recipient]) revert AlreadyClaimed();
         claimedAmount = _claim(audit, epoch, recipient);
     }
@@ -230,11 +231,11 @@ contract AntseedVerificationRewards is IAntseedVerificationRewards, Ownable2Step
     {
         uint256 count = audits.length;
         if (count == 0 || count > MAX_BATCH_CLAIMS || count != epochs.length) revert InvalidValue();
-        address recipient = auditorRegistry.payoutOf(msg.sender);
         bool any;
         for (uint256 i; i < count; ++i) {
             address audit = audits[i];
             uint256 epoch = epochs[i];
+            address recipient = auditorRegistry.payoutOfAt(msg.sender, epoch);
             if (!isClaimable(epoch) || claimed[audit][epoch][recipient]) continue;
             (uint256 gross,,) = _amounts(audit, epoch, recipient);
             if (gross == 0) continue;

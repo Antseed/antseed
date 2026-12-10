@@ -445,4 +445,39 @@ contract AntseedCaptiveBaseAuditsTest is StateAuditTestBase {
             address(registry), address(policy), address(accounting), address(0x1234), address(this)
         );
     }
+
+    /// @dev L-04: a record cleared after its epoch is final keeps its claim cut but stops counting
+    ///      as a window hit or against standing.
+    function test_l04_clearAfterFinalDropsHitAndStanding() public {
+        _audit(AUDITED - 1, 0);
+        _audit(AUDITED, 0);
+        assertTrue(audits.disqualifiesStandingAt(AGENT, NOW_EPOCH));
+        _enterEpoch(NOW_EPOCH + 1, 0);
+        audits.clearRecord(AUDITED, AGENT);
+        assertTrue(audits.recordCleared(AUDITED, AGENT));
+        assertTrue(audits.recordAt(AUDITED, AGENT).penalized, "kept for the claim cut");
+        assertEq(policy.agentClaimBps(AGENT, AUDITED), 6_400);
+        assertFalse(audits.disqualifiesStandingAt(AGENT, NOW_EPOCH));
+        assertEq(audits.hitsInWindow(AUDITED, AGENT, 4), 1);
+    }
+
+    /// @dev M-04: a penalty keeps the seller and captive buyer caps equal, so it never skews the
+    ///      next epoch's captive share.
+    function test_m04_severeCapsMustMatch() public {
+        AntseedCaptiveBaseAudits.CaptiveParams memory p = _defaultParams();
+        p.severeCaptiveBuyerCapBps = 5_000;
+        vm.expectRevert(AntseedStateAuditBase.InvalidValue.selector);
+        audits.setParams(p);
+        p.severeSellerCapBps = 5_000;
+        audits.setParams(p);
+    }
+
+    /// @dev I-01: the usage accounting must report the same emissions gate.
+    function test_i01_constructorRejectsAccountingOnAnotherGate() public {
+        accounting.setEmissionsGate(address(0x1234));
+        vm.expectRevert(AntseedStateAuditBase.GateMismatch.selector);
+        new AntseedCaptiveBaseAudits(
+            address(registry), address(policy), address(accounting), address(deposits), address(this)
+        );
+    }
 }

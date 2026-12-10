@@ -13,6 +13,11 @@ import { AntseedStateAuditBase } from "./AntseedStateAuditBase.sol";
 ///         `minSecondSellerBps`). Anyone may audit: leaving buyers or agents out only lowers the share,
 ///         and a fuller witness replaces a lower bonus.
 ///
+///         The share is established buyers' points over the larger of the agent's seller points and
+///         the witnessed buyers' points, so buyer caps above the seller cap never inflate it. An agent
+///         whose claim for the epoch is cut by any module gets no bonus for it, and a zero bonus is
+///         never recorded.
+///
 ///         The bonus rises linearly with the established share: `minBonusBps` at `minShareBps`,
 ///         `maxBonusBps` from `fullShareBps` on. It counts for `validityEpochs` from the audited epoch,
 ///         never cuts a claim and never costs standing.
@@ -58,6 +63,7 @@ contract AntseedEstablishedBuyersAudits is AntseedStateAuditBase, IVerificationM
     event RecordCleared(uint256 indexed epoch, uint256 indexed agentId);
 
     error ThresholdNotMet(uint256 shareBps);
+    error AgentPenalizedInEpoch();
 
     constructor(
         address auditorRegistry_,
@@ -104,13 +110,18 @@ contract AntseedEstablishedBuyersAudits is AntseedStateAuditBase, IVerificationM
     /// @notice Turns the witness into a bonus. Reverts below `minShareBps`; stores the record when it
     ///         beats the epoch's earlier one.
     function finalizeAudit(bytes32 subId) external returns (EstablishedRecord memory record, bool recorded) {
-        (Submission storage sub, uint256 matched, uint256 shareBps) = _finalize(subId);
+        (Submission storage sub, uint256 matched,) = _finalize(subId);
         EstablishedParams memory p = params;
-        if (shareBps < p.minShareBps) revert ThresholdNotMet(shareBps);
         uint256 epoch = sub.epoch;
         uint256 agentId = sub.agentId;
+        uint256 points = sub.agentEpochPoints;
+        uint256 witnessed = sub.witnessedEpochPoints;
+        uint256 shareBps = (matched * BPS) / (witnessed > points ? witnessed : points);
+        uint16 bonus = bonusFor(shareBps);
+        if (shareBps < p.minShareBps || bonus == 0) revert ThresholdNotMet(shareBps);
+        if (policy.agentClaimBps(agentId, epoch) < BPS) revert AgentPenalizedInEpoch();
         record = EstablishedRecord({
-            bonusBps: bonusFor(shareBps),
+            bonusBps: bonus,
             shareBps: uint16(shareBps),
             paramsVersion: paramsVersion,
             auditedEpoch: uint64(epoch),
@@ -118,7 +129,7 @@ contract AntseedEstablishedBuyersAudits is AntseedStateAuditBase, IVerificationM
         });
         recorded = _store(record, epoch, agentId);
         emit EstablishedAuditFinalized(
-            subId, epoch, agentId, record, sub.agentEpochPoints, matched, sub.witnessedEpochPoints, recorded
+            subId, epoch, agentId, record, points, matched, witnessed, recorded
         );
     }
 

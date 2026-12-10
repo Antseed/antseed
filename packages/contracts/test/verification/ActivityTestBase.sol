@@ -98,6 +98,7 @@ abstract contract ActivityTestBase is Test {
         accounting = new MockActivityAccounting();
         pools = new MockActivitySellerPools();
         accounting.setSellerPools(address(pools));
+        accounting.setEmissionsGate(address(gate));
         blockhashStore = new MockActivityBlockhashStore();
         policy = new AntseedVerificationPolicy(
             address(gate), address(accounting), address(pools), address(blockhashStore), address(this)

@@ -6,6 +6,7 @@ import { IAntseedUsageAccounting } from "../../interfaces/IAntseedUsageAccountin
 /// @notice Usage accounting reads used by activity audits, with settable values.
 contract MockActivityAccounting {
     address public sellerPools;
+    address public emissionsGate;
     bool public reverts;
 
     mapping(uint256 epoch => mapping(uint256 agentId => uint256 points)) private _agentEpochPoints;
@@ -16,6 +17,10 @@ contract MockActivityAccounting {
 
     function setSellerPools(address pools) external {
         sellerPools = pools;
+    }
+
+    function setEmissionsGate(address gate) external {
+        emissionsGate = gate;
     }
 
     function setReverts(bool value) external {

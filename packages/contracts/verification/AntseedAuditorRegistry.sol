@@ -124,15 +124,20 @@ contract AntseedAuditorRegistry is IAntseedAuditorRegistry, Ownable2Step {
         emit AuditorProfileSet(auditor, "", "", "");
     }
 
-    /// @notice Frees the list slot of a retired key: one with no role now and none scheduled. By the
-    ///         owner, or by the registrar that registered it. Its role and recipient history stay.
+    /// @notice Frees the list slot of a retired key: one with no role now, none scheduled and none
+    ///         in the grace epoch before. By the owner, or by the registrar that registered it. Its role
+    ///         and recipient history and its registrar stay, so a re-registration is never a new key.
     function removeAuditor(address auditor) external {
         if (msg.sender != owner() && (registrarRoles[msg.sender] == 0 || registrarOf[auditor] != msg.sender)) {
             revert NotAuthorized();
         }
         uint256 indexPlusOne = _listIndex[auditor];
         if (indexPlusOne == 0) revert InvalidAddress();
-        if (_roles[auditor].latest() != 0 || rolesAt(auditor, currentEpoch()) != 0) revert RolesStillLive();
+        uint256 epoch = currentEpoch();
+        if (
+            _roles[auditor].latest() != 0 || rolesAt(auditor, epoch) != 0
+                || (epoch != 0 && rolesAt(auditor, epoch - 1) != 0)
+        ) revert RolesStillLive();
         uint256 last = _auditorList.length - 1;
         if (indexPlusOne - 1 != last) {
             address moved = _auditorList[last];
@@ -141,7 +146,6 @@ contract AntseedAuditorRegistry is IAntseedAuditorRegistry, Ownable2Step {
         }
         _auditorList.pop();
         delete _listIndex[auditor];
-        delete registrarOf[auditor];
         emit AuditorRemoved(auditor);
     }
 
@@ -152,7 +156,9 @@ contract AntseedAuditorRegistry is IAntseedAuditorRegistry, Ownable2Step {
     /// @notice Registers an attested auditor: `enclaveKey` signs audits, `payoutRecipient` owns its
     ///         rewards. Roles apply from the current epoch when `immediate`, else from the next. A
     ///         registrar may register only new keys or keys it registered, grant only its allowed
-    ///         roles, and keep an existing key's recipient; the owner may do all of it.
+    ///         roles, and keep an existing key's recipient; the owner may do all of it. A key with any
+    ///         role or recipient history, listed or removed, is never new: its recipient changes only
+    ///         from the next epoch.
     function registerAttestedAuditor(
         address enclaveKey,
         address payoutRecipient,
@@ -163,19 +169,19 @@ contract AntseedAuditorRegistry is IAntseedAuditorRegistry, Ownable2Step {
     ) external onlyOwnerOrRegistrar {
         if (enclaveKey == address(0) || payoutRecipient == address(0)) revert InvalidAddress();
         if (roleMask == 0) revert InvalidValue();
-        bool listed = _listIndex[enclaveKey] != 0;
+        bool known = _roles[enclaveKey].length() != 0 || _payouts[enclaveKey].length() != 0;
         if (msg.sender != owner()) {
             if (roleMask & ~registrarRoles[msg.sender] != 0) revert NotAuthorized();
-            if (listed && registrarOf[enclaveKey] != msg.sender) revert NotAuthorized();
-            if (listed && payoutRecipient != payoutOf(enclaveKey)) revert NotAuthorized();
+            if (known && registrarOf[enclaveKey] != msg.sender) revert NotAuthorized();
+            if (known && payoutRecipient != payoutOf(enclaveKey)) revert NotAuthorized();
         }
         uint256 epoch = currentEpoch();
         _checkExpiry(attestedUntilEpoch, epoch);
         Meta storage meta = _meta[enclaveKey];
         meta.measurementHash = measurementHash;
         meta.attestedUntilEpoch = attestedUntilEpoch;
-        // A new key gets its recipient at once; an existing key's recipient moves from the next epoch.
-        if (!listed) {
+        // A new key gets its recipient at once; a known key's recipient moves from the next epoch.
+        if (!known) {
             registrarOf[enclaveKey] = msg.sender == owner() ? address(0) : msg.sender;
             _setPayout(enclaveKey, payoutRecipient, epoch);
         } else if (payoutRecipient != payoutOf(enclaveKey)) {

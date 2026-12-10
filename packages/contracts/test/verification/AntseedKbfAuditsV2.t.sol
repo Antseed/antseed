@@ -383,11 +383,45 @@ contract AntseedKbfAuditsV2Test is ActivityTestBase {
         assertEq(uint8(kbf.liveModelVerdict(agentId, SERVICE_B)), uint8(SAME));
     }
 
-    function test_pausedPolicyBlocksVerdicts() public {
+    /// @dev M-01: pausing the policy pauses point adjustments, never audit intake.
+    function test_m01_pausedPolicyStillRecordsVerdicts() public {
         policy.pause();
-        vm.prank(auditorA);
-        vm.expectRevert();
-        kbf.submitModelAudit(EPOCH, MODEL_A, EVIDENCE, EVIDENCE_URI, _one(agentId, SERVICE_A, SAME));
+        _report(auditorA, DIFF);
+        _report(auditorB, DIFF);
+        assertEq(uint8(_verdict()), uint8(DIFF));
+        assertEq(policy.agentActiveMask(agentId), uint16(1) << KBF_SLOT);
+        assertEq(policy.penalizedAgents(EPOCH)[0], agentId);
+    }
+
+    /// @dev H-03: an agent without pool power gets its live verdict, but no claim cut, no entry in
+    ///      the penalized list and no DIFF bonus for its reporters.
+    function test_h03_unstakedAgentDiffCutsNoClaimAndEarnsNoBonus() public {
+        vm.prank(sellerOwner);
+        uint256 dummy = identity.register();
+        _submit(auditorA, MODEL_A, _one(dummy, SERVICE_A, DIFF));
+        _submit(auditorB, MODEL_A, _one(dummy, SERVICE_A, DIFF));
+        assertEq(uint8(kbf.liveModelVerdict(dummy, SERVICE_A)), uint8(DIFF), "the live verdict still lands");
+        assertEq(kbf.epochDiff(EPOCH, dummy).count, 0);
+        assertEq(policy.penalizedAgents(EPOCH).length, 0);
+        assertEq(policy.agentClaimBps(dummy, EPOCH), BPS);
+        assertEq(_credits(auditorA), 0);
+        assertEq(_credits(auditorB), 0);
+
+        _report(auditorA, DIFF);
+        _report(auditorB, DIFF);
+        assertEq(policy.penalizedAgents(EPOCH).length, 1, "a staked agent still is listed");
+        assertEq(_credits(auditorB), 2, "and its confirmation still pays");
+    }
+
+    /// @dev I-04: after `requiredReports` is lowered, a reporter repeating its report confirms once.
+    function test_i04_loweredQuorumConfirmsOnRepeat() public {
+        _report(auditorA, DIFF);
+        assertEq(uint8(_verdict()), uint8(NONE));
+        kbf.setRequiredReports(DIFF, 1);
+        _report(auditorA, DIFF);
+        assertEq(uint8(_verdict()), uint8(DIFF));
+        assertEq(kbf.epochDiff(EPOCH, agentId).count, 1);
+        assertEq(policy.penalizedAgents(EPOCH)[0], agentId);
     }
 
     // ── params ───────────────────────────────────────────────────────

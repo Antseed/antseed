@@ -28,7 +28,8 @@ import { IVerificationModule, VerificationEffects } from "../interfaces/IVerific
 ///         A GOOD needs a probe proof: a cooperatively closed channel (`Settled`) with the agent's
 ///         seller, settled within the audited epoch for at least `minProbeSpend`, whose buyer signed
 ///         this auditor, epoch, agent and channel. Each channel proves one GOOD. A BAD needs an
-///         evidence hash and link and is recorded once `requiredBadReports` reporters agree.
+///         evidence hash and link and is recorded once `requiredBadReports` reporters that can still
+///         act for the epoch (not suspended, attestation live) agree; only those earn its bonus.
 ///
 ///         A confirmed BAD sets the seller to `badSellerCapBps` and captive buyers to
 ///         `badCaptiveBuyerCapBps` (both 0 by default) while it is live (`validityEpochs` from the
@@ -56,10 +57,13 @@ contract AntseedActivityQuorumAudits is IVerificationModule, Ownable2Step {
     }
 
     /// @param beforeClaimable Whether the verdict landed before its epoch was claimable, so it cuts
-    ///        the claim. @param sellerCapBps, captiveBuyerCapBps The caps of a BAD, fixed when recorded.
+    ///        the claim. @param cleared Cleared by the owner after its epoch was final: it keeps its
+    ///        claim cut but no longer costs standing. @param sellerCapBps, captiveBuyerCapBps The caps
+    ///        of a BAD, fixed when recorded.
     struct CanaryVerdict {
         CanaryOutcome outcome;
         bool beforeClaimable;
+        bool cleared;
         uint16 sellerCapBps;
         uint16 captiveBuyerCapBps;
         uint64 auditedEpoch;
@@ -85,6 +89,8 @@ contract AntseedActivityQuorumAudits is IVerificationModule, Ownable2Step {
     uint8 public requiredGoodReports = 1;
     uint8 public validityEpochs = 2;
     uint8 public probationEpochs = 4;
+    /// @notice The largest `validityEpochs` ever set: how far back standing looks for live BADs.
+    uint8 public maxValidityEpochsUsed = 2;
     uint16 public badSellerCapBps;
     uint16 public badCaptiveBuyerCapBps;
     uint32 public creditsPerObservation = 1;
@@ -201,6 +207,7 @@ contract AntseedActivityQuorumAudits is IVerificationModule, Ownable2Step {
                 || badSellerCapBps_ > BPS || badCaptiveBuyerCapBps_ > BPS
         ) revert InvalidValue();
         validityEpochs = validityEpochs_;
+        if (validityEpochs_ > maxValidityEpochsUsed) maxValidityEpochsUsed = validityEpochs_;
         probationEpochs = probationEpochs_;
         badSellerCapBps = badSellerCapBps_;
         badCaptiveBuyerCapBps = badCaptiveBuyerCapBps_;
@@ -222,10 +229,14 @@ contract AntseedActivityQuorumAudits is IVerificationModule, Ownable2Step {
     /// @notice Emergency removal of a wrong verdict. Its live effect always goes; its record (claim
     ///         cut and standing) only while `epoch` is not claimable, so a final epoch never moves.
     ///         Probation it caused stays until `clearProbation`.
+    /// @notice Emergency removal of a wrong verdict. Its live effect and standing cost always go;
+    ///         the record (and its claim cut) only while `epoch` is not claimable, so a final epoch
+    ///         keeps its claim cut. Probation it caused stays until `clearProbation`.
     function clearVerdict(uint256 epoch, uint256 agentId) external onlyOwner {
         if (_latestBad[agentId].auditedEpoch == epoch) delete _latestBad[agentId];
         bool historyCleared = !policy.claimableAt(epoch);
         if (historyCleared) delete _verdicts[epoch][agentId];
+        else _verdicts[epoch][agentId].cleared = true;
         emit VerdictCleared(epoch, agentId, historyCleared);
     }
 
@@ -316,13 +327,15 @@ contract AntseedActivityQuorumAudits is IVerificationModule, Ownable2Step {
     /// @dev A BAD about `epoch - 1`, or an older BAD still live in `epoch`.
     function disqualifiesStandingAt(uint256 agentId, uint256 epoch) external view override returns (bool) {
         if (epoch == 0) return false;
-        uint256 validity = validityEpochs;
-        uint256 first = epoch > validity ? epoch - validity : 0;
+        // Look back as far as any verdict could still be live, even after `validityEpochs` was lowered.
+        uint256 lookback = maxValidityEpochsUsed;
+        uint256 first = epoch > lookback ? epoch - lookback : 0;
         for (uint256 e = first; e < epoch; ++e) {
             CanaryVerdict storage verdict = _verdicts[e][agentId];
-            if (verdict.outcome == CanaryOutcome.BAD && (e + 1 == epoch || epoch < verdict.validUntilEpoch)) {
-                return true;
-            }
+            if (
+                verdict.outcome == CanaryOutcome.BAD && !verdict.cleared
+                    && (e + 1 == epoch || epoch < verdict.validUntilEpoch)
+            ) return true;
         }
         return false;
     }
@@ -397,7 +410,17 @@ contract AntseedActivityQuorumAudits is IVerificationModule, Ownable2Step {
         address[] storage reporters = _badReporters[key];
         reporters.push(msg.sender);
         // Repeating a BAD already confirmed on chain costs nothing, so it earns nothing.
-        if (badConfirmed[key] || reporters.length < requiredBadReports) return;
+        if (badConfirmed[key]) return;
+        // Only reporters that can still act for the epoch count: a suspended or expired key's BAD
+        // never completes a quorum later.
+        uint256 count = reporters.length;
+        address[] memory active = new address[](count);
+        uint256 actives;
+        for (uint256 i; i < count; ++i) {
+            address reporter = reporters[i];
+            if (auditorRegistry.canActAt(reporter, epoch, _roleQuorum)) active[actives++] = reporter;
+        }
+        if (actives < requiredBadReports) return;
         badConfirmed[key] = true;
 
         bool beforeClaimable = !policy.claimableAt(epoch);
@@ -405,6 +428,7 @@ contract AntseedActivityQuorumAudits is IVerificationModule, Ownable2Step {
         CanaryVerdict memory verdict = CanaryVerdict({
             outcome: CanaryOutcome.BAD,
             beforeClaimable: beforeClaimable,
+            cleared: false,
             sellerCapBps: badSellerCapBps,
             captiveBuyerCapBps: badCaptiveBuyerCapBps,
             auditedEpoch: uint64(epoch),
@@ -421,9 +445,8 @@ contract AntseedActivityQuorumAudits is IVerificationModule, Ownable2Step {
         if (beforeClaimable) policy.markPenalized(epoch, agentId);
 
         uint32 bonus = confirmedBadBonusCredits;
-        uint256 count = reporters.length;
-        for (uint256 i; i < count; ++i) {
-            _credit(epoch, reporters[i], bonus);
+        for (uint256 i; i < actives; ++i) {
+            _credit(epoch, active[i], bonus);
         }
     }
 

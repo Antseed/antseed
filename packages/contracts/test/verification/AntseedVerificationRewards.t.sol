@@ -306,6 +306,35 @@ contract AntseedVerificationRewardsTest is Test {
         rewards.claimAuditorReward(address(kbf), EPOCH);
     }
 
+    /// @dev H-01: a key that moves its payout to a wallet after the audited epoch still claims what
+    ///      it earned as its own recipient.
+    function test_claim_payoutRotationAfterEpochKeepsCredits() public {
+        kbf.credit(EPOCH, alice, 1);
+        rewards.setMaxAuditorShareBps(address(kbf), 10_000);
+        gate.setCurrentEpoch(EPOCH + 1);
+        gate.setBudget(address(rewards), EPOCH + 1, BUDGET);
+        kbf.credit(EPOCH + 1, alice, 1);
+        vm.prank(alice);
+        registry.setPayoutRecipient(alice, carol);
+        gate.setCurrentEpoch(EPOCH + 3);
+        assertEq(registry.payoutOf(alice), carol);
+
+        vm.prank(carol);
+        vm.expectRevert(AntseedVerificationRewards.NothingToClaim.selector);
+        rewards.claimAuditorReward(address(kbf), EPOCH);
+        vm.prank(alice);
+        assertEq(rewards.claimAuditorReward(address(kbf), EPOCH), 4_000e18);
+        assertEq(gate.minted(alice), 4_000e18);
+
+        address[] memory audits = new address[](1);
+        audits[0] = address(kbf);
+        uint256[] memory epochs = new uint256[](1);
+        epochs[0] = EPOCH + 1;
+        vm.prank(alice);
+        assertEq(rewards.claimAuditorRewardsBatch(audits, epochs), 4_000e18, "batch resolves per epoch");
+        assertEq(gate.minted(alice), 8_000e18);
+    }
+
     function test_claim_auditsAreSeparateBuckets() public {
         kbf.credit(EPOCH, alice, 1);
         quorum.credit(EPOCH, alice, 1);

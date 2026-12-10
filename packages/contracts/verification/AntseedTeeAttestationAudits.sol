@@ -24,12 +24,16 @@ import { IVerificationModule, VerificationEffects } from "../interfaces/IVerific
 ///         agent, round) each key and each payout recipient makes one attestation and one revocation,
 ///         so several keys of one operator never make a quorum alone and nobody backs two levels. An
 ///         attestation is confirmed once `requiredReports` reporters agree on (level, image); a
-///         revocation once `requiredRevokeReports` report NONE. A confirmed revocation or an owner
-///         clear starts a new round, so a seller that turns its TEE back on can be attested again.
-///         Contracts set as `attestationVerifiers` (on-chain quote verifiers) record directly.
+///         revocation once `requiredRevokeReports` report NONE. A confirmed revocation, an owner clear
+///         or any auditor suspension (`revocationNonce`) starts a new round, so a suspended auditor's
+///         pending reports never complete a quorum and a seller that turns its TEE back on can be
+///         attested again. Within an epoch a confirmed attestation is replaced only by a higher level,
+///         or by an approved image while its own is not approved. Contracts set as
+///         `attestationVerifiers` (on-chain quote verifiers) record directly.
 ///
 ///         A confirmed level gives `nodeBonusBps` or `fullStackBonusBps` for `validityEpochs` from the
-///         audited epoch, only for an approved image while `requireApprovedMeasurement` is on. It never
+///         audited epoch, only for an approved image while `requireApprovedMeasurement` is on (reports
+///         of an unapproved image are refused then). It never
 ///         cuts points or claims and never costs standing. Verifying an attestation costs no inference,
 ///         so it earns no auditor credits.
 contract AntseedTeeAttestationAudits is IVerificationModule, Ownable2Step {
@@ -116,6 +120,7 @@ contract AntseedTeeAttestationAudits is IVerificationModule, Ownable2Step {
     error AlreadyReported();
     error InvalidEvidenceUri();
     error GateMismatch();
+    error MeasurementNotApproved();
 
     constructor(address auditorRegistry_, address policy_, address identityRegistry_, address initialOwner)
         Ownable(initialOwner)
@@ -182,8 +187,10 @@ contract AntseedTeeAttestationAudits is IVerificationModule, Ownable2Step {
         emit AttestationVerifierSet(verifier, allowed);
     }
 
-    /// @notice Drops `agentId`'s live attestation and starts a new report round.
+    /// @notice Drops `agentId`'s live attestation, and its epoch record, and starts a new report round.
     function clearAttestation(uint256 agentId) external onlyOwner {
+        TeeAttestation storage latest = _latest[agentId];
+        if (latest.level != TeeLevel.NONE) delete _attestations[latest.auditedEpoch][agentId];
         delete _latest[agentId];
         uint256 round = ++revocationRound[agentId];
         emit TeeAttestationCleared(agentId, round);
@@ -209,7 +216,7 @@ contract AntseedTeeAttestationAudits is IVerificationModule, Ownable2Step {
         address reporter = auditorRegistry.payoutOfAt(msg.sender, epoch);
         _checkNotOwner(agentId, reporter);
 
-        uint256 round = revocationRound[agentId];
+        uint256 round = currentRound(agentId);
         bytes32 position = keccak256(abi.encode(epoch, agentId, round, level == TeeLevel.NONE));
         if (_reportedBy[position][msg.sender] || _reportedBy[position][reporter]) revert AlreadyReported();
         _reportedBy[position][msg.sender] = true;
@@ -234,6 +241,7 @@ contract AntseedTeeAttestationAudits is IVerificationModule, Ownable2Step {
     ) external {
         if (!attestationVerifiers[msg.sender]) revert NotVerifier();
         _checkReport(epoch, agentId, level, imageDigest, evidenceHash);
+        _checkNotOwner(agentId, address(0));
         _apply(epoch, agentId, level, imageDigest, evidenceHash);
     }
 
@@ -274,9 +282,14 @@ contract AntseedTeeAttestationAudits is IVerificationModule, Ownable2Step {
         return keccak256(abi.encode(epoch, agentId, level, imageDigest, round));
     }
 
+    /// @notice The report round of `agentId`: its revocations and clears plus every auditor suspension.
+    function currentRound(uint256 agentId) public view returns (uint256) {
+        return revocationRound[agentId] + auditorRegistry.revocationNonce();
+    }
+
     /// @notice Whether a (key or payout recipient) `account` already reported in this position.
     function hasReported(uint256 epoch, uint256 agentId, bool revoke, address account) external view returns (bool) {
-        return _reportedBy[keccak256(abi.encode(epoch, agentId, revocationRound[agentId], revoke))][account];
+        return _reportedBy[keccak256(abi.encode(epoch, agentId, currentRound(agentId), revoke))][account];
     }
 
     function latestAttestation(uint256 agentId) external view returns (TeeAttestation memory) {
@@ -304,6 +317,7 @@ contract AntseedTeeAttestationAudits is IVerificationModule, Ownable2Step {
         if (agentId == 0) revert UnknownAgent();
         if (evidenceHash == bytes32(0)) revert InvalidValue();
         if ((level == TeeLevel.NONE) != (imageDigest == bytes32(0))) revert InvalidValue();
+        if (level != TeeLevel.NONE && !_measurementOk(imageDigest)) revert MeasurementNotApproved();
     }
 
     function _apply(uint256 epoch, uint256 agentId, TeeLevel level, bytes32 imageDigest, bytes32 evidenceHash)
@@ -311,10 +325,12 @@ contract AntseedTeeAttestationAudits is IVerificationModule, Ownable2Step {
     {
         TeeAttestation storage latest = _latest[agentId];
         if (level == TeeLevel.NONE) {
-            revocationRound[agentId] += 1;
-            _attestations[epoch][agentId].level = TeeLevel.NONE;
+            TeeAttestation memory revoked = TeeAttestation(TeeLevel.NONE, bytes32(0), evidenceHash, uint64(epoch), 0);
+            _attestations[epoch][agentId] = revoked;
+            // A late revocation of an earlier epoch never touches a newer attestation or its round.
             if (epoch >= latest.auditedEpoch) {
-                _latest[agentId] = TeeAttestation(TeeLevel.NONE, bytes32(0), evidenceHash, uint64(epoch), 0);
+                revocationRound[agentId] += 1;
+                _latest[agentId] = revoked;
             }
             emit TeeAttestationRevoked(epoch, agentId, evidenceHash);
             return;
@@ -322,21 +338,27 @@ contract AntseedTeeAttestationAudits is IVerificationModule, Ownable2Step {
         uint64 validUntil = uint64(epoch + validityEpochs);
         TeeAttestation memory attestation =
             TeeAttestation(level, imageDigest, evidenceHash, uint64(epoch), validUntil);
-        TeeAttestation storage atEpoch = _attestations[epoch][agentId];
-        if (atEpoch.level == TeeLevel.NONE || level >= atEpoch.level) _attestations[epoch][agentId] = attestation;
-        if (
-            epoch > latest.auditedEpoch
-                || (epoch == latest.auditedEpoch && (latest.level == TeeLevel.NONE || level >= latest.level))
-        ) {
+        if (_replaces(_attestations[epoch][agentId], level)) _attestations[epoch][agentId] = attestation;
+        if (epoch > latest.auditedEpoch || (epoch == latest.auditedEpoch && _replaces(latest, level))) {
             _latest[agentId] = attestation;
         }
         policy.markActive(agentId);
         emit TeeAttestationConfirmed(epoch, agentId, level, imageDigest, validUntil, evidenceHash);
     }
 
+    /// @dev Within one epoch: a higher level, or anything over an empty or no-longer-approved one.
+    function _replaces(TeeAttestation storage current, TeeLevel level) private view returns (bool) {
+        TeeLevel currentLevel = current.level;
+        return currentLevel == TeeLevel.NONE || level > currentLevel || !_measurementOk(current.imageDigest);
+    }
+
+    function _measurementOk(bytes32 imageDigest) private view returns (bool) {
+        return !requireApprovedMeasurement || approvedMeasurements[imageDigest];
+    }
+
     function _isLive(TeeAttestation storage attestation) private view returns (bool) {
         return attestation.level != TeeLevel.NONE && currentEpoch() < attestation.validUntilEpoch
-            && (!requireApprovedMeasurement || approvedMeasurements[attestation.imageDigest]);
+            && _measurementOk(attestation.imageDigest);
     }
 
     function _checkNotOwner(uint256 agentId, address reporter) private view {

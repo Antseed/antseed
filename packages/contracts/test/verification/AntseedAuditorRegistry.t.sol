@@ -360,6 +360,9 @@ contract AntseedAuditorRegistryTest is Test {
         registry.removeAuditor(retired);
 
         gate.setCurrentEpoch(EPOCH + 1);
+        vm.expectRevert(AntseedAuditorRegistry.RolesStillLive.selector);
+        registry.removeAuditor(retired);
+        gate.setCurrentEpoch(EPOCH + 2);
         registry.removeAuditor(retired);
         assertFalse(registry.isListed(retired));
         assertEq(registry.auditorCount(), 255);
@@ -382,13 +385,52 @@ contract AntseedAuditorRegistryTest is Test {
         registry.setAuditorRolesImmediate(address(0xA0D2), kbf);
         registry.setAuditorRoles(auditor, 0);
         registry.setAuditorRoles(address(0xA0D2), 0);
-        gate.setCurrentEpoch(EPOCH + 1);
+        gate.setCurrentEpoch(EPOCH + 2);
         vm.startPrank(registrar);
         vm.expectRevert(AntseedAuditorRegistry.NotAuthorized.selector);
         registry.removeAuditor(address(0xA0D2));
         registry.removeAuditor(auditor);
         vm.stopPrank();
-        assertEq(registry.registrarOf(auditor), address(0));
+        assertEq(registry.registrarOf(auditor), registrar, "a removed key keeps its registrar");
+    }
+
+    /// @dev H-02: a removed key keeps its grace epoch, its registrar and its current recipient.
+    function test_removedKeyIsNeverNewAgain() public {
+        address other = address(0x4E62);
+        registry.setRegistrar(registrar, kbf);
+        registry.setRegistrar(other, kbf);
+        vm.prank(registrar);
+        registry.registerAttestedAuditor(auditor, operator, kbf, keccak256("image"), 0, true);
+        registry.setAuditorRoles(auditor, 0);
+        gate.setCurrentEpoch(EPOCH + 1);
+        vm.prank(registrar);
+        vm.expectRevert(AntseedAuditorRegistry.RolesStillLive.selector);
+        registry.removeAuditor(auditor);
+        assertTrue(registry.canActAt(auditor, EPOCH, kbf), "grace-epoch reports stay possible");
+
+        gate.setCurrentEpoch(EPOCH + 2);
+        vm.prank(registrar);
+        registry.removeAuditor(auditor);
+
+        vm.prank(other);
+        vm.expectRevert(AntseedAuditorRegistry.NotAuthorized.selector);
+        registry.registerAttestedAuditor(auditor, address(0xE71), kbf, bytes32(0), 0, true);
+        vm.prank(registrar);
+        vm.expectRevert(AntseedAuditorRegistry.NotAuthorized.selector);
+        registry.registerAttestedAuditor(auditor, address(0xE71), kbf, bytes32(0), 0, true);
+
+        vm.prank(registrar);
+        registry.registerAttestedAuditor(auditor, operator, kbf, keccak256("image-2"), 0, true);
+        assertTrue(registry.isListed(auditor));
+
+        // Even the owner moves a known key's recipient only from the next epoch.
+        registry.setAuditorRoles(auditor, 0);
+        gate.setCurrentEpoch(EPOCH + 4);
+        registry.removeAuditor(auditor);
+        registry.registerAttestedAuditor(auditor, address(0xE71), kbf, bytes32(0), 0, true);
+        assertEq(registry.payoutOf(auditor), operator);
+        assertEq(registry.payoutOfAt(auditor, EPOCH + 5), address(0xE71));
+        assertEq(registry.registrarOf(auditor), registrar);
     }
 
     function test_registrar_scopedToItsKeysRolesAndRecipients() public {

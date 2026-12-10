@@ -6,6 +6,7 @@ import { AntseedAuditorRegistry } from "../../verification/AntseedAuditorRegistr
 import { AntseedEstablishedBuyersAudits } from "../../verification/AntseedEstablishedBuyersAudits.sol";
 import { AntseedStateAuditBase } from "../../verification/AntseedStateAuditBase.sol";
 import { MockVerificationEmissionsGate } from "../mocks/MockVerificationEmissionsGate.sol";
+import { MockVerificationModule } from "../mocks/MockVerificationModule.sol";
 import { StateAuditTestBase } from "./StateAuditTestBase.sol";
 
 contract AntseedEstablishedBuyersAuditsTest is StateAuditTestBase {
@@ -260,5 +261,54 @@ contract AntseedEstablishedBuyersAuditsTest is StateAuditTestBase {
         new AntseedEstablishedBuyersAudits(
             address(otherRegistry), address(policy), address(accounting), address(deposits), address(this)
         );
+    }
+
+    /// @dev M-04: no bonus for an epoch whose claim any module cut.
+    function test_m04_penalizedEpochEarnsNoBonus() public {
+        MockVerificationModule penalty = new MockVerificationModule();
+        _registerModule(0, address(penalty));
+        penalty.setEpoch(6_400);
+        accounting.setAgentEpochPoints(AUDITED, AGENT, AGENT_POINTS);
+        address buyer = _established(AUDITED, 8_000e6);
+        uint256[][] memory others = new uint256[][](1);
+        others[0] = _othersAB();
+        bytes32 subId = _stageAndWitness(audits, anyone, AUDITED, AGENT, _one(buyer), others, 1);
+        vm.prank(anyone);
+        vm.expectRevert(AntseedEstablishedBuyersAudits.AgentPenalizedInEpoch.selector);
+        audits.finalizeAudit(subId);
+    }
+
+    /// @dev M-04: buyer points above the seller's (buyer caps above the seller cap) never inflate the share.
+    function test_m04_shareUsesTheLargerDenominator() public {
+        accounting.setAgentEpochPoints(AUDITED, AGENT, AGENT_POINTS);
+        address established = _established(AUDITED, 8_000e6);
+        address young =
+            _diversifiedBuyer(AUDITED, AGENT, 8_000e6, 100, 50, 50, policy.epochStartTime(AUDITED) - 1 days);
+        address[] memory buyers = new address[](2);
+        buyers[0] = established;
+        buyers[1] = young;
+        uint256[][] memory others = new uint256[][](2);
+        others[0] = _othersAB();
+        others[1] = _othersAB();
+        bytes32 subId = _stageAndWitness(audits, anyone, AUDITED, AGENT, buyers, others, 2);
+        vm.prank(anyone);
+        (AntseedEstablishedBuyersAudits.EstablishedRecord memory record,) = audits.finalizeAudit(subId);
+        assertEq(record.shareBps, 5_000, "8,000 of 16,000 witnessed, not of 10,000 seller points");
+        assertEq(record.bonusBps, 300);
+    }
+
+    /// @dev I-03: a zero bonus is never recorded.
+    function test_i03_zeroBonusNotRecorded() public {
+        AntseedEstablishedBuyersAudits.EstablishedParams memory p = _defaultParams();
+        p.minBonusBps = 0;
+        audits.setParams(p);
+        accounting.setAgentEpochPoints(AUDITED, AGENT, AGENT_POINTS);
+        address buyer = _established(AUDITED, 4_000e6);
+        uint256[][] memory others = new uint256[][](1);
+        others[0] = _othersAB();
+        bytes32 subId = _stageAndWitness(audits, anyone, AUDITED, AGENT, _one(buyer), others, 1);
+        vm.prank(anyone);
+        vm.expectRevert(abi.encodeWithSelector(AntseedEstablishedBuyersAudits.ThresholdNotMet.selector, 4_000));
+        audits.finalizeAudit(subId);
     }
 }

@@ -94,7 +94,10 @@ abstract contract AntseedStateAuditBase is Ownable2Step {
         deposits = IAntseedDepositsView(deposits_);
         _roleWitness = IAntseedAuditorRegistry(auditorRegistry_).ROLE_STATE_WITNESS();
         address gate = IAntseedVerificationPolicy(policy_).emissionsGate();
-        if (IAntseedEmissionsGateSource(auditorRegistry_).emissionsGate() != gate) revert GateMismatch();
+        if (
+            IAntseedEmissionsGateSource(auditorRegistry_).emissionsGate() != gate
+                || IAntseedEmissionsGateSource(usageAccounting_).emissionsGate() != gate
+        ) revert GateMismatch();
         emissionsGate = gate;
     }
 
