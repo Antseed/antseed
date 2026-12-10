@@ -131,9 +131,12 @@ export function createStreamingAdapter(
 function withCutToolCall(events: CanonicalStreamEvent[], maxOutputTokens: number | null | undefined): CanonicalStreamEvent[] {
   return events.map((event) => {
     if (event.type !== 'response_done') return event;
-    // The call written last is the one a cap cut, which parallel calls that interleave make other than the last slot.
-    const lastWritten = event.toolCalls.find((call) => call.index === event.lastToolIndex) ?? event.toolCalls.at(-1);
-    const finishReason = finishReasonWithCutToolCall(event.finishReason, lastWritten?.arguments, event.usage.outputTokens, maxOutputTokens);
+    const finishReason = finishReasonWithCutToolCall(
+      event.finishReason,
+      event.toolCalls.map((call) => call.arguments),
+      event.usage.outputTokens,
+      maxOutputTokens,
+    );
     if (finishReason === event.finishReason) return event;
     return { ...event, finishReason, ...(event.endTurn !== undefined ? { endTurn: responsesEndTurn(event.toolCalls.length, finishReason) } : {}) };
   });

@@ -735,18 +735,18 @@ export function openAIResponsesItemStatus(
 
 /**
  * The finish reason of an answer, corrected for a seller that calls an answer its output cap cut inside a tool
- * call finished (`tool_calls` or `stop`): when the answer used the whole cap the request set and its last
- * call's arguments stop mid-value, the cap cut it (`length`). Without a known cap nothing is guessed.
+ * call finished (`tool_calls`, `stop`, or omitted): when the answer used the whole cap the request set and any
+ * tool call's arguments stop mid-value, the cap cut it (`length`). Without a known cap nothing is guessed.
  */
 export function finishReasonWithCutToolCall(
   finishReason: string | null,
-  lastToolArguments: unknown,
+  toolArguments: readonly unknown[],
   outputTokens: number,
   maxOutputTokens: number | null | undefined,
 ): string | null {
   if (finishReason !== 'tool_calls' && finishReason !== 'stop' && finishReason !== null) return finishReason;
   if (typeof maxOutputTokens !== 'number' || maxOutputTokens <= 0 || outputTokens < maxOutputTokens) return finishReason;
-  if (typeof lastToolArguments !== 'string' || toolArgumentsWhole(lastToolArguments)) return finishReason;
+  if (!toolArguments.some((args) => typeof args === 'string' && !toolArgumentsWhole(args))) return finishReason;
   return 'length';
 }
 
@@ -903,6 +903,7 @@ export function createChatStreamParser(
   let id = fallbacks?.id ?? '';
   let model = fallbacks?.model ?? 'unknown';
   let seenId = false;
+  let seenModel = false;
   let usage: ReportedUsage = { inputTokens: 0, outputTokens: 0, freshInputTokens: 0, cachedInputTokens: 0 };
   let finishReason: string | null = null;
   const toolCalls = new Map<number, { id: string; name: string; arguments: string }>();
@@ -964,7 +965,10 @@ export function createChatStreamParser(
           id = p.id;
           seenId = true;
         }
-        if (typeof p.model === 'string' && p.model.length > 0) model = p.model;
+        if (typeof p.model === 'string' && p.model.length > 0) {
+          model = p.model;
+          seenModel = true;
+        }
 
         if (p.usage && typeof p.usage === 'object') {
           usage = extractReportedUsage(p, 'openai-chat-completions');
@@ -973,7 +977,7 @@ export function createChatStreamParser(
         const choices = Array.isArray(p.choices) ? p.choices : [];
         const firstChoice = choices[0] && typeof choices[0] === 'object'
           ? choices[0] as Record<string, unknown> : null;
-        if (firstChoice && seenId) callbacks.onChoice?.();
+        if (firstChoice && seenId && seenModel) callbacks.onChoice?.();
         const delta = firstChoice?.delta && typeof firstChoice.delta === 'object'
           ? firstChoice.delta as Record<string, unknown> : null;
 

@@ -847,5 +847,33 @@ describe('BuyerRequestHandler seller timing', () => {
     await vi.advanceTimersByTimeAsync(20 * 60_000);
     await stalledRejection;
     expect(cancelProxyRequest).toHaveBeenCalledWith('slow-stream-2');
+
+    // A silent stream whose configured maxStreamDurationMs is shorter than 20 minutes still ends at maxStreamDurationMs.
+    const shortCapHandler = new BuyerRequestHandler({ requestTimeoutMs: 5 * 60_000, maxStreamDurationMs: 60_000 }, {
+      localPeerId: toPeerId('4'.repeat(40)),
+      negotiator: negotiator as never,
+      verificationStorage: null,
+      verificationSampler: null,
+      getConnection: async () => connection as never,
+      getMux: () => ({ sendProxyRequest, cancelProxyRequest, activeRequestCount: () => 1 } as never),
+      getVerificationMux: () => ({ waitForResponseAuth: vi.fn(() => new Promise(() => {})) } as never),
+      registerPaymentMux: vi.fn(),
+    });
+    const capped = shortCapHandler.sendRequest(peer, { ...req, requestId: 'slow-stream-3' }, { onResponseStart: () => {}, onResponseChunk: () => {} });
+    const cappedRejection = expect(capped).rejects.toThrow(/exceeded max duration \(60000ms\)/);
+    await vi.advanceTimersByTimeAsync(60_000);
+    await cappedRejection;
+    expect(cancelProxyRequest).toHaveBeenCalledWith('slow-stream-3');
+
+    // A stream whose final chunk arrives at minute 29 under the default 30-minute cap ends at minute 30, not minute 49.
+    const lateStall = handler.sendRequest(peer, { ...req, requestId: 'slow-stream-4' }, { onResponseStart: () => {}, onResponseChunk: () => {} });
+    const lateStallRejection = expect(lateStall).rejects.toThrow(/exceeded max duration/);
+    await vi.advanceTimersByTimeAsync(15 * 60_000);
+    deliverChunk!({ requestId: 'slow-stream-4', data: Buffer.from('data: {"a":1}\n\n'), done: false });
+    await vi.advanceTimersByTimeAsync(14 * 60_000);
+    deliverChunk!({ requestId: 'slow-stream-4', data: Buffer.from('data: {"a":2}\n\n'), done: false });
+    await vi.advanceTimersByTimeAsync(60_000);
+    await lateStallRejection;
+    expect(cancelProxyRequest).toHaveBeenCalledWith('slow-stream-4');
   });
 });

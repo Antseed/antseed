@@ -210,6 +210,34 @@ describe('a tool call the cap cut, which the seller calls finished', () => {
     expect(streamedWithCap(nullFinishFrames, 600)).toMatchObject({ event: 'response.incomplete', status: 'incomplete', incomplete_details: { reason: 'max_output_tokens' }, end_turn: false });
   });
 
+  it('reports cut by the cap when an earlier parallel call is truncated even if the last call is complete', () => {
+    const parallelFrames = [
+      frame({ role: 'assistant', tool_calls: [{ index: 0, id: 'call_1', type: 'function', function: { name: 'write', arguments: '{"path":' } }] }),
+      frame({ tool_calls: [{ index: 1, id: 'call_2', type: 'function', function: { name: 'write', arguments: '{"path":"b"}' } }] }),
+      frame({}, 'tool_calls'),
+      `data: ${JSON.stringify({ id: 'chatcmpl-c', model: 'example-model', choices: [], usage: { prompt_tokens: 9, completion_tokens: 600 } })}\n\n`,
+    ];
+    expect(streamedWithCap(parallelFrames, 600)).toMatchObject({ event: 'response.incomplete', status: 'incomplete', incomplete_details: { reason: 'max_output_tokens' }, end_turn: false });
+
+    const parallelBody: Json = {
+      id: 'chatcmpl-c', object: 'chat.completion', model: 'example-model',
+      choices: [{
+        index: 0,
+        message: {
+          role: 'assistant',
+          content: null,
+          tool_calls: [
+            { id: 'call_1', type: 'function', function: { name: 'write', arguments: '{"path":' } },
+            { id: 'call_2', type: 'function', function: { name: 'write', arguments: '{"path":"b"}' } },
+          ],
+        },
+        finish_reason: 'tool_calls',
+      }],
+      usage: { prompt_tokens: 9, completion_tokens: 600 },
+    };
+    expect(bufferedWithCap(parallelBody, 600)).toMatchObject({ status: 'incomplete', incomplete_details: { reason: 'max_output_tokens' }, end_turn: false });
+  });
+
   it('stays finished when its arguments are whole, when it stayed under the cap, or when no cap was set', () => {
     expect(bufferedWithCap(answer('{"path":"a"}', 600), 600)).toMatchObject({ status: 'completed' });
     expect(bufferedWithCap(answer('{"path":', 200), 600)).toMatchObject({ status: 'completed' });

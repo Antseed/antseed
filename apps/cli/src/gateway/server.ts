@@ -1153,6 +1153,7 @@ export class GatewayServer {
             return
           }
           res.writeHead(status, responseHeaders)
+          if (contentType.startsWith('text/event-stream')) res.flushHeaders?.()
           if (resumable) {
             const kept = resumable
             kept.attach(res)

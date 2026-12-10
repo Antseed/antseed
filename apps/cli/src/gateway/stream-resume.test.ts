@@ -429,3 +429,63 @@ test('a retained free-only stream replays even after the buyer goes offline', as
     assert.equal(buyer.requests, 1)
   })
 })
+
+for (const resumable of [true, false]) {
+  test(`gateway forwards flushed SSE headers before the first body chunk arrives (resumable=${resumable})`, async () => {
+    const { store, dir, cleanup } = tempDataDir()
+    let releaseBody!: () => void
+    const bodyGate = new Promise<void>((resolve) => { releaseBody = resolve })
+    const buyer = http.createServer((req, res) => {
+      if (req.url?.startsWith('/_antseed/attributed-spend')) {
+        res.writeHead(200, { 'content-type': 'application/json' }).end(JSON.stringify({
+          ok: true, bootId: 'flush-buyer', oldestSeq: 1, cursor: 0, events: [], capabilities: [FREE_ONLY_ROUTING_CAPABILITY],
+        }))
+        return
+      }
+      req.resume()
+      req.on('end', () => {
+        res.writeHead(200, { 'content-type': 'text/event-stream', 'x-antseed-request-id': 'req-flush' })
+        res.flushHeaders()
+        void bodyGate.then(() => res.end('data: [DONE]\n\n'))
+      })
+    })
+    await new Promise<void>((resolve) => buyer.listen(0, '127.0.0.1', resolve))
+    const buyerPort = (buyer.address() as { port: number }).port
+    const resume = resumable ? new StreamResumeStore({ dir: join(dir, 'stream-resume') }) : null
+    resume?.prepare()
+    const gw = await startGateway(store, buyerPort, resume)
+    try {
+      const key = store.createKey({ label: 'Flush', buyerIdentity: DEFAULT_BUYER_IDENTITY, limits: NO_LIMITS, expiresAt: null })
+      const result = await new Promise<{ status: number; contentType: string | undefined; body: string }>((resolve, reject) => {
+        const deadline = setTimeout(() => reject(new Error('timed out waiting for flushed SSE headers')), 2_000)
+        const req = http.request({
+          hostname: '127.0.0.1',
+          port: gw.port,
+          path: '/v1/chat/completions',
+          method: 'POST',
+          headers: { authorization: `Bearer ${key.secret}`, 'content-type': 'application/json' },
+        }, (res) => {
+          clearTimeout(deadline)
+          // Headers arrived while bodyGate is still held: now release the body.
+          const status = res.statusCode ?? 0
+          const contentType = res.headers['content-type']
+          releaseBody()
+          const chunks: Buffer[] = []
+          res.on('data', (chunk: Buffer) => chunks.push(chunk))
+          res.on('end', () => resolve({ status, contentType, body: Buffer.concat(chunks).toString('utf8') }))
+        })
+        req.on('error', (err) => { clearTimeout(deadline); reject(err) })
+        req.end(BODY)
+      })
+      assert.equal(result.status, 200)
+      assert.ok(result.contentType?.startsWith('text/event-stream'))
+      assert.equal(result.body, 'data: [DONE]\n\n')
+    } finally {
+      releaseBody()
+      await gw.stop()
+      resume?.disposeAll()
+      await new Promise<void>((resolve) => { buyer.closeAllConnections(); buyer.close(() => resolve()) })
+      cleanup()
+    }
+  })
+}

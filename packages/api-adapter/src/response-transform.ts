@@ -144,7 +144,12 @@ function withoutLeadingThinkMarkup(response: CanonicalLlmResponse, requestedMode
 /** The answer, reported as cut by the cap when its seller called a tool call the cap cut finished (see `finishReasonWithCutToolCall`). */
 function withCutToolCall(response: CanonicalLlmResponse, maxOutputTokens: number | null | undefined): CanonicalLlmResponse {
   const calls = response.output.filter((item) => item.type === 'function_call');
-  const stopReason = finishReasonWithCutToolCall(response.stopReason, calls.at(-1)?.arguments, response.usage.outputTokens, maxOutputTokens);
+  const stopReason = finishReasonWithCutToolCall(
+    response.stopReason,
+    calls.map((call) => call.arguments),
+    response.usage.outputTokens,
+    maxOutputTokens,
+  );
   if (stopReason === response.stopReason) return response;
   return { ...response, stopReason, ...(response.endTurn !== undefined ? { endTurn: responsesEndTurn(calls.length, stopReason) } : {}) };
 }

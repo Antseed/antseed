@@ -404,6 +404,44 @@ describe('HttpRelay response-body deadlines', () => {
     expect(seenDispatcher).toBeDefined();
     expect(seenDispatcher?.constructor?.name).toBe('Agent');
   });
+
+  it('preserves an explicitly configured global ProxyAgent instead of overriding it with a direct Agent', async () => {
+    const { getGlobalDispatcher, setGlobalDispatcher, ProxyAgent } = await import('undici');
+    const previous = getGlobalDispatcher();
+    const proxy = new ProxyAgent('http://127.0.0.1:8080');
+    setGlobalDispatcher(proxy);
+    try {
+      let seenDispatcher: unknown = Symbol('unset');
+      vi.stubGlobal('fetch', vi.fn(async (_url: string, init?: RequestInit & { dispatcher?: unknown }) => {
+        seenDispatcher = init?.dispatcher;
+        return new Response('{"ok":true}', { status: 200, headers: { 'content-type': 'application/json' } });
+      }));
+      const relay = new HttpRelay(defaultRelayConfig, { onResponse: () => undefined });
+      await relay.handleRequest(request('proxy-dispatcher-check'));
+      expect(seenDispatcher).toBeUndefined();
+    } finally {
+      setGlobalDispatcher(previous);
+      await proxy.close();
+    }
+  });
+
+  it('uses EnvHttpProxyAgent when NODE_USE_ENV_PROXY=1 is set', async () => {
+    const previousEnv = process.env['NODE_USE_ENV_PROXY'];
+    process.env['NODE_USE_ENV_PROXY'] = '1';
+    try {
+      let seenDispatcher: unknown;
+      vi.stubGlobal('fetch', vi.fn(async (_url: string, init?: RequestInit & { dispatcher?: unknown }) => {
+        seenDispatcher = init?.dispatcher;
+        return new Response('{"ok":true}', { status: 200, headers: { 'content-type': 'application/json' } });
+      }));
+      const relay = new HttpRelay(defaultRelayConfig, { onResponse: () => undefined });
+      await relay.handleRequest(request('env-proxy-dispatcher-check'));
+      expect(seenDispatcher?.constructor?.name).toBe('EnvHttpProxyAgent');
+    } finally {
+      if (previousEnv === undefined) delete process.env['NODE_USE_ENV_PROXY'];
+      else process.env['NODE_USE_ENV_PROXY'] = previousEnv;
+    }
+  });
 });
 
 describe('HttpRelay redirects', () => {

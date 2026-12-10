@@ -13,16 +13,24 @@ export const DEFAULT_HTTP_TIMEOUT_MS = 5 * 60_000;
 const DEFAULT_STREAM_IDLE_TIMEOUT_MS = 20 * 60_000;
 
 /**
- * Shared upstream dispatcher with Undici's built-in 5-minute `bodyTimeout` and `headersTimeout` disabled so
- * `HttpRelay`'s own `AbortController` enforces both the 5-minute header/body deadline and the 20-minute SSE
- * stream idle deadline. Loaded lazily so processes that import `@antseed/provider-core` without relaying
- * never load `undici` or touch the process-wide global dispatcher.
+ * Lazy Undici dispatcher with built-in 5-minute `bodyTimeout` and `headersTimeout` disabled so `HttpRelay`'s own
+ * `AbortController` enforces both the 5-minute header/body deadline and the 20-minute SSE stream idle deadline.
+ * Preserves any explicitly configured global dispatcher (e.g. a `ProxyAgent` installed via `setGlobalDispatcher`)
+ * and uses `EnvHttpProxyAgent` when `NODE_USE_ENV_PROXY=1` or an `EnvHttpProxyAgent` is active.
  */
-let upstreamDispatcherPromise: Promise<Dispatcher> | undefined;
-function getUpstreamDispatcher(): Promise<Dispatcher> {
-  return (upstreamDispatcherPromise ??= import('undici').then(
-    ({ Agent }) => new Agent({ bodyTimeout: 0, headersTimeout: 0 }),
-  ));
+type UndiciModule = typeof import('undici');
+let undiciModulePromise: Promise<UndiciModule> | undefined;
+let directDispatcher: Dispatcher | undefined;
+let envProxyDispatcher: Dispatcher | undefined;
+
+async function getUpstreamDispatcher(): Promise<Dispatcher | undefined> {
+  const { Agent, EnvHttpProxyAgent, getGlobalDispatcher } = await (undiciModulePromise ??= import('undici'));
+  const ctorName = getGlobalDispatcher()?.constructor?.name;
+  if (ctorName === 'EnvHttpProxyAgent' || (ctorName === 'Agent' && process.env['NODE_USE_ENV_PROXY'] === '1')) {
+    return (envProxyDispatcher ??= new EnvHttpProxyAgent({ bodyTimeout: 0, headersTimeout: 0 }));
+  }
+  if (ctorName !== 'Agent') return undefined;
+  return (directDispatcher ??= new Agent({ bodyTimeout: 0, headersTimeout: 0 }));
 }
 
 /** OpenAI Chat Completions or legacy Completions, at whatever prefix an upstream serves them. */
@@ -657,7 +665,7 @@ export class HttpRelay {
             : undefined,
           signal: controller.signal,
           // `undici`'s Dispatcher type and `@types/node`'s bundled `undici-types` differ slightly in TS.
-          dispatcher: dispatcher as unknown as RequestInit['dispatcher'],
+          ...(dispatcher ? { dispatcher: dispatcher as unknown as RequestInit['dispatcher'] } : {}),
         });
         refreshTimeout();
         return {

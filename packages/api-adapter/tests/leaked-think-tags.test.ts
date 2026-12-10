@@ -307,15 +307,32 @@ describe('think markup from a Messages or Responses seller', () => {
 });
 
 describe('a long think block that does not close', () => {
-  it('is held only up to a bound, then streams as reasoning while it goes on', () => {
+  it('is held only up to a bound, then streams as reasoning before stream completion', () => {
     const chunk = 'x'.repeat(1000);
-    const frames = [frame({ role: 'assistant' }), frame({ content: '<think>' }), ...Array.from({ length: 60 }, () => frame({ content: chunk }))];
-    const events = translateChatStream('openai-responses', [...frames, frame({}, 'length')]);
+    const adapter = createStreamingAdapter({ from: 'openai-chat-completions', to: 'openai-responses', fallbackModel: 'example-model', includeReasoning: true })!;
+    let streamedBeforeEnd = 0;
+    let sse = '';
+    const push = (data: string, done = false) => {
+      const out = adapter.adaptChunk({ requestId: 'r', data: encoder.encode(data), done }).map((c) => decoder.decode(c.data)).join('');
+      sse += out;
+      return out;
+    };
+    push(frame({ role: 'assistant' }));
+    push(frame({ content: '<think>' }));
+    for (let i = 0; i < 60; i++) {
+      if (push(frame({ content: chunk })).includes('response.reasoning_text.delta')) streamedBeforeEnd++;
+    }
+    // Streaming starts well before the terminal frame arrives.
+    expect(streamedBeforeEnd).toBeGreaterThan(0);
+    push(frame({}, 'length'));
+    push('data: [DONE]\n\n', true);
+
+    const events = translateChatStream('openai-responses', [frame({ role: 'assistant' }), frame({ content: '<think>' }), ...Array.from({ length: 60 }, () => frame({ content: chunk })), frame({}, 'length')]);
     const reasoningDeltas = events.filter((e) => e.event === 'response.reasoning_text.delta');
-    // Streaming starts well before the end, and all of the block arrives, in order.
     expect(reasoningDeltas.length).toBeGreaterThan(1);
     expect(reasoningDeltas.map((e) => e.data.delta).join('')).toBe(chunk.repeat(60));
     expect(events.filter((e) => e.event === 'response.output_text.delta')).toEqual([]);
+    expect(sse).toContain('response.incomplete');
   });
 
   it('reads each delta once: a block of many small deltas is not rescanned from its start', () => {
@@ -347,14 +364,34 @@ describe('a long think block that does not close', () => {
     expect(partial.push(`${over}<th`)).toEqual([{ kind: 'text', text: `${over}<th` }]);
   });
 
-  it('preserves trailing partial close-tag characters in an open think block across release() before a tool call', () => {
-    const seen = responsesStream(contentThenToolFrames(['<think>check if n <']));
-    expect(seen.reasoning).toBe('check if n <');
-    expect(seen.text).toBe('');
+  it('preserves a balanced leading think block as literal answer text when the turn stops with nothing after it', () => {
+    for (const literal of ['<think>example</think>', '<mm:think>example</mm:think>', '\n<think>example</think>\n']) {
+      for (const includeReasoning of [true, false]) {
+        const events = translateChatStream('openai-responses', contentFrames([literal]), includeReasoning);
+        const final = events.find((e) => e.event === 'response.completed')!.data.response as Json;
+        expect(final.output_text).toBe(literal);
+        expect(final.output.map((item: Json) => item.type)).toEqual(['message']);
 
-    const answer = buffered('openai-responses', chatBody('<think>check if n <', undefined, true));
-    const reasoning = answer.output.find((item: Json) => item.type === 'reasoning');
-    expect(reasoning?.content?.[0]?.text).toBe('check if n <');
+        const answer = JSON.parse(decoder.decode(translateChatBody('openai-responses', chatBody(literal), false, includeReasoning))) as Json;
+        expect(answer.output_text).toBe(literal);
+        expect(answer.output.map((item: Json) => item.type)).toEqual(['message']);
+      }
+    }
+    // When a tool call follows a closed block, it is still reasoning before the call.
+    const beforeTool = responsesStream(contentThenToolFrames(['<think>Plan first.</think>']));
+    expect(beforeTool).toMatchObject({ text: '', reasoning: 'Plan first.', items: ['reasoning', 'function_call'] });
+  });
+
+  it('retains a partial closing tag across a tool-call start so text after the tag stays visible', () => {
+    const seen = responsesStream([
+      frame({ role: 'assistant' }),
+      frame({ content: '<think>plan</th' }),
+      TOOL_CALL,
+      frame({ content: 'ink>Final answer' }),
+      frame({}, 'tool_calls'),
+    ]);
+    expect(seen.reasoning).toBe('plan');
+    expect(seen.text).toBe('Final answer');
   });
 
   it('switches to plain text when release() flushes non-whitespace partial-tag text before a tool call', () => {
