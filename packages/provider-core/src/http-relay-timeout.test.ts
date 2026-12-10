@@ -318,12 +318,17 @@ describe('HttpRelay response-body deadlines', () => {
   it('allows an open SSE stream to pause for 15 minutes under default timeouts', async () => {
     vi.useFakeTimers();
     let controller!: ReadableStreamDefaultController<Uint8Array>;
-    vi.stubGlobal('fetch', vi.fn(async (_url: string, init?: RequestInit) => new Response(new ReadableStream<Uint8Array>({
-      start(c) {
-        controller = c;
-        init?.signal?.addEventListener('abort', () => c.error(init.signal?.reason));
-      },
-    }), { status: 200, headers: { 'content-type': 'text/event-stream' } })));
+    let fetchStarted!: () => void;
+    const ready = new Promise<void>((resolve) => { fetchStarted = resolve; });
+    vi.stubGlobal('fetch', vi.fn(async (_url: string, init?: RequestInit) => {
+      fetchStarted();
+      return new Response(new ReadableStream<Uint8Array>({
+        start(c) {
+          controller = c;
+          init?.signal?.addEventListener('abort', () => c.error(init.signal?.reason));
+        },
+      }), { status: 200, headers: { 'content-type': 'text/event-stream' } });
+    }));
 
     const chunks: SerializedHttpResponseChunk[] = [];
     const relay = new HttpRelay(defaultRelayConfig, {
@@ -331,6 +336,7 @@ describe('HttpRelay response-body deadlines', () => {
       onResponseChunk: (chunk) => { chunks.push(chunk); },
     });
     const pending = relay.handleRequest(request('slow-sse'));
+    await ready;
     await vi.advanceTimersByTimeAsync(15 * 60_000);
     controller.enqueue(new TextEncoder().encode('data: {"ok":true}\n\n'));
     controller.close();
@@ -342,11 +348,16 @@ describe('HttpRelay response-body deadlines', () => {
 
   it('times out an open SSE stream after 20 minutes of silence under default timeouts', async () => {
     vi.useFakeTimers();
-    vi.stubGlobal('fetch', vi.fn(async (_url: string, init?: RequestInit) => new Response(new ReadableStream<Uint8Array>({
-      start(c) {
-        init?.signal?.addEventListener('abort', () => c.error(init.signal?.reason));
-      },
-    }), { status: 200, headers: { 'content-type': 'text/event-stream' } })));
+    let fetchStarted!: () => void;
+    const ready = new Promise<void>((resolve) => { fetchStarted = resolve; });
+    vi.stubGlobal('fetch', vi.fn(async (_url: string, init?: RequestInit) => {
+      fetchStarted();
+      return new Response(new ReadableStream<Uint8Array>({
+        start(c) {
+          init?.signal?.addEventListener('abort', () => c.error(init.signal?.reason));
+        },
+      }), { status: 200, headers: { 'content-type': 'text/event-stream' } });
+    }));
 
     const chunks: SerializedHttpResponseChunk[] = [];
     const relay = new HttpRelay(defaultRelayConfig, {
@@ -354,6 +365,7 @@ describe('HttpRelay response-body deadlines', () => {
       onResponseChunk: (chunk) => { chunks.push(chunk); },
     });
     const pending = relay.handleRequest(request('stalled-sse'));
+    await ready;
     await vi.advanceTimersByTimeAsync(20 * 60_000);
     await pending;
     const text = chunks.map((c) => new TextDecoder().decode(c.data)).join('');
@@ -362,13 +374,19 @@ describe('HttpRelay response-body deadlines', () => {
 
   it('still bounds waiting for upstream headers at 5 minutes under default timeouts', async () => {
     vi.useFakeTimers();
-    vi.stubGlobal('fetch', vi.fn((_url: string, init?: RequestInit) => new Promise((_resolve, reject) => {
-      init?.signal?.addEventListener('abort', () => reject(init.signal?.reason));
-    })));
+    let fetchStarted!: () => void;
+    const ready = new Promise<void>((resolve) => { fetchStarted = resolve; });
+    vi.stubGlobal('fetch', vi.fn((_url: string, init?: RequestInit) => {
+      fetchStarted();
+      return new Promise((_resolve, reject) => {
+        init?.signal?.addEventListener('abort', () => reject(init.signal?.reason));
+      });
+    }));
 
     const responses: SerializedHttpResponse[] = [];
     const relay = new HttpRelay(defaultRelayConfig, { onResponse: (res) => { responses.push(res); } });
     const pending = relay.handleRequest(request('stalled-headers'));
+    await ready;
     await vi.advanceTimersByTimeAsync(5 * 60_000);
     await pending;
     expect(responses[0]?.statusCode).toBe(502);

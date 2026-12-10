@@ -1,4 +1,3 @@
-import { createRequire } from 'node:module';
 import type { TokenProvider } from '@antseed/node';
 import type { SerializedHttpRequest, SerializedHttpResponse, SerializedHttpResponseChunk } from '@antseed/node';
 import { ANTSEED_STREAMING_RESPONSE_HEADER } from '@antseed/node';
@@ -19,14 +18,11 @@ const DEFAULT_STREAM_IDLE_TIMEOUT_MS = 20 * 60_000;
  * stream idle deadline. Loaded lazily so processes that import `@antseed/provider-core` without relaying
  * never load `undici` or touch the process-wide global dispatcher.
  */
-const require = createRequire(import.meta.url);
-let upstreamDispatcher: Dispatcher | undefined;
-function getUpstreamDispatcher(): Dispatcher {
-  if (!upstreamDispatcher) {
-    const { Agent } = require('undici') as typeof import('undici');
-    upstreamDispatcher = new Agent({ bodyTimeout: 0, headersTimeout: 0 });
-  }
-  return upstreamDispatcher;
+let upstreamDispatcherPromise: Promise<Dispatcher> | undefined;
+function getUpstreamDispatcher(): Promise<Dispatcher> {
+  return (upstreamDispatcherPromise ??= import('undici').then(
+    ({ Agent }) => new Agent({ bodyTimeout: 0, headersTimeout: 0 }),
+  ));
 }
 
 /** OpenAI Chat Completions or legacy Completions, at whatever prefix an upstream serves them. */
@@ -631,6 +627,7 @@ export class HttpRelay {
     const timeoutMs = this._config.timeoutMs ?? DEFAULT_HTTP_TIMEOUT_MS;
 
     const doFetch = async (headers: Record<string, string>): Promise<UpstreamAttempt> => {
+      const dispatcher = await getUpstreamDispatcher();
       const controller = new AbortController();
       let paused = false;
       let activeTimeoutMs = timeoutMs;
@@ -660,7 +657,7 @@ export class HttpRelay {
             : undefined,
           signal: controller.signal,
           // `undici`'s Dispatcher type and `@types/node`'s bundled `undici-types` differ slightly in TS.
-          dispatcher: getUpstreamDispatcher() as unknown as RequestInit['dispatcher'],
+          dispatcher: dispatcher as unknown as RequestInit['dispatcher'],
         });
         refreshTimeout();
         return {
