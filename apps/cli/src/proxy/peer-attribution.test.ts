@@ -553,3 +553,49 @@ test('isBuyerHealthy scopes suppression and corroboration by network domain whil
   assert.equal(tracker.isBuyerHealthy(wake + 100, { loopback: true }), false)
   assert.equal(tracker.isBuyerHealthy(wake + 100, { loopback: false }), false)
 })
+
+test('connectivity-probe-offline scopes suppression and rollback to external peers while leaving LAN peers unmasked, whereas network-interface-down suppresses both', () => {
+  const LAN_A = '1'.repeat(40)
+  const LAN_B = '2'.repeat(40)
+  const PUB_A = '3'.repeat(40)
+  const PUB_B = '4'.repeat(40)
+  const tracker = new PeerAttributionTracker()
+
+  tracker.recordSuccess(LAN_B, 1_000_000, { external: false })
+  tracker.recordSuccess(PUB_B, 1_000_000, { external: true })
+
+  // Both LAN_A and PUB_A record transport failures just before a public-only probe reports offline.
+  assert.deepEqual(
+    tracker.classify({ peerId: LAN_A, reasonEscalates: true, fault: 'unknown', loopback: false, external: false, now: 1_001_000 }).verdict,
+    { escalate: true },
+  )
+  assert.deepEqual(
+    tracker.classify({ peerId: PUB_A, reasonEscalates: true, fault: 'unknown', loopback: false, external: true, now: 1_001_100 }).verdict,
+    { escalate: true },
+  )
+
+  // Public probe offline rolls back only external peer PUB_A, never LAN_A.
+  const outage = tracker.recordConnectivityOutage(1_002_000, 'connectivity-probe-offline', 1_001_000)
+  assert.deepEqual(outage.rollbackPeerIds, [PUB_A])
+
+  // During connectivity-probe-offline, external peers are suppressed while LAN peers still escalate and score healthy.
+  assert.deepEqual(
+    tracker.classify({ peerId: PUB_A, reasonEscalates: true, fault: 'unknown', loopback: false, external: true, now: 1_003_000 }).verdict,
+    { escalate: false, suppressedBy: 'connectivity-probe-offline' },
+  )
+  assert.deepEqual(
+    tracker.classify({ peerId: LAN_A, reasonEscalates: true, fault: 'peer', loopback: false, external: false, now: 1_003_100 }).verdict,
+    { escalate: true },
+  )
+  assert.equal(tracker.isBuyerHealthy(1_003_200, { loopback: false, external: true }), false)
+  assert.equal(tracker.isBuyerHealthy(1_003_200, { loopback: false, external: false }), true)
+
+  // OS network-interface-down suppresses and rolls back both external and LAN peers.
+  const linkDown = tracker.recordConnectivityOutage(1_004_000, 'network-interface-down', 1_001_000)
+  assert.deepEqual([...linkDown.rollbackPeerIds].sort(), [LAN_A, PUB_A].sort())
+  assert.deepEqual(
+    tracker.classify({ peerId: LAN_A, reasonEscalates: true, fault: 'peer', loopback: false, external: false, now: 1_004_100 }).verdict,
+    { escalate: false, suppressedBy: 'network-interface-down' },
+  )
+  assert.equal(tracker.isBuyerHealthy(1_004_200, { loopback: false, external: false }), false)
+})

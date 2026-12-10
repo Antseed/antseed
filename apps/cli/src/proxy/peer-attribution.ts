@@ -130,7 +130,7 @@ export type AttributionInput = {
   now: number
 }
 
-type FailureMark = { peerId: string; at: number; transport: boolean; loopback: boolean }
+type FailureMark = { peerId: string; at: number; transport: boolean; loopback: boolean; external: boolean }
 
 export type AttributionSnapshot = {
   lastAnySuccessAt: number
@@ -229,7 +229,8 @@ export class PeerAttributionTracker {
     const rollbackSet = new Set<string>()
     const kept: FailureMark[] = []
     for (const mark of this._recentFailures) {
-      if (mark.transport && !mark.loopback && mark.at >= untrustedFrom && mark.at <= now) {
+      const inOutageScope = reason === 'connectivity-probe-offline' ? mark.external : !mark.loopback
+      if (mark.transport && inOutageScope && mark.at >= untrustedFrom && mark.at <= now) {
         rollbackSet.add(mark.peerId)
       } else {
         kept.push(mark)
@@ -274,7 +275,7 @@ export class PeerAttributionTracker {
 
     const transport = fault !== 'peer'
     this._pruneFailures(now)
-    this._recentFailures.push({ peerId, at: now, transport, loopback })
+    this._recentFailures.push({ peerId, at: now, transport, loopback, external })
 
     // Gate 1c: the machine slept. Nothing recorded around the wake-up is
     // trustworthy, including failures that landed just before we noticed.
@@ -286,9 +287,14 @@ export class PeerAttributionTracker {
     }
 
     // Active domain-scoped quarantine: loopback and remote domains keep
-    // independent suppression timers so one never overwrites or leaks into the other.
+    // independent suppression timers, and public-only probe outages apply only
+    // to external peers so reachable LAN sellers still attribute normally.
     const domainSuppression = loopback ? this._loopbackSuppression : this._remoteSuppression
-    if (domainSuppression && now < domainSuppression.until) {
+    if (
+      domainSuppression
+      && now < domainSuppression.until
+      && !(domainSuppression.reason === 'connectivity-probe-offline' && !external)
+    ) {
       return {
         verdict: { escalate: false, suppressedBy: domainSuppression.reason },
         rollbackPeerIds: [],
@@ -398,7 +404,11 @@ export class PeerAttributionTracker {
     const loopback = options.loopback ?? false
     const external = options.external ?? !loopback
     const domainSuppression = loopback ? this._loopbackSuppression : this._remoteSuppression
-    if (domainSuppression && now < domainSuppression.until) {
+    if (
+      domainSuppression
+      && now < domainSuppression.until
+      && !(domainSuppression.reason === 'connectivity-probe-offline' && !external)
+    ) {
       return false
     }
     return this._hasConnectivityProof(null, now, CORROBORATION_WINDOW_MS, loopback || !external)
@@ -421,8 +431,11 @@ export class PeerAttributionTracker {
       && this._remoteSuppression
       && isExternalOutageReason(this._remoteSuppression.reason)
     ) {
+      const publicOnly = this._remoteSuppression.reason === 'connectivity-probe-offline'
       this._remoteSuppression = null
-      this._recentFailures = this._recentFailures.filter((m) => !(m.transport && !m.loopback))
+      this._recentFailures = this._recentFailures.filter(
+        (m) => !(m.transport && (publicOnly ? m.external : !m.loopback)),
+      )
     }
   }
 

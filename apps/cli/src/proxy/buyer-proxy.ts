@@ -3393,7 +3393,7 @@ export class BuyerProxy {
   }
 
   private _peerDomain(peer: PeerInfo): { loopback: boolean; external: boolean } {
-    const host = peerPublicHost(peer) ?? this._peerHost(peer.peerId)
+    const host = peerPublicHost(peer)
     return { loopback: isLoopbackHost(host), external: isExternalHost(host) }
   }
 
@@ -3621,7 +3621,7 @@ export class BuyerProxy {
     )
     if (
       isTransportFailure
-      && !isLoopback
+      && isExternal
       && !networkOffline
       && !alreadyOutageSuppressed
       && !this._attribution.hasFreshConnectivityProof(peerId, now)
@@ -6051,6 +6051,7 @@ export class BuyerProxy {
             },
           )
           trace?.noteAttemptResult(result, res.statusCode, Date.now())
+          const selectedPeerDomain = this._peerDomain(selected.peer)
           if (result.done) {
             const interruption = dispatchInterruption(result)
             if (trace && interruption) trace.interrupted = interruption
@@ -6061,7 +6062,7 @@ export class BuyerProxy {
               failedSellers.set(selected.peer.peerId, {
                 serviceId: selected.serviceId,
                 failure: { description: streamFailureDescription(result.reason), sellerOnly: true, weight: 1 },
-                ...this._peerDomain(selected.peer),
+                ...selectedPeerDomain,
               })
             }
             const answered = isDispatchAnswer(result, res.statusCode)
@@ -6070,7 +6071,7 @@ export class BuyerProxy {
             if (answered && markAtDispatch && this._rateLimitEntry(rateLimitKey, this._now()) === markAtDispatch) {
               this._rateLimitedUntil.delete(rateLimitKey)
             }
-            countFailures(answered ? { peerId: selected.peer.peerId, external: this._peerDomain(selected.peer).external } : null)
+            countFailures(answered ? { peerId: selected.peer.peerId, external: selectedPeerDomain.external } : null)
             // Only a seller that answered becomes the chat's route: an error
             // must not pin later turns to it.
             if (trackedConversationId && answered) {
@@ -6087,7 +6088,7 @@ export class BuyerProxy {
             failedSellers.set(selected.peer.peerId, {
               serviceId: selected.serviceId,
               failure,
-              ...this._peerDomain(selected.peer),
+              ...selectedPeerDomain,
             })
             if (!failure.sellerOnly && result.statusCode !== 429) {
               comparisonUsed = true

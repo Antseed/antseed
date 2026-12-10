@@ -9541,6 +9541,48 @@ test('private LAN sellers still vouch for each other so HTTP 503s cool down in a
   assert.ok((healthOf(proxy, lanA)?.cooldownUntil ?? 0) > clock.now(), 'failing private LAN seller must enter cooldown')
 })
 
+test('public connectivity-probe-offline outage does not suppress reachable LAN seller 503 cooldowns', async () => {
+  const clock = makeTestClock()
+  const publicRemote = makeConnectivityPeer('a', '203.0.113.10:6881', 95)
+  const lanFailing = makeConnectivityPeer('b', '192.168.1.10:6882', 90)
+  const lanHealthy = makeConnectivityPeer('c', '192.168.1.11:6883', 85)
+  const probe = makeControlledProbe()
+  const proxy = makeConnectivityProxy([publicRemote, lanFailing, lanHealthy], clock, {
+    hasExternalNetworkInterface: () => true,
+    probeConnectivity: probe.probeConnectivity,
+  })
+  // Seed prior public corroboration (>10s ago) + healthy LAN peer reply.
+  ;(proxy as any)._rememberSuccessfulPeer('f'.repeat(40))
+  clock.advance(60_000)
+  ;(proxy as any)._node.sendRequest = async (_peer: PeerInfo, request: { requestId: string }) =>
+    jsonResponse(request.requestId, 200, answer())
+  assert.equal((await invokeProxy(proxy, makeProxyRequest({ headers: { 'x-antseed-pin-peer': lanHealthy.peerId } }))).statusCode, 200)
+
+  // Public remote seller fails and public-only probe finishes offline -> activates connectivity-probe-offline.
+  ;(proxy as any)._node.sendRequest = async () => { throw new Error('Request timed out') }
+  await invokeProxy(proxy, makeProxyRequest({ headers: { 'x-antseed-pin-peer': publicRemote.peerId } }))
+  assert.equal(probe.calls, 1)
+  await probe.finish('offline')
+  assert.equal((proxy as any)._attribution.snapshot(clock.now()).lastSuppressedBy, 'connectivity-probe-offline')
+
+  // During the public outage, LAN seller answers HTTP 503 three times -> must still cool down.
+  ;(proxy as any)._node.sendRequest = async (peer: PeerInfo, request: { requestId: string }) => {
+    if (peer.peerId === lanFailing.peerId) {
+      return jsonResponse(request.requestId, 503, { error: { message: 'lan seller broken' } })
+    }
+    throw new Error('Request timed out')
+  }
+  await failRepeatedly(proxy, lanFailing, clock, 3)
+
+  assert.equal(healthOf(proxy, lanFailing)?.failureStreak, 3, 'public probe offline must not mask LAN seller 503s')
+  assert.ok((healthOf(proxy, lanFailing)?.cooldownUntil ?? 0) > clock.now(), 'LAN seller must enter cooldown despite public outage')
+  assert.equal(probe.calls, 1, 'LAN 503s must not start another connectivity probe')
+
+  // Public remote failures must remain suppressed by connectivity-probe-offline.
+  await invokeProxy(proxy, makeProxyRequest({ headers: { 'x-antseed-pin-peer': publicRemote.peerId } }))
+  assert.equal(healthOf(proxy, publicRemote)?.failureStreak ?? 0, 0)
+})
+
 test('a translated Responses stream longer than 4 MiB whose last event is named only by its event line is a whole answer', async (t) => {
   const peer = makePeer('a', ['openai-responses'])
   peer.providerServiceApiProtocols = { 'openai-responses': { services: { 'example-model': ['openai-responses'] } } }
