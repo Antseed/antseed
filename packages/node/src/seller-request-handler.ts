@@ -519,8 +519,34 @@ export class SellerRequestHandler {
       if (refusal) {
         // A full lane is answered as after payment; any other refusal carries no header of the provider's.
         const lane = refusal.statusCode === 429 ? parseLaneRefusalHeader(refusal.headers) : null;
-        if (lane) mux.sendProxyResponse(buildSellerBusyResponse(request.requestId, lane));
-        else this._sendJsonError(mux, request.requestId, refusal.statusCode, refusal.code, refusal.message);
+        if (!lane) {
+          this._sendJsonError(mux, request.requestId, refusal.statusCode, refusal.code, refusal.message);
+          return;
+        }
+        const busyResponse = buildSellerBusyResponse(request.requestId, lane);
+        const refusedAt = Date.now();
+        mux.sendProxyResponse(busyResponse);
+        // The buyer retries a busy answer with the same request id, and pairs each answer with the
+        // ResponseAuth of that id: without one here, the retry's answer would be checked against this one.
+        if (conn.hasRemoteCapability(CONNECTION_CAPABILITY_RESPONSE_AUTH_V1)) {
+          const spm = this._deps.sellerPaymentManager;
+          this._sendResponseAuthBestEffort(
+            verificationMux,
+            { ...request, headers: wireHeaders, body: wireBody },
+            busyResponse,
+            {
+              buyerPeerId,
+              providerName: this.announcedProviderName(provider.name),
+              advertisedService: this._extractRequestedService(request) ?? 'unknown',
+              responseStartedAt: refusedAt,
+              responseCompletedAt: refusedAt,
+              // The channel the buyer expects: a video create's own one-off channel once it is open, else its session.
+              channelId: spm?.getOneOffChannelForRequest(buyerPeerId, request.requestId)?.sessionId
+                ?? spm?.getChannelByPeer(buyerPeerId)?.sessionId
+                ?? null,
+            },
+          );
+        }
         return;
       }
 

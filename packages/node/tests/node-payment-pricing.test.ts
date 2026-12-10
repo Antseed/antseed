@@ -2,11 +2,14 @@ import { describe, expect, it, vi } from 'vitest';
 import { SellerBuyerLimiter } from '../src/payments/seller-buyer-limiter.js';
 import { SellerFreeTierLimiter } from '../src/payments/seller-free-tier-limiter.js';
 import { SellerRequestHandler, assertSingleRoutingService } from '../src/seller-request-handler.js';
-import type { SerializedHttpRequest } from '../src/types/http.js';
+import type { SerializedHttpRequest, SerializedHttpResponse } from '../src/types/http.js';
 import type { Provider, ProviderStreamCallbacks } from '../src/interfaces/seller-provider.js';
 import { decodeHttpResponse, encodeHttpRequest } from '../src/proxy/request-codec.js';
 import { decodeFrame } from '../src/p2p/message-protocol.js';
-import { MessageType, PAYMENT_CODE_CHANNEL_EXHAUSTED } from '../src/types/protocol.js';
+import { CONNECTION_CAPABILITY_RESPONSE_AUTH_V1, MessageType, PAYMENT_CODE_CHANNEL_EXHAUSTED, type ResponseAuthPayload } from '../src/types/protocol.js';
+import { identityFromPrivateKeyHex } from '../src/p2p/identity.js';
+import { VerificationMux } from '../src/verification/index.js';
+import { verifyResponseAuth } from '../src/verification/response-auth.js';
 import { ANTSEED_ATTEST_PATH, type Prover, type SellerRequest } from '../src/interfaces/plugin.js';
 import { ResourceOwnershipStore } from '../src/resources/resource-ownership-store.js';
 import { captureUnitBillingContext, estimateUnitRequestCost } from '../src/billing/unit.js';
@@ -1294,6 +1297,86 @@ describe('a provider\'s lane refusal before payment', () => {
     const { provider, response } = await send(() => null);
     expect(provider.checkRequest).toHaveBeenCalledOnce();
     expect(response.statusCode).toBe(402);
+  });
+});
+
+describe('response auth for a lane refusal before payment', () => {
+  const buyer = 'b'.repeat(40);
+  const seller = identityFromPrivateKeyHex('11'.repeat(32));
+  const request: SerializedHttpRequest = {
+    requestId: 'req-lane-retry', method: 'POST', path: '/v1/chat/completions',
+    headers: { 'content-type': 'application/json' },
+    body: Buffer.from(JSON.stringify({ model: 'test-model', messages: [{ role: 'user', content: 'hi' }] })),
+  };
+
+  /**
+   * The lane refuses the first attempt, and the buyer retries the same request id, which is served. The
+   * seller's frames are then read as the buyer reads them: each answer waits for the ResponseAuth of its
+   * request id, and the buyer checks that ResponseAuth against that answer.
+   */
+  async function refuseThenServe(spm: unknown, channelsClient: unknown) {
+    const provider = makeProvider(1, 1, { name: 'p', services: ['test-model'] });
+    let busy = true;
+    provider.checkRequest = vi.fn(() => (busy
+      ? { statusCode: 429, code: 'seller_busy', message: 'Max concurrency reached', headers: { 'x-antseed-lane-refusal': 'cold_full' } }
+      : null));
+    provider.handleRequest = vi.fn(async (req) => ({
+      requestId: req.requestId, statusCode: 200, headers: { 'content-type': 'application/json' },
+      body: Buffer.from(JSON.stringify({ choices: [], usage: { prompt_tokens: 10, completion_tokens: 5 } })),
+    }));
+    const handler = new SellerRequestHandler({
+      identity: seller, providers: [provider], sellerPaymentManager: spm as any,
+      sessionTracker: null, channelsClient: channelsClient as any, announcer: null, emit: () => false,
+    });
+    const frames: Uint8Array[] = [];
+    const conn = { ...makeConn(frames), hasRemoteCapability: (capability: string) => capability === CONNECTION_CAPABILITY_RESPONSE_AUTH_V1 };
+    const { mux } = handler.handleConnection(conn, buyer, { sendNeedAuth: vi.fn(), sendPaymentRequired: vi.fn() } as any, new VerificationMux(conn));
+    await mux.handleFrame({ type: MessageType.HttpRequest, messageId: 1, payload: encodeHttpRequest(request) });
+    busy = false;
+    await mux.handleFrame({ type: MessageType.HttpRequest, messageId: 2, payload: encodeHttpRequest(request) });
+
+    const buyerMux = new VerificationMux({ send: () => {} } as any);
+    const answers: Array<{ response: ReturnType<typeof decodeHttpResponse>; auth: Promise<ResponseAuthPayload | null> }> = [];
+    for (const frame of frames) {
+      const { message } = decodeFrame(frame)!;
+      if (message.type === MessageType.HttpResponse) {
+        const response = decodeHttpResponse(message.payload);
+        answers.push({ response, auth: buyerMux.waitForResponseAuth(response.requestId, 50).catch(() => null) });
+      } else if (message.type === MessageType.VerificationResponseAuth) {
+        await buyerMux.handleFrame(message);
+      }
+    }
+    return Promise.all(answers.map(async ({ response, auth }) => ({ response, auth: await auth })));
+  }
+
+  function verify(answer: { response: SerializedHttpResponse; auth: ResponseAuthPayload | null }, channelId: string | null) {
+    if (!answer.auth) return 'missing';
+    const result = verifyResponseAuth(answer.auth, {
+      request, response: answer.response, buyerPeerId: buyer, sellerPeerId: seller.peerId, advertisedService: 'test-model', channelId,
+    });
+    return result.valid ? 'valid' : result.reason;
+  }
+
+  it('signs the busy answer for a buyer with no channel, so the served retry verifies on its own', async () => {
+    const answers = await refuseThenServe(null, null);
+    expect(answers.map(({ response }) => response.statusCode)).toEqual([429, 200]);
+    expect(answers.map((answer) => verify(answer, null))).toEqual(['valid', 'valid']);
+    expect(answers[0]!.auth!.channelId).toBeUndefined();
+  });
+
+  it('signs the busy answer with the buyer\'s session channel, so the paid retry verifies on its own', async () => {
+    const spm = makeSpmMock({ getChannelByPeer: () => ({ sessionId: 'session-1', authMax: '1000000' }), getOneOffChannelForRequest: () => null });
+    const answers = await refuseThenServe(spm, {});
+    expect(answers.map(({ response }) => response.statusCode)).toEqual([429, 200]);
+    expect(answers.map((answer) => verify(answer, 'session-1'))).toEqual(['valid', 'valid']);
+    expect(answers[0]!.auth!.channelId).toBe('session-1');
+  });
+
+  it('signs a busy answer with the one-off channel opened for its request id, as a video create has', async () => {
+    const spm = makeSpmMock({ getChannelByPeer: () => null, hasSession: () => false });
+    const answers = await refuseThenServe(spm, {});
+    expect(answers[0]!.response.statusCode).toBe(429);
+    expect(verify(answers[0]!, `one-off-${request.requestId}`)).toBe('valid');
   });
 });
 
