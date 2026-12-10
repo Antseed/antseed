@@ -362,17 +362,27 @@ describe('a long think block that does not close', () => {
     expect(partial.push(`${over}<th`)).toEqual([{ kind: 'text', text: `${over}<th` }]);
   });
 
-  it('preserves a balanced leading think block as literal answer text when the turn stops with nothing after it', () => {
-    for (const literal of ['<think>example</think>', '<mm:think>example</mm:think>', '\n<think>example</think>\n']) {
+  it('classifies a closed leading think block as reasoning even when the turn ends with nothing after it, streamed and buffered', () => {
+    for (const [content, reasoning] of [
+      ['<think>reasoning</think>', 'reasoning'],
+      ['<mm:think>reasoning</mm:think>', 'reasoning'],
+      ['\n<think>reasoning</think>\n', 'reasoning'],
+    ] as const) {
       for (const includeReasoning of [true, false]) {
-        const events = translateChatStream('openai-responses', contentFrames([literal]), includeReasoning);
-        const final = events.find((e) => e.event === 'response.completed')!.data.response as Json;
-        expect(final.output_text).toBe(literal);
-        expect(final.output.map((item: Json) => item.type)).toEqual(['message']);
+        const closeTag = content.includes('</mm:think>') ? '</mm:think>' : '</think>';
+        const closeAt = content.indexOf(closeTag) + closeTag.length;
+        for (const deltas of [[content], [content.slice(0, closeAt), content.slice(closeAt)], [...content]]) {
+          const events = translateChatStream('openai-responses', contentFrames(deltas), includeReasoning);
+          const final = events.find((e) => e.event === 'response.completed')!.data.response as Json;
+          expect(final.output_text).toBe('');
+          expect(final.output.map((item: Json) => item.type)).toEqual(includeReasoning ? ['reasoning'] : []);
+          if (includeReasoning) expect(final.output[0].content).toEqual([{ type: 'reasoning_text', text: reasoning }]);
+        }
 
-        const answer = JSON.parse(decoder.decode(translateChatBody('openai-responses', chatBody(literal), false, includeReasoning))) as Json;
-        expect(answer.output_text).toBe(literal);
-        expect(answer.output.map((item: Json) => item.type)).toEqual(['message']);
+        const answer = JSON.parse(decoder.decode(translateChatBody('openai-responses', chatBody(content), false, includeReasoning))) as Json;
+        expect(answer.output_text).toBe('');
+        expect(answer.output.map((item: Json) => item.type)).toEqual(includeReasoning ? ['reasoning'] : []);
+        if (includeReasoning) expect(answer.output[0].content).toEqual([{ type: 'reasoning_text', text: reasoning }]);
       }
     }
     // When a tool call follows a closed block, it is still reasoning before the call.
@@ -390,44 +400,20 @@ describe('a long think block that does not close', () => {
     expect(reasoning?.content?.[0]?.text).toBe('check if n <');
   });
 
-  it('preserves a balanced leading think block or lone closing tag followed by inline prose as literal answer text across splits and buffered delivery', () => {
+  it('classifies leading think blocks as reasoning independently of the capitalization or punctuation of the answer that follows', () => {
     const cases = [
-      '<think> is a tag name.</think> describes markup',
-      '<think> and </think> wrap reasoning.',
-      '<think>example</think> is how some models mark their reasoning.',
-      '<think>example</think>.',
-      '</think> closes a thinking block.',
-      '</mm:think> is the closing tag.',
-    ];
-    for (const literal of cases) {
-      for (const includeReasoning of [true, false]) {
-        const closeTag = literal.includes('</mm:think>') ? '</mm:think>' : '</think>';
-        const closeAt = literal.indexOf(closeTag) + closeTag.length;
-        const splits = [[literal], [literal.slice(0, closeAt), literal.slice(closeAt)], [literal.slice(0, closeAt + 1), literal.slice(closeAt + 1)], [...literal]];
-        for (const deltas of splits) {
-          const events = translateChatStream('openai-responses', contentFrames(deltas), includeReasoning);
-          const final = events.find((e) => e.event === 'response.completed')!.data.response as Json;
-          expect({ literal, includeReasoning, deltas, output_text: final.output_text }).toEqual({ literal, includeReasoning, deltas, output_text: literal });
-          expect(final.output.map((item: Json) => item.type)).toEqual(['message']);
-        }
-        const answer = JSON.parse(decoder.decode(translateChatBody('openai-responses', chatBody(literal), false, includeReasoning))) as Json;
-        expect(answer.output_text).toBe(literal);
-        expect(answer.output.map((item: Json) => item.type)).toEqual(['message']);
-      }
-    }
-
-    // Real leaked blocks — including one whose thought opens with space + lowercase, a quote, or whose answer
-    // opens with a code fence or quote — still strip when a paragraph break or non-inline text follows.
-    const leaked = [
+      { raw: '<think>reasoning</think> hello', reasoning: 'reasoning', text: 'hello' },
       { raw: '<think> first check the result.</think>\n\nThe answer is 42.', reasoning: ' first check the result.', text: 'The answer is 42.' },
       { raw: '<think>"hi" is a greeting.</think>\n\nHello!', reasoning: '"hi" is a greeting.', text: 'Hello!' },
       { raw: '<think>Write code.</think>```ts\n1\n```', reasoning: 'Write code.', text: '```ts\n1\n```' },
       { raw: '<think>Quote Hamlet.</think>"To be"', reasoning: 'Quote Hamlet.', text: '"To be"' },
+      { raw: '<mm:think>check</mm:think> done.', reasoning: 'check', text: 'done.' },
     ];
-    for (const { raw, reasoning, text } of leaked) {
+    for (const { raw, reasoning, text } of cases) {
       for (const includeReasoning of [true, false]) {
-        const closeAt = raw.indexOf('</think>') + '</think>'.length;
-        for (const deltas of [[raw], [raw.slice(0, closeAt), raw.slice(closeAt)]]) {
+        const closeTag = raw.includes('</mm:think>') ? '</mm:think>' : '</think>';
+        const closeAt = raw.indexOf(closeTag) + closeTag.length;
+        for (const deltas of [[raw], [raw.slice(0, closeAt), raw.slice(closeAt)], [raw.slice(0, closeAt + 1), raw.slice(closeAt + 1)]]) {
           const events = translateChatStream('openai-responses', contentFrames(deltas), includeReasoning);
           const final = events.find((e) => e.event === 'response.completed')!.data.response as Json;
           expect(final.output_text).toBe(text);
@@ -438,24 +424,6 @@ describe('a long think block that does not close', () => {
         expect(answer.output_text).toBe(text);
         expect(answer.output.map((item: Json) => item.type)).toEqual(includeReasoning ? ['reasoning', 'message'] : ['message']);
         if (includeReasoning) expect(answer.output[0].content).toEqual([{ type: 'reasoning_text', text: reasoning }]);
-      }
-    }
-  });
-
-  it('applies MAX_LEADING_WHITESPACE_CHARS consistently after a closing tag across buffered, single-delta, and split-delta delivery', () => {
-    const spaces = ' '.repeat(MAX_LEADING_WHITESPACE_CHARS + 1);
-    const full = `<think>example</think>${spaces}describes markup`;
-    const expectedText = `${spaces}describes markup`;
-    for (const includeReasoning of [true, false]) {
-      const bufferedAnswer = JSON.parse(decoder.decode(translateChatBody('openai-responses', chatBody(full), false, includeReasoning))) as Json;
-      const single = translateChatStream('openai-responses', contentFrames([full]), includeReasoning).find((e) => e.event === 'response.completed')!.data.response as Json;
-      const splitAfterSpaces = translateChatStream('openai-responses', contentFrames(['<think>example</think>', spaces, 'describes markup']), includeReasoning).find((e) => e.event === 'response.completed')!.data.response as Json;
-      const splitAtBound = translateChatStream('openai-responses', contentFrames(['<think>example</think>', ' '.repeat(MAX_LEADING_WHITESPACE_CHARS), ' describes markup']), includeReasoning).find((e) => e.event === 'response.completed')!.data.response as Json;
-
-      for (const final of [bufferedAnswer, single, splitAfterSpaces, splitAtBound]) {
-        expect(final.output_text).toBe(expectedText);
-        expect(final.output.map((item: Json) => item.type)).toEqual(includeReasoning ? ['reasoning', 'message'] : ['message']);
-        if (includeReasoning) expect(final.output[0].content).toEqual([{ type: 'reasoning_text', text: 'example' }]);
       }
     }
   });

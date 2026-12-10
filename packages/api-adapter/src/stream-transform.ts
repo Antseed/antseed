@@ -21,6 +21,7 @@ import {
   reasoningUsageFields,
   finishReasonWithCutToolCall,
   responsesEndTurn,
+  toolArgumentsWhole,
   type ReportedUsage,
 } from './utils.js';
 
@@ -673,16 +674,6 @@ function createAnthropicStreamRenderer(options: StreamTransformInternals): Proto
     });
   };
 
-  const isWholeJson = (text: string): boolean => {
-    if (text.trim().length === 0) return false;
-    try {
-      JSON.parse(text);
-      return true;
-    } catch {
-      return false;
-    }
-  };
-
   const closeOpenTool = (emitted: Array<{ event?: string; data: unknown | string }>): void => {
     if (openToolIndex === null) return;
     emitted.push({ event: 'content_block_stop', data: { type: 'content_block_stop', index: toolBlockIndexes.get(openToolIndex) } });
@@ -725,7 +716,7 @@ function createAnthropicStreamRenderer(options: StreamTransformInternals): Proto
 
   /** Streams held calls in order while the open block is done (`all`: every one, at the end of the response). */
   const releaseHeldTools = (emitted: Array<{ event?: string; data: unknown | string }>, all: boolean): void => {
-    while (heldTools.size > 0 && (all || openToolIndex === null || isWholeJson(openToolArguments))) {
+    while (heldTools.size > 0 && (all || openToolIndex === null || toolArgumentsWhole(openToolArguments, true))) {
       const [index, held] = heldTools.entries().next().value!;
       heldTools.delete(index);
       closeOpenTool(emitted);
@@ -792,7 +783,7 @@ function createAnthropicStreamRenderer(options: StreamTransformInternals): Proto
           closeThinking(emitted);
           closeText(emitted);
           if (openToolIndex === event.index || heldTools.has(event.index)) continue;
-          if (openToolIndex !== null && (heldTools.size > 0 || !isWholeJson(openToolArguments))) {
+          if (openToolIndex !== null && (heldTools.size > 0 || !toolArgumentsWhole(openToolArguments, true))) {
             heldTools.set(event.index, { start: event, deltas: [] });
             continue;
           }

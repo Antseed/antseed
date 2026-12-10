@@ -6408,6 +6408,11 @@ export class BuyerProxy {
           clientTracker?.feed(bytes)
           keepAlive?.clientWrite()
         }
+        const writeAdaptedChunk = (adapter: NonNullable<typeof streamResponseAdapter>, chunk: SerializedHttpResponseChunk): void => {
+          for (const adaptedChunk of adapter.adaptChunk(chunk)) {
+            writeToClient(adaptedChunk.data)
+          }
+        }
         const response = await this._node.sendRequestStream(selectedPeer, requestForPeer, {
           onResponseStart: (startResponse: SerializedHttpResponse, metadata: RequestStreamResponseMetadata) => {
             if (!metadata.streaming) return
@@ -6438,9 +6443,7 @@ export class BuyerProxy {
             // A seller's first SSE bytes can come with the start response (a Messages seller's message_start).
             // A translated stream reads them like any chunk, so its client stream opens now, not at the next chunk.
             if (streamResponseAdapter && startResponse.body.length > 0) {
-              for (const adaptedChunk of streamResponseAdapter.adaptChunk({ requestId: startResponse.requestId, data: startResponse.body, done: false })) {
-                writeToClient(adaptedChunk.data)
-              }
+              writeAdaptedChunk(streamResponseAdapter, { requestId: startResponse.requestId, data: startResponse.body, done: false })
             }
             tracker.feed(startResponse.body)
             const adapterKeepAlive = streamResponseAdapter?.keepAlive?.bind(streamResponseAdapter)
@@ -6460,9 +6463,7 @@ export class BuyerProxy {
             if (!streamResponseAdapter) {
               writeToClient(chunk.data)
             } else {
-              for (const adaptedChunk of streamResponseAdapter.adaptChunk(chunk)) {
-                writeToClient(adaptedChunk.data)
-              }
+              writeAdaptedChunk(streamResponseAdapter, chunk)
             }
             if (chunk.done) keepAlive?.stop()
             started.tracker.feed(chunk.data)

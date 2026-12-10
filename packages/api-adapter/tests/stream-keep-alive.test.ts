@@ -128,18 +128,37 @@ describe('a chat seller that opens with only the assistant role, then pauses', (
       }
     });
 
-    it(`still opens ${to} on a role-only frame carrying an id even when model is omitted`, () => {
+    it(`uses the seller's model for ${to} when it arrives after an id-only role frame before any heartbeat`, () => {
       const adapter = adapterFor(to);
       const opening = feed(adapter, `data: ${JSON.stringify({ id: 'chatcmpl-id-only', choices: [{ index: 0, delta: { role: 'assistant' }, finish_reason: null }] })}\n\n`);
-      const first = events(opening)[0]!;
+      expect(opening).toBe('');
+      let sse = feed(adapter, `data: ${JSON.stringify({ model: 'seller-real-model', choices: [{ index: 0, delta: { content: 'Hi' }, finish_reason: null }] })}\n\n`);
+      sse += feed(adapter, `data: ${JSON.stringify({ choices: [{ index: 0, delta: {}, finish_reason: 'stop' }] })}\n\n`);
+      sse += feed(adapter, 'data: [DONE]\n\n', true);
+      const all = events(sse);
+      const first = all[0]!;
       if (to === 'openai-responses') {
         expect(first.event).toBe('response.created');
-        expect(first.data.response).toMatchObject({ id: 'chatcmpl-id-only', model: 'example-model' });
+        expect(first.data.response).toMatchObject({ id: 'chatcmpl-id-only', model: 'seller-real-model' });
+        expect(all.at(-1)!.event).toBe('response.completed');
+        expect(all.at(-1)!.data.response).toMatchObject({ id: 'chatcmpl-id-only', model: 'seller-real-model' });
       } else {
         expect(first.event).toBe('message_start');
-        expect(first.data.message).toMatchObject({ id: 'chatcmpl-id-only', model: 'example-model' });
+        expect(first.data.message).toMatchObject({ id: 'chatcmpl-id-only', model: 'seller-real-model' });
       }
-      expect(keepAlive(adapter)).not.toBeNull();
+    });
+
+    it(`still sends keep-alives for ${to} after an id-only role frame when a heartbeat fires before model metadata arrives`, () => {
+      const adapter = adapterFor(to);
+      adapter.adaptStart({ requestId: 'req-id-only', statusCode: 200, headers: { 'content-type': 'text/event-stream' }, body: new Uint8Array() });
+      expect(feed(adapter, `data: ${JSON.stringify({ id: 'chatcmpl-id-only', choices: [{ index: 0, delta: { role: 'assistant' }, finish_reason: null }] })}\n\n`)).toBe('');
+      const hb = keepAlive(adapter);
+      expect(hb).not.toBeNull();
+      if (to === 'openai-responses') {
+        expect(events(hb!)[0]!.data.response).toMatchObject({ id: 'resp_req-id-only', model: 'example-model' });
+      } else {
+        expect(hb).toBe('event: ping\ndata: {"type":"ping"}\n\n');
+      }
     });
   }
 });

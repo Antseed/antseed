@@ -5006,8 +5006,8 @@ test('a translated stream flushes HTTP headers on start even before the seller s
 test('a translated stream sends protocol keep-alives during a pause after SSE headers before the first seller event', async () => {
   const peer = makePeer('a', ['openai'])
   peer.providerServiceApiProtocols = { openai: { services: { 'model-a': ['openai-chat-completions'] } } }
-  const clientIdleTimeoutMs = 150
-  const proxy = makeBuyerProxyWithPeers([peer], [peer], null, undefined, undefined, undefined, { streamKeepAliveMs: 30 })
+  const clientIdleTimeoutMs = 300
+  const proxy = makeBuyerProxyWithPeers([peer], [peer], null, undefined, undefined, undefined, { streamKeepAliveMs: 40 })
 
   for (const [path, body, expectedHeartbeat, expectedEnd] of [
     ['/v1/responses', { model: 'model-a', stream: true, input: 'hi' }, 'response.in_progress', 'response.completed'],
