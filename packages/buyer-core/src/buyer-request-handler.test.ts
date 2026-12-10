@@ -940,11 +940,12 @@ describe('BuyerRequestHandler seller timing', () => {
       sendReserveAuth: () => {},
     } as unknown as PaymentMux;
     // Open the session with the cheaper provider's rate stored in session pricing for `model-a`.
-    const channelId = await bpm.authorizeSpending(sellerPeerId, paymentMux, 10_000n, {
+    const channelId = await bpm.authorizeSpending(sellerPeerId, paymentMux, 10_000n, undefined, undefined, {
       defaults: { inputUsdPerMillion: 1, outputUsdPerMillion: 2 },
       services: { 'model-a': { inputUsdPerMillion: 1, outputUsdPerMillion: 2 } },
     });
     await bpm.handleAuthAck(sellerPeerId, { channelId });
+    expect(bpm.getSessionPricing(sellerPeerId, 'model-a')).toEqual({ inputUsdPerMillion: 1, outputUsdPerMillion: 2 });
     sentAuths.length = 0;
 
     let deliverChunk: ((chunk: { requestId: string; data: Uint8Array; done: boolean }) => void) | null = null;
@@ -1000,8 +1001,8 @@ describe('BuyerRequestHandler seller timing', () => {
       deposit: '10000000',
       requestId: req.requestId,
       lastRequestCost: '400000',
-      lastRequestInputTokens: '10000',
-      lastRequestOutputTokens: '5000',
+      inputTokens: '10000',
+      outputTokens: '5000',
       service: 'model-a',
     }, paymentMux);
     expect(sentAuths.map((a) => a.cumulativeAmount)).toEqual(['400000']);

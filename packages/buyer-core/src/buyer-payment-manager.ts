@@ -1068,11 +1068,11 @@ export class BuyerPaymentManager {
     }
   }
 
-  private _trimRequestBillingCache(): void {
+  private _trimRequestBillingCache(keepRequestId?: string): void {
     if (this._requestBillingEntries.size <= MAX_REQUEST_BILLING_ENTRIES) return;
     for (const [requestId, entry] of this._requestBillingEntries) {
       if (this._requestBillingEntries.size <= MAX_REQUEST_BILLING_ENTRIES) break;
-      if (entry.inFlight) continue;
+      if (entry.inFlight || requestId === keepRequestId) continue;
       this.clearRequestBilling(requestId);
     }
   }
@@ -2883,7 +2883,7 @@ export class BuyerPaymentManager {
       ...entry,
       createdAtMs: Date.now(),
     });
-    this._trimRequestBillingCache();
+    this._trimRequestBillingCache(requestId);
   }
 
   /** Record unit usage extracted from the response the buyer received, so
