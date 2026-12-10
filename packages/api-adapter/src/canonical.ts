@@ -1,17 +1,24 @@
 import {
   adapterThinkingSignature,
   adapterThinkingTextFor,
+  anthropicStopReasonToCanonical,
   chatReasoningText,
   extractReportedUsage,
   hasReasoningText,
   mapFinishReasonToAnthropicStopReason,
+  openAIChatFinishReason,
+  openAIResponsesEnding,
+  openAIResponsesItemStatus,
   openAIResponsesFunctionCallId,
   openAIResponsesMessageId,
   openAIResponsesReasoningItem,
+  openAIResponsesStopReason,
+  openAIResponsesUsage,
   parseJsonSafe,
   reasoningUsageFields,
   responsesEndTurn,
   responsesReasoningTextFor,
+  textFromResponsesContent,
   toStringContent,
   type ReportedUsage,
 } from './utils.js';
@@ -152,6 +159,7 @@ export interface CanonicalLlmResponse {
   model: string;
   output: CanonicalOutputItem[];
   stopReason: string | null;
+  incomplete?: boolean;
   endTurn?: boolean;
   /** The model's reasoning beside its answer: a chat model's `reasoning_content`, or a Messages model's `thinking`. */
   reasoning?: string;
@@ -675,7 +683,8 @@ export function normalizeOpenAIChatResponseBody(
     ? firstChoice.message as Record<string, unknown>
     : {};
 
-  const text = toStringContent(message.content);
+  // A refusal is the model's answer: it is carried as text, as a streamed one is.
+  const text = toStringContent(message.content) + (typeof message.refusal === 'string' ? message.refusal : '');
   const reasoning = chatReasoningText(message);
   const toolCalls = Array.isArray(message.tool_calls) ? message.tool_calls : [];
   const output: CanonicalOutputItem[] = [];
@@ -741,24 +750,8 @@ export function normalizeOpenAIResponsesResponseBody(
   }
 
   const usage = extractReportedUsage(body, 'openai-responses');
-  const stopReason = openAIResponsesStopReason(body, output);
-  return { id, model, output, stopReason, usage };
-}
-
-function openAIResponsesStopReason(
-  body: Record<string, unknown>,
-  output: CanonicalOutputItem[],
-): string | null {
-  if (body.status === 'incomplete') {
-    const details = body.incomplete_details && typeof body.incomplete_details === 'object'
-      ? body.incomplete_details as Record<string, unknown>
-      : {};
-    if (details.reason === 'max_output_tokens') return 'length';
-    if (details.reason === 'content_filter') return 'content_filter';
-    return null;
-  }
-
-  return output.some((item) => item.type === 'function_call') ? 'tool_calls' : 'stop';
+  const stopReason = openAIResponsesStopReason(body, output.some((item) => item.type === 'function_call'));
+  return { id, model, output, stopReason, ...(body.status === 'incomplete' ? { incomplete: true } : {}), usage };
 }
 
 export function normalizeAnthropicMessagesResponseBody(
@@ -769,6 +762,7 @@ export function normalizeAnthropicMessagesResponseBody(
   const model = typeof body.model === 'string' && body.model.length > 0 ? body.model : fallbacks.model;
   const output: CanonicalOutputItem[] = [];
   const thoughts: string[] = [];
+  let answerStarted = false;
 
   const content = Array.isArray(body.content) ? body.content : [];
   for (const blockRaw of content) {
@@ -777,15 +771,18 @@ export function normalizeAnthropicMessagesResponseBody(
     // A `redacted_thinking` block is opaque by design: there is nothing in it to translate.
     if (block.type === 'thinking') {
       // Thoughts after the answer began are dropped, as a stream drops them, never moved ahead of it.
-      if (output.length === 0 && typeof block.thinking === 'string' && hasReasoningText(block.thinking)) thoughts.push(block.thinking);
+      if (!answerStarted && typeof block.thinking === 'string' && hasReasoningText(block.thinking)) thoughts.push(block.thinking);
       continue;
     }
     if (block.type === 'text') {
       const text = typeof block.text === 'string' ? block.text : '';
-      if (text.length > 0) output.push({ type: 'text', text });
+      if (text.length > 0) answerStarted = true;
+      // Kept even when empty: an answer cut at a limit can be cut in an empty block. Renderers leave out empty text.
+      output.push({ type: 'text', text });
       continue;
     }
     if (block.type === 'tool_use') {
+      answerStarted = true;
       output.push({
         type: 'function_call',
         id: typeof block.id === 'string' ? block.id : '',
@@ -798,7 +795,7 @@ export function normalizeAnthropicMessagesResponseBody(
   }
 
   const usage = extractReportedUsage(body, 'anthropic-messages');
-  const stopReason = anthropicStopReasonToOpenAI(body.stop_reason);
+  const stopReason = anthropicStopReasonToCanonical(body.stop_reason);
   const reasoning = thoughts.join('\n');
   return {
     id,
@@ -836,7 +833,7 @@ export function renderCanonicalResponseToOpenAIChatBody(response: CanonicalLlmRe
         ...(response.reasoning ? { reasoning_content: response.reasoning } : {}),
         ...(toolCalls.length > 0 ? { tool_calls: toolCalls } : {}),
       },
-      finish_reason: response.stopReason ?? (toolCalls.length > 0 ? 'tool_calls' : 'stop'),
+      finish_reason: openAIChatFinishReason(response.stopReason, response.incomplete === true, toolCalls.length > 0),
     }],
     usage: openAIChatUsage(response.usage),
   };
@@ -848,6 +845,9 @@ export function renderCanonicalResponseToOpenAIResponsesBody(response: Canonical
     .filter((item): item is Extract<CanonicalOutputItem, { type: 'text' }> => item.type === 'text');
   const text = textItems.map((item) => item.text).join('');
   const phase = textItems.find((item) => item.phase)?.phase;
+  const ending = openAIResponsesEnding(response.stopReason);
+  // The item the answer was writing when it ended.
+  const last = response.output.at(-1);
 
   if (response.reasoning) {
     output.push(openAIResponsesReasoningItem(response.id, response.reasoning, response.reasoningModel ?? response.model));
@@ -858,7 +858,7 @@ export function renderCanonicalResponseToOpenAIResponsesBody(response: Canonical
       type: 'message',
       id: openAIResponsesMessageId(response.id),
       role: 'assistant',
-      status: 'completed',
+      status: openAIResponsesItemStatus(ending, last?.type === 'text'),
       content: [{ type: 'output_text', text, annotations: [] }],
       ...(phase ? { phase } : {}),
     });
@@ -872,7 +872,7 @@ export function renderCanonicalResponseToOpenAIResponsesBody(response: Canonical
       call_id: item.id,
       name: item.name,
       arguments: stringifyToolArguments(item.arguments),
-      status: 'completed',
+      status: openAIResponsesItemStatus(ending, item === last, item.arguments),
     });
   }
 
@@ -880,7 +880,7 @@ export function renderCanonicalResponseToOpenAIResponsesBody(response: Canonical
     id: response.id,
     object: 'response',
     model: response.model,
-    status: 'completed',
+    ...ending,
     created_at: Math.floor(Date.now() / 1000),
     output,
     output_text: text,
@@ -929,18 +929,6 @@ function openAIChatUsage(usage: ReportedUsage): Record<string, unknown> {
       ? { prompt_tokens_details: { cached_tokens: usage.cachedInputTokens } }
       : {}),
     ...reasoningUsageFields(usage, 'openai-chat-completions'),
-  };
-}
-
-function openAIResponsesUsage(usage: ReportedUsage): Record<string, unknown> {
-  return {
-    input_tokens: usage.inputTokens,
-    output_tokens: usage.outputTokens,
-    total_tokens: usage.inputTokens + usage.outputTokens,
-    ...(usage.cachedInputTokens > 0
-      ? { input_tokens_details: { cached_tokens: usage.cachedInputTokens } }
-      : {}),
-    ...reasoningUsageFields(usage, 'openai-responses'),
   };
 }
 
@@ -1113,16 +1101,6 @@ function textFromContent(value: unknown): string {
     if (typeof part.refusal === 'string') return part.refusal;
   }
   return String(value);
-}
-
-function textFromResponsesContent(value: unknown): string {
-  if (typeof value === 'string') return value;
-  if (!Array.isArray(value)) return '';
-  return value
-    .filter((part): part is Record<string, unknown> => Boolean(part) && typeof part === 'object')
-    .map((part) => typeof part.text === 'string' ? part.text : '')
-    .filter((text) => text.length > 0)
-    .join('\n');
 }
 
 /** True when any block in this value carries a `cache_control` marker. */
@@ -1351,14 +1329,6 @@ function renderCanonicalToolChoiceToOpenAIChat(toolChoice: CanonicalToolChoice |
     return { type: 'function', function: { name: toolChoice.name } };
   }
   return undefined;
-}
-
-function anthropicStopReasonToOpenAI(stopReason: unknown): string | null {
-  if (typeof stopReason !== 'string' || stopReason.length === 0) return null;
-  if (stopReason === 'end_turn') return 'stop';
-  if (stopReason === 'max_tokens') return 'length';
-  if (stopReason === 'tool_use') return 'tool_calls';
-  return stopReason;
 }
 
 function renderCanonicalToolChoiceToOpenAIResponses(toolChoice: CanonicalToolChoice | undefined): unknown {
