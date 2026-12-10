@@ -382,16 +382,14 @@ describe('a long think block that does not close', () => {
     expect(beforeTool).toMatchObject({ text: '', reasoning: 'Plan first.', items: ['reasoning', 'function_call'] });
   });
 
-  it('retains a partial closing tag across a tool-call start so text after the tag stays visible', () => {
-    const seen = responsesStream([
-      frame({ role: 'assistant' }),
-      frame({ content: '<think>plan</th' }),
-      TOOL_CALL,
-      frame({ content: 'ink>Final answer' }),
-      frame({}, 'tool_calls'),
-    ]);
-    expect(seen.reasoning).toBe('plan');
-    expect(seen.text).toBe('Final answer');
+  it('preserves trailing partial close-tag characters in an open think block across release() before a tool call', () => {
+    const seen = responsesStream(contentThenToolFrames(['<think>check if n <']));
+    expect(seen.reasoning).toBe('check if n <');
+    expect(seen.text).toBe('');
+
+    const answer = buffered('openai-responses', chatBody('<think>check if n <', undefined, true));
+    const reasoning = answer.output.find((item: Json) => item.type === 'reasoning');
+    expect(reasoning?.content?.[0]?.text).toBe('check if n <');
   });
 
   it('switches to plain text when release() flushes non-whitespace partial-tag text before a tool call', () => {

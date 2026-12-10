@@ -169,9 +169,10 @@ export function createLeadingThinkMarkupFilter(): LeadingThinkMarkupFilter {
       if (state === 'block' || state === 'thinking') {
         state = 'thinking';
         blockOpening = '';
-        const pieces: ThinkMarkupPiece[] = [];
-        inBlock(pieces);
-        return pieces;
+        const text = held;
+        held = '';
+        searched = 0;
+        return text.length > 0 ? [{ kind: 'reasoning', text }] : [];
       }
       if (state === 'afterTag' && pendingBlock) {
         const pieces: ThinkMarkupPiece[] = [];

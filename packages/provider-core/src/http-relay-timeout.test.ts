@@ -393,53 +393,30 @@ describe('HttpRelay response-body deadlines', () => {
     expect(new TextDecoder().decode(responses[0]?.body)).toContain('timed out after 300000ms');
   });
 
-  it('passes a dedicated Undici Agent dispatcher on upstream fetch calls', async () => {
-    let seenDispatcher: unknown;
-    vi.stubGlobal('fetch', vi.fn(async (_url: string, init?: RequestInit & { dispatcher?: unknown }) => {
-      seenDispatcher = init?.dispatcher;
-      return new Response('{"ok":true}', { status: 200, headers: { 'content-type': 'application/json' } });
-    }));
-    const relay = new HttpRelay(defaultRelayConfig, { onResponse: () => undefined });
-    await relay.handleRequest(request('dispatcher-check'));
-    expect(seenDispatcher).toBeDefined();
-    expect(seenDispatcher?.constructor?.name).toBe('Agent');
-  });
-
-  it('preserves an explicitly configured global ProxyAgent instead of overriding it with a direct Agent', async () => {
-    const { getGlobalDispatcher, setGlobalDispatcher, ProxyAgent } = await import('undici');
+  it('forwards per-request bodyTimeout and headersTimeout overrides through the configured global dispatcher', async () => {
+    const { getGlobalDispatcher, setGlobalDispatcher } = await import('undici');
     const previous = getGlobalDispatcher();
-    const proxy = new ProxyAgent('http://127.0.0.1:8080');
-    setGlobalDispatcher(proxy);
+    const dispatched: Array<Record<string, unknown>> = [];
+    const customGlobal = {
+      dispatch(opts: Record<string, unknown>) {
+        dispatched.push(opts);
+        return true;
+      },
+    };
+    setGlobalDispatcher(customGlobal as never);
     try {
-      let seenDispatcher: unknown = Symbol('unset');
-      vi.stubGlobal('fetch', vi.fn(async (_url: string, init?: RequestInit & { dispatcher?: unknown }) => {
+      let seenDispatcher: { dispatch: (opts: Record<string, unknown>, handler: unknown) => boolean } | undefined;
+      vi.stubGlobal('fetch', vi.fn(async (_url: string, init?: RequestInit & { dispatcher?: typeof seenDispatcher }) => {
         seenDispatcher = init?.dispatcher;
         return new Response('{"ok":true}', { status: 200, headers: { 'content-type': 'application/json' } });
       }));
       const relay = new HttpRelay(defaultRelayConfig, { onResponse: () => undefined });
       await relay.handleRequest(request('proxy-dispatcher-check'));
-      expect(seenDispatcher).toBeUndefined();
+      expect(seenDispatcher).toBeDefined();
+      seenDispatcher!.dispatch({ path: '/v1/messages', method: 'POST' }, {});
+      expect(dispatched).toEqual([{ path: '/v1/messages', method: 'POST', bodyTimeout: 0, headersTimeout: 0 }]);
     } finally {
       setGlobalDispatcher(previous);
-      await proxy.close();
-    }
-  });
-
-  it('uses EnvHttpProxyAgent when NODE_USE_ENV_PROXY=1 is set', async () => {
-    const previousEnv = process.env['NODE_USE_ENV_PROXY'];
-    process.env['NODE_USE_ENV_PROXY'] = '1';
-    try {
-      let seenDispatcher: unknown;
-      vi.stubGlobal('fetch', vi.fn(async (_url: string, init?: RequestInit & { dispatcher?: unknown }) => {
-        seenDispatcher = init?.dispatcher;
-        return new Response('{"ok":true}', { status: 200, headers: { 'content-type': 'application/json' } });
-      }));
-      const relay = new HttpRelay(defaultRelayConfig, { onResponse: () => undefined });
-      await relay.handleRequest(request('env-proxy-dispatcher-check'));
-      expect(seenDispatcher?.constructor?.name).toBe('EnvHttpProxyAgent');
-    } finally {
-      if (previousEnv === undefined) delete process.env['NODE_USE_ENV_PROXY'];
-      else process.env['NODE_USE_ENV_PROXY'] = previousEnv;
     }
   });
 });

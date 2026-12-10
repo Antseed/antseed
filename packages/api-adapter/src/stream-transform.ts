@@ -58,8 +58,6 @@ type CanonicalStreamEvent =
     endTurn?: boolean;
     usage: ReportedUsage;
     toolCalls: CanonicalStreamToolCall[];
-    /** The tool call written last, when the source says (parallel calls can interleave); else the last one. */
-    lastToolIndex?: number;
   };
 
 type CanonicalStreamNormalizer = (options: StreamTransformInternals) => ProtocolStreamNormalizer;
@@ -214,7 +212,6 @@ function createChatStreamNormalizer(options: StreamTransformInternals): Protocol
         endTurn: responsesEndTurn(info.toolCalls.length, info.finishReason),
         usage: info.usage,
         toolCalls: info.toolCalls,
-        ...(info.lastToolCallIndex !== null ? { lastToolIndex: info.lastToolCallIndex } : {}),
       });
     },
   }, {

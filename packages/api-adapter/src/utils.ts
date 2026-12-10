@@ -874,8 +874,6 @@ export interface ChatStreamFinishInfo {
   usage: ReportedUsage;
   finishReason: string | null;
   toolCalls: Array<{ index: number; id: string; name: string; arguments: string }>;
-  /** The slot of the tool call written last, which an answer cut at its cap was cut in; null without calls. */
-  lastToolCallIndex: number | null;
 }
 
 export interface ChatStreamCallbacks {
@@ -903,7 +901,6 @@ export function createChatStreamParser(
   let id = fallbacks?.id ?? '';
   let model = fallbacks?.model ?? 'unknown';
   let seenId = false;
-  let seenModel = false;
   let usage: ReportedUsage = { inputTokens: 0, outputTokens: 0, freshInputTokens: 0, cachedInputTokens: 0 };
   let finishReason: string | null = null;
   const toolCalls = new Map<number, { id: string; name: string; arguments: string }>();
@@ -914,8 +911,6 @@ export function createChatStreamParser(
   const slotByIndex = new Map<number, number>();
   const slotById = new Map<string, number>();
   let lastSlot: number | null = null;
-  // The call that last started or got arguments: an empty delta naming a call that is already whole is not it.
-  let lastWritten: number | null = null;
   // Once any reasoning is encrypted, the rest of this answer's reasoning is dropped: an encrypted
   // item continues in later deltas without its marker. Text that may be the start of the marker
   // (`__ENCRYPTED_` with `REASONING__…` in the next delta) is held back until the next delta decides.
@@ -965,10 +960,7 @@ export function createChatStreamParser(
           id = p.id;
           seenId = true;
         }
-        if (typeof p.model === 'string' && p.model.length > 0) {
-          model = p.model;
-          seenModel = true;
-        }
+        if (typeof p.model === 'string' && p.model.length > 0) model = p.model;
 
         if (p.usage && typeof p.usage === 'object') {
           usage = extractReportedUsage(p, 'openai-chat-completions');
@@ -977,7 +969,7 @@ export function createChatStreamParser(
         const choices = Array.isArray(p.choices) ? p.choices : [];
         const firstChoice = choices[0] && typeof choices[0] === 'object'
           ? choices[0] as Record<string, unknown> : null;
-        if (firstChoice && seenId && seenModel) callbacks.onChoice?.();
+        if (firstChoice && seenId) callbacks.onChoice?.();
         const delta = firstChoice?.delta && typeof firstChoice.delta === 'object'
           ? firstChoice.delta as Record<string, unknown> : null;
 
@@ -1035,7 +1027,6 @@ export function createChatStreamParser(
           if (argsDelta.length > 0) {
             callbacks.onToolCallDelta(idx, tcId, argsDelta);
           }
-          if (!existing || argsDelta.length > 0) lastWritten = idx;
         }
       }
 
@@ -1044,7 +1035,7 @@ export function createChatStreamParser(
         const sorted = [...toolCalls.entries()]
           .sort((a, b) => a[0] - b[0])
           .map(([index, tc]) => ({ index, ...tc }));
-        callbacks.onFinish({ id, model, usage, finishReason, toolCalls: sorted, lastToolCallIndex: lastWritten });
+        callbacks.onFinish({ id, model, usage, finishReason, toolCalls: sorted });
       }
     },
   };
