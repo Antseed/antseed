@@ -10104,6 +10104,33 @@ test('clearing peer health while a connectivity probe is in flight discards that
   assert.equal(sellerHealthOf(proxy, pubA, clock.now())?.failures ?? 0, 0, 'cleared seller must not have deferred sellerHealth penalty restored when probe settles')
 })
 
+test('outage rollback preserves sellerHealth penalties that same-request failover corroborated', async () => {
+  const clock = makeTestClock()
+  const pubA = makeConnectivityPeer('a', '203.0.113.10:6881', 95)
+  const pubD = makeConnectivityPeer('d', '203.0.113.14:6881', 90)
+  let linkUp = true
+  const proxy = makeConnectivityProxy([pubA, pubD], clock, {
+    hasExternalNetworkInterface: () => linkUp,
+    probeConnectivity: async () => 'indeterminate',
+  })
+
+  // Unpinned request: pubA times out and pubD (public) serves the exact same request.
+  ;(proxy as any)._node.sendRequest = async (peer: PeerInfo, request: { requestId: string }) => {
+    if (peer.peerId === pubA.peerId) throw new Error('Request timed out')
+    return jsonResponse(request.requestId, 200, answer())
+  }
+  const res = await invokeProxy(proxy, modelRequest())
+  assert.equal(res.statusCode, 200)
+  assert.ok((sellerHealthOf(proxy, pubA, clock.now())?.failures ?? 0) > 0, 'failover-corroborated penalty should be recorded')
+
+  // Interface drops 2s later and another request fails -> outage rollback must NOT erase pubA's failover-corroborated sellerHealth penalty.
+  clock.advance(2_000)
+  linkUp = false
+  ;(proxy as any)._node.sendRequest = async () => { throw new Error('ENETUNREACH') }
+  await invokeProxy(proxy, makeProxyRequest({ headers: { 'x-antseed-pin-peer': pubD.peerId } }))
+  assert.ok((sellerHealthOf(proxy, pubA, clock.now())?.failures ?? 0) > 0, 'later outage rollback must preserve failover-corroborated sellerHealth penalty')
+})
+
 test('a translated Responses stream longer than 4 MiB whose last event is named only by its event line is a whole answer', async (t) => {
   const peer = makePeer('a', ['openai-responses'])
   peer.providerServiceApiProtocols = { 'openai-responses': { services: { 'example-model': ['openai-responses'] } } }

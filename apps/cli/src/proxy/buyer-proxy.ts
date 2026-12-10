@@ -3514,7 +3514,6 @@ export class BuyerProxy {
     weight: number,
     options: {
       transport: boolean
-      defer: boolean
       loopback: boolean
       external: boolean
       peerHost?: string
@@ -3533,7 +3532,7 @@ export class BuyerProxy {
       logContext: options.logContext,
     }
     const probe = this._activeConnectivityProbe
-    if (options.defer && options.external && probe) {
+    if (options.transport && options.external && probe) {
       if (probe.deferredSellerFailures.length < PEER_HEALTH_MAX_ENTRIES) {
         probe.deferredSellerFailures.push(record)
       }
@@ -3584,11 +3583,16 @@ export class BuyerProxy {
   ): void {
     const history = this._transportEscalations.get(peerId)
     if (!history || history.length === 0) return
-    for (const record of history) {
-      if (record.at <= now) {
-        record.httpEpisodesAfter.push({ at: now, reason })
-      }
+    const retentionMs = CORRELATION_WINDOW_MS + ROLLBACK_LOOKBACK_MS
+    const retained = history.filter((record) => record.at <= now && now - record.at <= retentionMs)
+    if (retained.length === 0) {
+      this._transportEscalations.delete(peerId)
+      return
     }
+    for (const record of retained) {
+      record.httpEpisodesAfter.push({ at: now, reason })
+    }
+    this._transportEscalations.set(peerId, retained)
   }
 
   private _fallbackTcpProbeEndpoints(
@@ -3921,12 +3925,14 @@ export class BuyerProxy {
   ): boolean {
     const history = this._transportSellerFailures.get(peerId)
     if (!history || history.length === 0) return false
+    const retentionMs = CORRELATION_WINDOW_MS + ROLLBACK_LOOKBACK_MS
     const toUndo: TransportSellerFailureRecord[] = []
     const kept: TransportSellerFailureRecord[] = []
     for (const item of history) {
-      if (rollbackFrom === undefined || (item.at >= rollbackFrom && item.at <= now)) {
+      const withinRetention = item.at <= now && now - item.at <= retentionMs
+      if (rollbackFrom === undefined ? withinRetention : (item.at >= rollbackFrom && item.at <= now)) {
         toUndo.push(item)
-      } else {
+      } else if (withinRetention) {
         kept.push(item)
       }
     }
@@ -6209,11 +6215,18 @@ export class BuyerProxy {
           if (servedBy && peerId === servedBy.peerId) continue
           const corroborated = servedBy !== null
             && (!transport || loopback || (!servedBy.loopback && (!external || servedBy.external)))
-          if (!corroborated && (!failure.sellerOnly || !this._attribution.isBuyerHealthy(now, { loopback, external, peerHost }))) continue
+          if (
+            !corroborated
+            && (!failure.sellerOnly || !this._attribution.isBuyerHealthy(now, {
+              loopback,
+              external,
+              ...(transport ? { peerId } : {}),
+              peerHost,
+            }))
+          ) continue
           const detail = corroborated ? `${failure.description} (peer ${servedBy.peerId.slice(0, 12)}... served it)` : failure.description
           this._recordOrDeferSellerFailure(peerId, serviceId, detail, failure.weight, {
-            transport,
-            defer: transport && !corroborated,
+            transport: transport && !corroborated,
             loopback,
             external,
             peerHost,
@@ -6645,10 +6658,14 @@ export class BuyerProxy {
     if (!result.done && !isBuyerFault(result)) {
       const pinnedHost = this._peerResolvedHost(selectedPeer, pinnedRequest.headers[BUYER_IDENTITY_HEADER])
       const pinnedDomain = classifyPeerHost(pinnedHost)
-      if (this._attribution.isBuyerHealthy(this._now(), { ...pinnedDomain, peerHost: pinnedHost })) {
+      const isTransport = Boolean(result.timedOut || result.errorMessage)
+      if (this._attribution.isBuyerHealthy(this._now(), {
+        ...pinnedDomain,
+        ...(isTransport ? { peerId: selectedPeer.peerId } : {}),
+        peerHost: pinnedHost,
+      })) {
         const failure = classifyFailedAttempt(result)
         if (failure.sellerOnly) {
-          const isTransport = Boolean(result.timedOut || result.errorMessage)
           this._recordOrDeferSellerFailure(
             selectedPeer.peerId,
             pinnedServiceId ?? requestedService,
@@ -6656,7 +6673,6 @@ export class BuyerProxy {
             failure.weight,
             {
               transport: isTransport,
-              defer: isTransport,
               loopback: pinnedDomain.loopback,
               external: pinnedDomain.external,
               peerHost: pinnedHost,
