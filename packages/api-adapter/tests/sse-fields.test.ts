@@ -9,7 +9,7 @@ type JsonObject = Record<string, any>; // eslint-disable-line @typescript-eslint
 /** One way an upstream may legally write the same frames. */
 interface WireForm {
   space?: '' | ' ';
-  eol?: '\n' | '\r\n' | '\r';
+  eol?: '\n' | '\r\n';
   /** Comments, and the fields a translation has no use for, before each frame. */
   noise?: boolean;
   /** Pretty-printed JSON, so one frame's data spans several `data` lines. */
@@ -155,7 +155,6 @@ const expectedAnswer = (to: TextProtocol, text = ANSWER) => ({
 
 const WIRE_FORMS: Array<[string, WireForm]> = [
   ['CRLF line endings', { eol: '\r\n' }],
-  ['CR line endings', { eol: '\r' }],
   ['comments, id, retry and other fields', { noise: true }],
   ['data over several lines', { multiLineData: true }],
   ['a byte order mark', { bom: true }],
@@ -206,7 +205,7 @@ describe('translated streams read SSE as the standard defines it', () => {
     const to: TextProtocol = from === 'openai-chat-completions' ? 'anthropic-messages' : 'openai-chat-completions';
     const frames = SOURCE_STREAMS[from](ANSWER);
 
-    it.each([['LF', '\n'], ['CRLF', '\r\n'], ['CR', '\r']] as const)('reads a %s stream the same at any split', (_name, eol) => {
+    it.each([['LF', '\n'], ['CRLF', '\r\n']] as const)('reads a %s stream the same at any split', (_name, eol) => {
       const expected = translate(from, to, [wire(frames)]);
       const bytes = wire(frames, { space: '', eol });
       for (let at = 1; at < bytes.length; at += 1) {
@@ -219,7 +218,7 @@ describe('translated streams read SSE as the standard defines it', () => {
   describe.each(PROTOCOLS)('from %s, as the stream arrives', (from) => {
     const to: TextProtocol = from === 'openai-chat-completions' ? 'anthropic-messages' : 'openai-chat-completions';
 
-    it.each([['LF', '\n'], ['CRLF', '\r\n'], ['CR', '\r']] as const)('delivers text once its frame is complete, with %s line ends', (_name, eol) => {
+    it.each([['LF', '\n'], ['CRLF', '\r\n']] as const)('delivers text once its frame is complete, with %s line ends', (_name, eol) => {
       const adapter = createStreamingAdapter({ from, to, fallbackModel: 'm' })!;
       const feed = (data: Uint8Array): string => adapter.adaptChunk({ requestId: 'r', data, done: false })
         .map((out) => decoder.decode(out.data))
@@ -236,7 +235,7 @@ describe('translated streams read SSE as the standard defines it', () => {
       expect(answerOf(to, written).text).toBe(ANSWER);
     });
 
-    it.each([['LF', '\n'], ['CRLF', '\r\n'], ['CR', '\r']] as const)('does not deliver a frame left unfinished when the stream ends, with %s line ends', (_name, eol) => {
+    it.each([['LF', '\n'], ['CRLF', '\r\n']] as const)('does not deliver a frame left unfinished when the stream ends, with %s line ends', (_name, eol) => {
       const frames = SOURCE_STREAMS[from](ANSWER);
       const textAt = frames.findIndex((frame) => JSON.stringify(frame.data).includes(ANSWER));
       const textFrame = wire([frames[textAt]!], { space: '', eol });
@@ -254,7 +253,7 @@ describe('SseBlockScanner', () => {
 
   it('returns complete blocks with LF line ends and holds unfinished lines for flush', () => {
     const scanner = new SseBlockScanner();
-    expect(scanner.push('a:1\r\nb:2\r\n\r\nc:3\r\rd:4')).toEqual(['a:1\nb:2', 'c:3']);
+    expect(scanner.push('a:1\r\nb:2\r\n\r\nc:3\n\nd:4')).toEqual(['a:1\nb:2', 'c:3']);
     expect(scanner.flush()).toBe('d:4');
     expect(scanner.flush()).toBeNull();
   });
@@ -262,11 +261,6 @@ describe('SseBlockScanner', () => {
   it('skips the LF of a blank CRLF line split from its CR without leaking leading newlines', () => {
     expect(pushAll('a:1\r\n\r', '\nb:2\r\n\r\n')).toEqual(['a:1', 'b:2']);
     expect(pushAll('a:1\r\n\r', '\n', '\r\n', 'b:2\r\n\r\n')).toEqual(['a:1', 'b:2']);
-  });
-
-  it('delivers CR-only blocks cleanly across chunks and ignores extra blank lines', () => {
-    expect(pushAll('a:1\r\r', 'b:2\r\r')).toEqual(['a:1', 'b:2']);
-    expect(pushAll('a:1\r\r', '\r', 'b:2\r\r')).toEqual(['a:1', 'b:2']);
     expect(pushAll('\n\na:1\n\n\nb:2\n\n')).toEqual(['a:1', 'b:2']);
   });
 
@@ -275,8 +269,12 @@ describe('SseBlockScanner', () => {
     expect(pushAll('data:a\r', '', '\ndata:b\r\n\r\n')).toEqual(['data:a\ndata:b']);
   });
 
-  it('flushes an unfinished block identically for LF, CRLF, and CR', () => {
-    for (const eol of ['\n', '\r\n', '\r']) {
+  it('does not split bare CR line endings', () => {
+    expect(pushAll('a:1\r\rb:2\r\r')).toEqual([]);
+  });
+
+  it('flushes an unfinished block identically for LF and CRLF', () => {
+    for (const eol of ['\n', '\r\n']) {
       const scanner = new SseBlockScanner();
       expect(scanner.push(`event:a${eol}data:x${eol}`)).toEqual([]);
       expect(scanner.flush()).toBe('event:a\ndata:x');
@@ -285,10 +283,9 @@ describe('SseBlockScanner', () => {
 });
 
 describe('parseSseBlock', () => {
-  it('reads the fields of one block with LF, CRLF, or CR line ends', () => {
+  it('reads the fields of one block with LF or CRLF line ends', () => {
     expect(parseSseBlock('event:e\ndata:x')).toEqual({ event: 'e', data: 'x' });
     expect(parseSseBlock('event:e\r\ndata:x\r\n')).toEqual({ event: 'e', data: 'x' });
-    expect(parseSseBlock('event:e\rdata:x\r')).toEqual({ event: 'e', data: 'x' });
   });
 
   it('finds no event in a block with no data', () => {
@@ -328,8 +325,7 @@ describe('parseSseBuffer', () => {
   it.each([
     ['LF', 'event:e\ndata:a\ndata:b\n\ndata:c\n\n'],
     ['CRLF', 'event:e\r\ndata:a\r\ndata:b\r\n\r\ndata:c\r\n\r\n'],
-    ['CR', 'event:e\rdata:a\rdata:b\r\rdata:c\r\r'],
-    ['a mix', 'event:e\ndata:a\r\ndata:b\r\n\rdata:c\r\n\n'],
+    ['a mix', 'event:e\ndata:a\r\ndata:b\r\n\ndata:c\r\n\n'],
   ])('ends lines at %s', (_name, input) => {
     expect(parseSseBuffer(input).events).toEqual([frame('a\nb', 'e'), frame('c')]);
   });

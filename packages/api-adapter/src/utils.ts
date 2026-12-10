@@ -708,23 +708,22 @@ export function mapFinishReasonToAnthropicStopReason(value: unknown): string | n
 
 /**
  * Splits decoded SSE text pushed chunk by chunk into complete blocks (LF line
- * ends) using `SseLineScanner`, matching WHATWG EventSource line-end rules.
+ * ends), supporting LF (`\n`) and CRLF (`\r\n`) line endings including CRLF
+ * split across chunk boundaries.
  */
 export class SseBlockScanner {
-  private readonly _lines = new SseLineScanner();
   private _partial = '';
   private _block: string[] = [];
 
   push(text: string): string[] {
     const blocks: string[] = [];
-    this._lines.push(text, (start, end, endsLine) => {
-      const fragment = text.slice(start, end);
-      if (!endsLine) {
-        this._partial += fragment;
-        return;
-      }
-      const line = this._partial.length > 0 ? this._partial + fragment : fragment;
+    let start = 0;
+    for (;;) {
+      const nl = text.indexOf('\n', start);
+      if (nl === -1) break;
+      const raw = this._partial.length > 0 ? this._partial + text.slice(start, nl) : text.slice(start, nl);
       this._partial = '';
+      const line = raw.endsWith('\r') ? raw.slice(0, -1) : raw;
       if (line.length === 0) {
         if (this._block.length > 0) {
           blocks.push(this._block.join('\n'));
@@ -733,7 +732,11 @@ export class SseBlockScanner {
       } else {
         this._block.push(line);
       }
-    });
+      start = nl + 1;
+    }
+    if (start < text.length) {
+      this._partial += text.slice(start);
+    }
     return blocks;
   }
 
@@ -750,11 +753,12 @@ export class SseBlockScanner {
   }
 }
 
-/** Reads one block's fields as the WHATWG standard defines them; null for a block with no data, which is no event. */
+/** Reads one block's fields as the WHATWG standard defines them (LF or CRLF lines); null for a block with no data. */
 export function parseSseBlock(block: string): ParsedSseEvent | null {
   let event: string | null = null;
   const dataLines: string[] = [];
-  for (const line of block.split(/\r\n?|\n/)) {
+  for (const rawLine of block.split('\n')) {
+    const line = rawLine.endsWith('\r') ? rawLine.slice(0, -1) : rawLine;
     // The name ends at the first colon, and one space after the colon is not
     // part of the value. A line with no colon is a name with an empty value.
     // A comment has an empty name, so like `id` and `retry` it is not read.

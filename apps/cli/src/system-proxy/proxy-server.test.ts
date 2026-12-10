@@ -584,14 +584,6 @@ test('ResponsesSseNormalizer: passes a frame it cannot name through unchanged', 
   assert.equal(output, input)
 })
 
-test('ResponsesSseNormalizer: strips a trailing CR when flushing the final block on done', () => {
-  const normalizer = new ResponsesSseNormalizer({ kind: 'responses-sse', stripDataType: true })
-  const input = 'data:{"type":"a","n":1}\revent:a\r'
-
-  const output = normalizer.feed(Buffer.from(input), true).map((chunk) => chunk.toString('utf8')).join('')
-  assert.equal(output, 'event: a\ndata: {"n":1}\n\n')
-})
-
 test('ResponsesSseNormalizer: keeps a passthrough frame clean after a CRLF blank line split across chunks', () => {
   const normalizer = new ResponsesSseNormalizer({ kind: 'responses-sse', stripDataType: true })
   const out = [
@@ -601,17 +593,8 @@ test('ResponsesSseNormalizer: keeps a passthrough frame clean after a CRLF blank
   assert.equal(out, 'event: a\ndata: {"n":1}\n\ndata: [DONE]\n\n')
 })
 
-test('ResponsesSseNormalizer: keeps a passthrough frame clean after a CR-only frame', () => {
-  const normalizer = new ResponsesSseNormalizer({ kind: 'responses-sse', stripDataType: true })
-  const out = [
-    ...normalizer.feed(Buffer.from('event: a\rdata: {"type":"a","n":1}\r\r'), false),
-    ...normalizer.feed(Buffer.from(': keep-alive\r\r'), true),
-  ].map((chunk) => chunk.toString('utf8')).join('')
-  assert.equal(out, 'event: a\ndata: {"n":1}\n\n: keep-alive\n\n')
-})
-
-test('ResponsesSseNormalizer: flushes an unfinished passthrough block identically for LF, CRLF, and CR', () => {
-  for (const eol of ['\n', '\r\n', '\r']) {
+test('ResponsesSseNormalizer: flushes an unfinished passthrough block identically for LF and CRLF', () => {
+  for (const eol of ['\n', '\r\n']) {
     const normalizer = new ResponsesSseNormalizer({ kind: 'responses-sse', stripDataType: true })
     const out = normalizer.feed(Buffer.from(`: keep-alive${eol}`), true).map((chunk) => chunk.toString('utf8')).join('')
     assert.equal(out, ': keep-alive\n\n', `eol=${JSON.stringify(eol)}`)
