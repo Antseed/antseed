@@ -1,11 +1,12 @@
 import type {
   Provider,
+  ProviderRequestRefusal,
   ProviderStreamCallbacks,
   SerializedHttpRequest,
   SerializedHttpResponse,
 } from '@antseed/node';
 import { requestBodyFields } from '@antseed/node';
-import { getHeader, openAiError, withPinnedUpstreamModel } from '@antseed/provider-core';
+import { buyerDisconnectedError, getHeader, openAiError, withPinnedUpstreamModel } from '@antseed/provider-core';
 
 const OPENAI_IMAGE_EDIT_PATH = '/v1/images/edits';
 const VENICE_IMAGE_EDIT_PATH = '/v1/image/edit';
@@ -307,14 +308,16 @@ export class VeniceImageEditProvider implements Provider {
     await this.afterInit?.();
   }
 
-  async handleRequest(request: SerializedHttpRequest): Promise<SerializedHttpResponse> {
+  async handleRequest(request: SerializedHttpRequest, signal?: AbortSignal): Promise<SerializedHttpResponse> {
+    if (signal?.aborted) throw buyerDisconnectedError();
     if (!isImageEditRequest(request)) {
-      return this.delegate.handleRequest(request);
+      return this.delegate.handleRequest(request, signal);
     }
 
     const result = await adaptRequest(request, this.editModelMap);
     if ('response' in result) return result.response;
-    const response = await this.delegate.handleRequest(result.adapted);
+    if (signal?.aborted) throw buyerDisconnectedError();
+    const response = await this.delegate.handleRequest(result.adapted, signal);
     return adaptResponse(response);
   }
 
@@ -325,7 +328,12 @@ export class VeniceImageEditProvider implements Provider {
     if (!isImageEditRequest(request) && this.delegate.handleRequestStream) {
       return this.delegate.handleRequestStream(request, callbacks);
     }
-    return this.handleRequest(request);
+    return this.handleRequest(request, callbacks.signal);
+  }
+
+  /** The delegate's check, so its lanes can refuse a request before payment. */
+  checkRequest(request: SerializedHttpRequest): ProviderRequestRefusal | null {
+    return this.delegate.checkRequest?.(request) ?? null;
   }
 
   getCapacity(): { current: number; max: number } {

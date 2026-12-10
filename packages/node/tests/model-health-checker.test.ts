@@ -223,6 +223,116 @@ describe('ModelHealthChecker', () => {
     expect(checker.getSnapshot().find((entry) => entry.service === 'model-a')?.consecutiveFailures).toBe(2);
   });
 
+  it('does not count a probe its own provider refused at the working limit (a lane refusal) as a failure', async () => {
+    let refuse = true;
+    const provider = makeProvider({
+      onRequest: async (req) => {
+        if (!refuse) return jsonResponse(req.requestId, 500);
+        const response = jsonResponse(req.requestId, 429, { error: { code: 'seller_busy' } });
+        return { ...response, headers: { ...response.headers, 'X-Antseed-Lane-Refusal': 'cold_full' } };
+      },
+    });
+    const checker = new ModelHealthChecker({ targets: [{ provider }], failureThreshold: 2 });
+    for (let i = 0; i < 4; i += 1) await checker.runSweep();
+    const entry = () => checker.getSnapshot().find((e) => e.service === 'model-a')!;
+    expect(entry()).toMatchObject({ consecutiveFailures: 0, lastStatusCode: 429, lastDetail: 'Skipped: the provider is at its working limit' });
+    expect(failingServices(provider)).toEqual([]);
+    expect(provider.serviceHealth?.['model-a']).toBeUndefined();
+    // The streak a refusal skipped is the upstream's to build: a real failure still counts.
+    refuse = false;
+    await checker.runSweep();
+    expect(entry().consecutiveFailures).toBe(1);
+  });
+
+  it('skips a probe the provider\'s lanes would refuse before it reaches them, so it never waits for a slot', async () => {
+    let busy = true;
+    let probes = 0;
+    const provider = makeProvider({
+      checkRequest: () => (busy
+        ? { statusCode: 429, code: 'seller_busy', message: 'busy', headers: { 'x-antseed-lane-refusal': 'cold_full' } }
+        : null),
+      onRequest: async (req) => { probes += 1; return jsonResponse(req.requestId, 200); },
+    });
+    const checker = new ModelHealthChecker({ targets: [{ provider }], failureThreshold: 2 });
+    await checker.runSweep();
+    expect(probes).toBe(0);
+    expect(checker.getSnapshot().find((e) => e.service === 'model-a')).toMatchObject({
+      consecutiveFailures: 0,
+      lastStatusCode: 429,
+      lastDetail: 'Skipped: the provider is at its working limit',
+    });
+    // With room again, the probes run.
+    busy = false;
+    await checker.runSweep();
+    expect(probes).toBe(2);
+  });
+
+  it('counts a 429 whose lane header names no lane as the upstream\'s failure', async () => {
+    const provider = makeProvider({
+      onRequest: async (req) => {
+        const response = jsonResponse(req.requestId, 429);
+        return { ...response, headers: { ...response.headers, 'x-antseed-lane-refusal': 'busy' } };
+      },
+    });
+    const checker = new ModelHealthChecker({ targets: [{ provider }], failureThreshold: 2 });
+    await checker.runSweep();
+    await checker.runSweep();
+    expect(failingServices(provider)).toEqual(['model-a', 'model-b']);
+  });
+
+  it('does not restart failing recovery backoff when a probe is skipped for a full lane', async () => {
+    vi.useFakeTimers();
+    try {
+      vi.setSystemTime(new Date('2026-01-01T00:00:00Z'));
+      let mode: 'fail' | 'preflight-busy' | 'dispatch-busy' | 'ok' = 'fail';
+      const provider = makeProvider({
+        services: ['model-a'],
+        checkRequest: () => (mode === 'preflight-busy'
+          ? { statusCode: 429, code: 'seller_busy', message: 'busy', headers: { 'x-antseed-lane-refusal': 'cold_full' } }
+          : null),
+        onRequest: async (req) => {
+          if (mode === 'dispatch-busy') {
+            return {
+              requestId: req.requestId,
+              statusCode: 429,
+              headers: { 'content-type': 'application/json', 'x-antseed-lane-refusal': 'cold_full' },
+              body: new Uint8Array(0),
+            };
+          }
+          return jsonResponse(req.requestId, mode === 'ok' ? 200 : 500);
+        },
+      });
+      const intervalMs = 5 * 60_000;
+      const checker = new ModelHealthChecker({ targets: [{ provider }], failureThreshold: 2, intervalMs });
+      // Reach failing state with backoff = 2 intervals (consecutiveFailures = 3).
+      await checker.runSweep();
+      vi.advanceTimersByTime(intervalMs);
+      await checker.runSweep();
+      vi.advanceTimersByTime(intervalMs);
+      await checker.runSweep();
+      expect(failingServices(provider)).toEqual(['model-a']);
+      const lastRealProbeAt = checker.getSnapshot().find((e) => e.service === 'model-a')!.lastProbeAt;
+
+      // Advance past the 2-interval backoff; preflight and dispatch lane skips must NOT advance lastProbeAt.
+      vi.advanceTimersByTime(2 * intervalMs);
+      mode = 'preflight-busy';
+      await checker.runSweep();
+      expect(checker.getSnapshot().find((e) => e.service === 'model-a')!.lastProbeAt).toBe(lastRealProbeAt);
+
+      mode = 'dispatch-busy';
+      await checker.runSweep();
+      expect(checker.getSnapshot().find((e) => e.service === 'model-a')!.lastProbeAt).toBe(lastRealProbeAt);
+
+      // On the very next sweep when capacity frees (without waiting another backoff), the service probes and recovers.
+      mode = 'ok';
+      await checker.runSweep();
+      expect(failingServices(provider)).toEqual([]);
+      expect(checker.getSnapshot().find((e) => e.service === 'model-a')!.status).toBe('healthy');
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
   it('does not count inconclusive probes (400, 422) as failures', async () => {
     const provider = makeProvider({
       onRequest: statusSequence({ 'model-a': [400, 422, 400, 422, 400] }),

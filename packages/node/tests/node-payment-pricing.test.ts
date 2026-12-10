@@ -2,11 +2,16 @@ import { describe, expect, it, vi } from 'vitest';
 import { SellerBuyerLimiter } from '../src/payments/seller-buyer-limiter.js';
 import { SellerFreeTierLimiter } from '../src/payments/seller-free-tier-limiter.js';
 import { SellerRequestHandler, assertSingleRoutingService } from '../src/seller-request-handler.js';
-import type { SerializedHttpRequest } from '../src/types/http.js';
+import { SellerLaneRefusalError } from '../src/health/self-health-error.js';
+import { ConnectionState } from '../src/types/connection.js';
+import type { SerializedHttpRequest, SerializedHttpResponse } from '../src/types/http.js';
 import type { Provider, ProviderStreamCallbacks } from '../src/interfaces/seller-provider.js';
-import { decodeHttpResponse, encodeHttpRequest } from '../src/proxy/request-codec.js';
+import { decodeHttpResponse, decodeHttpResponseChunk, encodeHttpRequest } from '../src/proxy/request-codec.js';
 import { decodeFrame } from '../src/p2p/message-protocol.js';
-import { MessageType, PAYMENT_CODE_CHANNEL_EXHAUSTED } from '../src/types/protocol.js';
+import { CONNECTION_CAPABILITY_RESPONSE_AUTH_V1, MessageType, PAYMENT_CODE_CHANNEL_EXHAUSTED, type ResponseAuthPayload } from '../src/types/protocol.js';
+import { identityFromPrivateKeyHex } from '../src/p2p/identity.js';
+import { VerificationMux } from '../src/verification/index.js';
+import { verifyResponseAuth } from '../src/verification/response-auth.js';
 import { ANTSEED_ATTEST_PATH, type Prover, type SellerRequest } from '../src/interfaces/plugin.js';
 import { ResourceOwnershipStore } from '../src/resources/resource-ownership-store.js';
 import { captureUnitBillingContext, estimateUnitRequestCost } from '../src/billing/unit.js';
@@ -1239,6 +1244,382 @@ function makeAttestHarness(channelBinding: string | null = null) {
     responses: () => sentFrames.map((f) => decodeHttpResponse(decodeFrame(f)!.message.payload)),
   };
 }
+
+describe('a provider\'s lane refusal before payment', () => {
+  const buyer = 'b'.repeat(40);
+
+  /** A priced seller and a buyer with no channel yet: a request it serves would get a 402 first. */
+  async function send(checkRequest: Provider['checkRequest']) {
+    const provider = makeProvider(1, 1, { name: 'p', services: ['test-model'] });
+    provider.handleRequest = vi.fn(provider.handleRequest);
+    provider.checkRequest = vi.fn(checkRequest);
+    const sendPaymentRequired = vi.fn();
+    const handler = makeSellerRequestHandler({
+      providers: [provider], sellerPaymentManager: makeSpmMock({ hasSession: () => false }),
+      sessionTracker: null, channelsClient: {} as any, announcer: null, emit: () => false,
+    });
+    const frames: Uint8Array[] = [];
+    const { mux } = handler.handleConnection(makeConn(frames), buyer, { sendNeedAuth: vi.fn(), sendPaymentRequired } as any);
+    await mux.handleFrame({ type: MessageType.HttpRequest, messageId: 1, payload: encodeHttpRequest({
+      requestId: 'req-lanes', method: 'POST', path: '/v1/chat/completions',
+      headers: { 'content-type': 'application/json', 'X-Antseed-Buyer-Peer-Id': 'spoofed' },
+      body: Buffer.from(JSON.stringify({ model: 'test-model', messages: [{ role: 'user', content: 'hi' }] })),
+    }) });
+    const response = decodeHttpResponse(decodeFrame(frames.at(-1)!)!.message.payload);
+    return { provider, response, sendPaymentRequired };
+  }
+
+  it('answers a full cold lane with 429 and the lane header, before any 402, knowing the buyer', async () => {
+    const { provider, response, sendPaymentRequired } = await send((request) => (
+      request.headers['x-antseed-buyer-peer-id'] === buyer
+        ? { statusCode: 429, code: 'seller_busy', message: 'Max concurrency reached', headers: { 'X-Antseed-Lane-Refusal': 'cold_full', 'retry-after': '30', 'content-type': 'text/plain' } }
+        : null
+    ));
+    expect(provider.checkRequest).toHaveBeenCalledOnce();
+    expect(response.statusCode).toBe(429);
+    expect(response.headers).toEqual({ 'content-type': 'application/json', 'x-antseed-lane-refusal': 'cold_full' });
+    // The same answer a lane refusal gets after payment.
+    expect(JSON.parse(new TextDecoder().decode(response.body))).toEqual({ error: { type: 'seller_busy', code: 'seller_busy', message: 'Max concurrency reached' } });
+    expect(sendPaymentRequired).not.toHaveBeenCalled();
+    expect(provider.handleRequest).not.toHaveBeenCalled();
+  });
+
+  it('passes on no header of a refusal that names no known lane', async () => {
+    const { response, sendPaymentRequired } = await send(() => ({
+      statusCode: 429, code: 'too_many', message: 'Not now',
+      headers: { 'x-antseed-lane-refusal': 'everything', 'x-antseed-free-allowance': 'covered' },
+    }));
+    expect(response.statusCode).toBe(429);
+    expect(response.headers).toEqual({ 'content-type': 'application/json' });
+    expect(JSON.parse(new TextDecoder().decode(response.body))).toEqual({ error: { code: 'too_many', message: 'Not now' } });
+    expect(sendPaymentRequired).not.toHaveBeenCalled();
+  });
+
+  it('goes on to payment when the provider admits the request', async () => {
+    const { provider, response } = await send(() => null);
+    expect(provider.checkRequest).toHaveBeenCalledOnce();
+    expect(response.statusCode).toBe(402);
+  });
+});
+
+describe('response auth for a lane refusal before payment', () => {
+  const buyer = 'b'.repeat(40);
+  const seller = identityFromPrivateKeyHex('11'.repeat(32));
+  const request: SerializedHttpRequest = {
+    requestId: 'req-lane-retry', method: 'POST', path: '/v1/chat/completions',
+    headers: { 'content-type': 'application/json' },
+    body: Buffer.from(JSON.stringify({ model: 'test-model', messages: [{ role: 'user', content: 'hi' }] })),
+  };
+
+  /**
+   * The lane refuses the first attempt, and the buyer retries the same request id, which is served. The
+   * seller's frames are then read as the buyer reads them: each answer waits for the ResponseAuth of its
+   * request id, and the buyer checks that ResponseAuth against that answer.
+   */
+  async function refuseThenServe(spm: unknown, channelsClient: unknown) {
+    const provider = makeProvider(1, 1, { name: 'p', services: ['test-model'] });
+    let busy = true;
+    provider.checkRequest = vi.fn(() => (busy
+      ? { statusCode: 429, code: 'seller_busy', message: 'Max concurrency reached', headers: { 'x-antseed-lane-refusal': 'cold_full' } }
+      : null));
+    provider.handleRequest = vi.fn(async (req) => ({
+      requestId: req.requestId, statusCode: 200, headers: { 'content-type': 'application/json' },
+      body: Buffer.from(JSON.stringify({ choices: [], usage: { prompt_tokens: 10, completion_tokens: 5 } })),
+    }));
+    const handler = new SellerRequestHandler({
+      identity: seller, providers: [provider], sellerPaymentManager: spm as any,
+      sessionTracker: null, channelsClient: channelsClient as any, announcer: null, emit: () => false,
+    });
+    const frames: Uint8Array[] = [];
+    const conn = { ...makeConn(frames), hasRemoteCapability: (capability: string) => capability === CONNECTION_CAPABILITY_RESPONSE_AUTH_V1 };
+    const { mux } = handler.handleConnection(conn, buyer, { sendNeedAuth: vi.fn(), sendPaymentRequired: vi.fn() } as any, new VerificationMux(conn));
+    await mux.handleFrame({ type: MessageType.HttpRequest, messageId: 1, payload: encodeHttpRequest(request) });
+    busy = false;
+    await mux.handleFrame({ type: MessageType.HttpRequest, messageId: 2, payload: encodeHttpRequest(request) });
+
+    const buyerMux = new VerificationMux({ send: () => {} } as any);
+    const answers: Array<{ response: ReturnType<typeof decodeHttpResponse>; auth: Promise<ResponseAuthPayload | null> }> = [];
+    for (const frame of frames) {
+      const { message } = decodeFrame(frame)!;
+      if (message.type === MessageType.HttpResponse) {
+        const response = decodeHttpResponse(message.payload);
+        answers.push({ response, auth: buyerMux.waitForResponseAuth(response.requestId, 50).catch(() => null) });
+      } else if (message.type === MessageType.VerificationResponseAuth) {
+        await buyerMux.handleFrame(message);
+      }
+    }
+    return Promise.all(answers.map(async ({ response, auth }) => ({ response, auth: await auth })));
+  }
+
+  function verify(answer: { response: SerializedHttpResponse; auth: ResponseAuthPayload | null }, channelId: string | null) {
+    if (!answer.auth) return 'missing';
+    const result = verifyResponseAuth(answer.auth, {
+      request, response: answer.response, buyerPeerId: buyer, sellerPeerId: seller.peerId, advertisedService: 'test-model', channelId,
+    });
+    return result.valid ? 'valid' : result.reason;
+  }
+
+  it('signs the busy answer for a buyer with no channel, so the served retry verifies on its own', async () => {
+    const answers = await refuseThenServe(null, null);
+    expect(answers.map(({ response }) => response.statusCode)).toEqual([429, 200]);
+    expect(answers.map((answer) => verify(answer, null))).toEqual(['valid', 'valid']);
+    expect(answers[0]!.auth!.channelId).toBeUndefined();
+  });
+
+  it('signs the busy answer with the buyer\'s session channel, so the paid retry verifies on its own', async () => {
+    const spm = makeSpmMock({ getChannelByPeer: () => ({ sessionId: 'session-1', authMax: '1000000' }), getOneOffChannelForRequest: () => null });
+    const answers = await refuseThenServe(spm, {});
+    expect(answers.map(({ response }) => response.statusCode)).toEqual([429, 200]);
+    expect(answers.map((answer) => verify(answer, 'session-1'))).toEqual(['valid', 'valid']);
+    expect(answers[0]!.auth!.channelId).toBe('session-1');
+  });
+
+  it('signs a busy answer with the one-off channel opened for its request id, as a video create has', async () => {
+    const spm = makeSpmMock({ getChannelByPeer: () => null, hasSession: () => false });
+    const answers = await refuseThenServe(spm, {});
+    expect(answers[0]!.response.statusCode).toBe(429);
+    expect(verify(answers[0]!, `one-off-${request.requestId}`)).toBe('valid');
+  });
+
+  it('retires and closes an unclaimed one-off video reserve on early lane refusal without touching a claimed one', async () => {
+    const videoReq: SerializedHttpRequest = {
+      requestId: 'req-video-busy',
+      method: 'POST',
+      path: '/api/v1/video/queue',
+      headers: { 'content-type': 'application/json' },
+      body: Buffer.from(JSON.stringify({ model: 'video-model', prompt: 'a cat', duration: '5s' })),
+    };
+    const runWithClaim = async (claimResult: boolean) => {
+      const provider = makeProvider(1, 1, {
+        name: 'venice',
+        services: ['video-model'],
+        serviceApiProtocols: { 'video-model': ['venice-video'] },
+      });
+      provider.checkRequest = vi.fn(() => ({
+        statusCode: 429, code: 'seller_busy', message: 'Max concurrency reached',
+        headers: { 'x-antseed-lane-refusal': 'cold_full' },
+      }));
+      const closeOneOffChannel = vi.fn(async () => true);
+      const claimOneOffChannel = vi.fn(() => claimResult);
+      const spm = makeSpmMock({
+        getChannelByPeer: () => null,
+        hasSession: () => false,
+        getOneOffChannelForRequest: (_peer: string, reqId: string) => ({ sessionId: `one-off-${reqId}` }),
+        claimOneOffChannel,
+        isOneOffChannel: () => true,
+        closeOneOffChannel,
+      });
+      const handler = new SellerRequestHandler({
+        identity: seller, providers: [provider], sellerPaymentManager: spm as any,
+        sessionTracker: null, channelsClient: {} as any, announcer: null, emit: () => false,
+      });
+      const frames: Uint8Array[] = [];
+      const conn = { ...makeConn(frames), hasRemoteCapability: (c: string) => c === CONNECTION_CAPABILITY_RESPONSE_AUTH_V1 };
+      const { mux } = handler.handleConnection(conn, buyer, { sendNeedAuth: vi.fn(), sendPaymentRequired: vi.fn() } as any, new VerificationMux(conn));
+      await mux.handleFrame({ type: MessageType.HttpRequest, messageId: 1, payload: encodeHttpRequest(videoReq) });
+      return { claimOneOffChannel, closeOneOffChannel, frames };
+    };
+
+    const unclaimed = await runWithClaim(true);
+    expect(unclaimed.claimOneOffChannel).toHaveBeenCalledWith('one-off-req-video-busy');
+    expect(unclaimed.closeOneOffChannel).toHaveBeenCalledWith('one-off-req-video-busy', 'video create refused: seller busy');
+
+    const alreadyClaimed = await runWithClaim(false);
+    expect(alreadyClaimed.claimOneOffChannel).toHaveBeenCalledWith('one-off-req-video-busy');
+    expect(alreadyClaimed.closeOneOffChannel).not.toHaveBeenCalled();
+  });
+
+  it('aborts a queued request signal on buyer disconnect without emitting provider:failure', async () => {
+    const provider = makeProvider(1, 1, { name: 'p', services: ['test-model'] });
+    const events: string[] = [];
+    let observedSignal: AbortSignal | undefined;
+    let releaseWait!: () => void;
+    provider.handleRequestStream = vi.fn(async (_req, callbacks) => {
+      observedSignal = callbacks.signal;
+      await new Promise<void>((resolve, reject) => {
+        releaseWait = resolve;
+        callbacks.signal?.addEventListener('abort', () => {
+          const err = new Error('Request cancelled: buyer disconnected');
+          err.name = 'AbortError';
+          reject(err);
+        }, { once: true });
+      });
+      return { requestId: request.requestId, statusCode: 200, headers: {}, body: new Uint8Array(0) };
+    });
+    const handler = new SellerRequestHandler({
+      identity: seller, providers: [provider], sellerPaymentManager: null,
+      sessionTracker: null, channelsClient: null, announcer: null,
+      emit: (event: string) => { events.push(event); return true; },
+    });
+    const frames: Uint8Array[] = [];
+    const listeners = new Set<(state: ConnectionState) => void>();
+    const conn: any = {
+      ...makeConn(frames),
+      state: ConnectionState.Authenticated,
+      on: (event: string, fn: (state: ConnectionState) => void) => { if (event === 'stateChange') listeners.add(fn); },
+      off: (event: string, fn: (state: ConnectionState) => void) => { if (event === 'stateChange') listeners.delete(fn); },
+    };
+    const { mux } = handler.handleConnection(conn, buyer, { sendNeedAuth: vi.fn(), sendPaymentRequired: vi.fn() } as any, new VerificationMux(conn));
+    const pending = mux.handleFrame({ type: MessageType.HttpRequest, messageId: 1, payload: encodeHttpRequest(request) });
+    await vi.waitFor(() => expect(observedSignal).toBeDefined());
+    expect(observedSignal!.aborted).toBe(false);
+    conn.state = ConnectionState.Closed;
+    for (const fn of [...listeners]) fn(ConnectionState.Closed);
+    await pending;
+    expect(observedSignal!.aborted).toBe(true);
+    expect(events).not.toContain('provider:failure');
+    releaseWait?.();
+  });
+
+  it('terminates a started stream on mid-stream SellerLaneRefusalError, signs all sent bytes plus the error frame, and skips provider:failure/servicePerformance', async () => {
+    const provider = makeProvider(1, 1, { name: 'p', services: ['test-model'] });
+    const events: string[] = [];
+    const recordPerf = vi.fn();
+    const prefix = new TextEncoder().encode('event: message_start\ndata: {"type":"message_start"}\n\n');
+    provider.handleRequestStream = vi.fn(async (req, callbacks) => {
+      callbacks.onResponseStart({
+        requestId: req.requestId,
+        statusCode: 200,
+        headers: { 'content-type': 'text/event-stream' },
+        body: new Uint8Array(0),
+      });
+      callbacks.onResponseChunk({
+        requestId: req.requestId,
+        data: prefix,
+        done: false,
+      });
+      throw new SellerLaneRefusalError('cold_full', 'Agent tool follow-up refused by seller lane (cold_full)');
+    });
+    const handler = new SellerRequestHandler({
+      identity: seller, providers: [provider], sellerPaymentManager: null,
+      sessionTracker: null, channelsClient: null, announcer: null,
+      servicePerformance: { record: recordPerf } as any,
+      emit: (event: string) => { events.push(event); return true; },
+    });
+    const frames: Uint8Array[] = [];
+    const conn = { ...makeConn(frames), hasRemoteCapability: (c: string) => c === CONNECTION_CAPABILITY_RESPONSE_AUTH_V1 };
+    const { mux } = handler.handleConnection(conn, buyer, { sendNeedAuth: vi.fn(), sendPaymentRequired: vi.fn() } as any, new VerificationMux(conn));
+    await mux.handleFrame({ type: MessageType.HttpRequest, messageId: 1, payload: encodeHttpRequest(request) });
+
+    // Reconstruct the exact streamed response as the buyer does and verify the ResponseAuth receipt against it.
+    let startResp: SerializedHttpResponse | null = null;
+    const chunks: Uint8Array[] = [];
+    const buyerMux = new VerificationMux({ send: () => {} } as any);
+    const authPromise = buyerMux.waitForResponseAuth(request.requestId, 100);
+    for (const frame of frames) {
+      const { message } = decodeFrame(frame)!;
+      if (message.type === MessageType.HttpResponse) {
+        startResp = decodeHttpResponse(message.payload);
+      } else if (message.type === MessageType.HttpResponseChunk || message.type === MessageType.HttpResponseEnd) {
+        const chunk = decodeHttpResponseChunk(message.payload);
+        if (chunk.data.length > 0) chunks.push(chunk.data);
+      } else if (message.type === MessageType.VerificationResponseAuth) {
+        await buyerMux.handleFrame(message);
+      }
+    }
+    const auth = await authPromise;
+    expect(startResp).not.toBeNull();
+    const reconstructedBody = Buffer.concat(chunks.map((c) => Buffer.from(c)));
+    expect(reconstructedBody.toString('utf8')).toContain('event: message_start');
+    expect(reconstructedBody.toString('utf8')).toContain('event: error');
+    const verified = verifyResponseAuth(auth, {
+      request,
+      response: { ...startResp!, body: new Uint8Array(reconstructedBody) },
+      buyerPeerId: buyer,
+      sellerPeerId: seller.peerId,
+      advertisedService: 'test-model',
+      channelId: null,
+    });
+    expect(verified).toEqual({ valid: true });
+    expect(events).not.toContain('provider:failure');
+    expect(recordPerf).not.toHaveBeenCalled();
+  });
+
+  it('forwards the buyer disconnect signal to buffered-only providers without handleRequestStream', async () => {
+    const provider = makeProvider(1, 1, { name: 'buffered', services: ['test-model'] });
+    delete provider.handleRequestStream;
+    const events: string[] = [];
+    let observedSignal: AbortSignal | undefined;
+    provider.handleRequest = vi.fn(async (_req, signal) => {
+      observedSignal = signal;
+      await new Promise<void>((_, reject) => {
+        signal?.addEventListener('abort', () => {
+          const err = new Error('Request cancelled: buyer disconnected');
+          err.name = 'AbortError';
+          reject(err);
+        }, { once: true });
+      });
+      return { requestId: request.requestId, statusCode: 200, headers: {}, body: new Uint8Array(0) };
+    });
+    const handler = new SellerRequestHandler({
+      identity: seller, providers: [provider], sellerPaymentManager: null,
+      sessionTracker: null, channelsClient: null, announcer: null,
+      emit: (event: string) => { events.push(event); return true; },
+    });
+    const frames: Uint8Array[] = [];
+    const listeners = new Set<(state: ConnectionState) => void>();
+    const conn: any = {
+      ...makeConn(frames),
+      state: ConnectionState.Authenticated,
+      on: (event: string, fn: (state: ConnectionState) => void) => { if (event === 'stateChange') listeners.add(fn); },
+      off: (event: string, fn: (state: ConnectionState) => void) => { if (event === 'stateChange') listeners.delete(fn); },
+    };
+    const { mux } = handler.handleConnection(conn, buyer, { sendNeedAuth: vi.fn(), sendPaymentRequired: vi.fn() } as any, new VerificationMux(conn));
+    const pending = mux.handleFrame({ type: MessageType.HttpRequest, messageId: 1, payload: encodeHttpRequest(request) });
+    await vi.waitFor(() => expect(observedSignal).toBeDefined());
+    conn.state = ConnectionState.Closed;
+    for (const fn of [...listeners]) fn(ConnectionState.Closed);
+    await pending;
+    expect(observedSignal!.aborted).toBe(true);
+    expect(events).not.toContain('provider:failure');
+  });
+
+  it('exits cleanly on buyer disconnect AbortError even after onResponseStart without emitting provider:failure or recording servicePerformance', async () => {
+    const provider = makeProvider(1, 1, { name: 'p', services: ['test-model'] });
+    const events: string[] = [];
+    const recordPerf = vi.fn();
+    let observedSignal: AbortSignal | undefined;
+    provider.handleRequestStream = vi.fn(async (req, callbacks) => {
+      observedSignal = callbacks.signal;
+      callbacks.onResponseStart({
+        requestId: req.requestId,
+        statusCode: 200,
+        headers: { 'content-type': 'text/event-stream' },
+        body: new Uint8Array(0),
+      });
+      await new Promise<void>((_, reject) => {
+        callbacks.signal?.addEventListener('abort', () => {
+          const err = new Error('Request cancelled: buyer disconnected');
+          err.name = 'AbortError';
+          reject(err);
+        }, { once: true });
+      });
+      return { requestId: req.requestId, statusCode: 200, headers: {}, body: new Uint8Array(0) };
+    });
+    const handler = new SellerRequestHandler({
+      identity: seller, providers: [provider], sellerPaymentManager: null,
+      sessionTracker: null, channelsClient: null, announcer: null,
+      servicePerformance: { record: recordPerf } as any,
+      emit: (event: string) => { events.push(event); return true; },
+    });
+    const frames: Uint8Array[] = [];
+    const listeners = new Set<(state: ConnectionState) => void>();
+    const conn: any = {
+      ...makeConn(frames),
+      state: ConnectionState.Authenticated,
+      on: (event: string, fn: (state: ConnectionState) => void) => { if (event === 'stateChange') listeners.add(fn); },
+      off: (event: string, fn: (state: ConnectionState) => void) => { if (event === 'stateChange') listeners.delete(fn); },
+    };
+    const { mux } = handler.handleConnection(conn, buyer, { sendNeedAuth: vi.fn(), sendPaymentRequired: vi.fn() } as any, new VerificationMux(conn));
+    const pending = mux.handleFrame({ type: MessageType.HttpRequest, messageId: 1, payload: encodeHttpRequest(request) });
+    await vi.waitFor(() => expect(observedSignal).toBeDefined());
+    conn.state = ConnectionState.Closed;
+    for (const fn of [...listeners]) fn(ConnectionState.Closed);
+    await pending;
+    expect(events).not.toContain('provider:failure');
+    expect(recordPerf).not.toHaveBeenCalled();
+  });
+});
 
 describe('SellerRequestHandler payment pricing selection', () => {
   it('routes GET /v1/models to the local handler even when a query string is appended', async () => {

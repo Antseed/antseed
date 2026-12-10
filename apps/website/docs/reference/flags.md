@@ -99,6 +99,7 @@ The CLI also reads `.env.local` and `.env` from the current directory, and the f
 | `ANTSEED_BLOCKED_BUYERS` | seller | Comma-separated buyer peer IDs the seller refuses with `403 buyer_blocked`; replaces `seller.blockedBuyers` |
 | `ANTSEED_MAX_INBOUND_CONNECTIONS` | seller | Buyer connections held open at once; overrides `seller.maxInboundConnections` |
 | `ANTSEED_INBOUND_IDLE_TIMEOUT_MS` | seller | Idle time before a buyer connection with no paid channel open is closed, in milliseconds; `0` keeps them. Overrides `seller.inboundIdleTimeoutMs` |
+| `ANTSEED_SELLER_LANES` | seller | `off`, `0` or `false` turns off the seller's priority lanes and keeps the plain concurrency limit: a request over the limit gets a 429 at once. Unset, `on`, `1` or `true` runs the lanes; any other value logs a warning and runs them |
 | `ANTSEED_VERIFIER_SDKS` | seller | Comma-separated verifier SDK ids the seller supports, first is the default (same as `seller start --verifiers`) |
 | `ANTSEED_VERIFIER_*`, `ANTSEED_TEE_PEER_ID` | TEE seller | TEE attestation settings. See [TEE provider](/docs/provide/tee) and [Verify TEE](/docs/verify-tee) |
 | `ANTSEED_METRICS_ROLE`, `ANTSEED_METRICS_HOST`, `ANTSEED_METRICS_PORT`, `ANTSEED_METRICS_PATH`, `ANTSEED_METRICS_INSTANCE` | metrics | Defaults for the matching `antseed metrics serve` flags. See [Metrics](/docs/provide/metrics) |

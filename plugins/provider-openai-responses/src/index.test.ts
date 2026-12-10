@@ -1660,3 +1660,180 @@ describe('reasoning efforts from the Codex model list', () => {
   });
 });
 
+
+describe('the check before payment', () => {
+  it('judges the request the relay gets, so a warm follow-up with moved instructions is not refused', async () => {
+    const authFile = writeAuthFile({ tokens: { access_token: makeJwt({}), account_id: 'acct-file' } });
+    const sse = 'event: response.completed\ndata: {"type":"response.completed","response":{"id":"resp_1","object":"response","status":"completed","output":[]}}\n\n';
+    const answer = () => new Response(sse, { status: 200, headers: { 'content-type': 'text/event-stream' } });
+    const fetchMock = vi.fn().mockImplementationOnce(async () => answer());
+    globalThis.fetch = fetchMock as unknown as typeof fetch;
+    const provider = plugin.createProvider({
+      OPENAI_RESPONSES_AUTH_FILE: authFile,
+      ANTSEED_ALLOWED_SERVICES: 'gpt-5.5',
+      ANTSEED_MAX_CONCURRENCY: '1',
+    });
+    const turn1 = [{ role: 'user', content: `first ${'u'.repeat(12_000)}` }];
+    const turn2 = [...turn1, { role: 'assistant', content: 'ok' }, { role: 'user', content: 'and then?' }];
+    const request = (requestId: string, buyer: string, input: unknown[]) => ({
+      requestId,
+      method: 'POST',
+      path: '/v1/responses',
+      headers: { 'content-type': 'application/json', 'x-antseed-buyer-peer-id': buyer },
+      // With a session the instructions go to the upstream as the opening input message.
+      body: new TextEncoder().encode(JSON.stringify({ model: 'gpt-5.5', instructions: 'Be brief.', prompt_cache_key: 'conv-1', input })),
+    });
+    try {
+      await provider.handleRequest(request('turn1', 'a', turn1));
+      // Another buyer holds the only slot and a third waits for it, so the cold lane is full.
+      let finish!: (response: Response) => void;
+      fetchMock.mockReturnValueOnce(new Promise<Response>((resolve) => { finish = resolve; }));
+      const busy = provider.handleRequest(request('busy', 'holder', [{ role: 'user', content: 'hold' }]));
+      await vi.waitFor(() => expect(fetchMock).toHaveBeenCalledTimes(2));
+      const queued = provider.handleRequest(request('queued', 'q', [{ role: 'user', content: 'wait' }]));
+      expect(provider.checkRequest!(request('turn2', 'other', turn2))).toMatchObject({ statusCode: 429, code: 'seller_busy' });
+      expect(provider.checkRequest!(request('turn2', 'a', turn2))).toBeNull();
+      fetchMock.mockImplementation(async () => answer());
+      finish(answer());
+      await Promise.all([busy, queued]);
+    } finally {
+      rmSync(dirname(authFile), { recursive: true, force: true });
+    }
+  });
+
+  it('reads no request body while the seller has room', () => {
+    const authFile = writeAuthFile({ tokens: { access_token: makeJwt({}), account_id: 'acct-file' } });
+    const provider = plugin.createProvider({ OPENAI_RESPONSES_AUTH_FILE: authFile, ANTSEED_ALLOWED_SERVICES: 'gpt-5.5' });
+    const parse = vi.spyOn(JSON, 'parse');
+    try {
+      expect(provider.checkRequest!({
+        requestId: 'idle',
+        method: 'POST',
+        path: '/v1/responses',
+        headers: { 'content-type': 'application/json', 'x-antseed-buyer-peer-id': 'a' },
+        body: new TextEncoder().encode('{"model":"gpt-5.5","input":"hi"}'),
+      })).toBeNull();
+      expect(parse).not.toHaveBeenCalled();
+    } finally {
+      parse.mockRestore();
+      rmSync(dirname(authFile), { recursive: true, force: true });
+    }
+  });
+
+  it('scopes warm priority to the effective upstream cache session and skips sessionless requests', async () => {
+    const authFile = writeAuthFile({ tokens: { access_token: makeJwt({}), account_id: 'acct-file' } });
+    const sse = 'event: response.completed\ndata: {"type":"response.completed","response":{"id":"resp_1","object":"response","status":"completed","output":[]}}\n\n';
+    const answer = () => new Response(sse, { status: 200, headers: { 'content-type': 'text/event-stream' } });
+    const fetchMock = vi.fn().mockImplementation(async () => answer());
+    globalThis.fetch = fetchMock as unknown as typeof fetch;
+    const provider = plugin.createProvider({
+      OPENAI_RESPONSES_AUTH_FILE: authFile,
+      ANTSEED_ALLOWED_SERVICES: 'gpt-5.5',
+      ANTSEED_MAX_CONCURRENCY: '1',
+    });
+    const turn1 = [{ role: 'user', content: `first ${'u'.repeat(12_000)}` }];
+    const turn2 = [...turn1, { role: 'assistant', content: 'ok' }, { role: 'user', content: 'next?' }];
+    const makeReq = (
+      requestId: string,
+      buyer: string,
+      input: unknown[],
+      opts: { headerSession?: string; promptCacheKey?: string } = {},
+    ) => ({
+      requestId,
+      method: 'POST',
+      path: '/v1/responses',
+      headers: {
+        'content-type': 'application/json',
+        'x-antseed-buyer-peer-id': buyer,
+        ...(opts.headerSession ? { 'session-id': opts.headerSession } : {}),
+      },
+      body: new TextEncoder().encode(JSON.stringify({
+        model: 'gpt-5.5',
+        instructions: 'Be brief.',
+        ...(opts.promptCacheKey ? { prompt_cache_key: opts.promptCacheKey } : {}),
+        input,
+      })),
+    });
+    try {
+      // Complete one sessionless request and one session-scoped request for buyer 'a'.
+      await provider.handleRequest(makeReq('no-sess-1', 'a', turn1));
+      await provider.handleRequest(makeReq('sess-1', 'a', turn1, { headerSession: 'sess-A' }));
+
+      // Fill the cold lane with holder + waiter.
+      let finish!: (response: Response) => void;
+      fetchMock.mockReturnValueOnce(new Promise<Response>((resolve) => { finish = resolve; }));
+      const busy = provider.handleRequest(makeReq('busy', 'holder', [{ role: 'user', content: 'hold' }], { headerSession: 'h' }));
+      await vi.waitFor(() => expect(fetchMock).toHaveBeenCalledTimes(3));
+      const queued = provider.handleRequest(makeReq('queued', 'q', [{ role: 'user', content: 'wait' }], { headerSession: 'q' }));
+
+      // Same buyer + same session (via header OR promoted prompt_cache_key) -> warm (not refused).
+      expect(provider.checkRequest!(makeReq('same-hdr', 'a', turn2, { headerSession: 'sess-A' }))).toBeNull();
+      expect(provider.checkRequest!(makeReq('same-key', 'a', turn2, { promptCacheKey: 'sess-A' }))).toBeNull();
+      // Same buyer + different session -> cold (refused).
+      expect(provider.checkRequest!(makeReq('diff-sess', 'a', turn2, { headerSession: 'sess-B' }))).toMatchObject({ statusCode: 429, code: 'seller_busy' });
+      // Same buyer + no session -> cold (refused; sessionless turn1 did not seed warm index).
+      expect(provider.checkRequest!(makeReq('no-sess-2', 'a', turn2))).toMatchObject({ statusCode: 429, code: 'seller_busy' });
+
+      fetchMock.mockImplementation(async () => answer());
+      finish(answer());
+      await Promise.all([busy, queued]);
+    } finally {
+      rmSync(dirname(authFile), { recursive: true, force: true });
+    }
+  });
+
+  it('preserves the advertised service alias in preflight and dispatch even when x-antseed-service is omitted', async () => {
+    const authFile = writeAuthFile({ tokens: { access_token: makeJwt({}), account_id: 'acct-file' } });
+    const sse = 'event: response.completed\ndata: {"type":"response.completed","response":{"id":"resp_1","object":"response","status":"completed","output":[]}}\n\n';
+    const answer = () => new Response(sse, { status: 200, headers: { 'content-type': 'text/event-stream' } });
+    const fetchMock = vi.fn();
+    globalThis.fetch = fetchMock as unknown as typeof fetch;
+    const provider = plugin.createProvider({
+      OPENAI_RESPONSES_AUTH_FILE: authFile,
+      ANTSEED_ALLOWED_SERVICES: 'alias-a',
+      ANTSEED_SERVICE_ALIAS_MAP_JSON: '{"alias-a":"upstream-a"}',
+      ANTSEED_MAX_CONCURRENCY: '4',
+    });
+    const sellerReq = (requestId: string, buyer: string) => ({
+      requestId,
+      method: 'POST',
+      path: '/v1/responses',
+      headers: { 'content-type': 'application/json', 'x-antseed-buyer-peer-id': buyer, 'x-antseed-service': 'alias-a' },
+      body: new TextEncoder().encode(JSON.stringify({ model: 'alias-a', input: 'hi' })),
+    });
+    const probeReq = {
+      requestId: 'probe-1',
+      method: 'POST',
+      path: '/v1/responses',
+      headers: { 'content-type': 'application/json' },
+      body: new TextEncoder().encode(JSON.stringify({ model: 'alias-a', input: 'ping' })),
+    };
+    try {
+      // Cut alias-a's per-service cap to 2 (leaving relay-wide cap at 4).
+      const lanes = ((provider as unknown as { inner: { _relay: { _lanes: { upstreamStatus: (s: number, o?: object) => void; serviceCap: (s: string) => number } } } }).inner._relay._lanes);
+      lanes.upstreamStatus(429, { service: 'alias-a', sharedCapacity: false });
+      lanes.upstreamStatus(429, { service: 'alias-a', sharedCapacity: false });
+      expect(lanes.serviceCap('alias-a')).toBe(2);
+
+      let f1!: (r: Response) => void;
+      let f2!: (r: Response) => void;
+      fetchMock
+        .mockReturnValueOnce(new Promise<Response>((resolve) => { f1 = resolve; }))
+        .mockReturnValueOnce(new Promise<Response>((resolve) => { f2 = resolve; }));
+      const r1 = provider.handleRequest(sellerReq('r1', 'b1'));
+      const r2 = provider.handleRequest(sellerReq('r2', 'b2'));
+      await vi.waitFor(() => expect(fetchMock).toHaveBeenCalledTimes(2));
+      const r3 = provider.handleRequest(sellerReq('r3', 'b3'));
+
+      // Even without x-antseed-service on the incoming probe, checkRequest preserves 'alias-a' and refuses.
+      expect(provider.checkRequest!(probeReq)).toMatchObject({ statusCode: 429, code: 'seller_busy' });
+
+      fetchMock.mockImplementation(async () => answer());
+      f1(answer());
+      f2(answer());
+      await Promise.all([r1, r2, r3]);
+    } finally {
+      rmSync(dirname(authFile), { recursive: true, force: true });
+    }
+  });
+});

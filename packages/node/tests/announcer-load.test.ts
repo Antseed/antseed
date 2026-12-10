@@ -69,6 +69,44 @@ describe('PeerAnnouncer live load metadata', () => {
     expect(valid).toBe(true);
   });
 
+  it('announces a load within 0..maxConcurrency when the reported load is outside it', async () => {
+    // A provider that queues requests counts them in its load, so the load can pass its slots.
+    const { config, dht } = makeConfig();
+    const announcer = new PeerAnnouncer(config);
+
+    announcer.updateLoad('anthropic', 12);
+    await expect(announcer.announce()).resolves.toBeUndefined();
+    expect(dht.announce).toHaveBeenCalled();
+    expect(announcer.getLatestMetadata()!.providers[0]!.currentLoad).toBe(5);
+
+    announcer.updateLoad('anthropic', -2);
+    await expect(announcer.refreshMetadata()).resolves.toBeUndefined();
+    const refreshed = announcer.getLatestMetadata()!;
+    expect(refreshed.providers[0]!.currentLoad).toBe(0);
+    expect(verifySignature(refreshed.peerId, hexToBytes(refreshed.signature), encodeMetadataForSigning(refreshed))).toBe(true);
+
+    announcer.updateLoad('anthropic', 4);
+    await announcer.refreshMetadata();
+    expect(announcer.getLatestMetadata()!.providers[0]!.currentLoad).toBe(4);
+  });
+
+  it('announces a whole load, and 0 for a load that is not a finite number', async () => {
+    const { config } = makeConfig();
+    const announcer = new PeerAnnouncer(config);
+    const announced = async (load: number) => {
+      announcer.updateLoad('anthropic', load);
+      await announcer.refreshMetadata();
+      const metadata = announcer.getLatestMetadata()!;
+      expect(verifySignature(metadata.peerId, hexToBytes(metadata.signature), encodeMetadataForSigning(metadata))).toBe(true);
+      return metadata.providers[0]!.currentLoad;
+    };
+    await announcer.announce();
+    expect(await announced(Number.NaN)).toBe(0);
+    expect(await announced(Number.POSITIVE_INFINITY)).toBe(0);
+    expect(await announced(Number.NEGATIVE_INFINITY)).toBe(0);
+    expect(await announced(2.7)).toBe(2);
+  });
+
   it('preserves wildcard service metadata entries when provider services are wildcard', async () => {
     const { config } = makeConfig();
     config.providers = [

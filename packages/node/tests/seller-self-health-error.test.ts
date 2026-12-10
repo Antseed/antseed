@@ -24,12 +24,22 @@ function makeProvider(name: string, statusCode: number): Provider {
   };
 }
 
-async function serve(providers: Provider[], emit: (event: string, ...args: unknown[]) => boolean = () => false, headers: Record<string, string> = {}) {
-  return (await serveWithFrames(providers, emit, headers)).response;
+async function serve(
+  providers: Provider[],
+  emit: (event: string, ...args: unknown[]) => boolean = () => false,
+  headers: Record<string, string> = {},
+  deps: Partial<ConstructorParameters<typeof SellerRequestHandler>[0]> = {},
+) {
+  return (await serveWithFrames(providers, emit, headers, deps)).response;
 }
 
 /** Serves one request and also returns everything sent to the buyer, decoded as text. */
-async function serveWithFrames(providers: Provider[], emit: (event: string, ...args: unknown[]) => boolean = () => false, headers: Record<string, string> = {}) {
+async function serveWithFrames(
+  providers: Provider[],
+  emit: (event: string, ...args: unknown[]) => boolean = () => false,
+  headers: Record<string, string> = {},
+  deps: Partial<ConstructorParameters<typeof SellerRequestHandler>[0]> = {},
+) {
   const handler = new SellerRequestHandler({
     identity: identityFromPrivateKeyHex('11'.repeat(32)),
     providers,
@@ -38,6 +48,7 @@ async function serveWithFrames(providers: Provider[], emit: (event: string, ...a
     channelsClient: null,
     announcer: null,
     emit,
+    ...deps,
   });
   const conn = { send: vi.fn(), hasRemoteCapability: vi.fn(() => false) };
   const { mux } = handler.handleConnection(conn as any, '22'.repeat(20), { sendNeedAuth: vi.fn(), sendPaymentRequired: vi.fn() } as any, new VerificationMux(conn as any));
@@ -353,6 +364,74 @@ describe('what a seller tells buyers about its upstream', () => {
     const response = await serve([provider]);
     expect(response.statusCode).toBe(429);
     expect(response.headers).toEqual({ 'content-type': 'application/json', 'retry-after': '2' });
+  });
+
+  it('passes a lane refusal on as the seller\'s own busy answer, not as an upstream rate limit or failure', async () => {
+    const provider = makeProvider('p', 429);
+    // Even while its health check marks the model failing, a lane refusal is not masked as an upstream failure.
+    provider.serviceHealth = { 'test-model': { status: 'failing', reason: 'timeout', consecutiveFailures: 3, failingSince: 1_700_000_000_000 } };
+    provider.handleRequest = vi.fn(async (req) => ({
+      requestId: req.requestId,
+      statusCode: 429,
+      headers: { 'content-type': 'application/json', 'x-antseed-lane-refusal': 'warm_full' },
+      body: new TextEncoder().encode(JSON.stringify({ error: { type: 'seller_busy', code: 'seller_busy', message: 'Max concurrency reached' } })),
+    }));
+    const events: string[] = [];
+    const response = await serve([provider], (event) => { events.push(event); return true; });
+    expect(response.statusCode).toBe(429);
+    expect(response.headers).toEqual({ 'content-type': 'application/json', 'x-antseed-lane-refusal': 'warm_full' });
+    expect(JSON.parse(new TextDecoder().decode(response.body))).toEqual({
+      error: { type: 'seller_busy', code: 'seller_busy', message: 'Max concurrency reached' },
+    });
+    // The upstream was never called: nothing for the health checker, nothing masked.
+    expect(events).not.toContain('provider:response');
+    expect(events).not.toContain('provider:error-masked');
+  });
+
+  it('records no service performance for a lane refusal, which never reached the model', async () => {
+    const provider = makeProvider('p', 429);
+    provider.handleRequest = vi.fn(async (req) => ({
+      requestId: req.requestId,
+      statusCode: 429,
+      headers: { 'content-type': 'application/json', 'x-antseed-lane-refusal': 'cold_full' },
+      body: new TextEncoder().encode('{}'),
+    }));
+    const record = vi.fn();
+    await serve([provider], () => false, {}, { servicePerformance: { record } as any });
+    expect(record).not.toHaveBeenCalled();
+
+    // An upstream 429 still counts against the model.
+    await serve([makeProvider('p', 429)], () => false, {}, { servicePerformance: { record } as any });
+    expect(record).toHaveBeenCalledWith('p', 'test-model', expect.objectContaining({ ok: false }), expect.any(Number));
+  });
+
+  it('treats a 429 whose lane header names no known lane as the upstream\'s rate limit', async () => {
+    const provider = makeProvider('p', 429);
+    provider.handleRequest = vi.fn(async (req) => ({
+      requestId: req.requestId,
+      statusCode: 429,
+      headers: { 'content-type': 'application/json', 'x-antseed-lane-refusal': 'free_for_all', 'retry-after': '7' },
+      body: new TextEncoder().encode(JSON.stringify({ error: { message: 'slow down' } })),
+    }));
+    const events: string[] = [];
+    const response = await serve([provider], (event) => { events.push(event); return true; });
+    expect(response.statusCode).toBe(429);
+    expect(response.headers).toEqual({ 'content-type': 'application/json', 'retry-after': '7' });
+    expect(JSON.parse(new TextDecoder().decode(response.body)).error).toMatchObject({ code: 'upstream_rate_limited' });
+    expect(events).toContain('provider:response');
+  });
+
+  it('never shows an upstream body behind a lane refusal header, and adds no retry-after', async () => {
+    const provider = makeProvider('p', 429);
+    provider.handleRequest = vi.fn(async (req) => ({
+      requestId: req.requestId,
+      statusCode: 429,
+      headers: { 'content-type': 'application/json', 'x-antseed-lane-refusal': 'cold_full', 'retry-after': '600' },
+      body: new TextEncoder().encode(JSON.stringify({ error: { message: 'plan limit resets at noon' } })),
+    }));
+    const response = await serve([provider]);
+    expect(response.headers).toEqual({ 'content-type': 'application/json', 'x-antseed-lane-refusal': 'cold_full' });
+    expect(new TextDecoder().decode(response.body)).not.toContain('plan limit');
   });
 
   it('passes on its own busy video download answer unchanged, not as an upstream rate limit', async () => {

@@ -551,25 +551,32 @@ export class BuyerRequestHandler {
       && Boolean(negotiator)
       && !externalSpendingAuth
       && (!videoRoute || isPaymentRequired402(answer));
-    const executeCountedRequest = async (): Promise<SerializedHttpResponse> => {
+    const snapshotExpectedChannelId = (): string | null =>
+      this._deps.negotiator?.bpm?.getResponseAuthChannelId(peer.peerId, req.requestId)
+      ?? this._deps.negotiator?.bpm?.getActiveSession(peer.peerId)?.sessionId
+      ?? null;
+    const executeCountedRequest = async (): Promise<{ response: SerializedHttpResponse; expectedChannelId: string | null }> => {
       bpm?.beginPaidRequest(peer.peerId);
       let answered = false;
       attemptSent = false;
       try {
         const answer = await executeRequest();
         answered = true;
+        // Snapshot the expected receipt channel before _estimatePaidCost runs, because a refused
+        // video create retires its one-off channel before _recordResponseAuth verifies the receipt.
+        const expectedChannelId = snapshotExpectedChannelId();
         // Price what arrived before anything else runs: the seller's NeedAuth
         // for it is the next frame, travels on another mux, and is judged
         // against this. A 402 the buyer retries leaves nothing to charge.
         if (negotiator && !isFreeService && !startsPaymentNegotiation(answer)) {
           this._estimatePaidCost(negotiator, peer, req, answer, requestedService);
         }
-        return answer;
+        return { response: answer, expectedChannelId };
       } finally {
         bpm?.endPaidRequest(peer.peerId, paidRequestId, answered, attemptSent);
       }
     };
-    const response = await executeCountedRequest();
+    const { response, expectedChannelId: initialExpectedChannelId } = await executeCountedRequest();
 
     // A seller demanded payment while this buyer runs no payment machinery
     // (payments disabled or unconfigured). Forwarding the raw seller 402 would
@@ -608,6 +615,7 @@ export class BuyerRequestHandler {
       // even while the buyer is paying.
       let paymentResponse = response;
       let retriedResponse: SerializedHttpResponse;
+      let retriedExpectedChannelId: string | null;
       for (let retry = 1; ; retry++) {
         if (options?.onPaymentWait) {
           // A throw rejects the request here, before anything is signed or reserved.
@@ -619,7 +627,7 @@ export class BuyerRequestHandler {
           return adaptPeerResponse(result.response);
         }
         startTime = Date.now();
-        retriedResponse = await executeCountedRequest();
+        ({ response: retriedResponse, expectedChannelId: retriedExpectedChannelId } = await executeCountedRequest());
         const previous = catchUpState(paymentResponse);
         const current = catchUpState(retriedResponse);
         if (current == null || previous == null) break;
@@ -637,6 +645,7 @@ export class BuyerRequestHandler {
         requestedService,
         verificationMux,
         options?.captureResponseAuthPreimages === true,
+        retriedExpectedChannelId,
       );
       return withVideoDelivered(adaptPeerResponse(retriedResponse), retriedDelivered);
     }
@@ -649,6 +658,7 @@ export class BuyerRequestHandler {
       requestedService,
       verificationMux,
       options?.captureResponseAuthPreimages === true,
+      initialExpectedChannelId,
     );
     return withVideoDelivered(adaptPeerResponse(response), videoDelivered);
   }
@@ -734,6 +744,7 @@ export class BuyerRequestHandler {
     requestedService: string | undefined,
     verificationMux: VerificationMux,
     capturePreimages: boolean,
+    expectedChannelIdSnapshot?: string | null,
   ): void {
     if (!shouldExpectResponseAuth(peer, response, requestedService)) {
       return;
@@ -744,9 +755,11 @@ export class BuyerRequestHandler {
     response = { ...response, headers: { ...response.headers } };
     const storage = this._deps.verificationStorage;
     const advertisedService = requestedService ?? 'unknown';
-    const expectedChannelId = this._deps.negotiator?.bpm?.getResponseAuthChannelId(peer.peerId, request.requestId)
-      ?? this._deps.negotiator?.bpm?.getActiveSession(peer.peerId)?.sessionId
-      ?? null;
+    const expectedChannelId = expectedChannelIdSnapshot !== undefined
+      ? expectedChannelIdSnapshot
+      : (this._deps.negotiator?.bpm?.getResponseAuthChannelId(peer.peerId, request.requestId)
+        ?? this._deps.negotiator?.bpm?.getActiveSession(peer.peerId)?.sessionId
+        ?? null);
     const responseAuthPromise = verificationMux.waitForResponseAuth(
       request.requestId,
       this._config.responseAuthTimeoutMs ?? DEFAULT_RESPONSE_AUTH_GRACE_MS,

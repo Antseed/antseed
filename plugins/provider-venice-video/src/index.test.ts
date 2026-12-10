@@ -602,3 +602,52 @@ it('refuses reference videos before payment unless the service prices them', asy
   expect(priced.checkRequest!(create({ reference_video_urls: ['https://x/v.mp4'] }))).toBeNull();
   expect((await priced.handleRequest(create({ reference_video_urls: ['https://x/v.mp4'] }))).statusCode).toBe(200);
 });
+
+it('refuses a create the busy relay would refuse before payment, after the checks of its options', async () => {
+  let finish!: (response: Response) => void;
+  const fetchMock = vi.fn().mockReturnValueOnce(new Promise<Response>((resolve) => { finish = resolve; }));
+  vi.stubGlobal('fetch', fetchMock);
+  const provider = plugin.createProvider({ ...config, ANTSEED_MAX_CONCURRENCY: '1' }) as Provider;
+  const create = (buyer: string, body: object = {}) =>
+    request('/api/v1/video/queue', { model: 'wan-2.5', prompt: 'dance', duration: '5s', ...body }, { 'x-antseed-buyer-peer-id': buyer });
+  expect(provider.checkRequest!(create('b'))).toBeNull();
+  // One create holds the only slot: another one would wait longer than the cold lane allows.
+  const running = provider.handleRequest(create('a'));
+  await vi.waitFor(() => expect(fetchMock).toHaveBeenCalledTimes(1));
+  expect(provider.checkRequest!(create('b'))).toMatchObject({
+    statusCode: 429,
+    code: 'seller_busy',
+    headers: { 'x-antseed-lane-refusal': 'cold_full' },
+  });
+  // A create the seller can't price is still refused for that first.
+  expect(provider.checkRequest!(create('b', { reference_image_urls: ['https://x/i.png'], reference_video_urls: ['https://x/v.mp4'] })))
+    .toMatchObject({ statusCode: 400, code: 'unsupported_video_input' });
+  finish(Response.json({ model: 'wan-2.5', queue_id: 'queue-1' }));
+  expect((await running).statusCode).toBe(200);
+  expect(provider.checkRequest!(create('b'))).toBeNull();
+});
+
+it('forwards the disconnect signal through buffered handleRequest to cancel a queued create', async () => {
+  let f1!: (response: Response) => void;
+  let f2!: (response: Response) => void;
+  const fetchMock = vi.fn()
+    .mockReturnValueOnce(new Promise<Response>((resolve) => { f1 = resolve; }))
+    .mockReturnValueOnce(new Promise<Response>((resolve) => { f2 = resolve; }));
+  vi.stubGlobal('fetch', fetchMock);
+  const provider = plugin.createProvider({ ...config, ANTSEED_MAX_CONCURRENCY: '2' }) as Provider;
+  const create = (id: string, buyer: string) => ({
+    ...request('/api/v1/video/queue', { model: 'wan-2.5', prompt: 'dance', duration: '5s' }, { 'x-antseed-buyer-peer-id': buyer }),
+    requestId: id,
+  });
+  const r1 = provider.handleRequest(create('r1', 'a'));
+  const r2 = provider.handleRequest(create('r2', 'b'));
+  await vi.waitFor(() => expect(fetchMock).toHaveBeenCalledTimes(2));
+  const ac = new AbortController();
+  const queued = provider.handleRequest(create('r3', 'c'), ac.signal);
+  ac.abort();
+  await expect(queued).rejects.toMatchObject({ name: 'AbortError' });
+  f1(Response.json({ model: 'wan-2.5', queue_id: 'q1' }));
+  f2(Response.json({ model: 'wan-2.5', queue_id: 'q2' }));
+  await Promise.all([r1, r2]);
+  expect(fetchMock).toHaveBeenCalledTimes(2);
+});
