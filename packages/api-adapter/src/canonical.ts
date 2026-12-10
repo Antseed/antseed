@@ -114,16 +114,25 @@ export type CanonicalInputItem =
  * on the way out to an Anthropic seller — which otherwise caches nothing. It
  * also lets those breakpoints be kept toward a Chat Completions upstream that
  * reads Anthropic-style markers (`renderCanonicalRequestToOpenAIChatBody`,
- * `cacheControl`). A breakpoint closes the whole system prompt, the last tool
- * definition, or the item that holds the block the client marked.
+ * `cacheControl`). For Chat Completions, exact system-block, content-part and
+ * tool indices are carried alongside the item-level positions so a marker stays
+ * before any unmarked suffix instead of moving past it.
  */
 export interface CanonicalCacheBreakpoints {
   /** End the cacheable prefix after the system prompt. */
   instructions: boolean;
+  /** Non-empty system blocks from an Anthropic `system` array that declared a breakpoint. */
+  instructionBlocks?: string[];
+  /** Exact indices into `instructionBlocks` that carried `cache_control`. */
+  instructionBlockIndices?: number[];
   /** End it after the tool definitions. */
   tools: boolean;
+  /** Exact indices into `request.tools` that carried `cache_control`. */
+  toolIndices?: number[];
   /** Indices into `input` after which the prefix may be cached. */
   inputIndices: number[];
+  /** Exact indices into `input[i].content` that carried `cache_control`, keyed by `i`. */
+  inputPartIndices?: Record<number, number[]>;
 }
 
 export interface CanonicalLlmRequest {
@@ -195,63 +204,58 @@ export function renderCanonicalRequestToOpenAIChatBody(
     reasoningContent?: boolean;
     /**
      * Keep the breakpoints the client declared (`cacheBreakpoints`) as `cache_control: { type: 'ephemeral' }`,
-     * for a Chat Completions upstream that reads Anthropic-style markers. A marker closes the whole system
-     * prompt, the last tool definition, or the message that holds the marked block (on its last text part).
-     * Images and empty or whitespace-only text are never marked, so a message with nothing else keeps none.
-     * A text-only system, assistant or tool message that gets one is sent as content parts instead of a
-     * string. Off by default for standalone callers: a strict OpenAI upstream may reject the unknown field or
-     * that shape, and nothing here sends the request again without them. Breakpoints are only kept, never
-     * synthesized, and `cache_control.ttl` is not carried.
+     * for a Chat Completions upstream that reads Anthropic-style markers. Each marker stays on the exact system
+     * block, tool definition, or content part the client marked, splitting multi-block text into content parts
+     * so an unmarked suffix stays unmarked after the breakpoint. A marked tool call, which Chat Completions
+     * cannot mark directly, closes the prefix on the last non-blank text of its assistant message when there is
+     * any. Images and empty or whitespace-only text are never marked, and a marker on an image, blank text, or a
+     * discarded block or tool is omitted rather than moved onto unmarked content. A text-only system, assistant
+     * or tool message that gets one is sent as content parts instead of a string. Off by default for standalone
+     * callers: a strict OpenAI upstream may reject the unknown field or that shape, and nothing here sends the
+     * request again without them. Breakpoints are only kept, never synthesized, and `cache_control.ttl` is not
+     * carried.
      */
     cacheControl?: boolean;
   } = {},
 ): Record<string, unknown> {
-  const messages: unknown[] = [];
+  const messages: Array<Record<string, unknown>> = [];
   const reasoningOf = (item: { reasoning?: string }): string | undefined => (options.reasoningContent ? item.reasoning : undefined);
   const breakpoints = options.cacheControl === true ? request.cacheBreakpoints : undefined;
   const breakpointInputIndices = breakpoints && breakpoints.inputIndices.length > 0
     ? new Set(breakpoints.inputIndices)
     : undefined;
-  // A breakpoint closes the prefix at the message its input item was rendered into, which may be one it merged into.
-  const markLatestIfBreakpoint = (index: number): void => {
-    if (!breakpointInputIndices?.has(index)) return;
-    const latest = messages[messages.length - 1];
-    if (latest && typeof latest === 'object') markChatMessageCacheControl(latest as Record<string, unknown>);
+  // A breakpoint closes the prefix at the message its input item rendered or merged into.
+  const markIfBreakpoint = (message: Record<string, unknown>, index: number): void => {
+    if (breakpointInputIndices?.has(index)) markChatMessageCacheControl(message);
   };
   if (request.instructions !== undefined && request.instructions.length > 0) {
     messages.push({
       role: 'system',
-      content: breakpoints?.instructions && request.instructions.trim().length > 0
-        ? [{ type: 'text', text: request.instructions, cache_control: ephemeralCacheControl() }]
-        : request.instructions,
+      content: renderSystemContentToOpenAIChat(request.instructions, breakpoints),
     });
   }
 
   for (const [index, item] of request.input.entries()) {
     if (item.type === 'message') {
+      const markedPartIndices = breakpointInputIndices?.has(index)
+        ? breakpoints?.inputPartIndices?.[index]
+        : undefined;
       if (options.groupAssistantToolCallsWithPreviousMessage && item.role === 'assistant') {
         const previous = messages[messages.length - 1];
-        const text = textFromCanonicalContent(item.content);
         if (isAssistantMessageWithToolCalls(previous)) {
-          // Only a breakpoint splits a text message into marked parts, so any other message renders as before.
-          if (hasCacheControlPart(previous.content)) {
-            // Already split into parts by an earlier breakpoint: append, so that marker stays where it was.
-            if (text.length > 0) previous.content.push({ type: 'text', text });
-          } else {
-            const existingContent = typeof previous.content === 'string' ? previous.content : '';
-            previous.content = existingContent.length > 0 && text.length > 0 ? `${existingContent}\n${text}` : existingContent || text;
-          }
+          appendAssistantMessageParts(previous, item.content, markedPartIndices);
           addReasoningContent(previous, reasoningOf(item));
-          markLatestIfBreakpoint(index);
+          if (markedPartIndices === undefined) markIfBreakpoint(previous, index);
           continue;
         }
       }
-      messages.push({
+      const message: Record<string, unknown> = {
         role: item.role,
-        content: renderCanonicalContentToOpenAIChat(item.content),
+        content: renderCanonicalContentToOpenAIChat(item.content, markedPartIndices),
         ...(item.role === 'assistant' && reasoningOf(item) ? { reasoning_content: item.reasoning } : {}),
-      });
-      markLatestIfBreakpoint(index);
+      };
+      messages.push(message);
+      if (markedPartIndices === undefined) markIfBreakpoint(message, index);
       continue;
     }
     if (item.type === 'function_call') {
@@ -268,7 +272,7 @@ export function renderCanonicalRequestToOpenAIChatBody(
         const toolCalls = Array.isArray(previous.tool_calls) ? previous.tool_calls : [];
         previous.tool_calls = [...toolCalls, toolCall];
         addReasoningContent(previous, reasoningOf(item));
-        markLatestIfBreakpoint(index);
+        markIfBreakpoint(previous, index);
         continue;
       }
       messages.push({
@@ -280,8 +284,9 @@ export function renderCanonicalRequestToOpenAIChatBody(
       // No marker here: this message's content is '' or null, and an empty text part is invalid.
       continue;
     }
-    messages.push({ role: 'tool', tool_call_id: item.callId, content: item.output });
-    markLatestIfBreakpoint(index);
+    const toolMessage: Record<string, unknown> = { role: 'tool', tool_call_id: item.callId, content: item.output };
+    messages.push(toolMessage);
+    markIfBreakpoint(toolMessage, index);
   }
 
   const body: Record<string, unknown> = {
@@ -296,10 +301,7 @@ export function renderCanonicalRequestToOpenAIChatBody(
   if (typeof request.topP === 'number') body.top_p = request.topP;
   if (request.stop !== undefined) body.stop = request.stop;
   const tools = renderCanonicalToolsToOpenAIChat(request.tools);
-  if (tools && breakpoints?.tools) {
-    const lastTool = tools[tools.length - 1];
-    if (lastTool) lastTool.cache_control = ephemeralCacheControl();
-  }
+  if (breakpoints?.tools) markToolsCacheControl(tools, breakpoints.toolIndices);
   const toolChoice = renderCanonicalToolChoiceToOpenAIChat(request.toolChoice);
   assignToolsAndToolChoice(body, tools, toolChoice);
   if (request.metadata) body.metadata = request.metadata;
@@ -379,6 +381,11 @@ export function renderCanonicalRequestToOpenAIResponsesBody(
 /** A fresh marker each time, so a caller that changes one rendered marker changes no other. */
 const ephemeralCacheControl = (): { type: 'ephemeral' } => ({ type: 'ephemeral' });
 
+/** Builds a Chat Completions text content part, attaching a fresh cache marker when `marked` is true. */
+const chatTextPart = (text: string, marked: boolean): Record<string, unknown> => (
+  marked ? { type: 'text', text, cache_control: ephemeralCacheControl() } : { type: 'text', text }
+);
+
 /** Whether a Chat Completions message's content is parts one of which carries a `cache_control` marker. */
 function hasCacheControlPart(content: unknown): content is unknown[] {
   return Array.isArray(content) && content.some((part) => (
@@ -389,6 +396,80 @@ function hasCacheControlPart(content: unknown): content is unknown[] {
 /** Whether this is a text value a cache marker may close: not empty and not only whitespace. */
 function isMarkableText(text: unknown): text is string {
   return typeof text === 'string' && text.trim().length > 0;
+}
+
+/** Marks either the exact declared tool indices or, when none are specified, the last tool definition. */
+function markToolsCacheControl(
+  tools: Array<Record<string, unknown>> | undefined,
+  toolIndices?: readonly number[],
+): void {
+  if (!tools || tools.length === 0) return;
+  if (toolIndices !== undefined) {
+    for (const index of new Set(toolIndices)) {
+      if (!Number.isInteger(index)) continue;
+      const tool = tools[index];
+      if (tool) tool.cache_control = ephemeralCacheControl();
+    }
+    return;
+  }
+  const lastTool = tools.at(-1);
+  if (lastTool) lastTool.cache_control = ephemeralCacheControl();
+}
+
+/** Renders the system prompt for Chat Completions, keeping exact marked block boundaries when declared. */
+function renderSystemContentToOpenAIChat(
+  instructions: string,
+  breakpoints: CanonicalCacheBreakpoints | undefined,
+): string | Array<Record<string, unknown>> {
+  if (!breakpoints?.instructions) return instructions;
+  if (breakpoints.instructionBlocks !== undefined && breakpoints.instructionBlocks.join('\n') === instructions) {
+    const marked = new Set(breakpoints.instructionBlockIndices ?? []);
+    const hasMarkable = breakpoints.instructionBlocks.some((text, index) => marked.has(index) && isMarkableText(text));
+    if (!hasMarkable) return instructions;
+    const parts: Array<Record<string, unknown>> = [];
+    for (const [index, text] of breakpoints.instructionBlocks.entries()) {
+      if (text.length > 0) parts.push(chatTextPart(text, marked.has(index) && isMarkableText(text)));
+    }
+    return parts;
+  }
+  return isMarkableText(instructions) ? [chatTextPart(instructions, true)] : instructions;
+}
+
+/** Appends a follow-up assistant message's text into a grouped assistant tool-call message, keeping marked boundaries. */
+function appendAssistantMessageParts(
+  previous: Record<string, unknown>,
+  content: CanonicalContentPart[],
+  markedPartIndices: readonly number[] | undefined,
+): void {
+  const text = textFromCanonicalContent(content);
+  if (markedPartIndices !== undefined) {
+    const marked = new Set(markedPartIndices);
+    const textParts: Array<{ text: string; mark: boolean }> = [];
+    for (const [partIndex, part] of content.entries()) {
+      if (part.type !== 'text' || part.text.length === 0) continue;
+      textParts.push({ text: part.text, mark: marked.has(partIndex) && isMarkableText(part.text) });
+    }
+    if (textParts.some((part) => part.mark)) {
+      if (hasCacheControlPart(previous.content)) {
+        for (const part of textParts) previous.content.push(chatTextPart(part.text, part.mark));
+        return;
+      }
+      const existingContent = typeof previous.content === 'string' ? previous.content : '';
+      if (existingContent.length > 0) {
+        textParts[0]!.text = `${existingContent}\n${textParts[0]!.text}`;
+      }
+      previous.content = textParts.map((part) => chatTextPart(part.text, part.mark));
+      return;
+    }
+  }
+  // Only a breakpoint splits a text message into marked parts, so any other message renders as before.
+  if (hasCacheControlPart(previous.content)) {
+    // Already split into parts by an earlier breakpoint: append, so that marker stays where it was.
+    if (text.length > 0) previous.content.push({ type: 'text', text });
+    return;
+  }
+  const existingContent = typeof previous.content === 'string' ? previous.content : '';
+  previous.content = existingContent.length > 0 && text.length > 0 ? `${existingContent}\n${text}` : existingContent || text;
 }
 
 /**
@@ -513,12 +594,7 @@ export function renderCanonicalRequestToAnthropicMessagesBody(request: Canonical
   if (typeof request.topP === 'number') body.top_p = request.topP;
   if (request.stop !== undefined) body.stop_sequences = Array.isArray(request.stop) ? request.stop : [request.stop];
   const tools = renderCanonicalToolsToAnthropic(request.tools);
-  if (tools) {
-    if (breakpoints.tools) {
-      const lastTool = tools[tools.length - 1];
-      if (lastTool) lastTool.cache_control = ephemeralCacheControl();
-    }
-  }
+  if (breakpoints.tools) markToolsCacheControl(tools);
   const toolChoice = renderCanonicalToolChoiceToAnthropic(request.toolChoice);
   assignToolsAndToolChoice(body, tools, toolChoice);
   if (request.metadata || request.user) {
@@ -538,6 +614,7 @@ export function normalizeAnthropicMessagesRequestBody(body: Record<string, unkno
   };
 
   const breakpoints: CanonicalCacheBreakpoints = { instructions: false, tools: false, inputIndices: [] };
+  const inputPartIndices: Record<number, number[]> = {};
 
   const messages = Array.isArray(body.messages) ? body.messages : [];
   for (const rawMessage of messages) {
@@ -546,7 +623,14 @@ export function normalizeAnthropicMessagesRequestBody(body: Record<string, unkno
     const role = message.role === 'assistant' ? 'assistant' : 'user';
 
     if (Array.isArray(message.content)) {
-      appendAnthropicContentBlocks(request.input, role, message.content, request.model, breakpoints.inputIndices);
+      appendAnthropicContentBlocks(
+        request.input,
+        role,
+        message.content,
+        request.model,
+        breakpoints.inputIndices,
+        inputPartIndices,
+      );
       continue;
     }
 
@@ -559,7 +643,19 @@ export function normalizeAnthropicMessagesRequestBody(body: Record<string, unkno
   const instructions = body.system !== undefined ? toStringContent(body.system) : '';
   if (instructions.length > 0) request.instructions = instructions;
   breakpoints.instructions = hasAnthropicCacheControl(body.system);
+  if (breakpoints.instructions) {
+    const systemBlocks = normalizeAnthropicSystemBlocks(body.system);
+    if (systemBlocks) {
+      breakpoints.instructionBlocks = systemBlocks.blocks;
+      breakpoints.instructionBlockIndices = systemBlocks.markedIndices;
+    }
+  }
+  const markedToolIndices: number[] = [];
+  const tools = normalizeAnthropicTools(body.tools, markedToolIndices);
+  if (tools) request.tools = tools;
   breakpoints.tools = hasAnthropicCacheControl(body.tools);
+  if (breakpoints.tools) breakpoints.toolIndices = markedToolIndices;
+  if (Object.keys(inputPartIndices).length > 0) breakpoints.inputPartIndices = inputPartIndices;
   if (breakpoints.instructions || breakpoints.tools || breakpoints.inputIndices.length > 0) {
     request.cacheBreakpoints = breakpoints;
   }
@@ -569,8 +665,6 @@ export function normalizeAnthropicMessagesRequestBody(body: Record<string, unkno
   if (typeof body.temperature === 'number') request.temperature = body.temperature;
   if (typeof body.top_p === 'number') request.topP = body.top_p;
   if (Array.isArray(body.stop_sequences)) request.stop = body.stop_sequences as string[];
-  const tools = normalizeAnthropicTools(body.tools);
-  if (tools) request.tools = tools;
   const toolChoice = normalizeAnthropicToolChoice(body.tool_choice);
   if (toolChoice !== undefined) request.toolChoice = toolChoice;
   if (body.metadata && typeof body.metadata === 'object' && !Array.isArray(body.metadata)) {
@@ -1125,7 +1219,28 @@ function textFromCanonicalContent(content: CanonicalContentPart[]): string {
     .join('\n');
 }
 
-function renderCanonicalContentToOpenAIChat(content: CanonicalContentPart[]): string | unknown[] {
+function renderCanonicalContentToOpenAIChat(
+  content: CanonicalContentPart[],
+  markedPartIndices?: readonly number[],
+): string | unknown[] {
+  if (markedPartIndices !== undefined) {
+    const marked = new Set(markedPartIndices);
+    const hasMarkable = content.some((part, index) => (
+      marked.has(index) && part.type === 'text' && isMarkableText(part.text)
+    ));
+    if (hasMarkable) {
+      const rendered: unknown[] = [];
+      for (const [index, part] of content.entries()) {
+        if (part.type === 'text') {
+          if (part.text.length > 0) rendered.push(chatTextPart(part.text, marked.has(index) && isMarkableText(part.text)));
+          continue;
+        }
+        const url = imageUrlFromCanonicalPart(part);
+        if (url) rendered.push({ type: 'image_url', image_url: { url } });
+      }
+      return rendered;
+    }
+  }
   const hasImage = content.some((part) => part.type === 'image');
   if (!hasImage) return textFromCanonicalContent(content);
   const rendered: unknown[] = [];
@@ -1273,10 +1388,28 @@ function pendingReasoning(): { add(text: string): void; take(): { reasoning?: st
   };
 }
 
+/** Extracts non-empty text blocks and their marked indices from an Anthropic `system` array. */
+function normalizeAnthropicSystemBlocks(
+  system: unknown,
+): { blocks: string[]; markedIndices: number[] } | undefined {
+  if (!Array.isArray(system)) return undefined;
+  const blocks: string[] = [];
+  const markedIndices: number[] = [];
+  for (const entry of system) {
+    if (entry === null || typeof entry !== 'object' || Array.isArray(entry)) continue;
+    const text = toStringContent(entry);
+    if (text.length === 0) continue;
+    blocks.push(text);
+    if (hasAnthropicCacheControlBlock(entry)) markedIndices.push(blocks.length - 1);
+  }
+  return { blocks, markedIndices };
+}
+
 /**
- * Appends a message's blocks as canonical items, and records in `breakpointInputIndices` the index of each item
- * that holds a block the client marked with `cache_control`. A marked block that adds no item (empty text, a
- * result without a call id) records nothing, so its breakpoint never moves onto another item.
+ * Appends a message's blocks as canonical items, recording in `breakpointInputIndices` the index of each item
+ * that holds a block the client marked with `cache_control` and in `breakpointInputPartIndices` the exact
+ * marked part indices of each marked message item. A marked block that adds no item (empty text, a result
+ * without a call id) records nothing, so its breakpoint never moves onto another item.
  */
 function appendAnthropicContentBlocks(
   input: CanonicalInputItem[],
@@ -1284,21 +1417,34 @@ function appendAnthropicContentBlocks(
   blocks: unknown[],
   model: string | null,
   breakpointInputIndices: number[],
+  breakpointInputPartIndices: Record<number, number[]>,
 ): void {
   let contentParts: CanonicalContentPart[] = [];
-  let pendingMessageCached = false;
+  let pendingPartIndices: number[] = [];
   // Thoughts the adapter made for this model ride on the text or call they led to; thoughts nothing
   // follows in the message are dropped (see normalizeOpenAIResponsesRequestBody).
   const reasoning = pendingReasoning();
+  const appendItem = (item: CanonicalInputItem, marked: boolean, markedPartIndices?: number[]): void => {
+    input.push(item);
+    if (!marked) return;
+    const itemIndex = input.length - 1;
+    breakpointInputIndices.push(itemIndex);
+    if (markedPartIndices && markedPartIndices.length > 0) {
+      breakpointInputPartIndices[itemIndex] = markedPartIndices;
+    }
+  };
   const flushMessage = (): void => {
     if (contentParts.length === 0) {
-      pendingMessageCached = false;
+      pendingPartIndices = [];
       return;
     }
-    input.push({ type: 'message', role, content: contentParts, ...reasoning.take() });
-    if (pendingMessageCached) breakpointInputIndices.push(input.length - 1);
+    appendItem(
+      { type: 'message', role, content: contentParts, ...reasoning.take() },
+      pendingPartIndices.length > 0,
+      pendingPartIndices,
+    );
     contentParts = [];
-    pendingMessageCached = false;
+    pendingPartIndices = [];
   };
 
   for (const blockRaw of blocks) {
@@ -1312,7 +1458,7 @@ function appendAnthropicContentBlocks(
 
     if (role === 'assistant' && block.type === 'tool_use') {
       flushMessage();
-      input.push({
+      appendItem({
         type: 'function_call',
         ...reasoning.take(),
         id: typeof block.id === 'string' && block.id.length > 0 ? block.id : `call_${input.length + 1}`,
@@ -1320,8 +1466,7 @@ function appendAnthropicContentBlocks(
         arguments: block.input && typeof block.input === 'object' && !Array.isArray(block.input)
           ? block.input as Record<string, unknown>
           : {},
-      });
-      if (hasAnthropicCacheControlBlock(block)) breakpointInputIndices.push(input.length - 1);
+      }, hasAnthropicCacheControlBlock(block));
       continue;
     }
 
@@ -1329,8 +1474,10 @@ function appendAnthropicContentBlocks(
       flushMessage();
       const callId = typeof block.tool_use_id === 'string' ? block.tool_use_id : '';
       if (callId.length > 0) {
-        input.push({ type: 'function_call_output', callId, output: toStringContent(block.content) });
-        if (hasAnthropicCacheControlBlock(block)) breakpointInputIndices.push(input.length - 1);
+        appendItem(
+          { type: 'function_call_output', callId, output: toStringContent(block.content) },
+          hasAnthropicCacheControlBlock(block),
+        );
       }
       continue;
     }
@@ -1339,7 +1486,7 @@ function appendAnthropicContentBlocks(
       const image = canonicalImageFromAnthropicSource(block.source);
       if (image) {
         contentParts.push(image);
-        if (hasAnthropicCacheControlBlock(block)) pendingMessageCached = true;
+        if (hasAnthropicCacheControlBlock(block)) pendingPartIndices.push(contentParts.length - 1);
       }
       continue;
     }
@@ -1347,18 +1494,21 @@ function appendAnthropicContentBlocks(
     const text = toStringContent(block);
     if (text.length > 0) {
       contentParts.push({ type: 'text', text });
-      if (hasAnthropicCacheControlBlock(block)) pendingMessageCached = true;
+      if (hasAnthropicCacheControlBlock(block)) pendingPartIndices.push(contentParts.length - 1);
     }
   }
 
   flushMessage();
 }
 
-function normalizeAnthropicTools(toolsRaw: unknown): CanonicalFunctionTool[] | undefined {
+function normalizeAnthropicTools(
+  toolsRaw: unknown,
+  markedToolIndices?: number[],
+): CanonicalFunctionTool[] | undefined {
   if (!Array.isArray(toolsRaw) || toolsRaw.length === 0) return undefined;
   const out: CanonicalFunctionTool[] = [];
   for (const toolRaw of toolsRaw) {
-    if (!toolRaw || typeof toolRaw !== 'object') continue;
+    if (!toolRaw || typeof toolRaw !== 'object' || Array.isArray(toolRaw)) continue;
     const tool = toolRaw as Record<string, unknown>;
     if (typeof tool.name !== 'string' || tool.name.length === 0) continue;
     const entry: CanonicalFunctionTool = {
@@ -1367,6 +1517,7 @@ function normalizeAnthropicTools(toolsRaw: unknown): CanonicalFunctionTool[] | u
     };
     if (typeof tool.description === 'string' && tool.description.length > 0) entry.description = tool.description;
     out.push(entry);
+    if (markedToolIndices && hasAnthropicCacheControlBlock(tool)) markedToolIndices.push(out.length - 1);
   }
   return out.length > 0 ? out : undefined;
 }

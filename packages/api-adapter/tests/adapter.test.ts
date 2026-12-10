@@ -434,7 +434,14 @@ describe('prompt cache breakpoints', () => {
         { role: 'user', content: [{ type: 'text', text: 'and now?' }] },
       ],
     });
-    expect(canonical.cacheBreakpoints).toEqual({ instructions: true, tools: false, inputIndices: [0] });
+    expect(canonical.cacheBreakpoints).toEqual({
+      instructions: true,
+      instructionBlocks: ['You are a coding agent.', long],
+      instructionBlockIndices: [1],
+      tools: false,
+      inputIndices: [0],
+      inputPartIndices: { 0: [0] },
+    });
 
     const rendered = renderCanonicalRequestToAnthropicMessagesBody(canonical);
     const messages = rendered.messages as Array<{ content: Array<Record<string, unknown>> }>;
@@ -890,6 +897,242 @@ describe('prompt cache breakpoints', () => {
           messages: [{ role: 'user', content: 'hello' }],
         }, true);
         expect(messagesOf(body)).toEqual([{ role: 'system', content: '   ' }, { role: 'user', content: 'hello' }]);
+      });
+    });
+
+    describe('keeps breakpoints before unmarked suffixes', () => {
+      it('splits a user message so a marked prefix stays identical when an unmarked suffix changes', () => {
+        const requestWith = (question: string) => toChat({
+          model: 'claude-sonnet',
+          max_tokens: 128,
+          messages: [{
+            role: 'user',
+            content: [
+              { type: 'text', text: long, cache_control: ephemeral },
+              { type: 'text', text: question },
+            ],
+          }],
+        }, true);
+        const first = messagesOf(requestWith('What does package A export?'));
+        const second = messagesOf(requestWith('What does package B export?'));
+        expect(first).toEqual([{
+          role: 'user',
+          content: [
+            { type: 'text', text: long, cache_control: ephemeral },
+            { type: 'text', text: 'What does package A export?' },
+          ],
+        }]);
+        expect(second).toEqual([{
+          role: 'user',
+          content: [
+            { type: 'text', text: long, cache_control: ephemeral },
+            { type: 'text', text: 'What does package B export?' },
+          ],
+        }]);
+        expect((first[0]!.content as unknown[])[0]).toEqual((second[0]!.content as unknown[])[0]);
+      });
+
+      it('splits a system prompt so a marked block stays identical when an unmarked suffix changes', () => {
+        const requestWith = (dynamicSuffix: string) => toChat({
+          model: 'claude-sonnet',
+          max_tokens: 128,
+          system: [
+            { type: 'text', text: long, cache_control: ephemeral },
+            { type: 'text', text: dynamicSuffix },
+          ],
+          messages: [{ role: 'user', content: 'hello' }],
+        }, true);
+        const first = messagesOf(requestWith('Current turn: 1'));
+        const second = messagesOf(requestWith('Current turn: 2'));
+        expect(first[0]).toEqual({
+          role: 'system',
+          content: [
+            { type: 'text', text: long, cache_control: ephemeral },
+            { type: 'text', text: 'Current turn: 1' },
+          ],
+        });
+        expect(second[0]).toEqual({
+          role: 'system',
+          content: [
+            { type: 'text', text: long, cache_control: ephemeral },
+            { type: 'text', text: 'Current turn: 2' },
+          ],
+        });
+        expect((first[0]!.content as unknown[])[0]).toEqual((second[0]!.content as unknown[])[0]);
+      });
+
+      it('marks an earlier tool definition in place instead of moving the marker to the last tool', () => {
+        const body = toChat({
+          model: 'claude-sonnet',
+          max_tokens: 128,
+          tools: [
+            { name: 'read', description: 'Read a file', input_schema: { type: 'object' }, cache_control: ephemeral },
+            { name: 'write', description: 'Write a file', input_schema: { type: 'object' } },
+          ],
+          messages: [{ role: 'user', content: 'hello' }],
+        }, true);
+        expect(body.tools).toEqual([
+          { type: 'function', function: { name: 'read', description: 'Read a file', parameters: { type: 'object' } }, cache_control: ephemeral },
+          { type: 'function', function: { name: 'write', description: 'Write a file', parameters: { type: 'object' } } },
+        ]);
+      });
+
+      it('keeps multiple marked text parts distinct and leaves unmarked trailing text unmarked', () => {
+        const body = toChat({
+          model: 'claude-sonnet',
+          max_tokens: 128,
+          messages: [{
+            role: 'user',
+            content: [
+              { type: 'text', text: 'part one', cache_control: ephemeral },
+              { type: 'text', text: 'part two', cache_control: ephemeral },
+              { type: 'text', text: 'unmarked question' },
+            ],
+          }],
+        }, true);
+        const parts = messagesOf(body)[0]!.content as Array<Record<string, unknown>>;
+        expect(parts).toEqual([
+          { type: 'text', text: 'part one', cache_control: ephemeral },
+          { type: 'text', text: 'part two', cache_control: ephemeral },
+          { type: 'text', text: 'unmarked question' },
+        ]);
+        expect(parts[0]!.cache_control).not.toBe(parts[1]!.cache_control);
+      });
+
+      it('omits a marker instead of shifting it when the marked block is blank, empty, an image, or a discarded tool', () => {
+        const blankPrefixSystem = toChat({
+          model: 'claude-sonnet',
+          max_tokens: 128,
+          system: [
+            { type: 'text', text: '   ', cache_control: ephemeral },
+            { type: 'text', text: 'dynamic system' },
+          ],
+          messages: [{ role: 'user', content: 'hello' }],
+        }, true);
+        expect(messagesOf(blankPrefixSystem)[0]).toEqual({ role: 'system', content: '   \ndynamic system' });
+
+        const emptyPrefixSystem = toChat({
+          model: 'claude-sonnet',
+          max_tokens: 128,
+          system: [
+            { type: 'text', text: '', cache_control: ephemeral },
+            { type: 'text', text: 'dynamic system' },
+          ],
+          messages: [{ role: 'user', content: 'hello' }],
+        }, true);
+        expect(messagesOf(emptyPrefixSystem)[0]).toEqual({ role: 'system', content: 'dynamic system' });
+
+        const blankPrefixUser = toChat({
+          model: 'claude-sonnet',
+          max_tokens: 128,
+          messages: [{
+            role: 'user',
+            content: [
+              { type: 'text', text: '   ', cache_control: ephemeral },
+              { type: 'text', text: 'unmarked question' },
+            ],
+          }],
+        }, true);
+        expect(messagesOf(blankPrefixUser)[0]).toEqual({ role: 'user', content: '   \nunmarked question' });
+
+        const markedImageAfterText = toChat({
+          model: 'claude-sonnet',
+          max_tokens: 128,
+          messages: [{
+            role: 'user',
+            content: [
+              { type: 'text', text: 'unmarked intro' },
+              { ...image, cache_control: ephemeral },
+            ],
+          }],
+        }, true);
+        expect(messagesOf(markedImageAfterText)[0]).toEqual({
+          role: 'user',
+          content: [{ type: 'text', text: 'unmarked intro' }, imageUrl],
+        });
+
+        const discardedMarkedTool = toChat({
+          model: 'claude-sonnet',
+          max_tokens: 128,
+          tools: [
+            { input_schema: { type: 'object' }, cache_control: ephemeral },
+            { name: 'write', description: 'Write a file', input_schema: { type: 'object' } },
+          ],
+          messages: [{ role: 'user', content: 'hello' }],
+        }, true);
+        expect(discardedMarkedTool.tools).toEqual([
+          { type: 'function', function: { name: 'write', description: 'Write a file', parameters: { type: 'object' } } },
+        ]);
+      });
+
+      it('keeps an unmarked suffix separate when a marked assistant message merges into a tool-call turn', () => {
+        const toolCall = { id: 'toolu_1', type: 'function', function: { name: 'read', arguments: '{"path":"a.ts"}' } };
+        const body = toChat({
+          model: 'claude-sonnet',
+          max_tokens: 128,
+          messages: [
+            { role: 'user', content: 'read the file' },
+            {
+              role: 'assistant',
+              content: [
+                { type: 'text', text: 'Reading it.' },
+                { type: 'tool_use', id: 'toolu_1', name: 'read', input: { path: 'a.ts' } },
+              ],
+            },
+            {
+              role: 'assistant',
+              content: [
+                { type: 'text', text: 'Stable summary.', cache_control: ephemeral },
+                { type: 'text', text: 'Dynamic note.' },
+              ],
+            },
+          ],
+        }, true);
+        expect(messagesOf(body).at(-1)).toEqual({
+          role: 'assistant',
+          content: [
+            { type: 'text', text: 'Reading it.\nStable summary.', cache_control: ephemeral },
+            { type: 'text', text: 'Dynamic note.' },
+          ],
+          tool_calls: [toolCall],
+        });
+      });
+
+      it('keeps the Anthropic renderer output unchanged when fine-grained part and tool positions are recorded', () => {
+        const canonical = normalizeAnthropicMessagesRequestBody({
+          model: 'claude-sonnet',
+          max_tokens: 128,
+          system: [
+            { type: 'text', text: 'Static system', cache_control: ephemeral },
+            { type: 'text', text: 'Dynamic system' },
+          ],
+          tools: [
+            { name: 'read', description: 'Read a file', input_schema: { type: 'object' }, cache_control: ephemeral },
+            { name: 'write', description: 'Write a file', input_schema: { type: 'object' } },
+          ],
+          messages: [{
+            role: 'user',
+            content: [
+              { type: 'text', text: 'Stable prefix', cache_control: ephemeral },
+              { type: 'text', text: 'Dynamic question' },
+            ],
+          }],
+        });
+        const rendered = renderCanonicalRequestToAnthropicMessagesBody(canonical);
+        expect(rendered.system).toEqual([
+          { type: 'text', text: 'Static system\nDynamic system', cache_control: ephemeral },
+        ]);
+        expect(rendered.tools).toEqual([
+          { name: 'read', description: 'Read a file', input_schema: { type: 'object' } },
+          { name: 'write', description: 'Write a file', input_schema: { type: 'object' }, cache_control: ephemeral },
+        ]);
+        expect(rendered.messages).toEqual([{
+          role: 'user',
+          content: [
+            { type: 'text', text: 'Stable prefix' },
+            { type: 'text', text: 'Dynamic question', cache_control: ephemeral },
+          ],
+        }]);
       });
     });
   });

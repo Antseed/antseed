@@ -9571,10 +9571,11 @@ test('chat cache_control: a streamed Anthropic request keeps the same breakpoint
     id: 'chatcmpl-1', object: 'chat.completion.chunk', model: 'example-model', choices: [{ index: 0, delta, finish_reason: finish }],
   })}\n\n`
   const stream = streamingSellerStub([frame({ role: 'assistant', content: 'hello' }), frame({}, 'stop'), 'data: [DONE]\n\n'])
-  ;(proxy as any)._node.sendRequestStream = (peer: PeerInfo, request: SerializedHttpRequest, ...rest: unknown[]) => {
-    sent.push(request)
-    return (stream as (...args: unknown[]) => unknown)(peer, request, ...rest)
+  const captureStream: typeof stream = (...args) => {
+    sent.push(args[1])
+    return stream(...args)
   }
+  ;(proxy as any)._node.sendRequestStream = captureStream
 
   const res = await invokeProxy(proxy, messagesRequest({ ...cachedMessagesBody(), stream: true }))
 
