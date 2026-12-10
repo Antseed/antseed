@@ -472,4 +472,83 @@ describe('a whole chat answer streamed to a Responses client', () => {
     noDetailsAdapter.adaptChunk({ requestId: 'r', data: new Uint8Array(0), done: true });
     expect(noDetailsAdapter.outcome!()).toBe('incomplete');
   });
+
+  it('recovers Responses output from response.output_item.done when response.incomplete has an empty output array', () => {
+    const doneSnapshotStream = `event: response.output_item.done\ndata: ${JSON.stringify({
+      type: 'response.output_item.done',
+      output_index: 0,
+      item: { type: 'message', id: 'msg_1', role: 'assistant', status: 'incomplete', content: [{ type: 'output_text', text: '1\n2\n3', annotations: [] }] },
+    })}\n\n`
+      + `event: response.incomplete\ndata: ${JSON.stringify({
+        type: 'response.incomplete',
+        response: { id: 'resp_3', object: 'response', model: 'example-model', status: 'incomplete', incomplete_details: { reason: 'max_output_tokens' }, output: [], usage: { input_tokens: 3, output_tokens: 16, total_tokens: 19 } },
+      })}\n\n`;
+
+    const msgAdapter = createStreamingAdapter({ from: 'openai-responses', to: 'anthropic-messages', fallbackModel: 'example-model' })!;
+    const msgOut = [
+      ...msgAdapter.adaptChunk({ requestId: 'r', data: encoder.encode(doneSnapshotStream), done: false }),
+      ...msgAdapter.adaptChunk({ requestId: 'r', data: new Uint8Array(0), done: true }),
+    ].map((c) => decoder.decode(c.data)).join('');
+    expect(msgAdapter.outcome!()).toBe('incomplete');
+    const msgText = parseSseBuffer(msgOut).events
+      .filter((e) => e.event === 'content_block_delta')
+      .map((e) => JSON.parse(e.data).delta?.text ?? '')
+      .join('');
+    expect(msgText).toBe('1\n2\n3');
+
+    const chatAdapter = createStreamingAdapter({ from: 'openai-responses', to: 'openai-chat-completions', fallbackModel: 'example-model' })!;
+    const chatOut = [
+      ...chatAdapter.adaptChunk({ requestId: 'r', data: encoder.encode(doneSnapshotStream), done: false }),
+      ...chatAdapter.adaptChunk({ requestId: 'r', data: new Uint8Array(0), done: true }),
+    ].map((c) => decoder.decode(c.data)).join('');
+    expect(chatAdapter.outcome!()).toBe('incomplete');
+    const chatText = parseSseBuffer(chatOut).events
+      .filter((e) => e.data !== '[DONE]')
+      .map((e) => JSON.parse(e.data).choices?.[0]?.delta?.content ?? '')
+      .join('');
+    expect(chatText).toBe('1\n2\n3');
+  });
+
+  it('preserves a non-success null finish_reason in Chat translations when Responses incomplete omits or uses an unsupported reason', () => {
+    for (const details of [undefined, { reason: 'turn_limit' }]) {
+      const responseObj = {
+        id: 'resp_inc_chat',
+        object: 'response',
+        model: 'example-model',
+        status: 'incomplete',
+        ...(details ? { incomplete_details: details } : {}),
+        output: [{ type: 'message', id: 'msg_1', role: 'assistant', status: 'incomplete', content: [{ type: 'output_text', text: 'Partial' }] }],
+        usage: { input_tokens: 5, output_tokens: 2 },
+      };
+
+      const buffered = transformResponseWithOutcome(
+        { requestId: 'r', statusCode: 200, headers: { 'content-type': 'application/json' }, body: encoder.encode(JSON.stringify(responseObj)) },
+        { from: 'openai-responses', to: 'openai-chat-completions', streamRequested: false, fallbackModel: 'example-model' },
+      )!;
+      expect(JSON.parse(decoder.decode(buffered.response.body)).choices[0].finish_reason).toBeNull();
+
+      const bufferedStream = transformResponseWithOutcome(
+        { requestId: 'r', statusCode: 200, headers: { 'content-type': 'application/json' }, body: encoder.encode(JSON.stringify(responseObj)) },
+        { from: 'openai-responses', to: 'openai-chat-completions', streamRequested: true, fallbackModel: 'example-model' },
+      )!;
+      const bufferedChunks = parseSseBuffer(decoder.decode(bufferedStream.response.body)).events
+        .filter((e) => e.data !== '[DONE]')
+        .map((e) => JSON.parse(e.data));
+      expect(bufferedChunks.at(-1).choices[0].finish_reason).toBeNull();
+
+      const stream = `event: response.created\ndata: ${JSON.stringify({ type: 'response.created', response: { id: 'resp_inc_chat', model: 'example-model', status: 'in_progress', output: [] } })}\n\n`
+        + `event: response.output_text.delta\ndata: ${JSON.stringify({ type: 'response.output_text.delta', delta: 'Partial' })}\n\n`
+        + `event: response.incomplete\ndata: ${JSON.stringify({ type: 'response.incomplete', response: responseObj })}\n\n`;
+      const adapter = createStreamingAdapter({ from: 'openai-responses', to: 'openai-chat-completions', fallbackModel: 'example-model' })!;
+      const out = [
+        ...adapter.adaptChunk({ requestId: 'r', data: encoder.encode(stream), done: false }),
+        ...adapter.adaptChunk({ requestId: 'r', data: new Uint8Array(0), done: true }),
+      ].map((c) => decoder.decode(c.data)).join('');
+      expect(adapter.outcome!()).toBe('incomplete');
+      const streamChunks = parseSseBuffer(out).events
+        .filter((e) => e.data !== '[DONE]')
+        .map((e) => JSON.parse(e.data));
+      expect(streamChunks.at(-1).choices[0].finish_reason).toBeNull();
+    }
+  });
 });

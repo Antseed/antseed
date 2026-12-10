@@ -179,7 +179,7 @@ import {
   type PeerHealthEntry,
 } from './peer-health.js'
 import { PeerAttributionTracker, HEARTBEAT_MS } from './peer-attribution.js'
-import { classifySellerStream, isEmptyAnswer, isSellerVerificationFailure, SseStreamTracker, summarizeStreamedReply, type SellerStreamVerdict } from './response-quality.js'
+import { classifySellerStream, isEmptyAnswer, isSellerVerificationFailure, readAnswerBody, SseStreamTracker, summarizeStreamedReply, type SellerStreamVerdict } from './response-quality.js'
 import { completedStreamDispatch, dispatchInterruption, type CompletedPeerDispatch } from './dispatch-result.js'
 import { estimateAnthropicPromptTokens, isCountTokensPath } from './count-tokens.js'
 import { runVerifier, selectVerifier, verifierSupportFingerprint, type VerifierPolicy, type SellerReach, type VerifyOutcome } from '../plugins/verifier.js'
@@ -6409,7 +6409,10 @@ export class BuyerProxy {
       ) {
         const adapted = adaptResponse(prepared)
         prepared = adapted.response
-        adaptedNoAnswer = adapted.noAnswer
+        // Do not blame the seller when the raw reply carried valid output the adapter cannot translate.
+        adaptedNoAnswer = adapted.noAnswer === true && readAnswerBody(upstream.headers['content-type'], upstream.body).hasAnswer
+          ? false
+          : adapted.noAnswer
       }
       prepared = adaptOpenAICompatibleErrorResponse(prepared, requestProtocol)
       prepared = this._withFriendlyUploadLimitError(prepared, requestForPeer.body.length, requestedService)
@@ -6551,8 +6554,10 @@ export class BuyerProxy {
         // classifier. Client cancellation prevents counting a cut-off or empty stream against
         // the seller, while an explicit upstream error still counts even after cancellation.
         const adapterOutcome = streamedOk ? (streamResponseAdapter?.outcome?.() ?? null) : null
+        // Do not penalize the seller when the raw stream positively answered with output the adapter cannot translate
+        // (for example a hosted Responses tool call); clientTracker still reports incomplete-client-answer.
         const sellerStream = adapterOutcome !== null
-          ? classifyAdaptedStream(adapterOutcome, requestSignal.aborted)
+          ? (adapterOutcome === 'no_answer' && sellerSummary?.hasAnswer ? 'other' : classifyAdaptedStream(adapterOutcome, requestSignal.aborted))
           : (streamedOk && sellerSummary ? classifySellerStream(sellerSummary, requestSignal.aborted) : 'other')
         // Only a completion streamed with a success status is checked further.
         const checked = streamedOk && isCompletionRequestPath(requestForPeer.path) && sellerSummary && clientSummary
@@ -6565,7 +6570,7 @@ export class BuyerProxy {
         )
         // An error event or a cut-off answer: the seller was reached, but did not answer.
         const interruptionReason = streamResult.outcome === 'seller-interrupted' ? streamResult.reason : null
-        const noAnswerFailure = !pinned && (adaptedNoAnswer === true || (adapterOutcome === 'no_answer' && !requestSignal.aborted))
+        const noAnswerFailure = !pinned && (adaptedNoAnswer === true || (adapterOutcome !== null && sellerStream === 'empty'))
         if (router && responseFault !== 'buyer') {
           router.onResult(selectedPeer, {
             success: !modelNotFound && interruptionReason === null && !noAnswerFailure
@@ -6770,7 +6775,10 @@ export class BuyerProxy {
           )
         }
         if (adapterOutcome === 'no_answer') {
-          if (!pinned) this._recordSellerFailure(selectedPeer.peerId, latencyServiceId, 'streamed an answer with no text or tool call')
+          if (!pinned) {
+            if (router) router.onResult(selectedPeer, { success: false, latencyMs, tokens: 0 })
+            this._recordSellerFailure(selectedPeer.peerId, latencyServiceId, 'streamed an answer with no text or tool call')
+          }
           return { done: true, outcome: 'empty' }
         }
       }

@@ -6,6 +6,7 @@ import {
   extractReportedUsage,
   hasReasoningText,
   mapFinishReasonToAnthropicStopReason,
+  openAIChatFinishReason,
   openAIResponsesEnding,
   openAIResponsesItemStatus,
   openAIResponsesFunctionCallId,
@@ -832,7 +833,7 @@ export function renderCanonicalResponseToOpenAIChatBody(response: CanonicalLlmRe
         ...(response.reasoning ? { reasoning_content: response.reasoning } : {}),
         ...(toolCalls.length > 0 ? { tool_calls: toolCalls } : {}),
       },
-      finish_reason: response.stopReason ?? (toolCalls.length > 0 ? 'tool_calls' : 'stop'),
+      finish_reason: openAIChatFinishReason(response.stopReason, response.incomplete === true, toolCalls.length > 0),
     }],
     usage: openAIChatUsage(response.usage),
   };

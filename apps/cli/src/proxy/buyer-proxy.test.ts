@@ -8063,10 +8063,13 @@ test('auto-routed translated no-answer replies report router failure and never c
   assert.ok((metricsOf().cooldownUntil ?? 0) > 0)
 })
 
-test('a transport reset after a translated Responses stream finished empty counts as an empty seller failure without peer transport failure', async () => {
+test('a transport reset after a translated Responses stream finished empty counts as an empty seller and router failure without peer transport failure', async () => {
   const clock = makeTestClock()
   const { cheap, extra } = makeModelSellers()
-  const proxy = makeBuyerProxyWithPeers([cheap, extra], [cheap, extra], permissiveRouter(), clock.now, priceAndTrustPreferences)
+  const router = await localPlugin.createRouter({})
+  for (let i = 0; i < 3; i++) router.onResult(cheap, { success: false, latencyMs: 50, tokens: 0 })
+  const metricsOf = () => (router as any)._metrics.getMetrics(cheap.peerId) as { failureStreak: number; cooldownUntil?: number }
+  const proxy = makeBuyerProxyWithPeers([cheap, extra], [cheap, extra], router, clock.now, priceAndTrustPreferences)
   const emptyFinishedFrames = `data: ${JSON.stringify({ id: 'chatcmpl-x', object: 'chat.completion.chunk', model: 'gpt-5', choices: [{ index: 0, delta: { role: 'assistant' }, finish_reason: null }] })}\n\n`
     + `data: ${JSON.stringify({ id: 'chatcmpl-x', object: 'chat.completion.chunk', model: 'gpt-5', choices: [{ index: 0, delta: {}, finish_reason: 'stop' }] })}\n\n`
   ;(proxy as any)._node.sendRequestStream = async (_peer: PeerInfo, request: SerializedHttpRequest, callbacks: RequestStreamCallbacks) => {
@@ -8079,6 +8082,36 @@ test('a transport reset after a translated Responses stream finished empty count
   assert.equal(await turnEnd(proxy, { key: 'resp-reset-empty' }), 'response.failed')
   assert.equal(sellerHealthOf(proxy, cheap, clock.now())?.failures ?? 0, 1)
   assert.equal((proxy as any)._peerHealth.get(cheap.peerId)?.lastReason, undefined)
+  assert.equal(metricsOf().failureStreak, 4)
+  assert.ok((metricsOf().cooldownUntil ?? 0) > 0)
+})
+
+test('a translated Responses stream with only a hosted tool call does not penalize the seller', async (t) => {
+  const clock = makeTestClock()
+  const { cheap } = makeModelSellers()
+  cheap.providerServiceApiProtocols = { openai: { services: { 'gpt-5': ['openai-responses'] } } }
+  const routerResults: boolean[] = []
+  const router = {
+    allowsPeerForPolicy: () => true,
+    onResult: (_peer: PeerInfo, result: { success: boolean }) => { routerResults.push(result.success) },
+  }
+  const proxy = makeBuyerProxyWithPeers([cheap], [cheap], router, clock.now, priceAndTrustPreferences)
+  const results = spyOnDispatch(t, proxy)
+  const hostedToolStream = `event: response.created\ndata: ${JSON.stringify({ type: 'response.created', response: { id: 'resp_ws', model: 'gpt-5', status: 'in_progress', output: [] } })}\n\n`
+    + `event: response.output_item.added\ndata: ${JSON.stringify({ type: 'response.output_item.added', output_index: 0, item: { type: 'web_search_call', id: 'ws_1', status: 'completed' } })}\n\n`
+    + `event: response.completed\ndata: ${JSON.stringify({ type: 'response.completed', response: { id: 'resp_ws', model: 'gpt-5', status: 'completed', output: [{ type: 'web_search_call', id: 'ws_1', status: 'completed' }], usage: { input_tokens: 5, output_tokens: 2 } } })}\n\n`
+  ;(proxy as any)._node.sendRequestStream = streamingSellers([], () => hostedToolStream)
+
+  const res = await invokeProxy(proxy, makeProxyRequest({
+    path: '/v1/messages',
+    headers: { accept: 'text/event-stream', 'anthropic-version': '2023-06-01' },
+    body: { model: 'gpt-5', max_tokens: 100, stream: true, messages: [{ role: 'user', content: 'search' }] },
+  }))
+  assert.equal(res.statusCode, 200)
+  assert.deepEqual(routerResults, [true])
+  assert.equal(sellerHealthOf(proxy, cheap, clock.now())?.failures ?? 0, 0)
+  assert.equal(sellerHealthOf(proxy, cheap, clock.now())?.successes ?? 0, 1)
+  assert.deepEqual(results, [{ done: true, outcome: 'incomplete-client-answer', reason: 'empty' }])
 })
 
 test('a refusal is an answer: not retried and not counted against the seller', async () => {

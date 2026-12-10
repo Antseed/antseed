@@ -14,6 +14,7 @@ import {
   endedWithoutAnswer,
   extractErrorMessage,
   NO_ANSWER_ERROR,
+  openAIChatFinishReason,
   parseJsonObject,
   reasoningUsageFields,
   type ReportedUsage,
@@ -286,7 +287,7 @@ function buildOpenAIChatStream(response: CanonicalLlmResponse): Uint8Array {
     });
   }
 
-  pushChunk({}, response.stopReason ?? 'stop', {
+  pushChunk({}, openAIChatFinishReason(response.stopReason, response.incomplete === true, response.output.some((item) => item.type === 'function_call')), {
     prompt_tokens: response.usage.inputTokens,
     completion_tokens: response.usage.outputTokens,
     total_tokens: response.usage.inputTokens + response.usage.outputTokens,

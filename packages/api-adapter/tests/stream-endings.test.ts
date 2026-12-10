@@ -433,10 +433,9 @@ describe('a Responses stream that ends with response.incomplete', () => {
   const notStreamed = (reason: string, to: StreamProtocol): Json =>
     JSON.parse(decoder.decode(transformResponse(body(reason), { from: RESPONSES, to, fallbackModel: 'm' })!.body)) as Json;
 
-  // Which Messages stop reason a content filter becomes is the stop reason table's to say; the stream only agrees with it.
   it.each([
     ['max_output_tokens', 'max_tokens'],
-    ['content_filter', undefined],
+    ['content_filter', 'refusal'],
   ])('ends normally for a Messages client on %s, like the not-streamed answer', (reason, stopReason) => {
     const events = translate(RESPONSES, MESSAGES, [RESPONSE_CREATED, RESPONSE_TEXT, incomplete(reason)]);
 

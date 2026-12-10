@@ -803,11 +803,21 @@ export function textFromResponsesContent(value: unknown): string {
     .join('\n');
 }
 
+export function openAIChatFinishReason(
+  finishReason: string | null,
+  incomplete: boolean,
+  hasToolCalls = false,
+): string | null {
+  if (incomplete) return finishReason === 'length' || finishReason === 'content_filter' ? finishReason : null;
+  return finishReason ?? (hasToolCalls ? 'tool_calls' : 'stop');
+}
+
 export function mapFinishReasonToAnthropicStopReason(value: unknown): string | null {
   if (typeof value !== 'string' || value.length === 0) return null;
   if (value === 'stop') return 'end_turn';
   if (value === 'length') return 'max_tokens';
   if (value === 'tool_calls' || value === 'function_call') return 'tool_use';
+  if (value === 'content_filter') return 'refusal';
   return value;
 }
 

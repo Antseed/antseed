@@ -11,6 +11,7 @@ import {
   openAIResponsesReasoningItem,
   makeStreamingStartResponse,
   mapFinishReasonToAnthropicStopReason,
+  openAIChatFinishReason,
   openAIResponsesEnding,
   openAIResponsesItemStatus,
   openAIResponsesFunctionCallId,
@@ -80,7 +81,11 @@ interface ProtocolStreamNormalizer {
 }
 
 interface ProtocolStreamRenderer {
-  render(events: CanonicalStreamEvent[], chunk: SerializedHttpResponseChunk): SerializedHttpResponseChunk[];
+  render(
+    events: CanonicalStreamEvent[],
+    chunk: SerializedHttpResponseChunk,
+    outcome: StreamingResponseOutcome | null,
+  ): SerializedHttpResponseChunk[];
 }
 
 const ZERO_USAGE: ReportedUsage = { inputTokens: 0, outputTokens: 0, freshInputTokens: 0, cachedInputTokens: 0 };
@@ -125,7 +130,7 @@ export function createStreamingAdapter(
   let sawToolCall = false;
   const adaptChunk = (chunk: SerializedHttpResponseChunk): SerializedHttpResponseChunk[] => {
     // Once ended, the source is no longer read; the renderer still gets the final chunk.
-    if (ending !== null) return renderer.render([], chunk);
+    if (ending !== null) return renderer.render([], chunk, ending);
     const events: CanonicalStreamEvent[] = [];
     for (const event of normalizer.feed(chunk)) {
       if (ending !== null) break;
@@ -150,7 +155,7 @@ export function createStreamingAdapter(
       ending = 'cut_off';
       events.push(STREAM_CUT_OFF);
     }
-    return renderer.render(events, chunk);
+    return renderer.render(events, chunk, ending);
   };
 
   return {
@@ -405,6 +410,7 @@ function createResponsesStreamNormalizer(options: StreamTransformInternals): Pro
   let responseStarted = false;
   let streamedText = false;
   let streamedWhitespacePrefix = '';
+  const doneItems = new Map<number, Record<string, unknown>>();
   const toolOutputIndexes = new Map<number, number>();
   const toolCalls = new Map<number, CanonicalStreamToolCall>();
 
@@ -496,6 +502,15 @@ function createResponsesStreamNormalizer(options: StreamTransformInternals): Pro
           continue;
         }
 
+        if (type === 'response.output_item.done') {
+          const item = objectValue(data.item);
+          if (typeof item.type === 'string') {
+            const outputIndex = typeof data.output_index === 'number' ? data.output_index : doneItems.size;
+            doneItems.set(outputIndex, item);
+          }
+          continue;
+        }
+
         if (type === 'response.failed') {
           emitted.push(responseError(objectValue(data.response)));
           continue;
@@ -506,9 +521,12 @@ function createResponsesStreamNormalizer(options: StreamTransformInternals): Pro
           if (typeof response.id === 'string') responseId = response.id;
           if (typeof response.model === 'string') responseModel = response.model;
           usage = mergeUsage(usage, extractReportedUsage({ usage: response.usage }, 'openai-responses'));
+          const terminalOutput = Array.isArray(response.output) && response.output.length > 0
+            ? response.output
+            : [...doneItems.entries()].sort((a, b) => a[0] - b[0]).map(([, item]) => item);
           emitStart(emitted);
           if (!streamedText) {
-            const terminalText = extractCompletedResponseText(response);
+            const terminalText = extractCompletedResponseText({ ...response, output: terminalOutput });
             if (terminalText.trim().length > 0) {
               const remainder = streamedWhitespacePrefix.length > 0 && terminalText.startsWith(streamedWhitespacePrefix)
                 ? terminalText.slice(streamedWhitespacePrefix.length)
@@ -517,7 +535,7 @@ function createResponsesStreamNormalizer(options: StreamTransformInternals): Pro
               emitted.push({ type: 'text_delta', delta: remainder });
             }
           }
-          emitCompletedResponseOutput(response.output, toolCalls, toolOutputIndexes, emitted);
+          emitCompletedResponseOutput(terminalOutput, toolCalls, toolOutputIndexes, emitted);
           const terminalResponse = type === 'response.incomplete'
             ? { ...response, status: 'incomplete' }
             : response;
@@ -603,7 +621,7 @@ function createChatStreamRenderer(options: StreamTransformInternals): ProtocolSt
         }
 
         if (event.type === 'response_done') {
-          chunks.push(renderChunk({}, event.finishReason ?? 'stop', openAIChatUsage(event.usage)));
+          chunks.push(renderChunk({}, openAIChatFinishReason(event.finishReason, event.incomplete === true), openAIChatUsage(event.usage)));
           chunks.push('data: [DONE]\n\n');
           continue;
         }
@@ -1040,7 +1058,7 @@ function createResponsesStreamRenderer(options: StreamTransformInternals): Proto
   };
 
   return {
-    render(events, chunk) {
+    render(events, chunk, outcome) {
       const emitted: Array<{ event?: string; data: unknown | string }> = [];
 
       for (const event of events) {
@@ -1148,7 +1166,7 @@ function createResponsesStreamRenderer(options: StreamTransformInternals): Proto
           // No answer at all: a `completed` with nothing in it ends an agent's turn as if the model were
           // done, while `failed` lets the client retry, as it does any upstream failure. Items already
           // streamed are left unfinished, as for any failure: the client retries the response whole.
-          if (endedWithoutAnswer(textBuffer.trim().length > 0, toolCalls.size > 0, event.finishReason)) {
+          if (outcome === 'no_answer') {
             pushFailed(emitted, NO_ANSWER_ERROR, openAIResponsesUsage(event.usage));
             continue;
           }

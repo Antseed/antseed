@@ -333,6 +333,8 @@ export interface SseStreamSummary {
    * in an event that is not one, or in a last event with no blank line after it.
    */
   readonly isEmpty: boolean
+  /** True when the raw stream positively carried answer content (text, refusal, tool call, hosted tool call, audio, images, or an explicit non-empty stop reason). */
+  readonly hasAnswer: boolean
   /** Why the answer ended, for telemetry, read from all that arrived as `isEmpty` is; `unknown` when nothing said. */
   readonly finishReason: FinishReason
 }
@@ -455,7 +457,7 @@ export class SseStreamTracker {
   /** Ends the stream and says what it amounted to; later calls return the same summary. */
   finish(): SseStreamSummary {
     if (this.summary) return this.summary
-    if (!this.sse) return (this.summary = { hasError: false, streamState: 'answered', isEmpty: false, finishReason: 'unknown' })
+    if (!this.sse) return (this.summary = { hasError: false, streamState: 'answered', isEmpty: false, hasAnswer: false, finishReason: 'unknown' })
     const rest = this.decoder.decode()
     if (rest.length > 0) this.feedText(rest)
     // A last event cut off before its blank line did not arrive whole, but what it carried did.
@@ -473,6 +475,7 @@ export class SseStreamTracker {
       hasError: this.hasError,
       streamState: this.streamState(),
       isEmpty: all.empty,
+      hasAnswer: all.answered,
       finishReason: this.finishReason ?? 'unknown',
     })
   }
@@ -778,16 +781,16 @@ export function summarizeStreamBody(contentType: string | undefined, body: Uint8
   return tracker.finish()
 }
 
-/** Whether an answer is empty (`SseStreamSummary.isEmpty`), and why it ended. */
-type AnswerReading = Pick<SseStreamSummary, 'isEmpty' | 'finishReason'>
+/** Whether an answer is empty (`SseStreamSummary.isEmpty`), whether it positively answered, and why it ended. */
+type AnswerReading = Pick<SseStreamSummary, 'isEmpty' | 'hasAnswer' | 'finishReason'>
 
 /** One whole JSON body. One that is not a JSON object, or is longer than is read, counts as an answer that does not say why it ended. */
 function readJsonBody(body: Uint8Array): AnswerReading {
   const parsed = body.length > MAX_INSPECTED_ANSWER_BYTES ? null : parseJsonObject(body)
-  if (!parsed) return { isEmpty: false, finishReason: 'unknown' }
+  if (!parsed) return { isEmpty: false, hasAnswer: false, finishReason: 'unknown' }
   const content = new AnswerContent()
   content.feed(parsed)
-  return { isEmpty: content.empty, finishReason: finishReasonOfEvent(parsed) ?? 'unknown' }
+  return { isEmpty: content.empty, hasAnswer: content.answered, finishReason: finishReasonOfEvent(parsed) ?? 'unknown' }
 }
 
 /** One whole body: a stream is read as one whatever its length, any other body as JSON. */
@@ -819,11 +822,12 @@ export function summarizeStreamedReply(
   const stream = contentType ? isSseContentType(contentType) : summary.streamState !== 'no_events'
   if (stream) return summary
   const whole = body.byteLength > MAX_INSPECTED_ANSWER_BYTES
-    ? { isEmpty: false, finishReason: 'unknown' as const }
+    ? { isEmpty: false, hasAnswer: false, finishReason: 'unknown' as const }
     : readJsonBody(body.read())
   return {
     ...summary,
     isEmpty: summary.isEmpty || whole.isEmpty,
+    hasAnswer: summary.hasAnswer || whole.hasAnswer,
     finishReason: summary.finishReason === 'unknown' ? whole.finishReason : summary.finishReason,
   }
 }

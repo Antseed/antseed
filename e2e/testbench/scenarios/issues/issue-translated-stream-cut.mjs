@@ -84,9 +84,10 @@ export async function run(tb) {
       tb.check('a cut answer never reaches a Responses client as finished', only(endings(cut.responses, RESPONSES_ENDINGS), 'response.failed') && !cut.responses.some((frame) => frame.data === '[DONE]'), tail(cut.responses));
     },
     // Payment reads the seller's raw stream, so translating the failure changes nothing it settles.
-    // When the mock destroys the upstream socket mid-stream, the relay emits `event: error`, so
-    // billing charges nothing for those two cut streams (`usageForBilling` ignores error streams)
-    // and settles only the two whole answers — strictly below the mock ledger's full-cost bound.
+    // When the mock destroys the upstream socket mid-stream, it disconnects before reporting any
+    // usage and the relay's `event: error` prevents fallback estimation, so billing charges nothing
+    // for those two cut streams and settles only the two whole answers — strictly below the mock
+    // ledger's full-cost bound.
     async () => {
       const analysis = await tb.assertDeliveredWorkPaid({
         before,
