@@ -59,7 +59,7 @@ describe('parseResponseUsage on a stream that reports usage more than once', () 
 
   it('reads usage from bare-CR SSE streams with or without a space after the colon', () => {
     const chat = encoder.encode([
-      `data:${JSON.stringify(chunk(null, 'hi'))}`,
+      `data: ${JSON.stringify(chunk(null, 'hi'))}`,
       '',
       `data:${JSON.stringify(chunk({ prompt_tokens: 120, completion_tokens: 45, total_tokens: 165 }))}`,
       '',
