@@ -3490,10 +3490,9 @@ export class BuyerProxy {
 
   private _applySellerFailure(entry: DeferredSellerFailure): void {
     const now = this._now()
-    const serviceKey = this._healthServiceKey(entry.serviceId)
-    this._sellerHealth.recordFailure(entry.peerId, serviceKey, now, entry.detail, entry.weight)
-    this._schedulePeerStatePersist()
+    this._recordSellerFailure(entry.peerId, entry.serviceId, entry.detail, entry.weight)
     if (entry.transport && entry.weight > 0) {
+      const serviceKey = this._healthServiceKey(entry.serviceId)
       const retentionMs = CORRELATION_WINDOW_MS + ROLLBACK_LOOKBACK_MS
       const existing = this._transportSellerFailures.get(entry.peerId)
       const retained = existing
