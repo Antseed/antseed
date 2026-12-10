@@ -1,5 +1,6 @@
 import { isIP } from 'node:net'
 import { networkInterfaces, type NetworkInterfaceInfo } from 'node:os'
+import { isPublicProbeIP } from '@antseed/node'
 
 /**
  * Deciding whether a failed request is the *peer's* fault.
@@ -45,25 +46,68 @@ export const CONNECTIVITY_PROBE_TIMEOUT_MS = 2_000
 /** Minimum interval between active connectivity probes. */
 export const CONNECTIVITY_PROBE_MIN_INTERVAL_MS = 5_000
 
+export function normalizePeerHost(host?: string): string | undefined {
+  const trimmed = host?.trim().toLowerCase().replace(/^\[|\]$/g, '')
+  if (!trimmed) return undefined
+  if (trimmed.startsWith('::ffff:')) {
+    const mapped = trimmed.slice('::ffff:'.length)
+    if (isIP(mapped) === 4) return mapped
+  }
+  return trimmed
+}
+
+function isNormalizedLoopback(normalized: string, family: number): boolean {
+  if (normalized === 'localhost') return true
+  if (family === 4) return normalized.startsWith('127.')
+  if (family === 6) {
+    if (normalized === '::1') return true
+    if (/^(?:0{1,4}:){7}0{0,3}1$/.test(normalized)) return true
+  }
+  return false
+}
+
 /**
  * True when `host` refers to the local machine (`127.*`, `::1`, `localhost`).
  * Loopback peers are exempt from the OS external-interface check so local tests
  * and offline loopback setups keep normal attribution gates.
  */
 export function isLoopbackHost(host?: string): boolean {
-  if (!host) return false
-  const normalized = host.trim().toLowerCase().replace(/^\[|\]$/g, '')
-  if (normalized === 'localhost') return true
-  if (isIP(normalized) === 4) return normalized.startsWith('127.')
-  if (isIP(normalized) === 6) {
-    if (normalized === '::1') return true
-    if (/^(?:0{1,4}:){7}0{0,3}1$/.test(normalized)) return true
-    if (normalized.startsWith('::ffff:')) {
-      const mapped = normalized.slice('::ffff:'.length)
-      return isIP(mapped) === 4 && mapped.startsWith('127.')
-    }
+  const normalized = normalizePeerHost(host)
+  if (!normalized) return false
+  return isNormalizedLoopback(normalized, isIP(normalized))
+}
+
+export type PeerHostDomain = { loopback: boolean; external: boolean }
+
+/**
+ * Classify a peer host once into `{ loopback, external }`.
+ *
+ * When `requireResolvedPublicIp` is true (evaluating reachability proof from an
+ * answering peer), unresolved hostnames and missing addresses stay non-external
+ * so a LAN DNS name cannot pose as public internet reachability. When false
+ * (failure-side protection), non-loopback hostnames and missing hosts default
+ * to `{ loopback: false, external: true }`.
+ */
+export function classifyPeerHost(
+  host?: string,
+  options: { requireResolvedPublicIp?: boolean } = {},
+): PeerHostDomain {
+  const requireResolvedPublicIp = options.requireResolvedPublicIp === true
+  const normalized = normalizePeerHost(host)
+  if (!normalized) return { loopback: false, external: !requireResolvedPublicIp }
+  const family = isIP(normalized)
+  if (isNormalizedLoopback(normalized, family)) {
+    return { loopback: true, external: false }
   }
-  return false
+  if (family === 4) return { loopback: false, external: isPublicProbeIP(normalized) }
+  if (family === 6) {
+    if (normalized === '::') return { loopback: false, external: false }
+    if (/^(?:fe[89ab]|f[cd]|ff)[0-9a-f]{0,2}:/.test(normalized)) {
+      return { loopback: false, external: false }
+    }
+    return { loopback: false, external: true }
+  }
+  return { loopback: false, external: !requireResolvedPublicIp }
 }
 
 /**
@@ -127,10 +171,16 @@ export type AttributionInput = {
   loopback?: boolean
   /** True when the peer's host is externally routable (public IP or hostname). Defaults to `!loopback`. */
   external?: boolean
+  /** Optional host IP/name of the failing peer, used to reject self-corroborating probe replies. */
+  peerHost?: string
   now: number
 }
 
 type FailureMark = { peerId: string; at: number; transport: boolean; loopback: boolean; external: boolean }
+
+function isOutageTransportMark(mark: FailureMark, reason: ExternalOutageReason): boolean {
+  return mark.transport && (reason === 'connectivity-probe-offline' ? mark.external : !mark.loopback)
+}
 
 export type AttributionSnapshot = {
   lastAnySuccessAt: number
@@ -157,7 +207,7 @@ type SuppressionRecord<Reason extends AttributionSuppressionReason> = {
 
 export class PeerAttributionTracker {
   private _lastAnySuccessAt = 0
-  private _lastProbeSuccessAt = 0
+  private _lastProbeSuccess: { at: number; host?: string } | null = null
   private readonly _lastSuccessByPeer = new Map<string, SuccessMark>()
   private _recentFailures: FailureMark[] = []
   private _suspendSuppression: SuppressionRecord<'suspend-detected'> | null = null
@@ -193,10 +243,12 @@ export class PeerAttributionTracker {
 
   /**
    * Record proof of buyer connectivity from an active P2P/DHT reachability probe.
-   * Vouches for Gate 1a and clears any prior connectivity-outage suppression.
+   * Vouches for Gate 1a (for peers on other hosts when `respondedHost` is known)
+   * and clears any prior connectivity-outage suppression.
    */
-  recordProbeSuccess(now: number): void {
-    this._lastProbeSuccessAt = now
+  recordProbeSuccess(now: number, respondedHost?: string): void {
+    const normalized = normalizePeerHost(respondedHost)
+    this._lastProbeSuccess = normalized ? { at: now, host: normalized } : { at: now }
     this._recordConnectivitySuccess(now, true)
   }
 
@@ -204,8 +256,14 @@ export class PeerAttributionTracker {
    * Whether another peer or an active reachability probe proved the buyer is
    * online recently enough to skip probing again.
    */
-  hasFreshConnectivityProof(failedPeerId: string, now: number): boolean {
-    return this._hasConnectivityProof(failedPeerId, now, FRESH_PROOF_OF_LIFE_MS, false)
+  hasFreshConnectivityProof(failedPeerId: string, now: number, failedPeerHost?: string): boolean {
+    return this._hasConnectivityProof(
+      failedPeerId,
+      now,
+      FRESH_PROOF_OF_LIFE_MS,
+      false,
+      normalizePeerHost(failedPeerHost),
+    )
   }
 
   /**
@@ -231,8 +289,7 @@ export class PeerAttributionTracker {
     const rollbackSet = new Set<string>()
     const kept: FailureMark[] = []
     for (const mark of this._recentFailures) {
-      const inOutageScope = reason === 'connectivity-probe-offline' ? mark.external : !mark.loopback
-      if (mark.transport && inOutageScope && mark.at >= untrustedFrom && mark.at <= now) {
+      if (isOutageTransportMark(mark, reason) && mark.at >= untrustedFrom && mark.at <= now) {
         rollbackSet.add(mark.peerId)
       } else {
         kept.push(mark)
@@ -259,6 +316,7 @@ export class PeerAttributionTracker {
       networkOffline = false,
       loopback = false,
       external = !loopback,
+      peerHost,
       now,
     } = input
 
@@ -334,10 +392,21 @@ export class PeerAttributionTracker {
       }
     }
 
-    // Gate 1a: without a recent success on some *other* peer — or a fresh
-    // online reachability probe — we have no proof the buyer is healthy, so we
-    // cannot fairly blame this peer yet.
-    if (!this._hasConnectivityProof(peerId, now, CORROBORATION_WINDOW_MS, loopback || !external)) {
+    // Gate 1a: transport failures need independent proof that the buyer is
+    // healthy (a recent success on another peer or a fresh online probe on
+    // another host). Confirmed seller HTTP errors (`fault: 'peer'`,
+    // `!transport`) arrived over the network from the seller itself, so the
+    // response already proves reachability.
+    if (
+      transport
+      && !this._hasConnectivityProof(
+        peerId,
+        now,
+        CORROBORATION_WINDOW_MS,
+        loopback || !external,
+        normalizePeerHost(peerHost),
+      )
+    ) {
       return {
         verdict: { escalate: false, suppressedBy: 'no-corroborating-success' },
         rollbackPeerIds: [],
@@ -460,11 +529,9 @@ export class PeerAttributionTracker {
       && this._remoteSuppression
       && isExternalOutageReason(this._remoteSuppression.reason)
     ) {
-      const publicOnly = this._remoteSuppression.reason === 'connectivity-probe-offline'
+      const reason = this._remoteSuppression.reason
       this._remoteSuppression = null
-      this._recentFailures = this._recentFailures.filter(
-        (m) => !(m.transport && (publicOnly ? m.external : !m.loopback)),
-      )
+      this._recentFailures = this._recentFailures.filter((m) => !isOutageTransportMark(m, reason))
     }
   }
 
@@ -473,11 +540,13 @@ export class PeerAttributionTracker {
     now: number,
     maxAgeMs: number,
     allowNonExternal: boolean,
+    failedPeerHost?: string,
   ): boolean {
     if (
-      this._lastProbeSuccessAt > 0
-      && this._lastProbeSuccessAt <= now
-      && now - this._lastProbeSuccessAt <= maxAgeMs
+      this._lastProbeSuccess
+      && this._lastProbeSuccess.at <= now
+      && now - this._lastProbeSuccess.at <= maxAgeMs
+      && (!failedPeerHost || !this._lastProbeSuccess.host || this._lastProbeSuccess.host !== failedPeerHost)
     ) {
       return true
     }

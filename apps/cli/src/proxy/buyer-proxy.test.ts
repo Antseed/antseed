@@ -9325,7 +9325,7 @@ test('sparse peer cache without TCP fallback endpoints treats UDP-only DHT offli
   ;(proxy as any)._getPeers = async () => [onlyRemote, local]
   ;(proxy as any)._cachedPeers = [onlyRemote, local]
   ;(proxy as any)._cacheLastUpdatedAtMs = Date.now()
-  ;(proxy as any)._rememberSuccessfulPeer('f'.repeat(40))
+  ;(proxy as any)._attribution.recordSuccess('f'.repeat(40), clock.now(), { external: true })
   clock.advance(60_000)
 
   ;(proxy as any)._node.sendRequest = async () => { throw new Error('Request timed out') }
@@ -9581,6 +9581,231 @@ test('public connectivity-probe-offline outage does not suppress reachable LAN s
   // Public remote failures must remain suppressed by connectivity-probe-offline.
   await invokeProxy(proxy, makeProxyRequest({ headers: { 'x-antseed-pin-peer': publicRemote.peerId } }))
   assert.equal(healthOf(proxy, publicRemote)?.failureStreak ?? 0, 0)
+})
+
+test('sellerHealth penalties stay provisional during an in-flight probe: offline drops them, online and indeterminate flush them', async () => {
+  // Case 1: Pinned transport timeout + offline probe -> both peerHealth and sellerHealth remain clean.
+  const clock1 = makeTestClock()
+  const pubA = makeConnectivityPeer('a', '203.0.113.10:6881', 95)
+  const probe1 = makeControlledProbe()
+  const proxy1 = makeConnectivityProxy([pubA], clock1, {
+    hasExternalNetworkInterface: () => true,
+    probeConnectivity: probe1.probeConnectivity,
+  })
+  ;(proxy1 as any)._rememberSuccessfulPeer('f'.repeat(40))
+  clock1.advance(60_000)
+  ;(proxy1 as any)._node.sendRequest = async () => { throw new Error('Request timed out') }
+  await invokeProxy(proxy1, makeProxyRequest({ headers: { 'x-antseed-pin-peer': pubA.peerId } }))
+  assert.equal(probe1.calls, 1)
+  assert.equal(sellerHealthOf(proxy1, pubA, clock1.now())?.failures ?? 0, 0, 'pinned timeout penalty must be provisional while probe is in flight')
+  await probe1.finish('offline')
+  assert.equal(healthOf(proxy1, pubA)?.failureStreak ?? 0, 0, 'offline probe must roll back peerHealth')
+  assert.equal(sellerHealthOf(proxy1, pubA, clock1.now())?.failures ?? 0, 0, 'offline probe must leave sellerHealth clean')
+
+  // Case 2: Auto-routing all-failed transport timeout + offline probe -> sellerHealth remains clean; online flushes it.
+  const clock2 = makeTestClock()
+  const pubB = makeConnectivityPeer('b', '203.0.113.11:6881', 95)
+  const probe2 = makeControlledProbe()
+  const proxy2 = makeConnectivityProxy([pubB], clock2, {
+    hasExternalNetworkInterface: () => true,
+    probeConnectivity: probe2.probeConnectivity,
+  })
+  ;(proxy2 as any)._rememberSuccessfulPeer('f'.repeat(40))
+  clock2.advance(60_000)
+  ;(proxy2 as any)._node.sendRequest = async () => { throw new Error('Request timed out') }
+  await invokeProxy(proxy2, modelRequest())
+  assert.equal(probe2.calls, 1)
+  assert.equal(sellerHealthOf(proxy2, pubB, clock2.now())?.failures ?? 0, 0, 'auto all-failed timeout penalty must be provisional while probe is in flight')
+  await probe2.finish('offline')
+  assert.equal(healthOf(proxy2, pubB)?.failureStreak ?? 0, 0)
+  assert.equal(sellerHealthOf(proxy2, pubB, clock2.now())?.failures ?? 0, 0, 'offline probe must drop deferred auto-routing sellerHealth penalty')
+
+  // Case 3: Online and indeterminate probes flush provisional sellerHealth penalties.
+  for (const outcome of ['online', 'indeterminate'] as const) {
+    const clock3 = makeTestClock()
+    const pubC = makeConnectivityPeer('c', '203.0.113.12:6881', 95)
+    const probe3 = makeControlledProbe()
+    const proxy3 = makeConnectivityProxy([pubC], clock3, {
+      hasExternalNetworkInterface: () => true,
+      probeConnectivity: probe3.probeConnectivity,
+    })
+    ;(proxy3 as any)._rememberSuccessfulPeer('f'.repeat(40))
+    clock3.advance(60_000)
+    ;(proxy3 as any)._node.sendRequest = async () => { throw new Error('Request timed out') }
+    await invokeProxy(proxy3, makeProxyRequest({ headers: { 'x-antseed-pin-peer': pubC.peerId } }))
+    assert.equal(probe3.calls, 1)
+    await probe3.finish(outcome)
+    assert.ok((sellerHealthOf(proxy3, pubC, clock3.now())?.failures ?? 0) > 0, `${outcome} probe must flush provisional sellerHealth penalty`)
+  }
+})
+
+test('auto-routing failover from a LAN seller to a loopback seller during link loss does not penalize the LAN seller', async () => {
+  const clock = makeTestClock()
+  const lan = makeConnectivityPeer('a', '192.168.1.10:6881', 95)
+  const local = makeConnectivityPeer('b', '127.0.0.1:6882', 90)
+  const proxy = makeConnectivityProxy([lan, local], clock, {
+    hasExternalNetworkInterface: () => false,
+    probeConnectivity: async () => 'indeterminate',
+  })
+  ;(proxy as any)._node.sendRequest = async (peer: PeerInfo, request: { requestId: string }) => {
+    if (peer.peerId === lan.peerId) throw new Error('ENETUNREACH')
+    return jsonResponse(request.requestId, 200, answer())
+  }
+  const res = await invokeProxy(proxy, modelRequest())
+  assert.equal(res.statusCode, 200)
+  assert.equal(healthOf(proxy, lan)?.failureStreak ?? 0, 0, 'LAN seller peerHealth must stay clean on link loss')
+  assert.equal(sellerHealthOf(proxy, lan, clock.now())?.failures ?? 0, 0, 'loopback failover must not corroborate a LAN transport failure')
+})
+
+test('mixed public/LAN pool still cools down a public seller returning consecutive HTTP 503 and 408 errors when only a LAN seller is healthy', async () => {
+  const clock = makeTestClock()
+  const pubFailing = makeConnectivityPeer('a', '203.0.113.10:6881', 95)
+  const lanHealthy = makeConnectivityPeer('b', '192.168.1.10:6882', 90)
+  const proxy = makeConnectivityProxy([pubFailing, lanHealthy], clock, {
+    hasExternalNetworkInterface: () => true,
+    probeConnectivity: async () => 'indeterminate',
+  })
+  // Only the LAN seller has succeeded; no other public seller exists.
+  let attempts = 0
+  ;(proxy as any)._node.sendRequest = async (peer: PeerInfo, request: { requestId: string }) => {
+    if (peer.peerId === lanHealthy.peerId) return jsonResponse(request.requestId, 200, answer())
+    attempts += 1
+    return jsonResponse(request.requestId, attempts === 2 ? 408 : 503, { error: { message: 'seller broken' } })
+  }
+  assert.equal((await invokeProxy(proxy, makeProxyRequest({ headers: { 'x-antseed-pin-peer': lanHealthy.peerId } }))).statusCode, 200)
+
+  await failRepeatedly(proxy, pubFailing, clock, 3)
+  assert.equal(healthOf(proxy, pubFailing)?.failureStreak, 3, 'confirmed public seller 503/408 must accumulate cooldown without unrelated public proof')
+  assert.ok((healthOf(proxy, pubFailing)?.cooldownUntil ?? 0) > clock.now(), 'public seller must enter cooldown after 3 confirmed HTTP errors')
+})
+
+test('LAN seller reached through an advertised hostname does not override a public offline probe or clear public-outage suppression', async () => {
+  for (const connectedAddress of ['192.168.1.25', null] as const) {
+    const clock = makeTestClock()
+    const pubA = makeConnectivityPeer('a', '203.0.113.10:6881', 95)
+    const lanByName = makeConnectivityPeer('b', 'lan-seller.local:6882', 90)
+    const probe = makeControlledProbe()
+    const proxy = makeConnectivityProxy([pubA, lanByName], clock, {
+      hasExternalNetworkInterface: () => true,
+      probeConnectivity: probe.probeConnectivity,
+    })
+    ;(proxy as any)._node.getPeerRemoteAddress = (peerId: string) =>
+      peerId === lanByName.peerId ? connectedAddress : null
+    ;(proxy as any)._attribution.recordSuccess('f'.repeat(40), clock.now(), { external: true })
+    clock.advance(60_000)
+
+    ;(proxy as any)._node.sendRequest = async (peer: PeerInfo, request: { requestId: string }) => {
+      if (peer.peerId === pubA.peerId) throw new Error('Request timed out')
+      return jsonResponse(request.requestId, 200, answer())
+    }
+
+    // Public peer times out -> escalates streak to 1 and starts public probe; hostname-addressed LAN peer answers while probe is in flight.
+    await invokeProxy(proxy, makeProxyRequest({ headers: { 'x-antseed-pin-peer': pubA.peerId } }))
+    assert.equal(probe.calls, 1)
+    assert.equal(healthOf(proxy, pubA)?.failureStreak, 1)
+    assert.equal((await invokeProxy(proxy, makeProxyRequest({ headers: { 'x-antseed-pin-peer': lanByName.peerId } }))).statusCode, 200)
+
+    // Public probe finishes offline -> LAN hostname answer must NOT override it; pubA penalties roll back.
+    await probe.finish('offline')
+    assert.equal(healthOf(proxy, pubA)?.failureStreak ?? 0, 0, `connected=${connectedAddress}: LAN hostname must not prevent offline rollback`)
+    assert.equal(sellerHealthOf(proxy, pubA, clock.now())?.failures ?? 0, 0, `connected=${connectedAddress}: LAN hostname must not flush deferred sellerHealth`)
+    assert.equal((proxy as any)._attribution.snapshot(clock.now()).lastSuppressedBy, 'connectivity-probe-offline')
+
+    // Another answer from the hostname-addressed LAN peer must NOT clear connectivity-probe-offline.
+    clock.advance(5_000)
+    await invokeProxy(proxy, makeProxyRequest({ headers: { 'x-antseed-pin-peer': lanByName.peerId } }))
+    assert.ok(
+      (proxy as any)._attribution.snapshot(clock.now()).suppressedUntil > clock.now(),
+      `connected=${connectedAddress}: LAN hostname reply must not clear public-outage suppression`,
+    )
+  }
+
+  // Conversely, a hostname-addressed seller whose actual connected socket IP is public DOES prove public reachability.
+  const clockPub = makeTestClock()
+  const pubA = makeConnectivityPeer('a', '203.0.113.10:6881', 95)
+  const pubByName = makeConnectivityPeer('c', 'public-seller.example.com:6883', 90)
+  const probePub = makeControlledProbe()
+  const proxyPub = makeConnectivityProxy([pubA, pubByName], clockPub, {
+    hasExternalNetworkInterface: () => true,
+    probeConnectivity: probePub.probeConnectivity,
+  })
+  ;(proxyPub as any)._node.getPeerRemoteAddress = (peerId: string) =>
+    peerId === pubByName.peerId ? '::ffff:203.0.113.25' : null
+  ;(proxyPub as any)._attribution.recordSuccess('f'.repeat(40), clockPub.now(), { external: true })
+  clockPub.advance(60_000)
+  ;(proxyPub as any)._node.sendRequest = async (peer: PeerInfo, request: { requestId: string }) => {
+    if (peer.peerId === pubA.peerId) throw new Error('Request timed out')
+    return jsonResponse(request.requestId, 200, answer())
+  }
+  await invokeProxy(proxyPub, makeProxyRequest({ headers: { 'x-antseed-pin-peer': pubA.peerId } }))
+  assert.equal((await invokeProxy(proxyPub, makeProxyRequest({ headers: { 'x-antseed-pin-peer': pubByName.peerId } }))).statusCode, 200)
+  await probePub.finish('offline')
+  assert.equal(healthOf(proxyPub, pubA)?.failureStreak, 1, 'public connected IP behind hostname must override offline probe')
+  assert.equal((proxyPub as any)._attribution.snapshot(clockPub.now()).suppressedUntil, 0)
+})
+
+test('shared probe TCP fallback to a second failing seller does not self-corroborate that second seller', async () => {
+  const clock = makeTestClock()
+  const sellerA = makeConnectivityPeer('a', '203.0.113.10:6881', 95)
+  const sellerB = makeConnectivityPeer('b', '203.0.113.20:6882', 90)
+  const node = new AntseedNode({ role: 'buyer' })
+  node.setRouter(permissiveRouter() as any)
+  let releaseDht!: () => void
+  const dhtGate = new Promise<void>((resolve) => { releaseDht = resolve })
+  ;(node as any)._dht = {
+    probeReachability: async () => {
+      await dhtGate
+      return 'offline' as const
+    },
+  }
+  const connectedTargets: string[] = []
+  ;(node as any)._connectTcp = ({ host, port }: { host: string; port: number }) => {
+    connectedTargets.push(`${host}:${port}`)
+    const sock = Object.assign(new EventEmitter(), {
+      unref: () => sock,
+      destroy: () => sock,
+    })
+    queueMicrotask(() => {
+      if (host === '203.0.113.20') {
+        sock.emit('connect')
+      } else {
+        sock.emit('error', Object.assign(new Error('ETIMEDOUT'), { code: 'ETIMEDOUT' }))
+      }
+    })
+    return sock
+  }
+  const proxy = new BuyerProxy({
+    adaptiveRouting: { spreadTolerance: 0, explorationRate: 0 },
+    port: 0,
+    dataDir: '/tmp/antseed-self-corroborate-probe-test',
+    hasExternalNetworkInterface: () => true,
+    node,
+    now: clock.now,
+  })
+  ;(proxy as any)._getPeers = async () => [sellerA, sellerB]
+  ;(proxy as any)._cachedPeers = [sellerA, sellerB]
+  ;(proxy as any)._cacheLastUpdatedAtMs = Date.now()
+
+  // Reach seller B earlier so its endpoint is cached for TCP fallback, then let corroboration expire (>10m, <1h).
+  ;(proxy as any)._node.sendRequest = async (_peer: PeerInfo, request: { requestId: string }) =>
+    jsonResponse(request.requestId, 200, answer())
+  await invokeProxy(proxy, makeProxyRequest({ headers: { 'x-antseed-pin-peer': sellerB.peerId } }))
+  clock.advance(15 * 60_000)
+
+  // Seller A fails first (starts shared probe excluding A, with seller B in fallbackTcpEndpoints).
+  ;(proxy as any)._node.sendRequest = async () => { throw new Error('Request timed out') }
+  await invokeProxy(proxy, makeProxyRequest({ headers: { 'x-antseed-pin-peer': sellerA.peerId } }))
+  // Seller B also fails while the shared probe is still in flight.
+  await invokeProxy(proxy, makeProxyRequest({ headers: { 'x-antseed-pin-peer': sellerB.peerId } }))
+
+  // Release DHT (offline) -> TCP fallback connects ONLY to seller B's endpoint.
+  releaseDht()
+  await new Promise((r) => setImmediate(r))
+  await new Promise((r) => setImmediate(r))
+
+  assert.deepEqual(connectedTargets, ['203.0.113.20:6882'])
+  assert.equal(healthOf(proxy, sellerA)?.failureStreak, 1, 'seller B TCP listener proves connectivity for seller A')
+  assert.equal(healthOf(proxy, sellerB)?.failureStreak ?? 0, 0, 'seller B own TCP listener must NOT corroborate seller B failure')
 })
 
 test('a translated Responses stream longer than 4 MiB whose last event is named only by its event line is a whole answer', async (t) => {

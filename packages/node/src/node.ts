@@ -31,7 +31,7 @@ import {
   DEFAULT_DHT_CONFIG,
   SUBNET_COUNT,
   beginProbe,
-  isPublicIP,
+  isPublicProbeIP,
   normalizeProbeTimeoutMs,
   type ConnectivityProbeResult,
   type DHTNodeConfig,
@@ -218,6 +218,21 @@ export type { Router };
 export type { BuyerPaymentConfig };
 export type { SellerSessionSnapshot };
 export type { RequestStreamCallbacks, RequestStreamResponseMetadata, RequestExecutionOptions };
+
+/**
+ * TCP socket error codes that represent genuine network-path unreachability.
+ * All other errors (e.g. ECONNREFUSED, ECONNRESET, EMFILE, ENFILE, EACCES, EPERM)
+ * stay inconclusive so local resource exhaustion or a closed seller port never
+ * corroborates a buyer outage.
+ */
+const TCP_OFFLINE_ERROR_CODES = new Set([
+  "ETIMEDOUT",
+  "ENETUNREACH",
+  "EHOSTUNREACH",
+  "ENETDOWN",
+  "EHOSTDOWN",
+  "ENONET",
+]);
 
 export interface ConnectivityProbeOptions extends DHTProbeReachabilityOptions {
   /**
@@ -844,6 +859,7 @@ export class AntseedNode extends EventEmitter {
       normalizeProbeTimeoutMs(dhtOptions.timeoutMs),
       allowPrivate,
       dhtOptions.excludeHost,
+      dhtOptions.onOnline,
     );
     if (tcpResult === "online") {
       return "online";
@@ -856,6 +872,7 @@ export class AntseedNode extends EventEmitter {
     timeoutMs: number,
     allowPrivateIPs: boolean,
     excludeHost?: string,
+    onOnline?: (host: string) => void,
   ): Promise<ConnectivityProbeResult> {
     if (this._stopping) {
       return Promise.resolve("indeterminate");
@@ -867,7 +884,7 @@ export class AntseedNode extends EventEmitter {
       const host = ep.host?.trim().replace(/^\[|\]$/g, "");
       if (!host || !Number.isInteger(ep.port) || ep.port < 1 || ep.port > 65535) continue;
       if (excluded && host.toLowerCase() === excluded) continue;
-      const allowed = allowPrivateIPs ? isIP(host) !== 0 : isPublicIP(host);
+      const allowed = allowPrivateIPs ? isIP(host) !== 0 : isPublicProbeIP(host);
       if (!allowed) continue;
       unique.set(`${host}:${ep.port}`, { host, port: ep.port });
     }
@@ -877,11 +894,11 @@ export class AntseedNode extends EventEmitter {
     }
 
     const sockets = new Set<Socket>();
-    let sawRefusal = false;
+    let sawInconclusive = false;
     const { promise, finish, isSettled } = beginProbe(
       this._activeConnectivityProbes,
       timeoutMs,
-      () => (sawRefusal ? "indeterminate" : "offline"),
+      () => (sawInconclusive ? "indeterminate" : "offline"),
       () => {
         for (const socket of sockets) {
           socket.removeAllListeners("connect");
@@ -902,25 +919,29 @@ export class AntseedNode extends EventEmitter {
         socket.unref?.();
         sockets.add(socket);
         attempted += 1;
-        socket.once("connect", () => finish("online"));
+        socket.once("connect", () => {
+          if (!isSettled()) onOnline?.(target.host);
+          finish("online");
+        });
         socket.once("error", (err: NodeJS.ErrnoException) => {
-          if (err?.code === "ECONNREFUSED" || err?.code === "ECONNRESET") {
-            sawRefusal = true;
+          if (!err?.code || !TCP_OFFLINE_ERROR_CODES.has(err.code)) {
+            sawInconclusive = true;
           }
           sockets.delete(socket);
           socket.destroy();
           if (isSettled()) return;
           remaining -= 1;
           if (remaining <= 0) {
-            finish(sawRefusal ? "indeterminate" : "offline");
+            finish(sawInconclusive ? "indeterminate" : "offline");
           }
         });
       } catch {
+        sawInconclusive = true;
         remaining -= 1;
       }
     }
     if (!isSettled() && remaining <= 0) {
-      finish(attempted === 0 || sawRefusal ? "indeterminate" : "offline");
+      finish(attempted === 0 || sawInconclusive ? "indeterminate" : "offline");
     }
     return promise;
   }
@@ -963,6 +984,16 @@ export class AntseedNode extends EventEmitter {
     const context = this._buyerContext(buyerIdentity);
     if (context) return context.getChannelBinding(peerId);
     return this._connectionManager?.getConnection(peerId)?.channelBinding ?? null;
+  }
+
+  /**
+   * Remote IP of the underlying connection to a peer (see PeerConnection.remoteAddress),
+   * for the default buyer identity or a named one, else null.
+   */
+  getPeerRemoteAddress(peerId: PeerId, buyerIdentity?: string): string | null {
+    const context = this._buyerContext(buyerIdentity);
+    if (context) return context.getPeerRemoteAddress(peerId);
+    return this._connectionManager?.getConnection(peerId)?.remoteAddress ?? null;
   }
 
   /**

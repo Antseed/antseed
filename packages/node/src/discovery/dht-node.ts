@@ -27,6 +27,8 @@ export interface DHTProbeReachabilityOptions {
   excludeHost?: string;
   /** When true, ignore loopback, link-local, and private/non-public routing-table hosts. Default: false. */
   publicOnly?: boolean;
+  /** Optional observer invoked with the responding host when the probe proves `'online'`. */
+  onOnline?: (host: string) => void;
 }
 
 export function normalizeProbeTimeoutMs(
@@ -145,10 +147,22 @@ export function isPublicIP(host: string): boolean {
   const [a, b] = host.split(".").map(Number);
   if (a === undefined || b === undefined) return false;
   if (a === 0 || a === 10 || a === 127) return false;
-  if (a === 100 && b >= 64 && b <= 127) return false; // CGNAT 100.64.0.0/10
   if (a === 169 && b === 254) return false; // link-local
   if (a === 172 && b >= 16 && b <= 31) return false; // 172.16.0.0/12
   if (a === 192 && b === 168) return false; // 192.168.0.0/16
+  return true;
+}
+
+/**
+ * Stricter public IPv4 filter used only for external reachability probes:
+ * additionally excludes CGNAT (100.64.0.0/10), benchmark (198.18.0.0/15), and
+ * multicast/reserved (>=224.0.0.0) ranges without altering ordinary discovery.
+ */
+export function isPublicProbeIP(host: string): boolean {
+  if (!isPublicIP(host)) return false;
+  const [a, b] = host.split(".").map(Number);
+  if (a === undefined || b === undefined) return false;
+  if (a === 100 && b >= 64 && b <= 127) return false; // CGNAT 100.64.0.0/10
   if (a === 198 && (b === 18 || b === 19)) return false; // benchmark 198.18.0.0/15
   if (a >= 224) return false; // multicast and reserved
   return true;
@@ -209,7 +223,7 @@ function pickProbeTargets(
   const allCandidates = shuffle(
     collectUniqueEndpoints(
       rawNodes,
-      (node) => (!excludedHost || node.host !== excludedHost) && (!publicOnly || isPublicIP(node.host)),
+      (node) => (!excludedHost || node.host !== excludedHost) && (!publicOnly || isPublicProbeIP(node.host)),
     ),
   );
   if (allCandidates.length === 0) return [];
@@ -645,30 +659,64 @@ export class DHTNode {
       return Promise.resolve("indeterminate");
     }
 
-    const { promise, finish, isSettled } = beginProbe(this.activeProbes, timeoutMs, () => "offline");
+    const rpc = dht._rpc;
+    const pendingQueue = Array.isArray(rpc?.pending) ? rpc.pending : null;
+    const queuedEntries: unknown[] = [];
+    let dispatchedImmediately = 0;
+    const hasDispatchedPing = (): boolean => {
+      if (dispatchedImmediately > 0) return true;
+      if (!pendingQueue || queuedEntries.length === 0) return false;
+      return queuedEntries.some((entry) => !pendingQueue.includes(entry));
+    };
+
+    const { promise, finish, isSettled } = beginProbe(
+      this.activeProbes,
+      timeoutMs,
+      () => (hasDispatchedPing() ? "offline" : "indeterminate"),
+      () => {
+        if (!pendingQueue || queuedEntries.length === 0) return;
+        for (const entry of queuedEntries) {
+          const idx = pendingQueue.indexOf(entry);
+          if (idx !== -1) pendingQueue.splice(idx, 1);
+        }
+      },
+    );
     let remaining = targets.length;
-    let sent = 0;
     for (const target of targets) {
       if (isSettled()) break;
+      if (
+        typeof rpc?.concurrency === "number"
+        && typeof rpc?.socket?.inflight === "number"
+        && rpc.socket.inflight >= rpc.concurrency
+      ) {
+        remaining -= 1;
+        continue;
+      }
+      const pendingBefore = pendingQueue ? pendingQueue.length : -1;
       try {
         dht._sendPing!(target, (err, pong) => {
           if (isSettled()) return;
           if (!err && pong) {
+            options.onOnline?.(pong.host ?? target.host);
             finish("online");
             return;
           }
           remaining -= 1;
           if (remaining <= 0) {
-            finish("offline");
+            finish(hasDispatchedPing() ? "offline" : "indeterminate");
           }
         });
-        sent += 1;
+        if (pendingQueue && pendingBefore >= 0 && pendingQueue.length > pendingBefore) {
+          queuedEntries.push(pendingQueue[pendingQueue.length - 1]);
+        } else {
+          dispatchedImmediately += 1;
+        }
       } catch {
         remaining -= 1;
       }
     }
     if (!isSettled() && remaining <= 0) {
-      finish(sent === 0 ? "indeterminate" : "offline");
+      finish(hasDispatchedPing() ? "offline" : "indeterminate");
     }
     return promise;
   }

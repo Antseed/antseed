@@ -1,6 +1,8 @@
 export {
   DHTNode,
   DEFAULT_DHT_CONFIG,
+  isPublicIP,
+  isPublicProbeIP,
   topicToInfoHash,
   ANTSEED_WILDCARD_TOPIC,
   capabilityTopic,

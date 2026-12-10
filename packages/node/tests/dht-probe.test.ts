@@ -5,6 +5,8 @@ import {
   DEFAULT_DHT_CONFIG,
   DHTNode,
   isPublicIP,
+  isPublicProbeIP,
+  pickKnownNodes,
   type DHTNodeConfig,
 } from '../src/discovery/dht-node.js';
 import { AntseedNode } from '../src/node.js';
@@ -250,20 +252,137 @@ describe('DHTNode.probeReachability', () => {
     })).toBe('indeterminate');
   });
 
-  it('isPublicIP rejects private, loopback, link-local, CGNAT, benchmark, multicast, reserved, and non-IPv4 hosts', () => {
+  it('isPublicProbeIP rejects private, loopback, link-local, CGNAT, benchmark, multicast, reserved, and non-IPv4 hosts', () => {
     for (const host of [
       '0.0.0.0', '10.0.0.1', '100.64.0.1', '100.127.255.254', '127.0.0.1',
       '169.254.1.1', '172.16.0.1', '172.31.255.254', '192.168.1.1',
       '198.18.0.1', '198.19.255.254', '224.0.0.1', '255.255.255.255',
       '::1', 'localhost', 'example.com', '203.0.113.999',
     ]) {
-      expect(isPublicIP(host), host).toBe(false);
+      expect(isPublicProbeIP(host), host).toBe(false);
     }
     for (const host of [
       '192.0.2.1', '100.63.255.255', '100.128.0.1',
       '172.15.255.255', '172.32.0.1', '198.51.100.20', '203.0.113.10',
     ]) {
-      expect(isPublicIP(host), host).toBe(true);
+      expect(isPublicProbeIP(host), host).toBe(true);
     }
+    // Ordinary discovery helper preserves shared-address (CGNAT) overlay endpoints.
+    expect(isPublicIP('100.64.0.1')).toBe(true);
+  });
+
+  it('returns indeterminate instead of offline when DHT RPC slots are occupied and pings stay queued', async () => {
+    const buyer = await startNode('e');
+    await new Promise<void>((resolve) => (buyer as any).dht.destroy(() => resolve()));
+    const pending: unknown[] = [];
+    const fakeDht = {
+      toJSON: () => ({ nodes: [{ host: '198.51.100.10', port: 6881 }, { host: '198.51.100.11', port: 6881 }] }),
+      _rpc: { concurrency: 16, pending, socket: { inflight: 16 } },
+      _sendPing: (node: { host: string; port: number }, cb: (err: Error | null) => void) => {
+        pending.push([node, { q: 'ping' }, cb]);
+      },
+      destroy: (cb?: () => void) => cb?.(),
+      nodes: { toArray: () => [{ host: '198.51.100.10', port: 6881 }] },
+    };
+    (buyer as any).dht = fakeDht;
+
+    const result = await buyer.probeReachability({ timeoutMs: 40, publicOnly: true });
+    expect(result).toBe('indeterminate');
+    expect(pending.length).toBe(0);
+  });
+
+  it('treats local TCP socket errors like EMFILE and EACCES as indeterminate while ENETUNREACH confirms offline', async () => {
+    const node = new AntseedNode({ role: 'buyer' });
+    const probeReachability = vi.fn(async () => 'offline' as const);
+    (node as any)._dht = { probeReachability };
+
+    const emitSocketError = (code: string) => () => {
+      const sock = Object.assign(new EventEmitter(), {
+        unref: () => sock,
+        destroy: () => sock,
+      });
+      queueMicrotask(() => {
+        sock.emit('error', Object.assign(new Error(code), { code }));
+      });
+      return sock;
+    };
+
+    for (const localErr of ['EMFILE', 'ENFILE', 'EACCES', 'EPERM', 'ECONNREFUSED', 'ECONNRESET']) {
+      (node as any)._connectTcp = vi.fn(emitSocketError(localErr));
+      expect(await node.probeConnectivity({
+        timeoutMs: 100,
+        publicOnly: true,
+        fallbackTcpEndpoints: [{ host: '198.51.100.20', port: 7001 }],
+      }), localErr).toBe('indeterminate');
+    }
+
+    for (const netErr of ['ENETUNREACH', 'EHOSTUNREACH', 'ETIMEDOUT']) {
+      (node as any)._connectTcp = vi.fn(emitSocketError(netErr));
+      expect(await node.probeConnectivity({
+        timeoutMs: 100,
+        publicOnly: true,
+        fallbackTcpEndpoints: [{ host: '198.51.100.20', port: 7001 }],
+      }), netErr).toBe('offline');
+    }
+  });
+
+  it('preserves shared-address (100.64.0.0/10) overlay endpoints for discovery while rejecting them in public probes', async () => {
+    const cgnatNode = { host: '100.64.1.5', port: 6881 };
+    expect(pickKnownNodes([cgnatNode])).toEqual([cgnatNode]);
+
+    const buyer = await startNode('f');
+    await new Promise<void>((resolve) => (buyer as any).dht.destroy(() => resolve()));
+    const pinged: string[] = [];
+    (buyer as any).dht = {
+      toJSON: () => ({ nodes: [cgnatNode] }),
+      _sendPing: (target: { host: string }, cb: (err: Error | null) => void) => {
+        pinged.push(target.host);
+        cb(new Error('timeout'));
+      },
+      destroy: (cb?: () => void) => cb?.(),
+      nodes: { toArray: () => [cgnatNode] },
+    };
+
+    expect(await buyer.probeReachability({ timeoutMs: 40, publicOnly: true })).toBe('indeterminate');
+    expect(pinged).toEqual([]);
+
+    const node = new AntseedNode({ role: 'buyer' });
+    (node as any)._dht = { probeReachability: vi.fn(async () => 'offline' as const) };
+    const connectSpy = vi.fn();
+    (node as any)._connectTcp = connectSpy;
+    expect(await node.probeConnectivity({
+      timeoutMs: 40,
+      publicOnly: true,
+      fallbackTcpEndpoints: [cgnatNode],
+    })).toBe('indeterminate');
+    expect(connectSpy).not.toHaveBeenCalled();
+  });
+
+  it('AntseedNode.getPeerRemoteAddress returns the connected socket remoteAddress and probeConnectivity reports onOnline host', async () => {
+    const node = new AntseedNode({ role: 'buyer' });
+    const peerId = toPeerId('a'.repeat(40));
+    expect(node.getPeerRemoteAddress(peerId)).toBeNull();
+    (node as any)._connectionManager = {
+      getConnection: (id: string) => (id === peerId ? { remoteAddress: '192.168.1.25' } : undefined),
+    };
+    expect(node.getPeerRemoteAddress(peerId)).toBe('192.168.1.25');
+
+    (node as any)._dht = { probeReachability: vi.fn(async () => 'offline' as const) };
+    (node as any)._connectTcp = () => {
+      const sock = Object.assign(new EventEmitter(), {
+        unref: () => sock,
+        destroy: () => sock,
+      });
+      queueMicrotask(() => sock.emit('connect'));
+      return sock;
+    };
+    const responders: string[] = [];
+    expect(await node.probeConnectivity({
+      timeoutMs: 100,
+      publicOnly: true,
+      fallbackTcpEndpoints: [{ host: '198.51.100.20', port: 7001 }],
+      onOnline: (host) => responders.push(host),
+    })).toBe('online');
+    expect(responders).toEqual(['198.51.100.20']);
   });
 });

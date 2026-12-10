@@ -610,3 +610,53 @@ test('connectivity-probe-offline scopes suppression and rollback to external pee
   )
   assert.equal(tracker.isBuyerHealthy(1_004_200, { loopback: false, external: false }), false)
 })
+
+test('confirmed seller HTTP errors (fault: peer) escalate in a mixed public/LAN pool without unrelated public reachability proof', () => {
+  const LAN_B = '1'.repeat(40)
+  const PUB_A = '2'.repeat(40)
+  const tracker = new PeerAttributionTracker()
+
+  // Only a LAN seller has answered; no public peer has answered yet.
+  tracker.recordSuccess(LAN_B, 1_000_000, { external: false })
+
+  // A public seller returning HTTP 503/408 (fault: 'peer') already proved reachability by replying.
+  const verdict = tracker.classify({
+    peerId: PUB_A,
+    reasonEscalates: true,
+    fault: 'peer',
+    loopback: false,
+    external: true,
+    now: 1_001_000,
+  }).verdict
+  assert.deepEqual(verdict, { escalate: true })
+
+  // A public transport timeout still requires independent public corroboration.
+  const transportVerdict = tracker.classify({
+    peerId: PUB_A,
+    reasonEscalates: true,
+    fault: 'unknown',
+    loopback: false,
+    external: true,
+    now: 1_002_000,
+  }).verdict
+  assert.deepEqual(transportVerdict, { escalate: false, suppressedBy: 'no-corroborating-success' })
+})
+
+test('recordProbeSuccess with respondedHost corroborates other hosts without self-corroborating the responding host', () => {
+  const A = '1'.repeat(40)
+  const B = '2'.repeat(40)
+  const tracker = new PeerAttributionTracker()
+
+  tracker.recordProbeSuccess(1_000_000, '203.0.113.20')
+
+  assert.equal(tracker.hasFreshConnectivityProof(A, 1_001_000, '203.0.113.10'), true)
+  assert.equal(tracker.hasFreshConnectivityProof(B, 1_001_000, '203.0.113.20'), false)
+  assert.deepEqual(
+    tracker.classify({ peerId: A, reasonEscalates: true, fault: 'unknown', peerHost: '203.0.113.10', now: 1_001_000 }).verdict,
+    { escalate: true },
+  )
+  assert.deepEqual(
+    tracker.classify({ peerId: B, reasonEscalates: true, fault: 'unknown', peerHost: '203.0.113.20', now: 1_001_000 }).verdict,
+    { escalate: false, suppressedBy: 'no-corroborating-success' },
+  )
+})
