@@ -2,7 +2,8 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { BuyerRequestHandler, isRequestFreeByPrice, isRouteFreeByPrice, selectBillingRoute, stripPeerControlledResponseHeaders } from './buyer-request-handler.js';
 import { ConnectionState, toPeerId } from '@antseed/protocol';
 import type { BuyerPeerView, ResponseAuthContext, StoredResponseAuth } from './interfaces.js';
-import { hashRequest } from './response-auth.js';
+import { createResponseAuthPayload, hashRequest } from './response-auth.js';
+import { Wallet } from 'ethers';
 import { faultCodeOf } from './errors.js';
 import type { ProxyMux } from './proxy-mux.js';
 import { CONNECTION_CAPABILITY_RESPONSE_AUTH_V1 } from '@antseed/protocol/messages';
@@ -798,5 +799,93 @@ describe('BuyerRequestHandler seller timing', () => {
     expect(vi.getTimerCount()).toBe(0);
     expect(removeListener).toHaveBeenCalledWith('abort', expect.any(Function));
     expect(connection.off).toHaveBeenCalledWith('stateChange', expect.any(Function));
+  });
+});
+
+describe('BuyerRequestHandler one-off video receipt snapshot', () => {
+  it('snapshots the one-off video channel before retiring it on a refused retry so ResponseAuth verifies against the one-off channel', async () => {
+    const sellerWallet = new Wallet('0x' + '22'.repeat(32));
+    const sellerPeerId = toPeerId(sellerWallet.address.slice(2).toLowerCase());
+    const buyerPeerId = toPeerId('4'.repeat(40));
+    const req = makeRequest();
+    const busy429: SerializedHttpResponse = {
+      requestId: req.requestId,
+      statusCode: 429,
+      headers: { 'content-type': 'application/json', 'x-antseed-lane-refusal': 'cold_full' },
+      body: Buffer.from(JSON.stringify({ error: { type: 'seller_busy', code: 'seller_busy', message: 'Max concurrency reached' } })),
+    };
+
+    let activeOneOffChannel: string | null = null;
+    let lastSentReq: SerializedHttpRequest = req;
+    const queue = [PAYMENT_REQUIRED, busy429];
+    const sendProxyRequest = vi.fn((sent: SerializedHttpRequest, onResponse: ProxyAnswer) => {
+      lastSentReq = sent;
+      onResponse(queue.shift()!, { streamingStart: false });
+    });
+    const inserted: StoredResponseAuth[] = [];
+    const signAuth = () => createResponseAuthPayload({
+      request: lastSentReq,
+      response: busy429,
+      buyerPeerId,
+      sellerPeerId,
+      provider: 'venice',
+      advertisedService: 'video-model',
+      responseStartedAt: 1000,
+      responseCompletedAt: 1001,
+      channelId: 'one-off-video-1',
+    }, sellerWallet);
+    const negotiator = {
+      getOrCreatePaymentMux: vi.fn(() => ({})),
+      trackRequestBillingContext: vi.fn(),
+      trackFreeUsageRequestService: vi.fn(),
+      prepareFreeUsageOpen: vi.fn(async () => {}),
+      // Simulates BuyerPaymentNegotiator retiring the one-off channel before _recordResponseAuth runs.
+      estimateCostFromResponse: vi.fn(() => { activeOneOffChannel = null; }),
+      bpm: {
+        clearRequestBilling: vi.fn(),
+        markRequestCovered: vi.fn(),
+        releaseRequestCoverage: vi.fn(),
+        beginPaidRequest: vi.fn(),
+        endPaidRequest: vi.fn(),
+        trackVideoRetrieve: vi.fn(() => true),
+        videoJobDuration: vi.fn(() => undefined),
+        videoDeliveryUnsaved: vi.fn(() => false),
+        recordVideoDelivered: vi.fn(),
+        recordVideoFailed: vi.fn(),
+        // Buyer already has an ordinary session channel with this seller.
+        getActiveSession: vi.fn(() => ({ sessionId: 'ordinary-session-1' })),
+        getResponseAuthChannelId: vi.fn(() => activeOneOffChannel),
+        isOpeningReservePending: vi.fn(() => false),
+      },
+      handle402: vi.fn(async () => {
+        activeOneOffChannel = 'one-off-video-1';
+        return { action: 'retry' as const };
+      }),
+      applyExternalSpendingAuth: vi.fn(async () => {}),
+    };
+    const peer: BuyerPeerView = {
+      ...makePeer(),
+      peerId: sellerPeerId,
+      capabilities: [CONNECTION_CAPABILITY_RESPONSE_AUTH_V1],
+    };
+    const connection = { state: ConnectionState.Connected, send: vi.fn(), on: vi.fn(), off: vi.fn(), channelBinding: null };
+    const handler = new BuyerRequestHandler({}, {
+      localPeerId: buyerPeerId,
+      negotiator: negotiator as never,
+      verificationStorage: { insertResponseAuth: (record: StoredResponseAuth) => inserted.push(record) } as never,
+      verificationSampler: null,
+      getConnection: async () => connection as never,
+      getMux: () => ({ sendProxyRequest, cancelProxyRequest: vi.fn(), activeRequestCount: () => 1 } as never),
+      getVerificationMux: () => ({ waitForResponseAuth: vi.fn(async () => signAuth()) } as never),
+      registerPaymentMux: vi.fn(),
+    });
+
+    const answer = await handler.sendRequest(peer, req);
+    expect(answer.statusCode).toBe(429);
+    expect(activeOneOffChannel).toBeNull();
+    await vi.waitFor(() => expect(inserted).toHaveLength(1));
+    expect(inserted[0]!.verified).toBe(true);
+    expect(inserted[0]!.verificationError).toBeNull();
+    expect(inserted[0]!.channelId).toBe('one-off-video-1');
   });
 });

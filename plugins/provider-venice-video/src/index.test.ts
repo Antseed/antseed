@@ -626,3 +626,28 @@ it('refuses a create the busy relay would refuse before payment, after the check
   expect((await running).statusCode).toBe(200);
   expect(provider.checkRequest!(create('b'))).toBeNull();
 });
+
+it('forwards the disconnect signal through buffered handleRequest to cancel a queued create', async () => {
+  let f1!: (response: Response) => void;
+  let f2!: (response: Response) => void;
+  const fetchMock = vi.fn()
+    .mockReturnValueOnce(new Promise<Response>((resolve) => { f1 = resolve; }))
+    .mockReturnValueOnce(new Promise<Response>((resolve) => { f2 = resolve; }));
+  vi.stubGlobal('fetch', fetchMock);
+  const provider = plugin.createProvider({ ...config, ANTSEED_MAX_CONCURRENCY: '2' }) as Provider;
+  const create = (id: string, buyer: string) => ({
+    ...request('/api/v1/video/queue', { model: 'wan-2.5', prompt: 'dance', duration: '5s' }, { 'x-antseed-buyer-peer-id': buyer }),
+    requestId: id,
+  });
+  const r1 = provider.handleRequest(create('r1', 'a'));
+  const r2 = provider.handleRequest(create('r2', 'b'));
+  await vi.waitFor(() => expect(fetchMock).toHaveBeenCalledTimes(2));
+  const ac = new AbortController();
+  const queued = provider.handleRequest(create('r3', 'c'), ac.signal);
+  ac.abort();
+  await expect(queued).rejects.toMatchObject({ name: 'AbortError' });
+  f1(Response.json({ model: 'wan-2.5', queue_id: 'q1' }));
+  f2(Response.json({ model: 'wan-2.5', queue_id: 'q2' }));
+  await Promise.all([r1, r2]);
+  expect(fetchMock).toHaveBeenCalledTimes(2);
+});

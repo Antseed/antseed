@@ -1,11 +1,9 @@
-import {
-  laneRefusalOf,
-  SellerLaneRefusalError,
-  type Provider,
-  type SerializedHttpRequest,
-  type SerializedHttpResponse,
-  type SerializedHttpResponseChunk,
-  type ProviderStreamCallbacks,
+import type {
+  Provider,
+  SerializedHttpRequest,
+  SerializedHttpResponse,
+  SerializedHttpResponseChunk,
+  ProviderStreamCallbacks,
 } from '@antseed/node';
 import type { AntAgentDefinition } from './loader.js';
 import type { AntAgentTool } from './tools.js';
@@ -224,9 +222,10 @@ export async function runAgentLoop(
   req: SerializedHttpRequest,
   resolve: AgentResolver,
   options?: AgentLoopOptions,
+  signal?: AbortSignal,
 ): Promise<SerializedHttpResponse> {
   const prepared = prepareBody(req, resolve);
-  if (!prepared) return inner.handleRequest(req);
+  if (!prepared) return inner.handleRequest(req, signal);
 
   const { agent, reqTag } = prepared;
   let { body } = prepared;
@@ -244,7 +243,7 @@ export async function runAgentLoop(
       body: encoder.encode(JSON.stringify(body)),
     };
 
-    const response = await inner.handleRequest(augReq);
+    const response = await inner.handleRequest(augReq, signal);
 
     let responseBody: Record<string, unknown>;
     try {
@@ -271,7 +270,7 @@ export async function runAgentLoop(
     ...req,
     body: encoder.encode(JSON.stringify(body)),
   };
-  const response = await inner.handleRequest(finalReq);
+  const response = await inner.handleRequest(finalReq, signal);
   try {
     const responseBody = JSON.parse(decoder.decode(response.body)) as Record<string, unknown>;
     const cleaned = stripInternalToolCalls(responseBody, format);
@@ -373,10 +372,7 @@ export async function runAgentLoopStream(
       };
       const response = await inner.handleRequest(augReqNonStream, callbacks.signal);
       if ((hadHeadersBeforeCall || startedWithSuccess) && response.statusCode >= 400) {
-        const lane = laneRefusalOf(response);
-        throw lane
-          ? new SellerLaneRefusalError(lane, `Agent follow-up refused by seller lane (${lane})`)
-          : new Error(`Agent follow-up failed with HTTP ${response.statusCode}`);
+        throw followUpError(response, 'Agent follow-up');
       }
       let responseBody: Uint8Array = response.body;
       try {
@@ -398,10 +394,7 @@ export async function runAgentLoopStream(
     // On the initial call when no 200 stream started (including held 429s or JSON 4xx errors), return as-is.
     if (streamResponse.statusCode >= 400) {
       if (hadHeadersBeforeCall || startedWithSuccess) {
-        const lane = laneRefusalOf(streamResponse);
-        throw lane
-          ? new SellerLaneRefusalError(lane, `Agent tool follow-up refused by seller lane (${lane})`)
-          : new Error(`Agent tool follow-up failed with HTTP ${streamResponse.statusCode}`);
+        throw followUpError(streamResponse, 'Agent tool follow-up');
       }
       return streamResponse;
     }
@@ -475,10 +468,7 @@ export async function runAgentLoopStream(
   });
   if (finalResponse.statusCode >= 400) {
     if (hadHeadersBeforeFinal || finalStartedWithSuccess) {
-      const lane = laneRefusalOf(finalResponse);
-      throw lane
-        ? new SellerLaneRefusalError(lane, `Agent final follow-up refused by seller lane (${lane})`)
-        : new Error(`Agent final follow-up failed with HTTP ${finalResponse.statusCode}`);
+      throw followUpError(finalResponse, 'Agent final follow-up');
     }
     return finalResponse;
   }
@@ -486,4 +476,27 @@ export async function runAgentLoopStream(
     callbacks.onResponseChunk({ requestId: req.requestId, data: new Uint8Array(0), done: true });
   }
   return finalResponse;
+}
+
+type LaneRefusal = 'warm_full' | 'cold_full';
+
+/** Local lane-refusal lookup matching `@antseed/node` without requiring new runtime exports across its peer range. */
+function laneRefusalOfResponse(response: SerializedHttpResponse): LaneRefusal | null {
+  if (response.statusCode !== 429) return null;
+  for (const [name, value] of Object.entries(response.headers ?? {})) {
+    if (name.toLowerCase() !== 'x-antseed-lane-refusal') continue;
+    const lane = value.trim().toLowerCase();
+    return lane === 'warm_full' || lane === 'cold_full' ? lane : null;
+  }
+  return null;
+}
+
+/** Matches `@antseed/node`'s `sellerLaneRefusalErrorOf` by `name` + `laneRefusal` without hard runtime imports. */
+function followUpError(response: SerializedHttpResponse, label: string): Error {
+  const lane = laneRefusalOfResponse(response);
+  if (!lane) return new Error(`${label} failed with HTTP ${response.statusCode}`);
+  const err = new Error(`${label} refused by seller lane (${lane})`) as Error & { laneRefusal: LaneRefusal };
+  err.name = 'SellerLaneRefusalError';
+  err.laneRefusal = lane;
+  return err;
 }

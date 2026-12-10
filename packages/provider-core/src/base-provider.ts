@@ -159,36 +159,20 @@ export class BaseProvider implements Provider {
   }
 
   async handleRequest(req: SerializedHttpRequest, signal?: AbortSignal): Promise<SerializedHttpResponse> {
-    this._activeCount++;
-    try {
-      const responsePromise = new Promise<SerializedHttpResponse>((resolve, reject) => {
-        this._pending.set(req.requestId, {
-          resolve,
-          reject,
-          responseStart: null,
-          streamChunks: [],
-        });
-      });
-      responsePromise.catch(() => {});
-
-      await this._relay.handleRequest(req, signal);
-
-      return await responsePromise;
-    } catch (err) {
-      const entry = this._pending.get(req.requestId);
-      if (entry) {
-        this._pending.delete(req.requestId);
-        entry.reject(err instanceof Error ? err : new Error(String(err)));
-      }
-      throw err;
-    } finally {
-      this._activeCount--;
-    }
+    return this._runRelayRequest(req, signal);
   }
 
   async handleRequestStream(
     req: SerializedHttpRequest,
     callbacks: ProviderStreamCallbacks,
+  ): Promise<SerializedHttpResponse> {
+    return this._runRelayRequest(req, callbacks.signal, callbacks);
+  }
+
+  private async _runRelayRequest(
+    req: SerializedHttpRequest,
+    signal?: AbortSignal,
+    streamCallbacks?: ProviderStreamCallbacks,
   ): Promise<SerializedHttpResponse> {
     this._activeCount++;
     try {
@@ -198,12 +182,13 @@ export class BaseProvider implements Provider {
           reject,
           responseStart: null,
           streamChunks: [],
-          streamCallbacks: callbacks,
+          ...(streamCallbacks ? { streamCallbacks } : {}),
         });
       });
+      // The pending promise may reject in catch before we await it if _relay.handleRequest throws.
       responsePromise.catch(() => {});
 
-      await this._relay.handleRequest(req, callbacks.signal);
+      await this._relay.handleRequest(req, signal);
 
       return await responsePromise;
     } catch (err) {

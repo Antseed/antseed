@@ -929,6 +929,92 @@ describe('SellerLanes', () => {
         vi.useRealTimers();
       }
     });
+
+    it('excludes service-blocked waiters from another service\'s global cold wait estimate and lets it take its freed slot', async () => {
+      vi.useFakeTimers();
+      try {
+        const lanes = new SellerLanes(4);
+        // Push mu up to ~2800ms via 2xx completions so pos=2 would exceed the 2400ms non-empty threshold.
+        for (let i = 0; i < 6; i += 1) {
+          const s = now(lanes.acquire(cold(`cal-${i}`)));
+          vi.advanceTimersByTime(3000);
+          lanes.release(s, 200);
+        }
+        expect(lanes.mu).toBeGreaterThan(2600);
+        // Cap model-a at 2 (without touching global cap 4).
+        lanes.upstreamStatus(429, { service: 'model-a', sharedCapacity: false });
+        lanes.upstreamStatus(429, { service: 'model-a', sharedCapacity: false });
+        expect(lanes.cap).toBe(4);
+        expect(lanes.serviceCap('model-a')).toBe(2);
+
+        // Fill all 4 global slots: 2 active model-a (at its cap) + 2 active model-b.
+        const a1 = now(lanes.acquire({ ...cold('a1'), service: 'model-a' }));
+        const a2 = now(lanes.acquire({ ...cold('a2'), service: 'model-a' }));
+        const b1 = now(lanes.acquire({ ...cold('b1'), service: 'model-b' }));
+        const b2 = now(lanes.acquire({ ...cold('b2'), service: 'model-b' }));
+        expect([a1, a2, b1, b2].every((x) => x.admitted)).toBe(true);
+
+        // model-a queues 1 cold waiter (blocked by model-a's cap of 2).
+        const waitA = waits(lanes.acquire({ ...cold('aq'), service: 'model-a' }));
+        expect(lanes.queued).toBe(1);
+
+        // model-b must NOT treat model-a's service-blocked waiter as ahead of it in preflight or admission.
+        expect(lanes.wouldRefuseCold('bq', 'model-b')).toBe(false);
+        const waitB = waits(lanes.acquire({ ...cold('bq'), service: 'model-b' }));
+        expect(lanes.queued).toBe(2);
+
+        // Releasing a model-b slot hands it immediately to model-b (skipping still-capped model-a).
+        lanes.release(b1, 200);
+        expect(await waitB).toMatchObject({ admitted: true });
+        expect(lanes.queued).toBe(1);
+        lanes.release(a1, 200);
+        expect(await waitA).toMatchObject({ admitted: true });
+        lanes.release(a2, 200);
+        lanes.release(b2, 200);
+        lanes.close();
+      } finally {
+        vi.useRealTimers();
+      }
+    });
+
+    it('matches acquire when a service cap raise is due while global slots are full', async () => {
+      vi.useFakeTimers();
+      try {
+        const lanes = new SellerLanes(10);
+        // Push mu to ~4600ms so a service cap of 3 (slotMs=1533, coldStepMs=3066 > 3000) would refuse if full.
+        for (let i = 0; i < 8; i += 1) {
+          const s = now(lanes.acquire(cold(`cal-${i}`)));
+          vi.advanceTimersByTime(5000);
+          lanes.release(s, 200);
+        }
+        expect(lanes.mu).toBeGreaterThan(4400);
+        // Cut model-a's per-service cap down to 2 (leaving global cap at 10).
+        for (let i = 0; i < 6; i += 1) lanes.upstreamStatus(429, { service: 'model-a', sharedCapacity: false });
+        expect(lanes.cap).toBe(10);
+        expect(lanes.serviceCap('model-a')).toBe(2);
+
+        // Fill all 10 global slots (2 model-a + 8 model-b) and enqueue 1 model-a cold waiter.
+        const aSlots = [
+          now(lanes.acquire({ ...cold('a1'), service: 'model-a' })),
+          now(lanes.acquire({ ...cold('a2'), service: 'model-a' })),
+        ];
+        const bSlots = Array.from({ length: 8 }, (_, i) => now(lanes.acquire({ ...cold(`b${i}`), service: 'model-b' })));
+        expect([...aSlots, ...bSlots].every((s) => s.admitted)).toBe(true);
+        const aq = waits(lanes.acquire({ ...cold('aq'), service: 'model-a' }));
+        expect(lanes.queued).toBe(1);
+
+        // Advance 15 s so model-a is eligible to raise from 2 -> 3, while global slots remain 10/10 full
+        // (so _fill drains 0 waiters and model-a stays at 2/3 active).
+        vi.advanceTimersByTime(15_000);
+        expect(lanes.wouldRefuseCold('buyer-2', 'model-a')).toBe(false);
+        const a2 = lanes.acquire({ ...cold('buyer-2'), service: 'model-a' });
+        expect(a2).toBeInstanceOf(Promise);
+        lanes.close();
+        await Promise.all([aq, a2]);
+      } finally {
+        vi.useRealTimers();
+      }
+    });
   });
 
   describe('cancellation while queued', () => {

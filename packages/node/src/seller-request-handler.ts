@@ -1127,6 +1127,8 @@ export class SellerRequestHandler {
       const isDownload = videoRoute?.action === 'retrieve' && request.headers[VIDEO_DOWNLOAD_STREAM_HEADER] === VIDEO_DOWNLOAD_STREAM_VERSION;
       let downloadHash: ReturnType<typeof createStreamingResponseHash> | undefined;
       let heldDoneChunkData: Uint8Array | null = null;
+      /** Exposed bytes already sent on a non-download stream, so a mid-stream failure signs the full wire body. */
+      const sentStreamChunks: Uint8Array[] = [];
       /** The last two bytes streamed to the buyer (LF is 10): whether a cut stream left a line or an event open. */
       let streamTail: number[] = [10, 10];
       let responseStartedAt = startTime;
@@ -1194,6 +1196,10 @@ export class SellerRequestHandler {
               statusCode = streamResponseStart.statusCode;
               streamAuthStatusCode = streamResponseStart.statusCode;
               streamAuthHeaders = { ...streamResponseStart.headers };
+              if (!isDownload && streamResponseStart.body?.byteLength) {
+                sentStreamChunks.push(streamResponseStart.body);
+                streamTail = [...streamTail, ...streamResponseStart.body.subarray(-2)].slice(-2);
+              }
               mux.sendProxyResponse(streamResponseStart);
             },
             onResponseChunk: (chunk) => {
@@ -1208,7 +1214,10 @@ export class SellerRequestHandler {
                 heldDoneChunkData = chunk.data;
                 return;
               }
-              if (chunk.data.byteLength > 0) streamTail = [...streamTail, ...chunk.data.subarray(-2)].slice(-2);
+              if (chunk.data.byteLength > 0) {
+                sentStreamChunks.push(chunk.data);
+                streamTail = [...streamTail, ...chunk.data.subarray(-2)].slice(-2);
+              }
               mux.sendProxyChunk(chunk);
               // A provider that awaits this stops reading its upstream while the buyer is behind.
               return mux.whenWritable();
@@ -1336,11 +1345,14 @@ export class SellerRequestHandler {
               done: true,
             });
             if (streamAuthHeaders !== null) {
+              const signedBody = sentStreamChunks.length > 0
+                ? concatBytes([...sentStreamChunks, errorFrame])
+                : errorFrame;
               responseForAuth = {
                 requestId: request.requestId,
                 statusCode: streamAuthStatusCode,
                 headers: streamAuthHeaders,
-                body: errorFrame,
+                body: signedBody,
               };
             }
           } else {
@@ -2207,7 +2219,7 @@ export class SellerRequestHandler {
       const whole = mode === 'held' || heldRateLimit ? withoutStreamingMarker(response) : response;
       return withExposedBody(request, withHeaders(whole), sellerCost);
     }
-    const response = withHeaders(await provider.handleRequest(request));
+    const response = withHeaders(await provider.handleRequest(request, streamCallbacks?.signal));
     return isDownload ? response : withExposedBody(request, response, sellerCost);
   }
 

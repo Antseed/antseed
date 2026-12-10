@@ -6,7 +6,7 @@ import { SellerLaneRefusalError } from '../src/health/self-health-error.js';
 import { ConnectionState } from '../src/types/connection.js';
 import type { SerializedHttpRequest, SerializedHttpResponse } from '../src/types/http.js';
 import type { Provider, ProviderStreamCallbacks } from '../src/interfaces/seller-provider.js';
-import { decodeHttpResponse, encodeHttpRequest } from '../src/proxy/request-codec.js';
+import { decodeHttpResponse, decodeHttpResponseChunk, encodeHttpRequest } from '../src/proxy/request-codec.js';
 import { decodeFrame } from '../src/p2p/message-protocol.js';
 import { CONNECTION_CAPABILITY_RESPONSE_AUTH_V1, MessageType, PAYMENT_CODE_CHANNEL_EXHAUSTED, type ResponseAuthPayload } from '../src/types/protocol.js';
 import { identityFromPrivateKeyHex } from '../src/p2p/identity.js';
@@ -1471,16 +1471,22 @@ describe('response auth for a lane refusal before payment', () => {
     releaseWait?.();
   });
 
-  it('terminates a started stream on mid-stream SellerLaneRefusalError without emitting provider:failure or recording servicePerformance', async () => {
+  it('terminates a started stream on mid-stream SellerLaneRefusalError, signs all sent bytes plus the error frame, and skips provider:failure/servicePerformance', async () => {
     const provider = makeProvider(1, 1, { name: 'p', services: ['test-model'] });
     const events: string[] = [];
     const recordPerf = vi.fn();
+    const prefix = new TextEncoder().encode('event: message_start\ndata: {"type":"message_start"}\n\n');
     provider.handleRequestStream = vi.fn(async (req, callbacks) => {
       callbacks.onResponseStart({
         requestId: req.requestId,
         statusCode: 200,
         headers: { 'content-type': 'text/event-stream' },
         body: new Uint8Array(0),
+      });
+      callbacks.onResponseChunk({
+        requestId: req.requestId,
+        data: prefix,
+        done: false,
       });
       throw new SellerLaneRefusalError('cold_full', 'Agent tool follow-up refused by seller lane (cold_full)');
     });
@@ -1491,15 +1497,81 @@ describe('response auth for a lane refusal before payment', () => {
       emit: (event: string) => { events.push(event); return true; },
     });
     const frames: Uint8Array[] = [];
-    const conn = makeConn(frames);
+    const conn = { ...makeConn(frames), hasRemoteCapability: (c: string) => c === CONNECTION_CAPABILITY_RESPONSE_AUTH_V1 };
     const { mux } = handler.handleConnection(conn, buyer, { sendNeedAuth: vi.fn(), sendPaymentRequired: vi.fn() } as any, new VerificationMux(conn));
     await mux.handleFrame({ type: MessageType.HttpRequest, messageId: 1, payload: encodeHttpRequest(request) });
-    const types = frames.map((f) => decodeFrame(f)!.message.type);
-    expect(types).toContain(MessageType.HttpResponse);
-    expect(types).toContain(MessageType.HttpResponseChunk);
-    expect(types).toContain(MessageType.HttpResponseEnd);
+
+    // Reconstruct the exact streamed response as the buyer does and verify the ResponseAuth receipt against it.
+    let startResp: SerializedHttpResponse | null = null;
+    const chunks: Uint8Array[] = [];
+    const buyerMux = new VerificationMux({ send: () => {} } as any);
+    const authPromise = buyerMux.waitForResponseAuth(request.requestId, 100);
+    for (const frame of frames) {
+      const { message } = decodeFrame(frame)!;
+      if (message.type === MessageType.HttpResponse) {
+        startResp = decodeHttpResponse(message.payload);
+      } else if (message.type === MessageType.HttpResponseChunk || message.type === MessageType.HttpResponseEnd) {
+        const chunk = decodeHttpResponseChunk(message.payload);
+        if (chunk.data.length > 0) chunks.push(chunk.data);
+      } else if (message.type === MessageType.VerificationResponseAuth) {
+        await buyerMux.handleFrame(message);
+      }
+    }
+    const auth = await authPromise;
+    expect(startResp).not.toBeNull();
+    const reconstructedBody = Buffer.concat(chunks.map((c) => Buffer.from(c)));
+    expect(reconstructedBody.toString('utf8')).toContain('event: message_start');
+    expect(reconstructedBody.toString('utf8')).toContain('event: error');
+    const verified = verifyResponseAuth(auth, {
+      request,
+      response: { ...startResp!, body: new Uint8Array(reconstructedBody) },
+      buyerPeerId: buyer,
+      sellerPeerId: seller.peerId,
+      advertisedService: 'test-model',
+      channelId: null,
+    });
+    expect(verified).toEqual({ valid: true });
     expect(events).not.toContain('provider:failure');
     expect(recordPerf).not.toHaveBeenCalled();
+  });
+
+  it('forwards the buyer disconnect signal to buffered-only providers without handleRequestStream', async () => {
+    const provider = makeProvider(1, 1, { name: 'buffered', services: ['test-model'] });
+    delete provider.handleRequestStream;
+    const events: string[] = [];
+    let observedSignal: AbortSignal | undefined;
+    provider.handleRequest = vi.fn(async (_req, signal) => {
+      observedSignal = signal;
+      await new Promise<void>((_, reject) => {
+        signal?.addEventListener('abort', () => {
+          const err = new Error('Request cancelled: buyer disconnected');
+          err.name = 'AbortError';
+          reject(err);
+        }, { once: true });
+      });
+      return { requestId: request.requestId, statusCode: 200, headers: {}, body: new Uint8Array(0) };
+    });
+    const handler = new SellerRequestHandler({
+      identity: seller, providers: [provider], sellerPaymentManager: null,
+      sessionTracker: null, channelsClient: null, announcer: null,
+      emit: (event: string) => { events.push(event); return true; },
+    });
+    const frames: Uint8Array[] = [];
+    const listeners = new Set<(state: ConnectionState) => void>();
+    const conn: any = {
+      ...makeConn(frames),
+      state: ConnectionState.Authenticated,
+      on: (event: string, fn: (state: ConnectionState) => void) => { if (event === 'stateChange') listeners.add(fn); },
+      off: (event: string, fn: (state: ConnectionState) => void) => { if (event === 'stateChange') listeners.delete(fn); },
+    };
+    const { mux } = handler.handleConnection(conn, buyer, { sendNeedAuth: vi.fn(), sendPaymentRequired: vi.fn() } as any, new VerificationMux(conn));
+    const pending = mux.handleFrame({ type: MessageType.HttpRequest, messageId: 1, payload: encodeHttpRequest(request) });
+    await vi.waitFor(() => expect(observedSignal).toBeDefined());
+    conn.state = ConnectionState.Closed;
+    for (const fn of [...listeners]) fn(ConnectionState.Closed);
+    await pending;
+    expect(observedSignal!.aborted).toBe(true);
+    expect(events).not.toContain('provider:failure');
   });
 
   it('exits cleanly on buyer disconnect AbortError even after onResponseStart without emitting provider:failure or recording servicePerformance', async () => {

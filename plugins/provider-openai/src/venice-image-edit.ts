@@ -6,7 +6,7 @@ import type {
   SerializedHttpResponse,
 } from '@antseed/node';
 import { requestBodyFields } from '@antseed/node';
-import { getHeader, openAiError, withPinnedUpstreamModel } from '@antseed/provider-core';
+import { buyerDisconnectedError, getHeader, openAiError, withPinnedUpstreamModel } from '@antseed/provider-core';
 
 const OPENAI_IMAGE_EDIT_PATH = '/v1/images/edits';
 const VENICE_IMAGE_EDIT_PATH = '/v1/image/edit';
@@ -309,22 +309,14 @@ export class VeniceImageEditProvider implements Provider {
   }
 
   async handleRequest(request: SerializedHttpRequest, signal?: AbortSignal): Promise<SerializedHttpResponse> {
-    if (signal?.aborted) {
-      const err = new Error('Request cancelled: buyer disconnected');
-      err.name = 'AbortError';
-      throw err;
-    }
+    if (signal?.aborted) throw buyerDisconnectedError();
     if (!isImageEditRequest(request)) {
       return this.delegate.handleRequest(request, signal);
     }
 
     const result = await adaptRequest(request, this.editModelMap);
     if ('response' in result) return result.response;
-    if (signal?.aborted) {
-      const err = new Error('Request cancelled: buyer disconnected');
-      err.name = 'AbortError';
-      throw err;
-    }
+    if (signal?.aborted) throw buyerDisconnectedError();
     const response = await this.delegate.handleRequest(result.adapted, signal);
     return adaptResponse(response);
   }

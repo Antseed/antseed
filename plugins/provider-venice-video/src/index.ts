@@ -517,7 +517,7 @@ const plugin: AntseedProviderPlugin = {
       const headers = Object.fromEntries(Object.entries(response.headers).filter(([key]) => key.toLowerCase() !== 'content-length'));
       return { ...response, headers, body: Buffer.from(JSON.stringify(rest)) };
     };
-    const handleRequest: Provider['handleRequest'] = (request) => handleCreate(request);
+    const handleRequest: Provider['handleRequest'] = handleCreate;
 
     const streamUpstream = createVideoResponseStreamer(maxDownloads);
 

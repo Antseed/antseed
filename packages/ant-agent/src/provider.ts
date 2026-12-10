@@ -52,8 +52,8 @@ export class AntAgentProvider implements Provider {
     return prepared ? inner.checkRequest(prepared) : refused;
   }
 
-  async handleRequest(req: SerializedHttpRequest): Promise<SerializedHttpResponse> {
-    return runAgentLoop(this._inner, req, this._resolve, this._options);
+  async handleRequest(req: SerializedHttpRequest, signal?: AbortSignal): Promise<SerializedHttpResponse> {
+    return runAgentLoop(this._inner, req, this._resolve, this._options, signal);
   }
 
   get handleRequestStream():

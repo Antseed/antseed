@@ -1,24 +1,22 @@
 import type { TokenProvider } from '@antseed/node';
 import type { ProviderRequestRefusal, SerializedHttpRequest, SerializedHttpResponse, SerializedHttpResponseChunk } from '@antseed/node';
-import {
-  ANTSEED_STREAMING_RESPONSE_HEADER,
-  LANE_REFUSAL_HEADER,
-  SELLER_BUSY_CODE,
-  StreamOutcome,
-  buildSellerBusyResponse,
-} from '@antseed/node';
+import { ANTSEED_STREAMING_RESPONSE_HEADER } from '@antseed/node';
 import { swapAuthHeader, validateRequestService } from './auth-swap.js';
 import Bottleneck from 'bottleneck';
 import { stripRelayRequestHeaders, stripRelayResponseHeaders } from './http-headers.js';
 import { pinnedUpstreamModel } from './pinned-upstream-model.js';
 import { serviceAliasKey } from './service-alias.js';
 import {
+  LANE_REFUSAL_HEADER,
+  SELLER_BUSY_CODE,
   SellerLanes,
   promptBoundaries,
   sellerLanesFromEnv,
   type LaneAdmission,
+  type LaneRefusal,
   type PromptBoundaries,
 } from './seller-lanes.js';
+import { SseErrorDetector } from './sse-error.js';
 
 export const DEFAULT_HTTP_TIMEOUT_MS = 5 * 60_000;
 
@@ -399,7 +397,7 @@ export class HttpRelay {
     const prepared = prepareRequest ? prepareRequest(request) : request;
     if (!prepared) return null;
     const preparedBody = new JsonBody(prepared);
-    const preparedService = service || (lanes.hasServiceCaps ? serviceOfRequest(prepared, preparedBody) : '');
+    const preparedService = headerService || (lanes.hasServiceCaps ? serviceOfRequest(prepared, preparedBody) : '');
     if (preparedService !== service && !lanes.wouldRefuseCold(buyer, preparedService)) return null;
     const warmKey = laneWarmKeyOf(buyer, prepared, this._config.laneWarmScope);
     if (warmKey && lanes.classify(warmKey, lanePromptOf(prepared, preparedBody)).warm) return null;
@@ -452,7 +450,7 @@ export class HttpRelay {
       if (!laneAdmission.admitted) {
         if ('cancelled' in laneAdmission) throw buyerDisconnectedError();
         this._logLanes(lanes);
-        this._callbacks.onResponse(buildSellerBusyResponse(request.requestId, laneAdmission.refusal));
+        this._callbacks.onResponse(sellerBusyResponse(request.requestId, laneAdmission.refusal));
         return;
       }
     } else if (this._activeCount >= this._config.maxConcurrency) {
@@ -506,10 +504,11 @@ export class HttpRelay {
           // Only the answer the buyer gets tells the lanes the upstream is busy: one that failed over did not.
           // Scope overload shedding and cap reductions to this service on multi-service relays or when any
           // service-scoped fallback exists; only cut the relay-wide limit when capacity is purely shared.
-          const sharedCapacity = upstream.services === null
-            && this._config.allowedServices.length <= 1
-            && this._upstreams.every((u) => u.services === null);
-          lanes?.upstreamStatus(attempt.response.status, { service, sharedCapacity });
+          if (lanes && (attempt.response.status === 429 || attempt.response.status === 503)) {
+            const sharedCapacity = this._config.allowedServices.length <= 1
+              && this._upstreams.every((u) => u.services === null);
+            lanes.upstreamStatus(attempt.response.status, { service, sharedCapacity });
+          }
           // A stream the upstream cut or ended with an SSE error is neither a completed prompt nor a service time.
           if (await this._deliver(request, attempt)) {
             deliveredStatus = attempt.response.status;
@@ -873,8 +872,8 @@ export class HttpRelay {
       /** The last two bytes streamed (LF is 10): whether a cut stream left a line or an event open. */
       let tail: number[] = [10, 10];
       let completed = true;
-      const streamOutcome = this._lanes && fetchResponse.status >= 200 && fetchResponse.status < 300
-        ? new StreamOutcome()
+      const streamError = this._lanes && fetchResponse.status >= 200 && fetchResponse.status < 300
+        ? new SseErrorDetector()
         : null;
       try {
         while (true) {
@@ -882,7 +881,7 @@ export class HttpRelay {
           if (done) break;
           attempt.refreshTimeout();
           totalStreamBytes += value.byteLength;
-          streamOutcome?.observe(value);
+          streamError?.observe(value);
           if (value.byteLength > 0) tail = [...tail, ...value.subarray(-2)].slice(-2);
           // Waiting here leaves the rest of the stream with the upstream instead of in memory.
           const delivered = this._callbacks.onResponseChunk?.({
@@ -909,7 +908,7 @@ export class HttpRelay {
           done: false,
         });
       }
-      streamOutcome?.finish();
+      streamError?.finish();
       if (totalStreamBytes < 300) {
         // Never the stream itself: a seller's logs hold no part of an answer.
         let model = 'unknown';
@@ -922,7 +921,7 @@ export class HttpRelay {
         data: new Uint8Array(0),
         done: true,
       });
-      return completed && !streamOutcome?.failed;
+      return completed && !streamError?.failed;
     } else {
       // Complete response
       const body = attempt.body ?? await readUpstreamBody(attempt);
@@ -986,7 +985,20 @@ function isStreamingAttempt({ response, headers }: UpstreamAttempt): boolean {
 
 const LANE_BUSY_MESSAGE = 'Max concurrency reached';
 
-function buyerDisconnectedError(): Error {
+/** Local lane-busy response matching `@antseed/node`'s `buildSellerBusyResponse` (keeps peer compatibility). */
+function sellerBusyResponse(requestId: string, refusal: LaneRefusal): SerializedHttpResponse {
+  return {
+    requestId,
+    statusCode: 429,
+    headers: { 'content-type': 'application/json', [LANE_REFUSAL_HEADER]: refusal },
+    body: new TextEncoder().encode(JSON.stringify({
+      error: { type: SELLER_BUSY_CODE, code: SELLER_BUSY_CODE, message: LANE_BUSY_MESSAGE },
+    })),
+  };
+}
+
+/** Named cancellation error thrown when a buyer disconnects before upstream work begins. */
+export function buyerDisconnectedError(): Error {
   const err = new Error('Request cancelled: buyer disconnected');
   err.name = 'AbortError';
   return err;
@@ -1051,14 +1063,17 @@ class JsonBody {
   }
 }
 
-/** Lowercase service named by a JSON/multipart body or `x-antseed-service` header, or '' when there is none. */
+/**
+ * Canonical lowercase service key for lane admission, overload feedback, and upstream candidate routing.
+ * Prefers the trusted `x-antseed-service` header stamped by the seller so preflight and dispatch always
+ * use the same advertised service even after plugin model rewrites; falls back to the body when absent.
+ */
 function serviceOfRequest(request: SerializedHttpRequest, jsonBody: JsonBody): string {
   const fromHeader = getHeader(request.headers, 'x-antseed-service').trim().toLowerCase();
-  if (request.method === 'GET' || request.method === 'HEAD') return fromHeader;
+  if (fromHeader) return fromHeader;
+  if (request.method === 'GET' || request.method === 'HEAD') return '';
   const contentType = getHeader(request.headers, 'content-type');
   if (/^multipart\/form-data/i.test(contentType.trim())) {
-    // The header wins, so an image-bearing body is only scanned without one.
-    if (fromHeader) return fromHeader;
     const fields = readMultipartTextFields(request.body, contentType, ['service', 'model']);
     return (fields.get('service') || fields.get('model') || '').trim().toLowerCase();
   }
@@ -1066,9 +1081,9 @@ function serviceOfRequest(request: SerializedHttpRequest, jsonBody: JsonBody): s
     const decoded = jsonBody.read() as Record<string, unknown> | null;
     const rawService = typeof decoded?.service === 'string' ? decoded.service.trim() : '';
     const rawModel = typeof decoded?.model === 'string' ? decoded.model.trim() : '';
-    return (rawService || rawModel).toLowerCase() || fromHeader;
+    return (rawService || rawModel).toLowerCase();
   } catch {
-    return fromHeader;
+    return '';
   }
 }
 

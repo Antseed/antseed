@@ -345,8 +345,7 @@ function prepareRequestBody(
     // key or a header the request goes out with none, as it would to the backend
     // directly.
     const promptCacheKey = typeof parsed.prompt_cache_key === 'string' ? parsed.prompt_cache_key.trim() : '';
-    const clientSessionId = getHeader(request.headers, SESSION_ID_HEADER).trim()
-      || getHeader(request.headers, CLIENT_SESSION_ID_HEADER).trim();
+    const clientSessionId = effectiveCacheSession(request.headers) ?? '';
     const sessionFromCacheKey = promptCacheKey.length > 0 && clientSessionId.length === 0;
     const movedInstructions = normalizeInput(parsed, clientSessionId.length > 0 || promptCacheKey.length > 0);
     // A blank session header the key replaces goes too.
@@ -354,6 +353,10 @@ function prepareRequestBody(
       ? withoutHeaders(request.headers, CLIENT_STREAM_REQUESTED_HEADER, SESSION_ID_HEADER, CLIENT_SESSION_ID_HEADER)
       : withoutHeaders(request.headers, CLIENT_STREAM_REQUESTED_HEADER);
     if (sessionFromCacheKey) headers[SESSION_ID_HEADER] = promptCacheKey;
+    // Preserve the advertised service alias for lane keying when no seller header was stamped (e.g. health probes).
+    if (typeof requestedService === 'string' && requestedService.trim().length > 0 && !getHeader(headers, 'x-antseed-service').trim()) {
+      headers['x-antseed-service'] = requestedService.trim();
+    }
 
     return {
       request: {
@@ -782,12 +785,12 @@ class OpenAIResponsesProvider implements Provider {
     });
   }
 
-  async handleRequest(req: SerializedHttpRequest): Promise<SerializedHttpResponse> {
+  async handleRequest(req: SerializedHttpRequest, signal?: AbortSignal): Promise<SerializedHttpResponse> {
     const prepared = this.prepareRequest(req);
     if ('response' in prepared) {
       return prepared.response;
     }
-    return finishResponse(await this.inner.handleRequest(prepared.request), prepared);
+    return finishResponse(await this.inner.handleRequest(prepared.request, signal), prepared);
   }
 
   async handleRequestStream(

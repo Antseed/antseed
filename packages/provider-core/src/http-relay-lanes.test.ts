@@ -1,5 +1,13 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { LANE_REFUSAL_HEADER as NODE_LANE_REFUSAL_HEADER, SELLER_BUSY_CODE as NODE_SELLER_BUSY_CODE, type SerializedHttpRequest, type SerializedHttpResponse } from '@antseed/node';
+import {
+  LANE_REFUSAL_HEADER as NODE_LANE_REFUSAL_HEADER,
+  SELLER_BUSY_CODE as NODE_SELLER_BUSY_CODE,
+  buildSellerBusyResponse as nodeBuildSellerBusyResponse,
+  type SerializedHttpRequest,
+  type SerializedHttpResponse,
+} from '@antseed/node';
+import { readdirSync, readFileSync } from 'node:fs';
+import { fileURLToPath } from 'node:url';
 import { BaseProvider } from './base-provider.js';
 import { HttpRelay, type RelayConfig } from './http-relay.js';
 import { LANE_REFUSAL_HEADER, SELLER_BUSY_CODE, promptBoundaries, type SellerLanes } from './seller-lanes.js';
@@ -57,9 +65,44 @@ describe('HttpRelay with seller lanes', () => {
     return { relay, responses, first, finish };
   }
 
-  it('shares its lane constants with the node, which passes its refusals on', () => {
+  it('shares its lane constants and busy response shape with the node without requiring new node runtime exports', async () => {
     expect(LANE_REFUSAL_HEADER).toBe(NODE_LANE_REFUSAL_HEADER);
     expect(SELLER_BUSY_CODE).toBe(NODE_SELLER_BUSY_CODE);
+    const { relay, responses, first, finish } = await busyRelay();
+    await relay.handleRequest(chat('shape', 'b'));
+    expect(responses.find((r) => r.requestId === 'shape')).toEqual(nodeBuildSellerBusyResponse('shape', 'cold_full'));
+    finish(json(200));
+    await first;
+    // Peer compatibility: provider-core must not import newly added runtime symbols from @antseed/node.
+    const srcDir = fileURLToPath(new URL('.', import.meta.url));
+    const forbiddenNewNodeExports = new Set([
+      'LANE_REFUSAL_HEADER',
+      'SELLER_BUSY_CODE',
+      'buildSellerBusyResponse',
+      'laneRefusalOf',
+      'parseLaneRefusalHeader',
+      'SellerLaneRefusalError',
+      'sellerLaneRefusalErrorOf',
+      'StreamOutcome',
+    ]);
+    const laneTouchedFiles = new Set(['index.ts', 'http-relay.ts', 'http-headers.ts', 'seller-lanes.ts', 'sse-error.ts', 'base-provider.ts']);
+    for (const file of readdirSync(srcDir)) {
+      if (!file.endsWith('.ts') || file.endsWith('.test.ts')) continue;
+      const src = readFileSync(fileURLToPath(new URL(`./${file}`, import.meta.url)), 'utf8');
+      const runtimeStatements = [...src.matchAll(/^(?:import|export)\s+(?!type\b)[^;]*?from\s+['"]@antseed\/node['"]/gm)];
+      for (const match of runtimeStatements) {
+        const named = match[0].match(/\{([^}]+)\}/);
+        expect(named, `${file} has non-named runtime import from @antseed/node: ${match[0]}`).not.toBeNull();
+        for (const sym of named![1]!.split(',').map((s) => s.trim()).filter(Boolean)) {
+          if (sym.startsWith('type ')) continue;
+          const clean = sym.split(/\s+as\s+/)[0]!.trim();
+          expect(forbiddenNewNodeExports.has(clean), `${file} imports newly added runtime symbol ${clean} from @antseed/node`).toBe(false);
+          if (laneTouchedFiles.has(file)) {
+            expect(clean, `${file} imports unexpected runtime symbol ${clean} from @antseed/node`).toBe('ANTSEED_STREAMING_RESPONSE_HEADER');
+          }
+        }
+      }
+    }
   });
 
   it('refuses a cold request at the limit with a seller-busy 429 that names the lane and has no retry-after', async () => {
@@ -409,5 +452,56 @@ describe('HttpRelay with seller lanes', () => {
     expect(lanesOf(relaySingle).serviceCap('model-a')).toBe(2);
     expect(lanesOf(relaySingle).serviceCap('model-b')).toBe(4);
     expect(relaySingle.checkRequest(reqFor('b-still-ok', 'buyer-2', 'model-b'))).toBeNull();
+  });
+
+  it('uses the same canonical advertised service key in preflight and dispatch even when a wrapper rewrites body.model', async () => {
+    const responses: SerializedHttpResponse[] = [];
+    const relay = new HttpRelay(config({
+      maxConcurrency: 4,
+      allowedServices: ['alias-a', 'model-b'],
+      serviceRewriteMap: { 'alias-a': 'upstream-a' },
+    }), { onResponse: (r) => responses.push(r) });
+    const rewritten = (request: SerializedHttpRequest): SerializedHttpRequest => ({
+      ...request,
+      body: new TextEncoder().encode(JSON.stringify({ model: 'upstream-a', messages: [{ role: 'user', content: 'hi' }] })),
+    });
+    const aliasReq = (requestId: string, buyer: string): SerializedHttpRequest => ({
+      requestId,
+      method: 'POST',
+      path: '/v1/chat/completions',
+      headers: { 'content-type': 'application/json', 'x-antseed-buyer-peer-id': buyer, 'x-antseed-service': 'alias-a' },
+      body: new TextEncoder().encode(JSON.stringify({ model: 'alias-a', messages: [{ role: 'user', content: 'hi' }] })),
+    });
+
+    // Cut alias-a's per-service cap down to 2 via two 429s (while relay-wide cap stays 4).
+    fetchMock.mockResolvedValueOnce(json(429)).mockResolvedValueOnce(json(429));
+    await relay.handleRequest(rewritten(aliasReq('cut1', 'b0')));
+    await relay.handleRequest(rewritten(aliasReq('cut2', 'b0')));
+    expect(lanesOf(relay).cap).toBe(4);
+    expect(lanesOf(relay).serviceCap('alias-a')).toBe(2);
+
+    // Fill alias-a's 2 active slots + 1 cold waiter so alias-a's cold gate is full (with 2 relay-wide slots still free).
+    let finish1!: (r: Response) => void;
+    let finish2!: (r: Response) => void;
+    fetchMock
+      .mockReturnValueOnce(new Promise<Response>((resolve) => { finish1 = resolve; }))
+      .mockReturnValueOnce(new Promise<Response>((resolve) => { finish2 = resolve; }));
+    const a1 = relay.handleRequest(rewritten(aliasReq('a1', 'b1')));
+    const a2 = relay.handleRequest(rewritten(aliasReq('a2', 'b2')));
+    await vi.waitFor(() => expect(fetchMock).toHaveBeenCalledTimes(4));
+    const aQueued = relay.handleRequest(rewritten(aliasReq('a-q', 'b3')));
+    expect(lanesOf(relay).queued).toBe(1);
+
+    // Preflight on the advertised alias must refuse, matching dispatch, even though relay-wide slots are free.
+    expect(relay.checkRequest(aliasReq('a-check', 'b4'), rewritten)).toMatchObject({
+      statusCode: 429,
+      code: 'seller_busy',
+      headers: { [LANE_REFUSAL_HEADER]: 'cold_full' },
+    });
+
+    fetchMock.mockResolvedValue(json(200));
+    finish1(json(200));
+    finish2(json(200));
+    await Promise.all([a1, a2, aQueued]);
   });
 });

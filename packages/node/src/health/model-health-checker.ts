@@ -908,7 +908,7 @@ export function buildHealthProbeRequest(service: string, protocol: ServiceApiPro
     requestId: `health-${Math.random().toString(36).slice(2, 10)}-${Date.now().toString(36)}`,
     method: 'POST',
     path,
-    headers: { 'content-type': 'application/json' },
+    headers: { 'content-type': 'application/json', 'x-antseed-service': service },
     body: new TextEncoder().encode(JSON.stringify(body)),
   };
 }

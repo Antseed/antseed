@@ -1,11 +1,14 @@
-import { describe, it, expect } from 'vitest';
+import { describe, it, expect, vi } from 'vitest';
+import { readFileSync } from 'node:fs';
+import { fileURLToPath } from 'node:url';
+import { sellerLaneRefusalErrorOf } from '@antseed/node';
 import type {
   Provider,
   SerializedHttpRequest,
   SerializedHttpResponse,
   ProviderStreamCallbacks,
 } from '@antseed/node';
-import { runAgentLoopStream } from './agent-loop.js';
+import { runAgentLoop, runAgentLoopStream } from './agent-loop.js';
 import { knowledgeTool } from './tools.js';
 import type { AntAgentDefinition, KnowledgeModule } from './loader.js';
 
@@ -400,5 +403,41 @@ describe('runAgentLoopStream — chunk-boundary handling', () => {
       });
       expect(result.statusCode).toBe(statusCode);
     }
+  });
+
+  it('keeps @antseed/node imports type-only while producing errors recognized by sellerLaneRefusalErrorOf, and forwards signal in buffered runAgentLoop', async () => {
+    const src = readFileSync(fileURLToPath(new URL('./agent-loop.ts', import.meta.url)), 'utf8');
+    expect(src).not.toMatch(/import\s+(?!type\b)[^;]*from\s+['"]@antseed\/node['"]/);
+
+    let call = 0;
+    const inner: Provider = {
+      name: 'fake',
+      services: ['claude-sonnet-4-5-20250929'],
+      pricing: { defaults: { inputUsdPerMillion: 3, outputUsdPerMillion: 15 } },
+      maxConcurrency: 1,
+      getCapacity: () => ({ current: 0, max: 1 }),
+      handleRequest: vi.fn(async (req) => ({
+        requestId: req.requestId, statusCode: 200, headers: {}, body: encoder.encode('{}'),
+      })),
+      handleRequestStream: async (req, callbacks) => {
+        call += 1;
+        if (call === 1) {
+          callbacks.onResponseStart({ requestId: req.requestId, statusCode: 200, headers: { 'content-type': 'text/event-stream' }, body: new Uint8Array(0) });
+          callbacks.onResponseChunk({ requestId: req.requestId, data: encoder.encode(ITER1_SSE), done: true });
+          return { requestId: req.requestId, statusCode: 200, headers: { 'content-type': 'text/event-stream' }, body: encoder.encode(ITER1_SSE) };
+        }
+        return { requestId: req.requestId, statusCode: 429, headers: { 'x-antseed-lane-refusal': 'warm_full' }, body: new Uint8Array(0) };
+      },
+    };
+    const resolved = { definition: AGENT, tools: [knowledgeTool(KNOWLEDGE)] };
+    const err = await runAgentLoopStream(inner, makeReq(), () => resolved, {
+      onResponseStart: () => {},
+      onResponseChunk: () => {},
+    }).catch((e: unknown) => e);
+    expect(sellerLaneRefusalErrorOf(err)).toBe('warm_full');
+
+    const ac = new AbortController();
+    await runAgentLoop(inner, makeReq(), () => resolved, undefined, ac.signal);
+    expect(inner.handleRequest).toHaveBeenCalledWith(expect.anything(), ac.signal);
   });
 });

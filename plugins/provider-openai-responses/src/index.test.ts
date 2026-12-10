@@ -1781,4 +1781,59 @@ describe('the check before payment', () => {
       rmSync(dirname(authFile), { recursive: true, force: true });
     }
   });
+
+  it('preserves the advertised service alias in preflight and dispatch even when x-antseed-service is omitted', async () => {
+    const authFile = writeAuthFile({ tokens: { access_token: makeJwt({}), account_id: 'acct-file' } });
+    const sse = 'event: response.completed\ndata: {"type":"response.completed","response":{"id":"resp_1","object":"response","status":"completed","output":[]}}\n\n';
+    const answer = () => new Response(sse, { status: 200, headers: { 'content-type': 'text/event-stream' } });
+    const fetchMock = vi.fn();
+    globalThis.fetch = fetchMock as unknown as typeof fetch;
+    const provider = plugin.createProvider({
+      OPENAI_RESPONSES_AUTH_FILE: authFile,
+      ANTSEED_ALLOWED_SERVICES: 'alias-a',
+      ANTSEED_SERVICE_ALIAS_MAP_JSON: '{"alias-a":"upstream-a"}',
+      ANTSEED_MAX_CONCURRENCY: '4',
+    });
+    const sellerReq = (requestId: string, buyer: string) => ({
+      requestId,
+      method: 'POST',
+      path: '/v1/responses',
+      headers: { 'content-type': 'application/json', 'x-antseed-buyer-peer-id': buyer, 'x-antseed-service': 'alias-a' },
+      body: new TextEncoder().encode(JSON.stringify({ model: 'alias-a', input: 'hi' })),
+    });
+    const probeReq = {
+      requestId: 'probe-1',
+      method: 'POST',
+      path: '/v1/responses',
+      headers: { 'content-type': 'application/json' },
+      body: new TextEncoder().encode(JSON.stringify({ model: 'alias-a', input: 'ping' })),
+    };
+    try {
+      // Cut alias-a's per-service cap to 2 (leaving relay-wide cap at 4).
+      const lanes = ((provider as unknown as { inner: { _relay: { _lanes: { upstreamStatus: (s: number, o?: object) => void; serviceCap: (s: string) => number } } } }).inner._relay._lanes);
+      lanes.upstreamStatus(429, { service: 'alias-a', sharedCapacity: false });
+      lanes.upstreamStatus(429, { service: 'alias-a', sharedCapacity: false });
+      expect(lanes.serviceCap('alias-a')).toBe(2);
+
+      let f1!: (r: Response) => void;
+      let f2!: (r: Response) => void;
+      fetchMock
+        .mockReturnValueOnce(new Promise<Response>((resolve) => { f1 = resolve; }))
+        .mockReturnValueOnce(new Promise<Response>((resolve) => { f2 = resolve; }));
+      const r1 = provider.handleRequest(sellerReq('r1', 'b1'));
+      const r2 = provider.handleRequest(sellerReq('r2', 'b2'));
+      await vi.waitFor(() => expect(fetchMock).toHaveBeenCalledTimes(2));
+      const r3 = provider.handleRequest(sellerReq('r3', 'b3'));
+
+      // Even without x-antseed-service on the incoming probe, checkRequest preserves 'alias-a' and refuses.
+      expect(provider.checkRequest!(probeReq)).toMatchObject({ statusCode: 429, code: 'seller_busy' });
+
+      fetchMock.mockImplementation(async () => answer());
+      f1(answer());
+      f2(answer());
+      await Promise.all([r1, r2, r3]);
+    } finally {
+      rmSync(dirname(authFile), { recursive: true, force: true });
+    }
+  });
 });
