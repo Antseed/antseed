@@ -642,7 +642,7 @@ export class DHTNode {
     const sampleSize = typeof options.sampleSize === "number" && Number.isFinite(options.sampleSize)
       ? Math.max(1, Math.trunc(options.sampleSize))
       : 4;
-    const excluded = options.excludeHost?.trim();
+    const excluded = options.excludeHost?.trim().replace(/^\[|\]$/g, "").toLowerCase();
 
     let rawNodes: unknown;
     try {
@@ -684,17 +684,11 @@ export class DHTNode {
     let remaining = targets.length;
     for (const target of targets) {
       if (isSettled()) break;
-      if (
-        typeof rpc?.concurrency === "number"
-        && typeof rpc?.socket?.inflight === "number"
-        && rpc.socket.inflight >= rpc.concurrency
-      ) {
-        remaining -= 1;
-        continue;
-      }
       const pendingBefore = pendingQueue ? pendingQueue.length : -1;
+      let callbackRan = false;
       try {
         dht._sendPing!(target, (err, pong) => {
+          callbackRan = true;
           if (isSettled()) return;
           if (!err && pong) {
             options.onOnline?.(pong.host ?? target.host);
@@ -703,10 +697,10 @@ export class DHTNode {
           }
           remaining -= 1;
           if (remaining <= 0) {
-            finish(hasDispatchedPing() ? "offline" : "indeterminate");
+            finish(dispatchedImmediately > 0 || callbackRan || hasDispatchedPing() ? "offline" : "indeterminate");
           }
         });
-        if (pendingQueue && pendingBefore >= 0 && pendingQueue.length > pendingBefore) {
+        if (!callbackRan && pendingQueue && pendingBefore >= 0 && pendingQueue.length > pendingBefore) {
           queuedEntries.push(pendingQueue[pendingQueue.length - 1]);
         } else {
           dispatchedImmediately += 1;

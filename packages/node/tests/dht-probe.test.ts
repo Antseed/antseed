@@ -271,14 +271,16 @@ describe('DHTNode.probeReachability', () => {
     expect(isPublicIP('100.64.0.1')).toBe(true);
   });
 
-  it('returns indeterminate instead of offline when DHT RPC slots are occupied and pings stay queued', async () => {
+  it('returns indeterminate instead of offline when DHT RPC slots are occupied and pings stay queued, and handles sync error callbacks', async () => {
     const buyer = await startNode('e');
     await new Promise<void>((resolve) => (buyer as any).dht.destroy(() => resolve()));
     const pending: unknown[] = [];
+    let sendCalls = 0;
     const fakeDht = {
       toJSON: () => ({ nodes: [{ host: '198.51.100.10', port: 6881 }, { host: '198.51.100.11', port: 6881 }] }),
       _rpc: { concurrency: 16, pending, socket: { inflight: 16 } },
       _sendPing: (node: { host: string; port: number }, cb: (err: Error | null) => void) => {
+        sendCalls += 1;
         pending.push([node, { q: 'ping' }, cb]);
       },
       destroy: (cb?: () => void) => cb?.(),
@@ -288,7 +290,19 @@ describe('DHTNode.probeReachability', () => {
 
     const result = await buyer.probeReachability({ timeoutMs: 40, publicOnly: true });
     expect(result).toBe('indeterminate');
+    expect(sendCalls).toBe(2);
     expect(pending.length).toBe(0);
+
+    // Synchronous error callback on a 1-target sample still counts as dispatched -> 'offline'.
+    (buyer as any).dht = {
+      toJSON: () => ({ nodes: [{ host: '198.51.100.10', port: 6881 }] }),
+      _sendPing: (_node: { host: string; port: number }, cb: (err: Error | null) => void) => {
+        cb(new Error('timeout'));
+      },
+      destroy: (cb?: () => void) => cb?.(),
+      nodes: { toArray: () => [{ host: '198.51.100.10', port: 6881 }] },
+    };
+    expect(await buyer.probeReachability({ timeoutMs: 40, publicOnly: true })).toBe('offline');
   });
 
   it('treats local TCP socket errors like EMFILE and EACCES as indeterminate while ENETUNREACH confirms offline', async () => {
@@ -362,6 +376,7 @@ describe('DHTNode.probeReachability', () => {
     const node = new AntseedNode({ role: 'buyer' });
     const peerId = toPeerId('a'.repeat(40));
     expect(node.getPeerRemoteAddress(peerId)).toBeNull();
+    expect(node.getPeerRemoteAddress(peerId, 'removed-workspace')).toBeNull();
     (node as any)._connectionManager = {
       getConnection: (id: string) => (id === peerId ? { remoteAddress: '192.168.1.25' } : undefined),
     };

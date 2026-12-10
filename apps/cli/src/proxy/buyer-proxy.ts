@@ -3394,11 +3394,24 @@ export class BuyerProxy {
   }
 
   private _connectedPeerHost(peerId: string, buyerIdentity?: string): string | undefined {
-    return normalizePeerHost(this._node.getPeerRemoteAddress?.(peerId as PeerInfo['peerId'], buyerIdentity) ?? undefined)
+    try {
+      return normalizePeerHost(this._node.getPeerRemoteAddress?.(peerId as PeerInfo['peerId'], buyerIdentity) ?? undefined)
+    } catch {
+      return undefined
+    }
   }
 
-  private _peerDomain(peer: PeerInfo, buyerIdentity?: string): PeerHostDomain {
-    return classifyPeerHost(this._connectedPeerHost(peer.peerId, buyerIdentity) ?? peerPublicHost(peer))
+  private _peerResolvedHost(peer: PeerInfo, buyerIdentity?: string): string | undefined {
+    return this._connectedPeerHost(peer.peerId, buyerIdentity) ?? peerPublicHost(peer)
+  }
+
+  private _peerProofDomain(peer: PeerInfo, buyerIdentity?: string): PeerHostDomain {
+    const advertisedHost = peerPublicHost(peer)
+    const connectedHost = this._connectedPeerHost(peer.peerId, buyerIdentity)
+    const hasRemoteLookup = typeof this._node.getPeerRemoteAddress === 'function'
+    return classifyPeerHost(connectedHost ?? advertisedHost, {
+      requireResolvedPublicIp: hasRemoteLookup || advertisedHost !== undefined,
+    })
   }
 
   private _discardConnectivityProbe(): void {
@@ -3427,6 +3440,8 @@ export class BuyerProxy {
   }
 
   private _flushDeferredSellerFailures(entries: readonly DeferredSellerFailure[]): void {
+    if (entries.length === 0) return
+    if (!this._attribution.isBuyerHealthy(this._now(), { loopback: false, external: true })) return
     for (const entry of entries) {
       this._recordSellerFailure(entry.peerId, entry.serviceId, entry.detail, entry.weight)
       if (entry.logContext) {
@@ -3463,13 +3478,13 @@ export class BuyerProxy {
     excludeHost: string | undefined,
     now: number,
   ): Array<{ host: string; port: number }> {
-    const excluded = excludeHost?.trim()
+    const excluded = normalizePeerHost(excludeHost)
     const seenHosts = new Set<string>()
     const endpoints: Array<{ host: string; port: number }> = []
     for (const [peerId, ep] of [...this._verifiedPeerEndpoints.entries()].reverse()) {
       if (peerId === failedPeerId) continue
       if (ep.at > now || now - ep.at > VERIFIED_PROBE_ENDPOINT_TTL_MS) continue
-      if (excluded && ep.host === excluded) continue
+      if (excluded && normalizePeerHost(ep.host) === excluded) continue
       if (seenHosts.has(ep.host)) continue
       seenHosts.add(ep.host)
       endpoints.push({ host: ep.host, port: ep.port })
@@ -3644,6 +3659,9 @@ export class BuyerProxy {
     if (networkOffline) {
       this._applyConnectivityOutage(now, 'network-interface-down', now, 'network interface down')
     } else if (rollbackPeerIds.length > 0) {
+      if (isExternal && !verdict.escalate && verdict.suppressedBy === 'correlated-failure') {
+        this._discardConnectivityProbe()
+      }
       this._rollbackPeerHealth(rollbackPeerIds, 'buyer-side outage detected', { rollbackFrom })
     }
 
@@ -6003,16 +6021,16 @@ export class BuyerProxy {
       // against its seller's health. If none does, the request itself may be
       // at fault: only failures that can only be the seller's count, and only
       // while the buyer itself is known to be healthy.
-      const failedSellers = new Map<string, { serviceId: string; failure: FailedAttempt; loopback: boolean; external: boolean; transport: boolean }>()
+      const failedSellers = new Map<string, { serviceId: string; failure: FailedAttempt; loopback: boolean; external: boolean; transport: boolean; peerHost?: string }>()
       const countFailures = (servedBy: { peerId: string; loopback: boolean; external: boolean } | null): void => {
         const now = this._now()
-        for (const [peerId, { serviceId, failure, loopback, external, transport }] of failedSellers) {
+        for (const [peerId, { serviceId, failure, loopback, external, transport, peerHost }] of failedSellers) {
           // A seller that recovered on its own retry (a 429, then an answer)
           // proved nothing against itself.
           if (servedBy && peerId === servedBy.peerId) continue
           const corroborated = servedBy !== null
             && (!transport || loopback || (!servedBy.loopback && (!external || servedBy.external)))
-          if (!corroborated && (!failure.sellerOnly || !this._attribution.isBuyerHealthy(now, { loopback, external }))) continue
+          if (!corroborated && (!failure.sellerOnly || !this._attribution.isBuyerHealthy(now, { loopback, external, peerHost }))) continue
           const detail = corroborated ? `${failure.description} (peer ${servedBy.peerId.slice(0, 12)}... served it)` : failure.description
           this._recordOrDeferSellerFailure(peerId, serviceId, detail, failure.weight, {
             transport: transport && !corroborated,
@@ -6111,7 +6129,8 @@ export class BuyerProxy {
             },
           )
           trace?.noteAttemptResult(result, res.statusCode, Date.now())
-          const selectedPeerDomain = this._peerDomain(selected.peer, buyerIdentity)
+          const selectedPeerHost = this._peerResolvedHost(selected.peer, buyerIdentity)
+          const selectedPeerDomain = classifyPeerHost(selectedPeerHost)
           if (result.done) {
             const interruption = dispatchInterruption(result)
             if (trace && interruption) trace.interrupted = interruption
@@ -6124,6 +6143,7 @@ export class BuyerProxy {
                 failure: { description: streamFailureDescription(result.reason), sellerOnly: true, weight: 1 },
                 ...selectedPeerDomain,
                 transport: result.reason === 'stream-error',
+                peerHost: selectedPeerHost,
               })
             }
             const answered = isDispatchAnswer(result, res.statusCode)
@@ -6132,7 +6152,7 @@ export class BuyerProxy {
             if (answered && markAtDispatch && this._rateLimitEntry(rateLimitKey, this._now()) === markAtDispatch) {
               this._rateLimitedUntil.delete(rateLimitKey)
             }
-            countFailures(answered ? { peerId: selected.peer.peerId, ...selectedPeerDomain } : null)
+            countFailures(answered ? { peerId: selected.peer.peerId, ...this._peerProofDomain(selected.peer, buyerIdentity) } : null)
             // Only a seller that answered becomes the chat's route: an error
             // must not pin later turns to it.
             if (trackedConversationId && answered) {
@@ -6151,6 +6171,7 @@ export class BuyerProxy {
               failure,
               ...selectedPeerDomain,
               transport: Boolean(result.timedOut || result.errorMessage),
+              peerHost: selectedPeerHost,
             })
             if (!failure.sellerOnly && result.statusCode !== 429) {
               comparisonUsed = true
@@ -6440,8 +6461,9 @@ export class BuyerProxy {
     // A pinned peer is never retried against another peer; the caller reports
     // any failure. Failures only the seller can cause still count against it.
     if (!result.done && !isBuyerFault(result)) {
-      const pinnedDomain = this._peerDomain(selectedPeer, pinnedRequest.headers[BUYER_IDENTITY_HEADER])
-      if (this._attribution.isBuyerHealthy(this._now(), pinnedDomain)) {
+      const pinnedHost = this._peerResolvedHost(selectedPeer, pinnedRequest.headers[BUYER_IDENTITY_HEADER])
+      const pinnedDomain = classifyPeerHost(pinnedHost)
+      if (this._attribution.isBuyerHealthy(this._now(), { ...pinnedDomain, peerHost: pinnedHost })) {
         const failure = classifyFailedAttempt(result)
         if (failure.sellerOnly) {
           this._recordOrDeferSellerFailure(
@@ -7048,9 +7070,10 @@ export class BuyerProxy {
           else if (interruptionReason) {
             // Auto-routing attributes it with the other attempts; a pinned
             // request has no other attempts, so count it here.
+            const interruptedHost = this._peerResolvedHost(selectedPeer, buyerIdentity)
             if (
               pinned
-              && this._attribution.isBuyerHealthy(this._now(), this._peerDomain(selectedPeer, buyerIdentity))
+              && this._attribution.isBuyerHealthy(this._now(), { ...classifyPeerHost(interruptedHost), peerHost: interruptedHost })
             ) {
               this._recordSellerFailure(selectedPeer.peerId, latencyServiceId, streamFailureDescription(interruptionReason))
             }

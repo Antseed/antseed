@@ -463,7 +463,7 @@ export class PeerAttributionTracker {
    * suppression and connectivity evidence; when omitted (diagnostics), requires
    * no suppression active in either domain.
    */
-  isBuyerHealthy(now: number, options?: { loopback?: boolean; external?: boolean }): boolean {
+  isBuyerHealthy(now: number, options?: { loopback?: boolean; external?: boolean; peerHost?: string }): boolean {
     if (options?.loopback === undefined && options?.external === undefined) {
       return this._activeSuppression(now) === null
         && this._lastAnySuccessAt > 0
@@ -477,7 +477,13 @@ export class PeerAttributionTracker {
     if (this._activeDomainSuppression(now, loopback, external)) {
       return false
     }
-    return this._hasConnectivityProof(null, now, CORROBORATION_WINDOW_MS, loopback || !external)
+    return this._hasConnectivityProof(
+      null,
+      now,
+      CORROBORATION_WINDOW_MS,
+      loopback || !external,
+      normalizePeerHost(options.peerHost),
+    )
   }
 
   private _activeDomainSuppression(

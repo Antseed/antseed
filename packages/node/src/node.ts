@@ -991,8 +991,9 @@ export class AntseedNode extends EventEmitter {
    * for the default buyer identity or a named one, else null.
    */
   getPeerRemoteAddress(peerId: PeerId, buyerIdentity?: string): string | null {
-    const context = this._buyerContext(buyerIdentity);
-    if (context) return context.getPeerRemoteAddress(peerId);
+    if (buyerIdentity !== undefined && buyerIdentity !== DEFAULT_BUYER_IDENTITY) {
+      return this._buyerIdentities.get(buyerIdentity)?.getPeerRemoteAddress(peerId) ?? null;
+    }
     return this._connectionManager?.getConnection(peerId)?.remoteAddress ?? null;
   }
 

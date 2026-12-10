@@ -651,6 +651,8 @@ test('recordProbeSuccess with respondedHost corroborates other hosts without sel
 
   assert.equal(tracker.hasFreshConnectivityProof(A, 1_001_000, '203.0.113.10'), true)
   assert.equal(tracker.hasFreshConnectivityProof(B, 1_001_000, '203.0.113.20'), false)
+  assert.equal(tracker.isBuyerHealthy(1_001_000, { loopback: false, external: true, peerHost: '203.0.113.10' }), true)
+  assert.equal(tracker.isBuyerHealthy(1_001_000, { loopback: false, external: true, peerHost: '203.0.113.20' }), false)
   assert.deepEqual(
     tracker.classify({ peerId: A, reasonEscalates: true, fault: 'unknown', peerHost: '203.0.113.10', now: 1_001_000 }).verdict,
     { escalate: true },
