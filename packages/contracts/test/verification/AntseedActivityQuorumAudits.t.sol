@@ -3,22 +3,22 @@ pragma solidity ^0.8.24;
 
 import { MessageHashUtils } from "@openzeppelin/contracts/utils/cryptography/MessageHashUtils.sol";
 
-import { IAntseedVerificationResultsV2 } from "../../interfaces/IAntseedVerificationResultsV2.sol";
+import { IVerificationModule } from "../../interfaces/IVerificationModule.sol";
 import { AntseedActivityQuorumAudits } from "../../verification/AntseedActivityQuorumAudits.sol";
 import { MockActivityChannels } from "../mocks/MockActivity.sol";
 import { MockERC8004Registry } from "../mocks/MockERC8004Registry.sol";
+import { AntseedAuditorRegistry } from "../../verification/AntseedAuditorRegistry.sol";
+import { MockVerificationEmissionsGate } from "../mocks/MockVerificationEmissionsGate.sol";
 import { ActivityTestBase } from "./ActivityTestBase.sol";
 
 contract AntseedActivityQuorumAuditsTest is ActivityTestBase {
-    uint8 private constant CANARY = 0;
-    uint8 private constant STATE_MODULE = 1;
+    uint8 private constant CANARY = 1;
     uint256 private constant EPOCH = 5;
-    bytes32 private constant SERVICE = keccak256("example-service");
     bytes32 private constant EVIDENCE = keccak256("transcript");
     string private constant EVIDENCE_URI = "ipfs://example-transcript";
 
-    IAntseedVerificationResultsV2.VerdictKind private constant GOOD = IAntseedVerificationResultsV2.VerdictKind.GOOD;
-    IAntseedVerificationResultsV2.VerdictKind private constant BAD = IAntseedVerificationResultsV2.VerdictKind.BAD;
+    uint8 private constant GOOD = uint8(AntseedActivityQuorumAudits.CanaryOutcome.GOOD);
+    uint8 private constant BAD = uint8(AntseedActivityQuorumAudits.CanaryOutcome.BAD);
 
     MockERC8004Registry private identity;
     MockActivityChannels private channels;
@@ -32,20 +32,21 @@ contract AntseedActivityQuorumAuditsTest is ActivityTestBase {
     uint32 private roleQuorum;
 
     function setUp() public {
-        _deployResults();
+        _deployStack();
         identity = new MockERC8004Registry();
         channels = new MockActivityChannels();
         _enterEpoch(EPOCH - 1, 1_000);
 
         quorum = new AntseedActivityQuorumAudits(
             address(registry),
-            address(results),
+            address(policy),
             address(rewards),
             address(pools),
             address(channels),
             address(identity),
             address(this)
         );
+        _registerModule(CANARY, address(quorum));
         rewards.setAudit(address(quorum), true);
         rewards.setAuditShareBps(address(quorum), 1_000);
         rewards.setRewardsStartEpoch(address(quorum), 0);
@@ -55,14 +56,6 @@ contract AntseedActivityQuorumAuditsTest is ActivityTestBase {
             auditors.push(address(uint160(0xA0D170 + i)));
             _addAuditor(auditors[i], roleQuorum);
         }
-
-        IAntseedVerificationResultsV2.ModuleConfig memory canary =
-            _module(IAntseedVerificationResultsV2.AuditKind.QUORUM, address(quorum));
-        canary.zeroesSellerOnBad = true;
-        canary.zeroesCaptiveBuyerOnBad = true;
-        canary.validityEpochs = 1;
-        results.setModule(CANARY, canary);
-        results.setModule(STATE_MODULE, _module(IAntseedVerificationResultsV2.AuditKind.STATE, address(quorum)));
 
         vm.prank(sellerOwner);
         agentId = identity.register();
@@ -96,12 +89,12 @@ contract AntseedActivityQuorumAuditsTest is ActivityTestBase {
 
     function _good(address auditor, bytes memory proof) private {
         vm.prank(auditor);
-        quorum.submitObservation(EPOCH, agentId, CANARY, GOOD, SERVICE, bytes32(0), "", proof);
+        quorum.submitObservation(EPOCH, agentId, false, bytes32(0), "", proof);
     }
 
     function _bad(address auditor) private {
         vm.prank(auditor);
-        quorum.submitObservation(EPOCH, agentId, CANARY, BAD, SERVICE, EVIDENCE, EVIDENCE_URI, "");
+        quorum.submitObservation(EPOCH, agentId, true, EVIDENCE, EVIDENCE_URI, "");
     }
 
     function _credits(address auditor) private view returns (uint256) {
@@ -109,7 +102,7 @@ contract AntseedActivityQuorumAuditsTest is ActivityTestBase {
     }
 
     function _verdict() private view returns (uint8) {
-        return uint8(results.verdictAt(EPOCH, agentId, CANARY).verdict);
+        return uint8(quorum.verdictAt(EPOCH, agentId).outcome);
     }
 
     // ── admission ────────────────────────────────────────────────────
@@ -117,16 +110,16 @@ contract AntseedActivityQuorumAuditsTest is ActivityTestBase {
     function test_admission_needsQuorumRole() public {
         vm.prank(address(0xE0A));
         vm.expectRevert(AntseedActivityQuorumAudits.NotAuditor.selector);
-        quorum.submitObservation(EPOCH, agentId, CANARY, BAD, SERVICE, EVIDENCE, EVIDENCE_URI, "");
+        quorum.submitObservation(EPOCH, agentId, true, EVIDENCE, EVIDENCE_URI, "");
 
         address kbfOnly = address(0xCBF);
         _addAuditor(kbfOnly, registry.ROLE_KBF());
         vm.prank(kbfOnly);
         vm.expectRevert(AntseedActivityQuorumAudits.NotAuditor.selector);
-        quorum.submitObservation(EPOCH, agentId, CANARY, BAD, SERVICE, EVIDENCE, EVIDENCE_URI, "");
+        quorum.submitObservation(EPOCH, agentId, true, EVIDENCE, EVIDENCE_URI, "");
 
         _bad(auditors[3]);
-        assertEq(quorum.badReports(EPOCH, agentId, CANARY), 1, "any quorum auditor may report");
+        assertEq(quorum.badReports(EPOCH, agentId), 1, "any quorum auditor may report");
     }
 
     function test_admission_roleChangesApplyNextEpoch() public {
@@ -135,7 +128,7 @@ contract AntseedActivityQuorumAuditsTest is ActivityTestBase {
         assertFalse(quorum.canReport(EPOCH, agentId, newcomer));
         vm.prank(newcomer);
         vm.expectRevert(AntseedActivityQuorumAudits.NotAuditor.selector);
-        quorum.submitObservation(EPOCH, agentId, CANARY, BAD, SERVICE, EVIDENCE, EVIDENCE_URI, "");
+        quorum.submitObservation(EPOCH, agentId, true, EVIDENCE, EVIDENCE_URI, "");
 
         _enterEpoch(EPOCH + 1, 1_000);
         assertTrue(quorum.canReport(EPOCH + 1, agentId, newcomer));
@@ -147,7 +140,7 @@ contract AntseedActivityQuorumAuditsTest is ActivityTestBase {
         assertFalse(quorum.canReport(EPOCH, agentId, auditors[0]));
         vm.prank(auditors[0]);
         vm.expectRevert(AntseedActivityQuorumAudits.NotAuditor.selector);
-        quorum.submitObservation(EPOCH, agentId, CANARY, BAD, SERVICE, EVIDENCE, EVIDENCE_URI, "");
+        quorum.submitObservation(EPOCH, agentId, true, EVIDENCE, EVIDENCE_URI, "");
     }
 
     function test_canReport() public {
@@ -169,14 +162,14 @@ contract AntseedActivityQuorumAuditsTest is ActivityTestBase {
         _addAuditor(sellerOwner, roleQuorum);
         vm.prank(sellerOwner);
         vm.expectRevert(AntseedActivityQuorumAudits.SelfAudit.selector);
-        quorum.submitObservation(EPOCH, agentId, CANARY, BAD, SERVICE, EVIDENCE, EVIDENCE_URI, "");
+        quorum.submitObservation(EPOCH, agentId, true, EVIDENCE, EVIDENCE_URI, "");
 
         // An enclave key paying out to the seller's owner audits its own seller too.
-        registry.setPayoutRecipient(auditors[1], sellerOwner);
+        _payoutNow(auditors[1], sellerOwner);
         assertFalse(quorum.canReport(EPOCH, agentId, auditors[1]));
         vm.prank(auditors[1]);
         vm.expectRevert(AntseedActivityQuorumAudits.SelfAudit.selector);
-        quorum.submitObservation(EPOCH, agentId, CANARY, BAD, SERVICE, EVIDENCE, EVIDENCE_URI, "");
+        quorum.submitObservation(EPOCH, agentId, true, EVIDENCE, EVIDENCE_URI, "");
     }
 
     // ── validation ───────────────────────────────────────────────────
@@ -184,80 +177,56 @@ contract AntseedActivityQuorumAuditsTest is ActivityTestBase {
     function test_submit_validation() public {
         address auditor = auditors[0];
         vm.startPrank(auditor);
-        vm.expectRevert(AntseedActivityQuorumAudits.NotQuorumModule.selector);
-        quorum.submitObservation(EPOCH, agentId, STATE_MODULE, BAD, SERVICE, EVIDENCE, EVIDENCE_URI, "");
-        vm.expectRevert(AntseedActivityQuorumAudits.NotQuorumModule.selector);
-        quorum.submitObservation(EPOCH, agentId, 9, BAD, SERVICE, EVIDENCE, EVIDENCE_URI, "");
-        vm.expectRevert(AntseedActivityQuorumAudits.InvalidVerdict.selector);
-        quorum.submitObservation(
-            EPOCH,
-            agentId,
-            CANARY,
-            IAntseedVerificationResultsV2.VerdictKind.EVIDENCE,
-            SERVICE,
-            EVIDENCE,
-            EVIDENCE_URI,
-            ""
-        );
-        vm.expectRevert(AntseedActivityQuorumAudits.InvalidValue.selector);
-        quorum.submitObservation(EPOCH, agentId, CANARY, BAD, bytes32(0), EVIDENCE, EVIDENCE_URI, "");
         vm.expectRevert(AntseedActivityQuorumAudits.UnknownAgent.selector);
-        quorum.submitObservation(EPOCH, 999, CANARY, BAD, SERVICE, EVIDENCE, EVIDENCE_URI, "");
+        quorum.submitObservation(EPOCH, 999, true, EVIDENCE, EVIDENCE_URI, "");
         vm.expectRevert(AntseedActivityQuorumAudits.MissingEvidence.selector);
-        quorum.submitObservation(EPOCH, agentId, CANARY, BAD, SERVICE, bytes32(0), EVIDENCE_URI, "");
+        quorum.submitObservation(EPOCH, agentId, true, bytes32(0), EVIDENCE_URI, "");
         vm.expectRevert(AntseedActivityQuorumAudits.MissingEvidence.selector);
-        quorum.submitObservation(EPOCH, agentId, CANARY, BAD, SERVICE, EVIDENCE, "", "");
+        quorum.submitObservation(EPOCH, agentId, true, EVIDENCE, "", "");
         vm.stopPrank();
-    }
-
-    function test_submit_disabledModuleRejected() public {
-        results.setModuleEnabled(CANARY, false);
-        vm.prank(auditors[0]);
-        vm.expectRevert(AntseedActivityQuorumAudits.NotQuorumModule.selector);
-        quorum.submitObservation(EPOCH, agentId, CANARY, BAD, SERVICE, EVIDENCE, EVIDENCE_URI, "");
     }
 
     function test_submit_needsActiveStake() public {
         pools.setFlatStake(agentId, 0);
         vm.prank(auditors[0]);
         vm.expectRevert(AntseedActivityQuorumAudits.NotEligible.selector);
-        quorum.submitObservation(EPOCH, agentId, CANARY, BAD, SERVICE, EVIDENCE, EVIDENCE_URI, "");
+        quorum.submitObservation(EPOCH, agentId, true, EVIDENCE, EVIDENCE_URI, "");
     }
 
     function test_submit_zeroedSellerStaysAuditable() public {
         _bad(auditors[0]);
         _bad(auditors[1]);
-        assertTrue(results.verificationAssessment(agentId).zeroesSeller);
+        assertEq(quorum.liveEffect(agentId).sellerCapBps, 0);
         _bad(auditors[2]);
-        assertEq(quorum.badReports(EPOCH, agentId, CANARY), 3, "stake, not points, decides eligibility");
+        assertEq(quorum.badReports(EPOCH, agentId), 3, "stake, not points, decides eligibility");
     }
 
     function test_submit_epochWindow() public {
         vm.prank(auditors[0]);
         vm.expectRevert(AntseedActivityQuorumAudits.EpochClosed.selector);
-        quorum.submitObservation(EPOCH + 1, agentId, CANARY, BAD, SERVICE, EVIDENCE, EVIDENCE_URI, "");
+        quorum.submitObservation(EPOCH + 1, agentId, true, EVIDENCE, EVIDENCE_URI, "");
 
         _enterEpoch(EPOCH + 2, 0);
         vm.prank(auditors[0]);
         vm.expectRevert(AntseedActivityQuorumAudits.EpochClosed.selector);
-        quorum.submitObservation(EPOCH, agentId, CANARY, BAD, SERVICE, EVIDENCE, EVIDENCE_URI, "");
+        quorum.submitObservation(EPOCH, agentId, true, EVIDENCE, EVIDENCE_URI, "");
     }
 
     function test_submit_oncePerAuditor() public {
         _bad(auditors[0]);
         vm.prank(auditors[0]);
         vm.expectRevert(AntseedActivityQuorumAudits.AlreadyObserved.selector);
-        quorum.submitObservation(EPOCH, agentId, CANARY, BAD, SERVICE, EVIDENCE, EVIDENCE_URI, "");
+        quorum.submitObservation(EPOCH, agentId, true, EVIDENCE, EVIDENCE_URI, "");
     }
 
     function test_submit_oncePerPayoutRecipient() public {
         address operator = address(0x0FE7);
-        registry.setPayoutRecipient(auditors[0], operator);
-        registry.setPayoutRecipient(auditors[1], operator);
+        _payoutNow(auditors[0], operator);
+        _payoutNow(auditors[1], operator);
         _bad(auditors[0]);
         vm.prank(auditors[1]);
         vm.expectRevert(AntseedActivityQuorumAudits.AlreadyObserved.selector);
-        quorum.submitObservation(EPOCH, agentId, CANARY, BAD, SERVICE, EVIDENCE, EVIDENCE_URI, "");
+        quorum.submitObservation(EPOCH, agentId, true, EVIDENCE, EVIDENCE_URI, "");
         assertEq(_verdict(), 0, "one operator's two keys are one report");
     }
 
@@ -267,48 +236,30 @@ contract AntseedActivityQuorumAuditsTest is ActivityTestBase {
         _bad(auditors[0]);
         assertEq(_verdict(), 0, "one report is not a quorum");
         assertEq(_credits(auditors[0]), 0, "an unconfirmed BAD earns nothing");
-        assertEq(quorum.badReports(EPOCH, agentId, CANARY), 1);
+        assertEq(quorum.badReports(EPOCH, agentId), 1);
 
         _bad(auditors[1]);
         assertEq(_verdict(), uint8(BAD), "recorded mid-epoch");
-        IAntseedVerificationResultsV2.VerificationAssessment memory a = results.verificationAssessment(agentId);
-        assertTrue(a.hasActivityBad);
-        assertTrue(a.zeroesSeller, "zeroed at once");
+        IVerificationModule.Effect memory e = quorum.liveEffect(agentId);
+        assertEq(e.flags & 1, 1, "fault");
+        assertEq(e.sellerCapBps, 0, "zeroed at once");
         assertEq(_credits(auditors[0]), 2, "2x credit for the confirmed BAD");
         assertEq(_credits(auditors[1]), 2);
 
         _bad(auditors[2]);
         assertEq(_credits(auditors[2]), 0, "repeating a BAD already on chain earns nothing");
         assertEq(_credits(auditors[0]), 2, "earlier reporters keep their bonus");
-        assertTrue(quorum.badConfirmed(quorum.observationKey(EPOCH, agentId, CANARY)));
+        assertTrue(quorum.badConfirmed(quorum.observationKey(EPOCH, agentId)));
         assertEq(rewards.epochTotalCredits(address(quorum), EPOCH), 4);
     }
 
     function test_badQuorum_bonusPaidToEachReportersPayoutRecipient() public {
         address payout = address(0x9A70);
-        registry.setPayoutRecipient(auditors[0], payout);
+        _payoutNow(auditors[0], payout);
         _bad(auditors[0]);
         _bad(auditors[1]);
         assertEq(rewards.recipientCredits(address(quorum), EPOCH, payout), 2);
         assertEq(rewards.recipientCredits(address(quorum), EPOCH, auditors[0]), 0);
-    }
-
-    function test_activityOnly_modelScopeUntouched() public {
-        bytes32 channelId = keccak256("probe");
-        _probeChannel(channelId, 60_000);
-        bytes memory proof = _proof(auditors[2], channelId, buyerKey);
-
-        vm.expectCall(address(results), abi.encodeWithSelector(results.recordModelVerdict.selector), 0);
-        _bad(auditors[0]);
-        _bad(auditors[1]);
-        _good(auditors[2], proof);
-
-        (uint32 same, uint32 diff) = results.modelStatus(agentId);
-        assertEq(same, 0);
-        assertEq(diff, 0);
-        assertFalse(results.isModelVerified(agentId));
-        assertEq(uint8(results.liveModelVerdict(agentId, SERVICE)), 0);
-        assertEq(rewards.epochTotalCredits(address(quorum), EPOCH), 4, "BAD bonus 2 + 2, the late GOOD earns nothing");
     }
 
     function test_graceEpochCreditsLandInAuditedEpoch() public {
@@ -333,7 +284,7 @@ contract AntseedActivityQuorumAuditsTest is ActivityTestBase {
     function test_removedAuditNeverBlocksVerdict() public {
         rewards.setAudit(address(quorum), false);
         bytes32 channelId = keccak256("probe-refused");
-        _probeChannel(channelId, 50_000);
+        _probeChannel(channelId, 1e6);
         _good(auditors[0], _proof(auditors[0], channelId, buyerKey));
         assertEq(_verdict(), uint8(GOOD));
         assertEq(_credits(auditors[0]), 0);
@@ -343,21 +294,23 @@ contract AntseedActivityQuorumAuditsTest is ActivityTestBase {
 
     function test_good_validProbe() public {
         bytes32 channelId = keccak256("probe-1");
-        _probeChannel(channelId, 50_000);
+        _probeChannel(channelId, 1e6);
         _good(auditors[0], _proof(auditors[0], channelId, buyerKey));
-        IAntseedVerificationResultsV2.StoredVerdict memory stored = results.verdictAt(EPOCH, agentId, CANARY);
-        assertEq(uint8(stored.verdict), uint8(GOOD));
-        assertEq(stored.tier, 1);
+        AntseedActivityQuorumAudits.CanaryVerdict memory stored = quorum.verdictAt(EPOCH, agentId);
+        assertEq(uint8(stored.outcome), GOOD);
+        assertEq(stored.evidenceHash, keccak256(abi.encode(channelId)));
+        assertEq(quorum.liveEffect(agentId).sellerCapBps, BPS, "a GOOD has no effect");
+        assertEq(policy.agentActiveMask(agentId), 0, "and marks nothing");
         assertTrue(quorum.usedProbeChannel(channelId));
         assertEq(_credits(auditors[0]), 1);
-        assertEq(quorum.goodReports(quorum.observationKey(EPOCH, agentId, CANARY)), 1);
+        assertEq(quorum.goodReports(quorum.observationKey(EPOCH, agentId)), 1);
     }
 
     function test_good_creditOnlyUntilRecorded() public {
         bytes32 first = keccak256("probe-a");
         bytes32 second = keccak256("probe-b");
-        _probeChannel(first, 50_000);
-        _probeChannel(second, 50_000);
+        _probeChannel(first, 1e6);
+        _probeChannel(second, 1e6);
         _good(auditors[0], _proof(auditors[0], first, buyerKey));
         _good(auditors[1], _proof(auditors[1], second, buyerKey));
         assertEq(_credits(auditors[0]), 1);
@@ -366,41 +319,41 @@ contract AntseedActivityQuorumAuditsTest is ActivityTestBase {
 
     function test_good_probeReplayRejected() public {
         bytes32 channelId = keccak256("probe-1");
-        _probeChannel(channelId, 50_000);
+        _probeChannel(channelId, 1e6);
         _good(auditors[0], _proof(auditors[0], channelId, buyerKey));
         bytes memory proof = _proof(auditors[1], channelId, buyerKey);
         vm.prank(auditors[1]);
         vm.expectRevert(AntseedActivityQuorumAudits.ProbeChannelUsed.selector);
-        quorum.submitObservation(EPOCH, agentId, CANARY, GOOD, SERVICE, bytes32(0), "", proof);
+        quorum.submitObservation(EPOCH, agentId, false, bytes32(0), "", proof);
     }
 
     function test_good_dustRejected() public {
         bytes32 channelId = keccak256("dust");
-        _probeChannel(channelId, 49_999);
+        _probeChannel(channelId, 1e6 - 1);
         bytes memory proof = _proof(auditors[0], channelId, buyerKey);
         vm.prank(auditors[0]);
         vm.expectRevert(AntseedActivityQuorumAudits.ProbeTooSmall.selector);
-        quorum.submitObservation(EPOCH, agentId, CANARY, GOOD, SERVICE, bytes32(0), "", proof);
+        quorum.submitObservation(EPOCH, agentId, false, bytes32(0), "", proof);
     }
 
     function test_good_signatureBindsAuditorBuyerAndEpoch() public {
         bytes32 channelId = keccak256("probe-sig");
-        _probeChannel(channelId, 50_000);
+        _probeChannel(channelId, 1e6);
 
         bytes memory wrongKey = _proof(auditors[0], channelId, 0xBAD);
         vm.prank(auditors[0]);
         vm.expectRevert(AntseedActivityQuorumAudits.InvalidProbeSignature.selector);
-        quorum.submitObservation(EPOCH, agentId, CANARY, GOOD, SERVICE, bytes32(0), "", wrongKey);
+        quorum.submitObservation(EPOCH, agentId, false, bytes32(0), "", wrongKey);
 
         bytes memory otherAuditor = _proof(auditors[1], channelId, buyerKey);
         vm.prank(auditors[0]);
         vm.expectRevert(AntseedActivityQuorumAudits.InvalidProbeSignature.selector);
-        quorum.submitObservation(EPOCH, agentId, CANARY, GOOD, SERVICE, bytes32(0), "", otherAuditor);
+        quorum.submitObservation(EPOCH, agentId, false, bytes32(0), "", otherAuditor);
 
         bytes memory otherEpoch = _proofFor(EPOCH - 1, auditors[0], channelId, buyerKey);
         vm.prank(auditors[0]);
         vm.expectRevert(AntseedActivityQuorumAudits.InvalidProbeSignature.selector);
-        quorum.submitObservation(EPOCH, agentId, CANARY, GOOD, SERVICE, bytes32(0), "", otherEpoch);
+        quorum.submitObservation(EPOCH, agentId, false, bytes32(0), "", otherEpoch);
     }
 
     function test_good_channelChecks() public {
@@ -409,34 +362,34 @@ contract AntseedActivityQuorumAuditsTest is ActivityTestBase {
         bytes memory proof = _proof(auditor, unknown, buyerKey);
         vm.prank(auditor);
         vm.expectRevert(AntseedActivityQuorumAudits.UnknownChannel.selector);
-        quorum.submitObservation(EPOCH, agentId, CANARY, GOOD, SERVICE, bytes32(0), "", proof);
+        quorum.submitObservation(EPOCH, agentId, false, bytes32(0), "", proof);
 
         bytes32 otherSeller = keccak256("other-seller");
-        channels.setChannel(otherSeller, vm.addr(buyerKey), address(0x0DD), 60_000, block.timestamp);
+        channels.setChannel(otherSeller, vm.addr(buyerKey), address(0x0DD), 1.2e6, block.timestamp);
         proof = _proof(auditor, otherSeller, buyerKey);
         vm.prank(auditor);
         vm.expectRevert(AntseedActivityQuorumAudits.ProbeWrongSeller.selector);
-        quorum.submitObservation(EPOCH, agentId, CANARY, GOOD, SERVICE, bytes32(0), "", proof);
+        quorum.submitObservation(EPOCH, agentId, false, bytes32(0), "", proof);
 
         bytes32 stale = keccak256("stale");
-        channels.setChannel(stale, vm.addr(buyerKey), seller, 60_000, results.epochStartTime(EPOCH) - 1);
+        channels.setChannel(stale, vm.addr(buyerKey), seller, 1.2e6, policy.epochStartTime(EPOCH) - 1);
         proof = _proof(auditor, stale, buyerKey);
         vm.prank(auditor);
         vm.expectRevert(AntseedActivityQuorumAudits.ProbeOutsideEpoch.selector);
-        quorum.submitObservation(EPOCH, agentId, CANARY, GOOD, SERVICE, bytes32(0), "", proof);
+        quorum.submitObservation(EPOCH, agentId, false, bytes32(0), "", proof);
     }
 
     function test_good_graceProbeMustSettleInAuditedEpoch() public {
         _enterEpoch(EPOCH + 1, 1_000);
         bytes32 late = keccak256("settled-next-epoch");
-        channels.setChannel(late, vm.addr(buyerKey), seller, 60_000, results.epochStartTime(EPOCH + 1));
+        channels.setChannel(late, vm.addr(buyerKey), seller, 1.2e6, policy.epochStartTime(EPOCH + 1));
         bytes memory proof = _proof(auditors[0], late, buyerKey);
         vm.prank(auditors[0]);
         vm.expectRevert(AntseedActivityQuorumAudits.ProbeOutsideEpoch.selector);
-        quorum.submitObservation(EPOCH, agentId, CANARY, GOOD, SERVICE, bytes32(0), "", proof);
+        quorum.submitObservation(EPOCH, agentId, false, bytes32(0), "", proof);
 
         bytes32 inEpoch = keccak256("settled-in-epoch");
-        channels.setChannel(inEpoch, vm.addr(buyerKey), seller, 60_000, results.epochStartTime(EPOCH + 1) - 1);
+        channels.setChannel(inEpoch, vm.addr(buyerKey), seller, 1.2e6, policy.epochStartTime(EPOCH + 1) - 1);
         _good(auditors[0], _proof(auditors[0], inEpoch, buyerKey));
         assertEq(_verdict(), uint8(GOOD));
         assertEq(_credits(auditors[0]), 1);
@@ -446,7 +399,7 @@ contract AntseedActivityQuorumAuditsTest is ActivityTestBase {
         _bad(auditors[0]);
         _bad(auditors[1]);
         bytes32 channelId = keccak256("late-good");
-        _probeChannel(channelId, 50_000);
+        _probeChannel(channelId, 1e6);
         _good(auditors[2], _proof(auditors[2], channelId, buyerKey));
         assertEq(_verdict(), uint8(BAD));
         assertEq(_credits(auditors[2]), 0, "a GOOD after a confirmed BAD earns nothing");
@@ -454,16 +407,16 @@ contract AntseedActivityQuorumAuditsTest is ActivityTestBase {
 
     function test_good_probeChannelMustBeCooperativelyClosed() public {
         bytes32 channelId = keccak256("probe-status");
-        _probeChannel(channelId, 50_000);
+        _probeChannel(channelId, 1e6);
         bytes memory proof = _proof(auditors[0], channelId, buyerKey);
         channels.setStatus(channelId, 3);
         vm.prank(auditors[0]);
         vm.expectRevert(AntseedActivityQuorumAudits.ProbeNotClosed.selector);
-        quorum.submitObservation(EPOCH, agentId, CANARY, GOOD, SERVICE, bytes32(0), "", proof);
+        quorum.submitObservation(EPOCH, agentId, false, bytes32(0), "", proof);
         channels.setStatus(channelId, 1);
         vm.prank(auditors[0]);
         vm.expectRevert(AntseedActivityQuorumAudits.ProbeNotClosed.selector);
-        quorum.submitObservation(EPOCH, agentId, CANARY, GOOD, SERVICE, bytes32(0), "", proof);
+        quorum.submitObservation(EPOCH, agentId, false, bytes32(0), "", proof);
         channels.setStatus(channelId, 2);
         _good(auditors[0], proof);
     }
@@ -473,7 +426,7 @@ contract AntseedActivityQuorumAuditsTest is ActivityTestBase {
     function test_params() public {
         assertEq(quorum.requiredBadReports(), 2);
         assertEq(quorum.requiredGoodReports(), 1);
-        assertEq(quorum.minProbeSpend(), 50_000);
+        assertEq(quorum.minProbeSpend(), 1e6);
         assertEq(quorum.creditsPerObservation(), 1);
         assertEq(quorum.confirmedBadBonusCredits(), 2);
         vm.expectRevert(AntseedActivityQuorumAudits.InvalidValue.selector);
@@ -512,22 +465,22 @@ contract AntseedActivityQuorumAuditsTest is ActivityTestBase {
     function test_good_loweredRequirementStillRecords() public {
         quorum.setQuorumParams(2, 2);
         bytes32 first = keccak256("probe-low-1");
-        _probeChannel(first, 50_000);
+        _probeChannel(first, 1e6);
         _good(auditors[0], _proof(auditors[0], first, buyerKey));
         assertEq(_verdict(), 0, "one of two GOODs");
 
         quorum.setQuorumParams(2, 1);
         bytes32 second = keccak256("probe-low-2");
-        _probeChannel(second, 50_000);
+        _probeChannel(second, 1e6);
         _good(auditors[1], _proof(auditors[1], second, buyerKey));
         assertEq(_verdict(), uint8(GOOD), "recorded past the new bar");
-        assertTrue(quorum.goodRecorded(quorum.observationKey(EPOCH, agentId, CANARY)));
+        assertTrue(quorum.goodRecorded(quorum.observationKey(EPOCH, agentId)));
 
         bytes32 third = keccak256("probe-low-3");
-        _probeChannel(third, 50_000);
+        _probeChannel(third, 1e6);
         bytes memory proof = _proof(auditors[2], third, buyerKey);
-        vm.expectCall(address(results), abi.encodeWithSelector(results.recordActivityVerdict.selector), 0);
         _good(auditors[2], proof);
+        assertEq(_credits(auditors[2]), 0, "a GOOD after the recorded one earns nothing");
     }
 
     function test_evidenceUriValidated() public {
@@ -537,36 +490,36 @@ contract AntseedActivityQuorumAuditsTest is ActivityTestBase {
             "https://example.com/<script>",
             "javascript:alert(1)",
             "ipfs://",
-            string(abi.encodePacked("ipfs://", new bytes(194)))
+            string(abi.encodePacked("ipfs://", new bytes(250)))
         ];
         vm.startPrank(auditors[0]);
         for (uint256 i; i < rejected.length; ++i) {
             vm.expectRevert(AntseedActivityQuorumAudits.InvalidEvidenceUri.selector);
-            quorum.submitObservation(EPOCH, agentId, CANARY, BAD, SERVICE, EVIDENCE, rejected[i], "");
+            quorum.submitObservation(EPOCH, agentId, true, EVIDENCE, rejected[i], "");
         }
         vm.stopPrank();
 
         bytes32 channelId = keccak256("probe-uri");
-        _probeChannel(channelId, 50_000);
+        _probeChannel(channelId, 1e6);
         bytes memory proof = _proof(auditors[0], channelId, buyerKey);
         vm.prank(auditors[0]);
         vm.expectRevert(AntseedActivityQuorumAudits.InvalidEvidenceUri.selector);
-        quorum.submitObservation(EPOCH, agentId, CANARY, GOOD, SERVICE, bytes32(0), "https://x/\"", proof);
+        quorum.submitObservation(EPOCH, agentId, false, bytes32(0), "https://x/\"", proof);
         vm.prank(auditors[0]);
-        quorum.submitObservation(EPOCH, agentId, CANARY, GOOD, SERVICE, bytes32(0), "https://example.com/t", proof);
+        quorum.submitObservation(EPOCH, agentId, false, bytes32(0), "https://example.com/t", proof);
     }
 
     function test_agentZeroRejected() public {
         vm.prank(auditors[0]);
         vm.expectRevert(AntseedActivityQuorumAudits.UnknownAgent.selector);
-        quorum.submitObservation(EPOCH, 0, CANARY, BAD, SERVICE, EVIDENCE, EVIDENCE_URI, "");
+        quorum.submitObservation(EPOCH, 0, true, EVIDENCE, EVIDENCE_URI, "");
     }
 
     function test_constructorRejectsNonContracts() public {
         vm.expectRevert(AntseedActivityQuorumAudits.InvalidAddress.selector);
         new AntseedActivityQuorumAudits(
             address(0x1234),
-            address(results),
+            address(policy),
             address(rewards),
             address(pools),
             address(channels),
@@ -581,7 +534,7 @@ contract AntseedActivityQuorumAuditsTest is ActivityTestBase {
         _bad(auditors[0]);
         _bad(auditors[1]);
         bytes32 channelId = keccak256("probe-e2e");
-        _probeChannel(channelId, 50_000);
+        _probeChannel(channelId, 1e6);
         _good(auditors[2], _proof(auditors[2], channelId, buyerKey));
         // BAD confirmed first: the GOOD earns nothing, so the two BAD reporters hold 2 credits each.
         assertEq(rewards.epochTotalCredits(address(quorum), EPOCH), 4);
@@ -604,5 +557,154 @@ contract AntseedActivityQuorumAuditsTest is ActivityTestBase {
         assertEq(paid, 200e18);
         assertEq(gate.minted(auditors[0]), 200e18);
         assertEq(gate.minted(address(0x5E5E)), 300e18);
+    }
+
+    // ── review regressions ───────────────────────────────────────────
+
+    /// @dev Rotating the payout recipient mid-epoch once let one key confirm a BAD alone.
+    function test_payoutRotation_cannotMakeQuorumAlone() public {
+        address rogue = auditors[0];
+        _bad(rogue);
+        vm.prank(rogue);
+        registry.setPayoutRecipient(rogue, address(0xF00D));
+        assertEq(registry.payoutOfAt(rogue, EPOCH), rogue, "the recipient of a running epoch never moves");
+        vm.prank(rogue);
+        vm.expectRevert(AntseedActivityQuorumAudits.AlreadyObserved.selector);
+        quorum.submitObservation(EPOCH, agentId, true, EVIDENCE, EVIDENCE_URI, "");
+        assertFalse(quorum.badConfirmed(quorum.observationKey(EPOCH, agentId)));
+        assertEq(quorum.liveEffect(agentId).sellerCapBps, BPS);
+        assertEq(rewards.recipientCredits(address(quorum), EPOCH, address(0xF00D)), 0);
+    }
+
+    /// @dev A grace report counts under the audited epoch's recipient, even after a rotation.
+    function test_payoutRotation_graceReportUsesAuditedEpochRecipient() public {
+        _bad(auditors[0]);
+        vm.prank(auditors[1]);
+        registry.setPayoutRecipient(auditors[1], address(0xF00D));
+        _enterEpoch(EPOCH + 1, 1_000);
+        assertEq(registry.payoutOf(auditors[1]), address(0xF00D));
+        _bad(auditors[1]);
+        assertEq(rewards.recipientCredits(address(quorum), EPOCH, auditors[1]), 2);
+        assertEq(rewards.recipientCredits(address(quorum), EPOCH, address(0xF00D)), 0);
+        assertTrue(quorum.observedBy(quorum.observationKey(EPOCH, agentId), auditors[1]));
+    }
+
+    function test_constructorRejectsGateMismatch() public {
+        MockVerificationEmissionsGate otherGate = new MockVerificationEmissionsGate();
+        AntseedAuditorRegistry otherRegistry = new AntseedAuditorRegistry(address(otherGate), address(this));
+        vm.expectRevert(AntseedActivityQuorumAudits.GateMismatch.selector);
+        new AntseedActivityQuorumAudits(
+            address(otherRegistry),
+            address(policy),
+            address(rewards),
+            address(pools),
+            address(channels),
+            address(identity),
+            address(this)
+        );
+    }
+
+    // ── module effects ───────────────────────────────────────────────
+
+    function test_effect_badIsLiveForValidityEpochs() public {
+        _bad(auditors[0]);
+        _bad(auditors[1]);
+        assertEq(policy.agentActiveMask(agentId), uint16(1) << CANARY);
+        IVerificationModule.Effect memory e = quorum.liveEffect(agentId);
+        assertEq(e.sellerCapBps, 0);
+        assertEq(e.captiveBuyerCapBps, 0);
+        assertEq(e.buyerCapBps, BPS, "diversified buyers keep their points");
+        assertEq(e.flags, 3, "fault and no standing");
+        _enterEpoch(EPOCH + 1, 0);
+        assertEq(quorum.liveEffect(agentId).sellerCapBps, 0, "still live in the next epoch");
+        _enterEpoch(EPOCH + 2, 0);
+        assertEq(quorum.liveEffect(agentId).sellerCapBps, BPS, "expired");
+    }
+
+    function test_effect_capsFixedWhenRecorded() public {
+        quorum.setVerdictParams(2, 4, 5_000, 2_500);
+        _bad(auditors[0]);
+        _bad(auditors[1]);
+        quorum.setVerdictParams(3, 4, 0, 0);
+        IVerificationModule.Effect memory e = quorum.liveEffect(agentId);
+        assertEq(e.sellerCapBps, 5_000);
+        assertEq(e.captiveBuyerCapBps, 2_500);
+        assertEq(quorum.epochEffect(agentId, EPOCH).sellerCapBps, 5_000);
+    }
+
+    /// @dev F11: a 1-epoch verdict reported in the grace epoch would expire as it lands.
+    function test_f11_validityAtLeastTwoEpochs() public {
+        vm.expectRevert(AntseedActivityQuorumAudits.InvalidValue.selector);
+        quorum.setVerdictParams(1, 4, 0, 0);
+        vm.expectRevert(AntseedActivityQuorumAudits.InvalidValue.selector);
+        quorum.setVerdictParams(53, 4, 0, 0);
+        vm.expectRevert(AntseedActivityQuorumAudits.InvalidValue.selector);
+        quorum.setVerdictParams(2, 53, 0, 0);
+        vm.expectRevert(AntseedActivityQuorumAudits.InvalidValue.selector);
+        quorum.setVerdictParams(2, 4, 10_001, 0);
+        vm.expectRevert(AntseedActivityQuorumAudits.InvalidValue.selector);
+        quorum.setVerdictParams(2, 4, 0, 10_001);
+
+        _enterEpoch(EPOCH + 1, 1_000);
+        _bad(auditors[0]);
+        _bad(auditors[1]);
+        assertEq(quorum.liveEffect(agentId).sellerCapBps, 0, "a grace-epoch BAD is live when it lands");
+    }
+
+    function test_f6_epochEffectAndPenalizedList() public {
+        _bad(auditors[0]);
+        _bad(auditors[1]);
+        assertTrue(quorum.verdictAt(EPOCH, agentId).beforeClaimable);
+        assertEq(quorum.epochEffect(agentId, EPOCH).sellerCapBps, 0);
+        assertEq(quorum.epochEffect(agentId, EPOCH + 1).sellerCapBps, BPS);
+        assertEq(policy.agentClaimBps(agentId, EPOCH), 0);
+        assertEq(policy.penalizedAgents(EPOCH).length, 1);
+    }
+
+    function test_f6_clearVerdictKeepsFinalEpochs() public {
+        _bad(auditors[0]);
+        _bad(auditors[1]);
+        _enterEpoch(EPOCH + 2, 0);
+        quorum.clearVerdict(EPOCH, agentId);
+        assertEq(uint8(quorum.latestBad(agentId).outcome), 0, "the live effect goes");
+        assertEq(_verdict(), BAD, "a claimable epoch's record stays");
+        assertEq(policy.agentClaimBps(agentId, EPOCH), 0);
+    }
+
+    function test_clearVerdictBeforeClaimable() public {
+        _bad(auditors[0]);
+        _bad(auditors[1]);
+        quorum.clearVerdict(EPOCH, agentId);
+        assertEq(_verdict(), 0);
+        assertEq(quorum.liveEffect(agentId).sellerCapBps, BPS);
+        assertEq(policy.agentClaimBps(agentId, EPOCH), BPS);
+        assertFalse(quorum.disqualifiesStandingAt(agentId, EPOCH + 1));
+    }
+
+    function test_standing_badAboutPreviousEpochOrStillLive() public {
+        assertFalse(quorum.disqualifiesStandingAt(agentId, EPOCH + 1));
+        _bad(auditors[0]);
+        _bad(auditors[1]);
+        assertFalse(quorum.disqualifiesStandingAt(agentId, EPOCH), "never the audited epoch itself");
+        assertTrue(quorum.disqualifiesStandingAt(agentId, EPOCH + 1));
+        assertFalse(quorum.disqualifiesStandingAt(agentId, EPOCH + 2), "expired and not the previous epoch");
+        assertFalse(quorum.disqualifiesStandingAt(agentId, 0));
+    }
+
+    function test_probation() public {
+        _bad(auditors[0]);
+        _bad(auditors[1]);
+        (uint64 fromEpoch, uint64 untilEpoch) = quorum.probationOf(agentId);
+        assertEq(fromEpoch, EPOCH + 1);
+        assertEq(untilEpoch, EPOCH + 2 + 4);
+        assertTrue(quorum.isOnProbation(EPOCH + 3, agentId));
+        assertFalse(quorum.isOnProbation(EPOCH, agentId));
+        quorum.clearProbation(agentId);
+        assertFalse(quorum.isOnProbation(EPOCH + 3, agentId));
+    }
+
+    function test_canReportFalseAfterReporting() public {
+        _bad(auditors[0]);
+        assertFalse(quorum.canReport(EPOCH, agentId, auditors[0]));
     }
 }

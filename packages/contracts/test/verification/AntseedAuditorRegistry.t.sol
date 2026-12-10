@@ -54,7 +54,8 @@ contract AntseedAuditorRegistryTest is Test {
         assertEq(quorum, 2);
         assertEq(witness, 4);
         assertEq(registry.ROLE_FRAUD_PROVER(), 8);
-        assertEq(registry.ALL_ROLES(), 15);
+        assertEq(registry.ROLE_TEE_ATTESTATION(), 16);
+        assertEq(registry.ALL_ROLES(), 31);
         assertEq(registry.currentEpoch(), EPOCH);
     }
 
@@ -98,7 +99,7 @@ contract AntseedAuditorRegistryTest is Test {
         vm.expectRevert(AntseedAuditorRegistry.InvalidAddress.selector);
         registry.setAuditorRoles(address(0), kbf);
         vm.expectRevert(AntseedAuditorRegistry.InvalidValue.selector);
-        registry.setAuditorRoles(auditor, 16);
+        registry.setAuditorRoles(auditor, 32);
         vm.expectRevert(AntseedAuditorRegistry.InvalidValue.selector);
         registry.setAuditorRoles(auditor, 0);
 
@@ -150,11 +151,13 @@ contract AntseedAuditorRegistryTest is Test {
     // ── registrars and attestation ───────────────────────────────────
 
     function test_registrar_registersAttestedAuditor() public {
-        registry.setRegistrar(registrar, true);
+        registry.setRegistrar(registrar, kbf | quorum);
+        assertTrue(registry.registrars(registrar));
         vm.prank(registrar);
         registry.registerAttestedAuditor(auditor, operator, kbf, keccak256("image"), uint64(EPOCH + 4), true);
+        assertEq(registry.registrarOf(auditor), registrar);
         IAntseedAuditorRegistry.AuditorMeta memory meta = registry.auditorMeta(auditor);
-        assertEq(meta.payoutRecipient, operator);
+        assertEq(meta.payoutRecipient, operator, "a new key's recipient applies at once");
         assertEq(meta.measurementHash, keccak256("image"));
         assertEq(meta.attestedUntilEpoch, EPOCH + 4);
         assertEq(registry.payoutOf(auditor), operator);
@@ -179,7 +182,7 @@ contract AntseedAuditorRegistryTest is Test {
         vm.expectRevert(AntseedAuditorRegistry.NotAuthorized.selector);
         registry.registerAttestedAuditor(auditor, operator, kbf, bytes32(0), 0, true);
 
-        registry.setRegistrar(registrar, true);
+        registry.setRegistrar(registrar, kbf);
         vm.startPrank(registrar);
         vm.expectRevert(AntseedAuditorRegistry.InvalidAddress.selector);
         registry.registerAttestedAuditor(address(0), operator, kbf, bytes32(0), 0, true);
@@ -193,16 +196,18 @@ contract AntseedAuditorRegistryTest is Test {
         registry.refreshAttestation(auditor, bytes32(0), 0);
         vm.stopPrank();
 
-        registry.setRegistrar(registrar, false);
+        registry.setRegistrar(registrar, 0);
         vm.prank(registrar);
         vm.expectRevert(AntseedAuditorRegistry.NotAuthorized.selector);
         registry.registerAttestedAuditor(auditor, operator, kbf, bytes32(0), 0, true);
 
         vm.expectRevert(AntseedAuditorRegistry.InvalidAddress.selector);
-        registry.setRegistrar(address(0), true);
+        registry.setRegistrar(address(0), kbf);
+        vm.expectRevert(AntseedAuditorRegistry.InvalidValue.selector);
+        registry.setRegistrar(registrar, 32);
         vm.prank(address(0xBAD));
         vm.expectRevert();
-        registry.setRegistrar(registrar, true);
+        registry.setRegistrar(registrar, kbf);
     }
 
     // ── payout recipient ─────────────────────────────────────────────
@@ -211,7 +216,11 @@ contract AntseedAuditorRegistryTest is Test {
         assertEq(registry.payoutOf(auditor), auditor);
         vm.prank(auditor);
         registry.setPayoutRecipient(auditor, operator);
+        assertEq(registry.payoutOf(auditor), auditor, "applies from the next epoch");
+        assertEq(registry.payoutOfAt(auditor, EPOCH + 1), operator);
+        gate.setCurrentEpoch(EPOCH + 1);
         assertEq(registry.payoutOf(auditor), operator);
+        assertEq(registry.payoutOfAt(auditor, EPOCH), auditor, "history is kept");
 
         vm.prank(auditor);
         vm.expectRevert(AntseedAuditorRegistry.NotAuthorized.selector);
@@ -219,10 +228,13 @@ contract AntseedAuditorRegistryTest is Test {
 
         vm.prank(operator);
         registry.setPayoutRecipient(auditor, address(0x0FE8));
+        gate.setCurrentEpoch(EPOCH + 2);
         assertEq(registry.payoutOf(auditor), address(0x0FE8));
 
         registry.setPayoutRecipient(auditor, address(0));
+        gate.setCurrentEpoch(EPOCH + 3);
         assertEq(registry.payoutOf(auditor), auditor, "zero resets");
+        assertEq(registry.payoutOfAt(auditor, uint256(type(uint48).max) + 1), auditor);
 
         vm.expectRevert(AntseedAuditorRegistry.InvalidAddress.selector);
         registry.setPayoutRecipient(address(0), operator);
@@ -233,18 +245,19 @@ contract AntseedAuditorRegistryTest is Test {
     function test_bond_checkedOnPayoutRecipientAndFailsClosed() public {
         registry.setAuditorRolesImmediate(auditor, kbf);
         registry.setPayoutRecipient(auditor, operator);
+        gate.setCurrentEpoch(EPOCH + 1);
         MockAuditorBond bond = new MockAuditorBond();
         registry.setBondModule(address(bond));
-        assertFalse(registry.canActAt(auditor, EPOCH, kbf), "not bonded");
+        assertFalse(registry.canActAt(auditor, EPOCH + 1, kbf), "not bonded");
         bond.setBonded(auditor, true);
-        assertFalse(registry.canActAt(auditor, EPOCH, kbf), "the bond is the recipient's");
+        assertFalse(registry.canActAt(auditor, EPOCH + 1, kbf), "the bond is the recipient's");
         bond.setBonded(operator, true);
-        assertTrue(registry.canActAt(auditor, EPOCH, kbf));
+        assertTrue(registry.canActAt(auditor, EPOCH + 1, kbf));
         bond.setReverts(true);
-        assertFalse(registry.canActAt(auditor, EPOCH, kbf), "a reverting bond module fails closed");
+        assertFalse(registry.canActAt(auditor, EPOCH + 1, kbf), "a reverting bond module fails closed");
 
         registry.setBondModule(address(0));
-        assertTrue(registry.canActAt(auditor, EPOCH, kbf));
+        assertTrue(registry.canActAt(auditor, EPOCH + 1, kbf));
         vm.expectRevert(AntseedAuditorRegistry.InvalidAddress.selector);
         registry.setBondModule(address(0x1234));
     }
@@ -265,7 +278,9 @@ contract AntseedAuditorRegistryTest is Test {
         assertEq(roster.length, 2);
         registry.setSuspended(a, true);
         roster = registry.rosterAt(EPOCH, quorum);
-        assertEq(roster.length, 1);
+        assertEq(roster.length, 2, "a suspension never moves a running epoch's roster");
+        roster = registry.actorsAt(EPOCH, quorum);
+        assertEq(roster.length, 1, "it only stops the auditor acting");
         assertEq(roster[0], b);
     }
 
@@ -281,6 +296,7 @@ contract AntseedAuditorRegistryTest is Test {
         assertEq(profile.url, "https://example.com");
 
         registry.setPayoutRecipient(auditor, operator);
+        gate.setCurrentEpoch(EPOCH + 1);
         vm.prank(operator);
         registry.setAuditorProfile(auditor, "Renamed", "", "");
         assertEq(registry.auditorProfile(auditor).name, "Renamed");
@@ -328,5 +344,98 @@ contract AntseedAuditorRegistryTest is Test {
     function test_constructorRejectsNonContract() public {
         vm.expectRevert(AntseedAuditorRegistry.InvalidAddress.selector);
         new AntseedAuditorRegistry(address(0x1234), address(this));
+    }
+
+    // ── review regressions ───────────────────────────────────────────
+
+    function test_removeAuditor_recyclesSlots() public {
+        for (uint256 i; i < 256; ++i) {
+            registry.setAuditorRolesImmediate(address(uint160(0x10000 + i)), kbf);
+        }
+        address retired = address(0x10000);
+        vm.expectRevert(AntseedAuditorRegistry.RolesStillLive.selector);
+        registry.removeAuditor(retired);
+        registry.setAuditorRoles(retired, 0);
+        vm.expectRevert(AntseedAuditorRegistry.RolesStillLive.selector);
+        registry.removeAuditor(retired);
+
+        gate.setCurrentEpoch(EPOCH + 1);
+        registry.removeAuditor(retired);
+        assertFalse(registry.isListed(retired));
+        assertEq(registry.auditorCount(), 255);
+        assertEq(registry.auditorAt(0), address(0x10000 + 255), "the last key took the slot");
+        assertTrue(registry.hasRoleAt(retired, EPOCH, kbf), "history stays");
+
+        registry.setAuditorRolesImmediate(address(0xFFFFFF), kbf);
+        assertEq(registry.auditorCount(), 256);
+        vm.expectRevert(AntseedAuditorRegistry.InvalidAddress.selector);
+        registry.removeAuditor(retired);
+        vm.prank(address(0xBAD));
+        vm.expectRevert(AntseedAuditorRegistry.NotAuthorized.selector);
+        registry.removeAuditor(address(0xFFFFFF));
+    }
+
+    function test_registrar_removesOnlyItsOwnRetiredKeys() public {
+        registry.setRegistrar(registrar, kbf);
+        vm.prank(registrar);
+        registry.registerAttestedAuditor(auditor, operator, kbf, keccak256("image"), 0, true);
+        registry.setAuditorRolesImmediate(address(0xA0D2), kbf);
+        registry.setAuditorRoles(auditor, 0);
+        registry.setAuditorRoles(address(0xA0D2), 0);
+        gate.setCurrentEpoch(EPOCH + 1);
+        vm.startPrank(registrar);
+        vm.expectRevert(AntseedAuditorRegistry.NotAuthorized.selector);
+        registry.removeAuditor(address(0xA0D2));
+        registry.removeAuditor(auditor);
+        vm.stopPrank();
+        assertEq(registry.registrarOf(auditor), address(0));
+    }
+
+    function test_registrar_scopedToItsKeysRolesAndRecipients() public {
+        address other = address(0x4E62);
+        registry.setRegistrar(registrar, kbf);
+        registry.setRegistrar(other, kbf | quorum);
+        address safeKey = address(0x5AFE);
+        registry.setAuditorRolesImmediate(safeKey, kbf);
+
+        vm.startPrank(registrar);
+        vm.expectRevert(AntseedAuditorRegistry.NotAuthorized.selector);
+        registry.registerAttestedAuditor(auditor, operator, quorum, bytes32(0), 0, true);
+        vm.expectRevert(AntseedAuditorRegistry.NotAuthorized.selector);
+        registry.registerAttestedAuditor(safeKey, operator, kbf, bytes32(0), 0, true);
+        vm.expectRevert(AntseedAuditorRegistry.NotAuthorized.selector);
+        registry.refreshAttestation(safeKey, bytes32(0), uint64(EPOCH + 1));
+        registry.registerAttestedAuditor(auditor, operator, kbf, keccak256("image"), uint64(EPOCH + 4), true);
+        vm.expectRevert(AntseedAuditorRegistry.NotAuthorized.selector);
+        registry.registerAttestedAuditor(auditor, address(0xE71), kbf, keccak256("image-2"), 0, true);
+        registry.registerAttestedAuditor(auditor, operator, kbf, keccak256("image-2"), uint64(EPOCH + 8), true);
+        vm.stopPrank();
+        assertEq(registry.auditorMeta(auditor).attestedUntilEpoch, EPOCH + 8);
+
+        vm.startPrank(other);
+        vm.expectRevert(AntseedAuditorRegistry.NotAuthorized.selector);
+        registry.registerAttestedAuditor(auditor, operator, kbf, bytes32(0), 0, true);
+        vm.expectRevert(AntseedAuditorRegistry.NotAuthorized.selector);
+        registry.refreshAttestation(auditor, bytes32(0), 0);
+        vm.stopPrank();
+        assertEq(registry.payoutOf(auditor), operator);
+
+        // The owner may move an existing key's recipient, from the next epoch.
+        registry.registerAttestedAuditor(auditor, address(0xE71), kbf, keccak256("image-3"), 0, false);
+        assertEq(registry.payoutOf(auditor), operator);
+        assertEq(registry.payoutOfAt(auditor, EPOCH + 1), address(0xE71));
+    }
+
+    function test_attestationExpiry_stopsGraceReports() public {
+        registry.registerAttestedAuditor(auditor, operator, kbf, keccak256("image"), uint64(EPOCH + 1), true);
+        assertTrue(registry.canActAt(auditor, EPOCH, kbf));
+        gate.setCurrentEpoch(EPOCH + 1);
+        assertFalse(registry.canActAt(auditor, EPOCH, kbf), "expired now, even for the grace epoch");
+    }
+
+    function test_payout_firstRecipientOfNewKeyAppliesAtOnce() public {
+        registry.registerAttestedAuditor(auditor, operator, kbf, bytes32(0), 0, true);
+        assertEq(registry.payoutOf(auditor), operator);
+        assertEq(registry.payoutOfAt(auditor, EPOCH - 1), auditor, "no recipient before registration");
     }
 }

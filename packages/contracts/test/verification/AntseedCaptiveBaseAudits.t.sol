@@ -1,0 +1,448 @@
+// SPDX-License-Identifier: MIT
+pragma solidity ^0.8.24;
+
+import { IVerificationModule } from "../../interfaces/IVerificationModule.sol";
+import { AntseedAuditorRegistry } from "../../verification/AntseedAuditorRegistry.sol";
+import { AntseedCaptiveBaseAudits } from "../../verification/AntseedCaptiveBaseAudits.sol";
+import { AntseedStateAuditBase } from "../../verification/AntseedStateAuditBase.sol";
+import { MockVerificationEmissionsGate } from "../mocks/MockVerificationEmissionsGate.sol";
+import { StateAuditTestBase } from "./StateAuditTestBase.sol";
+
+contract AntseedCaptiveBaseAuditsTest is StateAuditTestBase {
+    uint8 private constant SLOT = 2;
+
+    AntseedCaptiveBaseAudits private audits;
+    address private anyone = address(0xA11CE);
+
+    function setUp() public {
+        _setUpStateAudits();
+        audits = new AntseedCaptiveBaseAudits(
+            address(registry), address(policy), address(accounting), address(deposits), address(this)
+        );
+        _registerModule(SLOT, address(audits));
+    }
+
+    // ── fixtures ─────────────────────────────────────────────────────
+
+    /// @dev `count` captive buyers holding `captivePoints` of the agent's `totalPoints` in `epoch`.
+    function _captiveEpoch(
+        uint256 epoch,
+        uint256 totalPoints,
+        uint256 captivePoints,
+        uint256 count,
+        uint256 firstChannelAt
+    ) private returns (address[] memory buyers) {
+        accounting.setAgentEpochPoints(epoch, AGENT, totalPoints);
+        buyers = new address[](count);
+        for (uint256 i; i < count; ++i) {
+            buyers[i] = _captiveBuyer(epoch, AGENT, captivePoints / count, firstChannelAt);
+        }
+    }
+
+    function _finalize(address stager, bytes32 subId)
+        private
+        returns (AntseedCaptiveBaseAudits.CaptiveRecord memory record, bool recorded)
+    {
+        vm.prank(stager);
+        return audits.finalizeAudit(subId);
+    }
+
+    /// @dev A fully captive epoch of 1,200 points from four buyers, audited by anyone.
+    function _audit(uint256 epoch, uint256 firstChannelAt)
+        private
+        returns (AntseedCaptiveBaseAudits.CaptiveRecord memory record, bool recorded)
+    {
+        address[] memory buyers = _captiveEpoch(epoch, 1_200e6, 1_200e6, 4, firstChannelAt);
+        bytes32 subId = _stageAndWitness(audits, anyone, epoch, AGENT, buyers, _noOthers(4), 4);
+        return _finalize(anyone, subId);
+    }
+
+    function _fresh(uint256 epoch) private view returns (uint256) {
+        return policy.epochStartTime(epoch) - 1 days;
+    }
+
+    function _effect() private view returns (IVerificationModule.Effect memory) {
+        return audits.liveEffect(AGENT);
+    }
+
+    // ── defaults ─────────────────────────────────────────────────────
+
+    function test_defaults() public view {
+        (
+            uint8 minOther,
+            uint16 minExternal,
+            ,
+            uint16 minShare,
+            uint16 freshEscalate,
+            uint8 windowEpochs,
+            uint8 requiredWindow,
+            uint8 validity,
+            uint8 probation,
+            uint16 moderate,
+            uint16 severe,
+            uint16 severeCaptive,
+            uint32 freshAge,
+            uint128 minPoints,
+            uint128 anchor
+        ) = audits.params();
+        assertEq(minOther, 2);
+        assertEq(minExternal, 1_000);
+        assertEq(minShare, 9_000);
+        assertEq(freshEscalate, 5_000);
+        assertEq(windowEpochs, 4);
+        assertEq(requiredWindow, 2);
+        assertEq(validity, 2);
+        assertEq(probation, 4);
+        assertEq(moderate, 6_400);
+        assertEq(severe, 0);
+        assertEq(severeCaptive, 0);
+        assertEq(freshAge, 14 days);
+        assertEq(minPoints, 1_000e6);
+        assertEq(anchor, 2_000e6);
+    }
+
+    // ── window ───────────────────────────────────────────────────────
+
+    function test_singleHitIsNotAPenalty() public {
+        (AntseedCaptiveBaseAudits.CaptiveRecord memory record, bool recorded) = _audit(AUDITED, 0);
+        assertTrue(recorded);
+        assertTrue(record.captiveHit);
+        assertFalse(record.penalized);
+        assertEq(record.captiveShareBps, BPS);
+        assertEq(_effect().sellerCapBps, BPS, "a hit alone changes nothing");
+        assertEq(policy.agentActiveMask(AGENT), 0, "and marks nothing");
+        assertEq(policy.penalizedAgents(AUDITED).length, 0);
+    }
+
+    function test_twoHitsInWindowPenalizeModerately() public {
+        _audit(AUDITED - 1, 0);
+        (AntseedCaptiveBaseAudits.CaptiveRecord memory record,) = _audit(AUDITED, 0);
+        assertTrue(record.penalized);
+        assertFalse(record.severe);
+        assertTrue(record.beforeClaimable);
+        IVerificationModule.Effect memory e = _effect();
+        assertEq(e.sellerCapBps, 6_400);
+        assertEq(e.captiveBuyerCapBps, 6_400);
+        assertEq(e.buyerCapBps, BPS, "diversified buyers keep their points");
+        assertEq(e.flags, 3, "fault and no standing");
+        assertEq(policy.agentActiveMask(AGENT), uint16(1) << SLOT);
+        assertEq(policy.penalizedAgents(AUDITED)[0], AGENT);
+        assertEq(policy.agentClaimBps(AGENT, AUDITED), 6_400);
+        assertEq(audits.hitsInWindow(AUDITED, AGENT, 4), 2);
+
+        _enterEpoch(NOW_EPOCH + 1, 0);
+        assertEq(_effect().sellerCapBps, BPS, "validityEpochs from the audited epoch");
+    }
+
+    function test_hitsOutsideWindowDontCount() public {
+        _audit(AUDITED - 4, 0);
+        (AntseedCaptiveBaseAudits.CaptiveRecord memory record,) = _audit(AUDITED, 0);
+        assertFalse(record.penalized);
+    }
+
+    function test_freshBuyersEscalateToSevere() public {
+        _audit(AUDITED - 1, 0);
+        (AntseedCaptiveBaseAudits.CaptiveRecord memory record,) = _audit(AUDITED, _fresh(AUDITED));
+        assertTrue(record.severe);
+        assertEq(record.freshShareBps, BPS);
+        IVerificationModule.Effect memory e = _effect();
+        assertEq(e.sellerCapBps, 0);
+        assertEq(e.captiveBuyerCapBps, 0);
+        (uint64 fromEpoch, uint64 untilEpoch) = audits.probationOf(AGENT);
+        assertEq(fromEpoch, AUDITED + 1);
+        assertEq(untilEpoch, AUDITED + 2 + 4);
+    }
+
+    function test_probationMakesTheNextPenaltySevere() public {
+        _audit(AUDITED - 3, 0);
+        _audit(AUDITED - 2, _fresh(AUDITED - 2));
+        assertTrue(audits.isOnProbation(AUDITED, AGENT));
+        (AntseedCaptiveBaseAudits.CaptiveRecord memory record,) = _audit(AUDITED, 0);
+        assertTrue(record.penalized);
+        assertTrue(record.severe, "on probation");
+        audits.clearProbation(AGENT);
+        assertFalse(audits.isOnProbation(AUDITED, AGENT));
+    }
+
+    function test_thresholds() public {
+        // 85% captive: below the 90% share.
+        address[] memory buyers = _captiveEpoch(AUDITED, 1_200e6, 1_020e6, 4, 0);
+        bytes32 subId = _stageAndWitness(audits, anyone, AUDITED, AGENT, buyers, _noOthers(4), 4);
+        (AntseedCaptiveBaseAudits.CaptiveRecord memory record, bool recorded) = _finalize(anyone, subId);
+        assertFalse(recorded);
+        assertFalse(record.captiveHit);
+
+        // 93% captive, but 2,000 organic points anchor the seller.
+        buyers = _captiveEpoch(AUDITED - 1, 30_000e6, 28_000e6, 4, 0);
+        subId = _stageAndWitness(audits, anyone, AUDITED - 1, AGENT, buyers, _noOthers(4), 4);
+        (, recorded) = _finalize(anyone, subId);
+        assertFalse(recorded, "organic anchor");
+    }
+
+    // ── witness trust ────────────────────────────────────────────────
+
+    function test_nonOperatorCannotPassLists() public {
+        address buyer = _diversifiedBuyer(AUDITED, AGENT, 1_200e6, 100, 50, 50, 0);
+        accounting.setAgentEpochPoints(AUDITED, AGENT, 1_200e6);
+        uint256[][] memory others = new uint256[][](1);
+        others[0] = _othersAB();
+        vm.startPrank(anyone);
+        bytes32 subId = audits.stageAudit(AUDITED, AGENT);
+        vm.expectRevert(AntseedStateAuditBase.NotWitnessOperator.selector);
+        audits.addWitnessChunk(subId, _one(buyer), others);
+        audits.addWitnessChunk(subId, _one(buyer), _noOthers(1));
+        (, bool recorded) = audits.finalizeAudit(subId);
+        vm.stopPrank();
+        assertFalse(recorded, "a buyer with real outside spend is not captive on anyone's word");
+    }
+
+    function test_operatorListDecidesAboveTheOnChainThreshold() public {
+        address buyer = _diversifiedBuyer(AUDITED, AGENT, 1_200e6, 100, 50, 50, 0);
+        accounting.setAgentEpochPoints(AUDITED, AGENT, 1_200e6);
+        uint256[][] memory others = new uint256[][](1);
+        others[0] = _othersAB();
+        bytes32 subId = _stageAndWitness(audits, operator, AUDITED, AGENT, _one(buyer), others, 1);
+        (, bool recorded) = _finalize(operator, subId);
+        assertFalse(recorded, "spends at two good standing agents");
+
+        pools.setFlatStake(OTHER_B, 0);
+        address buyer2 = _diversifiedBuyer(AUDITED - 1, AGENT, 1_200e6, 100, 50, 50, 0);
+        accounting.setAgentEpochPoints(AUDITED - 1, AGENT, 1_200e6);
+        subId = _stageAndWitness(audits, operator, AUDITED - 1, AGENT, _one(buyer2), others, 1);
+        (AntseedCaptiveBaseAudits.CaptiveRecord memory record,) = _finalize(operator, subId);
+        assertTrue(record.captiveHit, "one of its other agents lost good standing");
+    }
+
+    function test_operatorLosingRoleCannotContinue() public {
+        address[] memory buyers = _captiveEpoch(AUDITED, 1_200e6, 1_200e6, 2, 0);
+        vm.prank(operator);
+        bytes32 subId = audits.stageAudit(AUDITED, AGENT);
+        assertTrue(audits.submission(subId).operatorMode);
+        registry.setSuspended(operator, true);
+        vm.prank(operator);
+        vm.expectRevert(AntseedStateAuditBase.NotWitnessOperator.selector);
+        audits.addWitnessChunk(subId, buyers, _noOthers(2));
+        vm.prank(operator);
+        vm.expectRevert(AntseedStateAuditBase.NotWitnessOperator.selector);
+        audits.finalizeAudit(subId);
+    }
+
+    function test_paramsChangeVoidsOpenAuditsAndLivePenalties() public {
+        _audit(AUDITED - 1, 0);
+        _audit(AUDITED, 0);
+        address[] memory buyers = _captiveEpoch(AUDITED - 2, 1_200e6, 1_200e6, 2, 0);
+        vm.prank(anyone);
+        bytes32 subId = audits.stageAudit(AUDITED - 2, AGENT);
+        audits.setParams(_defaultParams());
+        vm.prank(anyone);
+        vm.expectRevert(AntseedStateAuditBase.ConfigChanged.selector);
+        audits.addWitnessChunk(subId, buyers, _noOthers(2));
+        assertEq(_effect().sellerCapBps, BPS, "a penalty under older rules stops counting");
+        assertFalse(audits.disqualifiesStandingAt(AGENT, NOW_EPOCH));
+        assertEq(audits.epochEffect(AGENT, AUDITED).sellerCapBps, 6_400, "the claim cut stays as recorded");
+    }
+
+    // ── validation ───────────────────────────────────────────────────
+
+    function test_witnessValidation() public {
+        address[] memory buyers = _captiveEpoch(AUDITED, 1_200e6, 1_200e6, 2, 0);
+        vm.startPrank(anyone);
+        vm.expectRevert(AntseedStateAuditBase.EpochNotFinished.selector);
+        audits.stageAudit(NOW_EPOCH, AGENT);
+        vm.expectRevert(AntseedStateAuditBase.UnknownAgent.selector);
+        audits.stageAudit(AUDITED, 0);
+        vm.expectRevert(AntseedStateAuditBase.BelowMinEpochPoints.selector);
+        audits.stageAudit(AUDITED - 5, AGENT);
+        vm.expectRevert(AntseedStateAuditBase.UnknownSubmission.selector);
+        audits.addWitnessChunk(bytes32(uint256(1)), buyers, _noOthers(2));
+
+        bytes32 subId = audits.stageAudit(AUDITED, AGENT);
+        address[] memory reversed = new address[](2);
+        reversed[0] = buyers[1];
+        reversed[1] = buyers[0];
+        vm.expectRevert(AntseedStateAuditBase.BuyersNotAscending.selector);
+        audits.addWitnessChunk(subId, reversed, _noOthers(2));
+        vm.expectRevert(AntseedStateAuditBase.LengthMismatch.selector);
+        audits.addWitnessChunk(subId, buyers, _noOthers(1));
+        vm.expectRevert(AntseedStateAuditBase.LengthMismatch.selector);
+        audits.addWitnessChunk(subId, new address[](65), _noOthers(65));
+        vm.expectRevert(abi.encodeWithSelector(AntseedStateAuditBase.BuyerNotActive.selector, address(0xFFFFFF)));
+        audits.addWitnessChunk(subId, _one(address(0xFFFFFF)), _noOthers(1));
+        audits.addWitnessChunk(subId, _one(buyers[0]), _noOthers(1));
+        vm.expectRevert(AntseedStateAuditBase.BuyersNotAscending.selector);
+        audits.addWitnessChunk(subId, _one(buyers[0]), _noOthers(1));
+        vm.stopPrank();
+
+        vm.prank(operator);
+        vm.expectRevert(AntseedStateAuditBase.NotStager.selector);
+        audits.addWitnessChunk(subId, _one(buyers[1]), _noOthers(1));
+        _finalize(anyone, subId);
+        vm.prank(anyone);
+        vm.expectRevert(AntseedStateAuditBase.AlreadyFinalized.selector);
+        audits.finalizeAudit(subId);
+    }
+
+    function test_operatorListLimits() public {
+        address buyer = _diversifiedBuyer(AUDITED, AGENT, 1_200e6, 100, 50, 50, 0);
+        accounting.setAgentEpochPoints(AUDITED, AGENT, 1_200e6);
+        vm.startPrank(operator);
+        bytes32 subId = audits.stageAudit(AUDITED, AGENT);
+        uint256[][] memory others = new uint256[][](1);
+        others[0] = new uint256[](9);
+        vm.expectRevert(AntseedStateAuditBase.LengthMismatch.selector);
+        audits.addWitnessChunk(subId, _one(buyer), others);
+        others[0] = new uint256[](2);
+        others[0][0] = OTHER_B;
+        others[0][1] = OTHER_A;
+        vm.expectRevert(AntseedStateAuditBase.OtherAgentsNotAscending.selector);
+        audits.addWitnessChunk(subId, _one(buyer), others);
+        others[0][0] = AGENT;
+        others[0][1] = OTHER_A;
+        vm.expectRevert(AntseedStateAuditBase.OtherAgentsNotAscending.selector);
+        audits.addWitnessChunk(subId, _one(buyer), others);
+        vm.stopPrank();
+    }
+
+    function test_multiChunkWitness() public {
+        address[] memory buyers = _captiveEpoch(AUDITED, 1_200e6, 1_200e6, 120, 0);
+        bytes32 subId = _stageAndWitness(audits, anyone, AUDITED, AGENT, buyers, _noOthers(120), 40);
+        AntseedStateAuditBase.Submission memory sub = audits.submission(subId);
+        assertEq(sub.buyerCount, 120);
+        assertEq(sub.lastBuyer, buyers[119]);
+        (AntseedCaptiveBaseAudits.CaptiveRecord memory record,) = _finalize(anyone, subId);
+        assertTrue(record.captiveHit);
+    }
+
+    // ── F6: claim finality ───────────────────────────────────────────
+
+    function test_f6_penaltyOfAClaimableEpochNeverCutsItsClaim() public {
+        _audit(AUDITED - 2, 0);
+        (AntseedCaptiveBaseAudits.CaptiveRecord memory record,) = _audit(AUDITED - 1, 0);
+        assertTrue(policy.claimableAt(AUDITED - 1));
+        assertTrue(record.penalized);
+        assertFalse(record.beforeClaimable);
+        assertEq(audits.epochEffect(AGENT, AUDITED - 1).sellerCapBps, BPS);
+        assertEq(policy.penalizedAgents(AUDITED - 1).length, 0);
+        assertEq(policy.agentClaimBps(AGENT, AUDITED - 1), BPS);
+    }
+
+    function test_f6_finalRecordNeverReplaced() public {
+        _audit(AUDITED - 1, 0);
+        _audit(AUDITED, 0);
+        _enterEpoch(NOW_EPOCH + 1, 0);
+        (, bool recorded) = _audit(AUDITED, _fresh(AUDITED));
+        assertFalse(recorded, "the epoch is claimable");
+        assertEq(audits.epochEffect(AGENT, AUDITED).sellerCapBps, 6_400);
+    }
+
+    function test_strongerRecordReplacesBeforeClaimable() public {
+        _audit(AUDITED - 1, 0);
+        _audit(AUDITED, 0);
+        (AntseedCaptiveBaseAudits.CaptiveRecord memory record, bool recorded) = _audit(AUDITED, _fresh(AUDITED));
+        assertTrue(recorded);
+        assertTrue(record.severe);
+        assertEq(policy.agentClaimBps(AGENT, AUDITED), 0);
+        (, recorded) = _audit(AUDITED, 0);
+        assertFalse(recorded, "a weaker record never replaces");
+    }
+
+    function test_clearRecord() public {
+        _audit(AUDITED - 1, 0);
+        _audit(AUDITED, 0);
+        audits.clearRecord(AUDITED, AGENT);
+        assertEq(_effect().sellerCapBps, BPS);
+        assertEq(policy.agentClaimBps(AGENT, AUDITED), BPS);
+        assertFalse(audits.recordAt(AUDITED, AGENT).captiveHit);
+
+        _audit(AUDITED, 0);
+        _enterEpoch(NOW_EPOCH + 1, 0);
+        audits.clearRecord(AUDITED, AGENT);
+        assertTrue(audits.recordAt(AUDITED, AGENT).penalized, "a claimable epoch keeps its record");
+        assertFalse(audits.latestPenalty(AGENT).penalized);
+        vm.prank(anyone);
+        vm.expectRevert();
+        audits.clearRecord(AUDITED, AGENT);
+    }
+
+    // ── standing ─────────────────────────────────────────────────────
+
+    function test_penaltyCostsGoodStanding() public {
+        _makeGoodStanding(AGENT, NOW_EPOCH);
+        assertTrue(policy.isInGoodStanding(NOW_EPOCH, AGENT));
+        _audit(AUDITED - 1, 0);
+        _audit(AUDITED, 0);
+        _makeGoodStanding(AGENT, NOW_EPOCH);
+        assertTrue(audits.disqualifiesStandingAt(AGENT, NOW_EPOCH));
+        assertFalse(audits.disqualifiesStandingAt(AGENT, AUDITED), "never the audited epoch itself");
+        assertFalse(policy.isInGoodStanding(NOW_EPOCH, AGENT));
+    }
+
+    // ── params ───────────────────────────────────────────────────────
+
+    function _defaultParams() private pure returns (AntseedCaptiveBaseAudits.CaptiveParams memory) {
+        return AntseedCaptiveBaseAudits.CaptiveParams({
+            minOtherGoodSellers: 2,
+            minExternalWeightedBps: 1_000,
+            minSecondSellerBps: 500,
+            minCaptiveShareBps: 9_000,
+            freshEscalateShareBps: 5_000,
+            windowEpochs: 4,
+            requiredWindowCount: 2,
+            validityEpochs: 2,
+            probationEpochs: 4,
+            moderateSellerCapBps: 6_400,
+            severeSellerCapBps: 0,
+            severeCaptiveBuyerCapBps: 0,
+            freshAgeSeconds: 14 days,
+            minEpochPoints: 1_000e6,
+            organicAnchorPoints: 2_000e6
+        });
+    }
+
+    function test_paramsValidation() public {
+        AntseedCaptiveBaseAudits.CaptiveParams memory p = _defaultParams();
+        p.minOtherGoodSellers = 0;
+        vm.expectRevert(AntseedStateAuditBase.InvalidValue.selector);
+        audits.setParams(p);
+        p = _defaultParams();
+        p.validityEpochs = 1;
+        vm.expectRevert(AntseedStateAuditBase.InvalidValue.selector);
+        audits.setParams(p);
+        p = _defaultParams();
+        p.requiredWindowCount = 5;
+        vm.expectRevert(AntseedStateAuditBase.InvalidValue.selector);
+        audits.setParams(p);
+        p = _defaultParams();
+        p.windowEpochs = 17;
+        vm.expectRevert(AntseedStateAuditBase.InvalidValue.selector);
+        audits.setParams(p);
+        p = _defaultParams();
+        p.moderateSellerCapBps = 10_001;
+        vm.expectRevert(AntseedStateAuditBase.InvalidValue.selector);
+        audits.setParams(p);
+        p = _defaultParams();
+        p.minCaptiveShareBps = 10_001;
+        vm.expectRevert(AntseedStateAuditBase.InvalidValue.selector);
+        audits.setParams(p);
+
+        uint32 version = audits.paramsVersion();
+        audits.setParams(_defaultParams());
+        assertEq(audits.paramsVersion(), version + 1);
+        vm.prank(anyone);
+        vm.expectRevert();
+        audits.setParams(_defaultParams());
+    }
+
+    function test_constructorRejectsGateMismatch() public {
+        MockVerificationEmissionsGate otherGate = new MockVerificationEmissionsGate();
+        AntseedAuditorRegistry otherRegistry = new AntseedAuditorRegistry(address(otherGate), address(this));
+        vm.expectRevert(AntseedStateAuditBase.GateMismatch.selector);
+        new AntseedCaptiveBaseAudits(
+            address(otherRegistry), address(policy), address(accounting), address(deposits), address(this)
+        );
+        vm.expectRevert(AntseedStateAuditBase.InvalidAddress.selector);
+        new AntseedCaptiveBaseAudits(
+            address(registry), address(policy), address(accounting), address(0x1234), address(this)
+        );
+    }
+}

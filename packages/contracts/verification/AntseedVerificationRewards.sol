@@ -8,6 +8,7 @@ import { ReentrancyGuard } from "@openzeppelin/contracts/utils/ReentrancyGuard.s
 import { Checkpoints } from "@openzeppelin/contracts/utils/structs/Checkpoints.sol";
 
 import { IAntseedAuditorRegistry } from "../interfaces/IAntseedAuditorRegistry.sol";
+import { IAntseedEmissionsGateSource } from "../interfaces/IAntseedEmissionsGateSource.sol";
 import { IAntseedEmissionsGate } from "../interfaces/IAntseedEmissionsGate.sol";
 import { IAntseedVerificationRewards } from "../interfaces/IAntseedVerificationRewards.sol";
 
@@ -65,6 +66,8 @@ contract AntseedVerificationRewards is IAntseedVerificationRewards, Ownable2Step
     mapping(address audit => mapping(uint256 epoch => uint256 credits)) public override epochTotalCredits;
     mapping(address audit => mapping(uint256 epoch => mapping(address recipient => bool done))) public override
         claimed;
+    /// @notice Whether anyone has claimed `audit`'s rewards for `epoch`: its credits are final from then on.
+    mapping(address audit => mapping(uint256 epoch => bool any)) public claimStarted;
 
     error InvalidAddress();
     error InvalidValue();
@@ -77,12 +80,15 @@ contract AntseedVerificationRewards is IAntseedVerificationRewards, Ownable2Step
     error ForfeitWindowClosed();
     error AlreadyClaimed();
     error NothingToClaim();
+    error GateMismatch();
 
     constructor(address emissionsGate_, bytes32 minterId_, address auditorRegistry_, address initialOwner)
         Ownable(initialOwner)
     {
         if (emissionsGate_.code.length == 0 || auditorRegistry_.code.length == 0) revert InvalidAddress();
         if (minterId_ == bytes32(0)) revert InvalidValue();
+        // Credits are keyed by the registry's epochs and paid by this gate's: they must be one schedule.
+        if (IAntseedEmissionsGateSource(auditorRegistry_).emissionsGate() != emissionsGate_) revert GateMismatch();
         emissionsGate = IAntseedEmissionsGate(emissionsGate_);
         minterId = minterId_;
         auditorRegistry = IAntseedAuditorRegistry(auditorRegistry_);
@@ -150,7 +156,8 @@ contract AntseedVerificationRewards is IAntseedVerificationRewards, Ownable2Step
     /// @notice Misconduct brake: drops `recipient`'s credits of `audit` for `epoch` while the epoch is
     ///         still held back, so they never pay out. The other recipients' shares grow accordingly.
     function forfeitAuditorEpochCredits(address audit, uint256 epoch, address recipient) external onlyOwner {
-        if (isClaimable(epoch)) revert ForfeitWindowClosed();
+        // Once anyone claimed, the epoch's total is spent against: a forfeit would over-pay the rest.
+        if (isClaimable(epoch) || claimStarted[audit][epoch]) revert ForfeitWindowClosed();
         uint256 forfeited = recipientCredits[audit][epoch][recipient];
         if (forfeited == 0) revert NothingToClaim();
         recipientCredits[audit][epoch][recipient] = 0;
@@ -185,7 +192,8 @@ contract AntseedVerificationRewards is IAntseedVerificationRewards, Ownable2Step
         // No share of the epoch's budget means nothing could ever pay these credits: grant none.
         if (auditedEpoch < config.rewardsStartEpoch || auditShareBpsAt(msg.sender, auditedEpoch) == 0) return 0;
 
-        address recipient = auditorRegistry.payoutOf(auditor);
+        // The audited epoch's recipient: one key maps to one recipient, and one cap, per epoch.
+        address recipient = auditorRegistry.payoutOfAt(auditor, auditedEpoch);
         uint256 have = recipientCredits[msg.sender][auditedEpoch][recipient];
         uint256 cap = config.maxCreditsPerAuditorPerEpoch;
         if (have < cap) {
@@ -240,6 +248,15 @@ contract AntseedVerificationRewards is IAntseedVerificationRewards, Ownable2Step
     //                        VIEWS
     // ═══════════════════════════════════════════════════════════════════
 
+    /// @notice Whether the gate pays this contract as the minter it was deployed for.
+    function minterIdMatches() external view returns (bool) {
+        try emissionsGate.controllerMinterIds(address(this)) returns (bytes32 id) {
+            return id == minterId;
+        } catch {
+            return false;
+        }
+    }
+
     function isAudit(address audit) external view override returns (bool) {
         return _audits[audit].allowed;
     }
@@ -289,6 +306,7 @@ contract AntseedVerificationRewards is IAntseedVerificationRewards, Ownable2Step
         (uint256 gross, uint256 reward, uint256 reserve) = _amounts(audit, epoch, recipient);
         if (gross == 0) revert NothingToClaim();
         claimed[audit][epoch][recipient] = true;
+        claimStarted[audit][epoch] = true;
         if (reward != 0) emissionsGate.claim(epoch, recipient, reward);
         if (reserve != 0) {
             address reserveRecipient = emissionsGate.emissionsReserve();

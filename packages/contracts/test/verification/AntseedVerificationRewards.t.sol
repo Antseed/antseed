@@ -57,6 +57,13 @@ contract AntseedVerificationRewardsTest is Test {
         rewards.setRewardsStartEpoch(address(audit), 0);
     }
 
+    /// @dev Sets a recipient as if set the epoch before, so it applies now.
+    function _payoutNow(address auditor, address recipient) private {
+        gate.setCurrentEpoch(EPOCH - 1);
+        registry.setPayoutRecipient(auditor, recipient);
+        gate.setCurrentEpoch(EPOCH);
+    }
+
     function _toClaimable() private {
         gate.setCurrentEpoch(EPOCH + 2);
     }
@@ -210,8 +217,8 @@ contract AntseedVerificationRewardsTest is Test {
     }
 
     function test_credit_keyedByPayoutRecipient() public {
-        registry.setPayoutRecipient(alice, carol);
-        registry.setPayoutRecipient(bob, carol);
+        _payoutNow(alice, carol);
+        _payoutNow(bob, carol);
         rewards.setMaxCreditsPerAuditorPerEpoch(address(kbf), 5);
         kbf.credit(EPOCH, alice, 3);
         assertEq(kbf.credit(EPOCH, bob, 3), 2, "one operator's keys share one cap");
@@ -286,7 +293,7 @@ contract AntseedVerificationRewardsTest is Test {
     }
 
     function test_claim_paysPayoutRecipientOfCaller() public {
-        registry.setPayoutRecipient(alice, carol);
+        _payoutNow(alice, carol);
         kbf.credit(EPOCH, alice, 1);
         rewards.setMaxAuditorShareBps(address(kbf), 10_000);
         _toClaimable();
@@ -406,5 +413,58 @@ contract AntseedVerificationRewardsTest is Test {
         uint256 paid = gate.minted(alice) + gate.minted(bob) + gate.minted(carol) + gate.minted(reserve);
         assertLe(paid, rewards.auditBudget(address(kbf), EPOCH));
         assertLe(gate.minted(alice), (rewards.auditBudget(address(kbf), EPOCH) * capBps) / 10_000);
+    }
+
+    // ── review regressions ───────────────────────────────────────────
+
+    /// @dev Credits once followed the current recipient, so rotating opened a fresh capped bucket.
+    function test_credit_rotationKeepsAuditedEpochRecipient() public {
+        rewards.setMaxCreditsPerAuditorPerEpoch(address(kbf), 1);
+        for (uint256 i; i < 5; ++i) {
+            vm.prank(registry.payoutOf(alice));
+            registry.setPayoutRecipient(alice, address(uint160(0xF000 + i)));
+            kbf.credit(EPOCH, alice, 1);
+        }
+        assertEq(rewards.recipientCredits(address(kbf), EPOCH, alice), 1);
+        assertEq(rewards.epochTotalCredits(address(kbf), EPOCH), 1);
+
+        gate.setCurrentEpoch(EPOCH + 1);
+        assertEq(kbf.credit(EPOCH, alice, 1), 0, "a grace credit uses the audited epoch's recipient and cap");
+        assertEq(kbf.credit(EPOCH + 1, alice, 1), 1);
+        assertEq(rewards.recipientCredits(address(kbf), EPOCH + 1, registry.payoutOf(alice)), 1);
+    }
+
+    /// @dev Raising the delay after a claim once reopened forfeits and over-paid the epoch.
+    function test_forfeit_closedOnceAnyoneClaimed() public {
+        kbf.credit(EPOCH, alice, 1);
+        kbf.credit(EPOCH, bob, 1);
+        _toClaimable();
+        vm.prank(alice);
+        rewards.claimAuditorReward(address(kbf), EPOCH);
+        assertTrue(rewards.claimStarted(address(kbf), EPOCH));
+        rewards.setClaimDelayEpochs(3);
+        assertFalse(rewards.isClaimable(EPOCH));
+        vm.expectRevert(AntseedVerificationRewards.ForfeitWindowClosed.selector);
+        rewards.forfeitAuditorEpochCredits(address(kbf), EPOCH, alice);
+        vm.expectRevert(AntseedVerificationRewards.ForfeitWindowClosed.selector);
+        rewards.forfeitAuditorEpochCredits(address(kbf), EPOCH, bob);
+        assertEq(rewards.epochTotalCredits(address(kbf), EPOCH), 2);
+    }
+
+    function test_constructorRejectsGateMismatch() public {
+        MockVerificationEmissionsGate otherGate = new MockVerificationEmissionsGate();
+        AntseedAuditorRegistry otherRegistry = new AntseedAuditorRegistry(address(otherGate), address(this));
+        vm.expectRevert(AntseedVerificationRewards.GateMismatch.selector);
+        new AntseedVerificationRewards(address(gate), MINTER_ID, address(otherRegistry), address(this));
+    }
+
+    function test_minterIdMatches() public {
+        assertFalse(rewards.minterIdMatches(), "the gate maps this controller to another minter");
+        vm.mockCall(
+            address(gate),
+            abi.encodeWithSelector(gate.controllerMinterIds.selector, address(rewards)),
+            abi.encode(MINTER_ID)
+        );
+        assertTrue(rewards.minterIdMatches());
     }
 }

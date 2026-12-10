@@ -1,0 +1,322 @@
+// SPDX-License-Identifier: MIT
+pragma solidity ^0.8.24;
+
+import { IVerificationModule } from "../../interfaces/IVerificationModule.sol";
+import { AntseedVerificationPolicy } from "../../policies/AntseedVerificationPolicy.sol";
+import { AntseedAuditorRegistry } from "../../verification/AntseedAuditorRegistry.sol";
+import { AntseedTeeAttestationAudits } from "../../verification/AntseedTeeAttestationAudits.sol";
+import { MockERC8004Registry } from "../mocks/MockERC8004Registry.sol";
+import { MockVerificationEmissionsGate } from "../mocks/MockVerificationEmissionsGate.sol";
+import { ActivityTestBase } from "./ActivityTestBase.sol";
+
+/// @notice Stands in for an on-chain quote verifier that records what it checked.
+contract MockTeeQuoteVerifier {
+    function record(AntseedTeeAttestationAudits tee, uint256 epoch, uint256 agentId, bytes32 image) external {
+        tee.recordVerifiedAttestation(
+            epoch, agentId, AntseedTeeAttestationAudits.TeeLevel.FULL_STACK, image, keccak256("example-quote")
+        );
+    }
+}
+
+contract AntseedTeeAttestationAuditsTest is ActivityTestBase {
+    uint8 private constant SLOT = 4;
+    uint256 private constant EPOCH = 5;
+    bytes32 private constant IMAGE = keccak256("example-seller-image");
+    bytes32 private constant EVIDENCE = keccak256("example-attestation-bundle");
+    string private constant EVIDENCE_URI = "https://example.com/attestation";
+
+    AntseedTeeAttestationAudits.TeeLevel private constant NONE = AntseedTeeAttestationAudits.TeeLevel.NONE;
+    AntseedTeeAttestationAudits.TeeLevel private constant NODE = AntseedTeeAttestationAudits.TeeLevel.NODE;
+    AntseedTeeAttestationAudits.TeeLevel private constant FULL = AntseedTeeAttestationAudits.TeeLevel.FULL_STACK;
+
+    MockERC8004Registry private identity;
+    AntseedTeeAttestationAudits private tee;
+    address private sellerOwner = address(0x0A11);
+    address[] private auditors;
+    uint256 private agentId;
+    uint32 private roleTee;
+
+    function setUp() public {
+        _deployStack();
+        identity = new MockERC8004Registry();
+        _enterEpoch(EPOCH - 1, 1_000);
+        tee = new AntseedTeeAttestationAudits(address(registry), address(policy), address(identity), address(this));
+        policy.setModule(SLOT, address(tee), _teeGuardrails());
+        roleTee = registry.ROLE_TEE_ATTESTATION();
+        for (uint256 i; i < 3; ++i) {
+            auditors.push(address(uint160(0x7EE0 + i)));
+            _addAuditor(auditors[i], roleTee);
+        }
+        vm.prank(sellerOwner);
+        agentId = identity.register();
+        _enterEpoch(EPOCH, 1_000);
+    }
+
+    function _teeGuardrails() private pure returns (AntseedVerificationPolicy.ModuleGuardrails memory g) {
+        g.enabled = true;
+        g.minSellerCapBps = 10_000;
+        g.minCaptiveBuyerCapBps = 10_000;
+        g.minBuyerCapBps = 10_000;
+        g.maxBonusBps = 1_500;
+    }
+
+    function _attest(address auditor, AntseedTeeAttestationAudits.TeeLevel level, bytes32 image) private {
+        vm.prank(auditor);
+        tee.submitTeeAttestation(EPOCH, agentId, level, image, EVIDENCE, EVIDENCE_URI);
+    }
+
+    function _bonus() private view returns (uint16) {
+        return tee.liveEffect(agentId).bonusBps;
+    }
+
+    // ── quorum ───────────────────────────────────────────────────────
+
+    function test_nodeNeedsTwoReporters() public {
+        _attest(auditors[0], NODE, IMAGE);
+        assertEq(_bonus(), 0, "one report is not a quorum");
+        assertFalse(tee.isTeeVerified(agentId));
+        _attest(auditors[1], NODE, IMAGE);
+        assertEq(_bonus(), 500);
+        assertTrue(tee.isTeeVerified(agentId));
+        AntseedTeeAttestationAudits.TeeAttestation memory a = tee.latestAttestation(agentId);
+        assertEq(uint8(a.level), uint8(NODE));
+        assertEq(a.imageDigest, IMAGE);
+        assertEq(a.validUntilEpoch, EPOCH + 2);
+        assertEq(uint8(tee.attestationAt(EPOCH, agentId).level), uint8(NODE));
+        assertEq(policy.agentActiveMask(agentId), uint16(1) << SLOT);
+        IVerificationModule.Effect memory e = tee.liveEffect(agentId);
+        assertEq(e.sellerCapBps, BPS);
+        assertEq(e.flags, 0);
+
+        _enterEpoch(EPOCH + 2, 0);
+        assertEq(_bonus(), 0, "expired");
+    }
+
+    function test_reportersMustAgreeOnLevelAndImage() public {
+        _attest(auditors[0], NODE, IMAGE);
+        _attest(auditors[1], NODE, keccak256("example-other-image"));
+        assertEq(_bonus(), 0);
+        _attest(auditors[2], FULL, IMAGE);
+        assertEq(_bonus(), 0);
+    }
+
+    function test_fullStackUpgradesNodeInTheSameEpoch() public {
+        _attest(auditors[0], NODE, IMAGE);
+        _attest(auditors[1], NODE, IMAGE);
+        vm.prank(auditors[0]);
+        vm.expectRevert(AntseedTeeAttestationAudits.AlreadyReported.selector);
+        tee.submitTeeAttestation(EPOCH, agentId, FULL, IMAGE, EVIDENCE, EVIDENCE_URI);
+        tee.setRequiredReports(1, 2);
+        _attest(auditors[2], FULL, IMAGE);
+        assertEq(_bonus(), 1_000);
+        assertEq(uint8(tee.attestationAt(EPOCH, agentId).level), uint8(FULL));
+    }
+
+    /// @dev F1: one key cannot report twice by moving its payout recipient mid-epoch.
+    function test_f1_payoutRotationCannotMakeQuorumAlone() public {
+        _attest(auditors[0], FULL, IMAGE);
+        vm.prank(auditors[0]);
+        registry.setPayoutRecipient(auditors[0], address(0xF00D));
+        vm.prank(auditors[0]);
+        vm.expectRevert(AntseedTeeAttestationAudits.AlreadyReported.selector);
+        tee.submitTeeAttestation(EPOCH, agentId, FULL, IMAGE, EVIDENCE, EVIDENCE_URI);
+        assertEq(_bonus(), 0);
+    }
+
+    function test_f1_twoKeysOfOneOperatorAreOneReporter() public {
+        address operator = address(0x0FE7);
+        _payoutNow(auditors[0], operator);
+        _payoutNow(auditors[1], operator);
+        _attest(auditors[0], FULL, IMAGE);
+        vm.prank(auditors[1]);
+        vm.expectRevert(AntseedTeeAttestationAudits.AlreadyReported.selector);
+        tee.submitTeeAttestation(EPOCH, agentId, FULL, IMAGE, EVIDENCE, EVIDENCE_URI);
+        assertTrue(tee.hasReported(EPOCH, agentId, false, operator));
+    }
+
+    function test_selfAttestationRejected() public {
+        _addAuditor(sellerOwner, roleTee);
+        vm.prank(sellerOwner);
+        vm.expectRevert(AntseedTeeAttestationAudits.SelfAudit.selector);
+        tee.submitTeeAttestation(EPOCH, agentId, FULL, IMAGE, EVIDENCE, EVIDENCE_URI);
+
+        _payoutNow(auditors[0], sellerOwner);
+        vm.prank(auditors[0]);
+        vm.expectRevert(AntseedTeeAttestationAudits.SelfAudit.selector);
+        tee.submitTeeAttestation(EPOCH, agentId, FULL, IMAGE, EVIDENCE, EVIDENCE_URI);
+    }
+
+    // ── revocation ───────────────────────────────────────────────────
+
+    function test_revocationZeroesAndANewRoundCanReattest() public {
+        _attest(auditors[0], FULL, IMAGE);
+        _attest(auditors[1], FULL, IMAGE);
+        assertEq(_bonus(), 1_000);
+        _attest(auditors[0], NONE, bytes32(0));
+        assertEq(_bonus(), 1_000, "one revocation is not a quorum");
+        _attest(auditors[1], NONE, bytes32(0));
+        assertEq(_bonus(), 0);
+        assertEq(tee.revocationRound(agentId), 1);
+        assertEq(uint8(tee.attestationAt(EPOCH, agentId).level), uint8(NONE));
+
+        _attest(auditors[0], NODE, IMAGE);
+        _attest(auditors[2], NODE, IMAGE);
+        assertEq(_bonus(), 500, "re-attested after the TEE came back");
+    }
+
+    function test_graceAttestationNeverOverridesNewerRevocation() public {
+        _enterEpoch(EPOCH + 1, 0);
+        vm.prank(auditors[0]);
+        tee.submitTeeAttestation(EPOCH + 1, agentId, NONE, bytes32(0), EVIDENCE, EVIDENCE_URI);
+        vm.prank(auditors[1]);
+        tee.submitTeeAttestation(EPOCH + 1, agentId, NONE, bytes32(0), EVIDENCE, EVIDENCE_URI);
+        _attest(auditors[0], FULL, IMAGE);
+        _attest(auditors[1], FULL, IMAGE);
+        assertEq(uint8(tee.attestationAt(EPOCH, agentId).level), uint8(FULL));
+        assertEq(_bonus(), 0, "the revocation is newer");
+    }
+
+    function test_approvedMeasurementAllowlist() public {
+        _attest(auditors[0], FULL, IMAGE);
+        _attest(auditors[1], FULL, IMAGE);
+        tee.setRequireApprovedMeasurement(true);
+        assertEq(_bonus(), 0, "the image is not approved");
+        bytes32[] memory images = new bytes32[](1);
+        images[0] = IMAGE;
+        tee.setApprovedMeasurements(images, true);
+        assertEq(_bonus(), 1_000);
+        images[0] = bytes32(0);
+        vm.expectRevert(AntseedTeeAttestationAudits.InvalidValue.selector);
+        tee.setApprovedMeasurements(images, true);
+    }
+
+    function test_clearAttestation() public {
+        _attest(auditors[0], FULL, IMAGE);
+        _attest(auditors[1], FULL, IMAGE);
+        tee.clearAttestation(agentId);
+        assertEq(_bonus(), 0);
+        assertEq(tee.revocationRound(agentId), 1);
+        vm.prank(auditors[0]);
+        vm.expectRevert();
+        tee.clearAttestation(agentId);
+    }
+
+    // ── verifier seam ────────────────────────────────────────────────
+
+    function test_verifierRecordsDirectly() public {
+        MockTeeQuoteVerifier verifier = new MockTeeQuoteVerifier();
+        vm.expectRevert(AntseedTeeAttestationAudits.NotVerifier.selector);
+        verifier.record(tee, EPOCH, agentId, IMAGE);
+        vm.expectRevert(AntseedTeeAttestationAudits.InvalidAddress.selector);
+        tee.setAttestationVerifier(address(0x1234), true);
+        tee.setAttestationVerifier(address(verifier), true);
+        verifier.record(tee, EPOCH, agentId, IMAGE);
+        assertEq(_bonus(), 1_000);
+        tee.setAttestationVerifier(address(verifier), false);
+        vm.expectRevert(AntseedTeeAttestationAudits.NotVerifier.selector);
+        verifier.record(tee, EPOCH, agentId, IMAGE);
+    }
+
+    // ── validation ───────────────────────────────────────────────────
+
+    function test_validation() public {
+        vm.startPrank(auditors[0]);
+        vm.expectRevert(AntseedTeeAttestationAudits.InvalidValue.selector);
+        tee.submitTeeAttestation(EPOCH, agentId, NODE, bytes32(0), EVIDENCE, EVIDENCE_URI);
+        vm.expectRevert(AntseedTeeAttestationAudits.InvalidValue.selector);
+        tee.submitTeeAttestation(EPOCH, agentId, NONE, IMAGE, EVIDENCE, EVIDENCE_URI);
+        vm.expectRevert(AntseedTeeAttestationAudits.InvalidValue.selector);
+        tee.submitTeeAttestation(EPOCH, agentId, NODE, IMAGE, bytes32(0), EVIDENCE_URI);
+        vm.expectRevert(AntseedTeeAttestationAudits.UnknownAgent.selector);
+        tee.submitTeeAttestation(EPOCH, 0, NODE, IMAGE, EVIDENCE, EVIDENCE_URI);
+        vm.expectRevert(AntseedTeeAttestationAudits.UnknownAgent.selector);
+        tee.submitTeeAttestation(EPOCH, 999, NODE, IMAGE, EVIDENCE, EVIDENCE_URI);
+        vm.expectRevert(AntseedTeeAttestationAudits.EpochClosed.selector);
+        tee.submitTeeAttestation(EPOCH + 1, agentId, NODE, IMAGE, EVIDENCE, EVIDENCE_URI);
+        vm.stopPrank();
+
+        vm.prank(address(0xE0A));
+        vm.expectRevert(AntseedTeeAttestationAudits.NotAuditor.selector);
+        tee.submitTeeAttestation(EPOCH, agentId, NODE, IMAGE, EVIDENCE, EVIDENCE_URI);
+        address kbfOnly = address(0xCBF);
+        _addAuditor(kbfOnly, registry.ROLE_KBF());
+        vm.prank(kbfOnly);
+        vm.expectRevert(AntseedTeeAttestationAudits.NotAuditor.selector);
+        tee.submitTeeAttestation(EPOCH, agentId, NODE, IMAGE, EVIDENCE, EVIDENCE_URI);
+
+        _enterEpoch(EPOCH + 2, 0);
+        vm.prank(auditors[0]);
+        vm.expectRevert(AntseedTeeAttestationAudits.EpochClosed.selector);
+        tee.submitTeeAttestation(EPOCH, agentId, NODE, IMAGE, EVIDENCE, EVIDENCE_URI);
+    }
+
+    /// @dev F10: the evidence link is shown to people, so it must be a plain https or ipfs link.
+    function test_f10_evidenceUriSanitized() public {
+        string[7] memory rejected = [
+            "http://example.com/a",
+            "https://a b",
+            "https://a\"b",
+            "ipfs://<x>",
+            "ipfs://a\\b",
+            "https://a`b",
+            string(abi.encodePacked("https://", new bytes(249)))
+        ];
+        vm.startPrank(auditors[0]);
+        for (uint256 i; i < rejected.length; ++i) {
+            vm.expectRevert(AntseedTeeAttestationAudits.InvalidEvidenceUri.selector);
+            tee.submitTeeAttestation(EPOCH, agentId, NODE, IMAGE, EVIDENCE, rejected[i]);
+        }
+        tee.submitTeeAttestation(EPOCH, agentId, NODE, IMAGE, EVIDENCE, "ipfs://example-bundle");
+        vm.stopPrank();
+    }
+
+    // ── params ───────────────────────────────────────────────────────
+
+    function test_params() public {
+        assertEq(tee.nodeBonusBps(), 500);
+        assertEq(tee.fullStackBonusBps(), 1_000);
+        assertEq(tee.validityEpochs(), 2);
+        assertEq(tee.requiredReports(), 2);
+        assertEq(tee.requiredRevokeReports(), 2);
+        assertFalse(tee.requireApprovedMeasurement());
+        vm.expectRevert(AntseedTeeAttestationAudits.InvalidValue.selector);
+        tee.setBonusParams(1_001, 1_000);
+        vm.expectRevert(AntseedTeeAttestationAudits.InvalidValue.selector);
+        tee.setBonusParams(500, 5_001);
+        vm.expectRevert(AntseedTeeAttestationAudits.InvalidValue.selector);
+        tee.setValidityEpochs(1);
+        vm.expectRevert(AntseedTeeAttestationAudits.InvalidValue.selector);
+        tee.setValidityEpochs(53);
+        vm.expectRevert(AntseedTeeAttestationAudits.InvalidValue.selector);
+        tee.setRequiredReports(0, 2);
+        vm.expectRevert(AntseedTeeAttestationAudits.InvalidValue.selector);
+        tee.setRequiredReports(2, 6);
+        tee.setBonusParams(300, 800);
+        tee.setValidityEpochs(4);
+        _attest(auditors[0], NODE, IMAGE);
+        _attest(auditors[1], NODE, IMAGE);
+        assertEq(_bonus(), 300);
+        assertEq(tee.latestAttestation(agentId).validUntilEpoch, EPOCH + 4);
+        vm.prank(auditors[0]);
+        vm.expectRevert();
+        tee.setBonusParams(500, 1_000);
+    }
+
+    function test_neverCutsClaimsOrStanding() public {
+        _attest(auditors[0], FULL, IMAGE);
+        _attest(auditors[1], FULL, IMAGE);
+        IVerificationModule.Effect memory e = tee.epochEffect(agentId, EPOCH);
+        assertEq(e.sellerCapBps, BPS);
+        assertEq(e.bonusBps, 0);
+        assertFalse(tee.disqualifiesStandingAt(agentId, EPOCH + 1));
+    }
+
+    function test_constructorChecks() public {
+        MockVerificationEmissionsGate otherGate = new MockVerificationEmissionsGate();
+        AntseedAuditorRegistry otherRegistry = new AntseedAuditorRegistry(address(otherGate), address(this));
+        vm.expectRevert(AntseedTeeAttestationAudits.GateMismatch.selector);
+        new AntseedTeeAttestationAudits(address(otherRegistry), address(policy), address(identity), address(this));
+        vm.expectRevert(AntseedTeeAttestationAudits.InvalidAddress.selector);
+        new AntseedTeeAttestationAudits(address(registry), address(policy), address(0x1234), address(this));
+    }
+}
