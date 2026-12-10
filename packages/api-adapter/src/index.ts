@@ -14,7 +14,9 @@ export {
 
 export {
   transformResponse,
+  transformResponseWithOutcome,
   type ServiceApiResponseTransformOptions,
+  type ServiceApiResponseTransformResult,
 } from './response-transform.js';
 
 export {
@@ -47,6 +49,9 @@ export {
   isStreamErrorType,
   SseLineScanner,
   parseMultipartFormFields,
+  parseSseBlock,
+  SseBlockScanner,
+  type ParsedSseEvent,
   isDeliveredImageOutput,
   isImageEditPath,
   isMultipartFormData,
@@ -66,6 +71,7 @@ export {
   toNonNegativeInt,
   isEncryptedReasoning,
   type StreamingResponseAdapter,
+  type StreamingResponseOutcome,
 } from './utils.js';
 
 export {
