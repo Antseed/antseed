@@ -23,6 +23,8 @@ const USAGE_ACCOUNTING_ABI = [
   'function epochUsage(uint256 epoch) external view returns (tuple(tuple(uint256 points, uint256 weightedPoints) buyers, tuple(uint256 points, uint256 weightedPoints) sellers))',
   'function buyerUsageTotal(address buyer) external view returns (tuple(uint256 points, uint256 weightedPoints))',
   'function buyerEpochUsage(uint256 epoch, address buyer) external view returns (tuple(uint256 points, uint256 weightedPoints))',
+  'function buyerAgentUsageTotal(address buyer, uint256 agentId) external view returns (tuple(uint256 points, uint256 weightedPoints))',
+  'function buyerAgentEpochUsage(uint256 epoch, address buyer, uint256 agentId) external view returns (tuple(uint256 points, uint256 weightedPoints))',
   'function agentEpochUsage(uint256 epoch, uint256 agentId) external view returns (tuple(uint256 points, uint256 weightedPoints))',
   'function totalBuyerPointsByEpoch(uint256 epoch) external view returns (uint256)',
   'function totalSellerPointsByEpoch(uint256 epoch) external view returns (uint256)',
@@ -37,7 +39,25 @@ const USAGE_ACCOUNTING_ABI = [
   'function minimumAccountedPoolPower() external view returns (uint256)',
   'function sellerPools() external view returns (address)',
   'function usageRewards() external view returns (address)',
+  'event UsagePointsAccrued(uint256 indexed epoch, address indexed buyer, address indexed seller, uint256 agentId, uint256 rawPoints, uint256 buyerPoints, uint256 sellerPoints, uint256 poolPower, uint256 poolWeight, uint256 weightedBuyerPoints, uint256 weightedSellerPoints)',
 ] as const;
+
+/** One `UsagePointsAccrued` log: points one settlement accrued to a buyer and a seller. */
+export interface UsagePointsAccruedEvent {
+  epoch: bigint;
+  buyer: string;
+  seller: string;
+  agentId: bigint;
+  rawPoints: bigint;
+  buyerPoints: bigint;
+  sellerPoints: bigint;
+  poolPower: bigint;
+  poolWeight: bigint;
+  weightedBuyerPoints: bigint;
+  weightedSellerPoints: bigint;
+  blockNumber: number;
+  transactionHash: string;
+}
 
 function toPoints(result: { points?: bigint; 0?: bigint; 1?: bigint }): UsagePoints {
   const tuple = result as unknown as [bigint, bigint];
@@ -78,6 +98,41 @@ export class UsageAccountingClient extends BaseEvmClient {
   }
   async buyerUsageTotal(buyer: string): Promise<UsagePoints> { return toPoints(await this.contract().getFunction('buyerUsageTotal')(buyer)); }
   async buyerEpochUsage(epoch: number, buyer: string): Promise<UsagePoints> { return toPoints(await this.contract().getFunction('buyerEpochUsage')(epoch, buyer)); }
+  /** The buyer's lifetime points with one agent; `buyerUsageTotal` minus this is its spend elsewhere. */
+  async buyerAgentUsageTotal(buyer: string, agentId: number | bigint): Promise<UsagePoints> {
+    return toPoints(await this.contract().getFunction('buyerAgentUsageTotal')(buyer, BigInt(agentId)));
+  }
+  async buyerAgentEpochUsage(epoch: number | bigint, buyer: string, agentId: number | bigint): Promise<UsagePoints> {
+    return toPoints(await this.contract().getFunction('buyerAgentEpochUsage')(BigInt(epoch), buyer, BigInt(agentId)));
+  }
+  /**
+   * `UsagePointsAccrued` logs in `[fromBlock, toBlock]`, optionally for one epoch and seller.
+   * The caller bounds the range (the RPC's `eth_getLogs` limit applies).
+   */
+  async queryUsagePointsAccrued(
+    fromBlock: number,
+    toBlock: number,
+    filter: { epoch?: number | bigint; seller?: string } = {},
+  ): Promise<UsagePointsAccruedEvent[]> {
+    const contract = this.contract();
+    const eventFilter = contract.filters.UsagePointsAccrued!(
+      filter.epoch === undefined ? null : BigInt(filter.epoch),
+      null,
+      filter.seller ?? null,
+    );
+    const logs = await contract.queryFilter(eventFilter, fromBlock, toBlock);
+    return logs.flatMap((log) => {
+      if (!('args' in log) || !log.args) return [];
+      const a = log.args;
+      return [{
+        epoch: BigInt(a[0]), buyer: String(a[1]), seller: String(a[2]), agentId: BigInt(a[3]),
+        rawPoints: BigInt(a[4]), buyerPoints: BigInt(a[5]), sellerPoints: BigInt(a[6]),
+        poolPower: BigInt(a[7]), poolWeight: BigInt(a[8]),
+        weightedBuyerPoints: BigInt(a[9]), weightedSellerPoints: BigInt(a[10]),
+        blockNumber: log.blockNumber, transactionHash: log.transactionHash,
+      }];
+    });
+  }
   async agentEpochUsage(epoch: number, agentId: number): Promise<UsagePoints> { return toPoints(await this.contract().getFunction('agentEpochUsage')(epoch, agentId)); }
   totalBuyerPointsByEpoch(epoch: number): Promise<bigint> { return this.contract().getFunction('totalBuyerPointsByEpoch')(epoch); }
   totalSellerPointsByEpoch(epoch: number): Promise<bigint> { return this.contract().getFunction('totalSellerPointsByEpoch')(epoch); }

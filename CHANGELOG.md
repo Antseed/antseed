@@ -6,6 +6,10 @@ This project uses selective package publishing. Each release entry lists the pub
 
 ## Unreleased
 
+### Added
+
+- Contracts, Node, CLI: seller activity audits, a second verification method beside KBF. New contracts (not deployed yet) keep activity verdicts per seller (`AntseedActivityStore`), judge a seller's buyers from on-chain usage (`AntseedActivityStateAudits`: a captive buyer base, or buyers established elsewhere) and let a quorum of assigned auditors report what they saw when they bought from a seller (`AntseedActivityQuorumAudits`, credited on the verification results contract). A points modifier (`AntseedActivityPointsPolicy`, inactive until switched on) applies the verdicts to seller and captive-buyer points. Node adds `ActivityAuditsClient` and `VerificationResultsClient`, and the KBF `VerifierClient` now reads rewards through the latter. The CLI adds `antseed verifier activity` (`assignment`, `run`, `submit`, `status`), the `verifier.activity` settings and `payments.crypto.activity*Address`, and `antseed verifier rewards --audit kbf|quorum|all` (default `kbf`, as before).
+
 ### Changed
 
 - Source builds: building from source needs pnpm 12 (`packageManager` pins 12.26.0; pnpm 9 no longer gets fixes). The settings that were in `package.json#pnpm` and `.npmrc` now live in `pnpm-workspace.yaml`, and the dependencies allowed to run install scripts are the ones set to `true` under its `allowBuilds`. The Nix flake builds the same pnpm release.

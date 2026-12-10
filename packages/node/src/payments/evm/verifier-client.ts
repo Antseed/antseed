@@ -8,6 +8,7 @@ import {
   type ContractEventName,
 } from 'ethers';
 import { BaseEvmClient } from './base-evm-client.js';
+import { VERIFICATION_RESULTS_ABI, VerificationResultsClient, type AuditorCredits } from './verification-results-client.js';
 import { queryInBlockChunks, resolveScanFromBlock } from './block-range.js';
 
 export interface VerifierClientConfig {
@@ -113,11 +114,6 @@ export interface AuditorSetEvent {
   transactionHash: string;
 }
 
-export interface AuditorCredits {
-  auditor: bigint;
-  total: bigint;
-}
-
 /** How an auditor shows itself in UIs (`AntseedKbfAudits.auditorProfile`). Empty strings when unset. */
 export interface AuditorProfile {
   name: string;
@@ -189,35 +185,7 @@ export const KBF_AUDITS_ABI = [
   'event ModelCreditsPerAuditSet(bytes32 indexed modelHash,uint32 credits)',
 ] as const;
 
-/** `AntseedVerificationResults`: verdicts and verification rewards, for every audit. */
-export const VERIFICATION_RESULTS_ABI = [
-  'function serviceStatus(uint256 agentId,bytes32 serviceHash) external view returns ((bytes32 modelHash,uint8 verdict,uint64 updatedAt,uint64 epoch,address audit,uint64 validUntilEpoch))',
-  'function agentStatus(uint256 agentId) external view returns ((uint16 verifiedCount,uint16 diffCount))',
-  'function isVerified(uint256 agentId) external view returns (bool)',
-  'function liveVerdict(uint256 agentId,bytes32 serviceHash) external view returns (uint8)',
-  'function serviceClears(uint256 agentId,bytes32 serviceHash) external view returns (uint256)',
-  'function diffChanges(uint256 agentId,bytes32 serviceHash) external view returns (uint256)',
-  'function emissionsGate() external view returns (address)',
-  'function currentEpoch() external view returns (uint256)',
-  'function isAudit(address audit) external view returns (bool)',
-  'function auditShareBps(address audit) external view returns (uint16)',
-  'function auditShareBpsAt(address audit,uint256 epoch) external view returns (uint16)',
-  'function auditBudget(address audit,uint256 epoch) external view returns (uint256)',
-  'function rewardsStartEpoch(address audit) external view returns (uint64)',
-  'function maxCreditsPerAuditorPerEpoch(address audit) external view returns (uint32)',
-  'function maxAuditorShareBps(address audit) external view returns (uint16)',
-  'function epochCredits(address audit,uint256 epoch) external view returns (uint256)',
-  'function auditorEpochCredits(address audit,uint256 epoch,address auditor) external view returns (uint256)',
-  'function auditorEpochClaimed(address audit,uint256 epoch,address auditor) external view returns (bool)',
-  'function claimAuditorReward(address audit,uint256 epoch) external',
-  'function pendingAuditorReward(address audit,address auditor,uint256 epoch) external view returns (uint256)',
-  'function paused() external view returns (bool)',
-  'event ServiceStatusChanged(uint256 indexed agentId,bytes32 indexed serviceHash,bytes32 modelHash,uint8 previous,uint8 current,address audit,uint256 epoch,uint256 validUntilEpoch)',
-  'event ServiceCleared(uint256 indexed agentId,bytes32 indexed serviceHash,uint256 epoch,uint256 clears)',
-  'event AgentStatusChanged(uint256 indexed agentId,uint16 verifiedCount,uint16 diffCount)',
-  'event Credited(address indexed audit,uint256 indexed epoch,address indexed auditor,uint256 credits)',
-  'event AuditorRewardClaimed(address indexed audit,uint256 indexed epoch,address indexed auditor,uint256 credits,uint256 totalCredits,uint256 grossAmount,uint256 claimableAmount,uint256 reserveAmount)',
-] as const;
+export { VERIFICATION_RESULTS_ABI, VerificationResultsClient, type AuditorCredits };
 
 
 const EMISSIONS_GATE_EPOCH_ABI = [
@@ -323,6 +291,21 @@ export class VerifierClient extends BaseEvmClient {
     return getAddress(String((await this._results()).target));
   }
 
+  /**
+   * The results layer as a client, on this client's provider (built per call, so a swapped
+   * provider is always the one used). Every reward read and write passes the KBF contract.
+   */
+  async resultsClient(): Promise<VerificationResultsClient> {
+    return new VerificationResultsClient({
+      rpcUrl: this._config.rpcUrl,
+      ...(this._config.fallbackRpcUrls ? { fallbackRpcUrls: this._config.fallbackRpcUrls } : {}),
+      contractAddress: await this.resultsAddress(),
+      ...(this._config.evmChainId === undefined ? {} : { evmChainId: this._config.evmChainId }),
+      // Reward claims wait for their receipts as long as this client's own writes do.
+      ...(this._config.receiptWaitLimitMs === undefined ? {} : { receiptWaitLimitMs: this._config.receiptWaitLimitMs }),
+    }).withProvider(this._provider);
+  }
+
   /** Records one auditor's results for every seller audited as one model, on the KBF contract. */
   async submitModelAudit(signer: AbstractSigner, input: SubmitModelAuditInput): Promise<string> {
     return this._execWrite(
@@ -342,27 +325,17 @@ export class VerifierClient extends BaseEvmClient {
    * them: `results.claimAuditorReward(kbf, epoch)`. Returns the transaction hashes in order.
    */
   async claimAuditorRewards(signer: AbstractSigner, epochs: readonly (number | bigint)[]): Promise<string[]> {
-    const writer = new ResultsWriter(this._config, await this.resultsAddress()).withProvider(this._provider);
-    const audit = getAddress(this._contractAddress);
-    const hashes: string[] = [];
-    for (const epoch of epochs) hashes.push(await writer.claimAuditorReward(signer, audit, BigInt(epoch)));
-    return hashes;
+    return (await this.resultsClient()).claimAuditorRewards(signer, this._contractAddress, epochs);
   }
 
   /** Claimable KBF reward of a finalized epoch: `results.pendingAuditorReward(kbf, auditor, epoch)`. */
   async pendingAuditorReward(auditor: string, epoch: number | bigint): Promise<bigint> {
-    const results = await this._results();
-    return BigInt(await results.getFunction('pendingAuditorReward')(this._contractAddress, getAddress(auditor), BigInt(epoch)));
+    return (await this.resultsClient()).pendingAuditorReward(this._contractAddress, auditor, epoch);
   }
 
   /** KBF credits the auditor earned in `epoch`, and the epoch's KBF total, from the results contract. */
   async auditCredits(auditor: string, epoch: number | bigint): Promise<AuditorCredits> {
-    const results = await this._results();
-    const [auditorCredits, total] = await Promise.all([
-      results.getFunction('auditorEpochCredits')(this._contractAddress, BigInt(epoch), getAddress(auditor)),
-      results.getFunction('epochCredits')(this._contractAddress, BigInt(epoch)),
-    ]);
-    return { auditor: BigInt(auditorCredits), total: BigInt(total) };
+    return (await this.resultsClient()).auditCredits(this._contractAddress, auditor, epoch);
   }
 
   /** Audits of `model` (a model hash) by `auditor` in `epoch` that earned credits; at most `perModel` of `creditLimits`. */
@@ -391,16 +364,7 @@ export class VerifierClient extends BaseEvmClient {
    * (default: the latest setting) and the most of that share one auditor can receive, both in bps.
    */
   async rewardSettings(epoch?: number | bigint): Promise<{ rewardsStartEpoch: bigint; shareBps: number; maxAuditorShareBps: number }> {
-    const results = await this._results();
-    const audit = this._contractAddress;
-    const [start, share, cap] = await Promise.all([
-      results.getFunction('rewardsStartEpoch')(audit),
-      epoch === undefined
-        ? results.getFunction('auditShareBps')(audit)
-        : results.getFunction('auditShareBpsAt')(audit, BigInt(epoch)),
-      results.getFunction('maxAuditorShareBps')(audit),
-    ]);
-    return { rewardsStartEpoch: BigInt(start), shareBps: Number(share), maxAuditorShareBps: Number(cap) };
+    return (await this.resultsClient()).rewardSettings(this._contractAddress, epoch);
   }
 
   /** The auditor's display profile on the KBF contract; empty strings when never set. */
@@ -647,16 +611,5 @@ export class VerifierClient extends BaseEvmClient {
       (start, end) => contract.queryFilter(event, start, end),
       { chunkBlocks: this._logQueryChunkBlocks, openEnded },
     );
-  }
-}
-
-/** Sends writes to the results contract on the same provider and nonce scope as the client. */
-class ResultsWriter extends BaseEvmClient {
-  constructor(config: VerifierClientConfig, resultsAddress: string) {
-    super(config.rpcUrl, resultsAddress, config.fallbackRpcUrls, config.evmChainId, NO_READ_CACHE);
-  }
-
-  claimAuditorReward(signer: AbstractSigner, audit: string, epoch: bigint): Promise<string> {
-    return this._execWrite(signer, VERIFICATION_RESULTS_ABI, 'claimAuditorReward', audit, epoch);
   }
 }

@@ -18,7 +18,7 @@ export { BaseEvmClient, ReceiptWaitTimeoutError, withUrlCredentials } from './ev
 
 // Deposits client (buyer deposits + seller payouts)
 export { DepositsClient } from './evm/deposits-client.js';
-export type { DepositsClientConfig, BuyerBalanceInfo } from './evm/deposits-client.js';
+export type { DepositsClientConfig, BuyerBalanceInfo, BuyerAccountInfo } from './evm/deposits-client.js';
 
 // Channels client (reserve, settle, timeout)
 export { ChannelsClient } from './evm/channels-client.js';
@@ -54,6 +54,45 @@ export {
   VERIFICATION_REWARDS_OFF,
   validateAuditorProfile,
 } from './evm/verifier-client.js';
+export { VerificationResultsClient, VERIFICATION_RESULTS_ABI } from './evm/verification-results-client.js';
+export type { VerificationResultsClientConfig, AuditRewardSettings } from './evm/verification-results-client.js';
+// Seller activity audits (store, state audits, quorum audits)
+export {
+  ActivityAuditsClient,
+  ACTIVITY_STORE_ABI,
+  ACTIVITY_STATE_AUDITS_ABI,
+  ACTIVITY_QUORUM_AUDITS_ABI,
+  ACTIVITY_VERDICT,
+  ACTIVITY_AUDIT_KIND,
+  ACTIVITY_STATE_RULE,
+  ACTIVITY_PROBE_TAG,
+  MAX_ACTIVITY_EVIDENCE_URI_BYTES,
+  ACTIVITY_MAX_MODULES,
+  PROBE_CHANNEL_SETTLED_STATUS,
+  activityProbeMessageHash,
+  activityVerdictName,
+  decodeProbeProof,
+  encodeProbeProof,
+  isValidActivityEvidenceUri,
+  observationArgs,
+  stagedSubmissionId,
+} from './evm/activity-audits-client.js';
+export type {
+  ActivityAuditsClientConfig,
+  ActivityModuleConfig,
+  ActivityObservationEvent,
+  ActivityStateRule,
+  ActivityStoredVerdict,
+  ActivityVerdict,
+  ActivityVerdictName,
+  ActivityVerdictRecordedEvent,
+  CaptiveParams,
+  EstablishedParams,
+  QuorumParams,
+  QuorumProgress,
+  StateAuditSubmission,
+  SubmitObservationInput,
+} from './evm/activity-audits-client.js';
 // The verifier's tokenizer pre-check: which probe text counts are compared on, and the input tokens a seller signed
 export { isSafeProbe, PROBE_GUARD_RANGES } from './evm/tokenizer-probe-guard.js';
 export { promptTokensOfBody } from './evm/tokenizer-usage.js';
@@ -132,7 +171,7 @@ export type { EmissionsClientConfig, EmissionsEpochParams } from './evm/emission
 export { RegistryClient } from './evm/registry-client.js';
 export type { RegistryClientConfig } from './evm/registry-client.js';
 export { UsageAccountingClient } from './evm/usage-accounting-client.js';
-export type { UsageAccountingClientConfig, UsagePoints, UsageTotals } from './evm/usage-accounting-client.js';
+export type { UsageAccountingClientConfig, UsagePoints, UsageTotals, UsagePointsAccruedEvent } from './evm/usage-accounting-client.js';
 export { UsageRewardsClient } from './evm/usage-rewards-client.js';
 export type { UsageRewardsClientConfig, DynamicUsageConfig } from './evm/usage-rewards-client.js';
 export { SellerPoolsClient, estimateEarlyExit, positionState, projectedEarlyExitSlashBps } from './evm/seller-pools-client.js';
