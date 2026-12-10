@@ -10,7 +10,7 @@ import {
 } from '@antseed/node'
 import type { SellerPromote, SellerServicePricing, SellerVerificationStatus } from '../gateway/console-api/types.js'
 import { peerKey } from './market.js'
-import { bad, patchSellerConfig, readRaw, sellerConfigAccess } from './settings.js'
+import { bad, isTargetTeeSeller, patchSellerConfig, readRaw, sellerConfigAccess } from './settings.js'
 import { serviceKind } from './unit-price.js'
 
 type Verifications = { domains: Array<{ domain: string; methods?: Array<'dns-txt' | 'https-well-known'> }>; github: Array<{ username: string; repository?: string }> }
@@ -84,8 +84,8 @@ export class VerificationChecks {
 }
 
 /** The claims as configured (domain methods included), which is what buyers check. */
-export async function readSellerVerifications(configPath: string, dataDir: string): Promise<Verifications> {
-  return verificationsOf(await readRaw(configPath, dataDir))
+export async function readSellerVerifications(configPath: string, dataDir: string, env: NodeJS.ProcessEnv = process.env): Promise<Verifications> {
+  return verificationsOf(await readRaw(configPath, dataDir, env))
 }
 
 export async function readSellerPromote(options: {
@@ -102,10 +102,14 @@ export async function readSellerPromote(options: {
   networkLoading?: boolean
   /** The APIs the seller announces for a service, from its own network row. */
   announcedProtocols?: (provider: string, service: string) => string[]
+  /** This process's environment (`isTargetTeeSeller`). */
+  env?: NodeJS.ProcessEnv
 }): Promise<SellerPromote> {
-  const raw = await readRaw(options.configPath, options.dataDir)
+  // Read once, so the claims and whether they can be saved come from one view of the seller.
+  const tee = await isTargetTeeSeller(options.dataDir, options.env, options.configPath)
+  const raw = await readRaw(options.configPath, options.dataDir, options.env, tee)
   const claims = verificationsOf(raw)
-  const access = await sellerConfigAccess(options.configPath, options.dataDir)
+  const access = await sellerConfigAccess(options.configPath, options.dataDir, options.env, tee)
   const peer = options.peerId ? peerKey(options.peerId) : null
   if (peer && options.startChecks !== false) options.checks.ensure(peer, claims)
   const identity = (raw.identity ?? {}) as { displayName?: string }
@@ -144,7 +148,7 @@ export async function readSellerPromote(options: {
 }
 
 /** Replaces `seller.verifications` (validated like every config edit); applies when the seller restarts. */
-export async function updateSellerVerifications(configPath: string, dataDir: string, body: unknown): Promise<void> {
+export async function updateSellerVerifications(configPath: string, dataDir: string, body: unknown, env: NodeJS.ProcessEnv = process.env): Promise<void> {
   const input = (body ?? {}) as { domains?: unknown; github?: unknown }
   if (!Array.isArray(input.domains) || !Array.isArray(input.github)) bad('Send { domains: [...], github: [...] }')
   const domains = input.domains.map((entry) => {
@@ -170,5 +174,5 @@ export async function updateSellerVerifications(configPath: string, dataDir: str
     })
     if (saved.length === 0 && github.length === 0) delete seller.verifications
     else seller.verifications = { ...(saved.length ? { domains: saved } : {}), ...(github.length ? { github } : {}) }
-  })
+  }, undefined, env)
 }
