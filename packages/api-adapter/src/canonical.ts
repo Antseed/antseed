@@ -158,6 +158,7 @@ export interface CanonicalLlmResponse {
   model: string;
   output: CanonicalOutputItem[];
   stopReason: string | null;
+  incomplete?: boolean;
   endTurn?: boolean;
   /** The model's reasoning beside its answer: a chat model's `reasoning_content`, or a Messages model's `thinking`. */
   reasoning?: string;
@@ -749,7 +750,7 @@ export function normalizeOpenAIResponsesResponseBody(
 
   const usage = extractReportedUsage(body, 'openai-responses');
   const stopReason = openAIResponsesStopReason(body, output.some((item) => item.type === 'function_call'));
-  return { id, model, output, stopReason, usage };
+  return { id, model, output, stopReason, ...(body.status === 'incomplete' ? { incomplete: true } : {}), usage };
 }
 
 export function normalizeAnthropicMessagesResponseBody(

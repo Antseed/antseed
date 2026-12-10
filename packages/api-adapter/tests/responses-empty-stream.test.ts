@@ -379,6 +379,24 @@ describe('a whole chat answer streamed to a Responses client', () => {
     )!;
     expect(buffered.noAnswer).toBe(false);
 
+    const bufferedNoDetails = transformResponseWithOutcome(
+      {
+        requestId: 'r',
+        statusCode: 200,
+        headers: { 'content-type': 'application/json' },
+        body: encoder.encode(JSON.stringify({
+          id: 'resp_nodet_buf',
+          object: 'response',
+          model: 'example-model',
+          status: 'incomplete',
+          output: [],
+          usage: { input_tokens: 5, output_tokens: 0 },
+        })),
+      },
+      { from: 'openai-responses', to: 'anthropic-messages', streamRequested: false, fallbackModel: 'example-model' },
+    )!;
+    expect(bufferedNoDetails.noAnswer).toBe(false);
+
     const streamed = `event: response.created\ndata: ${JSON.stringify({ type: 'response.created', response: { id: 'resp_custom', model: 'example-model', status: 'in_progress', output: [] } })}\n\n`
       + `event: response.incomplete\ndata: ${JSON.stringify({ type: 'response.incomplete', response: { id: 'resp_custom', model: 'example-model', status: 'incomplete', incomplete_details: { reason: 'turn_limit' }, output: [], usage: { input_tokens: 5, output_tokens: 0 } } })}\n\n`;
     const adapter = createStreamingAdapter({ from: 'openai-responses', to: 'anthropic-messages', fallbackModel: 'example-model' })!;
@@ -387,7 +405,7 @@ describe('a whole chat answer streamed to a Responses client', () => {
     expect(adapter.outcome!()).toBe('incomplete');
 
     const streamedNoDetails = `event: response.created\ndata: ${JSON.stringify({ type: 'response.created', response: { id: 'resp_nodet', model: 'example-model', status: 'in_progress', output: [] } })}\n\n`
-      + `event: response.incomplete\ndata: ${JSON.stringify({ type: 'response.incomplete', response: { id: 'resp_nodet', model: 'example-model', status: 'incomplete', output: [], usage: { input_tokens: 5, output_tokens: 0 } } })}\n\n`;
+      + `event: response.incomplete\ndata: ${JSON.stringify({ type: 'response.incomplete', response: { id: 'resp_nodet', model: 'example-model', status: 'in_progress', output: [], usage: { input_tokens: 5, output_tokens: 0 } } })}\n\n`;
     const noDetailsAdapter = createStreamingAdapter({ from: 'openai-responses', to: 'anthropic-messages', fallbackModel: 'example-model' })!;
     noDetailsAdapter.adaptChunk({ requestId: 'r', data: encoder.encode(streamedNoDetails), done: false });
     noDetailsAdapter.adaptChunk({ requestId: 'r', data: new Uint8Array(0), done: true });

@@ -241,6 +241,7 @@ function normalizeFinishReason(reason: unknown): FinishReason | null {
     case 'length':
     case 'max_tokens':
     case 'max_output_tokens':
+    case 'model_context_window_exceeded':
       return 'length'
     case 'tool_calls':
     case 'function_call':

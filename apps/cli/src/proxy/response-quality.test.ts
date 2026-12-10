@@ -60,6 +60,7 @@ test('a refusal is an answer', () => {
   assert.equal(isEmptyAnswer(SSE_TYPE, sse({ type: 'message_start', message: {} }, { type: 'message_delta', delta: { stop_reason: 'stop_sequence' } }, { type: 'message_stop' })), false)
   assert.equal(isEmptyAnswer(SSE_TYPE, sse({ type: 'message_start', message: {} }, { type: 'message_delta', delta: { stop_reason: 'pause_turn' } }, { type: 'message_stop' })), false)
   assert.equal(isEmptyAnswer(SSE_TYPE, sse({ type: 'response.incomplete', response: { status: 'incomplete', incomplete_details: { reason: 'content_filter' }, output: [] } })), false)
+  assert.equal(summarize(sse({ type: 'message_start', message: {} }, { type: 'message_delta', delta: { stop_reason: 'model_context_window_exceeded' } }, { type: 'message_stop' })).finishReason, 'length')
 })
 
 test('legacy completions and legacy function calls are answers', () => {

@@ -948,7 +948,7 @@ function streamFailureDescription(reason: 'stream-error' | 'missing-end-signal')
   return reason === 'missing-end-signal' ? 'stream ended unfinished' : 'stream interrupted'
 }
 
-/** Maps a translated stream's adapter outcome onto `SellerStreamVerdict`, matching `classifySellerStream`'s precedence. */
+/** Maps a translated stream's adapter outcome onto `SellerStreamVerdict`: upstream errors still count after client abort, while cut-offs and empty endings after abort map to `'other'`. */
 function classifyAdaptedStream(outcome: StreamingResponseOutcome, clientAborted: boolean): SellerStreamVerdict {
   if (outcome === 'error') return 'error'
   if (clientAborted) return 'other'

@@ -7734,24 +7734,13 @@ test('a transport reset after a translated Messages stream finished empty still 
   const clock = makeTestClock()
   const { cheap, extra } = makeModelSellers()
   const proxy = makeBuyerProxyWithPeers([cheap, extra], [cheap, extra], permissiveRouter(), clock.now, priceAndTrustPreferences)
-  const attempts: string[] = []
   const emptyFinishedFrames = `data: ${JSON.stringify({ id: 'chatcmpl-x', object: 'chat.completion.chunk', model: 'gpt-5', choices: [{ index: 0, delta: { role: 'assistant' }, finish_reason: null }] })}\n\n`
     + `data: ${JSON.stringify({ id: 'chatcmpl-x', object: 'chat.completion.chunk', model: 'gpt-5', choices: [{ index: 0, delta: {}, finish_reason: 'stop' }] })}\n\n`
-  let first = true
-  ;(proxy as any)._node.sendRequestStream = async (peer: PeerInfo, request: SerializedHttpRequest, callbacks: RequestStreamCallbacks) => {
-    attempts.push(peer.peerId)
+  ;(proxy as any)._node.sendRequestStream = async (_peer: PeerInfo, request: SerializedHttpRequest, callbacks: RequestStreamCallbacks) => {
     const headers = { 'content-type': 'text/event-stream' }
-    if (first) {
-      first = false
-      callbacks.onResponseStart?.({ requestId: request.requestId, statusCode: 200, headers, body: new Uint8Array() }, { streaming: true })
-      callbacks.onResponseChunk?.({ requestId: request.requestId, data: Buffer.from(emptyFinishedFrames), done: false })
-      throw new Error('ECONNRESET')
-    }
-    const body = Buffer.from(textChatStream('ok'))
     callbacks.onResponseStart?.({ requestId: request.requestId, statusCode: 200, headers, body: new Uint8Array() }, { streaming: true })
-    callbacks.onResponseChunk?.({ requestId: request.requestId, data: body, done: false })
-    callbacks.onResponseChunk?.({ requestId: request.requestId, data: new Uint8Array(), done: true })
-    return { requestId: request.requestId, statusCode: 200, headers, body }
+    callbacks.onResponseChunk?.({ requestId: request.requestId, data: Buffer.from(emptyFinishedFrames), done: false })
+    throw new Error('ECONNRESET')
   }
 
   const session = '33333333-4444-4555-8666-777777777777'

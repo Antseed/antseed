@@ -511,7 +511,7 @@ function createResponsesStreamNormalizer(options: StreamTransformInternals): Pro
               emitted.push({ type: 'text_delta', delta: terminalText });
             }
           }
-          const terminalResponse = type === 'response.incomplete' && typeof response.status !== 'string'
+          const terminalResponse = type === 'response.incomplete'
             ? { ...response, status: 'incomplete' }
             : response;
           emitted.push({
