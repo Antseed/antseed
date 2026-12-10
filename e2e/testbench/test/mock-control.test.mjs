@@ -36,6 +36,29 @@ describe('mock upstream', () => {
     }
   });
 
+  it('lists reasoning levels only for the models given, and records the effort a chat asks for', async () => {
+    const plain = await startMock({ models: ['m1'] });
+    try {
+      const listed = await (await fetch(`${plain.url}/v1/models`)).json();
+      assert.deepEqual(listed.data, [{ id: 'm1', object: 'model', owned_by: 'antseed-testbench' }], 'no levels unless asked for');
+    } finally {
+      await plain.stop();
+    }
+    const mock = await startMock({ models: ['m1', 'm2'], reasoningEfforts: { m1: ['low', 'medium', 'high'] } });
+    try {
+      const listed = await (await fetch(`${mock.url}/v1/models`)).json();
+      assert.deepEqual(listed.data.find((entry) => entry.id === 'm1').capabilities, { reasoning_effort: ['low', 'medium', 'high'] });
+      assert.equal(listed.data.find((entry) => entry.id === 'm2').capabilities, undefined);
+      const post = (body) => fetch(`${mock.url}/v1/chat/completions`, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(body) });
+      assert.equal((await post({ model: 'm1', reasoning_effort: 'high', messages: [] })).status, 200);
+      assert.equal((await post({ model: 'm2', messages: [] })).status, 200);
+      const chats = mock.state.requests.filter((entry) => entry.path === '/v1/chat/completions');
+      assert.deepEqual(chats.map((entry) => [entry.model, entry.reasoningEffort]), [['m1', 'high'], ['m2', null]]);
+    } finally {
+      await mock.stop();
+    }
+  });
+
   it('cuts a long write at max_tokens, making only what it sends, and ignores a marker over the maximum', async () => {
     const mock = await startMock({ models: ['m'] });
     try {
