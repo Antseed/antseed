@@ -414,6 +414,19 @@ describe('a long think block that does not close', () => {
         expect(answer.output.map((item: Json) => item.type)).toEqual(['message']);
       }
     }
+
+    // Real leaked blocks whose thought opens with a quote or whose answer opens with a code fence or quote still strip.
+    const leaked = [
+      { raw: '<think>"hi" is a greeting.</think>\n\nHello!', reasoning: '"hi" is a greeting.', text: 'Hello!' },
+      { raw: '<think>Write code.</think>```ts\n1\n```', reasoning: 'Write code.', text: '```ts\n1\n```' },
+      { raw: '<think>Quote Hamlet.</think>"To be"', reasoning: 'Quote Hamlet.', text: '"To be"' },
+    ];
+    for (const { raw, reasoning, text } of leaked) {
+      expect(responsesStream(contentFrames([raw]))).toMatchObject({ reasoning, text });
+      const answer = buffered('openai-responses', chatBody(raw));
+      expect(answer.output_text).toBe(text);
+      expect(answer.output[0].content).toEqual([{ type: 'reasoning_text', text: reasoning }]);
+    }
   });
 
   it('applies MAX_HELD_BLOCK_CHARS consistently to a long balanced block across buffered, single-delta, and split-delta delivery', () => {

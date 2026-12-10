@@ -35,9 +35,11 @@ const LEADING_WHITESPACE = /^\s*/;
 /**
  * Matches inline prose right after an opening or closing think tag (e.g. `<think> is a tag name.</think>
  * describes markup`, `<think> and </think> wrap…`, `<think>example</think>.`) so literal explanations of the
- * tags stay visible answer text rather than being stripped as leaked reasoning.
+ * tags stay visible answer text rather than being stripped as leaked reasoning. Quotes and backticks are
+ * excluded so leaked thoughts opening with a quote or answers opening with a quote/code fence still strip.
  */
-const INLINE_TAG_PROSE = /^(?:[ \t]+[a-z]|[,.;:!?)\]`'"])/;
+const INLINE_OPEN_PROSE = /^[ \t]+[a-z]/;
+const INLINE_CLOSE_PROSE = /^(?:[ \t]+[a-z]|[.,;:!?])/;
 
 /**
  * How much leading whitespace is held while waiting for a possible leaked think tag. Past this bound the
@@ -90,7 +92,7 @@ export function createLeadingThinkMarkupFilter(): LeadingThinkMarkupFilter {
       }
       return;
     }
-    if (pendingBlock && (INLINE_TAG_PROSE.test(pendingBlock.reasoning) || INLINE_TAG_PROSE.test(pendingBlock.trailingWs + rest))) {
+    if (pendingBlock && (INLINE_OPEN_PROSE.test(pendingBlock.reasoning) || INLINE_CLOSE_PROSE.test(pendingBlock.trailingWs + rest))) {
       const literal = pendingBlock.raw + pendingBlock.trailingWs + rest;
       pendingBlock = null;
       state = 'text';
