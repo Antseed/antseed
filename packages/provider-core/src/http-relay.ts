@@ -11,11 +11,10 @@ import {
   SELLER_BUSY_CODE,
   SellerLanes,
   promptBoundaries,
-  sellerLaneOptionsFromEnv,
+  sellerLanesFromEnv,
   type LaneAdmission,
   type LaneRefusal,
   type PromptBoundaries,
-  type SellerLaneOptions,
 } from './seller-lanes.js';
 
 export const DEFAULT_HTTP_TIMEOUT_MS = 5 * 60_000;
@@ -98,9 +97,9 @@ export interface RelayConfig {
   fallbackUpstreams?: RelayFallbackUpstream[];
   /**
    * Seller-side priority lanes over `maxConcurrency` (see seller-lanes.ts). Omitted: from `ANTSEED_SELLER_LANES`;
-   * null: the plain concurrency limit.
+   * false: the plain concurrency limit.
    */
-  lanes?: SellerLaneOptions | null;
+  lanes?: boolean;
 }
 
 export interface RelayFallbackUpstream {
@@ -327,8 +326,7 @@ export class HttpRelay {
           reservoirRefreshAmount: config.throttle.reservoirRefreshAmount,
         })
       : null;
-    const laneOptions = config.lanes === undefined ? sellerLaneOptionsFromEnv() : config.lanes;
-    this._lanes = laneOptions ? new SellerLanes(config.maxConcurrency, laneOptions) : null;
+    this._lanes = (config.lanes ?? sellerLanesFromEnv()) ? new SellerLanes(config.maxConcurrency) : null;
     const rewriteValues = Object.values(config.serviceRewriteMap ?? {});
     this._validationServices = new Set([
       ...config.allowedServices.map((m) => m.trim().toLowerCase()),
@@ -399,7 +397,7 @@ export class HttpRelay {
     if (now - this._lanesLoggedAt < 10_000) return;
     const { stats } = lanes;
     const state = [
-      lanes.cap, lanes.queued, stats.warmQueued, stats.coldQueued, stats.coldGates, stats.refusedWarmFull,
+      lanes.cap, lanes.queued, stats.warmQueued, stats.coldQueued, stats.refusedWarmFull,
       stats.refusedColdFull, stats.queueDropped, stats.ceffDrops, stats.ceffRaises,
     ].join(',');
     if (state === this._lanesLoggedStats) return;

@@ -2,7 +2,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import {
   SellerLanes,
   promptBoundaries,
-  sellerLaneOptionsFromEnv,
+  sellerLanesFromEnv,
   type LaneAdmission,
   type LaneRequest,
 } from './seller-lanes.js';
@@ -46,8 +46,8 @@ const watcher = () => {
   return { order, held, watch };
 };
 /** Lanes whose `mu` is at its floor (400 ms): eight quick successful requests on four slots. */
-const fastLanes = (announced: number, coldFairness: 'drr' | 'fifo' = 'drr') => {
-  const lanes = new SellerLanes(announced, { coldFairness });
+const fastLanes = (announced: number) => {
+  const lanes = new SellerLanes(announced);
   for (let round = 0; round < 8; round += 1) for (const admission of fill(lanes, announced)) lanes.release(admission, 200);
   expect(lanes.mu).toBe(400);
   return lanes;
@@ -326,8 +326,8 @@ describe('SellerLanes', () => {
 
   describe('fair cold dequeue', () => {
     /** A bursty buyer queues three cold requests, then a polite buyer one; four slots free one at a time. */
-    const contention = async (coldFairness: 'drr' | 'fifo') => {
-      const lanes = new SellerLanes(8, { coldFairness });
+    const contention = async () => {
+      const lanes = new SellerLanes(8);
       const running = fill(lanes, 8);
       const { order, watch } = watcher();
       for (const label of ['hog1', 'hog2', 'hog3']) watch(label, waits(lanes.acquire(cold('hog'))));
@@ -337,11 +337,7 @@ describe('SellerLanes', () => {
     };
 
     it('serves the polite buyer second, not behind the bursty buyer\'s whole burst', async () => {
-      expect(await contention('drr')).toEqual(['hog1', 'polite1', 'hog2', 'hog3']);
-    });
-
-    it('in fifo mode serves arrival order', async () => {
-      expect(await contention('fifo')).toEqual(['hog1', 'hog2', 'hog3', 'polite1']);
+      expect(await contention()).toEqual(['hog1', 'polite1', 'hog2', 'hog3']);
     });
 
     /**
@@ -863,9 +859,8 @@ describe('SellerLanes', () => {
     });
   });
 
-  it('names its cold fairness in its log line', () => {
-    expect(new SellerLanes(2).describe()).toContain('coldFairness=drr');
-    expect(new SellerLanes(2, { coldFairness: 'fifo' }).describe()).toContain('coldFairness=fifo');
+  it('describes its limit and queues for the log line', () => {
+    expect(new SellerLanes(2).describe()).toBe('cap=2/2 muMs=2000 wShare=0.50 active=0 warmQueue=0 coldQueue=0');
   });
 
   it('takes a whole announced limit of at least 1, and 1 for one that is not a finite number', () => {
@@ -879,14 +874,11 @@ describe('SellerLanes', () => {
 
   it('reads ANTSEED_SELLER_LANES, and warns once about a value it does not know', () => {
     const warn = vi.spyOn(console, 'warn').mockImplementation(() => undefined);
-    for (const value of [undefined, '', 'on', '1', 'true', 'drr', ' DRR ']) {
-      expect(sellerLaneOptionsFromEnv({ ANTSEED_SELLER_LANES: value })).toEqual({ coldFairness: 'drr' });
-    }
+    for (const value of [undefined, '', 'on', '1', 'true', ' ON ']) expect(sellerLanesFromEnv({ ANTSEED_SELLER_LANES: value })).toBe(true);
     expect(warn).not.toHaveBeenCalled();
-    expect(sellerLaneOptionsFromEnv({ ANTSEED_SELLER_LANES: 'fifo' })).toEqual({ coldFairness: 'fifo' });
-    for (const value of ['off', '0', 'false', 'OFF']) expect(sellerLaneOptionsFromEnv({ ANTSEED_SELLER_LANES: value })).toBeNull();
-    expect(sellerLaneOptionsFromEnv({ ANTSEED_SELLER_LANES: 'of' })).toEqual({ coldFairness: 'drr' });
-    expect(sellerLaneOptionsFromEnv({ ANTSEED_SELLER_LANES: 'disabled' })).toEqual({ coldFairness: 'drr' });
+    for (const value of ['off', '0', 'false', 'OFF']) expect(sellerLanesFromEnv({ ANTSEED_SELLER_LANES: value })).toBe(false);
+    expect(sellerLanesFromEnv({ ANTSEED_SELLER_LANES: 'of' })).toBe(true);
+    expect(sellerLanesFromEnv({ ANTSEED_SELLER_LANES: 'disabled' })).toBe(true);
     expect(warn).toHaveBeenCalledOnce();
     expect(warn.mock.calls[0]![0]).toContain('"of"');
     warn.mockRestore();

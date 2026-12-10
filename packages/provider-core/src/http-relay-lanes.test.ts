@@ -26,7 +26,7 @@ function config(overrides: Partial<RelayConfig> = {}): RelayConfig {
     authHeaderValue: 'Bearer key',
     maxConcurrency: 1,
     allowedServices: [SERVICE],
-    lanes: {},
+    lanes: true,
     ...overrides,
   };
 }
@@ -77,7 +77,7 @@ describe('HttpRelay with seller lanes', () => {
   });
 
   it('runs the plain limit when lanes are off', async () => {
-    const { relay, responses, first, finish } = await busyRelay({ lanes: null });
+    const { relay, responses, first, finish } = await busyRelay({ lanes: false });
     expect(lanesOf(relay)).toBeNull();
     expect(relay.checkRequest(chat('check', 'b'))).toBeNull();
     await relay.handleRequest(chat('cold', 'b'));
@@ -129,7 +129,7 @@ describe('HttpRelay with seller lanes', () => {
       fetchMock.mockImplementation(async () => json(200));
       await relay.handleRequest(chat('r1', 'a'));
       expect(log).toHaveBeenCalledOnce();
-      expect(log.mock.calls[0]![0]).toContain('coldFairness=drr');
+      expect(log.mock.calls[0]![0]).toMatch(/^\[seller-lanes\] cap=4\/4 /);
       // Steady traffic that never waits changes only the arrival counts.
       for (let i = 2; i <= 4; i += 1) {
         clock += 11_000;

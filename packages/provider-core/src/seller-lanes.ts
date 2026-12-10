@@ -25,9 +25,9 @@ import { createHash } from 'node:crypto';
  *   among the buyers waiting there. A buyer's count is never below the floor, so a buyer new to the queue, or back
  *   after a pause, shares the slots with the buyers already there instead of taking every turn until it catches up.
  *   The warm queue serves the buyer with the fewest admissions, then the fewest slots in use, then the oldest
- *   waiter; within that buyer, the oldest waiter past 500 ms, else the longest matched prefix. The cold queue
- *   (`coldFairness: 'drr'`) serves the buyer with the fewest slots in use plus admissions, ties to the oldest waiter,
- *   in arrival order within a buyer; `'fifo'` serves arrival order. The counts start over when a queue empties.
+ *   waiter; within that buyer, the oldest waiter past 500 ms, else the longest matched prefix. The cold queue serves
+ *   the buyer with the fewest slots in use plus admissions, ties to the oldest waiter, in arrival order within a
+ *   buyer. The counts start over when a queue empties.
  * - The predicted cold wait comes from `mu`, the mean slot holding time of successful (2xx) requests, and
  *   `wShare`, the warm share of released slots, plus the time for the slots in use over `C_eff` to free.
  *
@@ -67,12 +67,6 @@ const UPSTREAM_BURST_WINDOW_MS = 3000;
 
 export type LaneRefusal = 'warm_full' | 'cold_full';
 export type LaneColdGate = 'hard_full' | 'sojourn_full' | 'buyer_fair_cap';
-export type LaneColdFairness = 'drr' | 'fifo';
-
-export interface SellerLaneOptions {
-  /** How the cold queue picks its next waiter. Default 'drr' (fair across buyers). */
-  coldFairness?: LaneColdFairness;
-}
 
 export interface LaneRequest {
   buyer: string;
@@ -131,23 +125,21 @@ export function promptBoundaries(body: unknown): PromptBoundaries | null {
 }
 
 const LANES_OFF = new Set(['off', '0', 'false']);
-const LANES_ON = new Set(['', 'on', '1', 'true', 'drr']);
+const LANES_ON = new Set(['', 'on', '1', 'true']);
 let warnedLaneSetting = false;
 
 /**
- * The lanes a relay runs, from `ANTSEED_SELLER_LANES`: unset, `on`, `1`, `true` or `drr` runs them with a fair cold
- * queue, `fifo` with a first-come cold queue, and `off`, `0` or `false` gives null (the plain concurrency limit).
- * Any other value runs the default lanes and warns once.
+ * Whether a relay runs the lanes, from `ANTSEED_SELLER_LANES`: unset, `on`, `1` or `true` runs them, and `off`, `0`
+ * or `false` keeps the plain concurrency limit. Any other value runs the lanes and warns once.
  */
-export function sellerLaneOptionsFromEnv(env: NodeJS.ProcessEnv = process.env): SellerLaneOptions | null {
+export function sellerLanesFromEnv(env: NodeJS.ProcessEnv = process.env): boolean {
   const raw = (env.ANTSEED_SELLER_LANES ?? '').trim().toLowerCase();
-  if (LANES_OFF.has(raw)) return null;
-  if (raw === 'fifo') return { coldFairness: 'fifo' };
+  if (LANES_OFF.has(raw)) return false;
   if (!LANES_ON.has(raw) && !warnedLaneSetting) {
     warnedLaneSetting = true;
-    console.warn(`[seller-lanes] ANTSEED_SELLER_LANES=${JSON.stringify(raw)} is not one of off, on or fifo; running the default lanes`);
+    console.warn(`[seller-lanes] ANTSEED_SELLER_LANES=${JSON.stringify(raw)} is not on or off; running the lanes`);
   }
-  return { coldFairness: 'drr' };
+  return true;
 }
 
 interface Waiter {
@@ -179,7 +171,6 @@ const since = (now: number, then: number): number => Math.max(0, now - then);
 
 export class SellerLanes {
   readonly announced: number;
-  private readonly _coldFairness: LaneColdFairness;
   /** A monotonic clock, so a wall-clock step never reads as time passing or going back. */
   private readonly _now = (): number => performance.now();
   /** `${buyer}|${boundary hash}` -> when a completed prompt last had that boundary (insertion order is LRU order). */
@@ -206,19 +197,18 @@ export class SellerLanes {
   /**
    * Counters for the seller's log. `hard_full`, `sojourn_full` and `buyer_fair_cap` count the cold front door's
    * refusals by the check that failed; `refusedColdFull` counts every cold refusal (those plus cold-queue timeouts
-   * and drops). `coldGates`, `qEffSum` and `wShareSum` give the mean cold queue depth and `wShare` at the front door.
+   * and drops).
    */
   readonly stats = {
     warmArrivals: 0, coldArrivals: 0, admittedWarm: 0, admittedCold: 0,
     warmQueued: 0, warmQueueAdmitted: 0, warmQueueTimeouts: 0, coldQueued: 0, coldQueueAdmitted: 0, coldQueueTimeouts: 0,
     antiStarvation: 0, refusedWarmFull: 0, refusedColdFull: 0, queueDropped: 0,
-    hard_full: 0, sojourn_full: 0, buyer_fair_cap: 0, coldGates: 0, qEffSum: 0, wShareSum: 0,
+    hard_full: 0, sojourn_full: 0, buyer_fair_cap: 0,
     ceffMin: 0, ceffDrops: 0, ceffRaises: 0,
   };
 
-  constructor(announced: number, options: SellerLaneOptions = {}) {
+  constructor(announced: number) {
     this.announced = Number.isFinite(announced) ? Math.max(1, Math.floor(announced)) : 1;
-    this._coldFairness = options.coldFairness ?? 'drr';
     this._ceff = this.announced;
     this.stats.ceffMin = this._ceff;
   }
@@ -233,7 +223,7 @@ export class SellerLanes {
   get wShare(): number { return this._wShare; }
 
   describe(): string {
-    return `coldFairness=${this._coldFairness} cap=${this._ceff}/${this.announced} muMs=${Math.round(this._mu)} wShare=${this._wShare.toFixed(2)} active=${this.active} warmQueue=${this._warmQueue.length} coldQueue=${this._coldQueue.length}`;
+    return `cap=${this._ceff}/${this.announced} muMs=${Math.round(this._mu)} wShare=${this._wShare.toFixed(2)} active=${this.active} warmQueue=${this._warmQueue.length} coldQueue=${this._coldQueue.length}`;
   }
 
   /** Whether `buyer` sent this prompt's longest indexed prefix recently enough, and how many tokens it covers. */
@@ -288,7 +278,7 @@ export class SellerLanes {
       }
       return this._refuse(true, 0);
     }
-    const { refusal, qEff } = this._evaluateColdGate({
+    const refusal = this._evaluateColdGate({
       ceff: this._ceff,
       active: this.active,
       warmQueued: this._warmQueue.length,
@@ -296,9 +286,6 @@ export class SellerLanes {
       consecutiveWarm: this._consecutiveWarm,
       mine: waitersOf(this._coldQueue, request.buyer),
     });
-    this.stats.coldGates += 1;
-    this.stats.qEffSum += qEff;
-    this.stats.wShareSum += this._wShare;
     if (refusal) {
       this.stats[refusal] += 1;
       return this._refuse(false, 0);
@@ -337,7 +324,7 @@ export class SellerLanes {
     // Which buyers' cold waiters leave first depends on the fair pick: count this buyer's as leaving first, so the
     // check never refuses a request `acquire` would queue.
     const mine = Math.max(0, waitersOf(this._coldQueue, buyer) - coldDrained);
-    return this._evaluateColdGate({ ceff, active, warmQueued, coldQueued, consecutiveWarm, mine }).refusal !== null;
+    return this._evaluateColdGate({ ceff, active, warmQueued, coldQueued, consecutiveWarm, mine }) !== null;
   }
 
   /**
@@ -427,7 +414,7 @@ export class SellerLanes {
   }
 
   /** The cold front door: the check that refuses a cold request (null admits it to the queue). */
-  private _evaluateColdGate(view: ColdGateView): { refusal: LaneColdGate | null; qEff: number } {
+  private _evaluateColdGate(view: ColdGateView): LaneColdGate | null {
     const slotMs = this._mu / Math.max(1, view.ceff);
     const coldShare = Math.max(1 / (W + 1), 1 - this._wShare);
     const coldStepMs = slotMs / coldShare;
@@ -437,12 +424,12 @@ export class SellerLanes {
     // After a cut, the slots in use over `C_eff` free before any waiter gets one.
     const drainMs = Math.max(0, view.active - view.ceff) * (this._mu / Math.max(1, view.active));
     const predicted = drainMs + Math.max(pos * coldStepMs, (pos + warmAhead) * slotMs);
+    if (view.coldQueued >= qMax) return 'hard_full';
+    if (predicted > (view.coldQueued === 0 ? COLD_HOLD_MS : COLD_ADMIT_MS)) return 'sojourn_full';
     const qEff = Math.min(qMax, Math.max(1, Math.floor(COLD_ADMIT_MS / coldStepMs)));
-    if (view.coldQueued >= qMax) return { refusal: 'hard_full', qEff };
-    if (predicted > (view.coldQueued === 0 ? COLD_HOLD_MS : COLD_ADMIT_MS)) return { refusal: 'sojourn_full', qEff };
     const free = qEff - view.coldQueued;
-    if (view.mine > 0 && !(free >= 2 && view.mine < 2 * free)) return { refusal: 'buyer_fair_cap', qEff };
-    return { refusal: null, qEff };
+    if (view.mine > 0 && !(free >= 2 && view.mine < 2 * free)) return 'buyer_fair_cap';
+    return null;
   }
 
   /** The waiter a freed slot (or a raised limit) goes to, or null. Warm and cold alternate 1:1 while both wait. */
@@ -454,7 +441,7 @@ export class SellerLanes {
       this._consecutiveWarm += 1;
     } else if (this._coldQueue.length) {
       if (this._warmQueue.length) this.stats.antiStarvation += 1;
-      waiter = this._coldFairness === 'drr' ? this._pickColdFair() : this._coldQueue.shift()!;
+      waiter = this._pickColdFair();
       this.stats.coldQueueAdmitted += 1;
       this._consecutiveWarm = 0;
     }
