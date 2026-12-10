@@ -3,24 +3,33 @@ import { createLeadingThinkMarkupFilter, type LeadingThinkMarkupFilter, type Thi
 import type { SerializedHttpResponseChunk, ServiceApiProtocol } from './types.js';
 import {
   adapterThinkingSignature,
-  anthropicStopReasonToOpenAI,
+  anthropicStopReasonToCanonical,
   createChatStreamParser,
   encodeSseEvents,
+  extractErrorMessage,
   extractReportedUsage,
   hasReasoningText,
+  isSseFailure,
   openAIResponsesReasoningItem,
   makeStreamingStartResponse,
   mapFinishReasonToAnthropicStopReason,
+  openAIChatFinishReason,
   openAIResponsesEnding,
   openAIResponsesFunctionCallId,
   openAIResponsesItemStatus,
   openAIResponsesMessageId,
+  openAIResponsesStopReason,
+  openAIResponsesUsage,
   parseJsonSafe,
   parseSseBuffer,
   type StreamingResponseAdapter,
+  type StreamingResponseOutcome,
+  endedWithoutAnswer,
+  NO_ANSWER_ERROR,
   reasoningUsageFields,
   finishReasonWithCutToolCall,
   responsesEndTurn,
+  textFromResponsesContent,
   toolArgumentsWhole,
   type ReportedUsage,
 } from './utils.js';
@@ -48,21 +57,28 @@ interface CanonicalStreamToolCall {
 
 type CanonicalStreamEvent =
   | { type: 'response_start'; id: string; model: string; usage: ReportedUsage }
+  // The source opened a text item, which may stay empty.
+  | { type: 'text_start' }
   | { type: 'text_delta'; delta: string }
   | { type: 'reasoning_delta'; delta: string }
   | { type: 'tool_call_start'; index: number; id: string; name: string }
   | { type: 'tool_call_delta'; index: number; argumentsDelta: string }
+  // The source explicitly closed a tool call block (e.g. Anthropic `content_block_stop`).
+  | { type: 'tool_call_done'; index: number }
   | {
     type: 'response_done';
     id: string;
     model: string;
     finishReason: string | null;
+    incomplete?: boolean;
     endTurn?: boolean;
     /** True when `length` was inferred from truncated tool arguments rather than reported explicitly by the seller. */
     inferredCut?: boolean;
     usage: ReportedUsage;
     toolCalls: CanonicalStreamToolCall[];
-  };
+  }
+  // The stream failed before the answer finished. `code` is the upstream's error code or type, if it names one.
+  | { type: 'response_error'; message: string; code: string | null };
 
 type CanonicalStreamNormalizer = (options: StreamTransformInternals) => ProtocolStreamNormalizer;
 type CanonicalStreamRenderer = (options: StreamTransformInternals) => ProtocolStreamRenderer;
@@ -72,8 +88,6 @@ interface StreamTransformInternals {
   includeReasoning: boolean;
   /** The request's flattened namespace functions: a Responses client gets a call to one under its own name and namespace. */
   namespacedTools: NamespacedToolNames;
-  /** True for protocols whose tool arguments are always JSON text, so empty strings count as truncated. */
-  emptyArgumentsIncomplete: boolean;
 }
 
 interface ProtocolStreamNormalizer {
@@ -81,12 +95,22 @@ interface ProtocolStreamNormalizer {
 }
 
 interface ProtocolStreamRenderer {
-  render(events: CanonicalStreamEvent[], chunk: SerializedHttpResponseChunk): SerializedHttpResponseChunk[];
+  render(
+    events: CanonicalStreamEvent[],
+    chunk: SerializedHttpResponseChunk,
+    outcome: StreamingResponseOutcome | null,
+  ): SerializedHttpResponseChunk[];
   /** See `StreamingResponseAdapter.keepAlive`. `streamRequestId` is set once 2xx SSE headers were flushed. */
   keepAlive?(streamRequestId?: string | null): Uint8Array | null;
 }
 
 const ZERO_USAGE: ReportedUsage = { inputTokens: 0, outputTokens: 0, freshInputTokens: 0, cachedInputTokens: 0 };
+
+const STREAM_CUT_OFF: CanonicalStreamEvent = {
+  type: 'response_error',
+  message: 'The upstream ended the stream before the response finished',
+  code: null,
+};
 
 const STREAM_NORMALIZERS: Partial<Record<ServiceApiProtocol, CanonicalStreamNormalizer>> = {
   'anthropic-messages': createAnthropicStreamNormalizer,
@@ -114,33 +138,68 @@ export function createStreamingAdapter(
     fallbackModel: options.fallbackModel ?? null,
     includeReasoning: options.includeReasoning === true,
     namespacedTools: options.namespacedTools ?? {},
-    emptyArgumentsIncomplete: isChatSource,
   };
   const normalizer = createNormalizer(internals);
   const renderer = createRenderer(internals);
   // Only a Chat Completions server leaks think markup into the answer; other sellers' text is the answer.
   const thinkMarkup = isChatSource ? createLeadingThinkMarkupFilter() : null;
+  // A stream ends exactly once, and says how. Normalizers report what the source said: the first ending
+  // stands, nothing after it reaches the client, and a source that stopped without one was cut off.
+  let ending: StreamingResponseOutcome | null = null;
+  let sawText = false;
+  let sawToolCall = false;
+  const adaptChunk = (chunk: SerializedHttpResponseChunk): SerializedHttpResponseChunk[] => {
+    // Once ended, the source is no longer read; the renderer still gets the final chunk.
+    if (ending !== null) return renderer.render([], chunk, ending);
+    const fed = normalizer.feed(chunk);
+    const transformed = withCutToolCall(
+      thinkMarkup ? withoutLeadingThinkMarkup(fed, thinkMarkup) : fed,
+      options.maxOutputTokens,
+      !isChatSource,
+    );
+    const events: CanonicalStreamEvent[] = [];
+    for (const event of transformed) {
+      if (ending !== null) break;
+      events.push(event);
+      if (event.type === 'text_delta' && event.delta.trim().length > 0) {
+        sawText = true;
+      } else if (event.type === 'tool_call_start' || event.type === 'tool_call_delta') {
+        sawToolCall = true;
+      } else if (event.type === 'response_done') {
+        if (event.incomplete || openAIResponsesEnding(event.finishReason).status === 'incomplete') {
+          ending = 'incomplete';
+        } else if (endedWithoutAnswer(sawText, sawToolCall, event.finishReason)) {
+          ending = 'no_answer';
+        } else {
+          ending = 'completed';
+        }
+      } else if (event.type === 'response_error') {
+        ending = 'error';
+      }
+    }
+    if (chunk.done && ending === null) {
+      ending = 'cut_off';
+      events.push(STREAM_CUT_OFF);
+    }
+    return renderer.render(events, chunk, ending);
+  };
 
   let sseStartedRequestId: string | null = null;
   const renderKeepAlive = renderer.keepAlive;
   return {
-    adaptStart(start) {
-      const adapted = makeStreamingStartResponse(start);
-      if (adapted.statusCode >= 200 && adapted.statusCode < 300) {
-        sseStartedRequestId = start.requestId;
+    adaptStart(response) {
+      const start = makeStreamingStartResponse(response);
+      if (start.statusCode >= 200 && start.statusCode < 300) {
+        sseStartedRequestId = response.requestId;
       }
-      return adapted;
+      // A seller may send the stream's first events in its opening frame: they are part of the answer.
+      if (response.body.length === 0) return start;
+      const [part] = adaptChunk({ requestId: response.requestId, data: response.body, done: false });
+      return part ? { ...start, body: part.data } : start;
     },
-    adaptChunk(chunk) {
-      const fed = normalizer.feed(chunk);
-      const events = withCutToolCall(
-        thinkMarkup ? withoutLeadingThinkMarkup(fed, thinkMarkup) : fed,
-        options.maxOutputTokens,
-        isChatSource,
-      );
-      return renderer.render(events, chunk);
-    },
-    ...(renderKeepAlive ? { keepAlive: () => renderKeepAlive(sseStartedRequestId) } : {}),
+    adaptChunk,
+    outcome: () => ending,
+    ...(renderKeepAlive ? { keepAlive: () => (ending !== null ? null : renderKeepAlive(sseStartedRequestId)) } : {}),
   };
 }
 
@@ -148,7 +207,7 @@ export function createStreamingAdapter(
 function withCutToolCall(
   events: CanonicalStreamEvent[],
   maxOutputTokens: number | null | undefined,
-  emptyArgumentsIncomplete = false,
+  allowEmpty = false,
 ): CanonicalStreamEvent[] {
   let out: CanonicalStreamEvent[] | null = null;
   for (let i = 0; i < events.length; i++) {
@@ -159,7 +218,7 @@ function withCutToolCall(
       event.toolCalls.map((call) => call.arguments),
       event.usage.outputTokens,
       maxOutputTokens,
-      emptyArgumentsIncomplete,
+      allowEmpty,
     );
     if (finishReason === event.finishReason) continue;
     const updated = (out ??= events.slice());
@@ -242,6 +301,9 @@ function createChatStreamNormalizer(options: StreamTransformInternals): Protocol
         toolCalls: info.toolCalls,
       });
     },
+    onError(failure) {
+      emitted.push(responseError(failure));
+    },
   }, {
     id: '',
     model: options.fallbackModel ?? 'unknown',
@@ -267,8 +329,6 @@ function createAnthropicStreamNormalizer(options: StreamTransformInternals): Pro
   let rawUsage: Record<string, unknown> = {};
   let finishReason: string | null = null;
   let responseStarted = false;
-  // A relay ends every stream with an empty final chunk, after message_stop has already finished the response.
-  let responseDone = false;
   const toolBlockIndexes = new Map<number, number>();
   const toolCalls = new Map<number, CanonicalStreamToolCall>();
   // Thoughts of a later thinking block start on a new line, as a buffered answer joins them.
@@ -294,6 +354,15 @@ function createAnthropicStreamNormalizer(options: StreamTransformInternals): Pro
     });
   };
 
+  const responseDone = (): CanonicalStreamEvent => ({
+    type: 'response_done',
+    id: responseId,
+    model: responseModel,
+    finishReason: finishReason ?? 'stop',
+    usage,
+    toolCalls: sortedToolCalls(toolCalls),
+  });
+
   return {
     feed(chunk) {
       const emitted: CanonicalStreamEvent[] = [];
@@ -304,6 +373,11 @@ function createAnthropicStreamNormalizer(options: StreamTransformInternals): Pro
       for (const event of events) {
         if (event.data === '[DONE]') continue;
         const parsed = parseJsonSafe(event.data);
+        if (isSseFailure(event, parsed)) {
+          // The stop reason comes after the last content: a failure past it can't undo a whole answer.
+          if (finishReason === null) emitted.push(responseError(parsed));
+          continue;
+        }
         if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) continue;
         const data = parsed as Record<string, unknown>;
         const type = typeof data.type === 'string' ? data.type : event.event;
@@ -321,9 +395,14 @@ function createAnthropicStreamNormalizer(options: StreamTransformInternals): Pro
         }
 
         if (type === 'content_block_start') {
+          if (finishReason !== null) continue;
           const block = data.content_block && typeof data.content_block === 'object'
             ? data.content_block as Record<string, unknown>
             : {};
+          if (block.type === 'text') {
+            emitStart(emitted);
+            emitted.push({ type: 'text_start' });
+          }
           if (block.type === 'thinking') newThinkingBlock = thoughtsSent;
           if (block.type === 'tool_use') {
             emitStart(emitted);
@@ -338,6 +417,7 @@ function createAnthropicStreamNormalizer(options: StreamTransformInternals): Pro
         }
 
         if (type === 'content_block_delta') {
+          if (finishReason !== null) continue;
           const delta = data.delta && typeof data.delta === 'object'
             ? data.delta as Record<string, unknown>
             : {};
@@ -366,11 +446,22 @@ function createAnthropicStreamNormalizer(options: StreamTransformInternals): Pro
           continue;
         }
 
+        if (type === 'content_block_stop') {
+          if (finishReason !== null) continue;
+          const blockIndex = typeof data.index === 'number' ? data.index : 0;
+          const index = toolBlockIndexes.get(blockIndex);
+          if (index !== undefined) emitted.push({ type: 'tool_call_done', index });
+          continue;
+        }
+
         if (type === 'message_delta') {
           const delta = data.delta && typeof data.delta === 'object'
             ? data.delta as Record<string, unknown>
             : {};
-          finishReason = anthropicStopReasonToOpenAI(delta.stop_reason);
+          // A stream may send more than one message_delta. The first stop reason stands; later ones only update usage.
+          if (finishReason === null) {
+            finishReason = anthropicStopReasonToCanonical(delta.stop_reason);
+          }
           // Some Anthropic-compatible upstreams report input and cache reads only here, not in message_start.
           const reported = usageFields(data.usage);
           rawUsage = { ...rawUsage, ...reported };
@@ -381,30 +472,15 @@ function createAnthropicStreamNormalizer(options: StreamTransformInternals): Pro
         }
 
         if (type === 'message_stop') {
-          if (responseDone) continue;
-          responseDone = true;
           emitStart(emitted);
-          emitted.push({
-            type: 'response_done',
-            id: responseId,
-            model: responseModel,
-            finishReason: finishReason ?? 'stop',
-            usage,
-            toolCalls: sortedToolCalls(toolCalls),
-          });
+          emitted.push(responseDone());
         }
       }
 
-      if (chunk.done && !responseDone && emitted.length === 0) {
-        responseDone = true;
-        return [{
-          type: 'response_done',
-          id: responseId,
-          model: responseModel,
-          finishReason: finishReason ?? 'stop',
-          usage,
-          toolCalls: sortedToolCalls(toolCalls),
-        }];
+      // A stream cut after its stop reason lost only the closing frame.
+      if (chunk.done && finishReason !== null) {
+        emitStart(emitted);
+        emitted.push(responseDone());
       }
 
       return emitted;
@@ -419,7 +495,9 @@ function createResponsesStreamNormalizer(options: StreamTransformInternals): Pro
   let responseModel = options.fallbackModel ?? 'unknown';
   let usage: ReportedUsage = ZERO_USAGE;
   let responseStarted = false;
-  let responseDone = false;
+  let streamedText = false;
+  let streamedWhitespacePrefix = '';
+  const doneItems = new Map<number, Record<string, unknown>>();
   const toolOutputIndexes = new Map<number, number>();
   const toolCalls = new Map<number, CanonicalStreamToolCall>();
 
@@ -452,7 +530,14 @@ function createResponsesStreamNormalizer(options: StreamTransformInternals): Pro
       for (const event of events) {
         if (event.data === '[DONE]') continue;
         const parsed = parseJsonSafe(event.data);
-        if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) continue;
+        if (isSseFailure(event, parsed)) {
+          emitted.push(responseError(parsed));
+          continue;
+        }
+        if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+          if (event.event === 'response.failed') emitted.push(responseError(parsed));
+          continue;
+        }
         const data = parsed as Record<string, unknown>;
         const type = typeof data.type === 'string' ? data.type : event.event;
 
@@ -465,14 +550,22 @@ function createResponsesStreamNormalizer(options: StreamTransformInternals): Pro
           continue;
         }
 
-        if (type === 'response.output_text.delta') {
+        if (type === 'response.output_text.delta' || type === 'response.refusal.delta') {
           emitStart(emitted);
-          if (typeof data.delta === 'string') emitted.push({ type: 'text_delta', delta: data.delta });
+          if (typeof data.delta === 'string') {
+            if (data.delta.trim().length > 0) streamedText = true;
+            else if (!streamedText) streamedWhitespacePrefix += data.delta;
+            emitted.push({ type: 'text_delta', delta: data.delta });
+          }
           continue;
         }
 
         if (type === 'response.output_item.added') {
           const item = objectValue(data.item);
+          if (item.type === 'message') {
+            emitStart(emitted);
+            emitted.push({ type: 'text_start' });
+          }
           if (item.type === 'function_call') {
             emitStart(emitted);
             const outputIndex = typeof data.output_index === 'number' ? data.output_index : 0;
@@ -496,22 +589,49 @@ function createResponsesStreamNormalizer(options: StreamTransformInternals): Pro
           continue;
         }
 
-        if ((type === 'response.completed' || type === 'response.incomplete') && !responseDone) {
-          responseDone = true;
+        if (type === 'response.output_item.done') {
+          const item = objectValue(data.item);
+          if (item.type === 'message' || item.type === 'function_call') {
+            const outputIndex = typeof data.output_index === 'number' ? data.output_index : doneItems.size;
+            doneItems.set(outputIndex, item);
+          }
+          continue;
+        }
+
+        if (type === 'response.failed') {
+          emitted.push(responseError(objectValue(data.response)));
+          continue;
+        }
+
+        if (type === 'response.completed' || type === 'response.incomplete') {
           const response = objectValue(data.response);
           if (typeof response.id === 'string') responseId = response.id;
           if (typeof response.model === 'string') responseModel = response.model;
           usage = mergeUsage(usage, extractReportedUsage({ usage: response.usage }, 'openai-responses'));
-          emitCompletedResponseOutput(response.output, toolCalls, toolOutputIndexes);
+          const terminalOutput = Array.isArray(response.output) && response.output.length > 0
+            ? response.output
+            : [...doneItems.entries()].sort((a, b) => a[0] - b[0]).map(([, item]) => item);
           emitStart(emitted);
-          const terminalResponse = type === 'response.incomplete' && typeof response.status !== 'string'
+          if (!streamedText) {
+            const terminalText = extractCompletedResponseText({ ...response, output: terminalOutput });
+            if (terminalText.trim().length > 0) {
+              const remainder = streamedWhitespacePrefix.length > 0 && terminalText.startsWith(streamedWhitespacePrefix)
+                ? terminalText.slice(streamedWhitespacePrefix.length)
+                : terminalText;
+              streamedText = true;
+              emitted.push({ type: 'text_delta', delta: remainder });
+            }
+          }
+          emitCompletedResponseOutput(terminalOutput, toolCalls, toolOutputIndexes, emitted);
+          const terminalResponse = type === 'response.incomplete'
             ? { ...response, status: 'incomplete' }
             : response;
           emitted.push({
             type: 'response_done',
             id: responseId,
             model: responseModel,
-            finishReason: openAIResponsesStreamFinishReason(terminalResponse, toolCalls),
+            finishReason: openAIResponsesStopReason(terminalResponse, toolCalls.size > 0),
+            ...(terminalResponse.status === 'incomplete' ? { incomplete: true } : {}),
             usage,
             toolCalls: sortedToolCalls(toolCalls),
           });
@@ -588,8 +708,15 @@ function createChatStreamRenderer(options: StreamTransformInternals): ProtocolSt
         }
 
         if (event.type === 'response_done') {
-          chunks.push(renderChunk({}, event.finishReason ?? 'stop', openAIChatUsage(event.usage)));
+          chunks.push(renderChunk({}, openAIChatFinishReason(event.finishReason, event.incomplete === true), openAIChatUsage(event.usage)));
           chunks.push('data: [DONE]\n\n');
+          continue;
+        }
+
+        if (event.type === 'response_error') {
+          // Chat Completions has no error event. The OpenAI SDKs raise on a data line with
+          // an `error`; a stream that only stopped looks finished to them.
+          chunks.push(`data: ${JSON.stringify({ error: { message: event.message, type: event.code ?? 'api_error' } })}\n\n`);
         }
       }
 
@@ -716,7 +843,7 @@ function createAnthropicStreamRenderer(options: StreamTransformInternals): Proto
 
   /** Streams held calls in order while the open block is done (`all`: every one, at the end of the response). */
   const releaseHeldTools = (emitted: Array<{ event?: string; data: unknown | string }>, all: boolean): void => {
-    while (heldTools.size > 0 && (all || openToolIndex === null || toolArgumentsWhole(openToolArguments, true))) {
+    while (heldTools.size > 0 && (all || openToolIndex === null || toolArgumentsWhole(openToolArguments))) {
       const [index, held] = heldTools.entries().next().value!;
       heldTools.delete(index);
       closeOpenTool(emitted);
@@ -783,7 +910,7 @@ function createAnthropicStreamRenderer(options: StreamTransformInternals): Proto
           closeThinking(emitted);
           closeText(emitted);
           if (openToolIndex === event.index || heldTools.has(event.index)) continue;
-          if (openToolIndex !== null && (heldTools.size > 0 || !toolArgumentsWhole(openToolArguments, true))) {
+          if (openToolIndex !== null && (heldTools.size > 0 || !toolArgumentsWhole(openToolArguments))) {
             heldTools.set(event.index, { start: event, deltas: [] });
             continue;
           }
@@ -830,6 +957,12 @@ function createAnthropicStreamRenderer(options: StreamTransformInternals): Proto
           });
           emitted.push({ event: 'message_stop', data: { type: 'message_stop' } });
           messageStopped = true;
+          continue;
+        }
+
+        if (event.type === 'response_error') {
+          messageStopped = true;
+          emitted.push({ event: 'error', data: { type: 'error', error: { type: 'api_error', message: event.message } } });
         }
       }
 
@@ -849,11 +982,19 @@ function createAnthropicStreamRenderer(options: StreamTransformInternals): Proto
   };
 }
 
+// The Responses error codes (a fixed set) that a failure in another standard's stream can mean; anything else is a
+// server_error.
+const RESPONSES_ERROR_CODES = new Map([
+  ['server_error', 'server_error'],
+  ['rate_limit_exceeded', 'rate_limit_exceeded'],
+  ['rate_limit_error', 'rate_limit_exceeded'],
+  ['invalid_prompt', 'invalid_prompt'],
+]);
+
 function createResponsesStreamRenderer(options: StreamTransformInternals): ProtocolStreamRenderer {
   let sequenceNumber = 0;
   let responseCreated = false;
   let outputStarted = false;
-  let outputDone = false;
   let textBuffer = '';
   // Reasoning the model writes before its answer: the first output item, streamed as it comes
   // (a long think would otherwise leave the client's stream silent) and closed when the answer starts.
@@ -865,13 +1006,14 @@ function createResponsesStreamRenderer(options: StreamTransformInternals): Proto
   let responseModel = options.fallbackModel ?? 'unknown';
   const createdAt = Math.floor(Date.now() / 1000);
   const toolCalls = new Map<number, CanonicalStreamToolCall>();
+  const closedToolCalls = new Set<number>();
+  // The item the answer opened or wrote to last, its text or a tool call's index: where a cut at a limit fell.
+  let lastWritten: 'text' | number | null = null;
   // Each output item takes the next output_index when it first appears, whatever the order: reasoning,
   // the message and each tool call. A tool call can start before the text.
   let nextOutputIndex = 0;
   let messageOutputIndex: number | null = null;
   const toolOutputIndexes = new Map<number, number>();
-  // The item the answer wrote last, the text or a tool call's index: an answer cut at a limit was cut there.
-  let lastWritten: 'text' | number | null = null;
 
   const pushEvent = (
     emitted: Array<{ event?: string; data: unknown | string }>,
@@ -902,10 +1044,11 @@ function createResponsesStreamRenderer(options: StreamTransformInternals): Proto
     reasoningPart(emitted, 'response.content_part.done', { part: { type: 'reasoning_text', text: reasoningBuffer } });
     pushEvent(emitted, 'response.output_item.done', { output_index: 0, item: getReasoningItem() });
   };
-  // The finished message and tool calls, in output_index order.
+  // The finished message and tool calls, in output_index order, each with its status for how the answer ended.
+  type ItemStatus = 'completed' | 'incomplete';
   type AnswerItem =
-    | { type: 'message'; id: string; role: 'assistant'; status: 'completed' | 'incomplete'; content: Array<{ type: 'output_text'; text: string; annotations: unknown[] }>; phase?: 'commentary' }
-    | { type: 'function_call'; id: string; call_id: string; name: string; namespace?: string; arguments: string; status: 'completed' | 'incomplete' };
+    | { type: 'message'; id: string; role: 'assistant'; status: ItemStatus; content: Array<{ type: 'output_text'; text: string; annotations: unknown[] }>; phase?: 'commentary' }
+    | { type: 'function_call'; id: string; call_id: string; name: string; namespace?: string; arguments: string; status: ItemStatus };
   const answerItems = (
     ending: ReturnType<typeof openAIResponsesEnding>,
     inferredCut = false,
@@ -919,10 +1062,17 @@ function createResponsesStreamRenderer(options: StreamTransformInternals): Proto
       });
     }
     for (const toolCall of sortedToolCalls(toolCalls)) {
-      const outputIndex = getToolOutputIndex(toolCall.index);
       items.push({
-        index: outputIndex,
-        item: { type: 'function_call', id: openAIResponsesFunctionCallId(toolCall.id), call_id: toolCall.id, name: toolCall.name, ...namespaceOf(toolCall), arguments: toolCall.arguments, status: openAIResponsesItemStatus(ending, !inferredCut && lastWritten === toolCall.index, toolCall.arguments, options.emptyArgumentsIncomplete) },
+        index: getToolOutputIndex(toolCall.index),
+        item: {
+          type: 'function_call',
+          id: openAIResponsesFunctionCallId(toolCall.id),
+          call_id: toolCall.id,
+          name: toolCall.name,
+          ...namespaceOf(toolCall),
+          arguments: toolCall.arguments,
+          status: openAIResponsesItemStatus(ending, !inferredCut && toolCall.index === lastWritten, toolCall.arguments, closedToolCalls.has(toolCall.index)),
+        },
       });
     }
     return items.sort((a, b) => a.index - b.index);
@@ -960,6 +1110,27 @@ function createResponsesStreamRenderer(options: StreamTransformInternals): Proto
     });
   };
 
+  // A failed response lists no output: the client retries it whole.
+  const pushFailed = (
+    emitted: Array<{ event?: string; data: unknown | string }>,
+    error: { code: string; message: string },
+    usage: ReturnType<typeof openAIResponsesUsage> | null,
+  ): void => {
+    pushEvent(emitted, 'response.failed', {
+      response: {
+        id: getResponseId(),
+        object: 'response',
+        model: responseModel,
+        status: 'failed',
+        created_at: createdAt,
+        error,
+        output: [],
+        output_text: '',
+        usage,
+      },
+    });
+  };
+
   const ensureTextOutputStarted = (emitted: Array<{ event?: string; data: unknown | string }>): void => {
     ensureResponseCreated(emitted, null);
     if (outputStarted) return;
@@ -972,7 +1143,7 @@ function createResponsesStreamRenderer(options: StreamTransformInternals): Proto
         id: msgId,
         role: 'assistant',
         status: 'in_progress',
-        content: [{ type: 'output_text', text: '', annotations: [] }],
+        content: [],
       },
     });
     pushEvent(emitted, 'response.content_part.added', {
@@ -984,7 +1155,7 @@ function createResponsesStreamRenderer(options: StreamTransformInternals): Proto
   };
 
   return {
-    render(events, chunk) {
+    render(events, chunk, outcome) {
       const emitted: Array<{ event?: string; data: unknown | string }> = [];
 
       for (const event of events) {
@@ -993,7 +1164,14 @@ function createResponsesStreamRenderer(options: StreamTransformInternals): Proto
           continue;
         }
 
+        if (event.type === 'text_start') {
+          lastWritten = 'text';
+          continue;
+        }
+
         if (event.type === 'text_delta') {
+          // An empty delta opens nothing: an empty text block is no answer.
+          if (event.delta.length === 0) continue;
           closeReasoning(emitted);
           ensureTextOutputStarted(emitted);
           textBuffer += event.delta;
@@ -1042,6 +1220,7 @@ function createResponsesStreamRenderer(options: StreamTransformInternals): Proto
             ...(origin ? { namespace: origin.namespace } : {}),
           };
           toolCalls.set(event.index, toolCall);
+          closedToolCalls.delete(event.index);
           lastWritten = event.index;
           const itemId = openAIResponsesFunctionCallId(toolCall.id);
           pushEvent(emitted, 'response.output_item.added', {
@@ -1068,7 +1247,7 @@ function createResponsesStreamRenderer(options: StreamTransformInternals): Proto
           };
           const toolCall = { ...existing, arguments: existing.arguments + event.argumentsDelta };
           toolCalls.set(event.index, toolCall);
-          lastWritten = event.index;
+          if (event.argumentsDelta.length > 0) lastWritten = event.index;
           pushEvent(emitted, 'response.function_call_arguments.delta', {
             output_index: getToolOutputIndex(event.index),
             item_id: openAIResponsesFunctionCallId(toolCall.id),
@@ -1078,42 +1257,51 @@ function createResponsesStreamRenderer(options: StreamTransformInternals): Proto
           continue;
         }
 
+        if (event.type === 'tool_call_done') {
+          closedToolCalls.add(event.index);
+          continue;
+        }
+
         if (event.type === 'response_done') {
           ensureResponseCreated(emitted, null);
+          // No answer at all: a `completed` with nothing in it ends an agent's turn as if the model were
+          // done, while `failed` lets the client retry, as it does any upstream failure. Items already
+          // streamed are left unfinished, as for any failure: the client retries the response whole.
+          if (outcome === 'no_answer') {
+            pushFailed(emitted, NO_ANSWER_ERROR, openAIResponsesUsage(event.usage));
+            continue;
+          }
           const ending = openAIResponsesEnding(event.finishReason);
-          // The finished message and tool calls, built once for their `.done` events and the final response.
-          const finished = answerItems(ending, event.inferredCut === true);
-          if (!outputDone) {
-            outputDone = true;
-            const msgId = getMessageId();
-            closeReasoning(emitted);
-            for (const { index, item } of finished) {
-              if (item.type === 'message') {
-                pushEvent(emitted, 'response.output_text.done', {
-                  output_index: getMessageOutputIndex(),
-                  item_id: msgId,
-                  content_index: 0,
-                  text: textBuffer,
-                  logprobs: [],
-                });
-                pushEvent(emitted, 'response.content_part.done', {
-                  output_index: getMessageOutputIndex(),
-                  item_id: msgId,
-                  content_index: 0,
-                  part: { type: 'output_text', text: textBuffer, annotations: [] },
-                });
-                pushEvent(emitted, 'response.output_item.done', { output_index: getMessageOutputIndex(), item });
-                continue;
-              }
-              pushEvent(emitted, 'response.function_call_arguments.done', {
-                output_index: index,
-                item_id: item.id,
-                call_id: item.call_id,
-                name: item.name,
-                arguments: item.arguments,
+          const items = answerItems(ending, event.inferredCut === true);
+          const msgId = getMessageId();
+          closeReasoning(emitted);
+          // Each finished item, as both its `.done` event and the final response list it.
+          for (const { index: outputIndex, item } of items) {
+            if (item.type === 'message') {
+              pushEvent(emitted, 'response.output_text.done', {
+                output_index: outputIndex,
+                item_id: msgId,
+                content_index: 0,
+                text: textBuffer,
+                logprobs: [],
               });
-              pushEvent(emitted, 'response.output_item.done', { output_index: index, item });
+              pushEvent(emitted, 'response.content_part.done', {
+                output_index: outputIndex,
+                item_id: msgId,
+                content_index: 0,
+                part: { type: 'output_text', text: textBuffer, annotations: [] },
+              });
+              pushEvent(emitted, 'response.output_item.done', { output_index: outputIndex, item });
+              continue;
             }
+            pushEvent(emitted, 'response.function_call_arguments.done', {
+              output_index: outputIndex,
+              item_id: item.id,
+              call_id: item.call_id,
+              name: item.name,
+              arguments: item.arguments,
+            });
+            pushEvent(emitted, 'response.output_item.done', { output_index: outputIndex, item });
           }
 
           pushEvent(emitted, `response.${ending.status}`, {
@@ -1125,7 +1313,7 @@ function createResponsesStreamRenderer(options: StreamTransformInternals): Proto
               created_at: createdAt,
               output: [
                 ...(reasoning === 'none' ? [] : [getReasoningItem()]),
-                ...finished.map(({ item }) => item),
+                ...items.map(({ item }) => item),
               ],
               output_text: textBuffer,
               ...(event.endTurn !== undefined ? { end_turn: event.endTurn } : {}),
@@ -1133,6 +1321,13 @@ function createResponsesStreamRenderer(options: StreamTransformInternals): Proto
             },
           });
           emitted.push({ data: '[DONE]' });
+          continue;
+        }
+
+        if (event.type === 'response_error') {
+          ensureResponseCreated(emitted, null);
+          // No `.done` events: the partial items never finished, and the client has their deltas.
+          pushFailed(emitted, { code: RESPONSES_ERROR_CODES.get(event.code ?? '') ?? 'server_error', message: event.message }, null);
         }
       }
 
@@ -1148,7 +1343,7 @@ function createResponsesStreamRenderer(options: StreamTransformInternals): Proto
     // read without changing the answer. Once 2xx SSE headers have been flushed, the first heartbeat opens the
     // stream with a locked per-request ID so pauses before the first seller frame still reset client idle timers.
     keepAlive(streamRequestId = null) {
-      if ((!responseCreated && streamRequestId === null) || outputDone) return null;
+      if (!responseCreated && streamRequestId === null) return null;
       const emitted: Array<{ event?: string; data: unknown | string }> = [];
       if (!responseCreated) ensureResponseCreated(emitted, null, streamRequestId || undefined);
       pushEvent(emitted, 'response.in_progress', { response: inProgressResponse() });
@@ -1157,46 +1352,59 @@ function createResponsesStreamRenderer(options: StreamTransformInternals): Proto
   };
 }
 
+/** A canonical failure from what the stream reported: the relay's plain text, or a vendor's JSON error. */
+function responseError(failure: unknown): CanonicalStreamEvent {
+  if (failure === null || typeof failure !== 'object') {
+    return { type: 'response_error', message: String(failure ?? '') || 'Upstream error', code: null };
+  }
+  const body = failure as Record<string, unknown>;
+  const error = objectValue(body.error);
+  const code = [error.code, error.type, body.code].find((value) => typeof value === 'string');
+  return { type: 'response_error', message: extractErrorMessage(body), code: typeof code === 'string' ? code : null };
+}
+
+function extractCompletedResponseText(response: Record<string, unknown>): string {
+  const items = Array.isArray(response.output) ? response.output : [];
+  const parts: string[] = [];
+  for (const rawItem of items) {
+    if (!rawItem || typeof rawItem !== 'object') continue;
+    const item = rawItem as Record<string, unknown>;
+    if (item.type !== 'message') continue;
+    const text = textFromResponsesContent(item.content);
+    if (text.length > 0) parts.push(text);
+  }
+  if (parts.length > 0) return parts.join('\n');
+  return typeof response.output_text === 'string' ? response.output_text : '';
+}
+
 function emitCompletedResponseOutput(
   output: unknown,
   toolCalls: Map<number, CanonicalStreamToolCall>,
   toolOutputIndexes: Map<number, number>,
+  emitted: CanonicalStreamEvent[],
 ): void {
   const items = Array.isArray(output) ? output : [];
   for (const [outputIndex, rawItem] of items.entries()) {
     if (!rawItem || typeof rawItem !== 'object') continue;
     const item = rawItem as Record<string, unknown>;
     if (item.type !== 'function_call') continue;
-    const index = toolIndexForCompletedOutput(outputIndex, toolOutputIndexes);
+    const rawId = item.call_id ?? item.id;
+    const existingIndex = typeof rawId === 'string' && rawId.length > 0
+      ? [...toolCalls.values()].find((call) => call.id === responseToolCallId(rawId, 0))?.index
+      : toolOutputIndexes.get(outputIndex);
+    const index = existingIndex ?? toolCalls.size;
     const existing = toolCalls.get(index);
-    toolCalls.set(index, {
-      index,
-      id: responseToolCallId(item.call_id ?? item.id, index),
-      name: typeof item.name === 'string' ? item.name : existing?.name ?? 'tool',
-      arguments: typeof item.arguments === 'string' ? item.arguments : existing?.arguments ?? '',
-    });
+    const id = responseToolCallId(rawId, index);
+    const name = typeof item.name === 'string' ? item.name : existing?.name ?? 'tool';
+    const args = typeof item.arguments === 'string' ? item.arguments : existing?.arguments ?? '';
+    toolCalls.set(index, { index, id, name, arguments: args });
+    if (!existing) {
+      emitted.push({ type: 'tool_call_start', index, id, name });
+      if (args.length > 0) emitted.push({ type: 'tool_call_delta', index, argumentsDelta: args });
+    } else if (existing.arguments.length === 0 && args.length > 0) {
+      emitted.push({ type: 'tool_call_delta', index, argumentsDelta: args });
+    }
   }
-}
-
-function toolIndexForCompletedOutput(outputIndex: number, toolOutputIndexes: Map<number, number>): number {
-  const existing = toolOutputIndexes.get(outputIndex);
-  if (existing !== undefined) return existing;
-  const next = toolOutputIndexes.size;
-  toolOutputIndexes.set(outputIndex, next);
-  return next;
-}
-
-function openAIResponsesStreamFinishReason(
-  response: Record<string, unknown>,
-  toolCalls: Map<number, CanonicalStreamToolCall>,
-): string | null {
-  if (response.status === 'incomplete') {
-    const details = objectValue(response.incomplete_details);
-    if (details.reason === 'max_output_tokens') return 'length';
-    if (details.reason === 'content_filter') return 'content_filter';
-    return null;
-  }
-  return toolCalls.size > 0 ? 'tool_calls' : 'stop';
 }
 
 function namespaceOf(call: { namespace?: string }): { namespace?: string } {
@@ -1250,18 +1458,6 @@ function openAIChatUsage(usage: ReportedUsage): Record<string, unknown> {
       ? { prompt_tokens_details: { cached_tokens: usage.cachedInputTokens } }
       : {}),
     ...reasoningUsageFields(usage, 'openai-chat-completions'),
-  };
-}
-
-function openAIResponsesUsage(usage: ReportedUsage): Record<string, unknown> {
-  return {
-    input_tokens: usage.inputTokens,
-    output_tokens: usage.outputTokens,
-    total_tokens: usage.inputTokens + usage.outputTokens,
-    ...(usage.cachedInputTokens > 0
-      ? { input_tokens_details: { cached_tokens: usage.cachedInputTokens } }
-      : {}),
-    ...reasoningUsageFields(usage, 'openai-responses'),
   };
 }
 

@@ -36,14 +36,16 @@ const contentThenToolFrames = (deltas: string[], args = '{"cmd":"ls"}', finish =
 
 
 /** What a Responses client sees: the streamed text, the streamed reasoning, and the final output's item types. */
-function responsesStream(frames: string[]): { text: string; reasoning: string; items: string[]; final: Json } {
+function responsesStream(frames: string[]): { text: string; reasoning: string; items: string[]; final: Json; terminalEvent: string } {
   const events = translateChatStream('openai-responses', frames);
-  const final = events.find((e) => e.event === 'response.completed' || e.event === 'response.incomplete')!.data.response as Json;
+  const terminal = events.find((e) => e.event === 'response.completed' || e.event === 'response.incomplete' || e.event === 'response.failed')!;
+  const final = terminal.data.response as Json;
   return {
     text: events.filter((e) => e.event === 'response.output_text.delta').map((e) => e.data.delta).join(''),
     reasoning: events.filter((e) => e.event === 'response.reasoning_text.delta').map((e) => e.data.delta).join(''),
     items: (final.output as Json[]).map((item) => item.type),
     final,
+    terminalEvent: terminal.event!,
   };
 }
 
@@ -101,8 +103,13 @@ describe('think markup leaked at the start of a chat answer', () => {
       for (const deltas of [[content], ...everySplit(content)]) {
         const seen = responsesStream(contentFrames(deltas));
         expect({ deltas, text: seen.text, reasoning: seen.reasoning }).toEqual({ deltas, text, reasoning });
-        expect(seen.final.output_text).toBe(text);
-        expect(seen.items).toEqual([...(reasoning ? ['reasoning'] : []), ...(text ? ['message'] : [])]);
+        // A reply whose stripped answer is empty ends as response.failed for a Responses client (no_answer).
+        if (text.trim().length > 0) {
+          expect(seen.final.output_text).toBe(text);
+          expect(seen.items).toEqual([...(reasoning ? ['reasoning'] : []), 'message']);
+        } else {
+          expect(seen.terminalEvent).toBe('response.failed');
+        }
       }
     });
 
@@ -223,7 +230,9 @@ describe('think markup that is part of the answer', () => {
   it.each(KEPT)('is kept unchanged, streamed however the deltas cut it, and sent once: %j', (content) => {
     for (const deltas of [[content], ...everySplit(content)]) {
       const seen = responsesStream(contentFrames(deltas));
-      expect({ deltas, text: seen.text, reasoning: seen.reasoning, items: seen.items }).toEqual({ deltas, text: content, reasoning: '', items: ['message'] });
+      expect({ deltas, text: seen.text, reasoning: seen.reasoning }).toEqual({ deltas, text: content, reasoning: '' });
+      if (content.trim().length > 0) expect(seen.items).toEqual(['message']);
+      else expect(seen.terminalEvent).toBe('response.failed');
       expect({ deltas, text: messagesStream(contentFrames(deltas)).text }).toEqual({ deltas, text: content });
     }
   });
@@ -373,10 +382,12 @@ describe('a long think block that does not close', () => {
         const closeAt = content.indexOf(closeTag) + closeTag.length;
         for (const deltas of [[content], [content.slice(0, closeAt), content.slice(closeAt)], [...content]]) {
           const events = translateChatStream('openai-responses', contentFrames(deltas), includeReasoning);
-          const final = events.find((e) => e.event === 'response.completed')!.data.response as Json;
-          expect(final.output_text).toBe('');
-          expect(final.output.map((item: Json) => item.type)).toEqual(includeReasoning ? ['reasoning'] : []);
-          if (includeReasoning) expect(final.output[0].content).toEqual([{ type: 'reasoning_text', text: reasoning }]);
+          const streamedText = events.filter((e) => e.event === 'response.output_text.delta').map((e) => e.data.delta).join('');
+          const streamedReasoning = events.filter((e) => e.event === 'response.reasoning_text.delta').map((e) => e.data.delta).join('');
+          expect(streamedText).toBe('');
+          expect(streamedReasoning).toBe(includeReasoning ? reasoning : '');
+          // Reasoning-only normal stop has no visible answer, so a streamed Responses client gets response.failed.
+          expect(events.at(-1)!.event).toBe('response.failed');
         }
 
         const answer = JSON.parse(decoder.decode(translateChatBody('openai-responses', chatBody(content), false, includeReasoning))) as Json;
@@ -433,17 +444,16 @@ describe('a long think block that does not close', () => {
     const full = `<think>${body}</think>`;
     for (const includeReasoning of [true, false]) {
       const bufferedAnswer = JSON.parse(decoder.decode(translateChatBody('openai-responses', chatBody(full), false, includeReasoning))) as Json;
-      const singleEvents = translateChatStream('openai-responses', contentFrames([full]), includeReasoning);
-      const singleFinal = singleEvents.find((e) => e.event === 'response.completed')!.data.response as Json;
-      const splitEvents = translateChatStream('openai-responses', contentFrames([`<think>${body}`, '</think>']), includeReasoning);
-      const splitFinal = splitEvents.find((e) => e.event === 'response.completed')!.data.response as Json;
-      const splitInCloseEvents = translateChatStream('openai-responses', contentFrames([`<think>${body}</th`, 'ink>']), includeReasoning);
-      const splitInCloseFinal = splitInCloseEvents.find((e) => e.event === 'response.completed')!.data.response as Json;
+      expect(bufferedAnswer.output_text).toBe('');
+      expect(bufferedAnswer.output.map((item: Json) => item.type)).toEqual(includeReasoning ? ['reasoning'] : []);
+      if (includeReasoning) expect(bufferedAnswer.output[0].content).toEqual([{ type: 'reasoning_text', text: body }]);
 
-      for (const final of [bufferedAnswer, singleFinal, splitFinal, splitInCloseFinal]) {
-        expect(final.output_text).toBe('');
-        expect(final.output.map((item: Json) => item.type)).toEqual(includeReasoning ? ['reasoning'] : []);
-        if (includeReasoning) expect(final.output[0].content).toEqual([{ type: 'reasoning_text', text: body }]);
+      for (const deltas of [[full], [`<think>${body}`, '</think>'], [`<think>${body}</th`, 'ink>']]) {
+        const events = translateChatStream('openai-responses', contentFrames(deltas), includeReasoning);
+        expect(events.filter((e) => e.event === 'response.output_text.delta')).toEqual([]);
+        const streamedReasoning = events.filter((e) => e.event === 'response.reasoning_text.delta').map((e) => e.data.delta).join('');
+        expect(streamedReasoning).toBe(includeReasoning ? body : '');
+        expect(events.at(-1)!.event).toBe('response.failed');
       }
     }
   });

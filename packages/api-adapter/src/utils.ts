@@ -6,15 +6,28 @@ import { isSpeechAudio } from './speech-audio.js';
 const encoder = new TextEncoder();
 const decoder = new TextDecoder();
 
+export type StreamingResponseOutcome =
+  | 'completed'
+  | 'incomplete'
+  | 'no_answer'
+  | 'error'
+  | 'cut_off';
+
 export interface StreamingResponseAdapter {
   adaptStart(response: SerializedHttpResponse): SerializedHttpResponse;
   adaptChunk(chunk: SerializedHttpResponseChunk): SerializedHttpResponseChunk[];
   /**
    * An event to send while the seller is silent, so the client's stream reader sees activity: one the client's
-   * protocol defines and that changes nothing in the answer. Null before the answer started, after it ended,
-   * and for a protocol that defines none (Chat Completions).
+   * protocol defines and that changes nothing in the answer. Null before 2xx SSE headers or the answer started,
+   * after it ended, and for a protocol that defines none (Chat Completions).
    */
   keepAlive?(): Uint8Array | null;
+  /**
+   * Canonical terminal verdict of the translated stream, or `null` until the stream has ended.
+   * For a Responses client `'no_answer'` ends the stream as `response.failed`; Messages and
+   * Chat Completions clients still receive their normal closing frames.
+   */
+  outcome?(): StreamingResponseOutcome | null;
 }
 
 export interface ParsedSseEvent {
@@ -710,6 +723,23 @@ export function toStringContent(value: unknown): string {
   return String(value);
 }
 
+/** Canonical stop reason for an OpenAI Responses answer (streamed or buffered). */
+export function openAIResponsesStopReason(
+  response: Record<string, unknown>,
+  hasToolCalls: boolean,
+): string | null {
+  if (response.status === 'incomplete') {
+    const details = response.incomplete_details && typeof response.incomplete_details === 'object' && !Array.isArray(response.incomplete_details)
+      ? response.incomplete_details as Record<string, unknown>
+      : {};
+    if (details.reason === 'max_output_tokens') return 'length';
+    if (details.reason === 'content_filter') return 'content_filter';
+    return typeof details.reason === 'string' && details.reason.length > 0 ? details.reason : null;
+  }
+
+  return hasToolCalls ? 'tool_calls' : 'stop';
+}
+
 /** How a Responses answer reports a canonical finish reason: one cut at a limit is `incomplete`, with the reason. */
 export function openAIResponsesEnding(finishReason: string | null): {
   status: 'completed' | 'incomplete';
@@ -722,47 +752,95 @@ export function openAIResponsesEnding(finishReason: string | null): {
 
 /**
  * The status of one item of a Responses answer, streamed or not. An answer cut at a limit was cut in the item it
- * was writing (`writtenLast`), and in any tool call whose arguments stop mid-value; the other items are whole.
+ * was writing (`writtenLast`), and in any tool call whose arguments stop mid-value or never arrived (`toolClosed`
+ * marks a closed no-argument Anthropic tool block whose empty streamed arguments are complete); the other items
+ * are whole.
  */
 export function openAIResponsesItemStatus(
   ending: { status: 'completed' | 'incomplete' },
   writtenLast: boolean,
   toolArguments?: unknown,
-  emptyArgumentsIncomplete = false,
+  toolClosed = false,
 ): 'completed' | 'incomplete' {
   if (ending.status === 'completed') return 'completed';
-  return writtenLast || !toolArgumentsWhole(toolArguments, emptyArgumentsIncomplete) ? 'incomplete' : 'completed';
+  return writtenLast || !toolArgumentsWhole(toolArguments, toolClosed) ? 'incomplete' : 'completed';
 }
 
 /**
  * The finish reason of an answer, corrected for a seller that calls an answer its output cap cut inside a tool
  * call finished (`tool_calls`, `stop`, or omitted): when the answer used the whole cap the request set and any
- * tool call's arguments stop mid-value (or never began, for protocols where arguments are always JSON text),
- * the cap cut it (`length`). Without a known cap nothing is guessed.
+ * tool call's arguments stop mid-value (or never began, when `allowEmpty` is false), the cap cut it (`length`).
+ * Without a known cap nothing is guessed.
  */
 export function finishReasonWithCutToolCall(
   finishReason: string | null,
   toolArguments: readonly unknown[],
   outputTokens: number,
   maxOutputTokens: number | null | undefined,
-  emptyArgumentsIncomplete = false,
+  allowEmpty = false,
 ): string | null {
   if (finishReason !== 'tool_calls' && finishReason !== 'stop' && finishReason !== null) return finishReason;
   if (typeof maxOutputTokens !== 'number' || maxOutputTokens <= 0 || outputTokens < maxOutputTokens) return finishReason;
-  if (!toolArguments.some((args) => typeof args === 'string' && !toolArgumentsWhole(args, emptyArgumentsIncomplete))) return finishReason;
+  if (!toolArguments.some((args) => typeof args === 'string' && !toolArgumentsWhole(args, allowEmpty))) return finishReason;
   return 'length';
 }
 
-/** Whether a tool call's arguments end where they should: non-string, valid JSON, or empty when allowed. */
-export function toolArgumentsWhole(args: unknown, emptyIsIncomplete = false): boolean {
+/** Whether a tool call's arguments end where they should: a structured object, a closed no-arg block, or one whole JSON value. */
+export function toolArgumentsWhole(args: unknown, allowEmpty = false): boolean {
   if (typeof args !== 'string') return true;
-  if (args.trim() === '') return !emptyIsIncomplete;
+  if (args.trim() === '') return allowEmpty;
   try {
     JSON.parse(args);
     return true;
   } catch {
     return false;
   }
+}
+
+export function anthropicStopReasonToCanonical(stopReason: unknown): string | null {
+  if (typeof stopReason !== 'string' || stopReason.length === 0) return null;
+  if (stopReason === 'end_turn') return 'stop';
+  if (stopReason === 'max_tokens' || stopReason === 'model_context_window_exceeded') return 'length';
+  if (stopReason === 'tool_use') return 'tool_calls';
+  return stopReason;
+}
+
+export function openAIResponsesUsage(usage: ReportedUsage): Record<string, unknown> {
+  return {
+    input_tokens: usage.inputTokens,
+    output_tokens: usage.outputTokens,
+    total_tokens: usage.inputTokens + usage.outputTokens,
+    ...(usage.cachedInputTokens > 0
+      ? { input_tokens_details: { cached_tokens: usage.cachedInputTokens } }
+      : {}),
+    ...reasoningUsageFields(usage, 'openai-responses'),
+  };
+}
+
+/** Extracts visible text and refusal text from a Responses message `content` array or string. */
+export function textFromResponsesContent(value: unknown): string {
+  if (typeof value === 'string') return value;
+  if (!Array.isArray(value)) return '';
+  return value
+    .filter((part): part is Record<string, unknown> => Boolean(part) && typeof part === 'object')
+    .map((part) => (
+      typeof part.text === 'string'
+        ? part.text
+        : typeof part.refusal === 'string'
+          ? part.refusal
+          : ''
+    ))
+    .filter((text) => text.length > 0)
+    .join('\n');
+}
+
+export function openAIChatFinishReason(
+  finishReason: string | null,
+  incomplete: boolean,
+  hasToolCalls = false,
+): string | null {
+  if (incomplete) return finishReason === 'length' || finishReason === 'content_filter' ? finishReason : null;
+  return finishReason ?? (hasToolCalls ? 'tool_calls' : 'stop');
 }
 
 export function mapFinishReasonToAnthropicStopReason(value: unknown): string | null {
@@ -772,15 +850,6 @@ export function mapFinishReasonToAnthropicStopReason(value: unknown): string | n
   if (value === 'tool_calls' || value === 'function_call') return 'tool_use';
   if (value === 'content_filter') return 'refusal';
   return value;
-}
-
-export function anthropicStopReasonToOpenAI(stopReason: unknown): string | null {
-  if (typeof stopReason !== 'string' || stopReason.length === 0) return null;
-  if (stopReason === 'end_turn') return 'stop';
-  if (stopReason === 'max_tokens') return 'length';
-  if (stopReason === 'tool_use') return 'tool_calls';
-  if (stopReason === 'refusal') return 'content_filter';
-  return stopReason;
 }
 
 export function parseSseBuffer(buffer: string): { events: ParsedSseEvent[]; remainder: string } {
@@ -794,10 +863,15 @@ export function parseSseBuffer(buffer: string): { events: ParsedSseEvent[]; rema
     let event: string | null = null;
     const dataLines: string[] = [];
     for (const line of lines) {
-      if (line.startsWith('event: ')) {
-        event = line.slice('event: '.length);
-      } else if (line.startsWith('data: ')) {
-        dataLines.push(line.slice('data: '.length));
+      const colon = line.indexOf(':');
+      if (colon <= 0) continue;
+      const field = line.slice(0, colon);
+      const rawValue = line.slice(colon + 1);
+      const value = rawValue.startsWith(' ') ? rawValue.slice(1) : rawValue;
+      if (field === 'event') {
+        event = value;
+      } else if (field === 'data') {
+        dataLines.push(value);
       }
     }
     if (dataLines.length > 0) {
@@ -818,6 +892,29 @@ export function encodeSseEvents(events: Array<{ event?: string; data: unknown | 
     chunks.push(`data: ${data}\n\n`);
   }
   return encoder.encode(chunks.join(''));
+}
+
+/** The message of an error body in any of the standards, or a generic one. */
+export function extractErrorMessage(parsed: Record<string, unknown>): string {
+  const error = parsed.error;
+  if (error && typeof error === 'object' && !Array.isArray(error)) {
+    const message = (error as Record<string, unknown>).message;
+    if (typeof message === 'string' && message.length > 0) return message;
+  }
+  if (typeof parsed.message === 'string' && parsed.message.length > 0) return parsed.message;
+  if (typeof error === 'string' && error.length > 0) return error;
+  return 'Upstream error';
+}
+
+/**
+ * Whether an SSE event reports a failure, in any of the standards: an `event: error` frame (a seller's
+ * relay sends plain text, a vendor JSON), an event of type `error`, or a chunk with an `error` field.
+ */
+export function isSseFailure(event: ParsedSseEvent, parsed: unknown): boolean {
+  if (event.event === 'error') return true;
+  if (!parsed || typeof parsed !== 'object') return false;
+  const { type, error } = parsed as Record<string, unknown>;
+  return type === 'error' || Boolean(error);
 }
 
 export function makeStreamingStartResponse(response: SerializedHttpResponse): SerializedHttpResponse {
@@ -896,7 +993,10 @@ export interface ChatStreamCallbacks {
   onReasoning?(delta: string): void;
   onToolCallStart(index: number, id: string, name: string): void;
   onToolCallDelta(index: number, id: string, argumentsDelta: string): void;
+  /** The stream ended after saying so, with a `finish_reason` or `[DONE]`. */
   onFinish(info: ChatStreamFinishInfo): void;
+  /** The stream reported a failure before saying it finished. `failure` is the event's parsed data. */
+  onError(failure: unknown): void;
 }
 
 export interface ChatStreamParser {
@@ -917,6 +1017,7 @@ export function createChatStreamParser(
   let seenModel = false;
   let usage: ReportedUsage = { inputTokens: 0, outputTokens: 0, freshInputTokens: 0, cachedInputTokens: 0 };
   let finishReason: string | null = null;
+  let sawDoneMarker = false;
   const toolCalls = new Map<number, { id: string; name: string; arguments: string; started: boolean }>();
   const flushPendingToolCalls = () => {
     for (const [idx, tc] of [...toolCalls.entries()].sort((a, b) => a[0] - b[0])) {
@@ -973,8 +1074,16 @@ export function createChatStreamParser(
       rawBuffer = remainder;
 
       for (const event of events) {
-        if (event.data === '[DONE]') continue;
+        // [DONE] is the stream's last word: nothing after it is part of the answer.
+        if (sawDoneMarker || event.data === '[DONE]') {
+          sawDoneMarker = true;
+          continue;
+        }
         const parsed = parseJsonSafe(event.data);
+        if (isSseFailure(event, parsed)) {
+          if (finishReason === null) callbacks.onError(parsed);
+          continue;
+        }
         if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) continue;
         const p = parsed as Record<string, unknown>;
 
@@ -990,6 +1099,9 @@ export function createChatStreamParser(
         if (p.usage && typeof p.usage === 'object') {
           usage = extractReportedUsage(p, 'openai-chat-completions');
         }
+
+        // Once the first finish reason arrives, only trailing usage and [DONE] still matter.
+        if (finishReason !== null) continue;
 
         const choices = Array.isArray(p.choices) ? p.choices : [];
         const firstChoice = choices[0] && typeof choices[0] === 'object'
@@ -1007,7 +1119,9 @@ export function createChatStreamParser(
           if (reasoningDelta.length > 0 || delta.reasoning_encrypted === true) onReasoningDelta(delta, reasoningDelta);
         }
 
-        const textDelta = typeof delta?.content === 'string' ? delta.content : '';
+        // A refusal is the model's answer: it is carried as text, as a refusal in a whole response is.
+        const textDelta = (typeof delta?.content === 'string' ? delta.content : '')
+          + (typeof delta?.refusal === 'string' ? delta.refusal : '');
         const deltaToolCalls = Array.isArray(delta?.tool_calls) ? delta.tool_calls : [];
         if (textDelta.length > 0 || deltaToolCalls.length > 0) flushHeldReasoning();
         if (textDelta.length > 0) {
@@ -1061,12 +1175,27 @@ export function createChatStreamParser(
 
       if (done) {
         flushHeldReasoning();
-        flushPendingToolCalls();
-        const sorted = [...toolCalls.entries()]
-          .sort((a, b) => a[0] - b[0])
-          .map(([index, { id: callId, name, arguments: args }]) => ({ index, id: callId, name, arguments: args }));
-        callbacks.onFinish({ id, model, usage, finishReason, toolCalls: sorted });
+        if (finishReason !== null || sawDoneMarker) {
+          flushPendingToolCalls();
+          const sorted = [...toolCalls.entries()]
+            .sort((a, b) => a[0] - b[0])
+            .map(([index, { id: callId, name, arguments: args }]) => ({ index, id: callId, name, arguments: args }));
+          callbacks.onFinish({ id, model, usage, finishReason, toolCalls: sorted });
+        }
       }
     },
   };
+}
+
+/** The error a Responses `failed` carries when the model gave no answer. */
+export const NO_ANSWER_ERROR = { code: 'server_error', message: 'The upstream sent no answer' } as const;
+
+/**
+ * True when a model stopped normally (`stop`, `tool_calls` or no reason) with no tool call and no
+ * text but whitespace: nothing an agent can act on, though reasoning may have come before it. Any
+ * other stop (the output limit, a refusal, a content filter, a pause) is the model's own outcome.
+ */
+export function endedWithoutAnswer(hasText: boolean, hasToolCalls: boolean, finishReason: string | null): boolean {
+  return !hasText && !hasToolCalls
+    && (finishReason === null || finishReason === 'stop' || finishReason === 'tool_calls');
 }

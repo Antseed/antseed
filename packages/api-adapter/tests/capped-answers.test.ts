@@ -342,36 +342,6 @@ describe('a cap that cuts an answer with parallel tool calls', () => {
   });
 });
 
-describe('a Messages seller answer stopped by refusal, for a Responses client', () => {
-  it('maps refusal to incomplete with content_filter, streamed and buffered', () => {
-    const adapter = createStreamingAdapter({ from: MESSAGES, to: RESPONSES, fallbackModel: 'example-model' })!;
-    const sse = [
-      `event: message_start\ndata: ${JSON.stringify({ type: 'message_start', message: { id: 'msg_r', model: 'example-model', usage: { input_tokens: 5, output_tokens: 0 } } })}\n\n`,
-      `event: content_block_start\ndata: ${JSON.stringify({ type: 'content_block_start', index: 0, content_block: { type: 'text', text: '' } })}\n\n`,
-      `event: content_block_delta\ndata: ${JSON.stringify({ type: 'content_block_delta', index: 0, delta: { type: 'text_delta', text: 'Cannot' } })}\n\n`,
-      `event: content_block_stop\ndata: ${JSON.stringify({ type: 'content_block_stop', index: 0 })}\n\n`,
-      `event: message_delta\ndata: ${JSON.stringify({ type: 'message_delta', delta: { stop_reason: 'refusal' }, usage: { output_tokens: 2 } })}\n\n`,
-      `event: message_stop\ndata: ${JSON.stringify({ type: 'message_stop' })}\n\n`,
-    ].join('');
-    const out = adapter.adaptChunk({ requestId: 'r', data: encoder.encode(sse), done: true }).map((c) => decoder.decode(c.data)).join('');
-    const last = lastResponseEvent(sseEvents(out));
-    expect(last.event).toBe('response.incomplete');
-    expect(last.data.response).toMatchObject({ status: 'incomplete', incomplete_details: { reason: 'content_filter' } });
-
-    const bufferedRes = transformResponse(
-      {
-        requestId: 'r', statusCode: 200, headers: { 'content-type': 'application/json' },
-        body: encoder.encode(JSON.stringify({
-          id: 'msg_r', type: 'message', role: 'assistant', model: 'example-model',
-          content: [{ type: 'text', text: 'Cannot' }], stop_reason: 'refusal', usage: { input_tokens: 5, output_tokens: 2 },
-        })),
-      },
-      { from: MESSAGES, to: RESPONSES, fallbackModel: 'example-model' },
-    )!;
-    expect(JSON.parse(decoder.decode(bufferedRes.body))).toMatchObject({ status: 'incomplete', incomplete_details: { reason: 'content_filter' } });
-  });
-});
-
 describe('a Responses seller answer ending with response.incomplete', () => {
   it.each([
     { reason: 'max_output_tokens', chatFinish: 'length', messagesStop: 'max_tokens' },

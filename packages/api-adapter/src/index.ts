@@ -14,7 +14,9 @@ export {
 
 export {
   transformResponse,
+  transformResponseWithOutcome,
   type ServiceApiResponseTransformOptions,
+  type ServiceApiResponseTransformResult,
 } from './response-transform.js';
 
 export {
@@ -68,6 +70,7 @@ export {
   toNonNegativeInt,
   isEncryptedReasoning,
   type StreamingResponseAdapter,
+  type StreamingResponseOutcome,
 } from './utils.js';
 
 export {
