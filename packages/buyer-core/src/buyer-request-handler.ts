@@ -566,7 +566,7 @@ export class BuyerRequestHandler {
       && !externalSpendingAuth
       && (!videoRoute || isPaymentRequired402(answer));
     const executeCountedRequest = async (): Promise<SerializedHttpResponse> => {
-      bpm?.beginPaidRequest(peer.peerId);
+      bpm?.beginPaidRequest(peer.peerId, paidRequestId);
       let answered = false;
       attemptSent = false;
       try {

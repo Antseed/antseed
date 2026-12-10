@@ -195,6 +195,8 @@ export interface BuyerRequestBillingEntry {
 
 interface StoredBuyerRequestBillingEntry extends BuyerRequestBillingEntry {
   createdAtMs: number;
+  /** True while the request is in flight: prevents TTL or cache-size eviction before billing completes. */
+  inFlight?: boolean;
   /** Video jobs only: the one-off channel that pays for the job. */
   oneOffChannelId?: string;
   /** A video retrieve the buyer did not take as the job's delivery: no NeedAuth for it waits for one. */
@@ -1059,6 +1061,7 @@ export class BuyerPaymentManager {
 
   private _cleanupRequestBillingCache(now = Date.now()): void {
     for (const [requestId, entry] of this._requestBillingEntries) {
+      if (entry.inFlight) continue;
       if (now - entry.createdAtMs > REQUEST_BILLING_TTL_MS) {
         this.clearRequestBilling(requestId);
       }
@@ -1066,10 +1069,11 @@ export class BuyerPaymentManager {
   }
 
   private _trimRequestBillingCache(): void {
-    while (this._requestBillingEntries.size > MAX_REQUEST_BILLING_ENTRIES) {
-      const oldest = this._requestBillingEntries.keys().next().value;
-      if (oldest === undefined) break;
-      this.clearRequestBilling(oldest);
+    if (this._requestBillingEntries.size <= MAX_REQUEST_BILLING_ENTRIES) return;
+    for (const [requestId, entry] of this._requestBillingEntries) {
+      if (this._requestBillingEntries.size <= MAX_REQUEST_BILLING_ENTRIES) break;
+      if (entry.inFlight) continue;
+      this.clearRequestBilling(requestId);
     }
   }
 
@@ -1576,8 +1580,12 @@ export class BuyerPaymentManager {
   }
 
   /** Count a paid request to this seller as in flight until endPaidRequest. */
-  beginPaidRequest(sellerPeerId: string): void {
+  beginPaidRequest(sellerPeerId: string, requestId?: string): void {
     this._inFlightPaidRequests.set(sellerPeerId, (this._inFlightPaidRequests.get(sellerPeerId) ?? 0) + 1);
+    if (requestId) {
+      const entry = this._requestBillingEntries.get(requestId);
+      if (entry) entry.inFlight = true;
+    }
   }
 
   /**
@@ -1590,6 +1598,14 @@ export class BuyerPaymentManager {
    * sent and got no answer may have been accepted (and its fee taken).
    */
   endPaidRequest(sellerPeerId: string, requestId?: string, answered = false, sent = false): void {
+    if (requestId) {
+      const entry = this._requestBillingEntries.get(requestId);
+      if (entry) {
+        entry.inFlight = false;
+        // Start the post-request retention window now so trailing NeedAuth validation sees the entry.
+        entry.createdAtMs = Date.now();
+      }
+    }
     if (requestId && !answered && !this._requestLedgers.get(sellerPeerId)?.has(requestId)) {
       this.recordDeliveredResponse(sellerPeerId, requestId, { costUsdc: 0n, cutOff: true });
     }
@@ -1735,8 +1751,8 @@ export class BuyerPaymentManager {
       const freshInputTokens = cachedInputTokens > 0n
         ? BigInt(Math.max(0, Number(estimatedInputTokens) - Number(cachedInputTokens)))
         : estimatedInputTokens;
-      // Compute cost from reported tokens using service-specific pricing
-      const pricing = this.getSessionPricing(sellerPeerId, responseStats.service);
+      // Compute cost from reported tokens using request-specific pricing when present, else session pricing.
+      const pricing = requestBilling?.tokenPricing ?? this.getSessionPricing(sellerPeerId, responseStats.service);
       if (pricing) {
         const cost = computeCostUsdc(Number(freshInputTokens), Number(estimatedOutputTokens), pricing, Number(cachedInputTokens));
         buyerEstimatedRequestCost = cost;
@@ -2925,7 +2941,7 @@ export class BuyerPaymentManager {
     this._cleanupRequestBillingCache();
     const entry = this._requestBillingEntries.get(requestId);
     if (!entry) return undefined;
-    const { createdAtMs: _createdAtMs, ...publicEntry } = entry;
+    const { createdAtMs: _createdAtMs, inFlight: _inFlight, ...publicEntry } = entry;
     return publicEntry;
   }
 
