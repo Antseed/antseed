@@ -770,6 +770,7 @@ export function parseSseBlock(block: string): ParsedSseEvent | null {
   return dataLines.length > 0 ? { event, data: dataLines.join('\n') } : null;
 }
 
+/** Parses a complete SSE buffer into its events; `remainder` is any unfinished trailing block (LF-joined, not resumable across chunk boundaries). */
 export function parseSseBuffer(buffer: string): { events: ParsedSseEvent[]; remainder: string } {
   const scanner = new SseBlockScanner();
   const events = scanner.push(buffer).flatMap((block) => parseSseBlock(block) ?? []);

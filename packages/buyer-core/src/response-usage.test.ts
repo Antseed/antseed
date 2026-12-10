@@ -56,4 +56,28 @@ describe('parseResponseUsage on a stream that reports usage more than once', () 
     const body = stream(chunk({ prompt_tokens: 2_000, completion_tokens: 9, total_tokens: 2_009, estimated: true }, 'Blue.'));
     expect(parseResponseUsage(body)).toEqual({ inputTokens: 2_000, freshInputTokens: 2_000, cachedInputTokens: 0, outputTokens: 9 });
   });
+
+  it('reads usage from bare-CR SSE streams with or without a space after the colon', () => {
+    const chat = encoder.encode([
+      `data:${JSON.stringify(chunk(null, 'hi'))}`,
+      '',
+      `data:${JSON.stringify(chunk({ prompt_tokens: 120, completion_tokens: 45, total_tokens: 165 }))}`,
+      '',
+      'data:[DONE]',
+      '',
+      '',
+    ].join('\r'));
+    expect(parseResponseUsage(chat)).toEqual({ inputTokens: 120, freshInputTokens: 120, cachedInputTokens: 0, outputTokens: 45 });
+
+    const messages = encoder.encode([
+      'event:message_start',
+      `data:${JSON.stringify({ type: 'message_start', message: { usage: { input_tokens: 30, cache_read_input_tokens: 500, output_tokens: 1 } } })}`,
+      '',
+      'event:message_delta',
+      `data:${JSON.stringify({ type: 'message_delta', usage: { input_tokens: 30, output_tokens: 80 } })}`,
+      '',
+      '',
+    ].join('\r'));
+    expect(parseResponseUsage(messages)).toEqual({ inputTokens: 530, freshInputTokens: 30, cachedInputTokens: 500, outputTokens: 80 });
+  });
 });

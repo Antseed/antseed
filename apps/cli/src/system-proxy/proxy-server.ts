@@ -884,11 +884,12 @@ export class ResponsesSseNormalizer {
 
   private normalizeBlock(block: string): string {
     const frame = parseSseBlock(block)
-    if (!frame?.event) {
+    const event = frame?.event?.trim()
+    if (!frame || !event) {
       return `${block}\n\n`
     }
 
-    const { event, data } = frame
+    const { data } = frame
     if (data === '[DONE]') {
       return `data: [DONE]\n\n`
     }

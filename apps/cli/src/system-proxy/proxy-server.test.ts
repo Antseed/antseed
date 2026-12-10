@@ -618,6 +618,26 @@ test('ResponsesSseNormalizer: flushes an unfinished passthrough block identicall
   }
 })
 
+test('ResponsesSseNormalizer: trims padded event names before matching and re-emitting', () => {
+  const normalizer = new ResponsesSseNormalizer({
+    kind: 'responses-sse',
+    stripDataType: true,
+    emptyOutputItemDoneContent: true,
+  })
+  const input = [
+    'event: response.output_item.done ',
+    'data: {"type":"response.output_item.done","item":{"type":"message","id":"msg_1","content":[{"type":"output_text","text":"hi"}]}}',
+    '',
+    '',
+  ].join('\n')
+
+  const output = normalizer.feed(Buffer.from(input), true).map((chunk) => chunk.toString('utf8')).join('')
+  assert.equal(
+    output,
+    'event: response.output_item.done\ndata: {"item":{"type":"message","id":"msg_1","content":[]}}\n\n',
+  )
+})
+
 // ── Integration tests ─────────────────────────────────────────────────────────
 // Tests connect directly to the inner TLS server (innerTlsPort), bypassing the
 // CONNECT tunnel. This keeps tests reliable while covering the critical
