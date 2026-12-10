@@ -3960,13 +3960,13 @@ export class BuyerProxy {
   private _rollbackPeerHealth(
     peerIds: readonly string[],
     why: string,
-    { rollbackFrom }: { rollbackFrom?: number } = {},
+    { rollbackFrom, sellerRollbackFrom }: { rollbackFrom?: number; sellerRollbackFrom?: number } = {},
   ): void {
     const now = this._now()
     let rolledBack = 0
     let sellerRolledBack = false
     for (const peerId of peerIds) {
-      if (this._rollbackTransportSellerFailures(peerId, rollbackFrom, now)) {
+      if (this._rollbackTransportSellerFailures(peerId, sellerRollbackFrom ?? rollbackFrom, now)) {
         sellerRolledBack = true
       }
 
@@ -4133,7 +4133,9 @@ export class BuyerProxy {
         this._discardConnectivityProbe()
       }
       if (result && result.rollbackPeerIds.length > 0) {
-        this._rollbackPeerHealth(result.rollbackPeerIds, 'machine resumed from sleep')
+        this._rollbackPeerHealth(result.rollbackPeerIds, 'machine resumed from sleep', {
+          sellerRollbackFrom: result.rollbackFrom,
+        })
       } else if (result) {
         log('Detected a wall-clock jump; suspending peer cooldowns briefly.')
       }

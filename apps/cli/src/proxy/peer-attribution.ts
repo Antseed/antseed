@@ -198,7 +198,7 @@ const MAX_TRACKED_SUCCESS_PEERS = 512
  * against the peer?" and hands back the set of peers whose recent failures the
  * caller should roll back when it turns out the buyer was the problem.
  */
-type SuccessMark = { at: number; external: boolean }
+type SuccessMark = { at: number; external: boolean; loopback: boolean }
 
 type SuppressionRecord<Reason extends AttributionSuppressionReason> = {
   until: number
@@ -241,7 +241,7 @@ export class PeerAttributionTracker {
     now: number,
     { external = true, loopback = false }: { external?: boolean; loopback?: boolean } = {},
   ): void {
-    setMostRecent(this._lastSuccessByPeer, peerId, { at: now, external }, MAX_TRACKED_SUCCESS_PEERS)
+    setMostRecent(this._lastSuccessByPeer, peerId, { at: now, external, loopback }, MAX_TRACKED_SUCCESS_PEERS)
     this._recordConnectivitySuccess(now, { clearsExternalOutage: external, clearsLanLinkDown: !loopback })
   }
 
@@ -265,6 +265,7 @@ export class PeerAttributionTracker {
       failedPeerId,
       now,
       FRESH_PROOF_OF_LIFE_MS,
+      false,
       false,
       normalizePeerHost(failedPeerHost),
     )
@@ -411,6 +412,7 @@ export class PeerAttributionTracker {
         now,
         CORROBORATION_WINDOW_MS,
         loopback || !external,
+        loopback,
         normalizePeerHost(peerHost),
       )
     ) {
@@ -430,7 +432,7 @@ export class PeerAttributionTracker {
    *
    * Returns the peers to roll back, or null when nothing unusual happened.
    */
-  onHeartbeat(now: number): { rollbackPeerIds: string[] } | null {
+  onHeartbeat(now: number): { rollbackPeerIds: string[]; rollbackFrom: number } | null {
     const previous = this._lastHeartbeatAt
     this._lastHeartbeatAt = now
     if (previous === null) return null
@@ -452,7 +454,7 @@ export class PeerAttributionTracker {
       ),
     ]
     this._recentFailures = []
-    return { rollbackPeerIds }
+    return { rollbackPeerIds, rollbackFrom: untrustedFrom }
   }
 
   snapshot(now: number): AttributionSnapshot {
@@ -492,6 +494,7 @@ export class PeerAttributionTracker {
       now,
       CORROBORATION_WINDOW_MS,
       loopback || !external,
+      loopback,
       normalizePeerHost(options.peerHost),
     )
   }
@@ -556,6 +559,7 @@ export class PeerAttributionTracker {
     now: number,
     maxAgeMs: number,
     allowNonExternal: boolean,
+    allowLoopback: boolean,
     failedPeerHost?: string,
   ): boolean {
     if (
@@ -569,6 +573,7 @@ export class PeerAttributionTracker {
     for (const [peerId, mark] of this._lastSuccessByPeer) {
       if (failedPeerId !== null && peerId === failedPeerId) continue
       if (!allowNonExternal && !mark.external) continue
+      if (!allowLoopback && mark.loopback) continue
       if (mark.at <= now && now - mark.at <= maxAgeMs) return true
     }
     return false

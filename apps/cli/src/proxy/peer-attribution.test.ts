@@ -526,9 +526,10 @@ test('isBuyerHealthy scopes suppression and corroboration by network domain whil
   const L3 = '3'.repeat(40)
   const tracker = new PeerAttributionTracker()
 
-  // Loopback-only success proves loopback health but not remote health.
-  tracker.recordSuccess(L1, 1_000_000, { external: false })
+  // Loopback-only success proves loopback health but not remote or LAN health.
+  tracker.recordSuccess(L1, 1_000_000, { external: false, loopback: true })
   assert.equal(tracker.isBuyerHealthy(1_000_100, { loopback: true }), true)
+  assert.equal(tracker.isBuyerHealthy(1_000_100, { loopback: false, external: false }), false)
   assert.equal(tracker.isBuyerHealthy(1_000_100, { loopback: false }), false)
 
   // Remote external outage suppresses remote health and combined diagnostic view, but not loopback health.
@@ -672,7 +673,7 @@ test('LAN reply clears LAN network-interface-down suppression after link recover
   tracker.recordConnectivityOutage(1_000_000, 'network-interface-down', 1_000_000)
 
   // Loopback reply must NOT clear LAN or public network-interface-down suppression.
-  ;(tracker as any).recordSuccess(LOOP, 1_001_000, { external: false, loopback: true })
+  tracker.recordSuccess(LOOP, 1_001_000, { external: false, loopback: true })
   assert.deepEqual(
     tracker.classify({ peerId: LAN_A, reasonEscalates: true, fault: 'peer', loopback: false, external: false, now: 1_001_500 }).verdict,
     { escalate: false, suppressedBy: 'network-interface-down' },
@@ -680,7 +681,7 @@ test('LAN reply clears LAN network-interface-down suppression after link recover
 
   // LAN reply clears LAN link-down suppression so confirmed LAN 503s escalate immediately,
   // while leaving public network-interface-down suppression active until a public peer/probe succeeds.
-  ;(tracker as any).recordSuccess(LAN_A, 1_002_000, { external: false, loopback: false })
+  tracker.recordSuccess(LAN_A, 1_002_000, { external: false, loopback: false })
   assert.deepEqual(
     tracker.classify({ peerId: LAN_A, reasonEscalates: true, fault: 'peer', loopback: false, external: false, now: 1_002_100 }).verdict,
     { escalate: true },
@@ -689,5 +690,20 @@ test('LAN reply clears LAN network-interface-down suppression after link recover
   assert.deepEqual(
     tracker.classify({ peerId: PUB_A, reasonEscalates: true, fault: 'unknown', loopback: false, external: true, now: 1_002_300 }).verdict,
     { escalate: false, suppressedBy: 'network-interface-down' },
+  )
+})
+
+test('loopback replies do not corroborate LAN transport failures in classify or isBuyerHealthy', () => {
+  const LAN_A = '1'.repeat(40)
+  const LOOP = '2'.repeat(40)
+  const tracker = new PeerAttributionTracker()
+
+  tracker.recordSuccess(LOOP, 1_000_000, { external: false, loopback: true })
+
+  assert.equal(tracker.isBuyerHealthy(1_001_000, { loopback: true, external: false }), true)
+  assert.equal(tracker.isBuyerHealthy(1_001_000, { loopback: false, external: false }), false)
+  assert.deepEqual(
+    tracker.classify({ peerId: LAN_A, reasonEscalates: true, fault: 'unknown', loopback: false, external: false, now: 1_001_000 }).verdict,
+    { escalate: false, suppressedBy: 'no-corroborating-success' },
   )
 })

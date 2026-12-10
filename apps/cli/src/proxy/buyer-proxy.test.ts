@@ -9876,15 +9876,22 @@ test('confirmed offline probe rolls back sellerHealth transport penalties writte
     hasExternalNetworkInterface: () => true,
     probeConnectivity: probe.probeConnectivity,
   })
-  // Fresh public corroboration (<10s) skips probing on the first transport failure,
-  // writing immediately to both peerHealth and sellerHealth.
+  // Prior HTTP 503 on pubA writes a non-transport penalty that must survive a later outage rollback.
   ;(proxy as any)._rememberSuccessfulPeer('f'.repeat(40))
+  ;(proxy as any)._node.sendRequest = async (_peer: PeerInfo, request: { requestId: string }) =>
+    jsonResponse(request.requestId, 503, { error: { message: 'upstream 503' } })
+  await invokeProxy(proxy, makeProxyRequest({ headers: { 'x-antseed-pin-peer': pubA.peerId } }))
+  const after503 = sellerHealthOf(proxy, pubA, clock.now())?.failures ?? 0
+  assert.ok(after503 > 0, 'HTTP 503 should record a sellerHealth penalty')
+
+  // Fresh public corroboration (<10s) skips probing on the transport failure,
+  // writing immediately to both peerHealth and sellerHealth.
   clock.advance(2_000)
   ;(proxy as any)._node.sendRequest = async () => { throw new Error('Request timed out') }
   await invokeProxy(proxy, makeProxyRequest({ headers: { 'x-antseed-pin-peer': pubA.peerId } }))
   assert.equal(probe.calls, 0, 'fresh proof (<10s) should skip probing on first failure')
-  assert.equal(healthOf(proxy, pubA)?.failureStreak, 1)
-  assert.ok((sellerHealthOf(proxy, pubA, clock.now())?.failures ?? 0) > 0)
+  assert.equal(healthOf(proxy, pubA)?.failureStreak, 2)
+  assert.ok((sellerHealthOf(proxy, pubA, clock.now())?.failures ?? 0) > after503)
 
   // 9s later (11s after corroboration, still within the 15s outage rollback lookback),
   // pubB fails and starts a probe that confirms 'offline'.
@@ -9893,8 +9900,12 @@ test('confirmed offline probe rolls back sellerHealth transport penalties writte
   assert.equal(probe.calls, 1)
   await probe.finish('offline')
 
-  assert.equal(healthOf(proxy, pubA)?.failureStreak ?? 0, 0, 'offline probe must roll back earlier peerHealth penalty')
-  assert.equal(sellerHealthOf(proxy, pubA, clock.now())?.failures ?? 0, 0, 'offline probe must also roll back earlier sellerHealth transport penalty')
+  assert.equal(healthOf(proxy, pubA)?.failureStreak, 1, 'offline probe must roll back only the transport strike and preserve the prior 503 strike')
+  const expectedDecayed503 = after503 * (0.5 ** (11_000 / (15 * 60_000)))
+  assert.ok(
+    Math.abs((sellerHealthOf(proxy, pubA, clock.now())?.failures ?? 0) - expectedDecayed503) < 1e-6,
+    'offline probe must roll back the pre-probe transport penalty while keeping the decayed HTTP 503 penalty',
+  )
   assert.equal(healthOf(proxy, pubB)?.failureStreak ?? 0, 0)
   assert.equal(sellerHealthOf(proxy, pubB, clock.now())?.failures ?? 0, 0)
 })
@@ -9965,17 +9976,24 @@ test('deferred sellerHealth penalty requires independent proof at settlement whe
   ;(proxy as any)._cachedPeers = [sellerA, sellerB]
   ;(proxy as any)._cacheLastUpdatedAtMs = Date.now()
 
-  // Seller B supplies the only public reply at t=0.
+  // Seller B and a third public peer C both reply at t=0 so seller B's failure at 9m58s
+  // passes enqueue-time corroboration and actually enters probe.deferredSellerFailures.
   ;(proxy as any)._node.sendRequest = async (_peer: PeerInfo, request: { requestId: string }) =>
     jsonResponse(request.requestId, 200, answer())
   await invokeProxy(proxy, makeProxyRequest({ headers: { 'x-antseed-pin-peer': sellerB.peerId } }))
+  ;(proxy as any)._attribution.recordSuccess('c'.repeat(40), clock.now(), { external: true })
 
   // At 9m58s (just inside 10m corroboration window), seller A fails (starts probe with B in TCP fallback),
-  // and seller B fails pinned (still inside 10m window so B's penalty could enqueue).
+  // and seller B fails pinned (still inside 10m window so BOTH A and B enqueue into deferredSellerFailures).
   clock.advance(9 * 60_000 + 58_000)
   ;(proxy as any)._node.sendRequest = async () => { throw new Error('Request timed out') }
   await invokeProxy(proxy, makeProxyRequest({ headers: { 'x-antseed-pin-peer': sellerA.peerId } }))
   await invokeProxy(proxy, makeProxyRequest({ headers: { 'x-antseed-pin-peer': sellerB.peerId } }))
+  assert.equal(
+    (proxy as any)._activeConnectivityProbe?.deferredSellerFailures.length,
+    2,
+    'both A and B should be queued in deferredSellerFailures before C reply expires',
+  )
 
   // B's prior reply expires (>10m) before the probe settles via B's own TCP listener.
   clock.advance(5_000)
@@ -10129,6 +10147,50 @@ test('outage rollback preserves sellerHealth penalties that same-request failove
   ;(proxy as any)._node.sendRequest = async () => { throw new Error('ENETUNREACH') }
   await invokeProxy(proxy, makeProxyRequest({ headers: { 'x-antseed-pin-peer': pubD.peerId } }))
   assert.ok((sellerHealthOf(proxy, pubA, clock.now())?.failures ?? 0) > 0, 'later outage rollback must preserve failover-corroborated sellerHealth penalty')
+})
+
+test('LAN failover to loopback with link up does not penalize the LAN seller via loopback corroboration, and suspend >75s rolls back pre-sleep sellerHealth', async () => {
+  // Part 1: link is UP (e.g. another interface is up), LAN seller times out, loopback seller serves -> LAN seller has 0 failures.
+  const clock1 = makeTestClock()
+  const lan = makeConnectivityPeer('a', '192.168.1.10:6881', 95)
+  const local = makeConnectivityPeer('b', '127.0.0.1:6882', 90)
+  const proxy1 = makeConnectivityProxy([lan, local], clock1, {
+    hasExternalNetworkInterface: () => true,
+    probeConnectivity: async () => 'indeterminate',
+  })
+  ;(proxy1 as any)._node.sendRequest = async (peer: PeerInfo, request: { requestId: string }) => {
+    if (peer.peerId === lan.peerId) throw new Error('Request timed out')
+    return jsonResponse(request.requestId, 200, answer())
+  }
+  const res = await invokeProxy(proxy1, modelRequest())
+  assert.equal(res.statusCode, 200)
+  assert.equal(healthOf(proxy1, lan)?.failureStreak ?? 0, 0)
+  assert.equal(sellerHealthOf(proxy1, lan, clock1.now())?.failures ?? 0, 0, 'loopback reply must not corroborate LAN sellerHealth penalty')
+
+  // Part 2: suspend lasting >75s rolls back pre-sleep sellerHealth transport penalties on wake.
+  const clock2 = makeTestClock()
+  const pubA = makeConnectivityPeer('a', '203.0.113.10:6881', 95)
+  const proxy2 = makeConnectivityProxy([pubA], clock2, {
+    hasExternalNetworkInterface: () => true,
+    probeConnectivity: async () => 'indeterminate',
+  })
+  ;(proxy2 as any)._attribution.onHeartbeat(clock2.now())
+  ;(proxy2 as any)._rememberSuccessfulPeer('f'.repeat(40))
+  clock2.advance(2_000)
+  ;(proxy2 as any)._node.sendRequest = async () => { throw new Error('Request timed out') }
+  await invokeProxy(proxy2, makeProxyRequest({ headers: { 'x-antseed-pin-peer': pubA.peerId } }))
+  assert.equal(healthOf(proxy2, pubA)?.failureStreak, 1)
+  assert.ok((sellerHealthOf(proxy2, pubA, clock2.now())?.failures ?? 0) > 0)
+
+  // Laptop sleeps for 2 minutes (> 75s retention window) and wakes.
+  clock2.advance(120_000)
+  const wakeResult = (proxy2 as any)._attribution.onHeartbeat(clock2.now())
+  assert.ok(wakeResult && wakeResult.rollbackPeerIds.includes(pubA.peerId))
+  ;(proxy2 as any)._rollbackPeerHealth(wakeResult.rollbackPeerIds, 'machine resumed from sleep', {
+    sellerRollbackFrom: wakeResult.rollbackFrom,
+  })
+  assert.equal(healthOf(proxy2, pubA)?.failureStreak ?? 0, 0)
+  assert.equal(sellerHealthOf(proxy2, pubA, clock2.now())?.failures ?? 0, 0, 'suspend >75s must roll back pre-sleep sellerHealth transport penalty')
 })
 
 test('a translated Responses stream longer than 4 MiB whose last event is named only by its event line is a whole answer', async (t) => {
