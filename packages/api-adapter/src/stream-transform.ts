@@ -21,7 +21,8 @@ import {
   openAIResponsesStopReason,
   openAIResponsesUsage,
   parseJsonSafe,
-  parseSseBuffer,
+  parseSseBlock,
+  SseBlockScanner,
   type StreamingResponseAdapter,
   type StreamingResponseOutcome,
   endedWithoutAnswer,
@@ -320,7 +321,7 @@ function createChatStreamNormalizer(options: StreamTransformInternals): Protocol
 
 function createAnthropicStreamNormalizer(options: StreamTransformInternals): ProtocolStreamNormalizer {
   const decoder = new TextDecoder();
-  let sseBuffer = '';
+  const sseBlocks = new SseBlockScanner();
   let responseId = '';
   let responseModel = options.fallbackModel ?? 'unknown';
   let usage: ReportedUsage = ZERO_USAGE;
@@ -366,11 +367,11 @@ function createAnthropicStreamNormalizer(options: StreamTransformInternals): Pro
   return {
     feed(chunk) {
       const emitted: CanonicalStreamEvent[] = [];
-      sseBuffer += decoder.decode(chunk.data, { stream: !chunk.done });
-      const { events, remainder } = parseSseBuffer(sseBuffer);
-      sseBuffer = remainder;
+      const text = decoder.decode(chunk.data, { stream: !chunk.done });
 
-      for (const event of events) {
+      for (const block of sseBlocks.push(text)) {
+        const event = parseSseBlock(block);
+        if (!event) continue;
         if (event.data === '[DONE]') continue;
         const parsed = parseJsonSafe(event.data);
         if (isSseFailure(event, parsed)) {
@@ -490,7 +491,7 @@ function createAnthropicStreamNormalizer(options: StreamTransformInternals): Pro
 
 function createResponsesStreamNormalizer(options: StreamTransformInternals): ProtocolStreamNormalizer {
   const decoder = new TextDecoder();
-  let sseBuffer = '';
+  const sseBlocks = new SseBlockScanner();
   let responseId = '';
   let responseModel = options.fallbackModel ?? 'unknown';
   let usage: ReportedUsage = ZERO_USAGE;
@@ -523,11 +524,11 @@ function createResponsesStreamNormalizer(options: StreamTransformInternals): Pro
   return {
     feed(chunk) {
       const emitted: CanonicalStreamEvent[] = [];
-      sseBuffer += decoder.decode(chunk.data, { stream: !chunk.done });
-      const { events, remainder } = parseSseBuffer(sseBuffer);
-      sseBuffer = remainder;
+      const text = decoder.decode(chunk.data, { stream: !chunk.done });
 
-      for (const event of events) {
+      for (const block of sseBlocks.push(text)) {
+        const event = parseSseBlock(block);
+        if (!event) continue;
         if (event.data === '[DONE]') continue;
         const parsed = parseJsonSafe(event.data);
         if (isSseFailure(event, parsed)) {

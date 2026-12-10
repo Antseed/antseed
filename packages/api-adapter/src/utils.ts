@@ -852,34 +852,79 @@ export function mapFinishReasonToAnthropicStopReason(value: unknown): string | n
   return value;
 }
 
-export function parseSseBuffer(buffer: string): { events: ParsedSseEvent[]; remainder: string } {
-  const normalized = buffer.replace(/\r\n/g, '\n');
-  const blocks = normalized.split('\n\n');
-  const remainder = blocks.pop() ?? '';
-  const events: ParsedSseEvent[] = [];
+/**
+ * Splits decoded SSE text pushed chunk by chunk into complete blocks (LF line
+ * ends), supporting LF (`\n`) and CRLF (`\r\n`) line endings including CRLF
+ * split across chunk boundaries.
+ */
+export class SseBlockScanner {
+  private _partial = '';
+  private _block: string[] = [];
 
-  for (const block of blocks) {
-    const lines = block.split('\n');
-    let event: string | null = null;
-    const dataLines: string[] = [];
-    for (const line of lines) {
-      const colon = line.indexOf(':');
-      if (colon <= 0) continue;
-      const field = line.slice(0, colon);
-      const rawValue = line.slice(colon + 1);
-      const value = rawValue.startsWith(' ') ? rawValue.slice(1) : rawValue;
-      if (field === 'event') {
-        event = value;
-      } else if (field === 'data') {
-        dataLines.push(value);
+  push(text: string): string[] {
+    const blocks: string[] = [];
+    let start = 0;
+    for (;;) {
+      const nl = text.indexOf('\n', start);
+      if (nl === -1) break;
+      const raw = this._partial.length > 0 ? this._partial + text.slice(start, nl) : text.slice(start, nl);
+      this._partial = '';
+      const line = raw.endsWith('\r') ? raw.slice(0, -1) : raw;
+      if (line.length === 0) {
+        if (this._block.length > 0) {
+          blocks.push(this._block.join('\n'));
+          this._block = [];
+        }
+      } else {
+        this._block.push(line);
       }
+      start = nl + 1;
     }
-    if (dataLines.length > 0) {
-      events.push({ event, data: dataLines.join('\n') });
+    if (start < text.length) {
+      this._partial += text.slice(start);
     }
+    return blocks;
   }
 
-  return { events, remainder };
+  /** Returns any unfinished block at EOF (LF-joined, with no trailing line break), or null if empty. */
+  flush(): string | null {
+    if (this._partial.length > 0) {
+      this._block.push(this._partial);
+      this._partial = '';
+    }
+    if (this._block.length === 0) return null;
+    const block = this._block.join('\n');
+    this._block = [];
+    return block;
+  }
+}
+
+/** Reads one block's fields as the WHATWG standard defines them (LF or CRLF lines); null for a block with no data. */
+export function parseSseBlock(block: string): ParsedSseEvent | null {
+  let event: string | null = null;
+  const dataLines: string[] = [];
+  for (const rawLine of block.split('\n')) {
+    const line = rawLine.endsWith('\r') ? rawLine.slice(0, -1) : rawLine;
+    // The name ends at the first colon, and one space after the colon is not
+    // part of the value. A line with no colon is a name with an empty value.
+    // A comment has an empty name, so like `id` and `retry` it is not read.
+    const colon = line.indexOf(':');
+    const field = colon === -1 ? line : line.slice(0, colon);
+    const value = colon === -1 ? '' : line.slice(colon + 1).replace(/^ /, '');
+    if (field === 'event') {
+      event = value || null;
+    } else if (field === 'data') {
+      dataLines.push(value);
+    }
+  }
+  return dataLines.length > 0 ? { event, data: dataLines.join('\n') } : null;
+}
+
+/** Parses a complete SSE buffer into its events; `remainder` is any unfinished trailing block (LF-joined, not resumable across chunk boundaries). */
+export function parseSseBuffer(buffer: string): { events: ParsedSseEvent[]; remainder: string } {
+  const scanner = new SseBlockScanner();
+  const events = scanner.push(buffer).flatMap((block) => parseSseBlock(block) ?? []);
+  return { events, remainder: scanner.flush() ?? '' };
 }
 
 export function encodeSseEvents(events: Array<{ event?: string; data: unknown | string }>): Uint8Array {
@@ -1009,7 +1054,7 @@ export function createChatStreamParser(
   callbacks: ChatStreamCallbacks,
   fallbacks?: { id?: string; model?: string },
 ): ChatStreamParser {
-  let rawBuffer = '';
+  const sseBlocks = new SseBlockScanner();
   const streamDecoder = new TextDecoder();
   let id = fallbacks?.id ?? '';
   let model = fallbacks?.model ?? 'unknown';
@@ -1067,13 +1112,11 @@ export function createChatStreamParser(
     getId: () => id,
     getModel: () => model,
     feed(data, done) {
-      if (data.length > 0) {
-        rawBuffer += streamDecoder.decode(data, { stream: !done });
-      }
-      const { events, remainder } = parseSseBuffer(rawBuffer);
-      rawBuffer = remainder;
+      const decoded = data.length > 0 ? streamDecoder.decode(data, { stream: !done }) : '';
 
-      for (const event of events) {
+      for (const block of sseBlocks.push(decoded)) {
+        const event = parseSseBlock(block);
+        if (!event) continue;
         // [DONE] is the stream's last word: nothing after it is part of the answer.
         if (sawDoneMarker || event.data === '[DONE]') {
           sawDoneMarker = true;
