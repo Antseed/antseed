@@ -326,7 +326,7 @@ describe('review probes: buyer NeedAuth accounting', () => {
   // Property: an adversarial seller
   // ───────────────────────────────────────────────────────────────────────
 
-  it('adversarial seller: never signed past 1.4x what was delivered plus one window per (1 + restarts) (400 random sessions)', async () => {
+  it('adversarial seller: never signed past what was delivered (plus a base unit of rounding each) plus one window per (1 + restarts) (400 random sessions)', async () => {
     for (let seed = 1; seed <= 400; seed += 1) {
       shutdown();
       // Every other session runs on a small reserve, so claims reach the ceiling and top-ups are signed.
@@ -411,7 +411,7 @@ describe('review probes: buyer NeedAuth accounting', () => {
           windows += 1n;
           log.push('restart');
         }
-        const bound = (deliveredTotal * 14n + 9n) / 10n + deliveries + windows * WINDOW;
+        const bound = deliveredTotal + deliveries + deliveredTotal / 10_000_000n + windows * WINDOW;
         expect(signed(), `seed ${seed}: signed ${signed()} > bound ${bound} (delivered ${deliveredTotal}, windows ${windows})\n${log.join('\n')}`)
           .toBeLessThanOrEqual(bound);
         expect(signed(), `seed ${seed}: signed past verified + window\n${log.join('\n')}`).toBeLessThanOrEqual(verified() + WINDOW);

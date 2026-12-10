@@ -67,7 +67,7 @@ const cost = (body: Uint8Array): bigint => {
 };
 
 describe('review probe: ant-agent seller billing against what the buyer can price', () => {
-  it('FINDING: a streamed Anthropic request with an internal tool turn is billed above the cost tolerance of what the buyer receives', async () => {
+  it('FINDING: a streamed Anthropic request with an internal tool turn is billed above what the buyer receives', async () => {
     // Turn 1: 2,000 input tokens, the model loads a knowledge module. Turn 2: the
     // same prompt plus the 7,000-token module, then a 300-token answer.
     const upstream = streamingUpstream([
@@ -94,11 +94,12 @@ describe('review probe: ant-agent seller billing against what the buyer can pric
     const buyerUsage = parseResponseUsage(Buffer.concat(received));
     const sellerCost = cost(response.body);
     const buyerCost = cost(Buffer.concat(received));
-    const verifiable = BigInt(Math.ceil(Number(buyerCost) * 1.4));
+    // What counts as verified: the buyer's own cost, plus one base unit for rounding.
+    const verifiable = buyerCost + 1n;
     console.log(
       `[probe] ant-agent Anthropic stream: seller bills in=${sellerUsage.inputTokens} out=${sellerUsage.outputTokens} cost=${sellerCost}; ` +
       `buyer prices in=${buyerUsage.inputTokens} out=${buyerUsage.outputTokens} cost=${buyerCost}; ` +
-      `verifiable (1.4x)=${verifiable}; unverified per request=${sellerCost - verifiable}; ` +
+      `verifiable=${verifiable}; unverified per request=${sellerCost - verifiable}; ` +
       `requests until a 300,000 window is used up=${300_000n / (sellerCost - verifiable)}`,
     );
     // The buyer only sees turn 1's message_start (2,000 input tokens): turn 2's is suppressed.

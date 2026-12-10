@@ -6,6 +6,10 @@ This project uses selective package publishing. Each release entry lists the pub
 
 ## Unreleased
 
+### Fixed
+
+- Buyers (`@antseed/buyer-core` with `@antseed/protocol`, and so the CLI, desktop, gateway and browser SDK): a seller's charge for a response counts only up to the buyer's own price for it, worked out from the usage in the response the buyer received, plus one base unit (0.000001 USDC) for rounding. Before, a charge up to 1.4 times that price was accepted, so a seller could add up to 40% to every request while the usage it reported looked honest. An honest seller charges the buyer's price, so nothing changes for it. This holds for a response that carried no usage too, which the buyer prices by the same token estimate from the same request and answer that the seller bills by, so a seller can no longer get the old 40% back by leaving usage out. A token charge above the limit is no longer refused: the buyer counts it at its own price for the request (the seller's announced price as the buyer holds it when the request is sent) and signs the rest only inside its overdraft window (`maxPerRequestUsdc`), so a seller that charges more than that keeps its channel but is paid no more than the buyer's price plus at most one window. Unit-billed charges (images, speech) are now held to the buyer's price plus rounding too, and still refused above it; a video is paid exactly its advertised price, as before, and a one-off video charge whose reported usage prices below that price is now refused. The browser SDK's `costToleranceMultiplier` still sets a wider limit for a buyer that wants one.
+
 ## 2026-12-22 — CLI 0.1.286, Node 0.2.208, Desktop 0.2.117
 
 ### Packages
