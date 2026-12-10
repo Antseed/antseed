@@ -106,6 +106,49 @@ describe('HttpRelay with seller lanes', () => {
     expect(lanesOf(relay).stats.ceffDrops).toBe(1);
   });
 
+  it('drops a lane refusal header an upstream sends, so its 429 stays the upstream\'s', async () => {
+    const responses: SerializedHttpResponse[] = [];
+    const relay = new HttpRelay(config(), { onResponse: (response) => responses.push(response) });
+    fetchMock.mockResolvedValueOnce(new Response('{}', {
+      status: 429,
+      headers: { 'content-type': 'application/json', 'X-Antseed-Lane-Refusal': 'cold_full', 'x-antseed-plugin-note': 'kept' },
+    }));
+    await relay.handleRequest(chat('r1', 'a'));
+    expect(responses[0]!.statusCode).toBe(429);
+    expect(Object.keys(responses[0]!.headers).map((name) => name.toLowerCase())).not.toContain(LANE_REFUSAL_HEADER);
+    expect(responses[0]!.headers['x-antseed-plugin-note']).toBe('kept');
+  });
+
+  it('logs its lanes on the first request, then only when a queue, a refusal or the limit changed', async () => {
+    const log = vi.spyOn(console, 'log').mockImplementation(() => undefined);
+    let clock = 1_000_000;
+    const dateNow = vi.spyOn(Date, 'now').mockImplementation(() => clock);
+    try {
+      const relay = new HttpRelay(config({ maxConcurrency: 4 }), { onResponse: () => undefined });
+      fetchMock.mockImplementation(async () => json(200));
+      await relay.handleRequest(chat('r1', 'a'));
+      expect(log).toHaveBeenCalledOnce();
+      expect(log.mock.calls[0]![0]).toContain('coldFairness=drr');
+      // Steady traffic that never waits changes only the arrival counts.
+      for (let i = 2; i <= 4; i += 1) {
+        clock += 11_000;
+        await relay.handleRequest(chat(`r${i}`, 'a'));
+      }
+      expect(log).toHaveBeenCalledOnce();
+      // An upstream 429 cuts the limit: the next request logs it.
+      fetchMock.mockImplementationOnce(async () => json(429));
+      clock += 11_000;
+      await relay.handleRequest(chat('r5', 'b'));
+      clock += 11_000;
+      await relay.handleRequest(chat('r6', 'b'));
+      expect(log).toHaveBeenCalledTimes(2);
+      expect(log.mock.calls[1]![0]).toContain('cap=2/4');
+    } finally {
+      log.mockRestore();
+      dateNow.mockRestore();
+    }
+  });
+
   it('measures service time from 2xx answers only, and learns a prompt only from a 2xx', async () => {
     const relay = new HttpRelay(config(), { onResponse: () => undefined });
     const lanes = lanesOf(relay);

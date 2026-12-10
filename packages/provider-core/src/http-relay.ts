@@ -7,11 +7,13 @@ import { stripRelayRequestHeaders, stripRelayResponseHeaders } from './http-head
 import { pinnedUpstreamModel } from './pinned-upstream-model.js';
 import { serviceAliasKey } from './service-alias.js';
 import {
+  LANE_REFUSAL_HEADER,
   SELLER_BUSY_CODE,
   SellerLanes,
   promptBoundaries,
   sellerLaneOptionsFromEnv,
   type LaneAdmission,
+  type LaneRefusal,
   type PromptBoundaries,
   type SellerLaneOptions,
 } from './seller-lanes.js';
@@ -377,18 +379,25 @@ export class HttpRelay {
     const buyer = laneBuyerOf(request);
     if (!lanes.wouldRefuseCold(buyer)) return null;
     if (lanes.classify(buyer, lanePromptOf(request, new JsonBody(request))).warm) return null;
-    return { statusCode: 429, code: SELLER_BUSY_CODE, message: LANE_BUSY_MESSAGE, headers: lanes.refusalHeaders('cold_full') };
+    return { statusCode: 429, code: SELLER_BUSY_CODE, message: LANE_BUSY_MESSAGE, headers: { [LANE_REFUSAL_HEADER]: 'cold_full' } };
   }
 
-  /** Lane state for the seller's log, at most every 10 s and only when it changed. */
+  /**
+   * Lane state for the seller's log: on the first request, then at most every 10 s when the limit, a queue or a
+   * refusal count changed. Arrivals alone do not count, so steady traffic that never waits logs nothing more.
+   */
   private _logLanes(lanes: SellerLanes): void {
     const now = Date.now();
     if (now - this._lanesLoggedAt < 10_000) return;
-    const stats = JSON.stringify(lanes.stats);
-    if (stats === this._lanesLoggedStats) return;
+    const { stats } = lanes;
+    const state = [
+      lanes.cap, lanes.queued, stats.warmQueued, stats.coldQueued, stats.coldGates, stats.refusedWarmFull,
+      stats.refusedColdFull, stats.queueDropped, stats.ceffDrops, stats.ceffRaises,
+    ].join(',');
+    if (state === this._lanesLoggedStats) return;
     this._lanesLoggedAt = now;
-    this._lanesLoggedStats = stats;
-    console.log(`[seller-lanes] ${lanes.describe()} stats=${stats}`);
+    this._lanesLoggedStats = state;
+    console.log(`[seller-lanes] ${lanes.describe()} stats=${JSON.stringify(stats)}`);
   }
 
   async handleRequest(request: SerializedHttpRequest): Promise<void> {
@@ -410,16 +419,9 @@ export class HttpRelay {
       lanePrompt = lanePromptOf(request, jsonBody);
       const { warm, matchedTokens } = lanes.classify(laneBuyer, lanePrompt);
       laneAdmission = await lanes.acquire({ buyer: laneBuyer, warm, matchedTokens });
-      this._logLanes(lanes);
       if (!laneAdmission.admitted) {
-        this._callbacks.onResponse({
-          requestId: request.requestId,
-          statusCode: 429,
-          headers: { 'content-type': 'application/json', ...lanes.refusalHeaders(laneAdmission.refusal) },
-          body: new TextEncoder().encode(JSON.stringify({
-            error: { type: SELLER_BUSY_CODE, code: SELLER_BUSY_CODE, message: LANE_BUSY_MESSAGE },
-          })),
-        });
+        this._logLanes(lanes);
+        this._callbacks.onResponse(laneRefusalResponse(request.requestId, laneAdmission.refusal));
         return;
       }
     } else if (this._activeCount >= this._config.maxConcurrency) {
@@ -433,6 +435,7 @@ export class HttpRelay {
     let deliveredStatus: number | undefined;
 
     try {
+      if (lanes) this._logLanes(lanes);
       const service = this._upstreams.length > 1 ? serviceOfRequest(request, jsonBody) : '';
       const candidates = this._candidateUpstreams(service);
       for (const [position, { upstream, index }] of candidates.entries()) {
@@ -452,8 +455,6 @@ export class HttpRelay {
             this._logFailover(service, upstream, candidates[position + 1]!.upstream, `HTTP ${attempt.response.status}`);
             continue;
           }
-          // Only the upstream whose answer the buyer gets tells the lanes it is busy: one that failed over did not.
-          lanes?.upstreamStatus(attempt.response.status);
           if (!isStreamingAttempt(attempt)) {
             // Buffer a complete response before delivering it, so a connection that
             // drops mid-body can still fail over: nothing has reached the buyer yet.
@@ -470,6 +471,8 @@ export class HttpRelay {
           if (attempt.response.status < 400) {
             this._cooldownUntil.delete(`${index}:${service}`);
           }
+          // Only the answer the buyer gets tells the lanes the upstream is busy: one that failed over did not.
+          lanes?.upstreamStatus(attempt.response.status);
           await this._deliver(request, attempt);
           deliveredStatus = attempt.response.status;
           // A completed answer: the upstream now caches this prompt for this buyer.
@@ -924,11 +927,19 @@ function isStreamingAttempt({ response, headers }: UpstreamAttempt): boolean {
   return contentType.includes('text/event-stream') || (acceptedSSE && !contentType && response.status >= 200 && response.status < 300);
 }
 
-/**
- * A request's body read as JSON, parsed once for every reader of one relayed request. `release`
- * drops what was parsed; a read after it (an upstream tried after a failover) parses again.
- */
 const LANE_BUSY_MESSAGE = 'Max concurrency reached';
+
+/** A lane refusal: a 429 that names the lane, with no `retry-after`. */
+function laneRefusalResponse(requestId: string, refusal: LaneRefusal): SerializedHttpResponse {
+  return {
+    requestId,
+    statusCode: 429,
+    headers: { 'content-type': 'application/json', [LANE_REFUSAL_HEADER]: refusal },
+    body: new TextEncoder().encode(JSON.stringify({
+      error: { type: SELLER_BUSY_CODE, code: SELLER_BUSY_CODE, message: LANE_BUSY_MESSAGE },
+    })),
+  };
+}
 
 /** The buyer the seller stamped on the request, as the lanes key it. */
 function laneBuyerOf(request: SerializedHttpRequest): string {
@@ -945,6 +956,10 @@ function lanePromptOf(request: SerializedHttpRequest, jsonBody: JsonBody): Promp
   }
 }
 
+/**
+ * A request's body read as JSON, parsed once for every reader of one relayed request. `release`
+ * drops what was parsed; a read after it (an upstream tried after a failover) parses again.
+ */
 class JsonBody {
   private _parsed: { value: unknown } | { error: unknown } | undefined;
 

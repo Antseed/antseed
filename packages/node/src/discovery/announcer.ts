@@ -100,6 +100,11 @@ export interface AnnouncerConfig {
  */
 const ANNOUNCE_RETRY_BACKOFFS_MS = [60_000, 120_000, 300_000, 600_000];
 
+/** A provider's load as announced: a whole number within 0..maxConcurrency, and 0 when it is not a finite number. */
+function announcedLoad(load: number | undefined, maxConcurrency: number): number {
+  return load !== undefined && Number.isFinite(load) ? Math.min(maxConcurrency, Math.max(0, Math.floor(load))) : 0;
+}
+
 /** Capabilities every announcement carries before the configured extras. */
 export function builtinPeerCapabilities(relaysSweeps: boolean): string[] {
   return [
@@ -298,7 +303,7 @@ export class PeerAnnouncer {
           maxConcurrency: p.maxConcurrency,
           // The load counts requests a provider holds in its queue too, so it can pass its slots; the metadata
           // allows 0..maxConcurrency, and a value outside that would fail the whole announcement.
-          currentLoad: Math.min(p.maxConcurrency, Math.max(0, this.loadMap.get(p.provider) ?? 0)),
+          currentLoad: announcedLoad(this.loadMap.get(p.provider), p.maxConcurrency),
         };
         if (pricing.services) {
           providerAnnouncement.servicePricing = pricing.services;

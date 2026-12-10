@@ -192,11 +192,28 @@ export const LANE_REFUSAL_HEADER = 'x-antseed-lane-refusal';
 /** Error code of a lane refusal: the seller's slots are busy right now. */
 export const SELLER_BUSY_CODE = 'seller_busy';
 
+/** The lanes a refusal can name. */
+export type LaneRefusal = 'warm_full' | 'cold_full';
+const LANE_REFUSALS: ReadonlySet<string> = new Set<LaneRefusal>(['warm_full', 'cold_full']);
+
+/**
+ * The lane a provider's answer names in `x-antseed-lane-refusal` (in any letter case), or null when it names none
+ * or a value that is not a lane: such an answer is not a lane refusal.
+ */
+export function parseLaneRefusalHeader(headers: Record<string, string> | undefined): LaneRefusal | null {
+  for (const [name, value] of Object.entries(headers ?? {})) {
+    if (name.toLowerCase() !== LANE_REFUSAL_HEADER) continue;
+    const lane = value.trim().toLowerCase();
+    return LANE_REFUSALS.has(lane) ? lane as LaneRefusal : null;
+  }
+  return null;
+}
+
 /**
  * What a buyer gets for a lane refusal: a 429 that names the lane, with no `retry-after`, since a slot frees in
  * seconds. It is the seller's own answer, never reported as the upstream's rate limit.
  */
-export function buildSellerBusyResponse(requestId: string, laneRefusal: string): SerializedHttpResponse {
+export function buildSellerBusyResponse(requestId: string, laneRefusal: LaneRefusal): SerializedHttpResponse {
   return {
     requestId,
     statusCode: 429,

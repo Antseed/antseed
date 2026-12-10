@@ -90,6 +90,23 @@ describe('PeerAnnouncer live load metadata', () => {
     expect(announcer.getLatestMetadata()!.providers[0]!.currentLoad).toBe(4);
   });
 
+  it('announces a whole load, and 0 for a load that is not a finite number', async () => {
+    const { config } = makeConfig();
+    const announcer = new PeerAnnouncer(config);
+    const announced = async (load: number) => {
+      announcer.updateLoad('anthropic', load);
+      await announcer.refreshMetadata();
+      const metadata = announcer.getLatestMetadata()!;
+      expect(verifySignature(metadata.peerId, hexToBytes(metadata.signature), encodeMetadataForSigning(metadata))).toBe(true);
+      return metadata.providers[0]!.currentLoad;
+    };
+    await announcer.announce();
+    expect(await announced(Number.NaN)).toBe(0);
+    expect(await announced(Number.POSITIVE_INFINITY)).toBe(0);
+    expect(await announced(Number.NEGATIVE_INFINITY)).toBe(0);
+    expect(await announced(2.7)).toBe(2);
+  });
+
   it('preserves wildcard service metadata entries when provider services are wildcard', async () => {
     const { config } = makeConfig();
     config.providers = [

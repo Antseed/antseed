@@ -1,5 +1,6 @@
 import type {
   Provider,
+  ProviderRequestRefusal,
   ProviderStreamCallbacks,
   SerializedHttpRequest,
   SerializedHttpResponse,
@@ -326,6 +327,11 @@ export class VeniceImageEditProvider implements Provider {
       return this.delegate.handleRequestStream(request, callbacks);
     }
     return this.handleRequest(request);
+  }
+
+  /** The delegate's check, so its lanes can refuse a request before payment. */
+  checkRequest(request: SerializedHttpRequest): ProviderRequestRefusal | null {
+    return this.delegate.checkRequest?.(request) ?? null;
   }
 
   getCapacity(): { current: number; max: number } {

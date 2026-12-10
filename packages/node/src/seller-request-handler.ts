@@ -81,7 +81,7 @@ import { ExposedSseStream, exposedJsonBody, type SellerCost } from './utils/resp
 import { usageForBilling } from '@antseed/buyer-core';
 import { isCanonicalRequestPath } from './proxy/request-path.js';
 import { SERVICE_REQUIRED, billedRequestBody, requestedMaxOutputTokens, type BilledRequestBody } from './requested-service.js';
-import { LANE_REFUSAL_HEADER, buildSelfHealthErrorResponse, buildSellerBusyResponse, buildUpstreamRateLimitedResponse, buildUpstreamUnavailableResponse, describeUpstreamError, isUpstreamAccountError, isUpstreamFailureStatus, isVideoDownloadBusy, upstreamBotBlock } from './health/self-health-error.js';
+import { buildSelfHealthErrorResponse, buildSellerBusyResponse, buildUpstreamRateLimitedResponse, buildUpstreamUnavailableResponse, describeUpstreamError, isUpstreamAccountError, isUpstreamFailureStatus, isVideoDownloadBusy, parseLaneRefusalHeader, upstreamBotBlock, type LaneRefusal } from './health/self-health-error.js';
 import type { ServicePerformanceTracker } from './health/service-performance.js';
 import { StreamOutcome } from './health/stream-outcome.js';
 import { routingProtocolForPath, routingProtocolOf, routingRequestOf, routingWireProtocol, ROUTING_PROTOCOLS, type RoutingProtocol } from '@antseed/protocol/routing';
@@ -211,13 +211,6 @@ function setTrustedHeader(headers: Record<string, string>, name: string, value: 
 function markFreeAllowance(headers: Record<string, string>, covered: boolean): void {
   takeHeader(headers, FREE_TIER_SERVED_HEADER);
   if (covered) setTrustedHeader(headers, FREE_TIER_SERVED_HEADER, FREE_TIER_SERVED_COVERED);
-}
-
-/** Only Antseed's own headers of a provider's refusal: it cannot set the content type or a retry-after. */
-function antseedHeaders(headers: Record<string, string> | undefined): Record<string, string> {
-  return Object.fromEntries(Object.entries(headers ?? {})
-    .map(([name, value]) => [name.toLowerCase(), value] as const)
-    .filter(([name]) => name.startsWith('x-antseed-')));
 }
 
 /** Remove a header in any letter case and return its value. */
@@ -524,7 +517,10 @@ export class SellerRequestHandler {
         return;
       }
       if (refusal) {
-        this._sendJsonError(mux, request.requestId, refusal.statusCode, refusal.code, refusal.message, antseedHeaders(refusal.headers));
+        // A full lane is answered as after payment; any other refusal carries no header of the provider's.
+        const lane = refusal.statusCode === 429 ? parseLaneRefusalHeader(refusal.headers) : null;
+        if (lane) mux.sendProxyResponse(buildSellerBusyResponse(request.requestId, lane));
+        else this._sendJsonError(mux, request.requestId, refusal.statusCode, refusal.code, refusal.message);
         return;
       }
 
@@ -1101,6 +1097,8 @@ export class SellerRequestHandler {
       let responseUsage: import('./utils/response-usage.js').ResponseUsage = { inputTokens: 0, outputTokens: 0, freshInputTokens: 0, cachedInputTokens: 0 };
       let billingUsageReport: UnitBillingUsageReportV1 | null = null;
       let unitCostUsdc = 0n;
+      // The provider's own lanes refused the request without calling the upstream.
+      let laneRefusal: LaneRefusal | null = null;
       // Hold the channel open for the whole billable span — provider call,
       // spend recording, and NeedAuth — so a buyer-requested close can't land
       // between serving the request and claiming its cost. The channel is fixed
@@ -1189,10 +1187,9 @@ export class SellerRequestHandler {
           const upstreamBody = response.body ?? new Uint8Array(0);
           const upstreamError = statusCode >= 400 ? new TextDecoder().decode(upstreamBody.slice(0, 2_000)) : '';
           // The provider's own lanes refused it without calling the upstream: it says nothing about the upstream's
-          // health, and the buyer is told the seller is busy, with no retry-after.
-          const laneRefusal = !streamedResponseStarted && statusCode === 429
-            ? takeHeader({ ...response.headers }, LANE_REFUSAL_HEADER)
-            : undefined;
+          // health, and the buyer is told the seller is busy, with no retry-after. A 429 whose header names no
+          // known lane is the upstream's.
+          laneRefusal = !streamedResponseStarted && statusCode === 429 ? parseLaneRefusalHeader(response.headers) : null;
           if (!laneRefusal) {
             this._deps.emit('provider:response', { provider, service: requestedModel, statusCode, body: upstreamError, billable: videoRoute?.action !== 'retrieve' });
           }
@@ -1335,8 +1332,9 @@ export class SellerRequestHandler {
         // Record metering
         const finishedAt = Date.now();
         const latencyMs = finishedAt - startTime;
-        // Video jobs are polled and downloaded on their own schedule: their timing says nothing about the model.
-        if (!videoRoute && requestedModel !== 'unknown') {
+        // Video jobs are polled and downloaded on their own schedule: their timing says nothing about the model,
+        // and a lane refusal never reached it.
+        if (!videoRoute && !laneRefusal && requestedModel !== 'unknown') {
           streamOutcome.finish(finishedAt);
           const { firstTokenAt } = streamOutcome;
           this._deps.servicePerformance?.record(provider.name, requestedModel, {

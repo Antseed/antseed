@@ -1273,9 +1273,21 @@ describe('a provider\'s lane refusal before payment', () => {
     expect(provider.checkRequest).toHaveBeenCalledOnce();
     expect(response.statusCode).toBe(429);
     expect(response.headers).toEqual({ 'content-type': 'application/json', 'x-antseed-lane-refusal': 'cold_full' });
-    expect(JSON.parse(new TextDecoder().decode(response.body))).toEqual({ error: { code: 'seller_busy', message: 'Max concurrency reached' } });
+    // The same answer a lane refusal gets after payment.
+    expect(JSON.parse(new TextDecoder().decode(response.body))).toEqual({ error: { type: 'seller_busy', code: 'seller_busy', message: 'Max concurrency reached' } });
     expect(sendPaymentRequired).not.toHaveBeenCalled();
     expect(provider.handleRequest).not.toHaveBeenCalled();
+  });
+
+  it('passes on no header of a refusal that names no known lane', async () => {
+    const { response, sendPaymentRequired } = await send(() => ({
+      statusCode: 429, code: 'too_many', message: 'Not now',
+      headers: { 'x-antseed-lane-refusal': 'everything', 'x-antseed-free-allowance': 'covered' },
+    }));
+    expect(response.statusCode).toBe(429);
+    expect(response.headers).toEqual({ 'content-type': 'application/json' });
+    expect(JSON.parse(new TextDecoder().decode(response.body))).toEqual({ error: { code: 'too_many', message: 'Not now' } });
+    expect(sendPaymentRequired).not.toHaveBeenCalled();
   });
 
   it('goes on to payment when the provider admits the request', async () => {

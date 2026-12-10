@@ -7,8 +7,9 @@ import { createHash } from 'node:crypto';
  * - Warm: this buyer's earlier completed prompts on this seller cover at least 2048 tokens and at least half of this
  *   prompt (cumulative message-boundary hashes, scoped by buyer peer id, kept for 5 minutes).
  * - Effective limit (`C_eff`): starts at the announced limit. An upstream 429 or 503 cuts it to 85% of the slots in
- *   use (at least `min(2, announced)`). After 15 s without a cut or a raise, an arrival at `active >= C_eff - 1`
- *   raises it by one, up to the announced limit; the new slot goes to the waiters first, then to the arrival.
+ *   use, counting at least half of `C_eff` as in use (so a lone 429 on a quiet seller is not read as its ceiling),
+ *   and to at least `min(2, announced)`. An arrival at `active >= C_eff - 1` raises it by one for every 15 s since
+ *   the last cut or raise, up to the announced limit; the new slots go to the waiters first, then to the arrival.
  * - Every request is admitted at once while `active < C_eff`.
  * - At `C_eff` a warm request waits in the warm queue (at most `max(4, C_eff)` waiters, up to 5 s), else it is
  *   refused (`warm_full`).
@@ -20,11 +21,16 @@ import { createHash } from 'node:crypto';
  *   the buyer with the fewest warm-queue admissions since it last emptied, then the fewest slots in use, then the
  *   oldest waiter; within that buyer, the oldest waiter past 500 ms, else the longest matched prefix. The cold
  *   queue (`coldFairness: 'drr'`) serves the buyer with the fewest slots in use plus cold-queue admissions since it
- *   last emptied, ties to the oldest waiter, in arrival order within a buyer; `'fifo'` serves arrival order.
+ *   last emptied, ties to the oldest waiter, in arrival order within a buyer; `'fifo'` serves arrival order. A
+ *   buyer new to a queue starts at the fewest admissions of the buyers already waiting there, so it shares the
+ *   slots with them instead of taking every turn until it catches up.
  * - The predicted cold wait comes from `mu`, the mean slot holding time of successful (2xx) requests, and
  *   `wShare`, the warm share of released slots.
  *
  * A refusal is a 429 with `x-antseed-lane-refusal` and no `retry-after`: the slot is busy now, not for long.
+ *
+ * The warm check sees only what a request carries: a Responses request that continues with `previous_response_id`
+ * sends only its new items and is cold, and `tools` are not part of a prompt's boundaries.
  */
 export const LANE_REFUSAL_HEADER = 'x-antseed-lane-refusal';
 /** The error code of a lane refusal. */
@@ -33,6 +39,11 @@ export const SELLER_BUSY_CODE = 'seller_busy';
 const WARM_MIN_TOKENS = 2048;
 const WARM_SHARE = 0.5;
 const INDEX_MAX = 50_000;
+/**
+ * Boundaries indexed per completed prompt: its first one past 2048 tokens and its last ones. A later turn extends
+ * the whole prompt, so it matches near the end; one long conversation (or one huge request) cannot fill the index.
+ */
+const MAX_BOUNDARIES_PER_PROMPT = 16;
 const DEFAULT_TTL_MS = 5 * 60_000;
 const INCREASE_AFTER_MS = 15_000;
 const WARM_HOLD_MS = 5000;
@@ -79,6 +90,10 @@ export interface PromptBoundaries {
 /** A rough token count: a quarter of the characters. */
 const tokensOf = (text: string): number => Math.ceil(text.length / 4);
 
+/** A message as hashed: without `cache_control`, which clients move from message to message between turns. */
+const messageText = (item: unknown): string =>
+  JSON.stringify(item, (key, value: unknown) => (key === 'cache_control' ? undefined : value)) ?? '';
+
 /**
  * A chat prompt's boundaries: the model, then each message (Anthropic `system` first, then `messages`, or the
  * Responses API `input`), hashed cumulatively, so a prompt that extends another shares all of its boundaries.
@@ -99,7 +114,7 @@ export function promptBoundaries(body: unknown): PromptBoundaries | null {
   let previous = createHash('sha256').update(`model:${model}`).digest('hex');
   let total = 0;
   for (const item of items) {
-    const text = JSON.stringify(item) ?? '';
+    const text = messageText(item);
     total += tokensOf(text);
     previous = createHash('sha256').update(previous).update('\n').update(text).digest('hex');
     hashes.push(previous);
@@ -108,14 +123,24 @@ export function promptBoundaries(body: unknown): PromptBoundaries | null {
   return { hashes, tokens, promptTokens: total };
 }
 
+const LANES_OFF = new Set(['off', '0', 'false']);
+const LANES_ON = new Set(['', 'on', '1', 'true', 'drr']);
+let warnedLaneSetting = false;
+
 /**
- * The lanes a relay runs, from `ANTSEED_SELLER_LANES`: unset or any other value runs them with a fair cold queue,
- * `fifo` with a first-come cold queue, and `off`, `0` or `false` gives null (the plain concurrency limit).
+ * The lanes a relay runs, from `ANTSEED_SELLER_LANES`: unset, `on`, `1`, `true` or `drr` runs them with a fair cold
+ * queue, `fifo` with a first-come cold queue, and `off`, `0` or `false` gives null (the plain concurrency limit).
+ * Any other value runs the default lanes and warns once.
  */
 export function sellerLaneOptionsFromEnv(env: NodeJS.ProcessEnv = process.env): SellerLaneOptions | null {
   const raw = (env.ANTSEED_SELLER_LANES ?? '').trim().toLowerCase();
-  if (raw === 'off' || raw === '0' || raw === 'false') return null;
-  return { coldFairness: raw === 'fifo' ? 'fifo' : 'drr' };
+  if (LANES_OFF.has(raw)) return null;
+  if (raw === 'fifo') return { coldFairness: 'fifo' };
+  if (!LANES_ON.has(raw) && !warnedLaneSetting) {
+    warnedLaneSetting = true;
+    console.warn(`[seller-lanes] ANTSEED_SELLER_LANES=${JSON.stringify(raw)} is not one of off, on or fifo; running the default lanes`);
+  }
+  return { coldFairness: 'drr' };
 }
 
 interface Waiter {
@@ -168,7 +193,7 @@ export class SellerLanes {
   };
 
   constructor(announced: number, options: SellerLaneOptions = {}) {
-    this.announced = Math.max(1, Math.floor(announced));
+    this.announced = Number.isFinite(announced) ? Math.max(1, Math.floor(announced)) : 1;
     this._coldFairness = options.coldFairness ?? 'drr';
     this._now = options.now ?? Date.now;
     this._ttlMs = options.ttlMs ?? DEFAULT_TTL_MS;
@@ -210,8 +235,10 @@ export class SellerLanes {
   recordCompleted(buyer: string, prompt: PromptBoundaries | null): void {
     if (!prompt || !buyer) return;
     const now = this._now();
-    for (let i = 0; i < prompt.hashes.length; i += 1) {
-      if (prompt.tokens[i]! < WARM_MIN_TOKENS) continue;
+    const first = prompt.tokens.findIndex((tokens) => tokens >= WARM_MIN_TOKENS);
+    if (first === -1) return;
+    const tail = Math.max(first + 1, prompt.hashes.length - (MAX_BOUNDARIES_PER_PROMPT - 1));
+    for (const i of [first, ...Array.from({ length: prompt.hashes.length - tail }, (_, k) => tail + k)]) {
       const key = `${buyer}|${prompt.hashes[i]}`;
       this._index.delete(key);
       this._index.set(key, now);
@@ -226,11 +253,12 @@ export class SellerLanes {
   /** Admit, hold in a queue, or refuse. An admitted request must be `release`d with its admission. */
   acquire(request: LaneRequest): LaneAdmission | Promise<LaneAdmission> {
     const now = this._now();
-    if (this._canRaise(now)) {
-      this._ceff += 1;
+    const raise = this._raiseBy(now);
+    if (raise > 0) {
+      this._ceff += raise;
       this._lastIncrease = now;
-      this.stats.ceffRaises += 1;
-      // The new slot is a freed slot: the waiters first, then this arrival.
+      this.stats.ceffRaises += raise;
+      // The new slots are freed slots: the waiters first, then this arrival.
       while (this.active < this._ceff) {
         const waiter = this._dequeue();
         if (!waiter) break;
@@ -264,7 +292,7 @@ export class SellerLanes {
    * counter, so a seller can ask before it negotiates payment.
    */
   wouldRefuseCold(buyer: string): boolean {
-    if (this.active < this._ceff || this._canRaise(this._now())) return false;
+    if (this.active < this._ceff || this._raiseBy(this._now()) > 0) return false;
     return this._evaluateColdGate(buyer).refusal !== null;
   }
 
@@ -301,7 +329,10 @@ export class SellerLanes {
     const repeat = now - this._lastUpstreamLimitAt <= UPSTREAM_BURST_WINDOW_MS;
     this._lastCut = now;
     this._lastUpstreamLimitAt = now;
-    const next = Math.max(Math.min(2, this.announced), Math.floor(0.85 * Math.max(1, this.active)));
+    // At low occupancy a 429 says little about how many requests the upstream takes at once: count at least half
+    // of the limit as in use. Near the limit (the usual case) this is 85% of the slots in use.
+    const inUse = Math.max(this.active, Math.ceil(this._ceff / 2));
+    const next = Math.max(Math.min(2, this.announced), Math.floor(0.85 * inUse));
     if (next < this._ceff) {
       this._ceff = next;
       this.stats.ceffDrops += 1;
@@ -312,11 +343,6 @@ export class SellerLanes {
     this._noteEmpty();
   }
 
-  /** The headers a refusal carries: which lane refused it, and no `retry-after`. */
-  refusalHeaders(refusal: LaneRefusal): Record<string, string> {
-    return { [LANE_REFUSAL_HEADER]: refusal };
-  }
-
   /** Refuses every waiter and clears its timer. */
   close(): void {
     const now = this._now();
@@ -325,10 +351,14 @@ export class SellerLanes {
     this._noteEmpty();
   }
 
-  /** 15 s without a cut or a raise, below the announced limit, at most one slot free. */
-  private _canRaise(now: number): boolean {
-    return this.active >= this._ceff - 1 && this._ceff < this.announced
-      && now - Math.max(this._lastCut, this._lastIncrease) >= INCREASE_AFTER_MS;
+  /**
+   * How many slots an arrival raises `C_eff` by: one for every 15 s since the last cut or raise, up to the announced
+   * limit, and only while at most one slot is free (the limit binds). A quiet hour restores the whole limit at once.
+   */
+  private _raiseBy(now: number): number {
+    if (this.active < this._ceff - 1 || this._ceff >= this.announced) return 0;
+    const steps = Math.floor((now - Math.max(this._lastCut, this._lastIncrease)) / INCREASE_AFTER_MS);
+    return steps >= 1 ? Math.min(this.announced - this._ceff, steps) : 0;
   }
 
   /** The cold front door: the check that refuses a cold request from `buyer` (null admits it to the queue). */
@@ -370,9 +400,10 @@ export class SellerLanes {
   /** Fewest warm-queue admissions since it last emptied, then fewest slots in use, then oldest waiter. */
   private _pickWarm(): Waiter {
     const buyers = [...new Set(this._warmQueue.map((waiter) => waiter.request.buyer))];
+    const servedOf = servedFrom(this._warmServed, buyers);
     // The queue is in arrival order, so a buyer's first waiter is its oldest.
     const oldestOf = (buyer: string) => this._warmQueue.find((waiter) => waiter.request.buyer === buyer)!.at;
-    buyers.sort((a, b) => (this._warmServed.get(a) ?? 0) - (this._warmServed.get(b) ?? 0)
+    buyers.sort((a, b) => servedOf(a) - servedOf(b)
       || (this._activeByBuyer.get(a) ?? 0) - (this._activeByBuyer.get(b) ?? 0)
       || oldestOf(a) - oldestOf(b));
     const buyer = buyers[0]!;
@@ -381,12 +412,13 @@ export class SellerLanes {
     const pick = mine.find((waiter) => now - waiter.at >= AGING_MS)
       ?? [...mine].sort((a, b) => b.request.matchedTokens - a.request.matchedTokens || a.at - b.at)[0]!;
     this._warmQueue.splice(this._warmQueue.indexOf(pick), 1);
-    this._warmServed.set(buyer, (this._warmServed.get(buyer) ?? 0) + 1);
+    this._warmServed.set(buyer, servedOf(buyer) + 1);
     return pick;
   }
 
   /** Fewest slots in use plus cold-queue admissions, ties to the oldest waiter; arrival order within a buyer. */
   private _pickColdFair(): Waiter {
+    const servedOf = servedFrom(this._coldServed, this._coldQueue.map((waiter) => waiter.request.buyer));
     let best = 0;
     let bestScore = Infinity;
     const seen = new Set<string>();
@@ -394,11 +426,11 @@ export class SellerLanes {
       const buyer = this._coldQueue[i]!.request.buyer;
       if (seen.has(buyer)) continue;
       seen.add(buyer);
-      const score = (this._activeByBuyer.get(buyer) ?? 0) + (this._coldServed.get(buyer) ?? 0);
+      const score = (this._activeByBuyer.get(buyer) ?? 0) + servedOf(buyer);
       if (score < bestScore) { best = i; bestScore = score; }
     }
     const [waiter] = this._coldQueue.splice(best, 1);
-    this._coldServed.set(waiter!.request.buyer, (this._coldServed.get(waiter!.request.buyer) ?? 0) + 1);
+    this._coldServed.set(waiter!.request.buyer, servedOf(waiter!.request.buyer) + 1);
     return waiter!;
   }
 
@@ -446,6 +478,8 @@ export class SellerLanes {
         this._noteEmpty();
         this._settle(waiter, this._refuse(request.warm, this._now() - waiter.at));
       }, holdMs);
+      // A waiter never keeps the process alive; it is settled on every path.
+      waiter.timer.unref?.();
       queue.push(waiter);
     });
   }
@@ -455,4 +489,18 @@ export class SellerLanes {
     waiter.timer = null;
     waiter.resolve(admission);
   }
+}
+
+/**
+ * A queue's admission count per buyer. A buyer with none yet starts at the fewest of the waiting buyers that have
+ * one (0 when none has), so a newcomer to a long-busy queue does not take every turn until it catches up.
+ */
+function servedFrom(served: Map<string, number>, waiting: Iterable<string>): (buyer: string) => number {
+  let floor = Infinity;
+  for (const buyer of waiting) {
+    const count = served.get(buyer);
+    if (count !== undefined && count < floor) floor = count;
+  }
+  const start = floor === Infinity ? 0 : floor;
+  return (buyer) => served.get(buyer) ?? start;
 }

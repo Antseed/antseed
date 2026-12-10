@@ -190,6 +190,33 @@ describe('Claude Code identity system prompt', () => {
     expect(JSON.parse(new TextDecoder().decode(options.body as Uint8Array))).toEqual({ model: 'img', prompt: 'A seedling' });
   });
 
+  it('checks a request before payment with the identity added, so a warm follow-up is not refused', async () => {
+    const fetchMock = vi.fn().mockResolvedValueOnce(new Response('{}', { status: 200, headers: { 'content-type': 'application/json' } }));
+    vi.stubGlobal('fetch', fetchMock);
+    const provider = plugin.createProvider({ CLAUDE_ACCESS_TOKEN: 'test-access-token', ANTSEED_MAX_CONCURRENCY: '1' });
+    const turn1 = [{ role: 'user', content: `first ${'u'.repeat(12_000)}` }];
+    const turn2 = [...turn1, { role: 'assistant', content: 'ok' }, { role: 'user', content: 'and then?' }];
+    const request = (requestId: string, buyer: string, messages: unknown[]) => ({
+      requestId,
+      method: 'POST',
+      path: '/v1/messages',
+      headers: { 'content-type': 'application/json', 'x-antseed-buyer-peer-id': buyer },
+      body: new TextEncoder().encode(JSON.stringify({ model: 'claude-sonnet-4-5', max_tokens: 16, system: 'Be brief.', messages })),
+    });
+    await provider.handleRequest(request('turn1', 'a', turn1));
+    // Another buyer holds the only slot and a third waits for it, so the cold lane is full.
+    let finish!: (response: Response) => void;
+    fetchMock.mockReturnValueOnce(new Promise<Response>((resolve) => { finish = resolve; }));
+    const busy = provider.handleRequest(request('busy', 'holder', [{ role: 'user', content: 'hold' }]));
+    await vi.waitFor(() => expect(fetchMock).toHaveBeenCalledTimes(2));
+    const queued = provider.handleRequest(request('queued', 'q', [{ role: 'user', content: 'wait' }]));
+    expect(provider.checkRequest!(request('turn2', 'other', turn2))).toMatchObject({ statusCode: 429, code: 'seller_busy' });
+    expect(provider.checkRequest!(request('turn2', 'a', turn2))).toBeNull();
+    fetchMock.mockImplementation(async () => new Response('{}', { status: 200, headers: { 'content-type': 'application/json' } }));
+    finish(new Response('{}', { status: 200, headers: { 'content-type': 'application/json' } }));
+    await Promise.all([busy, queued]);
+  });
+
   it('applies to streaming requests', async () => {
     expect(await upstreamSystem([{ type: 'text', text: 'App instructions' }], true)).toEqual([
       identityBlock,

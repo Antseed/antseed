@@ -258,6 +258,18 @@ describe('reasoning efforts from the upstream model listing', () => {
     expect(wrapped.serviceCapabilities?.['reasoner-c']?.reasoningEfforts).toEqual(['low', 'high', 'max']);
   });
 
+  it('passes the request check through the Venice image edit wrapper', async () => {
+    const delegate = await plugin.createProvider({ OPENAI_API_KEY: 'sk-test-key', OPENAI_BASE_URL: 'https://upstream.example', ANTSEED_ALLOWED_SERVICES: 'reasoner-c' });
+    const refusal = { statusCode: 429, code: 'seller_busy', message: 'Max concurrency reached' };
+    const check = vi.spyOn(delegate, 'checkRequest').mockReturnValue(refusal);
+    const wrapped = new VeniceImageEditProvider(delegate, {});
+    const request = { requestId: 'r1', method: 'POST', path: '/v1/chat/completions', headers: {}, body: new Uint8Array() };
+    expect(wrapped.checkRequest(request)).toBe(refusal);
+    expect(check).toHaveBeenCalledWith(request);
+    check.mockReturnValue(null);
+    expect(wrapped.checkRequest(request)).toBeNull();
+  });
+
   it('fills Venice chat services from its model listing, through the image edit wrapper, and leaves image services alone', async () => {
     const fetchMock = mockFetch(() => json(veniceListing));
     const provider = await plugin.createProvider({

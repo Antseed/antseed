@@ -5,6 +5,7 @@ import type { SerializedHttpRequest } from '../types/http.js';
 import { isAudioSpeechProtocol, isNativeVideoProtocol, isRoutingProtocol, type ServiceApiProtocol } from '../types/service-api.js';
 import { debugLog, debugWarn, isContentFreeLogging, upstreamErrorCode } from '../utils/debug.js';
 import { isLiveResponseOutOfCredit, isUpstreamOutOfCredit } from './upstream-credit.js';
+import { parseLaneRefusalHeader } from './self-health-error.js';
 
 /** Default sweep interval. Each sweep sends one 1-token probe per service without recent buyer traffic. */
 export const DEFAULT_HEALTH_CHECK_INTERVAL_MS = 5 * 60_000;
@@ -486,6 +487,12 @@ export class ModelHealthChecker {
         `health probe for ${service} timed out after ${this._probeTimeoutMs}ms`,
       );
       state.lastStatusCode = response.statusCode;
+      if (response.statusCode === 429 && parseLaneRefusalHeader(response.headers)) {
+        // The provider's own lanes refused the probe without calling the upstream: no result either way.
+        state.lastDetail = 'Skipped: the provider is at its working limit';
+        debugLog(`[ModelHealth] ${provider.name}/${service}: ${state.lastDetail}`);
+        return;
+      }
       outcome = classifyProbeStatus(response.statusCode);
       reason = reasonForStatus(response.statusCode);
       // Classified on the body itself, not the 200-byte summary: a billing code can follow a long message.

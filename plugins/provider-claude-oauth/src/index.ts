@@ -1,6 +1,7 @@
 import type {
   AntseedProviderPlugin,
   ConfigField,
+  ProviderRequestRefusal,
   ProviderStreamCallbacks,
   SerializedHttpRequest,
   SerializedHttpResponse,
@@ -73,6 +74,11 @@ function addClaudeCodeIdentity(req: SerializedHttpRequest): SerializedHttpReques
 }
 
 class ClaudeOAuthProvider extends BaseProvider {
+  // The lanes judge the body the upstream gets, so a warm follow-up matches the prompt the relay recorded.
+  override checkRequest(req: SerializedHttpRequest): ProviderRequestRefusal | null {
+    return super.checkRequest(addClaudeCodeIdentity(req));
+  }
+
   override handleRequest(req: SerializedHttpRequest): Promise<SerializedHttpResponse> {
     return super.handleRequest(addClaudeCodeIdentity(req));
   }

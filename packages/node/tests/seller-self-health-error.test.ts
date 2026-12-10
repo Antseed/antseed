@@ -24,12 +24,22 @@ function makeProvider(name: string, statusCode: number): Provider {
   };
 }
 
-async function serve(providers: Provider[], emit: (event: string, ...args: unknown[]) => boolean = () => false, headers: Record<string, string> = {}) {
-  return (await serveWithFrames(providers, emit, headers)).response;
+async function serve(
+  providers: Provider[],
+  emit: (event: string, ...args: unknown[]) => boolean = () => false,
+  headers: Record<string, string> = {},
+  deps: Partial<ConstructorParameters<typeof SellerRequestHandler>[0]> = {},
+) {
+  return (await serveWithFrames(providers, emit, headers, deps)).response;
 }
 
 /** Serves one request and also returns everything sent to the buyer, decoded as text. */
-async function serveWithFrames(providers: Provider[], emit: (event: string, ...args: unknown[]) => boolean = () => false, headers: Record<string, string> = {}) {
+async function serveWithFrames(
+  providers: Provider[],
+  emit: (event: string, ...args: unknown[]) => boolean = () => false,
+  headers: Record<string, string> = {},
+  deps: Partial<ConstructorParameters<typeof SellerRequestHandler>[0]> = {},
+) {
   const handler = new SellerRequestHandler({
     identity: identityFromPrivateKeyHex('11'.repeat(32)),
     providers,
@@ -38,6 +48,7 @@ async function serveWithFrames(providers: Provider[], emit: (event: string, ...a
     channelsClient: null,
     announcer: null,
     emit,
+    ...deps,
   });
   const conn = { send: vi.fn(), hasRemoteCapability: vi.fn(() => false) };
   const { mux } = handler.handleConnection(conn as any, '22'.repeat(20), { sendNeedAuth: vi.fn(), sendPaymentRequired: vi.fn() } as any, new VerificationMux(conn as any));
@@ -375,6 +386,39 @@ describe('what a seller tells buyers about its upstream', () => {
     // The upstream was never called: nothing for the health checker, nothing masked.
     expect(events).not.toContain('provider:response');
     expect(events).not.toContain('provider:error-masked');
+  });
+
+  it('records no service performance for a lane refusal, which never reached the model', async () => {
+    const provider = makeProvider('p', 429);
+    provider.handleRequest = vi.fn(async (req) => ({
+      requestId: req.requestId,
+      statusCode: 429,
+      headers: { 'content-type': 'application/json', 'x-antseed-lane-refusal': 'cold_full' },
+      body: new TextEncoder().encode('{}'),
+    }));
+    const record = vi.fn();
+    await serve([provider], () => false, {}, { servicePerformance: { record } as any });
+    expect(record).not.toHaveBeenCalled();
+
+    // An upstream 429 still counts against the model.
+    await serve([makeProvider('p', 429)], () => false, {}, { servicePerformance: { record } as any });
+    expect(record).toHaveBeenCalledWith('p', 'test-model', expect.objectContaining({ ok: false }), expect.any(Number));
+  });
+
+  it('treats a 429 whose lane header names no known lane as the upstream\'s rate limit', async () => {
+    const provider = makeProvider('p', 429);
+    provider.handleRequest = vi.fn(async (req) => ({
+      requestId: req.requestId,
+      statusCode: 429,
+      headers: { 'content-type': 'application/json', 'x-antseed-lane-refusal': 'free_for_all', 'retry-after': '7' },
+      body: new TextEncoder().encode(JSON.stringify({ error: { message: 'slow down' } })),
+    }));
+    const events: string[] = [];
+    const response = await serve([provider], (event) => { events.push(event); return true; });
+    expect(response.statusCode).toBe(429);
+    expect(response.headers).toEqual({ 'content-type': 'application/json', 'retry-after': '7' });
+    expect(JSON.parse(new TextDecoder().decode(response.body)).error).toMatchObject({ code: 'upstream_rate_limited' });
+    expect(events).toContain('provider:response');
   });
 
   it('never shows an upstream body behind a lane refusal header, and adds no retry-after', async () => {

@@ -1,6 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import {
-  LANE_REFUSAL_HEADER,
   SellerLanes,
   promptBoundaries,
   sellerLaneOptionsFromEnv,
@@ -106,6 +105,42 @@ describe('SellerLanes', () => {
       // 50,001 entries: the oldest (buyer a's prompt 0) is gone, prompt 1 is still there.
       expect(lanes.classify('a', prompt(0)).warm).toBe(false);
       expect(lanes.classify('a', prompt(1)).warm).toBe(true);
+    });
+
+    it('ignores cache_control, which clients move to the newest message each turn', () => {
+      const lanes = new SellerLanes(10);
+      const user = (content: string, marked: boolean) => ({
+        role: 'user',
+        content: [{ type: 'text', text: content, ...(marked ? { cache_control: { type: 'ephemeral' } } : {}) }],
+      });
+      const first = { model: 'm', system: text(200, 's'), messages: [user(text(3000, 'u'), true)] };
+      lanes.recordCompleted('a', promptBoundaries(first));
+      const second = {
+        model: 'm',
+        system: text(200, 's'),
+        messages: [user(text(3000, 'u'), false), { role: 'assistant', content: text(300, 'a') }, user(text(500, 'v'), true)],
+      };
+      expect(lanes.classify('a', promptBoundaries(second)).warm).toBe(true);
+    });
+
+    it('indexes at most 16 boundaries of a prompt, so one huge prompt evicts no other buyer', () => {
+      const lanes = new SellerLanes(10);
+      const index = (lanes as unknown as { _index: Map<string, number> })._index;
+      // About 500 messages: its first boundary past 2048 tokens and its last 15.
+      lanes.recordCompleted('a', promptBoundaries(turn('s1', 250)));
+      expect(index.size).toBe(16);
+      expect(lanes.classify('a', promptBoundaries(turn('s1', 251)))).toMatchObject({ warm: true });
+      const prompt = (i: number) => ({ hashes: [`h${i}`], tokens: [2100], promptTokens: 2100 });
+      for (let i = 0; i < 49_000; i += 1) lanes.recordCompleted('b', prompt(i));
+      const huge = {
+        hashes: Array.from({ length: 60_000 }, (_, i) => `x${i}`),
+        tokens: Array.from({ length: 60_000 }, (_, i) => 2100 + i),
+        promptTokens: 62_100,
+      };
+      lanes.recordCompleted('c', huge);
+      expect(index.size).toBe(16 + 49_000 + 16);
+      expect(lanes.classify('b', prompt(0)).warm).toBe(true);
+      expect(lanes.classify('c', huge).warm).toBe(true);
     });
 
     it('reads Anthropic system prompts and Responses input, and nothing from a non-chat body', () => {
@@ -272,6 +307,44 @@ describe('SellerLanes', () => {
       expect(await contention('fifo')).toEqual(['hog1', 'hog2', 'hog3', 'polite1']);
     });
 
+    /**
+     * Buyers a and b keep a queue busy for 10 turns, then a third buyer joins: who gets the next 6 turns. Every
+     * admitted waiter keeps its slot until a later turn frees it, and its buyer queues again at once.
+     */
+    const latecomer = async (request: (buyer: string) => LaneRequest) => {
+      const lanes = fastLanes(8);
+      const slots = fill(lanes, 8);
+      const { order, held, watch } = watcher();
+      let n = 0;
+      const enqueue = (buyer: string) => watch(`${buyer}#${n++}`, waits(lanes.acquire(request(buyer))));
+      const buyerOf = (label: string) => label.split('#')[0]!;
+      const turnOnce = async () => {
+        lanes.release(slots.shift(), 200);
+        await settle();
+        const label = order.at(-1)!;
+        slots.push(held.get(label)!);
+        enqueue(buyerOf(label));
+      };
+      enqueue('a');
+      enqueue('b');
+      for (let i = 0; i < 10; i += 1) await turnOnce();
+      enqueue('late');
+      const before = order.length;
+      for (let i = 0; i < 6; i += 1) await turnOnce();
+      lanes.close();
+      return order.slice(before).map(buyerOf);
+    };
+
+    it('starts a buyer new to a busy cold queue level with the buyers already there', async () => {
+      // It holds no slot yet, so it goes first, but it does not take every turn (from 0 it would take 4 of 6).
+      expect(await latecomer(cold)).toEqual(['late', 'late', 'a', 'b', 'a', 'late']);
+    });
+
+    it('starts a buyer new to a busy warm queue level with the buyers already there', async () => {
+      // From 0 it would take 5 of 6.
+      expect(await latecomer((buyer) => warm(buyer))).toEqual(['late', 'a', 'late', 'b', 'a', 'late']);
+    });
+
     it('counts slots a buyer already holds, keeps arrival order within a buyer, and forgets once the queue empties', async () => {
       const lanes = new SellerLanes(8);
       const running = [
@@ -376,6 +449,22 @@ describe('SellerLanes', () => {
       expect(await warmWait).toMatchObject({ admitted: false, refusal: 'warm_full' });
     });
 
+    it('counts at least half of C_eff as in use, so a lone 429 on a quiet seller does not cut it to 2', () => {
+      const quiet = new SellerLanes(20);
+      fill(quiet, 1);
+      quiet.upstreamStatus(429);
+      expect(quiet.cap).toBe(8);
+      // Near the limit it is 85% of the slots in use.
+      const busy = new SellerLanes(20);
+      fill(busy, 20);
+      busy.upstreamStatus(429);
+      expect(busy.cap).toBe(17);
+      const half = new SellerLanes(20);
+      fill(half, 12);
+      half.upstreamStatus(503);
+      expect(half.cap).toBe(10);
+    });
+
     it('ignores other statuses', () => {
       const lanes = new SellerLanes(4);
       fill(lanes, 4);
@@ -409,6 +498,54 @@ describe('SellerLanes', () => {
       expect(order).toEqual(['w']);
       expect(late).toBeInstanceOf(Promise);
       lanes.close();
+    });
+  });
+
+  describe('raising C_eff after quiet time', () => {
+    /** Lanes of 20 cut to 2 by three lone 429s, with no slot in use. */
+    const cutToFloor = () => {
+      const lanes = new SellerLanes(20);
+      const [slot] = fill(lanes, 1);
+      for (let i = 0; i < 3; i += 1) lanes.upstreamStatus(429);
+      lanes.release(slot, 200);
+      expect(lanes.cap).toBe(2);
+      return lanes;
+    };
+
+    it('restores the whole limit the first time it binds after a quiet hour', () => {
+      const lanes = cutToFloor();
+      vi.advanceTimersByTime(60 * 60_000);
+      now(lanes.acquire(cold('a')));
+      // One slot free: the limit binds, and every 15 s since the cut counts.
+      expect(now(lanes.acquire(cold('b'))).admitted).toBe(true);
+      expect(lanes.cap).toBe(20);
+      expect(lanes.stats.ceffRaises).toBe(18);
+    });
+
+    it('raises by one slot for every 15 s that passed, while the limit binds', async () => {
+      const lanes = new SellerLanes(20);
+      fill(lanes, 20);
+      lanes.upstreamStatus(429);
+      expect(lanes.cap).toBe(17);
+      vi.advanceTimersByTime(30_000);
+      waits(lanes.acquire(warm('w1')));
+      expect(lanes.cap).toBe(19);
+      vi.advanceTimersByTime(14_999);
+      waits(lanes.acquire(warm('w2')));
+      expect(lanes.cap).toBe(19);
+      vi.advanceTimersByTime(1);
+      waits(lanes.acquire(warm('w3')));
+      expect(lanes.cap).toBe(20);
+      expect(lanes.stats.ceffRaises).toBe(3);
+      lanes.close();
+    });
+
+    it('does not raise while more than one slot is free', () => {
+      const lanes = cutToFloor();
+      vi.advanceTimersByTime(60 * 60_000);
+      expect(lanes.wouldRefuseCold('a')).toBe(false);
+      now(lanes.acquire(cold('a')));
+      expect(lanes.cap).toBe(2);
     });
   });
 
@@ -529,17 +666,32 @@ describe('SellerLanes', () => {
     });
   });
 
-  it('names its cold fairness in its log line and refuses with the lane header only', () => {
+  it('names its cold fairness in its log line', () => {
     expect(new SellerLanes(2).describe()).toContain('coldFairness=drr');
     expect(new SellerLanes(2, { coldFairness: 'fifo' }).describe()).toContain('coldFairness=fifo');
-    expect(new SellerLanes(2).refusalHeaders('cold_full')).toEqual({ [LANE_REFUSAL_HEADER]: 'cold_full' });
   });
 
-  it('reads ANTSEED_SELLER_LANES', () => {
-    for (const value of [undefined, '', 'on', 'drr', ' DRR ', 'anything']) {
+  it('takes a whole announced limit of at least 1, and 1 for one that is not a finite number', () => {
+    for (const [announced, expected] of [[Number.NaN, 1], [Number.POSITIVE_INFINITY, 1], [0, 1], [-3, 1], [3.7, 3]] as const) {
+      const lanes = new SellerLanes(announced);
+      expect(lanes.announced).toBe(expected);
+      expect(lanes.cap).toBe(expected);
+      expect(now(lanes.acquire(cold('a'))).admitted).toBe(true);
+    }
+  });
+
+  it('reads ANTSEED_SELLER_LANES, and warns once about a value it does not know', () => {
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => undefined);
+    for (const value of [undefined, '', 'on', '1', 'true', 'drr', ' DRR ']) {
       expect(sellerLaneOptionsFromEnv({ ANTSEED_SELLER_LANES: value })).toEqual({ coldFairness: 'drr' });
     }
+    expect(warn).not.toHaveBeenCalled();
     expect(sellerLaneOptionsFromEnv({ ANTSEED_SELLER_LANES: 'fifo' })).toEqual({ coldFairness: 'fifo' });
     for (const value of ['off', '0', 'false', 'OFF']) expect(sellerLaneOptionsFromEnv({ ANTSEED_SELLER_LANES: value })).toBeNull();
+    expect(sellerLaneOptionsFromEnv({ ANTSEED_SELLER_LANES: 'of' })).toEqual({ coldFairness: 'drr' });
+    expect(sellerLaneOptionsFromEnv({ ANTSEED_SELLER_LANES: 'disabled' })).toEqual({ coldFairness: 'drr' });
+    expect(warn).toHaveBeenCalledOnce();
+    expect(warn.mock.calls[0]![0]).toContain('"of"');
+    warn.mockRestore();
   });
 });
