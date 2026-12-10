@@ -1144,7 +1144,7 @@ describe('createStreamingAdapter anthropic to chat', () => {
     });
   });
 
-  it('still finishes a stream that ends without message_stop', () => {
+  it('still finishes a stream cut after its stop reason', () => {
     const adapter = createStreamAdapterForTest('anthropic-messages', 'openai-chat-completions', '');
     const events = relayStreamForTest(adapter, ANTHROPIC_STREAM_FRAMES.slice(0, 3));
 
@@ -2314,7 +2314,7 @@ describe('transformResponse responses to anthropic', () => {
   it('maps incomplete responses stop reasons to anthropic stop reasons', () => {
     const cases: Array<{ reason: string; expectedStopReason: string }> = [
       { reason: 'max_output_tokens', expectedStopReason: 'max_tokens' },
-      { reason: 'content_filter', expectedStopReason: 'content_filter' },
+      { reason: 'content_filter', expectedStopReason: 'refusal' },
     ];
 
     for (const { reason, expectedStopReason } of cases) {
