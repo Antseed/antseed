@@ -22,7 +22,7 @@ export const PROJECTS: readonly Listing[] = [
   {name: 'AntSeedStats.', line: 'The metrics and intelligence layer of the Antseed ecosystem.', href: 'https://antseedstats.com', shot: `${SHOTS}/stats.webp`, alt: 'The antseedstats.com site'},
   {name: 'Antscan.', line: 'An Antseed explorer for Base settlements, service offers, channels, and emissions.', href: 'https://antscan.co/', shot: `${SHOTS}/antscan.webp`, alt: 'The antscan.co site'},
   {name: 'Antseed Points.', line: 'Earn points when you spend on AI through Antseed.', href: 'https://antseedpoints.com', shot: `${SHOTS}/points.webp`, alt: 'The antseedpoints.com site'},
-  {name: 'antseedmarkets.', line: 'Trade lANTS with 0 fees, built on OpenSea’s Seaport, Opensourced since day 1.', href: 'https://antseedmarkets.com', shot: `${SHOTS}/markets.webp`, alt: 'The antseedmarkets.com site'},
+  {name: 'antseedmarkets.', line: 'Trade lANTS, built on OpenSea’s Seaport, Opensourced since day 1.', href: 'https://antseedmarkets.com', shot: `${SHOTS}/markets.webp`, alt: 'The antseedmarkets.com site'},
   {name: 'lANTS Market.', line: 'A board and USDC market for lANTS staking positions on Antseed.', href: 'https://lants.eth.limo', shot: `${SHOTS}/lants.webp`, alt: 'The lants.eth.limo site'},
   {name: 'SeedStore.', line: 'Live data for your agent, served as models on Antseed by Sippar.', href: 'https://sippar.network/seedstore/', shot: `${SHOTS}/seedstore.webp`, alt: 'The SeedStore on sippar.network site'},
   {name: 'SeedTunnel.', line: 'The easy way into Antseed for teams: top AI models and live data, in your own gateway or in the AI you already use.', href: 'https://sippar.network/seedtunnel/', shot: `${SHOTS}/seedtunnel.webp`, alt: 'The SeedTunnel on sippar.network site'},
