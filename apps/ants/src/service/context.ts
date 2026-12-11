@@ -299,34 +299,40 @@ export class AntsContext {
   colonyPoolAddresses(): string[] {
     return [...new Set((this.chain.colonyPoolAddresses ?? []).map((address) => address.toLowerCase()))];
   }
-  /** Show a newly linked pool from now on, and persist it through the host. */
+  /**
+   * Persist a newly linked pool through the host, then show it. Saved first: a failed save leaves
+   * nothing in memory, so linking again retries the save instead of finding the pool already known.
+   */
   async rememberColonyPool(address: string): Promise<void> {
-    this.chain.colonyPoolAddresses = [...(this.chain.colonyPoolAddresses ?? []), address];
     await this.saveColonyPool?.({ add: address.toLowerCase() });
+    this.chain.colonyPoolAddresses = [...(this.chain.colonyPoolAddresses ?? []), address];
   }
   /** The Macs linked to a wallet from this dashboard on `pool`. */
   colonyPoolWorkers(pool: string): string[] {
     return this.colonyWorkers.get(pool.toLowerCase()) ?? [];
   }
-  /** Remember a Mac linked on `pool`, and persist that through the host. */
+  /** Persist a Mac linked on `pool` through the host, then remember it (saved first, like the pool). */
   async rememberColonyPoolWorker(pool: string, worker: string): Promise<void> {
     const key = pool.toLowerCase();
-    const workers = this.colonyPoolWorkers(key);
-    if (workers.includes(worker.toLowerCase())) return;
-    this.colonyWorkers.set(key, [...workers, worker.toLowerCase()]);
+    if (this.colonyPoolWorkers(key).includes(worker.toLowerCase())) return;
     await this.saveColonyPoolWorker?.(key, worker.toLowerCase());
+    const workers = this.colonyPoolWorkers(key);
+    if (!workers.includes(worker.toLowerCase())) this.colonyWorkers.set(key, [...workers, worker.toLowerCase()]);
   }
   /** Whether a pool was linked through this dashboard rather than configured. */
   isLinkedColonyPool(address: string): boolean {
     const pool = address.toLowerCase();
     return this.colonyPoolAddresses().includes(pool) && !this.configuredColonyPools.has(pool);
   }
-  /** Stop showing a pool linked through this dashboard, and persist that through the host. */
+  /**
+   * Persist that a pool linked through this dashboard is forgotten, then stop showing it. A failed
+   * save keeps it shown (and forgettable), so Forget can be retried.
+   */
   async forgetColonyPool(address: string): Promise<void> {
     if (!this.isLinkedColonyPool(address)) throw new Error('Only a colony pool linked from this dashboard can be forgotten here');
     const pool = address.toLowerCase();
-    this.chain.colonyPoolAddresses = (this.chain.colonyPoolAddresses ?? []).filter((entry) => entry.toLowerCase() !== pool);
     await this.saveColonyPool?.({ remove: pool });
+    this.chain.colonyPoolAddresses = (this.chain.colonyPoolAddresses ?? []).filter((entry) => entry.toLowerCase() !== pool);
   }
   colonyPool(address: string): ColonyPoolClient {
     return this.required('colonyPool', 'colonyPool', address, (pool) => new ColonyPoolClient(this.base(pool)));

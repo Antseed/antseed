@@ -453,6 +453,46 @@ it('forgets a linked colony pool, also after a restart, but never a configured o
   expect(restarted.context.colonyPoolAddresses()).toEqual([configured]);
 });
 
+it('retries a link or forget whose save failed, and keeps what the retry saved after a restart', async () => {
+  vi.spyOn(AntsContext.prototype, 'selectRpc').mockResolvedValue();
+  const dataDir = await mkdtemp(path.join(tmpdir(), 'ants-colony-pools-retry-test-'));
+  directories.push(dataDir);
+  const [linked, forgotten] = [Wallet.createRandom().address, Wallet.createRandom().address];
+  const mac = Wallet.createRandom().address;
+  const options = () => ({ port: 0, dataDir, address: Wallet.createRandom().address, chain: { chainId: 'base-local' as const, evmChainId: 31337, rpcUrl: 'http://127.0.0.1:1', fallbackRpcUrls: [], explorerApiUrl: '' } });
+  const server = await createAntsServer(options());
+  servers.push(server);
+  const { context } = server;
+  await context.rememberColonyPool(forgotten);
+  // Each save fails once (a full disk, say), then works.
+  const failOnce = <A extends unknown[]>(save: ((...args: A) => Promise<void>) | undefined) => {
+    let failed = false;
+    return async (...args: A) => {
+      if (!failed) { failed = true; throw new Error('disk full'); }
+      await save!(...args);
+    };
+  };
+  context.saveColonyPool = failOnce(context.saveColonyPool);
+  context.saveColonyPoolWorker = failOnce(context.saveColonyPoolWorker);
+  await expect(context.rememberColonyPool(linked)).rejects.toThrow('disk full');
+  expect(context.colonyPoolAddresses()).toEqual([forgotten.toLowerCase()]);
+  await context.rememberColonyPool(linked);
+  await expect(context.rememberColonyPoolWorker(linked, mac)).rejects.toThrow('disk full');
+  expect(context.colonyPoolWorkers(linked)).toEqual([]);
+  await context.rememberColonyPoolWorker(linked, mac);
+  context.saveColonyPool = failOnce(context.saveColonyPool);
+  await expect(context.forgetColonyPool(forgotten)).rejects.toThrow('disk full');
+  // Still shown, so Forget can be chosen again.
+  expect(context.isLinkedColonyPool(forgotten)).toBe(true);
+  await context.forgetColonyPool(forgotten);
+  await server.close();
+  servers.pop();
+  const restarted = await createAntsServer(options());
+  servers.push(restarted);
+  expect(restarted.context.colonyPoolAddresses()).toEqual([linked.toLowerCase()]);
+  expect(restarted.context.colonyPoolWorkers(linked)).toEqual([mac.toLowerCase()]);
+});
+
 it('keeps both of two overlapping forgets after a restart', async () => {
   vi.spyOn(AntsContext.prototype, 'selectRpc').mockResolvedValue();
   const dataDir = await mkdtemp(path.join(tmpdir(), 'ants-colony-pools-overlap-test-'));
