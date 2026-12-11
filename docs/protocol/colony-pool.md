@@ -105,7 +105,9 @@ whoever runs it. A worker that fails any check is left out of the set, and the
 buyer refuses the assignment only when no worker is left. It keeps the set
 per (seller, provider, service) while its certificates and attestations are
 usable, and asks again every 2 minutes, so workers that joined since get work
-from buyers that already had one. A refresh that fails, or that names only
+from buyers that already had one. Concurrent requests that need the same
+set share one assign call; a request that is cancelled stops waiting for it,
+and the call itself stops only once no request waits for it. A refresh that fails, or that names only
 workers its channel can't credit, keeps the set it has. When the pool answers
 `421` with `{"error":{"code":"worker_unavailable"}}` it replaces the set, at
 most 10 assign calls a minute per service (past that it keeps using a set
@@ -148,9 +150,30 @@ replaces the request body with:
 }
 ```
 
-`model`, `stream` and `max_tokens` stay in the clear for routing, streaming
-and budget checks. Everything else is in `ct`. `recipients` lists 1 to 3
+`model`, `stream` and the output limits `max_tokens` and
+`max_completion_tokens` (each only when the original body sets it to a number)
+stay in the clear for routing, streaming and the seller's budget estimate; the
+limits stay in `ct` too. Everything else is in `ct`. `recipients` lists 1 to 3
 distinct workers, in the order the pool assigned them.
+
+**What the pool sees.** The pool (the seller and its operator) never reads the
+prompt or the answer, but it sees each request's metadata:
+
+- the clear fields above: `model`, `stream`, and `max_tokens` or
+  `max_completion_tokens` when set;
+- the recipients (worker addresses, ephemeral keys and wrapped keys), and from
+  the sealed answer, which of them answered;
+- for a signed request, `buyer`, `channel`, `exp` and `sig`, so it can link
+  requests to a buyer and its payment channel, and `pay`, the buyer's latest
+  SpendingAuth on that channel (its cumulative amount, and the metadata with
+  each worker's attributed amount). As the seller it also receives every
+  payment message the buyer sends, as any seller does, and knows the buyer's
+  peer ID from the connection;
+- the request ID, method, path and headers the buyer sends;
+- the sizes of the sealed request and answer, the answer's HTTP status and
+  `content-type`, when each part of the answer arrives, and the `usage` token
+  counts the worker reports in the clear for metering (see
+  [Response envelope](#response-envelope)).
 
 Key schedule, per request (a fresh content key and a fresh ephemeral key per
 recipient every time). `list` is the recipients' addresses, lowercase, joined
@@ -219,8 +242,11 @@ busy and another worker has a free slot, the pool answers `421` with code
 any worker, and the buyer encrypts it for another of its held workers (at
 most twice). Only the pool's word says no worker read the request, so the
 Node buyer leaves this off by default and never sends the header: the pool
-waits for that worker's slot, and a busy hand-back reaches the client as the
-`421`. A request the buyer sends again for any other reason (after paying the
+waits for that worker's slot, and when the wait runs out (or too many requests
+already wait) answers `503` `{"error":{"code":"worker_busy"}}` with
+`retry-after` (see [Routing and failover](#routing-and-failover)). `421` is
+only ever `worker_reassign`, a hand-back the buyer opted into, or
+`worker_unavailable`, when no recipient can take the request at all. A request the buyer sends again for any other reason (after paying the
 seller's `402`, say) is encrypted for the same workers, under the same
 encryption keys, as before, even when the pool has assigned others since; when
 none of those keys is still assigned (another Mac took a worker's wallet over
@@ -301,10 +327,22 @@ seal under its response key.
 ## Workers
 
 - A worker serves only sealed requests addressed to it.
-- A request without a valid buyer binding (or bound to the zero channel) is
-  treated as the pool's own check: its decrypted body is limited to 8 KiB (and
+- The pool marks its own requests (the seller's health probe and its join
+  checks) with `"check": true` in the `request` frame, sealed without a buyer
+  binding; nothing else sets it, and the seller's provider refuses a buyer
+  request that carries no signed binding to a nonzero channel (`428`
+  `{"error":{"code":"channel_binding_required"}}`) before any worker sees it.
+  A worker serves a check capped: its decrypted body is limited to 8 KiB (and
   2,048 prompt tokens in the Mac app), `max_tokens` is capped at 16 and checks
-  are rate limited per hour, so a pool cannot buy real work with them.
+  are rate limited per hour, so a pool cannot buy real work with them. It
+  refuses a check that carries a buyer binding, and a request without `check`
+  that lacks a valid buyer binding to a nonzero channel, so buyer traffic never
+  reaches the check path or spends its allowance.
+- Workers connect to the pool over `wss://`; the reference worker and the Mac
+  app accept `ws://` only to a pool on their own machine (`localhost`,
+  `127.0.0.0/8`, `[::1]`). Sealing protects prompts and answers, not the
+  control frames (`delivered`, `cancel`, prices, earnings) a worker records
+  what it is owed by.
 - A worker serves each signed buyer request once: it remembers the binding
   hash until `exp` and refuses a repeat ("Request was already served"), so a
   pool cannot replay a buyer's request under another dispatch ID. It refuses an
@@ -405,11 +443,14 @@ seal under its response key.
   while every request on it waits on its buyer. A buyer that takes nothing
   for 60 seconds has its request cancelled, which never counts against the
   worker.
-- Once the buyer's connection has taken a whole answer, its end included,
-  the pool tells the worker with `{"t":"delivered","id":…}`. A request it
-  cancels after the worker's `response-end` instead (the buyer fell behind or
-  went away while the pool still held the answer's tail) gets the usual
-  `cancel`. A worker counts an answer as owed only on `delivered`
+- Once the seller has sent the answer's end to the buyer, the pool tells the
+  worker with `{"t":"delivered","id":…}`: the seller's write of that end on the
+  buyer's connection succeeded, and the connection then handed it, with
+  everything before it, to the network. When the buyer goes away first (while
+  the pool still held the answer's tail, or after the pool took the whole
+  answer but before the seller wrote its end) the worker gets `cancel`, as it
+  does when the seller gives no word within 2 minutes. A worker counts an
+  answer as owed only on `delivered`
   ([Paid before served](#paid-before-served)).
 - Workers check channels only on the AntseedChannels contract of their own
   chain config, never one the pool names: `antseed-pool-worker --chain-id`
@@ -492,7 +533,8 @@ A worker's key certificate is renewed an hour before it expires without
 cutting its requests: the pool stops sending it new ones (they go to another
 recipient, or wait for it as for a busy worker), lets the ones it has finish
 (at most 10 minutes, and never past a minute before the certificate
-expires), then closes the connection with code `4006`. The worker reconnects
+expires), sends the `delivered` or `cancel` of each answer it finished, then
+closes the connection with code `4006`. The worker reconnects
 at once with a fresh certificate for the same encryption key, and requests
 sealed for it go to the new connection (they wait up to 30 seconds for it).
 That close is the pool's doing: it never counts against the worker, and a
@@ -610,8 +652,8 @@ workers serve requests it never pays for.
   stands, so an older one the pool replays changes nothing.
 - **At most one answer behind.** The worker prices each answer it delivered
   on the channel at the declared prices, with the buyer's formula. An answer
-  is delivered once the pool sends `delivered` for it (the buyer's connection
-  took it whole); until then it counts as a request still running, and one
+  is delivered once the pool sends `delivered` for it (the seller sent its end
+  to the buyer); until then it counts as a request still running, and one
   the pool cancels first, or whose pool connection closes first, counts as
   cut off (below), never as owed. It serves
   a request only while the answers not covered by the payment, plus the

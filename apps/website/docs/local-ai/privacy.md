@@ -12,9 +12,18 @@ A request to a colony pool passes through two parties: the pool seller, which ro
 ## The pool seller sees ciphertext
 
 - The buyer asks the pool for its top-ranked workers and checks each one's key certificate, signed by the worker's own address, before using it.
-- It encrypts the request for those workers only (P-256 key agreement per worker, AES-256-GCM). The pool sees the model name, whether the answer streams and the token limit, and nothing else.
+- It encrypts the request for those workers only (P-256 key agreement per worker, AES-256-GCM). The pool can't read the prompt, but it sees the request's metadata (below).
 - The worker encrypts its answer under a key only that buyer and that worker share, with an authenticated end marker. The buyer refuses an answer that doesn't open, was cut short, or reports different token usage in the clear than inside the seal, and pays only for one that verifies.
 - A pool refuses plaintext requests, and buyers never send a pool request in plaintext.
+
+### What the pool seller can see
+
+The prompt and the answer stay encrypted, but the pool sees enough metadata to link requests to a buyer and its payment channel:
+
+- **In the clear in each request:** the model name, whether the answer streams, and the output token limit (`max_tokens` or `max_completion_tokens`) when the request sets one.
+- **The buyer and its payment:** the buyer's address and peer ID, its payment channel, the request's signed expiry and the buyer's signature, and the buyer's latest signed payment on that channel, with the amount it attributes to each worker. As the seller, the pool also receives every payment the buyer signs, as any seller does.
+- **Routing:** the workers each request is encrypted for, and which one answered.
+- **The request and its answer:** the request ID, path and headers, the size of the encrypted request and answer, the answer's HTTP status, when each part of it arrives, and the token counts the worker reports in the clear for billing.
 
 By default each request is encrypted for one worker, so only one Mac can ever read it. A buyer's SDK option `colonyPoolRecipients` (2 or 3) trades that for failover: the pool may then try the next worker in the set without a round trip, but any of them could read the request.
 
