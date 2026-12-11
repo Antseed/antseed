@@ -248,11 +248,11 @@ final class WorkerPaymentLedger {
         var settledCost: UInt64 = 0
         /// The cost of each answer at the end of `settledCost` that a signed payment covers but the pool
         /// contract has yet to credit, oldest first.
-        var provisional: [UInt64]? = nil
+        var provisional: [UInt64] = []
         /// Signed payments not yet seen settled, each attributing more than the last.
         var checkpoints: [Checkpoint] = []
         /// When each recent answer was cut off after some of it was sent (unix seconds), oldest first.
-        var interrupted: [Double]? = nil
+        var interrupted: [Double] = []
         /// Requests admitted and still running, an answer waiting on the pool's word that its buyer took it
         /// included (never saved: none survive a restart).
         var running = 0
@@ -317,27 +317,24 @@ final class WorkerPaymentLedger {
             if account.checkpoints.count > Self.maxCheckpoints { account.checkpoints.removeFirst() }
         }
         // Answers paid for leave `owed`, oldest first, and stay provisional until the pool credits them.
-        var provisional = account.provisional ?? []
         while let first = account.owed.first {
             let (settled, overflow) = account.settledCost.addingReportingOverflow(first)
             guard !overflow, settled <= account.paid else { break }
             account.settledCost = settled
             account.owed.removeFirst()
-            provisional.append(first)
-            if provisional.count > Self.maxProvisional { provisional.removeFirst() }
+            account.provisional.append(first)
+            if account.provisional.count > Self.maxProvisional { account.provisional.removeFirst() }
         }
-        account.provisional = provisional
         guard account.owed.count + account.running + 1 <= WorkerPayment.maxUnpaidAnswers else {
             accounts[key] = account
             return "Payment for this worker's earlier answers on this channel has not arrived (\(account.owed.count) unpaid); retry once it is signed"
         }
         let since = now().timeIntervalSince1970 - WorkerPayment.interruptedWindow
-        let interrupted = (account.interrupted ?? []).filter { $0 > since }
-        account.interrupted = interrupted
-        if interrupted.count >= WorkerPayment.maxInterruptedAnswers {
+        account.interrupted.removeAll { $0 <= since }
+        if account.interrupted.count >= WorkerPayment.maxInterruptedAnswers {
             accounts[key] = account
-            let retryIn = Int((interrupted[0] - since).rounded(.up))
-            return "\(interrupted.count) of this worker's answers on this channel were cut off recently; retry in \(retryIn)s"
+            let retryIn = Int((account.interrupted[0] - since).rounded(.up))
+            return "\(account.interrupted.count) of this worker's answers on this channel were cut off recently; retry in \(retryIn)s"
         }
         account.running += 1
         accounts[key] = account
@@ -361,10 +358,8 @@ final class WorkerPaymentLedger {
         let key = channel.lowercased()
         guard var account = accounts[key] else { return }
         account.running = max(0, account.running - 1)
-        var interrupted = account.interrupted ?? []
-        interrupted.append(now().timeIntervalSince1970)
-        if interrupted.count > WorkerPayment.maxInterruptedAnswers { interrupted.removeFirst() }
-        account.interrupted = interrupted
+        account.interrupted.append(now().timeIntervalSince1970)
+        if account.interrupted.count > WorkerPayment.maxInterruptedAnswers { account.interrupted.removeFirst() }
         accounts[key] = account
         save()
     }
@@ -426,12 +421,10 @@ final class WorkerPaymentLedger {
                 account.paid = redeemable
                 // Answers counted paid beyond it are owed again, each on its own, ahead of the rest,
                 // so they take as many unpaid slots as they did before a payment covered them.
-                var provisional = account.provisional ?? []
-                while account.settledCost > redeemable, let cost = provisional.popLast() {
+                while account.settledCost > redeemable, let cost = account.provisional.popLast() {
                     account.settledCost -= cost
                     account.owed.insert(cost, at: 0)
                 }
-                account.provisional = provisional
                 // Covered answers whose boundaries it no longer has (served before it remembered the channel).
                 if account.settledCost > redeemable {
                     account.owed.insert(account.settledCost - redeemable, at: 0)
@@ -440,20 +433,18 @@ final class WorkerPaymentLedger {
             }
         }
         // What the contract credited is paid for good: those answers are never owed again.
-        var provisional = account.provisional ?? []
         // Each is part of `settledCost`, so their sum never exceeds it.
-        let pending = provisional.reduce(UInt64(0)) { sum, cost in
+        let pending = account.provisional.reduce(UInt64(0)) { sum, cost in
             let (total, overflow) = sum.addingReportingOverflow(cost)
             return overflow ? .max : total
         }
         var final = account.settledCost - min(account.settledCost, pending)
-        while let first = provisional.first {
+        while let first = account.provisional.first {
             let (covered, overflow) = final.addingReportingOverflow(first)
             guard !overflow, covered <= credited else { break }
             final = covered
-            provisional.removeFirst()
+            account.provisional.removeFirst()
         }
-        account.provisional = provisional
         accounts[key] = account
         save()
         return short

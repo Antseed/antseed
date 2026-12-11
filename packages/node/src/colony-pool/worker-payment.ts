@@ -221,7 +221,7 @@ interface ChannelAccount {
 
 /** A worker ledger as stored between runs: amounts as decimal strings. */
 export interface WorkerLedgerSnapshot {
-  channels: Record<string, { paid: string; owed: string[]; settledCost: string; provisional?: string[]; checkpoints: Array<[string, string]>; interrupted?: number[] }>;
+  channels: Record<string, { paid: string; owed: string[]; settledCost: string; provisional: string[]; checkpoints: Array<[string, string]>; interrupted: number[] }>;
 }
 
 /** Where a worker keeps its ledger, so a restart never forgets what earlier payments already paid for. */
@@ -257,11 +257,11 @@ export class WorkerPaymentLedger {
         paid: BigInt(stored.paid),
         owed: stored.owed.map(BigInt),
         settledCost: BigInt(stored.settledCost),
-        provisional: (stored.provisional ?? []).map(BigInt),
+        provisional: stored.provisional.map(BigInt),
         running: 0,
         closing: false,
         checkpoints: stored.checkpoints.map(([c, w]) => [BigInt(c), BigInt(w)]),
-        interrupted: stored.interrupted ?? [],
+        interrupted: stored.interrupted,
       });
     }
   }
