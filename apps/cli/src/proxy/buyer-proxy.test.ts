@@ -8390,6 +8390,62 @@ test('a seller whose signed response fails verification falls behind; buyer-side
   assert.deepEqual(attempts, [pricier.peerId])
 })
 
+test('a data service keeps its own health, apart from a model and from a data service whose name differs only in case', async () => {
+  const twoServices = (seed: string, priceUsd: number): PeerInfo => {
+    const peer = makeDataPeer(seed, 90)
+    const model = { version: 1, components: [{ unit: 'completed_requests', priceUsd }] }
+    peer.providerServiceApiProtocols = { api402: { services: { flights: ['http-402'], Flights: ['http-402'] } } }
+    peer.providerServiceUnitBillingModels = { api402: { services: { flights: { 'http-402': model }, Flights: { 'http-402': model } } } } as never
+    return peer
+  }
+  const clock = makeTestClock()
+  const cheap = twoServices('a', 0.004)
+  const pricier = twoServices('b', 0.005)
+  const node = Object.assign(new EventEmitter(), { router: permissiveRouter() })
+  const proxy = new BuyerProxy({ adaptiveRouting: { spreadTolerance: 0, explorationRate: 0 }, port: 0, dataDir: '/tmp/antseed-test', node: node as any, now: clock.now, routingPreferences: priceAndTrustPreferences })
+  ;(proxy as any)._getPeers = async () => [cheap, pricier]
+  ;(proxy as any)._cacheLastUpdatedAtMs = Date.now()
+  const attempts: string[] = []
+  let failing: string | null = null
+  ;(proxy as any)._node.sendRequest = async (peer: PeerInfo, request: { requestId: string }) => {
+    attempts.push(peer.peerId)
+    const statusCode = peer.peerId === failing ? 503 : 200
+    return { requestId: request.requestId, statusCode, headers: { 'content-type': 'application/json' }, body: Buffer.from('{"flights":[]}') }
+  }
+  const call = async (service: string): Promise<string[]> => {
+    attempts.length = 0
+    await invokeProxy(proxy, makeProxyRequest({ method: 'GET', path: `/v1/data/${service}/search?from=TLV` }))
+    return [...attempts]
+  }
+
+  // A model called `flights` failing on the cheaper seller, and its data API `Flights`, leave `flights` alone.
+  // (A service with no record of its own borrows the seller's others at half weight: give it one.)
+  ;(proxy as any)._recordSellerSuccess(cheap.peerId, 'flights', { firstTokenMs: 100, outputTokens: 0, streamed: false }, true)
+  for (let i = 0; i < 3; i += 1) (proxy as any)._recordSellerFailure(cheap.peerId, 'flights', 'HTTP 503')
+  for (let i = 0; i < 3; i += 1) (proxy as any)._recordSellerFailure(cheap.peerId, 'Flights', 'HTTP 503', 1, true)
+  assert.deepEqual(await call('flights'), [cheap.peerId])
+  assert.deepEqual(await call('Flights'), [pricier.peerId])
+
+  // A receipt failing verification on a data call counts against that data service, not a model of its name.
+  node.emit('response-auth', { requestId: 'r1', sellerPeerId: pricier.peerId, advertisedService: 'Flights', dataCall: false, verified: false, verificationError: 'response_hash_mismatch' })
+  assert.deepEqual(await call('Flights'), [pricier.peerId])
+  for (let i = 0; i < 3; i += 1) {
+    node.emit('response-auth', { requestId: `r${i + 2}`, sellerPeerId: cheap.peerId, advertisedService: 'flights', dataCall: true, verified: false, verificationError: 'response_hash_mismatch' })
+  }
+  assert.deepEqual(await call('flights'), [pricier.peerId])
+
+  // A failed call that another seller then served is written under the data service's own record.
+  const failuresOf = (dataCall: boolean): number => {
+    const key = (proxy as any)._healthServiceKey('flights', dataCall)
+    return (proxy as any)._sellerHealth.hasRecord(pricier.peerId, key) ? (proxy as any)._sellerHealth.stats(pricier.peerId, key, clock.now()).failures : 0
+  }
+  const [dataBefore, modelBefore] = [failuresOf(true), failuresOf(false)]
+  failing = pricier.peerId
+  assert.deepEqual(await call('flights'), [pricier.peerId, cheap.peerId])
+  assert.ok(failuresOf(true) > dataBefore)
+  assert.equal(failuresOf(false), modelBefore)
+})
+
 test('failures fade with time, with no timer: a seller that failed a while ago is first again', async () => {
   const clock = makeTestClock()
   const { cheap, pricier } = makeModelSellers()

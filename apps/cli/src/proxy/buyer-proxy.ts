@@ -81,6 +81,7 @@ import {
   createStreamingAdapter,
   detectRequestServiceApiProtocol,
   extractRequestBodyFields,
+  isDataServiceProtocol,
   type ServiceApiProtocol,
   type ServiceApiResponseTransformResult,
   type StreamingResponseAdapter,
@@ -366,6 +367,17 @@ const PEER_STATE_PERSIST_DELAY_MS = 5_000
 const PEER_STATE_PERSIST_INTERVAL_MS = 30_000
 const ZERO_ADDRESS = '0x0000000000000000000000000000000000000000'
 
+
+/**
+ * A data service's health key: the protocol, then its exact name with every character but a lowercase
+ * letter, digit or `-._~` percent-encoded. The health book lowercases its keys and splits them at `|`, so
+ * `Flights` (`%46lights`) and `flights` stay apart, as do a `|` in a name and a model called `flights`.
+ */
+function dataServiceHealthKey(service: string): string {
+  const encoded = service.replace(/[^a-z0-9._~-]/gu, (char) =>
+    [...Buffer.from(char, 'utf8')].map((byte) => `%${byte.toString(16).padStart(2, '0')}`).join(''))
+  return `http-402:${encoded}`
+}
 
 /** Exact USDC decimal string from base units, e.g. 1500000n -> "1.500000". */
 function formatUsdcBaseUnits(amount: bigint): string {
@@ -1817,7 +1829,7 @@ export class BuyerProxy {
         if (event.verified || !isSellerVerificationFailure(event.verificationError)) return
         // A forged or mismatched receipt can only be the seller's doing: it
         // counts as several failed requests.
-        this._recordSellerFailure(event.sellerPeerId, event.advertisedService, `response failed verification (${event.verificationError})`, 3)
+        this._recordSellerFailure(event.sellerPeerId, event.advertisedService, `response failed verification (${event.verificationError})`, 3, event.dataCall === true)
         log(`Peer ${event.sellerPeerId.slice(0, 12)}... response failed verification (${event.verificationError}); counted against its ${event.advertisedService} health.`)
       })
     }
@@ -2071,9 +2083,14 @@ export class BuyerProxy {
     return { trust: raw === null ? null : cut ? raw * DIFF_VERIFICATION_REPUTATION_MULTIPLIER : raw, raw, cut }
   }
 
-  /** Health is tracked per seller and model: one seller can serve a small model fast and a large one slowly. */
-  private _healthServiceKey(serviceId: string | null): string | null {
-    return serviceId ? policyModelKey(serviceId) : null
+  /**
+   * Health is tracked per seller and model: one seller can serve a small model fast and a large one slowly.
+   * A data service keeps its own record under its exact name (see `dataServiceHealthKey`), apart from a
+   * model of the same name and from another data service whose name differs only in case.
+   */
+  private _healthServiceKey(serviceId: string | null, dataCall = false): string | null {
+    if (!serviceId) return null
+    return dataCall ? dataServiceHealthKey(serviceId) : policyModelKey(serviceId)
   }
 
   /**
@@ -2094,20 +2111,21 @@ export class BuyerProxy {
   private _attemptTimeoutMs(
     timedLike: { peerId: string; serviceId: string },
     shape: Pick<RouteRequestShape, 'outputTokens' | 'streamed'>,
+    dataCall = false,
   ): number | null {
-    const stats = this._sellerHealth.stats(timedLike.peerId, this._healthServiceKey(timedLike.serviceId), this._now())
+    const stats = this._sellerHealth.stats(timedLike.peerId, this._healthServiceKey(timedLike.serviceId, dataCall), this._now())
     return adaptiveFirstTokenTimeoutMs(stats, shape.outputTokens, shape.streamed === true)
   }
 
   /** A seller answered: count the success and how fast the answer came. */
-  private _recordSellerSuccess(peerId: string, serviceId: string | null, timing: SellerSuccessSample): void {
-    this._sellerHealth.recordSuccess(peerId, this._healthServiceKey(serviceId), this._now(), timing)
+  private _recordSellerSuccess(peerId: string, serviceId: string | null, timing: SellerSuccessSample, dataCall = false): void {
+    this._sellerHealth.recordSuccess(peerId, this._healthServiceKey(serviceId, dataCall), this._now(), timing)
     this._schedulePeerStatePersist()
   }
 
   /** A seller failed a request: count it against that seller and model. */
-  private _recordSellerFailure(peerId: string, serviceId: string | null, reason: string, weight = 1): void {
-    this._sellerHealth.recordFailure(peerId, this._healthServiceKey(serviceId), this._now(), reason, weight)
+  private _recordSellerFailure(peerId: string, serviceId: string | null, reason: string, weight = 1, dataCall = false): void {
+    this._sellerHealth.recordFailure(peerId, this._healthServiceKey(serviceId, dataCall), this._now(), reason, weight)
     this._schedulePeerStatePersist()
   }
 
@@ -2147,6 +2165,7 @@ export class BuyerProxy {
     openChannels?: () => Set<string> | null
   }) {
     const { modelPeers, modelPlans, request, shape, requestProtocol, requestedService, explicitProvider, requiredParameters } = input
+    const dataRoute = isDataServiceProtocol(requestProtocol)
     const policyRouter = this._node.router as BuyerPolicyRouter | null | undefined
     const requestPolicy = input.requestPolicy
     // Under a gateway policy the buyer's config is the top level of the
@@ -2216,7 +2235,7 @@ export class BuyerProxy {
         outputUsdPerMillion: offer.outputUsdPerMillion ?? null,
         minImageUsdPerImage: offer.minImageUsdPerImage ?? null,
         speechUsdPerCharacter: speechOfferUsdPerCharacter(offer),
-        dataUsdPerRequest: requestProtocol === 'http-402' ? dataOfferUsdPerRequest(offer) : null,
+        dataUsdPerRequest: dataRoute ? dataOfferUsdPerRequest(offer) : null,
       })
     }
     const now = this._now()
@@ -2302,7 +2321,7 @@ export class BuyerProxy {
     // reorders afterwards, but still tries unhealthy sellers late.
     const adaptive = orderAdaptiveRoutes(candidates, (candidate) => ({
       peerId: candidate.peerId,
-      serviceId: this._healthServiceKey(candidate.serviceId),
+      serviceId: this._healthServiceKey(candidate.serviceId, dataRoute),
       inputUsdPerMillion: candidate.inputUsdPerMillion,
       outputUsdPerMillion: candidate.outputUsdPerMillion,
       requestUsd: candidate.dataUsdPerRequest ?? (candidate.speechUsdPerCharacter != null && speechCharacters !== null
@@ -2404,7 +2423,7 @@ export class BuyerProxy {
       if (latency !== null) verdict.reasons.push(`first token ~${Math.round(latency)}ms`)
       const throughput = health.observedTokensPerSecond
       if (throughput !== null) verdict.reasons.push(`~${Math.round(throughput)} tok/s`)
-      const healthKey = this._healthServiceKey(candidate.serviceId)
+      const healthKey = this._healthServiceKey(candidate.serviceId, dataRoute)
       const stats = health.stats
       const inPool = pool.includes(candidate)
       const maxConcurrency = typeof candidate.peer.maxConcurrency === 'number' && candidate.peer.maxConcurrency > 0 ? candidate.peer.maxConcurrency : null
@@ -5680,7 +5699,7 @@ export class BuyerProxy {
           if (peerId === servedBy || failure.weight === 0) continue
           if (servedBy === null && (!failure.sellerOnly || !buyerHealthy)) continue
           const detail = servedBy ? `${failure.description} (peer ${servedBy.slice(0, 12)}... served it)` : failure.description
-          this._recordSellerFailure(peerId, serviceId, detail, failure.weight)
+          this._recordSellerFailure(peerId, serviceId, detail, failure.weight, dataCall !== null)
           log(`Peer ${peerId.slice(0, 12)}... ${detail}; counted against its ${serviceId} health.`)
         }
       }
@@ -5768,7 +5787,7 @@ export class BuyerProxy {
               // probe of a seller with no recent data waits no longer than the
               // seller it stands in for would.
               attemptTimeoutMs: unmarkedAfter && !nativeVideo && !dataCallUnsafeToRetry
-                ? this._attemptTimeoutMs(selected === explored ? candidates[index + 1]! : selected, shape)
+                ? this._attemptTimeoutMs(selected === explored ? candidates[index + 1]! : selected, shape, dataCall !== null)
                 : null,
               teeBinding,
             },
@@ -6112,7 +6131,7 @@ export class BuyerProxy {
     // any failure. Failures only the seller can cause still count against it.
     if (!result.done && !isBuyerFault(result) && this._attribution.isBuyerHealthy(this._now())) {
       const failure = classifyFailedAttempt(result)
-      if (failure.sellerOnly) this._recordSellerFailure(selectedPeer.peerId, pinnedServiceId ?? requestedService, failure.description, failure.weight)
+      if (failure.sellerOnly) this._recordSellerFailure(selectedPeer.peerId, pinnedServiceId ?? requestedService, failure.description, failure.weight, isDataServiceProtocol(requestProtocol))
     }
     return result
   }
@@ -6334,6 +6353,7 @@ export class BuyerProxy {
       service: dataService,
       peerId: explicitProvider === null && dataServiceProviderCount(selectedPeer, dataService) === 1 ? selectedPeer.peerId : null,
     }
+    const dataCall = dataLocationRoute !== null
     const clientWantsStreaming = requestWantsStreaming(serializedReq.headers, serializedReq.body)
     let adaptResponse: ((response: SerializedHttpResponse) => ServiceApiResponseTransformResult) | null = null
     let streamResponseAdapter: StreamingResponseAdapter | null = null
@@ -6378,7 +6398,7 @@ export class BuyerProxy {
         return { ...dispatchFailure(response.statusCode, responseHeaders, response.body), modelNotFound, emptyAnswer: retryEmptyAnswer, ...(isData ? { dataCall: true } : {}) }
       }
       if (response.statusCode < 300 && !emptyAutoRoutedAnswer && !isVideo && !isControlPlaneServicesPath(requestForPeer.path)) {
-        this._recordSellerSuccess(selectedPeer.peerId, latencyServiceId, { firstTokenMs: sellerMs, outputTokens: telemetry.usage.outputTokens, streamed: false })
+        this._recordSellerSuccess(selectedPeer.peerId, latencyServiceId, { firstTokenMs: sellerMs, outputTokens: telemetry.usage.outputTokens, streamed: false }, dataCall)
       }
       res.writeHead(response.statusCode, responseHeaders)
       res.end(Buffer.from(response.body))
@@ -6472,7 +6492,6 @@ export class BuyerProxy {
     // A data call is one request and one buffered response: its body may carry
     // a `stream` field of its own, which is the operation's and not a transport choice.
     // A data call's answer is the API's own: judged by its status, never by inference answer shapes.
-    const dataCall = dataLocationRoute !== null
     const wantsStreaming = clientWantsStreaming && !videoRoute && !dataCall
     if (videoRoute?.action === 'retrieve') {
       // The seller hands a job only to the buyer that created it: retrieve with the same wallet.
@@ -6718,12 +6737,12 @@ export class BuyerProxy {
         if (started) {
           // Already sent, so there is nothing to compare against: an empty
           // answer counts against an automatically chosen seller by itself.
-          if (streamResult.outcome === 'empty' && !pinned) this._recordSellerFailure(selectedPeer.peerId, latencyServiceId, 'streamed an answer with no text or tool call')
+          if (streamResult.outcome === 'empty' && !pinned) this._recordSellerFailure(selectedPeer.peerId, latencyServiceId, 'streamed an answer with no text or tool call', 1, dataCall)
           else if (interruptionReason) {
             // Auto-routing attributes it with the other attempts; a pinned
             // request has no other attempts, so count it here.
             if (pinned && this._attribution.isBuyerHealthy(this._now())) {
-              this._recordSellerFailure(selectedPeer.peerId, latencyServiceId, streamFailureDescription(interruptionReason))
+              this._recordSellerFailure(selectedPeer.peerId, latencyServiceId, streamFailureDescription(interruptionReason), 1, dataCall)
             }
           } else if (streamedOk && !requestSignal.aborted) {
             // An answer that could not be timed still gives its speed, from the first frame to the end.
@@ -6732,7 +6751,7 @@ export class BuyerProxy {
               streamMs: finishedAt - started.at,
               outputTokens: telemetry.usage.outputTokens,
               streamed: true,
-            })
+            }, dataCall)
           }
           // Headers already sent to client, can't retry
           if (!res.writableEnded) {
@@ -6907,7 +6926,7 @@ export class BuyerProxy {
         if (adapterOutcome === 'no_answer') {
           if (!pinned) {
             if (router) router.onResult(selectedPeer, { success: false, latencyMs, tokens: 0 })
-            this._recordSellerFailure(selectedPeer.peerId, latencyServiceId, 'streamed an answer with no text or tool call')
+            this._recordSellerFailure(selectedPeer.peerId, latencyServiceId, 'streamed an answer with no text or tool call', 1, dataCall)
           }
           return { done: true, outcome: 'empty' }
         }
