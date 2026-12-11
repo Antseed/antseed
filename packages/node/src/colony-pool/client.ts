@@ -390,7 +390,15 @@ export class NodeWorkerE2EClient implements WorkerE2EClient {
   ): Promise<HeldAssignment> {
     // The wire's `recipients` is how many certificates to send: the workers held, not those each request is encrypted for.
     const wanted = Math.max(this.recipients, ASSIGNED_WORKERS);
-    const offered = parseAssignments(await assign(new TextEncoder().encode(JSON.stringify({ model: service, recipients: wanted }))));
+    // This buyer's policy goes with it, so the pool cuts its ranked list to `wanted` only after
+    // leaving out workers this buyer would refuse. Every one it sends is still checked below.
+    const policy = {
+      ...(this.allowedWorkers ? { workers: [...this.allowedWorkers] } : {}),
+      ...(this.allowedTeamIds ? { teamIds: [...this.allowedTeamIds] } : {}),
+      ...(this.options.requireAppleVerifiedBoundMacs ? { appleVerifiedBoundMacs: true } : {}),
+    };
+    const request = { model: service, recipients: wanted, ...(Object.keys(policy).length > 0 ? { policy } : {}) };
+    const offered = parseAssignments(await assign(new TextEncoder().encode(JSON.stringify(request))));
     // Checked against the clock now that the answer is here: a certificate or attestation
     // that expired while the call ran must not encrypt a request.
     const now = this.now();

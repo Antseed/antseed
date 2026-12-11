@@ -19,7 +19,7 @@ import {
   workerE2EProviderCapability,
 } from '@antseed/node/worker-e2e';
 import type { WorkerLedger } from './ledger.js';
-import { NoWorkerAvailableError, RequestTooLargeError, WorkerBusyError, WorkerReassignError, WorkerUnavailableError, type ColonyPool, type DeliveryDecision } from './pool.js';
+import { NoWorkerAvailableError, RequestTooLargeError, WorkerBusyError, WorkerReassignError, WorkerUnavailableError, type AssignPolicy, type ColonyPool, type DeliveryDecision } from './pool.js';
 import { MAX_BUFFERED_RESPONSE_BYTES } from './protocol.js';
 
 export { MAX_BUFFERED_RESPONSE_BYTES };
@@ -74,6 +74,35 @@ function routeOf(parsed: unknown): { model: string | null; workers: number } {
   const model = typeof body.model === 'string' && body.model.trim() ? body.model.trim() : null;
   const workers = typeof body.recipients === 'number' && Number.isInteger(body.recipients) ? body.recipients : 1;
   return { model, workers };
+}
+
+/** The most worker addresses or team IDs an assignment's `policy` may list. */
+const MAX_POLICY_ENTRIES = 1024;
+
+/**
+ * The buyer's worker policy an assignment request carries (its `policy`
+ * field), so the pool ranks only workers the buyer accepts; null when it is
+ * malformed.
+ */
+function assignPolicyOf(parsed: unknown): AssignPolicy | null {
+  const raw = (parsed as { policy?: unknown } | null)?.policy;
+  if (raw === undefined) return {};
+  if (typeof raw !== 'object' || raw === null) return null;
+  const { workers, teamIds, appleVerifiedBoundMacs } = raw as { workers?: unknown; teamIds?: unknown; appleVerifiedBoundMacs?: unknown };
+  const list = (value: unknown, valid: (entry: string) => boolean): Set<string> | null | undefined => {
+    if (value === undefined) return undefined;
+    if (!Array.isArray(value) || value.length > MAX_POLICY_ENTRIES) return null;
+    return value.every((entry) => typeof entry === 'string' && valid(entry)) ? new Set(value as string[]) : null;
+  };
+  const workerSet = list(workers, (entry) => /^0x[0-9a-fA-F]{40}$/.test(entry));
+  const teamSet = list(teamIds, (entry) => entry.length > 0 && entry.length <= 64);
+  if (workerSet === null || teamSet === null) return null;
+  if (appleVerifiedBoundMacs !== undefined && typeof appleVerifiedBoundMacs !== 'boolean') return null;
+  return {
+    ...(workerSet ? { workers: new Set([...workerSet].map((worker) => worker.toLowerCase())) } : {}),
+    ...(teamSet ? { teamIds: teamSet } : {}),
+    ...(appleVerifiedBoundMacs ? { appleVerifiedBoundMacs: true } : {}),
+  };
 }
 
 /** Whether a parsed sealed request carries a buyer's signed binding to a payment channel (not the zero channel). */
@@ -189,10 +218,13 @@ export class ColonyPoolProvider implements Provider {
     if (req.method !== 'POST' || req.path.split('?')[0] !== WORKER_ASSIGN_PATH) {
       return errorResponse(req.requestId, 404, `Unknown colony pool route ${req.method} ${req.path}`);
     }
-    const { model, workers: count } = routeOf(parsedBody(req));
+    const parsed = parsedBody(req);
+    const { model, workers: count } = routeOf(parsed);
     if (!model) return errorResponse(req.requestId, 400, 'Request body must name a model');
+    const policy = assignPolicyOf(parsed);
+    if (!policy) return errorResponse(req.requestId, 400, 'Malformed assignment policy');
     try {
-      const workers = this.pool.assign(model, count);
+      const workers = this.pool.assign(model, count, policy);
       return {
         requestId: req.requestId,
         statusCode: 200,

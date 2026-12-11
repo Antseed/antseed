@@ -1036,6 +1036,11 @@ describe('colony pool', () => {
 
     const assignment = await assign() as WorkerKeyCertificate & { deviceAttestation?: { chain: string[]; challenge: string } };
     expect(assignment.deviceAttestation?.chain).toHaveLength(2);
+    // A buyer's policy the worker meets keeps it on the shortlist; one it doesn't leaves nothing to assign.
+    const ask = (policy: object) => provider.handleControlRequest({ requestId: 'assign', method: 'POST', path: WORKER_ASSIGN_PATH, headers: {}, body: enc({ model: SERVICE, recipients: 3, policy }) });
+    const met = await ask({ teamIds: ['H3M5BXXQR2'], appleVerifiedBoundMacs: true });
+    expect((JSON.parse(dec(met.body)) as { workers: WorkerKeyCertificate[] }).workers.map((w) => w.worker)).toEqual([apple.address.toLowerCase()]);
+    expect((await ask({ teamIds: ['OTHERTEAM1'] })).statusCode).toBe(503);
   });
 
   it('asks Apple about a Mac only for the worker the operator bound it to', async () => {

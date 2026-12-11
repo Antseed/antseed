@@ -531,6 +531,24 @@ describe('routing, failover and ranking in the pool', () => {
     expect(new Set(all).size).toBe(3);
   });
 
+  it('leaves out workers outside the buyer\'s policy before cutting the ranked list', async () => {
+    const favored = [Wallet.createRandom(), Wallet.createRandom(), Wallet.createRandom()];
+    await setup({ workerPriority: new Map(favored.map((w) => [w.address.toLowerCase(), 3])) });
+    for (const wallet of favored) await connect('answer', wallet);
+    // Ranked fourth: outside any three-worker shortlist, but the only one this buyer allows.
+    const eligible = await connect('answer');
+    const ask = (body: object) => provider.handleControlRequest({ requestId: 'assign', method: 'POST', path: WORKER_ASSIGN_PATH, headers: {}, body: enc(body) });
+    const unfiltered = JSON.parse(dec((await ask({ model: SERVICE, recipients: 3 })).body)) as { workers: Array<{ worker: string }> };
+    expect(unfiltered.workers.map((w) => w.worker.toLowerCase())).not.toContain(eligible.address);
+    const response = await ask({ model: SERVICE, recipients: 3, policy: { workers: [eligible.wallet.address] } });
+    expect(response.statusCode).toBe(200);
+    expect((JSON.parse(dec(response.body)) as { workers: Array<{ worker: string }> }).workers.map((w) => w.worker.toLowerCase())).toEqual([eligible.address]);
+    // None of these workers attests a team or an Apple-verified Mac: nothing to assign, not workers the buyer refuses.
+    expect((await ask({ model: SERVICE, recipients: 3, policy: { teamIds: ['ABCDE12345'] } })).statusCode).toBe(503);
+    expect((await ask({ model: SERVICE, recipients: 3, policy: { appleVerifiedBoundMacs: true } })).statusCode).toBe(503);
+    expect((await ask({ model: SERVICE, recipients: 3, policy: { workers: ['not-an-address'] } })).statusCode).toBe(400);
+  });
+
   it('fails over to the next recipient without the buyer, and never to a worker outside the set', async () => {
     await setup({ firstByteTimeoutMs: 2_000, acceptTimeoutMs: 150 });
     const hung = await connect('hang');

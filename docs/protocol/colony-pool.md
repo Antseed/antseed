@@ -74,7 +74,8 @@ asks the pool for its top-ranked workers:
 ```
 POST /_antseed/provider/colony-pool/assign
 x-antseed-provider: <pool provider>
-{ "model": "<service>", "recipients": 3 }
+{ "model": "<service>", "recipients": 3,
+  "policy": { "workers": ["0x…"], "teamIds": ["…"], "appleVerifiedBoundMacs": true } }
 
 200 { "workers": [
   { "worker": "0x…", "key": "04…", "expires": <unix>, "certificate": "0x<sig>", "pool": "0x…",
@@ -101,7 +102,11 @@ for what that does and doesn't prove). A buyer can also restrict which workers i
 worker address (or by the Apple team that signed the worker app, which the
 worker reports itself and so keeps out other builds, not a Mac the operator
 runs). Without such a list it accepts any worker certified for the seller,
-whoever runs it. A worker that fails any check is left out of the set, and the
+whoever runs it. The buyer sends these limits as `policy` (every field
+optional), and the pool leaves out workers that don't meet them before it cuts
+its ranked list to `recipients`, so an eligible worker ranked below others is
+still assigned. The pool's filter only shortlists: the buyer still checks
+every worker it is sent. A worker that fails any check is left out of the set, and the
 buyer refuses the assignment only when no worker is left. It keeps the set
 per (seller, provider, service) while its certificates and attestations are
 usable, and asks again every 2 minutes, so workers that joined since get work

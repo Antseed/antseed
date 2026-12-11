@@ -563,6 +563,12 @@ describe('buyer requests to colony pools', () => {
     expect((await pool.handler.sendRequest(peer, chatRequest('w1'))).statusCode).toBe(200);
     expect((await pool.handler.sendRequest(peer, chatRequest('w2'))).statusCode).toBe(200);
     expect(pool.encryptedFor).toEqual([[pool.workers[1]!.wallet.address], [pool.workers[1]!.wallet.address]]);
+    // The assignment asks the pool for allowed workers only, so it shortlists them before cutting to three.
+    const asked = JSON.parse(dec(pool.wire.find((req) => req.path === WORKER_ASSIGN_PATH)!.body)) as { policy?: unknown };
+    expect(asked.policy).toEqual({ workers: [pool.workers[1]!.wallet.address.toLowerCase()] });
+    const apple = fakePool({ attest: 'hardened', device: 'apple', requireApple: true, policy: () => ({ allowedTeamIds: ['H3M5BXXQR2'] }) });
+    expect((await apple.handler.sendRequest(peer, chatRequest('w0'))).statusCode).toBe(200);
+    expect(JSON.parse(dec(apple.wire[0]!.body)).policy).toEqual({ teamIds: ['H3M5BXXQR2'], appleVerifiedBoundMacs: true });
     // None it allows: nothing is sent.
     const none = fakePool({ workers: 2, policy: () => ({ allowedWorkers: [Wallet.createRandom().address] }) });
     await expect(none.handler.sendRequest(peer, chatRequest('w3'))).rejects.toThrow(/does not allow/);

@@ -389,6 +389,19 @@ interface ConnectedWorker {
   rank: WorkerRank;
 }
 
+/**
+ * The buyer's own limits on which workers it encrypts for, sent with an
+ * assignment request so the pool ranks only workers it would accept.
+ */
+export interface AssignPolicy {
+  /** Worker addresses, lowercase. */
+  workers?: ReadonlySet<string>;
+  /** Apple Developer team IDs the worker's own attestation must name. */
+  teamIds?: ReadonlySet<string>;
+  /** Only workers whose operator-bound Mac Apple attests. */
+  appleVerifiedBoundMacs?: boolean;
+}
+
 export interface WorkerSummary {
   address: string;
   agent: string;
@@ -555,12 +568,15 @@ export class ColonyPool {
   /**
    * Returns up to `count` ranked worker certificates (1 to
    * MAX_WORKER_RECIPIENTS), with their attestations, for the buyer to hold.
-   * The buyer chooses which of those workers to encrypt each request for;
-   * dispatch only tries recipients named in that request. Throws
-   * NoWorkerAvailableError.
+   * Workers outside the buyer's `policy` are left out before the list is cut
+   * to `count`, so an eligible worker ranked lower is still sent. The buyer
+   * still checks every certificate and attestation itself, and chooses which
+   * of those workers to encrypt each request for; dispatch only tries
+   * recipients named in that request. Throws NoWorkerAvailableError.
    */
-  assign(service: string, count = 1): WorkerAssignment[] {
-    const workers = this.assignable(service).slice(0, Math.max(1, Math.min(MAX_WORKER_RECIPIENTS, Math.floor(count))));
+  assign(service: string, count = 1, policy: AssignPolicy = {}): WorkerAssignment[] {
+    const eligible = (worker: ConnectedWorker): boolean => this.meetsPolicy(worker, policy);
+    const workers = this.assignable(service, eligible).slice(0, Math.max(1, Math.min(MAX_WORKER_RECIPIENTS, Math.floor(count))));
     if (workers.length === 0) throw new NoWorkerAvailableError(service);
     // The pool sends each of the buyer's requests to whichever of them has a free slot,
     // so each may take the buyer's load: the next buyer is assigned other workers first.
@@ -797,9 +813,17 @@ export class ColonyPool {
   }
 
   /** The workers a buyer may be assigned: those with a free slot, or, when all are busy, the busy ones (requests wait for a slot). */
-  private assignable(service: string): ConnectedWorker[] {
-    const free = this.rankedWorkers(service, true);
-    return free.length > 0 ? free : this.rankedWorkers(service, true, true);
+  private assignable(service: string, eligible: (worker: ConnectedWorker) => boolean): ConnectedWorker[] {
+    const free = this.rankedWorkers(service, true).filter(eligible);
+    return free.length > 0 ? free : this.rankedWorkers(service, true, true).filter(eligible);
+  }
+
+  /** Whether `worker` is one the buyer's assignment policy accepts (what the pool can see of it). */
+  private meetsPolicy(worker: ConnectedWorker, policy: AssignPolicy): boolean {
+    if (policy.workers && !policy.workers.has(worker.address)) return false;
+    if (policy.teamIds && !(worker.attestation?.teamId && policy.teamIds.has(worker.attestation.teamId))) return false;
+    if (policy.appleVerifiedBoundMacs && !this.boundMacAppleVerified(worker)) return false;
+    return true;
   }
 
   /** Every worker that could take a request for `service` now (or, with `busyToo`, once it has a slot), best-ranked first. */
