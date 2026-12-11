@@ -177,6 +177,13 @@ enum DeviceEnrollment {
         guard sharing, let enrolled, let joined else { return false }
         return same(enrolled, joined)
     }
+
+    /// As `shares(sharing:enrolled:joined:)`, on a connection whose handshake ended at `connected`
+    /// (PoolSocket.endpoint): only one to the enrolled endpoint itself gets the identifiers.
+    static func shares(sharing: Bool, enrolled: URL?, joined: URL?, connected: URL?) -> Bool {
+        guard shares(sharing: sharing, enrolled: enrolled, joined: joined), let enrolled, let connected else { return false }
+        return same(enrolled, connected)
+    }
 }
 
 /// The owner's sharing switch, kept in the data directory: a Mac switched to Paused stays paused

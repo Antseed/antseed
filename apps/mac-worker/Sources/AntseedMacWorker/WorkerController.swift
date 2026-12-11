@@ -438,9 +438,10 @@ final class WorkerController: ObservableObject {
     }
 
     /// The Mac's serial number and hardware UUID, only once it is enrolled for Apple device verification,
-    /// and only to the pool it enrolled with (DeviceEnrollment).
-    private var attestedDevice: (serial: String?, udid: String?)? {
-        DeviceEnrollment.shares(sharing: config.shareDeviceIdentity, enrolled: deviceVerificationPool, joined: poolURL) ? Protection.device : nil
+    /// and only to the pool it enrolled with (DeviceEnrollment), on a connection to that endpoint itself.
+    private func attestedDevice(on connection: URLSessionWebSocketTask?) -> (serial: String?, udid: String?)? {
+        DeviceEnrollment.shares(sharing: config.shareDeviceIdentity, enrolled: deviceVerificationPool, joined: poolURL,
+                                connected: connection.flatMap(PoolSocket.endpoint)) ? Protection.device : nil
     }
 
     /// Device verification is on, but the pool joined now isn't the enrolled one: it gets no identifier
@@ -731,8 +732,7 @@ final class WorkerController: ObservableObject {
         // With none enrolled yet, the first pool joined with device verification on is.
         enrollDevice(poolURL, consent: false)
         status = .connecting
-        let task = URLSession.shared.webSocketTask(with: poolURL)
-        task.maximumMessageSize = 16 * 1024 * 1024
+        let task = PoolSocket.open(poolURL)
         socket = task
         liveness = PoolLiveness()
         task.resume()
@@ -866,7 +866,7 @@ final class WorkerController: ObservableObject {
                         "certificate": try keys.ethereum.personalSign(WorkerE2E.keyCertificateMessage(pool: seller, keyHex: keyHex, expires: expires, attestationKeyHex: keys.attestationKeyHex)),
                         "attestationKey": keys.attestationKeyHex,
                     ],
-                    "attestation": try Protection.attest(protection, nonce: nonce, worker: address, keyHex: keyHex, signer: keys.attestation, models: attestedModels, device: attestedDevice),
+                    "attestation": try Protection.attest(protection, nonce: nonce, worker: address, keyHex: keyHex, signer: keys.attestation, models: attestedModels, device: attestedDevice(on: socket)),
                     "agent": "antseed-mac/0.1.0 (\(config.name))",
                 ])
             } catch {
@@ -903,7 +903,7 @@ final class WorkerController: ObservableObject {
         case "attest":
             guard let nonce = frame["nonce"] as? String else { return }
             guard refreshProtection() else { socket?.cancel(with: .goingAway, reason: nil); return }
-            if let attestation = try? Protection.attest(protection, nonce: nonce, worker: address, keyHex: keys.encryptionKeyHex, signer: keys.attestation, models: attestedModels, device: attestedDevice) {
+            if let attestation = try? Protection.attest(protection, nonce: nonce, worker: address, keyHex: keys.encryptionKeyHex, signer: keys.attestation, models: attestedModels, device: attestedDevice(on: socket)) {
                 send(["t": "attestation", "attestation": attestation])
             }
         case "cancel":
