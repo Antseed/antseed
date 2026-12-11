@@ -127,15 +127,20 @@ private final class ResumeOnce: @unchecked Sendable {
 /// ledger keeps each one's account, with the most its buyer signed to this Mac, until the channel has
 /// ended and what the pool finally credited there was checked against it. Each is read every
 /// `recheck` for `activeFor` after its close was seen, then every `reconcileEvery`, however long it
-/// takes to end; each pass reads at most `maxReads`, those read least recently first.
+/// takes to end. Open channels whose buyer signed this Mac payment the pool has yet to credit
+/// (`WorkerPaymentLedger.openChannels`) are read every `reconcileEvery` too: the pool can close one
+/// after its last request, with an older payment, and no request would show that. Each pass reads at
+/// most `maxReads`, those read least recently first.
 @MainActor
 final class ClosingChannels {
-    typealias Close = WorkerPaymentLedger.Closing
-    /// Whether `channel` has ended (no longer Active); throws when it couldn't be read.
-    typealias Read = @MainActor (_ channel: String, _ close: Close) async throws -> Bool
+    typealias Parties = WorkerPaymentLedger.Parties
+    /// What a read showed: still open, its buyer requested a timeout close, or it ended (no longer Active).
+    enum State { case open, closing, ended }
+    /// `channel`'s state, read with `parties`; throws when it couldn't be read.
+    typealias Read = @MainActor (_ channel: String, _ parties: Parties) async throws -> State
     /// Check what the pool finally credited this Mac on the ended `channel` against `trusted`; false
     /// when that couldn't be read, so the account stays for the next pass.
-    typealias FinalCheck = @MainActor (_ channel: String, _ trusted: UInt64, _ close: Close) async -> Bool
+    typealias FinalCheck = @MainActor (_ channel: String, _ trusted: UInt64, _ parties: Parties) async -> Bool
 
     private let ledger: WorkerPaymentLedger
     private let recheck: Duration
@@ -148,7 +153,7 @@ final class ClosingChannels {
     private var loop: Task<Void, Never>?
     /// Channels whose final credit is being checked now.
     private var finishing: Set<String> = []
-    /// When each channel was last read.
+    /// When each watched channel was last read.
     private var lastRead: [String: Date] = [:]
 
     init(ledger: WorkerPaymentLedger, recheck: Duration = .seconds(60), activeFor: TimeInterval = 24 * 3600,
@@ -167,19 +172,19 @@ final class ClosingChannels {
     /// `channel`'s buyer requested a timeout close, or it ended (`ended`): it serves nothing more, and
     /// its account stays until it ended and its final credit was checked. A channel this Mac has no
     /// account on has nothing to check.
-    func watch(_ channel: String, buyer: String, pool: String, channels: String, ended: Bool) {
+    func watch(_ channel: String, parties: Parties, ended: Bool) {
         let key = channel.lowercased()
-        guard ledger.closing(channel: key, buyer: buyer, pool: pool, channels: channels) else { return }
+        guard ledger.closing(channel: key, parties: parties) else { return }
         if ended, let close = ledger.closingChannels.first(where: { $0.channel == key })?.close {
-            Task { await finish(key, close) }
+            Task { await finish(key, close.parties) }
         }
         start()
     }
 
-    /// Read the ledger's closing channels every `recheck` while there are any, those kept from an
-    /// earlier run included.
+    /// Read the ledger's closing channels, and open ones with uncredited payment, every `recheck` while
+    /// there are any, those kept from an earlier run included.
     func start() {
-        guard loop == nil, !ledger.closingChannels.isEmpty else { return }
+        guard loop == nil, !ledger.closingChannels.isEmpty || !ledger.openChannels.isEmpty else { return }
         let recheck = self.recheck
         loop = Task { [weak self] in
             while !Task.isCancelled {
@@ -198,30 +203,43 @@ final class ClosingChannels {
         loop = nil
     }
 
-    /// One pass over the closing channels; false once none is left.
+    /// One pass over the watched channels; false once none is left. A closing one is due every pass for
+    /// `activeFor` after its close was seen, then every `reconcileEvery`; an open one every `reconcileEvery`.
     @discardableResult
     func pass() async -> Bool {
         let closing = ledger.closingChannels
-        guard !closing.isEmpty else { return false }
+        let open = ledger.openChannels
+        guard !closing.isEmpty || !open.isEmpty else { return false }
         let now = self.now()
-        let due = closing.filter { entry in
+        var due: [(channel: String, parties: Parties)] = closing.filter { entry in
             guard !finishing.contains(entry.channel) else { return false }
             guard let last = lastRead[entry.channel], now.timeIntervalSince1970 - entry.close.since >= activeFor else { return true }
             return now.timeIntervalSince(last) >= reconcileEvery
+        }.map { ($0.channel, $0.close.parties) }
+        due += open.filter { entry in
+            guard !finishing.contains(entry.channel) else { return false }
+            guard let last = lastRead[entry.channel] else { return true }
+            return now.timeIntervalSince(last) >= reconcileEvery
         }
-        // Least recently read first (never read first of all, oldest close first), so channels past the
-        // per-pass limit take their turn instead of the same ones being read every pass.
-        .enumerated().sorted { a, b in
+        // Forget when channels the ledger no longer watches (forgotten, credited, or evicted) were read.
+        let watched = Set(closing.map(\.channel) + open.map(\.channel))
+        lastRead = lastRead.filter { watched.contains($0.key) }
+        // Least recently read first (never read first of all, closing before open, oldest close first), so
+        // channels past the per-pass limit take their turn instead of the same ones being read every pass.
+        let reads = due.enumerated().sorted { a, b in
             let (left, right) = (lastRead[a.element.channel] ?? .distantPast, lastRead[b.element.channel] ?? .distantPast)
             return left == right ? a.offset < b.offset : left < right
         }
         .prefix(maxReads).map(\.element)
-        for entry in due { lastRead[entry.channel] = now }
+        for entry in reads { lastRead[entry.channel] = now }
         await withTaskGroup(of: Void.self) { group in
-            for (channel, close) in due {
+            for (channel, parties) in reads {
                 group.addTask { @MainActor in
-                    guard (try? await self.read(channel, close)) == true else { return }
-                    await self.finish(channel, close)
+                    guard let state = try? await self.read(channel, parties), state != .open else { return }
+                    // An open channel seen closing is kept from now on as one (and one that ended is checked now).
+                    guard self.ledger.closing(channel: channel, parties: parties), state == .ended,
+                          let close = self.ledger.closingChannels.first(where: { $0.channel == channel })?.close else { return }
+                    await self.finish(channel, close.parties)
                 }
             }
         }
@@ -230,11 +248,11 @@ final class ClosingChannels {
 
     /// The closing `channel` ended: check its final credit, then forget its account (no old payment can
     /// be replayed on it). When the credit can't be read the account stays, read again by a later pass.
-    private func finish(_ channel: String, _ close: Close) async {
+    private func finish(_ channel: String, _ parties: Parties) async {
         guard finishing.insert(channel).inserted else { return }
         defer { finishing.remove(channel) }
         let trusted = ledger.trusted(channel: channel)
-        if trusted > 0, await !finalCheck(channel, trusted, close) { return }
+        if trusted > 0, await !finalCheck(channel, trusted, parties) { return }
         ledger.forget(channel: channel)
         lastRead[channel] = nil
     }

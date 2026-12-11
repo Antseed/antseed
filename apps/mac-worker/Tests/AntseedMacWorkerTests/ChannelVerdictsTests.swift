@@ -157,13 +157,14 @@ final class ClosingChannelsTests: XCTestCase {
     private let buyer = "0x70997970c51812dc3a010c7d01b50e0d17dc79c8"
     private let pool = "0x00000000000000000000000000000000000000aa"
     private let channels = "0x3000000000000000000000000000000000000003"
+    private var parties: WorkerPaymentLedger.Parties { .init(buyer: buyer, pool: pool, channels: channels) }
 
     /// A ledger with 9 000 signed to this Mac on `channel`, saved to `file` when one is given.
     private func ledger(_ file: URL?, now: @escaping () -> Date) -> WorkerPaymentLedger {
         let ledger = WorkerPaymentLedger(file: file, now: now)
-        XCTAssertNil(ledger.admit(channel: channel, attributed: 0))
+        XCTAssertNil(ledger.admit(channel: channel, parties: parties, attributed: 0))
         ledger.served(channel: channel, cost: 9_000)
-        XCTAssertNil(ledger.admit(channel: channel, attributed: 9_000, cumulative: 10_000))
+        XCTAssertNil(ledger.admit(channel: channel, parties: parties, attributed: 9_000, cumulative: 10_000))
         ledger.released(channel: channel)
         return ledger
     }
@@ -179,16 +180,16 @@ final class ClosingChannelsTests: XCTestCase {
         var checked: [UInt64] = []
         let watch = ClosingChannels(ledger: ledger, recheck: .seconds(3600), now: { now }, read: { _, _ in
             reads += 1
-            return ended
+            return ended ? .ended : .closing
         }, finalCheck: { _, trusted, close in
             XCTAssertEqual(close.pool, self.pool)
             guard creditReadable else { return false }
             checked.append(trusted)
             return true
         })
-        watch.watch(channel, buyer: buyer, pool: pool, channels: channels, ended: false)
+        watch.watch(channel, parties: parties, ended: false)
         defer { watch.stop() }
-        XCTAssertEqual(ledger.admit(channel: channel, attributed: 9_000), "This channel's buyer requested its close; it takes no more requests")
+        XCTAssertEqual(ledger.admit(channel: channel, parties: parties, attributed: 9_000), "This channel's buyer requested its close; it takes no more requests")
         // Still closing after a day: kept, and read once an hour from then on.
         now += 24 * 3600
         await watch.pass()
@@ -215,12 +216,12 @@ final class ClosingChannelsTests: XCTestCase {
     func testResumesAChannelWhoseClosePendedAcrossARestart() async {
         let file = FileManager.default.temporaryDirectory.appendingPathComponent("payments-\(UUID().uuidString).json")
         defer { try? FileManager.default.removeItem(at: file) }
-        ledger(file, now: Date.init).closing(channel: channel, buyer: buyer, pool: pool, channels: channels)
+        ledger(file, now: Date.init).closing(channel: channel, parties: parties)
         let restarted = WorkerPaymentLedger(file: file)
         var checked: [UInt64] = []
         let watch = ClosingChannels(ledger: restarted, recheck: .milliseconds(20), read: { _, close in
             XCTAssertEqual(close.buyer, self.buyer)
-            return true
+            return .ended
         }, finalCheck: { _, trusted, close in
             // The final check reads credit on the Channels contract saved with the close, not on one a
             // buyer request since the restart would set up.
@@ -249,12 +250,12 @@ final class ClosingChannelsTests: XCTestCase {
         let ledger = ledger(nil, now: Date.init)
         var confirmed = false
         var checks = 0
-        let watch = ClosingChannels(ledger: ledger, read: { _, _ in true }, finalCheck: { _, _, close in
+        let watch = ClosingChannels(ledger: ledger, read: { _, _ in .ended }, finalCheck: { _, _, close in
             checks += 1
             return WorkerPayment.creditScope(confirmed ? close.channels : nil, channels: close.channels) != .unknown
         })
         defer { watch.stop() }
-        watch.watch(channel, buyer: buyer, pool: pool, channels: channels, ended: false)
+        watch.watch(channel, parties: parties, ended: false)
         await watch.pass()
         XCTAssertEqual(checks, 1)
         XCTAssertEqual(ledger.closingChannels.count, 1, "kept for the next pass")
@@ -270,18 +271,18 @@ final class ClosingChannelsTests: XCTestCase {
         let ledger = WorkerPaymentLedger(now: { now })
         let ids = (1...5).map { "0x" + String(format: "%064x", $0) }
         for id in ids {
-            XCTAssertNil(ledger.admit(channel: id, attributed: 0))
+            XCTAssertNil(ledger.admit(channel: id, parties: parties, attributed: 0))
             ledger.served(channel: id, cost: 9_000)
-            XCTAssertNil(ledger.admit(channel: id, attributed: 9_000, cumulative: 10_000))
+            XCTAssertNil(ledger.admit(channel: id, parties: parties, attributed: 9_000, cumulative: 10_000))
             ledger.released(channel: id)
-            ledger.closing(channel: id, buyer: buyer, pool: pool, channels: channels)
+            ledger.closing(channel: id, parties: parties)
             now += 1
         }
         let newest = ids.last!
         var read: [String] = []
         let watch = ClosingChannels(ledger: ledger, recheck: .seconds(3600), maxReads: 2, now: { now }, read: { channel, _ in
             read.append(channel)
-            return channel == newest
+            return channel == newest ? .ended : .closing
         }, finalCheck: { _, _, _ in true })
         defer { watch.stop() }
         for _ in 0..<3 { await watch.pass() }
@@ -293,14 +294,167 @@ final class ClosingChannelsTests: XCTestCase {
     func testAnEndedChannelIsCheckedAtOnceAndOneWithoutAnAccountIsNotKept() async {
         let ledger = ledger(nil, now: Date.init)
         var checked: [UInt64] = []
-        let watch = ClosingChannels(ledger: ledger, read: { _, _ in XCTFail("an ended channel needs no read"); return true },
+        let watch = ClosingChannels(ledger: ledger, read: { _, _ in XCTFail("an ended channel needs no read"); return .ended },
                                     finalCheck: { _, trusted, _ in checked.append(trusted); return true })
         defer { watch.stop() }
-        watch.watch("0x" + String(repeating: "cd", count: 32), buyer: buyer, pool: pool, channels: channels, ended: true)
+        watch.watch("0x" + String(repeating: "cd", count: 32), parties: parties, ended: true)
         XCTAssertTrue(ledger.closingChannels.isEmpty)
-        watch.watch(channel, buyer: buyer, pool: pool, channels: channels, ended: true)
+        watch.watch(channel, parties: parties, ended: true)
         for _ in 0..<100 where !ledger.closingChannels.isEmpty { try? await Task.sleep(nanoseconds: 10_000_000) }
         XCTAssertEqual(checked, [9_000])
         XCTAssertTrue(ledger.closingChannels.isEmpty)
+    }
+
+    /// A channel paid by its buyer whose pool closes it after its last request, with no further request to
+    /// show that: read once an hour, kept as closing once its close is seen, and given its final check.
+    func testAPaidChannelThatEndsAfterItsLastRequestGetsItsFinalCheck() async {
+        var now = Date(timeIntervalSince1970: 1_000_000)
+        let ledger = ledger(nil, now: { now })
+        XCTAssertEqual(ledger.openChannels.map(\.channel), [channel])
+        XCTAssertEqual(ledger.openChannels.first?.parties, parties)
+        var state = ClosingChannels.State.open
+        var reads = 0
+        var checked: [UInt64] = []
+        let watch = ClosingChannels(ledger: ledger, recheck: .seconds(3600), now: { now }, read: { _, parties in
+            XCTAssertEqual(parties, self.parties)
+            reads += 1
+            return state
+        }, finalCheck: { _, trusted, parties in
+            XCTAssertEqual(parties, self.parties)
+            checked.append(trusted)
+            return true
+        })
+        defer { watch.stop() }
+        await watch.pass()
+        await watch.pass()
+        XCTAssertEqual(reads, 1, "an open channel is read once an hour")
+        XCTAssertTrue(ledger.closingChannels.isEmpty)
+        // Its buyer requests a timeout close: kept as closing from then on, read every pass.
+        state = .closing
+        now += 3600
+        await watch.pass()
+        XCTAssertEqual(reads, 2)
+        XCTAssertEqual(ledger.closingChannels.map(\.channel), [channel])
+        XCTAssertEqual(ledger.closingChannels.first?.close.parties, parties)
+        XCTAssertTrue(ledger.openChannels.isEmpty)
+        XCTAssertEqual(ledger.admit(channel: channel, parties: parties, attributed: 9_000), "This channel's buyer requested its close; it takes no more requests")
+        // The pool closes it with an older payment: checked against what the buyer signed, then forgotten.
+        state = .ended
+        await watch.pass()
+        XCTAssertEqual(reads, 3)
+        XCTAssertEqual(checked, [9_000])
+        XCTAssertTrue(ledger.closingChannels.isEmpty)
+        XCTAssertEqual(ledger.trusted(channel: channel), 0)
+        let more = await watch.pass()
+        XCTAssertFalse(more)
+    }
+
+    /// The parties are saved with the account, so a channel paid in an earlier run is read after a restart.
+    func testWatchesAPaidChannelSavedByAnEarlierRunAfterARestart() async {
+        let file = FileManager.default.temporaryDirectory.appendingPathComponent("payments-\(UUID().uuidString).json")
+        defer { try? FileManager.default.removeItem(at: file) }
+        _ = ledger(file, now: Date.init)
+        let restarted = WorkerPaymentLedger(file: file)
+        XCTAssertEqual(restarted.openChannels.first?.parties, parties)
+        var checked: [UInt64] = []
+        let watch = ClosingChannels(ledger: restarted, recheck: .milliseconds(20), read: { _, parties in
+            XCTAssertEqual(parties, self.parties)
+            return .ended
+        }, finalCheck: { _, trusted, parties in
+            XCTAssertEqual(parties, self.parties)
+            checked.append(trusted)
+            return true
+        })
+        watch.start()
+        defer { watch.stop() }
+        for _ in 0..<100 where restarted.trusted(channel: channel) > 0 { try? await Task.sleep(nanoseconds: 20_000_000) }
+        XCTAssertEqual(checked, [9_000])
+        XCTAssertTrue(WorkerPaymentLedger(file: file).openChannels.isEmpty)
+    }
+
+    /// A channel the pool credited all its buyer signed to this Mac has nothing to check: it is not read.
+    /// Once credited, when it was last read is forgotten, so new uncredited payment there is read at once.
+    func testAFullyCreditedChannelIsLeftAlone() async {
+        let now = Date(timeIntervalSince1970: 1_000_000)
+        let ledger = WorkerPaymentLedger(now: { now })
+        XCTAssertNil(ledger.admit(channel: channel, parties: parties, attributed: 9_000, cumulative: 10_000, credited: 9_000))
+        ledger.released(channel: channel)
+        XCTAssertTrue(ledger.openChannels.isEmpty)
+        var read: [String] = []
+        let watch = ClosingChannels(ledger: ledger, recheck: .seconds(3600), now: { now }, read: { channel, _ in
+            read.append(channel)
+            return .open
+        }, finalCheck: { _, _, _ in XCTFail("an open channel has no final check"); return true })
+        defer { watch.stop() }
+        let any = await watch.pass()
+        XCTAssertFalse(any)
+        watch.start()
+        XCTAssertTrue(read.isEmpty)
+
+        // Two paid channels are read; one is then credited in full and drops out.
+        let other = "0x" + String(repeating: "cd", count: 32)
+        for id in [channel, other] {
+            ledger.served(channel: id, cost: 9_000)
+            XCTAssertNil(ledger.admit(channel: id, parties: parties, attributed: id == channel ? 18_000 : 9_000, cumulative: 20_000, credited: 9_000 * (id == channel ? 1 : 0)))
+            ledger.released(channel: id)
+        }
+        XCTAssertEqual(ledger.openChannels.map(\.channel), [channel, other])
+        await watch.pass()
+        XCTAssertEqual(read, [channel, other])
+        ledger.reconcile(channel: other, settled: 20_000, credited: 9_000)
+        XCTAssertEqual(ledger.openChannels.map(\.channel), [channel])
+        await watch.pass()
+        XCTAssertEqual(read, [channel, other], "neither is due again within the hour")
+        // New payment the pool has yet to credit: read at once, its earlier read forgotten.
+        ledger.served(channel: other, cost: 9_000)
+        XCTAssertNil(ledger.admit(channel: other, parties: parties, attributed: 18_000, cumulative: 30_000, credited: 9_000))
+        ledger.released(channel: other)
+        await watch.pass()
+        XCTAssertEqual(read, [channel, other, other])
+    }
+
+    /// Open and closing channels share each pass's read budget: those read least recently first, closing
+    /// before open when equal, and an open one again only an hour after its last read.
+    func testOpenAndClosingChannelsShareTheRotatingReadBudget() async {
+        var now = Date(timeIntervalSince1970: 1_000_000)
+        let ledger = WorkerPaymentLedger(now: { now })
+        let ids = (1...6).map { "0x" + String(format: "%064x", $0) }
+        let (closingIds, openIds) = (Array(ids.prefix(3)), Array(ids.suffix(3)))
+        for id in openIds + closingIds {
+            XCTAssertNil(ledger.admit(channel: id, parties: parties, attributed: 0))
+            ledger.served(channel: id, cost: 9_000)
+            XCTAssertNil(ledger.admit(channel: id, parties: parties, attributed: 9_000, cumulative: 10_000))
+            ledger.released(channel: id)
+        }
+        for id in closingIds {
+            ledger.closing(channel: id, parties: parties)
+            now += 1
+        }
+        var read: [String] = []
+        let watch = ClosingChannels(ledger: ledger, recheck: .seconds(3600), maxReads: 2, now: { now }, read: { channel, _ in
+            read.append(channel)
+            return closingIds.contains(channel) ? .closing : .open
+        }, finalCheck: { _, _, _ in XCTFail("nothing ended"); return true })
+        defer { watch.stop() }
+        var passes: [[String]] = []
+        for _ in 0..<4 {
+            now += 1
+            read = []
+            await watch.pass()
+            passes.append(read)
+        }
+        XCTAssertEqual(passes, [
+            Array(closingIds.prefix(2)),
+            [closingIds[2], openIds[0]],
+            Array(openIds.suffix(2)),
+            Array(closingIds.prefix(2)),
+        ])
+        // An hour on, the open ones are due again, behind the closing one read least recently.
+        now += 3600
+        read = []
+        await watch.pass()
+        XCTAssertEqual(read, [closingIds[2], openIds[0]])
+        XCTAssertEqual(ledger.closingChannels.count, 3)
+        XCTAssertEqual(ledger.openChannels.count, 3)
     }
 }

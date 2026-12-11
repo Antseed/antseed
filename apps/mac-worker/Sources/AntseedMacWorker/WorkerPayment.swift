@@ -248,6 +248,20 @@ final class WorkerPaymentLedger {
         var attributed: UInt64
     }
 
+    /// What a channel is read on-chain with: its buyer and pool seller, and the Channels contract it was
+    /// verified on (all lowercase). The node worker's ChannelParties.
+    struct Parties: Codable, Equatable {
+        var buyer: String
+        var pool: String
+        var channels: String
+
+        init(buyer: String, pool: String, channels: String) {
+            self.buyer = buyer.lowercased()
+            self.pool = pool.lowercased()
+            self.channels = channels.lowercased()
+        }
+    }
+
     /// A channel whose buyer requested a timeout close (or that ended), kept until its final credit was
     /// checked: the buyer, pool and Channels contract to read it with, and when the close was first seen
     /// (unix seconds). The node worker's ClosingChannel.
@@ -256,6 +270,8 @@ final class WorkerPaymentLedger {
         var pool: String
         var channels: String
         var since: Double
+
+        var parties: Parties { Parties(buyer: buyer, pool: pool, channels: channels) }
     }
 
     struct Account: Codable {
@@ -282,8 +298,10 @@ final class WorkerPaymentLedger {
         /// Its buyer requested a timeout close: it takes no more requests, and is kept (saved too) until the
         /// channel ended and its final credit was checked.
         var closing: Closing?
+        /// Who to read the channel with, to see it end even when no later request comes (`openChannels`).
+        var parties: Parties
 
-        enum CodingKeys: String, CodingKey { case paid, credited, owed, settledCost, provisional, checkpoints, interrupted, closing }
+        enum CodingKeys: String, CodingKey { case paid, credited, owed, settledCost, provisional, checkpoints, interrupted, closing, parties }
     }
 
     private struct Snapshot: Codable {
@@ -316,8 +334,8 @@ final class WorkerPaymentLedger {
     /// attributes `attributed` to this worker, where the pool contract has credited this worker `credited`,
     /// may be served; else why not. What the contract credited counts however old the request's payment
     /// is: the buyer signs before the pool picks a worker, so a request can carry an older payment than
-    /// the one the pool has since settled.
-    func admit(channel: String, attributed: UInt64, cumulative: UInt64 = 0, credited: UInt64 = 0) -> String? {
+    /// the one the pool has since settled. `parties` are kept to read the channel with (`openChannels`).
+    func admit(channel: String, parties: Parties, attributed: UInt64, cumulative: UInt64 = 0, credited: UInt64 = 0) -> String? {
         let key = channel.lowercased()
         var account: Account
         if let existing = accounts[key] {
@@ -330,8 +348,9 @@ final class WorkerPaymentLedger {
             // A channel this worker no longer remembers: what its payment already attributes, or the
             // contract credited, paid for answers served before, never for new ones.
             let covered = max(attributed, credited)
-            account = Account(paid: covered, credited: credited, settledCost: covered)
+            account = Account(paid: covered, credited: credited, settledCost: covered, parties: parties)
         }
+        account.parties = parties
         order.append(key)
         defer { save() }
         guard account.closing == nil else {
@@ -383,16 +402,16 @@ final class WorkerPaymentLedger {
         save()
     }
 
-    /// `channel`'s buyer (`buyer`, with `pool` on the Channels contract `channels`) requested a timeout
-    /// close, or the channel ended: it takes no more requests, but its account stays (never evicted, and
-    /// saved) until `forget`, once the channel ended and its final credit was checked against what was
-    /// signed. Returns whether this worker has an account there.
+    /// `channel`'s buyer (read with `parties`) requested a timeout close, or the channel ended: it takes
+    /// no more requests, but its account stays (never evicted, and saved) until `forget`, once the channel
+    /// ended and its final credit was checked against what was signed. Returns whether this worker has an
+    /// account there.
     @discardableResult
-    func closing(channel: String, buyer: String, pool: String, channels: String) -> Bool {
+    func closing(channel: String, parties: Parties) -> Bool {
         let key = channel.lowercased()
         guard var account = accounts[key] else { return false }
         if account.closing == nil {
-            account.closing = Closing(buyer: buyer.lowercased(), pool: pool.lowercased(), channels: channels.lowercased(),
+            account.closing = Closing(buyer: parties.buyer, pool: parties.pool, channels: parties.channels,
                                       since: now().timeIntervalSince1970)
             accounts[key] = account
             save()
@@ -403,6 +422,17 @@ final class WorkerPaymentLedger {
     /// The channels kept until their close finishes (`closing`), oldest first.
     var closingChannels: [(channel: String, close: Closing)] {
         accounts.compactMap { key, account in account.closing.map { (key, $0) } }.sorted { $0.close.since < $1.close.since }
+    }
+
+    /// The channels not (yet) seen closing whose buyers signed this worker more than the pool contract was
+    /// seen crediting it, with their parties, least recently used first: a channel can end after its last
+    /// request, so a worker reads these too, to check their final credit (see `closing`) when no further
+    /// request comes. The node worker's openChannels.
+    var openChannels: [(channel: String, parties: Parties)] {
+        order.compactMap { key in
+            guard let account = accounts[key], account.closing == nil, account.paid > account.credited else { return nil }
+            return (key, account.parties)
+        }
     }
 
     /// The most a buyer-signed payment on `channel` attributed to this worker (0 when none).

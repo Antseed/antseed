@@ -177,13 +177,15 @@ final class WorkerController: ObservableObject {
     private lazy var payments = WorkerPaymentLedger(file: config.dataDirectory.appendingPathComponent("payments.json"))
     /// Answers sent whole, owed once the pool says their buyer took them.
     private lazy var deliveries = AnswerDeliveries(ledger: payments)
-    /// Channels whose buyer requested a timeout close, read until they end and their final credit was checked.
-    private lazy var closingChannels = ClosingChannels(ledger: payments, read: { [weak self] channel, close in
+    /// Channels whose buyer requested a timeout close, read until they end and their final credit was checked,
+    /// and open ones with signed payment the pool has yet to credit, read for their end.
+    private lazy var closingChannels = ClosingChannels(ledger: payments, read: { [weak self] channel, parties in
         guard let self else { throw CancellationError() }
-        return try await Chain(rpcURLs: self.config.rpcURLs, timeout: 2)
-            .channelState(channel: channel, buyer: close.buyer, pool: close.pool, channels: close.channels).ended
-    }, finalCheck: { [weak self] channel, trusted, close in
-        await self?.checkClosedChannel(channel, trusted: trusted, close: close) ?? false
+        let state = try await Chain(rpcURLs: self.config.rpcURLs, timeout: 2)
+            .channelState(channel: channel, buyer: parties.buyer, pool: parties.pool, channels: parties.channels)
+        return state.ended ? .ended : state.closed ? .closing : .open
+    }, finalCheck: { [weak self] channel, trusted, parties in
+        await self?.checkClosedChannel(channel, trusted: trusted, parties: parties) ?? false
     })
     /// On-chain channel checks (when an RPC is set), each read bounded so a slow RPC can't hold a request.
     /// Its verdicts are for `verdictsSeller` only: a challenge naming another pool seller starts a fresh one,
@@ -201,7 +203,7 @@ final class WorkerController: ObservableObject {
                 self.channelDeposits[channel.lowercased()] = state.deposit
             }
             if state.closed {
-                self.closingChannels.watch(channel, buyer: buyer, pool: pool, channels: trusted, ended: state.ended)
+                self.closingChannels.watch(channel, parties: .init(buyer: buyer, pool: pool, channels: trusted), ended: state.ended)
             }
             return state.belongs
         }
@@ -298,7 +300,7 @@ final class WorkerController: ObservableObject {
         terminationSignal.resume()
         log("Antseed Colony \(config.name) · payout address \(address)")
         mac.start()
-        // Channels whose close was pending when the app last quit are still read until they end.
+        // Channels whose close was pending, or with payment uncredited, when the app last quit are still read until they end.
         closingChannels.start()
         startPolling()
         if localAPI.enabled { startLocalAPI() }
@@ -954,17 +956,17 @@ final class WorkerController: ObservableObject {
     /// at least that, so a shortfall means it settled an older payment and closed without the newer
     /// one. The pool's seller can still pay it from what the channel holds until that is released
     /// (WorkerPayment.closedChannelNote); this Mac sends no transaction. The figures must be for the
-    /// Channels contract saved with the close (`close.channels`), so the check needs nothing a buyer
+    /// Channels contract saved with the close (`parties.channels`), so the check needs nothing a buyer
     /// request sets up and holds after a restart. Returns whether the check ran (false when the credit
     /// could not be read, or not known to be for that contract).
-    private func checkClosedChannel(_ channel: String, trusted: UInt64, close: ClosingChannels.Close) async -> Bool {
+    private func checkClosedChannel(_ channel: String, trusted: UInt64, parties: ClosingChannels.Parties) async -> Bool {
         let rpcURLs = config.rpcURLs
         guard !rpcURLs.isEmpty else { return true }
-        let pool = close.pool
+        let pool = parties.pool
         do {
             let chain = Chain(rpcURLs: rpcURLs, timeout: 2)
             guard let credit = try await chain.poolCredit(channel: channel, worker: address, pool: pool) else { return true }
-            switch WorkerPayment.creditScope(credit.channels, channels: close.channels) {
+            switch WorkerPayment.creditScope(credit.channels, channels: parties.channels) {
             case .unknown:
                 log("could not read which Channels contract the pool settles on for closed channel \(channel.prefix(18))…; checking its credit again later")
                 return false
@@ -1149,9 +1151,13 @@ final class WorkerController: ObservableObject {
             case .success(let counted): paid = counted
             case .failure(let refusal): return fail(id, refusal.message)
             }
-            if let refused = payments.admit(channel: channel, attributed: paid.attributed, cumulative: paid.cumulative, credited: paid.credited) {
+            guard let pool = poolSeller, let trusted = trustedChannels else { return fail(id, "Not joined to a pool yet; retry shortly") }
+            // The parties let the channel be read for its end even when no further request comes (ClosingChannels).
+            if let refused = payments.admit(channel: channel, parties: .init(buyer: buyer, pool: pool, channels: trusted),
+                                            attributed: paid.attributed, cumulative: paid.cumulative, credited: paid.credited) {
                 return fail(id, refused)
             }
+            closingChannels.start()
             if let binding = sealed.binding, let expires = sealed.expires,
                let refused = gate.claimOnce(binding: binding, expires: Date(timeIntervalSince1970: TimeInterval(expires))) {
                 payments.released(channel: channel)
