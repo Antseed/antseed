@@ -213,16 +213,16 @@ contract AntseedColonyPoolEmissionsV2Test is ColonyPoolStackBase {
         vm.warp(block.timestamp + EPOCH_DURATION);
 
         vm.expectRevert(AntseedColonyPool.EmissionsLocked.selector);
-        pool.claimEpochEmissions(_epochs1(e0));
+        pool.claimEpochEmissions(address(emissions), _epochs1(e0));
         assertFalse(emissions.sellerEpochClaimed(address(pool), e0), "epoch still claimable upstream");
         assertEq(rewardsPool.lockedRewards(address(pool)), 0);
 
         // Once the policy lets the pool claim unlocked, the same epoch pays out.
         unlockPolicy.setSellerEligibility(address(pool), true);
-        pool.claimEpochEmissions(_epochs1(e0));
-        assertGt(pool.epochAnts(e0), 0);
+        pool.claimEpochEmissions(address(emissions), _epochs1(e0));
+        assertGt(pool.epochAnts(address(emissions), e0), 0);
         vm.prank(workerA);
-        pool.claimAnts(_epochs1(e0));
+        pool.claimAnts(address(emissions), _epochs1(e0));
         assertGt(ants.balanceOf(workerA), 0);
     }
 
@@ -245,12 +245,12 @@ contract AntseedColonyPoolEmissionsV2Test is ColonyPoolStackBase {
         antseedRegistry.setEmissions(address(successor));
         vm.warp(block.timestamp + EPOCH_DURATION);
 
-        pool.claimEpochEmissionsFrom(address(emissions), _epochs1(e0));
+        pool.claimEpochEmissions(address(emissions), _epochs1(e0));
         assertTrue(emissions.sellerEpochClaimed(address(pool), e0));
-        uint256 pot = pool.epochAnts(e0);
+        uint256 pot = pool.epochAnts(address(emissions), e0);
         assertGt(pot, 0);
         vm.prank(workerA);
-        pool.claimAnts(_epochs1(e0));
+        pool.claimAnts(address(emissions), _epochs1(e0));
         assertEq(ants.balanceOf(workerA), pot, "the only weighted account takes the whole pot");
     }
 }

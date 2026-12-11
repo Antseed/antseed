@@ -10,8 +10,8 @@ export interface ColonyPoolClientConfig {
 
 export const COLONY_POOL_ABI = [
   'function claimUsdc() external',
-  'function claimAnts(uint256[] epochs) external',
-  'function claimAntsFor(address worker, uint256[] epochs) external',
+  'function claimAnts(address emissions, uint256[] epochs) external',
+  'function claimAntsFor(address worker, address emissions, uint256[] epochs) external',
   'function claimOwedAnts() external',
   'function releaseHeld(bytes32 channelId) external',
   'function releaseHeldFrom(address channelsContract, bytes32 channelId) external',
@@ -20,8 +20,7 @@ export const COLONY_POOL_ABI = [
   'function heldReleaseAt(bytes32 channelId) external view returns (uint256)',
   'function HELD_CLAIM_WINDOW() external view returns (uint256)',
   'function payoutDigest(address worker, address payout, uint256 deadline) external view returns (bytes32)',
-  'function claimEpochEmissions(uint256[] epochs) external',
-  'function claimEpochEmissionsFrom(address emissions, uint256[] epochs) external',
+  'function claimEpochEmissions(address emissions, uint256[] epochs) external',
   'function emissionsSource(address emissions) external view returns (bool)',
   'function emissionsSourceCount() external view returns (uint256)',
   'function emissionsSourceAt(uint256 index) external view returns (address)',
@@ -30,13 +29,13 @@ export const COLONY_POOL_ABI = [
   'function epochUnpulled(address source, uint256 epoch) external view returns (bool)',
   'function setPayout(address worker, address payout, uint256 deadline, bytes signature) external',
   'function usdcBalance(address account) external view returns (uint256)',
-  'function pendingAnts(address account, uint256[] epochs) external view returns (uint256)',
+  'function pendingAnts(address account, address emissions, uint256[] epochs) external view returns (uint256)',
   'function antsOwed(address account) external view returns (uint256)',
   'function heldUnattributed(bytes32 channelId) external view returns (uint256 gross, uint256 net)',
   'function heldUnattributedFrom(address channelsContract, bytes32 channelId) external view returns (uint256 gross, uint256 net)',
-  'function epochAnts(uint256 epoch) external view returns (uint256)',
-  'function epochWeight(uint256 epoch, address account) external view returns (uint256)',
-  'function epochTotalWeight(uint256 epoch) external view returns (uint256)',
+  'function epochAnts(address emissions, uint256 epoch) external view returns (uint256)',
+  'function epochWeight(address emissions, uint256 epoch, address account) external view returns (uint256)',
+  'function epochTotalWeight(address emissions, uint256 epoch) external view returns (uint256)',
   'function operatorFeeBps() external view returns (uint256)',
   'function operatorFeeRecipient() external view returns (address)',
   'function remainderRecipient() external view returns (address)',
@@ -55,6 +54,7 @@ export const COLONY_POOL_ABI = [
   'error InvalidSignature()',
   'error NotOperator()',
   'error EmissionsNotPulled(address emissions, uint256 epoch)',
+  'error UnknownEmissionsSource()',
 ] as const;
 
 const POOL_ERRORS = new Interface(COLONY_POOL_ABI);

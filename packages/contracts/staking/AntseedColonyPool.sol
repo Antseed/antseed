@@ -88,21 +88,26 @@ interface IAntseedLockedSellerRewards {
  *         proceeds if needed. Unattributed proceeds are held for later tails
  *         (a buyer may sign headroom first and name the worker once it
  *         answered). An operator can also pay a buyer-signed tail from what a
- *         channel holds with `attributeHeld`, while it is open and for
- *         `HELD_CLAIM_WINDOW` after it ends, so a tail it could not settle
- *         (closed on an older auth, or at the reserve ceiling) is still paid.
- *         Leftovers go to `remainderRecipient` when
- *         that window has passed (`releaseHeld`), or when holding from more
- *         than `MAX_HELD_CHUNKS` reward epochs evicts the oldest chunk.
+ *         channel holds with `attributeHeld`, while it is open and, once it
+ *         ended, until what it holds is released, so a tail it could not
+ *         settle (closed on an older auth, or at the reserve ceiling) is
+ *         still paid. `HELD_CLAIM_WINDOW` after a channel ends, anyone may
+ *         release its leftovers to `remainderRecipient` (`releaseHeld`);
+ *         nothing moves until someone does. Holding from more than
+ *         `MAX_HELD_CHUNKS` reward epochs also releases the oldest chunk.
  *         Rounding residue with no unattributed units left is credited to it
  *         immediately. Everything is pull-based (`claimUsdc`).
  *
  *         ANTS: every USDC credit also adds weight for the emissions epoch
- *         that rewards the settlement: the current epoch, or the emissions
+ *         that rewards the settlement, under the emissions contract the
+ *         registry names then: the current epoch, or the emissions
  *         contract's `firstRewardedEpoch` when settling before it (the gate
- *         cutover). Once an epoch is finalized, anyone can pull the pool's
- *         seller emissions for it (`claimEpochEmissions`) and each account
- *         claims its weight-proportional share (`claimAnts`).
+ *         cutover). Weights, pulled ANTS and claims are kept per emissions
+ *         contract and epoch, since epoch N of one emissions contract has
+ *         nothing to do with epoch N of another. Once an epoch is finalized,
+ *         anyone can pull the pool's seller emissions for it from that
+ *         contract (`claimEpochEmissions`) and each account claims its
+ *         weight-proportional share (`claimAnts`).
  *
  *         Setup on the seller-pool stack: the owner mints the pool's agent
  *         (`registerAgent`, or transfers one to the pool) and binds it
@@ -134,9 +139,10 @@ contract AntseedColonyPool is AntseedSellerDelegation {
     ///         `remainderRecipient`, so settling, closing and releasing a
     ///         channel cost a bounded amount however long it stays open.
     uint256 public constant MAX_HELD_CHUNKS = 16;
-    /// @notice How long an operator can still pay buyer-signed tails from what a
-    ///         channel holds (`attributeHeld`) once the channel has ended,
-    ///         before `releaseHeld` can give it to `remainderRecipient`.
+    /// @notice How long after a channel ended `releaseHeld` refuses to give
+    ///         what it holds to `remainderRecipient`. Its end only makes the
+    ///         hold releasable: until someone releases it, an operator can
+    ///         still pay buyer-signed tails from it (`attributeHeld`).
     uint256 public constant HELD_CLAIM_WINDOW = 7 days;
 
     /// @notice Epoch of a credit made while no emissions epoch could be read
@@ -161,10 +167,11 @@ contract AntseedColonyPool is AntseedSellerDelegation {
 
     /// @dev Settled value no worker was attributed yet: `gross` channel units
     ///      and the `net` USDC they paid, from settlements in reward `epoch`
-    ///      (`NO_EPOCH` if there was none).
+    ///      of `emissions` (`NO_EPOCH` if there was none).
     struct HeldChunk {
         uint128 gross;
         uint128 net;
+        address emissions;
         uint256 epoch;
     }
 
@@ -180,12 +187,13 @@ contract AntseedColonyPool is AntseedSellerDelegation {
     }
 
     /// @dev One settlement being split: `delta` channel units paid `net` USDC in
-    ///      reward `epoch`. `fresh` (of its own delta) and `held` (from earlier
-    ///      settlements) are the units still unattributed; `creditedFresh` is
-    ///      the net credited from its own delta so far.
+    ///      reward `epoch` of `emissions`. `fresh` (of its own delta) and `held`
+    ///      (from earlier settlements) are the units still unattributed;
+    ///      `creditedFresh` is the net credited from its own delta so far.
     struct Settlement {
         bytes32 channelId;
         bytes32 key;
+        address emissions;
         uint256 epoch;
         uint256 delta;
         uint256 net;
@@ -206,11 +214,12 @@ contract AntseedColonyPool is AntseedSellerDelegation {
     mapping(bytes32 => uint256) internal _heldReleaseAt;
     /// @notice Net USDC held for channels' later tails (never swept as orphaned).
     uint256 public totalUsdcHeld;
-    /// @notice Per epoch, the weight of held USDC settled in it. It counts in
-    ///         `epochTotalWeight` from the settlement on, so that epoch's ANTS
-    ///         are reserved for it, and moves to whoever the USDC is credited
-    ///         to; nobody can claim it while it is held.
-    mapping(uint256 => uint256) public epochHeldWeight;
+    /// @notice Per emissions contract and epoch, the weight of held USDC
+    ///         settled in it. It counts in `epochTotalWeight` from the
+    ///         settlement on, so that epoch's ANTS are reserved for it, and
+    ///         moves to whoever the USDC is credited to; nobody can claim it
+    ///         while it is held.
+    mapping(address => mapping(uint256 => uint256)) public epochHeldWeight;
 
     /// @notice ANTS owed outright, not by epoch weight: the operator fee, and
     ///         the emissions of an epoch in which no USDC was credited (to the
@@ -237,16 +246,24 @@ contract AntseedColonyPool is AntseedSellerDelegation {
     uint256 public totalUsdcOwed;
 
     // ─── ANTS emissions ─────────────────────────────────────────────
-    mapping(uint256 => mapping(address => uint256)) public epochWeight;
-    mapping(uint256 => uint256) public epochTotalWeight;
-    /// @notice Net ANTS (after operator fee) pulled into the pool per epoch.
-    mapping(uint256 => uint256) public epochAnts;
-    mapping(uint256 => mapping(address => uint256)) public antsClaimed;
+    // Keyed by emissions contract, then epoch: weight credited under one
+    // contract only ever shares the ANTS pulled from that contract.
+    mapping(address => mapping(uint256 => mapping(address => uint256))) public epochWeight;
+    mapping(address => mapping(uint256 => uint256)) public epochTotalWeight;
+    /// @notice Net ANTS (after operator fee) pulled into the pool per emissions contract and epoch.
+    mapping(address => mapping(uint256 => uint256)) public epochAnts;
+    mapping(address => mapping(uint256 => mapping(address => uint256))) public antsClaimed;
+    /// @notice Whether `sweepAntsDust` took an epoch's rounding residue. Its
+    ///         shares then stay with their accounts on a payout change: a
+    ///         merged share can round up past the two it merged, which the
+    ///         epoch's swept ANTS no longer cover.
+    mapping(address => mapping(uint256 => bool)) public antsDustSwept;
 
     /// @notice Emissions contracts the registry named while this pool settled:
-    ///         the only ones it pulls seller emissions from
-    ///         (`claimEpochEmissionsFrom`), so an epoch earned before the
-    ///         registry switched emissions contracts can still be pulled.
+    ///         with the registry's current one, the only ones it pulls seller
+    ///         emissions from (`claimEpochEmissions`), so an epoch earned
+    ///         before the registry switched emissions contracts can still be
+    ///         pulled.
     mapping(address => bool) public emissionsSource;
     /// @dev Every `emissionsSource`, in the order the pool first settled
     ///      under it: an epoch it earned in stays findable after its pull
@@ -274,17 +291,22 @@ contract AntseedColonyPool is AntseedSellerDelegation {
         bytes32 indexed channelId, uint256 delta, uint256 netPayout, uint256 workerCount, bool tailValid
     );
     event WorkerCumulativeUpdated(bytes32 indexed channelId, address indexed worker, uint128 cumulativeAmount);
-    event UsdcCredited(address indexed account, bytes32 indexed channelId, uint256 indexed epoch, uint256 amount);
+    /// @dev The credit weighs in `epoch` of `emissions` (none when `epoch` is `NO_EPOCH`).
+    event UsdcCredited(
+        address indexed account, bytes32 indexed channelId, uint256 indexed epoch, address emissions, uint256 amount
+    );
     event UsdcClaimed(address indexed account, uint256 amount);
-    event EpochEmissionsClaimed(uint256 indexed epoch, uint256 antsAmount);
+    event EpochEmissionsClaimed(address indexed emissions, uint256 indexed epoch, uint256 antsAmount);
     /// @dev `to` is `account` itself, or its payout wallet (`claimAntsFor`).
-    event AntsClaimed(address indexed account, address indexed to, uint256[] epochs, uint256 amount);
+    event AntsClaimed(
+        address indexed account, address indexed to, address indexed emissions, uint256[] epochs, uint256 amount
+    );
     event OwedAntsClaimed(address indexed account, uint256 amount);
     event OrphanUsdcSwept(address indexed recipient, uint256 amount);
     event UnattributedHeld(bytes32 indexed channelId, uint256 gross, uint256 net);
     event HeldReleased(bytes32 indexed channelId, uint256 net);
     event HeldReleaseScheduled(bytes32 indexed channelId, uint256 releaseAt);
-    event AntsDustSwept(uint256 indexed epoch, uint256 amount);
+    event AntsDustSwept(address indexed emissions, uint256 indexed epoch, uint256 amount);
     event PayoutSet(address indexed worker, address indexed payout, uint256 nonce);
     event EarningsMoved(address indexed from, address indexed to, uint256 usdcAmount);
     event AgentRegistered(uint256 indexed agentId);
@@ -465,23 +487,18 @@ contract AntseedColonyPool is AntseedSellerDelegation {
         emit UsdcClaimed(msg.sender, amount);
     }
 
-    /// @notice Pull the pool's seller emissions for finalized `epochs` into
-    ///         this contract. Callable by anyone, and more than once per
-    ///         epoch (later pulls accumulate).
-    function claimEpochEmissions(uint256[] calldata epochs) external nonReentrant {
-        _claimEpochEmissions(registry.emissions(), epochs);
-    }
-
-    /// @notice `claimEpochEmissions` from `emissions`, an emissions contract
-    ///         the registry named while this pool settled (`emissionsSource`)
-    ///         and may since have replaced: rewards the pool earned there, by
-    ///         its own address, can only be pulled by the pool. Callable by anyone.
-    function claimEpochEmissionsFrom(address emissions, uint256[] calldata epochs) external nonReentrant {
-        if (!emissionsSource[emissions]) revert UnknownEmissionsSource();
-        _claimEpochEmissions(emissions, epochs);
-    }
-
-    function _claimEpochEmissions(address emissions, uint256[] calldata epochs) internal {
+    /// @notice Pull the pool's seller emissions for finalized `epochs` of
+    ///         `emissions` into this contract: the registry's current
+    ///         emissions contract, or one it named while this pool settled
+    ///         (`emissionsSource`) and may since have replaced, since rewards
+    ///         the pool earned there, by its own address, can only be pulled
+    ///         by the pool. Naming the contract pins the pull to it, whatever
+    ///         the registry points at when the call lands. Callable by anyone,
+    ///         and more than once per epoch (later pulls accumulate).
+    function claimEpochEmissions(address emissions, uint256[] calldata epochs) external nonReentrant {
+        if (emissions == address(0) || (emissions != registry.emissions() && !emissionsSource[emissions])) {
+            revert UnknownEmissionsSource();
+        }
         uint256 len = epochs.length;
         if (len == 0 || len > MAX_EPOCHS_PER_CLAIM) revert InvalidEpochs();
         uint256 current = IAntseedEmissions(emissions).currentEpoch();
@@ -495,14 +512,14 @@ contract AntseedColonyPool is AntseedSellerDelegation {
             uint256 antsAmount = _claimUnlockedSellerEmissions(emissions, single);
             _notePulled(emissions, epoch, single);
             if (antsAmount == 0) continue;
-            if (epochTotalWeight[epoch] == 0) {
+            if (epochTotalWeight[emissions][epoch] == 0) {
                 // No USDC was credited in this epoch, so nobody holds a share
                 // of its ANTS: they go to the remainder recipient.
                 antsOwed[remainderRecipient] += antsAmount;
             } else {
-                epochAnts[epoch] += antsAmount;
+                epochAnts[emissions][epoch] += antsAmount;
             }
-            emit EpochEmissionsClaimed(epoch, antsAmount);
+            emit EpochEmissionsClaimed(emissions, epoch, antsAmount);
         }
     }
 
@@ -533,38 +550,39 @@ contract AntseedColonyPool is AntseedSellerDelegation {
         emit OwedAntsClaimed(msg.sender, amount);
     }
 
-    /// @notice Claim the caller's ANTS share of funded `epochs`.
+    /// @notice Claim the caller's ANTS share of funded `epochs` of `emissions`.
     /// @dev Never blocked by the owner: credited funds cannot be frozen.
-    function claimAnts(uint256[] calldata epochs) external nonReentrant {
-        _claimAnts(msg.sender, msg.sender, epochs);
+    function claimAnts(address emissions, uint256[] calldata epochs) external nonReentrant {
+        _claimAnts(msg.sender, msg.sender, emissions, epochs);
     }
 
-    /// @notice Pay a linked `worker`'s own ANTS share of funded `epochs` to its
-    ///         payout wallet: the shares `setPayout` left with the worker key
-    ///         (epochs older than its migration window). Callable by anyone,
-    ///         since the ANTS only ever go where the worker itself linked.
-    function claimAntsFor(address worker, uint256[] calldata epochs) external nonReentrant {
+    /// @notice Pay a linked `worker`'s own ANTS share of funded `epochs` of
+    ///         `emissions` to its payout wallet: the shares `setPayout` left
+    ///         with the worker key (epochs outside its migration window, or
+    ///         whose dust was swept). Callable by anyone, since the ANTS only
+    ///         ever go where the worker itself linked.
+    function claimAntsFor(address worker, address emissions, uint256[] calldata epochs) external nonReentrant {
         address payout = payoutOf[worker];
         if (payout == address(0) || payout == worker) revert NoPayout();
-        _claimAnts(worker, payout, epochs);
+        _claimAnts(worker, payout, emissions, epochs);
     }
 
-    /// @dev Sends `account`'s pending ANTS for `epochs` to `to`.
-    function _claimAnts(address account, address to, uint256[] calldata epochs) internal {
+    /// @dev Sends `account`'s pending ANTS for `epochs` of `emissions` to `to`.
+    function _claimAnts(address account, address to, address emissions, uint256[] calldata epochs) internal {
         if (!antsTransferable()) revert AntsNotTransferableYet();
         uint256 len = epochs.length;
         if (len == 0 || len > MAX_EPOCHS_PER_CLAIM) revert InvalidEpochs();
         uint256 total;
         for (uint256 i = 0; i < len; i++) {
             uint256 epoch = epochs[i];
-            uint256 owed = _pendingAnts(account, epoch);
+            uint256 owed = _pendingAnts(account, emissions, epoch);
             if (owed == 0) continue;
-            antsClaimed[epoch][account] += owed;
+            antsClaimed[emissions][epoch][account] += owed;
             total += owed;
         }
         if (total == 0) revert NothingToClaim();
         IERC20(registry.antsToken()).safeTransfer(to, total);
-        emit AntsClaimed(account, to, epochs, total);
+        emit AntsClaimed(account, to, emissions, epochs, total);
     }
 
     // ═══════════════════════════════════════════════════════════════════
@@ -577,8 +595,10 @@ contract AntseedColonyPool is AntseedSellerDelegation {
     ///         binds chain id, this contract, and the worker's current nonce.
     ///         What the worker earned before the change moves to `payout`
     ///         too: its unclaimed USDC, and its ANTS share of the current
-    ///         epoch and the `MAX_EPOCHS_PER_CLAIM` before it. Older ANTS
-    ///         shares stay with the worker key: it claims them itself, or
+    ///         emissions contract's current epoch and the
+    ///         `MAX_EPOCHS_PER_CLAIM` before it, except epochs whose dust was
+    ///         swept. Other ANTS shares (older epochs, or a replaced emissions
+    ///         contract's) stay with the worker key: it claims them itself, or
     ///         anyone sends them to `payout` with `claimAntsFor`.
     function setPayout(address worker, address payout, uint256 deadline, bytes calldata signature) external {
         if (worker == address(0) || payout == address(0)) revert InvalidAddress();
@@ -598,7 +618,8 @@ contract AntseedColonyPool is AntseedSellerDelegation {
 
     /// @dev Moves unclaimed USDC and recent epoch shares. Moving weight and
     ///      claimed amounts together keeps pending ANTS non-negative, and the
-    ///      merged floor never exceeds the two exact shares, so totals hold.
+    ///      merged floor never exceeds the two exact shares, so totals hold
+    ///      while the epoch keeps all its ANTS (not once its dust was swept).
     function _moveEarnings(address from, address to) internal {
         if (from == to) return;
         uint256 usdc = usdcBalance[from];
@@ -607,27 +628,30 @@ contract AntseedColonyPool is AntseedSellerDelegation {
             usdcBalance[to] += usdc;
             emit EarningsMoved(from, to, usdc);
         }
-        uint256 current = _tryCurrentEpoch();
+        address emissions = registry.emissions();
+        uint256 current = _tryCurrentEpoch(emissions);
         if (current == NO_EPOCH) return;
         uint256 oldest = current > MAX_EPOCHS_PER_CLAIM ? current - MAX_EPOCHS_PER_CLAIM : 0;
         for (uint256 epoch = oldest; epoch <= current; epoch++) {
-            _moveEpochShare(epoch, from, to);
+            _moveEpochShare(emissions, epoch, from, to);
         }
         // Weight recorded during the gate cutover sits in the first rewarded
         // epoch, ahead of the current one; move that too.
-        uint256 reward = _rewardEpochAt(current);
-        if (reward > current) _moveEpochShare(reward, from, to);
+        uint256 reward = _rewardEpochAt(emissions, current);
+        if (reward > current) _moveEpochShare(emissions, reward, from, to);
     }
 
-    function _moveEpochShare(uint256 epoch, address from, address to) internal {
-        uint256 weight = epochWeight[epoch][from];
-        if (weight == 0) return;
-        epochWeight[epoch][from] = 0;
-        epochWeight[epoch][to] += weight;
-        uint256 claimed = antsClaimed[epoch][from];
+    function _moveEpochShare(address emissions, uint256 epoch, address from, address to) internal {
+        mapping(address => uint256) storage weights = epochWeight[emissions][epoch];
+        uint256 weight = weights[from];
+        if (weight == 0 || antsDustSwept[emissions][epoch]) return;
+        weights[from] = 0;
+        weights[to] += weight;
+        mapping(address => uint256) storage claims = antsClaimed[emissions][epoch];
+        uint256 claimed = claims[from];
         if (claimed > 0) {
-            antsClaimed[epoch][from] = 0;
-            antsClaimed[epoch][to] += claimed;
+            claims[from] = 0;
+            claims[to] += claimed;
         }
     }
 
@@ -701,16 +725,18 @@ contract AntseedColonyPool is AntseedSellerDelegation {
         emit OrphanUsdcSwept(recipient, amount);
     }
 
-    /// @notice Give `epoch`'s ANTS rounding residue to `remainderRecipient`
-    ///         (`antsOwed`) once every share of it was claimed. Shares round
-    ///         down, so up to one unit per account is left behind. `accounts`,
-    ///         strictly ascending, must carry all of the epoch's weight (none
-    ///         still held for a later tail) and have nothing left to claim, so
-    ///         nothing anyone could claim is taken. The residue leaves
-    ///         `epochAnts`, which keeps every later pull for the epoch solvent.
-    function sweepAntsDust(uint256 epoch, address[] calldata accounts) external onlyOwner {
-        uint256 totalWeight = epochTotalWeight[epoch];
-        if (totalWeight == 0 || epochHeldWeight[epoch] != 0) revert EpochNotFullyClaimed();
+    /// @notice Give the ANTS rounding residue of `epoch` of `emissions` to
+    ///         `remainderRecipient` (`antsOwed`) once every share of it was
+    ///         claimed. Shares round down, so up to one unit per account is
+    ///         left behind. `accounts`, strictly ascending, must carry all of
+    ///         the epoch's weight (none still held for a later tail) and have
+    ///         nothing left to claim, so nothing anyone could claim is taken.
+    ///         The residue leaves `epochAnts`, which keeps every later pull for
+    ///         the epoch solvent, and the epoch's shares stop moving on a payout
+    ///         change (`antsDustSwept`), so no merge rounds up into it.
+    function sweepAntsDust(address emissions, uint256 epoch, address[] calldata accounts) external onlyOwner {
+        uint256 totalWeight = epochTotalWeight[emissions][epoch];
+        if (totalWeight == 0 || epochHeldWeight[emissions][epoch] != 0) revert EpochNotFullyClaimed();
         uint256 weight;
         uint256 claimed;
         address prev;
@@ -718,17 +744,18 @@ contract AntseedColonyPool is AntseedSellerDelegation {
             address account = accounts[i];
             if (account <= prev) revert InvalidAddress();
             prev = account;
-            if (_pendingAnts(account, epoch) != 0) revert EpochNotFullyClaimed();
-            weight += epochWeight[epoch][account];
-            claimed += antsClaimed[epoch][account];
+            if (_pendingAnts(account, emissions, epoch) != 0) revert EpochNotFullyClaimed();
+            weight += epochWeight[emissions][epoch][account];
+            claimed += antsClaimed[emissions][epoch][account];
         }
         // Every account with weight is listed: an account without weight has claimed nothing.
         if (weight != totalWeight) revert EpochNotFullyClaimed();
-        uint256 dust = epochAnts[epoch] - claimed;
+        uint256 dust = epochAnts[emissions][epoch] - claimed;
         if (dust == 0) revert NothingToClaim();
-        epochAnts[epoch] -= dust;
+        epochAnts[emissions][epoch] -= dust;
+        antsDustSwept[emissions][epoch] = true;
         antsOwed[remainderRecipient] += dust;
-        emit AntsDustSwept(epoch, dust);
+        emit AntsDustSwept(emissions, epoch, dust);
     }
 
     // ═══════════════════════════════════════════════════════════════════
@@ -777,7 +804,7 @@ contract AntseedColonyPool is AntseedSellerDelegation {
     }
 
     /// @notice The `index`th unpulled pair (in no particular order): pull it
-    ///         with `claimEpochEmissionsFrom(source, [epoch])` once `epoch` is
+    ///         with `claimEpochEmissions(source, [epoch])` once `epoch` is
     ///         before `source`'s current epoch.
     function unpulledEpochAt(uint256 index) external view returns (address source, uint256 epoch) {
         SourceEpoch storage entry = _unpulled[index];
@@ -802,10 +829,14 @@ contract AntseedColonyPool is AntseedSellerDelegation {
         return _unpulledIndex[source][epoch] != 0;
     }
 
-    /// @notice ANTS `account` can claim now for funded `epochs`.
-    function pendingAnts(address account, uint256[] calldata epochs) external view returns (uint256 total) {
+    /// @notice ANTS `account` can claim now for funded `epochs` of `emissions`.
+    function pendingAnts(address account, address emissions, uint256[] calldata epochs)
+        external
+        view
+        returns (uint256 total)
+    {
         for (uint256 i = 0; i < epochs.length; i++) {
-            total += _pendingAnts(account, epochs[i]);
+            total += _pendingAnts(account, emissions, epochs[i]);
         }
     }
 
@@ -823,8 +854,8 @@ contract AntseedColonyPool is AntseedSellerDelegation {
         bytes32 key = _channelKey(channelId);
         uint128 last = _channelCumulative[key];
         address emissions = _recordEmissionsSource();
-        uint256 epoch = _rewardEpochAt(_tryCurrentEpoch());
-        // Everything below credits or holds all of `net` with `epoch`'s weight.
+        uint256 epoch = _rewardEpochAt(emissions, _tryCurrentEpoch(emissions));
+        // Everything below credits or holds all of `net` with the weight of `epoch` of `emissions`.
         if (net > 0 && epoch != NO_EPOCH) _noteUnpulled(emissions, epoch);
 
         if (newCumulative <= last) {
@@ -842,7 +873,7 @@ contract AntseedColonyPool is AntseedSellerDelegation {
                     paid = 0;
                 }
             }
-            if (net > 0) _credit(remainderRecipient, channelId, net, epoch);
+            if (net > 0) _credit(remainderRecipient, channelId, net, emissions, epoch);
             emit ChannelAttributed(channelId, 0, net, paid, paid > 0);
             return;
         }
@@ -855,6 +886,7 @@ contract AntseedColonyPool is AntseedSellerDelegation {
         Settlement memory s = Settlement({
             channelId: channelId,
             key: key,
+            emissions: emissions,
             epoch: epoch,
             delta: delta,
             net: net,
@@ -869,8 +901,8 @@ contract AntseedColonyPool is AntseedSellerDelegation {
         // with no unattributed part left goes to the remainder now).
         uint256 freshLeft = net - s.creditedFresh;
         if (freshLeft > 0) {
-            if (s.fresh > 0) _hold(channelId, key, s.fresh, freshLeft, epoch);
-            else _credit(remainderRecipient, channelId, freshLeft, epoch);
+            if (s.fresh > 0) _hold(channelId, key, s.fresh, freshLeft, emissions, epoch);
+            else _credit(remainderRecipient, channelId, freshLeft, emissions, epoch);
         }
 
         emit ChannelAttributed(channelId, delta, net, n, n > 0);
@@ -883,6 +915,7 @@ contract AntseedColonyPool is AntseedSellerDelegation {
         Settlement memory s = Settlement({
             channelId: channelId,
             key: key,
+            emissions: address(0),
             epoch: NO_EPOCH,
             delta: 0,
             net: 0,
@@ -987,16 +1020,18 @@ contract AntseedColonyPool is AntseedSellerDelegation {
         // Σ floor(net·fᵢ/delta) ≤ net. A tail paid only from held value has no delta.
         uint256 amount = fromFresh > 0 ? (s.net * fromFresh) / s.delta : 0;
         s.creditedFresh += amount;
-        if (amount > 0) _credit(account, s.channelId, amount, s.epoch);
+        if (amount > 0) _credit(account, s.channelId, amount, s.emissions, s.epoch);
         if (fromHeld > 0) _drawHeld(s.channelId, s.key, account, fromHeld);
     }
 
     /// @dev Hold `gross` units settled unattributed (paid `net`) on a channel,
-    ///      reserving their weight in the epoch they settled in.
-    function _hold(bytes32 channelId, bytes32 key, uint256 gross, uint256 net, uint256 epoch) internal {
+    ///      reserving their weight in the epoch of `emissions` they settled in.
+    function _hold(bytes32 channelId, bytes32 key, uint256 gross, uint256 net, address emissions, uint256 epoch)
+        internal
+    {
         Held storage held = _held[key];
         uint256 tail = held.tail;
-        if (tail > held.head && held.chunks[tail - 1].epoch == epoch) {
+        if (tail > held.head && held.chunks[tail - 1].epoch == epoch && held.chunks[tail - 1].emissions == emissions) {
             HeldChunk storage newest = held.chunks[tail - 1];
             newest.gross += gross.toUint128();
             newest.net += net.toUint128();
@@ -1007,14 +1042,15 @@ contract AntseedColonyPool is AntseedSellerDelegation {
                 held.head += 1;
                 if (released > 0) emit HeldReleased(channelId, released);
             }
-            held.chunks[tail] = HeldChunk({ gross: gross.toUint128(), net: net.toUint128(), epoch: epoch });
+            held.chunks[tail] =
+                HeldChunk({ gross: gross.toUint128(), net: net.toUint128(), emissions: emissions, epoch: epoch });
             held.tail = tail + 1;
         }
         held.units += gross;
         totalUsdcHeld += net;
         if (epoch != NO_EPOCH) {
-            epochHeldWeight[epoch] += net;
-            epochTotalWeight[epoch] += net;
+            epochHeldWeight[emissions][epoch] += net;
+            epochTotalWeight[emissions][epoch] += net;
         }
         emit UnattributedHeld(channelId, gross, net);
     }
@@ -1032,14 +1068,14 @@ contract AntseedColonyPool is AntseedSellerDelegation {
             units -= take;
             if (take == chunk.gross) {
                 // A chunk taken whole gives all its net, so no rounding dust stays behind.
-                _creditHeld(account, channelId, chunk.net, chunk.epoch);
+                _creditHeld(account, channelId, chunk.net, chunk.emissions, chunk.epoch);
                 delete held.chunks[head];
                 head++;
             } else {
                 uint256 amount = (uint256(chunk.net) * take) / chunk.gross;
                 chunk.gross -= uint128(take);
                 chunk.net -= uint128(amount);
-                _creditHeld(account, channelId, amount, chunk.epoch);
+                _creditHeld(account, channelId, amount, chunk.emissions, chunk.epoch);
             }
         }
         held.head = head;
@@ -1062,7 +1098,7 @@ contract AntseedColonyPool is AntseedSellerDelegation {
         HeldChunk storage chunk = held.chunks[index];
         amount = chunk.net;
         held.units -= chunk.gross;
-        _creditHeld(remainderRecipient, channelId, amount, chunk.epoch);
+        _creditHeld(remainderRecipient, channelId, amount, chunk.emissions, chunk.epoch);
         delete held.chunks[index];
     }
 
@@ -1076,26 +1112,28 @@ contract AntseedColonyPool is AntseedSellerDelegation {
     }
 
     /// @dev Credit held USDC: its weight, reserved in the epoch it settled in, moves to `account`.
-    function _creditHeld(address account, bytes32 channelId, uint256 amount, uint256 epoch) internal {
+    function _creditHeld(address account, bytes32 channelId, uint256 amount, address emissions, uint256 epoch)
+        internal
+    {
         if (amount == 0) return;
         usdcBalance[account] += amount;
         totalUsdcOwed += amount;
         totalUsdcHeld -= amount;
         if (epoch != NO_EPOCH) {
-            epochHeldWeight[epoch] -= amount;
-            epochWeight[epoch][account] += amount;
+            epochHeldWeight[emissions][epoch] -= amount;
+            epochWeight[emissions][epoch][account] += amount;
         }
-        emit UsdcCredited(account, channelId, epoch, amount);
+        emit UsdcCredited(account, channelId, epoch, emissions, amount);
     }
 
-    function _credit(address account, bytes32 channelId, uint256 amount, uint256 epoch) internal {
+    function _credit(address account, bytes32 channelId, uint256 amount, address emissions, uint256 epoch) internal {
         usdcBalance[account] += amount;
         totalUsdcOwed += amount;
         if (epoch != NO_EPOCH) {
-            epochWeight[epoch][account] += amount;
-            epochTotalWeight[epoch] += amount;
+            epochWeight[emissions][epoch][account] += amount;
+            epochTotalWeight[emissions][epoch] += amount;
         }
-        emit UsdcCredited(account, channelId, epoch, amount);
+        emit UsdcCredited(account, channelId, epoch, emissions, amount);
     }
 
     /// @dev Number of entries in a well-formed tail, or 0 if absent/malformed.
@@ -1128,13 +1166,13 @@ contract AntseedColonyPool is AntseedSellerDelegation {
         cumulative = uint128(bytes16(metadata[offset + 20:offset + _ENTRY_BYTES]));
     }
 
-    function _pendingAnts(address account, uint256 epoch) internal view returns (uint256) {
-        uint256 totalWeight = epochTotalWeight[epoch];
+    function _pendingAnts(address account, address emissions, uint256 epoch) internal view returns (uint256) {
+        uint256 totalWeight = epochTotalWeight[emissions][epoch];
         if (totalWeight == 0) return 0;
-        uint256 weight = epochWeight[epoch][account];
+        uint256 weight = epochWeight[emissions][epoch][account];
         if (weight == 0) return 0;
-        uint256 entitled = (epochAnts[epoch] * weight) / totalWeight;
-        uint256 claimed = antsClaimed[epoch][account];
+        uint256 entitled = (epochAnts[emissions][epoch] * weight) / totalWeight;
+        uint256 claimed = antsClaimed[emissions][epoch][account];
         return entitled > claimed ? entitled - claimed : 0;
     }
 
@@ -1154,11 +1192,11 @@ contract AntseedColonyPool is AntseedSellerDelegation {
         return keccak256(abi.encode(channelsContract, channelId));
     }
 
-    /// @dev The current emissions epoch, or `NO_EPOCH`: settlement must not
-    ///      revert if the registry has no emissions contract (AntseedChannels
-    ///      tolerates that too); weights are then simply not recorded.
-    function _tryCurrentEpoch() internal view returns (uint256) {
-        address emissions = registry.emissions();
+    /// @dev The current epoch of `emissions` (the registry's), or `NO_EPOCH`:
+    ///      settlement must not revert if the registry has no emissions
+    ///      contract (AntseedChannels tolerates that too); weights are then
+    ///      simply not recorded.
+    function _tryCurrentEpoch(address emissions) internal view returns (uint256) {
         if (emissions == address(0)) return NO_EPOCH;
         try IAntseedEmissions(emissions).currentEpoch() returns (uint256 epoch) {
             return epoch;
@@ -1171,9 +1209,9 @@ contract AntseedColonyPool is AntseedSellerDelegation {
     ///      Matches AntseedUsageAccounting, which accounts usage settled before
     ///      its `firstRewardedEpoch` under that epoch; other emissions contracts
     ///      reward the current epoch.
-    function _rewardEpochAt(uint256 current) internal view returns (uint256) {
+    function _rewardEpochAt(address emissions, uint256 current) internal view returns (uint256) {
         if (current == NO_EPOCH) return current;
-        try IAntseedRewardedEpochFloor(registry.emissions()).firstRewardedEpoch() returns (uint256 first) {
+        try IAntseedRewardedEpochFloor(emissions).firstRewardedEpoch() returns (uint256 first) {
             return current < first ? first : current;
         } catch {
             return current;

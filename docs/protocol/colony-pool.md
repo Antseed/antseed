@@ -1145,11 +1145,14 @@ pause of its own, `AntseedChannels` has one):
    more epoch gives the oldest epoch's hold to `remainderRecipient`, so the
    cost of a settlement, a `close` or a release never grows with how long a
    channel stayed open or how often it held and used up headroom.
-7. Add each fresh credit to its account's weight for the current emissions
-   epoch. Held USDC weighs in the epoch it settled in from the start
-   (`epochHeldWeight`, counted in `epochTotalWeight`, claimable by nobody), so
-   that epoch's ANTS stay reserved for it even once pulled; the weight moves
-   to whoever the USDC is later credited to.
+7. Add each fresh credit to its account's weight for the current epoch of
+   the registry's emissions contract. Weights, pulled ANTS and claims are
+   kept per emissions contract and epoch (epoch N of one emissions contract
+   has nothing to do with epoch N of another). Held USDC weighs in the
+   epoch it settled in from the start (`epochHeldWeight`, counted in
+   `epochTotalWeight`, claimable by nobody), so that epoch's ANTS stay
+   reserved for it even once pulled; the weight moves to whoever the USDC is
+   later credited to.
 
 The hold is for headroom: a buyer may sign ahead of what it has counted, and
 attribute that headroom to a worker only once the worker's answer verifies.
@@ -1163,8 +1166,10 @@ channel ID, so a channels contract swapped in through the registry starts
 clean. Credited and held USDC always add up to `net`.
 
 Emissions are claimed into the contract by anyone with
-`claimEpochEmissions(epochs)`, only for finished epochs (weights are final
-once an epoch ends). A pull transfers nothing out: the operator fee's ANTS are
+`claimEpochEmissions(emissions, epochs)`, only for finished epochs (weights
+are final once an epoch ends), from the registry's current emissions contract
+or one the pool settled under (`emissionsSource`); naming the contract pins
+the pull to it if the registry switches while the transaction is pending. A pull transfers nothing out: the operator fee's ANTS are
 credited to `operatorFeeRecipient`, and the ANTS of an epoch the pool credited
 no USDC in to `remainderRecipient` (both in `antsOwed`, taken with
 `claimOwedAnts`), so pulls work while ANTS transfers are still closed. ANTS claims need the pool
@@ -1172,9 +1177,12 @@ to be able to send ANTS (`antsTransferable()`: the token enabled transfers, or
 whitelisted the pool); until then they revert with `AntsNotTransferableYet`
 and every amount stays recorded. Each worker claims its share of an epoch's ANTS (after
 the operator fee) in proportion to its weight. Workers claim USDC with
-`claimUsdc()` and ANTS with `claimAnts(epochs)`; `claimAntsFor(worker,
-epochs)` sends a linked worker's own ANTS to its payout wallet. Both emit
-`AntsClaimed(account, to, epochs, amount)`.
+`claimUsdc()` and ANTS with `claimAnts(emissions, epochs)`;
+`claimAntsFor(worker, emissions, epochs)` sends a linked worker's own ANTS to
+its payout wallet. Both emit `AntsClaimed(account, to, emissions, epochs,
+amount)`. Once every share of an epoch was claimed, the owner can credit its
+rounding residue to `remainderRecipient` with `sweepAntsDust(emissions,
+epoch, accounts)`.
 
 The pool must own its ERC-8004 agent to be staked and to receive emissions.
 The owner mints one for the pool with `registerAgent(agentURI)` (or transfers
@@ -1202,10 +1210,12 @@ keccak256(abi.encode(keccak256("antseed-worker-payout/v1"), chainid, pool, worke
 (`payoutDigest(worker, payout, deadline)` returns it). The nonce increments
 on each change, so a link cannot be replayed. Linking also moves what the
 worker already earned: its unclaimed USDC, and its ANTS weight (with what it
-already claimed) for the current epoch and the `MAX_EPOCHS_PER_CLAIM` before
-it. Older ANTS shares stay with the worker key: it can claim them itself, or
-anyone can send them to the worker's payout wallet with
-`claimAntsFor(worker, epochs)` (which reverts while no payout is linked).
+already claimed) for the current emissions contract's current epoch and the
+`MAX_EPOCHS_PER_CLAIM` before it, except epochs whose dust was swept. Other
+ANTS shares (older epochs, a replaced emissions contract's, or a swept
+epoch's) stay with the worker key: it can claim them itself, or anyone can
+send them to the worker's payout wallet with
+`claimAntsFor(worker, emissions, epochs)` (which reverts while no payout is linked).
 Antseed Colony adds those epochs to its claim, so the owner's Claim pays them too.
 
 Antseed Colony signs this and copies a link code (the Node.js worker prints
