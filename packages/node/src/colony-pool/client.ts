@@ -62,9 +62,9 @@ export interface NodeWorkerE2EClientOptions {
   allowedWorkers?: string[];
   /**
    * Only encrypt to workers whose own attestation names one of these Apple
-   * Developer team IDs (the team that signed the running app). Self-reported:
-   * it keeps out other builds, not a Mac the operator runs the official app
-   * on; only `allowedWorkers` does that.
+   * Developer team IDs. The team ID is the worker's own report, signed by a
+   * key it chose, not proof of who signed its build: a modified worker can
+   * report any team. Only `allowedWorkers` restricts who reads a request.
    */
   allowedTeamIds?: string[];
   /** Trust anchors for device attestations; Apple's root unless a test overrides it. */
@@ -471,7 +471,7 @@ export class NodeWorkerE2EClient implements WorkerE2EClient {
       : null;
     if (check && !check.valid) throw new Error(`Colony pool returned an invalid worker attestation: ${check.reason}`);
     if (this.allowedTeamIds && !(certificate.attestation?.teamId && this.allowedTeamIds.has(certificate.attestation.teamId))) {
-      throw new Error('Colony pool assigned a worker whose app is not signed by a team this buyer allows');
+      throw new Error('Colony pool assigned a worker whose attestation reports no team this buyer allows');
     }
     let usableUntil = certificate.expires - WORKER_CERTIFICATE_USABILITY_MARGIN_S;
     if (certificate.attestation) usableUntil = Math.min(usableUntil, certificate.attestation.issued + ATTESTATION_MAX_AGE_S);

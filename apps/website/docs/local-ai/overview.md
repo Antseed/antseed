@@ -34,6 +34,8 @@ Three things keep the split honest without trusting the pool operator:
 2. **Buyer-signed attribution.** Every payment the buyer signs names how much it has paid each worker on that channel.
 3. **On-chain split.** The `AntseedColonyPool` contract settles like any seller, reads that attribution, and credits each worker its share of the USDC and of the pool's ANTS emissions. Workers, or the wallets they link, claim directly from the contract.
 
+The contract enforces the split for every payment the pool's seller submits, but only the seller can submit one: workers claim directly what the contract has credited them, not a payment the seller holds back (see [What still takes trust](#what-still-takes-trust)).
+
 ### How a worker gets paid
 
 - The pool tells each worker its prices when it joins. A worker serves a paid service only.
@@ -45,7 +47,7 @@ Three things keep the split honest without trusting the pool operator:
 
 ### What still takes trust
 
-- Workers rely on the pool's seller to pass on an attribution that arrived after its last settlement. Only the seller can pay a worker from what a channel holds, so a buyer cannot redirect it, and the seller pays only attributions its own checks accepted.
+- Workers rely on the pool's seller to submit the buyers' payments. Only the seller can settle a channel or pay a worker from what it holds, so a buyer cannot redirect it, and the seller pays only attributions its own checks accepted. If the seller settles an older payment, or never submits the latest, a worker can't submit the newer one itself, and can claim only what the contract credited.
 - The operator decides routing. It can stop sending work to a worker, which then leaves for another pool.
 - The operator picks which workers get each request, and may run workers itself. A worker it runs reads the prompts routed to it. A buyer can restrict which workers it encrypts for. See [The operator picks the workers](/docs/local-ai/privacy#the-operator-picks-the-workers).
 - The machine that answers decrypts the prompt. The Mac app keeps the machine's owner out of the app itself, but this is weaker than a TEE. See [Limits](/docs/local-ai/privacy#limits).

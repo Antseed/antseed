@@ -17,10 +17,18 @@ split honest without trusting the pool operator:
    USDC payout and of the pool's ANTS emissions. Workers (or the payout
    wallets they link) claim directly.
 
-What still requires trust: the operator decides routing (it can starve a
-worker, which then leaves), an operator colluding with a buyer is wash
-trading, handled like any other seller, and the worker's machine decrypts the
-prompt. [Hardened Macs](#hardened-macs) keep the machine's owner out of it.
+The contract enforces the split for the authorizations the operator submits.
+Only the operator can submit one (`settle`, `close`, `topUp` and
+`attributeHeld` are operator-only), so workers claim directly only what the
+contract has already credited them.
+
+What still requires trust: the operator submits payments (if it settles an
+older authorization, or never submits the latest, a worker cannot submit the
+newer buyer-signed one itself; see
+[AntseedColonyPool contract](#antseedcolonypool-contract)), the operator
+decides routing (it can starve a worker, which then leaves), an operator
+colluding with a buyer is wash trading, handled like any other seller, and
+the worker's machine decrypts the prompt. [Hardened Macs](#hardened-macs) keep the machine's owner out of it.
 That protection is weaker than a TEE. The operator also chooses which workers
 a buyer encrypts for, and may run workers itself: a worker it runs decrypts
 the requests routed to it as their intended recipient. A buyer that must keep
@@ -99,9 +107,11 @@ requirement: the worker signs it with a key it chose. A buyer configured with
 `requireAppleVerifiedBoundMacs` also requires Apple's attestation of the Mac
 the operator bound to the worker (see [Apple-verified Macs](#apple-verified-macs)
 for what that does and doesn't prove). A buyer can also restrict which workers it encrypts for, by
-worker address (or by the Apple team that signed the worker app, which the
-worker reports itself and so keeps out other builds, not a Mac the operator
-runs). Without such a list it accepts any worker certified for the seller,
+worker address. It can also filter on the Apple team ID in the worker's
+attestation, but that is the worker's own report, signed by a key it chose:
+it is not evidence of who signed the build, so a modified worker can report
+any team, and it never excludes a Mac the operator runs. Only the worker
+address list restricts who can read a request. Without such a list it accepts any worker certified for the seller,
 whoever runs it. The buyer sends these limits as `policy` (every field
 optional), and the pool leaves out workers that don't meet them before it cuts
 its ranked list to `recipients`, so an eligible worker ranked below others is
@@ -951,7 +961,11 @@ flag, or the `DeviceVerification` managed preference of `com.antseed.colony`
 that an MDM profile sets), and only to the pool it enrolled with: the first
 pool joined with verification on, or the one joined when launched with
 `--device-verification on`. Any other pool gets both as `null`, signed as
-empty, until the owner shares them with that pool too.
+empty, until the owner shares them with that pool too. The app's choice ends
+at the pool: the pool forwards the worker's whole signed attestation, `serial`
+and `udid` included, with every assignment that names the worker (it can't
+strip them without breaking the signature), so every buyer assigned the worker
+receives them, whether or not it asked for Apple verification.
 
 The signature covers:
 

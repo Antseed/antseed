@@ -11,14 +11,19 @@ A pool operator runs one Antseed seller with the `colony-pool` provider. Workers
 
 ## 1. Deploy the pool contract
 
-`AntseedColonyPool` fronts your seller on-chain: buyers pay it, and your seller node, as its operator, settles through it. Deploy it from `packages/contracts` in the [Antseed repository](https://github.com/Antseed/antseed) with the chain's `AntseedRegistry` address (see [Contracts](/docs/contracts)) and your seller's address as the first operator:
+`AntseedColonyPool` fronts your seller on-chain: buyers pay it, and your seller node, as its operator, settles through it. Deploy it from `packages/contracts` in the [Antseed repository](https://github.com/Antseed/antseed) with the chain's `AntseedRegistry` address (listed in [Contracts](/docs/contracts)) and your seller's address as the first operator (`antseed seller status` shows it). Set them first, replacing the example values:
 
 ```bash
+REGISTRY_ADDRESS="0x..."   # AntseedRegistry on your chain, from Contracts
+SELLER_ADDRESS="0x..."     # your seller's wallet address, from antseed seller status
+
 cd packages/contracts
 forge create staking/AntseedColonyPool.sol:AntseedColonyPool \
   --rpc-url "$BASE_RPC_URL" --private-key "$OWNER_KEY" --broadcast \
-  --constructor-args <AntseedRegistry address> <seller address>
+  --constructor-args "$REGISTRY_ADDRESS" "$SELLER_ADDRESS"
 ```
+
+`forge create` prints the pool contract's address after `Deployed to:`.
 
 Then, as the contract's owner:
 
@@ -40,10 +45,11 @@ antseed config seller add-service pool qwen3.5-2b --input 0.05 --output 0.2
 
 Every service the pool sells needs a price: workers are paid from what buyers pay, so a pool refuses to start with a free service unless you opt in (see [Free pools](#free-pools)).
 
-Set the pool's settings as environment variables before `antseed seller start`:
+Set the pool's settings as environment variables before `antseed seller start`. `COLONY_POOL_SELLER_ADDRESS` is the pool contract address `forge create` printed:
 
 ```bash
-export COLONY_POOL_SELLER_ADDRESS=<pool contract address>
+POOL_ADDRESS="0x..."   # the pool contract, from step 1
+export COLONY_POOL_SELLER_ADDRESS="$POOL_ADDRESS"
 export COLONY_POOL_RPC_URL=https://mainnet.base.org
 export COLONY_POOL_MODELS='qwen3.5-2b=mlx-community/Qwen3.5-2B-MLX-4bit@93760be4f1f69842a46bc13dbdc0f19e291392a3'
 antseed seller start
@@ -66,7 +72,7 @@ Workers then join with `--pool wss://<your host>:8790`. Serve `wss://` directly 
 | `COLONY_POOL_WORKER_PRIORITY` | `1` each | Ranking weights, `0xaddress=weight,…`; `2` doubles a worker's score, `0` never routes to it |
 | `COLONY_POOL_MODELS` | none | The model each service must run, `service=repo@revision`, optionally `#<sha256>` of its files |
 | `COLONY_POOL_VERIFY_ON_JOIN` | `true` | Test each newly offered model before routing buyers to it |
-| `COLONY_POOL_ATTESTED_TEAMS` | any team | Apple Developer teams whose signed apps earn the hardened label |
+| `COLONY_POOL_ATTESTED_TEAMS` | any team | Apple Developer teams a worker must report to earn the hardened label. The team is the worker's own report, not proof of who signed its build |
 | `COLONY_POOL_LEDGER_PATH` | `<data dir>/colony-pool.db` | SQLite file for worker earnings and ranks |
 | `ANTSEED_MAX_CONCURRENCY` | `64` | Concurrent requests across all workers |
 
@@ -89,14 +95,16 @@ Both are the worker's own report: they catch a wrong revision or drifting files,
 
 A pool can serve a service for free, so the Macs in it answer real buyers' encrypted requests for nothing: for a community pool, or to test a pool on the live network before charging. Prices are per service, so one pool can sell some services free and others paid.
 
-A pool that serves only free services needs no pool contract, no chain reads and no payments. Run the seller with its own address as the pool's:
+A pool that serves only free services needs no pool contract, no chain reads and no payments. Run the seller with its own address as the pool's (`antseed seller status` shows it):
 
 ```bash
+SELLER_ADDRESS="0x..."   # your seller's wallet address, from antseed seller status
+
 antseed config seller add-provider pool --plugin colony-pool
 antseed config seller add-service pool qwen3.5-2b --input 0 --output 0
 
 export COLONY_POOL_ALLOW_FREE=true
-export COLONY_POOL_SELLER_ADDRESS=<your seller's own address>
+export COLONY_POOL_SELLER_ADDRESS="$SELLER_ADDRESS"
 export COLONY_POOL_MODELS='qwen3.5-2b=mlx-community/Qwen3.5-2B-MLX-4bit@93760be4f1f69842a46bc13dbdc0f19e291392a3'
 export ANTSEED_ENABLE_SETTLEMENT=false
 antseed seller start
@@ -123,7 +131,7 @@ Optionally, you run your own MDM server ([NanoMDM](https://github.com/micromdm/n
 
 You need an Apple MDM push certificate and Macs with Apple silicon on macOS 14 or later. Enrolling gives you MDM powers over a Mac, which its owner should weigh.
 
-Antseed Colony keeps the Mac's serial number and hardware UUID out of its attestation unless the Mac is enrolled for device verification, and without them the pool can't ask Apple about the Mac. Push a configuration profile with the managed preference `DeviceVerification` = `true` for `com.antseed.colony` to enrolled Macs (or have their owners launch the app with `--device-verification on`).
+Antseed Colony keeps the Mac's serial number and hardware UUID out of its attestation unless the Mac is enrolled for device verification, and without them the pool can't ask Apple about the Mac. Once they are in it, your pool passes them to every buyer it assigns that worker, with the rest of the attestation, so tell Mac owners before they enroll. Push a configuration profile with the managed preference `DeviceVerification` = `true` for `com.antseed.colony` to enrolled Macs (or have their owners launch the app with `--device-verification on`).
 
 | Setting | What it does |
 |---|---|

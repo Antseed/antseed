@@ -455,8 +455,9 @@ export interface NodeConfig {
   colonyPoolAllowedWorkers?: string[];
   /**
    * Only encrypt colony pool requests to workers whose own attestation names
-   * one of these Apple Developer team IDs. Self-reported by the worker app: it
-   * keeps out other builds, not a Mac the operator runs the official app on.
+   * one of these Apple Developer team IDs. The team ID is self-reported, not
+   * proof of who signed the worker's build: a modified worker can report any
+   * team. Use `colonyPoolAllowedWorkers` to restrict who reads a request.
    */
   colonyPoolAllowedTeamIds?: string[];
   /** Allow private/loopback IPs in DHT lookups. Default: false. Set true for local testing. */

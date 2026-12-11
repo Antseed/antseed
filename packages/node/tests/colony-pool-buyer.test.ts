@@ -653,10 +653,10 @@ describe('buyer requests to colony pools', () => {
     const team = fakePool({ attest: 'hardened', policy: () => ({ allowedTeamIds: ['H3M5BXXQR2'] }) });
     expect((await team.handler.sendRequest(peer, chatRequest('t1'))).statusCode).toBe(200);
     const other = fakePool({ attest: 'hardened', policy: () => ({ allowedTeamIds: ['OTHERTEAM1'] }) });
-    await expect(other.handler.sendRequest(peer, chatRequest('t2'))).rejects.toThrow(/not signed by a team this buyer allows/);
+    await expect(other.handler.sendRequest(peer, chatRequest('t2'))).rejects.toThrow(/reports no team this buyer allows/);
     // A worker that attests nothing names no team.
     const unattested = fakePool({ policy: () => ({ allowedTeamIds: ['H3M5BXXQR2'] }) });
-    await expect(unattested.handler.sendRequest(peer, chatRequest('t3'))).rejects.toThrow(/not signed by a team this buyer allows/);
+    await expect(unattested.handler.sendRequest(peer, chatRequest('t3'))).rejects.toThrow(/reports no team this buyer allows/);
   });
 
   it('accepts Apple\'s cached attestation for 8 days, Apple\'s 7-day reissue interval plus a day', async () => {

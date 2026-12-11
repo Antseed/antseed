@@ -43,6 +43,8 @@ The Mac app runs as a signed app with the hardened runtime, keeps its decryption
 
 A pool operator can run an MDM server and enroll Macs in it. Apple then attests, about once a week, that the Mac with that serial number has SIP on, in a certificate chain that leads to Apple's Enterprise Attestation root and that names the worker and its keys. The operator binds each enrolled Mac to the worker that runs on it.
 
+For that, device verification is turned on for the Mac (by its owner, or by the operator's MDM profile), and the Mac app then puts the Mac's serial number and hardware UUID in its signed attestation. The app sends them only to the pool it enrolled with, but that pool hands the attestation to buyers with each assignment, so every buyer assigned the worker receives both identifiers, whether or not it asks for Apple verification.
+
 Buyers verify Apple's chain themselves and accept one up to 8 days old. A buyer whose SDK sets `requireAppleVerifiedBoundMacs` only uses workers whose operator-bound Mac Apple attests. A pool with `COLONY_POOL_REQUIRE_DEVICE_ATTESTATION` only routes to them. That means Apple attests the Mac the operator bound to the worker; it doesn't prove that the worker's keys, or its decryption of requests, are on that Mac, so such a worker could still decrypt and serve requests on another machine.
 
 ## Limits
@@ -51,5 +53,6 @@ Buyers verify Apple's chain themselves and accept one up to 8 days old. A buyer 
 - **Apple vouches for the Mac, not the app.** The owner of an enrolled Mac could run a modified app under the bound worker's key and still present the Mac's attestation. Nor does Apple's attestation show where the worker's keys are: that rests on the operator's binding of the Mac to the worker.
 - **Model reports are self-reported.** Pinned models and file hashes catch a wrong revision or drift, not a modified worker.
 - **Routing is the operator's.** The operator chooses which workers get work, within the set each buyer signed, and may run some of those workers itself (see [The operator picks the workers](#the-operator-picks-the-workers)).
+- **Settlement is the operator's too.** The pool contract splits each payment the pool's seller submits, and only the seller can submit one, so workers depend on it to settle the buyers' latest payments (see [What still takes trust](/docs/local-ai#what-still-takes-trust)).
 
 The [colony pool specification](https://github.com/Antseed/antseed/blob/main/docs/protocol/colony-pool.md) has the exact key schedule, attestation format and checks.
