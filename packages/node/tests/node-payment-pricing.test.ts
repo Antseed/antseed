@@ -4,7 +4,10 @@ import { SellerFreeTierLimiter } from '../src/payments/seller-free-tier-limiter.
 import { SellerRequestHandler, assertSingleRoutingService } from '../src/seller-request-handler.js';
 import type { SerializedHttpRequest } from '../src/types/http.js';
 import type { Provider, ProviderStreamCallbacks } from '../src/interfaces/seller-provider.js';
-import { decodeHttpResponse, encodeHttpRequest } from '../src/proxy/request-codec.js';
+import { decodeHttpResponse, encodeHttpRequest, encodeHttpResponse } from '../src/proxy/request-codec.js';
+import { MAX_DATA_RESPONSE_BYTES } from '../src/utils/data-response.js';
+import { MAX_FRAME_PLAINTEXT_BYTES } from '../src/p2p/secure-channel.js';
+import { FRAME_HEADER_SIZE } from '@antseed/protocol/messages';
 import { decodeFrame } from '../src/p2p/message-protocol.js';
 import { MessageType, PAYMENT_CODE_CHANNEL_EXHAUSTED } from '../src/types/protocol.js';
 import { ANTSEED_ATTEST_PATH, type Prover, type SellerRequest } from '../src/interfaces/plugin.js';
@@ -1831,6 +1834,37 @@ describe('SellerRequestHandler payment pricing selection', () => {
     expect(response.statusCode).toBe(200);
   });
 
+  it('serves a free data operation without a payment step, whatever its token prices', async () => {
+    const provider = makeProvider(3, 15, { name: 'api402', services: ['flights'] });
+    provider.serviceApiProtocols = { flights: ['http-402'] };
+    provider.serviceUnitBillingModels = { flights: { 'http-402': { version: 1, components: [] } } };
+    provider.handleRequest = vi.fn(async (req) => ({ requestId: req.requestId, statusCode: 200, headers: { 'content-type': 'application/json' }, body: new TextEncoder().encode(JSON.stringify({ rows: [] })) }));
+
+    const sendPaymentRequired = vi.fn();
+    const sendNeedAuth = vi.fn();
+    const handler = makeSellerRequestHandler({
+      providers: [provider],
+      sellerPaymentManager: makeSpmMock({ hasSession: () => false, getChannelByPeer: () => undefined, getPaymentRequirements: () => ({ minBudgetPerRequest: '0', suggestedAmount: '0' }) }),
+      sessionTracker: null,
+      channelsClient: {} as any,
+      announcer: null,
+      emit: () => false,
+    });
+
+    const sentFrames: Uint8Array[] = [];
+    const conn = makeConn(sentFrames);
+    const { mux } = handler.handleConnection(conn, 'b'.repeat(40), { sendNeedAuth, sendPaymentRequired } as any);
+
+    await mux.handleFrame({ type: MessageType.HttpRequest, messageId: 1, payload: encodeHttpRequest({ requestId: 'req-free-data', method: 'POST', path: '/v1/data/flights/search', headers: { 'content-type': 'application/json' }, body: new TextEncoder().encode(JSON.stringify({ from: 'TLV' })) }) });
+
+    expect(provider.handleRequest).toHaveBeenCalledOnce();
+    expect(sendPaymentRequired).not.toHaveBeenCalled();
+    expect(sendNeedAuth).not.toHaveBeenCalled();
+    const responseFrames = sentFrames.map((f) => decodeFrame(f)).filter((d) => d?.message.type === MessageType.HttpResponse);
+    expect(responseFrames).toHaveLength(1);
+    expect(decodeHttpResponse(responseFrames[0]!.message.payload).statusCode).toBe(200);
+  });
+
   it('enforces the configured free tier before forwarding another free request', async () => {
     const provider = makeProvider(0, 0, { name: 'free-tier', services: ['local-test'] });
     provider.handleRequest = vi.fn(async (req) => ({ requestId: req.requestId, statusCode: 200, headers: { 'content-type': 'application/json' }, body: new TextEncoder().encode(JSON.stringify({ ok: true })) }));
@@ -3064,5 +3098,415 @@ describe('speech seller payments', () => {
     const harness = setup({ statusCode: 400, contentType: 'audio/mpeg; charset=utf-8', body: new TextEncoder().encode('{"error":"Voice is not supported"}') });
     expect((await harness.send({ model: 'tts-kokoro', input: 'Hello', voice: 'af_sky' })).statusCode).toBe(400);
     expect(harness.spm.recordSpend).toHaveBeenCalledWith('session-1', 0n);
+  });
+});
+
+describe('data service seller payments', () => {
+  const answer = { flights: [{ id: 'LY1' }] };
+  function setup(overrides: Record<string, unknown> = {}, handlerOptions: Record<string, unknown> = {}, connOverrides: Record<string, unknown> = {}) {
+    let spend = 0n;
+    const provider = makeProvider(10, 10, { name: 'api402', services: ['flights', 'chat'] });
+    provider.serviceApiProtocols = { flights: ['http-402'] };
+    provider.serviceUnitBillingModels = { flights: { 'http-402': { version: 1, components: [{ unit: 'completed_requests', priceUsd: 0.005 }] } } };
+    provider.pricing = { defaults: { inputUsdPerMillion: 10, outputUsdPerMillion: 10 }, services: { flights: { inputUsdPerMillion: 0, outputUsdPerMillion: 0 } } };
+    provider.handleRequest = vi.fn(async request => ({ requestId: request.requestId, statusCode: 200, headers: { 'content-type': 'application/json' }, body: new TextEncoder().encode(JSON.stringify(answer)) }));
+    delete (provider as Partial<Provider>).handleRequestStream;
+    const spm = makeSpmMock({
+      recordSpend: vi.fn((_channel: string, amount: bigint) => { spend += amount; }),
+      getCumulativeSpend: () => spend, getAcceptedCumulative: () => spend, ...overrides,
+    });
+    const frames: Uint8Array[] = [];
+    const paymentMux = { sendNeedAuth: vi.fn(), sendPaymentRequired: vi.fn() };
+    const handler = makeSellerRequestHandler({ providers: [provider], sellerPaymentManager: spm, sessionTracker: null, channelsClient: {} as any, announcer: null, emit: () => false, ...handlerOptions });
+    const { mux } = handler.handleConnection({ ...makeConn(frames), ...connOverrides }, 'b'.repeat(40), paymentMux as any);
+    const send = async (requestId = 'fixed', patch: Partial<SerializedHttpRequest> = {}) => {
+      await mux.handleFrame({ type: MessageType.HttpRequest, messageId: 1, payload: encodeHttpRequest({
+        requestId, method: 'POST', path: '/v1/data/flights/search?limit=5',
+        headers: { 'content-type': 'application/json' },
+        // The body is the operation's own: a `model` field in it names nothing here.
+        body: new TextEncoder().encode(JSON.stringify({ from: 'TLV', to: 'LIS', model: 'chat' })), ...patch,
+      }) });
+      return frames.map(frame => decodeHttpResponse(decodeFrame(frame).message!.payload)).reverse().find(response => response.requestId === requestId)!;
+    };
+    return { provider, spm, paymentMux, send, handler };
+  }
+
+  it('charges the per-request price for a delivered answer, with zero tokens', async () => {
+    const harness = setup();
+    const response = await harness.send();
+    expect(response.statusCode).toBe(200);
+    expect(JSON.parse(new TextDecoder().decode(response.body))).toEqual(answer);
+    expect(vi.mocked(harness.provider.handleRequest).mock.calls[0]![0].path).toBe('/v1/data/flights/search?limit=5');
+    expect(harness.spm.recordSpend).toHaveBeenCalledWith('session-1', 5000n);
+    expect(harness.paymentMux.sendNeedAuth).toHaveBeenCalledWith(expect.objectContaining({ lastRequestCost: '5000', inputTokens: '0', outputTokens: '0', billingUsage: { version: 1, units: { completed_requests: '1' } } }));
+  });
+
+  it('reserves no path under the service: a GET of its root or of a document is a paid call like any other', async () => {
+    let hasSession = false;
+    const harness = setup({ hasSession: () => hasSession });
+    for (const path of ['/v1/data/flights', '/v1/data/flights/', '/v1/data/flights/openapi.json']) {
+      expect((await harness.send(`unpaid ${path}`, { method: 'GET', path, body: new Uint8Array() })).statusCode).toBe(402);
+    }
+    expect(harness.provider.handleRequest).not.toHaveBeenCalled();
+    hasSession = true;
+    const response = await harness.send('root', { method: 'GET', path: '/v1/data/flights/openapi.json', body: new Uint8Array() });
+    expect(response.statusCode).toBe(200);
+    expect(vi.mocked(harness.provider.handleRequest).mock.calls[0]![0].path).toBe('/v1/data/flights/openapi.json');
+    expect(harness.spm.recordSpend).toHaveBeenCalledWith('session-1', 5000n);
+  });
+
+  it('negotiates payment before running an operation', async () => {
+    let hasSession = false;
+    const harness = setup({ hasSession: () => hasSession });
+    expect((await harness.send()).statusCode).toBe(402);
+    expect(harness.provider.handleRequest).not.toHaveBeenCalled();
+    expect(harness.paymentMux.sendPaymentRequired).toHaveBeenCalledOnce();
+    hasSession = true;
+    expect((await harness.send()).statusCode).toBe(200);
+    expect(harness.provider.handleRequest).toHaveBeenCalledOnce();
+  });
+
+  it('does not charge an error or an empty answer', async () => {
+    for (const [statusCode, body] of [[400, '{"error":"unknown airport"}'], [502, '{}'], [200, '']] as const) {
+      const harness = setup();
+      vi.mocked(harness.provider.handleRequest).mockImplementation(async request => ({ requestId: request.requestId, statusCode, headers: {}, body: new TextEncoder().encode(body) }));
+      expect((await harness.send()).statusCode).toBe(statusCode);
+      expect(harness.spm.recordSpend).toHaveBeenCalledWith('session-1', 0n);
+      expect(harness.paymentMux.sendNeedAuth).toHaveBeenCalledWith(expect.objectContaining({ lastRequestCost: '0', billingUsage: { version: 1, units: { completed_requests: '0' } } }));
+    }
+  });
+
+  it('lets the provider refuse an operation it does not serve, before any payment step', async () => {
+    const harness = setup({ hasSession: () => false });
+    harness.provider.checkRequest = vi.fn(request => request.path.startsWith('/v1/data/flights/search')
+      ? null
+      : { statusCode: 404, code: 'unknown_operation', message: 'flights has no operation at /book' });
+    const refused = await harness.send('refused', { path: '/v1/data/flights/book' });
+    expect(refused.statusCode).toBe(404);
+    expect(JSON.parse(new TextDecoder().decode(refused.body))).toEqual({ error: { code: 'unknown_operation', message: 'flights has no operation at /book' } });
+    expect(harness.provider.handleRequest).not.toHaveBeenCalled();
+    expect(harness.paymentMux.sendPaymentRequired).not.toHaveBeenCalled();
+    expect(harness.spm.recordSpend).not.toHaveBeenCalled();
+  });
+
+  it('serves a chat service and a data service of one seller, each billed its own way', async () => {
+    const harness = setup();
+    const chat = await harness.send('chat', {
+      path: '/v1/chat/completions',
+      body: new TextEncoder().encode(JSON.stringify({ model: 'chat', messages: [{ role: 'user', content: 'TLV to LIS' }] })),
+    });
+    expect(chat.statusCode).toBe(200);
+    expect(harness.spm.recordSpend).not.toHaveBeenCalledWith('session-1', 5000n);
+    const data = await harness.send('data');
+    expect(data.statusCode).toBe(200);
+    expect(harness.spm.recordSpend).toHaveBeenCalledWith('session-1', 5000n);
+    expect(vi.mocked(harness.provider.handleRequest).mock.calls.map(call => call[0].path)).toEqual(['/v1/chat/completions', '/v1/data/flights/search?limit=5']);
+  });
+
+  it('refuses an operation whose price does not fit in what is left of the reserve, when the seller checks estimates', async () => {
+    const harness = setup({ getReserveMax: () => 8_000n }, { reserveEstimateOverdraftUsdc: 0n });
+    expect((await harness.send('first')).statusCode).toBe(200);
+    // 5,000 of 8,000 is spent. The estimate of a data call is its price, so a second one does not fit and is not run.
+    const second = await harness.send('second');
+    expect(second.statusCode).toBe(402);
+    expect(JSON.parse(new TextDecoder().decode(second.body))).toMatchObject({ estimatedRequestCost: '5000', remainingLockedReserve: '3000' });
+    expect(harness.provider.handleRequest).toHaveBeenCalledTimes(1);
+    expect(harness.spm.recordSpend).toHaveBeenCalledTimes(1);
+  });
+
+  it("passes a data API's own 401, 402, 403 and 429 answers on unchanged", async () => {
+    for (const statusCode of [401, 402, 403, 429]) {
+      const harness = setup();
+      const body = JSON.stringify({ error: { code: `flights_${statusCode}`, detail: 'from the flights API' } });
+      vi.mocked(harness.provider.handleRequest).mockImplementation(async request => ({
+        requestId: request.requestId, statusCode, headers: { 'content-type': 'application/json' }, body: new TextEncoder().encode(body),
+      }));
+      const response = await harness.send(`s${statusCode}`);
+      expect(response.statusCode).toBe(statusCode);
+      expect(new TextDecoder().decode(response.body)).toBe(body);
+    }
+  });
+
+  it("marks a data provider's answers as its own and keeps a data API's 4xx out of the seller's health", async () => {
+    const events: Array<{ statusCode: number }> = [];
+    const emit = vi.fn((event: string, payload: { statusCode: number }) => { if (event === 'provider:response') events.push(payload); return true; });
+    const harness = setup({}, { emit });
+    vi.mocked(harness.provider.handleRequest).mockImplementation(async request => ({
+      requestId: request.requestId, statusCode: 401, headers: { 'content-type': 'application/json', 'x-antseed-data-response': 'forged' }, body: new TextEncoder().encode('{"error":"bad key"}'),
+    }));
+    for (const id of ['a', 'b', 'c']) {
+      const response = await harness.send(id);
+      expect(response.statusCode).toBe(401);
+      expect(response.headers['x-antseed-data-response']).toBe('provider');
+    }
+    expect(events).toEqual([]);
+    // A seller refusal before the operation runs carries no mark.
+    const refused = await harness.send('other', { path: '/v1/data/hotels/search' });
+    expect(refused.headers['x-antseed-data-response']).toBeUndefined();
+  });
+
+  it('runs a data call buffered even on a provider that can stream, and marks its answer', async () => {
+    const harness = setup();
+    const contract = '{"error":"payment_required","minBudgetPerRequest":"10000"}';
+    harness.provider.handleRequestStream = vi.fn(async () => { throw new Error('a data call must not stream'); });
+    vi.mocked(harness.provider.handleRequest).mockImplementation(async request => ({
+      requestId: request.requestId, statusCode: 402, headers: { 'content-type': 'application/json' }, body: new TextEncoder().encode(contract),
+    }));
+    const response = await harness.send('streamable', { headers: { 'content-type': 'application/json', accept: 'text/event-stream' } });
+    expect(response.statusCode).toBe(402);
+    expect(response.headers['x-antseed-data-response']).toBe('provider');
+    expect(new TextDecoder().decode(response.body)).toBe(contract);
+    expect(harness.provider.handleRequestStream).not.toHaveBeenCalled();
+  });
+
+  it('decodes stacked encodings, and passes an encoding it cannot undo on with its header', async () => {
+    const { gzipSync, brotliCompressSync } = await import('node:zlib');
+    const json = '{"flights":[]}';
+    const harness = setup();
+    vi.mocked(harness.provider.handleRequest).mockImplementationOnce(async request => ({
+      requestId: request.requestId, statusCode: 200, headers: { 'content-type': 'application/json', 'content-encoding': 'gzip, br' },
+      body: new Uint8Array(brotliCompressSync(gzipSync(Buffer.from(json)))),
+    }));
+    const stacked = await harness.send('stacked');
+    expect(new TextDecoder().decode(stacked.body)).toBe(json);
+    expect(stacked.headers['content-encoding']).toBeUndefined();
+
+    vi.mocked(harness.provider.handleRequest).mockImplementationOnce(async request => ({
+      requestId: request.requestId, statusCode: 200, headers: { 'content-type': 'application/json', 'content-encoding': 'zstd' },
+      body: new Uint8Array([1, 2, 3]),
+    }));
+    const unknown = await harness.send('zstd');
+    expect(unknown.headers['content-encoding']).toBe('zstd');
+    expect([...unknown.body]).toEqual([1, 2, 3]);
+  });
+
+  it('passes an answer that does not decode on without its encoding, and refuses one too large for a frame, free and unmarked', async () => {
+    const { gzipSync } = await import('node:zlib');
+    const health: number[] = [];
+    const harness = setup({}, { emit: (event: string, payload: { statusCode: number }) => { if (event === 'provider:response') health.push(payload.statusCode); return true; } });
+    vi.mocked(harness.provider.handleRequest).mockImplementationOnce(async request => ({
+      requestId: request.requestId, statusCode: 200, headers: { 'content-type': 'application/json', 'content-encoding': 'gzip' },
+      body: new TextEncoder().encode('{"flights":[]}'),
+    }));
+    const undecodable = await harness.send('undecodable');
+    expect(undecodable.statusCode).toBe(200);
+    expect(new TextDecoder().decode(undecodable.body)).toBe('{"flights":[]}');
+    expect(undecodable.headers['content-encoding']).toBeUndefined();
+
+    vi.mocked(harness.provider.handleRequest).mockImplementationOnce(async request => ({
+      requestId: request.requestId, statusCode: 200, headers: { 'content-type': 'application/json', 'content-encoding': 'gzip' },
+      body: new Uint8Array(gzipSync(Buffer.alloc(17 * 1024 * 1024))),
+    }));
+    const tooLarge = await harness.send('too-large');
+    expect(tooLarge.statusCode).toBe(502);
+    expect(JSON.parse(new TextDecoder().decode(tooLarge.body))).toMatchObject({ error: { code: 'data_response_too_large' } });
+    // The node's own refusal, not the API's answer.
+    expect(tooLarge.headers['x-antseed-data-response']).toBeUndefined();
+    expect(harness.spm.recordSpend).toHaveBeenLastCalledWith('session-1', 0n);
+
+    // An answer sent unencoded is held to the same cap.
+    vi.mocked(harness.provider.handleRequest).mockImplementationOnce(async request => ({
+      requestId: request.requestId, statusCode: 200, headers: { 'content-type': 'application/json' },
+      body: new Uint8Array(MAX_DATA_RESPONSE_BYTES + 1),
+    }));
+    const raw = await harness.send('raw-too-large');
+    expect(raw.statusCode).toBe(502);
+    expect(harness.spm.recordSpend).toHaveBeenLastCalledWith('session-1', 0n);
+
+    // The largest answer it relays fits one frame, with the headers a seller adds.
+    vi.mocked(harness.provider.handleRequest).mockImplementationOnce(async request => ({
+      requestId: request.requestId, statusCode: 200, headers: { 'content-type': 'application/json' },
+      body: new Uint8Array(MAX_DATA_RESPONSE_BYTES),
+    }));
+    const largest = await harness.send('largest');
+    expect(largest.statusCode).toBe(200);
+    expect(largest.body.length).toBe(MAX_DATA_RESPONSE_BYTES);
+    const sent = encodeHttpResponse({ ...largest, headers: { ...largest.headers, 'x-antseed-example-header': 'x'.repeat(256) } });
+    expect(sent.length + FRAME_HEADER_SIZE).toBeLessThanOrEqual(MAX_FRAME_PLAINTEXT_BYTES);
+    // The node's refusals say nothing of the API's health: a buyer can ask for a large answer.
+    expect(health).toEqual([200, 200]);
+  });
+
+  it('passes plain bytes under a stale br label on as sent, and refuses a corrupt gzip answer, free and unmarked', async () => {
+    const { gzipSync } = await import('node:zlib');
+    const harness = setup();
+    // Brotli reads a body that starts with "3" as an empty stream: the answer must not come back empty.
+    vi.mocked(harness.provider.handleRequest).mockImplementationOnce(async request => ({
+      requestId: request.requestId, statusCode: 200, headers: { 'content-type': 'text/csv', 'content-encoding': 'br' },
+      body: new TextEncoder().encode('3,4\n5,6\n'),
+    }));
+    const csv = await harness.send('csv');
+    expect(csv.statusCode).toBe(200);
+    expect(new TextDecoder().decode(csv.body)).toBe('3,4\n5,6\n');
+    expect(csv.headers['content-encoding']).toBeUndefined();
+    expect(harness.spm.recordSpend).toHaveBeenLastCalledWith('session-1', 5000n);
+
+    const gzip = gzipSync(Buffer.from('{"flights":[{"id":"LY1"}]}'));
+    vi.mocked(harness.provider.handleRequest).mockImplementationOnce(async request => ({
+      requestId: request.requestId, statusCode: 200, headers: { 'content-type': 'application/json', 'content-encoding': 'gzip' },
+      body: new Uint8Array(gzip.subarray(0, gzip.length - 4)),
+    }));
+    const corrupt = await harness.send('corrupt');
+    expect(corrupt.statusCode).toBe(502);
+    expect(JSON.parse(new TextDecoder().decode(corrupt.body))).toMatchObject({ error: { code: 'data_response_undecodable' } });
+    expect(corrupt.headers['x-antseed-data-response']).toBeUndefined();
+    expect(harness.spm.recordSpend).toHaveBeenLastCalledWith('session-1', 0n);
+  });
+
+  it("keeps a data API's 402 out of the seller's health, counts its 5xx, and passes both on unchanged", async () => {
+    const events: Array<{ statusCode: number }> = [];
+    const emit = vi.fn((event: string, payload: { statusCode: number }) => { if (event === 'provider:response') events.push(payload); return true; });
+    const harness = setup({}, { emit });
+    for (const statusCode of [402, 503]) {
+      const body = `{"error":"flights_${statusCode}"}`;
+      vi.mocked(harness.provider.handleRequest).mockImplementationOnce(async request => ({
+        requestId: request.requestId, statusCode, headers: { 'content-type': 'application/json' }, body: new TextEncoder().encode(body),
+      }));
+      const response = await harness.send(`s${statusCode}`);
+      expect(response.statusCode).toBe(statusCode);
+      expect(new TextDecoder().decode(response.body)).toBe(body);
+      expect(response.headers['x-antseed-data-response']).toBe('provider');
+    }
+    // A 402 may be an operation priced above the listed price, which any buyer can call for free.
+    expect(events.map(event => event.statusCode)).toEqual([503]);
+  });
+
+  it('refuses a data call to a service that lists no per-request price, before any payment step', async () => {
+    const harness = setup({ hasSession: () => false });
+    harness.provider.serviceUnitBillingModels = {};
+    const response = await harness.send('unpriced');
+    expect(response.statusCode).toBe(503);
+    expect(JSON.parse(new TextDecoder().decode(response.body))).toMatchObject({ error: { code: 'billing_configuration_error' } });
+    expect(harness.provider.handleRequest).not.toHaveBeenCalled();
+    expect(harness.paymentMux.sendPaymentRequired).not.toHaveBeenCalled();
+  });
+
+  it('hands the provider a canonical data path, and signs the response over the path the buyer sent', async () => {
+    const harness = setup({}, {}, { hasRemoteCapability: () => true });
+    const signed: SerializedHttpRequest[] = [];
+    vi.spyOn(harness.handler as any, '_sendResponseAuthBestEffort').mockImplementation((...args: unknown[]) => { signed.push(args[1] as SerializedHttpRequest); });
+    const response = await harness.send('escaped', { path: '/V1/DATA/fl%69ghts/search?limit=5' });
+    expect(response.statusCode).toBe(200);
+    expect(vi.mocked(harness.provider.handleRequest).mock.calls[0]![0].path).toBe('/v1/data/flights/search?limit=5');
+    expect(signed.map(request => request.path)).toEqual(['/V1/DATA/fl%69ghts/search?limit=5']);
+  });
+
+  it('checks a data call against the reserve by its price, never by its body read as tokens', async () => {
+    const harness = setup({ getReserveMax: () => 8_000n }, { reserveEstimateOverdraftUsdc: 0n });
+    harness.provider.pricing = { defaults: { inputUsdPerMillion: 10, outputUsdPerMillion: 10 }, services: { flights: { inputUsdPerMillion: 10, outputUsdPerMillion: 10 } } };
+    const body = new TextEncoder().encode(JSON.stringify({ from: 'TLV', max_tokens: 1_000_000, notes: 'x'.repeat(20_000) }));
+    const response = await harness.send('big', { body });
+    expect(response.statusCode).toBe(200);
+    expect(harness.spm.recordSpend).toHaveBeenCalledWith('session-1', 5000n);
+  });
+
+  it('decodes a compressed data answer, since the encoding header is not forwarded', async () => {
+    const harness = setup();
+    const { gzipSync } = await import('node:zlib');
+    vi.mocked(harness.provider.handleRequest).mockImplementation(async request => ({
+      requestId: request.requestId, statusCode: 200,
+      headers: { 'content-type': 'application/json', 'content-encoding': 'gzip', 'content-length': '999' },
+      body: new Uint8Array(gzipSync(Buffer.from('{"flights":[{"id":"LY1"}]}'))),
+    }));
+    const response = await harness.send('gzip');
+    expect(response.statusCode).toBe(200);
+    expect(new TextDecoder().decode(response.body)).toBe('{"flights":[{"id":"LY1"}]}');
+    expect(response.headers['content-encoding']).toBeUndefined();
+    expect(response.headers['content-length']).toBeUndefined();
+  });
+
+  it("serves an encoded parameter, an encoded service name and a trailing slash, with the API's path as sent", async () => {
+    const harness = setup();
+    const paths = ['/v1/data/flights/airports/New%20York', '/v1/data/fl%69ghts/search?limit=5', '/v1/data/flights/search/'];
+    for (const [index, path] of paths.entries()) {
+      const response = await harness.send(`ok-${index}`, { method: index === 0 ? 'GET' : 'POST', path, ...(index === 0 ? { body: new Uint8Array() } : {}) });
+      expect(response.statusCode).toBe(200);
+    }
+    // The provider gets the service it is billed as, written one way; the API's own path is as sent.
+    expect(vi.mocked(harness.provider.handleRequest).mock.calls.map(call => call[0].path)).toEqual([
+      '/v1/data/flights/airports/New%20York', '/v1/data/flights/search?limit=5', '/v1/data/flights/search/',
+    ]);
+    expect(harness.spm.recordSpend).toHaveBeenCalledTimes(3);
+  });
+
+  it('refuses a data path that could reach another operation, before any payment step', async () => {
+    const harness = setup({ hasSession: () => false });
+    const paths = [
+      '/v1/data/flights/../admin', '/v1/data/flights/%2e%2e/admin', '/v1/data/flights/a%2Fb',
+      '/v1/data/flights/a%252Fb', '/v1/data/flights//search', '/v1/data/fl%69ghts/..%2Fopenapi.json',
+    ];
+    for (const [index, path] of paths.entries()) {
+      const response = await harness.send(`bad-${index}`, { path });
+      expect(response.statusCode).toBe(400);
+      expect(JSON.parse(new TextDecoder().decode(response.body))).toMatchObject({ error: { code: 'invalid_request_path' } });
+    }
+    // A GET is checked too, an encoded service name among it.
+    const read = await harness.send('bad-get', { method: 'GET', path: '/v1/data/flights%2F..%2Fadmin/openapi.json', body: new Uint8Array() });
+    expect(read.statusCode).toBe(400);
+    expect(harness.provider.handleRequest).not.toHaveBeenCalled();
+    expect(harness.paymentMux.sendPaymentRequired).not.toHaveBeenCalled();
+    // An inference path keeps the strict check: an escape there is still refused.
+    const chat = await harness.send('chat', { path: '/v1/chat/compl%65tions', body: new TextEncoder().encode('{"model":"chat","messages":[]}') });
+    expect(chat.statusCode).toBe(400);
+  });
+
+  it("passes a data answer's cost fields on byte for byte, filters its headers like any answer and drops the network's own", async () => {
+    const harness = setup();
+    // Shaped like an inference answer whose upstream cost a seller removes; for a data API these are its own fields.
+    const body = '{ "choices": [], "provider": "Example API",\n  "usage": {"cost": 0.42, "estimated_cost": 1, "is_byok": false} }';
+    vi.mocked(harness.provider.handleRequest).mockImplementation(async request => ({
+      requestId: request.requestId, statusCode: 200,
+      headers: { 'content-type': 'application/json', 'x-ratelimit-remaining': '7', 'set-cookie': 'session=upstream', 'x-antseed-example': 'sent', 'x-antseed-data-response': 'forged' },
+      body: new TextEncoder().encode(body),
+    }));
+    const response = await harness.send('cost');
+    expect(response.statusCode).toBe(200);
+    expect(new TextDecoder().decode(response.body)).toBe(body);
+    expect(response.headers).toMatchObject({ 'content-type': 'application/json', 'x-antseed-data-response': 'provider' });
+    expect(response.headers['x-antseed-example']).toBeUndefined();
+    expect(response.headers['x-ratelimit-remaining']).toBeUndefined();
+    expect(response.headers['set-cookie']).toBeUndefined();
+  });
+
+  it('sends a chat request that names no provider to the chat provider, never to a data-only one', async () => {
+    const harness = setup();
+    const chat = makeProvider(0, 0, { name: 'chat-provider', services: ['flights'] });
+    chat.serviceApiProtocols = { flights: ['openai-chat-completions'] };
+    chat.handleRequest = vi.fn(async request => ({ requestId: request.requestId, statusCode: 200, headers: { 'content-type': 'application/json' }, body: new TextEncoder().encode('{"choices":[]}') }));
+    delete (chat as Partial<Provider>).handleRequestStream;
+    const mixed = setup({}, { providers: [harness.provider, chat] });
+    const response = await mixed.send('chat', {
+      path: '/v1/chat/completions',
+      body: new TextEncoder().encode(JSON.stringify({ model: 'flights', messages: [{ role: 'user', content: 'TLV to LIS' }] })),
+    });
+    expect(response.statusCode).toBe(200);
+    expect(chat.handleRequest).toHaveBeenCalledOnce();
+    expect(harness.provider.handleRequest).not.toHaveBeenCalled();
+  });
+
+  it('serves every call from the provider the buyer names', async () => {
+    const harness = setup();
+    const second = makeProvider(10, 10, { name: 'api402-b', services: ['flights'] });
+    second.serviceApiProtocols = { flights: ['http-402'] };
+    second.serviceUnitBillingModels = harness.provider.serviceUnitBillingModels;
+    second.pricing = harness.provider.pricing;
+    second.handleRequest = vi.fn(async request => ({ requestId: request.requestId, statusCode: 200, headers: { 'content-type': 'application/json' }, body: new TextEncoder().encode('{"from":"b"}') }));
+    delete (second as Partial<Provider>).handleRequestStream;
+    const named = setup({}, { providers: [harness.provider, second] });
+    const headers = { 'content-type': 'application/json', 'x-antseed-provider': 'api402-b' };
+    expect((await named.send('read-b', { method: 'GET', path: '/v1/data/flights/airports', headers, body: new Uint8Array() })).statusCode).toBe(200);
+    expect((await named.send('call-b', { headers })).statusCode).toBe(200);
+    expect(vi.mocked(second.handleRequest).mock.calls.map(call => call[0].path)).toEqual(['/v1/data/flights/airports', '/v1/data/flights/search?limit=5']);
+    // The first provider of the same service answered neither.
+    expect(harness.provider.handleRequest).not.toHaveBeenCalled();
+  });
+
+  it('refuses a request for a data service this seller does not offer before any payment step', async () => {
+    const harness = setup();
+    const response = await harness.send('other', { path: '/v1/data/hotels/search' });
+    expect(response.statusCode).toBe(400);
+    expect(JSON.parse(new TextDecoder().decode(response.body))).toMatchObject({ error: { code: 'model_not_found' } });
+    expect(harness.provider.handleRequest).not.toHaveBeenCalled();
+    expect(harness.paymentMux.sendPaymentRequired).not.toHaveBeenCalled();
   });
 });

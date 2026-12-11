@@ -6,6 +6,10 @@ This project uses selective package publishing. Each release entry lists the pub
 
 ## Unreleased
 
+### Added
+
+- Data services (`@antseed/protocol`, `@antseed/api-adapter`, `@antseed/buyer-core`, `@antseed/node`, `@antseed/router-local`, `@antseed/cli`): sellers can offer an HTTP API that already charges per request over HTTP 402 (x402 `exact` or MPP `charge`) as a service on the new `http-402` protocol, and buyers call it through the proxy at `/v1/data/<service>/<path>`, with the API's own path, query and body passed through unchanged and no path reserved. A call is billed once, as one `completed_requests` unit, when it comes back as a 2xx with a body; errors, the API's own `402` among them, are free. A service on `http-402` announces no other protocol and lists one per-request price; a seller node refuses to start a provider whose data service does not. Data services are listed under `GET /v1/models?type=data`, need peer metadata v20, and are not yet reachable through the gateway. See `docs/protocol/data-services.md`.
+
 ### Changed
 
 - Source builds: building from source needs pnpm 12 (`packageManager` pins 12.26.0; pnpm 9 no longer gets fixes). The settings that were in `package.json#pnpm` and `.npmrc` now live in `pnpm-workspace.yaml`, and the dependencies allowed to run install scripts are the ones set to `true` under its `allowBuilds`. The Nix flake builds the same pnpm release.

@@ -1,6 +1,6 @@
 import { CODING_ONLY_SUFFIX_RE, canonicalModelKey } from '../model-identity.js';
 import { parseVerifierCapabilities } from './verifier-capabilities.js';
-import { AUDIO_SPEECH_PROTOCOLS, NATIVE_VIDEO_PROTOCOLS, isAudioSpeechProtocol, isNativeVideoProtocol, isRoutingProtocol, type AudioSpeechProtocol, type NativeVideoProtocol } from '@antseed/protocol/service-api';
+import { AUDIO_SPEECH_PROTOCOLS, DATA_SERVICE_PROTOCOLS, NATIVE_VIDEO_PROTOCOLS, isAudioSpeechProtocol, isDataServiceProtocol, isNativeVideoProtocol, isRoutingProtocol, type AudioSpeechProtocol, type DataServiceProtocol, type NativeVideoProtocol } from '@antseed/protocol/service-api';
 import { isServiceHealthFailing, providerServiceHealthFor, providerServicePerformanceFor, type ServiceCapabilities, type ServiceHealth, type ServicePerformance } from '@antseed/protocol/peer-metadata';
 import type { ProviderServiceHealthMatrixEntry, ProviderServicePerformanceMatrixEntry } from '@antseed/protocol/peer-pricing';
 import { componentMatchesAttributes } from '@antseed/protocol/billing';
@@ -12,7 +12,8 @@ export type CatalogServiceProtocol =
   | 'openai-images'
   | 'typesafe-systemone'
   | NativeVideoProtocol
-  | AudioSpeechProtocol;
+  | AudioSpeechProtocol
+  | DataServiceProtocol;
 
 /** Signed capabilities, with modalities as plain strings. */
 export type CatalogServiceCapabilities = Omit<ServiceCapabilities, 'inputs' | 'outputs'> & {
@@ -63,8 +64,9 @@ export type NetworkServiceCatalogPeer = {
 /**
  * `decision`: System One models return typed answers, not text or images.
  * `speech`: text-to-speech models return an audio file.
+ * `data`: an HTTP API that charges per request over HTTP 402, billed per completed request.
  */
-export type NetworkServiceOfferType = 'text' | 'image' | 'decision' | 'video' | 'speech';
+export type NetworkServiceOfferType = 'text' | 'image' | 'decision' | 'video' | 'speech' | 'data';
 
 export type NetworkServiceOffer = {
   unitBillingModels?: NonNullable<NetworkServiceCatalogPeer['providerServiceUnitBillingModels']>[string]['services'][string];
@@ -116,6 +118,7 @@ const VALID_PROTOCOLS = new Set<string>([
   'typesafe-systemone',
   ...NATIVE_VIDEO_PROTOCOLS,
   ...AUDIO_SPEECH_PROTOCOLS,
+  ...DATA_SERVICE_PROTOCOLS,
 ]);
 
 export function inferServiceProtocol(provider: string): Exclude<CatalogServiceProtocol, 'openai-images'> | null {
@@ -268,6 +271,7 @@ export function serviceOfferType(
 ): NetworkServiceOfferType {
   if (isNativeVideoProtocol(protocol)) return 'video';
   if (isAudioSpeechProtocol(protocol)) return 'speech';
+  if (isDataServiceProtocol(protocol)) return 'data';
   if (protocol === 'typesafe-systemone') return 'decision';
   if (protocol === 'openai-images' || capabilities?.outputs?.includes('image')) return 'image';
   return 'text';
@@ -290,13 +294,16 @@ export function buildNetworkServiceOffers(
         const performance = providerServicePerformanceFor(peer.providerServicePerformance, provider, serviceId);
         const protocols = peer.providerServiceApiProtocols?.[provider]?.services?.[serviceId] ?? [];
         const billingModels = peer.providerServiceUnitBillingModels?.[provider]?.services?.[serviceId];
-        if (protocols.some(isRoutingProtocol) || Object.values(billingModels ?? {}).some(model => (model?.components ?? []).some(component => component.unit === 'completed_requests'))) continue;
+        // Routers are listed apart (see routing-services). Completed requests alone do not mark
+        // a router: data services bill the same unit.
+        const billsCompletedRequests = Object.values(billingModels ?? {}).some(model => (model?.components ?? []).some(component => component.unit === 'completed_requests'));
+        if (protocols.some(isRoutingProtocol) || (billsCompletedRequests && !protocols.some(isDataServiceProtocol))) continue;
         const capabilities = peer.providerServiceCapabilities?.[provider]?.services?.[serviceId];
         const categories = peer.providerServiceCategories?.[provider]?.services?.[serviceId];
         const protocol = resolveServiceProtocol(protocols, provider);
         const type = serviceOfferType(protocol, capabilities);
         const pricing = resolvePricing(peer, provider, serviceId);
-        const unitPriced = type === 'video' || type === 'speech';
+        const unitPriced = type === 'video' || type === 'speech' || type === 'data';
         if (!verifierIds) {
           verifierIds = parseVerifierCapabilities(peer.capabilities).supported;
           if (memo) memo.verifierIds = verifierIds;
@@ -349,9 +356,26 @@ export function speechOfferUsdPerCharacter(offer: NetworkServiceOffer): number |
     : null;
 }
 
+/**
+ * USD per completed request an offer bills on `http-402`: its one `completed_requests`
+ * price, which every call pays. 0 for a billing model with no components (free); null when
+ * the offer publishes no data price.
+ */
+export function dataOfferUsdPerRequest(offer: NetworkServiceOffer): number | null {
+  const model = offer.unitBillingModels?.['http-402'];
+  if (!model) return null;
+  const component = model.components[0];
+  if (!component) return 0;
+  return component.unit === 'completed_requests' && component.match === undefined
+    && Number.isFinite(component.priceUsd) && component.priceUsd >= 0
+    ? component.priceUsd
+    : null;
+}
+
 function comparableOfferPrice(offer: NetworkServiceOffer): number {
   if (offer.type === 'image') return offer.minImageUsdPerImage ?? Number.POSITIVE_INFINITY;
   if (offer.type === 'speech') return speechOfferUsdPerCharacter(offer) ?? Number.POSITIVE_INFINITY;
+  if (offer.type === 'data') return dataOfferUsdPerRequest(offer) ?? Number.POSITIVE_INFINITY;
   if (offer.inputUsdPerMillion === undefined || offer.outputUsdPerMillion === undefined) {
     return Number.POSITIVE_INFINITY;
   }

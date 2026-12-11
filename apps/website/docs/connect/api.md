@@ -66,7 +66,8 @@ Do not publish port 8377 itself, for example with a router port forward, `socat`
 | `POST /v1/systemone` | Typed questions to decision models; see the [decisions skill](https://github.com/Antseed/antseed/tree/main/skills/antseed-decisions) |
 | `POST /api/v1/video/queue`, `POST /api/v1/video/retrieve` | Venice-format video jobs |
 | `POST /fal/v1/video/queue`, `POST /fal/v1/video/retrieve` | fal-format video jobs, with the fal endpoint id as `model` |
-| `GET /v1/models`, `GET /v1/models/<id>` | Network-wide model catalog, answered locally and free. Filter with `?type=text`, `images`, `videos`, `speech` or `decisions`. Routing services are listed only under `?type=router` |
+| `<METHOD> /v1/data/<service>/<path>` | A paid HTTP API's own path, query and body, passed through unchanged; see [Paid HTTP APIs](#paid-http-apis) |
+| `GET /v1/models`, `GET /v1/models/<id>` | Network-wide model catalog, answered locally and free. Filter with `?type=text`, `images`, `videos`, `speech`, `decisions` or `data`. Routing services are listed only under `?type=router` |
 
 Your tool's format does not need to match the seller's. The proxy translates between Anthropic Messages, OpenAI Chat Completions and OpenAI Responses when needed. Image and speech endpoints are never translated: the seller must serve `openai-images` or `openai-audio-speech`.
 
@@ -156,6 +157,20 @@ curl http://localhost:8377/v1/audio/speech \
 With `"stream_format": "sse"`, the audio comes back as OpenAI's stream of events instead: base64 `speech.audio.delta` chunks, then `speech.audio.done`. Send `Accept: text/event-stream` too to get the events as they arrive; without it they come all at once at the end. Not every model streams events: an upstream that ignores the field answers with the audio file.
 
 You pay per character of `input`, only when audio comes back, as a file or as a stream of events that ends with `speech.audio.done`. A voice the seller does not offer is refused with `400 unsupported_voice` and the list of its voices; you never get a different voice than the one you asked for. Without `voice`, the seller's upstream picks its default voice; some upstreams (OpenAI) require one, so send a voice the seller lists.
+
+### Paid HTTP APIs
+
+A data service is an HTTP API that already charges per request over HTTP 402 (x402 or MPP), sold by a seller on the `http-402` protocol. Use `http://localhost:8377/v1/data/<service>` as the API's base URL: everything after it is the API's own path, query and body, passed on as sent, and nothing under it is reserved. Find data services and their per-request price with `GET /v1/models?type=data`.
+
+```bash
+curl -s http://localhost:8377/v1/models?type=data | jq '.data[] | {id}'
+
+curl http://localhost:8377/v1/data/<peerId>@<service>/<path> \
+  -H 'content-type: application/json' \
+  -d '<the API'"'"'s own body>'
+```
+
+You pay the listed price once per call that comes back as a 2xx with a body; an error, the API's own `402` among them, is free. The seller pays the API. A call other than a `GET`, `HEAD` or `OPTIONS` is never sent again to another seller once it may have run. The full rules are in [Data services](https://github.com/Antseed/antseed/blob/main/docs/protocol/data-services.md).
 
 ## Choose the model and seller
 

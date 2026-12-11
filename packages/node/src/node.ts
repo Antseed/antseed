@@ -124,6 +124,7 @@ import { IdentityClient } from "./payments/evm/identity-client.js";
 import { SellerRequestHandler, assertSameNameUpstreamsAgree, assertSingleRoutingService } from "./seller-request-handler.js";
 import { ServicePerformanceTracker } from "./health/service-performance.js";
 import { announcedProviderName, withDefaultServiceApiProtocols } from "./discovery/provider-id.js";
+import { dataServiceConfigErrors } from "./discovery/data-service-config.js";
 import {
   BuyerRequestHandler,
   type RequestStreamCallbacks,
@@ -694,6 +695,11 @@ export class AntseedNode extends EventEmitter {
   }
 
   registerProvider(provider: Provider): void {
+    // A data service it could not bill or reach is refused here, by name, not dropped later.
+    const dataErrors = dataServiceConfigErrors(provider);
+    if (dataErrors.length > 0) {
+      throw new Error(`Provider "${provider.name}" cannot serve its data services: ${dataErrors.map((error) => error.message).join('; ')}`);
+    }
     this._providers.push(provider);
   }
 

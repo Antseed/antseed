@@ -1,0 +1,159 @@
+# Data services (`http-402`)
+
+A data service is an HTTP API that already charges per request with HTTP 402 Payment Required,
+under x402 v2 (scheme `exact`) or MPP (intent `charge`), offered on the network by a seller. The
+buyer calls the API's own method, path and body through the buyer proxy and pays the seller a
+fixed price for each completed request, through the same payment channel as any other service.
+The seller pays the API.
+
+The protocol id names that existing standard. The network defines no API format, reads no
+payment challenge and stores no description: x402 or MPP is only between the seller and the API.
+
+## Requests
+
+The service is named in the path. Everything after it is the API's own path, query string and
+body, passed on as sent, so `/v1/data/<service>` works as the API's base URL.
+
+| Request | What it does | Cost |
+|---|---|---|
+| `<METHOD> /v1/data/<service>/<path>` | Calls the API at `<path>`. The path, the query string and the body are passed on as sent; the proxy and the seller add their own `x-antseed-*` headers | One completed request for a 2xx answer with a body |
+
+No path under the service is reserved: `GET /v1/data/<service>` is the API's own `GET /`, and
+`GET /v1/data/<service>/openapi.json` is its own `GET /openapi.json`. Both are calls like any
+other.
+
+The path is the API's own, so the seller passes it on with its percent escapes
+(`/v1/data/flights/airports/New%20York`, an encoded service name) and a trailing slash
+(`/v1/data/flights/search/`). It refuses, with `400 invalid_request_path` and before any payment
+step, a path that could reach another operation than the one billed: a dot segment (`.` or `..`),
+one that is encoded (`%2e%2e`), an encoded slash or backslash (`%2F`, `%5C`), any of these encoded
+twice (`%252F`), an encoded control character, a malformed escape, a `;`, or an empty segment
+anywhere but at the end. The query string is not checked. Paths of every other service keep the
+strict rule: no percent escapes, empty segments or dot segments at all.
+
+A buyer chooses a seller with the `x-antseed-pin-peer` header, with `<peerId>@<service>` as the
+service in the path (`/v1/data/<peerId>@<service>/<path>`), or with a session pin. The proxy sends
+the bare service to the seller.
+
+A data call is one request and one buffered response. A `stream` field in the body or an
+`Accept: text/event-stream` header is the API's own and does not switch the proxy to streaming.
+
+A call other than a `GET`, `HEAD` or `OPTIONS` goes to one seller. If its answer fails or does not
+arrive, the proxy does not send it to another seller, since the call may already have run and a
+write must not run twice, and it is not sent again to the same seller either. It moves on only
+after a refusal that comes before the call runs: a seller that does not serve the service, or a
+payment the buyer could not make. The failure still counts against the seller. Reads fail over
+like any other request, so a second seller may pay the API for a read again; the buyer pays only
+the seller that delivers.
+
+The API's answers, errors included, come back as sent: the seller and the proxy do not rewrite its
+`401`, `403`, `413` or `429`, and do not judge a `2xx` by the shape of its body. A `402` from the
+API (a seller that could not pay it may pass it on) is the API's own error: it reaches the buyer as
+sent and costs nothing. It does not count against the seller's health: it may mean the seller could
+not pay, or that the buyer called an operation the API prices above the listed price, which any
+buyer can do for free. A provider plugin that cannot pay the API says so through its account check
+(`checkUpstreamAccount`).
+Only the seller's `payment_required` answer starts a payment step. The seller node marks every
+answer the API gave with `x-antseed-data-response: provider`, so the buyer never reads one as a
+payment step or a service refusal. The seller's own refusals of a data call (a path it does not
+serve, a free allowance used up) carry no mark and are adapted like any other seller error.
+
+The seller never rewrites an answer's body: a `usage` or `cost` field in it is the API's own data,
+so it is not replaced with the seller's price as an inference answer's is. A body the API sent
+compressed (gzip, deflate or br) is decoded, since the encoding header is not passed on. A body
+in an encoding the seller cannot undo (`zstd`, for example) is passed on as sent with its
+`Content-Encoding`. One that does not decode, or decodes from only part of its bytes, is passed on
+as sent without it (a plugin that fetched it has usually had it decoded already), unless it starts
+as its encoding does: then it is corrupt, and answered with `502 data_response_undecodable`. A body
+larger than one answer carries (16 MiB less 64 KiB, as sent or decoded) is answered with
+`502 data_response_too_large`. Both cost nothing, carry no `x-antseed-data-response` mark, and do
+not count against the seller's health. Its headers pass the same filter as every
+answer: `content-type`, `content-disposition`, `content-language`, `cache-control` and
+`retry-after`. An `x-antseed-*` header the API sent is dropped: those are the network's own.
+
+The provider receives the call at `/v1/data/<service>/<path>`, with the service it is billed as
+written in one form whatever escapes or case the buyer used, and the API's path as sent.
+
+## Billing
+
+Data services bill `completed_requests`, the unit model routing uses (see
+[unit-billing-services.md](unit-billing-services.md)). One price per service.
+
+```ts
+serviceApiProtocols: { flights: ['http-402'] },
+serviceUnitBillingModels: {
+  flights: {
+    'http-402': { version: 1, components: [{ unit: 'completed_requests', priceUsd: 0.005 }] },
+  },
+},
+```
+
+- A call that returns a 2xx status with a body is one completed request. That includes an
+  empty result set such as `{"rows":[]}`.
+- A refusal, an error (the API's own `402` among them) and a 2xx with no body are free. A seller
+  that wants an empty result to be free answers it with `204` or with no body.
+- Buyer and seller run the same function on the same request and response bytes
+  (`@antseed/buyer-core/unit-billing`), so they always agree on the charge.
+- A billing model with no components is a free service.
+- A service on `http-402` must list its billing model, with at most one component and no `match`,
+  so the price it lists is the price every call pays. A data call to a service without one is
+  refused before any payment step (`503 billing_configuration_error`), never served free or billed
+  by tokens.
+
+Payment uses the existing flow (channel opening, top-ups, `402` retries, NeedAuth, settlement); data
+adds no payment message. The price is in the service's listing, so the buyer knows it before the
+call.
+
+## Serving a data service
+
+This repository ships no provider for the protocol. A provider plugin written to this page serves
+it (start from [templates/provider-plugin/](templates/provider-plugin/)). For each data service,
+backed by one API, it:
+
+- reads the API's per-request price from the API's own 402 challenge: an x402 v2 `accepts[]`
+  entry with scheme `exact` (`amount`, in the asset's base units), or an MPP challenge with intent
+  `charge` (`request.amount`);
+- lists the service with `serviceApiProtocols: { <service>: ['http-402'] }` and that price, plus
+  its own margin, as a `completed_requests` price under `serviceUnitBillingModels`. A data service
+  announces `http-402` and no other protocol: a seller that also sells chat does it under another
+  service name;
+- answers every request under `/v1/data/<service>/` by calling the API at the rest of the path,
+  paying the API's 402 with its own wallet or a payment service it uses, and returns the API's
+  answer as is;
+- may refuse a request it would not serve with `Provider.checkRequest`. A refused request opens no
+  channel and costs nothing.
+
+Only an API with a fixed price per request fits: x402 `exact` or MPP `charge`. An API whose price
+is known only after the call (x402 `upto`, an MPP `session`) has no price to list.
+
+`dataServiceRoute` in `@antseed/api-adapter` (also exported from `@antseed/node`) reads the
+service and the API path of a request.
+
+## Discovery
+
+Peer metadata v20 adds the `http-402` protocol. Sellers still serve v12 to v19 to older buyers
+with data services left out, so those buyers keep seeing the seller's other services.
+
+Data services are listed with type `data` (`GET /v1/models?type=data`), priced per request.
+
+A service that announces `http-402` announces nothing else, and lists one per-request price. A
+seller node refuses to start a provider whose data service breaks this, with an error naming the
+service and the protocols it announced; a buyer refuses the same metadata from a peer.
+
+Health probes are off for data services: a call costs the seller money.
+
+## Limits
+
+- The buyer's price caps in `router-local` are per million tokens, so they do not apply to a data
+  service: a data route is never refused for its price, and its per-request price is the one
+  shown before the call.
+- Streaming answers are not supported: every data call is buffered.
+
+## Not covered yet
+
+- A description of a service (what its API offers and how to call it). Where one lives, if
+  anywhere, is open; no path under `/v1/data/<service>/` is reserved for it.
+- Data services through the gateway (`/v1/data/` with an API key), and gateway console and desktop
+  screens for them.
+- A price per operation, and the operation in the SpendingAuth metadata.
+- An API priced per session or after the call (x402 `upto`, MPP `session`).

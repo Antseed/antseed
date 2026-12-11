@@ -3,6 +3,7 @@ import {
   type SerializedHttpResponse,
 } from '@antseed/protocol/http';
 import type { ServiceApiProtocol } from '@antseed/protocol/service-api';
+import { isDataProviderResponse } from '@antseed/api-adapter';
 import { VIDEO_JOB_HOLD_CODES } from '@antseed/protocol/messages';
 import { describeServiceHealth, parseServiceHealth, SELLER_SELF_HEALTH_FAILING_CODE } from '@antseed/protocol/peer-metadata';
 
@@ -264,6 +265,9 @@ export function adaptPeerFaultErrorResponse(
     ...response.headers,
     [ANTSEED_FAULT_ATTRIBUTION_HEADER]: 'peer',
   };
+  // A data API's own error body (the seller node marked it) is passed on as sent. The seller's
+  // own refusals of a data call are adapted like any other.
+  if (requestProtocol === 'http-402' && isDataProviderResponse(response)) return { ...response, headers };
   if (response.statusCode === 429 && details.id === FREE_TIER_EXHAUSTED_ERROR_ID) {
     // Rewritten from the seller's numbers only, so clients can show the
     // message and link to this seller's pool without trusting seller prose.

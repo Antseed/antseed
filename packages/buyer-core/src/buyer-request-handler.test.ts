@@ -117,6 +117,171 @@ describe('BuyerRequestHandler TEE connection binding', () => {
   });
 });
 
+function makeDataPeer(): BuyerPeerView {
+  return {
+    peerId: toPeerId('5'.repeat(40)),
+    providers: ['api402'],
+    providerServiceApiProtocols: { api402: { services: { flights: ['http-402'] } } },
+    providerServiceUnitBillingModels: { api402: { services: { flights: { 'http-402': {
+      version: 1 as const, components: [{ unit: 'completed_requests' as const, priceUsd: 0.005 }],
+    } } } } },
+  };
+}
+
+function makeDataRequest(): SerializedHttpRequest {
+  return {
+    requestId: 'video-request',
+    method: 'POST',
+    path: '/v1/data/flights/book',
+    headers: { 'content-type': 'application/json' },
+    body: Buffer.from(JSON.stringify({ flight: 'LY1' })),
+  };
+}
+
+describe('BuyerRequestHandler data service 402', () => {
+  it("returns a data provider's own 402 unchanged, without negotiation or a second call", async () => {
+    const providerRefusal = response(402, { error: { message: 'card declined', code: 'payment_declined' } });
+    providerRefusal.headers = { ...providerRefusal.headers, 'x-antseed-data-response': 'provider' };
+    const { handler, handle402, sendProxyRequest } = makeHandler([providerRefusal, ACCEPTED]);
+
+    const result = await handler.sendRequest(makeDataPeer(), makeDataRequest());
+
+    expect(result.statusCode).toBe(402);
+    expect(JSON.parse(Buffer.from(result.body).toString())).toEqual({ error: { message: 'card declined', code: 'payment_declined' } });
+    expect(handle402).not.toHaveBeenCalled();
+    expect(sendProxyRequest).toHaveBeenCalledOnce();
+  });
+
+  it("adapts a seller's own refusal of a data call like any seller error, and passes the API's answers as sent", async () => {
+    const body = { error: { message: 'no such route', code: 'not_found' } };
+    const { handler } = makeHandler([response(404, body)]);
+    const sellerRefusal = await handler.sendRequest(makeDataPeer(), makeDataRequest());
+    expect(sellerRefusal.statusCode).toBe(404);
+    expect(JSON.parse(Buffer.from(sellerRefusal.body).toString()).error).toMatchObject({ antseed_fault: 'peer', peer_status: 404 });
+
+    for (const statusCode of [401, 409, 503]) {
+      const apiAnswer = response(statusCode, body);
+      apiAnswer.headers = { ...apiAnswer.headers, 'x-antseed-data-response': 'provider' };
+      const { handler: passing } = makeHandler([apiAnswer]);
+      const result = await passing.sendRequest(makeDataPeer(), makeDataRequest());
+      expect(result.statusCode).toBe(statusCode);
+      expect(JSON.parse(Buffer.from(result.body).toString())).toEqual(body);
+    }
+  });
+
+  it('refuses a data call to a service that lists no per-request price, before anything is sent', async () => {
+    const { handler, sendProxyRequest } = makeHandler([ACCEPTED]);
+    const peer = { ...makeDataPeer(), providerServiceUnitBillingModels: {} };
+    await expect(handler.sendRequest(peer, makeDataRequest())).rejects.toThrow('Data service requests require advertised per-request pricing');
+    expect(sendProxyRequest).not.toHaveBeenCalled();
+  });
+
+  it("never negotiates a payment_required body the seller marked as the data provider's own", async () => {
+    const providerContract = { ...response(402, { error: 'payment_required', minBudgetPerRequest: '10000', channelId: 'their-own-channel' }) };
+    providerContract.headers = { ...providerContract.headers, 'x-antseed-data-response': 'provider' };
+    const { handler, handle402, sendProxyRequest } = makeHandler([providerContract, ACCEPTED]);
+
+    expect((await handler.sendRequest(makeDataPeer(), makeDataRequest())).statusCode).toBe(402);
+    expect(handle402).not.toHaveBeenCalled();
+    expect(sendProxyRequest).toHaveBeenCalledOnce();
+  });
+
+  it('bills a data call under the provider that serves it on http-402', () => {
+    const peer: BuyerPeerView = {
+      peerId: toPeerId('5'.repeat(40)),
+      providers: ['chat-only', 'api402'],
+      providerPricing: { 'chat-only': { defaults: { inputUsdPerMillion: 0, outputUsdPerMillion: 0 }, services: { flights: { inputUsdPerMillion: 0, outputUsdPerMillion: 0 } } } },
+      providerServiceApiProtocols: {
+        'chat-only': { services: { flights: ['openai-chat-completions'] } },
+        api402: { services: { flights: ['http-402'] } },
+      },
+      providerServiceUnitBillingModels: makeDataPeer().providerServiceUnitBillingModels,
+    };
+    expect(selectBillingRoute(peer, makeDataRequest(), 'flights')?.provider).toBe('api402');
+  });
+
+  it('bills a data call naming a chat-only provider under the data provider the seller will use', () => {
+    const peer: BuyerPeerView = {
+      peerId: toPeerId('5'.repeat(40)),
+      providers: ['chat-only', 'api402'],
+      providerPricing: { 'chat-only': { defaults: { inputUsdPerMillion: 0, outputUsdPerMillion: 0 }, services: { flights: { inputUsdPerMillion: 0, outputUsdPerMillion: 0 } } } },
+      providerServiceApiProtocols: {
+        'chat-only': { services: { flights: ['openai-chat-completions'] } },
+        api402: { services: { flights: ['http-402'] } },
+      },
+      providerServiceUnitBillingModels: makeDataPeer().providerServiceUnitBillingModels,
+    };
+    const named = { ...makeDataRequest(), headers: { 'content-type': 'application/json', 'x-antseed-provider': 'chat-only' } };
+    expect(selectBillingRoute(peer, named, 'flights')?.provider).toBe('api402');
+  });
+
+  it('bills a chat call under the chat provider, never a data-only one of the same name', () => {
+    const peer: BuyerPeerView = {
+      peerId: toPeerId('5'.repeat(40)),
+      providers: ['api402', 'chat-only'],
+      providerPricing: { 'chat-only': { defaults: { inputUsdPerMillion: 0, outputUsdPerMillion: 0 }, services: { flights: { inputUsdPerMillion: 0, outputUsdPerMillion: 0 } } } },
+      providerServiceApiProtocols: {
+        api402: { services: { flights: ['http-402'] } },
+        'chat-only': { services: { flights: ['openai-chat-completions'] } },
+      },
+      providerServiceUnitBillingModels: makeDataPeer().providerServiceUnitBillingModels,
+    };
+    const chat: SerializedHttpRequest = {
+      requestId: 'chat', method: 'POST', path: '/v1/chat/completions', headers: { 'content-type': 'application/json' },
+      body: Buffer.from(JSON.stringify({ model: 'flights', messages: [] })),
+    };
+    expect(selectBillingRoute(peer, chat, 'flights')?.provider).toBe('chat-only');
+  });
+
+  it("ends a payment catch-up at a data provider's own answer, without negotiating it again", async () => {
+    const sellerCatchUp = response(402, {
+      error: 'payment_required', minBudgetPerRequest: '10000', suggestedAmount: '1000000',
+      requiredCumulativeAmount: '500000', currentAcceptedCumulative: '100000', reserveMaxAmount: '1000000',
+    });
+    const providerAnswer = response(402, {
+      error: 'payment_required', minBudgetPerRequest: '10000', suggestedAmount: '1000000',
+      requiredCumulativeAmount: '500000', currentAcceptedCumulative: '400000', reserveMaxAmount: '1000000',
+    });
+    providerAnswer.headers = { ...providerAnswer.headers, 'x-antseed-data-response': 'provider' };
+    const { handler, handle402, sendProxyRequest } = makeHandler([sellerCatchUp, providerAnswer, ACCEPTED]);
+
+    const result = await handler.sendRequest(makeDataPeer(), makeDataRequest());
+
+    expect(result.statusCode).toBe(402);
+    expect(JSON.parse(Buffer.from(result.body).toString()).currentAcceptedCumulative).toBe('400000');
+    expect(handle402).toHaveBeenCalledOnce();
+    expect(sendProxyRequest).toHaveBeenCalledTimes(2);
+  });
+
+  it('still negotiates the seller payment contract on a data call', async () => {
+    const { handler, handle402, sendProxyRequest } = makeHandler([PAYMENT_REQUIRED, ACCEPTED]);
+
+    expect((await handler.sendRequest(makeDataPeer(), makeDataRequest())).statusCode).toBe(200);
+    expect(handle402).toHaveBeenCalledOnce();
+    expect(sendProxyRequest).toHaveBeenCalledTimes(2);
+  });
+});
+
+describe('BuyerRequestHandler free data operation', () => {
+  it('sends a free data operation without a payment step, whatever its token prices', async () => {
+    const { handler, handle402, sendProxyRequest, negotiator } = makeHandler([ACCEPTED]);
+    const trackFree = vi.fn();
+    Object.assign(negotiator, { trackFreeUsageRequestService: trackFree, prepareFreeUsageOpen: vi.fn(async () => {}) });
+    const peer: BuyerPeerView = {
+      peerId: toPeerId('6'.repeat(40)),
+      providers: ['api402'],
+      providerPricing: { api402: { services: { flights: { inputUsdPerMillion: 3, outputUsdPerMillion: 15 } } } } as never,
+      providerServiceApiProtocols: { api402: { services: { flights: ['http-402'] } } },
+      providerServiceUnitBillingModels: { api402: { services: { flights: { 'http-402': { version: 1 as const, components: [] } } } } },
+    };
+
+    expect((await handler.sendRequest(peer, makeDataRequest())).statusCode).toBe(200);
+    expect(trackFree).toHaveBeenCalledOnce();
+    expect(handle402).not.toHaveBeenCalled();
+    expect(sendProxyRequest).toHaveBeenCalledOnce();
+  });
+});
+
 describe('BuyerRequestHandler payment negotiation', () => {
   it.each([400, 409, 500, 503])('returns a non-payment response without negotiation (%s)', async (statusCode) => {
     const { handler, handle402, sendProxyRequest } = makeHandler([response(statusCode, { error: 'rejected' })]);

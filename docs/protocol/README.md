@@ -4,6 +4,7 @@ Antseed is a peer-to-peer AI services network that enables direct connections be
 
 ## Repository Structure
 
+- [data-services.md](data-services.md) — Data services: an HTTP API that charges per request over HTTP 402 (x402 or MPP), sold on the `http-402` protocol and billed per completed request
 - [spec/](spec/) — Protocol specification
   - [10-native-video.md](spec/10-native-video.md) — Native video relays, routing, and billing
   - [00-conventions.md](spec/00-conventions.md) — Data formats and conventions

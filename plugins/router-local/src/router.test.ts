@@ -116,6 +116,75 @@ describe('LocalRouter', () => {
     expect(router.selectPeer(makeRequest('video-x'), [peer])?.peerId).toBe(peer.peerId);
   });
 
+  it('still lets a pinned video or data request reach its seller when every matching provider reports failing', () => {
+    const router = new LocalRouter({ maxPricing: { defaults: { inputUsdPerMillion: 1_000, outputUsdPerMillion: 1_000 } } });
+    const price = { defaults: { inputUsdPerMillion: 1, outputUsdPerMillion: 1 }, services: { 'video-x': { inputUsdPerMillion: 1, outputUsdPerMillion: 1 }, flights: { inputUsdPerMillion: 1, outputUsdPerMillion: 1 } } };
+    const peer = makePeer({
+      providers: ['fal', 'api402'],
+      providerPricing: { fal: price, api402: price },
+      providerServiceApiProtocols: { fal: { services: { 'video-x': ['fal-video'] } }, api402: { services: { flights: ['http-402'] } } },
+      providerServiceHealth: {
+        fal: { services: { 'video-x': { status: 'failing', reason: 'timeout' } } },
+        api402: { services: { flights: { status: 'failing', reason: 'timeout' } } },
+      },
+    });
+    const videoRequest: SerializedHttpRequest = { ...makeRequest('video-x'), path: '/fal/v1/video/queue' };
+    const dataRequest: SerializedHttpRequest = { ...makeRequest('flights'), path: '/v1/data/flights/search' };
+    // Automatic routing skips the failing service.
+    expect(router.selectPeer(videoRequest, [peer])).toBeNull();
+    expect(router.selectPeer(dataRequest, [peer])).toBeNull();
+    // A pinned request is checked against policy only, so it still reaches its seller.
+    expect(router.allowsPeerForPolicy(videoRequest, peer)).toBe(true);
+    expect(router.allowsPeerForPolicy(dataRequest, peer)).toBe(true);
+  });
+
+  it('judges a data request by the service in its path, not by a `model` field in its body', () => {
+    const router = new LocalRouter({ maxPricing: { defaults: { inputUsdPerMillion: 5, outputUsdPerMillion: 5 } } });
+    const free = { inputUsdPerMillion: 0, outputUsdPerMillion: 0 };
+    const peer = makePeer({
+      providers: ['api402'],
+      providerPricing: { api402: { defaults: free, services: { flights: free, 'dear-chat': { inputUsdPerMillion: 50, outputUsdPerMillion: 50 } } } },
+    });
+    // The operation's own `model` field happens to name a chat model priced over the buyer's cap.
+    const dataRequest: SerializedHttpRequest = { ...makeRequest('dear-chat'), path: '/v1/data/flights/search' };
+    expect(router.allowsPeerForPolicy(dataRequest, peer)).toBe(true);
+    expect(router.selectPeer(dataRequest, [peer])?.peerId).toBe(peer.peerId);
+    expect(router.allowsPeerForPolicy(makeRequest('dear-chat'), peer)).toBe(false);
+  });
+
+  it('never refuses a data request for its token prices: the caps are per million tokens', () => {
+    const router = new LocalRouter({ maxPricing: { defaults: { inputUsdPerMillion: 5, outputUsdPerMillion: 5 } } });
+    const dear = { inputUsdPerMillion: 50, outputUsdPerMillion: 50 };
+    const peer = makePeer({
+      providers: ['api402'],
+      providerPricing: { api402: { defaults: dear, services: { flights: dear } } },
+      providerServiceApiProtocols: { api402: { services: { flights: ['http-402'] } } },
+    });
+    const dataRequest: SerializedHttpRequest = { ...makeRequest('flights'), path: '/v1/data/flights/search' };
+    expect(router.allowsPeerForPolicy(dataRequest, peer)).toBe(true);
+    expect(router.selectPeer(dataRequest, [peer])?.peerId).toBe(peer.peerId);
+  });
+
+  it('prices a data request through the provider that serves it on http-402', () => {
+    const router = new LocalRouter({ maxPricing: { defaults: { inputUsdPerMillion: 5, outputUsdPerMillion: 5 } } });
+    const peer = makePeer({
+      providers: ['chat', 'api402'],
+      providerPricing: {
+        chat: { defaults: { inputUsdPerMillion: 50, outputUsdPerMillion: 50 }, services: { flights: { inputUsdPerMillion: 50, outputUsdPerMillion: 50 } } },
+        api402: { defaults: { inputUsdPerMillion: 0, outputUsdPerMillion: 0 }, services: { flights: { inputUsdPerMillion: 0, outputUsdPerMillion: 0 } } },
+      },
+      providerServiceApiProtocols: {
+        chat: { services: { flights: ['openai-chat-completions'] } },
+        api402: { services: { flights: ['http-402'] } },
+      },
+    });
+    const dataRequest: SerializedHttpRequest = { ...makeRequest('flights'), path: '/v1/data/flights/search' };
+    expect(router.allowsPeerForPolicy(dataRequest, peer)).toBe(true);
+    expect(router.selectPeer(dataRequest, [peer])?.peerId).toBe(peer.peerId);
+    // A chat request for the same name is still priced through the chat provider.
+    expect(router.allowsPeerForPolicy(makeRequest('flights'), peer)).toBe(false);
+  });
+
   it('selects cheapest peer regardless of provider name', () => {
     const router = new LocalRouter({
       maxPricing: {

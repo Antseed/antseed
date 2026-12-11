@@ -1,5 +1,7 @@
 import {
+  dataServiceRoute,
   detectRequestServiceApiProtocol,
+  isDataServiceProtocol,
   isNativeVideoProtocol,
   isServiceHealthFailing,
   providerServiceHealthFor,
@@ -32,6 +34,12 @@ export interface LocalRouterConfig {
   maxPeerStalenessMs?: number;
   weights?: Partial<ScoringWeights>;
   now?: () => number;
+}
+
+/** Video and data requests are priced through a provider serving their own protocol. */
+function routeProtocolOf(req: SerializedHttpRequest): ServiceApiProtocol | undefined {
+  const requestProtocol = detectRequestServiceApiProtocol(req);
+  return requestProtocol && (isNativeVideoProtocol(requestProtocol) || isDataServiceProtocol(requestProtocol)) ? requestProtocol : undefined;
 }
 
 export class LocalRouter implements Router {
@@ -69,9 +77,8 @@ export class LocalRouter implements Router {
   selectPeer(req: SerializedHttpRequest, peers: PeerInfo[]): PeerInfo | null {
     const now = this._now();
     const requestedService = this._extractRequestedService(req);
-    // A native video request reaches only upstreams serving its protocol, so that route's health counts.
-    const requestProtocol = detectRequestServiceApiProtocol(req);
-    const routeProtocol = requestProtocol && isNativeVideoProtocol(requestProtocol) ? requestProtocol : undefined;
+    // A native video or data request reaches only upstreams serving its protocol, so that route's health counts.
+    const routeProtocol = routeProtocolOf(req);
 
     const candidates: {
       peer: PeerInfo;
@@ -91,7 +98,7 @@ export class LocalRouter implements Router {
       }
 
       // Provider availability filter (automatic selection skips failing services)
-      const provider = this._selectProviderForPeer(peer, requestedService, { protocol: routeProtocol });
+      const provider = this._selectProviderForPeer(peer, requestedService, { protocol: routeProtocol, automatic: true });
       if (!provider) {
         continue;
       }
@@ -102,8 +109,9 @@ export class LocalRouter implements Router {
         continue;
       }
 
+      // The caps are per million tokens: they do not judge a data call, which is priced per request.
       const max = this._resolveBuyerMaxPrice(provider, requestedService);
-      if (this._maxPriceRejection(offer, max) !== null) {
+      if (!isDataServiceProtocol(routeProtocol) && this._maxPriceRejection(offer, max) !== null) {
         continue;
       }
 
@@ -170,9 +178,14 @@ export class LocalRouter implements Router {
   /** Why `allowsPeerForPricing` rejects this peer, or null when it is allowed. */
   private _pricingRejection(req: SerializedHttpRequest, peer: PeerInfo): string | null {
     const requestedService = this._extractRequestedService(req);
+    const routeProtocol = routeProtocolOf(req);
     // A request naming its provider is priced through that provider.
-    const provider = this._namedProvider(req, peer) ?? this._selectProviderForPeer(peer, requestedService);
+    const provider = this._namedProvider(req, peer)
+      ?? this._selectProviderForPeer(peer, requestedService, { protocol: routeProtocol });
     if (!provider) return 'no provider for this model';
+    // A data call is priced per request and never charges tokens, so the buyer's caps, which are
+    // per million tokens, do not judge it (docs/protocol/data-services.md, Limits).
+    if (isDataServiceProtocol(routeProtocol)) return null;
     const offer = this._resolvePeerOfferPrice(peer, provider, requestedService);
     if (!offer) return 'no valid price advertised';
     return this._maxPriceRejection(offer, this._resolveBuyerMaxPrice(provider, requestedService));
@@ -189,6 +202,10 @@ export class LocalRouter implements Router {
   }
 
   private _extractRequestedService(req: SerializedHttpRequest): string | null {
+    // A data service is named in the path; a `model` field in its body is the operation's own.
+    const dataRoute = dataServiceRoute(req);
+    if (dataRoute) return dataRoute.service;
+
     const contentType = req.headers['content-type'] ?? req.headers['Content-Type'] ?? '';
     if (!contentType.toLowerCase().includes('application/json')) {
       return null;
@@ -217,7 +234,7 @@ export class LocalRouter implements Router {
   private _selectProviderForPeer(
     peer: PeerInfo,
     requestedService: string | null,
-    automatic?: { protocol?: ServiceApiProtocol },
+    options?: { protocol?: ServiceApiProtocol; automatic?: boolean },
   ): string | null {
     const availableProviders = peer.providers
       .map((provider) => provider.trim())
@@ -239,13 +256,16 @@ export class LocalRouter implements Router {
       ...availableProviders.filter((provider) => !pricesService(provider) && listsService(provider)),
     ];
     const listed = ordered.length > 0 ? ordered : availableProviders;
-    // A native video request can only go through a provider serving its protocol.
-    const servesProtocol = (provider: string): boolean => automatic?.protocol !== undefined && requestedService !== null
-      && Boolean(peer.providerServiceApiProtocols?.[provider]?.services?.[requestedService]?.includes(automatic.protocol));
+    // A native video or data request can only go through a provider serving its protocol.
+    const protocol = options?.protocol;
+    const servesProtocol = (provider: string): boolean => protocol !== undefined && requestedService !== null
+      && Boolean(peer.providerServiceApiProtocols?.[provider]?.services?.[requestedService]?.includes(protocol));
     const candidates = listed.some(servesProtocol) ? listed.filter(servesProtocol) : listed;
     const healthy = candidates.find((provider) => !isFailing(provider));
     if (healthy) return healthy;
-    return automatic ? null : candidates[0] ?? null;
+    // Automatic routing skips a service every matching provider reports failing; a pinned request
+    // (a policy check) still goes to its seller.
+    return options?.automatic ? null : candidates[0] ?? null;
   }
 
   private _resolvePeerOfferPrice(

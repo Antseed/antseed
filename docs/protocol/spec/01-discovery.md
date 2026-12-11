@@ -67,8 +67,9 @@ Custom bootstrap nodes can be supplied and are merged (deduplicated by `host:por
 **Source:** `packages/protocol/src/peer-metadata.ts`
 
 ```
-METADATA_VERSION = 19
+METADATA_VERSION = 20
 REASONING_EFFORTS_METADATA_VERSION = 19
+DATA_SERVICES_METADATA_VERSION = 20
 MIN_SUPPORTED_METADATA_VERSION = 10
 LEGACY_METADATA_VERSION = 12   // served to buyers that do not ask for a version
 METADATA_VERSION_HEADER = "x-antseed-metadata-version"
@@ -320,6 +321,7 @@ Additional validation rules enforced by `validateMetadata()`:
 - `version` must be between `MIN_SUPPORTED_METADATA_VERSION` (10) and `METADATA_VERSION`.
 - `serviceHealth` requires v13; each entry must reference an announced service and use known status, source and reason codes.
 - `serviceCapabilities.<service>.reasoningEfforts` requires v19: at most 32 unique labels of 1 to 64 visible ASCII characters (`!` to `~`), and empty when the service announces `reasoning: false`.
+- The `http-402` protocol (data services, see [data-services.md](../data-services.md)) requires v20, in `serviceApiProtocols` and as a `serviceUnitBillingModels` key. A service on `http-402` announces no other protocol, has an `http-402` billing model with at most one `completed_requests` component and no `match`, and has a name that can be written in a `/v1/data/<service>/` path. Sellers leave data services out of the documents they sign for v12 to v19.
 - `servicePerformance` requires v14; each entry must reference an announced service, with `requests` and `successRate` in range and integer optional figures within their wire sizes.
 - `peerId` must be exactly 40 lowercase hex characters.
 - `region` must not be empty.

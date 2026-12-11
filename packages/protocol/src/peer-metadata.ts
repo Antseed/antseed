@@ -17,7 +17,7 @@ import {
 } from './service-api.js';
 
 /** Newest metadata version this build signs and understands. */
-export const METADATA_VERSION = 19;
+export const METADATA_VERSION = 20;
 /** Oldest announced metadata version buyers still accept from sellers. */
 export const MIN_SUPPORTED_METADATA_VERSION = 10;
 /**
@@ -62,6 +62,11 @@ export const REFERENCE_VIDEO_PRICING_METADATA_VERSION = 17;
 export const INPUT_IMAGE_PRICING_METADATA_VERSION = 18;
 /** v19: services may announce the reasoning efforts they support. */
 export const REASONING_EFFORTS_METADATA_VERSION = 19;
+/**
+ * First version that may carry data services: the `http-402` protocol.
+ * Older documents leave such services out (see each version's vocabulary).
+ */
+export const DATA_SERVICES_METADATA_VERSION = 20;
 export const WELL_KNOWN_SERVICE_CATEGORIES = [
   "privacy",
   "legal",

@@ -1,0 +1,79 @@
+/**
+ * Data services: an HTTP API that already charges per request with HTTP 402, offered by a seller
+ * as a service on the `http-402` protocol and reached under `/v1/data/<service>/`.
+ *
+ * Everything after the service is the API's own path and query, and the body is the API's own:
+ * the API gets them as sent, its answer comes back with its own status and body, and the call is
+ * billed per completed request. No path under the prefix is reserved, so the prefix works as the
+ * API's base URL.
+ *
+ * The service is named in the prefix, not in the body, so the API's own path and body carry
+ * nothing of Antseed's.
+ */
+
+import type { DataServiceProtocol, SerializedHttpRequest, SerializedHttpResponse } from './types.js';
+
+export const DATA_SERVICE_PATH_PREFIX = '/v1/data/';
+
+/**
+ * Set by the seller node on every answer a data provider gave (any value the provider sent under
+ * this name is replaced). A data API controls its own bodies, so a buyer reads Antseed control
+ * answers (a payment step, model_not_found) only from responses without it.
+ */
+export const DATA_PROVIDER_RESPONSE_HEADER = 'x-antseed-data-response';
+
+/** Whether a response is a data provider's own answer, as the seller node marked it. */
+export function isDataProviderResponse(response: { headers: Record<string, string> }): boolean {
+  return Object.entries(response.headers).some(([name, value]) =>
+    name.toLowerCase() === DATA_PROVIDER_RESPONSE_HEADER && value === 'provider');
+}
+
+/** `headers` marked as a data provider's own answer, replacing any value the provider sent. */
+export function markDataProviderResponse(headers: Record<string, string>): Record<string, string> {
+  const out = Object.fromEntries(Object.entries(headers).filter(([name]) => name.toLowerCase() !== DATA_PROVIDER_RESPONSE_HEADER));
+  return { ...out, [DATA_PROVIDER_RESPONSE_HEADER]: 'provider' };
+}
+
+export interface DataServiceRoute {
+  protocol: DataServiceProtocol;
+  service: string;
+  /** The API's own path and query, as sent after the service. Starts with `/`. */
+  operationPath: string;
+}
+
+/** A data path's service segment as written, and everything after it. */
+function splitDataServicePath(path: string): { segment: string; remainder: string } {
+  const rest = path.slice(DATA_SERVICE_PATH_PREFIX.length);
+  const end = rest.search(/[/?]/);
+  return end === -1 ? { segment: rest, remainder: '' } : { segment: rest.slice(0, end), remainder: rest.slice(end) };
+}
+
+/** The data service a request addresses, or null when it is not a data request. */
+export function dataServiceRoute(request: Pick<SerializedHttpRequest, 'path'>): DataServiceRoute | null {
+  if (!request.path.toLowerCase().startsWith(DATA_SERVICE_PATH_PREFIX)) return null;
+  const { segment, remainder } = splitDataServicePath(request.path);
+  let service: string;
+  try {
+    service = decodeURIComponent(segment).trim();
+  } catch {
+    return null;
+  }
+  if (service.length === 0) return null;
+  const operationPath = remainder.startsWith('/') ? remainder : `/${remainder}`;
+  return { protocol: 'http-402', service, operationPath };
+}
+
+/** The same request with another service named in its path; null when it is not a data request. */
+export function withDataService<T extends Pick<SerializedHttpRequest, 'path'>>(request: T, service: string): T | null {
+  if (!dataServiceRoute(request)) return null;
+  const { remainder } = splitDataServicePath(request.path);
+  return { ...request, path: `${DATA_SERVICE_PATH_PREFIX}${encodeURIComponent(service)}${remainder}` };
+}
+
+/**
+ * Whether an operation's response delivered an answer, so its price may be charged: a 2xx
+ * status with a body. A refusal, an error (the API's own 402 among them) or an empty answer is free.
+ */
+export function dataServiceDelivered(response: Pick<SerializedHttpResponse, 'statusCode' | 'body'>): boolean {
+  return response.statusCode >= 200 && response.statusCode < 300 && response.body.length > 0;
+}
