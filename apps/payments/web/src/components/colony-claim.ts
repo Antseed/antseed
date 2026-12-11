@@ -81,13 +81,23 @@ function reason(error: unknown): string {
 }
 
 /**
+ * Whether `next` describes the pool, Mac and payout of `start`: the Mac app answers for the pool it is
+ * in now, so after a switch a read describes another contract.
+ */
+function sameClaim(start: ColonyState, next: ColonyState): boolean {
+  return (next.pool ?? '').toLowerCase() === (start.pool ?? '').toLowerCase()
+    && next.worker.toLowerCase() === start.worker.toLowerCase()
+    && (next.payout ?? '').toLowerCase() === (start.payout ?? '').toLowerCase();
+}
+
+/**
  * Claims what the pool owes the payout wallet, one transaction per step: its
  * USDC, then ANTS for every finished epoch and those it is owed outright,
  * pulling the pool's emissions first for epochs it hasn't pulled yet (as the
  * ANTS dashboard's claim does). A failed or rejected pull is noted (its epochs
- * stay for a later claim) and the funded ANTS are claimed anyway. The ANTS
- * steps are chosen only from a fresh read of the same pool, Mac and payout the
- * claim started with. A step that fails before anything confirmed throws; once
+ * stay for a later claim) and the funded ANTS are claimed anyway. Every step is
+ * chosen only from a fresh read of the same pool, Mac and payout the claim
+ * started with (the state the page shows). A step that fails before anything confirmed throws; once
  * something confirmed, the claim stops there and returns as partial, so the
  * page names what went through and a retry reads what is left.
  */
@@ -102,8 +112,11 @@ export async function claimColonyRewards(
   let state: ColonyState | null = colony;
   if (!isFresh(state)) state = await reload();
   if (!isFresh(state) || !state.pool) throw new Error('Could not read what this Mac has to claim. Choose Claim again.');
+  if (!sameClaim(colony, state)) {
+    throw new Error('Antseed Colony changed its pool or payout wallet since this page read it, so nothing was sent. Choose Claim again.');
+  }
   const pool = state.pool;
-  const { worker, payout } = state;
+  const { worker } = state;
   const { usdc, unpulled } = colonyClaimable(state);
   const result: ColonyClaimResult = { last: null, paid: false, confirmed: [], notes: [] };
   const step = async (label: string, call: ColonyClaimCall, pays: boolean): Promise<void> => {
@@ -131,12 +144,10 @@ export async function claimColonyRewards(
     let fresh: ColonyState | null = state;
     if (unpulled.length > 0) {
       fresh = await reload();
-      // The Mac app answers for the pool it is in now: if it switched pools or payout mid-claim,
-      // this read describes another contract, so stop rather than send its epochs to this one.
-      const moved = fresh && (fresh.pool?.toLowerCase() !== pool.toLowerCase()
-        || fresh.worker.toLowerCase() !== worker.toLowerCase()
-        || (fresh.payout ?? '').toLowerCase() !== (payout ?? '').toLowerCase());
-      if (moved) throw new Error('Antseed Colony changed its pool or payout wallet during the claim, so nothing more was sent.');
+      // Stop rather than send another pool's epochs to this one.
+      if (fresh && !sameClaim(colony, fresh)) {
+        throw new Error('Antseed Colony changed its pool or payout wallet during the claim, so nothing more was sent.');
+      }
     }
     const { antsEpochs, workerAntsEpochs, outright } = colonyAntsToClaim(fresh);
     for (const epochs of batches(antsEpochs, MAX_EPOCHS_PER_CLAIM)) {

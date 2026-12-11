@@ -120,6 +120,21 @@ describe('claimColonyRewards', () => {
     expect(sent).toEqual([{ functionName: 'claimAnts', args: [[4n]] }]);
   });
 
+  it('sends nothing when the read before the claim describes another pool than the page showed', async () => {
+    const other = { ...state({ usdc: '7', ants: '3', antsEpochs: [4] }, true), pool: '0x5000000000000000000000000000000000000005' };
+    const { sent, actions } = wallet([other]);
+    await expect(claimColonyRewards(state({ usdc: '7' }, false), actions)).rejects.toThrow(/changed its pool or payout wallet since this page read it/);
+    expect(sent).toEqual([]);
+  });
+
+  it('sends nothing when the read before the claim names another payout wallet or Mac', async () => {
+    for (const change of [{ payout: '0x6000000000000000000000000000000000000006' }, { worker: '0x7000000000000000000000000000000000000007' }]) {
+      const { sent, actions } = wallet([{ ...state({ usdc: '7' }, true), ...change }]);
+      await expect(claimColonyRewards(state({ usdc: '7' }, false), actions)).rejects.toThrow(/changed its pool or payout wallet/);
+      expect(sent).toEqual([]);
+    }
+  });
+
   it('sends nothing while the pool still cannot be read', async () => {
     const { sent, actions } = wallet([state({ usdc: '7' }, false)]);
     await expect(claimColonyRewards(state({ usdc: '7' }, false), actions)).rejects.toThrow(/Choose Claim again/);
