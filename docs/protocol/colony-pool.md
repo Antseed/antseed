@@ -905,7 +905,9 @@ pool can sell some services free and others paid.
   The reference worker serves them by default; `--no-serve-free` refuses them
   and `--free-per-hour <n>` caps them. The Mac app serves them while it shares
   with that pool, and shows a pool address without a contract as nothing to
-  link or claim.
+  link or claim. Each worker says in its `hello` whether it serves free
+  requests (`serveFree`), and a pool never routes a free service to a worker
+  that says `false`: with no willing worker, the free service is not offered.
 
 A free pool needs no pool contract: the seller can be its own address, with
 payments off. Buyers route to it like to any seller, so the routing trust floor
@@ -1085,10 +1087,12 @@ its attestation key.
    the worker reconnects or the pool restarts. Freshness comes from the
    leaf's issue time.
 3. It verifies that the chain leads to Apple's root, that the freshness code
-   (OID 1.2.840.113635.100.8.11.1) equals that nonce, that the serial number
-   (…8.9.1) is the one the worker attested, that SIP (…8.13.1) is on, that
-   Secure Boot (…8.13.2) is full, that third-party kernel extensions
-   (…8.13.3) are off, and that the leaf is at most 8 days old. The pool asks
+   (OID 1.2.840.113635.100.8.11.1) equals that nonce itself (Apple hashes the
+   nonce only for ACME, not for DeviceInformation), that the serial number
+   (…8.9.1) is the one the worker attested, that SIP (…8.13.1) is on (Apple
+   encodes it as a number, 0 meaning enabled), that Secure Boot (…8.13.2) is
+   `Full Security`, that third-party kernel extensions (…8.13.3) are off (0
+   meaning none allowed), and that the leaf is at most 8 days old. The pool asks
    again once the attestation is 7 days old, then daily while Apple still
    returns it, and stops treating the Mac as Apple-verified once it is 8 days
    old.
