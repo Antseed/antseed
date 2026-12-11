@@ -152,6 +152,17 @@ export function sellerHealthKey(peerId: string, serviceId: string | null | undef
  */
 export const DATA_SERVICE_HEALTH_PREFIX = 'http-402:'
 
+/**
+ * A data service's health key: the protocol, then its exact name with every character but a lowercase
+ * letter, digit or `-._~` percent-encoded. The book lowercases its keys and splits them at `|`, so
+ * `Flights` (`%46lights`) and `flights` stay apart, as do a `|` in a name and a model called `flights`.
+ */
+export function dataServiceHealthKey(service: string): string {
+  const encoded = service.replace(/[^a-z0-9._~-]/gu, (char) =>
+    [...new TextEncoder().encode(char)].map((byte) => `%${byte.toString(16).padStart(2, '0')}`).join(''))
+  return `${DATA_SERVICE_HEALTH_PREFIX}${encoded}`
+}
+
 function isDataServiceHealthKey(key: string): boolean {
   return key.slice(key.indexOf('|') + 1).startsWith(DATA_SERVICE_HEALTH_PREFIX)
 }

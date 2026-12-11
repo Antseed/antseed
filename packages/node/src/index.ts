@@ -490,6 +490,7 @@ export {
   adaptiveFirstTokenTimeoutMs,
   sellerHealthKey,
   DATA_SERVICE_HEALTH_PREFIX,
+  dataServiceHealthKey,
   reportedSuccessPrior,
   MIN_REPORTED_REQUESTS,
   DEFAULT_TIME_VALUE_USD_PER_SECOND,
