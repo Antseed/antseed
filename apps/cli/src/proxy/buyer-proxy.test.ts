@@ -3572,6 +3572,33 @@ test('a data request routes only to peers advertising http-402, with its path an
   assert.deepEqual(JSON.parse(sent[0]!.body), body)
 })
 
+test("debug logs show a data call's method, status, timing and sizes, never its path, query, body or the API's error text", async (t) => {
+  const previous = process.env['ANTSEED_DEBUG']
+  process.env['ANTSEED_DEBUG'] = '1'
+  t.after(() => { if (previous === undefined) delete process.env['ANTSEED_DEBUG']; else process.env['ANTSEED_DEBUG'] = previous })
+  const lines: string[] = []
+  t.mock.method(console, 'log', (...args: unknown[]) => { lines.push(args.map(String).join(' ')) })
+  const data = makeDataPeer('b')
+  const proxy = makeBuyerProxyWithPeers([data], [data], permissiveRouter())
+  ;(proxy as any)._node.sendRequest = async (_peer: PeerInfo, request: { requestId: string }) => ({
+    requestId: request.requestId,
+    statusCode: 404,
+    headers: { 'content-type': 'application/json', 'x-antseed-data-response': 'provider' },
+    body: Buffer.from(JSON.stringify({ error: { message: 'no booking SENTINEL_ERROR' } })),
+  })
+
+  const get = await invokeProxy(proxy, makeProxyRequest({ method: 'GET', path: '/v1/data/flights/bookings/SENTINEL_PATH?passport=SENTINEL_QUERY' }))
+  const post = await invokeProxy(proxy, makeProxyRequest({ path: '/v1/data/flights/search', body: { messages: ['SENTINEL_BODY'], SENTINEL_KEY: 1 } }))
+
+  assert.equal(get.statusCode, 404)
+  assert.equal(post.statusCode, 404)
+  // Logging was on: the call's method and outcome are there, with the service it went to.
+  assert.ok(lines.some((line) => line.includes('GET /v1/data/flights/')), lines.join('\n'))
+  assert.ok(lines.some((line) => /Response: 404 \(\d+ms, \d+ bytes\)/.test(line)), lines.join('\n'))
+  assert.ok(lines.some((line) => line.includes('Outbound request shape: method=POST')), lines.join('\n'))
+  assert.deepEqual(lines.filter((line) => line.includes('SENTINEL')), [])
+})
+
 test('a data request reads a `<peerId>@<service>` pin from its path and sends the bare service', async () => {
   const cheaper = makeDataPeer('a', 95)
   const pinned = makeDataPeer('b', 10)
