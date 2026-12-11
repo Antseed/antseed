@@ -444,6 +444,7 @@ describe('colony pool', () => {
       requestId: 'req-1', request, service: SERVICE, costUsdc: 3000n,
       inputTokens: 1000, outputTokens: 500, freshInputTokens: 1000, cachedInputTokens: 0,
     });
+    provider.onResponseDelivered(request, true);
     // 3000 − 2% protocol fee = 2940, then the worker's 90% = 2646.
     expect(ledger.stats(worker.address).earnedTotal).toBe('2646');
     await expect(queryWorkerStats(poolUrl, key)).resolves.toMatchObject({ earnedTotal: '2646', requestsTotal: 1 });
@@ -462,6 +463,7 @@ describe('colony pool', () => {
       requestId: 'req-share', request, service: SERVICE, costUsdc: 3000n,
       inputTokens: 1000, outputTokens: 500, freshInputTokens: 1000, cachedInputTokens: 0,
     });
+    provider.onResponseDelivered(request, true);
     // 3000 − 2% protocol fee = 2940, then the worker's 75% = 2205.
     expect(ledger.stats(worker.address).earnedTotal).toBe('2205');
   });

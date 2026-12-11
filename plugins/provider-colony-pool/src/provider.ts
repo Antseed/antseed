@@ -120,10 +120,18 @@ export function workerEarningUsdc(grossUsdc: bigint, protocolFeeBps: bigint, wor
   return net - (net * (10_000n - workerShareBps)) / 10_000n;
 }
 
+/** The worker and dispatch that served a request, and what is known so far of its charge and delivery. */
+interface ServedRequest {
+  worker: string;
+  dispatchId: string;
+  charge?: ProviderRequestCharge;
+  delivered?: boolean;
+}
+
 /**
  * Seller-side provider that serves every request from a pool worker. Its
  * announced `services` follow the connected workers, and each paid request
- * is credited to the worker that served it.
+ * whose answer reached the buyer is credited to the worker that served it.
  */
 export class ColonyPoolProvider implements Provider {
   readonly name = 'colony-pool';
@@ -140,10 +148,12 @@ export class ColonyPoolProvider implements Provider {
   private workerShareBps: bigint;
   private readonly protocolFeeBps: bigint;
   /**
-   * The worker and dispatch that served each request, until it is charged.
-   * Keyed by the request object, since buyers' request IDs can collide.
+   * The worker and dispatch that served each request, until it is both charged
+   * and known delivered: earnings are recorded only for an answer whose end
+   * reached the buyer. Keyed by the request object, since buyers' request IDs
+   * can collide.
    */
-  private readonly servedBy = new WeakMap<SerializedHttpRequest, { worker: string; dispatchId: string }>();
+  private readonly servedBy = new WeakMap<SerializedHttpRequest, ServedRequest>();
   /** Each answered request's delivery decision, until the seller says whether the answer's end reached the buyer. */
   private readonly deliveries = new WeakMap<SerializedHttpRequest, DeliveryDecision>();
   private servicesChanged: (() => void) | null = null;
@@ -239,12 +249,28 @@ export class ColonyPoolProvider implements Provider {
     const decide = this.deliveries.get(req);
     this.deliveries.delete(req);
     decide?.(delivered);
+    const served = this.servedBy.get(req);
+    if (!served) return;
+    // An answer whose end never reached the buyer is not owed: whatever the seller charges, the worker earned nothing.
+    if (!delivered) {
+      this.servedBy.delete(req);
+      this.pool.takeTiming(served.worker, served.dispatchId);
+      return;
+    }
+    served.delivered = true;
+    if (served.charge) this.recordEarning(req, served, served.charge);
   }
 
+  /** Charged: recorded once the seller also reports the answer delivered (the two can come in either order). */
   onRequestCharged(charge: ProviderRequestCharge): void {
     const served = charge.request ? this.servedBy.get(charge.request) : undefined;
-    if (!served || !charge.request) return;
-    this.servedBy.delete(charge.request);
+    if (!served || !charge.request || served.charge) return;
+    served.charge = charge;
+    if (served.delivered) this.recordEarning(charge.request, served, charge);
+  }
+
+  private recordEarning(req: SerializedHttpRequest, served: ServedRequest, charge: ProviderRequestCharge): void {
+    this.servedBy.delete(req);
     const { worker, dispatchId } = served;
     const timing = this.pool.takeTiming(worker, dispatchId);
     // Only a streamed answer's first byte to end is its decode time; a buffered

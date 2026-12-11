@@ -518,6 +518,7 @@ describe('routing, failover and ranking in the pool', () => {
       const request = await requestFor(worker);
       expect((await provider.handleRequest(request)).statusCode).toBe(200);
       provider.onRequestCharged({ requestId: 'req-1', request, service: SERVICE, costUsdc: 1000n, inputTokens: 10, outputTokens: 100, freshInputTokens: 10, cachedInputTokens: 0 });
+      provider.onResponseDelivered(request, true);
     };
     await charge(buffered);
     await charge(streaming);
@@ -578,6 +579,7 @@ describe('routing, failover and ranking in the pool', () => {
     expect(responses.map((r) => r.statusCode)).toEqual([200, 200, 200]);
     for (const request of requests) {
       provider.onRequestCharged({ requestId: 'req-1', request, service: SERVICE, costUsdc: 1000n, inputTokens: 10, outputTokens: 5, freshInputTokens: 10, cachedInputTokens: 0 });
+      provider.onResponseDelivered(request, true);
     }
     // 1000 − 2% = 980, then 90% = 882 per request.
     expect(ledger.stats(a.address)).toMatchObject({ requestsTotal: 2, earnedTotal: String(2 * 882) });
@@ -585,6 +587,43 @@ describe('routing, failover and ranking in the pool', () => {
     // Charging the same request again credits nothing more.
     provider.onRequestCharged({ requestId: 'req-1', request: requests[0]!, service: SERVICE, costUsdc: 1000n, inputTokens: 10, outputTokens: 5, freshInputTokens: 10, cachedInputTokens: 0 });
     expect(ledger.stats(a.address).requestsTotal).toBe(2);
+  });
+
+  it('records a worker\'s earning only once its answer is both charged and delivered, in either order', async () => {
+    await setup();
+    const worker = await connect('answer');
+    const charge = (request: SerializedHttpRequest) => provider.onRequestCharged({
+      requestId: request.requestId, request, service: SERVICE, costUsdc: 1000n, inputTokens: 10, outputTokens: 5, freshInputTokens: 10, cachedInputTokens: 0,
+    });
+    const served = async (id: string) => {
+      const request = await requestFor(worker, id);
+      expect((await provider.handleRequest(request)).statusCode).toBe(200);
+      return request;
+    };
+
+    // Charged first, then delivered.
+    const first = await served('req-a');
+    charge(first);
+    expect(ledger.stats(worker.address).requestsTotal).toBe(0);
+    provider.onResponseDelivered(first, true);
+    // 1000 − 2% = 980, then 90% = 882.
+    expect(ledger.stats(worker.address)).toMatchObject({ requestsTotal: 1, earnedTotal: '882' });
+
+    // Delivered first, then charged.
+    const second = await served('req-b');
+    provider.onResponseDelivered(second, true);
+    expect(ledger.stats(worker.address).requestsTotal).toBe(1);
+    charge(second);
+    expect(ledger.stats(worker.address)).toMatchObject({ requestsTotal: 2, earnedTotal: String(2 * 882) });
+
+    // The end never reached the buyer: no earning, whether the charge comes before or after.
+    const cutBefore = await served('req-c');
+    charge(cutBefore);
+    provider.onResponseDelivered(cutBefore, false);
+    const cutAfter = await served('req-d');
+    provider.onResponseDelivered(cutAfter, false);
+    charge(cutAfter);
+    expect(ledger.stats(worker.address)).toMatchObject({ requestsTotal: 2, earnedTotal: String(2 * 882) });
   });
 
   it('assigns the top-ranked workers a buyer asks for, best first', async () => {
