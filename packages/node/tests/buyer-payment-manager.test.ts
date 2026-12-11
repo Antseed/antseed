@@ -2864,6 +2864,8 @@ describe('BuyerPaymentManager', () => {
       deposit: '1000000', lastRequestCost: '50000',
     }, mux);
     expect(manager.getCumulativeAmount(sellerPeerId)).toBe(100_000n);
+    // The worker's answer counts toward verified cost, once.
+    expect(manager.getVerifiedCost(sellerPeerId)).toBe(110_000n);
 
     // The seller repeats chat-2's claim, one unit at a time, then asks for far more.
     for (let i = 0; i < 6; i++) {
@@ -2880,7 +2882,9 @@ describe('BuyerPaymentManager', () => {
         deposit: '1000000', lastRequestCost: '50000',
       }, mux);
     }
-    // Delivered: 60,000 + 50,000. The window past it is maxPerRequestUsdc, never another 50,000 per repeat.
+    // Delivered: 60,000 + 50,000, however often it was claimed again.
+    expect(manager.getVerifiedCost(sellerPeerId)).toBe(110_000n);
+    // The window past it is maxPerRequestUsdc, never another 50,000 per repeat.
     expect(manager.getCumulativeAmount(sellerPeerId)).toBeLessThanOrEqual(110_000n + 100_000n);
   });
 

@@ -57,16 +57,25 @@ function makeProvider(kind: Kind, beforeReturn: () => void = () => {}) {
   return { provider, delivered };
 }
 
-function serve(kind: Kind, opts: { dropBeforeEnd?: boolean; flushed?: boolean } = {}) {
+/** `holdFlush`: the flush the seller waits on stays pending until the test calls `releaseFlush`. */
+function serve(kind: Kind, opts: { dropBeforeEnd?: boolean; flushed?: boolean; holdFlush?: boolean } = {}) {
   let state = ConnectionState.Open;
   const frames: Uint8Array[] = [];
+  // How many ends were queued when the seller asked for the flush: the flush covers only those.
+  let endsAtFlush: number | null = null;
+  let releaseFlush: (flushed: boolean) => void = () => {};
+  const flush = new Promise<boolean>((resolve) => { releaseFlush = resolve; });
   const conn = {
     get state() { return state; },
     send(frame: Uint8Array) {
       if (state !== ConnectionState.Open) throw new Error('connection closed');
       frames.push(frame);
     },
-    whenFlushed: vi.fn(async () => opts.flushed ?? true),
+    whenFlushed: vi.fn(() => {
+      endsAtFlush = endsSent();
+      if (!opts.holdFlush) releaseFlush(opts.flushed ?? true);
+      return flush;
+    }),
     on() {},
     off() {},
     hasRemoteCapability: () => false,
@@ -96,16 +105,25 @@ function serve(kind: Kind, opts: { dropBeforeEnd?: boolean; flushed?: boolean } 
       body: encoder.encode(JSON.stringify({ model: 'test-model', stream: kind === 'streamed', messages: [{ role: 'user', content: 'hi' }] })),
     }),
   });
-  const endsSent = () => frames
+  function endsSent(): number {
+    return frames
     .map((frame) => decodeFrame(frame)!.message!.type)
-    .filter((type) => type === (kind === 'buffered' ? MessageType.HttpResponse : MessageType.HttpResponseEnd)).length;
-  return { done, delivered, endsSent, conn };
+      .filter((type) => type === (kind === 'buffered' ? MessageType.HttpResponse : MessageType.HttpResponseEnd)).length;
+  }
+  return { done, delivered, endsSent, conn, endsAtFlush: () => endsAtFlush, releaseFlush: (flushed: boolean) => releaseFlush(flushed) };
 }
 
 describe('seller answer delivery', () => {
   for (const kind of ['buffered', 'streamed'] as const) {
     it(`tells the provider a ${kind} answer reached the buyer once its end left this machine`, async () => {
-      const { done, delivered, endsSent, conn } = serve(kind);
+      const { done, delivered, endsSent, conn, endsAtFlush, releaseFlush } = serve(kind, { holdFlush: true });
+      await vi.waitFor(() => expect(conn.whenFlushed).toHaveBeenCalledOnce());
+      // The seller asked for the flush only once the end was queued, so the flush covers it.
+      expect(endsAtFlush()).toBe(1);
+      // Not delivered while the end may still be queued here.
+      await new Promise((resolve) => setTimeout(resolve, 20));
+      expect(delivered).toHaveLength(0);
+      releaseFlush(true);
       await done;
       await vi.waitFor(() => expect(delivered).toHaveLength(1));
       expect(delivered[0]!.delivered).toBe(true);
@@ -124,11 +142,12 @@ describe('seller answer delivery', () => {
     });
 
     it(`tells the provider a ${kind} answer did not reach the buyer when its connection ended before the end left this machine`, async () => {
-      const { done, delivered, endsSent } = serve(kind, { flushed: false });
+      const { done, delivered, endsSent, endsAtFlush } = serve(kind, { flushed: false });
       await done;
       await vi.waitFor(() => expect(delivered).toHaveLength(1));
       expect(delivered[0]!.delivered).toBe(false);
       expect(endsSent()).toBe(1);
+      expect(endsAtFlush()).toBe(1);
     });
   }
 });
