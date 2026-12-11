@@ -67,6 +67,7 @@ export class ReceiptGenerator {
    * @param buyerPeerId - Buyer's peer ID
    * @param tokens - Token estimate
    * @param unitPriceCentsPerThousandTokens - Effective unit price in USD cents per 1,000 tokens
+   * @param perRequestCents - The cost in USD cents of a request billed per call, not by tokens; rounded as token costs are
    * @returns Signed UsageReceipt
    */
   generate(
@@ -75,11 +76,14 @@ export class ReceiptGenerator {
     provider: ProviderType,
     buyerPeerId: string,
     tokens: TokenCount,
-    unitPriceCentsPerThousandTokens: number
+    unitPriceCentsPerThousandTokens: number,
+    perRequestCents?: number,
   ): UsageReceipt {
     const receiptId = randomUUID();
     const timestamp = Date.now();
-    const costCents = calculateCost(tokens.totalTokens, unitPriceCentsPerThousandTokens);
+    const costCents = perRequestCents !== undefined
+      ? calculateCost(1000, perRequestCents)
+      : calculateCost(tokens.totalTokens, unitPriceCentsPerThousandTokens);
 
     const receiptData: Omit<UsageReceipt, 'signature'> = {
       receiptId,

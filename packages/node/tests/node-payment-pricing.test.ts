@@ -3190,6 +3190,29 @@ describe('data service seller payments', () => {
     expect(harness.provider.handleRequest).toHaveBeenCalledOnce();
   });
 
+  it("meters a data call at its price per call, and keeps the API's 4xx and the node's refusals out of its performance", async () => {
+    const recordMetering = vi.fn(async () => {});
+    const performance: Array<{ ok: boolean }> = [];
+    const harness = setup({}, {
+      sessionTracker: { recordMetering, getOrCreateSession: () => ({ sessionId: 'metering-session' }) } as any,
+      servicePerformance: { record: (_provider: string, _service: string, sample: { ok: boolean }) => { performance.push(sample); } } as any,
+    });
+    expect((await harness.send('paid')).statusCode).toBe(200);
+    expect(recordMetering).toHaveBeenLastCalledWith(expect.objectContaining({ perRequestCostUsdc: 5000n }));
+
+    for (const [statusCode, body] of [[404, '{"error":"no such flight"}'], [503, '{}']] as const) {
+      vi.mocked(harness.provider.handleRequest).mockImplementationOnce(async request => ({ requestId: request.requestId, statusCode, headers: { 'content-type': 'application/json' }, body: new TextEncoder().encode(body) }));
+      expect((await harness.send(`status ${statusCode}`)).statusCode).toBe(statusCode);
+      expect(recordMetering).toHaveBeenLastCalledWith(expect.objectContaining({ perRequestCostUsdc: 0n }));
+    }
+    vi.mocked(harness.provider.handleRequest).mockImplementationOnce(async request => ({
+      requestId: request.requestId, statusCode: 200, headers: { 'content-type': 'application/json', 'content-encoding': 'gzip' }, body: new TextEncoder().encode('plain'),
+    }));
+    expect((await harness.send('refused')).statusCode).toBe(502);
+    // The delivered answer and the API's 5xx are judged; its 404 and the node's own refusal are not.
+    expect(performance.map(sample => sample.ok)).toEqual([true, false]);
+  });
+
   it('lets the provider refuse an operation it does not serve, before any payment step', async () => {
     const harness = setup({ hasSession: () => false });
     harness.provider.checkRequest = vi.fn(request => request.path.startsWith('/v1/data/flights/search')
