@@ -234,7 +234,7 @@ describe('routing, failover and ranking in the pool', () => {
   let poolUrl: string;
   const workers: ScriptedWorker[] = [];
 
-  async function setup(opts: { firstByteTimeoutMs?: number; acceptTimeoutMs?: number; workerPriority?: Map<string, number>; busyWaitMs?: number; maxWaiting?: number; maxConcurrency?: number } = {}): Promise<void> {
+  async function setup(opts: { firstByteTimeoutMs?: number; acceptTimeoutMs?: number; workerPriority?: Map<string, number>; busyWaitMs?: number; maxWaiting?: number; maxConcurrency?: number; heartbeatIntervalMs?: number } = {}): Promise<void> {
     pool = new ColonyPool({
       poolId: 'test-pool', seller: SELLER, catalog: [SERVICE], prices: { [SERVICE]: { inputUsdPerMillion: 1, outputUsdPerMillion: 4 } }, workerShareBps: 9000, ledger, port: 0, host: '127.0.0.1',
       verifyOnJoin: false,
@@ -244,6 +244,7 @@ describe('routing, failover and ranking in the pool', () => {
       ...(opts.maxWaiting !== undefined ? { maxWaiting: opts.maxWaiting } : {}),
       ...(opts.workerPriority ? { workerPriority: opts.workerPriority } : {}),
       ...(opts.maxConcurrency !== undefined ? { maxConcurrency: opts.maxConcurrency } : {}),
+      ...(opts.heartbeatIntervalMs !== undefined ? { heartbeatIntervalMs: opts.heartbeatIntervalMs } : {}),
     });
     provider = new ColonyPoolProvider({ pool, ledger, pricing: { defaults: { inputUsdPerMillion: 1, outputUsdPerMillion: 4 } }, workerShareBps: 9000, maxConcurrency: opts.maxConcurrency ?? 64 });
     poolUrl = `ws://127.0.0.1:${await pool.start()}`;
@@ -437,6 +438,16 @@ describe('routing, failover and ranking in the pool', () => {
     expect((await second).statusCode).toBe(200);
     expect(b.requests).toHaveLength(1);
     expect(pool.capacity().current).toBe(0);
+  });
+
+  it('records a heartbeat for its open connections while workers are connected', async () => {
+    const heartbeat = vi.spyOn(ledger, 'heartbeat');
+    await setup({ heartbeatIntervalMs: 50 });
+    await sleep(120);
+    // No worker: nothing to keep open.
+    expect(heartbeat).not.toHaveBeenCalled();
+    await connect('answer');
+    await waitFor(() => heartbeat.mock.calls.length > 0);
   });
 
   it('frees a running request\'s slot and tells its worker to stop when the buyer leaves', async () => {
