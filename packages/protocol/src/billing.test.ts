@@ -2,6 +2,7 @@ import { describe, expect, it } from 'vitest';
 import {
   UNIT_BILLING_UNITS_V1,
   evaluateUnitBilling,
+  evaluateUnitBillingDetails,
   hasPricedUnitBilling,
   maxAcceptableClaim,
   validateUnitBillingUsage,
@@ -205,6 +206,56 @@ describe('hasPricedUnitBilling', () => {
     const model = modelAt(Math.fround(0.0000005));
     expect(evaluateUnitBilling(model, context, oneImage)).toBe(0n);
     expect(hasPricedUnitBilling(model, context, oneImage)).toBe(true);
+  });
+});
+
+describe('evaluateUnitBillingDetails', () => {
+  const context: UnitBillingContext = {
+    sellerPeerId: 'a'.repeat(40),
+    provider: 'openai',
+    service: 'image',
+    serviceApiProtocol: 'openai-images',
+    attributes: { size: '1024x1024' },
+  };
+  const twoImages = { units: { output_images: 2 } };
+  const modelAt = (priceUsd: number, match?: UnitBillingModelV1['components'][number]['match']): UnitBillingModelV1 => ({
+    version: 1,
+    components: [{ unit: 'output_images', priceUsd, ...(match ? { match } : {}) }],
+  });
+
+  it('prices usage at a positive price and marks it priced', () => {
+    expect(evaluateUnitBillingDetails(modelAt(0.04), context, twoImages)).toEqual({ costUsdc: 80_000n, priced: true });
+  });
+
+  it('marks a 32-bit float price below half a base unit as priced, at zero cost', () => {
+    expect(evaluateUnitBillingDetails(modelAt(Math.fround(0.0000002)), context, twoImages))
+      .toEqual({ costUsdc: 0n, priced: true });
+  });
+
+  it('marks a free component as not priced', () => {
+    expect(evaluateUnitBillingDetails(modelAt(0), context, twoImages)).toEqual({ costUsdc: 0n, priced: false });
+  });
+
+  it('marks zero usage as not priced', () => {
+    expect(evaluateUnitBillingDetails(modelAt(0.04), context, { units: { output_images: 0 } }))
+      .toEqual({ costUsdc: 0n, priced: false });
+    expect(evaluateUnitBillingDetails(modelAt(0.04), context, { units: {} }))
+      .toEqual({ costUsdc: 0n, priced: false });
+  });
+
+  it('throws when a used unit matches no component', () => {
+    expect(() => evaluateUnitBillingDetails(modelAt(0.04, { size: '512x512' }), context, twoImages))
+      .toThrow('No billing component matched output_images for the request context');
+  });
+
+  it('throws for an invalid model', () => {
+    expect(() => evaluateUnitBillingDetails(modelAt(-1), context, twoImages))
+      .toThrow('Invalid unit billing model');
+  });
+
+  it('agrees with evaluateUnitBilling', () => {
+    expect(evaluateUnitBilling(modelAt(0.04), context, twoImages))
+      .toBe(evaluateUnitBillingDetails(modelAt(0.04), context, twoImages).costUsdc);
   });
 });
 

@@ -144,17 +144,30 @@ export function isFreeUnitBillingModel(model: UnitBillingModelV1): boolean {
     || model.components.every((component) => Number.isFinite(component.priceUsd) && component.priceUsd <= 0);
 }
 
-export function evaluateUnitBilling(
+/** The buyer's price of some unit usage. */
+export interface EvaluatedUnitBilling {
+  /** The price in USDC base units. */
+  costUsdc: bigint;
+  /** Whether the usage meets a positive price, even if `costUsdc` rounds to `0n`. */
+  priced: boolean;
+}
+
+/**
+ * Price unit usage against a model, and say whether it met a positive price.
+ * Throws when the model is invalid or a used unit matches no component.
+ */
+export function evaluateUnitBillingDetails(
   model: UnitBillingModelV1,
   context: UnitBillingContext,
   usage: UnitBillingUsage,
-): bigint {
+): EvaluatedUnitBilling {
   const validationErrors = validateUnitBillingModelV1(model);
   if (validationErrors.length > 0) {
     throw new Error(`Invalid unit billing model: ${validationErrors.join('; ')}`);
   }
 
   let totalUsd = 0;
+  let priced = false;
   const matchedUnits = new Set<UnitBillingUnitV1>();
   for (const component of model.components) {
     const unitCount = normalizedUnitCount(usage, component.unit);
@@ -163,6 +176,8 @@ export function evaluateUnitBilling(
 
     matchedUnits.add(component.unit);
     totalUsd += unitCount * component.priceUsd;
+    // validateUnitBillingModelV1 guarantees a finite, non-negative price.
+    priced ||= component.priceUsd > 0;
   }
 
   if (model.components.length > 0) {
@@ -173,7 +188,15 @@ export function evaluateUnitBilling(
     }
   }
 
-  return usdToMicroUsdc(totalUsd);
+  return { costUsdc: usdToMicroUsdc(totalUsd), priced };
+}
+
+export function evaluateUnitBilling(
+  model: UnitBillingModelV1,
+  context: UnitBillingContext,
+  usage: UnitBillingUsage,
+): bigint {
+  return evaluateUnitBillingDetails(model, context, usage).costUsdc;
 }
 
 export function validateUnitBillingUsageReportV1(report: UnitBillingUsageReportV1): string[] {
@@ -295,8 +318,7 @@ export function validateUnitBillingUsageDetails(
   } else if (sellerCost > 0n) {
     throw new Error('Positive unit billing cost claimed before the buyer observed the delivered response');
   }
-  const buyerEstimate = evaluateUnitBilling(model, context, usage);
-  const unitPriced = hasPricedUnitBilling(model, context, usage);
+  const { costUsdc: buyerEstimate, priced: unitPriced } = evaluateUnitBillingDetails(model, context, usage);
   if (sellerCost > 0n && buyerEstimate <= 0n && !unitPriced) {
     throw new Error('Positive unit billing cost recomputed to zero');
   }
