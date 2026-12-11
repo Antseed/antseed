@@ -4127,6 +4127,24 @@ test("a data provider's own payment_required 402 comes back byte for byte", asyn
   assert.equal(res.body, body)
 })
 
+test("a data API's own error comes back byte for byte, whatever codes its body holds", async () => {
+  for (const [status, body] of [
+    [409, `{"error":{"details":{"code":"${ANTSEED_BUYER_FAULT_ERROR_CODE}","type":"${ANTSEED_BUYER_FAULT_ERROR_CODE}"}},"note":  "spacing kept"}`],
+    [429, JSON.stringify({ error: { type: 'rate_limit_error', code: 'free_tier_exhausted', message: 'their quota' }, limitedBy: 'address', limit: 1, windowMs: 1, retryAfterSeconds: 1 })],
+  ] as const) {
+    const data = makeDataPeer('b')
+    const proxy = makeBuyerProxyWithPeers([data], [data], permissiveRouter())
+    ;(proxy as any)._node.sendRequest = async (_peer: PeerInfo, request: { requestId: string }) => ({
+      requestId: request.requestId, statusCode: status,
+      headers: { 'content-type': 'application/json', 'x-antseed-data-response': 'provider' },
+      body: Buffer.from(body),
+    })
+    const res = await invokeProxy(proxy, makeProxyRequest({ path: `/v1/data/${data.peerId}@flights/orders`, body: { flight: 'LY1' } }))
+    assert.equal(res.statusCode, status)
+    assert.equal(res.body, body)
+  }
+})
+
 test("a data provider's own 413 comes back byte for byte", async () => {
   const data = makeDataPeer('b')
   const proxy = makeBuyerProxyWithPeers([data], [data], permissiveRouter())
