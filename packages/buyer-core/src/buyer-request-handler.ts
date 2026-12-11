@@ -171,6 +171,8 @@ export class BuyerRequestHandler {
       throw buyerFault("requestId must be a non-empty string", 'invalid-request');
     }
 
+    if (!options?.controlPlane) refuseUnservedNamedDataProvider(peer, req);
+
     const opName = callbacks ? "sendRequestStream" : "sendRequest";
     debugLog(`[BuyerRequest] ${opName} ${req.method} ${req.path} → peer ${peer.peerId.slice(0, 12)}... (reqId=${req.requestId.slice(0, 8)})`);
 
@@ -823,6 +825,22 @@ function extractRequestedService(peer: BuyerPeerView, request: SerializedHttpReq
   return undefined;
 }
 
+/**
+ * Refuses a data call that names a provider of this seller which does not serve the service on
+ * http-402, before any connection, provider rewrite or payment step: the named provider is the API
+ * the caller chose, and the seller's other providers may be other APIs or accounts
+ * (see selectProviderForService). A provider the seller does not announce is chosen for, as before.
+ */
+function refuseUnservedNamedDataProvider(peer: BuyerPeerView, request: SerializedHttpRequest): void {
+  if (!dataServiceRoute(request)) return;
+  const named = extractRequestedProvider(request);
+  if (!named || !(peer.providers ?? []).some((provider) => provider.toLowerCase() === named)) return;
+  const service = extractRequestedService(peer, request);
+  if (service && !selectBillingRoute(peer, request, service)) {
+    throw buyerFault(`Provider "${named}" does not serve the data service "${service}" on http-402`, 'invalid-request');
+  }
+}
+
 /** The provider, protocol and pricing a request to `peer` is billed under. Exported for tests. */
 export function selectBillingRoute(
   peer: BuyerPeerView,
@@ -866,8 +884,9 @@ function selectProviderForService(
 ): string | null {
   const providers = peer.providers ?? [];
   const videoRoute = nativeVideoRoute(request);
+  const dataRoute = dataServiceRoute(request);
   // Video and data requests need a provider that serves the service on their protocol.
-  const routeProtocol = videoRoute?.protocol ?? dataServiceRoute(request)?.protocol;
+  const routeProtocol = videoRoute?.protocol ?? dataRoute?.protocol;
   const protocolsOf = (provider: string) => peer.providerServiceApiProtocols?.[provider]?.services[service];
   // Any other request never goes to a provider that serves the service on data alone.
   const dataOnly = (provider: string): boolean => isDataOnlyService(protocolsOf(provider));
@@ -879,8 +898,11 @@ function selectProviderForService(
   if (named) {
     if (isEligible(named)) return named;
     // A named provider that cannot serve this request: the seller's matchProvider falls back to
-    // another eligible provider, except for video, whose jobs live with the named one.
+    // another eligible provider, except for video, whose jobs live with the named one, and for
+    // data: the named provider is the API the caller chose, and another may be another API or
+    // account. The seller refuses such a call; it is not sent.
     if (videoRoute) return providerOffersService(peer, named, service) ? named : null;
+    if (dataRoute) return null;
   }
   // No provider named, or one the peer does not announce (a pin from before
   // sellers announced provider IDs, or a plugin name): choose one.
