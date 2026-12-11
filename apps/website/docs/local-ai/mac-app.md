@@ -108,7 +108,7 @@ The app's key lives on your Mac; your earnings go to a wallet you choose. Everyt
 1. Once the app has joined a pool, choose **Link wallet** under **Rewards** in the window. Your browser opens the payments page, served by the app on your Mac.
 2. Connect your wallet (a browser extension such as MetaMask, or a mobile wallet through WalletConnect) and choose **Link this wallet**. The app signs the link for that wallet with the Mac's key, and you confirm one transaction that records it in the pool contract.
 
-Linking also moves what the Mac already earned to that wallet. The window then shows the wallet under **Payout wallet**; **Change** links another one.
+Linking also moves what the Mac's own key holds to that wallet: its unclaimed USDC and its ANTS from recent epochs (older ANTS stay with the key, and **Claim** sends them to the wallet). The window then shows the wallet under **Payout wallet**; **Change** links another one. Changing the wallet sends future earnings to the new one: what the pool already credited to the old wallet stays there, so claim it with the old wallet.
 
 ## Claim
 
