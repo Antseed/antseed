@@ -24,6 +24,7 @@ import { debugLog, debugWarn } from '../utils/debug.js';
 import { formatRpcErrorForLog } from './rpc-error-log.js';
 import { peerIdToAddress } from '../types/peer.js';
 import { ChannelStore, CHANNEL_KIND, CHANNEL_ROLE, CHANNEL_STATUS, type EndedChannelNotice, type StoredChannel } from './channel-store.js';
+import { EndedChannelDispatcher } from './ended-channel-dispatcher.js';
 import { classifyOnChainChannel, matchesChannelParties, type OnChainChannelState } from './channel-session-state.js';
 import { decodeWorkerTail, workerTailProblem } from '@antseed/protocol/worker-attribution';
 import { isContractSignature, type WorkerPayment } from '../colony-pool/worker-payment.js';
@@ -201,10 +202,7 @@ const ONE_OFF_UNDECIDED_RETRY_SECONDS = 5;
 export const TIMED_OUT_CLOSE_RETRY_INTERVAL_MS = 10 * 60_000;
 /** Most timed-out channels retried in one pass. */
 const TIMED_OUT_CLOSE_RETRY_BATCH = 20;
-/** Wait before a failed channel-ended call is made again: doubles per failure up to the maximum. */
-export const CHANNEL_ENDED_RETRY_MIN_MS = 60_000;
-export const CHANNEL_ENDED_RETRY_MAX_MS = 60 * 60_000;
-export const CHANNEL_ENDED_RETRY_BATCH = 20;
+export { CHANNEL_ENDED_RETRY_BATCH, CHANNEL_ENDED_RETRY_MAX_MS, CHANNEL_ENDED_RETRY_MIN_MS } from './ended-channel-dispatcher.js';
 /** Slow-cadence attempts with the buyer's latest auth before closing at the settled amount (~1 hour). */
 const TIMED_OUT_AUTH_CLOSE_ATTEMPTS = 6;
 
@@ -451,13 +449,8 @@ export class SellerPaymentManager {
   private _lastTimedOutCloseRetryAt = 0;
   /** Slow-cadence close attempts per timed-out channel, using the buyer's latest auth. */
   private readonly _timedOutCloseAttempts = new Map<string, number>();
-  /** Channel-ended calls in flight, by channel. */
-  private readonly _channelEndedInFlight = new Map<string, Promise<void>>();
-  /**
-   * `draining` starts no more channel-ended calls; `stopped` also keeps the
-   * ones still running from touching the channel store, which may be closed.
-   */
-  private _channelEndedState: 'running' | 'draining' | 'stopped' = 'running';
+  /** Delivers stored channel-ended notices to `onChannelEnded`; null without a listener. */
+  private readonly _channelEnded: EndedChannelDispatcher | null;
 
   constructor(
     identity: Identity,
@@ -489,6 +482,10 @@ export class SellerPaymentManager {
       return { channels, seller };
     })();
     this._channelStore = channelStore;
+    const onChannelEnded = config.onChannelEnded;
+    this._channelEnded = onChannelEnded
+      ? new EndedChannelDispatcher(channelStore, (notice) => this._callChannelEnded(notice, onChannelEnded))
+      : null;
     this._minSettleDelta = config.minSettleDelta !== undefined
       ? BigInt(config.minSettleDelta)
       : DEFAULT_MIN_SETTLE_DELTA;
@@ -675,45 +672,19 @@ export class SellerPaymentManager {
 
   /** Call the listener for a stored notice; the notice stays, to be tried again, until a call succeeds. */
   private _deliverChannelEnded(notice: EndedChannelNotice): void {
-    const onChannelEnded = this._config.onChannelEnded;
-    const channelId = notice.sessionId;
-    if (!onChannelEnded || this._channelEndedState !== 'running' || this._channelEndedInFlight.has(channelId)) return;
-    const delivery = this._callChannelEnded(notice, onChannelEnded)
-      .catch((err: unknown) => {
-        debugWarn(`[SellerPayment] Could not record the onChannelEnded outcome for ${channelId.slice(0, 18)}...: ${err instanceof Error ? err.message : String(err)}`);
-      })
-      .finally(() => {
-        this._channelEndedInFlight.delete(channelId);
-      });
-    this._channelEndedInFlight.set(channelId, delivery);
+    this._channelEnded?.enqueue(notice);
   }
 
+  /** The listener's call for one stored notice, with the channel's contract and its admitted worker tail. */
   private async _callChannelEnded(
     notice: EndedChannelNotice,
     onChannelEnded: NonNullable<SellerPaymentConfig['onChannelEnded']>,
-  ): Promise<void> {
+  ): Promise<void | number> {
     const channelId = notice.sessionId;
-    try {
-      // Never inside the caller's own channel bookkeeping.
-      await Promise.resolve();
-      // A channel stored before its contract was recorded: the one in use now.
-      const channelsAddress = notice.channelsAddress ?? (await this._resolvedAddresses).channels;
-      const latestAuth = storedWorkerTailAuth(this._channelStore.getChannel(channelId), this._channelStore.getChannelWorkers(channelId));
-      const callAgainAt = await onChannelEnded(channelId, channelsAddress, latestAuth);
-      if (typeof callAgainAt === 'number') {
-        if (this._channelEndedState !== 'stopped') this._channelStore.deferEndedChannelNotice(channelId, 0, callAgainAt);
-        return;
-      }
-    } catch (err) {
-      // Stopped meanwhile: the notice stays as stored, and the next start tries it again.
-      if (this._channelEndedState === 'stopped') return;
-      const failures = notice.failures + 1;
-      const delayMs = Math.min(CHANNEL_ENDED_RETRY_MIN_MS * 2 ** (failures - 1), CHANNEL_ENDED_RETRY_MAX_MS);
-      this._channelStore.deferEndedChannelNotice(channelId, failures, Date.now() + delayMs);
-      debugWarn(`[SellerPayment] onChannelEnded failed for ${channelId.slice(0, 18)}... (attempt ${failures}, next in ${Math.round(delayMs / 1000)}s): ${err instanceof Error ? err.message : String(err)}`);
-      return;
-    }
-    if (this._channelEndedState !== 'stopped') this._channelStore.removeEndedChannelNotice(channelId);
+    // A channel stored before its contract was recorded: the one in use now.
+    const channelsAddress = notice.channelsAddress ?? (await this._resolvedAddresses).channels;
+    const latestAuth = storedWorkerTailAuth(this._channelStore.getChannel(channelId), this._channelStore.getChannelWorkers(channelId));
+    return onChannelEnded(channelId, channelsAddress, latestAuth);
   }
 
   /**
@@ -723,37 +694,7 @@ export class SellerPaymentManager {
    * and no longer touches the store. Resolves to whether every call finished.
    */
   async stopChannelEndedCalls(timeoutMs: number): Promise<boolean> {
-    this._channelEndedState = 'draining';
-    let timer: ReturnType<typeof setTimeout> | undefined;
-    const finished = await Promise.race([
-      Promise.all(this._channelEndedInFlight.values()).then(() => true),
-      new Promise<boolean>((resolve) => {
-        timer = setTimeout(() => resolve(false), timeoutMs);
-      }),
-    ]);
-    clearTimeout(timer);
-    this._channelEndedState = 'stopped';
-    return finished;
-  }
-
-  /**
-   * Make the channel-ended calls that failed, or that a restart interrupted,
-   * again once they are due: a batch per pass, read past the calls still
-   * running so they never keep later notices waiting.
-   */
-  private _retryChannelEnded(): void {
-    if (!this._config.onChannelEnded || this._channelEndedState !== 'running') return;
-    const due = this._channelStore.getDueEndedChannelNotices(
-      Date.now(),
-      CHANNEL_ENDED_RETRY_BATCH + this._channelEndedInFlight.size,
-    );
-    let started = 0;
-    for (const notice of due) {
-      if (started >= CHANNEL_ENDED_RETRY_BATCH) break;
-      if (this._channelEndedInFlight.has(notice.sessionId)) continue;
-      started += 1;
-      this._deliverChannelEnded(notice);
-    }
+    return this._channelEnded ? this._channelEnded.stop(timeoutMs) : true;
   }
 
   /** Remove connectivity only if it still belongs to the channel being cleaned up. */
@@ -3088,7 +3029,7 @@ export class SellerPaymentManager {
    * Called periodically and on startup for recovery.
    */
   async checkTimeouts(): Promise<void> {
-    this._retryChannelEnded();
+    this._channelEnded?.retryDue();
     await this._checkOneOffChannels();
     const nowSecs = Math.floor(Date.now() / 1000);
     const activeChannels = this._channelStore.getActiveChannels(CHANNEL_ROLE.SELLER);
