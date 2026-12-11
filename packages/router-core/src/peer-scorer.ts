@@ -51,7 +51,18 @@ interface CandidateInput {
   provider: string
   providerRank: number
   offer: TokenPricingUsdPerMillion
+  /**
+   * The price candidates are compared by, when it is not `offer.inputUsdPerMillion`: a call priced
+   * per request (a data call) passes its USD per request. Compare like with like: every candidate
+   * of one ranking passes it, or none does.
+   */
+  priceForScoring?: number
   metrics: PeerMetrics
+}
+
+/** The price a candidate is ranked by. */
+function scoringPrice(c: CandidateInput): number {
+  return c.priceForScoring ?? c.offer.inputUsdPerMillion
 }
 
 interface ScoringContext {
@@ -124,7 +135,7 @@ export function scoreCandidates(
 
   // --- Normalization context ---
   const knownPrices = candidates
-    .map((c) => c.offer.inputUsdPerMillion)
+    .map(scoringPrice)
     .filter((value) => Number.isFinite(value))
   const fallbackPrice = knownPrices.length > 0 ? Math.max(...knownPrices) * 1.25 : 1
   let minPrice = knownPrices.length > 0 ? Math.min(...knownPrices) : fallbackPrice
@@ -134,7 +145,7 @@ export function scoreCandidates(
   let maxCap = 0
 
   for (const c of candidates) {
-    const price = c.offer.inputUsdPerMillion
+    const price = scoringPrice(c)
     if (price < minPrice) minPrice = price
     if (price > maxPrice) maxPrice = price
 
@@ -154,7 +165,7 @@ export function scoreCandidates(
 
   for (const c of candidates) {
     // Price factor (lower is better, inverted)
-    const price = c.offer.inputUsdPerMillion ?? fallbackPrice
+    const price = scoringPrice(c) ?? fallbackPrice
     const priceFactor = normalizedInverted(price, minPrice, priceRange)
 
     // Latency factor (lower is better, inverted)
