@@ -8,6 +8,9 @@ export interface EmissionsClientConfig {
   evmChainId?: number;
 }
 
+/** What `pendingEmissions` would pay an account for finished epochs: one fragment for this client and batched reads. */
+export const PENDING_EMISSIONS_ABI = 'function pendingEmissions(address account, uint256[] epochs) external view returns (uint256 seller, uint256 buyer)';
+
 const EMISSIONS_ABI = [
   // Writes
   'function claimSellerEmissions(uint256[] epochs) external',
@@ -18,7 +21,7 @@ const EMISSIONS_ABI = [
   'function setSharePercentages(uint256 sellerPct, uint256 buyerPct, uint256 reservePct) external',
   'function transferOwnership(address newOwner) external',
   // Reads — scalars
-  'function pendingEmissions(address account, uint256[] epochs) external view returns (uint256 seller, uint256 buyer)',
+  PENDING_EMISSIONS_ABI,
   'function currentEpoch() external view returns (uint256)',
   'function currentEmissionRate() external view returns (uint256)',
   'function getEpochEmission(uint256 epoch) external view returns (uint256)',

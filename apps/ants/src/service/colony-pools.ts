@@ -1,4 +1,4 @@
-import { COLONY_POOL_ABI, multicallRead, parseWorkerPayoutLink } from '@antseed/node/payments';
+import { COLONY_POOL_ABI, multicallRead, parseWorkerPayoutLink, PENDING_EMISSIONS_ABI } from '@antseed/node/payments';
 import { Interface, ZeroAddress } from 'ethers';
 import type { WorkerPayoutLinkRequest, ColonyPoolClaimRequest, ColonyPoolForgetRequest, ColonyPoolsView } from '../api-types.js';
 import type { AntsContext, ResolvedStack } from './context.js';
@@ -19,7 +19,7 @@ function finishedEpochs(currentEpoch: number): number[] {
 /** The per-epoch views read in bulk; claims and single reads go through ColonyPoolClient. */
 const EPOCH_READS = new Interface(COLONY_POOL_ABI);
 /** The emissions contract's per-epoch view of what a pull would bring the pool. */
-const EMISSIONS_READS = new Interface(['function pendingEmissions(address account, uint256[] epochs) view returns (uint256 seller, uint256 buyer)']);
+const EMISSIONS_READS = new Interface([PENDING_EMISSIONS_ABI]);
 
 /**
  * One view per argument list, batched through Multicall3 (one `eth_call` per
