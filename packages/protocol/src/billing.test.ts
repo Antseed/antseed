@@ -5,6 +5,7 @@ import {
   hasPricedUnitBilling,
   maxAcceptableClaim,
   validateUnitBillingUsage,
+  validateUnitBillingUsageDetails,
   type UnitBillingContext,
   type UnitBillingModelV1,
 } from './billing.js';
@@ -90,6 +91,44 @@ describe('maxAcceptableClaim', () => {
 
   it('accepts nothing when a finite multiplier overflows the scaled cost', () => {
     expect(maxAcceptableClaim(100_000n, Number.MAX_VALUE)).toBe(0n);
+  });
+});
+
+describe('maxAcceptableClaim with pricedBeforeRounding', () => {
+  it('allows one base unit for a priced cost that rounds to zero, and nothing for a free one', () => {
+    for (const multiplier of [1, 1.4]) {
+      expect(maxAcceptableClaim(0n, multiplier, { pricedBeforeRounding: true })).toBe(1n);
+      expect(maxAcceptableClaim(0n, multiplier, { pricedBeforeRounding: false })).toBe(0n);
+      expect(maxAcceptableClaim(0n, multiplier, {})).toBe(0n);
+      expect(maxAcceptableClaim(0n, multiplier)).toBe(0n);
+    }
+  });
+
+  it('accepts nothing for a negative cost', () => {
+    expect(maxAcceptableClaim(-5n, 1, { pricedBeforeRounding: true })).toBe(0n);
+    expect(maxAcceptableClaim(-5n, 1, { pricedBeforeRounding: false })).toBe(0n);
+  });
+
+  it('accepts nothing for a multiplier that is zero, negative or not a number', () => {
+    for (const multiplier of [0, -1, Number.NaN, Number.POSITIVE_INFINITY]) {
+      expect(maxAcceptableClaim(0n, multiplier, { pricedBeforeRounding: true })).toBe(0n);
+      expect(maxAcceptableClaim(100_000n, multiplier, { pricedBeforeRounding: true })).toBe(0n);
+      expect(maxAcceptableClaim(0n, multiplier, { pricedBeforeRounding: false })).toBe(0n);
+    }
+  });
+
+  it('prices a positive cost the same either way', () => {
+    for (const pricedBeforeRounding of [true, false]) {
+      expect(maxAcceptableClaim(100_000n, 1, { pricedBeforeRounding })).toBe(100_001n);
+      expect(maxAcceptableClaim(1n, 1, { pricedBeforeRounding })).toBe(2n);
+      expect(maxAcceptableClaim(100_000n, 1.4, { pricedBeforeRounding })).toBe(140_001n);
+      expect(maxAcceptableClaim(50_000_000n, 1, { pricedBeforeRounding })).toBe(50_000_006n);
+    }
+  });
+
+  it('accepts nothing when a finite multiplier overflows the scaled cost', () => {
+    expect(maxAcceptableClaim(100_000n, Number.MAX_VALUE, { pricedBeforeRounding: true })).toBe(0n);
+    expect(maxAcceptableClaim(100_000n, Number.MAX_VALUE, { pricedBeforeRounding: false })).toBe(0n);
   });
 });
 
@@ -218,5 +257,63 @@ describe('validateUnitBillingUsage for a priced charge that rounds to zero', () 
 
   it('keeps maxAcceptableClaim at zero for a zero cost', () => {
     expect(maxAcceptableClaim(0n, 1)).toBe(0n);
+  });
+});
+
+describe('validateUnitBillingUsageDetails', () => {
+  const context: UnitBillingContext = {
+    sellerPeerId: 'a'.repeat(40),
+    provider: 'openai',
+    service: 'image',
+    serviceApiProtocol: 'openai-images',
+    unitLimits: { output_images: 2 },
+  };
+  const modelAt = (priceUsd: number): UnitBillingModelV1 => ({
+    version: 1,
+    components: [{ unit: 'output_images', priceUsd }],
+  });
+  const twoImages = { version: 1 as const, units: { output_images: '2' } };
+  const observed = { units: { output_images: 2 } };
+
+  it('returns the buyer\'s price, the parsed usage and that it is priced', () => {
+    expect(validateUnitBillingUsageDetails(modelAt(0.04), context, twoImages, 80_001n, 1, observed)).toEqual({
+      costUsdc: 80_000n,
+      usage: { units: { output_images: 2 } },
+      priced: true,
+    });
+  });
+
+  it('marks a priced charge that rounds to zero as priced', () => {
+    const subHalfUnit = modelAt(Math.fround(0.0000002));
+    expect(validateUnitBillingUsageDetails(subHalfUnit, context, twoImages, 1n, 1, observed)).toEqual({
+      costUsdc: 0n,
+      usage: { units: { output_images: 2 } },
+      priced: true,
+    });
+  });
+
+  it('marks a free component or zero units as not priced, at no cost', () => {
+    expect(validateUnitBillingUsageDetails(modelAt(0), context, twoImages, 0n, 1, observed)).toEqual({
+      costUsdc: 0n,
+      usage: { units: { output_images: 2 } },
+      priced: false,
+    });
+    expect(validateUnitBillingUsageDetails(
+      modelAt(0.04),
+      context,
+      { version: 1, units: { output_images: '0' } },
+      0n,
+      1,
+      { units: { output_images: 0 } },
+    )).toEqual({
+      costUsdc: 0n,
+      usage: { units: { output_images: 0 } },
+      priced: false,
+    });
+  });
+
+  it('agrees with validateUnitBillingUsage', () => {
+    expect(validateUnitBillingUsage(modelAt(0.04), context, twoImages, 80_000n, 1, observed))
+      .toBe(validateUnitBillingUsageDetails(modelAt(0.04), context, twoImages, 80_000n, 1, observed).costUsdc);
   });
 });

@@ -1254,15 +1254,19 @@ export class BuyerPaymentNegotiator {
       ? hasPricedUnitBilling(unitModel, billingEntry.context, unitBilling.usage)
       : false;
     if (costUsdc <= 0n && !pricing && !unitBilling) return;
+    const pricedParts = tokenPriced || unitPriced
+      ? {
+        ...(tokenPriced ? { tokenUsdc: tokenCostUsdc } : {}),
+        ...(unitPriced ? { unitUsdc: unitCostUsdc } : {}),
+      }
+      : undefined;
 
     // What the seller may charge for this response, with its NeedAuth or
     // through the buyer's own signing before a close. An error answer is not a
     // delivered response: nothing is owed for it, either way.
     if (requestId && response.statusCode < 400) this._bpm.recordDeliveredResponse(peer.peerId, requestId, {
       costUsdc,
-      ...(tokenPriced && unitPriced
-        ? { hybridCost: { tokenUsdc: tokenCostUsdc, unitUsdc: unitCostUsdc } }
-        : {}),
+      ...(pricedParts ? { pricedParts } : {}),
       service,
       usage: {
         inputTokens: BigInt(usage.inputTokens),

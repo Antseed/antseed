@@ -44,10 +44,8 @@ import type { UnitBillingContext, UnitBillingModelV1, UnitBillingUnitV1, UnitBil
 import type { BillingRequestFacts } from './unit-billing.js';
 import {
   evaluateUnitBilling,
-  hasPricedUnitBilling,
   maxAcceptableClaim,
-  unitUsageFromReport,
-  validateUnitBillingUsage,
+  validateUnitBillingUsageDetails,
 } from '@antseed/protocol/billing';
 import { isUnitBilledProtocol, nativeVideoUnitUsage } from './unit-billing.js';
 import { buyerFault, faultCodeOf } from './errors.js';
@@ -187,11 +185,14 @@ export interface DeliveredResponse {
    */
   costUsdc: bigint;
   /**
-   * Token and unit breakdown of `costUsdc` when both parts of a hybrid
-   * response are priced (each may still round to `0n` under 32-bit float
-   * announced rates). Present only when both parts are priced.
+   * The priced parts of `costUsdc`, by kind. A present key (`!== undefined`)
+   * says that part met a positive rate on the buyer's inputs, even when the
+   * 32-bit float announced rates round its buyer cost to `0n`: the seller,
+   * pricing with the values it configured, may round it to one base unit.
+   * Set whenever at least one part (tokens, units or both) is priced; absent
+   * for a free, unpriced or cut-off response.
    */
-  hybridCost?: { tokenUsdc: bigint; unitUsdc: bigint };
+  pricedParts?: { tokenUsdc?: bigint; unitUsdc?: bigint };
   /** The attempt ended after it was sent, with no answer. */
   cutOff?: boolean;
   /** Its cost is counted already (no claim can count it again); only its usage is still to be attributed. */
@@ -202,46 +203,37 @@ export interface DeliveredResponse {
 }
 
 /**
- * The most a seller may claim for one priced part of a charge: its cost plus
- * rounding. A priced part the buyer rounds to zero keeps one base unit, since
- * the seller prices with the values it configured, not the 32-bit floats it
- * announced. A free part gets nothing.
+ * The record's priced parts, when they are well formed: at least one part,
+ * none negative, adding up to the recorded cost. Undefined otherwise.
  */
-function maxAcceptablePricedComponent(
-  buyerCost: bigint,
-  priced: boolean,
-  tolerance: number,
-): bigint {
-  if (!priced || buyerCost < 0n || !Number.isFinite(tolerance) || tolerance <= 0) return 0n;
-  if (buyerCost > 0n) return maxAcceptableClaim(buyerCost, tolerance);
-  return 1n;
-}
-
-function hasReconciledHybridCost(record: DeliveredResponse | undefined): boolean {
-  const hybrid = record?.hybridCost;
-  return hybrid !== undefined
-    && hybrid.tokenUsdc >= 0n
-    && hybrid.unitUsdc >= 0n
-    && hybrid.tokenUsdc + hybrid.unitUsdc === record!.costUsdc;
+function reconciledPricedParts(record: DeliveredResponse | undefined): DeliveredResponse['pricedParts'] {
+  const parts = record?.pricedParts;
+  if (!record || !parts) return undefined;
+  const { tokenUsdc, unitUsdc } = parts;
+  if (tokenUsdc === undefined && unitUsdc === undefined) return undefined;
+  if ((tokenUsdc !== undefined && tokenUsdc < 0n) || (unitUsdc !== undefined && unitUsdc < 0n)) return undefined;
+  return (tokenUsdc ?? 0n) + (unitUsdc ?? 0n) === record.costUsdc ? parts : undefined;
 }
 
 /**
- * Maximum verified claim for a delivered response: its priced cost plus rounding.
- * Grants separate allowances only for two priced parts that reconcile to the recorded total.
+ * Maximum verified claim for a delivered response: its priced cost plus
+ * rounding. Each priced part that reconciles to the recorded total gets its own
+ * allowance, including a part the buyer rounds to zero; any other record gets
+ * one allowance on its total, and nothing at zero.
  */
 function maxClaimForDeliveredResponse(record: DeliveredResponse | undefined, tolerance: number): bigint {
   if (!record) return 0n;
-  if (hasReconciledHybridCost(record)) {
-    const tokenUsdc = record.hybridCost!.tokenUsdc;
-    const unitUsdc = record.hybridCost!.unitUsdc;
-    const tokenMax = maxAcceptablePricedComponent(tokenUsdc, true, tolerance);
-    const unitMax = maxAcceptablePricedComponent(unitUsdc, true, tolerance);
-    if ((tokenUsdc > 0n && tokenMax === 0n) || (unitUsdc > 0n && unitMax === 0n)) {
-      return 0n;
-    }
-    return tokenMax + unitMax;
+  const parts = reconciledPricedParts(record);
+  if (!parts) return maxAcceptableClaim(record.costUsdc, tolerance);
+  let total = 0n;
+  for (const partCost of [parts.tokenUsdc, parts.unitUsdc]) {
+    if (partCost === undefined) continue;
+    const partMax = maxAcceptableClaim(partCost, tolerance, { pricedBeforeRounding: true });
+    // Zero only for an invalid or overflowing tolerance: fail closed.
+    if (partMax === 0n) return 0n;
+    total += partMax;
   }
-  return maxAcceptableClaim(record.costUsdc, tolerance);
+  return total;
 }
 
 /**
@@ -2121,12 +2113,12 @@ export class BuyerPaymentManager {
       );
       return false;
     }
-    // A hybrid charge whose priced token and unit parts both round to zero on
-    // the buyer still allows one base unit per part, so a positive claim for
-    // it is not a mismatch: the hybrid check below judges it.
+    // A response whose priced parts all round to zero on the buyer still
+    // allows one base unit per priced part, so a positive claim for it is not
+    // a mismatch: the checks below judge it.
     const sellerPositive = hasPositiveCost(payload.lastRequestCost);
-    const buyerPricedZeroHybrid = record?.costUsdc === 0n && hasReconciledHybridCost(record);
-    if (record && sellerPositive !== (record.costUsdc > 0n) && !(sellerPositive && buyerPricedZeroHybrid)) {
+    const buyerPricedZero = record?.costUsdc === 0n && reconciledPricedParts(record) !== undefined;
+    if (record && sellerPositive !== (record.costUsdc > 0n) && !(sellerPositive && buyerPricedZero)) {
       // One side puts a cost on the request and the other none: the buyer cut
       // the attempt off with nothing it can price, or the frame is for an
       // earlier attempt (a retry keeps the request ID). Nothing counts as
@@ -2196,7 +2188,9 @@ export class BuyerPaymentManager {
             pricing,
           )
           : { costUsdc: 0n, priced: false };
-        const maxTokenAcceptable = maxAcceptablePricedComponent(tokenEstimate, tokenPriced, tolerance);
+        const maxTokenAcceptable = tokenPriced
+          ? maxAcceptableClaim(tokenEstimate, tolerance, { pricedBeforeRounding: true })
+          : 0n;
         let acceptedUnitCost = 0n;
         let unitPriced = false;
         if (!requestBilling || !unitBillingModel) {
@@ -2221,7 +2215,7 @@ export class BuyerPaymentManager {
           const claimedUnitCost = sellerTotalCost > maxTokenAcceptable
             ? sellerTotalCost - maxTokenAcceptable
             : 0n;
-          acceptedUnitCost = validateUnitBillingUsage(
+          const validatedUnits = validateUnitBillingUsageDetails(
             unitBillingModel,
             requestBilling.context,
             payload.billingUsage,
@@ -2229,8 +2223,9 @@ export class BuyerPaymentManager {
             tolerance,
             observedUnitUsage,
           );
-          const acceptedUnitUsage = unitUsageFromReport(payload.billingUsage);
-          unitPriced = hasPricedUnitBilling(unitBillingModel, requestBilling.context, acceptedUnitUsage);
+          acceptedUnitCost = validatedUnits.costUsdc;
+          unitPriced = validatedUnits.priced;
+          const acceptedUnitUsage = validatedUnits.usage;
           acceptedOutputImages = countUnits(acceptedUnitUsage, 'output_images');
           acceptedVideoGenerations = countUnits(acceptedUnitUsage, 'video_generations');
           acceptedVideoSeconds = countUnits(acceptedUnitUsage, 'video_seconds');
@@ -2276,15 +2271,23 @@ export class BuyerPaymentManager {
       // A malicious seller could set service to a more expensive model to inflate the ceiling.
       const pricing = requestBilling?.tokenPricing ?? this.getSessionPricing(sellerPeerId, buyerService);
       if (pricing && sellerCost > 0n) {
-        const { costUsdc: buyerEstimate } = priceReportedTokens(sellerFreshExplicit, sellerIn, sellerCached, sellerOut, pricing);
-        const maxAcceptable = maxAcceptableClaim(buyerEstimate, tolerance);
-        if (buyerEstimate <= 0n && sellerCost > 0n && isUnitBilledProtocol(buyerBillingContext?.serviceApiProtocol)) {
+        const { costUsdc: buyerEstimate, priced: tokenPriced } = priceReportedTokens(
+          sellerFreshExplicit,
+          sellerIn,
+          sellerCached,
+          sellerOut,
+          pricing,
+        );
+        // Tokens that meet a positive rate but round to zero on the buyer keep
+        // one base unit of rounding.
+        const maxAcceptable = maxAcceptableClaim(buyerEstimate, tolerance, { pricedBeforeRounding: tokenPriced });
+        if (buyerEstimate <= 0n && !tokenPriced && sellerCost > 0n && isUnitBilledProtocol(buyerBillingContext?.serviceApiProtocol)) {
           debugWarn(
             `[BuyerPayment] NeedAuth rejected: positive unit cost recomputed to zero`,
           );
           return false;
         }
-        if (buyerEstimate > 0n && sellerCost > maxAcceptable) {
+        if ((buyerEstimate > 0n || tokenPriced) && sellerCost > maxAcceptable) {
           // Not refused: a seller that raised its price mid-channel prices the
           // same tokens higher than the buyer's prices for the request. Only
           // the part its tokens price to counts as verified; the rest is
@@ -2307,13 +2310,14 @@ export class BuyerPaymentManager {
     }
 
     // The most of the claim that counts as verified: the buyer's own cost of
-    // the response, plus rounding (one rounding allowance per priced component
-    // on a hybrid token+unit charge). That holds for a response that carried no
-    // usage too: the buyer priced it by the estimate a current seller bills by,
-    // from the same bytes. A seller can claim more than the response shows (an
-    // agent's internal tool turns, a different usage report or estimator, a
-    // price raised mid-channel), so a plain token frame is not refused: the
-    // rest is signed only while it fits the overdraft window, like any prompt.
+    // the response, plus rounding (one rounding allowance per priced token or
+    // unit part, even one the buyer rounds to zero). That holds for a response
+    // that carried no usage too: the buyer priced it by the estimate a current
+    // seller bills by, from the same bytes. A seller can claim more than the
+    // response shows (an agent's internal tool turns, a different usage report
+    // or estimator, a price raised mid-channel), so a plain token frame is not
+    // refused: the rest is signed only while it fits the overdraft window,
+    // like any prompt.
     const verifiableCost = maxClaimForDeliveredResponse(record, tolerance);
     const recordCapped = verifiedCostDelta > verifiableCost;
     if (recordCapped) {
@@ -2340,7 +2344,7 @@ export class BuyerPaymentManager {
     // counted at no cost, so that close still attributes the response's usage.
     const countUnsigned = (): void => {
       if (!record) return;
-      ledger!.set(payload.requestId!, { ...record, costUsdc: 0n, hybridCost: undefined, costCounted: true });
+      ledger!.set(payload.requestId!, { ...record, costUsdc: 0n, pricedParts: undefined, costCounted: true });
       this._verifiedCost.set(sellerPeerId, nextVerifiedCost);
     };
     // A NeedAuth never reopens a used-up overdraft window: the seller could
@@ -2877,8 +2881,15 @@ export class BuyerPaymentManager {
     let usage: UnitBillingUsage;
     try {
       const observed = billing.observedUnitUsage ?? await this._waitForObservedUnitUsage(requestId, OBSERVED_UNIT_USAGE_WAIT_MS);
-      validateUnitBillingUsage(billing.unitModel, billing.context, payload.billingUsage, state.price, this._costToleranceFor(billing), observed);
-      usage = observed ?? unitUsageFromReport(payload.billingUsage);
+      const validated = validateUnitBillingUsageDetails(
+        billing.unitModel,
+        billing.context,
+        payload.billingUsage,
+        state.price,
+        this._costToleranceFor(billing),
+        observed,
+      );
+      usage = observed ?? validated.usage;
     } catch (err) {
       debugWarn(`[BuyerPayment] One-off NeedAuth billingUsage rejected: ${err instanceof Error ? err.message : err}`);
       return;
