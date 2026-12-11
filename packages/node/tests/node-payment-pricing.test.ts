@@ -3528,12 +3528,15 @@ describe('data service seller payments', () => {
     expect(range.headers.etag).toBeUndefined();
   });
 
-  it("keeps a data API's 402 out of the seller's health, counts its 5xx, and passes both on unchanged", async () => {
-    const events: Array<{ statusCode: number }> = [];
-    const emit = vi.fn((event: string, payload: { statusCode: number }) => { if (event === 'provider:response') events.push(payload); return true; });
+  it("keeps a data API's 402 out of the seller's health, counts its 5xx without its text, and passes both on unchanged", async () => {
+    const events: Array<{ statusCode: number; body: string }> = [];
+    const emit = vi.fn((event: string, payload: { statusCode: number; body: string }) => { if (event === 'provider:response') events.push(payload); return true; });
     const harness = setup({}, { emit });
+    // The provider's own health check marks the service failing: a data API's answer is still its own.
+    harness.provider.serviceHealth = { flights: { status: 'failing', reason: 'timeout', consecutiveFailures: 3, failingSince: 1_700_000_000_000 } };
     for (const statusCode of [402, 503]) {
-      const body = `{"error":"flights_${statusCode}"}`;
+      // Text the out-of-credit check would read as the seller's account running dry.
+      const body = `{"error":"flights_${statusCode}: insufficient balance"}`;
       vi.mocked(harness.provider.handleRequest).mockImplementationOnce(async request => ({
         requestId: request.requestId, statusCode, headers: { 'content-type': 'application/json' }, body: new TextEncoder().encode(body),
       }));
@@ -3543,7 +3546,7 @@ describe('data service seller payments', () => {
       expect(response.headers['x-antseed-data-response']).toBe('provider');
     }
     // A 402 may be an operation priced above the listed price, which any buyer can call for free.
-    expect(events.map(event => event.statusCode)).toEqual([503]);
+    expect(events).toEqual([expect.objectContaining({ statusCode: 503, body: '' })]);
   });
 
   it('refuses a data call to a service that lists no per-request price, before any payment step', async () => {
