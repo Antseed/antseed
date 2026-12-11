@@ -186,7 +186,7 @@ struct Chain {
         let id = try Data(hexString: channel)
         guard id.count == 32 else { throw Failure.rpc("A channel id is 32 bytes") }
         let result = try await ethCall(to: channels, data: Self.selector("channels(bytes32)") + id)
-        let deposit = result.count >= 96 ? WorkerPayment.saturating([UInt8](result[64..<96])) : 0
+        let deposit = result.count >= 96 ? abiUInt64(result[64..<96]) : 0
         let verdict = Self.classifyChannel(result, buyer: buyer, pool: pool)
         return (verdict.belongs, deposit, verdict.closed, verdict.ended)
     }
@@ -221,16 +221,16 @@ struct Chain {
         async let creditWords = ethCall(to: pool, data: Self.selector("workerCredit(bytes32,address)") + id + Self.addressWord(worker), block: latest)
         async let heldWords = ethCall(to: pool, data: Self.selector("heldUnattributed(bytes32)") + id, block: latest)
         async let channels = settlementChannels(pool: pool, block: latest)
-        let words = [UInt8](try await creditWords)
+        let words = try await creditWords
         if words.isEmpty {
             let deployed = try await hasCode(pool)
             if !deployed { return nil }
         }
         guard words.count == 64 else { throw Failure.rpc("Malformed workerCredit answer") }
-        let held = [UInt8](try await heldWords)
+        let held = try await heldWords
         guard held.count == 64 else { throw Failure.rpc("Malformed heldUnattributed answer") }
-        return PoolCredit(settled: WorkerPayment.saturating(Array(words[0..<32])), credited: WorkerPayment.saturating(Array(words[32..<64])),
-                          held: WorkerPayment.saturating(Array(held[0..<32])), channels: await channels, block: latest)
+        return PoolCredit(settled: abiUInt64(words[0..<32]), credited: abiUInt64(words[32..<64]),
+                          held: abiUInt64(held[0..<32]), channels: await channels, block: latest)
     }
 
     /// The Channels contract `pool`'s registry names at `block`; nil when it can't be read.
@@ -252,7 +252,7 @@ struct Chain {
         guard id.count == 32 else { throw Failure.rpc("A channel id is 32 bytes") }
         let word = try await ethCall(to: pool, data: Self.selector("heldReleaseAt(bytes32)") + id, block: block)
         guard word.count == 32 else { throw Failure.rpc("Malformed heldReleaseAt answer") }
-        return WorkerPayment.saturating([UInt8](word))
+        return abiUInt64(word)
     }
 
     /// The payout wallet the pool records for `worker`; nil when none. Throws on a malformed answer, and
@@ -269,7 +269,7 @@ struct Chain {
     func payoutNonce(worker: String, pool: String) async throws -> UInt64 {
         let word = try await ethCall(to: pool, data: Self.selector("payoutNonce(address)") + Self.addressWord(worker))
         guard word.count == 32 else { throw Failure.rpc("Malformed payoutNonce answer") }
-        return WorkerPayment.saturating([UInt8](word))
+        return abiUInt64(word)
     }
 
     static func addressWord(_ address: String) throws -> Data {

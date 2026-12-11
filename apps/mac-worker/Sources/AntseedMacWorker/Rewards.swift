@@ -149,7 +149,7 @@ extension Chain {
     private func epochCount(of emissions: String, block: String) async throws -> Int {
         let answer = try await ethCall(to: emissions, data: Self.selector("currentEpoch()"), block: block)
         guard answer.count == 32 else { throw Failure.rpc("Malformed currentEpoch answer") }
-        let current = WorkerPayment.saturating([UInt8](answer))
+        let current = abiUInt64(answer)
         guard current <= UInt64(Self.maxRewardEpochs) else {
             throw Failure.rpc("The pool's emissions contract reports \(current) epochs, more than any real schedule")
         }
@@ -164,7 +164,7 @@ extension Chain {
         async let sourcesRead = emissionsSources(pool: pool, block: block)
         let countAnswer = try await ethCall(to: pool, data: Self.selector("unpulledEpochCount()"), block: block)
         guard countAnswer.count == 32 else { throw Failure.rpc("Malformed unpulledEpochCount answer") }
-        let count = WorkerPayment.saturating([UInt8](countAnswer))
+        let count = abiUInt64(countAnswer)
         guard count <= UInt64(Self.maxRewardEpochs) else {
             throw Failure.rpc("The pool reports \(count) unpulled epochs, more than any real schedule")
         }
@@ -174,7 +174,7 @@ extension Chain {
         }, block: block)
         let listed = try answers.map { word -> SourceEpoch in
             guard word.count >= 64 else { throw Failure.rpc("Malformed unpulledEpochAt answer") }
-            let epoch = WorkerPayment.saturating([UInt8](word[word.startIndex + 32..<word.startIndex + 64]))
+            let epoch = abiUInt64(word[word.startIndex + 32..<word.startIndex + 64])
             guard epoch <= UInt64(Self.maxRewardEpochs) else { throw Failure.rpc("The pool lists epoch \(epoch), beyond any real schedule") }
             return SourceEpoch(source: Data(word.prefix(32).suffix(20)).prefixedHex.lowercased(), epoch: Int(epoch))
         }
@@ -209,7 +209,7 @@ extension Chain {
     private func emissionsSources(pool: String, block: String) async throws -> [String] {
         let countAnswer = try await ethCall(to: pool, data: Self.selector("emissionsSourceCount()"), block: block)
         guard countAnswer.count == 32 else { throw Failure.rpc("Malformed emissionsSourceCount answer") }
-        let count = WorkerPayment.saturating([UInt8](countAnswer))
+        let count = abiUInt64(countAnswer)
         guard count <= UInt64(Self.maxRewardEpochs) else {
             throw Failure.rpc("The pool reports \(count) emissions contracts, more than any real registry")
         }

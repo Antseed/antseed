@@ -36,12 +36,19 @@ extension Data {
     var prefixedHex: String { "0x" + hex }
 }
 
-/// EIP-191 personal_sign digest of a message.
 /// A UInt64 as one 32-byte ABI word (24 zero bytes, then 8 big-endian bytes).
 func abiWord(_ value: UInt64) -> [UInt8] {
     [UInt8](repeating: 0, count: 24) + withUnsafeBytes(of: value.bigEndian) { Array($0) }
 }
 
+/// A big-endian unsigned integer (an ABI word, or any slice of one) as UInt64, saturating.
+func abiUInt64(_ bigEndian: some Collection<UInt8>) -> UInt64 {
+    let significant = bigEndian.drop { $0 == 0 }
+    guard significant.count <= 8 else { return .max }
+    return significant.reduce(0) { ($0 << 8) | UInt64($1) }
+}
+
+/// EIP-191 personal_sign digest of a message.
 func personalMessageDigest(_ message: [UInt8]) -> [UInt8] {
     keccak256(Array("\u{19}Ethereum Signed Message:\n\(message.count)".utf8) + message)
 }

@@ -998,7 +998,7 @@ final class WorkerController: ObservableObject {
         do {
             let amount = try WorkerPayment.attributed(payment, channel: channel, buyer: buyer, worker: address,
                                                       deposit: deposit, chainId: chainId, channels: channels)
-            return (amount, WorkerPayment.saturating(payment.cumulativeAmount))
+            return (amount, abiUInt64(payment.cumulativeAmount))
         } catch {
             log("ignoring the payment on channel \(channel.prefix(18))…: \(error.localizedDescription)")
             return (0, 0)

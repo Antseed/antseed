@@ -82,7 +82,7 @@ enum WorkerPayment {
                                             metadata: proof.metadata, chainId: chainId, channels: Data(hexString: channels))
         guard let signer = try? recoverAddress(digest: digest, signature: proof.signature),
               signer.lowercased() == buyer.lowercased() else { throw Failure.notTheBuyer }
-        let authorized = saturating(proof.cumulativeAmount)
+        let authorized = abiUInt64(proof.cumulativeAmount)
         guard authorized <= deposit else { throw Failure.beyondReserve }
         guard let tail = attribution(metadata: proof.metadata) else { return 0 }
         // The contract pays workers out of the settled amount: attribution beyond it is credit nothing funds.
@@ -191,7 +191,7 @@ enum WorkerPayment {
             // Strictly ascending, never zero: anything else is not a tail at all.
             guard previous.lexicographicallyPrecedes(address) else { return nil }
             previous = address
-            entries.append((Data(address).prefixedHex.lowercased(), saturating(Array(bytes[(offset + 20)..<(offset + entryBytes)]))))
+            entries.append((Data(address).prefixedHex.lowercased(), abiUInt64(bytes[(offset + 20)..<(offset + entryBytes)])))
         }
         return entries
     }
@@ -224,13 +224,6 @@ enum WorkerPayment {
             if carry != 0 { return nil }
         }
         return value
-    }
-
-    /// A big-endian unsigned integer as UInt64, saturating.
-    static func saturating(_ bigEndian: [UInt8]) -> UInt64 {
-        let significant = bigEndian.drop { $0 == 0 }
-        guard significant.count <= 8 else { return .max }
-        return significant.reduce(0) { ($0 << 8) | UInt64($1) }
     }
 }
 
