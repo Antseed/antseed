@@ -302,7 +302,8 @@ async function main() {
 
   // ── chain ──
   await step('Start a local chain and deploy the Antseed protocol');
-  const provider = new JsonRpcProvider(RPC_URL, CHAIN_ID, { staticNetwork: true, pollingInterval: 250 });
+  // No read cache: the block heights that bound the settlement's events must be read after it lands.
+  const provider = new JsonRpcProvider(RPC_URL, CHAIN_ID, { staticNetwork: true, pollingInterval: 250, cacheTimeout: -1 });
   // The demo deploys and mints on its chain: never on another one already listening there.
   if (await provider.getBlockNumber().then(() => true, () => false)) {
     throw new Error(`Something already answers on ${RPC_URL}; stop it (another anvil?) so the demo can start its own chain`);
@@ -699,7 +700,9 @@ async function main() {
         throw new Error(`${buyer.name}'s channel settled ${usdc(await settledOn(buyer.channelId))} of the ${usdc(buyer.signed)} it signed`);
       });
   }
+  // Read after both settlements verified, so the credit scan below includes their blocks.
   const settledBlock = await provider.getBlockNumber();
+  if (settledBlock <= fromBlock) throw new Error(`The chain is at block ${settledBlock}, not past ${fromBlock}, after both channels settled`);
   // Each worker's credits go to the payout wallet the pool records for it (the worker itself when none is
   // linked), which an external Mac's owner may have linked in the app, outside this script.
   for (const w of workers) {
