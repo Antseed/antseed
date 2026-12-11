@@ -132,8 +132,9 @@ inconclusive rather than as the model failing.
 
 ## Request envelope
 
-The buyer encrypts the body once, for every worker in its assignment, and
-replaces the request body with:
+The buyer encrypts the body once, for the workers it selected for that
+request (by default one, at most `colonyPoolRecipients`, out of the up to 3 it
+holds; see below), and replaces the request body with:
 
 ```json
 {
@@ -160,7 +161,10 @@ replaces the request body with:
 `max_completion_tokens` (each only when the original body sets it to a number)
 stay in the clear for routing, streaming and the seller's budget estimate; the
 limits stay in `ct` too. Everything else is in `ct`. `recipients` lists 1 to 3
-distinct workers, in the order the pool assigned them.
+distinct workers: only the ones selected for this request, never the rest of
+the assignment, in the order the buyer chose. That order (the order of the
+`recipients` array) is the one the AADs and `sig` below authenticate, not the
+pool's assignment order.
 
 **What the pool sees.** The pool (the seller and its operator) never reads the
 prompt or the answer, but it sees each request's metadata:
@@ -304,8 +308,9 @@ nonce = `seq` as a 96-bit big-endian counter starting at 0, AAD
 ciphertext ‖ 16-byte tag in base64. The `seq` 0 event also carries
 `"worker"` and `"salt"`. After the last upstream event the worker sends one
 more record that sets `"end":true`, seals an empty plaintext, and uses AAD
-`"antseed-worker-e2e/v3|resp|<status>|<seq>|end"`, so a truncated stream fails
-to verify; the buyer emits nothing for it. The stream's `response-start`
+`"antseed-worker-e2e/v3|resp|<status>|<seq>|end"`, so a truncated successful
+stream fails (see the end-of-answer checks below); the buyer emits nothing for
+it. The stream's `response-start`
 carries no body: every byte of a sealed stream arrives in these records, and
 the buyer fails a successful sealed stream whose start carries one.
 
@@ -324,11 +329,25 @@ naming any other worker is refused.
 In both cases the worker also emits the upstream `usage` in the clear (as the
 `usage` field, or as a plain `data: {"choices":[],"usage":{…}}` event right
 after the sealed event that carries it, before the end record) so the seller
-can meter. The buyer fails a response
-whose clear usage differs from the usage inside the ciphertext, or that does
-not verify.
+can meter.
 
-Everyone reads that usage by one rule, the one the seller bills by
+The buyer checks a sealed answer in two steps. Each sealed record, at any
+status, must open under the named worker's key: one that does not fails the
+answer. The end-of-answer checks then depend on the status:
+
+- A buffered answer fails at any status when its clear usage differs from the
+  usage inside the ciphertext, and below 400 when it is unsealed (above).
+- A stream whose `response-start` status is below 400 must end with the
+  authenticated end record, and its clear usage must match the sealed usage.
+  One that ends without the end record, whose usage differs, or whose start
+  is not SSE fails as a protocol violation: the client gets a stream error
+  instead of a clean end, even though earlier events already reached it.
+- A stream that starts with a status of 400 or more is an error answer. The
+  buyer does not forward it as it arrives: it opens each record, and passes
+  the answer on whole once the transport ends, without requiring the end
+  record or comparing usage.
+
+Everyone reads usage by one rule, the one the seller bills by
 (`parseResponseUsage` in `@antseed/buyer-core`): the seller's bill, the
 worker's record of what it is owed, the buyer's check of the clear usage
 against the sealed one, and the buyer's attribution. Input counts include
@@ -340,9 +359,7 @@ counted as fresh input). A cache hit reported in two fields counts once. Of a
 stream's usage events, the input and its cache hits come from the one with the
 most input, and the output is the largest any reports. Cached input is priced
 at the service's cached price (`computeUsageCostUsdc`); the Mac app passes on
-the cache hits its engine reports the same way. For a stream that includes one that ends without the
-authenticated end marker or that is not SSE: the client gets a stream error
-instead of a clean end, even though earlier events already reached it.
+the cache hits its engine reports the same way.
 
 The buyer attributes a request to the recipient whose sealed answer verified:
 only a recipient can decrypt the request, and only the one that answered can
@@ -770,10 +787,15 @@ workers serve requests it never pays for.
   saw: once one can no longer be paid in full (the channel settled past it
   crediting less, or another worker drew the held value it counted on while it
   is still ahead of the settlement), it counts only as far as the contract can
-  still pay it, and the answers it no longer covers are owed again: the buyer
-  gets no further work there until a later payment, or a later settlement, pays for them. No buyer
-  is refused for it: the pool may have settled an older auth at the same
-  amount just before a newer one arrived, and the contract pays what a
+  still pay it, and the answers it no longer covers are owed again, each
+  taking an unpaid slot as it did before a payment covered it. A short
+  settlement is not itself a refusal: the restored answers count toward the
+  unpaid-answer limit above (**At most one answer behind**), so the next
+  request is admitted while the unpaid answers plus the requests running
+  there number fewer than 2, and refused once admitting it would pass that,
+  until a later payment, or a later settlement, pays for them. Nothing else
+  counts against the buyer: the pool may have settled an older auth at the
+  same amount just before a newer one arrived, and the contract pays what a
   settlement could not cover from the next one. The seller's checks above
   keep a buyer from redirecting a worker's credit, so until settlement a
   worker's exposure is the answers it served on payments the pool has not
@@ -1138,9 +1160,15 @@ pause of its own, `AntseedChannels` has one):
    (`HeldReleaseScheduled`); for a channel that ended otherwise (its buyer
    timed it out and withdrew) the first `releaseHeld(channelId)`
    (`releaseHeldFrom(channelsContract, channelId)` for a replaced Channels
-   contract) starts it. Until then `releaseHeld` reverts
-   `HeldStillClaimable(releaseAt)`; once it has passed, anyone may call it to
-   give what is left to the owner-set `remainderRecipient`. The end of the
+   contract) starts it. So a call has one of three outcomes: on an ended
+   channel with funds held and no window yet, it schedules the window
+   (`HeldReleaseScheduled`) and returns successfully without transferring
+   anything; during the window it reverts `HeldStillClaimable(releaseAt)`;
+   at or after `releaseAt` it gives what is left to the owner-set
+   `remainderRecipient`. Anyone may call it. It reverts `ChannelStillActive`
+   for an open channel, and does nothing for a channel with nothing held. A
+   caller must not read a successful call as a payout: only the
+   `HeldReleased` event says the funds moved. The end of the
    window only makes the rest releasable: `attributeHeld` does not check it,
    so until a release actually happens the operator can still pay a valid
    tail from what is held. `heldReleaseAt(channelId)` reads when release
