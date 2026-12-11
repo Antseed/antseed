@@ -79,7 +79,8 @@ A provider hands over a `Location` as a path relative to the API's base URL, sta
 Antseed's HTTP relay resolves the API's value against the URL it called, keeps it only when it is
 on the base URL's origin and under its base path, and strips that path (with base
 `https://api.example.com/v2`, both `/v2/orders/1` and `https://api.example.com/v2/orders/1` are
-`/orders/1`; `/v1/x` and another origin are dropped). The seller relays the value only when it
+`/orders/1`; `/v1/x`, another origin and `/v2` itself, which no relative path reads back as, are
+dropped). The seller relays the value only when it
 passes the same checks as a data call's path (no `..`, no encoded slash or semicolon, no scheme or
 authority) and drops any other, never passing it on as received. A Location is returned only
 when it leads back to the same seller and provider; otherwise it is omitted. The buyer proxy gives
