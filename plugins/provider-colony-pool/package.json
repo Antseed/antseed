@@ -38,7 +38,7 @@
     "ws": "^8.18.0"
   },
   "peerDependencies": {
-    "@antseed/node": ">=0.2.201"
+    "@antseed/node": ">=0.2.204"
   },
   "devDependencies": {
     "@antseed/node": "workspace:*",
