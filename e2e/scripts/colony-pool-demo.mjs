@@ -778,6 +778,23 @@ async function main() {
   await step('Owners claim their Macs\' USDC from the pool (Rewards → Claim to wallet)');
   /** Workers whose owner claims from a wallet this script can't sign for or watch: their claims are not verified. */
   const unclaimed = [];
+  // External Macs the demo owner's wallet is linked to, grouped by that wallet: the pool pays a payout
+  // wallet's USDC and ANTS for all its Macs in one claim, so each wallet's claim is checked once.
+  const ownedMacs = [...Map.groupBy(workers.filter((w) => w.external && w.owner), (w) => w.owner.address.toLowerCase()).values()]
+    .map((macs) => ({ owner: macs[0].owner, macs, label: macs.length > 1 ? `${macs.length} Macs` : macs[0].name }));
+  for (const { owner, macs, label } of ownedMacs) {
+    // Ranked routing may send every request to other workers: then there is nothing to claim.
+    if (creditOf(owner.address) === 0n && (await pool.usdcBalance(owner.address)) === 0n) {
+      say(`${label.padEnd(9)} served no paid requests this run (the pool routed them to higher-ranked workers): nothing to claim`);
+      continue;
+    }
+    say(`${label.padEnd(9)} owner claims in the ANTS dashboard (Rewards → Claim to wallet)…${macs.length > 1 ? `  ${C.dim}(one claim for all ${macs.length} Macs linked to ${owner.address})${C.reset}` : ''}`);
+    const after = await waitFor(async () => {
+      const [owed, balance] = await Promise.all([pool.usdcBalance(owner.address), usdcToken.balanceOf(owner.address)]);
+      return owed === 0n && balance > 0n ? balance : null;
+    }, 'the Mac owner to claim', 600_000, 500);
+    say(`${label.padEnd(9)} owner wallet USDC $0.0 → ${C.green}${usdc(after)}${C.reset}  ${C.dim}(claimed in the ANTS dashboard)${C.reset}`);
+  }
   for (const w of workers) {
     if (!w.owner) {
       // An external Mac linked in the app: its owner claims from that wallet, which this script can't sign for.
@@ -787,20 +804,7 @@ async function main() {
       else say(`${w.name.padEnd(9)} ${usdc(owed)} held for the Mac until its owner links a wallet`);
       continue;
     }
-    if (w.external) {
-      // Ranked routing may send every request to another worker: then there is nothing to claim.
-      if (creditOf(w.owner.address) === 0n && (await pool.usdcBalance(w.owner.address)) === 0n) {
-        say(`${w.name.padEnd(9)} served no paid requests this run (the pool routed them to higher-ranked workers): nothing to claim`);
-        continue;
-      }
-      say(`${w.name.padEnd(9)} owner claims in the ANTS dashboard (Rewards → Claim to wallet)…`);
-      const after = await waitFor(async () => {
-        const [owed, balance] = await Promise.all([pool.usdcBalance(w.owner.address), usdcToken.balanceOf(w.owner.address)]);
-        return owed === 0n && balance > 0n ? balance : null;
-      }, 'the Mac owner to claim', 600_000, 500);
-      say(`${w.name.padEnd(9)} owner wallet USDC $0.0 → ${C.green}${usdc(after)}${C.reset}  ${C.dim}(claimed in the ANTS dashboard)${C.reset}`);
-      continue;
-    }
+    if (w.external) continue; // its wallet's claim was checked above
     const before = await usdcToken.balanceOf(w.owner.address);
     const owed = await poolClient.usdcBalance(w.owner.address);
     if (owed > 0n) {
@@ -858,27 +862,7 @@ async function main() {
       }
       continue;
     }
-    if (w.external) {
-      // The demo owner's wallet claims in the ANTS dashboard: done once nothing is pending and its balance
-      // grew by what was owed.
-      const pending = () => Promise.all(antsEpochs.map(({ emissions, epoch }) => poolClient.pendingAnts(w.owner.address, emissions, [epoch])))
-        .then((owed) => owed.reduce((sum, x) => sum + x, 0n));
-      const owed = await pending();
-      if (owed === 0n) {
-        if (paidWorkers.has(w.wallet.address.toLowerCase())) throw new Error(`${w.name}'s owner has no ANTS to claim, though buyers paid that worker`);
-        say(`${w.name.padEnd(9)} served no paid requests this run: no ANTS to claim`);
-        continue;
-      }
-      const before = await antsToken.balanceOf(w.owner.address);
-      say(`${w.name.padEnd(9)} ${formatUnits(owed, 18)} ANTS owed: owner claims in the ANTS dashboard (Rewards → Claim to wallet)…`);
-      const after = await waitFor(async () => {
-        const [left, balance] = await Promise.all([pending(), antsToken.balanceOf(w.owner.address)]);
-        return left === 0n && balance - before >= owed ? balance : null;
-      }, 'the Mac owner to claim ANTS', 600_000, 500);
-      if (after - before !== owed) throw new Error(`${w.name}'s owner received ${formatUnits(after - before, 18)} of the ${formatUnits(owed, 18)} ANTS the pool owed`);
-      say(`${w.name.padEnd(9)} owner wallet ANTS ${formatUnits(before, 18)} → ${C.green}${formatUnits(after, 18)}${C.reset}  ${C.dim}(claimed in the ANTS dashboard)${C.reset}`);
-      continue;
-    }
+    if (w.external) continue; // its wallet's claim is checked below, once for all its Macs
     for (const { emissions, epoch } of antsEpochs) {
       const owed = await poolClient.pendingAnts(w.owner.address, emissions, [epoch]);
       if (owed === 0n) {
@@ -895,6 +879,28 @@ async function main() {
       say(`${w.name.padEnd(9)} owner wallet ANTS ${formatUnits(before, 18)} → ${C.green}${formatUnits(after, 18)}${C.reset}`);
       logTo(w.name, `${C.green}owner claimed ${formatUnits(owed, 18)} ANTS from the pool contract${C.reset}`);
     }
+  }
+
+  for (const { owner, macs, label } of ownedMacs) {
+    // The demo owner's wallet claims in the ANTS dashboard: done once nothing is pending and its balance
+    // grew by what was owed.
+    const pending = () => Promise.all(antsEpochs.map(({ emissions, epoch }) => poolClient.pendingAnts(owner.address, emissions, [epoch])))
+      .then((owed) => owed.reduce((sum, x) => sum + x, 0n));
+    const owed = await pending();
+    if (owed === 0n) {
+      const paid = macs.filter((w) => paidWorkers.has(w.wallet.address.toLowerCase()));
+      if (paid.length > 0) throw new Error(`the owner of ${paid.map((w) => w.wallet.address).join(', ')} has no ANTS to claim, though buyers paid ${paid.length > 1 ? 'those workers' : 'that worker'}`);
+      say(`${label.padEnd(9)} served no paid requests this run: no ANTS to claim`);
+      continue;
+    }
+    const before = await antsToken.balanceOf(owner.address);
+    say(`${label.padEnd(9)} ${formatUnits(owed, 18)} ANTS owed: owner claims in the ANTS dashboard (Rewards → Claim to wallet)…`);
+    const after = await waitFor(async () => {
+      const [left, balance] = await Promise.all([pending(), antsToken.balanceOf(owner.address)]);
+      return left === 0n && balance - before >= owed ? balance : null;
+    }, 'the Mac owner to claim ANTS', 600_000, 500);
+    if (after - before !== owed) throw new Error(`the owner of ${label} received ${formatUnits(after - before, 18)} of the ${formatUnits(owed, 18)} ANTS the pool owed`);
+    say(`${label.padEnd(9)} owner wallet ANTS ${formatUnits(before, 18)} → ${C.green}${formatUnits(after, 18)}${C.reset}  ${C.dim}(claimed in the ANTS dashboard)${C.reset}`);
   }
 
   const claims = unclaimed.length ? `owner claims verified except ${[...new Set(unclaimed)].join(', ')} (left to claim in Rewards)` : 'owner USDC and ANTS claims';
