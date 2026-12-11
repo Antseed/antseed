@@ -167,10 +167,16 @@ export class SellerSessionTracker {
      * and its receipt costs this charge.
      */
     perRequestCostUsdc?: bigint;
+    /**
+     * Whether the answer went to the buyer as a stream, when the handler knows it. Without it, a
+     * request that accepts an event stream is taken as streamed. A data call is one buffered answer,
+     * whatever its own `Accept` header asks of the API.
+     */
+    streamed?: boolean;
   }): Promise<void> {
     const { buyerPeerId, providerName, pricing: providerPricingUsdPerMillion, request, statusCode, latencyMs, inputBytes, outputBytes, responseBody } = input;
     const sellerPeerId = this._identity.peerId;
-    const isSSE = request.headers['accept']?.includes('text/event-stream') ?? false;
+    const isSSE = input.streamed ?? request.headers['accept']?.includes('text/event-stream') ?? false;
 
     const providerUsage = input.providerUsage ?? parseResponseUsage(responseBody);
     let tokens: TokenCount;

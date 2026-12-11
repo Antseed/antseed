@@ -3198,7 +3198,7 @@ describe('data service seller payments', () => {
       servicePerformance: { record: (_provider: string, _service: string, sample: { ok: boolean }) => { performance.push(sample); } } as any,
     });
     expect((await harness.send('paid')).statusCode).toBe(200);
-    expect(recordMetering).toHaveBeenLastCalledWith(expect.objectContaining({ perRequestCostUsdc: 5000n }));
+    expect(recordMetering).toHaveBeenLastCalledWith(expect.objectContaining({ perRequestCostUsdc: 5000n, streamed: false }));
 
     for (const [statusCode, body] of [[404, '{"error":"no such flight"}'], [503, '{}']] as const) {
       vi.mocked(harness.provider.handleRequest).mockImplementationOnce(async request => ({ requestId: request.requestId, statusCode, headers: { 'content-type': 'application/json' }, body: new TextEncoder().encode(body) }));
