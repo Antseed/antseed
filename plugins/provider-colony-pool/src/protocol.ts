@@ -13,6 +13,15 @@ import type { ServicePricing } from '@antseed/node';
 
 export const COLONY_POOL_PROTOCOL_VERSION = 1;
 
+/**
+ * Most a buffered (non-streamed) answer may be, sealed: the seller sends it to
+ * the buyer in one frame, which the secure channel caps at 16 MiB of
+ * plaintext, so this leaves room for the status, headers and framing. The pool
+ * discards a larger one, so a worker never counts it as served. A streamed
+ * answer goes in chunks and is bounded only by the pool's own limit.
+ */
+export const MAX_BUFFERED_RESPONSE_BYTES = 15 * 1024 * 1024;
+
 /** Message a worker signs (EIP-191 personal_sign) to prove its address. */
 export function workerAuthMessage(poolId: string, nonce: string): string {
   return `antseed-colony-pool/v${COLONY_POOL_PROTOCOL_VERSION}\npool:${poolId}\nnonce:${nonce}`;

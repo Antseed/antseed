@@ -530,6 +530,10 @@ final class WorkerController: ObservableObject {
     /// pool check the Mac again).
     static let ownerIdleDelay: UInt64 = 60
 
+    /// Most a buffered (not streamed) answer may be, sealed: the pool passes on no larger one
+    /// (MAX_BUFFERED_RESPONSE_BYTES in the pool's protocol.ts), so its buyer never receives it.
+    static let maxBufferedAnswerBytes = 15 * 1024 * 1024
+
     /// The owner is using the model: the Mac stops offering it to the pool, so the pool assigns
     /// buyers elsewhere instead of sending requests the Mac would turn away.
     private var ownerUsing = false
@@ -1029,12 +1033,7 @@ final class WorkerController: ObservableObject {
         do {
             guard let result = try await generateAndSend(id: id, model: model, service: service, chat: chat, maxTokens: maxTokens, promptLimit: promptLimit,
                                                          temperature: generation.temperature, stream: generation.stream,
-                                                         sealer: opened.sealer, connection: connection) else {
-                log(sentOutput.contains(id)
-                    ? "the answer was cut off on its way to the pool; it counts as cut off, not owed"
-                    : "the answer could not be sent to the pool; it is not owed")
-                return
-            }
+                                                         sealer: opened.sealer, connection: connection) else { return }
             answered = (result.promptTokens, result.completionTokens)
             let calls = result.toolCalls.isEmpty ? "" : " · \(result.toolCalls.count) tool call(s)"
             log("answered with TensorFold: \(result.promptTokens) in / \(result.completionTokens) out\(calls) · \(Int(result.tokensPerSecond)) tok/s · sealed for the buyer")
@@ -1050,8 +1049,9 @@ final class WorkerController: ObservableObject {
     }
 
     /// Runs the model and sends its answer, sealed for the buyer, streamed or whole. Returns the result
-    /// only when the pool took the answer whole on the connection the request came in on. Any of the
-    /// answer sent before that is recorded in `sentOutput`, so a cut-off answer counts against the channel (WorkerPaymentLedger.interrupted).
+    /// only when the pool took the answer whole on the connection the request came in on and passes it
+    /// on (a buffered one at most `maxBufferedAnswerBytes`). Any of the answer sent before that is
+    /// recorded in `sentOutput`, so a cut-off answer counts against the channel (WorkerPaymentLedger.interrupted).
     private func generateAndSend(
         id: String,
         model: LocalModel,
@@ -1076,6 +1076,7 @@ final class WorkerController: ObservableObject {
         noteWitness(result.witness, from: model)
         let usage = EngineChat.Response.usage(result)
         let sent: Bool
+        var oversize = false
         if stream {
             startStream(id, connection: connection)
             var tail = try sealer.sealEvent("data: " + jsonString(response.finish(result)))
@@ -1088,9 +1089,21 @@ final class WorkerController: ObservableObject {
             let sealed = try sealer.sealBody(Data(try jsonString(response.completion(result)).utf8), usage: usage)
             sent = await sendBufferedBody(sealed, id: id, status: 200, connection: connection)
             if sent { sentOutput.insert(id) }
+            oversize = sealed.count > Self.maxBufferedAnswerBytes
         }
-        guard sent, await sendConfirmed(["t": "response-end", "id": id], on: connection) else { return nil }
-        return socket === connection ? result : nil
+        guard sent, await sendConfirmed(["t": "response-end", "id": id], on: connection), socket === connection else {
+            log(sentOutput.contains(id)
+                ? "the answer was cut off on its way to the pool; it counts as cut off, not owed"
+                : "the answer could not be sent to the pool; it is not owed")
+            return nil
+        }
+        if oversize {
+            // The pool discards it whole, so its buyer receives none of it: like an answer that never left, it is not owed.
+            sentOutput.remove(id)
+            log("the answer is larger than the \(Self.maxBufferedAnswerBytes) bytes the pool passes on buffered; it is not owed")
+            return nil
+        }
+        return result
     }
 
     /// Answers a request the worker can't serve as asked (a part or role the model

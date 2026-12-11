@@ -20,14 +20,9 @@ import {
 } from '@antseed/node/worker-e2e';
 import type { WorkerLedger } from './ledger.js';
 import { NoWorkerAvailableError, RequestTooLargeError, WorkerBusyError, WorkerReassignError, WorkerUnavailableError, type ColonyPool } from './pool.js';
+import { MAX_BUFFERED_RESPONSE_BYTES } from './protocol.js';
 
-/**
- * Most a buffered (non-streamed) answer may be: the seller sends it to the
- * buyer in one frame, which the secure channel caps at 16 MiB of plaintext, so
- * this leaves room for the status, headers and framing. A streamed answer goes
- * in chunks and is bounded only by the pool's own limit.
- */
-export const MAX_BUFFERED_RESPONSE_BYTES = 15 * 1024 * 1024;
+export { MAX_BUFFERED_RESPONSE_BYTES };
 
 export interface ColonyPoolProviderOptions {
   pool: ColonyPool;

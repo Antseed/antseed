@@ -540,6 +540,14 @@ describe('colony pool', () => {
     } finally {
       jsonAnswer = ANSWER;
     }
+    // A second one on the same channel: neither reached the buyer, so the worker counts neither against it.
+    jsonAnswer = 'x'.repeat(MAX_BUFFERED_RESPONSE_BYTES);
+    try {
+      const response = await provider.handleRequest((await buyerSeal('req-huge-2', false)).request);
+      expect(JSON.parse(dec(response.body)).error.code).toBe('response_too_large');
+    } finally {
+      jsonAnswer = ANSWER;
+    }
     // The worker serves the next request.
     const { sealed, request } = await buyerSeal('req-after-huge', false);
     const after = await provider.handleRequest(request);

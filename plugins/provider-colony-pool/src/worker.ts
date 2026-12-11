@@ -24,6 +24,7 @@ import {
 import {
   decodeBody,
   encodeBody,
+  MAX_BUFFERED_RESPONSE_BYTES,
   parsePoolFrame,
   workerAuthMessage,
   type PoolFrame,
@@ -730,7 +731,7 @@ export class PoolWorker {
       : `serving a pool check for ${opened.model}`);
     // Only an answer the pool took whole, on the connection the request came in on, can reach the buyer and be paid.
     let delivered = true;
-    const status = await this.forwardUpstream(frame, body, opened.sealer, signal, (out) => {
+    const { status, oversize } = await this.forwardUpstream(frame, body, opened.sealer, signal, (out) => {
       const sent = send(out);
       delivered = sent && delivered;
       if (sent && out.t === 'response-chunk') progress.output = true;
@@ -743,6 +744,11 @@ export class PoolWorker {
       return null;
     }
     progress.whole = true;
+    if (oversize) {
+      // The pool discards it whole, so its buyer receives none of it: like an answer that never left, it is not owed.
+      this.log(`the answer is larger than the ${MAX_BUFFERED_RESPONSE_BYTES} bytes the pool passes on buffered; it is not owed`);
+      return null;
+    }
     // An error answer owes nothing, even one whose body reports usage: the seller never
     // charges an HTTP error, so a debt for it would block the buyer's corrected request.
     if (status >= 400) return null;
@@ -755,14 +761,18 @@ export class PoolWorker {
     return null;
   }
 
-  /** Run the request on the local model and send its answer back sealed, in chunks; returns the model's HTTP status. */
+  /**
+   * Run the request on the local model and send its answer back sealed, in
+   * chunks; returns the model's HTTP status, and whether the answer was
+   * buffered and larger than the pool passes on (MAX_BUFFERED_RESPONSE_BYTES).
+   */
   private async forwardUpstream(
     frame: RequestFrame,
     body: Record<string, unknown>,
     sealer: OpenedRequest['sealer'],
     signal: AbortSignal,
     send: (out: WorkerFrame) => boolean,
-  ): Promise<number> {
+  ): Promise<{ status: number; oversize: boolean }> {
     // The local model gets its own deadlines: one to answer, then one per chunk.
     const upstreamAbort = new AbortController();
     const onAbort = (): void => upstreamAbort.abort();
@@ -780,6 +790,7 @@ export class PoolWorker {
       }
     };
     arm(this.opts.upstreamTimeoutMs ?? DEFAULT_UPSTREAM_TIMEOUT_MS);
+    let oversize = false;
     try {
       const upstream = await fetch(new URL(frame.path, this.opts.baseUrl), {
         method: 'POST',
@@ -799,11 +810,12 @@ export class PoolWorker {
         sendChunks(sealer.finishStream());
       } else {
         const sealed = sealer.sealBody(new Uint8Array(await upstream.arrayBuffer()));
+        oversize = sealed.length > MAX_BUFFERED_RESPONSE_BYTES;
         send({ t: 'response-start', id: frame.id, status: upstream.status, headers: { 'content-type': 'application/json' } });
         sendChunks(sealed);
       }
       send({ t: 'response-end', id: frame.id });
-      return upstream.status;
+      return { status: upstream.status, oversize };
     } catch (err) {
       if (timedOut && !signal.aborted) throw new Error('Local model timed out');
       throw err;
