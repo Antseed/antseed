@@ -13,7 +13,7 @@ const TITLE = 'AI Gateway for Apps — Lower API Costs';
 const FULL_TITLE = `${TITLE} | Antseed`;
 const PAGE_URL = 'https://antseed.com/apps/';
 const DESCRIPTION =
-  'Lower AI API costs with Antseed Gateway. Access 700+ models, choose providers, manage API keys and budgets, and set routing rules from one console.';
+  'Antseed Gateway is an OpenAI-compatible API gateway. Reach 700+ models, set fallback across providers, and manage API keys and budgets from one console.';
 
 const PAGE_LD = {
   '@context': 'https://schema.org',
