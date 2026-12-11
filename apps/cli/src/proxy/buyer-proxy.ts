@@ -4712,15 +4712,11 @@ export class BuyerProxy {
       return
     }
 
-    // OPTIONS is a data operation, sent on and paid for like any other. A local page's CORS
-    // preflight (an Origin and an Access-Control-Request-Method) is not: it is answered here.
+    // OPTIONS is a data operation, sent on and paid for like any other. A browser's CORS preflight
+    // (an Origin and an Access-Control-Request-Method) is not: it is answered here, never sent on,
+    // and grants nothing. API calls get no cross-origin access, an inference call none either, so a
+    // page on another origin never sends the call the preflight asked about.
     if (isDataRequest && method === 'OPTIONS' && req.headers.origin !== undefined && req.headers['access-control-request-method'] !== undefined) {
-      // The guard above admitted only a local origin; a data API takes any method.
-      res.setHeader('Access-Control-Allow-Origin', req.headers.origin)
-      res.setHeader('Access-Control-Allow-Methods', String(req.headers['access-control-request-method']))
-      const requestedHeaders = req.headers['access-control-request-headers']
-      res.setHeader('Access-Control-Allow-Headers', typeof requestedHeaders === 'string' ? requestedHeaders : 'Content-Type')
-      res.setHeader('Vary', 'Origin, Access-Control-Request-Method, Access-Control-Request-Headers')
       res.writeHead(204)
       res.end()
       return

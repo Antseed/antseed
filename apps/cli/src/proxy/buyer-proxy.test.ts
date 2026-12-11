@@ -3977,7 +3977,7 @@ test("a data API's error returned without a retry keeps its encoding and range",
   assert.equal(res.headers['content-range'], 'bytes 0-3/10')
 })
 
-test('an OPTIONS under the data prefix reaches the data API; a local page\'s CORS preflight is answered here, unpaid', async () => {
+test('an OPTIONS under the data prefix reaches the data API; a CORS preflight is answered here, unpaid, granting nothing', async () => {
   const data = makeDataPeer('b')
   const proxy = makeBuyerProxyWithPeers([data], [data], permissiveRouter())
   const sent: Array<{ method: string; path: string }> = []
@@ -4000,9 +4000,8 @@ test('an OPTIONS under the data prefix reaches the data API; a local page\'s COR
     headers: { origin: 'http://localhost:3000', 'access-control-request-method': 'PUT', 'access-control-request-headers': 'content-type, x-trace' },
   }))
   assert.equal(preflight.statusCode, 204)
-  assert.equal(preflight.headers['access-control-allow-origin'], 'http://localhost:3000')
-  assert.equal(preflight.headers['access-control-allow-methods'], 'PUT')
-  assert.equal(preflight.headers['access-control-allow-headers'], 'content-type, x-trace')
+  // It grants nothing, as no API call does: the browser never sends the call it asked about.
+  assert.deepEqual(Object.keys(preflight.headers).filter((name) => name.toLowerCase().startsWith('access-control-')), [])
   assert.equal(sent.length, 1)
 })
 
