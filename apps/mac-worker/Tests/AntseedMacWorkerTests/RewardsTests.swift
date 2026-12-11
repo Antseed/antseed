@@ -298,7 +298,7 @@ final class RewardsTests: XCTestCase {
         let keys = try WorkerKeys.loadOrCreate(in: directory, keychain: nil, signed: false)
         let pool = pool
         let payouts = WorkerPayoutController(config: config, keys: keys, log: { _ in }, session: session())
-        let api = ColonyPayAPI(config: config, payouts: payouts, workerAddress: keys.ethereum.address, pool: { pool }, chainId: { 31337 }, channels: { nil })
+        let api = ColonyPayAPI(config: config, payouts: payouts, workerAddress: keys.ethereum.address, pool: { pool }, chainId: { 31337 }, channels: { nil }, poolCode: { _ in .verified })
         let read = HTTPRequest(method: "GET", path: "/api/colony", headers: [:], body: Data())
         func state() async throws -> [String: Any] {
             let body = await api.handle(read).body
@@ -513,25 +513,111 @@ final class RewardsTests: XCTestCase {
         XCTAssertEqual(payouts.pendingLink?.payout, wallet)
     }
 
-    /// A colony API for a fresh Mac key on `pool`, read through the stub RPC.
+    /// A colony API for a fresh Mac key on `pool`, read through the stub RPC, whose pool code check answers `code`.
     @MainActor
-    private func colonyAPI(in directory: URL) throws -> ColonyPayAPI {
+    private func colonyAPI(in directory: URL, code: PoolCode? = .verified) throws -> ColonyPayAPI {
         var config = WorkerConfig()
         config.rpcURLs = [rpc]
         config.dataDirectory = directory
         let keys = try WorkerKeys.loadOrCreate(in: directory, keychain: nil, signed: false)
         let pool = pool
         let payouts = WorkerPayoutController(config: config, keys: keys, log: { _ in }, session: session())
-        return ColonyPayAPI(config: config, payouts: payouts, workerAddress: keys.ethereum.address, pool: { pool }, chainId: { 31337 }, channels: { nil })
+        return ColonyPayAPI(config: config, payouts: payouts, workerAddress: keys.ethereum.address, pool: { pool }, chainId: { 31337 }, channels: { nil }, poolCode: { _ in code })
     }
 
     @MainActor
-    private func state(_ api: ColonyPayAPI, minBlock: UInt64? = nil) async throws -> [String: Any] {
-        let request = minBlock.map {
-            HTTPRequest(method: "POST", path: "/api/colony", headers: [:], body: try! JSONSerialization.data(withJSONObject: ["minBlock": $0]))
-        } ?? HTTPRequest(method: "GET", path: "/api/colony", headers: [:], body: Data())
+    private func state(_ api: ColonyPayAPI, minBlock: UInt64? = nil, account: String? = nil) async throws -> [String: Any] {
+        var fields: [String: Any] = [:]
+        fields["minBlock"] = minBlock
+        fields["account"] = account
+        let request = fields.isEmpty
+            ? HTTPRequest(method: "GET", path: "/api/colony", headers: [:], body: Data())
+            : HTTPRequest(method: "POST", path: "/api/colony", headers: [:], body: try JSONSerialization.data(withJSONObject: fields))
         let body = await api.handle(request).body
         return try XCTUnwrap(JSONSerialization.jsonObject(with: body) as? [String: Any])
+    }
+
+    @MainActor
+    private func requestLink(_ api: ColonyPayAPI, to wallet: String) async -> (status: Int, body: [String: Any]) {
+        let request = HTTPRequest(method: "POST", path: "/api/colony/link", headers: [:], body: try! JSONSerialization.data(withJSONObject: ["payout": wallet]))
+        let response = await api.handle(request)
+        return (response.status, (try? JSONSerialization.jsonObject(with: response.body)) as? [String: Any] ?? [:])
+    }
+
+    /// The payments page is told what the pool address holds, and the app signs a link only for a
+    /// recognized pool contract: a look-alike contract (or one not checked yet) gets no link to send.
+    @MainActor
+    func testThePaymentsPageIsToldThePoolCodeAndNoLinkIsSignedForAnUnverifiedPool() async throws {
+        let cases: [(PoolCode?, String)] = [(.unverified("0x01"), "unverified"), (.noContract, "noContract"), (nil, "unknown"), (.unreadable, "unknown")]
+        for (code, name) in cases {
+            let api = try colonyAPI(in: try temporaryDirectory(), code: code)
+            let read = try await state(api)
+            XCTAssertEqual(read["poolCode"] as? String, name)
+            let (status, body) = await requestLink(api, to: wallet)
+            XCTAssertEqual(status, 400, "\(name): no link signed")
+            XCTAssertEqual(body["error"] as? String, PoolCode.payPageProblem(code))
+            XCTAssertNil(body["signature"])
+        }
+        let api = try colonyAPI(in: try temporaryDirectory())
+        let read = try await state(api)
+        XCTAssertEqual(read["poolCode"] as? String, "verified")
+        let (status, body) = await requestLink(api, to: wallet)
+        XCTAssertEqual(status, 200)
+        XCTAssertEqual((body["payout"] as? String)?.lowercased(), wallet)
+    }
+
+    /// After a relink the earlier payout wallet still has what the pool credited it, which only it can
+    /// claim (the pool pays the sender): asked about it, the API answers with that wallet's own balances,
+    /// without this Mac's ANTS (claimAntsFor pays the current payout), and publishes none of it.
+    @MainActor
+    func testAnEarlierPayoutWalletIsToldWhatThePoolStillOwesIt() async throws {
+        let directory = try temporaryDirectory()
+        var config = WorkerConfig()
+        config.rpcURLs = [rpc]
+        config.dataDirectory = directory
+        let keys = try WorkerKeys.loadOrCreate(in: directory, keychain: nil, signed: false)
+        let pool = pool
+        let payouts = WorkerPayoutController(config: config, keys: keys, log: { _ in }, session: session())
+        let api = ColonyPayAPI(config: config, payouts: payouts, workerAddress: keys.ethereum.address, pool: { pool }, chainId: { 31337 }, channels: { nil }, poolCode: { _ in .verified })
+        let earlier = wallet
+        let current = "0x6000000000000000000000000000000000000006"
+        let workerKey = keys.ethereum.address.lowercased()
+        StubPoolRPC.on("payoutOf(address)") { _ in StubPoolRPC.word(address: current) }
+        StubPoolRPC.on("usdcBalance(address)") { arguments in StubPoolRPC.word(RewardsTests.address(arguments, 0) == earlier ? 100 : 200) }
+        rewarded([])
+        // The earlier wallet earned in epoch 1, this Mac's key still holds epoch 0.
+        ledger(weight: { _, epoch, account in
+            (account == earlier && epoch == 1) || (account == workerKey && epoch == 0) ? 1 : 0
+        }, owed: { account, _, epoch in
+            (account == earlier && epoch == 1) || (account == workerKey && epoch == 0) ? 9 : 0
+        })
+
+        let mine = try await state(api)
+        XCTAssertEqual((mine["account"] as? String)?.lowercased(), current)
+        XCTAssertEqual((mine["claim"] as? [String: Any])?["usdc"] as? String, "200")
+        XCTAssertEqual(((mine["claim"] as? [String: Any])?["workerAntsEpochs"] as? [[String: Any]])?.count, 1)
+
+        let theirs = try await state(api, account: earlier)
+        XCTAssertEqual(theirs["claimFresh"] as? Bool, true)
+        XCTAssertEqual((theirs["account"] as? String)?.lowercased(), earlier)
+        XCTAssertEqual((theirs["payout"] as? String)?.lowercased(), current, "the payout it no longer is")
+        let claim = try XCTUnwrap(theirs["claim"] as? [String: Any])
+        XCTAssertEqual(claim["usdc"] as? String, "100")
+        XCTAssertEqual(claim["ants"] as? String, "9")
+        XCTAssertEqual((claim["antsEpochs"] as? [[String: Any]])?.compactMap { $0["epoch"] as? Int }, [1])
+        XCTAssertEqual((claim["workerAntsEpochs"] as? [[String: Any]])?.count, 0, "this Mac's ANTS go to the current payout")
+        XCTAssertEqual(payouts.payout?.lowercased(), current)
+        XCTAssertEqual(payouts.rewards?.usdc, 200, "another wallet's balances are never published")
+
+        // Its read failing shows no other wallet's claim in its place.
+        StubPoolRPC.failing = true
+        let failed = try await state(api, account: earlier)
+        XCTAssertEqual(failed["claimFresh"] as? Bool, false)
+        XCTAssertEqual((failed["account"] as? String)?.lowercased(), earlier)
+        XCTAssertTrue(failed["claim"] is NSNull)
+
+        let malformed = await api.handle(HTTPRequest(method: "POST", path: "/api/colony", headers: [:], body: try JSONSerialization.data(withJSONObject: ["account": "0x1234"])))
+        XCTAssertEqual(malformed.status, 400)
     }
 
     private func temporaryDirectory() throws -> URL {
@@ -642,7 +728,7 @@ final class RewardsTests: XCTestCase {
         let keys = try WorkerKeys.loadOrCreate(in: directory, keychain: nil, signed: false)
         let pool = pool
         let payouts = WorkerPayoutController(config: config, keys: keys, log: { _ in }, session: session())
-        let api = ColonyPayAPI(config: config, payouts: payouts, workerAddress: keys.ethereum.address, pool: { pool }, chainId: { 31337 }, channels: { nil })
+        let api = ColonyPayAPI(config: config, payouts: payouts, workerAddress: keys.ethereum.address, pool: { pool }, chainId: { 31337 }, channels: { nil }, poolCode: { _ in .verified })
         let before = wallet
         let after = "0x6000000000000000000000000000000000000006"
         nonisolated(unsafe) var linked = before

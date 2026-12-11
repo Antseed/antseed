@@ -31,6 +31,21 @@ final class PoolCodeTests: XCTestCase {
         XCTAssertNil(PoolCode.unreadable.creditCounts)
     }
 
+    /// The payments page links and claims only against a recognized pool: every other verdict, and one
+    /// not known yet, comes with the reason it refuses.
+    func testThePaymentsPageMayLinkAndClaimOnlyAgainstARecognizedPool() {
+        XCTAssertEqual(PoolCode.pageName(.verified), "verified")
+        XCTAssertNil(PoolCode.payPageProblem(.verified))
+        XCTAssertEqual(PoolCode.pageName(.unverified(zeroByteHash)), "unverified")
+        XCTAssertNotNil(PoolCode.payPageProblem(.unverified(zeroByteHash)))
+        XCTAssertEqual(PoolCode.pageName(.noContract), "noContract")
+        XCTAssertEqual(PoolCode.payPageProblem(.noContract), Chain.Failure.noContract.localizedDescription)
+        for unknown in [PoolCode.checking, .unreadable, nil] {
+            XCTAssertEqual(PoolCode.pageName(unknown), "unknown")
+            XCTAssertNotNil(PoolCode.payPageProblem(unknown))
+        }
+    }
+
     @MainActor
     func testWaitsForACheckStillRunningAndAnswersOnlyForThePoolChecked() async {
         let pool = PassthroughSubject<String?, Never>()

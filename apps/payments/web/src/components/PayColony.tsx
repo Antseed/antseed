@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useState } from 'react';
+import { useCallback, useEffect, useRef, useState } from 'react';
 import { useAccount, useConfig, usePublicClient, useWriteContract } from 'wagmi';
 import { getAccount } from 'wagmi/actions';
 import { formatUnits, type Address, type Hex } from 'viem';
@@ -8,20 +8,23 @@ import { getColony, signColonyLink, type ColonyState } from '../api';
 import { getErrorMessage, usePaymentNetwork } from '../payment-network';
 import { formatAntsAmount, formatUsd, truncateAddress } from '../utils/format';
 import { ConnectWalletAction } from './ConnectWalletAction';
-import { claimColonyRewards, colonyClaimable, colonyClaimComplete, type ColonyClaimCall } from './colony-claim';
-import { linkColonyPayout } from './colony-link';
+import { claimColonyRewards, colonyClaimable, colonyClaimComplete, colonyClaimIsPayout, type ColonyClaimCall } from './colony-claim';
+import { colonyPoolProblem, linkColonyPayout } from './colony-link';
 import { sendPoolTransaction, type ActiveWallet, type SentTransaction } from './pool-transaction';
+
+/** Reads Antseed Colony again: with `minBlock`, at that block or later; with `account`, with what the pool owes that wallet. */
+export type ColonyReload = (minBlock?: bigint, account?: string) => Promise<ColonyState | null>;
 
 /**
  * What Antseed Colony says about its pool and payout wallet; reloads on demand, with `minBlock`
  * read at that block or later.
  */
-export function useColony(enabled: boolean): { colony: ColonyState | null; error: string | null; reload: (minBlock?: bigint) => Promise<ColonyState | null> } {
+export function useColony(enabled: boolean): { colony: ColonyState | null; error: string | null; reload: ColonyReload } {
   const [colony, setColony] = useState<ColonyState | null>(null);
   const [error, setError] = useState<string | null>(null);
-  const reload = useCallback(async (minBlock?: bigint) => {
+  const reload = useCallback<ColonyReload>(async (minBlock, account) => {
     try {
-      const next = await getColony(minBlock);
+      const next = await getColony({ minBlock, account });
       setColony(next);
       setError(null);
       return next;
@@ -108,15 +111,17 @@ export function PayColonyLink({ config, colony, onDone }: PayColonyProps) {
   }
 
   const alreadyLinked = Boolean(colony?.payout && colony.payout.toLowerCase() === address.toLowerCase());
+  // Its transaction goes to the pool address: only a pool the Mac app recognized as an Antseed Colony pool.
+  const poolProblem = colony ? colonyPoolProblem(colony) : null;
   const link = async () => {
-    if (!colony?.pool) return;
-    const { pool, worker } = colony;
+    if (!colony?.pool || poolProblem) return;
+    const { pool, poolCode, worker } = colony;
     setRunning(true);
     setError(null);
     try {
       if (!network.expectedChainId) throw new Error('Payments network is not configured.');
       // What the page shows: the authorization the Mac app signs must be for this pool, Mac, wallet and chain.
-      const reviewed = { pool, worker, payout: address, chainId: network.expectedChainId };
+      const reviewed = { pool, poolCode, worker, payout: address, chainId: network.expectedChainId };
       const authorization = await signColonyLink(address);
       // Success only once the pool records this wallet: a call to a payee without code "succeeds" and links nothing.
       onDone(await linkColonyPayout(authorization, { reviewed, hasCode, payoutOf, send }));
@@ -140,19 +145,19 @@ export function PayColonyLink({ config, colony, onDone }: PayColonyProps) {
         <span className="pc-pay-wallet-label">Earnings go to</span>
         <code className="pc-pay-wallet-addr">{truncateAddress(address)}</code>
       </div>
-      {!colony?.pool && <div className="pc-pay-error" role="alert">Join a pool in Antseed Colony first.</div>}
-      {alreadyLinked && <div className="pc-pay-error" role="status">This Mac already pays to this wallet.</div>}
+      {poolProblem && <div className="pc-pay-error" role="alert">{poolProblem}</div>}
+      {alreadyLinked && !poolProblem && <div className="pc-pay-error" role="status">This Mac already pays to this wallet.</div>}
       {error && <div className="pc-pay-error" role="alert">{error}</div>}
       <button
         type="button"
         className="pc-pay-button"
         onClick={() => void link()}
-        disabled={running || isSwitchingChain || !colony?.pool || alreadyLinked}
+        disabled={running || isSwitchingChain || !colony || Boolean(poolProblem) || alreadyLinked}
       >
         {running && <span className="pc-pay-spinner" aria-hidden="true" />}
         {linkLabel()}
       </button>
-      {!alreadyLinked && (
+      {!alreadyLinked && !poolProblem && (
         <p className="pc-pay-fineprint">
           {colony?.payout
             // A change: setPayout moves only what the Mac's key holds, and the earlier wallet's credits are its own.
@@ -165,10 +170,12 @@ export function PayColonyLink({ config, colony, onDone }: PayColonyProps) {
 }
 
 /**
- * Claims what the pool owes the payout wallet (claimColonyRewards). The Mac app
- * works out the epochs; this page only sends the transactions.
+ * Claims what the pool owes the connected wallet (claimColonyRewards): the payout
+ * wallet, with what the Mac's key still holds, or an earlier payout wallet, which
+ * keeps what the pool credited it before a relink and claims it itself. The Mac
+ * app works out the epochs; this page only sends the transactions.
  */
-export function PayColonyClaim({ config, colony, onDone, reload }: PayColonyProps & { reload: (minBlock?: bigint) => Promise<ColonyState | null> }) {
+export function PayColonyClaim({ config, colony, onDone, reload }: PayColonyProps & { reload: ColonyReload }) {
   const { address, isConnected } = useAccount();
   const network = usePaymentNetwork(config);
   const { targetChainName, wrongChain, isSwitchingChain } = network;
@@ -178,40 +185,52 @@ export function PayColonyClaim({ config, colony, onDone, reload }: PayColonyProp
   const [step, setStep] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [partial, setPartial] = useState<{ confirmed: string[]; notes: string[]; deferred: string[] } | null>(null);
+  // What the pool owes the connected wallet: the Mac app answers for the payout until asked about another.
+  const ownClaim = Boolean(address && colony && colony.account.toLowerCase() === address.toLowerCase());
+  const asked = useRef<string | null>(null);
+  useEffect(() => {
+    // Once per wallet: a read that fails shows its error rather than retry in a loop.
+    if (!address || !colony || ownClaim || asked.current === address) return;
+    asked.current = address;
+    void reload(undefined, address);
+  }, [address, colony, ownClaim, reload]);
+  const reloadClaim = useCallback((minBlock?: bigint) => reload(minBlock, address), [reload, address]);
 
   if (!isConnected || !address) {
     return (
       <div className="pc-pay">
         <ConnectWalletAction className="pc-pay-button" label="Connect wallet to claim" />
-        <p className="pc-pay-fineprint">Connect the wallet this Mac pays to. The USDC and ANTS are sent to it.</p>
+        <p className="pc-pay-fineprint">Connect the wallet this Mac pays to, or a wallet it paid to before that still has credits in this pool. The USDC and ANTS are sent to it.</p>
       </div>
     );
   }
 
   const payout = colony?.payout ?? null;
-  const wrongWallet = Boolean(payout && payout.toLowerCase() !== address.toLowerCase());
+  // Its transactions go to the pool address: only a pool the Mac app recognized as an Antseed Colony pool.
+  const poolProblem = colony ? colonyPoolProblem(colony) : null;
+  const isPayout = ownClaim && colonyClaimIsPayout(colony);
   // Until ANTS transfers open, only the USDC can be claimed: the pool keeps the ANTS it owes.
-  const { usdc, ants, antsOpen, antsError, unpulled, nothing } = colonyClaimable(colony);
+  const { usdc, ants, antsOpen, antsError, unpulled, nothing } = colonyClaimable(ownClaim ? colony : null);
 
   const claim = async () => {
-    if (!colony?.pool) return;
+    if (!colony?.pool || poolProblem || !ownClaim) return;
     setRunning(true);
     setError(null);
     setPartial(null);
     try {
-      const result = await claimColonyRewards(colony, { send, reload, onStep: setStep, wallet });
+      const result = await claimColonyRewards(colony, { send, reload: reloadClaim, onStep: setStep, wallet });
       if (colonyClaimComplete(result)) {
         onDone(result.last);
       } else {
         // Some steps confirmed and some didn't (or can't yet): say which, and offer Claim again for the rest.
         setPartial(result);
-        await reload();
+        await reloadClaim();
       }
     } catch (err) {
       setError(getErrorMessage(err, 'Claim failed.'));
       // Some transactions may have gone through (the USDC, say): what is left to claim
       // is read again, so a retry never repeats one that already did.
-      await reload();
+      await reloadClaim();
     } finally {
       setRunning(false);
       setStep(null);
@@ -222,6 +241,7 @@ export function PayColonyClaim({ config, colony, onDone, reload }: PayColonyProp
     if (isSwitchingChain) return `Switching to ${targetChainName}…`;
     if (wrongChain) return `Switch to ${targetChainName}`;
     if (running) return step ?? 'Confirm in your wallet…';
+    if (!ownClaim && !poolProblem) return 'Reading what this wallet can claim…';
     if (nothing) return !antsOpen && ants > 0n ? 'ANTS claimable once ANTS transfers open' : 'Nothing to claim yet';
     const antsLabel = antsOpen && ants > 0n ? ` + ${formatAntsAmount(ants, 2)} ANTS` : '';
     return `Claim $${formatUsd(Number(formatUnits(usdc, 6)))} USDC${antsLabel}`;
@@ -233,12 +253,23 @@ export function PayColonyClaim({ config, colony, onDone, reload }: PayColonyProp
         <span className="pc-pay-wallet-label">Sending to</span>
         <code className="pc-pay-wallet-addr">{truncateAddress(address)}</code>
       </div>
-      {!payout && <div className="pc-pay-error" role="alert">Link a wallet to this Mac first.</div>}
-      {wrongWallet && payout && (
-        <div className="pc-pay-error" role="alert">
-          This Mac pays to <strong>{truncateAddress(payout)}</strong>. Connect that wallet to claim.
-        </div>
-      )}
+      {poolProblem && <div className="pc-pay-error" role="alert">{poolProblem}</div>}
+      {!poolProblem && ownClaim && !isPayout && (nothing
+        ? (
+          <div className="pc-pay-error" role="alert">
+            {payout
+              ? <>This Mac pays to <strong>{truncateAddress(payout)}</strong>, and this wallet has nothing to claim in its pool. Connect that wallet to claim.</>
+              : 'Link a wallet to this Mac first.'}
+          </div>
+        )
+        : (
+          // An earlier payout wallet: what the pool credited it before a relink stays its own to claim.
+          <div className="pc-pay-error" role="status">
+            {payout
+              ? <>This Mac now pays to <strong>{truncateAddress(payout)}</strong>. This wallet can still claim what the pool credited it before.</>
+              : 'No wallet is linked to this Mac yet. This wallet can still claim what the pool owes it.'}
+          </div>
+        ))}
       {error && <div className="pc-pay-error" role="alert">{error}</div>}
       {antsError && !partial && (
         <div className="pc-pay-error" role="status">
@@ -257,7 +288,7 @@ export function PayColonyClaim({ config, colony, onDone, reload }: PayColonyProp
         type="button"
         className="pc-pay-button"
         onClick={() => void claim()}
-        disabled={running || isSwitchingChain || !payout || wrongWallet || nothing}
+        disabled={running || isSwitchingChain || Boolean(poolProblem) || !ownClaim || nothing}
       >
         {running && <span className="pc-pay-spinner" aria-hidden="true" />}
         {claimLabel()}

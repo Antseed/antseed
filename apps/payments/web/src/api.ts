@@ -225,12 +225,28 @@ export interface ColonyEpoch {
   epoch: number;
 }
 
-/** Antseed Colony (the Mac app): its pool, its worker key, the wallet its earnings go to, and what that wallet can claim. */
+/**
+ * What the Mac app found at its pool address: a recognized AntseedColonyPool (`verified`), a contract
+ * it doesn't recognize (`unverified`), no contract at all (`noContract`), or not known yet (`unknown`).
+ * The page links and claims only against a `verified` pool.
+ */
+export type ColonyPoolCode = 'verified' | 'unverified' | 'noContract' | 'unknown';
+
+/** Antseed Colony (the Mac app): its pool, its worker key, the wallet its earnings go to, and what a wallet can claim. */
 export interface ColonyState {
   pool: string | null;
+  poolCode: ColonyPoolCode;
   worker: string;
   payout: string | null;
-  /** What the payout wallet can claim, as the Mac app read it: USDC (6 decimals) and ANTS (18), base units. */
+  /**
+   * The wallet `claim` is for: the payout (the Mac's key while none is linked), or the wallet the page
+   * asked about (`getColony({ account })`), such as an earlier payout wallet with credits of its own.
+   */
+  account: string;
+  /**
+   * What `account` can claim, as the Mac app read it: USDC (6 decimals) and ANTS (18), base units. For a
+   * wallet other than the payout, only what the pool owes it itself (`workerAntsEpochs` is empty).
+   */
   claim: {
     usdc: string;
     ants: string;
@@ -272,10 +288,14 @@ export interface ColonyPayoutAuthorization {
   signature: string;
 }
 
-/** What Antseed Colony says now; with `minBlock`, read at that block or later (after a transaction confirmed there). */
-export async function getColony(minBlock?: bigint): Promise<ColonyState> {
-  if (minBlock === undefined) return fetchJson('/api/colony');
-  return fetchJson('/api/colony', { method: 'POST', body: JSON.stringify({ minBlock: Number(minBlock) }) });
+/**
+ * What Antseed Colony says now; with `minBlock`, read at that block or later (after a transaction
+ * confirmed there); with `account`, with what the pool owes that wallet rather than the payout.
+ */
+export async function getColony({ minBlock, account }: { minBlock?: bigint; account?: string } = {}): Promise<ColonyState> {
+  if (minBlock === undefined && account === undefined) return fetchJson('/api/colony');
+  const body = { ...(minBlock !== undefined && { minBlock: Number(minBlock) }), ...(account !== undefined && { account }) };
+  return fetchJson('/api/colony', { method: 'POST', body: JSON.stringify(body) });
 }
 
 /** Asks the Mac app to sign a link of its earnings to `payout` (the connected wallet). */

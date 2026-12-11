@@ -1,6 +1,7 @@
 import { isAddress, type Address, type Hex } from 'viem';
 import { epochBatches } from '@antseed/wallet-config';
 import type { ColonyEpoch, ColonyState } from '../api';
+import { colonyPoolProblem } from './colony-link';
 import { sameWallet, WalletChangedError, WalletStepError, type ActiveWallet, type SentTransaction } from './pool-transaction';
 
 /** Whether `state` is what the pool holds now, not the Mac app's last read from before a read failed. */
@@ -76,12 +77,19 @@ export function colonyPulls(state: ColonyState | null): { groups: ColonyEpochGro
  * to pull first. Until ANTS transfers open, or while the Mac app can't read
  * the ANTS (`antsError`), only the USDC counts.
  */
-export function colonyClaimable(state: ColonyState | null): { usdc: bigint; ants: bigint; antsOpen: boolean; antsError: string | null; unpulled: number; nothing: boolean } {
+export function colonyClaimable(state: ColonyState | null): ColonyClaimable {
+  return claimable(state, () => colonyPulls(state).count);
+}
+
+type ColonyClaimable = { usdc: bigint; ants: bigint; antsOpen: boolean; antsError: string | null; unpulled: number; nothing: boolean };
+
+/** `colonyClaimable`, counting the pulls with `pullCount` only when they count. */
+function claimable(state: ColonyState | null, pullCount: () => number): ColonyClaimable {
   const usdc = BigInt(state?.claim?.usdc ?? '0');
   const antsError = state?.claim?.antsError ?? null;
   const ants = antsError ? 0n : BigInt(state?.claim?.ants ?? '0');
   const antsOpen = colonyAntsTransferable(state);
-  const unpulled = antsOpen && !antsError ? colonyPulls(state).count : 0;
+  const unpulled = antsOpen && !antsError ? pullCount() : 0;
   return { usdc, ants, antsOpen, antsError, unpulled, nothing: usdc === 0n && (!antsOpen || ants === 0n) && unpulled === 0 };
 }
 
@@ -120,30 +128,41 @@ function reason(error: unknown): string {
 }
 
 /**
- * Whether `next` describes the pool, Mac and payout of `start`: the Mac app answers for the pool it is
- * in now, so after a switch a read describes another contract.
+ * Whether `next` describes the pool, Mac, payout and claiming wallet of `start`: the Mac app answers for
+ * the pool it is in now, so after a switch a read describes another contract.
  */
 function sameClaim(start: ColonyState, next: ColonyState): boolean {
   return (next.pool ?? '').toLowerCase() === (start.pool ?? '').toLowerCase()
     && next.worker.toLowerCase() === start.worker.toLowerCase()
-    && (next.payout ?? '').toLowerCase() === (start.payout ?? '').toLowerCase();
+    && (next.payout ?? '').toLowerCase() === (start.payout ?? '').toLowerCase()
+    && next.account.toLowerCase() === start.account.toLowerCase();
+}
+
+/** Whether `state`'s claim is the Mac's payout wallet's (rather than an earlier payout wallet's own). */
+export function colonyClaimIsPayout(state: ColonyState | null): boolean {
+  return Boolean(state?.payout && state.account.toLowerCase() === state.payout.toLowerCase());
 }
 
 /**
- * Claims what the pool owes the payout wallet, one transaction per step: its
+ * Claims what the pool owes the wallet the claim is for (`colony.account`, the
+ * connected wallet), one transaction per step: its
  * USDC, then ANTS for every finished epoch and those it is owed outright,
  * pulling the pool's emissions first for epochs it hasn't pulled yet (as the
  * ANTS dashboard's claim does), from each emissions contract the Mac app
- * lists, each pull naming the contract it was planned for. A pull that fails
+ * lists, each pull naming the contract it was planned for; for the payout
+ * wallet, also the Mac key's own older ANTS (claimAntsFor, which pays the
+ * payout). An earlier payout wallet claims what the pool credited it itself:
+ * claimUsdc, claimAnts and claimOwedAnts pay their sender. A pull that fails
  * on-chain is noted (its epochs stay for a later claim) and the funded ANTS are
  * claimed anyway; one the user rejects or cancels in the wallet, or one sent
  * whose receipt can't be read, ends the claim.
  *
  * The pool is read again before the first transaction and after the pulls (at
  * the last pull's block or later), and every step is chosen only from a fresh
- * read of the same pool, Mac and payout the page showed (`colony`). When the
+ * read of the same pool, Mac, payout and wallet the page showed (`colony`), and
+ * only from a pool the Mac app recognized as an AntseedColonyPool. When the
  * Mac app read the USDC but not the ANTS, only the USDC is claimed. Every
- * transaction is sent from the payout account, and the claim stops when the
+ * transaction is sent from that wallet, and the claim stops when the
  * wallet switches accounts or connectors. A step that fails before anything
  * confirmed throws; once something confirmed, the claim stops there and returns
  * as partial, so the page names what went through and a retry reads what is left.
@@ -166,14 +185,19 @@ export async function claimColonyRewards(
   if (!sameClaim(colony, state)) {
     throw new Error('Antseed Colony changed its pool or payout wallet since this page read it, so nothing was sent. Choose Claim again.');
   }
-  const account = state.payout;
-  if (!account || start.address?.toLowerCase() !== account.toLowerCase()) {
-    throw new Error('Connect the wallet this Mac pays to, then choose Claim again.');
+  const poolProblem = colonyPoolProblem(state);
+  if (poolProblem) throw new Error(poolProblem);
+  const { account } = state;
+  if (start.address?.toLowerCase() !== account.toLowerCase()) {
+    throw new Error('Connect the wallet this page read the claim for, then choose Claim again.');
   }
+  // claimAntsFor pays the payout whoever sends it: an earlier payout wallet claims only its own.
+  const isPayout = colonyClaimIsPayout(state);
   const pool = state.pool as Address;
   const { worker } = state;
-  const { usdc, ants, antsOpen, antsError, unpulled } = colonyClaimable(state);
+  // Grouped once, for the count and the pulls alike.
   const pulls = colonyPulls(state);
+  const { usdc, ants, antsOpen, antsError, unpulled } = claimable(state, () => pulls.count);
   if (pulls.invalid > 0) throw new Error('Antseed Colony listed epochs this page can’t read, so nothing was sent. Update the app and try again.');
   const result: ColonyClaimResult = { last: null, paid: false, confirmed: [], notes: [], deferred: [] };
   const step = async (label: string, call: ColonyClaimCall, pays: boolean): Promise<SentTransaction> => {
@@ -230,8 +254,8 @@ export async function claimColonyRewards(
           await step('ANTS', { functionName: 'claimAnts', args: [source, epochs.map(BigInt)] }, true);
         }
       }
-      // ANTS from before the link stay with the Mac's key; the pool sends them to this wallet.
-      for (const { source, epochs: sourceEpochs } of workerAntsEpochs) {
+      // ANTS from before the link stay with the Mac's key; the pool sends them to the payout wallet.
+      for (const { source, epochs: sourceEpochs } of isPayout ? workerAntsEpochs : []) {
         for (const epochs of epochBatches(sourceEpochs)) {
           onStep('Claiming this Mac’s earlier ANTS…');
           await step('this Mac’s earlier ANTS', { functionName: 'claimAntsFor', args: [worker as Address, source, epochs.map(BigInt)] }, true);

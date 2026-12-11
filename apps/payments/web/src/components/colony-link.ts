@@ -1,14 +1,34 @@
 import type { Address, Hex } from 'viem';
-import type { ColonyPayoutAuthorization } from '../api';
+import type { ColonyPayoutAuthorization, ColonyPoolCode, ColonyState } from '../api';
 import type { SentTransaction } from './pool-transaction';
 
 /** Reads of payoutOf after setPayout confirms, and the wait between them (a load-balanced RPC can lag the receipt). */
 const PAYOUT_READ_ATTEMPTS = 5;
 const PAYOUT_READ_RETRY_MS = 1_000;
 
-/** The link the page showed and the user chose: the Mac's pool and key, the connected wallet, and the page's chain. */
+/**
+ * Why the page won't link a wallet to the Mac's pool or claim from it, or null when it may: its
+ * transactions go to the pool address, so only a pool the Mac app recognized as a genuine
+ * AntseedColonyPool (`poolCode`) is trusted with them.
+ */
+export function colonyPoolProblem(state: Pick<ColonyState, 'pool' | 'poolCode'> | null): string | null {
+  if (!state?.pool) return 'Join a pool in Antseed Colony first.';
+  return poolCodeProblem(state.poolCode);
+}
+
+function poolCodeProblem(code: ColonyPoolCode | undefined): string | null {
+  switch (code) {
+    case 'verified': return null;
+    case 'noContract': return 'This pool has no pool contract: the seller pays from its own address, so there is nothing to link or claim.';
+    case 'unverified': return 'This pool’s contract isn’t a known Antseed Colony pool, so this page won’t link a wallet to it or claim from it. Check the pool address in Antseed Colony.';
+    default: return 'Antseed Colony hasn’t checked this pool’s contract yet. Reopen this page from the app in a minute.';
+  }
+}
+
+/** The link the page showed and the user chose: the Mac's pool (and what the Mac app found there) and key, the connected wallet, and the page's chain. */
 export interface ReviewedColonyLink {
   pool: string;
+  poolCode: ColonyPoolCode;
   worker: string;
   payout: string;
   chainId: number;
@@ -20,7 +40,8 @@ function sameAddress(a: string, b: string): boolean {
 
 /**
  * Submits a Mac's signed payout link from the connected wallet and returns its
- * transaction only once the pool records the wallet. The Mac app signs for the
+ * transaction only once the pool records the wallet. Only a pool the Mac app
+ * recognized as a genuine AntseedColonyPool is linked to. The Mac app signs for the
  * pool it is in when asked, so the authorization must name the pool, Mac,
  * wallet and chain the page showed (`reviewed`) before anything is sent. A
  * call to an account without code succeeds and records nothing (a pool payee
@@ -38,6 +59,8 @@ export async function linkColonyPayout(
     wait?: (ms: number) => Promise<unknown>;
   },
 ): Promise<Hex> {
+  const problem = poolCodeProblem(reviewed.poolCode);
+  if (problem) throw new Error(problem);
   if (!sameAddress(authorization.pool, reviewed.pool) || !sameAddress(authorization.worker, reviewed.worker)) {
     throw new Error('Antseed Colony switched pools since this page read it, so nothing was sent. Reopen this page from the app.');
   }

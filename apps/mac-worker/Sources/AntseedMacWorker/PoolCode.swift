@@ -59,6 +59,28 @@ enum PoolCode: Equatable {
         }
     }
 
+    /// The payments page's name for `code` (api.ts `ColonyState.poolCode`): "unknown" while it is not
+    /// known yet (nil, still checking, or the read failed).
+    static func pageName(_ code: PoolCode?) -> String {
+        switch code {
+        case .verified?: "verified"
+        case .noContract?: "noContract"
+        case .unverified?: "unverified"
+        case .checking?, .unreadable?, nil: "unknown"
+        }
+    }
+
+    /// Why the payments page may not link a wallet to the pool or claim from it; nil for a recognized pool.
+    /// Its link and claim transactions go to the pool address, so only a genuine pool contract is trusted with them.
+    static func payPageProblem(_ code: PoolCode?) -> String? {
+        switch code {
+        case .verified?: nil
+        case .noContract?: Chain.Failure.noContract.localizedDescription
+        case .unverified?: "This pool's contract isn't a known Antseed Colony pool, so this Mac won't link a wallet to it or claim from it"
+        case .checking?, .unreadable?, nil: "Antseed Colony couldn't check this pool's contract yet; try again in a minute"
+        }
+    }
+
     /// Whether the notice is a warning (amber) rather than information.
     var isWarning: Bool {
         if case .unverified = self { return true }

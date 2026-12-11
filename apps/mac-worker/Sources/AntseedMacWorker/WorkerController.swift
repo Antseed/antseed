@@ -497,7 +497,8 @@ final class WorkerController: ObservableObject {
         config: config, payouts: payouts, workerAddress: address,
         pool: { [weak self] in self?.poolSeller },
         chainId: { [weak self] in self?.trustedChainId },
-        channels: { [weak self] in self?.trustedChannels }
+        channels: { [weak self] in self?.trustedChannels },
+        poolCode: { [weak self] pool in await self?.poolCode.verdict(for: pool) }
     )
     private lazy var payServer = PayServer(api: { [weak self] request in
         guard let self else { return .error(503, "Antseed Colony is quitting") }

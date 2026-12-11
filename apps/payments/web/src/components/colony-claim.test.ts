@@ -2,7 +2,7 @@ import { describe, expect, it, vi } from 'vitest';
 import { encodeFunctionData } from 'viem';
 import { COLONY_POOL_ABI } from '@antseed/wallet-config/abis';
 import type { ColonyState } from '../api';
-import { claimColonyRewards, colonyAntsToClaim, colonyClaimable, colonyClaimComplete, colonyPulls, type ColonyClaimCall } from './colony-claim';
+import { claimColonyRewards, colonyAntsToClaim, colonyClaimable, colonyClaimComplete, colonyClaimIsPayout, colonyPulls, type ColonyClaimCall } from './colony-claim';
 import { sendPoolTransaction, WalletStepError } from './pool-transaction';
 
 const CURRENT = '0x8000000000000000000000000000000000000008';
@@ -10,10 +10,11 @@ const PREVIOUS = '0x9000000000000000000000000000000000000009';
 /** An epoch of the current emissions contract, to pull or to claim ANTS of. */
 const at = (epoch: number) => ({ source: CURRENT, epoch });
 
-/** What the Mac app answers, with `claim` over an empty one read at block 100 (after any pull here). */
+/** What the Mac app answers for its payout wallet on a verified pool, with `claim` over an empty one read at block 100 (after any pull here). */
 function colony(claim: Partial<NonNullable<ColonyState['claim']>>, claimFresh = true): ColonyState {
   return {
-    pool: '0x2000000000000000000000000000000000000002', worker: '0x4000000000000000000000000000000000000004', payout: '0x3000000000000000000000000000000000000003',
+    pool: '0x2000000000000000000000000000000000000002', poolCode: 'verified', worker: '0x4000000000000000000000000000000000000004',
+    payout: '0x3000000000000000000000000000000000000003', account: '0x3000000000000000000000000000000000000003',
     claim: { usdc: '0', ants: '0', antsEpochs: [], unpulledEpochs: [], emissions: CURRENT, workerAntsEpochs: [], antsTransferable: true, outrightAnts: '0', block: 100, antsError: null, ...claim },
     claimFresh,
   };
@@ -221,12 +222,35 @@ describe('claimColonyRewards', () => {
     expect(sent).toEqual([{ functionName: 'claimUsdc' }]);
   });
 
-  it('sends nothing from a wallet that is not the payout account', async () => {
+  it('sends nothing from a wallet other than the one the claim was read for', async () => {
     const { sent, active, run } = claim(state({ usdc: '7' }));
     active.address = '0x5000000000000000000000000000000000000005';
-    await expect(run()).rejects.toThrow(/Connect the wallet this Mac pays to/);
+    await expect(run()).rejects.toThrow(/Connect the wallet this page read the claim for/);
     expect(sent).toEqual([]);
   });
+
+  it('sends nothing to a pool the Mac app does not recognize as an Antseed Colony pool contract', async () => {
+    for (const poolCode of ['unverified', 'noContract', 'unknown'] as const) {
+      const start = { ...state({ usdc: '7', ants: '5', antsEpochs: [at(2)] }), poolCode };
+      const { sent, run } = claim(start);
+      await expect(run()).rejects.toThrow(poolCode === 'noContract' ? /nothing to link or claim/ : poolCode === 'unverified' ? /isn’t a known Antseed Colony pool/ : /hasn’t checked/);
+      expect(sent).toEqual([]);
+    }
+  });
+
+  it('lets an earlier payout wallet claim what the pool credited it, from itself, without the Mac’s ANTS that go to the payout', async () => {
+    const EARLIER = '0x5000000000000000000000000000000000000005';
+    const theirs = (claimState: Partial<NonNullable<ColonyState['claim']>>) => ({ ...state(claimState), account: EARLIER });
+    const start = theirs({ usdc: '7', ants: '9', antsEpochs: [at(2)], workerAntsEpochs: [at(1)] });
+    expect(colonyClaimIsPayout(start)).toBe(false);
+    expect(colonyClaimIsPayout(state({}))).toBe(true);
+    const { sent, accounts, active, run } = claim(start);
+    active.address = EARLIER;
+    await expect(run()).resolves.toMatchObject({ paid: true, notes: [], confirmed: ['the USDC', 'ANTS'] });
+    expect(sent).toEqual([{ functionName: 'claimUsdc' }, { functionName: 'claimAnts', args: [CURRENT, [2n]] }]);
+    expect(new Set(accounts)).toEqual(new Set([EARLIER]));
+  });
+
 
   it('throws when the first step fails, with nothing confirmed', async () => {
     const { actions, run } = claim(state({ usdc: '7' }));
@@ -247,8 +271,13 @@ describe('claimColonyRewards', () => {
     expect(sent).toEqual([]);
   });
 
-  it('sends nothing when the read before the claim names another payout wallet or Mac', async () => {
-    for (const change of [{ payout: '0x6000000000000000000000000000000000000006' }, { worker: '0x7000000000000000000000000000000000000007' }]) {
+  it('sends nothing when the read before the claim names another payout wallet, Mac or claiming wallet', async () => {
+    const changes = [
+      { payout: '0x6000000000000000000000000000000000000006' },
+      { worker: '0x7000000000000000000000000000000000000007' },
+      { account: '0x5000000000000000000000000000000000000005' },
+    ];
+    for (const change of changes) {
       const { sent, actions } = wallet([{ ...state({ usdc: '7' }, true), ...change }]);
       await expect(claimColonyRewards(state({ usdc: '7' }), actions)).rejects.toThrow(/changed its pool or payout wallet/);
       expect(sent).toEqual([]);

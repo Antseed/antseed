@@ -2,9 +2,12 @@ import AppKit
 import Foundation
 
 /// One refresh's reads, all at one block: the payout wallet the pool records for this Mac, and what
-/// that wallet is owed (nil when even its USDC could not be read).
+/// `account` is owed (nil when even its USDC could not be read).
 struct PayoutSnapshot: Sendable {
     let payout: String?
+    /// The wallet `rewards` are for: the payout (this Mac's key until one is linked), or another wallet
+    /// the rewards page asked about (an earlier payout wallet claiming what the pool credited it).
+    let account: String
     let rewards: ColonyRewards?
 }
 
@@ -85,8 +88,12 @@ final class WorkerPayoutController: ObservableObject {
     /// then the refresh fails. The payout and its rewards are published together, and only by a
     /// refresh newer than the last one published: one still reading the wallet from before a relink
     /// never shows that wallet's rewards beside the new one.
+    ///
+    /// With `account` other than the payout (an earlier payout wallet, say), the snapshot holds what the
+    /// pool owes that wallet itself (claimUsdc, claimAnts and claimOwedAnts pay their sender), without
+    /// this Mac's own ANTS, which go to the payout; it is the page's alone and is not published.
     @discardableResult
-    func refreshNow(pool: String?, minBlock: UInt64? = nil) async -> PayoutSnapshot? {
+    func refreshNow(pool: String?, minBlock: UInt64? = nil, account: String? = nil) async -> PayoutSnapshot? {
         guard !config.rpcURLs.isEmpty, let pool, isCurrent(pool) else { return nil }
         refreshesStarted += 1
         let generation = refreshesStarted
@@ -105,9 +112,16 @@ final class WorkerPayoutController: ObservableObject {
             if isCurrent(pool), generation > refreshPublished { rewardsError = "Could not read rewards: \(error.localizedDescription)" }
             return nil
         }
-        let result = await readRewards(pool: pool, payout: read, block: block)
+        // The wallet the rewards are for when none is asked about: the payout, else this Mac's key.
+        let payee = read ?? address
+        if let account, account.lowercased() != payee.lowercased(), account.lowercased() != address.lowercased() {
+            let result = await readRewards(pool: pool, account: account, workerToo: false, block: block)
+            guard isCurrent(pool) else { return nil }
+            return PayoutSnapshot(payout: read, account: account, rewards: try? result.get())
+        }
+        let result = await readRewards(pool: pool, account: payee, workerToo: payee.lowercased() != address.lowercased(), block: block)
         guard isCurrent(pool) else { return nil }
-        let snapshot = PayoutSnapshot(payout: read, rewards: try? result.get())
+        let snapshot = PayoutSnapshot(payout: read, account: payee, rewards: try? result.get())
         guard generation > refreshPublished else { return snapshot }
         refreshPublished = generation
         noContract = false
@@ -148,28 +162,27 @@ final class WorkerPayoutController: ObservableObject {
 
     private nonisolated static func blockTag(_ block: UInt64) -> String { "0x" + String(block, radix: 16) }
 
-    /// Read what the pool owes `payout` (this Mac's key when none is linked) at `block`; a failure
-    /// when even its USDC could not be read. ANTS that can't be read leave the USDC claimable, with
-    /// the ANTS failure in `antsError`.
-    private func readRewards(pool: String, payout: String?, block: UInt64) async -> Result<ColonyRewards, Error> {
+    /// Read what the pool owes `account` at `block`, with (`workerToo`, for the payout) the ANTS this
+    /// Mac's key still holds; a failure when even its USDC could not be read. ANTS that can't be read
+    /// leave the USDC claimable, with the ANTS failure in `antsError`.
+    private func readRewards(pool: String, account: String, workerToo: Bool, block: UInt64) async -> Result<ColonyRewards, Error> {
         let chain = self.chain
         let tag = Self.blockTag(block)
-        let linked = payout.flatMap { $0.lowercased() == address.lowercased() ? nil : $0 }
         do {
             var read: ColonyRewards
             do {
                 let context = try await chain.rewardsContext(pool: pool, block: tag)
-                if let linked {
+                if workerToo {
                     // Linking moves only recent epochs' ANTS: older ones stay with this key, still this owner's to claim.
-                    async let walletRewards = chain.colonyRewards(pool: pool, account: linked, context: context)
+                    async let walletRewards = chain.colonyRewards(pool: pool, account: account, context: context)
                     async let workerRewards = chain.colonyRewards(pool: pool, account: address, context: context)
                     let (wallet, worker) = try await (walletRewards, workerRewards)
                     read = wallet.adding(worker: worker)
                 } else {
-                    read = try await chain.colonyRewards(pool: pool, account: address, context: context)
+                    read = try await chain.colonyRewards(pool: pool, account: account, context: context)
                 }
             } catch {
-                let usdc = try await chain.usdcBalance(pool: pool, account: linked ?? address, block: tag)
+                let usdc = try await chain.usdcBalance(pool: pool, account: account, block: tag)
                 read = ColonyRewards(usdc: usdc, ants: 0, antsEpochs: [], unpulled: [], antsError: error.localizedDescription)
             }
             read.block = block
