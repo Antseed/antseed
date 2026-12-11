@@ -443,6 +443,18 @@ export interface NodeConfig {
    * its own worker).
    */
   colonyPoolReassign?: boolean;
+  /**
+   * Only encrypt colony pool requests to these worker addresses. The pool
+   * operator chooses the workers and may run some itself; unset, any worker
+   * certified for the seller is used.
+   */
+  colonyPoolAllowedWorkers?: string[];
+  /**
+   * Only encrypt colony pool requests to workers whose own attestation names
+   * one of these Apple Developer team IDs. Self-reported by the worker app: it
+   * keeps out other builds, not a Mac the operator runs the official app on.
+   */
+  colonyPoolAllowedTeamIds?: string[];
   /** Allow private/loopback IPs in DHT lookups. Default: false. Set true for local testing. */
   allowPrivateIPs?: boolean;
   /** Use only the provided bootstrapNodes and skip the official public DHT nodes. Default: false.
@@ -2047,6 +2059,8 @@ export class AntseedNode extends EventEmitter {
       requireAppleVerifiedWorkers: this._config.requireAppleVerifiedWorkers === true,
       ...(this._config.colonyPoolRecipients !== undefined ? { recipients: this._config.colonyPoolRecipients } : {}),
       ...(this._config.colonyPoolReassign === true ? { reassign: true } : {}),
+      ...(this._config.colonyPoolAllowedWorkers ? { allowedWorkers: this._config.colonyPoolAllowedWorkers } : {}),
+      ...(this._config.colonyPoolAllowedTeamIds ? { allowedTeamIds: this._config.colonyPoolAllowedTeamIds } : {}),
     };
   }
 

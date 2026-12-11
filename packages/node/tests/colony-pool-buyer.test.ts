@@ -116,7 +116,7 @@ function deviceAttestation(kind: Device, worker: string, attestationKey: string,
 }
 
 
-function fakePool(opts: { payments?: boolean; bpm?: Record<string, unknown>; failSigning?: boolean; now?: () => number; appleCa?: ReturnType<typeof createTestAppleCa>; deviceNotBefore?: Date; workers?: number; recipients?: number; certSeller?: string; unavailableOnce?: boolean; alwaysUnavailable?: boolean; tamper?: 'ciphertext' | 'usage' | 'seller-cost'; attest?: Attest | Attest[]; device?: Device; requireApple?: boolean; streamTamper?: 'no-end' | 'usage' | 'seller-cost' | 'not-sse' | 'padding'; maxStreamBufferBytes?: number; failover?: boolean; forgeAnswer?: boolean; noHook?: boolean; assignFails?: boolean; reassignOnce?: boolean; reassign?: boolean; onAssign?: () => void; dropAttestation?: boolean } = {}) {
+function fakePool(opts: { payments?: boolean; bpm?: Record<string, unknown>; failSigning?: boolean; now?: () => number; appleCa?: ReturnType<typeof createTestAppleCa>; deviceNotBefore?: Date; workers?: number; recipients?: number; certSeller?: string; unavailableOnce?: boolean; alwaysUnavailable?: boolean; tamper?: 'ciphertext' | 'usage' | 'seller-cost'; attest?: Attest | Attest[]; device?: Device; requireApple?: boolean; streamTamper?: 'no-end' | 'usage' | 'seller-cost' | 'not-sse' | 'padding'; maxStreamBufferBytes?: number; failover?: boolean; forgeAnswer?: boolean; noHook?: boolean; assignFails?: boolean; reassignOnce?: boolean; reassign?: boolean; onAssign?: () => void; dropAttestation?: boolean; policy?: (workers: string[]) => { allowedWorkers?: string[]; allowedTeamIds?: string[] } } = {}) {
   const workers = Array.from({ length: opts.workers ?? 1 }, () => ({ wallet: Wallet.createRandom(), key: generateWorkerEncryptionKey() }));
   let next = 0;
   let unavailable = opts.unavailableOnce === true;
@@ -248,6 +248,7 @@ function fakePool(opts: { payments?: boolean; bpm?: Record<string, unknown>; fai
       ...(opts.now ? { now: opts.now } : {}),
       // The buyer opted into reassignment of a request the pool hands back busy.
       ...(opts.reassign ? { reassign: true } : {}),
+      ...opts.policy?.(workers.map((w) => w.wallet.address)),
     }),
   });
   const deliveries = () => (payments?.calls ?? [])
@@ -479,6 +480,29 @@ describe('buyer requests to colony pools', () => {
     expect((await lapsed.handler.sendRequest(peer, chatRequest('l1'))).statusCode).toBe(200);
     const required = fakePool({ attest: 'hardened', device: 'apple', dropAttestation: true, requireApple: true });
     await expect(required.handler.sendRequest(peer, chatRequest('l2'))).rejects.toThrow(/invalid Apple device attestation/);
+  });
+
+  it('encrypts only to workers the buyer allows, refusing the others the pool assigns', async () => {
+    // The pool ranks worker 0 first; the buyer allows only worker 1.
+    const pool = fakePool({ workers: 2, policy: (workers) => ({ allowedWorkers: [workers[1]!.toUpperCase().replace('0X', '0x')] }) });
+    expect((await pool.handler.sendRequest(peer, chatRequest('w1'))).statusCode).toBe(200);
+    expect((await pool.handler.sendRequest(peer, chatRequest('w2'))).statusCode).toBe(200);
+    expect(pool.encryptedFor).toEqual([[pool.workers[1]!.wallet.address], [pool.workers[1]!.wallet.address]]);
+    // None it allows: nothing is sent.
+    const none = fakePool({ workers: 2, policy: () => ({ allowedWorkers: [Wallet.createRandom().address] }) });
+    await expect(none.handler.sendRequest(peer, chatRequest('w3'))).rejects.toThrow(/does not allow/);
+    expect(none.wire.every((req) => req.path === WORKER_ASSIGN_PATH)).toBe(true);
+    expect(() => fakePool({ policy: () => ({ allowedWorkers: ['worker-1'] }) })).toThrow(/worker addresses/);
+  });
+
+  it('encrypts only to workers whose attestation names a team the buyer allows', async () => {
+    const team = fakePool({ attest: 'hardened', policy: () => ({ allowedTeamIds: ['H3M5BXXQR2'] }) });
+    expect((await team.handler.sendRequest(peer, chatRequest('t1'))).statusCode).toBe(200);
+    const other = fakePool({ attest: 'hardened', policy: () => ({ allowedTeamIds: ['OTHERTEAM1'] }) });
+    await expect(other.handler.sendRequest(peer, chatRequest('t2'))).rejects.toThrow(/not signed by a team this buyer allows/);
+    // A worker that attests nothing names no team.
+    const unattested = fakePool({ policy: () => ({ allowedTeamIds: ['H3M5BXXQR2'] }) });
+    await expect(unattested.handler.sendRequest(peer, chatRequest('t3'))).rejects.toThrow(/not signed by a team this buyer allows/);
   });
 
   it('accepts Apple\'s cached attestation for 8 days, Apple\'s 7-day reissue interval plus a day', async () => {

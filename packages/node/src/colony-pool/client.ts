@@ -49,6 +49,19 @@ export interface NodeWorkerE2EClientOptions {
    * chose, so it is never a requirement.
    */
   requireAppleVerifiedWorkers?: boolean;
+  /**
+   * Only encrypt to these worker addresses. The pool chooses the workers, and
+   * its operator may run some itself: this is how a buyer keeps its requests
+   * to Macs it trusts. Unset, any worker certified for the seller is used.
+   */
+  allowedWorkers?: string[];
+  /**
+   * Only encrypt to workers whose own attestation names one of these Apple
+   * Developer team IDs (the team that signed the running app). Self-reported:
+   * it keeps out other builds, not a Mac the operator runs the official app
+   * on; only `allowedWorkers` does that.
+   */
+  allowedTeamIds?: string[];
   /** Trust anchors for device attestations; Apple's root unless a test overrides it. */
   deviceAttestationRoots?: string[];
   /**
@@ -131,6 +144,8 @@ export class NodeWorkerE2EClient implements WorkerE2EClient {
   readonly reassign: boolean;
   /** Per assignment key: where the next request starts in its held workers. */
   private readonly rotation = new Map<string, number>();
+  private readonly allowedWorkers: Set<string> | null;
+  private readonly allowedTeamIds: Set<string> | null;
 
   constructor(private readonly signer: BuyerSigner, private readonly options: NodeWorkerE2EClientOptions = {}) {
     this.now = options.now ?? (() => Math.floor(Date.now() / 1000));
@@ -140,6 +155,11 @@ export class NodeWorkerE2EClient implements WorkerE2EClient {
     }
     this.recipients = wanted;
     this.reassign = options.reassign === true;
+    if (options.allowedWorkers?.some((worker) => !/^0x[0-9a-fA-F]{40}$/.test(worker))) {
+      throw new Error('colonyPoolAllowedWorkers must be worker addresses (0x and 40 hex digits)');
+    }
+    this.allowedWorkers = options.allowedWorkers ? new Set(options.allowedWorkers.map((worker) => worker.toLowerCase())) : null;
+    this.allowedTeamIds = options.allowedTeamIds ? new Set(options.allowedTeamIds) : null;
   }
 
   async seal(
@@ -331,6 +351,9 @@ export class NodeWorkerE2EClient implements WorkerE2EClient {
 
   /** Checks one assigned worker against this buyer's policy; returns when it stops being usable. Throws when it fails. */
   private check(peer: BuyerPeerView, certificate: WorkerAssignment, now: number): number {
+    if (this.allowedWorkers && !this.allowedWorkers.has(certificate.worker.toLowerCase())) {
+      throw new Error('Colony pool assigned a worker this buyer does not allow');
+    }
     // The key must be certified by its worker for the seller this buyer pays.
     if (!verifyWorkerKeyCertificate(certificate, sellerPayeeAddress(peer), now)) {
       throw new Error('Colony pool returned a worker key that is not certified for this seller');
@@ -340,6 +363,9 @@ export class NodeWorkerE2EClient implements WorkerE2EClient {
       ? verifyWorkerAttestation(certificate.attestation, certificate, { maxAgeS: ATTESTATION_MAX_AGE_S, now })
       : null;
     if (check && !check.valid) throw new Error(`Colony pool returned an invalid worker attestation: ${check.reason}`);
+    if (this.allowedTeamIds && !(certificate.attestation?.teamId && this.allowedTeamIds.has(certificate.attestation.teamId))) {
+      throw new Error('Colony pool assigned a worker whose app is not signed by a team this buyer allows');
+    }
     let usableUntil = certificate.expires - WORKER_CERTIFICATE_USABILITY_MARGIN_S;
     if (certificate.attestation) usableUntil = Math.min(usableUntil, certificate.attestation.issued + ATTESTATION_MAX_AGE_S);
     // Apple's attestation must name the Mac the worker attests it runs on, and this worker's key.
