@@ -23,6 +23,33 @@ final class PoolCodeTests: XCTestCase {
         XCTAssertNil(PoolCode.verified.notice)
     }
 
+    func testCountsCreditOnlyFromARecognizedPoolAndNothingUntilItIsKnown() {
+        XCTAssertEqual(PoolCode.verified.creditCounts, true)
+        XCTAssertEqual(PoolCode.unverified(zeroByteHash).creditCounts, false, "another contract can report credit it never pays")
+        XCTAssertEqual(PoolCode.noContract.creditCounts, false)
+        XCTAssertNil(PoolCode.checking.creditCounts)
+        XCTAssertNil(PoolCode.unreadable.creditCounts)
+    }
+
+    @MainActor
+    func testWaitsForACheckStillRunningAndAnswersOnlyForThePoolChecked() async {
+        let pool = PassthroughSubject<String?, Never>()
+        var release: CheckedContinuation<Void, Never>?
+        let check = PoolCodeCheck(pool: pool) { _ in
+            await withCheckedContinuation { release = $0 }
+            return .verified
+        }
+        pool.send("0xaa")
+        await Task.yield()
+        let early = await check.verdict(for: "0xaa", within: .milliseconds(200))
+        XCTAssertNil(early, "still checking")
+        release?.resume()
+        let verdict = await check.verdict(for: "0xAA", within: .seconds(2))
+        XCTAssertEqual(verdict, .verified)
+        let other = await check.verdict(for: "0xbb", within: .milliseconds(50))
+        XCTAssertNil(other, "another pool's verdict says nothing about this one")
+    }
+
     func testKnowsTheGenuinePoolOfEachDeployedChainOnly() {
         for chainId: UInt64 in [8453, 84532, 31337] {
             let hash = AntseedColonyPoolCode.runtimeHash(chainId: chainId)

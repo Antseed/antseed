@@ -946,9 +946,10 @@ export class ColonyPool {
     });
   }
 
-  /** A response the worker ended and the buyer took whole: rank it, keep its timing, and tell the caller. */
+  /** A response the worker ended and the buyer took whole: tell the worker it is owed, rank it, keep its timing, and tell the caller. */
   private complete(worker: ConnectedWorker, dispatchId: string, entry: InFlight): void {
     this.finish(worker, dispatchId);
+    sendFrame(worker.ws, { t: 'delivered', id: dispatchId });
     this.recordAnswer(worker, entry);
     // Paid requests are charged right after they end; free ones never read this.
     const timing = { startedAt: entry.startedAt, firstByteAt: entry.firstByteAt, endedAt: entry.endedAt ?? Date.now(), streamed: entry.streamed };

@@ -185,7 +185,9 @@ route, never the one in the pool's `request` frame, and refuses a frame that
 names any other method or path before decrypting anything: a request the
 buyer sealed for another route fails to open. The reference worker sends a
 decrypted request only to that route on the origin of its configured model
-server (`--base-url`), and follows no redirects.
+server (`--base-url`), and follows no redirects. Plaintext HTTP is accepted
+only for a server on the worker's own machine (`localhost`, `127.0.0.0/8`,
+`[::1]`); one on another machine needs HTTPS.
 
 `sig` is the buyer's EIP-191 signature over
 `keccak256("antseed-worker-e2e/v3" ‖ worker₁ ‖ … ‖ workerₙ ‖ channel ‖ exp ‖ keccak256(ct))`
@@ -403,6 +405,12 @@ seal under its response key.
   while every request on it waits on its buyer. A buyer that takes nothing
   for 60 seconds has its request cancelled, which never counts against the
   worker.
+- Once the buyer's connection has taken a whole answer, its end included,
+  the pool tells the worker with `{"t":"delivered","id":…}`. A request it
+  cancels after the worker's `response-end` instead (the buyer fell behind or
+  went away while the pool still held the answer's tail) gets the usual
+  `cancel`. A worker counts an answer as owed only on `delivered`
+  ([Paid before served](#paid-before-served)).
 - Workers check channels only on the AntseedChannels contract of their own
   chain config, never one the pool names: `antseed-pool-worker --chain-id`
   (default base-mainnet) or `--channels-address`; the Mac app uses the
@@ -601,7 +609,11 @@ workers serve requests it never pays for.
   answers on that channel; the highest amount a worker has seen on a channel
   stands, so an older one the pool replays changes nothing.
 - **At most one answer behind.** The worker prices each answer it delivered
-  on the channel at the declared prices, with the buyer's formula. It serves
+  on the channel at the declared prices, with the buyer's formula. An answer
+  is delivered once the pool sends `delivered` for it (the buyer's connection
+  took it whole); until then it counts as a request still running, and one
+  the pool cancels first, or whose pool connection closes first, counts as
+  cut off (below), never as owed. It serves
   a request only while the answers not covered by the payment, plus the
   requests still running there, number fewer than 2. An answer whose price
   rounds to nothing is owed nothing and never waits in the unpaid queue. A buyer
@@ -648,9 +660,15 @@ workers serve requests it never pays for.
   TypeScript worker next to its key as `<key-file>.payments.json`, the Mac
   app in its data directory as `payments.json`, both owner-only), so a
   restart never lets a payment that already paid for answers pay for new
-  ones. A worker forgets a channel once the chain shows it closed (it never
-  serves it again), and past 10,000 channels the least recently used one with
-  no request running (its last answer may still be owed: forgiving it costs no
+  ones. Answers a payment covers stay listed one by one until the pool
+  contract credits them, so a settlement that credits less owes each again
+  on its own and the limit above still holds. A worker forgets a channel once
+  the chain shows it ended (it never serves it again). One whose buyer
+  requested a timeout close serves nothing more at once, but its account is
+  kept, and the channel read again every minute (for up to a day) until it
+  ends, so the final credit check below still runs. Past 10,000 channels a
+  worker forgets the least recently used one with no request running and no
+  close pending (its last answer may still be owed: forgiving it costs no
   more than a fresh channel's allowance); when such a channel returns, what
   its payment already attributes counts as paying for answers served before,
   never for new ones.
@@ -709,7 +727,11 @@ workers serve requests it never pays for.
   verified pool; no code is the no-contract setup above; anything else is an
   unverified pool, which the worker names (the Mac app shows **Unverified
   pool**) but still serves: a pool contract built after the worker is not
-  necessarily a bad one.
+  necessarily a bad one. Only a verified pool's figures count, though: any
+  other contract can report credit and held proceeds it never pays, so under
+  one a payment pays for none of the worker's answers (each channel gets only
+  the unpaid answers above), and until the check completes a request that
+  needs the pool's credit is refused with a retryable error.
 
 ## Hardened Macs
 

@@ -21,6 +21,8 @@ import {
   type AttestedModel,
   type WorkerEncryptionKey,
   type WorkerKeyCertificate,
+  type WorkerLedgerSnapshot,
+  type WorkerLedgerStore,
 } from '@antseed/node/worker-e2e';
 import { createTestAppleCa } from '@antseed/node/worker-e2e/testing';
 import { encodeHttpResponse } from '@antseed/node';
@@ -32,7 +34,7 @@ import type { DeviceAttestor } from './mdm.js';
 import { WorkerLedger } from './ledger.js';
 import { ColonyPool } from './pool.js';
 import { parsePoolFrame, workerAuthMessage } from './protocol.js';
-import { ColonyPoolProvider, MAX_BUFFERED_RESPONSE_BYTES } from './provider.js';
+import { ColonyPoolProvider, MAX_BUFFERED_RESPONSE_BYTES, workerEarningUsdc } from './provider.js';
 import { PoolWorker, queryWorkerStats, type ChannelVerifier, type WorkerAttester } from './worker.js';
 
 /** A software stand-in for the Mac app's Secure Enclave attester. */
@@ -235,7 +237,7 @@ describe('colony pool', () => {
     poolUrl = `ws://127.0.0.1:${port}`;
   }
 
-  function startWorker(opts: { key?: string; encryptionKey?: WorkerEncryptionKey; channelVerifier?: ChannelVerifier; channelWaitMs?: number; attester?: WorkerAttester; models?: Record<string, string>; paused?: boolean; bind?: boolean } = {}): PoolWorker {
+  function startWorker(opts: { key?: string; encryptionKey?: WorkerEncryptionKey; channelVerifier?: ChannelVerifier; channelWaitMs?: number; attester?: WorkerAttester; models?: Record<string, string>; paused?: boolean; bind?: boolean; ledgerStore?: WorkerLedgerStore } = {}): PoolWorker {
     const worker = new PoolWorker({
       poolUrl,
       baseUrl: upstream.url,
@@ -248,6 +250,7 @@ describe('colony pool', () => {
       ...(opts.channelWaitMs !== undefined ? { channelWaitMs: opts.channelWaitMs } : {}),
       ...(opts.attester ? { attester: opts.attester } : {}),
       ...(opts.models ? { models: opts.models } : {}),
+      ...(opts.ledgerStore ? { ledgerStore: opts.ledgerStore } : {}),
     });
     workers.push(worker);
     // Each test Mac is bound to the latest worker started, unless a test says otherwise.
@@ -458,6 +461,15 @@ describe('colony pool', () => {
     expect(ledger.stats(worker.address).earnedTotal).toBe('2205');
   });
 
+  it('estimates a worker\'s share as the contracts do, flooring each fee before subtracting it', () => {
+    // 49 units: a 2% protocol fee floors to 0, then a 10% operator fee floors to 4, leaving 45.
+    expect(workerEarningUsdc(49n, 200n, 9_000n)).toBe(45n);
+    expect(workerEarningUsdc(3_000n, 200n, 9_000n)).toBe(2_646n);
+    expect(workerEarningUsdc(1n, 200n, 9_000n)).toBe(1n);
+    expect(workerEarningUsdc(0n, 200n, 9_000n)).toBe(0n);
+    expect(workerEarningUsdc(101n, 200n, 7_500n)).toBe(75n);
+  });
+
   it('serves a non-streamed encrypted request', async () => {
     await setup();
     startWorker();
@@ -585,6 +597,34 @@ describe('colony pool', () => {
     const response = await streaming;
     expect(response.statusCode).toBe(200);
     expect(chunks).toBeGreaterThan(1);
+  });
+
+  it('tells the worker an answer is owed only once the buyer took it whole, and cut off when the buyer leaves mid-drain', async () => {
+    await setup();
+    let saved: WorkerLedgerSnapshot | null = null;
+    startWorker({ ledgerStore: { load: () => null, save: (snapshot) => { saved = structuredClone(snapshot); } } });
+    await waitFor(() => provider.services.includes(SERVICE));
+    const account = () => saved?.channels[CHANNEL.toLowerCase()];
+    // The worker sends its whole answer, the buyer's write stays pending, and the buyer disconnects.
+    const { request } = await buyerSeal('req-gone', true);
+    const gone = new AbortController();
+    let chunks = 0;
+    const streaming = provider.handleRequestStream(request, {
+      onResponseStart: () => {},
+      onResponseChunk: (chunk) => { if (!chunk.done && chunks++ === 0) return new Promise<void>(() => {}); },
+      signal: gone.signal,
+    }).catch((err: unknown) => err);
+    await waitFor(() => chunks >= 1);
+    await sleep(300);
+    expect(account()?.owed ?? []).toEqual([]);
+    gone.abort();
+    await streaming;
+    await waitFor(() => (account()?.interrupted ?? []).length === 1);
+    expect(account()!.owed).toEqual([]);
+    // One the buyer takes whole is owed.
+    const next = await buyerSeal('req-taken', true);
+    expect((await provider.handleRequestStream(next.request, { onResponseStart: () => {}, onResponseChunk: () => {} })).statusCode).toBe(200);
+    await waitFor(() => (account()?.owed ?? []).length === 1);
   });
 
   it('keeps answering other buyers on a worker while one buyer\'s connection is behind', async () => {

@@ -61,16 +61,33 @@ export const MAX_CHUNK_BYTES = 4 * 1024 * 1024;
 /** How long the local model has to send response headers, and then each next chunk. */
 const DEFAULT_UPSTREAM_TIMEOUT_MS = 5 * 60_000;
 const DEFAULT_UPSTREAM_IDLE_MS = 60_000;
+/**
+ * A channel whose buyer requested a timeout close is read again this often
+ * until it ends, for at most CLOSE_WATCH_MAX_MS, and at most MAX_CLOSING
+ * channels at once; past either it is checked as it stands.
+ */
+const DEFAULT_CLOSE_RECHECK_MS = 60_000;
+const CLOSE_WATCH_MAX_MS = 24 * 60 * 60_000;
+const MAX_CLOSING = 1_000;
+
+/** Whether `hostname` (as URL parses it) is this machine: localhost, 127.0.0.0/8 or ::1. */
+function isLoopbackHost(hostname: string): boolean {
+  return hostname === 'localhost' || hostname.endsWith('.localhost') || hostname === '[::1]' || /^127(\.\d{1,3}){3}$/.test(hostname);
+}
 
 /**
  * Where the worker sends decrypted requests: the one route it serves
  * (WORKER_CHAT_ROUTE) on the configured server's origin. Fixed by the worker's
  * own configuration, never by a pool's frame, so a pool can't send a prompt
- * anywhere else.
+ * anywhere else. The prompt is decrypted by then, so plaintext HTTP is for a
+ * server on this machine only: one on another machine needs HTTPS.
  */
 export function upstreamChatUrl(baseUrl: string): URL {
   const base = new URL(baseUrl);
   if (base.protocol !== 'http:' && base.protocol !== 'https:') throw new Error(`The local model URL must be http or https, not ${base.protocol}`);
+  if (base.protocol === 'http:' && !isLoopbackHost(base.hostname)) {
+    throw new Error(`The local model URL must use https unless it is on this machine (localhost, 127.0.0.1 or [::1]), not ${base.origin}`);
+  }
   const url = new URL(WORKER_CHAT_ROUTE.path, base);
   if (url.origin !== base.origin) throw new Error('The local model route left the configured server');
   return url;
@@ -213,9 +230,13 @@ export interface PoolWorkerOptions {
   poolCredit?: PoolCreditReader;
   /**
    * Reads what the pool's address holds, to say whether it is a genuine
-   * AntseedColonyPool. Informational: the worker serves either way.
+   * AntseedColonyPool. The worker serves either way, but only a genuine one's
+   * credit (`poolCredit`) counts: under any other contract, or before the check
+   * completes, a payment the contract reports pays for none of its answers.
    */
   poolCode?: PoolCodeReader;
+  /** How often a channel whose buyer requested a timeout close is read again until it ends (default 60 s). */
+  closeRecheckMs?: number;
   /** How long the pool may send nothing (not even a ping) before the worker reconnects (default 45 s). */
   poolSilenceMs?: number;
   /** How long the local model has to start answering (default 5 min), and then to send each next chunk (default 60 s). */
@@ -310,9 +331,18 @@ export class PoolWorker {
   private readonly payments: WorkerPaymentLedger;
   /** Served buyer requests: binding hash → its signed expiry, kept until then so a replay is refused. */
   private readonly served = new Map<string, number>();
-  /** The pool address whose code was checked (or is being checked), and what it holds. */
+  /** The pool address whose code was checked (or is being checked), what it holds, and the check (null when it failed). */
   private codeCheckedPool: string | null = null;
   private poolCodeState: PoolCode | null = null;
+  private codeCheck: Promise<PoolCode | null> | null = null;
+  /**
+   * Answers sent whole and waiting on the pool's word that the buyer took them
+   * (`delivered`) or not (`cancel`, or the connection closing): dispatch ID →
+   * the connection it came in on and how to settle it.
+   */
+  private readonly undelivered = new Map<string, { ws: WebSocket | null; settle: (delivered: boolean) => void }>();
+  /** Channels whose buyer requested a timeout close, read again until they end. */
+  private readonly closing = new Map<string, ReturnType<typeof setInterval>>();
   private readonly upstreamUrl: URL;
 
   constructor(opts: PoolWorkerOptions) {
@@ -345,6 +375,8 @@ export class PoolWorker {
     if (this.reconnectTimer) clearTimeout(this.reconnectTimer);
     this.reconnectTimer = null;
     for (const controller of this.active.values()) controller.abort();
+    for (const timer of this.closing.values()) clearInterval(timer);
+    this.closing.clear();
     this.ws?.close(1000, 'worker stopping');
   }
 
@@ -383,6 +415,8 @@ export class PoolWorker {
       this.welcome = null;
       // Requests release their slots as they unwind; their answers can't reach the next connection.
       for (const controller of this.active.values()) controller.abort();
+      // Nor can the pool say any more whether the buyer took an answer it holds: cut off, not owed.
+      for (const [id, pending] of this.undelivered) if (pending.ws === ws) this.settleDelivery(id, false);
       if (this.stopped) return;
       this.log(`disconnected (${code}${reason.length ? ` ${reason.toString()}` : ''}); retrying in ${Math.round(this.backoffMs / 1000)}s`);
       this.reconnectTimer = setTimeout(() => this.connect(), this.backoffMs);
@@ -427,6 +461,10 @@ export class PoolWorker {
         return;
       case 'cancel':
         this.active.get(frame.id)?.abort();
+        this.settleDelivery(frame.id, false);
+        return;
+      case 'delivered':
+        this.settleDelivery(frame.id, true);
         return;
       case 'error':
         this.log(`pool error: ${frame.message}`);
@@ -494,12 +532,8 @@ export class PoolWorker {
         this.channelOwners.set(`${seller}|${channel}`, buyer);
         return { deposit: result === true ? null : result.deposit };
       }
-      if (result === 'closed' || result === 'closing') {
-        // It never serves again, so its account can go: no old payment can be replayed on it.
-        const trusted = this.payments.forget(channel);
-        // Once it closed, only the buyer's signed payment can still add to the pool's credit there.
-        if (result === 'closed' && trusted > 0n) void this.checkClosedChannel(channel, trusted);
-      }
+      if (result === 'closed') this.channelEnded(channel);
+      else if (result === 'closing') this.watchClose(channel, buyer, seller);
       if (result === false || result === 'closed' || result === 'closing') {
         if (this.refusedChannels.size >= MAX_CACHED_CHANNELS) this.refusedChannels.clear();
         this.refusedChannels.add(`${seller}|${channel}|${buyer}`);
@@ -514,26 +548,83 @@ export class PoolWorker {
   /**
    * Read once per pool address (a contract's code doesn't change) whether it
    * is a genuine AntseedColonyPool, and say so when it isn't. A failed read
-   * is tried again on the next connection.
+   * is tried again by the next request that needs it, or the next connection.
    */
-  private async checkPoolCode(pool: string): Promise<void> {
+  private checkPoolCode(pool: string): Promise<PoolCode | null> {
     const read = this.opts.poolCode;
-    if (!read || this.codeCheckedPool === pool.toLowerCase()) return;
-    this.codeCheckedPool = pool.toLowerCase();
+    if (!read) return Promise.resolve(null);
+    const key = pool.toLowerCase();
+    if (this.codeCheckedPool === key && this.codeCheck) return this.codeCheck;
+    this.codeCheckedPool = key;
     this.poolCodeState = null;
+    this.codeCheck = this.readPoolCode(pool, read);
+    return this.codeCheck;
+  }
+
+  private async readPoolCode(pool: string, read: PoolCodeReader): Promise<PoolCode | null> {
+    const key = pool.toLowerCase();
     try {
       const code = await read(pool);
-      if (this.codeCheckedPool !== pool.toLowerCase()) return;
+      if (this.codeCheckedPool !== key) return code;
       if (code.kind === 'unverified') {
-        this.log(`unverified pool: the contract at ${pool} (code hash ${code.hash}) isn't a known Antseed Colony pool, so what it reports this worker earned may not be paid`);
+        this.log(`unverified pool: the contract at ${pool} (code hash ${code.hash}) isn't a known Antseed Colony pool, so what it reports this worker earned may not be paid, and no payment it reports pays for this worker's answers`);
       } else if (code.kind === 'no-contract') {
         this.log(`pool ${pool} has no pool contract: the seller pays from its own address, backed only by the buyers' signed payments`);
       }
       this.poolCodeState = code;
+      return code;
     } catch (err) {
-      if (this.codeCheckedPool === pool.toLowerCase()) this.codeCheckedPool = null;
+      if (this.codeCheckedPool === key) this.codeCheck = null;
       this.log(`could not read the pool contract at ${pool}: ${err instanceof Error ? err.message : String(err)}`);
+      return null;
     }
+  }
+
+  /** Settle answer `id` once the pool says whether its buyer took it; nothing when none waits. */
+  private settleDelivery(id: string, delivered: boolean): void {
+    const pending = this.undelivered.get(id);
+    if (!pending) return;
+    this.undelivered.delete(id);
+    pending.settle(delivered);
+  }
+
+  /** A channel this worker served on ended: forget its account, and check the pool's final credit against it. */
+  private channelEnded(channel: string): void {
+    const timer = this.closing.get(channel);
+    if (timer) clearInterval(timer);
+    this.closing.delete(channel);
+    // It never serves again, so its account can go: no old payment can be replayed on it.
+    const trusted = this.payments.forget(channel);
+    // Once it ended, only the buyer's signed payment can still add to the pool's credit there.
+    if (trusted > 0n) void this.checkClosedChannel(channel, trusted);
+  }
+
+  /**
+   * `channel`'s buyer requested a timeout close: it serves nothing more, but
+   * its account stays until the channel ends (the buyer withdraws, or the
+   * seller closes it), so the final credit check runs against it then. Read
+   * again every `closeRecheckMs` until it does.
+   */
+  private watchClose(channel: string, buyer: string, seller: string): void {
+    const verifier = this.opts.channelVerifier;
+    if (this.closing.has(channel)) return;
+    if (!verifier || this.closing.size >= MAX_CLOSING) {
+      this.channelEnded(channel);
+      return;
+    }
+    this.payments.closing(channel);
+    const giveUpAt = Date.now() + CLOSE_WATCH_MAX_MS;
+    let reading = false;
+    const timer = setInterval(() => {
+      if (reading) return;
+      reading = true;
+      verifier(channel, buyer, seller).then(
+        (result) => { if (result !== 'closing' || Date.now() >= giveUpAt) this.channelEnded(channel); },
+        () => { if (Date.now() >= giveUpAt) this.channelEnded(channel); },
+      ).finally(() => { reading = false; });
+    }, this.opts.closeRecheckMs ?? DEFAULT_CLOSE_RECHECK_MS);
+    timer.unref();
+    this.closing.set(channel, timer);
   }
 
   /**
@@ -586,7 +677,7 @@ export class PoolWorker {
     const controller = new AbortController();
     this.active.set(frame.id, controller);
     try {
-      await this.run(frame, controller.signal, send);
+      await this.run(frame, controller.signal, send, ws);
     } catch (err) {
       fail(controller.signal.aborted ? 'cancelled' : err instanceof Error ? err.message : String(err));
     } finally {
@@ -594,7 +685,7 @@ export class PoolWorker {
     }
   }
 
-  private async run(frame: RequestFrame, signal: AbortSignal, send: (out: WorkerFrame) => boolean): Promise<void> {
+  private async run(frame: RequestFrame, signal: AbortSignal, send: (out: WorkerFrame) => boolean, ws: WebSocket | null): Promise<void> {
     // The worker serves one route, and the request AAD binds it: nothing else is even decrypted.
     if (frame.method !== WORKER_CHAT_ROUTE.method || frame.path !== WORKER_CHAT_ROUTE.path) throw new Error('Unsupported route');
     const sealedBody = decodeBody(frame.body);
@@ -631,14 +722,23 @@ export class PoolWorker {
       answered = await this.serveOpened(frame, inspected, bound, signal, send, progress);
     } finally {
       if (owed) {
-        if (answered) this.payments.served(owed.channel, answerCostUsdc(usageCounts(answered), owed.price));
+        const { channel } = owed;
+        if (answered && !signal.aborted) {
+          // The pool took it whole, but the buyer may not have yet: owed once the pool
+          // says the buyer took its end, cut off when it cancels it first.
+          const cost = answerCostUsdc(usageCounts(answered), owed.price);
+          this.undelivered.set(frame.id, {
+            ws,
+            settle: (delivered) => { if (delivered) this.payments.served(channel, cost); else this.payments.interrupted(channel); },
+          });
+        }
         // Output sent and then cut off (cancelled, failed, or the pool connection
         // dropped): the buyer can't verify, so never pays for, an answer without
         // its end, yet may hold most of it. Not owed, but counted, so cancelling
         // each answer before it completes gets only a few (MAX_INTERRUPTED_ANSWERS).
-        else if ((progress.output && !progress.whole) || progress.unmetered) this.payments.interrupted(owed.channel);
+        else if (answered || (progress.output && !progress.whole) || progress.unmetered) this.payments.interrupted(channel);
         // Nothing reached the pool: nothing to pay for.
-        else this.payments.released(owed.channel);
+        else this.payments.released(channel);
       }
     }
   }
@@ -684,7 +784,10 @@ export class PoolWorker {
    * attribution the pool may never pay must not clear this worker's unpaid
    * answers. Without a reader, or when the pool is no contract (a seller paying
    * workers from its own address), there is nothing on-chain to check and the
-   * signed attribution stands.
+   * signed attribution stands. A contract's figures count only once its code
+   * is a genuine AntseedColonyPool's (poolCode): any other contract may report
+   * credit it never pays, so under one the payment pays for nothing, and until
+   * the check completes the request is refused (retryable).
    */
   private async redeemable(channel: string, paid: { attributed: bigint; cumulative: bigint }): Promise<{ attributed: bigint; cumulative: bigint }> {
     const read = this.opts.poolCredit;
@@ -698,6 +801,16 @@ export class PoolWorker {
       throw new Error("Could not read the pool's settlement for this channel; retry shortly");
     }
     if (!credit) return paid;
+    // Without a code reader nothing tells the contract from a genuine pool.
+    const code = this.opts.poolCode
+      ? await withTimeout(this.checkPoolCode(pool), this.opts.channelWaitMs ?? DEFAULT_CHANNEL_WAIT_MS).catch(() => null)
+      : null;
+    if (this.opts.poolCode && !code) {
+      // Read again by the next request.
+      if (this.codeCheckedPool === pool.toLowerCase()) this.codeCheck = null;
+      throw new Error("Could not check the pool's contract; retry shortly");
+    }
+    if (code?.kind !== 'verified') return { attributed: 0n, cumulative: paid.cumulative };
     if (this.payments.reconcile(channel, credit.settled, credit.credited, credit.held ?? 0n)) {
       this.log(`the pool can pay this worker less on channel ${channel.slice(0, 18)}… than the buyer signed; those answers are owed again`);
     }

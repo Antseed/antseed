@@ -13,9 +13,10 @@ enum AntseedColonyPoolCode {
 }
 
 /// What the pool address a Mac joined holds on-chain. The worker reads its credit from that address, so
-/// only a recognized AntseedColonyPool is known to pay what it reports. Serving goes on either way: a pool
-/// with no contract (a seller paying workers from its own address) is a documented setup, and a pool
-/// contract deployed after this app is not necessarily a bad one.
+/// only a recognized AntseedColonyPool is known to pay what it reports, and only its figures count
+/// (`creditCounts`). Serving goes on either way: a pool with no contract (a seller paying workers from its
+/// own address) is a documented setup, and a pool contract deployed after this app is not necessarily a
+/// bad one.
 enum PoolCode: Equatable {
     case checking
     /// A recognized AntseedColonyPool.
@@ -47,6 +48,17 @@ enum PoolCode: Equatable {
         }
     }
 
+    /// Whether credit figures read from the pool address may clear this Mac's unpaid answers: true for a
+    /// recognized pool, false for any other contract (it can report credit it never pays), nil while that
+    /// isn't known yet (still checking, or the read failed).
+    var creditCounts: Bool? {
+        switch self {
+        case .verified: true
+        case .unverified, .noContract: false
+        case .checking, .unreadable: nil
+        }
+    }
+
     /// Whether the notice is a warning (amber) rather than information.
     var isWarning: Bool {
         if case .unverified = self { return true }
@@ -70,7 +82,8 @@ final class PoolCodeCheck: ObservableObject {
     @Published private(set) var state: PoolCode?
     private let read: (String) async throws -> PoolCode
     private let retryAfter: Duration
-    private var pool: String?
+    /// The pool address `state` is about.
+    private(set) var pool: String?
     private var task: Task<Void, Never>?
     private var subscription: AnyCancellable?
 
@@ -92,6 +105,17 @@ final class PoolCodeCheck: ObservableObject {
             async let chainId = chain.chainId()
             return PoolCode.verdict(code: try await code, chainId: try await chainId)
         }
+    }
+
+    /// What `pool` holds, waiting up to `timeout` for a check still running; nil when `pool` isn't the
+    /// address checked, or nothing is known by then.
+    func verdict(for pool: String, within timeout: Duration = .seconds(5)) async -> PoolCode? {
+        let deadline = ContinuousClock.now + timeout
+        while self.pool?.lowercased() == pool.lowercased(), state == .checking, ContinuousClock.now < deadline {
+            try? await Task.sleep(for: .milliseconds(100))
+        }
+        guard self.pool?.lowercased() == pool.lowercased(), let state, state != .checking else { return nil }
+        return state
     }
 
     private func check(_ pool: String?) {

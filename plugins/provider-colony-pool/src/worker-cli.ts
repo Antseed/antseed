@@ -21,7 +21,8 @@ Options:
   --services <list>     Services to serve, each optionally mapped to a local model name
   --models <list>       The model each service runs, as service=repo@revision with a
                         pinned revision; reported to the pool, which may require it
-  --base-url <url>      Local model server (default http://127.0.0.1:8080)
+  --base-url <url>      Local model server (default http://127.0.0.1:8080); one on
+                        another machine needs https, since it gets decrypted prompts
   --concurrency <n>     Requests to run at once (default 1)
   --key-file <path>     Worker key; created on first run (default ~/.antseed-worker/key).
                         The encryption key is kept next to it as <path>.p256, and

@@ -292,12 +292,143 @@ final class WorkerPaymentTests: XCTestCase {
         // The pool settles 1 more for another worker's tail, which draws all the held value: that payment
         // can now redeem only 9, though it is still ahead of the settlement.
         XCTAssertTrue(ledger.reconcile(channel: channel, settled: 100_001, credited: 0, held: 0))
-        // The earlier answers are owed again: with the third unpaid, no fourth runs.
+        // Both earlier answers are owed again, each on its own: with the third, three are unpaid and no fourth runs.
         let drawn = WorkerPayment.redeemable(attributed: 18_000, cumulative: 100_010, settled: 100_001, credited: 0, held: 0)
         XCTAssertEqual(ledger.admit(channel: channel, attributed: drawn, cumulative: 100_010),
-                       "Payment for this worker's earlier answers on this channel has not arrived (2 unpaid); retry once it is signed")
+                       "Payment for this worker's earlier answers on this channel has not arrived (3 unpaid); retry once it is signed")
         // A payment that covers all three serves again.
         XCTAssertNil(ledger.admit(channel: channel, attributed: 27_000, cumulative: 127_001))
+    }
+
+    @MainActor
+    func testOwesAgainEachAnswerWhoseProvisionalCreditASettlementReversesFromTheSameVectorsAsTheNodeWorker() {
+        // (answer costs, each paid by the next request's auth; what the settlement past them credited; answers
+        // owed again): worker-payment.test.ts has the same table.
+        let vectors: [([UInt64], UInt64, Int)] = [
+            ([9_000, 9_000], 0, 2),
+            ([9_000, 9_000], 8_999, 2),
+            ([9_000, 9_000], 9_000, 1),
+            ([9_000, 9_000], 9_001, 1),
+            ([9_000, 9_000], 18_000, 0),
+            ([5_000, 7_000, 9_000], 0, 3),
+            ([5_000, 7_000, 9_000], 5_000, 2),
+            ([5_000, 7_000, 9_000], 12_000, 1),
+        ]
+        for (costs, credited, reopened) in vectors {
+            let ledger = WorkerPaymentLedger()
+            var paid: UInt64 = 0
+            for cost in costs {
+                XCTAssertNil(ledger.admit(channel: channel, attributed: paid, cumulative: 1_000 + paid))
+                ledger.served(channel: channel, cost: cost)
+                paid += cost
+            }
+            XCTAssertNil(ledger.admit(channel: channel, attributed: paid, cumulative: 1_000 + paid))
+            ledger.released(channel: channel)
+            // Settled past every payment, crediting this worker `credited`.
+            XCTAssertEqual(ledger.reconcile(channel: channel, settled: 2_000 + paid, credited: credited), credited < paid)
+            var admitted = 0
+            while admitted <= WorkerPayment.maxUnpaidAnswers, ledger.admit(channel: channel, attributed: credited, cumulative: 2_000 + paid) == nil {
+                admitted += 1
+            }
+            XCTAssertEqual(admitted, max(0, WorkerPayment.maxUnpaidAnswers - reopened), "\(costs) credited \(credited)")
+        }
+    }
+
+    @MainActor
+    func testReversesProvisionalCreditForTwoAnswersPaidByOneAuthIntoTwoUnpaidAnswersLeavingNoSlot() {
+        let ledger = WorkerPaymentLedger()
+        for _ in 0..<2 {
+            XCTAssertNil(ledger.admit(channel: channel, attributed: 0, cumulative: 1_000))
+            ledger.served(channel: channel, cost: 9_000)
+        }
+        // One auth pays both; the request it came with delivers nothing.
+        XCTAssertNil(ledger.admit(channel: channel, attributed: 18_000, cumulative: 19_000))
+        ledger.released(channel: channel)
+        // The pool settles past it without crediting this worker: both answers are owed again, not one.
+        XCTAssertTrue(ledger.reconcile(channel: channel, settled: 19_000, credited: 0))
+        XCTAssertEqual(ledger.admit(channel: channel, attributed: 0, cumulative: 19_000),
+                       "Payment for this worker's earlier answers on this channel has not arrived (2 unpaid); retry once it is signed")
+    }
+
+    @MainActor
+    func testNeverReopensAnswersThePoolContractAlreadyCredited() {
+        let file = FileManager.default.temporaryDirectory.appendingPathComponent("payments-\(UUID().uuidString).json")
+        defer { try? FileManager.default.removeItem(at: file) }
+        let ledger = WorkerPaymentLedger(file: file)
+        XCTAssertNil(ledger.admit(channel: channel, attributed: 0, cumulative: 1_000))
+        ledger.served(channel: channel, cost: 9_000)
+        XCTAssertNil(ledger.admit(channel: channel, attributed: 9_000, cumulative: 10_000))
+        ledger.served(channel: channel, cost: 9_000)
+        // The first answer is credited on-chain: final.
+        XCTAssertFalse(ledger.reconcile(channel: channel, settled: 10_000, credited: 9_000))
+        XCTAssertNil(ledger.admit(channel: channel, attributed: 18_000, cumulative: 19_000))
+        ledger.released(channel: channel)
+        // A later settlement credits nothing more: only the second answer is owed again, so one slot is left.
+        let restarted = WorkerPaymentLedger(file: file)
+        XCTAssertTrue(restarted.reconcile(channel: channel, settled: 19_000, credited: 9_000))
+        XCTAssertNil(restarted.admit(channel: channel, attributed: 9_000, cumulative: 19_000))
+        XCTAssertNotNil(restarted.admit(channel: channel, attributed: 9_000, cumulative: 19_000))
+    }
+
+    @MainActor
+    func testKeepsAClosingChannelsAccountRefusingItUntilItIsForgotten() {
+        let ledger = WorkerPaymentLedger()
+        let channelAt = { (i: Int) in "0x" + String(repeating: "0", count: 64 - String(i, radix: 16).count) + String(i, radix: 16) }
+        XCTAssertNil(ledger.admit(channel: channelAt(0), attributed: 9_000))
+        ledger.served(channel: channelAt(0), cost: 9_000)
+        ledger.closing(channel: channelAt(0))
+        XCTAssertEqual(ledger.admit(channel: channelAt(0), attributed: 9_000), "This channel's buyer requested its close; it takes no more requests")
+        // Never evicted for room while its close is pending.
+        for i in 1...10_000 {
+            XCTAssertNil(ledger.admit(channel: channelAt(i), attributed: 0))
+            ledger.released(channel: channelAt(i))
+        }
+        XCTAssertEqual(ledger.forget(channel: channelAt(0)), 9_000)
+    }
+
+    @MainActor
+    func testOwesAnAnswerOnlyOnceThePoolSaysItsBuyerTookItCountingItAsRunningUntilThen() {
+        let ledger = WorkerPaymentLedger()
+        let deliveries = AnswerDeliveries(ledger: ledger)
+        for id in ["w1", "w2"] {
+            XCTAssertNil(ledger.admit(channel: channel, attributed: 0))
+            deliveries.sent(id, channel: channel, cost: 9_000)
+        }
+        // Both are still on their way to the buyer: no third runs meanwhile.
+        XCTAssertEqual(ledger.admit(channel: channel, attributed: 0),
+                       "Payment for this worker's earlier answers on this channel has not arrived (0 unpaid); retry once it is signed")
+        deliveries.delivered("w1", running: false)
+        deliveries.delivered("w2", running: false)
+        XCTAssertEqual(ledger.admit(channel: channel, attributed: 0),
+                       "Payment for this worker's earlier answers on this channel has not arrived (2 unpaid); retry once it is signed")
+        // Word that arrives while the request is still finishing settles it once it is registered.
+        XCTAssertNil(ledger.admit(channel: channel, attributed: 18_000))
+        deliveries.delivered("w3", running: true)
+        deliveries.sent("w3", channel: channel, cost: 9_000)
+        XCTAssertNil(ledger.admit(channel: channel, attributed: 18_000))
+        XCTAssertNotNil(ledger.admit(channel: channel, attributed: 18_000))
+    }
+
+    @MainActor
+    func testNeverOwesAnAnswerThePoolCancelsBeforeTheBuyerTookItsEnd() {
+        var now = Date(timeIntervalSince1970: 1_000_000)
+        let ledger = WorkerPaymentLedger(now: { now })
+        let deliveries = AnswerDeliveries(ledger: ledger)
+        // The Mac sends its whole answer, the buyer's write is still pending, and the buyer disconnects: the pool cancels it.
+        XCTAssertNil(ledger.admit(channel: channel, attributed: 0))
+        deliveries.sent("m1", channel: channel, cost: 9_000)
+        deliveries.cancelled("m1")
+        // Or the pool connection ends before the pool could say.
+        XCTAssertNil(ledger.admit(channel: channel, attributed: 0))
+        deliveries.sent("m2", channel: channel, cost: 9_000)
+        deliveries.connectionEnded()
+        // Counted as cut off (the buyer may hold most of it), never as unpaid answers the buyer would have to pay for.
+        XCTAssertEqual(ledger.admit(channel: channel, attributed: 0)?.contains("cut off recently"), true)
+        // A late word changes nothing.
+        deliveries.delivered("m1", running: false)
+        now = now.addingTimeInterval(WorkerPayment.interruptedWindow)
+        XCTAssertNil(ledger.admit(channel: channel, attributed: 0))
+        XCTAssertNil(ledger.admit(channel: channel, attributed: 0))
     }
 
     func testComputesRedeemableCreditFromTheSameVectorsAsTheNodeWorker() {

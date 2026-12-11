@@ -76,6 +76,18 @@ function routeOf(parsed: unknown): { model: string | null; workers: number } {
   return { model, workers };
 }
 
+
+/**
+ * A worker's estimated share of a charge of `grossUsdc`, as the contracts
+ * compute it: AntseedChannels takes its protocol fee, then the pool its
+ * operator fee (what the worker share leaves), each fee floored and then
+ * subtracted. Batched settlement can still round differently.
+ */
+export function workerEarningUsdc(grossUsdc: bigint, protocolFeeBps: bigint, workerShareBps: bigint): bigint {
+  const net = grossUsdc - (grossUsdc * protocolFeeBps) / 10_000n;
+  return net - (net * (10_000n - workerShareBps)) / 10_000n;
+}
+
 /**
  * Seller-side provider that serves every request from a pool worker. Its
  * announced `services` follow the connected workers, and each paid request
@@ -199,8 +211,7 @@ export class ColonyPoolProvider implements Provider {
       worker,
       ...(charge.service ? { service: charge.service } : {}),
       grossUsdc: charge.costUsdc,
-      // Mirrors the contract: protocol fee first, then the pool's split.
-      workerUsdc: (((charge.costUsdc * (10_000n - this.protocolFeeBps)) / 10_000n) * this.workerShareBps) / 10_000n,
+      workerUsdc: workerEarningUsdc(charge.costUsdc, this.protocolFeeBps, this.workerShareBps),
       inputTokens: charge.inputTokens,
       outputTokens: charge.outputTokens,
       ...(streamMs ? { streamMs } : {}),

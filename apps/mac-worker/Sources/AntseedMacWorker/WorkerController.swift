@@ -156,6 +156,15 @@ final class WorkerController: ObservableObject {
     private var prices: [String: WorkerPayment.Price] = [:]
     /// What each channel's buyer owes this Mac for its answers, and has paid; kept across restarts.
     private lazy var payments = WorkerPaymentLedger(file: config.dataDirectory.appendingPathComponent("payments.json"))
+    /// Answers sent whole, owed once the pool says their buyer took them.
+    private lazy var deliveries = AnswerDeliveries(ledger: payments)
+    /// Channels whose buyer requested a timeout close, read again until they end.
+    private var closingChannels: [String: Task<Void, Never>] = [:]
+    /// How often a closing channel is read again, for how long at most, and how many are watched at once;
+    /// past either it is checked as it stands (the node worker's DEFAULT_CLOSE_RECHECK_MS and the rest).
+    private static let closeRecheck: Duration = .seconds(60)
+    private static let closeWatchLimit: TimeInterval = 24 * 3600
+    private static let maxClosing = 1_000
     /// On-chain channel checks (when an RPC is set), each read bounded so a slow RPC can't hold a request.
     /// Its verdicts are for `verdictsSeller` only: a challenge naming another pool seller starts a fresh one,
     /// whatever happened to the connection in between.
@@ -171,11 +180,10 @@ final class WorkerController: ObservableObject {
                 if self.channelDeposits.count >= 10_000 { self.channelDeposits.removeAll() }
                 self.channelDeposits[channel.lowercased()] = state.deposit
             }
-            if state.closed {
-                // It never serves again, so its account can go: no old payment can be replayed on it.
-                let trusted = self.payments.forget(channel: channel)
-                // Once it ended, only the buyer's signed payment can still add to the pool's credit there.
-                if state.ended, trusted > 0 { Task { await self.checkClosedChannel(channel, trusted: trusted, pool: pool) } }
+            if state.ended {
+                self.channelEnded(channel, pool: pool)
+            } else if state.closed {
+                self.watchClose(channel, buyer: buyer, pool: pool, channels: trusted)
             }
             return state.belongs
         }
@@ -188,6 +196,38 @@ final class WorkerController: ObservableObject {
     }
 
     var address: String { keys.ethereum.address }
+
+    /// A channel this Mac served on ended: forget its account, and check the pool's final credit against it.
+    private func channelEnded(_ channel: String, pool: String) {
+        closingChannels.removeValue(forKey: channel.lowercased())?.cancel()
+        // It never serves again, so its account can go: no old payment can be replayed on it.
+        let trusted = payments.forget(channel: channel)
+        // Once it ended, only the buyer's signed payment can still add to the pool's credit there.
+        if trusted > 0 { Task { await checkClosedChannel(channel, trusted: trusted, pool: pool) } }
+    }
+
+    /// `channel`'s buyer requested a timeout close: it serves nothing more, but its account stays until
+    /// the channel ends (the buyer withdraws, or the seller closes it), so the final credit check runs
+    /// against it then. Read again every `closeRecheck` until it does.
+    private func watchClose(_ channel: String, buyer: String, pool: String, channels: String) {
+        let key = channel.lowercased()
+        guard closingChannels[key] == nil else { return }
+        guard closingChannels.count < Self.maxClosing else { return channelEnded(channel, pool: pool) }
+        payments.closing(channel: channel)
+        let giveUpAt = Date().addingTimeInterval(Self.closeWatchLimit)
+        let rpcURLs = config.rpcURLs
+        closingChannels[key] = Task { [weak self] in
+            while !Task.isCancelled {
+                try? await Task.sleep(for: Self.closeRecheck)
+                guard !Task.isCancelled, let self else { return }
+                let state = try? await Chain(rpcURLs: rpcURLs, timeout: 2).channelState(channel: channel, buyer: buyer, pool: pool, channels: channels)
+                if state?.ended == true || Date() >= giveUpAt {
+                    self.channelEnded(channel, pool: pool)
+                    return
+                }
+            }
+        }
+    }
 
     private func log(_ line: String) {
         Self.append(line, to: config.logFile)
@@ -649,6 +689,7 @@ final class WorkerController: ObservableObject {
         reconnectTask = nil
         for task in active.values { task.cancel() }
         active.removeAll()
+        deliveries.connectionEnded()
         let previous = socket
         socket = nil
         previous?.cancel(with: .goingAway, reason: nil)
@@ -720,6 +761,8 @@ final class WorkerController: ObservableObject {
     private func reconnect() {
         for task in active.values { task.cancel() }
         active.removeAll()
+        // The pool can't say any more whether the buyer took an answer it holds: cut off, not owed.
+        deliveries.connectionEnded()
         socket = nil
         status = .connecting
         let delay = backoff
@@ -777,6 +820,8 @@ final class WorkerController: ObservableObject {
                 verdictsSeller = seller.lowercased()
             }
             poolSeller = seller
+            // Checked from the start, not only once the window shows it: buyers' payments wait on it.
+            _ = poolCode
             guard refreshProtection() else { socket?.cancel(with: .goingAway, reason: nil); return }
             do {
                 let keyHex = keys.encryptionKeyHex
@@ -834,7 +879,12 @@ final class WorkerController: ObservableObject {
                 send(["t": "attestation", "attestation": attestation])
             }
         case "cancel":
-            if let id = frame["id"] as? String { active.removeValue(forKey: id)?.cancel() }
+            if let id = frame["id"] as? String {
+                active.removeValue(forKey: id)?.cancel()
+                deliveries.cancelled(id)
+            }
+        case "delivered":
+            if let id = frame["id"] as? String { deliveries.delivered(id, running: active[id] != nil) }
         case "stats":
             if let stats = frame["stats"] as? [String: Any] { apply(stats) }
         case "error":
@@ -923,26 +973,41 @@ final class WorkerController: ObservableObject {
     /// showed this Mac can no longer be paid in full (the channel settled past it
     /// crediting less, or another worker drew the held value it counted on), the
     /// answers it covered are owed again (WorkerPaymentLedger.reconcile). When
-    /// the read fails it returns nil and the request is refused (retryable):
-    /// attribution the pool may never pay must not clear this Mac's unpaid
-    /// answers. A pool that is no contract (a seller paying workers from its own
-    /// address) has nothing on-chain to check, so the signed attribution stands.
-    private func redeemable(channel: String, paid: (attributed: UInt64, cumulative: UInt64)) async -> (attributed: UInt64, cumulative: UInt64)? {
+    /// the read fails the request is refused (retryable): attribution the pool
+    /// may never pay must not clear this Mac's unpaid answers. A pool that is no
+    /// contract (a seller paying workers from its own address) has nothing
+    /// on-chain to check, so the signed attribution stands. A contract's figures
+    /// count only once its code is a recognized AntseedColonyPool's (PoolCode):
+    /// any other contract may report credit it never pays, so under one the
+    /// payment pays for nothing, and until the check completes the request is
+    /// refused (retryable). Returns why it is refused, or what the payment counts for.
+    private func redeemable(channel: String, paid: (attributed: UInt64, cumulative: UInt64)) async -> Result<(attributed: UInt64, cumulative: UInt64), Refusal> {
         let rpcURLs = config.rpcURLs
-        guard !rpcURLs.isEmpty, let pool = poolSeller else { return paid }
+        guard !rpcURLs.isEmpty, let pool = poolSeller else { return .success(paid) }
         let read: (settled: UInt64, credited: UInt64, held: UInt64)?
         do {
             read = try await Chain(rpcURLs: rpcURLs, timeout: 2).poolCredit(channel: channel, worker: address, pool: pool)
         } catch {
             log("could not read the pool's credit on channel \(channel.prefix(18))…: \(error.localizedDescription)")
-            return nil
+            return .failure(Refusal("Could not read the pool's settlement for this channel; retry shortly"))
         }
-        guard let credit = read else { return paid }
+        guard let credit = read else { return .success(paid) }
+        switch await poolCode.verdict(for: pool)?.creditCounts {
+        case true?: break
+        case false?: return .success((0, paid.cumulative))
+        case nil: return .failure(Refusal("Could not check the pool's contract; retry shortly"))
+        }
         if payments.reconcile(channel: channel, settled: credit.settled, credited: credit.credited, held: credit.held) {
             log("the pool can pay this Mac less on channel \(channel.prefix(18))… than the buyer signed; those answers are owed again")
         }
-        return (WorkerPayment.redeemable(attributed: paid.attributed, cumulative: paid.cumulative,
-                                         settled: credit.settled, credited: credit.credited, held: credit.held), paid.cumulative)
+        return .success((WorkerPayment.redeemable(attributed: paid.attributed, cumulative: paid.cumulative,
+                                                  settled: credit.settled, credited: credit.credited, held: credit.held), paid.cumulative))
+    }
+
+    /// Why a request is refused, retryably.
+    struct Refusal: Error {
+        let message: String
+        init(_ message: String) { self.message = message }
     }
 
     private func serve(_ frame: [String: Any], id: String) async {
@@ -976,9 +1041,11 @@ final class WorkerController: ObservableObject {
         defer {
             let cutOff = sentOutput.remove(id) != nil
             if let owed {
-                if let answered {
-                    payments.served(channel: owed.channel, cost: WorkerPayment.cost(promptTokens: answered.promptTokens, completionTokens: answered.completionTokens, price: owed.price))
-                } else if cutOff {
+                if let answered, !Task.isCancelled {
+                    // The pool took it whole, but the buyer may not have yet: owed once the pool says the
+                    // buyer took its end, cut off when it cancels it first.
+                    deliveries.sent(id, channel: owed.channel, cost: WorkerPayment.cost(promptTokens: answered.promptTokens, completionTokens: answered.completionTokens, price: owed.price))
+                } else if answered != nil || cutOff {
                     // Output sent and then cut off (cancelled, failed, or the pool connection
                     // dropped): not owed, since the buyer never pays for an answer without its end,
                     // but counted, so cancelling each answer before it completes gets only a few.
@@ -988,6 +1055,7 @@ final class WorkerController: ObservableObject {
                     payments.released(channel: owed.channel)
                 }
             }
+            deliveries.finished(id)
         }
         // Pool checks are bounded by size here, before the body is even decrypted.
         var full = false
@@ -999,8 +1067,10 @@ final class WorkerController: ObservableObject {
                 return fail(id, "The pool declared no price for \(sealed.model), so this worker can't check it is paid")
             }
             // Paid before served: the buyer's signed payments must cover this Mac's earlier answers on the channel.
-            guard let paid = await redeemable(channel: channel, paid: attributed(sealed, channel: channel, buyer: buyer)) else {
-                return fail(id, "Could not read the pool's settlement for this channel; retry shortly")
+            let paid: (attributed: UInt64, cumulative: UInt64)
+            switch await redeemable(channel: channel, paid: attributed(sealed, channel: channel, buyer: buyer)) {
+            case .success(let counted): paid = counted
+            case .failure(let refusal): return fail(id, refusal.message)
             }
             if let refused = payments.admit(channel: channel, attributed: paid.attributed, cumulative: paid.cumulative) {
                 return fail(id, refused)

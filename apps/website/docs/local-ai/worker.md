@@ -33,7 +33,7 @@ On first run the worker creates its key in `~/.antseed-worker/key`. That key's a
 | `--pool <url>` | The pool's WebSocket address |
 | `--services <list>` | Services to serve, each optionally mapped to a local model name |
 | `--models <list>` | The model each service runs, as `service=repo@revision` with a pinned revision. Pools that pin a model route a service only to workers that report it |
-| `--base-url <url>` | Your local model server (default `http://127.0.0.1:8080`) |
+| `--base-url <url>` | Your local model server (default `http://127.0.0.1:8080`). A server on another machine needs `https`, since it receives decrypted prompts |
 | `--concurrency <n>` | Requests to run at once (default 1) |
 | `--key-file <path>` | Worker key (default `~/.antseed-worker/key`). The encryption key is kept next to it as `<path>.p256`, and each channel's account as `<path>.payments.json` |
 | `--rpc-url <url>` | RPC the worker checks each request's channel on (default: the chain's public RPC). Requests whose channel can't be checked are refused |

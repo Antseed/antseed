@@ -219,9 +219,11 @@ enum WorkerPayment {
 }
 
 /// What each channel owes this worker for its answers, and has paid. `admit`
-/// before serving, then `served` with the answer's cost, or `released` when no
-/// answer reached the buyer. With a file, every change is saved there, so a
-/// restarted app resumes each channel where it was.
+/// before serving, then `served` with the answer's cost once the pool says its
+/// buyer took the whole answer, `interrupted` when it was cut off after some of
+/// it was sent (the pool cancelling it before the buyer took its end included),
+/// or `released` when no answer reached the buyer. With a file, every change is
+/// saved there, so a restarted app resumes each channel where it was.
 ///
 /// Signed attribution is trusted until settlement shows otherwise: the pool
 /// contract credits workers from the auth the pool settles, which may not be
@@ -244,14 +246,21 @@ final class WorkerPaymentLedger {
         var owed: [UInt64] = []
         /// Cost of every answer served before `owed`.
         var settledCost: UInt64 = 0
+        /// The cost of each answer at the end of `settledCost` that a signed payment covers but the pool
+        /// contract has yet to credit, oldest first.
+        var provisional: [UInt64]? = nil
         /// Signed payments not yet seen settled, each attributing more than the last.
         var checkpoints: [Checkpoint] = []
         /// When each recent answer was cut off after some of it was sent (unix seconds), oldest first.
         var interrupted: [Double]? = nil
-        /// Requests admitted and still running (never saved: none survive a restart).
+        /// Requests admitted and still running, an answer waiting on the pool's word that its buyer took it
+        /// included (never saved: none survive a restart).
         var running = 0
+        /// Its buyer requested a timeout close: it takes no more requests, and is kept until the channel
+        /// ends (never saved: the close is noticed again on the channel's next read).
+        var closing = false
 
-        enum CodingKeys: String, CodingKey { case paid, owed, settledCost, checkpoints, interrupted }
+        enum CodingKeys: String, CodingKey { case paid, owed, settledCost, provisional, checkpoints, interrupted }
     }
 
     private struct Snapshot: Codable {
@@ -261,6 +270,10 @@ final class WorkerPaymentLedger {
 
     private static let maxChannels = 10_000
     private static let maxCheckpoints = 16
+    /// Answers per channel a payment covers before the pool contract credits them, kept one by one so a
+    /// settlement crediting less owes each again on its own; past this many the oldest count as covered
+    /// in one sum, as answers served before the worker remembered the channel do (MAX_PROVISIONAL_ANSWERS).
+    private static let maxProvisional = 64
     private let file: URL?
     private let now: () -> Date
     private var accounts: [String: Account] = [:]
@@ -294,18 +307,26 @@ final class WorkerPaymentLedger {
         }
         order.append(key)
         defer { save() }
+        guard !account.closing else {
+            accounts[key] = account
+            return "This channel's buyer requested its close; it takes no more requests"
+        }
         if attributed > account.paid {
             account.paid = attributed
             account.checkpoints.append(Checkpoint(cumulative: cumulative, attributed: attributed))
             if account.checkpoints.count > Self.maxCheckpoints { account.checkpoints.removeFirst() }
         }
-        // Answers paid for leave `owed`, oldest first.
+        // Answers paid for leave `owed`, oldest first, and stay provisional until the pool credits them.
+        var provisional = account.provisional ?? []
         while let first = account.owed.first {
             let (settled, overflow) = account.settledCost.addingReportingOverflow(first)
             guard !overflow, settled <= account.paid else { break }
             account.settledCost = settled
             account.owed.removeFirst()
+            provisional.append(first)
+            if provisional.count > Self.maxProvisional { provisional.removeFirst() }
         }
+        account.provisional = provisional
         guard account.owed.count + account.running + 1 <= WorkerPayment.maxUnpaidAnswers else {
             accounts[key] = account
             return "Payment for this worker's earlier answers on this channel has not arrived (\(account.owed.count) unpaid); retry once it is signed"
@@ -348,7 +369,14 @@ final class WorkerPaymentLedger {
         save()
     }
 
-    /// Forget `channel`: it closed on-chain, so it never gets another request to replay a payment on.
+    /// `channel`'s buyer requested a timeout close: it takes no more requests, but its account stays (never
+    /// evicted) until `forget`, once the channel ended, so its final credit can still be checked.
+    func closing(channel: String) {
+        let key = channel.lowercased()
+        accounts[key]?.closing = true
+    }
+
+    /// Forget `channel`: it ended on-chain, so it never gets another request to replay a payment on.
     /// Returns the most a buyer-signed payment there attributed to this worker (0 when none), to
     /// compare with what the pool finally credited it.
     @discardableResult
@@ -396,26 +424,49 @@ final class WorkerPaymentLedger {
             let redeemable = account.checkpoints.map(counted).reduce(credited, max)
             if redeemable < account.paid {
                 account.paid = redeemable
-                // Answers counted paid beyond it are owed again, ahead of the rest.
+                // Answers counted paid beyond it are owed again, each on its own, ahead of the rest,
+                // so they take as many unpaid slots as they did before a payment covered them.
+                var provisional = account.provisional ?? []
+                while account.settledCost > redeemable, let cost = provisional.popLast() {
+                    account.settledCost -= cost
+                    account.owed.insert(cost, at: 0)
+                }
+                account.provisional = provisional
+                // Covered answers whose boundaries it no longer has (served before it remembered the channel).
                 if account.settledCost > redeemable {
                     account.owed.insert(account.settledCost - redeemable, at: 0)
                     account.settledCost = redeemable
                 }
             }
         }
+        // What the contract credited is paid for good: those answers are never owed again.
+        var provisional = account.provisional ?? []
+        // Each is part of `settledCost`, so their sum never exceeds it.
+        let pending = provisional.reduce(UInt64(0)) { sum, cost in
+            let (total, overflow) = sum.addingReportingOverflow(cost)
+            return overflow ? .max : total
+        }
+        var final = account.settledCost - min(account.settledCost, pending)
+        while let first = provisional.first {
+            let (covered, overflow) = final.addingReportingOverflow(first)
+            guard !overflow, covered <= credited else { break }
+            final = covered
+            provisional.removeFirst()
+        }
+        account.provisional = provisional
         accounts[key] = account
         save()
         return short
     }
 
-    /// Drop the least recently used account with nothing running. A buyer's last
+    /// Drop the least recently used account with nothing running and no close pending. A buyer's last
     /// answer on a channel stays owed until a payment the worker never sees, so an
     /// idle account may still list it; dropping it forgives at most the answers a
     /// channel may run ahead, as a fresh channel would get anyway, and a forgotten
     /// channel's payment never pays for new answers (see admit).
     private func evictOne() -> Bool {
         guard let index = order.firstIndex(where: { key in
-            accounts[key].map { $0.running == 0 } ?? true
+            accounts[key].map { $0.running == 0 && !$0.closing } ?? true
         }) else { return false }
         accounts.removeValue(forKey: order.remove(at: index))
         return true
@@ -428,5 +479,59 @@ final class WorkerPaymentLedger {
         try? FileManager.default.createDirectory(at: file.deletingLastPathComponent(), withIntermediateDirectories: true)
         try? data.write(to: file, options: [.atomic])
         try? FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: file.path)
+    }
+}
+
+/// Answers this Mac sent whole, waiting on the pool's word that the buyer's connection took them
+/// (`delivered`) or not (`cancel`, or the pool connection ending): only on `delivered` is one owed, and
+/// one cancelled first counts as cut off (docs/protocol/colony-pool.md, "Paid before served"). Until
+/// then its request still counts as running in the ledger. The node worker's `undelivered`.
+@MainActor
+final class AnswerDeliveries {
+    private let ledger: WorkerPaymentLedger
+    /// Request id → the channel its answer is owed on, and its cost.
+    private var pending: [String: (channel: String, cost: UInt64)] = [:]
+    /// `delivered` for requests still finishing, settled as soon as their answer is registered.
+    private var early = Set<String>()
+
+    init(ledger: WorkerPaymentLedger) {
+        self.ledger = ledger
+    }
+
+    /// Request `id`'s answer on `channel`, costing `cost`, went to the pool whole.
+    func sent(_ id: String, channel: String, cost: UInt64) {
+        if early.remove(id) != nil {
+            ledger.served(channel: channel, cost: cost)
+        } else {
+            pending[id] = (channel, cost)
+        }
+    }
+
+    /// The pool says request `id`'s buyer took its whole answer. `running`: the request is still finishing,
+    /// so its answer may be registered just after.
+    func delivered(_ id: String, running: Bool) {
+        if let answer = pending.removeValue(forKey: id) {
+            ledger.served(channel: answer.channel, cost: answer.cost)
+        } else if running {
+            early.insert(id)
+        }
+    }
+
+    /// The pool cancelled request `id`: an answer still waiting never reached its buyer whole.
+    func cancelled(_ id: String) {
+        early.remove(id)
+        if let answer = pending.removeValue(forKey: id) { ledger.interrupted(channel: answer.channel) }
+    }
+
+    /// Request `id` finished without an answer to register.
+    func finished(_ id: String) {
+        early.remove(id)
+    }
+
+    /// The pool connection ended: no answer still waiting can be confirmed any more.
+    func connectionEnded() {
+        for answer in pending.values { ledger.interrupted(channel: answer.channel) }
+        pending.removeAll()
+        early.removeAll()
     }
 }

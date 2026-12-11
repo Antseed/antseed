@@ -87,6 +87,17 @@ export interface CancelFrame {
   id: string;
 }
 
+/**
+ * The buyer's connection took the whole answer to dispatch `id`, its end
+ * included: only then is the answer owed. One the pool cancels instead after
+ * the worker's `response-end` (the buyer fell behind or went away) never
+ * reached the buyer whole.
+ */
+export interface DeliveredFrame {
+  t: 'delivered';
+  id: string;
+}
+
 export interface StatsFrame {
   t: 'stats';
   id: string;
@@ -186,7 +197,7 @@ export interface StatsHelloFrame {
   signature: string;
 }
 
-export type PoolFrame = ChallengeFrame | WelcomeFrame | RequestFrame | CancelFrame | StatsFrame | ErrorFrame | AttestFrame;
+export type PoolFrame = ChallengeFrame | WelcomeFrame | RequestFrame | CancelFrame | DeliveredFrame | StatsFrame | ErrorFrame | AttestFrame;
 export type WorkerFrame =
   | HelloFrame
   | ServicesFrame
@@ -280,6 +291,7 @@ const POOL_FRAMES: FrameShapes<PoolFrame> = {
   welcome: { workerId: isString, accepted: isStringArray, rejected: isStringArray, workerShareBps: isNumber, prices: isPrices, models: optional(isStringRecord) },
   request: { id: isString, method: isString, path: isString, headers: isStringRecord, body: isString },
   cancel: { id: isString },
+  delivered: { id: isString },
   stats: { id: isString, stats: isRecord },
   error: { message: isString },
   attest: { nonce: isString },

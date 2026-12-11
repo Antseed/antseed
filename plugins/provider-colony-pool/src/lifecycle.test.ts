@@ -72,11 +72,14 @@ async function startFakePool() {
   await new Promise<void>((resolve) => server.once('listening', () => resolve()));
   const frames: Array<Record<string, unknown>> = [];
   let socket: WebSocket | null = null;
+  // Like the pool once the buyer's connection takes the whole answer, unless a test holds it back.
+  const pool = { deliver: true };
   server.on('connection', (ws) => {
     socket = ws;
     ws.on('message', (data) => {
       const frame = JSON.parse(data.toString()) as Record<string, unknown>;
       frames.push(frame);
+      if (frame['t'] === 'response-end' && pool.deliver) ws.send(JSON.stringify({ t: 'delivered', id: frame['id'] }));
       if (frame['t'] === 'hello') {
         ws.send(JSON.stringify({ t: 'welcome', workerId: frame['address'], accepted: frame['services'], rejected: [], workerShareBps: 9000, prices: Object.fromEntries((frame['services'] as string[]).map((service) => [service, { inputUsdPerMillion: 1, outputUsdPerMillion: 4 }])) }));
       }
@@ -85,6 +88,7 @@ async function startFakePool() {
   });
   return {
     url: `ws://127.0.0.1:${(server.address() as { port: number }).port}`,
+    pool,
     frames,
     send: (frame: unknown) => socket!.send(JSON.stringify(frame)),
     errorFor: (id: string) => frames.find((f) => f['t'] === 'response-error' && f['id'] === id)?.['message'] as string | undefined,
@@ -109,6 +113,7 @@ describe('worker lifecycle', () => {
       privateKey: Wallet.createRandom().privateKey,
       encryptionKey: key,
       channelVerifier: async () => true, // no chain in these tests; tests that check channels pass their own
+      poolCode: async (): Promise<PoolCode> => ({ kind: 'verified' }),
       ...opts,
     });
     worker.start();
@@ -256,6 +261,16 @@ describe('worker lifecycle', () => {
     expect(upstreamChatUrl('http://127.0.0.1:11434/v1').href).toBe('http://127.0.0.1:11434/v1/chat/completions');
     expect(() => upstreamChatUrl('file:///etc/passwd')).toThrow(/http or https/);
     expect(() => upstreamChatUrl('not a url')).toThrow();
+  });
+
+  it('sends decrypted prompts over plaintext HTTP only to a model server on this machine', () => {
+    for (const local of ['http://localhost:8080', 'http://127.0.0.1:8080', 'http://127.1.2.3:8080', 'http://[::1]:8080']) {
+      expect(upstreamChatUrl(local).pathname).toBe('/v1/chat/completions');
+    }
+    expect(upstreamChatUrl('https://models.example.com').href).toBe('https://models.example.com/v1/chat/completions');
+    for (const remote of ['http://models.example.com', 'http://192.168.1.20:8080', 'http://10.0.0.5:11434', 'http://127.0.0.1.example.com']) {
+      expect(() => upstreamChatUrl(remote)).toThrow(/must use https/);
+    }
   });
 
   it('serves a buyer\'s signed request once, whatever dispatch ID the pool sends it under, and never after it expires', async () => {
@@ -784,6 +799,124 @@ describe('worker lifecycle', () => {
       await waitFor(() => fakePool.ended(id));
     }
     expect(upstream.bodies).toHaveLength(4);
+  });
+
+  it('owes an answer only once the pool says its buyer took it, counting it as running until then', async () => {
+    upstream = await startUpstream((_body, res) => answer(res));
+    const domain = { chainId: 8453, channelsAddress: '0x3000000000000000000000000000000000000003' };
+    start({ channelsDomain: domain, channelVerifier: trustedChannelVerifier(async () => ({ buyer: buyer.address, seller: SELLER, status: 1, deposit: 1_000_000n, closeRequestedAt: 0n })) });
+    await waitFor(() => fakePool.frames.some((f) => f['t'] === 'hello'));
+    fakePool.pool.deliver = false;
+    for (const id of ['w1', 'w2']) {
+      await request(id);
+      await waitFor(() => fakePool.ended(id));
+    }
+    // Both are still on their way to the buyer: no third runs meanwhile.
+    await request('w3');
+    await waitFor(() => fakePool.errorFor('w3') !== undefined);
+    expect(fakePool.errorFor('w3')).toMatch(/has not arrived \(0 unpaid\)/);
+    // The buyer took both: now they are owed.
+    fakePool.send({ t: 'delivered', id: 'w1' });
+    fakePool.send({ t: 'delivered', id: 'w2' });
+    await request('w4');
+    await waitFor(() => fakePool.errorFor('w4') !== undefined);
+    expect(fakePool.errorFor('w4')).toMatch(/has not arrived \(2 unpaid\)/);
+    fakePool.pool.deliver = true;
+    await request('w5', { payment: await signTestWorkerPayment({ signer: buyer, channel: CHANNEL, worker: worker!.address, amount: 18n, domain }) });
+    await waitFor(() => fakePool.ended('w5'));
+    expect(upstream.bodies).toHaveLength(3);
+  });
+
+  it('never owes an answer the pool cancels before the buyer took its end, so a buyer gone mid-drain is not refused for it', async () => {
+    upstream = await startUpstream((_body, res) => answer(res));
+    let now = 1_000_000;
+    start({ now: () => now, channelVerifier: trustedChannelVerifier(async () => ({ buyer: buyer.address, seller: SELLER, status: 1, deposit: 1_000_000n, closeRequestedAt: 0n })) });
+    await waitFor(() => fakePool.frames.some((f) => f['t'] === 'hello'));
+    // The worker sends its whole answer, the buyer's write is still pending, and the buyer disconnects: the pool cancels it.
+    fakePool.pool.deliver = false;
+    for (const id of ['m1', 'm2']) {
+      await request(id);
+      await waitFor(() => fakePool.ended(id));
+      fakePool.send({ t: 'cancel', id });
+    }
+    // Counted as cut off (the buyer may hold most of it), never as unpaid answers it would have to pay to be served again.
+    await request('m3');
+    await waitFor(() => fakePool.errorFor('m3') !== undefined);
+    expect(fakePool.errorFor('m3')).toMatch(/cut off recently/);
+    fakePool.pool.deliver = true;
+    now += INTERRUPTED_WINDOW_MS;
+    for (const id of ['m4', 'm5']) {
+      await request(id);
+      await waitFor(() => fakePool.ended(id));
+    }
+    expect(upstream.bodies).toHaveLength(4);
+  });
+
+  it('keeps a channel whose buyer requested a timeout close, and checks its final credit once it ends', async () => {
+    upstream = await startUpstream((_body, res) => answer(res));
+    const domain = { chainId: 8453, channelsAddress: '0x3000000000000000000000000000000000000003' };
+    let session = { status: 1, closeRequestedAt: 0n };
+    let reads = 0;
+    let credit = { settled: 0n, credited: 0n, held: 0n };
+    const lines: string[] = [];
+    start({
+      channelsDomain: domain,
+      channelVerifier: trustedChannelVerifier(async () => { reads++; return { buyer: buyer.address, seller: SELLER, deposit: 1_000_000n, ...session }; }),
+      poolCredit: async () => credit,
+      closeRecheckMs: 50,
+      log: (line: string) => lines.push(line),
+    } as Parameters<typeof start>[0]);
+    await waitFor(() => fakePool.frames.some((f) => f['t'] === 'hello'));
+    await request('t1', { payment: await signTestWorkerPayment({ signer: buyer, channel: CHANNEL, worker: worker!.address, amount: 9n, domain, cumulativeAmount: 501n }) });
+    await waitFor(() => fakePool.ended('t1'));
+    // The buyer requests a timeout close: refused from then on, but not yet ended.
+    session = { status: 1, closeRequestedAt: 1n };
+    await request('t2');
+    await waitFor(() => fakePool.errorFor('t2') !== undefined);
+    const seen = reads;
+    await waitFor(() => reads > seen + 1);
+    expect(lines.some((line) => line.includes('closed with'))).toBe(false);
+    // The buyer withdraws after the grace period: the channel ends, and the shortfall is still reported.
+    credit = { settled: 500n, credited: 0n, held: 0n };
+    session = { status: 3, closeRequestedAt: 1n };
+    await waitFor(() => lines.some((line) => line.includes('closed with 9 of the 9')));
+    const ended = reads;
+    await sleep(200);
+    expect(reads).toBe(ended);
+    expect(upstream.bodies).toHaveLength(1);
+  });
+
+  it('counts no credit from a pool contract that is not a genuine AntseedColonyPool, and none before its check completes', async () => {
+    upstream = await startUpstream((_body, res) => answer(res));
+    const domain = { chainId: 8453, channelsAddress: '0x3000000000000000000000000000000000000003' };
+    let code: () => Promise<PoolCode> = async () => { throw new Error('rpc down'); };
+    let codeReads = 0;
+    // A contract reporting it credited this worker everything the buyer signed, and holds plenty more.
+    start({
+      channelsDomain: domain,
+      channelVerifier: trustedChannelVerifier(async () => ({ buyer: buyer.address, seller: SELLER, status: 1, deposit: 1_000_000n, closeRequestedAt: 0n })),
+      poolCredit: async () => ({ settled: 1_000_000n, credited: 1_000_000n, held: 1_000_000n }),
+      poolCode: () => { codeReads++; return code(); },
+    } as Parameters<typeof start>[0]);
+    await waitFor(() => fakePool.frames.some((f) => f['t'] === 'hello'));
+    const pay = (amount: bigint, cumulativeAmount: bigint): Promise<WorkerPayment> =>
+      signTestWorkerPayment({ signer: buyer, channel: CHANNEL, worker: worker!.address, amount, domain, cumulativeAmount });
+    // Its code could not be read: refused, retryably.
+    await request('g1', { payment: await pay(9n, 1_000_001n) });
+    await waitFor(() => fakePool.errorFor('g1') !== undefined);
+    expect(fakePool.errorFor('g1')).toMatch(/Could not check the pool's contract/);
+    // Another contract's code: served, but its credit pays for nothing, so only the unpaid allowance runs.
+    code = async () => ({ kind: 'unverified', hash: '0x' + '12'.repeat(32) });
+    const before = codeReads;
+    for (const [id, amount] of [['g2', 0n], ['g3', 9n]] as const) {
+      await request(id, { payment: await pay(amount, 1_000_000n + amount + 1n) });
+      await waitFor(() => fakePool.ended(id));
+    }
+    expect(codeReads).toBe(before + 1);
+    await request('g4', { payment: await pay(18n, 1_000_020n) });
+    await waitFor(() => fakePool.errorFor('g4') !== undefined);
+    expect(fakePool.errorFor('g4')).toMatch(/has not arrived \(2 unpaid\)/);
+    expect(upstream.bodies).toHaveLength(2);
   });
 
   it('shares one read between requests that arrive while it runs', async () => {
