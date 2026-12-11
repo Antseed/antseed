@@ -480,18 +480,17 @@ final class WorkerController: ObservableObject {
         log(witness?.summary ?? "no execution witness (the engine didn't answer one)")
     }
 
-    /// The pins the pool's welcome lists, kept for the owner to pick from, with each one's download size.
+    /// The pins the pool's welcome lists (ModelChoice.maxOffers at most), kept for the owner to pick
+    /// from, with each one's download size.
     private func notePoolModels(_ pins: [String: String]) {
         let offers = ModelChoice.offers(from: pins)
         guard offers != poolModels else { return }
         poolModels = offers
         noteCachedModels()
-        for offer in offers where modelSizes[offer.model] == nil {
-            Task {
-                if let bytes = await ModelSize.bytes(of: offer.model) { modelSizes[offer.model] = bytes }
-            }
-        }
+        sizeLookups.update(offers.map(\.model), known: Set(modelSizes.keys))
     }
+
+    private lazy var sizeLookups = ModelSizeLookups { [weak self] model, bytes in self?.modelSizes[model] = bytes }
 
     // MARK: rewards page
 
