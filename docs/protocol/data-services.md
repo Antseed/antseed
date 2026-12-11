@@ -59,17 +59,21 @@ payment step or a service refusal. The seller's own refusals of a data call (a p
 serve, a free allowance used up) carry no mark and are adapted like any other seller error.
 
 The seller never rewrites an answer's body: a `usage` or `cost` field in it is the API's own data,
-so it is not replaced with the seller's price as an inference answer's is. A body the API sent
-compressed (gzip, deflate or br) is decoded, since the encoding header is not passed on. A body
-in an encoding the seller cannot undo (`zstd`, for example) is passed on as sent with its
-`Content-Encoding`. One that does not decode, or decodes from only part of its bytes, is passed on
-as sent without it (a plugin that fetched it has usually had it decoded already), unless it starts
-as its encoding does: then it is corrupt, and answered with `502 data_response_undecodable`. A body
-larger than one answer carries (16 MiB less 64 KiB, as sent or decoded) is answered with
-`502 data_response_too_large`. Both cost nothing, carry no `x-antseed-data-response` mark, and do
-not count against the seller's health. Its headers pass the same filter as every
-answer: `content-type`, `content-disposition`, `content-language`, `cache-control` and
-`retry-after`. An `x-antseed-*` header the API sent is dropped: those are the network's own.
+so it is not replaced with the seller's price as an inference answer's is. Its headers pass the
+filter every answer passes (`content-type`, `content-disposition`, `content-language`,
+`cache-control` and `retry-after`) plus `content-encoding` and `content-range`, and the buyer
+passes the same ones on. An `x-antseed-*` header the API sent is dropped: those are the network's
+own.
+
+A provider hands its answer over as its `Content-Encoding` says it is: a provider whose HTTP client
+decoded the body drops the header, as Antseed's HTTP relay does. A body labelled gzip, deflate or
+br is decoded and goes on without the header; one that does not decode, or decodes from only part
+of its bytes, is corrupt, and answered with `502 data_response_undecodable`. A body in an encoding
+the seller cannot undo (`zstd`, for example), and a range of an encoded body (`206` with
+`Content-Range`), which does not decode alone, are passed on as sent with their headers. An answer
+whose body and kept headers are larger than one answer carries (16 MiB less 64 KiB, as sent or
+decoded) is answered with `502 data_response_too_large`. Both refusals cost nothing, carry no
+`x-antseed-data-response` mark, and do not count against the seller's health.
 
 The provider receives the call at `/v1/data/<service>/<path>`, with the service it is billed as
 written in one form whatever escapes or case the buyer used, and the API's path as sent.
@@ -146,7 +150,8 @@ Health probes are off for data services: a call costs the seller money.
 
 - The buyer's price caps in `router-local` are per million tokens, so they do not apply to a data
   service: a data route is never refused for its price, and its per-request price is the one
-  shown before the call.
+  shown before the call. `router-local` sends a data call only to a provider serving the service
+  on `http-402`, and ranks data sellers by their price per call.
 - Streaming answers are not supported: every data call is buffered.
 
 ## Not covered yet

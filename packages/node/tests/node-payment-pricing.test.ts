@@ -3294,66 +3294,72 @@ describe('data service seller payments', () => {
     expect([...unknown.body]).toEqual([1, 2, 3]);
   });
 
-  it('passes an answer that does not decode on without its encoding, and refuses one too large for a frame, free and unmarked', async () => {
+  it('refuses an answer that does not decode as labelled, or that leaves no room in a frame, free and unmarked', async () => {
     const { gzipSync } = await import('node:zlib');
     const health: number[] = [];
     const harness = setup({}, { emit: (event: string, payload: { statusCode: number }) => { if (event === 'provider:response') health.push(payload.statusCode); return true; } });
+    const refusedWith = async (requestId: string, code: string) => {
+      const response = await harness.send(requestId);
+      expect(response.statusCode).toBe(502);
+      expect(JSON.parse(new TextDecoder().decode(response.body))).toMatchObject({ error: { code } });
+      // The node's own refusal, not the API's answer.
+      expect(response.headers['x-antseed-data-response']).toBeUndefined();
+      expect(harness.spm.recordSpend).toHaveBeenLastCalledWith('session-1', 0n);
+    };
+    // A provider hands its body over as its Content-Encoding says: plain bytes labelled gzip are not an answer.
     vi.mocked(harness.provider.handleRequest).mockImplementationOnce(async request => ({
       requestId: request.requestId, statusCode: 200, headers: { 'content-type': 'application/json', 'content-encoding': 'gzip' },
       body: new TextEncoder().encode('{"flights":[]}'),
     }));
-    const undecodable = await harness.send('undecodable');
-    expect(undecodable.statusCode).toBe(200);
-    expect(new TextDecoder().decode(undecodable.body)).toBe('{"flights":[]}');
-    expect(undecodable.headers['content-encoding']).toBeUndefined();
+    await refusedWith('undecodable', 'data_response_undecodable');
 
     vi.mocked(harness.provider.handleRequest).mockImplementationOnce(async request => ({
       requestId: request.requestId, statusCode: 200, headers: { 'content-type': 'application/json', 'content-encoding': 'gzip' },
       body: new Uint8Array(gzipSync(Buffer.alloc(17 * 1024 * 1024))),
     }));
-    const tooLarge = await harness.send('too-large');
-    expect(tooLarge.statusCode).toBe(502);
-    expect(JSON.parse(new TextDecoder().decode(tooLarge.body))).toMatchObject({ error: { code: 'data_response_too_large' } });
-    // The node's own refusal, not the API's answer.
-    expect(tooLarge.headers['x-antseed-data-response']).toBeUndefined();
-    expect(harness.spm.recordSpend).toHaveBeenLastCalledWith('session-1', 0n);
+    await refusedWith('too-large', 'data_response_too_large');
 
     // An answer sent unencoded is held to the same cap.
     vi.mocked(harness.provider.handleRequest).mockImplementationOnce(async request => ({
       requestId: request.requestId, statusCode: 200, headers: { 'content-type': 'application/json' },
       body: new Uint8Array(MAX_DATA_RESPONSE_BYTES + 1),
     }));
-    const raw = await harness.send('raw-too-large');
-    expect(raw.statusCode).toBe(502);
-    expect(harness.spm.recordSpend).toHaveBeenLastCalledWith('session-1', 0n);
+    await refusedWith('raw-too-large', 'data_response_too_large');
+
+    // The API's headers the answer keeps count toward it: a body under the cap with a long one does not fit.
+    vi.mocked(harness.provider.handleRequest).mockImplementationOnce(async request => ({
+      requestId: request.requestId, statusCode: 200,
+      headers: { 'content-type': 'application/json', 'content-disposition': `attachment; filename="${'x'.repeat(128 * 1024)}"` },
+      body: new Uint8Array(MAX_DATA_RESPONSE_BYTES - 64 * 1024),
+    }));
+    await refusedWith('long-headers', 'data_response_too_large');
 
     // The largest answer it relays fits one frame, with the headers a seller adds.
+    const kept = { 'content-type': 'application/json' };
     vi.mocked(harness.provider.handleRequest).mockImplementationOnce(async request => ({
-      requestId: request.requestId, statusCode: 200, headers: { 'content-type': 'application/json' },
-      body: new Uint8Array(MAX_DATA_RESPONSE_BYTES),
+      requestId: request.requestId, statusCode: 200, headers: kept,
+      body: new Uint8Array(MAX_DATA_RESPONSE_BYTES - 'content-type'.length - kept['content-type'].length),
     }));
     const largest = await harness.send('largest');
     expect(largest.statusCode).toBe(200);
-    expect(largest.body.length).toBe(MAX_DATA_RESPONSE_BYTES);
     const sent = encodeHttpResponse({ ...largest, headers: { ...largest.headers, 'x-antseed-example-header': 'x'.repeat(256) } });
     expect(sent.length + FRAME_HEADER_SIZE).toBeLessThanOrEqual(MAX_FRAME_PLAINTEXT_BYTES);
     // The node's refusals say nothing of the API's health: a buyer can ask for a large answer.
-    expect(health).toEqual([200, 200]);
+    expect(health).toEqual([200]);
   });
 
-  it('passes plain bytes under a stale br label on as sent, and refuses a corrupt gzip answer, free and unmarked', async () => {
+  it('refuses plain bytes under a stale br label and a corrupt gzip answer, and relays a gzip file as it is', async () => {
     const { gzipSync } = await import('node:zlib');
     const harness = setup();
-    // Brotli reads a body that starts with "3" as an empty stream: the answer must not come back empty.
+    // Brotli reads a body that starts with "3" as an empty stream: the answer must not come back empty, or billed.
     vi.mocked(harness.provider.handleRequest).mockImplementationOnce(async request => ({
       requestId: request.requestId, statusCode: 200, headers: { 'content-type': 'text/csv', 'content-encoding': 'br' },
       body: new TextEncoder().encode('3,4\n5,6\n'),
     }));
     const csv = await harness.send('csv');
-    expect(csv.statusCode).toBe(200);
-    expect(new TextDecoder().decode(csv.body)).toBe('3,4\n5,6\n');
-    expect(csv.headers['content-encoding']).toBeUndefined();
-    expect(harness.spm.recordSpend).toHaveBeenLastCalledWith('session-1', 5000n);
+    expect(csv.statusCode).toBe(502);
+    expect(JSON.parse(new TextDecoder().decode(csv.body))).toMatchObject({ error: { code: 'data_response_undecodable' } });
+    expect(harness.spm.recordSpend).toHaveBeenLastCalledWith('session-1', 0n);
 
     const gzip = gzipSync(Buffer.from('{"flights":[{"id":"LY1"}]}'));
     vi.mocked(harness.provider.handleRequest).mockImplementationOnce(async request => ({
@@ -3365,6 +3371,31 @@ describe('data service seller payments', () => {
     expect(JSON.parse(new TextDecoder().decode(corrupt.body))).toMatchObject({ error: { code: 'data_response_undecodable' } });
     expect(corrupt.headers['x-antseed-data-response']).toBeUndefined();
     expect(harness.spm.recordSpend).toHaveBeenLastCalledWith('session-1', 0n);
+
+    // A gzip file whose transport encoding the provider's client already removed is the answer itself.
+    vi.mocked(harness.provider.handleRequest).mockImplementationOnce(async request => ({
+      requestId: request.requestId, statusCode: 200, headers: { 'content-type': 'application/gzip' }, body: new Uint8Array(gzip),
+    }));
+    const file = await harness.send('file');
+    expect(file.statusCode).toBe(200);
+    expect(Buffer.from(file.body).equals(gzip)).toBe(true);
+    expect(harness.spm.recordSpend).toHaveBeenLastCalledWith('session-1', 5000n);
+  });
+
+  it('relays a range of an encoded answer as sent, with its range and encoding', async () => {
+    const { gzipSync } = await import('node:zlib');
+    const harness = setup();
+    const part = new Uint8Array(gzipSync(Buffer.from('{"flights":[]}')).subarray(0, 8));
+    vi.mocked(harness.provider.handleRequest).mockImplementationOnce(async request => ({
+      requestId: request.requestId, statusCode: 206,
+      headers: { 'content-type': 'application/json', 'content-encoding': 'gzip', 'content-range': 'bytes 0-7/34', etag: '"v1"' },
+      body: part,
+    }));
+    const range = await harness.send('range');
+    expect(range.statusCode).toBe(206);
+    expect([...range.body]).toEqual([...part]);
+    expect(range.headers).toMatchObject({ 'content-encoding': 'gzip', 'content-range': 'bytes 0-7/34' });
+    expect(range.headers.etag).toBeUndefined();
   });
 
   it("keeps a data API's 402 out of the seller's health, counts its 5xx, and passes both on unchanged", async () => {

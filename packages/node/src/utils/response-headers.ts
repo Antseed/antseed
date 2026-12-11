@@ -18,3 +18,13 @@ export function isExposedResponseHeader(name: string): boolean {
 export function exposedResponseHeaders(headers: Record<string, string>): Record<string, string> {
   return Object.fromEntries(Object.entries(headers).filter(([name]) => isExposedResponseHeader(name)));
 }
+
+/**
+ * A data service's answer also keeps how its bytes are encoded and which range
+ * of the resource they are: it is the API's own representation, relayed as is.
+ */
+const EXPOSED_DATA_RESPONSE_HEADERS = new Set(['content-encoding', 'content-range']);
+
+export function isExposedDataResponseHeader(name: string): boolean {
+  return isExposedResponseHeader(name) || EXPOSED_DATA_RESPONSE_HEADERS.has(name.toLowerCase());
+}

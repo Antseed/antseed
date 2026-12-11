@@ -8,10 +8,12 @@
 import {
   buildNetworkServiceOffers,
   compareEffectiveModelReputation,
+  dataOfferUsdPerRequest,
   effectiveModelReputationScore,
   hasLiveDiffVerdict,
   modelRouteTotalPrice,
   normalizedModelReputationScore,
+  offerGroupKey,
   rankModelRoutes,
   selectLowestPricedCanonicalOffers,
   type CatalogServiceCapabilities,
@@ -58,6 +60,8 @@ export type NetworkModelPeerOffer = {
   videoUsdPerSecond?: number
   /** A fixed charge per video on top of `videoUsdPerSecond`, when its billing has one. */
   videoUsdPerVideo?: number
+  /** A data service's price per completed call, the only thing it charges. */
+  dataUsdPerRequest?: number
   /**
    * The seller's free-tier program for this offer: on a free offer its limit,
    * on a priced one the free allowance before the listed price applies.
@@ -309,7 +313,7 @@ export function buildNetworkModels(
   const allOffers = offerFilter ? discoveredOffers.filter(offerFilter) : discoveredOffers
   const offersByPeerModel = new Map<string, NetworkServiceOffer[]>()
   for (const offer of allOffers) {
-    const key = canonicalModelKey(offer.serviceId)
+    const key = offerGroupKey(offer)
     if (!key) continue
     const peerModelKey = `${offer.peerId}\u0000${key}`
     const duplicateOffers = offersByPeerModel.get(peerModelKey) ?? []
@@ -321,7 +325,7 @@ export function buildNetworkModels(
   for (const duplicateOffers of offersByPeerModel.values()) {
     const offer = duplicateOffers.find((candidate) => selectedOffers.has(candidate))
     if (!offer) continue
-    const key = canonicalModelKey(offer.serviceId)
+    const key = offerGroupKey(offer)
     if (!key) continue
     let entry = byModelKey.get(key)
     if (!entry) {
@@ -350,7 +354,9 @@ export function buildNetworkModels(
       byModelKey.set(key, entry)
     }
     for (const duplicate of duplicateOffers) {
-      entry.aliases.push(normalizedModelAlias(duplicate.serviceId), key)
+      // A data service is called by its exact name only.
+      if (duplicate.type === 'data') entry.aliases.push(duplicate.serviceId)
+      else entry.aliases.push(normalizedModelAlias(duplicate.serviceId), canonicalModelKey(duplicate.serviceId))
     }
     // Text wins over image, image over decision, so a canonically merged
     // model stays routable for the most general client.
@@ -363,6 +369,7 @@ export function buildNetworkModels(
     })
     const freeTier = freeTierProgramForService(peer?.capabilities, offer.serviceId, priced, { video: offer.type === 'video' })
     const video = offer.type === 'video' ? videoOfferPrice(offer) : null
+    const dataUsdPerRequest = offer.type === 'data' ? dataOfferUsdPerRequest(offer) : null
     entry.peers.push({
       ...teeFields(offer, peer, options.teeScope),
       peerId: offer.peerId,
@@ -384,6 +391,7 @@ export function buildNetworkModels(
       ...(offer.minImageUsdPerImage !== undefined ? { minImageUsdPerImage: offer.minImageUsdPerImage } : {}),
       ...(offer.maxImageUsdPerImage !== undefined ? { maxImageUsdPerImage: offer.maxImageUsdPerImage } : {}),
       ...(video ? { videoUsdPerSecond: video.perSecondUsd, ...(video.perVideoUsd > 0 ? { videoUsdPerVideo: video.perVideoUsd } : {}) } : {}),
+      ...(dataUsdPerRequest !== null ? { dataUsdPerRequest } : {}),
       ...(freeTier ? { freeTier } : {}),
       ...(offer.health ? { health: offer.health } : {}),
       ...(offer.performance ? { performance: offer.performance } : {}),
