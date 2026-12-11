@@ -806,13 +806,7 @@ contract AntseedColonyPool is AntseedSellerDelegation {
             creditedFresh: 0
         });
         uint256 n = _validTailCount(metadata);
-        if (n > 0) {
-            uint256 base = metadata.length - _TAIL_TRAILER_BYTES - _ENTRY_BYTES * n;
-            for (uint256 i = 0; i < n; i++) {
-                (address worker, uint128 cumulative) = _readEntry(metadata, base + _ENTRY_BYTES * i);
-                _payWorker(s, worker, cumulative);
-            }
-        }
+        _payTail(s, metadata, n);
 
         // This settlement's unattributed part is held for later tails (rounding
         // with no unattributed part left goes to the remainder now).
@@ -839,6 +833,12 @@ contract AntseedColonyPool is AntseedSellerDelegation {
             held: _held[key].units,
             creditedFresh: 0
         });
+        _payTail(s, metadata, n);
+    }
+
+    /// @dev Pay the `n` entries of a validated tail in order, from `s`.
+    function _payTail(Settlement memory s, bytes calldata metadata, uint256 n) internal {
+        if (n == 0) return;
         uint256 base = metadata.length - _TAIL_TRAILER_BYTES - _ENTRY_BYTES * n;
         for (uint256 i = 0; i < n; i++) {
             (address worker, uint128 cumulative) = _readEntry(metadata, base + _ENTRY_BYTES * i);
