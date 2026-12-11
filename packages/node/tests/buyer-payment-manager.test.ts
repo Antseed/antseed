@@ -1454,6 +1454,41 @@ describe('BuyerPaymentManager', () => {
     expect(manager.getVerifiedCost(sellerPeerId)).toBe(50_000n);
   });
 
+  it('handleNeedAuth refuses a data call reporting any token field other than zero, whatever they sum to', async () => {
+    const sellerPeerId = fakePeerId('seller-data-tokens');
+    const channelId = await manager.authorizeSpending(sellerPeerId, mux, 10_000n, TEST_PRICING);
+    const unitModel = { version: 1 as const, components: [{ unit: 'completed_requests' as const, priceUsd: 0.05 }] };
+    const zeroPricing = { inputUsdPerMillion: 0, outputUsdPerMillion: 0 };
+    const track = (requestId: string) => {
+      const captured = captureUnitBillingContext({
+        sellerPeerId, provider: 'api402', service: 'flights', serviceApiProtocol: 'http-402',
+        request: { requestId, method: 'GET', path: '/v1/data/flights/search', headers: {}, body: new Uint8Array() },
+      });
+      // Free tokens: a token field cannot show up in a token cost.
+      manager.trackRequestBilling(requestId, { context: captured.context, requestFacts: captured.requestFacts, estimatedCostUsdc: 50_000n, tokenPricing: zeroPricing, unitModel });
+      manager.recordObservedUnitUsage(requestId, { units: { completed_requests: 1 } });
+      manager.recordDeliveredResponse(sellerPeerId, requestId, { costUsdc: 50_000n });
+    };
+    const needAuth = (requestId: string, tokens: Record<string, string>) => ({
+      channelId, requestId, requiredCumulativeAmount: '50000', currentAcceptedCumulative: '0', deposit: '5000000',
+      lastRequestCost: '50000', inputTokens: '0', outputTokens: '0', ...tokens,
+      billingUsage: { version: 1 as const, units: { completed_requests: '1' } },
+    });
+    mux.sentSpendingAuths.length = 0;
+    for (const [requestId, tokens] of [
+      ['req-data-cancel', { inputTokens: '5', outputTokens: '-5' }],
+      ['req-data-fresh', { freshInputTokens: '7' }],
+      ['req-data-cached', { cachedInputTokens: '3', inputTokens: '-3' }],
+    ] as const) {
+      track(requestId);
+      await manager.handleNeedAuth(sellerPeerId, needAuth(requestId, tokens), mux);
+      expect(mux.sentSpendingAuths.length, requestId).toBe(0);
+    }
+    track('req-data-clean');
+    await manager.handleNeedAuth(sellerPeerId, needAuth('req-data-clean', {}), mux);
+    expect(mux.sentSpendingAuths.length).toBe(1);
+  });
+
   it('handleNeedAuth rejects image billingUsage claiming more images than the buyer observed', async () => {
     const sellerPeerId = fakePeerId('seller-image-observed');
     const channelId = await manager.authorizeSpending(
