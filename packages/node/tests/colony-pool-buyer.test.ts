@@ -349,13 +349,14 @@ describe('buyer requests to colony pools', () => {
     let clock = start;
     // The fake pool certifies keys for an hour; buyers stop using one 5 minutes before it expires.
     const pastUsable = start + 3600 - WORKER_CERTIFICATE_USABILITY_MARGIN_S + 1;
-    const late = fakePool({ now: () => clock, onAssign: () => { clock = pastUsable; } });
+    // Certificates are issued at `start`, the time `pastUsable` is counted from, not the wall clock.
+    const late = fakePool({ now: () => clock, certClock: () => start, onAssign: () => { clock = pastUsable; } });
     await expect(late.handler.sendRequest(peer, chatRequest('e1'))).rejects.toThrow(/no longer usable/);
     expect(late.encryptedFor).toHaveLength(0);
 
     // A usable cached assignment whose refresh fails after it expired: the cached one is not used either.
     clock = start;
-    const opts = { now: () => clock, assignFails: false, onAssign: () => {} };
+    const opts = { now: () => clock, certClock: () => start, assignFails: false, onAssign: () => {} };
     const cached = fakePool(opts);
     expect((await cached.handler.sendRequest(peer, chatRequest('e2'))).statusCode).toBe(200);
     clock = start + ASSIGNMENT_REFRESH_S;
@@ -603,9 +604,13 @@ describe('buyer requests to colony pools', () => {
     clock += 30;
     expect((await pool.handler.sendRequest(peer, chatRequest('c2'))).statusCode).toBe(200);
     expect(pool.assigned).toHaveLength(1);
-    clock += 90;
+    // 61 seconds in: Apple's leaf is past the limit, the regular refresh (ASSIGNMENT_REFRESH_S) is not due.
+    clock += 31;
     await expect(pool.handler.sendRequest(peer, chatRequest('c3'))).rejects.toThrow(/device attestation is stale/);
     expect(pool.assigned).toHaveLength(2);
+    // Nothing more was sealed: the stale cached assignment encrypted no prompt.
+    expect(pool.encryptedFor).toHaveLength(2);
+    expect(pool.sealedFor).toHaveLength(2);
   });
 
   it('stops using a cached assignment once a certificate in its Apple chain expires', async () => {
