@@ -1,6 +1,13 @@
 import AppKit
 import Foundation
 
+/// One refresh's reads, all at one block: the payout wallet the pool records for this Mac, and what
+/// that wallet is owed (nil when even its USDC could not be read).
+struct PayoutSnapshot: Sendable {
+    let payout: String?
+    let rewards: ColonyRewards?
+}
+
 /// The owner's payout wallet: what the pool contract records for this Mac, the
 /// signed link that wallet submits (from the rewards page this app opens, or
 /// the ANTS dashboard's Rewards → Link a Mac), and what the pool owes it.
@@ -27,6 +34,9 @@ final class WorkerPayoutController: ObservableObject {
     private var linkRequested = false
     /// The pool contract the published state is for: reads that finish after a switch are dropped.
     private var pool: String?
+    /// Refreshes started, and the newest one whose reads were published: an older one finishing later is dropped.
+    private var refreshesStarted = 0
+    private var refreshPublished = 0
 
     init(config: WorkerConfig, keys: WorkerKeys, log: @escaping (String) -> Void, session: URLSession = .shared) {
         self.config = config
@@ -63,31 +73,49 @@ final class WorkerPayoutController: ObservableObject {
         Task { await refreshNow(pool: pool) }
     }
 
-    /// `refresh`, finished before it returns: the rewards page reads the result right after.
-    /// False when the payout wallet or the USDC could not be read: what is published is then an
-    /// earlier read, which the page must not choose a claim's transactions from. Every read is made
-    /// at one block, at least `minBlock` (the block of a pull the page just confirmed): an RPC that
-    /// hasn't reached it yet is asked again for a few seconds, then the refresh fails.
+    /// `refresh`, finished before it returns: the rewards page answers with the snapshot it returns,
+    /// not the published state. Nil when the payout wallet could not be read; a snapshot without
+    /// `rewards` read the payout but not even the USDC, and the page must not choose a claim's
+    /// transactions from it. Every read is made at one block, at least `minBlock` (the block of a pull
+    /// the page just confirmed): an RPC that hasn't reached it yet is asked again for a few seconds,
+    /// then the refresh fails. The payout and its rewards are published together, and only by a
+    /// refresh newer than the last one published: one still reading the wallet from before a relink
+    /// never shows that wallet's rewards beside the new one.
     @discardableResult
-    func refreshNow(pool: String?, minBlock: UInt64? = nil) async -> Bool {
-        guard !config.rpcURLs.isEmpty, let pool, isCurrent(pool) else { return false }
+    func refreshNow(pool: String?, minBlock: UInt64? = nil) async -> PayoutSnapshot? {
+        guard !config.rpcURLs.isEmpty, let pool, isCurrent(pool) else { return nil }
+        refreshesStarted += 1
+        let generation = refreshesStarted
         let read: String?
         let block: UInt64
         do {
             block = try await readBlock(atLeast: minBlock)
             read = try await chain.payoutOf(worker: address, pool: pool, block: Self.blockTag(block))
         } catch {
-            if isCurrent(pool) { rewardsError = "Could not read rewards: \(error.localizedDescription)" }
-            return false
+            if isCurrent(pool), generation > refreshPublished { rewardsError = "Could not read rewards: \(error.localizedDescription)" }
+            return nil
         }
-        guard isCurrent(pool) else { return false }
+        let result = await readRewards(pool: pool, payout: read, block: block)
+        guard isCurrent(pool) else { return nil }
+        let snapshot = PayoutSnapshot(payout: read, rewards: try? result.get())
+        guard generation > refreshPublished else { return snapshot }
+        refreshPublished = generation
+        // Rewards read for another wallet are not this one's, even to show.
+        if read?.lowercased() != payout?.lowercased() { rewards = nil }
         payout = read
         if let link = pendingLink,
-           link.pool.lowercased() != pool.lowercased() || link.payout.lowercased() == payout?.lowercased()
+           link.pool.lowercased() != pool.lowercased() || link.payout.lowercased() == read?.lowercased()
             || link.deadline <= UInt64(Date().timeIntervalSince1970) {
             dropPendingLink()
         }
-        return await refreshRewards(pool: pool, block: block)
+        switch result {
+        case .success(let value):
+            rewards = value
+            rewardsError = value.antsError.map { "Could not read ANTS (the USDC can still be claimed): \($0)" }
+        case .failure(let error):
+            rewardsError = "Could not read rewards: \(error.localizedDescription)"
+        }
+        return snapshot
     }
 
     private var chain: Chain { Chain(rpcURLs: config.rpcURLs, timeout: 10, session: session) }
@@ -109,11 +137,10 @@ final class WorkerPayoutController: ObservableObject {
 
     private nonisolated static func blockTag(_ block: UInt64) -> String { "0x" + String(block, radix: 16) }
 
-    /// Read what the pool owes the payout wallet (this Mac's key until one is linked) at `block`; false
-    /// when even its USDC could not be read. ANTS that can't be read leave the USDC claimable, with the
-    /// ANTS failure in `antsError` and `rewardsError`.
-    private func refreshRewards(pool: String, block: UInt64) async -> Bool {
-        guard isCurrent(pool) else { return false }
+    /// Read what the pool owes `payout` (this Mac's key when none is linked) at `block`; a failure
+    /// when even its USDC could not be read. ANTS that can't be read leave the USDC claimable, with
+    /// the ANTS failure in `antsError`.
+    private func readRewards(pool: String, payout: String?, block: UInt64) async -> Result<ColonyRewards, Error> {
         let chain = self.chain
         let tag = Self.blockTag(block)
         let linked = payout.flatMap { $0.lowercased() == address.lowercased() ? nil : $0 }
@@ -135,13 +162,9 @@ final class WorkerPayoutController: ObservableObject {
                 read = ColonyRewards(usdc: usdc, ants: 0, antsEpochs: [], unpulled: [], antsError: error.localizedDescription)
             }
             read.block = block
-            guard isCurrent(pool) else { return false }
-            rewards = read
-            rewardsError = read.antsError.map { "Could not read ANTS (the USDC can still be claimed): \($0)" }
-            return true
+            return .success(read)
         } catch {
-            if isCurrent(pool) { rewardsError = "Could not read rewards: \(error.localizedDescription)" }
-            return false
+            return .failure(error)
         }
     }
 

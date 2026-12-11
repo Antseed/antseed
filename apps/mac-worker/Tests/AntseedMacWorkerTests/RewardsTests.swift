@@ -13,6 +13,9 @@ private final class StubPoolRPC: URLProtocol {
     nonisolated(unsafe) static var block: UInt64 = 0
     /// The block tag of every `eth_call`, in order.
     nonisolated(unsafe) static var blockTags: [String] = []
+    /// Requests whose body this holds of are answered `delay` seconds late, as a slow read is.
+    nonisolated(unsafe) static var slow: (String) -> Bool = { _ in false }
+    nonisolated(unsafe) static var delay: TimeInterval = 0.3
 
     static func failing(_ signature: String) { failingSelectors.insert(Chain.selector(signature).hex) }
 
@@ -32,7 +35,8 @@ private final class StubPoolRPC: URLProtocol {
     override class func canonicalRequest(for request: URLRequest) -> URLRequest { request }
 
     override func startLoading() {
-        let json = try? JSONSerialization.jsonObject(with: Self.body(of: request))
+        let body = Self.body(of: request)
+        let json = try? JSONSerialization.jsonObject(with: body)
         var answer: Any = ["jsonrpc": "2.0", "id": 1, "error": ["code": -32600, "message": "bad request"]]
         if let batch = json as? [[String: Any]] {
             answer = batch.map(Self.answer)
@@ -40,9 +44,17 @@ private final class StubPoolRPC: URLProtocol {
             answer = Self.answer(call)
         }
         let response = HTTPURLResponse(url: request.url!, statusCode: 200, httpVersion: "HTTP/1.1", headerFields: ["content-type": "application/json"])!
-        client?.urlProtocol(self, didReceive: response, cacheStoragePolicy: .notAllowed)
-        client?.urlProtocol(self, didLoad: (try? JSONSerialization.data(withJSONObject: answer)) ?? Data())
-        client?.urlProtocolDidFinishLoading(self)
+        let data = (try? JSONSerialization.data(withJSONObject: answer)) ?? Data()
+        let finish = { [self] in
+            client?.urlProtocol(self, didReceive: response, cacheStoragePolicy: .notAllowed)
+            client?.urlProtocol(self, didLoad: data)
+            client?.urlProtocolDidFinishLoading(self)
+        }
+        if Self.slow(String(decoding: body, as: UTF8.self).lowercased()) {
+            DispatchQueue.global().asyncAfter(deadline: .now() + Self.delay, execute: finish)
+        } else {
+            finish()
+        }
     }
 
     override func stopLoading() {}
@@ -129,6 +141,7 @@ final class RewardsTests: XCTestCase {
         StubPoolRPC.failingSelectors = []
         StubPoolRPC.block = 0
         StubPoolRPC.blockTags = []
+        StubPoolRPC.slow = { _ in false }
         StubPoolRPC.on("currentEpoch()") { _ in StubPoolRPC.word(3) }
         StubPoolRPC.on("antsTransferable()") { _ in StubPoolRPC.word(1) }
         StubPoolRPC.on("operatorFeeBps()") { _ in StubPoolRPC.word(1_000) }
@@ -546,5 +559,42 @@ final class RewardsTests: XCTestCase {
         StubPoolRPC.on("pendingEmissions(address,uint256[])") { _ in "" }
         let rewards = try await chain().colonyRewards(pool: pool, account: wallet)
         XCTAssertEqual(rewards.unpulled.map(\.epoch), [0, 1, 2])
+    }
+
+    /// A refresh still reading the wallet from before a relink finishes after the refresh that read the
+    /// new one: its answer is its own reads (the old wallet with the old wallet's USDC), and it never
+    /// publishes the old wallet's rewards beside the new wallet.
+    @MainActor
+    func testARefreshOverlappingARelinkKeepsEachWalletWithItsOwnRewards() async throws {
+        let directory = try temporaryDirectory()
+        var config = WorkerConfig()
+        config.rpcURLs = [rpc]
+        config.dataDirectory = directory
+        let keys = try WorkerKeys.loadOrCreate(in: directory, keychain: nil)
+        let pool = pool
+        let payouts = WorkerPayoutController(config: config, keys: keys, log: { _ in }, session: session())
+        let api = ColonyPayAPI(config: config, payouts: payouts, workerAddress: keys.ethereum.address, pool: { pool }, chainId: { 31337 }, channels: { nil })
+        let before = wallet
+        let after = "0x6000000000000000000000000000000000000006"
+        nonisolated(unsafe) var linked = before
+        nonisolated(unsafe) var payoutReads = 0
+        StubPoolRPC.on("payoutOf(address)") { _ in payoutReads += 1; return StubPoolRPC.word(address: linked) }
+        StubPoolRPC.on("usdcBalance(address)") { arguments in StubPoolRPC.word(RewardsTests.address(arguments, 0) == before ? 100 : 200) }
+        // Every read for the earlier wallet is slow: it finishes after the relinked wallet's refresh.
+        StubPoolRPC.slow = { body in body.contains(String(before.dropFirst(2))) }
+
+        let earlier = Task { @MainActor in try await self.state(api) }
+        while payoutReads == 0 { try await Task.sleep(for: .milliseconds(5)) }
+        linked = after
+        let latest = await payouts.refreshNow(pool: pool)
+        XCTAssertEqual(latest?.payout?.lowercased(), after)
+        XCTAssertEqual(latest?.rewards?.usdc, 200)
+
+        let answer = try await earlier.value
+        XCTAssertEqual((answer["payout"] as? String)?.lowercased(), before, "the answer is its own refresh's reads")
+        XCTAssertEqual((answer["claim"] as? [String: Any])?["usdc"] as? String, "100")
+        XCTAssertEqual(answer["claimFresh"] as? Bool, true)
+        XCTAssertEqual(payouts.payout?.lowercased(), after, "the older refresh is not published over the newer one")
+        XCTAssertEqual(payouts.rewards?.usdc, 200)
     }
 }

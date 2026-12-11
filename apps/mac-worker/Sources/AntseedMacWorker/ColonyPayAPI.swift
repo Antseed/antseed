@@ -34,12 +34,12 @@ final class ColonyPayAPI {
         case ("GET", "/api/config"):
             return .json(200, await payConfig())
         case ("GET", "/api/colony"):
-            return .json(200, colonyState(claimFresh: await payouts.refreshNow(pool: pool())))
+            return .json(200, colonyState(await payouts.refreshNow(pool: pool())))
         case ("POST", "/api/colony"):
             // A read that must include a transaction the page just confirmed: at its block or later.
             let body = (try? JSONSerialization.jsonObject(with: request.body)) as? [String: Any]
             guard let minBlock = (body?["minBlock"] as? NSNumber)?.uint64Value else { return .error(400, "Missing minBlock") }
-            return .json(200, colonyState(claimFresh: await payouts.refreshNow(pool: pool(), minBlock: minBlock)))
+            return .json(200, colonyState(await payouts.refreshNow(pool: pool(), minBlock: minBlock)))
         case ("POST", "/api/colony/link"):
             guard let body = try? JSONSerialization.jsonObject(with: request.body) as? [String: Any],
                   let wallet = body["payout"] as? String else { return .error(400, "Missing payout") }
@@ -72,16 +72,21 @@ final class ColonyPayAPI {
         ]
     }
 
-    /// `claimFresh` is whether `claim` was read from the chain for this answer; when not, it is the
-    /// last read, good to show but not to choose a claim's transactions from. A fresh `claim` with an
-    /// `antsError` read its USDC but not its ANTS: only the USDC may be claimed from it.
+    /// The answer for `snapshot`, this request's own refresh: its payout and the claim read for that
+    /// payout at one block, with `claimFresh`. When the refresh couldn't read the claim, the published
+    /// payout and its last read are shown instead (published together, so never one wallet's claim
+    /// beside another), with `claimFresh` false: good to show but not to choose a claim's transactions
+    /// from. A fresh `claim` with an `antsError` read its USDC but not its ANTS: only the USDC may be
+    /// claimed from it.
     ///
     /// Every epoch list in `claim` (`antsEpochs`, `workerAntsEpochs`, `unpulledEpochs`) is an array of
     /// (emissions contract, epoch) pairs, `[{"source": "0x…", "epoch": 3}]`, since the pool keys ANTS by
     /// both: the payments page (apps/payments web/src/api.ts `ColonyEpoch`) groups them by source into
     /// claimAnts(source, epochs), claimAntsFor(worker, source, epochs) and claimEpochEmissions(source, epochs).
-    private func colonyState(claimFresh: Bool) -> [String: Any] {
-        let claim: Any = payouts.rewards.map {
+    private func colonyState(_ snapshot: PayoutSnapshot?) -> [String: Any] {
+        let claimFresh = snapshot?.rewards != nil
+        let payout = claimFresh ? snapshot?.payout : payouts.payout
+        let claim: Any = (claimFresh ? snapshot?.rewards : payouts.rewards).map {
             [
                 "usdc": ColonyRewards.integerString($0.usdc), "ants": ColonyRewards.integerString($0.ants),
                 "antsEpochs": SourceEpoch.json($0.antsEpochs), "unpulledEpochs": SourceEpoch.json($0.unpulled), "emissions": $0.emissions,
@@ -90,6 +95,6 @@ final class ColonyPayAPI {
                 "block": $0.block, "antsError": $0.antsError ?? NSNull(),
             ] as [String: Any]
         } ?? NSNull()
-        return ["pool": pool() ?? NSNull(), "worker": workerAddress, "payout": payouts.payout ?? NSNull(), "claim": claim, "claimFresh": claimFresh]
+        return ["pool": pool() ?? NSNull(), "worker": workerAddress, "payout": payout ?? NSNull(), "claim": claim, "claimFresh": claimFresh]
     }
 }
