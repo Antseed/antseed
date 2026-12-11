@@ -590,6 +590,28 @@ describe('SellerPaymentManager.handleCloseChannelRequest', () => {
     expect(manager.channelsClient.close).toHaveBeenLastCalledWith(expect.anything(), CHANNEL_ID, 400_000n, credited, creditedSig);
   });
 
+  it('keeps its newer same-amount worker auth over a close auth whose tail credits no one more', async () => {
+    const worker = '0x1000000000000000000000000000000000000001';
+    manager.recordWorkerAnswer(CHANNEL_ID, worker);
+    const domain = makeChannelsDomain(CHAIN_ID, CONTRACT_ADDR);
+    // The latest auth carries the worker's credit and one more request's usage.
+    const latest = encodeMetadata({ ...metadataFor(400_000n), cumulativeRequestCount: 2n, workers: [{ worker, cumulativeAmount: 100_000n }] });
+    const latestSig = await signSpendingAuth(buyer.wallet, domain, { channelId: CHANNEL_ID, cumulativeAmount: 400_000n, metadataHash: keccak256(latest) });
+    expect(await manager.handleSpendingAuth(buyer.peerId, { channelId: CHANNEL_ID, cumulativeAmount: '400000', metadataHash: keccak256(latest), metadata: latest, spendingAuthSig: latestSig }, mux)).toBe('accepted');
+    manager.recordSpend(CHANNEL_ID, 400_000n);
+    vi.spyOn(manager.channelsClient, 'getSession').mockResolvedValue(onChainChannel(buyer, seller, 0n));
+
+    // An older close signature at the same amount: the same tail, older usage.
+    const older = encodeMetadata({ ...metadataFor(400_000n), cumulativeRequestCount: 1n, workers: [{ worker, cumulativeAmount: 100_000n }] });
+    const olderSig = await signSpendingAuth(buyer.wallet, domain, { channelId: CHANNEL_ID, cumulativeAmount: 400_000n, metadataHash: keccak256(older) });
+    const result = await manager.handleCloseChannelRequest(buyer.peerId, {
+      version: 1, channelId: CHANNEL_ID, cumulativeAmount: '400000', metadataHash: keccak256(older), metadata: older, spendingAuthSig: olderSig,
+    }, mux);
+
+    expect(result.status).toBe('closed');
+    expect(manager.channelsClient.close).toHaveBeenLastCalledWith(expect.anything(), CHANNEL_ID, 400_000n, latest, latestSig);
+  });
+
   it('keeps RPC credentials out of the close result sent to the buyer', async () => {
     const endpoint = new URL('https://rpc.example/path-credential?key=query-credential');
     endpoint.username = 'example-user';

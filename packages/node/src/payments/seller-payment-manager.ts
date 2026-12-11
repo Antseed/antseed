@@ -266,6 +266,25 @@ interface LatestAuth {
  * increasing cumulativeAmount on every request.
  * The seller tracks spending locally and settles/closes via the contract at session end.
  */
+/**
+ * Whether the worker tail in `next` credits some worker more than the one in
+ * `latest` does (a new worker, or a larger amount): only then is a same-amount
+ * authorization newer attribution rather than an older signature.
+ */
+function workerTailGrows(latest: string | undefined, next: string): boolean {
+  let nextTail;
+  let latestTail;
+  try {
+    nextTail = decodeWorkerTail(next);
+    latestTail = latest ? decodeWorkerTail(latest) : null;
+  } catch {
+    return false;
+  }
+  if (!nextTail) return false;
+  const before = new Map((latestTail ?? []).map((entry) => [entry.worker.toLowerCase(), entry.cumulativeAmount]));
+  return nextTail.some((entry) => entry.cumulativeAmount > (before.get(entry.worker.toLowerCase()) ?? 0n));
+}
+
 export class SellerPaymentManager {
   private readonly _signer: AbstractSigner;
   private readonly _channelsClient: ChannelsClient;
@@ -1310,15 +1329,19 @@ export class SellerPaymentManager {
       metadataHash: payload.metadataHash,
       metadata: payload.metadata,
     });
+    this._persistLatestAuth(channelId, payload, payload.cumulativeAmount);
+  }
+
+  /** Write `auth` as the channel's latest authorization in the channel store, its amount as `storedAmount`. */
+  private _persistLatestAuth(channelId: string, auth: { spendingAuthSig: string; metadata: string }, storedAmount: string): void {
     const session = this._channelStore.getChannel(channelId);
-    if (session) {
-      session.authMax = payload.cumulativeAmount;
-      session.latestBuyerSig = payload.spendingAuthSig;
-      session.latestSpendingAuthSig = payload.spendingAuthSig;
-      session.latestMetadata = payload.metadata;
-      session.updatedAt = Date.now();
-      this._channelStore.upsertChannel(session);
-    }
+    if (!session) return;
+    session.authMax = storedAmount;
+    session.latestBuyerSig = auth.spendingAuthSig;
+    session.latestSpendingAuthSig = auth.spendingAuthSig;
+    session.latestMetadata = auth.metadata;
+    session.updatedAt = Date.now();
+    this._channelStore.upsertChannel(session);
   }
 
   /**
@@ -3175,11 +3198,12 @@ export class SellerPaymentManager {
         // latest auth at that amount still goes along: a colony pool verifies it and pays its
         // worker attribution from what the channel held unattributed.
         const atSettled = Boolean(authSig) && attempts < TIMED_OUT_AUTH_CLOSE_ATTEMPTS && authAmount === state.channel.settled;
-        const { amount, metadata, sig, useAuth } = authSig && authUsable
-          ? { amount: authAmount, metadata: await this._storedAuthMetadata(channel), sig: authSig, useAuth: true }
-          : atSettled
-            ? { amount: state.channel.settled, metadata: await this._storedAuthMetadata(channel), sig: authSig!, useAuth: false }
-            : { amount: state.channel.settled, metadata: '0x', sig: '0x', useAuth: false };
+        // Only an auth above the settled amount advances settlement (and counts as an attempt).
+        const useAuth = Boolean(authSig) && authUsable;
+        const carriedSig = useAuth || atSettled ? authSig : null;
+        const amount = useAuth ? authAmount : state.channel.settled;
+        const metadata = carriedSig ? await this._storedAuthMetadata(channel) : '0x';
+        const sig = carriedSig ?? '0x';
 
         debugLog(
           `[SellerPayment] Retrying close of timed-out channel ${channelId.slice(0, 18)}... ` +
@@ -3849,10 +3873,12 @@ export class SellerPaymentManager {
   private _adoptBuyerCloseAuth(channelId: string, buyerAuth: LatestAuth): void {
     const current = this._latestAuth.get(channelId);
     // At the same amount it is adopted only to carry new worker attribution (a
-    // colony pool pays a tail signed at the settled amount on close).
+    // colony pool pays a tail signed at the settled amount on close): a tail
+    // crediting no worker more than the latest one is an older signature, and
+    // must not replace the newer one (or its usage).
     const sameAmountTail = current !== undefined && current.cumulativeAmount === buyerAuth.cumulativeAmount
       && current.metadataHash.toLowerCase() !== buyerAuth.metadataHash.toLowerCase()
-      && decodeWorkerTail(buyerAuth.metadata) !== null;
+      && workerTailGrows(current.metadata, buyerAuth.metadata);
     if (current && current.spendingAuthSig.length > 0 && current.cumulativeAmount >= buyerAuth.cumulativeAmount && !sameAmountTail) {
       return;
     }
@@ -3869,15 +3895,7 @@ export class SellerPaymentManager {
       this._notifyAcceptedUpdate(channelId, buyerAuth.cumulativeAmount);
     }
 
-    const stored = this._channelStore.getChannel(channelId);
-    if (stored) {
-      stored.authMax = buyerAuth.cumulativeAmount.toString();
-      stored.latestBuyerSig = buyerAuth.spendingAuthSig;
-      stored.latestSpendingAuthSig = buyerAuth.spendingAuthSig;
-      stored.latestMetadata = buyerAuth.metadata;
-      stored.updatedAt = Date.now();
-      this._channelStore.upsertChannel(stored);
-    }
+    this._persistLatestAuth(channelId, buyerAuth, buyerAuth.cumulativeAmount.toString());
 
     debugLog(
       `[SellerPayment] Adopted buyer-supplied close auth for ${channelId.slice(0, 18)}... ` +
