@@ -3,9 +3,9 @@ pragma solidity ^0.8.24;
 
 import { Test } from "forge-std/Test.sol";
 
-import { EpochBoundaryLib } from "../../verification/EpochBoundaryLib.sol";
+import { EpochBoundaryLib } from "../../verification/lib/EpochBoundaryLib.sol";
 import { MockActivityBlockhashStore, MockHistoryStorage } from "../mocks/MockActivity.sol";
-import { TestHeaders } from "./ActivityTestBase.sol";
+import { TestHeaders } from "./modules/ActivityTestBase.sol";
 
 contract EpochBoundaryHarness {
     address public immutable store;

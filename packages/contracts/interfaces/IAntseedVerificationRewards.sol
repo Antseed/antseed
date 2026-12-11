@@ -6,8 +6,9 @@ pragma solidity ^0.8.24;
 ///
 ///         A `PRO_RATA` audit credits recipients for the epoch they audited, and each recipient's
 ///         share of the audit's epoch budget follows its credits. A `BOUNTY` audit awards fixed
-///         amounts out of its epoch budget. Credits and bounties for epoch `e` may arrive until the end
-///         of `e + 1`; `e` becomes claimable `claimDelayEpochs` later, and until then the owner may
+///         amounts out of its epoch budget. Credits for epoch `e` arrive during `e` and, with a grace
+///         window, `graceSeconds` into `e + 1`; `e` becomes claimable once that window closes and
+///         `claimDelayEpochs` more epochs pass, and until then bounties may arrive and the owner may
 ///         forfeit a recipient's credits or bounties. Anyone may claim for a recipient: the reward
 ///         always goes to the recipient. Budget no audit could pay is settled to the emissions gate.
 interface IAntseedVerificationRewards {
@@ -22,6 +23,7 @@ interface IAntseedVerificationRewards {
     event MaxAuditorShareBpsSet(address indexed audit, uint16 shareBps, uint256 fromEpoch);
     event MaxCreditsPerAuditorPerEpochSet(address indexed audit, uint32 maxCredits);
     event ClaimDelayEpochsSet(uint8 claimDelayEpochs);
+    event GraceSecondsSet(uint32 graceSeconds);
     event ClaimableEpochFloorSet(uint256 highestClaimableEpochPlusOne);
     event CreditsRecorded(
         address indexed audit,
@@ -49,7 +51,8 @@ interface IAntseedVerificationRewards {
         uint256 indexed epoch, uint256 unallocatedAmount, uint256 burnedAmount, uint256 reserveAmount
     );
 
-    /// @notice Credits `recipient` for `auditedEpoch` (the current or the previous epoch). Approved
+    /// @notice Credits `recipient` for `auditedEpoch` (the current epoch, or the previous one within
+    ///         `graceSeconds`). Approved
     ///         `PRO_RATA` audits only. Returns what was granted after the caps; 0, without reverting,
     ///         before the audit's rewards start or while it has no share of the epoch.
     function credit(uint256 auditedEpoch, address recipient, uint256 credits) external returns (uint256 credited);
@@ -60,6 +63,7 @@ interface IAntseedVerificationRewards {
 
     function isAudit(address audit) external view returns (bool);
     function claimDelayEpochs() external view returns (uint8);
+    function graceSeconds() external view returns (uint32);
     function auditShareBpsAt(address audit, uint256 epoch) external view returns (uint16);
     function maxAuditorShareBpsAt(address audit, uint256 epoch) external view returns (uint16);
     function auditBudget(address audit, uint256 epoch) external view returns (uint256);

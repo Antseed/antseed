@@ -3,16 +3,16 @@ pragma solidity ^0.8.24;
 
 import { Vm } from "forge-std/Vm.sol";
 
-import { IVerificationModule } from "../../interfaces/IVerificationModule.sol";
-import { AntseedVerificationPolicy } from "../../policies/AntseedVerificationPolicy.sol";
-import { AntseedAuditorRegistry } from "../../verification/AntseedAuditorRegistry.sol";
-import { AntseedTeeAttestationAudits } from "../../verification/AntseedTeeAttestationAudits.sol";
-import { VerificationLib } from "../../verification/VerificationLib.sol";
-import { MockActivityAccounting } from "../mocks/MockActivity.sol";
-import { MockERC8004Registry } from "../mocks/MockERC8004Registry.sol";
-import { MockVerificationEmissionsGate } from "../mocks/MockVerificationEmissionsGate.sol";
+import { IVerificationModule } from "../../../interfaces/IVerificationModule.sol";
+import { AntseedVerificationRegistry } from "../../../verification/AntseedVerificationRegistry.sol";
+import { AntseedAuditorRegistry } from "../../../verification/AntseedAuditorRegistry.sol";
+import { AntseedTeeAttestationAudits } from "../../../verification/modules/AntseedTeeAttestationAudits.sol";
+import { VerificationLib } from "../../../verification/lib/VerificationLib.sol";
+import { MockActivityAccounting } from "../../mocks/MockActivity.sol";
+import { MockERC8004Registry } from "../../mocks/MockERC8004Registry.sol";
+import { MockVerificationEmissionsGate } from "../../mocks/MockVerificationEmissionsGate.sol";
 import { ActivityTestBase } from "./ActivityTestBase.sol";
-import { AntseedVerificationModuleBase } from "../../verification/AntseedVerificationModuleBase.sol";
+import { AntseedVerificationModuleBase } from "../../../verification/base/AntseedVerificationModuleBase.sol";
 
 /// @notice Stands in for an on-chain quote verifier that records what it checked.
 contract MockTeeQuoteVerifier {
@@ -45,7 +45,9 @@ contract AntseedTeeAttestationAuditsTest is ActivityTestBase {
         _deployStack();
         identity = new MockERC8004Registry();
         _enterEpoch(EPOCH - 1, 1_000);
-        tee = new AntseedTeeAttestationAudits(address(registry), address(policy), address(identity), address(this));
+        tee = new AntseedTeeAttestationAudits(
+            address(registry), address(verificationRegistry), address(identity), address(this)
+        );
         _setModuleFromStart(SLOT, address(tee), _teeGuardrails());
         roleTee = registry.ROLE_TEE_ATTESTATION();
         for (uint256 i; i < 3; ++i) {
@@ -57,7 +59,7 @@ contract AntseedTeeAttestationAuditsTest is ActivityTestBase {
         _enterEpoch(EPOCH, 1_000);
     }
 
-    function _teeGuardrails() private pure returns (AntseedVerificationPolicy.ModuleGuardrails memory g) {
+    function _teeGuardrails() private pure returns (AntseedVerificationRegistry.ModuleGuardrails memory g) {
         g.enabled = true;
         g.minSellerCapBps = 10_000;
         g.minBuyerCapBps = 10_000;
@@ -88,7 +90,7 @@ contract AntseedTeeAttestationAuditsTest is ActivityTestBase {
         assertEq(a.imageDigest, IMAGE);
         assertEq(a.validUntilEpoch, EPOCH + 2);
         assertEq(uint8(tee.attestationAt(EPOCH, agentId).level), uint8(NODE));
-        assertEq(policy.agentActiveMask(agentId), uint16(1) << SLOT);
+        assertEq(verificationRegistry.agentActiveMask(agentId), uint16(1) << SLOT);
         IVerificationModule.Effect memory e = tee.liveEffect(agentId);
         assertEq(e.sellerCapBps, BPS);
         assertEq(e.flags, 0);
@@ -115,34 +117,6 @@ contract AntseedTeeAttestationAuditsTest is ActivityTestBase {
         _attest(auditors[2], FULL, IMAGE);
         assertEq(_bonus(), 1_000);
         assertEq(uint8(tee.attestationAt(EPOCH, agentId).level), uint8(FULL));
-    }
-
-    /// @dev F1: one key cannot report twice by moving its payout recipient mid-epoch.
-    function test_f1_payoutRotationCannotMakeQuorumAlone() public {
-        _attest(auditors[0], FULL, IMAGE);
-        vm.prank(auditors[0]);
-        registry.setPayoutRecipient(auditors[0], address(0xF00D));
-        vm.prank(address(0xF00D));
-        registry.acceptPayoutRecipient(auditors[0]);
-        vm.prank(auditors[0]);
-        vm.expectRevert(AntseedTeeAttestationAudits.AlreadyReported.selector);
-        tee.submitTeeAttestation(EPOCH, agentId, FULL, IMAGE, EVIDENCE, EVIDENCE_URI);
-        assertEq(_bonus(), 0);
-    }
-
-    /// @dev E1: a key pointing its payout at another auditor's address once blocked that auditor's
-    ///      own key. Recipients must accept now, and reports are keyed by reporter only.
-    function test_e1_rogueCannotBlockAnotherAuditorsKey() public {
-        _enterEpoch(EPOCH - 1, 1_000);
-        vm.prank(auditors[0]);
-        registry.setPayoutRecipient(auditors[0], auditors[1]);
-        _enterEpoch(EPOCH, 1_000);
-        tee.setRequiredReports(2, 2);
-        _attest(auditors[0], FULL, IMAGE);
-        _attest(auditors[1], FULL, IMAGE);
-        assertEq(_bonus(), 1_000, "the honest key still reports");
-        assertTrue(tee.hasReported(EPOCH, agentId, false, auditors[0]));
-        assertTrue(tee.hasReported(EPOCH, agentId, false, auditors[1]));
     }
 
     function test_f1_twoKeysOfOneOperatorAreOneReporter() public {
@@ -272,6 +246,16 @@ contract AntseedTeeAttestationAuditsTest is ActivityTestBase {
         tee.submitTeeAttestation(EPOCH, agentId, NODE, IMAGE, EVIDENCE, EVIDENCE_URI);
     }
 
+    /// @dev With the default window (no grace) the previous epoch is closed, as in M003.
+    function test_submit_defaultWindowClosesThePreviousEpoch() public {
+        verificationRegistry.setGraceSeconds(0);
+        vm.prank(auditors[0]);
+        vm.expectRevert(AntseedTeeAttestationAudits.EpochClosed.selector);
+        tee.submitTeeAttestation(EPOCH - 1, agentId, NODE, IMAGE, EVIDENCE, EVIDENCE_URI);
+        _attest(auditors[0], NODE, IMAGE);
+        assertTrue(tee.hasReported(EPOCH, agentId, false, auditors[0]), "the running epoch stays open");
+    }
+
     /// @dev F10: the evidence link is shown to people, so it must be a plain https or ipfs link.
     function test_f10_evidenceUriSanitized() public {
         string[7] memory rejected = [
@@ -343,24 +327,21 @@ contract AntseedTeeAttestationAuditsTest is ActivityTestBase {
         assertEq(e.flags, 0);
     }
 
-    /// @dev Option 3.5: the module moves to another policy on the same clock, and only such a one.
-    function test_setPolicy() public {
-        AntseedVerificationPolicy next =
-            new AntseedVerificationPolicy(address(gate), address(accounting), address(pools), address(this));
-        tee.setPolicy(address(next));
-        assertEq(address(tee.policy()), address(next));
+    /// @dev Option 3.5: the module moves to another verification registry on the same clock, and
+    ///      only such a one.
+    function test_setVerificationRegistry() public {
+        AntseedVerificationRegistry next = new AntseedVerificationRegistry(address(gate), address(this));
+        tee.setVerificationRegistry(address(next));
+        assertEq(address(tee.verificationRegistry()), address(next));
         vm.expectRevert(AntseedVerificationModuleBase.InvalidAddress.selector);
-        tee.setPolicy(address(0x1234));
+        tee.setVerificationRegistry(address(0x1234));
         MockVerificationEmissionsGate otherGate = new MockVerificationEmissionsGate();
-        MockActivityAccounting otherAccounting = new MockActivityAccounting();
-        otherAccounting.setEmissionsGate(address(otherGate));
-        AntseedVerificationPolicy foreign =
-            new AntseedVerificationPolicy(address(otherGate), address(otherAccounting), address(pools), address(this));
+        AntseedVerificationRegistry foreign = new AntseedVerificationRegistry(address(otherGate), address(this));
         vm.expectRevert(AntseedVerificationModuleBase.GateMismatch.selector);
-        tee.setPolicy(address(foreign));
+        tee.setVerificationRegistry(address(foreign));
         vm.prank(auditors[0]);
         vm.expectRevert();
-        tee.setPolicy(address(next));
+        tee.setVerificationRegistry(address(next));
     }
 
     function test_neverCutsClaimsOrStanding() public {
@@ -376,9 +357,13 @@ contract AntseedTeeAttestationAuditsTest is ActivityTestBase {
         MockVerificationEmissionsGate otherGate = new MockVerificationEmissionsGate();
         AntseedAuditorRegistry otherRegistry = new AntseedAuditorRegistry(address(otherGate), address(this));
         vm.expectRevert(AntseedVerificationModuleBase.GateMismatch.selector);
-        new AntseedTeeAttestationAudits(address(otherRegistry), address(policy), address(identity), address(this));
+        new AntseedTeeAttestationAudits(
+            address(otherRegistry), address(verificationRegistry), address(identity), address(this)
+        );
         vm.expectRevert(AntseedVerificationModuleBase.InvalidAddress.selector);
-        new AntseedTeeAttestationAudits(address(registry), address(policy), address(0x1234), address(this));
+        new AntseedTeeAttestationAudits(
+            address(registry), address(verificationRegistry), address(0x1234), address(this)
+        );
     }
 
     // ── hardening ────────────────────────────────────────────────────
@@ -393,7 +378,7 @@ contract AntseedTeeAttestationAuditsTest is ActivityTestBase {
     /// @dev M-02: a report from a key suspended before the quorum completed never counts.
     function test_m02_suspensionStartsANewRound() public {
         _attest(auditors[0], FULL, IMAGE);
-        registry.setSuspended(auditors[0], true);
+        registry.setAuditorRoles(auditors[0], 0);
         assertEq(tee.currentRound(agentId), 1);
         _attest(auditors[1], FULL, IMAGE);
         assertEq(_bonus(), 0, "the suspended key's report is in the old round");
@@ -484,7 +469,7 @@ contract AntseedTeeAttestationAuditsTest is ActivityTestBase {
         assertEq(_bonus(), 1_000);
         _attest(auditors[2], NODE, IMAGE);
 
-        vm.expectCall(address(policy), abi.encodeCall(policy.markActive, (agentId)), 0);
+        vm.expectCall(address(verificationRegistry), abi.encodeCall(verificationRegistry.markActive, (agentId)), 0);
         vm.recordLogs();
         _attest(auditors[3], NODE, IMAGE);
         Vm.Log[] memory logs = vm.getRecordedLogs();

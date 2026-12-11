@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: MIT
 pragma solidity ^0.8.24;
 
-import { IBlockhashStore } from "../interfaces/IBlockhashStore.sol";
+import { IBlockhashStore } from "../../interfaces/IBlockhashStore.sol";
 
 /// @notice Proves which block opened an epoch: the first block whose timestamp is at or after the
 ///         epoch start. The caller presents that block's RLP header and the header before it; the

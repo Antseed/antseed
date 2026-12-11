@@ -1,11 +1,11 @@
 // SPDX-License-Identifier: MIT
 pragma solidity ^0.8.24;
 
-import { IAntseedAuditorRegistry } from "../interfaces/IAntseedAuditorRegistry.sol";
-import { IAntseedVerificationRewards } from "../interfaces/IAntseedVerificationRewards.sol";
-import { AntseedBillingAudits as Billing, BillingCodes } from "./AntseedBillingAudits.sol";
-import { AntseedModelAuditBase } from "./AntseedModelAuditBase.sol";
-import { AntseedVerificationModuleBase } from "./AntseedVerificationModuleBase.sol";
+import { IAntseedAuditorRegistry } from "../../interfaces/IAntseedAuditorRegistry.sol";
+import { IAntseedVerificationRewards } from "../../interfaces/IAntseedVerificationRewards.sol";
+import { AntseedBillingAudits as Billing, BillingCodes } from "../modules/AntseedBillingAudits.sol";
+import { AntseedModelAuditBase } from "../base/AntseedModelAuditBase.sol";
+import { AntseedVerificationModuleBase } from "../base/AntseedVerificationModuleBase.sol";
 
 /// @notice The bookkeeping of `AntseedBillingAudits`: per report round who reported what, the
 ///         fault-check quorum and the cache-status quorum; per agent its services' verdicts, cache
@@ -305,7 +305,7 @@ library BillingRounds {
     ///         report about the grace epoch never replaces one from the current epoch). A new model
     ///         resets the service first; a second FAULT of the same epoch adds its checks; a FAULT
     ///         publishes IMPOSSIBLE caching when its checks include it, and UNMEASURED otherwise.
-    ///         Returns whether the agent is to be marked active in the policy.
+    ///         Returns whether the agent is to be marked active in the verification registry.
     function recordVerdict(Agent storage agent, Round storage round, Verdict memory v)
         internal
         returns (bool markActive)
@@ -344,7 +344,7 @@ library BillingRounds {
 
     /// @notice Republishes the cache prior of the service's live non-FAULT status of (epoch, model)
     ///         after a cache vote moved without a new verdict; never a status of another epoch or
-    ///         model. Returns whether the agent is to be marked active in the policy.
+    ///         model. Returns whether the agent is to be marked active in the verification registry.
     function refresh(Agent storage agent, Round storage round, Verdict memory v) internal returns (bool markActive) {
         Billing.BillingServiceStatus storage service = agent.services[v.serviceHash];
         Billing.BillingVerdict verdict = service.verdict;
@@ -393,7 +393,7 @@ library BillingRounds {
     }
 
     /// @dev Counts the service's verdict in the epoch it stops counting in. Only CLEAN and FAULT are
-    ///      counted. A FAULT marks the agent active in the policy; a cache-verified CLEAN does only
+    ///      counted. A FAULT marks the agent active in the verification registry; a cache-verified CLEAN does only
     ///      while it earns a bonus, so clean agents cost settlements nothing.
     function _count(Agent storage agent, Billing.BillingServiceStatus storage service, bool bonusOn)
         private

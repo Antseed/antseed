@@ -2,16 +2,15 @@
 pragma solidity ^0.8.24;
 
 /// @notice One verification method (KBF, canary probes, captive base, established buyers...). It
-///         owns its own verdicts and tells `AntseedVerificationPolicy` what they mean for an agent's
-///         points, as one `Effect`. The policy clamps every effect to the module's guardrails.
+///         owns its own verdicts and tells `AntseedVerificationRegistry` what they mean for an agent's
+///         points, as one `Effect`. The verification registry clamps every effect to the module's guardrails.
 interface IVerificationModule {
     /// @param sellerCapBps Seller multiplier, 10,000 neutral, 0 zeroes the seller.
     /// @param buyerCapBps Buyer multiplier, 10,000 neutral, 0 zeroes the buyer.
     /// @param sellerBonusBps Seller bonus, added across modules.
     /// @param buyerBonusBps Buyer bonus, added across modules.
     /// @param flags `VerificationEffects.FLAG_FAULT` turns off every module's bonus;
-    ///        `FLAG_NO_STANDING` says the verdict also costs good standing and `FLAG_PROBATION` that it
-    ///        put the agent on the policy's shared probation (both informational).
+    ///        `FLAG_NO_STANDING` says the verdict also costs good standing (informational).
     struct Effect {
         uint16 sellerCapBps;
         uint16 buyerCapBps;
@@ -24,7 +23,7 @@ interface IVerificationModule {
     function liveEffect(uint256 agentId) external view returns (Effect memory);
 
     /// @notice The effect on `agentId`'s reward for `epoch`, from verdicts about `epoch` itself. It
-    ///         never changes once `policy.claimableAt(epoch)` is true.
+    ///         never changes once `verificationRegistry.claimableAt(epoch)` is true.
     function epochEffect(uint256 agentId, uint256 epoch) external view returns (Effect memory);
 
     /// @notice Whether this module costs `agentId` good standing in `epoch`. Reads only verdicts
@@ -37,7 +36,6 @@ library VerificationEffects {
     uint16 internal constant BPS = 10_000;
     uint8 internal constant FLAG_FAULT = 1 << 0;
     uint8 internal constant FLAG_NO_STANDING = 1 << 1;
-    uint8 internal constant FLAG_PROBATION = 1 << 2;
 
     function neutral() internal pure returns (IVerificationModule.Effect memory) {
         return IVerificationModule.Effect(BPS, BPS, 0, 0, 0);

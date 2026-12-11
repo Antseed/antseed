@@ -3,12 +3,17 @@ pragma solidity ^0.8.24;
 
 import { Test } from "forge-std/Test.sol";
 
-import { AntseedVerificationPolicy } from "../../policies/AntseedVerificationPolicy.sol";
-import { AntseedAuditorRegistry } from "../../verification/AntseedAuditorRegistry.sol";
-import { AntseedEpochBoundaries } from "../../verification/AntseedEpochBoundaries.sol";
-import { AntseedVerificationRewards } from "../../verification/AntseedVerificationRewards.sol";
-import { MockActivityAccounting, MockActivityBlockhashStore, MockActivitySellerPools } from "../mocks/MockActivity.sol";
-import { MockVerificationEmissionsGate } from "../mocks/MockVerificationEmissionsGate.sol";
+import { AntseedVerificationPointsPolicyV2 } from "../../../policies/AntseedVerificationPointsPolicyV2.sol";
+import { AntseedVerificationRegistry } from "../../../verification/AntseedVerificationRegistry.sol";
+import { AntseedAuditorRegistry } from "../../../verification/AntseedAuditorRegistry.sol";
+import { AntseedEpochBoundaries } from "../../../verification/AntseedEpochBoundaries.sol";
+import { AntseedVerificationRewards } from "../../../verification/AntseedVerificationRewards.sol";
+import {
+    MockActivityAccounting,
+    MockActivityBlockhashStore,
+    MockActivitySellerPools
+} from "../../mocks/MockActivity.sol";
+import { MockVerificationEmissionsGate } from "../../mocks/MockVerificationEmissionsGate.sol";
 
 /// @notice RLP encoding of minimal block headers for epoch-boundary tests.
 library TestHeaders {
@@ -75,9 +80,10 @@ library TestHeaders {
     }
 }
 
-/// @notice Shared wiring for verification tests: a mock gate on a fixed schedule, mock usage
-///         accounting and seller pools, the real verification policy, auditor registry, rewards and
-///         epoch boundaries, and helpers to move through epochs and record epoch boundaries.
+/// @notice Shared wiring for verification tests: a mock gate on a fixed schedule, mock usage accounting
+///         and seller pools, the real verification registry and its points policy, auditor registry,
+///         rewards and epoch boundaries, and helpers to move through epochs and record epoch
+///         boundaries.
 abstract contract ActivityTestBase is Test {
     uint256 internal constant GENESIS = 1_000_000;
     uint256 internal constant EPOCH_DURATION = 7 days;
@@ -87,7 +93,8 @@ abstract contract ActivityTestBase is Test {
     MockActivityAccounting internal accounting;
     MockActivitySellerPools internal pools;
     MockActivityBlockhashStore internal blockhashStore;
-    AntseedVerificationPolicy internal policy;
+    AntseedVerificationRegistry internal verificationRegistry;
+    AntseedVerificationPointsPolicyV2 internal pointsPolicy;
     AntseedAuditorRegistry internal registry;
     AntseedVerificationRewards internal rewards;
     AntseedEpochBoundaries internal boundaries;
@@ -102,32 +109,36 @@ abstract contract ActivityTestBase is Test {
         accounting.setSellerPools(address(pools));
         accounting.setEmissionsGate(address(gate));
         blockhashStore = new MockActivityBlockhashStore();
-        policy = new AntseedVerificationPolicy(address(gate), address(accounting), address(pools), address(this));
+        verificationRegistry = new AntseedVerificationRegistry(address(gate), address(this));
+        pointsPolicy =
+            new AntseedVerificationPointsPolicyV2(address(verificationRegistry), address(pools), address(this));
         registry = new AntseedAuditorRegistry(address(gate), address(this));
         rewards = new AntseedVerificationRewards(address(gate), MINTER_ID, address(this));
         boundaries = new AntseedEpochBoundaries(address(gate), address(blockhashStore));
+        _enableGraceEpoch();
     }
 
-    /// @notice Sets `auditor`'s payout recipient as if set the epoch before, so it applies now.
+    /// @notice The module suites run with a full grace epoch: audits and credits for epoch `e` land
+    ///         until the end of `e + 1`, the registry finalizes `e` at `e + 2` and rewards hold it
+    ///         back one more epoch. The defaults (no grace, no delay) are tested on their own.
+    function _enableGraceEpoch() internal {
+        verificationRegistry.setGraceSeconds(uint32(EPOCH_DURATION));
+        rewards.setGraceSeconds(uint32(EPOCH_DURATION));
+        rewards.setClaimDelayEpochs(1);
+    }
+
+    /// @notice Routes `auditor`'s rewards to `recipient` in every epoch, as a registry that maps
+    ///         several keys of one operator to one recipient would (the V1 registry pays each key).
     function _payoutNow(address auditor, address recipient) internal {
-        uint256 epoch = gate.currentEpoch();
-        gate.setCurrentEpoch(epoch - 1);
-        _setPayout(auditor, recipient);
-        gate.setCurrentEpoch(epoch);
+        vm.mockCall(
+            address(registry), abi.encodeWithSelector(registry.payoutOfAt.selector, auditor), abi.encode(recipient)
+        );
+        vm.mockCall(address(registry), abi.encodeCall(registry.payoutOf, (auditor)), abi.encode(recipient));
     }
 
-    /// @notice Moves `auditor`'s payout recipient from the next epoch on, with the recipient's consent.
-    function _setPayout(address auditor, address recipient) internal {
-        registry.setPayoutRecipient(auditor, recipient);
-        if (recipient != address(0) && recipient != auditor) {
-            vm.prank(recipient);
-            registry.acceptPayoutRecipient(auditor);
-        }
-    }
-
-    /// @notice Gives `auditor` `roleMask` from the current epoch on.
+    /// @notice Gives `auditor` `roleMask`, at once.
     function _addAuditor(address auditor, uint32 roleMask) internal {
-        registry.setAuditorRolesImmediate(auditor, roleMask);
+        registry.setAuditorRoles(auditor, roleMask);
     }
 
     /// @notice Moves to `epoch`, `elapsedBps` of the way through it.
@@ -138,7 +149,7 @@ abstract contract ActivityTestBase is Test {
 
     /// @notice Open guardrails: the module may cut to zero, give up to 5,000 bps on each side and set
     ///         faults.
-    function _openGuardrails() internal pure returns (AntseedVerificationPolicy.ModuleGuardrails memory g) {
+    function _openGuardrails() internal pure returns (AntseedVerificationRegistry.ModuleGuardrails memory g) {
         g.enabled = true;
         g.maxSellerBonusBps = 5_000;
         g.maxBuyerBonusBps = 5_000;
@@ -153,12 +164,12 @@ abstract contract ActivityTestBase is Test {
 
     /// @notice Sets a slot as if before epoch 1, so its claim config covers every epoch a test uses. A
     ///         slot set now cuts claims only from the next epoch (`test_setModule_claimConfigFromNextEpoch`).
-    function _setModuleFromStart(uint8 slotIdx, address module, AntseedVerificationPolicy.ModuleGuardrails memory g)
+    function _setModuleFromStart(uint8 slotIdx, address module, AntseedVerificationRegistry.ModuleGuardrails memory g)
         internal
     {
         uint256 epoch = gate.currentEpoch();
         gate.setCurrentEpoch(0);
-        policy.setModule(slotIdx, module, g);
+        verificationRegistry.setModule(slotIdx, module, g);
         gate.setCurrentEpoch(epoch);
     }
 

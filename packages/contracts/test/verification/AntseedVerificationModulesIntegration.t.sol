@@ -2,31 +2,35 @@
 pragma solidity ^0.8.24;
 
 import { AntseedPointsPolicyRegistry } from "../../policies/AntseedPointsPolicyRegistry.sol";
-import { AntseedVerificationPolicy } from "../../policies/AntseedVerificationPolicy.sol";
+import { AntseedVerificationRegistry } from "../../verification/AntseedVerificationRegistry.sol";
 import { IAntseedVerificationRewards } from "../../interfaces/IAntseedVerificationRewards.sol";
-import { AntseedActivityQuorumAudits } from "../../verification/AntseedActivityQuorumAudits.sol";
-import { AntseedBillingAudits, BillingCodes } from "../../verification/AntseedBillingAudits.sol";
-import { AntseedCaptiveBaseAudits } from "../../verification/AntseedCaptiveBaseAudits.sol";
-import { AntseedEstablishedBuyersAudits } from "../../verification/AntseedEstablishedBuyersAudits.sol";
-import { AntseedTeeAttestationAudits } from "../../verification/AntseedTeeAttestationAudits.sol";
+import { AntseedActivityQuorumAudits } from "../../verification/modules/AntseedActivityQuorumAudits.sol";
+import { AntseedBillingAudits, BillingCodes } from "../../verification/modules/AntseedBillingAudits.sol";
+import { AntseedCaptiveBaseAudits } from "../../verification/modules/AntseedCaptiveBaseAudits.sol";
+import { AntseedEstablishedBuyersAudits } from "../../verification/modules/AntseedEstablishedBuyersAudits.sol";
+import { AntseedKbfAuditsV2 } from "../../verification/modules/AntseedKbfAuditsV2.sol";
+import { AntseedTeeAttestationAudits } from "../../verification/modules/AntseedTeeAttestationAudits.sol";
 import { MockActivityChannels } from "../mocks/MockActivity.sol";
 import { MockERC8004Registry } from "../mocks/MockERC8004Registry.sol";
 import { MockVerificationModule } from "../mocks/MockVerificationModule.sol";
 import { MockVerificationSellerPools } from "../mocks/MockVerificationSellerPools.sol";
-import { StateAuditTestBase } from "./StateAuditTestBase.sol";
+import { StateAuditTestBase } from "./modules/StateAuditTestBase.sol";
 
-/// @notice The real canary, captive-base, established-buyers, TEE and billing modules behind the
-///         verification policy, read through the points policy registry the way usage accounting reads
-///         it. Slot 0 stands in for a model audit (a DIFF fault cutting both sides, or a SAME bonus).
-///         Every penalty slot has open buyer floors (`minBuyerCapBps` 0), so a penalty cuts every
-///         buyer as much as the seller, and every buyer of an honest seller gets its bonuses.
+/// @notice All six real modules (KBF, canary, captive base, established buyers, TEE and billing) behind
+///         the verification registry, read through the points policy registry and
+///         `AntseedVerificationPointsPolicyV2` the way usage accounting reads them. Slot 7 holds a mock
+///         module for failure modes. Every penalty slot has open buyer floors (`minBuyerCapBps` 0), so
+///         a penalty cuts every buyer as much as the seller, and every buyer of an honest seller gets
+///         its bonuses.
 contract AntseedVerificationModulesIntegrationTest is StateAuditTestBase {
-    uint8 private constant FAULT_SLOT = 0;
+    uint8 private constant KBF_SLOT = 0;
     uint8 private constant CANARY_SLOT = 1;
     uint8 private constant CAPTIVE_SLOT = 2;
     uint8 private constant ESTABLISHED_SLOT = 3;
     uint8 private constant TEE_SLOT = 4;
     uint8 private constant BILLING_SLOT = 5;
+    uint8 private constant MOCK_SLOT = 7;
+    bytes32 private constant KBF_MODEL = keccak256("example-kbf-model");
     bytes32 private constant BILLED_MODEL = keccak256("example-model");
     uint256 private constant RAW = 1_000_000;
     bytes32 private constant IMAGE = keccak256("example-seller-image");
@@ -36,7 +40,8 @@ contract AntseedVerificationModulesIntegrationTest is StateAuditTestBase {
     AntseedCaptiveBaseAudits private captive;
     AntseedEstablishedBuyersAudits private established;
     AntseedTeeAttestationAudits private tee;
-    MockVerificationModule private diffModule;
+    MockVerificationModule private mockModule;
+    AntseedKbfAuditsV2 private kbf;
     MockERC8004Registry private identity;
     AntseedBillingAudits private billing;
     MockVerificationSellerPools private billingPools;
@@ -48,6 +53,7 @@ contract AntseedVerificationModulesIntegrationTest is StateAuditTestBase {
     address private otherBuyer = address(0xC1);
     address[2] private teeAuditors = [address(0x7EE0), address(0x7EE1)];
     address[2] private canaryAuditors = [address(0xCA0), address(0xCA1)];
+    address[2] private kbfAuditors = [address(0xCBF0), address(0xCBF1)];
     address[2] private billingAuditors = [address(0xB111), address(0xB112)];
 
     function setUp() public {
@@ -61,17 +67,29 @@ contract AntseedVerificationModulesIntegrationTest is StateAuditTestBase {
         pools.setSeller(seller, AGENT);
 
         captive = new AntseedCaptiveBaseAudits(
-            address(registry), address(policy), address(accounting), address(deposits), address(this)
+            address(registry),
+            address(verificationRegistry),
+            address(accounting),
+            address(pools),
+            address(deposits),
+            address(this)
         );
         established = new AntseedEstablishedBuyersAudits(
-            address(registry), address(policy), address(accounting), address(deposits), address(this)
+            address(registry),
+            address(verificationRegistry),
+            address(accounting),
+            address(pools),
+            address(deposits),
+            address(this)
         );
-        tee = new AntseedTeeAttestationAudits(address(registry), address(policy), address(identity), address(this));
-        diffModule = new MockVerificationModule();
-        _registerModule(FAULT_SLOT, address(diffModule));
+        tee = new AntseedTeeAttestationAudits(
+            address(registry), address(verificationRegistry), address(identity), address(this)
+        );
+        mockModule = new MockVerificationModule();
+        _registerModule(MOCK_SLOT, address(mockModule));
         canary = new AntseedActivityQuorumAudits(
             address(registry),
-            address(policy),
+            address(verificationRegistry),
             address(rewards),
             address(pools),
             address(new MockActivityChannels()),
@@ -82,7 +100,7 @@ contract AntseedVerificationModulesIntegrationTest is StateAuditTestBase {
         rewards.setAudit(address(canary), true, IAntseedVerificationRewards.AuditMode.PRO_RATA);
         _registerModule(CAPTIVE_SLOT, address(captive));
         _registerModule(ESTABLISHED_SLOT, address(established));
-        AntseedVerificationPolicy.ModuleGuardrails memory g;
+        AntseedVerificationRegistry.ModuleGuardrails memory g;
         g.enabled = true;
         g.minSellerCapBps = 10_000;
         g.minBuyerCapBps = 10_000;
@@ -94,26 +112,37 @@ contract AntseedVerificationModulesIntegrationTest is StateAuditTestBase {
         billingPools.setPower(AGENT, NOW_EPOCH, 1e18);
         billing = new AntseedBillingAudits(
             address(registry),
-            address(policy),
+            address(verificationRegistry),
             address(rewards),
             address(billingPools),
             address(identity),
             address(this)
         );
-        AntseedVerificationPolicy.ModuleGuardrails memory b;
+        kbf = new AntseedKbfAuditsV2(
+            address(registry),
+            address(verificationRegistry),
+            address(rewards),
+            address(billingPools),
+            address(identity),
+            address(this)
+        );
+        _registerModule(KBF_SLOT, address(kbf));
+        rewards.setAudit(address(kbf), true, IAntseedVerificationRewards.AuditMode.PRO_RATA);
+        AntseedVerificationRegistry.ModuleGuardrails memory b;
         b.enabled = true;
         b.maxSellerBonusBps = 500;
         b.maxBuyerBonusBps = 500;
         b.canSetFault = true;
         _setModuleFromStart(BILLING_SLOT, address(billing), b);
-        policy.setPolicyActive(true);
+        pointsPolicy.setPolicyActive(true);
 
         chain = new AntseedPointsPolicyRegistry(address(this));
-        chain.registerPolicy(address(policy));
+        chain.registerPolicy(address(pointsPolicy));
         for (uint256 i; i < teeAuditors.length; ++i) {
             _addAuditor(teeAuditors[i], registry.ROLE_TEE_ATTESTATION());
             _addAuditor(billingAuditors[i], registry.ROLE_BILLING());
             _addAuditor(canaryAuditors[i], registry.ROLE_ACTIVITY_QUORUM());
+            _addAuditor(kbfAuditors[i], registry.ROLE_KBF());
         }
     }
 
@@ -138,6 +167,16 @@ contract AntseedVerificationModulesIntegrationTest is StateAuditTestBase {
         for (uint256 i; i < billingAuditors.length; ++i) {
             vm.prank(billingAuditors[i]);
             billing.submitBillingAudit(NOW_EPOCH, BILLED_MODEL, keccak256("evidence"), "", list);
+        }
+    }
+
+    /// @dev Both KBF auditors report `verdict` for one of AGENT's services.
+    function _kbfAudit(AntseedKbfAuditsV2.ModelVerdict verdict) private {
+        AntseedKbfAuditsV2.ServiceResult[] memory list = new AntseedKbfAuditsV2.ServiceResult[](1);
+        list[0] = AntseedKbfAuditsV2.ServiceResult(AGENT, bytes32(uint256(1)), verdict);
+        for (uint256 i; i < kbfAuditors.length; ++i) {
+            vm.prank(kbfAuditors[i]);
+            kbf.submitModelAudit(NOW_EPOCH, KBF_MODEL, keccak256("evidence"), "ipfs://example", list);
         }
     }
 
@@ -192,7 +231,13 @@ contract AntseedVerificationModulesIntegrationTest is StateAuditTestBase {
     function _establishedAudit() private {
         accounting.setAgentEpochPoints(AUDITED, AGENT, 10_000e6);
         diversifiedBuyer = _diversifiedBuyer(
-            AUDITED, AGENT, 8_000e6, 100 * RAW, 50 * RAW, 50 * RAW, policy.epochStartTime(AUDITED) - 28 days
+            AUDITED,
+            AGENT,
+            8_000e6,
+            100 * RAW,
+            50 * RAW,
+            50 * RAW,
+            verificationRegistry.epochStartTime(AUDITED) - 28 days
         );
         uint256[][] memory others = new uint256[][](1);
         others[0] = _othersAB();
@@ -204,9 +249,14 @@ contract AntseedVerificationModulesIntegrationTest is StateAuditTestBase {
     /// @dev Two fully captive audited epochs in a row: a captive-base penalty on AUDITED, moderate,
     ///      or severe when the buyers are fresh (first channel a day before the epoch).
     function _captivePenalty(bool fresh) private {
-        for (uint256 e = AUDITED - 1; e <= AUDITED; ++e) {
+        _captivePenaltyAt(AUDITED, fresh);
+    }
+
+    /// @dev Two fully captive epochs ending with `last`: a captive-base penalty on `last`.
+    function _captivePenaltyAt(uint256 last, bool fresh) private {
+        for (uint256 e = last - 1; e <= last; ++e) {
             accounting.setAgentEpochPoints(e, AGENT, 1_200e6);
-            uint256 firstChannelAt = fresh ? policy.epochStartTime(e) - 1 days : 0;
+            uint256 firstChannelAt = fresh ? verificationRegistry.epochStartTime(e) - 1 days : 0;
             address[] memory buyers = new address[](2);
             buyers[0] = _captiveBuyer(e, AGENT, 600e6, firstChannelAt);
             buyers[1] = _captiveBuyer(e, AGENT, 600e6, firstChannelAt);
@@ -232,12 +282,12 @@ contract AntseedVerificationModulesIntegrationTest is StateAuditTestBase {
         assertEq(s, (RAW * 11_600) / BPS, "an honest seller earns its bonuses on every buyer's spend");
         assertEq(b, (RAW * 10_600) / BPS, "and every buyer earns the buyer bonuses");
 
-        policy.setMaxTotalBonusBps(1_200);
+        verificationRegistry.setMaxTotalBonusBps(1_200);
         (s,) = _settle(diversifiedBuyer);
         assertEq(s, (RAW * 11_200) / BPS, "capped by maxTotalBonusBps");
 
         tee.setBonusParams(500, 5_000, 0, 2_000);
-        policy.setMaxTotalBonusBps(5_000);
+        verificationRegistry.setMaxTotalBonusBps(5_000);
         (s, b) = _settle(diversifiedBuyer);
         assertEq(s, (RAW * 12_100) / BPS, "the TEE slot's seller guardrail caps it at 15%");
         assertEq(b, (RAW * 12_100) / BPS, "the TEE slot's buyer guardrail caps it at 15%");
@@ -245,11 +295,11 @@ contract AntseedVerificationModulesIntegrationTest is StateAuditTestBase {
 
     function test_diffFaultWipesTeeBonus() public {
         _attestFullStack();
-        diffModule.setLive(9_600, 9_600, 0, 1);
-        diffModule.mark(policy, AGENT);
+        _kbfAudit(AntseedKbfAuditsV2.ModelVerdict.DIFF);
         (uint256 s, uint256 b) = _settle(otherBuyer);
-        assertEq(s, (RAW * 9_600) / BPS);
+        assertEq(s, (RAW * 9_600) / BPS, "one DIFF: 400 bps, no TEE bonus");
         assertEq(b, (RAW * 9_600) / BPS, "the buyer is cut with the seller");
+        assertEq(verificationRegistry.agentClaimBps(AGENT, NOW_EPOCH), 9_600);
     }
 
     function test_captivePenaltyWipesTeeBonusAndCutsTheClaim() public {
@@ -258,7 +308,7 @@ contract AntseedVerificationModulesIntegrationTest is StateAuditTestBase {
         (uint256 s, uint256 b) = _settle(otherBuyer);
         assertEq(s, (RAW * 6_400) / BPS, "seller cap, no TEE bonus");
         assertEq(b, (RAW * 6_400) / BPS, "the buyer shares the seller's cap");
-        assertEq(policy.agentClaimBps(AGENT, AUDITED), 6_400, "the TEE slot never touches claims");
+        assertEq(verificationRegistry.agentClaimBps(AGENT, AUDITED), 6_400, "the TEE slot never touches claims");
     }
 
     /// @dev A severe captive-base penalty (0%) zeroes the seller, every buyer and the epoch claim.
@@ -270,7 +320,7 @@ contract AntseedVerificationModulesIntegrationTest is StateAuditTestBase {
         assertEq(b, 0, "the buyer is zeroed with the seller");
         (s, b) = _settle(_nextBuyer());
         assertEq(s + b, 0, "so is any other buyer");
-        assertEq(policy.agentClaimBps(AGENT, AUDITED), 0);
+        assertEq(verificationRegistry.agentClaimBps(AGENT, AUDITED), 0);
     }
 
     /// @dev A confirmed canary BAD (0%) zeroes the seller, every buyer and the epoch claim, and wipes
@@ -278,24 +328,53 @@ contract AntseedVerificationModulesIntegrationTest is StateAuditTestBase {
     function test_canaryBadZeroesSellerAndBuyers() public {
         _establishedAudit();
         _attestFullStack();
-        pools.setFlatStake(AGENT, 1);
-        for (uint256 i; i < canaryAuditors.length; ++i) {
-            vm.prank(canaryAuditors[i]);
-            canary.submitObservation(NOW_EPOCH, AGENT, true, keccak256("transcript"), "ipfs://example", "");
-        }
+        _canaryBad(NOW_EPOCH);
         (uint256 s, uint256 b) = _settle(diversifiedBuyer);
         assertEq(s, 0);
         assertEq(b, 0, "the buyer is zeroed with the seller");
         (s, b) = _settle(otherBuyer);
         assertEq(s + b, 0);
-        assertEq(policy.agentClaimBps(AGENT, NOW_EPOCH), 0);
-        assertTrue(policy.isOnProbation(NOW_EPOCH + 1, AGENT));
+        assertEq(verificationRegistry.agentClaimBps(AGENT, NOW_EPOCH), 0);
+        assertTrue(verificationRegistry.isDisqualifiedAt(NOW_EPOCH + 1, AGENT), "costs standing next epoch");
+    }
+
+    /// @dev A canary BAD costs standing while it is live, so a captive-base penalty within the
+    ///      lookback is severe (0%) for the seller, every buyer and the claim; nothing is stored in the
+    ///      registry, so clearing the BAD stops the escalation with no further transaction.
+    function test_canaryBadEscalatesCaptivePenalty() public {
+        _canaryBad(NOW_EPOCH);
+        _enterEpoch(NOW_EPOCH + 3, 1_000);
+        assertTrue(verificationRegistry.isDisqualifiedAt(NOW_EPOCH + 1, AGENT));
+        _captivePenaltyAt(NOW_EPOCH + 2, false);
+        (uint256 s, uint256 b) = _settle(otherBuyer);
+        assertEq(s + b, 0, "severe: seller and buyer zeroed");
+        assertEq(verificationRegistry.agentClaimBps(AGENT, NOW_EPOCH + 2), 0);
+    }
+
+    function test_clearedCanaryBadNoLongerEscalates() public {
+        _canaryBad(NOW_EPOCH);
+        canary.clearVerdict(NOW_EPOCH, AGENT);
+        _enterEpoch(NOW_EPOCH + 3, 1_000);
+        assertFalse(verificationRegistry.isDisqualifiedAt(NOW_EPOCH + 1, AGENT));
+        _captivePenaltyAt(NOW_EPOCH + 2, false);
+        (uint256 s, uint256 b) = _settle(otherBuyer);
+        assertEq(s, (RAW * 6_400) / BPS, "moderate");
+        assertEq(b, (RAW * 6_400) / BPS);
+    }
+
+    /// @dev Both canary auditors report a BAD about `epoch`.
+    function _canaryBad(uint256 epoch) private {
+        pools.setFlatStake(AGENT, 1);
+        for (uint256 i; i < canaryAuditors.length; ++i) {
+            vm.prank(canaryAuditors[i]);
+            canary.submitObservation(epoch, AGENT, true, keccak256("transcript"), "ipfs://example", "");
+        }
     }
 
     function test_brokenModuleNeverBlocksTheOthers() public {
         _attestFullStack();
-        diffModule.mark(policy, AGENT);
-        diffModule.setMode(MockVerificationModule.Mode.BURN_GAS);
+        mockModule.mark(verificationRegistry, AGENT);
+        mockModule.setMode(MockVerificationModule.Mode.BURN_GAS);
         (uint256 s,) = _settle(otherBuyer);
         assertEq(s, (RAW * 11_000) / BPS);
     }
@@ -306,12 +385,12 @@ contract AntseedVerificationModulesIntegrationTest is StateAuditTestBase {
         _makeGoodStanding(AGENT, NOW_EPOCH);
         _establishedAudit();
         _attestFullStack();
-        diffModule.setLive(10_000, 10_000, 500, 0);
-        diffModule.mark(policy, AGENT);
+        kbf.setEffectParams(500, 5_000, 400, 10_000);
+        _kbfAudit(AntseedKbfAuditsV2.ModelVerdict.SAME);
         (uint256 s, uint256 b) = _settle(diversifiedBuyer);
         assertEq(s, (RAW * 12_100) / BPS, "model +5%, TEE +10%, established +6%");
         assertEq(b, (RAW * 11_100) / BPS, "model +5%, established +6%");
-        assertTrue(policy.isInGoodStanding(NOW_EPOCH, AGENT));
+        assertTrue(captive.isInGoodStanding(NOW_EPOCH, AGENT));
 
         _billingFault();
         (s, b) = _settle(diversifiedBuyer);
@@ -320,18 +399,18 @@ contract AntseedVerificationModulesIntegrationTest is StateAuditTestBase {
         (s, b) = _settle(otherBuyer);
         assertEq(s, (RAW * 9_000) / BPS);
         assertEq(b, (RAW * 9_000) / BPS);
-        assertEq(policy.agentClaimBps(AGENT, NOW_EPOCH), 9_000);
-        assertTrue(policy.isInGoodStanding(NOW_EPOCH, AGENT), "billing faults never cost standing");
+        assertEq(verificationRegistry.agentClaimBps(AGENT, NOW_EPOCH), 9_000);
+        assertTrue(captive.isInGoodStanding(NOW_EPOCH, AGENT), "billing faults never cost standing");
     }
 
     /// @dev Slot 5: verified caching, when its bonus is on, stacks with TEE and established buyers for
-    ///      every buyer, within the slot's 500 bps and the policy's total.
+    ///      every buyer, within the slot's 500 bps and the verification registry's total.
     function test_billingCacheBonusStacksForEveryBuyer() public {
         _billingEffectParams(1_000, 500, 500);
         _establishedAudit();
         _attestFullStack();
         _billingCacheVerified(bytes32(uint256(1)));
-        assertEq(policy.agentActiveMask(AGENT) & (uint16(1) << BILLING_SLOT), uint16(1) << BILLING_SLOT);
+        assertEq(verificationRegistry.agentActiveMask(AGENT) & (uint16(1) << BILLING_SLOT), uint16(1) << BILLING_SLOT);
         (uint256 s, uint256 b) = _settle(diversifiedBuyer);
         assertEq(s, (RAW * 12_100) / BPS, "TEE +10%, established +6%, cache +5%");
         assertEq(b, (RAW * 11_100) / BPS, "established +6%, cache +5%");
@@ -339,17 +418,17 @@ contract AntseedVerificationModulesIntegrationTest is StateAuditTestBase {
         assertEq(s, (RAW * 12_100) / BPS, "the same bonuses on any buyer's spend");
         assertEq(b, (RAW * 11_100) / BPS);
 
-        policy.setMaxTotalBonusBps(1_200);
+        verificationRegistry.setMaxTotalBonusBps(1_200);
         (s,) = _settle(diversifiedBuyer);
         assertEq(s, (RAW * 11_200) / BPS, "capped by maxTotalBonusBps");
 
-        policy.setMaxTotalBonusBps(5_000);
+        verificationRegistry.setMaxTotalBonusBps(5_000);
         _billingEffectParams(1_000, 500, 1_000);
         _billingCacheVerified(bytes32(uint256(2)));
         assertEq(billing.liveEffect(AGENT).sellerBonusBps, 1_000);
         assertEq(billing.liveEffect(AGENT).buyerBonusBps, 1_000);
         (s,) = _settle(diversifiedBuyer);
         assertEq(s, (RAW * 12_100) / BPS, "the billing slot's guardrail caps it at 5%");
-        assertEq(policy.agentClaimBps(AGENT, NOW_EPOCH), BPS, "a bonus never touches claims");
+        assertEq(verificationRegistry.agentClaimBps(AGENT, NOW_EPOCH), BPS, "a bonus never touches claims");
     }
 }

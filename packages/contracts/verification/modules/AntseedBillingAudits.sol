@@ -1,10 +1,10 @@
 // SPDX-License-Identifier: MIT
 pragma solidity ^0.8.24;
 
-import { IAntseedAuditorRegistry } from "../interfaces/IAntseedAuditorRegistry.sol";
-import { IVerificationModule, VerificationEffects } from "../interfaces/IVerificationModule.sol";
-import { AntseedModelAuditBase } from "./AntseedModelAuditBase.sol";
-import { BillingRounds } from "./BillingRounds.sol";
+import { IAntseedAuditorRegistry } from "../../interfaces/IAntseedAuditorRegistry.sol";
+import { IVerificationModule, VerificationEffects } from "../../interfaces/IVerificationModule.sol";
+import { AntseedModelAuditBase } from "../base/AntseedModelAuditBase.sol";
+import { BillingRounds } from "../lib/BillingRounds.sol";
 
 /// @notice Fault flags of `AntseedBillingAudits` results. A library, so they cost the audit contract
 ///         no code.
@@ -27,7 +27,7 @@ library BillingCodes {
 ///         reporters report it (defaults: CLEAN 1, FAULT 2, UNDETERMINED 1); a FAULT needs that many reporters that can
 ///         still act behind the same failed check, and records only the checks that have them. Replacing a live FAULT
 ///         needs `faultReplacementReports` (default 2, as many as confirming one). A round moves whenever the service's
-///         FAULT state moves, the owner clears it, or any auditor is suspended (`revocationNonce`). A report about the
+///         FAULT state moves, the owner clears it, or any auditor loses a role (`revocationNonce`). A report about the
 ///         grace epoch never replaces a newer one.
 ///
 ///         Cache prior: auditors classify a service's prompt caching off chain and report its status,
@@ -140,7 +140,7 @@ contract AntseedBillingAudits is AntseedModelAuditBase {
 
     /// @notice Applies to live effects at once; an epoch's claim cut stays what it was when recorded.
     ///         Agents with verified caching recorded while the bonus was 0 get it once anyone calls
-    ///         `policy.syncActive` for them, or at their next audit.
+    ///         `verificationRegistry.syncActive` for them, or at their next audit.
     BillingParams private _params;
 
     /// @notice Whether a FAULT was confirmed for (epoch, agent, service, model); see `confirmationKey`.
@@ -214,7 +214,7 @@ contract AntseedBillingAudits is AntseedModelAuditBase {
 
     constructor(
         address auditorRegistry_,
-        address policy_,
+        address verificationRegistry_,
         address rewards_,
         address sellerPools_,
         address identityRegistry_,
@@ -222,7 +222,7 @@ contract AntseedBillingAudits is AntseedModelAuditBase {
     )
         AntseedModelAuditBase(
             auditorRegistry_,
-            policy_,
+            verificationRegistry_,
             rewards_,
             sellerPools_,
             identityRegistry_,
@@ -276,7 +276,7 @@ contract AntseedBillingAudits is AntseedModelAuditBase {
 
     /// @notice Removes a wrong FAULT from `epoch`'s claim cut; only while the epoch is not claimable.
     function clearEpochFault(uint256 epoch, uint256 agentId, bytes32 serviceHash) external onlyOwner {
-        if (policy.claimableAt(epoch)) revert EpochFinal();
+        if (verificationRegistry.claimableAt(epoch)) revert EpochFinal();
         if (!_epochFaultRecorded[epoch][agentId][serviceHash]) revert InvalidValue();
         _epochFaultRecorded[epoch][agentId][serviceHash] = false;
         EpochFault memory fault = _setEpochFault(epoch, agentId, _epochFaults[epoch][agentId].count - 1);
@@ -371,7 +371,7 @@ contract AntseedBillingAudits is AntseedModelAuditBase {
     // ═══════════════════════════════════════════════════════════════════
 
     /// @notice The service's report round: only reports made in it count. It moves when the
-    ///         service's FAULT state moves, when the owner clears it and when any auditor is suspended.
+    ///         service's FAULT state moves, when the owner clears it and when any auditor loses a role.
     function reportRound(uint256 agentId, bytes32 serviceHash) external view returns (uint256) {
         return _round(agentId, serviceHash, auditorRegistry.revocationNonce());
     }
@@ -455,7 +455,7 @@ contract AntseedBillingAudits is AntseedModelAuditBase {
         if (!record) {
             if (cacheMoved) {
                 BillingRounds.Verdict memory v = _verdict(result, modelHash, 0, epoch);
-                if (BillingRounds.refresh(_agents[agentId], _rounds[key], v)) policy.markActive(agentId);
+                if (BillingRounds.refresh(_agents[agentId], _rounds[key], v)) verificationRegistry.markActive(agentId);
             }
             return;
         }
@@ -463,7 +463,7 @@ contract AntseedBillingAudits is AntseedModelAuditBase {
         if (verdict == BillingVerdict.FAULT && stakedAgent) _recordEpochFault(epoch, agentId, serviceHash);
         if (BillingRounds.recordVerdict(_agents[agentId], _rounds[key], _verdict(result, modelHash, confirmed, epoch)))
         {
-            policy.markActive(agentId);
+            verificationRegistry.markActive(agentId);
         }
         if (verdict == BillingVerdict.FAULT) {
             _confirmFault(key, epoch, agentId, serviceHash, modelHash, confirmed, creditWorthy);
@@ -496,7 +496,7 @@ contract AntseedBillingAudits is AntseedModelAuditBase {
     /// @dev The first FAULT recorded for a service in an epoch adds to the agent's claim cut for it,
     ///      with the penalty parameters of that moment.
     function _recordEpochFault(uint256 epoch, uint256 agentId, bytes32 serviceHash) private {
-        if (_epochFaultRecorded[epoch][agentId][serviceHash] || policy.claimableAt(epoch)) return;
+        if (_epochFaultRecorded[epoch][agentId][serviceHash] || verificationRegistry.claimableAt(epoch)) return;
         _epochFaultRecorded[epoch][agentId][serviceHash] = true;
         EpochFault memory fault = _setEpochFault(epoch, agentId, _epochFaults[epoch][agentId].count + 1);
         emit EpochFaultRecorded(epoch, agentId, serviceHash, fault);

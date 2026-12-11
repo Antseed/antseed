@@ -1,8 +1,8 @@
 // SPDX-License-Identifier: MIT
 pragma solidity ^0.8.24;
 
-import { IAntseedSellerPools } from "../interfaces/IAntseedSellerPools.sol";
-import { IERC8004Registry } from "../interfaces/IERC8004Registry.sol";
+import { IAntseedSellerPools } from "../../interfaces/IAntseedSellerPools.sol";
+import { IERC8004Registry } from "../../interfaces/IERC8004Registry.sol";
 
 /// @notice Checks every verification contract shares: link validation, agent ownership and pool power.
 library VerificationLib {

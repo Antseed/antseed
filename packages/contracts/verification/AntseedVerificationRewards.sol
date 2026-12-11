@@ -8,6 +8,7 @@ import { ReentrancyGuard } from "@openzeppelin/contracts/utils/ReentrancyGuard.s
 import { Checkpoints } from "@openzeppelin/contracts/utils/structs/Checkpoints.sol";
 
 import { IAntseedEmissionsGate } from "../interfaces/IAntseedEmissionsGate.sol";
+import { IAntseedEpochSchedule } from "../interfaces/IAntseedEpochSchedule.sol";
 import { IAntseedVerificationRewards } from "../interfaces/IAntseedVerificationRewards.sol";
 
 /// @notice The verification emission controller: credits and bounties per audit, epoch and
@@ -23,12 +24,12 @@ import { IAntseedVerificationRewards } from "../interfaces/IAntseedVerificationR
 ///
 ///         `PRO_RATA` claims follow `AntseedVerificationResults`: `gross = auditBudget * credits /
 ///         totalCredits`, the recipient receives up to the share cap and the rest is minted to the
-///         emissions reserve in the same claim. `BOUNTY` claims pay the awarded amount. Credits
-///         for epoch `e` may arrive until the end of `e + 1` (a grace epoch for late
-///         reports), and bounties until `e` is claimable. After the grace epoch come
-///         `claimDelayEpochs` full epochs of holdback, while the owner can still forfeit, so `e`
-///         becomes claimable at `currentEpoch >= e + 2 + claimDelayEpochs`; `claimDelayEpochs` is at
-///         least 1 and raising it never locks an epoch that was claimable.
+///         emissions reserve in the same claim. `BOUNTY` claims pay the awarded amount. By default
+///         (no grace, no delay) credits for epoch `e` arrive only during `e`, and `e` is claimable
+///         from the first second of `e + 1`. `graceSeconds` keeps credits for `e` open that long
+///         into `e + 1` and holds `e` back until then; `claimDelayEpochs` holds it back that many
+///         more epochs, while the owner can still forfeit. Bounties arrive until `e` is claimable.
+///         Raising either setting never locks an epoch that was claimable.
 ///
 ///         Nothing before `firstEpoch` (the epoch after the one it was deployed in, the first with a
 ///         share) is ever credited, awarded or settled here, so a gate minter id that paid another
@@ -43,7 +44,7 @@ contract AntseedVerificationRewards is IAntseedVerificationRewards, Ownable2Step
     uint256 public constant BPS = 10_000;
     uint256 public constant MAX_AUDITS = 32;
     uint256 public constant MAX_BATCH_CLAIMS = 64;
-    uint8 public constant MIN_CLAIM_DELAY_EPOCHS = 1;
+    uint8 public constant MIN_CLAIM_DELAY_EPOCHS = 0;
     uint8 public constant MAX_CLAIM_DELAY_EPOCHS = 8;
     uint16 public constant DEFAULT_MAX_AUDITOR_SHARE_BPS = 2_000;
     uint32 public constant DEFAULT_MAX_CREDITS_PER_AUDITOR_PER_EPOCH = 100;
@@ -59,11 +60,15 @@ contract AntseedVerificationRewards is IAntseedVerificationRewards, Ownable2Step
 
     IAntseedEmissionsGate public immutable emissionsGate;
     bytes32 public immutable minterId;
+    uint256 public immutable genesis;
+    uint256 public immutable epochDuration;
     /// @notice The first epoch this contract credits, awards or settles: the one after its deployment,
     ///         the first any audit share can apply to.
     uint256 public immutable firstEpoch;
 
-    uint8 public override claimDelayEpochs = 1;
+    uint8 public override claimDelayEpochs;
+    /// @notice How long into epoch `e + 1` credits for `e` may still arrive (0 to `epochDuration`).
+    uint32 public override graceSeconds;
     /// @notice Every epoch below this stays claimable, whatever `claimDelayEpochs` becomes.
     uint256 public highestClaimableEpochPlusOne;
     /// @notice Sum of every audit's latest share (what applies from the next epoch); never above BPS.
@@ -102,8 +107,12 @@ contract AntseedVerificationRewards is IAntseedVerificationRewards, Ownable2Step
     constructor(address emissionsGate_, bytes32 minterId_, address initialOwner) Ownable(initialOwner) {
         if (emissionsGate_.code.length == 0) revert InvalidAddress();
         if (minterId_ == bytes32(0)) revert InvalidValue();
+        uint256 duration = IAntseedEpochSchedule(emissionsGate_).epochDuration();
+        if (duration == 0) revert InvalidValue();
         emissionsGate = IAntseedEmissionsGate(emissionsGate_);
         minterId = minterId_;
+        genesis = IAntseedEpochSchedule(emissionsGate_).genesis();
+        epochDuration = duration;
         firstEpoch = IAntseedEmissionsGate(emissionsGate_).currentEpoch() + 1;
     }
 
@@ -166,17 +175,22 @@ contract AntseedVerificationRewards is IAntseedVerificationRewards, Ownable2Step
         emit MaxCreditsPerAuditorPerEpochSet(audit, maxCredits);
     }
 
-    /// @notice Epochs of holdback after the grace epoch, 1 to 8. Raising it never locks an epoch
-    ///         that is already claimable.
+    /// @notice Whole epochs of holdback after the credit window, 0 to 8. Raising it never locks an
+    ///         epoch that is already claimable.
     function setClaimDelayEpochs(uint8 epochs) external onlyOwner {
         if (epochs < MIN_CLAIM_DELAY_EPOCHS || epochs > MAX_CLAIM_DELAY_EPOCHS) revert InvalidValue();
-        uint256 bound = _claimableBound();
-        if (bound > highestClaimableEpochPlusOne) {
-            highestClaimableEpochPlusOne = bound;
-            emit ClaimableEpochFloorSet(bound);
-        }
+        _raiseClaimableFloor();
         claimDelayEpochs = epochs;
         emit ClaimDelayEpochsSet(epochs);
+    }
+
+    /// @notice The credit window into the next epoch, 0 to `epochDuration` seconds. Raising it never
+    ///         locks an epoch that is already claimable, nor reopens its credits.
+    function setGraceSeconds(uint32 seconds_) external onlyOwner {
+        if (seconds_ > epochDuration) revert InvalidValue();
+        _raiseClaimableFloor();
+        graceSeconds = seconds_;
+        emit GraceSecondsSet(seconds_);
     }
 
     /// @notice Misconduct brake: drops `recipient`'s credits or bounties of `audit` for `epoch` while
@@ -219,10 +233,12 @@ contract AntseedVerificationRewards is IAntseedVerificationRewards, Ownable2Step
     {
         AuditConfig storage config = _caller(AuditMode.PRO_RATA, recipient, credits);
         uint256 nowEpoch = emissionsGate.currentEpoch();
-        if (
-            (auditedEpoch != nowEpoch && auditedEpoch + 1 != nowEpoch) || auditedEpoch < firstEpoch
-                || isClaimable(auditedEpoch)
-        ) revert EpochClosed();
+        uint256 grace = graceSeconds;
+        bool open = auditedEpoch == nowEpoch
+            || (grace != 0
+                && auditedEpoch + 1 == nowEpoch
+                && block.timestamp < genesis + nowEpoch * epochDuration + grace);
+        if (!open || auditedEpoch < firstEpoch || isClaimable(auditedEpoch)) revert EpochClosed();
         // No share of the epoch's budget means nothing could ever pay these credits: grant none.
         if (auditedEpoch < config.rewardsStartEpoch || auditShareBpsAt(msg.sender, auditedEpoch) == 0) return 0;
 
@@ -387,13 +403,25 @@ contract AntseedVerificationRewards is IAntseedVerificationRewards, Ownable2Step
     //                        INTERNAL
     // ═══════════════════════════════════════════════════════════════════
 
-    /// @dev The first epoch that is not claimable: the grace epoch, then `claimDelayEpochs` of holdback.
+    /// @dev The first epoch that is not claimable: the previous epoch stays open while its credit
+    ///      window runs, then `claimDelayEpochs` more; never below the recorded floor.
     function _claimableBound() private view returns (uint256) {
         uint256 nowEpoch = emissionsGate.currentEpoch();
-        uint256 lag = uint256(claimDelayEpochs) + 1;
+        uint256 lag = claimDelayEpochs;
+        uint256 grace = graceSeconds;
+        if (grace != 0 && block.timestamp < genesis + nowEpoch * epochDuration + grace) lag += 1;
         uint256 bound = nowEpoch > lag ? nowEpoch - lag : 0;
         uint256 floor = highestClaimableEpochPlusOne;
         return floor > bound ? floor : bound;
+    }
+
+    /// @dev Records what is claimable now, so a longer window or delay never locks it again.
+    function _raiseClaimableFloor() private {
+        uint256 bound = _claimableBound();
+        if (bound > highestClaimableEpochPlusOne) {
+            highestClaimableEpochPlusOne = bound;
+            emit ClaimableEpochFloorSet(bound);
+        }
     }
 
     function _caller(AuditMode mode, address recipient, uint256 amount)

@@ -1,11 +1,11 @@
 // SPDX-License-Identifier: MIT
 pragma solidity ^0.8.24;
 
-import { IAntseedAuditorRegistry } from "../interfaces/IAntseedAuditorRegistry.sol";
-import { IERC8004Registry } from "../interfaces/IERC8004Registry.sol";
-import { IVerificationModule, VerificationEffects } from "../interfaces/IVerificationModule.sol";
-import { AntseedVerificationModuleBase } from "./AntseedVerificationModuleBase.sol";
-import { VerificationLib } from "./VerificationLib.sol";
+import { IAntseedAuditorRegistry } from "../../interfaces/IAntseedAuditorRegistry.sol";
+import { IERC8004Registry } from "../../interfaces/IERC8004Registry.sol";
+import { IVerificationModule, VerificationEffects } from "../../interfaces/IVerificationModule.sol";
+import { AntseedVerificationModuleBase } from "../base/AntseedVerificationModuleBase.sol";
+import { VerificationLib } from "../lib/VerificationLib.sol";
 
 /// @notice TEE attestation audits, a bonus-only verification module: auditors check a seller's
 ///         attestation off chain and confirm the level it proves for an epoch.
@@ -21,7 +21,7 @@ import { VerificationLib } from "./VerificationLib.sol";
 ///         so several keys of one operator never make a quorum alone and nobody backs two levels. An
 ///         attestation is confirmed once `requiredReports` reporters agree on (level, image); a
 ///         revocation once `requiredRevokeReports` report NONE. A confirmed revocation, an owner clear
-///         or any auditor suspension (`revocationNonce`) starts a new round, so a suspended auditor's
+///         or any role an auditor loses (`revocationNonce`) starts a new round, so a revoked auditor's
 ///         pending reports never complete a quorum and a seller that turns its TEE back on can be
 ///         attested again. Within an epoch a confirmed attestation is replaced only by a higher level,
 ///         or by an approved image while its own is not approved. Contracts set as
@@ -117,9 +117,12 @@ contract AntseedTeeAttestationAudits is AntseedVerificationModuleBase {
     error AlreadyReported();
     error MeasurementNotApproved();
 
-    constructor(address auditorRegistry_, address policy_, address identityRegistry_, address initialOwner)
-        AntseedVerificationModuleBase(auditorRegistry_, policy_, initialOwner)
-    {
+    constructor(
+        address auditorRegistry_,
+        address verificationRegistry_,
+        address identityRegistry_,
+        address initialOwner
+    ) AntseedVerificationModuleBase(auditorRegistry_, verificationRegistry_, initialOwner) {
         if (identityRegistry_.code.length == 0) revert InvalidAddress();
         identityRegistry = IERC8004Registry(identityRegistry_);
         _roleTee = IAntseedAuditorRegistry(auditorRegistry_).ROLE_TEE_ATTESTATION();
@@ -299,8 +302,7 @@ contract AntseedTeeAttestationAudits is AntseedVerificationModuleBase {
         private
         view
     {
-        uint256 nowEpoch = currentEpoch();
-        if (epoch > nowEpoch || epoch + 1 < nowEpoch) revert EpochClosed();
+        if (!verificationRegistry.isAuditWindowOpen(epoch)) revert EpochClosed();
         if (agentId == 0) revert VerificationLib.UnknownAgent();
         if (evidenceHash == bytes32(0)) revert InvalidValue();
         if ((level == TeeLevel.NONE) != (imageDigest == bytes32(0))) revert InvalidValue();
@@ -328,7 +330,7 @@ contract AntseedTeeAttestationAudits is AntseedVerificationModuleBase {
         if (latestUpdated) _latest[agentId] = attestation;
         // A confirmation that changes nothing (a lower level of an epoch already recorded) is silent.
         if (!epochUpdated && !latestUpdated) return;
-        if (latestUpdated) policy.markActive(agentId);
+        if (latestUpdated) verificationRegistry.markActive(agentId);
         emit TeeAttestationConfirmed(epoch, agentId, level, imageDigest, validUntil, evidenceHash);
     }
 

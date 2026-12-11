@@ -6,18 +6,16 @@ import { Ownable2Step } from "@openzeppelin/contracts/access/Ownable2Step.sol";
 import { Checkpoints } from "@openzeppelin/contracts/utils/structs/Checkpoints.sol";
 
 import { IAntseedEpochClaimGate } from "../interfaces/IAntseedEpochClaimGate.sol";
-import { IAntseedEmissionsGateSource } from "../interfaces/IAntseedEmissionsGateSource.sol";
 import { IAntseedEpochSchedule } from "../interfaces/IAntseedEpochSchedule.sol";
-import { IAntseedPointsModifier } from "../interfaces/IAntseedPointsModifier.sol";
-import { IAntseedSellerPools } from "../interfaces/IAntseedSellerPools.sol";
-import { IAntseedUsageAccounting } from "../interfaces/IAntseedUsageAccounting.sol";
-import { IAntseedVerificationPolicy } from "../interfaces/IAntseedVerificationPolicy.sol";
+import { IAntseedVerificationRegistry } from "../interfaces/IAntseedVerificationRegistry.sol";
 import { IVerificationModule, VerificationEffects } from "../interfaces/IVerificationModule.sol";
 
-/// @notice The one points modifier of every verification method. It holds no verdicts: each
-///         method is an `IVerificationModule` in one of 16 slots and owns its verdicts. This
-///         contract combines their effects within per-slot guardrails, and holds good standing, the
-///         shared probation and the epoch claim gate for reward controllers.
+/// @notice The hub of every verification method. It holds no verdicts: each method is an
+///         `IVerificationModule` in one of 16 slots and owns its verdicts. This contract combines
+///         their effects within per-slot guardrails into seller and buyer multipliers, says whether a
+///         module disqualifies an agent's standing (`isDisqualifiedAt`), and holds the epoch claim
+///         gate for reward controllers. It reads only the epoch clock and its modules, and never
+///         adjusts points itself: `AntseedVerificationPointsPolicyV2` reads `settlementMultipliers`.
 ///
 ///         Settlement: an agent no module ever marked costs one storage read of this contract and no
 ///         module call. Otherwise every enabled module that marked it is asked for its live effect
@@ -28,23 +26,22 @@ import { IVerificationModule, VerificationEffects } from "../interfaces/IVerific
 ///         gets `sellerCap * (1 + sellerBonus)` and the buyer `buyerCap * (1 + buyerBonus)`. Anyone
 ///         may clear a slot's mark once its module's live effect is neutral again (`pruneInactive`).
 ///
-///         `policyActive` gates `points()` only, and starts off (shadow mode): points pass unchanged
-///         while `agentMultipliers` already shows what would apply, and modules keep recording
-///         verdicts, marks, probation and claim cuts either way.
-///
-///         Claim gate: an epoch is final (claimable) once it is `claimDelayEpochs` behind, and stays
-///         final when the delay is raised. Each slot's claim-cut configuration (module, enabled,
+///         Claim gate and audit window: by default (no grace, no delay) epoch `e` is audited only
+///         during `e` and is final (claimable) from the first second of `e + 1`. `graceSeconds` keeps
+///         `e` open for audits for that long into `e + 1` and holds its finality back until the
+///         window closes; `claimDelayEpochs` holds it back that many more epochs. Raising either never
+///         reopens a final epoch. Each slot's claim-cut configuration (module, enabled,
 ///         `minSellerCapBps`) is kept per epoch and changes from the next epoch on, so a module
 ///         change never moves `agentClaimBps` of the running epoch or of any earlier one. A slot whose
 ///         historical module reverts can be voided for an epoch (`voidClaimSlot`), so its claims
 ///         are not blocked for good.
-contract AntseedVerificationPolicy is IAntseedPointsModifier, IAntseedVerificationPolicy, Ownable2Step {
+contract AntseedVerificationRegistry is IAntseedVerificationRegistry, Ownable2Step {
     using Checkpoints for Checkpoints.Trace208;
 
     uint256 public constant BPS = 10_000;
     uint8 public constant MAX_MODULES = 16;
     uint8 public constant MAX_VALIDITY_EPOCHS = 52;
-    uint8 public constant MAX_LOOKBACK_EPOCHS = 16;
+    uint8 public constant MAX_CLAIM_DELAY_EPOCHS = 8;
     uint16 public constant MAX_GOOD_BONUS_BPS = 5_000;
     uint32 public constant MIN_MODULE_CALL_GAS = 25_000;
     uint32 public constant MAX_MODULE_CALL_GAS = 1_000_000;
@@ -56,9 +53,8 @@ contract AntseedVerificationPolicy is IAntseedPointsModifier, IAntseedVerificati
     /// @param minSellerCapBps Floor on the seller cap (10,000: the module can never cut the seller).
     /// @param minBuyerCapBps Floor on the buyer cap (10,000: the module can never cut the buyer).
     /// @param maxSellerBonusBps, maxBuyerBonusBps Ceilings on each bonus (0..5,000).
-    /// @param canSetFault Whether the module's fault flag turns off bonuses, and whether it may put
-    ///        agents on probation.
-    /// @param canDisqualifyStanding Whether `isInGoodStanding` asks the module.
+    /// @param canSetFault Whether the module's fault flag turns off bonuses.
+    /// @param canDisqualifyStanding Whether `isDisqualifiedAt` asks the module.
     struct ModuleGuardrails {
         bool enabled;
         uint16 minSellerCapBps;
@@ -90,32 +86,18 @@ contract AntseedVerificationPolicy is IAntseedPointsModifier, IAntseedVerificati
         bool fault;
     }
 
-    /// @dev The current probation and the one before it, in one storage slot, so a new probation
-    ///      never erases one that audits of its last epochs still need to see.
-    struct Probation {
-        uint64 prevFrom;
-        uint64 prevUntil;
-        uint64 fromEpoch;
-        uint64 untilEpoch;
-    }
-
     IAntseedEpochSchedule private immutable _gate;
-    IAntseedUsageAccounting public immutable usageAccounting;
-    IAntseedSellerPools public immutable sellerPools;
     uint256 public immutable genesis;
     uint256 public immutable epochDuration;
 
-    bool public policyActive;
     uint16 public maxTotalBonusBps = 5_000;
     uint32 public moduleCallGasLimit = 100_000;
-    uint8 public claimDelayEpochs = 1;
-    uint8 public standingLookbackEpochs = 4;
-    uint8 public standingMinActiveEpochs = 3;
+    uint8 public claimDelayEpochs;
+    /// @notice How long into epoch `e + 1` audits of `e` may still land (0 to `epochDuration`).
+    uint32 public override graceSeconds;
     /// @dev Every slot ever configured, with its claim-cut history: (module, enabled,
     ///      minSellerCapBps) packed per epoch. Removed slots stay, disabled.
     uint16 private _claimSlots;
-    uint256 public minStandingStake = 25_000e18;
-    uint256 public standingMinEpochPoints = 100e6;
     /// @notice Every epoch below this stays final, whatever `claimDelayEpochs` becomes.
     uint256 public highestFinalizedEpochPlusOne;
 
@@ -123,23 +105,18 @@ contract AntseedVerificationPolicy is IAntseedPointsModifier, IAntseedVerificati
     mapping(address module => uint8 slotPlusOne) public moduleSlotPlusOne;
     mapping(uint256 agentId => uint16 mask) private _agentActiveMask;
     mapping(uint8 slotIdx => Checkpoints.Trace208 config) private _claimConfig;
-    mapping(uint256 agentId => Probation probation) private _probation;
     /// @notice Slots whose module `agentClaimBps` skips for an epoch (`voidClaimSlot`).
     mapping(uint256 epoch => uint16 slots) public voidedClaimSlots;
 
-    event PolicyActiveSet(bool active);
     event MaxTotalBonusBpsSet(uint16 maxTotalBonusBps);
     event ModuleCallGasLimitSet(uint32 gasLimit);
-    event StandingParamsSet(
-        uint256 minStandingStake, uint8 lookbackEpochs, uint8 minActiveEpochs, uint256 minEpochPoints
-    );
     event ClaimDelayEpochsSet(uint8 claimDelayEpochs);
+    event GraceSecondsSet(uint32 graceSeconds);
     event ModuleConfigured(uint8 indexed slotIdx, address indexed module, ModuleSlot slot);
     event ModuleRemoved(uint8 indexed slotIdx, address indexed module);
     event ClaimSlotVoided(uint8 indexed slotIdx, uint256 indexed epoch);
     event AgentMarkedActive(uint256 indexed agentId, uint8 indexed slotIdx);
     event AgentPrunedInactive(uint256 indexed agentId, uint8 indexed slotIdx);
-    event ProbationSet(uint256 indexed agentId, uint64 fromEpoch, uint64 untilEpoch, uint64 prevFrom, uint64 prevUntil);
     event FinalizedEpochFloorSet(uint256 highestFinalizedEpochPlusOne);
 
     error InvalidAddress();
@@ -148,20 +125,12 @@ contract AntseedVerificationPolicy is IAntseedPointsModifier, IAntseedVerificati
     error ModuleInOtherSlot();
     error NotModule();
     error InsufficientGas();
-    error GateMismatch();
 
-    constructor(address emissionsGate_, address usageAccounting_, address sellerPools_, address initialOwner)
-        Ownable(initialOwner)
-    {
-        if (emissionsGate_.code.length == 0 || usageAccounting_.code.length == 0 || sellerPools_.code.length == 0) {
-            revert InvalidAddress();
-        }
+    constructor(address emissionsGate_, address initialOwner) Ownable(initialOwner) {
+        if (emissionsGate_.code.length == 0) revert InvalidAddress();
         uint256 duration = IAntseedEpochSchedule(emissionsGate_).epochDuration();
         if (duration == 0) revert InvalidValue();
-        if (IAntseedEmissionsGateSource(usageAccounting_).emissionsGate() != emissionsGate_) revert GateMismatch();
         _gate = IAntseedEpochSchedule(emissionsGate_);
-        usageAccounting = IAntseedUsageAccounting(usageAccounting_);
-        sellerPools = IAntseedSellerPools(sellerPools_);
         genesis = IAntseedEpochSchedule(emissionsGate_).genesis();
         epochDuration = duration;
     }
@@ -169,12 +138,6 @@ contract AntseedVerificationPolicy is IAntseedPointsModifier, IAntseedVerificati
     // ═══════════════════════════════════════════════════════════════════
     //                        ADMIN
     // ═══════════════════════════════════════════════════════════════════
-
-    /// @notice Turns `points()` adjustments on or off.
-    function setPolicyActive(bool active) external onlyOwner {
-        policyActive = active;
-        emit PolicyActiveSet(active);
-    }
 
     /// @notice Ceiling on each side's summed bonus.
     function setMaxTotalBonusBps(uint16 maxTotalBonusBps_) external onlyOwner {
@@ -189,33 +152,22 @@ contract AntseedVerificationPolicy is IAntseedPointsModifier, IAntseedVerificati
         emit ModuleCallGasLimitSet(gasLimit);
     }
 
-    function setStandingParams(
-        uint256 minStandingStake_,
-        uint8 lookbackEpochs,
-        uint8 minActiveEpochs,
-        uint256 minEpochPoints
-    ) external onlyOwner {
-        if (lookbackEpochs == 0 || lookbackEpochs > MAX_LOOKBACK_EPOCHS || minActiveEpochs > lookbackEpochs) {
-            revert InvalidValue();
-        }
-        minStandingStake = minStandingStake_;
-        standingLookbackEpochs = lookbackEpochs;
-        standingMinActiveEpochs = minActiveEpochs;
-        standingMinEpochPoints = minEpochPoints;
-        emit StandingParamsSet(minStandingStake_, lookbackEpochs, minActiveEpochs, minEpochPoints);
-    }
-
-    /// @notice At least one epoch, so audits of a finished epoch land before it is claimable. Raising
-    ///         it never reopens an epoch that is already final.
+    /// @notice Whole epochs of holdback after the audit window, 0 to 8. Raising it never reopens an
+    ///         epoch that is already final.
     function setClaimDelayEpochs(uint8 epochs) external onlyOwner {
-        if (epochs == 0 || epochs > MAX_VALIDITY_EPOCHS) revert InvalidValue();
-        uint256 bound = _finalityBound();
-        if (bound > highestFinalizedEpochPlusOne) {
-            highestFinalizedEpochPlusOne = bound;
-            emit FinalizedEpochFloorSet(bound);
-        }
+        if (epochs > MAX_CLAIM_DELAY_EPOCHS) revert InvalidValue();
+        _raiseFinalizedFloor();
         claimDelayEpochs = epochs;
         emit ClaimDelayEpochsSet(epochs);
+    }
+
+    /// @notice The audit window into the next epoch, 0 to `epochDuration` seconds. Raising it never
+    ///         reopens an epoch that is already final, for claims or for audits.
+    function setGraceSeconds(uint32 seconds_) external onlyOwner {
+        if (seconds_ > epochDuration) revert InvalidValue();
+        _raiseFinalizedFloor();
+        graceSeconds = seconds_;
+        emit GraceSecondsSet(seconds_);
     }
 
     /// @notice Puts `module` in slot `slotIdx` with `guardrails`. A module holds at most one slot.
@@ -265,11 +217,6 @@ contract AntseedVerificationPolicy is IAntseedPointsModifier, IAntseedVerificati
         emit ModuleConfigured(slotIdx, slot.module, slot);
     }
 
-    function clearProbation(uint256 agentId) external onlyOwner {
-        delete _probation[agentId];
-        emit ProbationSet(agentId, 0, 0, 0, 0);
-    }
-
     /// @notice Emergency escape hatch: `agentClaimBps` of `epoch` skips slot `slotIdx`, for a
     ///         historical module whose `epochEffect` reverts and would block every claim of the epoch.
     function voidClaimSlot(uint8 slotIdx, uint256 epoch) external onlyOwner {
@@ -282,7 +229,7 @@ contract AntseedVerificationPolicy is IAntseedPointsModifier, IAntseedVerificati
     //                        MODULE CALLBACKS
     // ═══════════════════════════════════════════════════════════════════
 
-    /// @inheritdoc IAntseedVerificationPolicy
+    /// @inheritdoc IAntseedVerificationRegistry
     /// @dev Any registered module, enabled or not, so a module in shadow mode marks its agents
     ///      before it is switched on.
     function markActive(uint256 agentId) external override {
@@ -294,60 +241,30 @@ contract AntseedVerificationPolicy is IAntseedPointsModifier, IAntseedVerificati
         emit AgentMarkedActive(agentId, slotIdx);
     }
 
-    /// @inheritdoc IAntseedVerificationPolicy
-    /// @dev A probation the new one overlaps or touches is extended. A later, disjoint one becomes
-    ///      current and the current one becomes the previous one, so audits of its last epochs (the
-    ///      captive-base escalation of the epoch before) still see it. An older, disjoint backfill
-    ///      goes into the previous interval and never bridges the gap to the current one.
-    function extendProbation(uint256 agentId, uint64 fromEpoch, uint64 untilEpoch) external override {
-        ModuleSlot storage slot = _slots[_callerSlot()];
-        if (agentId == 0 || untilEpoch <= fromEpoch) revert InvalidValue();
-        if (!slot.enabled || !slot.canSetFault) return;
-        Probation memory p = _probation[agentId];
-        if (p.untilEpoch == 0) {
-            (p.fromEpoch, p.untilEpoch) = (fromEpoch, untilEpoch);
-        } else if (fromEpoch > p.untilEpoch) {
-            (p.prevFrom, p.prevUntil) = (p.fromEpoch, p.untilEpoch);
-            (p.fromEpoch, p.untilEpoch) = (fromEpoch, untilEpoch);
-        } else if (untilEpoch >= p.fromEpoch) {
-            if (fromEpoch < p.fromEpoch) p.fromEpoch = fromEpoch;
-            if (untilEpoch > p.untilEpoch) p.untilEpoch = untilEpoch;
-        } else if (p.prevUntil == 0 || fromEpoch > p.prevUntil) {
-            (p.prevFrom, p.prevUntil) = (fromEpoch, untilEpoch);
-        } else if (untilEpoch >= p.prevFrom) {
-            if (fromEpoch < p.prevFrom) p.prevFrom = fromEpoch;
-            if (untilEpoch > p.prevUntil) p.prevUntil = untilEpoch;
-        } else {
-            return;
-        }
-        _probation[agentId] = p;
-        emit ProbationSet(agentId, p.fromEpoch, p.untilEpoch, p.prevFrom, p.prevUntil);
-    }
-
     // ═══════════════════════════════════════════════════════════════════
-    //                        POINTS
+    //                        MULTIPLIERS
     // ═══════════════════════════════════════════════════════════════════
 
+    /// @inheritdoc IAntseedVerificationRegistry
     /// @dev Reads the agent's mask before any other state, so an agent no module marked costs one
     ///      storage read of this contract.
-    function points(bytes32, address, address seller, uint256 sellerPoints, uint256 buyerPoints)
+    function settlementMultipliers(uint256 agentId) external view override returns (uint16, uint16) {
+        uint16 mask = _agentActiveMask[agentId];
+        if (mask == 0) return (uint16(BPS), uint16(BPS));
+        (uint256 seller, uint256 buyer) = _multipliers(_aggregateLive(agentId, mask, true));
+        return (uint16(seller), uint16(buyer));
+    }
+
+    /// @inheritdoc IAntseedVerificationRegistry
+    function agentMultipliers(uint256 agentId)
         external
         view
         override
-        returns (uint256 adjustedSellerPoints, uint256 adjustedBuyerPoints)
+        returns (uint16 sellerBps, uint16 buyerBps, bool anyFault)
     {
-        if (sellerPoints == 0 && buyerPoints == 0) return (sellerPoints, buyerPoints);
-        uint256 agentId = _agentId(seller);
-        if (agentId == 0) return (sellerPoints, buyerPoints);
-        uint16 mask = _agentActiveMask[agentId];
-        if (mask == 0 || !policyActive) return (sellerPoints, buyerPoints);
-
-        Aggregate memory a = _aggregateLive(agentId, mask, true);
-        if (a.sellerCap == BPS && a.buyerCap == BPS && a.sellerBonus == 0 && a.buyerBonus == 0) {
-            return (sellerPoints, buyerPoints);
-        }
-        (uint256 sellerBps, uint256 buyerBps) = _multipliers(a);
-        return ((sellerPoints * sellerBps) / BPS, (buyerPoints * buyerBps) / BPS);
+        Aggregate memory a = _aggregateLive(agentId, _agentActiveMask[agentId], false);
+        (uint256 seller, uint256 buyer) = _multipliers(a);
+        return (uint16(seller), uint16(buyer), a.fault);
     }
 
     // ═══════════════════════════════════════════════════════════════════
@@ -373,29 +290,6 @@ contract AntseedVerificationPolicy is IAntseedPointsModifier, IAntseedVerificati
 
     function agentActiveMask(uint256 agentId) external view returns (uint16) {
         return _agentActiveMask[agentId];
-    }
-
-    /// @inheritdoc IAntseedVerificationPolicy
-    function isOnProbation(uint256 epoch, uint256 agentId) external view override returns (bool) {
-        Probation memory p = _probation[agentId];
-        return (p.fromEpoch <= epoch && epoch < p.untilEpoch) || (p.prevFrom <= epoch && epoch < p.prevUntil);
-    }
-
-    /// @notice The current probation interval and the one before it.
-    function probationOf(uint256 agentId) external view returns (Probation memory) {
-        return _probation[agentId];
-    }
-
-    /// @notice The seller and buyer multipliers settlements of `agentId` would get now, in bps,
-    ///         whether or not the policy is active.
-    function agentMultipliers(uint256 agentId)
-        external
-        view
-        returns (uint16 sellerBps, uint16 buyerBps, bool anyFault)
-    {
-        Aggregate memory a = _aggregateLive(agentId, _agentActiveMask[agentId], false);
-        (uint256 seller, uint256 buyer) = _multipliers(a);
-        return (uint16(seller), uint16(buyer), a.fault);
     }
 
     /// @notice Sets `agentId`'s active bit for `slotIdx` when the slot's module has a live effect on
@@ -431,25 +325,8 @@ contract AntseedVerificationPolicy is IAntseedPointsModifier, IAntseedVerificati
         return true;
     }
 
-    /// @notice Good standing in `epoch`: enough stake, enough active epochs in the lookback, and no
-    ///         standing-disqualifying module verdict about an earlier epoch.
-    function isInGoodStanding(uint256 epoch, uint256 agentId) external view override returns (bool) {
-        if (agentId == 0) return false;
-        try sellerPools.poolActiveStakeAtEpoch(agentId, epoch) returns (uint256 stake) {
-            if (stake < minStandingStake) return false;
-        } catch {
-            return false;
-        }
-        uint256 lookback = standingLookbackEpochs;
-        uint256 first = epoch + 1 >= lookback ? epoch + 1 - lookback : 0;
-        uint256 needed = standingMinActiveEpochs;
-        uint256 minPoints = standingMinEpochPoints;
-        uint256 active;
-        for (uint256 e = first; e <= epoch && active < needed; ++e) {
-            if (usageAccounting.agentEpochUsage(e, agentId).points >= minPoints) ++active;
-        }
-        if (active < needed) return false;
-
+    /// @inheritdoc IAntseedVerificationRegistry
+    function isDisqualifiedAt(uint256 epoch, uint256 agentId) public view override returns (bool) {
         uint256 slots = _claimSlots;
         for (uint8 i; slots != 0; ++i) {
             if (slots & 1 != 0) {
@@ -457,11 +334,11 @@ contract AntseedVerificationPolicy is IAntseedPointsModifier, IAntseedVerificati
                 if (
                     slot.enabled && slot.canDisqualifyStanding
                         && IVerificationModule(slot.module).disqualifiesStandingAt(agentId, epoch)
-                ) return false;
+                ) return true;
             }
             slots >>= 1;
         }
-        return true;
+        return false;
     }
 
     // ═══════════════════════════════════════════════════════════════════
@@ -471,6 +348,15 @@ contract AntseedVerificationPolicy is IAntseedPointsModifier, IAntseedVerificati
     /// @inheritdoc IAntseedEpochClaimGate
     function claimableAt(uint256 epoch) public view override returns (bool) {
         return epoch < _finalityBound();
+    }
+
+    /// @inheritdoc IAntseedVerificationRegistry
+    function isAuditWindowOpen(uint256 auditedEpoch) external view override returns (bool) {
+        uint256 nowEpoch = currentEpoch();
+        if (auditedEpoch == nowEpoch) return true;
+        uint256 grace = graceSeconds;
+        return grace != 0 && auditedEpoch + 1 == nowEpoch && block.timestamp < epochStartTime(nowEpoch) + grace
+            && !claimableAt(auditedEpoch);
     }
 
     /// @inheritdoc IAntseedEpochClaimGate
@@ -511,13 +397,25 @@ contract AntseedVerificationPolicy is IAntseedPointsModifier, IAntseedVerificati
     //                        INTERNAL
     // ═══════════════════════════════════════════════════════════════════
 
-    /// @dev The first epoch that is not final.
+    /// @dev The first epoch that is not final: the previous epoch stays open while its audit window
+    ///      runs, then `claimDelayEpochs` more; never below the recorded floor.
     function _finalityBound() private view returns (uint256) {
         uint256 nowEpoch = currentEpoch();
-        uint256 delay = claimDelayEpochs;
-        uint256 bound = nowEpoch > delay ? nowEpoch - delay : 0;
+        uint256 lag = claimDelayEpochs;
+        uint256 grace = graceSeconds;
+        if (grace != 0 && block.timestamp < epochStartTime(nowEpoch) + grace) lag += 1;
+        uint256 bound = nowEpoch > lag ? nowEpoch - lag : 0;
         uint256 floor = highestFinalizedEpochPlusOne;
         return floor > bound ? floor : bound;
+    }
+
+    /// @dev Records what is final now, so a longer window or delay never reopens it.
+    function _raiseFinalizedFloor() private {
+        uint256 bound = _finalityBound();
+        if (bound > highestFinalizedEpochPlusOne) {
+            highestFinalizedEpochPlusOne = bound;
+            emit FinalizedEpochFloorSet(bound);
+        }
     }
 
     /// @dev Records the slot's claim-cut configuration from the next epoch on, so the running epoch
@@ -616,14 +514,5 @@ contract AntseedVerificationPolicy is IAntseedPointsModifier, IAntseedVerificati
 
     function _key(uint256 epoch) private pure returns (uint48) {
         return epoch > type(uint48).max ? type(uint48).max : uint48(epoch);
-    }
-
-    /// @dev The seller's agent id; 0 when unknown or unreadable.
-    function _agentId(address seller) private view returns (uint256) {
-        try sellerPools.agentIdForSeller(seller) returns (uint256 agentId) {
-            return agentId;
-        } catch {
-            return 0;
-        }
     }
 }

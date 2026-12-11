@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: MIT
 pragma solidity ^0.8.24;
 
-import { IAntseedVerificationPolicy } from "../../interfaces/IAntseedVerificationPolicy.sol";
+import { IAntseedVerificationRegistry } from "../../interfaces/IAntseedVerificationRegistry.sol";
 
 /// @notice A verification module with settable raw effects and failure modes. `liveEffect` returns
 ///         six raw words, so it can return values no honest `Effect` could hold.
@@ -18,6 +18,7 @@ contract MockVerificationModule {
     uint256[5] private _live;
     uint256[5] private _epoch;
     bool public disqualifies;
+    mapping(uint256 epoch => bool disqualified) public disqualifiedAt;
     bool public epochReverts;
     uint256 public liveCalls;
 
@@ -53,14 +54,13 @@ contract MockVerificationModule {
         disqualifies = value;
     }
 
-    function mark(IAntseedVerificationPolicy policy, uint256 agentId) external {
-        policy.markActive(agentId);
+    function mark(IAntseedVerificationRegistry verificationRegistry, uint256 agentId) external {
+        verificationRegistry.markActive(agentId);
     }
 
-    function probation(IAntseedVerificationPolicy policy, uint256 agentId, uint64 fromEpoch, uint64 untilEpoch)
-        external
-    {
-        policy.extendProbation(agentId, fromEpoch, untilEpoch);
+    /// @notice Disqualifies standing in `epoch` only (for every agent).
+    function setDisqualifiedAt(uint256 epoch, bool value) external {
+        disqualifiedAt[epoch] = value;
     }
 
     function liveEffect(uint256) external view returns (uint256, uint256, uint256, uint256, uint256) {
@@ -97,7 +97,7 @@ contract MockVerificationModule {
         return (_epoch[0], _epoch[1], _epoch[2], _epoch[3], _epoch[4]);
     }
 
-    function disqualifiesStandingAt(uint256, uint256) external view returns (bool) {
-        return disqualifies;
+    function disqualifiesStandingAt(uint256, uint256 epoch) external view returns (bool) {
+        return disqualifies || disqualifiedAt[epoch];
     }
 }

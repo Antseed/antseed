@@ -2,7 +2,7 @@
 pragma solidity ^0.8.24;
 
 import { IAntseedEpochSchedule } from "../interfaces/IAntseedEpochSchedule.sol";
-import { EpochBoundaryLib } from "./EpochBoundaryLib.sol";
+import { EpochBoundaryLib } from "./lib/EpochBoundaryLib.sol";
 
 /// @notice The first block of each epoch, proven from block headers by anyone, for audits that need
 ///         an epoch's block range or a seed nobody knew before the epoch began. Ownerless: a boundary

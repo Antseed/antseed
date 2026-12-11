@@ -1,14 +1,14 @@
 // SPDX-License-Identifier: MIT
 pragma solidity ^0.8.24;
 
-import { IVerificationModule } from "../../interfaces/IVerificationModule.sol";
-import { AntseedAuditorRegistry } from "../../verification/AntseedAuditorRegistry.sol";
-import { AntseedEstablishedBuyersAudits } from "../../verification/AntseedEstablishedBuyersAudits.sol";
-import { AntseedStateAuditBase } from "../../verification/AntseedStateAuditBase.sol";
-import { MockVerificationEmissionsGate } from "../mocks/MockVerificationEmissionsGate.sol";
-import { MockVerificationModule } from "../mocks/MockVerificationModule.sol";
+import { IVerificationModule } from "../../../interfaces/IVerificationModule.sol";
+import { AntseedAuditorRegistry } from "../../../verification/AntseedAuditorRegistry.sol";
+import { AntseedEstablishedBuyersAudits } from "../../../verification/modules/AntseedEstablishedBuyersAudits.sol";
+import { AntseedStateAuditBase } from "../../../verification/base/AntseedStateAuditBase.sol";
+import { MockVerificationEmissionsGate } from "../../mocks/MockVerificationEmissionsGate.sol";
+import { MockVerificationModule } from "../../mocks/MockVerificationModule.sol";
 import { StateAuditTestBase } from "./StateAuditTestBase.sol";
-import { AntseedVerificationModuleBase } from "../../verification/AntseedVerificationModuleBase.sol";
+import { AntseedVerificationModuleBase } from "../../../verification/base/AntseedVerificationModuleBase.sol";
 
 contract AntseedEstablishedBuyersAuditsTest is StateAuditTestBase {
     uint8 private constant SLOT = 3;
@@ -20,7 +20,12 @@ contract AntseedEstablishedBuyersAuditsTest is StateAuditTestBase {
     function setUp() public {
         _setUpStateAudits();
         audits = new AntseedEstablishedBuyersAudits(
-            address(registry), address(policy), address(accounting), address(deposits), address(this)
+            address(registry),
+            address(verificationRegistry),
+            address(accounting),
+            address(pools),
+            address(deposits),
+            address(this)
         );
         _registerModule(SLOT, address(audits));
     }
@@ -28,7 +33,7 @@ contract AntseedEstablishedBuyersAuditsTest is StateAuditTestBase {
     // ── fixtures ─────────────────────────────────────────────────────
 
     function _old(uint256 epoch) private view returns (uint256) {
-        return policy.epochStartTime(epoch) - 28 days;
+        return verificationRegistry.epochStartTime(epoch) - 28 days;
     }
 
     /// @dev An established buyer holding `points` of the agent's 10,000 points in `epoch`.
@@ -88,7 +93,7 @@ contract AntseedEstablishedBuyersAuditsTest is StateAuditTestBase {
         assertEq(e.buyerBonusBps, 530, "established buyers earn their buyers the same bonus");
         assertEq(e.sellerCapBps, BPS);
         assertEq(e.flags, 0);
-        assertEq(policy.agentActiveMask(AGENT), uint16(1) << SLOT);
+        assertEq(verificationRegistry.agentActiveMask(AGENT), uint16(1) << SLOT);
 
         _enterEpoch(NOW_EPOCH + 1, 0);
         assertEq(_bonus(), 0, "expired");
@@ -107,8 +112,9 @@ contract AntseedEstablishedBuyersAuditsTest is StateAuditTestBase {
 
     function test_youngOrUnknownBuyersDontCount() public {
         accounting.setAgentEpochPoints(AUDITED, AGENT, AGENT_POINTS);
-        address young =
-            _diversifiedBuyer(AUDITED, AGENT, 5_000e6, 100, 50, 50, policy.epochStartTime(AUDITED) - 27 days);
+        address young = _diversifiedBuyer(
+            AUDITED, AGENT, 5_000e6, 100, 50, 50, verificationRegistry.epochStartTime(AUDITED) - 27 days
+        );
         address unknown = _diversifiedBuyer(AUDITED, AGENT, 5_000e6, 100, 50, 50, 0);
         address[] memory buyers = new address[](2);
         buyers[0] = young;
@@ -206,7 +212,7 @@ contract AntseedEstablishedBuyersAuditsTest is StateAuditTestBase {
         assertEq(audits.epochEffect(AGENT, AUDITED).sellerCapBps, BPS);
         assertEq(audits.epochEffect(AGENT, AUDITED).sellerBonusBps, 0);
         assertFalse(audits.disqualifiesStandingAt(AGENT, NOW_EPOCH));
-        assertEq(policy.agentClaimBps(AGENT, AUDITED), BPS);
+        assertEq(verificationRegistry.agentClaimBps(AGENT, AUDITED), BPS);
     }
 
     function test_paramsChangeDropsLiveBonus() public {
@@ -279,7 +285,12 @@ contract AntseedEstablishedBuyersAuditsTest is StateAuditTestBase {
         AntseedAuditorRegistry otherRegistry = new AntseedAuditorRegistry(address(otherGate), address(this));
         vm.expectRevert(AntseedVerificationModuleBase.GateMismatch.selector);
         new AntseedEstablishedBuyersAudits(
-            address(otherRegistry), address(policy), address(accounting), address(deposits), address(this)
+            address(otherRegistry),
+            address(verificationRegistry),
+            address(accounting),
+            address(pools),
+            address(deposits),
+            address(this)
         );
     }
 
@@ -302,7 +313,9 @@ contract AntseedEstablishedBuyersAuditsTest is StateAuditTestBase {
     function test_m04_shareUsesTheLargerDenominator() public {
         accounting.setAgentEpochPoints(AUDITED, AGENT, AGENT_POINTS);
         address established = _established(AUDITED, 8_000e6);
-        address young = _diversifiedBuyer(AUDITED, AGENT, 8_000e6, 100, 50, 50, policy.epochStartTime(AUDITED) - 1 days);
+        address young = _diversifiedBuyer(
+            AUDITED, AGENT, 8_000e6, 100, 50, 50, verificationRegistry.epochStartTime(AUDITED) - 1 days
+        );
         address[] memory buyers = new address[](2);
         buyers[0] = established;
         buyers[1] = young;

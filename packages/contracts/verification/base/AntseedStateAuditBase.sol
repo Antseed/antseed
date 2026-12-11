@@ -1,23 +1,26 @@
 // SPDX-License-Identifier: MIT
 pragma solidity ^0.8.24;
 
-import { IAntseedAuditorRegistry } from "../interfaces/IAntseedAuditorRegistry.sol";
-import { IAntseedDepositsView } from "../interfaces/IAntseedDepositsView.sol";
-import { IAntseedUsageAccounting } from "../interfaces/IAntseedUsageAccounting.sol";
+import { IAntseedAuditorRegistry } from "../../interfaces/IAntseedAuditorRegistry.sol";
+import { IAntseedDepositsView } from "../../interfaces/IAntseedDepositsView.sol";
+import { IAntseedSellerPools } from "../../interfaces/IAntseedSellerPools.sol";
+import { IAntseedUsageAccounting } from "../../interfaces/IAntseedUsageAccounting.sol";
 import { AntseedVerificationModuleBase } from "./AntseedVerificationModuleBase.sol";
 
 /// @notice Shared machinery of state audits: verdicts computed from on-chain usage alone, with a
 ///         witness that lists a seller's buyers for a finished epoch. A state audit earns no auditor
 ///         credits and has no rewards contract.
 ///
-///         An audit is staged for (epoch, agent), fed with buyer chunks in strictly ascending buyer order (so no buyer
-///         counts twice, across any number of chunks), then finalized by the concrete module. Each witnessed buyer
-///         comes with the other agents it claims to spend at, strictly ascending; only agents in good standing
-///         (`policy.isInGoodStanding`) count. Points of buyers missing from the witness count as unmatched, so leaving
-///         buyers out can only lower the matched share. Every parameter change bumps `paramsVersion`; an audit staged
-///         under older parameters, or under another policy (whose standing it read), cannot finish. Buyer spend is
-///         compared in raw points, never stake-weighted ones: weighted points scale with each seller's pool, so a large
-///         pool could otherwise make a buyer look diversified (or captive) at will.
+///         An audit is staged for (epoch, agent), fed with buyer chunks in strictly ascending buyer
+///         order (so no buyer counts twice, across any number of chunks), then finalized by the
+///         concrete module. Each witnessed buyer comes with the other agents it claims to spend at,
+///         strictly ascending; only agents in good standing (`isInGoodStanding`)
+///         count. Points of buyers missing from the witness count as unmatched, so leaving buyers out
+///         can only lower the matched share. Every parameter change bumps `paramsVersion`; an audit
+///         staged under older parameters, or under another verification registry (whose standing it
+///         read), cannot finish. Buyer spend is compared in raw points, never stake-weighted ones:
+///         weighted points scale with each seller's pool, so a large pool could otherwise make a buyer
+///         look diversified (or captive) at will.
 abstract contract AntseedStateAuditBase is AntseedVerificationModuleBase {
     uint256 public constant MAX_CHUNK_BUYERS = 64;
     uint256 public constant MAX_OTHER_AGENTS = 8;
@@ -38,11 +41,20 @@ abstract contract AntseedStateAuditBase is AntseedVerificationModuleBase {
         uint256 matchedEpochPoints;
         uint256 freshEpochPoints;
         uint256 witnessedEpochPoints;
-        address policyAtStage;
+        address registryAtStage;
     }
 
+    uint8 public constant MAX_LOOKBACK_EPOCHS = 16;
+
     IAntseedUsageAccounting public immutable usageAccounting;
+    IAntseedSellerPools public immutable sellerPools;
     IAntseedDepositsView public immutable deposits;
+
+    // ── good standing (see `isInGoodStanding`) ──
+    uint8 public standingLookbackEpochs = 4;
+    uint8 public standingMinActiveEpochs = 3;
+    uint256 public minStandingStake = 25_000e18;
+    uint256 public standingMinEpochPoints = 100e6;
     uint32 internal immutable _roleWitness;
 
     mapping(bytes32 subId => Submission submission) internal _submissions;
@@ -53,6 +65,9 @@ abstract contract AntseedStateAuditBase is AntseedVerificationModuleBase {
 
     event StateAuditStaged(bytes32 indexed subId, uint256 indexed epoch, uint256 indexed agentId, address stager);
     event WitnessChunkAdded(bytes32 indexed subId, uint256 buyers, address lastBuyer);
+    event StandingParamsSet(
+        uint256 minStandingStake, uint8 lookbackEpochs, uint8 minActiveEpochs, uint256 minEpochPoints
+    );
 
     error EpochNotFinished();
     error UnknownAgent();
@@ -69,18 +84,64 @@ abstract contract AntseedStateAuditBase is AntseedVerificationModuleBase {
 
     constructor(
         address auditorRegistry_,
-        address policy_,
+        address verificationRegistry_,
         address usageAccounting_,
+        address sellerPools_,
         address deposits_,
         address initialOwner
-    ) AntseedVerificationModuleBase(auditorRegistry_, policy_, initialOwner) {
-        if (usageAccounting_.code.length == 0 || deposits_.code.length == 0) {
+    ) AntseedVerificationModuleBase(auditorRegistry_, verificationRegistry_, initialOwner) {
+        if (usageAccounting_.code.length == 0 || sellerPools_.code.length == 0 || deposits_.code.length == 0) {
             revert InvalidAddress();
         }
         _checkGate(usageAccounting_);
         usageAccounting = IAntseedUsageAccounting(usageAccounting_);
+        sellerPools = IAntseedSellerPools(sellerPools_);
         deposits = IAntseedDepositsView(deposits_);
         _roleWitness = IAntseedAuditorRegistry(auditorRegistry_).ROLE_STATE_WITNESS();
+    }
+
+    // ═══════════════════════════════════════════════════════════════════
+    //                        STANDING
+    // ═══════════════════════════════════════════════════════════════════
+
+    /// @notice The good-standing rules `isInGoodStanding` applies. Bumps `paramsVersion`, so an
+    ///         audit staged under the old rules cannot finish under the new ones.
+    function setStandingParams(uint256 minStake, uint8 lookback, uint8 minActive, uint256 minEpochPoints)
+        external
+        onlyOwner
+    {
+        if (lookback == 0 || lookback > MAX_LOOKBACK_EPOCHS || minActive == 0 || minActive > lookback) {
+            revert InvalidValue();
+        }
+        minStandingStake = minStake;
+        standingLookbackEpochs = lookback;
+        standingMinActiveEpochs = minActive;
+        standingMinEpochPoints = minEpochPoints;
+        _bumpParams();
+        emit StandingParamsSet(minStake, lookback, minActive, minEpochPoints);
+    }
+
+    /// @notice Good standing in `epoch`: at least `minStandingStake` of active pool stake, at least
+    ///         `standingMinActiveEpochs` epochs with `standingMinEpochPoints` in the last
+    ///         `standingLookbackEpochs` (this one included), and no module of the verification
+    ///         registry disqualifying the agent (`isDisqualifiedAt`).
+    function isInGoodStanding(uint256 epoch, uint256 agentId) public view returns (bool) {
+        if (agentId == 0) return false;
+        try sellerPools.poolActiveStakeAtEpoch(agentId, epoch) returns (uint256 stake) {
+            if (stake < minStandingStake) return false;
+        } catch {
+            return false;
+        }
+        uint256 lookback = standingLookbackEpochs;
+        uint256 first = epoch + 1 >= lookback ? epoch + 1 - lookback : 0;
+        uint256 needed = standingMinActiveEpochs;
+        uint256 minPoints = standingMinEpochPoints;
+        uint256 active;
+        for (uint256 e = first; e <= epoch && active < needed; ++e) {
+            if (usageAccounting.agentEpochUsage(e, agentId).points >= minPoints) ++active;
+        }
+        if (active < needed) return false;
+        return !verificationRegistry.isDisqualifiedAt(epoch, agentId);
     }
 
     // ═══════════════════════════════════════════════════════════════════
@@ -109,7 +170,7 @@ abstract contract AntseedStateAuditBase is AntseedVerificationModuleBase {
             matchedEpochPoints: 0,
             freshEpochPoints: 0,
             witnessedEpochPoints: 0,
-            policyAtStage: address(policy)
+            registryAtStage: address(verificationRegistry)
         });
         emit StateAuditStaged(subId, epoch, agentId, msg.sender);
     }
@@ -123,7 +184,7 @@ abstract contract AntseedStateAuditBase is AntseedVerificationModuleBase {
 
         uint256 epoch = sub.epoch;
         uint256 agentId = sub.agentId;
-        uint256 epochStart = policy.epochStartTime(epoch);
+        uint256 epochStart = verificationRegistry.epochStartTime(epoch);
         address last = sub.lastBuyer;
         uint256 matched;
         uint256 fresh;
@@ -247,20 +308,21 @@ abstract contract AntseedStateAuditBase is AntseedVerificationModuleBase {
     function _goodStanding(bytes32 subId, uint256 epoch, uint256 agentId) private returns (bool) {
         uint8 cached = _standing[subId][agentId];
         if (cached != 0) return cached == 1;
-        bool good = policy.isInGoodStanding(epoch, agentId);
+        bool good = isInGoodStanding(epoch, agentId);
         _standing[subId][agentId] = good ? 1 : 2;
         return good;
     }
 
-    /// @dev The stager's open submission, still under the current parameters and policy. An
-    ///      operator's witness is trusted only while the operator still is one (role held now, not
-    ///      suspended).
+    /// @dev The stager's open submission, still under the current parameters and verification registry. An
+    ///      operator's witness is trusted only while the operator still holds the role.
     function _open(bytes32 subId) private view returns (Submission storage sub) {
         sub = _submissions[subId];
         if (sub.stager == address(0)) revert UnknownSubmission();
         if (sub.stager != msg.sender) revert NotStager();
         if (sub.finalized) revert AlreadyFinalized();
-        if (sub.paramsVersion != paramsVersion || sub.policyAtStage != address(policy)) revert ConfigChanged();
+        if (sub.paramsVersion != paramsVersion || sub.registryAtStage != address(verificationRegistry)) {
+            revert ConfigChanged();
+        }
         if (sub.operatorMode && !_isWitness(currentEpoch())) revert NotWitnessOperator();
     }
 

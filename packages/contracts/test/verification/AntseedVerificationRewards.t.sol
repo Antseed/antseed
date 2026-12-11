@@ -46,9 +46,16 @@ contract AntseedVerificationRewardsTest is Test {
 
     function setUp() public {
         gate = new MockVerificationEmissionsGate();
-        gate.setCurrentEpoch(EPOCH - 1);
         gate.setEmissionsReserve(reserve);
+        // Most tests run with a full grace epoch and one epoch of holdback (e claimable at e + 3).
+        // The mock clock never warps, so the grace window of the current epoch is always open. The
+        // defaults (no grace, no delay) are tested on their own.
+        gate.setCurrentEpoch(EPOCH - 1);
         rewards = new AntseedVerificationRewards(address(gate), MINTER_ID, address(this));
+        gate.setCurrentEpoch(0);
+        rewards.setGraceSeconds(7 days);
+        rewards.setClaimDelayEpochs(1);
+        gate.setCurrentEpoch(EPOCH - 1);
         kbf = new CreditingAudit(rewards);
         quorum = new CreditingAudit(rewards);
         prover = new CreditingAudit(rewards);
@@ -167,9 +174,9 @@ contract AntseedVerificationRewardsTest is Test {
         vm.expectRevert(AntseedVerificationRewards.InvalidValue.selector);
         rewards.setMaxCreditsPerAuditorPerEpoch(address(kbf), 0);
         vm.expectRevert(AntseedVerificationRewards.InvalidValue.selector);
-        rewards.setClaimDelayEpochs(0);
-        vm.expectRevert(AntseedVerificationRewards.InvalidValue.selector);
         rewards.setClaimDelayEpochs(9);
+        vm.expectRevert(AntseedVerificationRewards.InvalidValue.selector);
+        rewards.setGraceSeconds(7 days + 1);
         vm.expectRevert(AntseedVerificationRewards.UnknownAudit.selector);
         rewards.setRewardsStartEpoch(address(0x1234), 0);
 
@@ -182,6 +189,8 @@ contract AntseedVerificationRewardsTest is Test {
         rewards.setMaxAuditorShareBps(address(kbf), 1);
         vm.expectRevert();
         rewards.setClaimDelayEpochs(2);
+        vm.expectRevert();
+        rewards.setGraceSeconds(0);
         vm.expectRevert();
         rewards.forfeitAuditorEpochCredits(address(kbf), EPOCH, alice);
         vm.expectRevert();
@@ -299,6 +308,126 @@ contract AntseedVerificationRewardsTest is Test {
         assertEq(rewards.epochBountiesTotal(address(prover), EPOCH), 0);
         vm.expectRevert(AntseedVerificationRewards.NothingToClaim.selector);
         rewards.forfeitAuditorEpochCredits(address(prover), EPOCH, alice);
+    }
+
+    // ── credit window and holdback ───────────────────────────────────
+
+    uint256 private constant GENESIS = 1_000_000;
+
+    /// @dev Rewards with the default window (no grace, no delay) on a clock that warps, deployed in
+    ///      E - 1 with the kbf-like audit `audit` at a 40% share.
+    function _freshRewards() private returns (AntseedVerificationRewards fresh, CreditingAudit audit) {
+        gate.setSchedule(GENESIS, 7 days);
+        _at(EPOCH - 1, 0);
+        fresh = new AntseedVerificationRewards(address(gate), MINTER_ID, address(this));
+        audit = new CreditingAudit(fresh);
+        fresh.setAudit(address(audit), true, PRO_RATA);
+        fresh.setAuditShareBps(address(audit), 4_000);
+        fresh.setRewardsStartEpoch(address(audit), 0);
+        gate.setBudget(address(fresh), EPOCH, BUDGET);
+        _at(EPOCH, 0);
+    }
+
+    /// @dev Epoch `epoch`, `offset` seconds in.
+    function _at(uint256 epoch, uint256 offset) private {
+        gate.setCurrentEpoch(epoch);
+        vm.warp(GENESIS + epoch * 7 days + offset);
+    }
+
+    function test_window_constructorReadsTheSchedule() public {
+        (AntseedVerificationRewards fresh,) = _freshRewards();
+        assertEq(fresh.genesis(), GENESIS);
+        assertEq(fresh.epochDuration(), 7 days);
+        assertEq(fresh.claimDelayEpochs(), 0);
+        assertEq(fresh.graceSeconds(), 0);
+        gate.setSchedule(GENESIS, 0);
+        vm.expectRevert(AntseedVerificationRewards.InvalidValue.selector);
+        new AntseedVerificationRewards(address(gate), MINTER_ID, address(this));
+    }
+
+    /// @dev The defaults match M003: credits for E arrive only during E, E is claimable (and its
+    ///      remainder settles) from the first second of E + 1, and forfeits close then.
+    function test_window_defaultsMatchM003() public {
+        (AntseedVerificationRewards fresh, CreditingAudit audit) = _freshRewards();
+        audit.credit(EPOCH, alice, 2);
+        audit.credit(EPOCH, bob, 1);
+        assertFalse(fresh.isClaimable(EPOCH));
+        fresh.forfeitAuditorEpochCredits(address(audit), EPOCH, bob);
+        _at(EPOCH, 7 days - 1);
+        audit.credit(EPOCH, carol, 1);
+
+        _at(EPOCH + 1, 0);
+        vm.expectRevert(AntseedVerificationRewards.EpochClosed.selector);
+        audit.credit(EPOCH, alice, 1);
+        assertTrue(fresh.isClaimable(EPOCH), "claimable at once");
+        vm.expectRevert(AntseedVerificationRewards.ForfeitWindowClosed.selector);
+        fresh.forfeitAuditorEpochCredits(address(audit), EPOCH, carol);
+        // 4,000 audit budget over 3 credits, each recipient capped at 20% of it (800).
+        assertEq(fresh.claimAuditorReward(address(audit), EPOCH, alice), 800e18);
+        (uint256 burned, uint256 toReserve) = fresh.settleEpochRemainder(EPOCH);
+        assertEq(burned + toReserve, 6_000e18, "the unshared 60%");
+    }
+
+    /// @dev A one-day grace: credits for E arrive until a day into E + 1, and E is claimable from
+    ///      that very second, and stays so through E + 2.
+    function test_window_subEpochGrace() public {
+        (AntseedVerificationRewards fresh, CreditingAudit audit) = _freshRewards();
+        vm.expectEmit(false, false, false, true, address(fresh));
+        emit IAntseedVerificationRewards.GraceSecondsSet(1 days);
+        fresh.setGraceSeconds(1 days);
+        audit.credit(EPOCH, alice, 1);
+
+        _at(EPOCH + 1, 1 days - 1);
+        audit.credit(EPOCH, bob, 1);
+        assertFalse(fresh.isClaimable(EPOCH));
+        fresh.forfeitAuditorEpochCredits(address(audit), EPOCH, bob);
+
+        _at(EPOCH + 1, 1 days);
+        vm.expectRevert(AntseedVerificationRewards.EpochClosed.selector);
+        audit.credit(EPOCH, bob, 1);
+        assertTrue(fresh.isClaimable(EPOCH), "claimable the second the window closes");
+
+        _at(EPOCH + 2, 0);
+        assertTrue(fresh.isClaimable(EPOCH), "stays claimable");
+        assertFalse(fresh.isClaimable(EPOCH + 1), "E + 1 has its own window");
+    }
+
+    /// @dev A full-epoch grace and one epoch of holdback: credits for E arrive through E + 1, the
+    ///      owner may forfeit through E + 2, and E is claimable at E + 3.
+    function test_window_fullEpochGraceAndHoldback() public {
+        (AntseedVerificationRewards fresh, CreditingAudit audit) = _freshRewards();
+        fresh.setGraceSeconds(7 days);
+        fresh.setClaimDelayEpochs(1);
+        audit.credit(EPOCH, alice, 1);
+        _at(EPOCH + 1, 7 days - 1);
+        audit.credit(EPOCH, bob, 1);
+        _at(EPOCH + 2, 0);
+        vm.expectRevert(AntseedVerificationRewards.EpochClosed.selector);
+        audit.credit(EPOCH, carol, 1);
+        assertFalse(fresh.isClaimable(EPOCH), "held back");
+        _at(EPOCH + 2, 7 days - 1);
+        fresh.forfeitAuditorEpochCredits(address(audit), EPOCH, bob);
+        _at(EPOCH + 3, 0);
+        assertTrue(fresh.isClaimable(EPOCH));
+        assertEq(fresh.claimAuditorReward(address(audit), EPOCH, alice), 800e18);
+    }
+
+    /// @dev Raising the grace or the delay never re-locks a claimable epoch nor reopens its credits.
+    function test_window_raisingNeverRelocks() public {
+        (AntseedVerificationRewards fresh, CreditingAudit audit) = _freshRewards();
+        audit.credit(EPOCH, alice, 1);
+        _at(EPOCH + 1, 0);
+        assertTrue(fresh.isClaimable(EPOCH));
+        fresh.setGraceSeconds(7 days);
+        assertEq(fresh.highestClaimableEpochPlusOne(), EPOCH + 1);
+        assertTrue(fresh.isClaimable(EPOCH), "still claimable");
+        vm.expectRevert(AntseedVerificationRewards.EpochClosed.selector);
+        audit.credit(EPOCH, bob, 1);
+        fresh.setClaimDelayEpochs(8);
+        assertTrue(fresh.isClaimable(EPOCH));
+        vm.expectRevert(AntseedVerificationRewards.ForfeitWindowClosed.selector);
+        fresh.forfeitAuditorEpochCredits(address(audit), EPOCH, alice);
+        assertEq(fresh.claimAuditorReward(address(audit), EPOCH, alice), 800e18);
     }
 
     // ── holdback and forfeit ─────────────────────────────────────────

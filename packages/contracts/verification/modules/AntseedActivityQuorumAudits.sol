@@ -4,15 +4,14 @@ pragma solidity ^0.8.24;
 import { ECDSA } from "@openzeppelin/contracts/utils/cryptography/ECDSA.sol";
 import { MessageHashUtils } from "@openzeppelin/contracts/utils/cryptography/MessageHashUtils.sol";
 
-import { IAntseedAuditorRegistry } from "../interfaces/IAntseedAuditorRegistry.sol";
-import { IAntseedChannelsView } from "../interfaces/IAntseedChannelsView.sol";
-import { IAntseedSellerPools } from "../interfaces/IAntseedSellerPools.sol";
-import { IAntseedVerificationPolicy } from "../interfaces/IAntseedVerificationPolicy.sol";
-import { IAntseedVerificationRewards } from "../interfaces/IAntseedVerificationRewards.sol";
-import { IERC8004Registry } from "../interfaces/IERC8004Registry.sol";
-import { IVerificationModule, VerificationEffects } from "../interfaces/IVerificationModule.sol";
-import { AntseedVerificationModuleBase } from "./AntseedVerificationModuleBase.sol";
-import { VerificationLib } from "./VerificationLib.sol";
+import { IAntseedAuditorRegistry } from "../../interfaces/IAntseedAuditorRegistry.sol";
+import { IAntseedChannelsView } from "../../interfaces/IAntseedChannelsView.sol";
+import { IAntseedSellerPools } from "../../interfaces/IAntseedSellerPools.sol";
+import { IAntseedVerificationRewards } from "../../interfaces/IAntseedVerificationRewards.sol";
+import { IERC8004Registry } from "../../interfaces/IERC8004Registry.sol";
+import { IVerificationModule, VerificationEffects } from "../../interfaces/IVerificationModule.sol";
+import { AntseedVerificationModuleBase } from "../base/AntseedVerificationModuleBase.sol";
+import { VerificationLib } from "../lib/VerificationLib.sol";
 
 /// @notice Canary audits, as a verification module that owns its verdicts: auditors probe sellers
 ///         as ordinary paying buyers and report GOOD or BAD per (epoch, agent).
@@ -27,14 +26,14 @@ import { VerificationLib } from "./VerificationLib.sol";
 ///         seller, settled within the audited epoch for at least `minProbeSpend`, whose buyer signed
 ///         this auditor, epoch, agent and channel. Each channel proves one GOOD. A BAD needs an
 ///         evidence hash and link and is recorded once `requiredBadReports` reporters that can still
-///         act for the epoch (holding the role, not suspended) agree; only those earn its bonus.
+///         act for the epoch (still holding the role) agree; only those earn its bonus.
 ///
 ///         A confirmed BAD sets the seller to `badSellerCapBps` (0 by default), and cuts buyers by
 ///         `buyerPenaltyShareBps` of the seller's cut (all of it by default), while it is live
 ///         (`validityEpochs` from the audited epoch), costs good standing, cuts the agent's claim for
-///         the audited epoch while that epoch is not claimable yet, and puts the agent on the policy's
-///         shared probation. A GOOD has no effect. An agent needs at least `minStakeForCanary` active
-///         stake in the audited epoch to be audited.
+///         the audited epoch while that epoch is not claimable yet, and (through its standing cost)
+///         escalates captive-base penalties for a while. A GOOD has no effect. An agent needs at least
+///         `minStakeForCanary` active stake in the audited epoch to be audited.
 ///
 ///         Credits go to `rewards.credit` for the reporter (the auditor's payout recipient in the
 ///         audited epoch): a GOOD earns `creditsPerObservation`
@@ -79,7 +78,6 @@ contract AntseedActivityQuorumAudits is AntseedVerificationModuleBase {
     uint8 public requiredBadReports = 2;
     uint8 public requiredGoodReports = 1;
     uint8 public validityEpochs = 2;
-    uint8 public probationEpochs = 4;
     /// @notice The largest `validityEpochs` ever set: how far back standing looks for live BADs.
     uint8 public maxValidityEpochsUsed = 2;
     uint16 public badSellerCapBps;
@@ -106,9 +104,7 @@ contract AntseedActivityQuorumAudits is AntseedVerificationModuleBase {
     mapping(uint256 agentId => CanaryVerdict verdict) private _latestBad;
 
     event QuorumParamsSet(uint8 requiredBadReports, uint8 requiredGoodReports);
-    event VerdictParamsSet(
-        uint8 validityEpochs, uint8 probationEpochs, uint16 badSellerCapBps, uint16 buyerPenaltyShareBps
-    );
+    event VerdictParamsSet(uint8 validityEpochs, uint16 badSellerCapBps, uint16 buyerPenaltyShareBps);
     event MinProbeSpendSet(uint128 minProbeSpend);
     event MinStakeForCanarySet(uint256 minStakeForCanary);
     event ChannelsSet(address indexed channels);
@@ -143,13 +139,13 @@ contract AntseedActivityQuorumAudits is AntseedVerificationModuleBase {
 
     constructor(
         address auditorRegistry_,
-        address policy_,
+        address verificationRegistry_,
         address rewards_,
         address sellerPools_,
         address channels_,
         address identityRegistry_,
         address initialOwner
-    ) AntseedVerificationModuleBase(auditorRegistry_, policy_, initialOwner) {
+    ) AntseedVerificationModuleBase(auditorRegistry_, verificationRegistry_, initialOwner) {
         if (
             rewards_.code.length == 0 || sellerPools_.code.length == 0 || channels_.code.length == 0
                 || identityRegistry_.code.length == 0
@@ -179,22 +175,19 @@ contract AntseedActivityQuorumAudits is AntseedVerificationModuleBase {
     /// @notice A verdict counts from the audited epoch for `validityEpochs` epochs; at least 2, so a
     ///         BAD reported in the grace epoch is still live when it lands. Recorded verdicts keep
     ///         their caps and expiry.
-    function setVerdictParams(
-        uint8 validityEpochs_,
-        uint8 probationEpochs_,
-        uint16 badSellerCapBps_,
-        uint16 buyerPenaltyShareBps_
-    ) external onlyOwner {
+    function setVerdictParams(uint8 validityEpochs_, uint16 badSellerCapBps_, uint16 buyerPenaltyShareBps_)
+        external
+        onlyOwner
+    {
         if (
-            validityEpochs_ < 2 || validityEpochs_ > MAX_VALIDITY_EPOCHS || probationEpochs_ > MAX_VALIDITY_EPOCHS
-                || badSellerCapBps_ > BPS || buyerPenaltyShareBps_ > BPS
+            validityEpochs_ < 2 || validityEpochs_ > MAX_VALIDITY_EPOCHS || badSellerCapBps_ > BPS
+                || buyerPenaltyShareBps_ > BPS
         ) revert InvalidValue();
         validityEpochs = validityEpochs_;
         if (validityEpochs_ > maxValidityEpochsUsed) maxValidityEpochsUsed = validityEpochs_;
-        probationEpochs = probationEpochs_;
         badSellerCapBps = badSellerCapBps_;
         buyerPenaltyShareBps = buyerPenaltyShareBps_;
-        emit VerdictParamsSet(validityEpochs_, probationEpochs_, badSellerCapBps_, buyerPenaltyShareBps_);
+        emit VerdictParamsSet(validityEpochs_, badSellerCapBps_, buyerPenaltyShareBps_);
     }
 
     function setMinProbeSpend(uint128 minProbeSpend_) external onlyOwner {
@@ -224,10 +217,10 @@ contract AntseedActivityQuorumAudits is AntseedVerificationModuleBase {
 
     /// @notice Emergency removal of a wrong verdict. Its live effect and standing cost always go;
     ///         the record (and its claim cut) only while `epoch` is not claimable, so a final epoch
-    ///         keeps its claim cut. Probation it caused stays until the policy's `clearProbation`.
+    ///         keeps its claim cut.
     function clearVerdict(uint256 epoch, uint256 agentId) external onlyOwner {
         if (_latestBad[agentId].auditedEpoch == epoch) delete _latestBad[agentId];
-        bool historyCleared = !policy.claimableAt(epoch);
+        bool historyCleared = !verificationRegistry.claimableAt(epoch);
         if (historyCleared) delete _verdicts[epoch][agentId];
         else _verdicts[epoch][agentId].cleared = true;
         emit VerdictCleared(epoch, agentId, historyCleared);
@@ -256,8 +249,7 @@ contract AntseedActivityQuorumAudits is AntseedVerificationModuleBase {
 
     /// @notice Whether `auditor` may report on (epoch, agent) now, from on-chain rules alone.
     function canReport(uint256 epoch, uint256 agentId, address auditor) external view returns (bool) {
-        uint256 nowEpoch = currentEpoch();
-        if (epoch > nowEpoch || epoch + 1 < nowEpoch) return false;
+        if (!verificationRegistry.isAuditWindowOpen(epoch)) return false;
         if (!auditorRegistry.canActAt(auditor, epoch, _roleQuorum)) return false;
         bytes32 key = observationKey(epoch, agentId);
         address reporter = auditorRegistry.payoutOfAt(auditor, epoch);
@@ -343,8 +335,7 @@ contract AntseedActivityQuorumAudits is AntseedVerificationModuleBase {
 
     /// @dev Every check that does not depend on the verdict; records the reporter's observation.
     function _admit(uint256 epoch, uint256 agentId, bool isBad) private returns (bytes32 key) {
-        uint256 nowEpoch = currentEpoch();
-        if (epoch > nowEpoch || epoch + 1 < nowEpoch) revert EpochClosed();
+        if (!verificationRegistry.isAuditWindowOpen(epoch)) revert EpochClosed();
         if (agentId == 0) revert VerificationLib.UnknownAgent();
         if (!auditorRegistry.canActAt(msg.sender, epoch, _roleQuorum)) revert NotAuditor();
         address reporter = auditorRegistry.payoutOfAt(msg.sender, epoch);
@@ -382,7 +373,7 @@ contract AntseedActivityQuorumAudits is AntseedVerificationModuleBase {
         reporters.push(msg.sender);
         // Repeating a BAD already confirmed on chain costs nothing, so it earns nothing.
         if (badConfirmed[key]) return;
-        // Only reporters that can still act for the epoch count: a suspended or expired key's BAD
+        // Only reporters that can still act for the epoch count: a revoked or expired key's BAD
         // never completes a quorum later.
         uint256 count = reporters.length;
         address[] memory active = new address[](count);
@@ -394,7 +385,7 @@ contract AntseedActivityQuorumAudits is AntseedVerificationModuleBase {
         if (actives < requiredBadReports) return;
         badConfirmed[key] = true;
 
-        bool beforeClaimable = !policy.claimableAt(epoch);
+        bool beforeClaimable = !verificationRegistry.claimableAt(epoch);
         uint64 validUntil = uint64(epoch + validityEpochs);
         uint16 sellerCap = badSellerCapBps;
         CanaryVerdict memory verdict = CanaryVerdict({
@@ -412,9 +403,7 @@ contract AntseedActivityQuorumAudits is AntseedVerificationModuleBase {
         if (latest.outcome == CanaryOutcome.NONE || epoch >= latest.auditedEpoch) _latestBad[agentId] = verdict;
         emit VerdictRecorded(epoch, agentId, verdict);
 
-        IAntseedVerificationPolicy policy_ = policy;
-        policy_.markActive(agentId);
-        policy_.extendProbation(agentId, uint64(epoch + 1), validUntil + probationEpochs);
+        verificationRegistry.markActive(agentId);
 
         uint32 bonus = confirmedBadBonusCredits;
         for (uint256 i; i < actives; ++i) {
@@ -423,11 +412,8 @@ contract AntseedActivityQuorumAudits is AntseedVerificationModuleBase {
     }
 
     function _badEffect(CanaryVerdict storage verdict) private view returns (Effect memory) {
-        return VerificationEffects.fault(
-            verdict.sellerCapBps,
-            verdict.buyerCapBps,
-            VerificationEffects.FLAG_NO_STANDING | VerificationEffects.FLAG_PROBATION
-        );
+        return
+            VerificationEffects.fault(verdict.sellerCapBps, verdict.buyerCapBps, VerificationEffects.FLAG_NO_STANDING);
     }
 
     function _verifyProbe(uint256 epoch, uint256 agentId, bytes calldata probeProof)
@@ -443,7 +429,10 @@ contract AntseedActivityQuorumAudits is AntseedVerificationModuleBase {
         // Only a cooperatively closed channel proves the seller served and settled.
         if (status != CHANNEL_SETTLED) revert ProbeNotClosed();
         if (settled < minProbeSpend) revert ProbeTooSmall();
-        if (settledAt < policy.epochStartTime(epoch) || settledAt >= policy.epochStartTime(epoch + 1)) {
+        if (
+            settledAt < verificationRegistry.epochStartTime(epoch)
+                || settledAt >= verificationRegistry.epochStartTime(epoch + 1)
+        ) {
             revert ProbeOutsideEpoch();
         }
         if (sellerPools.agentIdForSeller(seller) != agentId) revert ProbeWrongSeller();

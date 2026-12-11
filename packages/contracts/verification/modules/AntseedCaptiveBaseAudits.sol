@@ -1,8 +1,8 @@
 // SPDX-License-Identifier: MIT
 pragma solidity ^0.8.24;
 
-import { IVerificationModule, VerificationEffects } from "../interfaces/IVerificationModule.sol";
-import { AntseedStateAuditBase } from "./AntseedStateAuditBase.sol";
+import { IVerificationModule, VerificationEffects } from "../../interfaces/IVerificationModule.sol";
+import { AntseedStateAuditBase } from "../base/AntseedStateAuditBase.sol";
 
 /// @notice Captive-base audits, a penalty-only verification module: a seller whose epoch points come
 ///         almost only from buyers that spend nowhere else is penalized.
@@ -22,10 +22,11 @@ import { AntseedStateAuditBase } from "./AntseedStateAuditBase.sol";
 ///         `windowEpochs` epochs (this one included) the epoch is penalized: moderate
 ///         (`moderateSellerCapBps` for the seller), or severe (`severeSellerCapBps`) when fresh buyers
 ///         (first channel within `freshAgeSeconds` before the epoch) hold `freshEscalateShareBps` of
-///         the points or the agent is on the policy's shared probation (which a confirmed canary BAD
-///         also sets). A penalty counts for `validityEpochs` from the audited epoch, costs good
-///         standing, cuts the claim of the audited epoch while it is not claimable, and a severe one
-///         puts the agent on the shared probation.
+///         the points, or when any module disqualified the agent's standing (a confirmed canary BAD,
+///         an earlier captive-base penalty) in one of the last `probationLookbackEpochs` epochs up to
+///         the audited one, read live from the verification registry, so a cleared verdict stops
+///         escalating at once. A penalty counts for `validityEpochs` from the audited epoch, costs
+///         good standing and cuts the claim of the audited epoch while it is not claimable.
 ///
 ///         Buyers take `buyerPenaltyShareBps` of the seller's cut. At the default (all of it) they share the
 ///         seller's cap, so a penalty never skews the next epoch's captive share (buyer points against seller
@@ -41,7 +42,7 @@ contract AntseedCaptiveBaseAudits is AntseedStateAuditBase {
         uint8 windowEpochs;
         uint8 requiredWindowCount;
         uint8 validityEpochs;
-        uint8 probationEpochs;
+        uint8 probationLookbackEpochs;
         uint16 moderateSellerCapBps;
         uint16 severeSellerCapBps;
         uint16 buyerPenaltyShareBps;
@@ -88,11 +89,16 @@ contract AntseedCaptiveBaseAudits is AntseedStateAuditBase {
 
     constructor(
         address auditorRegistry_,
-        address policy_,
+        address verificationRegistry_,
         address usageAccounting_,
+        address sellerPools_,
         address deposits_,
         address initialOwner
-    ) AntseedStateAuditBase(auditorRegistry_, policy_, usageAccounting_, deposits_, initialOwner) {
+    )
+        AntseedStateAuditBase(
+            auditorRegistry_, verificationRegistry_, usageAccounting_, sellerPools_, deposits_, initialOwner
+        )
+    {
         _setParams(
             CaptiveParams({
                 minOtherGoodSellers: 2,
@@ -103,7 +109,7 @@ contract AntseedCaptiveBaseAudits is AntseedStateAuditBase {
                 windowEpochs: 4,
                 requiredWindowCount: 2,
                 validityEpochs: 2,
-                probationEpochs: 4,
+                probationLookbackEpochs: 4,
                 moderateSellerCapBps: 6_400,
                 severeSellerCapBps: 0,
                 buyerPenaltyShareBps: 10_000,
@@ -124,11 +130,10 @@ contract AntseedCaptiveBaseAudits is AntseedStateAuditBase {
 
     /// @notice Emergency removal of a wrong record. Its live effect, standing cost and window hit
     ///         always go; the record itself (and its claim cut) only while `epoch` is not claimable, so
-    ///         a final epoch's claim never moves. Probation it caused stays until the policy's
-    ///         `clearProbation`.
+    ///         a final epoch's claim never moves.
     function clearRecord(uint256 epoch, uint256 agentId) external onlyOwner {
         if (_latestPenalty[agentId].auditedEpoch == epoch) delete _latestPenalty[agentId];
-        bool historyCleared = !policy.claimableAt(epoch);
+        bool historyCleared = !verificationRegistry.claimableAt(epoch);
         if (historyCleared) delete _records[epoch][agentId];
         else recordCleared[epoch][agentId] = true;
         emit RecordCleared(epoch, agentId, historyCleared);
@@ -154,7 +159,7 @@ contract AntseedCaptiveBaseAudits is AntseedStateAuditBase {
         uint256 shareBps = (captive * BPS) / base;
         if (shareBps >= p.minCaptiveShareBps && base - captive < p.organicAnchorPoints) {
             record = _evaluate(p, epoch, agentId, base, shareBps, sub.freshEpochPoints);
-            recorded = _store(record, epoch, agentId, p.probationEpochs);
+            recorded = _store(record, epoch, agentId);
         }
         emit CaptiveAuditFinalized(subId, epoch, agentId, record, points, captive, witnessed, recorded);
     }
@@ -277,20 +282,29 @@ contract AntseedCaptiveBaseAudits is AntseedStateAuditBase {
         uint256 earlier = epoch > 0 && p.windowEpochs > 1 ? hitsInWindow(epoch - 1, agentId, p.windowEpochs - 1) : 0;
         if (earlier + 1 < p.requiredWindowCount) return record;
         record.penalized = true;
-        record.beforeClaimable = !policy.claimableAt(epoch);
-        record.severe = record.freshShareBps >= p.freshEscalateShareBps || policy.isOnProbation(epoch, agentId);
+        record.beforeClaimable = !verificationRegistry.claimableAt(epoch);
+        record.severe = record.freshShareBps >= p.freshEscalateShareBps
+            || _hasRecentDisqualification(epoch, agentId, p.probationLookbackEpochs);
         record.sellerCapBps = record.severe ? p.severeSellerCapBps : p.moderateSellerCapBps;
         record.buyerCapBps = uint16(BPS - ((BPS - record.sellerCapBps) * p.buyerPenaltyShareBps) / BPS);
     }
 
-    function _store(CaptiveRecord memory record, uint256 epoch, uint256 agentId, uint8 probationEpochs)
-        private
-        returns (bool)
-    {
+    /// @dev Whether the verification registry disqualifies `agentId` in any of the `lookback` epochs
+    ///      ending with `epoch`.
+    function _hasRecentDisqualification(uint256 epoch, uint256 agentId, uint256 lookback) private view returns (bool) {
+        if (lookback == 0 || epoch == 0) return false;
+        uint256 first = epoch > lookback ? epoch - lookback + 1 : 1;
+        for (uint256 e = epoch; e >= first; --e) {
+            if (verificationRegistry.isDisqualifiedAt(e, agentId)) return true;
+        }
+        return false;
+    }
+
+    function _store(CaptiveRecord memory record, uint256 epoch, uint256 agentId) private returns (bool) {
         CaptiveRecord memory existing = _records[epoch][agentId];
         if (existing.captiveHit) {
             // A final epoch never moves; otherwise only a stronger record under the same rules replaces.
-            if (policy.claimableAt(epoch)) return false;
+            if (verificationRegistry.claimableAt(epoch)) return false;
             if (existing.paramsVersion == record.paramsVersion && _strength(record) <= _strength(existing)) {
                 return false;
             }
@@ -302,10 +316,7 @@ contract AntseedCaptiveBaseAudits is AntseedStateAuditBase {
         if (!latest.penalized || latest.paramsVersion != record.paramsVersion || epoch >= latest.auditedEpoch) {
             _latestPenalty[agentId] = record;
         }
-        policy.markActive(agentId);
-        if (record.severe) {
-            policy.extendProbation(agentId, uint64(epoch + 1), record.validUntilEpoch + probationEpochs);
-        }
+        verificationRegistry.markActive(agentId);
         return true;
     }
 
@@ -316,9 +327,7 @@ contract AntseedCaptiveBaseAudits is AntseedStateAuditBase {
     }
 
     function _effect(CaptiveRecord memory record) private pure returns (Effect memory) {
-        uint8 flags = VerificationEffects.FLAG_NO_STANDING;
-        if (record.severe) flags |= VerificationEffects.FLAG_PROBATION;
-        return VerificationEffects.fault(record.sellerCapBps, record.buyerCapBps, flags);
+        return VerificationEffects.fault(record.sellerCapBps, record.buyerCapBps, VerificationEffects.FLAG_NO_STANDING);
     }
 
     function _setParams(CaptiveParams memory p) private {
@@ -327,7 +336,7 @@ contract AntseedCaptiveBaseAudits is AntseedStateAuditBase {
                 || p.minCaptiveShareBps > BPS || p.freshEscalateShareBps > BPS || p.windowEpochs == 0
                 || p.windowEpochs > MAX_WINDOW_EPOCHS || p.requiredWindowCount == 0
                 || p.requiredWindowCount > p.windowEpochs || p.validityEpochs < 2
-                || p.validityEpochs > MAX_VALIDITY_EPOCHS || p.probationEpochs > MAX_VALIDITY_EPOCHS
+                || p.validityEpochs > MAX_VALIDITY_EPOCHS || p.probationLookbackEpochs > MAX_VALIDITY_EPOCHS
                 || p.moderateSellerCapBps > BPS || p.severeSellerCapBps > BPS || p.buyerPenaltyShareBps > BPS
         ) revert InvalidValue();
         params = p;

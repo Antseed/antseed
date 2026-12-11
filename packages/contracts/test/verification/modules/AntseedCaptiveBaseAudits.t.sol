@@ -1,16 +1,16 @@
 // SPDX-License-Identifier: MIT
 pragma solidity ^0.8.24;
 
-import { IVerificationModule } from "../../interfaces/IVerificationModule.sol";
-import { AntseedAuditorRegistry } from "../../verification/AntseedAuditorRegistry.sol";
-import { AntseedCaptiveBaseAudits } from "../../verification/AntseedCaptiveBaseAudits.sol";
-import { AntseedStateAuditBase } from "../../verification/AntseedStateAuditBase.sol";
-import { VerificationLib } from "../../verification/VerificationLib.sol";
-import { MockVerificationEmissionsGate } from "../mocks/MockVerificationEmissionsGate.sol";
-import { MockVerificationModule } from "../mocks/MockVerificationModule.sol";
+import { IVerificationModule } from "../../../interfaces/IVerificationModule.sol";
+import { AntseedAuditorRegistry } from "../../../verification/AntseedAuditorRegistry.sol";
+import { AntseedCaptiveBaseAudits } from "../../../verification/modules/AntseedCaptiveBaseAudits.sol";
+import { AntseedStateAuditBase } from "../../../verification/base/AntseedStateAuditBase.sol";
+import { VerificationLib } from "../../../verification/lib/VerificationLib.sol";
+import { MockVerificationEmissionsGate } from "../../mocks/MockVerificationEmissionsGate.sol";
+import { MockVerificationModule } from "../../mocks/MockVerificationModule.sol";
 import { StateAuditTestBase } from "./StateAuditTestBase.sol";
-import { AntseedVerificationModuleBase } from "../../verification/AntseedVerificationModuleBase.sol";
-import { AntseedVerificationPolicy } from "../../policies/AntseedVerificationPolicy.sol";
+import { AntseedVerificationModuleBase } from "../../../verification/base/AntseedVerificationModuleBase.sol";
+import { AntseedVerificationRegistry } from "../../../verification/AntseedVerificationRegistry.sol";
 
 contract AntseedCaptiveBaseAuditsTest is StateAuditTestBase {
     uint8 private constant SLOT = 2;
@@ -21,7 +21,12 @@ contract AntseedCaptiveBaseAuditsTest is StateAuditTestBase {
     function setUp() public {
         _setUpStateAudits();
         audits = new AntseedCaptiveBaseAudits(
-            address(registry), address(policy), address(accounting), address(deposits), address(this)
+            address(registry),
+            address(verificationRegistry),
+            address(accounting),
+            address(pools),
+            address(deposits),
+            address(this)
         );
         _registerModule(SLOT, address(audits));
     }
@@ -62,7 +67,7 @@ contract AntseedCaptiveBaseAuditsTest is StateAuditTestBase {
     }
 
     function _fresh(uint256 epoch) private view returns (uint256) {
-        return policy.epochStartTime(epoch) - 1 days;
+        return verificationRegistry.epochStartTime(epoch) - 1 days;
     }
 
     function _effect() private view returns (IVerificationModule.Effect memory) {
@@ -80,7 +85,7 @@ contract AntseedCaptiveBaseAuditsTest is StateAuditTestBase {
             uint8 windowEpochs,
             uint8 requiredWindow,
             uint8 validity,
-            uint8 probation,
+            uint8 lookback,
             uint16 moderate,
             uint16 severe,
             uint16 buyerShare,
@@ -95,7 +100,7 @@ contract AntseedCaptiveBaseAuditsTest is StateAuditTestBase {
         assertEq(windowEpochs, 4);
         assertEq(requiredWindow, 2);
         assertEq(validity, 2);
-        assertEq(probation, 4);
+        assertEq(lookback, 4);
         assertEq(moderate, 6_400);
         assertEq(severe, 0);
         assertEq(buyerShare, 10_000, "buyers are cut as much as the seller");
@@ -113,8 +118,8 @@ contract AntseedCaptiveBaseAuditsTest is StateAuditTestBase {
         assertFalse(record.penalized);
         assertEq(record.captiveShareBps, BPS);
         assertEq(_effect().sellerCapBps, BPS, "a hit alone changes nothing");
-        assertEq(policy.agentActiveMask(AGENT), 0, "and marks nothing");
-        assertEq(policy.agentClaimBps(AGENT, AUDITED), BPS);
+        assertEq(verificationRegistry.agentActiveMask(AGENT), 0, "and marks nothing");
+        assertEq(verificationRegistry.agentClaimBps(AGENT, AUDITED), BPS);
     }
 
     function test_twoHitsInWindowPenalizeModerately() public {
@@ -128,9 +133,8 @@ contract AntseedCaptiveBaseAuditsTest is StateAuditTestBase {
         assertEq(e.buyerCapBps, 6_400, "buyers share the seller's cap");
         assertEq(record.buyerCapBps, 6_400);
         assertEq(e.flags, 3, "fault and no standing");
-        assertEq(policy.agentActiveMask(AGENT), uint16(1) << SLOT);
-        assertEq(policy.agentClaimBps(AGENT, AUDITED), 6_400);
-        assertFalse(policy.isOnProbation(AUDITED + 1, AGENT), "a moderate penalty sets no probation");
+        assertEq(verificationRegistry.agentActiveMask(AGENT), uint16(1) << SLOT);
+        assertEq(verificationRegistry.agentClaimBps(AGENT, AUDITED), 6_400);
         assertEq(audits.hitsInWindow(AUDITED, AGENT, 4), 2);
 
         _enterEpoch(NOW_EPOCH + 1, 0);
@@ -150,33 +154,70 @@ contract AntseedCaptiveBaseAuditsTest is StateAuditTestBase {
         assertEq(record.freshShareBps, BPS);
         IVerificationModule.Effect memory e = _effect();
         assertEq(e.sellerCapBps, 0);
-        assertEq(e.flags, 7, "fault, no standing and probation");
-        AntseedVerificationPolicy.Probation memory p = policy.probationOf(AGENT);
-        assertEq(p.fromEpoch, AUDITED + 1);
-        assertEq(p.untilEpoch, AUDITED + 2 + 4);
+        assertEq(e.flags, 3, "fault and no standing");
     }
 
-    function test_probationMakesTheNextPenaltySevere() public {
+    /// @dev An earlier captive-base penalty costs standing in the next epoch, so a repeat penalty in
+    ///      the lookback is severe.
+    function test_priorPenaltyMakesTheNextPenaltySevere() public {
         _audit(AUDITED - 3, 0);
-        _audit(AUDITED - 2, _fresh(AUDITED - 2));
-        assertTrue(policy.isOnProbation(AUDITED, AGENT));
+        (AntseedCaptiveBaseAudits.CaptiveRecord memory first,) = _audit(AUDITED - 2, 0);
+        assertTrue(first.penalized);
+        assertFalse(first.severe, "nothing disqualified the agent before it");
+        assertTrue(verificationRegistry.isDisqualifiedAt(AUDITED - 1, AGENT));
         (AntseedCaptiveBaseAudits.CaptiveRecord memory record,) = _audit(AUDITED, 0);
         assertTrue(record.penalized);
-        assertTrue(record.severe, "on probation");
-        policy.clearProbation(AGENT);
-        assertFalse(policy.isOnProbation(AUDITED, AGENT));
+        assertTrue(record.severe, "escalated by the earlier penalty");
+        assertEq(_effect().sellerCapBps, 0);
     }
 
-    /// @dev Option 3.5: probation is shared, so another module's probation (e.g. a canary BAD) makes
-    ///      the next captive penalty severe too.
-    function test_sharedProbationFromAnotherModuleEscalates() public {
+    /// @dev Another module's disqualification (a canary BAD about epoch E costs standing in E + 1)
+    ///      escalates a captive penalty about E + 1 through E + 4 with the default lookback of 4.
+    function test_recentDisqualificationEscalatesWithinTheLookback() public {
         MockVerificationModule canary = new MockVerificationModule();
         _registerModule(1, address(canary));
-        canary.probation(policy, AGENT, uint64(AUDITED), uint64(AUDITED + 4));
+        canary.setDisqualifiedAt(AUDITED - 3, true);
         _audit(AUDITED - 1, 0);
         (AntseedCaptiveBaseAudits.CaptiveRecord memory record,) = _audit(AUDITED, 0);
-        assertTrue(record.severe, "on the canary's probation");
+        assertTrue(record.severe, "AUDITED - 3 is the oldest epoch of the lookback");
         assertEq(_effect().sellerCapBps, 0);
+    }
+
+    function test_disqualificationBeforeTheLookbackDoesNotEscalate() public {
+        MockVerificationModule canary = new MockVerificationModule();
+        _registerModule(1, address(canary));
+        canary.setDisqualifiedAt(AUDITED - 4, true);
+        _audit(AUDITED - 1, 0);
+        (AntseedCaptiveBaseAudits.CaptiveRecord memory record,) = _audit(AUDITED, 0);
+        assertTrue(record.penalized);
+        assertFalse(record.severe, "AUDITED - 4 is out of the lookback");
+    }
+
+    /// @dev The lookback is read live: a disqualification cleared (or a slot that can no longer cost
+    ///      standing) stops escalating at once, and a lookback of 0 never escalates.
+    function test_clearedDisqualificationStopsEscalatingAtOnce() public {
+        MockVerificationModule canary = new MockVerificationModule();
+        _registerModule(1, address(canary));
+        canary.setDisqualifiedAt(AUDITED, true);
+        canary.setDisqualifiedAt(AUDITED, false);
+        _audit(AUDITED - 1, 0);
+        (AntseedCaptiveBaseAudits.CaptiveRecord memory record,) = _audit(AUDITED, 0);
+        assertFalse(record.severe, "cleared before the audit");
+
+        canary.setDisqualifiedAt(AUDITED - 2, true);
+        AntseedVerificationRegistry.ModuleGuardrails memory g = _openGuardrails();
+        g.canDisqualifyStanding = false;
+        verificationRegistry.setModule(1, address(canary), g);
+        assertFalse(verificationRegistry.isDisqualifiedAt(AUDITED - 2, AGENT), "a slot that cannot cost standing");
+
+        verificationRegistry.setModule(1, address(canary), _openGuardrails());
+        AntseedCaptiveBaseAudits.CaptiveParams memory p = _defaultParams();
+        p.probationLookbackEpochs = 0;
+        audits.setParams(p);
+        _audit(AUDITED - 4, 0);
+        (record,) = _audit(AUDITED - 3, 0);
+        assertTrue(record.penalized);
+        assertFalse(record.severe, "a lookback of 0 never escalates");
     }
 
     /// @dev Option 3.5 (whale bypass): $3 at a seller whose pool weighs 400x, beside $1,000 at the
@@ -248,7 +289,7 @@ contract AntseedCaptiveBaseAuditsTest is StateAuditTestBase {
         vm.prank(operator);
         bytes32 subId = audits.stageAudit(AUDITED, AGENT);
         assertTrue(audits.submission(subId).operatorMode);
-        registry.setSuspended(operator, true);
+        registry.setAuditorRoles(operator, 0);
         vm.prank(operator);
         vm.expectRevert(AntseedStateAuditBase.NotWitnessOperator.selector);
         audits.addWitnessChunk(subId, buyers, _noOthers(2));
@@ -348,11 +389,11 @@ contract AntseedCaptiveBaseAuditsTest is StateAuditTestBase {
     function test_f6_penaltyOfAClaimableEpochNeverCutsItsClaim() public {
         _audit(AUDITED - 2, 0);
         (AntseedCaptiveBaseAudits.CaptiveRecord memory record,) = _audit(AUDITED - 1, 0);
-        assertTrue(policy.claimableAt(AUDITED - 1));
+        assertTrue(verificationRegistry.claimableAt(AUDITED - 1));
         assertTrue(record.penalized);
         assertFalse(record.beforeClaimable);
         assertEq(audits.epochEffect(AGENT, AUDITED - 1).sellerCapBps, BPS);
-        assertEq(policy.agentClaimBps(AGENT, AUDITED - 1), BPS);
+        assertEq(verificationRegistry.agentClaimBps(AGENT, AUDITED - 1), BPS);
     }
 
     function test_f6_finalRecordNeverReplaced() public {
@@ -370,7 +411,7 @@ contract AntseedCaptiveBaseAuditsTest is StateAuditTestBase {
         (AntseedCaptiveBaseAudits.CaptiveRecord memory record, bool recorded) = _audit(AUDITED, _fresh(AUDITED));
         assertTrue(recorded);
         assertTrue(record.severe);
-        assertEq(policy.agentClaimBps(AGENT, AUDITED), 0);
+        assertEq(verificationRegistry.agentClaimBps(AGENT, AUDITED), 0);
         (, recorded) = _audit(AUDITED, 0);
         assertFalse(recorded, "a weaker record never replaces");
     }
@@ -380,7 +421,7 @@ contract AntseedCaptiveBaseAuditsTest is StateAuditTestBase {
         _audit(AUDITED, 0);
         audits.clearRecord(AUDITED, AGENT);
         assertEq(_effect().sellerCapBps, BPS);
-        assertEq(policy.agentClaimBps(AGENT, AUDITED), BPS);
+        assertEq(verificationRegistry.agentClaimBps(AGENT, AUDITED), BPS);
         assertFalse(audits.recordAt(AUDITED, AGENT).captiveHit);
 
         _audit(AUDITED, 0);
@@ -395,15 +436,86 @@ contract AntseedCaptiveBaseAuditsTest is StateAuditTestBase {
 
     // ── standing ─────────────────────────────────────────────────────
 
+    /// @dev Good standing: enough active stake, enough active epochs in the lookback, and no slot of
+    ///      the verification registry allowed to cost standing disqualifying the agent.
+    function test_standing() public {
+        assertFalse(audits.isInGoodStanding(NOW_EPOCH, 0));
+        assertFalse(audits.isInGoodStanding(NOW_EPOCH, AGENT), "no stake");
+        _makeGoodStanding(AGENT, NOW_EPOCH);
+        assertTrue(audits.isInGoodStanding(NOW_EPOCH, AGENT));
+        accounting.setAgentEpochPoints(NOW_EPOCH - 1, AGENT, 0);
+        accounting.setAgentEpochPoints(NOW_EPOCH - 2, AGENT, 0);
+        assertFalse(audits.isInGoodStanding(NOW_EPOCH, AGENT), "too few active epochs");
+        _makeGoodStanding(AGENT, NOW_EPOCH);
+
+        MockVerificationModule canary = new MockVerificationModule();
+        _registerModule(1, address(canary));
+        canary.setDisqualifies(true);
+        assertFalse(audits.isInGoodStanding(NOW_EPOCH, AGENT));
+        AntseedVerificationRegistry.ModuleGuardrails memory g = _openGuardrails();
+        g.canDisqualifyStanding = false;
+        verificationRegistry.setModule(1, address(canary), g);
+        assertTrue(audits.isInGoodStanding(NOW_EPOCH, AGENT), "only slots allowed to cost standing are asked");
+
+        pools.setReverts(true);
+        assertFalse(audits.isInGoodStanding(NOW_EPOCH, AGENT), "unreadable stake");
+    }
+
+    function test_standingParams() public {
+        assertEq(audits.minStandingStake(), 25_000e18);
+        assertEq(audits.standingLookbackEpochs(), 4);
+        assertEq(audits.standingMinActiveEpochs(), 3);
+        assertEq(audits.standingMinEpochPoints(), 100e6);
+
+        vm.expectRevert(AntseedVerificationModuleBase.InvalidValue.selector);
+        audits.setStandingParams(1, 0, 0, 1);
+        vm.expectRevert(AntseedVerificationModuleBase.InvalidValue.selector);
+        audits.setStandingParams(1, 17, 3, 1);
+        vm.expectRevert(AntseedVerificationModuleBase.InvalidValue.selector);
+        audits.setStandingParams(1, 4, 5, 1);
+        vm.expectRevert(AntseedVerificationModuleBase.InvalidValue.selector);
+        audits.setStandingParams(1, 4, 0, 1);
+        vm.prank(anyone);
+        vm.expectRevert();
+        audits.setStandingParams(1, 4, 3, 1);
+
+        _makeGoodStanding(AGENT, NOW_EPOCH);
+        vm.expectEmit(false, false, false, true, address(audits));
+        emit AntseedStateAuditBase.StandingParamsSet(50_000e18, 2, 1, 100e6);
+        audits.setStandingParams(50_000e18, 2, 1, 100e6);
+        assertFalse(audits.isInGoodStanding(NOW_EPOCH, AGENT), "below the new stake floor");
+        pools.setFlatStake(AGENT, 50_000e18);
+        accounting.setAgentEpochPoints(NOW_EPOCH - 1, AGENT, 0);
+        accounting.setAgentEpochPoints(NOW_EPOCH - 2, AGENT, 0);
+        assertTrue(audits.isInGoodStanding(NOW_EPOCH, AGENT), "one active epoch in a lookback of two");
+    }
+
+    /// @dev Standing rules are part of an audit's parameters: changing them voids an audit staged
+    ///      under the old rules, so no audit mixes the two.
+    function test_standingParamsInvalidateInFlightSubmission() public {
+        address[] memory buyers = _captiveEpoch(AUDITED, 1_200e6, 1_200e6, 2, 0);
+        vm.prank(anyone);
+        bytes32 subId = audits.stageAudit(AUDITED, AGENT);
+        uint32 version = audits.paramsVersion();
+        audits.setStandingParams(25_000e18, 4, 3, 100e6);
+        assertEq(audits.paramsVersion(), version + 1);
+        vm.prank(anyone);
+        vm.expectRevert(AntseedStateAuditBase.ConfigChanged.selector);
+        audits.addWitnessChunk(subId, buyers, _noOthers(2));
+        vm.prank(anyone);
+        vm.expectRevert(AntseedStateAuditBase.ConfigChanged.selector);
+        audits.finalizeAudit(subId);
+    }
+
     function test_penaltyCostsGoodStanding() public {
         _makeGoodStanding(AGENT, NOW_EPOCH);
-        assertTrue(policy.isInGoodStanding(NOW_EPOCH, AGENT));
+        assertTrue(audits.isInGoodStanding(NOW_EPOCH, AGENT));
         _audit(AUDITED - 1, 0);
         _audit(AUDITED, 0);
         _makeGoodStanding(AGENT, NOW_EPOCH);
         assertTrue(audits.disqualifiesStandingAt(AGENT, NOW_EPOCH));
         assertFalse(audits.disqualifiesStandingAt(AGENT, AUDITED), "never the audited epoch itself");
-        assertFalse(policy.isInGoodStanding(NOW_EPOCH, AGENT));
+        assertFalse(audits.isInGoodStanding(NOW_EPOCH, AGENT));
     }
 
     // ── params ───────────────────────────────────────────────────────
@@ -418,7 +530,7 @@ contract AntseedCaptiveBaseAuditsTest is StateAuditTestBase {
             windowEpochs: 4,
             requiredWindowCount: 2,
             validityEpochs: 2,
-            probationEpochs: 4,
+            probationLookbackEpochs: 4,
             moderateSellerCapBps: 6_400,
             severeSellerCapBps: 0,
             buyerPenaltyShareBps: 10_000,
@@ -428,8 +540,8 @@ contract AntseedCaptiveBaseAuditsTest is StateAuditTestBase {
         });
     }
 
-    /// @dev The buyer cap is fixed with the record: a later `buyerPenaltyShareBps` moves neither the
-    ///      live effect nor the epoch effect of a record already stored.
+    /// @dev The buyer cap is fixed with the record: a later `buyerPenaltyShareBps` never moves the
+    ///      epoch effect of a record already stored (the live effect ends with any params change).
     function test_buyerCapFixedWhenRecorded() public {
         AntseedCaptiveBaseAudits.CaptiveParams memory p = _defaultParams();
         p.buyerPenaltyShareBps = 5_000;
@@ -438,9 +550,10 @@ contract AntseedCaptiveBaseAuditsTest is StateAuditTestBase {
         (AntseedCaptiveBaseAudits.CaptiveRecord memory record,) = _audit(AUDITED, 0);
         assertEq(record.sellerCapBps, 6_400);
         assertEq(record.buyerCapBps, 8_200, "half of the 3,600 cut");
-        audits.setParams(_defaultParams());
         assertEq(_effect().buyerCapBps, 8_200);
-        assertEq(audits.epochEffect(AGENT, AUDITED).buyerCapBps, 8_200);
+        audits.setParams(_defaultParams());
+        assertEq(audits.epochEffect(AGENT, AUDITED).buyerCapBps, 8_200, "the claim-side cap stays");
+        assertEq(_effect().buyerCapBps, BPS, "a params change ends the live effect");
     }
 
     function test_paramsValidation() public {
@@ -472,6 +585,10 @@ contract AntseedCaptiveBaseAuditsTest is StateAuditTestBase {
         p.buyerPenaltyShareBps = 10_001;
         vm.expectRevert(AntseedVerificationModuleBase.InvalidValue.selector);
         audits.setParams(p);
+        p = _defaultParams();
+        p.probationLookbackEpochs = 53;
+        vm.expectRevert(AntseedVerificationModuleBase.InvalidValue.selector);
+        audits.setParams(p);
 
         uint32 version = audits.paramsVersion();
         audits.setParams(_defaultParams());
@@ -486,11 +603,21 @@ contract AntseedCaptiveBaseAuditsTest is StateAuditTestBase {
         AntseedAuditorRegistry otherRegistry = new AntseedAuditorRegistry(address(otherGate), address(this));
         vm.expectRevert(AntseedVerificationModuleBase.GateMismatch.selector);
         new AntseedCaptiveBaseAudits(
-            address(otherRegistry), address(policy), address(accounting), address(deposits), address(this)
+            address(otherRegistry),
+            address(verificationRegistry),
+            address(accounting),
+            address(pools),
+            address(deposits),
+            address(this)
         );
         vm.expectRevert(AntseedVerificationModuleBase.InvalidAddress.selector);
         new AntseedCaptiveBaseAudits(
-            address(registry), address(policy), address(accounting), address(0x1234), address(this)
+            address(registry),
+            address(verificationRegistry),
+            address(accounting),
+            address(pools),
+            address(0x1234),
+            address(this)
         );
     }
 
@@ -504,29 +631,9 @@ contract AntseedCaptiveBaseAuditsTest is StateAuditTestBase {
         audits.clearRecord(AUDITED, AGENT);
         assertTrue(audits.recordCleared(AUDITED, AGENT));
         assertTrue(audits.recordAt(AUDITED, AGENT).penalized, "kept for the claim cut");
-        assertEq(policy.agentClaimBps(AGENT, AUDITED), 6_400);
+        assertEq(verificationRegistry.agentClaimBps(AGENT, AUDITED), 6_400);
         assertFalse(audits.disqualifiesStandingAt(AGENT, NOW_EPOCH));
         assertEq(audits.hitsInWindow(AUDITED, AGENT, 4), 1);
-    }
-
-    /// @dev M-01: a canary BAD that starts a new, disjoint probation once replaced the one before it,
-    ///      so an epoch on the earlier probation stopped escalating. Both intervals now count.
-    function test_m01_disjointNewProbationPreservesJustEndedEpochForCaptiveEscalation() public {
-        MockVerificationModule canary = new MockVerificationModule();
-        _registerModule(1, address(canary));
-        // A BAD about AUDITED - 5 puts the agent on probation through AUDITED.
-        canary.probation(policy, AGENT, uint64(AUDITED - 4), uint64(AUDITED + 1));
-        // A BAD about AUDITED + 1 starts a disjoint probation after a one-epoch gap.
-        canary.probation(policy, AGENT, uint64(AUDITED + 2), uint64(AUDITED + 7));
-        assertTrue(policy.isOnProbation(AUDITED, AGENT), "the epoch that just ended is still on probation");
-        assertFalse(policy.isOnProbation(AUDITED + 1, AGENT), "the gap is not");
-        assertTrue(policy.isOnProbation(AUDITED + 3, AGENT));
-
-        _audit(AUDITED - 1, 0);
-        (AntseedCaptiveBaseAudits.CaptiveRecord memory record,) = _audit(AUDITED, 0);
-        assertTrue(record.severe, "escalated by the earlier probation");
-        assertEq(record.sellerCapBps, 0);
-        assertEq(policy.agentClaimBps(AGENT, AUDITED), 0);
     }
 
     /// @dev L-03: when the witnessed buyers hold more points than the seller recorded (fees or
@@ -542,19 +649,18 @@ contract AntseedCaptiveBaseAuditsTest is StateAuditTestBase {
             assertFalse(record.captiveHit, "half of the witnessed points are captive");
             assertFalse(recorded);
         }
-        assertEq(policy.agentClaimBps(AGENT, AUDITED), BPS);
+        assertEq(verificationRegistry.agentClaimBps(AGENT, AUDITED), BPS);
     }
 
-    /// @dev L-05: an audit staged under one policy cannot finish under another, whose standing and
-    ///      probation it never read.
-    function test_l05_setPolicyInvalidatesInFlightSubmission() public {
+    /// @dev L-05: an audit staged under one verification registry cannot finish under another, whose
+    ///      standing it never read.
+    function test_l05_setVerificationRegistryInvalidatesInFlightSubmission() public {
         address[] memory buyers = _captiveEpoch(AUDITED, 1_200e6, 1_200e6, 2, 0);
         vm.prank(anyone);
         bytes32 subId = audits.stageAudit(AUDITED, AGENT);
-        assertEq(audits.submission(subId).policyAtStage, address(policy));
-        AntseedVerificationPolicy other =
-            new AntseedVerificationPolicy(address(gate), address(accounting), address(pools), address(this));
-        audits.setPolicy(address(other));
+        assertEq(audits.submission(subId).registryAtStage, address(verificationRegistry));
+        AntseedVerificationRegistry other = new AntseedVerificationRegistry(address(gate), address(this));
+        audits.setVerificationRegistry(address(other));
         vm.prank(anyone);
         vm.expectRevert(AntseedStateAuditBase.ConfigChanged.selector);
         audits.addWitnessChunk(subId, buyers, _noOthers(2));
@@ -562,7 +668,7 @@ contract AntseedCaptiveBaseAuditsTest is StateAuditTestBase {
         vm.expectRevert(AntseedStateAuditBase.ConfigChanged.selector);
         audits.finalizeAudit(subId);
 
-        audits.setPolicy(address(policy));
+        audits.setVerificationRegistry(address(verificationRegistry));
         vm.prank(anyone);
         audits.addWitnessChunk(subId, buyers, _noOthers(2));
     }
@@ -572,7 +678,12 @@ contract AntseedCaptiveBaseAuditsTest is StateAuditTestBase {
         accounting.setEmissionsGate(address(0x1234));
         vm.expectRevert(AntseedVerificationModuleBase.GateMismatch.selector);
         new AntseedCaptiveBaseAudits(
-            address(registry), address(policy), address(accounting), address(deposits), address(this)
+            address(registry),
+            address(verificationRegistry),
+            address(accounting),
+            address(pools),
+            address(deposits),
+            address(this)
         );
     }
 }

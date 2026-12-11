@@ -1,18 +1,20 @@
 // SPDX-License-Identifier: MIT
 pragma solidity ^0.8.24;
 
-import { IAntseedSellerPools } from "../interfaces/IAntseedSellerPools.sol";
-import { IAntseedVerificationRewards } from "../interfaces/IAntseedVerificationRewards.sol";
-import { IERC8004Registry } from "../interfaces/IERC8004Registry.sol";
+import { IAntseedSellerPools } from "../../interfaces/IAntseedSellerPools.sol";
+import { IAntseedVerificationRewards } from "../../interfaces/IAntseedVerificationRewards.sol";
+import { IERC8004Registry } from "../../interfaces/IERC8004Registry.sol";
 import { AntseedVerificationModuleBase } from "./AntseedVerificationModuleBase.sol";
-import { VerificationLib } from "./VerificationLib.sol";
+import { VerificationLib } from "../lib/VerificationLib.sol";
 
 /// @notice Shared machinery of per-service audits that submit one model's results in a batch (KBF
 ///         model audits, billing audits): admission, reporters, self-audit and pool checks, and
 ///         auditor credits.
 ///
 ///         Admission: any auditor that `auditorRegistry.canActAt(epoch, requiredRole)` may submit for
-///         the current epoch or the one before it (the grace epoch). Reports are counted per payout
+///         an epoch while the verification registry's audit window for it is open
+///         (`isAuditWindowOpen`: the epoch itself, then `graceSeconds` of the next, the grace epoch).
+///         Reports are counted per payout
 ///         recipient of the audited epoch (`payoutOfAt`, which never moves once that epoch has
 ///         begun), so several keys of one operator are one reporter. An auditor never audits an agent
 ///         owned by itself or by its payout recipient; agents the identity registry cannot resolve
@@ -102,13 +104,13 @@ abstract contract AntseedModelAuditBase is AntseedVerificationModuleBase {
 
     constructor(
         address auditorRegistry_,
-        address policy_,
+        address verificationRegistry_,
         address rewards_,
         address sellerPools_,
         address identityRegistry_,
         uint32 requiredRole_,
         address initialOwner
-    ) AntseedVerificationModuleBase(auditorRegistry_, policy_, initialOwner) {
+    ) AntseedVerificationModuleBase(auditorRegistry_, verificationRegistry_, initialOwner) {
         if (rewards_.code.length == 0 || sellerPools_.code.length == 0 || identityRegistry_.code.length == 0) {
             revert InvalidAddress();
         }
@@ -190,7 +192,7 @@ abstract contract AntseedModelAuditBase is AntseedVerificationModuleBase {
         uint256 count
     ) internal view returns (Batch memory b) {
         uint256 nowEpoch = currentEpoch();
-        if (auditedEpoch != nowEpoch && auditedEpoch + 1 != nowEpoch) revert EpochClosed();
+        if (!verificationRegistry.isAuditWindowOpen(auditedEpoch)) revert EpochClosed();
         if (!_canAct(msg.sender, auditedEpoch)) revert NotAuditor();
         if (modelHash == bytes32(0) || evidenceHash == bytes32(0)) revert InvalidValue();
         VerificationLib.validateUri(evidenceUri, MAX_EVIDENCE_URI_BYTES);

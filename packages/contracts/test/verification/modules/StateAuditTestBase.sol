@@ -1,8 +1,8 @@
 // SPDX-License-Identifier: MIT
 pragma solidity ^0.8.24;
 
-import { AntseedStateAuditBase } from "../../verification/AntseedStateAuditBase.sol";
-import { MockActivityDeposits } from "../mocks/MockActivity.sol";
+import { AntseedStateAuditBase } from "../../../verification/base/AntseedStateAuditBase.sol";
+import { MockActivityDeposits } from "../../mocks/MockActivity.sol";
 import { ActivityTestBase } from "./ActivityTestBase.sol";
 
 /// @notice Fixtures for state audits: three other agents in good standing, buyers that spend only

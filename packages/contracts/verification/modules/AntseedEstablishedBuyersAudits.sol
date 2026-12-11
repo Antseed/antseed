@@ -1,8 +1,8 @@
 // SPDX-License-Identifier: MIT
 pragma solidity ^0.8.24;
 
-import { IVerificationModule, VerificationEffects } from "../interfaces/IVerificationModule.sol";
-import { AntseedStateAuditBase } from "./AntseedStateAuditBase.sol";
+import { IVerificationModule, VerificationEffects } from "../../interfaces/IVerificationModule.sol";
+import { AntseedStateAuditBase } from "../base/AntseedStateAuditBase.sol";
 
 /// @notice Established-buyers audits, a bonus-only verification module: a seller whose epoch points
 ///         come from long-standing buyers that also spend at other good standing agents earns a bonus.
@@ -67,11 +67,16 @@ contract AntseedEstablishedBuyersAudits is AntseedStateAuditBase {
 
     constructor(
         address auditorRegistry_,
-        address policy_,
+        address verificationRegistry_,
         address usageAccounting_,
+        address sellerPools_,
         address deposits_,
         address initialOwner
-    ) AntseedStateAuditBase(auditorRegistry_, policy_, usageAccounting_, deposits_, initialOwner) {
+    )
+        AntseedStateAuditBase(
+            auditorRegistry_, verificationRegistry_, usageAccounting_, sellerPools_, deposits_, initialOwner
+        )
+    {
         _setParams(
             EstablishedParams({
                 minOtherGoodSellers: 2,
@@ -119,7 +124,7 @@ contract AntseedEstablishedBuyersAudits is AntseedStateAuditBase {
         uint256 shareBps = (matched * BPS) / (witnessed > points ? witnessed : points);
         uint16 bonus = bonusFor(shareBps);
         if (shareBps < p.minShareBps || bonus == 0) revert ThresholdNotMet(shareBps);
-        if (policy.agentClaimBps(agentId, epoch) < BPS) revert AgentPenalizedInEpoch();
+        if (verificationRegistry.agentClaimBps(agentId, epoch) < BPS) revert AgentPenalizedInEpoch();
         record = EstablishedRecord({
             bonusBps: bonus,
             shareBps: uint16(shareBps),
@@ -213,7 +218,7 @@ contract AntseedEstablishedBuyersAudits is AntseedStateAuditBase {
         ) {
             _latest[agentId] = record;
         }
-        policy.markActive(agentId);
+        verificationRegistry.markActive(agentId);
         return true;
     }
 

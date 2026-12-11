@@ -2,9 +2,9 @@
 pragma solidity ^0.8.24;
 
 import { AntseedEpochBoundaries } from "../../verification/AntseedEpochBoundaries.sol";
-import { ActivityTestBase, TestHeaders } from "./ActivityTestBase.sol";
+import { ActivityTestBase, TestHeaders } from "./modules/ActivityTestBase.sol";
 
-/// @notice The epoch boundary record, split out of the verification policy in Option 3.5.
+/// @notice The epoch boundary record, split out of the verification registry in Option 3.5.
 contract AntseedEpochBoundariesTest is ActivityTestBase {
     function setUp() public {
         _deployStack();

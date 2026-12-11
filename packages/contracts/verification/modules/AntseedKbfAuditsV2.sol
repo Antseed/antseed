@@ -1,9 +1,9 @@
 // SPDX-License-Identifier: MIT
 pragma solidity ^0.8.24;
 
-import { IAntseedAuditorRegistry } from "../interfaces/IAntseedAuditorRegistry.sol";
-import { IVerificationModule, VerificationEffects } from "../interfaces/IVerificationModule.sol";
-import { AntseedModelAuditBase } from "./AntseedModelAuditBase.sol";
+import { IAntseedAuditorRegistry } from "../../interfaces/IAntseedAuditorRegistry.sol";
+import { IVerificationModule, VerificationEffects } from "../../interfaces/IVerificationModule.sol";
+import { AntseedModelAuditBase } from "../base/AntseedModelAuditBase.sol";
 
 /// @notice KBF (Knowledge Boundary Fingerprinting) model audits, as a verification module that
 ///         owns its model verdicts. Admission, reporters and credits: `AntseedModelAuditBase`.
@@ -15,7 +15,7 @@ import { AntseedModelAuditBase } from "./AntseedModelAuditBase.sol";
 ///         (default 2, as many as confirming one).
 ///         A reporter repeating its report confirms a verdict that already has enough reports (after
 ///         `requiredReports` was lowered) once per round. A round moves on whenever the service's DIFF
-///         state moves, the owner clears it, or any auditor is suspended (`revocationNonce`). Each
+///         state moves, the owner clears it, or any auditor loses a role (`revocationNonce`). Each
 ///         (agent, service) keeps its latest verdict and the epoch it stops counting in; a report about
 ///         the grace epoch never replaces a newer one. SAME and DIFF are counted per expiry epoch, so
 ///         an agent's status sums only live verdicts.
@@ -160,7 +160,7 @@ contract AntseedKbfAuditsV2 is AntseedModelAuditBase {
 
     constructor(
         address auditorRegistry_,
-        address policy_,
+        address verificationRegistry_,
         address rewards_,
         address sellerPools_,
         address identityRegistry_,
@@ -168,7 +168,7 @@ contract AntseedKbfAuditsV2 is AntseedModelAuditBase {
     )
         AntseedModelAuditBase(
             auditorRegistry_,
-            policy_,
+            verificationRegistry_,
             rewards_,
             sellerPools_,
             identityRegistry_,
@@ -239,7 +239,7 @@ contract AntseedKbfAuditsV2 is AntseedModelAuditBase {
 
     /// @notice Removes a wrong DIFF from `epoch`'s claim cut; only while the epoch is not claimable.
     function clearEpochDiff(uint256 epoch, uint256 agentId, bytes32 serviceHash) external onlyOwner {
-        if (policy.claimableAt(epoch)) revert EpochFinal();
+        if (verificationRegistry.claimableAt(epoch)) revert EpochFinal();
         if (!_epochDiffRecorded[epoch][agentId][serviceHash]) revert InvalidValue();
         _epochDiffRecorded[epoch][agentId][serviceHash] = false;
         EpochDiff storage diff = _epochDiffs[epoch][agentId];
@@ -326,7 +326,7 @@ contract AntseedKbfAuditsV2 is AntseedModelAuditBase {
     // ═══════════════════════════════════════════════════════════════════
 
     /// @notice The service's report round: only reports made in it count. It moves when the
-    ///         service's DIFF state moves, when the owner clears it and when any auditor is suspended.
+    ///         service's DIFF state moves, when the owner clears it and when any auditor loses a role.
     function reportRound(uint256 agentId, bytes32 serviceHash) external view returns (uint256) {
         return _round(agentId, serviceHash, auditorRegistry.revocationNonce());
     }
@@ -498,7 +498,7 @@ contract AntseedKbfAuditsV2 is AntseedModelAuditBase {
     }
 
     /// @dev Moves the service's count to its new verdict and expiry. Only SAME and DIFF are counted,
-    ///      so only they extend the status sum and mark the agent active in the policy.
+    ///      so only they extend the status sum and mark the agent active in the verification registry.
     function _recount(uint256 agentId, ModelServiceStatus storage service, ModelVerdict verdict, uint64 validUntilEpoch)
         private
     {
@@ -508,13 +508,13 @@ contract AntseedKbfAuditsV2 is AntseedModelAuditBase {
         ExpiryCounts storage counts = _expiryCounts[agentId][validUntilEpoch];
         if (verdict == ModelVerdict.SAME) counts.same += 1;
         else counts.diff += 1;
-        policy.markActive(agentId);
+        verificationRegistry.markActive(agentId);
     }
 
     /// @dev The first DIFF recorded for a service in an epoch adds to the agent's claim cut for it,
     ///      with the penalty parameters of that moment.
     function _recordEpochDiff(uint256 epoch, uint256 agentId, bytes32 serviceHash) private {
-        if (_epochDiffRecorded[epoch][agentId][serviceHash] || policy.claimableAt(epoch)) return;
+        if (_epochDiffRecorded[epoch][agentId][serviceHash] || verificationRegistry.claimableAt(epoch)) return;
         _epochDiffRecorded[epoch][agentId][serviceHash] = true;
         EpochDiff storage diff = _epochDiffs[epoch][agentId];
         _setEpochDiff(diff, diff.count + 1);

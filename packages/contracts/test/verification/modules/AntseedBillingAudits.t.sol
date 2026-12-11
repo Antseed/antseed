@@ -1,18 +1,18 @@
 // SPDX-License-Identifier: MIT
 pragma solidity ^0.8.24;
 
-import { IAntseedVerificationRewards } from "../../interfaces/IAntseedVerificationRewards.sol";
-import { IVerificationModule } from "../../interfaces/IVerificationModule.sol";
-import { AntseedVerificationPolicy } from "../../policies/AntseedVerificationPolicy.sol";
-import { AntseedAuditorRegistry } from "../../verification/AntseedAuditorRegistry.sol";
-import { AntseedBillingAudits, BillingCodes } from "../../verification/AntseedBillingAudits.sol";
-import { AntseedModelAuditBase } from "../../verification/AntseedModelAuditBase.sol";
-import { VerificationLib } from "../../verification/VerificationLib.sol";
-import { MockERC8004Registry } from "../mocks/MockERC8004Registry.sol";
-import { MockVerificationEmissionsGate } from "../mocks/MockVerificationEmissionsGate.sol";
-import { MockVerificationSellerPools } from "../mocks/MockVerificationSellerPools.sol";
+import { IAntseedVerificationRewards } from "../../../interfaces/IAntseedVerificationRewards.sol";
+import { IVerificationModule } from "../../../interfaces/IVerificationModule.sol";
+import { AntseedVerificationRegistry } from "../../../verification/AntseedVerificationRegistry.sol";
+import { AntseedAuditorRegistry } from "../../../verification/AntseedAuditorRegistry.sol";
+import { AntseedBillingAudits, BillingCodes } from "../../../verification/modules/AntseedBillingAudits.sol";
+import { AntseedModelAuditBase } from "../../../verification/base/AntseedModelAuditBase.sol";
+import { VerificationLib } from "../../../verification/lib/VerificationLib.sol";
+import { MockERC8004Registry } from "../../mocks/MockERC8004Registry.sol";
+import { MockVerificationEmissionsGate } from "../../mocks/MockVerificationEmissionsGate.sol";
+import { MockVerificationSellerPools } from "../../mocks/MockVerificationSellerPools.sol";
 import { ActivityTestBase } from "./ActivityTestBase.sol";
-import { AntseedVerificationModuleBase } from "../../verification/AntseedVerificationModuleBase.sol";
+import { AntseedVerificationModuleBase } from "../../../verification/base/AntseedVerificationModuleBase.sol";
 
 contract AntseedBillingAuditsTest is ActivityTestBase {
     uint256 private constant EPOCH = 5;
@@ -65,7 +65,12 @@ contract AntseedBillingAuditsTest is ActivityTestBase {
         _enterEpoch(EPOCH - 1, 1_000);
 
         billing = new AntseedBillingAudits(
-            address(registry), address(policy), address(rewards), address(billPools), address(identity), address(this)
+            address(registry),
+            address(verificationRegistry),
+            address(rewards),
+            address(billPools),
+            address(identity),
+            address(this)
         );
         _setModuleFromStart(SLOT, address(billing), _guardrails());
         bytes32[] memory models = new bytes32[](2);
@@ -98,7 +103,7 @@ contract AntseedBillingAuditsTest is ActivityTestBase {
 
     /// @dev Slot 5 as planned: may cut sellers and buyers and set faults, never standing, and gives
     ///      at most 500 bps.
-    function _guardrails() private pure returns (AntseedVerificationPolicy.ModuleGuardrails memory g) {
+    function _guardrails() private pure returns (AntseedVerificationRegistry.ModuleGuardrails memory g) {
         g.enabled = true;
         g.maxSellerBonusBps = 500;
         g.maxBuyerBonusBps = 500;
@@ -147,7 +152,7 @@ contract AntseedBillingAuditsTest is ActivityTestBase {
     }
 
     function _submit(address auditor, AntseedBillingAudits.ServiceBillingResult memory r) private {
-        _submitAt(auditor, policy.currentEpoch(), MODEL_A, _list(r));
+        _submitAt(auditor, verificationRegistry.currentEpoch(), MODEL_A, _list(r));
     }
 
     function _fault(address auditor, bytes32 service, uint16 flags) private {
@@ -164,7 +169,7 @@ contract AntseedBillingAuditsTest is ActivityTestBase {
 
     function _verdict(bytes32 service) private view returns (AntseedBillingAudits.BillingVerdict) {
         AntseedBillingAudits.BillingServiceStatus memory s = _status(service);
-        return policy.currentEpoch() < s.validUntilEpoch ? s.verdict : NONE;
+        return verificationRegistry.currentEpoch() < s.validUntilEpoch ? s.verdict : NONE;
     }
 
     function _credits(address reporter) private view returns (uint256) {
@@ -191,7 +196,7 @@ contract AntseedBillingAuditsTest is ActivityTestBase {
         vm.expectRevert(AntseedVerificationModuleBase.GateMismatch.selector);
         new AntseedBillingAudits(
             address(otherRegistry),
-            address(policy),
+            address(verificationRegistry),
             address(rewards),
             address(billPools),
             address(identity),
@@ -199,7 +204,12 @@ contract AntseedBillingAuditsTest is ActivityTestBase {
         );
         vm.expectRevert(AntseedVerificationModuleBase.InvalidAddress.selector);
         new AntseedBillingAudits(
-            address(registry), address(policy), address(0x1234), address(billPools), address(identity), address(this)
+            address(registry),
+            address(verificationRegistry),
+            address(0x1234),
+            address(billPools),
+            address(identity),
+            address(this)
         );
         assertEq(billing.requiredRole(), roleBilling);
     }
@@ -274,10 +284,22 @@ contract AntseedBillingAuditsTest is ActivityTestBase {
         vm.prank(kbfOnly);
         vm.expectRevert(AntseedModelAuditBase.NotAuditor.selector);
         billing.submitBillingAudit(EPOCH, MODEL_A, EVIDENCE, EVIDENCE_URI, _list(_plain(agentId, SERVICE_A, CLEAN, 0)));
-        registry.setSuspended(auditorA, true);
+        registry.setAuditorRoles(auditorA, 0);
         vm.prank(auditorA);
         vm.expectRevert(AntseedModelAuditBase.NotAuditor.selector);
         billing.submitBillingAudit(EPOCH, MODEL_A, EVIDENCE, EVIDENCE_URI, _list(_plain(agentId, SERVICE_A, CLEAN, 0)));
+    }
+
+    /// @dev With the default window (no grace) the previous epoch is closed, as in M003.
+    function test_admission_defaultWindowClosesThePreviousEpoch() public {
+        verificationRegistry.setGraceSeconds(0);
+        AntseedBillingAudits.ServiceBillingResult[] memory list = _list(_plain(agentId, SERVICE_A, CLEAN, 0));
+        vm.startPrank(auditorA);
+        vm.expectRevert(AntseedModelAuditBase.EpochClosed.selector);
+        billing.submitBillingAudit(EPOCH - 1, MODEL_A, EVIDENCE, EVIDENCE_URI, list);
+        billing.submitBillingAudit(EPOCH, MODEL_A, EVIDENCE, EVIDENCE_URI, list);
+        vm.stopPrank();
+        assertEq(_status(SERVICE_A).epoch, EPOCH);
     }
 
     function test_admission_currentOrGraceEpoch() public {
@@ -390,7 +412,7 @@ contract AntseedBillingAuditsTest is ActivityTestBase {
         (uint32 clean, uint32 faults, uint32 verified) = billing.agentBillingStatus(agentId);
         assertEq(clean, 1);
         assertEq(faults + verified, 0);
-        assertEq(policy.agentActiveMask(agentId), 0, "a clean agent costs settlements nothing");
+        assertEq(verificationRegistry.agentActiveMask(agentId), 0, "a clean agent costs settlements nothing");
         IVerificationModule.Effect memory e = billing.liveEffect(agentId);
         assertEq(e.sellerCapBps, BPS);
         assertEq(e.sellerBonusBps, 0);
@@ -406,12 +428,12 @@ contract AntseedBillingAuditsTest is ActivityTestBase {
         assertEq(uint8(_verdict(SERVICE_A)), uint8(FAULT));
         assertEq(_status(SERVICE_A).faultFlags, INPUT | OUTPUT, "both checks now have two reporters");
         assertTrue(billing.faultConfirmed(billing.confirmationKey(EPOCH, agentId, SERVICE_A, MODEL_A)));
-        assertEq(policy.agentActiveMask(agentId), uint16(1) << SLOT);
+        assertEq(verificationRegistry.agentActiveMask(agentId), uint16(1) << SLOT);
         IVerificationModule.Effect memory e = billing.liveEffect(agentId);
         assertEq(e.sellerCapBps, 9_000);
         assertEq(e.buyerCapBps, 9_000, "buyers are cut as much as the seller");
         assertEq(e.flags & 1, 1);
-        assertEq(policy.agentClaimBps(agentId, EPOCH), 9_000);
+        assertEq(verificationRegistry.agentClaimBps(agentId, EPOCH), 9_000);
     }
 
     function test_faultQuorum_recordsOnlyConfirmedChecks() public {
@@ -444,7 +466,7 @@ contract AntseedBillingAuditsTest is ActivityTestBase {
         assertEq(f.count, 2);
         assertEq(f.sellerCapBps, 6_000);
         assertEq(f.buyerCapBps, 6_000);
-        assertEq(policy.agentClaimBps(agentId, EPOCH), 6_000);
+        assertEq(verificationRegistry.agentClaimBps(agentId, EPOCH), 6_000);
 
         AntseedBillingAudits.BillingParams memory p = _p();
         p.penaltyBpsPerFaultSq = 5_000;
@@ -490,7 +512,7 @@ contract AntseedBillingAuditsTest is ActivityTestBase {
     function test_suspensionStartsANewRound() public {
         _fault(auditorA, SERVICE_A, INPUT);
         uint256 round = billing.reportRound(agentId, SERVICE_A);
-        registry.setSuspended(auditorD, true);
+        registry.setAuditorRoles(auditorD, 0);
         assertEq(billing.reportRound(agentId, SERVICE_A), round + 1);
         _fault(auditorB, SERVICE_A, INPUT);
         assertEq(uint8(_verdict(SERVICE_A)), 0, "the report before the suspension no longer counts");
@@ -508,7 +530,7 @@ contract AntseedBillingAuditsTest is ActivityTestBase {
         _clean(auditorD, SERVICE_A);
         assertEq(uint8(_verdict(SERVICE_A)), uint8(CLEAN));
         assertEq(billing.liveEffect(agentId).sellerCapBps, BPS);
-        assertEq(policy.agentClaimBps(agentId, EPOCH), 9_000, "the epoch's claim cut stays");
+        assertEq(verificationRegistry.agentClaimBps(agentId, EPOCH), 9_000, "the epoch's claim cut stays");
     }
 
     function test_loweredQuorumConfirmsOnRepeat() public {
@@ -527,7 +549,7 @@ contract AntseedBillingAuditsTest is ActivityTestBase {
         _submit(auditorB, _plain(agentId2, SERVICE_A, FAULT, INPUT));
         assertEq(uint8(billing.serviceStatus(agentId2, SERVICE_A).verdict), uint8(FAULT));
         assertEq(billing.epochFault(EPOCH, agentId2).count, 0);
-        assertEq(policy.agentClaimBps(agentId2, EPOCH), BPS);
+        assertEq(verificationRegistry.agentClaimBps(agentId2, EPOCH), BPS);
         assertEq(_credits(auditorA) + _credits(auditorB), 0);
     }
 
@@ -541,7 +563,7 @@ contract AntseedBillingAuditsTest is ActivityTestBase {
         _submitAt(auditorA, EPOCH, MODEL_A, _list(_plain(agentId, SERVICE_A, FAULT, INPUT)));
         _submitAt(auditorB, EPOCH, MODEL_A, _list(_plain(agentId, SERVICE_A, FAULT, INPUT)));
         assertEq(billing.epochFault(EPOCH, agentId).count, 1);
-        assertEq(policy.agentClaimBps(agentId, EPOCH), 9_000);
+        assertEq(verificationRegistry.agentClaimBps(agentId, EPOCH), 9_000);
         assertEq(uint8(_verdict(SERVICE_A)), uint8(CLEAN), "the newer CLEAN stays");
         assertEq(_status(SERVICE_A).epoch, EPOCH + 1);
     }
@@ -551,7 +573,7 @@ contract AntseedBillingAuditsTest is ActivityTestBase {
         _fault(auditorB, SERVICE_A, INPUT);
         billing.clearEpochFault(EPOCH, agentId, SERVICE_A);
         assertEq(billing.epochFault(EPOCH, agentId).count, 0);
-        assertEq(policy.agentClaimBps(agentId, EPOCH), BPS);
+        assertEq(verificationRegistry.agentClaimBps(agentId, EPOCH), BPS);
         vm.expectRevert(AntseedVerificationModuleBase.InvalidValue.selector);
         billing.clearEpochFault(EPOCH, agentId, SERVICE_A);
 
@@ -610,7 +632,7 @@ contract AntseedBillingAuditsTest is ActivityTestBase {
         IVerificationModule.Effect memory e = billing.liveEffect(agentId);
         assertEq(e.sellerCapBps, BPS);
         assertEq(e.flags, 0);
-        assertEq(policy.agentActiveMask(agentId), 0);
+        assertEq(verificationRegistry.agentActiveMask(agentId), 0);
         assertTrue(billing.isBillingClean(agentId));
     }
 
@@ -746,7 +768,9 @@ contract AntseedBillingAuditsTest is ActivityTestBase {
         p.maxBonusBps = 300;
         billing.setParams(p);
         _submit(auditorA, _res(agentId, SERVICE_A, CLEAN, 0, C_VERIFIED, 5_000, 1_000));
-        assertEq(policy.agentActiveMask(agentId), uint16(1) << SLOT, "verified caching earning a bonus marks");
+        assertEq(
+            verificationRegistry.agentActiveMask(agentId), uint16(1) << SLOT, "verified caching earning a bonus marks"
+        );
         assertEq(billing.liveEffect(agentId).sellerBonusBps, 200);
         _submit(auditorA, _res(agentId, SERVICE_B, CLEAN, 0, C_VERIFIED, 5_000, 1_000));
         IVerificationModule.Effect memory e = billing.liveEffect(agentId);
@@ -840,7 +864,9 @@ contract AntseedBillingAuditsTest is ActivityTestBase {
         address[3] memory auditors = [auditorA, auditorB, auditorC];
         for (uint256 step; step < 14; ++step) {
             uint256 r = uint256(keccak256(abi.encode(seed, step)));
-            if (r % 5 == 0 && policy.currentEpoch() < EPOCH + 4) _enterEpoch(policy.currentEpoch() + 1, 0);
+            if (r % 5 == 0 && verificationRegistry.currentEpoch() < EPOCH + 4) {
+                _enterEpoch(verificationRegistry.currentEpoch() + 1, 0);
+            }
             bytes32 service = bytes32(1 + (r >> 8) % 3);
             uint256 kind = (r >> 16) % 4;
             AntseedBillingAudits.ServiceBillingResult memory result;
@@ -855,7 +881,7 @@ contract AntseedBillingAuditsTest is ActivityTestBase {
         uint256 verified;
         for (uint256 i = 1; i <= 3; ++i) {
             AntseedBillingAudits.BillingServiceStatus memory s = _status(bytes32(i));
-            if (policy.currentEpoch() >= s.validUntilEpoch) continue;
+            if (verificationRegistry.currentEpoch() >= s.validUntilEpoch) continue;
             if (s.verdict == CLEAN) {
                 ++clean;
                 if (s.cacheStatus == C_VERIFIED) ++verified;
