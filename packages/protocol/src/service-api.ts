@@ -65,6 +65,15 @@ export function isDataOnlyService(protocols: unknown): boolean {
   return Array.isArray(protocols) && protocols.length > 0 && protocols.every(isDataServiceProtocol);
 }
 
+/**
+ * Whether a provider serving a service on `protocols` can take a request: one that needs its own
+ * protocol (a video or data call) needs it listed, and any other never goes to a service served on
+ * data alone. Buyer and seller share this rule; which provider they then pick is their own.
+ */
+export function matchesServiceRouteProtocol(protocols: readonly string[] | undefined, requiredProtocol: string | undefined): boolean {
+  return requiredProtocol ? Boolean(protocols?.includes(requiredProtocol)) : !isDataOnlyService(protocols);
+}
+
 export function isDataServiceProtocol(value: unknown): value is DataServiceProtocol {
   return DATA_SERVICE_PROTOCOLS.includes(value as DataServiceProtocol);
 }

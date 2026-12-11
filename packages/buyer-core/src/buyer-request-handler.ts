@@ -27,7 +27,7 @@ import { isFreeUnitBillingModel } from '@antseed/protocol/billing';
 import { isServiceHealthFailing, providerServiceHealthFor } from '@antseed/protocol/peer-metadata';
 import { findRoutingService, routingProtocolForPath, routingWireProtocol } from '@antseed/protocol/routing';
 import { isFreeServicePricing, isUnitBilledProtocol, isZeroTokenPricing } from './unit-billing.js';
-import { isDataOnlyService, isDataServiceProtocol, isNativeVideoProtocol, type ServiceApiProtocol } from '@antseed/protocol/service-api';
+import { isDataServiceProtocol, isNativeVideoProtocol, matchesServiceRouteProtocol, type ServiceApiProtocol } from '@antseed/protocol/service-api';
 import {
   detectRequestServiceApiProtocol,
   extractRequestBodyFields,
@@ -888,10 +888,8 @@ function selectProviderForService(
   // Video and data requests need a provider that serves the service on their protocol.
   const routeProtocol = videoRoute?.protocol ?? dataRoute?.protocol;
   const protocolsOf = (provider: string) => peer.providerServiceApiProtocols?.[provider]?.services[service];
-  // Any other request never goes to a provider that serves the service on data alone.
-  const dataOnly = (provider: string): boolean => isDataOnlyService(protocolsOf(provider));
   const isEligible = (provider: string): boolean => providerOffersService(peer, provider, service)
-    && (routeProtocol ? Boolean(protocolsOf(provider)?.includes(routeProtocol)) : !dataOnly(provider));
+    && matchesServiceRouteProtocol(protocolsOf(provider), routeProtocol);
   const named = requestedProvider
     ? providers.find((candidate) => candidate.toLowerCase() === requestedProvider)
     : undefined;
