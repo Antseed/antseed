@@ -913,6 +913,8 @@ type PeerDispatchResult =
     emptyAnswer?: boolean
     /** Given up on after the per-attempt timeout: slow, not necessarily broken. */
     timedOut?: boolean
+    /** A data API's answer: it keeps its representation headers (encoding, range) when it reaches the client. */
+    dataCall?: boolean
   }
 
 export type DispatchFailure = Extract<PeerDispatchResult, { done: false }>
@@ -925,7 +927,7 @@ function writeDispatchFailure(res: ServerResponse, result: DispatchFailure): voi
   if (res.headersSent || res.writableEnded) return
   traceFor(res)?.noteFailure(result)
   // A refusal can carry the seller's own headers: never let it name a router.
-  res.writeHead(result.statusCode, withoutRouterHeaders(result.responseHeaders))
+  res.writeHead(result.statusCode, withoutRouterHeaders(result.responseHeaders, result.dataCall === true))
   res.end(result.responseBody)
 }
 
@@ -6334,7 +6336,7 @@ export class BuyerProxy {
         extraAttempt: extraAttempt && responseFault !== 'buyer',
         buyerFault: responseFault === 'buyer',
       })) {
-        return { ...dispatchFailure(response.statusCode, responseHeaders, response.body), modelNotFound, emptyAnswer: retryEmptyAnswer }
+        return { ...dispatchFailure(response.statusCode, responseHeaders, response.body), modelNotFound, emptyAnswer: retryEmptyAnswer, ...(isData ? { dataCall: true } : {}) }
       }
       if (response.statusCode < 300 && !emptyAutoRoutedAnswer && !isVideo && !isControlPlaneServicesPath(requestForPeer.path)) {
         this._recordSellerSuccess(selectedPeer.peerId, latencyServiceId, { firstTokenMs: sellerMs, outputTokens: telemetry.usage.outputTokens, streamed: false })
