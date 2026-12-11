@@ -485,11 +485,22 @@ describe('colony pool rewards', () => {
     expect(new Set(opened)).toEqual(new Set([pool.toLowerCase()]));
   });
 
-  it('reports, but does not fail the link, when the pool cannot be saved', async () => {
-    const { ctx } = fixture([]);
-    (ctx as unknown as { rememberColonyPool: () => Promise<void> }).rememberColonyPool = async () => { throw new Error('disk full'); };
-    await expect(linkWorkerPayout(ctx, { code: linkCode() }, report)).resolves.toMatchObject({ hash: 'link-hash' });
-    expect(report).toHaveBeenCalledWith(expect.stringMatching(/Could not save the colony pool.*disk full/));
+  it('fails a link whose save failed, and saves it when the same code is submitted again', async () => {
+    const { ctx, client } = fixture([]);
+    const remember = ctx.rememberColonyPool.bind(ctx);
+    let failed = false;
+    (ctx as unknown as { rememberColonyPool: (address: string) => Promise<void> }).rememberColonyPool = async (address: string) => {
+      if (!failed) { failed = true; throw new Error('disk full'); }
+      await remember(address);
+    };
+    await expect(linkWorkerPayout(ctx, { code: linkCode() }, report)).rejects.toThrow(/linked, but .*could not save.*disk full.*submit the same code again/);
+    expect(report).toHaveBeenCalledWith('Mac linked: its earnings now pay to this wallet', 'link-hash');
+    expect(ctx.colonyPoolAddresses()).toEqual([]);
+    // The retry finds the link recorded, sends nothing, and saves.
+    await expect(linkWorkerPayout(ctx, { code: linkCode() }, report)).resolves.toEqual({ hash: null, pool, worker });
+    expect(client.setPayout).toHaveBeenCalledTimes(1);
+    expect(ctx.colonyPoolAddresses()).toEqual([pool]);
+    expect(ctx.colonyPoolWorkers(pool)).toEqual([worker]);
   });
 
   it('finds and claims ANTS from every finished epoch, in batches the contract accepts', async () => {

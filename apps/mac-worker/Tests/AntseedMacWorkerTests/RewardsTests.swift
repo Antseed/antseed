@@ -361,6 +361,37 @@ final class RewardsTests: XCTestCase {
         XCTAssertTrue(rewards.isEmpty)
     }
 
+    /// A link that can't be saved is lost on restart, so it is never reported as signed; signing again
+    /// retries the save.
+    @MainActor
+    func testAPayoutLinkThatCannotBeSavedFailsAndSigningAgainSavesIt() async throws {
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        var config = WorkerConfig()
+        config.rpcURLs = [rpc]
+        config.dataDirectory = directory
+        let keys = try WorkerKeys.loadOrCreate(in: directory, keychain: nil)
+        let payouts = WorkerPayoutController(config: config, keys: keys, log: { _ in }, session: session())
+        // A directory where the link file goes: the save fails.
+        let file = directory.appendingPathComponent("payout-link.json")
+        try FileManager.default.createDirectory(at: file, withIntermediateDirectories: true)
+        try Data().write(to: file.appendingPathComponent("blocker"))
+
+        let failed = await payouts.link(to: wallet, pool: pool, copy: false)
+        XCTAssertFalse(failed)
+        XCTAssertNil(payouts.pendingLink)
+        XCTAssertTrue(payouts.linkError?.contains("Could not save the link") == true, payouts.linkError ?? "no error")
+
+        try FileManager.default.removeItem(at: file)
+        let retried = await payouts.link(to: wallet, pool: pool, copy: false)
+        XCTAssertTrue(retried)
+        XCTAssertNil(payouts.linkError)
+        let saved = try JSONDecoder().decode(PayoutAuthorization.self, from: Data(contentsOf: file))
+        XCTAssertEqual(saved.payout, wallet)
+        XCTAssertEqual(payouts.pendingLink?.payout, wallet)
+    }
+
     /// A colony API for a fresh Mac key on `pool`, read through the stub RPC.
     @MainActor
     private func colonyAPI(in directory: URL) throws -> ColonyPayAPI {

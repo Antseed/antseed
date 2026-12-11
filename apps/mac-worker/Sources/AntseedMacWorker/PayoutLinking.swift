@@ -49,7 +49,7 @@ final class WorkerPayoutController: ObservableObject {
             rewardsError = nil
             linkError = nil
         }
-        if let link = pendingLink, link.pool.lowercased() != pool?.lowercased() { setPendingLink(nil) }
+        if let link = pendingLink, link.pool.lowercased() != pool?.lowercased() { dropPendingLink() }
         refresh(pool: pool)
         if let wallet = config.linkPayoutTo, !linkRequested {
             linkRequested = true
@@ -85,7 +85,7 @@ final class WorkerPayoutController: ObservableObject {
         if let link = pendingLink,
            link.pool.lowercased() != pool.lowercased() || link.payout.lowercased() == payout?.lowercased()
             || link.deadline <= UInt64(Date().timeIntervalSince1970) {
-            setPendingLink(nil)
+            dropPendingLink()
         }
         return await refreshRewards(pool: pool, block: block)
     }
@@ -148,14 +148,19 @@ final class WorkerPayoutController: ObservableObject {
     /// Whether `pool` is still the one joined (any pool counts before the first join).
     private func isCurrent(_ pool: String) -> Bool { self.pool == nil || self.pool?.lowercased() == pool.lowercased() }
 
-    private func setPendingLink(_ link: PayoutAuthorization?) {
+    /// Forget the pending link (best effort on disk: a stale file left behind is dropped again by the
+    /// next refresh, as the contract records it or its deadline passes).
+    private func dropPendingLink() {
+        pendingLink = nil
+        try? FileManager.default.removeItem(at: config.dataDirectory.appendingPathComponent(Self.pendingLinkFile))
+    }
+
+    /// Keep `link` until it is submitted: saved first, then shown, so a link that couldn't be saved
+    /// (and would be lost on restart) is never reported as signed, and signing again retries the save.
+    private func savePendingLink(_ link: PayoutAuthorization) throws {
+        try FileManager.default.createDirectory(at: config.dataDirectory, withIntermediateDirectories: true)
+        try JSONEncoder().encode(link).write(to: config.dataDirectory.appendingPathComponent(Self.pendingLinkFile), options: .atomic)
         pendingLink = link
-        let file = config.dataDirectory.appendingPathComponent(Self.pendingLinkFile)
-        if let link, let json = try? JSONEncoder().encode(link) {
-            try? json.write(to: file, options: .atomic)
-        } else {
-            try? FileManager.default.removeItem(at: file)
-        }
     }
 
     /// Copy the pending link's code again.
@@ -198,7 +203,10 @@ final class WorkerPayoutController: ObservableObject {
             let digest = PayoutAuthorization.digest(chainId: chainId, pool: pool, worker: address, payout: wallet, nonce: nonce, deadline: deadline)
             let signature = try keys.ethereum.sign(digest: personalMessageDigest(digest))
             let link = PayoutAuthorization(chainId: chainId, pool: pool, worker: address, payout: wallet, deadline: deadline, signature: signature.prefixedHex)
-            setPendingLink(link)
+            do { try savePendingLink(link) } catch {
+                linkError = "Could not save the link, so it would be lost if the app restarts: \(error.localizedDescription)"
+                return false
+            }
             if copy {
                 copyLinkCode()
                 log("payout authorization for \(wallet) copied; paste it in the ANTS dashboard (Rewards → Link a Mac)")

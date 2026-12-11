@@ -467,13 +467,14 @@ export async function linkWorkerPayout(ctx: AntsContext, request: WorkerPayoutLi
     }
     await report('Mac linked: its earnings now pay to this wallet', hash);
   }
-  // The link is on-chain either way; a failed save only means a restart forgets the pool (until it is
-  // configured) or the Mac (whose ANTS from before the link this wallet then can't see here).
+  // The link is on-chain either way, but without the save a restart forgets the pool (until it is
+  // configured) or the Mac (whose ANTS from before the link this wallet then can't see here). So a
+  // failed save fails the step: submitting the same code again finds the link recorded and saves again.
   try {
     if (!ctx.colonyPoolAddresses().includes(authorization.pool.toLowerCase())) await ctx.rememberColonyPool(authorization.pool);
     await ctx.rememberColonyPoolWorker(authorization.pool, authorization.worker);
   } catch (error) {
-    await report(`Could not save the colony pool for later sessions: ${error instanceof Error ? error.message : String(error)}`);
+    throw new Error(`The Mac is linked, but this dashboard could not save it for later sessions (${error instanceof Error ? error.message : String(error)}); submit the same code again to finish`);
   }
   return { hash, pool: authorization.pool, worker: authorization.worker };
 }
