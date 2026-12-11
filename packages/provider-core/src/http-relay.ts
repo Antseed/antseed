@@ -390,7 +390,7 @@ export class HttpRelay {
             // Buffer a complete response before delivering it, so a connection that
             // drops mid-body can still fail over: nothing has reached the buyer yet.
             try {
-              attempt.body = await readUpstreamBody(attempt);
+              attempt.body = await readUpstreamBody(attempt, isDataServicePath(request.path) ? DATA_RESPONSE_READ_LIMIT : undefined);
             } catch (err) {
               const error = attempt.signal.aborted ? attempt.signal.reason : err;
               if (isLast) throw error;
@@ -802,7 +802,7 @@ export class HttpRelay {
       });
     } else {
       // Complete response
-      const body = attempt.body ?? await readUpstreamBody(attempt);
+      const body = attempt.body ?? await readUpstreamBody(attempt, isDataServicePath(request.path) ? DATA_RESPONSE_READ_LIMIT : undefined);
       this._callbacks.onResponse({
         requestId: request.requestId,
         statusCode: fetchResponse.status,
@@ -823,6 +823,13 @@ function isDataServicePath(path: string): boolean {
   return path.toLowerCase().startsWith(DATA_SERVICE_PATH_PREFIX);
 }
 
+/**
+ * The most of a data answer read from the API: one Antseed frame (16 MiB). A node relays less than
+ * that (`MAX_DATA_RESPONSE_BYTES` in `@antseed/node`) and refuses a larger answer as too large, so
+ * past this the rest is never read: the body handed over stops one byte after it.
+ */
+export const DATA_RESPONSE_READ_LIMIT = 16 * 1024 * 1024;
+
 interface UpstreamAttempt {
   response: Response;
   headers: Record<string, string>;
@@ -840,7 +847,11 @@ interface UpstreamAttempt {
   body?: Uint8Array;
 }
 
-async function readUpstreamBody(attempt: UpstreamAttempt): Promise<Uint8Array> {
+/**
+ * The upstream's whole body, or with `limit` at most `limit + 1` bytes of it: past the limit the
+ * rest is cancelled, never read, and the body handed over is one byte longer than the limit.
+ */
+async function readUpstreamBody(attempt: UpstreamAttempt, limit?: number): Promise<Uint8Array> {
   if (!attempt.response.body) return new Uint8Array(0);
   const reader = attempt.response.body.getReader();
   const chunks: Uint8Array[] = [];
@@ -850,6 +861,12 @@ async function readUpstreamBody(attempt: UpstreamAttempt): Promise<Uint8Array> {
       const { done, value } = await reader.read();
       if (done) break;
       attempt.refreshTimeout();
+      if (limit !== undefined && size + value.byteLength > limit) {
+        chunks.push(value.subarray(0, limit + 1 - size));
+        size = limit + 1;
+        await reader.cancel().catch(() => {});
+        break;
+      }
       chunks.push(value);
       size += value.byteLength;
     }

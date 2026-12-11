@@ -1,5 +1,5 @@
 import { describe, it, expect, vi, beforeEach, afterEach, type MockInstance } from 'vitest';
-import { HttpRelay, fallbackServesService, type RelayConfig, type RelayCallbacks } from './http-relay.js';
+import { HttpRelay, DATA_RESPONSE_READ_LIMIT, fallbackServesService, type RelayConfig, type RelayCallbacks } from './http-relay.js';
 import { baseRelativeLocation } from './http-headers.js';
 import type { SerializedHttpRequest, SerializedHttpResponse, SerializedHttpResponseChunk } from '@antseed/node';
 
@@ -1620,5 +1620,53 @@ describe('HttpRelay Location', () => {
     await relay.handleRequest(makeRequest());
     expect(responses[0]!.statusCode).toBe(302);
     expect(responses[0]!.headers['location']).toBe(location);
+  });
+});
+
+describe('HttpRelay data answer size', () => {
+  const originalFetch = globalThis.fetch;
+  afterEach(() => {
+    globalThis.fetch = originalFetch;
+  });
+
+  /** A chunked body with no Content-Length: 1 MiB chunks, up to `chunks` of them, read only as pulled. */
+  function chunkedResponse(chunks: number) {
+    const state = { pulled: 0, cancelled: false };
+    const body = new ReadableStream<Uint8Array>({
+      pull(controller) {
+        if (state.pulled === chunks) return controller.close();
+        state.pulled += 1;
+        controller.enqueue(new Uint8Array(1024 * 1024).fill(97));
+      },
+      cancel() { state.cancelled = true; },
+    }, { highWaterMark: 0 });
+    return { state, response: new Response(body, { status: 200, headers: { 'content-type': 'application/octet-stream' } }) };
+  }
+
+  it('stops reading a data answer one byte past the limit, and cancels the rest', async () => {
+    const { state, response } = chunkedResponse(64);
+    globalThis.fetch = vi.fn().mockResolvedValueOnce(response) as unknown as typeof fetch;
+    const responses: SerializedHttpResponse[] = [];
+    const relay = new HttpRelay(makeConfig({ baseUrl: 'https://api.example.com/', allowedServices: [] }), { onResponse: (res) => responses.push(res) });
+    await relay.handleRequest(makeRequest({ path: '/v1/data/flights/export', method: 'GET', body: new Uint8Array() }));
+    expect(responses[0]!.body.byteLength).toBe(DATA_RESPONSE_READ_LIMIT + 1);
+    expect(state.cancelled).toBe(true);
+    expect(state.pulled).toBeLessThan(20);
+  });
+
+  it('reads a data answer under the limit whole, and any other call whatever its size', async () => {
+    const small = chunkedResponse(3);
+    globalThis.fetch = vi.fn().mockResolvedValueOnce(small.response) as unknown as typeof fetch;
+    const responses: SerializedHttpResponse[] = [];
+    const relay = new HttpRelay(makeConfig({ baseUrl: 'https://api.example.com/', allowedServices: [] }), { onResponse: (res) => responses.push(res) });
+    await relay.handleRequest(makeRequest({ path: '/v1/data/flights/export', method: 'GET', body: new Uint8Array() }));
+    expect(responses[0]!.body.byteLength).toBe(3 * 1024 * 1024);
+    expect(small.state.cancelled).toBe(false);
+
+    const large = chunkedResponse(20);
+    globalThis.fetch = vi.fn().mockResolvedValueOnce(large.response) as unknown as typeof fetch;
+    const other = new HttpRelay(makeConfig({ baseUrl: 'https://api.example.com/' }), { onResponse: (res) => responses.push(res) });
+    await other.handleRequest(makeRequest());
+    expect(responses[1]!.body.byteLength).toBe(20 * 1024 * 1024);
   });
 });
