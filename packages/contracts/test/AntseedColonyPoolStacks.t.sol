@@ -229,7 +229,7 @@ contract AntseedColonyPoolEmissionsV2Test is ColonyPoolStackBase {
     /// The registry switches emissions contracts (the recognized-usage cutover)
     /// before the pool pulled an epoch it earned under EmissionsV2. V2 keeps
     /// paying by caller from its pre-funded escrow, and only the pool can call
-    /// it for the pool's rewards: `claimEpochEmissionsFrom` does.
+    /// it for the pool's rewards: `claimEpochEmissions` naming V2 does.
     function test_legacyRewardsStayPullableAfterTheEmissionsCutover() public {
         unlockPolicy.setSellerEligibility(address(pool), true);
         uint256 e0 = emissions.currentEpoch();
