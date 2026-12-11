@@ -231,7 +231,7 @@ final class RewardsTests: XCTestCase {
         XCTAssertEqual(rewards.emissions, current)
         XCTAssertEqual(rewards.unpulled, [EmissionsPull(source: earlier, epoch: 1)], "only what has ended on its own contract")
         XCTAssertFalse(rewards.isEmpty)
-        let json = try XCTUnwrap(rewards.unpulledJSON.first as? [String: Any])
+        let json = try XCTUnwrap(rewards.unpulledJSON.first)
         XCTAssertEqual(json["source"] as? String, earlier)
         XCTAssertEqual(json["epoch"] as? Int, 1)
     }
@@ -266,8 +266,8 @@ final class RewardsTests: XCTestCase {
         XCTAssertEqual(early.antsEpochs, [])
     }
 
-    /// The payments page gets the current contract's epochs bare and an earlier one's as pairs.
-    func testThePaymentsPageGetsEarlierSourcesAsPairs() {
+    /// The payments page gets every epoch with the emissions contract it is pulled from.
+    func testThePaymentsPageGetsEachEpochWithItsSource() {
         let current = "0x6000000000000000000000000000000000000006"
         let earlier = "0x7000000000000000000000000000000000000007"
         let rewards = ColonyRewards(
@@ -277,8 +277,8 @@ final class RewardsTests: XCTestCase {
         )
         XCTAssertEqual(rewards.unpulledEpochs, [2])
         XCTAssertEqual(rewards.unpulledJSON.count, 2)
-        XCTAssertEqual(rewards.unpulledJSON[0] as? Int, 2)
-        XCTAssertEqual((rewards.unpulledJSON[1] as? [String: Any])?["source"] as? String, earlier)
+        XCTAssertEqual(rewards.unpulledJSON.map { $0["source"] as? String }, [current, earlier])
+        XCTAssertEqual(rewards.unpulledJSON.map { $0["epoch"] as? Int }, [2, 2])
     }
 
     func testAFeeRecipientOfAPoolWithNoFeePullsNothing() async throws {

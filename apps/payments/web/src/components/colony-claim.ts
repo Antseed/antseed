@@ -5,7 +5,7 @@ import { sameWallet, WalletChangedError, type ActiveWallet } from './pool-transa
 
 /** Whether `state` is what the pool holds now, not the Mac app's last read from before a read failed. */
 function isFresh(state: ColonyState | null): state is ColonyState {
-  return state !== null && state.claimFresh !== false;
+  return state !== null && state.claimFresh;
 }
 
 /**
@@ -18,13 +18,10 @@ function isFresh(state: ColonyState | null): state is ColonyState {
  */
 export function colonyAntsToClaim(fresh: ColonyState | null): { antsEpochs: number[]; workerAntsEpochs: number[]; outright: boolean } {
   if (!isFresh(fresh)) throw new Error('Could not read what is left to claim after pulling the pool’s ANTS. Choose Claim again.');
+  const { claim } = fresh;
   // Until ANTS transfers open the pool can't send ANTS: they stay owed there, and only USDC is claimed.
-  if (fresh.claim?.antsTransferable === false) return { antsEpochs: [], workerAntsEpochs: [], outright: false };
-  return {
-    antsEpochs: fresh.claim?.antsEpochs ?? [],
-    workerAntsEpochs: fresh.claim?.workerAntsEpochs ?? [],
-    outright: BigInt(fresh.claim?.outrightAnts ?? '0') > 0n,
-  };
+  if (!claim?.antsTransferable) return { antsEpochs: [], workerAntsEpochs: [], outright: false };
+  return { antsEpochs: claim.antsEpochs, workerAntsEpochs: claim.workerAntsEpochs, outright: BigInt(claim.outrightAnts) > 0n };
 }
 
 /** Whether a claim from this state can send ANTS now. */
@@ -40,23 +37,22 @@ export interface ColonyPullGroup {
 
 /**
  * The pulls the Mac app lists (`unpulledEpochs`), grouped by the emissions
- * contract each comes from: a bare epoch, or one naming the current contract,
- * is pulled with claimEpochEmissions; one naming a contract the registry
- * replaced, with claimEpochEmissionsFrom. `invalid` counts entries that are
- * neither, which a claim refuses rather than skip.
+ * contract each comes from: one naming the current contract is pulled with
+ * claimEpochEmissions; one naming a contract the registry replaced, with
+ * claimEpochEmissionsFrom. `invalid` counts entries without an epoch and an
+ * address, which a claim refuses rather than skip.
  */
 export function colonyPulls(state: ColonyState | null): { groups: ColonyPullGroup[]; count: number; invalid: number } {
-  const current = state?.claim?.emissions?.toLowerCase();
+  const current = state?.claim?.emissions.toLowerCase();
   const bySource = new Map<string, ColonyPullGroup>();
   let count = 0;
   let invalid = 0;
-  for (const entry of state?.claim?.unpulledEpochs ?? []) {
-    const pull = typeof entry === 'number' ? { source: null, epoch: entry } : entry;
-    if (!Number.isSafeInteger(pull?.epoch) || pull.epoch < 0 || (pull.source !== null && !isAddress(pull.source ?? '', { strict: false }))) {
+  for (const pull of state?.claim?.unpulledEpochs ?? []) {
+    if (!Number.isSafeInteger(pull?.epoch) || pull.epoch < 0 || !isAddress(pull.source ?? '', { strict: false })) {
       invalid++;
       continue;
     }
-    const source = pull.source === null || pull.source.toLowerCase() === current ? null : pull.source.toLowerCase() as Address;
+    const source = pull.source.toLowerCase() === current ? null : pull.source.toLowerCase() as Address;
     const key = source ?? '';
     const group = bySource.get(key) ?? { source, epochs: [] };
     if (!group.epochs.includes(pull.epoch)) {

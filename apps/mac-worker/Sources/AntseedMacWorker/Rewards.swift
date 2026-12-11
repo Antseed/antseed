@@ -52,11 +52,8 @@ struct ColonyRewards: Equatable, Sendable {
     /// The epochs of `unpulled`, each once.
     var unpulledEpochs: [Int] { Array(Set(unpulled.map(\.epoch))).sorted() }
 
-    /// `unpulled` for the payments page: a bare epoch for the current emissions contract, a
-    /// `{source, epoch}` pair for an earlier one (pulled with claimEpochEmissionsFrom).
-    var unpulledJSON: [Any] {
-        unpulled.map { $0.source == emissions ? $0.epoch as Any : ["source": $0.source, "epoch": $0.epoch] as Any }
-    }
+    /// `unpulled` for the payments page: each epoch with the emissions contract it is pulled from.
+    var unpulledJSON: [[String: Any]] { unpulled.map { ["source": $0.source, "epoch": $0.epoch] } }
 
     var isEmpty: Bool { usdc == 0 && ants == 0 && unpulled.isEmpty }
 

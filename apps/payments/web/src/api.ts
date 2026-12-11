@@ -231,23 +231,22 @@ export interface ColonyState {
     /** Finished epochs with ANTS owed to the payout wallet. */
     antsEpochs: number[];
     /**
-     * Finished epochs the pool earned ANTS for but hasn't pulled from emissions yet. A number is an
-     * epoch on the registry's current emissions contract (claimEpochEmissions); `{ source, epoch }`
-     * names the emissions contract it is pulled from, one the registry has since replaced
-     * (claimEpochEmissionsFrom) or the current one (`emissions`).
+     * Finished epochs the pool earned ANTS for but hasn't pulled from emissions yet, each with the
+     * emissions contract it is pulled from: the current one (`emissions`, claimEpochEmissions) or one
+     * the registry has since replaced (claimEpochEmissionsFrom).
      */
-    unpulledEpochs: Array<number | ColonyEmissionsPull>;
-    /** The registry's current emissions contract, when the Mac app read it: a pull from it is a plain claimEpochEmissions. */
-    emissions?: string;
+    unpulledEpochs: ColonyEmissionsPull[];
+    /** The registry's current emissions contract: a pull from it is a plain claimEpochEmissions. */
+    emissions: string;
     /** Epochs whose ANTS stayed with the Mac's key when it linked (older than the link moves); claimAntsFor sends them to the payout. Counted in `ants`. */
-    workerAntsEpochs?: number[];
+    workerAntsEpochs: number[];
     /** Whether the pool can send ANTS yet; false while ANTS transfers are closed (the ANTS stay owed in the pool). */
-    antsTransferable?: boolean;
+    antsTransferable: boolean;
     /** ANTS the pool owes the payout wallet outright rather than by epoch (its operator fee, or an epoch nobody earned in); claimOwedAnts sends them. Counted in `ants`. */
-    outrightAnts?: string;
+    outrightAnts: string;
   } | null;
   /** False when the Mac app could not read the pool for this answer: `claim` is then its last read, to show but not to claim from. */
-  claimFresh?: boolean;
+  claimFresh: boolean;
 }
 
 /** A worker's signed setPayout authorization (AntseedColonyPool.setPayout). */
