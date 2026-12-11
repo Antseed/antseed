@@ -4847,9 +4847,12 @@ export class BuyerProxy {
     // Per-request routing options (`routing` in the body) are read here and
     // stripped, so they never reach a seller, whatever the model. A malformed
     // `routing` is reported only when a router serves the request.
+    // A completion request: its body carries the routing options and the conversation identity.
+    // A data call never does, whatever its path.
+    const isConversationRequest = method === 'POST' && !isDataRequest && isCompletionRequestPath(path)
     let routingOptions: RequestRoutingOptions = {}
     let invalidRouting: string | null = null
-    if (method === 'POST' && !isDataRequest && isCompletionRequestPath(path)) {
+    if (isConversationRequest) {
       const taken = takeRoutingOptions(serializedReq)
       if (taken.kind === 'options') {
         serializedReq = taken.request
@@ -4881,7 +4884,6 @@ export class BuyerProxy {
     // automatically selected routes become soft affinity, so later turns stay
     // on the same seller unless it is cooling, unavailable, or fails retryably.
     // Subagent sessions inherit their parent chat's route.
-    const isConversationRequest = method === 'POST' && !isDataRequest && isCompletionRequestPath(path)
     const conversationBody = isConversationRequest
       ? parseRequestBodyObject(serializedReq.body, serializedReq.headers)
       : null
