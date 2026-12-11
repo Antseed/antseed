@@ -389,6 +389,173 @@ it('remembers the latest confirmed transaction in the current dashboard session'
   expect([...restarted.context.positionReadBarriers]).toEqual([]);
 });
 
+it('keeps a colony pool linked through the dashboard after a restart', async () => {
+  vi.spyOn(AntsContext.prototype, 'selectRpc').mockResolvedValue();
+  const dataDir = await mkdtemp(path.join(tmpdir(), 'ants-colony-pools-test-'));
+  directories.push(dataDir);
+  const configured = Wallet.createRandom().address.toLowerCase();
+  const linked = Wallet.createRandom().address;
+  const options = () => ({ port: 0, dataDir, address: Wallet.createRandom().address, chain: { chainId: 'base-local' as const, evmChainId: 31337, rpcUrl: 'http://127.0.0.1:1', fallbackRpcUrls: [], explorerApiUrl: '', colonyPoolAddresses: [configured] } });
+  const server = await createAntsServer(options());
+  servers.push(server);
+  await server.context.rememberColonyPool(linked);
+  await server.close();
+  servers.pop();
+  const restarted = await createAntsServer(options());
+  servers.push(restarted);
+  expect(restarted.context.colonyPoolAddresses()).toEqual([configured, linked.toLowerCase()]);
+});
+
+it('keeps each dashboard session\'s linked colony pools its own, though they share one chain config', async () => {
+  vi.spyOn(AntsContext.prototype, 'selectRpc').mockResolvedValue();
+  const dataDir = await mkdtemp(path.join(tmpdir(), 'ants-colony-pools-sessions-test-'));
+  directories.push(dataDir);
+  const configured = Wallet.createRandom().address.toLowerCase();
+  const linked = Wallet.createRandom().address;
+  // One chain object for every session, as the gateway console passes it.
+  const chain = { chainId: 'base-local' as const, evmChainId: 31337, rpcUrl: 'http://127.0.0.1:1', fallbackRpcUrls: [], explorerApiUrl: '', colonyPoolAddresses: [configured] };
+  const session = async (stateKey: string) => {
+    const server = await createAntsServer({ port: 0, dataDir, address: Wallet.createRandom().address, chain, stateKey });
+    servers.push(server);
+    return server;
+  };
+  const first = await session('member-a');
+  const second = await session('member-b');
+  await first.context.rememberColonyPool(linked);
+  expect(first.context.colonyPoolAddresses()).toEqual([configured, linked.toLowerCase()]);
+  expect(second.context.colonyPoolAddresses()).toEqual([configured]);
+  expect(chain.colonyPoolAddresses).toEqual([configured]);
+  // A session started later, and one restarted, see only what was linked under their own key.
+  expect((await session('member-c')).context.colonyPoolAddresses()).toEqual([configured]);
+  expect((await session('member-a')).context.colonyPoolAddresses()).toEqual([configured, linked.toLowerCase()]);
+  await second.context.forgetColonyPool(configured).catch(() => undefined);
+  expect(first.context.colonyPoolAddresses()).toEqual([configured, linked.toLowerCase()]);
+});
+
+it('saves a re-link from a session that still shows a pool another session of the same key forgot', async () => {
+  vi.spyOn(AntsContext.prototype, 'selectRpc').mockResolvedValue();
+  const dataDir = await mkdtemp(path.join(tmpdir(), 'ants-colony-pools-relink-test-'));
+  directories.push(dataDir);
+  const linked = Wallet.createRandom().address;
+  const options = () => ({ port: 0, dataDir, address: Wallet.createRandom().address, stateKey: 'member-a', chain: { chainId: 'base-local' as const, evmChainId: 31337, rpcUrl: 'http://127.0.0.1:1', fallbackRpcUrls: [], explorerApiUrl: '' } });
+  const setup = await createAntsServer(options());
+  servers.push(setup);
+  await setup.context.rememberColonyPool(linked);
+  // Two sessions of the same member and workspace start with the pool; the first forgets it.
+  const [first, second] = [await createAntsServer(options()), await createAntsServer(options())];
+  servers.push(first, second);
+  await first.context.forgetColonyPool(linked);
+  // The second still shows it: linking it again there saves it again rather than skip the save.
+  expect(second.context.colonyPoolAddresses()).toEqual([linked.toLowerCase()]);
+  await second.context.rememberColonyPool(linked);
+  expect(second.context.colonyPoolAddresses()).toEqual([linked.toLowerCase()]);
+  expect((await createAntsServer(options()).then((server) => { servers.push(server); return server; })).context.colonyPoolAddresses()).toEqual([linked.toLowerCase()]);
+});
+
+it('forgets a linked colony pool, also after a restart, but never a configured one', async () => {
+  vi.spyOn(AntsContext.prototype, 'selectRpc').mockResolvedValue();
+  const dataDir = await mkdtemp(path.join(tmpdir(), 'ants-colony-pools-forget-test-'));
+  directories.push(dataDir);
+  const configured = Wallet.createRandom().address.toLowerCase();
+  const linked = Wallet.createRandom().address;
+  const options = () => ({ port: 0, dataDir, address: Wallet.createRandom().address, chain: { chainId: 'base-local' as const, evmChainId: 31337, rpcUrl: 'http://127.0.0.1:1', fallbackRpcUrls: [], explorerApiUrl: '', colonyPoolAddresses: [configured] } });
+  const server = await createAntsServer(options());
+  servers.push(server);
+  await server.context.rememberColonyPool(linked);
+  const forget = (pool: string) => server.app.inject({ method: 'POST', url: '/api/colony-pools/forget', headers: { authorization: `Bearer ${server.token}` }, payload: { pool } });
+  expect((await forget(configured)).json()).toMatchObject({ ok: false, error: expect.stringMatching(/linked from this dashboard/) });
+  expect((await forget(linked)).json()).toEqual({ ok: true, data: { pool: linked.toLowerCase() } });
+  expect(server.context.colonyPoolAddresses()).toEqual([configured]);
+  await server.close();
+  servers.pop();
+  const restarted = await createAntsServer(options());
+  servers.push(restarted);
+  expect(restarted.context.colonyPoolAddresses()).toEqual([configured]);
+});
+
+it('retries a link or forget whose save failed, and keeps what the retry saved after a restart', async () => {
+  vi.spyOn(AntsContext.prototype, 'selectRpc').mockResolvedValue();
+  const dataDir = await mkdtemp(path.join(tmpdir(), 'ants-colony-pools-retry-test-'));
+  directories.push(dataDir);
+  const [linked, forgotten] = [Wallet.createRandom().address, Wallet.createRandom().address];
+  const mac = Wallet.createRandom().address;
+  const options = () => ({ port: 0, dataDir, address: Wallet.createRandom().address, chain: { chainId: 'base-local' as const, evmChainId: 31337, rpcUrl: 'http://127.0.0.1:1', fallbackRpcUrls: [], explorerApiUrl: '' } });
+  const server = await createAntsServer(options());
+  servers.push(server);
+  const { context } = server;
+  await context.rememberColonyPool(forgotten);
+  // Each save fails once (a full disk, say), then works.
+  const failOnce = <A extends unknown[]>(save: ((...args: A) => Promise<void>) | undefined) => {
+    let failed = false;
+    return async (...args: A) => {
+      if (!failed) { failed = true; throw new Error('disk full'); }
+      await save!(...args);
+    };
+  };
+  context.saveColonyPool = failOnce(context.saveColonyPool);
+  context.saveColonyPoolWorker = failOnce(context.saveColonyPoolWorker);
+  await expect(context.rememberColonyPool(linked)).rejects.toThrow('disk full');
+  expect(context.colonyPoolAddresses()).toEqual([forgotten.toLowerCase()]);
+  await context.rememberColonyPool(linked);
+  await expect(context.rememberColonyPoolWorker(linked, mac)).rejects.toThrow('disk full');
+  expect(context.colonyPoolWorkers(linked)).toEqual([]);
+  await context.rememberColonyPoolWorker(linked, mac);
+  context.saveColonyPool = failOnce(context.saveColonyPool);
+  await expect(context.forgetColonyPool(forgotten)).rejects.toThrow('disk full');
+  // Still shown, so Forget can be chosen again.
+  expect(context.isLinkedColonyPool(forgotten)).toBe(true);
+  await context.forgetColonyPool(forgotten);
+  await server.close();
+  servers.pop();
+  const restarted = await createAntsServer(options());
+  servers.push(restarted);
+  expect(restarted.context.colonyPoolAddresses()).toEqual([linked.toLowerCase()]);
+  expect(restarted.context.colonyPoolWorkers(linked)).toEqual([mac.toLowerCase()]);
+});
+
+it('keeps both of two overlapping forgets after a restart', async () => {
+  vi.spyOn(AntsContext.prototype, 'selectRpc').mockResolvedValue();
+  const dataDir = await mkdtemp(path.join(tmpdir(), 'ants-colony-pools-overlap-test-'));
+  directories.push(dataDir);
+  const kept = Wallet.createRandom().address;
+  const [first, second] = [Wallet.createRandom().address, Wallet.createRandom().address];
+  const options = () => ({ port: 0, dataDir, address: Wallet.createRandom().address, chain: { chainId: 'base-local' as const, evmChainId: 31337, rpcUrl: 'http://127.0.0.1:1', fallbackRpcUrls: [], explorerApiUrl: '' } });
+  const server = await createAntsServer(options());
+  servers.push(server);
+  for (const pool of [kept, first, second]) await server.context.rememberColonyPool(pool);
+  const forget = (pool: string) => server.app.inject({ method: 'POST', url: '/api/colony-pools/forget', headers: { authorization: `Bearer ${server.token}` }, payload: { pool } });
+  const answers = await Promise.all([forget(first), forget(second)]);
+  expect(answers.map((answer) => answer.json().ok)).toEqual([true, true]);
+  await server.close();
+  servers.pop();
+  const restarted = await createAntsServer(options());
+  servers.push(restarted);
+  expect(restarted.context.colonyPoolAddresses()).toEqual([kept.toLowerCase()]);
+});
+
+it('keeps the pools and Macs each of two sessions sharing one state file linked, and a forget in either', async () => {
+  vi.spyOn(AntsContext.prototype, 'selectRpc').mockResolvedValue();
+  const dataDir = await mkdtemp(path.join(tmpdir(), 'ants-colony-pools-shared-test-'));
+  directories.push(dataDir);
+  const [fromA, fromB, forgotten] = [Wallet.createRandom().address, Wallet.createRandom().address, Wallet.createRandom().address];
+  const [macA, macB] = [Wallet.createRandom().address, Wallet.createRandom().address];
+  // Two sign-in sessions of one member and workspace: the same state key, so the same files.
+  const options = () => ({ port: 0, dataDir, address: Wallet.createRandom().address, stateKey: 'console-m_1-ws_1', chain: { chainId: 'base-local' as const, evmChainId: 31337, rpcUrl: 'http://127.0.0.1:1', fallbackRpcUrls: [], explorerApiUrl: '' } });
+  const a = await createAntsServer(options());
+  const b = await createAntsServer(options());
+  servers.push(a, b);
+  await a.context.rememberColonyPool(forgotten);
+  await Promise.all([a.context.rememberColonyPool(fromA), b.context.rememberColonyPool(fromB)]);
+  await Promise.all([a.context.rememberColonyPoolWorker(fromA, macA), b.context.rememberColonyPoolWorker(fromA, macB)]);
+  // B never saw `forgotten`; A forgets it, and B's next save must not bring it back.
+  await a.context.forgetColonyPool(forgotten);
+  await b.context.rememberColonyPool(fromB);
+  const restarted = await createAntsServer(options());
+  servers.push(restarted);
+  expect(restarted.context.colonyPoolAddresses()).toEqual([fromA.toLowerCase(), fromB.toLowerCase()]);
+  expect(restarted.context.colonyPoolWorkers(fromA)).toEqual([macA.toLowerCase(), macB.toLowerCase()]);
+});
+
 it.each([true, false])('correlates a wallet request only with its running owner job (active=%s)', async active => {
   vi.spyOn(AntsContext.prototype, 'selectRpc').mockResolvedValue();
   const dataDir = await mkdtemp(path.join(tmpdir(), 'ants-wallet-job-test-'));
@@ -418,7 +585,8 @@ describe('explicit local service harness', () => {
     expect(new URL(url).port).not.toBe('0');
     expect(server.url).toBe(url);
     expect(server.context.signer).toBe(signer);
-    expect(server.context.chain).toEqual(chain);
+    // Its own copy of the chain config, with its own (here empty) list of colony pools.
+    expect(server.context.chain).toEqual({ ...chain, colonyPoolAddresses: [] });
     const origin = new URL(url).origin;
     const unauthorized = await fetch(`${origin}/api/config`);
     expect(unauthorized.status).toBe(401);

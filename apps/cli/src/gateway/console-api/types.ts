@@ -1361,6 +1361,7 @@ export interface TelemetrySettings {
 // GET /seller/status            → SellerStatus  ({ available: false } when no seller is found)
 // GET /seller/events?limit=     → { events: SellerEventView[] }  (newest first, limit ≤ 500)
 // GET /seller/usage?days=       → SellerUsage   (UTC days, days ≤ 30)
+// GET /seller/workers           → SellerWorkers ({ available: false } when the seller runs no colony pool)
 
 export interface SellerModelHealth {
   provider: string
@@ -1464,6 +1465,40 @@ export interface SellerUsageDay {
   sessions: number
   revenueUsd: number
 }
+
+/** A worker (e.g. a Mac running Antseed Colony) serving this seller's colony pool, from the pool's ledger. */
+export interface SellerWorker {
+  address: string
+  /** The app and name it announced, e.g. `antseed-mac/0.1.0 (Studio)`. */
+  agent: string | null
+  connected: boolean
+  lastSeenAt: number | null
+  onlineHoursWeek: number
+  requestsWeek: number
+  outputTokensWeek: number
+  /** Average decode speed over the last 7 days; null until measured. */
+  tokensPerSecond: number | null
+  /** The worker's share after the protocol fee and the pool's cut; the pool contract pays it at settlement. */
+  earnedWeekUsdc: number
+  earnedTotalUsdc: number
+  /**
+   * Standing by the pool's routing score among its connected workers, across every model (1 = highest);
+   * null while offline, benched or excluded. Not one model's routing order: the pool ranks each model's
+   * buyers among the workers verified for that model.
+   */
+  rank: number | null
+  /** Share of buyer requests it answered, over 24 hours and 7 days; null without requests. */
+  successRateDay: number | null
+  successRateWeek: number | null
+  /** Median time to first byte over 7 days, ms. */
+  firstByteMsMedian: number | null
+  /** Not routed before this time (ms) after failing to answer; null when not benched. */
+  benchedUntil: number | null
+  /** The operator's weight (COLONY_POOL_WORKER_PRIORITY); 0 means the pool never routes to it. */
+  priority: number
+}
+
+export type SellerWorkers = { available: false } | { available: true; workers: SellerWorker[] }
 
 export interface SellerUsage {
   days: SellerUsageDay[]

@@ -1,18 +1,16 @@
-import { DATA_SERVICE_PROTOCOLS } from "../../peer-metadata.js";
-import { defineMetadataVersion, type MetadataLayout } from "../define-version.js";
-import { extendVocabulary } from "../vocabulary.js";
+import { defineMetadataVersion, insertBefore, type MetadataLayout } from "../define-version.js";
+import { freeCachedInputField } from "../fields/free-cached-input.js";
+import { serviceCategoriesField } from "../fields/service-categories.js";
 import { V19_LAYOUT } from "./v19.js";
 
 /**
- * v20: data services. Same blocks as v19; documents may now name the
- * `http-402` protocol. Data services bill `completed_requests`, a unit
- * every served version already knows.
+ * v20: free cache hits. After the prices, each provider names the ones whose
+ * cached-input price is announced as exactly 0. Older documents write that
+ * price as 0 for "none" too, so buyers read it there as the input price.
  */
 export const V20_LAYOUT: MetadataLayout = {
   ...V19_LAYOUT,
-  vocabulary: extendVocabulary(V19_LAYOUT.vocabulary, {
-    protocols: DATA_SERVICE_PROTOCOLS,
-  }),
+  providerFields: insertBefore(V19_LAYOUT.providerFields, serviceCategoriesField, freeCachedInputField),
 };
 
 export const metadataV20 = defineMetadataVersion({

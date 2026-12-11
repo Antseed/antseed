@@ -29,12 +29,14 @@ test('media runtime configuration maps each seller endpoint to its credentials a
   }
 });
 import { DEFAULT_MIN_SETTLE_DELTA_STR } from '@antseed/node/payments';
+import { WORKER_E2E_CAPABILITY, workerE2EProviderCapability } from '@antseed/node/worker-e2e';
 import { createDefaultConfig } from '../../../config/defaults.js';
 import { resolveEffectiveSellerConfig } from '../../../config/effective.js';
 import { requireCryptoConfig, resolveBaseFallbackRpcUrls, resolveBaseRpcUrlOverride } from '../../payment-utils.js';
 import { createServer, type Server } from 'node:http';
 import type { AddressInfo } from 'node:net';
 import {
+  agentWrapProblem,
   announcedPricedServices,
   assertSellerPrerequisites,
   probeRpcUrls,
@@ -54,6 +56,15 @@ import {
   selectSellerProviderNames,
   summarizeUnreachableRpc,
 } from './start.js';
+
+test('seller.agentDir refuses to wrap a provider whose requests buyers encrypt to its workers', () => {
+  const colony = { name: 'colony-pool', peerCapabilities: [WORKER_E2E_CAPABILITY, workerE2EProviderCapability('colony-pool')] };
+  const plain = { name: 'openai' };
+  assert.equal(agentWrapProblem([plain, { name: 'other', peerCapabilities: ['something-else'] }]), null);
+  const problem = agentWrapProblem([plain, colony]);
+  assert.match(problem ?? '', /seller\.agentDir can't be used with colony-pool/);
+  assert.doesNotMatch(problem ?? '', /openai/);
+});
 
 test('seller runtime passes extraProtocols per service without changing the default', () => {
   const config = createDefaultConfig();

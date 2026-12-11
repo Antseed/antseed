@@ -8,6 +8,10 @@ import { HttpMetadataResolver } from '../src/discovery/http-metadata-resolver.js
 import { ConnectionManager } from '../src/p2p/connection-manager.js';
 import { identityFromPrivateKeyHex } from '../src/p2p/identity.js';
 import { NatTraversal } from '../src/p2p/nat-traversal.js';
+import { decodeMetadata, encodeMetadata, encodeMetadataForSigning } from '../src/discovery/metadata-codec.js';
+import { METADATA_VERSION } from '../src/discovery/peer-metadata.js';
+import { verifySignature } from '@antseed/protocol';
+import { hexToBytes } from '../src/utils/hex.js';
 
 describe('seller DHT signaling port', () => {
   afterEach(() => vi.restoreAllMocks());
@@ -101,6 +105,7 @@ describe('seller announced prices', () => {
     });
     node.registerProvider(provider('cached-priced', { inputUsdPerMillion: 0, outputUsdPerMillion: 0, cachedInputUsdPerMillion: 0.75 }));
     node.registerProvider(provider('no-cached-price', { inputUsdPerMillion: 1, outputUsdPerMillion: 2 }));
+    node.registerProvider(provider('free-cache', { inputUsdPerMillion: 1, outputUsdPerMillion: 2, cachedInputUsdPerMillion: 0 }));
 
     try {
       await node.start();
@@ -109,6 +114,14 @@ describe('seller announced prices', () => {
       expect(announced['cached-priced']?.defaultPricing).toEqual({ inputUsdPerMillion: 0, outputUsdPerMillion: 0, cachedInputUsdPerMillion: 0.75 });
       expect(announced['no-cached-price']?.defaultPricing).toEqual({ inputUsdPerMillion: 1, outputUsdPerMillion: 2 });
       expect(announced['cached-priced']?.servicePricing?.['priced-model']).toEqual({ inputUsdPerMillion: 3, outputUsdPerMillion: 15, cachedInputUsdPerMillion: 0.5 });
+      // Free cache hits are signed as free, apart from a price that announces none.
+      expect(metadata!.version).toBe(METADATA_VERSION);
+      expect(announced['free-cache']?.defaultPricing).toEqual({ inputUsdPerMillion: 1, outputUsdPerMillion: 2, cachedInputUsdPerMillion: 0 });
+      expect(decodeMetadata(encodeMetadata(metadata!)).providers.find((entry) => entry.provider === 'free-cache')?.defaultPricing.cachedInputUsdPerMillion).toBe(0);
+      const signature = hexToBytes(metadata!.signature);
+      expect(verifySignature(node.peerId, signature, encodeMetadataForSigning(metadata!))).toBe(true);
+      delete announced['free-cache']!.defaultPricing.cachedInputUsdPerMillion;
+      expect(verifySignature(node.peerId, signature, encodeMetadataForSigning(metadata!))).toBe(false);
     } finally {
       await manager.stopListening();
       await node.stop();

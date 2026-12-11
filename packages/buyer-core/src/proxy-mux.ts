@@ -111,6 +111,10 @@ export class ProxyMux {
   private readonly _consumingDownloads = new Set<string>();
   private readonly _downloadControllers = new Map<string, AbortController>();
   private readonly _downloadAcks = new Map<string, { messageId: number; resolve: () => void }>();
+  // Buyer side: requests the seller is told about when they are cancelled (see sendProxyRequest).
+  private readonly _remoteCancels = new Set<string>();
+  // Seller side: aborts when the buyer cancels the request or the connection ends (see requestSignal).
+  private readonly _requestCancels = new Map<string, AbortController>();
 
   // Seller side: handler for incoming proxy requests
   private _requestHandler: RequestHandler | null = null;
@@ -134,11 +138,17 @@ export class ProxyMux {
     this._sharedUploadBudget       = uploadLimits?.sharedUploadBudget       ?? null;
   }
 
-  /** Buyer side: send a proxy request and register response/chunk handlers. */
+  /**
+   * Buyer side: send a proxy request and register response/chunk handlers.
+   * With `cancelRemotely`, cancelling it also tells the seller (HttpRequestCancel),
+   * which then stops the work: only for colony pool requests, whose seller frees
+   * the worker's slot. Other sellers are never sent one for an ordinary request.
+   */
   sendProxyRequest(
     request: SerializedHttpRequest,
     onResponse: ResponseHandler,
-    onChunk: ChunkHandler
+    onChunk: ChunkHandler,
+    options?: { cancelRemotely?: boolean },
   ): void {
     const useChunkedUpload = request.body.length > this._uploadThresholdBytes;
     debugLog(
@@ -147,6 +157,7 @@ export class ProxyMux {
     this._responseHandlers.set(request.requestId, onResponse);
     this._chunkHandlers.set(request.requestId, onChunk);
     if (request.headers[VIDEO_DOWNLOAD_STREAM_HEADER] === VIDEO_DOWNLOAD_STREAM_VERSION) this._downloads.add(request.requestId);
+    if (options?.cancelRemotely) this._remoteCancels.add(request.requestId);
 
     if (useChunkedUpload) {
       this._sendChunkedRequest(request);
@@ -199,13 +210,38 @@ export class ProxyMux {
     debugLog(`[ProxyMux] cancel request reqId=${requestId.slice(0, 8)}`);
     this._responseHandlers.delete(requestId);
     this._chunkHandlers.delete(requestId);
-    if (this._downloads.delete(requestId)) {
+    const cancelRemotely = this._remoteCancels.delete(requestId);
+    if (this._downloads.delete(requestId) || cancelRemotely) {
       this._safeSendFrame(encodeFrame({
         type: MessageType.HttpRequestCancel,
         messageId: this._nextMessageId(),
         payload: encodeHttpResponseChunk({ requestId, data: new Uint8Array(0), done: false }),
       }), 'cancel', requestId);
     }
+  }
+
+  /**
+   * Seller side: a signal that aborts when the buyer cancels this request or
+   * the connection ends. Undefined once the request's handler has returned.
+   */
+  requestSignal(requestId: string): AbortSignal | undefined {
+    return this._requestCancels.get(requestId)?.signal;
+  }
+
+  /** Seller side: aborts every running request's signal, as when the connection ends. */
+  abortRequests(): void {
+    for (const controller of this._requestCancels.values()) controller.abort();
+  }
+
+  /** Seller side: tracks a request's cancellation while its handler runs; returns the release. */
+  private _trackRequest(requestId: string): () => void {
+    // A duplicate ID shares the first one's signal, which only the first releases.
+    if (this._requestCancels.has(requestId)) return () => {};
+    const controller = new AbortController();
+    this._requestCancels.set(requestId, controller);
+    return () => {
+      if (this._requestCancels.get(requestId) === controller) this._requestCancels.delete(requestId);
+    };
   }
 
   downloadSignal(requestId: string): AbortSignal | undefined {
@@ -253,8 +289,8 @@ export class ProxyMux {
     this._requestHandler = handler;
   }
 
-  /** Seller side: send a complete proxy response. */
-  sendProxyResponse(response: SerializedHttpResponse): void {
+  /** Seller side: send a complete proxy response; false when the connection had closed. */
+  sendProxyResponse(response: SerializedHttpResponse): boolean {
     const payload = encodeHttpResponse(response);
     const frame = encodeFrame({
       type: MessageType.HttpResponse,
@@ -262,11 +298,11 @@ export class ProxyMux {
       payload,
     });
 
-    this._safeSendFrame(frame, 'response', response.requestId);
+    return this._safeSendFrame(frame, 'response', response.requestId);
   }
 
-  /** Seller side: send a proxy response chunk. */
-  sendProxyChunk(chunk: SerializedHttpResponseChunk): void {
+  /** Seller side: send a proxy response chunk; false when the connection had closed. */
+  sendProxyChunk(chunk: SerializedHttpResponseChunk): boolean {
     const type = chunk.done
       ? MessageType.HttpResponseEnd
       : MessageType.HttpResponseChunk;
@@ -278,7 +314,7 @@ export class ProxyMux {
       payload,
     });
 
-    this._safeSendFrame(frame, chunk.done ? 'response-end' : 'response-chunk', chunk.requestId);
+    return this._safeSendFrame(frame, chunk.done ? 'response-end' : 'response-chunk', chunk.requestId);
   }
 
   /** Route an incoming frame to the correct handler based on message type. */
@@ -320,8 +356,12 @@ export class ProxyMux {
               timer,
             });
           } else if (this._requestHandler) {
+            const release = this._trackRequest(request.requestId);
             try { await this._requestHandler(request); }
-            finally { this.finishDownload(request.requestId); }
+            finally {
+              release();
+              this.finishDownload(request.requestId);
+            }
           }
           break;
         }
@@ -378,7 +418,9 @@ export class ProxyMux {
             entry.chunks.length = 0;
 
             const { [ANTSEED_UPLOAD_CHUNK_HEADER]: _marker, ...cleanHeaders } = entry.headerReq.headers;
-            await this._requestHandler({ ...entry.headerReq, headers: cleanHeaders, body });
+            const release = this._trackRequest(chunk.requestId);
+            try { await this._requestHandler({ ...entry.headerReq, headers: cleanHeaders, body }); }
+            finally { release(); }
           }
           break;
         }
@@ -393,6 +435,7 @@ export class ProxyMux {
             const streamingStart = response.headers[ANTSEED_STREAMING_RESPONSE_HEADER] === '1';
             if (!streamingStart) {
               this._downloads.delete(response.requestId);
+              this._remoteCancels.delete(response.requestId);
               this._responseHandlers.delete(response.requestId);
               this._chunkHandlers.delete(response.requestId);
             }
@@ -440,6 +483,7 @@ export class ProxyMux {
           if (endHandler) {
             await endHandler(endChunk);
             this._downloads.delete(endChunk.requestId);
+            this._remoteCancels.delete(endChunk.requestId);
             this._responseHandlers.delete(endChunk.requestId);
             this._chunkHandlers.delete(endChunk.requestId);
           }
@@ -453,6 +497,7 @@ export class ProxyMux {
             this._responseHandlers.delete(errorResponse.requestId);
             this._chunkHandlers.delete(errorResponse.requestId);
             this._downloads.delete(errorResponse.requestId);
+            this._remoteCancels.delete(errorResponse.requestId);
             errorHandler(errorResponse, { streamingStart: false });
           }
           break;
@@ -466,6 +511,7 @@ export class ProxyMux {
         case MessageType.HttpRequestCancel: {
           const chunk = decodeHttpResponseChunk(frame.payload);
           this.finishDownload(chunk.requestId);
+          this._requestCancels.get(chunk.requestId)?.abort();
           break;
         }
         default:
@@ -500,6 +546,7 @@ export class ProxyMux {
    */
   abortPendingUploads(): void {
     for (const requestId of this._downloadControllers.keys()) this.finishDownload(requestId);
+    this.abortRequests();
     for (const entry of this._pendingUploads.values()) {
       clearTimeout(entry.timer);
       for (const c of entry.chunks) c.fill(0);
@@ -514,6 +561,14 @@ export class ProxyMux {
    */
   whenWritable(): Promise<void> | undefined {
     return this._connection.whenWritable?.();
+  }
+
+  /**
+   * Seller side: true once everything sent so far has left this machine, false
+   * when the connection ends first. A transport without it counts as flushed.
+   */
+  whenFlushed(): Promise<boolean> {
+    return this._connection.whenFlushed?.() ?? Promise.resolve(true);
   }
 
   /**
@@ -564,13 +619,15 @@ export class ProxyMux {
     });
   }
 
-  private _safeSendFrame(frame: Uint8Array, kind: 'response' | 'response-chunk' | 'response-end' | 'response-error' | 'cancel', requestId: string): void {
+  private _safeSendFrame(frame: Uint8Array, kind: 'response' | 'response-chunk' | 'response-end' | 'response-error' | 'cancel', requestId: string): boolean {
     try {
       this._connection.send(frame);
+      return true;
     } catch (err) {
       debugLog(
         `[ProxyMux] drop ${kind} reqId=${requestId.slice(0, 8)} because connection closed: ${err instanceof Error ? err.message : err}`,
       );
+      return false;
     }
   }
 

@@ -153,7 +153,7 @@ service and the API path of a request.
 
 ## Discovery
 
-Peer metadata v20 adds the `http-402` protocol. Sellers still serve v12 to v19 to older buyers
+Peer metadata v21 adds the `http-402` protocol. Sellers still serve v12 to v20 to older buyers
 with data services left out, so those buyers keep seeing the seller's other services.
 
 Data services are listed with type `data` (`GET /v1/models?type=data`), priced per request.

@@ -26,6 +26,9 @@ via_ir = true
 bytecode_hash = "none"
 cbor_metadata = false
 ffi = false
+# Tests may read the deployment records (never write): the Colony pool code
+# hash test checks deployments/colony-pool-code-hashes.json against the build.
+fs_permissions = [{ access = "read", path = "./deployments" }]
 # Routine `forge test` must not rewrite gas snapshots: a dirty tree blocks
 # contract deployments, which require a clean working tree. Regenerate
 # deliberately with `pnpm contracts:snapshot`, and let `contracts:check` compare.

@@ -26,3 +26,15 @@ export function walletFailure(error: unknown): string {
 export function safeWalletFailure(message: string): string {
   return Object.values(WALLET_ERRORS).includes(message) ? message : WALLET_ERRORS.unknown;
 }
+
+/**
+ * The user's wallet stopped a step: they rejected or cancelled it, it expired, the wallet changed,
+ * or what it sent can't be checked. An action that sends several transactions stops at this rather
+ * than ask for the next one; a transaction that reverted on-chain is a plain Error.
+ */
+export class WalletStepError extends Error {
+  constructor(message: string) {
+    super(message);
+    this.name = 'WalletStepError';
+  }
+}
