@@ -1,4 +1,5 @@
-import { computeCostUsdc, isExposedResponseHeader, usageForBilling, type PeerInfo, type SerializedHttpRequest, type SerializedHttpResponse } from '@antseed/node'
+import { computeCostUsdc, isExposedDataResponseHeader, isExposedResponseHeader, usageForBilling, type PeerInfo, type SerializedHttpRequest, type SerializedHttpResponse } from '@antseed/node'
+import { dataServiceDelivered, dataServiceRoute } from '@antseed/api-adapter'
 import { ROUTE_SELECTION_HEADER } from './route-selection.js'
 import { pickProviderForPeer } from './routing.js'
 import { extractRequestedService } from './request-utils.js'
@@ -111,6 +112,15 @@ function resolvePeerPricing(peer: PeerInfo, provider: string, service: string | 
   }
 }
 
+/** A data service's listed price per call: zero when its billing has no price, null when it has none at all. */
+function dataPricePerCall(peer: PeerInfo, provider: string, service: string | null): number | null {
+  if (!service) return null
+  const model = peer.providerServiceUnitBillingModels?.[provider]?.services?.[service]?.['http-402']
+  if (!model) return null
+  const price = model.components[0]?.priceUsd ?? 0
+  return Number.isFinite(price) && price >= 0 ? price : null
+}
+
 /**
  * The usage and cost of a seller's response, as the buyer signs for it: `response` is the seller's
  * own answer, before it is translated for the client, since that is what the charge is computed on.
@@ -123,8 +133,11 @@ export function computeResponseTelemetry(
   const provider = pickProviderForPeer(selectedPeer, request)
   const service = extractRequestedService(request)
   const pricing = resolvePeerPricing(selectedPeer, provider, service)
-  // The seller bills the same figure from the same bytes.
-  const { usage: billed, estimated } = usageForBilling(request.body, response)
+  const dataCall = dataServiceRoute(request) !== null
+  // The seller bills the same figure from the same bytes. A data call bills no tokens.
+  const { usage: billed, estimated } = dataCall
+    ? { usage: { inputTokens: 0, freshInputTokens: 0, cachedInputTokens: 0, outputTokens: 0 }, estimated: false }
+    : usageForBilling(request.body, response)
   const totalTokens = billed.inputTokens + billed.outputTokens
   const usage: TokenUsageSummary = { ...billed, totalTokens, source: estimated || totalTokens === 0 ? 'estimated' : 'usage' }
 
@@ -132,6 +145,10 @@ export function computeResponseTelemetry(
   if (response.statusCode >= 400 || coveredByFreeAllowance(response.headers)) {
     // Nothing is signed for an error reply, nor charged for one the seller's free allowance covered.
     estimatedCostUsd = 0
+  } else if (dataCall) {
+    // A data call costs its price per call when the API delivered an answer, as it is billed.
+    const price = dataPricePerCall(selectedPeer, provider, service)
+    if (price !== null) estimatedCostUsd = dataServiceDelivered(response) ? price : 0
   } else if (
     pricing.inputUsdPerMillion !== null &&
     pricing.outputUsdPerMillion !== null &&
@@ -183,9 +200,11 @@ const BUYER_ROUTING_HEADERS = new Set([ROUTER_PEER_ID_HEADER, ROUTER_SERVICE_HEA
  * dropped here too, so sellers on older versions that still pass it on are
  * covered (`isExposedResponseHeader` is the same rule a seller applies).
  */
-export function withoutRouterHeaders(headers: Record<string, string>): Record<string, string> {
+export function withoutRouterHeaders(headers: Record<string, string>, dataCall = false): Record<string, string> {
+  // A data answer also keeps its encoding and range: the API's own representation (`isExposedDataResponseHeader`).
+  const exposed = dataCall ? isExposedDataResponseHeader : isExposedResponseHeader
   return Object.fromEntries(Object.entries(headers).filter(([name]) =>
-    isExposedResponseHeader(name) && !BUYER_ROUTING_HEADERS.has(name.toLowerCase())))
+    exposed(name) && !BUYER_ROUTING_HEADERS.has(name.toLowerCase())))
 }
 
 export function attachAntseedTelemetryHeaders(
@@ -194,8 +213,9 @@ export function attachAntseedTelemetryHeaders(
   telemetry: ResponseTelemetry,
   requestId: string,
   latencyMs: number,
+  dataCall = false,
 ): Record<string, string> {
-  const headers: Record<string, string> = withoutRouterHeaders(upstreamHeaders)
+  const headers: Record<string, string> = withoutRouterHeaders(upstreamHeaders, dataCall)
   headers['x-antseed-request-id'] = requestId
   headers['x-antseed-latency-ms'] = String(Math.max(0, Math.floor(latencyMs)))
   setPeerIdentityHeaders(headers, selectedPeer)

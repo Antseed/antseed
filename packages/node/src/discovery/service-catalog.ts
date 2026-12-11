@@ -393,10 +393,20 @@ export function selectLowestPricedNetworkServiceOffer(offers: NetworkServiceOffe
 }
 
 /** One cheapest advertised route per peer and canonical model, across providers and aliases. */
+/**
+ * The key a catalog groups offers under: the canonical model key, but for a
+ * data service only offers of its exact name on data. A data service's name
+ * is an API's, which no alias, and no model of the same name, stands in for.
+ */
+export function offerGroupKey(offer: Pick<NetworkServiceOffer, 'serviceId' | 'type'>): string {
+  if (offer.type === 'data') return offer.serviceId.trim() ? `data\u0000${offer.serviceId}` : '';
+  return canonicalModelKey(offer.serviceId);
+}
+
 export function selectLowestPricedCanonicalOffers(offers: NetworkServiceOffer[]): NetworkServiceOffer[] {
   const grouped = new Map<string, NetworkServiceOffer[]>();
   for (const offer of offers) {
-    const modelKey = canonicalModelKey(offer.serviceId);
+    const modelKey = offerGroupKey(offer);
     if (!modelKey) continue;
     const key = `${offer.peerId}\u0000${modelKey}`;
     const candidates = grouped.get(key) ?? [];

@@ -536,6 +536,8 @@ export function classifyFailedAttempt(result: DispatchFailure): FailedAttempt {
  * for requests sharing it to land where their cache is.
  */
 function promptCacheKey(request: SerializedHttpRequest): string | null {
+  // A data operation's body is the API's own: a `prompt_cache_key` in it asks nothing of Antseed.
+  if (dataServiceRoute(request)) return null
   const value = extractRequestBodyFields(request.headers, request.body)?.['prompt_cache_key']
   return typeof value === 'string' && value.trim() ? `cache:${value.trim().slice(0, 256)}` : null
 }
@@ -4672,6 +4674,12 @@ export class BuyerProxy {
       res.end(JSON.stringify({ error: { message: 'Not found', type: 'invalid_request_error' } }))
       return
     }
+    if (normalizedPath.startsWith(DATA_SERVICE_PATH_PREFIX)) {
+      // A data answer is an API's own document, of any type: a browser opened to one runs no
+      // script and has no origin, so it cannot act on this proxy's endpoints.
+      res.setHeader('content-security-policy', 'sandbox')
+      res.setHeader('x-content-type-options', 'nosniff')
+    }
     // A data path whose service does not read (a malformed escape, no name) is refused here:
     // read as anything else, its body would name the route.
     if (normalizedPath.startsWith(DATA_SERVICE_PATH_PREFIX) && !isDataRequest) {
@@ -4695,7 +4703,7 @@ export class BuyerProxy {
     // a turn — Anthropic tools call it before most turns to size the context.
     // Answering it locally keeps it off the wire: routed to a seller it costs
     // a full inference and answers in a shape the caller cannot read.
-    if (method === 'POST' && isCountTokensPath(normalizedPath)) {
+    if (method === 'POST' && !isDataRequest && isCountTokensPath(normalizedPath)) {
       const inputTokens = estimateAnthropicPromptTokens(new Uint8Array(body))
       log(`count_tokens answered locally: ${inputTokens} tokens`)
       res.writeHead(200, { 'content-type': 'application/json' })
@@ -6305,7 +6313,7 @@ export class BuyerProxy {
         untranslatedClientEmpty?: boolean
       },
     ): PeerDispatchResult => {
-      const responseHeaders = attachAntseedTelemetryHeaders(response.headers, selectedPeer, telemetry, requestForPeer.requestId, latencyMs)
+      const responseHeaders = attachAntseedTelemetryHeaders(response.headers, selectedPeer, telemetry, requestForPeer.requestId, latencyMs, isData)
       // Translated 2xx JSON replies follow the adapter's canonical no-answer verdict
       // (`endedWithoutAnswer`), matching streamed translations; native and non-JSON replies
       // keep the raw emptiness check.

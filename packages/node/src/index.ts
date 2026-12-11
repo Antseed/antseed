@@ -91,6 +91,7 @@ export * from './billing/index.js';
 export { canonicalModelKey, preferredModelDisplayName, sameCanonicalModel } from './model-identity.js';
 export {
   compareNetworkServiceOfferPrice,
+  offerGroupKey,
   selectLowestPricedCanonicalOffers,
   selectLowestPricedNetworkServiceOffer,
   speechOfferUsdPerCharacter,
@@ -318,7 +319,7 @@ export {
   isContentFreeLogging,
   shouldEmitDebugLine,
 } from './utils/debug.js';
-export { exposedResponseHeaders, isExposedResponseHeader } from './utils/response-headers.js';
+export { exposedResponseHeaders, isExposedDataResponseHeader, isExposedResponseHeader } from './utils/response-headers.js';
 export { sameNameCapabilitiesKey, sameNameServiceKey } from './seller-request-handler.js';
 export { withFileLock, type FileLockOptions } from './utils/file-lock.js';
 export {

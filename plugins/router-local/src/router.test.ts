@@ -35,6 +35,14 @@ function makeRequest(service?: string): SerializedHttpRequest {
   };
 }
 
+/** The `flights` data service of `provider` at `priceUsd` a call. */
+function dataServiceOf(provider: string, priceUsd = 0.005): Pick<PeerInfo, 'providerServiceApiProtocols' | 'providerServiceUnitBillingModels'> {
+  return {
+    providerServiceApiProtocols: { [provider]: { services: { flights: ['http-402'] } } },
+    providerServiceUnitBillingModels: { [provider]: { services: { flights: { 'http-402': { version: 1, components: [{ unit: 'completed_requests', priceUsd }] } } } } },
+  };
+}
+
 function withEstablishedHistory(peer: PeerInfo): PeerInfo {
   const now = Date.now();
   peer.verificationResults = { verified: true, checkedAtMs: now, domains: [],
@@ -123,6 +131,7 @@ describe('LocalRouter', () => {
       providers: ['fal', 'api402'],
       providerPricing: { fal: price, api402: price },
       providerServiceApiProtocols: { fal: { services: { 'video-x': ['fal-video'] } }, api402: { services: { flights: ['http-402'] } } },
+      providerServiceUnitBillingModels: dataServiceOf('api402').providerServiceUnitBillingModels,
       providerServiceHealth: {
         fal: { services: { 'video-x': { status: 'failing', reason: 'timeout' } } },
         api402: { services: { flights: { status: 'failing', reason: 'timeout' } } },
@@ -144,6 +153,7 @@ describe('LocalRouter', () => {
     const peer = makePeer({
       providers: ['api402'],
       providerPricing: { api402: { defaults: free, services: { flights: free, 'dear-chat': { inputUsdPerMillion: 50, outputUsdPerMillion: 50 } } } },
+      ...dataServiceOf('api402'),
     });
     // The operation's own `model` field happens to name a chat model priced over the buyer's cap.
     const dataRequest: SerializedHttpRequest = { ...makeRequest('dear-chat'), path: '/v1/data/flights/search' };
@@ -158,7 +168,7 @@ describe('LocalRouter', () => {
     const peer = makePeer({
       providers: ['api402'],
       providerPricing: { api402: { defaults: dear, services: { flights: dear } } },
-      providerServiceApiProtocols: { api402: { services: { flights: ['http-402'] } } },
+      ...dataServiceOf('api402'),
     });
     const dataRequest: SerializedHttpRequest = { ...makeRequest('flights'), path: '/v1/data/flights/search' };
     expect(router.allowsPeerForPolicy(dataRequest, peer)).toBe(true);
@@ -177,12 +187,37 @@ describe('LocalRouter', () => {
         chat: { services: { flights: ['openai-chat-completions'] } },
         api402: { services: { flights: ['http-402'] } },
       },
+      providerServiceUnitBillingModels: dataServiceOf('api402').providerServiceUnitBillingModels,
     });
     const dataRequest: SerializedHttpRequest = { ...makeRequest('flights'), path: '/v1/data/flights/search' };
     expect(router.allowsPeerForPolicy(dataRequest, peer)).toBe(true);
     expect(router.selectPeer(dataRequest, [peer])?.peerId).toBe(peer.peerId);
     // A chat request for the same name is still priced through the chat provider.
     expect(router.allowsPeerForPolicy(makeRequest('flights'), peer)).toBe(false);
+  });
+
+  it('never sends a data request to a seller that offers its name only as a model', () => {
+    const router = new LocalRouter({ maxPricing: { defaults: { inputUsdPerMillion: 1_000, outputUsdPerMillion: 1_000 } } });
+    const chatOnly = makePeer({
+      providers: ['chat'],
+      providerPricing: { chat: { defaults: { inputUsdPerMillion: 1, outputUsdPerMillion: 1 }, services: { flights: { inputUsdPerMillion: 1, outputUsdPerMillion: 1 } } } },
+      providerServiceApiProtocols: { chat: { services: { flights: ['openai-chat-completions'] } } },
+    });
+    const dataRequest: SerializedHttpRequest = { ...makeRequest('flights'), path: '/v1/data/flights/search' };
+    expect(router.selectPeer(dataRequest, [chatOnly])).toBeNull();
+    expect(router.allowsPeerForPolicy(dataRequest, chatOnly)).toBe(false);
+    expect(router.selectPeer(makeRequest('flights'), [chatOnly])?.peerId).toBe(chatOnly.peerId);
+  });
+
+  it('ranks data sellers by their price per call, not by the token prices they list', () => {
+    const router = new LocalRouter({ maxPricing: { defaults: { inputUsdPerMillion: 1_000, outputUsdPerMillion: 1_000 } } });
+    const tokens = (usd: number) => ({ api402: { defaults: { inputUsdPerMillion: usd, outputUsdPerMillion: usd }, services: { flights: { inputUsdPerMillion: usd, outputUsdPerMillion: usd } } } });
+    // Token prices favour the first seller; the price per call, the only one a data call pays, the second.
+    const dearer = makePeer({ peerId: '1'.repeat(40) as PeerInfo['peerId'], providers: ['api402'], providerPricing: tokens(0), ...dataServiceOf('api402', 0.01) });
+    const cheaper = makePeer({ peerId: '2'.repeat(40) as PeerInfo['peerId'], providers: ['api402'], providerPricing: tokens(500), ...dataServiceOf('api402', 0.001) });
+    const dataRequest: SerializedHttpRequest = { ...makeRequest('flights'), path: '/v1/data/flights/search' };
+    expect(router.selectPeer(dataRequest, [dearer, cheaper])?.peerId).toBe(cheaper.peerId);
+    expect(router.selectPeer(dataRequest, [cheaper, dearer])?.peerId).toBe(cheaper.peerId);
   });
 
   it('selects cheapest peer regardless of provider name', () => {

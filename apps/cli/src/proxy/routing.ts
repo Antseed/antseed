@@ -438,9 +438,13 @@ function selectAdvertisedServiceByProtocol(
   requiredParameters: readonly string[],
 ): PeerProtocolRoutePlan | null {
   const compatible: Array<{ offer: NetworkServiceOffer; plan: CompatiblePlan }> = []
+  // A data service is an API, not a model: no alias stands in for it, and
+  // sellers match its name exactly.
+  const exactServiceOnly = isDataServiceProtocol(requestProtocol)
   for (const provider of candidates) {
     const offers = findAdvertisedServiceOffers(peer, provider, requestedService, includeFailing)
     for (const offer of offers) {
+      if (exactServiceOnly && offer.serviceId !== requestedService) continue
       let supportedProtocols: ServiceApiProtocol[] = []
       if (offer.protocols.length > 0) {
         supportedProtocols = offer.protocols.filter((protocol): protocol is ServiceApiProtocol => (

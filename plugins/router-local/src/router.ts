@@ -103,8 +103,10 @@ export class LocalRouter implements Router {
         continue;
       }
 
-      // Pricing filter
-      const offer = this._resolvePeerOfferPrice(peer, provider, requestedService);
+      // Pricing filter: a data call is scored by its price per call, the only price it pays.
+      const offer = isDataServiceProtocol(routeProtocol)
+        ? this._dataCallOffer(peer, provider, requestedService)
+        : this._resolvePeerOfferPrice(peer, provider, requestedService);
       if (!offer) {
         continue;
       }
@@ -260,12 +262,26 @@ export class LocalRouter implements Router {
     const protocol = options?.protocol;
     const servesProtocol = (provider: string): boolean => protocol !== undefined && requestedService !== null
       && Boolean(peer.providerServiceApiProtocols?.[provider]?.services?.[requestedService]?.includes(protocol));
-    const candidates = listed.some(servesProtocol) ? listed.filter(servesProtocol) : listed;
+    // A data service is served on its protocol alone: a provider with a model of the same name cannot take the call.
+    const candidates = isDataServiceProtocol(protocol) || listed.some(servesProtocol) ? listed.filter(servesProtocol) : listed;
     const healthy = candidates.find((provider) => !isFailing(provider));
     if (healthy) return healthy;
     // Automatic routing skips a service every matching provider reports failing; a pinned request
     // (a policy check) still goes to its seller.
     return options?.automatic ? null : candidates[0] ?? null;
+  }
+
+  /**
+   * A data service's price per call, in the place the scorer compares prices: it ranks candidates
+   * by `inputUsdPerMillion`, and a data call charges no tokens. Null without a valid price.
+   */
+  private _dataCallOffer(peer: PeerInfo, provider: string, service: string | null): TokenPricingUsdPerMillion | null {
+    const model = service ? peer.providerServiceUnitBillingModels?.[provider]?.services?.[service]?.['http-402'] : undefined;
+    if (!model) return null;
+    const component = model.components[0];
+    const price = component ? component.priceUsd : 0;
+    if (component && (component.unit !== 'completed_requests' || component.match !== undefined)) return null;
+    return this._isFiniteNonNegative(price) ? { inputUsdPerMillion: price, outputUsdPerMillion: 0 } : null;
   }
 
   private _resolvePeerOfferPrice(

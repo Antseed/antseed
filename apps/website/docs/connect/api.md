@@ -160,14 +160,15 @@ You pay per character of `input`, only when audio comes back, as a file or as a 
 
 ### Paid HTTP APIs
 
-A data service is an HTTP API that already charges per request over HTTP 402 (x402 or MPP), sold by a seller on the `http-402` protocol. Use `http://localhost:8377/v1/data/<service>` as the API's base URL: everything after it is the API's own path, query and body, passed on as sent, and nothing under it is reserved. Find data services and their per-request price with `GET /v1/models?type=data`.
+A data service is an HTTP API that already charges per request over HTTP 402 (x402 or MPP), sold by a seller on the `http-402` protocol. Use `http://localhost:8377/v1/data/<service>` as the API's base URL: everything after it is the API's own path, query and body, passed on as sent, and nothing under it is reserved. Find data services with `GET /v1/models?type=data`: each seller under `peers[]` lists its price per call as `dataUsdPerRequest`.
 
 ```bash
-curl -s http://localhost:8377/v1/models?type=data | jq '.data[] | {id}'
+curl -s 'http://localhost:8377/v1/models?type=data' | jq '.data[] | {id, prices: [.peers[] | {peerId, dataUsdPerRequest}]}'
 
-curl http://localhost:8377/v1/data/<peerId>@<service>/<path> \
+# Set PEER_ID, SERVICE and BODY to a seller, its service and the API's own body; the path is the API's own.
+curl "http://localhost:8377/v1/data/${PEER_ID}@${SERVICE}/search?limit=5" \
   -H 'content-type: application/json' \
-  -d '<the API'"'"'s own body>'
+  -d "$BODY"
 ```
 
 You pay the listed price once per call that comes back as a 2xx with a body; an error, the API's own `402` among them, is free. The seller pays the API. A call other than a `GET`, `HEAD` or `OPTIONS` is never sent again to another seller once it may have run. The full rules are in [Data services](https://github.com/Antseed/antseed/blob/main/docs/protocol/data-services.md).
