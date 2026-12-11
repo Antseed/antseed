@@ -89,7 +89,41 @@ export type ChannelVerifier = (channel: string, buyer: string, seller: string) =
  * (`held`, channel units; 0 when absent), read at one block; null when the
  * pool is no contract (a seller paying workers from its own address).
  */
-export type PoolCreditReader = (pool: string, channel: string, worker: string) => Promise<{ settled: bigint; credited: bigint; held?: bigint } | null>;
+export type PoolCreditReader = (pool: string, channel: string, worker: string) => Promise<{ settled: bigint; credited: bigint; held?: bigint; heldReleaseAt?: bigint } | null>;
+
+/**
+ * What a pool address holds on-chain: a genuine AntseedColonyPool (`verified`),
+ * no contract (a seller paying workers from its own address), or a contract
+ * that isn't one (`unverified`, with its runtime code hash).
+ */
+export type PoolCode = { kind: 'verified' } | { kind: 'no-contract' } | { kind: 'unverified'; hash: string };
+export type PoolCodeReader = (pool: string) => Promise<PoolCode>;
+
+/**
+ * What to log once a channel this worker served ended and the pool credited
+ * it `credited` of the `trusted` its buyer's payments attributed to it; null
+ * when nothing is short. What the channel still holds unattributed (`held`)
+ * stays claimable with the buyer's signed payment (`attributeHeld`, which
+ * anyone may submit) until `heldReleaseAt` (unix seconds; 0 while no release
+ * was started); after that the pool's remainder recipient takes it.
+ */
+export function closedChannelNote(
+  channel: string,
+  trusted: bigint,
+  credit: { credited: bigint; held?: bigint; heldReleaseAt?: bigint },
+  nowMs: number = Date.now(),
+): string | null {
+  if (credit.credited >= trusted) return null;
+  const unpaid = `channel ${channel.slice(0, 18)}… closed with ${trusted - credit.credited} of the ${trusted} USDC units the buyer signed to this worker unpaid`;
+  const releaseAt = credit.heldReleaseAt ?? 0n;
+  if ((credit.held ?? 0n) === 0n || (releaseAt > 0n && Number(releaseAt) * 1000 <= nowMs)) {
+    return `${unpaid}: the pool settled an older payment, and its remainder recipient took the rest`;
+  }
+  const until = releaseAt === 0n
+    ? 'until its release is started and the claim window after it ends'
+    : `until ${new Date(Number(releaseAt) * 1000).toISOString()}`;
+  return `${unpaid}: the pool still holds unattributed proceeds on it, which the buyer's signed payment can claim for this worker ${until}`;
+}
 
 /** A channel check's outcome: verified (with its reserve, when known), refused, or not on-chain within the wait. */
 type ChannelVerdict = { deposit: bigint | null } | false | null;
@@ -161,6 +195,11 @@ export interface PoolWorkerOptions {
    * payments credit this worker less than it signed is refused.
    */
   poolCredit?: PoolCreditReader;
+  /**
+   * Reads what the pool's address holds, to say whether it is a genuine
+   * AntseedColonyPool. Informational: the worker serves either way.
+   */
+  poolCode?: PoolCodeReader;
   /** How long the pool may send nothing (not even a ping) before the worker reconnects (default 45 s). */
   poolSilenceMs?: number;
   /** How long the local model has to start answering (default 5 min), and then to send each next chunk (default 60 s). */
@@ -255,6 +294,9 @@ export class PoolWorker {
   private readonly payments: WorkerPaymentLedger;
   /** Served buyer requests: binding hash → its signed expiry, kept until then so a replay is refused. */
   private readonly served = new Map<string, number>();
+  /** The pool address whose code was checked (or is being checked), and what it holds. */
+  private codeCheckedPool: string | null = null;
+  private poolCodeState: PoolCode | null = null;
 
   constructor(opts: PoolWorkerOptions) {
     this.opts = opts;
@@ -268,6 +310,11 @@ export class PoolWorker {
 
   get acceptedServices(): string[] {
     return this.welcome?.accepted ?? [];
+  }
+
+  /** What the pool's address holds on-chain; null until it was read. */
+  get poolCode(): PoolCode | null {
+    return this.poolCodeState;
   }
 
   start(): void {
@@ -330,6 +377,7 @@ export class PoolWorker {
     switch (frame.t) {
       case 'challenge': {
         this.seller = frame.seller;
+        void this.checkPoolCode(frame.seller);
         const key = workerKeyHex(this.opts.encryptionKey.publicKey);
         const expires = Math.floor(Date.now() / 1000) + CERTIFICATE_LIFETIME_S;
         const attester = this.opts.attester;
@@ -431,7 +479,7 @@ export class PoolWorker {
       if (result === 'closed' || result === 'closing') {
         // It never serves again, so its account can go: no old payment can be replayed on it.
         const trusted = this.payments.forget(channel);
-        // Once it closed, the pool's credit to this worker there is final.
+        // Once it closed, only the buyer's signed payment can still add to the pool's credit there.
         if (result === 'closed' && trusted > 0n) void this.checkClosedChannel(channel, trusted);
       }
       if (result === false || result === 'closed' || result === 'closing') {
@@ -446,11 +494,38 @@ export class PoolWorker {
   }
 
   /**
-   * A channel this worker served on closed: compare what the pool finally
-   * credited it there with the most the buyer's payments attributed to it
-   * (`trusted`). An honest pool settles an auth that pays at least that, so a
-   * shortfall means it settled an older payment and closed without the newer
-   * one: the rest went to its remainder recipient, and nothing can recover it.
+   * Read once per pool address (a contract's code doesn't change) whether it
+   * is a genuine AntseedColonyPool, and say so when it isn't. A failed read
+   * is tried again on the next connection.
+   */
+  private async checkPoolCode(pool: string): Promise<void> {
+    const read = this.opts.poolCode;
+    if (!read || this.codeCheckedPool === pool.toLowerCase()) return;
+    this.codeCheckedPool = pool.toLowerCase();
+    this.poolCodeState = null;
+    try {
+      const code = await read(pool);
+      if (this.codeCheckedPool !== pool.toLowerCase()) return;
+      if (code.kind === 'unverified') {
+        this.log(`unverified pool: the contract at ${pool} (code hash ${code.hash}) isn't a known Antseed Colony pool, so what it reports this worker earned may not be paid`);
+      } else if (code.kind === 'no-contract') {
+        this.log(`pool ${pool} has no pool contract: the seller pays from its own address, backed only by the buyers' signed payments`);
+      }
+      this.poolCodeState = code;
+    } catch (err) {
+      if (this.codeCheckedPool === pool.toLowerCase()) this.codeCheckedPool = null;
+      this.log(`could not read the pool contract at ${pool}: ${err instanceof Error ? err.message : String(err)}`);
+    }
+  }
+
+  /**
+   * A channel this worker served on closed: compare what the pool credited it
+   * there with the most the buyer's payments attributed to it (`trusted`). An
+   * honest pool settles an auth that pays at least that, so a shortfall means
+   * it settled an older payment and closed without the newer one. What the
+   * channel still holds stays claimable with the buyer's signed payment for
+   * the pool's claim window (closedChannelNote); this worker sends no
+   * transaction.
    */
   private async checkClosedChannel(channel: string, trusted: bigint): Promise<void> {
     const read = this.opts.poolCredit;
@@ -458,12 +533,8 @@ export class PoolWorker {
     if (!read || !pool) return;
     try {
       const credit = await withTimeout(read(pool, channel, this.wallet.address), this.opts.channelWaitMs ?? DEFAULT_CHANNEL_WAIT_MS);
-      if (credit && credit.credited < trusted) {
-        this.log(
-          `channel ${channel.slice(0, 18)}… closed with ${trusted - credit.credited} of the ${trusted} USDC units the buyer signed to this worker unpaid: `
-          + 'the pool settled an older payment, and its remainder recipient took the rest',
-        );
-      }
+      const note = credit ? closedChannelNote(channel, trusted, credit, this.opts.now?.() ?? Date.now()) : null;
+      if (note) this.log(note);
     } catch (err) {
       this.log(`could not read what the pool credited this worker on closed channel ${channel.slice(0, 18)}…: ${err instanceof Error ? err.message : String(err)}`);
     }

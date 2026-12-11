@@ -11,7 +11,7 @@ import { WorkerLedger } from './ledger.js';
 import { ColonyPool } from './pool.js';
 import { COLONY_POOL_PROTOCOL_VERSION, encodeBody } from './protocol.js';
 import { ColonyPoolProvider } from './provider.js';
-import { PoolWorker, trustedChannelVerifier, type ChannelVerifier } from './worker.js';
+import { closedChannelNote, PoolWorker, trustedChannelVerifier, type ChannelVerifier, type PoolCode } from './worker.js';
 
 const SERVICE = 'qwen3-30b-a3b';
 const SELLER = '0x00000000000000000000000000000000000000aa';
@@ -505,6 +505,55 @@ describe('worker lifecycle', () => {
     expect(upstream.bodies).toHaveLength(3);
   });
 
+  it('says the shortfall is still claimable with the buyer\'s payment while the pool holds proceeds in its claim window', async () => {
+    upstream = await startUpstream((_body, res) => answer(res));
+    const domain = { chainId: 8453, channelsAddress: '0x3000000000000000000000000000000000000003' };
+    let status = 1;
+    let credit = { settled: 0n, credited: 0n, held: 0n, heldReleaseAt: 0n };
+    const lines: string[] = [];
+    start({
+      channelsDomain: domain,
+      channelVerifier: trustedChannelVerifier(async () => ({ buyer: buyer.address, seller: SELLER, status, deposit: 1_000_000n, closeRequestedAt: 0n })),
+      poolCredit: async () => credit,
+      log: (line: string) => lines.push(line),
+    } as Parameters<typeof start>[0]);
+    await waitFor(() => fakePool.frames.some((f) => f['t'] === 'hello'));
+    await request('h1', { payment: await signTestWorkerPayment({ signer: buyer, channel: CHANNEL, worker: worker!.address, amount: 9n, domain, cumulativeAmount: 501n }) });
+    await waitFor(() => fakePool.ended('h1'));
+    // The pool closed on its older headroom auth, which still holds what the newer one attributes.
+    status = 2;
+    const releaseAt = BigInt(Math.floor(Date.now() / 1000) + 7 * 86_400);
+    credit = { settled: 500n, credited: 0n, held: 500n, heldReleaseAt: releaseAt };
+    await request('h2');
+    await waitFor(() => lines.some((line) => line.includes('closed with 9 of the 9')));
+    expect(lines.find((line) => line.includes('closed with'))).toContain(`claim for this worker until ${new Date(Number(releaseAt) * 1000).toISOString()}`);
+  });
+
+  it('names an unverified pool contract, and keeps serving', async () => {
+    upstream = await startUpstream((_body, res) => answer(res));
+    const lines: string[] = [];
+    const reads: string[] = [];
+    const w = start({
+      poolCode: async (pool: string): Promise<PoolCode> => { reads.push(pool); return { kind: 'unverified', hash: '0x' + '12'.repeat(32) }; },
+      log: (line: string) => lines.push(line),
+    } as Parameters<typeof start>[0]);
+    await waitFor(() => w.poolCode !== null);
+    expect(reads).toEqual([SELLER]);
+    expect(w.poolCode).toEqual({ kind: 'unverified', hash: '0x' + '12'.repeat(32) });
+    expect(lines.some((line) => line.includes(`unverified pool: the contract at ${SELLER}`))).toBe(true);
+    await request('u1', { unbound: true });
+    await waitFor(() => fakePool.ended('u1'));
+  });
+
+  it('says nothing about a verified pool contract', async () => {
+    upstream = await startUpstream((_body, res) => answer(res));
+    const lines: string[] = [];
+    const w = start({ poolCode: async (): Promise<PoolCode> => ({ kind: 'verified' }), log: (line: string) => lines.push(line) } as Parameters<typeof start>[0]);
+    await waitFor(() => w.poolCode !== null);
+    expect(w.poolCode).toEqual({ kind: 'verified' });
+    expect(lines.some((line) => /pool contract|unverified/.test(line))).toBe(false);
+  });
+
   it('ignores payments on a channel whose on-chain reserve is unknown, never bounding them by the buyer\'s own amount', async () => {
     upstream = await startUpstream((_body, res) => answer(res));
     const domain = { chainId: 8453, channelsAddress: '0x3000000000000000000000000000000000000003' };
@@ -808,5 +857,19 @@ describe('pool deadlines and capacity', () => {
     const socket = (worker as unknown as { ws: { _socket: { pause(): void } } }).ws._socket;
     socket.pause();
     await waitFor(() => !provider.services.includes(SERVICE), 3_000);
+  });
+});
+
+describe('closedChannelNote', () => {
+  const now = 1_800_000_000_000;
+  it('is null when nothing is short', () => {
+    expect(closedChannelNote(CHANNEL, 10n, { credited: 10n, held: 5n, heldReleaseAt: 0n }, now)).toBeNull();
+  });
+  it('says the remainder recipient took the rest when nothing is held or the window has passed', () => {
+    expect(closedChannelNote(CHANNEL, 10n, { credited: 4n, held: 0n }, now)).toMatch(/closed with 6 of the 10 .*remainder recipient took the rest/);
+    expect(closedChannelNote(CHANNEL, 10n, { credited: 4n, held: 5n, heldReleaseAt: BigInt(now / 1000) }, now)).toMatch(/remainder recipient took the rest/);
+  });
+  it('says the hold stays claimable until its release is started for a channel that ended without the pool\'s close', () => {
+    expect(closedChannelNote(CHANNEL, 10n, { credited: 4n, held: 5n, heldReleaseAt: 0n }, now)).toMatch(/until its release is started/);
   });
 });

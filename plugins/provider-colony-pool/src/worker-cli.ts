@@ -7,7 +7,7 @@ import { isAddress, Wallet } from 'ethers';
 import { encodeWorkerPayoutLink } from '@antseed/node/payments';
 import { generateWorkerEncryptionKey, type WorkerEncryptionKey } from '@antseed/node/worker-e2e';
 import { parseWorkerModels, PoolWorker, queryWorkerStats } from './worker.js';
-import { workerChannelsDomain, workerChannelVerifier, workerPoolClient, workerPoolCreditReader } from './worker-chain.js';
+import { workerChannelsDomain, workerChannelVerifier, workerPoolClient, workerPoolCodeReader, workerPoolCreditReader } from './worker-chain.js';
 import { fileLedgerStore } from './worker-ledger-store.js';
 
 const USAGE = `Usage: antseed-pool-worker --pool <wss://url> --services <service[=localModel],...> [options]
@@ -130,6 +130,7 @@ async function main(): Promise<void> {
     channelVerifier: workerChannelVerifier(values['chain-id']!, values['rpc-url'], values['channels-address']),
     channelsDomain: workerChannelsDomain(values['chain-id']!, values['channels-address']),
     poolCredit: workerPoolCreditReader(values['chain-id']!, values['rpc-url']),
+    poolCode: workerPoolCodeReader(values['chain-id']!, values['rpc-url']),
     ledgerStore: fileLedgerStore(`${values['key-file']!}.payments.json`),
     maxConcurrency: concurrency,
     log: (line) => console.log(line),

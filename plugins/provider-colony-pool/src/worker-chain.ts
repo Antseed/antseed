@@ -1,7 +1,8 @@
-import { CHAIN_CONFIGS, ChannelsClient } from '@antseed/node';
+import { CHAIN_CONFIGS, COLONY_POOL_RUNTIME_CODE_HASHES, ChannelsClient } from '@antseed/node';
+import { keccak256 } from 'ethers';
 import { ColonyPoolClient } from '@antseed/node/payments';
 import type { ChannelsDomain } from '@antseed/node/worker-e2e';
-import { trustedChannelVerifier, type ChannelVerifier, type PoolCreditReader } from './worker.js';
+import { trustedChannelVerifier, type ChannelVerifier, type PoolCodeReader, type PoolCreditReader } from './worker.js';
 
 export interface WorkerChain {
   channelsContractAddress: string;
@@ -94,5 +95,25 @@ export function workerPoolCreditReader(
       clients.set(pool.toLowerCase(), client);
     }
     return client.workerCredit(channel, worker);
+  };
+}
+
+/**
+ * What a pool address holds on the worker's chain: a genuine AntseedColonyPool
+ * (its runtime code hashes to the one published for the chain), no contract (a
+ * seller paying workers from its own address), or another contract.
+ */
+export function workerPoolCodeReader(
+  chainId: string,
+  rpcUrl?: string,
+  chains: Record<string, WorkerChain | undefined> = CHAIN_CONFIGS as Record<string, WorkerChain | undefined>,
+  knownHashes: Record<string, string | undefined> = COLONY_POOL_RUNTIME_CODE_HASHES,
+): PoolCodeReader {
+  const known = knownHashes[chainId]?.toLowerCase();
+  return async (pool) => {
+    const code = await workerPoolClient(chainId, pool, rpcUrl, chains).provider.getCode(pool);
+    if (code === '0x') return { kind: 'no-contract' };
+    const hash = keccak256(code).toLowerCase();
+    return hash === known ? { kind: 'verified' } : { kind: 'unverified', hash };
   };
 }
