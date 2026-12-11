@@ -200,7 +200,7 @@ describe('BuyerRequestHandler data service 402', () => {
     expect(selectBillingRoute(peer, makeDataRequest(), 'flights')?.provider).toBe('api402');
   });
 
-  it('bills a data call naming a chat-only provider under the data provider the seller will use', () => {
+  it('never bills a data call naming a chat-only provider under another provider of the seller', () => {
     const peer: BuyerPeerView = {
       peerId: toPeerId('5'.repeat(40)),
       providers: ['chat-only', 'api402'],
@@ -211,8 +211,11 @@ describe('BuyerRequestHandler data service 402', () => {
       },
       providerServiceUnitBillingModels: makeDataPeer().providerServiceUnitBillingModels,
     };
+    // The named provider is the API the caller chose: another one may be another API or account.
     const named = { ...makeDataRequest(), headers: { 'content-type': 'application/json', 'x-antseed-provider': 'chat-only' } };
-    expect(selectBillingRoute(peer, named, 'flights')?.provider).toBe('api402');
+    expect(selectBillingRoute(peer, named, 'flights')).toBeNull();
+    const dataNamed = { ...makeDataRequest(), headers: { 'content-type': 'application/json', 'x-antseed-provider': 'api402' } };
+    expect(selectBillingRoute(peer, dataNamed, 'flights')?.provider).toBe('api402');
   });
 
   it('bills a chat call under the chat provider, never a data-only one of the same name', () => {
@@ -651,6 +654,41 @@ describe("BuyerRequestHandler receipt for a data API's 402", () => {
     const peer = { ...makeDataPeer(), capabilities: [CONNECTION_CAPABILITY_RESPONSE_AUTH_V1] };
     expect((await handler.sendRequest(peer, makeDataRequest())).statusCode).toBe(402);
     expect(waitForResponseAuth).toHaveBeenCalledWith(makeDataRequest().requestId, expect.anything());
+  });
+});
+
+describe('BuyerRequestHandler data call naming a provider', () => {
+  it('refuses a provider of the seller that does not serve the data service, before any connection or payment step', async () => {
+    const getConnection = vi.fn();
+    const getOrCreatePaymentMux = vi.fn();
+    const handler = new BuyerRequestHandler({}, {
+      localPeerId: toPeerId('4'.repeat(40)),
+      negotiator: { getOrCreatePaymentMux, trackRequestBillingContext: vi.fn(), estimateCostFromResponse: vi.fn(), handle402: vi.fn() } as never,
+      verificationStorage: { insertResponseAuth: vi.fn() },
+      verificationSampler: null,
+      getConnection,
+      getMux: vi.fn(),
+      getVerificationMux: vi.fn(),
+      registerPaymentMux: vi.fn(),
+    });
+    const peer: BuyerPeerView = {
+      ...makeDataPeer(),
+      providers: ['chat-only', 'api402'],
+      providerPricing: { 'chat-only': { defaults: { inputUsdPerMillion: 0, outputUsdPerMillion: 0 }, services: { flights: { inputUsdPerMillion: 0, outputUsdPerMillion: 0 } } } },
+      providerServiceApiProtocols: {
+        'chat-only': { services: { flights: ['openai-chat-completions'] } },
+        api402: { services: { flights: ['http-402'] } },
+      },
+    };
+    const named = { ...makeDataRequest(), headers: { 'content-type': 'application/json', 'x-antseed-provider': 'chat-only' } };
+    // The caller's mistake, not the seller's: it says nothing of the seller's health.
+    await expect(handler.sendRequest(peer, named)).rejects.toMatchObject({
+      message: 'Provider "chat-only" does not serve the data service "flights" on http-402',
+      code: 'invalid-request',
+      attribution: 'buyer',
+    });
+    expect(getConnection).not.toHaveBeenCalled();
+    expect(getOrCreatePaymentMux).not.toHaveBeenCalled();
   });
 });
 
