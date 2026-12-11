@@ -40,11 +40,12 @@ Three things keep the split honest without trusting the pool operator:
 - Each request carries the buyer's latest signed payment on its channel. A worker serves a channel only while that payment covers its earlier answers there, at most one answer behind, so nobody, the pool operator included, gets more than two unpaid answers out of it.
 - An answer cut off after the buyer started receiving it (cancelled, or the connection dropped) isn't paid, since the buyer can't verify an answer without its end. A worker serves a channel at most two such answers in 30 minutes, so cancelling every answer gets almost no work.
 - Before it counts a payment, the worker reads the pool contract to see what the pool has already settled and paid it on that channel. When a settlement credited the worker less than the buyer signed, the answers that payment covered are owed again until a later payment or settlement pays for them.
-- Each settlement pays the worker its share after the 2% protocol fee and the pool's operator fee (10% by default, 20% at most). Attribution a settlement couldn't cover stays owed and is paid first from the next one. A settlement's unattributed part is held until 7 days after the channel ends before it goes to the pool, so a worker the buyer attributes it to later, even after the pool closed the channel, is still paid, ANTS included.
+- Each settlement pays the worker its share after the 2% protocol fee and the pool's operator fee (10% by default, 20% at most). Attribution a settlement couldn't cover stays owed and is paid first from the next one. A settlement's unattributed part is held until 7 days after the channel ends before it goes to the pool, so the pool's seller can still pay a worker the buyer attributes it to later, even after it closed the channel, ANTS included.
 - Workers keep their account of each channel across restarts.
 
 ### What still takes trust
 
+- Workers rely on the pool's seller to pass on an attribution that arrived after its last settlement. Only the seller can pay a worker from what a channel holds, so a buyer cannot redirect it, and the seller pays only attributions its own checks accepted.
 - The operator decides routing. It can stop sending work to a worker, which then leaves for another pool.
 - The operator picks which workers get each request, and may run workers itself. A worker it runs reads the prompts routed to it. A buyer can restrict which workers it encrypts for. See [The operator picks the workers](/docs/local-ai/privacy#the-operator-picks-the-workers).
 - The machine that answers decrypts the prompt. The Mac app keeps the machine's owner out of the app itself, but this is weaker than a TEE. See [Limits](/docs/local-ai/privacy#limits).

@@ -601,9 +601,9 @@ workers serve requests it never pays for.
   puts the credit still owed in its close authorization too: the seller keeps
   that auth (and keeps it across a restart, even once the channel settled up
   to it) and closes or tops up with it, and the contract pays the tail from
-  what the channel holds. A pool that closed without it can still be made to
-  pay it: anyone holding the auth may submit it with `attributeHeld` during
-  the claim window after the channel ends (see the contract section). What it can credit is the signed amount less
+  what the channel holds. A pool that closed without it can still pay it:
+  the pool's seller submits the auth with `attributeHeld` during the claim
+  window after the channel ends (see the contract section). What it can credit is the signed amount less
   every cost counted before, so a tail never adds up to more than the auth
   signs. If the pool already settled the headroom, the contract pays the
   worker from what that settlement held for a later tail (see the contract
@@ -662,9 +662,11 @@ workers serve requests it never pays for.
   attributed to it settled an older payment and closed without the newer one.
   The worker logs that, with the amount. While the channel still holds
   unattributed proceeds and its claim window is open (`heldReleaseAt`), it
-  adds that the credit can still be claimed with the buyer's signed payment
-  until then (`attributeHeld`, which anyone may submit; the pool's seller node
-  submits the latest auth it holds); the worker sends no transaction itself.
+  adds that the pool's seller can still pay it from those held funds until
+  then (`attributeHeld`, which only the pool's operators may submit; the
+  pool's seller node submits the latest auth it admitted). There is no
+  worker-submitted claim: the worker sends no transaction itself and relies on
+  the seller to pass that auth on.
   Past the window the rest went to the remainder recipient. When the read
   fails, the worker refuses the request with a retryable error rather than
   count attribution the pool may never pay. A pool address with no contract
@@ -963,17 +965,24 @@ pause of its own, `AntseedChannels` has one):
    each part at the net per unit it settled at.
 6. This settlement's own unattributed part (and its net) is held for later
    tails; rounding with no unattributed part left goes to the remainder at
-   once. What a channel holds stays claimable by a buyer-signed tail while
-   the channel is open and for `HELD_CLAIM_WINDOW` (7 days) after it ends:
-   anyone holding a SpendingAuth the buyer signed on the channel can submit
-   it with `attributeHeld(channelId, cumulativeAmount, metadata, buyerSig)`
+   once. While the channel is open and for `HELD_CLAIM_WINDOW` (7 days)
+   after it ends, an operator of the pool can pay a buyer-signed tail from
+   what the channel holds: it submits a SpendingAuth the buyer signed on the
+   channel with `attributeHeld(channelId, cumulativeAmount, metadata, buyerSig)`
    (`attributeHeldFrom(channelsContract, …)` for a Channels contract the
    registry has since replaced). The contract checks the buyer's signature
    itself and pays the tail only from what the channel holds, so the auth's
    amount need not be settleable; it reverts `NothingToClaim` when the tail
-   pays nothing more. This covers an operator that settled an older auth or
-   closed without passing the latest tail on, and a channel at the reserve
-   ceiling, where no auth can advance. `close` starts that window
+   pays nothing more, and `NotOperator` for any other sender. This covers a
+   seller that settled an older auth or closed before the latest tail
+   arrived, and a channel at the reserve ceiling, where no auth can advance.
+   Like `settle`, `close` and `topUp`, it is operator-only because the buyer
+   signs the tail: a buyer could sign one that names an address of its own,
+   so only tails that passed the seller's checks (above: never lower a worker
+   the latest auth credited, only workers whose answers reached the buyer,
+   their sum within the amount) are paid. Workers rely on the pool's seller
+   to submit held attributions; the seller submits only tails its admission
+   accepted. `close` starts that window
    (`HeldReleaseScheduled`); for a channel that ended otherwise (its buyer
    timed it out and withdrew) the first `releaseHeld(channelId)`
    (`releaseHeldFrom(channelsContract, channelId)` for a replaced Channels
