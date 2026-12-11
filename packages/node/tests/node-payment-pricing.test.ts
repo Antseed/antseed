@@ -3357,11 +3357,20 @@ describe('data service seller payments', () => {
     }));
     await refusedWith('long-headers', 'data_response_too_large');
 
-    // The largest answer it relays fits one frame, with the headers a seller adds.
+    // An answer is measured as the codec writes it: its request id and each header's two lengths
+    // count too, so the largest body by its bytes alone is one past the limit.
     const kept = { 'content-type': 'application/json' };
+    const largestBody = (requestId: string) =>
+      new Uint8Array(MAX_DATA_RESPONSE_BYTES - encodeHttpResponse({ requestId, statusCode: 200, headers: kept, body: new Uint8Array(0) }).length);
     vi.mocked(harness.provider.handleRequest).mockImplementationOnce(async request => ({
       requestId: request.requestId, statusCode: 200, headers: kept,
-      body: new Uint8Array(MAX_DATA_RESPONSE_BYTES - 'content-type'.length - kept['content-type'].length),
+      body: new Uint8Array(largestBody(request.requestId).length + 1),
+    }));
+    await refusedWith('one-past', 'data_response_too_large');
+
+    // The largest answer it relays fits one frame, with the headers a seller adds.
+    vi.mocked(harness.provider.handleRequest).mockImplementationOnce(async request => ({
+      requestId: request.requestId, statusCode: 200, headers: kept, body: largestBody(request.requestId),
     }));
     const largest = await harness.send('largest');
     expect(largest.statusCode).toBe(200);

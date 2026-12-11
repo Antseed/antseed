@@ -77,7 +77,7 @@ import {
 } from '@antseed/api-adapter';
 import { parseResponseUsage, type ResponseUsage } from './utils/response-usage.js';
 import { exposedResponseHeaders } from './utils/response-headers.js';
-import { exposedDataResponse, isDataResponseRefusal } from './utils/data-response.js';
+import { exposedDataResponse, type DataRelayResult } from './utils/data-response.js';
 import { ExposedSseStream, exposedJsonBody, type SellerCost } from './utils/response-body.js';
 import { usageForBilling } from '@antseed/buyer-core';
 import { isCanonicalRequestPath, isUnambiguousDataRequestPath } from './proxy/request-path.js';
@@ -1120,7 +1120,7 @@ export class SellerRequestHandler {
       let responseUsage: import('./utils/response-usage.js').ResponseUsage = { inputTokens: 0, outputTokens: 0, freshInputTokens: 0, cachedInputTokens: 0 };
       let billingUsageReport: UnitBillingUsageReportV1 | null = null;
       let unitCostUsdc = 0n;
-      /** The node's own refusal of a data answer it could not relay (`isDataResponseRefusal`). */
+      /** The node's own refusal of a data answer it could not relay (a `refusal` from `exposedDataResponse`). */
       let dataRefusal = false;
       // Hold the channel open for the whole billable span — provider call,
       // spend recording, and NeedAuth — so a buyer-requested close can't land
@@ -1166,7 +1166,15 @@ export class SellerRequestHandler {
           // served free (a free service or the free allowance) costs the buyer nothing, and says so.
           const sellerCost: SellerCost | undefined = unitBillingModel ? undefined
             : isServedFree ? () => 0 : (usage) => tokenCostUsd(usage, requestPricing);
-          let response = await this._executeRequest(provider, request, sellerCost, {
+          // A data call is one buffered request and response, whatever the provider can stream, so the
+          // seller marks and checks the whole answer before the buyer sees any of it. Its headers go
+          // through the filter for data answers, and its body is the provider's own API answer, sent
+          // as is (only decoded): like a video download, it skips the cost rewrite, since a data
+          // API's `usage` or `cost` field is its own data, not the seller's upstream cost.
+          const dataResult: DataRelayResult<SerializedHttpResponse> | null = dataRoute
+            ? await exposedDataResponse(await provider.handleRequest(request))
+            : null;
+          let response = dataResult ? dataResult.response : await this._executeRequest(provider, request, sellerCost, {
             signal: isDownload ? mux.downloadSignal(request.requestId) : undefined,
             onResponseStart: (streamResponseStart) => {
               markFreeAllowance(streamResponseStart.headers, coveredByAllowance);
@@ -1214,7 +1222,7 @@ export class SellerRequestHandler {
           // The node's own refusal of an answer it could not relay (too large, corrupt) is not the
           // API's: it carries no mark, and says nothing of the API's health a buyer could not cause.
           const dataCall = dataRoute !== null;
-          dataRefusal = dataCall && isDataResponseRefusal(response);
+          dataRefusal = dataResult?.kind === 'refusal';
           if (dataCall && !dataRefusal) response = { ...response, headers: markDataProviderResponse(response.headers) };
           const upstreamError = statusCode >= 400 ? new TextDecoder().decode(upstreamBody.slice(0, 2_000)) : '';
           // A data API's 4xx says nothing the node can act on about the seller's account or health:
@@ -2142,12 +2150,6 @@ export class SellerRequestHandler {
     streamCallbacks?: ProviderStreamCallbacks,
     isDownload = false,
   ): Promise<SerializedHttpResponse> {
-    // A data call is one buffered request and response, whatever the provider can stream, so the
-    // seller marks and checks the whole answer before the buyer sees any of it. Its headers go
-    // through the same filter as every answer, but its body is the provider's own API answer and
-    // reaches the buyer as sent (only decoded): like a video download, it skips the cost rewrite,
-    // since a data API's `usage` or `cost` field is its own data, not the seller's upstream cost.
-    if (dataServiceRoute(request)) return exposedDataResponse(await provider.handleRequest(request));
     // Every provider's response goes through here, so no plugin can expose its
     // upstream's own headers or costs: the body's cost is the seller's price.
     const withHeaders = (response: SerializedHttpResponse): SerializedHttpResponse =>
