@@ -40,6 +40,22 @@ const defaultContext = {
 }
 
 describe('scoreCandidates', () => {
+  it('ranks by priceForScoring when given, not by the token offer', () => {
+    const cheapPerCall = makePeer({ peerId: makePeerId('1') })
+    const dearPerCall = makePeer({ peerId: makePeerId('2') })
+    // Both charge no tokens; only the price per call tells them apart.
+    const zero = { inputUsdPerMillion: 0, outputUsdPerMillion: 0 }
+    const result = scoreCandidates(
+      [
+        { peer: dearPerCall, provider: 'api402', providerRank: 0, offer: zero, priceForScoring: 0.009, metrics: defaultMetrics },
+        { peer: cheapPerCall, provider: 'api402', providerRank: 0, offer: zero, priceForScoring: 0.005, metrics: defaultMetrics },
+      ],
+      defaultContext,
+    )
+    expect(result.map((c) => c.peer.peerId)).toEqual([cheapPerCall.peerId, dearPerCall.peerId])
+    expect(result[0]!.score).toBeGreaterThan(result[1]!.score + DEFAULT_WEIGHTS.price / 2)
+  })
+
   it('returns correct score ordering — cheaper peer ranks higher', () => {
     const cheapPeer = makePeer({ peerId: makePeerId('1') })
     const expensivePeer = makePeer({ peerId: makePeerId('2') })

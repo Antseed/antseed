@@ -99,6 +99,8 @@ export class LocalRouter implements Router {
       peer: PeerInfo;
       provider: string;
       offer: TokenPricingUsdPerMillion;
+      /** A data call's USD per request, which it is ranked by. */
+      usdPerRequest?: number;
     }[] = [];
 
     for (const peer of peers) {
@@ -121,17 +123,23 @@ export class LocalRouter implements Router {
         continue;
       }
 
-      // Pricing filter: a data call is scored by its price per call, the only price it pays.
-      const offer = isDataServiceProtocol(routeProtocol)
-        ? this._dataCallOffer(peer, provider, requestedService)
-        : this._resolvePeerOfferPrice(peer, provider, requestedService);
+      // Pricing filter: a data call is scored by its price per call, the only price it pays, and
+      // charges no tokens. The caps are per million tokens: they do not judge a data call.
+      if (isDataServiceProtocol(routeProtocol)) {
+        const usdPerRequest = this._dataCallPrice(peer, provider, requestedService);
+        if (usdPerRequest === null) {
+          continue;
+        }
+        candidates.push({ peer, provider, offer: { inputUsdPerMillion: 0, outputUsdPerMillion: 0 }, usdPerRequest });
+        continue;
+      }
+      const offer = this._resolvePeerOfferPrice(peer, provider, requestedService);
       if (!offer) {
         continue;
       }
 
-      // The caps are per million tokens: they do not judge a data call, which is priced per request.
       const max = this._resolveBuyerMaxPrice(provider, requestedService);
-      if (!isDataServiceProtocol(routeProtocol) && this._maxPriceRejection(offer, max) !== null) {
+      if (this._maxPriceRejection(offer, max) !== null) {
         continue;
       }
 
@@ -150,6 +158,7 @@ export class LocalRouter implements Router {
       provider: c.provider,
       providerRank: 0,
       offer: c.offer,
+      ...(c.usdPerRequest !== undefined ? { priceForScoring: c.usdPerRequest } : {}),
       metrics: this._metrics.getMetrics(c.peer.peerId),
     }));
 
@@ -323,14 +332,10 @@ export class LocalRouter implements Router {
     return options?.automatic ? null : candidates[0] ?? null;
   }
 
-  /**
-   * A data service's price per call, in the place the scorer compares prices: it ranks candidates
-   * by `inputUsdPerMillion`, and a data call charges no tokens. Null without a valid price.
-   */
-  private _dataCallOffer(peer: PeerInfo, provider: string, service: string | null): TokenPricingUsdPerMillion | null {
+  /** A data service's price per call (USD per request), or null without a valid price. */
+  private _dataCallPrice(peer: PeerInfo, provider: string, service: string | null): number | null {
     const model = service ? peer.providerServiceUnitBillingModels?.[provider]?.services?.[service]?.['http-402'] : undefined;
-    const price = nodeDataServices.dataServiceUsdPerRequest?.(model) ?? null;
-    return price === null ? null : { inputUsdPerMillion: price, outputUsdPerMillion: 0 };
+    return nodeDataServices.dataServiceUsdPerRequest?.(model) ?? null;
   }
 
   private _resolvePeerOfferPrice(
