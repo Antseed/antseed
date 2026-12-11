@@ -106,6 +106,23 @@ final class RewardsTests: XCTestCase {
         XCTAssertEqual(releaseAt, 1_800_000_000)
     }
 
+    func testReadsThePayoutNonceAndRefusesAMalformedAnswer() async throws {
+        let worker = worker
+        StubPoolRPC.on("payoutNonce(address)") { arguments in StubPoolRPC.word(arguments.hasSuffix(String(worker.dropFirst(2))) ? 3 : 0) }
+        let nonce = try await chain().payoutNonce(worker: worker, pool: pool)
+        XCTAssertEqual(nonce, 3)
+        // An empty or short answer is no nonce: it never reads as 0.
+        for answer in ["", "03", String(repeating: "0", count: 62) + "03" + "00"] {
+            StubPoolRPC.on("payoutNonce(address)") { _ in answer }
+            do {
+                _ = try await chain().payoutNonce(worker: worker, pool: pool)
+                XCTFail("read \(answer.count / 2) bytes as a nonce")
+            } catch {
+                XCTAssertTrue(error.localizedDescription.contains("Malformed payoutNonce"), error.localizedDescription)
+            }
+        }
+    }
+
     func testCountsAndPullsWhatThePoolOwesAnOperatorFeeWalletWithNoWeight() async throws {
         let wallet = wallet
         StubPoolRPC.on("operatorFeeRecipient()") { _ in StubPoolRPC.word(address: wallet) }

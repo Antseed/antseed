@@ -210,7 +210,8 @@ struct Chain {
     /// The nonce the next payout authorization for `worker` must carry.
     func payoutNonce(worker: String, pool: String) async throws -> UInt64 {
         let word = try await ethCall(to: pool, data: Self.selector("payoutNonce(address)") + Self.addressWord(worker))
-        return word.suffix(8).reduce(UInt64(0)) { ($0 << 8) | UInt64($1) }
+        guard word.count == 32 else { throw Failure.rpc("Malformed payoutNonce answer") }
+        return WorkerPayment.saturating([UInt8](word))
     }
 
     static func addressWord(_ address: String) throws -> Data {
