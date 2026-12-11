@@ -79,9 +79,27 @@ const DEFAULT_MAX_WAITING = 64;
 /** Shorter answers say little about decode speed: a few tokens that arrive in one burst read as instant. */
 const MIN_SPEED_TOKENS = 32;
 const MIN_SPEED_STREAM_MS = 100;
-const AT_CAPACITY = 'at capacity';
-/** A worker finishing its requests before it reconnects to renew its certificate: back in seconds, with the same key. */
-const RENEWING = 'reconnecting to renew its key certificate';
+/**
+ * How long the pool waits for the seller's word that a completed answer's end
+ * reached its buyer; without it by then, the worker is told it did not.
+ */
+const DELIVERY_DECISION_MS = 2 * 60_000;
+/** Attested-worker counts are kept as the peak of each of this many slices of one re-attestation round. */
+const ATTESTED_BUCKETS = 32;
+/**
+ * Why a worker can't take a request now: no free slot (`capacity`), finishing
+ * its requests before it reconnects to renew its certificate (`renewing`), or
+ * anything else. Routing reads `kind`; `message` is for diagnostics only.
+ */
+interface Unavailable {
+  kind: 'capacity' | 'renewing' | 'unavailable';
+  message: string;
+}
+
+const AT_CAPACITY: Unavailable = { kind: 'capacity', message: 'at capacity' };
+/** Back in seconds, with the same key. */
+const RENEWING: Unavailable = { kind: 'renewing', message: 'reconnecting to renew its key certificate' };
+
 /** Assignments count toward a worker's load for this long, so new buyers spread out. */
 const ASSIGNMENT_WEIGHT_MS = 10 * 60_000;
 /** Attested workers re-attest this often, and have this long to answer. */
@@ -162,6 +180,14 @@ export interface ColonyPoolOptions {
   log?: (line: string) => void;
 }
 
+/**
+ * Says whether a buyer's completed answer reached the buyer: its end left the
+ * seller on the buyer's connection (true), or that connection closed first
+ * (false). Only then does the pool tell the worker the answer is owed
+ * (`delivered`) or not (`cancel`). Later calls are ignored.
+ */
+export type DeliveryDecision = (delivered: boolean) => void;
+
 export interface DispatchHandlers {
   onStart(status: number, headers: Record<string, string>): void;
   /**
@@ -171,7 +197,13 @@ export interface DispatchHandlers {
    * keep flowing.
    */
   onChunk(data: Uint8Array): void | Promise<void>;
-  onEnd(): void;
+  /**
+   * The worker ended the response and the buyer's connection took all of it.
+   * A buyer dispatch's caller must then call `delivered` once it knows whether
+   * the answer's end reached the buyer; unanswered after DELIVERY_DECISION_MS,
+   * the worker is told it did not.
+   */
+  onEnd(delivered: DeliveryDecision): void;
   onError(error: Error): void;
   /** The request went to `worker` under the pool's `dispatchId` (once per failover attempt). */
   onAttempt?(worker: string, dispatchId: string): void;
@@ -219,17 +251,17 @@ export class RequestTooLargeError extends Error {
   }
 }
 
-/** The `request` frame that carries `req` to a worker under `id`, with its body already encoded. */
-function requestFrame(req: DispatchRequest, id: string, body: string): RequestFrame {
-  return { t: 'request', id, method: req.method, path: req.path, headers: req.headers, body };
+/** The `request` frame that carries `req` to a worker under `id`, with its body already encoded; `check` marks one of the pool's own. */
+function requestFrame(req: DispatchRequest, id: string, body: string, check = false): RequestFrame {
+  return { t: 'request', id, method: req.method, path: req.path, headers: req.headers, body, ...(check ? { check: true as const } : {}) };
 }
 
 /** A dispatch ID's width (randomUUID), for sizing a request frame before it has one. */
 const DISPATCH_ID_WIDTH = '00000000-0000-0000-0000-000000000000';
 
 /** Bytes of the `request` frame that carries `req` (the body goes base64, so 4/3 of its size). */
-export function requestFrameBytes(req: DispatchRequest): number {
-  return Buffer.byteLength(JSON.stringify(requestFrame(req, DISPATCH_ID_WIDTH, ''))) + Math.ceil(req.body.byteLength / 3) * 4;
+export function requestFrameBytes(req: DispatchRequest, check = false): number {
+  return Buffer.byteLength(JSON.stringify(requestFrame(req, DISPATCH_ID_WIDTH, '', check))) + Math.ceil(req.body.byteLength / 3) * 4;
 }
 
 export class WorkerBusyError extends Error {
@@ -250,7 +282,7 @@ interface InFlight {
   started: boolean;
   /** The worker said it took the request (`accepted`), or started answering. */
   accepted: boolean;
-  /** A buyer dispatch: its outcome counts toward the worker's rank. */
+  /** A buyer dispatch: its outcome counts toward the worker's rank, and the worker hears whether its answer reached the buyer. */
   ranked: boolean;
   /** Re-arms `timer` with the first-byte deadline, once the worker accepted. */
   accept: () => void;
@@ -329,6 +361,12 @@ interface ConnectedWorker {
   /** Offered services that passed the join check (all of them when verification is off). */
   verified: Set<string>;
   inflight: Map<string, InFlight>;
+  /**
+   * Buyer answers the worker ended and the buyer's connection took, waiting on
+   * the seller's word that their end reached the buyer: dispatch ID → when the
+   * pool gives up waiting. A renewal close waits for them too.
+   */
+  undecided: Map<string, NodeJS.Timeout>;
   /** Timing of recently finished requests, kept until the charge hook reads it. */
   finished: Map<string, RequestTiming>;
   /** Join checks run one at a time, each in a free slot, so they never exceed the worker's capacity. */
@@ -398,8 +436,10 @@ export class ColonyPool {
   private waking = false;
   private pingTimer: NodeJS.Timeout | null = null;
   private lastServices = '';
-  /** Recent counts of workers with a valid attestation, for noteAttested. */
-  private attestedCounts: Array<{ at: number; count: number }> = [];
+  /** The most workers with a valid attestation in each recent time slice, oldest first (at most ATTESTED_BUCKETS), for noteAttested. */
+  private attestedPeaks: Array<{ slice: number; peak: number }> = [];
+  /** The count of workers with a valid attestation as of the last change. */
+  private attestedCount = 0;
   private attestedDropWarnedAt = 0;
 
   /** The share workers are told when they join, when it changes on-chain (see share.ts). */
@@ -589,7 +629,7 @@ export class ColonyPool {
           handlers.onStart(status, headers);
         },
         onChunk: (data) => handlers.onChunk(data),
-        onEnd: () => handlers.onEnd(),
+        onEnd: (delivered) => handlers.onEnd(delivered),
         onError: (error) => {
           // Nothing reached the buyer yet: the next recipient can still answer.
           if (started || signal?.aborted) {
@@ -609,7 +649,7 @@ export class ColonyPool {
   private freeElsewhere(set: readonly string[], service: string): boolean {
     const now = Date.now();
     for (const [address, worker] of this.workers) {
-      if (!set.includes(address) && this.unavailableReason(worker, service, now) === null) return true;
+      if (!set.includes(address) && this.unavailable(worker, service, now) === null) return true;
     }
     return false;
   }
@@ -617,7 +657,7 @@ export class ColonyPool {
   /** Whether a recipient not tried yet is only busy: it serves `service`, with no free slot now (or is renewing). */
   private anyBusy(set: readonly string[], service: string, tried: ReadonlySet<string>): boolean {
     const now = Date.now();
-    return set.some((address) => !tried.has(address) && onlyBusy(this.unavailableReason(this.workers.get(address), service, now, address)));
+    return set.some((address) => !tried.has(address) && onlyBusy(this.unavailable(this.workers.get(address), service, now, address)));
   }
 
   /** Call `retry` when a slot frees (or a worker changes), `busy` at `until` or when too many wait, `aborted` when the buyer leaves. */
@@ -654,9 +694,9 @@ export class ColonyPool {
     for (const address of set) {
       if (tried.has(address)) continue;
       const worker = this.workers.get(address);
-      const reason = this.unavailableReason(worker, service, now, address);
+      const reason = this.unavailable(worker, service, now, address);
       if (reason) {
-        if (!onlyBusy(reason) && !failures.some((f) => f.startsWith(`Worker ${address} `))) failures.push(`Worker ${address} ${reason}`);
+        if (!onlyBusy(reason) && !failures.some((f) => f.startsWith(`Worker ${address} `))) failures.push(`Worker ${address} ${reason.message}`);
         continue;
       }
       candidates.push(worker!);
@@ -665,17 +705,18 @@ export class ColonyPool {
   }
 
   /** Why `worker` can't take a request for `service` now, in order of precedence; null when it can. */
-  private unavailableReason(worker: ConnectedWorker | undefined, service: string, now: number, address = worker?.address): string | null {
+  private unavailable(worker: ConnectedWorker | undefined, service: string, now: number, address = worker?.address): Unavailable | null {
+    const refused = (message: string): Unavailable => ({ kind: 'unavailable', message });
     if (!worker) {
       const until = address ? this.reconnecting.get(address) : undefined;
       if (until !== undefined && now < until) return RENEWING;
-      return 'not connected';
+      return refused('not connected');
     }
-    if (!worker.verified.has(service) || !this.routable(worker)) return `not serving ${service}`;
+    if (!worker.verified.has(service) || !this.routable(worker)) return refused(`not serving ${service}`);
     const unattested = this.unattestedModel(worker, service);
-    if (unattested) return unattested;
-    if (this.priority(worker.address) === 0) return 'the operator routes nothing to it';
-    if (now < worker.rank.benchedUntil) return 'benched after failing to answer';
+    if (unattested) return refused(unattested);
+    if (this.priority(worker.address) === 0) return refused('the operator routes nothing to it');
+    if (now < worker.rank.benchedUntil) return refused('benched after failing to answer');
     if (worker.renewing) return RENEWING;
     if (worker.inflight.size >= worker.maxConcurrency) return AT_CAPACITY;
     return null;
@@ -684,7 +725,8 @@ export class ColonyPool {
   /**
    * Run a request of the pool's own (a health probe or join check) on a
    * worker for `service`: the pool seals it like a buyer would, without a
-   * buyer binding, so workers cap it as a check.
+   * buyer binding, and marks its frame as a check, so workers cap it as one.
+   * Only this path marks a check: a buyer's request never takes it.
    */
   async probe(service: string, body: Uint8Array, requestId: string, path = '/v1/chat/completions', worker = this.pickWorker(service)): Promise<PlainResponse> {
     if (!worker) throw new NoWorkerAvailableError(service, { busy: this.busyFor(service) });
@@ -694,7 +736,7 @@ export class ColonyPool {
   private async sealedRoundTrip(worker: ConnectedWorker, body: Uint8Array, requestId: string, path: string, timeoutMs: number): Promise<PlainResponse> {
     const sealed = await sealRequest({ body, worker: worker.address, workerKey: worker.certificate.key, route: { method: 'POST', path } });
     const req: DispatchRequest = { requestId, method: 'POST', path, headers: { 'content-type': 'application/json' }, body: sealed.body };
-    const bytes = requestFrameBytes(req);
+    const bytes = requestFrameBytes(req, true);
     if (bytes > MAX_FRAME_BYTES) throw new RequestTooLargeError(bytes, MAX_FRAME_BYTES);
     return new Promise((resolve, reject) => {
       let status = 0;
@@ -714,14 +756,14 @@ export class ColonyPool {
           }
         },
         onError: reject,
-      }, undefined, { firstByteTimeoutMs: timeoutMs, maxBytes: MAX_CHECK_RESPONSE_BYTES });
+      }, undefined, { firstByteTimeoutMs: timeoutMs, maxBytes: MAX_CHECK_RESPONSE_BYTES, check: true });
     });
   }
 
   /** Whether a worker serves `service` but can't take a request now only for a while (no free slot, or renewing). */
   private busyFor(service: string): boolean {
     const now = Date.now();
-    return [...this.workers.values()].some((worker) => onlyBusy(this.unavailableReason(worker, service, now)));
+    return [...this.workers.values()].some((worker) => onlyBusy(this.unavailable(worker, service, now)));
   }
 
   /** Fold one finished request's decode speed into the worker's average. */
@@ -765,8 +807,8 @@ export class ColonyPool {
     const now = Date.now();
     const candidates: ConnectedWorker[] = [];
     for (const worker of this.workers.values()) {
-      const reason = this.unavailableReason(worker, service, now);
-      if (reason !== null && !(busyToo && reason === AT_CAPACITY)) continue;
+      const reason = this.unavailable(worker, service, now);
+      if (reason !== null && !(busyToo && reason.kind === 'capacity')) continue;
       worker.assignedAt = worker.assignedAt.filter((at) => now - at < ASSIGNMENT_WEIGHT_MS);
       candidates.push(worker);
     }
@@ -815,7 +857,7 @@ export class ColonyPool {
     req: DispatchRequest,
     handlers: DispatchHandlers,
     signal?: AbortSignal,
-    opts: { firstByteTimeoutMs?: number; maxBytes?: number; ranked?: boolean } = {},
+    opts: { firstByteTimeoutMs?: number; maxBytes?: number; ranked?: boolean; check?: boolean } = {},
   ): string {
     if (signal?.aborted) {
       handlers.onError(new Error('Request aborted'));
@@ -870,7 +912,7 @@ export class ColonyPool {
     // A new request waits on no buyer: a connection paused for slow buyers is read again.
     this.updatePaused(worker);
     signal?.addEventListener('abort', onAbort, { once: true });
-    sendFrame(worker.ws, requestFrame(req, dispatchId, encodeBody(req.body)));
+    sendFrame(worker.ws, requestFrame(req, dispatchId, encodeBody(req.body), opts.check));
     return dispatchId;
   }
 
@@ -950,16 +992,43 @@ export class ColonyPool {
     });
   }
 
-  /** A response the worker ended and the buyer took whole: tell the worker it is owed, rank it, keep its timing, and tell the caller. */
+  /**
+   * A response the worker ended and the buyer's connection took whole: rank it,
+   * keep its timing, and tell the caller. A buyer's answer is owed only once
+   * its end reaches the buyer, so the worker hears `delivered` or `cancel` when
+   * the caller says which (awaitDelivery).
+   */
   private complete(worker: ConnectedWorker, dispatchId: string, entry: InFlight): void {
+    // Before finish(): a renewing worker's connection stays open for the decision.
+    const delivered = entry.ranked ? this.awaitDelivery(worker, dispatchId) : () => {};
     this.finish(worker, dispatchId);
-    sendFrame(worker.ws, { t: 'delivered', id: dispatchId });
     this.recordAnswer(worker, entry);
     // Paid requests are charged right after they end; free ones never read this.
     const timing = { startedAt: entry.startedAt, firstByteAt: entry.firstByteAt, endedAt: entry.endedAt ?? Date.now(), streamed: entry.streamed };
     worker.finished.set(dispatchId, timing);
     setTimeout(() => { if (worker.finished.get(dispatchId) === timing) worker.finished.delete(dispatchId); }, 60_000).unref();
-    entry.handlers.onEnd();
+    entry.handlers.onEnd(delivered);
+  }
+
+  /**
+   * Hold the worker's word on `dispatchId` until the caller says whether its
+   * end reached the buyer, then send it (`delivered` or `cancel`); without
+   * that word in DELIVERY_DECISION_MS, `cancel`.
+   */
+  private awaitDelivery(worker: ConnectedWorker, dispatchId: string): DeliveryDecision {
+    const decide = (delivered: boolean): void => {
+      const timer = worker.undecided.get(dispatchId);
+      if (!timer) return;
+      clearTimeout(timer);
+      worker.undecided.delete(dispatchId);
+      sendFrame(worker.ws, delivered ? { t: 'delivered', id: dispatchId } : { t: 'cancel', id: dispatchId });
+      // Sent before a renewal close, which waits for it.
+      this.closeIfDrained(worker);
+    };
+    const timer = setTimeout(() => decide(false), DELIVERY_DECISION_MS);
+    timer.unref();
+    worker.undecided.set(dispatchId, timer);
+    return decide;
   }
 
   private finish(worker: ConnectedWorker, dispatchId: string): void {
@@ -968,9 +1037,16 @@ export class ColonyPool {
     entry?.release();
     worker.inflight.delete(dispatchId);
     this.updatePaused(worker);
-    // Still connected (drop() fails what a gone worker had, and must not take that for a renewal).
-    if (worker.renewing && worker.inflight.size === 0 && this.workers.get(worker.address) === worker) this.closeToRenew(worker);
+    this.closeIfDrained(worker);
     this.wakeWaiting();
+  }
+
+  /** Close a renewing worker's connection once nothing is in flight on it and no delivery word is still to be sent. */
+  private closeIfDrained(worker: ConnectedWorker): void {
+    // Still connected (drop() fails what a gone worker had, and must not take that for a renewal).
+    if (worker.renewing && worker.inflight.size === 0 && worker.undecided.size === 0 && this.workers.get(worker.address) === worker) {
+      this.closeToRenew(worker);
+    }
   }
 
   private accept(ws: WebSocket): void {
@@ -1098,6 +1174,7 @@ export class ColonyPool {
       offered: new Set(),
       verified: new Set(),
       inflight: new Map(),
+      undecided: new Map(),
       finished: new Map(),
       checks: Promise.resolve(),
       assignedAt: [],
@@ -1138,15 +1215,17 @@ export class ColonyPool {
     if (this.workers.get(worker.address) !== worker || worker.renewing) return;
     worker.renewing = true;
     worker.renewTimer = null;
-    if (worker.inflight.size === 0) {
+    // Requests in flight, and answers whose delivery word the worker has yet to hear.
+    const pending = (): number => worker.inflight.size + worker.undecided.size;
+    if (pending() === 0) {
       this.log(`worker ${worker.address}'s key certificate expires soon; reconnecting it to renew`);
       this.closeToRenew(worker);
       return;
     }
     const drainMs = Math.max(0, Math.min(RENEW_DRAIN_MAX_MS, worker.certificate.expires * 1000 - Date.now() - RENEW_DRAIN_SAFETY_MS));
-    this.log(`worker ${worker.address}'s key certificate expires soon; reconnecting it to renew once its ${worker.inflight.size} request(s) finish (at most ${Math.round(drainMs / 1000)}s)`);
+    this.log(`worker ${worker.address}'s key certificate expires soon; reconnecting it to renew once its ${pending()} request(s) finish (at most ${Math.round(drainMs / 1000)}s)`);
     worker.renewTimer = setTimeout(() => {
-      this.log(`worker ${worker.address} still has ${worker.inflight.size} request(s) after ${Math.round(drainMs / 1000)}s; reconnecting it to renew anyway`);
+      this.log(`worker ${worker.address} still has ${pending()} request(s) after ${Math.round(drainMs / 1000)}s; reconnecting it to renew anyway`);
       this.closeToRenew(worker);
     }, drainMs);
     worker.renewTimer.unref();
@@ -1473,6 +1552,9 @@ export class ColonyPool {
   }
 
   private drop(worker: ConnectedWorker): void {
+    // The worker counts an answer it heard nothing more about as cut off when its connection closes.
+    for (const timer of worker.undecided.values()) clearTimeout(timer);
+    worker.undecided.clear();
     if (worker.attestTimer) clearTimeout(worker.attestTimer);
     if (worker.deviceTimer) clearTimeout(worker.deviceTimer);
     if (worker.renewTimer) clearTimeout(worker.renewTimer);
@@ -1512,11 +1594,21 @@ export class ColonyPool {
    */
   private noteAttested(): void {
     const now = Date.now();
-    const count = [...this.workers.values()].filter((worker) => worker.attestation !== null).length;
+    let count = 0;
+    for (const worker of this.workers.values()) if (worker.attestation !== null) count++;
     const windowMs = (this.opts.attestationIntervalMs ?? ATTESTATION_INTERVAL_MS) + ATTESTATION_REPLY_MS;
-    this.attestedCounts = this.attestedCounts.filter((entry) => now - entry.at <= windowMs);
-    const peak = Math.max(count, ...this.attestedCounts.map((entry) => entry.count));
-    this.attestedCounts.push({ at: now, count });
+    // A fixed number of time slices, each keeping its peak: bounded however often workers come and go.
+    const slice = Math.floor(now / Math.max(1, Math.ceil(windowMs / ATTESTED_BUCKETS)));
+    while (this.attestedPeaks.length > 0 && this.attestedPeaks[0]!.slice <= slice - ATTESTED_BUCKETS) this.attestedPeaks.shift();
+    // The previous count held until now, so it is in the window too.
+    let peak = Math.max(count, this.attestedCount);
+    for (const entry of this.attestedPeaks) if (entry.peak > peak) peak = entry.peak;
+    if (count !== this.attestedCount) {
+      const last = this.attestedPeaks.at(-1);
+      if (last?.slice === slice) last.peak = Math.max(last.peak, this.attestedCount);
+      else this.attestedPeaks.push({ slice, peak: this.attestedCount });
+      this.attestedCount = count;
+    }
     if (peak >= 2 && count * 2 <= peak && now - this.attestedDropWarnedAt > windowMs) {
       this.attestedDropWarnedAt = now;
       this.log(`WARNING: attested workers fell from ${peak} to ${count} within ${Math.round(windowMs / 1000)}s; check the pool's clock, the latest worker release${this.opts.deviceAttestor ? ' and the MDM' : ''}`);
@@ -1536,8 +1628,8 @@ export class ColonyPool {
 }
 
 /** A recipient that can't take a request now only for a while (no free slot, or renewing): requests wait for it. */
-function onlyBusy(reason: string | null): boolean {
-  return reason === AT_CAPACITY || reason === RENEWING;
+function onlyBusy(reason: Unavailable | null): boolean {
+  return reason?.kind === 'capacity' || reason?.kind === 'renewing';
 }
 
 /** Whether a join check's completion answers "ready", give or take case, quotes, punctuation and a reasoning block. */

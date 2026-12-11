@@ -237,7 +237,7 @@ describe('colony pool', () => {
     poolUrl = `ws://127.0.0.1:${port}`;
   }
 
-  function startWorker(opts: { key?: string; encryptionKey?: WorkerEncryptionKey; channelVerifier?: ChannelVerifier; channelWaitMs?: number; attester?: WorkerAttester; models?: Record<string, string>; paused?: boolean; bind?: boolean; ledgerStore?: WorkerLedgerStore } = {}): PoolWorker {
+  function startWorker(opts: { key?: string; encryptionKey?: WorkerEncryptionKey; channelVerifier?: ChannelVerifier; channelWaitMs?: number; attester?: WorkerAttester; models?: Record<string, string>; paused?: boolean; bind?: boolean; ledgerStore?: WorkerLedgerStore; checksPerHour?: number } = {}): PoolWorker {
     const worker = new PoolWorker({
       poolUrl,
       baseUrl: upstream.url,
@@ -251,6 +251,7 @@ describe('colony pool', () => {
       ...(opts.attester ? { attester: opts.attester } : {}),
       ...(opts.models ? { models: opts.models } : {}),
       ...(opts.ledgerStore ? { ledgerStore: opts.ledgerStore } : {}),
+      ...(opts.checksPerHour !== undefined ? { checksPerHour: opts.checksPerHour } : {}),
     });
     workers.push(worker);
     // Each test Mac is bound to the latest worker started, unless a test says otherwise.
@@ -269,14 +270,14 @@ describe('colony pool', () => {
   }
 
   /** What the buyer's node does: assign, check the certificate, seal with a channel binding. */
-  async function buyerSeal(requestId: string, stream: boolean, signer = buyer) {
+  async function buyerSeal(requestId: string, stream: boolean, signer = buyer, channel = CHANNEL) {
     const certificate = await assign();
     expect(verifyWorkerKeyCertificate(certificate, SELLER)).toBe(true);
     const sealed = await sealRequest({
       body: plainRequest(requestId, stream).body,
       worker: certificate.worker,
       workerKey: certificate.key,
-      buyer: { address: signer.address, channel: CHANNEL, signMessage: (m) => signer.signMessage(m) },
+      buyer: { address: signer.address, channel, signMessage: (m) => signer.signMessage(m) },
     });
     return { certificate, sealed, request: { ...plainRequest(requestId, stream), body: sealed.body } };
   }
@@ -599,12 +600,14 @@ describe('colony pool', () => {
     expect(chunks).toBeGreaterThan(1);
   });
 
-  it('tells the worker an answer is owed only once the buyer took it whole, and cut off when the buyer leaves mid-drain', async () => {
+  it('tells the worker an answer is owed only once the seller sent its end to the buyer, and cut off when the buyer leaves first', async () => {
     await setup();
     let saved: WorkerLedgerSnapshot | null = null;
     startWorker({ ledgerStore: { load: () => null, save: (snapshot) => { saved = structuredClone(snapshot); } } });
     await waitFor(() => provider.services.includes(SERVICE));
-    const account = () => saved?.channels[CHANNEL.toLowerCase()];
+    const account = (channel = CHANNEL) => saved?.channels[channel.toLowerCase()];
+    // Each case on a channel of its own: a channel gets only a few cut-off answers.
+    const channels = ['01', '02', '03'].map((byte) => `0x${byte.repeat(32)}`);
     // The worker sends its whole answer, the buyer's write stays pending, and the buyer disconnects.
     const { request } = await buyerSeal('req-gone', true);
     const gone = new AbortController();
@@ -621,10 +624,28 @@ describe('colony pool', () => {
     await streaming;
     await waitFor(() => (account()?.interrupted ?? []).length === 1);
     expect(account()!.owed).toEqual([]);
-    // One the buyer takes whole is owed.
-    const next = await buyerSeal('req-taken', true);
+
+    // The pool takes the whole answer, end included, but the buyer leaves before the seller writes that end.
+    for (const [i, stream] of [true, false].entries()) {
+      const channel = channels[i]!;
+      const cut = await buyerSeal(`req-cut-${stream}`, stream, buyer, channel);
+      const answered = await provider.handleRequestStream(cut.request, { onResponseStart: () => {}, onResponseChunk: () => {} });
+      expect(answered.statusCode).toBe(200);
+      await sleep(200);
+      // Not owed yet: the seller has not said the end reached the buyer.
+      expect(account(channel)?.owed ?? []).toEqual([]);
+      provider.onResponseDelivered(cut.request, false);
+      await waitFor(() => (account(channel)?.interrupted ?? []).length === 1);
+      expect(account(channel)!.owed).toEqual([]);
+    }
+
+    // One whose end the seller sent on is owed; a second word about it changes nothing.
+    const next = await buyerSeal('req-taken', true, buyer, channels[2]);
     expect((await provider.handleRequestStream(next.request, { onResponseStart: () => {}, onResponseChunk: () => {} })).statusCode).toBe(200);
-    await waitFor(() => (account()?.owed ?? []).length === 1);
+    provider.onResponseDelivered(next.request, true);
+    provider.onResponseDelivered(next.request, false);
+    await waitFor(() => (account(channels[2])?.owed ?? []).length === 1);
+    expect(account(channels[2])!.interrupted).toEqual([]);
   });
 
   it('keeps answering other buyers on a worker while one buyer\'s connection is behind', async () => {
@@ -698,17 +719,37 @@ describe('colony pool', () => {
     expect(assignResponse.statusCode).toBe(503);
   });
 
-  it('caps unbound requests as checks', async () => {
+  it('keeps buyer traffic out of the check allowance: a buyer request without a channel binding is refused, not run as a check', async () => {
     await setup({ verifyOnJoin: false });
-    startWorker();
+    // One check an hour: a buyer request taking it would leave the pool's health probe none.
+    startWorker({ checksPerHour: 1 });
     await waitFor(() => provider.services.includes(SERVICE));
     const certificate = await assign();
-    const sealed = await sealRequest({
-      body: enc({ model: SERVICE, max_tokens: 4000, messages: [{ role: 'user', content: 'write a novel' }] }),
-      worker: certificate.worker,
-      workerKey: certificate.key,
+    const unbound = async (id: string) => ({
+      ...plainRequest(id, false),
+      body: (await sealRequest({
+        body: enc({ model: SERVICE, max_tokens: 4000, messages: [{ role: 'user', content: 'write a novel' }] }),
+        worker: certificate.worker,
+        workerKey: certificate.key,
+      })).body,
     });
-    await provider.handleRequest({ ...plainRequest('unbound', false), body: sealed.body });
+    const requests = upstream.requests.length;
+    // The seller's provider refuses it before any worker sees it.
+    const refused = await provider.handleRequest(await unbound('unbound'));
+    expect(refused.statusCode).toBe(428);
+    expect(JSON.parse(dec(refused.body)).error.code).toBe('channel_binding_required');
+    // And a worker refuses one that reaches it anyway, since only the pool's own frames are checks.
+    for (const id of ['forwarded-1', 'forwarded-2']) {
+      const forwarded = await unbound(id);
+      const failed = await new Promise<Error>((resolve) => {
+        pool.dispatch([certificate.worker], SERVICE, forwarded, { onStart: () => {}, onChunk: () => {}, onEnd: () => {}, onError: resolve });
+      });
+      expect(failed.message).toMatch(/bound to a payment channel/);
+    }
+    expect(upstream.requests).toHaveLength(requests);
+    // The pool's own probe still has the allowance, capped as a check.
+    const probe = await provider.handleHealthProbe({ ...plainRequest('health-1', false), body: enc({ model: SERVICE, max_tokens: 4000, messages: [] }) });
+    expect(probe.statusCode).toBe(200);
     expect(upstream.requests.at(-1)!.body['max_tokens']).toBe(16);
   });
 
@@ -926,6 +967,28 @@ describe('colony pool', () => {
     expect(provider.services).toContain(SERVICE);
     expect(logs.some((line) => /attested workers fell from 2 to (0|1)/.test(line))).toBe(true);
     expect(logs.filter((line) => line.includes('keeps serving without its attestation label')).length).toBeGreaterThanOrEqual(2);
+  });
+
+  it('keeps attestation telemetry bounded however often workers come and go, and still warns when half of them drop', () => {
+    vi.useFakeTimers({ toFake: ['Date'] });
+    pool = new ColonyPool({ poolId: 'telemetry', seller: SELLER, catalog: [SERVICE], workerShareBps: 9000, ledger, port: 0, attestationIntervalMs: 60_000, log: (line) => logs.push(line) });
+    const internals = pool as unknown as { workers: Map<string, { attestation: unknown }>; attestedPeaks: unknown[]; noteAttested(): void };
+    const attested = { attestation: {} };
+    for (let i = 0; i < 10; i++) internals.workers.set(`w${i}`, attested);
+    internals.noteAttested();
+    // An attested worker joins and leaves 100,000 times, over many re-attestation rounds.
+    for (let i = 0; i < 100_000; i++) {
+      if (i % 2 === 0) internals.workers.set('churn', attested);
+      else internals.workers.delete('churn');
+      internals.noteAttested();
+      vi.advanceTimersByTime(10);
+    }
+    expect(internals.attestedPeaks.length).toBeLessThanOrEqual(32);
+    expect(logs.filter((line) => line.includes('WARNING'))).toEqual([]);
+    // Then most of them drop at once.
+    for (let i = 0; i < 6; i++) internals.workers.delete(`w${i}`);
+    internals.noteAttested();
+    expect(logs.some((line) => /attested workers fell from 11 to 4/.test(line))).toBe(true);
   });
 
   it('disconnects a worker whose re-attestation fails when Apple\'s attestation is required', async () => {

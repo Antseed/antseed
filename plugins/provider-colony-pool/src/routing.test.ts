@@ -21,6 +21,10 @@ import { BENCH_BASE_MS, BENCH_MAX_MS, benchMs, newRank, parseWorkerPriority, ran
 
 const SERVICE = 'qwen3-30b-a3b';
 const SELLER = '0x00000000000000000000000000000000000000aa';
+const CHANNEL = `0x${'cd'.repeat(32)}`;
+/** Every buyer request is signed and bound to a channel: workers refuse one that is not. */
+const BUYER = Wallet.createRandom();
+const binding = { address: BUYER.address, channel: CHANNEL, signMessage: (m: Uint8Array) => BUYER.signMessage(m) };
 const enc = (value: unknown) => new TextEncoder().encode(JSON.stringify(value));
 const dec = (bytes: Uint8Array) => new TextDecoder().decode(bytes);
 const sleep = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
@@ -115,6 +119,8 @@ class ScriptedWorker {
   connections = 0;
   /** Close codes the pool closed this worker's connections with. */
   readonly closeCodes: number[] = [];
+  /** The pool's delivery words and connection closes, in the order they arrived (`delivered:<id>`, `cancel:<id>`, `close:<code>`). */
+  readonly events: string[] = [];
   private ws: WebSocket | null = null;
 
   /** `lifetimeS` is how long its key certificate lasts; like the real workers, it reconnects at once after a 4006 (renew). */
@@ -147,10 +153,13 @@ class ScriptedWorker {
         } else if (frame?.t === 'request') {
           this.requests.push(frame.id);
           void this.serve(frame.id);
+        } else if (frame?.t === 'delivered' || frame?.t === 'cancel') {
+          this.events.push(`${frame.t}:${frame.id}`);
         }
       });
       ws.on('close', (code) => {
         this.closeCodes.push(code);
+        this.events.push(`close:${code}`);
         if (code === 4006 && this.ws === ws) void this.connect();
       });
     });
@@ -248,7 +257,7 @@ describe('routing, failover and ranking in the pool', () => {
 
   /** A request sealed to `worker`, as a buyer would send it. */
   async function requestFor(worker: ScriptedWorker, requestId = 'req-1'): Promise<SerializedHttpRequest> {
-    const sealed = await sealRequest({ body: enc({ model: SERVICE, messages: [{ role: 'user', content: 'hi' }] }), worker: worker.address, workerKey: workerKeyHex(worker.key.publicKey) });
+    const sealed = await sealRequest({ body: enc({ model: SERVICE, messages: [{ role: 'user', content: 'hi' }] }), worker: worker.address, workerKey: workerKeyHex(worker.key.publicKey), buyer: binding });
     return { requestId, method: 'POST', path: '/v1/chat/completions', headers: {}, body: sealed.body };
   }
 
@@ -257,6 +266,7 @@ describe('routing, failover and ranking in the pool', () => {
     const sealed = await sealRequest({
       body: enc({ model: SERVICE, messages: [{ role: 'user', content: 'hi' }] }),
       recipients: recipients.map((w) => ({ worker: w.address, key: workerKeyHex(w.key.publicKey) })),
+      buyer: binding,
     });
     return { requestId, method: 'POST', path: '/v1/chat/completions', headers: {}, body: sealed.body };
   }
@@ -609,7 +619,7 @@ describe('routing, failover and ranking in the pool', () => {
     await setup();
     const worker = await connect('answer');
     const prompt = 'x'.repeat(13 * 1024 * 1024);
-    const sealed = await sealRequest({ body: enc({ model: SERVICE, messages: [{ role: 'user', content: prompt }] }), worker: worker.address, workerKey: workerKeyHex(worker.key.publicKey) });
+    const sealed = await sealRequest({ body: enc({ model: SERVICE, messages: [{ role: 'user', content: prompt }] }), worker: worker.address, workerKey: workerKeyHex(worker.key.publicKey), buyer: binding });
 
     const response = await provider.handleRequest({ requestId: 'huge', method: 'POST', path: '/v1/chat/completions', headers: {}, body: sealed.body });
 
@@ -638,6 +648,32 @@ describe('routing, failover and ranking in the pool', () => {
     expect(second[0]).toBe(left);
   });
 
+  it('tells the worker whether an answer reached the buyer only once the seller says so, and that it did not when the seller never does', async () => {
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout', 'Date'], shouldAdvanceTime: true });
+    try {
+      await setup();
+      const worker = await connect('answer');
+      const taken = await requestFor(worker, 'taken');
+      const dropped = await requestFor(worker, 'dropped');
+      const silent = await requestFor(worker, 'silent');
+      for (const request of [taken, dropped, silent]) expect((await provider.handleRequest(request)).statusCode).toBe(200);
+      await sleep(100);
+      // The buyer's connection took each answer from the pool, but nothing is owed before the seller sends its end on.
+      expect(worker.events).toEqual([]);
+      provider.onResponseDelivered(taken, true);
+      provider.onResponseDelivered(dropped, false);
+      const [takenId, droppedId, silentId] = worker.requests;
+      await waitFor(() => worker.events.length === 2);
+      expect(worker.events).toEqual([`delivered:${takenId}`, `cancel:${droppedId}`]);
+      // The seller never said: after two minutes the worker hears it did not reach the buyer.
+      await vi.advanceTimersByTimeAsync(2 * 60_000);
+      await waitFor(() => worker.events.length === 3);
+      expect(worker.events[2]).toBe(`cancel:${silentId}`);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
   describe('key certificate renewal', () => {
     afterEach(() => {
       vi.useRealTimers();
@@ -661,7 +697,8 @@ describe('routing, failover and ranking in the pool', () => {
       const other = await connect('answer');
 
       const chunks: string[] = [];
-      const streaming = provider.handleRequestStream(await requestFor(renewing, 'long'), {
+      const long = await requestFor(renewing, 'long');
+      const streaming = provider.handleRequestStream(long, {
         onResponseStart: () => {},
         onResponseChunk: (chunk) => { chunks.push(dec(chunk.data)); },
       });
@@ -685,11 +722,17 @@ describe('routing, failover and ranking in the pool', () => {
       const response = await streaming;
       expect(response.statusCode).toBe(200);
       expect(dec(response.body)).toContain('"seq":1');
-      // Then the pool reconnects it, and the waiting request goes to the new connection under the same key.
+      // The connection stays open until the seller says whether the answer's end reached the buyer.
+      await sleep(100);
+      expect(renewing.closeCodes).toEqual([]);
+      provider.onResponseDelivered(long, true);
+      // Then the pool tells the worker the answer is owed, before it reconnects it,
+      // and the waiting request goes to the new connection under the same key.
       const answered = await waiting;
       expect(answered.statusCode).toBe(200);
       expect(JSON.parse(dec(answered.body))).toEqual({ answer: renewing.address });
       expect(renewing.closeCodes).toEqual([4006]);
+      expect(renewing.events.slice(0, 2)).toEqual([`delivered:${renewing.requests[0]}`, 'close:4006']);
       expect(renewing.connections).toBe(2);
       expect(summary(renewing)).toMatchObject({ reliability: 1, benchedUntil: null });
       const history = new (await import('better-sqlite3')).default(join(dir, 'ledger.db'), { readonly: true });

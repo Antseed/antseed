@@ -1,5 +1,7 @@
 import { describe, expect, it } from 'vitest';
-import { checkRequestBody } from './worker.js';
+import { Wallet } from 'ethers';
+import { generateWorkerEncryptionKey } from '@antseed/node/worker-e2e';
+import { checkRequestBody, poolSocketUrl, PoolWorker, queryWorkerStats } from './worker.js';
 
 const messages = [{ role: 'user', content: 'Reply with the single word: ready' }];
 
@@ -30,5 +32,27 @@ describe('pool check budget', () => {
 
   it('refuses a check without messages', () => {
     expect(() => checkRequestBody({ prompt: 'x'.repeat(100) })).toThrow(/need messages/);
+  });
+});
+
+describe('pool connection URL', () => {
+  it('takes wss:// anywhere, and ws:// only to a pool on this machine', () => {
+    expect(poolSocketUrl('wss://pool.example.com')).toBe('wss://pool.example.com/');
+    for (const local of ['ws://127.0.0.1:8790', 'ws://localhost:8790', 'ws://[::1]:8790', 'ws://127.8.9.10:8790']) {
+      expect(() => poolSocketUrl(local)).not.toThrow();
+    }
+    // The control frames the worker records what it is owed by would cross the network in the clear.
+    for (const remote of ['ws://pool.example.com', 'ws://10.0.0.5:8790', 'ws://127.0.0.1.example.com']) {
+      expect(() => poolSocketUrl(remote)).toThrow(/must use wss:\/\//);
+    }
+    expect(() => poolSocketUrl('https://pool.example.com')).toThrow(/must be wss:\/\//);
+  });
+
+  it('refuses a plaintext remote pool for serving and for stats', () => {
+    const key = Wallet.createRandom().privateKey;
+    expect(() => new PoolWorker({
+      poolUrl: 'ws://pool.example.com', baseUrl: 'http://127.0.0.1:8080', services: { s: 'm' }, privateKey: key, encryptionKey: generateWorkerEncryptionKey(),
+    })).toThrow(/must use wss:\/\//);
+    expect(() => queryWorkerStats('ws://pool.example.com', key)).toThrow(/must use wss:\/\//);
   });
 });

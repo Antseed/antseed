@@ -74,15 +74,22 @@ final class RequestGate {
         return nil
     }
 
-    /// Decide what a decrypted request may do. `buyer`/`channel` are its signed
-    /// binding (nil or the zero channel: a pool check of `bodyBytes`).
-    func admit(buyer: String?, channel: String?, bodyBytes: Int, requestedMaxTokens: Int, check: ChannelCheck, now: Date = Date()) async -> Admission {
-        guard buyer != nil, let channel, !channel.allSatisfy({ $0 == "0" || $0 == "x" }) else {
+    /// Decide what a decrypted request may do. `poolCheck` is the request
+    /// frame's `check` flag: only the pool's own requests (health probes, join
+    /// checks) carry it, with no buyer binding, and only they spend the check
+    /// allowance. Any other request needs `buyer`/`channel`, its signed binding
+    /// to a nonzero channel, so buyer traffic never reaches the check path.
+    func admit(buyer: String?, channel: String?, poolCheck: Bool, bodyBytes: Int, requestedMaxTokens: Int, check: ChannelCheck, now: Date = Date()) async -> Admission {
+        if poolCheck {
+            guard buyer == nil else { return .refused("A pool check carries no buyer binding") }
             guard bodyBytes <= Self.checkBodyBytes else { return .refused("Check request too large") }
             checkTimes = checkTimes.filter { now.timeIntervalSince($0) < 3600 }
             guard checkTimes.count < checksPerHour else { return .refused("Check rate limit exceeded") }
             checkTimes.append(now)
             return .check(maxTokens: max(1, min(requestedMaxTokens, Self.checkMaxTokens)))
+        }
+        guard buyer != nil, let channel, !channel.allSatisfy({ $0 == "0" || $0 == "x" }) else {
+            return .refused("Buyer requests must be signed by the buyer and bound to a payment channel")
         }
         switch check {
         case .unavailable(let reason):

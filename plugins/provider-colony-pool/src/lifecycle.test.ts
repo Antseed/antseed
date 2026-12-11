@@ -120,14 +120,18 @@ describe('worker lifecycle', () => {
     return worker;
   }
 
-  /** Send the worker a sealed request, bound to a buyer's channel unless `unbound`. */
-  async function request(id: string, opts: { unbound?: boolean; content?: string; stream?: boolean; payment?: WorkerPayment } = {}): Promise<void> {
+  /**
+   * Send the worker a sealed request, bound to a buyer's channel unless `unbound`. An unbound one
+   * goes as the pool's own check unless `check: false` (a buyer's request with no binding).
+   */
+  async function request(id: string, opts: { unbound?: boolean; check?: boolean; content?: string; stream?: boolean; payment?: WorkerPayment } = {}): Promise<void> {
     const body = enc({ model: SERVICE, stream: opts.stream ?? false, messages: [{ role: 'user', content: opts.content ?? 'hi' }] });
     const target = { worker: worker!.address, workerKey: workerKeyHex(key.publicKey) };
     const sealed = opts.unbound
       ? await sealRequest({ body, ...target })
       : await sealRequest({ body, ...target, buyer: { address: buyer.address, channel: CHANNEL, ...(opts.payment ? { payment: opts.payment } : {}), signMessage: (m) => buyer.signMessage(m) } });
-    fakePool.send({ t: 'request', id, method: 'POST', path: '/v1/chat/completions', headers: {}, body: encodeBody(sealed.body) });
+    const check = opts.check ?? opts.unbound === true;
+    fakePool.send({ t: 'request', id, method: 'POST', path: '/v1/chat/completions', headers: {}, body: encodeBody(sealed.body), ...(check ? { check: true } : {}) });
   }
 
   beforeEach(async () => {
@@ -945,6 +949,9 @@ describe('pool deadlines and capacity', () => {
   let provider: ColonyPoolProvider;
   let upstream: Upstream;
   const workers: PoolWorker[] = [];
+  const buyer = Wallet.createRandom();
+  /** Buyers' requests are signed and bound to their channel, or the worker refuses them. */
+  const binding = { address: buyer.address, channel: CHANNEL, signMessage: (m: Uint8Array) => buyer.signMessage(m) };
 
   async function setup(handler: Parameters<typeof startUpstream>[0], opts: { responseIdleTimeoutMs?: number; verifyOnJoin?: boolean; heartbeatIntervalMs?: number } = {}): Promise<string> {
     upstream = await startUpstream(handler);
@@ -992,7 +999,7 @@ describe('pool deadlines and capacity', () => {
     const certificate = (JSON.parse(new TextDecoder().decode((await provider.handleControlRequest({
       requestId: 'assign', method: 'POST', path: '/_antseed/provider/colony-pool/assign', headers: {}, body: enc({ model: SERVICE }),
     })).body)) as { workers: Array<{ worker: string; key: string }> }).workers[0]!;
-    const sealed = await sealRequest({ body: enc({ model: SERVICE, stream: true, messages: [{ role: 'user', content: 'hi' }] }), worker: certificate.worker, workerKey: certificate.key });
+    const sealed = await sealRequest({ body: enc({ model: SERVICE, stream: true, messages: [{ role: 'user', content: 'hi' }] }), worker: certificate.worker, workerKey: certificate.key, buyer: binding });
     let started = false;
     const result = provider.handleRequestStream(
       { requestId: 'silent', method: 'POST', path: '/v1/chat/completions', headers: {}, body: sealed.body },
@@ -1044,7 +1051,7 @@ describe('pool deadlines and capacity', () => {
     await waitFor(() => provider.services.includes(SERVICE));
     const target = await assign();
     const send = async (content: string) => {
-      const sealed = await sealRequest({ body: enc({ model: SERVICE, messages: [{ role: 'user', content }] }), worker: target.worker, workerKey: target.key });
+      const sealed = await sealRequest({ body: enc({ model: SERVICE, messages: [{ role: 'user', content }] }), worker: target.worker, workerKey: target.key, buyer: binding });
       // Each buyer connection numbers its own requests, so both say req-1.
       const response = await provider.handleRequest({ requestId: 'req-1', method: 'POST', path: '/v1/chat/completions', headers: {}, body: sealed.body });
       const answer = JSON.parse(new TextDecoder().decode(sealed.opener.openBody(response.body, 200))) as { choices: Array<{ message: { content: string } }> };

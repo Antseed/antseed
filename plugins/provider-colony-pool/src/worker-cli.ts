@@ -17,7 +17,8 @@ Joins an Antseed colony pool and serves its requests from a local
 OpenAI-compatible model server (mlx_lm.server, Ollama, llama.cpp).
 
 Options:
-  --pool <url>          Pool WebSocket URL
+  --pool <url>          Pool WebSocket URL: wss://, or ws:// only to a pool on this
+                        machine (the worker trusts its control frames for what it is owed)
   --services <list>     Services to serve, each optionally mapped to a local model name
   --models <list>       The model each service runs, as service=repo@revision with a
                         pinned revision; reported to the pool, which may require it

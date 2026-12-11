@@ -76,6 +76,21 @@ function isLoopbackHost(hostname: string): boolean {
 }
 
 /**
+ * The pool's WebSocket URL, checked: `wss://`, or `ws://` only to a pool on
+ * this machine. Sealing hides prompts and answers, not the control frames
+ * (`delivered`, `cancel`, prices, earnings) the worker records what it is owed
+ * by, so a pool on another machine must be reached over TLS.
+ */
+export function poolSocketUrl(poolUrl: string): string {
+  const url = new URL(poolUrl);
+  if (url.protocol !== 'ws:' && url.protocol !== 'wss:') throw new Error(`The pool URL must be wss:// (or ws:// on this machine), not ${url.protocol}`);
+  if (url.protocol === 'ws:' && !isLoopbackHost(url.hostname)) {
+    throw new Error(`The pool URL must use wss:// unless the pool is on this machine (localhost, 127.0.0.1 or [::1]), not ${url.origin}`);
+  }
+  return url.toString();
+}
+
+/**
  * Where the worker sends decrypted requests: the one route it serves
  * (WORKER_CHAT_ROUTE) on the configured server's origin. Fixed by the worker's
  * own configuration, never by a pool's frame, so a pool can't send a prompt
@@ -278,7 +293,7 @@ export function parseWorkerModels(raw: string | undefined, services: readonly st
  */
 export function queryWorkerStats(poolUrl: string, privateKey: string, timeoutMs = 10_000): Promise<WorkerStats> {
   const wallet = new Wallet(privateKey);
-  const ws = new WebSocket(poolUrl);
+  const ws = new WebSocket(poolSocketUrl(poolUrl));
   return new Promise<WorkerStats>((resolve, reject) => {
     const timer = setTimeout(() => reject(new Error('Pool did not answer the stats request')), timeoutMs);
     const done = (err: Error | null, stats?: WorkerStats): void => {
@@ -344,10 +359,12 @@ export class PoolWorker {
   /** Channels whose buyer requested a timeout close, read again until they end. */
   private readonly closing = new Map<string, ReturnType<typeof setInterval>>();
   private readonly upstreamUrl: URL;
+  private readonly poolUrl: string;
 
   constructor(opts: PoolWorkerOptions) {
     this.opts = opts;
     this.upstreamUrl = upstreamChatUrl(opts.baseUrl);
+    this.poolUrl = poolSocketUrl(opts.poolUrl);
     this.wallet = new Wallet(opts.privateKey);
     this.payments = new WorkerPaymentLedger(opts.ledgerStore, opts.now);
   }
@@ -389,7 +406,7 @@ export class PoolWorker {
   private connect(): void {
     this.reconnectTimer = null;
     if (this.stopped) return;
-    const ws = new WebSocket(this.opts.poolUrl, { maxPayload: 16 * 1024 * 1024 });
+    const ws = new WebSocket(this.poolUrl, { maxPayload: 16 * 1024 * 1024 });
     this.ws = ws;
     // A pool that vanished without closing would otherwise hold this worker forever.
     const silenceMs = this.opts.poolSilenceMs ?? DEFAULT_POOL_SILENCE_MS;
@@ -697,8 +714,11 @@ export class PoolWorker {
       throw new Error('Request could not be decrypted for this worker');
     }
     // A buyer's request is admitted on its clear binding before it is decrypted, so a refused one is never read.
-    // A binding to no channel is a pool check.
+    // Only the pool's own frames are checks: a buyer's request without a binding to a channel is refused, so
+    // buyer traffic can't use up the allowance the pool's health probes and join checks run on.
     const bound = inspected.binding && !/^0x0+$/.test(inspected.binding.channel) ? inspected.binding : null;
+    if (frame.check && inspected.binding) throw new Error('A pool check carries no buyer binding');
+    if (!frame.check && !bound) throw new Error('Buyer requests must be signed by the buyer and bound to a payment channel');
     // The channel and price this request's answer is owed on, once admitted.
     let owed: { channel: string; price: ServicePrice } | null = null;
     if (bound) {

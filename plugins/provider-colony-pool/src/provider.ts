@@ -19,7 +19,7 @@ import {
   workerE2EProviderCapability,
 } from '@antseed/node/worker-e2e';
 import type { WorkerLedger } from './ledger.js';
-import { NoWorkerAvailableError, RequestTooLargeError, WorkerBusyError, WorkerReassignError, WorkerUnavailableError, type ColonyPool } from './pool.js';
+import { NoWorkerAvailableError, RequestTooLargeError, WorkerBusyError, WorkerReassignError, WorkerUnavailableError, type ColonyPool, type DeliveryDecision } from './pool.js';
 import { MAX_BUFFERED_RESPONSE_BYTES } from './protocol.js';
 
 export { MAX_BUFFERED_RESPONSE_BYTES };
@@ -76,6 +76,12 @@ function routeOf(parsed: unknown): { model: string | null; workers: number } {
   return { model, workers };
 }
 
+/** Whether a parsed sealed request carries a buyer's signed binding to a payment channel (not the zero channel). */
+function boundToChannel(parsed: unknown): boolean {
+  const envelope = (parsed as { antseed_e2e?: { buyer?: unknown; sig?: unknown; channel?: unknown } } | null)?.antseed_e2e;
+  return typeof envelope?.buyer === 'string' && typeof envelope.sig === 'string'
+    && typeof envelope.channel === 'string' && /^0x[0-9a-fA-F]{64}$/.test(envelope.channel) && !/^0x0+$/.test(envelope.channel);
+}
 
 /**
  * A worker's estimated share of a charge of `grossUsdc`, as the contracts
@@ -112,6 +118,8 @@ export class ColonyPoolProvider implements Provider {
    * Keyed by the request object, since buyers' request IDs can collide.
    */
   private readonly servedBy = new WeakMap<SerializedHttpRequest, { worker: string; dispatchId: string }>();
+  /** Each answered request's delivery decision, until the seller says whether the answer's end reached the buyer. */
+  private readonly deliveries = new WeakMap<SerializedHttpRequest, DeliveryDecision>();
   private servicesChanged: (() => void) | null = null;
 
   /** The share now credited to workers, when it changes on-chain (see share.ts). */
@@ -197,6 +205,13 @@ export class ColonyPoolProvider implements Provider {
     }
   }
 
+  /** The seller sent the answer's end to the buyer (or could not): only now does the worker hear whether it is owed. */
+  onResponseDelivered(req: SerializedHttpRequest, delivered: boolean): void {
+    const decide = this.deliveries.get(req);
+    this.deliveries.delete(req);
+    decide?.(delivered);
+  }
+
   onRequestCharged(charge: ProviderRequestCharge): void {
     const served = charge.request ? this.servedBy.get(charge.request) : undefined;
     if (!served || !charge.request) return;
@@ -236,6 +251,15 @@ export class ColonyPoolProvider implements Provider {
         428,
         'This seller is a colony pool: requests must be encrypted to one of its workers. Update your Antseed buyer.',
         'e2e_required',
+      ));
+    }
+    // Workers serve only a buyer's request bound to its channel (an unbound one would be a check of the pool's own).
+    if (!boundToChannel(body)) {
+      return Promise.resolve(errorResponse(
+        req.requestId,
+        428,
+        'Requests to a colony pool must be signed by the buyer and bound to its payment channel with this seller.',
+        'channel_binding_required',
       ));
     }
 
@@ -299,11 +323,16 @@ export class ColonyPoolProvider implements Provider {
             // Resolves once the buyer's connection takes more: until then the pool queues this answer's next chunks.
             return streamCallbacks.onResponseChunk({ requestId: req.requestId, data, done: false });
           },
-          onEnd: () => {
+          onEnd: (delivered) => {
             done();
-            if (settled) return;
+            if (settled) {
+              delivered(false);
+              return;
+            }
             void streamCallbacks?.onResponseChunk({ requestId: req.requestId, data: new Uint8Array(0), done: true });
             this.servedBy.set(req, { worker, dispatchId });
+            // Settled by the seller once it sent the end on (onResponseDelivered).
+            this.deliveries.set(req, delivered);
             settle(response());
           },
           onError: (error) => {

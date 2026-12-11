@@ -30,7 +30,7 @@ final class RequestGateTests: XCTestCase {
         let started = expectation(description: "verification started")
         let release = AsyncGate()
         let admission = Task {
-            await gate.admit(buyer: buyer, channel: channel, bodyBytes: 100, requestedMaxTokens: 512, check: .verify {
+            await gate.admit(buyer: buyer, channel: channel, poolCheck: false, bodyBytes: 100, requestedMaxTokens: 512, check: .verify {
                 started.fulfill()
                 await release.wait()
                 return true
@@ -48,7 +48,7 @@ final class RequestGateTests: XCTestCase {
         let verdicts = ChannelVerdicts(wait: 5, pollInterval: 0.05) { _, _ in nil } // never on-chain
         let started = Date()
         let admission = Task {
-            await gate.admit(buyer: buyer, channel: channel, bodyBytes: 100, requestedMaxTokens: 512, check: .verify {
+            await gate.admit(buyer: buyer, channel: channel, poolCheck: false, bodyBytes: 100, requestedMaxTokens: 512, check: .verify {
                 await verdicts.verdict(channel: self.channel, buyer: self.buyer)
             })
         }
@@ -61,10 +61,10 @@ final class RequestGateTests: XCTestCase {
 
     func testVerdictsMapToAdmissions() async {
         let gate = RequestGate()
-        let refused = await gate.admit(buyer: buyer, channel: channel, bodyBytes: 100, requestedMaxTokens: 512, check: .verify { false })
-        let unknown = await gate.admit(buyer: buyer, channel: channel, bodyBytes: 100, requestedMaxTokens: 512, check: .verify { nil })
-        let untrusted = await gate.admit(buyer: buyer, channel: channel, bodyBytes: 100, requestedMaxTokens: 512, check: .unavailable("No trusted Channels contract"))
-        let noRPC = await gate.admit(buyer: buyer, channel: channel, bodyBytes: 100, requestedMaxTokens: 512, check: .unavailable("No RPC"))
+        let refused = await gate.admit(buyer: buyer, channel: channel, poolCheck: false, bodyBytes: 100, requestedMaxTokens: 512, check: .verify { false })
+        let unknown = await gate.admit(buyer: buyer, channel: channel, poolCheck: false, bodyBytes: 100, requestedMaxTokens: 512, check: .verify { nil })
+        let untrusted = await gate.admit(buyer: buyer, channel: channel, poolCheck: false, bodyBytes: 100, requestedMaxTokens: 512, check: .unavailable("No trusted Channels contract"))
+        let noRPC = await gate.admit(buyer: buyer, channel: channel, poolCheck: false, bodyBytes: 100, requestedMaxTokens: 512, check: .unavailable("No RPC"))
         XCTAssertEqual(refused, .refused("Request channel does not belong to a buyer of this pool"))
         XCTAssertEqual(unknown, .refused("Request channel is not on-chain yet; retry shortly"))
         XCTAssertEqual(untrusted, .refused("No trusted Channels contract"))
@@ -73,25 +73,39 @@ final class RequestGateTests: XCTestCase {
 
     func testPoolChecksAreSmallAndRateLimited() async {
         let gate = RequestGate(checksPerHour: 2)
-        let large = await gate.admit(buyer: nil, channel: nil, bodyBytes: RequestGate.checkBodyBytes + 1, requestedMaxTokens: 512, check: .unavailable("No RPC"))
+        let large = await gate.admit(buyer: nil, channel: nil, poolCheck: true, bodyBytes: RequestGate.checkBodyBytes + 1, requestedMaxTokens: 512, check: .unavailable("No RPC"))
         XCTAssertEqual(large, .refused("Check request too large"), "a large unsigned prompt never reaches the model")
-        let zero = await gate.admit(buyer: buyer, channel: zeroChannel, bodyBytes: 10 * 1024 * 1024, requestedMaxTokens: 512, check: .unavailable("No RPC"))
-        XCTAssertEqual(zero, .refused("Check request too large"), "the zero channel is a pool check too")
-        let first = await gate.admit(buyer: nil, channel: nil, bodyBytes: 200, requestedMaxTokens: 512, check: .unavailable("No RPC"))
-        let second = await gate.admit(buyer: nil, channel: nil, bodyBytes: 200, requestedMaxTokens: 4, check: .unavailable("No RPC"))
-        let third = await gate.admit(buyer: nil, channel: nil, bodyBytes: 200, requestedMaxTokens: 4, check: .unavailable("No RPC"))
+        let first = await gate.admit(buyer: nil, channel: nil, poolCheck: true, bodyBytes: 200, requestedMaxTokens: 512, check: .unavailable("No RPC"))
+        let second = await gate.admit(buyer: nil, channel: nil, poolCheck: true, bodyBytes: 200, requestedMaxTokens: 4, check: .unavailable("No RPC"))
+        let third = await gate.admit(buyer: nil, channel: nil, poolCheck: true, bodyBytes: 200, requestedMaxTokens: 4, check: .unavailable("No RPC"))
         XCTAssertEqual(first, .check(maxTokens: RequestGate.checkMaxTokens))
         XCTAssertEqual(second, .check(maxTokens: 4))
         XCTAssertEqual(third, .refused("Check rate limit exceeded"))
     }
 
+    func testBuyerRequestsNeverTakeTheCheckAllowance() async {
+        let gate = RequestGate(checksPerHour: 1)
+        let binding = "Buyer requests must be signed by the buyer and bound to a payment channel"
+        // A buyer's request with no binding, or one to the zero channel, is refused, not served as a check.
+        let unbound = await gate.admit(buyer: nil, channel: nil, poolCheck: false, bodyBytes: 200, requestedMaxTokens: 4, check: .unavailable("No RPC"))
+        let zero = await gate.admit(buyer: buyer, channel: zeroChannel, poolCheck: false, bodyBytes: 200, requestedMaxTokens: 4, check: .unavailable("No RPC"))
+        XCTAssertEqual(unbound, .refused(binding))
+        XCTAssertEqual(zero, .refused(binding))
+        // Nor does a pool check that carries a buyer's binding spend the allowance.
+        let boundCheck = await gate.admit(buyer: buyer, channel: zeroChannel, poolCheck: true, bodyBytes: 200, requestedMaxTokens: 4, check: .unavailable("No RPC"))
+        XCTAssertEqual(boundCheck, .refused("A pool check carries no buyer binding"))
+        // The pool's own check still has its whole allowance.
+        let probe = await gate.admit(buyer: nil, channel: nil, poolCheck: true, bodyBytes: 200, requestedMaxTokens: 4, check: .unavailable("No RPC"))
+        XCTAssertEqual(probe, .check(maxTokens: 4))
+    }
+
     func testPoolCheckBudgetIsAlwaysPositive() async {
         let gate = RequestGate(checksPerHour: 10)
         for requested in [-5, 0, 1] {
-            let admission = await gate.admit(buyer: nil, channel: nil, bodyBytes: 200, requestedMaxTokens: requested, check: .unavailable("No RPC"))
+            let admission = await gate.admit(buyer: nil, channel: nil, poolCheck: true, bodyBytes: 200, requestedMaxTokens: requested, check: .unavailable("No RPC"))
             XCTAssertEqual(admission, .check(maxTokens: 1), "max_tokens \(requested) runs one token, never a negative budget")
         }
-        let huge = await gate.admit(buyer: nil, channel: nil, bodyBytes: 200, requestedMaxTokens: Int.max, check: .unavailable("No RPC"))
+        let huge = await gate.admit(buyer: nil, channel: nil, poolCheck: true, bodyBytes: 200, requestedMaxTokens: Int.max, check: .unavailable("No RPC"))
         XCTAssertEqual(huge, .check(maxTokens: RequestGate.checkMaxTokens))
     }
 

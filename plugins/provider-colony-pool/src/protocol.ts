@@ -80,6 +80,13 @@ export interface RequestFrame {
   path: string;
   headers: Record<string, string>;
   body: string;
+  /**
+   * One of the pool's own requests (a health probe or join check), sealed with
+   * no buyer binding: workers serve it capped, from a small hourly allowance.
+   * Absent on a buyer's request, which workers serve only with a valid binding
+   * to a nonzero channel, so buyer traffic can't reach or use up that allowance.
+   */
+  check?: true;
 }
 
 export interface CancelFrame {
@@ -88,10 +95,11 @@ export interface CancelFrame {
 }
 
 /**
- * The buyer's connection took the whole answer to dispatch `id`, its end
- * included: only then is the answer owed. One the pool cancels instead after
- * the worker's `response-end` (the buyer fell behind or went away) never
- * reached the buyer whole.
+ * The answer to dispatch `id` reached its buyer whole: its end left the seller
+ * on the buyer's connection. Only then is the answer owed. One the pool cancels
+ * instead after the worker's `response-end` (the buyer fell behind or went
+ * away before the seller sent its end) never reached the buyer whole. Sent
+ * before the pool closes the connection to renew the worker's certificate.
  */
 export interface DeliveredFrame {
   t: 'delivered';
@@ -289,7 +297,7 @@ const WORKER_FRAMES: FrameShapes<WorkerFrame> = {
 const POOL_FRAMES: FrameShapes<PoolFrame> = {
   challenge: { version: isNumber, pool: isString, nonce: isString, seller: isString },
   welcome: { workerId: isString, accepted: isStringArray, rejected: isStringArray, workerShareBps: isNumber, prices: isPrices, models: optional(isStringRecord) },
-  request: { id: isString, method: isString, path: isString, headers: isStringRecord, body: isString },
+  request: { id: isString, method: isString, path: isString, headers: isStringRecord, body: isString, check: optional((value) => value === true) },
   cancel: { id: isString },
   delivered: { id: isString },
   stats: { id: isString, stats: isRecord },

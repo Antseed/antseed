@@ -1033,7 +1033,7 @@ final class WorkerController: ObservableObject {
         if let buyer = sealed.buyer, let channel = sealed.channel, !channel.allSatisfy({ $0 == "0" || $0 == "x" }) {
             check = await channelCheck(channel: channel, buyer: buyer)
         } else {
-            check = .unavailable("No buyer binding") // never consulted: an unbound request is a pool check
+            check = .unavailable("No buyer binding") // never consulted: an unbound request is refused unless it is a pool check
         }
         // The channel and price this request's answer is owed on, once admitted: settled when it ends.
         var owed: (channel: String, price: WorkerPayment.Price)?
@@ -1061,7 +1061,8 @@ final class WorkerController: ObservableObject {
         var full = false
         var checkLimit = RequestGate.checkMaxTokens
         var promptLimit: Int?
-        switch await gate.admit(buyer: sealed.buyer, channel: sealed.channel, bodyBytes: sealed.bodyBytes, requestedMaxTokens: RequestGate.checkMaxTokens, check: check) {
+        switch await gate.admit(buyer: sealed.buyer, channel: sealed.channel, poolCheck: frame["check"] as? Bool == true,
+                                bodyBytes: sealed.bodyBytes, requestedMaxTokens: RequestGate.checkMaxTokens, check: check) {
         case .full:
             guard let channel = sealed.channel, let buyer = sealed.buyer, let price = prices[sealed.model], price.isChargeable else {
                 return fail(id, "The pool declared no price for \(sealed.model), so this worker can't check it is paid")
