@@ -1,6 +1,6 @@
 {
   "name": "@antseed/node",
-  "version": "0.2.203",
+  "version": "0.2.204",
   "description": "Protocol SDK for Antseed, the open intelligence network",
   "type": "module",
   "files": [
@@ -80,6 +80,14 @@
     "./trust-score": {
       "import": "./dist/reputation/trust-score.js",
       "types": "./dist/reputation/trust-score.d.ts"
+    },
+    "./worker-e2e": {
+      "import": "./dist/colony-pool/e2e.js",
+      "types": "./dist/colony-pool/e2e.d.ts"
+    },
+    "./worker-e2e/testing": {
+      "import": "./dist/colony-pool/apple-attestation-testing.js",
+      "types": "./dist/colony-pool/apple-attestation-testing.d.ts"
     }
   },
   "scripts": {

@@ -13,8 +13,14 @@ import { toPeerId } from '../src/types/peer.js';
 import { estimateCostFromBytes } from '../src/payments/pricing.js';
 import { decodeSpendingAuth, encodeSpendingAuth } from '@antseed/protocol/payment-codec';
 import { decodeSpendingAuthMetadata, getServiceMetadataId, MAX_METADATA_SERVICES } from '@antseed/protocol/signatures';
+import { decodeWorkerTail } from '@antseed/protocol/worker-attribution';
 import type { SpendingAuthPayload } from '@antseed/protocol/messages';
 import { captureUnitBillingContext } from '@antseed/buyer-core';
+import { parseResponseUsage } from '@antseed/buyer-core/response-usage';
+import { computeUsageCostUsdc } from '../src/payments/pricing.js';
+import { answerCostUsdc, generateWorkerEncryptionKey, openRequest, sealRequest, usageCounts } from '../src/colony-pool/e2e.js';
+import { decodeMetadata, encodeMetadata, getMetadataCodec } from '../src/discovery/metadata-codec.js';
+import { mergeProviderAnnouncements, METADATA_VERSION, type PeerMetadata } from '../src/discovery/peer-metadata.js';
 
 const enc = new TextEncoder();
 
@@ -719,6 +725,1053 @@ describe('BuyerPaymentManager', () => {
     await expect(
       manager.signPerRequestAuth('nonexistent-peer', { inputBytes: new Uint8Array(0), outputBytes: new Uint8Array(0) }),
     ).rejects.toThrow(/No active session/);
+  });
+
+  it('signs per-worker totals for colony pool requests and keeps them across a restart', async () => {
+    const sellerPeerId = fakePeerId('seller-colony-pool');
+    const channelId = await manager.authorizeSpending(sellerPeerId, mux, 10_000n, TEST_PRICING);
+    await manager.handleAuthAck(sellerPeerId, { channelId });
+    const workerA = '0x1000000000000000000000000000000000000001';
+    const workerB = '0x2000000000000000000000000000000000000002';
+    const stats = (requestId: string, sellerClaimedCost: bigint) => ({
+      inputBytes: SAMPLE_INPUT,
+      outputBytes: SAMPLE_OUTPUT,
+      sellerClaimedCost,
+      reportedInputTokens: 100n,
+      reportedOutputTokens: 10n,
+      service: 'qwen',
+      requestId,
+    });
+
+    const usage = { inputTokens: 100n, cachedInputTokens: 0n, outputTokens: 10n };
+    // The buyer's own price for each answer, as its request path records it.
+    const delivered = (requestId: string, costUsdc: bigint) => manager.recordDeliveredResponse(sellerPeerId, requestId, { costUsdc });
+    manager.recordWorkerAttribution(sellerPeerId, 'req-a', workerA);
+    delivered('req-a', 100n);
+    manager.recordWorkerDelivery(sellerPeerId, 'req-a', usage);
+    await manager.signPerRequestAuth(sellerPeerId, stats('req-a', 100n));
+    manager.recordWorkerAttribution(sellerPeerId, 'req-b', workerB);
+    delivered('req-b', 150n);
+    manager.recordWorkerDelivery(sellerPeerId, 'req-b', usage);
+    await manager.signPerRequestAuth(sellerPeerId, stats('req-b', 150n));
+    // A request no worker was assigned (an ordinary provider of the same seller) stays unattributed.
+    manager.trackPoolSellerRequest(sellerPeerId, 'req-c');
+    delivered('req-c', 50n);
+    const { payload } = await manager.signPerRequestAuth(sellerPeerId, stats('req-c', 50n));
+    expect(decodeWorkerTail(payload.metadata)).toEqual([
+      { worker: workerA, cumulativeAmount: 100n },
+      { worker: workerB, cumulativeAmount: 150n },
+    ]);
+    expect(decodeMetadataTokens(payload.metadata).inputTokens).toBe(300n);
+
+    store.close();
+    store = new ChannelStore(tempDir);
+    manager = new BuyerPaymentManager(identity, makeConfig(tempDir), store);
+    manager.setSigner(identity.wallet);
+    manager.recordWorkerAttribution(sellerPeerId, 'req-d', workerA);
+    manager.recordDeliveredResponse(sellerPeerId, 'req-d', { costUsdc: 25n });
+    manager.recordWorkerDelivery(sellerPeerId, 'req-d', usage);
+    const after = await manager.signPerRequestAuth(sellerPeerId, stats('req-d', 25n));
+    expect(decodeWorkerTail(after.payload.metadata)).toEqual([
+      { worker: workerA, cumulativeAmount: 125n },
+      { worker: workerB, cumulativeAmount: 150n },
+    ]);
+  });
+
+  it('credits a worker from headroom signed before its answer, re-signing one unit higher each time', async () => {
+    const sellerPeerId = fakePeerId('seller-colony-pool-headroom');
+    const channelId = await manager.authorizeSpending(sellerPeerId, mux, 10_000n, TEST_PRICING);
+    await manager.handleAuthAck(sellerPeerId, { channelId });
+    const worker = '0x1000000000000000000000000000000000000001';
+    const usage = { inputTokens: 100n, cachedInputTokens: 0n, outputTokens: 10n };
+    const stats = (requestId: string) => ({
+      inputBytes: SAMPLE_INPUT, outputBytes: SAMPLE_OUTPUT, sellerClaimedCost: 100n,
+      reportedInputTokens: 100n, reportedOutputTokens: 10n, service: 'qwen', requestId,
+    });
+    // A seller prompt signs 500 ahead, before any answer: no worker to credit yet.
+    mux.sentSpendingAuths.length = 0;
+    await manager.handleNeedAuth(sellerPeerId, { channelId, requiredCumulativeAmount: '500', currentAcceptedCumulative: '0', deposit: '1000000' }, mux);
+    expect(mux.sentSpendingAuths).toHaveLength(1);
+    expect(decodeWorkerTail((mux.sentSpendingAuths[0] as { metadata: string }).metadata)).toBeNull();
+    // Two worker answers the headroom covers: each is credited in an auth one unit higher, so the
+    // pool can settle it even after it settled the headroom (the contract pays it from what that held).
+    for (const requestId of ['req-a', 'req-b']) {
+      manager.recordWorkerAttribution(sellerPeerId, requestId, worker);
+      manager.recordDeliveredResponse(sellerPeerId, requestId, { costUsdc: 100n });
+      manager.recordWorkerDelivery(sellerPeerId, requestId, usage);
+      await manager.signPerRequestAuth(sellerPeerId, stats(requestId));
+    }
+    const latest = manager.latestSpendingAuth(sellerPeerId)!;
+    expect(latest.cumulativeAmount).toBe('502');
+    expect(decodeWorkerTail(latest.metadata)).toEqual([{ worker, cumulativeAmount: 200n }]);
+  });
+
+  it('credits a worker at the same amount when headroom at the reserve ceiling covers its answer, and on close', async () => {
+    const sellerPeerId = fakePeerId('seller-colony-pool-ceiling');
+    const channelId = await manager.authorizeSpending(sellerPeerId, mux, 10_000n, TEST_PRICING);
+    await manager.handleAuthAck(sellerPeerId, { channelId });
+    const worker = '0x1000000000000000000000000000000000000001';
+    // A reserve of 10000, and a seller prompt that signs all of it before any answer (its top-up
+    // is still pending, so 10000 is all the pool can settle).
+    (manager as unknown as { _currentReserveCeiling: Map<string, bigint> })._currentReserveCeiling.set(sellerPeerId, 10_000n);
+    await manager.handleNeedAuth(sellerPeerId, { channelId, requiredCumulativeAmount: '10000', currentAcceptedCumulative: '0', deposit: '10000' }, mux);
+    const ceilingAuth = manager.latestSpendingAuth(sellerPeerId)!;
+    expect(ceilingAuth.cumulativeAmount).toBe('10000');
+    manager.recordWorkerAttribution(sellerPeerId, 'req-c', worker);
+    manager.recordDeliveredResponse(sellerPeerId, 'req-c', { costUsdc: 100n });
+    manager.recordWorkerDelivery(sellerPeerId, 'req-c', { inputTokens: 100n, cachedInputTokens: 0n, outputTokens: 10n });
+    await manager.signPerRequestAuth(sellerPeerId, {
+      inputBytes: SAMPLE_INPUT, outputBytes: SAMPLE_OUTPUT, sellerClaimedCost: 100n,
+      reportedInputTokens: 100n, reportedOutputTokens: 10n, service: 'qwen', requestId: 'req-c',
+    });
+    // No auth above 10000 fits: the tail is signed at 10000, which the pool pays from what it holds
+    // when the seller closes (or tops up) with it.
+    const latest = manager.latestSpendingAuth(sellerPeerId)!;
+    expect(latest.cumulativeAmount).toBe('10000');
+    expect(decodeWorkerTail(latest.metadata)).toEqual([{ worker, cumulativeAmount: 100n }]);
+    const close = await manager.buildCloseChannelRequest(sellerPeerId);
+    expect(close.cumulativeAmount).toBe('10000');
+    expect(decodeWorkerTail(close.metadata!)).toEqual([{ worker, cumulativeAmount: 100n }]);
+  });
+
+  it('carries worker credit still owed in the close authorization', async () => {
+    const sellerPeerId = fakePeerId('seller-colony-pool-close-owed');
+    const channelId = await manager.authorizeSpending(sellerPeerId, mux, 10_000n, TEST_PRICING);
+    await manager.handleAuthAck(sellerPeerId, { channelId });
+    const worker = '0x1000000000000000000000000000000000000001';
+    await manager.handleNeedAuth(sellerPeerId, { channelId, requiredCumulativeAmount: '500', currentAcceptedCumulative: '0', deposit: '1000000' }, mux);
+    // A verified answer the signed headroom covers, owed but not yet signed into any tail.
+    manager.recordWorkerAttribution(sellerPeerId, 'req-owed', worker);
+    manager.recordDeliveredResponse(sellerPeerId, 'req-owed', { costUsdc: 100n });
+    manager.recordWorkerDelivery(sellerPeerId, 'req-owed', { inputTokens: 100n, cachedInputTokens: 0n, outputTokens: 10n });
+    const internals = manager as unknown as { _workerCreditDue: Map<string, Map<string, { worker: string; owed: bigint }>>; _verifiedCost: Map<string, bigint>; _requestLedgers: Map<string, Map<string, unknown>> };
+    internals._verifiedCost.set(sellerPeerId, (internals._verifiedCost.get(sellerPeerId) ?? 0n) + 100n);
+    internals._workerCreditDue.set(sellerPeerId, new Map([['req-owed', { worker: worker.toLowerCase(), owed: 100n }]]));
+    internals._requestLedgers.get(sellerPeerId)?.delete('req-owed');
+    const close = await manager.buildCloseChannelRequest(sellerPeerId);
+    expect(decodeWorkerTail(close.metadata!)).toEqual([{ worker, cumulativeAmount: 100n }]);
+    expect(internals._workerCreditDue.get(sellerPeerId)).toBeUndefined();
+  });
+
+  it('keeps a worker credit committed while a close is signed at the same amount', async () => {
+    const sellerPeerId = fakePeerId('seller-colony-pool-close-race');
+    const channelId = await manager.authorizeSpending(sellerPeerId, mux, 10_000n, TEST_PRICING);
+    await manager.handleAuthAck(sellerPeerId, { channelId });
+    const worker = '0x1000000000000000000000000000000000000001';
+    // At the reserve ceiling: a worker's credit is signed at the same amount as the close.
+    (manager as unknown as { _currentReserveCeiling: Map<string, bigint> })._currentReserveCeiling.set(sellerPeerId, 10_000n);
+    await manager.handleNeedAuth(sellerPeerId, { channelId, requiredCumulativeAmount: '10000', currentAcceptedCumulative: '0', deposit: '10000' }, mux);
+    manager.recordWorkerAttribution(sellerPeerId, 'req-c', worker);
+    manager.recordDeliveredResponse(sellerPeerId, 'req-c', { costUsdc: 100n });
+    manager.recordWorkerDelivery(sellerPeerId, 'req-c', { inputTokens: 100n, cachedInputTokens: 0n, outputTokens: 10n });
+    // The close's signature is slow; the worker's answer is signed meanwhile.
+    const wallet = Wallet.createRandom();
+    let release!: () => void;
+    const gate = new Promise<void>((resolve) => { release = resolve; });
+    let delayNext = true;
+    manager.setSigner(new Proxy(wallet, {
+      get(target, prop) {
+        if (prop === 'signTypedData') {
+          return async (...args: Parameters<Wallet['signTypedData']>) => {
+            if (delayNext) {
+              delayNext = false;
+              await gate;
+            }
+            return target.signTypedData(...args);
+          };
+        }
+        const value = Reflect.get(target, prop, target) as unknown;
+        return typeof value === 'function' ? (value as (...a: unknown[]) => unknown).bind(target) : value;
+      },
+    }));
+    const closing = manager.buildCloseChannelRequest(sellerPeerId);
+    await new Promise((resolve) => setTimeout(resolve, 10));
+    const signing = manager.signPerRequestAuth(sellerPeerId, {
+      inputBytes: SAMPLE_INPUT, outputBytes: SAMPLE_OUTPUT, sellerClaimedCost: 100n,
+      reportedInputTokens: 100n, reportedOutputTokens: 10n, service: 'qwen', requestId: 'req-c',
+    });
+    await new Promise((resolve) => setTimeout(resolve, 20));
+    release();
+    const close = await closing;
+    await signing;
+    // The close signed what it saw; the worker's credit, committed after it, stays the latest proof.
+    expect(decodeWorkerTail(close.metadata!)).toBeNull();
+    const latest = manager.latestSpendingAuth(sellerPeerId)!;
+    expect(latest.cumulativeAmount).toBe('10000');
+    expect(decodeWorkerTail(latest.metadata)).toEqual([{ worker, cumulativeAmount: 100n }]);
+    expect(decodeWorkerTail(store.getChannel(channelId)!.latestMetadata!)).toEqual([{ worker, cumulativeAmount: 100n }]);
+  });
+
+  it('keeps worker credit still owed across a restart, and credits exactly the rest once a top-up lets it be signed', async () => {
+    const sellerPeerId = fakePeerId('seller-colony-pool-credit-restart');
+    const channelId = await manager.authorizeSpending(sellerPeerId, mux, 10_000n, TEST_PRICING);
+    await manager.handleAuthAck(sellerPeerId, { channelId });
+    const worker = '0x1000000000000000000000000000000000000001';
+    (manager as unknown as { _currentReserveCeiling: Map<string, bigint> })._currentReserveCeiling.set(sellerPeerId, 10_000n);
+    // 9950 of the 10000 reserve is spent on an ordinary request.
+    manager.recordDeliveredResponse(sellerPeerId, 'plain', { costUsdc: 9_950n });
+    await manager.signPerRequestAuth(sellerPeerId, { inputBytes: SAMPLE_INPUT, outputBytes: SAMPLE_OUTPUT, requestId: 'plain', service: 'qwen' });
+    // A 9000 worker answer the reserve caps at 10000: only 50 of it is signed and credited; 8950 stays owed.
+    manager.recordWorkerAttribution(sellerPeerId, 'req-w', worker);
+    manager.recordDeliveredResponse(sellerPeerId, 'req-w', { costUsdc: 9_000n });
+    manager.recordWorkerDelivery(sellerPeerId, 'req-w', { inputTokens: 1000n, cachedInputTokens: 0n, outputTokens: 400n });
+    await manager.signPerRequestAuth(sellerPeerId, { inputBytes: SAMPLE_INPUT, outputBytes: SAMPLE_OUTPUT, requestId: 'req-w', service: 'qwen' });
+    expect(manager.getCumulativeAmount(sellerPeerId)).toBe(10_000n);
+    expect(decodeWorkerTail(manager.latestSpendingAuth(sellerPeerId)!.metadata)).toEqual([{ worker, cumulativeAmount: 50n }]);
+
+    store.close();
+    store = new ChannelStore(tempDir);
+    manager = new BuyerPaymentManager(identity, makeConfig(tempDir), store);
+    manager.setSigner(identity.wallet);
+    // The top-up lands, and the seller asks for everything it served.
+    await manager.reconcileReserveAmount(sellerPeerId, 10_010_000n);
+    mux.sentSpendingAuths.length = 0;
+    await manager.handleNeedAuth(sellerPeerId, { channelId, requiredCumulativeAmount: '18950', currentAcceptedCumulative: '10000', deposit: '10010000' }, mux);
+    const latest = manager.latestSpendingAuth(sellerPeerId)!;
+    expect(latest.cumulativeAmount).toBe('18950');
+    expect(decodeWorkerTail(latest.metadata)).toEqual([{ worker, cumulativeAmount: 9_000n }]);
+    expect(store.getChannel(channelId)!.workerCreditDue ?? null).toBeNull();
+  });
+
+  it('credits workers from headroom already signed as well as the new increment on a 402 catch-up', async () => {
+    const sellerPeerId = fakePeerId('seller-pool-extend-headroom');
+    store.close();
+    store = new ChannelStore(tempDir);
+    manager = new BuyerPaymentManager(identity, makeConfig(tempDir, { maxPerRequestUsdc: 10_000n, maxReserveAmountUsdc: 100_000n }), store);
+    manager.setSigner(identity.wallet);
+    mux = createMockPaymentMux();
+    await manager.authorizeSpending(sellerPeerId, mux, 10_000n, 100_000n, TEST_PRICING);
+    const channelId = (mux.sentSpendingAuths[0] as Record<string, string>).channelId!;
+    manager.handleAuthAck(sellerPeerId, { channelId });
+    // 10000 signed ahead, nothing counted yet: the prepaid window is used up.
+    await manager.handleNeedAuth(sellerPeerId, { channelId, requiredCumulativeAmount: '10000', currentAcceptedCumulative: '0', deposit: '100000' }, mux);
+    const workerA = '0x1000000000000000000000000000000000000001';
+    const workerB = '0x2000000000000000000000000000000000000002';
+    const usage = { inputTokens: 1000n, cachedInputTokens: 0n, outputTokens: 400n };
+    // Two verified answers whose NeedAuths were missed: 8000 and 4000.
+    for (const [requestId, worker, cost] of [['req-a', workerA, 8_000n], ['req-b', workerB, 4_000n]] as const) {
+      manager.recordWorkerAttribution(sellerPeerId, requestId, worker);
+      manager.recordDeliveredResponse(sellerPeerId, requestId, { costUsdc: cost });
+      manager.recordWorkerDelivery(sellerPeerId, requestId, usage);
+    }
+    mux.sentSpendingAuths.length = 0;
+    // The catch-up signs 12000: 10000 already signed plus 2000 new. Both answers are credited in full.
+    await manager.extendCurrentSpendingAuth(sellerPeerId, 1n, mux, 12_000n);
+    expect(manager.getCumulativeAmount(sellerPeerId)).toBe(12_000n);
+    const sent = mux.sentSpendingAuths[0] as { metadata: string };
+    expect(decodeWorkerTail(sent.metadata)).toEqual([
+      { worker: workerA, cumulativeAmount: 8_000n },
+      { worker: workerB, cumulativeAmount: 4_000n },
+    ]);
+    // Their usage is signed with them: the records the catch-up counted leave the ledger, so nothing signs it later.
+    const signed = decodeSpendingAuthMetadata(sent.metadata);
+    expect(signed.cumulativeInputTokens).toBe(2_000n);
+    expect(signed.cumulativeOutputTokens).toBe(800n);
+    expect(signed.cumulativeRequestCount).toBe(2n);
+    // A later signing does not count them again.
+    manager.trackPoolSellerRequest(sellerPeerId, 'req-c');
+    manager.recordDeliveredResponse(sellerPeerId, 'req-c', { costUsdc: 1_000n });
+    await manager.signPerRequestAuth(sellerPeerId, { inputBytes: SAMPLE_INPUT, outputBytes: SAMPLE_OUTPUT, requestId: 'req-c', service: 'qwen' });
+    expect(decodeSpendingAuthMetadata(manager.latestSpendingAuth(sellerPeerId)!.metadata).cumulativeRequestCount).toBe(3n);
+  });
+
+  for (const atCeiling of [false, true]) {
+    it(`pays the first worker answer after a restart from headroom signed before it, ${atCeiling ? 'at' : 'below'} the reserve ceiling`, async () => {
+      const sellerPeerId = fakePeerId(`seller-pool-restart-headroom-${atCeiling}`);
+      const reserve = atCeiling ? 10_000n : 100_000n;
+      const restart = () => {
+        store.close();
+        store = new ChannelStore(tempDir);
+        manager = new BuyerPaymentManager(identity, makeConfig(tempDir, { maxPerRequestUsdc: 10_000n, maxReserveAmountUsdc: reserve }), store);
+        manager.setSigner(identity.wallet);
+        // A request to the pool marks it again before anything is signed.
+        manager.markWorkerSeller(sellerPeerId);
+      };
+      restart();
+      mux = createMockPaymentMux();
+      await manager.authorizeSpending(sellerPeerId, mux, 10_000n, reserve, TEST_PRICING);
+      const channelId = (mux.sentSpendingAuths[0] as Record<string, string>).channelId!;
+      manager.handleAuthAck(sellerPeerId, { channelId });
+      // 10000 signed ahead of any answer.
+      await manager.handleNeedAuth(sellerPeerId, { channelId, requiredCumulativeAmount: '10000', currentAcceptedCumulative: '0', deposit: reserve.toString() }, mux);
+      expect(manager.getCumulativeAmount(sellerPeerId)).toBe(10_000n);
+
+      restart();
+      const worker = '0x1000000000000000000000000000000000000001';
+      manager.recordWorkerAttribution(sellerPeerId, 'req-w', worker);
+      manager.recordDeliveredResponse(sellerPeerId, 'req-w', { costUsdc: 4_000n });
+      manager.recordWorkerDelivery(sellerPeerId, 'req-w', { inputTokens: 1000n, cachedInputTokens: 0n, outputTokens: 400n });
+      await manager.signPerRequestAuth(sellerPeerId, { inputBytes: SAMPLE_INPUT, outputBytes: SAMPLE_OUTPUT, requestId: 'req-w', service: 'qwen' });
+      // The headroom covers the answer: no more USDC is authorized for it (one base unit carries the
+      // credit below the ceiling), and its worker is credited in full.
+      const latest = manager.latestSpendingAuth(sellerPeerId)!;
+      expect(latest.cumulativeAmount).toBe(atCeiling ? '10000' : '10001');
+      expect(decodeWorkerTail(latest.metadata)).toEqual([{ worker, cumulativeAmount: 4_000n }]);
+
+      // And again after another restart: the answer used 4000 of the headroom, and 6000 is left.
+      restart();
+      manager.recordWorkerAttribution(sellerPeerId, 'req-w2', worker);
+      manager.recordDeliveredResponse(sellerPeerId, 'req-w2', { costUsdc: 5_000n });
+      manager.recordWorkerDelivery(sellerPeerId, 'req-w2', { inputTokens: 1000n, cachedInputTokens: 0n, outputTokens: 400n });
+      await manager.signPerRequestAuth(sellerPeerId, { inputBytes: SAMPLE_INPUT, outputBytes: SAMPLE_OUTPUT, requestId: 'req-w2', service: 'qwen' });
+      const next = manager.latestSpendingAuth(sellerPeerId)!;
+      expect(next.cumulativeAmount).toBe(atCeiling ? '10000' : '10002');
+      expect(decodeWorkerTail(next.metadata)).toEqual([{ worker, cumulativeAmount: 9_000n }]);
+    });
+  }
+
+  it('frees the worker slots of answers that owe nothing', async () => {
+    const sellerPeerId = fakePeerId('seller-colony-pool-zero-cost');
+    const channelId = await manager.authorizeSpending(sellerPeerId, mux, 10_000n, TEST_PRICING);
+    await manager.handleAuthAck(sellerPeerId, { channelId });
+    const workers = Array.from({ length: 8 }, (_, i) => `0x${(i + 1).toString(16).padStart(40, '0')}`);
+    for (const [i, worker] of workers.entries()) {
+      const requestId = `req-zero-${i}`;
+      manager.recordWorkerAttribution(sellerPeerId, requestId, worker);
+      // A short answer on a priced model rounds to zero.
+      manager.recordDeliveredResponse(sellerPeerId, requestId, { costUsdc: 0n });
+      manager.recordWorkerDelivery(sellerPeerId, requestId, { inputTokens: 1n, cachedInputTokens: 0n, outputTokens: 1n });
+      await manager.handleNeedAuth(sellerPeerId, {
+        channelId, requiredCumulativeAmount: '0', currentAcceptedCumulative: '0', deposit: '1000000',
+        requestId, inputTokens: '1', outputTokens: '1', lastRequestCost: '0',
+      }, mux);
+    }
+    // None holds a slot: a ninth worker can be taken on this channel, and no rollover is asked for.
+    const ninth = '0x00000000000000000000000000000000000000ff';
+    expect(manager.creditableWorkers(sellerPeerId, [ninth])).toEqual([ninth]);
+    expect(manager.workerSlotsFull(sellerPeerId)).toBe(false);
+    // Each is retired as done: a later claim for one is refused.
+    mux.sentSpendingAuths.length = 0;
+    await manager.handleNeedAuth(sellerPeerId, {
+      channelId, requiredCumulativeAmount: '9000', currentAcceptedCumulative: '0', deposit: '1000000',
+      requestId: 'req-zero-0', inputTokens: '1000', outputTokens: '400', lastRequestCost: '9000',
+    }, mux);
+    expect(mux.sentSpendingAuths).toHaveLength(0);
+  });
+
+  it('reports a channel whose worker slots are all taken, once nothing on it is outstanding', async () => {
+    const sellerPeerId = fakePeerId('seller-colony-pool-slots');
+    const channelId = await manager.authorizeSpending(sellerPeerId, mux, 10_000n, TEST_PRICING);
+    await manager.handleAuthAck(sellerPeerId, { channelId });
+    const usage = { inputTokens: 100n, cachedInputTokens: 0n, outputTokens: 10n };
+    const workers = Array.from({ length: 8 }, (_, i) => `0x${(i + 1).toString(16).padStart(40, '0')}`);
+    for (const [i, worker] of workers.entries()) {
+      const requestId = `req-slot-${i}`;
+      manager.recordWorkerAttribution(sellerPeerId, requestId, worker);
+      manager.recordDeliveredResponse(sellerPeerId, requestId, { costUsdc: 100n });
+      manager.recordWorkerDelivery(sellerPeerId, requestId, usage);
+      await manager.signPerRequestAuth(sellerPeerId, {
+        inputBytes: SAMPLE_INPUT, outputBytes: SAMPLE_OUTPUT, sellerClaimedCost: 100n,
+        reportedInputTokens: 100n, reportedOutputTokens: 10n, service: 'qwen', requestId,
+      });
+    }
+    expect(decodeWorkerTail(manager.latestSpendingAuth(sellerPeerId)!.metadata)).toHaveLength(8);
+    // A ninth worker can't be credited here.
+    expect(manager.creditableWorkers(sellerPeerId, ['0x00000000000000000000000000000000000000ff'])).toEqual([]);
+    expect(manager.workerSlotsFull(sellerPeerId)).toBe(true);
+    // While a request to one of its workers runs, it is paid on this channel first.
+    manager.recordWorkerAttribution(sellerPeerId, 'req-running', workers[0]!);
+    expect(manager.workerSlotsFull(sellerPeerId)).toBe(false);
+  });
+
+  it('keeps every uncounted worker answer when more arrive than the request ledger holds', async () => {
+    const sellerPeerId = fakePeerId('seller-colony-pool-ledger-cap');
+    const channelId = await manager.authorizeSpending(sellerPeerId, mux, 10_000n, TEST_PRICING);
+    await manager.handleAuthAck(sellerPeerId, { channelId });
+    const worker = '0x1000000000000000000000000000000000000001';
+    const usage = { inputTokens: 1n, cachedInputTokens: 0n, outputTokens: 1n };
+    // Past the ledger's 512 records, with ordinary requests mixed in: those go first.
+    for (let i = 0; i < 600; i++) {
+      manager.trackPoolSellerRequest(sellerPeerId, `plain-${i}`);
+      manager.recordDeliveredResponse(sellerPeerId, `plain-${i}`, { costUsdc: 1n });
+      manager.recordWorkerAttribution(sellerPeerId, `req-${i}`, worker);
+      manager.recordDeliveredResponse(sellerPeerId, `req-${i}`, { costUsdc: 10n });
+      manager.recordWorkerDelivery(sellerPeerId, `req-${i}`, usage);
+    }
+    const { payload } = await manager.signPerRequestAuth(sellerPeerId, {
+      inputBytes: SAMPLE_INPUT, outputBytes: SAMPLE_OUTPUT, sellerClaimedCost: 10n,
+      reportedInputTokens: 1n, reportedOutputTokens: 1n, service: 'qwen', requestId: 'req-599',
+    });
+    expect(decodeWorkerTail(payload.metadata)).toEqual([{ worker, cumulativeAmount: 6_000n }]);
+  });
+
+  it('credits only the recipient whose answer verified when a request is encrypted for several workers', async () => {
+    const sellerPeerId = fakePeerId('seller-colony-pool-recipients');
+    const channelId = await manager.authorizeSpending(sellerPeerId, mux, 10_000n, TEST_PRICING);
+    await manager.handleAuthAck(sellerPeerId, { channelId });
+    const workerA = '0x1000000000000000000000000000000000000001';
+    const workerB = '0x2000000000000000000000000000000000000002';
+    const outsider = '0x3000000000000000000000000000000000000003';
+    const usage = { inputTokens: 100n, cachedInputTokens: 0n, outputTokens: 10n };
+    const stats = (requestId: string) => ({
+      inputBytes: SAMPLE_INPUT, outputBytes: SAMPLE_OUTPUT, sellerClaimedCost: 100n,
+      reportedInputTokens: 100n, reportedOutputTokens: 10n, service: 'qwen', requestId,
+    });
+    // The pool failed over to B: only B is credited.
+    manager.recordWorkerAttribution(sellerPeerId, 'req-a', [workerA, workerB]);
+    manager.recordDeliveredResponse(sellerPeerId, 'req-a', { costUsdc: 100n });
+    manager.recordWorkerDelivery(sellerPeerId, 'req-a', usage, workerB);
+    const { payload } = await manager.signPerRequestAuth(sellerPeerId, stats('req-a'));
+    expect(decodeWorkerTail(payload.metadata)).toEqual([{ worker: workerB, cumulativeAmount: 100n }]);
+    // An answer from a worker outside the set, or one that names no worker, is never paid.
+    manager.recordWorkerAttribution(sellerPeerId, 'req-b', [workerA, workerB]);
+    manager.recordWorkerDelivery(sellerPeerId, 'req-b', usage, outsider);
+    await expect(manager.signPerRequestAuth(sellerPeerId, stats('req-b'))).rejects.toThrow();
+    manager.recordWorkerAttribution(sellerPeerId, 'req-c', [workerA, workerB]);
+    manager.recordWorkerDelivery(sellerPeerId, 'req-c', usage);
+    await expect(manager.signPerRequestAuth(sellerPeerId, stats('req-c'))).rejects.toThrow();
+  });
+
+  describe('NeedAuth for colony pool requests', () => {
+    const worker = '0x1000000000000000000000000000000000000001';
+    const usage = { inputTokens: 1000n, cachedInputTokens: 0n, outputTokens: 400n };
+    const setup = async (name: string, pricing: typeof TEST_PRICING & { cachedInputUsdPerMillion?: number } = TEST_PRICING) => {
+      const sellerPeerId = fakePeerId(name);
+      const channelId = await manager.authorizeSpending(sellerPeerId, mux, 10_000n, pricing);
+      await manager.handleAuthAck(sellerPeerId, { channelId });
+      mux.sentSpendingAuths.length = 0;
+      manager.recordWorkerAttribution(sellerPeerId, 'req-pool', worker);
+      // Priced consistently with TEST_PRICING ($3 in, $15 out per million): 1000 in + 400 out = 9000.
+      const needAuth = (claim: { inputTokens: string; outputTokens: string; lastRequestCost: string; cachedInputTokens?: string; freshInputTokens?: string; requiredCumulativeAmount?: string } = { inputTokens: '1000', outputTokens: '400', lastRequestCost: '9000' }) => manager.handleNeedAuth(sellerPeerId, {
+        channelId, requiredCumulativeAmount: '19000', currentAcceptedCumulative: '10000', deposit: '1000000',
+        requestId: 'req-pool', ...claim,
+      }, mux);
+      // The worker's answer verified, priced by the buyer first as its request path does.
+      const answered = (answerUsage: typeof usage = usage, costUsdc = 9000n) => {
+        manager.recordDeliveredResponse(sellerPeerId, 'req-pool', { costUsdc });
+        manager.recordWorkerDelivery(sellerPeerId, 'req-pool', answerUsage);
+      };
+      return { needAuth, sellerPeerId, answered };
+    };
+
+    it('waits for the worker\'s answer to verify, then signs and attributes it', async () => {
+      const { needAuth, answered } = await setup('seller-pool-verified');
+      const pending = needAuth();
+      await new Promise((resolve) => setTimeout(resolve, 20));
+      expect(mux.sentSpendingAuths).toHaveLength(0);
+      answered();
+      await pending;
+      expect(mux.sentSpendingAuths).toHaveLength(1);
+      const sent = mux.sentSpendingAuths[0] as { metadata: string };
+      expect(decodeWorkerTail(sent.metadata)).toEqual([{ worker, cumulativeAmount: 9000n }]);
+    });
+
+    it('credits the worker from signed headroom when the answer\'s NeedAuth asks for no more than is signed', async () => {
+      const { needAuth, sellerPeerId, answered } = await setup('seller-pool-covered');
+      // A seller prompt signs ahead, before the answer: no worker to credit yet.
+      await manager.handleNeedAuth(sellerPeerId, { channelId: manager.getActiveSession(sellerPeerId)!.sessionId, requiredCumulativeAmount: '19000', currentAcceptedCumulative: '10000', deposit: '1000000' }, mux);
+      const signed = manager.latestSpendingAuth(sellerPeerId)!;
+      expect(BigInt(signed.cumulativeAmount)).toBeGreaterThanOrEqual(19_000n);
+      expect(decodeWorkerTail(signed.metadata)).toBeNull();
+      // The answer's NeedAuth asks for 19000, already signed: the auth is signed again with the worker in its
+      // tail, one unit higher, so the pool can settle it even when it already settled the headroom.
+      answered();
+      mux.sentSpendingAuths.length = 0;
+      await needAuth();
+      expect(mux.sentSpendingAuths).toHaveLength(1);
+      const sent = mux.sentSpendingAuths[0] as { cumulativeAmount: string; metadata: string };
+      expect(BigInt(sent.cumulativeAmount)).toBe(BigInt(signed.cumulativeAmount) + 1n);
+      expect(decodeWorkerTail(sent.metadata)).toEqual([{ worker, cumulativeAmount: 9000n }]);
+      // Counted once: the same frame again signs nothing.
+      mux.sentSpendingAuths.length = 0;
+      await needAuth();
+      expect(mux.sentSpendingAuths).toHaveLength(0);
+    });
+
+    it('signs a headroom-covered answer\'s usage with its worker credit, and counts it once', async () => {
+      const { needAuth, sellerPeerId, answered } = await setup('seller-pool-covered-usage');
+      await manager.handleNeedAuth(sellerPeerId, { channelId: manager.getActiveSession(sellerPeerId)!.sessionId, requiredCumulativeAmount: '19000', currentAcceptedCumulative: '10000', deposit: '1000000' }, mux);
+      const before = decodeSpendingAuthMetadata(manager.latestSpendingAuth(sellerPeerId)!.metadata);
+      answered();
+      mux.sentSpendingAuths.length = 0;
+      await needAuth();
+      // The auth that carries the worker's credit also carries the answer's usage: a settle or close
+      // with it hands Stats the full totals.
+      const sent = decodeSpendingAuthMetadata((mux.sentSpendingAuths[0] as { metadata: string }).metadata);
+      expect(sent.workers).toEqual([{ worker, cumulativeAmount: 9000n }]);
+      expect(sent.cumulativeInputTokens).toBe(before.cumulativeInputTokens + 1000n);
+      expect(sent.cumulativeOutputTokens).toBe(before.cumulativeOutputTokens + 400n);
+      expect(sent.cumulativeRequestCount).toBe(before.cumulativeRequestCount + 1n);
+      const close = decodeSpendingAuthMetadata((await manager.buildCloseChannelRequest(sellerPeerId)).metadata!);
+      expect(close.cumulativeInputTokens).toBe(sent.cumulativeInputTokens);
+      expect(close.cumulativeRequestCount).toBe(sent.cumulativeRequestCount);
+      // The seller's frame again, and the buyer's own signing after the response, count nothing more.
+      await needAuth();
+      const { payload } = await manager.signPerRequestAuth(sellerPeerId, {
+        inputBytes: SAMPLE_INPUT, outputBytes: SAMPLE_OUTPUT, requestId: 'req-pool',
+        reportedInputTokens: 1000n, reportedOutputTokens: 400n,
+      });
+      const after = decodeSpendingAuthMetadata(payload.metadata);
+      expect(after.cumulativeInputTokens).toBe(sent.cumulativeInputTokens);
+      expect(after.cumulativeOutputTokens).toBe(sent.cumulativeOutputTokens);
+      expect(after.cumulativeRequestCount).toBe(sent.cumulativeRequestCount);
+      expect(after.workers).toEqual([{ worker, cumulativeAmount: 9000n }]);
+    });
+
+    it('reports the base unit that carries headroom worker credit as spend, on both signing paths', async () => {
+      for (const path of ['need-auth', 'after-response'] as const) {
+        const { needAuth, sellerPeerId, answered } = await setup(`seller-pool-spend-${path}`);
+        const spends: bigint[] = [];
+        manager.setSpendListener((event) => { if (event.sellerPeerId === sellerPeerId) spends.push(BigInt(event.amountUsdc)); });
+        const before = manager.getCumulativeAmount(sellerPeerId);
+        await manager.handleNeedAuth(sellerPeerId, { channelId: manager.getActiveSession(sellerPeerId)!.sessionId, requiredCumulativeAmount: '19000', currentAcceptedCumulative: '10000', deposit: '1000000' }, mux);
+        const signed = BigInt(manager.latestSpendingAuth(sellerPeerId)!.cumulativeAmount);
+        answered();
+        if (path === 'need-auth') await needAuth();
+        else await manager.signPerRequestAuth(sellerPeerId, { inputBytes: SAMPLE_INPUT, outputBytes: SAMPLE_OUTPUT, requestId: 'req-pool' });
+        const latest = manager.latestSpendingAuth(sellerPeerId)!;
+        expect(decodeWorkerTail(latest.metadata)).toEqual([{ worker, cumulativeAmount: 9000n }]);
+        expect(BigInt(latest.cumulativeAmount)).toBe(signed + 1n);
+        // Every unit signed is reported once, the credit-carrying one included.
+        expect(spends.reduce((sum, amount) => sum + amount, 0n)).toBe(BigInt(latest.cumulativeAmount) - before);
+      }
+      manager.setSpendListener(null);
+    });
+
+    it('credits a headroom-covered answer once even when sending its authorization fails', async () => {
+      const { needAuth, sellerPeerId, answered } = await setup('seller-pool-covered-send-fails');
+      await manager.handleNeedAuth(sellerPeerId, { channelId: manager.getActiveSession(sellerPeerId)!.sessionId, requiredCumulativeAmount: '19000', currentAcceptedCumulative: '10000', deposit: '1000000' }, mux);
+      const signed = manager.latestSpendingAuth(sellerPeerId)!;
+      answered();
+      // The transport is gone when the credited authorization goes out.
+      const send = mux.sendSpendingAuth;
+      mux.sendSpendingAuth = () => { throw new Error('connection closed'); };
+      await expect(needAuth()).rejects.toThrow(/connection closed/);
+      mux.sendSpendingAuth = send;
+      // The authorization was committed: the seller's same NeedAuth again credits nothing more.
+      mux.sentSpendingAuths.length = 0;
+      await needAuth();
+      const latest = manager.latestSpendingAuth(sellerPeerId)!;
+      expect(BigInt(latest.cumulativeAmount)).toBe(BigInt(signed.cumulativeAmount) + 1n);
+      expect(decodeWorkerTail(latest.metadata)).toEqual([{ worker, cumulativeAmount: 9000n }]);
+    });
+
+    it('signs nothing after the response for a worker answer that authenticated no usage, whatever the buyer estimated', async () => {
+      const { sellerPeerId, answered } = await setup('seller-pool-zero-usage');
+      const before = manager.getCumulativeAmount(sellerPeerId);
+      // The buyer's own parse priced the response at 9000; the worker authenticated nothing.
+      answered({ inputTokens: 0n, cachedInputTokens: 0n, outputTokens: 0n }, 9000n);
+      const { payload } = await manager.signPerRequestAuth(sellerPeerId, {
+        inputBytes: SAMPLE_INPUT, outputBytes: SAMPLE_OUTPUT, requestId: 'req-pool',
+      });
+      expect(BigInt(payload.cumulativeAmount)).toBe(before);
+      expect(decodeWorkerTail(payload.metadata)).toBeNull();
+    });
+
+    it('prices a worker answer after the response from its authenticated usage, not a higher estimate', async () => {
+      const { sellerPeerId, answered } = await setup('seller-pool-authenticated-price');
+      const before = manager.getCumulativeAmount(sellerPeerId);
+      // 1000 in + 400 out = 9000 authenticated; the buyer's parse said 20000.
+      answered(usage, 20_000n);
+      const { payload } = await manager.signPerRequestAuth(sellerPeerId, {
+        inputBytes: SAMPLE_INPUT, outputBytes: SAMPLE_OUTPUT, requestId: 'req-pool',
+      });
+      expect(BigInt(payload.cumulativeAmount)).toBe(before + 9000n);
+      expect(decodeWorkerTail(payload.metadata)).toEqual([{ worker, cumulativeAmount: 9000n }]);
+    });
+
+    it('lets concurrent requests credit no more workers than a channel holds, counting ones still in flight', async () => {
+      const sellerPeerId = fakePeerId('seller-pool-slots');
+      const w = (i: number) => `0x${i.toString(16).padStart(40, '0')}`;
+      // Seven requests in flight, each to its own worker: one slot is left.
+      for (let i = 1; i <= 7; i++) manager.recordWorkerAttribution(sellerPeerId, `req-slot-${i}`, w(i));
+      // Two more, chosen before either is answered: the first takes the last slot, the second gets only known workers.
+      const first = manager.creditableWorkers(sellerPeerId, [w(8), w(9)]);
+      expect(first).toEqual([w(8)]);
+      manager.recordWorkerAttribution(sellerPeerId, 'req-slot-8', first);
+      expect(manager.creditableWorkers(sellerPeerId, [w(10), w(3)])).toEqual([w(3)]);
+      expect(manager.creditableWorkers(sellerPeerId, [w(10)])).toEqual([]);
+      // A request whose answer failed credits no one, so its worker's slot is free again.
+      manager.recordWorkerDelivery(sellerPeerId, 'req-slot-8', null);
+      expect(manager.creditableWorkers(sellerPeerId, [w(10)])).toEqual([w(10)]);
+    });
+
+    it('never charges a verified worker answer to a request sent free, on a channel with paid pricing', async () => {
+      const { sellerPeerId } = await setup('seller-pool-free-request');
+      manager.recordWorkerAttribution(sellerPeerId, 'req-free-worker', worker, true);
+      manager.recordWorkerDelivery(sellerPeerId, 'req-free-worker', usage);
+      const channelId = manager.getActiveSession(sellerPeerId)!.sessionId;
+      const signed = manager.getCumulativeAmount(sellerPeerId);
+      // Passes the paid pricing checks (1000 in + 400 out = 9000), so only the free flag refuses it.
+      await manager.handleNeedAuth(sellerPeerId, {
+        channelId, requiredCumulativeAmount: '19000', currentAcceptedCumulative: '10000', deposit: '1000000',
+        requestId: 'req-free-worker', inputTokens: '1000', outputTokens: '400', lastRequestCost: '9000',
+      }, mux);
+      expect(mux.sentSpendingAuths).toHaveLength(0);
+      await expect(manager.signPerRequestAuth(sellerPeerId, {
+        inputBytes: SAMPLE_INPUT, outputBytes: SAMPLE_OUTPUT, sellerClaimedCost: 9000n, requestId: 'req-free-worker', service: 'qwen',
+      })).rejects.toThrow(/sent free/);
+      expect(manager.getCumulativeAmount(sellerPeerId)).toBe(signed);
+    });
+
+    it('refuses a NeedAuth that arrives before a tampered or truncated answer fails verification', async () => {
+      const { needAuth, sellerPeerId } = await setup('seller-pool-fails-later');
+      const pending = needAuth();
+      await new Promise((resolve) => setTimeout(resolve, 20));
+      manager.recordWorkerDelivery(sellerPeerId, 'req-pool', null);
+      await pending;
+      expect(mux.sentSpendingAuths).toHaveLength(0);
+    });
+
+    it('refuses a pool seller\'s claim that drops or changes the request ID after a failed answer', async () => {
+      const { sellerPeerId } = await setup('seller-pool-untracked');
+      manager.recordWorkerDelivery(sellerPeerId, 'req-pool', null);
+      const channelId = manager.getActiveSession(sellerPeerId)!.sessionId;
+      const claim = { channelId, requiredCumulativeAmount: '19000', currentAcceptedCumulative: '10000', deposit: '1000000', inputTokens: '1000', outputTokens: '400', lastRequestCost: '9000' };
+      // No request ID at all, then a fresh one the buyer never sent.
+      await manager.handleNeedAuth(sellerPeerId, claim, mux);
+      await manager.handleNeedAuth(sellerPeerId, { ...claim, requestId: 'req-invented' }, mux);
+      // A zero-cost delivered claim is judged too.
+      await manager.handleNeedAuth(sellerPeerId, { ...claim, requestId: 'req-invented-2', lastRequestCost: '0' }, mux);
+      expect(mux.sentSpendingAuths).toHaveLength(0);
+      await expect(manager.signPerRequestAuth(sellerPeerId, {
+        inputBytes: SAMPLE_INPUT, outputBytes: SAMPLE_OUTPUT, sellerClaimedCost: 9000n, requestId: 'req-invented', service: 'qwen',
+      })).rejects.toThrow(/no verified answer/);
+      await expect(manager.signPerRequestAuth(sellerPeerId, {
+        inputBytes: SAMPLE_INPUT, outputBytes: SAMPLE_OUTPUT, sellerClaimedCost: 9000n,
+      })).rejects.toThrow(/no verified answer/);
+    });
+
+    it('pays a pool seller for an ordinary request the buyer sent it, and a marked seller only for those', async () => {
+      const sellerPeerId = fakePeerId('seller-pool-mixed');
+      const channelId = await manager.authorizeSpending(sellerPeerId, mux, 10_000n, TEST_PRICING);
+      await manager.handleAuthAck(sellerPeerId, { channelId });
+      mux.sentSpendingAuths.length = 0;
+      manager.markWorkerSeller(sellerPeerId);
+      const claim = { channelId, requiredCumulativeAmount: '19000', currentAcceptedCumulative: '10000', deposit: '1000000', inputTokens: '1000', outputTokens: '400', lastRequestCost: '9000' };
+      manager.recordDeliveredResponse(sellerPeerId, 'req-ordinary', { costUsdc: 9000n });
+      await manager.handleNeedAuth(sellerPeerId, { ...claim, requestId: 'req-ordinary' }, mux);
+      expect(mux.sentSpendingAuths).toHaveLength(0);
+      manager.trackPoolSellerRequest(sellerPeerId, 'req-ordinary');
+      await manager.handleNeedAuth(sellerPeerId, { ...claim, requestId: 'req-ordinary' }, mux);
+      expect(mux.sentSpendingAuths).toHaveLength(1);
+      // Ordinary work is never credited to a worker.
+      expect(decodeWorkerTail((mux.sentSpendingAuths[0] as { metadata: string }).metadata)).toBeNull();
+    });
+
+    it('does not reopen a pool seller\'s overdraft window on its own headroom prompts', async () => {
+      const prompts = async (sellerPeerId: string, pool: boolean) => {
+        const channelId = await manager.authorizeSpending(sellerPeerId, mux, 10_000n, TEST_PRICING);
+        await manager.handleAuthAck(sellerPeerId, { channelId });
+        if (pool) manager.markWorkerSeller(sellerPeerId);
+        mux.sentSpendingAuths.length = 0;
+        // Headroom prompts: no request, no delivered cost, each asking past the window.
+        for (const required of ['100000', '200000', '300000']) {
+          await manager.handleNeedAuth(sellerPeerId, { channelId, requiredCumulativeAmount: required, currentAcceptedCumulative: '0', deposit: '1000000' }, mux);
+        }
+        return manager.getCumulativeAmount(sellerPeerId);
+      };
+      // The pool keeps the one prepaid window ($0.10) and gets nothing more without an answer.
+      expect(await prompts(fakePeerId('seller-pool-headroom'), true)).toBe(100_000n);
+      expect(mux.sentSpendingAuths).toHaveLength(1);
+    });
+
+    it('leaves sellers without colony-pool workers unaffected', async () => {
+      const sellerPeerId = fakePeerId('seller-not-a-pool');
+      const channelId = await manager.authorizeSpending(sellerPeerId, mux, 10_000n, TEST_PRICING);
+      await manager.handleAuthAck(sellerPeerId, { channelId });
+      mux.sentSpendingAuths.length = 0;
+      manager.recordDeliveredResponse(sellerPeerId, 'req-any', { costUsdc: 9000n });
+      await manager.handleNeedAuth(sellerPeerId, {
+        channelId, requiredCumulativeAmount: '19000', currentAcceptedCumulative: '10000', deposit: '1000000',
+        inputTokens: '1000', outputTokens: '400', lastRequestCost: '9000', requestId: 'req-any',
+      }, mux);
+      expect(mux.sentSpendingAuths).toHaveLength(1);
+    });
+
+    it('refuses a NeedAuth that arrives after the answer failed verification', async () => {
+      const { needAuth, sellerPeerId } = await setup('seller-pool-failed');
+      manager.recordWorkerDelivery(sellerPeerId, 'req-pool', null);
+      await needAuth();
+      expect(mux.sentSpendingAuths).toHaveLength(0);
+    });
+
+    it('still refuses a failed delivery after later requests evict its record', async () => {
+      const { needAuth, sellerPeerId } = await setup('seller-pool-evicted');
+      manager.recordWorkerDelivery(sellerPeerId, 'req-pool', null);
+      // 512 later worker requests (each answered and verified) push req-pool out of the cache.
+      for (let i = 0; i < 600; i++) {
+        manager.recordWorkerAttribution(sellerPeerId, `req-later-${i}`, worker);
+        manager.recordWorkerDelivery(sellerPeerId, `req-later-${i}`, usage);
+      }
+      await needAuth();
+      expect(mux.sentSpendingAuths).toHaveLength(0);
+      await expect(manager.signPerRequestAuth(sellerPeerId, {
+        inputBytes: SAMPLE_INPUT, outputBytes: SAMPLE_OUTPUT, sellerClaimedCost: 9000n, requestId: 'req-pool',
+      })).rejects.toThrow(/no verified answer/);
+    });
+
+    it('keeps a pending delivery until its answer comes, refusing new worker requests meanwhile', async () => {
+      const { needAuth, sellerPeerId, answered } = await setup('seller-pool-pending-kept');
+      expect(() => {
+        for (let i = 0; i < 600; i++) manager.recordWorkerAttribution(sellerPeerId, `req-later-${i}`, worker);
+      }).toThrow(/still awaiting their answers/);
+      // req-pool was never evicted: its late answer is judged and its worker credited.
+      answered();
+      await needAuth();
+      expect(mux.sentSpendingAuths).toHaveLength(1);
+      expect(decodeWorkerTail((mux.sentSpendingAuths[0] as { metadata: string }).metadata)).toEqual([{ worker, cumulativeAmount: 9000n }]);
+    });
+
+    it('pays no worker answer through another request\'s signing until it verified, nor one evicted unpaid', async () => {
+      const { sellerPeerId } = await setup('seller-pool-aggregate');
+      // req-pool failed and was then evicted; a late answer for it still arrives, priced.
+      manager.recordWorkerDelivery(sellerPeerId, 'req-pool', null);
+      for (let i = 0; i < 600; i++) {
+        manager.recordWorkerAttribution(sellerPeerId, `req-later-${i}`, worker);
+        manager.recordWorkerDelivery(sellerPeerId, `req-later-${i}`, null);
+      }
+      manager.recordDeliveredResponse(sellerPeerId, 'req-pool', { costUsdc: 9000n });
+      // Another worker answer is priced but not yet verified.
+      manager.recordWorkerAttribution(sellerPeerId, 'req-unverified', worker);
+      manager.recordDeliveredResponse(sellerPeerId, 'req-unverified', { costUsdc: 7000n });
+      manager.trackPoolSellerRequest(sellerPeerId, 'req-plain');
+      manager.recordDeliveredResponse(sellerPeerId, 'req-plain', { costUsdc: 100n });
+      const before = manager.getCumulativeAmount(sellerPeerId);
+      const { payload } = await manager.signPerRequestAuth(sellerPeerId, {
+        inputBytes: SAMPLE_INPUT, outputBytes: SAMPLE_OUTPUT, sellerClaimedCost: 100n, requestId: 'req-plain',
+      });
+      expect(BigInt(payload.cumulativeAmount)).toBe(before + 100n);
+      expect(decodeWorkerTail(payload.metadata)).toBeNull();
+    });
+
+    it('still pays a verified answer whose NeedAuth comes after later requests filled the cache', async () => {
+      const { needAuth, sellerPeerId, answered } = await setup('seller-pool-deferred');
+      answered();
+      // 600 later worker requests (each failed) would push a record out; a verified answer not yet paid is kept.
+      for (let i = 0; i < 600; i++) {
+        manager.recordWorkerAttribution(sellerPeerId, `req-later-${i}`, worker);
+        manager.recordWorkerDelivery(sellerPeerId, `req-later-${i}`, null);
+      }
+      await needAuth();
+      expect(mux.sentSpendingAuths).toHaveLength(1);
+      const sent = mux.sentSpendingAuths[0] as { metadata: string };
+      expect(decodeWorkerTail(sent.metadata)).toEqual([{ worker, cumulativeAmount: 9000n }]);
+    });
+
+    it('retires worker answers a free allowance covered, so they never fill the owed limit', async () => {
+      const { needAuth, sellerPeerId } = await setup('seller-pool-allowance');
+      // More covered answers on a priced service than the owed limit (4,096) allows.
+      for (let i = 0; i < 4_200; i++) {
+        const id = `req-covered-${i}`;
+        manager.recordWorkerAttribution(sellerPeerId, id, worker);
+        manager.recordWorkerDelivery(sellerPeerId, id, usage);
+        manager.markRequestCovered(sellerPeerId, id);
+      }
+      expect(() => manager.recordWorkerAttribution(sellerPeerId, 'req-after', worker)).not.toThrow();
+      // A covered answer is still never paid for.
+      manager.recordWorkerDelivery(sellerPeerId, 'req-pool', usage);
+      manager.markRequestCovered(sellerPeerId, 'req-pool');
+      await needAuth();
+      expect(mux.sentSpendingAuths).toHaveLength(0);
+    });
+
+    it('refuses a NeedAuth from another seller naming a worker request', async () => {
+      const { sellerPeerId } = await setup('seller-pool-owner');
+      manager.recordWorkerDelivery(sellerPeerId, 'req-pool', usage);
+      const other = fakePeerId('seller-pool-other');
+      const channelId = await manager.authorizeSpending(other, mux, 10_000n, TEST_PRICING);
+      await manager.handleAuthAck(other, { channelId });
+      mux.sentSpendingAuths.length = 0;
+      await manager.handleNeedAuth(other, {
+        channelId, requiredCumulativeAmount: '19000', currentAcceptedCumulative: '10000', deposit: '1000000',
+        requestId: 'req-pool', inputTokens: '1000', outputTokens: '400', lastRequestCost: '9000',
+      }, mux);
+      expect(mux.sentSpendingAuths).toHaveLength(0);
+    });
+
+    it('refuses the first seller\'s NeedAuth after its failed attempt is retried through another seller', async () => {
+      const { needAuth, sellerPeerId } = await setup('seller-pool-retried-away');
+      manager.recordDeliveredResponse(sellerPeerId, 'req-pool', { costUsdc: 9000n });
+      manager.recordWorkerDelivery(sellerPeerId, 'req-pool', null);
+      const target = fakePeerId('seller-pool-retry-target');
+      manager.recordWorkerAttribution(target, 'req-pool', worker);
+      manager.recordWorkerDelivery(target, 'req-pool', usage);
+      await needAuth();
+      expect(mux.sentSpendingAuths).toHaveLength(0);
+    });
+
+    it('pays an ordinary fallback seller that reuses the request ID of a pool attempt that timed out', async () => {
+      const { sellerPeerId: pool } = await setup('seller-pool-timed-out');
+      // The pool attempt never answered: the buyer cut it off and failed its delivery.
+      manager.endPaidRequest(pool, 'req-pool', false, true);
+      manager.recordWorkerDelivery(pool, 'req-pool', null);
+      // The same serialized request goes to an ordinary seller, which answers.
+      const fallback = fakePeerId('seller-ordinary-fallback');
+      const channelId = await manager.authorizeSpending(fallback, mux, 10_000n, TEST_PRICING);
+      await manager.handleAuthAck(fallback, { channelId });
+      mux.sentSpendingAuths.length = 0;
+      manager.recordDeliveredResponse(fallback, 'req-pool', { costUsdc: 9000n });
+      await manager.handleNeedAuth(fallback, {
+        channelId, requiredCumulativeAmount: '9000', currentAcceptedCumulative: '0', deposit: '1000000',
+        requestId: 'req-pool', inputTokens: '1000', outputTokens: '400', lastRequestCost: '9000',
+      }, mux);
+      expect(mux.sentSpendingAuths).toHaveLength(1);
+      expect(manager.getCumulativeAmount(fallback)).toBe(9000n);
+      // The buyer's own signing after the response is not refused either.
+      manager.recordDeliveredResponse(fallback, 'req-next', { costUsdc: 100n });
+      await manager.signPerRequestAuth(fallback, {
+        inputBytes: SAMPLE_INPUT, outputBytes: SAMPLE_OUTPUT, requestId: 'req-next', service: 'qwen',
+      });
+      // Another pool attempt that fails, then the fallback's answer, paid by the buyer's own signing.
+      manager.recordWorkerAttribution(pool, 'req-pool-2', worker);
+      manager.endPaidRequest(pool, 'req-pool-2', false, true);
+      manager.recordWorkerDelivery(pool, 'req-pool-2', null);
+      manager.recordDeliveredResponse(fallback, 'req-pool-2', { costUsdc: 9000n });
+      const { payload } = await manager.signPerRequestAuth(fallback, {
+        inputBytes: SAMPLE_INPUT, outputBytes: SAMPLE_OUTPUT, requestId: 'req-pool-2', service: 'qwen',
+      });
+      expect(BigInt(payload.cumulativeAmount)).toBe(9000n + 100n + 9000n);
+      // The pool's own claim for its failed attempt stays refused.
+      mux.sentSpendingAuths.length = 0;
+      await manager.handleNeedAuth(pool, {
+        channelId: manager.getActiveSession(pool)!.sessionId, requiredCumulativeAmount: '19000', currentAcceptedCumulative: '10000',
+        deposit: '1000000', requestId: 'req-pool', inputTokens: '1000', outputTokens: '400', lastRequestCost: '9000',
+      }, mux);
+      expect(mux.sentSpendingAuths).toHaveLength(0);
+    });
+
+    it('refuses to pay for more tokens than the worker authenticated', async () => {
+      const { needAuth, answered } = await setup('seller-pool-inflated');
+      // Recorded as delivered, so only the worker's sealed usage can refuse the claim.
+      answered();
+      // Consistently priced, but for 600 output tokens where the worker sealed 400.
+      await needAuth({ inputTokens: '1000', outputTokens: '600', lastRequestCost: '12000' });
+      expect(mux.sentSpendingAuths).toHaveLength(0);
+    });
+
+    describe('with cached input', () => {
+      // $3 fresh, $0.30 cached, $15 out per million. The worker sealed 1000 input
+      // tokens, 900 of them cached: 100 * 3 + 900 * 0.3 + 400 * 15 = 6570.
+      const cachedPricing = { ...TEST_PRICING, cachedInputUsdPerMillion: 0.3 };
+      const cachedUsage = { inputTokens: 1000n, cachedInputTokens: 900n, outputTokens: 400n };
+
+      describe('announced free in signed metadata', () => {
+        // $3 fresh, cache hits free, $15 out: 100 * 3 + 900 * 0 + 400 * 15 = 6300. At the input rate: 9000.
+        const announcedPricing = (version: number) => {
+          const latest: PeerMetadata = {
+            peerId: 'ab'.repeat(20) as PeerMetadata['peerId'], version: METADATA_VERSION, region: 'eu', timestamp: 1_700_000_000_000, signature: 'cd'.repeat(65),
+            providers: [{ provider: 'colony-pool', services: ['qwen'], defaultPricing: { ...TEST_PRICING, cachedInputUsdPerMillion: 0 }, maxConcurrency: 1, currentLoad: 0 }],
+          };
+          const decoded = decodeMetadata(encodeMetadata(getMetadataCodec(version).fromLatest(latest)));
+          return mergeProviderAnnouncements(decoded.providers).providerPricing['colony-pool']!.services!['qwen']!;
+        };
+
+        it('reads free cache hits from the newest metadata, and as the input price from v19', () => {
+          expect(announcedPricing(METADATA_VERSION)).toEqual({ ...TEST_PRICING, cachedInputUsdPerMillion: 0 });
+          expect(announcedPricing(19)).toEqual(TEST_PRICING);
+        });
+
+        it('signs a worker\'s cache hits at zero when the seller asks for that', async () => {
+          const { needAuth, answered } = await setup('seller-pool-free-cache-needauth', announcedPricing(METADATA_VERSION));
+          // The buyer's own parse priced the cache hits at the input rate.
+          answered(cachedUsage, 9000n);
+          await needAuth({ inputTokens: '1000', cachedInputTokens: '900', freshInputTokens: '100', outputTokens: '400', lastRequestCost: '6300', requiredCumulativeAmount: '16300' });
+          expect(mux.sentSpendingAuths).toHaveLength(1);
+          expect(decodeWorkerTail((mux.sentSpendingAuths[0] as { metadata: string }).metadata)).toEqual([{ worker, cumulativeAmount: 6300n }]);
+        });
+
+        it('authorizes a worker\'s cache hits at zero on its own, before a close', async () => {
+          const { sellerPeerId, answered } = await setup('seller-pool-free-cache-fallback', announcedPricing(METADATA_VERSION));
+          const before = manager.getCumulativeAmount(sellerPeerId);
+          answered(cachedUsage, 9000n);
+          const { payload } = await manager.signPerRequestAuth(sellerPeerId, {
+            inputBytes: SAMPLE_INPUT, outputBytes: SAMPLE_OUTPUT, requestId: 'req-pool',
+          });
+          expect(BigInt(payload.cumulativeAmount)).toBe(before + 6300n);
+          expect(decodeWorkerTail(payload.metadata)).toEqual([{ worker, cumulativeAmount: 6300n }]);
+        });
+      });
+
+      it('signs the authenticated fresh and cached split', async () => {
+        const { needAuth, answered } = await setup('seller-pool-cached-ok', cachedPricing);
+        answered(cachedUsage, 6570n);
+        await needAuth({ inputTokens: '1000', cachedInputTokens: '900', freshInputTokens: '100', outputTokens: '400', lastRequestCost: '6570' });
+        expect(mux.sentSpendingAuths).toHaveLength(1);
+      });
+
+      it('refuses cached input billed as fresh', async () => {
+        const { needAuth, answered } = await setup('seller-pool-cached-as-fresh', cachedPricing);
+        answered(cachedUsage, 6570n);
+        // Consistently priced for 1000 fresh tokens: 3000 + 6000.
+        await needAuth({ inputTokens: '1000', cachedInputTokens: '0', freshInputTokens: '1000', outputTokens: '400', lastRequestCost: '9000' });
+        expect(mux.sentSpendingAuths).toHaveLength(0);
+      });
+
+      it('refuses cached input billed as fresh when the fresh count is left out', async () => {
+        const { needAuth, answered } = await setup('seller-pool-cached-dropped', cachedPricing);
+        answered(cachedUsage, 6570n);
+        await needAuth({ inputTokens: '1000', outputTokens: '400', lastRequestCost: '9000' });
+        expect(mux.sentSpendingAuths).toHaveLength(0);
+      });
+
+      it('refuses an inflated cached count', async () => {
+        const { needAuth, answered } = await setup('seller-pool-cached-inflated', cachedPricing);
+        answered(cachedUsage, 6570n);
+        await needAuth({ inputTokens: '1000', cachedInputTokens: '5000', freshInputTokens: '100', outputTokens: '400', lastRequestCost: '7770' });
+        expect(mux.sentSpendingAuths).toHaveLength(0);
+      });
+
+      // Each reports 1000 input tokens, 900 of them cache hits (the last also a cache write), and 400 out.
+      const cacheReports: Array<[string, Record<string, unknown>]> = [
+        ['separate cache-hit counts', { prompt_tokens: 1000, completion_tokens: 400, prompt_cache_hit_tokens: 900, prompt_cache_miss_tokens: 100 }],
+        ['cache hits as a subset of input', { input_tokens: 1000, output_tokens: 400, input_tokens_details: { cached_tokens: 900 } }],
+        ['the same cache hits twice', { prompt_tokens: 1000, completion_tokens: 400, prompt_tokens_details: { cached_tokens: 900 }, cache_read_input_tokens: 900 }],
+        ['cache reads and a cache write', { input_tokens: 50, cache_creation_input_tokens: 50, cache_read_input_tokens: 900, output_tokens: 400 }],
+      ];
+
+      it.each(cacheReports)('bills, attributes and verifies a sealed answer reporting %s identically', async (_name, reported) => {
+        for (const stream of [false, true]) {
+          const { needAuth, answered } = await setup(`seller-pool-cache-${_name}-${stream}`, cachedPricing);
+          const workerKey = generateWorkerEncryptionKey();
+          const sealed = await sealRequest({ body: enc.encode(JSON.stringify({ model: 'qwen', stream })), worker, workerKey: workerKey.publicKey });
+          const { sealer } = openRequest(sealed.body, worker, workerKey);
+          let wire: Uint8Array;
+          if (stream) {
+            const events = `data: ${JSON.stringify({ choices: [{ delta: { content: 'hi' } }] })}\n\ndata: ${JSON.stringify({ choices: [], usage: reported })}\n\ndata: [DONE]\n\n`;
+            wire = new Uint8Array([...sealer.pushStream(enc.encode(events), 200), ...sealer.finishStream(200)]);
+            sealed.opener.pushStream(wire, 200);
+          } else {
+            wire = sealer.sealBody(enc.encode(JSON.stringify({ choices: [{ message: { content: 'hi' } }], usage: reported })), 200);
+            sealed.opener.openBody(wire, 200);
+          }
+          // The seller bills what it reads from the clear copy, as seller-request-handler does.
+          const billed = parseResponseUsage(wire);
+          const cost = computeUsageCostUsdc(billed, cachedPricing);
+          expect(cost).toBe(6570n);
+          // The worker records the same cost as owed.
+          expect(answerCostUsdc(usageCounts(sealer.usage), cachedPricing)).toBe(cost);
+          // The buyer finds the clear copy matches the sealed one, signs the seller's claim and attributes the same cost.
+          const { authenticated, clear } = sealed.opener.usage;
+          expect(clear).toEqual(authenticated);
+          answered(usageCounts(authenticated), cost);
+          mux.sentSpendingAuths.length = 0;
+          await needAuth({
+            inputTokens: String(billed.inputTokens), cachedInputTokens: String(billed.cachedInputTokens),
+            freshInputTokens: String(billed.freshInputTokens), outputTokens: String(billed.outputTokens),
+            lastRequestCost: String(cost), requiredCumulativeAmount: String(10_000n + cost),
+          });
+          expect(mux.sentSpendingAuths).toHaveLength(1);
+          expect(decodeWorkerTail((mux.sentSpendingAuths[0] as { metadata: string }).metadata)).toEqual([{ worker, cumulativeAmount: cost }]);
+        }
+      });
+
+      it('refuses a cost above the authenticated usage even within the estimate tolerance', async () => {
+        const { needAuth, answered } = await setup('seller-pool-cached-tolerance', cachedPricing);
+        answered(cachedUsage, 6570n);
+        await needAuth({ inputTokens: '1000', cachedInputTokens: '900', freshInputTokens: '100', outputTokens: '400', lastRequestCost: '8000' });
+        expect(mux.sentSpendingAuths).toHaveLength(0);
+      });
+    });
+
+    it('prices a per-request auth from the worker\'s authenticated usage, not reported counts', async () => {
+      const sellerPeerId = fakePeerId('seller-pool-per-request-usage');
+      const { answered } = await setup('seller-pool-per-request-usage');
+      answered();
+      const { payload } = await manager.signPerRequestAuth(sellerPeerId, {
+        inputBytes: SAMPLE_INPUT, outputBytes: SAMPLE_OUTPUT, sellerClaimedCost: 9000n, requestId: 'req-pool',
+        reportedInputTokens: 50_000n, reportedOutputTokens: 50_000n, service: 'qwen',
+      });
+      const tokens = decodeMetadataTokens(payload.metadata);
+      expect(tokens.inputTokens).toBe(1000n);
+      expect(tokens.outputTokens).toBe(400n);
+    });
+
+    it('pays a worker\'s authenticated price, not a larger claim within the estimate tolerance', async () => {
+      const sellerPeerId = fakePeerId('seller-pool-per-request-cap');
+      const { answered } = await setup('seller-pool-per-request-cap');
+      answered();
+      const before = manager.getCumulativeAmount(sellerPeerId);
+      // 1000 in and 400 out price at 9000; 12,000 is within the 1.4x tolerance.
+      await manager.signPerRequestAuth(sellerPeerId, {
+        inputBytes: SAMPLE_INPUT, outputBytes: SAMPLE_OUTPUT, sellerClaimedCost: 12_000n, requestId: 'req-pool', service: 'qwen',
+      });
+      expect(manager.getCumulativeAmount(sellerPeerId) - before).toBe(9000n);
+    });
+
+    it('pays nothing for a worker\'s answer that authenticated no usage, instead of estimating from bytes', async () => {
+      const sellerPeerId = fakePeerId('seller-pool-per-request-zero');
+      await setup('seller-pool-per-request-zero');
+      manager.recordWorkerDelivery(sellerPeerId, 'req-pool', { inputTokens: 0n, cachedInputTokens: 0n, outputTokens: 0n });
+      const before = manager.getCumulativeAmount(sellerPeerId);
+      await manager.signPerRequestAuth(sellerPeerId, {
+        inputBytes: SAMPLE_INPUT, outputBytes: SAMPLE_OUTPUT, requestId: 'req-pool', service: 'qwen',
+      });
+      expect(manager.getCumulativeAmount(sellerPeerId)).toBe(before);
+    });
+
+    it('a zero-cost NeedAuth cannot clear a failed delivery for a later paid claim', async () => {
+      const { needAuth, sellerPeerId } = await setup('seller-pool-zero-cost');
+      const before = manager.getCumulativeAmount(sellerPeerId);
+      manager.recordWorkerDelivery(sellerPeerId, 'req-pool', null);
+      await needAuth({ inputTokens: '0', outputTokens: '0', lastRequestCost: '0' });
+      await needAuth();
+      expect(mux.sentSpendingAuths).toHaveLength(0);
+      expect(manager.getCumulativeAmount(sellerPeerId)).toBe(before);
+    });
+
+    it('refuses a second claim for a worker request already paid by the buyer', async () => {
+      const { needAuth, sellerPeerId } = await setup('seller-pool-buyer-first');
+      manager.recordWorkerDelivery(sellerPeerId, 'req-pool', usage);
+      await manager.signPerRequestAuth(sellerPeerId, {
+        inputBytes: SAMPLE_INPUT, outputBytes: SAMPLE_OUTPUT, sellerClaimedCost: 9000n, requestId: 'req-pool', service: 'qwen',
+      });
+      const paid = manager.getCumulativeAmount(sellerPeerId);
+      mux.sentSpendingAuths.length = 0;
+      // The seller's NeedAuth for the same request, asking past what was signed.
+      await manager.handleNeedAuth(sellerPeerId, {
+        channelId: manager.getActiveSession(sellerPeerId)!.sessionId, requiredCumulativeAmount: (paid + 9000n).toString(),
+        currentAcceptedCumulative: paid.toString(), deposit: '1000000',
+        requestId: 'req-pool', inputTokens: '1000', outputTokens: '400', lastRequestCost: '9000',
+      }, mux);
+      expect(mux.sentSpendingAuths).toHaveLength(0);
+      expect(manager.getCumulativeAmount(sellerPeerId)).toBe(paid);
+      await needAuth();
+      expect(mux.sentSpendingAuths).toHaveLength(0);
+    });
+
+    it('does not charge a retired worker request again after its counted entry is trimmed', async () => {
+      const { needAuth, sellerPeerId } = await setup('seller-pool-trimmed');
+      manager.recordWorkerDelivery(sellerPeerId, 'req-pool', usage);
+      await needAuth();
+      const paid = manager.getCumulativeAmount(sellerPeerId);
+      // 600 later counted requests push req-pool out of the counted-request tracker.
+      for (let i = 0; i < 600; i++) {
+        manager.trackPoolSellerRequest(sellerPeerId, `req-free-${i}`);
+        await manager.signPerRequestAuth(sellerPeerId, {
+          inputBytes: new Uint8Array(), outputBytes: new Uint8Array(), sellerClaimedCost: 0n, requestId: `req-free-${i}`,
+        });
+      }
+      const { payload } = await manager.signPerRequestAuth(sellerPeerId, {
+        inputBytes: SAMPLE_INPUT, outputBytes: SAMPLE_OUTPUT, sellerClaimedCost: 9000n, requestId: 'req-pool', service: 'qwen',
+      });
+      expect(BigInt(payload.cumulativeAmount)).toBe(paid);
+    });
+
+    it('never counts verified worker requests toward the unpaid-request limit', () => {
+      const sellerPeerId = fakePeerId('seller-pool-healthy');
+      // Free (verified, never billed) answers, far past the 16,384 unpaid limit.
+      for (let i = 0; i < 17_000; i++) {
+        manager.recordWorkerAttribution(sellerPeerId, `req-free-${i}`, worker, true);
+        manager.recordWorkerDelivery(sellerPeerId, `req-free-${i}`, usage);
+      }
+      expect(() => manager.recordWorkerAttribution(sellerPeerId, 'req-next', worker)).not.toThrow();
+      // Unanswered ones still count.
+      const flaky = fakePeerId('seller-pool-flaky');
+      expect(() => {
+        for (let i = 0; i < 17_500; i++) {
+          manager.recordWorkerAttribution(flaky, `req-lost-${i}`, worker);
+          manager.recordWorkerDelivery(flaky, `req-lost-${i}`, null);
+        }
+      }).toThrow(/Too many unpaid colony-pool requests/);
+    });
+
+    it('refuses to sign a per-request auth for an unverified worker answer', async () => {
+      await setup('seller-pool-per-request');
+      await expect(manager.signPerRequestAuth(fakePeerId('seller-pool-per-request'), {
+        inputBytes: SAMPLE_INPUT, outputBytes: SAMPLE_OUTPUT, sellerClaimedCost: 100n, requestId: 'req-pool',
+      })).rejects.toThrow(/no verified answer/);
+    });
   });
 
   // ── handleNeedAuth ─────────────────────────────────────────────
@@ -1620,6 +2673,219 @@ describe('BuyerPaymentManager', () => {
       sellerClaimedCost: 50_000n,
     });
     expect(BigInt(repeat.payload.cumulativeAmount)).toBe(110_000n);
+  });
+
+  it('attributes the whole cost of a ceiling-capped worker request to its worker', async () => {
+    store.close();
+    store = new ChannelStore(tempDir);
+    manager = new BuyerPaymentManager(
+      identity,
+      makeConfig(tempDir, { maxReserveAmountUsdc: 100_000n, maxPerRequestUsdc: 100_000n }),
+      store,
+    );
+    manager.setSigner(Wallet.createRandom());
+    const worker = '0x1000000000000000000000000000000000000001';
+    const sellerPeerId = fakePeerId('seller-pool-capped');
+    const channelId = await manager.authorizeSpending(sellerPeerId, mux, 100_000n);
+    manager.handleAuthAck(sellerPeerId, { channelId });
+
+    manager.recordDeliveredResponse(sellerPeerId, 'chat-1', { costUsdc: 60_000n });
+    await manager.handleNeedAuth(sellerPeerId, {
+      channelId, requestId: 'chat-1', requiredCumulativeAmount: '60000', currentAcceptedCumulative: '0',
+      deposit: '1000000', lastRequestCost: '60000',
+    }, mux);
+    manager.recordWorkerAttribution(sellerPeerId, 'chat-2', worker);
+    manager.recordDeliveredResponse(sellerPeerId, 'chat-2', { costUsdc: 50_000n });
+    manager.recordWorkerDelivery(sellerPeerId, 'chat-2', { inputTokens: 1000n, cachedInputTokens: 0n, outputTokens: 400n });
+    // 50_000, of which NeedAuth signs 40_000 up to the ceiling.
+    await manager.handleNeedAuth(sellerPeerId, {
+      channelId, requestId: 'chat-2', requiredCumulativeAmount: '110000', currentAcceptedCumulative: '60000',
+      deposit: '1000000', lastRequestCost: '50000',
+    }, mux);
+    expect(manager.getCumulativeAmount(sellerPeerId)).toBe(100_000n);
+    const { payload } = await manager.signPerRequestAuth(sellerPeerId, {
+      requestId: 'chat-2', inputBytes: new Uint8Array(), outputBytes: new Uint8Array(), sellerClaimedCost: 50_000n,
+    });
+    expect(BigInt(payload.cumulativeAmount)).toBe(110_000n);
+    expect(decodeWorkerTail(payload.metadata)).toEqual([{ worker, cumulativeAmount: 50_000n }]);
+  });
+
+  it('keeps a ceiling-capped worker request through cache eviction until its remainder is signed', async () => {
+    store.close();
+    store = new ChannelStore(tempDir);
+    manager = new BuyerPaymentManager(
+      identity,
+      makeConfig(tempDir, { maxReserveAmountUsdc: 100_000n, maxPerRequestUsdc: 100_000n }),
+      store,
+    );
+    manager.setSigner(Wallet.createRandom());
+    const worker = '0x1000000000000000000000000000000000000001';
+    const other = '0x2000000000000000000000000000000000000002';
+    const sellerPeerId = fakePeerId('seller-pool-capped-evicted');
+    const channelId = await manager.authorizeSpending(sellerPeerId, mux, 100_000n);
+    manager.handleAuthAck(sellerPeerId, { channelId });
+
+    manager.recordDeliveredResponse(sellerPeerId, 'chat-1', { costUsdc: 60_000n });
+    await manager.handleNeedAuth(sellerPeerId, {
+      channelId, requestId: 'chat-1', requiredCumulativeAmount: '60000', currentAcceptedCumulative: '0',
+      deposit: '1000000', lastRequestCost: '60000',
+    }, mux);
+    manager.recordWorkerAttribution(sellerPeerId, 'chat-2', worker);
+    manager.recordDeliveredResponse(sellerPeerId, 'chat-2', { costUsdc: 50_000n });
+    manager.recordWorkerDelivery(sellerPeerId, 'chat-2', { inputTokens: 1000n, cachedInputTokens: 0n, outputTokens: 400n });
+    // 50_000, of which NeedAuth signs 40_000 up to the ceiling.
+    await manager.handleNeedAuth(sellerPeerId, {
+      channelId, requestId: 'chat-2', requiredCumulativeAmount: '110000', currentAcceptedCumulative: '60000',
+      deposit: '1000000', lastRequestCost: '50000',
+    }, mux);
+    expect(manager.getCumulativeAmount(sellerPeerId)).toBe(100_000n);
+
+    // Many newer worker requests (more than the delivery cache holds) arrive before the remainder is signed.
+    for (let i = 0; i < 600; i++) {
+      manager.recordWorkerAttribution(sellerPeerId, `later-${i}`, other);
+      manager.recordWorkerDelivery(sellerPeerId, `later-${i}`, i % 2 === 0 ? { inputTokens: 1n, cachedInputTokens: 0n, outputTokens: 1n } : null);
+    }
+
+    // The reserve grows: the 10_000 left is signed and still credited to chat-2's worker.
+    const { payload } = await manager.signPerRequestAuth(sellerPeerId, {
+      requestId: 'chat-2', inputBytes: new Uint8Array(), outputBytes: new Uint8Array(), sellerClaimedCost: 50_000n,
+    });
+    expect(BigInt(payload.cumulativeAmount)).toBe(110_000n);
+    expect(decodeWorkerTail(payload.metadata)).toEqual([{ worker, cumulativeAmount: 50_000n }]);
+  });
+
+  it('lets NeedAuth collect a ceiling-capped worker remainder after cache eviction', async () => {
+    store.close();
+    store = new ChannelStore(tempDir);
+    manager = new BuyerPaymentManager(
+      identity,
+      makeConfig(tempDir, { maxReserveAmountUsdc: 100_000n, maxPerRequestUsdc: 100_000n }),
+      store,
+    );
+    manager.setSigner(Wallet.createRandom());
+    const worker = '0x1000000000000000000000000000000000000001';
+    const other = '0x2000000000000000000000000000000000000002';
+    const sellerPeerId = fakePeerId('seller-pool-capped-evicted-needauth');
+    const channelId = await manager.authorizeSpending(sellerPeerId, mux, 100_000n);
+    manager.handleAuthAck(sellerPeerId, { channelId });
+
+    manager.recordDeliveredResponse(sellerPeerId, 'chat-1', { costUsdc: 60_000n });
+    await manager.handleNeedAuth(sellerPeerId, {
+      channelId, requestId: 'chat-1', requiredCumulativeAmount: '60000', currentAcceptedCumulative: '0',
+      deposit: '1000000', lastRequestCost: '60000',
+    }, mux);
+    manager.recordWorkerAttribution(sellerPeerId, 'chat-2', worker);
+    manager.recordDeliveredResponse(sellerPeerId, 'chat-2', { costUsdc: 50_000n });
+    manager.recordWorkerDelivery(sellerPeerId, 'chat-2', { inputTokens: 1000n, cachedInputTokens: 0n, outputTokens: 400n });
+    await manager.handleNeedAuth(sellerPeerId, {
+      channelId, requestId: 'chat-2', requiredCumulativeAmount: '110000', currentAcceptedCumulative: '60000',
+      deposit: '1000000', lastRequestCost: '50000',
+    }, mux);
+    expect(manager.getCumulativeAmount(sellerPeerId)).toBe(100_000n);
+
+    for (let i = 0; i < 600; i++) {
+      manager.recordWorkerAttribution(sellerPeerId, `later-${i}`, other);
+      manager.recordWorkerDelivery(sellerPeerId, `later-${i}`, i % 2 === 0 ? { inputTokens: 1n, cachedInputTokens: 0n, outputTokens: 1n } : null);
+    }
+
+    // The seller prompts for the remainder (its cost was counted already): it stays chat-2's worker's.
+    for (let attempt = 0; attempt < 2 && manager.getCumulativeAmount(sellerPeerId) < 110_000n; attempt++) {
+      await manager.handleNeedAuth(sellerPeerId, {
+        channelId, requestId: 'chat-2', requiredCumulativeAmount: '110000', currentAcceptedCumulative: '100000',
+        deposit: '1000000',
+      }, mux);
+    }
+    expect(manager.getCumulativeAmount(sellerPeerId)).toBe(110_000n);
+    const last = mux.sentSpendingAuths.at(-1) as { metadata: string };
+    expect(decodeWorkerTail(last.metadata)).toEqual([{ worker, cumulativeAmount: 50_000n }]);
+  });
+
+  it('attributes the remainder NeedAuth signs after a capped post-response auth to the worker', async () => {
+    store.close();
+    store = new ChannelStore(tempDir);
+    manager = new BuyerPaymentManager(
+      identity,
+      makeConfig(tempDir, { maxReserveAmountUsdc: 100_000n, maxPerRequestUsdc: 100_000n }),
+      store,
+    );
+    manager.setSigner(Wallet.createRandom());
+    const worker = '0x1000000000000000000000000000000000000001';
+    const sellerPeerId = fakePeerId('seller-pool-capped-buyer-first');
+    const channelId = await manager.authorizeSpending(sellerPeerId, mux, 100_000n);
+    manager.handleAuthAck(sellerPeerId, { channelId });
+
+    manager.recordDeliveredResponse(sellerPeerId, 'chat-1', { costUsdc: 60_000n });
+    await manager.handleNeedAuth(sellerPeerId, {
+      channelId, requestId: 'chat-1', requiredCumulativeAmount: '60000', currentAcceptedCumulative: '0',
+      deposit: '1000000', lastRequestCost: '60000',
+    }, mux);
+    manager.recordWorkerAttribution(sellerPeerId, 'chat-2', worker);
+    manager.recordDeliveredResponse(sellerPeerId, 'chat-2', { costUsdc: 50_000n });
+    manager.recordWorkerDelivery(sellerPeerId, 'chat-2', { inputTokens: 1000n, cachedInputTokens: 0n, outputTokens: 400n });
+    const first = await manager.signPerRequestAuth(sellerPeerId, {
+      requestId: 'chat-2', inputBytes: new Uint8Array(), outputBytes: new Uint8Array(), sellerClaimedCost: 50_000n,
+    });
+    expect(BigInt(first.payload.cumulativeAmount)).toBe(100_000n);
+    for (let attempt = 0; attempt < 2 && manager.getCumulativeAmount(sellerPeerId) < 110_000n; attempt++) {
+      await manager.handleNeedAuth(sellerPeerId, {
+        channelId, requestId: 'chat-2', requiredCumulativeAmount: '110000', currentAcceptedCumulative: '100000',
+        deposit: '1000000',
+      }, mux);
+    }
+    expect(manager.getCumulativeAmount(sellerPeerId)).toBe(110_000n);
+    const last = mux.sentSpendingAuths.at(-1) as { metadata: string };
+    expect(decodeWorkerTail(last.metadata)).toEqual([{ worker, cumulativeAmount: 50_000n }]);
+  });
+
+  it('counts a partly paid worker request\'s cost once however often NeedAuth repeats it', async () => {
+    store.close();
+    store = new ChannelStore(tempDir);
+    manager = new BuyerPaymentManager(
+      identity,
+      makeConfig(tempDir, { maxReserveAmountUsdc: 100_000n, maxPerRequestUsdc: 100_000n }),
+      store,
+    );
+    manager.setSigner(Wallet.createRandom());
+    const worker = '0x1000000000000000000000000000000000000001';
+    const sellerPeerId = fakePeerId('seller-pool-repeated-remainder');
+    const channelId = await manager.authorizeSpending(sellerPeerId, mux, 100_000n);
+    manager.handleAuthAck(sellerPeerId, { channelId });
+
+    manager.recordDeliveredResponse(sellerPeerId, 'chat-1', { costUsdc: 60_000n });
+    await manager.handleNeedAuth(sellerPeerId, {
+      channelId, requestId: 'chat-1', requiredCumulativeAmount: '60000', currentAcceptedCumulative: '0',
+      deposit: '1000000', lastRequestCost: '60000',
+    }, mux);
+    manager.recordWorkerAttribution(sellerPeerId, 'chat-2', worker);
+    manager.recordDeliveredResponse(sellerPeerId, 'chat-2', { costUsdc: 50_000n });
+    manager.recordWorkerDelivery(sellerPeerId, 'chat-2', { inputTokens: 1000n, cachedInputTokens: 0n, outputTokens: 400n });
+    await manager.handleNeedAuth(sellerPeerId, {
+      channelId, requestId: 'chat-2', requiredCumulativeAmount: '110000', currentAcceptedCumulative: '60000',
+      deposit: '1000000', lastRequestCost: '50000',
+    }, mux);
+    expect(manager.getCumulativeAmount(sellerPeerId)).toBe(100_000n);
+    // The worker's answer counts toward verified cost, once.
+    expect(manager.getVerifiedCost(sellerPeerId)).toBe(110_000n);
+
+    // The seller repeats chat-2's claim, one unit at a time, then asks for far more.
+    for (let i = 0; i < 6; i++) {
+      const current = manager.getCumulativeAmount(sellerPeerId);
+      await manager.handleNeedAuth(sellerPeerId, {
+        channelId, requestId: 'chat-2', requiredCumulativeAmount: String(current + 1n), currentAcceptedCumulative: String(current),
+        deposit: '1000000', lastRequestCost: '50000',
+      }, mux);
+    }
+    for (let attempt = 0; attempt < 3; attempt++) {
+      const current = manager.getCumulativeAmount(sellerPeerId);
+      await manager.handleNeedAuth(sellerPeerId, {
+        channelId, requestId: 'chat-2', requiredCumulativeAmount: '1000000', currentAcceptedCumulative: String(current),
+        deposit: '1000000', lastRequestCost: '50000',
+      }, mux);
+    }
+    // Delivered: 60,000 + 50,000, however often it was claimed again.
+    expect(manager.getVerifiedCost(sellerPeerId)).toBe(110_000n);
+    // The window past it is maxPerRequestUsdc, never another 50,000 per repeat.
+    expect(manager.getCumulativeAmount(sellerPeerId)).toBeLessThanOrEqual(110_000n + 100_000n);
   });
 
   it('handleNeedAuth caps at reserve ceiling', async () => {
@@ -2799,6 +4065,39 @@ describe('BuyerPaymentManager', () => {
     expect(manager.getCumulativeAmount(sellerPeerId)).toBe(14_000n);
     expect(mux.sentSpendingAuths).toHaveLength(1);
     expect((mux.sentSpendingAuths[0] as Record<string, string>).cumulativeAmount).toBe('14000');
+  });
+
+  it('credits a worker whose answer a 402 catch-up pays, and refuses its NeedAuth after', async () => {
+    const sellerPeerId = fakePeerId('seller-pool-extend');
+    store.close();
+    store = new ChannelStore(tempDir);
+    manager = new BuyerPaymentManager(identity, makeConfig(tempDir, { maxPerRequestUsdc: 10_000n, maxReserveAmountUsdc: 100_000n }), store);
+    manager.setSigner(identity.wallet);
+    mux = createMockPaymentMux();
+    await manager.authorizeSpending(sellerPeerId, mux, 10_000n, 100_000n, TEST_PRICING);
+    const channelId = (mux.sentSpendingAuths[0] as Record<string, string>).channelId!;
+    manager.handleAuthAck(sellerPeerId, { channelId });
+    // The prepaid window is used up before the worker's answer is counted.
+    await manager.handleNeedAuth(sellerPeerId, { channelId, requiredCumulativeAmount: '10000', currentAcceptedCumulative: '0', deposit: '10000' }, mux);
+    const worker = '0x1000000000000000000000000000000000000001';
+    manager.recordWorkerAttribution(sellerPeerId, 'req-pool-402', worker);
+    manager.recordDeliveredResponse(sellerPeerId, 'req-pool-402', { costUsdc: 5_000n });
+    manager.recordWorkerDelivery(sellerPeerId, 'req-pool-402', { inputTokens: 1000n, cachedInputTokens: 0n, outputTokens: 100n });
+    mux.sentSpendingAuths.length = 0;
+
+    // The seller's 402 asks for everything it served: the reopen counts the answer the buyer
+    // received, at what its worker authenticated, and reopens the window by that much.
+    await manager.extendCurrentSpendingAuth(sellerPeerId, 1n, mux, 15_000n);
+    expect(manager.getCumulativeAmount(sellerPeerId)).toBe(14_500n);
+    const sent = mux.sentSpendingAuths[0] as { metadata: string };
+    // Credited at what the worker authenticated (1000 in + 100 out = 4500), not the 5000 recorded.
+    expect(decodeWorkerTail(sent.metadata)).toEqual([{ worker, cumulativeAmount: 4_500n }]);
+    // Paid by the catch-up: a claim for it now is refused.
+    await manager.handleNeedAuth(sellerPeerId, {
+      channelId, requestId: 'req-pool-402', requiredCumulativeAmount: '20000', currentAcceptedCumulative: '14500',
+      deposit: '1000000', inputTokens: '1000', outputTokens: '100', lastRequestCost: '5000',
+    }, mux);
+    expect(mux.sentSpendingAuths).toHaveLength(1);
   });
 
   it('extendCurrentSpendingAuth catches up to an explicit target in a single step within overdraft window', async () => {

@@ -1,6 +1,6 @@
 {
   "name": "@antseed/protocol",
-  "version": "0.1.23",
+  "version": "0.1.24",
   "description": "Antseed wire protocol: message types, frame/HTTP/payment codecs, and EIP-712 payment signatures. Portable — no Node-only dependencies",
   "type": "module",
   "files": [
@@ -89,6 +89,14 @@
       "import": "./dist/connection-state.js",
       "types": "./dist/connection-state.d.ts"
     },
+    "./worker-attribution": {
+      "import": "./dist/worker-attribution.js",
+      "types": "./dist/worker-attribution.d.ts"
+    },
+    "./colony-pool": {
+      "import": "./dist/colony-pool.js",
+      "types": "./dist/colony-pool.d.ts"
+    },
     "./model-identity": {
       "import": "./dist/model-identity.js",
       "types": "./dist/model-identity.d.ts"
@@ -98,7 +106,7 @@
     "prebuild": "node ../../scripts/remove-paths.mjs dist",
     "build": "tsc",
     "test": "vitest run",
-    "typecheck": "tsc --noEmit"
+    "typecheck": "tsc --noEmit && tsc -p tsconfig.test.json"
   },
   "dependencies": {
     "ethers": "~6.16.0"
