@@ -26,11 +26,28 @@ export function isCallableDataServiceName(service: string): boolean {
 }
 
 /**
+ * Whether a data service name is printable ASCII, so any HTTP stack carries it in a header
+ * (`x-antseed-service`) as it is, and every buyer reads it the same.
+ */
+export function isHeaderSafeDataServiceName(service: string): boolean {
+  return /^[\x20-\x7e]+$/.test(service);
+}
+
+/**
+ * Whether a data service name reads as a seller pin, `<peerId>@<service>`: a buyer would take
+ * its prefix for the seller to call and send the rest as the service, so no call could name it.
+ */
+export function isPinShapedDataServiceName(service: string): boolean {
+  return /^(?:0x)?[0-9a-f]{40}\s*@/i.test(service);
+}
+
+/**
  * The rules a service on a data protocol (`http-402`) breaks, empty when it follows them all:
  *
  * - it announces that protocol and no other, since it has one price per service;
  * - it lists that price as a unit billing model for the protocol (no components: free);
- * - its name can be written in a `/v1/data/<service>/` path.
+ * - its name can be written in a `/v1/data/<service>/` path, is printable ASCII, and does not
+ *   read as a seller pin (`<peerId>@<service>`).
  *
  * A seller checks its own providers with this before it serves them, and a buyer checks the
  * metadata it reads, so a service that breaks one is never listed under a price it cannot bill.
@@ -63,6 +80,18 @@ export function dataServiceConfigErrors(announcement: DataServiceAnnouncement): 
       errors.push({
         service,
         message: `Service "${service}" cannot be named in a ${DATA_SERVICE_PATH_PREFIX} path: a data service name has no "/", "\\", control character or surrounding space, and is not "." or ".."`,
+      });
+    }
+    if (!isHeaderSafeDataServiceName(service)) {
+      errors.push({
+        service,
+        message: `Service "${service}" is not printable ASCII: a data service name is carried in a header, so it uses printable ASCII only`,
+      });
+    }
+    if (isPinShapedDataServiceName(service)) {
+      errors.push({
+        service,
+        message: `Service "${service}" reads as a seller pin (<peerId>@<service>): a data service name does not start with a peer id and "@"`,
       });
     }
   }
