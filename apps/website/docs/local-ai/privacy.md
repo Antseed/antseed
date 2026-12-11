@@ -28,7 +28,7 @@ A buyer that doesn't want to trust the operator's choice can restrict which work
 
 The Mac app runs as a signed app with the hardened runtime, keeps its decryption and attestation keys in the Secure Enclave bound to the app, refuses debuggers and stops serving when System Integrity Protection is off. Every 5 minutes it signs an attestation of these protections, its code identity and its model files, which the pool passes to buyers.
 
-**Every current build attests not hardened.** The app hands the decrypted prompt to its bundled engine, a separate process the app's protections don't cover, over an owner-only Unix socket with no network port. So the Mac's owner can still read prompts in the engine's memory. Hardening is also the app's own report, signed by a key it chose, so pools and buyers show it as a label and never require it.
+**A build attests hardened only when its engine is protected too.** The app hands the decrypted prompt to its bundled engine, a separate process, over an owner-only Unix socket with no network port. The app reports hardened only when that engine is signed by the app's team with the hardened runtime and runs in confidential mode (as its execution witness reports), and the app is signed, its keys are bound to it, SIP is on and debuggers are refused. A development build, or one whose engine isn't running confidential, attests not hardened, and the Mac's owner can read prompts in the engine's memory. Hardening is also the app's own report, signed by a key it chose, so pools and buyers show it as a label and never require it.
 
 ## Apple-verified Macs
 
