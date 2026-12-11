@@ -8,7 +8,7 @@ import type { SerializedHttpRequest, SerializedHttpResponse, SerializedHttpRespo
 import type { PeerInfo } from '../src/types/peer.js';
 import { createTestAppleCa } from '../src/colony-pool/apple-attestation-testing.js';
 import { ASSIGNMENT_REFRESH_S } from '../src/colony-pool/client.js';
-import { WORKER_CERTIFICATE_USABILITY_MARGIN_S } from '../src/colony-pool/worker-crypto.js';
+import { WORKER_CERTIFICATE_USABILITY_MARGIN_S, WORKER_REASSIGN_HEADER } from '../src/colony-pool/worker-crypto.js';
 import {
   NodeWorkerE2EClient,
   deviceAttestationNonce,
@@ -485,6 +485,25 @@ describe('buyer requests to colony pools', () => {
     expect(pool.encryptedFor).toHaveLength(1);
     expect(pool.encryptedFor[0]).toHaveLength(1);
     expect(pool.encryptedFor[0]).not.toEqual(pool.handedBack[0]);
+    expect(pool.assigned).toHaveLength(1);
+  });
+
+  it('sends a handed-back request to its own worker again when the channel can credit no other, and the pool waits for it', async () => {
+    const channel = `0x${'ab'.repeat(32)}`;
+    let credited = '';
+    // Every attribution slot is taken: only the worker the channel already credits can still be paid.
+    const pool = fakePool({
+      workers: 3, reassignOnce: true, reassign: true,
+      bpm: { getActiveSession: () => ({ sessionId: channel }), creditableWorkers: (_seller: string, assigned: string[]) => assigned.filter((w) => w === credited) },
+    });
+    credited = pool.workers[0]!.wallet.address;
+    const response = await pool.handler.sendRequest(peer, chatRequest('hb1'));
+    expect(response.statusCode).toBe(200);
+    expect(pool.handedBack).toEqual([[credited]]);
+    expect(pool.encryptedFor).toEqual([[credited]]);
+    // The retry no longer lets the pool hand it back: it waits for that worker's slot.
+    const sent = pool.wire.filter((req) => req.path !== WORKER_ASSIGN_PATH);
+    expect(sent.map((req) => req.headers[WORKER_REASSIGN_HEADER])).toEqual(['1', undefined]);
     expect(pool.assigned).toHaveLength(1);
   });
 
@@ -1049,6 +1068,40 @@ describe('a shared pool assignment', () => {
     expect(signals[0]!.aborted).toBe(false);
     answer();
     await expect(waiting).resolves.toMatchObject({ recipients: [worker.wallet.address] });
+  });
+
+  it('starts no assign call for a request cancelled before it is sealed', async () => {
+    const unhandled = vi.fn();
+    process.on('unhandledRejection', unhandled);
+    try {
+      const client = new NodeWorkerE2EClient(Wallet.createRandom());
+      const assign = vi.fn(async (): Promise<SerializedHttpResponse> => { throw new Error('No worker is available for qwen'); });
+      const cancelled = new AbortController();
+      cancelled.abort();
+      await expect(client.seal(peer, chatRequest('x1'), 'qwen', assign, null, { signal: cancelled.signal })).rejects.toThrow(/abort/i);
+      expect(assign).not.toHaveBeenCalled();
+      // An assign call whose only waiter left before it failed: its failure is nobody's unhandled rejection.
+      const leaving = new AbortController();
+      let fail: () => void = () => {};
+      const failing = vi.fn((_body: Uint8Array, _signal: AbortSignal) => new Promise<SerializedHttpResponse>((_resolve, reject) => { fail = () => reject(new Error('No worker is available for qwen')); }));
+      const left = client.seal(peer, chatRequest('x2'), 'qwen', failing, null, { signal: leaving.signal });
+      await vi.waitFor(() => expect(failing).toHaveBeenCalledOnce());
+      leaving.abort();
+      await expect(left).rejects.toThrow(/abort/i);
+      fail();
+      await new Promise((resolve) => setTimeout(resolve, 10));
+      expect(unhandled).not.toHaveBeenCalled();
+    } finally {
+      process.off('unhandledRejection', unhandled);
+    }
+  });
+
+  it('rejects a request cancelled before it reaches the pool, without asking the pool for a worker', async () => {
+    const pool = fakePool();
+    const cancelled = new AbortController();
+    cancelled.abort();
+    await expect(pool.handler.sendRequest(peer, chatRequest('x3'), undefined, { signal: cancelled.signal })).rejects.toThrow(/abort/i);
+    expect(pool.wire).toHaveLength(0);
   });
 
   it('aborts the shared assign call once every request waiting on it has left, and asks again for the next', async () => {

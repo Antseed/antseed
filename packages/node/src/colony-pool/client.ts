@@ -229,6 +229,8 @@ export class NodeWorkerE2EClient implements WorkerE2EClient {
     channelId: string | null,
     options: WorkerSealOptions = {},
   ): Promise<SealedWorkerRequest> {
+    // A request its caller already gave up starts no assign call.
+    if (options.signal?.aborted) throw abortError(options.signal);
     const provider = headerValue(request.headers, 'x-antseed-provider').trim().toLowerCase();
     const key = assignmentKey(peer, provider, service);
     const held = await this.assignment(peer, provider, service, assign, options.signal);
@@ -240,25 +242,36 @@ export class NodeWorkerE2EClient implements WorkerE2EClient {
     if (pinned && ![...held.workers, ...(previous?.workers ?? [])].some(isPinned)) {
       throw new Error('The worker key this request was encrypted to is no longer assigned; it is not encrypted to another');
     }
-    // This request's workers: the held ones it was not handed back by, rotated so a buyer's
-    // concurrent requests start on different workers, then the first `recipients` the channel can credit.
+    // This request's workers, rotated so a buyer's concurrent requests start on different workers,
+    // then the first `recipients` the channel can credit.
     const creditable = (assigned: WorkerAssignment[]): WorkerAssignment[] => {
       if (pinned) assigned = assigned.filter(isPinned);
       if (assigned.length === 0) return [];
-      const open = assigned.filter((w) => !options.avoid?.has(w.worker.toLowerCase()));
-      const candidates = open.length > 0 ? open : assigned;
-      const start = (this.rotation.get(key) ?? 0) % candidates.length;
-      const ordered = [...candidates.slice(start), ...candidates.slice(0, start)];
+      const start = (this.rotation.get(key) ?? 0) % assigned.length;
+      const ordered = [...assigned.slice(start), ...assigned.slice(0, start)];
       if (!options.chooseRecipients) return ordered.slice(0, this.recipients);
       const chosen = new Set(options.chooseRecipients(ordered.map((w) => w.worker), this.recipients).map((w) => w.toLowerCase()));
       return ordered.filter((w) => chosen.has(w.worker.toLowerCase())).slice(0, this.recipients);
     };
-    let workers = creditable(held.workers);
-    if (workers.length === 0 && previous) {
-      // A refresh only spreads work: the channel can't credit the new workers, so it stays with the ones it had.
-      workers = creditable(previous.workers);
-      if (workers.length > 0 && !pinned) this.keep(key, held, { ...previous, assignedAt: this.now() });
+    const handedBack = (w: WorkerAssignment): boolean => options.avoid?.has(w.worker.toLowerCase()) === true;
+    let workers: WorkerAssignment[] = [];
+    let fromPrevious = false;
+    // Workers that did not hand this request back first. Only when the channel can credit none of
+    // them does it go back to one that did, which the pool then waits for (it is not told it may hand it back).
+    let toHandedBack = false;
+    for (const returned of [false, true]) {
+      workers = creditable(held.workers.filter((w) => handedBack(w) === returned));
+      if (workers.length === 0 && previous) {
+        // A refresh only spreads work: the channel can't credit the new workers, so it stays with the ones it had.
+        workers = creditable(previous.workers.filter((w) => handedBack(w) === returned));
+        fromPrevious = workers.length > 0;
+      }
+      if (workers.length > 0) {
+        toHandedBack = returned;
+        break;
+      }
     }
+    if (fromPrevious && !pinned) this.keep(key, held, { ...previous!, assignedAt: this.now() });
     if (workers.length === 0) {
       // Assigned again next time: the pool may then rank a worker this channel can credit.
       this.forget(peer.peerId, service);
@@ -286,7 +299,7 @@ export class NodeWorkerE2EClient implements WorkerE2EClient {
     });
     const headers: Record<string, string> = Object.fromEntries(Object.entries(request.headers).filter(([name]) => name.toLowerCase() !== 'content-length'));
     // Readable by one worker, and the buyer opted in: the pool may hand it back unsent when that one is busy and another is free.
-    if (this.reassign && this.recipients === 1 && held.workers.length > 1) headers[WORKER_REASSIGN_HEADER] = '1';
+    if (this.reassign && this.recipients === 1 && held.workers.length > 1 && !toHandedBack) headers[WORKER_REASSIGN_HEADER] = '1';
     return {
       recipients: workers.map((w) => w.worker),
       recipientKeys: workers.map((w) => ({ worker: w.worker, key: w.key.toLowerCase() })),
@@ -353,6 +366,8 @@ export class NodeWorkerE2EClient implements WorkerE2EClient {
         promise: this.requestAssignment(peer, key, service, (body) => assign(body, controller.signal), usable && !cached.forgotten ? cached : undefined)
           .finally(() => { if (this.pending.get(key) === entry) this.pending.delete(key); }),
       };
+      // Its waiters may all have left before it fails: that failure is no one's to handle.
+      entry.promise.catch(() => {});
       shared = entry;
       this.pending.set(key, entry);
     }
