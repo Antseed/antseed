@@ -421,13 +421,14 @@ export interface NodeConfig {
   /** Maximum wall time allowed for a streaming response. Default: 30 minutes. */
   maxStreamDurationMs?: number;
   /**
-   * Only send colony pools requests for workers whose Mac Apple attests, from
-   * the pool operator's MDM (docs/protocol/colony-pool.md). Apple attests the
-   * Mac the operator bound to the worker, not that the worker's keys are on it.
+   * Only send colony pools requests for workers whose operator-bound Mac Apple
+   * attests, from the pool operator's MDM (docs/protocol/colony-pool.md). Apple
+   * attests the Mac the operator bound to the worker, not that the worker's
+   * keys, or its decryption of requests, are on it.
    * A worker's own hardening report is self-signed, so it is shown but never
    * enforced.
    */
-  requireAppleVerifiedWorkers?: boolean;
+  requireAppleVerifiedBoundMacs?: boolean;
   /**
    * How many of a colony pool's top-ranked workers each request is encrypted
    * for (1 to 3, default 1). With 1, each request is readable by a single
@@ -2062,7 +2063,7 @@ export class AntseedNode extends EventEmitter {
   /** Colony pool trust policy, the same for every buyer identity. */
   private _workerPolicy(): NodeWorkerE2EClientOptions {
     return {
-      requireAppleVerifiedWorkers: this._config.requireAppleVerifiedWorkers === true,
+      requireAppleVerifiedBoundMacs: this._config.requireAppleVerifiedBoundMacs === true,
       ...(this._config.colonyPoolRecipients !== undefined ? { recipients: this._config.colonyPoolRecipients } : {}),
       ...(this._config.colonyPoolReassign === true ? { reassign: true } : {}),
       ...(this._config.colonyPoolAllowedWorkers ? { allowedWorkers: this._config.colonyPoolAllowedWorkers } : {}),

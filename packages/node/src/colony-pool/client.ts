@@ -44,14 +44,15 @@ export interface NodeWorkerE2EClientOptions {
    */
   recipients?: number;
   /**
-   * Only encrypt to workers whose Mac Apple attests (through the pool
-   * operator's MDM), in an attestation naming the worker and the key requests
-   * are sealed to. It proves the state of the Mac the operator bound to the
-   * worker, not that the worker's keys are on it: that rests on the operator.
-   * A worker's hardening report is signed by a key the worker chose, so it is
-   * never a requirement.
+   * Only encrypt to workers whose operator-bound Mac Apple attests (through
+   * the pool operator's MDM), in an attestation naming the worker and the key
+   * requests are sealed to. A policy on the state of the Mac the operator
+   * bound to the worker, not on where requests are decrypted: nothing Apple
+   * signs shows the worker's keys are on that Mac, so a worker could decrypt
+   * and serve off it. A worker's hardening report is signed by a key the
+   * worker chose, so it is never a requirement.
    */
-  requireAppleVerifiedWorkers?: boolean;
+  requireAppleVerifiedBoundMacs?: boolean;
   /**
    * Only encrypt to these worker addresses. The pool chooses the workers, and
    * its operator may run some itself: this is how a buyer keeps its requests
@@ -394,7 +395,7 @@ export class NodeWorkerE2EClient implements WorkerE2EClient {
     // Apple's attestation must name the Mac the worker attests it runs on, this worker and its keys.
     // Without the worker's own attestation it names nothing to check against: unless this buyer
     // requires Apple's, the worker is served as unattested (an older pool may still forward it).
-    if (certificate.deviceAttestation && (certificate.attestation || this.options.requireAppleVerifiedWorkers)) {
+    if (certificate.deviceAttestation && (certificate.attestation || this.options.requireAppleVerifiedBoundMacs)) {
       const device = verifyDeviceAttestation(certificate.deviceAttestation, {
         worker: certificate.worker,
         key: certificate.key,
@@ -406,8 +407,8 @@ export class NodeWorkerE2EClient implements WorkerE2EClient {
       });
       if (!device.valid) throw new Error(`Colony pool returned an invalid Apple device attestation: ${device.reason}`);
       usableUntil = Math.min(usableUntil, device.validUntil ?? now);
-    } else if (this.options.requireAppleVerifiedWorkers) {
-      throw new Error('Colony pool assigned a worker whose Mac Apple does not attest');
+    } else if (this.options.requireAppleVerifiedBoundMacs) {
+      throw new Error('Colony pool assigned a worker whose operator-bound Mac Apple does not attest');
     }
     return usableUntil;
   }

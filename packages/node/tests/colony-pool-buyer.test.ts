@@ -261,7 +261,7 @@ function fakePool(opts: { payments?: boolean; bpm?: Record<string, unknown>; fai
     registerPaymentMux: vi.fn(),
     workerE2E: opts.noHook ? undefined : new NodeWorkerE2EClient(opts.failSigning ? { address: buyer.address, signMessage: async () => { throw new Error('signer locked'); } } as never : buyer, {
       ...(opts.recipients ? { recipients: opts.recipients } : {}),
-      requireAppleVerifiedWorkers: opts.requireApple === true,
+      requireAppleVerifiedBoundMacs: opts.requireApple === true,
       deviceAttestationRoots: [(opts.appleCa ?? appleCa).rootPem],
       ...(opts.now ? { now: opts.now } : {}),
       // The buyer opted into reassignment of a request the pool hands back busy.

@@ -103,7 +103,7 @@ Antseed Colony keeps the Mac's serial number and hardware UUID out of its attest
 | `COLONY_POOL_MDM_URL`, `COLONY_POOL_MDM_API_KEY` | Your NanoMDM server and its API key |
 | `COLONY_POOL_MDM_WEBHOOK_PATH` | Secret webhook path, at least 16 random characters (required) |
 | `COLONY_POOL_MDM_WEBHOOK_PORT`, `COLONY_POOL_MDM_WEBHOOK_HOST` | Where the plain-HTTP webhook listens (`8791`, `127.0.0.1`). Put an HTTPS proxy or private tunnel in front of it and point NanoMDM at `https://<proxy>/<path>` |
-| `COLONY_POOL_MDM_DEVICES` | Each enrolled Mac bound to the worker that runs on it, `UDID=0xworker,…` (required). Apple attests the Mac, not the worker, so a worker naming a Mac bound to another is never Apple-verified |
-| `COLONY_POOL_REQUIRE_DEVICE_ATTESTATION` | Route only to workers whose bound Mac Apple attests. It proves the Mac's state, not that the worker's keys are on it |
+| `COLONY_POOL_MDM_DEVICES` | Each enrolled Mac bound to the worker you expect on it, `UDID=0xworker,…` (required). Apple attests the Mac, not the worker, so the binding is your word: a worker naming a Mac bound to another is never Apple-verified |
+| `COLONY_POOL_REQUIRE_DEVICE_ATTESTATION` | `true` to route only to workers whose bound Mac Apple attests. It checks that Mac's state, not where requests are decrypted: a worker could still decrypt them on another machine |
 
 See [Privacy and verification](/docs/local-ai/privacy) for what Apple's attestation proves.

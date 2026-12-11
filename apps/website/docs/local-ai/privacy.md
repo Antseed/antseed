@@ -20,7 +20,7 @@ By default each request is encrypted for one worker, so only one Mac can ever re
 
 ## The operator picks the workers
 
-The encryption keeps prompts from the pool seller, not from the worker it hands them to. The pool's operator chooses which workers get each buyer's requests, and it can run workers of its own. A buyer's client accepts any worker with a valid key certificate for that pool, so an operator that also runs a worker can route prompts to it, and that worker reads them as their intended recipient. Requiring Apple-verified workers doesn't change this: the operator can enroll its own Mac in its own MDM.
+The encryption keeps prompts from the pool seller, not from the worker it hands them to. The pool's operator chooses which workers get each buyer's requests, and it can run workers of its own. A buyer's client accepts any worker with a valid key certificate for that pool, so an operator that also runs a worker can route prompts to it, and that worker reads them as their intended recipient. Requiring an Apple-verified bound Mac doesn't change this: the operator can enroll its own Mac in its own MDM.
 
 A buyer that doesn't want to trust the operator's choice can restrict which workers it encrypts for. Its client then leaves every other worker out of the pool's assignment, and refuses the assignment when none of the chosen workers is in it.
 
@@ -34,7 +34,7 @@ The Mac app runs as a signed app with the hardened runtime, keeps its decryption
 
 A pool operator can run an MDM server and enroll Macs in it. Apple then attests, about once a week, that the Mac with that serial number has SIP on, in a certificate chain that leads to Apple's Enterprise Attestation root and that names the worker and its keys. The operator binds each enrolled Mac to the worker that runs on it.
 
-Buyers verify Apple's chain themselves and accept one up to 8 days old. A buyer whose SDK sets `requireAppleVerifiedWorkers` only uses Apple-verified workers. A pool with `COLONY_POOL_REQUIRE_DEVICE_ATTESTATION` only routes to them. Apple-verified means Apple attests the Mac the operator bound to the worker; it doesn't prove that the worker's keys, or its decryption of requests, are on that Mac.
+Buyers verify Apple's chain themselves and accept one up to 8 days old. A buyer whose SDK sets `requireAppleVerifiedBoundMacs` only uses workers whose operator-bound Mac Apple attests. A pool with `COLONY_POOL_REQUIRE_DEVICE_ATTESTATION` only routes to them. That means Apple attests the Mac the operator bound to the worker; it doesn't prove that the worker's keys, or its decryption of requests, are on that Mac, so such a worker could still decrypt and serve requests on another machine.
 
 ## Limits
 

@@ -143,9 +143,10 @@ export interface ColonyPoolOptions {
    */
   deviceBindings?: Map<string, string>;
   /**
-   * Only route to workers whose bound Mac Apple attests through the operator's MDM (SIP on, full
-   * Secure Boot, serial matches). It proves the Mac's state, not that the worker's keys are on it:
-   * that rests on `deviceBindings`.
+   * Only route to workers whose operator-bound Mac (`deviceBindings`) Apple attests through the
+   * operator's MDM (SIP on, full Secure Boot, serial matches). A policy on the bound Mac's state, not
+   * on where requests are decrypted: nothing Apple signs shows the worker's keys are on that Mac, so a
+   * worker could decrypt and serve off it (docs/protocol/colony-pool.md, Apple-verified Macs, Limits).
    */
   requireDeviceAttestation?: boolean;
   /**
@@ -359,8 +360,11 @@ export interface WorkerSummary {
   tokensPerSecond: number;
   /** The worker's latest attestation reports a hardened Mac (self-reported; shown, not enforced). */
   attested: boolean;
-  /** Apple attests the Mac bound to this worker (SIP on, full Secure Boot) through the operator's MDM. */
-  appleVerified: boolean;
+  /**
+   * Apple attests the Mac the operator bound to this worker (SIP on, full Secure Boot) through its MDM.
+   * Not proof that the worker runs on that Mac.
+   */
+  boundMacAppleVerified: boolean;
   /** Smoothed share of buyer dispatches that ended well, null until the first one. */
   reliability: number | null;
   /** Smoothed time to first byte, ms. */
@@ -500,7 +504,7 @@ export class ColonyPool {
       maxConcurrency: worker.maxConcurrency,
       tokensPerSecond: worker.rank.tokensPerSecond,
       attested: worker.hardened,
-      appleVerified: this.appleVerified(worker),
+      boundMacAppleVerified: this.boundMacAppleVerified(worker),
       reliability: worker.rank.reliability,
       firstByteMs: worker.rank.firstByteMs,
       benchedUntil: worker.rank.benchedUntil > now ? worker.rank.benchedUntil : null,
@@ -525,7 +529,7 @@ export class ColonyPool {
     return workers.map((worker) => ({
       ...worker.certificate,
       ...(worker.attestation ? { attestation: worker.attestation } : {}),
-      ...(worker.deviceAttestation && this.appleVerified(worker) ? { deviceAttestation: worker.deviceAttestation } : {}),
+      ...(worker.deviceAttestation && this.boundMacAppleVerified(worker) ? { deviceAttestation: worker.deviceAttestation } : {}),
     }));
   }
 
@@ -1155,10 +1159,10 @@ export class ColonyPool {
     worker.ws.close(4006, 'renew key certificate');
   }
 
-  /** With `requireDeviceAttestation`, only workers whose bound Mac Apple attests get buyers. */
+  /** With `requireDeviceAttestation`, only workers whose operator-bound Mac Apple attests get buyers. */
   private routable(worker: ConnectedWorker): boolean {
     if (worker.certificate.expires <= Math.floor(Date.now() / 1000) + WORKER_CERTIFICATE_USABILITY_MARGIN_S) return false;
-    return !this.opts.requireDeviceAttestation || this.appleVerified(worker);
+    return !this.opts.requireDeviceAttestation || this.boundMacAppleVerified(worker);
   }
 
   /** Why a service pinned with a files digest can't route to `worker`: its latest valid attestation doesn't name that checkpoint. */
@@ -1186,11 +1190,11 @@ export class ColonyPool {
   /**
    * Apple's attestation counts only beside the worker's own: it is bound to the
    * serial and keys that one reports, so a worker whose app statement lapsed
-   * (optional attestation) is served as plainly unattested. Apple-verified
-   * means Apple attests the Mac the operator bound to this worker, not that
-   * the worker's keys are on it (docs/protocol/colony-pool.md).
+   * (optional attestation) is served as plainly unattested. It means Apple
+   * attests the Mac the operator bound to this worker, not that the worker's
+   * keys, or its decryption of requests, are on it (docs/protocol/colony-pool.md).
    */
-  private appleVerified(worker: ConnectedWorker): boolean {
+  private boundMacAppleVerified(worker: ConnectedWorker): boolean {
     return worker.attestation !== null && worker.deviceAttestation !== null && worker.deviceValidUntil > Math.floor(Date.now() / 1000);
   }
 
@@ -1233,7 +1237,7 @@ export class ColonyPool {
           const reissueS = check.report.issued + APPLE_ATTESTATION_REISSUE_S;
           const nextS = Math.min(reissueS > nowS ? reissueS : nowS + Math.ceil(retryMs / 1000), check.validUntil);
           nextMs = Math.max(1000, (nextS - nowS) * 1000);
-          this.log(`Apple attests worker ${worker.address}'s Mac ${attestation.serial} (SIP on, ${check.report.osVersion ?? 'macOS'}, issued ${new Date(check.report.issued * 1000).toISOString()})`);
+          this.log(`Apple attests Mac ${attestation.serial}, which COLONY_POOL_MDM_DEVICES binds to worker ${worker.address} (SIP on, ${check.report.osVersion ?? 'macOS'}, issued ${new Date(check.report.issued * 1000).toISOString()})`);
           this.emitChangeIfNeeded();
         } else {
           reason = check.reason;
@@ -1249,7 +1253,7 @@ export class ColonyPool {
       this.log(`no Apple attestation for worker ${worker.address}: ${reason}`);
       this.emitChangeIfNeeded();
       if (this.opts.requireDeviceAttestation) {
-        worker.ws.close(4005, 'this pool only admits Macs Apple attests through its MDM');
+        worker.ws.close(4005, 'this pool only admits workers whose operator-bound Mac Apple attests');
         return;
       }
     }

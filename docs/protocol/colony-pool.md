@@ -25,8 +25,8 @@ That protection is weaker than a TEE. The operator also chooses which workers
 a buyer encrypts for, and may run workers itself: a worker it runs decrypts
 the requests routed to it as their intended recipient. A buyer that must keep
 prompts from the operator restricts which workers it encrypts for (see
-[Assignment](#assignment)). Requiring Apple-verified workers does not close
-this, since the operator can enroll its own Mac in its own MDM.
+[Assignment](#assignment)). Requiring an Apple-verified bound Mac does not
+close this, since the operator can enroll its own Mac in its own MDM.
 
 ## Keys
 
@@ -95,7 +95,7 @@ that the certificate recovers to `worker`, that `pool` is the seller it is
 paying, and that it has not expired. When an attestation is present it must
 verify (see [Hardened Macs](#hardened-macs)), but its hardening is never a
 requirement: the worker signs it with a key it chose. A buyer configured with
-`requireAppleVerifiedWorkers` also requires Apple's attestation of the Mac
+`requireAppleVerifiedBoundMacs` also requires Apple's attestation of the Mac
 the operator bound to the worker (see [Apple-verified Macs](#apple-verified-macs)
 for what that does and doesn't prove). A buyer can also restrict which workers it encrypts for, by
 worker address (or by the Apple team that signed the worker app, which the
@@ -864,7 +864,7 @@ it. `COLONY_POOL_ATTESTED_TEAMS` limits which Apple Developer teams earn the
 label. The enforceable check is Apple's attestation of the Mac the operator
 bound to the worker, through the operator's MDM (`COLONY_POOL_MDM_URL` with
 `COLONY_POOL_REQUIRE_DEVICE_ATTESTATION`; buyers:
-`requireAppleVerifiedWorkers`).
+`requireAppleVerifiedBoundMacs`).
 
 **Limits.** This is a hardened Mac, not a TEE. Memory is not encrypted, so a
 kernel exploit, or a gap in macOS's enforcement, exposes prompts. The
@@ -910,7 +910,7 @@ its attestation key.
    attestation keys and the challenge, and verify the chain themselves
    (accepting one up to 8 days old, and dropping a cached assignment when it
    passes that age or a certificate in the chain expires). A buyer with
-   `requireAppleVerifiedWorkers` refuses workers without it.
+   `requireAppleVerifiedBoundMacs` refuses workers without it.
 
 Because the nonce names the worker and both its keys, the pool can't reuse
 one Mac's attestation for another worker, or for another key of the same
@@ -940,7 +940,8 @@ front of it and point NanoMDM at that, with
 between hosts, since anyone who sees it can post to the webhook. Set the host
 to another address only when the proxy or tunnel needs it, and keep that
 address unreachable from anywhere else.
-`COLONY_POOL_REQUIRE_DEVICE_ATTESTATION` routes only to Apple-verified workers.
+`COLONY_POOL_REQUIRE_DEVICE_ATTESTATION` (`true` or `false`) routes only to
+workers whose operator-bound Mac is Apple-verified.
 Other MDMs can implement the `DeviceAttestor` interface.
 
 What the operator needs: an MDM server, an Apple MDM push certificate (it
@@ -959,17 +960,19 @@ no one, or to another worker, is never Apple-verified.
 **Limits.** Apple vouches for the Mac and its security state, not for where
 the worker's keys are or which app holds them. The Mac answers whatever
 nonce the operator's MDM sends it, and Apple's certificate carries no key the
-worker holds, so nothing in it shows that the decryption key buyers seal to
-is on that Mac: that rests on the operator's binding of the Mac to the
-worker. The owner of an enrolled Mac, running a modified app on it or on a
-second Mac under the bound worker's keys, could still present the enrolled
-Mac's attestation. `COLONY_POOL_REQUIRE_DEVICE_ATTESTATION` and
-`requireAppleVerifiedWorkers` therefore require an operator-bound Mac that
-Apple attests, not proof of where requests are decrypted.
-Proving that would need the decryption key itself to be one Apple attests:
-an ACME hardware-bound key (device-attest-01), whose attestation certificate
-carries that key, used by the worker as its encryption key. This version
-does not do that. Even then, the attestation covers the Mac, not the app
+worker holds. The nonce names the worker's keys, but nothing proves that
+their private halves reside on the attested Mac. So the Apple-verified policy
+(`COLONY_POOL_REQUIRE_DEVICE_ATTESTATION` on the pool,
+`requireAppleVerifiedBoundMacs` on the buyer) can accept a worker that
+decrypts and serves requests off the attested device: the owner of an
+enrolled Mac, running a modified app on a second machine under the bound
+worker's keys, still gets the enrolled Mac's attestation. What the policy
+requires is an Apple-verified Mac bound by the operator, nothing more. That
+the worker runs on that Mac is the operator's word (`COLONY_POOL_MDM_DEVICES`),
+not Apple's. Closing this needs a hardware-backed attestation of the key
+that decrypts requests: an ACME hardware-bound key (device-attest-01), whose
+Apple attestation certificate carries that key, used by the worker as its
+encryption key. This version does not do that. Even then, the attestation covers the Mac, not the app
 using the key. Prompts are still in unencrypted memory, as above.
 
 ## Attribution in SpendingAuth metadata

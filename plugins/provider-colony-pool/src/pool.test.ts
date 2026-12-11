@@ -933,7 +933,7 @@ describe('colony pool', () => {
     await setup({ verifyOnJoin: false, attestationIntervalMs: 50, deviceAttestor: mdm, requireDeviceAttestation: true });
     const attester = fakeAttester({ staleAfter: 1 });
     startWorker({ attester });
-    await waitFor(() => pool.workerSummaries()[0]?.appleVerified === true);
+    await waitFor(() => pool.workerSummaries()[0]?.boundMacAppleVerified === true);
     await waitFor(() => logs.some((line) => line.includes('failed re-attestation') && line.includes('disconnecting it')));
   });
 
@@ -941,10 +941,10 @@ describe('colony pool', () => {
     const mdm = cachingMdm(DAY_MS);
     await setup({ verifyOnJoin: false, attestationIntervalMs: 50, deviceAttestor: mdm });
     startWorker({ attester: fakeAttester({ staleAfter: 1 }) });
-    await waitFor(() => pool.workerSummaries()[0]?.appleVerified === true);
+    await waitFor(() => pool.workerSummaries()[0]?.boundMacAppleVerified === true);
     await waitFor(() => logs.some((line) => line.includes('keeps serving without its attestation label')));
     // Served as plainly unattested: no app statement, so no device proof bound to its serial either.
-    expect(pool.workerSummaries()[0]).toMatchObject({ attested: false, appleVerified: false });
+    expect(pool.workerSummaries()[0]).toMatchObject({ attested: false, boundMacAppleVerified: false });
     expect(provider.services).toContain(SERVICE);
     const assignment = await assign() as WorkerKeyCertificate & { attestation?: unknown; deviceAttestation?: unknown };
     expect(assignment.attestation).toBeUndefined();
@@ -968,7 +968,7 @@ describe('colony pool', () => {
     startWorker({ bind: false }); // reports no Mac: disconnected
     await waitFor(() => provider.services.includes(SERVICE));
     await waitFor(() => pool.workerSummaries().length === 1);
-    expect(pool.workerSummaries()[0]).toMatchObject({ address: apple.address.toLowerCase(), appleVerified: true });
+    expect(pool.workerSummaries()[0]).toMatchObject({ address: apple.address.toLowerCase(), boundMacAppleVerified: true });
     expect(mdm.asked).toEqual(['00000000-0000-1000-8000-0123456789AB']);
 
     const assignment = await assign() as WorkerKeyCertificate & { deviceAttestation?: { chain: string[]; challenge: string } };
@@ -987,7 +987,7 @@ describe('colony pool', () => {
     expect(provider.services).toEqual([]);
     // The worker it is bound to is.
     startWorker({ key: owner.privateKey, attester: fakeAttester(), bind: false });
-    await waitFor(() => pool.workerSummaries().some((w) => w.address === owner.address.toLowerCase() && w.appleVerified));
+    await waitFor(() => pool.workerSummaries().some((w) => w.address === owner.address.toLowerCase() && w.boundMacAppleVerified));
     expect(mdm.asked).toEqual([TEST_UDID]);
   });
 
@@ -1040,7 +1040,7 @@ describe('colony pool', () => {
     await waitFor(() => mdm.asked === 1);
     await waitFor(() => attester.calls >= 4 && mdm.asked >= 3);
     expect(mdm.issued).toBe(1);
-    expect(pool.workerSummaries()[0]).toMatchObject({ attested: true, appleVerified: true });
+    expect(pool.workerSummaries()[0]).toMatchObject({ attested: true, boundMacAppleVerified: true });
   });
 
   it('accepts Apple\'s cached attestation across reconnects and asks again only once it is 7 days old', async () => {
@@ -1050,7 +1050,7 @@ describe('colony pool', () => {
     const encryptionKey = generateWorkerEncryptionKey();
     const attester = fakeAttester();
     const first = startWorker({ key, encryptionKey, attester });
-    await waitFor(() => pool.workerSummaries()[0]?.appleVerified === true);
+    await waitFor(() => pool.workerSummaries()[0]?.boundMacAppleVerified === true);
     const assignment = await assign() as WorkerKeyCertificate & { deviceAttestation?: { chain: string[]; challenge: string } };
     expect(assignment.deviceAttestation?.challenge)
       .toBe(deviceAttestationChallenge({ worker: first.address, key: assignment.key, attestationKey: attester.publicKey }, TEST_UDID));
@@ -1059,7 +1059,7 @@ describe('colony pool', () => {
     first.stop();
     await waitFor(() => pool.workerSummaries().length === 0);
     startWorker({ key, encryptionKey, attester });
-    await waitFor(() => pool.workerSummaries()[0]?.appleVerified === true);
+    await waitFor(() => pool.workerSummaries()[0]?.boundMacAppleVerified === true);
     expect(mdm.asked).toBe(2);
     expect(mdm.issued).toBe(1);
 
@@ -1081,7 +1081,7 @@ describe('colony pool', () => {
     await setup({ verifyOnJoin: false, deviceAttestor: mdm, requireDeviceAttestation: true });
     const key = Wallet.createRandom().privateKey;
     const first = startWorker({ key, attester: fakeAttester() });
-    await waitFor(() => pool.workerSummaries()[0]?.appleVerified === true);
+    await waitFor(() => pool.workerSummaries()[0]?.boundMacAppleVerified === true);
     first.stop();
     await waitFor(() => pool.workerSummaries().length === 0);
 
@@ -1099,7 +1099,7 @@ describe('colony pool', () => {
     const key = Wallet.createRandom().privateKey;
     const attester = fakeAttester();
     const first = startWorker({ key, attester });
-    await waitFor(() => pool.workerSummaries()[0]?.appleVerified === true);
+    await waitFor(() => pool.workerSummaries()[0]?.boundMacAppleVerified === true);
     first.stop();
     await waitFor(() => pool.workerSummaries().length === 0);
 
@@ -1127,10 +1127,10 @@ describe('colony pool', () => {
     // Apple's word for the old Mac must not verify the worker that now runs on another one.
     mdm.lookups[0]!.resolve('C02TEST0MD6T');
     await new Promise((resolve) => setTimeout(resolve, 100));
-    expect(pool.workerSummaries()[0]).toMatchObject({ appleVerified: false });
+    expect(pool.workerSummaries()[0]).toMatchObject({ boundMacAppleVerified: false });
 
     mdm.lookups[1]!.resolve('C02OTHERMAC1');
-    await waitFor(() => pool.workerSummaries()[0]?.appleVerified === true);
+    await waitFor(() => pool.workerSummaries()[0]?.boundMacAppleVerified === true);
   });
 
   it('keeps a newer MDM answer when an older lookup fails afterwards', async () => {
@@ -1144,13 +1144,13 @@ describe('colony pool', () => {
     await waitFor(() => mdm.lookups.length === 2);
 
     mdm.lookups[1]!.resolve('C02OTHERMAC1');
-    await waitFor(() => pool.workerSummaries()[0]?.appleVerified === true);
+    await waitFor(() => pool.workerSummaries()[0]?.boundMacAppleVerified === true);
 
     // The stale failure neither clears the new verification nor disconnects the worker.
     mdm.lookups[0]!.reject(new Error('MDM timed out'));
     await new Promise((resolve) => setTimeout(resolve, 150));
     expect(pool.workerSummaries()).toHaveLength(1);
-    expect(pool.workerSummaries()[0]).toMatchObject({ appleVerified: true });
+    expect(pool.workerSummaries()[0]).toMatchObject({ boundMacAppleVerified: true });
     expect(provider.services).toContain(SERVICE);
   });
 });

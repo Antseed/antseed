@@ -57,4 +57,4 @@ It prints an `antseed-link:…` code, valid for 7 days. In the ANTS dashboard (`
 
 ANTS the worker earned more than 32 epochs before you linked stay with the worker's address. The dashboard remembers the worker you linked there, shows those ANTS on the pool's card and claims them to your wallet with the pool contract's `claimAntsFor(worker, epochs)`. Anyone may call it, and the pool never pays them anywhere but your wallet.
 
-The Node.js worker attests no hardening, so buyers that require Apple-verified Macs never route to it. See [Privacy and verification](/docs/local-ai/privacy).
+The Node.js worker attests no hardening, so buyers that require an Apple-verified bound Mac never route to it. See [Privacy and verification](/docs/local-ai/privacy).
