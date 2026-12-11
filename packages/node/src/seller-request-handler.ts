@@ -1294,7 +1294,9 @@ export class SellerRequestHandler {
           // its 402 may mean the seller could not pay, or an operation priced above the listed price,
           // which any buyer can call for free. A plugin that cannot pay reports it (checkUpstreamAccount).
           if (!ignoreDataHealthOutcome(dataCall, dataRefusal, statusCode)) {
-            this._deps.emit('provider:response', { provider, service: requestedModel, statusCode, body: upstreamError, billable: videoRoute?.action !== 'retrieve' });
+            // A data API's error text is its own business: never read as the account's credit, never logged.
+            const healthBody = dataCall ? '' : upstreamError;
+            this._deps.emit('provider:response', { provider, service: requestedModel, statusCode, body: healthBody, billable: videoRoute?.action !== 'retrieve' });
           }
           const upstreamStatusCode = statusCode;
           let maskedAs: 'account' | 'blocked' | 'self-health' | null = null;
