@@ -47,8 +47,11 @@ const OLLAMA_MODEL = process.env.OLLAMA_MODEL ?? 'qwen2.5:0.5b';
 const SERVICE = process.env.DEMO_SERVICE ?? 'qwen2.5-0.5b';
 const POOL_PORT = 8790;
 const PAUSE_MS = Number(process.env.DEMO_PAUSE_MS ?? 1500);
-/** Interface the chain and pool listen on: 0.0.0.0 lets a Mac on the LAN join. */
-const BIND = process.env.DEMO_BIND ?? '127.0.0.1';
+/**
+ * The address a Mac on the LAN reaches this machine on over SSH, for its tunnel command. The chain and
+ * pool always listen on loopback: the tunnel reaches them there, and no other device can.
+ */
+const SSH_HOST = process.env.DEMO_SSH_HOST;
 /** Workers this script runs itself; the rest are external (e.g. the Mac app on another machine). */
 const LOCAL_WORKERS = Number(process.env.DEMO_LOCAL_WORKERS ?? 2);
 const EXPECT_WORKERS = Number(process.env.DEMO_EXPECT_WORKERS ?? LOCAL_WORKERS);
@@ -70,8 +73,19 @@ await mkdir(logDir, { recursive: true });
 const streams = new Map();
 const stamp = () => new Date().toISOString().slice(11, 19);
 function logTo(name, line) {
-  if (!streams.has(name)) streams.set(name, createWriteStream(join(logDir, `${name}.log`), { flags: 'w' }));
-  streams.get(name).write(`${stamp()} ${line}\n`);
+  let stream = streams.get(name);
+  if (stream === undefined) {
+    stream = createWriteStream(join(logDir, `${name}.log`), { flags: 'w' });
+    // A log that can't be written (a directory in its place, a full disk) stops the demo through its
+    // teardown, reported on stderr; later lines for it are dropped.
+    stream.on('error', (err) => {
+      streams.set(name, null);
+      console.error(`\n${C.yellow}demo failed:${C.reset} cannot write ${join(logDir, `${name}.log`)}: ${err.message}`);
+      void shutdown(1);
+    });
+    streams.set(name, stream);
+  }
+  if (stream && !stream.writableEnded) stream.write(`${stamp()} ${line}\n`);
 }
 /**
  * Aborted when shutdown begins (the demo's end, Ctrl+C or SIGTERM): pauses and polling stop, and a
@@ -173,11 +187,9 @@ function requireInternals(owner, label, members) {
   }
 }
 
-/** The address a Mac running Antseed Colony reaches this machine's chain and pool on. */
-function reachableHost() {
-  if (BIND !== '0.0.0.0') return BIND;
-  const lan = Object.values(networkInterfaces()).flat().find((net) => net && net.family === 'IPv4' && !net.internal);
-  return lan?.address ?? '127.0.0.1';
+/** This machine's LAN address, to suggest as DEMO_SSH_HOST. */
+function lanAddress() {
+  return Object.values(networkInterfaces()).flat().find((net) => net && net.family === 'IPv4' && !net.internal)?.address;
 }
 
 /** A logging pass-through in front of Ollama: shows what each worker's local model receives. */
@@ -308,7 +320,7 @@ async function main() {
   if (await provider.getBlockNumber().then(() => true, () => false)) {
     throw new Error(`Something already answers on ${RPC_URL}; stop it (another anvil?) so the demo can start its own chain`);
   }
-  const anvil = spawn('anvil', ['--host', BIND, '--port', '8545', '--chain-id', String(CHAIN_ID)], { stdio: ['ignore', 'pipe', 'pipe'] });
+  const anvil = spawn('anvil', ['--host', '127.0.0.1', '--port', '8545', '--chain-id', String(CHAIN_ID)], { stdio: ['ignore', 'pipe', 'pipe'] });
   // Awaited, so the next run finds the RPC port free.
   await own(() => anvil.exitCode !== null || anvil.signalCode !== null ? undefined : new Promise((resolve) => {
     anvil.once('exit', resolve);
@@ -430,7 +442,7 @@ async function main() {
   const colonyPool = new ColonyPool({
     // Workers are told the price, to check buyers' payments cover their answers at it.
     poolId: 'demo-pool', seller: poolAddress.toLowerCase(), catalog, prices: Object.fromEntries(catalog.map((service) => [service, PRICE])), workerShareBps: 9000, ledger,
-    port: POOL_PORT, host: BIND, verifyOnJoin: true, log: (line) => logTo('pool', line),
+    port: POOL_PORT, host: '127.0.0.1', verifyOnJoin: true, log: (line) => logTo('pool', line),
     ...(pins.size ? { models: pins } : {}),
     // DEMO_ATTEST_INTERVAL_MS shortens re-attestation.
     ...(process.env.DEMO_ATTEST_INTERVAL_MS ? { attestationIntervalMs: Number(process.env.DEMO_ATTEST_INTERVAL_MS) } : {}),
@@ -522,14 +534,13 @@ async function main() {
     // In video mode, --link-payout has the app sign a link to the demo owner's wallet once it joins: it
     // copies the code and writes it to its --log, for the owner to paste in the ANTS dashboard. (The app's
     // Link wallet button opens its payments page instead, which links the browser wallet it connects.)
-    const host = reachableHost();
     const macModel = pins.has(SERVICE) ? ` --model ${pins.get(SERVICE).split('#')[0]}` : '';
     const macLink = macOwner ? ` --log "$d/activity.log" --link-payout ${macOwner.address}` : '';
     say(`waiting for the Mac app to join. On that Mac, quit Antseed Colony if it is running, then run:`);
-    if (host !== '127.0.0.1') say(`  ${C.bold}ssh -N -L ${POOL_PORT}:127.0.0.1:${POOL_PORT} -L 8545:127.0.0.1:8545 ${userInfo().username}@${host} &${C.reset}  ${C.dim}(skip on this Mac)${C.reset}`);
+    if (SSH_HOST) say(`  ${C.bold}ssh -N -L ${POOL_PORT}:127.0.0.1:${POOL_PORT} -L 8545:127.0.0.1:8545 ${userInfo().username}@${SSH_HOST} &${C.reset}  ${C.dim}(skip on this Mac)${C.reset}`);
     say(`  ${C.bold}d="$(mktemp -d -t colony-demo)"; open -n -a "Antseed Colony" --args --data-dir "$d" --pool ws://127.0.0.1:${POOL_PORT} --rpc http://127.0.0.1:8545 --channels ${A.channels} --service ${SERVICE}${macModel}${macLink}${C.reset}`);
     say(`${C.dim}(a throwaway data directory: the demo never touches the app's usual state)${C.reset}`);
-    if (host === '127.0.0.1') say(`${C.dim}(for a Mac on the LAN, run this with DEMO_BIND=0.0.0.0 for its tunnel command)${C.reset}`);
+    if (!SSH_HOST) say(`${C.dim}(for a Mac on the LAN, run this with DEMO_SSH_HOST=${lanAddress() ?? '<this machine\'s LAN address>'} for its tunnel command)${C.reset}`);
   }
   // Only workers verified for SERVICE count, and the same set is linked and paid below.
   const ready = await waitFor(async () => {
@@ -755,11 +766,15 @@ async function main() {
   if (held > 0n) say(`held for later tails  ${usdc(held)} (unattributed; the remainder's once the channels close)`);
 
   await step('Owners claim their Macs\' USDC from the pool (Rewards → Claim to wallet)');
+  /** Workers whose owner claims from a wallet this script can't sign for or watch: their claims are not verified. */
+  const unclaimed = [];
   for (const w of workers) {
     if (!w.owner) {
       // An external Mac linked in the app: its owner claims from that wallet, which this script can't sign for.
-      if (linkedPayout(w)) say(`${w.name.padEnd(9)} ${usdc(await pool.usdcBalance(w.payout))} for its payout wallet ${w.payout}, whose owner claims it in Rewards`);
-      else say(`${w.name.padEnd(9)} ${usdc(await pool.usdcBalance(w.wallet.address))} held for the Mac until its owner links a wallet`);
+      const owed = await pool.usdcBalance(w.payout);
+      if (owed > 0n) unclaimed.push(w.name);
+      if (linkedPayout(w)) say(`${w.name.padEnd(9)} ${usdc(owed)} available to claim for its payout wallet ${w.payout} in Rewards`);
+      else say(`${w.name.padEnd(9)} ${usdc(owed)} held for the Mac until its owner links a wallet`);
       continue;
     }
     if (w.external) {
@@ -822,11 +837,36 @@ async function main() {
   const antsToken = new Contract(A.ants, ['function setTransferWhitelist(address,bool)', 'function balanceOf(address) view returns (uint256)'], deployer);
   await send(antsToken, 'setTransferWhitelist', poolAddress, true);
   for (const w of workers) {
-    if (!w.owner || w.external) {
+    if (!w.owner) {
+      // A wallet this script can't sign for or watch claim: its ANTS are only shown as claimable.
       for (const { emissions, epoch } of antsEpochs) {
         const owed = await poolClient.pendingAnts(w.payout, emissions, [epoch]);
-        if (owed > 0n) say(`${w.name.padEnd(9)} ${formatUnits(owed, 18)} ANTS for ${w.payout}, whose owner claims them in Rewards`);
+        if (owed > 0n) {
+          unclaimed.push(w.name);
+          say(`${w.name.padEnd(9)} ${formatUnits(owed, 18)} ANTS available to claim for ${w.payout} in Rewards`);
+        }
       }
+      continue;
+    }
+    if (w.external) {
+      // The demo owner's wallet claims in the ANTS dashboard: done once nothing is pending and its balance
+      // grew by what was owed.
+      const pending = () => Promise.all(antsEpochs.map(({ emissions, epoch }) => poolClient.pendingAnts(w.owner.address, emissions, [epoch])))
+        .then((owed) => owed.reduce((sum, x) => sum + x, 0n));
+      const owed = await pending();
+      if (owed === 0n) {
+        if (paidWorkers.has(w.wallet.address.toLowerCase())) throw new Error(`${w.name}'s owner has no ANTS to claim, though buyers paid that worker`);
+        say(`${w.name.padEnd(9)} served no paid requests this run: no ANTS to claim`);
+        continue;
+      }
+      const before = await antsToken.balanceOf(w.owner.address);
+      say(`${w.name.padEnd(9)} ${formatUnits(owed, 18)} ANTS owed: owner claims in the ANTS dashboard (Rewards → Claim to wallet)…`);
+      const after = await waitFor(async () => {
+        const [left, balance] = await Promise.all([pending(), antsToken.balanceOf(w.owner.address)]);
+        return left === 0n && balance - before >= owed ? balance : null;
+      }, 'the Mac owner to claim ANTS', 600_000, 500);
+      if (after - before !== owed) throw new Error(`${w.name}'s owner received ${formatUnits(after - before, 18)} of the ${formatUnits(owed, 18)} ANTS the pool owed`);
+      say(`${w.name.padEnd(9)} owner wallet ANTS ${formatUnits(before, 18)} → ${C.green}${formatUnits(after, 18)}${C.reset}  ${C.dim}(claimed in the ANTS dashboard)${C.reset}`);
       continue;
     }
     for (const { emissions, epoch } of antsEpochs) {
@@ -847,7 +887,8 @@ async function main() {
     }
   }
 
-  console.log(`\n${C.bold}${C.green}✓ Done:${C.reset} encrypted requests, buyer-signed attribution, payout links, on-chain split, owner USDC and ANTS claims.`);
+  const claims = unclaimed.length ? `owner claims verified except ${[...new Set(unclaimed)].join(', ')} (left to claim in Rewards)` : 'owner USDC and ANTS claims';
+  console.log(`\n${C.bold}${C.green}✓ Done:${C.reset} encrypted requests, buyer-signed attribution, payout links, on-chain split, ${claims}.`);
   await pause(Number(process.env.DEMO_HOLD_MS ?? 3000));
 }
 
@@ -858,7 +899,7 @@ function shutdown(code) {
   stopping.abort(new Error('the demo is stopping'));
   shuttingDown ??= (async () => {
     for (const fn of cleanup.reverse()) await Promise.resolve().then(fn).catch(() => {});
-    for (const s of streams.values()) s.end();
+    for (const s of streams.values()) s?.end();
     setTimeout(() => process.exit(process.exitCode ?? 0), 500).unref();
   })();
   return shuttingDown;
