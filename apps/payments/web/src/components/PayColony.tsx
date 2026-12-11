@@ -10,7 +10,7 @@ import { formatAntsAmount, formatUsd, truncateAddress } from '../utils/format';
 import { ConnectWalletAction } from './ConnectWalletAction';
 import { claimColonyRewards, colonyClaimable, colonyClaimComplete, type ColonyClaimCall } from './colony-claim';
 import { linkColonyPayout } from './colony-link';
-import { confirmPoolTransaction, isWalletRejection, WalletStepError, type ActiveWallet, type SentTransaction } from './pool-transaction';
+import { sendPoolTransaction, type ActiveWallet, type SentTransaction } from './pool-transaction';
 
 /**
  * What Antseed Colony says about its pool and payout wallet; reloads on demand, with `minBlock`
@@ -38,8 +38,8 @@ type PaymentNetwork = ReturnType<typeof usePaymentNetwork>;
 
 /**
  * Sends one pool transaction from `account` on the component's payment network and returns the
- * transaction that landed (a gas speed-up's, say) with its block. A rejection in the wallet, or a
- * cancel or a different transaction in its place, throws a WalletStepError.
+ * transaction that landed (a gas speed-up's, say) with its block. A network switch or transaction
+ * rejected in the wallet, or a cancel or a different transaction in its place, throws a WalletStepError.
  */
 function usePoolTransaction({ expectedChainId, ensureCorrectNetwork }: Pick<PaymentNetwork, 'expectedChainId' | 'ensureCorrectNetwork'>) {
   const client = usePublicClient({ chainId: expectedChainId });
@@ -48,17 +48,10 @@ function usePoolTransaction({ expectedChainId, ensureCorrectNetwork }: Pick<Paym
     pool: string,
     call: { functionName: 'setPayout'; args: readonly [Address, Address, bigint, Hex] } | ColonyClaimCall,
     account: Address,
-  ): Promise<SentTransaction> => {
-    await ensureCorrectNetwork();
-    let hash: Hex;
-    try {
-      hash = await writeContractAsync({ account, address: pool as Address, abi: COLONY_POOL_ABI, chainId: expectedChainId, ...call } as Parameters<typeof writeContractAsync>[0]);
-    } catch (error) {
-      if (isWalletRejection(error)) throw new WalletStepError('You rejected the transaction in the wallet, so it wasn’t sent.');
-      throw error;
-    }
-    return confirmPoolTransaction(client!, hash);
-  }, [client, ensureCorrectNetwork, expectedChainId, writeContractAsync]);
+  ): Promise<SentTransaction> => sendPoolTransaction(client!, {
+    ensureNetwork: ensureCorrectNetwork,
+    write: () => writeContractAsync({ account, address: pool as Address, abi: COLONY_POOL_ABI, chainId: expectedChainId, ...call } as Parameters<typeof writeContractAsync>[0]),
+  }), [client, ensureCorrectNetwork, expectedChainId, writeContractAsync]);
 }
 
 /** The wallet the page sends from now: read at call time, so a switch mid-action shows. */

@@ -1,6 +1,6 @@
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
 import type { Hex, ReplacementReason } from 'viem';
-import { confirmPoolTransaction, isWalletRejection, sameWallet, WalletStepError, type ReceiptClient } from './pool-transaction';
+import { confirmPoolTransaction, isWalletRejection, sameWallet, sendPoolTransaction, WalletStepError, type ReceiptClient } from './pool-transaction';
 
 const SENT = '0x01' as Hex;
 const LANDED = '0x02' as Hex;
@@ -40,6 +40,40 @@ describe('confirmPoolTransaction', () => {
     await expect(confirmPoolTransaction(client('reverted'), SENT)).rejects.toThrow(/reverted/);
     await expect(confirmPoolTransaction(client('reverted', 'repriced'), SENT)).rejects.toThrow(/reverted/);
     await expect(confirmPoolTransaction(client('reverted'), SENT)).rejects.not.toBeInstanceOf(WalletStepError);
+  });
+});
+
+describe('sendPoolTransaction', () => {
+  const rejected = () => Object.assign(new Error('User rejected the request.'), { name: 'UserRejectedRequestError' });
+
+  it('switches the network, sends and returns the transaction that landed', async () => {
+    const ensureNetwork = vi.fn(async () => {});
+    await expect(sendPoolTransaction(client('success'), { ensureNetwork, write: async () => SENT })).resolves.toEqual({ hash: SENT, block: 7n });
+    expect(ensureNetwork).toHaveBeenCalledOnce();
+  });
+
+  it('stops the action, sending nothing, when the wallet rejects the network switch', async () => {
+    const write = vi.fn(async () => SENT);
+    const sent = sendPoolTransaction(client('success'), { ensureNetwork: async () => { throw new Error('Switch failed', { cause: rejected() }); }, write });
+    await expect(sent).rejects.toBeInstanceOf(WalletStepError);
+    await expect(sent).rejects.toThrow(/rejected the network switch/);
+    expect(write).not.toHaveBeenCalled();
+  });
+
+  it('stops the action the same way when the wallet cannot be put on the payments network', async () => {
+    const write = vi.fn(async () => SENT);
+    const sent = sendPoolTransaction(client('success'), { ensureNetwork: async () => { throw new Error('Please switch your wallet to Base and try again.'); }, write });
+    await expect(sent).rejects.toBeInstanceOf(WalletStepError);
+    await expect(sent).rejects.toThrow(/Please switch your wallet to Base/);
+    expect(write).not.toHaveBeenCalled();
+  });
+
+  it('stops the action when the wallet rejects the transaction, and passes any other send failure through', async () => {
+    const ok = async () => {};
+    await expect(sendPoolTransaction(client('success'), { ensureNetwork: ok, write: async () => { throw rejected(); } })).rejects.toBeInstanceOf(WalletStepError);
+    const failed = sendPoolTransaction(client('success'), { ensureNetwork: ok, write: async () => { throw new Error('gas estimation failed'); } });
+    await expect(failed).rejects.toThrow(/gas estimation failed/);
+    await expect(failed).rejects.not.toBeInstanceOf(WalletStepError);
   });
 });
 

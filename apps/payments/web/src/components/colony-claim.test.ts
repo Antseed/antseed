@@ -3,7 +3,7 @@ import { encodeFunctionData } from 'viem';
 import { COLONY_POOL_ABI } from '@antseed/wallet-config/abis';
 import type { ColonyState } from '../api';
 import { claimColonyRewards, colonyAntsToClaim, colonyClaimable, colonyClaimComplete, colonyPulls, type ColonyClaimCall } from './colony-claim';
-import { WalletStepError } from './pool-transaction';
+import { sendPoolTransaction, WalletStepError } from './pool-transaction';
 
 const CURRENT = '0x8000000000000000000000000000000000000008';
 const PREVIOUS = '0x9000000000000000000000000000000000000009';
@@ -294,6 +294,41 @@ describe('claimColonyRewards', () => {
     first.actions.send.mockRejectedValueOnce(new WalletStepError('The transaction was canceled in the wallet, so it did nothing.'));
     await expect(first.run()).rejects.toThrow(/canceled in the wallet/);
     expect(first.actions.send).toHaveBeenCalledTimes(1);
+  });
+
+  it('stops at a network switch the wallet rejects before the first pull: no later pull or claim asks for approval', async () => {
+    const start = state({ usdc: '7', ants: '3', antsEpochs: [at(1)], outrightAnts: '1', unpulledEpochs: [at(2), { source: PREVIOUS, epoch: 3 }] });
+    const { sent, actions, run } = claim(start, [state({ ants: '3', antsEpochs: [at(1)], outrightAnts: '1' }, true)]);
+    // The wallet is on the payments network for the USDC, then on another chain, and rejects the switch back.
+    let onNetwork = true;
+    const receipts = { waitForTransactionReceipt: async ({ hash }: { hash: `0x${string}` }) => ({ status: 'success' as const, transactionHash: hash, blockNumber: BigInt(sent.length) }) };
+    const switches = vi.fn(async () => {
+      if (!onNetwork) throw Object.assign(new Error('User rejected the request.'), { code: 4001 });
+    });
+    actions.send.mockImplementation((_pool: string, call: ColonyClaimCall) => sendPoolTransaction(receipts, {
+      ensureNetwork: switches,
+      write: async () => {
+        sent.push(call);
+        onNetwork = false;
+        return `0x${sent.length}` as `0x${string}`;
+      },
+    }));
+    const result = await run();
+    expect(result).toMatchObject({ last: '0x1', paid: true, confirmed: ['the USDC'], notes: [expect.stringMatching(/rejected the network switch/)] });
+    expect(colonyClaimComplete(result)).toBe(false);
+    // One switch was asked for and rejected; neither pull nor any ANTS claim prompted again.
+    expect(switches).toHaveBeenCalledTimes(2);
+    expect(sent).toEqual([{ functionName: 'claimUsdc' }]);
+    expect(actions.reload).toHaveBeenCalledTimes(1);
+
+    // With nothing confirmed yet, the rejected switch is the claim's error, and nothing more is asked.
+    const first = claim(state({ ants: '3', antsEpochs: [at(1)], unpulledEpochs: [at(2), { source: PREVIOUS, epoch: 3 }] }));
+    const firstSwitch = vi.fn(async () => { throw Object.assign(new Error('User rejected the request.'), { code: 4001 }); });
+    const write = vi.fn(async () => '0x1' as `0x${string}`);
+    first.actions.send.mockImplementation(() => sendPoolTransaction(receipts, { ensureNetwork: firstSwitch, write }));
+    await expect(first.run()).rejects.toThrow(/rejected the network switch/);
+    expect(firstSwitch).toHaveBeenCalledTimes(1);
+    expect(write).not.toHaveBeenCalled();
   });
 
   it('claims ANTS only from a read at or after the pull’s block, never from one that predates it', async () => {

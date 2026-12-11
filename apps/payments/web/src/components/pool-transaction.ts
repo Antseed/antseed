@@ -53,6 +53,34 @@ export async function confirmPoolTransaction(client: ReceiptClient, hash: Hex): 
   return { hash: receipt.transactionHash, block: receipt.blockNumber };
 }
 
+/**
+ * Sends one pool transaction: puts the wallet on the payments network (`ensureNetwork`), writes it
+ * (`write`, which returns its hash) and waits for it (confirmPoolTransaction). Every way a wallet
+ * step stops throws a WalletStepError, the network switch included: a switch the user rejects, or
+ * one the wallet can't make (each later step would only ask again), ends an action that sends
+ * several transactions rather than prompt for the next one.
+ */
+export async function sendPoolTransaction(
+  client: ReceiptClient,
+  { ensureNetwork, write }: { ensureNetwork: () => Promise<void>; write: () => Promise<Hex> },
+): Promise<SentTransaction> {
+  try {
+    await ensureNetwork();
+  } catch (error) {
+    if (isWalletRejection(error)) throw new WalletStepError('You rejected the network switch in the wallet, so nothing was sent.');
+    const message = error instanceof Error ? error.message.split('\n')[0]! : String(error);
+    throw new WalletStepError(`The wallet isn’t on the payments network, so nothing was sent: ${message}`);
+  }
+  let hash: Hex;
+  try {
+    hash = await write();
+  } catch (error) {
+    if (isWalletRejection(error)) throw new WalletStepError('You rejected the transaction in the wallet, so it wasn’t sent.');
+    throw error;
+  }
+  return confirmPoolTransaction(client, hash);
+}
+
 /** The wallet a page sends from: its account and the connector that holds it. */
 export interface ActiveWallet {
   address: string | undefined;
