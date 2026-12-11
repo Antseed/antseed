@@ -1601,9 +1601,24 @@ describe('HttpRelay Location', () => {
       status: 201, headers: { 'content-type': 'application/json', location },
     })) as unknown as typeof fetch;
     const responses: SerializedHttpResponse[] = [];
-    const relay = new HttpRelay(makeConfig({ baseUrl: 'https://api.example.com/v2/' }), { onResponse: (res) => responses.push(res) });
-    await relay.handleRequest(makeRequest());
+    const relay = new HttpRelay(makeConfig({ baseUrl: 'https://api.example.com/v2/', allowedServices: [] }), { onResponse: (res) => responses.push(res) });
+    await relay.handleRequest(makeRequest({ path: '/v1/data/flights/orders', body: new TextEncoder().encode('{"flight":"LY1"}') }));
     expect(responses[0]!.statusCode).toBe(201);
     expect(responses[0]!.headers['location']).toBe(expected);
+  });
+
+  it.each([
+    'https://api.example.com/v2/orders/1',
+    '/v1/elsewhere',
+    'https://other.example/v2/orders/1',
+  ])('leaves the Location %s of any other call as the upstream sent it', async (location) => {
+    globalThis.fetch = vi.fn().mockResolvedValueOnce(new Response(null, {
+      status: 302, headers: { location },
+    })) as unknown as typeof fetch;
+    const responses: SerializedHttpResponse[] = [];
+    const relay = new HttpRelay(makeConfig({ baseUrl: 'https://api.example.com/v2/', redirect: 'manual' }), { onResponse: (res) => responses.push(res) });
+    await relay.handleRequest(makeRequest());
+    expect(responses[0]!.statusCode).toBe(302);
+    expect(responses[0]!.headers['location']).toBe(location);
   });
 });

@@ -735,9 +735,10 @@ export class HttpRelay {
     // Node.js fetch auto-decompresses gzip/br responses, so we must strip
     // content-encoding to prevent the client from double-decompressing.
     const responseHeaders = stripRelayResponseHeaders(fetchResponse);
-    // A Location goes on only as a path under the API's base URL, the form a data answer relays
-    // (docs/protocol/data-services.md); any other is dropped, never passed on as received.
-    if (responseHeaders['location'] !== undefined) {
+    // A data call's Location goes on only as a path under the API's base URL, the form a data
+    // answer relays (docs/protocol/data-services.md); any other is dropped, never passed on as
+    // received. Every other call's Location is left as the upstream sent it.
+    if (responseHeaders['location'] !== undefined && isDataServicePath(request.path)) {
       const location = baseRelativeLocation(responseHeaders['location'], fetchResponse.url || url, attempt.baseUrl);
       if (location === null) delete responseHeaders['location'];
       else responseHeaders['location'] = location;
@@ -810,6 +811,16 @@ export class HttpRelay {
       });
     }
   }
+}
+
+/**
+ * The path prefix a seller hands a data call to its provider under (`DATA_SERVICE_PATH_PREFIX` in
+ * `@antseed/api-adapter`), written out so this package still works with a node that predates data services.
+ */
+const DATA_SERVICE_PATH_PREFIX = '/v1/data/';
+
+function isDataServicePath(path: string): boolean {
+  return path.toLowerCase().startsWith(DATA_SERVICE_PATH_PREFIX);
 }
 
 interface UpstreamAttempt {
