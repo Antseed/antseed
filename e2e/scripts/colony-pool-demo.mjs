@@ -10,8 +10,9 @@
  *   → a week later, the pool's ANTS for that (emissions contract, epoch) are
  *     pulled and owners claim their share.
  *
- * Each component logs to its own file in DEMO_LOG_DIR (for side-by-side
- * viewing); the narration goes to stdout.
+ * Each component logs to its own file in a fresh directory of the run's own,
+ * created inside DEMO_LOG_DIR when that is set (for side-by-side viewing); the
+ * narration goes to stdout, starting with that directory's path.
  *
  * Requires: anvil + forge on PATH, `ollama serve` with OLLAMA_MODEL pulled,
  * and a built workspace (`pnpm run build`).
@@ -68,14 +69,23 @@ const BUYERS = [
   { name: 'bob', prompts: ['In one sentence: what is end-to-end encryption?', 'Name three uses for idle computers, comma separated, no explanation.', 'In one word: is a sealed prompt readable by the pool?'] },
 ];
 
-const logDir = process.env.DEMO_LOG_DIR ?? await mkdtemp(join(tmpdir(), 'colony-pool-demo-'));
-await mkdir(logDir, { recursive: true });
+/**
+ * Each run logs to a fresh owner-only directory (mkdtemp), inside DEMO_LOG_DIR when it is set, so a
+ * shared DEMO_LOG_DIR never has its files, or files its links point to, overwritten.
+ */
+async function freshLogDir() {
+  const parent = process.env.DEMO_LOG_DIR;
+  if (!parent) return mkdtemp(join(tmpdir(), 'colony-pool-demo-'));
+  await mkdir(parent, { recursive: true });
+  return mkdtemp(join(parent, 'colony-pool-demo-'));
+}
+const logDir = await freshLogDir();
 const streams = new Map();
 const stamp = () => new Date().toISOString().slice(11, 19);
 function logTo(name, line) {
   let stream = streams.get(name);
   if (stream === undefined) {
-    stream = createWriteStream(join(logDir, `${name}.log`), { flags: 'w' });
+    stream = createWriteStream(join(logDir, `${name}.log`), { flags: 'wx' });
     // A log that can't be written (a directory in its place, a full disk) stops the demo through its
     // teardown, reported on stderr; later lines for it are dropped.
     stream.on('error', (err) => {
@@ -274,7 +284,7 @@ async function startVideoDashboards({ provider, A, poolAddress, sellerDir, selle
   const cliVersion = JSON.parse(await readFile(join(repoRoot, 'apps', 'cli', 'package.json'), 'utf8')).version;
   const owner = Wallet.createRandom().connect(provider);
   await provider.send('anvil_setBalance', [owner.address, '0xDE0B6B3A7640000']);
-  writeFileSync(join(logDir, 'mac-owner.txt'), owner.address);
+  writeFileSync(join(logDir, 'mac-owner.txt'), owner.address, { flag: 'wx' });
   const antsDir = await mkdtemp(join(tmpdir(), 'pool-ants-'));
   await own(() => rm(antsDir, { recursive: true, force: true }));
   const chain = {
