@@ -26,7 +26,7 @@ import { encodeHttpRequest, encodeHttpResponse } from '@antseed/protocol/request
 import { isFreeUnitBillingModel } from '@antseed/protocol/billing';
 import { isServiceHealthFailing, providerServiceHealthFor } from '@antseed/protocol/peer-metadata';
 import { findRoutingService, routingProtocolForPath, routingWireProtocol } from '@antseed/protocol/routing';
-import { isUnitBilledProtocol } from './unit-billing.js';
+import { isFreeServicePricing, isUnitBilledProtocol, isZeroTokenPricing } from './unit-billing.js';
 import { isDataOnlyService, isDataServiceProtocol, isNativeVideoProtocol, type ServiceApiProtocol } from '@antseed/protocol/service-api';
 import {
   detectRequestServiceApiProtocol,
@@ -949,15 +949,6 @@ function peerDefaultPricing(peer: BuyerPeerView): SelectedBillingRoute["tokenPri
   };
 }
 
-function isZeroTokenPricing(pricing: SelectedBillingRoute["tokenPricing"]): boolean {
-  return Boolean(
-    pricing
-    && pricing.inputUsdPerMillion === 0
-    && pricing.outputUsdPerMillion === 0
-    && (pricing.cachedInputUsdPerMillion == null || pricing.cachedInputUsdPerMillion === 0),
-  );
-}
-
 function extractRequestedProvider(request: SerializedHttpRequest): string | null {
   const providers = Object.entries(request.headers)
     .filter(([header]) => header.toLowerCase() === "x-antseed-provider")
@@ -1113,12 +1104,8 @@ function shouldExpectResponseAuth(
  * protocol is absent or free.
  */
 function isBillingRouteFree(route: Pick<SelectedBillingRoute, 'tokenPricing' | 'unitModel' | 'serviceApiProtocol'>): boolean {
-  // A data operation never charges tokens: its billing model alone says whether it is free,
-  // whatever the provider's token prices. Same rule as the seller's. A data route without
-  // one is refused before it is sent (see sendRequest).
-  if (isDataServiceProtocol(route.serviceApiProtocol) && route.unitModel) return isFreeUnitBillingModel(route.unitModel);
-  return isZeroTokenPricing(route.tokenPricing)
-    && (!route.unitModel || isFreeUnitBillingModel(route.unitModel));
+  // A data route without a billing model is refused before it is sent (see sendRequest).
+  return isFreeServicePricing(route.tokenPricing, route.unitModel, isDataServiceProtocol(route.serviceApiProtocol));
 }
 
 function isResolvedServiceFree(

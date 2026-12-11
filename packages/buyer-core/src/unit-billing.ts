@@ -39,6 +39,7 @@ import type {
 import {
   componentMatchesAttributes,
   evaluateUnitBilling,
+  isFreeUnitBillingModel,
   unitUsageToBillingReport,
   validateUnitBillingModelV1,
 } from '@antseed/protocol/billing';
@@ -224,14 +225,46 @@ function resolveUnitBillingAdapter(protocol: ServiceApiProtocol, model: UnitBill
   const protocolAdapter = adapterForProtocol(protocol);
   if (!protocolAdapter) throw new Error(`Unit billing is not supported for ${protocol}`);
   for (const component of model.components) {
+    if (protocolAdapter.units.includes(component.unit)) continue;
     // A unit may be billed by more than one adapter (completed requests: routing and data).
     const unitAdapters = UNIT_BILLING_ADAPTERS.filter((adapter) => adapter.units.includes(component.unit));
     const unitAdapter = unitAdapters[0];
     if (!unitAdapter) throw new Error(`No unit billing adapter for ${component.unit}`);
     if (unitAdapters.every((adapter) => adapter.protocols.length === 0)) throw new Error(`${unitAdapter.name} is not implemented`);
-    if (!unitAdapters.includes(protocolAdapter)) throw new Error(`${component.unit} is not supported for ${protocol}`);
+    throw new Error(`${component.unit} is not supported for ${protocol}`);
   }
   return protocolAdapter;
+}
+
+/** A service's token prices, as far as whether it charges for tokens: no prices at all is not free. */
+export interface TokenPrices {
+  inputUsdPerMillion: number;
+  outputUsdPerMillion: number;
+  cachedInputUsdPerMillion?: number | null;
+}
+
+export function isZeroTokenPricing(pricing: TokenPrices | null | undefined): boolean {
+  return Boolean(
+    pricing
+    && pricing.inputUsdPerMillion === 0
+    && pricing.outputUsdPerMillion === 0
+    && (pricing.cachedInputUsdPerMillion == null || pricing.cachedInputUsdPerMillion === 0),
+  );
+}
+
+/**
+ * Whether a request to a service costs nothing, the same rule for the buyer and the seller. A
+ * unit-only service (a data operation) never charges tokens: its billing model alone says whether
+ * it is free, whatever its token prices. Any other service is free when its token prices are zero
+ * and its billing model, if it has one, is free.
+ */
+export function isFreeServicePricing(
+  tokenPricing: TokenPrices | null | undefined,
+  unitModel: UnitBillingModelV1 | null | undefined,
+  unitOnly: boolean,
+): boolean {
+  if (unitOnly && unitModel) return isFreeUnitBillingModel(unitModel);
+  return isZeroTokenPricing(tokenPricing) && (!unitModel || isFreeUnitBillingModel(unitModel));
 }
 
 export function isUnitBilledProtocol(protocol: string | null | undefined): protocol is ServiceApiProtocol {
