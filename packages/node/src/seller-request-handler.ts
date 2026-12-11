@@ -69,7 +69,7 @@ import type { PendingResourceCharge, ResourceOwnershipStore } from './resources/
 import type { ServiceApiProtocol } from './types/service-api.js';
 import type { ServiceCapabilities } from './discovery/peer-metadata.js';
 import { announcedProviderId } from './discovery/provider-id.js';
-import { isDataOnlyService, isDataServiceProtocol, isNativeVideoProtocol } from '@antseed/protocol/service-api';
+import { isDataServiceProtocol, isNativeVideoProtocol, matchesServiceRouteProtocol } from '@antseed/protocol/service-api';
 import { speechVoiceProblem } from '@antseed/protocol/peer-metadata';
 import {
   detectRequestServiceApiProtocol,
@@ -291,6 +291,16 @@ const DEFAULT_OUTPUT_RESERVATION_TOKENS = 8_192;
 const ATTEST_RATE_WINDOW_MS = 60_000;
 const ATTEST_RATE_MAX_PER_WINDOW = 10;
 const ATTEST_RATE_MAX_TRACKED_PEERS = 1024;
+
+/**
+ * Whether a data call's outcome is left out of the seller's account and service health: a data
+ * API's 4xx, and the node's refusal of an answer it could not relay, say nothing about the API
+ * failing (a buyer can ask for a missing record, or for an answer too large to relay).
+ */
+function ignoreDataHealthOutcome(dataCall: boolean, relayRefused: boolean, statusCode: number): boolean {
+  return dataCall && (relayRefused || (statusCode >= 400 && statusCode < 500));
+}
+
 /**
  * Handles all seller-side request processing: provider matching, execution,
  * cost tracking, payment auth checks, and load management.
@@ -1227,7 +1237,7 @@ export class SellerRequestHandler {
           // A data API's 4xx says nothing the node can act on about the seller's account or health:
           // its 402 may mean the seller could not pay, or an operation priced above the listed price,
           // which any buyer can call for free. A plugin that cannot pay reports it (checkUpstreamAccount).
-          if (!dataRefusal && !(dataCall && statusCode >= 400 && statusCode < 500)) {
+          if (!ignoreDataHealthOutcome(dataCall, dataRefusal, statusCode)) {
             this._deps.emit('provider:response', { provider, service: requestedModel, statusCode, body: upstreamError, billable: videoRoute?.action !== 'retrieve' });
           }
           const upstreamStatusCode = statusCode;
@@ -1368,10 +1378,8 @@ export class SellerRequestHandler {
         const finishedAt = Date.now();
         const latencyMs = finishedAt - startTime;
         // Video jobs are polled and downloaded on their own schedule: their timing says nothing about the model.
-        // A data API's 4xx and the node's refusal of a data answer are excluded too: neither says the
-        // API failed (a buyer can ask for a missing record, or an answer too large to relay).
-        const dataOutcomeUnjudged = dataRoute !== null && (dataRefusal || (statusCode >= 400 && statusCode < 500));
-        if (!videoRoute && requestedModel !== 'unknown' && !dataOutcomeUnjudged) {
+        // A data API's 4xx and the node's refusal of a data answer are excluded too.
+        if (!videoRoute && requestedModel !== 'unknown' && !ignoreDataHealthOutcome(dataRoute !== null, dataRefusal, statusCode)) {
           streamOutcome.finish(finishedAt);
           const { firstTokenAt } = streamOutcome;
           this._deps.servicePerformance?.record(provider.name, requestedModel, {
@@ -1859,12 +1867,9 @@ export class SellerRequestHandler {
     const dataRoute = dataServiceRoute(request);
     const routeProtocol = videoRoute?.protocol ?? dataRoute?.protocol;
     const providers = this._deps.providers;
-    // Any other request never goes to a provider that serves the service on data alone.
-    const dataOnly = (provider: Provider): boolean =>
-      isDataOnlyService(provider.serviceApiProtocols?.[requestedService]);
     const matchesService = (provider: Provider): boolean =>
       provider.services.includes(requestedService)
-      && (routeProtocol ? Boolean(provider.serviceApiProtocols?.[requestedService]?.includes(routeProtocol)) : !dataOnly(provider));
+      && matchesServiceRouteProtocol(provider.serviceApiProtocols?.[requestedService], routeProtocol);
 
     // Several upstreams can share a provider name (with the same terms, see
     // assertSameNameUpstreamsAgree); buyers merge their announcements with the
