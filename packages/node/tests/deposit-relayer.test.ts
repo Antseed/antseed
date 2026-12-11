@@ -2,6 +2,7 @@ import { describe, it, expect, vi, beforeEach } from 'vitest';
 import { Wallet } from 'ethers';
 import { DepositRelayer } from '../src/payments/deposit-relayer.js';
 import { identityFromPrivateKeyHex } from '../src/p2p/identity.js';
+import { getEip1271SweepAdapter, hashSweepEip3009Digest } from '../src/payments/evm/eip1271-sweep-adapters.js';
 import { makeUsdcDomain, buildReceiveAuthorization } from '../src/payments/evm/signatures.js';
 import type { SweepRequestPayload } from '../src/types/protocol.js';
 import type { SweepMux } from '../src/p2p/sweep-mux.js';
@@ -278,5 +279,68 @@ describe('DepositRelayer', () => {
 
     // A different peer is unaffected.
     expect(await relayer.handleSweepRequest('peer-buyer-2' as PeerId, await makeValidPayload(), makeMux())).toBe('submitted');
+  });
+
+  describe('EIP-1271 wrapped signatures', () => {
+    const BIZ_DELEGATE = '0xd2e28229f6f2c235e57de2ebc727025a1d0530fb';
+    const SMA_DELEGATE = '0x69007702764179f14f51cdce752f4f775d74e139';
+
+    it('accepts valid Biz.v1.0.0 65-byte wrapped signature and forwards sig3009 to estimateSweepProfit and sweep', async () => {
+      const { relayer, estimateSpy, sweepSpy } = makeRelayer();
+      const mux = makeMux();
+      const base = await makeValidPayload();
+      const digest = hashSweepEip3009Digest(base, USDC);
+      const wrappedSig = getEip1271SweepAdapter(BIZ_DELEGATE)!.sign(buyer, digest, CHAIN_ID, buyer.address);
+      const payload = { ...base, sig3009: wrappedSig };
+
+      expect(await relayer.handleSweepRequest(PEER, payload, mux)).toBe('submitted');
+      expect(estimateSpy).toHaveBeenCalledTimes(1);
+      expect(estimateSpy.mock.calls[0]![1].sig3009).toBe(wrappedSig);
+      expect(sweepSpy).toHaveBeenCalledTimes(1);
+      expect(sweepSpy.mock.calls[0]![1].sig3009).toBe(wrappedSig);
+    });
+
+    it('accepts valid SemiModularAccount7702 72-byte wrapped signature', async () => {
+      const adapter = getEip1271SweepAdapter(SMA_DELEGATE)!;
+      const { relayer, estimateSpy, sweepSpy } = makeRelayer();
+      const mux = makeMux();
+      const base = await makeValidPayload();
+      const digest = hashSweepEip3009Digest(base, USDC);
+      const wrappedSig = adapter.sign(buyer, digest, CHAIN_ID, buyer.address);
+      const payload = { ...base, sig3009: wrappedSig };
+
+      expect(await relayer.handleSweepRequest(PEER, payload, mux)).toBe('submitted');
+      expect(estimateSpy).toHaveBeenCalledTimes(1);
+      expect(estimateSpy.mock.calls[0]![1].sig3009).toBe(wrappedSig);
+      expect(sweepSpy).toHaveBeenCalledTimes(1);
+      expect(sweepSpy.mock.calls[0]![1].sig3009).toBe(wrappedSig);
+    });
+
+    it('rejects invalid wrapped signatures before any RPC call', async () => {
+      const otherWallet = new Wallet('0x' + 'd4'.repeat(32));
+      const base = await makeValidPayload();
+      const digest = hashSweepEip3009Digest(base, USDC);
+      const bizWrongSigner = getEip1271SweepAdapter(BIZ_DELEGATE)!.sign(otherWallet, digest, CHAIN_ID, buyer.address);
+      const smaValid = getEip1271SweepAdapter(SMA_DELEGATE)!.sign(buyer, digest, CHAIN_ID, buyer.address);
+      const smaBadPrefix = `0x0200000000ff00${smaValid.slice(16)}`;
+      const smaWrongSigner = getEip1271SweepAdapter(SMA_DELEGATE)!.sign(otherWallet, digest, CHAIN_ID, buyer.address);
+
+      for (const badPayload of [
+        { ...base, sig3009: bizWrongSigner },
+        { ...base, sig3009: smaBadPrefix },
+        { ...base, sig3009: smaWrongSigner },
+        { ...base, amount: '6000000', sig3009: smaValid },
+      ]) {
+        const { relayer, estimateSpy, sweepSpy } = makeRelayer();
+        const mux = makeMux();
+
+        expect(await relayer.handleSweepRequest(PEER, badPayload, mux)).toBe('rejected');
+        expect(estimateSpy).not.toHaveBeenCalled();
+        expect(sweepSpy).not.toHaveBeenCalled();
+        expect(mux.sendSweepReceipt).toHaveBeenCalledWith(
+          expect.objectContaining({ status: 'rejected', reason: 'invalid signature' }),
+        );
+      }
+    });
   });
 });

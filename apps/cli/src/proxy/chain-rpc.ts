@@ -80,7 +80,8 @@ export const MULTICALL3_ADDRESS = '0xcA11bde05977b3631167028862bE2a173976CA11'
 const REQUEST_TIMEOUT_MS = 10_000
 const RATE_LIMIT_CODE = -32005
 const CODE_CACHE_MS = 60 * 60_000
-const EMPTY_CODE_CACHE_MS = 10 * 60_000
+/** EIP-7702 delegation designators (`0xef0100` + 20-byte delegate) can be set or revoked in one block. */
+const EIP7702_DESIGNATOR_RE = /^0xef0100[0-9a-f]{40}$/i
 const COALESCED_METHODS = new Set(['eth_call', 'eth_getCode', 'eth_getBalance', 'eth_blockNumber', 'eth_getTransactionReceipt', 'eth_chainId', 'eth_getTransactionCount'])
 const MULTICALL = new Interface([
   'function aggregate3(tuple(address target, bool allowFailure, bytes callData)[] calls) payable returns (tuple(bool success, bytes returnData)[] returnData)',
@@ -260,14 +261,14 @@ export class ChainRpcProvider extends JsonRpcProvider {
     }
   }
 
-  /** `eth_chainId` forever; contract code for an hour (an empty account for ten minutes). */
+  /** `eth_chainId` forever; non-empty, non-EIP-7702 contract code for an hour (EOAs can gain or lose an EIP-7702 delegation in one block). */
   private remember(key: string, payload: JsonRpcPayload, result: JsonRpcResult): void {
     if (!('result' in result)) return
     if (payload.method === 'eth_chainId') {
       this.constants.set(key, { result: result.result, until: Number.POSITIVE_INFINITY })
     } else if (payload.method === 'eth_getCode' && Array.isArray(payload.params) && (payload.params[1] ?? 'latest') === 'latest') {
-      const empty = result.result === '0x'
-      this.constants.set(key, { result: result.result, until: this.now() + (empty ? EMPTY_CODE_CACHE_MS : CODE_CACHE_MS) })
+      if (typeof result.result !== 'string' || !result.result || result.result.toLowerCase() === '0x' || EIP7702_DESIGNATOR_RE.test(result.result)) return
+      this.constants.set(key, { result: result.result, until: this.now() + CODE_CACHE_MS })
     }
   }
 

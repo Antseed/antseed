@@ -52,6 +52,8 @@ import type { UnitBillingUsageReportV1 } from "./billing.js";
 
 export const CONNECTION_CAPABILITY_RESPONSE_AUTH_V1 = 'verification.response-auth.v1' as const;
 export const CONNECTION_CAPABILITY_RELAYS_SWEEPS_V1 = 'payments.relays-sweeps.v1' as const;
+/** Seller relays deposit sweep requests carrying EIP-1271 wrapped signatures (65-256 byte sig3009). */
+export const SWEEP_EIP1271_CAPABILITY = 'payments.relays-sweeps-eip1271.v1' as const;
 /** Seller honours buyer-initiated cooperative channel close (0x59 / 0x5A). */
 export const CONNECTION_CAPABILITY_COOPERATIVE_CLOSE_V1 = 'payments.cooperative-close.v1' as const;
 /**
@@ -69,6 +71,13 @@ export const CONNECTION_CAPABILITY_WEBRTC_V1 = 'transport.webrtc.v1' as const;
 export function peerRelaysSweeps(peer: { capabilities?: string[]; metadata?: { capabilities?: string[] } }): boolean {
   return peer.capabilities?.includes(CONNECTION_CAPABILITY_RELAYS_SWEEPS_V1) === true
     || peer.metadata?.capabilities?.includes(CONNECTION_CAPABILITY_RELAYS_SWEEPS_V1) === true;
+}
+
+export function peerRelaysEip1271Sweeps(
+  peer: { capabilities?: string[]; metadata?: { capabilities?: string[] } },
+): boolean {
+  return peer.capabilities?.includes(SWEEP_EIP1271_CAPABILITY) === true
+    || peer.metadata?.capabilities?.includes(SWEEP_EIP1271_CAPABILITY) === true;
 }
 
 export function peerSupportsCooperativeClose(
@@ -425,7 +434,7 @@ export interface SweepRequestPayload {
   validBefore: number;
   /** EIP-3009 authorization nonce (bytes32 hex). Also the correlation key. */
   nonce: string;
-  /** Buyer signature over the USDC ReceiveWithAuthorization typed data. */
+  /** Buyer signature over the USDC ReceiveWithAuthorization typed data (65-byte ECDSA or EIP-1271 wrapped bytes). */
   sig3009: string;
 }
 

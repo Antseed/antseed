@@ -11,8 +11,20 @@
  * (dispatch through the live node) and inside one-shot CLI commands
  * (dispatch through an ephemeral node).
  */
-import { buildReceiveAuthorization, makeUsdcDomain } from '@antseed/node'
-import type { Identity, SweepReceiptPayload, SweepRequestPayload } from '@antseed/node'
+import {
+  EIP1271_PROBE_DIGEST,
+  buildReceiveAuthorization,
+  getEip1271SweepAdapter,
+  hashSweepEip3009Digest,
+  makeUsdcDomain,
+} from '@antseed/node'
+import type {
+  Eip1271SweepAdapter,
+  Eip3009SignerSupportResult,
+  Identity,
+  SweepReceiptPayload,
+  SweepRequestPayload,
+} from '@antseed/node'
 import { log } from './request-utils.js'
 
 export type DepositWatchPhase = 'deferred' | 'received' | 'sweeping' | 'credited' | 'error'
@@ -80,6 +92,13 @@ export interface DepositWatcherRelayReader {
     expected: { buyer: string; deposited: bigint; fee: bigint; authNonce: string },
   ): Promise<{ deposited: bigint; txHash: string } | null>
   isAuthorizationUsed(usdcAddress: string, authorizer: string, nonce: string): Promise<boolean>
+  /** Probe whether `signer` can validate EIP-3009 signatures (EOA or compatible EIP-1271). */
+  checkSignerSupport?(
+    signer: string,
+    digest: string,
+    signature: string,
+    opts?: { from?: string },
+  ): Promise<Eip3009SignerSupportResult>
 }
 
 export interface DepositWatcherDeps {
@@ -91,9 +110,16 @@ export interface DepositWatcherDeps {
   evmChainId: number
   depositRelayAddress: string
   /** Offer the signed payload to relayers (one at a time, via a node). */
-  dispatch: (payload: SweepRequestPayload) => Promise<{ offered: number; accepted: boolean }>
+  dispatch: (
+    payload: SweepRequestPayload,
+    opts?: { requireEip1271?: boolean },
+  ) => Promise<{ offered: number; accepted: boolean }>
   /** Refresh discovery and connect to a few relay-capable peers. */
   connectRelayers: () => Promise<void>
+  /** Refresh discovery and connect to relayers advertising EIP-1271 sweep support. */
+  connectEip1271Relayers?: () => Promise<void>
+  /** Upper bound for `connectEip1271Relayers` during a sweep (defaults to 10 s). */
+  connectEip1271RelayersTimeoutMs?: number
   /** Latest relayer receipt for a sweep authNonce, if one arrived. */
   getReceipt: (authNonce: string) => Promise<SweepReceiptPayload | null>
   onEvent?: (event: DepositWatchEvent) => void
@@ -126,9 +152,12 @@ const DEPOSIT_WATCH_LINGER_MS = 30 * 60_000
 const SWEEP_AUTH_VALIDITY_SECS = 3_600
 const SWEEP_CONFIRM_TIMEOUT_MS = 120_000
 const SWEEP_POLL_INTERVAL_MS = 1_000
+const CONNECT_EIP1271_RELAYERS_TIMEOUT_MS = 10_000
 // After a failed/incomplete sweep the funds stay in the wallet; retry on the
 // watcher tick once this cooldown passes instead of hammering the network.
 const SWEEP_RETRY_COOLDOWN_MS = 60_000
+// Cap exponential backoff when no relayer supporting EIP-1271 sweeps is reachable.
+const EIP1271_DISCOVERY_MAX_BACKOFF_MS = 15 * 60_000
 // AntseedDeposits enforces a minimum first deposit (net of the fee). Read
 // from the contract; this is the fallback when the read fails.
 const MIN_FIRST_DEPOSIT_BASE_UNITS = 1_000_000n
@@ -190,6 +219,8 @@ export class DepositWatcher {
   private _lastBalance = 0n
   private _sweepInFlight = false
   private _lastSweepAttemptAt = 0
+  private _eip1271NoRelayerStreak = 0
+  private _nextEip1271DiscoveryAt = 0
   private _lastEvent: DepositWatchEvent | null = null
   private _seq = 0
   private _stopped = false
@@ -201,6 +232,10 @@ export class DepositWatcher {
 
   get address(): string {
     return this._deps.address
+  }
+
+  get usdcAddress(): string {
+    return this._deps.usdcAddress
   }
 
   get mode(): DepositWatchMode {
@@ -342,7 +377,12 @@ export class DepositWatcher {
       void this.sweepNow()
     } else if (balance < this._lastBalance) {
       this._lastBalance = balance
-    } else if (balance > 0n && !this._sweepInFlight && Date.now() - this._lastSweepAttemptAt > SWEEP_RETRY_COOLDOWN_MS) {
+    } else if (
+      balance > 0n
+      && !this._sweepInFlight
+      && Date.now() - this._lastSweepAttemptAt > this._retryCooldownMs()
+      && Date.now() >= this._nextEip1271DiscoveryAt
+    ) {
       // Funds from an earlier failed/partial sweep are still sitting in the
       // wallet — retry once the cooldown passes.
       void this.sweepNow()
@@ -409,8 +449,6 @@ export class DepositWatcher {
     let amount = usdcBalance
     if (amount - fee > headroom) amount = headroom + fee
 
-    this._emit({ phase: 'sweeping', amountBaseUnits: amount.toString() })
-
     // A wrong USDC domain (name/version differ per deployment) would produce
     // signatures the token silently rejects — refuse to sign.
     const usdcDomain = makeUsdcDomain(this._deps.evmChainId, this._deps.usdcAddress)
@@ -419,19 +457,61 @@ export class DepositWatcher {
       throw new Error('USDC EIP-712 domain mismatch — refusing to sign the sweep authorization.')
     }
 
+    // Probe EIP-1271 compatibility using the non-spendable probe digest so the
+    // real EIP-3009 authorization is never sent to third-party RPCs before
+    // dispatch. Plain EOAs and compatible smart accounts sweep normally;
+    // delegated wallets with a verified adapter self-verify against the probe
+    // digest before signing the real authorization.
+    let eip1271Adapter: Eip1271SweepAdapter | undefined
+    if (relayClient.checkSignerSupport) {
+      const probeRawSig = wallet.signingKey.sign(EIP1271_PROBE_DIGEST).serialized
+      const support = await relayClient.checkSignerSupport(
+        address,
+        EIP1271_PROBE_DIGEST,
+        probeRawSig,
+        { from: this._deps.usdcAddress },
+      ).catch((): Eip3009SignerSupportResult => ({ supported: true, hasCode: false, indeterminate: true }))
+      if (!support.indeterminate && !support.supported) {
+        const adapter = support.delegatedTo ? getEip1271SweepAdapter(support.delegatedTo) : undefined
+        if (!adapter) {
+          throw new Error(
+            'This smart-contract wallet blocks automatic USDC deposits. Pay from a connected wallet instead.',
+          )
+        }
+        const probeWrappedSig = adapter.sign(wallet, EIP1271_PROBE_DIGEST, this._deps.evmChainId, address)
+        const wrappedSupport = await relayClient.checkSignerSupport(
+          address,
+          EIP1271_PROBE_DIGEST,
+          probeWrappedSig,
+          { from: this._deps.usdcAddress },
+        ).catch((): Eip3009SignerSupportResult => ({
+          supported: true,
+          hasCode: true,
+          ...(support.delegatedTo ? { delegatedTo: support.delegatedTo } : {}),
+          indeterminate: true,
+        }))
+        if (!wrappedSupport.indeterminate && !wrappedSupport.supported) {
+          throw new Error(
+            'This smart-contract wallet\'s signature configuration blocks automatic USDC deposits. Pay from a connected wallet instead.',
+          )
+        }
+        eip1271Adapter = adapter
+      }
+    }
+
     // The single EIP-3009 signature, addressed to the relay contract, is the
     // consent to its immutable fixed FEE — no second signature.
     const nowSecs = Math.floor(Date.now() / 1000)
     const validAfter = nowSecs - 60
     const validBefore = nowSecs + SWEEP_AUTH_VALIDITY_SECS
-    const { message, signature: sig3009 } = await buildReceiveAuthorization(wallet, usdcDomain, {
+    const { message, signature: rawSig } = await buildReceiveAuthorization(wallet, usdcDomain, {
       to: this._deps.depositRelayAddress,
       value: amount,
       validAfter: BigInt(validAfter),
       validBefore: BigInt(validBefore),
     })
 
-    const payload: SweepRequestPayload = {
+    const basePayload: SweepRequestPayload = {
       version: 1,
       evmChainId: this._deps.evmChainId,
       relayAddress: this._deps.depositRelayAddress,
@@ -440,16 +520,53 @@ export class DepositWatcher {
       validAfter,
       validBefore,
       nonce: message.nonce,
-      sig3009,
+      sig3009: rawSig,
     }
 
-    let dispatch = await this._deps.dispatch(payload)
+    let sig3009 = rawSig
+    let requireEip1271 = false
+    if (eip1271Adapter) {
+      const eip3009Digest = hashSweepEip3009Digest(basePayload, this._deps.usdcAddress)
+      sig3009 = eip1271Adapter.sign(wallet, eip3009Digest, this._deps.evmChainId, address)
+      requireEip1271 = true
+      const shortWallet = `${address.slice(0, 6)}...${address.slice(-4)}`
+      log(`Using EIP-1271 wrapped signature (${eip1271Adapter.id}) for delegated wallet ${shortWallet}`)
+    } else {
+      this._eip1271NoRelayerStreak = 0
+      this._nextEip1271DiscoveryAt = 0
+    }
+
+    const payload: SweepRequestPayload = { ...basePayload, sig3009 }
+    const dispatchOpts = requireEip1271 ? { requireEip1271: true } : undefined
+
+    this._emit({ phase: 'sweeping', amountBaseUnits: amount.toString() })
+
+    let dispatch = await this._deps.dispatch(payload, dispatchOpts)
     if (dispatch.offered === 0) {
-      await this._deps.connectRelayers()
-      dispatch = await this._deps.dispatch(payload)
+      if (requireEip1271 && this._deps.connectEip1271Relayers) {
+        if (Date.now() >= this._nextEip1271DiscoveryAt) {
+          await this._connectEip1271RelayersBounded(this._deps.connectEip1271Relayers)
+          dispatch = await this._deps.dispatch(payload, dispatchOpts)
+          if (dispatch.offered === 0) {
+            this._eip1271NoRelayerStreak += 1
+            this._nextEip1271DiscoveryAt = Date.now() + this._retryCooldownMs()
+          }
+        }
+      } else {
+        await this._deps.connectRelayers()
+        dispatch = await this._deps.dispatch(payload, dispatchOpts)
+      }
     }
     if (dispatch.offered === 0) {
-      throw new Error('No deposit relayers are reachable right now. Your USDC is safe in the wallet — retrying automatically.')
+      throw new Error(
+        requireEip1271
+          ? 'No deposit relayers supporting EIP-1271 smart-account sweeps are reachable right now. Your USDC is safe in the wallet — retrying automatically.'
+          : 'No deposit relayers are reachable right now. Your USDC is safe in the wallet — retrying automatically.',
+      )
+    }
+    if (requireEip1271) {
+      this._eip1271NoRelayerStreak = 0
+      this._nextEip1271DiscoveryAt = 0
     }
     // accepted === false means every relayer in the round declined (or stayed
     // silent) — fail fast into the watcher's retry instead of waiting out the
@@ -482,6 +599,30 @@ export class DepositWatcher {
         if (!txHash || this._stopped) return
         this._emit({ phase: 'credited', amountBaseUnits: result.credited.toString(), txHash })
       })
+    }
+  }
+
+  private _retryCooldownMs(): number {
+    if (this._eip1271NoRelayerStreak <= 0) return SWEEP_RETRY_COOLDOWN_MS
+    return Math.min(
+      SWEEP_RETRY_COOLDOWN_MS * (2 ** (this._eip1271NoRelayerStreak - 1)),
+      EIP1271_DISCOVERY_MAX_BACKOFF_MS,
+    )
+  }
+
+  private async _connectEip1271RelayersBounded(connect: () => Promise<void>): Promise<void> {
+    const timeoutMs = this._deps.connectEip1271RelayersTimeoutMs ?? CONNECT_EIP1271_RELAYERS_TIMEOUT_MS
+    let timer: NodeJS.Timeout | undefined
+    try {
+      await Promise.race([
+        connect().catch(() => {}),
+        new Promise<void>((resolve) => {
+          timer = setTimeout(resolve, timeoutMs)
+          timer.unref?.()
+        }),
+      ])
+    } finally {
+      if (timer) clearTimeout(timer)
     }
   }
 

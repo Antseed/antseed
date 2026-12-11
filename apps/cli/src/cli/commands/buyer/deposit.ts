@@ -13,7 +13,7 @@ import {
   formatUsdc,
   parseUsdcToBaseUnits,
 } from '../../payment-utils.js'
-import { AntseedNode, peerRelaysSweeps } from '@antseed/node'
+import { AntseedNode, peerRelaysEip1271Sweeps, peerRelaysSweeps } from '@antseed/node'
 import { parseBootstrapList, toBootstrapConfig } from '@antseed/node/discovery'
 import { buildBuyerBootstrapEntries } from './start.js'
 import {
@@ -270,10 +270,15 @@ async function watchStandalone(
     sessionReserveBaseUnits: reserveBaseUnits(config.payments?.maxReserveAmountUsdc),
     evmChainId: crypto.evmChainId,
     depositRelayAddress: crypto.depositRelayAddress,
-    dispatch: async (payload) => (await ensureNode()).dispatchSweepRequest(payload),
+    dispatch: async (payload, opts) => (await ensureNode()).dispatchSweepRequest(payload, opts),
     connectRelayers: async () => {
       const n = await ensureNode()
       const relayers = (await n.discoverPeers()).filter(peerRelaysSweeps)
+      await Promise.allSettled(relayers.slice(0, MAX_PEERS_TO_CONNECT).map((peer) => n.connectToPeer(peer)))
+    },
+    connectEip1271Relayers: async () => {
+      const n = await ensureNode()
+      const relayers = (await n.discoverPeers()).filter(peerRelaysEip1271Sweeps)
       await Promise.allSettled(relayers.slice(0, MAX_PEERS_TO_CONNECT).map((peer) => n.connectToPeer(peer)))
     },
     getReceipt: async (authNonce) =>

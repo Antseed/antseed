@@ -416,3 +416,35 @@ test('reads that share a failed chain check back the fallback off once', async (
   assert.equal(probes, 1, 'one shared eth_chainId')
   assert.equal(provider.unavailableUntil, now + 1_000, 'the first-failure back-off, not one per waiting read')
 })
+
+test('EOA empty code and EIP-7702 delegation designators are not cached so both acquisition and revocation are seen promptly', async (t) => {
+  const designator = `0xef0100${'ab'.repeat(20)}`
+  let code = '0x'
+  let calls = 0
+  const transport: RpcTransport = async (_url, body) => {
+    const request = JSON.parse(body) as { id: number; method: string }
+    if (request.method === 'eth_getCode') {
+      calls++
+      return { status: 200, body: { jsonrpc: '2.0', id: request.id, result: code } }
+    }
+    return { status: 200, body: { jsonrpc: '2.0', id: request.id, result: '0x2105' } }
+  }
+  const provider = new ChainRpcProvider(['https://rpc.example.test'], 8453, { transport, batchWindowMs: null })
+  t.after(() => provider.destroy())
+
+  // Plain EOA (`0x`) acquires an EIP-7702 delegation mid-session — must be visible immediately.
+  assert.equal(await provider.send('eth_getCode', [addresses[0], 'latest']), '0x')
+  assert.equal(calls, 1)
+  code = designator
+  assert.equal(await provider.send('eth_getCode', [addresses[0], 'latest']), designator)
+  assert.equal(calls, 2)
+  // Revoking the delegation on-chain must also be visible on the next read without waiting.
+  code = '0x'
+  assert.equal(await provider.send('eth_getCode', [addresses[0], 'latest']), '0x')
+  assert.equal(calls, 3)
+  // Non-delegated contract code is still remembered across reads.
+  code = '0x6080604052'
+  assert.equal(await provider.send('eth_getCode', [addresses[1], 'latest']), '0x6080604052')
+  assert.equal(await provider.send('eth_getCode', [addresses[1], 'latest']), '0x6080604052')
+  assert.equal(calls, 4)
+})

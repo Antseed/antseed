@@ -3,8 +3,14 @@ import { mkdtemp, rm } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import test from 'node:test'
-import { loadOrCreateIdentity } from '@antseed/node'
-import type { SweepRequestPayload } from '@antseed/node'
+import {
+  EIP1271_PROBE_DIGEST,
+  EIP1271_SWEEP_ADAPTERS,
+  hashSweepEip3009Digest,
+  loadOrCreateIdentity,
+  verifyAnySweepSignature,
+} from '@antseed/node'
+import type { Eip3009SignerSupportResult, SweepRequestPayload } from '@antseed/node'
 import {
   DEPOSIT_WATCH_ACTIVE_TTL_MS,
   DepositWatcher,
@@ -422,4 +428,278 @@ test('a gateway heartbeat and a desktop hold keep each other\'s active watch ali
   // ...which lapses once its heartbeats stop.
   t.mock.timers.tick(DEPOSIT_WATCH_ACTIVE_TTL_MS)
   assert.equal(watcher.status().mode, 'background')
+})
+
+test('deposit watcher wraps EIP-1271 signatures for allowlisted delegated wallets, self-verifies, dispatches with requireEip1271, and retries via connectEip1271Relayers', async (t) => {
+  for (const adapter of EIP1271_SWEEP_ADAPTERS) {
+    const chain: FakeChain = {
+      walletBalance: 5_000_000n,
+      depositsAvailable: 0n,
+      depositsReserved: 0n,
+      creditLimit: 100_000_000n,
+      authorizationUsed: false,
+    }
+    const probeCalls: Array<{ digest: string; sig: string; from?: string }> = []
+    let connectRelayersCalls = 0
+    let connectEip1271Calls = 0
+    let dispatchCalls = 0
+    const dispatched: Array<{ payload: SweepRequestPayload; opts?: { requireEip1271?: boolean } }> = []
+    const { watcher, events, cleanup } = await makeWatcher(chain, {
+      relayClient: {
+        ...makeRelayReader(chain),
+        checkSignerSupport: async (_addr, digest, sig, opts) => {
+          probeCalls.push({ digest, sig, from: opts?.from })
+          // First probe (raw 65B sig): incompatible EIP-7702 delegate.
+          // Second probe (wrapped sig): self-verification succeeds.
+          if (probeCalls.length === 1) {
+            return { supported: false, hasCode: true, delegatedTo: adapter.delegateAddress }
+          }
+          return { supported: true, hasCode: true, delegatedTo: adapter.delegateAddress }
+        },
+      },
+      connectRelayers: async () => { connectRelayersCalls++ },
+      connectEip1271Relayers: async () => { connectEip1271Calls++ },
+      dispatch: async (payload, opts) => {
+        dispatchCalls++
+        dispatched.push({ payload, opts })
+        if (dispatchCalls === 1) return { offered: 0, accepted: false }
+        chain.authorizationUsed = true
+        chain.walletBalance = 0n
+        chain.depositsAvailable += BigInt(payload.amount) - FEE
+        return { offered: 1, accepted: true }
+      },
+    })
+    t.after(async () => { watcher.stop(); await cleanup() })
+
+    await watcher.sweepNow()
+
+    assert.equal(probeCalls.length, 2, `${adapter.id}: raw probe + wrapped self-verification`)
+    assert.equal(probeCalls[0]!.from, USDC_ADDRESS)
+    assert.equal(probeCalls[1]!.from, USDC_ADDRESS)
+    assert.equal(connectRelayersCalls, 0)
+    assert.equal(connectEip1271Calls, 1, `${adapter.id}: offered=0 with requireEip1271 uses connectEip1271Relayers`)
+    assert.equal(dispatchCalls, 2)
+
+    const sent = dispatched[0]!
+    assert.deepEqual(sent.opts, { requireEip1271: true })
+    const realDigest = hashSweepEip3009Digest(sent.payload, USDC_ADDRESS)
+    assert.equal(probeCalls[0]!.digest, EIP1271_PROBE_DIGEST)
+    assert.equal(probeCalls[1]!.digest, EIP1271_PROBE_DIGEST)
+    assert.notEqual(probeCalls[0]!.digest, realDigest, 'probe must use non-spendable digest, not live EIP-3009 digest')
+    assert.notEqual(probeCalls[1]!.sig, sent.payload.sig3009, 'probe must never send live sweep authorization to RPC')
+    assert.equal(verifyAnySweepSignature(sent.payload, USDC_ADDRESS), 'eip1271')
+    assert.deepEqual(events.map((e) => e.phase), ['sweeping', 'credited'])
+  }
+})
+
+test('deposit watcher keeps raw 65B signature for plain EOAs, compatible smart accounts, and indeterminate or throwing probes', async (t) => {
+  const delegate = '0x000000000000000000000000000000000000cafe'
+  const cases: Array<() => Promise<Eip3009SignerSupportResult>> = [
+    async () => ({ supported: true, hasCode: false }),
+    async () => ({ supported: true, hasCode: true, delegatedTo: delegate }),
+    async () => ({ supported: true, hasCode: false, indeterminate: true }),
+    async () => { throw new Error('transient rpc failure') },
+  ]
+  for (const checkSignerSupport of cases) {
+    const chain: FakeChain = {
+      walletBalance: 5_000_000n,
+      depositsAvailable: 0n,
+      depositsReserved: 0n,
+      creditLimit: 100_000_000n,
+      authorizationUsed: false,
+    }
+    const dispatchedOpts: Array<{ requireEip1271?: boolean } | undefined> = []
+    const { watcher, events, dispatched, cleanup } = await makeWatcher(chain, {
+      relayClient: { ...makeRelayReader(chain), checkSignerSupport },
+      dispatch: async (payload, opts) => {
+        dispatched.push(payload)
+        dispatchedOpts.push(opts)
+        chain.authorizationUsed = true
+        chain.walletBalance = 0n
+        return { offered: 1, accepted: true }
+      },
+    })
+    t.after(async () => { watcher.stop(); await cleanup() })
+
+    await watcher.sweepNow()
+    assert.equal(dispatched.length, 1)
+    assert.equal(dispatchedOpts[0], undefined)
+    assert.equal(verifyAnySweepSignature(dispatched[0]!, USDC_ADDRESS), 'raw')
+    assert.deepEqual(events.map((e) => e.phase), ['sweeping', 'credited'])
+  }
+})
+
+test('deposit watcher aborts without flashing sweeping or dispatching when no adapter matches or wrapped self-verification rejects', async (t) => {
+  const smaDelegate = EIP1271_SWEEP_ADAPTERS.find((a) => a.id === 'SemiModularAccount7702')!.delegateAddress
+  const unknownDelegate = '0x000000000000000000000000000000000000dEaD'
+  const cases: Array<{
+    name: string
+    checkSignerSupport: () => Promise<Eip3009SignerSupportResult>
+    pattern: RegExp
+  }> = [
+    {
+      name: 'non-7702 smart contract',
+      checkSignerSupport: async () => ({ supported: false, hasCode: true }),
+      pattern: /blocks automatic USDC deposits/i,
+    },
+    {
+      name: 'unknown EIP-7702 delegate',
+      checkSignerSupport: async () => ({ supported: false, hasCode: true, delegatedTo: unknownDelegate }),
+      pattern: /blocks automatic USDC deposits/i,
+    },
+    {
+      name: 'known adapter whose wrapped signature is rejected by custom account config',
+      checkSignerSupport: async () => ({ supported: false, hasCode: true, delegatedTo: smaDelegate }),
+      pattern: /signature configuration blocks automatic USDC deposits/i,
+    },
+  ]
+
+  for (const tc of cases) {
+    const chain: FakeChain = {
+      walletBalance: 5_000_000n,
+      depositsAvailable: 0n,
+      depositsReserved: 0n,
+      creditLimit: 100_000_000n,
+      authorizationUsed: false,
+    }
+    let connectCalls = 0
+    const { watcher, events, dispatched, cleanup } = await makeWatcher(chain, {
+      relayClient: { ...makeRelayReader(chain), checkSignerSupport: tc.checkSignerSupport },
+      connectRelayers: async () => { connectCalls++ },
+      connectEip1271Relayers: async () => { connectCalls++ },
+    })
+    t.after(async () => { watcher.stop(); await cleanup() })
+
+    await watcher.sweepNow()
+    assert.equal(dispatched.length, 0, tc.name)
+    assert.equal(connectCalls, 0, tc.name)
+    assert.deepEqual(events.map((e) => e.phase), ['error'], tc.name)
+    assert.match(events[0]!.error ?? '', tc.pattern, tc.name)
+  }
+})
+
+test('deposit watcher checks USDC domain before probing and bounds hanging connectEip1271Relayers', async (t) => {
+  const bizDelegate = EIP1271_SWEEP_ADAPTERS.find((a) => a.id === 'Biz.v1.0.0')!.delegateAddress
+  const chain: FakeChain = {
+    walletBalance: 5_000_000n,
+    depositsAvailable: 0n,
+    depositsReserved: 0n,
+    creditLimit: 100_000_000n,
+    authorizationUsed: false,
+  }
+  let domainOk = false
+  let probeCalls = 0
+  const { watcher, events, cleanup } = await makeWatcher(chain, {
+    relayClient: {
+      ...makeRelayReader(chain),
+      verifyUsdcDomain: async () => domainOk,
+      checkSignerSupport: async () => {
+        probeCalls++
+        return probeCalls % 2 === 1
+          ? { supported: false, hasCode: true, delegatedTo: bizDelegate }
+          : { supported: true, hasCode: true, delegatedTo: bizDelegate }
+      },
+    },
+    connectEip1271Relayers: () => new Promise<void>(() => {}),
+    connectEip1271RelayersTimeoutMs: 40,
+    dispatch: async () => ({ offered: 0, accepted: false }),
+  })
+  t.after(async () => { watcher.stop(); await cleanup() })
+
+  // Domain mismatch refuses before probing or flashing sweeping.
+  await watcher.sweepNow()
+  assert.equal(probeCalls, 0)
+  assert.deepEqual(events.map((e) => e.phase), ['error'])
+  assert.match(events.at(-1)?.error ?? '', /domain mismatch/i)
+
+  // Hanging connectEip1271Relayers is bounded and emits a clear EIP-1271 relayer error.
+  domainOk = true
+  const started = Date.now()
+  await watcher.sweepNow()
+  assert.ok(Date.now() - started < 2_000, 'hanging connectEip1271Relayers must be bounded')
+  assert.equal(probeCalls, 2)
+  assert.match(events.at(-1)?.error ?? '', /EIP-1271 smart-account sweeps/)
+})
+
+test('deposit watcher backs off EIP-1271 relayer discovery exponentially up to 15 min when no capable relayer exists, and resets on offer', async (t) => {
+  const smaDelegate = EIP1271_SWEEP_ADAPTERS.find((a) => a.id === 'SemiModularAccount7702')!.delegateAddress
+  const chain: FakeChain = {
+    walletBalance: 5_000_000n,
+    depositsAvailable: 0n,
+    depositsReserved: 0n,
+    creditLimit: 100_000_000n,
+    authorizationUsed: false,
+  }
+  let connectEip1271Calls = 0
+  let capableOnline = false
+  let probeSeq = 0
+  const { watcher, events, cleanup } = await makeWatcher(chain, {
+    relayClient: {
+      ...makeRelayReader(chain),
+      checkSignerSupport: async () => {
+        probeSeq++
+        return probeSeq % 2 === 1
+          ? { supported: false, hasCode: true, delegatedTo: smaDelegate }
+          : { supported: true, hasCode: true, delegatedTo: smaDelegate }
+      },
+    },
+    connectEip1271Relayers: async () => { connectEip1271Calls++ },
+    dispatch: async (payload) => {
+      if (!capableOnline) return { offered: 0, accepted: false }
+      chain.authorizationUsed = true
+      chain.walletBalance = 0n
+      chain.depositsAvailable += BigInt(payload.amount) - FEE
+      return { offered: 1, accepted: true }
+    },
+  })
+  t.after(async () => { watcher.stop(); await cleanup() })
+  t.mock.timers.enable({ apis: ['Date'], now: 1_000_000 })
+
+  // Attempt 1 via applyBalance: sets _lastBalance, runs discovery, fails -> 60s backoff (streak 1).
+  watcher.applyBalance(chain.walletBalance)
+  await waitFor(() => !watcher.status().sweepInFlight && events.some((e) => e.phase === 'error'))
+  assert.equal(connectEip1271Calls, 1)
+
+  // Inside 60s backoff: applyBalance does NOT retry.
+  t.mock.timers.tick(30_000)
+  watcher.applyBalance(chain.walletBalance)
+  assert.equal(watcher.status().sweepInFlight, false)
+  assert.equal(connectEip1271Calls, 1)
+
+  // Past 60s -> Attempt 2 via applyBalance runs discovery, fails -> 120s backoff (streak 2).
+  t.mock.timers.tick(31_000)
+  const errorsBefore2 = events.filter((e) => e.phase === 'error').length
+  watcher.applyBalance(chain.walletBalance)
+  await waitFor(() => !watcher.status().sweepInFlight && events.filter((e) => e.phase === 'error').length > errorsBefore2)
+  assert.equal(connectEip1271Calls, 2)
+
+  // At +90s (< 120s): applyBalance stays quiet, and an explicit sweepNow skips full discovery.
+  t.mock.timers.tick(90_000)
+  watcher.applyBalance(chain.walletBalance)
+  assert.equal(watcher.status().sweepInFlight, false)
+  await watcher.sweepNow()
+  assert.equal(connectEip1271Calls, 2, 'explicit sweep inside backoff window skips full discovery')
+
+  // Past 120s -> Attempt 3 runs discovery, fails -> 240s backoff (streak 3).
+  t.mock.timers.tick(31_000)
+  await watcher.sweepNow()
+  assert.equal(connectEip1271Calls, 3)
+
+  // Cap check: after 3 more consecutive failures past each window (240s, 480s, 900s), backoff caps at 15 min (900s).
+  for (const waitMs of [241_000, 481_000, 901_000]) {
+    t.mock.timers.tick(waitMs)
+    await watcher.sweepNow()
+  }
+  assert.equal(connectEip1271Calls, 6)
+  // At 899s (< 15 min cap), applyBalance still holds off; at +2s (901s), capable relayer lands and resets backoff.
+  t.mock.timers.tick(899_000)
+  watcher.applyBalance(chain.walletBalance)
+  assert.equal(watcher.status().sweepInFlight, false)
+  assert.equal(connectEip1271Calls, 6)
+
+  capableOnline = true
+  t.mock.timers.tick(2_000)
+  watcher.applyBalance(chain.walletBalance)
+  await waitFor(() => events.some((e) => e.phase === 'credited'))
+  assert.equal(events.at(-1)?.phase, 'credited')
 })

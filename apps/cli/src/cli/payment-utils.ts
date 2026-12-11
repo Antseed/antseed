@@ -497,6 +497,7 @@ export function createDepositRelayClient(config: AntseedConfig, overrides?: Cryp
     rpcUrl: crypto.rpcUrl,
     ...fallbackClientOpts(crypto),
     contractAddress: crypto.depositRelayAddress,
+    usdcAddress: crypto.usdcContractAddress,
     evmChainId: crypto.evmChainId,
   });
 }
