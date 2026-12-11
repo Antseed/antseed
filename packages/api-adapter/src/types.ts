@@ -1,3 +1,5 @@
+import { DATA_SERVICE_PROTOCOLS } from '@antseed/protocol/service-api';
+
 export interface SerializedHttpRequest {
   requestId: string;
   method: string;
@@ -41,13 +43,12 @@ export const ROUTING_PROTOCOLS = ['irp-suggest'] as const;
  */
 export const AUDIO_SPEECH_PROTOCOLS = ['openai-audio-speech'] as const;
 
-/**
- * Data APIs: an HTTP API that already charges per request with HTTP 402 Payment Required,
- * under x402 v2 (scheme `exact`) or MPP (intent `charge`), offered as a service. Its own path,
- * query and body are reached unchanged under `/v1/data/<service>/`; the seller pays the API.
- * Appended only, after the speech protocols, for the same reason.
- */
-export const DATA_SERVICE_PROTOCOLS = ['http-402'] as const;
+/** Data APIs, defined once in the protocol package's registry (`@antseed/protocol/service-api`). */
+export {
+  DATA_SERVICE_PROTOCOLS,
+  isDataServiceProtocol,
+  type DataServiceProtocol,
+} from '@antseed/protocol/service-api';
 
 export const WELL_KNOWN_SERVICE_API_PROTOCOLS = [
   'anthropic-messages',
@@ -80,12 +81,6 @@ export type AudioSpeechProtocol = (typeof AUDIO_SPEECH_PROTOCOLS)[number];
 
 export function isAudioSpeechProtocol(value: unknown): value is AudioSpeechProtocol {
   return AUDIO_SPEECH_PROTOCOLS.includes(value as AudioSpeechProtocol);
-}
-
-export type DataServiceProtocol = (typeof DATA_SERVICE_PROTOCOLS)[number];
-
-export function isDataServiceProtocol(value: unknown): value is DataServiceProtocol {
-  return DATA_SERVICE_PROTOCOLS.includes(value as DataServiceProtocol);
 }
 
 const SERVICE_API_PROTOCOL_SET = new Set<string>(WELL_KNOWN_SERVICE_API_PROTOCOLS);

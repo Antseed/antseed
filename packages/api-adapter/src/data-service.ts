@@ -41,17 +41,16 @@ export interface DataServiceRoute {
   operationPath: string;
 }
 
-/** A data path's service segment as written, and everything after it. */
-function splitDataServicePath(path: string): { segment: string; remainder: string } {
+/**
+ * A data path's decoded service and everything after it as sent (path and query), or null when it
+ * is not a data path. The raw remainder keeps a bare service, a trailing slash and a query right
+ * after the service apart.
+ */
+function parseDataServicePath(path: string): { service: string; remainder: string } | null {
+  if (!path.toLowerCase().startsWith(DATA_SERVICE_PATH_PREFIX)) return null;
   const rest = path.slice(DATA_SERVICE_PATH_PREFIX.length);
   const end = rest.search(/[/?]/);
-  return end === -1 ? { segment: rest, remainder: '' } : { segment: rest.slice(0, end), remainder: rest.slice(end) };
-}
-
-/** The data service a request addresses, or null when it is not a data request. */
-export function dataServiceRoute(request: Pick<SerializedHttpRequest, 'path'>): DataServiceRoute | null {
-  if (!request.path.toLowerCase().startsWith(DATA_SERVICE_PATH_PREFIX)) return null;
-  const { segment, remainder } = splitDataServicePath(request.path);
+  const segment = end === -1 ? rest : rest.slice(0, end);
   let service: string;
   try {
     service = decodeURIComponent(segment).trim();
@@ -59,15 +58,22 @@ export function dataServiceRoute(request: Pick<SerializedHttpRequest, 'path'>): 
     return null;
   }
   if (service.length === 0) return null;
-  const operationPath = remainder.startsWith('/') ? remainder : `/${remainder}`;
-  return { protocol: 'http-402', service, operationPath };
+  return { service, remainder: end === -1 ? '' : rest.slice(end) };
+}
+
+/** The data service a request addresses, or null when it is not a data request. */
+export function dataServiceRoute(request: Pick<SerializedHttpRequest, 'path'>): DataServiceRoute | null {
+  const parsed = parseDataServicePath(request.path);
+  if (!parsed) return null;
+  const operationPath = parsed.remainder.startsWith('/') ? parsed.remainder : `/${parsed.remainder}`;
+  return { protocol: 'http-402', service: parsed.service, operationPath };
 }
 
 /** The same request with another service named in its path; null when it is not a data request. */
 export function withDataService<T extends Pick<SerializedHttpRequest, 'path'>>(request: T, service: string): T | null {
-  if (!dataServiceRoute(request)) return null;
-  const { remainder } = splitDataServicePath(request.path);
-  return { ...request, path: `${DATA_SERVICE_PATH_PREFIX}${encodeURIComponent(service)}${remainder}` };
+  const parsed = parseDataServicePath(request.path);
+  if (!parsed) return null;
+  return { ...request, path: `${DATA_SERVICE_PATH_PREFIX}${encodeURIComponent(service)}${parsed.remainder}` };
 }
 
 /**
