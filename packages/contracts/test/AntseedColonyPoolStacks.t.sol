@@ -17,6 +17,7 @@ import { AntseedSellerUnlockPolicy } from "../policies/AntseedSellerUnlockPolicy
 import { AntseedSellerPools } from "../sellers/AntseedSellerPools.sol";
 import { AntseedSellerRegistry } from "../sellers/AntseedSellerRegistry.sol";
 import { AntseedColonyPool } from "../staking/AntseedColonyPool.sol";
+import { AntseedLegacyEmissionsEscrow } from "../emissions/AntseedLegacyEmissionsEscrow.sol";
 
 /// @dev Shared buyer plumbing for colony pools on other contract stacks.
 abstract contract ColonyPoolStackBase is Test {
@@ -27,7 +28,8 @@ abstract contract ColonyPoolStackBase is Test {
 
     bytes32 constant SPENDING_AUTH_TYPEHASH =
         keccak256("SpendingAuth(bytes32 channelId,uint256 cumulativeAmount,bytes32 metadataHash)");
-    bytes32 constant RESERVE_AUTH_TYPEHASH = keccak256("ReserveAuth(bytes32 channelId,uint128 maxAmount,uint256 deadline)");
+    bytes32 constant RESERVE_AUTH_TYPEHASH =
+        keccak256("ReserveAuth(bytes32 channelId,uint128 maxAmount,uint256 deadline)");
     bytes32 constant MAGIC = keccak256("antseed:worker-attribution:v1");
 
     address owner;
@@ -89,16 +91,17 @@ abstract contract ColonyPoolStackBase is Test {
 
         channelId = channels.computeChannelId(buyer, address(pool), salt);
         uint256 deadline = block.timestamp + 1 days;
-        (v, r, s) = vm.sign(
-            BUYER_PK, _digest(keccak256(abi.encode(RESERVE_AUTH_TYPEHASH, channelId, maxAmount, deadline)))
-        );
+        (v, r, s) =
+            vm.sign(BUYER_PK, _digest(keccak256(abi.encode(RESERVE_AUTH_TYPEHASH, channelId, maxAmount, deadline))));
         vm.prank(operator);
         pool.reserve(buyer, salt, maxAmount, deadline, abi.encodePacked(r, s, v));
     }
 
     function _settle(bytes32 channelId, uint128 cumulative, address worker) internal {
         bytes memory metadata = abi.encodePacked(
-            abi.encode(uint256(4), cumulative, cumulative / 2, uint256(1), uint256(0), uint256(0), uint256(0), uint256(0)),
+            abi.encode(
+                uint256(4), cumulative, cumulative / 2, uint256(1), uint256(0), uint256(0), uint256(0), uint256(0)
+            ),
             worker,
             cumulative,
             uint8(1),
@@ -221,5 +224,33 @@ contract AntseedColonyPoolEmissionsV2Test is ColonyPoolStackBase {
         vm.prank(workerA);
         pool.claimAnts(_epochs1(e0));
         assertGt(ants.balanceOf(workerA), 0);
+    }
+
+    /// The registry switches emissions contracts (the recognized-usage cutover)
+    /// before the pool pulled an epoch it earned under EmissionsV2. V2 keeps
+    /// paying by caller from its pre-funded escrow, and only the pool can call
+    /// it for the pool's rewards: `claimEpochEmissionsFrom` does.
+    function test_legacyRewardsStayPullableAfterTheEmissionsCutover() public {
+        unlockPolicy.setSellerEligibility(address(pool), true);
+        uint256 e0 = emissions.currentEpoch();
+        _settle(_reserve(bytes32(uint256(3)), 100e6), 100e6, workerA);
+        assertTrue(pool.emissionsSource(address(emissions)));
+
+        AntseedLegacyEmissionsEscrow escrow =
+            new AntseedLegacyEmissionsEscrow(address(antseedRegistry), address(emissions));
+        deal(address(ants), address(escrow), 10_000 ether);
+        ants.setTransferWhitelist(address(escrow), true);
+        emissions.setRegistry(address(escrow));
+        AntseedEmissions successor = new AntseedEmissions(address(antseedRegistry), 1000 ether, EPOCH_DURATION);
+        antseedRegistry.setEmissions(address(successor));
+        vm.warp(block.timestamp + EPOCH_DURATION);
+
+        pool.claimEpochEmissionsFrom(address(emissions), _epochs1(e0));
+        assertTrue(emissions.sellerEpochClaimed(address(pool), e0));
+        uint256 pot = pool.epochAnts(e0);
+        assertGt(pot, 0);
+        vm.prank(workerA);
+        pool.claimAnts(_epochs1(e0));
+        assertEq(ants.balanceOf(workerA), pot, "the only weighted account takes the whole pot");
     }
 }

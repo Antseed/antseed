@@ -79,14 +79,18 @@ interface IAntseedLockedSellerRewards {
  *         contract verifies that signature itself. Any malformation attributes
  *         nothing; tail contents never revert settlement.
  *
- *         USDC: each worker is credited `net × workerDelta / delta`. What a
- *         settlement leaves unattributed is held for the channel: a later tail
- *         on it (a buyer may sign headroom first and name the worker once
- *         it answered) draws from it. What a channel still holds when it
- *         closes or is released (`releaseHeld`), or from more than
- *         `MAX_HELD_CHUNKS` reward epochs, is credited to
- *         `remainderRecipient`, as is rounding when nothing unattributed is
- *         left. Everything is pull-based (`claimUsdc`).
+ *         USDC: a settlement first pays worker attribution from its own
+ *         proceeds (`net × workerDelta / delta`), then from earlier held
+ *         proceeds if needed. Unattributed proceeds are held for later tails
+ *         (a buyer may sign headroom first and name the worker once it
+ *         answered). Anyone holding a buyer-signed tail can also draw on what
+ *         a channel holds with `attributeHeld`, while it is open and for
+ *         `HELD_CLAIM_WINDOW` after it ends, so a tail the operator never
+ *         settled is still paid. Leftovers go to `remainderRecipient` when
+ *         that window has passed (`releaseHeld`), or when holding from more
+ *         than `MAX_HELD_CHUNKS` reward epochs evicts the oldest chunk.
+ *         Rounding residue with no unattributed units left is credited to it
+ *         immediately. Everything is pull-based (`claimUsdc`).
  *
  *         ANTS: every USDC credit also adds weight for the emissions epoch
  *         that rewards the settlement: the current epoch, or the emissions
@@ -125,6 +129,10 @@ contract AntseedColonyPool is AntseedSellerDelegation {
     ///         `remainderRecipient`, so settling, closing and releasing a
     ///         channel cost a bounded amount however long it stays open.
     uint256 public constant MAX_HELD_CHUNKS = 16;
+    /// @notice How long what a channel holds stays claimable by a buyer-signed
+    ///         tail (`attributeHeld`) once the channel has ended, before
+    ///         `releaseHeld` can give it to `remainderRecipient`.
+    uint256 public constant HELD_CLAIM_WINDOW = 7 days;
 
     /// @notice Epoch of a credit made while no emissions epoch could be read
     ///         (it adds no ANTS weight); appears as the epoch of `UsdcCredited`.
@@ -181,13 +189,16 @@ contract AntseedColonyPool is AntseedSellerDelegation {
         uint256 creditedFresh;
     }
 
-    /// @dev Per channel, what settled unattributed, held while the channel is
-    ///      active: a buyer may sign headroom first and attribute it to a worker
-    ///      only after that headroom settled, and later tails are paid from it.
-    ///      `close` (or `releaseHeld`, once the channel is no longer active)
-    ///      gives what is left to `remainderRecipient`, as does holding from
-    ///      more than `MAX_HELD_CHUNKS` reward epochs for the oldest of them.
+    /// @dev Per channel, what settled unattributed: a buyer may sign headroom
+    ///      first and attribute it to a worker only after that headroom
+    ///      settled, and later tails are paid from it. `releaseHeld` gives what
+    ///      is left to `remainderRecipient` once the channel has ended and
+    ///      `HELD_CLAIM_WINDOW` has passed, as does holding from more than
+    ///      `MAX_HELD_CHUNKS` reward epochs for the oldest of them.
     mapping(bytes32 => Held) internal _held;
+    /// @dev When `releaseHeld` may release a channel's hold (0: the channel had
+    ///      not ended when the pool last looked).
+    mapping(bytes32 => uint256) internal _heldReleaseAt;
     /// @notice Net USDC held for channels' later tails (never swept as orphaned).
     uint256 public totalUsdcHeld;
     /// @notice Per epoch, the weight of held USDC settled in it. It counts in
@@ -252,6 +263,8 @@ contract AntseedColonyPool is AntseedSellerDelegation {
     event OrphanUsdcSwept(address indexed recipient, uint256 amount);
     event UnattributedHeld(bytes32 indexed channelId, uint256 gross, uint256 net);
     event HeldReleased(bytes32 indexed channelId, uint256 net);
+    event HeldReleaseScheduled(bytes32 indexed channelId, uint256 releaseAt);
+    event AntsDustSwept(uint256 indexed epoch, uint256 amount);
     event PayoutSet(address indexed worker, address indexed payout, uint256 nonce);
     event EarningsMoved(address indexed from, address indexed to, uint256 usdcAmount);
     event AgentRegistered(uint256 indexed agentId);
@@ -273,6 +286,8 @@ contract AntseedColonyPool is AntseedSellerDelegation {
     error UnknownEmissionsSource();
     error UnexpectedToken();
     error AgentStillInUse();
+    error HeldStillClaimable(uint256 releaseAt);
+    error EpochNotFullyClaimed();
 
     /// @param _registry AntSeed address book.
     /// @param initialOperator First operator; also the initial operator-fee
@@ -317,13 +332,66 @@ contract AntseedColonyPool is AntseedSellerDelegation {
     {
         netPayout = super.close(channelId, finalAmount, metadata, buyerSig);
         _attribute(channelId, finalAmount, metadata, buyerSig, netPayout);
-        // Closed: no later tail can claim what the channel held.
-        _releaseHeld(channelId, _channelKey(channelId));
+        // Closed, but the operator may have closed on an older auth than the
+        // buyer's latest: its tail can still claim what the channel holds.
+        _scheduleRelease(channelId, _channelKey(channelId));
     }
 
-    /// @notice Release what a channel that is no longer active (timed out and
-    ///         withdrawn by its buyer, say) still holds for a later tail to
-    ///         `remainderRecipient`. Callable by anyone.
+    /// @notice Pay a buyer-signed worker tail on `channelId` from what the
+    ///         channel holds (settled, not yet attributed). Callable by anyone
+    ///         with the buyer's SpendingAuth, such as the worker it pays: the
+    ///         operator may settle an older auth or close without passing the
+    ///         latest tail on, and at the reserve ceiling no auth can advance.
+    ///         Works while the channel is open and, once it ended, until its
+    ///         hold is released. Draws only on held USDC, so the auth's amount
+    ///         need not be settleable; reverts if it pays nothing.
+    function attributeHeld(
+        bytes32 channelId,
+        uint128 cumulativeAmount,
+        bytes calldata metadata,
+        bytes calldata buyerSig
+    ) external nonReentrant {
+        _attributeHeldFrom(address(_channels()), channelId, cumulativeAmount, metadata, buyerSig);
+    }
+
+    /// @notice `attributeHeld` for a channel of `channelsContract`, which may be
+    ///         a Channels contract the registry has since replaced.
+    function attributeHeldFrom(
+        address channelsContract,
+        bytes32 channelId,
+        uint128 cumulativeAmount,
+        bytes calldata metadata,
+        bytes calldata buyerSig
+    ) external nonReentrant {
+        _attributeHeldFrom(channelsContract, channelId, cumulativeAmount, metadata, buyerSig);
+    }
+
+    function _attributeHeldFrom(
+        address channelsContract,
+        bytes32 channelId,
+        uint128 cumulativeAmount,
+        bytes calldata metadata,
+        bytes calldata buyerSig
+    ) internal {
+        // Only a contract this pool settled through ever holds anything, so a
+        // made-up `channelsContract` (and the buyer it names) finds nothing here.
+        bytes32 key = _keyOf(channelsContract, channelId);
+        uint256 heldBefore = _held[key].units;
+        uint256 n = _validTailCount(metadata);
+        if (heldBefore == 0 || n == 0) revert NothingToClaim();
+        if (!_buyerSigned(channelsContract, channelId, cumulativeAmount, metadata, buyerSig)) {
+            revert InvalidSignature();
+        }
+        _payHeldTail(channelId, key, metadata, n);
+        if (_held[key].units == heldBefore) revert NothingToClaim();
+        emit ChannelAttributed(channelId, 0, 0, n, true);
+    }
+
+    /// @notice Release what a channel that ended still holds to
+    ///         `remainderRecipient`, once `HELD_CLAIM_WINDOW` has passed since
+    ///         it closed through this pool. For a channel that ended otherwise
+    ///         (timed out and withdrawn by its buyer, say), the first call
+    ///         starts that window and a later one releases. Callable by anyone.
     function releaseHeld(bytes32 channelId) external nonReentrant {
         _releaseHeldFrom(address(_channels()), channelId);
     }
@@ -338,9 +406,24 @@ contract AntseedColonyPool is AntseedSellerDelegation {
     function _releaseHeldFrom(address channelsContract, bytes32 channelId) internal {
         bytes32 key = _keyOf(channelsContract, channelId);
         if (_held[key].units == 0) return;
-        (,,,,,,,, uint8 status) = IAntseedChannelState(channelsContract).channels(channelId);
-        if (status == _CHANNEL_ACTIVE) revert ChannelStillActive();
+        uint256 releaseAt = _heldReleaseAt[key];
+        if (releaseAt == 0) {
+            (,,,,,,,, uint8 status) = IAntseedChannelState(channelsContract).channels(channelId);
+            if (status == _CHANNEL_ACTIVE) revert ChannelStillActive();
+            _scheduleRelease(channelId, key);
+            return;
+        }
+        if (block.timestamp < releaseAt) revert HeldStillClaimable(releaseAt);
+        delete _heldReleaseAt[key];
         _releaseHeld(channelId, key);
+    }
+
+    /// @dev Start the window in which an ended channel's hold stays claimable.
+    function _scheduleRelease(bytes32 channelId, bytes32 key) internal {
+        if (_held[key].units == 0) return;
+        uint256 releaseAt = block.timestamp + HELD_CLAIM_WINDOW;
+        _heldReleaseAt[key] = releaseAt;
+        emit HeldReleaseScheduled(channelId, releaseAt);
     }
 
     // ═══════════════════════════════════════════════════════════════════
@@ -597,6 +680,36 @@ contract AntseedColonyPool is AntseedSellerDelegation {
         emit OrphanUsdcSwept(recipient, amount);
     }
 
+    /// @notice Give `epoch`'s ANTS rounding residue to `remainderRecipient`
+    ///         (`antsOwed`) once every share of it was claimed. Shares round
+    ///         down, so up to one unit per account is left behind. `accounts`,
+    ///         strictly ascending, must carry all of the epoch's weight (none
+    ///         still held for a later tail) and have nothing left to claim, so
+    ///         nothing anyone could claim is taken. The residue leaves
+    ///         `epochAnts`, which keeps every later pull for the epoch solvent.
+    function sweepAntsDust(uint256 epoch, address[] calldata accounts) external onlyOwner {
+        uint256 totalWeight = epochTotalWeight[epoch];
+        if (totalWeight == 0 || epochHeldWeight[epoch] != 0) revert EpochNotFullyClaimed();
+        uint256 weight;
+        uint256 claimed;
+        address prev;
+        for (uint256 i = 0; i < accounts.length; i++) {
+            address account = accounts[i];
+            if (account <= prev) revert InvalidAddress();
+            prev = account;
+            if (_pendingAnts(account, epoch) != 0) revert EpochNotFullyClaimed();
+            weight += epochWeight[epoch][account];
+            claimed += antsClaimed[epoch][account];
+        }
+        // Every account with weight is listed: an account without weight has claimed nothing.
+        if (weight != totalWeight) revert EpochNotFullyClaimed();
+        uint256 dust = epochAnts[epoch] - claimed;
+        if (dust == 0) revert NothingToClaim();
+        epochAnts[epoch] -= dust;
+        antsOwed[remainderRecipient] += dust;
+        emit AntsDustSwept(epoch, dust);
+    }
+
     // ═══════════════════════════════════════════════════════════════════
     //                        VIEWS
     // ═══════════════════════════════════════════════════════════════════
@@ -615,6 +728,13 @@ contract AntseedColonyPool is AntseedSellerDelegation {
         returns (uint256 gross, uint256 net)
     {
         return _heldUnattributed(_keyOf(channelsContract, channelId));
+    }
+
+    /// @notice When `releaseHeld` may give what `channelId` still holds to the
+    ///         remainder recipient; until then `attributeHeld` can claim it.
+    ///         0 while the channel is open (or the pool has not seen it end).
+    function heldReleaseAt(bytes32 channelId) external view returns (uint256) {
+        return _heldReleaseAt[_channelKey(channelId)];
     }
 
     /// @notice What this pool settled on `channelId` (current channels contract)
@@ -657,7 +777,14 @@ contract AntseedColonyPool is AntseedSellerDelegation {
             // paid from what the channel holds only if this contract verifies
             // that signature itself; otherwise the tail is ignored.
             uint256 paid;
-            if (newCumulative == last && _held[key].units > 0) paid = _attributeHeld(channelId, key, epoch, newCumulative, metadata, buyerSig);
+            if (newCumulative == last && _held[key].units > 0) {
+                paid = _validTailCount(metadata);
+                if (paid > 0 && _buyerSigned(address(_channels()), channelId, newCumulative, metadata, buyerSig)) {
+                    _payHeldTail(channelId, key, metadata, paid);
+                } else {
+                    paid = 0;
+                }
+            }
             if (net > 0) _credit(remainderRecipient, channelId, net, epoch);
             emit ChannelAttributed(channelId, 0, net, paid, paid > 0);
             return;
@@ -698,23 +825,14 @@ contract AntseedColonyPool is AntseedSellerDelegation {
         emit ChannelAttributed(channelId, delta, net, n, n > 0);
     }
 
-    /// @dev Pay a tail signed at the already-settled `amount` from what the
-    ///      channel holds; returns its entry count, or 0 when it is malformed or
-    ///      not the buyer's. Never reverts.
-    function _attributeHeld(
-        bytes32 channelId,
-        bytes32 key,
-        uint256 epoch,
-        uint128 amount,
-        bytes calldata metadata,
-        bytes calldata buyerSig
-    ) internal returns (uint256 n) {
-        n = _validTailCount(metadata);
-        if (n == 0 || !_buyerSigned(channelId, amount, metadata, buyerSig)) return 0;
+    /// @dev Pay a buyer-verified tail of `n` entries only from what the channel
+    ///      holds: there is no fresh delta, so held value is drawn oldest first,
+    ///      each part with the epoch it settled in.
+    function _payHeldTail(bytes32 channelId, bytes32 key, bytes calldata metadata, uint256 n) internal {
         Settlement memory s = Settlement({
             channelId: channelId,
             key: key,
-            epoch: epoch,
+            epoch: NO_EPOCH,
             delta: 0,
             net: 0,
             fresh: 0,
@@ -728,14 +846,17 @@ contract AntseedColonyPool is AntseedSellerDelegation {
         }
     }
 
-    /// @dev Whether the channel's buyer signed a SpendingAuth for `amount` over
-    ///      `metadata`, checked as AntseedChannels checks one. Never reverts.
-    function _buyerSigned(bytes32 channelId, uint128 amount, bytes calldata metadata, bytes calldata signature)
-        internal
-        view
-        returns (bool)
-    {
-        IAntseedChannelState channelsState = IAntseedChannelState(address(_channels()));
+    /// @dev Whether the buyer of `channelId` on `channelsContract` signed a
+    ///      SpendingAuth for `amount` over `metadata`, checked as AntseedChannels
+    ///      checks one.
+    function _buyerSigned(
+        address channelsContract,
+        bytes32 channelId,
+        uint128 amount,
+        bytes calldata metadata,
+        bytes calldata signature
+    ) internal view returns (bool) {
+        IAntseedChannelState channelsState = IAntseedChannelState(channelsContract);
         (address buyer,,,,,,,,) = channelsState.channels(channelId);
         if (buyer == address(0)) return false;
         bytes32 domain;
@@ -744,8 +865,10 @@ contract AntseedColonyPool is AntseedSellerDelegation {
         } catch {
             return false;
         }
-        bytes32 structHash = keccak256(abi.encode(_SPENDING_AUTH_TYPEHASH, channelId, uint256(amount), keccak256(metadata)));
-        (address signer, ECDSA.RecoverError err,) = ECDSA.tryRecover(MessageHashUtils.toTypedDataHash(domain, structHash), signature);
+        bytes32 structHash =
+            keccak256(abi.encode(_SPENDING_AUTH_TYPEHASH, channelId, uint256(amount), keccak256(metadata)));
+        (address signer, ECDSA.RecoverError err,) =
+            ECDSA.tryRecover(MessageHashUtils.toTypedDataHash(domain, structHash), signature);
         return err == ECDSA.RecoverError.NoError && signer == buyer;
     }
 
@@ -842,7 +965,9 @@ contract AntseedColonyPool is AntseedSellerDelegation {
         Held storage held = _held[key];
         uint256 tail = held.tail;
         uint256 released;
-        for (uint256 i = held.head; i < tail; i++) released += _releaseChunk(held, channelId, i);
+        for (uint256 i = held.head; i < tail; i++) {
+            released += _releaseChunk(held, channelId, i);
+        }
         held.head = tail;
         if (released > 0) emit HeldReleased(channelId, released);
     }
@@ -859,7 +984,9 @@ contract AntseedColonyPool is AntseedSellerDelegation {
     function _heldUnattributed(bytes32 key) internal view returns (uint256 gross, uint256 net) {
         Held storage held = _held[key];
         uint256 tail = held.tail;
-        for (uint256 i = held.head; i < tail; i++) net += held.chunks[i].net;
+        for (uint256 i = held.head; i < tail; i++) {
+            net += held.chunks[i].net;
+        }
         return (held.units, net);
     }
 
@@ -978,7 +1105,10 @@ contract AntseedColonyPool is AntseedSellerDelegation {
     ///      claimed with nothing reaching this contract, and only the seller
     ///      itself could later release it. Reverting leaves the epoch
     ///      unclaimed upstream until the pool may claim it unlocked.
-    function _claimUnlockedSellerEmissions(address emissions, uint256[] memory epochs) internal returns (uint256 antsAmount) {
+    function _claimUnlockedSellerEmissions(address emissions, uint256[] memory epochs)
+        internal
+        returns (uint256 antsAmount)
+    {
         (address lockPool, uint256 lockedBefore) = _lockedSellerRewards(emissions);
         // As `_claimSellerEmissions`, but the operator fee is credited, not sent:
         // a pull must work while ANTS transfers are still closed.
@@ -986,7 +1116,8 @@ contract AntseedColonyPool is AntseedSellerDelegation {
         uint256 fee = _operatorFeeAmount(gross);
         if (fee > 0) antsOwed[operatorFeeRecipient] += fee;
         antsAmount = gross - fee;
-        if (lockPool != address(0) && IAntseedLockedSellerRewards(lockPool).lockedRewards(address(this)) > lockedBefore) {
+        if (lockPool != address(0) && IAntseedLockedSellerRewards(lockPool).lockedRewards(address(this)) > lockedBefore)
+        {
             revert EmissionsLocked();
         }
     }
