@@ -1114,9 +1114,15 @@ export class BuyerPaymentManager {
     // The responses reopening counted are paid by this advance, and their
     // workers are credited from it and from headroom signed before it (as
     // every other signing step does): the catch-up target can count answers
-    // whose NeedAuths were missed, which that headroom already covers.
+    // whose NeedAuths were missed, which that headroom already covers. Their
+    // records leave the ledger below, so their usage is signed here, each under
+    // its own service, as post-response signing does: nothing signs it later.
     const counted = reopened.counted.map(([id, record]) => [id, record.costUsdc] as const);
-    const credit = this._creditWorkers(sellerPeerId, this._sanitizeMetadata(this._metadata.get(sellerPeerId)), nextCumulative - currentCumulative, counted, nextCumulative);
+    let usageMeta = this._sanitizeMetadata(this._metadata.get(sellerPeerId));
+    for (const [, { costUsdc, service, usage }] of reopened.counted) {
+      if (usage) usageMeta = this._advanceByResponse(usageMeta, service, usage, costUsdc);
+    }
+    const credit = this._creditWorkers(sellerPeerId, usageMeta, nextCumulative - currentCumulative, counted, nextCumulative);
     const spendingAuth = await this._commitUpdatedSpendingAuth(
       session,
       sellerPeerId,

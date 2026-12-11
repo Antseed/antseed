@@ -961,6 +961,16 @@ describe('BuyerPaymentManager', () => {
       { worker: workerA, cumulativeAmount: 8_000n },
       { worker: workerB, cumulativeAmount: 4_000n },
     ]);
+    // Their usage is signed with them: the records the catch-up counted leave the ledger, so nothing signs it later.
+    const signed = decodeSpendingAuthMetadata(sent.metadata);
+    expect(signed.cumulativeInputTokens).toBe(2_000n);
+    expect(signed.cumulativeOutputTokens).toBe(800n);
+    expect(signed.cumulativeRequestCount).toBe(2n);
+    // A later signing does not count them again.
+    manager.trackPoolSellerRequest(sellerPeerId, 'req-c');
+    manager.recordDeliveredResponse(sellerPeerId, 'req-c', { costUsdc: 1_000n });
+    await manager.signPerRequestAuth(sellerPeerId, { inputBytes: SAMPLE_INPUT, outputBytes: SAMPLE_OUTPUT, requestId: 'req-c', service: 'qwen' });
+    expect(decodeSpendingAuthMetadata(manager.latestSpendingAuth(sellerPeerId)!.metadata).cumulativeRequestCount).toBe(3n);
   });
 
   it('frees the worker slots of answers that owe nothing', async () => {
