@@ -42,6 +42,7 @@ import {
   rankModelRoutes,
   rotateEqualReputationHead,
   SellerHealthBook,
+  DATA_SERVICE_HEALTH_PREFIX,
   orderAdaptiveRoutes,
   reportedSuccessPrior,
   adaptiveFirstTokenTimeoutMs,
@@ -376,7 +377,7 @@ const ZERO_ADDRESS = '0x0000000000000000000000000000000000000000'
 function dataServiceHealthKey(service: string): string {
   const encoded = service.replace(/[^a-z0-9._~-]/gu, (char) =>
     [...Buffer.from(char, 'utf8')].map((byte) => `%${byte.toString(16).padStart(2, '0')}`).join(''))
-  return `http-402:${encoded}`
+  return `${DATA_SERVICE_HEALTH_PREFIX}${encoded}`
 }
 
 /** Exact USDC decimal string from base units, e.g. 1500000n -> "1.500000". */
