@@ -10,7 +10,8 @@ name: Release Antseed Colony
 # Triggers:
 #   - Push of a `colony-v*` tag (must match apps/mac-worker/VERSION).
 #   - Manual dispatch from the Actions tab on main; dry_run builds and signs without publishing. A manual
-#     publish creates colony-v<version> on the commit it built, and fails if that tag already names another.
+#     publish first creates the colony-v<version> tag on the commit it built, and fails if that tag already
+#     names another.
 # Branch and pull request builds are unsigned (mac-worker.yml).
 #
 # Jobs, each on its own fresh runner:
@@ -28,9 +29,10 @@ name: Release Antseed Colony
 # APPLE_API_KEY_P8, APPLE_API_KEY_ID, APPLE_API_ISSUER.
 # Updates: SPARKLE_ED_PRIVATE_KEY (base64 ed25519 key whose public half is SPARKLE_PUBLIC_KEY in
 # apps/mac-worker/scripts/build-app.sh). Every release signs its DMG with it, verifies that signature under
-# the app's SUPublicEDKey, keeps that appcast.xml on its own release, and refreshes the `colony-latest` release to the newest published release (its own, or a
-# newer one's files): appcast.xml (the app's update feed) and Antseed-Colony.dmg (a fixed download link for
-# the website).
+# the app's SUPublicEDKey, keeps that appcast.xml on its own release (both files go on a draft, which is
+# made public only once both are uploaded), and refreshes the `colony-latest` release to the newest complete
+# published release (its own, or a newer one's files): appcast.xml (the app's update feed) and
+# Antseed-Colony.dmg (a fixed download link for the website).
 # A published colony-v<version> DMG is never replaced: the appcast that signs it may already be live, so a
 # rerun republishes only byte-identical files (a rerun of the failed jobs reuses the run's artifacts), and a
 # rebuild of the same version fails at publish. Bump apps/mac-worker/VERSION to ship different bytes.
@@ -391,6 +393,11 @@ jobs:
     timeout-minutes: 15
     permissions:
       contents: write
+    # A manual run and a tag push run under different refs: one publish per version at a time, so the
+    # second finds the first's release instead of racing it for the same draft.
+    concurrency:
+      group: release-colony-publish-${{ needs.version.outputs.version }}
+      cancel-in-progress: false
     steps:
       - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
         with:
@@ -410,6 +417,7 @@ jobs:
           name="Antseed-Colony-${VERSION}.dmg"
           dmg="build/$name"
           shasum -a 256 -c <<<"${DMG_SHA256}  $dmg"
+          shasum -a 256 -c <<<"${APPCAST_SHA256}  build/appcast.xml"
           # The commit the tag names (an annotated tag's target), or nothing when there is no such tag.
           tag_commit() {
             local ref type sha
@@ -422,64 +430,65 @@ jobs:
             if [ "$type" = tag ]; then sha=$(gh api "repos/${GH_REPO}/git/tags/${sha}" --jq '.object.sha'); fi
             echo "$sha"
           }
-          # A manual run from main must not attach what it built to a tag on another commit.
-          commit=$(tag_commit)
-          if [ -n "$commit" ] && [ "$commit" != "$GITHUB_SHA" ]; then
-            echo "$tag names ${commit}, not ${GITHUB_SHA}, the commit this run built; not publishing" >&2
-            exit 1
+          check_tag() {
+            local commit
+            commit=$(tag_commit)
+            if [ "$commit" != "$GITHUB_SHA" ]; then
+              echo "$tag names ${commit:-nothing}, not ${GITHUB_SHA}, the commit this run built; not publishing" >&2
+              exit 1
+            fi
+          }
+          # A manual run reserves the tag on the commit it built before uploading anything: a release attaches
+          # to an existing tag whatever its target, so a tag pushed meanwhile for another commit would take
+          # these files. Creating the ref fails if the tag exists; it must then name this commit.
+          if [ "$GITHUB_REF_TYPE" != tag ]; then
+            if ! gh api -X POST "repos/${GH_REPO}/git/refs" -f ref="refs/tags/${tag}" -f sha="$GITHUB_SHA" >"$RUNNER_TEMP/ref.out" 2>&1; then
+              if ! grep -q 'Reference already exists' "$RUNNER_TEMP/ref.out"; then cat "$RUNNER_TEMP/ref.out" >&2; exit 1; fi
+            fi
+          fi
+          check_tag
+          # Whether the release's asset $1 is uploaded with the sha256 $2. Only an "uploaded" asset is served:
+          # a failed upload can leave one under its name in another state, with none or part of its bytes.
+          asset_ok() {
+            local state digest
+            read -r state digest <<<"$(gh release view "$tag" --json assets --jq ".assets[] | select(.name == \"$1\") | .state + \" \" + (.digest // \"\")")"
+            [ "${state:-}" = uploaded ] || return 1
+            if [ -n "${digest:-}" ]; then [ "$digest" = "sha256:$2" ]; return; fi
+            rm -rf build/check && gh release download "$tag" --pattern "$1" --dir build/check
+            shasum -a 256 -c <<<"$2  build/check/$1"
+          }
+          # "draft" or "published", or nothing when the tag has no release (gh finds a draft by its tag too).
+          if ! state=$(gh release view "$tag" --json isDraft --jq 'if .isDraft then "draft" else "published" end' 2>"$RUNNER_TEMP/release.err"); then
+            if ! grep -q 'release not found' "$RUNNER_TEMP/release.err"; then cat "$RUNNER_TEMP/release.err" >&2; exit 1; fi
+            state=""
+          fi
+          # A published release always has both files: it is made public only once they are uploaded. Never
+          # replace its DMG: installed apps may already hold the appcast signature of its bytes.
+          if [ "$state" = published ]; then
+            if ! asset_ok "$name" "$DMG_SHA256"; then
+              echo "$tag already has a different or incomplete $name; bump apps/mac-worker/VERSION to release new bytes" >&2
+              exit 1
+            fi
+            if ! asset_ok appcast.xml "$APPCAST_SHA256"; then
+              echo "$tag is published without this run's appcast.xml; check its release by hand" >&2
+              exit 1
+            fi
+            echo "$tag is already published with these files"
+            exit 0
           fi
           notes="Antseed Colony ${VERSION}: serve a colony pool's encrypted requests on a local model and earn from them. Apple silicon, macOS 14 or later. Signed with Developer ID and notarized. Guide: https://antseed.com/docs/local-ai/mac"
-          # The release's assets as "name state id" lines. Only an "uploaded" asset is published: a failed
-          # upload can leave one under its name in another state, with none or part of its bytes.
-          release_assets() {
-            gh api "repos/${GH_REPO}/releases/tags/${tag}" --jq '.assets[] | .name + " " + .state + " " + (.id | tostring)'
-          }
-          # "state id" of the asset named $1 in $assets, or nothing.
-          asset_of() { awk -v n="$1" '$1 == n { print $2 " " $3 }' <<<"$assets"; }
-          # Uploads a file the release has no uploaded asset for, deleting an incomplete one under its name first.
-          upload_again() {
-            local file=$1 state asset_id
-            read -r state asset_id <<<"$(asset_of "$(basename "$file")")"
-            if [ -n "${asset_id:-}" ]; then
-              echo "$tag has an incomplete $(basename "$file") (${state}); uploading it again"
-              gh api -X DELETE "repos/${GH_REPO}/releases/assets/${asset_id}"
-            fi
-            gh release upload "$tag" "$file"
-          }
-          # Never replace a published DMG: installed apps may already hold the appcast signature of its bytes.
-          if assets=$(release_assets 2>"$RUNNER_TEMP/release.err"); then
-            if [ "$(asset_of "$name" | cut -d' ' -f1)" = uploaded ]; then
-              gh release download "$tag" --pattern "$name" --dir build/published
-              if ! shasum -a 256 -c <<<"${DMG_SHA256}  build/published/$name"; then
-                echo "$tag already has a different $name; bump apps/mac-worker/VERSION to release new bytes" >&2
-                exit 1
-              fi
-              echo "$tag already has this $name"
-            else
-              upload_again "$dmg"
-            fi
-          elif grep -q 'HTTP 404' "$RUNNER_TEMP/release.err"; then
-            gh release create "$tag" "$dmg" --target "$GITHUB_SHA" --title "Antseed Colony ${VERSION}" --notes "$notes" --latest=false
-          else
-            cat "$RUNNER_TEMP/release.err" >&2
+          if [ -z "$state" ]; then
+            gh release create "$tag" --verify-tag --draft --title "Antseed Colony ${VERSION}" --notes "$notes" --latest=false
+          fi
+          # Nobody sees a draft, so this replaces whatever an earlier attempt left on it. The release keeps the
+          # appcast that signs its DMG, so any later refresh of colony-latest can publish this release's feed.
+          gh release upload "$tag" "$dmg" build/appcast.xml --clobber
+          if ! asset_ok "$name" "$DMG_SHA256" || ! asset_ok appcast.xml "$APPCAST_SHA256"; then
+            echo "$tag's draft did not get both files; rerun this job to upload them again" >&2
             exit 1
           fi
-          assets=$(release_assets)
-          if [ "$(asset_of "$name" | cut -d' ' -f1)" != uploaded ]; then
-            echo "$tag's $name did not finish uploading; rerun this job to upload it again" >&2
-            exit 1
-          fi
-          # The release keeps the appcast that signs its DMG, so any later refresh of colony-latest can publish
-          # this release's feed. An uploaded one already there signs the same DMG bytes (checked above), so it
-          # stays; an incomplete one is uploaded again.
-          shasum -a 256 -c <<<"${APPCAST_SHA256}  build/appcast.xml"
-          if [ "$(asset_of appcast.xml | cut -d' ' -f1)" != uploaded ]; then upload_again build/appcast.xml; fi
-          # A tag pushed while this ran would have taken the DMG instead: stop before colony-latest points at it.
-          commit=$(tag_commit)
-          if [ "$commit" != "$GITHUB_SHA" ]; then
-            echo "$tag now names ${commit:-nothing}, not ${GITHUB_SHA}; check its release by hand" >&2
-            exit 1
-          fi
+          check_tag
+          gh release edit "$tag" --draft=false --latest=false
 
   latest:
     name: Refresh colony-latest
@@ -490,7 +499,7 @@ jobs:
       contents: write
     # One run at a time across every tag. GitHub keeps at most one pending run per group, and a run queued
     # later replaces it, so a newer release's refresh can be dropped for an older one: each run therefore
-    # publishes the newest published release's feed, not only its own. Installed apps update from it.
+    # publishes the newest complete release's feed, not only its own. Installed apps update from it.
     concurrency:
       group: release-colony-latest
       cancel-in-progress: false
@@ -500,7 +509,7 @@ jobs:
           name: antseed-colony-${{ needs.version.outputs.version }}
           path: build
 
-      - name: Refresh colony-latest to the newest published release
+      - name: Refresh colony-latest to the newest complete release
         env:
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
@@ -512,29 +521,28 @@ jobs:
           set -euo pipefail
           shasum -a 256 -c <<<"${DMG_SHA256}  build/Antseed-Colony-${VERSION}.dmg"
           shasum -a 256 -c <<<"${APPCAST_SHA256}  build/appcast.xml"
-          # The high-water mark: the newest colony-v release whose DMG is published (this run's is one, as
-          # publish ran first). colony-latest's own appcast can't be the only record: an interrupted --clobber
-          # upload can leave that release without one. Any failure to list the releases stops here.
-          # Only uploaded assets count: a failed upload can leave a named asset without its bytes.
+          # The high-water mark: the newest complete colony-v release, one with its DMG and its appcast both
+          # uploaded (this run's is one, as publish ran first). colony-latest's own appcast can't be the only
+          # record: an interrupted --clobber upload can leave that release without one. A release missing a file
+          # (published by hand) is skipped rather than allowed to hold back the complete ones. Any failure to
+          # list the releases stops here. Only uploaded assets count: a failed upload can leave a named asset
+          # without its bytes.
           releases=$(gh api --paginate "repos/${GH_REPO}/releases?per_page=100" \
             --jq '.[] | select(.draft | not) | select(.tag_name | startswith("colony-v")) | .tag_name + " " + ([.assets[] | select(.state == "uploaded") | .name] | join(","))')
           newest=0
           newest_version=""
-          newest_has_appcast=false
           while read -r tag assets; do
             v=${tag#colony-v}
             if ! [[ "$v" =~ ^([0-9]+)\.([0-9]{1,3})\.([0-9]{1,3})$ ]]; then continue; fi
-            if [[ ",${assets}," != *",Antseed-Colony-${v}.dmg,"* ]]; then continue; fi
+            if [[ ",${assets}," != *",Antseed-Colony-${v}.dmg,"* || ",${assets}," != *",appcast.xml,"* ]]; then continue; fi
             build=$((10#${BASH_REMATCH[1]} * 1000000 + 10#${BASH_REMATCH[2]} * 1000 + 10#${BASH_REMATCH[3]}))
             if [ "$build" -gt "$newest" ]; then
               newest=$build
               newest_version=$v
-              newest_has_appcast=false
-              if [[ ",${assets}," == *",appcast.xml,"* ]]; then newest_has_appcast=true; fi
             fi
           done <<<"$releases"
           if [ "$newest" -lt "$BUILD_NUMBER" ]; then
-            echo "colony-v${VERSION} is not among the published releases yet; not refreshing colony-latest" >&2
+            echo "colony-v${VERSION} is not among the complete published releases yet; not refreshing colony-latest" >&2
             exit 1
           fi
           # The files to publish: this run's when it is the newest release, else the newest release's own.
@@ -542,7 +550,7 @@ jobs:
           if [ "$newest" -eq "$BUILD_NUMBER" ]; then
             cp build/appcast.xml build/latest/appcast.xml
             cp "build/Antseed-Colony-${VERSION}.dmg" build/latest/Antseed-Colony.dmg
-          elif [ "$newest_has_appcast" = true ]; then
+          else
             src="colony-v${newest_version}"
             dmg="build/newest/Antseed-Colony-${newest_version}.dmg"
             gh release download "$src" --pattern appcast.xml --pattern "Antseed-Colony-${newest_version}.dmg" --dir build/newest
@@ -557,10 +565,6 @@ jobs:
             cp build/newest/appcast.xml build/latest/appcast.xml
             cp "$dmg" build/latest/Antseed-Colony.dmg
             echo "${src} (build ${newest}) is newer than ${VERSION}; publishing its feed instead"
-          else
-            # Its publish uploads the appcast after the DMG and before its own refresh runs.
-            echo "colony-v${newest_version} (build ${newest}) has no appcast.xml yet; leaving colony-latest to its refresh (rerun its failed jobs if its publish failed)"
-            exit 0
           fi
           # The live feed may name a build no release lists (one published by hand): that counts too. Only a
           # missing colony-latest release is a first publish; any other failure to read it stops here.
