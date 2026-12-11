@@ -142,11 +142,18 @@ final class LocalAPITests: XCTestCase {
             stoppedWhileStarting = server.isStarting
             server.stop()
         }
-        do {
-            try await server.start(port: port)
-            XCTFail("a stopped start must not succeed")
-        } catch {
-            XCTAssertTrue(error is CancellationError, "\(error)")
+        // Bounded: a start that never ends fails the test instead of hanging the suite.
+        let ended = expectation(description: "the stopped start ended")
+        var outcome: Result<Void, Error>?
+        Task { @MainActor in
+            do { try await server.start(port: port); outcome = .success(()) } catch { outcome = .failure(error) }
+            ended.fulfill()
+        }
+        await fulfillment(of: [ended], timeout: 10)
+        switch outcome {
+        case .failure(let error): XCTAssertTrue(error is CancellationError, "\(error)")
+        case .success: XCTFail("a stopped start must not succeed")
+        case nil: XCTFail("the start never ended")
         }
         XCTAssertTrue(stoppedWhileStarting, "stopped while its listener was still coming up")
         XCTAssertNil(server.port)
@@ -167,5 +174,13 @@ final class LocalAPITests: XCTestCase {
         enabled.on = false
         let off = await modelsStatus(port)
         XCTAssertEqual(off, 403)
+    }
+
+    /// Snapshots are made to be shared (docs, demos), so the settings snapshot draws a stand-in for the key.
+    func testSnapshotsNeverShowTheLiveKey() {
+        let live = LocalAPISettings.newKey()
+        let shown = LocalEndpointRow.shownKey(live, snapshot: true)
+        XCTAssertFalse(shown.contains(live.suffix(8)), shown)
+        XCTAssertEqual(LocalEndpointRow.shownKey(live, snapshot: false), live, "the window itself shows the key to copy")
     }
 }
