@@ -636,6 +636,8 @@ export class AntseedNode extends EventEmitter {
   private _dht: DHTNode | null = null;
   private _connectionManager: ConnectionManager | null = null;
   private _providers: Provider[] = [];
+  /** stop() stopped the registered providers: what their init() opened is released, and only their host can init them again. */
+  private _providersStopped = false;
   private _provers: Prover[] = [];
   private _router: Router | null = null;
   private _started = false;
@@ -917,6 +919,10 @@ export class AntseedNode extends EventEmitter {
     if (this._started) {
       throw new Error("Node already started");
     }
+    // A provider stopped by an earlier stop() (also a failed start's) would serve from what it closed.
+    if (this._providersStopped) {
+      throw new Error("This node stopped its providers; start a new node with freshly initialized providers");
+    }
     this._stopping = false;
 
     const dataDir = this._config.dataDir ?? join(homedir(), ".antseed");
@@ -942,7 +948,8 @@ export class AntseedNode extends EventEmitter {
       }
     } catch (error) {
       // A start that fails partway (say the DHT after the payment store and
-      // RPC monitor) releases what it opened, so a retry starts clean.
+      // RPC monitor) releases what it opened, so a retry starts clean. That
+      // stops its providers too: a seller retries with a new node and providers.
       this._started = true;
       await this.stop().catch((err: unknown) => {
         debugWarn(`[Node] Cleanup after a failed start failed: ${err instanceof Error ? err.message : err}`);
@@ -1051,6 +1058,7 @@ export class AntseedNode extends EventEmitter {
     }
 
     // Providers last among the seller's parts: no request can reach them now.
+    if (this._providers.some((provider) => provider.stop)) this._providersStopped = true;
     await Promise.all(this._providers.map((provider) => provider.stop?.().catch((err: unknown) => {
       debugWarn(`[Node] Failed to stop provider "${provider.name}": ${err instanceof Error ? err.message : err}`);
     })));
