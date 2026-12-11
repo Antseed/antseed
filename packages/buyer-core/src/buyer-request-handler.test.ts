@@ -650,8 +650,11 @@ describe('BuyerRequestHandler response receipts', () => {
     expect(inserted[0]!.context).toEqual({ sellerPeerId: peer.peerId, requestedService: 'video-model', dataCall: false });
   });
 
-  it("says a data call's receipt is a data service's, so its verdict never counts against a model of that name", async () => {
-    const request = makeDataRequest();
+  it("says a data call's receipt is a data service's, so its verdict never counts against a model of that name, and logs no path", async () => {
+    vi.stubEnv('ANTSEED_DEBUG', '1');
+    const lines: string[] = [];
+    const log = vi.spyOn(console, 'log').mockImplementation((...args: unknown[]) => { lines.push(args.map(String).join(' ')); });
+    const request = { ...makeDataRequest(), path: '/v1/data/flights/book/SENTINEL_PATH?passport=SENTINEL_QUERY' };
     const answer = response(200, { flights: [] });
     answer.headers = { ...answer.headers, 'x-antseed-data-response': 'provider' };
     const receipt = {
@@ -690,6 +693,11 @@ describe('BuyerRequestHandler response receipts', () => {
     await vi.waitFor(() => expect(inserted).toHaveLength(1));
 
     expect(inserted[0]!.context).toEqual({ sellerPeerId: peer.peerId, requestedService: 'flights', dataCall: true });
+    log.mockRestore();
+    vi.unstubAllEnvs();
+    // Debug logging was on: the call is there by method and service, its API path and query are not.
+    expect(lines.some((line) => line.includes('sendRequest POST /v1/data/flights/'))).toBe(true);
+    expect(lines.filter((line) => line.includes('SENTINEL'))).toEqual([]);
   });
 });
 
