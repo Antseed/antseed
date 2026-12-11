@@ -58,6 +58,12 @@ const EXPIRY_SKEW_S = 60;
 const MAX_CHECK_BODY_BYTES = 8 * 1024;
 /** Sealed bytes per response-chunk frame: base64 keeps it well under the pool's 16 MiB WebSocket frame limit. */
 export const MAX_CHUNK_BYTES = 4 * 1024 * 1024;
+/**
+ * Most plaintext a buffered answer may be, so that sealed (base64 of the
+ * ciphertext, in its JSON envelope with the usage in the clear) it stays
+ * within MAX_BUFFERED_RESPONSE_BYTES: a larger one is never read whole.
+ */
+const MAX_BUFFERED_PLAINTEXT_BYTES = Math.floor((MAX_BUFFERED_RESPONSE_BYTES - 64 * 1024) / 4) * 3 - 16;
 /** How long the local model has to send response headers, and then each next chunk. */
 const DEFAULT_UPSTREAM_TIMEOUT_MS = 5 * 60_000;
 const DEFAULT_UPSTREAM_IDLE_MS = 60_000;
@@ -1107,7 +1113,19 @@ export class PoolWorker {
         }
         sendChunks(sealer.finishStream(status));
       } else {
-        const sealed = sealer.sealBody(new Uint8Array(await upstream.arrayBuffer()), status);
+        const plain = await readCapped(upstream.body, MAX_BUFFERED_PLAINTEXT_BYTES);
+        if (!plain) {
+          // Too large for the pool to pass on: the model stops here, and the buyer gets a sealed size error instead. A 4xx,
+          // like any answer to what the buyer asked for: it never counts against the worker, and is owed nothing.
+          upstreamAbort.abort();
+          this.log(`the answer is larger than the ${MAX_BUFFERED_PLAINTEXT_BYTES} bytes this worker sends buffered; answering that it is too large`);
+          send({ t: 'response-start', id, status: TOO_LARGE_STATUS, headers: { 'content-type': 'application/json' } });
+          sendChunks(sealer.sealBody(tooLargeBody(), TOO_LARGE_STATUS));
+          send({ t: 'response-end', id });
+          return { status: TOO_LARGE_STATUS, oversize: false };
+        }
+        const sealed = sealer.sealBody(plain, status);
+        // Only usage the model reported far beyond any real one gets past the cap: the pool discards such an answer whole.
         oversize = sealed.length > MAX_BUFFERED_RESPONSE_BYTES;
         send({ t: 'response-start', id, status, headers: { 'content-type': 'application/json' } });
         sendChunks(sealed);
@@ -1140,6 +1158,26 @@ interface ServeProgress {
   whole: boolean;
   /** The whole answer was sent, successful, but with no usage to price it by. */
   unmetered: boolean;
+}
+
+/** The whole of `body`, or null once it passes `maxBytes` (and no more of it is read). */
+async function readCapped(body: ReadableStream<Uint8Array> | null, maxBytes: number): Promise<Uint8Array | null> {
+  if (!body) return new Uint8Array(0);
+  const chunks: Uint8Array[] = [];
+  let total = 0;
+  for await (const chunk of body) {
+    total += chunk.length;
+    if (total > maxBytes) return null;
+    chunks.push(chunk);
+  }
+  return Buffer.concat(chunks);
+}
+
+/** The status and body of a buffered answer too large to send, with the code the pool gives one (`response_too_large`). */
+const TOO_LARGE_STATUS = 413;
+function tooLargeBody(): Uint8Array {
+  const message = `The worker's answer is larger than the ${MAX_BUFFERED_RESPONSE_BYTES} bytes a buffered answer may be; ask for a streamed answer`;
+  return new TextEncoder().encode(JSON.stringify({ error: { message, type: 'colony_pool_error', code: 'response_too_large' } }));
 }
 
 /** `value`, or a rejection once `signal` aborts. */

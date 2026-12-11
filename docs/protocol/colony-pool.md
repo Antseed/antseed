@@ -500,7 +500,10 @@ seal under its response key.
   own checks. A buffered (not streamed) answer may be at most 15 MiB sealed,
   since the seller sends it to the buyer in one frame: the pool answers a
   larger one `502` `{"error":{"code":"response_too_large"}}` and discards it,
-  and the worker counts it as not owed. The reference worker gives its local
+  and the worker counts it as not owed. The reference worker stops reading a
+  buffered answer from its local model once it would pass that limit sealed,
+  and answers the buyer a sealed `413` with the same code instead (a 4xx, so
+  it never counts against the worker; not owed). It gives its local
   model 5 minutes to start answering and 60 seconds per chunk after that.
   Workers send an answer in `response-chunk` frames of at most 4 MiB of
   sealed bytes each, so a base64-encoded frame stays under the pool's 16 MiB

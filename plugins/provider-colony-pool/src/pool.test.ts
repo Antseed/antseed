@@ -554,18 +554,21 @@ describe('colony pool', () => {
     await waitFor(() => provider.services.includes(SERVICE));
     jsonAnswer = 'x'.repeat(MAX_BUFFERED_RESPONSE_BYTES); // sealed, past what one buyer frame carries
     try {
-      const { request } = await buyerSeal('req-huge', false);
+      const { sealed, request } = await buyerSeal('req-huge', false);
       const response = await provider.handleRequest(request);
-      expect(response.statusCode).toBe(502);
-      expect(JSON.parse(dec(response.body)).error.code).toBe('response_too_large');
+      expect(response.statusCode).toBe(413);
+      // The worker stopped reading and sent only the sealed error, not the answer.
+      expect(response.body.length).toBeLessThan(4096);
+      expect(JSON.parse(dec(sealed.opener.openBody(response.body, 413))).error.code).toBe('response_too_large');
     } finally {
       jsonAnswer = ANSWER;
     }
     // A second one on the same channel: neither reached the buyer, so the worker counts neither against it.
     jsonAnswer = 'x'.repeat(MAX_BUFFERED_RESPONSE_BYTES);
     try {
-      const response = await provider.handleRequest((await buyerSeal('req-huge-2', false)).request);
-      expect(JSON.parse(dec(response.body)).error.code).toBe('response_too_large');
+      const { sealed, request } = await buyerSeal('req-huge-2', false);
+      const response = await provider.handleRequest(request);
+      expect(JSON.parse(dec(sealed.opener.openBody(response.body, 413))).error.code).toBe('response_too_large');
     } finally {
       jsonAnswer = ANSWER;
     }
@@ -580,6 +583,34 @@ describe('colony pool', () => {
       payload: encodeHttpResponse({ ...after, body: new Uint8Array(MAX_BUFFERED_RESPONSE_BYTES) }),
     });
     expect(() => new FrameEncryptor(Buffer.alloc(32)).encrypt(largest)).not.toThrow();
+  });
+
+  it('stops reading a buffered answer from the local model once it passes the limit', async () => {
+    await setup({ verifyOnJoin: false });
+    // A model that never stops answering: only the worker giving up ends it.
+    let sent = 0;
+    let closed = false;
+    upstream.server.removeAllListeners('request');
+    upstream.server.on('request', (_req, res) => {
+      res.writeHead(200, { 'content-type': 'application/json' });
+      const chunk = Buffer.alloc(1024 * 1024, 'x');
+      const write = (): void => {
+        while (!closed && sent < 64 * MAX_BUFFERED_RESPONSE_BYTES) {
+          sent += chunk.length;
+          if (!res.write(chunk)) { res.once('drain', write); return; }
+        }
+      };
+      res.on('close', () => { closed = true; });
+      write();
+    });
+    startWorker();
+    await waitFor(() => provider.services.includes(SERVICE));
+    const { sealed, request } = await buyerSeal('req-endless', false);
+    const response = await provider.handleRequest(request);
+    expect(response.statusCode).toBe(413);
+    expect(JSON.parse(dec(sealed.opener.openBody(response.body, 413))).error.code).toBe('response_too_large');
+    await waitFor(() => closed);
+    expect(sent).toBeLessThan(2 * MAX_BUFFERED_RESPONSE_BYTES);
   });
 
   it('reads no more of a worker\'s answer while the buyer\'s connection is behind', async () => {
