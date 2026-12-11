@@ -655,7 +655,12 @@ export class PoolWorker {
     const pending = this.undelivered.get(id);
     if (!pending) return;
     this.undelivered.delete(id);
-    pending.settle(delivered);
+    try {
+      pending.settle(delivered);
+    } catch (err) {
+      // Kept in memory and saved with the next change; paid requests are refused until the ledger saves (admission saves first).
+      this.log(`could not save the payment ledger: ${err instanceof Error ? err.message : String(err)}`);
+    }
   }
 
   /**

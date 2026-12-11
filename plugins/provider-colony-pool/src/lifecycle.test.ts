@@ -93,6 +93,8 @@ async function startFakePool() {
     send: (frame: unknown) => socket!.send(JSON.stringify(frame)),
     errorFor: (id: string) => frames.find((f) => f['t'] === 'response-error' && f['id'] === id)?.['message'] as string | undefined,
     ended: (id: string) => frames.some((f) => f['t'] === 'response-end' && f['id'] === id),
+    /** Cut the worker's connection off, as a network failure would. */
+    drop: () => socket?.terminate(),
     close: () => new Promise<void>((resolve) => server.close(() => resolve())),
   };
 }
@@ -1037,6 +1039,49 @@ describe('worker lifecycle', () => {
     await sleep(150);
     expect(reads).toBe(seen);
     expect(upstream.bodies).toHaveLength(1);
+  });
+
+  it('reconnects after a disconnect whose ledger write fails, and takes paid requests again once it saves', async () => {
+    upstream = await startUpstream((_body, res) => answer(res));
+    const domain = { chainId: 8453, channelsAddress: '0x3000000000000000000000000000000000000003' };
+    let full = false;
+    let saved: WorkerLedgerSnapshot | null = null;
+    const store: WorkerLedgerStore = {
+      load: () => saved,
+      save: (snapshot) => {
+        if (full) throw new Error('ENOSPC: no space left on device');
+        saved = snapshot;
+      },
+    };
+    const lines: string[] = [];
+    start({
+      ledgerStore: store,
+      channelsDomain: domain,
+      channelVerifier: trustedChannelVerifier(async () => ({ buyer: buyer.address, seller: SELLER, deposit: 1_000_000n, status: 1, closeRequestedAt: 0n })),
+      log: (line: string) => lines.push(line),
+    } as Parameters<typeof start>[0]);
+    await waitFor(() => fakePool.frames.some((f) => f['t'] === 'hello'));
+    const payment = await signTestWorkerPayment({ signer: buyer, channel: CHANNEL, worker: worker!.address, amount: 9n, domain, cumulativeAmount: 501n });
+    // An answer still on its way to the buyer when the connection drops and the disk is full.
+    fakePool.pool.deliver = false;
+    await request('d1', { payment });
+    await waitFor(() => fakePool.ended('d1'));
+    full = true;
+    fakePool.drop();
+    await waitFor(() => fakePool.frames.filter((f) => f['t'] === 'hello').length >= 2);
+    expect(lines.some((line) => line.includes('could not save the payment ledger') && line.includes('ENOSPC'))).toBe(true);
+    // Paid requests are refused while the ledger can't be saved…
+    fakePool.pool.deliver = true;
+    await request('d2', { payment });
+    await waitFor(() => fakePool.errorFor('d2') !== undefined);
+    expect(fakePool.errorFor('d2')).toMatch(/ENOSPC/);
+    expect(upstream.bodies).toHaveLength(1);
+    // …and taken again once it saves, with the cut-off answer recorded.
+    full = false;
+    await request('d3', { payment });
+    await waitFor(() => fakePool.ended('d3'));
+    expect(upstream.bodies).toHaveLength(2);
+    expect(saved!.channels[CHANNEL]!.interrupted).toHaveLength(1);
   });
 
   it('reads an open paid channel saved by an earlier run, and leaves one the pool fully credited alone', async () => {
