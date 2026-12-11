@@ -1,3 +1,4 @@
+import type { DataRelayRefusalCode } from '@antseed/api-adapter';
 import { promisify } from 'node:util';
 import { brotliDecompress, gunzip, inflate, type ZlibOptions } from 'node:zlib';
 import { debugWarn } from './debug.js';
@@ -32,7 +33,7 @@ type DataAnswer = { requestId: string; statusCode: number; headers: Record<strin
  */
 export type DataRelayResult<T extends DataAnswer = DataAnswer> = { kind: 'provider' | 'refusal'; response: T };
 
-function refusal<T extends DataAnswer>(response: T, code: string, message: string): DataRelayResult<T> {
+function refusal<T extends DataAnswer>(response: T, code: DataRelayRefusalCode, message: string): DataRelayResult<T> {
   debugWarn(`[SellerHandler] Data answer refused (${code}): ${message}`);
   const body = new TextEncoder().encode(JSON.stringify({ error: { code, message } }));
   return { kind: 'refusal', response: { ...response, statusCode: 502, headers: { 'content-type': 'application/json' }, body } };

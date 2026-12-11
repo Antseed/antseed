@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import { detectRequestServiceApiProtocol, selectTargetProtocolForRequest } from '../src/detect.js';
-import { dataServiceDelivered, dataServiceRoute, withDataService } from '../src/data-service.js';
+import { dataServiceDelivered, dataServiceRoute, isDataRelayRefusal, withDataService } from '../src/data-service.js';
 import { requestService } from '../src/native-video.js';
 
 const body = (value: unknown) => new TextEncoder().encode(JSON.stringify(value));
@@ -60,5 +60,19 @@ describe('data service requests', () => {
     // The API's own 402 (the seller did not pay it) is an error like any other: free.
     expect(dataServiceDelivered({ statusCode: 402, body: body({ x402Version: 2, accepts: [] }) })).toBe(false);
     expect(dataServiceDelivered({ statusCode: 502, body: body({ error: 'upstream' }) })).toBe(false);
+  });
+});
+
+describe('isDataRelayRefusal', () => {
+  const refusal = (code: unknown) => body({ error: { code, message: 'x' } });
+  it("reads the seller's own unmarked 502 by its code", () => {
+    expect(isDataRelayRefusal({ statusCode: 502, headers: { 'content-type': 'application/json' }, body: refusal('data_response_too_large') })).toBe(true);
+    expect(isDataRelayRefusal({ statusCode: 502, headers: {}, body: refusal('data_response_undecodable') })).toBe(true);
+  });
+  it("never reads the provider's own answer, another status, another code or a body that is not JSON as one", () => {
+    expect(isDataRelayRefusal({ statusCode: 502, headers: { 'x-antseed-data-response': 'provider' }, body: refusal('data_response_too_large') })).toBe(false);
+    expect(isDataRelayRefusal({ statusCode: 500, headers: {}, body: refusal('data_response_too_large') })).toBe(false);
+    expect(isDataRelayRefusal({ statusCode: 502, headers: {}, body: refusal('bad_gateway') })).toBe(false);
+    expect(isDataRelayRefusal({ statusCode: 502, headers: {}, body: new TextEncoder().encode('<html>') })).toBe(false);
   });
 });
