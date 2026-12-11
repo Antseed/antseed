@@ -18,9 +18,9 @@ import { VerificationLib } from "../lib/VerificationLib.sol";
 ///
 ///         Admission is loose: any auditor that `auditorRegistry.canActAt(epoch, ROLE_ACTIVITY_QUORUM)`
 ///         may report; who probes which seller is decided off chain. Each (epoch, agent) takes one
-///         report per payout recipient of the audited epoch (`payoutOfAt`, which never moves once that
-///         epoch has begun), so several keys of one operator never make a quorum alone, and an
-///         auditor never reports on an agent owned by itself or by its payout recipient.
+///         report per auditor (`msg.sender`), and an auditor never reports on an agent owned by
+///         itself or by its payout recipient (`payoutOfAt`, which never moves once that epoch has
+///         begun).
 ///
 ///         A GOOD needs a probe proof: a cooperatively closed channel (`Settled`) with the agent's
 ///         seller, settled within the audited epoch for at least `minProbeSpend`, whose buyer signed
@@ -91,8 +91,8 @@ contract AntseedActivityQuorumAudits is AntseedVerificationModuleBase {
     /// @notice The channels contract probe proofs are read from; swappable like the protocol's.
     IAntseedChannelsView public channels;
 
-    /// @notice Observation per (key, payout recipient); every auditor key has one recipient per epoch.
-    mapping(bytes32 key => mapping(address reporter => CanaryOutcome outcome)) public observations;
+    /// @notice Observation per (key, auditor).
+    mapping(bytes32 key => mapping(address auditor => CanaryOutcome outcome)) public observations;
     mapping(bytes32 key => address[] auditors) private _badReporters;
     mapping(bytes32 key => uint256 reports) public goodReports;
     mapping(bytes32 key => bool confirmed) public badConfirmed;
@@ -252,10 +252,10 @@ contract AntseedActivityQuorumAudits is AntseedVerificationModuleBase {
         if (!verificationRegistry.isAuditWindowOpen(epoch)) return false;
         if (!auditorRegistry.canActAt(auditor, epoch, _roleQuorum)) return false;
         bytes32 key = observationKey(epoch, agentId);
-        address reporter = auditorRegistry.payoutOfAt(auditor, epoch);
-        if (observations[key][reporter] != CanaryOutcome.NONE) return false;
+        if (observations[key][auditor] != CanaryOutcome.NONE) return false;
+        address payout = auditorRegistry.payoutOfAt(auditor, epoch);
         (bool known, address owner) = VerificationLib.agentOwner(identityRegistry, agentId);
-        if (!known || owner == auditor || owner == reporter) return false;
+        if (!known || owner == auditor || owner == payout) return false;
         try sellerPools.poolActiveStakeAtEpoch(agentId, epoch) returns (uint256 stake) {
             return stake != 0 && stake >= minStakeForCanary;
         } catch {
@@ -338,14 +338,14 @@ contract AntseedActivityQuorumAudits is AntseedVerificationModuleBase {
         if (!verificationRegistry.isAuditWindowOpen(epoch)) revert EpochClosed();
         if (agentId == 0) revert VerificationLib.UnknownAgent();
         if (!auditorRegistry.canActAt(msg.sender, epoch, _roleQuorum)) revert NotAuditor();
-        address reporter = auditorRegistry.payoutOfAt(msg.sender, epoch);
-        VerificationLib.checkNotSelfAudit(identityRegistry, agentId, msg.sender, reporter);
+        address payout = auditorRegistry.payoutOfAt(msg.sender, epoch);
+        VerificationLib.checkNotSelfAudit(identityRegistry, agentId, msg.sender, payout);
         uint256 stake = sellerPools.poolActiveStakeAtEpoch(agentId, epoch);
         if (stake == 0 || stake < minStakeForCanary) revert NotEligible();
 
         key = observationKey(epoch, agentId);
-        if (observations[key][reporter] != CanaryOutcome.NONE) revert AlreadyObserved();
-        observations[key][reporter] = isBad ? CanaryOutcome.BAD : CanaryOutcome.GOOD;
+        if (observations[key][msg.sender] != CanaryOutcome.NONE) revert AlreadyObserved();
+        observations[key][msg.sender] = isBad ? CanaryOutcome.BAD : CanaryOutcome.GOOD;
     }
 
     function _onGood(bytes32 key, uint256 epoch, uint256 agentId, bytes calldata probeProof) private {

@@ -175,12 +175,77 @@ contract AntseedAuditorRegistryTest is Test {
 
     // ── payouts ──────────────────────────────────────────────────────
 
-    /// @dev V1 pays each auditor key itself, in every epoch.
-    function test_payout_isTheAuditor() public view {
+    /// @dev Unconfigured auditors receive rewards at their own address in every epoch.
+    function test_payout_defaultsToTheAuditor() public view {
         assertEq(registry.payoutOf(auditor), auditor);
         assertEq(registry.payoutOfAt(auditor, EPOCH), auditor);
         assertEq(registry.payoutOfAt(auditor, 0), auditor);
         assertEq(registry.payoutOfAt(other, type(uint256).max), other);
+    }
+
+    /// @dev `setAuditorPayout` takes effect from the next epoch on (never mid-epoch), is controlled by
+    ///      the latest configured payout address or the owner, and defers to an active backend.
+    function test_payout_nextEpochActivationAndControllerLock() public {
+        address cold = address(0xC01D);
+        address cold2 = address(0xC02D);
+        address attacker = address(0xBAD);
+
+        vm.expectRevert(AntseedAuditorRegistry.InvalidAddress.selector);
+        registry.setAuditorPayout(address(0), cold);
+        vm.expectRevert(AntseedAuditorRegistry.InvalidAddress.selector);
+        registry.setAuditorPayout(auditor, address(0));
+
+        // An unlisted address cannot set its own payout; owner may pre-configure it.
+        vm.prank(auditor);
+        vm.expectRevert(AntseedAuditorRegistry.NotAuthorized.selector);
+        registry.setAuditorPayout(auditor, cold);
+
+        registry.setAuditorRoles(auditor, kbf);
+        vm.prank(attacker);
+        vm.expectRevert(AntseedAuditorRegistry.NotAuthorized.selector);
+        registry.setAuditorPayout(auditor, attacker);
+
+        // The auditor routes future rewards to its cold wallet starting at EPOCH + 1.
+        vm.expectEmit(true, true, false, true, address(registry));
+        emit AntseedAuditorRegistry.AuditorPayoutSet(auditor, cold, EPOCH + 1);
+        vm.prank(auditor);
+        registry.setAuditorPayout(auditor, cold);
+        assertEq(registry.payoutOf(auditor), auditor, "running epoch unchanged");
+        assertEq(registry.payoutOfAt(auditor, EPOCH), auditor);
+        assertEq(registry.payoutOfAt(auditor, EPOCH + 1), cold);
+        assertEq(registry.payoutOfAt(auditor, type(uint256).max), cold);
+
+        // Once a cold wallet is configured, even while pending for EPOCH + 1, the hot key cannot
+        // hijack payouts anymore.
+        vm.prank(auditor);
+        vm.expectRevert(AntseedAuditorRegistry.NotAuthorized.selector);
+        registry.setAuditorPayout(auditor, attacker);
+
+        // Moving into EPOCH + 1 activates `cold`; reads about EPOCH (grace) still return `auditor`.
+        gate.setCurrentEpoch(EPOCH + 1);
+        assertEq(registry.payoutOf(auditor), cold);
+        assertEq(registry.payoutOfAt(auditor, EPOCH), auditor);
+        assertEq(registry.payoutOfAt(auditor, EPOCH + 1), cold);
+
+        // The cold wallet may rotate payouts even after the hot key loses its roles.
+        registry.setAuditorRoles(auditor, 0);
+        vm.prank(cold);
+        registry.setAuditorPayout(auditor, cold2);
+        assertEq(registry.payoutOfAt(auditor, EPOCH + 1), cold, "running epoch still unchanged");
+        assertEq(registry.payoutOfAt(auditor, EPOCH + 2), cold2);
+
+        // The owner can always override (e.g. recovery or pre-onboarding).
+        registry.setAuditorPayout(auditor, auditor);
+        assertEq(registry.payoutOfAt(auditor, EPOCH + 2), auditor, "later write in the same epoch wins");
+
+        // An active backend owns `payoutOfAt` for its epochs; returning to built-in resumes `_payouts`.
+        MockAuditorBackend v2 = _backend();
+        v2.setPayout(auditor, cold);
+        registry.setBackend(address(v2));
+        assertEq(registry.payoutOfAt(auditor, EPOCH + 2), cold, "backend overrides built-in");
+        gate.setCurrentEpoch(EPOCH + 2);
+        registry.setBackend(address(0));
+        assertEq(registry.payoutOfAt(auditor, EPOCH + 3), auditor, "back on built-in payout");
     }
 
     // ── profiles ─────────────────────────────────────────────────────

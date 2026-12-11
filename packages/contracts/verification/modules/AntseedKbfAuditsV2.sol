@@ -9,11 +9,11 @@ import { AntseedModelAuditBase } from "../base/AntseedModelAuditBase.sol";
 ///         owns its model verdicts. Admission, reporters and credits: `AntseedModelAuditBase`.
 ///
 ///         Verdicts (as `AntseedKbfAudits`): a verdict is recorded once `requiredReports[verdict]`
-///         distinct reporters report it for the same (agent, service, model) in the same epoch and
-///         report round (defaults: SAME 1, DIFF 2, UNDETERMINED 1); a DIFF counts only reporters whose
-///         auditor can still act for the epoch. Replacing a live DIFF needs `diffReplacementReports`
+///         distinct auditors report it for the same (agent, service, model) in the same epoch and
+///         report round (defaults: SAME 1, DIFF 2, UNDETERMINED 1); a DIFF counts only auditors that
+///         can still act for the epoch. Replacing a live DIFF needs `diffReplacementReports`
 ///         (default 2, as many as confirming one).
-///         A reporter repeating its report confirms a verdict that already has enough reports (after
+///         An auditor repeating its report confirms a verdict that already has enough reports (after
 ///         `requiredReports` was lowered) once per round. A round moves on whenever the service's DIFF
 ///         state moves, the owner clears it, or any auditor loses a role (`revocationNonce`). Each
 ///         (agent, service) keeps its latest verdict and the epoch it stops counting in; a report about
@@ -27,8 +27,9 @@ import { AntseedModelAuditBase } from "../base/AntseedModelAuditBase.sol";
 ///         agent with pool power; the cut is fixed when recorded and never moves once the epoch is
 ///         claimable.
 ///
-///         The reporters that first confirm a DIFF for (epoch, agent, service, model) and can still
-///         act each earn `confirmedBonusCredits`, for credit-worthy agents of creditable models.
+///         The auditors that first confirm a DIFF for (epoch, agent, service, model) and can still act
+///         each earn `confirmedBonusCredits` (routed to their `payoutOfAt` recipient), for
+///         credit-worthy agents of creditable models.
 contract AntseedKbfAuditsV2 is AntseedModelAuditBase {
     /// @notice Most epochs a KBF verdict can count for, including the one it was given in.
     uint8 internal constant MAX_VALIDITY_EPOCHS = 4;
@@ -72,6 +73,13 @@ contract AntseedKbfAuditsV2 is AntseedModelAuditBase {
         uint32 diff;
     }
 
+    /// @dev One auditor's vote in a round, packed in one slot: its current verdict and whether it is
+    ///      already listed in `_diffReporters`.
+    struct Vote {
+        ModelVerdict verdict;
+        bool diffListed;
+    }
+
     // ── reports ──
     mapping(ModelVerdict verdict => uint8 reports) public requiredReports;
     uint8 public diffReplacementReports = 2;
@@ -86,13 +94,11 @@ contract AntseedKbfAuditsV2 is AntseedModelAuditBase {
     /// @notice Whether a DIFF was confirmed for (epoch, agent, service, model); see `confirmationKey`.
     mapping(bytes32 confirmationKey => bool confirmed) public diffConfirmed;
 
-    // Per report key (epoch, agent, service, model, round): reports per verdict, each reporter's
-    // report, the reporters that reported DIFF in that round in order, and the auditor key each of
-    // them first reported DIFF with.
+    // Per report key (epoch, agent, service, model, round): reports per verdict, each auditor's vote,
+    // and the auditors that reported DIFF in that round in order.
     mapping(bytes32 reportKey => mapping(ModelVerdict verdict => uint256 reports)) private _reportCounts;
-    mapping(bytes32 reportKey => mapping(address reporter => ModelVerdict verdict)) private _reports;
-    mapping(bytes32 reportKey => address[] reporters) private _diffReporters;
-    mapping(bytes32 reportKey => mapping(address reporter => address auditor)) private _diffAuditor;
+    mapping(bytes32 reportKey => mapping(address auditor => Vote vote)) private _reports;
+    mapping(bytes32 reportKey => address[] auditors) private _diffReporters;
     /// @dev Bit `verdict` is set once that verdict was recorded from the key.
     mapping(bytes32 reportKey => uint8 verdicts) private _recordedVerdicts;
 
@@ -278,8 +284,7 @@ contract AntseedKbfAuditsV2 is AntseedModelAuditBase {
             ) revert InvalidResults();
             newAgent = i == 0 || result.agentId != previousAgent;
             if (newAgent) {
-                (skipAgent, stakedAgent, creditWorthy) =
-                    _checkAgent(result.agentId, auditedEpoch, modelHash, b.reporter);
+                (skipAgent, stakedAgent, creditWorthy) = _checkAgent(result.agentId, auditedEpoch, modelHash, b.payout);
                 previousAgent = result.agentId;
             }
             previousService = result.serviceHash;
@@ -294,7 +299,7 @@ contract AntseedKbfAuditsV2 is AntseedModelAuditBase {
         emit ModelAudited(
             modelHash, msg.sender, auditedEpoch, evidenceHash, evidenceUri, count, uint64(tally >> 64), uint64(tally)
         );
-        _creditRoutine(auditedEpoch, modelHash, b.reporter, tally);
+        _creditRoutine(auditedEpoch, modelHash, b.payout, tally);
     }
 
     // ═══════════════════════════════════════════════════════════════════
@@ -336,9 +341,9 @@ contract AntseedKbfAuditsV2 is AntseedModelAuditBase {
         return _round(agentId, serviceHash, auditorRegistry.revocationNonceAt(epoch));
     }
 
-    /// @notice The report of `reporter` (a payout recipient) under `key`.
-    function reportOf(bytes32 key, address reporter) external view returns (ModelVerdict) {
-        return _reports[key][reporter];
+    /// @notice The report of `auditor` under `key`.
+    function reportOf(bytes32 key, address auditor) external view returns (ModelVerdict) {
+        return _reports[key][auditor].verdict;
     }
 
     function reportCount(bytes32 key, ModelVerdict verdict) external view returns (uint256) {
@@ -385,16 +390,16 @@ contract AntseedKbfAuditsV2 is AntseedModelAuditBase {
     ) private {
         uint256 round = _round(agentId, serviceHash, b.nonce);
         bytes32 key = reportKey(b.epoch, agentId, serviceHash, b.modelHash, round);
-        bool addsSupport = _vote(key, b.reporter, verdict);
+        bool addsSupport = _vote(key, msg.sender, verdict);
         bool diff = verdict == ModelVerdict.DIFF;
         uint256 required = _requiredFor(verdict, agentId, serviceHash, b.nowEpoch);
         uint256 reports = _reportCounts[key][verdict];
-        // A DIFF counts only reporters whose auditor can still act for the epoch.
+        // A DIFF counts only auditors that can still act for the epoch.
         if (diff && reports >= required) reports = _liveDiffReporters(key, b.epoch, false, 0, b.modelHash);
         emit ServiceAudited(agentId, serviceHash, msg.sender, b.modelHash, verdict, round, reports, required);
         if (reports < required) return;
         // A repeat confirms only a verdict this key has not recorded yet (`requiredReports` lowered),
-        // so one reporter can never flip a service back and forth.
+        // so one auditor can never flip a service back and forth.
         uint8 bit = uint8(1) << uint8(verdict);
         uint8 recorded = _recordedVerdicts[key];
         if (!addsSupport && recorded & bit != 0) return;
@@ -404,19 +409,20 @@ contract AntseedKbfAuditsV2 is AntseedModelAuditBase {
         if (diff) _confirmDiff(key, b.epoch, agentId, serviceHash, b.modelHash, creditWorthy);
     }
 
-    /// @dev Moves `reporter`'s vote under `key` to `verdict` and lists a first DIFF with its auditor
-    ///      key. Returns whether the vote changed.
-    function _vote(bytes32 key, address reporter, ModelVerdict verdict) private returns (bool addsSupport) {
-        ModelVerdict previous = _reports[key][reporter];
+    /// @dev Moves `auditor`'s vote under `key` to `verdict` and lists a first DIFF once. Returns
+    ///      whether the vote changed.
+    function _vote(bytes32 key, address auditor, ModelVerdict verdict) private returns (bool addsSupport) {
+        Vote storage v = _reports[key][auditor];
+        ModelVerdict previous = v.verdict;
         addsSupport = previous != verdict;
         if (addsSupport) {
             if (previous != ModelVerdict.NONE) _reportCounts[key][previous] -= 1;
             _reportCounts[key][verdict] += 1;
-            _reports[key][reporter] = verdict;
+            v.verdict = verdict;
         }
-        if (verdict == ModelVerdict.DIFF && _diffAuditor[key][reporter] == address(0)) {
-            _diffAuditor[key][reporter] = msg.sender;
-            _diffReporters[key].push(reporter);
+        if (verdict == ModelVerdict.DIFF && !v.diffListed) {
+            v.diffListed = true;
+            _diffReporters[key].push(auditor);
         }
     }
 
@@ -433,19 +439,19 @@ contract AntseedKbfAuditsV2 is AntseedModelAuditBase {
         ) required = diffReplacementReports;
     }
 
-    /// @dev Counts (and with `pay`, credits) the listed DIFF reporters that still report DIFF under
-    ///      `key` and whose auditor key can still act for `epoch`.
+    /// @dev Counts (and with `pay`, credits the `payoutOfAt` recipient of) the listed DIFF auditors
+    ///      that still report DIFF under `key` and can still act for `epoch`.
     function _liveDiffReporters(bytes32 key, uint256 epoch, bool pay, uint256 bonus, bytes32 modelHash)
         private
         returns (uint256 live)
     {
-        address[] storage reporters = _diffReporters[key];
-        uint256 count = reporters.length;
+        address[] storage auditors = _diffReporters[key];
+        uint256 count = auditors.length;
         for (uint256 i; i < count; ++i) {
-            address reporter = reporters[i];
-            if (_reports[key][reporter] != ModelVerdict.DIFF || !_canAct(_diffAuditor[key][reporter], epoch)) continue;
+            address auditor = auditors[i];
+            if (_reports[key][auditor].verdict != ModelVerdict.DIFF || !_canAct(auditor, epoch)) continue;
             ++live;
-            if (pay && bonus != 0) _credit(epoch, reporter, modelHash, true, bonus);
+            if (pay && bonus != 0) _credit(epoch, auditorRegistry.payoutOfAt(auditor, epoch), modelHash, true, bonus);
         }
     }
 

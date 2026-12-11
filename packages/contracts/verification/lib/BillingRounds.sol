@@ -24,9 +24,9 @@ library BillingRounds {
     uint16 internal constant MAX_BONUS_PER_SERVICE_BPS = 500;
     uint16 internal constant MAX_BONUS_BPS = 1_000;
 
-    /// @dev One reporter's report in a round, in one storage slot: its verdict and fault checks, its
-    ///      cache vote (status, bound and ratio), whether it is listed as a FAULT or cache reporter,
-    ///      and the auditor key it first reported FAULT with (checked for `canActAt`).
+    /// @dev One auditor's report in a round, in one storage slot: its verdict and fault checks, its
+    ///      cache vote (status, bound and ratio), and whether it is listed as a FAULT or cache
+    ///      reporter.
     struct Report {
         Billing.BillingVerdict verdict;
         Billing.CacheStatus cacheStatus;
@@ -35,17 +35,15 @@ library BillingRounds {
         uint16 cacheDiscountBps;
         bool faultListed;
         bool cacheListed;
-        address auditor;
     }
 
     /// @dev One report: where it lands and what its verdict needs.
-    /// @param roundNo The service's report round. @param required Reporters the verdict needs.
+    /// @param roundNo The service's report round. @param required Auditors the verdict needs.
     struct Context {
         IAntseedAuditorRegistry registry;
         uint32 role;
         uint256 epoch;
         bytes32 modelHash;
-        address reporter;
         uint256 roundNo;
         uint256 required;
         uint8 requiredCache;
@@ -87,16 +85,16 @@ library BillingRounds {
         bytes32 modelHash;
     }
 
-    /// @param counts Reporters per verdict.
-    /// @param faultBits 16 counters of 16 bits: reporters behind each fault flag bit.
-    /// @param faultReporters Reporters that ever reported FAULT in the round, once each.
-    /// @param cacheReporters Reporters that ever cast a cache vote in the round, once each.
+    /// @param counts Auditors per verdict.
+    /// @param faultBits 16 counters of 16 bits: auditors behind each fault flag bit.
+    /// @param faultReporters Auditors that ever reported FAULT in the round, once each.
+    /// @param cacheReporters Auditors that ever cast a cache vote in the round, once each.
     /// @param recordedVerdicts Bit `verdict` is set once that verdict was recorded from the round.
     /// @param readyCache The status that last reached the cache quorum.
-    /// @param cacheVotes Reporters now behind each cache status.
+    /// @param cacheVotes Auditors now behind each cache status.
     struct Round {
         mapping(Billing.BillingVerdict verdict => uint256 reports) counts;
-        mapping(address reporter => Report report) reports;
+        mapping(address auditor => Report report) reports;
         uint256 faultBits;
         address[] faultReporters;
         address[] cacheReporters;
@@ -105,17 +103,17 @@ library BillingRounds {
         mapping(Billing.CacheStatus status => uint16 votes) cacheVotes;
     }
 
-    /// @notice Records `ctx.reporter`'s report (made by `msg.sender`) in the round. Returns whether
-    ///         the verdict is to be recorded now: it has its quorum (a FAULT: the `confirmed` checks),
-    ///         and the report adds support or the round has not recorded that verdict yet, so one
-    ///         reporter can never flip a service back and forth. `cacheMoved`: whether the round's
-    ///         publishable cache prior may have changed.
+    /// @notice Records `msg.sender`'s report in the round. Returns whether the verdict is to be
+    ///         recorded now: it has its quorum (a FAULT: the `confirmed` checks), and the report
+    ///         adds support or the round has not recorded that verdict yet, so one auditor can never
+    ///         flip a service back and forth. `cacheMoved`: whether the round's publishable cache
+    ///         prior may have changed.
     function submit(Round storage round, Context memory ctx, Billing.ServiceBillingResult calldata result)
         internal
         returns (bool record, bool cacheMoved, uint16 confirmed)
     {
         bool addsSupport;
-        (addsSupport, cacheMoved) = _vote(round, ctx.reporter, result, ctx.requiredCache);
+        (addsSupport, cacheMoved) = _vote(round, msg.sender, result, ctx.requiredCache);
         Billing.BillingVerdict verdict = result.verdict;
         bool fault = verdict == Billing.BillingVerdict.FAULT;
         uint256 reports;
@@ -137,16 +135,16 @@ library BillingRounds {
         record = true;
     }
 
-    /// @dev Moves `reporter`'s report (made by `msg.sender`) to `result`. A FAULT withdraws the
-    ///      reporter's cache vote. Returns whether the report adds support it did not give yet, and
-    ///      whether the round's publishable cache prior may have changed.
+    /// @dev Moves `auditor`'s report to `result`. A FAULT withdraws the auditor's cache vote. Returns
+    ///      whether the report adds support it did not give yet, and whether the round's publishable
+    ///      cache prior may have changed.
     function _vote(
         Round storage round,
-        address reporter,
+        address auditor,
         Billing.ServiceBillingResult calldata result,
         uint8 requiredCache
     ) private returns (bool addsSupport, bool cacheMoved) {
-        Report storage report = round.reports[reporter];
+        Report storage report = round.reports[auditor];
         Billing.BillingVerdict verdict = result.verdict;
         uint16 flags = result.faultFlags;
         Billing.BillingVerdict previous = report.verdict;
@@ -164,11 +162,10 @@ library BillingRounds {
         bool fault = verdict == Billing.BillingVerdict.FAULT;
         if (fault && !report.faultListed) {
             report.faultListed = true;
-            report.auditor = msg.sender;
-            round.faultReporters.push(reporter);
+            round.faultReporters.push(auditor);
         }
         cacheMoved = _voteCache(
-            round, report, reporter, fault ? Billing.CacheStatus.UNMEASURED : result.cacheStatus, result, requiredCache
+            round, report, auditor, fault ? Billing.CacheStatus.UNMEASURED : result.cacheStatus, result, requiredCache
         );
     }
 
@@ -198,9 +195,9 @@ library BillingRounds {
         }
     }
 
-    /// @notice Credits `bonus` to each reporter that still reports FAULT with a check in `mask` and
-    ///         whose auditor can still act for the epoch; returns how many there are. A rewards
-    ///         contract that refuses never blocks a verdict.
+    /// @notice Credits `bonus` to the `payoutOfAt` recipient of each auditor that still reports FAULT
+    ///         with a check in `mask` and can still act for the epoch; returns how many there are. A
+    ///         rewards contract that refuses never blocks a verdict.
     function payConfirmed(Round storage round, Payout memory payout, uint16 mask, uint256 bonus)
         internal
         returns (uint256 paid)
@@ -209,11 +206,12 @@ library BillingRounds {
         paid = live.length;
         if (bonus == 0) return paid;
         for (uint256 i; i < paid; ++i) {
+            address recipient = payout.registry.payoutOfAt(live[i], payout.epoch);
             uint256 credited;
-            try payout.rewards.credit(payout.epoch, live[i], bonus) returns (uint256 granted) {
+            try payout.rewards.credit(payout.epoch, recipient, bonus) returns (uint256 granted) {
                 credited = granted;
             } catch { }
-            emit AntseedModelAuditBase.AuditCredited(payout.epoch, live[i], payout.modelHash, true, bonus, credited);
+            emit AntseedModelAuditBase.AuditCredited(payout.epoch, recipient, payout.modelHash, true, bonus, credited);
         }
     }
 
@@ -477,9 +475,9 @@ library BillingRounds {
         }
     }
 
-    /// @dev Walks the listed FAULT reporters that still report FAULT with a check in `mask` and whose
-    ///      auditor key can still act for `epoch`: per-check counts of them (16-bit lanes), and with
-    ///      `collect` the reporters themselves.
+    /// @dev Walks the listed FAULT auditors that still report FAULT with a check in `mask` and can
+    ///      still act for `epoch`: per-check counts of them (16-bit lanes), and with `collect` the
+    ///      auditors themselves.
     function _liveReporters(
         Round storage round,
         IAntseedAuditorRegistry registry,
@@ -488,18 +486,18 @@ library BillingRounds {
         uint16 mask,
         bool collect
     ) private view returns (uint256 lanes, address[] memory live) {
-        address[] storage reporters = round.faultReporters;
-        uint256 count = reporters.length;
+        address[] storage auditors = round.faultReporters;
+        uint256 count = auditors.length;
         if (collect) live = new address[](count);
         uint256 n;
         for (uint256 i; i < count; ++i) {
-            address reporter = reporters[i];
-            Report storage report = round.reports[reporter];
+            address auditor = auditors[i];
+            Report storage report = round.reports[auditor];
             uint16 checks = report.faultFlags & mask;
             if (report.verdict != Billing.BillingVerdict.FAULT || checks == 0) continue;
-            if (!registry.canActAt(report.auditor, epoch, role)) continue;
+            if (!registry.canActAt(auditor, epoch, role)) continue;
             lanes += spreadBits(checks);
-            if (collect) live[n++] = reporter;
+            if (collect) live[n++] = auditor;
         }
         if (collect) {
             assembly ("memory-safe") {

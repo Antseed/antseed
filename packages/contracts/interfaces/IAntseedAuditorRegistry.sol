@@ -30,8 +30,8 @@ interface IAntseedAuditorRegistry {
 
     /// @notice Where `auditor`'s rewards go now.
     function payoutOf(address auditor) external view returns (address);
-    /// @notice Where `auditor`'s rewards go in `epoch`. Audits count reports and credits by it, so the
-    ///         keys of one recipient count as one reporter.
+    /// @notice Where `auditor`'s rewards go in `epoch`. Modules count reports by the auditor itself
+    ///         and route credits to `payoutOfAt`.
     function payoutOfAt(address auditor, uint256 epoch) external view returns (address);
     function rolesAt(address auditor, uint256 epoch) external view returns (uint32);
     /// @notice Whether every bit of `roleMask` is set for `auditor` in `epoch`; false for an empty mask.

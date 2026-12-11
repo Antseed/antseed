@@ -14,21 +14,21 @@ import { VerificationLib } from "../lib/VerificationLib.sol";
 ///         Admission: any auditor that `auditorRegistry.canActAt(epoch, requiredRole)` may submit for
 ///         an epoch while the verification registry's audit window for it is open
 ///         (`isAuditWindowOpen`: the epoch itself, then `graceSeconds` of the next, the grace epoch).
-///         Reports are counted per payout
-///         recipient of the audited epoch (`payoutOfAt`, which never moves once that epoch has
-///         begun), so several keys of one operator are one reporter. An auditor never audits an agent
-///         owned by itself or by its payout recipient; agents the identity registry cannot resolve
-///         are skipped.
+///         Reports are counted per auditor (`msg.sender`), while credits go to the auditor's payout
+///         recipient of the audited epoch (`payoutOfAt`, which never moves once that epoch has begun).
+///         An auditor never audits an agent owned by itself or by its payout recipient; agents the
+///         identity registry cannot resolve are skipped.
 ///
-///         Credits go to `rewards.credit` for the reporter (which never blocks a verdict), only for
-///         creditable models (with a credit rate in `modelCredits`, unless the allowlist is off), and
-///         only for agents whose pool weight in the audited epoch is at least `minPoolPowerForCredits`,
-///         so dust-staked agents earn auditors nothing (see `CreditParams`):
+///         Credits go to `rewards.credit` for the auditor's payout recipient (which never blocks a
+///         verdict), only for creditable models (with a credit rate in `modelCredits`, unless the
+///         allowlist is off), and only for agents whose pool weight in the audited epoch is at least
+///         `minPoolPowerForCredits`, so dust-staked agents earn auditors nothing (see `CreditParams`):
 ///         - Routine: a submission covering at least `minStakedAgentsForCredits` distinct such agents
 ///           earns `creditsFor(modelHash)` when at least `minRealResultsBps` of their results are
 ///           conclusive, for the first `maxCreditedAuditsPerModelPerEpoch` such submissions per
-///           (epoch, model), each from another reporter.
-///         - Confirmation: the reporters that first confirm a finding earn `confirmedBonusCredits`.
+///           (epoch, model), each from another auditor.
+///         - Confirmation: the auditors that first confirm a finding each earn `confirmedBonusCredits`
+///           (sent to their `payoutOfAt` recipient).
 abstract contract AntseedModelAuditBase is AntseedVerificationModuleBase {
     uint256 internal constant MAX_RESULTS_PER_AUDIT = 256;
     uint256 internal constant MAX_EVIDENCE_URI_BYTES = 256;
@@ -52,13 +52,13 @@ abstract contract AntseedModelAuditBase is AntseedVerificationModuleBase {
     }
 
     /// @dev One submission: the audited epoch, the current one, the registry's revocation nonce and
-    ///      the reporter, each read once per batch.
+    ///      the auditor's payout recipient, each read once per batch.
     struct Batch {
         uint256 epoch;
         uint256 nowEpoch;
         uint256 nonce;
         bytes32 modelHash;
-        address reporter;
+        address payout;
     }
 
     IAntseedVerificationRewards public immutable rewards;
@@ -80,8 +80,8 @@ abstract contract AntseedModelAuditBase is AntseedVerificationModuleBase {
     mapping(bytes32 modelHash => uint32 credits) public modelCredits;
     /// @notice Submissions of `modelHash` that earned routine credits in `epoch`, across all auditors.
     mapping(uint256 epoch => mapping(bytes32 modelHash => uint256 audits)) public creditedAudits;
-    /// @notice Whether `reporter` already earned routine credits for `modelHash` in `epoch`.
-    mapping(uint256 epoch => mapping(bytes32 modelHash => mapping(address reporter => bool credited))) public
+    /// @notice Whether `auditor` already earned routine credits for `modelHash` in `epoch`.
+    mapping(uint256 epoch => mapping(bytes32 modelHash => mapping(address auditor => bool credited))) public
         routineCredited;
 
     event CreditParamsSet(CreditParams params);
@@ -182,8 +182,8 @@ abstract contract AntseedModelAuditBase is AntseedVerificationModuleBase {
     //                        INTERNAL
     // ═══════════════════════════════════════════════════════════════════
 
-    /// @dev Checks a submission's header and returns its batch, with the reporter `msg.sender`
-    ///      reports as.
+    /// @dev Checks a submission's header and returns its batch, with the payout recipient of
+    ///      `msg.sender` for `auditedEpoch`.
     function _admit(
         uint256 auditedEpoch,
         bytes32 modelHash,
@@ -202,14 +202,14 @@ abstract contract AntseedModelAuditBase is AntseedVerificationModuleBase {
             nowEpoch: nowEpoch,
             nonce: auditorRegistry.revocationNonceAt(auditedEpoch),
             modelHash: modelHash,
-            reporter: auditorRegistry.payoutOfAt(msg.sender, auditedEpoch)
+            payout: auditorRegistry.payoutOfAt(msg.sender, auditedEpoch)
         });
     }
 
     /// @dev Per agent: reverts on agent 0 and self-audits; `skip` for agents the identity registry
     ///      cannot resolve; `staked` with any pool weight in `epoch` (claim cuts); `creditWorthy` with
     ///      at least `minPoolPowerForCredits`.
-    function _checkAgent(uint256 agentId, uint256 epoch, bytes32 modelHash, address reporter)
+    function _checkAgent(uint256 agentId, uint256 epoch, bytes32 modelHash, address payout)
         internal
         returns (bool skip, bool staked, bool creditWorthy)
     {
@@ -219,7 +219,7 @@ abstract contract AntseedModelAuditBase is AntseedVerificationModuleBase {
             emit UnknownAgentSkipped(agentId, modelHash);
             return (true, false, false);
         }
-        if (owner == msg.sender || owner == reporter) revert VerificationLib.SelfAudit();
+        if (owner == msg.sender || owner == payout) revert VerificationLib.SelfAudit();
         uint256 weight = VerificationLib.poolWeight(sellerPools, agentId, epoch);
         staked = weight != 0;
         creditWorthy = staked && weight >= creditParams.minPoolPowerForCredits;
@@ -231,11 +231,11 @@ abstract contract AntseedModelAuditBase is AntseedVerificationModuleBase {
 
     /// @dev `tally` packs the submission's distinct credit-worthy agents (bits 128+), their results
     ///      (bits 64..127) and the conclusive ones of those (bits 0..63); see `_tally`.
-    function _creditRoutine(uint256 epoch, bytes32 modelHash, address reporter, uint256 tally) internal {
-        if (!_routineEligible(epoch, modelHash, reporter, tally)) return;
-        if (_credit(epoch, reporter, modelHash, false, creditsFor(modelHash)) != 0) {
+    function _creditRoutine(uint256 epoch, bytes32 modelHash, address payout, uint256 tally) internal {
+        if (!_routineEligible(epoch, modelHash, msg.sender, tally)) return;
+        if (_credit(epoch, payout, modelHash, false, creditsFor(modelHash)) != 0) {
             creditedAudits[epoch][modelHash] += 1;
-            routineCredited[epoch][modelHash][reporter] = true;
+            routineCredited[epoch][modelHash][msg.sender] = true;
         }
     }
 
@@ -245,7 +245,7 @@ abstract contract AntseedModelAuditBase is AntseedVerificationModuleBase {
         return tally + (newAgent ? 1 << 128 : 0) + (1 << 64) + (real ? 1 : 0);
     }
 
-    function _routineEligible(uint256 epoch, bytes32 modelHash, address reporter, uint256 tally)
+    function _routineEligible(uint256 epoch, bytes32 modelHash, address auditor, uint256 tally)
         private
         view
         returns (bool)
@@ -257,7 +257,7 @@ abstract contract AntseedModelAuditBase is AntseedVerificationModuleBase {
         return agents != 0 && agents >= p.minStakedAgentsForCredits
             && real * BPS >= uint256(p.minRealResultsBps) * results && isCreditableModel(modelHash)
             && creditedAudits[epoch][modelHash] < p.maxCreditedAuditsPerModelPerEpoch
-            && !routineCredited[epoch][modelHash][reporter];
+            && !routineCredited[epoch][modelHash][auditor];
     }
 
     /// @dev The confirmation bonus for an agent that is credit-worthy, of a creditable model.

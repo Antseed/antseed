@@ -303,7 +303,7 @@ contract AntseedBillingAudits is AntseedModelAuditBase {
         emit BillingModelAudited(
             modelHash, msg.sender, auditedEpoch, evidenceHash, evidenceUri, count, uint64(tally >> 64), uint64(tally)
         );
-        _creditRoutine(auditedEpoch, modelHash, b.reporter, tally);
+        _creditRoutine(auditedEpoch, modelHash, b.payout, tally);
     }
 
     /// @dev Records each result, in (agentId, serviceHash) order; returns the credit tally (see
@@ -330,7 +330,7 @@ contract AntseedBillingAudits is AntseedModelAuditBase {
             );
             newAgent = i == 0 || result.agentId != previousAgent;
             if (newAgent) {
-                (skipAgent, stakedAgent, creditWorthy) = _checkAgent(result.agentId, b.epoch, b.modelHash, b.reporter);
+                (skipAgent, stakedAgent, creditWorthy) = _checkAgent(result.agentId, b.epoch, b.modelHash, b.payout);
                 previousAgent = result.agentId;
             }
             previousService = result.serviceHash;
@@ -450,7 +450,6 @@ contract AntseedBillingAudits is AntseedModelAuditBase {
                 role: requiredRole,
                 epoch: epoch,
                 modelHash: modelHash,
-                reporter: b.reporter,
                 roundNo: round,
                 required: _required(verdict, _agents[agentId].services[serviceHash], b.nowEpoch),
                 requiredCache: _params.requiredCacheReports

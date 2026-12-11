@@ -119,15 +119,19 @@ contract AntseedTeeAttestationAuditsTest is ActivityTestBase {
         assertEq(uint8(tee.attestationAt(EPOCH, agentId).level), uint8(FULL));
     }
 
-    function test_f1_twoKeysOfOneOperatorAreOneReporter() public {
-        address operator = address(0x0FE7);
-        _payoutNow(auditors[0], operator);
-        _payoutNow(auditors[1], operator);
+    function test_f1_reportedByTrackedPerAuditor() public {
+        address cold = address(0x0FE7);
+        _payoutNow(auditors[0], cold);
+        _payoutNow(auditors[1], cold);
         _attest(auditors[0], FULL, IMAGE);
-        vm.prank(auditors[1]);
+        assertTrue(tee.hasReported(EPOCH, agentId, false, auditors[0]));
+        assertFalse(tee.hasReported(EPOCH, agentId, false, cold));
+        vm.prank(auditors[0]);
         vm.expectRevert(AntseedTeeAttestationAudits.AlreadyReported.selector);
         tee.submitTeeAttestation(EPOCH, agentId, FULL, IMAGE, EVIDENCE, EVIDENCE_URI);
-        assertTrue(tee.hasReported(EPOCH, agentId, false, operator));
+
+        _attest(auditors[1], FULL, IMAGE);
+        assertEq(_bonus(), 1_000, "distinct auditors confirm regardless of payout address");
     }
 
     function test_selfAttestationRejected() public {

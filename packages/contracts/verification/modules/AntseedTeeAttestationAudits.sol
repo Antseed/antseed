@@ -17,14 +17,13 @@ import { VerificationLib } from "../lib/VerificationLib.sol";
 ///         Admission is loose: any auditor that `auditorRegistry.canActAt(epoch, ROLE_TEE_ATTESTATION)`
 ///         may report for the current epoch and the one before it, never on an agent owned by itself
 ///         or by its payout recipient (`payoutOfAt`, which never moves within an epoch). Per (epoch,
-///         agent, round) each reporter (payout recipient) makes one attestation and one revocation,
-///         so several keys of one operator never make a quorum alone and nobody backs two levels. An
-///         attestation is confirmed once `requiredReports` reporters agree on (level, image); a
-///         revocation once `requiredRevokeReports` report NONE. A confirmed revocation, an owner clear
-///         or any role an auditor loses (`revocationNonce`) starts a new round, so a revoked auditor's
-///         pending reports never complete a quorum and a seller that turns its TEE back on can be
-///         attested again. Within an epoch a confirmed attestation is replaced only by a higher level,
-///         or by an approved image while its own is not approved. Contracts set as
+///         agent, round) each auditor makes one attestation and one revocation, so nobody backs two
+///         levels. An attestation is confirmed once `requiredReports` auditors agree on (level,
+///         image); a revocation once `requiredRevokeReports` report NONE. A confirmed revocation, an
+///         owner clear or any role an auditor loses (`revocationNonce`) starts a new round, so a
+///         revoked auditor's pending reports never complete a quorum and a seller that turns its TEE
+///         back on can be attested again. Within an epoch a confirmed attestation is replaced only by a
+///         higher level, or by an approved image while its own is not approved. Contracts set as
 ///         `attestationVerifiers` (on-chain quote verifiers) record directly.
 ///
 ///         A confirmed level gives the seller `nodeSellerBonusBps` or `fullStackSellerBonusBps`, and
@@ -72,9 +71,8 @@ contract AntseedTeeAttestationAudits is AntseedVerificationModuleBase {
     /// @notice Distinct reporters per report key; see `reportKey`.
     mapping(bytes32 reportKey => uint256 reports) public reportCount;
     mapping(bytes32 reportKey => bool confirmed) public confirmed;
-    // Per position key (epoch, agent, round, revoke): whether a reporter (payout recipient) has
-    // reported. Keyed by reporter only, so a key's own address never collides with a recipient.
-    mapping(bytes32 positionKey => mapping(address reporter => bool reported)) private _reportedBy;
+    // Per position key (epoch, agent, round, revoke): whether an auditor has reported.
+    mapping(bytes32 positionKey => mapping(address auditor => bool reported)) private _reportedBy;
 
     mapping(uint256 epoch => mapping(uint256 agentId => TeeAttestation attestation)) private _attestations;
     mapping(uint256 agentId => TeeAttestation attestation) private _latest;
@@ -215,13 +213,13 @@ contract AntseedTeeAttestationAudits is AntseedVerificationModuleBase {
         _checkReport(epoch, agentId, level, imageDigest, evidenceHash);
         VerificationLib.validateUri(evidenceUri, MAX_EVIDENCE_URI_BYTES);
         if (!auditorRegistry.canActAt(msg.sender, epoch, _roleTee)) revert NotAuditor();
-        address reporter = auditorRegistry.payoutOfAt(msg.sender, epoch);
-        VerificationLib.checkNotSelfAudit(identityRegistry, agentId, msg.sender, reporter);
+        address payout = auditorRegistry.payoutOfAt(msg.sender, epoch);
+        VerificationLib.checkNotSelfAudit(identityRegistry, agentId, msg.sender, payout);
 
         uint256 round = currentRoundAt(epoch, agentId);
         bytes32 position = keccak256(abi.encode(epoch, agentId, round, level == TeeLevel.NONE));
-        if (_reportedBy[position][reporter]) revert AlreadyReported();
-        _reportedBy[position][reporter] = true;
+        if (_reportedBy[position][msg.sender]) revert AlreadyReported();
+        _reportedBy[position][msg.sender] = true;
 
         bytes32 key = reportKey(epoch, agentId, level, imageDigest, round);
         uint256 reports = ++reportCount[key];
@@ -284,9 +282,9 @@ contract AntseedTeeAttestationAudits is AntseedVerificationModuleBase {
         return revocationRound[agentId] + auditorRegistry.revocationNonceAt(epoch);
     }
 
-    /// @notice Whether `reporter` (a payout recipient) already reported in this position.
-    function hasReported(uint256 epoch, uint256 agentId, bool revoke, address reporter) external view returns (bool) {
-        return _reportedBy[keccak256(abi.encode(epoch, agentId, currentRoundAt(epoch, agentId), revoke))][reporter];
+    /// @notice Whether `auditor` already reported in this position.
+    function hasReported(uint256 epoch, uint256 agentId, bool revoke, address auditor) external view returns (bool) {
+        return _reportedBy[keccak256(abi.encode(epoch, agentId, currentRoundAt(epoch, agentId), revoke))][auditor];
     }
 
     function latestAttestation(uint256 agentId) external view returns (TeeAttestation memory) {

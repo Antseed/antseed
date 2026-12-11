@@ -420,9 +420,9 @@ contract AntseedVerificationModulesIntegrationTest is StateAuditTestBase {
         // Reports about N + 1: the backend's roster, recipients and nonce.
         assertEq(kbf.reportRoundAt(n + 1, AGENT, serviceB), ((n + 1) << 128) + 3);
         _kbfReport(enclaveA, n + 1, serviceB, AntseedKbfAuditsV2.ModelVerdict.DIFF);
-        _kbfReport(enclaveB, n + 1, serviceB, AntseedKbfAuditsV2.ModelVerdict.DIFF);
         bytes32 keyB = kbf.reportKey(n + 1, AGENT, serviceB, KBF_MODEL, kbf.reportRoundAt(n + 1, AGENT, serviceB));
-        assertEq(kbf.reportCount(keyB, AntseedKbfAuditsV2.ModelVerdict.DIFF), 1, "two keys, one reporter");
+        assertEq(kbf.reportCount(keyB, AntseedKbfAuditsV2.ModelVerdict.DIFF), 1);
+        assertEq(uint8(kbf.reportOf(keyB, enclaveA)), uint8(AntseedKbfAuditsV2.ModelVerdict.DIFF));
         assertEq(uint8(kbf.liveModelVerdict(AGENT, serviceB)), uint8(AntseedKbfAuditsV2.ModelVerdict.NONE));
 
         // A revocation in the backend starts a new round there: the pending DIFF no longer counts.

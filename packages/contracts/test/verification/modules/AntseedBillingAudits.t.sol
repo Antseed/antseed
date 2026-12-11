@@ -480,17 +480,19 @@ contract AntseedBillingAuditsTest is ActivityTestBase {
         assertEq(e.buyerCapBps, 6_000, "and so is the buyer cap");
     }
 
-    function test_oneOperatorCannotConfirmAlone() public {
-        address operator = address(0x0FE7);
-        _payoutNow(auditorA, operator);
-        _payoutNow(auditorB, operator);
+    function test_fault_creditsRouteToPayoutRecipient() public {
+        address coldA = address(0xC01A);
+        address coldB = address(0xC01B);
+        _payoutNow(auditorA, coldA);
+        _payoutNow(auditorB, coldB);
         _fault(auditorA, SERVICE_A, INPUT);
+        assertEq(uint8(_verdict(SERVICE_A)), 0);
         _fault(auditorB, SERVICE_A, INPUT);
-        assertEq(uint8(_verdict(SERVICE_A)), 0, "two keys of one operator are one reporter");
-        _fault(auditorC, SERVICE_A, INPUT);
         assertEq(uint8(_verdict(SERVICE_A)), uint8(FAULT));
-        assertEq(rewards.recipientCredits(address(billing), EPOCH, operator), 1 + 2);
-        assertEq(_credits(auditorC), 2);
+        assertEq(rewards.recipientCredits(address(billing), EPOCH, coldA), 1 + 2);
+        assertEq(rewards.recipientCredits(address(billing), EPOCH, coldB), 2);
+        assertEq(rewards.recipientCredits(address(billing), EPOCH, auditorA), 0);
+        assertEq(rewards.recipientCredits(address(billing), EPOCH, auditorB), 0);
     }
 
     /// @dev Option 3.5: a reporter whose auditor can no longer act neither counts toward the fault

@@ -309,19 +309,22 @@ contract AntseedKbfAuditsV2Test is ActivityTestBase {
         assertEq(_credits(auditorC), 0, "a DIFF after the confirmation earns nothing");
     }
 
-    function test_diff_oneOperatorCannotConfirmAlone() public {
-        address operator = address(0x0FE7);
-        _payoutNow(auditorA, operator);
-        _payoutNow(auditorB, operator);
+    function test_diff_votesTrackAuditorAndCreditsRouteToPayout() public {
+        address coldA = address(0xC01A);
+        address coldB = address(0xC01B);
+        _payoutNow(auditorA, coldA);
+        _payoutNow(auditorB, coldB);
         _report(auditorA, DIFF);
-        _report(auditorB, DIFF);
-        assertEq(uint8(_verdict()), 0, "two keys of one operator are one reporter");
-        assertEq(kbf.reportCount(_key(), DIFF), 1);
+        assertEq(uint8(kbf.reportOf(_key(), auditorA)), uint8(DIFF), "keyed by auditor, not payout");
+        assertEq(uint8(kbf.reportOf(_key(), coldA)), 0);
+        assertEq(uint8(_verdict()), 0);
 
-        _report(auditorC, DIFF);
+        _report(auditorB, DIFF);
         assertEq(uint8(_verdict()), uint8(DIFF));
-        assertEq(rewards.recipientCredits(address(kbf), EPOCH, operator), 1 + 2);
-        assertEq(_credits(auditorC), 2);
+        assertEq(rewards.recipientCredits(address(kbf), EPOCH, coldA), 1 + 2);
+        assertEq(rewards.recipientCredits(address(kbf), EPOCH, coldB), 2);
+        assertEq(rewards.recipientCredits(address(kbf), EPOCH, auditorA), 0);
+        assertEq(rewards.recipientCredits(address(kbf), EPOCH, auditorB), 0);
     }
 
     function test_diff_bonusOnlyForReportersStillReportingDiff() public {

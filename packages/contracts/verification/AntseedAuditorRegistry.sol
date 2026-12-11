@@ -16,16 +16,17 @@ import { VerificationLib } from "./lib/VerificationLib.sol";
 ///         the 32 bits may be granted, and the `ROLE_*` constants name the bits the current audits use.
 ///         Removing any bit bumps `revocationNonce`, so audits drop reports that were waiting on the
 ///         auditor. An auditor with any role is listed (at most `MAX_AUDITORS`) and leaves the list when
-///         its mask becomes 0. Rewards go to the auditor itself.
+///         its mask becomes 0. Rewards go to the auditor itself unless routed elsewhere with
+///         `setAuditorPayout` (effective from the next epoch on, controlled by the latest configured
+///         payout address or the owner so a hot key cannot hijack a cold wallet).
 ///
 ///         Backend: the owner may hand the roster of every epoch from the next one on to another
 ///         registry on the same epoch clock (`setBackend`; zero returns to the built-in roster), for
-///         example one that routes several keys of one operator to one recipient. Every epoch-scoped
-///         read follows the backend of the epoch it asks about, so the running epoch and the grace
-///         reports about it keep their roster, and modules and rewards never need rewiring. The
-///         revocation nonce of each backend period is offset by the epoch it starts in, so it never
-///         moves backwards across a switch and a report round of one period never comes back in a later
-///         one.
+///         example one backed by auditor stake or enclave registration. Every epoch-scoped read follows
+///         the backend of the epoch it asks about, so the running epoch and the grace reports about it
+///         keep their roster, and modules and rewards never need rewiring. The revocation nonce of each
+///         backend period is offset by the epoch it starts in, so it never moves backwards across a
+///         switch and a report round of one period never comes back in a later one.
 contract AntseedAuditorRegistry is IAntseedAuditorRegistry, Ownable2Step {
     using Checkpoints for Checkpoints.Trace208;
 
@@ -43,6 +44,8 @@ contract AntseedAuditorRegistry is IAntseedAuditorRegistry, Ownable2Step {
 
     uint256 private _revocationNonce;
     mapping(address auditor => uint32 roleMask) public roles;
+    /// @dev Per auditor and epoch it applies from: payout recipient (0 falls back to the auditor).
+    mapping(address auditor => Checkpoints.Trace208 payouts) private _payouts;
     /// @dev Per epoch the first applies from: `fromEpoch << 160 | backend` (backend 0 is built in).
     Checkpoints.Trace208 private _backends;
 
@@ -58,6 +61,7 @@ contract AntseedAuditorRegistry is IAntseedAuditorRegistry, Ownable2Step {
     error InvalidValue();
     error GateMismatch();
 
+    event AuditorPayoutSet(address indexed auditor, address indexed payout, uint256 fromEpoch);
     event BackendSet(address indexed backend, uint256 fromEpoch);
 
     constructor(address emissionsGate_, address initialOwner) Ownable(initialOwner) {
@@ -91,6 +95,23 @@ contract AntseedAuditorRegistry is IAntseedAuditorRegistry, Ownable2Step {
             delete _listIndex[auditor];
         }
         emit AuditorRolesSet(auditor, roleMask, _revocationNonce);
+    }
+
+    /// @notice Routes `auditor`'s rewards to `newPayout` from the next epoch on, so epoch reward caps
+    ///         and grace-epoch credits never shift mid-epoch. Callable by the auditor's latest
+    ///         configured payout address (initially `auditor` itself, while holding a role) or the
+    ///         owner, so a hot key cannot overwrite a configured cold wallet.
+    function setAuditorPayout(address auditor, address newPayout) external {
+        if (auditor == address(0) || newPayout == address(0)) revert InvalidAddress();
+        uint256 latest = _payouts[auditor].latest();
+        address controller = latest == 0 ? auditor : address(uint160(latest));
+        if (msg.sender != owner()) {
+            if (msg.sender != controller || (roles[auditor] == 0 && latest == 0)) revert NotAuthorized();
+        }
+        uint256 fromEpoch = emissionsGate.currentEpoch() + 1;
+        if (fromEpoch > type(uint48).max) revert InvalidValue();
+        _payouts[auditor].push(uint48(fromEpoch), uint208(uint160(newPayout)));
+        emit AuditorPayoutSet(auditor, newPayout, fromEpoch);
     }
 
     /// @notice Hands the roster to `newBackend` from the next epoch on; zero returns to the built-in
@@ -156,7 +177,10 @@ contract AntseedAuditorRegistry is IAntseedAuditorRegistry, Ownable2Step {
 
     function payoutOfAt(address auditor, uint256 epoch) public view override returns (address) {
         address b = backendAt(epoch);
-        return b == address(0) ? auditor : IAntseedAuditorRegistry(b).payoutOfAt(auditor, epoch);
+        if (b != address(0)) return IAntseedAuditorRegistry(b).payoutOfAt(auditor, epoch);
+        uint256 configured =
+            epoch > type(uint48).max ? _payouts[auditor].latest() : _payouts[auditor].upperLookupRecent(uint48(epoch));
+        return configured == 0 ? auditor : address(uint160(configured));
     }
 
     function rolesAt(address auditor, uint256 epoch) external view override returns (uint32) {

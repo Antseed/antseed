@@ -230,15 +230,19 @@ contract AntseedActivityQuorumAuditsTest is ActivityTestBase {
         quorum.submitObservation(EPOCH, agentId, true, EVIDENCE, EVIDENCE_URI, "");
     }
 
-    function test_submit_oncePerPayoutRecipient() public {
-        address operator = address(0x0FE7);
-        _payoutNow(auditors[0], operator);
-        _payoutNow(auditors[1], operator);
+    function test_submit_trackedByAuditorAndPaysConfiguredRecipient() public {
+        address cold = address(0x0FE7);
+        _payoutNow(auditors[0], cold);
+        _payoutNow(auditors[1], cold);
         _bad(auditors[0]);
-        vm.prank(auditors[1]);
-        vm.expectRevert(AntseedActivityQuorumAudits.AlreadyObserved.selector);
-        quorum.submitObservation(EPOCH, agentId, true, EVIDENCE, EVIDENCE_URI, "");
-        assertEq(_verdict(), 0, "one operator's two keys are one report");
+        bytes32 key = quorum.observationKey(EPOCH, agentId);
+        assertEq(uint8(quorum.observations(key, auditors[0])), uint8(BAD));
+        assertEq(uint8(quorum.observations(key, cold)), 0);
+        _bad(auditors[1]);
+        assertEq(_verdict(), uint8(BAD));
+        assertEq(rewards.recipientCredits(address(quorum), EPOCH, cold), 4);
+        assertEq(rewards.recipientCredits(address(quorum), EPOCH, auditors[0]), 0);
+        assertEq(rewards.recipientCredits(address(quorum), EPOCH, auditors[1]), 0);
     }
 
     // ── BAD quorum ───────────────────────────────────────────────────
@@ -575,16 +579,11 @@ contract AntseedActivityQuorumAuditsTest is ActivityTestBase {
 
     // ── review regressions ───────────────────────────────────────────
 
-    /// @dev A grace report counts under the audited epoch's recipient, even after a rotation.
-    ///      The V1 registry pays each key itself, so a per-epoch registry is mocked.
+    /// @dev A grace report pays the audited epoch's recipient, even after a next-epoch payout rotation.
     function test_payoutRotation_graceReportUsesAuditedEpochRecipient() public {
         _bad(auditors[0]);
-        vm.mockCall(
-            address(registry),
-            abi.encodeCall(registry.payoutOfAt, (auditors[1], EPOCH + 1)),
-            abi.encode(address(0xF00D))
-        );
-        vm.mockCall(address(registry), abi.encodeCall(registry.payoutOf, (auditors[1])), abi.encode(address(0xF00D)));
+        vm.prank(auditors[1]);
+        registry.setAuditorPayout(auditors[1], address(0xF00D));
         _enterEpoch(EPOCH + 1, 1_000);
         assertEq(registry.payoutOf(auditors[1]), address(0xF00D));
         _bad(auditors[1]);
@@ -593,7 +592,7 @@ contract AntseedActivityQuorumAuditsTest is ActivityTestBase {
         assertEq(
             uint8(quorum.observations(quorum.observationKey(EPOCH, agentId), auditors[1])),
             uint8(AntseedActivityQuorumAudits.CanaryOutcome.BAD),
-            "recorded under the audited epoch's recipient"
+            "recorded under the submitting auditor"
         );
     }
 
