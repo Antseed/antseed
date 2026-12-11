@@ -3,7 +3,7 @@ import type { AddressInfo } from 'node:net';
 import { Interface, Wallet } from 'ethers';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { COLONY_POOL_ABI, ColonyPoolClient, NotPoolOperatorError, type PoolTailAuth } from '../payments/evm/colony-pool-client.js';
-import { HELD_RELEASE_MARGIN_MS, settleEndedChannelHeld, type HeldReleaseClient } from './held-release.js';
+import { endedChannelPool, HELD_RELEASE_MARGIN_MS, settleEndedChannelHeld, type HeldReleaseClient } from './held-release.js';
 
 const CHANNELS = '0x' + '11'.repeat(20);
 const CHANNEL = '0x' + 'ab'.repeat(32);
@@ -165,5 +165,26 @@ describe('ColonyPoolClient held claim reads', () => {
     expect(calls.at(-1)?.from?.toLowerCase()).toBe(signer.address.toLowerCase());
     await expect(client(await rpc(pool.encodeErrorResult('NotOperator', []))).attributeHeldWouldPay(signer.address, CHANNELS, CHANNEL, AUTH))
       .rejects.toBeInstanceOf(NotPoolOperatorError);
+  });
+});
+
+describe('endedChannelPool', () => {
+  const ORIGINAL = '0x' + '33'.repeat(20);
+  const REPLACEMENT = '0x' + '44'.repeat(20);
+  const OWN = '0x' + '55'.repeat(20);
+
+  it('settles in the pool the channel was reserved for, after a restart with another seller contract', () => {
+    // The node now runs a replacement pool: the old channel's hold is still in the original one.
+    expect(endedChannelPool(ORIGINAL.slice(2), REPLACEMENT, OWN)).toBe(ORIGINAL);
+    expect(endedChannelPool(ORIGINAL, REPLACEMENT, OWN)).toBe(ORIGINAL);
+  });
+
+  it('uses the configured pool only for a channel stored without its seller', () => {
+    expect(endedChannelPool(undefined, REPLACEMENT, OWN)).toBe(REPLACEMENT);
+    expect(endedChannelPool('', REPLACEMENT, OWN)).toBe(REPLACEMENT);
+  });
+
+  it('finds no pool for a channel reserved for the node\'s own address', () => {
+    expect(endedChannelPool(OWN.toUpperCase().replace('0X', ''), REPLACEMENT, OWN)).toBeNull();
   });
 });

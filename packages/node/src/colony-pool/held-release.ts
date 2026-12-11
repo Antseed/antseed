@@ -10,6 +10,18 @@ export type HeldReleaseClient = Pick<
 >;
 
 /**
+ * The pool contract that holds an ended channel's funds: the seller address
+ * the channel was reserved for (`channelSeller`, stored with it), not the
+ * seller contract configured now, which may have been replaced since. The
+ * configured one only for a channel stored without its seller. null when the
+ * channel was this node's own (no pool contract, so nothing held).
+ */
+export function endedChannelPool(channelSeller: string | null | undefined, configuredPool: string, ownAddress: string): string | null {
+  const pool = channelSeller ? `0x${channelSeller.replace(/^0x/i, '')}` : configuredPool;
+  return pool.toLowerCase() === ownAddress.toLowerCase() ? null : pool;
+}
+
+/**
  * Settle what a colony pool still holds for a channel that ended, under the
  * Channels contract it was on. First the seller's latest buyer-signed auth
  * pays its worker tail from the hold (`attributeHeld`), when that credits a

@@ -110,7 +110,7 @@ import { debugLog, debugWarn } from "./utils/debug.js";
 import { NodeWorkerE2EClient, type NodeWorkerE2EClientOptions } from "./colony-pool/client.js";
 import { WORKER_E2E_CAPABILITY, workerE2EProviderCapability } from "./colony-pool/worker-crypto.js";
 import { ColonyPoolClient } from "./payments/evm/colony-pool-client.js";
-import { settleEndedChannelHeld } from "./colony-pool/held-release.js";
+import { endedChannelPool, settleEndedChannelHeld } from "./colony-pool/held-release.js";
 import { formatRpcErrorForLog } from "./payments/rpc-error-log.js";
 import { parsePublicAddress } from "./discovery/public-address.js";
 import { MAX_PEER_CAPABILITIES } from "./discovery/metadata-validator.js";
@@ -699,7 +699,8 @@ export class AntseedNode extends EventEmitter {
   /** Seller-side payment manager (initialized when seller has payment config). */
   private _sellerPaymentManager: SellerPaymentManager | null = null;
   /** This seller's colony pool contract, once a channel of it ended without the pool's close. */
-  private _colonyPoolClient: ColonyPoolClient | null = null;
+  /** Per pool contract: an ended channel's hold is in the pool it was reserved for. */
+  private readonly _colonyPoolClients = new Map<string, ColonyPoolClient>();
   /** Shared channel store for payment persistence. */
   private _channelStore: ChannelStore | null = null;
   /** Buyer-side response authentication storage. */
@@ -2051,19 +2052,27 @@ export class AntseedNode extends EventEmitter {
    * per Channels contract, and the registry may point at another by now.
    * Returns when to look again while the window is open. A failure rejects,
    * so the payment manager keeps the channel's notice and calls this again; a
-   * release already made reads as nothing held.
+   * release already made reads as nothing held. The hold is read in the pool
+   * the channel was reserved for (endedChannelPool): a node restarted with
+   * another seller contract still settles the old one's.
    */
   private async _releaseColonyPoolHeld(channelId: string, channelsAddress: string, latestAuth: EndedChannelAuth | null): Promise<number | void> {
-    const pool = this._config.sellerContract?.sellerContract;
+    const configured = this._config.sellerContract?.sellerContract;
     const payments = this._config.payments;
-    if (!pool || !payments?.rpcUrl || !this._identity) return;
+    if (!configured || !payments?.rpcUrl || !this._identity) return;
     if (!this._providers.some((provider) => provider.peerCapabilities?.includes(WORKER_E2E_CAPABILITY))) return;
-    const client = this._colonyPoolClient ??= new ColonyPoolClient({
-      rpcUrl: payments.rpcUrl,
-      ...(payments.fallbackRpcUrls ? { fallbackRpcUrls: payments.fallbackRpcUrls } : {}),
-      contractAddress: pool,
-      ...(payments.chainId ? { evmChainId: payments.chainId } : {}),
-    });
+    const pool = endedChannelPool(this._channelStore?.getChannel(channelId)?.sellerEvmAddr, configured, this._identity.wallet.address);
+    if (!pool) return;
+    let client = this._colonyPoolClients.get(pool.toLowerCase());
+    if (!client) {
+      client = new ColonyPoolClient({
+        rpcUrl: payments.rpcUrl,
+        ...(payments.fallbackRpcUrls ? { fallbackRpcUrls: payments.fallbackRpcUrls } : {}),
+        contractAddress: pool,
+        ...(payments.chainId ? { evmChainId: payments.chainId } : {}),
+      });
+      this._colonyPoolClients.set(pool.toLowerCase(), client);
+    }
     const callAgainAt = await settleEndedChannelHeld(client, this._identity.wallet, channelsAddress, channelId, latestAuth, (line) => debugLog(`[Node] ${line}`));
     return callAgainAt ?? undefined;
   }
