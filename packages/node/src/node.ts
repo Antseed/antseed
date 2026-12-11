@@ -2499,7 +2499,7 @@ export class AntseedNode extends EventEmitter {
           isAvailable: () => this._advertisingPausedReason === null && !(isColonyPool && p.services.length === 0),
           pricing: {
             // Announce every default price, the cached-input one included: a default the seller bills by but does not
-            // announce is a cost buyers cannot see. (A cached-input price of 0 reads back as none on the wire.)
+            // announce is a cost buyers cannot see. A cached-input price of 0 is signed as free from metadata v20 on.
             defaults: { ...p.pricing.defaults },
             ...(p.pricing.services ? { services: { ...p.pricing.services } } : {}),
           },

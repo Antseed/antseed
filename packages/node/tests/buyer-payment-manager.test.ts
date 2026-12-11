@@ -19,6 +19,8 @@ import { captureUnitBillingContext } from '@antseed/buyer-core';
 import { parseResponseUsage } from '@antseed/buyer-core/response-usage';
 import { computeUsageCostUsdc } from '../src/payments/pricing.js';
 import { answerCostUsdc, generateWorkerEncryptionKey, openRequest, sealRequest, usageCounts } from '../src/colony-pool/e2e.js';
+import { decodeMetadata, encodeMetadata, getMetadataCodec } from '../src/discovery/metadata-codec.js';
+import { mergeProviderAnnouncements, METADATA_VERSION, type PeerMetadata } from '../src/discovery/peer-metadata.js';
 
 const enc = new TextEncoder();
 
@@ -1498,6 +1500,43 @@ describe('BuyerPaymentManager', () => {
       // tokens, 900 of them cached: 100 * 3 + 900 * 0.3 + 400 * 15 = 6570.
       const cachedPricing = { ...TEST_PRICING, cachedInputUsdPerMillion: 0.3 };
       const cachedUsage = { inputTokens: 1000n, cachedInputTokens: 900n, outputTokens: 400n };
+
+      describe('announced free in signed metadata', () => {
+        // $3 fresh, cache hits free, $15 out: 100 * 3 + 900 * 0 + 400 * 15 = 6300. At the input rate: 9000.
+        const announcedPricing = (version: number) => {
+          const latest: PeerMetadata = {
+            peerId: 'ab'.repeat(20) as PeerMetadata['peerId'], version: METADATA_VERSION, region: 'eu', timestamp: 1_700_000_000_000, signature: 'cd'.repeat(65),
+            providers: [{ provider: 'colony-pool', services: ['qwen'], defaultPricing: { ...TEST_PRICING, cachedInputUsdPerMillion: 0 }, maxConcurrency: 1, currentLoad: 0 }],
+          };
+          const decoded = decodeMetadata(encodeMetadata(getMetadataCodec(version).fromLatest(latest)));
+          return mergeProviderAnnouncements(decoded.providers).providerPricing['colony-pool']!.services!['qwen']!;
+        };
+
+        it('reads free cache hits from the newest metadata, and as the input price from v19', () => {
+          expect(announcedPricing(METADATA_VERSION)).toEqual({ ...TEST_PRICING, cachedInputUsdPerMillion: 0 });
+          expect(announcedPricing(19)).toEqual(TEST_PRICING);
+        });
+
+        it('signs a worker\'s cache hits at zero when the seller asks for that', async () => {
+          const { needAuth, answered } = await setup('seller-pool-free-cache-needauth', announcedPricing(METADATA_VERSION));
+          // The buyer's own parse priced the cache hits at the input rate.
+          answered(cachedUsage, 9000n);
+          await needAuth({ inputTokens: '1000', cachedInputTokens: '900', freshInputTokens: '100', outputTokens: '400', lastRequestCost: '6300', requiredCumulativeAmount: '16300' });
+          expect(mux.sentSpendingAuths).toHaveLength(1);
+          expect(decodeWorkerTail((mux.sentSpendingAuths[0] as { metadata: string }).metadata)).toEqual([{ worker, cumulativeAmount: 6300n }]);
+        });
+
+        it('authorizes a worker\'s cache hits at zero on its own, before a close', async () => {
+          const { sellerPeerId, answered } = await setup('seller-pool-free-cache-fallback', announcedPricing(METADATA_VERSION));
+          const before = manager.getCumulativeAmount(sellerPeerId);
+          answered(cachedUsage, 9000n);
+          const { payload } = await manager.signPerRequestAuth(sellerPeerId, {
+            inputBytes: SAMPLE_INPUT, outputBytes: SAMPLE_OUTPUT, requestId: 'req-pool',
+          });
+          expect(BigInt(payload.cumulativeAmount)).toBe(before + 6300n);
+          expect(decodeWorkerTail(payload.metadata)).toEqual([{ worker, cumulativeAmount: 6300n }]);
+        });
+      });
 
       it('signs the authenticated fresh and cached split', async () => {
         const { needAuth, answered } = await setup('seller-pool-cached-ok', cachedPricing);
