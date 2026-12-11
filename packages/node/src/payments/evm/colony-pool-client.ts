@@ -1,4 +1,4 @@
-import { Contract, getBytes, type AbstractSigner } from 'ethers';
+import { Contract, Interface, getBytes, type AbstractSigner } from 'ethers';
 import { BaseEvmClient } from './base-evm-client.js';
 
 export interface ColonyPoolClientConfig {
@@ -15,6 +15,10 @@ export const COLONY_POOL_ABI = [
   'function claimOwedAnts() external',
   'function releaseHeld(bytes32 channelId) external',
   'function releaseHeldFrom(address channelsContract, bytes32 channelId) external',
+  'function attributeHeld(bytes32 channelId, uint128 cumulativeAmount, bytes metadata, bytes buyerSig) external',
+  'function attributeHeldFrom(address channelsContract, bytes32 channelId, uint128 cumulativeAmount, bytes metadata, bytes buyerSig) external',
+  'function heldReleaseAt(bytes32 channelId) external view returns (uint256)',
+  'function HELD_CLAIM_WINDOW() external view returns (uint256)',
   'function payoutDigest(address worker, address payout, uint256 deadline) external view returns (bytes32)',
   'function claimEpochEmissions(uint256[] epochs) external',
   'function setPayout(address worker, address payout, uint256 deadline, bytes signature) external',
@@ -33,9 +37,39 @@ export const COLONY_POOL_ABI = [
   'function payoutNonce(address worker) external view returns (uint256)',
   'function workerCredit(bytes32 channelId, address worker) external view returns (uint128 settled, uint128 credited)',
   'function antsTransferable() external view returns (bool)',
+  'event HeldReleaseScheduled(bytes32 indexed channelId, uint256 releaseAt)',
+  'event HeldReleased(bytes32 indexed channelId, uint256 net)',
   'error AntsNotTransferableYet()',
   'error ChannelStillActive()',
+  'error HeldStillClaimable(uint256 releaseAt)',
+  'error NothingToClaim()',
+  'error InvalidSignature()',
 ] as const;
+
+const POOL_ERRORS = new Interface(COLONY_POOL_ABI);
+
+/** The pool's custom error a failed call reverted with (name and args), or null when it carries none. */
+function poolRevert(err: unknown): { name: string; args: readonly unknown[] } | null {
+  const e = err as { revert?: { name: string; args: readonly unknown[] }; data?: unknown; info?: { error?: { data?: unknown } } } | null;
+  if (e?.revert?.name) return e.revert;
+  for (const data of [e?.data, e?.info?.error?.data]) {
+    if (typeof data !== 'string' || data.length < 10) continue;
+    try {
+      const parsed = POOL_ERRORS.parseError(data);
+      if (parsed) return { name: parsed.name, args: [...parsed.args] };
+    } catch {
+      // Not one of the pool's errors.
+    }
+  }
+  return null;
+}
+
+/** A buyer-signed SpendingAuth whose metadata may carry a worker tail. */
+export interface PoolTailAuth {
+  cumulativeAmount: bigint;
+  metadata: string;
+  signature: string;
+}
 
 /** A worker's signed instruction to pay its earnings to `payout` (see AntseedColonyPool.setPayout). */
 export interface WorkerPayoutAuthorization {
@@ -122,21 +156,66 @@ export class ColonyPoolClient extends BaseEvmClient {
   /**
    * What this pool settled on the channel and paid `worker` there, and the
    * channel units it holds settled but unattributed (which a later settlement
-   * can pay attribution from), all read at one block. null when no contract is
-   * deployed at the address: a seller that pays its workers from its own
-   * address, with no credit on-chain to read.
+   * can pay attribution from), all read at one block, with when what it holds
+   * stops being claimable (`heldReleaseAt`, unix seconds; 0 when not
+   * scheduled or unread). null when no contract is deployed at the address: a
+   * seller that pays its workers from its own address, with no credit
+   * on-chain to read.
    */
-  async workerCredit(channelId: string, worker: string): Promise<{ settled: bigint; credited: bigint; held: bigint } | null> {
+  async workerCredit(channelId: string, worker: string): Promise<{ settled: bigint; credited: bigint; held: bigint; heldReleaseAt: bigint } | null> {
     try {
       const blockTag = await this._provider.getBlockNumber();
       const contract = this.read();
-      const [[settled, credited], [held]] = await Promise.all([
+      const [[settled, credited], [held], heldReleaseAt] = await Promise.all([
         contract.getFunction('workerCredit')(channelId, worker, { blockTag }) as Promise<[bigint, bigint]>,
         contract.getFunction('heldUnattributed')(channelId, { blockTag }) as Promise<[bigint, bigint]>,
+        // Only informs what a worker is told: a pool without it still reports its credit.
+        (contract.getFunction('heldReleaseAt')(channelId, { blockTag }) as Promise<bigint>).catch(() => 0n),
       ]);
-      return { settled, credited, held };
+      return { settled, credited, held, heldReleaseAt };
     } catch (err) {
       if (await this._provider.getCode(this._contractAddress) === '0x') return null;
+      throw err;
+    }
+  }
+
+  /**
+   * When `releaseHeld` may give what `channelId` (current Channels contract)
+   * holds to the remainder recipient, unix seconds; until then `attributeHeld`
+   * can claim it. 0 while the channel is open or its end was not seen yet.
+   */
+  async heldReleaseAt(channelId: string): Promise<bigint> {
+    return this.read().getFunction('heldReleaseAt')(channelId) as Promise<bigint>;
+  }
+
+  /**
+   * Until when `releaseHeldFrom` would refuse (`HeldStillClaimable`): unix
+   * seconds, or null when a release would go through now. Read by simulating
+   * it, so it works under a Channels contract the registry replaced too.
+   */
+  async heldClaimableUntil(channelsAddress: string, channelId: string): Promise<bigint | null> {
+    try {
+      await this.read().getFunction('releaseHeldFrom').staticCall(channelsAddress, channelId);
+      return null;
+    } catch (err) {
+      const revert = poolRevert(err);
+      if (revert?.name === 'HeldStillClaimable') return BigInt(revert.args[0] as bigint);
+      throw err;
+    }
+  }
+
+  /**
+   * Whether `attributeHeldFrom` with `auth` would credit a worker now: false
+   * when its tail pays nothing more from what the channel holds, or it is
+   * not the buyer's. Read by simulating it.
+   */
+  async attributeHeldWouldPay(channelsAddress: string, channelId: string, auth: PoolTailAuth): Promise<boolean> {
+    try {
+      await this.read().getFunction('attributeHeldFrom').staticCall(channelsAddress, channelId, auth.cumulativeAmount, auth.metadata, auth.signature);
+      return true;
+    } catch (err) {
+      const name = poolRevert(err)?.name;
+      if (name === 'NothingToClaim' || name === 'InvalidSignature') return false;
       throw err;
     }
   }
@@ -175,8 +254,10 @@ export class ColonyPoolClient extends BaseEvmClient {
 
   /**
    * Give what an ended channel still holds to the pool's remainder recipient
-   * (anyone may call). Reverts while the channel is active: the pool's own
-   * close releases it.
+   * (anyone may call), once the held claim window has passed
+   * (`HeldStillClaimable` until then). For a channel that ended without the
+   * pool's close, the first call starts that window. Reverts while the
+   * channel is active.
    */
   async releaseHeld(signer: AbstractSigner, channelId: string): Promise<string> {
     return this._execWrite(signer, COLONY_POOL_ABI, 'releaseHeld', channelId);
@@ -185,6 +266,18 @@ export class ColonyPoolClient extends BaseEvmClient {
   /** `releaseHeld` for a channel of the AntseedChannels contract at `channelsAddress`, which the registry may have replaced. */
   async releaseHeldFrom(signer: AbstractSigner, channelsAddress: string, channelId: string): Promise<string> {
     return this._execWrite(signer, COLONY_POOL_ABI, 'releaseHeldFrom', channelsAddress, channelId);
+  }
+
+  /**
+   * Pay the worker tail of the buyer-signed `auth` from what the channel
+   * holds (anyone may call): while it is open, and for the held claim window
+   * after it ended. Reverts `NothingToClaim` when the tail pays nothing more.
+   */
+  async attributeHeldFrom(signer: AbstractSigner, channelsAddress: string, channelId: string, auth: PoolTailAuth): Promise<string> {
+    return this._execWrite(
+      signer, COLONY_POOL_ABI, 'attributeHeldFrom',
+      channelsAddress, channelId, auth.cumulativeAmount, auth.metadata, auth.signature,
+    );
   }
 
   /**

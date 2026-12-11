@@ -1,0 +1,54 @@
+import type { AbstractSigner } from 'ethers';
+import type { ColonyPoolClient, PoolTailAuth } from '../payments/evm/colony-pool-client.js';
+
+/** Waited past a hold's release time, so the chain's clock has passed it too. */
+export const HELD_RELEASE_MARGIN_MS = 60_000;
+
+export type HeldReleaseClient = Pick<
+  ColonyPoolClient,
+  'heldUnattributedFrom' | 'heldClaimableUntil' | 'attributeHeldWouldPay' | 'attributeHeldFrom' | 'releaseHeldFrom'
+>;
+
+/**
+ * Settle what a colony pool still holds for a channel that ended, under the
+ * Channels contract it was on. First the seller's latest buyer-signed auth
+ * pays its worker tail from the hold (`attributeHeld`), when that credits a
+ * worker more than the settlement did: the seller may have closed at the
+ * reserve ceiling or on an older auth, or never closed at all. Then the rest
+ * goes to the remainder recipient (`releaseHeld`) once the held claim window
+ * has passed; a channel that ended without the pool's close starts that
+ * window with its first release. Each step is simulated before it is sent, so
+ * a step with nothing to do costs a read, not a transaction.
+ *
+ * Returns when to call again (ms since the epoch) while the window is open,
+ * or null once nothing is held.
+ */
+export async function settleEndedChannelHeld(
+  client: HeldReleaseClient,
+  signer: AbstractSigner,
+  channelsAddress: string,
+  channelId: string,
+  latestAuth: PoolTailAuth | null,
+  log: (line: string) => void,
+): Promise<number | null> {
+  const nothingHeld = async (): Promise<boolean> => (await client.heldUnattributedFrom(channelsAddress, channelId)).gross === 0n;
+  if (await nothingHeld()) return null;
+  const channel = `${channelId.slice(0, 18)}...`;
+  if (latestAuth && await client.attributeHeldWouldPay(channelsAddress, channelId, latestAuth)) {
+    const hash = await client.attributeHeldFrom(signer, channelsAddress, channelId, latestAuth);
+    log(`Paid the worker tail of the buyer's latest auth on colony pool channel ${channel} from what it held (tx ${hash.slice(0, 12)}...)`);
+    if (await nothingHeld()) return null;
+  }
+  const claimableUntil = await client.heldClaimableUntil(channelsAddress, channelId);
+  if (claimableUntil !== null) return Number(claimableUntil) * 1000 + HELD_RELEASE_MARGIN_MS;
+  const hash = await client.releaseHeldFrom(signer, channelsAddress, channelId);
+  if (await nothingHeld()) {
+    log(`Released what colony pool channel ${channel} held unattributed (tx ${hash.slice(0, 12)}...)`);
+    return null;
+  }
+  // That release started the claim window.
+  const releaseAt = await client.heldClaimableUntil(channelsAddress, channelId);
+  if (releaseAt === null) throw new Error(`colony pool channel ${channel} still holds USDC after a release`);
+  log(`Colony pool channel ${channel} holds USDC claimable by buyer-signed tails until ${new Date(Number(releaseAt) * 1000).toISOString()} (tx ${hash.slice(0, 12)}...)`);
+  return Number(releaseAt) * 1000 + HELD_RELEASE_MARGIN_MS;
+}

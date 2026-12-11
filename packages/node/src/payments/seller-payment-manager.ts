@@ -55,14 +55,21 @@ export interface SellerPaymentConfig {
   /** Serve channels whose buyer already requested close on-chain, risking uncollectible work. Default: false. */
   serveWhileClosePending?: boolean;
   /**
-   * Called when this seller stops tracking a channel it did not just close
-   * itself: the buyer withdrew it, or it was found ended or gone on-chain.
-   * `channelsAddress` is the AntseedChannels contract the channel was reserved
-   * on, which the registry may have replaced since. A call that throws or
-   * rejects is made again on later timeout checks, also after a restart, until
-   * one succeeds, so it must be safe to repeat.
+   * Called when this seller stops tracking a channel: it closed it, the buyer
+   * withdrew it, or it was found ended or gone on-chain. `channelsAddress` is
+   * the AntseedChannels contract the channel was reserved on, which the
+   * registry may have replaced since; `latestAuth` the buyer's latest auth
+   * this seller kept for it, when that carries a colony-pool worker tail. A
+   * call that throws or rejects is made again on later timeout checks, also
+   * after a restart, until one succeeds, so it must be safe to repeat. One
+   * that returns a time (ms since the epoch) is made again then, also after a
+   * restart, without counting as a failure.
    */
-  onChannelEnded?: (channelId: string, channelsAddress: string) => void | Promise<void>;
+  onChannelEnded?: (
+    channelId: string,
+    channelsAddress: string,
+    latestAuth: EndedChannelAuth | null,
+  ) => void | number | Promise<void | number>;
   /** Called when a buyer's opening reserve() fails on-chain, so a host can say so outside debug logs. */
   onReserveFailed?: (failure: ReserveFailure) => void;
   /**
@@ -73,6 +80,26 @@ export interface SellerPaymentConfig {
    * channel at the serious fee from the opening reserve.
    */
   readBuyerAvailableDeposit?: (buyerEvmAddr: string) => Promise<bigint>;
+}
+
+/** A buyer-signed SpendingAuth carrying a colony-pool worker tail (see `onChannelEnded`). */
+export interface EndedChannelAuth {
+  cumulativeAmount: bigint;
+  metadata: string;
+  signature: string;
+}
+
+/** The latest auth `channel` stored, when it carries a worker tail; null otherwise. */
+function storedWorkerTailAuth(channel: StoredChannel | null | undefined): EndedChannelAuth | null {
+  const signature = channel?.latestSpendingAuthSig;
+  const metadata = channel?.latestMetadata;
+  if (!channel || !signature || !metadata || !channel.authMax) return null;
+  try {
+    if (decodeWorkerTail(metadata) === null) return null;
+  } catch {
+    return null;
+  }
+  return { cumulativeAmount: BigInt(channel.authMax), metadata, signature };
 }
 
 /** A buyer's opening reserve() that failed: the buyer was not served on this channel. */
@@ -611,6 +638,16 @@ export class SellerPaymentManager {
     return null;
   }
 
+  /**
+   * Record the seller's own close of a channel. A colony pool keeps the
+   * channel's unattributed part claimable for a while after a close, so the
+   * listener still has its release to make.
+   */
+  private _recordClosed(channelId: string, amount: bigint): void {
+    const notice = this._endChannel(channelId, CHANNEL_STATUS.SETTLED, amount.toString());
+    if (notice) this._deliverChannelEnded(notice);
+  }
+
   /** Call the listener for a stored notice; the notice stays, to be tried again, until a call succeeds. */
   private _deliverChannelEnded(notice: EndedChannelNotice): void {
     const onChannelEnded = this._config.onChannelEnded;
@@ -636,7 +673,11 @@ export class SellerPaymentManager {
       await Promise.resolve();
       // A channel stored before its contract was recorded: the one in use now.
       const channelsAddress = notice.channelsAddress ?? (await this._resolvedAddresses).channels;
-      await onChannelEnded(channelId, channelsAddress);
+      const callAgainAt = await onChannelEnded(channelId, channelsAddress, storedWorkerTailAuth(this._channelStore.getChannel(channelId)));
+      if (typeof callAgainAt === 'number') {
+        if (this._channelEndedState !== 'stopped') this._channelStore.deferEndedChannelNotice(channelId, 0, callAgainAt);
+        return;
+      }
     } catch (err) {
       // Stopped meanwhile: the notice stays as stored, and the next start tries it again.
       if (this._channelEndedState === 'stopped') return;
@@ -1596,7 +1637,7 @@ export class SellerPaymentManager {
       debugWarn(`[SellerPayment] Failed to close one-off channel ${channelId.slice(0, 18)}...: ${this._formatError(closeResult.error)}`);
       return false;
     }
-    this._channelStore.updateChannelStatus(channelId, CHANNEL_STATUS.SETTLED, closeResult.amount.toString());
+    this._recordClosed(channelId, closeResult.amount);
     this._closeRetryCount.delete(channelId);
     this._forgetChannel(channelId, channel.peerId);
     return true;
@@ -2855,7 +2896,7 @@ export class SellerPaymentManager {
           () => this._channelsClient.close(this._signer, channelId, amount, metadata, sig),
         ));
       if (closeResult.closed) {
-        this._channelStore.updateChannelStatus(channelId, CHANNEL_STATUS.SETTLED, closeResult.amount.toString());
+        this._recordClosed(channelId, closeResult.amount);
         this._closeRetryCount.delete(channelId);
       } else {
         if (this._isRetryableTxSubmissionFailure(closeResult.error)) {
@@ -3101,7 +3142,7 @@ export class SellerPaymentManager {
       try {
         const state = classifyOnChainChannel(await this._channelsClient.getSession(channelId));
         if (state.status === CHANNEL_STATUS.SETTLED) {
-          this._channelStore.updateChannelStatus(channelId, CHANNEL_STATUS.SETTLED, state.channel.settled.toString());
+          this._recordClosed(channelId, state.channel.settled);
           this._timedOutCloseAttempts.delete(channelId);
           continue;
         }
@@ -3145,7 +3186,7 @@ export class SellerPaymentManager {
           () => this._channelsClient.close(this._signer, channelId, amount, metadata, sig),
         );
         if (closeResult.closed) {
-          this._channelStore.updateChannelStatus(channelId, CHANNEL_STATUS.SETTLED, closeResult.amount.toString());
+          this._recordClosed(channelId, closeResult.amount);
           this._timedOutCloseAttempts.delete(channelId);
           continue;
         }
@@ -3734,7 +3775,7 @@ export class SellerPaymentManager {
       });
     }
 
-    this._channelStore.updateChannelStatus(channelId, CHANNEL_STATUS.SETTLED, closeResult.amount.toString());
+    this._recordClosed(channelId, closeResult.amount);
     this._forgetChannel(channelId, buyerPeerId);
     debugLog(`[SellerPayment] Channel ${channelId.slice(0, 18)}... closed on buyer request (tx=${closeResult.txHash})`);
 
@@ -3872,7 +3913,7 @@ export class SellerPaymentManager {
         );
         return;
       }
-      this._channelStore.updateChannelStatus(channelId, CHANNEL_STATUS.SETTLED, closeResult.amount.toString());
+      this._recordClosed(channelId, closeResult.amount);
       debugLog(`[SellerPayment] Channel ${channelId.slice(0, 18)}... closed successfully after CloseRequested`);
     } else {
       // No voucher — seller can't claim anything. Clean up locally;

@@ -1,0 +1,139 @@
+import { createServer, type Server } from 'node:http';
+import type { AddressInfo } from 'node:net';
+import { Interface, Wallet } from 'ethers';
+import { afterEach, describe, expect, it, vi } from 'vitest';
+import { COLONY_POOL_ABI, ColonyPoolClient, type PoolTailAuth } from '../payments/evm/colony-pool-client.js';
+import { HELD_RELEASE_MARGIN_MS, settleEndedChannelHeld, type HeldReleaseClient } from './held-release.js';
+
+const CHANNELS = '0x' + '11'.repeat(20);
+const CHANNEL = '0x' + 'ab'.repeat(32);
+const AUTH: PoolTailAuth = { cumulativeAmount: 600_000n, metadata: '0x1234', signature: '0x' + '22'.repeat(65) };
+const RELEASE_AT = 1_900_000_000n;
+const signer = Wallet.createRandom();
+
+/** A pool that holds `held` for the channel, claimable until `claimableUntil` (null: releasable now). */
+function fakePool(state: { held: bigint; claimableUntil: bigint | null; tailPays?: boolean; releaseSchedules?: boolean }) {
+  const client = {
+    heldUnattributedFrom: vi.fn(async () => ({ gross: state.held, net: state.held })),
+    heldClaimableUntil: vi.fn(async () => state.claimableUntil),
+    attributeHeldWouldPay: vi.fn(async () => state.tailPays ?? false),
+    attributeHeldFrom: vi.fn(async () => {
+      state.held -= 100n;
+      state.tailPays = false;
+      return '0xattribute';
+    }),
+    releaseHeldFrom: vi.fn(async () => {
+      if (state.releaseSchedules) {
+        state.claimableUntil = RELEASE_AT;
+        state.releaseSchedules = false;
+      } else {
+        state.held = 0n;
+      }
+      return '0xrelease';
+    }),
+  } satisfies HeldReleaseClient;
+  return client;
+}
+
+describe('settleEndedChannelHeld', () => {
+  it('does nothing for a channel with nothing held', async () => {
+    const pool = fakePool({ held: 0n, claimableUntil: null });
+    expect(await settleEndedChannelHeld(pool, signer, CHANNELS, CHANNEL, AUTH, () => {})).toBeNull();
+    expect(pool.attributeHeldWouldPay).not.toHaveBeenCalled();
+    expect(pool.releaseHeldFrom).not.toHaveBeenCalled();
+  });
+
+  it('waits out the claim window a close started, sending nothing', async () => {
+    const pool = fakePool({ held: 500n, claimableUntil: RELEASE_AT });
+    expect(await settleEndedChannelHeld(pool, signer, CHANNELS, CHANNEL, null, () => {}))
+      .toBe(Number(RELEASE_AT) * 1000 + HELD_RELEASE_MARGIN_MS);
+    expect(pool.releaseHeldFrom).not.toHaveBeenCalled();
+    expect(pool.attributeHeldFrom).not.toHaveBeenCalled();
+  });
+
+  it('releases once the window has passed', async () => {
+    const pool = fakePool({ held: 500n, claimableUntil: null });
+    expect(await settleEndedChannelHeld(pool, signer, CHANNELS, CHANNEL, null, () => {})).toBeNull();
+    expect(pool.releaseHeldFrom).toHaveBeenCalledWith(signer, CHANNELS, CHANNEL);
+  });
+
+  it('starts the window for a channel that ended without the pool\'s close, then waits it out', async () => {
+    const pool = fakePool({ held: 500n, claimableUntil: null, releaseSchedules: true });
+    const lines: string[] = [];
+    expect(await settleEndedChannelHeld(pool, signer, CHANNELS, CHANNEL, null, (line) => lines.push(line)))
+      .toBe(Number(RELEASE_AT) * 1000 + HELD_RELEASE_MARGIN_MS);
+    expect(pool.releaseHeldFrom).toHaveBeenCalledOnce();
+    expect(lines.join('\n')).toMatch(/claimable by buyer-signed tails until 2030-/);
+  });
+
+  it('pays the latest auth\'s worker tail from the hold before waiting for the window', async () => {
+    const pool = fakePool({ held: 500n, claimableUntil: RELEASE_AT, tailPays: true });
+    expect(await settleEndedChannelHeld(pool, signer, CHANNELS, CHANNEL, AUTH, () => {}))
+      .toBe(Number(RELEASE_AT) * 1000 + HELD_RELEASE_MARGIN_MS);
+    expect(pool.attributeHeldFrom).toHaveBeenCalledWith(signer, CHANNELS, CHANNEL, AUTH);
+    expect(pool.releaseHeldFrom).not.toHaveBeenCalled();
+
+    // Called again once the window passed: the tail is paid, so only the release goes out.
+    pool.heldClaimableUntil.mockResolvedValue(null);
+    expect(await settleEndedChannelHeld(pool, signer, CHANNELS, CHANNEL, AUTH, () => {})).toBeNull();
+    expect(pool.attributeHeldFrom).toHaveBeenCalledOnce();
+    expect(pool.releaseHeldFrom).toHaveBeenCalledOnce();
+  });
+
+  it('sends no attribution a tail would not pay', async () => {
+    const pool = fakePool({ held: 500n, claimableUntil: RELEASE_AT, tailPays: false });
+    await settleEndedChannelHeld(pool, signer, CHANNELS, CHANNEL, AUTH, () => {});
+    expect(pool.attributeHeldWouldPay).toHaveBeenCalledWith(CHANNELS, CHANNEL, AUTH);
+    expect(pool.attributeHeldFrom).not.toHaveBeenCalled();
+  });
+});
+
+describe('ColonyPoolClient held claim reads', () => {
+  const servers: Server[] = [];
+  afterEach(() => { for (const server of servers.splice(0)) server.close(); });
+  const pool = new Interface(COLONY_POOL_ABI);
+
+  /** A JSON-RPC endpoint whose every eth_call reverts with `revertData` (or returns empty when null). */
+  async function rpc(revertData: string | null): Promise<string> {
+    const server = createServer((req, res) => {
+      let body = '';
+      req.on('data', (chunk) => { body += chunk; });
+      req.on('end', () => {
+        const parsed = JSON.parse(body) as { id: number; method: string } | Array<{ id: number; method: string }>;
+        const replies = [parsed].flat().map(({ id, method }) => {
+          if (method === 'eth_chainId') return { jsonrpc: '2.0', id, result: '0x7a69' };
+          if (method === 'eth_call' && revertData) return { jsonrpc: '2.0', id, error: { code: 3, message: 'execution reverted', data: revertData } };
+          return { jsonrpc: '2.0', id, result: '0x' };
+        });
+        res.setHeader('content-type', 'application/json');
+        res.end(JSON.stringify(Array.isArray(parsed) ? replies : replies[0]));
+      });
+    });
+    await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
+    servers.push(server);
+    return `http://127.0.0.1:${(server.address() as AddressInfo).port}`;
+  }
+
+  const client = (rpcUrl: string): ColonyPoolClient =>
+    new ColonyPoolClient({ rpcUrl, contractAddress: '0x' + '33'.repeat(20), evmChainId: 31337 });
+
+  it('reads the release time a still-claimable hold reverts with', async () => {
+    const url = await rpc(pool.encodeErrorResult('HeldStillClaimable', [RELEASE_AT]));
+    expect(await client(url).heldClaimableUntil(CHANNELS, CHANNEL)).toBe(RELEASE_AT);
+  });
+
+  it('reads a releasable hold as null', async () => {
+    expect(await client(await rpc(null)).heldClaimableUntil(CHANNELS, CHANNEL)).toBeNull();
+  });
+
+  it('throws on any other revert', async () => {
+    const url = await rpc(pool.encodeErrorResult('ChannelStillActive', []));
+    await expect(client(url).heldClaimableUntil(CHANNELS, CHANNEL)).rejects.toThrow();
+  });
+
+  it('reads a tail that pays nothing, or is not the buyer\'s, as not paying', async () => {
+    expect(await client(await rpc(pool.encodeErrorResult('NothingToClaim', []))).attributeHeldWouldPay(CHANNELS, CHANNEL, AUTH)).toBe(false);
+    expect(await client(await rpc(pool.encodeErrorResult('InvalidSignature', []))).attributeHeldWouldPay(CHANNELS, CHANNEL, AUTH)).toBe(false);
+    expect(await client(await rpc(null)).attributeHeldWouldPay(CHANNELS, CHANNEL, AUTH)).toBe(true);
+  });
+});

@@ -110,6 +110,7 @@ import { debugLog, debugWarn } from "./utils/debug.js";
 import { NodeWorkerE2EClient, type NodeWorkerE2EClientOptions } from "./colony-pool/client.js";
 import { WORKER_E2E_CAPABILITY, workerE2EProviderCapability } from "./colony-pool/worker-crypto.js";
 import { ColonyPoolClient } from "./payments/evm/colony-pool-client.js";
+import { settleEndedChannelHeld } from "./colony-pool/held-release.js";
 import { formatRpcErrorForLog } from "./payments/rpc-error-log.js";
 import { parsePublicAddress } from "./discovery/public-address.js";
 import { MAX_PEER_CAPABILITIES } from "./discovery/metadata-validator.js";
@@ -122,7 +123,7 @@ import { SellerPoolsClient } from "./payments/evm/seller-pools-client.js";
 import { FreeTierStakeResolver } from "./payments/free-tier-stake-resolver.js";
 import { encodeFreeTierDelegationsHeader, type FreeTierDelegation } from "./payments/free-tier-delegation.js";
 import { Contract as EthersContract, type AbstractProvider } from "ethers";
-import { SellerPaymentManager, type SellerPaymentConfig } from "./payments/seller-payment-manager.js";
+import { SellerPaymentManager, type EndedChannelAuth, type SellerPaymentConfig } from "./payments/seller-payment-manager.js";
 import { IdentityClient } from "./payments/evm/identity-client.js";
 import { SellerRequestHandler, assertSameNameUpstreamsAgree, assertSingleRoutingService } from "./seller-request-handler.js";
 import { ServicePerformanceTracker } from "./health/service-performance.js";
@@ -2029,15 +2030,18 @@ export class AntseedNode extends EventEmitter {
 
   /**
    * A colony pool contract holds what a channel settled without a worker
-   * attribution until the channel ends, and its own close releases that to
-   * the remainder recipient. A channel that ended another way (the buyer
-   * withdrew it) is released here, under the Channels contract it was on:
-   * the pool keeps holdings per Channels contract, and the registry may point
-   * at another by now. A failure rejects, so the payment manager keeps the
-   * channel's notice and calls this again; a release already made reads as
-   * nothing held.
+   * attribution, claimable by buyer-signed tails while the channel is open and
+   * for a claim window after it ended; then a release gives the rest to the
+   * remainder recipient. Here, for each channel this seller stopped tracking,
+   * the buyer's latest auth pays its worker tail from that hold if the
+   * settlement did not, and the rest is released once the window passed,
+   * under the Channels contract the channel was on: the pool keeps holdings
+   * per Channels contract, and the registry may point at another by now.
+   * Returns when to look again while the window is open. A failure rejects,
+   * so the payment manager keeps the channel's notice and calls this again; a
+   * release already made reads as nothing held.
    */
-  private async _releaseColonyPoolHeld(channelId: string, channelsAddress: string): Promise<void> {
+  private async _releaseColonyPoolHeld(channelId: string, channelsAddress: string, latestAuth: EndedChannelAuth | null): Promise<number | void> {
     const pool = this._config.sellerContract?.sellerContract;
     const payments = this._config.payments;
     if (!pool || !payments?.rpcUrl || !this._identity) return;
@@ -2048,9 +2052,8 @@ export class AntseedNode extends EventEmitter {
       contractAddress: pool,
       ...(payments.chainId ? { evmChainId: payments.chainId } : {}),
     });
-    if ((await client.heldUnattributedFrom(channelsAddress, channelId)).gross === 0n) return;
-    const hash = await client.releaseHeldFrom(this._identity.wallet, channelsAddress, channelId);
-    debugLog(`[Node] Released what colony pool channel ${channelId.slice(0, 18)}... held unattributed (tx ${hash.slice(0, 12)}...)`);
+    const callAgainAt = await settleEndedChannelHeld(client, this._identity.wallet, channelsAddress, channelId, latestAuth, (line) => debugLog(`[Node] ${line}`));
+    return callAgainAt ?? undefined;
   }
 
   /** Colony pool trust policy, the same for every buyer identity. */
@@ -2958,7 +2961,7 @@ export class AntseedNode extends EventEmitter {
         ...(payments.serveWhileClosePending !== undefined
           ? { serveWhileClosePending: payments.serveWhileClosePending }
           : {}),
-        onChannelEnded: (channelId, channelsAddress) => this._releaseColonyPoolHeld(channelId, channelsAddress),
+        onChannelEnded: (channelId, channelsAddress, latestAuth) => this._releaseColonyPoolHeld(channelId, channelsAddress, latestAuth),
         onReserveFailed: (failure) => this.emit('payment:reserve-failed', failure),
         ...(depositsClient
           ? { readBuyerAvailableDeposit: async (buyerEvmAddr: string) => (await depositsClient.getBuyerBalance(buyerEvmAddr)).available }
