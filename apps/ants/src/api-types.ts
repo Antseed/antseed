@@ -446,3 +446,77 @@ export interface StakeUsageRequest { side: 'seller' | 'buyer'; epochs: number; s
 /** Restake staker + seller usage (+ buyer usage when operator) rewards in one job; `targetAgentId` moves the new positions into that pool. */
 export interface CompoundRequest { includeBuyer?: boolean; epochs: number; targetAgentId?: number; stakeAgentId?: number; }
 export interface SubmitProofRequest { artifact: unknown; }
+
+/**
+ * One epoch of one emissions contract (`source`, lowercase): a colony pool
+ * keeps ANTS weights, pulled ANTS and claims per pair, since epoch N of one
+ * emissions contract has nothing to do with epoch N of another.
+ */
+export interface ColonyEpoch {
+  source: string;
+  epoch: number;
+}
+
+/**
+ * An epoch's seller emissions a colony pool can pull with
+ * claimEpochEmissions(source, epochs): from the registry's current emissions
+ * contract, or one it replaced that the pool earned under.
+ */
+export type ColonyEmissionsPull = ColonyEpoch;
+
+/** What AntseedColonyPool contracts owe this wallet as the payout address of one or more Macs. */
+export interface ColonyPoolsView {
+  pools: Array<{
+    address: string;
+    /** USDC base units. */
+    usdcOwed: string;
+    /** ANTS wei, from emissions already pulled into the pool. */
+    antsOwed: string;
+    /**
+     * The part of `antsOwed` the pool owes this wallet outright rather than by
+     * epoch (its operator fee, or the emissions of an epoch it credited no
+     * USDC in): claiming takes it with claimOwedAnts.
+     */
+    outrightAnts?: string;
+    /** Finished epochs with ANTS owed, each with its emissions contract (claimAnts(source, epochs)). */
+    antsEpochs: ColonyEpoch[];
+    /**
+     * Finished epochs whose emissions the pool hasn't pulled yet and whose pull
+     * brings this wallet ANTS, with the emissions contract each is pulled from:
+     * those it earned in, and those that credit it outright (it takes the
+     * pool's operator fee, or is the remainder recipient of an epoch nobody
+     * earned in). An epoch can come from more than one. Claiming pulls them first.
+     */
+    pulls: ColonyEmissionsPull[];
+    /**
+     * Macs linked to this wallet from this dashboard whose own ANTS (epochs
+     * outside what the link moved) are still theirs: claiming sends them here
+     * with claimAntsFor(worker, source, epochs). Counted in `antsOwed`.
+     */
+    workerAnts?: Array<{ worker: string; antsOwed: string; antsEpochs: ColonyEpoch[] }>;
+    /** Why this pool could not be read; its amounts are then zero and must not be claimed. */
+    error?: string;
+    /**
+     * Why its ANTS could not be read, when its USDC could: `usdcOwed` stands and can be claimed on
+     * its own, while the ANTS amounts are then zero and must not be claimed.
+     */
+    antsError?: string;
+    /** Linked through this dashboard (not configured), so it can be forgotten here. */
+    forgettable: boolean;
+  }>;
+}
+
+export interface ColonyPoolForgetRequest {
+  pool: string;
+}
+
+export interface ColonyPoolClaimRequest {
+  pool: string;
+  usdc: boolean;
+  ants: boolean;
+}
+
+export interface WorkerPayoutLinkRequest {
+  /** The `antseed-link:` code the Mac app copies. */
+  code: string;
+}

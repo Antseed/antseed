@@ -24,6 +24,7 @@ import {
   boundServiceMetadata,
 } from '@antseed/protocol/signatures';
 import type { SpendingAuthMessage, SpendingAuthMetadata } from '@antseed/protocol/signatures';
+import { decodeWorkerTail, MAX_WORKERS_PER_CHANNEL, withWorkerAttribution } from '@antseed/protocol/worker-attribution';
 import { debugLog, debugWarn } from './debug.js';
 import { peerIdToAddress, type PeerId } from '@antseed/protocol/peer-id';
 import type { SellerAddressResolver } from './seller-address-resolver.js';
@@ -37,6 +38,7 @@ import {
 import {
   estimateCostFromBytes,
   computeCostUsdc,
+  computeUsageCostUsdc,
   type ServicePricing,
 } from './pricing.js';
 import type { UnitBillingContext, UnitBillingModelV1, UnitBillingUnitV1, UnitBillingUsage } from '@antseed/protocol/billing';
@@ -44,6 +46,8 @@ import type { BillingRequestFacts } from './unit-billing.js';
 import { evaluateUnitBilling, unitUsageFromReport, validateUnitBillingUsage } from '@antseed/protocol/billing';
 import { isUnitBilledProtocol, nativeVideoUnitUsage } from './unit-billing.js';
 import { buyerFault, faultCodeOf } from './errors.js';
+import type { WorkerPaymentProof, WorkerUsage } from './worker-e2e.js';
+import { WorkerDeliveryTracker, type WorkerDelivery } from './worker-delivery-tracker.js';
 
 /** Default tolerance: accept seller claims up to 1.4x buyer's estimate. */
 const DEFAULT_COST_TOLERANCE = 1.4;
@@ -74,7 +78,8 @@ const MAX_REQUEST_BILLING_ENTRIES = 512;
 /** How long NeedAuth validation waits for the buyer's own response processing
  *  to record delivered unit usage before rejecting a positive claim. */
 const OBSERVED_UNIT_USAGE_WAIT_MS = 5_000;
-
+/** How long a NeedAuth for a colony-pool request waits for the buyer to verify the worker's sealed answer. */
+const WORKER_DELIVERY_WAIT_MS = 15_000;
 /**
  * Whole units of `unit` in `usage`, never negative. Speech billing reports no
  * `input_characters` for undelivered audio.
@@ -121,6 +126,49 @@ export interface BuyerPaymentConfig {
 }
 
 /** A wire cost that is a positive integer; malformed values are judged later, where they are caught. */
+/** Why a NeedAuth for a colony-pool request must not be signed, or null when it may be judged as usual. */
+function workerDeliveryProblem(
+  delivery: WorkerDelivery,
+  payload: NeedAuthPayload,
+  pricing: ServicePricing | null | undefined,
+  unitBilled: boolean,
+): string | null {
+  // Before anything is priced: a request sent free owes nothing, whatever the session's paid pricing says.
+  if (delivery.free && (hasPositiveCost(payload.lastRequestCost) || payload.billingUsage != null)) {
+    return 'it was sent as a free request, so its answer owes nothing';
+  }
+  if (delivery.state === 'pending') return 'the worker\'s answer was not verified in time';
+  if (delivery.state === 'failed' || !delivery.usage) return 'the worker\'s answer did not verify';
+  const usage = delivery.usage;
+  const input = BigInt(payload.inputTokens ?? '0');
+  const cached = BigInt(payload.cachedInputTokens ?? '0');
+  const output = BigInt(payload.outputTokens ?? '0');
+  // The fresh count the cost checks below price, derived the same way they derive it.
+  const fresh = payload.freshInputTokens != null
+    ? BigInt(payload.freshInputTokens)
+    : cached > 0n ? (input > cached ? input - cached : 0n) : input;
+  // The worker's counts are read as the seller bills them, where fresh is the input less its cache hits.
+  const authenticatedFresh = usage.inputTokens > usage.cachedInputTokens ? usage.inputTokens - usage.cachedInputTokens : 0n;
+  // Each priced component on its own: moving cached input to fresh (or
+  // inflating either) would raise the price without raising the total.
+  if (
+    input > usage.inputTokens || fresh > authenticatedFresh
+    || cached > usage.cachedInputTokens || output > usage.outputTokens
+  ) {
+    return `billed tokens (in=${input} fresh=${fresh} cached=${cached} out=${output}) exceed the worker's authenticated usage `
+      + `(in=${usage.inputTokens} fresh=${authenticatedFresh} cached=${usage.cachedInputTokens} out=${usage.outputTokens})`;
+  }
+  // A token-billed request's cost is capped by the authenticated usage itself, priced as the
+  // seller bills it, without the tolerance an estimate gets. Unit-billed costs are judged as usual.
+  if (pricing && !unitBilled && payload.lastRequestCost != null) {
+    const allowed = computeUsageCostUsdc(usage, pricing);
+    if (BigInt(payload.lastRequestCost) > allowed) {
+      return `billed cost ${payload.lastRequestCost} exceeds ${allowed} for the worker's authenticated usage`;
+    }
+  }
+  return null;
+}
+
 function hasPositiveCost(cost: string | undefined): boolean {
   try {
     return BigInt(cost ?? '0') > 0n;
@@ -256,6 +304,41 @@ interface PendingReserveAuthorization {
 type CommitOutcome = 'committed' | 'superseded' | 'retired';
 type DroppedCommit = Exclude<CommitOutcome, 'committed'>;
 
+/** requestId -> a verified worker answer's counted cost not yet credited to its worker, oldest first. */
+type WorkerCreditDue = Map<string, { worker: string; owed: bigint }>;
+/** Worker credit a signing step leaves owed, and the verified cost it was counted against: stored with the SpendingAuth. */
+type WorkerCreditState = { due: WorkerCreditDue; verifiedCost: bigint };
+
+/**
+ * StoredChannel.workerCreditDue for `state`, stored with the authorization
+ * signing `cumulative`. Kept for a colony pool (`workerSeller`) even when no
+ * worker is owed anything: a restart then still knows how much of the signed
+ * amount no verified cost has used. Null otherwise when nothing is owed.
+ */
+function encodeWorkerCredit({ due, verifiedCost }: WorkerCreditState, cumulative: bigint, workerSeller: boolean): string | null {
+  if (due.size === 0 && !workerSeller) return null;
+  return JSON.stringify({
+    verifiedCost: verifiedCost.toString(),
+    cumulative: cumulative.toString(),
+    due: [...due].map(([requestId, { worker, owed }]) => [requestId, worker, owed.toString()]),
+  });
+}
+
+/** The worker credit stored with a channel's SpendingAuth, with the amount it signed; null when there is none or it does not parse. */
+function decodeWorkerCredit(stored: string | null | undefined): (WorkerCreditState & { cumulative: bigint }) | null {
+  if (!stored) return null;
+  try {
+    const parsed = JSON.parse(stored) as { verifiedCost: string; cumulative: string; due: Array<[string, string, string]> };
+    const due: WorkerCreditDue = new Map();
+    for (const [requestId, worker, owed] of parsed.due) {
+      if (typeof requestId === 'string' && typeof worker === 'string' && BigInt(owed) > 0n) due.set(requestId, { worker, owed: BigInt(owed) });
+    }
+    return { due, verifiedCost: BigInt(parsed.verifiedCost), cumulative: BigInt(parsed.cumulative) };
+  } catch {
+    return null;
+  }
+}
+
 /**
  * One request's newly authorized spend, reported as it is signed.
  *
@@ -329,6 +412,13 @@ export class BuyerPaymentManager {
    *  Used in handleNeedAuth to validate cost with the correct pricing tier
    *  without trusting the seller's claim of which service was used. */
   private readonly _requestService = new RequestServiceTracker();
+  /** Colony-pool requests and their worker deliveries, for the node's lifetime (see WorkerDeliveryTracker). */
+  // A verified worker request is kept while it is still owed: recorded at a
+  // cost not counted yet, or counted with credit its worker has not been
+  // signed yet. An answer priced at zero owes nothing.
+  private readonly _workerDeliveries: WorkerDeliveryTracker = new WorkerDeliveryTracker((sellerPeerId: string, requestId: string): boolean =>
+    (this._requestLedgers.get(sellerPeerId)?.get(requestId)?.costUsdc ?? 0n) > 0n
+    || this._workerCreditDue.get(sellerPeerId)?.has(requestId) === true);
   /**
    * requestId -> trusted buyer-owned billing identity, request facts, and mode.
    *
@@ -350,6 +440,16 @@ export class BuyerPaymentManager {
    * entries, and the map is dropped with the seller's verified cost.
    */
   private readonly _requestLedgers = new Map<string, Map<string, DeliveredResponse>>();
+  /**
+   * sellerPeerId -> requestId -> the part of a verified worker answer's
+   * counted cost not yet credited to its worker in a signed SpendingAuth,
+   * oldest first. Every signed advance pays these down (_creditWorkers), so a
+   * worker is credited even when its answer's cost was counted without being
+   * signed at once (the reserve ceiling, a 402 reopen). Stored with each
+   * SpendingAuth that changes it, so a restart still pays it; dropped with
+   * the request records otherwise.
+   */
+  private readonly _workerCreditDue = new Map<string, WorkerCreditDue>();
   private readonly _observedUsageWaiters = new Map<string, Array<(usage: UnitBillingUsage | undefined) => void>>();
 
   /** sellerPeerId -> full pricing map (defaults + per-service overrides from peer metadata / 402) */
@@ -462,7 +562,10 @@ export class BuyerPaymentManager {
     const peerId = channel.peerId;
     const persistedCumulative = BigInt(channel.authMax);
     this._cumulativeAmount.set(peerId, persistedCumulative);
-    const metadata = this._sanitizeMetadata(this._channelStore.getChannelMetadata(channel));
+    const stored = this._channelStore.getChannelMetadata(channel);
+    // Worker attribution lives only in the signed metadata bytes, not in store columns.
+    const workers = channel.latestMetadata ? decodeWorkerTail(channel.latestMetadata) : null;
+    const metadata = this._sanitizeMetadata(workers ? { ...stored, workers } : stored);
     this._metadata.set(peerId, metadata);
     if (persistServiceMetadata && !this._disableMetadataV2Services) {
       this._persistServiceMetadata(channel.sessionId, metadata);
@@ -471,7 +574,19 @@ export class BuyerPaymentManager {
     // Without this, maxSignable = 0 + maxPerRequestUsdc after restart, permanently capping
     // the cumulative and causing non-monotonic SpendingAuth rejections on the seller.
     this._verifiedCost.set(peerId, persistedCumulative);
-    this._requestLedgers.delete(peerId);
+    this._dropRequestRecords(peerId);
+    // Worker credit still owed survives the restart with the verified cost it
+    // was counted against: a later signing pays it from what is signed past that.
+    // Stored with this authorization, that cost is restored even below it: the
+    // headroom signed ahead then still covers the next worker answer, instead
+    // of reading as used (the signed amount stays the floor of what is signed).
+    const credit = decodeWorkerCredit(channel.workerCreditDue);
+    if (credit) {
+      if (credit.due.size > 0) this._workerCreditDue.set(peerId, credit.due);
+      if (credit.cumulative === persistedCumulative || credit.verifiedCost > persistedCumulative) {
+        this._verifiedCost.set(peerId, credit.verifiedCost);
+      }
+    }
     // Stores predating browser recovery (including the current sqlite node
     // store) omit these optional fields. Preserve their historical default
     // ceiling instead of interpreting missing recovery state as a confirmed
@@ -560,6 +675,7 @@ export class BuyerPaymentManager {
       cumulativeVideoSeconds: current.cumulativeVideoSeconds ?? 0n,
       cumulativeInputCharacters: current.cumulativeInputCharacters ?? 0n,
       services: [],
+      ...(current.workers ? { workers: current.workers } : {}),
     };
   }
 
@@ -575,8 +691,257 @@ export class BuyerPaymentManager {
     );
   }
 
+  /** `metadata` with one counted response's service and usage, at `amount`. */
+  private _advanceByResponse(
+    metadata: SpendingAuthMetadata | undefined,
+    service: string | undefined,
+    usage: NonNullable<DeliveredResponse['usage']>,
+    amount: bigint,
+  ): SpendingAuthMetadata {
+    const images = countUnits(usage.unitUsage, 'output_images');
+    return this._advanceUsageMetadata(metadata, service, {
+      amount,
+      inputTokens: usage.inputTokens,
+      cachedInputTokens: usage.cachedInputTokens,
+      outputTokens: usage.outputTokens + images * OUTPUT_IMAGE_TOKEN_EQUIVALENT,
+      requests: 1n,
+      outputImages: images,
+      videoGenerations: countUnits(usage.unitUsage, 'video_generations'),
+      videoSeconds: countUnits(usage.unitUsage, 'video_seconds'),
+      inputCharacters: countUnits(usage.unitUsage, 'input_characters'),
+    });
+  }
+
+  /**
+   * `metadata` with the worker credit a SpendingAuth signing `signedDelta`
+   * more pays, once the verified worker answers it counts (`counted`, with
+   * their cost) join what the seller's workers are still owed; oldest first.
+   * The advance may also pay the seller's own requests, so a worker is
+   * credited at most its answers' counted cost, and never more than is signed.
+   *
+   * With `signedCumulative` (the amount the SpendingAuth signs), signed money
+   * no counted cost has used yet (headroom a seller prompt or a top-up signed
+   * ahead) pays workers too, even when the amount does not grow: the auth is
+   * re-signed at the same amount with the worker in its tail. What is
+   * allocated is every cost counted before this auth, less what workers are
+   * still owed, so attribution never exceeds the signed amount.
+   *
+   * Commit the returned `due` (_commitWorkerCredit) once the SpendingAuth is.
+   */
+  private _creditWorkers(
+    sellerPeerId: string,
+    metadata: SpendingAuthMetadata,
+    signedDelta: bigint,
+    counted: Iterable<readonly [string, bigint]> = [],
+    signedCumulative?: bigint,
+  ): { metadata: SpendingAuthMetadata; due: WorkerCreditDue } {
+    const owedBefore = [...this._workerCreditDue.get(sellerPeerId)?.values() ?? []].reduce((sum, { owed }) => sum + owed, 0n);
+    const allocated = (this._verifiedCost.get(sellerPeerId) ?? 0n) - owedBefore;
+    const headroom = signedCumulative !== undefined ? signedCumulative - allocated : 0n;
+    const due: WorkerCreditDue = new Map(this._workerCreditDue.get(sellerPeerId));
+    for (const [requestId, cost] of counted) {
+      // Only the seller the request went to, and only for an answer that verified.
+      const worker = cost > 0n ? this._workerDeliveries.verifiedWorker(requestId, sellerPeerId) : undefined;
+      if (worker) due.set(requestId, { worker, owed: (due.get(requestId)?.owed ?? 0n) + cost });
+    }
+    let workers = metadata.workers;
+    let left = headroom > signedDelta ? headroom : signedDelta;
+    for (const [requestId, { worker, owed }] of due) {
+      if (left <= 0n) break;
+      const paid = owed < left ? owed : left;
+      workers = withWorkerAttribution(workers, worker, paid);
+      left -= paid;
+      if (paid === owed) due.delete(requestId);
+      else due.set(requestId, { worker, owed: owed - paid });
+    }
+    return { metadata: workers === metadata.workers ? metadata : { ...metadata, workers }, due };
+  }
+
+  /**
+   * The amount to sign for `proposed` when the auth carries new worker credit
+   * (`hasNewCredit`) but would not advance past `previous`: one base unit
+   * higher while the reserve allows, so the pool can settle the credit
+   * mid-channel even when it already settled that headroom (AntseedChannels
+   * never re-settles an amount already settled). At the reserve ceiling the
+   * auth is re-signed at the same amount: the pool pays a tail signed at the
+   * settled amount from what it holds when the seller closes or tops up with
+   * it (AntseedColonyPool._attribute).
+   */
+  private _amountWithWorkerCredit(sellerPeerId: string, previous: bigint, proposed: bigint, hasNewCredit: boolean): bigint {
+    return hasNewCredit && proposed === previous && proposed < this._settleableCeiling(sellerPeerId) ? proposed + 1n : proposed;
+  }
+
+  /** Keep `due` as the seller's worker credit still owed, and retire the worker requests now paid. */
+  private _commitWorkerCredit(sellerPeerId: string, due: WorkerCreditDue, counted: Iterable<readonly [string, bigint]> = []): void {
+    const before = [...this._workerCreditDue.get(sellerPeerId)?.keys() ?? []];
+    if (due.size > 0) this._workerCreditDue.set(sellerPeerId, due);
+    else this._workerCreditDue.delete(sellerPeerId);
+    for (const requestId of before) this._retireWorkerDeliveryIfPaid(sellerPeerId, requestId);
+    for (const [requestId] of counted) this._retireWorkerDeliveryIfPaid(sellerPeerId, requestId);
+  }
+
+  /** StoredChannel.workerCreditDue for `state` on the authorization signing `cumulative` (see encodeWorkerCredit). */
+  private _encodeWorkerCredit(sellerPeerId: string, state: WorkerCreditState, cumulative: bigint): string | null {
+    return encodeWorkerCredit(state, cumulative, this.isWorkerSeller(sellerPeerId));
+  }
+
+  /** Forget what the seller can still charge for, and its workers' credit still owed: its verified cost was reset. */
+  private _dropRequestRecords(sellerPeerId: string): void {
+    this._requestLedgers.delete(sellerPeerId);
+    this._workerCreditDue.delete(sellerPeerId);
+  }
+
+  /**
+   * The latest SpendingAuth signed on the seller's active channel, with its
+   * metadata (worker attribution included): a colony-pool request carries it
+   * so its worker can check its earlier answers were paid. Null before any.
+   */
+  latestSpendingAuth(sellerPeerId: string): (WorkerPaymentProof & { channelId: string }) | null {
+    const session = this.getActiveSession(sellerPeerId);
+    if (!session?.latestSpendingAuthSig || !session.latestMetadata) return null;
+    return { channelId: session.sessionId, cumulativeAmount: session.authMax, metadata: session.latestMetadata, signature: session.latestSpendingAuthSig };
+  }
+
+  /**
+   * Which of `assigned` (in order) a new paid request to the seller may be
+   * encrypted for, so every worker that could answer it can be credited: a
+   * channel's attribution names at most MAX_WORKERS_PER_CHANNEL workers.
+   * Workers it already credits, or that requests still outstanding may
+   * credit, take no new slot; new ones fill what is left. Callers record the
+   * request (recordWorkerAttribution) before anything else runs, so
+   * concurrent requests see each other's reservations.
+   */
+  creditableWorkers(sellerPeerId: string, assigned: readonly string[]): string[] {
+    const known = this._workerDeliveries.reservedWorkers(sellerPeerId);
+    if (this.getActiveSession(sellerPeerId)) {
+      for (const entry of this._metadata.get(sellerPeerId)?.workers ?? []) known.add(entry.worker.toLowerCase());
+      // Credit still owed (kept across a restart, where no delivery record names its worker).
+      for (const { worker } of this._workerCreditDue.get(sellerPeerId)?.values() ?? []) known.add(worker.toLowerCase());
+    }
+    let slots = MAX_WORKERS_PER_CHANNEL - known.size;
+    return assigned.filter((worker) => {
+      if (known.has(worker.toLowerCase())) return true;
+      if (slots <= 0) return false;
+      slots--;
+      return true;
+    });
+  }
+
+  /**
+   * Whether the live channel already credits as many workers as one channel
+   * can, with no request on it still outstanding: then no other worker can be
+   * paid on it, and only a new channel can take one (the old one is closed
+   * first, so the workers it credits are settled with it).
+   */
+  workerSlotsFull(sellerPeerId: string): boolean {
+    if (!this.getActiveSession(sellerPeerId)) return false;
+    // A request still running, or a verified answer not yet counted or credited, is paid on this
+    // channel first. With none, no reservation holds a slot, so creditableWorkers sees the same slots.
+    if (this._workerDeliveries.hasOutstanding(sellerPeerId) || this._workerCreditDue.get(sellerPeerId)?.size) return false;
+    return (this._metadata.get(sellerPeerId)?.workers?.length ?? 0) >= MAX_WORKERS_PER_CHANNEL;
+  }
+
+  /**
+   * A request was encrypted for these pool workers. Its signed amount is
+   * attributed to the one whose sealed answer verifies (recordWorkerDelivery):
+   * only a recipient can decrypt it, and each answers under its own key.
+   */
+  recordWorkerAttribution(sellerPeerId: string, requestId: string, workers: string | readonly string[], free = false): void {
+    this._workerDeliveries.recordAttribution(sellerPeerId, requestId, workers, free);
+  }
+
+  /** Retire a verified worker request once it is counted and its worker credited in full. */
+  private _retireWorkerDeliveryIfPaid(sellerPeerId: string, requestId: string | undefined): void {
+    if (requestId == null) return;
+    if (
+      this._workerDeliveries.verifiedWorker(requestId, sellerPeerId)
+      && !this._requestLedgers.get(sellerPeerId)?.has(requestId)
+      && !this._workerCreditDue.get(sellerPeerId)?.has(requestId)
+    ) {
+      this._workerDeliveries.retire(sellerPeerId, requestId);
+    }
+  }
+
+  /**
+   * The seller announces colony-pool workers. From now on a delivered cost it
+   * claims is paid only for a request the buyer sent it: a worker request
+   * (judged by its verified answer) or one tracked with trackPoolSellerRequest.
+   * A claim naming no request, or one the buyer never sent, is refused, so a
+   * pool cannot turn a failed worker answer into an ordinary claim by
+   * changing or dropping its request ID.
+   */
+  markWorkerSeller(sellerPeerId: string): void {
+    this._workerDeliveries.markSeller(sellerPeerId);
+  }
+
+  /** Whether the seller announced colony-pool workers to this node: it stays subject to the pool payment checks. */
+  isWorkerSeller(sellerPeerId: string): boolean {
+    return this._workerDeliveries.isWorkerSeller(sellerPeerId);
+  }
+
+  /** The buyer sent a pool seller a request that is not encrypted to a worker (an ordinary provider of that seller). */
+  trackPoolSellerRequest(sellerPeerId: string, requestId: string): void {
+    this._workerDeliveries.trackPoolSellerRequest(sellerPeerId, requestId);
+  }
+
+  /**
+   * The buyer checked the worker's sealed answer to a pool request: `usage` is
+   * what the answering `worker` authenticated, or null when the answer did not
+   * verify (or never came). A NeedAuth for the request is signed only after a
+   * verified answer, only for the tokens that worker reported, and only that
+   * worker is credited. An answer from a worker the request was not encrypted
+   * for (or, with several recipients, an unnamed one) counts as failed.
+   */
+  recordWorkerDelivery(sellerPeerId: string, requestId: string, usage: WorkerUsage | null, worker?: string | null): void {
+    this._workerDeliveries.recordDelivery(sellerPeerId, requestId, usage, worker);
+    this._priceFromWorkerUsage(sellerPeerId, requestId);
+  }
+
+  /**
+   * Whether an open ledger record may be paid through another request's
+   * signing (post-response or catch-up). A worker request is paid only once
+   * its answer verified, so one still pending, failed, sent free or evicted
+   * unpaid (forgotten) is not: its cost would reach the pool without the
+   * worker's authenticated usage or attribution.
+   */
+  private _ledgerRecordPayable(sellerPeerId: string, requestId: string, record: DeliveredResponse): boolean {
+    if (record.cutOff) return false;
+    if (this._workerDeliveries.isForgotten(sellerPeerId, requestId)) return false;
+    const delivery = this._workerDeliveries.get(sellerPeerId, requestId);
+    if (!delivery) return true;
+    return delivery.state === 'verified' && !delivery.free && Boolean(delivery.usage);
+  }
+
+  /**
+   * A verified worker answer is owed what the worker authenticated, never the
+   * buyer's estimate from the response it parsed: its ledger record is priced
+   * (and its usage set) from the authenticated usage, at the request's own
+   * pricing and by the rule its seller bills by (computeUsageCostUsdc), cached
+   * input included. An answer that authenticated no usage owes nothing.
+   */
+  private _priceFromWorkerUsage(sellerPeerId: string, requestId: string): void {
+    const record = this._requestLedgers.get(sellerPeerId)?.get(requestId);
+    const delivery = this._workerDeliveries.get(sellerPeerId, requestId);
+    // Unit-billed answers are judged by their unit usage, as any other.
+    if (!record || record.cutOff || record.costCounted || record.usage?.unitUsage || !delivery?.usage
+      || delivery.state !== 'verified') return;
+    const usage = delivery.usage;
+    const pricing = this.getRequestBilling(requestId)?.tokenPricing ?? this.getSessionPricing(sellerPeerId, record.service);
+    const authenticated = pricing
+      ? computeUsageCostUsdc(usage, pricing)
+      : usage.inputTokens + usage.outputTokens + usage.cachedInputTokens > 0n ? record.costUsdc : 0n;
+    record.costUsdc = authenticated < record.costUsdc ? authenticated : record.costUsdc;
+    record.usage = { inputTokens: usage.inputTokens, cachedInputTokens: usage.cachedInputTokens, outputTokens: usage.outputTokens };
+  }
+
   private _getCeiling(sellerPeerId: string): bigint {
     return this._currentReserveCeiling.get(sellerPeerId) ?? this._config.maxReserveAmountUsdc;
+  }
+
+  /** The most the pool can settle on the channel now: while a top-up is pending, only the deposit already locked. */
+  private _settleableCeiling(sellerPeerId: string): bigint {
+    const pending = this._pendingReserveAuth.get(sellerPeerId);
+    return pending ? pending.confirmedAmount : this._getCeiling(sellerPeerId);
   }
 
   /** Clean up all in-memory state for a seller when the session ends. */
@@ -585,7 +950,7 @@ export class BuyerPaymentManager {
     this._sellerAccepted.delete(sellerPeerId);
     this._metadata.delete(sellerPeerId);
     this._verifiedCost.delete(sellerPeerId);
-    this._requestLedgers.delete(sellerPeerId);
+    this._dropRequestRecords(sellerPeerId);
     this._sessionPricing.delete(sellerPeerId);
     this._currentReserveCeiling.delete(sellerPeerId);
     this._initialReserveAmount.delete(sellerPeerId);
@@ -595,6 +960,10 @@ export class BuyerPaymentManager {
     this._rejectedPeers.delete(sellerPeerId);
     this._responseTokenTotals.delete(sellerPeerId);
     this._clearRequestBillingForSeller(sellerPeerId);
+    // Worker delivery state outlives the session: a NeedAuth names a request,
+    // and a forgotten worker request must stay refused on the next channel too.
+    // Answered ones lost their records above, so they free their worker slots.
+    this._workerDeliveries.retireAnswered(sellerPeerId);
   }
 
   getActiveSession(sellerPeerId: string): StoredChannel | null {
@@ -763,21 +1132,35 @@ export class BuyerPaymentManager {
       return { sessionId: session.sessionId, topUp: extendNeedsTopUp };
     }
 
-    const currentMeta = this._sanitizeMetadata(this._metadata.get(sellerPeerId));
+    // The responses reopening counted are paid by this advance, and their
+    // workers are credited from it and from headroom signed before it (as
+    // every other signing step does): the catch-up target can count answers
+    // whose NeedAuths were missed, which that headroom already covers. Their
+    // records leave the ledger below, so their usage is signed here, each under
+    // its own service, as post-response signing does: nothing signs it later.
+    const counted = reopened.counted.map(([id, record]) => [id, record.costUsdc] as const);
+    let usageMeta = this._sanitizeMetadata(this._metadata.get(sellerPeerId));
+    for (const [, { costUsdc, service, usage }] of reopened.counted) {
+      if (usage) usageMeta = this._advanceByResponse(usageMeta, service, usage, costUsdc);
+    }
+    const credit = this._creditWorkers(sellerPeerId, usageMeta, nextCumulative - currentCumulative, counted, nextCumulative);
     const spendingAuth = await this._commitUpdatedSpendingAuth(
       session,
       sellerPeerId,
       nextCumulative,
-      currentMeta,
+      credit.metadata,
+      { due: credit.due, verifiedCost: reopened.verifiedCost },
     );
     if (spendingAuth === 'retired') throw writeDropped(sellerPeerId);
     // A SpendingAuth committed while this one was signed already signed past the target.
     if (spendingAuth === 'superseded') return { sessionId: session.sessionId, topUp: extendNeedsTopUp };
+    this._metadata.set(sellerPeerId, credit.metadata);
     // Reopening counted these responses toward verified cost, each whole:
     // counting one again later would count it twice. A response recorded
     // while this was signed was not counted, and stays owed.
     const ledger = this._requestLedgers.get(sellerPeerId);
     for (const [countedId, record] of reopened.counted) if (ledger?.get(countedId) === record) ledger.delete(countedId);
+    this._commitWorkerCredit(sellerPeerId, credit.due, counted);
     this._verifiedCost.set(sellerPeerId, reopened.verifiedCost);
     this._reportSpend({
       sellerPeerId,
@@ -802,9 +1185,19 @@ export class BuyerPaymentManager {
    * `includeAuth: false` to send a bare request and let the seller close using
    * whatever auth it already holds.
    */
-  async buildCloseChannelRequest(
+  buildCloseChannelRequest(
     sellerPeerId: string,
-    { includeAuth = true, maxCumulative }: { includeAuth?: boolean; maxCumulative?: bigint } = {},
+    options: { includeAuth?: boolean; maxCumulative?: bigint } = {},
+  ): Promise<CloseChannelRequestPayload> {
+    // Under the seller lock, like every other signing step: a worker credit committed while the
+    // close is signed (at the same amount, at the reserve ceiling) would otherwise be overwritten
+    // by this older tail, and a declined close would leave that older proof as the latest.
+    return this._withSellerLock(sellerPeerId, () => this._buildCloseChannelRequest(sellerPeerId, options));
+  }
+
+  private async _buildCloseChannelRequest(
+    sellerPeerId: string,
+    { includeAuth = true, maxCumulative }: { includeAuth?: boolean; maxCumulative?: bigint },
   ): Promise<CloseChannelRequestPayload> {
     const session = this.getActiveSession(sellerPeerId);
     if (!session) {
@@ -821,7 +1214,10 @@ export class BuyerPaymentManager {
       return { version: 1, channelId: session.sessionId };
     }
 
-    const currentMeta = this._sanitizeMetadata(this._metadata.get(sellerPeerId));
+    // Worker credit still owed rides the close from signed headroom: the pool
+    // pays a tail signed at the settled amount from what it holds.
+    const credit = this._creditWorkers(sellerPeerId, this._sanitizeMetadata(this._metadata.get(sellerPeerId)), 0n, [], cumulativeAmount);
+    const currentMeta = credit.metadata;
     const metadataHash = computeMetadataHash(currentMeta);
     const metadataMsg: SpendingAuthMessage = {
       channelId: session.sessionId,
@@ -845,9 +1241,14 @@ export class BuyerPaymentManager {
         latestBuyerSig: spendingAuthSig,
         latestSpendingAuthSig: spendingAuthSig,
         latestMetadata: encodedMetadata,
+        workerCreditDue: this._encodeWorkerCredit(sellerPeerId, { due: credit.due, verifiedCost: this._verifiedCost.get(sellerPeerId) ?? 0n }, cumulativeAmount),
         updatedAt: Date.now(),
       }, currentMeta) === 'committed';
     if (!live) throw writeDropped(sellerPeerId);
+    if (!capped && credit.metadata.workers !== this._metadata.get(sellerPeerId)?.workers) {
+      this._metadata.set(sellerPeerId, currentMeta);
+      this._commitWorkerCredit(sellerPeerId, credit.due);
+    }
 
     return {
       version: 1,
@@ -1019,7 +1420,7 @@ export class BuyerPaymentManager {
     let nextVerifiedCost = verifiedCost;
     for (const [requestId, record] of this._requestLedgers.get(sellerPeerId) ?? []) {
       if (nextVerifiedCost >= cap) break;
-      if (record.cutOff || record.costUsdc <= 0n) continue;
+      if (record.costUsdc <= 0n || !this._ledgerRecordPayable(sellerPeerId, requestId, record)) continue;
       nextVerifiedCost += record.costUsdc;
       counted.push([requestId, record]);
     }
@@ -1170,12 +1571,14 @@ export class BuyerPaymentManager {
     sellerPeerId: string,
     cumulativeAmount: bigint,
     metadata: SpendingAuthMetadata,
+    workerCredit?: WorkerCreditState,
   ): Promise<SpendingAuthPayload | DroppedCommit> {
     const sanitizedMetadata = this._sanitizeMetadata(metadata);
     const spendingAuth = await this._signAndCommitSpendingAuth(
       session,
       cumulativeAmount,
       sanitizedMetadata,
+      workerCredit,
     );
     if (typeof spendingAuth === 'string') return spendingAuth;
 
@@ -1183,11 +1586,15 @@ export class BuyerPaymentManager {
     return spendingAuth;
   }
 
-  /** See `_commitLive` for a dropped commit. */
+  /**
+   * See `_commitLive` for a dropped commit. `workerCredit`, when the signing
+   * step changes it, is stored in the same write as the authorization.
+   */
   private async _signAndCommitSpendingAuth(
     channel: StoredChannel,
     cumulativeAmount: bigint,
     metadata: SpendingAuthMetadata,
+    workerCredit?: WorkerCreditState,
   ): Promise<SpendingAuthPayload | DroppedCommit> {
     const sanitizedMetadata = this._sanitizeMetadata(metadata);
     const metadataHash = computeMetadataHash(sanitizedMetadata);
@@ -1204,6 +1611,7 @@ export class BuyerPaymentManager {
       latestBuyerSig: spendingAuthSig,
       latestSpendingAuthSig: spendingAuthSig,
       latestMetadata: encodedMetadata,
+      ...(workerCredit ? { workerCreditDue: this._encodeWorkerCredit(channel.peerId, workerCredit, cumulativeAmount) } : {}),
       updatedAt: Date.now(),
     }, sanitizedMetadata);
     if (outcome !== 'committed') return outcome;
@@ -1295,7 +1703,7 @@ export class BuyerPaymentManager {
     this._cumulativeAmount.set(sellerPeerId, 0n);
     this._metadata.set(sellerPeerId, initialMetadata);
     this._verifiedCost.set(sellerPeerId, 0n);
-    this._requestLedgers.delete(sellerPeerId);
+    this._dropRequestRecords(sellerPeerId);
     this._currentReserveCeiling.set(sellerPeerId, 0n);
     this._initialReserveAmount.set(sellerPeerId, maxAmount);
     this._reserveSalt.set(sellerPeerId, salt);
@@ -1609,8 +2017,20 @@ export class BuyerPaymentManager {
     let ledger = this._requestLedgers.get(sellerPeerId);
     if (!ledger) this._requestLedgers.set(sellerPeerId, ledger = new Map());
     // Bounded like request billing: forgetting a request only ever pays the seller less.
-    if (ledger.size >= MAX_REQUEST_BILLING_ENTRIES && !ledger.has(requestId)) ledger.delete(ledger.keys().next().value!);
-    ledger.set(requestId, delivered);
+    // A verified worker answer not yet counted is kept, since forgetting it would
+    // also lose its worker's credit; those are bounded by the delivery tracker,
+    // which refuses new worker requests to a seller with too many unpaid.
+    if (ledger.size >= MAX_REQUEST_BILLING_ENTRIES && !ledger.has(requestId)) {
+      for (const [id, record] of ledger) {
+        if (record.cutOff || record.costUsdc <= 0n || !this._workerDeliveries.verifiedWorker(id, sellerPeerId)) {
+          ledger.delete(id);
+          break;
+        }
+      }
+    }
+    // A worker request evicted unpaid is never paid: its late answer owes nothing.
+    ledger.set(requestId, this._workerDeliveries.isForgotten(sellerPeerId, requestId) ? { ...delivered, costUsdc: 0n } : { ...delivered });
+    this._priceFromWorkerUsage(sellerPeerId, requestId);
   }
 
   /**
@@ -1679,8 +2099,34 @@ export class BuyerPaymentManager {
 
   private async _signPerRequestAuth(
     sellerPeerId: string,
-    responseStats: PerRequestResponseStats,
+    stats: PerRequestResponseStats,
   ): Promise<PerRequestAuthResult> {
+    const workerDelivery = this._workerDeliveries.get(sellerPeerId, stats.requestId);
+    if (
+      this._workerDeliveries.isForgotten(sellerPeerId, stats.requestId)
+      || this._workerDeliveries.isUntrackedPoolSellerClaim(sellerPeerId, stats.requestId, workerDelivery)
+      || (workerDelivery && (workerDelivery.state !== 'verified' || !workerDelivery.usage))
+    ) {
+      throw buyerFault(
+        `[BuyerPayment] Request ${stats.requestId} to a colony-pool worker has no verified answer to pay for`,
+        'buyer-session-state',
+      );
+    }
+    if (workerDelivery?.free) {
+      throw buyerFault(
+        `[BuyerPayment] Request ${stats.requestId} to a colony-pool worker was sent free: its answer owes nothing`,
+        'buyer-session-state',
+      );
+    }
+    // A colony-pool request is priced from the usage the worker authenticated, not reported counts.
+    const responseStats: PerRequestResponseStats = workerDelivery?.usage
+      ? {
+        ...stats,
+        reportedInputTokens: workerDelivery.usage.inputTokens,
+        reportedCachedInputTokens: workerDelivery.usage.cachedInputTokens,
+        reportedOutputTokens: workerDelivery.usage.outputTokens,
+      }
+      : stats;
     const session = this.getActiveSession(sellerPeerId);
     if (!session) {
       throw buyerFault(
@@ -1692,7 +2138,9 @@ export class BuyerPaymentManager {
     // Prefer reported token counts (from seller headers or buyer's parsed response usage)
     // over byte-based estimation. Byte estimation inflates tokens due to JSON/SSE overhead.
     // Also treat seller-claimed cost of 0 as authoritative — don't fall back to byte estimation.
-    const hasReportedTokens = (responseStats.reportedInputTokens != null && responseStats.reportedInputTokens > 0n) ||
+    // A worker's authenticated usage is the count, even when it is zero.
+    const workerUsage = workerDelivery?.usage;
+    const hasReportedTokens = workerUsage != null || (responseStats.reportedInputTokens != null && responseStats.reportedInputTokens > 0n) ||
       (responseStats.reportedOutputTokens != null && responseStats.reportedOutputTokens > 0n) ||
       (responseStats.sellerClaimedCost != null && responseStats.sellerClaimedCost === 0n);
 
@@ -1736,7 +2184,9 @@ export class BuyerPaymentManager {
         ? BigInt(Math.max(0, Number(estimatedInputTokens) - Number(cachedInputTokens)))
         : estimatedInputTokens;
       // Compute cost from reported tokens using service-specific pricing
-      const pricing = this.getSessionPricing(sellerPeerId, responseStats.service);
+      // (a worker's at the request's own pricing, as NeedAuth checks it).
+      const pricing = (workerUsage ? requestBilling?.tokenPricing : undefined)
+        ?? this.getSessionPricing(sellerPeerId, responseStats.service);
       if (pricing) {
         const cost = computeCostUsdc(Number(freshInputTokens), Number(estimatedOutputTokens), pricing, Number(cachedInputTokens));
         buyerEstimatedRequestCost = cost;
@@ -1817,7 +2267,7 @@ export class BuyerPaymentManager {
     // paid only through its NeedAuth. A response with no request ID cannot be
     // recorded, and is paid as reported.
     const ledger = this._requestLedgers.get(sellerPeerId);
-    const counted = [...ledger ?? []].filter(([, record]) => !record.cutOff);
+    const counted = [...ledger ?? []].filter(([requestId, record]) => this._ledgerRecordPayable(sellerPeerId, requestId, record));
     const alreadyCounted = responseStats.requestId != null && !counted.some(([requestId]) => requestId === responseStats.requestId);
     const reportedCost = responseStats.requestId != null ? 0n : acceptedCost;
     acceptedCost = reportedCost;
@@ -1845,21 +2295,10 @@ export class BuyerPaymentManager {
     let othersAmount = 0n;
     for (const [requestId, { costUsdc, service, usage }] of counted) {
       if (requestId === responseStats.requestId || !usage) continue;
-      const images = countUnits(usage.unitUsage, 'output_images');
-      otherMeta = this._advanceUsageMetadata(otherMeta, service, {
-        amount: costUsdc,
-        inputTokens: usage.inputTokens,
-        cachedInputTokens: usage.cachedInputTokens,
-        outputTokens: usage.outputTokens + images * OUTPUT_IMAGE_TOKEN_EQUIVALENT,
-        requests: 1n,
-        outputImages: images,
-        videoGenerations: countUnits(usage.unitUsage, 'video_generations'),
-        videoSeconds: countUnits(usage.unitUsage, 'video_seconds'),
-        inputCharacters: countUnits(usage.unitUsage, 'input_characters'),
-      });
+      otherMeta = this._advanceByResponse(otherMeta, service, usage, costUsdc);
       othersAmount += costUsdc;
     }
-    const newMeta = this._advanceUsageMetadata(
+    const usageMeta = this._advanceUsageMetadata(
       otherMeta,
       responseStats.service,
       {
@@ -1879,6 +2318,12 @@ export class BuyerPaymentManager {
         amount: (signedDelta > acceptedCost ? signedDelta : acceptedCost) - othersAmount,
       },
     );
+    // The verified worker answers counted here are credited to their workers,
+    // from headroom already signed too (see _amountWithWorkerCredit).
+    const countedCosts = counted.map(([requestId, record]) => [requestId, record.costUsdc] as const);
+    const credit = this._creditWorkers(sellerPeerId, usageMeta, signedDelta, countedCosts, newAmount);
+    newAmount = this._amountWithWorkerCredit(sellerPeerId, prevAmount, newAmount, credit.metadata !== usageMeta);
+    const newMeta = credit.metadata;
     debugLog(
       `[BuyerPayment] signPerRequestAuth #${newMeta.cumulativeRequestCount}: ` +
       `thisReq in=${estimatedInputTokens} out=${estimatedOutputTokens} | ` +
@@ -1907,6 +2352,7 @@ export class BuyerPaymentManager {
       latestBuyerSig: spendingAuthSig,
       latestSpendingAuthSig: spendingAuthSig,
       latestMetadata: encodedMetadata,
+      workerCreditDue: this._encodeWorkerCredit(sellerPeerId, { due: credit.due, verifiedCost: nextVerifiedCost }, newAmount),
       updatedAt: Date.now(),
     }, newMeta);
     if (outcome !== 'committed') throw writeDropped(sellerPeerId);
@@ -1916,10 +2362,12 @@ export class BuyerPaymentManager {
     this._metadata.set(sellerPeerId, newMeta);
     // Counted: no later NeedAuth may claim a cost for them.
     for (const [requestId] of counted) ledger!.delete(requestId);
+    this._commitWorkerCredit(sellerPeerId, credit.due, countedCosts);
     this._reportSpend({
       sellerPeerId,
       requestId: responseStats.requestId ?? null,
-      amountUsdc: signedDelta.toString(),
+      // What was actually committed, with any base unit added to carry worker credit.
+      amountUsdc: (newAmount - prevAmount).toString(),
       inputTokens: (alreadyCounted ? 0n : estimatedInputTokens).toString(),
       cachedInputTokens: (alreadyCounted ? 0n : estimatedCachedInputTokens).toString(),
       outputTokens: (alreadyCounted ? 0n : estimatedOutputTokens).toString(),
@@ -1986,6 +2434,17 @@ export class BuyerPaymentManager {
     ) {
       await this._waitForObservedUnitUsage(payload.requestId, OBSERVED_UNIT_USAGE_WAIT_MS);
     }
+    // A colony-pool request is paid only once the buyer has verified the
+    // worker's sealed answer, and only for the tokens the worker authenticated:
+    // the pool could otherwise bill for an answer that was tampered with,
+    // truncated or never came. Waits inside the lock for the same reason as
+    // above; the response path records the result without taking the lock.
+    // Any frame reporting a delivered response is judged, a zero-cost one too:
+    // it would otherwise count (and so retire) a request whose answer failed.
+    const reportsDelivery = payload.lastRequestCost != null || payload.billingUsage != null;
+    const workerDelivery = payload.requestId && reportsDelivery
+      ? await this._workerDeliveries.awaitDelivery(sellerPeerId, payload.requestId, WORKER_DELIVERY_WAIT_MS)
+      : undefined;
     let session = this.getActiveSession(sellerPeerId);
     if (!session) {
       debugWarn(`[BuyerPayment] NeedAuth for unknown seller: ${sellerPeerId.slice(0, 12)}...`);
@@ -2008,6 +2467,26 @@ export class BuyerPaymentManager {
     const buyerService = requestBilling?.context.service
       ?? this._requestService.get(payload.requestId);
     const buyerBillingContext = requestBilling?.context;
+    if (reportsDelivery && this._workerDeliveries.isForgotten(sellerPeerId, payload.requestId)) {
+      debugWarn(`[BuyerPayment] Refusing NeedAuth from ${sellerPeerId.slice(0, 12)}... for colony-pool request ${payload.requestId}: its delivery was never verified`);
+      return false;
+    }
+    if (reportsDelivery && this._workerDeliveries.isCompleted(sellerPeerId, payload.requestId)) {
+      debugWarn(`[BuyerPayment] Refusing NeedAuth from ${sellerPeerId.slice(0, 12)}... for colony-pool request ${payload.requestId}: it is already paid`);
+      return false;
+    }
+    if (reportsDelivery && this._workerDeliveries.isUntrackedPoolSellerClaim(sellerPeerId, payload.requestId, workerDelivery)) {
+      debugWarn(`[BuyerPayment] Refusing NeedAuth from colony-pool seller ${sellerPeerId.slice(0, 12)}... for request ${payload.requestId ?? '(none)'} it was never sent`);
+      return false;
+    }
+    if (workerDelivery) {
+      const pricing = requestBilling?.tokenPricing ?? this.getSessionPricing(sellerPeerId, buyerService);
+      const problem = workerDeliveryProblem(workerDelivery, payload, pricing, Boolean(requestBilling?.unitModel));
+      if (problem) {
+        debugWarn(`[BuyerPayment] Refusing NeedAuth from ${sellerPeerId.slice(0, 12)}... for request ${payload.requestId}: ${problem}`);
+        return false;
+      }
+    }
 
     const requiredCumulativeAmount = BigInt(payload.requiredCumulativeAmount);
     const currentCumulative = this._cumulativeAmount.get(sellerPeerId) ?? 0n;
@@ -2036,13 +2515,19 @@ export class BuyerPaymentManager {
       payload = { ...payload, lastRequestCost: undefined, billingUsage: undefined };
       record = undefined;
     } else if (record?.costUsdc === 0n) {
-      // Both sides put no cost on it: nothing is owed for it.
+      // Both sides put no cost on it: nothing is owed for it, and a worker
+      // answer priced at zero is done (it holds no worker slot).
       ledger!.delete(payload.requestId!);
+      this._retireWorkerDeliveryIfPaid(sellerPeerId, payload.requestId);
       record = undefined;
     }
 
+    // A verified worker answer whose cost the buyer already signed ahead of
+    // (headroom from a seller prompt or a top-up): nothing new to sign, but it
+    // is counted below and its worker credited from that headroom.
+    const coveredByHeadroom = requiredCumulativeAmount <= currentCumulative && record !== undefined && workerDelivery !== undefined;
     // Reject stale/lower NeedAuth (monotonicity guard)
-    if (requiredCumulativeAmount <= currentCumulative) {
+    if (requiredCumulativeAmount <= currentCumulative && !coveredByHeadroom) {
       // A catch-up prompt (no response cost) for what is already signed but
       // not accepted (lost on the wire, or the seller restarted): resend the
       // same authorization, no higher. A post-response NeedAuth is not
@@ -2220,17 +2705,74 @@ export class BuyerPaymentManager {
     // still counts, once, toward verified cost. The seller's next prompt, or
     // the buyer's own signing before a close, signs up to it. The record stays,
     // counted at no cost, so that close still attributes the response's usage.
-    const countUnsigned = (): void => {
-      if (!record) return;
-      ledger!.set(payload.requestId!, { ...record, costUsdc: 0n, costCounted: true });
+    // Its worker is credited from signed headroom when there is some (the auth
+    // is re-signed with the worker in its tail, and with the response's usage,
+    // so a settlement with it records both), otherwise from a later signed
+    // advance. The re-signed auth is one base unit higher whenever the reserve
+    // allows (see _amountWithWorkerCredit): the pool contract trusts a tail
+    // only from a settlement that advances the channel (it pays it from what
+    // the earlier one held), and AntseedChannels never re-settles, or checks
+    // the signature of a close at, an amount already settled.
+    // Counted, attributed and credited as soon as an authorization is committed, before it is
+    // sent: a send that fails leaves nothing to count again when the seller asks once more.
+    const recordCommittedNeedAuth = (
+      credit: { metadata: SpendingAuthMetadata; due: WorkerCreditDue },
+      countedCosts: Iterable<readonly [string, bigint]>,
+    ): void => {
+      this._metadata.set(sellerPeerId, credit.metadata);
       this._verifiedCost.set(sellerPeerId, nextVerifiedCost);
+      if (record) ledger!.delete(payload.requestId!);
+      this._commitWorkerCredit(sellerPeerId, credit.due, countedCosts);
     };
+    const accountForResponseWithoutFullAdvance = async (): Promise<void> => {
+      if (!record) return;
+      const counted = [[payload.requestId!, verifiedCostDelta] as const];
+      const usage = record.usage ?? {
+        inputTokens: reportedInputTokens,
+        cachedInputTokens: reportedCachedInputTokens,
+        outputTokens: reportedOutputTokens,
+        ...(payload.billingUsage ? { unitUsage: unitUsageFromReport(payload.billingUsage) } : {}),
+      };
+      const usageMeta = this._advanceByResponse(this._metadata.get(sellerPeerId), record.service ?? buyerService, usage, verifiedCostDelta);
+      const credit = this._creditWorkers(sellerPeerId, usageMeta, 0n, counted, currentCumulative);
+      const workerCredit = { due: credit.due, verifiedCost: nextVerifiedCost };
+      if (credit.metadata === usageMeta) {
+        // No worker to credit now: nothing is signed, and the record stays, counted at no cost, for
+        // its usage. Worker credit it leaves owed, and a pool's verified cost, are stored with the
+        // channel, so a restart still pays it and knows the headroom left.
+        if (credit.due.size > 0 || this._workerCreditDue.has(sellerPeerId) || this.isWorkerSeller(sellerPeerId)) {
+          const stored = this._isLive(session!) ? this._channelStore.getChannel(session!.sessionId) : null;
+          if (!stored) return;
+          await this._commitAuthorization(
+            { ...stored, workerCreditDue: this._encodeWorkerCredit(sellerPeerId, workerCredit, BigInt(stored.authMax)), updatedAt: Date.now() },
+            this._sanitizeMetadata(this._metadata.get(sellerPeerId)),
+          );
+          if (!this._isLive(session!)) return;
+        }
+        ledger!.set(payload.requestId!, { ...record, costUsdc: 0n, costCounted: true });
+        this._verifiedCost.set(sellerPeerId, nextVerifiedCost);
+        this._commitWorkerCredit(sellerPeerId, credit.due, counted);
+        return;
+      }
+      // The session as it is when this runs (a deposit read may have replaced it with a non-null one).
+      await this._signWorkerCredit(session!, sellerPeerId, currentCumulative, credit.metadata, workerCredit, {
+        requestId: payload.requestId ?? null,
+        usage,
+        paymentMux,
+        onCommitted: () => recordCommittedNeedAuth(credit, counted),
+      });
+    };
+    if (coveredByHeadroom) {
+      await accountForResponseWithoutFullAdvance();
+      debugLog(`[BuyerPayment] NeedAuth: request ${payload.requestId} is covered by signed headroom (required=${requiredCumulativeAmount} <= current=${currentCumulative})`);
+      return false;
+    }
     // A NeedAuth never reopens a used-up overdraft window: the seller could
     // repeat the frame and have the buyer sign one more window each time,
     // with no work to show for it. Only the buyer's own 402 retry reopens it
     // (extendCurrentSpendingAuth), and only for responses the buyer received.
     if (maxSignable <= currentCumulative && !needsTopUp) {
-      countUnsigned();
+      await accountForResponseWithoutFullAdvance();
       debugWarn(
         `[BuyerPayment] NeedAuth: maxSignable=${maxSignable} <= currentCumulative=${currentCumulative} — overdraft limit reached`,
       );
@@ -2275,7 +2817,7 @@ export class BuyerPaymentManager {
     }
     if (effectiveAmount <= currentCumulative) {
       // Nothing to sign; a top-up still extends the ceiling for the next round.
-      countUnsigned();
+      await accountForResponseWithoutFullAdvance();
       debugWarn(
         `[BuyerPayment] NeedAuth: effectiveAmount=${effectiveAmount} <= currentCumulative=${currentCumulative} — cannot advance`,
       );
@@ -2301,7 +2843,7 @@ export class BuyerPaymentManager {
         attributedInputTokens = BigInt(imagePromptTokens(requestBilling));
       }
     }
-    const newMeta = this._advanceUsageMetadata(
+    const usageMeta = this._advanceUsageMetadata(
       this._metadata.get(sellerPeerId),
       buyerService,
       normalizeRequestUsageDelta({
@@ -2316,6 +2858,10 @@ export class BuyerPaymentManager {
         inputCharacters: acceptedInputCharacters,
       }, { deliveredResponse, alreadyCounted: false }),
     );
+    // A verified worker answer counted here is credited to its worker.
+    const countedCosts = record ? [[payload.requestId!, verifiedCostDelta] as const] : [];
+    const credit = this._creditWorkers(sellerPeerId, usageMeta, signedDelta, countedCosts, effectiveAmount);
+    const newMeta = credit.metadata;
     // Persistence and transport failures must propagate to the connection
     // owner. In particular, swallowing an IndexedDB failure leaves the browser
     // connected with advanced in-memory counters but no durable signature.
@@ -2324,11 +2870,10 @@ export class BuyerPaymentManager {
       sellerPeerId,
       effectiveAmount,
       newMeta,
+      { due: credit.due, verifiedCost: nextVerifiedCost },
     );
     if (typeof spendingAuth === 'string') return false;
-    this._verifiedCost.set(sellerPeerId, nextVerifiedCost);
-    this._metadata.set(sellerPeerId, newMeta);
-    if (record) ledger!.delete(payload.requestId!);
+    recordCommittedNeedAuth(credit, countedCosts);
     this._reportSpend({
       sellerPeerId,
       requestId: payload.requestId ?? null,
@@ -2350,10 +2895,40 @@ export class BuyerPaymentManager {
     // Only a NeedAuth that reports a request's delivered cost is done with its
     // billing context; a catch-up or headroom prompt may name a request that is
     // still being served.
-    if (payload.requestId && deliveredResponse) {
-      this.clearRequestBilling(payload.requestId);
-    }
+    if (payload.requestId && deliveredResponse) this.clearRequestBilling(payload.requestId);
     return needsTopUp || this._needsTopUp(sellerPeerId);
+  }
+
+  /**
+   * Re-sign the channel's current authorization with worker credit in its tail, for a response counted
+   * without a full advance (see handleNeedAuth): one base unit higher when the reserve allows. Commits
+   * the authorization, updates accounting (`onCommitted`), reports the spend, then sends it.
+   */
+  private async _signWorkerCredit(
+    session: StoredChannel,
+    sellerPeerId: string,
+    currentCumulative: bigint,
+    metadata: SpendingAuthMetadata,
+    workerCredit: WorkerCreditState,
+    response: { requestId: string | null; usage: NonNullable<DeliveredResponse['usage']>; paymentMux: PaymentMux; onCommitted: () => void },
+  ): Promise<void> {
+    const amount = this._amountWithWorkerCredit(sellerPeerId, currentCumulative, currentCumulative, true);
+    const signed = await this._commitUpdatedSpendingAuth(session, sellerPeerId, amount, metadata, workerCredit);
+    if (typeof signed === 'string') return;
+    response.onCommitted();
+    // The base unit that carries the credit is spent like any other, with the usage now signed.
+    const { usage } = response;
+    const images = countUnits(usage.unitUsage, 'output_images');
+    this._reportSpend({
+      sellerPeerId,
+      requestId: response.requestId,
+      amountUsdc: (amount - currentCumulative).toString(),
+      inputTokens: usage.inputTokens.toString(),
+      cachedInputTokens: usage.cachedInputTokens.toString(),
+      outputTokens: (usage.outputTokens + images * OUTPUT_IMAGE_TOKEN_EQUIVALENT).toString(),
+      outputImages: images.toString(),
+    });
+    response.paymentMux.sendSpendingAuth(signed);
   }
 
   // ── Reserve top-up ─────────────────────────────────────────────
@@ -3082,6 +3657,8 @@ export class BuyerPaymentManager {
    */
   markRequestCovered(sellerPeerId: string, requestId: string): void {
     this.clearRequestBilling(requestId);
+    // A covered worker answer is never signed for: it must not stay owed.
+    this._workerDeliveries.markFree(sellerPeerId, requestId);
     // Nothing is owed for it, even once the covered record below expires.
     this._requestLedgers.get(sellerPeerId)?.delete(requestId);
     const key = coveredRequestKey(sellerPeerId, requestId);
