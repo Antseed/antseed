@@ -27,8 +27,8 @@ name: Release Antseed Colony
 # Secrets (shared with release-desktop.yml): MAC_CSC_LINK, MAC_CSC_KEY_PASSWORD,
 # APPLE_API_KEY_P8, APPLE_API_KEY_ID, APPLE_API_ISSUER.
 # Updates: SPARKLE_ED_PRIVATE_KEY (base64 ed25519 key whose public half is SPARKLE_PUBLIC_KEY in
-# apps/mac-worker/scripts/build-app.sh). Every release signs its DMG with it, keeps that appcast.xml on
-# its own release, and refreshes the `colony-latest` release to the newest published release (its own, or a
+# apps/mac-worker/scripts/build-app.sh). Every release signs its DMG with it, verifies that signature under
+# the app's SUPublicEDKey, keeps that appcast.xml on its own release, and refreshes the `colony-latest` release to the newest published release (its own, or a
 # newer one's files): appcast.xml (the app's update feed) and Antseed-Colony.dmg (a fixed download link for
 # the website).
 # A published colony-v<version> DMG is never replaced: the appcast that signs it may already be live, so a
@@ -316,6 +316,25 @@ jobs:
           dmg="apps/mac-worker/build/Antseed-Colony-${VERSION}.dmg"
           attributes=$("$RUNNER_TEMP/upstream/sparkle/bin/sign_update" "$dmg" --ed-key-file "$key")
           rm -f "$key"
+          # Installed apps check the update against the SUPublicEDKey they ship with, so verify the
+          # signature under the key in this app's Info.plist: a secret from another app or a half-done
+          # rotation would otherwise publish an update no installed app accepts.
+          signature=$(printf '%s' "$attributes" | sed -nE 's/.*sparkle:edSignature="([A-Za-z0-9+/=]+)".*/\1/p')
+          length=$(printf '%s' "$attributes" | sed -nE 's/.*length="([0-9]+)".*/\1/p')
+          if [ -z "$signature" ] || [ "$length" != "$(stat -f %z "$dmg")" ]; then echo "sign_update gave no signature or a wrong length" >&2; exit 1; fi
+          public_key=$(/usr/libexec/PlistBuddy -c "Print :SUPublicEDKey" "$COLONY_APP/Contents/Info.plist")
+          cat > "$RUNNER_TEMP/verify-update.swift" <<'SWIFT'
+          import CryptoKit
+          import Foundation
+          let args = CommandLine.arguments
+          guard args.count == 4, let key = Data(base64Encoded: args[1]), let signature = Data(base64Encoded: args[2]) else { exit(2) }
+          let file = try Data(contentsOf: URL(fileURLWithPath: args[3]), options: .alwaysMapped)
+          exit(try Curve25519.Signing.PublicKey(rawRepresentation: key).isValidSignature(signature, for: file) ? 0 : 1)
+          SWIFT
+          if ! swift "$RUNNER_TEMP/verify-update.swift" "$public_key" "$signature" "$dmg"; then
+            echo "The update's signature does not verify under the app's SUPublicEDKey: SPARKLE_ED_PRIVATE_KEY is not the key installed apps trust" >&2
+            exit 1
+          fi
           cat > apps/mac-worker/build/appcast.xml <<XML
           <?xml version="1.0" encoding="utf-8"?>
           <rss version="2.0" xmlns:sparkle="http://www.andymatuschak.org/xml-namespaces/sparkle">
