@@ -529,6 +529,25 @@ describe('buyer requests to colony pools', () => {
     expect(sealedBodies(refused)).toHaveLength(1);
   });
 
+  it('never seals to a worker certified for the pool contract a seller announced before', async () => {
+    const opts: { certSeller?: string; assignFails?: boolean } = {};
+    const pool = fakePool(opts);
+    expect((await pool.handler.sendRequest(peer, chatRequest('pc1'))).statusCode).toBe(200);
+    // Same peer, now paid through a new pool contract its workers certify their keys for.
+    const contract = Wallet.createRandom().address;
+    const moved: PeerInfo = { ...peer, metadata: { sellerContract: contract } as PeerInfo['metadata'] };
+    opts.certSeller = contract;
+    expect((await pool.handler.sendRequest(moved, chatRequest('pc2'))).statusCode).toBe(200);
+    // Assigned afresh at once, though the old assignment was not due for a refresh.
+    expect(pool.assigned).toHaveLength(2);
+    // A refresh that fails after a move does not fall back to the old pool's workers.
+    const other = Wallet.createRandom().address;
+    opts.assignFails = true;
+    const sent = pool.encryptedFor.length;
+    await expect(pool.handler.sendRequest({ ...peer, metadata: { sellerContract: other } as PeerInfo['metadata'] }, chatRequest('pc3'))).rejects.toThrow();
+    expect(pool.encryptedFor).toHaveLength(sent);
+  });
+
   it('refuses a worker key certified for a different seller', async () => {
     const pool = fakePool({ certSeller: Wallet.createRandom().address });
     await expect(pool.handler.sendRequest(peer, chatRequest('x1'))).rejects.toThrow(/not certified for this seller/);

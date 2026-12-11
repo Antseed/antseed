@@ -1,3 +1,4 @@
+import { headerValue } from '@antseed/api-adapter';
 import type { BuyerPeerView, BuyerSigner } from '@antseed/buyer-core';
 import type { SealedWorkerRequest, WorkerE2EClient, WorkerSealOptions } from '@antseed/buyer-core/worker-e2e';
 import { WORKER_SLOTS_FULL_CODE } from '@antseed/buyer-core/worker-e2e';
@@ -173,13 +174,18 @@ function pinKey(recipient: { worker: string; key: string }): string {
   return `${recipient.worker.toLowerCase()}|${recipient.key.toLowerCase()}`;
 }
 
-function assignmentKey(peerId: string, provider: string, service: string): string {
-  return `${peerId.toLowerCase()}|${provider}|${service}`;
+/**
+ * Assignments are per seller, payee, provider and service: certificates certify a worker's key for
+ * one payee, so a seller that announces another pool contract starts over, never reusing (or falling
+ * back to) workers certified for the one before.
+ */
+function assignmentKey(peer: BuyerPeerView, provider: string, service: string): string {
+  return `${peer.peerId.toLowerCase()}|${sellerPayeeAddress(peer).toLowerCase()}|${provider}|${service}`;
 }
 
 /**
  * Encrypts requests to a colony pool's workers and keeps one assignment (the
- * pool's top-ranked few workers) per (seller, provider, service). It asks again
+ * pool's top-ranked few workers) per (seller, payee, provider, service). It asks again
  * every ASSIGNMENT_REFRESH_S, so a worker that joins later gets work from
  * buyers that already had one, and after `forget`, within a budget: a busy
  * pool must not use up the seller's assign rate limit and lock the buyer out.
@@ -223,8 +229,8 @@ export class NodeWorkerE2EClient implements WorkerE2EClient {
     channelId: string | null,
     options: WorkerSealOptions = {},
   ): Promise<SealedWorkerRequest> {
-    const provider = Object.entries(request.headers).find(([name]) => name.toLowerCase() === 'x-antseed-provider')?.[1].trim().toLowerCase() ?? '';
-    const key = assignmentKey(peer.peerId, provider, service);
+    const provider = headerValue(request.headers, 'x-antseed-provider').trim().toLowerCase();
+    const key = assignmentKey(peer, provider, service);
     const held = await this.assignment(peer, provider, service, assign, options.signal);
     // A retry stays with the workers and keys its first attempt was encrypted to, whatever the pool
     // assigns since: another Mac that took over a worker's wallet under a new key must not read it.
@@ -328,7 +334,7 @@ export class NodeWorkerE2EClient implements WorkerE2EClient {
     signal?: AbortSignal,
   ): Promise<HeldAssignment> {
     // Per provider too: two pools on one seller have different workers.
-    const key = assignmentKey(peer.peerId, provider, service);
+    const key = assignmentKey(peer, provider, service);
     const cached = this.assignments.get(key);
     const now = this.now();
     const usable = cached !== undefined && now < cached.usableUntil;
