@@ -90,25 +90,32 @@ export function ColonyPoolsCard({ stale = false }: { stale?: boolean }) {
             </div>
           );
         }
+        // ANTS unreadable but USDC read: the USDC can still be claimed on its own.
+        const antsUnknown = !!pool.antsError;
         const claim = (usdc: boolean, ants: boolean): ColonyPoolClaimRequest => ({ pool: pool.address, usdc, ants });
         // Unfunded epochs may still owe ANTS: claiming pulls their emissions into the pool first.
-        const nothing = isZero(pool.usdcOwed) && isZero(pool.antsOwed) && pool.pulls.length === 0;
+        const nothing = isZero(pool.usdcOwed) && (antsUnknown || (isZero(pool.antsOwed) && pool.pulls.length === 0));
         return (
           <div className="bucket" key={pool.address}>
             <div className="bucket-main">
               <div className="bucket-name">Colony pool <AddressLink value={pool.address} /></div>
+              {antsUnknown ? (
+                <p className="notice-line" role="status">
+                  <span>Its ANTS could not be read; the USDC can still be claimed. <button className="link-button" onClick={page.refresh}>Retry</button></span>
+                </p>
+              ) : null}
             </div>
             <div className="bucket-amount mono bucket-amount--detailed">
               <span>{formatUsdc(pool.usdcOwed, 6)} <span className="unit">USDC</span></span>
-              <span className="bucket-amount-detail">{formatAnts(pool.antsOwed, 4)} ANTS{pool.pulls.length > 0 ? ' + unclaimed epochs' : ''}</span>
+              <span className="bucket-amount-detail">{antsUnknown ? 'ANTS unknown' : `${formatAnts(pool.antsOwed, 4)} ANTS${pool.pulls.length > 0 ? ' + unclaimed epochs' : ''}`}</span>
             </div>
             <div className="bucket-actions">
               <ActionButton
-                label="Claim to wallet"
+                label={antsUnknown ? 'Claim USDC' : 'Claim to wallet'}
                 size="sm"
                 title="Claim Mac earnings"
                 path="/api/colony-pools/claim"
-                body={claim(true, true)}
+                body={claim(true, !antsUnknown)}
                 disabled={refreshing || nothing}
                 disabledReason={refreshing ? refreshReason : 'Nothing to claim.'}
               />

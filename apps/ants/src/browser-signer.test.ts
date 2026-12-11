@@ -1,7 +1,7 @@
 import { describe, expect, it, vi } from 'vitest';
 import { type Provider, type TransactionResponse } from 'ethers';
 import { BrowserSigning } from './browser-signer.js';
-import { WALLET_ERRORS } from './wallet-errors.js';
+import { WALLET_ERRORS, WalletStepError } from './wallet-errors.js';
 const from = '0x0000000000000000000000000000000000000001';
 const to = '0x0000000000000000000000000000000000000002';
 const hash = `0x${'ab'.repeat(32)}`;
@@ -126,4 +126,26 @@ it('rejects a wallet cancellation after the prompt was opened so a reloaded tab 
   await bridge.complete(id, undefined, WALLET_ERRORS.rejected);
   await rejected;
   expect(bridge.request).toBeNull();
+});
+
+it('fails a step the user rejected, cancelled or let expire as a wallet stop, but a revert as a plain error', async () => {
+  const rejectedStep = fixture();
+  const rejected = rejectedStep.signer.sendTransaction({ to, data: '0x1234', value: 2n });
+  await vi.waitFor(() => expect(rejectedStep.bridge.request).not.toBeNull());
+  await rejectedStep.bridge.complete(rejectedStep.bridge.request!.id, undefined, WALLET_ERRORS.rejected);
+  await expect(rejected).rejects.toBeInstanceOf(WalletStepError);
+
+  const cancelled = fixture();
+  const abandoned = cancelled.signer.sendTransaction({ to, data: '0x1234', value: 2n });
+  await vi.waitFor(() => expect(cancelled.bridge.request).not.toBeNull());
+  cancelled.bridge.abandon(cancelled.bridge.request!.id);
+  await expect(abandoned).rejects.toBeInstanceOf(WalletStepError);
+
+  const reverted = fixture();
+  reverted.provider.waitForTransaction = vi.fn(async () => ({ status: 0 })) as never;
+  const failed = reverted.signer.sendTransaction({ to, data: '0x1234', value: 2n });
+  await vi.waitFor(() => expect(reverted.bridge.request).not.toBeNull());
+  await reverted.bridge.complete(reverted.bridge.request!.id, hash);
+  await expect(failed).rejects.toThrow('Transaction failed');
+  await expect(failed).rejects.not.toBeInstanceOf(WalletStepError);
 });

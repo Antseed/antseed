@@ -489,6 +489,11 @@ export interface ColonyPoolsView {
     workerAnts?: Array<{ worker: string; antsOwed: string; antsEpochs: number[] }>;
     /** Why this pool could not be read; its amounts are then zero and must not be claimed. */
     error?: string;
+    /**
+     * Why its ANTS could not be read, when its USDC could: `usdcOwed` stands and can be claimed on
+     * its own, while the ANTS amounts are then zero and must not be claimed.
+     */
+    antsError?: string;
     /** Linked through this dashboard (not configured), so it can be forgotten here. */
     forgettable: boolean;
   }>;

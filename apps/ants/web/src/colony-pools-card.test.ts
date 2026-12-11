@@ -67,6 +67,20 @@ describe('Mac earnings card', () => {
     expect(claim()?.body).toEqual({ pool, usdc: true, ants: true });
   });
 
+  it('keeps the USDC claimable when only the pool\'s ANTS could not be read', () => {
+    state.data = { pools: [{ address: pool, usdcOwed: '2500000', antsOwed: '0', antsEpochs: [], pulls: [], antsError: 'pendingAnts unavailable', forgettable: false }] };
+    const html = render();
+    expect(html).toContain('Its ANTS could not be read');
+    expect(html).toContain('ANTS unknown');
+    expect(html).toContain('2.5');
+    expect(claim()).toMatchObject({ label: 'Claim USDC', disabled: false, body: { pool, usdc: true, ants: false } });
+    // Nothing to claim without USDC: the ANTS are unknown, not owed.
+    state.actions = [];
+    state.data = { pools: [{ address: pool, usdcOwed: '0', antsOwed: '0', antsEpochs: [], pulls: [], antsError: 'pendingAnts unavailable', forgettable: false }] };
+    render();
+    expect(claim()?.disabled).toBe(true);
+  });
+
   it('offers no Forget for a configured pool that cannot be read', () => {
     state.data = { pools: [{ address: pool, usdcOwed: '0', antsOwed: '0', antsEpochs: [], pulls: [], error: 'RPC unavailable', forgettable: false }] };
     const html = render();
