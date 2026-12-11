@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useState } from 'react';
 import { useAccount, usePublicClient, useWriteContract } from 'wagmi';
-import { formatUnits, parseAbi, type Address, type Hex } from 'viem';
+import { formatUnits, type Address, type Hex } from 'viem';
+import { COLONY_POOL_ABI } from '@antseed/wallet-config/abis';
 import type { PaymentConfig } from '../types';
 import { getColony, signColonyLink, type ColonyState } from '../api';
 import { getErrorMessage, usePaymentNetwork } from '../payment-network';
@@ -8,19 +9,6 @@ import { formatColonyAnts, formatUsd, truncateAddress } from '../utils/format';
 import { ConnectWalletAction } from './ConnectWalletAction';
 import { claimColonyRewards, colonyClaimable, colonyClaimComplete, type ColonyClaimCall } from './colony-claim';
 import { linkColonyPayout } from './colony-link';
-
-/** AntseedColonyPool: linking a worker's earnings to a wallet, and claiming them. */
-const COLONY_POOL_ABI = parseAbi([
-  'function setPayout(address worker, address payout, uint256 deadline, bytes signature)',
-  'function payoutOf(address worker) view returns (address)',
-  'function claimUsdc()',
-  'function claimAnts(uint256[] epochs)',
-  'function claimAntsFor(address worker, uint256[] epochs)',
-  'function claimOwedAnts()',
-  'function claimEpochEmissions(uint256[] epochs)',
-  // Claims wait until ANTS transfers open; the wallet shows this by name.
-  'error AntsNotTransferableYet()',
-]);
 
 /** What Antseed Colony says about its pool and payout wallet; reloads on demand. */
 export function useColony(enabled: boolean): { colony: ColonyState | null; error: string | null; reload: () => Promise<ColonyState | null> } {
@@ -41,10 +29,9 @@ export function useColony(enabled: boolean): { colony: ColonyState | null; error
   return { colony, error, reload };
 }
 
-/** Sends one pool transaction from the connected wallet and waits for it to land. */
 type PaymentNetwork = ReturnType<typeof usePaymentNetwork>;
 
-/** Sends one pool transaction on the component's payment network (its own usePaymentNetwork, not a second subscription). */
+/** Sends one pool transaction from the connected wallet on the component's payment network and waits for it to land. */
 function usePoolTransaction({ expectedChainId, ensureCorrectNetwork }: Pick<PaymentNetwork, 'expectedChainId' | 'ensureCorrectNetwork'>) {
   const client = usePublicClient({ chainId: expectedChainId });
   const { writeContractAsync } = useWriteContract();
@@ -162,7 +149,7 @@ export function PayColonyClaim({ config, colony, onDone, reload }: PayColonyProp
   const [running, setRunning] = useState(false);
   const [step, setStep] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
-  const [partial, setPartial] = useState<string[]>([]);
+  const [partial, setPartial] = useState<{ confirmed: string[]; notes: string[] } | null>(null);
 
   if (!isConnected || !address) {
     return (
@@ -182,14 +169,14 @@ export function PayColonyClaim({ config, colony, onDone, reload }: PayColonyProp
     if (!colony?.pool) return;
     setRunning(true);
     setError(null);
-    setPartial([]);
+    setPartial(null);
     try {
       const result = await claimColonyRewards(colony, { send, reload, onStep: setStep });
       if (colonyClaimComplete(result)) {
         onDone(result.last);
       } else {
-        // Some steps paid (or only pulled) and some didn't: say which, and offer Claim again for the rest.
-        setPartial(result.notes);
+        // Some steps confirmed and some didn't: say which, and offer Claim again for the rest.
+        setPartial(result);
         await reload();
       }
     } catch (err) {
@@ -225,9 +212,11 @@ export function PayColonyClaim({ config, colony, onDone, reload }: PayColonyProp
         </div>
       )}
       {error && <div className="pc-pay-error" role="alert">{error}</div>}
-      {partial.length > 0 && (
+      {partial && (
         <div className="pc-pay-error" role="status">
-          Not everything was claimed. {partial.join(' ')} Choose Claim again for the rest.
+          Not everything was claimed.
+          {partial.confirmed.length > 0 && ` Confirmed: ${partial.confirmed.join(', ')}.`}
+          {' '}{partial.notes.join(' ')} Choose Claim again for the rest.
         </div>
       )}
       <button

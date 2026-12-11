@@ -65,7 +65,10 @@ describe('claimColonyRewards', () => {
 
   it('claims the USDC, pulls the pool’s ANTS and claims what the read after the pull lists', async () => {
     const { sent, actions } = wallet([state({ ants: '9', antsEpochs: [2], workerAntsEpochs: [1], outrightAnts: '4' }, true)]);
-    await expect(claimColonyRewards(state({ usdc: '7', unpulledEpochs: [2] }), actions)).resolves.toEqual({ last: '0x5', paid: true, notes: [] });
+    await expect(claimColonyRewards(state({ usdc: '7', unpulledEpochs: [2] }), actions)).resolves.toEqual({
+      last: '0x5', paid: true, notes: [],
+      confirmed: ['the USDC', 'the pull of the pool’s ANTS', 'ANTS', 'this Mac’s earlier ANTS', 'the ANTS owed outright'],
+    });
     expect(sent).toEqual([
       { functionName: 'claimUsdc' },
       { functionName: 'claimEpochEmissions', args: [[2n]] },
@@ -75,22 +78,45 @@ describe('claimColonyRewards', () => {
     ]);
   });
 
-  it('stops with an error to retry when the pull went through but the pool could not be read after it', async () => {
+  it('stops as partial, naming the pull, when the pull went through but the pool could not be read after it', async () => {
     // The Mac app answers with its last read: no claimable epoch yet, the pulled one still listed.
     const { sent, actions } = wallet([state({ unpulledEpochs: [2] }, false)]);
-    await expect(claimColonyRewards(state({ unpulledEpochs: [2] }), actions)).rejects.toThrow(/Choose Claim again/);
+    const result = await claimColonyRewards(state({ unpulledEpochs: [2] }), actions);
+    expect(result).toMatchObject({ paid: false, confirmed: ['the pull of the pool’s ANTS'], notes: [expect.stringMatching(/Choose Claim again/)] });
+    expect(colonyClaimComplete(result)).toBe(false);
     expect(sent).toEqual([{ functionName: 'claimEpochEmissions', args: [[2n]] }]);
   });
 
   it('stops the same way when the Mac app could not be reached after the pull', async () => {
     const { sent, actions } = wallet([null]);
-    await expect(claimColonyRewards(state({ unpulledEpochs: [2] }), actions)).rejects.toThrow(/Choose Claim again/);
+    const result = await claimColonyRewards(state({ unpulledEpochs: [2] }), actions);
+    expect(result.notes).toEqual([expect.stringMatching(/Choose Claim again/)]);
     expect(sent).toHaveLength(1);
+  });
+
+  it('reports a paid USDC claim as partial when the wallet rejects the ANTS claim after it', async () => {
+    const { sent, actions } = wallet([]);
+    actions.send.mockImplementation(async (_pool: string, call: ColonyClaimCall) => {
+      if (call.functionName === 'claimAnts') throw new Error('User rejected the request.');
+      sent.push(call);
+      return `0x${sent.length}` as `0x${string}`;
+    });
+    const result = await claimColonyRewards(state({ usdc: '7', ants: '3', antsEpochs: [2], outrightAnts: '1' }), actions);
+    expect(result).toEqual({ last: '0x1', paid: true, confirmed: ['the USDC'], notes: ['User rejected the request.'] });
+    expect(colonyClaimComplete(result)).toBe(false);
+    // Nothing after the rejected step is sent: the retry reads what is left.
+    expect(sent).toEqual([{ functionName: 'claimUsdc' }]);
+  });
+
+  it('throws when the first step fails, with nothing confirmed', async () => {
+    const { actions } = wallet([]);
+    actions.send.mockRejectedValueOnce(new Error('User rejected the request.'));
+    await expect(claimColonyRewards(state({ usdc: '7' }), actions)).rejects.toThrow('User rejected the request.');
   });
 
   it('reads the pool again before a claim from a page showing the Mac app’s last read', async () => {
     const { sent, actions } = wallet([state({ ants: '3', antsEpochs: [4] }, true)]);
-    await expect(claimColonyRewards(state({ usdc: '7', ants: '3', antsEpochs: [3] }, false), actions)).resolves.toEqual({ last: '0x1', paid: true, notes: [] });
+    await expect(claimColonyRewards(state({ usdc: '7', ants: '3', antsEpochs: [3] }, false), actions)).resolves.toEqual({ last: '0x1', paid: true, confirmed: ['ANTS'], notes: [] });
     expect(sent).toEqual([{ functionName: 'claimAnts', args: [[4n]] }]);
   });
 
@@ -137,15 +163,27 @@ describe('claimColonyRewards', () => {
   it('stops, naming what already confirmed, when the Mac app moved to another pool during the claim', async () => {
     const other = { ...state({ ants: '3', antsEpochs: [2] }, true), pool: '0x5000000000000000000000000000000000000005' };
     const { sent, actions } = wallet([other]);
-    await expect(claimColonyRewards(state({ usdc: '7', unpulledEpochs: [2] }), actions))
-      .rejects.toThrow(/changed its pool or payout wallet.*Already confirmed: the USDC, the pull of the pool’s ANTS/);
+    const result = await claimColonyRewards(state({ usdc: '7', unpulledEpochs: [2] }), actions);
+    expect(result).toMatchObject({
+      confirmed: ['the USDC', 'the pull of the pool’s ANTS'],
+      notes: [expect.stringMatching(/changed its pool or payout wallet/)],
+    });
     expect(sent.map((call) => call.functionName)).toEqual(['claimUsdc', 'claimEpochEmissions']);
   });
 
   it('stops when the Mac app’s payout wallet changed during the claim', async () => {
     const relinked = { ...state({ ants: '3', antsEpochs: [2] }, true), payout: '0x6000000000000000000000000000000000000006' };
     const { sent, actions } = wallet([relinked]);
-    await expect(claimColonyRewards(state({ unpulledEpochs: [2] }), actions)).rejects.toThrow(/changed its pool or payout wallet/);
+    const result = await claimColonyRewards(state({ unpulledEpochs: [2] }), actions);
+    expect(result.notes).toEqual([expect.stringMatching(/changed its pool or payout wallet/)]);
     expect(sent).toHaveLength(1);
+  });
+
+  it('stops before sending anything when the Mac app moved pools and nothing confirmed yet', async () => {
+    const other = { ...state({ ants: '3', antsEpochs: [2] }, true), worker: '0x7000000000000000000000000000000000000007' };
+    const { sent, actions } = wallet([other]);
+    actions.send.mockRejectedValueOnce(new Error('reward locked'));
+    await expect(claimColonyRewards(state({ unpulledEpochs: [2] }), actions)).rejects.toThrow(/changed its pool or payout wallet/);
+    expect(sent).toEqual([]);
   });
 });

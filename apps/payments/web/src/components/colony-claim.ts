@@ -58,12 +58,14 @@ export type ColonyClaimCall =
   | { functionName: 'claimAnts' | 'claimEpochEmissions'; args: readonly [readonly bigint[]] }
   | { functionName: 'claimAntsFor'; args: readonly [Address, readonly bigint[]] };
 
-/** What a claim did: the last transaction sent, whether any of them paid the wallet, and what it left undone. */
+/** What a claim did: the last transaction sent, whether any of them paid the wallet, what confirmed and what it left undone. */
 export interface ColonyClaimResult {
   /** The last transaction sent, a pull or a payment; null when none was. */
   last: Hex | null;
   /** Whether a transaction paid the wallet (USDC or ANTS): a pull alone moves rewards into the pool, not to the wallet. */
   paid: boolean;
+  /** The steps that confirmed, in order ("the USDC", "the pull of the pool’s ANTS", …). */
+  confirmed: string[];
   /** Steps that failed or were put off, for the page to show next to a retry. Empty when the claim is complete. */
   notes: string[];
 }
@@ -82,12 +84,12 @@ function reason(error: unknown): string {
  * Claims what the pool owes the payout wallet, one transaction per step: its
  * USDC, then ANTS for every finished epoch and those it is owed outright,
  * pulling the pool's emissions first for epochs it hasn't pulled yet (as the
- * ANTS dashboard's claim does). Returns what it did: a failed or rejected pull
- * is reported in `notes` (its epochs stay for a later claim) and the funded
- * ANTS are claimed anyway. The ANTS steps are chosen only from a fresh read of
- * the same pool, Mac and payout the claim started with: when there is none,
- * this throws with whatever it already sent left as sent (named in the error),
- * and a retry reads again.
+ * ANTS dashboard's claim does). A failed or rejected pull is noted (its epochs
+ * stay for a later claim) and the funded ANTS are claimed anyway. The ANTS
+ * steps are chosen only from a fresh read of the same pool, Mac and payout the
+ * claim started with. A step that fails before anything confirmed throws; once
+ * something confirmed, the claim stops there and returns as partial, so the
+ * page names what went through and a retry reads what is left.
  */
 export async function claimColonyRewards(
   colony: ColonyState,
@@ -101,58 +103,60 @@ export async function claimColonyRewards(
   if (!isFresh(state)) state = await reload();
   if (!isFresh(state) || !state.pool) throw new Error('Could not read what this Mac has to claim. Choose Claim again.');
   const pool = state.pool;
+  const { worker, payout } = state;
   const { usdc, unpulled } = colonyClaimable(state);
-  const result: ColonyClaimResult = { last: null, paid: false, notes: [] };
-  const confirmed: string[] = [];
-  const pay = async (label: string, call: ColonyClaimCall): Promise<void> => {
+  const result: ColonyClaimResult = { last: null, paid: false, confirmed: [], notes: [] };
+  const step = async (label: string, call: ColonyClaimCall, pays: boolean): Promise<void> => {
     result.last = await send(pool, call);
-    result.paid = true;
-    confirmed.push(label);
+    if (pays) result.paid = true;
+    result.confirmed.push(label);
   };
-  if (usdc > 0n) {
-    onStep('Claiming USDC…');
-    await pay('the USDC', { functionName: 'claimUsdc' });
-  }
-  // The pool holds no ANTS for an epoch until its emissions are pulled; a pull that fails
-  // (the pool's reward is still locked, or the wallet rejected it) leaves those epochs for later.
   let pullFailed = false;
-  for (const epochs of batches(unpulled, MAX_EPOCHS_PER_CLAIM)) {
-    onStep('Pulling the pool’s ANTS for finished epochs…');
-    try {
-      result.last = await send(pool, { functionName: 'claimEpochEmissions', args: [epochs.map(BigInt)] });
-      confirmed.push('the pull of the pool’s ANTS');
-    } catch (error) {
-      pullFailed = true;
-      result.notes.push(`The pool’s ANTS for epochs ${epochs.join(', ')} weren’t pulled (${reason(error)}): those ANTS wait for another claim.`);
+  try {
+    if (usdc > 0n) {
+      onStep('Claiming USDC…');
+      await step('the USDC', { functionName: 'claimUsdc' }, true);
     }
-  }
-  let fresh: ColonyState | null = state;
-  if (unpulled.length > 0) {
-    fresh = await reload();
-    // The Mac app answers for the pool it is in now: if it switched pools or payout mid-claim,
-    // this read describes another contract, so stop rather than send its epochs to this one.
-    const moved = fresh && (fresh.pool?.toLowerCase() !== pool.toLowerCase()
-      || fresh.worker.toLowerCase() !== state.worker.toLowerCase()
-      || (fresh.payout ?? '').toLowerCase() !== (state.payout ?? '').toLowerCase());
-    if (moved) {
-      const done = confirmed.length > 0 ? ` Already confirmed: ${confirmed.join(', ')}.` : '';
-      throw new Error(`Antseed Colony changed its pool or payout wallet during the claim, so nothing more was sent.${done}`);
+    // The pool holds no ANTS for an epoch until its emissions are pulled; a pull that fails
+    // (the pool's reward is still locked, or the wallet rejected it) leaves those epochs for later.
+    for (const epochs of batches(unpulled, MAX_EPOCHS_PER_CLAIM)) {
+      onStep('Pulling the pool’s ANTS for finished epochs…');
+      try {
+        await step('the pull of the pool’s ANTS', { functionName: 'claimEpochEmissions', args: [epochs.map(BigInt)] }, false);
+      } catch (error) {
+        pullFailed = true;
+        result.notes.push(`The pool’s ANTS for epochs ${epochs.join(', ')} weren’t pulled (${reason(error)}): those ANTS wait for another claim.`);
+      }
     }
-  }
-  const { antsEpochs, workerAntsEpochs, outright } = colonyAntsToClaim(fresh);
-  for (const epochs of batches(antsEpochs, MAX_EPOCHS_PER_CLAIM)) {
-    onStep('Claiming ANTS…');
-    await pay('ANTS', { functionName: 'claimAnts', args: [epochs.map(BigInt)] });
-  }
-  // ANTS from before the link stay with the Mac's key; the pool sends them to this wallet.
-  for (const epochs of batches(workerAntsEpochs, MAX_EPOCHS_PER_CLAIM)) {
-    onStep('Claiming this Mac’s earlier ANTS…');
-    await pay('this Mac’s earlier ANTS', { functionName: 'claimAntsFor', args: [state.worker as Address, epochs.map(BigInt)] });
-  }
-  // Not by epoch: the operator fee, or an epoch nobody earned in, which a pull above may just have credited.
-  if (outright) {
-    onStep('Claiming the ANTS the pool owes this wallet…');
-    await pay('the ANTS owed outright', { functionName: 'claimOwedAnts' });
+    let fresh: ColonyState | null = state;
+    if (unpulled.length > 0) {
+      fresh = await reload();
+      // The Mac app answers for the pool it is in now: if it switched pools or payout mid-claim,
+      // this read describes another contract, so stop rather than send its epochs to this one.
+      const moved = fresh && (fresh.pool?.toLowerCase() !== pool.toLowerCase()
+        || fresh.worker.toLowerCase() !== worker.toLowerCase()
+        || (fresh.payout ?? '').toLowerCase() !== (payout ?? '').toLowerCase());
+      if (moved) throw new Error('Antseed Colony changed its pool or payout wallet during the claim, so nothing more was sent.');
+    }
+    const { antsEpochs, workerAntsEpochs, outright } = colonyAntsToClaim(fresh);
+    for (const epochs of batches(antsEpochs, MAX_EPOCHS_PER_CLAIM)) {
+      onStep('Claiming ANTS…');
+      await step('ANTS', { functionName: 'claimAnts', args: [epochs.map(BigInt)] }, true);
+    }
+    // ANTS from before the link stay with the Mac's key; the pool sends them to this wallet.
+    for (const epochs of batches(workerAntsEpochs, MAX_EPOCHS_PER_CLAIM)) {
+      onStep('Claiming this Mac’s earlier ANTS…');
+      await step('this Mac’s earlier ANTS', { functionName: 'claimAntsFor', args: [worker as Address, epochs.map(BigInt)] }, true);
+    }
+    // Not by epoch: the operator fee, or an epoch nobody earned in, which a pull above may just have credited.
+    if (outright) {
+      onStep('Claiming the ANTS the pool owes this wallet…');
+      await step('the ANTS owed outright', { functionName: 'claimOwedAnts' }, true);
+    }
+  } catch (error) {
+    if (result.confirmed.length === 0) throw error;
+    result.notes.push(reason(error));
+    return result;
   }
   if (!result.last && !pullFailed) throw new Error('Nothing to claim yet.');
   if (!result.paid && !pullFailed) {
