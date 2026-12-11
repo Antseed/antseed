@@ -38,7 +38,7 @@ import type { SellerAddressResolver } from './seller-address-resolver.js';
 import { SellerAuthorizationError } from './seller-address-resolver.js';
 import { parseResponseUsage } from './response-usage.js';
 import { usageForBilling } from './estimated-usage.js';
-import { computeCostUsdc, estimateTokensFromBytesSampled, hasPricedTokens, type ServicePricing } from './pricing.js';
+import { computeCostUsdc, estimateTokensFromBytesSampled, priceUsageUsdc, type ServicePricing } from './pricing.js';
 import { formatUsdc } from './usdc-utils.js';
 import { parseJsonObject, tryParseJsonObject } from '@antseed/protocol/json-codec';
 import { nativeVideoAcceptance, nativeVideoRoute } from '@antseed/api-adapter';
@@ -1241,15 +1241,12 @@ export class BuyerPaymentNegotiator {
     const pricing = billingEntry?.tokenPricing
       ?? this._bpm.getSessionPricing(peer.peerId, service)
         ?? this._peerDefaultPricing(peer);
-    const tokenCostUsdc = pricing
-      ? computeCostUsdc(usage.freshInputTokens, usage.outputTokens, pricing, usage.cachedInputTokens)
-      : 0n;
+    const { costUsdc: tokenCostUsdc, priced: tokenPriced } = pricing
+      ? priceUsageUsdc(usage, pricing)
+      : { costUsdc: 0n, priced: false };
     const unitCostUsdc = unitBilling?.costUsdc ?? 0n;
     const costUsdc = tokenCostUsdc + unitCostUsdc;
     // A priced part keeps its own rounding allowance even when the buyer rounds it to zero.
-    const tokenPriced = pricing
-      ? hasPricedTokens(usage.freshInputTokens, usage.outputTokens, pricing, usage.cachedInputTokens)
-      : false;
     const unitPriced = unitModel && billingEntry && unitBilling
       ? hasPricedUnitBilling(unitModel, billingEntry.context, unitBilling.usage)
       : false;

@@ -21,6 +21,33 @@ export {
 
 const textDecoder = new TextDecoder();
 
+/**
+ * A price as peer metadata carries it. Metadata encodes prices as float32;
+ * this is the shortest decimal with the same float32 (0.7 stays 0.7, not
+ * 0.699999988). A seller that bills, and a colony pool that pays its workers,
+ * by this number and a buyer that reads it from the metadata price an answer
+ * the same, to the base unit.
+ */
+export function announcedPrice(price: number): number {
+  const single = Math.fround(price);
+  if (!Number.isFinite(single)) return single;
+  for (let digits = 1; digits <= 9; digits++) {
+    const candidate = Number(single.toPrecision(digits));
+    if (Math.fround(candidate) === single) return candidate;
+  }
+  return single;
+}
+
+/** `pricing` at its announced prices (announcedPrice). An unset cached-input price stays unset, an explicit zero stays zero. */
+export function announcedServicePricing<T extends ServicePricing>(pricing: T): T {
+  return {
+    ...pricing,
+    inputUsdPerMillion: announcedPrice(pricing.inputUsdPerMillion),
+    outputUsdPerMillion: announcedPrice(pricing.outputUsdPerMillion),
+    ...(pricing.cachedInputUsdPerMillion !== undefined ? { cachedInputUsdPerMillion: announcedPrice(pricing.cachedInputUsdPerMillion) } : {}),
+  };
+}
+
 /** Estimate token count from raw bytes using tokenx (~95-98% accuracy). */
 export function estimateTokensFromBytes(bytes: Uint8Array): number {
   const text = textDecoder.decode(bytes);
@@ -72,13 +99,97 @@ export function computeCostUsdc(
   const outputCost = outputTokens * pricing.outputUsdPerMillion;
   const costUsd = (freshCost + cachedCost + outputCost) / 1_000_000;
   const costBaseUnits = Math.max(0, Math.round(costUsd * 1_000_000));
+  if (!Number.isFinite(costBaseUnits)) return 0n;
   return BigInt(costBaseUnits);
+}
+
+/** Token counts as `parseResponseUsage` reads them: the input count includes its cached tokens. */
+export interface UsageCounts {
+  inputTokens: bigint | number;
+  cachedInputTokens: bigint | number;
+  outputTokens: bigint | number;
+  /** The input beyond the cache hits; when absent, the input count less the cached one. */
+  freshInputTokens?: bigint | number;
+}
+
+/** Priced token usage: its USDC cost in base units, and whether any count met a positive rate. */
+export interface PricedUsage {
+  costUsdc: bigint;
+  priced: boolean;
+}
+
+/** Clamp a token count to a non-negative integer BigInt; non-finite or non-positive numbers become 0n. */
+function nonNegativeTokenCount(value: bigint | number): bigint {
+  if (typeof value === 'bigint') return value > 0n ? value : 0n;
+  if (!Number.isFinite(value) || value <= 0) return 0n;
+  return BigInt(Math.trunc(value));
+}
+
+/**
+ * Fresh input tokens for `usage`: its explicit `freshInputTokens` when given,
+ * otherwise `inputTokens` minus `cachedInputTokens`. Every count is clamped at
+ * zero so negative values can neither reduce another component's cost nor
+ * inflate fresh input.
+ */
+export function freshInputTokens(
+  usage: Pick<UsageCounts, 'inputTokens' | 'cachedInputTokens' | 'freshInputTokens'>,
+): bigint {
+  if (usage.freshInputTokens !== undefined) {
+    return nonNegativeTokenCount(usage.freshInputTokens);
+  }
+  const input = nonNegativeTokenCount(usage.inputTokens);
+  const cached = nonNegativeTokenCount(usage.cachedInputTokens);
+  return input > cached ? input - cached : 0n;
+}
+
+/** Convert a non-negative BigInt count to a finite Number, returning null on IEEE-754 overflow. */
+function finiteTokenNumber(count: bigint): number | null {
+  const num = Number(count);
+  return Number.isFinite(num) ? num : null;
+}
+
+/**
+ * Price token usage as `parseResponseUsage` (`UsageTally`) reads it, cached input at the
+ * service's cached price, and say whether any token count met a positive rate (even if
+ * `costUsdc` rounds to `0n`). A negative or non-finite count is priced as 0, fractional
+ * number counts are truncated toward zero, and a count or cost product beyond IEEE-754
+ * finite range fails closed and prices the whole usage at `{ costUsdc: 0n, priced: false }`.
+ */
+export function priceUsageUsdc(usage: UsageCounts, pricing: ServicePricing): PricedUsage {
+  const fresh = finiteTokenNumber(freshInputTokens(usage));
+  const cached = finiteTokenNumber(nonNegativeTokenCount(usage.cachedInputTokens));
+  const output = finiteTokenNumber(nonNegativeTokenCount(usage.outputTokens));
+  if (fresh === null || cached === null || output === null) {
+    return { costUsdc: 0n, priced: false };
+  }
+  const cachedPrice = pricing.cachedInputUsdPerMillion ?? pricing.inputUsdPerMillion;
+  const totalCost = fresh * pricing.inputUsdPerMillion
+    + cached * cachedPrice
+    + output * pricing.outputUsdPerMillion;
+  if (!Number.isFinite(totalCost)) {
+    return { costUsdc: 0n, priced: false };
+  }
+  return {
+    costUsdc: computeCostUsdc(fresh, output, pricing, cached),
+    priced: hasPricedTokens(fresh, output, pricing, cached),
+  };
+}
+
+/**
+ * USDC cost of token usage as `parseResponseUsage` (`UsageTally`) reads it, cached input at the
+ * service's cached price: what a seller bills, what a buyer verifies and attributes, and what a colony
+ * worker records as owed, so all of them agree on what an answer costs. Those counts always have
+ * fresh = input − cached, so a worker's counts, which carry no fresh figure, price the same.
+ */
+export function computeUsageCostUsdc(usage: UsageCounts, pricing: ServicePricing): bigint {
+  return priceUsageUsdc(usage, pricing).costUsdc;
 }
 
 /**
  * Whether any reported token count meets a positive rate. Priced tokens can
- * still round to zero base units on the buyer, which prices with the 32-bit
- * floats a seller announced, while the seller rounds them to one.
+ * still round to zero base units on the buyer when the seller's configured
+ * price exceeds 32-bit float precision (the announced decimal rounds down on
+ * the buyer while the seller rounds up to one).
  */
 export function hasPricedTokens(
   freshInputTokens: number,

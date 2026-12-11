@@ -342,6 +342,8 @@ describe('BuyerPaymentManager: claimed cost against the buyer\'s own cost', () =
 
   /** One generated image, as a seller reports it in its NeedAuth. */
   const ONE_IMAGE: NeedAuthPayload['billingUsage'] = { version: 1, units: { output_images: '1' } };
+  /** Six generated images, as a seller reports them in its NeedAuth. */
+  const SIX_IMAGES: NeedAuthPayload['billingUsage'] = { version: 1, units: { output_images: '6' } };
 
   /** An image answer with `images` images and, when given, the token usage it reports. */
   const imageBody = (images: number, usage?: { input_tokens: number; output_tokens: number }): Uint8Array =>
@@ -575,85 +577,89 @@ describe('BuyerPaymentManager: claimed cost against the buyer\'s own cost', () =
       vi.stubEnv('ANTSEED_DEBUG', '1');
       const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
 
-      const { seller, buyer } = announceImageService({ inputUsdPerMillion: 10.00250000025, outputUsdPerMillion: 0 }, 0.0400005);
+      // Both configured prices exceed float32 precision so announcedPrice(f32) drops
+      // each component just below a half base unit: 300 tokens (2,004 vs 2,003) and
+      // 6 images (40,003 vs 40,002).
+      const { seller, buyer } = announceImageService({ inputUsdPerMillion: 6.678333334, outputUsdPerMillion: 0 }, 0.00666708334);
       const context = imageContext();
-      const sellerTokenCost = computeCostUsdc(200, 0, seller.tokenPricing, 0);
-      const sellerUnitCost = evaluateUnitBilling(seller.unitModel, context, { units: { output_images: 1 } });
-      const buyerTokenCost = computeCostUsdc(200, 0, buyer.tokenPricing, 0);
-      const buyerUnitCost = evaluateUnitBilling(buyer.unitModel, context, { units: { output_images: 1 } });
-      expect(sellerTokenCost).toBe(2_001n);
-      expect(buyerTokenCost).toBe(2_000n);
-      expect(sellerUnitCost).toBe(40_001n);
-      expect(buyerUnitCost).toBe(40_000n);
+      const sellerTokenCost = computeCostUsdc(300, 0, seller.tokenPricing, 0);
+      const sellerUnitCost = evaluateUnitBilling(seller.unitModel, context, { units: { output_images: 6 } });
+      const buyerTokenCost = computeCostUsdc(300, 0, buyer.tokenPricing, 0);
+      const buyerUnitCost = evaluateUnitBilling(buyer.unitModel, context, { units: { output_images: 6 } });
+      expect(sellerTokenCost).toBe(2_004n);
+      expect(buyerTokenCost).toBe(2_003n);
+      expect(sellerUnitCost).toBe(40_003n);
+      expect(buyerUnitCost).toBe(40_002n);
 
       const sellerTotalCost = sellerTokenCost + sellerUnitCost;
-      expect(sellerTotalCost).toBe(42_002n);
+      expect(sellerTotalCost).toBe(42_007n);
 
       const deliverImage = imageDeliverer(buyer.tokenPricing, buyer.unitModel);
-      const imageResponseBody = imageBody(1, { input_tokens: 200, output_tokens: 0 });
+      const imageResponseBody = imageBody(6, { input_tokens: 300, output_tokens: 0 });
 
-      // Honest hybrid claim (42,002 = 2,001 + 40,001 vs buyer's 42,000 = 2,000 + 40,000).
+      // Honest hybrid claim (42,007 = 2,004 + 40,003 vs buyer's 42,005 = 2,003 + 40,002).
       deliverImage('hybrid-honest', imageResponseBody);
-      await sellerClaims('hybrid-honest', sellerTotalCost, 200n, ONE_IMAGE);
+      await sellerClaims('hybrid-honest', sellerTotalCost, 300n, SIX_IMAGES);
       expect(sent).toHaveLength(1);
-      expect(manager.getVerifiedCost(sellerPeerId)).toBe(42_002n);
-      expect(signed()).toBe(42_002n);
+      expect(manager.getVerifiedCost(sellerPeerId)).toBe(42_007n);
+      expect(signed()).toBe(42_007n);
       expect(warn).not.toHaveBeenCalled();
 
-      // One base unit above both components' rounding allowance (42,003) is refused.
+      // One base unit above both components' rounding allowance (42,008) is refused.
       sent.length = 0;
       deliverImage('hybrid-over', imageResponseBody);
-      await sellerClaims('hybrid-over', 42_003n, 200n, ONE_IMAGE);
+      await sellerClaims('hybrid-over', 42_008n, 300n, SIX_IMAGES);
       expect(sent).toHaveLength(0);
-      expect(manager.getVerifiedCost(sellerPeerId)).toBe(42_002n);
+      expect(manager.getVerifiedCost(sellerPeerId)).toBe(42_007n);
 
-      // Pure unit charge (0 tokens) still gets only one base unit of rounding: 40,002 is refused.
-      deliverImage('unit-only-over', imageBody(1));
-      await sellerClaims('unit-only-over', 40_002n, 0n, ONE_IMAGE);
+      // Pure unit charge (0 tokens) still gets only one base unit of rounding: 40,004 is refused.
+      deliverImage('unit-only-over', imageBody(6));
+      await sellerClaims('unit-only-over', 40_004n, 0n, SIX_IMAGES);
       expect(sent).toHaveLength(0);
-      expect(manager.getVerifiedCost(sellerPeerId)).toBe(42_002n);
+      expect(manager.getVerifiedCost(sellerPeerId)).toBe(42_007n);
 
       // A seller cannot fabricate a token+unit split to gain a second rounding unit of verified cost
       // on a pure-unit response: verified cost is capped at 80,001 while the 1 excess unit draws from the overdraft window.
       deliverImage('two-images-fake-split', imageBody(2), PRICING, IMAGE_MODEL);
       await sellerClaims('two-images-fake-split', 80_002n, 40_000n, ONE_IMAGE);
-      expect(manager.getVerifiedCost(sellerPeerId)).toBe(42_002n + 80_001n);
-      expect(signed()).toBe(42_002n + 80_002n);
+      expect(manager.getVerifiedCost(sellerPeerId)).toBe(42_007n + 80_001n);
+      expect(signed()).toBe(42_007n + 80_002n);
     });
 
     // A priced part that float32 metadata quantization rounds to zero on the
-    // buyer keeps one base unit of rounding. 25 fresh tokens at $0.02 per
-    // million, and an image at $0.0000005, are each half a base unit: the
-    // seller's configured price rounds them up to 1, the buyer's float32 price
-    // down to 0.
+    // buyer keeps one base unit of rounding. 35 fresh tokens at $0.01428571429
+    // per million (announced as 0.014285714), and 6 images at $0.000000083333334
+    // each (announced as 8.333333e-8), sit just across half a base unit: the
+    // seller's configured price rounds them up to 1, the buyer's announced
+    // decimal down to 0.
     it.each([
       {
         name: 'tokens round down to zero',
-        tokenPricing: { inputUsdPerMillion: 0.02, outputUsdPerMillion: 0 },
-        imagePriceUsd: 0.0400005,
-        tokens: 25,
+        tokenPricing: { inputUsdPerMillion: 0.01428571429, outputUsdPerMillion: 0 },
+        imagePriceUsd: 0.00666708334,
+        tokens: 35,
         sellerTokenCost: 1n,
         buyerTokenCost: 0n,
-        sellerUnitCost: 40_001n,
-        buyerUnitCost: 40_000n,
-        honestClaim: 40_002n,
+        sellerUnitCost: 40_003n,
+        buyerUnitCost: 40_002n,
+        honestClaim: 40_004n,
       },
       {
         name: 'units round down to zero',
-        tokenPricing: { inputUsdPerMillion: 10.00250000025, outputUsdPerMillion: 0 },
-        imagePriceUsd: 0.0000005,
-        tokens: 200,
-        sellerTokenCost: 2_001n,
-        buyerTokenCost: 2_000n,
+        tokenPricing: { inputUsdPerMillion: 6.678333334, outputUsdPerMillion: 0 },
+        imagePriceUsd: 0.000000083333334,
+        tokens: 300,
+        sellerTokenCost: 2_004n,
+        buyerTokenCost: 2_003n,
         sellerUnitCost: 1n,
         buyerUnitCost: 0n,
-        honestClaim: 2_002n,
+        honestClaim: 2_005n,
       },
       {
         name: 'both tokens and units round down to zero',
-        tokenPricing: { inputUsdPerMillion: 0.02, outputUsdPerMillion: 0 },
-        imagePriceUsd: 0.0000005,
-        tokens: 25,
+        tokenPricing: { inputUsdPerMillion: 0.01428571429, outputUsdPerMillion: 0 },
+        imagePriceUsd: 0.000000083333334,
+        tokens: 35,
         sellerTokenCost: 1n,
         buyerTokenCost: 0n,
         sellerUnitCost: 1n,
@@ -673,19 +679,19 @@ describe('BuyerPaymentManager: claimed cost against the buyer\'s own cost', () =
       vi.stubEnv('ANTSEED_DEBUG', '1');
       const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
       const context = imageContext();
-      const oneImage = { units: { output_images: 1 } };
+      const sixImages = { units: { output_images: 6 } };
 
       const { seller, buyer } = announceImageService(tokenPricing, imagePriceUsd);
       expect(computeCostUsdc(tokens, 0, seller.tokenPricing, 0)).toBe(sellerTokenCost);
       expect(computeCostUsdc(tokens, 0, buyer.tokenPricing, 0)).toBe(buyerTokenCost);
-      expect(evaluateUnitBilling(seller.unitModel, context, oneImage)).toBe(sellerUnitCost);
-      expect(evaluateUnitBilling(buyer.unitModel, context, oneImage)).toBe(buyerUnitCost);
+      expect(evaluateUnitBilling(seller.unitModel, context, sixImages)).toBe(sellerUnitCost);
+      expect(evaluateUnitBilling(buyer.unitModel, context, sixImages)).toBe(buyerUnitCost);
       expect(sellerTokenCost + sellerUnitCost).toBe(honestClaim);
       const deliverImage = imageDeliverer(buyer.tokenPricing, buyer.unitModel);
-      const body = imageBody(1, { input_tokens: tokens, output_tokens: 0 });
+      const body = imageBody(6, { input_tokens: tokens, output_tokens: 0 });
 
       deliverImage('honest', body);
-      await sellerClaims('honest', honestClaim, BigInt(tokens), ONE_IMAGE);
+      await sellerClaims('honest', honestClaim, BigInt(tokens), SIX_IMAGES);
       expect(sent).toHaveLength(1);
       expect(manager.getVerifiedCost(sellerPeerId)).toBe(honestClaim);
       expect(signed()).toBe(honestClaim);
@@ -694,65 +700,65 @@ describe('BuyerPaymentManager: claimed cost against the buyer\'s own cost', () =
       // One base unit above both components' rounding allowance is refused.
       sent.length = 0;
       deliverImage('over', body);
-      await sellerClaims('over', honestClaim + 1n, BigInt(tokens), ONE_IMAGE);
+      await sellerClaims('over', honestClaim + 1n, BigInt(tokens), SIX_IMAGES);
       expect(sent).toHaveLength(0);
       expect(manager.getVerifiedCost(sellerPeerId)).toBe(honestClaim);
       expect(signed()).toBe(honestClaim);
     });
 
     it('closes cooperatively at an honest hybrid claim whose token part rounds to zero on the buyer', async () => {
-      const { buyer } = announceImageService({ inputUsdPerMillion: 0.02, outputUsdPerMillion: 0 }, 0.0400005);
+      const { buyer } = announceImageService({ inputUsdPerMillion: 0.01428571429, outputUsdPerMillion: 0 }, 0.00666708334);
       const deliverImage = imageDeliverer(buyer.tokenPricing, buyer.unitModel);
 
-      // 40,002 = 1 + 40,001 against the buyer's 40,000 = 0 + 40,000.
-      deliverImage('token-rounds-to-zero', imageBody(1, { input_tokens: 25, output_tokens: 0 }));
-      await sellerClaims('token-rounds-to-zero', 40_002n, 25n, ONE_IMAGE);
-      expect(manager.getVerifiedCost(sellerPeerId)).toBe(40_002n);
-      expect(signed()).toBe(40_002n);
-      // The cooperative close signs the same 40,002.
-      expect((await manager.buildCloseChannelRequest(sellerPeerId)).cumulativeAmount).toBe('40002');
+      // 40,004 = 1 + 40,003 against the buyer's 40,002 = 0 + 40,002.
+      deliverImage('token-rounds-to-zero', imageBody(6, { input_tokens: 35, output_tokens: 0 }));
+      await sellerClaims('token-rounds-to-zero', 40_004n, 35n, SIX_IMAGES);
+      expect(manager.getVerifiedCost(sellerPeerId)).toBe(40_004n);
+      expect(signed()).toBe(40_004n);
+      // The cooperative close signs the same 40,004.
+      expect((await manager.buildCloseChannelRequest(sellerPeerId)).cumulativeAmount).toBe('40004');
     });
 
     it('gives no rounding unit to free tokens, free input tokens, no tokens, or tokens the delivered answer did not carry', async () => {
       vi.stubEnv('ANTSEED_DEBUG', '1');
       vi.spyOn(console, 'warn').mockImplementation(() => {});
-      const { buyer } = announceImageService({ inputUsdPerMillion: 0.02, outputUsdPerMillion: 0 }, 0.0400005);
+      const { buyer } = announceImageService({ inputUsdPerMillion: 0.01428571429, outputUsdPerMillion: 0 }, 0.00666708334);
       const deliverImage = imageDeliverer(buyer.tokenPricing, buyer.unitModel);
-      const twentyFiveTokensBody = imageBody(1, { input_tokens: 25, output_tokens: 0 });
+      const thirtyFiveTokensBody = imageBody(6, { input_tokens: 35, output_tokens: 0 });
 
-      // Free tokens price to zero on both sides: the image keeps its one base
-      // unit of rounding and the tokens get none, so 40,002 is refused.
+      // Free tokens price to zero on both sides: the images keep their one base
+      // unit of rounding and the tokens get none, so 40,004 is refused.
       const verifiedBefore = manager.getVerifiedCost(sellerPeerId);
-      deliverImage('free-tokens', twentyFiveTokensBody, { inputUsdPerMillion: 0, outputUsdPerMillion: 0 });
-      await sellerClaims('free-tokens', 40_002n, 25n, ONE_IMAGE);
+      deliverImage('free-tokens', thirtyFiveTokensBody, { inputUsdPerMillion: 0, outputUsdPerMillion: 0 });
+      await sellerClaims('free-tokens', 40_004n, 35n, SIX_IMAGES);
       expect(sent).toHaveLength(0);
       expect(manager.getVerifiedCost(sellerPeerId)).toBe(verifiedBefore);
 
       // A paid output rate does not make free input tokens a priced component when no output tokens were reported.
-      deliverImage('free-input-tokens', twentyFiveTokensBody, { inputUsdPerMillion: 0, outputUsdPerMillion: 10 });
-      await sellerClaims('free-input-tokens', 40_002n, 25n, ONE_IMAGE);
+      deliverImage('free-input-tokens', thirtyFiveTokensBody, { inputUsdPerMillion: 0, outputUsdPerMillion: 10 });
+      await sellerClaims('free-input-tokens', 40_004n, 35n, SIX_IMAGES);
       expect(sent).toHaveLength(0);
       expect(manager.getVerifiedCost(sellerPeerId)).toBe(verifiedBefore);
 
       // A positive token rate gives no allowance for zero tokens.
-      deliverImage('no-tokens', imageBody(1, { input_tokens: 0, output_tokens: 0 }));
-      await sellerClaims('no-tokens', 40_002n, 0n, ONE_IMAGE);
+      deliverImage('no-tokens', imageBody(6, { input_tokens: 0, output_tokens: 0 }));
+      await sellerClaims('no-tokens', 40_004n, 0n, SIX_IMAGES);
       expect(sent).toHaveLength(0);
       expect(manager.getVerifiedCost(sellerPeerId)).toBe(verifiedBefore);
 
-      // A seller cannot fabricate 25 tokens on an answer that carried none to
+      // A seller cannot fabricate 35 tokens on an answer that carried none to
       // gain a second rounding unit of verified cost: the buyer's own cost of
-      // the delivered answer caps it at 40,001, and the 1 excess unit draws
+      // the delivered answer caps it at 40,003, and the 1 excess unit draws
       // from the overdraft window.
       const signedBefore = signed();
-      deliverImage('fabricated-tokens', imageBody(1));
-      await sellerClaims('fabricated-tokens', 40_002n, 25n, ONE_IMAGE);
+      deliverImage('fabricated-tokens', imageBody(6));
+      await sellerClaims('fabricated-tokens', 40_004n, 35n, SIX_IMAGES);
       expect(sent).toHaveLength(1);
       expect(
         manager.getVerifiedCost(sellerPeerId) - verifiedBefore,
         'verified a rounding unit for tokens the delivered answer did not carry',
-      ).toBe(40_001n);
-      expect(signed()).toBe(signedBefore + 40_002n);
+      ).toBe(40_003n);
+      expect(signed()).toBe(signedBefore + 40_004n);
     });
 
     it.each([0, -1, Number.NaN, Number.POSITIVE_INFINITY])('with costToleranceMultiplier set to %s, refuses a priced hybrid component that rounds to zero on the buyer', async (multiplier) => {
@@ -760,27 +766,27 @@ describe('BuyerPaymentManager: claimed cost against the buyer\'s own cost', () =
       vi.stubEnv('ANTSEED_DEBUG', '1');
       vi.spyOn(console, 'warn').mockImplementation(() => {});
 
-      const { buyer } = announceImageService({ inputUsdPerMillion: 0.02, outputUsdPerMillion: 0 }, 0.0400005);
+      const { buyer } = announceImageService({ inputUsdPerMillion: 0.01428571429, outputUsdPerMillion: 0 }, 0.00666708334);
       const deliverImage = imageDeliverer(buyer.tokenPricing, buyer.unitModel);
-      deliverImage('invalid-tolerance', imageBody(1, { input_tokens: 25, output_tokens: 0 }));
-      await sellerClaims('invalid-tolerance', 40_002n, 25n, ONE_IMAGE);
+      deliverImage('invalid-tolerance', imageBody(6, { input_tokens: 35, output_tokens: 0 }));
+      await sellerClaims('invalid-tolerance', 40_004n, 35n, SIX_IMAGES);
       expect(sent).toHaveLength(0);
       expect(manager.getVerifiedCost(sellerPeerId)).toBe(0n);
     });
   });
 
   /**
-   * A charge with one priced part (an image, or tokens) that the seller's
-   * configured price rounds to one base unit and the buyer's 32-bit float
-   * price rounds to zero, on a channel with no overdraft window: only cost the
-   * buyer verifies can be signed.
+   * A charge with one priced part (images, or tokens) that the seller's
+   * configured price rounds to one base unit and the buyer's announced decimal
+   * (quantized through 32-bit float metadata) rounds to zero, on a channel
+   * with no overdraft window: only cost the buyer verifies can be signed.
    */
   describe('a single priced part that rounds to zero on the buyer, with no overdraft window', () => {
-    const oneImage = { units: { output_images: 1 } };
-    /** Half a base unit per image, beside $1 per million tokens. */
-    const halfUnitImage = () => announceImageService(PRICING, 0.0000005);
-    /** 25 fresh tokens at $0.02 per million are half a base unit, beside a $0.04 image. */
-    const halfUnitTokens = () => announceImageService({ inputUsdPerMillion: 0.02, outputUsdPerMillion: 0 }, 0.0400005);
+    const sixImages = { units: { output_images: 6 } };
+    /** 6 images at $0.000000083333334 each cross half a base unit on float32 announce, beside $1 per million tokens. */
+    const halfUnitImage = () => announceImageService(PRICING, 0.000000083333334);
+    /** 35 fresh tokens at $0.01428571429 per million cross half a base unit on float32 announce, beside a $0.00666708334 image. */
+    const halfUnitTokens = () => announceImageService({ inputUsdPerMillion: 0.01428571429, outputUsdPerMillion: 0 }, 0.00666708334);
 
     /** Delivers a chat answer reporting `inputTokens` input tokens, priced the way the buyer prices a response it received. */
     const deliverChat = (requestId: string, inputTokens: number, tokenPricing: ServicePricing): void => {
@@ -817,12 +823,12 @@ describe('BuyerPaymentManager: claimed cost against the buyer\'s own cost', () =
     it('counts and signs an honest one-unit claim for a priced image with no tokens, without a warning, and refuses two', async () => {
       const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
       const { seller, buyer } = halfUnitImage();
-      expect(evaluateUnitBilling(seller.unitModel, imageContext(), oneImage)).toBe(1n);
-      expect(evaluateUnitBilling(buyer.unitModel, imageContext(), oneImage)).toBe(0n);
+      expect(evaluateUnitBilling(seller.unitModel, imageContext(), sixImages)).toBe(1n);
+      expect(evaluateUnitBilling(buyer.unitModel, imageContext(), sixImages)).toBe(0n);
       const deliverImage = imageDeliverer(buyer.tokenPricing, buyer.unitModel);
 
-      deliverImage('unit-honest', imageBody(1));
-      await sellerClaims('unit-honest', 1n, 0n, ONE_IMAGE);
+      deliverImage('unit-honest', imageBody(6));
+      await sellerClaims('unit-honest', 1n, 0n, SIX_IMAGES);
       expect(sent).toHaveLength(1);
       expect(manager.getVerifiedCost(sellerPeerId)).toBe(1n);
       expect(signed()).toBe(1n);
@@ -831,8 +837,8 @@ describe('BuyerPaymentManager: claimed cost against the buyer\'s own cost', () =
       expect((await manager.buildCloseChannelRequest(sellerPeerId)).cumulativeAmount).toBe('1');
 
       sent.length = 0;
-      deliverImage('unit-over', imageBody(1));
-      await sellerClaims('unit-over', 2n, 0n, ONE_IMAGE);
+      deliverImage('unit-over', imageBody(6));
+      await sellerClaims('unit-over', 2n, 0n, SIX_IMAGES);
       expect(sent).toHaveLength(0);
       expect(manager.getVerifiedCost(sellerPeerId)).toBe(1n);
       expect(signed()).toBe(1n);
@@ -847,25 +853,25 @@ describe('BuyerPaymentManager: claimed cost against the buyer\'s own cost', () =
         components: [{ unit: 'output_images', priceUsd: 0, match: { size: '1024x1024' } }],
       };
 
-      deliverImage('free-image', imageBody(1), buyer.tokenPricing, freeImageModel);
-      await sellerClaims('free-image', 1n, 0n, ONE_IMAGE);
+      deliverImage('free-image', imageBody(6), buyer.tokenPricing, freeImageModel);
+      await sellerClaims('free-image', 1n, 0n, SIX_IMAGES);
       expect(sent, 'signed a claim for a free image').toHaveLength(0);
       expect(manager.getVerifiedCost(sellerPeerId)).toBe(0n);
 
       deliverImage('no-images', imageBody(0));
-      await sellerClaims('no-images', 1n, 0n, ONE_IMAGE);
+      await sellerClaims('no-images', 1n, 0n, SIX_IMAGES);
       expect(sent, 'signed a claim for an answer with no images').toHaveLength(0);
       expect(manager.getVerifiedCost(sellerPeerId)).toBe(0n);
 
       // Cut off with no answer to price.
       manager.beginPaidRequest(sellerPeerId);
       manager.endPaidRequest(sellerPeerId, 'cut-off', false);
-      await sellerClaims('cut-off', 1n, 0n, ONE_IMAGE);
+      await sellerClaims('cut-off', 1n, 0n, SIX_IMAGES);
       expect(sent, 'signed a claim for a request that was cut off').toHaveLength(0);
       expect(manager.getVerifiedCost(sellerPeerId)).toBe(0n);
 
       // Never delivered at all.
-      await sellerClaims('never-delivered', 1n, 0n, ONE_IMAGE);
+      await sellerClaims('never-delivered', 1n, 0n, SIX_IMAGES);
       expect(sent, 'signed a claim for a request that was never delivered').toHaveLength(0);
       expect(manager.getVerifiedCost(sellerPeerId)).toBe(0n);
       expect(signed()).toBe(0n);
@@ -873,14 +879,14 @@ describe('BuyerPaymentManager: claimed cost against the buyer\'s own cost', () =
 
     it('caps a fabricated token split on a priced image with no tokens at the one base unit the delivered answer allows', async () => {
       vi.spyOn(console, 'warn').mockImplementation(() => {});
-      const { seller, buyer } = announceImageService({ inputUsdPerMillion: 0.02, outputUsdPerMillion: 0 }, 0.0000005);
-      expect(computeCostUsdc(25, 0, seller.tokenPricing, 0)).toBe(1n);
-      expect(computeCostUsdc(25, 0, buyer.tokenPricing, 0)).toBe(0n);
+      const { seller, buyer } = announceImageService({ inputUsdPerMillion: 0.01428571429, outputUsdPerMillion: 0 }, 0.000000083333334);
+      expect(computeCostUsdc(35, 0, seller.tokenPricing, 0)).toBe(1n);
+      expect(computeCostUsdc(35, 0, buyer.tokenPricing, 0)).toBe(0n);
       const deliverImage = imageDeliverer(buyer.tokenPricing, buyer.unitModel);
 
-      // The answer carried no tokens: the seller claims 2 = 1 for 25 tokens it made up + 1 for the image.
-      deliverImage('fabricated-split', imageBody(1));
-      await sellerClaims('fabricated-split', 2n, 25n, ONE_IMAGE);
+      // The answer carried no tokens: the seller claims 2 = 1 for 35 tokens it made up + 1 for the images.
+      deliverImage('fabricated-split', imageBody(6));
+      await sellerClaims('fabricated-split', 2n, 35n, SIX_IMAGES);
       expect(
         manager.getVerifiedCost(sellerPeerId),
         'verified a rounding unit for tokens the delivered answer did not carry',
@@ -892,20 +898,20 @@ describe('BuyerPaymentManager: claimed cost against the buyer\'s own cost', () =
     it('counts and signs an honest one-unit claim for priced tokens with no unit billing, without a warning, and counts one unit of a two-unit claim', async () => {
       const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
       const { seller, buyer } = halfUnitTokens();
-      expect(computeCostUsdc(25, 0, seller.tokenPricing, 0)).toBe(1n);
-      expect(computeCostUsdc(25, 0, buyer.tokenPricing, 0)).toBe(0n);
+      expect(computeCostUsdc(35, 0, seller.tokenPricing, 0)).toBe(1n);
+      expect(computeCostUsdc(35, 0, buyer.tokenPricing, 0)).toBe(0n);
 
-      deliverChat('tokens-honest', 25, buyer.tokenPricing);
-      await sellerClaims('tokens-honest', 1n, 25n);
+      deliverChat('tokens-honest', 35, buyer.tokenPricing);
+      await sellerClaims('tokens-honest', 1n, 35n);
       expect(sent).toHaveLength(1);
       expect(manager.getVerifiedCost(sellerPeerId)).toBe(1n);
       expect(signed()).toBe(1n);
       expect(warn).not.toHaveBeenCalled();
 
-      // Two units for the same 25 tokens: one counts, and with no overdraft window only that one is signed.
+      // Two units for the same 35 tokens: one counts, and with no overdraft window only that one is signed.
       sent.length = 0;
-      deliverChat('tokens-over', 25, buyer.tokenPricing);
-      await sellerClaims('tokens-over', 2n, 25n);
+      deliverChat('tokens-over', 35, buyer.tokenPricing);
+      await sellerClaims('tokens-over', 2n, 35n);
       expect(sent).toHaveLength(1);
       expect(manager.getVerifiedCost(sellerPeerId)).toBe(2n);
       expect(signed()).toBe(2n);
@@ -915,8 +921,8 @@ describe('BuyerPaymentManager: claimed cost against the buyer\'s own cost', () =
       vi.spyOn(console, 'warn').mockImplementation(() => {});
       const { buyer } = halfUnitTokens();
 
-      deliverChat('free-tokens', 25, { inputUsdPerMillion: 0, outputUsdPerMillion: 0 });
-      await sellerClaims('free-tokens', 1n, 25n);
+      deliverChat('free-tokens', 35, { inputUsdPerMillion: 0, outputUsdPerMillion: 0 });
+      await sellerClaims('free-tokens', 1n, 35n);
       expect(sent, 'signed a claim for free tokens').toHaveLength(0);
       expect(manager.getVerifiedCost(sellerPeerId)).toBe(0n);
 
@@ -930,15 +936,15 @@ describe('BuyerPaymentManager: claimed cost against the buyer\'s own cost', () =
     it.each([0, -1, Number.NaN, Number.POSITIVE_INFINITY])('with costToleranceMultiplier set to %s, gives no allowance to a priced part that rounds to zero', async (multiplier) => {
       await newManager({ costToleranceMultiplier: multiplier, maxPerRequestUsdc: 0n });
       vi.spyOn(console, 'warn').mockImplementation(() => {});
-      const { buyer } = announceImageService({ inputUsdPerMillion: 0.02, outputUsdPerMillion: 0 }, 0.0000005);
+      const { buyer } = announceImageService({ inputUsdPerMillion: 0.01428571429, outputUsdPerMillion: 0 }, 0.000000083333334);
       const deliverImage = imageDeliverer(buyer.tokenPricing, buyer.unitModel);
 
-      deliverImage('invalid-tolerance-unit', imageBody(1));
-      await sellerClaims('invalid-tolerance-unit', 1n, 0n, ONE_IMAGE);
-      deliverImage('invalid-tolerance-hybrid', imageBody(1, { input_tokens: 25, output_tokens: 0 }));
-      await sellerClaims('invalid-tolerance-hybrid', 1n, 25n, ONE_IMAGE);
-      deliverChat('invalid-tolerance-tokens', 25, buyer.tokenPricing);
-      await sellerClaims('invalid-tolerance-tokens', 1n, 25n);
+      deliverImage('invalid-tolerance-unit', imageBody(6));
+      await sellerClaims('invalid-tolerance-unit', 1n, 0n, SIX_IMAGES);
+      deliverImage('invalid-tolerance-hybrid', imageBody(6, { input_tokens: 35, output_tokens: 0 }));
+      await sellerClaims('invalid-tolerance-hybrid', 1n, 35n, SIX_IMAGES);
+      deliverChat('invalid-tolerance-tokens', 35, buyer.tokenPricing);
+      await sellerClaims('invalid-tolerance-tokens', 1n, 35n);
 
       expect(sent).toHaveLength(0);
       expect(manager.getVerifiedCost(sellerPeerId)).toBe(0n);

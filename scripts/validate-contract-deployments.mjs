@@ -11,7 +11,9 @@
 
 import { readFile, readdir } from 'node:fs/promises';
 import path from 'node:path';
-import { generatedChainConfigFile, renderContractChainConfig } from './generate-contract-chain-config.mjs';
+import {
+  generatedChainConfigFile, generatedSwiftChannelsFile, isCanonicalDeploymentsRoot, renderContractChainConfig, renderSwiftChannels,
+} from './generate-contract-chain-config.mjs';
 import { buildReleaseOwners } from './deployments/index.mjs';
 
 const deploymentsRoot = process.env.CONTRACT_DEPLOYMENTS_ROOT
@@ -179,10 +181,14 @@ if (isMain) {
 
   for (const network of networks) await validateNetwork(network);
 
-  if (!process.env.CONTRACT_DEPLOYMENTS_ROOT) {
+  // The generated files come from the canonical records, so check them whenever those are the ones validated.
+  if (isCanonicalDeploymentsRoot(deploymentsRoot)) {
     const generated = await readFile(generatedChainConfigFile, 'utf8');
     if (generated !== await renderContractChainConfig()) {
       throw new Error(`${generatedChainConfigFile} is stale; run node scripts/generate-contract-chain-config.mjs`);
+    }
+    if (await readFile(generatedSwiftChannelsFile, 'utf8') !== await renderSwiftChannels()) {
+      throw new Error(`${generatedSwiftChannelsFile} is stale; run node scripts/generate-contract-chain-config.mjs`);
     }
   }
 

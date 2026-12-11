@@ -1,7 +1,7 @@
 import { randomBytes } from 'node:crypto';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { mkdir, readFile, rename, writeFile } from 'node:fs/promises';
+import { readFile } from 'node:fs/promises';
 import { homedir } from 'node:os';
 import Fastify, { type FastifyInstance } from 'fastify';
 import fastifyCors from '@fastify/cors';
@@ -15,6 +15,7 @@ import { assertSelectedWallet, registerRoutes } from './routes.js';
 import { BrowserSigning } from './browser-signer.js';
 import { getAddress, ZeroAddress, id as eventId } from 'ethers';
 import { ViewCache } from './view-cache.js';
+import { privateJsonFile, updatePrivateJson } from './private-state.js';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 
@@ -58,6 +59,25 @@ export interface AntsServer {
   pauseWrites(): void;
   listen(): Promise<string>;
   close(): Promise<void>;
+}
+
+/** An EVM address as the dashboard's state files hold it. */
+const ADDRESS_PATTERN = /^0x[0-9a-fA-F]{40}$/;
+
+/** The linked colony pools a saved file lists (lowercase), leaving out anything malformed. */
+function savedColonyPools(saved: unknown): string[] {
+  if (!Array.isArray(saved)) return [];
+  return [...new Set(saved.filter((address): address is string => typeof address === 'string' && ADDRESS_PATTERN.test(address)).map((address) => address.toLowerCase()))];
+}
+
+/** The linked Macs per pool a saved file lists (lowercase), leaving out anything malformed. */
+function savedColonyPoolWorkers(saved: unknown): Record<string, string[]> {
+  if (!saved || typeof saved !== 'object' || Array.isArray(saved)) return {};
+  const workers: Record<string, string[]> = {};
+  for (const [pool, linked] of Object.entries(saved as Record<string, unknown>)) {
+    if (ADDRESS_PATTERN.test(pool)) workers[pool.toLowerCase()] = savedColonyPools(linked);
+  }
+  return workers;
 }
 
 async function readCryptoOverrides(configPath: string): Promise<Record<string, unknown>> {
@@ -144,24 +164,46 @@ export async function createAntsServer(options: AntsServerOptions): Promise<Ants
   }
   const statePrefix = options.stateKey ? `${chain.evmChainId}-${options.stateKey.replace(/[^A-Za-z0-9_-]/g, '_')}` : `${chain.evmChainId}`;
 
+  // Colony pools linked through this dashboard (Rewards → Link a Mac), so a restart still shows them.
+  const colonyPoolsPath = path.join(dataDir, 'ants-activity', `${statePrefix}-colony-pools.json`);
+  const configuredPools = new Set((context.chain.colonyPoolAddresses ?? []).map((address) => address.toLowerCase()));
+  try {
+    const linked = savedColonyPools(JSON.parse(await readFile(colonyPoolsPath, 'utf8')));
+    if (linked.length > 0) context.chain.colonyPoolAddresses = [...(context.chain.colonyPoolAddresses ?? []), ...linked];
+  } catch (error) { if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw new Error('Could not read the linked colony pools. Preserve the file and resolve the error before continuing.', { cause: error }); }
+  // Each link or forget changes what is on disk (one at a time per file), never writes this session's whole list:
+  // another session of the same member and workspace shares the file, and its links must survive this one's saves.
+  context.saveColonyPool = async (change) => {
+    await updatePrivateJson(colonyPoolsPath, (saved) => {
+      const pools = savedColonyPools(saved);
+      if ('remove' in change) return pools.filter((pool) => pool !== change.remove);
+      return configuredPools.has(change.add) || pools.includes(change.add) ? pools : [...pools, change.add];
+    });
+  };
+  // The Macs linked here, per pool: their ANTS from before the link stay theirs, claimed to this wallet with claimAntsFor.
+  const colonyWorkersPath = path.join(dataDir, 'ants-activity', `${statePrefix}-colony-pool-workers.json`);
+  try {
+    const saved = savedColonyPoolWorkers(JSON.parse(await readFile(colonyWorkersPath, 'utf8')));
+    for (const [pool, workers] of Object.entries(saved)) for (const worker of workers) await context.rememberColonyPoolWorker(pool, worker);
+  } catch (error) { if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw new Error('Could not read the linked Macs. Preserve the file and resolve the error before continuing.', { cause: error }); }
+  // Like the pools: add this Mac to what is on disk.
+  context.saveColonyPoolWorker = async (pool, worker) => {
+    await updatePrivateJson(colonyWorkersPath, (saved) => {
+      const workers = savedColonyPoolWorkers(saved);
+      const linked = workers[pool] ?? [];
+      if (!linked.includes(worker)) workers[pool] = [...linked, worker];
+      return workers;
+    });
+  };
+
   const views = new ViewCache();
   const historyPath = path.join(dataDir, 'ants-activity', `${statePrefix}-positions.json`);
   try {
     const saved = JSON.parse(await readFile(historyPath, 'utf8')) as Array<[number, string]>;
-    for (const [positionId, owner] of saved) if (Number.isSafeInteger(positionId) && positionId > 0 && /^0x[0-9a-fA-F]{40}$/.test(owner)) context.localPositionIds.set(positionId, owner);
+    for (const [positionId, owner] of saved) if (Number.isSafeInteger(positionId) && positionId > 0 && ADDRESS_PATTERN.test(owner)) context.localPositionIds.set(positionId, owner);
   } catch (error) { if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw new Error('Could not read local position history. Preserve the file and resolve the error before continuing.', { cause: error }); }
-  /** Saves run one at a time, so an older snapshot can never be renamed over a newer one. */
-  let historySaved: Promise<void> = Promise.resolve();
-  const saveHistory = () => {
-    const save = historySaved.then(async () => {
-      await mkdir(path.dirname(historyPath), { recursive: true, mode: 0o700 });
-      const temporary = `${historyPath}.${randomBytes(8).toString('hex')}.tmp`;
-      await writeFile(temporary, JSON.stringify([...context.localPositionIds]), { mode: 0o600 });
-      await rename(temporary, historyPath);
-    });
-    historySaved = save.catch(() => {});
-    return save;
-  };
+  const writeHistory = privateJsonFile<Array<[number, string]>>(historyPath);
+  const saveHistory = () => writeHistory([...context.localPositionIds]);
   /**
    * Remember positions `hash` created for `owner` (the wallet that started the action, which may since have switched).
    * Best-effort bookkeeping: an RPC hiccup or a full disk is logged and never fails the step that confirmed.
