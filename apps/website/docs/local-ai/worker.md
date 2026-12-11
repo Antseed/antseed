@@ -18,11 +18,16 @@ npm install -g @antseed/provider-colony-pool
 
 antseed-pool-worker \
   --pool wss://pool.example.com:8790 \
-  --services qwen3.5-2b=qwen3.5:2b \
-  --base-url http://127.0.0.1:11434
+  --services qwen3.5-2b=mlx-community/Qwen3.5-2B-MLX-4bit \
+  --models qwen3.5-2b=mlx-community/Qwen3.5-2B-MLX-4bit@93760be4f1f69842a46bc13dbdc0f19e291392a3 \
+  --base-url http://127.0.0.1:8080
 ```
 
+This one serves `qwen3.5-2b` from `mlx_lm.server` on its default port, running that model at that revision.
+
 `--services` lists the services the pool sells that you serve, each optionally mapped to the model name your local server uses (`service=localModel`). The pool sends each new service a short test ("Reply with the single word: ready") and routes buyers to it only once the answer is right.
+
+`--models` reports the model each service runs, as `repo@revision`. A pool that pins its models routes a service only to workers reporting exactly the pinned one, so pass the pins its operator publishes (the example uses the pin from [Run a pool](/docs/local-ai/run-a-pool)). The Node.js worker does not take them from the pool: only Antseed Colony on a Mac does.
 
 On first run the worker creates its key in `~/.antseed-worker/key`. That key's address is your worker address: it receives your share of each settlement, or links it to a wallet of your choice.
 
