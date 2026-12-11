@@ -371,8 +371,10 @@ seal under its response key.
 - With an RPC endpoint, a worker serves a bound request in full only on a
   verified channel: an **Active** channel (status 1 in AntseedChannels
   `channels(bytes32)`; a settled or timed-out channel keeps its buyer and
-  seller but is refused) that the chain shows belongs to the signing buyer and
-  to the pool seller. Every full request reads the channel again, so one
+  seller but is refused) whose buyer has not requested a timeout close
+  (`closeRequestedAt` 0: such a channel stays Active, but its buyer can
+  withdraw the deposit once the grace period ends) and that the chain shows
+  belongs to the signing buyer and to the pool seller. Every full request reads the channel again, so one
   closed since its last request gets no more work. That is one RPC read a
   request at most: requests that arrive while a read runs share it, refusals
   are final, and verdicts are kept per pool seller. A channel that belongs to
@@ -469,11 +471,15 @@ and only up to what the worker's sealed usage costs: every billed count
 the token cost may not exceed the cost of the sealed usage, with no estimate
 tolerance. A NeedAuth for a request whose answer is tampered with, truncated
 or missing is refused. Per-request authorizations are priced from the sealed
-usage. A buyer never forgets that a request went to a worker: when its cache
-of unpaid worker requests is full, the oldest one's ID is kept and a later
-payment request naming it is refused (past 16,384 such IDs for one seller,
-the buyer sends that seller no more worker requests), and a payment request
-from a different seller naming a worker request is refused.
+usage. A buyer never forgets that a request went to a worker: a request still
+awaiting its answer is never dropped from its cache (its answer may still come
+and must be judged and credited), so with 512 of them outstanding a new worker
+request fails locally until some finish. A failed one may be dropped, its ID
+kept, and a later payment request naming it is refused (past 16,384 such IDs
+for one seller, the buyer sends that seller no more worker requests), and a
+payment request from a different seller naming a worker request is refused.
+A worker request whose record was dropped is never paid through another
+request's authorization either.
 
 A buyer pays a colony-pool seller only for requests it sent that seller: a
 delivered-cost NeedAuth that names no request, or one the buyer never sent it,
@@ -486,6 +492,32 @@ cost was only partly signed (capped at the reserve ceiling) is kept, with its
 worker and sealed usage, until the remainder is signed; past 4,096 such
 requests to one seller the buyer sends that seller no more worker requests
 until its reserve grows.
+
+The pool's seller settles the auth it holds last, while each worker serves on
+the `pay` its request carries, so the seller makes sure the first always pays
+at least what the second showed:
+
+- **It reads each request's `pay`** (in the clear in the envelope) before the
+  worker gets the request. A `pay` for another channel than the one the
+  request is billed on is refused. One ahead of the seller's latest auth is
+  taken as the buyer's SpendingAuth (it is one). Then the seller's latest auth
+  must credit every worker at least what the `pay` does; otherwise the request
+  is answered `409` `{"error":{"code":"worker_payment_refused"}}` and no worker
+  sees it.
+- **It keeps an auth only if it pays no worker less.** A new auth (higher, or
+  re-signed at the same amount) replaces the latest only when its tail credits
+  every worker at least what the latest's did, adds up to no more than it
+  signs, and names only workers whose sealed answers on that channel reached
+  the buyer (the seller reads the answering worker from each answer). A
+  buyer's close authorization is held to the same rules. An auth that fails is
+  refused, so the buyer stays behind on what it owes and gets no more work
+  until it signs one that pays. Honest buyers never trip this: a worker's
+  entry only grows. A buyer can't show a worker one attribution and have the
+  pool settle another that pays someone else.
+- **Signatures in the contract's form.** The seller refuses a SpendingAuth
+  whose recovery byte is not 27 or 28, or whose `s` is in the upper half of
+  the curve order: AntseedChannels reverts on those, so the seller could never
+  settle it.
 
 A request routed to a colony-pool provider is encrypted to its workers or not
 sent at all: a client without worker encryption, such as the web SDK, fails
@@ -517,7 +549,10 @@ workers serve requests it never pays for.
 - **The worker checks the payment** before decrypting the request: the
   channel's buyer must have signed it for the worker's trusted Channels
   contract and chain, and its amount must be within the channel's on-chain
-  reserve (the deposit the channel check reads). A payment that fails these
+  reserve (the deposit the channel check reads; a payment on a channel whose
+  reserve is unknown counts as none, since only the reserve bounds it). Its
+  signature must be in the form AntseedChannels accepts: recovery byte 27 or
+  28, and `s` in the lower half of the curve order. A payment that fails these
   checks counts as none, and so does one whose attribution tail adds up to
   more than it authorizes (the contract pays workers only out of what
   settles). What it attributes to this worker is the amount paid for its
@@ -544,9 +579,13 @@ workers serve requests it never pays for.
 - **Headroom pays workers too.** A buyer may sign ahead of what it has
   counted (a seller prompt, a top-up). A verified worker answer that this
   signed headroom covers is credited from it: the buyer signs the auth again,
-  one base unit higher, with the worker in its tail. When the reserve is full
-  and the auth can't rise, the buyer signs nothing: the credit stays owed
-  until an auth can advance. What it can credit is the signed amount less
+  one base unit higher, with the worker in its tail (that unit is reported as
+  spend like any other). When the reserve is full and the auth can't rise,
+  the buyer re-signs it at the same amount with the worker in its tail, and
+  puts the credit still owed in its close authorization too: the seller keeps
+  that auth (and keeps it across a restart, even once the channel settled up
+  to it) and closes or tops up with it, and the contract pays the tail from
+  what the channel holds. What it can credit is the signed amount less
   every cost counted before, so a tail never adds up to more than the auth
   signs. If the pool already settled the headroom, the contract pays the
   worker from what that settlement held for a later tail (see the contract
@@ -577,20 +616,32 @@ workers serve requests it never pays for.
   settles, which may not be the one the buyer showed the worker, so a worker
   holds the buyer's payment but cannot redeem it itself. With each buyer
   request the worker reads the pool contract's `workerCredit(channel, worker)`
-  (what the pool settled on the channel, and what it paid this worker there,
-  in one call). It counts the payment's attribution only up to what the pool
-  already paid it plus what the payment adds since that settlement, since
-  the contract pays workers only from what later settlements add. Once the
-  channel settled past a payment the buyer showed the worker yet credited it
-  less, that payment counts only as far as the contract can still pay it
-  (what it credited, plus what each newer payment adds beyond the
-  settlement), and the answers it no longer covers are owed again: the buyer
-  gets no further work there until a later payment, or a later settlement,
-  pays for them. This is no misconduct, and no buyer is refused for it: the
-  pool may have settled an older auth at the same amount, and the contract
-  pays what a settlement could not cover from the next one. Until settlement, a
+  (what the pool settled on the channel, and what it paid this worker there)
+  and `heldUnattributed(channel)`, both at one block. The contract pays a
+  worker's attribution from a settlement's new delta first, then from what
+  earlier settlements on the channel left unattributed (the held value), so
+  the worker counts a payment's attribution only up to what the pool already
+  paid it, plus what the payment adds beyond the settlement, plus the held
+  value. A payment at exactly the settled amount (signed at the reserve
+  ceiling) can be submitted only by a close or a top-up, which pays it from
+  the held value alone; one below the settled amount can't be submitted at
+  all and counts only as far as the pool credited it. The held value is
+  shared by the channel's workers, so one may draw it first. Once the channel
+  settled past a payment the buyer showed the worker yet credited it less,
+  that payment counts only as far as the contract can still pay it, and the
+  answers it no longer covers are owed again: the buyer gets no further work
+  there until a later payment, or a later settlement, pays for them. No buyer
+  is refused for it: the pool may have settled an older auth at the same
+  amount just before a newer one arrived, and the contract pays what a
+  settlement could not cover from the next one. The seller's checks above
+  keep a buyer from redirecting a worker's credit, so until settlement a
   worker's exposure is the answers it served on payments the pool has not
-  settled yet. When the read fails, the worker refuses the request with a
+  settled yet. Once the chain shows a channel ended (settled or timed out,
+  not merely a close requested), the worker reads its credit there one last
+  time: a pool that credited it less than the most the buyer's payments
+  attributed to it settled an older payment and closed without the newer one,
+  so the rest went to its remainder recipient. The worker logs that, with the
+  amount; nothing on-chain can recover it. When the read fails, the worker refuses the request with a
   retryable error rather than count attribution the pool may never pay. A
   pool address with no contract (a seller paying workers from its own
   address) has no credit on-chain to read, so there the signed attribution
