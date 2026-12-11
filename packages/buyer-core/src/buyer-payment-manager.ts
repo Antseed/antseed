@@ -2708,7 +2708,7 @@ export class BuyerPaymentManager {
       if (record) ledger!.delete(payload.requestId!);
       this._commitWorkerCredit(sellerPeerId, credit.due, countedCosts);
     };
-    const countUnsigned = async (): Promise<void> => {
+    const accountForResponseWithoutFullAdvance = async (): Promise<void> => {
       if (!record) return;
       const counted = [[payload.requestId!, verifiedCostDelta] as const];
       const usage = record.usage ?? {
@@ -2737,26 +2737,16 @@ export class BuyerPaymentManager {
         this._commitWorkerCredit(sellerPeerId, credit.due, counted);
         return;
       }
-      const amount = this._amountWithWorkerCredit(sellerPeerId, currentCumulative, currentCumulative, true);
       // The session as it is when this runs (a deposit read may have replaced it with a non-null one).
-      const signed = await this._commitUpdatedSpendingAuth(session!, sellerPeerId, amount, credit.metadata, workerCredit);
-      if (typeof signed === 'string') return;
-      recordCommittedNeedAuth(credit, counted);
-      // The base unit that carries the credit is spent like any other, with the usage now signed.
-      const images = countUnits(usage.unitUsage, 'output_images');
-      this._reportSpend({
-        sellerPeerId,
+      await this._signWorkerCredit(session!, sellerPeerId, currentCumulative, credit.metadata, workerCredit, {
         requestId: payload.requestId ?? null,
-        amountUsdc: (amount - currentCumulative).toString(),
-        inputTokens: usage.inputTokens.toString(),
-        cachedInputTokens: usage.cachedInputTokens.toString(),
-        outputTokens: (usage.outputTokens + images * OUTPUT_IMAGE_TOKEN_EQUIVALENT).toString(),
-        outputImages: images.toString(),
+        usage,
+        paymentMux,
+        onCommitted: () => recordCommittedNeedAuth(credit, counted),
       });
-      paymentMux.sendSpendingAuth(signed);
     };
     if (coveredByHeadroom) {
-      await countUnsigned();
+      await accountForResponseWithoutFullAdvance();
       debugLog(`[BuyerPayment] NeedAuth: request ${payload.requestId} is covered by signed headroom (required=${requiredCumulativeAmount} <= current=${currentCumulative})`);
       return false;
     }
@@ -2765,7 +2755,7 @@ export class BuyerPaymentManager {
     // with no work to show for it. Only the buyer's own 402 retry reopens it
     // (extendCurrentSpendingAuth), and only for responses the buyer received.
     if (maxSignable <= currentCumulative && !needsTopUp) {
-      await countUnsigned();
+      await accountForResponseWithoutFullAdvance();
       debugWarn(
         `[BuyerPayment] NeedAuth: maxSignable=${maxSignable} <= currentCumulative=${currentCumulative} — overdraft limit reached`,
       );
@@ -2810,7 +2800,7 @@ export class BuyerPaymentManager {
     }
     if (effectiveAmount <= currentCumulative) {
       // Nothing to sign; a top-up still extends the ceiling for the next round.
-      await countUnsigned();
+      await accountForResponseWithoutFullAdvance();
       debugWarn(
         `[BuyerPayment] NeedAuth: effectiveAmount=${effectiveAmount} <= currentCumulative=${currentCumulative} — cannot advance`,
       );
@@ -2890,6 +2880,38 @@ export class BuyerPaymentManager {
     // still being served.
     if (payload.requestId && deliveredResponse) this.clearRequestBilling(payload.requestId);
     return needsTopUp || this._needsTopUp(sellerPeerId);
+  }
+
+  /**
+   * Re-sign the channel's current authorization with worker credit in its tail, for a response counted
+   * without a full advance (see handleNeedAuth): one base unit higher when the reserve allows. Commits
+   * the authorization, updates accounting (`onCommitted`), reports the spend, then sends it.
+   */
+  private async _signWorkerCredit(
+    session: StoredChannel,
+    sellerPeerId: string,
+    currentCumulative: bigint,
+    metadata: SpendingAuthMetadata,
+    workerCredit: WorkerCreditState,
+    response: { requestId: string | null; usage: NonNullable<DeliveredResponse['usage']>; paymentMux: PaymentMux; onCommitted: () => void },
+  ): Promise<void> {
+    const amount = this._amountWithWorkerCredit(sellerPeerId, currentCumulative, currentCumulative, true);
+    const signed = await this._commitUpdatedSpendingAuth(session, sellerPeerId, amount, metadata, workerCredit);
+    if (typeof signed === 'string') return;
+    response.onCommitted();
+    // The base unit that carries the credit is spent like any other, with the usage now signed.
+    const { usage } = response;
+    const images = countUnits(usage.unitUsage, 'output_images');
+    this._reportSpend({
+      sellerPeerId,
+      requestId: response.requestId,
+      amountUsdc: (amount - currentCumulative).toString(),
+      inputTokens: usage.inputTokens.toString(),
+      cachedInputTokens: usage.cachedInputTokens.toString(),
+      outputTokens: (usage.outputTokens + images * OUTPUT_IMAGE_TOKEN_EQUIVALENT).toString(),
+      outputImages: images.toString(),
+    });
+    response.paymentMux.sendSpendingAuth(signed);
   }
 
   // ── Reserve top-up ─────────────────────────────────────────────
