@@ -10,7 +10,18 @@ This project uses selective package publishing. Each release entry lists the pub
 
 - Buyers (`@antseed/buyer-core` with `@antseed/protocol`, and so the CLI, desktop, gateway and browser SDK): a seller's charge for a response counts only up to the buyer's own price for it, worked out from the usage in the response the buyer received, plus a rounding allowance: `1 + ceil(cost / 2^23)` USDC base units on each priced token and unit part of a charge, where `cost` is the buyer's price for that part, which covers the gap between a seller's configured price and the 32-bit float it announces, and one base unit on a priced part that rounds to zero at the buyer's prices. Before, a charge up to 1.4 times that price was accepted, so a seller could add up to 40% to every request while the usage it reported looked honest. An honest seller charges the buyer's price, so nothing changes for it. For replies billed without a unit model, this holds when the response carried no token usage too: the buyer prices it by the same token estimate from the same request and answer that the seller bills by, so a seller can no longer get the old 40% back by leaving usage out. A token charge above the limit is not immediately refused: the buyer counts it at its own price for the request (the seller's announced price as the buyer holds it when the request is sent) and can sign any excess only within the current channel's overdraft window (`maxPerRequestUsdc`), and it may replace the channel if catch-up cannot cover the remaining spend. Unit-billed charges (images, speech) are now held to the buyer's price plus rounding too: a unit claim that fails unit-usage or price validation is refused, while a validated claim above the buyer's delivered-response cap counts only up to that cap and can draw only on the remaining overdraft window for any excess; a one-off video claim is now refused if its reported usage prices below the fixed advertised amount by more than the rounding allowance, while the signed amount must still match that fixed price exactly. The browser SDK's `costToleranceMultiplier` still sets a wider limit for a buyer that wants one.
 
-## 2026-12-11 — CLI 0.1.279, Node 0.2.204
+## 2026-12-12 — provider-colony-pool 0.1.1
+
+### Packages
+
+- `@antseed/provider-colony-pool@0.1.1`
+
+### Fixed
+
+- Colony pools (`@antseed/provider-colony-pool`): the earnings estimate workers see now takes the live protocol fee. With `COLONY_POOL_RPC_URL`, the pool reads `PLATFORM_FEE_BPS` from the Channels contract its pool contract's registry names, alongside the operator fee, and refreshes both every 10 minutes; `COLONY_POOL_PROTOCOL_FEE_BPS` is then refused. Without it, `COLONY_POOL_PROTOCOL_FEE_BPS` defaults to 400 (Base mainnet's 4%) instead of 200. Docs: the Local AI guides no longer state a 2% protocol fee (it is currently 4% on Base mainnet, set in the Channels contract), list `COLONY_POOL_PROTOCOL_FEE_BPS`, and correct other facts against the code and the live contracts.
+- Antseed Colony opens its window by itself when it has no model to run yet (also when started with a pool address) and when you open the app again, so the model picker is never hidden behind the menu bar, and shows download progress while a model downloads.
+
+## 2026-12-11 — CLI 0.1.279, Node 0.2.204, Desktop 0.2.111
 
 ### Packages
 
@@ -40,6 +51,10 @@ This project uses selective package publishing. Each release entry lists the pub
 - `@antseed/provider-typesafe@0.1.21`
 - `@antseed/provider-venice-video@0.1.37`
 - `@antseed/web-sdk@0.1.59`
+
+### Desktop
+
+- `@antseed/desktop@0.2.111`
 
 ### Added
 

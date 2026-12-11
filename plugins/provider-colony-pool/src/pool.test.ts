@@ -446,9 +446,9 @@ describe('colony pool', () => {
       inputTokens: 1000, outputTokens: 500, freshInputTokens: 1000, cachedInputTokens: 0,
     });
     provider.onResponseDelivered(request, true);
-    // 3000 − 2% protocol fee = 2940, then the worker's 90% = 2646.
-    expect(ledger.stats(worker.address).earnedTotal).toBe('2646');
-    await expect(queryWorkerStats(poolUrl, key)).resolves.toMatchObject({ earnedTotal: '2646', requestsTotal: 1 });
+    // 3000 − 4% protocol fee (the default) = 2880, then the worker's 90% = 2592.
+    expect(ledger.stats(worker.address).earnedTotal).toBe('2592');
+    await expect(queryWorkerStats(poolUrl, key)).resolves.toMatchObject({ earnedTotal: '2592', requestsTotal: 1 });
     const next = await buyerSeal('req-2', false);
     expect((await provider.handleRequest(next.request)).statusCode).toBe(200);
   });
@@ -465,8 +465,25 @@ describe('colony pool', () => {
       inputTokens: 1000, outputTokens: 500, freshInputTokens: 1000, cachedInputTokens: 0,
     });
     provider.onResponseDelivered(request, true);
-    // 3000 − 2% protocol fee = 2940, then the worker's 75% = 2205.
-    expect(ledger.stats(worker.address).earnedTotal).toBe('2205');
+    // 3000 − 4% protocol fee (the default) = 2880, then the worker's 75% = 2160.
+    expect(ledger.stats(worker.address).earnedTotal).toBe('2160');
+  });
+
+  it('credits workers after the protocol fee the Channels contract takes now, once it changes', async () => {
+    await setup();
+    const worker = startWorker();
+    await waitFor(() => provider.services.includes(SERVICE));
+    provider.setProtocolFeeBps(1000); // a 10% protocol fee read from the Channels contract
+    const { request } = await buyerSeal('req-fee', false);
+    await provider.handleRequest(request);
+    provider.onRequestCharged({
+      requestId: 'req-fee', request, service: SERVICE, costUsdc: 3000n,
+      inputTokens: 1000, outputTokens: 500, freshInputTokens: 1000, cachedInputTokens: 0,
+    });
+    provider.onResponseDelivered(request, true);
+    // 3000 − 10% protocol fee = 2700, then the worker's 90% = 2430.
+    expect(ledger.stats(worker.address).earnedTotal).toBe('2430');
+    expect(() => provider.setProtocolFeeBps(10_001)).toThrow(/whole number from 0 to 10000/);
   });
 
   it('estimates a worker\'s share as the contracts do, flooring each fee before subtracting it', () => {
@@ -476,6 +493,8 @@ describe('colony pool', () => {
     expect(workerEarningUsdc(1n, 200n, 9_000n)).toBe(1n);
     expect(workerEarningUsdc(0n, 200n, 9_000n)).toBe(0n);
     expect(workerEarningUsdc(101n, 200n, 7_500n)).toBe(75n);
+    // Base mainnet's 4%: 3000 − 120 = 2880, then 90% = 2592.
+    expect(workerEarningUsdc(3_000n, 400n, 9_000n)).toBe(2_592n);
   });
 
   it('serves a non-streamed encrypted request', async () => {
@@ -1163,8 +1182,8 @@ describe('colony pool', () => {
   it('keeps attestation telemetry bounded however often workers come and go, and still warns when half of them drop', () => {
     vi.useFakeTimers({ toFake: ['Date'] });
     pool = new ColonyPool({ poolId: 'telemetry', seller: SELLER, catalog: [SERVICE], workerShareBps: 9000, ledger, port: 0, attestationIntervalMs: 60_000, log: (line) => logs.push(line) });
-    const internals = pool as unknown as { workers: Map<string, { attestation: unknown }>; attestedPeaks: unknown[]; noteAttested(): void };
-    const attested = { attestation: {} };
+    const internals = pool as unknown as { workers: Map<string, { attestation: unknown; offered: Set<string> }>; attestedPeaks: unknown[]; noteAttested(): void };
+    const attested = { attestation: {}, offered: new Set([SERVICE]) };
     for (let i = 0; i < 10; i++) internals.workers.set(`w${i}`, attested);
     internals.noteAttested();
     // An attested worker joins and leaves 100,000 times, over many re-attestation rounds.
@@ -1180,6 +1199,26 @@ describe('colony pool', () => {
     for (let i = 0; i < 6; i++) internals.workers.delete(`w${i}`);
     internals.noteAttested();
     expect(logs.some((line) => /attested workers fell from 11 to 4/.test(line))).toBe(true);
+  });
+
+  it('leaves workers offering nothing out of the attested-drop warning', () => {
+    vi.useFakeTimers({ toFake: ['Date'] });
+    pool = new ColonyPool({ poolId: 'telemetry', seller: SELLER, catalog: [SERVICE], workerShareBps: 9000, ledger, port: 0, attestationIntervalMs: 60_000, log: (line) => logs.push(line) });
+    const internals = pool as unknown as { workers: Map<string, { attestation: unknown; offered: Set<string> }>; noteAttested(): void };
+    internals.workers.set('serving', { attestation: {}, offered: new Set([SERVICE]) });
+    // Owners who joined but haven't picked a model yet, then quit.
+    for (let i = 0; i < 3; i++) internals.workers.set(`idle${i}`, { attestation: {}, offered: new Set() });
+    internals.noteAttested();
+    for (let i = 0; i < 3; i++) internals.workers.delete(`idle${i}`);
+    internals.noteAttested();
+    expect(logs.filter((line) => line.includes('WARNING'))).toEqual([]);
+    // Serving workers dropping still warns.
+    internals.workers.set('serving2', { attestation: {}, offered: new Set([SERVICE]) });
+    internals.noteAttested();
+    internals.workers.delete('serving');
+    internals.workers.delete('serving2');
+    internals.noteAttested();
+    expect(logs.some((line) => /attested workers fell from 2 to 0/.test(line))).toBe(true);
   });
 
   it('disconnects a worker whose re-attestation fails when Apple\'s attestation is required', async () => {

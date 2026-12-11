@@ -17,7 +17,7 @@ import { parseModelPins } from './model-pins.js';
 import { ColonyPool } from './pool.js';
 import { ColonyPoolProvider } from './provider.js';
 import { parseWorkerPriority } from './ranking.js';
-import { readWorkerShareBps, WORKER_SHARE_REFRESH_MS } from './share.js';
+import { DEFAULT_PROTOCOL_FEE_BPS, readProtocolFeeBps, readWorkerShareBps, WORKER_SHARE_REFRESH_MS } from './share.js';
 
 export { WorkerLedger } from './ledger.js';
 export { ColonyPool, NoWorkerAvailableError, WorkerBusyError, WorkerUnavailableError, type ColonyPoolOptions, type WorkerSummary } from './pool.js';
@@ -29,7 +29,6 @@ export { NanoMdmAttestor, parseDeviceBindings, parsePlist, deviceInformationComm
 const DEFAULT_WORKER_PORT = 8790;
 const DEFAULT_MDM_WEBHOOK_PORT = 8791;
 const DEFAULT_WORKER_SHARE_BPS = 9000;
-const DEFAULT_PROTOCOL_FEE_BPS = 200;
 const DEFAULT_MAX_CONCURRENCY = 64;
 
 /** provider-core's parser, with an empty setting meaning the default. */
@@ -77,9 +76,9 @@ const plugin: AntseedProviderPlugin = {
     { key: 'COLONY_POOL_ID', label: 'Pool ID', type: 'string', required: false, description: 'Name workers sign into their join message (defaults to "antseed-pool")' },
     { key: 'COLONY_POOL_TLS_CERT', label: 'TLS Certificate', type: 'string', required: false, description: 'Path to a PEM certificate; serve wss:// directly instead of behind a TLS proxy' },
     { key: 'COLONY_POOL_TLS_KEY', label: 'TLS Key', type: 'string', required: false, description: 'Path to the PEM private key for COLONY_POOL_TLS_CERT' },
-    { key: 'COLONY_POOL_RPC_URL', label: 'RPC URL', type: 'string', required: false, description: 'Chain RPC for an AntseedColonyPool seller address: the worker share is read from its operator fee (and refreshed every 10 minutes), so estimates match what it pays' },
+    { key: 'COLONY_POOL_RPC_URL', label: 'RPC URL', type: 'string', required: false, description: 'Chain RPC for an AntseedColonyPool seller address: the worker share is read from its operator fee, and the protocol fee from the Channels contract (both refreshed every 10 minutes), so estimates match what it pays' },
     { key: 'COLONY_POOL_WORKER_SHARE_BPS', label: 'Worker Share', type: 'number', required: false, default: DEFAULT_WORKER_SHARE_BPS, description: 'Only when the seller address is this seller\'s own: the share of each paid request it credits workers, in basis points (9000 = 90%). A pool contract\'s share comes from its operator fee instead (COLONY_POOL_RPC_URL)' },
-    { key: 'COLONY_POOL_PROTOCOL_FEE_BPS', label: 'Protocol Fee', type: 'number', required: false, default: DEFAULT_PROTOCOL_FEE_BPS, description: 'AntseedChannels protocol fee in basis points, for the local earnings estimate workers see' },
+    { key: 'COLONY_POOL_PROTOCOL_FEE_BPS', label: 'Protocol Fee', type: 'number', required: false, default: DEFAULT_PROTOCOL_FEE_BPS, description: 'Only without COLONY_POOL_RPC_URL: the AntseedChannels protocol fee in basis points, for the local earnings estimate workers see (400 = 4%, Base mainnet\'s). With COLONY_POOL_RPC_URL it is read from the Channels contract (PLATFORM_FEE_BPS) instead' },
     { key: 'COLONY_POOL_ALLOWED_WORKERS', label: 'Allowed Workers', type: 'string[]', required: false, description: 'Worker addresses allowed to join (empty = anyone)' },
     { key: 'COLONY_POOL_WORKER_PRIORITY', label: 'Worker Priority', type: 'string[]', required: false, description: 'Weights for ranking workers, as address=weight (default 1; 2 doubles its score; 0 never routes to it)' },
     { key: 'COLONY_POOL_ATTESTED_TEAMS', label: 'Attested Teams', type: 'string[]', required: false, description: 'Apple Developer team IDs whose signed worker apps are labelled hardened (empty = any team). The label is the worker\'s own report, shown but not enforced; COLONY_POOL_REQUIRE_DEVICE_ATTESTATION (Apple\'s attestation of the Mac you bind to a worker) is the enforced check' },
@@ -128,6 +127,9 @@ const plugin: AntseedProviderPlugin = {
     const rpcUrl = config['COLONY_POOL_RPC_URL'] || undefined;
     if (rpcUrl && config['COLONY_POOL_WORKER_SHARE_BPS']) {
       throw new Error('COLONY_POOL_WORKER_SHARE_BPS is read from the pool contract\'s operator fee when COLONY_POOL_RPC_URL is set; remove it');
+    }
+    if (rpcUrl && config['COLONY_POOL_PROTOCOL_FEE_BPS']) {
+      throw new Error('COLONY_POOL_PROTOCOL_FEE_BPS is read from the Channels contract (PLATFORM_FEE_BPS) when COLONY_POOL_RPC_URL is set; remove it');
     }
     const workerShareBps = parseBasisPoints(config['COLONY_POOL_WORKER_SHARE_BPS'], 'COLONY_POOL_WORKER_SHARE_BPS', DEFAULT_WORKER_SHARE_BPS);
     const protocolFeeBps = parseBasisPoints(config['COLONY_POOL_PROTOCOL_FEE_BPS'], 'COLONY_POOL_PROTOCOL_FEE_BPS', DEFAULT_PROTOCOL_FEE_BPS);
@@ -230,9 +232,13 @@ const plugin: AntseedProviderPlugin = {
         try {
           if (rpcUrl) {
             const read = (): Promise<number> => readWorkerShareBps(rpcUrl, seller);
-            applyShare(await read());
+            const readFee = (): Promise<number> => readProtocolFeeBps(rpcUrl, seller);
+            const [share, fee] = await Promise.all([read(), readFee()]);
+            applyShare(share);
+            provider.setProtocolFeeBps(fee);
             shareTimer = setInterval(() => {
               read().then(applyShare, (err: unknown) => console.warn(`[colony-pool] could not refresh the worker share: ${(err as Error).message}`));
+              readFee().then((bps) => provider.setProtocolFeeBps(bps), (err: unknown) => console.warn(`[colony-pool] could not refresh the protocol fee: ${(err as Error).message}`));
             }, WORKER_SHARE_REFRESH_MS);
             shareTimer.unref?.();
           }
