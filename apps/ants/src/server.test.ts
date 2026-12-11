@@ -453,6 +453,26 @@ it('forgets a linked colony pool, also after a restart, but never a configured o
   expect(restarted.context.colonyPoolAddresses()).toEqual([configured]);
 });
 
+it('keeps both of two overlapping forgets after a restart', async () => {
+  vi.spyOn(AntsContext.prototype, 'selectRpc').mockResolvedValue();
+  const dataDir = await mkdtemp(path.join(tmpdir(), 'ants-colony-pools-overlap-test-'));
+  directories.push(dataDir);
+  const kept = Wallet.createRandom().address;
+  const [first, second] = [Wallet.createRandom().address, Wallet.createRandom().address];
+  const options = () => ({ port: 0, dataDir, address: Wallet.createRandom().address, chain: { chainId: 'base-local' as const, evmChainId: 31337, rpcUrl: 'http://127.0.0.1:1', fallbackRpcUrls: [], explorerApiUrl: '' } });
+  const server = await createAntsServer(options());
+  servers.push(server);
+  for (const pool of [kept, first, second]) await server.context.rememberColonyPool(pool);
+  const forget = (pool: string) => server.app.inject({ method: 'POST', url: '/api/colony-pools/forget', headers: { authorization: `Bearer ${server.token}` }, payload: { pool } });
+  const answers = await Promise.all([forget(first), forget(second)]);
+  expect(answers.map((answer) => answer.json().ok)).toEqual([true, true]);
+  await server.close();
+  servers.pop();
+  const restarted = await createAntsServer(options());
+  servers.push(restarted);
+  expect(restarted.context.colonyPoolAddresses()).toEqual([kept.toLowerCase()]);
+});
+
 it.each([true, false])('correlates a wallet request only with its running owner job (active=%s)', async active => {
   vi.spyOn(AntsContext.prototype, 'selectRpc').mockResolvedValue();
   const dataDir = await mkdtemp(path.join(tmpdir(), 'ants-wallet-job-test-'));
@@ -482,7 +502,8 @@ describe('explicit local service harness', () => {
     expect(new URL(url).port).not.toBe('0');
     expect(server.url).toBe(url);
     expect(server.context.signer).toBe(signer);
-    expect(server.context.chain).toEqual(chain);
+    // Its own copy of the chain config, with its own (here empty) list of colony pools.
+    expect(server.context.chain).toEqual({ ...chain, colonyPoolAddresses: [] });
     const origin = new URL(url).origin;
     const unauthorized = await fetch(`${origin}/api/config`);
     expect(unauthorized.status).toBe(401);

@@ -1,7 +1,7 @@
 import { randomBytes } from 'node:crypto';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { mkdir, readFile, rename, writeFile } from 'node:fs/promises';
+import { readFile } from 'node:fs/promises';
 import { homedir } from 'node:os';
 import Fastify, { type FastifyInstance } from 'fastify';
 import fastifyCors from '@fastify/cors';
@@ -15,6 +15,7 @@ import { assertSelectedWallet, registerRoutes } from './routes.js';
 import { BrowserSigning } from './browser-signer.js';
 import { getAddress, ZeroAddress, id as eventId } from 'ethers';
 import { ViewCache } from './view-cache.js';
+import { privateJsonFile } from './private-state.js';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 
@@ -60,13 +61,8 @@ export interface AntsServer {
   close(): Promise<void>;
 }
 
-/** Write `value` as JSON readable only by this user, atomically (temporary file, then rename). */
-async function writePrivateJson(file: string, value: unknown): Promise<void> {
-  await mkdir(path.dirname(file), { recursive: true, mode: 0o700 });
-  const temporary = `${file}.${randomBytes(8).toString('hex')}.tmp`;
-  await writeFile(temporary, JSON.stringify(value), { mode: 0o600 });
-  await rename(temporary, file);
-}
+/** An EVM address as the dashboard's state files hold it. */
+const ADDRESS_PATTERN = /^0x[0-9a-fA-F]{40}$/;
 
 async function readCryptoOverrides(configPath: string): Promise<Record<string, unknown>> {
   try {
@@ -157,45 +153,33 @@ export async function createAntsServer(options: AntsServerOptions): Promise<Ants
   const configuredPools = new Set((context.chain.colonyPoolAddresses ?? []).map((address) => address.toLowerCase()));
   try {
     const saved = JSON.parse(await readFile(colonyPoolsPath, 'utf8')) as unknown;
-    const linked = Array.isArray(saved) ? saved.filter((address): address is string => typeof address === 'string' && /^0x[0-9a-fA-F]{40}$/.test(address)) : [];
+    const linked = Array.isArray(saved) ? saved.filter((address): address is string => typeof address === 'string' && ADDRESS_PATTERN.test(address)) : [];
     if (linked.length > 0) context.chain.colonyPoolAddresses = [...(context.chain.colonyPoolAddresses ?? []), ...linked];
   } catch (error) { if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw new Error('Could not read the linked colony pools. Preserve the file and resolve the error before continuing.', { cause: error }); }
-  context.saveColonyPools = async (addresses) => {
-    await writePrivateJson(colonyPoolsPath, addresses.filter((address) => !configuredPools.has(address)));
-  };
+  // Queued: overlapping saves (two forgets, say) must land in order, or an older list could bring a forgotten pool back.
+  const saveColonyPools = privateJsonFile<string[]>(colonyPoolsPath);
+  context.saveColonyPools = (addresses) => saveColonyPools(addresses.filter((address) => !configuredPools.has(address)));
   // The Macs linked here, per pool: their ANTS from before the link stay theirs, claimed to this wallet with claimAntsFor.
   const colonyWorkersPath = path.join(dataDir, 'ants-activity', `${statePrefix}-colony-pool-workers.json`);
   try {
     const saved = JSON.parse(await readFile(colonyWorkersPath, 'utf8')) as unknown;
     if (saved && typeof saved === 'object' && !Array.isArray(saved)) {
       for (const [pool, workers] of Object.entries(saved as Record<string, unknown>)) {
-        if (!/^0x[0-9a-fA-F]{40}$/.test(pool) || !Array.isArray(workers)) continue;
-        for (const worker of workers) if (typeof worker === 'string' && /^0x[0-9a-fA-F]{40}$/.test(worker)) await context.rememberColonyPoolWorker(pool, worker);
+        if (!ADDRESS_PATTERN.test(pool) || !Array.isArray(workers)) continue;
+        for (const worker of workers) if (typeof worker === 'string' && ADDRESS_PATTERN.test(worker)) await context.rememberColonyPoolWorker(pool, worker);
       }
     }
   } catch (error) { if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw new Error('Could not read the linked Macs. Preserve the file and resolve the error before continuing.', { cause: error }); }
-  context.saveColonyPoolWorkers = async (workers) => {
-    await writePrivateJson(colonyWorkersPath, workers);
-  };
+  context.saveColonyPoolWorkers = privateJsonFile<Record<string, string[]>>(colonyWorkersPath);
 
   const views = new ViewCache();
   const historyPath = path.join(dataDir, 'ants-activity', `${statePrefix}-positions.json`);
   try {
     const saved = JSON.parse(await readFile(historyPath, 'utf8')) as Array<[number, string]>;
-    for (const [positionId, owner] of saved) if (Number.isSafeInteger(positionId) && positionId > 0 && /^0x[0-9a-fA-F]{40}$/.test(owner)) context.localPositionIds.set(positionId, owner);
+    for (const [positionId, owner] of saved) if (Number.isSafeInteger(positionId) && positionId > 0 && ADDRESS_PATTERN.test(owner)) context.localPositionIds.set(positionId, owner);
   } catch (error) { if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw new Error('Could not read local position history. Preserve the file and resolve the error before continuing.', { cause: error }); }
-  /** Saves run one at a time, so an older snapshot can never be renamed over a newer one. */
-  let historySaved: Promise<void> = Promise.resolve();
-  const saveHistory = () => {
-    const save = historySaved.then(async () => {
-      await mkdir(path.dirname(historyPath), { recursive: true, mode: 0o700 });
-      const temporary = `${historyPath}.${randomBytes(8).toString('hex')}.tmp`;
-      await writeFile(temporary, JSON.stringify([...context.localPositionIds]), { mode: 0o600 });
-      await rename(temporary, historyPath);
-    });
-    historySaved = save.catch(() => {});
-    return save;
-  };
+  const writeHistory = privateJsonFile<Array<[number, string]>>(historyPath);
+  const saveHistory = () => writeHistory([...context.localPositionIds]);
   /**
    * Remember positions `hash` created for `owner` (the wallet that started the action, which may since have switched).
    * Best-effort bookkeeping: an RPC hiccup or a full disk is logged and never fails the step that confirmed.
