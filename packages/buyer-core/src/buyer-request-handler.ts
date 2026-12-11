@@ -368,18 +368,21 @@ export class BuyerRequestHandler {
       // The pool the request is for: the one it names, else the one it was routed to. A request
       // that names an ordinary provider without that model is left to the seller to place.
       const provider = [explicitProvider, billingRoute?.provider].find((name) => name && isWorkerE2EProvider(peer, name));
-      sealed = await workerE2E.seal(peer, plainReq, workerService, (body) => this.sendRequest(peer, {
+      // The assign call may be shared with other requests: it runs on the client's signal, and this
+      // request's own only stops it waiting.
+      sealed = await workerE2E.seal(peer, plainReq, workerService, (body, signal) => this.sendRequest(peer, {
         requestId: `${plainReq.requestId}-assign`,
         method: 'POST',
         path: WORKER_ASSIGN_PATH,
         // Assigned by the pool the request goes to.
         headers: { 'content-type': 'application/json', ...(provider ? { 'x-antseed-provider': provider } : {}) },
         body,
-      }, undefined, { controlPlane: true, ...(options?.signal ? { signal: options.signal } : {}) }), channelId, {
+      }, undefined, { controlPlane: true, signal }), channelId, {
         payment,
         chooseRecipients,
         avoid: handedBack,
         ...(sealedFor && !newWorkers ? { pin: sealedFor } : {}),
+        ...(options?.signal ? { signal: options.signal } : {}),
       });
       sealedFor = sealed.recipientKeys;
       // Without the buyer's consent to reassignment, the pool must not be told it may hand the request back.

@@ -124,6 +124,50 @@ interface HeldAssignment {
   previous?: HeldAssignment | undefined;
 }
 
+/** One assign call in flight, shared by the requests waiting on it. */
+interface SharedAssignment {
+  promise: Promise<HeldAssignment>;
+  /** Aborts the call: only once every request waiting on it has stopped waiting. */
+  controller: AbortController;
+  waiting: number;
+}
+
+/**
+ * Wait on a shared assign call until it settles or `signal` aborts. The call
+ * is aborted only when no request is waiting on it any more.
+ */
+function waitShared(shared: SharedAssignment, signal: AbortSignal | undefined): Promise<HeldAssignment> {
+  if (!signal) {
+    shared.waiting += 1;
+    return shared.promise.finally(() => { shared.waiting -= 1; });
+  }
+  if (signal.aborted) return Promise.reject(abortError(signal));
+  shared.waiting += 1;
+  return new Promise<HeldAssignment>((resolve, reject) => {
+    let left = false;
+    const leave = (): void => {
+      if (left) return;
+      left = true;
+      signal.removeEventListener('abort', onAbort);
+      shared.waiting -= 1;
+    };
+    const onAbort = (): void => {
+      leave();
+      if (shared.waiting === 0) shared.controller.abort();
+      reject(abortError(signal));
+    };
+    signal.addEventListener('abort', onAbort, { once: true });
+    shared.promise.then(
+      (held) => { leave(); resolve(held); },
+      (err: unknown) => { leave(); reject(err); },
+    );
+  });
+}
+
+function abortError(signal: AbortSignal): Error {
+  return signal.reason instanceof Error ? signal.reason : new Error('Request aborted');
+}
+
 /** A worker address and its encryption key, as a retry pins them. */
 function pinKey(recipient: { worker: string; key: string }): string {
   return `${recipient.worker.toLowerCase()}|${recipient.key.toLowerCase()}`;
@@ -144,7 +188,7 @@ function assignmentKey(peerId: string, provider: string, service: string): strin
 export class NodeWorkerE2EClient implements WorkerE2EClient {
   private readonly assignments = new Map<string, HeldAssignment>();
   /** Assign calls in flight, shared by the requests that need them. */
-  private readonly pending = new Map<string, Promise<HeldAssignment>>();
+  private readonly pending = new Map<string, SharedAssignment>();
   /** When each key was recently assigned (seconds), for the reassign budget. */
   private readonly recentAssigns = new Map<string, number[]>();
   private readonly now: () => number;
@@ -175,13 +219,13 @@ export class NodeWorkerE2EClient implements WorkerE2EClient {
     peer: BuyerPeerView,
     request: SerializedHttpRequest,
     service: string,
-    assign: (body: Uint8Array) => Promise<SerializedHttpResponse>,
+    assign: (body: Uint8Array, signal: AbortSignal) => Promise<SerializedHttpResponse>,
     channelId: string | null,
     options: WorkerSealOptions = {},
   ): Promise<SealedWorkerRequest> {
     const provider = Object.entries(request.headers).find(([name]) => name.toLowerCase() === 'x-antseed-provider')?.[1].trim().toLowerCase() ?? '';
     const key = assignmentKey(peer.peerId, provider, service);
-    const held = await this.assignment(peer, provider, service, assign);
+    const held = await this.assignment(peer, provider, service, assign, options.signal);
     // A retry stays with the workers and keys its first attempt was encrypted to, whatever the pool
     // assigns since: another Mac that took over a worker's wallet under a new key must not read it.
     const pinned = options.pin ? new Set(options.pin.map(pinKey)) : null;
@@ -280,7 +324,8 @@ export class NodeWorkerE2EClient implements WorkerE2EClient {
     peer: BuyerPeerView,
     provider: string,
     service: string,
-    assign: (body: Uint8Array) => Promise<SerializedHttpResponse>,
+    assign: (body: Uint8Array, signal: AbortSignal) => Promise<SerializedHttpResponse>,
+    signal?: AbortSignal,
   ): Promise<HeldAssignment> {
     // Per provider too: two pools on one seller have different workers.
     const key = assignmentKey(peer.peerId, provider, service);
@@ -291,16 +336,25 @@ export class NodeWorkerE2EClient implements WorkerE2EClient {
       const due = cached.forgotten ? this.mayReassign(key, now) : now - cached.assignedAt >= ASSIGNMENT_REFRESH_S;
       if (!due) return cached;
     }
-    let request = this.pending.get(key);
-    if (!request) {
+    let shared = this.pending.get(key);
+    if (!shared || shared.controller.signal.aborted) {
       this.noteAssign(key, now);
-      request = this.requestAssignment(peer, key, service, assign, usable && !cached.forgotten ? cached : undefined)
-        .finally(() => this.pending.delete(key));
-      this.pending.set(key, request);
+      // Its own signal: one waiting request's abort must not fail the others, only all of them leaving.
+      const controller = new AbortController();
+      const entry: SharedAssignment = {
+        controller,
+        waiting: 0,
+        promise: this.requestAssignment(peer, key, service, (body) => assign(body, controller.signal), usable && !cached.forgotten ? cached : undefined)
+          .finally(() => { if (this.pending.get(key) === entry) this.pending.delete(key); }),
+      };
+      shared = entry;
+      this.pending.set(key, entry);
     }
     try {
-      return await request;
+      return await waitShared(shared, signal);
     } catch (err) {
+      // This request left: nothing more to do for it.
+      if (signal?.aborted) throw err;
       // Busy or rate limited: what it has still works, and is asked about again later. Rechecked
       // now, not when the call began: an assignment that expired while it ran must seal nothing.
       if (!usable || this.now() >= cached.usableUntil) throw err;

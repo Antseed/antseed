@@ -910,3 +910,57 @@ describe('buyer requests to colony pools', () => {
     expect(none.wire.filter((req) => req.path !== WORKER_ASSIGN_PATH)).toHaveLength(0);
   });
 });
+
+describe('a shared pool assignment', () => {
+  const worker = { wallet: Wallet.createRandom(), key: generateWorkerEncryptionKey() };
+  const assignment = (): SerializedHttpResponse => {
+    const key = workerKeyHex(worker.key.publicKey);
+    const expires = Math.floor(Date.now() / 1000) + 3600;
+    const certificate = worker.wallet.signMessageSync(workerKeyCertificateMessage(SELLER, key, expires));
+    return { requestId: 'assign', statusCode: 200, headers: { 'content-type': 'application/json' }, body: enc({ workers: [{ worker: worker.wallet.address, key, expires, pool: SELLER, certificate }] }) };
+  };
+  /** An assign call the test answers, recording the signal each call ran on. */
+  const heldAssign = () => {
+    const signals: AbortSignal[] = [];
+    let answer: () => void = () => {};
+    const assign = vi.fn((_body: Uint8Array, signal: AbortSignal) => {
+      signals.push(signal);
+      return new Promise<SerializedHttpResponse>((resolve) => { answer = () => resolve(assignment()); });
+    });
+    return { assign, signals, answer: () => answer() };
+  };
+
+  it('fails only the request that stopped waiting, never the others waiting on the same assign call', async () => {
+    const client = new NodeWorkerE2EClient(Wallet.createRandom());
+    const { assign, signals, answer } = heldAssign();
+    const leaving = new AbortController();
+    const cancelled = client.seal(peer, chatRequest('c1'), 'qwen', assign, null, { signal: leaving.signal });
+    const waiting = client.seal(peer, chatRequest('c2'), 'qwen', assign, null, { signal: new AbortController().signal });
+    await vi.waitFor(() => expect(assign).toHaveBeenCalledOnce());
+    leaving.abort();
+    await expect(cancelled).rejects.toThrow(/abort/i);
+    // The shared call runs on its own signal: the first request leaving does not cancel it.
+    expect(signals[0]!.aborted).toBe(false);
+    answer();
+    await expect(waiting).resolves.toMatchObject({ recipients: [worker.wallet.address] });
+  });
+
+  it('aborts the shared assign call once every request waiting on it has left, and asks again for the next', async () => {
+    const client = new NodeWorkerE2EClient(Wallet.createRandom());
+    const { assign, signals, answer } = heldAssign();
+    const a = new AbortController();
+    const b = new AbortController();
+    const first = client.seal(peer, chatRequest('a1'), 'qwen', assign, null, { signal: a.signal });
+    const second = client.seal(peer, chatRequest('b1'), 'qwen', assign, null, { signal: b.signal });
+    await vi.waitFor(() => expect(assign).toHaveBeenCalledOnce());
+    a.abort();
+    expect(signals[0]!.aborted).toBe(false);
+    b.abort();
+    await expect(Promise.allSettled([first, second])).resolves.toEqual([expect.objectContaining({ status: 'rejected' }), expect.objectContaining({ status: 'rejected' })]);
+    expect(signals[0]!.aborted).toBe(true);
+    const next = client.seal(peer, chatRequest('n1'), 'qwen', assign, null);
+    await vi.waitFor(() => expect(assign).toHaveBeenCalledTimes(2));
+    answer();
+    await expect(next).resolves.toMatchObject({ recipients: [worker.wallet.address] });
+  });
+});

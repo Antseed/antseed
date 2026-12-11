@@ -100,19 +100,26 @@ export interface WorkerSealOptions {
    * is encrypted.
    */
   pin?: readonly WorkerRecipientKey[];
+  /**
+   * This request's own signal: aborting it stops this request waiting for an
+   * assignment, never the assign call other requests share.
+   */
+  signal?: AbortSignal;
 }
 
 export interface WorkerE2EClient {
   /**
    * Encrypt `request` for the workers assigned to this seller and service
    * (the pool's top-ranked few), asking the seller through `assign` when
-   * none are cached.
+   * none are cached. One assign call can serve several requests, so it gets
+   * its own signal (aborted once all of them stopped waiting), not any one
+   * request's.
    */
   seal(
     peer: BuyerPeerView,
     request: SerializedHttpRequest,
     service: string,
-    assign: (body: Uint8Array) => Promise<SerializedHttpResponse>,
+    assign: (body: Uint8Array, signal: AbortSignal) => Promise<SerializedHttpResponse>,
     channelId: string | null,
     options?: WorkerSealOptions,
   ): Promise<SealedWorkerRequest>;
