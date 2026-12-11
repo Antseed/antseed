@@ -1,4 +1,4 @@
-import { computeCostUsdc, usdToMicroUsdc, isExposedDataResponseHeader, isExposedResponseHeader, isRelayedDataLocation, usageForBilling, type PeerInfo, type SerializedHttpRequest, type SerializedHttpResponse } from '@antseed/node'
+import { computeCostUsdc, usdToMicroUsdc, isExposedDataResponseHeader, listedUsdPrice, isExposedResponseHeader, isRelayedDataLocation, usageForBilling, type PeerInfo, type SerializedHttpRequest, type SerializedHttpResponse } from '@antseed/node'
 import { DATA_SERVICE_PATH_PREFIX, dataServiceDelivered, dataServiceRoute } from '@antseed/api-adapter'
 import { ROUTE_SELECTION_HEADER } from './route-selection.js'
 import { pickProviderForPeer } from './routing.js'
@@ -117,8 +117,7 @@ function dataPricePerCall(peer: PeerInfo, provider: string, service: string | nu
   if (!service) return null
   const model = peer.providerServiceUnitBillingModels?.[provider]?.services?.[service]?.['http-402']
   if (!model) return null
-  const price = model.components[0]?.priceUsd ?? 0
-  return Number.isFinite(price) && price >= 0 ? price : null
+  return listedUsdPrice(model.components[0]?.priceUsd ?? 0)
 }
 
 /**

@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { buildNetworkServiceOffers } from './service-catalog.js';
+import { buildNetworkServiceOffers, dataServiceUsdPerRequest, listedUsdPrice } from './service-catalog.js';
 
 describe('buildNetworkServiceOffers', () => {
   it('leaves out services the seller announces as failing unless asked, and attaches health', () => {
@@ -125,5 +125,18 @@ describe('buildNetworkServiceOffers', () => {
       protocol: 'openai-chat-completions',
       type: 'text',
     }]);
+  });
+});
+
+describe('data service price per call', () => {
+  const perCall = (priceUsd: number) => ({ components: [{ unit: 'completed_requests', priceUsd }] });
+
+  it('lists a finite price that is not negative, free included, and no other', () => {
+    expect([0, 0.005].map(listedUsdPrice)).toEqual([0, 0.005]);
+    expect([-0.005, Number.NaN, Number.POSITIVE_INFINITY].map(listedUsdPrice)).toEqual([null, null, null]);
+    expect(dataServiceUsdPerRequest(perCall(0.005))).toBe(0.005);
+    expect(dataServiceUsdPerRequest(perCall(-0.005))).toBeNull();
+    expect(dataServiceUsdPerRequest({ components: [] })).toBe(0);
+    expect(dataServiceUsdPerRequest(undefined)).toBeNull();
   });
 });

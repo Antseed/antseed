@@ -370,10 +370,12 @@ export function dataServiceUsdPerRequest(
   if (!model) return null;
   const component = model.components[0];
   if (!component) return 0;
-  return component.unit === 'completed_requests' && component.match === undefined
-    && Number.isFinite(component.priceUsd) && component.priceUsd >= 0
-    ? component.priceUsd
-    : null;
+  return component.unit === 'completed_requests' && component.match === undefined ? listedUsdPrice(component.priceUsd) : null;
+}
+
+/** A listed USD price as a number a price can be: finite and not negative, else null. */
+export function listedUsdPrice(price: number): number | null {
+  return Number.isFinite(price) && price >= 0 ? price : null;
 }
 
 /** USD per completed request an offer bills on `http-402` (`dataServiceUsdPerRequest`). */
