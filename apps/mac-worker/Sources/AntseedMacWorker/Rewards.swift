@@ -91,7 +91,7 @@ extension Chain {
         var ended: [Int] = []
         /// The pool's own list (`unpulledEpochAt`), current and earlier emissions contracts alike.
         var pulls: [EmissionsPull] = []
-        /// The pool's `antsTransferable()`; true when the pool predates it.
+        /// The pool's `antsTransferable()`.
         var antsTransferable = true
         /// The account every pull credits the pool's operator fee to outright; nil while the fee is zero.
         var operatorFeeRecipient: String?
@@ -105,11 +105,10 @@ extension Chain {
         let current = try await epochCount(of: emissions)
         let (pulls, clocks) = try await unpulledPulls(pool: pool, emissions: emissions, current: current)
         // Independent of each other: read together.
-        async let transferRead = try? await ethCall(to: pool, data: Self.selector("antsTransferable()"))
+        async let transferRead = ethCall(to: pool, data: Self.selector("antsTransferable()"))
         async let feeRead = ethCall(to: pool, data: Self.selector("operatorFeeBps()"))
         async let remainderRead = address(of: pool, "remainderRecipient()")
-        // A pool without the view (or a read that fails) is taken as able to send: its claims say otherwise.
-        let transferable = await transferRead.map { abiDecimal($0.prefix(32)) != 0 } ?? true
+        let transferable = abiDecimal(try await transferRead.prefix(32)) != 0
         let feeBps = abiDecimal(try await feeRead.prefix(32))
         var feeRecipient: String?
         if feeBps > 0 { feeRecipient = try await address(of: pool, "operatorFeeRecipient()") }

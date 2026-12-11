@@ -301,7 +301,7 @@ async function claimAnts(
     view = await readColonyPool(ctx, address, stack);
   }
   // Until ANTS transfers open, the pool keeps what it owes: say so rather than send claims that revert.
-  const antsOpen = await pool.antsTransferable().catch(() => true);
+  const antsOpen = await pool.antsTransferable();
   if (!antsOpen) {
     if (view.antsEpochs.length > 0 || (view.workerAnts?.length ?? 0) > 0 || view.outrightAnts !== undefined) {
       await report('ANTS stay owed in the colony pool until ANTS transfers open; claim them then');
