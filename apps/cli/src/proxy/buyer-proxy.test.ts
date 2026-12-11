@@ -3804,7 +3804,7 @@ test('a data answer reaches the client sandboxed, with its encoding and range, a
   assert.equal(malformed.headers['content-security-policy'], 'sandbox')
 })
 
-test('data services are listed under /v1/models?type=data and left out of the text list', async () => {
+test('data services are listed only under /v1/models?type=data, never in the text or the untyped list', async () => {
   const data = makeDataPeer('b')
   const proxy = makeBuyerProxyWithPeers([data], [data], permissiveRouter())
 
@@ -3814,6 +3814,12 @@ test('data services are listed under /v1/models?type=data and left out of the te
   assert.equal(models.statusCode, 200)
   assert.deepEqual(JSON.parse(models.body).data.map((model: { id: string; type: string }) => [model.id, model.type]), [['flights', 'data']])
   assert.deepEqual(JSON.parse(text.body).data, [])
+  // The console reads the untyped network catalog and takes every entry for a model.
+  for (const path of ['/v1/models', '/v1/models?scope=network']) {
+    const all = await invokeProxy(proxy, makeProxyRequest({ method: 'GET', path }))
+    assert.equal(all.statusCode, 200, path)
+    assert.deepEqual(JSON.parse(all.body).data, [], path)
+  }
 })
 
 test('a data service and a text model of the same name are listed apart, from two sellers or from one', async () => {
@@ -3833,7 +3839,7 @@ test('a data service and a text model of the same name are listed apart, from tw
   assert.deepEqual(await list('text'), [['flights', 'text', [[chat.peerId, 'text'], [both.peerId, 'text']].sort()]])
 })
 
-test('GET /v1/models/<id> finds a model before a data service, and a data service under ?type=data', async () => {
+test('GET /v1/models/<id> finds a model, and a data service only under ?type=data', async () => {
   // `flights-latest` is a chat model; `flights` is a data service, and also, on another seller, a chat model.
   const latest = makePeer('a', ['openai'])
   latest.providerServiceApiProtocols = { openai: { services: { 'flights-latest': ['openai-chat-completions'] } } }
@@ -3857,9 +3863,9 @@ test('GET /v1/models/<id> finds a model before a data service, and a data servic
   assert.equal(await bothDetail('/v1/models/flights'), 'text')
   assert.equal(await bothDetail('/v1/models/flights?type=data'), 'data')
 
-  // With no model by that name or alias, the data service is found by its id alone.
+  // With no model by that name or alias, the data service is still found only under ?type=data.
   const onlyData = makeBuyerProxyWithPeers([data], [data], permissiveRouter())
-  assert.equal(JSON.parse((await invokeProxy(onlyData, makeProxyRequest({ method: 'GET', path: '/v1/models/flights' }))).body).type, 'data')
+  assert.equal((await invokeProxy(onlyData, makeProxyRequest({ method: 'GET', path: '/v1/models/flights' }))).statusCode, 404)
 })
 
 test('the data list shows each seller\'s price per call and ranks sellers by it, not by token prices', async () => {
