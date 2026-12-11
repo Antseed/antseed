@@ -60,6 +60,8 @@ export interface EndedChannelNotice {
   sessionId: string;
   /** The AntseedChannels contract the channel was on, or null when that was not recorded. */
   channelsAddress: string | null;
+  /** The colony pool contract holding what the channel settled, as known when it ended; null for none. */
+  poolAddress: string | null;
   /** Attempts to handle it that failed so far. */
   failures: number;
 }
@@ -67,11 +69,12 @@ export interface EndedChannelNotice {
 interface EndedNoticeRow {
   session_id: string;
   channels_address: string | null;
+  pool_address: string | null;
   failures: number;
 }
 
 function rowToEndedNotice(row: EndedNoticeRow): EndedChannelNotice {
-  return { sessionId: row.session_id, channelsAddress: row.channels_address, failures: row.failures };
+  return { sessionId: row.session_id, channelsAddress: row.channels_address, poolAddress: row.pool_address, failures: row.failures };
 }
 
 export class ChannelStore {
@@ -91,6 +94,7 @@ export class ChannelStore {
     sessionId: string,
     status: ChannelStatus,
     settledAmount: string | undefined,
+    poolAddress: string | null,
   ) => EndedChannelNotice;
 
   private readonly _stmts: {
@@ -170,9 +174,9 @@ export class ChannelStore {
       },
     );
     this._endChannelWithNoticeTxn = this._db.transaction(
-      (sessionId: string, status: ChannelStatus, settledAmount: string | undefined) => {
+      (sessionId: string, status: ChannelStatus, settledAmount: string | undefined, poolAddress: string | null) => {
         this.updateChannelStatus(sessionId, status, settledAmount);
-        return this.addEndedChannelNotice(sessionId, this.getChannel(sessionId)?.channelsAddress ?? null);
+        return this.addEndedChannelNotice(sessionId, this.getChannel(sessionId)?.channelsAddress ?? null, poolAddress);
       },
     );
   }
@@ -268,17 +272,17 @@ export class ChannelStore {
         'SELECT * FROM payment_channels WHERE role = ? AND status = ? AND settled_at IS NULL ORDER BY updated_at LIMIT ?',
       ),
       addEndedNotice: this._db.prepare(
-        'INSERT OR IGNORE INTO ended_channel_notices (session_id, channels_address, created_at) VALUES (?, ?, ?)',
+        'INSERT OR IGNORE INTO ended_channel_notices (session_id, channels_address, pool_address, created_at) VALUES (?, ?, ?, ?)',
       ),
       getEndedNotice: this._db.prepare(
-        'SELECT session_id, channels_address, failures FROM ended_channel_notices WHERE session_id = ?',
+        'SELECT session_id, channels_address, pool_address, failures FROM ended_channel_notices WHERE session_id = ?',
       ),
       removeEndedNotice: this._db.prepare('DELETE FROM ended_channel_notices WHERE session_id = ?'),
       deferEndedNotice: this._db.prepare(
         'UPDATE ended_channel_notices SET failures = ?, not_before = ? WHERE session_id = ?',
       ),
       getDueEndedNotices: this._db.prepare(
-        'SELECT session_id, channels_address, failures FROM ended_channel_notices WHERE not_before <= ? ORDER BY not_before, created_at LIMIT ?',
+        'SELECT session_id, channels_address, pool_address, failures FROM ended_channel_notices WHERE not_before <= ? ORDER BY not_before, created_at LIMIT ?',
       ),
       countEndedNotices: this._db.prepare('SELECT COUNT(*) AS count FROM ended_channel_notices'),
       addChannelWorker: this._db.prepare(
@@ -619,10 +623,11 @@ export class ChannelStore {
   /**
    * Remember that `sessionId`, a channel of the AntseedChannels contract at
    * `channelsAddress` (null when unknown), ended and its listener has not
-   * handled that yet. Returns the stored notice: the one already there, if any.
+   * handled that yet; `poolAddress` is the colony pool holding what it
+   * settled, if any. Returns the stored notice: the one already there, if any.
    */
-  addEndedChannelNotice(sessionId: string, channelsAddress: string | null): EndedChannelNotice {
-    this._stmts.addEndedNotice.run(sessionId, channelsAddress, Date.now());
+  addEndedChannelNotice(sessionId: string, channelsAddress: string | null, poolAddress: string | null = null): EndedChannelNotice {
+    this._stmts.addEndedNotice.run(sessionId, channelsAddress, poolAddress, Date.now());
     return rowToEndedNotice(this._stmts.getEndedNotice.get(sessionId) as EndedNoticeRow);
   }
 
@@ -630,8 +635,8 @@ export class ChannelStore {
    * Give a channel its final status and store its ended-channel notice in one
    * write, so a crash never leaves an ended channel nobody will be told about.
    */
-  endChannelWithNotice(sessionId: string, status: ChannelStatus, settledAmount?: string): EndedChannelNotice {
-    return this._endChannelWithNoticeTxn(sessionId, status, settledAmount);
+  endChannelWithNotice(sessionId: string, status: ChannelStatus, settledAmount?: string, poolAddress: string | null = null): EndedChannelNotice {
+    return this._endChannelWithNoticeTxn(sessionId, status, settledAmount, poolAddress);
   }
 
   removeEndedChannelNotice(sessionId: string): void {

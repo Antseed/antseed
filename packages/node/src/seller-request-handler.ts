@@ -336,7 +336,7 @@ export class SellerRequestHandler {
     const requestedProvider = this._extractRequestedProvider(request);
     const provider = service
       ? this._deps.providers.find((p) => p.handleControlRequest && p.services.includes(service)
-        && (!requestedProvider || p.name.toLowerCase() === requestedProvider || this.announcedProviderId(p.name) === requestedProvider))
+        && (!requestedProvider || this._matchesRequestedProvider(p, requestedProvider)))
       : undefined;
     if (!provider?.handleControlRequest) return problem(404, `No provider offers control routes for ${service ?? 'this request'}.`, 'control_route_not_found');
     if (!this._controlLimiter.allow(buyerPeerId, remoteAddress)) {
@@ -364,6 +364,17 @@ export class SellerRequestHandler {
       maxUploadBodyBytes: this._deps.maxUploadBodyBytes,
       sharedUploadBudget: this._inFlightRequestBytes,
     });
+    // Aborts when the buyer's connection ends: a colony pool then drops its requests, waiting or running.
+    let connectionEnded: AbortController | null = null;
+    const connectionEndedSignal = (): AbortSignal => {
+      if (!connectionEnded) {
+        const ended = connectionEnded = new AbortController();
+        const isEnded = (state: ConnectionState): boolean => state === ConnectionState.Closed || state === ConnectionState.Failed;
+        if (isEnded(conn.state)) ended.abort();
+        else conn.on('stateChange', (state: ConnectionState) => { if (isEnded(state)) ended.abort(); });
+      }
+      return connectionEnded.signal;
+    };
 
     /** A request's buyer-limit reservation, finished with the tokens it used however the request ends. */
     const handleProxyRequest = async (request: SerializedHttpRequest, usageHold: BuyerUsageHold): Promise<void> => {
@@ -1177,7 +1188,8 @@ export class SellerRequestHandler {
           const sellerCost: SellerCost | undefined = unitBillingModel ? undefined
             : isServedFree ? () => 0 : (usage) => tokenCostUsd(usage, requestPricing);
           let response = await this._executeRequest(provider, request, sellerCost, {
-            signal: isDownload ? mux.downloadSignal(request.requestId) : undefined,
+            // A worker's slot is held only while its buyer can still take the answer.
+            signal: isDownload ? mux.downloadSignal(request.requestId) : colonyPoolRoute ? connectionEndedSignal() : undefined,
             onResponseStart: (streamResponseStart) => {
               markFreeAllowance(streamResponseStart.headers, coveredByAllowance);
               if (isDownload) downloadHash = createStreamingResponseHash(streamResponseStart);
@@ -1874,9 +1886,7 @@ export class SellerRequestHandler {
     const serving = providers.filter(matchesService);
     let provider: Provider | undefined;
     if (requestedProvider) {
-      // Buyers name the provider's ID (with announceProviderIds) or its own name; both are accepted.
-      provider = pick(serving.filter((candidate) =>
-        candidate.name.toLowerCase() === requestedProvider || this.announcedProviderId(candidate.name) === requestedProvider));
+      provider = pick(serving.filter((candidate) => this._matchesRequestedProvider(candidate, requestedProvider)));
     }
     if (!provider && !(videoRoute && requestedProvider)) {
       provider = pick(serving);
@@ -1908,6 +1918,11 @@ export class SellerRequestHandler {
   /** The name buyers see for a provider: its ID with `announceProviderIds`, else the provider's own name. */
   announcedProviderName(providerName: string): string {
     return this._deps.announceProviderIds === true ? this.announcedProviderId(providerName) : providerName;
+  }
+
+  /** Buyers name a provider by its announced ID (with announceProviderIds) or its own name; both are accepted. */
+  private _matchesRequestedProvider(provider: Provider, requestedProvider: string): boolean {
+    return provider.name.toLowerCase() === requestedProvider || this.announcedProviderId(provider.name) === requestedProvider;
   }
 
   /** The ID this seller announces for a provider with `announceProviderIds`. */

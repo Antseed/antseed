@@ -2903,7 +2903,7 @@ describe('SellerPaymentManager', () => {
       vi.setSystemTime(Date.now() + TIMED_OUT_CLOSE_RETRY_INTERVAL_MS);
       await withListener.checkTimeouts();
 
-      await vi.waitFor(() => expect(onChannelEnded).toHaveBeenCalledWith(channelId, CONTRACT_ADDR, null));
+      await vi.waitFor(() => expect(onChannelEnded).toHaveBeenCalledWith(channelId, CONTRACT_ADDR, null, null));
       expect(onChannelEnded).toHaveBeenCalledOnce();
     });
 
@@ -2933,7 +2933,7 @@ describe('SellerPaymentManager', () => {
       await mgr.checkTimeouts();
       expect(close).toHaveBeenCalledWith(expect.anything(), channelId, 600_000n, tail, AUTH_SIG);
       await vi.waitFor(() => expect(onChannelEnded).toHaveBeenCalledWith(
-        channelId, CONTRACT_ADDR, { cumulativeAmount: 600_000n, metadata: tail, signature: AUTH_SIG },
+        channelId, CONTRACT_ADDR, { cumulativeAmount: 600_000n, metadata: tail, signature: AUTH_SIG }, null,
       ));
       // Kept for the time it asked for, not counted as a failure.
       await vi.waitFor(() => expect(store.getDueEndedChannelNotices(callAgainAt - 1, 10)).toEqual([]));
@@ -2977,7 +2977,7 @@ describe('SellerPaymentManager', () => {
 
         await mgr.checkTimeouts();
 
-        await vi.waitFor(() => expect(onChannelEnded).toHaveBeenCalledWith(channelId, CONTRACT_ADDR, null));
+        await vi.waitFor(() => expect(onChannelEnded).toHaveBeenCalledWith(channelId, CONTRACT_ADDR, null, null));
       }
     });
 
@@ -2998,7 +2998,7 @@ describe('SellerPaymentManager', () => {
 
       await mgr.checkTimeouts();
 
-      await vi.waitFor(() => expect(onChannelEnded).toHaveBeenCalledWith(channelId, CONTRACT_ADDR, null));
+      await vi.waitFor(() => expect(onChannelEnded).toHaveBeenCalledWith(channelId, CONTRACT_ADDR, null, null));
       expect(store.getChannel(channelId)!.settledAmount).toBe('700000');
       await vi.waitFor(() => expect(store.countEndedChannelNotices()).toBe(0));
     });
@@ -3417,6 +3417,32 @@ describe('SellerPaymentManager', () => {
       expect(store.getChannel(channelId)!.status).toBe(CHANNEL_STATUS.SETTLED);
     });
 
+    it('keeps the pool a channel ended with for its notice, for a seller restarted without that pool', async () => {
+      const channelId = makeChannelId(35);
+      const pool = '0x' + '77'.repeat(20);
+      seedChannel(store, channelId, buyerIdentity, sellerIdentity);
+      const failing = vi.fn(async () => { throw new Error('rpc down'); });
+      const endedChannelPool = vi.fn(() => pool);
+      const mgr = makeFreshManager({ onChannelEnded: failing, endedChannelPool });
+      vi.spyOn(mgr.channelsClient, 'getSession').mockResolvedValue(
+        makeOnChainChannel(buyerIdentity, sellerIdentity, { status: 2 }),
+      );
+      await mgr.validateHydratedChannels();
+      await vi.waitFor(() => expect(failing).toHaveBeenCalledWith(channelId, CONTRACT_ADDR, null, pool));
+      expect(endedChannelPool).toHaveBeenCalledWith(expect.objectContaining({ sessionId: channelId }));
+      await vi.waitFor(() => expect(store.getDueEndedChannelNotices(Number.MAX_SAFE_INTEGER, 10)).toEqual([
+        expect.objectContaining({ sessionId: channelId, poolAddress: pool, failures: 1 }),
+      ]));
+
+      // Restarted with no colony pool configured: the notice still names the pool it ended with.
+      const succeeding = vi.fn(async () => {});
+      const restarted = makeFreshManager({ onChannelEnded: succeeding, endedChannelPool: () => null });
+      store.deferEndedChannelNotice(channelId, 1, 0);
+      await restarted.checkTimeouts();
+      await vi.waitFor(() => expect(succeeding).toHaveBeenCalledWith(channelId, CONTRACT_ADDR, null, pool));
+      await vi.waitFor(() => expect(store.countEndedChannelNotices()).toBe(0));
+    });
+
     it('reports a channel found ended on-chain, and survives the listener failing', async () => {
       const channelId = makeChannelId(33);
       seedChannel(store, channelId, buyerIdentity, sellerIdentity);
@@ -3429,7 +3455,7 @@ describe('SellerPaymentManager', () => {
 
       await mgr.validateHydratedChannels();
 
-      await vi.waitFor(() => expect(onChannelEnded).toHaveBeenCalledWith(channelId, CONTRACT_ADDR, null));
+      await vi.waitFor(() => expect(onChannelEnded).toHaveBeenCalledWith(channelId, CONTRACT_ADDR, null, null));
       expect(store.getChannel(channelId)!.status).toBe(CHANNEL_STATUS.SETTLED);
     });
 
@@ -3468,7 +3494,7 @@ describe('SellerPaymentManager', () => {
         expect(succeeding).not.toHaveBeenCalled();
         vi.setSystemTime(Date.now() + CHANNEL_ENDED_RETRY_MIN_MS);
         await restarted.checkTimeouts();
-        await vi.waitFor(() => expect(succeeding).toHaveBeenCalledWith(channelId, CONTRACT_ADDR, null));
+        await vi.waitFor(() => expect(succeeding).toHaveBeenCalledWith(channelId, CONTRACT_ADDR, null, null));
         await vi.waitFor(() => expect(store.countEndedChannelNotices()).toBe(0));
 
         vi.setSystemTime(Date.now() + CHANNEL_ENDED_RETRY_MAX_MS);
@@ -3538,7 +3564,7 @@ describe('SellerPaymentManager', () => {
 
       await mgr.validateHydratedChannels();
 
-      await vi.waitFor(() => expect(onChannelEnded).toHaveBeenCalledWith(channelId, replaced, null));
+      await vi.waitFor(() => expect(onChannelEnded).toHaveBeenCalledWith(channelId, replaced, null, null));
       await vi.waitFor(() => expect(store.countEndedChannelNotices()).toBe(0));
     });
 
@@ -3562,7 +3588,7 @@ describe('SellerPaymentManager', () => {
       vi.spyOn(restarted.channelsClient, 'getSession').mockResolvedValue(ended);
       await restarted.validateHydratedChannels();
       expect(store.getChannel(channelId)!.status).toBe(CHANNEL_STATUS.SETTLED);
-      await vi.waitFor(() => expect(onChannelEnded).toHaveBeenCalledWith(channelId, CONTRACT_ADDR, null));
+      await vi.waitFor(() => expect(onChannelEnded).toHaveBeenCalledWith(channelId, CONTRACT_ADDR, null, null));
       await vi.waitFor(() => expect(store.countEndedChannelNotices()).toBe(0));
     });
 

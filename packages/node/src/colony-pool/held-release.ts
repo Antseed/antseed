@@ -22,6 +22,25 @@ export function endedChannelPool(channelSeller: string | null | undefined, confi
 }
 
 /**
+ * The colony pool that holds what a channel settled, decided as the channel
+ * ends and kept with its notice, so a seller restarted without its pool's
+ * provider or configuration still settles it: the pool the channel was
+ * reserved for (endedChannelPool) when a colony pool served the channel,
+ * because this seller runs one with a pool contract (`servesColony` and
+ * `configuredPool`) or workers answered on it (`channelWorkers`). null
+ * otherwise: another kind of seller contract is never read as a pool.
+ */
+export function endedColonyPool(
+  channelSeller: string | null | undefined,
+  served: { servesColony: boolean; channelWorkers: number },
+  configuredPool: string | undefined,
+  ownAddress: string,
+): string | null {
+  if (!(served.servesColony && configuredPool) && served.channelWorkers === 0) return null;
+  return endedChannelPool(channelSeller, configuredPool ?? ownAddress, ownAddress);
+}
+
+/**
  * Settle what a colony pool still holds for a channel that ended, under the
  * Channels contract it was on. First the seller's latest buyer-signed auth
  * pays its worker tail from the hold (`attributeHeld`), when that credits a

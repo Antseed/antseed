@@ -64,13 +64,22 @@ export interface SellerPaymentConfig {
    * call that throws or rejects is made again on later timeout checks, also
    * after a restart, until one succeeds, so it must be safe to repeat. One
    * that returns a time (ms since the epoch) is made again then, also after a
-   * restart, without counting as a failure.
+   * restart, without counting as a failure. `pool` is what `endedChannelPool`
+   * said when the channel ended, stored with the notice.
    */
   onChannelEnded?: (
     channelId: string,
     channelsAddress: string,
     latestAuth: EndedChannelAuth | null,
+    pool: string | null,
   ) => void | number | Promise<void | number>;
+  /**
+   * The colony pool contract that holds what `channel` settled, or null when
+   * none does, asked as the channel ends. Kept with its ended-channel notice,
+   * so `onChannelEnded` still gets it after a restart with another
+   * configuration.
+   */
+  endedChannelPool?: (channel: StoredChannel) => string | null;
   /** Called when a buyer's opening reserve() fails on-chain, so a host can say so outside debug logs. */
   onReserveFailed?: (failure: ReserveFailure) => void;
   /**
@@ -655,7 +664,11 @@ export class SellerPaymentManager {
     status: typeof CHANNEL_STATUS.SETTLED | typeof CHANNEL_STATUS.TIMEOUT,
     settledAmount?: string,
   ): EndedChannelNotice | null {
-    if (this._config.onChannelEnded) return this._channelStore.endChannelWithNotice(channelId, status, settledAmount);
+    if (this._config.onChannelEnded) {
+      const channel = this._channelStore.getChannel(channelId);
+      const pool = channel ? this._config.endedChannelPool?.(channel) ?? null : null;
+      return this._channelStore.endChannelWithNotice(channelId, status, settledAmount, pool);
+    }
     this._channelStore.updateChannelStatus(channelId, status, settledAmount);
     return null;
   }
@@ -684,7 +697,7 @@ export class SellerPaymentManager {
     // A channel stored before its contract was recorded: the one in use now.
     const channelsAddress = notice.channelsAddress ?? (await this._resolvedAddresses).channels;
     const latestAuth = storedWorkerTailAuth(this._channelStore.getChannel(channelId), this._channelStore.getChannelWorkers(channelId));
-    return onChannelEnded(channelId, channelsAddress, latestAuth);
+    return onChannelEnded(channelId, channelsAddress, latestAuth, notice.poolAddress);
   }
 
   /**

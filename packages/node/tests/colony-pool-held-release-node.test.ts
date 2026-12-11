@@ -17,32 +17,55 @@ const ORIGINAL = '0x' + '33'.repeat(20);
 const REPLACEMENT = '0x' + '44'.repeat(20);
 const CHANNELS = '0x' + '11'.repeat(20);
 
+type HeldInternals = {
+  _endedColonyPool(channel: { sessionId: string; sellerEvmAddr?: string }): string | null;
+  _releaseColonyPoolHeld(id: string, channels: string, auth: null, pool: string | null): Promise<unknown>;
+};
+
+function seller(config: Record<string, unknown>, internals: Record<string, unknown>): HeldInternals {
+  const node = new AntseedNode({ role: 'seller', ...config } as ConstructorParameters<typeof AntseedNode>[0]);
+  Object.assign(node as unknown as Record<string, unknown>, internals);
+  return node as unknown as HeldInternals;
+}
+
 describe('colony pool held funds after a restart', () => {
-  it('settles an ended channel in the pool it was reserved for, not the seller contract configured now', async () => {
+  it('names, as a channel ends, the pool it was reserved for, not the seller contract configured now', () => {
     const wallet = Wallet.createRandom();
-    // Restarted with a replacement pool while a notice for the original one's channel is pending.
-    const node = new AntseedNode({
-      role: 'seller',
-      sellerContract: { sellerContract: REPLACEMENT },
-      payments: { enabled: true, rpcUrl: 'http://127.0.0.1:1', chainId: 31337 },
-    } as ConstructorParameters<typeof AntseedNode>[0]);
-    const channels: Record<string, { sellerEvmAddr?: string }> = {
-      ['0x' + 'aa'.repeat(32)]: { sellerEvmAddr: ORIGINAL.slice(2) },
-      ['0x' + 'bb'.repeat(32)]: {},
-      ['0x' + 'cc'.repeat(32)]: { sellerEvmAddr: wallet.address },
-    };
-    Object.assign(node as unknown as Record<string, unknown>, {
+    // Running a replacement pool when a channel of the original one ends.
+    const node = seller({ sellerContract: { sellerContract: REPLACEMENT } }, {
       _identity: { wallet },
       _providers: [{ name: 'colony-pool', peerCapabilities: [WORKER_E2E_CAPABILITY] }],
-      _channelStore: { getChannel: (id: string) => channels[id] ?? null },
+      _channelStore: { getChannelWorkers: () => [] },
     });
-    const release = (channelId: string) => (node as unknown as { _releaseColonyPoolHeld(id: string, channels: string, auth: null): Promise<unknown> })._releaseColonyPoolHeld(channelId, CHANNELS, null);
-    for (const channelId of Object.keys(channels)) await release(channelId);
-    expect(settled).toEqual([
-      { pool: ORIGINAL, channelsAddress: CHANNELS, channelId: '0x' + 'aa'.repeat(32) },
-      // Stored without its seller: the configured pool.
-      { pool: REPLACEMENT, channelsAddress: CHANNELS, channelId: '0x' + 'bb'.repeat(32) },
-      // The node's own channel: no pool holds anything for it.
-    ]);
+    expect(node._endedColonyPool({ sessionId: '0x' + 'aa'.repeat(32), sellerEvmAddr: ORIGINAL.slice(2) })).toBe(ORIGINAL);
+    // Stored without its seller: the configured pool.
+    expect(node._endedColonyPool({ sessionId: '0x' + 'bb'.repeat(32) })).toBe(REPLACEMENT);
+    // The node's own channel: no pool holds anything for it.
+    expect(node._endedColonyPool({ sessionId: '0x' + 'cc'.repeat(32), sellerEvmAddr: wallet.address })).toBeNull();
+  });
+
+  it('names no pool for a seller contract no colony pool served', () => {
+    const node = seller({ sellerContract: { sellerContract: REPLACEMENT } }, {
+      _identity: { wallet: Wallet.createRandom() },
+      _providers: [{ name: 'openai' }],
+      _channelStore: { getChannelWorkers: () => [] },
+    });
+    expect(node._endedColonyPool({ sessionId: '0x' + 'aa'.repeat(32), sellerEvmAddr: ORIGINAL.slice(2) })).toBeNull();
+  });
+
+  it('settles a pending notice in the pool it names, after a restart without the colony provider or its pool configured', async () => {
+    settled.length = 0;
+    const node = seller({ payments: { enabled: true, rpcUrl: 'http://127.0.0.1:1', chainId: 31337 } }, {
+      _identity: { wallet: Wallet.createRandom() },
+      _providers: [{ name: 'openai' }],
+    });
+    await node._releaseColonyPoolHeld('0x' + 'aa'.repeat(32), CHANNELS, null, ORIGINAL);
+    await node._releaseColonyPoolHeld('0x' + 'bb'.repeat(32), CHANNELS, null, null);
+    expect(settled).toEqual([{ pool: ORIGINAL, channelsAddress: CHANNELS, channelId: '0x' + 'aa'.repeat(32) }]);
+  });
+
+  it('keeps the notice, by rejecting, when it cannot reach the chain to settle the pool', async () => {
+    const node = seller({}, { _identity: { wallet: Wallet.createRandom() } });
+    await expect(node._releaseColonyPoolHeld('0x' + 'aa'.repeat(32), CHANNELS, null, ORIGINAL)).rejects.toThrow(/No chain access/);
   });
 });

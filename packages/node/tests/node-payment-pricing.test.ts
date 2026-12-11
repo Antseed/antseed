@@ -441,6 +441,7 @@ function makeConn(sentFrames: Uint8Array[]): any {
     send(frame: Uint8Array) {
       sentFrames.push(frame);
     },
+    on: () => {},
     hasRemoteCapability: () => false,
     remoteAddress: '203.0.113.7',
   };

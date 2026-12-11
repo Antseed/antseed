@@ -110,7 +110,7 @@ import { debugLog, debugWarn } from "./utils/debug.js";
 import { NodeWorkerE2EClient, type NodeWorkerE2EClientOptions } from "./colony-pool/client.js";
 import { WORKER_E2E_CAPABILITY, workerE2EProviderCapability } from "./colony-pool/worker-crypto.js";
 import { ColonyPoolClient } from "./payments/evm/colony-pool-client.js";
-import { endedChannelPool, settleEndedChannelHeld } from "./colony-pool/held-release.js";
+import { endedColonyPool, settleEndedChannelHeld } from "./colony-pool/held-release.js";
 import { formatRpcErrorForLog } from "./payments/rpc-error-log.js";
 import { parsePublicAddress } from "./discovery/public-address.js";
 import { MAX_PEER_CAPABILITIES } from "./discovery/metadata-validator.js";
@@ -2053,17 +2053,16 @@ export class AntseedNode extends EventEmitter {
    * per Channels contract, and the registry may point at another by now.
    * Returns when to look again while the window is open. A failure rejects,
    * so the payment manager keeps the channel's notice and calls this again; a
-   * release already made reads as nothing held. The hold is read in the pool
-   * the channel was reserved for (endedChannelPool): a node restarted with
-   * another seller contract still settles the old one's.
+   * release already made reads as nothing held. The hold is read in `pool`,
+   * the one the channel ended with (_endedColonyPool, stored with its
+   * notice): a node restarted with another seller contract, or with no colony
+   * pool at all, still settles the old one's.
    */
-  private async _releaseColonyPoolHeld(channelId: string, channelsAddress: string, latestAuth: EndedChannelAuth | null): Promise<number | void> {
-    const configured = this._config.sellerContract?.sellerContract;
-    const payments = this._config.payments;
-    if (!configured || !payments?.rpcUrl || !this._identity) return;
-    if (!this._providers.some((provider) => provider.peerCapabilities?.includes(WORKER_E2E_CAPABILITY))) return;
-    const pool = endedChannelPool(this._channelStore?.getChannel(channelId)?.sellerEvmAddr, configured, this._identity.wallet.address);
+  private async _releaseColonyPoolHeld(channelId: string, channelsAddress: string, latestAuth: EndedChannelAuth | null, pool: string | null): Promise<number | void> {
     if (!pool) return;
+    const payments = this._config.payments;
+    // Tried again later, not dropped: the pool still holds what the channel settled.
+    if (!payments?.rpcUrl || !this._identity) throw new Error(`No chain access to settle what colony pool ${pool} holds`);
     let client = this._colonyPoolClients.get(pool.toLowerCase());
     if (!client) {
       client = new ColonyPoolClient({
@@ -2076,6 +2075,20 @@ export class AntseedNode extends EventEmitter {
     }
     const callAgainAt = await settleEndedChannelHeld(client, this._identity.wallet, channelsAddress, channelId, latestAuth, (line) => debugLog(`[Node] ${line}`));
     return callAgainAt ?? undefined;
+  }
+
+  /** The colony pool holding what `channel` settled, as it ends (endedColonyPool); null for none. */
+  private _endedColonyPool(channel: StoredChannel): string | null {
+    if (!this._identity) return null;
+    return endedColonyPool(
+      channel.sellerEvmAddr,
+      {
+        servesColony: this._providers.some((provider) => provider.peerCapabilities?.includes(WORKER_E2E_CAPABILITY)),
+        channelWorkers: this._channelStore?.getChannelWorkers(channel.sessionId).length ?? 0,
+      },
+      this._config.sellerContract?.sellerContract,
+      this._identity.wallet.address,
+    );
   }
 
   /** Colony pool trust policy, the same for every buyer identity. */
@@ -2983,7 +2996,8 @@ export class AntseedNode extends EventEmitter {
         ...(payments.serveWhileClosePending !== undefined
           ? { serveWhileClosePending: payments.serveWhileClosePending }
           : {}),
-        onChannelEnded: (channelId, channelsAddress, latestAuth) => this._releaseColonyPoolHeld(channelId, channelsAddress, latestAuth),
+        onChannelEnded: (channelId, channelsAddress, latestAuth, pool) => this._releaseColonyPoolHeld(channelId, channelsAddress, latestAuth, pool),
+        endedChannelPool: (channel) => this._endedColonyPool(channel),
         onReserveFailed: (failure) => this.emit('payment:reserve-failed', failure),
         ...(depositsClient
           ? { readBuyerAvailableDeposit: async (buyerEvmAddr: string) => (await depositsClient.getBuyerBalance(buyerEvmAddr)).available }

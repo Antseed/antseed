@@ -499,17 +499,18 @@ describe('ChannelStore', () => {
     store = new ChannelStore(tempDir);
   });
 
-  it('keeps an ended-channel notice, its Channels contract and its wait until it is removed', () => {
+  it('keeps an ended-channel notice, its Channels contract, its pool and its wait until it is removed', () => {
     const first = '0x' + '01'.repeat(32);
     const second = '0x' + '02'.repeat(32);
     const channels = '0x' + 'dd'.repeat(20);
-    expect(store.addEndedChannelNotice(first, channels)).toEqual({ sessionId: first, channelsAddress: channels, failures: 0 });
-    expect(store.addEndedChannelNotice(second, null)).toEqual({ sessionId: second, channelsAddress: null, failures: 0 });
+    const pool = '0x' + 'ee'.repeat(20);
+    expect(store.addEndedChannelNotice(first, channels, pool)).toEqual({ sessionId: first, channelsAddress: channels, poolAddress: pool, failures: 0 });
+    expect(store.addEndedChannelNotice(second, null)).toEqual({ sessionId: second, channelsAddress: null, poolAddress: null, failures: 0 });
 
     const now = Date.now();
     store.deferEndedChannelNotice(first, 2, now + 60_000);
     // Adding it again keeps what is stored.
-    expect(store.addEndedChannelNotice(first, null)).toEqual({ sessionId: first, channelsAddress: channels, failures: 2 });
+    expect(store.addEndedChannelNotice(first, null)).toEqual({ sessionId: first, channelsAddress: channels, poolAddress: pool, failures: 2 });
     expect(store.getDueEndedChannelNotices(now, 10).map((notice) => notice.sessionId)).toEqual([second]);
     // Once both are due, the one that never waited comes first.
     expect(store.getDueEndedChannelNotices(now + 60_000, 10).map((notice) => notice.sessionId)).toEqual([second, first]);
@@ -519,7 +520,7 @@ describe('ChannelStore', () => {
     expect(store.countEndedChannelNotices()).toBe(1);
     store.close();
     store = new ChannelStore(tempDir);
-    expect(store.getDueEndedChannelNotices(now + 60_000, 10)).toEqual([{ sessionId: first, channelsAddress: channels, failures: 2 }]);
+    expect(store.getDueEndedChannelNotices(now + 60_000, 10)).toEqual([{ sessionId: first, channelsAddress: channels, poolAddress: pool, failures: 2 }]);
   });
 
   it('gives a channel its final status and its ended notice in one write, or neither', () => {
@@ -532,7 +533,8 @@ describe('ChannelStore', () => {
     expect(store.getChannel(sessionId)!.status).toBe(CHANNEL_STATUS.ACTIVE);
     expect(store.countEndedChannelNotices()).toBe(0);
 
-    expect(store.endChannelWithNotice(sessionId, CHANNEL_STATUS.SETTLED, '5')).toEqual({ sessionId, channelsAddress, failures: 0 });
+    const pool = '0x' + 'ee'.repeat(20);
+    expect(store.endChannelWithNotice(sessionId, CHANNEL_STATUS.SETTLED, '5', pool)).toEqual({ sessionId, channelsAddress, poolAddress: pool, failures: 0 });
     expect(store.getChannel(sessionId)!.status).toBe(CHANNEL_STATUS.SETTLED);
     expect(store.getChannel(sessionId)!.settledAmount).toBe('5');
     expect(store.countEndedChannelNotices()).toBe(1);

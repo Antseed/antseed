@@ -210,6 +210,8 @@ export class PeerConnection extends EventEmitter {
   private _failureReason: Error | null = null;
   private _backlog: Promise<void> | null = null;
   private _receivedBytes = 0;
+  /** Bytes handed to the transport so far, in the units `bufferedBytes` counts. */
+  private _sentBytes = 0;
 
   constructor(config: ConnectionConfig) {
     super();
@@ -403,6 +405,7 @@ export class PeerConnection extends EventEmitter {
         this.fail(wrapped);
         throw wrapped;
       }
+      this._sentBytes += data.length;
       // false means the message was queued, not sent yet; it is still delivered.
       if (!ok) {
         const buffered = this._dataChannel.bufferedAmount();
@@ -441,8 +444,10 @@ export class PeerConnection extends EventEmitter {
         throw wrapped;
       }
       this._rawSocket.write(frame);
+      this._sentBytes += frame.length;
     } else {
       this._rawSocket.write(Buffer.from(data));
+      this._sentBytes += data.length;
     }
     if (this._rawSocket.writableLength > SEND_HIGH_WATER_BYTES) void this._watchBacklog();
   }
@@ -486,21 +491,25 @@ export class PeerConnection extends EventEmitter {
   }
 
   /**
-   * Resolves true once everything sent so far has left this machine (the
-   * transport holds none of it unsent), false when the connection ends first
-   * or the peer reads nothing for SEND_STALL_TIMEOUT_MS. Never rejects.
+   * Resolves true once everything sent before this call has left this machine,
+   * false when the connection ends first or the peer reads nothing for
+   * SEND_STALL_TIMEOUT_MS. Never rejects. What is sent after the call does not
+   * hold it up: the transport sends in order, so the bytes sent before it are
+   * gone once fewer than those sent since remain buffered.
    */
   whenFlushed(): Promise<boolean> {
     const open = (): boolean => this._state === ConnectionState.Open || this._state === ConnectionState.Authenticated;
     if (!open()) return Promise.resolve(false);
-    if (this.bufferedBytes === 0) return Promise.resolve(true);
+    const mark = this._sentBytes;
+    const left = (): number => this.bufferedBytes === 0 ? 0 : Math.max(0, mark - (this._sentBytes - this.bufferedBytes));
+    if (left() === 0) return Promise.resolve(true);
     return new Promise<boolean>((resolve) => {
-      let buffered = this.bufferedBytes;
+      let remaining = left();
       let progressAt = Date.now();
       const timer = setInterval(() => {
-        const now = this.bufferedBytes;
-        if (now < buffered) progressAt = Date.now();
-        buffered = now;
+        const now = left();
+        if (now < remaining) progressAt = Date.now();
+        remaining = now;
         const flushed = open() && now === 0;
         if (flushed || !open() || Date.now() - progressAt >= SEND_STALL_TIMEOUT_MS) {
           clearInterval(timer);

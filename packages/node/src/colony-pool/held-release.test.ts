@@ -3,7 +3,7 @@ import type { AddressInfo } from 'node:net';
 import { Interface, Wallet } from 'ethers';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { COLONY_POOL_ABI, ColonyPoolClient, NotPoolOperatorError, type PoolTailAuth } from '../payments/evm/colony-pool-client.js';
-import { endedChannelPool, HELD_RELEASE_MARGIN_MS, settleEndedChannelHeld, type HeldReleaseClient } from './held-release.js';
+import { endedChannelPool, endedColonyPool, HELD_RELEASE_MARGIN_MS, settleEndedChannelHeld, type HeldReleaseClient } from './held-release.js';
 
 const CHANNELS = '0x' + '11'.repeat(20);
 const CHANNEL = '0x' + 'ab'.repeat(32);
@@ -186,5 +186,26 @@ describe('endedChannelPool', () => {
 
   it('finds no pool for a channel reserved for the node\'s own address', () => {
     expect(endedChannelPool(OWN.toUpperCase().replace('0X', ''), REPLACEMENT, OWN)).toBeNull();
+  });
+});
+
+describe('endedColonyPool', () => {
+  const POOL = '0x' + '33'.repeat(20);
+  const OWN = '0x' + '55'.repeat(20);
+
+  it('names the channel\'s pool while this seller runs a colony pool', () => {
+    expect(endedColonyPool(POOL, { servesColony: true, channelWorkers: 0 }, POOL, OWN)).toBe(POOL);
+  });
+
+  it('names the pool of a channel workers served, after a restart without the colony provider or its configuration', () => {
+    expect(endedColonyPool(POOL.slice(2), { servesColony: false, channelWorkers: 2 }, undefined, OWN)).toBe(POOL);
+  });
+
+  it('names none for a seller contract no colony pool served, or a channel of the node\'s own', () => {
+    // Another kind of seller contract: never read as a pool.
+    expect(endedColonyPool(POOL, { servesColony: false, channelWorkers: 0 }, POOL, OWN)).toBeNull();
+    expect(endedColonyPool(POOL, { servesColony: true, channelWorkers: 0 }, undefined, OWN)).toBeNull();
+    expect(endedColonyPool(OWN, { servesColony: true, channelWorkers: 1 }, POOL, OWN)).toBeNull();
+    expect(endedColonyPool(null, { servesColony: true, channelWorkers: 1 }, undefined, OWN)).toBeNull();
   });
 });
