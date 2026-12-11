@@ -1,4 +1,3 @@
-import type { ServicePricing } from '@antseed/buyer-core/pricing';
 import type { WorkerPaymentProof } from '@antseed/buyer-core/worker-e2e';
 import { makeChannelsDomain, SPENDING_AUTH_TYPES } from '@antseed/protocol/signatures';
 import { decodeWorkerTail } from '@antseed/protocol/worker-attribution';
@@ -38,6 +37,14 @@ export const MAX_TRACKED_CHANNELS = 10_000;
 
 /** Signed payments per channel whose settlement a worker has yet to see, kept to compare with what the pool credits. */
 const MAX_CHECKPOINTS = 16;
+
+/**
+ * Answers per channel a payment covers before the pool contract credits them,
+ * kept one by one so a settlement crediting less owes each again on its own.
+ * Past this many the oldest count as covered in one sum, as answers served
+ * before a worker remembered the channel do.
+ */
+const MAX_PROVISIONAL_ANSWERS = 64;
 
 /** The trusted Channels deployment SpendingAuths are signed for. */
 export interface ChannelsDomain {
@@ -178,12 +185,11 @@ export function usageCounts(usage: Record<string, unknown> | null): { inputToken
 }
 
 /**
- * A price a worker serves at: some token costs something. At all-zero prices
- * every answer would cost nothing, so no payment could ever be owed.
+ * A price a worker serves at: some token costs something, by the seller's own
+ * rule. At all-zero prices every answer would cost nothing, so no payment
+ * could ever be owed.
  */
-export function isChargeablePrice(price: ServicePricing | undefined): price is ServicePricing {
-  return Boolean(price && (price.inputUsdPerMillion > 0 || price.outputUsdPerMillion > 0 || (price.cachedInputUsdPerMillion ?? 0) > 0));
-}
+export { isChargeablePrice } from '../billing/priced-service.js';
 
 /** USDC base units an answer costs at a price: the buyer's own formula. */
 export { computeUsageCostUsdc as answerCostUsdc } from '@antseed/buyer-core/pricing';
@@ -195,8 +201,15 @@ interface ChannelAccount {
   owed: bigint[];
   /** Cost of every answer served before `owed`. */
   settledCost: bigint;
-  /** Requests admitted and still running. */
+  /**
+   * The cost of each answer at the end of `settledCost` that a signed payment
+   * covers but the pool contract has yet to credit, oldest first.
+   */
+  provisional: bigint[];
+  /** Requests admitted and still running, an answer waiting on the pool's word that its buyer took it included. */
   running: number;
+  /** Its buyer requested a timeout close: it takes no more requests, and is kept until the channel ends. */
+  closing: boolean;
   /**
    * Signed payments not yet seen settled: [the channel's cumulative amount,
    * what it attributed to this worker], each attributing more than the last.
@@ -208,7 +221,7 @@ interface ChannelAccount {
 
 /** A worker ledger as stored between runs: amounts as decimal strings. */
 export interface WorkerLedgerSnapshot {
-  channels: Record<string, { paid: string; owed: string[]; settledCost: string; checkpoints: Array<[string, string]>; interrupted?: number[] }>;
+  channels: Record<string, { paid: string; owed: string[]; settledCost: string; provisional?: string[]; checkpoints: Array<[string, string]>; interrupted?: number[] }>;
 }
 
 /** Where a worker keeps its ledger, so a restart never forgets what earlier payments already paid for. */
@@ -219,9 +232,11 @@ export interface WorkerLedgerStore {
 
 /**
  * A worker's account of what each channel owes it. `admit` before serving,
- * then `served` with the answer's cost, `interrupted` when it was cut off after
- * some of it was sent, or `released` when none was. With a store, every change is saved, so a restarted worker
- * resumes each channel where it was.
+ * then `served` with the answer's cost once the pool says its buyer took the
+ * whole answer, `interrupted` when it was cut off after some of it was sent
+ * (the pool cancelling it before the buyer took its end included), or
+ * `released` when none was. With a store, every change is saved, so a
+ * restarted worker resumes each channel where it was.
  *
  * Signed attribution is trusted until settlement shows otherwise: the pool
  * contract credits workers from the auth the pool settles, which may not be
@@ -242,7 +257,9 @@ export class WorkerPaymentLedger {
         paid: BigInt(stored.paid),
         owed: stored.owed.map(BigInt),
         settledCost: BigInt(stored.settledCost),
+        provisional: (stored.provisional ?? []).map(BigInt),
         running: 0,
+        closing: false,
         checkpoints: stored.checkpoints.map(([c, w]) => [BigInt(c), BigInt(w)]),
         interrupted: stored.interrupted ?? [],
       });
@@ -266,17 +283,21 @@ export class WorkerPaymentLedger {
       }
       // A channel this worker no longer remembers: what its payment already
       // attributes paid for answers served before, never for new ones.
-      account = { paid: attributed, owed: [], settledCost: attributed, running: 0, checkpoints: [], interrupted: [] };
+      account = { paid: attributed, owed: [], settledCost: attributed, provisional: [], running: 0, closing: false, checkpoints: [], interrupted: [] };
     }
     this.accounts.set(key, account);
+    if (account.closing) throw new Error('This channel\'s buyer requested its close; it takes no more requests');
     if (attributed > account.paid) {
       account.paid = attributed;
       account.checkpoints.push([cumulative, attributed]);
       if (account.checkpoints.length > MAX_CHECKPOINTS) account.checkpoints.shift();
     }
-    // Answers paid for leave `owed`, oldest first.
+    // Answers paid for leave `owed`, oldest first, and stay provisional until the pool credits them.
     while (account.owed.length > 0 && account.settledCost + account.owed[0]! <= account.paid) {
-      account.settledCost += account.owed.shift()!;
+      const cost = account.owed.shift()!;
+      account.settledCost += cost;
+      account.provisional.push(cost);
+      if (account.provisional.length > MAX_PROVISIONAL_ANSWERS) account.provisional.shift();
     }
     if (account.owed.length + account.running + 1 > MAX_UNPAID_ANSWERS) {
       this.save();
@@ -293,7 +314,7 @@ export class WorkerPaymentLedger {
     this.save();
   }
 
-  /** The admitted request on `channel` delivered an answer costing `cost`. One costing nothing is owed nothing. */
+  /** The admitted request on `channel` delivered its buyer an answer costing `cost`. One costing nothing is owed nothing. */
   served(channel: string, cost: bigint): void {
     const account = this.accounts.get(channel.toLowerCase());
     if (!account) return;
@@ -313,7 +334,17 @@ export class WorkerPaymentLedger {
   }
 
   /**
-   * Forget `channel`: it closed on-chain, so it never gets another request to
+   * `channel`'s buyer requested a timeout close: it takes no more requests, but
+   * its account stays (never evicted) until `forget`, once the channel ended,
+   * so its final credit can still be checked against what was signed.
+   */
+  closing(channel: string): void {
+    const account = this.accounts.get(channel.toLowerCase());
+    if (account) account.closing = true;
+  }
+
+  /**
+   * Forget `channel`: it ended on-chain, so it never gets another request to
    * replay a payment on. Returns the most a buyer-signed payment there
    * attributed to this worker (0 when none), to compare with what the pool
    * finally credited it.
@@ -365,19 +396,32 @@ export class WorkerPaymentLedger {
       }
       if (redeemable < account.paid) {
         account.paid = redeemable;
-        // Answers counted paid beyond it are owed again, ahead of the rest.
+        // Answers counted paid beyond it are owed again, each on its own, ahead of the rest,
+        // so they take as many unpaid slots as they did before a payment covered them.
+        while (account.settledCost > redeemable && account.provisional.length > 0) {
+          const cost = account.provisional.pop()!;
+          account.settledCost -= cost;
+          account.owed.unshift(cost);
+        }
+        // Covered answers whose boundaries it no longer has (served before it remembered the channel).
         if (account.settledCost > redeemable) {
           account.owed.unshift(account.settledCost - redeemable);
           account.settledCost = redeemable;
         }
       }
     }
+    // What the contract credited is paid for good: those answers are never owed again.
+    let final = account.settledCost - account.provisional.reduce((sum, cost) => sum + cost, 0n);
+    while (account.provisional.length > 0 && final + account.provisional[0]! <= credited) {
+      final += account.provisional.shift()!;
+    }
     this.save();
     return short;
   }
 
   /**
-   * Drop the least recently used account with nothing running. A buyer's last
+   * Drop the least recently used account with nothing running and no close
+   * pending (`closing`). A buyer's last
    * answer on a channel stays owed until a payment the worker never sees, so
    * an idle account may still list it; dropping it forgives at most the
    * answers a channel may run ahead, as a fresh channel would get anyway, and
@@ -385,7 +429,7 @@ export class WorkerPaymentLedger {
    */
   private evictOne(): boolean {
     for (const [key, account] of this.accounts) {
-      if (account.running === 0) {
+      if (account.running === 0 && !account.closing) {
         this.accounts.delete(key);
         return true;
       }
@@ -401,6 +445,7 @@ export class WorkerPaymentLedger {
         paid: account.paid.toString(),
         owed: account.owed.map(String),
         settledCost: account.settledCost.toString(),
+        provisional: account.provisional.map(String),
         checkpoints: account.checkpoints.map(([c, w]) => [c.toString(), w.toString()]),
         interrupted: account.interrupted,
       };

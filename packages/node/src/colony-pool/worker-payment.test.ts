@@ -282,8 +282,8 @@ describe('worker payments', () => {
     // can now redeem only 9, though it is still ahead of the settlement.
     const drawn = { settled: 100_001n, credited: 0n, held: 0n };
     expect(ledger.reconcile(channel, drawn.settled, drawn.credited, drawn.held)).toBe(true);
-    // The earlier answers are owed again: with the third unpaid, no fourth runs.
-    expect(() => ledger.admit(channel, redeemableAttribution(18_000n, 100_010n, drawn), 100_010n)).toThrow(/2 unpaid/);
+    // Both earlier answers are owed again, each on its own: with the third, three are unpaid and no fourth runs.
+    expect(() => ledger.admit(channel, redeemableAttribution(18_000n, 100_010n, drawn), 100_010n)).toThrow(/3 unpaid/);
     // A payment that covers all three serves again.
     ledger.admit(channel, 27_000n, 127_001n);
   });
@@ -368,6 +368,93 @@ describe('worker payments', () => {
     ledger.served(channel, 0n);
     // One answer unpaid, so one more may run.
     ledger.admit(channel, 0n);
+  });
+
+  it('owes again each answer whose provisional credit a settlement reverses, from the same vectors as the Mac worker', () => {
+    // [answer costs, each paid by the next request's auth; what the settlement past them credited; answers owed again]:
+    // WorkerPaymentTests.swift has the same table.
+    const vectors: Array<[bigint[], bigint, number]> = [
+      [[9_000n, 9_000n], 0n, 2],
+      [[9_000n, 9_000n], 8_999n, 2],
+      [[9_000n, 9_000n], 9_000n, 1],
+      [[9_000n, 9_000n], 9_001n, 1],
+      [[9_000n, 9_000n], 18_000n, 0],
+      [[5_000n, 7_000n, 9_000n], 0n, 3],
+      [[5_000n, 7_000n, 9_000n], 5_000n, 2],
+      [[5_000n, 7_000n, 9_000n], 12_000n, 1],
+    ];
+    for (const [costs, credited, reopened] of vectors) {
+      const ledger = new WorkerPaymentLedger();
+      let paid = 0n;
+      for (const cost of costs) {
+        ledger.admit(channel, paid, 1_000n + paid);
+        ledger.served(channel, cost);
+        paid += cost;
+      }
+      ledger.admit(channel, paid, 1_000n + paid);
+      ledger.released(channel);
+      // Settled past every payment, crediting this worker `credited`.
+      expect(ledger.reconcile(channel, 2_000n + paid, credited)).toBe(credited < paid);
+      let admitted = 0;
+      try {
+        while (admitted <= MAX_UNPAID_ANSWERS) {
+          ledger.admit(channel, credited, 2_000n + paid);
+          admitted++;
+        }
+      } catch {
+        // every slot is taken
+      }
+      expect(admitted).toBe(Math.max(0, MAX_UNPAID_ANSWERS - reopened));
+    }
+  });
+
+  it('reverses provisional credit for two answers paid by one auth into two unpaid answers, leaving no slot', () => {
+    const ledger = new WorkerPaymentLedger();
+    ledger.admit(channel, 0n, 1_000n);
+    ledger.served(channel, 9_000n);
+    ledger.admit(channel, 0n, 1_000n);
+    ledger.served(channel, 9_000n);
+    // One auth pays both; the request it came with delivers nothing.
+    ledger.admit(channel, 18_000n, 19_000n);
+    ledger.released(channel);
+    // The pool settles past it without crediting this worker: both answers are owed again, not one.
+    expect(ledger.reconcile(channel, 19_000n, 0n)).toBe(true);
+    expect(() => ledger.admit(channel, 0n, 19_000n)).toThrow(/2 unpaid/);
+  });
+
+  it('never reopens answers the pool contract already credited', () => {
+    let saved: WorkerLedgerSnapshot | null = null;
+    const store: WorkerLedgerStore = { load: () => saved && structuredClone(saved), save: (snapshot) => { saved = structuredClone(snapshot); } };
+    const ledger = new WorkerPaymentLedger(store);
+    ledger.admit(channel, 0n, 1_000n);
+    ledger.served(channel, 9_000n);
+    ledger.admit(channel, 9_000n, 10_000n);
+    ledger.served(channel, 9_000n);
+    // The first answer is credited on-chain: final.
+    expect(ledger.reconcile(channel, 10_000n, 9_000n)).toBe(false);
+    ledger.admit(channel, 18_000n, 19_000n);
+    ledger.released(channel);
+    expect(saved!.channels[channel]!.provisional).toEqual(['9000']);
+    // A later settlement credits nothing more: only the second answer is owed again, so one slot is left.
+    const restarted = new WorkerPaymentLedger(store);
+    expect(restarted.reconcile(channel, 19_000n, 9_000n)).toBe(true);
+    restarted.admit(channel, 9_000n, 19_000n);
+    expect(() => restarted.admit(channel, 9_000n, 19_000n)).toThrow(/unpaid/);
+  });
+
+  it('keeps a closing channel\'s account, refusing it, until it is forgotten', () => {
+    const ledger = new WorkerPaymentLedger();
+    const channelAt = (i: number) => `0x${i.toString(16).padStart(64, '0')}`;
+    ledger.admit(channelAt(0), 9_000n);
+    ledger.served(channelAt(0), 9_000n);
+    ledger.closing(channelAt(0));
+    expect(() => ledger.admit(channelAt(0), 9_000n)).toThrow(/requested its close/);
+    // Never evicted for room while its close is pending.
+    for (let i = 1; i <= MAX_TRACKED_CHANNELS; i++) {
+      ledger.admit(channelAt(i), 0n);
+      ledger.released(channelAt(i));
+    }
+    expect(ledger.forget(channelAt(0))).toBe(9_000n);
   });
 
   it('forgets a closed channel, freeing its place for new ones', () => {
