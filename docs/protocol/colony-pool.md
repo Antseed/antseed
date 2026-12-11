@@ -157,7 +157,7 @@ holds; see below), and replaces the request body with:
       { "worker": "0x…", "epk": "<base64 uncompressed P-256 ephemeral public key>", "wk": "<base64 wrapped content key>" },
       { "worker": "0x…", "epk": "…", "wk": "…" }
     ],
-    "ct": "<base64 AES-256-GCM ciphertext of the original JSON body>",
+    "ct": "<base64 AES-256-GCM ciphertext of the JSON body, its model name trimmed>",
     "buyer": "0x…",
     "channel": "0x…",
     "exp": <unix seconds>,
@@ -199,18 +199,24 @@ Key schedule, per request (a fresh content key and a fresh ephemeral key per
 recipient every time). `list` is the recipients' addresses, lowercase, joined
 by commas, in envelope order. `route` is the request's method and path as the
 buyer sends it, joined by one space: `POST /v1/chat/completions`, the only
-route workers serve:
+route workers serve. `model` is the body's `model` with leading and trailing
+whitespace removed, as the seller routes it; the outer `model` is exactly
+this string. `body` is the UTF-8 bytes of the request's JSON body: the bytes
+the buyer would have sent unencrypted, unchanged when their `model` needs no
+trimming, else the body re-serialized with `model` set to the trimmed name,
+so the inner and outer names are the same string. All strings in the AADs
+and labels are UTF-8:
 
 ```
 contentKey = 32 random bytes
-ct         = AES-256-GCM(contentKey, nonce = 12 zero bytes, aad = "antseed-worker-e2e/v3|req|" ‖ route ‖ "|" ‖ list ‖ "|" ‖ model)
+ct         = AES-256-GCM(contentKey, nonce = 12 zero bytes, aad = "antseed-worker-e2e/v3|req|" ‖ route ‖ "|" ‖ list ‖ "|" ‖ model, plaintext = body)
 
 for each recipient i (worker key Wᵢ, fresh ephemeral key eᵢ):
   sharedᵢ  = ECDH-P256(eᵢ, Wᵢ)   (the x-coordinate, 32 bytes)
   okmᵢ     = HKDF-SHA256(ikm = sharedᵢ, salt = epkᵢ ‖ Wᵢ, info = "antseed-worker-e2e/v3", length = 64)
   wrapKeyᵢ = okmᵢ[0:32]
   respKeyᵢ = okmᵢ[32:64]
-  wkᵢ      = AES-256-GCM(wrapKeyᵢ, nonce = 12 zero bytes, aad = "antseed-worker-e2e/v3|wrap|" ‖ list ‖ "|" ‖ model, contentKey)
+  wkᵢ      = AES-256-GCM(wrapKeyᵢ, nonce = 12 zero bytes, aad = "antseed-worker-e2e/v3|wrap|" ‖ list ‖ "|" ‖ model, plaintext = contentKey)
 ```
 
 Encodings: `AES-256-GCM(…)` above is the ciphertext followed by its 16-byte
@@ -221,8 +227,9 @@ decoded bytes, tag included.
 
 A worker finds its own entry, unwraps `contentKey` with its own ECDH secret,
 and opens `ct`. It rejects the request unless it is named in `recipients`
-(exactly once), and unless the inner body's `model` equals the outer `model`
-(the AADs already bind it and the recipient list: reordering, dropping or
+(exactly once), and unless the decrypted body is a JSON object whose `model`
+is exactly the outer `model` string (the worker trims or normalizes nothing;
+the AADs already bind it and the recipient list: reordering, dropping or
 adding a recipient makes the request fail to open). It opens `ct` with its own
 route, never the one in the pool's `request` frame, and refuses a frame that
 names any other method or path before decrypting anything: a request the
@@ -232,10 +239,19 @@ server (`--base-url`), and follows no redirects. Plaintext HTTP is accepted
 only for a server on the worker's own machine (`localhost`, `127.0.0.0/8`,
 `[::1]`); one on another machine needs HTTPS.
 
-`sig` is the buyer's EIP-191 signature over
-`keccak256("antseed-worker-e2e/v3" ‖ worker₁ ‖ … ‖ workerₙ ‖ channel ‖ exp ‖ keccak256(ct))`
-(addresses as 20 bytes in envelope order, `channel` as 32 bytes, `exp` as a
-big-endian uint64; buyers set it 10 minutes ahead). It proves the
+`sig` is the buyer's EIP-191 signature over the 32-byte binding digest
+
+```
+digest = keccak256("antseed-worker-e2e/v3" ‖ worker₁ ‖ … ‖ workerₙ ‖ channel ‖ exp ‖ keccak256(ct))
+sig    = secp256k1-sign(keccak256("\x19Ethereum Signed Message:\n32" ‖ digest))
+```
+
+(the label as its 21 UTF-8 bytes, addresses as 20 bytes in envelope order,
+`channel` as 32 bytes, `exp` as a big-endian uint64; buyers set it 10 minutes
+ahead). The signed message is the raw 32 digest bytes, so its length prefix
+is `32`: not the digest's `0x…` hex text, which would make it `66`. `sig` is
+the 65-byte `r ‖ s ‖ v` signature as `0x` hex, as `personal_sign` or ethers'
+`signMessage(getBytes(digest))` returns it. It proves the
 request came from a buyer of this pool, for exactly this set of workers, so an
 operator cannot feed a worker requests of its own and relay the results to a
 buyer under a different key. A worker that checks the chain verifies that
@@ -1272,9 +1288,9 @@ channel ID, so a channels contract swapped in through the registry starts
 clean. Credited and held USDC always add up to `net`.
 
 Emissions are claimed into the contract by anyone with
-`claimEpochEmissions(emissions, epochs)`, only for finished epochs (weights
-are final once an epoch ends), from the registry's current emissions contract
-or one the pool settled under (`emissionsSource`); naming the contract pins
+`claimEpochEmissions(emissions, epochs)`, only for finished epochs (an
+epoch's total weight, `epochTotalWeight`, is final once it ends), from the
+registry's current emissions contract or one the pool settled under (`emissionsSource`); naming the contract pins
 the pull to it if the registry switches while the transaction is pending. A pull transfers nothing out: the operator fee's ANTS are
 credited to `operatorFeeRecipient`, and the ANTS of an epoch the pool credited
 no USDC in to `remainderRecipient` (both in `antsOwed`, taken with
@@ -1282,7 +1298,18 @@ no USDC in to `remainderRecipient` (both in `antsOwed`, taken with
 to be able to send ANTS (`antsTransferable()`: the token enabled transfers, or
 whitelisted the pool); until then they revert with `AntsNotTransferableYet`
 and every amount stays recorded. Each worker claims its share of an epoch's ANTS (after
-the operator fee) in proportion to its weight. Workers claim USDC with
+the operator fee) in proportion to its weight. An account's weight in a
+finished epoch is not final, though: held USDC that settled in that epoch
+keeps its weight there (`epochHeldWeight`), and any later credit from that
+hold (`attributeHeld`, a settlement paying a tail from it, `releaseHeld`, or
+a hold pushed out past `MAX_HELD_CHUNKS`) moves the weight to the worker or
+`remainderRecipient` it credits, even after the epoch's ANTS were pulled and
+claimed. The epoch's total and its pulled ANTS do not change, so
+nobody else's share shrinks; the account's share grows, and claiming that
+epoch again pays the difference (`antsClaimed` records what each account
+already took). A reader that shows an account's ANTS per finished epoch must
+read them again after such a credit (`UsdcCredited` names the epoch), not
+treat them as fixed when the epoch ends. Workers claim USDC with
 `claimUsdc()` and ANTS with `claimAnts(emissions, epochs)`;
 `claimAntsFor(worker, emissions, epochs)` sends a linked worker's own ANTS to
 its payout wallet. Both emit `AntsClaimed(account, to, emissions, epochs,
