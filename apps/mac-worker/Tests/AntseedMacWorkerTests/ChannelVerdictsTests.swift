@@ -115,40 +115,38 @@ final class ChannelRecordTests: XCTestCase {
         return Data(words)
     }
 
+    private func classify(_ record: Data, buyer: String? = nil) -> (belongs: Bool?, closed: Bool, ended: Bool) {
+        Chain.classifyChannel(record, buyer: buyer ?? self.buyer, pool: pool)
+    }
+
     func testOnlyAnActiveChannelOfTheBuyerAndPoolVerifies() {
-        XCTAssertEqual(Chain.channelVerdict(record(buyer: buyer, seller: pool, status: 1), buyer: buyer.uppercased().replacingOccurrences(of: "0X", with: "0x"), pool: pool), true)
-        XCTAssertEqual(Chain.channelVerdict(record(buyer: buyer, seller: buyer, status: 1), buyer: buyer, pool: pool), false)
+        XCTAssertTrue(classify(record(buyer: buyer, seller: pool, status: 1), buyer: buyer.uppercased().replacingOccurrences(of: "0X", with: "0x")) == (true, false, false))
+        // Another seller's channel: refused, and not this worker's closed channel either.
+        XCTAssertTrue(classify(record(buyer: buyer, seller: buyer, status: 1)) == (false, false, false))
+        XCTAssertTrue(classify(record(buyer: buyer, seller: pool, status: 1), buyer: "0x3c44cdddb6a900fa2b585dd299e03d12fa4293bc") == (false, false, false))
     }
 
-    func testClosedChannelIsRefusedOnTheFirstLookup() {
-        // Settled (2) and TimedOut (3) keep buyer and seller on-chain.
-        XCTAssertEqual(Chain.channelVerdict(record(buyer: buyer, seller: pool, status: 2), buyer: buyer, pool: pool), false)
-        // Closed, but this buyer's channel with the pool: its account can be retired.
-        XCTAssertEqual(Chain.channelVerdict(record(buyer: buyer, seller: pool, status: 2), buyer: buyer, pool: pool, anyStatus: true), true)
-        XCTAssertEqual(Chain.channelVerdict(record(buyer: buyer, seller: buyer, status: 2), buyer: buyer, pool: pool, anyStatus: true), false)
-        XCTAssertEqual(Chain.channelVerdict(record(buyer: buyer, seller: pool, status: 3), buyer: buyer, pool: pool), false)
+    func testAnEndedChannelIsRefusedOnTheFirstLookupAndItsCreditIsFinal() {
+        // Settled (2) and TimedOut (3) keep buyer and seller on-chain: closed, and what the pool credited on it is final.
+        XCTAssertTrue(classify(record(buyer: buyer, seller: pool, status: 2)) == (false, true, true))
+        XCTAssertTrue(classify(record(buyer: buyer, seller: pool, status: 3)) == (false, true, true))
+        XCTAssertTrue(classify(record(buyer: buyer, seller: buyer, status: 2)) == (false, false, false))
     }
 
-    func testAChannelWhoseBuyerRequestedACloseIsRefused() {
-        // Still Active, but the buyer can withdraw the deposit once the grace period ends.
-        XCTAssertEqual(Chain.channelVerdict(record(buyer: buyer, seller: pool, status: 1, closeRequestedAt: 1_700_000_000), buyer: buyer, pool: pool), false)
-        // It was this buyer's channel with the pool: its account can be retired.
-        XCTAssertEqual(Chain.channelVerdict(record(buyer: buyer, seller: pool, status: 1, closeRequestedAt: 1_700_000_000), buyer: buyer, pool: pool, anyStatus: true), true)
+    func testAChannelWhoseBuyerRequestedACloseIsRefusedButNotEnded() {
+        // Still Active, but the buyer can withdraw the deposit once the grace period ends: closed, yet the pool has yet to close it.
+        XCTAssertTrue(classify(record(buyer: buyer, seller: pool, status: 1, closeRequestedAt: 1_700_000_000)) == (false, true, false))
     }
 
-    func testOnlyAnEndedChannelHasFinalCredit() {
-        // Settled or timed out: closed, and what the pool credited on it is final.
-        XCTAssertTrue(Chain.channelClosure(record(buyer: buyer, seller: pool, status: 2), buyer: buyer, pool: pool) == (true, true))
-        XCTAssertTrue(Chain.channelClosure(record(buyer: buyer, seller: pool, status: 3), buyer: buyer, pool: pool) == (true, true))
-        // A close requested: refused, but the pool has yet to close it.
-        XCTAssertTrue(Chain.channelClosure(record(buyer: buyer, seller: pool, status: 1, closeRequestedAt: 1_700_000_000), buyer: buyer, pool: pool) == (true, false))
-        // Active, or another buyer's: neither.
-        XCTAssertTrue(Chain.channelClosure(record(buyer: buyer, seller: pool, status: 1), buyer: buyer, pool: pool) == (false, false))
-        XCTAssertTrue(Chain.channelClosure(record(buyer: buyer, seller: buyer, status: 2), buyer: buyer, pool: pool) == (false, false))
+    func testAStatusWordWithHighBitsSetIsNotActive() {
+        // Admission checks the whole status word; `ended` reads its low byte, as the contract's uint8 does.
+        var words = [UInt8](record(buyer: buyer, seller: pool, status: 1))
+        words[8 * 32] = 1
+        XCTAssertTrue(classify(Data(words)) == (false, true, false))
     }
 
     func testMissingChannelIsUnknown() {
-        XCTAssertNil(Chain.channelVerdict(record(buyer: "0x" + String(repeating: "0", count: 40), seller: "0x" + String(repeating: "0", count: 40), status: 0), buyer: buyer, pool: pool))
-        XCTAssertNil(Chain.channelVerdict(Data(count: 64), buyer: buyer, pool: pool))
+        XCTAssertTrue(classify(record(buyer: "0x" + String(repeating: "0", count: 40), seller: "0x" + String(repeating: "0", count: 40), status: 0)) == (nil, false, false))
+        XCTAssertTrue(classify(Data(count: 64)) == (nil, false, false))
     }
 }

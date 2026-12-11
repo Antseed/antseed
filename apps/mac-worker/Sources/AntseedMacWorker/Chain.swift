@@ -158,17 +158,8 @@ struct Chain {
         guard id.count == 32 else { throw Failure.rpc("A channel id is 32 bytes") }
         let result = try await ethCall(to: channels, data: Self.selector("channels(bytes32)") + id)
         let deposit = result.count >= 96 ? WorkerPayment.saturating([UInt8](result[64..<96])) : 0
-        let closure = Self.channelClosure(result, buyer: buyer, pool: pool)
-        return (Self.channelVerdict(result, buyer: buyer, pool: pool), deposit, closure.closed, closure.ended)
-    }
-
-    /// Whether a `channels(bytes32)` record is the buyer's channel with the pool but pays for nothing
-    /// more (`closed`), and whether it is no longer Active at all (`ended`), not merely had its
-    /// timeout close requested.
-    static func channelClosure(_ result: Data, buyer: String, pool: String) -> (closed: Bool, ended: Bool) {
-        let closed = channelVerdict(result, buyer: buyer, pool: pool) == false
-            && channelVerdict(result, buyer: buyer, pool: pool, anyStatus: true) == true
-        return (closed, closed && [UInt8](result)[9 * 32 - 1] != activeStatus)
+        let verdict = Self.classifyChannel(result, buyer: buyer, pool: pool)
+        return (verdict.belongs, deposit, verdict.closed, verdict.ended)
     }
 
     /// What the pool contract settled on `channel`, how much of the buyer's attribution to `worker`
@@ -231,21 +222,25 @@ struct Chain {
 
     /// Decodes the `channels(bytes32)` getter: buyer, seller, deposit, settled,
     /// metadataHash, deadline, settledAt, closeRequestedAt, status (9 words).
-    /// A channel whose buyer requested a timeout close stays Active, yet the buyer
-    /// can withdraw its deposit once the grace period ends (and a close request is
-    /// never withdrawn), so it counts as closed too.
-    static func channelVerdict(_ result: Data, buyer: String, pool: String, anyStatus: Bool = false) -> Bool? {
+    /// `belongs`: an Active channel of `buyer` with the pool (nil when the record is
+    /// short or unset). `closed`: it is that buyer's channel with the pool but pays
+    /// for nothing more. `ended`: closed and no longer Active at all, not merely had
+    /// its timeout close requested. A channel whose buyer requested a timeout close
+    /// stays Active, yet the buyer can withdraw its deposit once the grace period
+    /// ends (and a close request is never withdrawn), so it counts as closed too.
+    static func classifyChannel(_ result: Data, buyer: String, pool: String) -> (belongs: Bool?, closed: Bool, ended: Bool) {
         let bytes = [UInt8](result)
-        guard bytes.count >= 9 * 32 else { return nil }
+        guard bytes.count >= 9 * 32 else { return (nil, false, false) }
         let onChainBuyer = Data(bytes[12..<32]).prefixedHex
         let onChainSeller = Data(bytes[44..<64]).prefixedHex
-        if onChainBuyer == "0x" + String(repeating: "0", count: 40) { return nil }
+        if onChainBuyer == "0x" + String(repeating: "0", count: 40) { return (nil, false, false) }
         let status = bytes[8 * 32 + 31]
         let statusHigh = bytes[(8 * 32)..<(8 * 32 + 31)]
         let closeRequested = bytes[(7 * 32)..<(8 * 32)].contains { $0 != 0 }
-        return onChainBuyer.lowercased() == buyer.lowercased()
-            && onChainSeller.lowercased() == pool.lowercased()
-            && (anyStatus || (statusHigh.allSatisfy { $0 == 0 } && status == activeStatus && !closeRequested))
+        let parties = onChainBuyer.lowercased() == buyer.lowercased() && onChainSeller.lowercased() == pool.lowercased()
+        let active = statusHigh.allSatisfy { $0 == 0 } && status == activeStatus && !closeRequested
+        let closed = parties && !active
+        return (parties && active, closed, closed && status != activeStatus)
     }
 }
 
