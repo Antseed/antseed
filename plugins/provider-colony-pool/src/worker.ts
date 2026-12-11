@@ -64,7 +64,8 @@ const DEFAULT_UPSTREAM_IDLE_MS = 60_000;
 /**
  * A channel whose buyer requested a timeout close is read again every
  * DEFAULT_CLOSE_RECHECK_MS for CLOSE_WATCH_MAX_MS, then every
- * CLOSE_RECONCILE_MS until it ends; each pass reads at most MAX_CLOSE_READS.
+ * CLOSE_RECONCILE_MS until it ends; each pass reads at most MAX_CLOSE_READS,
+ * those read least recently first.
  */
 const DEFAULT_CLOSE_RECHECK_MS = 60_000;
 const CLOSE_WATCH_MAX_MS = 24 * 60 * 60_000;
@@ -389,7 +390,7 @@ export class PoolWorker {
   /** Closing channels saved under another Channels contract than this worker's, already reported. */
   private readonly otherChannelsCloses = new Set<string>();
   /** Closing channels past CLOSE_WATCH_MAX_MS: when each is read next (ms). */
-  private readonly nextCloseRead = new Map<string, number>();
+  private readonly lastCloseRead = new Map<string, number>();
   private readonly upstreamUrl: URL;
   private readonly poolUrl: string;
 
@@ -670,9 +671,10 @@ export class PoolWorker {
   }
 
   /**
-   * One pass over the closing channels: each is read every pass for
+   * One pass over the closing channels: each is due every pass for
    * CLOSE_WATCH_MAX_MS after its close was seen, then every CLOSE_RECONCILE_MS,
    * however long it takes to end; a channel is never forgotten before that.
+   * Past MAX_CLOSE_READS due, those read least recently go first.
    * One saved under another Channels contract than this worker's (a restart
    * with another --channels-address) is kept unread: its end and final credit
    * can only be read on its own contract.
@@ -685,10 +687,9 @@ export class PoolWorker {
       return;
     }
     const now = this.clock();
-    let reads = 0;
     const channels = this.channelsAddress();
+    const due: typeof closing = [];
     for (const close of closing) {
-      if (reads >= MAX_CLOSE_READS) break;
       if (close.channels !== null && close.channels !== channels) {
         if (!this.otherChannelsCloses.has(close.channel)) {
           this.otherChannelsCloses.add(close.channel);
@@ -696,9 +697,16 @@ export class PoolWorker {
         }
         continue;
       }
-      if (this.closeReads.has(close.channel) || (this.nextCloseRead.get(close.channel) ?? 0) > now) continue;
-      reads++;
-      if (now - close.since >= CLOSE_WATCH_MAX_MS) this.nextCloseRead.set(close.channel, now + CLOSE_RECONCILE_MS);
+      if (this.closeReads.has(close.channel)) continue;
+      const last = this.lastCloseRead.get(close.channel);
+      if (last !== undefined && now - close.since >= CLOSE_WATCH_MAX_MS && now - last < CLOSE_RECONCILE_MS) continue;
+      due.push(close);
+    }
+    // Least recently read first (never read first of all, oldest close first), so channels past the
+    // per-pass limit take their turn instead of the same ones being read every pass.
+    due.sort((a, b) => (this.lastCloseRead.get(a.channel) ?? -Infinity) - (this.lastCloseRead.get(b.channel) ?? -Infinity));
+    for (const close of due.slice(0, MAX_CLOSE_READS)) {
+      this.lastCloseRead.set(close.channel, now);
       void this.readClose(close.channel, close.buyer, close.seller);
     }
   }
@@ -728,7 +736,7 @@ export class PoolWorker {
       const trusted = this.payments.trusted(channel);
       if (trusted > 0n && !(await this.checkClosedChannel(channel, trusted, seller))) return;
       this.payments.forget(channel);
-      this.nextCloseRead.delete(channel);
+      this.lastCloseRead.delete(channel);
     } finally {
       this.closeReads.delete(channel);
     }
@@ -840,7 +848,7 @@ export class PoolWorker {
       const channel = bound.channel.toLowerCase();
       // Paid before served: the buyer's signed payments must cover this worker's earlier answers on the channel.
       const paid = await abortable(this.redeemable(channel, this.attributed(inspected, verdict.deposit)), signal);
-      this.payments.admit(channel, paid.attributed, paid.cumulative);
+      this.payments.admit(channel, paid.attributed, paid.cumulative, paid.credited);
       owed = { channel, price };
     }
     let answered: ResponseUsage | null = null;
@@ -905,7 +913,10 @@ export class PoolWorker {
   }
 
   /**
-   * What of `paid` the pool can still pay this worker (redeemableAttribution).
+   * What of `paid` the pool can still pay this worker (redeemableAttribution),
+   * and what the pool contract has credited it on the channel (`credited`,
+   * 0 when nothing on-chain counts): that is paid whatever payment the
+   * request carries.
    * The pool contract pays a worker from what a later settlement adds to the
    * channel, then from what earlier settlements left unattributed, so
    * attribution beyond what it already paid this worker plus those two is
@@ -918,14 +929,32 @@ export class PoolWorker {
    * answers. Without a reader, or when the pool is no contract (a seller paying
    * workers from its own address), there is nothing on-chain to check and the
    * signed attribution stands. A contract's figures count only once its code
-   * is a genuine AntseedColonyPool's (poolCode): any other contract may report
-   * credit it never pays, so under one the payment pays for nothing, and until
-   * the check completes the request is refused (retryable).
+   * is a genuine AntseedColonyPool's (poolCode), so the code is classified
+   * before any figure is read: any other contract may report credit it never
+   * pays (or have no such getters at all), so under one the payment pays for
+   * nothing and the request gets only the unpaid allowance, and until the
+   * check completes the request is refused (retryable).
    */
-  private async redeemable(channel: string, paid: { attributed: bigint; cumulative: bigint }): Promise<{ attributed: bigint; cumulative: bigint }> {
+  private async redeemable(
+    channel: string,
+    paid: { attributed: bigint; cumulative: bigint },
+  ): Promise<{ attributed: bigint; cumulative: bigint; credited: bigint }> {
     const read = this.opts.poolCredit;
     const pool = this.seller;
-    if (!read || !pool) return paid;
+    const signed = { ...paid, credited: 0n };
+    const none = { attributed: 0n, cumulative: paid.cumulative, credited: 0n };
+    if (!read || !pool) return signed;
+    // Without a code reader nothing tells a contract from a genuine pool.
+    if (this.opts.poolCode) {
+      const code = await withTimeout(this.checkPoolCode(pool), this.opts.channelWaitMs ?? DEFAULT_CHANNEL_WAIT_MS).catch(() => null);
+      if (!code) {
+        // Read again by the next request.
+        if (this.codeCheckedPool === pool.toLowerCase()) this.codeCheck = null;
+        throw new Error("Could not check the pool's contract; retry shortly");
+      }
+      if (code.kind === 'no-contract') return signed;
+      if (code.kind === 'unverified') return none;
+    }
     let credit: { settled: bigint; credited: bigint; held?: bigint } | null | 'other-channels';
     try {
       credit = await withTimeout(read(pool, channel, this.wallet.address), this.opts.channelWaitMs ?? DEFAULT_CHANNEL_WAIT_MS);
@@ -933,26 +962,17 @@ export class PoolWorker {
       this.log(`could not read the pool's credit on channel ${channel.slice(0, 18)}…: ${err instanceof Error ? err.message : String(err)}`);
       throw new Error("Could not read the pool's settlement for this channel; retry shortly");
     }
-    if (!credit) return paid;
+    if (!credit) return signed;
     if (credit === 'other-channels') {
       // The pool settles under another Channels contract than the one this payment is signed for: nothing it reports counts.
       this.log(`ignoring the payment on channel ${channel.slice(0, 18)}…: the pool's registry names another Channels contract than this worker verifies`);
-      return { attributed: 0n, cumulative: paid.cumulative };
+      return none;
     }
-    // Without a code reader nothing tells the contract from a genuine pool.
-    const code = this.opts.poolCode
-      ? await withTimeout(this.checkPoolCode(pool), this.opts.channelWaitMs ?? DEFAULT_CHANNEL_WAIT_MS).catch(() => null)
-      : null;
-    if (this.opts.poolCode && !code) {
-      // Read again by the next request.
-      if (this.codeCheckedPool === pool.toLowerCase()) this.codeCheck = null;
-      throw new Error("Could not check the pool's contract; retry shortly");
-    }
-    if (code?.kind !== 'verified') return { attributed: 0n, cumulative: paid.cumulative };
+    if (!this.opts.poolCode) return none;
     if (this.payments.reconcile(channel, credit.settled, credit.credited, credit.held ?? 0n)) {
       this.log(`the pool can pay this worker less on channel ${channel.slice(0, 18)}… than the buyer signed; those answers are owed again`);
     }
-    return { attributed: redeemableAttribution(paid.attributed, paid.cumulative, credit), cumulative: paid.cumulative };
+    return { attributed: redeemableAttribution(paid.attributed, paid.cumulative, credit), cumulative: paid.cumulative, credited: credit.credited };
   }
 
   /**

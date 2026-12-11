@@ -423,6 +423,80 @@ describe('worker payments', () => {
     }
   });
 
+  it('counts what the pool contract credited even when the request carries an older payment or none, from the same vectors as the Mac worker', () => {
+    // [answer costs, each served unpaid; what the pool credited from a newer auth; what the request's older
+    // payment, which the channel settled past, attributes (0: none; it counts only as far as the pool
+    // credited); requests admitted after]: WorkerPaymentTests.swift has the same table.
+    const vectors: Array<[bigint[], bigint, bigint, number]> = [
+      [[9_000n, 9_000n], 0n, 0n, 0],
+      [[9_000n, 9_000n], 0n, 9_000n, 0],
+      [[9_000n, 9_000n], 8_999n, 0n, 0],
+      [[9_000n, 9_000n], 9_000n, 0n, 1],
+      [[9_000n, 9_000n], 17_999n, 9_000n, 1],
+      [[9_000n, 9_000n], 18_000n, 0n, 2],
+      [[9_000n, 9_000n], 18_000n, 9_000n, 2],
+      [[5_000n, 7_000n], 11_999n, 5_000n, 1],
+      [[5_000n, 7_000n], 12_000n, 5_000n, 2],
+    ];
+    for (const viaAdmit of [false, true]) {
+      for (const [costs, credited, stale, admittedAfter] of vectors) {
+        const ledger = new WorkerPaymentLedger();
+        for (const cost of costs) {
+          ledger.admit(channel, 0n);
+          ledger.served(channel, cost);
+        }
+        const settled = 100_000n;
+        // The worker reads the pool's credit before admitting (reconcile), and admission counts it too.
+        if (!viaAdmit) ledger.reconcile(channel, settled, credited);
+        const counted = redeemableAttribution(stale, stale === 0n ? 0n : 1_000n, { settled, credited });
+        let admitted = 0;
+        try {
+          while (admitted <= MAX_UNPAID_ANSWERS) {
+            ledger.admit(channel, counted, stale === 0n ? 0n : 1_000n, credited);
+            admitted++;
+          }
+        } catch {
+          // every slot is taken
+        }
+        expect(admitted, `${costs} credited ${credited} stale ${stale}`).toBe(admittedAfter);
+      }
+    }
+  });
+
+  it('never lets what the contract credited a forgotten channel pay for new answers', () => {
+    const ledger = new WorkerPaymentLedger();
+    // The channel's account is new: what was credited paid for answers served before it.
+    ledger.admit(channel, 0n, 0n, 18_000n);
+    ledger.served(channel, 9_000n);
+    ledger.admit(channel, 0n, 0n, 18_000n);
+    ledger.served(channel, 9_000n);
+    expect(() => ledger.admit(channel, 0n, 0n, 18_000n)).toThrow(/has not arrived \(2 unpaid\)/);
+    // Credit for those two pays for them.
+    ledger.reconcile(channel, 100_000n, 36_000n);
+    ledger.admit(channel, 0n, 0n, 36_000n);
+  });
+
+  it('keeps what the contract credited as a floor when a later read is lower or a payment is short', () => {
+    let saved: WorkerLedgerSnapshot | null = null;
+    const store: WorkerLedgerStore = { load: () => saved, save: (snapshot) => { saved = snapshot; } };
+    const ledger = new WorkerPaymentLedger(store);
+    for (let i = 0; i < 2; i++) {
+      ledger.admit(channel, 0n);
+      ledger.served(channel, 9_000n);
+    }
+    ledger.reconcile(channel, 100_000n, 18_000n);
+    expect(saved!.channels[channel]!.credited).toBe('18000');
+    // A stale read (another RPC behind) and a settlement short of a signed payment never undo it.
+    const restarted = new WorkerPaymentLedger(store);
+    restarted.reconcile(channel, 100_000n, 0n);
+    restarted.admit(channel, 0n);
+    restarted.served(channel, 9_000n);
+    restarted.admit(channel, 0n);
+    restarted.served(channel, 9_000n);
+    expect(() => restarted.admit(channel, 0n)).toThrow(/has not arrived \(2 unpaid\)/);
+    expect(restarted.trusted(channel)).toBe(18_000n);
+  });
+
   it('reverses provisional credit for two answers paid by one auth into two unpaid answers, leaving no slot', () => {
     const ledger = new WorkerPaymentLedger();
     ledger.admit(channel, 0n, 1_000n);

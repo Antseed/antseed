@@ -1017,7 +1017,7 @@ describe('worker lifecycle', () => {
     let saved: WorkerLedgerSnapshot | null = {
       channels: {
         [CHANNEL]: {
-          paid: '9', owed: [], settledCost: '9', provisional: ['9'], checkpoints: [['501', '9']], interrupted: [],
+          paid: '9', credited: '0', owed: [], settledCost: '9', provisional: ['9'], checkpoints: [['501', '9']], interrupted: [],
           closing: { buyer: buyer.address.toLowerCase(), seller: SELLER, channels: null, since: Date.now() },
         },
       },
@@ -1042,7 +1042,7 @@ describe('worker lifecycle', () => {
   it('keeps unread a closing channel saved under another Channels contract than the one it runs with', async () => {
     upstream = await startUpstream((_body, res) => answer(res));
     const closing = { buyer: buyer.address.toLowerCase(), seller: SELLER, since: Date.now() };
-    const account = { paid: '9', owed: [], settledCost: '9', provisional: ['9'], checkpoints: [['501', '9']] as Array<[string, string]>, interrupted: [] };
+    const account = { paid: '9', credited: '0', owed: [], settledCost: '9', provisional: ['9'], checkpoints: [['501', '9']] as Array<[string, string]>, interrupted: [] };
     const OTHER_CHANNEL = `0x${'ef'.repeat(32)}`;
     let saved: WorkerLedgerSnapshot | null = {
       channels: {
@@ -1071,6 +1071,33 @@ describe('worker lifecycle', () => {
     expect(read.every((channel) => channel === OTHER_CHANNEL)).toBe(true);
     expect(saved!.channels[CHANNEL]?.closing?.channels).toBe('0x4000000000000000000000000000000000000004');
     expect(lines.filter((line) => line.includes('closed under Channels contract 0x4000'))).toHaveLength(1);
+  });
+
+  it('rotates the bounded close reads, so a newer closing channel past the per-pass limit is read too', async () => {
+    upstream = await startUpstream((_body, res) => answer(res));
+    const since = Date.now();
+    const account = { paid: '9', credited: '0', owed: [], settledCost: '9', provisional: ['9'], checkpoints: [['501', '9']] as Array<[string, string]>, interrupted: [] };
+    const channelsAddress = '0x3000000000000000000000000000000000000003';
+    const channelId = (i: number): string => `0x${i.toString(16).padStart(64, '0')}`;
+    const channels: WorkerLedgerSnapshot['channels'] = {};
+    // 100 older closes still waiting out their grace period, and one newer that already ended.
+    for (let i = 1; i <= 101; i++) {
+      channels[channelId(i)] = { ...account, closing: { buyer: buyer.address.toLowerCase(), seller: SELLER, channels: channelsAddress, since: since - 1_000 + i } };
+    }
+    let saved: WorkerLedgerSnapshot | null = { channels };
+    const store: WorkerLedgerStore = { load: () => saved, save: (snapshot) => { saved = snapshot; } };
+    const newest = channelId(101);
+    start({
+      ledgerStore: store,
+      channelsDomain: { chainId: 8453, channelsAddress },
+      channelVerifier: trustedChannelVerifier(async (channel) => ({
+        buyer: buyer.address, seller: SELLER, deposit: 1_000_000n, status: channel === newest ? 3 : 1, closeRequestedAt: 1n,
+      })),
+      poolCredit: async () => ({ settled: 500n, credited: 9n, held: 0n }),
+      closeRecheckMs: 30,
+    } as Parameters<typeof start>[0]);
+    await waitFor(() => saved!.channels[newest] === undefined);
+    expect(Object.keys(saved!.channels)).toHaveLength(100);
   });
 
   it('counts no credit from a pool contract that is not a genuine AntseedColonyPool, and none before its check completes', async () => {
@@ -1104,6 +1131,59 @@ describe('worker lifecycle', () => {
     await waitFor(() => fakePool.errorFor('g4') !== undefined);
     expect(fakePool.errorFor('g4')).toMatch(/has not arrived \(2 unpaid\)/);
     expect(upstream.bodies).toHaveLength(2);
+  });
+
+  it('classifies an unverified pool before reading its credit, so a contract without the getters still gets the unpaid allowance', async () => {
+    upstream = await startUpstream((_body, res) => answer(res));
+    const domain = { chainId: 8453, channelsAddress: '0x3000000000000000000000000000000000000003' };
+    let creditReads = 0;
+    start({
+      channelsDomain: domain,
+      channelVerifier: trustedChannelVerifier(async () => ({ buyer: buyer.address, seller: SELLER, status: 1, deposit: 1_000_000n, closeRequestedAt: 0n })),
+      // A deployed contract that has no workerCredit getter: every read fails.
+      poolCredit: async () => { creditReads++; throw new Error('execution reverted'); },
+      poolCode: async (): Promise<PoolCode> => ({ kind: 'unverified', hash: '0x' + '12'.repeat(32) }),
+    } as Parameters<typeof start>[0]);
+    await waitFor(() => fakePool.frames.some((f) => f['t'] === 'hello'));
+    for (const id of ['u1', 'u2']) {
+      await request(id);
+      await waitFor(() => fakePool.ended(id));
+    }
+    await request('u3');
+    await waitFor(() => fakePool.errorFor('u3') !== undefined);
+    expect(fakePool.errorFor('u3')).toMatch(/has not arrived \(2 unpaid\)/);
+    expect(creditReads).toBe(0);
+    expect(upstream.bodies).toHaveLength(2);
+  });
+
+  it('counts what the pool credited from a newer auth when a request carries an older payment or none', async () => {
+    upstream = await startUpstream((_body, res) => answer(res));
+    const domain = { chainId: 8453, channelsAddress: '0x3000000000000000000000000000000000000003' };
+    let credit = { settled: 0n, credited: 0n, held: 0n };
+    start({
+      channelsDomain: domain,
+      channelVerifier: trustedChannelVerifier(async () => ({ buyer: buyer.address, seller: SELLER, status: 1, deposit: 1_000_000n, closeRequestedAt: 0n })),
+      poolCredit: async () => credit,
+    } as Parameters<typeof start>[0]);
+    await waitFor(() => fakePool.frames.some((f) => f['t'] === 'hello'));
+    const pay = (amount: bigint, cumulativeAmount: bigint): Promise<WorkerPayment> =>
+      signTestWorkerPayment({ signer: buyer, channel: CHANNEL, worker: worker!.address, amount, domain, cumulativeAmount });
+    // Two answers (9 each) served before any payment reached this worker.
+    for (const id of ['n1', 'n2']) {
+      await request(id);
+      await waitFor(() => fakePool.ended(id));
+    }
+    // The pool settled a newer auth paying both: a request carrying no payment is served.
+    credit = { settled: 40n, credited: 18n, held: 0n };
+    await request('n3');
+    await waitFor(() => fakePool.ended('n3'));
+    await request('n4');
+    await waitFor(() => fakePool.ended('n4'));
+    // Two more unpaid; the pool credits them from a newer auth, and the request carries an older one.
+    credit = { settled: 60n, credited: 36n, held: 0n };
+    await request('n5', { payment: await pay(18n, 36n) });
+    await waitFor(() => fakePool.ended('n5'));
+    expect(upstream.bodies).toHaveLength(5);
   });
 
   it('shares one read between requests that arrive while it runs', async () => {

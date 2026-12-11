@@ -198,8 +198,14 @@ export { isChargeablePrice } from '../billing/priced-service.js';
 export { computeUsageCostUsdc as answerCostUsdc } from '@antseed/buyer-core/pricing';
 
 interface ChannelAccount {
-  /** The most a buyer-signed payment attributed to this worker (a lower, older one never lowers it). */
+  /**
+   * What counts as paid to this worker: the most a buyer-signed payment
+   * attributed to it (a lower, older one never lowers it), never less than
+   * `credited`.
+   */
   paid: bigint;
+  /** The most the pool contract credited this worker on the channel: paid for good, whatever payment a request carries. */
+  credited: bigint;
   /** The cost of each answer served and not yet covered by `paid`, oldest first. */
   owed: bigint[];
   /** Cost of every answer served before `owed`. */
@@ -239,6 +245,7 @@ export interface ClosingChannel {
 export interface WorkerLedgerSnapshot {
   channels: Record<string, {
     paid: string;
+    credited: string;
     owed: string[];
     settledCost: string;
     provisional: string[];
@@ -252,6 +259,28 @@ export interface WorkerLedgerSnapshot {
 export interface WorkerLedgerStore {
   load(): WorkerLedgerSnapshot | null;
   save(snapshot: WorkerLedgerSnapshot): void;
+}
+
+/**
+ * Count what the pool contract credited this worker on a channel (`credited`,
+ * the most it ever reported): it is paid for good, so it covers answers
+ * still owed even when no payment a request carried covers them, and the
+ * answers it covers are never owed again.
+ */
+function applyCredit(account: ChannelAccount, credited: bigint): void {
+  if (credited > account.credited) account.credited = credited;
+  if (account.credited > account.paid) account.paid = account.credited;
+  // Answers paid for leave `owed`, oldest first, and stay provisional until the pool credits them.
+  while (account.owed.length > 0 && account.settledCost + account.owed[0]! <= account.paid) {
+    const cost = account.owed.shift()!;
+    account.settledCost += cost;
+    account.provisional.push(cost);
+    if (account.provisional.length > MAX_PROVISIONAL_ANSWERS) account.provisional.shift();
+  }
+  let final = account.settledCost - account.provisional.reduce((sum, cost) => sum + cost, 0n);
+  while (account.provisional.length > 0 && final + account.provisional[0]! <= account.credited) {
+    final += account.provisional.shift()!;
+  }
 }
 
 /**
@@ -279,6 +308,7 @@ export class WorkerPaymentLedger {
     for (const [channel, stored] of Object.entries(snapshot.channels)) {
       this.accounts.set(channel, {
         paid: BigInt(stored.paid),
+        credited: BigInt(stored.credited),
         owed: stored.owed.map(BigInt),
         settledCost: BigInt(stored.settledCost),
         provisional: stored.provisional.map(BigInt),
@@ -292,10 +322,14 @@ export class WorkerPaymentLedger {
 
   /**
    * Admit a request on `channel` whose payment, at the channel's cumulative
-   * amount `cumulative`, attributes `attributed` to this worker; throws when
-   * too many of its answers are unpaid, or were cut off recently.
+   * amount `cumulative`, attributes `attributed` to this worker, where the pool
+   * contract has credited this worker `credited`; throws when too many of its
+   * answers are unpaid, or were cut off recently. What the contract credited
+   * counts however old the request's payment is: the buyer signs before the
+   * pool picks a worker, so a request can carry an older payment than the one
+   * the pool has since settled.
    */
-  admit(channel: string, attributed: bigint, cumulative = 0n): void {
+  admit(channel: string, attributed: bigint, cumulative = 0n, credited = 0n): void {
     const key = channel.toLowerCase();
     let account = this.accounts.get(key);
     if (account) {
@@ -305,9 +339,12 @@ export class WorkerPaymentLedger {
       if (this.accounts.size >= MAX_TRACKED_CHANNELS && !this.evictOne()) {
         throw new Error('This worker is serving too many channels at once to take another');
       }
-      // A channel this worker no longer remembers: what its payment already
-      // attributes paid for answers served before, never for new ones.
-      account = { paid: attributed, owed: [], settledCost: attributed, provisional: [], running: 0, closing: null, checkpoints: [], interrupted: [] };
+      // A channel this worker no longer remembers: what its payment already attributes, or the
+      // contract credited, paid for answers served before, never for new ones.
+      const covered = attributed > credited ? attributed : credited;
+      account = {
+        paid: covered, credited, owed: [], settledCost: covered, provisional: [], running: 0, closing: null, checkpoints: [], interrupted: [],
+      };
     }
     this.accounts.set(key, account);
     if (account.closing) throw new Error('This channel\'s buyer requested its close; it takes no more requests');
@@ -316,13 +353,7 @@ export class WorkerPaymentLedger {
       account.checkpoints.push([cumulative, attributed]);
       if (account.checkpoints.length > MAX_CHECKPOINTS) account.checkpoints.shift();
     }
-    // Answers paid for leave `owed`, oldest first, and stay provisional until the pool credits them.
-    while (account.owed.length > 0 && account.settledCost + account.owed[0]! <= account.paid) {
-      const cost = account.owed.shift()!;
-      account.settledCost += cost;
-      account.provisional.push(cost);
-      if (account.provisional.length > MAX_PROVISIONAL_ANSWERS) account.provisional.shift();
-    }
+    applyCredit(account, credited);
     if (account.owed.length + account.running + 1 > MAX_UNPAID_ANSWERS) {
       this.save();
       throw new Error(`Payment for this worker's earlier answers on this channel has not arrived (${account.owed.length} unpaid); retry once it is signed`);
@@ -426,7 +457,8 @@ export class WorkerPaymentLedger {
   reconcile(channel: string, settled: bigint, credited: bigint, held = 0n): boolean {
     const account = this.accounts.get(channel.toLowerCase());
     if (!account) return false;
-    const credit = { settled, credited, held };
+    if (credited > account.credited) account.credited = credited;
+    const credit = { settled, credited: account.credited, held };
     const short = account.checkpoints.some(([cumulative, attributed]) =>
       redeemableAttribution(attributed, cumulative, credit) < attributed);
     // A payment at exactly the settled amount (a tail at the reserve ceiling, where the buyer
@@ -434,7 +466,7 @@ export class WorkerPaymentLedger {
     // operator's attributeHeld, so it is kept until a settlement moves past it.
     account.checkpoints = account.checkpoints.filter(([cumulative]) => cumulative >= settled);
     if (short) {
-      let redeemable = credited;
+      let redeemable = account.credited;
       for (const [cumulative, attributed] of account.checkpoints) {
         const counted = redeemableAttribution(attributed, cumulative, credit);
         if (counted > redeemable) redeemable = counted;
@@ -455,11 +487,7 @@ export class WorkerPaymentLedger {
         }
       }
     }
-    // What the contract credited is paid for good: those answers are never owed again.
-    let final = account.settledCost - account.provisional.reduce((sum, cost) => sum + cost, 0n);
-    while (account.provisional.length > 0 && final + account.provisional[0]! <= credited) {
-      final += account.provisional.shift()!;
-    }
+    applyCredit(account, account.credited);
     this.save();
     return short;
   }
@@ -488,6 +516,7 @@ export class WorkerPaymentLedger {
     for (const [key, account] of this.accounts) {
       channels[key] = {
         paid: account.paid.toString(),
+        credited: account.credited.toString(),
         owed: account.owed.map(String),
         settledCost: account.settledCost.toString(),
         provisional: account.provisional.map(String),
