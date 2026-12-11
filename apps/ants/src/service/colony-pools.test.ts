@@ -14,7 +14,8 @@ vi.mock('@antseed/node/payments', async (importOriginal) => ({
       // A method keyed `<target>:<method>` answers for that contract only (an earlier emissions contract, say).
       const method = multicall.client![`${request.target.toLowerCase()}:${request.method}`] ?? multicall.client![request.method]!;
       const value = await method(...(request.args ?? []));
-      return value === undefined ? null : [value];
+      // A view with several outputs answers with all of them (unpulledEpochAt's source and epoch).
+      return value === undefined ? null : Array.isArray(value) ? value : [value];
     }));
   }),
 }));
@@ -32,18 +33,25 @@ function linkCode(overrides: Record<string, unknown> = {}): string {
   return `antseed-link:${Buffer.from(JSON.stringify(payload)).toString('base64url')}`;
 }
 
-/** `unfunded`: epochs the wallet earned in that the pool has not pulled; `empty`: those of them with no upstream reward. */
+/**
+ * `unfunded`: epochs the wallet earned in that the pool has not pulled (it lists them under the
+ * current emissions contract); `empty`: those of them with no upstream reward.
+ */
 function fixture(pools: string[] = [pool], unfunded: number[] = [], empty: number[] = []) {
   let pulled = false;
+  // The pool's own list of weighted, unpulled (source, epoch) pairs; a pull unlists what it pulled.
+  let unpulled = fromCurrent(...unfunded);
+  const unlist = (source: string, epochs: number[]) => {
+    unpulled = unpulled.filter((pair) => pair.source !== source.toLowerCase() || !epochs.includes(pair.epoch));
+  };
   const client = {
     usdcBalance: vi.fn(async () => 2_500n),
     pendingAnts: vi.fn(async (_account: string, epochs: number[]) => (epochs[0] === 4 ? 7n : pulled && unfunded.includes(epochs[0]!) ? 3n : 0n)),
     epochWeight: vi.fn(async (epoch: number) => (epoch === 4 || unfunded.includes(epoch) ? 10n : 0n)),
-    epochAnts: vi.fn(async (epoch: number) => (epoch === 4 || (pulled && unfunded.includes(epoch)) ? 100n : 0n)),
-    claimEpochEmissions: vi.fn(async () => { pulled = true; return 'pull-hash'; }),
-    claimEpochEmissionsFrom: vi.fn(async () => { pulled = true; return 'pull-from-hash'; }),
-    // Whether the pool earned under an emissions contract the registry has since replaced.
-    emissionsSource: vi.fn(async (_source: string) => false),
+    claimEpochEmissions: vi.fn(async (_signer: unknown, epochs: number[]) => { pulled = true; unlist(emissions, epochs); return 'pull-hash'; }),
+    claimEpochEmissionsFrom: vi.fn(async (_signer: unknown, source: string, epochs: number[]) => { pulled = true; unlist(source, epochs); return 'pull-from-hash'; }),
+    unpulledEpochCount: vi.fn(async () => BigInt(unpulled.length)),
+    unpulledEpochAt: vi.fn(async (index: number): Promise<unknown> => [unpulled[index]!.source, BigInt(unpulled[index]!.epoch)]),
     // The emissions contract: the seller reward a pull would bring the pool.
     pendingEmissions: vi.fn(async (_account: string, epochs: number[]) => (empty.includes(epochs[0]!) ? 0n : 5n)),
     claimUsdc: vi.fn(async () => 'usdc-hash'),
@@ -86,7 +94,7 @@ function fixture(pools: string[] = [pool], unfunded: number[] = [], empty: numbe
     provider: () => ({ getCode: async (address: string) => code.get(address.toLowerCase()) ?? '0x' }),
     requireSigner: () => wallet,
   } as unknown as AntsContext;
-  return { ctx, client, code, chain, isPulled: () => pulled };
+  return { ctx, client, code, chain, isPulled: () => pulled, listUnpulled: (...pairs: Array<{ source: string; epoch: number }>) => { unpulled = pairs; } };
 }
 
 const report = vi.fn(async () => {});
@@ -137,16 +145,32 @@ describe('colony pool rewards', () => {
     expect(client.claimEpochEmissions).toHaveBeenCalledWith(wallet, [5]);
   });
 
+  it('never pulls an epoch that has not ended, though the pool lists it', async () => {
+    const { ctx, client, listUnpulled } = fixture([pool], [5]);
+    // Epoch 6 is the current one: the pool credited weight in it, but its emissions aren't final.
+    listUnpulled(...fromCurrent(5, 6));
+    client.epochWeight.mockImplementation(async (epoch: number) => (epoch >= 4 ? 10n : 0n));
+    expect((await colonyPools(ctx)).pools[0]!.pulls).toEqual(fromCurrent(5));
+    await claimColonyPool(ctx, { pool, usdc: false, ants: true }, report);
+    expect(client.claimEpochEmissions).toHaveBeenCalledWith(wallet, [5]);
+  });
+
+  it('marks the pool unreadable rather than hide pulls when its unpulled list cannot be read', async () => {
+    const { ctx, client } = fixture([pool], [5]);
+    client.unpulledEpochAt.mockImplementation(async () => undefined);
+    expect((await colonyPools(ctx)).pools[0]!).toMatchObject({ error: expect.stringMatching(/unpulledEpochAt unavailable/) });
+  });
+
   describe('after the registry replaced its emissions contract', () => {
     const previous = '0x00000000000000000000000000000000000000e1';
 
-    /** The wallet earned in epoch 3; only `previous`, which the configuration names, holds its reward. */
-    function replaced({ earnedThere = true }: { earnedThere?: boolean } = {}) {
+    /** The wallet earned in epoch 3 under `previous` (ended there by epoch 5), which alone holds its reward. */
+    function replaced() {
       const made = fixture([pool], [3], [3]);
-      (made.chain as Record<string, unknown>)['legacyEmissionsContractAddress'] = previous;
-      made.client.emissionsSource.mockImplementation(async (source: string) => earnedThere && source.toLowerCase() === previous);
-      (made.client as Record<string, unknown>)[`${previous}:pendingEmissions`] = vi.fn(async (_account: string, epochs: number[]) =>
-        (epochs[0] === 3 && !made.isPulled() ? 5n : 0n));
+      made.listUnpulled({ source: previous, epoch: 3 });
+      const at = made.client as Record<string, unknown>;
+      at[`${previous}:currentEpoch`] = vi.fn(async () => 5n);
+      at[`${previous}:pendingEmissions`] = vi.fn(async (_account: string, epochs: number[]) => (epochs[0] === 3 && !made.isPulled() ? 5n : 0n));
       return made;
     }
 
@@ -161,21 +185,44 @@ describe('colony pool rewards', () => {
     });
 
     it('pulls from the previous contract an epoch the current one already funded in part', async () => {
-      const { ctx, client } = replaced();
+      const { ctx, client, listUnpulled } = replaced();
+      listUnpulled({ source: previous, epoch: 4 });
       (client as Record<string, unknown>)[`${previous}:pendingEmissions`] = vi.fn(async (_account: string, epochs: number[]) => (epochs[0] === 4 ? 5n : 0n));
       expect((await colonyPools(ctx)).pools[0]!.pulls).toEqual([{ source: previous, epoch: 4 }]);
     });
 
-    it('never pulls from an emissions contract the pool did not earn under', async () => {
-      const { ctx, client } = replaced({ earnedThere: false });
-      expect((await colonyPools(ctx)).pools[0]!.pulls).toEqual([]);
-      expect(client.emissionsSource).toHaveBeenCalledWith(previous);
+    it('pulls by each emissions contract\'s own clock: an epoch ended there counts, one still running does not', async () => {
+      const { ctx, client, listUnpulled } = replaced();
+      // `previous` is at epoch 9: its epoch 7 ended (though the current contract is only at 6), its epoch 9 has not.
+      (client as Record<string, unknown>)[`${previous}:currentEpoch`] = vi.fn(async () => 9n);
+      (client as Record<string, unknown>)[`${previous}:pendingEmissions`] = vi.fn(async () => 5n);
+      listUnpulled({ source: previous, epoch: 7 }, { source: previous, epoch: 9 });
+      client.epochWeight.mockImplementation(async (epoch: number) => (epoch === 4 || epoch >= 7 ? 10n : 0n));
+      expect((await colonyPools(ctx)).pools[0]!.pulls).toEqual([{ source: previous, epoch: 7 }]);
+      // The weight of an epoch past the current contract's clock is read too.
+      expect(client.epochWeight).toHaveBeenCalledWith(7, wallet.address);
+      expect(client.epochWeight).not.toHaveBeenCalledWith(9, wallet.address);
     });
 
-    it('marks the pool unreadable rather than hide those rewards when the pool cannot say where it earned', async () => {
+    it('never pulls from an emissions contract the pool does not list', async () => {
+      const { ctx, client, listUnpulled } = replaced();
+      listUnpulled();
+      expect((await colonyPools(ctx)).pools[0]!.pulls).toEqual([]);
+      expect((client as Record<string, ReturnType<typeof vi.fn>>)[`${previous}:pendingEmissions`]).not.toHaveBeenCalled();
+    });
+
+    it('pulls the previous contract\'s rewarded epochs for the fee recipient, whatever its weight', async () => {
       const { ctx, client } = replaced();
-      client.emissionsSource.mockImplementation(async () => undefined as unknown as boolean);
-      expect((await colonyPools(ctx)).pools[0]!).toMatchObject({ error: expect.stringMatching(/emissionsSource unavailable/) });
+      client.epochWeight.mockResolvedValue(0n);
+      client.pendingEmissions.mockResolvedValue(0n);
+      client.operatorFeeRecipient.mockResolvedValue(wallet.address);
+      expect((await colonyPools(ctx)).pools[0]!.pulls).toEqual([{ source: previous, epoch: 3 }]);
+    });
+
+    it('marks the pool unreadable rather than hide those rewards when the previous contract\'s epoch cannot be read', async () => {
+      const { ctx, client } = replaced();
+      (client as Record<string, unknown>)[`${previous}:currentEpoch`] = vi.fn(async () => undefined);
+      expect((await colonyPools(ctx)).pools[0]!).toMatchObject({ error: expect.stringMatching(/currentEpoch unavailable/) });
     });
   });
 
@@ -284,7 +331,6 @@ describe('colony pool rewards', () => {
     const earned = (epoch: number) => epoch === 4 || (epoch >= 40 && epoch < 80);
     (ctx as unknown as { stack: () => Promise<unknown> }).stack = async () => ({ currentEpoch: 100, registryPointers: { emissions, staking: '0x' } });
     client.epochWeight.mockImplementation(async (epoch: number) => (earned(epoch) ? 10n : 0n));
-    client.epochAnts.mockImplementation(async () => 100n);
     client.pendingAnts.mockImplementation(async (_account: string, epochs: number[]) => (earned(epochs[0]!) ? 1n : 0n));
     const view = (await colonyPools(ctx)).pools[0]!;
     expect(view.antsEpochs).toEqual([4, ...Array.from({ length: 40 }, (_, i) => 40 + i)]);
@@ -302,12 +348,12 @@ describe('colony pool rewards', () => {
 
   it('marks a pool unreadable instead of showing zero when a batched epoch read fails', async () => {
     const { ctx, client } = fixture();
-    client.epochAnts.mockImplementation(async () => undefined as unknown as bigint);
+    client.pendingAnts.mockImplementation(async () => undefined as unknown as bigint);
     const [view] = (await colonyPools(ctx)).pools;
-    expect(view).toMatchObject({ address: pool, usdcOwed: '0', antsOwed: '0', error: expect.stringMatching(/epochAnts unavailable/) });
+    expect(view).toMatchObject({ address: pool, usdcOwed: '0', antsOwed: '0', error: expect.stringMatching(/pendingAnts unavailable/) });
     // USDC doesn't depend on epoch reads: it is still claimed, and the ANTS read failure is reported.
     await expect(claimColonyPool(ctx, { pool, usdc: true, ants: true }, report)).resolves.toEqual({ hashes: ['usdc-hash'] });
-    await expect(claimColonyPool(ctx, { pool, usdc: false, ants: true }, report)).rejects.toThrow(/epochAnts unavailable/);
+    await expect(claimColonyPool(ctx, { pool, usdc: false, ants: true }, report)).rejects.toThrow(/pendingAnts unavailable/);
   });
 
   it('keeps showing valid pools when a remembered one cannot be read, and lets it be forgotten', async () => {
@@ -408,7 +454,6 @@ describe('colony pool rewards', () => {
       (account === worker ? (epoch === 1 ? 10n : 0n) : epoch === 4 ? 10n : 0n));
     client.pendingAnts.mockImplementation(async (account: string, epochs: number[]) =>
       (account === worker ? (epochs[0] === 1 ? 9n : 0n) : epochs[0] === 4 ? 7n : 0n));
-    client.epochAnts.mockImplementation(async () => 100n);
     const view = (await colonyPools(ctx)).pools[0]!;
     expect(view).toMatchObject({ antsOwed: '16', antsEpochs: [4], workerAnts: [{ worker, antsOwed: '9', antsEpochs: [1] }] });
     await expect(claimColonyPool(ctx, { pool, usdc: false, ants: true }, report)).resolves.toEqual({ hashes: ['ants-hash', 'ants-for-hash'] });
@@ -419,13 +464,13 @@ describe('colony pool rewards', () => {
   });
 
   it('pulls and claims in one go the ANTS a linked Mac earned before its link in epochs not yet pulled', async () => {
-    const { ctx, client } = fixture([]);
+    const { ctx, client, listUnpulled } = fixture([]);
     await linkWorkerPayout(ctx, { code: linkCode() }, report);
     let pulled = false;
+    listUnpulled(...fromCurrent(2));
     client.claimEpochEmissions.mockImplementation(async () => { pulled = true; return 'pull-hash'; });
     // The Mac's only weight is in epoch 2, whose emissions the pool hasn't pulled yet.
     client.epochWeight.mockImplementation(async (epoch: number, account: string) => (account === worker && epoch === 2 ? 10n : 0n));
-    client.epochAnts.mockImplementation(async (epoch: number) => (epoch === 2 && pulled ? 100n : 0n));
     client.pendingAnts.mockImplementation(async (account: string, epochs: number[]) => (account === worker && epochs[0] === 2 && pulled ? 9n : 0n));
     const view = (await colonyPools(ctx)).pools[0]!;
     expect(view).toMatchObject({ pulls: fromCurrent(2), workerAnts: [{ worker, antsOwed: '0', antsEpochs: [] }] });

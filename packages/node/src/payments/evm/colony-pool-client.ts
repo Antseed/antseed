@@ -23,6 +23,9 @@ export const COLONY_POOL_ABI = [
   'function claimEpochEmissions(uint256[] epochs) external',
   'function claimEpochEmissionsFrom(address emissions, uint256[] epochs) external',
   'function emissionsSource(address emissions) external view returns (bool)',
+  'function unpulledEpochCount() external view returns (uint256)',
+  'function unpulledEpochAt(uint256 index) external view returns (address source, uint256 epoch)',
+  'function epochUnpulled(address source, uint256 epoch) external view returns (bool)',
   'function setPayout(address worker, address payout, uint256 deadline, bytes signature) external',
   'function usdcBalance(address account) external view returns (uint256)',
   'function pendingAnts(address account, uint256[] epochs) external view returns (uint256)',
@@ -41,12 +44,15 @@ export const COLONY_POOL_ABI = [
   'function antsTransferable() external view returns (bool)',
   'event HeldReleaseScheduled(bytes32 indexed channelId, uint256 releaseAt)',
   'event HeldReleased(bytes32 indexed channelId, uint256 net)',
+  'event EpochUnpulled(address indexed emissions, uint256 indexed epoch)',
+  'event EpochPulled(address indexed emissions, uint256 indexed epoch)',
   'error AntsNotTransferableYet()',
   'error ChannelStillActive()',
   'error HeldStillClaimable(uint256 releaseAt)',
   'error NothingToClaim()',
   'error InvalidSignature()',
   'error NotOperator()',
+  'error EmissionsNotPulled(address emissions, uint256 epoch)',
 ] as const;
 
 const POOL_ERRORS = new Interface(COLONY_POOL_ABI);
@@ -266,7 +272,7 @@ export class ColonyPoolClient extends BaseEvmClient {
   /**
    * `claimEpochEmissions` from `emissions`, an emissions contract the registry
    * named while the pool settled and may since have replaced (the pool's
-   * `emissionsSource`).
+   * `emissionsSource`; `unpulledEpochAt` lists what it still has to pull).
    */
   async claimEpochEmissionsFrom(signer: AbstractSigner, emissions: string, epochs: number[]): Promise<string> {
     return this._execWrite(signer, COLONY_POOL_ABI, 'claimEpochEmissionsFrom', emissions, epochs);
