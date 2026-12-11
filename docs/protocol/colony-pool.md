@@ -907,7 +907,10 @@ Attestations travel in `hello` and answer the pool's challenge nonce:
 `serial` and `udid` identify the Mac, so Antseed Colony sends them only when
 the Mac is enrolled for device verification (the `--device-verification on`
 flag, or the `DeviceVerification` managed preference of `com.antseed.colony`
-that an MDM profile sets); otherwise both are `null` and signed as empty.
+that an MDM profile sets), and only to the pool it enrolled with: the first
+pool joined with verification on, or the one joined when launched with
+`--device-verification on`. Any other pool gets both as `null`, signed as
+empty, until the owner shares them with that pool too.
 
 The signature covers:
 
