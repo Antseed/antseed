@@ -1561,7 +1561,7 @@ describe('baseRelativeLocation', () => {
     ['an origin-relative path under the base path', '/v2/orders/1', '/orders/1'],
     ['a relative reference', 'orders/1', '/orders/1'],
     ['a relative reference with a dot segment', '../v2/x?page=2', '/x?page=2'],
-    ['the base path itself', '/v2', '/'],
+    ['the base path with its slash', '/v2/?page=2', '/?page=2'],
     ['a fragment, which is not kept', '/v2/orders/1#top', '/orders/1'],
     ['the default port spelled out', 'https://API.example.com:443/v2/orders/1', '/orders/1'],
   ])('keeps %s', (_name, location, expected) => {
@@ -1577,6 +1577,7 @@ describe('baseRelativeLocation', () => {
     ['a scheme-relative URL', '//evil.example/v2/orders/1'],
     ['a data URL', 'data:text/plain,x'],
     ['a malformed URL', 'https://[nope/v2'],
+    ['the base path without its slash, which no relative path reads back as', '/v2'],
   ])('drops %s', (_name, location) => {
     expect(baseRelativeLocation(location, sent, base)).toBeNull();
   });
