@@ -332,8 +332,9 @@ export class WorkerPaymentLedger {
       const retryInS = Math.ceil((account.interrupted[0]! - since) / 1000);
       throw new Error(`${account.interrupted.length} of this worker's answers on this channel were cut off recently; retry in ${retryInS}s`);
     }
-    account.running++;
+    // Saved first: a failed write must not leave a slot taken by a request that never runs (`running` is not stored).
     this.save();
+    account.running++;
   }
 
   /** The admitted request on `channel` delivered its buyer an answer costing `cost`. One costing nothing is owed nothing. */

@@ -161,6 +161,17 @@ describe('worker payments', () => {
     ledger.admit(channel, 0n);
   });
 
+  it('takes no slot for a request whose ledger save failed', () => {
+    let failing = true;
+    const store: WorkerLedgerStore = { load: () => null, save: () => { if (failing) throw new Error('disk full'); } };
+    const ledger = new WorkerPaymentLedger(store);
+    for (let i = 0; i < MAX_UNPAID_ANSWERS; i++) expect(() => ledger.admit(channel, 0n)).toThrow(/disk full/);
+    // The store recovers: both slots are still free.
+    failing = false;
+    for (let i = 0; i < MAX_UNPAID_ANSWERS; i++) ledger.admit(channel, 0n);
+    expect(() => ledger.admit(channel, 0n)).toThrow(/unpaid/);
+  });
+
   it('keeps the highest payment seen: an older, lower one replayed by the pool never undoes it', () => {
     const ledger = new WorkerPaymentLedger();
     ledger.admit(channel, 0n);
