@@ -1349,7 +1349,9 @@ export class SellerRequestHandler {
           }
           debugLog(`[SellerHandler] Raw provider usage: in=${responseUsage.inputTokens} fresh=${responseUsage.freshInputTokens} cached=${responseUsage.cachedInputTokens} out=${responseUsage.outputTokens}`);
           if (!streamedResponseStarted) {
-            reportDelivery(mux.sendProxyResponse(response));
+            const endSent = mux.sendProxyResponse(response);
+            // The node's own refusal of a data answer went out instead of it: none of the provider's answer reached the buyer.
+            reportDelivery(endSent && !dataRefusal);
           } else if (heldDoneChunkData !== null) {
             // Streaming: send the held done chunk as-is (no trailer).
             // Cost data is sent via NeedAuth on the PaymentMux.
