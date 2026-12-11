@@ -1,0 +1,24 @@
+{
+  "contract": "AntseedColonyPool",
+  "notes": "Runtime code hash (EXTCODEHASH) of an AntseedColonyPool built from this repository with the default Foundry profile. Its only immutable is the registry, so the hash is per network. Workers compare a pool's code hash with it and treat any other contract as an unverified pool. test/AntseedColonyPoolCodeHash.t.sol fails when a contract change makes these stale; scripts/generate-contract-chain-config.mjs renders them for the node and the Mac app.",
+  "networks": [
+    {
+      "network": "base-mainnet",
+      "chainId": 8453,
+      "registry": "0xf33fC901BFa97326379A369401F4490E231B69B0",
+      "runtimeCodeHash": "0xb57a45f85589ba6eb7a0f69edd3141a45bc52b245ec7394f59c7fd62c9720cd9"
+    },
+    {
+      "network": "base-sepolia",
+      "chainId": 84532,
+      "registry": "0x81562e904D228Ee05DB473f5c9453F0f0D65ad5A",
+      "runtimeCodeHash": "0xe30d4e4a3e12d8a184b02590eff9c07df3df87f63c199257cef7248a1b5bd0fc"
+    },
+    {
+      "network": "base-local",
+      "chainId": 31337,
+      "registry": "0xCf7Ed3AccA5a467e9e704C703E8D87F634fB0Fc9",
+      "runtimeCodeHash": "0x6d8a6f25345584bd0d20d557d6f0f5bd7837216edb6f4d65ab8bbfecafc3cfa6"
+    }
+  ]
+}

@@ -62,3 +62,10 @@ export const DEPLOYED_CONTRACT_ADDRESSES = {
     identityRegistryAddress: '0x8004A818BFB912233c491871b3d84c89A494BD9e',
   },
 } as const;
+
+/** Runtime code hash of a genuine AntseedColonyPool per network; any other contract is an unverified pool. */
+export const COLONY_POOL_RUNTIME_CODE_HASHES = {
+  'base-mainnet': '0xb57a45f85589ba6eb7a0f69edd3141a45bc52b245ec7394f59c7fd62c9720cd9',
+  'base-sepolia': '0xe30d4e4a3e12d8a184b02590eff9c07df3df87f63c199257cef7248a1b5bd0fc',
+  'base-local': '0x6d8a6f25345584bd0d20d557d6f0f5bd7837216edb6f4d65ab8bbfecafc3cfa6',
+} as const;
