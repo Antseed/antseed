@@ -7,19 +7,21 @@ function normalizeDebugValue(value: string | undefined): string {
   return (value ?? '').trim().toLowerCase();
 }
 
-let cachedDebugFilters: string[] | null = null;
+/** The filters parsed from the setting they were read from, so a changed setting is read again. */
+let cachedDebugFilters: { raw: string; filters: string[] } | null = null;
 
 export function getDebugFilters(): readonly string[] {
-  if (cachedDebugFilters) {
-    return cachedDebugFilters;
+  const raw = readEnv('ANTSEED_LOG_FILTER') ?? readEnv('ANTSEED_DEBUG_FILTER') ?? '';
+  if (cachedDebugFilters?.raw === raw) {
+    return cachedDebugFilters.filters;
   }
 
-  const raw = readEnv('ANTSEED_LOG_FILTER') ?? readEnv('ANTSEED_DEBUG_FILTER') ?? '';
-  cachedDebugFilters = raw
+  const filters = raw
     .split(',')
     .map((part) => part.trim().toLowerCase())
     .filter((part) => part.length > 0);
-  return cachedDebugFilters;
+  cachedDebugFilters = { raw, filters };
+  return filters;
 }
 
 function getDebugSource(line: string): string | null {

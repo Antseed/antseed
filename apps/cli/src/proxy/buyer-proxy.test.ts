@@ -3625,9 +3625,12 @@ test('a data request never goes through a router: under a default router, on a s
 })
 
 test("debug logs show a data call's method, status, timing and sizes, never its path, query, body or the API's error text", async (t) => {
-  const previous = process.env['ANTSEED_DEBUG']
-  process.env['ANTSEED_DEBUG'] = '1'
-  t.after(() => { if (previous === undefined) delete process.env['ANTSEED_DEBUG']; else process.env['ANTSEED_DEBUG'] = previous })
+  // Whatever the runner inherited: debug on, content-free mode off, no log filter.
+  for (const [name, value] of [['ANTSEED_DEBUG', '1'], ['ANTSEED_CONTENT_FREE_LOGS', ''], ['ANTSEED_LOG_FILTER', ''], ['ANTSEED_DEBUG_FILTER', '']] as const) {
+    const previous = process.env[name]
+    process.env[name] = value
+    t.after(() => { if (previous === undefined) delete process.env[name]; else process.env[name] = previous })
+  }
   const lines: string[] = []
   t.mock.method(console, 'log', (...args: unknown[]) => { lines.push(args.map(String).join(' ')) })
   const data = makeDataPeer('b')
