@@ -488,6 +488,7 @@ export {
   successProbability,
   adaptiveFirstTokenTimeoutMs,
   sellerHealthKey,
+  DATA_SERVICE_HEALTH_PREFIX,
   reportedSuccessPrior,
   MIN_REPORTED_REQUESTS,
   DEFAULT_TIME_VALUE_USD_PER_SECOND,
