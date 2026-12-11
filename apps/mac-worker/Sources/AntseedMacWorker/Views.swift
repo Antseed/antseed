@@ -849,6 +849,11 @@ struct RewardsCard: View {
                         PillButton(title: "Link wallet") { open("colony-link") }
                     }
                 }
+                if linked {
+                    // setPayout moves only what the Mac's key holds: credits already paid to this wallet stay with it.
+                    Text("Changing it sends future earnings to the new wallet. What the pool already credited to this wallet stays there; claim it with this wallet.")
+                        .font(.system(size: 11)).foregroundStyle(Theme.textMuted).fixedSize(horizontal: false, vertical: true)
+                }
                 if let error = worker.payPageError ?? payouts.rewardsError {
                     Text(error).font(.system(size: 11)).foregroundStyle(Theme.danger).fixedSize(horizontal: false, vertical: true)
                 }

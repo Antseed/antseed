@@ -7,6 +7,14 @@ private final class StubPoolRPC: URLProtocol {
     nonisolated(unsafe) static var answers: [String: (String) -> String] = [:]
     /// Every call is answered with an error, as an RPC that is down does.
     nonisolated(unsafe) static var failing = false
+    /// Calls to these functions (selector hex) are answered with an error.
+    nonisolated(unsafe) static var failingSelectors: Set<String> = []
+    /// The chain's latest block (`eth_blockNumber`).
+    nonisolated(unsafe) static var block: UInt64 = 0
+    /// The block tag of every `eth_call`, in order.
+    nonisolated(unsafe) static var blockTags: [String] = []
+
+    static func failing(_ signature: String) { failingSelectors.insert(Chain.selector(signature).hex) }
 
     static func on(_ signature: String, _ answer: @escaping (String) -> String) {
         answers[Chain.selector(signature).hex] = answer
@@ -40,12 +48,17 @@ private final class StubPoolRPC: URLProtocol {
     override func stopLoading() {}
 
     private static func answer(_ call: [String: Any]) -> [String: Any] {
+        if failing { return ["jsonrpc": "2.0", "id": call["id"] ?? 1, "error": ["code": -32000, "message": "down"]] }
+        if call["method"] as? String == "eth_blockNumber" {
+            return ["jsonrpc": "2.0", "id": call["id"] ?? 1, "result": "0x" + String(block, radix: 16)]
+        }
         let params = (call["params"] as? [Any])?.first as? [String: Any]
         let data = params?["data"] as? String ?? "0x"
         let target = (params?["to"] as? String ?? "").lowercased()
-        if failing { return ["jsonrpc": "2.0", "id": call["id"] ?? 1, "error": ["code": -32000, "message": "down"]] }
+        if let tag = (call["params"] as? [Any])?.dropFirst().first as? String { blockTags.append(tag) }
         let calldata = String(data.dropFirst(2))
         let selector = String(calldata.prefix(8))
+        if failingSelectors.contains(selector) { return ["jsonrpc": "2.0", "id": call["id"] ?? 1, "error": ["code": 3, "message": "execution reverted"]] }
         let result = (answers[target + ":" + selector] ?? answers[selector])?(String(calldata.dropFirst(8))) ?? word(0)
         return ["jsonrpc": "2.0", "id": call["id"] ?? 1, "result": "0x" + result]
     }
@@ -91,6 +104,9 @@ final class RewardsTests: XCTestCase {
         let other = other
         StubPoolRPC.answers = [:]
         StubPoolRPC.failing = false
+        StubPoolRPC.failingSelectors = []
+        StubPoolRPC.block = 0
+        StubPoolRPC.blockTags = []
         StubPoolRPC.on("currentEpoch()") { _ in StubPoolRPC.word(3) }
         StubPoolRPC.on("antsTransferable()") { _ in StubPoolRPC.word(1) }
         StubPoolRPC.on("operatorFeeBps()") { _ in StubPoolRPC.word(1_000) }
@@ -290,5 +306,122 @@ final class RewardsTests: XCTestCase {
         let rewards = try await chain().colonyRewards(pool: pool, account: wallet)
         XCTAssertEqual(rewards.unpulledEpochs, [])
         XCTAssertTrue(rewards.isEmpty)
+    }
+
+    /// A colony API for a fresh Mac key on `pool`, read through the stub RPC.
+    @MainActor
+    private func colonyAPI(in directory: URL) throws -> ColonyPayAPI {
+        var config = WorkerConfig()
+        config.rpcURLs = [rpc]
+        config.dataDirectory = directory
+        let keys = try WorkerKeys.loadOrCreate(in: directory, keychain: nil)
+        let pool = pool
+        let payouts = WorkerPayoutController(config: config, keys: keys, log: { _ in }, session: session())
+        return ColonyPayAPI(config: config, payouts: payouts, workerAddress: keys.ethereum.address, pool: { pool }, chainId: { 31337 }, channels: { nil })
+    }
+
+    @MainActor
+    private func state(_ api: ColonyPayAPI, minBlock: UInt64? = nil) async throws -> [String: Any] {
+        let request = minBlock.map {
+            HTTPRequest(method: "POST", path: "/api/colony", headers: [:], body: try! JSONSerialization.data(withJSONObject: ["minBlock": $0]))
+        } ?? HTTPRequest(method: "GET", path: "/api/colony", headers: [:], body: Data())
+        let body = await api.handle(request).body
+        return try XCTUnwrap(JSONSerialization.jsonObject(with: body) as? [String: Any])
+    }
+
+    private func temporaryDirectory() throws -> URL {
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        addTeardownBlock { try? FileManager.default.removeItem(at: directory) }
+        return directory
+    }
+
+    /// The USDC is read on its own: an ANTS read that fails leaves it fresh and claimable, with the
+    /// ANTS failure beside it rather than a stale read that blocks the USDC too.
+    @MainActor
+    func testKeepsTheUSDCClaimableWhenOnlyTheANTSReadsFail() async throws {
+        let api = try colonyAPI(in: try temporaryDirectory())
+        StubPoolRPC.on("usdcBalance(address)") { _ in StubPoolRPC.word(2_500) }
+        StubPoolRPC.failing("registry()")
+        let read = try await state(api)
+        XCTAssertEqual(read["claimFresh"] as? Bool, true)
+        let claim = try XCTUnwrap(read["claim"] as? [String: Any])
+        XCTAssertEqual(claim["usdc"] as? String, "2500")
+        XCTAssertEqual(claim["ants"] as? String, "0")
+        XCTAssertEqual((claim["unpulledEpochs"] as? [[String: Any]])?.count, 0)
+        XCTAssertNotNil(claim["antsError"] as? String)
+
+        // Once the ANTS read again, the error goes.
+        StubPoolRPC.failingSelectors = []
+        let again = try await state(api)
+        let next = try XCTUnwrap(again["claim"] as? [String: Any])
+        XCTAssertTrue(next["antsError"] is NSNull)
+    }
+
+    /// A read the page asks for after confirming a pull is made at that pull's block or later, every
+    /// call pinned to one block; an RPC that hasn't reached it yet gives no fresh read.
+    @MainActor
+    func testReadsTheClaimAtOrAfterTheBlockThePageAsksFor() async throws {
+        let api = try colonyAPI(in: try temporaryDirectory())
+        WorkerPayoutController.blockReadRetry = .milliseconds(1)
+        addTeardownBlock { WorkerPayoutController.blockReadRetry = .seconds(1) }
+        StubPoolRPC.block = 10
+        let behind = try await state(api, minBlock: 12)
+        XCTAssertEqual(behind["claimFresh"] as? Bool, false)
+
+        StubPoolRPC.block = 12
+        StubPoolRPC.blockTags = []
+        let caughtUp = try await state(api, minBlock: 12)
+        XCTAssertEqual(caughtUp["claimFresh"] as? Bool, true)
+        XCTAssertEqual((caughtUp["claim"] as? [String: Any])?["block"] as? Int, 12)
+        XCTAssertFalse(StubPoolRPC.blockTags.isEmpty)
+        XCTAssertEqual(Set(StubPoolRPC.blockTags), ["0xc"], "every read at the one block")
+    }
+
+    /// A malformed balance (an empty answer here) fails the read: it never shows as a fresh zero.
+    @MainActor
+    func testAMalformedBalanceIsNoFreshZero() async throws {
+        let api = try colonyAPI(in: try temporaryDirectory())
+        StubPoolRPC.on("usdcBalance(address)") { _ in "" }
+        let read = try await state(api)
+        XCTAssertEqual(read["claimFresh"] as? Bool, false)
+        XCTAssertTrue(read["claim"] is NSNull, "no read was ever good enough to show")
+        do {
+            _ = try await chain().colonyRewards(pool: pool, account: wallet)
+            XCTFail("an empty balance read as zero")
+        } catch {
+            XCTAssertTrue(error.localizedDescription.contains("Malformed usdcBalance"), error.localizedDescription)
+        }
+    }
+
+    /// A pull credits the operator fee wallet whichever emissions contract pays it: the finished epochs
+    /// of an earlier contract the pool settled under are scanned too, though the pool lists none.
+    func testScansAnEarlierEmissionsContractsEpochsForTheFeeWallet() async throws {
+        let wallet = wallet
+        let current = "0x6000000000000000000000000000000000000006"
+        let earlier = "0x7000000000000000000000000000000000000007"
+        StubPoolRPC.on("operatorFeeRecipient()") { _ in StubPoolRPC.word(address: wallet) }
+        StubPoolRPC.on("registry()") { _ in StubPoolRPC.word(address: wallet) }
+        StubPoolRPC.on("emissions()") { _ in StubPoolRPC.word(address: current) }
+        let sources = [earlier, current]
+        StubPoolRPC.on("emissionsSourceCount()") { _ in StubPoolRPC.word(UInt64(sources.count)) }
+        StubPoolRPC.on("emissionsSourceAt(uint256)") { arguments in StubPoolRPC.word(address: sources[Int(RewardsTests.epoch(arguments))]) }
+        listed([])
+        StubPoolRPC.on("pendingEmissions(address,uint256[])") { _ in StubPoolRPC.word(0) + StubPoolRPC.word(0) }
+        StubPoolRPC.on(earlier, "pendingEmissions(address,uint256[])") { arguments in
+            StubPoolRPC.word(RewardsTests.epoch(arguments) == 2 ? 7 : 0) + StubPoolRPC.word(0)
+        }
+        let rewards = try await chain().colonyRewards(pool: pool, account: wallet)
+        XCTAssertEqual(rewards.unpulled, [EmissionsPull(source: earlier, epoch: 2)])
+    }
+
+    /// A pull whose reward can't be read (a short answer) is kept, listed or scanned, so the claim
+    /// pulls it and the pool says why rather than the wallet's ANTS silently go missing.
+    func testKeepsAPullWhoseRewardCannotBeRead() async throws {
+        let wallet = wallet
+        StubPoolRPC.on("operatorFeeRecipient()") { _ in StubPoolRPC.word(address: wallet) }
+        StubPoolRPC.on("pendingEmissions(address,uint256[])") { _ in "" }
+        let rewards = try await chain().colonyRewards(pool: pool, account: wallet)
+        XCTAssertEqual(rewards.unpulledEpochs, [0, 1, 2])
     }
 }

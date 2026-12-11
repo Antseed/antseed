@@ -25,12 +25,18 @@ struct Chain {
     }
 
     func call(_ method: String, _ params: [Any]) async throws -> Any {
+        try await call(method, params) { $0 }
+    }
+
+    /// `call`, with `decode` checking each endpoint's answer: one it rejects (malformed data, say)
+    /// is asked of the next endpoint like any other failure.
+    func call<T>(_ method: String, _ params: [Any], decode: (Any) throws -> T) async throws -> T {
         let body = try JSONSerialization.data(withJSONObject: ["jsonrpc": "2.0", "id": 1, "method": method, "params": params])
         var lastError: Error = Failure.rpc("No RPC endpoint")
         for url in rpcURLs {
             try Task.checkCancellation()
             do {
-                return try await call(url, body)
+                return try decode(try await call(url, body))
             } catch {
                 lastError = error
             }
@@ -41,6 +47,28 @@ struct Chain {
     private func call(_ url: URL, _ body: Data) async throws -> Any {
         guard let object = try await post(url, body) as? [String: Any] else { throw Failure.rpc("Malformed RPC answer") }
         return try Self.result(of: object)
+    }
+
+    /// An `eth_call` result: 0x-prefixed hex, possibly empty (a call to an account without code).
+    /// Anything else (null, a number, bad hex) is malformed, never empty data that reads as zero.
+    static func hexData(_ result: Any) throws -> Data {
+        guard let hex = result as? String, hex.hasPrefix("0x"), let data = try? Data(hexString: hex) else {
+            throw Failure.rpc("Malformed eth_call answer")
+        }
+        return data
+    }
+
+    /// A quantity answer (`eth_blockNumber`): 0x-prefixed hex digits.
+    static func quantity(_ result: Any) throws -> UInt64 {
+        guard let hex = result as? String, hex.hasPrefix("0x"), let value = UInt64(hex.dropFirst(2), radix: 16) else {
+            throw Failure.rpc("Malformed quantity answer")
+        }
+        return value
+    }
+
+    /// The latest block number.
+    func blockNumber() async throws -> UInt64 {
+        try await call("eth_blockNumber", [], decode: Self.quantity)
     }
 
     private func post(_ url: URL, _ body: Data) async throws -> Any {
@@ -64,8 +92,7 @@ struct Chain {
 
     /// `block`: "latest", or a block number as 0x-hex, so several reads see one state.
     func ethCall(to: String, data: Data, block: String = "latest") async throws -> Data {
-        let result = try await call("eth_call", [["to": to, "data": data.prefixedHex], block])
-        return try Data(hexString: result as? String ?? "0x")
+        try await call("eth_call", [["to": to, "data": data.prefixedHex], block], decode: Self.hexData)
     }
 
     /// A read `batchEthCall` sends: the contract and its calldata.
@@ -74,33 +101,34 @@ struct Chain {
         let data: Data
     }
 
-    /// The answers to `reads`, in order, sent as JSON-RPC batches of `batchSize`, each tried on the
-    /// endpoints in order. An endpoint that answers a batch with anything but a list (batches
-    /// unsupported) gets the reads one by one, eight at a time. Any read that fails fails the whole
-    /// call: a missing value must never read as zero.
-    func batchEthCall(_ reads: [Read], batchSize: Int = 50) async throws -> [Data] {
+    /// The answers to `reads` at `block` ("latest", or a 0x-hex block number), in order, sent as
+    /// JSON-RPC batches of `batchSize`, each tried on the endpoints in order. An endpoint that answers
+    /// a batch with anything but a list (batches unsupported) gets the reads one by one, eight at a
+    /// time. Any read that fails, or answers malformed data, fails the whole call: a missing value
+    /// must never read as zero.
+    func batchEthCall(_ reads: [Read], block: String = "latest", batchSize: Int = 50) async throws -> [Data] {
         var answers: [Data] = []
         answers.reserveCapacity(reads.count)
         for start in stride(from: 0, to: reads.count, by: batchSize) {
-            answers += try await batch(Array(reads[start..<min(start + batchSize, reads.count)]))
+            answers += try await batch(Array(reads[start..<min(start + batchSize, reads.count)]), block: block)
         }
         return answers
     }
 
-    private func batch(_ reads: [Read]) async throws -> [Data] {
+    private func batch(_ reads: [Read], block: String) async throws -> [Data] {
         let requests: [[String: Any]] = reads.enumerated().map { id, read in
-            ["jsonrpc": "2.0", "id": id, "method": "eth_call", "params": [["to": read.to, "data": read.data.prefixedHex], "latest"]]
+            ["jsonrpc": "2.0", "id": id, "method": "eth_call", "params": [["to": read.to, "data": read.data.prefixedHex], block]]
         }
         let body = try JSONSerialization.data(withJSONObject: requests)
         var lastError: Error = Failure.rpc("No RPC endpoint")
         for url in rpcURLs {
             try Task.checkCancellation()
             do {
-                guard let answers = try await post(url, body) as? [[String: Any]] else { return try await oneByOne(reads) }
+                guard let answers = try await post(url, body) as? [[String: Any]] else { return try await oneByOne(reads, block: block) }
                 var byID: [Int: Data] = [:]
                 for answer in answers {
                     guard let id = answer["id"] as? Int, reads.indices.contains(id) else { throw Failure.rpc("Malformed RPC answer") }
-                    byID[id] = try Data(hexString: try Self.result(of: answer) as? String ?? "0x")
+                    byID[id] = try Self.hexData(try Self.result(of: answer))
                 }
                 return try reads.indices.map { id in
                     guard let data = byID[id] else { throw Failure.rpc("The RPC left a read unanswered") }
@@ -113,13 +141,13 @@ struct Chain {
         throw lastError
     }
 
-    private func oneByOne(_ reads: [Read]) async throws -> [Data] {
+    private func oneByOne(_ reads: [Read], block: String) async throws -> [Data] {
         var answers = [Data?](repeating: nil, count: reads.count)
         for start in stride(from: 0, to: reads.count, by: 8) {
             try await withThrowingTaskGroup(of: (Int, Data).self) { group in
                 for index in start..<min(start + 8, reads.count) {
                     let read = reads[index]
-                    group.addTask { (index, try await self.ethCall(to: read.to, data: read.data)) }
+                    group.addTask { (index, try await self.ethCall(to: read.to, data: read.data, block: block)) }
                 }
                 for try await (index, data) in group { answers[index] = data }
             }
@@ -129,14 +157,11 @@ struct Chain {
 
     /// Whether a contract is deployed at `address`.
     func hasCode(_ address: String) async throws -> Bool {
-        let code = try await call("eth_getCode", [address, "latest"])
-        let bytes = try Data(hexString: code as? String ?? "0x")
-        return !bytes.isEmpty
+        !(try await call("eth_getCode", [address, "latest"], decode: Self.hexData)).isEmpty
     }
 
     func chainId() async throws -> UInt64 {
-        let hex = (try await call("eth_chainId", []) as? String ?? "0x0").dropFirst(2)
-        return UInt64(hex, radix: 16) ?? 0
+        try await call("eth_chainId", [], decode: Self.quantity)
     }
 
     /// Whether `channel`, read from the trusted Channels contract `channels`,
@@ -201,8 +226,8 @@ struct Chain {
     }
 
     /// The payout wallet the pool records for `worker`; nil when none. Throws on a malformed answer.
-    func payoutOf(worker: String, pool: String) async throws -> String? {
-        let word = try await ethCall(to: pool, data: Self.selector("payoutOf(address)") + Self.addressWord(worker))
+    func payoutOf(worker: String, pool: String, block: String = "latest") async throws -> String? {
+        let word = try await ethCall(to: pool, data: Self.selector("payoutOf(address)") + Self.addressWord(worker), block: block)
         guard word.count == 32 else { throw Failure.rpc("Malformed payoutOf answer") }
         let address = word.suffix(20)
         return address.allSatisfy { $0 == 0 } ? nil : Data(address).prefixedHex

@@ -22,6 +22,10 @@ private final class StubRPC: URLProtocol {
             respond(status: 429, body: "rate limited")
         case "erroring.test":
             respond(status: 200, body: #"{"jsonrpc":"2.0","id":1,"error":{"code":-32005,"message":"limit exceeded"}}"#)
+        case "null.test":
+            respond(status: 200, body: #"{"jsonrpc":"2.0","id":1,"result":null}"#)
+        case "badhex.test":
+            respond(status: 200, body: #"{"jsonrpc":"2.0","id":1,"result":"0xzz"}"#)
         default:
             respond(status: 200, body: #"{"jsonrpc":"2.0","id":1,"result":"\#(Self.channelResult)"}"#)
         }
@@ -65,6 +69,21 @@ final class ChainFailoverTests: XCTestCase {
             .channelBelongs(channel: channel, buyer: buyer, pool: pool, channels: "0x3000000000000000000000000000000000000003")
         XCTAssertEqual(verdict, true)
         XCTAssertEqual(StubRPC.asked, ["down.test", "limited.test", "erroring.test", "healthy.test"])
+    }
+
+    /// A result that isn't hex (null, bad digits) is a failed answer, asked again of the next endpoint,
+    /// never empty data that reads as zero.
+    func testMalformedResultsFailOverInsteadOfReadingAsEmpty() async throws {
+        let verdict = try await chain(["null.test", "badhex.test", "healthy.test"])
+            .channelBelongs(channel: channel, buyer: buyer, pool: pool, channels: "0x3000000000000000000000000000000000000003")
+        XCTAssertEqual(verdict, true)
+        XCTAssertEqual(StubRPC.asked, ["null.test", "badhex.test", "healthy.test"])
+        do {
+            _ = try await chain(["null.test"]).ethCall(to: pool, data: Data([1, 2, 3, 4]))
+            XCTFail("a null result read as data")
+        } catch {
+            XCTAssertEqual(error.localizedDescription, "Malformed eth_call answer")
+        }
     }
 
     func testAHealthyPrimaryIsTheOnlyEndpointAsked() async throws {

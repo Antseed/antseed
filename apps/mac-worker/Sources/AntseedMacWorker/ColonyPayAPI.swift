@@ -35,6 +35,11 @@ final class ColonyPayAPI {
             return .json(200, await payConfig())
         case ("GET", "/api/colony"):
             return .json(200, colonyState(claimFresh: await payouts.refreshNow(pool: pool())))
+        case ("POST", "/api/colony"):
+            // A read that must include a transaction the page just confirmed: at its block or later.
+            let body = (try? JSONSerialization.jsonObject(with: request.body)) as? [String: Any]
+            guard let minBlock = (body?["minBlock"] as? NSNumber)?.uint64Value else { return .error(400, "Missing minBlock") }
+            return .json(200, colonyState(claimFresh: await payouts.refreshNow(pool: pool(), minBlock: minBlock)))
         case ("POST", "/api/colony/link"):
             guard let body = try? JSONSerialization.jsonObject(with: request.body) as? [String: Any],
                   let wallet = body["payout"] as? String else { return .error(400, "Missing payout") }
@@ -68,7 +73,8 @@ final class ColonyPayAPI {
     }
 
     /// `claimFresh` is whether `claim` was read from the chain for this answer; when not, it is the
-    /// last read, good to show but not to choose a claim's transactions from.
+    /// last read, good to show but not to choose a claim's transactions from. A fresh `claim` with an
+    /// `antsError` read its USDC but not its ANTS: only the USDC may be claimed from it.
     private func colonyState(claimFresh: Bool) -> [String: Any] {
         let claim: Any = payouts.rewards.map {
             [
@@ -76,6 +82,7 @@ final class ColonyPayAPI {
                 "antsEpochs": $0.antsEpochs, "unpulledEpochs": $0.unpulledJSON, "emissions": $0.emissions,
                 "workerAntsEpochs": $0.workerAntsEpochs,
                 "antsTransferable": $0.antsTransferable, "outrightAnts": ColonyRewards.integerString($0.outrightAnts),
+                "block": $0.block, "antsError": $0.antsError ?? NSNull(),
             ] as [String: Any]
         } ?? NSNull()
         return ["pool": pool() ?? NSNull(), "worker": workerAddress, "payout": payouts.payout ?? NSNull(), "claim": claim, "claimFresh": claimFresh]
