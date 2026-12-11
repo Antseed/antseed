@@ -1352,10 +1352,8 @@ export class SellerPaymentManager {
    * must credit every worker at least what the one it replaces did (which in
    * turn covered every payment a worker was shown: admitWorkerPayment), must
    * add up to no more than it signs, and may name only workers recorded
-   * serving the channel. A channel stored before workers were recorded keeps
-   * the credits its latest auth holds, and names a new worker only once that
-   * worker serves it. Otherwise a buyer could show a worker one attribution
-   * and have the pool settle another that pays someone else.
+   * serving the channel. Otherwise a buyer could show a worker one
+   * attribution and have the pool settle another that pays someone else.
    */
   private _workerTailProblem(channelId: string, cumulativeAmount: bigint, metadata: string): string | null {
     const latest = this._latestAuth.get(channelId);

@@ -86,9 +86,9 @@ describe('worker attribution block', () => {
     expect(workerTailProblem(encodeMetadata(metadata), 300n, floor)).toMatch(/less than/);
     // More to the worker, and a second worker the channel's requests went to: kept.
     const grown = encodeMetadata({ ...metadata, workers: [{ worker: A, cumulativeAmount: 250n }, { worker: B, cumulativeAmount: 50n }] });
-    expect(workerTailProblem(grown, 300n, floor, new Set([B.toLowerCase()]))).toBeNull();
+    expect(workerTailProblem(grown, 300n, floor, new Set([A.toLowerCase(), B.toLowerCase()]))).toBeNull();
     // A worker no request on the channel went to: refused.
-    expect(workerTailProblem(grown, 300n, floor, new Set())).toMatch(/served no request/);
+    expect(workerTailProblem(grown, 300n, floor, new Set([A.toLowerCase()]))).toMatch(/served no request/);
     // Attribution beyond what the auth signs: refused.
     expect(workerTailProblem(grown, 299n, floor)).toMatch(/exceeds/);
   });

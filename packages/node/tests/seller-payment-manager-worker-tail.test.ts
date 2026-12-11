@@ -157,24 +157,6 @@ describe('seller payment manager: worker attribution', () => {
     expect(await restarted.handleSpendingAuth(buyer.peerId, both, mux)).toBe('accepted');
   });
 
-  it('after a restart with no recorded workers, honours the credits held but names a new worker only once it serves', async () => {
-    spm.recordWorkerAnswer(channelId, WORKER_A);
-    const credited = await signAt(200_000n, [{ worker: WORKER_A, cumulativeAmount: 200_000n }]);
-    expect(await spm.handleSpendingAuth(buyer.peerId, credited, mux)).toBe('accepted');
-    // A channel stored by a seller that did not record its workers.
-    (store as unknown as { _db: { exec(sql: string): void } })._db.exec('DELETE FROM payment_channel_workers');
-    const restarted = restart();
-    // The credit the kept auth holds still counts.
-    expect(await restarted.handleSpendingAuth(buyer.peerId, await signAt(250_000n, [{ worker: WORKER_A, cumulativeAmount: 250_000n }], 2n), mux)).toBe('accepted');
-    // A new recipient is refused...
-    const withB = await signAt(300_000n, [{ worker: WORKER_A, cumulativeAmount: 250_000n }, { worker: WORKER_B, cumulativeAmount: 50_000n }], 3n);
-    expect(await restarted.handleSpendingAuth(buyer.peerId, withB, mux)).toBe('rejected');
-    // ...until it serves the channel.
-    restarted.recordWorkerAnswer(channelId, WORKER_B);
-    expect(await restarted.handleSpendingAuth(buyer.peerId, withB, mux)).toBe('accepted');
-    expect(store.getChannelWorkers(channelId)).toEqual([WORKER_B]);
-  });
-
   it('recovers a channel it holds no auth for only when its tail credits workers recorded serving it', async () => {
     const seller = ident();
     const recovering = new SellerPaymentManager(seller, { rpcUrl: 'http://127.0.0.1:8545', channelsContractAddress: CONTRACT_ADDR, chainId: CHAIN_ID, dataDir: dir }, store, () => mux);

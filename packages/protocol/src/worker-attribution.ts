@@ -138,9 +138,8 @@ export function workerTailProblem(
     }
   }
   if (known) {
-    const credited = new Set((floor ?? []).map((entry) => entry.worker.toLowerCase()));
     for (const worker of amounts.keys()) {
-      if (!credited.has(worker) && !known.has(worker)) return `it credits ${worker}, which served no request on this channel`;
+      if (!known.has(worker)) return `it credits ${worker}, which served no request on this channel`;
     }
   }
   return null;
