@@ -5793,12 +5793,14 @@ export class BuyerProxy {
     }
 
     const pinnedFreeOnly = isFreeOnlyPolicy(requestPolicy)
+    // One set of options for choosing the pinned peer's route and for planning it again below, so the two never drift.
+    const pinnedRouteOptions = { serviceFilterMode: 'lenient' as const, voice: requestedVoice, preferFreeRoutes: pinnedFreeOnly, requiredParameters, nativeProtocolOnly }
     const selectPeers = (candidateSources: PeerInfo[]): CandidatePeerRouteSelection => selectCandidatePeersForRouting(
       narrowToPinned(candidateSources),
       requestProtocol,
       requestedService,
       explicitProvider,
-      { serviceFilterMode: 'lenient', voice: requestedVoice, preferFreeRoutes: pinnedFreeOnly, requiredParameters, nativeProtocolOnly },
+      pinnedRouteOptions,
     )
 
     let hasForcedRefresh = false
@@ -5894,13 +5896,7 @@ export class BuyerProxy {
     }
     const policyRouter = router as BuyerPolicyRouter | null | undefined
     const selectedPlan = routingPlans.get(selectedPeer.peerId)
-      ?? resolvePeerRoutePlan(selectedPeer, requestProtocol, requestedService, explicitProvider, {
-        serviceFilterMode: 'lenient',
-        voice: requestedVoice,
-        preferFreeRoutes: pinnedFreeOnly,
-        requiredParameters,
-        nativeProtocolOnly,
-      })
+      ?? resolvePeerRoutePlan(selectedPeer, requestProtocol, requestedService, explicitProvider, pinnedRouteOptions)
     const pinnedServiceId = selectedPlan?.serviceId ?? requestedService
     const missingRequired = selectedPlan
       ? findMissingRouteParameters(selectedPeer, selectedPlan, pinnedServiceId, requiredParameters)

@@ -2,6 +2,7 @@ import { computeCostUsdc, isExposedResponseHeader, usageForBilling, type PeerInf
 import { ROUTE_SELECTION_HEADER } from './route-selection.js'
 import { pickProviderForPeer } from './routing.js'
 import { extractRequestedService } from './request-utils.js'
+import { TELEMETRY_HEADERS } from './telemetry-headers.js'
 import { FREE_TIER_SERVED_COVERED, FREE_TIER_SERVED_HEADER } from '@antseed/node/free-tier-program'
 
 /** Whether the seller marked a response as covered by its free allowance (nothing charged). */
@@ -36,31 +37,6 @@ export type ResponseTelemetry = {
   pricing: RoutingPricing
   estimatedCostUsd: number | null
 }
-
-/** Headers only the buyer sets on a response it passes on (`BUYER_TELEMETRY_HEADERS`), by what each says. */
-const TELEMETRY_HEADERS = Object.freeze({
-  inputPrice: 'x-antseed-input-usd-per-million',
-  outputPrice: 'x-antseed-output-usd-per-million',
-  cachedInputPrice: 'x-antseed-cached-input-usd-per-million',
-  estimatedCost: 'x-antseed-estimated-cost-usd',
-  unitPriced: 'x-antseed-unit-priced',
-  requestId: 'x-antseed-request-id',
-  latency: 'x-antseed-latency-ms',
-  firstToken: 'x-antseed-first-token-ms',
-  peerId: 'x-antseed-peer-id',
-  peerAddress: 'x-antseed-peer-address',
-  peerProviders: 'x-antseed-peer-providers',
-  peerReputation: 'x-antseed-peer-reputation',
-  peerCurrentLoad: 'x-antseed-peer-current-load',
-  peerMaxConcurrency: 'x-antseed-peer-max-concurrency',
-  provider: 'x-antseed-provider',
-  service: 'x-antseed-service',
-  tokenSource: 'x-antseed-token-source',
-  inputTokens: 'x-antseed-input-tokens',
-  cachedInputTokens: 'x-antseed-cached-input-tokens',
-  outputTokens: 'x-antseed-output-tokens',
-  totalTokens: 'x-antseed-total-tokens',
-} as const)
 
 function toFiniteNumberOrNull(value: unknown): number | null {
   return typeof value === 'number' && Number.isFinite(value) ? value : null

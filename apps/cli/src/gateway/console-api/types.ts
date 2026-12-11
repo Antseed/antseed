@@ -876,11 +876,11 @@ export interface ServicePerformanceView {
 }
 
 /**
- * An on-chain auditor verdict on one seller's offer of one model: 'same' (every verifier check
- * passed) or 'diff' (a verifier check failed: a different model, input or output tokens billed
- * above what the model counts, or cache reporting no cache can produce; the audit says which;
- * routing keeps 10% of its reputation), with the explorer page of its audit history (null without
- * an explorer or agent id).
+ * An on-chain auditor verdict on one seller's offer of one model: 'same' (the auditor's verdict
+ * that the seller serves the model; the audit says which checks ran and what they found) or 'diff'
+ * (a verifier check failed: a different model, input or output tokens billed above what the model
+ * counts, or cache reporting no cache can produce; the audit says which; routing keeps 10% of its
+ * reputation), with the explorer page of its audit history (null without an explorer or agent id).
  */
 export interface ModelCheckView {
   verdict: 'diff' | 'same'

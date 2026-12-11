@@ -92,10 +92,27 @@ function sharedTokens(a: readonly string[], b: readonly string[]): number {
 
 /** The answer the last user turn asks for: the constant its question names. */
 function answerOf(pieces: readonly string[]): string {
-  const last = [...pieces].reverse().find((piece) => /Question \d+: what is /.test(piece)) ?? ''
-  const name = /Question \d+: what is ([A-Z0-9_]+)\?/.exec(last)?.[1]
-  const value = name ? new RegExp(`export const ${name} = (\\d+)`).exec(last)?.[1] : undefined
-  return value ?? 'OK'
+  for (const piece of [...pieces].reverse()) {
+    const value = askedValue(piece)
+    if (value !== null) return value
+  }
+  return 'OK'
+}
+
+/**
+ * The value a user turn asks for: its last line names one uppercase key (`BATCH_4_DELTA`), and the first whole number
+ * after that key on the line that binds it is the value, in every shape of tool result. Null when the piece asks none.
+ */
+function askedValue(piece: string): string | null {
+  const lines = piece.split('\n')
+  const keys = lines.at(-1)!.match(/[A-Z][A-Z0-9]*(?:_[A-Z0-9]+)+/g) ?? []
+  if (keys.length !== 1) return null
+  const key = new RegExp(`(?<![A-Za-z0-9_])${keys[0]}(?![A-Za-z0-9_])`)
+  for (const line of lines.slice(0, -1)) {
+    const found = key.exec(line)
+    if (found) return /\d+/.exec(line.slice(found.index + keys[0]!.length))?.[0] ?? null
+  }
+  return null
 }
 
 /** What a seller answers one request with: the status and the JSON body, in the API's shape. */

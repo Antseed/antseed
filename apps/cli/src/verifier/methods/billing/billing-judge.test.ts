@@ -498,6 +498,51 @@ test('the crowd backs the reference only when one other seller agrees and no lar
   assert.equal(referenceBacked({ reference: 6_000, counts: [7_500, 6_000] }), true)
 })
 
+test('off-reference crowd votes only outvote backers when their own minimum and maximum agree within tolerance', () => {
+  // 7,000 and 7,440 are each within the line of 7,220, but 440 tokens apart from each other: no group of three agrees.
+  assert.equal(referenceBacked({ reference: 6_000, counts: [6_000, 6_000, 7_000, 7_220, 7_440] }), true)
+  // Three votes whose lowest and highest are within the line of each other agree, and outnumber the two backers.
+  assert.equal(referenceBacked({ reference: 6_000, counts: [6_000, 6_000, 7_000, 7_100, 7_200] }), false)
+})
+
+test('a fresh full-edit read within the first-call allowance contributes to the fixed prefix when all session openers missed', () => {
+  const opener = (id: string) => ({ id, read: 0, total: 6_000, refPrompt: 6_000 })
+  const firstCalls = [opener('g0#1'), opener('g1#1'), opener('x0#1')]
+  // A host prefix of 1,024 tokens that every session opener missed, read on the call changed from its first character.
+  const hit = evaluateFixedPrefixExoneration({ firstCalls, fullEdit: { id: 'x0#6', read: 1_024, total: 7_000, refPrompt: 7_000 }, refFirstCallCached: 0, backed: true })
+  assert.equal(hit.honestFixedPrefix, 1_024)
+  assert.equal(hit.status, 'none')
+  // Above the allowance and billed as no extra input, the read is no prefix.
+  const above = evaluateFixedPrefixExoneration({ firstCalls, fullEdit: { id: 'x0#6', read: 2_000, total: 7_000, refPrompt: 7_000 }, refFirstCallCached: 0, backed: true })
+  assert.equal(above.honestFixedPrefix, 0)
+
+  // An honest exact-prefix cache whose host prefix of 1,024 tokens is read on the fresh full edit only.
+  const entry: Seller = {
+    id: 'FE1024', kind: 'control', title: 'Host prefix of 1,024 tokens missed by every opener, read on the full edit',
+    create: lying(honest(1), (truth, ask) => (ask.session === 'x0' && ask.call === 6 ? { ...truth, read: 1_024 } : truth)),
+  }
+  const canary = runCanary(entry, { seed: 101 })
+  const input: BillingCanaryInput = {
+    ...canary,
+    sessions: canary.sessions.map((session) => ({
+      ...session,
+      calls: session.calls.map((call) => ({ ...call, paidMicroUsd: call.usage && call.prices ? fairUsageMicroUsd(call.usage, call.prices) : null })),
+    })),
+  }
+  const callOf = (session: string, call: number) => input.sessions.find((entry) => entry.id === session)!.calls.find((entry) => entry.call === call)!
+  for (const [session, call] of [['g0', 1], ['g1', 1], ['x0', 1]] as const) assert.equal(callOf(session, call).usage!.cachedRead, 0, `${session}#${call}`)
+  const fullEdit = callOf('x0', 6)
+  assert.deepEqual(fullEdit.edit, { of: 2, kept: 0, scope: 'full' })
+  assert.equal(fullEdit.usage!.cachedRead, 1_024)
+  assert.ok(fullEdit.usage!.totalInput >= 7_000, String(fullEdit.usage!.totalInput))
+  const judged = judgeBillingCanary(input)
+  assert.equal(judged.outcome, 'clean', `${judged.reason} ${JSON.stringify(judged.findings)}`)
+  assert.deepEqual(judged.diffFindings, [])
+  assert.equal(codes(judged).has('READ_PAST_EDIT'), false, JSON.stringify(judged.findings))
+  assert.notEqual(judged.cache.verdict, 'impossible-usage')
+  assert.equal(judged.fixedPrefix.honestFixedPrefix, 1_024)
+})
+
 test('PAID parity: fair cost is the buyer\'s computeCostUsdc, and the rounding allowance is cost + 1 + cost / 10,000,000', () => {
   const prices: BillingCallPrices = { inputUsdPerMillion: 2.73, cachedInputUsdPerMillion: 0.273, outputUsdPerMillion: 13.65 }
   for (const [total, read, out] of [[6_000, 0, 5], [6_400, 5_888, 5], [14_321, 13_002, 47], [0, 0, 0], [6_400, 7_000, 5], [420, 5_920, 5]] as const) {
@@ -1169,6 +1214,11 @@ test('the fingerprint is JSON, deterministic, and pins what the judge decides on
   const preamble = judged.get('preamble')!
   assert.ok((preamble[3] as Array<[string]>).some(([code]) => code === 'SELLER_PREAMBLE'))
   assert.ok(!(preamble[3] as Array<[string]>).some(([code]) => code === 'FIRST_CALL_READ' || code === 'READ_PAST_EDIT'))
+  // Cold openers: a full-edit read within the first-call allowance is the prefix; one above it, billed as no extra input, is not.
+  const prefixes = fingerprint['fixedPrefix'] as Array<[string, number]>
+  assert.deepEqual(prefixes.slice(-2), [['none', 1_024], ['none', 0]])
+  // Three votes off the reference that no group of two within the line of each other outnumbers: still backed.
+  assert.equal((fingerprint['referenceBacked'] as boolean[]).at(-1), true)
 })
 
 // ── honest sellers the judge must not accuse ─────────────────────────────────────────────────────────────────────

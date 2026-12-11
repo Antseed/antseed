@@ -1,9 +1,10 @@
 /**
  * On-chain verifier checks: auditors give each seller's offer of a model a
- * verdict, SAME (every check passed) or DIFF (a verifier check failed: a
- * different model, inflated token counts or impossible cache reporting; the
- * audit says which). Routing keeps 10% of a DIFF offer's reputation, as the
- * buyer does.
+ * verdict, SAME (the auditor's verdict that the seller serves the model; the
+ * audit says which checks ran and what they found) or DIFF (a verifier check
+ * failed: a different model, inflated token counts or impossible cache
+ * reporting; the audit says which). Routing keeps 10% of a DIFF offer's
+ * reputation, as the buyer does.
  */
 import type { ModelCheckView, Peer } from '../api/types'
 

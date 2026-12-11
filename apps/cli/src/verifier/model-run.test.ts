@@ -1840,6 +1840,43 @@ test('the crowd carries the APIs each seller advertises for the service, so the 
   ])
 })
 
+test('sellerOfferTerms and auditableSellers prefer healthy native billing protocols and fall back to failing offers only when none is healthy', () => {
+  const id = (byte: string) => byte.repeat(20) as PeerId
+  const model = 'claude-sonnet-5'
+  const priced = { defaults: { inputUsdPerMillion: 1, outputUsdPerMillion: 1 }, services: { [model]: { inputUsdPerMillion: 1, outputUsdPerMillion: 1 } } }
+  const policy = { ...targetPolicy, minReputation: 50 }
+  // One peer, two providers of the model: its Messages offer fails its own health check, its Chat offer is healthy.
+  const mixed = peer({
+    peerId: id('e1'),
+    providers: ['anthropic', 'openai-compat'],
+    providerPricing: { anthropic: priced, 'openai-compat': priced },
+    providerServiceApiProtocols: {
+      anthropic: { services: { [model]: ['anthropic-messages'] } },
+      'openai-compat': { services: { [model]: ['openai-chat-completions'] } },
+    },
+    providerServiceHealth: {
+      anthropic: { services: { [model]: { status: 'failing', reason: 'timeout' } } },
+      'openai-compat': { services: { [model]: { status: 'healthy' } } },
+    },
+    reputationScore: 90,
+  } as Partial<PeerInfo>)
+  // The billing check asks in the healthy API (chat+cc), never in the failing one (messages+cc).
+  assert.deepEqual(sellerOfferTerms(mixed, model).protocols, ['openai-chat-completions'])
+  assert.deepEqual(auditableSellers([mixed], [model], policy), [{ peerId: id('e1'), service: model, protocols: ['openai-chat-completions'] }])
+
+  // A peer whose only billing protocol is failing still has it: a failing offer is better than none.
+  const failing = peer({
+    peerId: id('e2'),
+    providers: ['anthropic'],
+    providerPricing: { anthropic: priced },
+    providerServiceApiProtocols: { anthropic: { services: { [model]: ['anthropic-messages'] } } },
+    providerServiceHealth: { anthropic: { services: { [model]: { status: 'failing', reason: 'timeout' } } } },
+    reputationScore: 90,
+  } as Partial<PeerInfo>)
+  assert.deepEqual(sellerOfferTerms(failing, model).protocols, ['anthropic-messages'])
+  assert.deepEqual(auditableSellers([failing], [model], policy), [{ peerId: id('e2'), service: model, protocols: ['anthropic-messages'] }])
+})
+
 test('a slow input overhead reference after the tokenizer pre-check\'s requests leaves a fast seller its question batches', async (t) => {
   t.mock.timers.enable({ apis: ['setTimeout', 'Date'], now: Date.parse('2026-12-01T00:00:00.000Z') })
   const directory = await mkdtemp(join(tmpdir(), 'antseed-verifier-overhead-clock-'))

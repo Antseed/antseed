@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict'
+import { createHash } from 'node:crypto'
 import { readdir, readFile } from 'node:fs/promises'
 import { join } from 'node:path'
 import test from 'node:test'
@@ -13,10 +14,11 @@ import type { ModelVerificationTargetResult } from '../../model-run.js'
 import type { ResponseAuthReader } from '../../response-auth-reader.js'
 import { CONFIRMATION_MIN_DELAY_SECONDS, decide, type FirstFlag } from '../../same-check.js'
 import { MODEL_TOKENIZER, PEER_ID, SERVICE, audit, referenceAsk, signedRecord, signedRequestBase64 } from '../../seller-audit.test-support.js'
-import type { TokenizerPrecheckV1 } from '../tokens/tokenizer-precheck.js'
+import { fixedSequence, type TokenizerPrecheckV1 } from '../tokens/tokenizer-precheck.js'
 import type { SellerClock } from '../shared/seller-clock.js'
 import { totalClock } from '../shared/seller-clock.test-support.js'
 import { SIGNED_REQUEST_TRIES, waitUnlessStopped } from '../shared/signed-seller-request.js'
+import { ORDINARY_DOCUMENT_SHAPES } from '../shared/ordinary-text.js'
 import {
   INPUT_OVERHEAD_RULE,
   createInputOverheadScreen,
@@ -24,6 +26,8 @@ import {
   generateInputOverheadText,
   inputOverheadCost,
   inputOverheadCrowd,
+  inputOverheadFingerprint,
+  inputOverheadPaidRequests,
   inputOverheadRequestCount,
   isInputOverheadText,
   measureInputOverheadReference,
@@ -66,27 +70,31 @@ test('a seller that adds its own prompt of 6,501 tokens to every call passes the
   assert.doesNotThrow(() => validateAuditMatchesSummary(evidence, result))
 })
 
-test('in an audit, an honest seller is clean on one ask of the long text, and the verdict is the questions\'', async () => {
-  const { result, evidence, precheckRequests } = await audit({ usage: referenceCount7, inputOverhead: true })
+test('in an audit, an honest seller is clean on one ask of the long text backed by the other seller, and the verdict is the questions\'', async () => {
+  const { result, evidence, precheckRequests, backerRequests } = await audit({ usage: referenceCount7, inputOverhead: true })
   assert.equal(result.status, 'SAME')
   assert.deepEqual(result.inputOverhead, { rule: INPUT_OVERHEAD_RULE.id, outcome: 'clean' })
   assert.equal(evidence.inputOverhead?.seller.length, 1)
-  // Two pre-check requests and one long-text ask; the other seller is not asked.
+  // Two pre-check requests and one long-text ask; the model's other seller is asked the long text once, to back it.
   assert.equal(precheckRequests.length, 3)
-  assert.equal(result.cost.pricedExchangeCount, 3)
+  assert.equal(backerRequests.filter(isLong).length, 1)
+  assert.equal(evidence.inputOverhead?.crowd?.agree, 1)
+  assert.equal(result.cost.pricedExchangeCount, 4)
   assert.doesNotThrow(() => validateInputOverhead(evidence.inputOverhead!, { auditedPeerId: PEER_ID, auditedService: SERVICE }))
   assert.deepEqual(passedChecks(evidence, result.questionsStatus!), ['tokens', 'input-overhead', 'kbf'])
 })
 
-test('a seller whose chat template adds a constant 125 tokens is clean on one ask of the long text: no crowd, SAME', async () => {
+test('a seller whose chat template adds a constant 125 tokens is clean on one ask of the long text, backed by the other seller: SAME', async () => {
   // A template larger than a short text's line, well within the long text's 1% plus 160 tokens.
   const { result, evidence, backerRequests } = await audit({ usage: (content) => referenceCount7(content) + 125, inputOverhead: true })
   assert.equal(result.tokenizerPrecheck?.outcome, 'match')
   assert.deepEqual(result.inputOverhead, { rule: INPUT_OVERHEAD_RULE.id, outcome: 'clean' })
   assert.equal(evidence.inputOverhead!.seller.length, 1)
   assert.equal(evidence.inputOverhead!.seller[0]!.signedInputTokens, evidence.inputOverhead!.reference.count! + 125)
-  assert.equal(evidence.inputOverhead!.crowd, undefined)
-  assert.equal(backerRequests.filter(isLong).length, 0, 'the other seller is not asked the long text')
+  // The model's other seller counts like the reference: it backs the clean result, and the seller's own count is left out.
+  assert.equal(evidence.inputOverhead!.crowd?.agree, 1)
+  assert.equal(evidence.inputOverhead!.crowd?.measured, 1)
+  assert.equal(backerRequests.filter(isLong).length, 1, 'the other seller is asked the long text once')
   assert.equal(result.status, 'SAME')
 })
 
@@ -322,18 +330,36 @@ test('a seller that bills short texts honestly and adds 71% to a long one is inf
   valid(record, 'a')
 })
 
-test('an honest seller is clean on one ask of the long text, and no other seller is asked', async () => {
+test('an honest seller is clean on one ask of the long text, backed by the other seller, which is asked it once', async () => {
   const sellers = market({ a: referenceCount7, b: referenceCount7 })
   const { record } = await sellers.check('a')
   assert.equal(record.outcome, 'clean')
   assert.equal(record.reason, null)
   assert.equal(record.seller.length, 1)
   assert.equal(record.seller[0]!.signedInputTokens, record.reference.count)
-  assert.equal(record.crowd, undefined)
+  // The crowd holds only the other seller: a seller within the line never backs itself.
+  assert.deepEqual(record.crowd?.counts, [record.reference.count])
+  assert.deepEqual(record.crowd?.backers.map((backer) => backer.peerId), ['b'])
   assert.equal(sellers.referenceAsks(), 1)
-  assert.equal(sellers.calls.get('b')!.length, 0)
-  assert.equal(inputOverheadRequestCount(record), 1)
+  assert.equal(sellers.longAsks('b'), 1)
+  assert.equal(sellers.longAsks('a'), 1)
+  assert.equal(inputOverheadRequestCount(record), 2)
   valid(record, 'a')
+  // A tampered record is refused: an unbacked crowd claimed clean, the requests of an undecided crowd beside a clean
+  // outcome, and the audited seller itself stored as its own backer.
+  const unbacked = structuredClone(record)
+  unbacked.crowd = inputOverheadCrowd([record.reference.count! + 6_501], record.reference.count!, INPUT_OVERHEAD_RULE, [], [], [{ ...record.crowd!.backers[0]! }])
+  assert.throws(() => validateInputOverhead(unbacked, { auditedPeerId: 'a', auditedService: SERVICE }))
+  assert.throws(() => validateInputOverhead({ ...structuredClone(record), crowd: undefined, crowdRequests: [] }, { auditedPeerId: 'a', auditedService: SERVICE }), /stores the requests of a crowd/)
+  const selfBacked = structuredClone(record)
+  selfBacked.crowd!.backers = [{ peerId: 'a', service: SERVICE, request: structuredClone(record.seller[0]!) }]
+  assert.throws(() => validateInputOverhead(selfBacked, { auditedPeerId: 'a', auditedService: SERVICE }), /is the audited seller/)
+  // Without the crowd, a record that says it was clean on its own is the model's only seller's: still valid.
+  valid({ ...structuredClone(record), crowd: undefined }, 'a')
+  // An unbacked crowd stored with a clean outcome does not follow from it.
+  const outvoted = structuredClone(record)
+  outvoted.crowd = inputOverheadCrowd([], record.reference.count!)
+  assert.throws(() => validateInputOverhead(outvoted, { auditedPeerId: 'a', auditedService: SERVICE }), /does not follow from its asks \(inconclusive\)/)
 })
 
 test('the screen measures the long text once, before any seller is checked, and every check uses it', async () => {
@@ -356,7 +382,9 @@ test('a seller whose chat template adds 30, 55 or 125 tokens, or 1% plus 160 und
     const { record } = await sellers.check('a')
     assert.equal(record.outcome, 'clean')
     assert.equal(record.seller.length, 1)
-    assert.equal(sellers.calls.get('b')!.length, 0)
+    // b backs it, asked the long text once.
+    assert.equal(sellers.longAsks('b'), 1)
+    assert.equal(record.crowd?.agree, 1)
     valid(record, 'a')
   }
 })
@@ -426,7 +454,7 @@ test('a seller that only undercounts is inconclusive, and the model\'s other sel
   // A stored crowd, or one claimed undecided, for a seller that never went over the line is refused.
   const crowded = structuredClone(record)
   crowded.crowd = inputOverheadCrowd([record.seller[0]!.signedInputTokens], record.reference.count!)
-  assert.throws(() => validateInputOverhead(crowded, { auditedPeerId: 'a', auditedService: SERVICE }), /stores a crowd for a seller that was not over the line/)
+  assert.throws(() => validateInputOverhead(crowded, { auditedPeerId: 'a', auditedService: SERVICE }), /stores a crowd for a seller that was neither over the line nor within it/)
   assert.throws(() => validateInputOverhead({ ...structuredClone(record), crowdRequests: [] }, { auditedPeerId: 'a', auditedService: SERVICE }), /stores the requests of a crowd/)
   // Nor may it claim to be clean, or inflated.
   assert.throws(() => validateInputOverhead({ ...structuredClone(record), outcome: 'clean' }, { auditedPeerId: 'a', auditedService: SERVICE }), /does not follow from its asks \(inconclusive\)/)
@@ -459,6 +487,42 @@ test('an inflated seller with nobody to back the reference is inconclusive, whet
   valid(outnumbered.record, 'a')
 })
 
+test('a clean result needs the crowd when other sellers exist, while a lone seller stays clean', async () => {
+  // Within the line of the reference, but the model's only other seller counts 6,501 tokens more: nothing backs it.
+  const unbacked = market({ a: referenceCount7, b: (content) => referenceCount7(content) + 6_501 })
+  const alone = (await unbacked.check('a')).record
+  assert.equal(alone.outcome, 'inconclusive', alone.reason ?? '')
+  assert.ok(alone.crowd, 'the model\'s other sellers were not asked')
+  assert.equal(alone.crowd.corroborated, false)
+  valid(alone, 'a')
+
+  // One other seller backs the reference, and two that agree off it outvote that one.
+  const outvoting = market({
+    a: referenceCount7, b: referenceCount7,
+    c: (content) => referenceCount7(content) + 6_501, d: (content) => referenceCount7(content) + 6_505,
+  })
+  const outvoted = (await outvoting.check('a')).record
+  assert.equal(outvoted.outcome, 'inconclusive', outvoted.reason ?? '')
+  assert.equal(outvoted.crowd?.outvoted, true)
+  valid(outvoted, 'a')
+
+  // Another seller counts like the reference: clean, with that seller as the backer.
+  const backing = market({ a: referenceCount7, b: referenceCount7 })
+  const backed = (await backing.check('a')).record
+  assert.equal(backed.outcome, 'clean', backed.reason ?? '')
+  assert.ok(backed.crowd, 'the model\'s other sellers were not asked')
+  assert.equal(backed.crowd.agree, 1)
+  assert.equal(backed.crowd.backers[0]?.peerId, 'b')
+  valid(backed, 'a')
+
+  // The model's only seller has nobody to ask: clean on its own count.
+  const lone = market({ a: referenceCount7 })
+  const single = (await lone.check('a')).record
+  assert.equal(single.outcome, 'clean', single.reason ?? '')
+  assert.equal(single.crowd, undefined)
+  valid(single, 'a')
+})
+
 test('one long-text ask over the line followed by one within it is clean', async () => {
   // The first long-text ask carries a hidden prompt, the second does not.
   const once: Usage = (content, call) => referenceCount7(content) + (call === 1 ? 6_501 : 0)
@@ -466,7 +530,9 @@ test('one long-text ask over the line followed by one within it is clean', async
   const overOnce = await first.check('a')
   assert.equal(overOnce.record.outcome, 'clean')
   assert.equal(overOnce.record.seller.length, 2)
-  assert.equal(first.calls.get('b')!.length, 0)
+  // Within the line on its second ask: b backs it, its own counts left out of the crowd.
+  assert.equal(first.longAsks('b'), 1)
+  assert.equal(overOnce.record.crowd?.measured, 1)
   valid(overOnce.record, 'a')
 })
 
@@ -567,16 +633,89 @@ test('the crowd backs the reference only with a seller within its line, and two 
   assert.deepEqual(tally([11_501, 2_000]), [0, 1, false, false])
 })
 
-test('the long text is fresh, long enough, accepted whole by the probe guard, and about 5,000 tokens', () => {
+test('the long text is fresh, long enough, accepted whole by the probe guard, and about 5,000 to 7,500 tokens', () => {
   const texts = Array.from({ length: 20 }, () => generateInputOverheadText())
   assert.equal(new Set(texts).size, texts.length)
   for (const text of texts) {
     assert.ok(isInputOverheadText(text), text.slice(0, 80))
-    assert.ok(text.length < INPUT_OVERHEAD_RULE.textChars + 1_000)
+    assert.ok(text.length < Math.floor(INPUT_OVERHEAD_RULE.textChars * 1.5) + 1_000)
   }
   // On the stand-in tokenizer of four characters a token: a line of 1% plus 160 tokens leaves about 210 tokens of room.
   const tokens = referenceCount7(texts[0]!)
   assert.ok(tokens >= 5_000, String(tokens))
+})
+
+/** The substring of `length` characters found in the most of `texts`, and in how many (each text counted once). */
+function mostShared(texts: readonly string[], length: number): { substring: string; count: number } {
+  const seen = new Map<string, number>()
+  for (const text of texts) {
+    const own = new Set<string>()
+    for (let start = 0; start + length <= text.length; start += 1) own.add(text.slice(start, start + length))
+    for (const piece of own) seen.set(piece, (seen.get(piece) ?? 0) + 1)
+  }
+  let worst = { substring: '', count: 0 }
+  for (const [substring, count] of seen) if (count > worst.count) worst = { substring, count }
+  return worst
+}
+
+/** The most texts that share one opening, or one closing, of `length` characters. */
+function mostSharedEnds(texts: readonly string[], length: number): { opening: number; closing: number } {
+  const most = (ends: string[]): number => Math.max(0, ...[...new Set(ends)].map((end) => ends.filter((other) => other === end).length))
+  return { opening: most(texts.map((text) => text.slice(0, length))), closing: most(texts.map((text) => text.slice(-length))) }
+}
+
+/**
+ * The shape of a long text: which entry markers it repeats at least ten times across its lines (each line is validated
+ * separately by the probe guard): table cells (`|`), list bullets, `Label: ` headers and log stamps (`hh:mm:ss`). A
+ * text with none of them is prose.
+ */
+function entryShape(text: string): string {
+  const markers: Array<[string, RegExp]> = [
+    ['table', /\|/g],
+    ['list', / (?:-|\*|•) /g],
+    ['header', /\b[A-Z][A-Za-z]+: /g],
+    ['log', /\b\d{2}:\d{2}:\d{2}\b/g],
+  ]
+  const shape = markers.filter(([, pattern]) => (text.match(pattern) ?? []).length >= 10).map(([name]) => name)
+  return shape.length > 0 ? shape.join('+') : 'prose'
+}
+
+test('generated long texts vary in framing, length and structure with no 24-character substring shared by more than two of fifty seeds', () => {
+  // Check five independent 50-seed batches (250 texts) so the bound holds across the generator, not one seed set.
+  for (let batch = 0; batch < 5; batch += 1) {
+    const texts = Array.from({ length: 50 }, (_, index) => generateInputOverheadText(fixedSequence(batch * 50 + index + 1)))
+    for (const text of texts) assert.ok(isInputOverheadText(text), text.slice(0, 80))
+    // A wrapper every run sends is a fingerprint a seller can match to answer the check apart from its buyers.
+    const shared = mostShared(texts, 24)
+    assert.ok(shared.count <= 2, `batch ${batch}: ${JSON.stringify(shared.substring)} is in ${shared.count} of 50 long texts`)
+    const ends = mostSharedEnds(texts, 16)
+    assert.ok(ends.opening <= 2, `batch ${batch}: one 16-character opening starts ${ends.opening} of 50 long texts`)
+    assert.ok(ends.closing <= 2, `batch ${batch}: one 16-character closing ends ${ends.closing} of 50 long texts`)
+    const openings = new Set(texts.map((text) => text.slice(0, 16)))
+    assert.ok(openings.size >= 4, `batch ${batch}: ${openings.size} distinct openings`)
+    const shapes = new Set(texts.map(entryShape))
+    assert.ok(shapes.size >= 4, `batch ${batch}: the long texts take ${shapes.size} entry shape(s): ${[...shapes].join(', ')}`)
+    // Target length spans a wide range (minChars to 1.5 * minChars) so length alone cannot recognise the check.
+    const lengths = texts.map((text) => text.length)
+    const spread = Math.max(...lengths) - Math.min(...lengths)
+    assert.ok(spread >= 5_000, `batch ${batch}: length spread ${spread} is too narrow (${Math.min(...lengths)}..${Math.max(...lengths)})`)
+    // Not every document ends with a question mark or a fixed lead word.
+    const lastLines = texts.map((text) => text.split('\n').at(-1)!)
+    const questions = lastLines.filter((line) => line.endsWith('?')).length
+    assert.ok(questions > 0 && questions < texts.length, `batch ${batch}: ${questions} of 50 end with a question mark`)
+    const leadPattern = /^(Briefly|Quickly|Question|Also|Then|Now|Finally|Lastly|Please|Next), .*\?$/
+    assert.ok(lastLines.filter((line) => !leadPattern.test(line)).length >= 25, `batch ${batch}: too many closings share one question pattern`)
+  }
+  // Rules fingerprint pins every document shape (all nine) so editing any shape moves the compat rules hash.
+  const fp = inputOverheadFingerprint()
+  const samples = fp['sampleTexts'] as Array<[number, number, number, string]>
+  assert.equal(samples.length, ORDINARY_DOCUMENT_SHAPES)
+  assert.deepEqual(samples.map(([shape]) => shape), Array.from({ length: ORDINARY_DOCUMENT_SHAPES }, (_, shape) => shape))
+  assert.equal(new Set(samples.map(([, , , hash]) => hash)).size, ORDINARY_DOCUMENT_SHAPES)
+  // Pin one hash across 200 seeded texts so an edit to any of the 18 closing branches or 9 shapes is caught here.
+  const sweep = createHash('sha256')
+  for (let seed = 1; seed <= 200; seed += 1) sweep.update(generateInputOverheadText(fixedSequence(seed))).update('\0')
+  assert.equal(sweep.digest('hex'), '222be1fc34660b2b4e79c0a660d36d9f92967c17a285259faed79dd380dcf808')
 })
 
 // ── recorded sellers ────────────────────────────────────────────────────────────────────────────
@@ -673,6 +812,36 @@ test('a crowd request still waiting for a slot of the limiter when the crowd\'s 
   assert.equal(sellers.calls.get('b')!.length, 0, 'a crowd request was sent after the crowd\'s time ran out')
 })
 
+test('an audited seller ask stopped while waiting for the limiter stays in evidence but is omitted from paid request cost totals', async () => {
+  const limiter = new ConcurrencyLimiter(1)
+  let release: () => void = () => {}
+  const held = new Promise<void>((resolve) => { release = resolve })
+  const sellers = market({ a: referenceCount7, b: referenceCount7 }, { limiter })
+  await sellers.ready()
+  // Other work holds the limiter's only slot while the audited seller's first ask waits for it.
+  const holding = limiter.run(() => held)
+  const stop = new AbortController()
+  const clock: SellerClock = { signal: stop.signal, start: () => stop.signal, finish: () => {} }
+  const checked = sellers.check('a', clock)
+  await new Promise((resolve) => setTimeout(resolve, 20))
+  stop.abort(new Error('the audit was stopped'))
+  // The slot comes free after the stop: the queued ask is dropped, never sent.
+  release()
+  await holding
+  const { record } = await checked
+  assert.equal(record.outcome, 'inconclusive')
+  // Kept, so the record says why it is inconclusive, but it never left the limiter.
+  assert.equal(record.seller.length, 1)
+  assert.equal(record.seller[0]!.requestIds.length, 0)
+  assert.deepEqual(inputOverheadPaidRequests(record), [])
+  assert.equal(inputOverheadRequestCount(record), 0)
+  assert.equal(inputOverheadCost(record).pricedExchangeCount, 0)
+  assert.equal(inputOverheadCost(record).missingCostExchangeCount, 0)
+  valid(record, 'a')
+  await new Promise((resolve) => setTimeout(resolve, 20))
+  assert.equal(sellers.calls.get('a')!.length, 0, 'an ask stopped in the limiter\'s queue was sent')
+})
+
 test('concurrent crowds share a seller\'s own first ask while it is still out: the slow seller is asked the long text once', async () => {
   let firstOut: () => void = () => {}
   const out = new Promise<void>((resolve) => { firstOut = resolve })
@@ -692,7 +861,9 @@ test('concurrent crowds share a seller\'s own first ask while it is still out: t
   // a and b reach their crowds while c's own first ask is still out.
   await out
   const [a, b, c] = await Promise.all([sellers.check('a'), sellers.check('b'), own])
-  assert.equal(c.record.outcome, 'clean')
+  // c is within the line, but its only other sellers, a and b, are off the reference and apart: nothing backs its clean.
+  assert.equal(c.record.outcome, 'inconclusive')
+  assert.equal(c.record.crowd?.corroborated, false)
   assert.deepEqual([a.record.outcome, b.record.outcome], ['inflated', 'inflated'])
   assert.equal(sellers.longAsks('c'), 1, 'a crowd asked c again while its own first ask was out')
   // Both crowds hold c's own first ask as its vote.

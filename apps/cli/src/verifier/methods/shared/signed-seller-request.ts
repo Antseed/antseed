@@ -108,9 +108,10 @@ export interface SignedRequestHooks<SellerRequest extends SignedSellerRequestV1>
   reset?: (record: SellerRequest) => void
   /**
    * Reads a try's verified signed answer into the caller's fields: null when it is enough, or why it is not, and the
-   * request is tried again (within `SIGNED_REQUEST_TRIES`).
+   * request is tried again (within `SIGNED_REQUEST_TRIES`). `responseHeaders` are the buyer proxy's headers of that
+   * answer, names in lower case.
    */
-  inspect?: (record: SellerRequest) => string | null
+  inspect?: (record: SellerRequest, responseHeaders: Readonly<Record<string, string>>) => string | null
 }
 
 /**
@@ -187,7 +188,8 @@ export async function sendSignedRequest<SellerRequest extends SignedSellerReques
       }
       const { response, text } = sent
       record.statusCode = response.status
-      const cost = parseProxyAuditExchangeCost(Object.fromEntries(response.headers.entries()))
+      const responseHeaders = Object.fromEntries(response.headers.entries())
+      const cost = parseProxyAuditExchangeCost(responseHeaders)
       if (cost) record.attemptCosts.push(cost)
       // Paid for and counted, but read as nothing: the check was stopped while it was out.
       if (input.signal?.aborted) {
@@ -225,7 +227,7 @@ export async function sendSignedRequest<SellerRequest extends SignedSellerReques
         record.failureReason = evidence.failureReason ?? 'the answer has no verified ResponseAuth'
         continue
       }
-      const notEnough = hooks.inspect?.(record) ?? null
+      const notEnough = hooks.inspect?.(record, responseHeaders) ?? null
       if (notEnough !== null) {
         record.failureReason = notEnough
         continue
@@ -312,13 +314,11 @@ export function assertRequestIdentities(
     if (beside !== null && signed !== null && beside !== signed) {
       throw new Error(messages.authenticatedMismatch ?? 'a stored request ID is not the one its seller signed')
     }
-    return [...new Set([beside, signed].filter((id): id is string => id !== null))]
+    return { request, id: beside ?? signed }
   })
-  const signedIds = authenticated.flat()
+  const signedIds = authenticated.flatMap(({ id }) => (id === null ? [] : [id]))
   if (new Set(signedIds).size !== signedIds.length) throw new Error(messages.duplicateAuthenticated)
-  if (requests.some((request, index) => authenticated[index]!.some((id) => !request.requestIds.includes(id)))) {
-    throw new Error(messages.authenticatedNotAttempt)
-  }
+  if (authenticated.some(({ request, id }) => id !== null && !request.requestIds.includes(id))) throw new Error(messages.authenticatedNotAttempt)
 }
 
 /** The extra headers of a request, lower-cased, without any mandatory header or a value that is not a string. */

@@ -2,6 +2,8 @@ import { createHash, randomBytes, randomInt, randomUUID } from 'node:crypto'
 import { canonicalJsonStringify, thinkingLevelOf, thinkingStrategyRequest, type ThinkingDiscoveryStrategy } from '@antseed/fingerprints'
 import { NATIVE_PROTOCOL_ONLY_HEADER } from '../../../proxy/routing.js'
 import { SPEND_ATTRIBUTION_HEADER } from '../../../proxy/spend-attribution.js'
+import { coveredByFreeAllowance } from '../../../proxy/telemetry.js'
+import { TELEMETRY_HEADERS } from '../../../proxy/telemetry-headers.js'
 import type { AuditTaskLimiter } from '../../audit-concurrency.js'
 import { costOfRequests, requestCountOf, type AuditCostSummaryV1, type PaidRequest } from '../../proxy-evidence.js'
 import type { ResponseAuthReader } from '../../response-auth-reader.js'
@@ -43,6 +45,8 @@ import {
   type CacheVerdict,
 } from './billing-judge.js'
 import {
+  NONCE_PREFIX_MAX_CHARS,
+  WORKSPACE_SHAPE_COUNT,
   billingFallbackVariant,
   billingNonce,
   billingPathOf,
@@ -56,6 +60,7 @@ import {
   piecesOf,
   systemPrompt,
   userTurn,
+  workspaceShapeOf,
   BILLING_PROBE_VARIANTS,
   type BillingPromptView,
   type BillingProbeVariant,
@@ -130,12 +135,17 @@ export function billingSkeleton(seed: string, rule: BillingRule = BILLING_RULE):
   }
 }
 
-/** The skeleton's system prompt with a session's nonce in place of the skeleton's own (both lead line 1). */
+/**
+ * The skeleton's system prompt with a session's nonce in place of the skeleton's own. The nonce leads line 1 behind a
+ * short prefix of at most `NONCE_PREFIX_MAX_CHARS` characters, so the whole nonce stays near character 0 of every
+ * session.
+ */
 export function sessionSystem(skeleton: BillingSkeleton, nonce: string): string {
-  const lead = `Session ${skeleton.seed}.`
-  if (!skeleton.system.startsWith(lead)) throw new Error('billing skeleton does not lead with its nonce')
+  const firstLine = skeleton.system.split('\n', 1)[0]!
+  const at = firstLine.indexOf(skeleton.seed)
+  if (at < 0 || at > NONCE_PREFIX_MAX_CHARS) throw new Error('billing skeleton does not lead with its nonce')
   if (!/^[0-9a-f]{16}$/.test(nonce)) throw new RangeError('a billing nonce is 16 lowercase hex digits')
-  return `Session ${nonce}.${skeleton.system.slice(lead.length)}`
+  return skeleton.system.slice(0, at) + nonce + skeleton.system.slice(at + skeleton.seed.length)
 }
 
 const conversation = (system: string, turns: readonly BillingTurn[], count: number): BillingPromptView => ({
@@ -693,16 +703,30 @@ export function billingCallRequest(input: {
   service: string
   view: BillingPromptView
   nonce: string
+  /** The session's secret salt, never sent on the wire: required on Responses to derive an unguessable cache key. */
+  requestIdSalt?: string
   thinking: OutputRequestThinking | null
 }): ReturnType<typeof buildBillingRequest> {
+  if (input.variant === 'responses+key' && !input.requestIdSalt) {
+    throw new RangeError('a Responses billing call needs its session secret for its cache key')
+  }
   // A thinking suppression is a Chat setting (discovered on Chat questions): it is sent on Chat calls only.
   return buildBillingRequest(input.variant, {
     service: input.service,
     view: input.view,
     maxTokens: BILLING_MAX_TOKENS,
     ...(carriesThinking(input.variant) && input.thinking ? { thinking: input.thinking } : {}),
-    ...(input.variant === 'responses+key' ? { cacheKey: `canary-${input.nonce}` } : {}),
+    ...(input.variant === 'responses+key' ? { cacheKey: billingCacheKey(input.nonce, input.requestIdSalt!) } : {}),
   })
+}
+
+/**
+ * The Responses `prompt_cache_key` of a session: 24 hex digits of SHA-256 over the session's secret salt (stored in the
+ * evidence, never sent on the wire) and its nonce, so a seller cannot derive the key from the wire nonce to recognise
+ * the check while anyone validating the record rebuilds the exact key.
+ */
+export function billingCacheKey(nonce: string, salt: string): string {
+  return createHash('sha256').update(`billing-cache-key-${salt}:${nonce}`).digest('hex').slice(0, 24)
 }
 
 /**
@@ -833,8 +857,15 @@ async function sendCall(
   const body = new TextEncoder().encode(JSON.stringify(request.body))
   const extraHeaders = { ...input.extraHeaders, [NATIVE_PROTOCOL_ONLY_HEADER]: '1', ...request.headers }
   return sendSignedRequest({ ...input, path: request.path, extraHeaders, ...(onSend ? { onSend } : {}) }, body, record, {
-    reset: (call) => { call.usage = null },
-    inspect: (call) => {
+    reset: (call) => {
+      call.usage = null
+      freeAllowanceCalls.delete(call)
+      unitPricedCalls.delete(call)
+    },
+    inspect: (call, responseHeaders) => {
+      // What the buyer says of the answer's price, kept beside the record (never stored): whether a spend row can exist.
+      if (coveredByFreeAllowance(responseHeaders)) freeAllowanceCalls.add(call)
+      if (responseHeaders[TELEMETRY_HEADERS.unitPriced] === '1') unitPricedCalls.add(call)
       const exchange = signedExchange(call)
       if (!exchange || !signedForCall(exchange, call.responseAuth?.record?.advertisedService, request)) {
         return 'the request the seller signed is not the call\'s request'
@@ -930,7 +961,7 @@ export async function runBilling(input: SellerAskInput & BillingTiming & {
     return record
   }
   const skeleton = billingSkeleton(reference.seed, rule)
-  const prompts = billingReferencePrompts(reference, rule)
+  const prompts = billingReferencePromptsFromPlan(reference, billingReferencePlan(skeleton, rule))
   const sellerInput: SellerAskInput & { extraHeaders?: Record<string, string> } = {
     ...input,
     ...(stop ? { signal: stop } : {}),
@@ -946,7 +977,7 @@ export async function runBilling(input: SellerAskInput & BillingTiming & {
     const { id: sessionId, nonce, requestIdSalt: salt } = session
     const hasThinking = carriesThinking(call.variant) && sending !== null
     const requestIdForAttempt = (attempt: number): string => billingProbeRequestId({ salt, nonce, sessionId, call: plannedCall.call, variant: call.variant, hasThinking, attempt })
-    return sendCall({ ...sellerInput, requestIdForAttempt }, call, billingCallRequest({ variant: call.variant, service: input.service, view: plannedCall.view, nonce, thinking: sending }))
+    return sendCall({ ...sellerInput, requestIdForAttempt }, call, billingCallRequest({ variant: call.variant, service: input.service, view: plannedCall.view, nonce, requestIdSalt: salt, thinking: sending }))
   }
   // The seller's first call as its vote, published as it leaves and always settled, also when the check ends first.
   let firstVote: { resolve: (first: BillingFirstCall) => void } | null = null
@@ -1061,15 +1092,22 @@ export async function runBilling(input: SellerAskInput & BillingTiming & {
   return record
 }
 
+/** Calls of this process whose answer the buyer marked as covered by the seller's free allowance. */
+const freeAllowanceCalls = new WeakSet<BillingCallV1>()
+/** Calls of this process whose route also charges per unit, so token prices of 0 do not make them free. */
+const unitPricedCalls = new WeakSet<BillingCallV1>()
+
 /**
- * Whether a call cost nothing: its last try was billed at 0, or at prices that are all 0. The buyer signs no inference
- * spend for it, so there is no row to wait for.
+ * Whether a call cost nothing: the buyer marked its answer as covered by the seller's free allowance, or it was priced at
+ * token prices that are all 0 on a route with no unit price. The buyer signs no inference spend for it, so there is no
+ * row to wait for. A per-request estimate of 0 is no such proof: it rounds the current answer alone, and on a paid route
+ * the buyer can still sign a step for it that holds earlier answers' cost.
  */
 function freeCall(call: BillingCallV1): boolean {
-  const cost = call.attemptCosts[call.attemptCosts.length - 1]
-  if (cost && cost.estimatedCostUsd === 0) return true
+  if (freeAllowanceCalls.has(call)) return true
   const prices = call.prices
-  return prices !== null && prices.inputUsdPerMillion === 0 && prices.outputUsdPerMillion === 0 && (prices.cachedInputUsdPerMillion ?? 0) === 0
+  return !unitPricedCalls.has(call) && prices !== null
+    && prices.inputUsdPerMillion === 0 && prices.outputUsdPerMillion === 0 && (prices.cachedInputUsdPerMillion ?? 0) === 0
 }
 
 /** The buyer-signed spend of every answered call that was not free, read from the buyer's spend feed. */
@@ -1232,7 +1270,7 @@ export function createBillingScreen<Settings>(input: BillingTiming & {
             const requestIdForAttempt = (attempt: number): string => billingProbeRequestId({ salt: requestIdSalt, nonce, sessionId: 'g1', call: 1, variant, hasThinking: false, attempt })
             return sendCall(
               { ...asking, requestIdForAttempt }, entry.call,
-              billingCallRequest({ variant, service: other.service, view: planned.view, nonce, thinking: null }), () => { entry.dispatched += 1 },
+              billingCallRequest({ variant, service: other.service, view: planned.view, nonce, requestIdSalt, thinking: null }), () => { entry.dispatched += 1 },
             )
           }
           const asked = (async (): Promise<Vote> => {
@@ -1249,17 +1287,9 @@ export function createBillingScreen<Settings>(input: BillingTiming & {
           return vote ?? { peerId: other.peerId, service: other.service, nonce, requestIdSalt, thinking: null, request: null }
         }
         const collected = await Promise.all([...peers].filter(([peer]) => peer !== key(seller)).map(async ([peer, other]): Promise<Vote> => {
-          const known = votes.get(peer)
-          if (!known) return askAfresh(peer, other)
           const unanswered: Vote = { peerId: other.peerId, service: other.service, nonce: '', requestIdSalt: '', thinking: null, request: null }
-          const vote = await inTime(known)
-          if (vote === null) return unanswered
-          if (measured(vote)) return vote
-          // A shared vote that ended without a measure is asked again, once: a crowd that finds another's new ask for
-          // that seller already out waits for it.
-          const replacement = votes.get(peer)
-          if (replacement && replacement !== known) return (await inTime(replacement)) ?? unanswered
-          return askAfresh(peer, other)
+          // A shared vote that ended without a measure is asked again, once.
+          return (await votes.resolve(peer, inTime, () => askAfresh(peer, other))) ?? unanswered
         }))
         if (pending) {
           throw new BillingCrowdIncomplete(`not every other seller of the model answered within ${timeLimitMs}ms, `
@@ -1348,7 +1378,9 @@ export function billingSellerRequests(record: BillingV1): SignedSellerRequestV1[
 /** Every request the check paid for, in order: the audited seller's (`billingSellerRequests`), then the crowd's. */
 export function billingPaidRequests(record: BillingV1): PaidRequest[] {
   return [
-    ...billingSellerRequests(record).map((request) => ({ requestCount: request.requestIds.length, attemptCosts: request.attemptCosts })),
+    // A call stopped before it left the limiter stays in the record but cost nothing.
+    ...billingSellerRequests(record).filter((request) => request.requestIds.length > 0)
+      .map((request) => ({ requestCount: request.requestIds.length, attemptCosts: request.attemptCosts })),
     ...(record.crowd?.requests ?? record.crowdRequests ?? []),
   ]
 }
@@ -1618,7 +1650,7 @@ export function validateBilling(
       // buyer proxy translated to another API: no usage of the call's is read from it. One on the call's own path must
       // be the call's request, member for member.
       const exchange = signedExchange(call)
-      const request = billingCallRequest({ variant: call.variant, service: record.service, view: expected.view, nonce: session.nonce, thinking: record.thinking })
+      const request = billingCallRequest({ variant: call.variant, service: record.service, view: expected.view, nonce: session.nonce, requestIdSalt: session.requestIdSalt, thinking: record.thinking })
       const asSent = exchange !== null && signedForCall(exchange, call.responseAuth?.record?.advertisedService, request)
       const usage = asSent ? readBillingExchange(exchange) : null
       if (!sameJson(usage, call.usage)) {
@@ -1740,7 +1772,7 @@ function validateBillingCrowd(
     if (typeof voter.service !== 'string' || !isAuditedModelService(voter.service, bind.audited)) throw new Error(`${where} was asked for another model than the one audited`)
     if (!isAuditedModelService(request.responseAuth?.record?.advertisedService, bind.audited)) throw new Error(`${where}: its response is signed for another model than the one audited`)
     const planned = billingSessionCalls(skeleton, 'g1', voter.nonce, rule)[0]!
-    const expected = billingCallRequest({ variant: request.variant, service: voter.service, view: planned.view, nonce: voter.nonce, thinking: voter.thinking ?? null })
+    const expected = billingCallRequest({ variant: request.variant, service: voter.service, view: planned.view, nonce: voter.nonce, requestIdSalt: voter.requestIdSalt, thinking: voter.thinking ?? null })
     if (!signedForCall(exchange, request.responseAuth?.record?.advertisedService, expected)) throw new Error(`${where}: its signed request is not the first call`)
     const signer = request.responseAuth?.record?.sellerPeerId
     if (typeof signer !== 'string' || peerComparisonKey(signer) !== peerComparisonKey(voter.peerId)) throw new Error(`${where}: its response is not signed by it`)
@@ -1817,6 +1849,12 @@ export function billingFingerprint(): Record<string, unknown> {
     referenceMaxTokens: REFERENCE_MAX_TOKENS,
     base: [BASE_SYSTEM, BASE_USER, ANSWER_LEAD],
     skeleton: createHash('sha256').update(canonicalJsonStringify(skeleton)).digest('hex'),
+    // One fixed seed per workspace shape, so editing any system-prompt shape moves the compat rules hash.
+    workspaceShapes: workspaceShapeSeeds().map((shapeSeed) => [
+      workspaceShapeOf(shapeSeed),
+      shapeSeed,
+      createHash('sha256').update(systemPrompt(shapeSeed)).digest('hex'),
+    ]),
     sessions: BILLING_SESSIONS.map((session) => [session.id, session.kind, billingSessionCalls(skeleton, session.id, 'fedcba9876543210').map((call) => [
       call.call, call.kind, call.edit ?? null, createHash('sha256').update(canonicalJsonStringify(piecesOf(call.view))).digest('hex').slice(0, 16),
     ])]),
@@ -1830,6 +1868,7 @@ export function billingFingerprint(): Record<string, unknown> {
     probeRequestIds: SAMPLE_PROBE_SALTS.map((salt) => SAMPLE_PROBE_REQUESTS.map(([sessionId, call, variant, hasThinking, attempt]) => (
       billingProbeRequestId({ salt, nonce: 'fedcba9876543210', sessionId, call, variant, hasThinking, attempt })
     ))),
+    cacheKey: SAMPLE_PROBE_SALTS.map((salt) => billingCacheKey('fedcba9876543210', salt)),
     variants: SAMPLE_PROTOCOLS.map(([protocols, model]) => chooseBillingVariant({ protocols, model })),
     claude: ['claude-sonnet-5', 'anthropic/claude-opus', 'gpt-5', 'claudette'].map(isClaudeModel),
     fallback: BILLING_PROBE_VARIANTS.map(billingFallbackVariant),
@@ -1846,6 +1885,17 @@ export function billingFingerprint(): Record<string, unknown> {
 }
 
 const SAMPLE_PROBE_SALTS: readonly string[] = ['00112233445566778899aabbccddeeff', 'ffeeddccbbaa99887766554433221100']
+
+/** One deterministic seed for each workspace shape (0 to `WORKSPACE_SHAPE_COUNT` - 1), in shape order. */
+function workspaceShapeSeeds(): string[] {
+  const byShape = new Map<number, string>()
+  for (let index = 0; byShape.size < WORKSPACE_SHAPE_COUNT && index < 1_000; index += 1) {
+    const candidate = billingNonce(`billing-shape-${index}`)
+    const shape = workspaceShapeOf(candidate)
+    if (!byShape.has(shape)) byShape.set(shape, candidate)
+  }
+  return Array.from({ length: WORKSPACE_SHAPE_COUNT }, (_, shape) => byShape.get(shape)!)
+}
 
 const SAMPLE_PROBE_REQUESTS: ReadonlyArray<readonly [BillingSessionId, number, BillingProbeVariant, boolean, number]> = [
   ['g1', 1, 'chat+cc', true, 1], ['g1', 1, 'chat', true, 1], ['g1', 1, 'chat', false, 1], ['g1', 1, 'chat', false, 2],

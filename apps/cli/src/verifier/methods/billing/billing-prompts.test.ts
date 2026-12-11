@@ -1,8 +1,11 @@
 import assert from 'node:assert/strict'
+import { createHash } from 'node:crypto'
 import test from 'node:test'
 import {
   ANTHROPIC_VERSION,
+  NONCE_PREFIX_MAX_CHARS,
   RESPONSES_MIN_OUTPUT_TOKENS,
+  WORKSPACE_SHAPE_COUNT,
   billingFallbackVariant,
   billingNonce,
   buildBillingRequest,
@@ -17,6 +20,7 @@ import {
   piecesOf,
   systemPrompt,
   userTurn,
+  workspaceShapeOf,
   type BillingPromptView,
 } from './billing-prompts.js'
 
@@ -46,16 +50,22 @@ test('prompts are drawn from their seed: the same nonce gives the same bytes, an
   assert.notEqual(longUserTurn(NONCE, 2).text, userTurn(NONCE, 2).text)
 })
 
-test('the system prompt starts with the nonce at character 0, so no earlier session shares a prefix with call 1', () => {
-  const system = systemPrompt(NONCE)
-  assert.ok(system.startsWith(`Session ${NONCE}. You are a terse coding assistant`))
-  const other = systemPrompt(billingNonce('other'))
-  let shared = 0
-  while (shared < system.length && system[shared] === other[shared]) shared += 1
-  assert.ok(shared <= 'Session '.length + 1, `shared prefix ${shared}`)
+test('the system prompt leads with the nonce near character 0, so no earlier session shares a prefix with call 1', () => {
+  for (let seed = 0; seed < 50; seed++) {
+    const nonce = billingNonce(`lead-${seed}`)
+    const system = systemPrompt(nonce)
+    const at = system.split('\n', 1)[0]!.indexOf(nonce)
+    // Behind a prefix of at most `NONCE_PREFIX_MAX_CHARS` characters, never `#`, so editView(view, 0, salt) changes char 0.
+    assert.ok(at >= 0 && at <= NONCE_PREFIX_MAX_CHARS, `nonce at ${at}: ${system.slice(0, 40)}`)
+    assert.notEqual(system[0], '#', `line 1 must not start with #: ${system.slice(0, 40)}`)
+    const other = systemPrompt(billingNonce(`lead-other-${seed}`))
+    let shared = 0
+    while (shared < system.length && system[shared] === other[shared]) shared += 1
+    assert.ok(shared < at + 16, `shared prefix ${shared}, nonce at ${at}`)
+  }
 })
 
-test('prompt sizes: a ~5.5k-token system prompt, ~420-token turns and ~1,300-token long turns', () => {
+test('prompt sizes: a 16k to 18.5k-char (~4k to 5k-token) system prompt, ~420-token turns and ~1,300-token long turns', () => {
   // About 3 characters a token for the map and 2.3 for the digit-heavy tool results, in the audited tokenizers.
   const system = systemPrompt(NONCE).length
   assert.ok(system > 15_000 && system < 20_000, `system ${system}`)
@@ -66,11 +76,22 @@ test('prompt sizes: a ~5.5k-token system prompt, ~420-token turns and ~1,300-tok
   assert.ok(long > 2.5 * turn, 'a long turn is about three standard turns')
 })
 
-test('each turn asks for the 7th constant of its tool result, and its expected value is in it', () => {
-  for (const turn of [userTurn(NONCE, 4), longUserTurn(NONCE, 5)]) {
-    const asked = /what is ([A-Z]+_\d+_7)\?/.exec(turn.text)?.[1]
-    assert.ok(asked)
-    assert.ok(turn.text.includes(`export const ${asked} = ${turn.expect} `))
+test('each turn asks for the number of one key of its tool result, bound once in it to its expected value', () => {
+  for (let seed = 0; seed < 50; seed++) {
+    const nonce = billingNonce(`ask-${seed}`)
+    for (const turn of [userTurn(nonce, 1 + (seed % 8)), longUserTurn(nonce, 1 + (seed % 8))]) {
+      const lines = turn.text.split('\n')
+      const question = lines.at(-1)!
+      const keys = question.match(/[A-Z][A-Z0-9]*(?:_[A-Z0-9]+)+/g) ?? []
+      assert.equal(keys.length, 1, question)
+      const key = new RegExp(`(?<![A-Za-z0-9_])${keys[0]}(?![A-Za-z0-9_])`)
+      const binding = lines.slice(0, -1).filter((line) => key.test(line))
+      assert.equal(binding.length, 1, `${keys[0]} is bound ${binding.length} times`)
+      assert.match(turn.expect, /^[1-9]\d{0,4}$/)
+      const after = binding[0]!.slice(binding[0]!.search(key) + keys[0]!.length)
+      assert.equal(/\d+/.exec(after)?.[0], turn.expect, binding[0])
+      assert.match(question, /\b(?:digits|number|integer|value) (?:only|alone)\b/i, 'the question asks for the number alone')
+    }
   }
 })
 
@@ -94,6 +115,69 @@ test('every text written is billing prompt text: each line safe for every honest
   assert.equal(isBillingPromptText('the seller\'s answer'), false, 'an apostrophe before a letter')
   assert.equal(isBillingPromptText('a <|im_start|> token'), false, 'a control token opener')
   assert.equal(isBillingPromptText('tab\there'), false, 'a control character')
+})
+
+/** The substring of `length` characters found in the most of `texts`, and in how many (each text counted once). */
+function mostShared(texts: readonly string[], length: number): { substring: string; count: number } {
+  const seen = new Map<string, number>()
+  for (const text of texts) {
+    const own = new Set<string>()
+    for (let start = 0; start + length <= text.length; start += 1) own.add(text.slice(start, start + length))
+    for (const piece of own) seen.set(piece, (seen.get(piece) ?? 0) + 1)
+  }
+  let worst = { substring: '', count: 0 }
+  for (const [substring, count] of seen) if (count > worst.count) worst = { substring, count }
+  return worst
+}
+
+/** The punctuation a line is built of, letters, digits and spaces left out. */
+const skeleton = (line: string): string => line.replace(/[\p{L}\p{N}\s]+/gu, '')
+
+/** A system prompt's structure: the skeleton most of its lines share, its body's line shape. */
+function bodyShape(text: string): string {
+  const counts = new Map<string, number>()
+  for (const line of text.split('\n')) counts.set(skeleton(line), (counts.get(skeleton(line)) ?? 0) + 1)
+  return [...counts].sort((left, right) => right[1] - left[1])[0]![0]
+}
+
+test('billing system prompts and turns vary in framing and structure with no 24-character substring shared by more than two of fifty seeds', () => {
+  // Check ten independent 50-seed batches (500 distinct nonces), so the bound holds across the generator, not only one seed set.
+  const seenWorkspaces = new Set<number>()
+  for (let batch = 0; batch < 10; batch += 1) {
+    const nonces = Array.from({ length: 50 }, (_, index) => billingNonce(batch === 0 ? `diversity-${index + 1}` : `batch-${batch}-seed-${index + 1}`))
+    const systems = nonces.map((nonce) => systemPrompt(nonce))
+    const turns = nonces.map((nonce) => userTurn(nonce, 1 + (batch % 8)).text)
+    const longs = nonces.map((nonce) => longUserTurn(nonce, 1 + ((batch + 1) % 8)).text)
+    for (const nonce of nonces) seenWorkspaces.add(workspaceShapeOf(nonce))
+    for (const [kind, texts, low, high] of [['system', systems, 15_000, 20_000], ['turn', turns, 850, 1_400], ['long', longs, 2_600, 3_800]] as const) {
+      for (const text of texts) {
+        assert.equal(isBillingPromptText(text), true, `batch ${batch} ${kind}: ${text.slice(0, 80)}`)
+        assert.ok(text.length > low && text.length < high, `batch ${batch} ${kind} ${text.length}`)
+      }
+      // A wrapper every run sends is a fingerprint a seller can match to answer the check apart from its buyers.
+      const shared = mostShared(texts, 24)
+      assert.ok(shared.count <= 2, `batch ${batch} ${kind}: ${JSON.stringify(shared.substring)} is in ${shared.count} of 50`)
+    }
+    const openings = systems.map((text) => text.slice(0, 16))
+    const mostOpening = Math.max(...openings.map((opening) => openings.filter((other) => other === opening).length))
+    assert.ok(mostOpening <= 2, `batch ${batch}: one 16-character opening starts ${mostOpening} of 50 system prompts`)
+    const shapes = new Set(systems.map(bodyShape))
+    assert.ok(shapes.size >= 4, `batch ${batch}: the system prompts take ${shapes.size} body shape(s): ${[...shapes].join(' , ')}`)
+  }
+  assert.equal(seenWorkspaces.size, WORKSPACE_SHAPE_COUNT, 'all workspace shapes are reachable')
+})
+
+test('every workspace form, reply template and tool-result shape stays byte-pinned over 200 seeded prompts', () => {
+  // The rules fingerprint pins one prompt per workspace shape; this sweep catches edits to any single sub-format,
+  // syntax variant or reply template so compat hashes are never left stale by a narrow template edit.
+  const hash = createHash('sha256')
+  for (let index = 0; index < 200; index += 1) {
+    const nonce = billingNonce(`form-pin-${index}`)
+    hash.update(systemPrompt(nonce)).update('\0')
+    hash.update(userTurn(nonce, 1 + (index % 8)).text).update('\0')
+    hash.update(longUserTurn(nonce, 1 + (index % 8)).text).update('\0')
+  }
+  assert.equal(hash.digest('hex'), '09554ecfb87e0e6fba46dc5625240f746dd37ae00bceddc5a17bca8c953fab2d')
 })
 
 test('nonces and turn numbers are checked', () => {

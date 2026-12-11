@@ -663,15 +663,15 @@ const withBillingCache = (summary: BillingSummary): { cache?: BillingCacheReport
 
 /** The model's sellers whose billing check measured a cache, in the report's order; nothing when none did. */
 function renderBillingCacheTable(rows: readonly SellerAuditReportRow[]): string {
-  const measured = rows.filter((row) => row.cache)
+  const measured = rows.filter((row): row is SellerAuditReportRow & { cache: BillingCacheReportCells } => Boolean(row.cache))
   if (measured.length === 0) return ''
   const body = measured.map((row) => `<tr>
           <td>${escapeHtml(row.seller)}</td>
-          <td>${escapeHtml(row.cache!.protocol)}</td>
-          <td class="numeric">${escapeHtml(row.cache!.recognition)}</td>
-          <td class="numeric">${escapeHtml(row.cache!.editShare)}</td>
-          <td class="numeric">${escapeHtml(row.cache!.branch)}</td>
-          <td>${escapeHtml(row.cache!.verdict)}</td>
+          <td>${escapeHtml(row.cache.protocol)}</td>
+          <td class="numeric">${escapeHtml(row.cache.recognition)}</td>
+          <td class="numeric">${escapeHtml(row.cache.editShare)}</td>
+          <td class="numeric">${escapeHtml(row.cache.branch)}</td>
+          <td>${escapeHtml(row.cache.verdict)}</td>
         </tr>`).join('\n        ')
   return `<div class="probe-consensus">
     <h3>Cache recognition (billing check)</h3>

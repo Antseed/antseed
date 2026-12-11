@@ -70,11 +70,16 @@ export const INPUT_OVERHEAD_CHECK: RecordCheck<'inputOverhead'> = {
   forRun: () => ({ model, sellers, seller, reference, limiters, report }) => createInputOverheadScreen<KbfReferenceV1>({
     sellers,
     ...seller,
-    onUnbacked: (crowd, count) => report.warn(crowd.outvoted
-      ? `${model}: ${crowd.largestGroup} sellers sign about ${crowd.groupCount} input tokens for a text the reference counts as ${count}, `
-        + `and only ${crowd.agree} sign about the reference's count. The reference may not be the model they serve; such a seller is judged on the other tests.`
-      : `${model}: a seller bills more input than the reference counts, but none of the model's other sellers counts like the reference `
-        + `(${crowd.measured - 1} of ${crowd.counts.length - 1} could be read). Nothing backs the reference; such a seller is judged on the other tests.`),
+    onUnbacked: (crowd, count, includesAudited) => {
+      // The audited seller's own count is in the crowd only when it was over the line: the others are the rest.
+      const own = includesAudited ? 1 : 0
+      report.warn(crowd.outvoted
+        ? `${model}: ${crowd.largestGroup} sellers sign about ${crowd.groupCount} input tokens for a text the reference counts as ${count}, `
+          + `and only ${crowd.agree} sign about the reference's count. The reference may not be the model they serve; such a seller is judged on the other tests.`
+        : `${model}: ${includesAudited ? 'a seller bills more input than the reference counts' : 'a seller counts like the reference'}, `
+          + `but none of the model's other sellers counts like the reference (${crowd.measured - own} of ${crowd.counts.length - own} could be read). `
+          + 'Nothing backs the reference; such a seller is judged on the other tests.')
+    },
     reference: async (bank) => {
       const measured = await measureInputOverheadReference({
         ask: (contents, signal) => reference.inputTokens(bank, contents, { maxTokens: INPUT_OVERHEAD_RULE.maxTokens, signal, limiter: limiters.reference }),

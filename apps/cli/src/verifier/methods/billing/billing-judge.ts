@@ -27,7 +27,7 @@
 // is report and routing evidence only: it never makes the check flag and never keeps a SAME from standing.
 
 import { computeCostUsdc } from '@antseed/node'
-import { overTokenLine, withinTokenLine, type TokenTolerance } from '../shared/token-tolerance.js'
+import { largestSortedGroup, overTokenLine, withinTokenLine, type TokenTolerance } from '../shared/token-tolerance.js'
 
 // ── rule ──────────────────────────────────────────────────────────────────────────────────────────────────────────
 
@@ -565,14 +565,12 @@ export function binomialTail(n: number, k: number, p: number): number {
 export function referenceBacked(crowd: BillingCrowd | null, rule: BillingRule = BILLING_RULE): boolean {
   if (!crowd || !isCount(crowd.reference) || crowd.reference <= 0) return false
   const counts = crowd.counts.filter(isCount)
-  const near = (a: number, b: number) => withinLine(Math.min(a, b), Math.max(a, b), rule)
   const agree = counts.filter((count) => withinLine(count, crowd.reference, rule)).length
   if (agree < rule.corroboratingSellers) return false
-  const others = counts.filter((count) => !withinLine(count, crowd.reference, rule))
-  return !others.some((count) => {
-    const group = others.filter((other) => near(other, count)).length
-    return group >= rule.outvoteSellers && group > agree
-  })
+  // A group is counts whose lowest and highest agree: each within the line of the group's smallest.
+  const others = counts.filter((count) => !withinLine(count, crowd.reference, rule)).sort((left, right) => left - right)
+  const { size } = largestSortedGroup(others, (candidate, start) => withinLine(candidate, start, rule))
+  return !(size >= rule.outvoteSellers && size > agree)
 }
 
 // ── message-1 fixed prefix ────────────────────────────────────────────────────────────────────────────────────────
@@ -601,7 +599,7 @@ export interface FixedPrefixObservation {
  * prefix is allowed and no FIRST_CALL_READ is made) if (i) and (ii) both hold, or if the reference is not backed by the
  * crowd: a reference that read its own host's prompt cold says nothing about a prefix every session reads the same. With
  * no read above the threshold, a full-edit read billed as extra input is a prefix too, and otherwise the prefix is the
- * largest first-call read up to the threshold.
+ * largest fresh first-call or full-edit read up to the threshold.
  *
  * A full-edit call that was answered only on a retry is no observation (`fullEditRetried`): its read may be what its own
  * earlier try cached. Then (i) is unknown because of the retry, not because of the seller, and reads stable across
@@ -642,8 +640,11 @@ export function evaluateFixedPrefixExoneration(
   }
   if (!above.length) {
     const firstReads = input.firstCalls.map((observation) => Math.min(observation.read, threshold))
-    const largest = firstReads.length ? Math.max(...firstReads) : 0
-    // A full-edit read above the allowance that the call bills as extra input is a fixed prefix the first calls missed.
+    // A fresh full-edit read within the allowance is a host prefix too, even when every session opener missed it.
+    const withinAllowance = fullEdit && fullEdit.read <= threshold ? [fullEdit.read] : []
+    const largest = Math.max(0, ...firstReads, ...withinAllowance)
+    // A full-edit read above the allowance that the call bills as extra input is a fixed prefix the first calls missed;
+    // one it does not bill as extra input is credited nothing.
     if (fullEdit && fullEdit.read > threshold && covered(fullEdit) === true) {
       return { ...base, status: 'exonerated', honestFixedPrefix: fullEdit.read, coveredByExtraInput: true }
     }
@@ -1367,7 +1368,7 @@ function sampleRetriedCanary(retried: boolean): BillingCanaryInput {
 }
 
 const SAMPLE_LINES: ReadonlyArray<readonly [number, number]> = [[6_000, 6_000], [6_220, 6_000], [6_221, 6_000], [5_780, 6_000], [5_779, 6_000], [14_300, 14_000], [14_301, 14_000]]
-const SAMPLE_CROWDS: ReadonlyArray<ReadonlyArray<number | null>> = [[], [6_010], [null], [7_500, 7_510], [7_500, 7_510, 6_000], [7_500, 7_510, 7_505, 6_000, 6_020], [7_500]]
+const SAMPLE_CROWDS: ReadonlyArray<ReadonlyArray<number | null>> = [[], [6_010], [null], [7_500, 7_510], [7_500, 7_510, 6_000], [7_500, 7_510, 7_505, 6_000, 6_020], [7_500], [6_000, 6_000, 7_000, 7_220, 7_440]]
 const SAMPLE_TAILS: ReadonlyArray<readonly [number, number]> = [[8, 0], [8, 1], [8, 3], [8, 5], [8, 9], [14, 4]]
 const SAMPLE_COSTS: readonly bigint[] = [0n, 1n, 2_150n, 9_999_999n, 10_000_000n, 123_456_789n]
 const SAMPLE_PRICES: BillingCallPrices = { inputUsdPerMillion: 2, cachedInputUsdPerMillion: 0.2, outputUsdPerMillion: 10 }
@@ -1380,6 +1381,7 @@ const SAMPLE_OUTPUTS: ReadonlyArray<readonly [number, number | null, boolean, st
 const SAMPLE_REASONING_STATES: ReadonlyArray<readonly [boolean, boolean]> = [[false, false], [true, false], [true, true]]
 const SAMPLE_PREFIXES: ReadonlyArray<readonly [number[], number | null, number]> = [
   [[0, 0, 0], 0, 0], [[3_000, 3_000, 3_000], 3_000, 3_000], [[3_000, 3_000, 3_000], 3_000, 0], [[3_000, 0, 3_000], null, 3_000], [[5_500, 5_200, 6_100], 6_000, 0], [[2_000, 3_000], 3_000, 3_000],
+  [[0, 0, 0], 1_024, 0], [[0, 0, 0], 2_000, 0],
 ]
 
 function sampleUsage(totalInput: number, cachedRead: number, outputTokens: number): BillingCallUsage {

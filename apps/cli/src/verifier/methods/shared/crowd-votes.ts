@@ -10,6 +10,12 @@ export interface CrowdVoteCache<Vote> {
   rememberIfAbsent: (peer: string, pending: Promise<Vote>) => void
   /** Keeps `pending` as the peer's vote in place of any other: an ask sent for a crowd. */
   track: (peer: string, pending: Promise<Vote>) => void
+  /**
+   * The peer's vote for a crowd: the cached one when it is measured; after one that ended without a measure, a
+   * replacement another crowd already has out, or else one fresh ask. `waitForVote` bounds each wait (null: the time ran
+   * out, returned as is); `askAfresh` sends a new ask and tracks it.
+   */
+  resolve: (peer: string, waitForVote: (pending: Promise<Vote>) => Promise<Vote | null>, askAfresh: () => Promise<Vote>) => Promise<Vote | null>
 }
 
 /** A vote cache whose entries `isMeasured` keeps once they resolve; any other is dropped while it is still the entry. */
@@ -28,5 +34,16 @@ export function createCrowdVoteCache<Vote>(isMeasured: (vote: Vote) => boolean):
       if (!votes.has(peer)) keep(peer, pending)
     },
     track: keep,
+    resolve: async (peer, waitForVote, askAfresh) => {
+      const known = votes.get(peer)
+      if (!known) return askAfresh()
+      const vote = await waitForVote(known)
+      if (vote === null || isMeasured(vote)) return vote
+      // A shared ask that ended without a measure is asked again, once: a crowd that finds another's new ask for that
+      // seller already out waits for it.
+      const replacement = votes.get(peer)
+      if (replacement && replacement !== known) return waitForVote(replacement)
+      return askAfresh()
+    },
   }
 }

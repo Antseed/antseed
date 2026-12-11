@@ -1,4 +1,4 @@
-import { randomInt } from 'node:crypto'
+import { createHash, randomInt } from 'node:crypto'
 import { canonicalJsonStringify } from '@antseed/fingerprints'
 import { isSafeProbe } from '@antseed/node/payments'
 import type { AuditTaskLimiter } from '../../audit-concurrency.js'
@@ -8,17 +8,17 @@ import { isAuditedModelService, type AuditedModel } from '../shared/audited-mode
 import { createCrowdVoteCache } from '../shared/crowd-votes.js'
 import { runOffClock, type SellerClock } from '../shared/seller-clock.js'
 import type { SignedSellerRequestInput } from '../shared/signed-seller-request.js'
-import { overTokenLine, withinTokenLine } from '../shared/token-tolerance.js'
+import { largestSortedGroup, overTokenLine, withinTokenLine } from '../shared/token-tolerance.js'
 import {
   REFERENCE_ROUTE_AMBIGUOUS,
   REFERENCE_TIME_LIMIT_MS,
   CROWD_TIME_LIMIT_MS,
   fixedSequence,
-  generateTokenizerProbe,
   type TokenizerReferenceAsk,
   type TokenizerSellerRequestV1,
 } from '../tokens/tokenizer-precheck.js'
 import { askSignedInput, signedAsStored, signedFor, signedUsage } from '../tokens/signed-input.js'
+import { ORDINARY_DOCUMENT_SHAPES, ordinaryDocumentShape, writeOrdinaryDocument } from '../shared/ordinary-text.js'
 import { asError, peerComparisonKey, untilAbortedOr } from '../../utils.js'
 
 /**
@@ -38,10 +38,12 @@ import { asError, peerComparisonKey, untilAbortedOr } from '../../utils.js'
  * Every seller is asked a long text of the run's own (`generateInputOverheadText`, at least `textChars` characters),
  * measured once on the reference, up to `sellerAsks` times. Short texts never decide it: a seller can bill them honestly
  * and add its own tokens only to long inputs, which are what buyers send, and on a short text the line leaves little
- * room for an honest chat template. A seller within the line on any ask is clean. One within it on no ask and over it on
- * at least one is held against the model's other sellers (`inputOverheadCrowd`), like the pre-check: another seller must
- * count within the line of the reference, and no larger group of two or more may agree on another count. Then it is
- * inflated; otherwise nothing is decided.
+ * room for an honest chat template. A seller within the line on an ask, and one within it on no ask and over it on at
+ * least one, are both held against the model's other sellers (`inputOverheadCrowd`), like the pre-check: another seller
+ * must count within the line of the reference, and no larger group of two or more may agree on another count. Then the
+ * first is clean and the second inflated; otherwise nothing is decided. A seller within the line is held only to the
+ * others, so it never backs itself, and a clean result rests on the model's other sellers as well as on the reference.
+ * The model's only seller has nobody to ask: within the line, it is clean on its own count.
  *
  * A seller that only signs fewer tokens than the model counts, outside the line, is neither clean nor inflated: it does
  * not bill more than the buyer sent, so nothing is decided and the model's other sellers are not asked.
@@ -142,11 +144,15 @@ export interface InputOverheadBackerV1 {
 }
 
 /**
- * What the model's sellers signed for the long text in this run, next to the reference: asked when a seller is within
- * the line on no ask and over it on one, of the model's sellers the buyer would audit. No seller is named in `counts`.
+ * What the model's sellers signed for the long text in this run, next to the reference, of the model's sellers the buyer
+ * would audit: asked when a seller is within the line on no ask and over it on one (its own count included), and when a
+ * seller is within it on an ask while the model has other sellers (its own count left out). No seller is named in `counts`.
  */
 export interface InputOverheadCrowdV1 {
-  /** Each seller's signed count, this seller's included, in ascending order; null where none could be read. */
+  /**
+   * Each seller's signed count, in ascending order; null where none could be read. This seller's own is included when it
+   * was over the line, and left out when it was within it.
+   */
   counts: Array<number | null>
   measured: number
   /** Of those, the ones within the line of the reference. */
@@ -163,7 +169,7 @@ export interface InputOverheadCrowdV1 {
   backers: InputOverheadBackerV1[]
   /**
    * Every other seller measured off the reference, with the request it signed: its count can outvote the backers, so it
-   * is held to its signed answer too. The audited seller's own count is its first ask (`InputOverheadV1.seller`).
+   * is held to its signed answer too. The audited seller's own count, when held, is its first ask (`InputOverheadV1.seller`).
    */
   others: InputOverheadBackerV1[]
 }
@@ -178,7 +184,10 @@ export interface InputOverheadV1 {
   reference: InputOverheadReferenceV1
   /** The seller's asks of the long text, in order. */
   seller: TokenizerSellerRequestV1[]
-  /** Set when the seller was within the line on no ask and over it on one: what the model's sellers signed. */
+  /**
+   * What the model's sellers signed: set when the seller was within the line on no ask and over it on one, and when it was
+   * within the line on an ask while the model has other sellers.
+   */
   crowd?: InputOverheadCrowdV1
   /** Set instead of `crowd` when the crowd was asked but ended without a tally: the requests already sent, which were paid. */
   crowdRequests?: PaidRequest[]
@@ -209,23 +218,24 @@ export function referenceCount(
 /** A random integer in [0, max). */
 type RandomInt = (max: number) => number
 
-const TEXT_OPENER = 'Below are my notes from the past weeks. Read them, then answer the question at the end.'
-const TEXT_ASK = ' Question: how many notes are there? Reply with one number only.'
-
 /**
- * A fresh long text for one run and model, written locally so it costs nothing and no seller has seen it: an opener,
- * the pre-check's probe sentences (`generateTokenizerProbe`) until it is at least `textChars` characters long, and a
- * short question. Every sentence is one the probe guard accepts.
+ * A fresh long text for one run and model, written locally so it costs nothing and no seller has seen it: an ordinary
+ * document of one of several shapes (notes, a memo, a log, a table, a narrative, a checklist, a thread, an inventory
+ * sheet, a run schedule), with its target length drawn from `textChars` to 1.5 times `textChars` characters and a
+ * varied closing (`writeOrdinaryDocument`). No opening, closing or line is fixed text a seller could match to tell the
+ * check apart from a buyer's request. Every line is one the probe guard accepts.
  */
 export function generateInputOverheadText(random: RandomInt = randomInt, rule: InputOverheadRule = INPUT_OVERHEAD_RULE): string {
-  let notes = ''
-  while (TEXT_OPENER.length + notes.length + TEXT_ASK.length < rule.textChars) notes += generateTokenizerProbe(random).b
-  return `${TEXT_OPENER}${notes}${TEXT_ASK}`
+  return writeOrdinaryDocument(random, rule.textChars)
 }
 
-/** Whether a stored long text is one the rule asks: long enough, and accepted whole by the probe guard. */
+/**
+ * Whether a stored long text is one the rule asks: long enough, and every line of it non-empty and accepted by the
+ * probe guard. A text of one line, as earlier runs wrote, is one such line.
+ */
 export function isInputOverheadText(text: unknown, rule: InputOverheadRule = INPUT_OVERHEAD_RULE): text is string {
-  return typeof text === 'string' && text.length >= rule.textChars && isSafeProbe(` ${text}`)
+  if (typeof text !== 'string' || text.length < rule.textChars) return false
+  return text.split('\n').every((line) => line.length > 0 && isSafeProbe(` ${line}`))
 }
 
 /**
@@ -283,13 +293,7 @@ export function inputOverheadCrowd(
 ): InputOverheadCrowdV1 {
   const measured = counts.filter((count): count is number => typeof count === 'number').sort((left, right) => left - right)
   const off = measured.filter((count) => !withinLine(count, reference, rule))
-  let largestGroup = 0
-  let groupCount: number | null = null
-  for (let start = 0, end = 0; start < off.length; start += 1) {
-    end = Math.max(end, start)
-    while (end < off.length && withinLine(off[end]!, off[start]!, rule)) end += 1
-    if (end - start > largestGroup) [largestGroup, groupCount] = [end - start, off[start]!]
-  }
+  const { size: largestGroup, first: groupCount } = largestSortedGroup(off, (candidate, start) => withinLine(candidate, start, rule))
   const agree = measured.length - off.length
   return {
     counts: [...measured, ...new Array<null>(counts.length - measured.length).fill(null)],
@@ -302,11 +306,16 @@ export function inputOverheadCrowd(
   }
 }
 
-/** Why a seller over the line, and within it on no ask, is not inflated; null when the crowd backs the reference. */
+/**
+ * Why the crowd does not back the reference, so a seller over the line is not inflated, or one within it not clean; null
+ * when it backs it. `includesAudited`: the audited seller's own count is in the crowd (a seller over the line); a seller
+ * within the line is held only to the model's other sellers.
+ */
 export function inputOverheadCrowdObjection(
   crowd: InputOverheadCrowdV1 | undefined,
   reference: number | null,
   rule: InputOverheadRule = INPUT_OVERHEAD_RULE,
+  includesAudited = true,
 ): string | null {
   if (!crowd) return 'the model\'s other sellers were not asked, so nothing backs the reference'
   if (crowd.outvoted) {
@@ -315,7 +324,7 @@ export function inputOverheadCrowdObjection(
   }
   if (!crowd.corroborated) {
     return `no other seller of the model counted the long text within the line of the reference's ${reference} tokens in this run `
-      + `(${crowd.measured} of ${crowd.counts.length} could be read, this one included), so nothing backs the reference`
+      + `(${crowd.measured} of ${crowd.counts.length} could be read${includesAudited ? ', this one included' : ''}), so nothing backs the reference`
   }
   return crowd.agree >= rule.corroboratingSellers ? null : 'the stored crowd does not back the reference'
 }
@@ -366,14 +375,23 @@ type SellerAskInput = Omit<SignedSellerRequestInput, 'onSend'>
 
 /**
  * One seller's check: the long text asked until an ask is within the line or cannot be read, `sellerAsks` times at
- * most; then, when no ask was within the line and one was over it, the crowd. Never rejects.
+ * most; then the crowd, when no ask was within the line and one was over it, or when an ask was within it and the model
+ * has other sellers (`requireCrowdForClean`). Never rejects.
  */
 export async function runInputOverhead(input: SellerAskInput & {
   /** The run's long text with the reference's count. */
   reference: () => Promise<InputOverheadReferenceV1>
   rule?: InputOverheadRule
-  /** What the model's sellers sign for the long text, this seller's own first count included. */
-  crowd?: (own: TokenizerSellerRequestV1, reference: InputOverheadReferenceV1) => Promise<InputOverheadCrowdV1>
+  /**
+   * What the model's sellers sign for the long text: for a seller over the line (`over`) its own first count included,
+   * for one within it (`clean`) only the model's other sellers.
+   */
+  crowd?: (own: TokenizerSellerRequestV1, reference: InputOverheadReferenceV1, decision: 'over' | 'clean') => Promise<InputOverheadCrowdV1>
+  /**
+   * The model has other sellers, so a seller within the line is clean only when they back the reference too. Without
+   * them, a seller within the line is clean on its own count.
+   */
+  requireCrowdForClean?: boolean
   /**
    * Told of the seller's first long-text ask as it leaves, before it is answered: its count is the seller's vote for
    * others, so a crowd that needs it waits for it instead of asking the seller again.
@@ -400,15 +418,18 @@ export async function runInputOverhead(input: SellerAskInput & {
     const unread = seller[seller.length - 1]!
     return done('inconclusive', `the seller's signed input tokens could not be read: ${unread.failureReason ?? 'no signed usage'}`)
   }
-  if (judged.decision === 'clean') return done('clean', null)
   if (judged.decision === 'under') return done('inconclusive', 'the seller signed fewer input tokens than the model counts, outside the line')
-  // Over the line on an ask, within it on none. The reference may still be the one that is off: the model's other sellers say.
+  // Within the line with no other seller of the model to ask: clean on its own count.
+  if (judged.decision === 'clean' && !(input.requireCrowdForClean && input.crowd)) return done('clean', null)
+  // Over the line on an ask and within it on none, or within it while the model has other sellers. The reference may
+  // still be the one that is off, or a seller may count audit texts apart from its buyers': the model's other sellers say.
+  const decision = judged.decision
   let crowd: InputOverheadCrowdV1 | undefined
   let unfinished: { reason: string; requests: PaidRequest[] } | null = null
   try {
     // The crowd runs on its own time limit; waiting for other sellers is no time of this seller's audit.
     const ask = input.crowd
-    if (ask) crowd = await runOffClock(input.clock, () => ask(seller[0]!, reference))
+    if (ask) crowd = await runOffClock(input.clock, () => ask(seller[0]!, reference, decision))
   } catch (error) {
     unfinished = { reason: asError(error).message, requests: error instanceof InputOverheadCrowdIncomplete ? error.requests : [] }
   }
@@ -416,8 +437,9 @@ export async function runInputOverhead(input: SellerAskInput & {
   const ended = (reason: string): InputOverheadV1 => ({ ...done('inconclusive', reason), ...(paid.length > 0 ? { crowdRequests: paid } : {}) })
   if (stop?.aborted) return ended('the audit was stopped while the model\'s other sellers were asked')
   if (unfinished) return ended(unfinished.reason)
-  const objection = inputOverheadCrowdObjection(crowd, count, rule)
-  return { ...done(objection === null ? 'inflated' : 'inconclusive', objection), ...(crowd ? { crowd } : {}) }
+  const objection = inputOverheadCrowdObjection(crowd, count, rule, decision === 'over')
+  const backed: InputOverheadOutcome = decision === 'over' ? 'inflated' : 'clean'
+  return { ...done(objection === null ? backed : 'inconclusive', objection), ...(crowd ? { crowd } : {}) }
 }
 
 /** A seller this check asks. */
@@ -453,8 +475,11 @@ export function createInputOverheadScreen<Settings>(input: {
   requestTimeoutMs?: number
   fetchFn?: typeof fetch
   crowdTimeLimitMs?: number
-  /** Told once when a seller over the line is not inflated because the model's sellers do not back the reference. */
-  onUnbacked?: (crowd: InputOverheadCrowdV1, reference: number) => void
+  /**
+   * Told once when the model's sellers do not back the reference, so a seller over the line is not inflated or one within
+   * it not clean. `includesAudited`: the crowd holds the audited seller's own count (a seller over the line).
+   */
+  onUnbacked?: (crowd: InputOverheadCrowdV1, reference: number, includesAudited: boolean) => void
 }): InputOverheadScreen<Settings> {
   const rule = input.rule ?? INPUT_OVERHEAD_RULE
   const key = (seller: Pick<InputOverheadSeller, 'peerId'>): string => peerComparisonKey(seller.peerId)
@@ -478,7 +503,7 @@ export function createInputOverheadScreen<Settings>(input: {
     async check(seller, settings, clock) {
       if (!peers.has(key(seller))) peers.set(key(seller), seller)
       const own = clock ? { clock, signal: clock.signal } : {}
-      const crowd = async (ownRequest: TokenizerSellerRequestV1, measured: InputOverheadReferenceV1): Promise<InputOverheadCrowdV1> => {
+      const crowd = async (ownRequest: TokenizerSellerRequestV1, measured: InputOverheadReferenceV1, decision: 'over' | 'clean'): Promise<InputOverheadCrowdV1> => {
         const timeLimitMs = input.crowdTimeLimitMs ?? CROWD_TIME_LIMIT_MS
         const limit = AbortSignal.any([AbortSignal.timeout(timeLimitMs), ...(clock ? [clock.signal] : [])])
         const requests: PaidRequest[] = []
@@ -507,18 +532,12 @@ export function createInputOverheadScreen<Settings>(input: {
           if (request && dispatched > 0) requests.push({ requestCount: dispatched, attemptCosts: [...request.attemptCosts] })
           return vote ?? { seller: other, request: null }
         }
-        const collected = await Promise.all([...peers].map(async ([peer, other]): Promise<Vote> => {
+        // A seller over the line votes with its own first ask; one within it never backs itself: only the others vote.
+        const targets = decision === 'over' ? [...peers] : [...peers].filter(([peer]) => peer !== key(seller))
+        const collected = await Promise.all(targets.map(async ([peer, other]): Promise<Vote> => {
           if (peer === key(seller)) return { seller, request: ownRequest }
-          const known = votes.get(peer)
-          if (!known) return askAfresh(peer, other)
-          const vote = await inTime(known)
-          if (vote === null) return { seller: other, request: null }
-          if (measuredVote(vote)) return vote
-          // A shared ask that ended without a measure is asked again, once: a crowd that finds another's new ask for
-          // that seller already out waits for it.
-          const replacement = votes.get(peer)
-          if (replacement && replacement !== known) return (await inTime(replacement)) ?? { seller: other, request: null }
-          return askAfresh(peer, other)
+          // A shared ask that ended without a measure is asked again, once.
+          return (await votes.resolve(peer, inTime, () => askAfresh(peer, other))) ?? { seller: other, request: null }
         }))
         if (pending) {
           throw new InputOverheadCrowdIncomplete(`not every other seller of the model answered within ${timeLimitMs}ms, `
@@ -533,20 +552,24 @@ export function createInputOverheadScreen<Settings>(input: {
         const others = voters.filter((vote) => !withinLine(vote.request!.signedInputTokens!, count, rule)).map(stored)
         return inputOverheadCrowd(collected.map((vote) => vote.request?.signedInputTokens ?? null), count, rule, requests, backers, others)
       }
+      const hasOtherSellers = [...peers.keys()].some((peer) => peer !== key(seller))
       const record = await runInputOverhead({
         ...askInput(seller, own),
         rule,
         reference: () => ready(settings),
         crowd,
+        requireCrowdForClean: hasOtherSellers,
         // This seller's first long-text ask is its vote for the others, unless one is known already: published as it
         // leaves, so a crowd that needs it meanwhile waits for it instead of asking the seller again.
         onFirstAsk: (pending) => {
           votes.rememberIfAbsent(key(seller), pending.then((request) => ({ seller, request }), () => ({ seller, request: null })))
         },
       })
-      if (record.crowd && record.outcome !== 'inflated' && !told) {
+      if (record.crowd && record.outcome === 'inconclusive' && !told) {
         told = true
-        input.onUnbacked?.(record.crowd, record.reference.count!)
+        // A crowd for a seller within the line on an ask left that seller out; one for a seller over the line holds it.
+        const within = record.seller.some((ask) => ask.signedInputTokens !== null && withinLine(ask.signedInputTokens, record.reference.count!, rule))
+        input.onUnbacked?.(record.crowd, record.reference.count!, !within)
       }
       return record
     },
@@ -558,7 +581,9 @@ export function createInputOverheadScreen<Settings>(input: {
 /** Every request the check paid for, in order: the seller's, then those it sent to the model's other sellers. */
 export function inputOverheadPaidRequests(record: InputOverheadV1): PaidRequest[] {
   return [
-    ...record.seller.map((request) => ({ requestCount: request.requestIds.length, attemptCosts: request.attemptCosts })),
+    // An ask stopped before it left the limiter stays in the record, to say why it is inconclusive, but cost nothing.
+    ...record.seller.filter((request) => request.requestIds.length > 0)
+      .map((request) => ({ requestCount: request.requestIds.length, attemptCosts: request.attemptCosts })),
     ...(record.crowd?.requests ?? record.crowdRequests ?? []),
   ]
 }
@@ -663,25 +688,37 @@ export function validateInputOverhead(
   const judged = count === null ? null : judgeInputOverheadAsks(record.seller.map((request) => request.signedInputTokens), count, rule)
   if (judged && judged.used < record.seller.length) throw new Error('input overhead check asked the seller after the check had ended')
   if (judged?.decision === 'ask-again') throw new Error('input overhead check asked the seller fewer times than the rule asks')
-  let outcome: InputOverheadOutcome = judged?.decision === 'clean' ? 'clean' : 'inconclusive'
-  // Within the line on no ask and over it on one: only then is the crowd asked.
-  const needsCrowd = judged?.decision === 'over'
-  if (record.crowdRequests && (record.crowd || !needsCrowd || record.outcome !== 'inconclusive')) {
+  const decision = judged?.decision
+  // The crowd is asked for a seller over the line on an ask and within it on none, and for one within it on an ask when
+  // the model has other sellers. A crowd for a seller within the line leaves that seller out: it never backs itself.
+  const asksCrowd = decision === 'over' || decision === 'clean'
+  const includesAudited = decision === 'over'
+  if (record.crowdRequests && (record.crowd || !asksCrowd || record.outcome !== 'inconclusive')) {
     throw new Error('input overhead check stores the requests of a crowd it does not leave undecided')
   }
   if (record.crowd) {
-    if (!needsCrowd) throw new Error('input overhead check stores a crowd for a seller that was not over the line, or was within it on an ask')
+    if (!asksCrowd) throw new Error('input overhead check stores a crowd for a seller that was neither over the line nor within it on an ask')
     const crowd = record.crowd
     if (!Array.isArray(crowd.counts) || !Array.isArray(crowd.backers) || !Array.isArray(crowd.others) || !Array.isArray(crowd.requests)) {
       throw new Error('input overhead check crowd is not well formed')
     }
     const tallied = inputOverheadCrowd(crowd.counts, count!, rule, crowd.requests, crowd.backers, crowd.others)
     if (canonicalJsonStringify(tallied) !== canonicalJsonStringify(crowd)) throw new Error('input overhead check crowd does not follow from its counts')
-    if (!crowd.counts.includes(record.seller[0]!.signedInputTokens)) throw new Error('input overhead check crowd leaves out the seller\'s own count')
+    const own = includesAudited ? record.seller[0]!.signedInputTokens! : null
+    if (own !== null && !crowd.counts.includes(own)) throw new Error('input overhead check crowd leaves out the seller\'s own count')
     const audited: AuditedModel = { ...(context.model !== undefined ? { model: context.model } : {}), service: context.auditedService }
-    validateVoters(crowd, record.seller[0]!.signedInputTokens!, reference.text, count!, rule, new Set(requestIds), context.auditedPeerId, audited)
+    validateVoters(crowd, own, reference.text, count!, rule, new Set(requestIds), context.auditedPeerId, audited)
   }
-  if (needsCrowd) outcome = inputOverheadCrowdObjection(record.crowd, count, rule) === null ? 'inflated' : 'inconclusive'
+  let outcome: InputOverheadOutcome = 'inconclusive'
+  if (decision === 'over') {
+    outcome = inputOverheadCrowdObjection(record.crowd, count, rule, true) === null ? 'inflated' : 'inconclusive'
+  } else if (decision === 'clean') {
+    if (record.crowd) outcome = inputOverheadCrowdObjection(record.crowd, count, rule, false) === null ? 'clean' : 'inconclusive'
+    else if (record.crowdRequests) outcome = 'inconclusive'
+    // Without a crowd: the model's only seller is clean on its own count, and a crowd that was stopped or ran out of
+    // time before it sent a request leaves it undecided.
+    else outcome = record.outcome === 'inconclusive' ? 'inconclusive' : 'clean'
+  }
   fail(outcome)
 }
 
@@ -692,7 +729,8 @@ export function validateInputOverhead(
  */
 function validateVoters(
   crowd: InputOverheadCrowdV1,
-  own: number,
+  /** The audited seller's own count when the crowd holds it (a seller over the line); null when it is left out. */
+  own: number | null,
   text: string,
   count: number,
   rule: InputOverheadRule,
@@ -701,11 +739,11 @@ function validateVoters(
   audited: AuditedModel,
 ): void {
   if (crowd.backers.length !== crowd.agree) throw new Error(`input overhead check crowd counts ${crowd.agree} seller(s) within the line but holds the signed answers of ${crowd.backers.length}`)
-  // The audited seller's own count is off the line (it is over it), so every other count off it is another seller's.
-  const off = crowd.measured - crowd.agree - 1
+  // The audited seller's own count, when held, is off the line (it is over it), so every other count off it is another seller's.
+  const off = crowd.measured - crowd.agree - (own === null ? 0 : 1)
   if (crowd.others.length !== off) throw new Error(`input overhead check crowd counts ${off} other seller(s) off the line but holds the signed answers of ${crowd.others.length}`)
   const peers = new Set(auditedPeerId ? [peerComparisonKey(auditedPeerId)] : [])
-  const verified: number[] = [own]
+  const verified: number[] = own === null ? [] : [own]
   const check = (voter: InputOverheadBackerV1, where: string, within: boolean): void => {
     if (!voter || typeof voter.peerId !== 'string' || peers.has(peerComparisonKey(voter.peerId))) throw new Error(`${where} is the audited seller or another seller of the crowd`)
     peers.add(peerComparisonKey(voter.peerId))
@@ -750,14 +788,30 @@ export function isInputOverheadRecord(value: unknown): value is InputOverheadV1 
 
 // ── rules fingerprint ────────────────────────────────────────────────────────────────────────────
 
+/** One deterministic integer seed for each document shape (0 to `ORDINARY_DOCUMENT_SHAPES` - 1), in shape order. */
+function documentShapeSeeds(): number[] {
+  const byShape = new Map<number, number>()
+  for (let seed = 1; byShape.size < ORDINARY_DOCUMENT_SHAPES && seed < 1_000; seed += 1) {
+    const shape = ordinaryDocumentShape(fixedSequence(seed))
+    if (!byShape.has(shape)) byShape.set(shape, seed)
+  }
+  return Array.from({ length: ORDINARY_DOCUMENT_SHAPES }, (_, shape) => byShape.get(shape)!)
+}
+
 /**
  * The check's block of the rules fingerprint (`RecordCheck.fingerprint`): its rule, a long text written from a fixed
- * sequence, and what the line on both sides, the reference's count and the crowd give for fixed inputs.
+ * sequence plus hashes of every document shape, and what the line on both sides, the reference's count and the crowd
+ * give for fixed inputs.
  */
 export function inputOverheadFingerprint(): Record<string, unknown> {
   return {
     rule: INPUT_OVERHEAD_RULE,
     text: generateInputOverheadText(fixedSequence(1)),
+    // Every document shape's length and SHA-256, so editing any shape or length spread moves the compat rules hash.
+    sampleTexts: documentShapeSeeds().map((seed) => {
+      const sample = generateInputOverheadText(fixedSequence(seed))
+      return [ordinaryDocumentShape(fixedSequence(seed)), seed, sample.length, createHash('sha256').update(sample).digest('hex')]
+    }),
     // Signed count, reference count: around the line on both sides, on a short text and on a long one.
     overLine: SAMPLE_LINES.map(([signed, reference]) => overLine(signed, reference)),
     withinLine: SAMPLE_LINES.map(([signed, reference]) => withinLine(signed, reference)),

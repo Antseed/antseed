@@ -14,6 +14,7 @@ import type { ResponseAuthReader } from '../../response-auth-reader.js'
 import { runOffClock, type SellerClock } from '../shared/seller-clock.js'
 import { SIGNED_REQUEST_TRIES, type SignedSellerRequestInput, type SignedSellerRequestV1 } from '../shared/signed-seller-request.js'
 import { createCrowdVoteCache } from '../shared/crowd-votes.js'
+import { largestSortedGroup } from '../shared/token-tolerance.js'
 import { asError, peerComparisonKey, untilAbortedOr } from '../../utils.js'
 import { askSignedInput, signedAsStored, signedFor, signedUsage } from './signed-input.js'
 
@@ -385,12 +386,7 @@ export function tokenizerCrowd(
 ): TokenizerCrowdV1 {
   const measured = sellerDeltas.filter((delta): delta is number => delta !== null).sort((left, right) => left - right)
   const off = measured.filter((delta) => Math.abs(delta - reference) > rule.toleranceTokens)
-  let largestGroup = 0
-  let groupDelta: number | null = null
-  for (let start = 0, end = 0; start < off.length; start += 1) {
-    while (end < off.length && off[end]! - off[start]! <= rule.toleranceTokens) end += 1
-    if (end - start > largestGroup) [largestGroup, groupDelta] = [end - start, off[start]!]
-  }
+  const { size: largestGroup, first: groupDelta } = largestSortedGroup(off, (candidate, start) => candidate - start <= rule.toleranceTokens)
   const agree = measured.length - off.length
   return {
     deltas: [...measured, ...new Array<null>(sellerDeltas.length - measured.length).fill(null)],
@@ -802,16 +798,8 @@ export function createTokenizerPrecheckScreen<Settings>(input: {
         const collected = await Promise.all([...peers].map(async ([peer, other]): Promise<Vote> => {
           // In its own crowd a seller votes with its own first ask, the one its record holds.
           if (peer === key(seller)) return { seller, ask: ownAsk }
-          const known = votes.get(peer)
-          if (!known) return askAfresh(peer, other)
-          const vote = await inTime(known)
-          if (vote === null) return { seller: other, ask: null }
-          if (tokenizerVote(vote.ask, rule) !== null) return vote
-          // A shared ask that ended without a measure (it failed, or another check stopped it) is asked again, once:
-          // a check that finds another's new ask for that seller already out waits for it.
-          const replacement = votes.get(peer)
-          if (replacement && replacement !== known) return (await inTime(replacement)) ?? { seller: other, ask: null }
-          return askAfresh(peer, other)
+          // A shared ask that ended without a measure (it failed, or another check stopped it) is asked again, once.
+          return (await votes.resolve(peer, inTime, () => askAfresh(peer, other))) ?? { seller: other, ask: null }
         }))
         if (pending) {
           throw new TokenizerCrowdIncomplete(`not every other seller of the model answered within ${timeLimitMs}ms, `

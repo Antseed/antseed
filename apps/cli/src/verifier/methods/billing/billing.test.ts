@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict'
-import { randomUUID } from 'node:crypto'
+import { createHash, randomUUID } from 'node:crypto'
 import test from 'node:test'
 import { KBF_THINKING_PREFILL, computeReferenceId, type KbfReferenceV1 } from '@antseed/fingerprints'
 import { ConcurrencyLimiter } from '../../audit-concurrency.js'
@@ -10,11 +10,14 @@ import type { RequestSpendReader } from '../../spend-reader.js'
 import type { SellerClock } from '../shared/seller-clock.js'
 import { totalClock } from '../shared/seller-clock.test-support.js'
 import { BILLING_RULE, fairUsageMicroUsd, judgeBillingCanary, maxAcceptableClaimMicroUsd } from './billing-judge.js'
+import { NONCE_PREFIX_MAX_CHARS, WORKSPACE_SHAPE_COUNT } from './billing-prompts.js'
 import { readBillingExchange, readSignedBillingUsage } from './billing-usage.js'
 import {
   BILLING_SESSIONS,
+  billingCacheKey,
   billingCallRequest,
   billingCanaryInput,
+  billingCost,
   billingFingerprint,
   billingPaidRequests,
   billingReferencePlan,
@@ -135,10 +138,15 @@ test('the skeleton plans two growing sessions of eight calls and the seven-call 
   assert.notEqual(edit[3]!.view.turns[1]!.user, edit[2]!.view.turns[1]!.user)
   assert.ok(edit[3]!.edit!.kept > 0.5 && edit[3]!.edit!.kept < 1)
   assert.notEqual(edit[4]!.view.system, edit[1]!.view.system)
-  assert.ok(edit[4]!.view.system.startsWith('Session fedcba9876543210.'))
+  // The system edit keeps the nonce in front: it leads line 1 within its first `NONCE_PREFIX_MAX_CHARS` characters.
+  const leads = (system: string) => { const at = system.split('\n', 1)[0]!.indexOf('fedcba9876543210'); return at >= 0 && at <= NONCE_PREFIX_MAX_CHARS }
+  assert.ok(leads(edit[4]!.view.system), edit[4]!.view.system.slice(0, 40))
   assert.equal(edit[5]!.edit!.kept, 0)
-  // Every session leads with its own nonce at character 0.
-  assert.ok(plans[0]![0]!.view.system.startsWith('Session fedcba9876543210. '))
+  // Every session leads with its own nonce, in place of the skeleton's, and the skeleton's is gone.
+  for (const calls of plans) {
+    assert.ok(leads(calls[0]!.view.system), calls[0]!.view.system.slice(0, 40))
+    assert.ok(!calls[0]!.view.system.includes('0123456789abcdef'))
+  }
   // The reference plan holds every ask once.
   const plan = billingReferencePlan(skeleton)
   assert.equal(new Set(plan.asks.map((ask) => ask.key)).size, plan.asks.length)
@@ -171,7 +179,16 @@ test('a Responses seller is probed on /v1/responses with store false and a cache
   const sent = proxy.requests.filter((request) => request.peerId === peerId)
   assert.ok(sent.every((request) => request.path === '/v1/responses'))
   assert.equal(sent[0]!.body['store'], false)
-  assert.match(String(sent[0]!.body['prompt_cache_key']), /^canary-[0-9a-f]{16}$/)
+  // An opaque key derived from both the session's secret salt (never sent on the wire) and its nonce: a seller cannot
+  // recompute it from the wire nonce to recognise the check, while validateBilling rebuilds it from the stored salt.
+  const sentKey = String(sent[0]!.body['prompt_cache_key'])
+  const firstSession = record.sessions[0]!
+  assert.match(sentKey, /^[0-9a-f]{24}$/)
+  assert.equal(sentKey, billingCacheKey(firstSession.nonce, firstSession.requestIdSalt))
+  assert.notEqual(sentKey, createHash('sha256').update(`billing-cache-key-${firstSession.nonce}`).digest('hex').slice(0, 24))
+  assert.equal(billingCacheKey('fedcba9876543210', '00112233445566778899aabbccddeeff'), billingCacheKey('fedcba9876543210', '00112233445566778899aabbccddeeff'))
+  assert.notEqual(billingCacheKey('fedcba9876543210', '00112233445566778899aabbccddeeff'), billingCacheKey('0123456789abcdef', '00112233445566778899aabbccddeeff'))
+  assert.notEqual(billingCacheKey('fedcba9876543210', '00112233445566778899aabbccddeeff'), billingCacheKey('fedcba9876543210', 'ffeeddccbbaa99887766554433221100'))
   assert.ok((sent[0]!.body['max_output_tokens'] as number) >= 256)
   assert.equal(record.variant, 'responses+key')
   assert.equal(record.outcome, 'clean', record.reason ?? '')
@@ -183,6 +200,10 @@ test('a Responses seller is probed on /v1/responses with store false and a cache
   assert.equal(warm.usage!.cachedRead, previous.usage!.totalInput - 3)
   assert.ok(record.judgement!.cache.h! >= 0.9)
   validateAudited(stored(record), { auditedPeerId: peerId })
+  // Tampering the session secret changes the expected prompt_cache_key and fails signed-request validation.
+  const wrongSalt = stored(record)
+  wrongSalt.sessions[0]!.requestIdSalt = firstSession.requestIdSalt.startsWith('0') ? `1${firstSession.requestIdSalt.slice(1)}` : `0${firstSession.requestIdSalt.slice(1)}`
+  assert.throws(() => validateAudited(wrongSalt, { auditedPeerId: peerId }), /not the call's request|attempt schedule/)
 })
 
 test('a Chat-only Claude seller is sent breakpoints, and one that refuses them with HTTP 400 is asked again without them, clean', async () => {
@@ -337,6 +358,13 @@ test('a stored record keeps its shape, and the fingerprint is stable JSON with t
   assert.deepEqual(fingerprint['rule'], BILLING_RULE)
   assert.equal(JSON.stringify(fingerprint), JSON.stringify(billingFingerprint()))
   assert.ok(fingerprint['judge'])
+  const shapes = fingerprint['workspaceShapes'] as Array<[number, string, string]>
+  assert.equal(shapes.length, WORKSPACE_SHAPE_COUNT)
+  assert.deepEqual(shapes.map(([shape]) => shape), Array.from({ length: WORKSPACE_SHAPE_COUNT }, (_, shape) => shape))
+  assert.equal(new Set(shapes.map(([, , hash]) => hash)).size, WORKSPACE_SHAPE_COUNT)
+  const keys = fingerprint['cacheKey'] as string[]
+  assert.equal(keys.length, 2)
+  assert.notEqual(keys[0], keys[1])
   assert.deepEqual(fingerprint['variants'], ['messages+cc', 'messages+cc', 'chat', 'responses+key', 'chat+cc', 'chat', 'chat'])
   // Only a level other than none, or nothing suppressed (bare-expanded), leaves reasoning on.
   assert.deepEqual(fingerprint['reasoningOn'], [
@@ -1350,6 +1378,67 @@ test('the spend of calls a free seller answered is never waited for', async () =
   validateAudited(stored(record), { auditedPeerId: peerId })
 })
 
+test('a paid route whose per-request estimate rounds to zero still reads and reports a positive signed channel step, while free-allowance and zero-priced routes skip lookup', async () => {
+  /** The buyer proxy's answers with `headers` set on every 200. */
+  const routed = (headers: Record<string, string>) => (proxy: ReturnType<typeof mockBuyerProxy>) => (async (url: string | URL | Request, init?: RequestInit) => {
+    const answer = await proxy.fetchFn(url, init)
+    const out = new Headers(answer.headers)
+    if (answer.status === 200) for (const [name, value] of Object.entries(headers)) out.set(name, value)
+    return new Response(await answer.arrayBuffer(), { status: answer.status, headers: out })
+  }) as typeof fetch
+  /** A spend feed in which the buyer signed a step of 500 micro-USDC for every request. */
+  const steps = () => {
+    let asked = 0
+    return { asked: () => asked, reader: (): RequestSpendReader => ({ async waitForSpend() { asked += 1; return 500n }, close() {} }) }
+  }
+  const answeredCalls = (record: BillingV1) => record.sessions.flatMap((session) => session.calls).filter((call) => call.usage !== null)
+
+  // A paid route: the per-request estimate the proxy shows rounds to 0, but the buyer signed a step for each call.
+  const rounded = steps()
+  const paid = await audit({ behaviour: MESSAGES }, { fetch: routed({ 'x-antseed-estimated-cost-usd': '0' }), spend: rounded.reader })
+  assert.ok(answeredCalls(paid.record).length > 0)
+  assert.ok(rounded.asked() > 0, 'the signed step of a paid call was never read')
+  assert.ok(answeredCalls(paid.record).every((call) => call.paidMicroUsd === '500'), JSON.stringify(answeredCalls(paid.record).map((call) => call.paidMicroUsd)))
+
+  // The seller's free allowance covered every call: the buyer signs nothing, so nothing is waited for.
+  const covered = steps()
+  const allowance = await audit({ behaviour: MESSAGES }, {
+    fetch: routed({ 'x-antseed-estimated-cost-usd': '0', 'x-antseed-free-tier': 'covered' }), spend: covered.reader,
+  })
+  assert.equal(covered.asked(), 0, 'the spend of a call the free allowance covered was waited for')
+  assert.ok(answeredCalls(allowance.record).every((call) => call.paidMicroUsd === null))
+
+  // All prices are 0: nothing is signed either.
+  const zero = steps()
+  const free = { inputUsdPerMillion: 0, outputUsdPerMillion: 0, cachedInputUsdPerMillion: 0 }
+  const zeroPriced = await audit({ behaviour: MESSAGES }, {
+    pricing: free,
+    fetch: routed({
+      'x-antseed-input-usd-per-million': '0', 'x-antseed-output-usd-per-million': '0', 'x-antseed-cached-input-usd-per-million': '0',
+      'x-antseed-estimated-cost-usd': '0',
+    }),
+    spend: zero.reader,
+  })
+  assert.equal(zero.asked(), 0, 'the spend of a zero-priced call was waited for')
+  assert.ok(answeredCalls(zeroPriced.record).every((call) => call.paidMicroUsd === null))
+})
+
+test('a billing call stopped before it left the limiter stays in the record but is left out of the paid requests and their cost', async () => {
+  const { record } = await audit({ behaviour: MESSAGES })
+  const paid = billingPaidRequests(record)
+  const cost = billingCost(record)
+  assert.equal(cost.missingCostExchangeCount, 0)
+  // A call that waited for a slot of the limiter when the audit was stopped: no request ID, no cost, nothing sent.
+  const unsent: BillingCallV1 = {
+    ...record.sessions[0]!.calls[0]!,
+    requestIds: [], statusCode: null, attemptCosts: [], responseAuth: null, failureReason: 'the audit was stopped', usage: null, paidMicroUsd: null,
+  }
+  const withUnsent: BillingV1 = { ...record, sessions: record.sessions.map((session, index) => (index === 0 ? { ...session, calls: [...session.calls, unsent] } : session)) }
+  assert.deepEqual(billingPaidRequests(withUnsent), paid)
+  assert.equal(billingCost(withUnsent).missingCostExchangeCount, 0)
+  assert.equal(billingRequestCount(withUnsent), billingRequestCount(record))
+})
+
 // ── what a call's request IDs can and cannot say ─────────────────────────────────────────────────────────────────
 
 /** A stored copy with one change, made on its JSON as a hand-edited record would be. */
@@ -1526,10 +1615,20 @@ test('an answer of a session stored without its request ID secret counts as a re
  * with `#<salt> ` and shifts every digit by the salt, so its nonce is shifted back.
  */
 const nonceOf = (body: Record<string, unknown>): string | null => {
-  const found = /(?:#(\d+) )?Session ([0-9a-f]{16})\./.exec(JSON.stringify(body))
+  // The system prompt in each API's shape: Messages `system`, Chat's system message, Responses' developer message.
+  const textOf = (content: unknown): string | null => (typeof content === 'string' ? content
+    : Array.isArray(content) && typeof (content[0] as { text?: unknown } | undefined)?.text === 'string' ? (content[0] as { text: string }).text : null)
+  const first = ((body['messages'] ?? body['input']) as Array<{ role?: string; content?: unknown }> | undefined)?.[0]
+  const system = body['system'] !== undefined ? textOf(body['system'])
+    : first && (first.role === 'system' || first.role === 'developer') ? textOf(first.content) : null
+  if (system === null) return null
+  // An edited call's lines carry a marker in front and each digit moved by its salt (`mutateLines`).
+  const edited = /^#(\d+) /.exec(system)
+  const salt = Number(edited?.[1] ?? 0)
+  const lead = system.split('\n', 1)[0]!.slice(edited ? edited[0].length : 0).slice(0, 32)
+  const found = /(?:^|[^0-9a-f])([0-9a-f]{16})(?![0-9a-f])/.exec(lead)
   if (!found) return null
-  const salt = Number(found[1] ?? 0)
-  return found[2]!.replace(/[0-9]/g, (digit) => String((Number(digit) - salt + 100) % 10))
+  return found[1]!.replace(/[0-9]/g, (digit) => String((Number(digit) - salt + 100) % 10))
 }
 
 /** Resolves once `ready` holds, checked every 10ms, then waits `afterMs`. */

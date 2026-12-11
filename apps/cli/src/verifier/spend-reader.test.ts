@@ -6,6 +6,7 @@ import test from 'node:test'
 import Database from 'better-sqlite3'
 import { SPEND_ATTRIBUTION_DB_FILE, SpendAttributionFeed } from '../proxy/spend-attribution.js'
 import {
+  SPEND_SEQ_BOUNDS_SQL,
   createRequestSpendReader,
   inferenceSpendOf,
   openRequestSpendReader,
@@ -175,6 +176,141 @@ test('a read that finds the feed locked tries again until the lock is released',
     }
   } finally {
     locked.close()
+  }
+})
+
+test('a wait on a locked feed ends at its timeout without a stop signal, including timeout 0', async () => {
+  const locked = await lockedFeedAfterReaderOpens()
+  try {
+    const zeroStart = Date.now()
+    assert.equal(await locked.reader.waitForSpend({ requestId: 'req-1', sellerPeerId: SELLER, timeoutMs: 0 }), null)
+    assert.ok(Date.now() - zeroStart < 500, 'timeout 0 returns promptly when the feed is locked')
+    const boundedStart = Date.now()
+    assert.equal(await locked.reader.waitForSpend({ requestId: 'req-1', sellerPeerId: SELLER, timeoutMs: 120 }), null)
+    assert.ok(Date.now() - boundedStart < 700, 'a bounded timeout ends promptly when the feed stays locked')
+  } finally {
+    locked.close()
+  }
+})
+
+test('concurrent spend polling on a populated feed stays bounded and does not starve event-loop timers', async () => {
+  const { dataDir, cleanup } = buyerFeed()
+  const writer = new Database(join(dataDir, SPEND_ATTRIBUTION_DB_FILE))
+  let timer: ReturnType<typeof setInterval> | undefined
+  let late: ReturnType<typeof setTimeout> | undefined
+  try {
+    const insert = writer.prepare(`
+      INSERT INTO spend_events (tag, request_id, buyer_identity, seller_peer_id, amount_usdc, input_tokens, cached_input_tokens, output_tokens, output_images, at, purpose)
+      VALUES (?, ?, 'buyer', ?, ?, '8000', '0', '20', '0', ?, NULL)
+    `)
+    const indexes = (): string[] => (writer.prepare("SELECT name FROM pragma_index_list('spend_events')").all() as Array<{ name: string }>).map((row) => row.name).sort()
+    // A buyer that has been running a while: tens of thousands of spend events, one already present near the end.
+    const at = Date.now()
+    writer.transaction(() => {
+      for (let row = 0; row < 80_000; row += 1) insert.run(TAG, `req-old-${row}`, row % 2 === 0 ? SELLER : OTHER_SELLER, '100', at)
+      insert.run(TAG, 'req-present', SELLER, '321', at)
+    })()
+    const before = indexes()
+    // The poll's seq-bounds query uses two primary-key lookups rather than scanning spend_events or any covering index.
+    const plan = (writer.prepare(`EXPLAIN QUERY PLAN ${SPEND_SEQ_BOUNDS_SQL}`).all() as Array<{ detail: string }>).map((row) => row.detail)
+    assert.ok(plan.every((detail) => !/\bSCAN\s+spend_events\b/i.test(detail)), `seqBounds scanned spend_events: ${plan.join(' | ')}`)
+    assert.equal(plan.filter((detail) => /\bSEARCH\s+spend_events\b/i.test(detail)).length, 2, `expected two primary-key searches: ${plan.join(' | ')}`)
+    const reader = await openRequestSpendReader({ dataDir, timeoutMs: 700 })
+    assert.ok(reader, 'the feed file opens read-only')
+    const ticks: number[] = []
+    const started = Date.now()
+    timer = setInterval(() => ticks.push(Date.now()), 15)
+    // The buyer signs one request's spend while every read is polling.
+    late = setTimeout(() => insert.run(TAG, 'req-late', SELLER, '4321', Date.now()), 80)
+    const [unknown, signed] = await Promise.all([
+      Promise.all(Array.from({ length: 22 }, (_, index) => reader.waitForSpend({ requestId: `req-unknown-${index}`, sellerPeerId: SELLER }))),
+      reader.waitForSpend({ requestId: 'req-late', sellerPeerId: SELLER }),
+    ])
+    const ended = Date.now()
+    clearInterval(timer)
+    const elapsed = ended - started
+    const times = [started, ...ticks, ended]
+    const maxGapMs = Math.max(...times.slice(1).map((time, index) => time - times[index]!))
+    assert.deepEqual(unknown, Array.from({ length: 22 }, () => null))
+    assert.equal(signed, 4321n)
+    assert.ok(maxGapMs < 120, `a timer waited ${maxGapMs} ms while 23 reads polled the feed (${ticks.length} ticks in ${elapsed} ms)`)
+    assert.ok(elapsed < 2_000, `23 reads with a 700 ms wait took ${elapsed} ms`)
+    assert.equal(await reader.waitForSpend({ requestId: 'req-present', sellerPeerId: SELLER }), 321n)
+    reader.close()
+    // Read-only: opening and polling the reader added no index to the buyer's feed.
+    assert.deepEqual(indexes(), before)
+  } finally {
+    if (timer) clearInterval(timer)
+    if (late) clearTimeout(late)
+    writer.close()
+    cleanup()
+  }
+})
+
+test('one shared poll reads a populated feed back to its first row, for more waits than one query names, even with no time to wait', async () => {
+  const { dataDir, cleanup } = buyerFeed()
+  const writer = new Database(join(dataDir, SPEND_ATTRIBUTION_DB_FILE))
+  try {
+    const insert = writer.prepare(`
+      INSERT INTO spend_events (tag, request_id, buyer_identity, seller_peer_id, amount_usdc, input_tokens, cached_input_tokens, output_tokens, output_images, at, purpose)
+      VALUES (?, ?, 'buyer', ?, ?, '8000', '0', '20', '0', ?, NULL)
+    `)
+    const at = Date.now()
+    writer.transaction(() => {
+      // The oldest row is the one asked for: it is found only by a scan that reaches the first row.
+      insert.run(TAG, 'req-first', SELLER.toUpperCase(), '77', at)
+      for (let row = 0; row < 9_000; row += 1) insert.run(TAG, `req-${row}`, row % 3 === 0 ? OTHER_SELLER : SELLER, String(row + 1), at)
+    })()
+    const reader = await openRequestSpendReader({ dataDir, timeoutMs: 0 })
+    assert.ok(reader)
+    assert.equal(await reader.waitForSpend({ requestId: 'req-first', sellerPeerId: SELLER }), 77n, 'a timeout of 0 still reads the whole feed once')
+    // 450 waits at once: their request IDs span three queries of a range, and their rows three ranges of the feed.
+    const asked = Array.from({ length: 450 }, (_, index) => index * 20)
+    const spends = await Promise.all(asked.map((row) => reader.waitForSpend({ requestId: `req-${row}`, sellerPeerId: SELLER })))
+    assert.deepEqual(spends, asked.map((row) => (row % 3 === 0 ? null : BigInt(row + 1))))
+    reader.close()
+  } finally {
+    writer.close()
+    cleanup()
+  }
+})
+
+test('a wait that times out before its first full backlog scan finishes returns null, never a partial sum', async () => {
+  // Two rows for the same request sit in separate backlog ranges; the newer range returns 100n, then SQLITE_BUSY stalls
+  // the older range until the 40 ms timeout expires mid-scan: the reader must return null, never a partial 100n sum.
+  let firstDone = false
+  const reader = createRequestSpendReader({
+    spendRows: () => [],
+    seqBounds: () => ({ minSeq: 1, maxSeq: 8_000 }),
+    spendRowsInRange(_afterSeq, throughSeq) {
+      if (throughSeq === 8_000 && !firstDone) {
+        firstDone = true
+        return [{ seq: 7_500, requestId: 'req-split', sellerPeerId: SELLER, amountUsdc: '100', inputTokens: '8000', outputTokens: '20', purpose: null }]
+      }
+      throw Object.assign(new Error('database is locked'), { code: 'SQLITE_BUSY' })
+    },
+  }, 40, async (ms) => new Promise<void>((resolve) => { setTimeout(resolve, Math.max(ms, 80)) }))
+  try {
+    assert.equal(await reader.waitForSpend({ requestId: 'req-split', sellerPeerId: SELLER }), null)
+    assert.equal(firstDone, true, 'the first backlog chunk was read before the timeout fired')
+  } finally {
+    reader.close()
+  }
+})
+
+test('closing a reader ends its pending waits with no spend at once', async () => {
+  const { dataDir, cleanup } = buyerFeed()
+  try {
+    const reader = await openRequestSpendReader({ dataDir, timeoutMs: 60_000 })
+    assert.ok(reader)
+    const started = Date.now()
+    const pending = Promise.all([reader.waitForSpend({ requestId: 'req-a', sellerPeerId: SELLER }), reader.waitForSpend({ requestId: 'req-b', sellerPeerId: SELLER })])
+    setTimeout(() => reader.close(), 30)
+    assert.deepEqual(await pending, [null, null])
+    assert.ok(Date.now() - started < 1_000)
+    assert.equal(await reader.waitForSpend({ requestId: 'req-a', sellerPeerId: SELLER }), null, 'a closed reader reads nothing')
+  } finally {
+    cleanup()
   }
 })
 

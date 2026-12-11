@@ -739,8 +739,12 @@ export async function signedInputOverhead(input: {
   return runInputOverhead({
     ...target,
     reference: async () => reference,
-    crowd: async (own) => {
-      if (input.backer === false) return inputOverheadCrowd([own.signedInputTokens], reference.count!, INPUT_OVERHEAD_RULE)
+    // Without a backer the seller is the model's only one: within the line, clean on its own count.
+    requireCrowdForClean: input.backer !== false,
+    crowd: async (own, _measured, decision) => {
+      // A seller within the line is held only to the others: its own count is left out of the crowd.
+      const ownCounts = decision === 'over' ? [own.signedInputTokens] : []
+      if (input.backer === false) return inputOverheadCrowd(ownCounts, reference.count!, INPUT_OVERHEAD_RULE)
       const signer = new Wallet(Wallet.createRandom().privateKey)
       const backer = signedTokenizerSeller({ ...input, peerId: peerIdOf(signer), signer, count: modelTokens })
       const asked = await runInputOverhead({ ...backer, reference: async () => reference })
@@ -754,7 +758,7 @@ export async function signedInputOverhead(input: {
         others.push({ peerId: other.peerId, service: audit.service, request: voted.seller[0]! })
       }
       return inputOverheadCrowd(
-        [own.signedInputTokens, request.signedInputTokens, ...others.map((other) => other.request.signedInputTokens)],
+        [...ownCounts, request.signedInputTokens, ...others.map((other) => other.request.signedInputTokens)],
         reference.count!, INPUT_OVERHEAD_RULE, [], [{ peerId: backer.peerId, service: audit.service, request }], others,
       )
     },

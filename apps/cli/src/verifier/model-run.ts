@@ -47,6 +47,7 @@ import { asSuppression, needsSellerDiscovery, referenceDiscoveryStrategy, reques
 import { settleAuditVerdict } from './close-call.js'
 import { parsePersistedPeers } from '../proxy/buyer-proxy.js'
 import { findAdvertisedServiceProtocols } from '../proxy/routing.js'
+import { BILLING_NATIVE_PROTOCOLS } from './methods/billing/billing-prompts.js'
 import { auditPriceRejection, type AuditPriceCap } from './audit-price.js'
 import { kbfAuditBatches } from './kbf-batching.js'
 import {
@@ -661,8 +662,8 @@ export function auditableSellers(
     const eligibility = classifyVerificationTargetServices(peer, services, policy)
     if (!eligibility.eligible) continue
     // The APIs it advertises for the service: a test that asks it in its own API reads them (the billing check's crowd).
-    const { protocols } = sellerOfferTerms(peer, eligibility.service)
-    sellers.set(key, { peerId: peer.peerId, service: eligibility.service, ...(protocols ? { protocols } : {}) })
+    const protocols = preferredBillingProtocols(peer, eligibility.service)
+    sellers.set(key, { peerId: peer.peerId, service: eligibility.service, ...(protocols.length > 0 ? { protocols } : {}) })
   }
   return [...sellers.values()]
 }
@@ -748,11 +749,23 @@ function currentServiceNames(model: string): string[] {
 }
 
 /**
- * The APIs a seller advertises for a service and its valid advertised prices for it, as a test that probes the seller
+ * The APIs a seller advertises for a service, as a test that asks it in its own API chooses from them: those of its
+ * healthy offers when one of them speaks an API the billing check probes natively, so a failing offer of the same model
+ * never displaces a healthy one; otherwise every offer's, failing ones included, since a failing offer is better than none.
+ */
+function preferredBillingProtocols(peer: PeerInfo, service: string): string[] {
+  const healthy = findAdvertisedServiceProtocols([peer], service, false)
+  const native: readonly string[] = BILLING_NATIVE_PROTOCOLS
+  if (healthy.some((protocol) => native.includes(protocol))) return healthy
+  return findAdvertisedServiceProtocols([peer], service, true)
+}
+
+/**
+ * The APIs a seller advertises for a service (`preferredBillingProtocols`) and its valid advertised prices for it, as a test that probes the seller
  * in its own API reads them (`SellerAuditStart.seller`). Each is left out when the seller announces none.
  */
 export function sellerOfferTerms(peer: PeerInfo, service: string): { protocols?: string[]; pricing?: TokenPricingUsdPerMillion } {
-  const protocols = findAdvertisedServiceProtocols([peer], service, true)
+  const protocols = preferredBillingProtocols(peer, service)
   const offer = resolveAdvertisedOffer(peer, service.trim().toLowerCase())
   return {
     ...(protocols.length > 0 ? { protocols } : {}),
