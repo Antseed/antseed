@@ -3715,7 +3715,7 @@ describe('SellerPaymentManager', () => {
       expect(mgr.getReserveMax(channelId)).toBe(2_000_000n);
     });
 
-    it('clears stale auth when authMax <= on-chain settled', async () => {
+    it('clears stale auth when authMax < on-chain settled', async () => {
       const channelId = makeChannelId(36);
       // authMax=600000 < on-chain settled=800000 → auth is stale
       seedChannel(store, channelId, buyerIdentity, sellerIdentity, {
@@ -3736,9 +3736,28 @@ describe('SellerPaymentManager', () => {
 
       await mgr.validateHydratedChannels();
 
-      // Auth should be cleared — settle(600000) would revert since 600000 <= 800000
+      // Auth should be cleared — nothing can submit 600000 once 800000 settled
       const settleParamsAfter = (mgr as unknown as { _getSettleParams: (id: string) => { amount: bigint } })._getSettleParams(channelId);
       expect(settleParamsAfter.amount).toBe(0n);
+    });
+
+    it('keeps an auth at exactly the on-chain settled amount, which a close still submits', async () => {
+      const channelId = makeChannelId(39);
+      seedChannel(store, channelId, buyerIdentity, sellerIdentity, {
+        authMax: '800000',
+        tokensDelivered: '100000',
+        latestSpendingAuthSig: '0xceilingauth',
+      });
+      const mgr = makeFreshManager();
+      vi.spyOn(mgr.channelsClient, 'getSession').mockResolvedValue(
+        makeOnChainChannel(buyerIdentity, sellerIdentity, { settled: 800_000n }),
+      );
+
+      await mgr.validateHydratedChannels();
+
+      // A colony pool pays the worker attribution it carries (signed at the reserve ceiling) on close.
+      const settleParams = (mgr as unknown as { _getSettleParams: (id: string) => { amount: bigint; sig: string } })._getSettleParams(channelId);
+      expect(settleParams).toMatchObject({ amount: 800_000n, sig: '0xceilingauth' });
     });
 
     it('preserves valid auth when authMax > on-chain settled', async () => {

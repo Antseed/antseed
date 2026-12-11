@@ -3,7 +3,7 @@ import { mkdtempSync, rmSync } from 'node:fs';
 import { join } from 'node:path';
 import { tmpdir } from 'node:os';
 import { randomBytes } from 'node:crypto';
-import { Wallet } from 'ethers';
+import { keccak256, Wallet } from 'ethers';
 import { AntseedNode } from '../src/node.js';
 import { SellerRequestHandler } from '../src/seller-request-handler.js';
 import { SellerPaymentManager, type SellerPaymentConfig } from '../src/payments/seller-payment-manager.js';
@@ -553,6 +553,41 @@ describe('SellerPaymentManager.handleCloseChannelRequest', () => {
     expect(amount).toBe(400_000n);
     expect(metadata).not.toBe('0x');
     expect(sig).not.toBe('0x');
+  });
+
+  it('closes with a buyer\'s close auth at the settled amount when it carries worker credit (the reserve ceiling)', async () => {
+    await manager.handleSpendingAuth(buyer.peerId, await buildSpendingAuth(buyer, 400_000n), mux);
+    manager.recordSpend(CHANNEL_ID, 400_000n);
+    vi.spyOn(manager.channelsClient, 'getSession').mockResolvedValue(onChainChannel(buyer, seller, 400_000n));
+    const worker = '0x1000000000000000000000000000000000000001';
+    manager.recordWorkerAnswer(CHANNEL_ID, worker);
+    // The channel can't advance, so the buyer signs the worker's credit at the same amount.
+    const metadata = encodeMetadata({ ...metadataFor(400_000n), workers: [{ worker, cumulativeAmount: 100_000n }] });
+    const metadataHash = keccak256(metadata);
+    const spendingAuthSig = await signSpendingAuth(buyer.wallet, makeChannelsDomain(CHAIN_ID, CONTRACT_ADDR), { channelId: CHANNEL_ID, cumulativeAmount: 400_000n, metadataHash });
+
+    const result = await manager.handleCloseChannelRequest(buyer.peerId, {
+      version: 1, channelId: CHANNEL_ID, cumulativeAmount: '400000', metadataHash, metadata, spendingAuthSig,
+    }, mux);
+
+    expect(result.status).toBe('closed');
+    expect(manager.channelsClient.close).toHaveBeenLastCalledWith(expect.anything(), CHANNEL_ID, 400_000n, metadata, spendingAuthSig);
+  });
+
+  it('keeps its own auth over a close auth that drops a worker\'s credit', async () => {
+    const worker = '0x1000000000000000000000000000000000000001';
+    manager.recordWorkerAnswer(CHANNEL_ID, worker);
+    const credited = encodeMetadata({ ...metadataFor(400_000n), workers: [{ worker, cumulativeAmount: 100_000n }] });
+    const creditedSig = await signSpendingAuth(buyer.wallet, makeChannelsDomain(CHAIN_ID, CONTRACT_ADDR), { channelId: CHANNEL_ID, cumulativeAmount: 400_000n, metadataHash: keccak256(credited) });
+    expect(await manager.handleSpendingAuth(buyer.peerId, { channelId: CHANNEL_ID, cumulativeAmount: '400000', metadataHash: keccak256(credited), metadata: credited, spendingAuthSig: creditedSig }, mux)).toBe('accepted');
+    manager.recordSpend(CHANNEL_ID, 400_000n);
+    vi.spyOn(manager.channelsClient, 'getSession').mockResolvedValue(onChainChannel(buyer, seller, 0n));
+
+    // A higher close auth whose tail no longer credits the worker.
+    const result = await manager.handleCloseChannelRequest(buyer.peerId, await buildCloseRequest(buyer, 500_000n), mux);
+
+    expect(result.status).toBe('closed');
+    expect(manager.channelsClient.close).toHaveBeenLastCalledWith(expect.anything(), CHANNEL_ID, 400_000n, credited, creditedSig);
   });
 
   it('keeps RPC credentials out of the close result sent to the buyer', async () => {
