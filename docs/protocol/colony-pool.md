@@ -947,12 +947,18 @@ pause of its own, `AntseedChannels` has one):
    takes the operator fee. The rest is `net`.
 2. `delta` = the channel's new cumulative amount minus the last one this
    contract recorded.
-3. If `delta` is 0, credit all of `net` to the remainder and leave worker
-   cumulatives untouched: `AntseedChannels` skips the buyer-signature check on
-   no-op `close`/`topUp` calls, so metadata on those paths is not
-   buyer-authenticated and must not move any worker's high-water mark.
-   Otherwise parse the worker block. If it is malformed, attribute nothing
-   (never revert: a buyer must not be able to block settlement).
+3. If `delta` is 0, the call settled nothing new, and `AntseedChannels`
+   skips the buyer-signature check on no-op `close`/`topUp` calls, so the
+   metadata is not buyer-authenticated there and must not move any worker's
+   high-water mark on its own. When the call names the settled amount
+   exactly and the channel holds unattributed proceeds (step 6), the contract
+   verifies the buyer's signature over `metadata` itself and, if it is valid,
+   pays the tail from what the channel holds, as `attributeHeld` would. A
+   tail that fails that check, any call below the settled amount, and a
+   channel with nothing held move no worker cumulative. Whatever `net` the
+   call brought (none, for a no-op) goes to the remainder. Otherwise
+   (`delta` > 0) parse the worker block. If it is malformed, attribute
+   nothing (never revert: a buyer must not be able to block settlement).
 4. For each worker, `workerDelta` = its new cumulative amount minus the
    amount already paid to it on this channel (0 if lower), clamped so the sum
    stays ≤ `delta` plus what the channel holds unattributed (below). The
