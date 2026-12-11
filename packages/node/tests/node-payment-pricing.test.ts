@@ -2091,6 +2091,65 @@ describe('SellerRequestHandler payment pricing selection', () => {
     expect(Object.keys(headers).map((name) => name.toLowerCase())).not.toContain('x-antseed-free-tier');
   });
 
+  describe('colony pool payments', () => {
+    const channel = '0x' + 'ab'.repeat(32);
+    const pay = { cumulativeAmount: '5000', metadata: '0x', signature: '0x' + '11'.repeat(65) };
+    const send = async (spmOverrides: Record<string, unknown>, envelopeChannel = channel) => {
+      const provider = makeProvider(1, 1, { name: 'colony', services: ['k3'] });
+      provider.peerCapabilities = [WORKER_E2E_CAPABILITY];
+      const worker = '0x' + '77'.repeat(20);
+      provider.handleRequest = vi.fn(async (req) => ({ requestId: req.requestId, statusCode: 200, headers: { 'content-type': 'application/json' }, body: new TextEncoder().encode(JSON.stringify({ antseed_e2e: { v: 3, worker, salt: 's', ct: 'c' }, usage: { prompt_tokens: 6, completion_tokens: 3 } })) }));
+      const recordWorkerAnswer = vi.fn();
+      const handler = makeSellerRequestHandler({
+        providers: [provider],
+        sellerPaymentManager: makeSpmMock({ getChannelByPeer: () => ({ sessionId: channel, authMax: '1000000' }), recordWorkerAnswer, ...spmOverrides }),
+        sessionTracker: null,
+        channelsClient: {} as any,
+        announcer: null,
+        emit: () => false,
+      });
+      const sentFrames: Uint8Array[] = [];
+      const { mux } = handler.handleConnection(makeConn(sentFrames), 'b'.repeat(40), { sendNeedAuth: vi.fn(), sendPaymentRequired: vi.fn() } as any);
+      await mux.handleFrame({
+        type: MessageType.HttpRequest,
+        messageId: 1,
+        payload: encodeHttpRequest({
+          requestId: 'colony-1',
+          method: 'POST',
+          path: '/v1/chat/completions',
+          headers: { 'content-type': 'application/json' },
+          body: new TextEncoder().encode(JSON.stringify({ model: 'k3', antseed_e2e: { v: 3, recipients: [], ct: '', channel: envelopeChannel, pay } })),
+        }),
+      });
+      const frame = sentFrames.map((f) => decodeFrame(f)).find((d) => d?.message.type === MessageType.HttpResponse);
+      return { provider, recordWorkerAnswer, worker, response: decodeHttpResponse(frame!.message.payload) };
+    };
+
+    it('admits the payment a request carries before its worker gets it, and records the worker that answered', async () => {
+      const admitWorkerPayment = vi.fn(async () => null);
+      const { provider, recordWorkerAnswer, worker, response } = await send({ admitWorkerPayment });
+      expect(admitWorkerPayment).toHaveBeenCalledWith('b'.repeat(40), channel, pay, expect.anything());
+      expect(provider.handleRequest).toHaveBeenCalledOnce();
+      expect(response.statusCode).toBe(200);
+      expect(recordWorkerAnswer).toHaveBeenCalledWith(channel, worker);
+    });
+
+    it('never sends a worker a request whose payment the seller would not settle', async () => {
+      const { provider, response } = await send({ admitWorkerPayment: vi.fn(async () => 'it credits a worker more') });
+      expect(provider.handleRequest).not.toHaveBeenCalled();
+      expect(response.statusCode).toBe(409);
+      expect(JSON.parse(new TextDecoder().decode(response.body)).error.code).toBe('worker_payment_refused');
+    });
+
+    it('never sends a worker a request whose payment is for another channel', async () => {
+      const admitWorkerPayment = vi.fn(async () => null);
+      const { provider, response } = await send({ admitWorkerPayment }, '0x' + 'cd'.repeat(32));
+      expect(admitWorkerPayment).not.toHaveBeenCalled();
+      expect(provider.handleRequest).not.toHaveBeenCalled();
+      expect(response.statusCode).toBe(409);
+    });
+  });
+
   describe('free allowance on a priced service', () => {
     const send = async (covered: boolean, screen: () => unknown = serveAll, colonyPool = false) => {
       const provider = makeProvider(1, 1, { name: 'paid-tier', services: ['k3'] });

@@ -7,6 +7,7 @@ import {
   decodeWorkerTail,
   encodeWorkerTail,
   withWorkerAttribution,
+  workerTailProblem,
 } from './worker-attribution.js';
 
 const A = '0x1000000000000000000000000000000000000001';
@@ -74,5 +75,21 @@ describe('worker attribution block', () => {
     for (let i = 0; i < MAX_WORKERS_PER_CHANNEL + 2; i++) workers = withWorkerAttribution(workers, Wallet.createRandom().address, 1n);
     expect(workers).toHaveLength(MAX_WORKERS_PER_CHANNEL);
     expect(workers.find((w) => w.worker === A)?.cumulativeAmount).toBe(150n);
+  });
+
+  it('lets a settled auth replace another only when it keeps every worker credited at least as much', () => {
+    const shown = encodeMetadata({ ...metadata, workers: [{ worker: A, cumulativeAmount: 200n }] });
+    const floor = decodeWorkerTail(shown);
+    const sybil = '0x5000000000000000000000000000000000000005';
+    // The same amount redirected to another address, or the worker dropped: refused.
+    expect(workerTailProblem(encodeMetadata({ ...metadata, workers: [{ worker: sybil, cumulativeAmount: 200n }] }), 200n, floor)).toMatch(/less than/);
+    expect(workerTailProblem(encodeMetadata(metadata), 300n, floor)).toMatch(/less than/);
+    // More to the worker, and a second worker the channel's requests went to: kept.
+    const grown = encodeMetadata({ ...metadata, workers: [{ worker: A, cumulativeAmount: 250n }, { worker: B, cumulativeAmount: 50n }] });
+    expect(workerTailProblem(grown, 300n, floor, new Set([B.toLowerCase()]))).toBeNull();
+    // A worker no request on the channel went to: refused.
+    expect(workerTailProblem(grown, 300n, floor, new Set())).toMatch(/served no request/);
+    // Attribution beyond what the auth signs: refused.
+    expect(workerTailProblem(grown, 299n, floor)).toMatch(/exceeds/);
   });
 });

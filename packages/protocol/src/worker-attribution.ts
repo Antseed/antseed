@@ -109,3 +109,39 @@ export function withWorkerAttribution(
   else if (list.length < MAX_WORKERS_PER_CHANNEL) list.push({ worker: getAddress(worker), cumulativeAmount: amount });
   return sortedEntries(list);
 }
+
+/**
+ * Why a colony pool's seller must not keep `metadata`, signed for
+ * `cumulativeAmount`, as the auth it settles in place of one whose block was
+ * `floor` (the workers already credited, each at least that much): its block
+ * adds up to more than the auth signs (the contract would pay the first
+ * workers and leave the rest short), drops or lowers a credited worker (a
+ * buyer redirecting what a worker was shown), or names a worker outside
+ * `known` (when given: workers that served the channel). null when it may.
+ * Metadata with no block, or a malformed one, credits nobody.
+ */
+export function workerTailProblem(
+  metadata: string | Uint8Array,
+  cumulativeAmount: bigint,
+  floor: readonly WorkerAttribution[] | null,
+  known?: ReadonlySet<string>,
+): string | null {
+  const entries = decodeWorkerTail(metadata) ?? [];
+  const amounts = new Map(entries.map((entry) => [entry.worker.toLowerCase(), entry.cumulativeAmount]));
+  let total = 0n;
+  for (const entry of entries) total += entry.cumulativeAmount;
+  if (total > cumulativeAmount) return `its worker attribution (${total}) exceeds the amount it authorizes (${cumulativeAmount})`;
+  for (const entry of floor ?? []) {
+    const amount = amounts.get(entry.worker.toLowerCase()) ?? 0n;
+    if (amount < entry.cumulativeAmount) {
+      return `it credits worker ${entry.worker} ${amount}, less than the ${entry.cumulativeAmount} already signed to it`;
+    }
+  }
+  if (known) {
+    const credited = new Set((floor ?? []).map((entry) => entry.worker.toLowerCase()));
+    for (const worker of amounts.keys()) {
+      if (!credited.has(worker) && !known.has(worker)) return `it credits ${worker}, which served no request on this channel`;
+    }
+  }
+  return null;
+}

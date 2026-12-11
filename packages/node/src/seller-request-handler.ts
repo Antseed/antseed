@@ -1,5 +1,6 @@
 import type { PeerAnnouncer } from './discovery/announcer.js';
 import { WORKER_E2E_CAPABILITY } from './colony-pool/worker-crypto.js';
+import { envelopePayment, sealedResponseWorker } from './colony-pool/worker-payment.js';
 import type {
   Provider,
   ProviderRequestRefusal,
@@ -1151,6 +1152,15 @@ export class SellerRequestHandler {
       if (isBillable) spm!.beginBillableRequest(buyerPeerId);
       this.adjustProviderLoad(provider.name, 1);
       try {
+        // A colony pool's worker serves on the payment the request carries: the
+        // auth this seller settles must pay that worker at least as much.
+        if (colonyPoolRoute && billedChannelId) {
+          const refused = await this._admitWorkerPayment(request, billedChannelId, buyerPeerId, paymentMux);
+          if (refused) {
+            this._sendJsonError(mux, request.requestId, 409, 'worker_payment_refused', refused);
+            return;
+          }
+        }
         try {
           // Token-priced services show the buyer the seller's own price in the body; a per-unit
           // charge (images, video) is settled on delivery, so no estimate is shown for those. A request
@@ -1187,6 +1197,11 @@ export class SellerRequestHandler {
               return mux.whenWritable();
             },
           }, isDownload);
+          // Before the answer's end reaches the buyer, which may then credit its worker.
+          if (colonyPoolRoute && billedChannelId && response.statusCode < 400) {
+            const worker = sealedResponseWorker(response.body);
+            if (worker) spm!.recordWorkerAnswer(billedChannelId, worker);
+          }
           if (!streamedResponseStarted) {
             response = { ...response, headers: { ...response.headers } };
             markFreeAllowance(response.headers, coveredByAllowance);
@@ -2179,6 +2194,32 @@ export class SellerRequestHandler {
     }
     const response = withHeaders(await provider.handleRequest(request));
     return isDownload ? response : withExposedBody(request, response, sellerCost);
+  }
+
+  /**
+   * Why a colony-pool request must not reach its worker, or null: the payment
+   * its envelope carries names a channel other than the one it is billed on,
+   * or credits a worker more than the auth this seller settles would
+   * (SellerPaymentManager.admitWorkerPayment).
+   */
+  private async _admitWorkerPayment(
+    request: SerializedHttpRequest,
+    channelId: string,
+    buyerPeerId: string,
+    paymentMux: PaymentMux,
+  ): Promise<string | null> {
+    let parsed: unknown;
+    try {
+      parsed = JSON.parse(Buffer.from(request.body).toString('utf-8'));
+    } catch {
+      return null; // not an envelope: the pool refuses it
+    }
+    const carried = envelopePayment(parsed);
+    if (!carried) return null;
+    if (carried.channel.toLowerCase() !== channelId.toLowerCase()) {
+      return 'The request carries a payment for another channel than the one it is billed on';
+    }
+    return this._deps.sellerPaymentManager!.admitWorkerPayment(buyerPeerId, channelId, carried.pay, paymentMux);
   }
 
   private _sendNeedAuthBestEffort(

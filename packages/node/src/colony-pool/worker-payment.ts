@@ -53,6 +53,43 @@ export function isWorkerPayment(value: unknown): value is WorkerPayment {
     && typeof signature === 'string' && /^0x[0-9a-fA-F]{130}$/.test(signature);
 }
 
+/**
+ * The channel and payment (`pay`) a sealed request's envelope carries, read by
+ * the pool's seller before a worker gets the request; null when it carries
+ * none (or names no 32-byte channel).
+ */
+export function envelopePayment(parsed: unknown): { channel: string; pay: WorkerPayment } | null {
+  const envelope = (parsed as { antseed_e2e?: { channel?: unknown; pay?: unknown } } | null | undefined)?.antseed_e2e;
+  if (!envelope || typeof envelope.channel !== 'string' || !/^0x[0-9a-fA-F]{64}$/.test(envelope.channel)) return null;
+  return isWorkerPayment(envelope.pay) ? { channel: envelope.channel, pay: envelope.pay } : null;
+}
+
+/**
+ * The worker a sealed answer names (lowercase): `antseed_e2e.worker` of a
+ * buffered answer, or of a streamed answer's first event. null when there is
+ * none.
+ */
+export function sealedResponseWorker(body: Uint8Array): string | null {
+  const bytes = Buffer.from(body.buffer, body.byteOffset, body.byteLength);
+  const start = bytes.findIndex((byte) => byte !== 0x20 && byte !== 0x0a && byte !== 0x0d);
+  if (start < 0) return null;
+  let text: string;
+  if (bytes.subarray(start, start + 5).toString('utf-8') === 'data:') {
+    const end = bytes.indexOf(0x0a, start);
+    text = bytes.subarray(start + 5, end < 0 ? undefined : end).toString('utf-8');
+  } else {
+    text = bytes.toString('utf-8');
+  }
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(text);
+  } catch {
+    return null;
+  }
+  const worker = (parsed as { antseed_e2e?: { worker?: unknown } } | null)?.antseed_e2e?.worker;
+  return typeof worker === 'string' && /^0x[0-9a-fA-F]{40}$/.test(worker) ? worker.toLowerCase() : null;
+}
+
 /** secp256k1's group order halved: OpenZeppelin's ECDSA, which AntseedChannels recovers with, refuses a larger `s`. */
 const SECP256K1_HALF_ORDER = 0x7fffffffffffffffffffffffffffffff5d576e7357a4501ddfe92f46681b20a0n;
 
