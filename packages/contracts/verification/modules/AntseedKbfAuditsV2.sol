@@ -331,6 +331,11 @@ contract AntseedKbfAuditsV2 is AntseedModelAuditBase {
         return _round(agentId, serviceHash, auditorRegistry.revocationNonce());
     }
 
+    /// @notice The report round of reports about `epoch`, under that epoch's roster.
+    function reportRoundAt(uint256 epoch, uint256 agentId, bytes32 serviceHash) external view returns (uint256) {
+        return _round(agentId, serviceHash, auditorRegistry.revocationNonceAt(epoch));
+    }
+
     /// @notice The report of `reporter` (a payout recipient) under `key`.
     function reportOf(bytes32 key, address reporter) external view returns (ModelVerdict) {
         return _reports[key][reporter];

@@ -200,7 +200,7 @@ abstract contract AntseedModelAuditBase is AntseedVerificationModuleBase {
         b = Batch({
             epoch: auditedEpoch,
             nowEpoch: nowEpoch,
-            nonce: auditorRegistry.revocationNonce(),
+            nonce: auditorRegistry.revocationNonceAt(auditedEpoch),
             modelHash: modelHash,
             reporter: auditorRegistry.payoutOfAt(msg.sender, auditedEpoch)
         });

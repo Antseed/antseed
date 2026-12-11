@@ -6,6 +6,7 @@ import { Test } from "forge-std/Test.sol";
 import { IAntseedAuditorRegistry } from "../../interfaces/IAntseedAuditorRegistry.sol";
 import { AntseedAuditorRegistry } from "../../verification/AntseedAuditorRegistry.sol";
 import { VerificationLib } from "../../verification/lib/VerificationLib.sol";
+import { MockAuditorBackend } from "../mocks/MockAuditorBackend.sol";
 import { MockVerificationEmissionsGate } from "../mocks/MockVerificationEmissionsGate.sol";
 
 contract AntseedAuditorRegistryTest is Test {
@@ -261,6 +262,122 @@ contract AntseedAuditorRegistryTest is Test {
         IAntseedAuditorRegistry.AuditorProfile memory profile = registry.auditorProfile(auditor);
         assertEq(bytes(profile.name).length, 0);
         assertEq(bytes(profile.url).length, 0);
+    }
+
+    // ── backend ──────────────────────────────────────────────────────
+
+    function _backend() private returns (MockAuditorBackend v2) {
+        v2 = new MockAuditorBackend(address(gate));
+    }
+
+    function test_backend_validation() public {
+        vm.expectRevert(AntseedAuditorRegistry.InvalidAddress.selector);
+        registry.setBackend(address(registry));
+        vm.expectRevert(AntseedAuditorRegistry.InvalidAddress.selector);
+        registry.setBackend(address(0xE0A));
+        MockAuditorBackend foreign = new MockAuditorBackend(address(new MockVerificationEmissionsGate()));
+        vm.expectRevert(AntseedAuditorRegistry.GateMismatch.selector);
+        registry.setBackend(address(foreign));
+        MockAuditorBackend v2 = _backend();
+        vm.prank(address(0xBAD));
+        vm.expectRevert();
+        registry.setBackend(address(v2));
+        assertEq(registry.backendAt(EPOCH + 1), address(0));
+    }
+
+    /// @dev A backend serves every epoch-scoped read from the next epoch on; the running epoch, and
+    ///      reads about it later (grace reports), stay on the roster it started with.
+    function test_backend_appliesFromTheNextEpochOnly() public {
+        address enclaveA = address(0xE1);
+        address enclaveB = address(0xE2);
+        address cold = address(0xC01D);
+        registry.setAuditorRoles(auditor, kbf | quorum);
+        vm.prank(auditor);
+        registry.setAuditorProfile("Example Auditor", "", "");
+        MockAuditorBackend v2 = _backend();
+        v2.setRoles(enclaveA, quorum);
+        v2.setRoles(enclaveB, quorum);
+        v2.setPayout(enclaveA, cold);
+        v2.setPayout(enclaveB, cold);
+        v2.setNonce(7);
+        v2.setProfile(enclaveA, "Example Enclave");
+
+        vm.expectEmit(true, false, false, true, address(registry));
+        emit AntseedAuditorRegistry.BackendSet(address(v2), EPOCH + 1);
+        registry.setBackend(address(v2));
+        assertEq(registry.backendAt(EPOCH), address(0));
+        assertEq(registry.backendAt(EPOCH + 1), address(v2));
+        assertEq(registry.backendAt(type(uint256).max), address(v2));
+
+        // The running epoch stays on the built-in roster.
+        assertTrue(registry.canActAt(auditor, EPOCH, kbf));
+        assertFalse(registry.canActAt(enclaveA, EPOCH, quorum));
+        assertEq(registry.payoutOfAt(enclaveA, EPOCH), enclaveA);
+        assertEq(registry.revocationNonce(), 0);
+        assertEq(registry.auditorProfile(auditor).name, "Example Auditor");
+
+        // The next epoch reads the backend.
+        uint256 next = EPOCH + 1;
+        assertFalse(registry.canActAt(auditor, next, kbf));
+        assertTrue(registry.canActAt(enclaveA, next, quorum));
+        assertTrue(registry.hasRoleAt(enclaveB, next, quorum));
+        assertEq(registry.rolesAt(enclaveA, next), quorum);
+        assertEq(registry.payoutOfAt(enclaveA, next), cold);
+        assertEq(registry.payoutOfAt(enclaveB, next), cold, "two keys, one recipient");
+        address[] memory roster = registry.rosterAt(next, quorum);
+        assertEq(roster.length, 2);
+        assertEq(roster[0], enclaveA);
+        assertEq(registry.actorsAt(next, quorum).length, 2);
+        assertEq(registry.revocationNonceAt(next), (next << 128) + 7);
+
+        gate.setCurrentEpoch(next);
+        assertEq(registry.revocationNonce(), (next << 128) + 7);
+        assertEq(registry.payoutOf(enclaveA), cold);
+        assertEq(registry.auditorProfile(enclaveA).name, "Example Enclave");
+        assertEq(bytes(registry.auditorProfile(auditor).name).length, 0);
+        // Reads about the previous epoch still go to the built-in roster, live.
+        assertTrue(registry.canActAt(auditor, EPOCH, kbf));
+        assertEq(registry.rosterAt(EPOCH, quorum).length, 1);
+        assertEq(registry.revocationNonceAt(EPOCH), 0);
+        registry.setAuditorRoles(auditor, kbf);
+        assertEq(registry.revocationNonceAt(EPOCH), 1, "a built-in revocation still drops its pending reports");
+        assertFalse(registry.canActAt(auditor, EPOCH, quorum));
+        assertEq(registry.revocationNonceAt(next), (next << 128) + 7, "and never touches the backend's");
+    }
+
+    /// @dev Backends chain, zero returns to the built-in roster, a second switch in one epoch replaces
+    ///      the first, and the revocation nonce never moves backwards across a switch.
+    function test_backend_chainsAndReturns() public {
+        registry.setAuditorRoles(auditor, kbf);
+        registry.setAuditorRoles(auditor, 0);
+        registry.setAuditorRoles(auditor, kbf);
+        assertEq(registry.revocationNonceAt(EPOCH), 1);
+        MockAuditorBackend v2 = _backend();
+        MockAuditorBackend v3 = _backend();
+        v2.setNonce(50);
+        v2.setRoles(other, kbf);
+        registry.setBackend(address(v3));
+        registry.setBackend(address(v2));
+        assertEq(registry.backendAt(EPOCH + 1), address(v2), "the later call in one epoch wins");
+
+        gate.setCurrentEpoch(EPOCH + 1);
+        registry.setBackend(address(v3));
+        gate.setCurrentEpoch(EPOCH + 2);
+        registry.setBackend(address(0));
+        assertEq(registry.backendAt(EPOCH), address(0));
+        assertEq(registry.backendAt(EPOCH + 1), address(v2));
+        assertEq(registry.backendAt(EPOCH + 2), address(v3));
+        assertEq(registry.backendAt(EPOCH + 3), address(0));
+        assertTrue(registry.canActAt(other, EPOCH + 1, kbf));
+        assertFalse(registry.canActAt(other, EPOCH + 2, kbf));
+        assertTrue(registry.canActAt(auditor, EPOCH + 3, kbf), "back on the built-in roster");
+
+        uint256 n0 = registry.revocationNonceAt(EPOCH);
+        uint256 n1 = registry.revocationNonceAt(EPOCH + 1);
+        uint256 n2 = registry.revocationNonceAt(EPOCH + 2);
+        uint256 n3 = registry.revocationNonceAt(EPOCH + 3);
+        assertTrue(n0 < n1 && n1 < n2 && n2 < n3, "never backwards, though v3 reports 0 after v2's 50");
+        assertEq(n3, ((EPOCH + 3) << 128) + 1);
     }
 
     function _letters(uint256 count) private pure returns (bytes memory b) {

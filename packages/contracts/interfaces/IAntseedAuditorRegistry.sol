@@ -22,8 +22,11 @@ interface IAntseedAuditorRegistry {
     function ROLE_BILLING() external view returns (uint32);
 
     function currentEpoch() external view returns (uint256);
-    /// @notice Bumped whenever an auditor loses a role, so audits can drop reports waiting on it.
+    /// @notice `revocationNonceAt` the current epoch.
     function revocationNonce() external view returns (uint256);
+    /// @notice Moves whenever an auditor of `epoch`'s roster loses a role, so audits can drop reports
+    ///         waiting on it; it never moves backwards from one epoch to a later one.
+    function revocationNonceAt(uint256 epoch) external view returns (uint256);
 
     /// @notice Where `auditor`'s rewards go now.
     function payoutOf(address auditor) external view returns (address);

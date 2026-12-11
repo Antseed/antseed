@@ -10,7 +10,9 @@ import { AntseedCaptiveBaseAudits } from "../../verification/modules/AntseedCapt
 import { AntseedEstablishedBuyersAudits } from "../../verification/modules/AntseedEstablishedBuyersAudits.sol";
 import { AntseedKbfAuditsV2 } from "../../verification/modules/AntseedKbfAuditsV2.sol";
 import { AntseedTeeAttestationAudits } from "../../verification/modules/AntseedTeeAttestationAudits.sol";
+import { AntseedModelAuditBase } from "../../verification/base/AntseedModelAuditBase.sol";
 import { MockActivityChannels } from "../mocks/MockActivity.sol";
+import { MockAuditorBackend } from "../mocks/MockAuditorBackend.sol";
 import { MockERC8004Registry } from "../mocks/MockERC8004Registry.sol";
 import { MockVerificationModule } from "../mocks/MockVerificationModule.sol";
 import { MockVerificationSellerPools } from "../mocks/MockVerificationSellerPools.sol";
@@ -369,6 +371,109 @@ contract AntseedVerificationModulesIntegrationTest is StateAuditTestBase {
             vm.prank(canaryAuditors[i]);
             canary.submitObservation(epoch, AGENT, true, keccak256("transcript"), "ipfs://example", "");
         }
+    }
+
+    /// @dev A live swap to a new auditor registry across an epoch boundary, with a one-day grace:
+    ///      reports about the epoch before the swap keep authenticating, deduplicating and rounding
+    ///      on the built-in roster during the grace, while reports about the new epoch use the
+    ///      backend (two enclave keys of one operator share one cold wallet, and its own revocation
+    ///      nonce). Both credit the same rewards contract; no module or rewards rewiring.
+    function test_auditorRegistrySwapAcrossEpochWithGrace() public {
+        uint256 n = NOW_EPOCH;
+        bytes32 serviceA = bytes32(uint256(1));
+        bytes32 serviceB = bytes32(uint256(2));
+        verificationRegistry.setGraceSeconds(1 days);
+        rewards.setGraceSeconds(1 days);
+        _kbfCredits();
+        billingPools.setPower(AGENT, n + 1, 1e18);
+
+        // Epoch N on the built-in roster: the first DIFF.
+        _kbfReport(kbfAuditors[0], n, serviceA, AntseedKbfAuditsV2.ModelVerdict.DIFF);
+
+        address enclaveA = address(0xE1);
+        address enclaveB = address(0xE2);
+        address otherEnclave = address(0xE3);
+        address cold = address(0xC01D);
+        MockAuditorBackend v2 = new MockAuditorBackend(address(gate));
+        uint32 roleKbf = registry.ROLE_KBF();
+        v2.setRoles(enclaveA, roleKbf);
+        v2.setRoles(enclaveB, roleKbf);
+        v2.setRoles(otherEnclave, roleKbf);
+        v2.setPayout(enclaveA, cold);
+        v2.setPayout(enclaveB, cold);
+        v2.setNonce(3);
+        registry.setBackend(address(v2));
+
+        _enterEpoch(n + 1, 50);
+        assertLt(block.timestamp, verificationRegistry.epochStartTime(n + 1) + 1 days, "inside the grace");
+
+        // Grace report about N: built-in roster and nonce, so it completes N's quorum.
+        assertEq(kbf.reportRoundAt(n, AGENT, serviceA), registry.revocationNonceAt(n));
+        _kbfReport(kbfAuditors[1], n, serviceA, AntseedKbfAuditsV2.ModelVerdict.DIFF);
+        assertEq(uint8(kbf.liveModelVerdict(AGENT, serviceA)), uint8(AntseedKbfAuditsV2.ModelVerdict.DIFF));
+        assertGt(rewards.recipientCredits(address(kbf), n, kbfAuditors[1]), 0, "the built-in key is credited");
+        // A built-in key is no auditor of the new epoch.
+        vm.prank(kbfAuditors[0]);
+        vm.expectRevert(AntseedModelAuditBase.NotAuditor.selector);
+        kbf.submitModelAudit(n + 1, KBF_MODEL, keccak256("evidence"), "ipfs://example", _kbfList(serviceB));
+
+        // Reports about N + 1: the backend's roster, recipients and nonce.
+        assertEq(kbf.reportRoundAt(n + 1, AGENT, serviceB), ((n + 1) << 128) + 3);
+        _kbfReport(enclaveA, n + 1, serviceB, AntseedKbfAuditsV2.ModelVerdict.DIFF);
+        _kbfReport(enclaveB, n + 1, serviceB, AntseedKbfAuditsV2.ModelVerdict.DIFF);
+        bytes32 keyB = kbf.reportKey(n + 1, AGENT, serviceB, KBF_MODEL, kbf.reportRoundAt(n + 1, AGENT, serviceB));
+        assertEq(kbf.reportCount(keyB, AntseedKbfAuditsV2.ModelVerdict.DIFF), 1, "two keys, one reporter");
+        assertEq(uint8(kbf.liveModelVerdict(AGENT, serviceB)), uint8(AntseedKbfAuditsV2.ModelVerdict.NONE));
+
+        // A revocation in the backend starts a new round there: the pending DIFF no longer counts.
+        v2.setNonce(4);
+        _kbfReport(otherEnclave, n + 1, serviceB, AntseedKbfAuditsV2.ModelVerdict.DIFF);
+        assertEq(uint8(kbf.liveModelVerdict(AGENT, serviceB)), uint8(AntseedKbfAuditsV2.ModelVerdict.NONE));
+        _kbfReport(enclaveB, n + 1, serviceB, AntseedKbfAuditsV2.ModelVerdict.DIFF);
+        assertEq(uint8(kbf.liveModelVerdict(AGENT, serviceB)), uint8(AntseedKbfAuditsV2.ModelVerdict.DIFF));
+        assertGt(rewards.recipientCredits(address(kbf), n + 1, cold), 0, "the cold wallet is credited");
+        assertEq(rewards.recipientCredits(address(kbf), n + 1, enclaveA), 0);
+        assertEq(rewards.recipientCredits(address(kbf), n + 1, enclaveB), 0);
+
+        // After the grace, N is closed for good.
+        vm.warp(verificationRegistry.epochStartTime(n + 1) + 1 days);
+        vm.prank(kbfAuditors[1]);
+        vm.expectRevert(AntseedModelAuditBase.EpochClosed.selector);
+        kbf.submitModelAudit(n, KBF_MODEL, keccak256("evidence"), "ipfs://example", _kbfList(serviceB));
+    }
+
+    /// @dev KBF earns credits: a 40% share from NOW_EPOCH and any model creditable.
+    function _kbfCredits() private {
+        gate.setCurrentEpoch(NOW_EPOCH - 1);
+        rewards.setAuditShareBps(address(kbf), 4_000);
+        rewards.setRewardsStartEpoch(address(kbf), 0);
+        gate.setCurrentEpoch(NOW_EPOCH);
+        AntseedModelAuditBase.CreditParams memory p;
+        (
+            p.creditsPerAudit,
+            p.confirmedBonusCredits,
+            p.minRealResultsBps,
+            p.minStakedAgentsForCredits,
+            p.maxCreditedAuditsPerModelPerEpoch,
+            p.requireAllowlistedModelForCredits,
+            p.minPoolPowerForCredits
+        ) = kbf.creditParams();
+        p.requireAllowlistedModelForCredits = false;
+        kbf.setCreditParams(p);
+    }
+
+    function _kbfList(bytes32 service) private pure returns (AntseedKbfAuditsV2.ServiceResult[] memory list) {
+        list = new AntseedKbfAuditsV2.ServiceResult[](1);
+        list[0] = AntseedKbfAuditsV2.ServiceResult(AGENT, service, AntseedKbfAuditsV2.ModelVerdict.DIFF);
+    }
+
+    function _kbfReport(address auditor, uint256 epoch, bytes32 service, AntseedKbfAuditsV2.ModelVerdict verdict)
+        private
+    {
+        AntseedKbfAuditsV2.ServiceResult[] memory list = new AntseedKbfAuditsV2.ServiceResult[](1);
+        list[0] = AntseedKbfAuditsV2.ServiceResult(AGENT, service, verdict);
+        vm.prank(auditor);
+        kbf.submitModelAudit(epoch, KBF_MODEL, keccak256("evidence"), "ipfs://example", list);
     }
 
     function test_brokenModuleNeverBlocksTheOthers() public {

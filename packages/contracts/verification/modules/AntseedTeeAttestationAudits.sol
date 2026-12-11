@@ -218,7 +218,7 @@ contract AntseedTeeAttestationAudits is AntseedVerificationModuleBase {
         address reporter = auditorRegistry.payoutOfAt(msg.sender, epoch);
         VerificationLib.checkNotSelfAudit(identityRegistry, agentId, msg.sender, reporter);
 
-        uint256 round = currentRound(agentId);
+        uint256 round = currentRoundAt(epoch, agentId);
         bytes32 position = keccak256(abi.encode(epoch, agentId, round, level == TeeLevel.NONE));
         if (_reportedBy[position][reporter]) revert AlreadyReported();
         _reportedBy[position][reporter] = true;
@@ -272,14 +272,21 @@ contract AntseedTeeAttestationAudits is AntseedVerificationModuleBase {
         return keccak256(abi.encode(epoch, agentId, level, imageDigest, round));
     }
 
-    /// @notice The report round of `agentId`: its revocations and clears plus every auditor suspension.
+    /// @notice The report round of `agentId` now: its revocations and clears plus the current
+    ///         roster's revocation nonce.
     function currentRound(uint256 agentId) public view returns (uint256) {
         return revocationRound[agentId] + auditorRegistry.revocationNonce();
     }
 
+    /// @notice The report round of reports about `epoch`: the revocation nonce comes from that
+    ///         epoch's roster, so a grace report keeps the roster it was audited under.
+    function currentRoundAt(uint256 epoch, uint256 agentId) public view returns (uint256) {
+        return revocationRound[agentId] + auditorRegistry.revocationNonceAt(epoch);
+    }
+
     /// @notice Whether `reporter` (a payout recipient) already reported in this position.
     function hasReported(uint256 epoch, uint256 agentId, bool revoke, address reporter) external view returns (bool) {
-        return _reportedBy[keccak256(abi.encode(epoch, agentId, currentRound(agentId), revoke))][reporter];
+        return _reportedBy[keccak256(abi.encode(epoch, agentId, currentRoundAt(epoch, agentId), revoke))][reporter];
     }
 
     function latestAttestation(uint256 agentId) external view returns (TeeAttestation memory) {

@@ -3,8 +3,10 @@ pragma solidity ^0.8.24;
 
 import { Ownable } from "@openzeppelin/contracts/access/Ownable.sol";
 import { Ownable2Step } from "@openzeppelin/contracts/access/Ownable2Step.sol";
+import { Checkpoints } from "@openzeppelin/contracts/utils/structs/Checkpoints.sol";
 
 import { IAntseedAuditorRegistry } from "../interfaces/IAntseedAuditorRegistry.sol";
+import { IAntseedEmissionsGateSource } from "../interfaces/IAntseedEmissionsGateSource.sol";
 import { IAntseedEpochSchedule } from "../interfaces/IAntseedEpochSchedule.sol";
 import { VerificationLib } from "./lib/VerificationLib.sol";
 
@@ -14,9 +16,19 @@ import { VerificationLib } from "./lib/VerificationLib.sol";
 ///         the 32 bits may be granted, and the `ROLE_*` constants name the bits the current audits use.
 ///         Removing any bit bumps `revocationNonce`, so audits drop reports that were waiting on the
 ///         auditor. An auditor with any role is listed (at most `MAX_AUDITORS`) and leaves the list when
-///         its mask becomes 0. Rewards go to the auditor itself: `payoutOfAt` is the seam a later
-///         registry uses to route several keys of one operator to one recipient.
+///         its mask becomes 0. Rewards go to the auditor itself.
+///
+///         Backend: the owner may hand the roster of every epoch from the next one on to another
+///         registry on the same epoch clock (`setBackend`; zero returns to the built-in roster), for
+///         example one that routes several keys of one operator to one recipient. Every epoch-scoped
+///         read follows the backend of the epoch it asks about, so the running epoch and the grace
+///         reports about it keep their roster, and modules and rewards never need rewiring. The
+///         revocation nonce of each backend period is offset by the epoch it starts in, so it never
+///         moves backwards across a switch and a report round of one period never comes back in a later
+///         one.
 contract AntseedAuditorRegistry is IAntseedAuditorRegistry, Ownable2Step {
+    using Checkpoints for Checkpoints.Trace208;
+
     uint32 public constant override ROLE_KBF = 1 << 0;
     uint32 public constant override ROLE_ACTIVITY_QUORUM = 1 << 1;
     uint32 public constant override ROLE_STATE_WITNESS = 1 << 2;
@@ -29,8 +41,10 @@ contract AntseedAuditorRegistry is IAntseedAuditorRegistry, Ownable2Step {
 
     IAntseedEpochSchedule public immutable emissionsGate;
 
-    uint256 public override revocationNonce;
+    uint256 private _revocationNonce;
     mapping(address auditor => uint32 roleMask) public roles;
+    /// @dev Per epoch the first applies from: `fromEpoch << 160 | backend` (backend 0 is built in).
+    Checkpoints.Trace208 private _backends;
 
     address[] private _auditorList;
     /// @dev Index in `_auditorList` plus one; zero while not listed.
@@ -41,6 +55,10 @@ contract AntseedAuditorRegistry is IAntseedAuditorRegistry, Ownable2Step {
     error InvalidProfile();
     error NotAuthorized();
     error TooManyAuditors();
+    error InvalidValue();
+    error GateMismatch();
+
+    event BackendSet(address indexed backend, uint256 fromEpoch);
 
     constructor(address emissionsGate_, address initialOwner) Ownable(initialOwner) {
         if (emissionsGate_.code.length == 0) revert InvalidAddress();
@@ -55,7 +73,7 @@ contract AntseedAuditorRegistry is IAntseedAuditorRegistry, Ownable2Step {
     function setAuditorRoles(address auditor, uint32 roleMask) external onlyOwner {
         if (auditor == address(0)) revert InvalidAddress();
         uint32 prev = roles[auditor];
-        if ((prev & roleMask) != prev) revocationNonce += 1;
+        if ((prev & roleMask) != prev) _revocationNonce += 1;
         roles[auditor] = roleMask;
         if (prev == 0 && roleMask != 0) {
             if (_auditorList.length >= MAX_AUDITORS) revert TooManyAuditors();
@@ -72,7 +90,23 @@ contract AntseedAuditorRegistry is IAntseedAuditorRegistry, Ownable2Step {
             _auditorList.pop();
             delete _listIndex[auditor];
         }
-        emit AuditorRolesSet(auditor, roleMask, revocationNonce);
+        emit AuditorRolesSet(auditor, roleMask, _revocationNonce);
+    }
+
+    /// @notice Hands the roster to `newBackend` from the next epoch on; zero returns to the built-in
+    ///         roster. A backend shares this registry's epoch clock and is never this registry.
+    function setBackend(address newBackend) external onlyOwner {
+        if (newBackend == address(this)) revert InvalidAddress();
+        if (newBackend != address(0)) {
+            if (newBackend.code.length == 0) revert InvalidAddress();
+            if (IAntseedEmissionsGateSource(newBackend).emissionsGate() != address(emissionsGate)) {
+                revert GateMismatch();
+            }
+        }
+        uint256 fromEpoch = emissionsGate.currentEpoch() + 1;
+        if (fromEpoch > type(uint48).max) revert InvalidValue();
+        _backends.push(uint48(fromEpoch), uint208((fromEpoch << 160) | uint160(newBackend)));
+        emit BackendSet(newBackend, fromEpoch);
     }
 
     /// @notice Sets the caller's public profile while it holds a role. The name is plain text of at
@@ -100,32 +134,57 @@ contract AntseedAuditorRegistry is IAntseedAuditorRegistry, Ownable2Step {
         return emissionsGate.currentEpoch();
     }
 
-    function payoutOf(address auditor) external pure override returns (address) {
-        return auditor;
+    /// @notice The registry `epoch`'s roster comes from; zero for the built-in one.
+    function backendAt(uint256 epoch) public view returns (address) {
+        return address(uint160(_backendEntry(epoch)));
     }
 
-    function payoutOfAt(address auditor, uint256) external pure override returns (address) {
-        return auditor;
+    function revocationNonce() external view override returns (uint256) {
+        return revocationNonceAt(emissionsGate.currentEpoch());
     }
 
-    function rolesAt(address auditor, uint256) external view override returns (uint32) {
-        return roles[auditor];
+    function revocationNonceAt(uint256 epoch) public view override returns (uint256) {
+        uint256 entry = _backendEntry(epoch);
+        address b = address(uint160(entry));
+        uint256 nonce = b == address(0) ? _revocationNonce : IAntseedAuditorRegistry(b).revocationNonceAt(epoch);
+        return ((entry >> 160) << 128) + nonce;
     }
 
-    function hasRoleAt(address auditor, uint256, uint32 roleMask) public view override returns (bool) {
-        return roleMask != 0 && (roles[auditor] & roleMask) == roleMask;
+    function payoutOf(address auditor) external view override returns (address) {
+        return payoutOfAt(auditor, emissionsGate.currentEpoch());
+    }
+
+    function payoutOfAt(address auditor, uint256 epoch) public view override returns (address) {
+        address b = backendAt(epoch);
+        return b == address(0) ? auditor : IAntseedAuditorRegistry(b).payoutOfAt(auditor, epoch);
+    }
+
+    function rolesAt(address auditor, uint256 epoch) external view override returns (uint32) {
+        address b = backendAt(epoch);
+        return b == address(0) ? roles[auditor] : IAntseedAuditorRegistry(b).rolesAt(auditor, epoch);
+    }
+
+    function hasRoleAt(address auditor, uint256 epoch, uint32 roleMask) external view override returns (bool) {
+        address b = backendAt(epoch);
+        return
+            b == address(0) ? _holds(auditor, roleMask) : IAntseedAuditorRegistry(b).hasRoleAt(auditor, epoch, roleMask);
     }
 
     function canActAt(address auditor, uint256 epoch, uint32 requiredRole) external view override returns (bool) {
-        return hasRoleAt(auditor, epoch, requiredRole);
+        address b = backendAt(epoch);
+        return b == address(0)
+            ? _holds(auditor, requiredRole)
+            : IAntseedAuditorRegistry(b).canActAt(auditor, epoch, requiredRole);
     }
 
     function rosterAt(uint256 epoch, uint32 roleMask) external view override returns (address[] memory) {
-        return _roster(epoch, roleMask);
+        address b = backendAt(epoch);
+        return b == address(0) ? _roster(roleMask) : IAntseedAuditorRegistry(b).rosterAt(epoch, roleMask);
     }
 
     function actorsAt(uint256 epoch, uint32 roleMask) external view override returns (address[] memory) {
-        return _roster(epoch, roleMask);
+        address b = backendAt(epoch);
+        return b == address(0) ? _roster(roleMask) : IAntseedAuditorRegistry(b).actorsAt(epoch, roleMask);
     }
 
     function auditorCount() external view returns (uint256) {
@@ -141,20 +200,30 @@ contract AntseedAuditorRegistry is IAntseedAuditorRegistry, Ownable2Step {
     }
 
     function auditorProfile(address auditor) external view override returns (AuditorProfile memory) {
-        return _profiles[auditor];
+        address b = backendAt(emissionsGate.currentEpoch());
+        return b == address(0) ? _profiles[auditor] : IAntseedAuditorRegistry(b).auditorProfile(auditor);
     }
 
     // ═══════════════════════════════════════════════════════════════════
     //                        INTERNAL
     // ═══════════════════════════════════════════════════════════════════
 
-    function _roster(uint256 epoch, uint32 roleMask) private view returns (address[] memory roster) {
+    function _backendEntry(uint256 epoch) private view returns (uint256) {
+        if (epoch > type(uint48).max) return _backends.latest();
+        return _backends.upperLookupRecent(uint48(epoch));
+    }
+
+    function _holds(address auditor, uint32 roleMask) private view returns (bool) {
+        return roleMask != 0 && (roles[auditor] & roleMask) == roleMask;
+    }
+
+    function _roster(uint32 roleMask) private view returns (address[] memory roster) {
         uint256 listed = _auditorList.length;
         roster = new address[](listed);
         uint256 count;
         for (uint256 i; i < listed; ++i) {
             address auditor = _auditorList[i];
-            if (hasRoleAt(auditor, epoch, roleMask)) roster[count++] = auditor;
+            if (_holds(auditor, roleMask)) roster[count++] = auditor;
         }
         assembly ("memory-safe") {
             mstore(roster, count)
