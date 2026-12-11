@@ -102,7 +102,7 @@
     "prebuild": "node ../../scripts/remove-paths.mjs dist",
     "build": "tsc",
     "test": "vitest run",
-    "typecheck": "tsc --noEmit"
+    "typecheck": "tsc --noEmit && tsc -p tsconfig.test.json"
   },
   "dependencies": {
     "ethers": "~6.16.0"

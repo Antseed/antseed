@@ -59,7 +59,7 @@ describe('worker attribution block', () => {
     // Too short to hold an ABI head plus the block.
     expect(decodeWorkerTail(hexlify(concat([entry(A, 1n), toBeHex(1, 1), WORKER_TAIL_MAGIC])))).toBeNull();
     const bytes = getBytes(block([entry(A, 1n)]));
-    bytes[bytes.length - 1] ^= 1;
+    bytes[bytes.length - 1]! ^= 1;
     expect(decodeWorkerTail(bytes)).toBeNull(); // bad magic
   });
 

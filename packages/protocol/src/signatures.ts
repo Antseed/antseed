@@ -238,9 +238,11 @@ export function encodeMetadata(metadata: SpendingAuthMetadata): string {
   ), metadata.workers);
 }
 
-export interface DecodedSpendingAuthMetadata extends Required<Omit<SpendingAuthMetadata, 'services'>> {
+export interface DecodedSpendingAuthMetadata extends Required<Omit<SpendingAuthMetadata, 'services' | 'workers'>> {
   version: bigint;
   services: Required<SpendingAuthServiceMetadata>[];
+  /** Optional, as on SpendingAuthMetadata: a pool's attribution, which decodeSpendingAuthMetadata always sets. */
+  workers?: WorkerAttribution[];
 }
 
 /**
