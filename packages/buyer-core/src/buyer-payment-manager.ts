@@ -75,6 +75,13 @@ const coveredRequestKey = (sellerPeerId: string, requestId: string): string => `
 const VIDEO_JOB_TTL_MS = 30 * 24 * 60 * 60_000;
 const MAX_VIDEO_JOBS = 1_000;
 const MAX_REQUEST_BILLING_ENTRIES = 512;
+/**
+ * A data call is priced per completed request only through its billing entry, so its entry is kept
+ * apart from the others: for as long as a call can take and be claimed, and never evicted by them.
+ */
+const DATA_BILLING_TTL_MS = 60 * 60_000;
+const MAX_DATA_BILLING_ENTRIES = 4_096;
+const isDataBilling = (entry: { requestFacts?: BillingRequestFacts }): boolean => entry.requestFacts?.kind === 'data';
 /** How long NeedAuth validation waits for the buyer's own response processing
  *  to record delivered unit usage before rejecting a positive claim. */
 const OBSERVED_UNIT_USAGE_WAIT_MS = 5_000;
@@ -1461,17 +1468,18 @@ export class BuyerPaymentManager {
 
   private _cleanupRequestBillingCache(now = Date.now()): void {
     for (const [requestId, entry] of this._requestBillingEntries) {
-      if (now - entry.createdAtMs > REQUEST_BILLING_TTL_MS) {
+      if (now - entry.createdAtMs > (isDataBilling(entry) ? DATA_BILLING_TTL_MS : REQUEST_BILLING_TTL_MS)) {
         this.clearRequestBilling(requestId);
       }
     }
   }
 
+  /** Evicts the oldest entries past each kind's cap: data calls and the rest never evict each other. */
   private _trimRequestBillingCache(): void {
-    while (this._requestBillingEntries.size > MAX_REQUEST_BILLING_ENTRIES) {
-      const oldest = this._requestBillingEntries.keys().next().value;
-      if (oldest === undefined) break;
-      this.clearRequestBilling(oldest);
+    for (const data of [false, true]) {
+      const cap = data ? MAX_DATA_BILLING_ENTRIES : MAX_REQUEST_BILLING_ENTRIES;
+      const ids = [...this._requestBillingEntries].filter(([, entry]) => isDataBilling(entry) === data).map(([requestId]) => requestId);
+      for (const requestId of ids.slice(0, Math.max(0, ids.length - cap))) this.clearRequestBilling(requestId);
     }
   }
 
@@ -1484,7 +1492,7 @@ export class BuyerPaymentManager {
     // A data call's price is per request, not per channel: keep its billing so an answer that
     // lands after its channel was replaced is still priced and checked as a data call.
     for (const [requestId, entry] of this._requestBillingEntries) {
-      if (entry.context.sellerPeerId === sellerPeerId && !entry.oneOffChannelId && entry.requestFacts?.kind !== 'data') {
+      if (entry.context.sellerPeerId === sellerPeerId && !entry.oneOffChannelId && !isDataBilling(entry)) {
         this.clearRequestBilling(requestId);
       }
     }
