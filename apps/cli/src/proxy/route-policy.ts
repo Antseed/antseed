@@ -2,8 +2,10 @@ import { createHash, timingSafeEqual } from 'node:crypto'
 import type { ModelRoutingPreferences } from '@antseed/node'
 import {
   findModelRoute,
+  isFreeOnlyPolicy,
   normalizePeerId,
   policyAllowsPeer,
+  withoutPriceCaps,
   type RoutingPolicy,
 } from '../routing-policy/policy.js'
 
@@ -98,6 +100,12 @@ export interface PolicyPeerFacts {
   cachedInputUsdPerMillion: number | null
   /** Highest per-image price the offer can charge (null for non-image offers). */
   imageUsdPerImage: number | null
+  /**
+   * Whether `buyer-core`'s billing predicate (`isRouteFreeByPrice`) classifies
+   * the resolved route as free (zero token pricing and absent/all-$0 unit model
+   * for the target protocol). Set only when evaluating a free-only policy.
+   */
+  freeBillingRoute?: boolean
   /** Null when the seller passes or can be verified; otherwise why it cannot. */
   unverifiedReason: string | null
   /** Whether the seller advertises the TEE verifier capability and has not failed its attestation. */
@@ -136,23 +144,36 @@ export function policyExclusionReasons(policy: RoutingPolicy, facts: PolicyPeerF
     if (facts.reputation === null) reasons.push(`reputation unknown, minimum ${policy.minReputation}`)
     else if (facts.reputation < policy.minReputation) reasons.push(`reputation ${Math.round(facts.reputation)} below ${policy.minReputation}`)
   }
+  reasons.push(...pricingExclusionReasons(policy, facts))
+  if (policy.requireVerified && facts.unverifiedReason) reasons.push(facts.unverifiedReason)
+  if (policy.requireTee && !facts.teeCapable) reasons.push(facts.teeFailure ? `TEE attestation failed: ${facts.teeFailure}` : 'no TEE')
+  return reasons
+}
+
+function pricingExclusionReasons(policy: RoutingPolicy, facts: PolicyPeerFacts): string[] {
+  const freeOnly = isFreeOnlyPolicy(policy)
+  if (freeOnly && facts.freeBillingRoute === true) return []
+  const reasons: string[] = []
   const isImageOffer = facts.imageUsdPerImage !== null
   if (isImageOffer) {
     reasons.push(...priceCapReasons('image', facts.imageUsdPerImage, policy.maxImageUsdPerImage, true))
-  } else {
-    reasons.push(...priceCapReasons('input', facts.inputUsdPerMillion, policy.maxInputUsdPerMillion, true))
-    reasons.push(...priceCapReasons('output', facts.outputUsdPerMillion, policy.maxOutputUsdPerMillion, true))
+  }
+  if (!isImageOffer || freeOnly) {
+    const requireKnownTokenPrices = !isImageOffer
+    reasons.push(...priceCapReasons('input', facts.inputUsdPerMillion, policy.maxInputUsdPerMillion, requireKnownTokenPrices))
+    reasons.push(...priceCapReasons('output', facts.outputUsdPerMillion, policy.maxOutputUsdPerMillion, requireKnownTokenPrices))
     // Cached input is input: without its own cap, the input cap bounds it. A
     // seller without a cached-input price never charges a cached rate, so the
     // cap only bites when one is advertised.
     if (policy.maxCachedInputUsdPerMillion !== undefined) {
       reasons.push(...priceCapReasons('cached input', facts.cachedInputUsdPerMillion, policy.maxCachedInputUsdPerMillion, false))
     } else {
-      reasons.push(...priceCapReasons('cached input', facts.cachedInputUsdPerMillion, policy.maxInputUsdPerMillion, false, 'input cap'))
+      reasons.push(...priceCapReasons('cached input', facts.cachedInputUsdPerMillion, policy.maxInputUsdPerMillion, false, requireKnownTokenPrices ? 'input cap' : 'cap'))
     }
   }
-  if (policy.requireVerified && facts.unverifiedReason) reasons.push(facts.unverifiedReason)
-  if (policy.requireTee && !facts.teeCapable) reasons.push(facts.teeFailure ? `TEE attestation failed: ${facts.teeFailure}` : 'no TEE')
+  if (freeOnly && facts.freeBillingRoute === false && reasons.length === 0) {
+    reasons.push('billing route is not free, free sellers only')
+  }
   return reasons
 }
 
@@ -169,14 +190,7 @@ function priceCapReasons(label: string, price: number | null, cap: number | unde
  * `requireTee` still applies, since a router reads the whole conversation.
  */
 export function routingServicePolicy(policy: RoutingPolicy): RoutingPolicy {
-  const {
-    maxInputUsdPerMillion: _input,
-    maxOutputUsdPerMillion: _output,
-    maxCachedInputUsdPerMillion: _cached,
-    maxImageUsdPerImage: _image,
-    requireVerified: _verified,
-    ...rest
-  } = policy
+  const { requireVerified: _verified, ...rest } = withoutPriceCaps(policy)
   return rest
 }
 

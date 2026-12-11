@@ -1,6 +1,6 @@
 {
   "name": "@antseed/protocol",
-  "version": "0.1.22",
+  "version": "0.1.23",
   "description": "Antseed wire protocol: message types, frame/HTTP/payment codecs, and EIP-712 payment signatures. Portable — no Node-only dependencies",
   "type": "module",
   "files": [
@@ -76,6 +76,10 @@
     "./peer-metadata": {
       "import": "./dist/peer-metadata.js",
       "types": "./dist/peer-metadata.d.ts"
+    },
+    "./reasoning": {
+      "import": "./dist/reasoning.js",
+      "types": "./dist/reasoning.d.ts"
     },
     "./peer-pricing": {
       "import": "./dist/peer-pricing.js",

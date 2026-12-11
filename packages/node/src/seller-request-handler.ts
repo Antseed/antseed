@@ -68,6 +68,7 @@ import { captureUnitBillingContext, computeFinalUnitBilling, estimateUnitRequest
 import { nativeVideoAcceptance, nativeVideoDelivered, nativeVideoRoute, requestService, type NativeVideoRoute } from '@antseed/api-adapter';
 import type { PendingResourceCharge, ResourceOwnershipStore } from './resources/resource-ownership-store.js';
 import type { ServiceApiProtocol } from './types/service-api.js';
+import type { ServiceCapabilities } from './discovery/peer-metadata.js';
 import { announcedProviderId } from './discovery/provider-id.js';
 import { isNativeVideoProtocol } from '@antseed/protocol/service-api';
 import { speechVoiceProblem } from '@antseed/protocol/peer-metadata';
@@ -81,7 +82,7 @@ import { ExposedSseStream, exposedJsonBody, type SellerCost } from './utils/resp
 import { usageForBilling } from '@antseed/buyer-core';
 import { isCanonicalRequestPath } from './proxy/request-path.js';
 import { SERVICE_REQUIRED, billedRequestBody, requestedMaxOutputTokens, type BilledRequestBody } from './requested-service.js';
-import { buildSelfHealthErrorResponse, buildUpstreamRateLimitedResponse, buildUpstreamUnavailableResponse, describeUpstreamError, isUpstreamAccountError, isUpstreamFailureStatus, isVideoDownloadBusy } from './health/self-health-error.js';
+import { buildSelfHealthErrorResponse, buildUpstreamRateLimitedResponse, buildUpstreamUnavailableResponse, describeUpstreamError, isUpstreamAccountError, isUpstreamFailureStatus, isVideoDownloadBusy, upstreamBotBlock } from './health/self-health-error.js';
 import type { ServicePerformanceTracker } from './health/service-performance.js';
 import { StreamOutcome } from './health/stream-outcome.js';
 import { routingProtocolForPath, routingProtocolOf, routingRequestOf, routingWireProtocol, ROUTING_PROTOCOLS, type RoutingProtocol } from '@antseed/protocol/routing';
@@ -109,6 +110,11 @@ export function assertSingleRoutingService(providers: readonly Provider[]): void
   }
 }
 
+/** The key under which the same-name check groups one provider's service: the name, case-insensitive, and the service. */
+export function sameNameServiceKey(providerName: string, service: string): string {
+  return `${providerName.toLowerCase()}\u0000${service}`;
+}
+
 /**
  * Upstreams sharing a provider name must announce a service they both list
  * with the same terms: price, API protocols, unit billing models and
@@ -126,9 +132,9 @@ export function assertSameNameUpstreamsAgree(providers: readonly Provider[]): vo
         pricing: provider.pricing.services?.[service] ?? provider.pricing.defaults,
         protocols: [...(provider.serviceApiProtocols?.[service] ?? [])].sort(),
         unitBilling: provider.serviceUnitBillingModels?.[service] ?? null,
-        capabilities: provider.serviceCapabilities?.[service] ?? null,
+        capabilities: comparableCapabilities(provider.serviceCapabilities?.[service]),
       });
-      const key = `${provider.name.toLowerCase()}\u0000${service}`;
+      const key = sameNameServiceKey(provider.name, service);
       const first = terms.get(key);
       if (!first) {
         terms.set(key, { provider, terms: announced });
@@ -145,6 +151,20 @@ export function assertSameNameUpstreamsAgree(providers: readonly Provider[]): vo
       }
     }
   }
+}
+
+/**
+ * How the same-name check compares one service's capabilities: JSON with object
+ * keys sorted, and `reasoningEfforts` as a set (signed metadata sorts it too).
+ * Absent and empty lists stay different, and every other array keeps its order.
+ */
+export function sameNameCapabilitiesKey(capabilities: ServiceCapabilities | undefined): string {
+  return canonicalJson(comparableCapabilities(capabilities));
+}
+
+function comparableCapabilities(capabilities: ServiceCapabilities | undefined): ServiceCapabilities | null {
+  const efforts = capabilities?.reasoningEfforts;
+  return efforts ? { ...capabilities, reasoningEfforts: [...efforts].sort() } : capabilities ?? null;
 }
 
 /** JSON with object keys sorted, so equal values compare equal. */
@@ -1207,11 +1227,12 @@ export class SellerRequestHandler {
           const upstreamError = statusCode >= 400 ? new TextDecoder().decode(upstreamBody.slice(0, 2_000)) : '';
           this._deps.emit('provider:response', { provider, service: requestedModel, statusCode, body: upstreamError, billable: videoRoute?.action !== 'retrieve' });
           const upstreamStatusCode = statusCode;
-          let maskedAs: 'account' | 'self-health' | null = null;
+          let maskedAs: 'account' | 'blocked' | 'self-health' | null = null;
           if (!streamedResponseStarted && isUpstreamAccountError(statusCode, upstreamError)) {
+            // A Cloudflare block is masked too: it refused the seller's request, and its page names the upstream.
+            maskedAs = upstreamBotBlock(statusCode, upstreamError) ? 'blocked' : 'account';
             response = buildUpstreamUnavailableResponse(request.requestId, requestedModel);
             statusCode = response.statusCode;
-            maskedAs = 'account';
           } else if (!streamedResponseStarted && statusCode === 429 && !isVideoDownloadBusy(statusCode, upstreamError)) {
             response = buildUpstreamRateLimitedResponse(request.requestId, requestedModel, takeHeader({ ...response.headers }, 'retry-after'));
           }
@@ -1344,6 +1365,7 @@ export class SellerRequestHandler {
         const latencyMs = finishedAt - startTime;
         // Video jobs are polled and downloaded on their own schedule: their timing says nothing about the model.
         if (!videoRoute && requestedModel !== 'unknown') {
+          streamOutcome.finish(finishedAt);
           const { firstTokenAt } = streamOutcome;
           this._deps.servicePerformance?.record(provider.name, requestedModel, {
             ok: failureMessage === null && !streamOutcome.failed && !isUpstreamFailureStatus(statusCode),

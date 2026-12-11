@@ -1,6 +1,25 @@
 /** Test-only: a request and a response to hand the buyer proxy's handler, without a socket. */
 import { Readable } from 'node:stream'
+import type { AntseedNode } from '@antseed/node'
 import type { BuyerProxy } from './buyer-proxy.js'
+
+/**
+ * A seller's `sendRequestStream` that streams `chunks` as its whole answer, with
+ * `headers`; the last chunk ends the wire.
+ */
+export function streamingSellerStub(
+  chunks: string[],
+  headers: Record<string, string> = { 'content-type': 'text/event-stream' },
+): AntseedNode['sendRequestStream'] {
+  return async (_peer, sent, callbacks) => {
+    const start = { requestId: sent.requestId, statusCode: 200, headers, body: new Uint8Array() }
+    callbacks.onResponseStart?.(start, { streaming: true })
+    for (const [index, part] of chunks.entries()) {
+      await callbacks.onResponseChunk?.({ requestId: sent.requestId, data: Buffer.from(part), done: index === chunks.length - 1 })
+    }
+    return { ...start, body: Buffer.from(chunks.join('')) }
+  }
+}
 
 export function makeProxyRequest(options: {
   method?: string
@@ -89,4 +108,8 @@ export async function invokeProxy(proxy: BuyerProxy, req: Readable): Promise<Ret
   const res = makeProxyResponse()
   await (proxy as any)._handleRequest(req, res)
   return res
+}
+/** About 5 MiB of one SSE frame, repeated: longer than any body the proxy once read whole (4 MiB). */
+export function repeatSseFrameBeyondInspectionLimit(frame: string): string {
+  return frame.repeat(Math.ceil((5 * 1024 * 1024) / frame.length))
 }

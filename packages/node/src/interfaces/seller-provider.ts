@@ -115,6 +115,17 @@ export interface Provider {
    */
   stop?(): Promise<void>;
 
+  /**
+   * Optional: fill, in place, `serviceCapabilities` the seller left unset from
+   * the upstream's own free model metadata (for example `reasoningEfforts`).
+   * The host calls it once, after a successful `init()` and before the seller
+   * announces anything, and only when it can reconcile providers that share a
+   * name and filled a shared service differently (as `antseed seller start`
+   * does). A host that never calls it announces the configured capabilities.
+   * A failed read leaves capabilities as they are; the host ignores a throw.
+   */
+  fillCapabilities?(): Promise<void>;
+
   /** Return current and maximum concurrent request counts */
   getCapacity(): { current: number; max: number };
 
