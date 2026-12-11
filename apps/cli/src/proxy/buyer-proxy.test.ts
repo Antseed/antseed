@@ -4034,28 +4034,43 @@ test("a seller's refusal to relay a data API's answer reaches the client and nev
   }
 })
 
-test("a data answer's Location becomes the proxy path of the same service, pinned as the call was", async () => {
-  for (const [location, pinned, expected] of [
-    ['/orders/1?expand=items', false, '/v1/data/flights/orders/1?expand=items'],
-    ['/orders/1', true, 'PINNED/orders/1'],
-    ['https://api.example.com/orders/1', false, undefined],
-    ['//evil.example/orders/1', true, undefined],
-    ['/orders/../admin', false, undefined],
+test("a data answer's Location is returned only when it leads back to the same seller and provider", async () => {
+  const twoProviders = (peer: PeerInfo) => {
+    peer.providers = [...(peer.providers ?? []), 'api402b']
+    peer.providerServiceApiProtocols = { ...peer.providerServiceApiProtocols, api402b: { services: { flights: ['http-402'] } } }
+    peer.providerServiceUnitBillingModels = {
+      ...peer.providerServiceUnitBillingModels,
+      api402b: { services: { flights: { 'http-402': { version: 1, components: [{ unit: 'completed_requests', priceUsd: 0.009 }] } } } },
+    }
+    return peer
+  }
+  for (const [label, location, options, expected] of [
+    ['an unpinned call comes back pinned to the seller that answered', '/orders/1?expand=items', {}, 'PIN/orders/1?expand=items'],
+    ['a pinned call keeps its pin', '/orders/1', { pinned: true }, 'PIN/orders/1'],
+    ['a call that named its provider loses it', '/orders/1', { provider: 'api402' }, undefined],
+    ['a seller with two providers for the service loses it', '/orders/1', { twoProviders: true }, undefined],
+    ['an absolute URL is dropped', 'https://api.example.com/orders/1', {}, undefined],
+    ['a scheme-relative URL is dropped', '//evil.example/orders/1', { pinned: true }, undefined],
+    ['a dot segment is dropped', '/orders/../admin', {}, undefined],
   ] as const) {
+    const opts = options as { pinned?: boolean; provider?: string; twoProviders?: boolean }
     const data = makeDataPeer('b')
+    if (opts.twoProviders) twoProviders(data)
     const proxy = makeBuyerProxyWithPeers([data], [data], permissiveRouter())
     ;(proxy as any)._node.sendRequest = async (_peer: PeerInfo, request: { requestId: string }) => ({
       requestId: request.requestId, statusCode: 201,
       headers: { 'content-type': 'application/json', Location: location, 'x-antseed-data-response': 'provider' },
       body: Buffer.from('{"id":1}'),
     })
-    const path = pinned ? `/v1/data/${data.peerId}@flights/orders` : '/v1/data/flights/orders'
-    const res = await invokeProxy(proxy, makeProxyRequest({ path, body: { flight: 'LY1' } }))
-    assert.equal(res.statusCode, 201, location)
-    const want = expected?.replace('PINNED', `/v1/data/${data.peerId}@flights`)
-    assert.equal(res.headers['location'], want, location)
-    // The rewritten path is itself a data call to the same service.
-    if (want) assert.equal(dataServiceRoute({ path: want })?.service, pinned ? `${data.peerId}@flights` : 'flights')
+    const path = opts.pinned ? `/v1/data/${data.peerId}@flights/orders` : '/v1/data/flights/orders'
+    const res = await invokeProxy(proxy, makeProxyRequest({
+      path, body: { flight: 'LY1' }, ...(opts.provider ? { headers: { 'x-antseed-provider': opts.provider } } : {}),
+    }))
+    assert.equal(res.statusCode, 201, label)
+    const want = expected?.replace('PIN', `/v1/data/${data.peerId}@flights`)
+    assert.equal(res.headers['location'], want, label)
+    // The rewritten path is itself a data call to the same service on the same seller.
+    if (want) assert.equal(dataServiceRoute({ path: want })?.service, `${data.peerId}@flights`, label)
   }
 })
 
@@ -4069,7 +4084,7 @@ test("a data API's error returned without a retry keeps its Location as a proxy 
   })
   const res = await invokeProxy(proxy, makeProxyRequest({ path: '/v1/data/flights/orders', body: { flight: 'LY1' } }))
   assert.equal(res.statusCode, 409)
-  assert.equal(res.headers['location'], '/v1/data/flights/orders/7')
+  assert.equal(res.headers['location'], `/v1/data/${data.peerId}@flights/orders/7`)
 })
 
 test('only a data answer keeps a Location, and only once it is a path through this proxy', () => {

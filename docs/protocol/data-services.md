@@ -81,9 +81,12 @@ on the base URL's origin and under its base path, and strips that path (with bas
 `https://api.example.com/v2`, both `/v2/orders/1` and `https://api.example.com/v2/orders/1` are
 `/orders/1`; `/v1/x` and another origin are dropped). The seller relays the value only when it
 passes the same checks as a data call's path (no `..`, no encoded slash or semicolon, no scheme or
-authority) and drops any other, never passing it on as received. The buyer proxy gives it as
-`/v1/data/<service><path>`, or as `/v1/data/<peerId>@<service><path>` when the call was pinned.
-Following it is a new call to the data service, billed on its own.
+authority) and drops any other, never passing it on as received. A Location is returned only
+when it leads back to the same seller and provider; otherwise it is omitted. The buyer proxy gives
+it as `/v1/data/<peerId>@<service><path>`, pinned to the seller that answered, and omits it when
+the call named a provider or that seller announces more than one provider for the service, since
+nothing in the URL could bring the next call back to the same upstream (`x-antseed-provider` still
+says which provider answered). Following it is a new call to the data service, billed on its own.
 
 The provider receives the call at `/v1/data/<service>/<path>`, with the service it is billed as
 written in one form whatever escapes or case the buyer used, and the API's path as sent.
@@ -131,9 +134,9 @@ backed by one API, it:
   its own margin, as a `completed_requests` price under `serviceUnitBillingModels`. A data service
   announces `http-402` and no other protocol: a seller that also sells chat does it under another
   service name;
-- names it so a buyer can call it: printable ASCII, with no `/`, `\`, control character or
+- names it so a buyer can call it: printable ASCII, with no `/`, `\`, `;`, control character or
   surrounding space, not `.` or `..`, and not starting like a seller pin (a 40-hex peer id, then
-  `@`). A buyer matches the name exactly, letter case included. One provider name offers it from
+  `@`). The name, escaped, is a segment of the call's path, so the path rules above apply to it too. A buyer matches the name exactly, letter case included. One provider name offers it from
   one upstream: each upstream keeps its own state, so two of them under one name are refused;
 - answers every request under `/v1/data/<service>/` by calling the API at the rest of the path,
   paying the API's 402 with its own wallet or a payment service it uses, and returns the API's
