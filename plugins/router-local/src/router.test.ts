@@ -209,6 +209,33 @@ describe('LocalRouter', () => {
     expect(router.selectPeer(makeRequest('flights'), [chatOnly])?.peerId).toBe(chatOnly.peerId);
   });
 
+  it('sends a data request naming its provider only through that provider, and prices it there', () => {
+    const router = new LocalRouter({ maxPricing: { defaults: { inputUsdPerMillion: 1_000, outputUsdPerMillion: 1_000 } } });
+    // One seller with the name as a chat model and as a data service, under two providers.
+    const mixed = makePeer({
+      peerId: '1'.repeat(40) as PeerInfo['peerId'],
+      providers: ['chat', 'api402'],
+      providerPricing: { chat: { defaults: { inputUsdPerMillion: 1, outputUsdPerMillion: 1 }, services: { flights: { inputUsdPerMillion: 1, outputUsdPerMillion: 1 } } } },
+      providerServiceApiProtocols: {
+        chat: { services: { flights: ['openai-chat-completions'] } },
+        api402: { services: { flights: ['http-402'] } },
+      },
+      providerServiceUnitBillingModels: dataServiceOf('api402', 0.01).providerServiceUnitBillingModels,
+    });
+    const other = makePeer({ peerId: '2'.repeat(40) as PeerInfo['peerId'], providers: ['api402'], ...dataServiceOf('api402', 0.02) });
+    const naming = (provider: string): SerializedHttpRequest => {
+      const request = { ...makeRequest('flights'), path: '/v1/data/flights/search' };
+      return { ...request, headers: { ...request.headers, 'x-antseed-provider': provider } };
+    };
+    // The seller never sends a data call named to its chat provider to another provider.
+    expect(router.allowsPeerForPolicy(naming('chat'), mixed)).toBe(false);
+    expect(router.selectPeer(naming('chat'), [mixed])).toBeNull();
+    expect(router.selectPeer(naming('chat'), [mixed, other])?.peerId).toBe(other.peerId);
+    // Named to its data provider, it goes there, priced at that provider's price per call.
+    expect(router.allowsPeerForPolicy(naming('api402'), mixed)).toBe(true);
+    expect(router.selectPeer(naming('api402'), [other, mixed])?.peerId).toBe(mixed.peerId);
+  });
+
   it('ranks data sellers by their price per call, not by the token prices they list', () => {
     const router = new LocalRouter({ maxPricing: { defaults: { inputUsdPerMillion: 1_000, outputUsdPerMillion: 1_000 } } });
     const tokens = (usd: number) => ({ api402: { defaults: { inputUsdPerMillion: usd, outputUsdPerMillion: usd }, services: { flights: { inputUsdPerMillion: usd, outputUsdPerMillion: usd } } } });
