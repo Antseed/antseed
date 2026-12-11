@@ -1102,10 +1102,11 @@ describe('pool deadlines and capacity', () => {
     return `ws://127.0.0.1:${await pool.start()}`;
   }
 
-  function startWorker(poolUrl: string, services: Record<string, string>, maxConcurrency = 1): PoolWorker {
+  function startWorker(poolUrl: string, services: Record<string, string>, maxConcurrency = 1, extra: { poolSilenceMs?: number; log?: (line: string) => void } = {}): PoolWorker {
     const worker = new PoolWorker({
       poolUrl, baseUrl: upstream.url, services, privateKey: Wallet.createRandom().privateKey, encryptionKey: generateWorkerEncryptionKey(), maxConcurrency,
       channelVerifier: async () => true, // no chain in these tests
+      ...extra,
     });
     workers.push(worker);
     worker.start();
@@ -1200,6 +1201,32 @@ describe('pool deadlines and capacity', () => {
     expect(b).toEqual({ status: 200, content: 'echo second' });
     expect(upstream.bodies).toHaveLength(2);
     expect(pool.capacity().current).toBe(0);
+  });
+
+  it('keeps pinging a worker while a slow buyer pauses its reads, so the worker stays through the stall', async () => {
+    const poolUrl = await setup(async (_body, res) => {
+      res.writeHead(200, { 'content-type': 'text/event-stream' });
+      res.write(`data: ${JSON.stringify({ choices: [{ delta: { content: 'hel' } }] })}\n\n`);
+      // Still generating when the worker would give up on a silent pool.
+      await sleep(800);
+      res.end(`data: ${JSON.stringify({ choices: [{ delta: { content: 'lo' } }] })}\n\ndata: ${JSON.stringify({ choices: [], usage: { prompt_tokens: 5, completion_tokens: 2 } })}\n\ndata: [DONE]\n\n`);
+    }, { heartbeatIntervalMs: 100 });
+    const lines: string[] = [];
+    startWorker(poolUrl, { [SERVICE]: 'local' }, 1, { poolSilenceMs: 400, log: (line) => lines.push(line) });
+    await waitFor(() => provider.services.includes(SERVICE));
+    const certificate = (JSON.parse(new TextDecoder().decode((await provider.handleControlRequest({
+      requestId: 'assign', method: 'POST', path: '/_antseed/provider/colony-pool/assign', headers: {}, body: enc({ model: SERVICE }),
+    })).body)) as { workers: Array<{ worker: string; key: string }> }).workers[0]!;
+    const sealed = await sealRequest({ body: enc({ model: SERVICE, stream: true, messages: [{ role: 'user', content: 'hi' }] }), worker: certificate.worker, workerKey: certificate.key, buyer: binding });
+    let chunks = 0;
+    // The buyer's connection takes the first chunk, then stays behind for longer than the worker's silence limit.
+    const response = await provider.handleRequestStream(
+      { requestId: 'stalled', method: 'POST', path: '/v1/chat/completions', headers: {}, body: sealed.body },
+      { onResponseStart: () => {}, onResponseChunk: (chunk) => { if (!chunk.done && chunks++ === 0) return sleep(1_200).then(() => {}); } },
+    );
+    expect(response.statusCode).toBe(200);
+    expect(upstream.aborted).toBe(0);
+    expect(lines.some((line) => line.includes('reconnecting'))).toBe(false);
   });
 
   it('disconnects a worker that stops answering pings without closing', async () => {

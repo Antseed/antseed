@@ -486,8 +486,12 @@ export class ColonyPool {
     });
     this.pingTimer = setInterval(() => {
       for (const worker of [...this.workers.values()]) {
-        // Paused for slow buyers, it can't read the worker's pongs: not the worker's silence.
-        if (worker.paused) continue;
+        // Paused for slow buyers, it can't read the worker's pongs: not the worker's silence. Still pinged,
+        // so the worker keeps hearing from the pool while the buyer catches up (up to the buyer-stall deadline).
+        if (worker.paused) {
+          worker.ws.ping();
+          continue;
+        }
         if (worker.missedPings >= MAX_MISSED_PINGS) {
           this.log(`worker ${worker.address} stopped answering pings; disconnecting it`);
           worker.ws.terminate(); // its close event drops it and fails what it was serving
