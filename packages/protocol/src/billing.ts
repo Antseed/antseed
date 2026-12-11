@@ -232,6 +232,9 @@ export function unitUsageFromReport(report: UnitBillingUsageReportV1): UnitBilli
   return { units };
 }
 
+/** A 32-bit float's significand keeps 23 bits: its rounding gap is at most one part in 2^23. */
+const FLOAT32_ULP_DENOM = 1n << 23n;
+
 export interface MaxAcceptableClaimOptions {
   /**
    * The work met a positive rate on the buyer's own inputs, even if its
@@ -243,12 +246,14 @@ export interface MaxAcceptableClaimOptions {
 /**
  * The most a seller may claim for work the buyer prices at `buyerCost` itself:
  * that cost times `multiplier`, plus room for rounding. Announced prices travel
- * as 32-bit floats while a seller prices with the values it configured, so an
- * honest claim can round one base unit above the buyer's own figure, and a
- * little more on a very large one. Nothing is acceptable for work the buyer
- * prices at zero, unless `pricedBeforeRounding` says it met a positive rate:
- * then the seller may still round it to one base unit. A negative cost, or a
- * multiplier that is zero, negative or not finite, accepts nothing.
+ * as 32-bit floats and reach the buyer as the shortest decimal that maps back
+ * to the float, while a seller prices with the values it configured. The two
+ * prices can differ by up to one part in 2^23, so a positive cost allows
+ * `1 + ceil(buyerCost / 2^23)` base units above it. Nothing is acceptable for
+ * work the buyer prices at zero, unless `pricedBeforeRounding` says it met a
+ * positive rate: then the seller may still round it to one base unit. A
+ * negative cost, or a multiplier that is zero, negative or not finite, accepts
+ * nothing.
  */
 export function maxAcceptableClaim(
   buyerCost: bigint,
@@ -260,26 +265,8 @@ export function maxAcceptableClaim(
   const scaled = Math.ceil(Number(buyerCost) * multiplier);
   // A finite but absurd multiplier can still overflow the product: fail closed.
   if (!Number.isFinite(scaled)) return 0n;
-  return BigInt(scaled) + 1n + buyerCost / 10_000_000n;
-}
-
-/**
- * Whether the usage meets at least one matching component with a positive
- * price. A priced charge can still round to zero base units on the buyer
- * while the seller, pricing with the values it configured rather than the
- * 32-bit floats it announced, rounds it to one.
- */
-export function hasPricedUnitBilling(
-  model: UnitBillingModelV1,
-  context: UnitBillingContext,
-  usage: UnitBillingUsage,
-): boolean {
-  if (validateUnitBillingModelV1(model).length > 0) return false;
-  return model.components.some((component) =>
-    normalizedUnitCount(usage, component.unit) > 0
-    && componentMatchesContext(component, context)
-    && Number.isFinite(component.priceUsd)
-    && component.priceUsd > 0);
+  const allowance = 1n + (buyerCost + FLOAT32_ULP_DENOM - 1n) / FLOAT32_ULP_DENOM;
+  return BigInt(scaled) + allowance;
 }
 
 /** What the buyer made of a seller's unit usage report that passed validation. */

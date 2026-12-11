@@ -2164,7 +2164,9 @@ export class BuyerPaymentManager {
    *
    * The buyer uses the seller's claimed cost to advance the cumulative amount,
    * but validates it against the buyer's own cost of the response: priced from
-   * the token counts passed in, or from a raw byte count when none are. For a
+   * the token counts passed in, or from a raw byte count when none are. A count
+   * passed as `0n` is a reported count: when the buyer has pricing for the
+   * seller, it prices to zero and never falls back to the byte count. For a
    * claim without a request ID, when local pricing is available, the cap comes
    * from `maxAcceptableClaim`: the estimate multiplied by the applicable
    * tolerance and rounded up, plus its rounding allowance. An estimate that met
@@ -2225,12 +2227,17 @@ export class BuyerPaymentManager {
 
     // Prefer reported token counts (from seller headers or buyer's parsed response usage)
     // over byte-based estimation. Byte estimation inflates tokens due to JSON/SSE overhead.
-    // Also treat seller-claimed cost of 0 as authoritative — don't fall back to byte estimation.
-    // A worker's authenticated usage is the count, even when it is zero.
+    // Any reported count is the count, even when it is zero: when the buyer has
+    // pricing for the seller, explicit zero counts price to zero and never fall
+    // back to the bytes. So does a worker's authenticated usage, and a
+    // seller-claimed cost of 0 is authoritative too. Only a call that omits
+    // every count estimates from bytes.
     const workerUsage = workerDelivery?.usage;
-    const hasReportedTokens = workerUsage != null || (responseStats.reportedInputTokens != null && responseStats.reportedInputTokens > 0n) ||
-      (responseStats.reportedOutputTokens != null && responseStats.reportedOutputTokens > 0n) ||
-      (responseStats.sellerClaimedCost != null && responseStats.sellerClaimedCost === 0n);
+    const hasReportedTokens = workerUsage != null
+      || responseStats.reportedInputTokens != null
+      || responseStats.reportedOutputTokens != null
+      || responseStats.reportedCachedInputTokens != null
+      || (responseStats.sellerClaimedCost != null && responseStats.sellerClaimedCost === 0n);
 
     let estimatedInputTokens: bigint;
     let estimatedOutputTokens: bigint;
@@ -2542,7 +2549,6 @@ export class BuyerPaymentManager {
       : 0n;
     const unitBillingModel = requestBilling?.unitModel;
     let acceptedUnitCost = 0n;
-    let unitPriced = false;
     let unitUsage: UnitBillingUsage | undefined;
     if (!requestBilling || !unitBillingModel) {
       if (sellerTotalCost > 0n) {
@@ -2573,14 +2579,9 @@ export class BuyerPaymentManager {
         observedUnitUsage,
       );
       acceptedUnitCost = validatedUnits.costUsdc;
-      unitPriced = validatedUnits.priced;
       unitUsage = validatedUnits.usage;
     }
 
-    const buyerEstimate = tokenEstimate + acceptedUnitCost;
-    if (sellerTotalCost > 0n && buyerEstimate <= 0n && !tokenPriced && !unitPriced) {
-      throw new Error("Positive NeedAuth total cost recomputed to zero");
-    }
     debugLog(
       `[BuyerPayment] NeedAuth hybrid billing: token=${tokenEstimate} unit=${acceptedUnitCost} sellerTotal=${sellerTotalCost} — validated`,
     );
@@ -2674,7 +2675,8 @@ export class BuyerPaymentManager {
     const ledger = this._requestLedgers.get(sellerPeerId);
     let record = payload.lastRequestCost != null && payload.requestId ? ledger?.get(payload.requestId) : undefined;
     if (record?.costCounted) record = undefined;
-    if (hasPositiveCost(payload.lastRequestCost) && !record) {
+    const sellerPositive = hasPositiveCost(payload.lastRequestCost);
+    if (sellerPositive && !record) {
       debugWarn(
         `[BuyerPayment] Refusing NeedAuth from ${sellerPeerId.slice(0, 12)}... claiming a cost for request ` +
         `${payload.requestId ?? '(none)'}: nothing is owed for it`,
@@ -2683,10 +2685,13 @@ export class BuyerPaymentManager {
     }
     // A response whose priced parts all round to zero on the buyer still
     // allows one base unit per priced part, so a positive claim for it is not
-    // a mismatch: the checks below judge it.
-    const sellerPositive = hasPositiveCost(payload.lastRequestCost);
-    const buyerPricedZero = record?.costUsdc === 0n && reconciledPricedParts(record) !== undefined;
-    if (record && sellerPositive !== (record.costUsdc > 0n) && !(sellerPositive && buyerPricedZero)) {
+    // a mismatch: the checks below judge it. A zero claim for it is no
+    // mismatch either: both sides priced it at zero, and it is retired below.
+    const buyerHasClaimableCost = record !== undefined && (
+      record.costUsdc > 0n
+      || (record.costUsdc === 0n && reconciledPricedParts(record) !== undefined)
+    );
+    if (record && (sellerPositive ? !buyerHasClaimableCost : record.costUsdc > 0n)) {
       // One side puts a cost on the request and the other none: the buyer cut
       // the attempt off with nothing it can price, or the frame is for an
       // earlier attempt (a retry keeps the request ID). Nothing counts as

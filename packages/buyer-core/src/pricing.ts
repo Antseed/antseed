@@ -93,11 +93,26 @@ export function computeCostUsdc(
   pricing: ServicePricing,
   cachedInputTokens = 0,
 ): bigint {
+  return roundTokenSubtotal(sumTokenCosts(freshInputTokens, outputTokens, pricing, cachedInputTokens));
+}
+
+/** The token terms' sum in USD times one million (rates are per million tokens), before rounding. */
+function sumTokenCosts(
+  freshInputTokens: number,
+  outputTokens: number,
+  pricing: ServicePricing,
+  cachedInputTokens = 0,
+): number {
   const cachedPrice = pricing.cachedInputUsdPerMillion ?? pricing.inputUsdPerMillion;
   const freshCost = freshInputTokens * pricing.inputUsdPerMillion;
   const cachedCost = cachedInputTokens * cachedPrice;
   const outputCost = outputTokens * pricing.outputUsdPerMillion;
-  const costUsd = (freshCost + cachedCost + outputCost) / 1_000_000;
+  return freshCost + cachedCost + outputCost;
+}
+
+/** Round a `sumTokenCosts` subtotal to USDC base units; a non-finite result is `0n`. */
+function roundTokenSubtotal(subtotal: number): bigint {
+  const costUsd = subtotal / 1_000_000;
   const costBaseUnits = Math.max(0, Math.round(costUsd * 1_000_000));
   if (!Number.isFinite(costBaseUnits)) return 0n;
   return BigInt(costBaseUnits);
@@ -162,15 +177,12 @@ export function priceUsageUsdc(usage: UsageCounts, pricing: ServicePricing): Pri
   if (fresh === null || cached === null || output === null) {
     return { costUsdc: 0n, priced: false };
   }
-  const cachedPrice = pricing.cachedInputUsdPerMillion ?? pricing.inputUsdPerMillion;
-  const totalCost = fresh * pricing.inputUsdPerMillion
-    + cached * cachedPrice
-    + output * pricing.outputUsdPerMillion;
-  if (!Number.isFinite(totalCost)) {
+  const subtotal = sumTokenCosts(fresh, output, pricing, cached);
+  if (!Number.isFinite(subtotal)) {
     return { costUsdc: 0n, priced: false };
   }
   return {
-    costUsdc: computeCostUsdc(fresh, output, pricing, cached),
+    costUsdc: roundTokenSubtotal(subtotal),
     priced: hasPricedTokens(fresh, output, pricing, cached),
   };
 }

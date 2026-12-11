@@ -207,7 +207,7 @@ describe('review probes: the buyer\'s record of what it has paid', () => {
     expect(signed(), 'paid on a channel that was not live when the response arrived').toBe(0n);
   });
 
-  it('adversarial seller, every kind of attempt and frame: never verified past what the buyer recorded (plus a base unit of rounding each), nor signed past one window above that, however many buyer 402 retries (300 random sessions)', async () => {
+  it('adversarial seller, every kind of attempt and frame: never verified past what the buyer recorded (plus each record\'s rounding allowance), nor signed past one window above that, however many buyer 402 retries (300 random sessions)', async () => {
     /** mulberry32, so a failing sequence can be replayed by its seed. */
     const prng = (seed: number): (() => number) => {
       let state = seed >>> 0;
@@ -230,12 +230,15 @@ describe('review probes: the buyer\'s record of what it has paid', () => {
       const ended = new Map<string, bigint>();
       /** Everything the buyer recorded on this channel: prices of responses it received and caps of attempts it cut off. */
       let recorded = 0n;
-      let records = 0;
+      /** The most the buyer verifies for those records: each positive one plus its rounding allowance. */
+      let verifiable = 0n;
       let counter = 0;
       let madeUp = 0;
       const amount = (): bigint => BigInt(Math.floor(random() * 2_000_000));
       const endOne = (): string | undefined => inFlight.splice(Math.floor(random() * inFlight.length), 1)[0];
-      const record = (id: string, cost: bigint): void => { ended.set(id, cost); recorded += cost; records += 1; };
+      /** A positive cost allows `1 + ceil(cost / 2^23)` base units of rounding; a zero one allows nothing. */
+      const claimCap = (cost: bigint): bigint => (cost > 0n ? cost + 1n + (cost + (1n << 23n) - 1n) / (1n << 23n) : 0n);
+      const record = (id: string, cost: bigint): void => { ended.set(id, cost); recorded += cost; verifiable += claimCap(cost); };
 
       for (let step = 0; step < 100; step += 1) {
         const action = pick([
@@ -286,7 +289,7 @@ describe('review probes: the buyer\'s record of what it has paid', () => {
             const cap = BigInt(Math.floor(random() * 200_000));
             manager.recordDeliveredResponse(sellerPeerId, again, { costUsdc: cap, cutOff: true });
             recorded += cap;
-            records += 1;
+            verifiable += claimCap(cap);
           }
           manager.endPaidRequest(sellerPeerId, again);
           log.push(`retry of ${again} cut off`);
@@ -319,7 +322,6 @@ describe('review probes: the buyer\'s record of what it has paid', () => {
           manager.markRequestCovered(sellerPeerId, named);
           log.push(`covered ${named}`);
         }
-        const verifiable = recorded + BigInt(records) + recorded / 10_000_000n;
         expect(verified(), `seed ${seed}: verified ${verified()} past what the buyer recorded (${recorded})\n${log.join('\n')}`)
           .toBeLessThanOrEqual(verifiable);
         expect(signed(), `seed ${seed}: signed past verified + window\n${log.join('\n')}`).toBeLessThanOrEqual(verified() + WINDOW);
@@ -350,7 +352,7 @@ describe('review probes: the buyer\'s record of what it has paid', () => {
       await sellerSends(claim(`timed-out-${i}`, cap * 2n, signed() + cap * 2n));
     }
     console.log(`[probe] 20 requests that timed out with nothing received, limit ${cap} each: signed=${signed()} verified=${verified()}`);
-    expect(verified()).toBe(20n * (cap + 1n));
+    expect(verified()).toBe(20n * (cap + 2n));
     expect(signed()).toBeLessThanOrEqual(verified() + WINDOW);
   });
 

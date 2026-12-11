@@ -4,6 +4,7 @@ import { validateUnitBillingUsage } from '@antseed/protocol/billing';
 import {
   captureUnitBillingContext,
   computeFinalUnitBilling,
+  computeFinalUnitBillingDetails,
   estimateUnitRequestCost,
   extractUnitResponseUsage,
   isUnitBilledProtocol,
@@ -77,6 +78,43 @@ describe('acceptance-based video metering', () => {
       1,
       { units: { video_seconds: 8 } },
     )).toThrow();
+  });
+});
+
+describe('computeFinalUnitBillingDetails', () => {
+  const perGeneration = (priceUsd: number): UnitBillingModelV1 => ({
+    version: 1,
+    components: [{ unit: 'video_generations', priceUsd }],
+  });
+  const accepted = response({ queue_id: 'task' });
+
+  it('marks a delivered unit at a positive price as priced', () => {
+    const captured = capture('/api/v1/video/queue', { model: 'wan-2.5' });
+    expect(computeFinalUnitBillingDetails(perGeneration(0.5), captured.context, accepted, captured.requestFacts))
+      .toMatchObject({ costUsdc: 500_000n, priced: true });
+  });
+
+  it('marks a 32-bit float price below half a base unit as priced, at zero cost', () => {
+    const captured = capture('/api/v1/video/queue', { model: 'wan-2.5' });
+    expect(computeFinalUnitBillingDetails(perGeneration(Math.fround(0.0000004)), captured.context, accepted, captured.requestFacts))
+      .toMatchObject({ costUsdc: 0n, priced: true });
+  });
+
+  it('marks a free component or no delivered units as not priced', () => {
+    const captured = capture('/api/v1/video/queue', { model: 'wan-2.5' });
+    expect(computeFinalUnitBillingDetails(perGeneration(0), captured.context, accepted, captured.requestFacts))
+      .toMatchObject({ costUsdc: 0n, priced: false });
+    expect(computeFinalUnitBillingDetails(perGeneration(0.5), captured.context, response({ queue_id: 'task' }, 400), captured.requestFacts))
+      .toMatchObject({ costUsdc: 0n, priced: false });
+  });
+
+  it('agrees with computeFinalUnitBilling, which keeps its four fields', () => {
+    const captured = capture('/api/v1/video/queue', { model: 'wan-2.5' });
+    const details = computeFinalUnitBillingDetails(perGeneration(0.5), captured.context, accepted, captured.requestFacts);
+    const result = computeFinalUnitBilling(perGeneration(0.5), captured.context, accepted, captured.requestFacts);
+    expect(Object.keys(result).sort()).toEqual(['billingUsage', 'costUsdc', 'tokenUsage', 'usage']);
+    const { priced: _priced, ...rest } = details;
+    expect(result).toEqual(rest);
   });
 });
 

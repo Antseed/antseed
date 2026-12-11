@@ -197,22 +197,22 @@ describe('BuyerPaymentManager: a catch-up reopens the overdraft window only for 
     send('r1');
     deliver('r1', 100_000n);
     await claim('r1', 900_000n, 900_000n);
-    // r1 counts at its price, plus one base unit for rounding; the rest fills the window.
-    expect(verified()).toBe(100_001n);
-    expect(signed()).toBe(100_001n + WINDOW);
+    // r1 counts at its price, plus two base units of rounding; the rest fills the window.
+    expect(verified()).toBe(100_002n);
+    expect(signed()).toBe(100_002n + WINDOW);
 
     send('r2');
     deliver('r2', 100_000n);
     send('r3');
-    await catchUp(100_001n + WINDOW + 100_000n, 'r3');
+    await catchUp(100_002n + WINDOW + 100_000n, 'r3');
   }
 
   it('signs a catch-up for responses it received in full, counting them at its own prices', async () => {
     await openChannel();
     await catchUpForUnpricedFrame();
-    expect(signed(), 'the honest catch-up was not signed in full').toBe(100_001n + WINDOW + 100_000n);
+    expect(signed(), 'the honest catch-up was not signed in full').toBe(100_002n + WINDOW + 100_000n);
     // r2 counts at the buyer's own price for it: nothing else was received.
-    expect(verified()).toBe(100_001n + 100_000n);
+    expect(verified()).toBe(100_002n + 100_000n);
   });
 
   it('counts each received response once: a later catch-up with nothing new signs nothing past the window', async () => {
@@ -229,7 +229,7 @@ describe('BuyerPaymentManager: a catch-up reopens the overdraft window only for 
       expect(signed(), `round ${round}: a received response reopened the window twice`).toBeLessThanOrEqual(window);
     }
     expect(signed()).toBe(window);
-    expect(verified()).toBe(200_001n);
+    expect(verified()).toBe(200_002n);
     // r2 was paid by the catch-up: the buyer's signing before a close does not pay it again.
     await signAtClose('r2', 100_000n);
     expect(signed()).toBe(window);

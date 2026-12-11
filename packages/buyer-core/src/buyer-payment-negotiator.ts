@@ -43,14 +43,13 @@ import { formatUsdc } from './usdc-utils.js';
 import { parseJsonObject, tryParseJsonObject } from '@antseed/protocol/json-codec';
 import { nativeVideoAcceptance, nativeVideoRoute } from '@antseed/api-adapter';
 import type { UnitBillingModelV1, UnitBillingUsage } from '@antseed/protocol/billing';
-import { hasPricedUnitBilling } from '@antseed/protocol/billing';
 import type { ServiceApiProtocol } from '@antseed/protocol/service-api';
 import {
   captureUnitBillingContext,
-  computeFinalUnitBilling,
+  computeFinalUnitBillingDetails,
   estimateUnitRequestCost,
   extractUnitResponseUsage,
-  type FinalUnitBillingResult,
+  type FinalUnitBillingDetails,
 } from './unit-billing.js';
 import { AntseedRequestError, buyerFault, peerFault } from './errors.js';
 
@@ -1213,10 +1212,10 @@ export class BuyerPaymentNegotiator {
       }
       return;
     }
-    let unitBilling: FinalUnitBillingResult | null = null;
+    let unitBilling: FinalUnitBillingDetails | null = null;
     if (unitModel && billingEntry && requestFacts) {
       try {
-        unitBilling = computeFinalUnitBilling(unitModel, billingEntry.context, response, requestFacts);
+        unitBilling = computeFinalUnitBillingDetails(unitModel, billingEntry.context, response, requestFacts);
       } catch (err) {
         const observed = extractUnitResponseUsage(billingEntry.context.serviceApiProtocol, response, requestFacts);
         if (requestId) {
@@ -1247,9 +1246,7 @@ export class BuyerPaymentNegotiator {
     const unitCostUsdc = unitBilling?.costUsdc ?? 0n;
     const costUsdc = tokenCostUsdc + unitCostUsdc;
     // A priced part keeps its own rounding allowance even when the buyer rounds it to zero.
-    const unitPriced = unitModel && billingEntry && unitBilling
-      ? hasPricedUnitBilling(unitModel, billingEntry.context, unitBilling.usage)
-      : false;
+    const unitPriced = unitBilling?.priced ?? false;
     if (costUsdc <= 0n && !pricing && !unitBilling) return;
     const pricedParts = tokenPriced || unitPriced
       ? {

@@ -326,7 +326,7 @@ describe('review probes: buyer NeedAuth accounting', () => {
   // Property: an adversarial seller
   // ───────────────────────────────────────────────────────────────────────
 
-  it('adversarial seller: never signed past what was delivered (plus a base unit of rounding each) plus one window per (1 + restarts) (400 random sessions)', async () => {
+  it('adversarial seller: never signed past what was delivered (plus each delivery\'s rounding allowance) plus one window per (1 + restarts) (400 random sessions)', async () => {
     for (let seed = 1; seed <= 400; seed += 1) {
       shutdown();
       // Every other session runs on a small reserve, so claims reach the ceiling and top-ups are signed.
@@ -338,8 +338,10 @@ describe('review probes: buyer NeedAuth accounting', () => {
       const inFlight: string[] = [];
       const costs = new Map<string, bigint>();
       let deliveredTotal = 0n;
-      /** Responses delivered, each counted at most once and rounded up by at most one base unit. */
-      let deliveries = 0n;
+      /** The most the buyer verifies for the responses delivered: each counted at most once, plus its rounding allowance. */
+      let verifiableDeliveries = 0n;
+      /** A positive cost allows `1 + ceil(cost / 2^23)` base units of rounding. */
+      const claimCap = (cost: bigint): bigint => cost + 1n + (cost + (1n << 23n) - 1n) / (1n << 23n);
       let windows = 1n;
       let counter = 0;
       let last: { id: string; cost: bigint } | null = null;
@@ -358,7 +360,7 @@ describe('review probes: buyer NeedAuth accounting', () => {
           const cost = BigInt(1_000 + Math.floor(random() * 100_000));
           costs.set(id, cost);
           deliveredTotal += cost;
-          deliveries += 1n;
+          verifiableDeliveries += claimCap(cost);
           deliver(id, cost);
           last = { id, cost };
           log.push(`deliver ${id} ${cost}`);
@@ -368,7 +370,7 @@ describe('review probes: buyer NeedAuth accounting', () => {
           const cost = costs.get(id)!;
           send(id);
           deliveredTotal += cost;
-          deliveries += 1n;
+          verifiableDeliveries += claimCap(cost);
           deliver(id, cost);
           last = { id, cost };
           log.push(`redeliver ${id} ${cost}`);
@@ -411,7 +413,7 @@ describe('review probes: buyer NeedAuth accounting', () => {
           windows += 1n;
           log.push('restart');
         }
-        const bound = deliveredTotal + deliveries + deliveredTotal / 10_000_000n + windows * WINDOW;
+        const bound = verifiableDeliveries + windows * WINDOW;
         expect(signed(), `seed ${seed}: signed ${signed()} > bound ${bound} (delivered ${deliveredTotal}, windows ${windows})\n${log.join('\n')}`)
           .toBeLessThanOrEqual(bound);
         expect(signed(), `seed ${seed}: signed past verified + window\n${log.join('\n')}`).toBeLessThanOrEqual(verified() + WINDOW);

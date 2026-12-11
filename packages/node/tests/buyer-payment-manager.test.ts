@@ -327,7 +327,7 @@ describe('BuyerPaymentManager', () => {
     // the buyer counts raw bytes: the 1.4x fallback tolerance, plus rounding.
     const outrageousClaim = SAMPLE_ESTIMATE.cost * 10n;
     const { cost } = SAMPLE_ESTIMATE;
-    const maxAcceptable = (cost * 14n + 9n) / 10n + 1n + cost / 10_000_000n;
+    const maxAcceptable = (cost * 14n + 9n) / 10n + 1n + (cost + (1n << 23n) - 1n) / (1n << 23n);
 
     const { payload } = await manager.signPerRequestAuth(
       sellerPeerId,
@@ -508,8 +508,8 @@ describe('BuyerPaymentManager', () => {
       const sellerPeerId = fakePeerId('seller-reported-cap');
       await manager.authorizeSpending(sellerPeerId, mux, 10_000n, TEST_PRICING);
       const { payload } = await signReported(sellerPeerId, BigInt(Math.ceil(Number(REPORTED_COST) * 1.3)));
-      expect(BigInt(payload.cumulativeAmount)).toBe(REPORTED_COST + 1n);
-      expect(manager.getCumulativeAmount(sellerPeerId)).toBe(REPORTED_COST + 1n);
+      expect(BigInt(payload.cumulativeAmount)).toBe(REPORTED_COST + 2n);
+      expect(manager.getCumulativeAmount(sellerPeerId)).toBe(REPORTED_COST + 2n);
     });
 
     it('accepts a claim one base unit above the buyer\'s cost (rounding) in full', async () => {
@@ -635,6 +635,59 @@ describe('BuyerPaymentManager', () => {
       expect(BigInt(noTokensPayload.cumulativeAmount)).toBe(0n);
     });
 
+    it('prices explicit zero token counts at zero instead of estimating from nonempty bodies', async () => {
+      // The bytes alone would verify the whole claim.
+      expect(SAMPLE_ESTIMATE.cost).toBeGreaterThan(CLAIM);
+      const signCounts = (sellerPeerId: string, counts: {
+        reportedInputTokens?: bigint;
+        reportedOutputTokens?: bigint;
+        reportedCachedInputTokens?: bigint;
+      }, sellerClaimedCost = CLAIM) => manager.signPerRequestAuth(
+        sellerPeerId,
+        { inputBytes: SAMPLE_INPUT, outputBytes: SAMPLE_OUTPUT, sellerClaimedCost, ...counts },
+      );
+
+      const zeroCounts = fakePeerId('seller-zero-counts');
+      await manager.authorizeSpending(zeroCounts, mux, 10_000n, TEST_PRICING);
+      const { payload: zeroCountsPayload } = await signCounts(zeroCounts, { reportedInputTokens: 0n, reportedOutputTokens: 0n });
+      expect(manager.getVerifiedCost(zeroCounts)).toBe(0n);
+      expect(BigInt(zeroCountsPayload.cumulativeAmount)).toBe(0n);
+
+      const zeroCached = fakePeerId('seller-zero-cached');
+      await manager.authorizeSpending(zeroCached, mux, 10_000n, TEST_PRICING);
+      const { payload: zeroCachedPayload } = await signCounts(zeroCached, { reportedCachedInputTokens: 0n });
+      expect(manager.getVerifiedCost(zeroCached)).toBe(0n);
+      expect(BigInt(zeroCachedPayload.cumulativeAmount)).toBe(0n);
+
+      // Cached input alone is a reported count too: at a free cached rate it prices to zero.
+      const freeCached = fakePeerId('seller-free-cached');
+      await manager.authorizeSpending(freeCached, mux, 10_000n, { ...TEST_PRICING, cachedInputUsdPerMillion: 0 });
+      const { payload: freeCachedPayload } = await signCounts(freeCached, { reportedCachedInputTokens: 1_000n }, 10_000n);
+      expect(manager.getVerifiedCost(freeCached)).toBe(0n);
+      expect(BigInt(freeCachedPayload.cumulativeAmount)).toBe(0n);
+
+      // At a paid cached rate, cached input alone is priced from the count, not the bytes.
+      const paidCached = fakePeerId('seller-paid-cached');
+      await manager.authorizeSpending(paidCached, mux, 10_000n, { ...TEST_PRICING, cachedInputUsdPerMillion: 1 });
+      const { payload: paidCachedPayload } = await signCounts(paidCached, { reportedCachedInputTokens: 1_000n }, 10_000n);
+      expect(manager.getVerifiedCost(paidCached)).toBe(1_002n);
+      expect(BigInt(paidCachedPayload.cumulativeAmount)).toBe(1_002n);
+
+      // Without a cached rate, cached input is priced at the input rate.
+      const inputRateCached = fakePeerId('seller-input-rate-cached');
+      await manager.authorizeSpending(inputRateCached, mux, 10_000n, TEST_PRICING);
+      const { payload: inputRateCachedPayload } = await signCounts(inputRateCached, { reportedCachedInputTokens: 1_000n }, 10_000n);
+      expect(manager.getVerifiedCost(inputRateCached)).toBe(3_002n);
+      expect(BigInt(inputRateCachedPayload.cumulativeAmount)).toBe(3_002n);
+
+      // With no count at all, the bytes are still the estimate.
+      const noCounts = fakePeerId('seller-no-counts');
+      await manager.authorizeSpending(noCounts, mux, 10_000n, TEST_PRICING);
+      const { payload: noCountsPayload } = await signCounts(noCounts, {});
+      expect(manager.getVerifiedCost(noCounts)).toBe(CLAIM);
+      expect(BigInt(noCountsPayload.cumulativeAmount)).toBe(CLAIM);
+    });
+
     it('preserves the no-pricing fallback when local pricing is unknown', async () => {
       const reported = fakePeerId('seller-rounds-zero-unpriced');
       await manager.authorizeSpending(reported, mux, 10_000n);
@@ -647,6 +700,22 @@ describe('BuyerPaymentManager', () => {
       const { payload: emptyPayload } = await signEmpty(empty);
       expect(manager.getVerifiedCost(empty)).toBe(CLAIM);
       expect(BigInt(emptyPayload.cumulativeAmount)).toBe(CLAIM);
+
+      // Explicit zero counts without local pricing keep the fallback: the claim is verified.
+      const zeroCounts = fakePeerId('seller-rounds-zero-unpriced-zero-counts');
+      await manager.authorizeSpending(zeroCounts, mux, 10_000n);
+      const { payload: zeroCountsPayload } = await manager.signPerRequestAuth(
+        zeroCounts,
+        {
+          inputBytes: SAMPLE_INPUT,
+          outputBytes: SAMPLE_OUTPUT,
+          reportedInputTokens: 0n,
+          reportedOutputTokens: 0n,
+          sellerClaimedCost: CLAIM,
+        },
+      );
+      expect(manager.getVerifiedCost(zeroCounts)).toBe(CLAIM);
+      expect(BigInt(zeroCountsPayload.cumulativeAmount)).toBe(CLAIM);
 
       // An invalid tolerance still fails closed on reported tokens without local pricing.
       store.close();
@@ -1839,7 +1908,7 @@ describe('BuyerPaymentManager', () => {
       it('refuses a cost one base unit above the worker-authenticated usage', async () => {
         const { needAuth, answered } = await setup('seller-pool-cached-one-over', cachedPricing);
         answered(cachedUsage, 6570n);
-        // 6571 would fit maxClaimForDeliveredResponse (6570 + 1 rounding), but workerDeliveryProblem enforces exact authenticated cost.
+        // 6571 would fit maxClaimForDeliveredResponse (6570 + 2 rounding), but workerDeliveryProblem enforces exact authenticated cost.
         await needAuth({
           inputTokens: '1000', cachedInputTokens: '900', freshInputTokens: '100', outputTokens: '400',
           lastRequestCost: '6571', requiredCumulativeAmount: '16571',
@@ -1864,16 +1933,17 @@ describe('BuyerPaymentManager', () => {
         // _priceFromWorkerUsage keeps min(6570, 5000) = 5000.
         answered(cachedUsage, 5000n);
         // workerDeliveryProblem allows 6570 (exact authenticated cost), and
-        // maxClaimForDeliveredResponse still caps verified cost and worker credit at 5001 (5000 + 1 rounding).
+        // maxClaimForDeliveredResponse still caps verified cost and worker credit at 5002 (5000 + 2 rounding).
         await needAuth({
           inputTokens: '1000', cachedInputTokens: '900', freshInputTokens: '100', outputTokens: '400',
           lastRequestCost: '6570', requiredCumulativeAmount: '6570',
         });
-        expect(manager.getVerifiedCost(sellerPeerId)).toBe(5001n);
+        expect(manager.getVerifiedCost(sellerPeerId)).toBe(5002n);
         expect(mux.sentSpendingAuths).toHaveLength(1);
         const sent = mux.sentSpendingAuths[0] as { cumulativeAmount: string; metadata: string };
+        // Re-signed one base unit above the headroom so the pool contract accepts the tail.
         expect(BigInt(sent.cumulativeAmount)).toBe(10_001n);
-        expect(decodeWorkerTail(sent.metadata)).toEqual([{ worker, cumulativeAmount: 5001n }]);
+        expect(decodeWorkerTail(sent.metadata)).toEqual([{ worker, cumulativeAmount: 5002n }]);
       });
 
       it('clears pre-worker pricedParts on a worker answer so no-pricing claims cannot verify a rounding unit and zero retires cleanly', async () => {

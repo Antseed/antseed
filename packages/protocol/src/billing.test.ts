@@ -3,7 +3,6 @@ import {
   UNIT_BILLING_UNITS_V1,
   evaluateUnitBilling,
   evaluateUnitBillingDetails,
-  hasPricedUnitBilling,
   maxAcceptableClaim,
   validateUnitBillingUsage,
   validateUnitBillingUsageDetails,
@@ -60,21 +59,31 @@ describe('unit billing registry', () => {
 });
 
 describe('maxAcceptableClaim', () => {
-  it('allows the buyer\'s own cost and one base unit of rounding, and no more', () => {
-    expect(maxAcceptableClaim(100_000n, 1)).toBe(100_001n);
-    expect(maxAcceptableClaim(1n, 1)).toBe(2n);
+  it('allows the buyer\'s own cost and two base units of rounding on a cost up to 2^23, and no more', () => {
+    expect(maxAcceptableClaim(100_000n, 1)).toBe(100_002n);
+    expect(maxAcceptableClaim(1n, 1)).toBe(3n);
   });
 
   it('allows a little more rounding on a very large cost (32-bit float prices)', () => {
-    expect(maxAcceptableClaim(50_000_000n, 1)).toBe(50_000_006n);
-    // A 32-bit float price is within ~6e-8 of the configured one: the allowance covers it.
+    expect(maxAcceptableClaim(50_000_000n, 1)).toBe(50_000_007n);
+    // A 32-bit float price is within one part in 2^23 of the configured one: the allowance covers it.
     const configured = 50_000_000n;
-    const fromF32 = BigInt(Math.ceil(Number(configured) * (1 + 6e-8)));
+    const fromF32 = BigInt(Math.ceil(Number(configured) * (1 + 2 ** -23)));
     expect(fromF32).toBeLessThanOrEqual(maxAcceptableClaim(configured, 1));
   });
 
   it('applies a multiplier before the rounding allowance', () => {
-    expect(maxAcceptableClaim(100_000n, 1.4)).toBe(140_001n);
+    expect(maxAcceptableClaim(100_000n, 1.4)).toBe(140_002n);
+  });
+
+  it('allows one base unit plus the gap a 32-bit float price leaves on a large cost', () => {
+    // $65.7780876 is read back from metadata as $65.77808: the seller's 65,778,088 is within it.
+    expect(maxAcceptableClaim(65_778_080n, 1)).toBe(65_778_089n);
+    // 2^23 base units: one more unit of float gap.
+    expect(maxAcceptableClaim(8_388_608n, 1)).toBe(8_388_610n);
+    // Just above 2^23: two units of float gap.
+    expect(maxAcceptableClaim(8_388_609n, 1)).toBe(8_388_612n);
+    expect(maxAcceptableClaim(100_000_000n, 1)).toBe(100_000_013n);
   });
 
   it('accepts nothing for work the buyer prices at zero or less', () => {
@@ -120,10 +129,10 @@ describe('maxAcceptableClaim with pricedBeforeRounding', () => {
 
   it('prices a positive cost the same either way', () => {
     for (const pricedBeforeRounding of [true, false]) {
-      expect(maxAcceptableClaim(100_000n, 1, { pricedBeforeRounding })).toBe(100_001n);
-      expect(maxAcceptableClaim(1n, 1, { pricedBeforeRounding })).toBe(2n);
-      expect(maxAcceptableClaim(100_000n, 1.4, { pricedBeforeRounding })).toBe(140_001n);
-      expect(maxAcceptableClaim(50_000_000n, 1, { pricedBeforeRounding })).toBe(50_000_006n);
+      expect(maxAcceptableClaim(100_000n, 1, { pricedBeforeRounding })).toBe(100_002n);
+      expect(maxAcceptableClaim(1n, 1, { pricedBeforeRounding })).toBe(3n);
+      expect(maxAcceptableClaim(100_000n, 1.4, { pricedBeforeRounding })).toBe(140_002n);
+      expect(maxAcceptableClaim(50_000_000n, 1, { pricedBeforeRounding })).toBe(50_000_007n);
     }
   });
 
@@ -145,14 +154,14 @@ describe('validateUnitBillingUsage at a multiplier of 1', () => {
   const oneImage = { version: 1 as const, units: { output_images: '1' } };
   const observed = { units: { output_images: 1 } };
 
-  it('accepts the buyer\'s price and one base unit of rounding above it', () => {
+  it('accepts the buyer\'s price and two base units of rounding above it', () => {
     expect(validateUnitBillingUsage(model, context, oneImage, 40_000n, 1, observed)).toBe(40_000n);
-    expect(validateUnitBillingUsage(model, context, oneImage, 40_001n, 1, observed)).toBe(40_000n);
+    expect(validateUnitBillingUsage(model, context, oneImage, 40_002n, 1, observed)).toBe(40_000n);
   });
 
-  it('refuses two base units above the buyer\'s price', () => {
-    expect(() => validateUnitBillingUsage(model, context, oneImage, 40_002n, 1, observed))
-      .toThrow('Seller unit billing cost 40002 exceeds buyer estimate 40000');
+  it('refuses three base units above the buyer\'s price', () => {
+    expect(() => validateUnitBillingUsage(model, context, oneImage, 40_003n, 1, observed))
+      .toThrow('Seller unit billing cost 40003 exceeds buyer estimate 40000');
   });
 
   it('refuses a positive cost for units that price to zero', () => {
@@ -164,48 +173,6 @@ describe('validateUnitBillingUsage at a multiplier of 1', () => {
       1,
       { units: { output_images: 0 } },
     )).toThrow('Positive unit billing cost recomputed to zero');
-  });
-});
-
-describe('hasPricedUnitBilling', () => {
-  const context: UnitBillingContext = {
-    sellerPeerId: 'a'.repeat(40),
-    provider: 'openai',
-    service: 'image',
-    serviceApiProtocol: 'openai-images',
-    attributes: { size: '1024x1024' },
-  };
-  const oneImage = { units: { output_images: 1 } };
-  const modelAt = (priceUsd: number, match?: UnitBillingModelV1['components'][number]['match']): UnitBillingModelV1 => ({
-    version: 1,
-    components: [{ unit: 'output_images', priceUsd, ...(match ? { match } : {}) }],
-  });
-
-  it('is true for a matching component with a positive price and units', () => {
-    expect(hasPricedUnitBilling(modelAt(0.04, { size: '1024x1024' }), context, oneImage)).toBe(true);
-  });
-
-  it('is false when no units were used', () => {
-    expect(hasPricedUnitBilling(modelAt(0.04), context, { units: { output_images: 0 } })).toBe(false);
-    expect(hasPricedUnitBilling(modelAt(0.04), context, { units: {} })).toBe(false);
-  });
-
-  it('is false for a free component', () => {
-    expect(hasPricedUnitBilling(modelAt(0), context, oneImage)).toBe(false);
-  });
-
-  it('is false when the priced component does not match the request', () => {
-    expect(hasPricedUnitBilling(modelAt(0.04, { size: '512x512' }), context, oneImage)).toBe(false);
-  });
-
-  it('is false for an invalid model', () => {
-    expect(hasPricedUnitBilling(modelAt(-1), context, oneImage)).toBe(false);
-  });
-
-  it('is true for a 32-bit float price below half a base unit, which prices to zero', () => {
-    const model = modelAt(Math.fround(0.0000005));
-    expect(evaluateUnitBilling(model, context, oneImage)).toBe(0n);
-    expect(hasPricedUnitBilling(model, context, oneImage)).toBe(true);
   });
 });
 
@@ -327,7 +294,7 @@ describe('validateUnitBillingUsageDetails', () => {
   const observed = { units: { output_images: 2 } };
 
   it('returns the buyer\'s price, the parsed usage and that it is priced', () => {
-    expect(validateUnitBillingUsageDetails(modelAt(0.04), context, twoImages, 80_001n, 1, observed)).toEqual({
+    expect(validateUnitBillingUsageDetails(modelAt(0.04), context, twoImages, 80_002n, 1, observed)).toEqual({
       costUsdc: 80_000n,
       usage: { units: { output_images: 2 } },
       priced: true,

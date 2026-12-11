@@ -42,12 +42,15 @@ const encoder = new TextEncoder();
 const event = (name: string, data: Record<string, unknown>): Uint8Array =>
   encoder.encode(`event: ${name}\ndata: ${JSON.stringify({ type: name, ...data })}\n\n`);
 
-function anthropicTurn(options: {
+/** One upstream Anthropic turn: its usage, and a tool call or a text answer. */
+interface AnthropicTurn {
   inputTokens: number;
   outputTokens: number;
   toolUse?: { id: string; name: string; input: unknown };
   text?: string;
-}): Uint8Array[] {
+}
+
+function anthropicTurn(options: AnthropicTurn): Uint8Array[] {
   const block = options.toolUse
     ? [
       event('content_block_start', { index: 0, content_block: { type: 'tool_use', id: options.toolUse.id, name: options.toolUse.name, input: {} } }),
@@ -66,12 +69,7 @@ function anthropicTurn(options: {
   ];
 }
 
-function anthropicJsonTurn(options: {
-  inputTokens: number;
-  outputTokens: number;
-  toolUse?: { id: string; name: string; input: unknown };
-  text?: string;
-}): Uint8Array {
+function anthropicJsonTurn(options: AnthropicTurn): Uint8Array {
   const content = options.toolUse
     ? [{ type: 'tool_use', id: options.toolUse.id, name: options.toolUse.name, input: options.toolUse.input }]
     : [{ type: 'text', text: options.text ?? 'answer' }];
@@ -276,15 +274,13 @@ async function runRepeatedAgentSettlement(mode: AgentSettlementMode): Promise<{
     let totalBuyerCost = 0n;
     let lastWireText = '';
     for (let i = 0; i < requestCount; i += 1) {
+      const turns: AnthropicTurn[] = [
+        { inputTokens: 2_000, outputTokens: 40, toolUse: { id: `toolu_${i}`, name: 'antseed_load_knowledge', input: { name: 'playbook' } } },
+        { inputTokens: 3_000, outputTokens: 300, text: `Answer ${i}.` },
+      ];
       const upstream = expectStreaming
-        ? streamingUpstream([
-          anthropicTurn({ inputTokens: 2_000, outputTokens: 40, toolUse: { id: `toolu_${i}`, name: 'antseed_load_knowledge', input: { name: 'playbook' } } }),
-          anthropicTurn({ inputTokens: 3_000, outputTokens: 300, text: `Answer ${i}.` }),
-        ])
-        : heldJsonUpstream([
-          anthropicJsonTurn({ inputTokens: 2_000, outputTokens: 40, toolUse: { id: `toolu_${i}`, name: 'antseed_load_knowledge', input: { name: 'playbook' } } }),
-          anthropicJsonTurn({ inputTokens: 3_000, outputTokens: 300, text: `Answer ${i}.` }),
-        ]);
+        ? streamingUpstream(turns.map(anthropicTurn))
+        : heldJsonUpstream(turns.map(anthropicJsonTurn));
       const agent = new AntAgentProvider(upstream, {
         name: 'advisor',
         persona: 'You are an advisor.',

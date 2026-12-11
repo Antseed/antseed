@@ -225,16 +225,16 @@ describe('BuyerPaymentManager: a NeedAuth cost is owed only for a response the b
     deliver('served', 10_000n);
     // The token counts are the seller's own, so they always price to the claimed cost.
     await sellerSends(claim('served', 900_000n, 900_000n));
-    // What the response shows, plus one base unit for rounding, is verified ...
-    expect(manager.getVerifiedCost(sellerPeerId), 'verified a cost the response does not show').toBe(10_001n);
+    // What the response shows, plus two base units of rounding, is verified ...
+    expect(manager.getVerifiedCost(sellerPeerId), 'verified a cost the response does not show').toBe(10_002n);
     // ... and the rest is signed only as far as the overdraft window reaches.
-    expect(signed()).toBe(10_001n + WINDOW);
+    expect(signed()).toBe(10_002n + WINDOW);
 
     // Nothing more: the response is counted, and no NeedAuth reopens the window.
     await sellerSends(claim('served', 900_000n, 900_000n));
     await sellerSends(prompt(900_000n));
-    expect(signed()).toBe(10_001n + WINDOW);
-    expect(manager.getVerifiedCost(sellerPeerId)).toBe(10_001n);
+    expect(signed()).toBe(10_002n + WINDOW);
+    expect(manager.getVerifiedCost(sellerPeerId)).toBe(10_002n);
     expect(manager.getReserveCeiling(sellerPeerId), 'a top-up was signed').toBe(RESERVE);
   });
 
@@ -348,18 +348,18 @@ describe('BuyerPaymentManager: a NeedAuth cost is owed only for a response the b
     expect(signed(), 'paid more than the seller asked for').toBe(60_000n);
   });
 
-  it('counts a claim in full up to the buyer\'s own price plus one base unit of rounding, and no further', async () => {
+  it('counts a claim in full up to the buyer\'s own price plus its rounding allowance, and no further', async () => {
     send('at-limit');
     deliver('at-limit', 10_000n);
-    await sellerSends(claim('at-limit', 10_001n, 10_001n));
-    expect(manager.getVerifiedCost(sellerPeerId)).toBe(10_001n);
+    await sellerSends(claim('at-limit', 10_002n, 10_002n));
+    expect(manager.getVerifiedCost(sellerPeerId)).toBe(10_002n);
 
     send('over-limit');
     deliver('over-limit', 10_000n);
-    await sellerSends(claim('over-limit', 10_002n, 20_003n));
-    expect(manager.getVerifiedCost(sellerPeerId), 'verified past the buyer\'s own price').toBe(20_002n);
+    await sellerSends(claim('over-limit', 10_003n, 20_005n));
+    expect(manager.getVerifiedCost(sellerPeerId), 'verified past the buyer\'s own price').toBe(20_004n);
     // Signed as asked: it is inside the overdraft window.
-    expect(signed()).toBe(20_003n);
+    expect(signed()).toBe(20_005n);
   });
 
   it('after a buyer restart, refuses a claim for a response from before it, and still signs the seller\'s prompt for it', async () => {
@@ -396,15 +396,15 @@ describe('BuyerPaymentManager: a NeedAuth cost is owed only for a response the b
   it('a 402 retry that reopens the window takes the responses before it as paid, at close too', async () => {
     send('r1');
     deliver('r1', 10_000n);
-    // An over-claim uses up the window: verified 10k (and a unit of rounding), signed that + the window.
+    // An over-claim uses up the window: verified 10k (and two units of rounding), signed that + the window.
     await sellerSends(claim('r1', 900_000n, 900_000n));
-    expect(signed()).toBe(10_001n + WINDOW);
+    expect(signed()).toBe(10_002n + WINDOW);
     send('r2');
     deliver('r2', 50_000n);
     // r2's cost frame is lost. The next request gets a 402 for everything the seller served; the buyer reopens the window.
-    await manager.extendCurrentSpendingAuth(sellerPeerId, 10_000n, mux, 10_001n + WINDOW + 50_000n);
+    await manager.extendCurrentSpendingAuth(sellerPeerId, 10_000n, mux, 10_002n + WINDOW + 50_000n);
     const afterReopen = signed();
-    expect(afterReopen).toBe(10_001n + WINDOW + 50_000n);
+    expect(afterReopen).toBe(10_002n + WINDOW + 50_000n);
 
     await sellerSends(claim('r2', 50_000n, afterReopen + 50_000n));
     expect(signed(), 'r2 charged again after the 402 paid it').toBe(afterReopen);
