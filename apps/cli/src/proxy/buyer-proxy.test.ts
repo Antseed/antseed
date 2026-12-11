@@ -3831,6 +3831,35 @@ test('a data service and a text model of the same name are listed apart, from tw
   assert.deepEqual(await list('text'), [['flights', 'text', [[chat.peerId, 'text'], [both.peerId, 'text']].sort()]])
 })
 
+test('GET /v1/models/<id> finds a model before a data service, and a data service under ?type=data', async () => {
+  // `flights-latest` is a chat model; `flights` is a data service, and also, on another seller, a chat model.
+  const latest = makePeer('a', ['openai'])
+  latest.providerServiceApiProtocols = { openai: { services: { 'flights-latest': ['openai-chat-completions'] } } }
+  const data = makeDataPeer('b')
+  const proxy = makeBuyerProxyWithPeers([latest, data], [latest, data], permissiveRouter())
+  const detail = async (path: string) => {
+    const res = await invokeProxy(proxy, makeProxyRequest({ method: 'GET', path }))
+    return res.statusCode === 200 ? [JSON.parse(res.body).id, JSON.parse(res.body).type] : res.statusCode
+  }
+
+  assert.deepEqual(await detail('/v1/models/flights-latest'), ['flights-latest', 'text'])
+  assert.deepEqual(await detail('/v1/models/flights?type=data'), ['flights', 'data'])
+  // A data service has no alias: `Flights` is not its name.
+  assert.equal(await detail('/v1/models/Flights?type=data'), 404)
+
+  // With a model of the same id on the network, the id names the model; ?type=data the data service.
+  const sameName = makePeer('c', ['openai'])
+  sameName.providerServiceApiProtocols = { openai: { services: { flights: ['openai-chat-completions'] } } }
+  const both = makeBuyerProxyWithPeers([sameName, data], [sameName, data], permissiveRouter())
+  const bothDetail = async (path: string) => JSON.parse((await invokeProxy(both, makeProxyRequest({ method: 'GET', path }))).body).type
+  assert.equal(await bothDetail('/v1/models/flights'), 'text')
+  assert.equal(await bothDetail('/v1/models/flights?type=data'), 'data')
+
+  // With no model by that name or alias, the data service is found by its id alone.
+  const onlyData = makeBuyerProxyWithPeers([data], [data], permissiveRouter())
+  assert.equal(JSON.parse((await invokeProxy(onlyData, makeProxyRequest({ method: 'GET', path: '/v1/models/flights' }))).body).type, 'data')
+})
+
 test('the data list shows each seller\'s price per call and ranks sellers by it, not by token prices', async () => {
   const perCall = (peer: PeerInfo, priceUsd: number, tokenUsdPerMillion: number) => {
     peer.providerServiceUnitBillingModels = { api402: { services: { flights: { 'http-402': { version: 1, components: [{ unit: 'completed_requests', priceUsd }] } } } } }
