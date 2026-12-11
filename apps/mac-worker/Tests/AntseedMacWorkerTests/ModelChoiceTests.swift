@@ -41,4 +41,26 @@ final class ModelChoiceTests: XCTestCase {
         XCTAssertTrue(ModelSize.fits(104 << 30, memory: 128 << 30))
         XCTAssertFalse(ModelSize.fits(105 << 30, memory: 128 << 30))
     }
+
+    /// Sizes from the Hugging Face API are checked before they are summed or shown: anything but a
+    /// nonnegative integer, a sum that overflows, or a total too large to format is unknown, never a crash.
+    func testOutOfRangeModelSizesAreUnknown() throws {
+        let json = { (text: String) throws -> [[String: Any]] in
+            try XCTUnwrap(JSONSerialization.jsonObject(with: Data(text.utf8)) as? [[String: Any]])
+        }
+        XCTAssertEqual(ModelSize.total(of: try json(#"[{"size": 1000}, {"size": 24}]"#)), 1024)
+        XCTAssertEqual(ModelSize.total(of: []), 0)
+        XCTAssertNil(ModelSize.total(of: try json(#"[{"size": 1}, {"size": -1}]"#)))
+        XCTAssertNil(ModelSize.total(of: try json(#"[{"size": 1.5}]"#)))
+        XCTAssertNil(ModelSize.total(of: try json(#"[{"size": true}]"#)))
+        XCTAssertNil(ModelSize.total(of: try json(#"[{"size": "10"}]"#)))
+        XCTAssertNil(ModelSize.total(of: try json(#"[{"rfilename": "a"}]"#)))
+        // Each fits in UInt64, the sum does not.
+        XCTAssertNil(ModelSize.total(of: try json(#"[{"size": 18446744073709551615}, {"size": 1}]"#)))
+        // The sum fits in UInt64 but not in the formatter's Int64.
+        XCTAssertNil(ModelSize.total(of: try json(#"[{"size": 9223372036854775807}, {"size": 1}]"#)))
+        XCTAssertNil(ModelSize.total(of: try json(#"[{"size": 100000000000000000000000}]"#)))
+        XCTAssertEqual(ModelSize.label(UInt64.max), "Size unknown")
+        XCTAssertFalse(ModelSize.label(UInt64(Int64.max)).isEmpty)
+    }
 }

@@ -65,7 +65,7 @@ enum ModelFolder {
             guard let path = file["rfilename"] as? String, isRelative(path) else { return nil }
             let lfs = file["lfs"] as? [String: Any]
             guard let blob = (lfs?["sha256"] ?? file["blobId"]) as? String, blob.count == (lfs == nil ? 40 : 64), blob.allSatisfy(\.isHexDigit),
-                  let size = ((lfs?["size"] ?? file["size"]) as? NSNumber)?.uint64Value, lfs != nil || size <= maxSmallFile else { return nil }
+                  let size = ModelSize.byteCount(lfs?["size"] ?? file["size"]), lfs != nil || size <= maxSmallFile else { return nil }
             return PinnedFile(path: path, size: size, blob: blob.lowercased())
         }
     }

@@ -45,7 +45,28 @@ enum ModelSize {
     /// The checkpoint's total file size from the Hugging Face API; nil when it can't be read.
     static func bytes(of model: String) async -> UInt64? {
         guard let siblings = await revision(of: model)?["siblings"] as? [[String: Any]] else { return nil }
-        return siblings.reduce(UInt64(0)) { $0 + UInt64(($1["size"] as? NSNumber)?.uint64Value ?? 0) }
+        return total(of: siblings)
+    }
+
+    /// The files' total size; nil (unknown) when any file's size isn't a nonnegative integer, or the total
+    /// is past what a byte count can show (Int64).
+    static func total(of siblings: [[String: Any]]) -> UInt64? {
+        var total: UInt64 = 0
+        for file in siblings {
+            guard let size = byteCount(file["size"]) else { return nil }
+            let (sum, overflow) = total.addingReportingOverflow(size)
+            guard !overflow, sum <= UInt64(Int64.max) else { return nil }
+            total = sum
+        }
+        return total
+    }
+
+    /// A file size the Hugging Face API reports: a nonnegative integer a byte count can show (Int64); nil
+    /// for anything else (a negative or fractional number, a boolean, a string).
+    static func byteCount(_ value: Any?) -> UInt64? {
+        guard let number = value as? NSNumber, CFGetTypeID(number) != CFBooleanGetTypeID(),
+              let size = Int64(exactly: number), size >= 0 else { return nil }
+        return UInt64(size)
     }
 
     /// `repo@commit` as the Hugging Face API describes it, with its files; nil when it can't be read.
@@ -70,6 +91,7 @@ enum ModelSize {
     }
 
     static func label(_ bytes: UInt64) -> String {
-        ByteCountFormatter.string(fromByteCount: Int64(bytes), countStyle: .file)
+        guard let count = Int64(exactly: bytes) else { return "Size unknown" }
+        return ByteCountFormatter.string(fromByteCount: count, countStyle: .file)
     }
 }
