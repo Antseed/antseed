@@ -6,6 +6,10 @@ This project uses selective package publishing. Each release entry lists the pub
 
 ## Unreleased
 
+### Fixed
+
+- Antseed Colony opens its window by itself when it has no model to run yet (also when started with a pool address) and when you open the app again, so the model picker is never hidden behind the menu bar, and shows download progress while a model downloads.
+
 ## 2026-12-11 — CLI 0.1.279, Node 0.2.204, Desktop 0.2.111
 
 ### Packages

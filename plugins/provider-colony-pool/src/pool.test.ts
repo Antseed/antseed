@@ -1163,8 +1163,8 @@ describe('colony pool', () => {
   it('keeps attestation telemetry bounded however often workers come and go, and still warns when half of them drop', () => {
     vi.useFakeTimers({ toFake: ['Date'] });
     pool = new ColonyPool({ poolId: 'telemetry', seller: SELLER, catalog: [SERVICE], workerShareBps: 9000, ledger, port: 0, attestationIntervalMs: 60_000, log: (line) => logs.push(line) });
-    const internals = pool as unknown as { workers: Map<string, { attestation: unknown }>; attestedPeaks: unknown[]; noteAttested(): void };
-    const attested = { attestation: {} };
+    const internals = pool as unknown as { workers: Map<string, { attestation: unknown; offered: Set<string> }>; attestedPeaks: unknown[]; noteAttested(): void };
+    const attested = { attestation: {}, offered: new Set([SERVICE]) };
     for (let i = 0; i < 10; i++) internals.workers.set(`w${i}`, attested);
     internals.noteAttested();
     // An attested worker joins and leaves 100,000 times, over many re-attestation rounds.
@@ -1180,6 +1180,26 @@ describe('colony pool', () => {
     for (let i = 0; i < 6; i++) internals.workers.delete(`w${i}`);
     internals.noteAttested();
     expect(logs.some((line) => /attested workers fell from 11 to 4/.test(line))).toBe(true);
+  });
+
+  it('leaves workers offering nothing out of the attested-drop warning', () => {
+    vi.useFakeTimers({ toFake: ['Date'] });
+    pool = new ColonyPool({ poolId: 'telemetry', seller: SELLER, catalog: [SERVICE], workerShareBps: 9000, ledger, port: 0, attestationIntervalMs: 60_000, log: (line) => logs.push(line) });
+    const internals = pool as unknown as { workers: Map<string, { attestation: unknown; offered: Set<string> }>; noteAttested(): void };
+    internals.workers.set('serving', { attestation: {}, offered: new Set([SERVICE]) });
+    // Owners who joined but haven't picked a model yet, then quit.
+    for (let i = 0; i < 3; i++) internals.workers.set(`idle${i}`, { attestation: {}, offered: new Set() });
+    internals.noteAttested();
+    for (let i = 0; i < 3; i++) internals.workers.delete(`idle${i}`);
+    internals.noteAttested();
+    expect(logs.filter((line) => line.includes('WARNING'))).toEqual([]);
+    // Serving workers dropping still warns.
+    internals.workers.set('serving2', { attestation: {}, offered: new Set([SERVICE]) });
+    internals.noteAttested();
+    internals.workers.delete('serving');
+    internals.workers.delete('serving2');
+    internals.noteAttested();
+    expect(logs.some((line) => /attested workers fell from 2 to 0/.test(line))).toBe(true);
   });
 
   it('disconnects a worker whose re-attestation fails when Apple\'s attestation is required', async () => {

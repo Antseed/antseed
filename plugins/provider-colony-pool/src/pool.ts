@@ -1647,15 +1647,17 @@ export class ColonyPool {
   }
 
   /**
-   * Warn when the workers with a valid attestation fall by half or more within
-   * one re-attestation round (from at least two): one systematic fault, such
-   * as the pool's clock, a worker release or the operator's MDM, is the likely
-   * cause, and with `requireDeviceAttestation` it takes them out of routing.
+   * Warn when the serving workers with a valid attestation fall by half or
+   * more within one re-attestation round (from at least two): one systematic
+   * fault, such as the pool's clock, a worker release or the operator's MDM,
+   * is the likely cause, and with `requireDeviceAttestation` it takes them out
+   * of routing. Workers offering nothing (an owner who hasn't picked a model
+   * yet) are left out: one joining and quitting is no sign of a fault.
    */
   private noteAttested(): void {
     const now = Date.now();
     let count = 0;
-    for (const worker of this.workers.values()) if (worker.attestation !== null) count++;
+    for (const worker of this.workers.values()) if (worker.attestation !== null && worker.offered.size > 0) count++;
     const windowMs = (this.opts.attestationIntervalMs ?? ATTESTATION_INTERVAL_MS) + ATTESTATION_REPLY_MS;
     // A fixed number of time slices, each keeping its peak: bounded however often workers come and go.
     const slice = Math.floor(now / Math.max(1, Math.ceil(windowMs / ATTESTED_BUCKETS)));

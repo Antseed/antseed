@@ -3,6 +3,7 @@ import SwiftUI
 
 @main
 struct AntseedMacWorkerApp: App {
+    @NSApplicationDelegateAdaptor(AppDelegate.self) private var appDelegate
     @StateObject private var worker: WorkerController
 
     init() {
@@ -10,10 +11,17 @@ struct AntseedMacWorkerApp: App {
             let config = try WorkerConfig.fromCommandLine()
             let controller = try WorkerController(config: config)
             _worker = StateObject(wrappedValue: controller)
+            AppDelegate.worker = controller
+            // The owner has a model to pick, or the chosen one failed to load: the window holds the picker.
+            controller.onNeedsOwner = { [weak controller] in
+                guard let controller else { return }
+                MainWindow.shared.show(controller)
+            }
             controller.start()
-            // A first launch has nothing set up yet: open the window to join a pool. Later launches
-            // (at login) start quietly in the menu bar.
-            if controller.poolURL == nil {
+            // A first launch has nothing set up yet: open the window to join a pool or pick a model (also
+            // when the pool came on the command line). Later launches (at login) and host Macs launched with
+            // their model start quietly in the menu bar.
+            if WorkerStatus.opensWindowAtLaunch(poolURL: controller.poolURL, choice: controller.choice) {
                 DispatchQueue.main.async { MainWindow.shared.show(controller) }
             }
             if let directory = config.snapshotDirectory {
@@ -33,6 +41,8 @@ struct AntseedMacWorkerApp: App {
     var body: some Scene {
         // The menu bar's ant: open the window, or quit. Everything else is in the window.
         MenuBarExtra {
+            Text(worker.status.label)
+            Divider()
             Button("Open Antseed Colony") { MainWindow.shared.show(worker) }
                 .keyboardShortcut("o")
             Divider()
@@ -46,6 +56,18 @@ struct AntseedMacWorkerApp: App {
             }
         }
         .menuBarExtraStyle(.menu)
+    }
+}
+
+/// Opening the app again while it runs (Finder, Spotlight, `open -a`) shows the window: the app has no
+/// Dock icon, so otherwise nothing would happen.
+final class AppDelegate: NSObject, NSApplicationDelegate {
+    @MainActor static weak var worker: WorkerController?
+
+    @MainActor
+    func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows flag: Bool) -> Bool {
+        if let worker = Self.worker { MainWindow.shared.show(worker) }
+        return false
     }
 }
 
