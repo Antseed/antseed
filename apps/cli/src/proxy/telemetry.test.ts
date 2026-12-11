@@ -135,5 +135,5 @@ test('a data call\'s cost is its price per call rounded to base units, as the bu
   const dataRequest = { requestId: 'd1', method: 'GET', path: '/v1/data/flights/orders', headers: {}, body: new Uint8Array() } as SerializedHttpRequest
   const telemetry = computeResponseTelemetry(dataRequest, { statusCode: 200, headers: { 'content-type': 'application/json', 'x-antseed-data-response': 'provider' }, body: Buffer.from('{"ok":true}') }, dataPeer)
   assert.equal(telemetry.estimatedCostUsd, 0.011719)
-  assert.equal(attachAntseedTelemetryHeaders({}, dataPeer, telemetry, 'r1', 10, true)['x-antseed-estimated-cost-usd'], '0.011719')
+  assert.equal(attachAntseedTelemetryHeaders({}, dataPeer, telemetry, 'r1', 10, { service: 'flights', peerId: null })['x-antseed-estimated-cost-usd'], '0.011719')
 })

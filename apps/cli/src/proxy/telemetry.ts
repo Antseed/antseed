@@ -250,12 +250,14 @@ export function attachAntseedTelemetryHeaders(
   telemetry: ResponseTelemetry,
   requestId: string,
   latencyMs: number,
-  dataCall = false,
-  /** A data call's service, and the seller its answer's Location may lead back to. */
+  /**
+   * A data call's service and the seller its answer's Location may lead back to; null for any
+   * other call. A data answer keeps the API's headers a data answer may carry.
+   */
   dataRoute: DataLocationRoute | null = null,
 ): Record<string, string> {
-  const kept = withoutRouterHeaders(upstreamHeaders, dataCall)
-  const headers: Record<string, string> = dataCall && dataRoute ? withDataLocation(kept, upstreamHeaders, dataRoute) : kept
+  const kept = withoutRouterHeaders(upstreamHeaders, dataRoute !== null)
+  const headers: Record<string, string> = dataRoute ? withDataLocation(kept, upstreamHeaders, dataRoute) : kept
   headers['x-antseed-request-id'] = requestId
   headers['x-antseed-latency-ms'] = String(Math.max(0, Math.floor(latencyMs)))
   setPeerIdentityHeaders(headers, selectedPeer)
