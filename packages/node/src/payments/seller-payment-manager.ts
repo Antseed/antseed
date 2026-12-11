@@ -314,14 +314,10 @@ export class SellerPaymentManager {
   /**
    * channelId -> colony-pool workers whose answers on the channel reached the
    * buyer (recordWorkerAnswer): the only workers, besides those its latest
-   * auth already credits, a new auth's attribution may name.
+   * auth already credits, a new auth's attribution may name. Persisted, and
+   * restored with the channel's latest auth.
    */
   private readonly _channelWorkers = new Map<string, Set<string>>();
-  /**
-   * Channels this seller held before it started (or recovered from the chain):
-   * answers before then were never recorded, so their auths may name any worker.
-   */
-  private readonly _restoredChannels = new Set<string>();
 
   /**
    * channelId -> waiters blocked on acceptedCumulative reaching a target.
@@ -474,7 +470,7 @@ export class SellerPaymentManager {
     for (const channel of activeChannels) {
       this._activeBuyers.add(channel.peerId);
       this._hydratedChannelIds.add(channel.sessionId);
-      this._restoredChannels.add(channel.sessionId);
+      this._loadChannelWorkers(channel.sessionId);
       this._acceptedCumulative.set(channel.sessionId, BigInt(channel.authMax));
       this._spent.set(channel.sessionId, BigInt(channel.tokensDelivered));
       // Hydrate reserveMax from previousConsumption (repurposed field)
@@ -608,7 +604,6 @@ export class SellerPaymentManager {
     this._spent.delete(channelId);
     this._latestAuth.delete(channelId);
     this._channelWorkers.delete(channelId);
-    this._restoredChannels.delete(channelId);
     this._closeRetryCount.delete(channelId);
     this._hydratedChannelIds.delete(channelId);
     this._reserveMax.delete(channelId);
@@ -1333,15 +1328,16 @@ export class SellerPaymentManager {
    * on its attribution; the pool settles the auth it holds last. So that auth
    * must credit every worker at least what the one it replaces did (which in
    * turn covered every payment a worker was shown: admitWorkerPayment), must
-   * add up to no more than it signs, and may name only workers that served
-   * the channel (any, on a channel held from before this seller started).
-   * Otherwise a buyer could show a worker one attribution and have the pool
-   * settle another that pays someone else.
+   * add up to no more than it signs, and may name only workers recorded
+   * serving the channel. A channel stored before workers were recorded keeps
+   * the credits its latest auth holds, and names a new worker only once that
+   * worker serves it. Otherwise a buyer could show a worker one attribution
+   * and have the pool settle another that pays someone else.
    */
   private _workerTailProblem(channelId: string, cumulativeAmount: bigint, metadata: string): string | null {
     const latest = this._latestAuth.get(channelId);
     const floor = latest?.metadata ? decodeWorkerTail(latest.metadata) : null;
-    const known = this._restoredChannels.has(channelId) ? undefined : this._channelWorkers.get(channelId) ?? new Set<string>();
+    const known = this._channelWorkers.get(channelId) ?? new Set<string>();
     try {
       return workerTailProblem(metadata, cumulativeAmount, floor, known);
     } catch {
@@ -1357,7 +1353,17 @@ export class SellerPaymentManager {
     if (!this._acceptedCumulative.has(channelId)) return;
     let workers = this._channelWorkers.get(channelId);
     if (!workers) this._channelWorkers.set(channelId, workers = new Set());
-    if (workers.size < MAX_CHANNEL_WORKERS) workers.add(worker.toLowerCase());
+    const lower = worker.toLowerCase();
+    if (workers.has(lower) || workers.size >= MAX_CHANNEL_WORKERS) return;
+    // On disk before it is admitted, so a restart never forgets a worker an auth may credit.
+    this._channelStore.addChannelWorker(channelId, lower);
+    workers.add(lower);
+  }
+
+  /** Restore the workers recorded serving `channelId`. */
+  private _loadChannelWorkers(channelId: string): void {
+    const workers = this._channelStore.getChannelWorkers(channelId);
+    if (workers.length > 0) this._channelWorkers.set(channelId, new Set(workers));
   }
 
   /**
@@ -2702,13 +2708,13 @@ export class SellerPaymentManager {
       createdAt: now,
       updatedAt: now,
     };
-    // Its earlier answers were never recorded here, so any worker may be named; the tail must still fit the amount.
-    const tailProblem = workerTailProblem(payload.metadata || '0x', cumulativeAmount, null);
+    // No auth of it is held here: its tail may credit only workers recorded serving it, and must fit the amount.
+    const tailProblem = workerTailProblem(payload.metadata || '0x', cumulativeAmount, null, new Set(this._channelStore.getChannelWorkers(channelId)));
     if (tailProblem) {
       debugWarn(`[SellerPayment] Not recovering channel ${channelId.slice(0, 18)}... with this auth: ${tailProblem}`);
       return false;
     }
-    this._restoredChannels.add(channelId);
+    this._loadChannelWorkers(channelId);
     this._activateSession(
       session,
       buyerPeerId,
@@ -2948,7 +2954,6 @@ export class SellerPaymentManager {
     this._spent.delete(channelId);
     this._latestAuth.delete(channelId);
     this._channelWorkers.delete(channelId);
-    this._restoredChannels.delete(channelId);
     this._closeRetryCount.delete(channelId);
     this._pendingOneOffCloses.delete(channelId);
     this._reserveMax.delete(channelId);

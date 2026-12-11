@@ -135,17 +135,66 @@ describe('seller payment manager: worker attribution', () => {
     expect(spm.getAcceptedCumulative(channelId)).toBe(300_000n);
   });
 
-  it('after a restart, still refuses lowering a worker\'s credit but lets a channel held from before name any worker', async () => {
+  const restart = () => {
+    const restarted = new SellerPaymentManager(ident(), { rpcUrl: 'http://127.0.0.1:8545', channelsContractAddress: CONTRACT_ADDR, chainId: CHAIN_ID, dataDir: dir }, store, () => mux);
+    vi.spyOn(restarted.channelsClient, 'getSession').mockRejectedValue(new Error('no chain in this test'));
+    return restarted;
+  };
+
+  it('after a restart, keeps the workers that served the channel and refuses crediting one that did not', async () => {
+    spm.recordWorkerAnswer(channelId, WORKER_A);
+    spm.recordWorkerAnswer(channelId, WORKER_B);
+    const credited = await signAt(200_000n, [{ worker: WORKER_A, cumulativeAmount: 200_000n }]);
+    expect(await spm.handleSpendingAuth(buyer.peerId, credited, mux)).toBe('accepted');
+    const restarted = restart();
+    // Lowering workerA is refused: the floor is the auth it kept on disk.
+    expect(await restarted.handleSpendingAuth(buyer.peerId, await signAt(300_000n, [{ worker: WORKER_B, cumulativeAmount: 300_000n }], 2n), mux)).toBe('rejected');
+    // An address that served nothing on the channel is still refused, as before the restart.
+    const sybil = await signAt(300_000n, [{ worker: WORKER_A, cumulativeAmount: 200_000n }, { worker: SYBIL, cumulativeAmount: 100_000n }], 2n);
+    expect(await restarted.handleSpendingAuth(buyer.peerId, sybil, mux)).toBe('rejected');
+    // workerB served before the restart: crediting it is accepted.
+    const both = await signAt(300_000n, [{ worker: WORKER_A, cumulativeAmount: 200_000n }, { worker: WORKER_B, cumulativeAmount: 100_000n }], 2n);
+    expect(await restarted.handleSpendingAuth(buyer.peerId, both, mux)).toBe('accepted');
+  });
+
+  it('after a restart with no recorded workers, honours the credits held but names a new worker only once it serves', async () => {
     spm.recordWorkerAnswer(channelId, WORKER_A);
     const credited = await signAt(200_000n, [{ worker: WORKER_A, cumulativeAmount: 200_000n }]);
     expect(await spm.handleSpendingAuth(buyer.peerId, credited, mux)).toBe('accepted');
-    const restarted = new SellerPaymentManager(ident(), { rpcUrl: 'http://127.0.0.1:8545', channelsContractAddress: CONTRACT_ADDR, chainId: CHAIN_ID, dataDir: dir }, store, () => mux);
-    vi.spyOn(restarted.channelsClient, 'getSession').mockRejectedValue(new Error('no chain in this test'));
-    // Lowering workerA is refused: the floor is the auth it kept on disk.
-    expect(await restarted.handleSpendingAuth(buyer.peerId, await signAt(300_000n, [{ worker: WORKER_B, cumulativeAmount: 300_000n }], 2n), mux)).toBe('rejected');
-    // An answer from workerB before the restart was never recorded: crediting it is not refused.
-    const both = await signAt(300_000n, [{ worker: WORKER_A, cumulativeAmount: 200_000n }, { worker: WORKER_B, cumulativeAmount: 100_000n }], 2n);
-    expect(await restarted.handleSpendingAuth(buyer.peerId, both, mux)).toBe('accepted');
+    // A channel stored by a seller that did not record its workers.
+    (store as unknown as { _db: { exec(sql: string): void } })._db.exec('DELETE FROM payment_channel_workers');
+    const restarted = restart();
+    // The credit the kept auth holds still counts.
+    expect(await restarted.handleSpendingAuth(buyer.peerId, await signAt(250_000n, [{ worker: WORKER_A, cumulativeAmount: 250_000n }], 2n), mux)).toBe('accepted');
+    // A new recipient is refused...
+    const withB = await signAt(300_000n, [{ worker: WORKER_A, cumulativeAmount: 250_000n }, { worker: WORKER_B, cumulativeAmount: 50_000n }], 3n);
+    expect(await restarted.handleSpendingAuth(buyer.peerId, withB, mux)).toBe('rejected');
+    // ...until it serves the channel.
+    restarted.recordWorkerAnswer(channelId, WORKER_B);
+    expect(await restarted.handleSpendingAuth(buyer.peerId, withB, mux)).toBe('accepted');
+    expect(store.getChannelWorkers(channelId)).toEqual([WORKER_B]);
+  });
+
+  it('recovers a channel it holds no auth for only when its tail credits workers recorded serving it', async () => {
+    const seller = ident();
+    const recovering = new SellerPaymentManager(seller, { rpcUrl: 'http://127.0.0.1:8545', channelsContractAddress: CONTRACT_ADDR, chainId: CHAIN_ID, dataDir: dir }, store, () => mux);
+    const lost = '0x' + '3b'.repeat(32);
+    vi.spyOn(recovering.channelsClient, 'getSession').mockResolvedValue({
+      buyer: buyer.wallet.address, seller: seller.wallet.address, deposit: 1_000_000n, settled: 0n,
+      metadataHash: '0x' + '00'.repeat(32), deadline: BigInt(Math.floor(Date.now() / 1000) + 3600),
+      settledAt: 0n, closeRequestedAt: 0n, status: 1,
+    });
+    const signOn = async (worker: string) => {
+      const metadata = appendWorkerTail(head(1n), [{ worker, cumulativeAmount: 100_000n }]);
+      const metadataHash = keccak256(metadata);
+      const spendingAuthSig = await signSpendingAuth(buyer.wallet, domain, { channelId: lost, cumulativeAmount: 100_000n, metadataHash });
+      return { channelId: lost, cumulativeAmount: '100000', metadataHash, metadata, spendingAuthSig };
+    };
+    // Nothing records the credited worker serving the channel: not recovered.
+    expect(await recovering.handleSpendingAuth(buyer.peerId, await signOn(SYBIL), mux)).toBe('rejected');
+    // A worker recorded serving it before the seller lost the channel: recovered.
+    store.addChannelWorker(lost, WORKER_A.toLowerCase());
+    expect(await recovering.handleSpendingAuth(buyer.peerId, await signOn(WORKER_A), mux)).toBe('accepted');
   });
 
   it('refuses a signature the Channels contract would revert on', async () => {

@@ -117,6 +117,8 @@ export class ChannelStore {
     deferEndedNotice: Database.Statement;
     getDueEndedNotices: Database.Statement;
     countEndedNotices: Database.Statement;
+    addChannelWorker: Database.Statement;
+    getChannelWorkers: Database.Statement;
     insertReceipt: Database.Statement;
     getReceipts: Database.Statement;
     updateReceiptAck: Database.Statement;
@@ -279,6 +281,12 @@ export class ChannelStore {
         'SELECT session_id, channels_address, failures FROM ended_channel_notices WHERE not_before <= ? ORDER BY not_before, created_at LIMIT ?',
       ),
       countEndedNotices: this._db.prepare('SELECT COUNT(*) AS count FROM ended_channel_notices'),
+      addChannelWorker: this._db.prepare(
+        'INSERT OR IGNORE INTO payment_channel_workers (session_id, worker) VALUES (?, ?)',
+      ),
+      getChannelWorkers: this._db.prepare(
+        'SELECT worker FROM payment_channel_workers WHERE session_id = ? ORDER BY worker',
+      ),
       insertReceipt: this._db.prepare(`
         INSERT INTO payment_receipts (
           session_id, running_total, request_count, response_hash,
@@ -642,6 +650,18 @@ export class ChannelStore {
   /** Ended channels still to be handled, due or not. */
   countEndedChannelNotices(): number {
     return (this._stmts.countEndedNotices.get() as { count: number }).count;
+  }
+
+  // ── Colony-pool channel workers ───────────────────────────────
+
+  /** Record that `worker` (lowercase) served a request on `sessionId`. */
+  addChannelWorker(sessionId: string, worker: string): void {
+    this._stmts.addChannelWorker.run(sessionId, worker);
+  }
+
+  /** The workers recorded serving `sessionId`, lowercase. */
+  getChannelWorkers(sessionId: string): string[] {
+    return (this._stmts.getChannelWorkers.all(sessionId) as { worker: string }[]).map((row) => row.worker);
   }
 
   // ── Receipt CRUD ──────────────────────────────────────────────
