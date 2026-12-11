@@ -250,9 +250,7 @@ export class WorkerDeliveryTracker {
     const delivery = this.get(sellerPeerId, requestId);
     if (!delivery) return;
     const verified = delivery.state === 'verified';
-    if (!verified) this._settle(delivery, 'failed');
-    this._index(delivery, false);
-    this._deliveries.delete(deliveryKey(sellerPeerId, requestId));
+    this._removeDelivery(delivery, !verified);
     const sets = verified ? this._completed : this._forgotten;
     let ids = sets.get(sellerPeerId);
     if (!ids) {
@@ -292,11 +290,7 @@ export class WorkerDeliveryTracker {
     // The buyer is sending this id again, now not to a worker: this attempt gates its payment
     // from here on (as recordAttribution does for a worker attempt).
     const delivery = this.get(sellerPeerId, requestId);
-    if (delivery) {
-      this._settle(delivery, 'failed');
-      this._index(delivery, false);
-      this._deliveries.delete(deliveryKey(sellerPeerId, requestId));
-    }
+    if (delivery) this._removeDelivery(delivery, true);
     this._forgotten.get(sellerPeerId)?.delete(requestId);
     this._completed.get(sellerPeerId)?.delete(requestId);
     let ids = this._poolSellerRequests.get(sellerPeerId);
@@ -345,6 +339,13 @@ export class WorkerDeliveryTracker {
     } else {
       this._settle(delivery, 'failed');
     }
+  }
+
+  /** Drop a live record, failing it first when `fail` (which wakes whatever waits on it). */
+  private _removeDelivery(delivery: WorkerDelivery, fail: boolean): void {
+    if (fail) this._settle(delivery, 'failed');
+    this._index(delivery, false);
+    this._deliveries.delete(deliveryKey(delivery.sellerPeerId, delivery.requestId));
   }
 
   private _settle(delivery: WorkerDelivery, state: 'verified' | 'failed', usage?: WorkerUsage, worker?: string): void {

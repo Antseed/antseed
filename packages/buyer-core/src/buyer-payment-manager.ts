@@ -2697,6 +2697,17 @@ export class BuyerPaymentManager {
     // only from a settlement that advances the channel (it pays it from what
     // the earlier one held), and AntseedChannels never re-settles, or checks
     // the signature of a close at, an amount already settled.
+    // Counted, attributed and credited as soon as an authorization is committed, before it is
+    // sent: a send that fails leaves nothing to count again when the seller asks once more.
+    const recordCommittedNeedAuth = (
+      credit: { metadata: SpendingAuthMetadata; due: WorkerCreditDue },
+      countedCosts: Iterable<readonly [string, bigint]>,
+    ): void => {
+      this._metadata.set(sellerPeerId, credit.metadata);
+      this._verifiedCost.set(sellerPeerId, nextVerifiedCost);
+      if (record) ledger!.delete(payload.requestId!);
+      this._commitWorkerCredit(sellerPeerId, credit.due, countedCosts);
+    };
     const countUnsigned = async (): Promise<void> => {
       if (!record) return;
       const counted = [[payload.requestId!, verifiedCostDelta] as const];
@@ -2730,12 +2741,7 @@ export class BuyerPaymentManager {
       // The session as it is when this runs (a deposit read may have replaced it with a non-null one).
       const signed = await this._commitUpdatedSpendingAuth(session!, sellerPeerId, amount, credit.metadata, workerCredit);
       if (typeof signed === 'string') return;
-      // Counted, attributed and credited as soon as the authorization is committed, before it is
-      // sent: a send that fails leaves nothing to count again when the seller asks once more.
-      this._metadata.set(sellerPeerId, credit.metadata);
-      ledger!.delete(payload.requestId!);
-      this._verifiedCost.set(sellerPeerId, nextVerifiedCost);
-      this._commitWorkerCredit(sellerPeerId, credit.due, counted);
+      recordCommittedNeedAuth(credit, counted);
       // The base unit that carries the credit is spent like any other, with the usage now signed.
       const images = countUnits(usage.unitUsage, 'output_images');
       this._reportSpend({
@@ -2860,10 +2866,7 @@ export class BuyerPaymentManager {
       { due: credit.due, verifiedCost: nextVerifiedCost },
     );
     if (typeof spendingAuth === 'string') return false;
-    this._verifiedCost.set(sellerPeerId, nextVerifiedCost);
-    this._metadata.set(sellerPeerId, newMeta);
-    if (record) ledger!.delete(payload.requestId!);
-    this._commitWorkerCredit(sellerPeerId, credit.due, countedCosts);
+    recordCommittedNeedAuth(credit, countedCosts);
     this._reportSpend({
       sellerPeerId,
       requestId: payload.requestId ?? null,
