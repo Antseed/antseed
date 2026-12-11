@@ -6326,8 +6326,9 @@ export class BuyerProxy {
     if (selectedRoutePlan.serviceId) {
       requestForPeer = withRoutedModel(requestForPeer, selectedRoutePlan.serviceId)
     }
-    // A data answer's Location leads back to this seller, pinned, and only when nothing else could
-    // pick the upstream: no provider named by the caller, and one provider for the service on the peer.
+    // A data call's one route descriptor (null for any other call), parsed once here. Its answer's
+    // Location leads back to this seller, pinned, and only when nothing else could pick the
+    // upstream: no provider named by the caller, and one provider for the service on the peer.
     const dataService = dataServiceRoute(requestForPeer)?.service ?? null
     const dataLocationRoute: DataLocationRoute | null = dataService === null ? null : {
       service: dataService,
@@ -6340,7 +6341,7 @@ export class BuyerProxy {
     // another seller, the seller's health, and the reply itself.
     const finishBufferedResponse = (
       response: SerializedHttpResponse,
-      { telemetry, latencyMs, sellerMs, modelNotFound, responseFault, isVideo, isData, adaptedNoAnswer, untranslatedClientEmpty }: {
+      { telemetry, latencyMs, sellerMs, modelNotFound, responseFault, isVideo, dataRoute, adaptedNoAnswer, untranslatedClientEmpty }: {
         telemetry: ResponseTelemetry
         latencyMs: number
         /** latencyMs from the answered attempt's send (payment negotiation left out); null when not timed. */
@@ -6348,14 +6349,14 @@ export class BuyerProxy {
         modelNotFound: boolean
         responseFault: ReturnType<typeof responseFaultAttribution>
         isVideo: boolean
-        /** A data call: the API's own answer, never judged by an inference answer's shape. */
-        isData: boolean
+        /** A data call's route (the API's own answer, never judged by an inference answer's shape); null for any other. */
+        dataRoute: DataLocationRoute | null
         adaptedNoAnswer?: boolean
         untranslatedClientEmpty?: boolean
       },
     ): PeerDispatchResult => {
-      const responseHeaders = attachAntseedTelemetryHeaders(response.headers, selectedPeer, telemetry, requestForPeer.requestId, latencyMs, isData,
-        isData ? dataLocationRoute : null)
+      const isData = dataRoute !== null
+      const responseHeaders = attachAntseedTelemetryHeaders(response.headers, selectedPeer, telemetry, requestForPeer.requestId, latencyMs, dataRoute)
       // Translated 2xx JSON replies follow the adapter's canonical no-answer verdict
       // (`endedWithoutAnswer`), matching streamed translations; native and non-JSON replies
       // keep the raw emptiness check.
@@ -6471,7 +6472,7 @@ export class BuyerProxy {
     // A data call is one request and one buffered response: its body may carry
     // a `stream` field of its own, which is the operation's and not a transport choice.
     // A data call's answer is the API's own: judged by its status, never by inference answer shapes.
-    const dataCall = dataServiceRoute(requestForPeer) !== null
+    const dataCall = dataLocationRoute !== null
     const wantsStreaming = clientWantsStreaming && !videoRoute && !dataCall
     if (videoRoute?.action === 'retrieve') {
       // The seller hands a job only to the buyer that created it: retrieve with the same wallet.
@@ -6746,7 +6747,7 @@ export class BuyerProxy {
 
         // Non-streamed response — check if retryable
         return finishBufferedResponse(responseForClient, {
-          telemetry, latencyMs, sellerMs: sellerClock.elapsedAt(finishedAt), modelNotFound, responseFault, isVideo: false, isData: false, adaptedNoAnswer, untranslatedClientEmpty,
+          telemetry, latencyMs, sellerMs: sellerClock.elapsedAt(finishedAt), modelNotFound, responseFault, isVideo: false, dataRoute: null, adaptedNoAnswer, untranslatedClientEmpty,
         })
       } else {
         const maxVideoCostUsdc = videoRoute?.action === 'create' ? parseUsdcBaseUnits(maxVideoCostHeader) : null
@@ -6824,7 +6825,7 @@ export class BuyerProxy {
         }
 
         return finishBufferedResponse(response, {
-          telemetry, latencyMs, sellerMs: sellerClock.elapsedAt(answeredAt), modelNotFound, responseFault, isVideo: Boolean(videoRoute), isData: dataCall, adaptedNoAnswer, untranslatedClientEmpty,
+          telemetry, latencyMs, sellerMs: sellerClock.elapsedAt(answeredAt), modelNotFound, responseFault, isVideo: Boolean(videoRoute), dataRoute: dataLocationRoute, adaptedNoAnswer, untranslatedClientEmpty,
         })
       }
     } catch (err) {
