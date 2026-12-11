@@ -97,7 +97,8 @@ import {
   extractRequestedService,
   rewritePeerPinnedDataService,
   summarizeRequestShape,
-  summarizeErrorResponse,
+  summarizeErrorForLog,
+  loggableRequestTarget,
   requestWantsStreaming,
   parsePeerPinnedService,
   rewritePeerPinnedServiceInBody,
@@ -4676,7 +4677,7 @@ export class BuyerProxy {
     const method = req.method ?? 'GET'
     const path = req.url ?? '/'
 
-    log(`${method} ${path}`)
+    log(`${method} ${loggableRequestTarget(path)}`)
 
     // Every route spends from the deposit or changes local state: only local
     // clients and local pages may reach it (see local-request-guard.ts).
@@ -6655,7 +6656,7 @@ export class BuyerProxy {
         log(`Response: ${responseForClient.statusCode} (${latencyMs}ms, ${responseForClient.body.length} bytes)`)
         if (responseForClient.statusCode >= 400) {
           const prefix = adaptResponse && !streamed ? 'Upstream adapted error detail' : 'Upstream error detail'
-          log(`${prefix}: ${summarizeErrorResponse(responseForClient)}`)
+          log(`${prefix}: ${summarizeErrorForLog(responseForClient, dataCall)}`)
         }
 
         const telemetry = computeResponseTelemetry(requestForPeer, response, selectedPeer)
@@ -6775,7 +6776,7 @@ export class BuyerProxy {
           ...(maxVideoCostUsdc !== null ? { maxVideoCostUsdc } : {}),
         })
         if (upstreamResponse.statusCode >= 400 && !adaptResponse) {
-          log(`Upstream raw error detail: ${summarizeErrorResponse(upstreamResponse)}`)
+          log(`Upstream raw error detail: ${summarizeErrorForLog(upstreamResponse, dataCall)}`)
         }
 
         recordRouterUsage(this._modelRoutingClient, routingConversationKey, requestForPeer, upstreamResponse, selectedPeer, requestSignal)
@@ -6805,7 +6806,7 @@ export class BuyerProxy {
         log(`Response: ${response.statusCode} (${latencyMs}ms, ${response.body.length} bytes)`)
         if (response.statusCode >= 400) {
           const prefix = adaptResponse ? 'Upstream adapted error detail' : 'Upstream error detail'
-          log(`${prefix}: ${summarizeErrorResponse(response)}`)
+          log(`${prefix}: ${summarizeErrorForLog(response, dataCall)}`)
         }
 
         const telemetry = computeResponseTelemetry(requestForPeer, upstreamResponse, selectedPeer)
