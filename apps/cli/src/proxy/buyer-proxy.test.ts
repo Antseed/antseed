@@ -3572,6 +3572,58 @@ test('a data request routes only to peers advertising http-402, with its path an
   assert.deepEqual(JSON.parse(sent[0]!.body), body)
 })
 
+test('a data request never goes through a router: under a default router, on a system-routed connection, named like the alias or pinned to a routing service', async () => {
+  const data = makeDataPeer('b')
+  const priced = { 'http-402': { version: 1 as const, components: [{ unit: 'completed_requests' as const, priceUsd: 0.005 }] } }
+  // A data service may be called `antseed`, the routing alias: for data it is only a name.
+  data.providerServiceApiProtocols = { api402: { services: { flights: ['http-402'], antseed: ['http-402'] } } }
+  data.providerServiceUnitBillingModels = { api402: { services: { flights: priced, antseed: priced } } }
+  const routingPeer = makePeer('d', ['alpha'])
+  routingPeer.metadata = {
+    peerId: routingPeer.peerId, version: 12, timestamp: Date.now(), signature: '', region: 'test',
+    providers: [{ provider: 'alpha', services: ['alpha-route'], maxConcurrency: 1, currentLoad: 0,
+      defaultPricing: { inputUsdPerMillion: 0, outputUsdPerMillion: 0 },
+      serviceApiProtocols: { 'alpha-route': ['irp-suggest'] },
+      serviceUnitBillingModels: { 'alpha-route': { 'irp-suggest': { version: 1, components: [{ unit: 'completed_requests', priceUsd: 0.001 }] } } },
+    }],
+  } as PeerInfo['metadata']
+  let rankings = 0
+  const client: ModelRoutingClientApi = {
+    listModels: listModelsWith(),
+    async selectRoute() { rankings += 1; return [] },
+  }
+  const proxy = makeBuyerProxyWithPeers([data, routingPeer], [data, routingPeer], permissiveRouter(), undefined, undefined, client)
+  setRouter(proxy, { kind: 'router', service: { peerId: routingPeer.peerId, provider: 'alpha', serviceId: 'alpha-route' } })
+  const sent: Array<{ peerId: string; path: string }> = []
+  ;(proxy as any)._node.sendRequest = async (peer: PeerInfo, request: { requestId: string; path: string }) => {
+    sent.push({ peerId: peer.peerId, path: request.path })
+    return { requestId: request.requestId, statusCode: 200, headers: { 'content-type': 'application/json' }, body: Buffer.from('{"flights":[]}') }
+  }
+
+  for (const [path, headers] of [
+    ['/v1/data/flights/search', {}],
+    ['/v1/data/flights/search', { 'x-antseed-system-routed': '1' }],
+    ['/v1/data/antseed/search', {}],
+  ] as const) {
+    const res = await invokeProxy(proxy, makeProxyRequest({ path, headers, body: { from: 'TLV' } }))
+    assert.equal(res.statusCode, 200, path)
+  }
+  // A data call pinned to a routing service is a data call to a seller that serves no such data.
+  const pinned = await invokeProxy(proxy, makeProxyRequest({ path: `/v1/data/${routingPeer.peerId}@alpha-route/search`, body: { from: 'TLV' } }))
+  assert.notEqual(pinned.statusCode, 200)
+  // A default model that pins the routing service is what the alias stands for in a chat, never in a data path.
+  setDefaultModel(proxy, `${routingPeer.peerId}@alpha-route`)
+  assert.equal((await invokeProxy(proxy, makeProxyRequest({ path: '/v1/data/antseed/search', body: { from: 'TLV' } }))).statusCode, 200)
+
+  assert.equal(rankings, 0)
+  assert.deepEqual(sent, [
+    { peerId: data.peerId, path: '/v1/data/flights/search' },
+    { peerId: data.peerId, path: '/v1/data/flights/search' },
+    { peerId: data.peerId, path: '/v1/data/antseed/search' },
+    { peerId: data.peerId, path: '/v1/data/antseed/search' },
+  ])
+})
+
 test("debug logs show a data call's method, status, timing and sizes, never its path, query, body or the API's error text", async (t) => {
   const previous = process.env['ANTSEED_DEBUG']
   process.env['ANTSEED_DEBUG'] = '1'
