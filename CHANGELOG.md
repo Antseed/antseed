@@ -6,6 +6,37 @@ This project uses selective package publishing. Each release entry lists the pub
 
 ## Unreleased
 
+## 2026-12-11 — CLI 0.1.279, Node 0.2.204
+
+### Packages
+
+- `@antseed/cli@0.1.279`
+- `@antseed/node@0.2.204`
+- `@antseed/ants@0.1.90`
+- `@antseed/antseed-verifier@0.1.14`
+- `@antseed/api-adapter@0.1.75`
+- `@antseed/buyer-core@0.1.65`
+- `@antseed/connected-apps@0.1.18`
+- `@antseed/gateway-console@0.1.42`
+- `@antseed/payments@0.1.131`
+- `@antseed/protocol@0.1.24`
+- `@antseed/provider-alibaba-video@0.1.24`
+- `@antseed/provider-anthropic@0.1.69`
+- `@antseed/provider-claude-code@0.1.69`
+- `@antseed/provider-claude-oauth@0.1.75`
+- `@antseed/provider-colony-pool@0.1.0`
+- `@antseed/provider-core@0.2.75`
+- `@antseed/provider-fal-image@0.1.20`
+- `@antseed/provider-fal-video@0.1.36`
+- `@antseed/provider-local-llm@0.1.69`
+- `@antseed/provider-openai@0.2.68`
+- `@antseed/provider-openai-responses@0.1.64`
+- `@antseed/provider-runware-image@0.1.6`
+- `@antseed/provider-runware-video@0.1.5`
+- `@antseed/provider-typesafe@0.1.21`
+- `@antseed/provider-venice-video@0.1.37`
+- `@antseed/web-sdk@0.1.59`
+
 ### Added
 
 - Website: a **Local AI** docs section at `/docs/local-ai`: overview (your own seller or a colony pool), **Earn with your Mac** (download, join, link a wallet, claim), **Other machines** (`antseed-pool-worker`), **Run a pool** (contract, settings, model pins, ranking, Apple-verified Macs) and **Privacy and verification**.
