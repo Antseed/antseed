@@ -154,6 +154,7 @@ class ScriptedWorker {
             signature: await this.wallet.signMessage(workerAuthMessage(frame.pool, frame.nonce)),
             services: [SERVICE],
             maxConcurrency: this.slots,
+            serveFree: true,
             encryption: { key: keyHex, expires, certificate: await this.wallet.signMessage(workerKeyCertificateMessage(frame.seller, keyHex, expires)) },
           }));
         } else if (frame?.t === 'welcome') {

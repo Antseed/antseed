@@ -240,11 +240,11 @@ describe('colony pool', () => {
     poolUrl = `ws://127.0.0.1:${port}`;
   }
 
-  function startWorker(opts: { key?: string; encryptionKey?: WorkerEncryptionKey; channelVerifier?: ChannelVerifier; channelWaitMs?: number; attester?: WorkerAttester; models?: Record<string, string>; paused?: boolean; bind?: boolean; ledgerStore?: WorkerLedgerStore; checksPerHour?: number; serveFree?: boolean; freePerHour?: number } = {}): PoolWorker {
+  function startWorker(opts: { key?: string; encryptionKey?: WorkerEncryptionKey; channelVerifier?: ChannelVerifier; channelWaitMs?: number; attester?: WorkerAttester; models?: Record<string, string>; paused?: boolean; bind?: boolean; ledgerStore?: WorkerLedgerStore; checksPerHour?: number; serveFree?: boolean; freePerHour?: number; services?: Record<string, string> } = {}): PoolWorker {
     const worker = new PoolWorker({
       poolUrl,
       baseUrl: upstream.url,
-      services: { [SERVICE]: LOCAL_MODEL },
+      services: opts.services ?? { [SERVICE]: LOCAL_MODEL },
       privateKey: opts.key ?? Wallet.createRandom().privateKey,
       encryptionKey: opts.encryptionKey ?? generateWorkerEncryptionKey(),
       maxConcurrency: 2,
@@ -849,14 +849,28 @@ describe('colony pool', () => {
       expect(upstream.requests).toHaveLength(served);
     });
 
-    it('lets the worker owner refuse free requests', async () => {
-      await setup({ verifyOnJoin: false, free: true });
-      startWorker({ serveFree: false });
-      await waitFor(() => provider.services.includes(SERVICE));
-      const { certificate, request } = await freeRequest('free-refused');
-      const requests = upstream.requests.length;
-      expect((await dispatchError(certificate.worker, request)).message).toMatch(/does not serve free requests/);
-      expect(upstream.requests).toHaveLength(requests);
+    it('never checks, announces or assigns a free service to a worker that refuses free requests, and still routes it paid ones', async () => {
+      await setup({ free: true });
+      const worker = startWorker({ serveFree: false, services: { [SERVICE]: LOCAL_MODEL, 'other-model': LOCAL_MODEL } });
+      await waitFor(() => provider.services.includes('other-model'));
+      // Only the paid service got a join check, and only it is announced.
+      expect(upstream.requests).toHaveLength(1);
+      expect(provider.services).not.toContain(SERVICE);
+      expect(pool.workerSummaries()).toMatchObject([{ address: worker.address.toLowerCase(), services: ['other-model'] }]);
+      expect(logs.some((line) => line.includes('does not serve free requests'))).toBe(true);
+      const refused = await provider.handleControlRequest({
+        requestId: 'assign', method: 'POST', path: WORKER_ASSIGN_PATH, headers: {}, body: enc({ model: SERVICE }),
+      });
+      expect(refused.statusCode).not.toBe(200);
+      const paid = await provider.handleControlRequest({
+        requestId: 'assign', method: 'POST', path: WORKER_ASSIGN_PATH, headers: {}, body: enc({ model: 'other-model' }),
+      });
+      expect(paid.statusCode).toBe(200);
+      expect((JSON.parse(dec(paid.body)) as { workers: WorkerKeyCertificate[] }).workers[0]!.worker.toLowerCase()).toBe(worker.address.toLowerCase());
+      // A dispatch for the free service never reaches it.
+      const handlers = { onStart: () => {}, onChunk: () => {}, onEnd: () => {}, onError: () => {} };
+      expect(() => pool.dispatch([worker.address.toLowerCase()], SERVICE, plainRequest('free-refused', false), handlers)).toThrow(/not serving/);
+      expect(upstream.requests).toHaveLength(1);
     });
 
     it('serves zero-channel requests only for a model the pool prices at zero', async () => {
@@ -1039,6 +1053,7 @@ describe('colony pool', () => {
           signature: await signer.signMessage(workerAuthMessage(frame.pool, frame.nonce)),
           services: [SERVICE],
           maxConcurrency: 1,
+          serveFree: true,
           encryption: { key, expires, certificate: await signer.signMessage(workerKeyCertificateMessage(certSeller, key, expires)) },
         }));
       });
@@ -1069,6 +1084,7 @@ describe('colony pool', () => {
           signature: await signer.signMessage(workerAuthMessage(frame.pool, frame.nonce)),
           services: [SERVICE],
           maxConcurrency: 1,
+          serveFree: true,
           encryption: { key, expires, certificate: await signer.signMessage(workerKeyCertificateMessage(SELLER, key, expires)) },
           agent,
         }));

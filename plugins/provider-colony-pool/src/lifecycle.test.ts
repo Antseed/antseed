@@ -104,7 +104,7 @@ describe('worker lifecycle', () => {
   let key: WorkerEncryptionKey;
   const buyer = Wallet.createRandom();
 
-  function start(opts: { channelVerifier?: ChannelVerifier; channelsDomain?: { chainId: number; channelsAddress: string }; maxConcurrency?: number; upstreamIdleMs?: number; upstreamTimeoutMs?: number; channelWaitMs?: number; poolSilenceMs?: number; now?: () => number } = {}): PoolWorker {
+  function start(opts: { channelVerifier?: ChannelVerifier; channelsDomain?: { chainId: number; channelsAddress: string }; maxConcurrency?: number; upstreamIdleMs?: number; upstreamTimeoutMs?: number; channelWaitMs?: number; poolSilenceMs?: number; now?: () => number; serveFree?: boolean } = {}): PoolWorker {
     key = generateWorkerEncryptionKey();
     worker = new PoolWorker({
       poolUrl: fakePool.url,
@@ -124,12 +124,15 @@ describe('worker lifecycle', () => {
    * Send the worker a sealed request, bound to a buyer's channel unless `unbound`. An unbound one
    * goes as the pool's own check unless `check: false` (a buyer's request with no binding).
    */
-  async function request(id: string, opts: { unbound?: boolean; check?: boolean; content?: string; stream?: boolean; payment?: WorkerPayment } = {}): Promise<void> {
+  async function request(id: string, opts: { unbound?: boolean; check?: boolean; content?: string; stream?: boolean; payment?: WorkerPayment; free?: boolean } = {}): Promise<void> {
     const body = enc({ model: SERVICE, stream: opts.stream ?? false, messages: [{ role: 'user', content: opts.content ?? 'hi' }] });
     const target = { worker: worker!.address, workerKey: workerKeyHex(key.publicKey) };
     const sealed = opts.unbound
       ? await sealRequest({ body, ...target })
-      : await sealRequest({ body, ...target, buyer: { address: buyer.address, channel: CHANNEL, ...(opts.payment ? { payment: opts.payment } : {}), signMessage: (m) => buyer.signMessage(m) } });
+      : opts.free
+        // Signed by the buyer and bound to the zero channel, as a buyer sends a free service.
+        ? await sealRequest({ body, ...target, buyer: { address: buyer.address, signMessage: (m) => buyer.signMessage(m) } })
+        : await sealRequest({ body, ...target, buyer: { address: buyer.address, channel: CHANNEL, ...(opts.payment ? { payment: opts.payment } : {}), signMessage: (m) => buyer.signMessage(m) } });
     const check = opts.check ?? opts.unbound === true;
     fakePool.send({ t: 'request', id, method: 'POST', path: '/v1/chat/completions', headers: {}, body: encodeBody(sealed.body), ...(check ? { check: true } : {}) });
   }
@@ -858,6 +861,20 @@ describe('worker lifecycle', () => {
       await waitFor(() => fakePool.errorFor(id) !== undefined);
       expect(fakePool.errorFor(id)).toMatch(/declared no price/);
     }
+    expect(upstream.bodies).toHaveLength(0);
+  });
+
+  it('tells the pool it refuses free requests, and still refuses one a pool sends anyway', async () => {
+    upstream = await startUpstream((_body, res) => answer(res));
+    start({ serveFree: false });
+    await waitFor(() => fakePool.frames.some((f) => f['t'] === 'hello'));
+    expect(fakePool.frames.find((f) => f['t'] === 'hello')!['serveFree']).toBe(false);
+    const free = { inputUsdPerMillion: 0, outputUsdPerMillion: 0, cachedInputUsdPerMillion: 0 };
+    fakePool.send({ t: 'welcome', workerId: worker!.address, accepted: [SERVICE], rejected: [], workerShareBps: 9000, prices: { [SERVICE]: free } });
+    await sleep(50);
+    await request('f1', { free: true });
+    await waitFor(() => fakePool.errorFor('f1') !== undefined);
+    expect(fakePool.errorFor('f1')).toMatch(/does not serve free requests/);
     expect(upstream.bodies).toHaveLength(0);
   });
 

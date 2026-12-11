@@ -857,6 +857,8 @@ final class WorkerController: ObservableObject {
                     "signature": try keys.ethereum.personalSign("antseed-colony-pool/v1\npool:\(pool)\nnonce:\(nonce)"),
                     "services": offeredServices,
                     "maxConcurrency": RequestGate.maxConcurrency,
+                    // The app serves a pool's free services too; a worker that says false is never sent them.
+                    "serveFree": true,
                     // The pinned checkpoint behind each service, so a pool can refuse one it didn't expect.
                     "models": checkpoint == nil ? [:] : choice.map { [$0.service: $0.model] } ?? [:],
                     "encryption": [

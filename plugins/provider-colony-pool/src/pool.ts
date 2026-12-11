@@ -8,6 +8,7 @@ import {
   DEVICE_ATTESTATION_MAX_AGE_S,
   deviceAttestationChallenge,
   deviceAttestationNonce,
+  isChargeablePrice,
   MAX_WORKER_RECIPIENTS,
   sealRequest,
   verifyDeviceAttestation,
@@ -343,6 +344,8 @@ interface ConnectedWorker {
   hardened: boolean;
   /** Service → the model (`repo@revision`) the worker says it runs for it. */
   models: Record<string, string>;
+  /** Whether it serves services the pool prices at zero (from its hello); if not, they are never routed to it. */
+  serveFree: boolean;
   attestTimer: NodeJS.Timeout | null;
   /** Nonce of the outstanding `attest` frame, while one is unanswered. */
   attestNonce: string | null;
@@ -1206,6 +1209,7 @@ export class ColonyPool {
       attestation,
       hardened,
       models: hello.models ?? {},
+      serveFree: hello.serveFree,
       attestTimer: null,
       attestNonce: null,
       deviceAttestation: null,
@@ -1473,6 +1477,10 @@ export class ColonyPool {
       const expected = pin === undefined ? undefined : splitModelPin(pin).model;
       if (!this.catalog.has(service)) {
         rejected.push(service);
+      } else if (!worker.serveFree && this.isFree(service)) {
+        // Not checked, announced or assigned: the worker would refuse every buyer request for it.
+        this.log(`worker ${worker.address} does not serve free requests; not routing ${service}`);
+        rejected.push(service);
       } else if (expected !== undefined && worker.models[service] !== expected) {
         this.log(`worker ${worker.address} runs ${worker.models[service] ?? 'an unnamed model'} for ${service}, not ${expected}; not routing it`);
         rejected.push(service);
@@ -1491,6 +1499,12 @@ export class ColonyPool {
     }
     this.emitChangeIfNeeded();
     return { accepted, rejected };
+  }
+
+  /** Whether the pool prices `service` at zero, as workers read it from the welcome. */
+  private isFree(service: string): boolean {
+    const price = this.opts.prices?.[service];
+    return price !== undefined && !isChargeablePrice(price);
   }
 
   /** A short completion the worker must answer correctly before buyers reach it. */

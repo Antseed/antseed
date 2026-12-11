@@ -134,6 +134,8 @@ export interface HelloFrame {
   signature: string;
   services: string[];
   maxConcurrency: number;
+  /** Whether the worker serves services the pool prices at zero; the pool never routes them to one that doesn't. */
+  serveFree: boolean;
   /** The worker's encryption key, certified for the challenge's seller (see @antseed/node/worker-e2e). */
   encryption: WorkerEncryption;
   /** Signed by `encryption.attestationKey`, answering the challenge nonce. Absent for unattested workers. */
@@ -267,6 +269,7 @@ function isStringArray(value: unknown): value is string[] {
 type FieldCheck = (value: unknown) => boolean;
 const isString: FieldCheck = (value) => typeof value === 'string';
 const isNumber: FieldCheck = (value) => typeof value === 'number';
+const isBoolean: FieldCheck = (value) => typeof value === 'boolean';
 const optional = (check: FieldCheck): FieldCheck => (value) => value === undefined || check(value);
 const isPrice = (value: unknown): boolean => {
   if (!isRecord(value)) return false;
@@ -283,7 +286,7 @@ type FrameShapes<F extends { t: string }> = {
 
 const WORKER_FRAMES: FrameShapes<WorkerFrame> = {
   hello: {
-    address: isString, signature: isString, services: isStringArray, maxConcurrency: isNumber, encryption: isEncryption,
+    address: isString, signature: isString, services: isStringArray, maxConcurrency: isNumber, serveFree: isBoolean, encryption: isEncryption,
     attestation: optional(isWorkerAttestation), agent: optional(isString), models: optional(isStringRecord),
   },
   services: { services: isStringArray, models: optional(isStringRecord) },

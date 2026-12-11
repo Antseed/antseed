@@ -289,7 +289,8 @@ export interface PoolWorkerOptions {
   /**
    * Serve the free requests of a pool that prices a model at zero (default
    * true): in full, for nothing. The pool sets its prices, and announces the
-   * same ones to buyers, so only a free pool sends them.
+   * same ones to buyers, so only a free pool sends them. The hello tells the
+   * pool, which then never routes its free services to a worker that refuses them.
    */
   serveFree?: boolean;
   /** Most free requests served an hour (default: no cap). */
@@ -508,6 +509,7 @@ export class PoolWorker {
           signature,
           services: this.paused ? [] : Object.keys(this.opts.services),
           maxConcurrency: this.opts.maxConcurrency ?? 1,
+          serveFree: this.opts.serveFree !== false,
           encryption: { key, expires, certificate, ...(attester ? { attestationKey: attester.publicKey } : {}) },
           ...(attestation ? { attestation } : {}),
           agent: this.opts.agent ?? 'antseed-pool-worker/0.1.0',
@@ -518,7 +520,7 @@ export class PoolWorker {
       case 'welcome':
         this.welcome = frame;
         this.backoffMs = 1_000;
-        this.log(`joined pool as ${frame.workerId}: serving ${frame.accepted.join(', ') || 'nothing'}${frame.rejected.length ? ` (pool doesn't sell ${frame.rejected.join(', ')})` : ''}, ${frame.workerShareBps / 100}% share`);
+        this.log(`joined pool as ${frame.workerId}: serving ${frame.accepted.join(', ') || 'nothing'}${frame.rejected.length ? ` (not routed: ${frame.rejected.join(', ')})` : ''}, ${frame.workerShareBps / 100}% share`);
         return;
       case 'request':
         await this.serve(frame, this.ws);
