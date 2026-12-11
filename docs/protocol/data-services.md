@@ -61,8 +61,8 @@ serve, a free allowance used up) carry no mark and are adapted like any other se
 The seller never rewrites an answer's body: a `usage` or `cost` field in it is the API's own data,
 so it is not replaced with the seller's price as an inference answer's is. Its headers pass the
 filter every answer passes (`content-type`, `content-disposition`, `content-language`,
-`cache-control` and `retry-after`) plus `content-encoding` and `content-range`, and the buyer
-passes the same ones on. An `x-antseed-*` header the API sent is dropped: those are the network's
+`cache-control` and `retry-after`) plus `content-encoding`, `content-range` and `location` (below),
+and the buyer passes the same ones on. An `x-antseed-*` header the API sent is dropped: those are the network's
 own.
 
 A provider hands its answer over as its `Content-Encoding` says it is: a provider whose HTTP client
@@ -73,7 +73,17 @@ the seller cannot undo (`zstd`, for example), and a range of an encoded body (`2
 `Content-Range`), which does not decode alone, are passed on as sent with their headers. An answer
 whose body and kept headers are larger than one answer carries (16 MiB less 64 KiB, as sent or
 decoded) is answered with `502 data_response_too_large`. Both refusals cost nothing, carry no
-`x-antseed-data-response` mark, and do not count against the seller's health.
+`x-antseed-data-response` mark, and do not count against the seller's health, on either side.
+
+A provider hands over a `Location` as a path relative to the API's base URL, starting with `/`:
+Antseed's HTTP relay resolves the API's value against the URL it called, keeps it only when it is
+on the base URL's origin and under its base path, and strips that path (with base
+`https://api.example.com/v2`, both `/v2/orders/1` and `https://api.example.com/v2/orders/1` are
+`/orders/1`; `/v1/x` and another origin are dropped). The seller relays the value only when it
+passes the same checks as a data call's path (no `..`, no encoded slash or semicolon, no scheme or
+authority) and drops any other, never passing it on as received. The buyer proxy gives it as
+`/v1/data/<service><path>`, or as `/v1/data/<peerId>@<service><path>` when the call was pinned.
+Following it is a new call to the data service, billed on its own.
 
 The provider receives the call at `/v1/data/<service>/<path>`, with the service it is billed as
 written in one form whatever escapes or case the buyer used, and the API's path as sent.

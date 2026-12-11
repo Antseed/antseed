@@ -6347,7 +6347,9 @@ export class BuyerProxy {
         untranslatedClientEmpty?: boolean
       },
     ): PeerDispatchResult => {
-      const responseHeaders = attachAntseedTelemetryHeaders(response.headers, selectedPeer, telemetry, requestForPeer.requestId, latencyMs, isData)
+      const dataService = isData ? dataServiceRoute(requestForPeer)?.service ?? null : null
+      const responseHeaders = attachAntseedTelemetryHeaders(response.headers, selectedPeer, telemetry, requestForPeer.requestId, latencyMs, isData,
+        dataService === null ? null : { service: dataService, pinnedPeerId: pinned ? selectedPeer.peerId : null })
       // Translated 2xx JSON replies follow the adapter's canonical no-answer verdict
       // (`endedWithoutAnswer`), matching streamed translations; native and non-JSON replies
       // keep the raw emptiness check.

@@ -3,7 +3,7 @@ import type { SerializedHttpRequest, SerializedHttpResponse, SerializedHttpRespo
 import { ANTSEED_STREAMING_RESPONSE_HEADER } from '@antseed/node';
 import { swapAuthHeader, validateRequestService } from './auth-swap.js';
 import Bottleneck from 'bottleneck';
-import { stripRelayRequestHeaders, stripRelayResponseHeaders } from './http-headers.js';
+import { baseRelativeLocation, stripRelayRequestHeaders, stripRelayResponseHeaders } from './http-headers.js';
 import { pinnedUpstreamModel } from './pinned-upstream-model.js';
 import { serviceAliasKey } from './service-alias.js';
 
@@ -629,7 +629,7 @@ export class HttpRelay {
         });
         refreshTimeout();
         return {
-          response, headers, url, signal: controller.signal, refreshTimeout,
+          response, headers, url, baseUrl: upstream.baseUrl, signal: controller.signal, refreshTimeout,
           pauseTimeout: () => {
             paused = true;
           },
@@ -735,6 +735,13 @@ export class HttpRelay {
     // Node.js fetch auto-decompresses gzip/br responses, so we must strip
     // content-encoding to prevent the client from double-decompressing.
     const responseHeaders = stripRelayResponseHeaders(fetchResponse);
+    // A Location goes on only as a path under the API's base URL, the form a data answer relays
+    // (docs/protocol/data-services.md); any other is dropped, never passed on as received.
+    if (responseHeaders['location'] !== undefined) {
+      const location = baseRelativeLocation(responseHeaders['location'], fetchResponse.url || url, attempt.baseUrl);
+      if (location === null) delete responseHeaders['location'];
+      else responseHeaders['location'] = location;
+    }
 
     if (isSSE && fetchResponse.body) {
       responseHeaders[ANTSEED_STREAMING_RESPONSE_HEADER] = '1';
@@ -809,6 +816,8 @@ interface UpstreamAttempt {
   response: Response;
   headers: Record<string, string>;
   url: string;
+  /** The base URL of the upstream this attempt was sent to. */
+  baseUrl: string;
   signal: AbortSignal;
   /** Activity resets the body timeout without capping a healthy stream's duration. */
   refreshTimeout: () => void;

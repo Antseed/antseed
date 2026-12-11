@@ -320,7 +320,7 @@ export {
   isContentFreeLogging,
   shouldEmitDebugLine,
 } from './utils/debug.js';
-export { exposedResponseHeaders, isExposedDataResponseHeader, isExposedResponseHeader } from './utils/response-headers.js';
+export { exposedResponseHeaders, isExposedDataResponseHeader, isExposedResponseHeader, isRelayedDataLocation } from './utils/response-headers.js';
 export { sameNameCapabilitiesKey, sameNameServiceKey } from './seller-request-handler.js';
 export { withFileLock, type FileLockOptions } from './utils/file-lock.js';
 export {
