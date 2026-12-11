@@ -108,11 +108,11 @@ final class PoolCodeCheck: ObservableObject {
     }
 
     /// What `pool` holds, waiting up to `timeout` for a check still running; nil when `pool` isn't the
-    /// address checked, or nothing is known by then.
+    /// address checked, or nothing is known by then, or the waiting task is cancelled (it stops at once).
     func verdict(for pool: String, within timeout: Duration = .seconds(5)) async -> PoolCode? {
         let deadline = ContinuousClock.now + timeout
         while self.pool?.lowercased() == pool.lowercased(), state == .checking, ContinuousClock.now < deadline {
-            try? await Task.sleep(for: .milliseconds(100))
+            do { try await Task.sleep(for: .milliseconds(100)) } catch { return nil }
         }
         guard self.pool?.lowercased() == pool.lowercased(), let state, state != .checking else { return nil }
         return state

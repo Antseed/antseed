@@ -50,6 +50,29 @@ final class PoolCodeTests: XCTestCase {
         XCTAssertNil(other, "another pool's verdict says nothing about this one")
     }
 
+    /// A request cancelled while the check is still running stops waiting at once, rather than
+    /// spinning on the main actor until the deadline.
+    @MainActor
+    func testACancelledWaitStopsAtOnceWhileTheCheckRuns() async {
+        let pool = PassthroughSubject<String?, Never>()
+        var release: CheckedContinuation<Void, Never>?
+        let check = PoolCodeCheck(pool: pool) { _ in
+            await withCheckedContinuation { release = $0 }
+            return .verified
+        }
+        pool.send("0xaa")
+        await Task.yield()
+        let started = ContinuousClock.now
+        let waiting = Task { @MainActor in await check.verdict(for: "0xaa", within: .seconds(5)) }
+        try? await Task.sleep(for: .milliseconds(150))
+        waiting.cancel()
+        let verdict = await waiting.value
+        XCTAssertNil(verdict)
+        XCTAssertLessThan(ContinuousClock.now - started, .seconds(2), "stopped when cancelled, not at the deadline")
+        XCTAssertEqual(check.state, .checking, "the check itself goes on")
+        release?.resume()
+    }
+
     func testKnowsTheGenuinePoolOfEachDeployedChainOnly() {
         for chainId: UInt64 in [8453, 84532, 31337] {
             let hash = AntseedColonyPoolCode.runtimeHash(chainId: chainId)
