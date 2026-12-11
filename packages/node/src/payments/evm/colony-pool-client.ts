@@ -43,6 +43,7 @@ export const COLONY_POOL_ABI = [
   'function payoutNonce(address worker) external view returns (uint256)',
   'function workerCredit(bytes32 channelId, address worker) external view returns (uint128 settled, uint128 credited)',
   'function antsTransferable() external view returns (bool)',
+  'function registry() external view returns (address)',
   'event HeldReleaseScheduled(bytes32 indexed channelId, uint256 releaseAt)',
   'event HeldReleased(bytes32 indexed channelId, uint256 net)',
   'event EpochUnpulled(address indexed emissions, uint256 indexed epoch)',
@@ -58,6 +59,7 @@ export const COLONY_POOL_ABI = [
 ] as const;
 
 const POOL_ERRORS = new Interface(COLONY_POOL_ABI);
+const REGISTRY_ABI = ['function channels() external view returns (address)'] as const;
 
 /** AntseedColonyPool.MAX_EPOCHS_PER_CLAIM: epochs per claimAnts / claimAntsFor / claimEpochEmissions call. */
 export const MAX_EPOCHS_PER_CLAIM = 32;
@@ -135,6 +137,9 @@ export function parseWorkerPayoutLink(code: string): WorkerPayoutAuthorization |
 
 /** AntseedColonyPool: what a worker (or its payout wallet) is owed, and the calls to claim it. */
 export class ColonyPoolClient extends BaseEvmClient {
+  /** The pool's registry: immutable in the contract, so read once. */
+  private _registry: string | undefined;
+
   constructor(config: ColonyPoolClientConfig) {
     super(config.rpcUrl, config.contractAddress, config.fallbackRpcUrls, config.evmChainId);
   }
@@ -192,21 +197,40 @@ export class ColonyPoolClient extends BaseEvmClient {
    * seller that pays its workers from its own address, with no credit
    * on-chain to read.
    */
-  async workerCredit(channelId: string, worker: string): Promise<{ settled: bigint; credited: bigint; held: bigint; heldReleaseAt: bigint } | null> {
+  async workerCredit(channelId: string, worker: string): Promise<{ settled: bigint; credited: bigint; held: bigint; heldReleaseAt: bigint } | null>;
+  /**
+   * The same for a channel of the Channels contract at `channelsAddress` (the
+   * one the buyer's payment is signed for): 'other-channels' when, at that
+   * block, the registry names another Channels contract. `workerCredit` and
+   * `heldReleaseAt` read only the current one's channels, so under a replaced
+   * Channels contract the pool's figures are not this channel's.
+   */
+  async workerCredit(channelId: string, worker: string, channelsAddress: string): Promise<{ settled: bigint; credited: bigint; held: bigint; heldReleaseAt: bigint } | null | 'other-channels'>;
+  async workerCredit(channelId: string, worker: string, channelsAddress?: string): Promise<{ settled: bigint; credited: bigint; held: bigint; heldReleaseAt: bigint } | null | 'other-channels'> {
     try {
       const blockTag = await this._provider.getBlockNumber();
       const contract = this.read();
-      const [[settled, credited], [held], heldReleaseAt] = await Promise.all([
+      const [[settled, credited], [held], heldReleaseAt, current] = await Promise.all([
         contract.getFunction('workerCredit')(channelId, worker, { blockTag }) as Promise<[bigint, bigint]>,
-        contract.getFunction('heldUnattributed')(channelId, { blockTag }) as Promise<[bigint, bigint]>,
+        (channelsAddress
+          ? contract.getFunction('heldUnattributedFrom')(channelsAddress, channelId, { blockTag })
+          : contract.getFunction('heldUnattributed')(channelId, { blockTag })) as Promise<[bigint, bigint]>,
         // Only informs what a worker is told: a pool without it still reports its credit.
         (contract.getFunction('heldReleaseAt')(channelId, { blockTag }) as Promise<bigint>).catch(() => 0n),
+        channelsAddress ? this.currentChannels(blockTag) : Promise.resolve(null),
       ]);
+      if (channelsAddress && current!.toLowerCase() !== channelsAddress.toLowerCase()) return 'other-channels';
       return { settled, credited, held, heldReleaseAt };
     } catch (err) {
       if (await this._provider.getCode(this._contractAddress) === '0x') return null;
       throw err;
     }
+  }
+
+  /** The Channels contract the pool's registry names at `blockTag`: the one its unscoped getters read. */
+  private async currentChannels(blockTag: number): Promise<string> {
+    const registry = this._registry ??= await (this.read().getFunction('registry')() as Promise<string>);
+    return new Contract(registry, REGISTRY_ABI, this._provider).getFunction('channels')({ blockTag }) as Promise<string>;
   }
 
   /**

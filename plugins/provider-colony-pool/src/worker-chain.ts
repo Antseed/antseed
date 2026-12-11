@@ -80,13 +80,17 @@ export function workerPoolClient(
 /**
  * Reads a pool contract's settlement of a channel and its credit to a worker
  * there, in one call (`workerCredit`), on the same RPC endpoints the worker
- * reads channels with.
+ * reads channels with. Only for channels of the Channels deployment the
+ * worker verifies payments for (`channelsAddress`, its signing domain):
+ * 'other-channels' when the pool's registry names another at that block.
  */
 export function workerPoolCreditReader(
   chainId: string,
   rpcUrl?: string,
+  channelsAddress?: string,
   chains: Record<string, WorkerChain | undefined> = CHAIN_CONFIGS as Record<string, WorkerChain | undefined>,
 ): PoolCreditReader {
+  const channels = workerChannelsDomain(chainId, channelsAddress, chains).channelsAddress;
   const clients = new Map<string, ColonyPoolClient>();
   return (pool, channel, worker) => {
     let client = clients.get(pool.toLowerCase());
@@ -94,7 +98,7 @@ export function workerPoolCreditReader(
       client = workerPoolClient(chainId, pool, rpcUrl, chains);
       clients.set(pool.toLowerCase(), client);
     }
-    return client.workerCredit(channel, worker);
+    return client.workerCredit(channel, worker, channels);
   };
 }
 

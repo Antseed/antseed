@@ -598,6 +598,37 @@ describe('worker lifecycle', () => {
     expect(upstream.bodies).toHaveLength(3);
   });
 
+  it('counts no payment once the pool\'s registry names another Channels contract than the one the payment is signed for', async () => {
+    upstream = await startUpstream((_body, res) => answer(res));
+    const domain = { chainId: 8453, channelsAddress: '0x3000000000000000000000000000000000000003' };
+    let credit: { settled: bigint; credited: bigint; held: bigint } | 'other-channels' = { settled: 0n, credited: 0n, held: 1_000n };
+    const lines: string[] = [];
+    start({
+      channelsDomain: domain,
+      channelVerifier: trustedChannelVerifier(async () => ({ buyer: buyer.address, seller: SELLER, status: 1, deposit: 1_000_000n, closeRequestedAt: 0n })),
+      poolCredit: async () => credit,
+      log: (line: string) => lines.push(line),
+    } as Parameters<typeof start>[0]);
+    await waitFor(() => fakePool.frames.some((f) => f['t'] === 'hello'));
+    const pay = (amount: bigint, cumulativeAmount: bigint): Promise<WorkerPayment> =>
+      signTestWorkerPayment({ signer: buyer, channel: CHANNEL, worker: worker!.address, amount, domain, cumulativeAmount });
+    for (const id of ['o1', 'o2']) {
+      await request(id);
+      await waitFor(() => fakePool.ended(id));
+    }
+    // After a rotation the pool's figures are another deployment's: the payment pays for neither answer.
+    credit = 'other-channels';
+    await request('o3', { payment: await pay(18n, 18n) });
+    await waitFor(() => fakePool.errorFor('o3') !== undefined);
+    expect(fakePool.errorFor('o3')).toMatch(/has not arrived/);
+    expect(lines.some((line) => line.includes('names another Channels contract'))).toBe(true);
+    // Back on the deployment the payment is signed for, the same payment counts.
+    credit = { settled: 0n, credited: 0n, held: 1_000n };
+    await request('o4', { payment: await pay(18n, 18n) });
+    await waitFor(() => fakePool.ended('o4'));
+    expect(upstream.bodies).toHaveLength(3);
+  });
+
   it('says so when a channel closes with less credited to this worker than its buyer signed, and refuses it from then on', async () => {
     upstream = await startUpstream((_body, res) => answer(res));
     const domain = { chainId: 8453, channelsAddress: '0x3000000000000000000000000000000000000003' };

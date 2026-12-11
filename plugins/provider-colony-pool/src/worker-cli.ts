@@ -131,7 +131,7 @@ async function main(): Promise<void> {
     encryptionKey: loadOrCreateEncryptionKey(`${values['key-file']!}.p256`),
     channelVerifier: workerChannelVerifier(values['chain-id']!, values['rpc-url'], values['channels-address']),
     channelsDomain: workerChannelsDomain(values['chain-id']!, values['channels-address']),
-    poolCredit: workerPoolCreditReader(values['chain-id']!, values['rpc-url']),
+    poolCredit: workerPoolCreditReader(values['chain-id']!, values['rpc-url'], values['channels-address']),
     poolCode: workerPoolCodeReader(values['chain-id']!, values['rpc-url']),
     ledgerStore: fileLedgerStore(`${values['key-file']!}.payments.json`),
     maxConcurrency: concurrency,

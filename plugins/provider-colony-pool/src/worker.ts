@@ -135,9 +135,12 @@ export type ChannelVerifier = (channel: string, buyer: string, seller: string) =
  * What a pool contract settled on a channel (`settled`), credited a worker
  * there (`credited`) and holds for the channel settled but unattributed
  * (`held`, channel units; 0 when absent), read at one block; null when the
- * pool is no contract (a seller paying workers from its own address).
+ * pool is no contract (a seller paying workers from its own address);
+ * 'other-channels' when the pool's registry names another Channels contract
+ * than the one the worker verifies payments for, so its figures are not this
+ * channel's.
  */
-export type PoolCreditReader = (pool: string, channel: string, worker: string) => Promise<{ settled: bigint; credited: bigint; held?: bigint; heldReleaseAt?: bigint } | null>;
+export type PoolCreditReader = (pool: string, channel: string, worker: string) => Promise<{ settled: bigint; credited: bigint; held?: bigint; heldReleaseAt?: bigint } | null | 'other-channels'>;
 
 /**
  * What a pool address holds on-chain: a genuine AntseedColonyPool (`verified`),
@@ -708,7 +711,7 @@ export class PoolWorker {
     if (!read) return true;
     try {
       const credit = await withTimeout(read(pool, channel, this.wallet.address), this.opts.channelWaitMs ?? DEFAULT_CHANNEL_WAIT_MS);
-      const note = credit ? closedChannelNote(channel, trusted, credit, this.clock()) : null;
+      const note = credit && credit !== 'other-channels' ? closedChannelNote(channel, trusted, credit, this.clock()) : null;
       if (note) this.log(note);
       return true;
     } catch (err) {
@@ -865,7 +868,7 @@ export class PoolWorker {
     const read = this.opts.poolCredit;
     const pool = this.seller;
     if (!read || !pool) return paid;
-    let credit: { settled: bigint; credited: bigint; held?: bigint } | null;
+    let credit: { settled: bigint; credited: bigint; held?: bigint } | null | 'other-channels';
     try {
       credit = await withTimeout(read(pool, channel, this.wallet.address), this.opts.channelWaitMs ?? DEFAULT_CHANNEL_WAIT_MS);
     } catch (err) {
@@ -873,6 +876,11 @@ export class PoolWorker {
       throw new Error("Could not read the pool's settlement for this channel; retry shortly");
     }
     if (!credit) return paid;
+    if (credit === 'other-channels') {
+      // The pool settles under another Channels contract than the one this payment is signed for: nothing it reports counts.
+      this.log(`ignoring the payment on channel ${channel.slice(0, 18)}…: the pool's registry names another Channels contract than this worker verifies`);
+      return { attributed: 0n, cumulative: paid.cumulative };
+    }
     // Without a code reader nothing tells the contract from a genuine pool.
     const code = this.opts.poolCode
       ? await withTimeout(this.checkPoolCode(pool), this.opts.channelWaitMs ?? DEFAULT_CHANNEL_WAIT_MS).catch(() => null)
