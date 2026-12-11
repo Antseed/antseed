@@ -92,8 +92,9 @@ enum ModelFolder {
         return nil
     }
 
-    /// Put `files` of `folder` into the model cache as `model`'s blobs. Each copy is hashed again
-    /// before it gets its name, so a file changed meanwhile never enters the cache.
+    /// Put `files` of `folder` into the model cache as `model`'s blobs. A blob already there stays only
+    /// when its content is the pinned file's; one of the right size with other bytes is replaced. Each
+    /// copy is hashed again before it gets its name, so a file changed meanwhile never enters the cache.
     static func add(_ files: [PinnedFile], from folder: URL, as model: String, hub: URL = LocalModel.hubCache()) throws {
         let fm = FileManager.default
         let repository = LocalModel.snapshotDirectory(model, hub: hub).deletingLastPathComponent().deletingLastPathComponent()
@@ -102,15 +103,15 @@ enum ModelFolder {
         for file in files {
             try Task.checkCancellation()
             let blob = blobs.appendingPathComponent(file.blob)
-            if fileSize(blob) == file.size { continue }
+            if fileSize(blob) == file.size, (try? file.matches(blob)) == true { continue }
             let copy = blobs.appendingPathComponent(".colony-\(UUID().uuidString)")
             defer { try? fm.removeItem(at: copy) }
             // Through symlinks (a Hugging Face snapshot): the file itself, not a link to it.
             try fm.copyItem(at: folder.appendingPathComponent(file.path).resolvingSymlinksInPath(), to: copy)
             guard try file.matches(copy) else { throw FolderError.noMatch }
             try fm.setAttributes([.posixPermissions: 0o644], ofItemAtPath: copy.path)
-            if fm.fileExists(atPath: blob.path) { try fm.removeItem(at: blob) }
-            try fm.moveItem(at: copy, to: blob)
+            // In one step: the blob is never missing, nor partly written, for an engine reading it.
+            guard rename(copy.path, blob.path) == 0 else { throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO) }
         }
     }
 

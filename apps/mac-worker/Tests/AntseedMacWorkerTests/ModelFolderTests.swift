@@ -66,6 +66,24 @@ final class ModelFolderTests: XCTestCase {
         XCTAssertEqual(try FileManager.default.contentsOfDirectory(atPath: hub.appendingPathComponent("models--org--Small/blobs").path), [])
     }
 
+    func testACachedBlobOfTheRightSizeButOtherBytesIsReplaced() throws {
+        try write("weights", to: "mine/model.safetensors")
+        let file = large("model.safetensors", "weights"), hub = root.appendingPathComponent("hub")
+        let blob = hub.appendingPathComponent("models--org--Small/blobs/\(file.blob)")
+        try write("corrupt", to: "hub/models--org--Small/blobs/\(file.blob)")
+        try ModelFolder.add([file], from: root.appendingPathComponent("mine"), as: offer.model, hub: hub)
+        XCTAssertEqual(try String(contentsOf: blob, encoding: .utf8), "weights")
+        XCTAssertEqual(try FileManager.default.contentsOfDirectory(atPath: blob.deletingLastPathComponent().path), [file.blob], "no copy left behind")
+    }
+
+    func testACachedBlobWithThePinnedContentIsKept() throws {
+        let file = large("model.safetensors", "weights"), hub = root.appendingPathComponent("hub")
+        try write("weights", to: "hub/models--org--Small/blobs/\(file.blob)")
+        // The folder no longer has the file: the blob that is right is not copied again.
+        try ModelFolder.add([file], from: root.appendingPathComponent("mine"), as: offer.model, hub: hub)
+        XCTAssertEqual(try String(contentsOf: hub.appendingPathComponent("models--org--Small/blobs/\(file.blob)"), encoding: .utf8), "weights")
+    }
+
     func testASmallFileMatchesByItsGitBlobID() throws {
         // `printf hello | git hash-object --stdin`
         let file = ModelFolder.PinnedFile(path: "config.json", size: 5, blob: "b6fc4c620b67d95f953a5c1c1230aaab5db5a1b0")
