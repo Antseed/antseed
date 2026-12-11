@@ -192,6 +192,19 @@ export interface DeliveredResponse {
   usage?: { inputTokens: bigint; cachedInputTokens: bigint; outputTokens: bigint; unitUsage?: UnitBillingUsage };
 }
 
+/**
+ * Maximum verified claim for a delivered response: its priced cost plus rounding.
+ * Grants separate allowances only for two positive parts that reconcile to the recorded total.
+ */
+function maxClaimForDeliveredResponse(record: DeliveredResponse | undefined, tolerance: number): bigint {
+  if (!record) return 0n;
+  const { costUsdc, tokenCostUsdc = 0n, unitCostUsdc = 0n } = record;
+  if (tokenCostUsdc > 0n && unitCostUsdc > 0n && tokenCostUsdc + unitCostUsdc === costUsdc) {
+    return maxAcceptableClaim(tokenCostUsdc, tolerance) + maxAcceptableClaim(unitCostUsdc, tolerance);
+  }
+  return maxAcceptableClaim(costUsdc, tolerance);
+}
+
 /** Result of signPerRequestAuth — includes the payload and whether a reserve top-up is needed. */
 export interface PerRequestAuthResult {
   payload: SpendingAuthPayload;
@@ -1683,9 +1696,11 @@ export class BuyerPaymentManager {
    *
    * The buyer uses the seller's claimed cost to advance the cumulative amount,
    * but validates it against the buyer's own cost of the response: priced from
-   * the token counts passed in, or from a raw byte count when none are. A claim
-   * above that cost (plus rounding, times the tolerance: 1 for token counts,
-   * 1.4 for the raw byte count) is capped there.
+   * the token counts passed in, or from a raw byte count when none are. For a
+   * claim without a request ID and with a positive local estimate, the cap is
+   * the estimate multiplied by the applicable tolerance and rounded up, then
+   * increased by the rounding allowance from `maxAcceptableClaim`. With a
+   * request ID, this signing path uses the recorded response costs instead.
    * The cumulative is also capped at the overdraft limit
    * (verifiedCost + maxPerRequestUsdc) and the reserve ceiling.
    *
@@ -2233,21 +2248,7 @@ export class BuyerPaymentManager {
     // agent's internal tool turns, a different usage report or estimator, a
     // price raised mid-channel), so a plain token frame is not refused: the
     // rest is signed only while it fits the overdraft window, like any prompt.
-    let verifiableCost = 0n;
-    if (record) {
-      if (
-        record.tokenCostUsdc != null
-        && record.unitCostUsdc != null
-        && record.tokenCostUsdc > 0n
-        && record.unitCostUsdc > 0n
-        && record.tokenCostUsdc + record.unitCostUsdc === record.costUsdc
-      ) {
-        verifiableCost = maxAcceptableClaim(record.tokenCostUsdc, tolerance)
-          + maxAcceptableClaim(record.unitCostUsdc, tolerance);
-      } else {
-        verifiableCost = maxAcceptableClaim(record.costUsdc, tolerance);
-      }
-    }
+    const verifiableCost = maxClaimForDeliveredResponse(record, tolerance);
     const recordCapped = verifiedCostDelta > verifiableCost;
     if (recordCapped) {
       verifiedCostDelta = verifiableCost;

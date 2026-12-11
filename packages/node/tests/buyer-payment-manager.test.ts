@@ -15,7 +15,6 @@ import { decodeSpendingAuth, encodeSpendingAuth } from '@antseed/protocol/paymen
 import { decodeSpendingAuthMetadata, getServiceMetadataId, MAX_METADATA_SERVICES } from '@antseed/protocol/signatures';
 import type { SpendingAuthPayload } from '@antseed/protocol/messages';
 import { captureUnitBillingContext } from '@antseed/buyer-core';
-import { maxAcceptableClaim } from '@antseed/protocol/billing';
 
 const enc = new TextEncoder();
 
@@ -321,7 +320,8 @@ describe('BuyerPaymentManager', () => {
     // Seller claims way more than buyer estimate * 1.4. With no token counts passed,
     // the buyer counts raw bytes: the 1.4x fallback tolerance, plus rounding.
     const outrageousClaim = SAMPLE_ESTIMATE.cost * 10n;
-    const maxAcceptable = maxAcceptableClaim(SAMPLE_ESTIMATE.cost, 1.4);
+    const { cost } = SAMPLE_ESTIMATE;
+    const maxAcceptable = (cost * 14n + 9n) / 10n + 1n + cost / 10_000_000n;
 
     const { payload } = await manager.signPerRequestAuth(
       sellerPeerId,
