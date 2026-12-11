@@ -168,12 +168,16 @@ const WORKER_COLUMNS: DataTableColumn<SellerWorker>[] = [
   { key: 'total', header: 'Earned total', align: 'right', secondary: true, render: (row) => formatUsd(row.earnedTotalUsdc), sortValue: (row) => row.earnedTotalUsdc },
 ]
 
-/** Only for a seller running the colony-pool provider: the Macs serving it, in the pool's routing order. */
+/**
+ * Only for a seller running the colony-pool provider: the Macs serving it, by
+ * their standing across models. The pool routes each request by the requested
+ * model and current load too, so the rank is not its dispatch order.
+ */
 function WorkersPanel() {
   const workers = useSellerWorkers()
   if (!workers.data?.available) return null
   return (
-    <Panel title="Workers" description="Macs serving this seller's colony pool, in the order the pool sends them buyers (reliability, speed and your priority weights). Earnings are each worker's share after the protocol fee and your pool's cut; the pool contract pays them at settlement." flush>
+    <Panel title="Workers" description="Macs serving this seller's colony pool. Rank shows standing across models, based on reliability, speed, and your priority weights. Actual routing also depends on the requested model and current load. Earnings are each worker's share after the protocol fee and your pool's cut; the pool contract pays them at settlement." flush>
       <DataTable<SellerWorker> label="Workers" rows={workers.data.workers} rowKey={(row) => row.address}
         empty={<EmptyState title="No workers yet" body="Workers appear here once a Mac joins the pool." />}
         columns={WORKER_COLUMNS} />
