@@ -1752,24 +1752,38 @@ describe('HttpRelay data calls', () => {
     }
   });
 
-  it('retries and fails over a data read, which may be sent again', async () => {
+  it('retries a data read at its one upstream, and never fails it over to another account', async () => {
     const fetchMock = vi.fn()
       .mockResolvedValueOnce(json(503, {}))
+      .mockResolvedValueOnce(json(200, { flights: [] }))
       .mockResolvedValueOnce(json(503, {}))
-      .mockResolvedValueOnce(json(200, { flights: [] }));
+      .mockResolvedValueOnce(json(503, {}));
     globalThis.fetch = fetchMock as unknown as typeof fetch;
     const responses: SerializedHttpResponse[] = [];
     const relay = new HttpRelay(dataConfig({
       retryOn5xx: 1, retryBaseDelayMs: 0, fallbackUpstreams: [{ baseUrl: 'https://backup.example.com/v2' }],
     }), { onResponse: (res) => responses.push(res) });
     await relay.handleRequest(makeRequest({ method: 'GET', path: '/v1/data/flights/search', body: new Uint8Array() }));
+    // Out of retries, the read's 503 goes back as the API's answer: the backup holds none of its records.
+    await relay.handleRequest(makeRequest({ requestId: 'r2', method: 'GET', path: '/v1/data/flights/orders/7', body: new Uint8Array() }));
     expect(fetchMock.mock.calls.map(([url]) => url)).toEqual([
-      'https://api.example.com/v2/search', 'https://api.example.com/v2/search', 'https://backup.example.com/v2/search',
+      'https://api.example.com/v2/search', 'https://api.example.com/v2/search',
+      'https://api.example.com/v2/orders/7', 'https://api.example.com/v2/orders/7',
     ]);
-    expect(responses.map((res) => res.statusCode)).toEqual([200]);
+    expect(responses.map((res) => res.statusCode)).toEqual([200, 503]);
   });
 
-  it('fails a data read over when its event-stream answer breaks before it is read whole', async () => {
+  it("returns a data API's redirect as its answer, never following it, whatever the relay's redirect setting", async () => {
+    const fetchMock = vi.fn().mockResolvedValue(new Response(null, { status: 303, headers: { location: 'https://api.example.com/v2/orders/7' } }));
+    globalThis.fetch = fetchMock as unknown as typeof fetch;
+    const responses: SerializedHttpResponse[] = [];
+    const relay = new HttpRelay(dataConfig({ redirect: 'follow' }), { onResponse: (res) => responses.push(res) });
+    await relay.handleRequest(makeRequest({ method: 'POST', path: '/v1/data/flights/orders', body: new TextEncoder().encode('{}') }));
+    expect(fetchMock.mock.calls[0]![1]).toMatchObject({ redirect: 'manual' });
+    expect(responses.map((res) => [res.statusCode, res.headers['location']])).toEqual([[303, '/orders/7']]);
+  });
+
+  it('answers a data read whose event-stream answer breaks before it is read whole with an error, from its one upstream', async () => {
     const broken = new ReadableStream<Uint8Array>({
       start(controller) {
         controller.enqueue(new TextEncoder().encode('data: partial\n\n'));
@@ -1783,9 +1797,8 @@ describe('HttpRelay data calls', () => {
     const responses: SerializedHttpResponse[] = [];
     const relay = new HttpRelay(dataConfig({ fallbackUpstreams: [{ baseUrl: 'https://backup.example.com/v2' }] }), { onResponse: (res) => responses.push(res) });
     await relay.handleRequest(makeRequest({ method: 'GET', path: '/v1/data/flights/export', body: new Uint8Array() }));
-    expect(fetchMock).toHaveBeenCalledTimes(2);
-    expect(responses.map((res) => res.statusCode)).toEqual([200]);
-    expect(new TextDecoder().decode(responses[0]!.body)).toBe('{"rows":[]}');
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+    expect(responses.map((res) => res.statusCode)).toEqual([502]);
   });
 
   it('reads a data answer sent as an event stream whole, up to the limit, and never streams it', async () => {
