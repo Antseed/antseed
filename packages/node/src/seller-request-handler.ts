@@ -67,7 +67,7 @@ import { isServiceHealthFailing, preferHealthyUpstream, serviceHealthOf } from '
 import { hasJsonContentType, tryParseJsonObject } from './utils/json-codec.js';
 import type { UnitBillingContext, UnitBillingModelV1, UnitBillingUsage, UnitBillingUsageReportV1 } from './types/billing.js';
 import { captureUnitBillingContext, computeFinalUnitBilling, estimateUnitRequestCost, isFreeServicePricing, isZeroTokenPricing, type BillingRequestFacts } from './billing/unit.js';
-import { dataServicePath, dataServiceRoute, markDataProviderResponse, nativeVideoAcceptance, nativeVideoDelivered, nativeVideoRoute, requestService, type NativeVideoRoute } from '@antseed/api-adapter';
+import { dataServicePath, dataServiceRoute, loggableRequestTarget, markDataProviderResponse, nativeVideoAcceptance, nativeVideoDelivered, nativeVideoRoute, requestService, type NativeVideoRoute } from '@antseed/api-adapter';
 import type { PendingResourceCharge, ResourceOwnershipStore } from './resources/resource-ownership-store.js';
 import type { ServiceApiProtocol } from './types/service-api.js';
 import type { ServiceCapabilities } from './discovery/peer-metadata.js';
@@ -392,7 +392,7 @@ export class SellerRequestHandler {
 
     /** A request's buyer-limit reservation, finished with the tokens it used however the request ends. */
     const handleProxyRequest = async (request: SerializedHttpRequest, usageHold: BuyerUsageHold): Promise<void> => {
-      debugLog(`[SellerHandler] Received request: ${request.method} ${request.path} (reqId=${request.requestId.slice(0, 8)})`);
+      debugLog(`[SellerHandler] Received request: ${request.method} ${loggableRequestTarget(request.path)} (reqId=${request.requestId.slice(0, 8)})`);
       // Response auth signs the request as the buyer sent it, so keep its path and headers before
       // the seller rewrites a data path or removes seller-only headers.
       const wirePath = request.path;
@@ -1298,19 +1298,22 @@ export class SellerRequestHandler {
           }
           const upstreamStatusCode = statusCode;
           let maskedAs: 'account' | 'blocked' | 'self-health' | null = null;
-          if (!streamedResponseStarted && !dataCall && isUpstreamAccountError(statusCode, upstreamError)) {
-            // A Cloudflare block is masked too: it refused the seller's request, and its page names the upstream.
-            maskedAs = upstreamBotBlock(statusCode, upstreamError) ? 'blocked' : 'account';
-            response = buildUpstreamUnavailableResponse(request.requestId, requestedModel);
-            statusCode = response.statusCode;
-          } else if (!streamedResponseStarted && !dataCall && statusCode === 429 && !isVideoDownloadBusy(statusCode, upstreamError)) {
-            response = buildUpstreamRateLimitedResponse(request.requestId, requestedModel, takeHeader({ ...response.headers }, 'retry-after'));
-          }
-          const health = serviceHealthOf(provider.serviceHealth, requestedModel);
-          if (!streamedResponseStarted && !dataCall && isServiceHealthFailing(health) && isUpstreamFailureStatus(statusCode)) {
-            response = buildSelfHealthErrorResponse(request.requestId, requestedModel, health, response);
-            statusCode = response.statusCode;
-            maskedAs ??= 'self-health';
+          // None of these rewrites touches a data API's answer, which is the operation's own.
+          if (!streamedResponseStarted && !dataCall) {
+            if (isUpstreamAccountError(statusCode, upstreamError)) {
+              // A Cloudflare block is masked too: it refused the seller's request, and its page names the upstream.
+              maskedAs = upstreamBotBlock(statusCode, upstreamError) ? 'blocked' : 'account';
+              response = buildUpstreamUnavailableResponse(request.requestId, requestedModel);
+              statusCode = response.statusCode;
+            } else if (statusCode === 429 && !isVideoDownloadBusy(statusCode, upstreamError)) {
+              response = buildUpstreamRateLimitedResponse(request.requestId, requestedModel, takeHeader({ ...response.headers }, 'retry-after'));
+            }
+            const health = serviceHealthOf(provider.serviceHealth, requestedModel);
+            if (isServiceHealthFailing(health) && isUpstreamFailureStatus(statusCode)) {
+              response = buildSelfHealthErrorResponse(request.requestId, requestedModel, health, response);
+              statusCode = response.statusCode;
+              maskedAs ??= 'self-health';
+            }
           }
           if (maskedAs) {
             // The buyer gets a generic 503; the seller's log keeps what the upstream said.
@@ -1323,7 +1326,8 @@ export class SellerRequestHandler {
           responseForAuth = response;
           if (downloadHash) responseForAuth = { ...response, streamedBody: downloadHash.finish() };
           if (statusCode >= 400) {
-            const errBody = new TextDecoder().decode(responseBody).slice(0, 200);
+            // A data API's error text can repeat its caller's inputs: only its size is logged.
+            const errBody = dataCall ? `(${responseBody.length}b, not logged for a data call)` : new TextDecoder().decode(responseBody).slice(0, 200);
             debugWarn(`[SellerHandler] Provider error response: status=${statusCode} provider="${provider.name}" model="${requestedModel}" buyer=${buyerPeerId.slice(0, 12)}... (${Date.now() - startTime}ms) body=${errBody}`);
           } else {
             debugLog(`[SellerHandler] Provider responded: status=${statusCode} (${Date.now() - startTime}ms, ${responseBody.length}b)`);

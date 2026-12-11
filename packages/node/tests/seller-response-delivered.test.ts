@@ -154,7 +154,7 @@ describe('seller answer delivery', () => {
 
 describe('seller data answer delivery', () => {
   /** A data call whose provider answers with `body` under `headers`; the node relays it or refuses it. */
-  async function serveData(headers: Record<string, string>, body: Uint8Array) {
+  async function serveData(headers: Record<string, string>, body: Uint8Array, statusCode = 200, path = '/v1/data/flights/export') {
     const delivered: boolean[] = [];
     const provider: Provider = {
       name: 'api402',
@@ -164,7 +164,7 @@ describe('seller data answer delivery', () => {
       serviceUnitBillingModels: { flights: { 'http-402': { version: 1, components: [{ unit: 'completed_requests', priceUsd: 0.005 }] } } },
       maxConcurrency: 4,
       getCapacity: () => ({ current: 0, max: 4 }),
-      handleRequest: async (request) => ({ requestId: request.requestId, statusCode: 200, headers, body }),
+      handleRequest: async (request) => ({ requestId: request.requestId, statusCode, headers, body }),
       onResponseDelivered: (_request, wasDelivered) => { delivered.push(wasDelivered); },
     };
     const frames: Uint8Array[] = [];
@@ -190,7 +190,7 @@ describe('seller data answer delivery', () => {
     await mux.handleFrame({
       type: MessageType.HttpRequest,
       messageId: 1,
-      payload: encodeHttpRequest({ requestId: 'req-data', method: 'GET', path: '/v1/data/flights/export', headers: {}, body: new Uint8Array() }),
+      payload: encodeHttpRequest({ requestId: 'req-data', method: 'GET', path, headers: {}, body: new Uint8Array() }),
     });
     const statuses = frames
       .map((frame) => decodeFrame(frame)!.message!)
@@ -208,5 +208,30 @@ describe('seller data answer delivery', () => {
     const relayed = await serveData({ 'content-type': 'application/json' }, encoder.encode('{"rows":[]}'));
     expect(relayed.statuses).toEqual([200]);
     await vi.waitFor(() => expect(relayed.delivered).toEqual([true]));
+  });
+
+  it("logs a data call's method, status and sizes, never its path, query or the API's error text", async () => {
+    vi.stubEnv('ANTSEED_DEBUG', '1');
+    const lines: string[] = [];
+    const capture = (...args: unknown[]) => { lines.push(args.map(String).join(' ')); };
+    const log = vi.spyOn(console, 'log').mockImplementation(capture);
+    const warn = vi.spyOn(console, 'warn').mockImplementation(capture);
+    try {
+      const answer = await serveData(
+        { 'content-type': 'application/json' },
+        encoder.encode('{"error":{"message":"no booking SENTINEL_ERROR"}}'),
+        404,
+        '/v1/data/flights/bookings/SENTINEL_PATH?passport=SENTINEL_QUERY',
+      );
+      expect(answer.statuses).toEqual([404]);
+      // Logging was on: the request and the error answer are both there, by size.
+      expect(lines.some((line) => line.includes('Received request: GET /v1/data/flights/'))).toBe(true);
+      expect(lines.some((line) => line.includes('Provider error response: status=404'))).toBe(true);
+      expect(lines.filter((line) => line.includes('SENTINEL'))).toEqual([]);
+    } finally {
+      log.mockRestore();
+      warn.mockRestore();
+      vi.unstubAllEnvs();
+    }
   });
 });

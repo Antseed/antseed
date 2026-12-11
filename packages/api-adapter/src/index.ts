@@ -107,5 +107,6 @@ export {
   dataServiceDelivered,
   withDataService,
   dataServicePath,
+  loggableRequestTarget,
   type DataServiceRoute,
 } from './data-service.js';
