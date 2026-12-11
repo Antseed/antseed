@@ -1,5 +1,6 @@
 import { describe, expect, it, vi } from 'vitest';
 import { WORKER_E2E_CAPABILITY } from '../src/colony-pool/worker-crypto.js';
+import type { FreeRouteLimiter } from '../src/free-route-limiter.js';
 import { SellerBuyerLimiter } from '../src/payments/seller-buyer-limiter.js';
 import { SellerFreeTierLimiter } from '../src/payments/seller-free-tier-limiter.js';
 import { SellerRequestHandler, assertSingleRoutingService } from '../src/seller-request-handler.js';
@@ -1384,7 +1385,7 @@ describe('SellerRequestHandler payment pricing selection', () => {
     expect(prove).toHaveBeenCalledTimes(10);
   });
 
-  it('hard-bounds tracked attestation rate-limit peers', () => {
+  it('keeps serving new buyers once throwaway peers fill the attestation limiter', () => {
     const handler = makeSellerRequestHandler({
       providers: [],
       sellerPaymentManager: null,
@@ -1392,17 +1393,13 @@ describe('SellerRequestHandler payment pricing selection', () => {
       channelsClient: null,
       announcer: null,
       emit: () => false,
-    }) as unknown as {
-      _allowAttest(peerId: string): boolean;
-      _attestRateWindows: Map<string, unknown>;
-    };
+    }) as unknown as { _attestLimiter: FreeRouteLimiter };
 
-    for (let i = 0; i < 1024; i++) {
-      expect(handler._allowAttest(`peer-${i}`)).toBe(true);
-    }
-    expect(handler._attestRateWindows.size).toBe(1024);
-    expect(handler._allowAttest('peer-overflow')).toBe(false);
-    expect(handler._attestRateWindows.size).toBe(1024);
+    // Throwaway peers from one address use up that address, not the slots other buyers need.
+    let served = 0;
+    for (let i = 0; i < 5000; i++) if (handler._attestLimiter.allow(`peer-${i}`, '203.0.113.7')) served++;
+    expect(served).toBe(100);
+    expect(handler._attestLimiter.allow('peer-new', '198.51.100.1')).toBe(true);
   });
 
   it('matches the requested provider and service pricing instead of using the first provider defaults', () => {

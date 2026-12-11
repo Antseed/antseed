@@ -42,8 +42,8 @@ describe('provider control routes', () => {
     emit: () => true,
   } as never);
   const control = (request: SerializedHttpRequest) =>
-    (handler as unknown as { _handleProviderControl(r: SerializedHttpRequest, buyer: string): Promise<{ statusCode: number; body: Uint8Array }> })
-      ._handleProviderControl(request, 'b'.repeat(40));
+    (handler as unknown as { _handleProviderControl(r: SerializedHttpRequest, buyer: string, address: string | null): Promise<{ statusCode: number; body: Uint8Array }> })
+      ._handleProviderControl(request, 'b'.repeat(40), null);
   const pool = async (request: SerializedHttpRequest) => JSON.parse(new TextDecoder().decode((await control(request)).body)).pool;
 
   it('go to the provider the buyer routes the service to', async () => {

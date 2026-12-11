@@ -82,6 +82,7 @@ import { ExposedSseStream, exposedJsonBody, type SellerCost } from './utils/resp
 import { usageForBilling } from '@antseed/buyer-core';
 import { isCanonicalRequestPath } from './proxy/request-path.js';
 import { SERVICE_REQUIRED, billedRequestBody, requestedMaxOutputTokens, type BilledRequestBody } from './requested-service.js';
+import { FreeRouteLimiter } from './free-route-limiter.js';
 import { buildSelfHealthErrorResponse, buildUpstreamRateLimitedResponse, buildUpstreamUnavailableResponse, describeUpstreamError, isUpstreamAccountError, isUpstreamFailureStatus, isVideoDownloadBusy, upstreamBotBlock } from './health/self-health-error.js';
 import type { ServicePerformanceTracker } from './health/service-performance.js';
 import { StreamOutcome } from './health/stream-outcome.js';
@@ -284,11 +285,9 @@ interface BuyerUsageHold {
 
 /** Output reserved against buyer limits for a running request that sets no output maximum. */
 const DEFAULT_OUTPUT_RESERVATION_TOKENS = 8_192;
-/** Per-buyer rate limit for the free attestation route. */
-const ATTEST_RATE_WINDOW_MS = 60_000;
+/** Per-buyer limit a minute for the free attestation route (its remote address gets ten buyers' worth). */
 const ATTEST_RATE_MAX_PER_WINDOW = 10;
-const ATTEST_RATE_MAX_TRACKED_PEERS = 1024;
-/** Per-buyer rate limit for free provider control routes. */
+/** Per-buyer limit a minute for free provider control routes (its remote address gets ten buyers' worth). */
 const CONTROL_RATE_MAX_PER_WINDOW = 30;
 /**
  * Handles all seller-side request processing: provider matching, execution,
@@ -306,8 +305,8 @@ export class SellerRequestHandler {
   private readonly _requestedServices = new WeakMap<SerializedHttpRequest, RequestedService>();
   /** Per channel: the highest spend a catch-up NeedAuth was already sent for, so parked requests ask once. */
   private readonly _catchUpPrompted = new Map<string, bigint>();
-  private readonly _attestRateWindows = new Map<string, { start: number; count: number }>();
-  private readonly _controlRateWindows = new Map<string, { start: number; count: number }>();
+  private readonly _attestLimiter = new FreeRouteLimiter({ maxPerPeer: ATTEST_RATE_MAX_PER_WINDOW });
+  private readonly _controlLimiter = new FreeRouteLimiter({ maxPerPeer: CONTROL_RATE_MAX_PER_WINDOW });
   /** The provider and service pairs already reported as sending no usage figure; each is reported once. */
   private readonly _usageMissingReported = new Set<string>();
   private _metadataRefreshTimer: ReturnType<typeof setTimeout> | null = null;
@@ -322,32 +321,8 @@ export class SellerRequestHandler {
     ));
   }
 
-  private _allowAttest(buyerPeerId: string): boolean {
-    return this._allowRate(this._attestRateWindows, buyerPeerId, ATTEST_RATE_MAX_PER_WINDOW);
-  }
-
-  private _allowRate(windows: Map<string, { start: number; count: number }>, buyerPeerId: string, maxPerWindow: number): boolean {
-    const now = Date.now();
-    const win = windows.get(buyerPeerId);
-    if (!win || now - win.start >= ATTEST_RATE_WINDOW_MS) {
-      if (windows.size >= ATTEST_RATE_MAX_TRACKED_PEERS) {
-        for (const [peer, w] of windows) {
-          if (now - w.start >= ATTEST_RATE_WINDOW_MS) windows.delete(peer);
-        }
-        if (!windows.has(buyerPeerId) && windows.size >= ATTEST_RATE_MAX_TRACKED_PEERS) {
-          return false;
-        }
-      }
-      windows.set(buyerPeerId, { start: now, count: 1 });
-      return true;
-    }
-    if (win.count >= maxPerWindow) return false;
-    win.count += 1;
-    return true;
-  }
-
-  /** Free provider control routes: no payment or metering, rate limited per buyer. */
-  private async _handleProviderControl(request: SerializedHttpRequest, buyerPeerId: string): Promise<SerializedHttpResponse> {
+  /** Free provider control routes: no payment or metering, rate limited per buyer and remote address. */
+  private async _handleProviderControl(request: SerializedHttpRequest, buyerPeerId: string, remoteAddress: string | null): Promise<SerializedHttpResponse> {
     const problem = (statusCode: number, message: string, code: string): SerializedHttpResponse => ({
       requestId: request.requestId,
       statusCode,
@@ -362,7 +337,7 @@ export class SellerRequestHandler {
         && (!requestedProvider || p.name.toLowerCase() === requestedProvider || this.announcedProviderId(p.name) === requestedProvider))
       : undefined;
     if (!provider?.handleControlRequest) return problem(404, `No provider offers control routes for ${service ?? 'this request'}.`, 'control_route_not_found');
-    if (!this._allowRate(this._controlRateWindows, buyerPeerId, CONTROL_RATE_MAX_PER_WINDOW)) {
+    if (!this._controlLimiter.allow(buyerPeerId, remoteAddress)) {
       return problem(429, 'Control route rate limit exceeded.', 'rate_limited');
     }
     try {
@@ -421,7 +396,7 @@ export class SellerRequestHandler {
       }
 
       if (pathOnly.startsWith(ANTSEED_PROVIDER_CONTROL_PATH + '/')) {
-        mux.sendProxyResponse(await this._handleProviderControl(request, buyerPeerId));
+        mux.sendProxyResponse(await this._handleProviderControl(request, buyerPeerId, conn.remoteAddress));
         return;
       }
 
@@ -454,7 +429,7 @@ export class SellerRequestHandler {
         }
         // Rate-limit only the expensive path (quote generation); cheap 400/404
         // rejections above don't consume a buyer's attestation quota.
-        if (!this._allowAttest(buyerPeerId)) {
+        if (!this._attestLimiter.allow(buyerPeerId, conn.remoteAddress)) {
           mux.sendProxyResponse({
             requestId: request.requestId,
             statusCode: 429,
