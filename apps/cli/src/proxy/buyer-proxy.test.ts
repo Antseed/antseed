@@ -10,6 +10,8 @@ import { invokeProxy, makeProxyRequest, makeProxyResponse, repeatSseFrameBeyondI
 import test, { type TestContext } from 'node:test'
 import localPlugin from '@antseed/router-local'
 import type { ModelRoutingClientApi } from '@antseed/router-core'
+import { dataServiceRoute } from '@antseed/api-adapter'
+import { withoutRouterHeaders } from './telemetry.js'
 import { ResourceRoutes } from './resource-routes.js'
 import {
   ANTSEED_BUYER_FAULT_ERROR_CODE,
@@ -4030,6 +4032,51 @@ test("a seller's refusal to relay a data API's answer reaches the client and nev
       assert.equal(results.includes(false), penalized, where)
     }
   }
+})
+
+test("a data answer's Location becomes the proxy path of the same service, pinned as the call was", async () => {
+  for (const [location, pinned, expected] of [
+    ['/orders/1?expand=items', false, '/v1/data/flights/orders/1?expand=items'],
+    ['/orders/1', true, 'PINNED/orders/1'],
+    ['https://api.example.com/orders/1', false, undefined],
+    ['//evil.example/orders/1', true, undefined],
+    ['/orders/../admin', false, undefined],
+  ] as const) {
+    const data = makeDataPeer('b')
+    const proxy = makeBuyerProxyWithPeers([data], [data], permissiveRouter())
+    ;(proxy as any)._node.sendRequest = async (_peer: PeerInfo, request: { requestId: string }) => ({
+      requestId: request.requestId, statusCode: 201,
+      headers: { 'content-type': 'application/json', Location: location, 'x-antseed-data-response': 'provider' },
+      body: Buffer.from('{"id":1}'),
+    })
+    const path = pinned ? `/v1/data/${data.peerId}@flights/orders` : '/v1/data/flights/orders'
+    const res = await invokeProxy(proxy, makeProxyRequest({ path, body: { flight: 'LY1' } }))
+    assert.equal(res.statusCode, 201, location)
+    const want = expected?.replace('PINNED', `/v1/data/${data.peerId}@flights`)
+    assert.equal(res.headers['location'], want, location)
+    // The rewritten path is itself a data call to the same service.
+    if (want) assert.equal(dataServiceRoute({ path: want })?.service, pinned ? `${data.peerId}@flights` : 'flights')
+  }
+})
+
+test("a data API's error returned without a retry keeps its Location as a proxy path", async () => {
+  const data = makeDataPeer('b')
+  const proxy = makeBuyerProxyWithPeers([data], [data], permissiveRouter())
+  ;(proxy as any)._node.sendRequest = async (_peer: PeerInfo, request: { requestId: string }) => ({
+    requestId: request.requestId, statusCode: 409,
+    headers: { 'content-type': 'application/json', location: '/orders/7', 'x-antseed-data-response': 'provider' },
+    body: Buffer.from('{"error":"exists"}'),
+  })
+  const res = await invokeProxy(proxy, makeProxyRequest({ path: '/v1/data/flights/orders', body: { flight: 'LY1' } }))
+  assert.equal(res.statusCode, 409)
+  assert.equal(res.headers['location'], '/v1/data/flights/orders/7')
+})
+
+test('only a data answer keeps a Location, and only once it is a path through this proxy', () => {
+  assert.equal(withoutRouterHeaders({ location: '/v1/data/flights/orders/1' }, false)['location'], undefined)
+  assert.equal(withoutRouterHeaders({ location: '/v1/data/flights/orders/1' }, true)['location'], '/v1/data/flights/orders/1')
+  assert.equal(withoutRouterHeaders({ location: '/orders/1' }, true)['location'], undefined)
+  assert.equal(withoutRouterHeaders({ location: 'https://evil.example/' }, true)['location'], undefined)
 })
 
 test('a data GET whose answer looks like an empty chat answer is a delivered answer, sent once', async () => {

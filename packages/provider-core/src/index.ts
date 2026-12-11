@@ -29,6 +29,7 @@ export {
   providerServices,
 } from './config-utils.js';
 export {
+  baseRelativeLocation,
   stripRelayRequestHeaders,
   stripRelayResponseHeaders,
   type StripRelayRequestHeadersOptions,

@@ -35,6 +35,11 @@ describe('data-service payment flow over buyer proxy', () => {
         const operationPath = req.path.slice('/v1/data/flights'.length);
         if (operationPath === '/premium') return json(req, 402, UPSTREAM_PAYMENT_REQUIRED);
         if (operationPath === '/lookalike') return json(req, 402, LOOKALIKE_PAYMENT_REQUIRED);
+        // A create whose answer names the new resource only in its Location, relative to the API's base URL.
+        if (operationPath === '/orders' && req.method === 'POST') {
+          return { ...json(req, 201, { status: 'created' }), headers: { 'content-type': 'application/json', location: '/orders/42' } };
+        }
+        if (operationPath === '/orders/42' && req.method === 'GET') return json(req, 200, { id: 42, flight: 'LY1' });
         const body = Buffer.from(req.body).toString();
         operations.push({ path: operationPath, body, headers: req.headers });
         if (JSON.parse(body).from === 'ZZZ') return json(req, 400, { error: 'unknown airport' });
@@ -90,6 +95,18 @@ describe('data-service payment flow over buyer proxy', () => {
     expect((await search('TLV')).status).toBe(200);
     await vi.waitFor(() => expect(bpm.getCumulativeAmount(discoveredSeller.peerId)).toBe(20_000n));
     expect(bpm.getVerifiedCost(discoveredSeller.peerId)).toBe(20_000n);
+
+    // A resource the API names only in its Location reaches the buyer as a path through the proxy,
+    // pinned as the call was; fetching it is a call of its own, billed on its own.
+    const created = await fetch(`${base}/orders`, { method: 'POST', headers: { 'content-type': 'application/json' }, body: '{"flight":"LY1"}' });
+    expect(created.status, await created.clone().text()).toBe(201);
+    const location = created.headers.get('location');
+    expect(location).toBe(`/v1/data/${discoveredSeller.peerId}@flights/orders/42`);
+    await vi.waitFor(() => expect(bpm.getVerifiedCost(discoveredSeller.peerId)).toBe(25_000n));
+    const order = await fetch(`http://127.0.0.1:${port}${location}`);
+    expect(order.status, await order.clone().text()).toBe(200);
+    expect(await order.json()).toEqual({ id: 42, flight: 'LY1' });
+    await vi.waitFor(() => expect(bpm.getVerifiedCost(discoveredSeller.peerId)).toBe(30_000n));
 
     // The seller receives the bare service in the path and the operation's body unchanged.
     expect(operations.map((entry) => entry.path)).toEqual(['/search?limit=5', '/search?limit=5', '/search?limit=5', '/airports/New%20York/', '/search?limit=5']);

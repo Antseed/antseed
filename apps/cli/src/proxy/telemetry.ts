@@ -1,5 +1,5 @@
-import { computeCostUsdc, isExposedDataResponseHeader, isExposedResponseHeader, usageForBilling, type PeerInfo, type SerializedHttpRequest, type SerializedHttpResponse } from '@antseed/node'
-import { dataServiceDelivered, dataServiceRoute } from '@antseed/api-adapter'
+import { computeCostUsdc, isExposedDataResponseHeader, isExposedResponseHeader, isRelayedDataLocation, usageForBilling, type PeerInfo, type SerializedHttpRequest, type SerializedHttpResponse } from '@antseed/node'
+import { DATA_SERVICE_PATH_PREFIX, dataServiceDelivered, dataServiceRoute } from '@antseed/api-adapter'
 import { ROUTE_SELECTION_HEADER } from './route-selection.js'
 import { pickProviderForPeer } from './routing.js'
 import { extractRequestedService } from './request-utils.js'
@@ -201,10 +201,36 @@ const BUYER_ROUTING_HEADERS = new Set([ROUTER_PEER_ID_HEADER, ROUTER_SERVICE_HEA
  * covered (`isExposedResponseHeader` is the same rule a seller applies).
  */
 export function withoutRouterHeaders(headers: Record<string, string>, dataCall = false): Record<string, string> {
-  // A data answer also keeps its encoding and range: the API's own representation (`isExposedDataResponseHeader`).
+  // A data answer also keeps its encoding and range: the API's own representation (`isExposedDataResponseHeader`),
+  // and a Location once it is a path through this proxy (`withDataLocation`).
   const exposed = dataCall ? isExposedDataResponseHeader : isExposedResponseHeader
-  return Object.fromEntries(Object.entries(headers).filter(([name]) =>
-    exposed(name) && !BUYER_ROUTING_HEADERS.has(name.toLowerCase())))
+  return Object.fromEntries(Object.entries(headers).filter(([name, value]) =>
+    dataCall && name.toLowerCase() === 'location'
+      ? value.startsWith(DATA_SERVICE_PATH_PREFIX)
+      : exposed(name) && !BUYER_ROUTING_HEADERS.has(name.toLowerCase())))
+}
+
+/**
+ * The path through this proxy that a data answer's Location names. A seller relays it relative to
+ * the API's base URL; it becomes `/v1/data/<service><location>`, pinned to the seller as
+ * `<peerId>@<service>` when the call was pinned. Following it is a new call, billed on its own.
+ */
+export function dataServiceLocation(service: string, location: string, pinnedPeerId: string | null): string {
+  return `${DATA_SERVICE_PATH_PREFIX}${pinnedPeerId ? `${pinnedPeerId}@` : ''}${encodeURIComponent(service)}${location}`
+}
+
+/** `headers` with the upstream answer's Location as `dataServiceLocation` makes it, or with none when the seller's is not a base-relative path. */
+function withDataLocation(
+  headers: Record<string, string>,
+  upstreamHeaders: Record<string, string>,
+  route: { service: string; pinnedPeerId: string | null },
+): Record<string, string> {
+  const out = Object.fromEntries(Object.entries(headers).filter(([name]) => name.toLowerCase() !== 'location'))
+  const location = Object.entries(upstreamHeaders).find(([name]) => name.toLowerCase() === 'location')?.[1]
+  if (location !== undefined && isRelayedDataLocation(location)) {
+    out['location'] = dataServiceLocation(route.service, location, route.pinnedPeerId)
+  }
+  return out
 }
 
 export function attachAntseedTelemetryHeaders(
@@ -214,8 +240,11 @@ export function attachAntseedTelemetryHeaders(
   requestId: string,
   latencyMs: number,
   dataCall = false,
+  /** A data call's service, and the seller it was pinned to: what its answer's Location is rewritten against. */
+  dataRoute: { service: string; pinnedPeerId: string | null } | null = null,
 ): Record<string, string> {
-  const headers: Record<string, string> = withoutRouterHeaders(upstreamHeaders, dataCall)
+  const kept = withoutRouterHeaders(upstreamHeaders, dataCall)
+  const headers: Record<string, string> = dataCall && dataRoute ? withDataLocation(kept, upstreamHeaders, dataRoute) : kept
   headers['x-antseed-request-id'] = requestId
   headers['x-antseed-latency-ms'] = String(Math.max(0, Math.floor(latencyMs)))
   setPeerIdentityHeaders(headers, selectedPeer)

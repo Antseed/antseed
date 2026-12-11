@@ -3,7 +3,7 @@ import { promisify } from 'node:util';
 import { brotliDecompress, gunzip, inflate, type ZlibOptions } from 'node:zlib';
 import { debugWarn } from './debug.js';
 import { MAX_FRAME_PLAINTEXT_BYTES } from '../p2p/secure-channel.js';
-import { isExposedDataResponseHeader } from './response-headers.js';
+import { isExposedDataResponseHeader, isRelayedDataLocation } from './response-headers.js';
 
 type Decoder = (body: Uint8Array, options: ZlibOptions & { info: true }) => Promise<{ buffer: Buffer; engine: { bytesWritten: number } }>;
 
@@ -46,7 +46,8 @@ function tooLarge<T extends DataAnswer>(response: T): DataRelayResult<T> {
 /**
  * A data provider's answer for the buyer. Its headers pass the filter for data answers
  * (`isExposedDataResponseHeader`), less any `x-antseed-*` header: those are Antseed's own, set by
- * the node after this, never by the API. Nothing in the body changes but its content encoding: it
+ * the node after this, never by the API. A `Location` is kept only as a base-relative path
+ * (`isRelayedDataLocation`). Nothing in the body changes but its content encoding: it
  * is the API's own answer, so it is exempt from the cost rewrite inference answers get
  * (`withExposedBody`), as a video download is.
  *
@@ -61,7 +62,9 @@ function tooLarge<T extends DataAnswer>(response: T): DataRelayResult<T> {
 export async function exposedDataResponse<T extends DataAnswer>(response: T): Promise<DataRelayResult<T>> {
   if (response.body.length > MAX_DATA_RESPONSE_BYTES) return tooLarge(response);
   const headers = Object.fromEntries(Object.entries(response.headers)
-    .filter(([name]) => isExposedDataResponseHeader(name) && !name.toLowerCase().startsWith('x-antseed-')));
+    .filter(([name, value]) => name.toLowerCase() === 'location'
+      ? isRelayedDataLocation(value)
+      : isExposedDataResponseHeader(name) && !name.toLowerCase().startsWith('x-antseed-')));
   const encodingHeader = Object.keys(headers).find((name) => name.toLowerCase() === 'content-encoding');
   const encodings = (encodingHeader ? headers[encodingHeader]! : '').split(',').map((value) => value.trim().toLowerCase())
     .filter((value) => value.length > 0 && value !== 'identity');

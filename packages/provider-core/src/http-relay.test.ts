@@ -1,5 +1,6 @@
 import { describe, it, expect, vi, beforeEach, afterEach, type MockInstance } from 'vitest';
 import { HttpRelay, fallbackServesService, type RelayConfig, type RelayCallbacks } from './http-relay.js';
+import { baseRelativeLocation } from './http-headers.js';
 import type { SerializedHttpRequest, SerializedHttpResponse, SerializedHttpResponseChunk } from '@antseed/node';
 
 function makeRequest(overrides?: Partial<SerializedHttpRequest>): SerializedHttpRequest {
@@ -1549,5 +1550,60 @@ describe('HttpRelay', () => {
         { url: 'https://backup.example.com/v1/chat/completions', auth: 'Bearer backup-key', model: 'kimi-k3.1-pro' },
       ]);
     });
+  });
+});
+
+describe('baseRelativeLocation', () => {
+  const base = 'https://api.example.com/v2';
+  const sent = 'https://api.example.com/v2/orders';
+  it.each([
+    ['an absolute URL under the base path', 'https://api.example.com/v2/orders/1', '/orders/1'],
+    ['an origin-relative path under the base path', '/v2/orders/1', '/orders/1'],
+    ['a relative reference', 'orders/1', '/orders/1'],
+    ['a relative reference with a dot segment', '../v2/x?page=2', '/x?page=2'],
+    ['the base path itself', '/v2', '/'],
+    ['a fragment, which is not kept', '/v2/orders/1#top', '/orders/1'],
+    ['the default port spelled out', 'https://API.example.com:443/v2/orders/1', '/orders/1'],
+  ])('keeps %s', (_name, location, expected) => {
+    expect(baseRelativeLocation(location, sent, base)).toBe(expected);
+  });
+
+  it.each([
+    ['a path outside the base path', '/v1/x'],
+    ['a path that only starts like the base path', '/v2x/orders'],
+    ['a dot segment out of the base path', '/v2/../v1/x'],
+    ['another origin', 'https://evil.example/v2/orders/1'],
+    ['another scheme', 'http://api.example.com/v2/orders/1'],
+    ['a scheme-relative URL', '//evil.example/v2/orders/1'],
+    ['a data URL', 'data:text/plain,x'],
+    ['a malformed URL', 'https://[nope/v2'],
+  ])('drops %s', (_name, location) => {
+    expect(baseRelativeLocation(location, sent, base)).toBeNull();
+  });
+
+  it('strips nothing when the base URL has no path', () => {
+    expect(baseRelativeLocation('/orders/1', 'https://api.example.com/orders', 'https://api.example.com/')).toBe('/orders/1');
+  });
+});
+
+describe('HttpRelay Location', () => {
+  const originalFetch = globalThis.fetch;
+  afterEach(() => {
+    globalThis.fetch = originalFetch;
+  });
+
+  it.each([
+    ['https://api.example.com/v2/orders/1', '/orders/1'],
+    ['/v1/elsewhere', undefined],
+    ['https://other.example/v2/orders/1', undefined],
+  ])('relays %s as %s', async (location, expected) => {
+    globalThis.fetch = vi.fn().mockResolvedValueOnce(new Response('{"id":1}', {
+      status: 201, headers: { 'content-type': 'application/json', location },
+    })) as unknown as typeof fetch;
+    const responses: SerializedHttpResponse[] = [];
+    const relay = new HttpRelay(makeConfig({ baseUrl: 'https://api.example.com/v2/' }), { onResponse: (res) => responses.push(res) });
+    await relay.handleRequest(makeRequest());
+    expect(responses[0]!.statusCode).toBe(201);
+    expect(responses[0]!.headers['location']).toBe(expected);
   });
 });
