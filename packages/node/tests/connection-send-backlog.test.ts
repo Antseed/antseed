@@ -84,6 +84,42 @@ describe('connection send backlog', () => {
   });
 });
 
+describe('whenFlushed', () => {
+  beforeEach(() => { vi.useFakeTimers(); });
+  afterEach(() => { vi.useRealTimers(); });
+
+  it('says at once that nothing is left unsent', async () => {
+    await expect(openConnection(fakeSocket(0)).whenFlushed()).resolves.toBe(true);
+  });
+
+  it('waits until the transport has sent everything, not just down to the high-water mark', async () => {
+    const socket = fakeSocket(4 * MiB);
+    const conn = openConnection(socket);
+    let flushed: boolean | null = null;
+    void conn.whenFlushed().then((value) => { flushed = value; });
+    socket.writableLength = 1024;
+    await vi.advanceTimersByTimeAsync(1_000);
+    expect(flushed).toBeNull();
+    socket.writableLength = 0;
+    await vi.advanceTimersByTimeAsync(1_000);
+    expect(flushed).toBe(true);
+  });
+
+  it('says false when the connection ends before its data left, or the peer stops reading it', async () => {
+    const socket = fakeSocket(1024);
+    const conn = openConnection(socket);
+    const closing = conn.whenFlushed();
+    conn.close();
+    await vi.advanceTimersByTimeAsync(1_000);
+    await expect(closing).resolves.toBe(false);
+    await expect(conn.whenFlushed()).resolves.toBe(false);
+
+    const stalled = openConnection(fakeSocket(1024)).whenFlushed();
+    await vi.advanceTimersByTimeAsync(SEND_STALL_TIMEOUT_MS + 1_000);
+    await expect(stalled).resolves.toBe(false);
+  });
+});
+
 describe('trySend', () => {
   it('sends like send', () => {
     const socket = fakeSocket();

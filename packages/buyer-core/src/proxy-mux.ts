@@ -253,8 +253,8 @@ export class ProxyMux {
     this._requestHandler = handler;
   }
 
-  /** Seller side: send a complete proxy response. */
-  sendProxyResponse(response: SerializedHttpResponse): void {
+  /** Seller side: send a complete proxy response; false when the connection had closed. */
+  sendProxyResponse(response: SerializedHttpResponse): boolean {
     const payload = encodeHttpResponse(response);
     const frame = encodeFrame({
       type: MessageType.HttpResponse,
@@ -262,11 +262,11 @@ export class ProxyMux {
       payload,
     });
 
-    this._safeSendFrame(frame, 'response', response.requestId);
+    return this._safeSendFrame(frame, 'response', response.requestId);
   }
 
-  /** Seller side: send a proxy response chunk. */
-  sendProxyChunk(chunk: SerializedHttpResponseChunk): void {
+  /** Seller side: send a proxy response chunk; false when the connection had closed. */
+  sendProxyChunk(chunk: SerializedHttpResponseChunk): boolean {
     const type = chunk.done
       ? MessageType.HttpResponseEnd
       : MessageType.HttpResponseChunk;
@@ -278,7 +278,7 @@ export class ProxyMux {
       payload,
     });
 
-    this._safeSendFrame(frame, chunk.done ? 'response-end' : 'response-chunk', chunk.requestId);
+    return this._safeSendFrame(frame, chunk.done ? 'response-end' : 'response-chunk', chunk.requestId);
   }
 
   /** Route an incoming frame to the correct handler based on message type. */
@@ -517,6 +517,14 @@ export class ProxyMux {
   }
 
   /**
+   * Seller side: true once everything sent so far has left this machine, false
+   * when the connection ends first. A transport without it counts as flushed.
+   */
+  whenFlushed(): Promise<boolean> {
+    return this._connection.whenFlushed?.() ?? Promise.resolve(true);
+  }
+
+  /**
    * Counts `bytes` more of an in-progress upload against this connection's budget
    * and the shared one. When either is full the upload is aborted with an error
    * response and false is returned.
@@ -564,13 +572,15 @@ export class ProxyMux {
     });
   }
 
-  private _safeSendFrame(frame: Uint8Array, kind: 'response' | 'response-chunk' | 'response-end' | 'response-error' | 'cancel', requestId: string): void {
+  private _safeSendFrame(frame: Uint8Array, kind: 'response' | 'response-chunk' | 'response-end' | 'response-error' | 'cancel', requestId: string): boolean {
     try {
       this._connection.send(frame);
+      return true;
     } catch (err) {
       debugLog(
         `[ProxyMux] drop ${kind} reqId=${requestId.slice(0, 8)} because connection closed: ${err instanceof Error ? err.message : err}`,
       );
+      return false;
     }
   }
 

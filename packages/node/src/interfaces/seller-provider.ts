@@ -119,7 +119,9 @@ export interface Provider {
 
   /**
    * Optional shutdown hook: release what init() opened (listeners, files).
-   * AntseedNode.stop() calls it for every registered provider.
+   * AntseedNode.stop() calls it for every registered provider, including after
+   * a start() that failed partway; that node then refuses to start again, so a
+   * retry takes a new node with freshly initialized providers.
    */
   stop?(): Promise<void>;
 
@@ -161,6 +163,16 @@ export interface Provider {
    * (e.g. a colony pool) attribute revenue to the backend that served it.
    */
   onRequestCharged?(charge: ProviderRequestCharge): void;
+
+  /**
+   * Optional: whether the answer this provider returned for `req` reached the
+   * buyer's connection whole. Called once for each request whose
+   * handleRequest(Stream) resolved, after the seller sent the answer's end:
+   * true once that end, and everything before it, left this machine; false
+   * when the buyer's connection closed first or the seller never sent the
+   * end (it failed the request instead).
+   */
+  onResponseDelivered?(req: SerializedHttpRequest, delivered: boolean): void;
 
   /**
    * Optional: the node registers a listener here once it announces. The

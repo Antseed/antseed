@@ -486,6 +486,32 @@ export class PeerConnection extends EventEmitter {
   }
 
   /**
+   * Resolves true once everything sent so far has left this machine (the
+   * transport holds none of it unsent), false when the connection ends first
+   * or the peer reads nothing for SEND_STALL_TIMEOUT_MS. Never rejects.
+   */
+  whenFlushed(): Promise<boolean> {
+    const open = (): boolean => this._state === ConnectionState.Open || this._state === ConnectionState.Authenticated;
+    if (!open()) return Promise.resolve(false);
+    if (this.bufferedBytes === 0) return Promise.resolve(true);
+    return new Promise<boolean>((resolve) => {
+      let buffered = this.bufferedBytes;
+      let progressAt = Date.now();
+      const timer = setInterval(() => {
+        const now = this.bufferedBytes;
+        if (now < buffered) progressAt = Date.now();
+        buffered = now;
+        const flushed = open() && now === 0;
+        if (flushed || !open() || Date.now() - progressAt >= SEND_STALL_TIMEOUT_MS) {
+          clearInterval(timer);
+          resolve(flushed);
+        }
+      }, SEND_DRAIN_POLL_MS);
+      timer.unref?.();
+    });
+  }
+
+  /**
    * Watches unsent data until the peer has read it down to the high-water mark,
    * and fails a peer that reads nothing for SEND_STALL_TIMEOUT_MS: its data would
    * otherwise stay in memory for as long as it keeps the connection.

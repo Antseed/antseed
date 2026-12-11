@@ -1114,6 +1114,14 @@ export class SellerRequestHandler {
       let responseUsage: import('./utils/response-usage.js').ResponseUsage = { inputTokens: 0, outputTokens: 0, freshInputTokens: 0, cachedInputTokens: 0 };
       let billingUsageReport: UnitBillingUsageReportV1 | null = null;
       let unitCostUsdc = 0n;
+      // The provider returned an answer: it is told once whether the answer's end reached the buyer's connection.
+      let providerAnswered = false;
+      let deliveryReported = false;
+      const reportDelivery = (endSent: boolean): void => {
+        if (!providerAnswered || deliveryReported) return;
+        deliveryReported = true;
+        this._reportDelivery(provider, request, mux, endSent);
+      };
       // Hold the channel open for the whole billable span — provider call,
       // spend recording, and NeedAuth — so a buyer-requested close can't land
       // between serving the request and claiming its cost. The channel is fixed
@@ -1197,6 +1205,7 @@ export class SellerRequestHandler {
               return mux.whenWritable();
             },
           }, isDownload);
+          providerAnswered = true;
           // Before the answer's end reaches the buyer, which may then credit its worker.
           if (colonyPoolRoute && billedChannelId && response.statusCode < 400) {
             const worker = sealedResponseWorker(response.body);
@@ -1269,15 +1278,15 @@ export class SellerRequestHandler {
           }
           debugLog(`[SellerHandler] Raw provider usage: in=${responseUsage.inputTokens} fresh=${responseUsage.freshInputTokens} cached=${responseUsage.cachedInputTokens} out=${responseUsage.outputTokens}`);
           if (!streamedResponseStarted) {
-            mux.sendProxyResponse(response);
+            reportDelivery(mux.sendProxyResponse(response));
           } else if (heldDoneChunkData !== null) {
             // Streaming: send the held done chunk as-is (no trailer).
             // Cost data is sent via NeedAuth on the PaymentMux.
-            mux.sendProxyChunk({
+            reportDelivery(mux.sendProxyChunk({
               requestId: request.requestId,
               data: heldDoneChunkData,
               done: true,
-            });
+            }));
           }
         } catch (err) {
           const message = err instanceof Error ? err.message : "Internal error";
@@ -1468,6 +1477,8 @@ export class SellerRequestHandler {
           );
         }
       } finally {
+        // An answer whose end was never sent (the request failed after the provider returned) did not reach the buyer.
+        reportDelivery(false);
         this.adjustProviderLoad(provider.name, -1);
         if (isBillable) spm!.endBillableRequest(buyerPeerId);
         const reportedUsage = responseUsage.freshInputTokens + responseUsage.outputTokens;
@@ -2197,6 +2208,27 @@ export class SellerRequestHandler {
   }
 
   /**
+   * Tell `provider` whether its answer to `request` reached the buyer's
+   * connection (Provider.onResponseDelivered): only an end the connection took,
+   * and then sent on with everything before it, did.
+   */
+  private _reportDelivery(provider: Provider, request: SerializedHttpRequest, mux: ProxyMux, endSent: boolean): void {
+    if (!provider.onResponseDelivered) return;
+    const report = (delivered: boolean): void => {
+      try {
+        provider.onResponseDelivered!(request, delivered);
+      } catch (err) {
+        debugWarn(`[SellerHandler] ${provider.name} onResponseDelivered failed: ${err instanceof Error ? err.message : err}`);
+      }
+    };
+    if (!endSent) {
+      report(false);
+      return;
+    }
+    void mux.whenFlushed().then(report, () => report(false));
+  }
+
+  /**
    * Why a colony-pool request must not reach its worker, or null: the payment
    * its envelope carries names a channel other than the one it is billed on,
    * or credits a worker more than the auth this seller settles would
@@ -2208,13 +2240,8 @@ export class SellerRequestHandler {
     buyerPeerId: string,
     paymentMux: PaymentMux,
   ): Promise<string | null> {
-    let parsed: unknown;
-    try {
-      parsed = JSON.parse(Buffer.from(request.body).toString('utf-8'));
-    } catch {
-      return null; // not an envelope: the pool refuses it
-    }
-    const carried = envelopePayment(parsed);
+    // Not an envelope, or one without a payment: the pool refuses it.
+    const carried = envelopePayment(tryParseJsonObject(Buffer.from(request.body).toString('utf-8')));
     if (!carried) return null;
     if (carried.channel.toLowerCase() !== channelId.toLowerCase()) {
       return 'The request carries a payment for another channel than the one it is billed on';
