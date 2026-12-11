@@ -981,6 +981,77 @@ describe('worker lifecycle', () => {
     expect(upstream.bodies).toHaveLength(1);
   });
 
+  it('checks the final credit of a paid channel that ends after its last request, with no request to show it', async () => {
+    upstream = await startUpstream((_body, res) => answer(res));
+    const domain = { chainId: 8453, channelsAddress: '0x3000000000000000000000000000000000000003' };
+    let session = { status: 1, closeRequestedAt: 0n };
+    let reads = 0;
+    let credit = { settled: 0n, credited: 0n, held: 0n };
+    let saved: WorkerLedgerSnapshot | null = null;
+    const store: WorkerLedgerStore = { load: () => saved, save: (snapshot) => { saved = snapshot; } };
+    let now = 1_000_000;
+    const lines: string[] = [];
+    start({
+      now: () => now,
+      ledgerStore: store,
+      channelsDomain: domain,
+      channelVerifier: trustedChannelVerifier(async () => { reads++; return { buyer: buyer.address, seller: SELLER, deposit: 1_000_000n, ...session }; }),
+      poolCredit: async () => credit,
+      closeRecheckMs: 30,
+      log: (line: string) => lines.push(line),
+    } as Parameters<typeof start>[0]);
+    await waitFor(() => fakePool.frames.some((f) => f['t'] === 'hello'));
+    await request('o1', { payment: await signTestWorkerPayment({ signer: buyer, channel: CHANNEL, worker: worker!.address, amount: 9n, domain, cumulativeAmount: 501n }) });
+    await waitFor(() => fakePool.ended('o1'));
+    expect(saved!.channels[CHANNEL]?.parties).toEqual({ buyer: buyer.address.toLowerCase(), seller: SELLER, channels: domain.channelsAddress });
+    // Read once while open, then not again within the hour.
+    await waitFor(() => reads >= 2);
+    let seen = reads;
+    await sleep(150);
+    expect(reads).toBe(seen);
+    // The pool closes it with an older payment that credits this worker nothing; no buyer request follows.
+    session = { status: 3, closeRequestedAt: 0n };
+    credit = { settled: 500n, credited: 0n, held: 0n };
+    now += 60 * 60_000;
+    await waitFor(() => lines.some((line) => line.includes('closed with 9 of the 9')));
+    await waitFor(() => saved!.channels[CHANNEL] === undefined);
+    seen = reads;
+    now += 60 * 60_000;
+    await sleep(150);
+    expect(reads).toBe(seen);
+    expect(upstream.bodies).toHaveLength(1);
+  });
+
+  it('reads an open paid channel saved by an earlier run, and leaves one the pool fully credited alone', async () => {
+    upstream = await startUpstream((_body, res) => answer(res));
+    const parties = { buyer: buyer.address.toLowerCase(), seller: SELLER, channels: null };
+    const account = { owed: [], settledCost: '9', provisional: ['9'], checkpoints: [['501', '9']] as Array<[string, string]>, interrupted: [], closing: null, parties };
+    const CREDITED = `0x${'ef'.repeat(32)}`;
+    let saved: WorkerLedgerSnapshot | null = {
+      channels: {
+        [CHANNEL]: { ...account, paid: '9', credited: '0' },
+        [CREDITED]: { ...account, paid: '9', credited: '9' },
+      },
+    };
+    const store: WorkerLedgerStore = { load: () => saved, save: (snapshot) => { saved = snapshot; } };
+    const read: string[] = [];
+    const lines: string[] = [];
+    start({
+      ledgerStore: store,
+      channelVerifier: trustedChannelVerifier(async (channel) => {
+        read.push(channel);
+        return { buyer: buyer.address, seller: SELLER, deposit: 1_000_000n, status: 3, closeRequestedAt: 0n };
+      }),
+      poolCredit: async () => ({ settled: 500n, credited: 4n, held: 0n }),
+      closeRecheckMs: 30,
+      log: (line: string) => lines.push(line),
+    } as Parameters<typeof start>[0]);
+    await waitFor(() => lines.some((line) => line.includes('closed with 5 of the 9')));
+    await waitFor(() => saved!.channels[CHANNEL] === undefined);
+    expect(read.every((channel) => channel === CHANNEL)).toBe(true);
+    expect(saved!.channels[CREDITED]).toBeDefined();
+  });
+
   it('keeps a closing channel\'s account and baseline past the watch limit until it ends and its final credit was read', async () => {
     upstream = await startUpstream((_body, res) => answer(res));
     const domain = { chainId: 8453, channelsAddress: '0x3000000000000000000000000000000000000003' };

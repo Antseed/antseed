@@ -219,6 +219,8 @@ interface ChannelAccount {
   running: number;
   /** Its buyer requested a timeout close: it takes no more requests, and is kept until the channel ends. */
   closing: ClosingChannel | null;
+  /** Who to read the channel with, to see it end even when no later request comes (null when admitted without them). */
+  parties: ChannelParties | null;
   /**
    * Signed payments not yet seen settled: [the channel's cumulative amount,
    * what it attributed to this worker], each attributing more than the last.
@@ -229,16 +231,26 @@ interface ChannelAccount {
 }
 
 /**
- * A channel whose buyer requested a timeout close (or that ended), kept until
- * its final credit was checked: the buyer and pool seller to read it with, the
- * Channels contract it was verified on (lowercase; null when the worker had
- * none), and when the close was first seen (ms).
+ * What a channel is read on-chain with: its buyer and pool seller, and the
+ * Channels contract it was verified on (all lowercase; null when the worker
+ * had none).
  */
-export interface ClosingChannel {
+export interface ChannelParties {
   buyer: string;
   seller: string;
   channels: string | null;
+}
+
+/**
+ * A channel whose buyer requested a timeout close (or that ended), kept until
+ * its final credit was checked, and when the close was first seen (ms).
+ */
+export interface ClosingChannel extends ChannelParties {
   since: number;
+}
+
+function normalizedParties(parties: ChannelParties): ChannelParties {
+  return { buyer: parties.buyer.toLowerCase(), seller: parties.seller.toLowerCase(), channels: parties.channels?.toLowerCase() ?? null };
 }
 
 /** A worker ledger as stored between runs: amounts as decimal strings. */
@@ -252,6 +264,7 @@ export interface WorkerLedgerSnapshot {
     checkpoints: Array<[string, string]>;
     interrupted: number[];
     closing: ClosingChannel | null;
+    parties?: ChannelParties;
   }>;
 }
 
@@ -314,6 +327,7 @@ export class WorkerPaymentLedger {
         provisional: stored.provisional.map(BigInt),
         running: 0,
         closing: stored.closing,
+        parties: stored.parties ?? null,
         checkpoints: stored.checkpoints.map(([c, w]) => [BigInt(c), BigInt(w)]),
         interrupted: stored.interrupted,
       });
@@ -327,9 +341,10 @@ export class WorkerPaymentLedger {
    * answers are unpaid, or were cut off recently. What the contract credited
    * counts however old the request's payment is: the buyer signs before the
    * pool picks a worker, so a request can carry an older payment than the one
-   * the pool has since settled.
+   * the pool has since settled. `parties` are kept to read the channel with
+   * (openChannels).
    */
-  admit(channel: string, attributed: bigint, cumulative = 0n, credited = 0n): void {
+  admit(channel: string, attributed: bigint, cumulative = 0n, credited = 0n, parties?: ChannelParties): void {
     const key = channel.toLowerCase();
     let account = this.accounts.get(key);
     if (account) {
@@ -343,10 +358,11 @@ export class WorkerPaymentLedger {
       // contract credited, paid for answers served before, never for new ones.
       const covered = attributed > credited ? attributed : credited;
       account = {
-        paid: covered, credited, owed: [], settledCost: covered, provisional: [], running: 0, closing: null, checkpoints: [], interrupted: [],
+        paid: covered, credited, owed: [], settledCost: covered, provisional: [], running: 0, closing: null, parties: null, checkpoints: [], interrupted: [],
       };
     }
     this.accounts.set(key, account);
+    if (parties) account.parties = normalizedParties(parties);
     if (account.closing) throw new Error('This channel\'s buyer requested its close; it takes no more requests');
     if (attributed > account.paid) {
       account.paid = attributed;
@@ -400,9 +416,7 @@ export class WorkerPaymentLedger {
     const account = this.accounts.get(channel.toLowerCase());
     if (!account) return false;
     if (!account.closing) {
-      account.closing = {
-        buyer: close.buyer.toLowerCase(), seller: close.seller.toLowerCase(), channels: close.channels?.toLowerCase() ?? null, since: this.now(),
-      };
+      account.closing = { ...normalizedParties(close), since: this.now() };
       this.save();
     }
     return true;
@@ -413,6 +427,20 @@ export class WorkerPaymentLedger {
     const closing: Array<{ channel: string } & ClosingChannel> = [];
     for (const [channel, account] of this.accounts) if (account.closing) closing.push({ channel, ...account.closing });
     return closing.sort((a, b) => a.since - b.since);
+  }
+
+  /**
+   * The channels not (yet) seen closing whose buyers signed this worker more
+   * than the pool contract was seen crediting it, with their parties: a
+   * channel can end after its last request, so a worker reads these too, to
+   * check their final credit (see `closing`) when no further request comes.
+   */
+  openChannels(): Array<{ channel: string } & ChannelParties> {
+    const open: Array<{ channel: string } & ChannelParties> = [];
+    for (const [channel, account] of this.accounts) {
+      if (!account.closing && account.parties && account.paid > account.credited) open.push({ channel, ...account.parties });
+    }
+    return open;
   }
 
   /** The most a buyer-signed payment on `channel` attributed to this worker (0 when none). */
@@ -523,6 +551,7 @@ export class WorkerPaymentLedger {
         checkpoints: account.checkpoints.map(([c, w]) => [c.toString(), w.toString()]),
         interrupted: account.interrupted,
         closing: account.closing,
+        ...(account.parties ? { parties: account.parties } : {}),
       };
     }
     this.store.save({ channels });

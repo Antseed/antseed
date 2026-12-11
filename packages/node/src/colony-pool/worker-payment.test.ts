@@ -531,6 +531,33 @@ describe('worker payments', () => {
     expect(() => restarted.admit(channel, 9_000n, 19_000n)).toThrow(/unpaid/);
   });
 
+  it('lists open channels with signed payment the pool has yet to credit, with their parties, across a restart', () => {
+    let saved: WorkerLedgerSnapshot | null = null;
+    const store: WorkerLedgerStore = { load: () => saved, save: (snapshot) => { saved = JSON.parse(JSON.stringify(snapshot)) as WorkerLedgerSnapshot; } };
+    const ledger = new WorkerPaymentLedger(store);
+    const parties = { buyer: buyer.address, seller: other, channels: CHANNELS };
+    const channelAt = (i: number) => `0x${i.toString(16).padStart(64, '0')}`;
+    // Paid 9000, nothing credited yet: listed.
+    ledger.admit(channelAt(1), 9_000n, 10_000n, 0n, parties);
+    ledger.released(channelAt(1));
+    // Fully credited: nothing left to check.
+    ledger.admit(channelAt(2), 9_000n, 10_000n, 9_000n, parties);
+    ledger.released(channelAt(2));
+    // No parties to read it with.
+    ledger.admit(channelAt(3), 9_000n, 10_000n);
+    ledger.released(channelAt(3));
+    // Closing: watched as closing instead.
+    ledger.admit(channelAt(4), 9_000n, 10_000n, 0n, parties);
+    ledger.released(channelAt(4));
+    ledger.closing(channelAt(4), parties);
+    const listed = [{ channel: channelAt(1), buyer: buyer.address.toLowerCase(), seller: other, channels: CHANNELS.toLowerCase() }];
+    expect(ledger.openChannels()).toEqual(listed);
+    expect(new WorkerPaymentLedger(store).openChannels()).toEqual(listed);
+    // Credited in full later: no longer listed.
+    ledger.reconcile(channelAt(1), 10_000n, 9_000n);
+    expect(ledger.openChannels()).toEqual([]);
+  });
+
   it('keeps a closing channel\'s account, refusing it, until it is forgotten', () => {
     const ledger = new WorkerPaymentLedger();
     const channelAt = (i: number) => `0x${i.toString(16).padStart(64, '0')}`;

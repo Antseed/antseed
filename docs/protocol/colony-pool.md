@@ -791,7 +791,10 @@ workers serve requests it never pays for.
   the chain shows it ended (it never serves it again). One whose buyer
   requested a timeout close serves nothing more at once, but its account is
   kept, and the channel read again every minute (for up to a day) until it
-  ends, so the final credit check below still runs. Past 10,000 channels a
+  ends, so the final credit check below still runs. The reference worker
+  also reads, once an hour, each open channel whose buyer signed it more
+  than the pool contract has credited it there, so a channel the pool closes
+  after its last request gets the same check. Past 10,000 channels a
   worker forgets the least recently used one with no request running and no
   close pending (its last answer may still be owed: forgiving it costs no
   more than a fresh channel's allowance); when such a channel returns, what

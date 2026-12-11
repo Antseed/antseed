@@ -70,7 +70,9 @@ const DEFAULT_UPSTREAM_IDLE_MS = 60_000;
 /**
  * A channel whose buyer requested a timeout close is read again every
  * DEFAULT_CLOSE_RECHECK_MS for CLOSE_WATCH_MAX_MS, then every
- * CLOSE_RECONCILE_MS until it ends; each pass reads at most MAX_CLOSE_READS,
+ * CLOSE_RECONCILE_MS until it ends; one a buyer signed this worker payment on
+ * that the pool has yet to credit, every CLOSE_RECONCILE_MS, so it is seen
+ * ending without another request. Each pass reads at most MAX_CLOSE_READS,
  * those read least recently first.
  */
 const DEFAULT_CLOSE_RECHECK_MS = 60_000;
@@ -273,7 +275,8 @@ export interface PoolWorkerOptions {
   poolCode?: PoolCodeReader;
   /**
    * How often a channel whose buyer requested a timeout close is read again
-   * (default 60 s); after a day, once an hour, until it ends.
+   * (default 60 s); after a day, once an hour, until it ends. Channels with
+   * signed payment the pool has yet to credit are read once an hour.
    */
   closeRecheckMs?: number;
   /** How long the pool may send nothing (not even a ping) before the worker reconnects (default 45 s). */
@@ -389,13 +392,16 @@ export class PoolWorker {
    * the connection it came in on and how to settle it.
    */
   private readonly undelivered = new Map<string, { ws: WebSocket | null; settle: (delivered: boolean) => void }>();
-  /** Reads closing channels (WorkerPaymentLedger.closingChannels) until they end; null while none is. */
+  /**
+   * Reads closing channels (WorkerPaymentLedger.closingChannels) until they end, and open ones with
+   * uncredited payment (openChannels) for their end; null while there are none.
+   */
   private closeTimer: ReturnType<typeof setInterval> | null = null;
-  /** Closing channels being read or checked now. */
+  /** Channels being read or checked now. */
   private readonly closeReads = new Set<string>();
   /** Closing channels saved under another Channels contract than this worker's, already reported. */
   private readonly otherChannelsCloses = new Set<string>();
-  /** Closing channels past CLOSE_WATCH_MAX_MS: when each is read next (ms). */
+  /** When each watched channel was last read (ms). */
   private readonly lastCloseRead = new Map<string, number>();
   private readonly upstreamUrl: URL;
   private readonly poolUrl: string;
@@ -668,18 +674,21 @@ export class PoolWorker {
     return this.opts.channelsDomain?.channelsAddress.toLowerCase() ?? null;
   }
 
-  /** Read the ledger's closing channels every `closeRecheckMs` while there are any (none without a verifier). */
+  /** Read the ledger's closing and open paid channels every `closeRecheckMs` while there are any (none without a verifier). */
   private watchClosing(): void {
     if (this.closeTimer || this.stopped || !this.opts.channelVerifier) return;
-    if (this.payments.closingChannels().length === 0) return;
+    if (this.payments.closingChannels().length === 0 && this.payments.openChannels().length === 0) return;
     this.closeTimer = setInterval(() => this.readClosing(), this.opts.closeRecheckMs ?? DEFAULT_CLOSE_RECHECK_MS);
     this.closeTimer.unref();
   }
 
   /**
-   * One pass over the closing channels: each is due every pass for
+   * One pass over the watched channels. A closing one is due every pass for
    * CLOSE_WATCH_MAX_MS after its close was seen, then every CLOSE_RECONCILE_MS,
    * however long it takes to end; a channel is never forgotten before that.
+   * An open one whose buyer signed this worker payment the pool has yet to
+   * credit is due every CLOSE_RECONCILE_MS: the pool can close it after its
+   * last request, with an older payment, and no request would show that.
    * Past MAX_CLOSE_READS due, those read least recently go first.
    * One saved under another Channels contract than this worker's (a restart
    * with another --channels-address) is kept unread: its end and final credit
@@ -687,14 +696,15 @@ export class PoolWorker {
    */
   private readClosing(): void {
     const closing = this.payments.closingChannels();
-    if (closing.length === 0 && this.closeTimer) {
+    const open = this.payments.openChannels();
+    if (closing.length === 0 && open.length === 0 && this.closeTimer) {
       clearInterval(this.closeTimer);
       this.closeTimer = null;
       return;
     }
     const now = this.clock();
     const channels = this.channelsAddress();
-    const due: typeof closing = [];
+    const due: Array<{ channel: string; buyer: string; seller: string }> = [];
     for (const close of closing) {
       if (close.channels !== null && close.channels !== channels) {
         if (!this.otherChannelsCloses.has(close.channel)) {
@@ -708,8 +718,18 @@ export class PoolWorker {
       if (last !== undefined && now - close.since >= CLOSE_WATCH_MAX_MS && now - last < CLOSE_RECONCILE_MS) continue;
       due.push(close);
     }
-    // Least recently read first (never read first of all, oldest close first), so channels past the
-    // per-pass limit take their turn instead of the same ones being read every pass.
+    for (const account of open) {
+      if (account.channels !== null && account.channels !== channels) continue;
+      if (this.closeReads.has(account.channel)) continue;
+      const last = this.lastCloseRead.get(account.channel);
+      if (last !== undefined && now - last < CLOSE_RECONCILE_MS) continue;
+      due.push(account);
+    }
+    // Forget when channels the ledger no longer watches (forgotten, credited, or evicted) were read.
+    const watched = new Set([...closing, ...open].map(({ channel }) => channel));
+    for (const channel of this.lastCloseRead.keys()) if (!watched.has(channel)) this.lastCloseRead.delete(channel);
+    // Least recently read first (never read first of all, closing before open, oldest close first), so
+    // channels past the per-pass limit take their turn instead of the same ones being read every pass.
     due.sort((a, b) => (this.lastCloseRead.get(a.channel) ?? -Infinity) - (this.lastCloseRead.get(b.channel) ?? -Infinity));
     for (const close of due.slice(0, MAX_CLOSE_READS)) {
       this.lastCloseRead.set(close.channel, now);
@@ -727,7 +747,8 @@ export class PoolWorker {
     } finally {
       this.closeReads.delete(channel);
     }
-    if (result === 'closed') await this.finishClose(channel, seller);
+    // An open channel seen closing is kept from now on as one (and one that ended is checked now).
+    if (result === 'closed' || result === 'closing') this.watchClose(channel, buyer, seller, result === 'closed');
   }
 
   /**
@@ -855,7 +876,9 @@ export class PoolWorker {
       const channel = bound.channel.toLowerCase();
       // Paid before served: the buyer's signed payments must cover this worker's earlier answers on the channel.
       const paid = await abortable(this.redeemable(channel, this.attributed(inspected, verdict.deposit)), signal);
-      this.payments.admit(channel, paid.attributed, paid.cumulative, paid.credited);
+      // The parties let the channel be read for its end even when no further request comes (watchClosing).
+      this.payments.admit(channel, paid.attributed, paid.cumulative, paid.credited, { buyer: bound.buyer, seller: this.seller!, channels: this.channelsAddress() });
+      this.watchClosing();
       owed = { channel, price };
     }
     let answered: ResponseUsage | null = null;
