@@ -1,18 +1,15 @@
 #!/bin/bash
 # Builds "Antseed Colony.app".
 #
-#   SIGN_IDENTITY="Developer ID Application: … (TEAMID)"  sign with the hardened runtime (no debugger, no injection)
-#   PROVISIONING_PROFILE=path/to/profile.provisionprofile  embed it and the keychain entitlement that binds the
-#                                                         Secure Enclave keys to this app (needed to attest hardened)
-#   NOTARY_PROFILE=name                                    notarize (xcrun notarytool keychain profile) and staple
-#   NOTARY_KEY=AuthKey.p8 NOTARY_KEY_ID=… NOTARY_ISSUER=…  or notarize with an App Store Connect API key (CI)
+#   SIGN_IDENTITY="Developer ID Application: … (TEAMID)"  sign, notarize and package with scripts/sign-app.sh
+#                                                          (PROVISIONING_PROFILE, NOTARY_*, DMG: see there)
 #   UPDATES=1                                              point Sparkle at the release appcast (release builds only)
 #   REQUIRE_PAY_PAGE=1                                     fail without the payments page build (CI, releases)
-#   DMG=1                                                  also package build/Antseed-Colony-<version>.dmg,
-#                                                          signed and notarized like the app
 #   TENSORFOLD_DIR=path/to/tensorfold-tree                 bundle this unpacked engine (bin/, lib/ and the
 #                                                          notices, as a release archive holds them) in place
 #                                                          of the pinned release: development builds only
+#   SIGN_LATER=1                                           stop before signing: scripts/sign-app.sh signs the
+#                                                          app in a later step (CI builds before it gets keys)
 #
 # The version comes from ../VERSION; BUILD_NUMBER (default: the commit count) is CFBundleVersion.
 #
@@ -39,7 +36,7 @@ PRODUCTS=$(swift build -c release --arch arm64 --show-bin-path)
 TENSORFOLD=tensorfold-$TENSORFOLD_VERSION-macos-arm64
 mkdir -p build
 if [ -n "${TENSORFOLD_DIR:-}" ]; then
-  if [ -n "${SIGN_IDENTITY:-}" ]; then
+  if [ -n "${SIGN_IDENTITY:-}${SIGN_LATER:-}" ]; then
     echo "error: TENSORFOLD_DIR is for development builds; a signed build bundles the pinned release" >&2
     exit 1
   fi
@@ -109,6 +106,10 @@ $SPARKLE_PLIST
 </dict></plist>
 PLIST
 
+if [ -n "${SIGN_LATER:-}" ]; then
+  echo "Built $APP (not signed yet: scripts/sign-app.sh signs it)"
+  exit 0
+fi
 if [ -z "${SIGN_IDENTITY:-}" ]; then
   codesign --force --sign - "$ENGINE/lib/libtfgrammar.dylib"
   codesign --force --sign - "$ENGINE/bin/tensorfold-native"
@@ -118,70 +119,4 @@ if [ -z "${SIGN_IDENTITY:-}" ]; then
   exit 0
 fi
 
-TEAM=$(sed -E 's/.*\(([A-Z0-9]{10})\)$/\1/' <<<"$SIGN_IDENTITY")
-ENTITLEMENTS=$(mktemp)
-if [ -n "${PROVISIONING_PROFILE:-}" ]; then
-  cp "$PROVISIONING_PROFILE" "$APP/Contents/embedded.provisionprofile"
-  cat > "$ENTITLEMENTS" <<PLIST
-<?xml version="1.0" encoding="UTF-8"?>
-<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
-<plist version="1.0"><dict>
-<key>com.apple.application-identifier</key><string>$TEAM.$BUNDLE_ID</string>
-<key>com.apple.developer.team-identifier</key><string>$TEAM</string>
-<key>keychain-access-groups</key><array><string>$TEAM.$BUNDLE_ID</string></array>
-</dict></plist>
-PLIST
-else
-  echo "No PROVISIONING_PROFILE: the Secure Enclave keys will not be app-bound, so the app attests not hardened." >&2
-  printf '<?xml version="1.0" encoding="UTF-8"?>\n<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">\n<plist version="1.0"><dict/></plist>\n' > "$ENTITLEMENTS"
-fi
-
-# Hardened runtime, no get-task-allow: macOS refuses debuggers and code injection while SIP is on.
-codesign --force --options runtime --timestamp --sign "$SIGN_IDENTITY" "$ENGINE/lib/libtfgrammar.dylib"
-# The app runs only an engine signed by its own team with this identifier (EngineCode.swift).
-codesign --force --options runtime --timestamp --identifier com.antseed.colony.tensorfold --sign "$SIGN_IDENTITY" "$ENGINE/bin/tensorfold-native"
-# Sparkle's helpers inside out, as Sparkle documents for apps not built with Xcode.
-SPARKLE="$APP/Contents/Frameworks/Sparkle.framework"
-for helper in "$SPARKLE/Versions/B/XPCServices/Installer.xpc" "$SPARKLE/Versions/B/Autoupdate" "$SPARKLE/Versions/B/Updater.app"; do
-  codesign --force --options runtime --timestamp --sign "$SIGN_IDENTITY" "$helper"
-done
-codesign --force --options runtime --timestamp --preserve-metadata=entitlements --sign "$SIGN_IDENTITY" "$SPARKLE/Versions/B/XPCServices/Downloader.xpc"
-codesign --force --options runtime --timestamp --sign "$SIGN_IDENTITY" "$SPARKLE"
-codesign --force --options runtime --timestamp --entitlements "$ENTITLEMENTS" --sign "$SIGN_IDENTITY" "$APP"
-rm -f "$ENTITLEMENTS"
-codesign --verify --strict --verbose=2 "$APP"
-
-NOTARY=()
-if [ -n "${NOTARY_PROFILE:-}" ]; then
-  NOTARY=(--keychain-profile "$NOTARY_PROFILE")
-elif [ -n "${NOTARY_KEY:-}" ]; then
-  NOTARY=(--key "$NOTARY_KEY" --key-id "$NOTARY_KEY_ID" --issuer "$NOTARY_ISSUER")
-fi
-notarize() {
-  ((${#NOTARY[@]})) || return 0
-  xcrun notarytool submit "$1" "${NOTARY[@]}" --wait --timeout 30m
-}
-
-if ((${#NOTARY[@]})); then
-  ZIP=$(mktemp -d)/AntseedColony.zip
-  ditto -c -k --keepParent "$APP" "$ZIP"
-  notarize "$ZIP"
-  xcrun stapler staple "$APP"
-fi
-
-if [ -n "${DMG:-}" ]; then
-  DMG_PATH="build/Antseed-Colony-$VERSION.dmg"
-  STAGE=$(mktemp -d)
-  cp -R "$APP" "$STAGE/"
-  ln -s /Applications "$STAGE/Applications"
-  rm -f "$DMG_PATH"
-  hdiutil create -volname "Antseed Colony" -srcfolder "$STAGE" -format UDZO -ov "$DMG_PATH"
-  rm -rf "$STAGE"
-  codesign --force --timestamp --sign "$SIGN_IDENTITY" "$DMG_PATH"
-  if ((${#NOTARY[@]})); then
-    notarize "$DMG_PATH"
-    xcrun stapler staple "$DMG_PATH"
-  fi
-  echo "Packaged $DMG_PATH"
-fi
-echo "Built $APP $VERSION ($BUILD_NUMBER, team $TEAM)"
+OUT="$APP" exec scripts/sign-app.sh

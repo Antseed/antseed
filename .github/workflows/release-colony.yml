@@ -10,8 +10,13 @@ name: Release Antseed Colony
 # Triggers:
 #   - Push of a `colony-v*` tag (must match apps/mac-worker/VERSION).
 #   - Manual dispatch from the Actions tab on main; dry_run builds without publishing.
-# Only those refs get the signing and notarization credentials: branch and pull request
-# builds are unsigned (mac-worker.yml).
+# Branch and pull request builds are unsigned (mac-worker.yml).
+#
+# Credentials: the signing job runs in the `release-signing` protected environment (its deployment
+# ref policy allows main and the release tags). It builds everything first (pnpm install, the
+# payments page, swift build and the app bundle) and imports the signing keys only after that, for
+# the steps that sign, notarize and sign the update. Only the publish job, which runs no repository
+# code, can write releases.
 #
 # Secrets (shared with release-desktop.yml): MAC_CSC_LINK, MAC_CSC_KEY_PASSWORD,
 # APPLE_API_KEY_P8, APPLE_API_KEY_ID, APPLE_API_ISSUER.
@@ -35,22 +40,30 @@ on:
       - 'colony-v*'
 
 permissions:
-  contents: write
+  contents: read
 
 concurrency:
   group: release-colony-${{ github.ref }}
   cancel-in-progress: false
 
+# Run the pnpm that pnpm/action-setup installs. If package.json pins another version, fail instead
+# of downloading that version.
+env:
+  pnpm_config_pm_on_fail: error
+
 jobs:
   mac:
-    name: Build, sign, notarize and publish
-    # The job imports the Developer ID certificate and notarization key before it runs the
-    # checked-out build: only a release tag or main may get them.
+    name: Build, sign and notarize
     if: github.ref_type == 'tag' || github.ref == 'refs/heads/main'
     runs-on: macos-15
     timeout-minutes: 60
+    environment: release-signing
+    outputs:
+      version: ${{ steps.version.outputs.version }}
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
 
       - name: Read version
         id: version
@@ -62,6 +75,30 @@ jobs:
             exit 1
           fi
           echo "version=${version}" >> "$GITHUB_OUTPUT"
+
+      # Everything that runs repository or dependency code happens here, before any key is on the machine.
+      - uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6.1.1
+        with:
+          version: 12.26.0
+
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+        with:
+          node-version-file: '.nvmrc'
+          cache: 'pnpm'
+
+      - name: Build the payments page the app bundles
+        run: |
+          pnpm install --frozen-lockfile
+          pnpm --filter @antseed/payments run build:web
+
+      - name: Build the app (not signed yet)
+        working-directory: apps/mac-worker
+        env:
+          REQUIRE_PAY_PAGE: '1'
+          UPDATES: '1'
+          BUILD_NUMBER: ${{ github.run_number }}
+          SIGN_LATER: '1'
+        run: scripts/build-app.sh
 
       - name: Import signing certificate
         env:
@@ -81,6 +118,8 @@ jobs:
           security unlock-keychain -p "$keychain_password" "$keychain"
           security import "$secrets_dir/cert.p12" -k "$keychain" -P "$MAC_CSC_KEY_PASSWORD" -T /usr/bin/codesign
           security set-key-partition-list -S apple-tool:,apple: -s -k "$keychain_password" "$keychain" >/dev/null
+          # Keep the existing search list after ours: one path per word.
+          # shellcheck disable=SC2046
           security list-keychains -d user -s "$keychain" $(security list-keychains -d user | tr -d '"')
           rm -f "$secrets_dir/cert.p12"
           identity=$(security find-identity -v -p codesigning "$keychain" | sed -nE 's/.*"(Developer ID Application: .*)"/\1/p' | head -n1)
@@ -97,50 +136,19 @@ jobs:
             echo "PROVISIONING_PROFILE=$secrets_dir/colony.provisionprofile" >> "$GITHUB_ENV"
           fi
 
-      - uses: pnpm/action-setup@b906affcce14559ad1aafd4ab0e942779e9f58b1 # v4
-        with:
-          version: 9.15.4
-
-      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
-        with:
-          node-version-file: '.nvmrc'
-          cache: 'pnpm'
-
-      - name: Build the payments page the app bundles
-        run: |
-          pnpm install --frozen-lockfile
-          pnpm --filter @antseed/payments run build:web
-
-      - name: Build, sign and notarize
+      - name: Sign and notarize
         working-directory: apps/mac-worker
         env:
-          REQUIRE_PAY_PAGE: '1'
-          UPDATES: '1'
           NOTARY_KEY_ID: ${{ secrets.APPLE_API_KEY_ID }}
           NOTARY_ISSUER: ${{ secrets.APPLE_API_ISSUER }}
-          BUILD_NUMBER: ${{ github.run_number }}
           DMG: '1'
-        run: scripts/build-app.sh
-
-      - name: Check Gatekeeper accepts it
-        working-directory: apps/mac-worker
-        run: |
-          set -euo pipefail
-          spctl --assess --type execute --verbose "build/Antseed Colony.app"
-          spctl --assess --type open --context context:primary-signature --verbose "build/Antseed-Colony-${{ steps.version.outputs.version }}.dmg"
-
-      - name: Upload the DMG as a workflow artifact
-        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
-        with:
-          name: antseed-colony-${{ steps.version.outputs.version }}
-          path: apps/mac-worker/build/Antseed-Colony-${{ steps.version.outputs.version }}.dmg
-          if-no-files-found: error
+        run: scripts/sign-app.sh
 
       - name: Sign the update and write the appcast
         if: github.ref_type == 'tag' || (github.event_name == 'workflow_dispatch' && inputs.dry_run == false)
         env:
           SPARKLE_ED_PRIVATE_KEY: ${{ secrets.SPARKLE_ED_PRIVATE_KEY }}
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_TOKEN: ${{ github.token }}
           VERSION: ${{ steps.version.outputs.version }}
           BUILD_NUMBER: ${{ github.run_number }}
         run: |
@@ -153,6 +161,7 @@ jobs:
           shasum -a 256 -c <<<"1a856d2a9edb8e628de88121d7be04cf0e2167f8641650b78fca00b14244cf27  $tools/Sparkle-2.10.1.tar.xz"
           tar -xf "$tools/Sparkle-2.10.1.tar.xz" -C "$tools" ./bin/sign_update
           key="$RUNNER_TEMP/signing/sparkle.key"
+          mkdir -p "$RUNNER_TEMP/signing"
           printf '%s' "$SPARKLE_ED_PRIVATE_KEY" > "$key"
           chmod 600 "$key"
           dmg="apps/mac-worker/build/Antseed-Colony-${VERSION}.dmg"
@@ -176,15 +185,51 @@ jobs:
           </rss>
           XML
 
-      - name: Publish GitHub release
-        if: github.ref_type == 'tag' || (github.event_name == 'workflow_dispatch' && inputs.dry_run == false)
+      - name: Remove signing material
+        if: always()
+        run: |
+          if [ -n "${SIGNING_KEYCHAIN:-}" ]; then security delete-keychain "$SIGNING_KEYCHAIN" || true; fi
+          rm -rf "$RUNNER_TEMP/signing"
+
+      - name: Check Gatekeeper accepts it
+        working-directory: apps/mac-worker
+        run: |
+          set -euo pipefail
+          spctl --assess --type execute --verbose "build/Antseed Colony.app"
+          spctl --assess --type open --context context:primary-signature --verbose "build/Antseed-Colony-${{ steps.version.outputs.version }}.dmg"
+
+      - name: Upload the DMG as a workflow artifact
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: antseed-colony-${{ steps.version.outputs.version }}
+          path: |
+            apps/mac-worker/build/Antseed-Colony-${{ steps.version.outputs.version }}.dmg
+            apps/mac-worker/build/appcast.xml
+          if-no-files-found: error
+
+  publish:
+    name: Publish GitHub release
+    needs: mac
+    if: github.ref_type == 'tag' || (github.event_name == 'workflow_dispatch' && inputs.dry_run == false)
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: antseed-colony-${{ needs.mac.outputs.version }}
+          path: build
+
+      - name: Publish the release and refresh colony-latest
         env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          VERSION: ${{ steps.version.outputs.version }}
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          VERSION: ${{ needs.mac.outputs.version }}
         run: |
           set -euo pipefail
           tag="colony-v${VERSION}"
-          dmg="apps/mac-worker/build/Antseed-Colony-${VERSION}.dmg"
+          dmg="build/Antseed-Colony-${VERSION}.dmg"
           notes="Antseed Colony ${VERSION}: serve a colony pool's encrypted requests on a local model and earn from them. Apple silicon, macOS 14 or later. Signed with Developer ID and notarized. Guide: https://antseed.com/docs/local-ai/mac"
           if gh release view "$tag" >/dev/null 2>&1; then
             gh release upload "$tag" "$dmg" --clobber
@@ -192,18 +237,11 @@ jobs:
             gh release create "$tag" "$dmg" --target "$GITHUB_SHA" --title "Antseed Colony ${VERSION}" --notes "$notes" --latest=false
           fi
           # The fixed links: the update feed installed apps check, and the website's download.
-          latest="apps/mac-worker/build/latest"
-          mkdir -p "$latest"
-          cp apps/mac-worker/build/appcast.xml "$latest/appcast.xml"
-          cp "$dmg" "$latest/Antseed-Colony.dmg"
+          mkdir -p build/latest
+          cp build/appcast.xml build/latest/appcast.xml
+          cp "$dmg" build/latest/Antseed-Colony.dmg
           if ! gh release view colony-latest >/dev/null 2>&1; then
             gh release create colony-latest --target "$GITHUB_SHA" --title "Antseed Colony (latest)" --prerelease --latest=false \
               --notes "Always the newest Antseed Colony: Antseed-Colony.dmg, and appcast.xml, the feed installed apps update from."
           fi
-          gh release upload colony-latest "$latest/appcast.xml" "$latest/Antseed-Colony.dmg" --clobber
-
-      - name: Remove signing material
-        if: always()
-        run: |
-          if [ -n "${SIGNING_KEYCHAIN:-}" ]; then security delete-keychain "$SIGNING_KEYCHAIN" || true; fi
-          rm -rf "$RUNNER_TEMP/signing"
+          gh release upload colony-latest build/latest/appcast.xml build/latest/Antseed-Colony.dmg --clobber
