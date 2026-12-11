@@ -44,6 +44,8 @@ On first run the worker creates its key in `~/.antseed-worker/key`. That key's a
 | `--rpc-url <url>` | RPC the worker checks each request's channel on (default: the chain's public RPC). Requests whose channel can't be checked are refused |
 | `--chain-id <id>` | `base-mainnet` (default), `base-sepolia` or `base-local` |
 | `--channels-address <address>` | Channels contract to read instead of the chain's default |
+| `--no-serve-free` | Refuse free requests. By default a [free pool](/docs/local-ai/run-a-pool#free-pools), one that prices a model at zero, gets this worker's answers for it in full, for nothing |
+| `--free-per-hour <n>` | Most free requests to serve an hour (default: no cap) |
 | `--stats` | Print this worker's earnings, as the pool estimated them, and exit |
 | `--link-payout <wallet>` | Sign a link of this worker's earnings to your wallet and print its code (needs `--pool-contract`; sends nothing) |
 | `--pool-contract <address>` | The pool's contract address, from its operator |
