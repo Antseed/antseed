@@ -17,6 +17,7 @@ let package = Package(
             name: "AntseedMacWorker",
             dependencies: [
                 .product(name: "P256K", package: "swift-secp256k1"),
+                .product(name: "libsecp256k1", package: "swift-secp256k1"),
                 .product(name: "CryptoSwift", package: "CryptoSwift"),
                 .product(name: "Sparkle", package: "Sparkle"),
             ],

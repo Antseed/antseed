@@ -58,6 +58,19 @@ final class InteropTests: XCTestCase {
         XCTAssertEqual(try WorkerE2E.decrypt(sealed, key: key).body, opened.body)
     }
 
+    func testLeavesARequestUnboundWhenItsSignatureRecoversNoKey() throws {
+        let body = #"{"model":"qwen2.5-0.5b","stream":true,"antseed_e2e":{"v":3,"recipients":[{"worker":"0x70997970C51812dc3A010C7d01b50e0d17dc79C8","epk":"BAQipAckWjR3Cu2Q2MG+u+jMLhzlzesEVp+jvzYZ79vBIYdeArfCM7Dx51+Uv6CpZq7chYTxuRWh0gBQCSE/AN0=","wk":"GFpYtMwHBQqCxQZqfl2V3KjUgkcgHa48jBxXi3GuPAroXgDuf4nK+QxwuCB1OPoy"}],"ct":"Ww31Q/JEqNwIRnQYgWzhH9ijbvEvF/dToy0HYoJBmVwGsbCpQ7XIlONcPZGMFQCkD2q25sba9wD+S05wmFFn06oLDm4zlJJ93TctEAC0o+rKFMIhcu7UUW3/M6GaeAli3nxBHQQ3YOJqt8Xn","buyer":"0x3C44CdDdB6a900fa2b585dd299e03d12FA4293BC","channel":"0xcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcd","exp":2000000000,"sig":"SIG"}}"#
+        let worker = "0x70997970C51812dc3A010C7d01b50e0d17dc79C8"
+        // Each parses as a compact signature, yet names no point on the curve (r = 5) or is all zeros.
+        let unrecoverable = ["0x" + String(repeating: "00", count: 31) + "05" + String(repeating: "00", count: 31) + "01" + "1b",
+                             "0x" + String(repeating: "00", count: 64) + "1c"]
+        for sig in unrecoverable {
+            let sealed = try WorkerE2E.inspectRequest(Data(body.replacingOccurrences(of: "SIG", with: sig).utf8), workerAddress: worker)
+            XCTAssertNil(sealed.buyer)
+            XCTAssertNil(sealed.binding)
+        }
+    }
+
     func testRefusesARequestSealedForAnotherRoute() throws {
         // sealRequest({ worker, buyer, route: { method: "POST", path: "/v1/embeddings" } }): the request AAD binds the route.
         let body = Data(#"{"model":"qwen2.5-0.5b","stream":true,"antseed_e2e":{"v":3,"recipients":[{"worker":"0x70997970C51812dc3A010C7d01b50e0d17dc79C8","epk":"BJzZmi9i+ByBefYlJab8VME3ilTtlnlUaeV4PqtyCN2KyCIBKTUn9rVFzDlwzGGN16kgBFH/gA+HE4vew8LzhHs=","wk":"llHtfWCg0x6mmFf9haibHpE3PFB1nx6LbYh2Kvuap1n+wdKK3DZWtdK6OO8b47PF"}],"ct":"jTIR/VLFJrmFrzSxIEo3qpqGSE7Cmo0Dgr8/abUrtvw/NDj29CI3J25MSl35gAbJD2twGUsuaZjM6yLRfJYjNHGDifpH79qwh1S95e9rZ6ojTgUJinbvongryfdGRzZOK6+7mtMvylGeRoq8","buyer":"0x3C44CdDdB6a900fa2b585dd299e03d12FA4293BC","channel":"0xcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcd","exp":2000000000,"sig":"0x332a2a3c8785dbfe08028ae06afb48640f2ed6ffd476a9910e57d39c4dfb79e174ed575240419e6af10896786c8a4ba5c7eaf6ea0974f7f52dbc71226491d72c1b"}}"#.utf8)

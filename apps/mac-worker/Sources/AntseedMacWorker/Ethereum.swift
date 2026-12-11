@@ -1,5 +1,6 @@
 import CryptoSwift
 import Foundation
+import libsecp256k1
 import P256K
 
 enum EthereumError: Error {
@@ -51,15 +52,25 @@ func ethereumAddress(uncompressedPublicKey key: Data) -> String {
     return Data(hash.suffix(20)).prefixedHex
 }
 
-/// Recover the signer address of a 65-byte (r ‖ s ‖ v) signature over a 32-byte digest.
+/// Recover the signer address of a 65-byte (r ‖ s ‖ v) signature over a 32-byte digest. Throws for
+/// a signature no key recovers from (one that parses yet names no curve point included): signatures
+/// come off the network, so this calls libsecp256k1 directly, as P256K's recovering initializer
+/// traps instead of throwing.
 func recoverAddress(digest: [UInt8], signature: Data) throws -> String {
-    guard signature.count == 65 else { throw EthereumError.invalidSignature }
+    guard digest.count == 32, signature.count == 65 else { throw EthereumError.invalidSignature }
     var v = Int32(signature[64])
     if v >= 27 { v -= 27 }
     guard v == 0 || v == 1 else { throw EthereumError.invalidSignature }
-    let recoverable = try P256K.Recovery.ECDSASignature(compactRepresentation: signature.prefix(64), recoveryId: v)
-    let key = P256K.Recovery.PublicKey(HashDigest(digest), signature: recoverable, format: .uncompressed)
-    return ethereumAddress(uncompressedPublicKey: key.dataRepresentation)
+    let context = P256K.Context.rawRepresentation
+    var recoverable = secp256k1_ecdsa_recoverable_signature()
+    var key = secp256k1_pubkey()
+    var serialized = [UInt8](repeating: 0, count: 65)
+    var length = serialized.count
+    guard secp256k1_ecdsa_recoverable_signature_parse_compact(context, &recoverable, [UInt8](signature.prefix(64)), v) == 1,
+          secp256k1_ecdsa_recover(context, &key, &recoverable, digest) == 1,
+          secp256k1_ec_pubkey_serialize(context, &serialized, &length, &key, P256K.Format.uncompressed.rawValue) == 1,
+          length == 65 else { throw EthereumError.invalidSignature }
+    return ethereumAddress(uncompressedPublicKey: Data(serialized))
 }
 
 /// The worker's Ethereum identity: its address receives payouts and signs pool messages.

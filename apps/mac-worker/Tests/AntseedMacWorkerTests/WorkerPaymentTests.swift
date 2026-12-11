@@ -52,6 +52,26 @@ final class WorkerPaymentTests: XCTestCase {
         }
     }
 
+    func testRefusesASignatureNoKeyRecoversFrom() throws {
+        let digest = [UInt8](repeating: 0x42, count: 32)
+        // r = 5 is no x coordinate on the curve: it parses, but recovery fails. It must throw, never trap.
+        let offCurve = try Data(hexString: String(repeating: "00", count: 31) + "05" + String(repeating: "00", count: 31) + "01" + "1b")
+        let zero = Data(repeating: 0, count: 64) + Data([0x1c])
+        for signature in [offCurve, zero] {
+            XCTAssertThrowsError(try recoverAddress(digest: digest, signature: signature))
+        }
+        XCTAssertThrowsError(try recoverAddress(digest: [UInt8](repeating: 0x42, count: 31), signature: offCurve))
+        // The same through a forwarded payment: refused as not the buyer's.
+        let bad = WorkerPayment.parse(["cumulativeAmount": "123456", "metadata": metadata, "signature": offCurve.prefixedHex])!
+        XCTAssertTrue(WorkerPayment.isContractSignature(bad.signature))
+        XCTAssertThrowsError(try WorkerPayment.attributed(bad, channel: channel, buyer: buyer, worker: worker, deposit: 1_000_000, chainId: 8453, channels: channels)) {
+            XCTAssertEqual($0 as? WorkerPayment.Failure, .notTheBuyer)
+        }
+        // A genuine one still recovers its signer.
+        let key = try EthereumKey(privateKey: Data(repeating: 0x11, count: 32))
+        XCTAssertEqual(try recoverAddress(digest: digest, signature: key.sign(digest: digest)), key.address)
+    }
+
     func testCountsAttributionOnlyAsFarAsThePoolCanStillPayIt() {
         // Prepaid headroom settled unattributed (1000 held): a one-unit advance redeems the worker's 18 from it.
         XCTAssertEqual(WorkerPayment.redeemable(attributed: 18, cumulative: 1_001, settled: 1_000, credited: 0, held: 1_000), 18)
