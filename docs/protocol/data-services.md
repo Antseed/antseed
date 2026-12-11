@@ -176,6 +176,7 @@ Health probes are off for data services: a call costs the seller money.
 - A description of a service (what its API offers and how to call it). Where one lives, if
   anywhere, is open; no path under `/v1/data/<service>/` is reserved for it.
 - Data services through the gateway (`/v1/data/` with an API key), and gateway console and desktop
-  screens for them.
+  screens for them. Until then the gateway's `/v1/models` never lists a data service, and
+  `/v1/models/<name>` answers `404 model_not_found` for one.
 - A price per operation, and the operation in the SpendingAuth metadata.
 - An API priced per session or after the call (x402 `upto`, MPP `session`).
