@@ -2542,6 +2542,37 @@ describe('BuyerPaymentManager', () => {
     expect(mux.sentSpendingAuths.length).toBe(1);
   });
 
+  it('handleNeedAuth refuses token fields on a data call without a billingUsage report as well, a bare cost or none', async () => {
+    const sellerPeerId = fakePeerId('seller-data-tokens-bare');
+    const channelId = await manager.authorizeSpending(sellerPeerId, mux, 10_000n, TEST_PRICING);
+    const unitModel = { version: 1 as const, components: [{ unit: 'completed_requests' as const, priceUsd: 0.05 }] };
+    const track = (requestId: string) => {
+      const captured = captureUnitBillingContext({
+        sellerPeerId, provider: 'api402', service: 'flights', serviceApiProtocol: 'http-402',
+        request: { requestId, method: 'GET', path: '/v1/data/flights/search', headers: {}, body: new Uint8Array() },
+      });
+      manager.trackRequestBilling(requestId, { context: captured.context, requestFacts: captured.requestFacts, estimatedCostUsdc: 50_000n, tokenPricing: { inputUsdPerMillion: 0, outputUsdPerMillion: 0 }, unitModel });
+    };
+    // A free answer (an error) has no ledger entry and no cost; its frame still carries token fields into the signed usage.
+    const needAuth = (requestId: string, fields: Record<string, string>) => ({
+      channelId, requestId, requiredCumulativeAmount: '1', currentAcceptedCumulative: '0', deposit: '5000000',
+      inputTokens: '0', outputTokens: '0', ...fields,
+    });
+    mux.sentSpendingAuths.length = 0;
+    for (const [requestId, fields] of [
+      ['req-bare-zero', { lastRequestCost: '0', inputTokens: '5' }],
+      ['req-bare-none', { outputTokens: '9' }],
+      ['req-bare-fresh', { lastRequestCost: '0', freshInputTokens: '7' }],
+    ] as const) {
+      track(requestId);
+      await manager.handleNeedAuth(sellerPeerId, needAuth(requestId, fields), mux);
+      expect(mux.sentSpendingAuths.length, requestId).toBe(0);
+    }
+    track('req-bare-clean');
+    await manager.handleNeedAuth(sellerPeerId, needAuth('req-bare-clean', { lastRequestCost: '0' }), mux);
+    expect(mux.sentSpendingAuths.length).toBe(1);
+  });
+
   it('handleNeedAuth rejects image billingUsage claiming more images than the buyer observed', async () => {
     const sellerPeerId = fakePeerId('seller-image-observed');
     const channelId = await manager.authorizeSpending(
