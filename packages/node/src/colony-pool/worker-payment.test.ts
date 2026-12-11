@@ -234,14 +234,17 @@ describe('worker payments', () => {
       ledger.served(channel, 9_000n);
       return ledger;
     };
+    // The worker admits each request at what its payment can still redeem, read with the settlement.
+    const admitRedeemable = (ledger: WorkerPaymentLedger, held: bigint) =>
+      ledger.admit(channel, redeemableAttribution(18_000n, 10_001n, { settled: 10_000n, credited: 0n, held }), 10_001n);
     // The pool settled the first auth crediting nothing but holds its 20,000 unattributed: nothing is short, and the newer auth pays both.
     const held = ledgerFor();
     expect(held.reconcile(channel, 10_000n, 0n, 20_000n)).toBe(false);
-    held.admit(channel, 18_000n, 10_001n);
+    admitRedeemable(held, 20_000n);
     // Holding nothing, the newer auth redeems only its one-unit advance: the answers are owed again.
     const none = ledgerFor();
     expect(none.reconcile(channel, 10_000n, 0n, 0n)).toBe(true);
-    expect(() => none.admit(channel, 18_000n, 10_001n)).toThrow(/unpaid/);
+    expect(() => admitRedeemable(none, 0n)).toThrow(/unpaid/);
   });
 
   it('counts a payment at the reserve ceiling, at the settled amount, as paid from what the pool holds until close', () => {
@@ -259,7 +262,14 @@ describe('worker payments', () => {
     expect(redeemableAttribution(18_000n, 1_000n, { settled: 1_000n, credited: 0n, held: 20_000n })).toBe(18_000n);
     // Holding less than it names: short, and the rest is owed again.
     expect(ledger.reconcile(channel, 1_000n, 0n, 9_000n)).toBe(true);
-    expect(() => ledger.admit(channel, 18_000n, 1_000n)).toThrow(/unpaid/);
+    expect(() => ledger.admit(channel, redeemableAttribution(18_000n, 1_000n, { settled: 1_000n, credited: 0n, held: 9_000n }), 1_000n)).toThrow(/unpaid/);
+  });
+
+  it('counts a payment the channel already settled past only as far as the pool credited it', () => {
+    // Nothing can submit it any more, so neither the held value nor its amount pays more.
+    expect(redeemableAttribution(18_000n, 900n, { settled: 1_000n, credited: 5_000n, held: 20_000n })).toBe(5_000n);
+    // Ahead of the settlement: its advance and the held value both pay it.
+    expect(redeemableAttribution(18_000n, 1_100n, { settled: 1_000n, credited: 5_000n, held: 2_000n })).toBe(7_100n);
   });
 
   it('keeps an older same-amount settlement from refusing a buyer whose newer auth attributes more', () => {

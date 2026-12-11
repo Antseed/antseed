@@ -113,6 +113,7 @@ export function isContractSignature(signature: string): boolean {
  * settled but unattributed: AntseedColonyPool pays a worker's attribution from
  * a settlement's new delta first, then from that held value, so attribution
  * beyond what it already credited plus both of those is credit nothing funds.
+ * A payment below the settled amount can no longer be submitted at all.
  * The held value is shared by the channel's workers: one may draw it first, and
  * then `WorkerPaymentLedger.reconcile` owes the rest again. The Mac worker
  * implements the same rule (WorkerPayment.redeemable).
@@ -122,8 +123,11 @@ export function redeemableAttribution(
   cumulative: bigint,
   credit: { settled: bigint; credited: bigint; held?: bigint },
 ): bigint {
-  const unsettled = cumulative > credit.settled ? cumulative - credit.settled : 0n;
-  const cap = credit.credited + unsettled + (credit.held ?? 0n);
+  // Below the settled amount nothing can submit the payment any more; at it,
+  // only a close or top-up, which pays it from the held value alone.
+  const cap = cumulative < credit.settled
+    ? credit.credited
+    : credit.credited + (cumulative - credit.settled) + (credit.held ?? 0n);
   return attributed < cap ? attributed : cap;
 }
 

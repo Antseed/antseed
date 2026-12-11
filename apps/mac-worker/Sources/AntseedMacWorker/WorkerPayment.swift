@@ -115,10 +115,12 @@ enum WorkerPayment {
     /// attribution from a settlement's new delta first, then from that held value, so attribution
     /// beyond what it already credited plus both is credit nothing funds. The held value is shared by
     /// the channel's workers: one may draw it first, and then `WorkerPaymentLedger.reconcile` owes the
-    /// rest again. The node worker's redeemableAttribution.
+    /// rest again. A payment below the settled amount can no longer be submitted at all. The node
+    /// worker's redeemableAttribution.
     static func redeemable(attributed: UInt64, cumulative: UInt64, settled: UInt64, credited: UInt64, held: UInt64) -> UInt64 {
-        let unsettled = cumulative > settled ? cumulative - settled : 0
-        let (partial, overflow) = credited.addingReportingOverflow(unsettled)
+        // At the settled amount only a close or top-up can submit it, paying it from the held value alone.
+        guard cumulative >= settled else { return min(attributed, credited) }
+        let (partial, overflow) = credited.addingReportingOverflow(cumulative - settled)
         let (cap, overflow2) = partial.addingReportingOverflow(held)
         return overflow || overflow2 ? attributed : min(attributed, cap)
     }
