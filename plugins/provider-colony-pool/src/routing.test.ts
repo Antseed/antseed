@@ -4,7 +4,7 @@ import { join } from 'node:path';
 import { Wallet } from 'ethers';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import WebSocket from 'ws';
-import { ProxyMux, type SerializedHttpRequest } from '@antseed/node';
+import { ANTSEED_STREAMING_RESPONSE_HEADER, ProxyMux, type SerializedHttpRequest } from '@antseed/node';
 import { decodeFrame } from '@antseed/protocol/framing';
 import {
   WORKER_ASSIGN_PATH,
@@ -114,6 +114,8 @@ type Behavior =
   | { acceptThenAnswerAfterMs: number }
   /** Takes the request and answers it in full with this HTTP status. */
   | { answerStatus: number }
+  /** Answers in full (or as SSE, with `stream`) under these response headers. */
+  | { answerHeaders: Record<string, string>; stream?: boolean }
   /** Streams `chunks` SSE events `gapMs` apart. */
   | { streamChunks: number; gapMs: number }
   /** Starts an SSE answer at once, and finishes it when `release` resolves. */
@@ -207,6 +209,12 @@ class ScriptedWorker {
     }
     if (behavior === 'accept-then-hang') return;
     if (behavior === 'accept-then-fail') return send({ t: 'response-error', id, message: 'Local model timed out' });
+    if ('answerHeaders' in behavior) {
+      send({ t: 'response-start', id, status: 200, headers: behavior.answerHeaders });
+      send({ t: 'response-chunk', id, data: encodeBody(behavior.stream ? new TextEncoder().encode('data: {"seq":0}\n\n') : enc({ answer: this.address })) });
+      send({ t: 'response-end', id });
+      return;
+    }
     if ('answerStatus' in behavior) {
       send({ t: 'response-start', id, status: behavior.answerStatus, headers: { 'content-type': 'application/json' } });
       send({ t: 'response-chunk', id, data: encodeBody(enc({ error: { message: `status ${behavior.answerStatus}` } })) });
@@ -314,6 +322,22 @@ describe('routing, failover and ranking in the pool', () => {
     expect(hung.requests).toHaveLength(1);
     expect((await provider.handleRequest(await requestFor(healthy))).statusCode).toBe(200);
     expect(summary(healthy).reliability).toBe(1);
+  });
+
+  it('relays only a worker\'s content type, so its headers never change how an answer is framed', async () => {
+    await setup();
+    // A buffered answer claiming to be a stream start, with transport headers of its own.
+    const spoofed = { 'Content-Type': 'application/json', [ANTSEED_STREAMING_RESPONSE_HEADER]: '1', 'content-length': '3', 'transfer-encoding': 'chunked', 'x-antseed-provider': 'other' };
+    const buffered = await connect({ answerHeaders: spoofed });
+    const response = await provider.handleRequest(await requestFor(buffered));
+    expect(response.statusCode).toBe(200);
+    expect(response.headers).toEqual({ 'content-type': 'application/json' });
+    expect(JSON.parse(dec(response.body))).toEqual({ answer: buffered.address });
+    // A streamed answer carries the marker because the provider streams it, not because the worker said so.
+    buffered.behavior = { answerHeaders: { ...spoofed, 'Content-Type': 'text/event-stream', [ANTSEED_STREAMING_RESPONSE_HEADER]: '0' }, stream: true };
+    let started: Record<string, string> = {};
+    await provider.handleRequestStream(await requestFor(buffered, 'req-2'), { onResponseStart: (start) => { started = start.headers; }, onResponseChunk: () => {} });
+    expect(started).toEqual({ 'content-type': 'text/event-stream', [ANTSEED_STREAMING_RESPONSE_HEADER]: '1' });
   });
 
   it('gives a worker a short deadline to pick a request up, and the full one to answer', async () => {

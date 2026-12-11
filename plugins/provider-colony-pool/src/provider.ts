@@ -361,7 +361,10 @@ export class ColonyPoolProvider implements Provider {
             worker = address;
             dispatchId = id;
           },
-          onStart: (statusCode, headers) => {
+          onStart: (statusCode, workerHeaders) => {
+            // Only the worker's content type is passed on: its other headers, Antseed's transport markers among
+            // them, must not change how the seller frames the answer or how the buyer reads it.
+            const headers = workerResponseHeaders(workerHeaders);
             start = { statusCode, headers };
             streamCallbacks = (headers['content-type'] ?? '').includes('text/event-stream') ? callbacks : null;
             streamCallbacks?.onResponseStart({ ...response(), headers: { ...headers, [ANTSEED_STREAMING_RESPONSE_HEADER]: '1' } });
@@ -407,4 +410,10 @@ export class ColonyPoolProvider implements Provider {
       }
     });
   }
+}
+
+/** The headers of a worker's answer the seller relays: its content type, and nothing else it sent. */
+function workerResponseHeaders(headers: Record<string, string>): Record<string, string> {
+  const contentType = Object.entries(headers).find(([name]) => name.toLowerCase() === 'content-type')?.[1];
+  return contentType ? { 'content-type': contentType } : {};
 }
