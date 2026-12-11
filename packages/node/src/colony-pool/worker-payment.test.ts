@@ -208,8 +208,8 @@ describe('worker payments', () => {
     ledger.admit(channel, 0n);
     ledger.served(channel, 9_000n);
     ledger.admit(channel, 9_000n, 10_000n);
-    // Not settled that far yet: nothing to judge.
-    expect(ledger.reconcile(channel, 5_000n, 0n)).toBe(false);
+    // Not settled that far yet, and what did settle is held for its tail: it can still pay in full.
+    expect(ledger.reconcile(channel, 5_000n, 0n, 5_000n)).toBe(false);
     // Settled past it and credited in full: done with that payment.
     expect(ledger.reconcile(channel, 10_000n, 9_000n)).toBe(false);
     ledger.served(channel, 9_000n);
@@ -265,6 +265,29 @@ describe('worker payments', () => {
     expect(() => ledger.admit(channel, redeemableAttribution(18_000n, 1_000n, { settled: 1_000n, credited: 0n, held: 9_000n }), 1_000n)).toThrow(/unpaid/);
   });
 
+  it('owes again what a payment ahead of the settlement can no longer redeem once another worker draws the held value', () => {
+    // WorkerPaymentTests.swift runs the same sequence.
+    const ledger = new WorkerPaymentLedger();
+    // The pool settled 100,000 and holds all of it unattributed; this worker was credited nothing.
+    ledger.admit(channel, 0n, 100_000n);
+    ledger.served(channel, 9_000n);
+    ledger.admit(channel, 0n, 100_000n);
+    ledger.served(channel, 9_000n);
+    // A payment 10 ahead attributes 18,000 to this worker: the held value funds it, so both answers are paid.
+    const signed = { settled: 100_000n, credited: 0n, held: 100_000n };
+    expect(ledger.reconcile(channel, signed.settled, signed.credited, signed.held)).toBe(false);
+    ledger.admit(channel, redeemableAttribution(18_000n, 100_010n, signed), 100_010n);
+    ledger.served(channel, 9_000n);
+    // The pool settles 1 more for another worker's tail, which draws all the held value: that payment
+    // can now redeem only 9, though it is still ahead of the settlement.
+    const drawn = { settled: 100_001n, credited: 0n, held: 0n };
+    expect(ledger.reconcile(channel, drawn.settled, drawn.credited, drawn.held)).toBe(true);
+    // The earlier answers are owed again: with the third unpaid, no fourth runs.
+    expect(() => ledger.admit(channel, redeemableAttribution(18_000n, 100_010n, drawn), 100_010n)).toThrow(/2 unpaid/);
+    // A payment that covers all three serves again.
+    ledger.admit(channel, 27_000n, 127_001n);
+  });
+
   it('computes redeemable credit from the same vectors as the Mac worker', () => {
     // [attributed, cumulative, settled, credited, held, redeemable]: WorkerPaymentTests.swift has the same table.
     const vectors: Array<[bigint, bigint, bigint, bigint, bigint, bigint]> = [
@@ -274,6 +297,7 @@ describe('worker payments', () => {
       [18000n, 900n, 1000n, 5000n, 20000n, 5000n],
       [18000n, 1100n, 1000n, 5000n, 2000n, 7100n],
       [3000n, 2000n, 1000n, 1000n, 0n, 2000n],
+      [18000n, 100010n, 100001n, 0n, 0n, 9n],
     ];
     for (const [attributed, cumulative, settled, credited, held, redeemable] of vectors) {
       expect(redeemableAttribution(attributed, cumulative, { settled, credited, held })).toBe(redeemable);

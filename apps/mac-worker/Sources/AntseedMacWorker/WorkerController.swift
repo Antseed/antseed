@@ -899,9 +899,10 @@ final class WorkerController: ObservableObject {
     /// settlement check. The pool contract pays a worker from what a later settlement
     /// adds to the channel, then from what earlier settlements left unattributed, so
     /// attribution beyond what it already paid this Mac plus those two is credit
-    /// nothing funds. Read with the settlement (one block): once the channel settled past a payment the buyer
-    /// showed this Mac yet credited it less, the answers that payment covered are
-    /// owed again (WorkerPaymentLedger.reconcile). When
+    /// nothing funds. Read with the settlement (one block): once a payment the buyer
+    /// showed this Mac can no longer be paid in full (the channel settled past it
+    /// crediting less, or another worker drew the held value it counted on), the
+    /// answers it covered are owed again (WorkerPaymentLedger.reconcile). When
     /// the read fails it returns nil and the request is refused (retryable):
     /// attribution the pool may never pay must not clear this Mac's unpaid
     /// answers. A pool that is no contract (a seller paying workers from its own
@@ -918,7 +919,7 @@ final class WorkerController: ObservableObject {
         }
         guard let credit = read else { return paid }
         if payments.reconcile(channel: channel, settled: credit.settled, credited: credit.credited, held: credit.held) {
-            log("a settlement on channel \(channel.prefix(18))… credited this Mac less than the buyer signed; those answers are owed again")
+            log("the pool can pay this Mac less on channel \(channel.prefix(18))… than the buyer signed; those answers are owed again")
         }
         return (WorkerPayment.redeemable(attributed: paid.attributed, cumulative: paid.cumulative,
                                          settled: credit.settled, credited: credit.credited, held: credit.held), paid.cumulative)

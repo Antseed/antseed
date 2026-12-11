@@ -658,10 +658,11 @@ export class PoolWorker {
    * The pool contract pays a worker from what a later settlement adds to the
    * channel, then from what earlier settlements left unattributed, so
    * attribution beyond what it already paid this worker plus those two is
-   * credit nothing funds. Read with the settlement (one block): once the
-   * channel settled past a payment the buyer showed
-   * this worker yet credited it less, the answers that payment covered are owed
-   * again (WorkerPaymentLedger.reconcile). When the read fails the request is refused (retryable):
+   * credit nothing funds. Read with the settlement (one block): once a payment
+   * the buyer showed this worker can no longer be paid in full (the channel
+   * settled past it crediting less, or another worker drew the held value it
+   * counted on), the answers it covered are owed again
+   * (WorkerPaymentLedger.reconcile). When the read fails the request is refused (retryable):
    * attribution the pool may never pay must not clear this worker's unpaid
    * answers. Without a reader, or when the pool is no contract (a seller paying
    * workers from its own address), there is nothing on-chain to check and the
@@ -680,7 +681,7 @@ export class PoolWorker {
     }
     if (!credit) return paid;
     if (this.payments.reconcile(channel, credit.settled, credit.credited, credit.held ?? 0n)) {
-      this.log(`a settlement on channel ${channel.slice(0, 18)}… credited this worker less than the buyer signed; those answers are owed again`);
+      this.log(`the pool can pay this worker less on channel ${channel.slice(0, 18)}… than the buyer signed; those answers are owed again`);
     }
     return { attributed: redeemableAttribution(paid.attributed, paid.cumulative, credit), cumulative: paid.cumulative };
   }

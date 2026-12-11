@@ -243,8 +243,8 @@ final class WorkerPaymentTests: XCTestCase {
         XCTAssertNil(ledger.admit(channel: channel, attributed: 0))
         ledger.served(channel: channel, cost: 9_000)
         XCTAssertNil(ledger.admit(channel: channel, attributed: 9_000, cumulative: 10_000))
-        // Not settled that far yet: nothing to judge.
-        XCTAssertFalse(ledger.reconcile(channel: channel, settled: 5_000, credited: 0))
+        // Not settled that far yet, and what did settle is held for its tail: it can still pay in full.
+        XCTAssertFalse(ledger.reconcile(channel: channel, settled: 5_000, credited: 0, held: 5_000))
         // Settled past it and credited in full: done with that payment.
         XCTAssertFalse(ledger.reconcile(channel: channel, settled: 10_000, credited: 9_000))
         ledger.served(channel: channel, cost: 9_000)
@@ -275,6 +275,31 @@ final class WorkerPaymentTests: XCTestCase {
         XCTAssertNotNil(ledger.admit(channel: channel, attributed: redeemable, cumulative: 1_000))
     }
 
+    @MainActor
+    func testOwesAgainWhatAPaymentAheadOfTheSettlementCanNoLongerRedeemOnceAnotherWorkerDrawsTheHeldValue() {
+        // worker-payment.test.ts runs the same sequence.
+        let ledger = WorkerPaymentLedger()
+        // The pool settled 100,000 and holds all of it unattributed; this worker was credited nothing.
+        XCTAssertNil(ledger.admit(channel: channel, attributed: 0, cumulative: 100_000))
+        ledger.served(channel: channel, cost: 9_000)
+        XCTAssertNil(ledger.admit(channel: channel, attributed: 0, cumulative: 100_000))
+        ledger.served(channel: channel, cost: 9_000)
+        // A payment 10 ahead attributes 18,000 to this worker: the held value funds it, so both answers are paid.
+        XCTAssertFalse(ledger.reconcile(channel: channel, settled: 100_000, credited: 0, held: 100_000))
+        let funded = WorkerPayment.redeemable(attributed: 18_000, cumulative: 100_010, settled: 100_000, credited: 0, held: 100_000)
+        XCTAssertNil(ledger.admit(channel: channel, attributed: funded, cumulative: 100_010))
+        ledger.served(channel: channel, cost: 9_000)
+        // The pool settles 1 more for another worker's tail, which draws all the held value: that payment
+        // can now redeem only 9, though it is still ahead of the settlement.
+        XCTAssertTrue(ledger.reconcile(channel: channel, settled: 100_001, credited: 0, held: 0))
+        // The earlier answers are owed again: with the third unpaid, no fourth runs.
+        let drawn = WorkerPayment.redeemable(attributed: 18_000, cumulative: 100_010, settled: 100_001, credited: 0, held: 0)
+        XCTAssertEqual(ledger.admit(channel: channel, attributed: drawn, cumulative: 100_010),
+                       "Payment for this worker's earlier answers on this channel has not arrived (2 unpaid); retry once it is signed")
+        // A payment that covers all three serves again.
+        XCTAssertNil(ledger.admit(channel: channel, attributed: 27_000, cumulative: 127_001))
+    }
+
     func testComputesRedeemableCreditFromTheSameVectorsAsTheNodeWorker() {
         // (attributed, cumulative, settled, credited, held, redeemable): worker-payment.test.ts has the same table.
         let vectors: [(UInt64, UInt64, UInt64, UInt64, UInt64, UInt64)] = [
@@ -284,6 +309,7 @@ final class WorkerPaymentTests: XCTestCase {
             (18000, 900, 1000, 5000, 20000, 5000),
             (18000, 1100, 1000, 5000, 2000, 7100),
             (3000, 2000, 1000, 1000, 0, 2000),
+            (18000, 100010, 100001, 0, 0, 9),
         ]
         for (attributed, cumulative, settled, credited, held, redeemable) in vectors {
             XCTAssertEqual(WorkerPayment.redeemable(attributed: attributed, cumulative: cumulative, settled: settled, credited: credited, held: held), redeemable)

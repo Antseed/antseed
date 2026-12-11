@@ -335,11 +335,13 @@ export class WorkerPaymentLedger {
 
   /**
    * Compare what the buyer signed to this worker on `channel` with what the
-   * pool contract credited it there (`credited`), now that the channel settled
-   * up to `settled` and holds `held` of it unattributed. A payment settled past
-   * but credited short counts only as far as the contract can still pay it (see
-   * redeemableAttribution): what it credited, plus what each newer payment adds
-   * beyond the settlement and the held value. Answers it no longer covers are
+   * pool contract can still pay it there, now that the channel settled up to
+   * `settled`, credited this worker `credited` and holds `held` of it
+   * unattributed. Each payment counts only as far as the contract can still pay
+   * it (redeemableAttribution): what it credited, plus what the payment adds
+   * beyond the settlement and the held value. That holds for payments the
+   * channel has yet to settle too: the held value is shared, so another
+   * worker's tail can draw it first. Answers no payment covers any more are
    * owed again, so the buyer gets no further work until a later payment, or a
    * later settlement, pays for them. That is no misconduct: the pool may have
    * settled an older auth at the same amount, and the contract pays what a
@@ -348,16 +350,17 @@ export class WorkerPaymentLedger {
   reconcile(channel: string, settled: bigint, credited: bigint, held = 0n): boolean {
     const account = this.accounts.get(channel.toLowerCase());
     if (!account) return false;
-    // A payment at exactly the settled amount (a tail at the reserve ceiling, where the buyer
-    // can't advance) is paid from the held value at the channel's close or top-up: it is short
-    // only past that, and is kept until a settlement moves past it.
+    const credit = { settled, credited, held };
     const short = account.checkpoints.some(([cumulative, attributed]) =>
-      cumulative < settled ? attributed > credited : cumulative === settled && attributed > credited + held);
+      redeemableAttribution(attributed, cumulative, credit) < attributed);
+    // A payment at exactly the settled amount (a tail at the reserve ceiling, where the buyer
+    // can't advance) is paid from the held value at the channel's close or top-up, so it is
+    // kept until a settlement moves past it.
     account.checkpoints = account.checkpoints.filter(([cumulative]) => cumulative >= settled);
     if (short) {
       let redeemable = credited;
       for (const [cumulative, attributed] of account.checkpoints) {
-        const counted = redeemableAttribution(attributed, cumulative, { settled, credited, held });
+        const counted = redeemableAttribution(attributed, cumulative, credit);
         if (counted > redeemable) redeemable = counted;
       }
       if (redeemable < account.paid) {

@@ -369,33 +369,31 @@ final class WorkerPaymentLedger {
     }
 
     /// Compare what the buyer signed to this worker on `channel` with what the pool
-    /// contract credited it there, now that the channel settled up to `settled` and
-    /// holds `held` of it unattributed. A payment settled past but credited short
+    /// contract can still pay it there, now that the channel settled up to `settled`,
+    /// credited this worker `credited` and holds `held` of it unattributed. Each payment
     /// counts only as far as the contract can still pay it (WorkerPayment.redeemable):
-    /// what it credited, plus what each newer payment adds beyond the settlement and
-    /// the held value. Answers it no longer covers are owed again, so the buyer gets
-    /// no further work until a later payment, or a later settlement, pays for them.
-    /// That is no misconduct: the pool may have settled an older auth at the same
-    /// amount, and the contract pays what a settlement could not cover from the next
-    /// one. Returns whether any was short.
+    /// what it credited, plus what the payment adds beyond the settlement and the held
+    /// value. That holds for payments the channel has yet to settle too: the held value
+    /// is shared, so another worker's tail can draw it first. Answers no payment covers
+    /// any more are owed again, so the buyer gets no further work until a later payment,
+    /// or a later settlement, pays for them. That is no misconduct: the pool may have
+    /// settled an older auth at the same amount, and the contract pays what a settlement
+    /// could not cover from the next one. Returns whether any was short.
     @discardableResult
     func reconcile(channel: String, settled: UInt64, credited: UInt64, held: UInt64 = 0) -> Bool {
         let key = channel.lowercased()
         guard var account = accounts[key] else { return false }
-        // A payment at exactly the settled amount (a tail at the reserve ceiling, where the buyer
-        // can't advance) is paid from the held value at the channel's close or top-up: it is short
-        // only past that, and is kept until a settlement moves past it.
-        let (withHeld, overflow) = credited.addingReportingOverflow(held)
-        let short = account.checkpoints.contains {
-            $0.cumulative < settled ? $0.attributed > credited : $0.cumulative == settled && !overflow && $0.attributed > withHeld
+        func counted(_ checkpoint: Checkpoint) -> UInt64 {
+            WorkerPayment.redeemable(attributed: checkpoint.attributed, cumulative: checkpoint.cumulative,
+                                     settled: settled, credited: credited, held: held)
         }
+        let short = account.checkpoints.contains { counted($0) < $0.attributed }
+        // A payment at exactly the settled amount (a tail at the reserve ceiling, where the buyer
+        // can't advance) is paid from the held value at the channel's close or top-up, so it is
+        // kept until a settlement moves past it.
         account.checkpoints.removeAll { $0.cumulative < settled }
         if short {
-            var redeemable = credited
-            for checkpoint in account.checkpoints {
-                redeemable = max(redeemable, WorkerPayment.redeemable(attributed: checkpoint.attributed, cumulative: checkpoint.cumulative,
-                                                                      settled: settled, credited: credited, held: held))
-            }
+            let redeemable = account.checkpoints.map(counted).reduce(credited, max)
             if redeemable < account.paid {
                 account.paid = redeemable
                 // Answers counted paid beyond it are owed again, ahead of the rest.

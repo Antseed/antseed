@@ -628,11 +628,13 @@ workers serve requests it never pays for.
   ceiling) can be submitted only by a close or a top-up, which pays it from
   the held value alone; one below the settled amount can't be submitted at
   all and counts only as far as the pool credited it. The held value is
-  shared by the channel's workers, so one may draw it first. Once the channel
-  settled past a payment the buyer showed the worker yet credited it less,
-  that payment counts only as far as the contract can still pay it, and the
-  answers it no longer covers are owed again: the buyer gets no further work
-  there until a later payment, or a later settlement, pays for them. No buyer
+  shared by the channel's workers, so one may draw it first. On each request
+  the worker rechecks every payment it was shown since the last settlement it
+  saw: once one can no longer be paid in full (the channel settled past it
+  crediting less, or another worker drew the held value it counted on while it
+  is still ahead of the settlement), it counts only as far as the contract can
+  still pay it, and the answers it no longer covers are owed again: the buyer
+  gets no further work there until a later payment, or a later settlement, pays for them. No buyer
   is refused for it: the pool may have settled an older auth at the same
   amount just before a newer one arrived, and the contract pays what a
   settlement could not cover from the next one. The seller's checks above
