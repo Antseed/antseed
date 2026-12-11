@@ -15,7 +15,7 @@ import { assertSelectedWallet, registerRoutes } from './routes.js';
 import { BrowserSigning } from './browser-signer.js';
 import { getAddress, ZeroAddress, id as eventId } from 'ethers';
 import { ViewCache } from './view-cache.js';
-import { privateJsonFile } from './private-state.js';
+import { privateJsonFile, updatePrivateJson } from './private-state.js';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 
@@ -63,6 +63,22 @@ export interface AntsServer {
 
 /** An EVM address as the dashboard's state files hold it. */
 const ADDRESS_PATTERN = /^0x[0-9a-fA-F]{40}$/;
+
+/** The linked colony pools a saved file lists (lowercase), leaving out anything malformed. */
+function savedColonyPools(saved: unknown): string[] {
+  if (!Array.isArray(saved)) return [];
+  return [...new Set(saved.filter((address): address is string => typeof address === 'string' && ADDRESS_PATTERN.test(address)).map((address) => address.toLowerCase()))];
+}
+
+/** The linked Macs per pool a saved file lists (lowercase), leaving out anything malformed. */
+function savedColonyPoolWorkers(saved: unknown): Record<string, string[]> {
+  if (!saved || typeof saved !== 'object' || Array.isArray(saved)) return {};
+  const workers: Record<string, string[]> = {};
+  for (const [pool, linked] of Object.entries(saved as Record<string, unknown>)) {
+    if (ADDRESS_PATTERN.test(pool)) workers[pool.toLowerCase()] = savedColonyPools(linked);
+  }
+  return workers;
+}
 
 async function readCryptoOverrides(configPath: string): Promise<Record<string, unknown>> {
   try {
@@ -152,25 +168,33 @@ export async function createAntsServer(options: AntsServerOptions): Promise<Ants
   const colonyPoolsPath = path.join(dataDir, 'ants-activity', `${statePrefix}-colony-pools.json`);
   const configuredPools = new Set((context.chain.colonyPoolAddresses ?? []).map((address) => address.toLowerCase()));
   try {
-    const saved = JSON.parse(await readFile(colonyPoolsPath, 'utf8')) as unknown;
-    const linked = Array.isArray(saved) ? saved.filter((address): address is string => typeof address === 'string' && ADDRESS_PATTERN.test(address)) : [];
+    const linked = savedColonyPools(JSON.parse(await readFile(colonyPoolsPath, 'utf8')));
     if (linked.length > 0) context.chain.colonyPoolAddresses = [...(context.chain.colonyPoolAddresses ?? []), ...linked];
   } catch (error) { if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw new Error('Could not read the linked colony pools. Preserve the file and resolve the error before continuing.', { cause: error }); }
-  // Queued: overlapping saves (two forgets, say) must land in order, or an older list could bring a forgotten pool back.
-  const saveColonyPools = privateJsonFile<string[]>(colonyPoolsPath);
-  context.saveColonyPools = (addresses) => saveColonyPools(addresses.filter((address) => !configuredPools.has(address)));
+  // Each link or forget changes what is on disk (one at a time per file), never writes this session's whole list:
+  // another session of the same member and workspace shares the file, and its links must survive this one's saves.
+  context.saveColonyPool = async (change) => {
+    await updatePrivateJson(colonyPoolsPath, (saved) => {
+      const pools = savedColonyPools(saved);
+      if ('remove' in change) return pools.filter((pool) => pool !== change.remove);
+      return configuredPools.has(change.add) || pools.includes(change.add) ? pools : [...pools, change.add];
+    });
+  };
   // The Macs linked here, per pool: their ANTS from before the link stay theirs, claimed to this wallet with claimAntsFor.
   const colonyWorkersPath = path.join(dataDir, 'ants-activity', `${statePrefix}-colony-pool-workers.json`);
   try {
-    const saved = JSON.parse(await readFile(colonyWorkersPath, 'utf8')) as unknown;
-    if (saved && typeof saved === 'object' && !Array.isArray(saved)) {
-      for (const [pool, workers] of Object.entries(saved as Record<string, unknown>)) {
-        if (!ADDRESS_PATTERN.test(pool) || !Array.isArray(workers)) continue;
-        for (const worker of workers) if (typeof worker === 'string' && ADDRESS_PATTERN.test(worker)) await context.rememberColonyPoolWorker(pool, worker);
-      }
-    }
+    const saved = savedColonyPoolWorkers(JSON.parse(await readFile(colonyWorkersPath, 'utf8')));
+    for (const [pool, workers] of Object.entries(saved)) for (const worker of workers) await context.rememberColonyPoolWorker(pool, worker);
   } catch (error) { if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw new Error('Could not read the linked Macs. Preserve the file and resolve the error before continuing.', { cause: error }); }
-  context.saveColonyPoolWorkers = privateJsonFile<Record<string, string[]>>(colonyWorkersPath);
+  // Like the pools: add this Mac to what is on disk.
+  context.saveColonyPoolWorker = async (pool, worker) => {
+    await updatePrivateJson(colonyWorkersPath, (saved) => {
+      const workers = savedColonyPoolWorkers(saved);
+      const linked = workers[pool] ?? [];
+      if (!linked.includes(worker)) workers[pool] = [...linked, worker];
+      return workers;
+    });
+  };
 
   const views = new ViewCache();
   const historyPath = path.join(dataDir, 'ants-activity', `${statePrefix}-positions.json`);

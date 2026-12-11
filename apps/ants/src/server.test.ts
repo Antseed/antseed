@@ -473,6 +473,29 @@ it('keeps both of two overlapping forgets after a restart', async () => {
   expect(restarted.context.colonyPoolAddresses()).toEqual([kept.toLowerCase()]);
 });
 
+it('keeps the pools and Macs each of two sessions sharing one state file linked, and a forget in either', async () => {
+  vi.spyOn(AntsContext.prototype, 'selectRpc').mockResolvedValue();
+  const dataDir = await mkdtemp(path.join(tmpdir(), 'ants-colony-pools-shared-test-'));
+  directories.push(dataDir);
+  const [fromA, fromB, forgotten] = [Wallet.createRandom().address, Wallet.createRandom().address, Wallet.createRandom().address];
+  const [macA, macB] = [Wallet.createRandom().address, Wallet.createRandom().address];
+  // Two sign-in sessions of one member and workspace: the same state key, so the same files.
+  const options = () => ({ port: 0, dataDir, address: Wallet.createRandom().address, stateKey: 'console-m_1-ws_1', chain: { chainId: 'base-local' as const, evmChainId: 31337, rpcUrl: 'http://127.0.0.1:1', fallbackRpcUrls: [], explorerApiUrl: '' } });
+  const a = await createAntsServer(options());
+  const b = await createAntsServer(options());
+  servers.push(a, b);
+  await a.context.rememberColonyPool(forgotten);
+  await Promise.all([a.context.rememberColonyPool(fromA), b.context.rememberColonyPool(fromB)]);
+  await Promise.all([a.context.rememberColonyPoolWorker(fromA, macA), b.context.rememberColonyPoolWorker(fromA, macB)]);
+  // B never saw `forgotten`; A forgets it, and B's next save must not bring it back.
+  await a.context.forgetColonyPool(forgotten);
+  await b.context.rememberColonyPool(fromB);
+  const restarted = await createAntsServer(options());
+  servers.push(restarted);
+  expect(restarted.context.colonyPoolAddresses()).toEqual([fromA.toLowerCase(), fromB.toLowerCase()]);
+  expect(restarted.context.colonyPoolWorkers(fromA)).toEqual([macA.toLowerCase(), macB.toLowerCase()]);
+});
+
 it.each([true, false])('correlates a wallet request only with its running owner job (active=%s)', async active => {
   vi.spyOn(AntsContext.prototype, 'selectRpc').mockResolvedValue();
   const dataDir = await mkdtemp(path.join(tmpdir(), 'ants-wallet-job-test-'));

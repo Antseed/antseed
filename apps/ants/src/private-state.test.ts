@@ -1,8 +1,8 @@
-import { mkdtemp, readFile, rm, stat } from 'node:fs/promises';
+import { mkdtemp, readFile, rm, stat, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { afterEach, describe, expect, it } from 'vitest';
-import { oneAtATime, privateJsonFile, writePrivateJsonSync } from './private-state.js';
+import { oneAtATime, privateJsonFile, updatePrivateJson, writePrivateJsonSync } from './private-state.js';
 
 const directories: string[] = [];
 afterEach(async () => {
@@ -43,5 +43,18 @@ describe('private JSON state files', () => {
     expect((await stat(file)).mode & 0o777).toBe(0o600);
     writePrivateJsonSync(file, ['c']);
     expect(JSON.parse(await readFile(file, 'utf8'))).toEqual(['c']);
+  });
+
+  it('applies every caller\'s overlapping change to what is on disk, and leaves a file it cannot parse alone', async () => {
+    const directory = await mkdtemp(path.join(tmpdir(), 'ants-private-state-'));
+    directories.push(directory);
+    const file = path.join(directory, 'pools.json');
+    const add = (entry: string) => updatePrivateJson(file, (saved) => [...(Array.isArray(saved) ? saved : []), entry]);
+    // Separate callers (two dashboards), each with nothing but the file in common.
+    await Promise.all([add('a'), add('b'), updatePrivateJson(path.join(directory, '.', 'pools.json'), (saved) => [...(saved as string[] ?? []), 'c'])]);
+    expect(JSON.parse(await readFile(file, 'utf8'))).toEqual(['a', 'b', 'c']);
+    await writeFile(file, '{ not json');
+    await expect(add('d')).rejects.toThrow();
+    expect(await readFile(file, 'utf8')).toBe('{ not json');
   });
 });

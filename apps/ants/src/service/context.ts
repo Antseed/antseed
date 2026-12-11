@@ -95,11 +95,17 @@ export interface AntsContextOptions {
    * ChainRpcProvider): every client reads through it and `selectRpc` is a no-op.
    */
   provider?: AbstractProvider;
-  /** Persists the colony pools linked in this dashboard (all of them), so a restart still shows them. */
-  saveColonyPools?: (addresses: string[]) => Promise<void>;
-  /** Persists the Macs linked in this dashboard, per pool, so their older ANTS stay claimable after a restart. */
-  saveColonyPoolWorkers?: (workers: Record<string, string[]>) => Promise<void>;
+  /**
+   * Persists a colony pool linked in this dashboard (`add`) or forgotten here (`remove`), so a restart
+   * still shows the right ones. A change, not the whole list: another dashboard may share the saved list.
+   */
+  saveColonyPool?: (change: ColonyPoolChange) => Promise<void>;
+  /** Persists a Mac linked in this dashboard on `pool`, so its older ANTS stay claimable after a restart. */
+  saveColonyPoolWorker?: (pool: string, worker: string) => Promise<void>;
 }
+
+/** A linked colony pool to save (lowercase address), or one to drop from what is saved. */
+export type ColonyPoolChange = { add: string } | { remove: string };
 
 function sameAddress(a?: string | null, b?: string | null): boolean {
   return !!a && !!b && a.toLowerCase() === b.toLowerCase();
@@ -138,8 +144,8 @@ export class AntsContext {
   private readonly injectedProvider: AbstractProvider | null;
   private indexerClient: Indexer | null | undefined;
   private rpcOrder: string[] | null = null;
-  saveColonyPools: ((addresses: string[]) => Promise<void>) | undefined;
-  saveColonyPoolWorkers: ((workers: Record<string, string[]>) => Promise<void>) | undefined;
+  saveColonyPool: ((change: ColonyPoolChange) => Promise<void>) | undefined;
+  saveColonyPoolWorker: ((pool: string, worker: string) => Promise<void>) | undefined;
   /** The Macs linked in this dashboard, per pool (lowercase). */
   private readonly colonyWorkers = new Map<string, string[]>();
   /** Pools named in the configuration: shown always, never forgotten from the dashboard. */
@@ -155,8 +161,8 @@ export class AntsContext {
     this.stackTtlMs = options.stackTtlMs ?? 60_000;
     this.probeRpc = options.probeRpc ?? probeRpcEndpoint;
     this.injectedProvider = options.provider ?? null;
-    this.saveColonyPools = options.saveColonyPools;
-    this.saveColonyPoolWorkers = options.saveColonyPoolWorkers;
+    this.saveColonyPool = options.saveColonyPool;
+    this.saveColonyPoolWorker = options.saveColonyPoolWorker;
   }
 
   /**
@@ -296,7 +302,7 @@ export class AntsContext {
   /** Show a newly linked pool from now on, and persist it through the host. */
   async rememberColonyPool(address: string): Promise<void> {
     this.chain.colonyPoolAddresses = [...(this.chain.colonyPoolAddresses ?? []), address];
-    await this.saveColonyPools?.(this.colonyPoolAddresses());
+    await this.saveColonyPool?.({ add: address.toLowerCase() });
   }
   /** The Macs linked to a wallet from this dashboard on `pool`. */
   colonyPoolWorkers(pool: string): string[] {
@@ -308,7 +314,7 @@ export class AntsContext {
     const workers = this.colonyPoolWorkers(key);
     if (workers.includes(worker.toLowerCase())) return;
     this.colonyWorkers.set(key, [...workers, worker.toLowerCase()]);
-    await this.saveColonyPoolWorkers?.(Object.fromEntries(this.colonyWorkers));
+    await this.saveColonyPoolWorker?.(key, worker.toLowerCase());
   }
   /** Whether a pool was linked through this dashboard rather than configured. */
   isLinkedColonyPool(address: string): boolean {
@@ -320,7 +326,7 @@ export class AntsContext {
     if (!this.isLinkedColonyPool(address)) throw new Error('Only a colony pool linked from this dashboard can be forgotten here');
     const pool = address.toLowerCase();
     this.chain.colonyPoolAddresses = (this.chain.colonyPoolAddresses ?? []).filter((entry) => entry.toLowerCase() !== pool);
-    await this.saveColonyPools?.(this.colonyPoolAddresses());
+    await this.saveColonyPool?.({ remove: pool });
   }
   colonyPool(address: string): ColonyPoolClient {
     return this.required('colonyPool', 'colonyPool', address, (pool) => new ColonyPoolClient(this.base(pool)));
