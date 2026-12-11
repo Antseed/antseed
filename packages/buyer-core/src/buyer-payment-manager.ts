@@ -858,6 +858,11 @@ export class BuyerPaymentManager {
     this._workerDeliveries.markSeller(sellerPeerId);
   }
 
+  /** Whether the seller announced colony-pool workers to this node: it stays subject to the pool payment checks. */
+  isWorkerSeller(sellerPeerId: string): boolean {
+    return this._workerDeliveries.isWorkerSeller(sellerPeerId);
+  }
+
   /** The buyer sent a pool seller a request that is not encrypted to a worker (an ordinary provider of that seller). */
   trackPoolSellerRequest(sellerPeerId: string, requestId: string): void {
     this._workerDeliveries.trackPoolSellerRequest(sellerPeerId, requestId);

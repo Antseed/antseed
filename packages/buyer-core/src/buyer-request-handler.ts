@@ -273,9 +273,11 @@ export class BuyerRequestHandler {
         'invalid-request',
       );
     }
-    // Any other request to a pool seller: its payment claims must name it.
-    if (!options?.controlPlane && !needsWorkerE2E && peerAnnouncesWorkerE2E(peer)) {
-      this._deps.negotiator?.bpm?.trackPoolSellerRequest(peer.peerId, req.requestId);
+    // Any other request to a pool seller: its payment claims must name it. Also once the seller
+    // stops announcing its pool: the buyer still pays it only for requests it can name.
+    const poolBpm = this._deps.negotiator?.bpm;
+    if (!options?.controlPlane && !needsWorkerE2E && (peerAnnouncesWorkerE2E(peer) || poolBpm?.isWorkerSeller(peer.peerId))) {
+      poolBpm?.trackPoolSellerRequest(peer.peerId, req.requestId);
     }
     // Decide free vs paid from the resolved route (provider + protocol), mirroring
     // the seller's per-request gate so both sides classify the request the same way.

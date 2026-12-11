@@ -856,6 +856,19 @@ describe('buyer requests to colony pools', () => {
     expect(order.indexOf('markWorkerSeller')).toBeLessThan(order.indexOf('releaseRequestCoverage'));
   });
 
+  it('keeps tracking requests to a seller that stopped announcing its pool, so their charges are still paid', async () => {
+    const pool = fakePool({ bpm: { isWorkerSeller: (seller: string) => pool.calls.some((call) => call.method === 'markWorkerSeller' && call.args[0] === seller) } });
+    await pool.handler.sendRequest(mixedPeer, chatRequest('d1', false, 'llama'));
+    // The same seller, now announcing only its ordinary provider.
+    const dropped: PeerInfo = { ...mixedPeer, providers: ['openai'], providerServiceApiProtocols: { openai: mixedPeer.providerServiceApiProtocols!.openai! }, capabilities: [] };
+    expect((await pool.handler.sendRequest(dropped, chatRequest('d2', false, 'llama'))).statusCode).toBe(200);
+    expect(pool.calls.filter((call) => call.method === 'trackPoolSellerRequest').map((call) => call.args[1])).toEqual(['d1', 'd2']);
+    // A seller never seen with a pool is left alone.
+    const other = fakePool({ bpm: { isWorkerSeller: () => false } });
+    await other.handler.sendRequest(dropped, chatRequest('d3', false, 'llama'));
+    expect(other.calls.some((call) => call.method === 'trackPoolSellerRequest')).toBe(false);
+  });
+
   it('does not encrypt when the colony-pool capability names no provider of the service', async () => {
     const pool = fakePool();
     const unscoped = { ...peer, capabilities: [WORKER_E2E_CAPABILITY] };
