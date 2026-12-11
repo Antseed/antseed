@@ -60,38 +60,29 @@ export function readSellerWorkers(dataDir: string, now = Date.now(), sellerSeenA
       ) e ON e.worker = w.worker
       LEFT JOIN (SELECT worker, SUM(worker_usdc) AS earned_total FROM earnings GROUP BY worker) t ON t.worker = w.worker
     `).all({ now, weekAgo, openEnd, live: live ? 1 : 0 }) as LedgerRow[]
-    // Ledgers from before routing outcomes were recorded have no dispatch or rank tables.
-    const tables = new Set((db.prepare(`SELECT name FROM sqlite_master WHERE type = 'table'`).all() as Array<{ name: string }>).map((t) => t.name))
-    const dispatches = tables.has('dispatches')
     // One query per kind for every worker (not three per worker on each 15 s poll), keyed by address.
     type Counts = { ok_day: number | null; day: number; ok_week: number | null; week: number }
     type Rank = { reliability: number | null; benched_until: number; priority: number; tokens_per_second: number }
-    const countsByWorker = new Map(dispatches ? (db.prepare(`
+    const countsByWorker = new Map((db.prepare(`
       SELECT worker, SUM(CASE WHEN at >= @dayAgo THEN ok ELSE 0 END) AS ok_day, SUM(CASE WHEN at >= @dayAgo THEN 1 ELSE 0 END) AS day,
              SUM(ok) AS ok_week, COUNT(*) AS week
       FROM dispatches WHERE at >= @weekAgo GROUP BY worker
-    `).all({ dayAgo: now - DAY_MS, weekAgo }) as Array<Counts & { worker: string }>).map((r) => [r.worker, r]) : [])
+    `).all({ dayAgo: now - DAY_MS, weekAgo }) as Array<Counts & { worker: string }>).map((r) => [r.worker, r]))
     const firstBytesByWorker = new Map<string, number[]>()
-    if (dispatches) {
-      const samples = db.prepare(`
-        SELECT worker, first_byte_ms FROM (
-          SELECT worker, first_byte_ms, ROW_NUMBER() OVER (PARTITION BY worker ORDER BY at DESC) AS sample
-          FROM dispatches WHERE at >= ? AND first_byte_ms IS NOT NULL
-        ) WHERE sample <= ${FIRST_BYTE_SAMPLES}
-      `).all(weekAgo) as Array<{ worker: string; first_byte_ms: number }>
-      for (const { worker, first_byte_ms } of samples) {
-        const list = firstBytesByWorker.get(worker)
-        if (list) list.push(first_byte_ms)
-        else firstBytesByWorker.set(worker, [first_byte_ms])
-      }
+    const samples = db.prepare(`
+      SELECT worker, first_byte_ms FROM (
+        SELECT worker, first_byte_ms, ROW_NUMBER() OVER (PARTITION BY worker ORDER BY at DESC) AS sample
+        FROM dispatches WHERE at >= ? AND first_byte_ms IS NOT NULL
+      ) WHERE sample <= ${FIRST_BYTE_SAMPLES}
+    `).all(weekAgo) as Array<{ worker: string; first_byte_ms: number }>
+    for (const { worker, first_byte_ms } of samples) {
+      const list = firstBytesByWorker.get(worker)
+      if (list) list.push(first_byte_ms)
+      else firstBytesByWorker.set(worker, [first_byte_ms])
     }
     // The decode speed the pool routes by (smoothed, per finished request) is kept with its rank.
-    const liveSpeed = tables.has('worker_rank')
-      && (db.prepare('PRAGMA table_info(worker_rank)').all() as Array<{ name: string }>).some((c) => c.name === 'tokens_per_second')
-    const rankByWorker = new Map(tables.has('worker_rank')
-      ? (db.prepare(`SELECT worker, reliability, benched_until, priority, ${liveSpeed ? 'tokens_per_second' : '0'} AS tokens_per_second FROM worker_rank`)
-          .all() as Array<Rank & { worker: string }>).map((r) => [r.worker, r])
-      : [])
+    const rankByWorker = new Map((db.prepare('SELECT worker, reliability, benched_until, priority, tokens_per_second FROM worker_rank')
+      .all() as Array<Rank & { worker: string }>).map((r) => [r.worker, r]))
     const workers = rows.map((row) => {
       const counts = countsByWorker.get(row.address)
       const rank = rankByWorker.get(row.address)

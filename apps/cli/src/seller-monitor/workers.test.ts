@@ -9,14 +9,23 @@ import { readSellerWorkers, COLONY_POOL_LEDGER_FILE, COLONY_POOL_LEDGER_POINTER_
 const NOW = 1_800_000_000_000
 const HOUR = 3_600_000
 
-/** The colony-pool provider's ledger tables (plugins/provider-colony-pool/src/ledger.ts), with a few rows. */
-function writeLedger(dataDir: string, file = join(dataDir, COLONY_POOL_LEDGER_FILE)): void {
+/** The colony-pool provider's ledger tables (plugins/provider-colony-pool/src/ledger-migrations), empty. */
+function createLedger(file: string): Database.Database {
   const db = new Database(file)
   db.exec(`
     CREATE TABLE earnings (request_id TEXT PRIMARY KEY, worker TEXT NOT NULL, service TEXT, gross_usdc INTEGER NOT NULL, worker_usdc INTEGER NOT NULL,
       input_tokens INTEGER NOT NULL, output_tokens INTEGER NOT NULL, stream_ms INTEGER, created_at INTEGER NOT NULL);
     CREATE TABLE connections (id INTEGER PRIMARY KEY AUTOINCREMENT, worker TEXT NOT NULL, agent TEXT, connected_at INTEGER NOT NULL, disconnected_at INTEGER);
+    CREATE TABLE dispatches (id INTEGER PRIMARY KEY AUTOINCREMENT, worker TEXT NOT NULL, at INTEGER NOT NULL, ok INTEGER NOT NULL, reason TEXT, first_byte_ms INTEGER);
+    CREATE TABLE worker_rank (worker TEXT PRIMARY KEY, reliability REAL, first_byte_ms REAL, failures INTEGER NOT NULL, benched_until INTEGER NOT NULL,
+      priority REAL NOT NULL, updated_at INTEGER NOT NULL, tokens_per_second REAL NOT NULL DEFAULT 0);
   `)
+  return db
+}
+
+/** The ledger with a few rows. */
+function writeLedger(dataDir: string, file = join(dataDir, COLONY_POOL_LEDGER_FILE)): void {
+  const db = createLedger(file)
   const connect = db.prepare('INSERT INTO connections (worker, agent, connected_at, disconnected_at) VALUES (?, ?, ?, ?)')
   connect.run('0xaa', 'antseed-mac/0.1.0 (Studio)', NOW - 2 * HOUR, null)
   connect.run('0xbb', 'antseed-pool-worker/0.1.0', NOW - 30 * HOUR, NOW - 26 * HOUR)
@@ -36,7 +45,7 @@ describe('readSellerWorkers', () => {
     const dataDir = mkdtempSync(join(tmpdir(), 'workers-'))
     const moved = join(mkdtempSync(join(tmpdir(), 'ledger-')), 'pool.db')
     writeLedger(dataDir, moved)
-    new Database(join(dataDir, COLONY_POOL_LEDGER_FILE)).close() // stale, empty default
+    createLedger(join(dataDir, COLONY_POOL_LEDGER_FILE)).close() // stale, empty default
     writeFileSync(join(dataDir, COLONY_POOL_LEDGER_POINTER_FILE), `${moved}\n`)
     const result = readSellerWorkers(dataDir, NOW)
     assert.equal(result.available, true)
@@ -71,7 +80,7 @@ describe('readSellerWorkers', () => {
         address: '0xaa', agent: 'antseed-mac/0.1.0 (Studio)', connected: true, lastSeenAt: NOW, onlineHoursWeek: 2,
         // Speed only from timed requests: 200 tokens in 0.4 s.
         requestsWeek: 2, outputTokensWeek: 300, tokensPerSecond: 500, earnedWeekUsdc: 0.001, earnedTotalUsdc: 0.001,
-        // A ledger from before routing outcomes were recorded: no rates, ranked by the defaults.
+        // No routing outcomes recorded: no rates, ranked by the defaults.
         successRateDay: null, successRateWeek: null, firstByteMsMedian: null, benchedUntil: null, priority: 1, rank: 1,
       },
       {
@@ -86,10 +95,6 @@ describe('readSellerWorkers', () => {
     const dataDir = mkdtempSync(join(tmpdir(), 'workers-'))
     writeLedger(dataDir)
     const db = new Database(join(dataDir, COLONY_POOL_LEDGER_FILE))
-    db.exec(`
-      CREATE TABLE dispatches (id INTEGER PRIMARY KEY AUTOINCREMENT, worker TEXT NOT NULL, at INTEGER NOT NULL, ok INTEGER NOT NULL, reason TEXT, first_byte_ms INTEGER);
-      CREATE TABLE worker_rank (worker TEXT PRIMARY KEY, reliability REAL, first_byte_ms REAL, failures INTEGER NOT NULL, benched_until INTEGER NOT NULL, priority REAL NOT NULL, updated_at INTEGER NOT NULL);
-    `)
     const connect = db.prepare('INSERT INTO connections (worker, agent, connected_at, disconnected_at) VALUES (?, ?, ?, ?)')
     for (const worker of ['0xcc', '0xdd', '0xee']) connect.run(worker, 'antseed-mac/0.1.0', NOW - HOUR, null)
     const dispatch = db.prepare('INSERT INTO dispatches (worker, at, ok, reason, first_byte_ms) VALUES (?, ?, ?, ?, ?)')
@@ -99,7 +104,7 @@ describe('readSellerWorkers', () => {
     dispatch.run('0xaa', NOW - HOUR, 1, null, 200)
     dispatch.run('0xaa', NOW - HOUR, 0, 'timeout', null)
     dispatch.run('0xaa', NOW - 48 * HOUR, 0, 'disconnect', null)
-    const rank = db.prepare('INSERT INTO worker_rank VALUES (?, ?, ?, ?, ?, ?, ?)')
+    const rank = db.prepare('INSERT INTO worker_rank (worker, reliability, first_byte_ms, failures, benched_until, priority, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?)')
     rank.run('0xaa', 0.6, 200, 0, 0, 1, NOW)
     rank.run('0xcc', 1, 150, 0, 0, 1, NOW) // reliable: outranks 0xaa
     rank.run('0xdd', 0.4, null, 2, NOW + 60_000, 1, NOW) // benched for another minute
@@ -122,14 +127,7 @@ describe('readSellerWorkers', () => {
 
   it('ranks by the decode speed the pool routes by, not the weekly average it shows', () => {
     const dataDir = mkdtempSync(join(tmpdir(), 'workers-'))
-    const db = new Database(join(dataDir, COLONY_POOL_LEDGER_FILE))
-    db.exec(`
-      CREATE TABLE earnings (request_id TEXT PRIMARY KEY, worker TEXT NOT NULL, service TEXT, gross_usdc INTEGER NOT NULL, worker_usdc INTEGER NOT NULL,
-        input_tokens INTEGER NOT NULL, output_tokens INTEGER NOT NULL, stream_ms INTEGER, created_at INTEGER NOT NULL);
-      CREATE TABLE connections (id INTEGER PRIMARY KEY AUTOINCREMENT, worker TEXT NOT NULL, agent TEXT, connected_at INTEGER NOT NULL, disconnected_at INTEGER);
-      CREATE TABLE worker_rank (worker TEXT PRIMARY KEY, reliability REAL, first_byte_ms REAL, failures INTEGER NOT NULL, benched_until INTEGER NOT NULL,
-        priority REAL NOT NULL, updated_at INTEGER NOT NULL, tokens_per_second REAL NOT NULL DEFAULT 0);
-    `)
+    const db = createLedger(join(dataDir, COLONY_POOL_LEDGER_FILE))
     const connect = db.prepare('INSERT INTO connections (worker, agent, connected_at, disconnected_at) VALUES (?, ?, ?, ?)')
     connect.run('0xaa', 'antseed-mac/0.1.0', NOW - HOUR, null)
     connect.run('0xbb', 'antseed-mac/0.1.0', NOW - HOUR, null)
@@ -152,7 +150,6 @@ describe('readSellerWorkers', () => {
     const dataDir = mkdtempSync(join(tmpdir(), 'workers-'))
     writeLedger(dataDir)
     const db = new Database(join(dataDir, COLONY_POOL_LEDGER_FILE))
-    db.exec('CREATE TABLE dispatches (id INTEGER PRIMARY KEY AUTOINCREMENT, worker TEXT NOT NULL, at INTEGER NOT NULL, ok INTEGER NOT NULL, reason TEXT, first_byte_ms INTEGER)')
     const dispatch = db.prepare('INSERT INTO dispatches (worker, at, ok, reason, first_byte_ms) VALUES (?, ?, 1, null, ?)')
     // 0xaa: 600 old slow samples, then 500 newer fast ones; only the newest 500 count.
     for (let i = 0; i < 600; i++) dispatch.run('0xaa', NOW - 5 * HOUR + i, 900)

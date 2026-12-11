@@ -1,11 +1,10 @@
 import type { Migration } from '@antseed/node';
 
-/** The pool's worker ledger: earnings, payouts, connections, dispatch outcomes and ranks. */
+/** The pool's worker ledger: earnings, payouts, connections, dispatch outcomes and ranks (with each worker's decode speed). */
 export const migration: Migration = {
   version: 1,
   name: 'create_tables',
   up: (db) => {
-    // IF NOT EXISTS: ledgers written before migrations were tracked already hold these tables.
     db.exec(`
       CREATE TABLE IF NOT EXISTS earnings (
         request_id TEXT PRIMARY KEY,
@@ -51,7 +50,8 @@ export const migration: Migration = {
         failures INTEGER NOT NULL,
         benched_until INTEGER NOT NULL,
         priority REAL NOT NULL,
-        updated_at INTEGER NOT NULL
+        updated_at INTEGER NOT NULL,
+        tokens_per_second REAL NOT NULL DEFAULT 0
       );
     `);
   },
