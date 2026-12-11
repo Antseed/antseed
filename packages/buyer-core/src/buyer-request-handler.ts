@@ -841,13 +841,14 @@ export class BuyerRequestHandler {
       return adaptPeerResponse(freeRoutePaymentRefusedResponse(response));
     }
 
+    // The answer the caller gets: the first attempt's, or the retry's once a 402 is paid.
+    let finalResponse = response;
     if (negotiator && startsPaymentNegotiation(response)) {
       // Parallel requests can leave the seller's spend several requests ahead
       // of the signed cumulative. Keep catching up while the gap shrinks or
       // the seller accepts more: other requests finishing can widen the gap
       // even while the buyer is paying.
       let paymentResponse = response;
-      let retriedResponse: SerializedHttpResponse;
       for (let retry = 1; ; retry++) {
         if (options?.onPaymentWait) {
           // A throw rejects the request here, before anything is signed or reserved.
@@ -859,38 +860,31 @@ export class BuyerRequestHandler {
           return adaptPeerResponse(result.response);
         }
         startTime = Date.now();
-        retriedResponse = await executeCountedRequest();
+        const retriedResponse = await executeCountedRequest();
         const previous = catchUpState(paymentResponse);
         const current = catchUpState(retriedResponse);
-        if (current == null || previous == null) break;
+        if (current == null || previous == null) {
+          finalResponse = retriedResponse;
+          break;
+        }
         const progressing = current.gap < previous.gap || current.accepted > previous.accepted;
         if (!progressing || retry >= MAX_CATCH_UP_RETRIES) {
           return adaptPeerResponse(catchUpIncompleteResponse(retriedResponse));
         }
         paymentResponse = retriedResponse;
       }
-      const retriedDelivered = this._recordVideoDelivery(peer, retriedResponse, trackedVideoRetrieve, videoDuration, videoRoute, videoJobId, req.requestId);
-      this._recordResponseAuth(
-        peer,
-        req,
-        wireResponse ?? retriedResponse,
-        requestedService,
-        verificationMux,
-        options?.captureResponseAuthPreimages === true,
-      );
-      return withVideoDelivered(adaptPeerResponse(retriedResponse), retriedDelivered);
     }
 
-    const videoDelivered = this._recordVideoDelivery(peer, response, trackedVideoRetrieve, videoDuration, videoRoute, videoJobId, req.requestId);
+    const videoDelivered = this._recordVideoDelivery(peer, finalResponse, trackedVideoRetrieve, videoDuration, videoRoute, videoJobId, req.requestId);
     this._recordResponseAuth(
       peer,
       req,
-      wireResponse ?? response,
+      wireResponse ?? finalResponse,
       requestedService,
       verificationMux,
       options?.captureResponseAuthPreimages === true,
     );
-    return withVideoDelivered(adaptPeerResponse(response), videoDelivered);
+    return withVideoDelivered(adaptPeerResponse(finalResponse), videoDelivered);
   }
 
   /**
