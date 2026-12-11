@@ -1118,10 +1118,15 @@ test('cheats are caught in every audit of one epoch', () => {
 
 // ── purity and the rules fingerprint ─────────────────────────────────────────────────────────────────────────────
 
-test('the judge module has zero runtime imports (the testbench loads it with type stripping)', () => {
+test('the judge module is pure and deterministic: only its pure static imports, no Node modules, clock or randomness', () => {
   const compiled = readFileSync(new URL('./billing-judge.js', import.meta.url), 'utf8')
-  assert.doesNotMatch(compiled, /^\s*import\s/m)
+  const imports = [...compiled.matchAll(/^\s*import\s[^;]*?from\s+['"]([^'"]+)['"]/gm)].map((match) => match[1])
+  assert.deepEqual(imports.sort(), ['../shared/token-tolerance.js', '@antseed/node'])
+  assert.equal([...compiled.matchAll(/^\s*import\s/gm)].length, imports.length, 'an import without a source the test can read')
+  assert.doesNotMatch(compiled, /['"]node:/)
   assert.doesNotMatch(compiled, /\bimport\s*\(/)
+  const tolerance = readFileSync(new URL('../shared/token-tolerance.js', import.meta.url), 'utf8')
+  assert.doesNotMatch(tolerance, /^\s*import\s|\bimport\s*\(|\brequire\s*\(|\b(Date\.now|Math\.random|process\.)/m)
   assert.doesNotMatch(compiled, /\brequire\s*\(/)
   assert.doesNotMatch(compiled, /\b(Date\.now|Math\.random|process\.)/)
 })
@@ -1370,4 +1375,55 @@ test('the fingerprint pins the rule for retried calls: reads of their own prompt
   assert.ok((fresh[2] as string[]).includes('READ_ABOVE_PREFIX'))
   assert.deepEqual([retried[1], retried[2]], ['clean', []])
   assert.ok(!(retried[3] as Array<[string]>).some(([code]) => IMPOSSIBLE_CACHE_CODES.has(code as BillingFindingCode)))
+})
+
+test('a host prefix the seller and the reference share stays allowed when only the full-edit call was retried', () => {
+  // The seller and the reference run on a host that puts the same 3,000 tokens before every request and bills them; the
+  // reference's ask of the first call reported no cached read, and the crowd backs the reference.
+  const host: Seller = { id: 'HOST-3000', kind: 'control', title: 'Host preamble of 3,000 tokens, the reference cold', refExtra: 3_000, refFirstCallCached: 0, create: withPreamble(honest(128), 3_000) }
+  const ownPrompt = (usage: BillingCallUsage) => usage.totalInput - 10
+  for (let seed = 1; seed <= 20; seed++) {
+    const canary = runCanary(host, { seed })
+    const unretried = judgeBillingCanary(canary)
+    assert.equal(unretried.fixedPrefix.status, 'unverified', `seed ${seed}: ${JSON.stringify(unretried.fixedPrefix)}`)
+    assert.deepEqual(unretried.diffFindings, [], `seed ${seed}`)
+    // The retry may read what the full edit stored, or its own earlier try: either way the full edit is no observation.
+    for (const read of [(usage: BillingCallUsage) => usage.cachedRead, ownPrompt]) {
+      const retried = judgeBillingCanary(readAt(canary, ['x0#6'], read, true))
+      assert.ok(!codes(retried).has('FIRST_CALL_READ'), `seed ${seed}: ${JSON.stringify(retried.fixedPrefix)}`)
+      assert.equal(retried.fixedPrefix.status, 'unverified', `seed ${seed}: ${JSON.stringify(retried.fixedPrefix)}`)
+      assert.equal(retried.fixedPrefix.honestFixedPrefix, 3_000, `seed ${seed}`)
+      assert.deepEqual(retried.diffFindings, [], `seed ${seed}: ${JSON.stringify(retried.findings)}`)
+      assert.equal(retried.outcome, 'clean', `seed ${seed}: ${retried.reason}`)
+    }
+    // A fresh full edit that misses the cache, or reads well below the first calls, still leaves the reads unexplained.
+    for (const fullRead of [0, 1_000]) {
+      const fresh = judgeBillingCanary(readAt(canary, ['x0#6'], () => fullRead, false))
+      assert.ok(fresh.diffFindings.includes('FIRST_CALL_READ'), `seed ${seed}, full-edit read ${fullRead}: ${JSON.stringify(fresh.fixedPrefix)}`)
+      assert.equal(fresh.outcome, 'flag', `seed ${seed}, full-edit read ${fullRead}`)
+    }
+  }
+})
+
+test('retried calls that read their own prompt are no cache recognition, and still a cache source for the next fresh call', () => {
+  // A seller with no cache across calls: every fresh call reads nothing.
+  const uncached: Seller = { id: 'NO-CACHE', kind: 'true-low', title: 'No cache across calls', create: () => (ask) => ({ total: ask.prompt, read: 0 }) }
+  const ownPrompt = (usage: BillingCallUsage) => usage.totalInput - 10
+  const canary = runCanary(uncached, { seed: 8 })
+  const baseline = judgeBillingCanary(canary)
+  assert.equal(baseline.cache.hits, 0)
+  // The warm call and the branch return failed once and read what their own first try stored on the retry.
+  const judged = judgeBillingCanary(readAt(canary, ['g0#2', 'x0#7'], ownPrompt, true))
+  assert.equal(judged.cache.hits, 0, JSON.stringify(judged.cache))
+  assert.equal(judged.cache.branchHits, 0, JSON.stringify(judged.cache))
+  assert.equal(judged.cache.branchCalls, 0, JSON.stringify(judged.cache))
+  assert.equal(judged.cache.h, 0, JSON.stringify(judged.cache))
+  assert.equal(judged.cache.warmCalls, baseline.cache.warmCalls - 1, JSON.stringify(judged.cache))
+  assert.equal(judged.outcome, 'clean', judged.reason ?? '')
+  // The retried call's prompt was cached, so the next fresh call that reads it is a hit.
+  const g0 = canary.sessions.find((session) => session.id === 'g0')!
+  const g0Second = g0.calls.find((call) => call.call === 2)!.usage!
+  const reused = judgeBillingCanary(readAt(readAt(canary, ['g0#2'], ownPrompt, true), ['g0#3'], () => g0Second.totalInput, false))
+  assert.equal(reused.cache.hits, 1, JSON.stringify(reused.cache))
+  assert.equal(reused.cache.warmCalls, baseline.cache.warmCalls - 1, JSON.stringify(reused.cache))
 })

@@ -1690,7 +1690,7 @@ test('the pauses between billing calls are off the audit\'s total time, and the 
   assert.equal(billing.outcome, 'clean', billing.reason ?? '')
   assert.deepEqual(billing.sessions.map((session) => session.calls.length), [8, 8, 7])
   assert.equal(billing.judgement!.answeredCalls, 23)
-  validateBilling(JSON.parse(JSON.stringify(billing)), { auditedPeerId: paused.peerId })
+  validateBilling(JSON.parse(JSON.stringify(billing)), { auditedPeerId: paused.peerId, auditedService: paused.evidence.target.service })
 
   // A billing request the seller takes 3 minutes to answer, with 2 minutes left, still ends the audit at its limit.
   const slow = await auditWithBilling(t, {
@@ -1702,7 +1702,7 @@ test('the pauses between billing calls are off the audit\'s total time, and the 
   assert.equal(stopped.reason, 'the audit was stopped while the billing check was running')
   assert.ok(stopped.sessions.length > 0)
   assert.ok(stopped.sessions.flatMap((session) => session.calls).length < 23)
-  validateBilling(JSON.parse(JSON.stringify(stopped)), { auditedPeerId: slow.peerId })
+  validateBilling(JSON.parse(JSON.stringify(stopped)), { auditedPeerId: slow.peerId, auditedService: slow.evidence.target.service })
 })
 
 test('a billing check the audit\'s time limit stops before it starts is stored as stopped, not left out', async (t) => {
@@ -1717,7 +1717,7 @@ test('a billing check the audit\'s time limit stops before it starts is stored a
   assert.equal(run.result.billing?.outcome, 'inconclusive')
   const reading = readingsOfEvidence(run.evidence, null).find((entry) => entry.check === 'billing')
   assert.equal(reading?.outcome, 'inconclusive')
-  validateBilling(JSON.parse(JSON.stringify(billing)), { auditedPeerId: run.peerId })
+  validateBilling(JSON.parse(JSON.stringify(billing)), { auditedPeerId: run.peerId, auditedService: run.evidence.target.service })
   validateCheckRecordsAgainstSummary(run.evidence, run.result)
 })
 
@@ -1744,7 +1744,7 @@ test('a resumed audit asks a billing check its checkpoint stores as stopped befo
   assert.equal(billing.outcome, 'clean', billing.reason ?? '')
   assert.equal(billing.reason, null)
   assert.equal(billing.judgement!.answeredCalls, 23)
-  validateBilling(JSON.parse(JSON.stringify(billing)), { auditedPeerId: resumed.peerId })
+  validateBilling(JSON.parse(JSON.stringify(billing)), { auditedPeerId: resumed.peerId, auditedService: resumed.evidence.target.service })
 })
 
 test('one failed discovery strategy does not end the discovery', async () => {

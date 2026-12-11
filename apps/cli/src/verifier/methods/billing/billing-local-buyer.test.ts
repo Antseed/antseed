@@ -251,7 +251,7 @@ async function auditThroughBuyer(audited: Seller, options: {
     await options.alsoSend?.(`http://127.0.0.1:${port}`, peerId)
     const after = exchanges.splice(probes)
     const stored = JSON.parse(JSON.stringify(record)) as BillingV1
-    validateBilling(stored, { auditedPeerId: peerId })
+    validateBilling(stored, { auditedPeerId: peerId, auditedService: audited.service })
     return { record, peerId, exchanges: exchanges.filter((exchange) => exchange.peerId === peerId), all: exchanges, after, signatureFailures, spendFeed: spendReader !== null }
   } finally {
     responseAuthReader.close()

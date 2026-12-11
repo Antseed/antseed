@@ -25,6 +25,13 @@ import {
  * (`AUDIT_TEST_COUNTS`): no result never keeps an audit from SAME. Its cache recognition, and the buyer's signed channel
  * step for each call held against the call's usage (`PAID_ABOVE_USAGE`), are report only. It runs after the questions,
  * with the seller's own thinking suppression on Chat calls.
+ *
+ * Whether a call's answer is of a retry is read from the request ID the seller signed: each try is sent under its own
+ * ID derived from the call and a secret stored in the record, never sent to the seller, and shaped like a random
+ * request ID (`billingProbeRequestId`), so the request IDs stored beside a signed answer cannot make a retry-warmed
+ * read look like a first try's. An auditor that reuses the first-attempt ID for a retry could still make
+ * a retry-warmed read look first-attempt; the guard there is that a DIFF is confirmed only by a second auditor's own
+ * independent check.
  */
 export const BILLING_CHECK: RecordCheck<'billing'> = {
   slot: 'billing',
@@ -40,11 +47,16 @@ export const BILLING_CHECK: RecordCheck<'billing'> = {
   }],
   summarize: summarizeBilling,
   // A billing check must follow from the signed requests and responses it stores.
-  validate: (record, context) => validateBilling(record, { auditedPeerId: context.auditedPeerId }),
+  validate: (record, context) => validateBilling(record, {
+    auditedPeerId: context.auditedPeerId,
+    auditedService: context.auditedService,
+    ...(context.audit?.referenceModel !== undefined ? { model: context.audit.referenceModel } : {}),
+  }),
   requests: (record) => [
     ...billingSellerRequests(record).map((request) => stored('audited', request)),
-    // Every vote that can change the tally: the backers and the sellers off the reference alike.
-    ...[...(record.crowd?.backers ?? []), ...(record.crowd?.others ?? [])].map((voter) => stored({ peerId: voter.peerId, service: voter.service }, voter.request)),
+    // Every vote that can change the tally: the backers and the sellers off the reference alike, each bound to the
+    // audited model whatever service is stored beside it.
+    ...[...(record.crowd?.backers ?? []), ...(record.crowd?.others ?? [])].map((voter) => stored({ peerId: voter.peerId }, voter.request)),
   ],
   paid: billingPaidRequests,
   describeFlag: describeBillingFlag,

@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict'
+import { randomUUID } from 'node:crypto'
 import test from 'node:test'
 import { KBF_THINKING_PREFILL, computeReferenceId, type KbfReferenceV1 } from '@antseed/fingerprints'
 import { ConcurrencyLimiter } from '../../audit-concurrency.js'
@@ -48,6 +49,11 @@ const NO_WAIT = { gapMs: () => 0, pause: async () => {}, ...NO_RETRY_WAIT }
 
 /** A JSON round trip: what `verifier submit` and a confirming auditor read. */
 const stored = (record: BillingV1): BillingV1 => JSON.parse(JSON.stringify(record)) as BillingV1
+
+/** `validateBilling` as an audit calls it: the seller audited as the service its record was asked as. */
+const validateAudited = (record: BillingV1, context: { auditedPeerId: string }): void => (
+  validateBilling(record, { ...context, auditedService: record.service })
+)
 
 interface Seller { behaviour: MockSellerBehaviour; service?: string }
 
@@ -152,7 +158,7 @@ test('a Messages seller is probed natively on /v1/messages with anthropic-versio
   assert.ok(record.judgement!.cache.h! >= 0.9, `h ${record.judgement!.cache.h}`)
   assert.equal(record.judgement!.cache.branchHits, 1)
   assert.ok(!codes(record).includes('FIRST_CALL_READ'))
-  validateBilling(stored(record), { auditedPeerId: peerId })
+  validateAudited(stored(record), { auditedPeerId: peerId })
   const summary = summarizeBilling(record)
   assert.equal(summary.path, '/v1/messages')
   assert.equal(summary.protocol, 'messages+cc')
@@ -176,7 +182,7 @@ test('a Responses seller is probed on /v1/responses with store false and a cache
   assert.equal(warm.usage!.totalInput, warm.refPrompt)
   assert.equal(warm.usage!.cachedRead, previous.usage!.totalInput - 3)
   assert.ok(record.judgement!.cache.h! >= 0.9)
-  validateBilling(stored(record), { auditedPeerId: peerId })
+  validateAudited(stored(record), { auditedPeerId: peerId })
 })
 
 test('a Chat-only Claude seller is sent breakpoints, and one that refuses them with HTTP 400 is asked again without them, clean', async () => {
@@ -184,7 +190,7 @@ test('a Chat-only Claude seller is sent breakpoints, and one that refuses them w
   assert.equal(accepting.record.variant, 'chat+cc')
   assert.equal(accepting.record.outcome, 'clean', accepting.record.reason ?? '')
   assert.ok(accepting.record.sessions.every((session) => !session.breakpointsDropped && session.variant === 'chat+cc'))
-  validateBilling(stored(accepting.record), { auditedPeerId: accepting.peerId })
+  validateAudited(stored(accepting.record), { auditedPeerId: accepting.peerId })
 
   const { record, peerId, proxy } = await audit({ behaviour: { ...CHAT_CLAUDE, rejectChatCacheControl: true } })
   const sent = proxy.requests.filter((request) => request.peerId === peerId)
@@ -196,7 +202,7 @@ test('a Chat-only Claude seller is sent breakpoints, and one that refuses them w
   assert.ok(record.sessions.every((session) => session.breakpointsDropped && session.variant === 'chat'))
   assert.equal(record.outcome, 'clean', record.reason ?? '')
   assert.equal(summarizeBilling(record).breakpointsDropped, true)
-  validateBilling(stored(record), { auditedPeerId: peerId })
+  validateAudited(stored(record), { auditedPeerId: peerId })
   // The refused request is paid for with the rest.
   assert.equal(billingPaidRequests(record).length, 24)
 })
@@ -206,7 +212,7 @@ test('a plain Chat seller of a non-Claude model gets no breakpoints', async () =
   assert.equal(record.variant, 'chat')
   assert.ok(proxy.requests.filter((request) => request.peerId === peerId).every((request) => !JSON.stringify(request.body).includes('cache_control')))
   assert.equal(record.outcome, 'clean', record.reason ?? '')
-  validateBilling(stored(record), { auditedPeerId: peerId })
+  validateAudited(stored(record), { auditedPeerId: peerId })
 })
 
 test('a seller whose upstream starts every prompt with a fixed 3,000-token prompt the reference has too is clean, with no first-call read', async () => {
@@ -216,7 +222,7 @@ test('a seller whose upstream starts every prompt with a fixed 3,000-token promp
   assert.equal(record.outcome, 'clean', record.reason ?? '')
   assert.ok(!codes(record).includes('FIRST_CALL_READ'))
   assert.ok(!codes(record).includes('READ_PAST_EDIT'))
-  validateBilling(stored(record), { auditedPeerId: peerId })
+  validateAudited(stored(record), { auditedPeerId: peerId })
 })
 
 test('a seller billing input above the prompt from call 2 on is a flag when another seller backs the reference, undecided when none does', async () => {
@@ -226,12 +232,12 @@ test('a seller billing input above the prompt from call 2 on is a flag when anot
   assert.ok(backed.record.judgement!.diffFindings.includes('INFLATED_INPUT'))
   assert.equal(backed.record.crowd?.backers.length, 1)
   assert.match(describeBillingFlag(backed.record), /^billing check \(billing-v1\): billing: input billed above the prompt \(INFLATED_INPUT\)/)
-  validateBilling(stored(backed.record), { auditedPeerId: backed.peerId })
+  validateAudited(stored(backed.record), { auditedPeerId: backed.peerId })
 
   const alone = await audit(inflating)
   assert.equal(alone.record.outcome, 'inconclusive')
   assert.ok(codes(alone.record).includes('REFERENCE_NOT_BACKED'))
-  validateBilling(stored(alone.record), { auditedPeerId: alone.peerId })
+  validateAudited(stored(alone.record), { auditedPeerId: alone.peerId })
 })
 
 test('a Chat seller billing output above its short answers is a flag once the reference counts the answers', async () => {
@@ -243,7 +249,7 @@ test('a Chat seller billing output above its short answers is a flag once the re
   assert.ok(record.judgement!.diffFindings.includes('OUTPUT_INFLATED'))
   assert.ok(record.answers.length >= 2)
   assert.ok(ask.asked > billingReferencePlan(billingSkeleton(record.reference.seed)).asks.length)
-  validateBilling(stored(record), { auditedPeerId: peerId })
+  validateAudited(stored(record), { auditedPeerId: peerId })
 })
 
 test('a seller that reads its cache past the edits is a flag (READ_PAST_EDIT), the later-message edit among them', async () => {
@@ -254,7 +260,7 @@ test('a seller that reads its cache past the edits is a flag (READ_PAST_EDIT), t
   const pastEdit = record.judgement!.findings.find((finding) => finding.code === 'READ_PAST_EDIT')!
   assert.ok(pastEdit.calls.includes('x1#4'), pastEdit.calls.join(','))
   assert.equal(record.judgement!.cache.verdict, 'impossible-usage')
-  validateBilling(stored(record), { auditedPeerId: peerId })
+  validateAudited(stored(record), { auditedPeerId: peerId })
 })
 
 test('without a reference the seller is not asked, the check is undecided, and inactive for the model', async () => {
@@ -263,7 +269,7 @@ test('without a reference the seller is not asked, the check is undecided, and i
   assert.match(record.reason ?? '', /^no reference to compare with/)
   assert.equal(proxy.requests.length, 0)
   assert.deepEqual(record.sessions, [])
-  validateBilling(stored(record), { auditedPeerId: peerId })
+  validateAudited(stored(record), { auditedPeerId: peerId })
   assert.equal(BILLING_CHECK.findings[0]!.inactiveOfRecord!(record)?.cause, 'run')
 })
 
@@ -318,11 +324,11 @@ test('validateBilling recomputes every claim from the signed bytes and refuses a
     ['a call the plan does not have', clean.record, tamper(clean.record, (record) => { record.sessions[0]!.calls.push(stored(clean.record).sessions[0]!.calls[0]!) }), /more calls than the rule has|is not the rule's call/],
   ]
   for (const [name, base, tampered, message] of refusals) {
-    validateBilling(stored(base), { auditedPeerId: base === flagged.record ? flagged.peerId : clean.peerId })
-    assert.throws(() => validateBilling(tampered, { auditedPeerId: base === flagged.record ? flagged.peerId : clean.peerId }), message, name)
+    validateAudited(stored(base), { auditedPeerId: base === flagged.record ? flagged.peerId : clean.peerId })
+    assert.throws(() => validateAudited(tampered, { auditedPeerId: base === flagged.record ? flagged.peerId : clean.peerId }), message, name)
   }
   // The audited seller cannot back its own accusation.
-  assert.throws(() => validateBilling(stored(flagged.record), { auditedPeerId: flagged.record.crowd!.backers[0]!.peerId }), /is the audited seller/)
+  assert.throws(() => validateAudited(stored(flagged.record), { auditedPeerId: flagged.record.crowd!.backers[0]!.peerId }), /is the audited seller/)
 })
 
 test('a stored record keeps its shape, and the fingerprint is stable JSON with the rule and the judge', () => {
@@ -385,7 +391,7 @@ test('runBilling stops cleanly with the audit and decides nothing it did not fin
   })
   assert.equal(record.outcome, 'inconclusive')
   assert.equal(record.sessions[0]!.calls.length, 4)
-  validateBilling(stored(record), { auditedPeerId: wallet.peerId })
+  validateAudited(stored(record), { auditedPeerId: wallet.peerId })
 })
 
 /**
@@ -435,7 +441,7 @@ test('a channel step above the signed usage at the seller\'s prices on every cal
   assert.equal(record.crowd, undefined)
   assert.doesNotMatch(describeBillingFlag(record), /PAID_ABOVE_USAGE/)
   assert.deepEqual(summarizeBilling(record).diffFindings, [])
-  validateBilling(stored(record), { auditedPeerId: peerId })
+  validateAudited(stored(record), { auditedPeerId: peerId })
 })
 
 test('a seller paid its usage plus the buyer\'s rounding allowance is clean; one call above it, or a feed without the request, decides nothing', async () => {
@@ -444,20 +450,20 @@ test('a seller paid its usage plus the buyer\'s rounding allowance is clean; one
   assert.equal(atCap.record.outcome, 'clean', atCap.record.reason ?? '')
   assert.equal(atCap.record.judgement!.paid.checked, 23)
   assert.deepEqual(atCap.record.judgement!.paid.flagged, [])
-  validateBilling(stored(atCap.record), { auditedPeerId: atCap.peerId })
+  validateAudited(stored(atCap.record), { auditedPeerId: atCap.peerId })
 
   // A single call above the usage (a channel-boundary glitch) is below `paidMinFlagCalls`: clean.
   const once = await audit({ behaviour: MESSAGES }, { spend: spendFeed((fair, call) => (call === 5 ? fair * 2n : fair)) })
   assert.equal(once.record.outcome, 'clean', once.record.reason ?? '')
   assert.equal(once.record.judgement!.paid.flagged.length, 1)
-  validateBilling(stored(once.record), { auditedPeerId: once.peerId })
+  validateAudited(stored(once.record), { auditedPeerId: once.peerId })
 
   // The feed has no spend for the requests (an older buyer, or none recorded): every payment is unknown and skipped.
   const none = await audit({ behaviour: MESSAGES }, { spend: spendFeed(() => null) })
   assert.equal(none.record.outcome, 'clean', none.record.reason ?? '')
   assert.ok(none.record.sessions.flatMap((session) => session.calls).every((call) => call.paidMicroUsd === null))
   assert.equal(none.record.judgement!.paid.checked, 0)
-  validateBilling(stored(none.record), { auditedPeerId: none.peerId })
+  validateAudited(stored(none.record), { auditedPeerId: none.peerId })
 })
 
 test('validateBilling holds the stored payments to whole micro-USDC on answered calls, and to the judgement they gave', async () => {
@@ -478,9 +484,9 @@ test('validateBilling holds the stored payments to whole micro-USDC on answered 
       for (const call of record.sessions.flatMap((session) => session.calls)) call.paidMicroUsd = null
     }), stepAbove.peerId, /judgement does not follow/],
   ]
-  for (const [name, tampered, peerId, message] of refusals) assert.throws(() => validateBilling(tampered, { auditedPeerId: peerId }), message, name)
-  validateBilling(stored(honest.record), { auditedPeerId: honest.peerId })
-  validateBilling(stored(stepAbove.record), { auditedPeerId: stepAbove.peerId })
+  for (const [name, tampered, peerId, message] of refusals) assert.throws(() => validateAudited(tampered, { auditedPeerId: peerId }), message, name)
+  validateAudited(stored(honest.record), { auditedPeerId: honest.peerId })
+  validateAudited(stored(stepAbove.record), { auditedPeerId: stepAbove.peerId })
 })
 
 // ── what a record must follow from ───────────────────────────────────────────────────────────────────────────────
@@ -513,7 +519,7 @@ test('a seller on a host whose own 1,624-token prompt is cached and counted by t
   assert.ok(!codes(record).includes('FIRST_CALL_READ'), JSON.stringify(record.judgement!.fixedPrefix))
   assert.ok(!codes(record).includes('READ_PAST_EDIT'), JSON.stringify(record.judgement!.findings))
   assert.equal(record.outcome, 'clean', record.reason ?? '')
-  validateBilling(stored(record), { auditedPeerId: peerId })
+  validateAudited(stored(record), { auditedPeerId: peerId })
 })
 
 /** Each API shape, with a member the record does not send added to the request its seller signs. */
@@ -527,7 +533,7 @@ test('validateBilling refuses a signed request that carries tools, another reply
   for (const shape of SHAPES) {
     const honest = await audit(shape.seller)
     assert.equal(honest.record.variant, shape.name)
-    validateBilling(stored(honest.record), { auditedPeerId: honest.peerId })
+    validateAudited(stored(honest.record), { auditedPeerId: honest.peerId })
     const changes: Array<[string, (body: Record<string, unknown>) => Record<string, unknown>]> = [
       ['tools', (body) => ({ ...body, tools: [{ type: 'function', function: { name: 'lookup', description: 'x'.repeat(4_000), parameters: { type: 'object' } } }] })],
       ['limit', (body) => ({ ...body, [shape.limit]: 4_096 })],
@@ -535,7 +541,7 @@ test('validateBilling refuses a signed request that carries tools, another reply
     ]
     for (const [what, change] of changes) {
       const { record, peerId } = await audit(shape.seller, { alter: (_target, _path, body) => change(body) })
-      assert.throws(() => validateBilling(stored(record), { auditedPeerId: peerId }), /signed request is not the call's request/, `${shape.name}: ${what}`)
+      assert.throws(() => validateAudited(stored(record), { auditedPeerId: peerId }), /signed request is not the call's request/, `${shape.name}: ${what}`)
     }
   }
 })
@@ -557,9 +563,12 @@ test('validateBilling refuses a backing seller whose signed first call carries a
   assert.ok(request.usage, 'the backer signed its answer')
   const tampered = stored(record)
   tampered.crowd!.counts = [request.usage!.totalInput]
-  tampered.crowd!.backers = [{ peerId: backer, service: SERVICE, nonce, thinking: null, request }]
-  assert.throws(() => validateBilling(tampered, { auditedPeerId: peerId }), /billing check backing seller 1: its signed request is not the first call/)
+  tampered.crowd!.backers = [{ peerId: backer, service: SERVICE, nonce, requestIdSalt: BACKER_SALT, thinking: null, request }]
+  assert.throws(() => validateAudited(tampered, { auditedPeerId: peerId }), /billing check backing seller 1: its signed request is not the first call/)
 })
+
+/** A request ID secret for a backer stored by hand. */
+const BACKER_SALT = '0123456789abcdef0123456789abcdef'
 
 /** The first call of `nonce`'s session, asked of `peerId` over Chat with breakpoints through `proxy` and stored as signed, whatever it signs. */
 async function signedFirstCall(proxy: ReturnType<typeof mockBuyerProxy>, peerId: string, seed: string, nonce: string): Promise<BillingCallV1> {
@@ -585,9 +594,9 @@ test('a Messages or Responses seller whose reasoning is not itemised is never OU
     assert.ok(!codes(record).includes('OUTPUT_INFLATED'), `${record.variant}: ${JSON.stringify(record.judgement!.findings)}`)
     assert.equal(record.outcome, 'clean', `${record.variant}: ${record.reason}`)
     assert.equal(record.reasoningUnsuppressed, true)
-    validateBilling(stored(record), { auditedPeerId: peerId })
+    validateAudited(stored(record), { auditedPeerId: peerId })
     // A record that says its reasoning was suppressed on a call that sent no setting does not follow from its variant.
-    assert.throws(() => validateBilling({ ...stored(record), reasoningUnsuppressed: false }, { auditedPeerId: peerId }), /reasoning/)
+    assert.throws(() => validateAudited({ ...stored(record), reasoningUnsuppressed: false }, { auditedPeerId: peerId }), /reasoning/)
   }
 })
 
@@ -605,11 +614,11 @@ test('validateBilling refuses a Chat record whose thinking setting is not one di
     // A setting discovery sends passes.
     const real = await audit(seller, { thinking: { suppression: { overrides: { reasoning_effort: 'none' } }, unsuppressed: false } })
     assert.deepEqual(real.record.thinking, { overrides: { reasoning_effort: 'none' } })
-    validateBilling(stored(real.record), { auditedPeerId: real.peerId })
+    validateAudited(stored(real.record), { auditedPeerId: real.peerId })
     for (const [what, suppression] of settings) {
       const { record, peerId } = await audit(seller, { thinking: { suppression, unsuppressed: false } })
       assert.ok(record.variant === 'chat' || record.variant === 'chat+cc')
-      assert.throws(() => validateBilling(stored(record), { auditedPeerId: peerId }), /thinking setting is not one discovery sends/, `${record.variant}: ${what}`)
+      assert.throws(() => validateAudited(stored(record), { auditedPeerId: peerId }), /thinking setting is not one discovery sends/, `${record.variant}: ${what}`)
     }
   }
 })
@@ -631,8 +640,8 @@ test('validateBilling refuses a backing seller whose stored thinking setting is 
     assert.ok(request.usage, 'the backer signed its answer')
     const tampered = stored(record)
     tampered.crowd!.counts = [request.usage!.totalInput]
-    tampered.crowd!.backers = [{ peerId: backer, service: SERVICE, nonce, thinking: { overrides }, request }]
-    assert.throws(() => validateBilling(tampered, { auditedPeerId: peerId }), /billing check backing seller 1: its thinking setting is not one discovery sends/, Object.keys(overrides)[0])
+    tampered.crowd!.backers = [{ peerId: backer, service: SERVICE, nonce, requestIdSalt: BACKER_SALT, thinking: { overrides }, request }]
+    assert.throws(() => validateAudited(tampered, { auditedPeerId: peerId }), /billing check backing seller 1: its thinking setting is not one discovery sends/, Object.keys(overrides)[0])
   }
 })
 
@@ -641,9 +650,9 @@ test('validateBilling refuses a signed request that names a member twice, though
   const { record, peerId } = await audit({ behaviour: CHAT_CLAUDE, service: GPT }, {
     alter: (_target, _path, body) => `{"messages":${JSON.stringify(other)},${JSON.stringify(body).slice(1)}`,
   })
-  assert.throws(() => validateBilling(stored(record), { auditedPeerId: peerId }), /signed request is not the call's request/)
+  assert.throws(() => validateAudited(stored(record), { auditedPeerId: peerId }), /signed request is not the call's request/)
   const honest = await audit({ behaviour: CHAT_CLAUDE, service: GPT })
-  validateBilling(stored(honest.record), { auditedPeerId: honest.peerId })
+  validateAudited(stored(honest.record), { auditedPeerId: honest.peerId })
 })
 
 test('runBilling stores no thinking setting on Messages and Responses calls, and votes for the crowd with none', async () => {
@@ -659,12 +668,12 @@ test('runBilling stores no thinking setting on Messages and Responses calls, and
       proxyBaseUrl: 'http://127.0.0.1:8390', peerId: wallet.peerId, service, responseAuthReader: proxy.responseAuthReader,
       limiter: new ConcurrencyLimiter(4), fetchFn: proxy.fetchFn, protocols: shape.seller.behaviour.protocols, thinking: setting,
       reference: async () => measureBillingReference({ ask: mockReferenceAsk() }),
-      onFirstCall: (_call, _nonce, thinking) => { voted.push(thinking) },
+      onFirstCallStart: (pending) => { void pending.then((first) => voted.push(first.thinking)) },
     })
     assert.equal(record.variant, shape.name)
     assert.equal(record.thinking, null, shape.name)
     assert.deepEqual(voted, [null], shape.name)
-    validateBilling(stored(record), { auditedPeerId: wallet.peerId })
+    validateAudited(stored(record), { auditedPeerId: wallet.peerId })
   }
 })
 
@@ -674,16 +683,16 @@ test('validateBilling refuses a thinking setting stored on Messages or Responses
     const service = shape.seller.service ?? SERVICE
     const { record, peerId } = await audit(shape.seller)
     assert.equal(record.variant, shape.name)
-    validateBilling(stored(record), { auditedPeerId: peerId })
-    assert.throws(() => validateBilling({ ...stored(record), thinking: setting }, { auditedPeerId: peerId }), /stores a thinking setting on calls that carry none/, shape.name)
+    validateAudited(stored(record), { auditedPeerId: peerId })
+    assert.throws(() => validateAudited({ ...stored(record), thinking: setting }, { auditedPeerId: peerId }), /stores a thinking setting on calls that carry none/, shape.name)
     // A backer whose first call is in this API, its stored setting changed after the run.
     const audited = await audit({ behaviour: { ...CHAT_CLAUDE, inflateInput: 1_500, inflateFrom: 2 }, service }, { others: [shape.seller] })
     assert.equal(audited.record.crowd!.backers.length, 1, shape.name)
     assert.equal(audited.record.crowd!.backers[0]!.request!.variant, shape.name)
-    validateBilling(stored(audited.record), { auditedPeerId: audited.peerId })
+    validateAudited(stored(audited.record), { auditedPeerId: audited.peerId })
     const tampered = stored(audited.record)
     tampered.crowd!.backers[0]!.thinking = setting
-    assert.throws(() => validateBilling(tampered, { auditedPeerId: audited.peerId }), /billing check backing seller 1: stores a thinking setting on a call that carries none/, shape.name)
+    assert.throws(() => validateAudited(tampered, { auditedPeerId: audited.peerId }), /billing check backing seller 1: stores a thinking setting on a call that carries none/, shape.name)
   }
 })
 
@@ -703,7 +712,7 @@ test('a reference ask that reports 0 input tokens is asked again alone, and the 
   // A seller checked against it is judged, and its record follows from what it stores.
   const { record, peerId } = await audit({ behaviour: MESSAGES }, { reference: { zero: (call, index) => call === 1 && index === ANSWER_BASE_ASK } })
   assert.equal(record.outcome, 'clean', record.reason ?? '')
-  validateBilling(stored(record), { auditedPeerId: peerId })
+  validateAudited(stored(record), { auditedPeerId: peerId })
 })
 
 test('a reference ask that reports 0 input tokens on every try leaves the reference without a count', async () => {
@@ -852,7 +861,7 @@ test('an audit stopped while the reference counts the output suspects\' answers 
   assert.ok(record.answers.every((answer) => answer.inputTokens === null))
   assert.ok(!codes(record).includes('OUTPUT_INFLATED'))
   assert.notEqual(record.outcome, 'flag')
-  validateBilling(stored(record), { auditedPeerId: wallet.peerId })
+  validateAudited(stored(record), { auditedPeerId: wallet.peerId })
 })
 
 test('an output suspect\'s answer the reference counts as 0 input tokens is asked again alone, and stays uncounted, never 0, when it keeps doing so', async () => {
@@ -865,7 +874,7 @@ test('an output suspect\'s answer the reference counts as 0 input tokens is aske
   assert.ok(once.record.answers.every((answer) => answer.inputTokens !== null && answer.inputTokens > 0))
   assert.ok(once.record.sessions.flatMap((session) => session.calls).filter((call) => call.refAnswer !== undefined).every((call) => call.refAnswer !== null))
   assert.equal(once.record.outcome, 'flag', once.record.reason ?? '')
-  validateBilling(stored(once.record), { auditedPeerId: once.peerId })
+  validateAudited(stored(once.record), { auditedPeerId: once.peerId })
 
   const always = await audit(inflating, { others: [HONEST_BACKER], reference: { zero: (call, index) => call >= 2 && index === 0 } })
   assert.deepEqual(always.ask.calls, [asks, always.record.answers.length, 1, 1])
@@ -873,7 +882,7 @@ test('an output suspect\'s answer the reference counts as 0 input tokens is aske
   assert.equal(first.inputTokens, null)
   const [session, call] = first.id.split('#')
   assert.equal(always.record.sessions.find((entry) => entry.id === session)!.calls.find((entry) => entry.call === Number(call))!.refAnswer, null)
-  validateBilling(stored(always.record), { auditedPeerId: always.peerId })
+  validateAudited(stored(always.record), { auditedPeerId: always.peerId })
 })
 
 /** A bank whose reference endpoint was asked with `overrides` and, when given, a prefill. */
@@ -938,7 +947,7 @@ test('a seller that answers no billing call is undecided for too few answers, no
   assert.ok(codes(record).includes('INSUFFICIENT_CALLS'))
   assert.ok(!codes(record).includes('NO_REFERENCE'))
   assert.equal(record.judgement!.answeredCalls, 0)
-  validateBilling(stored(record), { auditedPeerId: peerId })
+  validateAudited(stored(record), { auditedPeerId: peerId })
 })
 
 // ── a Chat seller that refuses its thinking setting ──────────────────────────────────────────────────────────────
@@ -967,7 +976,7 @@ test('a Chat seller that refuses its thinking setting with HTTP 400 is asked aga
   assert.deepEqual(record.sessions.map((session) => session.calls.length), [8, 8, 7])
   assert.ok(record.sessions.every((session) => session.calls.every((call) => call.usage !== null)))
   assert.equal(record.outcome, 'clean', record.reason ?? '')
-  validateBilling(stored(record), { auditedPeerId: peerId })
+  validateAudited(stored(record), { auditedPeerId: peerId })
   // The refused request is paid for and stored with the rest.
   assert.equal(billingRequestCount(record), 24)
   assert.equal(BILLING_CHECK.requests(record).length, 24)
@@ -976,7 +985,7 @@ test('a Chat seller that refuses its thinking setting with HTTP 400 is asked aga
   assert.equal(withRefusal(inflating.record).thinkingRefused?.statusCode, 400)
   assert.equal(inflating.record.outcome, 'flag', inflating.record.reason ?? '')
   assert.ok(inflating.record.judgement!.diffFindings.includes('INFLATED_INPUT'))
-  validateBilling(stored(inflating.record), { auditedPeerId: inflating.peerId })
+  validateAudited(stored(inflating.record), { auditedPeerId: inflating.peerId })
 })
 
 test('a Chat seller asked without its refused thinking setting is never OUTPUT_INFLATED for reasoning it does not itemise', async () => {
@@ -985,7 +994,7 @@ test('a Chat seller asked without its refused thinking setting is never OUTPUT_I
   assert.equal(record.reasoningUnsuppressed, true)
   assert.ok(!codes(record).includes('OUTPUT_INFLATED'), JSON.stringify(record.judgement!.findings))
   assert.equal(record.outcome, 'clean', record.reason ?? '')
-  validateBilling(stored(record), { auditedPeerId: peerId })
+  validateAudited(stored(record), { auditedPeerId: peerId })
 })
 
 /** A seller's Chat setting at a level of the thinking table, as its audit's discovery stores it. */
@@ -1006,13 +1015,13 @@ test('a Chat seller asked at a thinking level that leaves reasoning on is not ju
     assert.equal(record.reasoningUnsuppressed, true, level)
     assert.deepEqual(record.judgement!.output.suspects, [], level)
     assert.deepEqual(record.answers, [], level)
-    validateBilling(stored(record), { auditedPeerId: peerId })
+    validateAudited(stored(record), { auditedPeerId: peerId })
     // A stored record of that setting that judges reasoning as suppressed is judged from its setting all the same.
     const suppressed = { ...stored(record), reasoningUnsuppressed: false }
     const judged = judgeBillingCanary(billingCanaryInput(suppressed))
     assert.equal(judged.outcome, 'clean', `${level}: ${judged.reason ?? ''}`)
     assert.ok(!judged.diffFindings.includes('OUTPUT_INFLATED'), level)
-    validateBilling(suppressed, { auditedPeerId: peerId })
+    validateAudited(suppressed, { auditedPeerId: peerId })
   }
 })
 
@@ -1022,7 +1031,7 @@ test('a Chat seller asked at the thinking level none is still judged on output i
   assert.equal(record.reasoningUnsuppressed, false)
   assert.equal(record.outcome, 'flag', record.reason ?? '')
   assert.ok(record.judgement!.diffFindings.includes('OUTPUT_INFLATED'))
-  validateBilling(stored(record), { auditedPeerId: peerId })
+  validateAudited(stored(record), { auditedPeerId: peerId })
 })
 
 test('a Chat seller sent breakpoints falls back from each refusal once, the breakpoints first, also when it refuses only its thinking setting', async () => {
@@ -1037,7 +1046,7 @@ test('a Chat seller sent breakpoints falls back from each refusal once, the brea
   assert.equal(record.reasoningUnsuppressed, true)
   assert.deepEqual(record.sessions.map((session) => session.calls.length), [8, 8, 7])
   assert.equal(record.outcome, 'clean', record.reason ?? '')
-  validateBilling(stored(record), { auditedPeerId: peerId })
+  validateAudited(stored(record), { auditedPeerId: peerId })
   assert.equal(billingPaidRequests(record).length, 25)
 
   // An HTTP 400 does not name the member refused, so the breakpoints go first: a seller that accepts them and refuses
@@ -1053,13 +1062,13 @@ test('a Chat seller sent breakpoints falls back from each refusal once, the brea
   assert.equal(withRefusal(onlyThinking.record).thinkingRefused?.statusCode, 400)
   assert.equal(onlyThinking.record.reasoningUnsuppressed, true)
   assert.equal(onlyThinking.record.outcome, 'clean', onlyThinking.record.reason ?? '')
-  validateBilling(stored(onlyThinking.record), { auditedPeerId: onlyThinking.peerId })
+  validateAudited(stored(onlyThinking.record), { auditedPeerId: onlyThinking.peerId })
 })
 
 test('validateBilling refuses a stored thinking refusal the rule does not fall back from, or one the record does not follow', async () => {
   const recovered = await audit({ behaviour: REFUSES_THINKING, service: GPT }, { thinking: SUPPRESSED })
   assert.ok(withRefusal(recovered.record).thinkingRefused, 'the first call was refused for its thinking setting')
-  validateBilling(stored(recovered.record), { auditedPeerId: recovered.peerId })
+  validateAudited(stored(recovered.record), { auditedPeerId: recovered.peerId })
   const refusal = withRefusal(stored(recovered.record)).thinkingRefused!
   const tamper = (base: BillingV1, change: (record: BillingV1) => void): BillingV1 => {
     const copy = stored(base)
@@ -1082,14 +1091,14 @@ test('validateBilling refuses a stored thinking refusal the rule does not fall b
     ['no reference', tamper(unreferenced.record, (record) => { withRefusal(record).thinkingRefused = refusal; record.thinking = null; record.reasoningUnsuppressed = true }), unreferenced.peerId, /asked the seller without a reference/],
     ['a request counted twice', tamper(recovered.record, (record) => { withRefusal(record).thinkingRefused!.requestIds = [record.sessions[0]!.calls[0]!.requestIds[0]!] }), recovered.peerId, /counts one request more than once/],
   ]
-  for (const [name, tampered, peerId, message] of refusals) assert.throws(() => validateBilling(tampered, { auditedPeerId: peerId }), message, name)
+  for (const [name, tampered, peerId, message] of refusals) assert.throws(() => validateAudited(tampered, { auditedPeerId: peerId }), message, name)
 })
 
 test('validateBilling refuses a stored thinking or breakpoint refusal without 1 to SIGNED_REQUEST_TRIES request IDs or its attempt costs', async () => {
   const thinking = await audit({ behaviour: REFUSES_THINKING, service: GPT }, { thinking: SUPPRESSED })
   const breakpoints = await audit({ behaviour: { ...CHAT_CLAUDE, rejectChatCacheControl: true } })
-  validateBilling(stored(thinking.record), { auditedPeerId: thinking.peerId })
-  validateBilling(stored(breakpoints.record), { auditedPeerId: breakpoints.peerId })
+  validateAudited(stored(thinking.record), { auditedPeerId: thinking.peerId })
+  validateAudited(stored(breakpoints.record), { auditedPeerId: breakpoints.peerId })
   const shapes: ReadonlyArray<[string, (refusal: Record<string, unknown>) => void]> = [
     ['no request IDs', (refusal) => { refusal['requestIds'] = [] }],
     ['more request IDs than a request is tried', (refusal) => {
@@ -1102,10 +1111,10 @@ test('validateBilling refuses a stored thinking or breakpoint refusal without 1 
   for (const [name, change] of shapes) {
     const onThinking = stored(thinking.record)
     change(withRefusal(onThinking).thinkingRefused as unknown as Record<string, unknown>)
-    assert.throws(() => validateBilling(onThinking, { auditedPeerId: thinking.peerId }), /thinking refusal the rule does not fall back from/, `thinking refusal: ${name}`)
+    assert.throws(() => validateAudited(onThinking, { auditedPeerId: thinking.peerId }), /thinking refusal the rule does not fall back from/, `thinking refusal: ${name}`)
     const onBreakpoints = stored(breakpoints.record)
     change(onBreakpoints.sessions[0]!.refused as unknown as Record<string, unknown>)
-    assert.throws(() => validateBilling(onBreakpoints, { auditedPeerId: breakpoints.peerId }), /session g1 stores a refusal the rule does not fall back from/, `breakpoint refusal: ${name}`)
+    assert.throws(() => validateAudited(onBreakpoints, { auditedPeerId: breakpoints.peerId }), /session g1 stores a refusal the rule does not fall back from/, `breakpoint refusal: ${name}`)
   }
 })
 
@@ -1119,7 +1128,7 @@ test('validateBilling refuses a thinking refusal no breakpoint refusal precedes 
   assert.equal(honest.record.sessions[0]!.breakpointsDropped, false)
   const thinking = await audit({ behaviour: REFUSES_THINKING, service: GPT }, { thinking: SUPPRESSED })
   const breakpoints = await audit({ behaviour: { ...CHAT_CLAUDE, rejectChatCacheControl: true } })
-  for (const { record, peerId } of [honest, thinking, breakpoints]) validateBilling(stored(record), { auditedPeerId: peerId })
+  for (const { record, peerId } of [honest, thinking, breakpoints]) validateAudited(stored(record), { auditedPeerId: peerId })
   const refusal = withRefusal(stored(thinking.record)).thinkingRefused!
   /** A stored copy with one change, made on its JSON as a hand-edited record would be. */
   const tamper = (base: BillingV1, change: (record: BillingV1, first: Record<string, unknown>) => void): BillingV1 => {
@@ -1139,7 +1148,7 @@ test('validateBilling refuses a thinking refusal no breakpoint refusal precedes 
     ['a breakpoint refusal whose session stores no calls', tamper(breakpoints.record, (_record, first) => { delete first['calls'] }), breakpoints.peerId, /session g1 stores a refusal the rule does not fall back from/],
     ['a session that is not an object', tamper(honest.record, (record) => { (record.sessions as unknown[])[1] = null }), honest.peerId, /session g2 is not the rule's session/],
   ]
-  for (const [name, tampered, peerId, message] of refusals) assert.throws(() => validateBilling(tampered, { auditedPeerId: peerId }), message, name)
+  for (const [name, tampered, peerId, message] of refusals) assert.throws(() => validateAudited(tampered, { auditedPeerId: peerId }), message, name)
 })
 
 // ── retries, protocols and diagnostics ───────────────────────────────────────────────────────────────────────────
@@ -1171,14 +1180,14 @@ test('a retried call that reads the prompt its own first try cached is no imposs
   assert.ok(!codes(record).includes('READ_ABOVE_PREFIX'), JSON.stringify(record.judgement!.findings))
   assert.deepEqual(record.judgement!.diffFindings, [])
   assert.equal(record.outcome, 'clean', record.reason ?? '')
-  validateBilling(stored(record), { auditedPeerId: peerId })
+  validateAudited(stored(record), { auditedPeerId: peerId })
 
   // What does not rest on the cache's history is still judged on those calls: input billed above the prompt.
   const inflating = await audit({ behaviour: { ...MESSAGES, inflateInput: 1_500, inflateFrom: 2 } }, { others: [HONEST_BACKER], reader: retried })
   assert.equal(inflating.record.outcome, 'flag', inflating.record.reason ?? '')
   assert.ok(inflating.record.judgement!.diffFindings.includes('INFLATED_INPUT'))
   assert.ok(!codes(inflating.record).includes('READ_ABOVE_PREFIX'), JSON.stringify(inflating.record.judgement!.findings))
-  validateBilling(stored(inflating.record), { auditedPeerId: inflating.peerId })
+  validateAudited(stored(inflating.record), { auditedPeerId: inflating.peerId })
 })
 
 test('a billing call whose signed request is not the planned probe, translated by the buyer to another API, is not read as the call\'s usage', async () => {
@@ -1202,7 +1211,7 @@ test('a billing call whose signed request is not the planned probe, translated b
     'a signed Chat exchange is not the usage of a Responses probe',
   )
   assert.notEqual(record.outcome, 'clean')
-  validateBilling(stored(record), { auditedPeerId: peerId })
+  validateAudited(stored(record), { auditedPeerId: peerId })
 })
 
 test('a reference ask that read a cache an earlier try or ask warmed does not raise the reference\'s own first-call cache', async () => {
@@ -1266,7 +1275,7 @@ test('waiting for spend rows that never come does not use up the billing check\'
     assert.notEqual(record.reason, STOPPED_DURING_BILLING)
     assert.equal(record.outcome, 'clean', record.reason ?? '')
     assert.ok(record.sessions.flatMap((session) => session.calls).every((call) => call.paidMicroUsd === null))
-    validateBilling(stored(record), { auditedPeerId: peerId })
+    validateAudited(stored(record), { auditedPeerId: peerId })
   } finally {
     clock.dispose()
   }
@@ -1290,7 +1299,7 @@ test('waiting for the reference to count the answers or for a slow seller of the
     assert.ok(record.answers.length >= 2)
     assert.equal(record.outcome, 'flag', record.reason ?? '')
     assert.ok(record.judgement!.diffFindings.includes('OUTPUT_INFLATED'))
-    validateBilling(stored(record), { auditedPeerId: peerId })
+    validateAudited(stored(record), { auditedPeerId: peerId })
   } finally {
     answersClock.dispose()
   }
@@ -1311,7 +1320,7 @@ test('waiting for the reference to count the answers or for a slow seller of the
     assert.equal(crowdClock.signal.aborted, false, 'the crowd\'s wait ran on the audited seller\'s total time')
     assert.equal(record.outcome, 'flag', record.reason ?? '')
     assert.equal(record.crowd?.backers.length, 1)
-    validateBilling(stored(record), { auditedPeerId: peerId })
+    validateAudited(stored(record), { auditedPeerId: peerId })
   } finally {
     crowdClock.dispose()
   }
@@ -1338,5 +1347,263 @@ test('the spend of calls a free seller answered is never waited for', async () =
   assert.ok(calls.every((call) => call.prices?.inputUsdPerMillion === 0 && call.prices.outputUsdPerMillion === 0))
   assert.equal(feed!.asked.length, 0, 'the spend of a free call was waited for')
   assert.equal(record.outcome, 'clean', record.reason ?? '')
-  validateBilling(stored(record), { auditedPeerId: peerId })
+  validateAudited(stored(record), { auditedPeerId: peerId })
+})
+
+// ── what a call's request IDs can and cannot say ─────────────────────────────────────────────────────────────────
+
+/** A stored copy with one change, made on its JSON as a hand-edited record would be. */
+const edited = (base: BillingV1, change: (record: BillingV1) => void): BillingV1 => {
+  const copy = stored(base)
+  change(copy)
+  return copy
+}
+
+/** The request ID a call's seller signed inside its ResponseAuth. */
+type SignedRecordId = { requestId: string }
+const signedRecord = (request: Pick<BillingCallV1, 'responseAuth'>): SignedRecordId => request.responseAuth!.record as unknown as SignedRecordId
+
+test('the request IDs stored beside a signed answer cannot change whether a call was retried, nor the cache verdict a confirmer reaches', async () => {
+  // g1#2 and g1#3 are each sent twice: their first tries are served and cached, but no ResponseAuth comes back.
+  const honest = await audit({ behaviour: MESSAGES }, { reader: missingAt([1, 3]) })
+  assert.equal(honest.record.outcome, 'clean', honest.record.reason ?? '')
+  validateAudited(stored(honest.record), { auditedPeerId: honest.peerId })
+  // Only the unsigned list changes: the first tries' IDs are dropped, the seller's signed answers stay as they are.
+  const dropped = edited(honest.record, (record) => {
+    for (const call of record.sessions[0]!.calls.slice(1, 3)) call.requestIds = [call.responseAuth!.requestId!]
+  })
+  assert.deepEqual(dropped.sessions[0]!.calls.slice(1, 3).map((call) => call.requestIds.length), [1, 1])
+  const input = billingCanaryInput(dropped)
+  assert.deepEqual(input.sessions[0]!.calls.slice(1, 3).map((call) => call.retried), [true, true], 'the signed answers are of second tries')
+  const rejudged = judgeBillingCanary(input)
+  assert.equal(rejudged.outcome, 'clean', rejudged.reason ?? '')
+  assert.ok(!rejudged.findings.some((finding) => finding.code === 'READ_ABOVE_PREFIX'), JSON.stringify(rejudged.findings))
+  validateAudited(dropped, { auditedPeerId: honest.peerId })
+  // A record that turns the dropped IDs into an accusation does not validate.
+  const forged = edited(dropped, (record) => {
+    const judgement = judgeBillingCanary(billingCanaryInput(record))
+    record.judgement = judgement
+    record.outcome = judgement.outcome
+    record.reason = judgement.reason
+  })
+  assert.equal(forged.outcome, 'clean', 'the unsigned request IDs turned a retry into an accusation')
+  validateAudited(forged, { auditedPeerId: honest.peerId })
+
+  // The other way: a seller that reads past the edits on calls answered at their first try cannot clear itself by
+  // adding an invented earlier try to those calls.
+  const blind = await audit({ behaviour: { ...MESSAGES, cache: 'blind' } }, { others: [HONEST_BACKER] })
+  assert.equal(blind.record.outcome, 'flag', blind.record.reason ?? '')
+  const edits = blind.record.sessions[2]!.calls.slice(3, 5)
+  assert.deepEqual(edits.map((call) => [call.call, call.requestIds.length]), [[4, 1], [5, 1]])
+  const padded = edited(blind.record, (record) => {
+    for (const call of record.sessions[2]!.calls.slice(3, 5)) call.requestIds = [randomUUID(), ...call.requestIds]
+  })
+  assert.deepEqual(padded.sessions[2]!.calls.slice(3, 5).map((call) => call.requestIds.length), [2, 2])
+  const paddedInput = billingCanaryInput(padded)
+  assert.deepEqual(paddedInput.sessions[2]!.calls.slice(3, 5).map((call) => call.retried), [undefined, undefined], 'the signed answers are of first tries')
+  const still = judgeBillingCanary(paddedInput)
+  assert.equal(still.outcome, 'flag', still.reason ?? '')
+  assert.ok(still.diffFindings.includes('READ_PAST_EDIT'), JSON.stringify(still.findings))
+  assert.ok(still.findings.find((finding) => finding.code === 'READ_PAST_EDIT')!.calls.includes('x1#4'))
+})
+
+/** An RFC 4122 version 4 UUID, the shape of every random request ID the buyer proxy sends. */
+const UUID_V4 = /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i
+
+test('every try of a billing call, each refused fallback among them, carries its own request ID, shaped as a random UUID and derived from a secret the seller never sees', async () => {
+  const behaviour: MockSellerBehaviour = { ...CHAT_CLAUDE, rejectChatCacheControl: true, rejectReasoningEffort: true }
+  const seed = '0123456789abcdef'
+  const nonces: Record<string, string> = { g1: '1111111111111111', g2: '2222222222222222', x1: '3333333333333333' }
+  const secrets = (fill: string): Record<string, string> => ({ g1: `${fill}1`.repeat(16), g2: `${fill}2`.repeat(16), x1: `${fill}3`.repeat(16) })
+  const run = async (salts: Record<string, string>): Promise<{ ids: string[]; sent: string[]; record: BillingV1; peerId: string }> => {
+    const wallet = sellerWallet()
+    const proxy = mockBuyerProxy(new Map([[wallet.peerId, { behaviour, wallet, service: SERVICE }]]))
+    let position = 0
+    // The breakpoint refusal and the thinking refusal come first; then g1#1 without either and g1#2 each fail their
+    // first try with HTTP 503, after the seller has served them.
+    const failing = (async (url: string | URL | Request, init?: RequestInit) => {
+      const at = position++
+      const answer = await proxy.fetchFn(url, init)
+      if (at !== 2 && at !== 4) return answer
+      const requestId = new Headers(init?.headers).get('x-antseed-request-id')!
+      return new Response('{"error":{"message":"busy"}}', { status: 503, headers: { 'content-type': 'application/json', 'x-antseed-request-id': requestId, 'retry-after': '0' } })
+    }) as typeof fetch
+    const record = await runBilling({
+      ...NO_WAIT,
+      proxyBaseUrl: 'http://127.0.0.1:8390', peerId: wallet.peerId, service: SERVICE, responseAuthReader: proxy.responseAuthReader,
+      limiter: new ConcurrencyLimiter(1), fetchFn: failing, protocols: behaviour.protocols, thinking: SUPPRESSED.suppression,
+      reference: async () => measureBillingReference({ ask: mockReferenceAsk(), seed, ...NO_RETRY_WAIT }),
+      nonce: (session) => nonces[session]!,
+      requestIdSalt: (session) => salts[session]!,
+    })
+    return {
+      ids: proxy.requests.map((request) => request.headers['x-antseed-request-id']!),
+      sent: proxy.requests.map((request) => JSON.stringify([request.path, request.headers, request.body])),
+      record,
+      peerId: wallet.peerId,
+    }
+  }
+  const first = await run(secrets('a'))
+  assert.equal(first.ids.length, 27)
+  assert.equal(first.record.sessions[0]!.refused?.statusCode, 400)
+  assert.equal(withRefusal(first.record).thinkingRefused?.statusCode, 400)
+  assert.deepEqual(first.record.sessions[0]!.calls.slice(0, 2).map((call) => call.requestIds.length), [2, 2])
+  for (const id of first.ids) assert.match(id, UUID_V4)
+  assert.equal(new Set(first.ids).size, first.ids.length, 'a request ID is sent twice')
+  // The secret is stored with each session and never reaches the seller, in a header or in a body.
+  assert.deepEqual(first.record.sessions.map((session) => session.requestIdSalt), Object.values(secrets('a')))
+  for (const salt of Object.values(secrets('a'))) assert.ok(first.sent.every((request) => !request.includes(salt)), 'a request carries the secret')
+  validateAudited(stored(first.record), { auditedPeerId: first.peerId })
+  // The same nonces and secrets give the same IDs, try for try; another secret alone gives none of them.
+  const again = await run(secrets('a'))
+  assert.deepEqual(again.ids, first.ids)
+  const other = await run(secrets('b'))
+  assert.equal(other.ids.length, first.ids.length)
+  assert.ok(other.ids.every((id) => !first.ids.includes(id)), 'another secret repeats a request ID')
+})
+
+test('validateBilling refuses a signed request ID that is not one the call\'s tries are sent under, and one signed answer stored twice', async () => {
+  const { record, peerId } = await audit({ behaviour: { ...MESSAGES, inflateInput: 1_500, inflateFrom: 2 } }, { others: [HONEST_BACKER] })
+  assert.equal(record.outcome, 'flag', record.reason ?? '')
+  assert.equal(record.crowd?.backers.length, 1)
+  validateAudited(stored(record), { auditedPeerId: peerId })
+  const refusals: ReadonlyArray<[string, BillingV1, RegExp]> = [
+    ['a signed request ID that is no try of the call, with the stored IDs changed to match', edited(record, (copy) => {
+      const call = copy.sessions[0]!.calls[1]!
+      const invented = randomUUID()
+      call.requestIds = [invented]
+      call.responseAuth!.requestId = invented
+      signedRecord(call).requestId = invented
+    }), /session g1 call 2: the seller's signed request ID does not match the probe's attempt schedule/],
+    ['two calls with one signed request ID', edited(record, (copy) => {
+      const calls = copy.sessions[0]!.calls
+      signedRecord(calls[2]!).requestId = signedRecord(calls[1]!).requestId
+    }), /session g1 call 3: the request ID beside its signed answer is not the one the seller signed/],
+    ['a call and a backing seller with one signed request ID', edited(record, (copy) => {
+      signedRecord(copy.crowd!.backers[0]!.request!).requestId = signedRecord(copy.sessions[0]!.calls[0]!).requestId
+    }), /backing seller 1: its signed request ID is not the one stored with it/],
+    ['a session whose request ID secret was changed', edited(record, (copy) => {
+      copy.sessions[1]!.requestIdSalt = 'f'.repeat(32)
+    }), /session g2 call 1: the seller's signed request ID does not match the probe's attempt schedule/],
+    ['a session without a request ID secret', edited(record, (copy) => {
+      delete (copy.sessions[1] as Partial<BillingV1['sessions'][number]>).requestIdSalt
+    }), /session g2 has no request ID secret of its own/],
+    ['two sessions with one request ID secret', edited(record, (copy) => {
+      copy.sessions[1]!.requestIdSalt = copy.sessions[0]!.requestIdSalt
+    }), /session g2 has no request ID secret of its own/],
+    ['a backing seller with the request ID secret of a session', edited(record, (copy) => {
+      copy.crowd!.backers[0]!.requestIdSalt = copy.sessions[0]!.requestIdSalt
+    }), /backing seller 1 has no request ID secret of its own/],
+  ]
+  for (const [name, tampered, pattern] of refusals) assert.throws(() => validateAudited(tampered, { auditedPeerId: peerId }), pattern, name)
+  // The same signed answer stored again, as the refusal of the call it answered: the refusal is checked first, so the
+  // call is the second place it is stored.
+  const breakpoints = await audit({ behaviour: { ...CHAT_CLAUDE, rejectChatCacheControl: true } })
+  validateAudited(stored(breakpoints.record), { auditedPeerId: breakpoints.peerId })
+  const twice = edited(breakpoints.record, (copy) => {
+    const session = copy.sessions[0]!
+    session.refused!.responseAuth = { ...structuredClone(session.calls[0]!.responseAuth!), status: 'invalid' }
+  })
+  assert.throws(() => validateAudited(twice, { auditedPeerId: breakpoints.peerId }), /session g1 call 1: one signed answer is stored more than once/)
+})
+
+test('an answer of a session stored without its request ID secret counts as a retry\'s', async () => {
+  const { record } = await audit({ behaviour: MESSAGES })
+  const input = billingCanaryInput(record)
+  assert.ok(input.sessions[0]!.calls.every((call) => call.retried === undefined), 'a first try counts as a retry')
+  const older = edited(record, (copy) => {
+    delete (copy.sessions[0] as Partial<BillingV1['sessions'][number]>).requestIdSalt
+  })
+  const unsalted = billingCanaryInput(older)
+  assert.ok(unsalted.sessions[0]!.calls.every((call) => call.retried === true))
+  assert.ok(unsalted.sessions[1]!.calls.every((call) => call.retried === undefined))
+})
+
+// ── concurrent crowds ────────────────────────────────────────────────────────────────────────────────────────────
+
+/**
+ * The session nonce a request leads with. A call changed from its first character (`mutateLines`) prefixes each line
+ * with `#<salt> ` and shifts every digit by the salt, so its nonce is shifted back.
+ */
+const nonceOf = (body: Record<string, unknown>): string | null => {
+  const found = /(?:#(\d+) )?Session ([0-9a-f]{16})\./.exec(JSON.stringify(body))
+  if (!found) return null
+  const salt = Number(found[1] ?? 0)
+  return found[2]!.replace(/[0-9]/g, (digit) => String((Number(digit) - salt + 100) % 10))
+}
+
+/** Resolves once `ready` holds, checked every 10ms, then waits `afterMs`. */
+async function once(ready: () => boolean, afterMs: number): Promise<void> {
+  while (!ready()) await new Promise((resolve) => setTimeout(resolve, 10))
+  await new Promise((resolve) => setTimeout(resolve, afterMs))
+}
+
+/** A billing screen over `sellers` behind one mock buyer proxy, its fetch wrapped by `wrap`. */
+function crowdScreen(sellers: Seller[], wrap: (proxy: ReturnType<typeof mockBuyerProxy>, peers: string[]) => typeof fetch) {
+  const wallets = sellers.map((seller) => ({ seller, wallet: sellerWallet() }))
+  const proxy = mockBuyerProxy(new Map(wallets.map(({ seller, wallet }) => [wallet.peerId, { behaviour: seller.behaviour, wallet, service: seller.service ?? SERVICE }])))
+  const peers = wallets.map(({ wallet }) => wallet.peerId)
+  const ask = mockReferenceAsk()
+  const screen = createBillingScreen<null>({
+    ...NO_WAIT,
+    sellers: wallets.map(({ seller, wallet }) => ({ peerId: wallet.peerId, service: seller.service ?? SERVICE, protocols: seller.behaviour.protocols })),
+    reference: async () => measureBillingReference({ ask, ...NO_RETRY_WAIT }),
+    proxyBaseUrl: 'http://127.0.0.1:8390', responseAuthReader: proxy.responseAuthReader, limiter: new ConcurrencyLimiter(4),
+    fetchFn: wrap(proxy, peers),
+  })
+  const check = (index: number) => screen.check(
+    { peerId: peers[index]!, service: sellers[index]!.service ?? SERVICE, serviceAliases: [], protocols: sellers[index]!.behaviour.protocols, pricing: MOCK_PRICES },
+    null, { suppression: null, unsuppressed: false },
+  )
+  return { proxy, peers, check }
+}
+
+const INFLATING: Seller = { behaviour: { ...MESSAGES, inflateInput: 1_500, inflateFrom: 2 } }
+
+test('two crowds that need a seller\'s vote while its own first call is still out share that call, and send it no probe of their own', async () => {
+  // C (index 0) starts its own check; its first call is held until A and B have sent every call and are in their crowds.
+  let held = false
+  const { proxy, peers, check } = crowdScreen([{ behaviour: MESSAGES }, INFLATING, INFLATING], (made, ids) => (async (url: string | URL | Request, init?: RequestInit) => {
+    const peer = new Headers(init?.headers).get('x-antseed-pin-peer')
+    if (peer === ids[0] && !held) {
+      held = true
+      const sent = (id: string) => made.requests.filter((request) => request.peerId === id).length
+      await once(() => sent(ids[1]!) >= 23 && sent(ids[2]!) >= 23, 200)
+    }
+    return made.fetchFn(url, init)
+  }) as typeof fetch)
+  const [c, a, b] = await Promise.all([check(0), check(1), check(2)])
+  const ownNonces = new Set(c.sessions.map((session) => session.nonce))
+  const toC = proxy.requests.filter((request) => request.peerId === peers[0])
+  const probes = toC.filter((request) => !ownNonces.has(nonceOf(request.body) ?? ''))
+  assert.equal(probes.length, 0, `the crowds sent C ${probes.length} probe(s) of their own while its first call was out`)
+  assert.equal(toC.length, 23)
+  for (const record of [a, b]) {
+    assert.ok(record.crowd, 'the crowd was asked')
+    assert.ok([...record.crowd!.backers, ...record.crowd!.others].some((voter) => voter.peerId === peers[0]), 'C\'s own first call is its vote')
+  }
+})
+
+test('two crowds waiting on a seller\'s vote that comes back unmeasured share one replacement probe', async () => {
+  // C (index 0) is only in the crowd. Its first probe is held until A, B and D have sent every call and are in their
+  // crowds, then refused with HTTP 422: one crowd sent it, the other two wait on it.
+  let held = false
+  const { proxy, peers, check } = crowdScreen([{ behaviour: MESSAGES }, INFLATING, INFLATING, INFLATING], (made, ids) => (async (url: string | URL | Request, init?: RequestInit) => {
+    const headers = new Headers(init?.headers)
+    if (headers.get('x-antseed-pin-peer') === ids[0] && !held) {
+      held = true
+      const sent = (id: string) => made.requests.filter((request) => request.peerId === id).length
+      await once(() => ids.slice(1).every((id) => sent(id) >= 23), 200)
+      return new Response('{"error":{"message":"unprocessable"}}', { status: 422, headers: { 'content-type': 'application/json', 'x-antseed-request-id': headers.get('x-antseed-request-id')! } })
+    }
+    return made.fetchFn(url, init)
+  }) as typeof fetch)
+  const records = await Promise.all([check(1), check(2), check(3)])
+  assert.ok(held, 'C was asked for its vote')
+  // The refused probe never reached the mock seller; every probe after it did.
+  const replacements = proxy.requests.filter((request) => request.peerId === peers[0])
+  assert.equal(replacements.length, 1, `${replacements.length} replacement probes were sent for one unmeasured vote`)
+  const nonces = new Set(records.flatMap((record) => [...(record.crowd?.backers ?? []), ...(record.crowd?.others ?? [])])
+    .filter((voter) => voter.peerId === peers[0]).map((voter) => voter.nonce))
+  assert.ok(nonces.size <= 1, 'the crowds tallied different votes of C')
 })

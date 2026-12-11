@@ -78,7 +78,7 @@ function exclusion(policy: RoutingPolicy, candidate: Candidate, peer: Peer | und
     const cut = before !== undefined || hasDiffVerdict(peer, model)
     const trust = before !== undefined ? candidate.trustScore ?? 0 : cut ? raw * DIFF_ROUTING_SHARE : raw
     if (trust < policy.minTrustScore) {
-      return `requires trust ${policy.minTrustScore}+ (it has ${Math.round(trust)}${cut ? `, ${Math.round(DIFF_ROUTING_SHARE * 100)}% of ${Math.round(raw)} after a DIFF model check` : ''})`
+      return `requires trust ${policy.minTrustScore}+ (it has ${Math.round(trust)}${cut ? `, ${Math.round(DIFF_ROUTING_SHARE * 100)}% of ${Math.round(raw)} after a DIFF verifier check` : ''})`
     }
   }
   if (policy.minReputation !== undefined && peer && (peer.reputationScore ?? 0) < policy.minReputation) return `requires reputation ${policy.minReputation}+`

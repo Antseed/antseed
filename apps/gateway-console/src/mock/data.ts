@@ -96,7 +96,7 @@ export function seed() {
       inputUsdPerMillion: Number(base.toFixed(2)), outputUsdPerMillion: Number((base * 3.5).toFixed(2)), cachedInputUsdPerMillion: m % 4 === 0 ? null : Number((base / 5).toFixed(3)),
     }
   })
-  // How each mock trust score adds up (usage + power + identity + free models, then model checks); index 5 has no score.
+  // How each mock trust score adds up (usage + power + identity + free models, then verifier checks); index 5 has no score.
   const MOCK_TRUST_PARTS: Array<TrustBreakdownView | null> = [
     { usage: 22, power: 52, identity: { score: 18, kind: 'github' }, freeModels: null },
     { usage: 18, power: 42, identity: { score: 18, kind: 'github' }, freeModels: null },
@@ -174,8 +174,8 @@ export function seed() {
       }),
     }))
   }
-  // Model checks: auditors found Epsilon's qwen3-coder-480b is very likely another model (DIFF);
-  // Alpha's and Gamma's offers of it, and Gamma's deepseek-v3.1, check out (SAME).
+  // Verifier checks: a check failed for Epsilon's qwen3-coder-480b (DIFF; the audit says why);
+  // Alpha's and Gamma's offers of it, and Gamma's deepseek-v3.1, pass every check (SAME).
   const checks: Array<[number, string[], string[]]> = [[4, ['qwen3-coder-480b'], []], [0, [], ['qwen3-coder-480b']], [2, [], ['deepseek-v3.1', 'qwen3-coder-480b']]]
   for (const [index, diffServices, sameServices] of checks) {
     const peer = peers[index]!

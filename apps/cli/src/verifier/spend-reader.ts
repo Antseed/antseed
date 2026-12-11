@@ -77,7 +77,9 @@ export function openSpendLookup(path: string): SpendLookup | null {
     return null
   }
   try {
-    db.pragma('busy_timeout = 2000')
+    // Never wait for a lock inside SQLite: a query blocks the event loop while it waits. A locked feed answers busy at
+    // once, and the reader tries again after an asynchronous pause within the caller's time (`createRequestSpendReader`).
+    db.pragma('busy_timeout = 0')
     const columns = new Set((db.prepare('SELECT name FROM pragma_table_info(?)').all('spend_events') as Array<{ name: string }>).map((column) => column.name))
     const needed = ['request_id', 'seller_peer_id', 'amount_usdc', 'input_tokens', 'output_tokens']
     if (!needed.every((column) => columns.has(column))) {
@@ -137,19 +139,30 @@ export function createRequestSpendReader(
     async waitForSpend(input) {
       const timeoutMs = input.timeoutMs ?? defaultTimeoutMs
       const deadline = Date.now() + timeoutMs
+      const lower = input.sellerPeerId.toLowerCase()
+      // The first round always reads, so a timeout of 0 still reads once; every query after it needs time left.
+      let first = true
+      const mayQuery = (): boolean => !input.signal?.aborted && (first || deadline - Date.now() > 0)
       for (;;) {
-        if (input.signal?.aborted) return null
-        let rows: SpendRow[]
+        if (!mayQuery()) return null
+        let rows: SpendRow[] | null = null
         try {
-          rows = lookup.spendRows(input.requestId, input.sellerPeerId.toLowerCase())
-          if (rows.length === 0 && input.sellerPeerId !== input.sellerPeerId.toLowerCase()) rows = lookup.spendRows(input.requestId, input.sellerPeerId)
-        } catch {
-          return null
+          rows = lookup.spendRows(input.requestId, lower)
+          if (rows.length === 0 && input.sellerPeerId !== lower) {
+            if (!mayQuery()) return null
+            rows = lookup.spendRows(input.requestId, input.sellerPeerId)
+          }
+        } catch (error) {
+          // A feed the buyer is writing is busy for a moment: read again within the time. Any other failure is no spend.
+          if (!isBusyError(error)) return null
+          rows = null
         }
-        const spend = inferenceSpendOf(rows)
+        first = false
+        const spend = rows === null ? null : inferenceSpendOf(rows)
         if (spend !== null) return spend
-        if (Date.now() >= deadline) return null
-        await pause(Math.min(SPEND_POLL_INTERVAL_MS, Math.max(1, deadline - Date.now())), input.signal)
+        const remaining = deadline - Date.now()
+        if (remaining <= 0 || input.signal?.aborted) return null
+        await pause(Math.min(SPEND_POLL_INTERVAL_MS, remaining), input.signal)
       }
     },
     close() {
@@ -160,6 +173,14 @@ export function createRequestSpendReader(
       }
     },
   }
+}
+
+/** Whether a SQLite error is a lock another connection holds: busy or locked, which passes once it lets go. */
+function isBusyError(error: unknown): boolean {
+  const code = (error as { code?: unknown } | null)?.code
+  if (typeof code === 'string' && (code.startsWith('SQLITE_BUSY') || code.startsWith('SQLITE_LOCKED'))) return true
+  const message = error instanceof Error ? error.message : ''
+  return message.includes('database is locked') || message.includes('database is busy')
 }
 
 function wholeBigInt(value: unknown): bigint | null {

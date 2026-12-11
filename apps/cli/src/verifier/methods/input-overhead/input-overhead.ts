@@ -4,8 +4,11 @@ import { isSafeProbe } from '@antseed/node/payments'
 import type { AuditTaskLimiter } from '../../audit-concurrency.js'
 import { costOfRequests, requestCountOf, type AuditCostSummaryV1, type PaidRequest } from '../../proxy-evidence.js'
 import type { ResponseAuthReader } from '../../response-auth-reader.js'
-import type { SellerClock } from '../shared/seller-clock.js'
-import { sendSignedRequest, type SignedSellerRequestInput } from '../shared/signed-seller-request.js'
+import { isAuditedModelService, type AuditedModel } from '../shared/audited-model.js'
+import { createCrowdVoteCache } from '../shared/crowd-votes.js'
+import { runOffClock, type SellerClock } from '../shared/seller-clock.js'
+import type { SignedSellerRequestInput } from '../shared/signed-seller-request.js'
+import { overTokenLine, withinTokenLine } from '../shared/token-tolerance.js'
 import {
   REFERENCE_ROUTE_AMBIGUOUS,
   REFERENCE_TIME_LIMIT_MS,
@@ -15,7 +18,7 @@ import {
   type TokenizerReferenceAsk,
   type TokenizerSellerRequestV1,
 } from '../tokens/tokenizer-precheck.js'
-import { signedAsStored, signedFor, signedUsage } from '../tokens/signed-input.js'
+import { askSignedInput, signedAsStored, signedFor, signedUsage } from '../tokens/signed-input.js'
 import { asError, peerComparisonKey, untilAbortedOr } from '../../utils.js'
 
 /**
@@ -95,12 +98,12 @@ export function inputOverheadRuleById(id: string): InputOverheadRule | undefined
  * tokens. Integer arithmetic, so the line is exact.
  */
 export function overLine(signed: number, reference: number, rule: InputOverheadRule = INPUT_OVERHEAD_RULE): boolean {
-  return (signed - reference) * 100 > rule.percent * reference + rule.tokens * 100
+  return overTokenLine(signed, reference, rule)
 }
 
 /** Whether a count is within the line of the reference on both sides: what backs the reference, and what makes a group. */
 export function withinLine(count: number, reference: number, rule: InputOverheadRule = INPUT_OVERHEAD_RULE): boolean {
-  return Math.abs(count - reference) * 100 <= rule.percent * reference + rule.tokens * 100
+  return withinTokenLine(count, reference, rule)
 }
 
 /**
@@ -371,8 +374,11 @@ export async function runInputOverhead(input: SellerAskInput & {
   rule?: InputOverheadRule
   /** What the model's sellers sign for the long text, this seller's own first count included. */
   crowd?: (own: TokenizerSellerRequestV1, reference: InputOverheadReferenceV1) => Promise<InputOverheadCrowdV1>
-  /** Told of each long-text ask of the seller once it is answered: its count is the seller's vote for others. */
-  onAsked?: (request: TokenizerSellerRequestV1) => void
+  /**
+   * Told of the seller's first long-text ask as it leaves, before it is answered: its count is the seller's vote for
+   * others, so a crowd that needs it waits for it instead of asking the seller again.
+   */
+  onFirstAsk?: (pending: Promise<TokenizerSellerRequestV1>) => void
 }): Promise<InputOverheadV1> {
   const rule = input.rule ?? INPUT_OVERHEAD_RULE
   const stop = input.clock?.signal ?? input.signal
@@ -384,9 +390,10 @@ export async function runInputOverhead(input: SellerAskInput & {
   if (count === null) return done('inconclusive', `no reference to compare with: ${reference.failure ?? 'the reference gave no count'}`)
   let judged = judgeInputOverheadAsks([], count, rule)
   while (judged.decision === 'ask-again') {
-    const request = await askSeller(sellerInput, rule, reference.text)
+    const pending = askSignedInput(sellerInput, rule.maxTokens, reference.text)
+    if (seller.length === 0) input.onFirstAsk?.(pending)
+    const request = await pending
     seller.push(request)
-    if (request.signedInputTokens !== null) input.onAsked?.(request)
     judged = judgeInputOverheadAsks(seller.map((asked) => asked.signedInputTokens), count, rule)
   }
   if (judged.decision === 'unread') {
@@ -401,10 +408,7 @@ export async function runInputOverhead(input: SellerAskInput & {
   try {
     // The crowd runs on its own time limit; waiting for other sellers is no time of this seller's audit.
     const ask = input.crowd
-    if (ask) {
-      const wait = (): Promise<InputOverheadCrowdV1> => ask(seller[0]!, reference)
-      crowd = await (input.clock?.offClock ? input.clock.offClock(wait) : wait())
-    }
+    if (ask) crowd = await runOffClock(input.clock, () => ask(seller[0]!, reference))
   } catch (error) {
     unfinished = { reason: asError(error).message, requests: error instanceof InputOverheadCrowdIncomplete ? error.requests : [] }
   }
@@ -414,36 +418,6 @@ export async function runInputOverhead(input: SellerAskInput & {
   if (unfinished) return ended(unfinished.reason)
   const objection = inputOverheadCrowdObjection(crowd, count, rule)
   return { ...done(objection === null ? 'inflated' : 'inconclusive', objection), ...(crowd ? { crowd } : {}) }
-}
-
-/** One request of the long text (`sendSignedRequest`): enough only when the signed response reports its input tokens. */
-async function askSeller(
-  input: SellerAskInput,
-  rule: InputOverheadRule,
-  content: string,
-  onRecord?: (record: TokenizerSellerRequestV1) => void,
-  /** Called each time a try leaves the limiter for the seller. */
-  onSend?: () => void,
-): Promise<TokenizerSellerRequestV1> {
-  const record: TokenizerSellerRequestV1 = {
-    requestIds: [], statusCode: null, signedInputTokens: null, cachedInput: false, attemptCosts: [], responseAuth: null, failureReason: null,
-  }
-  onRecord?.(record)
-  const body = new TextEncoder().encode(JSON.stringify({ model: input.service, messages: [{ role: 'user', content }], max_tokens: rule.maxTokens, stream: false }))
-  return sendSignedRequest({ ...input, ...(onSend ? { onSend } : {}) }, body, record, {
-    reset: (request) => {
-      request.signedInputTokens = null
-      request.cachedInput = false
-      delete request.cache
-    },
-    inspect: (request) => {
-      const usage = signedUsage(request)
-      request.signedInputTokens = usage.inputTokens
-      request.cachedInput = usage.cachedInput
-      if (usage.cachedInput) request.cache = { ...usage.cache }
-      return usage.inputTokens === null ? 'the response the seller signed reports no input tokens' : null
-    },
-  })
 }
 
 /** A seller this check asks. */
@@ -489,9 +463,9 @@ export function createInputOverheadScreen<Settings>(input: {
   let reference: Promise<InputOverheadReferenceV1> | null = null
   const ready = (settings: Settings): Promise<InputOverheadReferenceV1> => (reference ??= input.reference(settings))
   type Vote = { seller: InputOverheadSeller; request: TokenizerSellerRequestV1 | null }
-  // Each peer's long-text count, measured or in flight: its own check's first ask, or one sent for another's crowd.
-  const votes = new Map<string, Promise<Vote>>()
   const measuredVote = (vote: Vote | null): boolean => vote?.request?.signedInputTokens != null
+  // Each peer's long-text count, measured or in flight: its own check's first ask, or one sent for another's crowd.
+  const votes = createCrowdVoteCache<Vote>(measuredVote)
   let told = false
   const askInput = (seller: InputOverheadSeller, stop: { signal?: AbortSignal; clock?: SellerClock }): SellerAskInput => ({
     proxyBaseUrl: input.proxyBaseUrl, peerId: seller.peerId, service: seller.service, serviceAliases: seller.serviceAliases,
@@ -519,15 +493,15 @@ export function createInputOverheadScreen<Settings>(input: {
           // but only the tries that left the limiter: one still waiting for a slot is never sent.
           let sent: TokenizerSellerRequestV1 | null = null
           let dispatched = 0
-          const asked = askSeller(
+          const asked = askSignedInput(
             askInput({ ...other, serviceAliases: other.serviceAliases ?? seller.serviceAliases }, { signal: limit }),
-            rule,
+            rule.maxTokens,
             measured.text,
             (request) => { sent = request },
             () => { dispatched += 1 },
           ).then((request) => ({ seller: other, request }), () => ({ seller: other, request: null }))
-          votes.set(peer, asked)
-          void asked.then((vote) => { if (!measuredVote(vote) && votes.get(peer) === asked) votes.delete(peer) })
+          // Kept before any wait, so a crowd that finds this seller's vote failed too waits for this one.
+          votes.track(peer, asked)
           const vote = await inTime(asked)
           const request = sent as TokenizerSellerRequestV1 | null
           if (request && dispatched > 0) requests.push({ requestCount: dispatched, attemptCosts: [...request.attemptCosts] })
@@ -539,7 +513,12 @@ export function createInputOverheadScreen<Settings>(input: {
           if (!known) return askAfresh(peer, other)
           const vote = await inTime(known)
           if (vote === null) return { seller: other, request: null }
-          return measuredVote(vote) ? vote : askAfresh(peer, other)
+          if (measuredVote(vote)) return vote
+          // A shared ask that ended without a measure is asked again, once: a crowd that finds another's new ask for
+          // that seller already out waits for it.
+          const replacement = votes.get(peer)
+          if (replacement && replacement !== known) return (await inTime(replacement)) ?? { seller: other, request: null }
+          return askAfresh(peer, other)
         }))
         if (pending) {
           throw new InputOverheadCrowdIncomplete(`not every other seller of the model answered within ${timeLimitMs}ms, `
@@ -559,9 +538,10 @@ export function createInputOverheadScreen<Settings>(input: {
         rule,
         reference: () => ready(settings),
         crowd,
-        // This seller's first long-text count is its vote for the others, unless one is known already.
-        onAsked: (request) => {
-          if (!votes.has(key(seller))) votes.set(key(seller), Promise.resolve({ seller, request }))
+        // This seller's first long-text ask is its vote for the others, unless one is known already: published as it
+        // leaves, so a crowd that needs it meanwhile waits for it instead of asking the seller again.
+        onFirstAsk: (pending) => {
+          votes.rememberIfAbsent(key(seller), pending.then((request) => ({ seller, request }), () => ({ seller, request: null })))
         },
       })
       if (record.crowd && record.outcome !== 'inflated' && !told) {
@@ -656,7 +636,10 @@ export function describeInputOverhead(record: InputOverheadV1): string {
  * verified ResponseAuth for the long text alone; the seller was asked as the run asks; the crowd's tallies and backers
  * hold; and the outcome is the rule's. Throws otherwise. It does not verify the signatures again.
  */
-export function validateInputOverhead(record: InputOverheadV1, context: { auditedPeerId?: string }): void {
+export function validateInputOverhead(
+  record: InputOverheadV1,
+  context: { auditedPeerId?: string; auditedService: string; model?: string },
+): void {
   const rule = inputOverheadRuleById(record.rule?.id)
   if (!rule || canonicalJsonStringify(rule) !== canonicalJsonStringify(record.rule)) throw new Error('input overhead check uses an unknown rule')
   const fail = (outcome: InputOverheadOutcome): void => {
@@ -695,7 +678,8 @@ export function validateInputOverhead(record: InputOverheadV1, context: { audite
     const tallied = inputOverheadCrowd(crowd.counts, count!, rule, crowd.requests, crowd.backers, crowd.others)
     if (canonicalJsonStringify(tallied) !== canonicalJsonStringify(crowd)) throw new Error('input overhead check crowd does not follow from its counts')
     if (!crowd.counts.includes(record.seller[0]!.signedInputTokens)) throw new Error('input overhead check crowd leaves out the seller\'s own count')
-    validateVoters(crowd, record.seller[0]!.signedInputTokens!, reference.text, count!, rule, new Set(requestIds), context.auditedPeerId)
+    const audited: AuditedModel = { ...(context.model !== undefined ? { model: context.model } : {}), service: context.auditedService }
+    validateVoters(crowd, record.seller[0]!.signedInputTokens!, reference.text, count!, rule, new Set(requestIds), context.auditedPeerId, audited)
   }
   if (needsCrowd) outcome = inputOverheadCrowdObjection(record.crowd, count, rule) === null ? 'inflated' : 'inconclusive'
   fail(outcome)
@@ -714,6 +698,7 @@ function validateVoters(
   rule: InputOverheadRule,
   requestIds: Set<string>,
   auditedPeerId: string | undefined,
+  audited: AuditedModel,
 ): void {
   if (crowd.backers.length !== crowd.agree) throw new Error(`input overhead check crowd counts ${crowd.agree} seller(s) within the line but holds the signed answers of ${crowd.backers.length}`)
   // The audited seller's own count is off the line (it is over it), so every other count off it is another seller's.
@@ -731,6 +716,10 @@ function validateVoters(
     if (!signedFor(request, text, usage)) throw new Error(`${where}: its signed request is not the long text`)
     const signer = request.responseAuth?.record?.sellerPeerId
     if (typeof signer !== 'string' || peerComparisonKey(signer) !== peerComparisonKey(voter.peerId)) throw new Error(`${where}: its response is not signed by it`)
+    // A vote about the audited model: signed for it or one of its names, whatever service is stored beside it.
+    if (!isAuditedModelService(request.responseAuth?.record?.advertisedService, audited)) {
+      throw new Error(`${where}: its response is signed for another model than the one audited`)
+    }
     for (const id of request.requestIds) {
       if (requestIds.has(id)) throw new Error(`${where}: counts a request more than once`)
       requestIds.add(id)

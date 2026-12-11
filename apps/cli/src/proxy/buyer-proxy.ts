@@ -5354,8 +5354,9 @@ export class BuyerProxy {
     const explicitProvider = getExplicitProviderOverride(serializedReq)
     const explicitPeerId = getExplicitPeerIdOverride(serializedReq, effectivePinnedPeer ?? undefined, bodyPinnedPeer)
     // A pinned request that must reach its seller in its own API (the verifier's billing probes): never translated.
-    // Honoured only with a pin, so a client cannot make automatic routing refuse sellers that translate.
-    const nativeProtocolOnly = Boolean(explicitPeerId) && isNativeProtocolOnlyHeader(serializedReq.headers[NATIVE_PROTOCOL_ONLY_HEADER])
+    // Honoured only with the caller's own pin, so a client cannot make automatic routing, or a seller a routing service
+    // picked, refuse sellers that translate.
+    const nativeProtocolOnly = source === 'direct' && Boolean(explicitPeerId) && isNativeProtocolOnlyHeader(serializedReq.headers[NATIVE_PROTOCOL_ONLY_HEADER])
     log(`Routing hints: provider=${explicitProvider ?? 'auto'} pin-peer=${explicitPeerId ?? 'none'}`)
     const trace = traceFor(res)
     if (trace) {
@@ -6289,13 +6290,11 @@ export class BuyerProxy {
     if (selectedRoutePlan.selection?.requiresTransform && nativeProtocolOnly) {
       // Defence in depth: routing plans no translated route for such a request, and none is sent.
       // The buyer refused it, so it never counts against the seller's health.
-      return {
-        done: false,
-        statusCode: 502,
-        responseBody: Buffer.from('No provider route speaks the request\'s API natively'),
-        responseHeaders: { 'content-type': 'text/plain', [ANTSEED_FAULT_ATTRIBUTION_HEADER]: 'buyer' },
-        errorMessage: null,
-      }
+      return dispatchFailure(
+        502,
+        { 'content-type': 'text/plain', [ANTSEED_FAULT_ATTRIBUTION_HEADER]: 'buyer' },
+        'No provider route speaks the request\'s API natively',
+      )
     }
     if (selectedRoutePlan.selection?.requiresTransform) {
       const transformKey = `${requestProtocol}→${selectedRoutePlan.selection.targetProtocol}`

@@ -16,3 +16,8 @@ export interface SellerClock {
    */
   offClock?<T>(fn: () => Promise<T>): Promise<T>
 }
+
+/** Runs `work` off the audit's total time when the clock can (`SellerClock.offClock`), else as it is. */
+export function runOffClock<T>(clock: SellerClock | undefined, work: () => Promise<T>): Promise<T> {
+  return clock?.offClock ? clock.offClock(work) : work()
+}

@@ -61,6 +61,11 @@ export interface SignedSellerRequestInput {
    * taken from here, in any letter case.
    */
   extraHeaders?: Readonly<Record<string, string>>
+  /**
+   * The request ID of each try (1-based), sent as `x-antseed-request-id` and signed by the seller in its ResponseAuth;
+   * a random UUID when absent. A check whose stored evidence must show which try a signed answer is of derives it.
+   */
+  requestIdForAttempt?: (attempt: number) => string
 }
 
 /** Times one request is sent before it counts as failed: the pre-check's and the output checks' alike. */
@@ -146,7 +151,7 @@ export async function sendSignedRequest<SellerRequest extends SignedSellerReques
       record.failureReason = 'the audit was stopped'
       break
     }
-    const requestId = randomUUID()
+    const requestId = input.requestIdForAttempt ? input.requestIdForAttempt(attempt) : randomUUID()
     let out = false
     let answered = false
     try {
@@ -283,20 +288,35 @@ export function signedExchange(request: SignedSellerRequestV1): { requestPath: s
   }
 }
 
+/** The request ID the seller signed inside a request's ResponseAuth record; null when it stores none. */
+export function signedRecordRequestId(request: Pick<SignedSellerRequestV1, 'responseAuth'>): string | null {
+  const id: unknown = (request.responseAuth?.record as { requestId?: unknown } | null | undefined)?.requestId
+  return typeof id === 'string' && id.length > 0 ? id : null
+}
+
 /**
- * The identities of a stored record's requests, for the check that reads it again: no request ID is used twice, no
- * authenticated request ID is used twice, and each authenticated request is one of its own tries. Throws the message
- * of the first that fails.
+ * The identities of a stored record's requests, for the check that reads it again: no request ID is used twice; the
+ * request ID beside a ResponseAuth and the one its seller signed inside it are the same; no authenticated request ID,
+ * beside or inside a ResponseAuth, is used twice; and each authenticated request is one of its own tries. Throws the
+ * message of the first that fails.
  */
 export function assertRequestIdentities(
   requests: readonly SignedSellerRequestV1[],
-  messages: { duplicateAttempt: string; duplicateAuthenticated: string; authenticatedNotAttempt: string },
+  messages: { duplicateAttempt: string; duplicateAuthenticated: string; authenticatedNotAttempt: string; authenticatedMismatch?: string },
 ): void {
   const requestIds = requests.flatMap((request) => request.requestIds)
   if (new Set(requestIds).size !== requestIds.length) throw new Error(messages.duplicateAttempt)
-  const signedIds = requests.flatMap((request) => (request.responseAuth?.requestId ? [request.responseAuth.requestId] : []))
+  const authenticated = requests.map((request) => {
+    const beside = request.responseAuth?.requestId || null
+    const signed = signedRecordRequestId(request)
+    if (beside !== null && signed !== null && beside !== signed) {
+      throw new Error(messages.authenticatedMismatch ?? 'a stored request ID is not the one its seller signed')
+    }
+    return [...new Set([beside, signed].filter((id): id is string => id !== null))]
+  })
+  const signedIds = authenticated.flat()
   if (new Set(signedIds).size !== signedIds.length) throw new Error(messages.duplicateAuthenticated)
-  if (requests.some((request) => request.responseAuth?.requestId && !request.requestIds.includes(request.responseAuth.requestId))) {
+  if (requests.some((request, index) => authenticated[index]!.some((id) => !request.requestIds.includes(id)))) {
     throw new Error(messages.authenticatedNotAttempt)
   }
 }

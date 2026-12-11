@@ -16,7 +16,7 @@ import { MODEL_TOKENIZER, PEER_ID, SERVICE, audit, referenceAsk, signedRecord, s
 import type { TokenizerPrecheckV1 } from '../tokens/tokenizer-precheck.js'
 import type { SellerClock } from '../shared/seller-clock.js'
 import { totalClock } from '../shared/seller-clock.test-support.js'
-import { waitUnlessStopped } from '../shared/signed-seller-request.js'
+import { SIGNED_REQUEST_TRIES, waitUnlessStopped } from '../shared/signed-seller-request.js'
 import {
   INPUT_OVERHEAD_RULE,
   createInputOverheadScreen,
@@ -74,7 +74,7 @@ test('in an audit, an honest seller is clean on one ask of the long text, and th
   // Two pre-check requests and one long-text ask; the other seller is not asked.
   assert.equal(precheckRequests.length, 3)
   assert.equal(result.cost.pricedExchangeCount, 3)
-  assert.doesNotThrow(() => validateInputOverhead(evidence.inputOverhead!, { auditedPeerId: PEER_ID }))
+  assert.doesNotThrow(() => validateInputOverhead(evidence.inputOverhead!, { auditedPeerId: PEER_ID, auditedService: SERVICE }))
   assert.deepEqual(passedChecks(evidence, result.questionsStatus!), ['tokens', 'input-overhead', 'kbf'])
 })
 
@@ -135,7 +135,7 @@ test('a seller that only undercounts the long text is inconclusive: no crowd is 
   assert.equal(backerRequests.filter(isLong).length, 0)
   assert.deepEqual(result.inputOverhead, { rule: INPUT_OVERHEAD_RULE.id, outcome: 'inconclusive' })
   assert.equal(result.status, 'SAME', 'flag-only: no result never blocks a SAME')
-  assert.doesNotThrow(() => validateInputOverhead(record, { auditedPeerId: PEER_ID }))
+  assert.doesNotThrow(() => validateInputOverhead(record, { auditedPeerId: PEER_ID, auditedService: SERVICE }))
 })
 
 test('in an audit, inflated input carries its numbers in the summary and costs what it asked', async () => {
@@ -151,7 +151,7 @@ test('in an audit, inflated input carries its numbers in the summary and costs w
   assert.equal(record.crowd?.agree, 1)
   assert.equal(inputOverheadRequestCount(record), 3)
   assert.equal(result.cost.pricedExchangeCount, 2 + 3)
-  assert.doesNotThrow(() => validateInputOverhead(record, { auditedPeerId: PEER_ID }))
+  assert.doesNotThrow(() => validateInputOverhead(record, { auditedPeerId: PEER_ID, auditedService: SERVICE }))
 })
 
 // ── confirmations ────────────────────────────────────────────────────────────────────────────────
@@ -308,7 +308,7 @@ function market(sellers: Record<string, Usage>, options: {
 
 /** The record holds, and its outcome is its own. */
 function valid(record: InputOverheadV1, peerId: string): void {
-  assert.doesNotThrow(() => validateInputOverhead(record, { auditedPeerId: peerId }))
+  assert.doesNotThrow(() => validateInputOverhead(record, { auditedPeerId: peerId, auditedService: SERVICE }))
 }
 
 test('a seller that bills short texts honestly and adds 71% to a long one is inflated', async () => {
@@ -426,10 +426,10 @@ test('a seller that only undercounts is inconclusive, and the model\'s other sel
   // A stored crowd, or one claimed undecided, for a seller that never went over the line is refused.
   const crowded = structuredClone(record)
   crowded.crowd = inputOverheadCrowd([record.seller[0]!.signedInputTokens], record.reference.count!)
-  assert.throws(() => validateInputOverhead(crowded, { auditedPeerId: 'a' }), /stores a crowd for a seller that was not over the line/)
-  assert.throws(() => validateInputOverhead({ ...structuredClone(record), crowdRequests: [] }, { auditedPeerId: 'a' }), /stores the requests of a crowd/)
+  assert.throws(() => validateInputOverhead(crowded, { auditedPeerId: 'a', auditedService: SERVICE }), /stores a crowd for a seller that was not over the line/)
+  assert.throws(() => validateInputOverhead({ ...structuredClone(record), crowdRequests: [] }, { auditedPeerId: 'a', auditedService: SERVICE }), /stores the requests of a crowd/)
   // Nor may it claim to be clean, or inflated.
-  assert.throws(() => validateInputOverhead({ ...structuredClone(record), outcome: 'clean' }, { auditedPeerId: 'a' }), /does not follow from its asks \(inconclusive\)/)
+  assert.throws(() => validateInputOverhead({ ...structuredClone(record), outcome: 'clean' }, { auditedPeerId: 'a', auditedService: SERVICE }), /does not follow from its asks \(inconclusive\)/)
 })
 
 test('an inflated seller with nobody to back the reference is inconclusive, whether alone or outvoted', async () => {
@@ -495,7 +495,7 @@ test('two inflated checks share the long text, its reference and the crowd\'s vo
 test('a stored record that does not follow from its signed responses is refused', async () => {
   const sellers = market({ a: (content) => referenceCount7(content) + 6_501, b: referenceCount7 })
   const { record } = await sellers.check('a')
-  const check = (changed: InputOverheadV1, pattern: RegExp, context: Parameters<typeof validateInputOverhead>[1] = { auditedPeerId: 'a' }) => (
+  const check = (changed: InputOverheadV1, pattern: RegExp, context: Parameters<typeof validateInputOverhead>[1] = { auditedPeerId: 'a', auditedService: SERVICE }) => (
     assert.throws(() => validateInputOverhead(changed, context), pattern)
   )
   const copy = (): InputOverheadV1 => structuredClone(record)
@@ -671,4 +671,66 @@ test('a crowd request still waiting for a slot of the limiter when the crowd\'s 
   release()
   await new Promise((resolve) => setTimeout(resolve, 50))
   assert.equal(sellers.calls.get('b')!.length, 0, 'a crowd request was sent after the crowd\'s time ran out')
+})
+
+test('concurrent crowds share a seller\'s own first ask while it is still out: the slow seller is asked the long text once', async () => {
+  let firstOut: () => void = () => {}
+  const out = new Promise<void>((resolve) => { firstOut = resolve })
+  // c counts like the reference, but its own first ask takes 200ms; a and b bill a prompt of their own and need the crowd.
+  const sellers = market({
+    a: (content) => referenceCount7(content) + 6_501, b: (content) => referenceCount7(content) + 9_000, c: referenceCount7,
+  }, {
+    limiter: new ConcurrencyLimiter(8),
+    onFetch: async (peer, content, call, signal) => {
+      if (peer !== 'c' || call !== 1 || !isLong(content)) return
+      firstOut()
+      await waitUnlessStopped(200, signal)
+    },
+  })
+  await sellers.ready()
+  const own = sellers.check('c')
+  // a and b reach their crowds while c's own first ask is still out.
+  await out
+  const [a, b, c] = await Promise.all([sellers.check('a'), sellers.check('b'), own])
+  assert.equal(c.record.outcome, 'clean')
+  assert.deepEqual([a.record.outcome, b.record.outcome], ['inflated', 'inflated'])
+  assert.equal(sellers.longAsks('c'), 1, 'a crowd asked c again while its own first ask was out')
+  // Both crowds hold c's own first ask as its vote.
+  const ownAsk = c.record.seller[0]!.requestIds
+  for (const record of [a.record, b.record]) {
+    assert.deepEqual(record.crowd!.backers.find((backer) => backer.peerId === 'c')?.request.requestIds, ownAsk)
+    valid(record, record === a.record ? 'a' : 'b')
+  }
+})
+
+test('concurrent crowds waiting on a seller\'s vote that fails share one replacement ask: the seller is asked once more, not once per crowd', async () => {
+  let firstOut: () => void = () => {}
+  const out = new Promise<void>((resolve) => { firstOut = resolve })
+  // c's first ask for the crowd is slow and every try of it signs no input tokens; asked again, c counts like the
+  // reference. x, a and b bill a prompt of their own, so each of their crowds needs c's vote.
+  const sellers = market({
+    x: (content) => referenceCount7(content) + 6_501,
+    a: (content) => referenceCount7(content) + 7_000,
+    b: (content) => referenceCount7(content) + 9_000,
+    c: (content, call) => (call <= SIGNED_REQUEST_TRIES ? null : referenceCount7(content)),
+  }, {
+    limiter: new ConcurrencyLimiter(8),
+    onFetch: async (peer, _content, call, signal) => {
+      if (peer !== 'c' || call !== 1) return
+      firstOut()
+      await waitUnlessStopped(150, signal)
+    },
+  })
+  await sellers.ready()
+  const records = await Promise.all(['x', 'a', 'b'].map(async (peer) => {
+    const checked = await sellers.check(peer)
+    return { peer, record: checked.record }
+  }))
+  await out
+  // One crowd sent the first ask (every try of it); the two that waited on it share one replacement.
+  assert.equal(sellers.longAsks('c'), SIGNED_REQUEST_TRIES + 1, 'each waiting crowd sent a replacement ask of its own')
+  const replacements = records.flatMap(({ record }) => record.crowd?.backers.filter((backer) => backer.peerId === 'c') ?? [])
+  assert.ok(replacements.length >= 2, JSON.stringify(records.map(({ record }) => record.crowd?.counts)))
+  assert.equal(new Set(replacements.map((backer) => JSON.stringify(backer.request.requestIds))).size, 1, 'the waiting crowds tallied different answers of c')
+  for (const { peer, record } of records) valid(record, peer)
 })

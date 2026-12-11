@@ -238,6 +238,8 @@ export interface StoredRequest {
 export interface StoredAuditContext {
   /** The seller the evidence is about (`target.peerId`). */
   auditedPeerId: string
+  /** The service the seller was audited as (`target.service`). */
+  auditedService: string
   /** The other records of the same evidence file: the echo check reads the pre-check's outcome. */
   records: StoredCheckRecords
   /** Who reads the record: submit its own audit, or a confirmer the first auditor's (the texts say whose). */

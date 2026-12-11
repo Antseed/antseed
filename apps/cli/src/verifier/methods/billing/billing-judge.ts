@@ -2,9 +2,10 @@
 // up to what was sent and delivered, whether the cache usage it reports is possible, and how much of a repeated prefix it
 // serves as cached. The buyer's signed payment step of each call is held against its usage too, as a report only.
 //
-// Pure and deterministic, with no runtime imports (type-only imports at most): `runBilling`, `validateBilling`,
-// `verifier submit`, a confirming auditor and the testbench (plain Node, which strips the types) all run this exact
-// code, and its behaviour on fixed samples is part of the rules fingerprint (`billingJudgeFingerprint`).
+// Pure and deterministic: no `node:*` modules, no clock, no randomness and no dynamic imports. Its only runtime imports
+// are pure ones: the buyer's own cost calculation (`computeCostUsdc` from `@antseed/node`) and the shared token line
+// (`../shared/token-tolerance.js`). `runBilling`, `validateBilling`, `verifier submit` and a confirming auditor all run
+// this exact code, and its behaviour on fixed samples is part of the rules fingerprint (`billingJudgeFingerprint`).
 //
 // The canary (one audit of one seller): growing sessions, each an agent conversation behind a fresh nonce whose prompt
 // grows every turn (every prompt a prefix of the next), and one prefix-edit session: a cold call, two warm turns, an
@@ -25,13 +26,13 @@
 // Cache recognition (`judgeCacheRecognition`: h and its interval, retention, edit reuse, branch hits and their findings)
 // is report and routing evidence only: it never makes the check flag and never keeps a SAME from standing.
 
+import { computeCostUsdc } from '@antseed/node'
+import { overTokenLine, withinTokenLine, type TokenTolerance } from '../shared/token-tolerance.js'
+
 // ── rule ──────────────────────────────────────────────────────────────────────────────────────────────────────────
 
 /** A tolerance of `percent` percent of a token count plus `tokens` tokens. */
-export interface BillingTolerance {
-  readonly percent: number
-  readonly tokens: number
-}
+export type BillingTolerance = TokenTolerance
 
 export interface BillingRule {
   readonly id: string
@@ -227,8 +228,8 @@ export interface BillingCanaryCall {
   /** Micro-USDC the buyer signed for this call (the auditor's own channel); null or absent when unknown. */
   paidMicroUsd?: bigint | null
   /**
-   * The call was sent more than once with the same bytes: an earlier try may have been served and cached before its
-   * answer was lost, so the call can read its own prompt. No cache accusation rests on what it read, and no other call's
+   * The call's signed answer is of a retry, sent with the same bytes as an earlier try: that try may have been served
+   * and cached before its answer was lost, so the call can read its own prompt. No cache accusation rests on what it read, and no other call's
    * cache bound rests on it. Its signed usage is judged as any other call's on everything else.
    */
   retried?: boolean
@@ -368,6 +369,12 @@ export interface FixedPrefixExoneration {
   coveredByExtraInput: boolean | null
   /** First calls whose read is above the allowance. */
   calls: string[]
+  /**
+   * Every full-edit call answered was retried, so none is an observation (it may read what its own earlier try cached):
+   * (i) is unknown because of the retry, not because the seller's full edit missed or contradicted the prefix. Present
+   * only when true.
+   */
+  fullEditRetried?: true
 }
 
 export type OutputSkip = 'failed' | 'unfinished' | 'no-visible-text' | 'hidden-reasoning' | 'reasoning-unsuppressed'
@@ -464,12 +471,12 @@ export function slack(tokens: number, rule: BillingTolerance): number {
 
 /** Whether a signed input total is above the reference's count by more than the prompt tolerance (exact integers). */
 export function overLine(total: number, reference: number, rule: BillingRule = BILLING_RULE): boolean {
-  return (total - reference) * 100 > rule.promptTolerance.percent * reference + rule.promptTolerance.tokens * 100
+  return overTokenLine(total, reference, rule.promptTolerance)
 }
 
 /** Whether a count is within the prompt tolerance of the reference, on both sides. */
 export function withinLine(count: number, reference: number, rule: BillingRule = BILLING_RULE): boolean {
-  return Math.abs(count - reference) * 100 <= rule.promptTolerance.percent * reference + rule.promptTolerance.tokens * 100
+  return withinTokenLine(count, reference, rule.promptTolerance)
 }
 
 /** The largest input total not over the line for a reference count. */
@@ -596,14 +603,28 @@ export interface FixedPrefixObservation {
  * no read above the threshold, a full-edit read billed as extra input is a prefix too, and otherwise the prefix is the
  * largest first-call read up to the threshold.
  *
+ * A full-edit call that was answered only on a retry is no observation (`fullEditRetried`): its read may be what its own
+ * earlier try cached. Then (i) is unknown because of the retry, not because of the seller, and reads stable across
+ * sessions with only (iii) failing stay `unverified` even with a backed reference: the crowd backs the reference's total
+ * count, not what the host cached.
+ *
  * A known limit, kept on purpose: a host prompt the reference counts but never reports as cached on any of its asks,
- * which the seller's host cache misses on the full-edit call or on two of the three first calls, leaves (i) or (ii)
- * unknown with (iii) failing, and with a backed reference that is `failed`. A full-edit miss stays strict because
+ * which the seller's host cache misses on a fresh full-edit call or on two of the three first calls, leaves (i) or (ii)
+ * unknown with (iii) failing, and with a backed reference that is `failed`. A fresh full-edit miss stays strict because
  * treating it as undecided would let a seller fake the same first-call read in every session and report 0 on the
- * full-edit call. The honest case needs those exact host-cache misses in two auditors' own runs to be confirmed.
+ * full-edit call. The honest case needs those exact host-cache misses in two auditors' own runs to be confirmed. A
+ * seller can still force a retry on the full-edit call to leave its first-call reads `unverified`; faked first-call
+ * reads only lower its own bill, and a DIFF is still confirmed only by a second auditor's own check.
  */
 export function evaluateFixedPrefixExoneration(
-  input: { firstCalls: readonly FixedPrefixObservation[]; fullEdit: FixedPrefixObservation | null; refFirstCallCached: number; backed: boolean },
+  input: {
+    firstCalls: readonly FixedPrefixObservation[]
+    fullEdit: FixedPrefixObservation | null
+    refFirstCallCached: number
+    backed: boolean
+    /** Every full-edit call answered was retried, so `fullEdit` is null because of the retry. */
+    fullEditRetried?: boolean
+  },
   rule: BillingRule = BILLING_RULE,
 ): FixedPrefixExoneration {
   const allowance = Math.max(rule.firstCallReadAllowance, isCount(input.refFirstCallCached) ? input.refFirstCallCached : 0)
@@ -614,8 +635,10 @@ export function evaluateFixedPrefixExoneration(
   const covered = (observation: FixedPrefixObservation): boolean | null => (observation.refPrompt === null ? null
     : observation.read <= Math.max(0, observation.total - observation.refPrompt) + slack(observation.refPrompt, rule.promptTolerance))
   const above = input.firstCalls.filter((observation) => observation.read > threshold)
+  const fullEditRetried = input.fullEditRetried === true
   const base: Omit<FixedPrefixExoneration, 'status' | 'honestFixedPrefix'> = {
     allowance, fullEditRead, boundedByFullEdit: null, stableAcrossSessions: null, coveredByExtraInput: null, calls: above.map((observation) => observation.id),
+    ...(fullEditRetried ? { fullEditRetried: true as const } : {}),
   }
   if (!above.length) {
     const firstReads = input.firstCalls.map((observation) => Math.min(observation.read, threshold))
@@ -640,8 +663,10 @@ export function evaluateFixedPrefixExoneration(
     return { ...base, ...conditions, status, honestFixedPrefix: prefix }
   }
   // Reads the same in every session and within the full-edit read are a fixed prefix whatever the reference counts:
-  // with only (iii) failing, nothing is decided, backed or not. With (i) or (ii) unknown, only an unbacked reference.
-  if (fails === 1 && coveredByExtraInput === false && ((boundedByFullEdit === true && stableAcrossSessions === true) || !input.backed)) {
+  // with only (iii) failing, nothing is decided, backed or not. So are reads the same in every session when the only
+  // full-edit observation was lost to a retry. With (i) unknown otherwise, or (ii) unknown, only an unbacked reference.
+  const bounded = boundedByFullEdit === true || (boundedByFullEdit === null && fullEditRetried)
+  if (fails === 1 && coveredByExtraInput === false && ((bounded && stableAcrossSessions === true) || !input.backed)) {
     return { ...base, ...conditions, status: 'unverified', honestFixedPrefix: prefix }
   }
   return { ...base, ...conditions, status: 'failed', honestFixedPrefix: 0 }
@@ -823,18 +848,17 @@ export function judgeOutputInflation(input: BillingCanaryInput, rule: BillingRul
 // ── payment ───────────────────────────────────────────────────────────────────────────────────────────────────────
 
 /**
- * Micro-USDC the usage costs at the call's prices, exactly as the buyer computes it (`computeCostUsdc` in
- * `@antseed/buyer-core`): the whole read at the cached price, the rest of the input (never below 0) at the input
- * price, the output at the output price, rounded to a whole micro-USDC.
+ * Micro-USDC the usage costs at the call's prices, computed by the buyer's own `computeCostUsdc`: the whole read at
+ * the cached price (the input price when no cached price is advertised), the rest of the input (never below 0) at the
+ * input price, the output at the output price, rounded to a whole micro-USDC.
  */
 export function fairUsageMicroUsd(usage: BillingCallUsage, prices: BillingCallPrices): bigint {
-  const cachedInputTokens = usage.cachedRead
-  const freshInputTokens = Math.max(0, usage.totalInput - cachedInputTokens)
-  const freshCost = freshInputTokens * prices.inputUsdPerMillion
-  const cachedCost = cachedInputTokens * cachedPriceOf(prices)
-  const outputCost = usage.outputTokens * prices.outputUsdPerMillion
-  const costUsd = (freshCost + cachedCost + outputCost) / 1_000_000
-  return BigInt(Math.max(0, Math.round(costUsd * 1_000_000)))
+  return computeCostUsdc(
+    Math.max(0, usage.totalInput - usage.cachedRead),
+    usage.outputTokens,
+    { ...prices, cachedInputUsdPerMillion: cachedPriceOf(prices) },
+    usage.cachedRead,
+  )
 }
 
 /**
@@ -878,7 +902,8 @@ const T_95 = [12.71, 4.30, 3.18, 2.78, 2.57, 2.45, 2.36, 2.31, 2.26, 2.23, 2.20,
  * reads over the sum of cacheable totals on warm calls inside the lifetime, with a 95% interval from a ratio estimator
  * over sessions. Resume calls (after a pause beyond the lifetime) give `retained7m`; edit calls give how much of the
  * unchanged part is served (`editShare`, apart for system-prompt and later-message edits); returns to an unchanged
- * branch give `branchHits`. Edit and resume calls never count in `h`.
+ * branch give `branchHits`. Edit and resume calls never count in `h`. A retried call counts in none of them (its read
+ * may be its own earlier try's), but a fresh call after it may read what it cached.
  *
  * Report and routing evidence only: nothing here makes the billing check flag.
  */
@@ -915,7 +940,10 @@ export function judgeCacheRecognition(
       anyCacheFields ||= usage.cacheFields
       const where = callId(session, call.call)
       const inside = call.gapS !== null && call.gapS <= rule.lifetimeS
-      if (call.kind === 'edit') {
+      // A retried call may read what its own earlier try cached: no observation of reuse across calls, but still a
+      // cache source for the fresh calls after it (kept in `previous` and `seen` below).
+      const observed = call.retried !== true
+      if (observed && call.kind === 'edit') {
         const basis = call.edit ? seen.get(call.edit.of) : undefined
         if (basis && call.edit && Number.isFinite(call.edit.kept)) {
           const kept = Math.max(0, Math.min(1, call.edit.kept)) * basis.totalInput
@@ -931,7 +959,7 @@ export function judgeCacheRecognition(
             if (bucket) { bucket.read += read; bucket.kept += kept }
           }
         }
-      } else if (call.call > 1 && previous && previousCall === call.call - 1 && previous.totalInput >= rule.minCacheable) {
+      } else if (observed && call.kind !== 'edit' && call.call > 1 && previous && previousCall === call.call - 1 && previous.totalInput >= rule.minCacheable) {
         const cacheable = previous.totalInput
         const read = Math.min(usage.cachedRead, cacheable)
         if (call.kind === 'resume' || !inside) {
@@ -1075,12 +1103,15 @@ export function judgeBillingCanary(input: BillingCanaryInput, rule: BillingRule 
   const fresh = answered.filter((entry) => entry.call.retried !== true)
   const firstCalls: FixedPrefixObservation[] = fresh.filter((entry) => entry.call.kind === 'cold' || entry.call.call === 1)
     .map((entry) => ({ id: entry.id, read: entry.usage.cachedRead, total: entry.usage.totalInput, refPrompt: entry.ref }))
-  const fullEdits = fresh.filter((entry) => entry.call.kind === 'edit' && entry.call.edit && entry.call.edit.kept <= 0)
+  const allFullEdits = answered.filter((entry) => entry.call.kind === 'edit' && entry.call.edit && entry.call.edit.kept <= 0)
+  const fullEdits = allFullEdits.filter((entry) => entry.call.retried !== true)
+  // Every full edit answered was retried: no observation, for a reason that is no evidence against the seller.
+  const fullEditRetried = fullEdits.length === 0 && allFullEdits.length > 0
   const fullEdit = fullEdits.length
     ? fullEdits.map((entry): FixedPrefixObservation => ({ id: entry.id, read: entry.usage.cachedRead, total: entry.usage.totalInput, refPrompt: entry.ref }))
       .reduce((best, entry) => (entry.read > best.read ? entry : best))
     : null
-  const fixedPrefix = evaluateFixedPrefixExoneration({ firstCalls, fullEdit, refFirstCallCached: input.refFirstCallCached, backed }, rule)
+  const fixedPrefix = evaluateFixedPrefixExoneration({ firstCalls, fullEdit, refFirstCallCached: input.refFirstCallCached, backed, fullEditRetried }, rule)
   if (fixedPrefix.status === 'failed') add('FIRST_CALL_READ', fixedPrefix.calls, `a first call behind a fresh nonce reads more than ${fixedPrefix.allowance} tokens, and no fixed prefix of the seller's own explains it`)
   else if (fixedPrefix.status === 'exonerated') add('SELLER_PREAMBLE', fixedPrefix.calls, `a fixed prefix of ${fixedPrefix.honestFixedPrefix} tokens of the seller's own, read on every call and billed as input`)
 
@@ -1274,26 +1305,33 @@ export function billingJudgeFingerprint(): Record<string, unknown> {
         round(judged.cache.h), round(judged.cache.hLow), round(judged.cache.editShare), judged.cache.branchHits, judged.bill]
     }),
     // Calls that read their own whole prompt, as a retry can after its first try was cached: judged as fresh calls,
-    // then as retried ones.
+    // then as retried ones, which count in no cache recognition figure.
     retried: [false, true].map((retried) => {
       const judged = judgeBillingCanary(sampleRetriedCanary(retried))
-      return [retried, judged.outcome, judged.diffFindings, judged.findings.map((finding) => [finding.code, finding.calls]), judged.fixedPrefix.status, judged.bill]
+      return [retried, judged.outcome, judged.diffFindings, judged.findings.map((finding) => [finding.code, finding.calls]), judged.fixedPrefix.status, judged.bill,
+        judged.cache.warmCalls, round(judged.cache.h), judged.cache.branchCalls, judged.cache.branchHits]
     }),
-    // Fresh first calls that read a fixed prompt billed as no extra input, bounded by the full-edit call's read: a
-    // fresh full-edit call bounds the prefix (unverified), a retried one bounds nothing (FIRST_CALL_READ).
-    retriedFullEdit: [false, true].map((retried) => {
-      const judged = judgeBillingCanary(sampleFullEditCanary(retried))
-      return [retried, judged.outcome, judged.diffFindings, judged.findings.map((finding) => [finding.code, finding.calls]), judged.fixedPrefix.status,
-        judged.fixedPrefix.honestFixedPrefix, judged.fixedPrefix.fullEditRead]
+    // Fresh first calls that read a fixed prompt billed as no extra input, with a backed reference: a fresh full-edit
+    // call reading the same bounds the prefix (unverified), a full edit answered only on a retry is no observation and
+    // leaves the stable prefix unverified too, and a fresh full edit that misses the cache leaves the reads unexplained
+    // (FIRST_CALL_READ).
+    retriedFullEdit: SAMPLE_FULL_EDITS.map((mode) => {
+      const judged = judgeBillingCanary(sampleFullEditCanary(mode))
+      return [mode, judged.outcome, judged.diffFindings, judged.findings.map((finding) => [finding.code, finding.calls]), judged.fixedPrefix.status,
+        judged.fixedPrefix.honestFixedPrefix, judged.fixedPrefix.fullEditRead, judged.fixedPrefix.fullEditRetried ?? false]
     }),
   }
 }
 
+/** How the full-edit call of `sampleFullEditCanary` reads: 3,000 tokens fresh or on a retry, or a fresh miss. */
+type SampleFullEdit = 'fresh' | 'retried' | 'fresh-miss'
+const SAMPLE_FULL_EDITS: readonly SampleFullEdit[] = ['fresh', 'retried', 'fresh-miss']
+
 /**
- * The `exact` canary whose first call of each session and full-edit call each read 3,000 tokens with nothing billed
- * above the reference's count, and are paid their usage; the full-edit call flagged as retried or not (`retried`).
+ * The `exact` canary whose first call of each session reads 3,000 tokens with nothing billed above the reference's
+ * count, and is paid its usage; the full-edit call reads the same, flagged as retried, or reads nothing (`mode`).
  */
-function sampleFullEditCanary(retried: boolean): BillingCanaryInput {
+function sampleFullEditCanary(mode: SampleFullEdit): BillingCanaryInput {
   const canary = sampleCanary('exact')
   return {
     ...canary,
@@ -1303,8 +1341,8 @@ function sampleFullEditCanary(retried: boolean): BillingCanaryInput {
         if (!call.usage) return call
         const fullEdit = call.kind === 'edit' && call.edit !== undefined && call.edit.kept <= 0
         if (call.call !== 1 && !fullEdit) return call
-        const usage = { ...call.usage, cachedRead: 3_000 }
-        return { ...call, usage, paidMicroUsd: fairUsageMicroUsd(usage, SAMPLE_PRICES), ...(fullEdit && retried ? { retried: true } : {}) }
+        const usage = { ...call.usage, cachedRead: fullEdit && mode === 'fresh-miss' ? 0 : 3_000 }
+        return { ...call, usage, paidMicroUsd: fairUsageMicroUsd(usage, SAMPLE_PRICES), ...(fullEdit && mode === 'retried' ? { retried: true } : {}) }
       }),
     })),
   }

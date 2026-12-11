@@ -33,11 +33,16 @@ export const INPUT_OVERHEAD_CHECK: RecordCheck<'inputOverhead'> = {
   }],
   summarize: summarizeInputOverhead,
   // An input overhead check must follow from the signed responses it stores.
-  validate: (record, context) => validateInputOverhead(record, { auditedPeerId: context.auditedPeerId }),
+  validate: (record, context) => validateInputOverhead(record, {
+    auditedPeerId: context.auditedPeerId,
+    auditedService: context.auditedService,
+    ...(context.audit?.referenceModel !== undefined ? { model: context.audit.referenceModel } : {}),
+  }),
   requests: (record) => [
     ...record.seller.map((request) => stored('audited', request)),
-    // Every vote that can change the tally: the backers and the sellers off the reference alike.
-    ...[...(record.crowd?.backers ?? []), ...(record.crowd?.others ?? [])].map((voter) => stored({ peerId: voter.peerId, service: voter.service }, voter.request)),
+    // Every vote that can change the tally: the backers and the sellers off the reference alike, each bound to the
+    // audited model whatever service is stored beside it.
+    ...[...(record.crowd?.backers ?? []), ...(record.crowd?.others ?? [])].map((voter) => stored({ peerId: voter.peerId }, voter.request)),
   ],
   paid: inputOverheadPaidRequests,
   describeFlag: describeInputOverhead,

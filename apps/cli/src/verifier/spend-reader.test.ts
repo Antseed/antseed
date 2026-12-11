@@ -3,6 +3,7 @@ import { mkdtempSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import test from 'node:test'
+import Database from 'better-sqlite3'
 import { SPEND_ATTRIBUTION_DB_FILE, SpendAttributionFeed } from '../proxy/spend-attribution.js'
 import {
   createRequestSpendReader,
@@ -98,6 +99,83 @@ test('waits for spend signed after the answer, and gives up at the timeout or th
   assert.ok(Date.now() - started < 1_000)
   const failing = createRequestSpendReader({ spendRows: () => { throw new Error('database is locked') } }, 0)
   assert.equal(await failing.waitForSpend({ requestId: 'req-1', sellerPeerId: SELLER }), null, 'an unreadable feed is no spend')
+})
+
+/**
+ * A buyer's feed whose file another writer locks after the reader opened it. The feed runs in rollback-journal mode here:
+ * in WAL mode readers never wait on a writer, but an exclusive writer on a rollback-journal file makes every reader's
+ * query wait for SQLite's busy timeout.
+ */
+async function lockedFeedAfterReaderOpens() {
+  const { dataDir, feed, cleanup } = buyerFeed()
+  const path = join(dataDir, SPEND_ATTRIBUTION_DB_FILE)
+  feed.track('req-1', TAG)
+  feed.close()
+  const setup = new Database(path)
+  setup.pragma('journal_mode = DELETE')
+  setup.close()
+  const reader = await openRequestSpendReader({ dataDir, timeoutMs: 10_000 })
+  assert.ok(reader, 'the feed file opens read-only')
+  const writer = new Database(path)
+  writer.pragma('locking_mode = EXCLUSIVE')
+  writer.exec('BEGIN EXCLUSIVE')
+  // The spend row the buyer signs while the file is locked; readers see it once the writer commits.
+  writer.prepare(`
+    INSERT INTO spend_events (tag, request_id, buyer_identity, seller_peer_id, amount_usdc, input_tokens, cached_input_tokens, output_tokens, output_images, at, purpose)
+    VALUES (?, 'req-1', 'buyer', ?, '1234', '8000', '0', '20', '0', ?, NULL)
+  `).run(TAG, SELLER, Date.now())
+  const release = () => {
+    if (!writer.open || !writer.inTransaction) return
+    writer.exec('COMMIT')
+    writer.pragma('locking_mode = NORMAL')
+    // The exclusive lock is dropped at the next read in normal mode.
+    writer.prepare('SELECT count(*) FROM spend_events').get()
+  }
+  return {
+    reader,
+    release,
+    close: () => {
+      try {
+        release()
+      } finally {
+        if (writer.open) writer.close()
+        reader.close()
+        cleanup()
+      }
+    },
+  }
+}
+
+test('a feed locked after the reader opened never blocks the event loop past the caller\'s stop signal', async () => {
+  const locked = await lockedFeedAfterReaderOpens()
+  try {
+    let ticked = false
+    const tick = setTimeout(() => { ticked = true }, 20)
+    const signal = AbortSignal.timeout(150)
+    const started = Date.now()
+    const spends = await Promise.all(Array.from({ length: 4 }, () => locked.reader.waitForSpend({ requestId: 'req-1', sellerPeerId: SELLER, timeoutMs: 10_000, signal })))
+    const elapsed = Date.now() - started
+    clearTimeout(tick)
+    assert.deepEqual(spends, [null, null, null, null], 'no spend is readable before the stop signal')
+    assert.ok(elapsed < 700, `the reads end at the stop signal, well before one SQLite busy wait (took ${elapsed} ms)`)
+    assert.equal(ticked, true, 'a timer fires while the reads wait for the lock')
+  } finally {
+    locked.close()
+  }
+})
+
+test('a read that finds the feed locked tries again until the lock is released', async () => {
+  const locked = await lockedFeedAfterReaderOpens()
+  try {
+    const releaseTimer = setTimeout(locked.release, 80)
+    try {
+      assert.equal(await locked.reader.waitForSpend({ requestId: 'req-1', sellerPeerId: SELLER, timeoutMs: 1_500 }), 1234n)
+    } finally {
+      clearTimeout(releaseTimer)
+    }
+  } finally {
+    locked.close()
+  }
 })
 
 test('without the feed, or with a file that is no feed, there is no reader and no failure', async () => {
