@@ -309,25 +309,31 @@ type WorkerCreditDue = Map<string, { worker: string; owed: bigint }>;
 /** Worker credit a signing step leaves owed, and the verified cost it was counted against: stored with the SpendingAuth. */
 type WorkerCreditState = { due: WorkerCreditDue; verifiedCost: bigint };
 
-/** StoredChannel.workerCreditDue for `state`: null when no worker is owed anything. */
-function encodeWorkerCredit({ due, verifiedCost }: WorkerCreditState): string | null {
-  if (due.size === 0) return null;
+/**
+ * StoredChannel.workerCreditDue for `state`, stored with the authorization
+ * signing `cumulative`. Kept for a colony pool (`workerSeller`) even when no
+ * worker is owed anything: a restart then still knows how much of the signed
+ * amount no verified cost has used. Null otherwise when nothing is owed.
+ */
+function encodeWorkerCredit({ due, verifiedCost }: WorkerCreditState, cumulative: bigint, workerSeller: boolean): string | null {
+  if (due.size === 0 && !workerSeller) return null;
   return JSON.stringify({
     verifiedCost: verifiedCost.toString(),
+    cumulative: cumulative.toString(),
     due: [...due].map(([requestId, { worker, owed }]) => [requestId, worker, owed.toString()]),
   });
 }
 
-/** The worker credit stored with a channel's SpendingAuth; null when there is none or it does not parse. */
-function decodeWorkerCredit(stored: string | null | undefined): WorkerCreditState | null {
+/** The worker credit stored with a channel's SpendingAuth, with the amount it signed; null when there is none or it does not parse. */
+function decodeWorkerCredit(stored: string | null | undefined): (WorkerCreditState & { cumulative: bigint }) | null {
   if (!stored) return null;
   try {
-    const parsed = JSON.parse(stored) as { verifiedCost: string; due: Array<[string, string, string]> };
+    const parsed = JSON.parse(stored) as { verifiedCost: string; cumulative: string; due: Array<[string, string, string]> };
     const due: WorkerCreditDue = new Map();
     for (const [requestId, worker, owed] of parsed.due) {
       if (typeof requestId === 'string' && typeof worker === 'string' && BigInt(owed) > 0n) due.set(requestId, { worker, owed: BigInt(owed) });
     }
-    return due.size > 0 ? { due, verifiedCost: BigInt(parsed.verifiedCost) } : null;
+    return { due, verifiedCost: BigInt(parsed.verifiedCost), cumulative: BigInt(parsed.cumulative) };
   } catch {
     return null;
   }
@@ -571,10 +577,15 @@ export class BuyerPaymentManager {
     this._dropRequestRecords(peerId);
     // Worker credit still owed survives the restart with the verified cost it
     // was counted against: a later signing pays it from what is signed past that.
+    // Stored with this authorization, that cost is restored even below it: the
+    // headroom signed ahead then still covers the next worker answer, instead
+    // of reading as used (the signed amount stays the floor of what is signed).
     const credit = decodeWorkerCredit(channel.workerCreditDue);
     if (credit) {
-      this._workerCreditDue.set(peerId, credit.due);
-      if (credit.verifiedCost > persistedCumulative) this._verifiedCost.set(peerId, credit.verifiedCost);
+      if (credit.due.size > 0) this._workerCreditDue.set(peerId, credit.due);
+      if (credit.cumulative === persistedCumulative || credit.verifiedCost > persistedCumulative) {
+        this._verifiedCost.set(peerId, credit.verifiedCost);
+      }
     }
     // Stores predating browser recovery (including the current sqlite node
     // store) omit these optional fields. Preserve their historical default
@@ -767,6 +778,11 @@ export class BuyerPaymentManager {
     else this._workerCreditDue.delete(sellerPeerId);
     for (const requestId of before) this._retireWorkerDeliveryIfPaid(sellerPeerId, requestId);
     for (const [requestId] of counted) this._retireWorkerDeliveryIfPaid(sellerPeerId, requestId);
+  }
+
+  /** StoredChannel.workerCreditDue for `state` on the authorization signing `cumulative` (see encodeWorkerCredit). */
+  private _encodeWorkerCredit(sellerPeerId: string, state: WorkerCreditState, cumulative: bigint): string | null {
+    return encodeWorkerCredit(state, cumulative, this.isWorkerSeller(sellerPeerId));
   }
 
   /** Forget what the seller can still charge for, and its workers' credit still owed: its verified cost was reset. */
@@ -1225,7 +1241,7 @@ export class BuyerPaymentManager {
         latestBuyerSig: spendingAuthSig,
         latestSpendingAuthSig: spendingAuthSig,
         latestMetadata: encodedMetadata,
-        workerCreditDue: encodeWorkerCredit({ due: credit.due, verifiedCost: this._verifiedCost.get(sellerPeerId) ?? 0n }),
+        workerCreditDue: this._encodeWorkerCredit(sellerPeerId, { due: credit.due, verifiedCost: this._verifiedCost.get(sellerPeerId) ?? 0n }, cumulativeAmount),
         updatedAt: Date.now(),
       }, currentMeta) === 'committed';
     if (!live) throw writeDropped(sellerPeerId);
@@ -1595,7 +1611,7 @@ export class BuyerPaymentManager {
       latestBuyerSig: spendingAuthSig,
       latestSpendingAuthSig: spendingAuthSig,
       latestMetadata: encodedMetadata,
-      ...(workerCredit ? { workerCreditDue: encodeWorkerCredit(workerCredit) } : {}),
+      ...(workerCredit ? { workerCreditDue: this._encodeWorkerCredit(channel.peerId, workerCredit, cumulativeAmount) } : {}),
       updatedAt: Date.now(),
     }, sanitizedMetadata);
     if (outcome !== 'committed') return outcome;
@@ -2336,7 +2352,7 @@ export class BuyerPaymentManager {
       latestBuyerSig: spendingAuthSig,
       latestSpendingAuthSig: spendingAuthSig,
       latestMetadata: encodedMetadata,
-      workerCreditDue: encodeWorkerCredit({ due: credit.due, verifiedCost: nextVerifiedCost }),
+      workerCreditDue: this._encodeWorkerCredit(sellerPeerId, { due: credit.due, verifiedCost: nextVerifiedCost }, newAmount),
       updatedAt: Date.now(),
     }, newMeta);
     if (outcome !== 'committed') throw writeDropped(sellerPeerId);
@@ -2722,12 +2738,13 @@ export class BuyerPaymentManager {
       const workerCredit = { due: credit.due, verifiedCost: nextVerifiedCost };
       if (credit.metadata === usageMeta) {
         // No worker to credit now: nothing is signed, and the record stays, counted at no cost, for
-        // its usage. Worker credit it leaves owed is stored with the channel, so a restart still pays it.
-        if (credit.due.size > 0 || this._workerCreditDue.has(sellerPeerId)) {
+        // its usage. Worker credit it leaves owed, and a pool's verified cost, are stored with the
+        // channel, so a restart still pays it and knows the headroom left.
+        if (credit.due.size > 0 || this._workerCreditDue.has(sellerPeerId) || this.isWorkerSeller(sellerPeerId)) {
           const stored = this._isLive(session!) ? this._channelStore.getChannel(session!.sessionId) : null;
           if (!stored) return;
           await this._commitAuthorization(
-            { ...stored, workerCreditDue: encodeWorkerCredit(workerCredit), updatedAt: Date.now() },
+            { ...stored, workerCreditDue: this._encodeWorkerCredit(sellerPeerId, workerCredit, BigInt(stored.authMax)), updatedAt: Date.now() },
             this._sanitizeMetadata(this._metadata.get(sellerPeerId)),
           );
           if (!this._isLive(session!)) return;

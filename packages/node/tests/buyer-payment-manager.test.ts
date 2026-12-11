@@ -975,6 +975,51 @@ describe('BuyerPaymentManager', () => {
     expect(decodeSpendingAuthMetadata(manager.latestSpendingAuth(sellerPeerId)!.metadata).cumulativeRequestCount).toBe(3n);
   });
 
+  for (const atCeiling of [false, true]) {
+    it(`pays the first worker answer after a restart from headroom signed before it, ${atCeiling ? 'at' : 'below'} the reserve ceiling`, async () => {
+      const sellerPeerId = fakePeerId(`seller-pool-restart-headroom-${atCeiling}`);
+      const reserve = atCeiling ? 10_000n : 100_000n;
+      const restart = () => {
+        store.close();
+        store = new ChannelStore(tempDir);
+        manager = new BuyerPaymentManager(identity, makeConfig(tempDir, { maxPerRequestUsdc: 10_000n, maxReserveAmountUsdc: reserve }), store);
+        manager.setSigner(identity.wallet);
+        // A request to the pool marks it again before anything is signed.
+        manager.markWorkerSeller(sellerPeerId);
+      };
+      restart();
+      mux = createMockPaymentMux();
+      await manager.authorizeSpending(sellerPeerId, mux, 10_000n, reserve, TEST_PRICING);
+      const channelId = (mux.sentSpendingAuths[0] as Record<string, string>).channelId!;
+      manager.handleAuthAck(sellerPeerId, { channelId });
+      // 10000 signed ahead of any answer.
+      await manager.handleNeedAuth(sellerPeerId, { channelId, requiredCumulativeAmount: '10000', currentAcceptedCumulative: '0', deposit: reserve.toString() }, mux);
+      expect(manager.getCumulativeAmount(sellerPeerId)).toBe(10_000n);
+
+      restart();
+      const worker = '0x1000000000000000000000000000000000000001';
+      manager.recordWorkerAttribution(sellerPeerId, 'req-w', worker);
+      manager.recordDeliveredResponse(sellerPeerId, 'req-w', { costUsdc: 4_000n });
+      manager.recordWorkerDelivery(sellerPeerId, 'req-w', { inputTokens: 1000n, cachedInputTokens: 0n, outputTokens: 400n });
+      await manager.signPerRequestAuth(sellerPeerId, { inputBytes: SAMPLE_INPUT, outputBytes: SAMPLE_OUTPUT, requestId: 'req-w', service: 'qwen' });
+      // The headroom covers the answer: no more USDC is authorized for it (one base unit carries the
+      // credit below the ceiling), and its worker is credited in full.
+      const latest = manager.latestSpendingAuth(sellerPeerId)!;
+      expect(latest.cumulativeAmount).toBe(atCeiling ? '10000' : '10001');
+      expect(decodeWorkerTail(latest.metadata)).toEqual([{ worker, cumulativeAmount: 4_000n }]);
+
+      // And again after another restart: the answer used 4000 of the headroom, and 6000 is left.
+      restart();
+      manager.recordWorkerAttribution(sellerPeerId, 'req-w2', worker);
+      manager.recordDeliveredResponse(sellerPeerId, 'req-w2', { costUsdc: 5_000n });
+      manager.recordWorkerDelivery(sellerPeerId, 'req-w2', { inputTokens: 1000n, cachedInputTokens: 0n, outputTokens: 400n });
+      await manager.signPerRequestAuth(sellerPeerId, { inputBytes: SAMPLE_INPUT, outputBytes: SAMPLE_OUTPUT, requestId: 'req-w2', service: 'qwen' });
+      const next = manager.latestSpendingAuth(sellerPeerId)!;
+      expect(next.cumulativeAmount).toBe(atCeiling ? '10000' : '10002');
+      expect(decodeWorkerTail(next.metadata)).toEqual([{ worker, cumulativeAmount: 9_000n }]);
+    });
+  }
+
   it('frees the worker slots of answers that owe nothing', async () => {
     const sellerPeerId = fakePeerId('seller-colony-pool-zero-cost');
     const channelId = await manager.authorizeSpending(sellerPeerId, mux, 10_000n, TEST_PRICING);
