@@ -230,15 +230,37 @@ export function findExactAdvertisedServiceOffer(
 ): NetworkServiceOffer | null {
   const wantedProvider = provider.toLowerCase()
   const wantedService = serviceId.trim().toLowerCase()
-  const modelKey = canonicalModelKey(serviceId)
-  if (!wantedService || !modelKey) return null
+  if (!wantedService) return null
   const offers = buildNetworkServiceOffers([peer], {
     includeFailing,
-    modelKey,
+    // A data service whose name has no model key ('' groups them) is still found by its exact name.
+    modelKey: canonicalModelKey(serviceId),
     only: (offerProvider, advertisedService) => offerProvider.toLowerCase() === wantedProvider
       && advertisedService.trim().toLowerCase() === wantedService,
   })
-  return offers[0] ?? null
+  // A data service is matched by its exact name, as sellers match it: `Flights` is another API
+  // than `flights`, with its own price. A model matches in any letter case.
+  return offers.find((offer) => offer.serviceId === serviceId)
+    ?? offers.find((offer) => offer.type !== 'data')
+    ?? null
+}
+
+/**
+ * A data service's offers from one provider: its exact name, never another service through
+ * model-name normalization, and found even when that name has no model key.
+ */
+function findDataServiceOffers(
+  peer: PeerInfo,
+  provider: string,
+  service: string,
+  includeFailing: boolean,
+): NetworkServiceOffer[] {
+  const wantedProvider = provider.toLowerCase()
+  return buildNetworkServiceOffers([peer], {
+    includeFailing,
+    modelKey: canonicalModelKey(service),
+    only: (offerProvider, advertisedService) => offerProvider.toLowerCase() === wantedProvider && advertisedService === service,
+  })
 }
 
 /**
@@ -442,9 +464,10 @@ function selectAdvertisedServiceByProtocol(
   // sellers match its name exactly.
   const exactServiceOnly = isDataServiceProtocol(requestProtocol)
   for (const provider of candidates) {
-    const offers = findAdvertisedServiceOffers(peer, provider, requestedService, includeFailing)
+    const offers = exactServiceOnly
+      ? findDataServiceOffers(peer, provider, requestedService, includeFailing)
+      : findAdvertisedServiceOffers(peer, provider, requestedService, includeFailing)
     for (const offer of offers) {
-      if (exactServiceOnly && offer.serviceId !== requestedService) continue
       let supportedProtocols: ServiceApiProtocol[] = []
       if (offer.protocols.length > 0) {
         supportedProtocols = offer.protocols.filter((protocol): protocol is ServiceApiProtocol => (
@@ -574,7 +597,8 @@ export function resolvePeerRoutePlan(
       )
       if (exactPlan) return exactPlan
     }
-    if (isNativeVideoProtocol(requestProtocol)) return null
+    // A video job and a data API are served only under the service they name, never by protocol alone.
+    if (isNativeVideoProtocol(requestProtocol) || isDataServiceProtocol(requestProtocol)) return null
     // Failing offers count here too: a model the peer announces as failing
     // must not slip through the protocol-only fallback below.
     const hasAdvertisedCanonicalOffer = candidates.some(
