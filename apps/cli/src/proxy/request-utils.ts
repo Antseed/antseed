@@ -1,5 +1,5 @@
 import { isRouterOptions, shouldEmitDebugLine, type PeerInfo, type RouterOptions, type SerializedHttpRequest, type SerializedHttpResponse } from '@antseed/node'
-import { dataServiceRoute, extractRequestBodyFields, forEachMultipartPart, headerValue, isMultipartFormData, nativeVideoRoute, parseJsonObject, requestService, withDataService, type DataServiceRoute } from '@antseed/api-adapter'
+import { dataServicePath, dataServiceRoute, extractRequestBodyFields, forEachMultipartPart, headerValue, isMultipartFormData, nativeVideoRoute, parseJsonObject, requestService, type DataServiceRoute } from '@antseed/api-adapter'
 
 function isTruthyDebugValue(value: string | undefined): boolean {
   return ['1', 'true', 'yes', 'on'].includes((value ?? '').trim().toLowerCase())
@@ -504,8 +504,8 @@ export function rewritePeerPinnedDataService(
   route: DataServiceRoute | null = dataServiceRoute(request),
 ): { request: SerializedHttpRequest; pinnedPeerId: string | null } {
   const pin = route ? parsePeerPinnedService(route.service) : null
-  if (!pin) return { request, pinnedPeerId: null }
-  return { request: withDataService(request, pin.service) ?? request, pinnedPeerId: pin.peerId }
+  if (!route || !pin) return { request, pinnedPeerId: null }
+  return { request: { ...request, path: dataServicePath(route, pin.service) }, pinnedPeerId: pin.peerId }
 }
 
 export function rewritePeerPinnedServiceInBody(

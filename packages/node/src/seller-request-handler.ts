@@ -64,7 +64,7 @@ import { isServiceHealthFailing, preferHealthyUpstream, serviceHealthOf } from '
 import { hasJsonContentType, tryParseJsonObject } from './utils/json-codec.js';
 import type { UnitBillingContext, UnitBillingModelV1, UnitBillingUsage, UnitBillingUsageReportV1 } from './types/billing.js';
 import { captureUnitBillingContext, computeFinalUnitBilling, estimateUnitRequestCost, isFreeServicePricing, isZeroTokenPricing, type BillingRequestFacts } from './billing/unit.js';
-import { dataServiceRoute, markDataProviderResponse, withDataService, nativeVideoAcceptance, nativeVideoDelivered, nativeVideoRoute, requestService, type NativeVideoRoute } from '@antseed/api-adapter';
+import { dataServicePath, dataServiceRoute, markDataProviderResponse, nativeVideoAcceptance, nativeVideoDelivered, nativeVideoRoute, requestService, type NativeVideoRoute } from '@antseed/api-adapter';
 import type { PendingResourceCharge, ResourceOwnershipStore } from './resources/resource-ownership-store.js';
 import type { ServiceApiProtocol } from './types/service-api.js';
 import type { ServiceCapabilities } from './discovery/peer-metadata.js';
@@ -520,7 +520,7 @@ export class SellerRequestHandler {
       // A matched provider means a service was named, so this always applies.
       // A data call reaches the provider in one form, whatever escapes and case the buyer used:
       // `/v1/data/<service>/` with the service it is billed as, and the API's path as sent.
-      if (dataRoute) request.path = withDataService(request, dataRoute.service)!.path;
+      if (dataRoute) request.path = dataServicePath(dataRoute, dataRoute.service);
       const billed = this._requestedService(request);
       if (billed.service !== null) {
         setTrustedHeader(request.headers, 'x-antseed-service', billed.service);
