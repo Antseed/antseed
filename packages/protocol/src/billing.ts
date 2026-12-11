@@ -225,6 +225,25 @@ export function maxAcceptableClaim(buyerCost: bigint, multiplier: number): bigin
   return BigInt(scaled) + 1n + buyerCost / 10_000_000n;
 }
 
+/**
+ * Whether the usage meets at least one matching component with a positive
+ * price. A priced charge can still round to zero base units on the buyer
+ * while the seller, pricing with the values it configured rather than the
+ * 32-bit floats it announced, rounds it to one.
+ */
+export function hasPricedUnitBilling(
+  model: UnitBillingModelV1,
+  context: UnitBillingContext,
+  usage: UnitBillingUsage,
+): boolean {
+  if (validateUnitBillingModelV1(model).length > 0) return false;
+  return model.components.some((component) =>
+    normalizedUnitCount(usage, component.unit) > 0
+    && componentMatchesContext(component, context)
+    && Number.isFinite(component.priceUsd)
+    && component.priceUsd > 0);
+}
+
 export function validateUnitBillingUsage(
   model: UnitBillingModelV1,
   context: UnitBillingContext,
@@ -246,11 +265,16 @@ export function validateUnitBillingUsage(
     throw new Error('Positive unit billing cost claimed before the buyer observed the delivered response');
   }
   const buyerEstimate = evaluateUnitBilling(model, context, usage);
-  if (sellerCost > 0n && buyerEstimate <= 0n) {
+  const unitPriced = hasPricedUnitBilling(model, context, usage);
+  if (sellerCost > 0n && buyerEstimate <= 0n && !unitPriced) {
     throw new Error('Positive unit billing cost recomputed to zero');
   }
 
-  if (sellerCost > maxAcceptableClaim(buyerEstimate, costToleranceMultiplier)) {
+  // A priced charge the buyer rounds to zero keeps one base unit of rounding.
+  const maxAcceptable = buyerEstimate > 0n
+    ? maxAcceptableClaim(buyerEstimate, costToleranceMultiplier)
+    : (unitPriced && Number.isFinite(costToleranceMultiplier) && costToleranceMultiplier > 0 ? 1n : 0n);
+  if (sellerCost > maxAcceptable) {
     throw new Error(`Seller unit billing cost ${sellerCost} exceeds buyer estimate ${buyerEstimate}`);
   }
   return buyerEstimate;

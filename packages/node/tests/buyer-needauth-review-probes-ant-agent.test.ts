@@ -3,7 +3,6 @@ import { mkdtempSync, rmSync } from 'node:fs';
 import { join } from 'node:path';
 import { tmpdir } from 'node:os';
 import { randomBytes } from 'node:crypto';
-import { Wallet } from 'ethers';
 import { AntAgentProvider } from '../../ant-agent/src/provider.js';
 import { parseResponseUsage } from '../src/utils/response-usage.js';
 import { computeCostUsdc } from '../src/payments/pricing.js';
@@ -17,9 +16,7 @@ import { ZERO_METADATA_HASH } from '../src/payments/evm/signatures.js';
 import type { PaymentMux } from '../src/p2p/payment-mux.js';
 import type { PeerConnection } from '../src/p2p/connection-manager.js';
 import { ProxyMux } from '../src/proxy/proxy-mux.js';
-import type { Identity } from '../src/p2p/identity.js';
-import { bytesToHex } from '../src/utils/hex.js';
-import { toPeerId } from '../src/types/peer.js';
+import { identityFromPrivateKeyHex, type Identity } from '../src/p2p/identity.js';
 import { FrameDecoder } from '@antseed/protocol/framing';
 import type { NeedAuthPayload, SpendingAuthPayload } from '@antseed/protocol/messages';
 import type { Provider, ProviderStreamCallbacks } from '../src/interfaces/seller-provider.js';
@@ -189,11 +186,7 @@ async function runRepeatedAgentSettlement(mode: AgentSettlementMode): Promise<{
   const buyerStore = new ChannelStore(join(tempDir, 'buyer'));
   const sellerStore = new ChannelStore(join(tempDir, 'seller'));
   try {
-    const makeIdentity = (): Identity => {
-      const privateKey = randomBytes(32);
-      const wallet = new Wallet('0x' + bytesToHex(privateKey));
-      return { peerId: toPeerId(wallet.address.slice(2).toLowerCase()), privateKey, wallet };
-    };
+    const makeIdentity = (): Identity => identityFromPrivateKeyHex(randomBytes(32).toString('hex'));
     const buyer = makeIdentity();
     const seller = makeIdentity();
     const chainId = 31337;

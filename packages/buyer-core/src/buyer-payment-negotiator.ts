@@ -38,11 +38,12 @@ import type { SellerAddressResolver } from './seller-address-resolver.js';
 import { SellerAuthorizationError } from './seller-address-resolver.js';
 import { parseResponseUsage } from './response-usage.js';
 import { usageForBilling } from './estimated-usage.js';
-import { computeCostUsdc, estimateTokensFromBytesSampled, type ServicePricing } from './pricing.js';
+import { computeCostUsdc, estimateTokensFromBytesSampled, hasPricedTokens, type ServicePricing } from './pricing.js';
 import { formatUsdc } from './usdc-utils.js';
 import { parseJsonObject, tryParseJsonObject } from '@antseed/protocol/json-codec';
 import { nativeVideoAcceptance, nativeVideoRoute } from '@antseed/api-adapter';
 import type { UnitBillingModelV1, UnitBillingUsage } from '@antseed/protocol/billing';
+import { hasPricedUnitBilling } from '@antseed/protocol/billing';
 import type { ServiceApiProtocol } from '@antseed/protocol/service-api';
 import {
   captureUnitBillingContext,
@@ -1245,6 +1246,13 @@ export class BuyerPaymentNegotiator {
       : 0n;
     const unitCostUsdc = unitBilling?.costUsdc ?? 0n;
     const costUsdc = tokenCostUsdc + unitCostUsdc;
+    // A priced part keeps its own rounding allowance even when the buyer rounds it to zero.
+    const tokenPriced = pricing
+      ? hasPricedTokens(usage.freshInputTokens, usage.outputTokens, pricing, usage.cachedInputTokens)
+      : false;
+    const unitPriced = unitModel && billingEntry && unitBilling
+      ? hasPricedUnitBilling(unitModel, billingEntry.context, unitBilling.usage)
+      : false;
     if (costUsdc <= 0n && !pricing && !unitBilling) return;
 
     // What the seller may charge for this response, with its NeedAuth or
@@ -1252,7 +1260,9 @@ export class BuyerPaymentNegotiator {
     // delivered response: nothing is owed for it, either way.
     if (requestId && response.statusCode < 400) this._bpm.recordDeliveredResponse(peer.peerId, requestId, {
       costUsdc,
-      ...(tokenCostUsdc > 0n && unitCostUsdc > 0n ? { tokenCostUsdc, unitCostUsdc } : {}),
+      ...(tokenPriced && unitPriced
+        ? { hybridCost: { tokenUsdc: tokenCostUsdc, unitUsdc: unitCostUsdc } }
+        : {}),
       service,
       usage: {
         inputTokens: BigInt(usage.inputTokens),

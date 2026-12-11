@@ -76,6 +76,26 @@ export function computeCostUsdc(
 }
 
 /**
+ * Whether any reported token count meets a positive rate. Priced tokens can
+ * still round to zero base units on the buyer, which prices with the 32-bit
+ * floats a seller announced, while the seller rounds them to one.
+ */
+export function hasPricedTokens(
+  freshInputTokens: number,
+  outputTokens: number,
+  pricing: ServicePricing,
+  cachedInputTokens = 0,
+): boolean {
+  const cachedPrice = pricing.cachedInputUsdPerMillion ?? pricing.inputUsdPerMillion;
+  return (Number.isFinite(freshInputTokens) && freshInputTokens > 0
+      && Number.isFinite(pricing.inputUsdPerMillion) && pricing.inputUsdPerMillion > 0)
+    || (Number.isFinite(cachedInputTokens) && cachedInputTokens > 0
+      && Number.isFinite(cachedPrice) && cachedPrice > 0)
+    || (Number.isFinite(outputTokens) && outputTokens > 0
+      && Number.isFinite(pricing.outputUsdPerMillion) && pricing.outputUsdPerMillion > 0);
+}
+
+/**
  * Estimate USDC cost from raw content bytes using tokenx token estimation.
  */
 export function estimateCostFromBytes(

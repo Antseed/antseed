@@ -37,11 +37,18 @@ import {
 import {
   estimateCostFromBytes,
   computeCostUsdc,
+  hasPricedTokens,
   type ServicePricing,
 } from './pricing.js';
 import type { UnitBillingContext, UnitBillingModelV1, UnitBillingUnitV1, UnitBillingUsage } from '@antseed/protocol/billing';
 import type { BillingRequestFacts } from './unit-billing.js';
-import { evaluateUnitBilling, maxAcceptableClaim, unitUsageFromReport, validateUnitBillingUsage } from '@antseed/protocol/billing';
+import {
+  evaluateUnitBilling,
+  hasPricedUnitBilling,
+  maxAcceptableClaim,
+  unitUsageFromReport,
+  validateUnitBillingUsage,
+} from '@antseed/protocol/billing';
 import { isUnitBilledProtocol, nativeVideoUnitUsage } from './unit-billing.js';
 import { buyerFault, faultCodeOf } from './errors.js';
 
@@ -125,7 +132,7 @@ export interface BuyerPaymentConfig {
    * Default: 5000000 ($5.00).
    */
   maxVideoRequestUsdc?: bigint;
-  /** Max ratio of a seller's claimed cost to the buyer's own cost of the response (before rounding). Default: 1 (1.4 only when signPerRequestAuth gets no token counts and estimates from raw bytes). A video is always paid exactly. */
+  /** Max ratio of a seller's claimed cost to the buyer's own cost of the response (before rounding). Default: 1 (1.4 only when signPerRequestAuth gets no token counts and estimates from raw bytes). Video usage validation always uses a multiplier of 1, and one-off videos sign the exact agreed price. */
   costToleranceMultiplier?: number;
   /** Disable per-service attribution in metadata v2. Default: false. */
   disableMetadataV2Services?: boolean;
@@ -179,10 +186,12 @@ export interface DeliveredResponse {
    * out, its connection closed, or the buyer cannot price it.
    */
   costUsdc: bigint;
-  /** Token component of `costUsdc` when a hybrid response carries both token and unit charges. */
-  tokenCostUsdc?: bigint;
-  /** Unit component of `costUsdc` when a hybrid response carries both token and unit charges. */
-  unitCostUsdc?: bigint;
+  /**
+   * Token and unit breakdown of `costUsdc` when both parts of a hybrid
+   * response are priced (each may still round to `0n` under 32-bit float
+   * announced rates). Present only when both parts are priced.
+   */
+  hybridCost?: { tokenUsdc: bigint; unitUsdc: bigint };
   /** The attempt ended after it was sent, with no answer. */
   cutOff?: boolean;
   /** Its cost is counted already (no claim can count it again); only its usage is still to be attributed. */
@@ -193,16 +202,71 @@ export interface DeliveredResponse {
 }
 
 /**
+ * The most a seller may claim for one priced part of a charge: its cost plus
+ * rounding. A priced part the buyer rounds to zero keeps one base unit, since
+ * the seller prices with the values it configured, not the 32-bit floats it
+ * announced. A free part gets nothing.
+ */
+function maxAcceptablePricedComponent(
+  buyerCost: bigint,
+  priced: boolean,
+  tolerance: number,
+): bigint {
+  if (!priced || buyerCost < 0n || !Number.isFinite(tolerance) || tolerance <= 0) return 0n;
+  if (buyerCost > 0n) return maxAcceptableClaim(buyerCost, tolerance);
+  return 1n;
+}
+
+function hasReconciledHybridCost(record: DeliveredResponse | undefined): boolean {
+  const hybrid = record?.hybridCost;
+  return hybrid !== undefined
+    && hybrid.tokenUsdc >= 0n
+    && hybrid.unitUsdc >= 0n
+    && hybrid.tokenUsdc + hybrid.unitUsdc === record!.costUsdc;
+}
+
+/**
  * Maximum verified claim for a delivered response: its priced cost plus rounding.
- * Grants separate allowances only for two positive parts that reconcile to the recorded total.
+ * Grants separate allowances only for two priced parts that reconcile to the recorded total.
  */
 function maxClaimForDeliveredResponse(record: DeliveredResponse | undefined, tolerance: number): bigint {
   if (!record) return 0n;
-  const { costUsdc, tokenCostUsdc = 0n, unitCostUsdc = 0n } = record;
-  if (tokenCostUsdc > 0n && unitCostUsdc > 0n && tokenCostUsdc + unitCostUsdc === costUsdc) {
-    return maxAcceptableClaim(tokenCostUsdc, tolerance) + maxAcceptableClaim(unitCostUsdc, tolerance);
+  if (hasReconciledHybridCost(record)) {
+    const tokenUsdc = record.hybridCost!.tokenUsdc;
+    const unitUsdc = record.hybridCost!.unitUsdc;
+    const tokenMax = maxAcceptablePricedComponent(tokenUsdc, true, tolerance);
+    const unitMax = maxAcceptablePricedComponent(unitUsdc, true, tolerance);
+    if ((tokenUsdc > 0n && tokenMax === 0n) || (unitUsdc > 0n && unitMax === 0n)) {
+      return 0n;
+    }
+    return tokenMax + unitMax;
   }
-  return maxAcceptableClaim(costUsdc, tolerance);
+  return maxAcceptableClaim(record.costUsdc, tolerance);
+}
+
+/**
+ * The buyer's cost of the tokens a seller reported, at the buyer's prices for
+ * the request, and whether any of them meets a positive rate. Without an
+ * explicit fresh count, an older seller's input is taken to include its cached
+ * tokens.
+ */
+function priceReportedTokens(
+  explicitFresh: bigint | null,
+  input: bigint,
+  cached: bigint,
+  output: bigint,
+  pricing: ServicePricing,
+): { costUsdc: bigint; priced: boolean } {
+  const fresh = explicitFresh ?? (cached > 0n
+    ? BigInt(Math.max(0, Number(input) - Number(cached)))
+    : input);
+  const freshNum = Number(fresh);
+  const cachedNum = Number(cached);
+  const outputNum = Number(output);
+  return {
+    costUsdc: computeCostUsdc(freshNum, outputNum, pricing, cachedNum),
+    priced: hasPricedTokens(freshNum, outputNum, pricing, cachedNum),
+  };
 }
 
 /** Result of signPerRequestAuth — includes the payload and whether a reserve top-up is needed. */
@@ -560,12 +624,12 @@ export class BuyerPaymentManager {
 
   /**
    * How far above the buyer's own cost a seller's claim may go (before
-   * rounding, see maxAcceptableClaim). A video's price is fixed by the
-   * seller's advertised unit pricing, known before the job starts and reported
-   * to callers as its price: it is paid exactly, never with a tolerance.
-   * Otherwise both sides price the same usage, so an honest claim matches the
-   * buyer's cost; only signPerRequestAuth's raw byte count (`byteCountFallback`,
-   * no token counts at all) gets a wider tolerance.
+   * rounding, see maxAcceptableClaim). Video usage validation uses a
+   * multiplier of 1 (standard rounding still applies). One-off signing
+   * separately requires the claimed and cumulative amounts to equal the
+   * agreed price. Otherwise both sides price the same usage, so an honest
+   * claim matches the buyer's cost; only signPerRequestAuth's raw byte count
+   * (`byteCountFallback`, no token counts at all) gets a wider tolerance.
    */
   private _costToleranceFor(
     billing: BuyerRequestBillingEntry | undefined | null,
@@ -2057,7 +2121,12 @@ export class BuyerPaymentManager {
       );
       return false;
     }
-    if (record && hasPositiveCost(payload.lastRequestCost) !== record.costUsdc > 0n) {
+    // A hybrid charge whose priced token and unit parts both round to zero on
+    // the buyer still allows one base unit per part, so a positive claim for
+    // it is not a mismatch: the hybrid check below judges it.
+    const sellerPositive = hasPositiveCost(payload.lastRequestCost);
+    const buyerPricedZeroHybrid = record?.costUsdc === 0n && hasReconciledHybridCost(record);
+    if (record && sellerPositive !== (record.costUsdc > 0n) && !(sellerPositive && buyerPricedZeroHybrid)) {
       // One side puts a cost on the request and the other none: the buyer cut
       // the attempt off with nothing it can price, or the frame is for an
       // earlier attempt (a retry keeps the request ID). Nothing counts as
@@ -2065,7 +2134,7 @@ export class BuyerPaymentManager {
       // signed only while it fits the overdraft window.
       payload = { ...payload, lastRequestCost: undefined, billingUsage: undefined };
       record = undefined;
-    } else if (record?.costUsdc === 0n) {
+    } else if (record?.costUsdc === 0n && !sellerPositive) {
       // Both sides put no cost on it: nothing is owed for it.
       ledger!.delete(payload.requestId!);
       record = undefined;
@@ -2117,15 +2186,19 @@ export class BuyerPaymentManager {
         const sellerFreshExplicit = payload.freshInputTokens != null
           ? BigInt(payload.freshInputTokens)
           : null;
-        const freshIn = sellerFreshExplicit ?? (reportedCachedInputTokens > 0n
-          ? BigInt(Math.max(0, Number(reportedInputTokens) - Number(reportedCachedInputTokens)))
-          : reportedInputTokens);
         const pricing = requestBilling?.tokenPricing ?? this.getSessionPricing(sellerPeerId, buyerService);
-        const tokenEstimate = pricing
-          ? computeCostUsdc(Number(freshIn), Number(reportedOutputTokens), pricing, Number(reportedCachedInputTokens))
-          : 0n;
-        const maxTokenAcceptable = maxAcceptableClaim(tokenEstimate, tolerance);
+        const { costUsdc: tokenEstimate, priced: tokenPriced } = pricing
+          ? priceReportedTokens(
+            sellerFreshExplicit,
+            reportedInputTokens,
+            reportedCachedInputTokens,
+            reportedOutputTokens,
+            pricing,
+          )
+          : { costUsdc: 0n, priced: false };
+        const maxTokenAcceptable = maxAcceptablePricedComponent(tokenEstimate, tokenPriced, tolerance);
         let acceptedUnitCost = 0n;
+        let unitPriced = false;
         if (!requestBilling || !unitBillingModel) {
           if (sellerTotalCost > 0n) {
             throw new Error(
@@ -2143,6 +2216,8 @@ export class BuyerPaymentManager {
           const observedUnitUsage = requestBilling.observedUnitUsage;
           // The seller rounds token and unit costs independently before adding
           // them, so the token part can legitimately take up to maxTokenAcceptable.
+          // The unit validator caps max(sellerTotalCost - maxTokenAcceptable, 0),
+          // so a validated total cannot exceed the token cap plus the unit cap.
           const claimedUnitCost = sellerTotalCost > maxTokenAcceptable
             ? sellerTotalCost - maxTokenAcceptable
             : 0n;
@@ -2155,6 +2230,7 @@ export class BuyerPaymentManager {
             observedUnitUsage,
           );
           const acceptedUnitUsage = unitUsageFromReport(payload.billingUsage);
+          unitPriced = hasPricedUnitBilling(unitBillingModel, requestBilling.context, acceptedUnitUsage);
           acceptedOutputImages = countUnits(acceptedUnitUsage, 'output_images');
           acceptedVideoGenerations = countUnits(acceptedUnitUsage, 'video_generations');
           acceptedVideoSeconds = countUnits(acceptedUnitUsage, 'video_seconds');
@@ -2162,15 +2238,8 @@ export class BuyerPaymentManager {
         }
 
         const buyerEstimate = tokenEstimate + acceptedUnitCost;
-        if (sellerTotalCost > 0n && buyerEstimate <= 0n) {
+        if (sellerTotalCost > 0n && buyerEstimate <= 0n && !tokenPriced && !unitPriced) {
           throw new Error("Positive NeedAuth total cost recomputed to zero");
-        }
-        // The token and unit parts are priced and rounded independently on the
-        // seller before adding, so each positive component gets its own rounding
-        // allowance (maxAcceptableClaim(0n, ...) is 0n for single-part charges).
-        const maxAcceptable = maxTokenAcceptable + maxAcceptableClaim(acceptedUnitCost, tolerance);
-        if (sellerTotalCost > maxAcceptable) {
-          throw new Error(`Seller total cost ${sellerTotalCost} exceeds buyer estimate ${buyerEstimate}`);
         }
         verifiedCostDelta = sellerTotalCost;
         debugLog(
@@ -2207,10 +2276,7 @@ export class BuyerPaymentManager {
       // A malicious seller could set service to a more expensive model to inflate the ceiling.
       const pricing = requestBilling?.tokenPricing ?? this.getSessionPricing(sellerPeerId, buyerService);
       if (pricing && sellerCost > 0n) {
-        const freshIn = sellerFreshExplicit ?? (sellerCached > 0n
-          ? BigInt(Math.max(0, Number(sellerIn) - Number(sellerCached)))
-          : sellerIn);
-        const buyerEstimate = computeCostUsdc(Number(freshIn), Number(sellerOut), pricing, Number(sellerCached));
+        const { costUsdc: buyerEstimate } = priceReportedTokens(sellerFreshExplicit, sellerIn, sellerCached, sellerOut, pricing);
         const maxAcceptable = maxAcceptableClaim(buyerEstimate, tolerance);
         if (buyerEstimate <= 0n && sellerCost > 0n && isUnitBilledProtocol(buyerBillingContext?.serviceApiProtocol)) {
           debugWarn(
@@ -2274,7 +2340,7 @@ export class BuyerPaymentManager {
     // counted at no cost, so that close still attributes the response's usage.
     const countUnsigned = (): void => {
       if (!record) return;
-      ledger!.set(payload.requestId!, { ...record, costUsdc: 0n, costCounted: true });
+      ledger!.set(payload.requestId!, { ...record, costUsdc: 0n, hybridCost: undefined, costCounted: true });
       this._verifiedCost.set(sellerPeerId, nextVerifiedCost);
     };
     // A NeedAuth never reopens a used-up overdraft window: the seller could

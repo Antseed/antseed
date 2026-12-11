@@ -1,6 +1,8 @@
 import { describe, expect, it } from 'vitest';
 import {
   UNIT_BILLING_UNITS_V1,
+  evaluateUnitBilling,
+  hasPricedUnitBilling,
   maxAcceptableClaim,
   validateUnitBillingUsage,
   type UnitBillingContext,
@@ -122,5 +124,99 @@ describe('validateUnitBillingUsage at a multiplier of 1', () => {
       1,
       { units: { output_images: 0 } },
     )).toThrow('Positive unit billing cost recomputed to zero');
+  });
+});
+
+describe('hasPricedUnitBilling', () => {
+  const context: UnitBillingContext = {
+    sellerPeerId: 'a'.repeat(40),
+    provider: 'openai',
+    service: 'image',
+    serviceApiProtocol: 'openai-images',
+    attributes: { size: '1024x1024' },
+  };
+  const oneImage = { units: { output_images: 1 } };
+  const modelAt = (priceUsd: number, match?: UnitBillingModelV1['components'][number]['match']): UnitBillingModelV1 => ({
+    version: 1,
+    components: [{ unit: 'output_images', priceUsd, ...(match ? { match } : {}) }],
+  });
+
+  it('is true for a matching component with a positive price and units', () => {
+    expect(hasPricedUnitBilling(modelAt(0.04, { size: '1024x1024' }), context, oneImage)).toBe(true);
+  });
+
+  it('is false when no units were used', () => {
+    expect(hasPricedUnitBilling(modelAt(0.04), context, { units: { output_images: 0 } })).toBe(false);
+    expect(hasPricedUnitBilling(modelAt(0.04), context, { units: {} })).toBe(false);
+  });
+
+  it('is false for a free component', () => {
+    expect(hasPricedUnitBilling(modelAt(0), context, oneImage)).toBe(false);
+  });
+
+  it('is false when the priced component does not match the request', () => {
+    expect(hasPricedUnitBilling(modelAt(0.04, { size: '512x512' }), context, oneImage)).toBe(false);
+  });
+
+  it('is false for an invalid model', () => {
+    expect(hasPricedUnitBilling(modelAt(-1), context, oneImage)).toBe(false);
+  });
+
+  it('is true for a 32-bit float price below half a base unit, which prices to zero', () => {
+    const model = modelAt(Math.fround(0.0000005));
+    expect(evaluateUnitBilling(model, context, oneImage)).toBe(0n);
+    expect(hasPricedUnitBilling(model, context, oneImage)).toBe(true);
+  });
+});
+
+describe('validateUnitBillingUsage for a priced charge that rounds to zero', () => {
+  const context: UnitBillingContext = {
+    sellerPeerId: 'a'.repeat(40),
+    provider: 'openai',
+    service: 'image',
+    serviceApiProtocol: 'openai-images',
+    unitLimits: { output_images: 1 },
+  };
+  const subHalfUnitModel: UnitBillingModelV1 = {
+    version: 1,
+    components: [{ unit: 'output_images', priceUsd: Math.fround(0.0000005) }],
+  };
+  const oneImage = { version: 1 as const, units: { output_images: '1' } };
+  const observed = { units: { output_images: 1 } };
+
+  it('accepts one base unit of rounding and no more', () => {
+    expect(validateUnitBillingUsage(subHalfUnitModel, context, oneImage, 1n, 1, observed)).toBe(0n);
+    expect(() => validateUnitBillingUsage(subHalfUnitModel, context, oneImage, 2n, 1, observed))
+      .toThrow('Seller unit billing cost 2 exceeds buyer estimate 0');
+  });
+
+  it('accepts nothing for a multiplier that is zero, negative or not a number', () => {
+    for (const multiplier of [0, -1, Number.NaN, Number.POSITIVE_INFINITY]) {
+      expect(() => validateUnitBillingUsage(subHalfUnitModel, context, oneImage, 1n, multiplier, observed))
+        .toThrow('Seller unit billing cost 1 exceeds buyer estimate 0');
+    }
+  });
+
+  it('still refuses a positive cost for zero units or a free component', () => {
+    expect(() => validateUnitBillingUsage(
+      subHalfUnitModel,
+      context,
+      { version: 1, units: { output_images: '0' } },
+      1n,
+      1,
+      { units: { output_images: 0 } },
+    )).toThrow('Positive unit billing cost recomputed to zero');
+    expect(() => validateUnitBillingUsage(
+      { version: 1, components: [{ unit: 'output_images', priceUsd: 0 }] },
+      context,
+      oneImage,
+      1n,
+      1,
+      observed,
+    )).toThrow('Positive unit billing cost recomputed to zero');
+  });
+
+  it('keeps maxAcceptableClaim at zero for a zero cost', () => {
+    expect(maxAcceptableClaim(0n, 1)).toBe(0n);
   });
 });
