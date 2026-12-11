@@ -152,6 +152,45 @@ final class RewardsTests: XCTestCase {
         XCTAssertEqual(releaseAt, 1_800_000_000)
     }
 
+    /// The pool keys credit by the Channels contract its registry names now, so its figures come with
+    /// that contract, read at the same block: after the registry replaces Channels, a channel of the
+    /// one a payment was signed for reads as never settled, and the figures are not for it.
+    func testReadsPoolCreditWithTheChannelsContractItIsFor() async throws {
+        let channel = "0x" + String(repeating: "ab", count: 32)
+        let registry = "0x6000000000000000000000000000000000000006"
+        let signedFor = "0x7000000000000000000000000000000000000007"
+        let replacement = "0x8000000000000000000000000000000000000008"
+        var current = signedFor
+        StubPoolRPC.block = 0x2a
+        StubPoolRPC.on(pool, "workerCredit(bytes32,address)") { _ in StubPoolRPC.word(10) + StubPoolRPC.word(4) }
+        StubPoolRPC.on(pool, "heldUnattributed(bytes32)") { _ in StubPoolRPC.word(3) + StubPoolRPC.word(2) }
+        StubPoolRPC.on(pool, "registry()") { _ in StubPoolRPC.word(address: registry) }
+        StubPoolRPC.on(registry, "channels()") { _ in StubPoolRPC.word(address: current) }
+        StubPoolRPC.on(pool, "heldReleaseAt(bytes32)") { _ in StubPoolRPC.word(1_800_000_000) }
+
+        let creditRead = try await chain().poolCredit(channel: channel, worker: worker, pool: pool)
+        let credit = try XCTUnwrap(creditRead)
+        XCTAssertEqual([credit.settled, credit.credited, credit.held], [10, 4, 3])
+        XCTAssertTrue(credit.isFor(channels: signedFor.uppercased().replacingOccurrences(of: "0X", with: "0x")))
+        XCTAssertFalse(credit.isFor(channels: replacement))
+        XCTAssertEqual(credit.block, "0x2a")
+        XCTAssertEqual(Set(StubPoolRPC.blockTags), ["0x2a"], "one block for the figures and the Channels contract they are for")
+        let releaseAt = try await chain().heldReleaseAt(channel: channel, pool: pool, block: credit.block)
+        XCTAssertEqual(releaseAt, 1_800_000_000)
+        XCTAssertEqual(StubPoolRPC.blockTags.last, "0x2a")
+
+        current = replacement
+        let rotatedRead = try await chain().poolCredit(channel: channel, worker: worker, pool: pool)
+        let rotated = try XCTUnwrap(rotatedRead)
+        XCTAssertFalse(rotated.isFor(channels: signedFor), "the registry moved on: these figures are the replacement's")
+
+        StubPoolRPC.failing("registry()")
+        let unknownRead = try await chain().poolCredit(channel: channel, worker: worker, pool: pool)
+        let unknown = try XCTUnwrap(unknownRead)
+        XCTAssertNil(unknown.channels)
+        XCTAssertFalse(unknown.isFor(channels: signedFor), "figures not known to be for that contract never count")
+    }
+
     func testReadsThePayoutNonceAndRefusesAMalformedAnswer() async throws {
         let worker = worker
         StubPoolRPC.on("payoutNonce(address)") { arguments in StubPoolRPC.word(arguments.hasSuffix(String(worker.dropFirst(2))) ? 3 : 0) }

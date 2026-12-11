@@ -918,9 +918,14 @@ final class WorkerController: ObservableObject {
         guard !rpcURLs.isEmpty else { return true }
         do {
             let chain = Chain(rpcURLs: rpcURLs, timeout: 2)
-            guard let credit = try await chain.poolCredit(channel: channel, worker: address, pool: pool),
-                  credit.credited < trusted else { return true }
-            let releaseAt = credit.held > 0 ? try await chain.heldReleaseAt(channel: channel, pool: pool) : 0
+            guard let credit = try await chain.poolCredit(channel: channel, worker: address, pool: pool) else { return true }
+            // Figures for another Channels contract's channel say nothing about this one.
+            guard let channels = trustedChannels, credit.isFor(channels: channels) else {
+                log("could not read what the pool credited this Mac on closed channel \(channel.prefix(18))…: its figures are not known to be for the Channels contract this Mac checked it on")
+                return true
+            }
+            guard credit.credited < trusted else { return true }
+            let releaseAt = credit.held > 0 ? try await chain.heldReleaseAt(channel: channel, pool: pool, block: credit.block) : 0
             if let note = WorkerPayment.closedChannelNote(channel: channel, trusted: trusted, credited: credit.credited,
                                                           held: credit.held, releaseAt: releaseAt) {
                 log(note)
@@ -971,7 +976,7 @@ final class WorkerController: ObservableObject {
     private func redeemable(channel: String, paid: (attributed: UInt64, cumulative: UInt64)) async -> Result<(attributed: UInt64, cumulative: UInt64), Refusal> {
         let rpcURLs = config.rpcURLs
         guard !rpcURLs.isEmpty, let pool = poolSeller else { return .success(paid) }
-        let read: (settled: UInt64, credited: UInt64, held: UInt64)?
+        let read: Chain.PoolCredit?
         do {
             read = try await Chain(rpcURLs: rpcURLs, timeout: 2).poolCredit(channel: channel, worker: address, pool: pool)
         } catch {
@@ -983,6 +988,15 @@ final class WorkerController: ObservableObject {
         case true?: break
         case false?: return .success((0, paid.cumulative))
         case nil: return .failure(Refusal("Could not check the pool's contract; retry shortly"))
+        }
+        // The pool keys credit by the Channels contract its registry names now: once that is no longer the
+        // one this Mac checks payments on, this channel's figures read as never settled, so none count.
+        guard let channels = trustedChannels, let current = credit.channels else {
+            return .failure(Refusal("Could not read which Channels contract the pool settles on; retry shortly"))
+        }
+        guard credit.isFor(channels: channels) else {
+            log("the pool settles on Channels contract \(current), not \(channels) that this Mac checks payments on; refusing paid requests")
+            return .failure(Refusal("The pool settles on another Channels contract than the one this worker checks payments on"))
         }
         if payments.reconcile(channel: channel, settled: credit.settled, credited: credit.credited, held: credit.held) {
             log("the pool can pay this Mac less on channel \(channel.prefix(18))… than the buyer signed; those answers are owed again")

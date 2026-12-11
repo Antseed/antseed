@@ -188,11 +188,27 @@ struct Chain {
     }
 
     /// What the pool contract settled on `channel`, how much of the buyer's attribution to `worker`
-    /// there it paid (`workerCredit`), and the channel units it holds settled but unattributed
-    /// (`heldUnattributed`, which a later settlement pays attribution from), all read at one block.
-    /// nil when no contract is deployed at `pool`: a seller paying its workers
-    /// from its own address, with no credit on-chain to read.
-    func poolCredit(channel: String, worker: String, pool: String) async throws -> (settled: UInt64, credited: UInt64, held: UInt64)? {
+    /// there it paid (`credited`), the channel units it holds settled but unattributed (`held`, which
+    /// a later settlement pays attribution from), and the Channels contract its registry names, all
+    /// read at one block (`block`, for reads that must see the same state).
+    struct PoolCredit {
+        let settled: UInt64
+        let credited: UInt64
+        let held: UInt64
+        /// The Channels contract the pool settles on and keys these figures by; nil when its registry
+        /// couldn't be read (a contract that isn't an AntseedColonyPool may have none).
+        let channels: String?
+        let block: String
+
+        /// Whether the figures are for channels of `channels`: the pool keys credit by the Channels
+        /// contract its registry names now, so after the registry replaces it a channel of the old
+        /// one reads as never settled.
+        func isFor(channels: String) -> Bool { self.channels?.lowercased() == channels.lowercased() }
+    }
+
+    /// `PoolCredit` for `channel` and `worker`. nil when no contract is deployed at `pool`: a seller
+    /// paying its workers from its own address, with no credit on-chain to read.
+    func poolCredit(channel: String, worker: String, pool: String) async throws -> PoolCredit? {
         let id = try Data(hexString: channel)
         guard id.count == 32 else { throw Failure.rpc("A channel id is 32 bytes") }
         guard let latest = try await call("eth_blockNumber", []) as? String, latest.hasPrefix("0x") else {
@@ -200,6 +216,7 @@ struct Chain {
         }
         async let creditWords = ethCall(to: pool, data: Self.selector("workerCredit(bytes32,address)") + id + Self.addressWord(worker), block: latest)
         async let heldWords = ethCall(to: pool, data: Self.selector("heldUnattributed(bytes32)") + id, block: latest)
+        async let channels = settlementChannels(pool: pool, block: latest)
         let words = [UInt8](try await creditWords)
         if words.isEmpty {
             let deployed = try await hasCode(pool)
@@ -208,19 +225,28 @@ struct Chain {
         guard words.count == 64 else { throw Failure.rpc("Malformed workerCredit answer") }
         let held = [UInt8](try await heldWords)
         guard held.count == 64 else { throw Failure.rpc("Malformed heldUnattributed answer") }
-        return (WorkerPayment.saturating(Array(words[0..<32])), WorkerPayment.saturating(Array(words[32..<64])),
-                WorkerPayment.saturating(Array(held[0..<32])))
+        return PoolCredit(settled: WorkerPayment.saturating(Array(words[0..<32])), credited: WorkerPayment.saturating(Array(words[32..<64])),
+                          held: WorkerPayment.saturating(Array(held[0..<32])), channels: await channels, block: latest)
+    }
+
+    /// The Channels contract `pool`'s registry names at `block`; nil when it can't be read.
+    private func settlementChannels(pool: String, block: String) async -> String? {
+        guard let registry = try? await ethCall(to: pool, data: Self.selector("registry()"), block: block), registry.count == 32,
+              let channels = try? await ethCall(to: Data(registry.suffix(20)).prefixedHex, data: Self.selector("channels()"), block: block),
+              channels.count == 32 else { return nil }
+        return Data(channels.suffix(20)).prefixedHex
     }
 
     /// From when anyone may release what the pool still holds for `channel` to its remainder
-    /// recipient (`heldReleaseAt`, unix seconds). It only makes that releasable: until a release
+    /// recipient (`heldReleaseAt`, unix seconds), at `block` (a `PoolCredit`'s, so it is for the same
+    /// Channels contract). It only makes that releasable: until a release
     /// actually happens the pool's seller can still pay its workers from it (`attributeHeld`). 0 while
     /// no release was scheduled: the channel is open, or it ended without the pool's close and nobody
     /// started its release yet.
-    func heldReleaseAt(channel: String, pool: String) async throws -> UInt64 {
+    func heldReleaseAt(channel: String, pool: String, block: String = "latest") async throws -> UInt64 {
         let id = try Data(hexString: channel)
         guard id.count == 32 else { throw Failure.rpc("A channel id is 32 bytes") }
-        let word = try await ethCall(to: pool, data: Self.selector("heldReleaseAt(bytes32)") + id)
+        let word = try await ethCall(to: pool, data: Self.selector("heldReleaseAt(bytes32)") + id, block: block)
         guard word.count == 32 else { throw Failure.rpc("Malformed heldReleaseAt answer") }
         return WorkerPayment.saturating([UInt8](word))
     }
