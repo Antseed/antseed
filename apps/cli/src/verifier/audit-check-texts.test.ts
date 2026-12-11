@@ -43,6 +43,21 @@ const SAID: { readonly [Slot in CheckSlot]: { summary: CheckSummaries[Slot]; inR
     inReport: { flips: null },
     inRunLine: null,
   },
+  inputOverhead: {
+    summary: { rule: 'input-overhead-v1', outcome: 'inflated', signedTokens: 11_701, referenceTokens: 5_200, excessTokens: 6_501, excessPercent: 125 },
+    // Inflated input with its numbers and rule in a report; without the rule in the run's line.
+    inReport: { 'input-overhead': 'input overhead check (input-overhead-v1): inflated input: signed 11701 input tokens where the model counts 5200 (6501 more, +125%)' },
+    inRunLine: 'inflated input: signed 11701 input tokens where the model counts 5200 (6501 more, +125%)',
+  },
+  billing: {
+    summary: {
+      rule: 'billing-v1', outcome: 'flag', protocol: 'messages+cc', path: '/v1/messages', breakpointsDropped: false,
+      diffFindings: ['INFLATED_INPUT', 'READ_PAST_EDIT'], inputExcessPercent: 18.4, outputExcessPercent: 0,
+    },
+    // The accusations with the input excess and the variant in a report, with the rule; without the rule in the run's line.
+    inReport: { billing: 'billing check (billing-v1): billing: input billed above the prompt (INFLATED_INPUT), cache reads past an edit (READ_PAST_EDIT), input +18.4% over the honest bill on messages+cc' },
+    inRunLine: 'billing: input billed above the prompt (INFLATED_INPUT), cache reads past an edit (READ_PAST_EDIT), input +18.4% over the honest bill on messages+cc',
+  },
 }
 
 /** Every slot's flagged summary at once, as one audit's result carries them. */
@@ -81,16 +96,23 @@ test('a report names a flagged finding by what its test saw, or by its label whe
 })
 
 test('the run\'s line holds each test\'s part in run order, only for a test whose own outcome is a flag', () => {
-  assert.deepEqual(testsInRunLine(flaggedByAll), [SAID.tokenizerPrecheck.inRunLine, SAID.outputCap.inRunLine, SAID.outputEcho.inRunLine])
+  assert.deepEqual(testsInRunLine(flaggedByAll), [SAID.tokenizerPrecheck.inRunLine, SAID.outputCap.inRunLine, SAID.outputEcho.inRunLine, SAID.inputOverhead.inRunLine, SAID.billing.inRunLine])
   assert.deepEqual(testsInRunLine({}), [])
-  assert.deepEqual(testsInRunLine({ tokenizerPrecheck: null, outputCap: null, outputEcho: null, flips: null } as never), [])
+  assert.deepEqual(testsInRunLine({ tokenizerPrecheck: null, outputCap: null, outputEcho: null, flips: null, inputOverhead: null, billing: null } as never), [])
   // A test that passed or did not decide adds nothing.
   assert.deepEqual(testsInRunLine({
     tokenizerPrecheck: { rule: 'tokenizer-precheck-v1', outcome: 'match' },
     outputCap: { ...SAID.outputCap.summary, outcome: 'pass' },
     outputEcho: { ...SAID.outputEcho.summary, outcome: 'inconclusive' },
     flips: { ...SAID.flips.summary, outcome: 'pass' },
+    inputOverhead: { rule: 'input-overhead-v1', outcome: 'clean' },
+    billing: { ...SAID.billing.summary, outcome: 'clean', diffFindings: [] },
   }), [])
+  // A billing check that did not decide adds nothing; its cache recognition is never said in the run's line.
+  assert.deepEqual(testsInRunLine({ billing: { ...SAID.billing.summary, outcome: 'inconclusive', diffFindings: [] } }), [])
+  assert.deepEqual(testsInRunLine({ inputOverhead: { rule: 'input-overhead-v1', outcome: 'inconclusive' } }), [])
+  // Inflated input stored without its numbers is still said.
+  assert.deepEqual(testsInRunLine({ inputOverhead: { rule: 'input-overhead-v1', outcome: 'inflated' } }), ['inflated input: it bills more input tokens than the model counts'])
   // The echo check speaks on its record's flag, also when only the fixed amount flagged.
   assert.deepEqual(testsInRunLine({ outputEcho: { ...SAID.outputEcho.summary, flag: 'offset', growth: 'pass' } }), [SAID.outputEcho.inRunLine])
   // A pre-check mismatch stored without its counts is still said.

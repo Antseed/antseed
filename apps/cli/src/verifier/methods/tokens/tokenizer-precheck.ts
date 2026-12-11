@@ -606,7 +606,13 @@ export async function runTokenizerPrecheck(input: SellerAskInput & {
       const verdict = judgeTokenizerRound(roundDeltas(round, rule), rule)
       if (verdict === 'match') return done('match', null)
       if (cacheBlocks({ base, probed }, rule)) {
-        return done('inconclusive', `the seller signed ${delta} input tokens where the model counts ${round.reference.delta}, `
+        // The totals too, signed and counted: the difference alone hides input the seller adds to both texts.
+        const [counted] = round.reference.asks
+        const totals = base.signedInputTokens !== null && probed?.signedInputTokens != null
+          && typeof counted?.baseTokens === 'number' && typeof counted.probedTokens === 'number'
+          ? ` (signed ${base.signedInputTokens}→${probed.signedInputTokens} total input tokens vs model ${counted.baseTokens}→${counted.probedTokens})`
+          : ''
+        return done('inconclusive', `the seller signed ${delta} input tokens where the model counts ${round.reference.delta}${totals}, `
           + 'but its response reports cached input, whose count cannot be held against it')
       }
       if (verdict === 'unstable') {

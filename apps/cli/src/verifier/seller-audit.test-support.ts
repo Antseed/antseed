@@ -24,6 +24,7 @@ import {
   type TokenizerProbeV1,
   type TokenizerReferenceAsk,
 } from './methods/tokens/tokenizer-precheck.js'
+import { createInputOverheadScreen, measureInputOverheadReference, type InputOverheadReferenceV1 } from './methods/input-overhead/input-overhead.js'
 
 export const PEER_ID = '11'.repeat(20)
 /** Another seller of the model, which counts like the reference. */
@@ -154,6 +155,10 @@ export function auditedPeer(): PeerInfo {
 export async function audit(options: {
   usage: (content: string) => number | Record<string, unknown>
   precheck?: boolean
+  /** Also run the input overhead check after the pre-check (`input-overhead.ts`), with the backer as its crowd. */
+  inputOverhead?: boolean
+  /** The input overhead check's reference; by default the reference endpoint's count of the run's long text. */
+  inputOverheadReference?: () => Promise<InputOverheadReferenceV1>
   extension?: boolean
   backer?: boolean
   resume?: ModelVerificationResumeInput
@@ -227,6 +232,16 @@ export async function audit(options: {
         ...(options.writeCheckpoint ? { writeCheckpoint: options.writeCheckpoint } : {}),
         ...(options.runFiles ? { runFile: async (name: string) => options.runFiles![name] ?? null } : {}),
         ...(options.sellerThinking ? { sellerThinking: options.sellerThinking as never } : {}),
+        ...(options.inputOverhead ? {
+          inputOverhead: createInputOverheadScreen({
+            sellers: [{ peerId: PEER_ID, service: SERVICE }, ...(options.backer === false ? [] : [{ peerId: BACKER_ID, service: SERVICE }])],
+            proxyBaseUrl: 'http://127.0.0.1:8390',
+            responseAuthReader,
+            limiter: new ConcurrencyLimiter(2),
+            fetchFn: precheckFetch,
+            reference: options.inputOverheadReference ?? (async () => measureInputOverheadReference({ ask: referenceAsk() })),
+          }),
+        } : {}),
         ...(options.precheck === false ? {} : {
           tokenizerPrecheck: createTokenizerPrecheckScreen({
             sellers: [{ peerId: PEER_ID, service: SERVICE }, ...(options.backer === false ? [] : [{ peerId: BACKER_ID, service: SERVICE }])],

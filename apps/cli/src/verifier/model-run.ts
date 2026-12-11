@@ -46,6 +46,7 @@ import { AuditNotStarted, type MethodScreen, type SellerAudit, type SellerAuditS
 import { asSuppression, needsSellerDiscovery, referenceDiscoveryStrategy, requestApiOf, requestCarries, resolveThinking, type ThinkingSetting } from './audit-thinking.js'
 import { settleAuditVerdict } from './close-call.js'
 import { parsePersistedPeers } from '../proxy/buyer-proxy.js'
+import { findAdvertisedServiceProtocols } from '../proxy/routing.js'
 import { auditPriceRejection, type AuditPriceCap } from './audit-price.js'
 import { kbfAuditBatches } from './kbf-batching.js'
 import {
@@ -130,6 +131,9 @@ function exportedResponseAuthRecord(record: StoredResponseAuth): Omit<StoredResp
  * The idle clock runs only while a batch request is out to the seller. Time the auditor spends on its
  * own work between batches (writing the checkpoint, waiting for a slot in the run's shared batch
  * limiter) is not the seller's silence and does not count against it.
+ *
+ * The total clock runs from the first request on, except while the auditor waits on purpose (`offClock`, the
+ * billing check's pauses between calls) with no request out: a seller is never cut off for the auditor's own pauses.
  */
 class LazyAuditDeadline {
   readonly controller = new AbortController()
@@ -139,21 +143,25 @@ class LazyAuditDeadline {
   private inFlight = 0
   private idleLeftMs: number
   private idleRunningSince = 0
-  private maxStartedAt = 0
+  /** The total time left as of `maxRunningSince`, or as of now while the total clock is stopped. */
+  private maxLeftMs: number
+  private maxRunningSince: number | null = null
+  private maxStarted = false
+  private maxPauses = 0
+  private closed = false
 
   constructor(readonly idleMs: number, readonly maxMs: number) {
     this.idleLeftMs = idleMs
+    this.maxLeftMs = maxMs
   }
 
   /** A batch request goes out to the seller: the idle clock runs while any request is out. */
   start(): AbortSignal {
-    if (this.controller.signal.aborted) return this.controller.signal
-    if (!this.maxTimer) {
-      this.maxStartedAt = Date.now()
-      this.maxTimer = setTimeout(() => this.abort('max'), this.maxMs)
-    }
+    if (this.closed || this.controller.signal.aborted) return this.controller.signal
+    this.maxStarted = true
     this.inFlight += 1
     if (this.inFlight === 1) this.runIdle(this.idleLeftMs)
+    this.syncMaxTimer()
     return this.controller.signal
   }
 
@@ -171,6 +179,19 @@ class LazyAuditDeadline {
       clearTimeout(this.idleTimer)
       this.idleTimer = null
     }
+    this.syncMaxTimer()
+  }
+
+  /** Runs `fn`, a wait the auditor makes on purpose, with the total clock stopped while no request is out. */
+  async offClock<T>(fn: () => Promise<T>): Promise<T> {
+    this.maxPauses += 1
+    this.syncMaxTimer()
+    try {
+      return await fn()
+    } finally {
+      this.maxPauses = Math.max(0, this.maxPauses - 1)
+      this.syncMaxTimer()
+    }
   }
 
   /**
@@ -178,7 +199,7 @@ class LazyAuditDeadline {
    * `reserveMs` of the audit's total time is left, so that the questions keep it.
    */
   spare(reserveMs: number): AbortSignal {
-    const left = this.maxTimer ? this.maxMs - (Date.now() - this.maxStartedAt) : this.maxMs
+    const left = this.maxRunningSince === null ? this.maxLeftMs : this.maxLeftMs - (Date.now() - this.maxRunningSince)
     return AbortSignal.any([this.controller.signal, AbortSignal.timeout(Math.max(0, left - reserveMs))])
   }
 
@@ -189,12 +210,41 @@ class LazyAuditDeadline {
       : `${AUDIT_IDLE_TEXT} ${this.idleMs}ms`
   }
 
+  /** Ends the clock for good: no timer is armed after it. */
   close(): void {
+    this.closed = true
     if (this.idleTimer) clearTimeout(this.idleTimer)
     if (this.maxTimer) clearTimeout(this.maxTimer)
+    this.idleTimer = null
+    this.maxTimer = null
+  }
+
+  /**
+   * Runs the total clock once the first request went out, while a request is out or no wait of the auditor's is on,
+   * and stops it otherwise, keeping the time it had left.
+   */
+  private syncMaxTimer(): void {
+    if (this.closed) return
+    const run = this.maxStarted && !this.controller.signal.aborted && (this.inFlight > 0 || this.maxPauses === 0)
+    if (run && !this.maxTimer) {
+      if (this.maxLeftMs <= 0) {
+        this.abort('max')
+        return
+      }
+      this.maxRunningSince = Date.now()
+      this.maxTimer = setTimeout(() => this.abort('max'), this.maxLeftMs)
+    } else if (!run && this.maxTimer) {
+      clearTimeout(this.maxTimer)
+      this.maxTimer = null
+      if (this.maxRunningSince !== null) {
+        this.maxLeftMs = Math.max(0, this.maxLeftMs - (Date.now() - this.maxRunningSince))
+        this.maxRunningSince = null
+      }
+    }
   }
 
   private runIdle(ms: number): void {
+    if (this.closed) return
     if (this.idleTimer) clearTimeout(this.idleTimer)
     this.idleRunningSince = Date.now()
     this.idleTimer = setTimeout(() => this.abort('idle'), ms)
@@ -597,19 +647,22 @@ export function classifyVerificationTargetServices(
  * a confirmation, a `--peer` run, and a run in which most sellers are finished, held or judged by another auditor
  * still have the model's other sellers to hold a wrong reference against. A peer the buyer would refuse (priced
  * above the reference, under the reputation floor, without ResponseAuth) is left out: a request to it could
- * only fail. One entry per peer.
+ * only fail. One entry per peer, with the APIs it advertises for the service when it announces any.
  */
 export function auditableSellers(
   peers: readonly PeerInfo[],
   services: readonly string[],
   policy: VerificationTargetPolicy,
-): TokenizerPrecheckSeller[] {
-  const sellers = new Map<string, TokenizerPrecheckSeller>()
+): Array<TokenizerPrecheckSeller & { protocols?: string[] }> {
+  const sellers = new Map<string, TokenizerPrecheckSeller & { protocols?: string[] }>()
   for (const peer of peers) {
     const key = peerComparisonKey(peer.peerId)
     if (sellers.has(key)) continue
     const eligibility = classifyVerificationTargetServices(peer, services, policy)
-    if (eligibility.eligible) sellers.set(key, { peerId: peer.peerId, service: eligibility.service })
+    if (!eligibility.eligible) continue
+    // The APIs it advertises for the service: a test that asks it in its own API reads them (the billing check's crowd).
+    const { protocols } = sellerOfferTerms(peer, eligibility.service)
+    sellers.set(key, { peerId: peer.peerId, service: eligibility.service, ...(protocols ? { protocols } : {}) })
   }
   return [...sellers.values()]
 }
@@ -692,6 +745,19 @@ function isValidOffer(offer: TokenPricingUsdPerMillion | undefined): offer is To
 /** Every name the audited model currently goes by (empty for a model that is not audited). */
 function currentServiceNames(model: string): string[] {
   return auditedServiceNames(model)
+}
+
+/**
+ * The APIs a seller advertises for a service and its valid advertised prices for it, as a test that probes the seller
+ * in its own API reads them (`SellerAuditStart.seller`). Each is left out when the seller announces none.
+ */
+export function sellerOfferTerms(peer: PeerInfo, service: string): { protocols?: string[]; pricing?: TokenPricingUsdPerMillion } {
+  const protocols = findAdvertisedServiceProtocols([peer], service, true)
+  const offer = resolveAdvertisedOffer(peer, service.trim().toLowerCase())
+  return {
+    ...(protocols.length > 0 ? { protocols } : {}),
+    ...(offer?.kind === 'valid' ? { pricing: { ...offer.offer } } : {}),
+  }
 }
 
 function isFiniteNonNegative(value: number | undefined): value is number {
@@ -812,6 +878,8 @@ export async function verifyModelTarget(input: {
     peerId: input.target.peerId,
     service: input.service,
     serviceAliases: [...input.reference.serviceAliases, ...currentServiceNames(input.reference.referenceModel)],
+    // What the billing check probes natively and prices its calls at, when the seller announces them.
+    ...sellerOfferTerms(input.target, input.service),
   }
   const auditStart: SellerAuditStart = {
     seller: sellerTarget,
@@ -850,6 +918,7 @@ export async function verifyModelTarget(input: {
     signal: deadline.controller.signal,
     start: () => deadline.start(),
     finish: (answered: boolean) => deadline.finish(answered),
+    offClock: <T>(fn: () => Promise<T>): Promise<T> => deadline.offClock(fn),
   })
   /** The tests finished so far, as the checkpoint and the evidence store them. */
   const records = (): StoredCheckRecords => inRunOrder(found)
@@ -1001,13 +1070,15 @@ export async function verifyModelTarget(input: {
     }
     // The other output tests, after the questions, unless the seller was skipped (a flag stands through a skip: the
     // audit is a DIFF with its questions unfinished, and nothing more is asked of the seller), or the questions ended in
-    // a seller failure or on the time limit: a test started then could only find nothing, and a retry asks it again.
-    const timeIsUp = deadline.controller.signal.aborted
-    if (runsTests && !skip && !sellerFailed && !timeIsUp) {
-      // The time is checked before each test: one that starts after it ran out could only find nothing.
+    // a seller failure. Once the time limit is reached, a test started then could only find nothing, and a retry asks
+    // it again: it is left out, unless it records being stopped (`recordWhenStopped`), so its evidence says why it has
+    // no result.
+    if (runsTests && !skip && !sellerFailed) {
+      // The time is checked before each test.
       const timeLeft = (): boolean => !deadline.controller.signal.aborted
       for (const { check, asking } of tests) {
-        if (check.phase !== 'after-questions' || !asking || !timeLeft()) continue
+        if (check.phase !== 'after-questions' || !asking) continue
+        if (!timeLeft() && !asking.recordWhenStopped) continue
         if (keep(check, await asking.check(sellerAudit(check, discovery?.record ?? null)))) await persistCheckpoint(asking.bestEffortCheckpoint ? { bestEffort: true } : {})
       }
     }

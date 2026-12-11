@@ -1,0 +1,82 @@
+import type { KbfReferenceV1 } from '@antseed/fingerprints'
+import { outcome, stored, type RecordCheck } from '../../audit-method.js'
+import {
+  INPUT_OVERHEAD_RULE,
+  createInputOverheadScreen,
+  describeInputOverhead,
+  describeInputOverheadSummary,
+  inputOverheadFingerprint,
+  inputOverheadPaidRequests,
+  isInputOverheadRecord,
+  measureInputOverheadReference,
+  summarizeInputOverhead,
+  validateInputOverhead,
+} from './input-overhead.js'
+
+/**
+ * The input overhead check as the list of tests holds it (`../index.ts`): how its record is read, and how a run and an
+ * audit run it. Inflated input is a DIFF of its own (`input-overhead`, a billing finding): the seller bills input the
+ * buyer never sent. It is flag-only (`AUDIT_TEST_COUNTS`): no result never keeps an audit from SAME. Every seller is
+ * asked the run's long text; it reads no other test's record.
+ */
+export const INPUT_OVERHEAD_CHECK: RecordCheck<'inputOverhead'> = {
+  slot: 'inputOverhead',
+  findings: [{
+    id: 'input-overhead', subject: 'billing', label: 'the input overhead check',
+    ofRecord: (record) => outcome(record.outcome, 'inflated', 'clean'),
+    ofSummary: (summary) => outcome(summary.outcome, 'inflated', 'clean'),
+    // Without a reference count of the long text no seller of the model is asked: the check did not run for the model.
+    // `validateInputOverhead` recomputes the count from the stored asks, so the gate is read from bytes a reader checks.
+    inactiveOfRecord: (record) => (record.reference.count !== null
+      ? null
+      : { cause: 'run', reason: record.reason ?? 'no reference to compare with' }),
+  }],
+  summarize: summarizeInputOverhead,
+  // An input overhead check must follow from the signed responses it stores.
+  validate: (record, context) => validateInputOverhead(record, { auditedPeerId: context.auditedPeerId }),
+  requests: (record) => [
+    ...record.seller.map((request) => stored('audited', request)),
+    ...(record.crowd?.backers ?? []).map((backer) => stored({ peerId: backer.peerId, service: backer.service }, backer.request)),
+  ],
+  paid: inputOverheadPaidRequests,
+  describeFlag: describeInputOverhead,
+  inReport: (_finding, summary) => `input overhead check (${summary.rule}): ${describeInputOverheadSummary(summary)}`,
+  inRunLine: (summary) => (summary.outcome === 'inflated' ? describeInputOverheadSummary(summary) : null),
+  wellFormed: isInputOverheadRecord,
+  texts: {
+    name: 'the input overhead check',
+    summaryMismatch: 'the summary\'s input overhead check is not the one in its evidence',
+  },
+  phase: 'before-questions',
+  thinking: {
+    needs: { seller: 'bare', reference: 'bank', crowd: 'bare' },
+    why: 'it reads input counts only, the whole text\'s: no setting changes an input count, and the request may carry no thinking field',
+  },
+  screen: (own) => ({
+    ready: (audit) => own.ready(audit.bank),
+    check: (audit) => own.check(audit.seller, audit.bank, audit.clock),
+  }),
+  // It counts input tokens as the pre-check does, and shares its switch.
+  toggle: { key: 'tokenizerPrecheck', pinned: true },
+  fingerprint: inputOverheadFingerprint,
+  // The input overhead check of this model's sellers (`createInputOverheadScreen`): its long text is written and
+  // measured on the reference once, and its crowd is every seller of the model the buyer would audit, as for the pre-check.
+  forRun: () => ({ model, sellers, seller, reference, limiters, report }) => createInputOverheadScreen<KbfReferenceV1>({
+    sellers,
+    ...seller,
+    onUnbacked: (crowd, count) => report.warn(crowd.outvoted
+      ? `${model}: ${crowd.largestGroup} sellers sign about ${crowd.groupCount} input tokens for a text the reference counts as ${count}, `
+        + `and only ${crowd.agree} sign about the reference's count. The reference may not be the model they serve; such a seller is judged on the other tests.`
+      : `${model}: a seller bills more input than the reference counts, but none of the model's other sellers counts like the reference `
+        + `(${crowd.measured - 1} of ${crowd.counts.length - 1} could be read). Nothing backs the reference; such a seller is judged on the other tests.`),
+    reference: async (bank) => {
+      const measured = await measureInputOverheadReference({
+        ask: (contents, signal) => reference.inputTokens(bank, contents, { maxTokens: INPUT_OVERHEAD_RULE.maxTokens, signal, limiter: limiters.reference }),
+      })
+      if (measured.count === null) {
+        report.warn(`${model}: the input overhead check has no reference this run (${measured.failure}); its sellers are judged on the other tests`)
+      }
+      return measured
+    },
+  }),
+}

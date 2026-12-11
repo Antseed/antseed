@@ -937,7 +937,8 @@ export interface Peer {
   trustBreakdown?: TrustBreakdownView
   /**
    * Services with a live DIFF verdict on AntseedVerificationResults (lowercase names): auditors found
-   * they very likely serve a different model. Their routing reputation keeps 10%.
+   * they very likely serve a different model, or bill more input or output tokens than the model counts.
+   * Their routing reputation keeps 10%.
    */
   diffServices?: string[]
   /** Services with a live SAME verdict (lowercase names): auditors found they serve the genuine model. */

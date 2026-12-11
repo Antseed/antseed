@@ -497,8 +497,13 @@ test('a count with cached input can match the model, and is never held against t
   const undecided = await precheck(netOfCache)
   assert.equal(undecided.outcome, 'inconclusive')
   const round = undecided.rounds[0]!
+  // The reason names the totals too, signed and counted: a difference alone hides a prompt the seller adds to both.
+  const [asked] = round.seller
+  const [counted] = round.reference.asks
   assert.match(undecided.reason!, new RegExp(
-    `^the seller signed ${round.seller[0]!.delta} input tokens where the model counts ${round.reference.delta}, `
+    `^the seller signed ${asked!.delta} input tokens where the model counts ${round.reference.delta} `
+    + `\\(signed ${asked!.base.signedInputTokens}→${asked!.probed!.signedInputTokens} total input tokens `
+    + `vs model ${counted!.baseTokens}→${counted!.probedTokens}\\), `
     + 'but its response reports cached input, whose count cannot be held against it$',
   ))
   assert.equal(netOfCache.contents.length, 2, 'not asked again: the cache would be in play again')
@@ -1475,7 +1480,7 @@ test('the only seller of a model that is off the reference is asked its question
   // SAME and nothing that counts flagging, the seller is SAME (no test blocks a SAME today).
   assert.equal(result.status, 'SAME')
   assert.equal(result.questionsStatus, 'SAME')
-  assert.deepEqual(result.inactive?.map((entry) => entry.check), ['output-cap', 'output-echo', 'output-offset', 'flips'])
+  assert.deepEqual(result.inactive?.map((entry) => entry.check), ['output-cap', 'output-echo', 'output-offset', 'flips', 'input-overhead', 'billing'])
   assert.equal(precheckRequests.length, 12)
   assert.ok(questionRequests.length > 0)
   assert.deepEqual(result.tokenizerPrecheck, { rule: TOKENIZER_PRECHECK_RULE.id, outcome: 'inconclusive' })

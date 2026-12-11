@@ -34,9 +34,10 @@ const echoRecord = (growth: Outcome3, fixedAmount: Outcome3) => ({
 }) as never
 
 test('the check ids and their order are fixed: the order is the attribution order and is in the rules hash', () => {
-  assert.deepEqual([...AUDIT_CHECK_IDS], ['tokens', 'output-cap', 'output-echo', 'output-offset', 'flips', 'kbf'])
+  assert.deepEqual([...AUDIT_CHECK_IDS], ['tokens', 'output-cap', 'output-echo', 'output-offset', 'flips', 'input-overhead', 'billing', 'kbf'])
   assert.deepEqual(AUDIT_CHECK_IDS.map(describeAuditCheck), [
-    'the token-count pre-check', 'the cap check', 'the echo check', 'the echo check\'s fixed amount', 'the randomness check', 'the questions',
+    'the token-count pre-check', 'the cap check', 'the echo check', 'the echo check\'s fixed amount', 'the randomness check',
+    'the input overhead check', 'the billing check', 'the questions',
   ])
 })
 

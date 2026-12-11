@@ -129,6 +129,13 @@ export interface ProxyAuditExchangeCostV1 {
   tokenSource: string | null
   provider: string | null
   service: string | null
+  /**
+   * Cached input tokens of the answer, as the buyer proxy billed them (`x-antseed-cached-input-tokens`). Absent when
+   * the proxy sent no such header, so evidence stored before it keeps its bytes.
+   */
+  cachedInputTokens?: number
+  /** The cached input price the answer was billed at (`x-antseed-cached-input-usd-per-million`); absent likewise. */
+  cachedInputUsdPerMillion?: number
 }
 
 export interface AuditCostSummaryV1 {
@@ -367,6 +374,9 @@ export function parseProxyAuditExchangeCost(
     || outputUsdPerMillion === null
     || estimatedCostUsd === null
   ) return null
+  // Optional, each on its own: a missing or malformed one leaves no key and drops nothing else.
+  const cachedInputTokens = parseNonNegativeInteger(headers['x-antseed-cached-input-tokens'])
+  const cachedInputUsdPerMillion = parseNonNegativeNumber(headers['x-antseed-cached-input-usd-per-million'])
   return {
     inputTokens,
     outputTokens,
@@ -377,6 +387,8 @@ export function parseProxyAuditExchangeCost(
     tokenSource: nonEmptyHeader(headers['x-antseed-token-source']),
     provider: nonEmptyHeader(headers['x-antseed-provider']),
     service: nonEmptyHeader(headers['x-antseed-service']),
+    ...(cachedInputTokens !== null ? { cachedInputTokens } : {}),
+    ...(cachedInputUsdPerMillion !== null ? { cachedInputUsdPerMillion } : {}),
   }
 }
 

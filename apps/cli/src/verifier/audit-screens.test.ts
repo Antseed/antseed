@@ -147,17 +147,21 @@ const bank = referenceFixture(PLAIN)
 test('every test has a switch of the config, and the list is the order its screens are built in', () => {
   assert.deepEqual(METHODS.map((check) => [check.slot, check.toggle.key]), [
     ['tokenizerPrecheck', 'tokenizerPrecheck'], ['outputCap', 'outputChecks'], ['outputEcho', 'outputChecks'], ['flips', 'flips'],
+    // The input overhead check counts input tokens as the pre-check does, and shares its switch.
+    ['inputOverhead', 'tokenizerPrecheck'],
+    ['billing', 'billing'],
   ])
 })
 
 test('a run gives a model the screen of every test, in the list\'s order, and none of a test switched off', async () => {
   const cases: Array<[MethodSwitches | undefined, string[]]> = [
-    [undefined, ['tokenizerPrecheck', 'outputCap', 'outputEcho', 'flips']],
-    [{ tokenizerPrecheck: true, outputChecks: true, flips: true }, ['tokenizerPrecheck', 'outputCap', 'outputEcho', 'flips']],
-    [{ tokenizerPrecheck: false }, ['outputCap', 'outputEcho', 'flips']],
-    [{ outputChecks: false }, ['tokenizerPrecheck', 'flips']],
-    [{ flips: false }, ['tokenizerPrecheck', 'outputCap', 'outputEcho']],
-    [{ tokenizerPrecheck: false, outputChecks: false, flips: false }, []],
+    [undefined, ['tokenizerPrecheck', 'outputCap', 'outputEcho', 'flips', 'inputOverhead', 'billing']],
+    [{ tokenizerPrecheck: true, outputChecks: true, flips: true, billing: true }, ['tokenizerPrecheck', 'outputCap', 'outputEcho', 'flips', 'inputOverhead', 'billing']],
+    [{ tokenizerPrecheck: false }, ['outputCap', 'outputEcho', 'flips', 'billing']],
+    [{ outputChecks: false }, ['tokenizerPrecheck', 'flips', 'inputOverhead', 'billing']],
+    [{ flips: false }, ['tokenizerPrecheck', 'outputCap', 'outputEcho', 'inputOverhead', 'billing']],
+    [{ billing: false }, ['tokenizerPrecheck', 'outputCap', 'outputEcho', 'flips', 'inputOverhead']],
+    [{ tokenizerPrecheck: false, outputChecks: false, flips: false, billing: false }, []],
   ]
   for (const [switches, slots] of cases) {
     await withRun(async ({ run }) => {
@@ -196,9 +200,9 @@ test('the crowd is listed once for each test that asks for it, and not at all wh
   await withRun(async ({ run }) => {
     const all = envFor(PLAIN)
     ;(await testsOfRun(run, undefined))(all.env)
-    assert.equal(all.crowdListed(), 2, 'the pre-check and the echo check each list it')
+    assert.equal(all.crowdListed(), 4, 'the pre-check, the echo check, the input overhead check and the billing check each list it')
     const none = envFor(PLAIN)
-    ;(await testsOfRun(run, { tokenizerPrecheck: false, outputChecks: false }))(none.env)
+    ;(await testsOfRun(run, { tokenizerPrecheck: false, outputChecks: false, billing: false }))(none.env)
     assert.equal(none.crowdListed(), 0)
     await settled()
   })
@@ -276,7 +280,7 @@ test('a FLIPS key others can read: no FLIPS screen for any model, said once for 
     assert.match(made.warned[0]!, /^FLIPS: no randomness check this run: the FLIPS key .*flips-master\.key is readable by others \(mode 644\)/)
     for (const name of [PLAIN, COUNTED]) {
       const model = envFor(name)
-      assert.deepEqual(Object.keys(screensOf(model.env)), ['tokenizerPrecheck', 'outputCap', 'outputEcho'])
+      assert.deepEqual(Object.keys(screensOf(model.env)), ['tokenizerPrecheck', 'outputCap', 'outputEcho', 'inputOverhead', 'billing'])
       await settled()
       assert.deepEqual(model.files, [['flips-status.json', {
         version: 1, kind: 'antseed-verifier-flips-status', model: name, keyFailed: made.warned[0]!.replace('FLIPS: no randomness check this run: ', ''), unavailable: [],

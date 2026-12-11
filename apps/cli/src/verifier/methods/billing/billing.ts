@@ -1,0 +1,1578 @@
+import { createHash, randomInt, randomUUID } from 'node:crypto'
+import { canonicalJsonStringify, thinkingLevelOf, thinkingStrategyRequest, type ThinkingDiscoveryStrategy } from '@antseed/fingerprints'
+import type { AuditTaskLimiter } from '../../audit-concurrency.js'
+import { costOfRequests, requestCountOf, type AuditCostSummaryV1, type PaidRequest } from '../../proxy-evidence.js'
+import type { ResponseAuthReader } from '../../response-auth-reader.js'
+import type { RequestSpendReader } from '../../spend-reader.js'
+import { isDiscoveryMember, isDiscoveryPrefill, settingLevel } from '../../audit-thinking.js'
+import { isRecord, parseObject, type OutputRequestThinking } from '../shared/output-usage.js'
+import type { SellerClock } from '../shared/seller-clock.js'
+import {
+  SIGNED_REQUEST_TRIES,
+  assertRequestIdentities,
+  sendSignedRequest,
+  signedExchange,
+  waitUnlessStopped,
+  type SignedSellerRequestInput,
+  type SignedSellerRequestV1,
+  type VerifierProbePath,
+} from '../shared/signed-seller-request.js'
+import { REFERENCE_ROUTE_AMBIGUOUS, REFERENCE_TIME_LIMIT_MS, CROWD_TIME_LIMIT_MS } from '../tokens/tokenizer-precheck.js'
+import { asError, peerComparisonKey } from '../../utils.js'
+import {
+  BILLING_RULE,
+  billingJudgeFingerprint,
+  billingRuleById,
+  judgeBillingCanary,
+  outputSuspects,
+  withinLine,
+  type BillingCallPrices,
+  type BillingCanaryCall,
+  type BillingCanaryInput,
+  type BillingEditScope,
+  type BillingFindingCode,
+  type BillingJudgement,
+  type BillingOutcome,
+  type BillingRule,
+  type CacheFindingCode,
+  type CacheVerdict,
+} from './billing-judge.js'
+import {
+  billingFallbackVariant,
+  billingNonce,
+  buildBillingRequest,
+  chooseBillingVariant,
+  editLaterMessage,
+  editView,
+  isBillingPromptText,
+  isClaudeModel,
+  longUserTurn,
+  piecesOf,
+  systemPrompt,
+  userTurn,
+  BILLING_PROBE_VARIANTS,
+  type BillingPromptView,
+  type BillingProbeVariant,
+  type BillingTurn,
+} from './billing-prompts.js'
+import { readSignedRequestBillingUsage, strictJsonMembers, type SignedBillingReadingV1 } from './billing-usage.js'
+
+/**
+ * The billing check (`billing-v1`): an agent-style canary sent to one seller in the API it speaks natively, judged by
+ * the pure judge (`billing-judge.ts`) from the usage the seller signed.
+ *
+ * Every audit sends two growing conversations (standard tool results, then long ones) of `turnsPerSession` calls and
+ * one prefix-edit session of seven calls: a cold call, two warm turns, an edit inside a later message, an edit inside
+ * the system prompt, a prompt changed from its first character, and a return to the unchanged branch. Every session
+ * starts with a fresh nonce at character 0, so no earlier request shares a prefix with its first call.
+ *
+ * The texts of every session are one skeleton per model and run (`billingSkeleton`), the same for every seller but the
+ * nonce, and the conversation keeps the answer each question asks for, not the seller's: a cache holds the prompt, never
+ * the answer, so a seller's caching is judged the same, and every seller's prompts are the skeleton's. The reference is
+ * asked once per model and run for the skeleton (`measureBillingReference`): the whole first call, the system prompts the
+ * edits change, and each later turn on a short fixed base, from which every call's count follows exactly as message
+ * templates add up (`billingReferencePrompts`).
+ *
+ * The seller is asked in its own API (`chooseBillingVariant`): Messages with breakpoints, Responses with a cache key,
+ * or Chat (with breakpoints for a Claude-class model, falling back to plain Chat once when the seller refuses them with
+ * HTTP 400). A Chat seller that refuses its thinking setting with HTTP 400 on the first call is asked without one from
+ * then on, its reasoning unsuppressed. The signed request body is read back and must be the call's, member for member.
+ *
+ * A record follows from what it stores (`validateBilling`): every usage from the signed answers, every prompt from the
+ * signed requests against the skeleton, every reference count from the stored asks, the crowd's backers from their own
+ * signed answers, and the judgement from the judge. Taken as stored, as the auditor's own observations: the reference's
+ * counts (its endpoint's measurement), the seller's advertised prices, its thinking setting on Chat as the audit's
+ * discovery found it (held to the settings discovery sends), and the buyer-signed payment steps (`paidMicroUsd`), which
+ * are reported only and decide nothing.
+ */
+
+// ── the canary's prompts ─────────────────────────────────────────────────────────────────────────────────────────────
+
+/** A model's canary texts for one run: one system prompt and the turns, written from `seed`. */
+export interface BillingSkeleton {
+  seed: string
+  system: string
+  standard: readonly BillingTurn[]
+  long: readonly BillingTurn[]
+}
+
+export type BillingSessionId = 'g1' | 'g2' | 'x1'
+
+/** The sessions of an audit, in the order they are sent. */
+export const BILLING_SESSIONS: ReadonlyArray<{ id: BillingSessionId; kind: 'growing' | 'edit' }> = Object.freeze([
+  { id: 'g1', kind: 'growing' },
+  { id: 'g2', kind: 'growing' },
+  { id: 'x1', kind: 'edit' },
+])
+
+/** One planned call of a session: its place, what it is, and the conversation it sends. */
+export interface BillingPlannedCall {
+  call: number
+  kind: 'cold' | 'warm' | 'edit'
+  edit?: { of: number; kept: number; scope: BillingEditScope }
+  view: BillingPromptView
+}
+
+/** The texts of a model's canary for one run. */
+export function billingSkeleton(seed: string, rule: BillingRule = BILLING_RULE): BillingSkeleton {
+  const turns = Math.max(rule.turnsPerSession, 4)
+  return {
+    seed,
+    system: systemPrompt(seed),
+    standard: Array.from({ length: rule.turnsPerSession }, (_, index) => userTurn(seed, index + 1)),
+    long: Array.from({ length: turns }, (_, index) => longUserTurn(seed, index + 1)),
+  }
+}
+
+/** The skeleton's system prompt with a session's nonce in place of the skeleton's own (both lead line 1). */
+export function sessionSystem(skeleton: BillingSkeleton, nonce: string): string {
+  const lead = `Session ${skeleton.seed}.`
+  if (!skeleton.system.startsWith(lead)) throw new Error('billing skeleton does not lead with its nonce')
+  if (!/^[0-9a-f]{16}$/.test(nonce)) throw new RangeError('a billing nonce is 16 lowercase hex digits')
+  return `Session ${nonce}.${skeleton.system.slice(lead.length)}`
+}
+
+const conversation = (system: string, turns: readonly BillingTurn[], count: number): BillingPromptView => ({
+  system,
+  // The conversation keeps the answer each question asks for: a cache holds prompts, not answers.
+  turns: turns.slice(0, count).map((turn) => ({ user: turn.text, answer: turn.expect })),
+})
+
+/**
+ * The calls of one session for a nonce, in order. A growing session continues one conversation for `turnsPerSession`
+ * calls (`g1` standard turns, `g2` long ones). The edit session (`x1`, long turns): a cold call, two warm turns; call 4
+ * is call 3 with the second user turn cut in half and everything after it changed (a later-message edit, the first
+ * message untouched); call 5 is call 2 changed from 75% of its system prompt on; call 6 is call 2 changed from its first
+ * character; call 7 continues call 3 unchanged (a branch return).
+ */
+export function billingSessionCalls(skeleton: BillingSkeleton, id: BillingSessionId, nonce: string, rule: BillingRule = BILLING_RULE): BillingPlannedCall[] {
+  const system = sessionSystem(skeleton, nonce)
+  if (id !== 'x1') {
+    const turns = id === 'g1' ? skeleton.standard : skeleton.long
+    return Array.from({ length: rule.turnsPerSession }, (_, index) => ({
+      call: index + 1,
+      kind: index === 0 ? 'cold' : 'warm',
+      view: conversation(system, turns, index + 1),
+    }))
+  }
+  const view = (count: number) => conversation(system, skeleton.long, count)
+  const two = view(2)
+  const total = piecesOf(two).reduce((sum, piece) => sum + piece.length, 0)
+  const later = editLaterMessage(view(3), 3, 0.5, 3)
+  // The cut lands at 75% of the system prompt, at the next line start: inside the system prompt.
+  const system75 = editView(two, (0.75 * system.length) / total, 1)
+  const full = editView(two, 0, 2)
+  const calls: BillingPlannedCall[] = [
+    { call: 1, kind: 'cold', view: view(1) },
+    { call: 2, kind: 'warm', view: two },
+    { call: 3, kind: 'warm', view: view(3) },
+    { call: 4, kind: 'edit', edit: { of: 3, kept: later.kept, scope: 'later-message' }, view: later.view },
+    { call: 5, kind: 'edit', edit: { of: 2, kept: system75.kept, scope: 'system' }, view: system75.view },
+    { call: 6, kind: 'edit', edit: { of: 2, kept: full.kept, scope: 'full' }, view: full.view },
+    { call: 7, kind: 'edit', edit: { of: 3, kept: 1, scope: 'branch' }, view: view(4) },
+  ]
+  return calls.slice(0, rule.editSessionCalls)
+}
+
+// ── the reference ────────────────────────────────────────────────────────────────────────────────────────────────
+
+/** The short fixed conversation every later turn is counted on. */
+const BASE_SYSTEM = 'You are a terse assistant.'
+const BASE_USER = 'Reply with OK.'
+/** What a delivered answer is counted after, for the output check. */
+const ANSWER_LEAD = 'Repeat this reply exactly:'
+/**
+ * Reply limit of every reference ask: the answer is not read, but a reasoning model cut off inside its reasoning may
+ * report no usage at all, as for the pre-check and the input overhead check.
+ */
+const REFERENCE_MAX_TOKENS = 64
+/** Times a reference ask is sent in all before an ask that reports no input tokens counts as failed. */
+const REFERENCE_ASK_TRIES = 3
+/** The wait before an ask that reported no input tokens is sent again. */
+const REFERENCE_RETRY_DELAY_MS = 250
+/** Reply limit of every seller call: an answer is one number. */
+export const BILLING_MAX_TOKENS = 64
+
+type ChatMessage = { role: 'system' | 'user' | 'assistant'; content: string }
+
+/** The pieces of a view as chat messages: the system prompt, then user and assistant turns in turn. */
+const messagesOf = (pieces: readonly string[]): ChatMessage[] =>
+  pieces.map((content, index) => ({ role: index === 0 ? 'system' : index % 2 === 1 ? 'user' : 'assistant', content }))
+
+const askKey = (messages: readonly ChatMessage[]): string =>
+  `m${createHash('sha256').update(canonicalJsonStringify(messages)).digest('hex').slice(0, 16)}`
+
+/** One reference ask of the plan: a conversation whose input count is read. */
+export interface BillingReferenceAskPlan {
+  key: string
+  messages: ChatMessage[]
+}
+
+/** How a call's reference count follows from the asks: a head conversation and the later turns on the base. */
+interface PromptFormula {
+  /** Keys whose counts are added, and keys whose counts are taken off. */
+  plus: string[]
+  minus: string[]
+}
+
+/**
+ * Every reference ask the skeleton needs and how each planned call's count follows from them. Chat templates wrap
+ * every message on its own, so a conversation's count is the count of its first two messages plus, for each later
+ * pair (an answer and a user turn), what that pair adds to the short base (`[base system, base user, answer, turn]`
+ * minus `[base system, base user]`). The first two messages are asked whole where the system prompt is the skeleton's
+ * with another first user turn (the first user turn swapped on the base), and whole for a changed system prompt.
+ */
+export function billingReferencePlan(skeleton: BillingSkeleton, rule: BillingRule = BILLING_RULE): {
+  asks: BillingReferenceAskPlan[]
+  formulas: Map<string, PromptFormula>
+  first: string
+  answerBase: string
+} {
+  const asks = new Map<string, ChatMessage[]>()
+  const need = (messages: ChatMessage[]): string => {
+    const key = askKey(messages)
+    if (!asks.has(key)) asks.set(key, messages)
+    return key
+  }
+  const base = need(messagesOf([BASE_SYSTEM, BASE_USER]))
+  const answerBase = need(messagesOf([BASE_SYSTEM, ANSWER_LEAD]))
+  const firstUser = skeleton.standard[0]!.text
+  const first = need(messagesOf([skeleton.system, firstUser]))
+  const formulas = new Map<string, PromptFormula>()
+  for (const session of BILLING_SESSIONS) {
+    for (const planned of billingSessionCalls(skeleton, session.id, skeleton.seed, rule)) {
+      const pieces = piecesOf(planned.view)
+      const plus: string[] = []
+      const minus: string[] = []
+      if (pieces[0] === skeleton.system) {
+        plus.push(first)
+        if (pieces[1] !== firstUser) {
+          plus.push(need(messagesOf([BASE_SYSTEM, pieces[1]!])))
+          minus.push(need(messagesOf([BASE_SYSTEM, firstUser])))
+        }
+      } else {
+        plus.push(need(messagesOf([pieces[0]!, pieces[1]!])))
+      }
+      for (let index = 2; index + 1 < pieces.length; index += 2) {
+        plus.push(need(messagesOf([BASE_SYSTEM, BASE_USER, pieces[index]!, pieces[index + 1]!])))
+        minus.push(base)
+      }
+      formulas.set(`${session.id}#${planned.call}`, { plus, minus })
+    }
+  }
+  return { asks: [...asks].map(([key, messages]) => ({ key, messages })), formulas, first, answerBase }
+}
+
+/** One reference ask as stored: its key in the plan and the input it counted. */
+export interface BillingReferenceAskV1 {
+  key: string
+  inputTokens: number | null
+  /** Cached input the reference reported on the ask; null when it reported none. */
+  cachedRead: number | null
+  provider: string | null
+}
+
+/** The reference of one model and run: the skeleton's seed and every ask of its plan. */
+export interface BillingReferenceV1 {
+  /** Where the reference was asked; null when it could not be asked at all. */
+  upstream: unknown
+  /** The skeleton's seed (`billingSkeleton`): the texts every seller of the model is asked this run. */
+  seed: string
+  asks: BillingReferenceAskV1[]
+  /** The route may serve several providers and none of the answers names one: the counts are no one host's. */
+  ambiguous?: true
+  /** The reference's count of the first call's prompt (what the model's sellers' first calls are held against). */
+  count: number | null
+  /** Cached input the reference itself reports on that first call: a host preamble every request starts with. */
+  firstCallCached: number
+  failure: string | null
+}
+
+/** What a reference ask returns for each body, in order. */
+export type BillingReferenceAsk = (bodies: readonly Record<string, unknown>[], signal?: AbortSignal) => Promise<{
+  upstream: unknown
+  oneProvider?: boolean
+  results: ReadonlyArray<{ inputTokens: number | null; cachedRead?: number | null; provider?: string | null; failure: string | null }>
+}>
+
+const referenceBody = (messages: readonly ChatMessage[]): Record<string, unknown> => ({ messages, max_tokens: REFERENCE_MAX_TOKENS, stream: false })
+
+const isCount = (value: unknown): value is number => typeof value === 'number' && Number.isSafeInteger(value) && value >= 0
+
+/** Whether an answer of the reference counts input: a whole number of tokens above 0. */
+const countsInput = (result: { inputTokens: number | null }): boolean => isCount(result.inputTokens) && result.inputTokens > 0
+
+type ReferenceAnswers = Awaited<ReturnType<BillingReferenceAsk>>
+
+/**
+ * Asks the reference every body, then each body whose answer counts no input again, alone, up to `REFERENCE_ASK_TRIES`
+ * tries in all: a reasoning model's route now and then reports 0 input tokens. Each retried answer takes the place of
+ * the one before it, whether it counts or not. The answers name one provider only while every try does. A try that ends with `signal`, does
+ * not answer every body or rejects leaves the answers of the tries before it; null when the first try ends with
+ * `signal`. Rejects only when the first try does.
+ */
+async function askReferenceWithRetries(
+  ask: BillingReferenceAsk,
+  bodies: readonly Record<string, unknown>[],
+  options: { signal: AbortSignal; retryDelayMs: number },
+): Promise<ReferenceAnswers | null> {
+  const { signal } = options
+  const first = await untilAborted(ask(bodies, signal), signal, null)
+  if (!first || first.results.length !== bodies.length) return first
+  const results = [...first.results]
+  let upstream = first.upstream
+  let oneProvider = first.oneProvider
+  for (let attempt = 2; attempt <= REFERENCE_ASK_TRIES; attempt += 1) {
+    const failed = results.flatMap((result, index) => (countsInput(result) ? [] : [index]))
+    if (failed.length === 0 || signal.aborted) break
+    await waitUnlessStopped(options.retryDelayMs, signal)
+    if (signal.aborted) break
+    let again: ReferenceAnswers | null
+    try {
+      again = await untilAborted(ask(failed.map((index) => bodies[index]!), signal), signal, null)
+    } catch {
+      continue
+    }
+    if (!again || again.results.length !== failed.length) break
+    for (const [position, index] of failed.entries()) results[index] = again.results[position]!
+    upstream ??= again.upstream
+    if (again.oneProvider === false) oneProvider = false
+  }
+  return { upstream, ...(oneProvider !== undefined ? { oneProvider } : {}), results }
+}
+
+/**
+ * The counts of a stored reference, or why there are none: the asks are the plan's, in its order, every count is a
+ * positive whole number, and every answer names one provider.
+ */
+export function billingReferenceCounts(reference: Pick<BillingReferenceV1, 'seed' | 'asks' | 'ambiguous'>, rule: BillingRule = BILLING_RULE): {
+  counts: Map<string, number> | null
+  failure: string | null
+} {
+  const plan = billingReferencePlan(billingSkeleton(reference.seed, rule), rule)
+  if (reference.asks.length !== plan.asks.length || reference.asks.some((ask, index) => ask.key !== plan.asks[index]!.key)) {
+    return { counts: null, failure: 'the reference was not asked the skeleton\'s plan' }
+  }
+  if (reference.ambiguous === true) return { counts: null, failure: REFERENCE_ROUTE_AMBIGUOUS }
+  if (reference.asks.some((ask) => !isCount(ask.inputTokens) || ask.inputTokens <= 0)) return { counts: null, failure: 'the reference reported no input tokens on an ask' }
+  const providers = [...new Set(reference.asks.map((ask) => ask.provider))]
+  if (providers.length !== 1) return { counts: null, failure: `the reference answered from more than one provider (${providers.map((provider) => provider ?? 'unnamed').join(', ')})` }
+  return { counts: new Map(reference.asks.map((ask) => [ask.key, ask.inputTokens!])), failure: null }
+}
+
+/** Each planned call's reference count, by `<session>#<call>`; empty without counts. */
+export function billingReferencePrompts(reference: BillingReferenceV1, rule: BillingRule = BILLING_RULE): Map<string, number> {
+  const { counts } = billingReferenceCounts(reference, rule)
+  const prompts = new Map<string, number>()
+  if (!counts) return prompts
+  const plan = billingReferencePlan(billingSkeleton(reference.seed, rule), rule)
+  for (const [id, formula] of plan.formulas) {
+    const value = formula.plus.reduce((sum, key) => sum + counts.get(key)!, 0) - formula.minus.reduce((sum, key) => sum + counts.get(key)!, 0)
+    if (value > 0) prompts.set(id, value)
+  }
+  return prompts
+}
+
+/**
+ * Writes the skeleton of one model and run and asks the reference its plan once, each ask that counts no input again
+ * (`askReferenceWithRetries`). Never rejects: a reference that cannot be asked, does not answer within `timeLimitMs`,
+ * or still counts no input on an ask, has no count, and every seller of the model is undecided.
+ */
+export async function measureBillingReference(input: {
+  ask: BillingReferenceAsk
+  rule?: BillingRule
+  seed?: string
+  timeLimitMs?: number
+  /** The wait before an ask that counted no input is sent again. */
+  retryDelayMs?: number
+}): Promise<BillingReferenceV1> {
+  const rule = input.rule ?? BILLING_RULE
+  const seed = input.seed ?? billingNonce(randomUUID())
+  const plan = billingReferencePlan(billingSkeleton(seed, rule), rule)
+  const timeLimitMs = input.timeLimitMs ?? REFERENCE_TIME_LIMIT_MS
+  const limit = AbortSignal.timeout(timeLimitMs)
+  const empty = (failure: string, upstream: unknown = null): BillingReferenceV1 => ({ upstream, seed, asks: [], count: null, firstCallCached: 0, failure: failure.slice(0, 300) })
+  try {
+    const asked = await askReferenceWithRetries(input.ask, plan.asks.map((ask) => referenceBody(ask.messages)), {
+      signal: limit,
+      retryDelayMs: input.retryDelayMs ?? REFERENCE_RETRY_DELAY_MS,
+    })
+    if (!asked) return empty(`the reference did not answer within ${timeLimitMs}ms`)
+    if (asked.results.length !== plan.asks.length) return empty('the reference did not answer every ask', asked.upstream)
+    const asks = plan.asks.map((ask, index): BillingReferenceAskV1 => {
+      const result = asked.results[index]!
+      return {
+        key: ask.key,
+        inputTokens: isCount(result.inputTokens) ? result.inputTokens : null,
+        cachedRead: isCount(result.cachedRead) ? result.cachedRead : null,
+        provider: result.provider ?? null,
+      }
+    })
+    const ambiguous = asked.oneProvider === false && asks.every((ask) => ask.provider === null)
+    const stored: BillingReferenceV1 = { upstream: asked.upstream, seed, asks, ...(ambiguous ? { ambiguous: true as const } : {}), count: null, firstCallCached: 0, failure: null }
+    return withReferenceCount(stored, rule, asked.results.find((result) => result.failure)?.failure ?? null)
+  } catch (error) {
+    return empty(`the reference could not be asked: ${asError(error).message}`)
+  }
+}
+
+/**
+ * The reference's count of the first call and its own first-call cache, from its asks. The cache is the most any ask
+ * read: every ask leads with a fresh nonce, so what any of them reads is a prompt of the reference's own host, and one
+ * ask that happened to read it cold says nothing.
+ */
+function withReferenceCount(reference: BillingReferenceV1, rule: BillingRule, askFailure: string | null): BillingReferenceV1 {
+  const { counts, failure } = billingReferenceCounts(reference, rule)
+  const prompts = billingReferencePrompts(reference, rule)
+  const count = counts ? prompts.get('g1#1') ?? null : null
+  return {
+    ...reference,
+    count,
+    firstCallCached: counts ? Math.max(0, ...reference.asks.map((ask) => (isCount(ask.cachedRead) ? ask.cachedRead : 0))) : 0,
+    failure: count === null ? (askFailure ?? failure ?? 'the reference gave no count').slice(0, 300) : null,
+  }
+}
+
+// ── the record ───────────────────────────────────────────────────────────────────────────────────────────────────
+
+/** One call of a session as stored: the signed request, what it is, and what was read from it. */
+export interface BillingCallV1 extends SignedSellerRequestV1 {
+  call: number
+  kind: 'cold' | 'warm' | 'edit'
+  edit?: { of: number; kept: number; scope: BillingEditScope }
+  /** The variant the call was sent as. */
+  variant: BillingProbeVariant
+  /** Seconds since the previous call of the session came back; null on call 1. */
+  gapS: number | null
+  /** The reference's count of the call's prompt (`billingReferencePrompts`). */
+  refPrompt: number | null
+  /** The reference's count of the delivered answer, measured for an output suspect only. */
+  refAnswer?: number | null
+  /** The signed usage, read strictly (`readSignedRequestBillingUsage`); null when the call has none. */
+  usage: SignedBillingReadingV1 | null
+  /** The prices the call was billed at: its last try's, else the seller's advertised ones. */
+  prices: BillingCallPrices | null
+  /** Micro-USDC the auditor's buyer signed for the call, as a decimal string; null when unknown. */
+  paidMicroUsd: string | null
+}
+
+export interface BillingSessionV1 {
+  id: BillingSessionId
+  kind: 'growing' | 'edit'
+  /** The nonce at character 0 of the session's system prompt. */
+  nonce: string
+  /** The variant the session's calls were sent as (the fallback after a refusal). */
+  variant: BillingProbeVariant
+  /** The probe's breakpoints were refused (HTTP 400) and the session was sent without them. */
+  breakpointsDropped: boolean
+  /** The first call as first sent, refused with HTTP 400 for its breakpoints. */
+  refused?: SignedSellerRequestV1
+  calls: BillingCallV1[]
+}
+
+/** The reference's count of a delivered answer, asked for an output suspect. */
+export interface BillingAnswerAskV1 {
+  /** `<session>#<call>`. */
+  id: string
+  text: string
+  inputTokens: number | null
+  provider: string | null
+}
+
+/** Another seller of the model whose signed first call counts within the line of the reference. */
+export interface BillingBackerV1 {
+  peerId: string
+  service: string
+  nonce: string
+  /** The thinking suppression its first call carried (its own audit's, or none when asked for the crowd). */
+  thinking: OutputRequestThinking | null
+  request: BillingCallV1
+}
+
+/** What the model's other sellers signed for the first call, when an accusation rests on the reference. */
+export interface BillingCrowdV1 {
+  /** Each other seller's signed first-call input, ascending; null where none could be read. */
+  counts: Array<number | null>
+  /** Every other seller counted within the line of the reference, with its signed request. */
+  backers: BillingBackerV1[]
+  /** The requests this check sent to the model's other sellers, each with its tries and what they cost. */
+  requests: PaidRequest[]
+}
+
+/** A seller's billing check, as stored in its audit evidence. */
+export interface BillingV1 {
+  rule: BillingRule
+  outcome: BillingOutcome
+  /** Why the outcome is not clean; null when clean. */
+  reason: string | null
+  /** The service the seller was asked for, and the APIs it advertises for it. */
+  service: string
+  protocols: string[]
+  /** The native variant chosen for the seller (`chooseBillingVariant`). */
+  variant: BillingProbeVariant
+  /** The seller's advertised prices, for a call whose try carries none. */
+  pricing: BillingCallPrices | null
+  /**
+   * The thinking suppression the Chat calls carried (the seller's own, as for its questions); null after the seller
+   * refused it (`thinkingRefused`).
+   */
+  thinking: OutputRequestThinking | null
+  /**
+   * The first call as first sent with the seller's thinking setting, refused with HTTP 400: every call was then sent
+   * without one, and the seller's reasoning counts as unsuppressed.
+   */
+  thinkingRefused?: SignedSellerRequestV1
+  /**
+   * The seller's reasoning could not be suppressed, the calls carried no suppression (any variant but Chat), or their
+   * setting leaves reasoning on (`thinkingLeavesReasoningOn`): output that itemises no reasoning is not judged. The judge
+   * reads a setting that leaves reasoning on from `thinking` itself, whatever this says (`billingCanaryInput`).
+   */
+  reasoningUnsuppressed: boolean
+  reference: BillingReferenceV1
+  sessions: BillingSessionV1[]
+  answers: BillingAnswerAskV1[]
+  crowd?: BillingCrowdV1
+  /** Set instead of `crowd` when the crowd was asked but ended without a tally: the requests already sent. */
+  crowdRequests?: PaidRequest[]
+  /** The judge's result (`judgeBillingCanary`); null when the seller was not asked. */
+  judgement: BillingJudgement | null
+}
+
+const pathOf = (variant: BillingProbeVariant): VerifierProbePath =>
+  variant === 'messages+cc' ? '/v1/messages' : variant === 'responses+key' ? '/v1/responses' : '/v1/chat/completions'
+
+/** Whether calls of a variant carry the seller's thinking suppression: a Chat setting, sent on Chat calls only. */
+const carriesThinking = (variant: BillingProbeVariant): boolean => variant === 'chat' || variant === 'chat+cc'
+
+/**
+ * Whether a stored Chat setting leaves the seller's reasoning on. A setting that sends members is decided by them alone:
+ * on when they ask for a thinking level other than `none` and no prefill; members that are no level (`enable_thinking:
+ * false`, `thinking: {type: 'disabled'}`) leave it off, whatever the strategy's name says. A setting that sends no
+ * members is decided by its strategy: on for `bare-expanded` (nothing suppressed thinking) or, without a prefill, a level
+ * other than `none` (`low` or `minimal` on a model that always thinks). Off for overrides that are no object, a setting
+ * that turns thinking off (`none`, `disable-thinking`, `enable-thinking-false`, `prefill`, `bare`) and no setting: the
+ * record's own `reasoningUnsuppressed` says then. Reasoning left on and not itemised cannot be told apart from padded
+ * output, so that output is not judged.
+ */
+export function thinkingLeavesReasoningOn(thinking: OutputRequestThinking | null | undefined): boolean {
+  if (!thinking) return false
+  const sent: unknown = thinking.overrides
+  if (sent !== undefined && !isRecord(sent)) return false
+  const overrides = sent ?? {}
+  if (Object.keys(overrides).length > 0) {
+    if (thinking.assistantPrefill !== undefined) return false
+    const level = settingLevel({ overrides })
+    return level !== null && level !== 'none'
+  }
+  const strategy: unknown = (thinking as { strategy?: unknown }).strategy
+  if (strategy === 'bare-expanded') return true
+  if (thinking.assistantPrefill !== undefined) return false
+  const level = thinkingLevelOf(strategy)
+  return level !== null && level !== 'none'
+}
+
+/** The request of one call of a session: the variant's body for the call's conversation. */
+export function billingCallRequest(input: {
+  variant: BillingProbeVariant
+  service: string
+  view: BillingPromptView
+  nonce: string
+  thinking: OutputRequestThinking | null
+}): ReturnType<typeof buildBillingRequest> {
+  // A thinking suppression is a Chat setting (discovered on Chat questions): it is sent on Chat calls only.
+  return buildBillingRequest(input.variant, {
+    service: input.service,
+    view: input.view,
+    maxTokens: BILLING_MAX_TOKENS,
+    ...(carriesThinking(input.variant) && input.thinking ? { thinking: input.thinking } : {}),
+    ...(input.variant === 'responses+key' ? { cacheKey: `canary-${input.nonce}` } : {}),
+  })
+}
+
+/**
+ * The judge's input from a record: each call with its signed usage, counts and prices. Reasoning counts as unsuppressed
+ * when the record says so or its stored setting leaves it on (`thinkingLeavesReasoningOn`), so a stored record, a
+ * re-judged one and `validateBilling` all judge a setting that leaves reasoning on the same way, whatever it stores.
+ */
+export function billingCanaryInput(record: Pick<BillingV1, 'sessions' | 'reference' | 'crowd' | 'reasoningUnsuppressed' | 'thinking'>): BillingCanaryInput {
+  const count = record.reference.count
+  return {
+    sessions: record.sessions.map((session) => ({
+      id: session.id,
+      kind: session.kind,
+      calls: session.calls.map((call): BillingCanaryCall => ({
+        call: call.call,
+        kind: call.kind,
+        ...(call.edit ? { edit: call.edit } : {}),
+        gapS: call.gapS,
+        refPrompt: call.refPrompt,
+        ...(call.refAnswer !== undefined ? { refAnswer: call.refAnswer } : {}),
+        usage: call.usage,
+        prices: call.prices,
+        paidMicroUsd: call.paidMicroUsd === null ? null : BigInt(call.paidMicroUsd),
+      })),
+    })),
+    refFirstCallCached: record.reference.firstCallCached,
+    crowd: record.crowd && count !== null ? { reference: count, counts: record.crowd.counts } : null,
+    reasoningUnsuppressed: record.reasoningUnsuppressed === true || thinkingLeavesReasoningOn(record.thinking),
+    breakpointsDropped: record.sessions.some((session) => session.breakpointsDropped),
+  }
+}
+
+/** Whether a judgement rests on a reference only the crowd can back: the check then asks the model's other sellers. */
+export function billingNeedsCrowd(judgement: BillingJudgement): boolean {
+  const prefix = judgement.fixedPrefix
+  // A prefix the same in every session and within the full-edit read stays allowed whatever the crowd says.
+  const settled = prefix.boundedByFullEdit === true && prefix.stableAcrossSessions === true
+  return judgement.findings.some((finding) => finding.code === 'REFERENCE_NOT_BACKED')
+    || (prefix.status === 'unverified' && prefix.coveredByExtraInput === false && !settled)
+}
+
+/** A call's prices: those its last try was billed at, else the seller's advertised ones. */
+export function billingCallPrices(call: Pick<SignedSellerRequestV1, 'attemptCosts'>, pricing: BillingCallPrices | null): BillingCallPrices | null {
+  const cost = call.attemptCosts[call.attemptCosts.length - 1]
+  if (cost && Number.isFinite(cost.inputUsdPerMillion) && Number.isFinite(cost.outputUsdPerMillion)) {
+    return {
+      inputUsdPerMillion: cost.inputUsdPerMillion,
+      outputUsdPerMillion: cost.outputUsdPerMillion,
+      ...(cost.cachedInputUsdPerMillion !== undefined ? { cachedInputUsdPerMillion: cost.cachedInputUsdPerMillion } : {}),
+    }
+  }
+  return pricing ? { ...pricing } : null
+}
+
+// ── running the check ────────────────────────────────────────────────────────────────────────────────────────────
+
+/** A seller this check asks. */
+export interface BillingSeller {
+  peerId: string
+  service: string
+  serviceAliases?: readonly string[]
+  /** The APIs the seller advertises for the service. */
+  protocols?: readonly string[]
+  /** The seller's advertised prices for the service. */
+  pricing?: BillingCallPrices | null
+}
+
+type SellerAskInput = Omit<SignedSellerRequestInput, 'onSend' | 'path' | 'extraHeaders'>
+
+/**
+ * How the check waits: between calls, drawn in `gapRangeS`, off the seller's clock and off the audit's total time;
+ * and before the reference is asked again. Tests pass their own.
+ */
+export interface BillingTiming {
+  /** The pause before the next call of a session, in milliseconds. */
+  gapMs?: () => number
+  /** Waits `ms`, ending early on `signal`. */
+  pause?: (ms: number, signal: AbortSignal | undefined) => Promise<void>
+  now?: () => number
+  /** The wait before an answer the reference counted no input for is asked again. */
+  retryDelayMs?: number
+}
+
+/** A call's request record before its first try. */
+const newCall = (planned: BillingPlannedCall, variant: BillingProbeVariant, gapS: number | null): BillingCallV1 => ({
+  requestIds: [], statusCode: null, attemptCosts: [], responseAuth: null, failureReason: null,
+  call: planned.call, kind: planned.kind, ...(planned.edit ? { edit: planned.edit } : {}), variant, gapS,
+  refPrompt: null, usage: null, prices: null, paidMicroUsd: null,
+})
+
+/** Sends one call; its usage is read from the verified signed answer. Never rejects. */
+async function sendCall(input: SellerAskInput & { extraHeaders?: Readonly<Record<string, string>> }, record: BillingCallV1, request: ReturnType<typeof buildBillingRequest>): Promise<BillingCallV1> {
+  const body = new TextEncoder().encode(JSON.stringify(request.body))
+  return sendSignedRequest({ ...input, path: request.path, extraHeaders: { ...input.extraHeaders, ...request.headers } }, body, record, {
+    reset: (call) => { call.usage = null },
+    inspect: (call) => {
+      call.usage = readSignedRequestBillingUsage(call)
+      return call.usage === null ? 'the response the seller signed has no usage the billing check can read' : null
+    },
+  })
+}
+
+/** Whether a request was refused with HTTP 400 and no signed answer: the seller turned its body down. */
+const refused400 = (request: SignedSellerRequestV1): boolean => request.statusCode === 400 && signedExchange(request) === null
+
+/**
+ * Whether a stored refusal has the shape `sendSignedRequest` gives a refused call: 1 to `SIGNED_REQUEST_TRIES` request
+ * IDs, its attempt costs, and HTTP 400 with no signed answer.
+ */
+function isStoredRefusal(value: unknown): value is SignedSellerRequestV1 {
+  if (!isRecord(value)) return false
+  const requestIds = value['requestIds']
+  return Array.isArray(requestIds) && requestIds.length >= 1 && requestIds.length <= SIGNED_REQUEST_TRIES
+    && requestIds.every((id) => typeof id === 'string' && id.length > 0)
+    && Array.isArray(value['attemptCosts'])
+    && refused400(value as unknown as SignedSellerRequestV1)
+}
+
+/** A refused call as stored: its request and what it cost, without what the check reads from an answer. */
+const refusalOf = (call: BillingCallV1): SignedSellerRequestV1 => ({
+  requestIds: call.requestIds, statusCode: call.statusCode, attemptCosts: call.attemptCosts, responseAuth: call.responseAuth, failureReason: call.failureReason,
+})
+
+/** Why a check the audit stopped is undecided, when it flagged nothing: before its first call, or after it. */
+export const STOPPED_BEFORE_BILLING = 'the audit was stopped before the billing check started'
+export const STOPPED_DURING_BILLING = 'the audit was stopped while the billing check was running'
+
+/**
+ * One seller's check: the canary's sessions in order, then the reference's count of each output suspect's answer, then
+ * the model's other sellers when an accusation rests on the reference. Never rejects.
+ */
+export async function runBilling(input: SellerAskInput & BillingTiming & {
+  reference: () => Promise<BillingReferenceV1>
+  rule?: BillingRule
+  protocols?: readonly string[]
+  pricing?: BillingCallPrices | null
+  thinking?: OutputRequestThinking | null
+  reasoningUnsuppressed?: boolean
+  /** Asks the reference to count each body's input: for output suspects' answers. */
+  askAnswers?: BillingReferenceAsk
+  /** What the model's other sellers sign for the first call. */
+  crowd?: (own: BillingCallV1 | null, reference: BillingReferenceV1) => Promise<BillingCrowdV1>
+  /** Told of the seller's first call once it is answered: its count is the seller's vote for others. */
+  onFirstCall?: (call: BillingCallV1, nonce: string, thinking: OutputRequestThinking | null) => void
+  spendReader?: RequestSpendReader | null
+  /** The tag the buyer records the spend under (`verifierSpendTag`). */
+  spendTag?: string
+  /** Seeds the sessions' nonces; random by default. */
+  nonce?: (session: BillingSessionId) => string
+}): Promise<BillingV1> {
+  const rule = input.rule ?? BILLING_RULE
+  const stop = input.clock?.signal ?? input.signal
+  const now = input.now ?? Date.now
+  const pause = input.pause ?? waitUnlessStopped
+  const gapMs = input.gapMs ?? (() => (rule.gapRangeS[0] * 1000) + randomInt(Math.max(1, (rule.gapRangeS[1] - rule.gapRangeS[0]) * 1000 + 1)))
+  const protocols = [...new Set(input.protocols ?? [])].sort()
+  const variant = chooseBillingVariant({ protocols, model: input.service })
+  // A Chat setting: calls in another API carry none, so the record (and the crowd vote) names none.
+  const thinking = carriesThinking(variant) ? (input.thinking ?? null) : null
+  const pricing = input.pricing ?? null
+  const reference = await input.reference()
+  const record: BillingV1 = {
+    rule, outcome: 'inconclusive', reason: null, service: input.service, protocols, variant, pricing, thinking,
+    // Calls that carry no thinking setting (Messages, Responses) leave the seller's reasoning as it is, as does a setting
+    // that leaves it on. A fallback is always from one Chat variant to the other, so the chosen variant decides it.
+    reasoningUnsuppressed: input.reasoningUnsuppressed === true || !carriesThinking(variant) || thinkingLeavesReasoningOn(thinking),
+    reference, sessions: [], answers: [], judgement: null,
+  }
+  if (reference.count === null) {
+    record.reason = `no reference to compare with: ${reference.failure ?? 'the reference gave no count'}`
+    return record
+  }
+  const skeleton = billingSkeleton(reference.seed, rule)
+  const prompts = billingReferencePrompts(reference, rule)
+  const sellerInput: SellerAskInput & { extraHeaders?: Record<string, string> } = {
+    ...input,
+    ...(stop ? { signal: stop } : {}),
+    ...(input.spendTag ? { extraHeaders: { 'x-antseed-attribution-tag': input.spendTag } } : {}),
+  }
+  let sessionVariant = variant
+  let dropped = false
+  let activeThinking = thinking
+  for (const planned of BILLING_SESSIONS) {
+    if (stop?.aborted) break
+    const nonce = input.nonce?.(planned.id) ?? billingNonce(randomUUID())
+    const session: BillingSessionV1 = { id: planned.id, kind: planned.kind, nonce, variant: sessionVariant, breakpointsDropped: dropped, calls: [] }
+    record.sessions.push(session)
+    let lastEnded: number | null = null
+    let failedInRow = 0
+    for (const plannedCall of billingSessionCalls(skeleton, planned.id, nonce, rule)) {
+      if (stop?.aborted) break
+      if (lastEnded !== null) {
+        // The pause is the check's own wait, so it is off the audit's total time too.
+        const wait = (): Promise<void> => pause(gapMs(), stop)
+        await (input.clock?.offClock ? input.clock.offClock(wait) : wait())
+      }
+      if (stop?.aborted) break
+      const gapS = lastEnded === null ? null : Math.round((now() - lastEnded) / 100) / 10
+      let call = newCall(plannedCall, session.variant, gapS)
+      session.calls.push(call)
+      call = await sendCall(sellerInput, call, billingCallRequest({ variant: session.variant, service: input.service, view: plannedCall.view, nonce, thinking: activeThinking }))
+      // A seller that refuses the breakpoints with HTTP 400 is asked without them, once, and so on from then on. With a
+      // thinking setting sent too, the breakpoints go first: an HTTP 400 does not say which member was refused, and
+      // dropping the setting first would end output judging for a seller that refuses only the breakpoints, while
+      // cache recognition is report only.
+      const fallback = billingFallbackVariant(session.variant)
+      if (plannedCall.call === 1 && fallback && refused400(call) && !stop?.aborted) {
+        session.refused = refusalOf(call)
+        session.variant = fallback
+        session.breakpointsDropped = true
+        sessionVariant = fallback
+        dropped = true
+        call = newCall(plannedCall, fallback, gapS)
+        session.calls[0] = call
+        call = await sendCall(sellerInput, call, billingCallRequest({ variant: fallback, service: input.service, view: plannedCall.view, nonce, thinking: activeThinking }))
+      }
+      // A Chat seller that refuses its thinking setting with HTTP 400 on the first call is asked without it, once, and
+      // every call after it too: its reasoning is then not suppressed, so output that itemises none is not judged.
+      if (planned.id === 'g1' && plannedCall.call === 1 && activeThinking !== null && refused400(call) && !stop?.aborted) {
+        record.thinkingRefused = refusalOf(call)
+        activeThinking = null
+        record.thinking = null
+        record.reasoningUnsuppressed = true
+        call = newCall(plannedCall, session.variant, gapS)
+        session.calls[0] = call
+        call = await sendCall(sellerInput, call, billingCallRequest({ variant: session.variant, service: input.service, view: plannedCall.view, nonce, thinking: null }))
+      }
+      lastEnded = now()
+      call.refPrompt = prompts.get(`${planned.id}#${plannedCall.call}`) ?? null
+      call.prices = billingCallPrices(call, pricing)
+      if (call.usage) {
+        failedInRow = 0
+        if (planned.id === 'g1' && plannedCall.call === 1) input.onFirstCall?.(call, nonce, activeThinking)
+      } else if (++failedInRow >= 2) {
+        // Two calls in a row without a signed answer: the session ends; the next one starts afresh.
+        break
+      }
+    }
+  }
+  // The spend reads end with the audit: a stopped audit waits for no payment.
+  await readPayments(record, { ...input, ...(stop ? { signal: stop } : {}) })
+  let judgement = judgeBillingCanary(billingCanaryInput(record), rule)
+  // Output suspects: the reference counts each delivered answer.
+  const suspects = outputSuspects(billingCanaryInput(record), rule)
+  if (suspects.length > 0 && input.askAnswers && !stop?.aborted) {
+    record.answers = await measureAnswers(input.askAnswers, record, suspects, { stop, retryDelayMs: input.retryDelayMs ?? REFERENCE_RETRY_DELAY_MS })
+    applyAnswers(record)
+    judgement = judgeBillingCanary(billingCanaryInput(record), rule)
+  }
+  if (billingNeedsCrowd(judgement) && input.crowd) {
+    const first = record.sessions[0]?.calls[0] ?? null
+    let unfinished: { reason: string; requests: PaidRequest[] } | null = null
+    try {
+      record.crowd = await input.crowd(first?.usage ? first : null, reference)
+    } catch (error) {
+      unfinished = { reason: asError(error).message, requests: error instanceof BillingCrowdIncomplete ? error.requests : [] }
+    }
+    if (unfinished) {
+      if (unfinished.requests.length > 0) record.crowdRequests = unfinished.requests
+    } else {
+      judgement = judgeBillingCanary(billingCanaryInput(record), rule)
+    }
+  }
+  record.judgement = judgement
+  record.outcome = judgement.outcome
+  record.reason = judgement.reason
+  if (stop?.aborted && record.outcome !== 'flag') {
+    record.outcome = 'inconclusive'
+    record.reason = record.sessions.length === 0 ? STOPPED_BEFORE_BILLING : STOPPED_DURING_BILLING
+  }
+  return record
+}
+
+/** The buyer-signed spend of every answered call, read from the buyer's spend feed. */
+async function readPayments(record: BillingV1, input: { spendReader?: RequestSpendReader | null; peerId: string; signal?: AbortSignal; clock?: SellerClock }): Promise<void> {
+  const reader = input.spendReader
+  if (!reader) return
+  const calls = record.sessions.flatMap((session) => session.calls).filter((call) => call.usage && call.responseAuth?.requestId)
+  await Promise.all(calls.map(async (call) => {
+    try {
+      const paid = await reader.waitForSpend({ requestId: call.responseAuth!.requestId!, sellerPeerId: input.peerId, ...(input.signal ? { signal: input.signal } : {}) })
+      call.paidMicroUsd = paid === null ? null : paid.toString()
+    } catch {
+      call.paidMicroUsd = null
+    }
+  }))
+}
+
+/**
+ * The reference's count of each suspect's delivered answer, each answer that counts no input asked again
+ * (`askReferenceWithRetries`), within the reference's time limit and the audit's: an answer that never counts any has
+ * no count.
+ */
+async function measureAnswers(
+  ask: BillingReferenceAsk,
+  record: BillingV1,
+  suspects: readonly string[],
+  options: { stop: AbortSignal | undefined; retryDelayMs: number },
+): Promise<BillingAnswerAskV1[]> {
+  const texts = suspects.map((id) => ({ id, text: callById(record, id)?.usage?.visibleText ?? '' }))
+  const limit = AbortSignal.any([AbortSignal.timeout(REFERENCE_TIME_LIMIT_MS), ...(options.stop ? [options.stop] : [])])
+  try {
+    const asked = await askReferenceWithRetries(ask, texts.map(({ text }) => referenceBody(messagesOf([BASE_SYSTEM, `${ANSWER_LEAD} ${text}`]))), {
+      signal: limit,
+      retryDelayMs: options.retryDelayMs,
+    })
+    return texts.map(({ id, text }, index) => {
+      const result = asked?.results[index]
+      return { id, text, inputTokens: result && countsInput(result) ? result.inputTokens : null, provider: result?.provider ?? null }
+    })
+  } catch {
+    return texts.map(({ id, text }) => ({ id, text, inputTokens: null, provider: null }))
+  }
+}
+
+/** Sets each suspect's `refAnswer` from the answers asked: the answer's count over the count of the lead alone. */
+function applyAnswers(record: BillingV1): void {
+  for (const call of record.sessions.flatMap((session) => session.calls)) delete call.refAnswer
+  for (const [id, refAnswer] of billingRefAnswers(record)) {
+    const call = callById(record, id)
+    if (call) call.refAnswer = refAnswer
+  }
+}
+
+/** Each suspect's reference count of its answer, from the stored answer asks and the reference's count of the lead. */
+export function billingRefAnswers(record: Pick<BillingV1, 'answers' | 'reference' | 'rule'>): Map<string, number | null> {
+  const plan = billingReferencePlan(billingSkeleton(record.reference.seed, record.rule), record.rule)
+  const { counts } = billingReferenceCounts(record.reference, record.rule)
+  const lead = counts?.get(plan.answerBase) ?? null
+  const providers = new Set(record.reference.asks.map((ask) => ask.provider))
+  return new Map(record.answers.map((answer) => [
+    answer.id,
+    lead !== null && countsInput(answer) && providers.has(answer.provider) ? Math.max(0, answer.inputTokens! - lead) : null,
+  ]))
+}
+
+const callById = (record: Pick<BillingV1, 'sessions'>, id: string): BillingCallV1 | undefined => {
+  const [session, call] = id.split('#')
+  return record.sessions.find((entry) => entry.id === session)?.calls.find((entry) => entry.call === Number(call))
+}
+
+/** The crowd's time ran out with a vote still out: nothing is decided. Carries the requests already paid. */
+export class BillingCrowdIncomplete extends Error {
+  constructor(message: string, readonly requests: PaidRequest[]) {
+    super(message)
+  }
+}
+
+/** The check of one model's sellers in one run (`createBillingScreen`). */
+export interface BillingScreen<Settings> {
+  /** The skeleton with the reference's counts, measured once: what an audit waits for before the seller's clock starts. */
+  ready: (settings: Settings) => Promise<BillingReferenceV1>
+  /** One seller's check; never rejects. */
+  check: (seller: BillingSeller, settings: Settings, thinking: { suppression: OutputRequestThinking | null; unsuppressed: boolean }, clock?: SellerClock) => Promise<BillingV1>
+}
+
+/**
+ * The billing check of one model's sellers in one run. The skeleton is written and measured on the reference once
+ * (`ready`), and every seller of the run is asked it. A seller's own signed first call is its vote in another seller's
+ * crowd; a seller without one is asked the first call once for the crowd, in its own API as its own check would ask
+ * it (`chooseBillingVariant`, with the same fallback after a refusal with HTTP 400), and that vote is kept.
+ */
+export function createBillingScreen<Settings>(input: BillingTiming & {
+  /** The crowd, each seller with the APIs it advertises for the service. */
+  sellers: ReadonlyArray<{ peerId: string; service: string; protocols?: readonly string[] }>
+  reference: (settings: Settings) => Promise<BillingReferenceV1>
+  /** Asks the reference to count input (output suspects' answers), on the route of the settings. */
+  askAnswers?: (settings: Settings) => BillingReferenceAsk
+  proxyBaseUrl: string
+  responseAuthReader: ResponseAuthReader
+  limiter: AuditTaskLimiter
+  spendReader?: RequestSpendReader | null
+  spendTag?: string
+  rule?: BillingRule
+  requestTimeoutMs?: number
+  fetchFn?: typeof fetch
+  crowdTimeLimitMs?: number
+  /** Told once when an accusation stands on a reference the model's other sellers do not back. */
+  onUnbacked?: (crowd: BillingCrowdV1, reference: number) => void
+}): BillingScreen<Settings> {
+  const rule = input.rule ?? BILLING_RULE
+  const key = (seller: Pick<BillingSeller, 'peerId'>): string => peerComparisonKey(seller.peerId)
+  type Peer = { peerId: string; service: string; serviceAliases?: readonly string[]; protocols?: readonly string[] }
+  const peers = new Map<string, Peer>()
+  for (const seller of input.sellers) if (!peers.has(key(seller))) peers.set(key(seller), seller)
+  let reference: Promise<BillingReferenceV1> | null = null
+  const ready = (settings: Settings): Promise<BillingReferenceV1> => (reference ??= input.reference(settings))
+  type Vote = { peerId: string; service: string; nonce: string; thinking: OutputRequestThinking | null; request: BillingCallV1 | null }
+  const votes = new Map<string, Promise<Vote>>()
+  const measured = (vote: Vote | null): boolean => vote?.request?.usage != null
+  let told = false
+  const askInput = (seller: { peerId: string; service: string; serviceAliases?: readonly string[] }, stop: { signal?: AbortSignal; clock?: SellerClock }): SellerAskInput => ({
+    proxyBaseUrl: input.proxyBaseUrl, peerId: seller.peerId, service: seller.service, serviceAliases: seller.serviceAliases,
+    responseAuthReader: input.responseAuthReader, limiter: input.limiter, requestTimeoutMs: input.requestTimeoutMs, fetchFn: input.fetchFn,
+    ...(stop.signal ? { signal: stop.signal } : {}),
+    ...(stop.clock ? { clock: stop.clock } : {}),
+  })
+  return {
+    ready,
+    async check(seller, settings, thinking, clock) {
+      if (!peers.has(key(seller))) peers.set(key(seller), seller)
+      const own = clock ? { clock, signal: clock.signal } : {}
+      const crowd = async (_own: BillingCallV1 | null, measuredReference: BillingReferenceV1): Promise<BillingCrowdV1> => {
+        const timeLimitMs = input.crowdTimeLimitMs ?? CROWD_TIME_LIMIT_MS
+        const limit = AbortSignal.any([AbortSignal.timeout(timeLimitMs), ...(clock ? [clock.signal] : [])])
+        const skeleton = billingSkeleton(measuredReference.seed, rule)
+        const requests: PaidRequest[] = []
+        let pending = false
+        const inTime = async (vote: Promise<Vote>): Promise<Vote | null> => {
+          const answer = await untilAborted(vote, limit, null)
+          if (answer === null) pending = true
+          return answer
+        }
+        const askAfresh = async (peer: string, other: Peer): Promise<Vote> => {
+          const nonce = billingNonce(randomUUID())
+          const planned = billingSessionCalls(skeleton, 'g1', nonce, rule)[0]!
+          const asking = askInput({ ...other, serviceAliases: other.serviceAliases ?? seller.serviceAliases }, { signal: limit })
+          // Asked in its own API, so the buyer proxy sends the request as the check wrote it and translates nothing.
+          const sent: BillingCallV1[] = []
+          const ask = async (variant: BillingProbeVariant): Promise<BillingCallV1> => {
+            const call = newCall(planned, variant, null)
+            sent.push(call)
+            return sendCall(asking, call, billingCallRequest({ variant, service: other.service, view: planned.view, nonce, thinking: null }))
+          }
+          const asked = (async (): Promise<Vote> => {
+            const variant = chooseBillingVariant({ protocols: [...new Set(other.protocols ?? [])].sort(), model: other.service })
+            let request = await ask(variant)
+            const fallback = billingFallbackVariant(variant)
+            if (fallback && refused400(request) && !limit.aborted) request = await ask(fallback)
+            return { peerId: other.peerId, service: other.service, nonce, thinking: null, request }
+          })().catch(() => ({ peerId: other.peerId, service: other.service, nonce, thinking: null, request: null }))
+          votes.set(peer, asked)
+          void asked.then((vote) => { if (!measured(vote) && votes.get(peer) === asked) votes.delete(peer) })
+          const vote = await inTime(asked)
+          for (const call of sent) if (call.requestIds.length > 0) requests.push({ requestCount: call.requestIds.length, attemptCosts: [...call.attemptCosts] })
+          return vote ?? { peerId: other.peerId, service: other.service, nonce, thinking: null, request: null }
+        }
+        const collected = await Promise.all([...peers].filter(([peer]) => peer !== key(seller)).map(async ([peer, other]): Promise<Vote> => {
+          const known = votes.get(peer)
+          if (!known) return askAfresh(peer, other)
+          const vote = await inTime(known)
+          if (vote === null) return { peerId: other.peerId, service: other.service, nonce: '', thinking: null, request: null }
+          return measured(vote) ? vote : askAfresh(peer, other)
+        }))
+        if (pending) {
+          throw new BillingCrowdIncomplete(`not every other seller of the model answered within ${timeLimitMs}ms, `
+            + 'and the ones that did not could outvote the reference', requests)
+        }
+        return billingCrowd(collected, measuredReference.count!, rule, requests)
+      }
+      const record = await runBilling({
+        ...askInput(seller, own),
+        ...(input.gapMs ? { gapMs: input.gapMs } : {}),
+        ...(input.pause ? { pause: input.pause } : {}),
+        ...(input.now ? { now: input.now } : {}),
+        ...(input.retryDelayMs !== undefined ? { retryDelayMs: input.retryDelayMs } : {}),
+        rule,
+        protocols: seller.protocols ?? [],
+        pricing: seller.pricing ?? null,
+        thinking: thinking.suppression,
+        reasoningUnsuppressed: thinking.unsuppressed,
+        reference: () => ready(settings),
+        ...(input.askAnswers ? { askAnswers: input.askAnswers(settings) } : {}),
+        crowd,
+        spendReader: input.spendReader ?? null,
+        ...(input.spendTag ? { spendTag: input.spendTag } : {}),
+        // This seller's first call is its vote for the others, unless one is known already.
+        onFirstCall: (call, nonce, carried) => {
+          if (!votes.has(key(seller))) votes.set(key(seller), Promise.resolve({ peerId: seller.peerId, service: seller.service, nonce, thinking: carried, request: call }))
+        },
+      })
+      if (record.crowd && record.judgement && !record.judgement.referenceBacked && !told && record.reference.count !== null) {
+        told = true
+        input.onUnbacked?.(record.crowd, record.reference.count)
+      }
+      return record
+    },
+  }
+}
+
+/** The crowd's tally from the votes of the model's other sellers. */
+export function billingCrowd(
+  votes: ReadonlyArray<{ peerId: string; service: string; nonce: string; thinking: OutputRequestThinking | null; request: BillingCallV1 | null }>,
+  reference: number,
+  rule: BillingRule = BILLING_RULE,
+  requests: PaidRequest[] = [],
+): BillingCrowdV1 {
+  const counts = votes.map((vote) => vote.request?.usage?.totalInput ?? null)
+  const measuredCounts = counts.filter((count): count is number => count !== null).sort((a, b) => a - b)
+  const backers = votes.flatMap((vote): BillingBackerV1[] => (
+    vote.request?.usage && withinLine(vote.request.usage.totalInput, reference, rule)
+      ? [{ peerId: vote.peerId, service: vote.service, nonce: vote.nonce, thinking: vote.thinking, request: vote.request }]
+      : []
+  ))
+  return {
+    counts: [...measuredCounts, ...new Array<null>(counts.length - measuredCounts.length).fill(null)],
+    backers,
+    requests,
+  }
+}
+
+/** What `promise` gives, or `otherwise` once `signal` is aborted first. A rejection is passed on. */
+function untilAborted<T, U>(promise: Promise<T>, signal: AbortSignal, otherwise: U): Promise<T | U> {
+  if (signal.aborted) {
+    promise.catch(() => undefined)
+    return Promise.resolve(otherwise)
+  }
+  return new Promise<T | U>((resolve, reject) => {
+    const done = (): void => resolve(otherwise)
+    signal.addEventListener('abort', done, { once: true })
+    promise.then(
+      (value) => { signal.removeEventListener('abort', done); resolve(value) },
+      (error: unknown) => { signal.removeEventListener('abort', done); reject(error) },
+    )
+  })
+}
+
+// ── reading a record ─────────────────────────────────────────────────────────────────────────────────────────────
+
+/**
+ * Every request the check sent the audited seller, in order: each session's first call refused for its breakpoints,
+ * the first call refused for its thinking setting, then the session's calls.
+ */
+export function billingSellerRequests(record: BillingV1): SignedSellerRequestV1[] {
+  return record.sessions.flatMap((session, index) => [
+    ...(session.refused ? [session.refused] : []),
+    ...(index === 0 && record.thinkingRefused ? [record.thinkingRefused] : []),
+    ...session.calls,
+  ])
+}
+
+/** Every request the check paid for, in order: the audited seller's (`billingSellerRequests`), then the crowd's. */
+export function billingPaidRequests(record: BillingV1): PaidRequest[] {
+  return [
+    ...billingSellerRequests(record).map((request) => ({ requestCount: request.requestIds.length, attemptCosts: request.attemptCosts })),
+    ...(record.crowd?.requests ?? record.crowdRequests ?? []),
+  ]
+}
+
+export function billingRequestCount(record: BillingV1): number {
+  return requestCountOf(billingPaidRequests(record))
+}
+
+export function billingCost(record: BillingV1): AuditCostSummaryV1 {
+  return costOfRequests(billingPaidRequests(record))
+}
+
+/** The cache recognition an audit's summary carries: report and routing evidence only. */
+export interface BillingCacheSummary {
+  verdict: CacheVerdict
+  h: number | null
+  hLow: number | null
+  hHigh: number | null
+  sessions: number
+  warmCalls: number
+  hits: number
+  steadyCalls: number
+  steadyMisses: number
+  retained7m: number | null
+  resumeCalls: number
+  resumeHits: number
+  editShare: number | null
+  systemEditShare: number | null
+  laterMessageEditShare: number | null
+  branchCalls: number
+  branchHits: number
+  discountRatio: number | null
+  findings: CacheFindingCode[]
+}
+
+/** The check as an audit's summary carries it. A flag has its findings and excess, so the reports need not open the evidence. */
+export interface BillingSummary {
+  rule: string
+  outcome: BillingOutcome
+  /** The variant the seller's calls were sent as, and the path. */
+  protocol: BillingProbeVariant
+  path: VerifierProbePath
+  breakpointsDropped: boolean
+  /** The accusations that made the check flag (empty unless `flag`). */
+  diffFindings: BillingFindingCode[]
+  /** Input and output billed above the most an honest seller could bill, in tenths of a percent. Set when flagged. */
+  inputExcessPercent?: number
+  outputExcessPercent?: number
+  /** Cache recognition, when the seller was asked. */
+  cache?: BillingCacheSummary
+}
+
+const rounded = (value: number | null): number | null => (value === null ? null : Math.round(value * 10_000) / 10_000)
+
+export function summarizeBilling(record: BillingV1): BillingSummary {
+  const protocol = record.sessions[record.sessions.length - 1]?.variant ?? record.variant
+  const judgement = record.judgement
+  const summary: BillingSummary = {
+    rule: record.rule.id,
+    outcome: record.outcome,
+    protocol,
+    path: pathOf(protocol),
+    breakpointsDropped: record.sessions.some((session) => session.breakpointsDropped),
+    diffFindings: record.outcome === 'flag' && judgement ? [...judgement.diffFindings] : [],
+  }
+  if (record.outcome === 'flag' && judgement) {
+    summary.inputExcessPercent = judgement.bill.inputExcessPercent
+    summary.outputExcessPercent = judgement.bill.outputExcessPercent
+  }
+  if (judgement) {
+    const cache = judgement.cache
+    summary.cache = {
+      verdict: cache.verdict, h: rounded(cache.h), hLow: rounded(cache.hLow), hHigh: rounded(cache.hHigh),
+      sessions: cache.sessions, warmCalls: cache.warmCalls, hits: cache.hits, steadyCalls: cache.steadyCalls, steadyMisses: cache.steadyMisses,
+      retained7m: rounded(cache.retained7m), resumeCalls: cache.resumeCalls, resumeHits: cache.resumeHits,
+      editShare: rounded(cache.editShare), systemEditShare: rounded(cache.systemEditShare), laterMessageEditShare: rounded(cache.laterMessageEditShare),
+      branchCalls: cache.branchCalls, branchHits: cache.branchHits, discountRatio: rounded(cache.discountRatio),
+      findings: cache.findings.map((finding) => finding.code),
+    }
+  }
+  return summary
+}
+
+const DIFF_WORDS: Readonly<Record<string, string>> = Object.freeze({
+  INFLATED_INPUT: 'input billed above the prompt',
+  UNSTABLE_OVERHEAD: 'an overhead that changes between turns',
+  OUTPUT_INFLATED: 'output billed above the delivered answer',
+  CACHED_ABOVE_INPUT: 'cache reads above the whole input',
+  READ_PAST_EDIT: 'cache reads past an edit',
+  READ_ABOVE_PREFIX: 'cache reads above the earlier prompt',
+  FIRST_CALL_READ: 'cache reads on a first call behind a fresh nonce',
+})
+
+/** A flag in plain words, from a summary, for the run log and the model report. */
+export function describeBillingSummary(summary: BillingSummary): string {
+  if (summary.diffFindings.length === 0) return `billing: it bills more than its signed usage supports, on ${summary.protocol}`
+  const parts = summary.diffFindings.map((code) => `${DIFF_WORDS[code] ?? code} (${code})`)
+  const excess: string[] = []
+  if (summary.diffFindings.includes('INFLATED_INPUT') && summary.inputExcessPercent !== undefined) excess.push(`input +${summary.inputExcessPercent}%`)
+  if (summary.diffFindings.includes('OUTPUT_INFLATED') && summary.outputExcessPercent !== undefined) excess.push(`output +${summary.outputExcessPercent}%`)
+  return `billing: ${parts.join(', ')}${excess.length > 0 ? `, ${excess.join(', ')} over the honest bill` : ''} on ${summary.protocol}`
+}
+
+/** A flag in plain words, from the record, with the calls it is about. */
+export function describeBillingFlag(record: BillingV1): string {
+  const summary = summarizeBilling(record)
+  const judgement = record.judgement
+  const calls = judgement
+    ? [...new Set(judgement.findings.filter((finding) => judgement.diffFindings.includes(finding.code)).flatMap((finding) => finding.calls))]
+    : []
+  return `billing check (${record.rule.id}): ${describeBillingSummary(summary)}${calls.length > 0 ? ` (calls ${calls.join(', ')})` : ''}`
+}
+
+// ── validation ───────────────────────────────────────────────────────────────────────────────────────────────────
+
+/** The conversation texts of a request body in its API's shape, and how many breakpoints it carries; null when unreadable. */
+export function billingPromptOfBody(path: string, body: Uint8Array): { pieces: string[]; breakpoints: number } | null {
+  const parsed = parseObject(body)
+  if (!parsed) return null
+  let breakpoints = 0
+  const textOf = (content: unknown): string | null => {
+    if (typeof content === 'string') return content
+    if (!Array.isArray(content) || content.length === 0) return null
+    let text = ''
+    for (const part of content) {
+      if (!isRecord(part) || (part['type'] !== 'text' && part['type'] !== 'input_text') || typeof part['text'] !== 'string') return null
+      if (part['cache_control'] !== undefined) breakpoints += 1
+      text += part['text']
+    }
+    return text
+  }
+  const items = (list: unknown, roles: readonly string[]): string[] | null => {
+    if (!Array.isArray(list)) return null
+    const pieces: string[] = []
+    for (const item of list) {
+      if (!isRecord(item) || typeof item['role'] !== 'string' || !roles.includes(item['role'])) return null
+      const text = textOf(item['content'])
+      if (text === null) return null
+      pieces.push(text)
+    }
+    return pieces
+  }
+  if (path === '/v1/chat/completions') {
+    const pieces = items(parsed['messages'], ['system', 'user', 'assistant'])
+    return pieces ? { pieces, breakpoints } : null
+  }
+  if (path === '/v1/messages') {
+    const system = textOf(parsed['system'])
+    const rest = items(parsed['messages'], ['user', 'assistant'])
+    return system !== null && rest ? { pieces: [system, ...rest], breakpoints } : null
+  }
+  if (path === '/v1/responses') {
+    const pieces = items(parsed['input'], ['developer', 'system', 'user', 'assistant'])
+    return pieces ? { pieces, breakpoints } : null
+  }
+  return null
+}
+
+/**
+ * Whether a signed request is the call's request: its path, and its body member for member, turn for turn and part for
+ * part the body the check sends (the conversation, its breakpoints, the reply limit, the thinking setting, the cache
+ * key, `store` and `stream`), so a request the seller signed with any other member (tools, a response schema, another
+ * limit, a reasoning setting) is not the call's. Only `model` may differ: the buyer proxy names the service the seller
+ * was routed under, which the seller signs as its advertised service.
+ */
+function signedForCall(request: SignedSellerRequestV1, expected: ReturnType<typeof buildBillingRequest>): boolean {
+  const exchange = signedExchange(request)
+  if (!exchange || exchange.requestPath !== expected.path) return false
+  // A member named twice (or spelled with escapes) reads differently to two parsers: refused, as in the signed answer.
+  if (!strictJsonMembers(exchange.requestBody)) return false
+  const signed = parseObject(exchange.requestBody)
+  if (!signed) return false
+  const { model, ...rest } = signed
+  const { model: wantedModel, ...wanted } = JSON.parse(JSON.stringify(expected.body)) as Record<string, unknown>
+  const routed = request.responseAuth?.record?.advertisedService
+  if (typeof model !== 'string' || (model !== wantedModel && model !== routed)) return false
+  return canonicalJsonStringify(rest) === canonicalJsonStringify(wanted)
+}
+
+const sameJson = (left: unknown, right: unknown): boolean => canonicalJsonStringify(left ?? null) === canonicalJsonStringify(right ?? null)
+
+/**
+ * Whether a stored thinking setting is one the audit's discovery can send on Chat, as the questions' signed batches are
+ * held (`isDiscoveryMember`, `isDiscoveryPrefill`): none, or override members and a prefill discovery sends, beside the
+ * name of the strategy that chose them. Anything else (tools, a response schema, a reasoning level discovery never
+ * sends, a prefill of the auditor's own) would be input the seller bills that the record names as a setting.
+ */
+function isDiscoveryThinking(thinking: unknown): boolean {
+  if (thinking === null || thinking === undefined) return true
+  if (!isRecord(thinking) || Object.keys(thinking).some((key) => key !== 'overrides' && key !== 'assistantPrefill' && key !== 'strategy')) return false
+  const { overrides, assistantPrefill, strategy } = thinking
+  if (strategy !== undefined && strategy !== null && typeof strategy !== 'string') return false
+  if (overrides !== undefined && !isRecord(overrides)) return false
+  if (overrides !== undefined && !Object.entries(overrides).every(([member, value]) => isDiscoveryMember(member, value, 'openai-chat-completions'))) return false
+  if (assistantPrefill !== undefined && (typeof assistantPrefill !== 'string' || !isDiscoveryPrefill(assistantPrefill))) return false
+  // A setting that sends nothing is stored as none.
+  return (overrides !== undefined && Object.keys(overrides).length > 0) || assistantPrefill !== undefined
+}
+
+/**
+ * Checks that a stored record follows from what it stores: the rule is one this CLI knows; the reference's asks are the
+ * skeleton's plan and its count follows from them; the variant is the one the seller's advertised APIs choose and every
+ * session runs it (or the fallback after a refusal with HTTP 400), and a thinking setting refused on the first call is
+ * dropped from every call, its reasoning unsuppressed; every call is its session's planned call, in order,
+ * with the planned edit; every signed request is that call's request (path, conversation, breakpoints) under the
+ * session's nonce, and every usage is the one its signed answer gives; every reference count, price, answer count and
+ * crowd backer follows from the record; and the judgement is the judge's. Throws otherwise. It does not verify the
+ * signatures again.
+ */
+export function validateBilling(record: BillingV1, context: { auditedPeerId?: string }): void {
+  const rule = billingRuleById(record.rule?.id)
+  if (!rule || !sameJson(rule, record.rule)) throw new Error('billing check uses an unknown rule')
+  const reference = record.reference
+  if (!reference || typeof reference !== 'object' || typeof reference.seed !== 'string' || !/^[0-9a-f]{16}$/.test(reference.seed)) {
+    throw new Error('billing check has no skeleton')
+  }
+  const skeleton = billingSkeleton(reference.seed, rule)
+  if (!isBillingPromptText(skeleton.system)) throw new Error('billing check asks a skeleton the rule does not')
+  const recounted = withReferenceCount({ ...reference, count: null, firstCallCached: 0, failure: null }, rule, null)
+  if (recounted.count !== reference.count || recounted.firstCallCached !== reference.firstCallCached) {
+    throw new Error('billing check: the reference\'s count does not follow from its asks')
+  }
+  if (!Array.isArray(record.protocols) || typeof record.service !== 'string') throw new Error('billing check does not name the seller\'s service and APIs')
+  if (record.variant !== chooseBillingVariant({ protocols: record.protocols, model: record.service })) {
+    throw new Error('billing check asked the seller in another API than the ones it advertises choose')
+  }
+  if (!carriesThinking(record.variant)) {
+    if (record.thinking !== null) throw new Error('billing check stores a thinking setting on calls that carry none')
+  } else if (!isDiscoveryThinking(record.thinking)) throw new Error('billing check: the seller\'s thinking setting is not one discovery sends')
+  if (!carriesThinking(record.variant) && record.reasoningUnsuppressed !== true) {
+    throw new Error('billing check judges reasoning as suppressed on calls that carry no thinking setting')
+  }
+  if (!Array.isArray(record.sessions) || !Array.isArray(record.answers)) throw new Error('billing check is not well formed')
+  if (reference.count === null) {
+    if (record.sessions.length > 0 || record.answers.length > 0 || record.crowd || record.crowdRequests || record.thinkingRefused !== undefined) {
+      throw new Error('billing check asked the seller without a reference')
+    }
+    if (record.judgement !== null || record.outcome !== 'inconclusive') throw new Error(`billing check outcome ${record.outcome} does not follow from a missing reference (inconclusive)`)
+    return
+  }
+  const prompts = billingReferencePrompts(reference, rule)
+  // Sessions: a prefix of the plan, each a prefix of its calls.
+  if (record.sessions.length > BILLING_SESSIONS.length) throw new Error('billing check sent more sessions than the rule has')
+  const nonces = new Set<string>([reference.seed])
+  let expectedVariant = record.variant
+  let dropped = false
+  const allRequests: SignedSellerRequestV1[] = []
+  // A refused thinking setting: the first call of a Chat variant, sent again with none, every call after it too. With
+  // breakpoints sent, an HTTP 400 drops them first, so the thinking refusal follows the first session's own refusal.
+  if (record.thinkingRefused !== undefined) {
+    const first: unknown = record.sessions[0]
+    if (!isStoredRefusal(record.thinkingRefused) || !carriesThinking(record.variant)
+      || !isRecord(first) || !Array.isArray(first['calls']) || first['calls'].length === 0
+      || (billingFallbackVariant(record.variant) !== null && first['refused'] === undefined)) {
+      throw new Error('billing check stores a thinking refusal the rule does not fall back from')
+    }
+    if (record.thinking !== null) throw new Error('billing check did not drop its thinking setting after the refusal')
+    if (record.reasoningUnsuppressed !== true) throw new Error('billing check judges reasoning as suppressed after dropping its thinking setting')
+    allRequests.push(record.thinkingRefused)
+  }
+  for (const [index, session] of record.sessions.entries()) {
+    const planned = BILLING_SESSIONS[index]!
+    const where = `billing check session ${planned.id}`
+    if (!isRecord(session) || session.id !== planned.id || session.kind !== planned.kind) throw new Error(`${where} is not the rule's session`)
+    if (typeof session.nonce !== 'string' || !/^[0-9a-f]{16}$/.test(session.nonce) || nonces.has(session.nonce)) throw new Error(`${where} does not lead with a fresh nonce`)
+    nonces.add(session.nonce)
+    // A refusal is of the session's first call, which is sent again in its place.
+    if (session.refused !== undefined) {
+      const fallback = billingFallbackVariant(expectedVariant)
+      if (!fallback || !isStoredRefusal(session.refused) || !Array.isArray(session.calls) || session.calls.length === 0) {
+        throw new Error(`${where} stores a refusal the rule does not fall back from`)
+      }
+      if (session.variant !== fallback || session.breakpointsDropped !== true) throw new Error(`${where} did not fall back after the refusal`)
+      allRequests.push(session.refused)
+      expectedVariant = fallback
+      dropped = true
+    } else if (session.variant !== expectedVariant || session.breakpointsDropped !== dropped) {
+      throw new Error(`${where} was not sent as the rule's variant`)
+    }
+    const plan = billingSessionCalls(skeleton, planned.id, session.nonce, rule)
+    if (!Array.isArray(session.calls) || session.calls.length > plan.length) throw new Error(`${where} sent more calls than the rule has`)
+    for (const [position, call] of session.calls.entries()) {
+      const expected = plan[position]!
+      const at = `${where} call ${expected.call}`
+      if (call.call !== expected.call || call.kind !== expected.kind || !sameJson(call.edit, expected.edit)) throw new Error(`${at} is not the rule's call`)
+      if (call.variant !== session.variant) throw new Error(`${at} was not sent as its session's variant`)
+      if (position === 0 ? call.gapS !== null : !(typeof call.gapS === 'number' && Number.isFinite(call.gapS) && call.gapS >= 0)) throw new Error(`${at} has no gap`)
+      if (call.refPrompt !== (prompts.get(`${planned.id}#${expected.call}`) ?? null)) throw new Error(`${at}: its reference count does not follow from the reference`)
+      if (!sameJson(call.prices, billingCallPrices(call, record.pricing))) throw new Error(`${at}: its prices are not the ones it was billed at`)
+      if (call.paidMicroUsd !== null && !(typeof call.paidMicroUsd === 'string' && /^(0|[1-9][0-9]{0,30})$/.test(call.paidMicroUsd))) throw new Error(`${at}: its payment is not a whole number of micro-USDC`)
+      if (call.paidMicroUsd !== null && call.usage === null) throw new Error(`${at}: a payment is stored for a call without a signed answer`)
+      const usage = readSignedRequestBillingUsage(call)
+      if (!sameJson(usage, call.usage)) throw new Error(`${at}: its usage is not the one in its signed response`)
+      if (signedExchange(call) !== null || call.usage !== null) {
+        const request = billingCallRequest({ variant: call.variant, service: record.service, view: expected.view, nonce: session.nonce, thinking: record.thinking })
+        if (!signedForCall(call, request)) throw new Error(`${at}: the seller's signed request is not the call's request`)
+      }
+      allRequests.push(call)
+    }
+  }
+  assertRequestIdentities(allRequests, {
+    duplicateAttempt: 'billing check counts one request more than once',
+    duplicateAuthenticated: 'billing check counts one signed answer more than once',
+    authenticatedNotAttempt: 'billing check stores a signed answer of a request it did not send',
+  })
+  // Output suspects' answers: exactly the suspects', each the delivered answer.
+  const baseInput = billingCanaryInput({ ...record, sessions: record.sessions.map((session) => ({ ...session, calls: session.calls.map(({ refAnswer: _refAnswer, ...call }) => call) })) })
+  const suspects = outputSuspects(baseInput, rule)
+  if (record.answers.length > 0 && (record.answers.length !== suspects.length || record.answers.some((answer, index) => answer.id !== suspects[index]))) {
+    throw new Error('billing check counts answers that are not its output suspects\'')
+  }
+  for (const answer of record.answers) {
+    if (answer.text !== (callById(record, answer.id)?.usage?.visibleText ?? '')) throw new Error(`billing check answer ${answer.id} is not the delivered answer`)
+  }
+  const refAnswers = billingRefAnswers(record)
+  for (const session of record.sessions) {
+    for (const call of session.calls) {
+      const id = `${session.id}#${call.call}`
+      const wanted = refAnswers.has(id) ? refAnswers.get(id)! : undefined
+      if (call.refAnswer !== wanted && !(call.refAnswer === undefined && wanted === undefined)) throw new Error(`billing check call ${id}: its answer count does not follow from the answers asked`)
+    }
+  }
+  // The crowd, asked only when an accusation rests on the reference.
+  const withoutCrowd = judgeBillingCanary({ ...billingCanaryInput(record), crowd: null }, rule)
+  const needsCrowd = billingNeedsCrowd(withoutCrowd)
+  if (record.crowdRequests && (record.crowd || !needsCrowd)) throw new Error('billing check stores the requests of a crowd it does not leave undecided')
+  if (record.crowd) {
+    if (!needsCrowd) throw new Error('billing check stores a crowd no accusation rests on')
+    validateBillingCrowd(record.crowd, record, skeleton, rule, nonces, new Set(allRequests.flatMap((request) => request.requestIds)), context.auditedPeerId)
+  }
+  const judgement = judgeBillingCanary(billingCanaryInput(record), rule)
+  if (!sameJson(judgement, record.judgement)) throw new Error('billing check judgement does not follow from its calls')
+  const stopped = record.outcome === 'inconclusive' && judgement.outcome !== 'flag'
+    && record.reason === (record.sessions.length === 0 ? STOPPED_BEFORE_BILLING : STOPPED_DURING_BILLING)
+  if (!stopped && (record.outcome !== judgement.outcome || record.reason !== judgement.reason)) {
+    throw new Error(`billing check outcome ${record.outcome} does not follow from its calls (${judgement.outcome})`)
+  }
+}
+
+/** The crowd against its tallies: one backer per count within the line, each another peer's own signed first call. */
+function validateBillingCrowd(crowd: BillingCrowdV1, record: BillingV1, skeleton: BillingSkeleton, rule: BillingRule, nonces: Set<string>, requestIds: Set<string>, auditedPeerId: string | undefined): void {
+  const count = record.reference.count!
+  if (!Array.isArray(crowd.counts) || !Array.isArray(crowd.backers) || !Array.isArray(crowd.requests)) throw new Error('billing check crowd is not well formed')
+  const measured = crowd.counts.filter((value): value is number => value !== null)
+  if (measured.some((value) => !isCount(value)) || measured.some((value, index) => index > 0 && value < measured[index - 1]!)
+    || crowd.counts.slice(measured.length).some((value) => value !== null)) {
+    throw new Error('billing check crowd counts are not in order')
+  }
+  const agree = measured.filter((value) => withinLine(value, count, rule)).length
+  if (crowd.backers.length !== agree) throw new Error(`billing check crowd counts ${agree} seller(s) within the line but holds the signed answers of ${crowd.backers.length}`)
+  const peers = new Set(auditedPeerId ? [peerComparisonKey(auditedPeerId)] : [])
+  const unclaimed = [...measured]
+  for (const [index, backer] of crowd.backers.entries()) {
+    const where = `billing check backing seller ${index + 1}`
+    if (typeof backer.peerId !== 'string' || peers.has(peerComparisonKey(backer.peerId))) throw new Error(`${where} is the audited seller or another backing seller`)
+    peers.add(peerComparisonKey(backer.peerId))
+    if (typeof backer.nonce !== 'string' || !/^[0-9a-f]{16}$/.test(backer.nonce) || nonces.has(backer.nonce)) throw new Error(`${where} does not lead with a fresh nonce`)
+    nonces.add(backer.nonce)
+    const request = backer.request
+    if (!request || request.call !== 1 || request.kind !== 'cold' || !BILLING_PROBE_VARIANTS.includes(request.variant)) throw new Error(`${where} is not a first call`)
+    if (!carriesThinking(request.variant)) {
+      if (backer.thinking !== null) throw new Error(`${where}: stores a thinking setting on a call that carries none`)
+    } else if (!isDiscoveryThinking(backer.thinking)) throw new Error(`${where}: its thinking setting is not one discovery sends`)
+    const usage = readSignedRequestBillingUsage(request)
+    if (!usage || !sameJson(usage, request.usage)) throw new Error(`${where}: its usage is not the one in its signed response`)
+    const planned = billingSessionCalls(skeleton, 'g1', backer.nonce, rule)[0]!
+    const expected = billingCallRequest({ variant: request.variant, service: backer.service, view: planned.view, nonce: backer.nonce, thinking: backer.thinking ?? null })
+    if (!signedForCall(request, expected)) throw new Error(`${where}: its signed request is not the first call`)
+    const signer = request.responseAuth?.record?.sellerPeerId
+    if (typeof signer !== 'string' || peerComparisonKey(signer) !== peerComparisonKey(backer.peerId)) throw new Error(`${where}: its response is not signed by it`)
+    for (const id of request.requestIds) {
+      if (requestIds.has(id)) throw new Error(`${where}: counts a request more than once`)
+      requestIds.add(id)
+    }
+    if (!withinLine(usage.totalInput, count, rule)) throw new Error(`${where} does not count within the line of the reference`)
+    const at = unclaimed.indexOf(usage.totalInput)
+    if (at === -1) throw new Error(`${where}: its count is not among the crowd's`)
+    unclaimed.splice(at, 1)
+  }
+}
+
+/** Whether a stored value has the record's shape. */
+export function isBillingRecord(value: unknown): value is BillingV1 {
+  if (!isRecord(value)) return false
+  const record = value as Partial<BillingV1>
+  return isRecord(record.rule) && typeof record.rule.id === 'string'
+    && (record.outcome === 'clean' || record.outcome === 'flag' || record.outcome === 'inconclusive')
+    && (record.reason === null || typeof record.reason === 'string')
+    && isRecord(record.reference) && typeof record.reference.seed === 'string' && Array.isArray(record.reference.asks)
+    && (record.reference.count === null || typeof record.reference.count === 'number')
+    && Array.isArray(record.sessions) && Array.isArray(record.answers) && Array.isArray(record.protocols)
+    && typeof record.variant === 'string' && typeof record.service === 'string'
+    && (record.judgement === null || isRecord(record.judgement))
+}
+
+// ── rules fingerprint ────────────────────────────────────────────────────────────────────────────────────────────
+
+/**
+ * The check's block of the rules fingerprint: its rule, the judge's own block, and what this module gives for fixed
+ * inputs: the skeleton's plan (its calls, edits and reference asks for a fixed seed), the variant each set of
+ * advertised APIs chooses, the fallback, and how a call's reference count follows from the asks.
+ */
+export function billingFingerprint(): Record<string, unknown> {
+  const seed = '0123456789abcdef'
+  const skeleton = billingSkeleton(seed)
+  const plan = billingReferencePlan(skeleton)
+  const reference: BillingReferenceV1 = {
+    upstream: null, seed, count: null, firstCallCached: 0, failure: null,
+    asks: plan.asks.map((ask, index) => ({ key: ask.key, inputTokens: 100 + index * 37, cachedRead: index === 2 ? 64 : null, provider: 'Provider-A' })),
+  }
+  const counted = withReferenceCount(reference, BILLING_RULE, null)
+  return {
+    rule: BILLING_RULE,
+    judge: billingJudgeFingerprint(),
+    maxTokens: BILLING_MAX_TOKENS,
+    referenceMaxTokens: REFERENCE_MAX_TOKENS,
+    base: [BASE_SYSTEM, BASE_USER, ANSWER_LEAD],
+    skeleton: createHash('sha256').update(canonicalJsonStringify(skeleton)).digest('hex'),
+    sessions: BILLING_SESSIONS.map((session) => [session.id, session.kind, billingSessionCalls(skeleton, session.id, 'fedcba9876543210').map((call) => [
+      call.call, call.kind, call.edit ?? null, createHash('sha256').update(canonicalJsonStringify(piecesOf(call.view))).digest('hex').slice(0, 16),
+    ])]),
+    referencePlan: plan.asks.map((ask) => ask.key),
+    formulas: [...plan.formulas].map(([id, formula]) => [id, formula.plus, formula.minus]),
+    referenceCounts: [counted.count, counted.firstCallCached, [...billingReferencePrompts(counted)]],
+    variants: SAMPLE_PROTOCOLS.map(([protocols, model]) => chooseBillingVariant({ protocols, model })),
+    claude: ['claude-sonnet-5', 'anthropic/claude-opus', 'gpt-5', 'claudette'].map(isClaudeModel),
+    fallback: BILLING_PROBE_VARIANTS.map(billingFallbackVariant),
+    paths: BILLING_PROBE_VARIANTS.map(pathOf),
+    // No setting, then each strategy's own setting as stored (its name beside the members it sends).
+    reasoningOn: [null, ...SAMPLE_STRATEGIES.map((strategy) => {
+      const { overrides, assistantPrefill } = thinkingStrategyRequest(strategy)
+      return { strategy, overrides, ...(assistantPrefill ? { assistantPrefill } : {}) }
+    }),
+    // Members that are no level decide over the strategy's name.
+    { strategy: 'chat-reasoning-effort-low', overrides: { enable_thinking: false } },
+    ].map((thinking) => [thinking?.strategy ?? null, thinkingLeavesReasoningOn(thinking)]),
+  }
+}
+
+const SAMPLE_STRATEGIES: readonly ThinkingDiscoveryStrategy[] = [
+  'chat-reasoning-effort-none', 'chat-reasoning-effort-minimal', 'chat-reasoning-effort-low',
+  'reasoning-effort-none', 'reasoning-effort-minimal', 'reasoning-effort-low',
+  'disable-thinking', 'enable-thinking-false', 'prefill', 'bare', 'bare-expanded',
+]
+
+const SAMPLE_PROTOCOLS: ReadonlyArray<readonly [string[], string]> = [
+  [['anthropic-messages'], 'claude-sonnet-5'],
+  [['anthropic-messages', 'openai-chat-completions'], 'claude-sonnet-5'],
+  [['anthropic-messages', 'openai-chat-completions'], 'gpt-5'],
+  [['openai-responses', 'openai-chat-completions'], 'gpt-5'],
+  [['openai-chat-completions'], 'claude-sonnet-5'],
+  [['openai-chat-completions'], 'gpt-5'],
+  [[], 'gpt-5'],
+]

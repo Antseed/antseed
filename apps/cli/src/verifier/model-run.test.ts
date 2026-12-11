@@ -2,7 +2,7 @@ import assert from 'node:assert/strict'
 import { mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
-import test from 'node:test'
+import test, { type TestContext } from 'node:test'
 import { Wallet } from 'ethers'
 import {
   KBF_CALIBRATION_METHOD,
@@ -29,6 +29,9 @@ import {
   type StoredResponseAuth,
 } from '@antseed/node'
 import { ConcurrencyLimiter } from './audit-concurrency.js'
+import { readingsOfEvidence, validateCheckRecordsAgainstSummary } from './audit-checks.js'
+import { createBillingScreen, measureBillingReference, validateBilling } from './methods/billing/billing.js'
+import { mockBuyerProxy, mockReferenceAsk, sellerWallet } from './methods/billing/billing.test-support.js'
 import { writeJsonAtomic } from './atomic-files.js'
 import { kbfAuditBatches } from './kbf-batching.js'
 import {
@@ -37,6 +40,7 @@ import {
   loadBuyerProxySnapshot,
   readModelAuditCheckpoints,
   auditableSellers,
+  sellerOfferTerms,
   verifyModelTarget,
   type ModelVerificationResumeInput,
   type ModelVerificationSkip,
@@ -1591,6 +1595,157 @@ test('an audit stops at its total time limit, and says it was the auditor\'s lim
   assert.equal(run.result.parsedProbeCount, 20)
 })
 
+/**
+ * A seller audit with the billing check on a fake clock (`setTimeout` and `Date`): the questions take `questionMs` of
+ * the seller's request time in all, spread over the four batches, and every pause between billing calls takes
+ * `gapMs`. `onBillingCall` runs inside each billing request, before the seller answers it. The seller bills honestly.
+ */
+async function auditWithBilling(t: TestContext, options: {
+  auditMaxTimeoutMs: number
+  questionMs: number
+  gapMs: number
+  onBillingCall?: (call: number) => void
+  /** An earlier attempt's checkpoint this audit resumes from. */
+  resume?: ModelVerificationResumeInput
+  auditId?: string
+}) {
+  t.mock.timers.enable({ apis: ['setTimeout', 'Date'], now: Date.parse('2026-12-01T00:00:00.000Z') })
+  const directory = await mkdtemp(join(tmpdir(), 'antseed-verifier-billing-clock-'))
+  try {
+    const service = 'GPT-5.6-SOL'
+    const wallet = sellerWallet()
+    const target = peer({ peerId: wallet.peerId as PeerId })
+    const proxy = mockBuyerProxy(new Map([[wallet.peerId, { behaviour: { protocols: ['openai-chat-completions'], cache: 'exact' }, wallet, service }]]))
+    let billingCalls = 0
+    const billing = createBillingScreen<KbfReferenceV1>({
+      sellers: [{ peerId: wallet.peerId, service }],
+      reference: async () => measureBillingReference({ ask: mockReferenceAsk() }),
+      proxyBaseUrl: 'http://127.0.0.1:8377',
+      responseAuthReader: proxy.responseAuthReader,
+      limiter: new ConcurrencyLimiter(4),
+      fetchFn: async (url, init) => {
+        billingCalls += 1
+        options.onBillingCall?.(billingCalls)
+        return proxy.fetchFn(url, init)
+      },
+      gapMs: () => options.gapMs,
+      pause: async (ms) => { t.mock.timers.tick(ms) },
+    })
+    const count = 40
+    const fetchFn: typeof fetch = async (_url, init) => {
+      const body = JSON.parse(new TextDecoder().decode(init!.body as Uint8Array)) as Record<string, unknown>
+      const requestId = new Headers(init?.headers).get('x-antseed-request-id')!
+      // The seller takes its share of the questions' time to answer each batch.
+      t.mock.timers.tick(options.questionMs / (count / 10))
+      return Response.json({
+        choices: [{ message: { content: correctAnswers(body) }, finish_reason: 'stop' }],
+        usage: { completion_tokens: 20, completion_tokens_details: { reasoning_tokens: 0 } },
+      }, { headers: {
+        'x-antseed-request-id': requestId,
+        'x-antseed-input-tokens': '100', 'x-antseed-output-tokens': '20', 'x-antseed-total-tokens': '120',
+        'x-antseed-input-usd-per-million': '1', 'x-antseed-output-usd-per-million': '2',
+        'x-antseed-estimated-cost-usd': '0.00014', 'x-antseed-token-source': 'usage',
+        'x-antseed-provider': 'test', 'x-antseed-service': service,
+      } })
+    }
+    const result = await verifyModelTarget({
+      context: {
+        proxy: { baseUrl: 'http://127.0.0.1:8377', statePath: join(directory, 'buyer.state.json'), pid: process.pid, peers: [target] },
+        evidenceDir: directory,
+        // Longer than any batch on the fake clock: only the audit's own limits stop a request.
+        requestTimeoutMs: 2 * 60 * 60_000,
+        auditTimeoutMs: 30 * 60_000,
+        auditMaxTimeoutMs: options.auditMaxTimeoutMs,
+        responseAuthReader: verifiedReader(),
+        batchConcurrency: 1,
+        batchConcurrencyPromotionLatencyMs: 30_000,
+        batchLimiter: new ConcurrencyLimiter(1),
+        fetchFn,
+        sleepFn: async () => undefined,
+        billing,
+      },
+      target,
+      service,
+      reference: reference(count),
+      // A checkpoint names its run, so a later attempt finds it.
+      checkpointIdentity: { runId: 'run-billing-clock', epoch: '1', model: 'gpt-5.6-sol' },
+      ...(options.auditId ? { auditId: options.auditId } : {}),
+      ...(options.resume ? { resume: options.resume } : {}),
+    })
+    if (result.status === 'SKIPPED') throw new Error(`unexpected skip: ${result.reason}`)
+    const evidence = JSON.parse(await readFile(result.evidencePath, 'utf8')) as ProxyAuditEvidenceV1
+    const checkpoints = await readModelAuditCheckpoints(directory)
+    return { result, evidence, peerId: wallet.peerId, billingCalls, checkpoints }
+  } finally {
+    t.mock.timers.reset()
+    await rm(directory, { recursive: true, force: true })
+  }
+}
+
+test('the pauses between billing calls are off the audit\'s total time, and the seller\'s own request time stays on it', async (t) => {
+  // The questions leave 2 minutes of the hour; the billing check's 20 pauses of 11.5 s take almost 4 minutes.
+  const paused = await auditWithBilling(t, { auditMaxTimeoutMs: 60 * 60_000, questionMs: 58 * 60_000, gapMs: 11_500 })
+  const billing = paused.evidence.billing!
+  assert.equal(billing.outcome, 'clean', billing.reason ?? '')
+  assert.deepEqual(billing.sessions.map((session) => session.calls.length), [8, 8, 7])
+  assert.equal(billing.judgement!.answeredCalls, 23)
+  validateBilling(JSON.parse(JSON.stringify(billing)), { auditedPeerId: paused.peerId })
+
+  // A billing request the seller takes 3 minutes to answer, with 2 minutes left, still ends the audit at its limit.
+  const slow = await auditWithBilling(t, {
+    auditMaxTimeoutMs: 60 * 60_000, questionMs: 58 * 60_000, gapMs: 11_500,
+    onBillingCall: (call) => { if (call === 3) t.mock.timers.tick(3 * 60_000) },
+  })
+  const stopped = slow.evidence.billing!
+  assert.equal(stopped.outcome, 'inconclusive')
+  assert.equal(stopped.reason, 'the audit was stopped while the billing check was running')
+  assert.ok(stopped.sessions.length > 0)
+  assert.ok(stopped.sessions.flatMap((session) => session.calls).length < 23)
+  validateBilling(JSON.parse(JSON.stringify(stopped)), { auditedPeerId: slow.peerId })
+})
+
+test('a billing check the audit\'s time limit stops before it starts is stored as stopped, not left out', async (t) => {
+  // The third question batch takes the audit past its hour, so no billing call is sent.
+  const run = await auditWithBilling(t, { auditMaxTimeoutMs: 60 * 60_000, questionMs: 4 * 21 * 60_000, gapMs: 11_500 })
+  const billing = run.evidence.billing
+  assert.ok(billing, 'the evidence stores the billing check')
+  assert.equal(billing.outcome, 'inconclusive')
+  assert.equal(billing.reason, 'the audit was stopped before the billing check started')
+  assert.deepEqual(billing.sessions, [])
+  assert.equal(billing.judgement!.answeredCalls, 0)
+  assert.equal(run.result.billing?.outcome, 'inconclusive')
+  const reading = readingsOfEvidence(run.evidence, null).find((entry) => entry.check === 'billing')
+  assert.equal(reading?.outcome, 'inconclusive')
+  validateBilling(JSON.parse(JSON.stringify(billing)), { auditedPeerId: run.peerId })
+  validateCheckRecordsAgainstSummary(run.evidence, run.result)
+})
+
+test('a resumed audit asks a billing check its checkpoint stores as stopped before it started', async (t) => {
+  // The first attempt runs out of its hour in the questions; its checkpoint stores the billing check as stopped.
+  const first = await auditWithBilling(t, { auditMaxTimeoutMs: 60 * 60_000, questionMs: 4 * 21 * 60_000, gapMs: 11_500 })
+  assert.equal(first.billingCalls, 0)
+  const checkpoint = first.checkpoints[0]!.checkpoint
+  assert.equal(checkpoint.records.billing?.reason, 'the audit was stopped before the billing check started')
+  assert.deepEqual(checkpoint.records.billing?.sessions, [])
+  // The resume has the whole hour and a fast seller: it asks the billing check rather than keep the stopped record.
+  const resumed = await auditWithBilling(t, {
+    auditMaxTimeoutMs: 60 * 60_000, questionMs: 60_000, gapMs: 11_500, auditId: `0x${'88'.repeat(32)}`,
+    resume: {
+      parentAuditId: first.result.auditId,
+      reservationAuditId: checkpoint.reservationAuditId ?? first.result.auditId,
+      parentEvidenceHash: first.result.evidenceHash,
+      exchanges: checkpoint.exchanges,
+      records: checkpoint.records,
+    },
+  })
+  const billing = resumed.evidence.billing!
+  assert.equal(resumed.billingCalls, 23, `billing calls ${resumed.billingCalls}, record ${billing.outcome}: ${billing.reason}`)
+  assert.equal(billing.outcome, 'clean', billing.reason ?? '')
+  assert.equal(billing.reason, null)
+  assert.equal(billing.judgement!.answeredCalls, 23)
+  validateBilling(JSON.parse(JSON.stringify(billing)), { auditedPeerId: resumed.peerId })
+})
+
 test('one failed discovery strategy does not end the discovery', async () => {
   // One 502 from a seller that answers its first batch seconds later must not drop its discovery.
   let discoveryRequests = 0
@@ -1650,4 +1805,36 @@ test('a version 1 checkpoint restarts its audit clean; a version 2 checkpoint ca
   } finally {
     await rm(directory, { recursive: true, force: true })
   }
+})
+
+test('sellerOfferTerms gives the billing check the APIs and the valid prices a seller announces for the service, and leaves out what it does not', () => {
+  const announced = {
+    ...pricedAt(2, 10, 0.2),
+    providerServiceApiProtocols: { test: { services: { 'GPT-5.6-SOL': ['openai-responses', 'openai-chat-completions'] } } },
+  } as PeerInfo
+  assert.deepEqual(sellerOfferTerms(announced, 'gpt-5.6-sol'), {
+    protocols: ['openai-chat-completions', 'openai-responses'],
+    pricing: { inputUsdPerMillion: 2, outputUsdPerMillion: 10, cachedInputUsdPerMillion: 0.2 },
+  })
+  // A name the seller lists differently cased is the same service.
+  assert.deepEqual(sellerOfferTerms(announced, 'GPT-5.6-SOL'), sellerOfferTerms(announced, 'gpt-5.6-sol'))
+  // Prices that are no valid offer are left out: each call is then priced at what its try was billed at.
+  const invalid = { ...announced, providerPricing: { test: { defaults: { inputUsdPerMillion: -1, outputUsdPerMillion: 1 }, services: { 'GPT-5.6-SOL': { inputUsdPerMillion: -1, outputUsdPerMillion: 1 } } } } } as PeerInfo
+  assert.equal(sellerOfferTerms(invalid, 'gpt-5.6-sol').pricing, undefined)
+  assert.deepEqual(sellerOfferTerms(invalid, 'gpt-5.6-sol').protocols, ['openai-chat-completions', 'openai-responses'])
+  // A service the seller does not sell has no terms.
+  assert.deepEqual(sellerOfferTerms(announced, 'another-model'), {})
+})
+
+test('the crowd carries the APIs each seller advertises for the service, so the billing check asks a backer in its own API', () => {
+  const id = (byte: string) => byte.repeat(20) as PeerId
+  const priced = { test: { defaults: { inputUsdPerMillion: 1, outputUsdPerMillion: 1 }, services: { 'claude-test': { inputUsdPerMillion: 1, outputUsdPerMillion: 1 } } } }
+  const peers: PeerInfo[] = [
+    peer({ peerId: id('c1'), providerPricing: priced, reputationScore: 90, providerServiceApiProtocols: { test: { services: { 'claude-test': ['anthropic-messages'] } } } } as Partial<PeerInfo>),
+    peer({ peerId: id('c2'), providerPricing: priced, reputationScore: 90 }),
+  ]
+  assert.deepEqual(auditableSellers(peers, ['claude-test'], { ...targetPolicy, minReputation: 50 }), [
+    { peerId: id('c1'), service: 'claude-test', protocols: ['anthropic-messages'] },
+    { peerId: id('c2'), service: 'claude-test' },
+  ])
 })

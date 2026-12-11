@@ -13,7 +13,8 @@ import { VERIFIER_VERDICT, serviceHash, type ModelAuditedEvent, type ServiceAudi
 import { flaggingChecks, passedChecks } from './audit-checks.js'
 import { prepareAuditPublication } from './ipfs-publication.js'
 import { modelAuditUpstreams, prepareModelAudits, writeModelAuditEvidence, type PreparedModelAudit } from './model-audit.js'
-import { FIXTURE_CONFIG, peerIdOf, referenceFixture, writeSignedAuditRun, type FixtureAudit } from './model-audit-fixtures.test-support.js'
+import { FIXTURE_CONFIG, peerIdOf, referenceFixture, signedBilling, signedInputOverhead, writeSignedAuditRun, type FixtureAudit } from './model-audit-fixtures.test-support.js'
+import type { MockSellerBehaviour } from './methods/billing/billing.test-support.js'
 import {
   CONFIRMATION_MIN_DELAY_SECONDS,
   attachFirstFlags,
@@ -553,6 +554,115 @@ test('submit leaves out a DIFF another check flagged, holds one it cannot read, 
     // …and a first report that changed meanwhile (here: it is no longer waiting) makes it be built again.
     const later = sameCheckFilter({ events: [], auditor: second.address, reader: reader(files, firstAudit.evidenceHash) })
     assert.match(await sameCheckChanged(audit.modelHash, audit.evidence.results, later) ?? '', /the waiting DIFF it answers changed since its evidence was prepared/)
+  } finally {
+    await rm(directory, { recursive: true, force: true })
+  }
+})
+
+test('a waiting input overhead DIFF is read from the first auditor\'s signed evidence, and the confirmer\'s repeat confirms or clears it', async () => {
+  const directory = await mkdtemp(join(tmpdir(), 'antseed-same-check-'))
+  try {
+    const reference = referenceFixture(MODEL, 20)
+    // A real input overhead check over sellers that sign their responses: `overhead` tokens on top of the model's count,
+    // with another seller of the model, signing its own answer, backing the reference.
+    const signed = (agentId: string, auditor: Wallet, overhead: number) => signedInputOverhead({ audit: fixture(agentId, 'SAME'), auditor, overhead })
+    // The first auditor: agents 2 and 3 bill a prompt of their own on every call; their questions pass.
+    const firstRun = await prepare(directory, first, 'first', [
+      { ...fixture('2', 'DIFF'), reference, inputOverhead: await signed('2', first, 6_501) },
+      { ...fixture('3', 'DIFF'), reference, inputOverhead: await signed('3', first, 6_501) },
+    ])
+    const firstAudit = firstRun.prepared.audits[0]!
+    assert.deepEqual(firstAudit.evidence.results.map((result) => [result.agentId, result.flaggedBy]), [['2', ['input-overhead']], ['3', ['input-overhead']]])
+    currentModelHash = firstAudit.modelHash
+    const files = await publish(firstRun.evidenceDir, firstAudit)
+    const events = [report(2n, VERIFIER_VERDICT.DIFF), report(3n, VERIFIER_VERDICT.DIFF)]
+    const filter = sameCheckFilter({ events, auditor: second.address, reader: reader(files, firstAudit.evidenceHash) })
+    // The check that flagged is read from the published evidence, whose seller and backer signatures are checked first.
+    const [read] = await filter(firstAudit.modelHash, [candidate(2n, VERIFIER_VERDICT.DIFF, ['input-overhead'])])
+    assert.deepEqual(read?.kind === 'send' ? [read.confirmation.firstChecks, read.confirmation.sameCheck] : read, [['input-overhead'], 'input-overhead'])
+
+    // The second auditor repeats the check: agent 2 still bills its prompt, agent 3 no longer does.
+    const confirming = { checks: ['input-overhead'] as AuditCheckId[], reportedAt: REPORTED_AT }
+    const confirmed = await prepare(directory, second, 'second', [
+      { ...fixture('2', 'DIFF'), reference, confirmsDiff: true, confirming, inputOverhead: await signed('2', second, 6_501) },
+      { ...fixture('3', 'SAME'), reference, confirmsDiff: true, confirming, inputOverhead: await signed('3', second, 0) },
+    ], { sameCheck: filter })
+    const [audit] = confirmed.prepared.audits as [PreparedModelAudit]
+    assert.deepEqual(audit.results.map((result) => [result.agentId, result.verdict]), [[2n, VERIFIER_VERDICT.DIFF], [3n, VERIFIER_VERDICT.SAME]])
+    const [confirmedDiff, cleared] = audit.evidence.results
+    assert.equal(confirmedDiff?.confirmation?.sameCheck, 'input-overhead')
+    assert.deepEqual(confirmedDiff?.flaggedBy, ['input-overhead'])
+    assert.match(confirmedDiff?.verdictReason ?? '', /^input overhead check \(input-overhead-v1\): inflated input: signed \d+ input tokens where the model counts \d+ \(6501 more/)
+    assert.equal(cleared?.confirmation?.sameCheck, null)
+    assert.equal(cleared?.confirmation?.passedCheck, 'input-overhead')
+    assert.deepEqual(confirmed.prepared.excluded, [])
+
+    // A record whose backer is named as another seller than the one that signed its answer is never sent.
+    const forged = await signed('2', first, 6_501)
+    forged.crowd!.backers[0]!.peerId = peerIdOf(randomWallet())
+    const refused = await prepare(directory, first, 'forged', [{ ...fixture('2', 'DIFF'), reference, inputOverhead: forged }])
+    assert.deepEqual(refused.prepared.audits.flatMap((entry) => entry.results), [])
+    assert.match(refused.prepared.excluded.map((entry) => entry.reason).join('\n'), /invalid audit evidence: .*input overhead check backing seller 1/)
+  } finally {
+    await rm(directory, { recursive: true, force: true })
+  }
+})
+
+test('a waiting billing DIFF is read from the first auditor\'s signed evidence, and the confirmer\'s repeat confirms or clears it', async () => {
+  const directory = await mkdtemp(join(tmpdir(), 'antseed-same-check-'))
+  try {
+    const reference = referenceFixture(MODEL, 20)
+    const honest: MockSellerBehaviour = { protocols: ['anthropic-messages'], cache: 'exact' }
+    // From call 2 on, 1,500 input tokens more than the prompt: a hidden prompt that grows with the conversation.
+    const inflating: MockSellerBehaviour = { ...honest, inflateInput: 1_500, inflateFrom: 2 }
+    // A real billing check over sellers that sign their responses, with another seller of the model, signing its own
+    // answer, backing the reference. Every run draws fresh nonces.
+    const signed = (agentId: string, behaviour: MockSellerBehaviour) => signedBilling({ audit: fixture(agentId, 'SAME'), behaviour })
+    // The first auditor: agents 2 and 3 bill input above the prompt; their questions pass.
+    const firstRun = await prepare(directory, first, 'first', [
+      { ...fixture('2', 'DIFF'), reference, billing: await signed('2', inflating) },
+      { ...fixture('3', 'DIFF'), reference, billing: await signed('3', inflating) },
+    ])
+    const firstAudit = firstRun.prepared.audits[0]!
+    assert.deepEqual(firstRun.prepared.excluded, [])
+    assert.deepEqual(firstAudit.evidence.results.map((result) => [result.agentId, result.flaggedBy]), [['2', ['billing']], ['3', ['billing']]])
+    currentModelHash = firstAudit.modelHash
+    const files = await publish(firstRun.evidenceDir, firstAudit)
+    const events = [report(2n, VERIFIER_VERDICT.DIFF), report(3n, VERIFIER_VERDICT.DIFF)]
+    const filter = sameCheckFilter({ events, auditor: second.address, reader: reader(files, firstAudit.evidenceHash) })
+    // The check that flagged is read from the published evidence, whose seller and backer signatures are checked first.
+    const [read] = await filter(firstAudit.modelHash, [candidate(2n, VERIFIER_VERDICT.DIFF, ['billing'])])
+    assert.deepEqual(read?.kind === 'send' ? [read.confirmation.firstChecks, read.confirmation.sameCheck] : read, [['billing'], 'billing'])
+
+    // The second auditor repeats the check on fresh nonces: agent 2 still bills above the prompt, agent 3 no longer does.
+    const confirming = { checks: ['billing'] as AuditCheckId[], reportedAt: REPORTED_AT }
+    const confirmed = await prepare(directory, second, 'second', [
+      { ...fixture('2', 'DIFF'), reference, confirmsDiff: true, confirming, billing: await signed('2', inflating) },
+      { ...fixture('3', 'SAME'), reference, confirmsDiff: true, confirming, billing: await signed('3', honest) },
+    ], { sameCheck: filter })
+    const [audit] = confirmed.prepared.audits as [PreparedModelAudit]
+    assert.deepEqual(audit.results.map((result) => [result.agentId, result.verdict]), [[2n, VERIFIER_VERDICT.DIFF], [3n, VERIFIER_VERDICT.SAME]])
+    const [confirmedDiff, cleared] = audit.evidence.results
+    assert.equal(confirmedDiff?.confirmation?.sameCheck, 'billing')
+    assert.deepEqual(confirmedDiff?.flaggedBy, ['billing'])
+    assert.match(confirmedDiff?.verdictReason ?? '', /^billing check \(billing-v1\): billing: input billed above the prompt \(INFLATED_INPUT\)/)
+    assert.equal(cleared?.confirmation?.sameCheck, null)
+    assert.equal(cleared?.confirmation?.passedCheck, 'billing')
+    assert.deepEqual(confirmed.prepared.excluded, [])
+
+    // A record whose backer is named as another seller than the one that signed its answer is never sent.
+    const forged = await signed('2', inflating)
+    forged.crowd!.backers[0]!.peerId = peerIdOf(randomWallet())
+    const refusedBacker = await prepare(directory, first, 'forged', [{ ...fixture('2', 'DIFF'), reference, billing: forged }])
+    assert.deepEqual(refusedBacker.prepared.audits.flatMap((entry) => entry.results), [])
+    assert.match(refusedBacker.prepared.excluded.map((entry) => entry.reason).join('\n'), /invalid audit evidence: .*billing check backing seller 1: its response is not signed by it/)
+
+    // Nor is one whose stored usage is not the one the seller signed.
+    const tampered = await signed('2', inflating)
+    tampered.sessions[0]!.calls[3]!.usage!.totalInput -= 1_500
+    const refusedUsage = await prepare(directory, first, 'tampered', [{ ...fixture('2', 'DIFF'), reference, billing: tampered }])
+    assert.deepEqual(refusedUsage.prepared.audits.flatMap((entry) => entry.results), [])
+    assert.match(refusedUsage.prepared.excluded.map((entry) => entry.reason).join('\n'), /invalid audit evidence: .*billing check session g1 call 4: its usage is not the one in its signed response/)
   } finally {
     await rm(directory, { recursive: true, force: true })
   }

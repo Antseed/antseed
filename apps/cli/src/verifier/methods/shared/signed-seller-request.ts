@@ -25,6 +25,14 @@ export interface SignedSellerRequestV1 {
   failureReason: string | null
 }
 
+/** The buyer proxy paths a verifier probe is posted to: the three inference APIs the verifier speaks natively. */
+export type VerifierProbePath = '/v1/chat/completions' | '/v1/messages' | '/v1/responses'
+
+export const VERIFIER_PROBE_PATHS: readonly VerifierProbePath[] = Object.freeze(['/v1/chat/completions', '/v1/messages', '/v1/responses'] as const)
+
+/** The headers every probe sends itself; none is ever taken from `extraHeaders`. */
+const MANDATORY_HEADERS: ReadonlySet<string> = new Set(['content-type', 'x-antseed-pin-peer', 'x-antseed-request-id', 'x-antseed-capture-response-auth-preimages'])
+
 export interface SignedSellerRequestInput {
   proxyBaseUrl: string
   peerId: string
@@ -45,6 +53,14 @@ export interface SignedSellerRequestInput {
    * by default a timer.
    */
   wait?: (ms: number, signal: AbortSignal | undefined) => Promise<void>
+  /** The buyer proxy path the request is posted to (one of `VERIFIER_PROBE_PATHS`); `/v1/chat/completions` when absent. */
+  path?: VerifierProbePath
+  /**
+   * Headers sent beside the mandatory ones, e.g. `anthropic-version` or a spend attribution tag. A mandatory header
+   * (`content-type`, `x-antseed-pin-peer`, `x-antseed-request-id`, `x-antseed-capture-response-auth-preimages`) is never
+   * taken from here, in any letter case.
+   */
+  extraHeaders?: Readonly<Record<string, string>>
 }
 
 /** Times one request is sent before it counts as failed: the pre-check's and the output checks' alike. */
@@ -107,6 +123,14 @@ export async function sendSignedRequest<SellerRequest extends SignedSellerReques
   hooks: SignedRequestHooks<SellerRequest> = {},
 ): Promise<SellerRequest> {
   const timeoutMs = Math.min(input.requestTimeoutMs ?? SIGNED_REQUEST_TIMEOUT_MS, SIGNED_REQUEST_TIMEOUT_MS)
+  const path = input.path ?? '/v1/chat/completions'
+  // A path outside the three probe paths is never sent: nothing else is read back from the signed bytes.
+  if (!VERIFIER_PROBE_PATHS.includes(path)) {
+    record.failureReason = `the verifier does not probe the path ${String(path).slice(0, 64)}`
+    return record
+  }
+  const url = `${input.proxyBaseUrl.replace(/\/$/, '')}${path}`
+  const extraHeaders = optionalHeaders(input.extraHeaders)
   // Set by a try answered 429 or 5xx: how long to wait before the next one.
   let waitMs = 0
   for (let attempt = 1; attempt <= SIGNED_REQUEST_TRIES; attempt += 1) {
@@ -135,9 +159,11 @@ export async function sendSignedRequest<SellerRequest extends SignedSellerReques
         const live = input.clock?.start()
         out = input.clock !== undefined
         const signals = [AbortSignal.timeout(timeoutMs), ...(live ? [live] : []), ...(input.signal ? [input.signal] : [])]
-        const answer = await (input.fetchFn ?? fetch)(`${input.proxyBaseUrl.replace(/\/$/, '')}/v1/chat/completions`, {
+        const answer = await (input.fetchFn ?? fetch)(url, {
           method: 'POST',
           headers: {
+            // First, so no mandatory header below can be replaced by one of them.
+            ...extraHeaders,
             'content-type': 'application/json',
             'x-antseed-pin-peer': input.peerId,
             'x-antseed-request-id': requestId,
@@ -203,7 +229,10 @@ export async function sendSignedRequest<SellerRequest extends SignedSellerReques
   return record
 }
 
-/** Sends `body` to `/v1/chat/completions` of the buyer proxy; any verified signed answer is enough. Never rejects. */
+/**
+ * Sends `body` to the input's path of the buyer proxy (`/v1/chat/completions` by default); any verified signed answer is
+ * enough. Never rejects.
+ */
 export async function askSellerSigned(
   input: SignedSellerRequestInput,
   body: Record<string, unknown>,
@@ -263,6 +292,17 @@ export function assertRequestIdentities(
   if (requests.some((request) => request.responseAuth?.requestId && !request.requestIds.includes(request.responseAuth.requestId))) {
     throw new Error(messages.authenticatedNotAttempt)
   }
+}
+
+/** The extra headers of a request, lower-cased, without any mandatory header or a value that is not a string. */
+function optionalHeaders(extra: Readonly<Record<string, string>> | undefined): Record<string, string> {
+  const headers: Record<string, string> = {}
+  for (const [name, value] of Object.entries(extra ?? {})) {
+    const key = name.toLowerCase()
+    if (typeof value !== 'string' || MANDATORY_HEADERS.has(key)) continue
+    headers[key] = value
+  }
+  return headers
 }
 
 function withoutPreimages<T extends { requestPreimage?: unknown; responsePreimage?: unknown }>(

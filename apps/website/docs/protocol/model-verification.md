@@ -53,7 +53,7 @@ Fingerprinting (KBF)**.
 | Verdict | Meaning |
 |---|---|
 | **SAME** | No evidence of substitution: the seller misses about as often as the genuine model does. This is strong evidence, not proof, that it is the advertised model. |
-| **DIFF** | Significantly more misses than the genuine model makes. The seller very likely serves a different model. |
+| **DIFF** | Significantly more misses than the genuine model makes: the seller very likely serves a different model. An audit is also DIFF when another check that counts flags the seller: its input tokens are counted by another tokenizer, it bills more input or output tokens than the model counts or wrote, or it bills an agent conversation beyond what was sent and delivered, or reports cache use no cache can produce. See [How audits run](/docs/verify/audits). |
 | **UNDETERMINED** | Too few usable answers to decide either way: fewer than half the questions were answered (errors, timeouts, empty or unreadable answers), or a seller looked different but answered fewer than 80% of the questions. A seller that refuses `temperature` is not `UNDETERMINED` for that reason: it is asked again without the field and judged on those answers, and the audit's evidence records the dropped field (`omittedSamplingFields`). A seller that only accepts another `temperature` value is not audited. |
 
 A missing or unreadable answer is left out of the score, not counted as wrong, so a

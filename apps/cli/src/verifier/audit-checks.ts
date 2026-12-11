@@ -374,6 +374,9 @@ export function checkLabel(check: AuditCheckId): string {
  * - `tokens`: the tokenizer pre-check found a mismatch.
  * - `output-cap`: the cap check flagged (`output-cap.ts`).
  * - `output-echo`, `output-offset`: the echo check flagged a growth or a fixed amount (`output-echo.ts`).
+ * - `input-overhead`: the input overhead check found inflated input (`input-overhead.ts`).
+ * - `billing`: the billing check flagged a multi-turn conversation billed beyond what was sent and delivered, or
+ *   cache usage no cache can produce (`billing.ts`). Its cache recognition and its payment report never flag.
  * - `kbf`: questions were asked and the questions' verdict (after any close-call extra sets, which is
  *   what `kbfVerdict` must be) is DIFF.
  *
