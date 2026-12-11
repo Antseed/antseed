@@ -16,7 +16,18 @@ This project uses selective package publishing. Each release entry lists the pub
 
 - Buyer proxy (CLI, gateway, desktop): the buyer proxy now drops a seller's own copies of the pricing, usage and peer headers it sets on a response, whatever their case, before it adds its own. For an offer without a cached-input price, the seller's own cached-input price header used to reach the client, which then read a rate the offer never set; the header is now absent for such an offer.
 
-## 2026-12-11 — CLI 0.1.279, Node 0.2.204
+## 2026-12-12 — provider-colony-pool 0.1.1
+
+### Packages
+
+- `@antseed/provider-colony-pool@0.1.1`
+
+### Fixed
+
+- Colony pools (`@antseed/provider-colony-pool`): the earnings estimate workers see now takes the live protocol fee. With `COLONY_POOL_RPC_URL`, the pool reads `PLATFORM_FEE_BPS` from the Channels contract its pool contract's registry names, alongside the operator fee, and refreshes both every 10 minutes; `COLONY_POOL_PROTOCOL_FEE_BPS` is then refused. Without it, `COLONY_POOL_PROTOCOL_FEE_BPS` defaults to 400 (Base mainnet's 4%) instead of 200. Docs: the Local AI guides no longer state a 2% protocol fee (it is currently 4% on Base mainnet, set in the Channels contract), list `COLONY_POOL_PROTOCOL_FEE_BPS`, and correct other facts against the code and the live contracts.
+- Antseed Colony opens its window by itself when it has no model to run yet (also when started with a pool address) and when you open the app again, so the model picker is never hidden behind the menu bar, and shows download progress while a model downloads.
+
+## 2026-12-11 — CLI 0.1.279, Node 0.2.204, Desktop 0.2.111
 
 ### Packages
 
@@ -46,6 +57,10 @@ This project uses selective package publishing. Each release entry lists the pub
 - `@antseed/provider-typesafe@0.1.21`
 - `@antseed/provider-venice-video@0.1.37`
 - `@antseed/web-sdk@0.1.59`
+
+### Desktop
+
+- `@antseed/desktop@0.2.111`
 
 ### Added
 
@@ -108,6 +123,7 @@ This project uses selective package publishing. Each release entry lists the pub
 
 ### Fixed
 
+- Website: the `/vs/openrouter/` page says Antseed is funded by card or USDC, in its description, first screen and payments row, and no longer lists a credit-card account as a reason to pick OpenRouter.
 - Buyer proxy (`@antseed/api-adapter`, CLI, gateway, desktop): a streamed answer that is translated for the client, or adapted by the AI VPN's system proxy, is read with an optional space after each SSE field's colon (`data:{...}` and `data: {...}` are the same line), CRLF or LF line endings (including CRLF split across chunks), and colonless fields as empty values. The system proxy also keeps a character whose bytes arrive in two network chunks, which it used to garble.
 - Buyer proxy (`@antseed/api-adapter`, CLI, gateway, desktop): instructions sent as messages stay instructions when a request is translated for a seller that speaks another protocol. A Chat Completions `developer` message was dropped, and a Responses input item with role `developer` or `system` became a user turn. Both now join the seller's system prompt, after `instructions` and in the order sent, wherever they sit among the turns. Instructions that end a request after an assistant turn, or make up all of it, stay at the end as a user turn, since they are what the model answers.
 - Verifier (`@antseed/antseed-verifier`): raise the minimum `@phala/dcap-qvl` version to `0.5.4` to fix [GHSA-hm75-537v-xx2c](https://github.com/Phala-Network/dcap-qvl/security/advisories/GHSA-hm75-537v-xx2c) in TDX quote verification.

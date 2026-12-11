@@ -12,9 +12,49 @@ struct PoolStats: Equatable {
     var connectedSecondsLast7Days = 0
 }
 
+/// A model download's progress: the bytes on disk so far and, once known, how many in all.
+struct DownloadProgress: Equatable, Sendable {
+    var done: UInt64
+    var total: UInt64?
+
+    var fraction: Double? {
+        guard let total, total > 0 else { return nil }
+        return min(Double(done) / Double(total), 1)
+    }
+
+    /// e.g. "Downloading model · 23.4 of 110.2 GB (21%)".
+    var label: String {
+        amount.map { "Downloading model · \($0)" } ?? "Downloading model"
+    }
+
+    /// e.g. "23.4 of 110.2 GB (21%)"; nil before anything is on disk and the total is known.
+    var amount: String? {
+        if let total, let fraction {
+            return "\(Self.gigabytes(min(done, total))) of \(Self.gigabytes(total)) GB (\(Int(fraction * 100))%)"
+        }
+        return done > 0 ? "\(Self.gigabytes(done)) GB" : nil
+    }
+
+    /// The engine's own count (`reported`, whose total covers the weights) or the blocks its files take
+    /// on disk, whichever is further along.
+    static func combined(reported: DownloadProgress?, onDisk: UInt64) -> DownloadProgress {
+        DownloadProgress(done: max(reported?.done ?? 0, onDisk), total: reported?.total)
+    }
+
+    /// `progress` with the checkpoint's full size from the Hugging Face API, when read, as its total.
+    func withTotal(_ total: UInt64?) -> DownloadProgress {
+        DownloadProgress(done: done, total: total ?? self.total)
+    }
+
+    private static func gigabytes(_ bytes: UInt64) -> String {
+        String(format: "%.1f", locale: Locale(identifier: "en_US_POSIX"), Double(bytes) / 1e9)
+    }
+}
+
 enum WorkerStatus: Equatable {
     case starting
-    case loadingModel(Double)
+    /// Downloading (with its progress), then loading the model into the engine (nil).
+    case loadingModel(DownloadProgress?)
     case needsPool
     case choosingModel
     case connecting
@@ -25,7 +65,7 @@ enum WorkerStatus: Equatable {
     var label: String {
         switch self {
         case .starting: "Starting"
-        case .loadingModel(let p): p > 0 && p < 1 ? "Downloading model \(Int(p * 100))%" : "Loading model"
+        case .loadingModel(let download): download?.label ?? "Loading model"
         case .needsPool: "Enter a pool to join"
         case .choosingModel: "Choose a model to run"
         case .connecting: "Connecting to pool"
@@ -59,6 +99,19 @@ enum WorkerStatus: Equatable {
         if let loadError { return .failed(loadError) }
         return current
     }
+
+    /// Whether the window opens at launch: nothing set up yet (no pool), or no model to run yet, even when
+    /// the pool came on the command line. The app has no Dock icon, so the model picker would stay hidden
+    /// behind the menu bar. A Mac launched with its model (`--model`, a host run headless) starts quietly.
+    static func opensWindowAtLaunch(poolURL: URL?, choice: ModelChoice?) -> Bool {
+        poolURL == nil || choice == nil
+    }
+
+    /// Whether the window opens by itself as the status changes from `old` to `self`: when the owner has a
+    /// model to pick (`choosingModel`), unless the model came on the command line.
+    func asksOwner(after old: WorkerStatus, modelFromCommandLine: Bool) -> Bool {
+        !modelFromCommandLine && self == .choosingModel && old != .choosingModel
+    }
 }
 
 /// How a model load ended.
@@ -78,8 +131,19 @@ enum ModelLoad: Equatable {
 @MainActor
 final class WorkerController: ObservableObject {
     @Published private(set) var status: WorkerStatus = .starting {
-        didSet { if oldValue != status { mac.refreshAwake() } }
+        didSet {
+            guard oldValue != status else { return }
+            mac.refreshAwake()
+            // Once per pick: a reconnect asks again only after the owner chose (choose()).
+            if !askedForModel, status.asksOwner(after: oldValue, modelFromCommandLine: config.modelFromCommandLine) {
+                askedForModel = true
+                onNeedsOwner?()
+            }
+        }
     }
+    /// Opens the window: the owner has a model to pick, or the chosen one failed to load (set by the app).
+    var onNeedsOwner: (() -> Void)?
+    private var askedForModel = false
     /// Automatic updates (release builds only).
     let updates = Updates()
     /// Start at login and staying awake while sharing.
@@ -104,7 +168,12 @@ final class WorkerController: ObservableObject {
     @Published private(set) var choice: ModelChoice?
     /// Why the chosen model failed to load (download or engine start), shown again once the pool's
     /// welcome arrives; nil while it loads or once it loaded.
-    @Published private(set) var modelLoadError: String?
+    @Published private(set) var modelLoadError: String? {
+        didSet {
+            // The picker and Retry are in the window: open it when a load fails (not for a host's --model).
+            if oldValue == nil, modelLoadError != nil, !config.modelFromCommandLine { onNeedsOwner?() }
+        }
+    }
     /// The chosen model failed to load: the owner may try it again, or pick another.
     var modelLoadFailed: Bool { modelLoadError != nil }
     /// The chosen model is loaded and its engine runs.
@@ -336,11 +405,15 @@ final class WorkerController: ObservableObject {
         model = local
         checkpoint = nil
         modelLoadError = nil
-        status = .loadingModel(0)
+        status = .loadingModel(nil)
         log("loading \(choice.model) with TensorFold…")
         do {
             let loaded = try await local.load { progress in
-                Task { @MainActor in self.status = .loadingModel(progress) }
+                Task { @MainActor in
+                    // A late report from a load that ended or was replaced changes nothing.
+                    guard self.model === local, case .loadingModel = self.status else { return }
+                    self.status = .loadingModel(progress?.withTotal(self.modelSizes[choice.model]))
+                }
             }
             guard model === local, !Task.isCancelled else {
                 // Another pick replaced it meanwhile: stop the engine this load started.
@@ -374,6 +447,7 @@ final class WorkerController: ObservableObject {
         }
         log("owner chose \(offer.service) on \(offer.model)")
         choice = offer
+        askedForModel = false
         folderError = nil
         // Stop serving the old model while the new one loads.
         disconnect()

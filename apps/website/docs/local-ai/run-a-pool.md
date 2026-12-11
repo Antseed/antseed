@@ -37,7 +37,7 @@ Then, as the contract's owner:
 
 - `registerAgent(agentURI)` mints the pool its own ERC-8004 agent, and `registerSeller(agentId)` binds it. ANTS staked for that agent makes the pool eligible for channels and emissions.
 - While ANTS transfers are still closed, the token lets only addresses its owner whitelists send ANTS, and that includes your pool. Emissions still reach the pool and every worker's share, and your fee's share, is recorded there. Claims of them wait until transfers open (or the pool is whitelisted) and fail with `AntsNotTransferableYet` until then; `antsTransferable()` tells you which. USDC is never affected.
-- `setOperatorFee(feeBps, recipient)` sets your fee (10% by default, 20% at most), taken after the 2% protocol fee.
+- `setOperatorFee(feeBps, recipient)` sets your fee (10% by default, 20% at most), taken after the protocol fee (currently 4% on Base mainnet, set in the Channels contract).
 - `setRemainderRecipient(recipient)` names who receives the part of a settlement no worker is attributed (requests no worker answered, and rounding). A settlement's unattributed part is first held for the channel, so a buyer can still name the worker of an answer its signed headroom covered: the pool's operator can pay a worker from it with `attributeHeld` and the buyer's signed authorization while the channel is open and for 7 days after it ends. Only an operator can submit it, since a buyer could sign an authorization that credits an address of its own; workers rely on your seller node to do it. Your seller node submits the latest authorization it accepted from the buyer, after the same checks it runs before paying any worker, from its own key, which must stay an operator of the pool. It then gives what is left to the remainder recipient with `releaseHeld` once those 7 days have passed. When the 7 days start depends on how the channel ended. For a channel closed through the pool, they start at the close. For one that ended outside it (a buyer withdrew after the channel timed out, say), the contract doesn't know when it ended: the first `releaseHeld` only starts the 7 days, and moves nothing. A second call releases after them. `heldReleaseAt(channelId)` shows when, and reads 0 until the 7 days have started. Your seller node makes the first call as soon as it sees the channel end and the second at that time. To release by hand, make both calls the same way.
 
 Workers compare the pool contract's code with the genuine Antseed Colony pool's published for the network, and show a contract built from other code as an **Unverified pool**. They keep serving it, but count no payment its contract reports, so each buyer channel gets only the few answers a buyer may run ahead of payment.
@@ -73,8 +73,9 @@ Workers then join with `--pool wss://<your host>:8790`. Serve `wss://` directly 
 | `COLONY_POOL_PORT` / `COLONY_POOL_HOST` | `8790` / `0.0.0.0` | Where workers connect |
 | `COLONY_POOL_TLS_CERT`, `COLONY_POOL_TLS_KEY` | none | PEM files to serve `wss://` directly |
 | `COLONY_POOL_ID` | `antseed-pool` | Name workers sign into their join message |
-| `COLONY_POOL_RPC_URL` | none | Reads the contract's operator fee (every 10 minutes), so the earnings workers see match what it pays |
+| `COLONY_POOL_RPC_URL` | none | Reads the contract's operator fee and the Channels contract's protocol fee (every 10 minutes), so the earnings workers see match what it pays |
 | `COLONY_POOL_WORKER_SHARE_BPS` | `9000` | Only when the seller address is your own: the share of each paid request credited to workers |
+| `COLONY_POOL_PROTOCOL_FEE_BPS` | `400` | Only without `COLONY_POOL_RPC_URL`: the protocol fee, in basis points, taken out of the earnings workers see (`400` is Base mainnet's 4%) |
 | `COLONY_POOL_ALLOW_FREE` | `false` | Let a service priced at zero be served for free. Its workers earn nothing for it |
 | `COLONY_POOL_ALLOWED_WORKERS` | anyone | Worker addresses allowed to join |
 | `COLONY_POOL_WORKER_PRIORITY` | `1` each | Ranking weights, `0xaddress=weight,…`; `2` doubles a worker's score, `0` never routes to it |
@@ -131,7 +132,7 @@ Buyers reach your pool like any seller, so their trust floor applies: by default
 
 The pool sends each buyer its best-ranked workers with a free slot: operator weight × reliability × decode speed relative to the fastest worker on that model, divided by 1 + load. Buyers ask again every 2 minutes, so a Mac that joins later gets work too. When a buyer's workers are all busy, its request waits for a free slot, up to 15 seconds. A worker that fails a request is benched for 30 seconds, doubling up to 10 minutes, until it answers again. Ranks survive reconnects and restarts, so a flaky Mac can't reset its record by reconnecting.
 
-The seller dashboard's **Workers** panel lists workers in that order, with status, speed, requests answered over 24 hours and 7 days, median first byte, online time and earnings.
+The seller dashboard's **Workers** panel lists workers in that order, with status, the share of requests answered over 24 hours and 7 days, speed, requests over 7 days, median first byte, online time and estimated earnings.
 
 ## Apple-verified Macs
 
