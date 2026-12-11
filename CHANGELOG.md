@@ -6,7 +6,7 @@ This project uses selective package publishing. Each release entry lists the pub
 
 ## Unreleased
 
-## 2026-12-11 — CLI 0.1.279, Node 0.2.204
+## 2026-12-11 — CLI 0.1.279, Node 0.2.204, Desktop 0.2.111
 
 ### Packages
 
@@ -36,6 +36,10 @@ This project uses selective package publishing. Each release entry lists the pub
 - `@antseed/provider-typesafe@0.1.21`
 - `@antseed/provider-venice-video@0.1.37`
 - `@antseed/web-sdk@0.1.59`
+
+### Desktop
+
+- `@antseed/desktop@0.2.111`
 
 ### Added
 
