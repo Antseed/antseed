@@ -162,6 +162,11 @@ export class SellerSessionTracker {
     service?: string;
     /** Why the request failed, when the status code does not carry it (the provider call threw). */
     error?: string;
+    /**
+     * What a request billed per call, never by tokens (a data call): it is metered with no tokens,
+     * and its receipt costs this charge.
+     */
+    perRequestCostUsdc?: bigint;
   }): Promise<void> {
     const { buyerPeerId, providerName, pricing: providerPricingUsdPerMillion, request, statusCode, latencyMs, inputBytes, outputBytes, responseBody } = input;
     const sellerPeerId = this._identity.peerId;
@@ -169,7 +174,11 @@ export class SellerSessionTracker {
 
     const providerUsage = input.providerUsage ?? parseResponseUsage(responseBody);
     let tokens: TokenCount;
-    if (providerUsage.inputTokens > 0 || providerUsage.outputTokens > 0) {
+    const perRequestCostUsdc = input.perRequestCostUsdc;
+    if (perRequestCostUsdc !== undefined) {
+      tokens = { inputTokens: 0, outputTokens: 0, totalTokens: 0, method: 'provider-usage', confidence: 'high' };
+      debugLog(`[SessionTracker] Metering: billed per call, cost=${perRequestCostUsdc}, no tokens counted`);
+    } else if (providerUsage.inputTokens > 0 || providerUsage.outputTokens > 0) {
       const totalTokens = providerUsage.inputTokens + providerUsage.outputTokens;
       tokens = {
         inputTokens: providerUsage.inputTokens,
@@ -247,6 +256,8 @@ export class SellerSessionTracker {
         buyerPeerId,
         event.tokens,
         unitPriceCentsPerThousandTokens,
+        // USDC has 6 decimals: a cent is 10,000 base units.
+        perRequestCostUsdc !== undefined ? Number(perRequestCostUsdc) / 10_000 : undefined,
       );
       try {
         metering.insertReceipt(receipt);

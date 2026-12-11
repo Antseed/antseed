@@ -113,3 +113,38 @@ describe('seller receipt for a request without a usage report', () => {
     expect(receipt.tokens.inputTokens).toBeLessThan(20_000);
   });
 });
+
+describe('seller receipt for a data call', () => {
+  async function record(perRequestCostUsdc: bigint) {
+    const receipts: UsageReceipt[] = [];
+    const tracker = track(receipts);
+    const responseBody = new TextEncoder().encode(JSON.stringify({ flights: Array.from({ length: 500 }, (_, id) => ({ id })) }));
+    await tracker.recordMetering({
+      buyerPeerId: 'buyer',
+      providerName: 'api402',
+      // Token prices the call never pays.
+      pricing: { inputUsdPerMillion: 100, outputUsdPerMillion: 100 },
+      request: { requestId: 'r1', method: 'POST', path: '/v1/data/flights/search', headers: {}, body: new TextEncoder().encode('{"from":"TLV"}') },
+      statusCode: 200,
+      latencyMs: 10,
+      inputBytes: 14,
+      outputBytes: responseBody.length,
+      responseBody,
+      perRequestCostUsdc,
+    });
+    tracker.clearTimers();
+    expect(receipts).toHaveLength(1);
+    return receipts[0]!;
+  }
+
+  it('counts no tokens and costs the call its charge', async () => {
+    // $0.05 a call.
+    const paid = await record(50_000n);
+    expect(paid.tokens.totalTokens).toBe(0);
+    expect(paid.costCents).toBe(5);
+    // A call served free costs nothing, however large its answer.
+    const free = await record(0n);
+    expect(free.tokens.totalTokens).toBe(0);
+    expect(free.costCents).toBe(0);
+  });
+});

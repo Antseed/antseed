@@ -1120,6 +1120,8 @@ export class SellerRequestHandler {
       let responseUsage: import('./utils/response-usage.js').ResponseUsage = { inputTokens: 0, outputTokens: 0, freshInputTokens: 0, cachedInputTokens: 0 };
       let billingUsageReport: UnitBillingUsageReportV1 | null = null;
       let unitCostUsdc = 0n;
+      /** The node's own refusal of a data answer it could not relay (`isDataResponseRefusal`). */
+      let dataRefusal = false;
       // Hold the channel open for the whole billable span — provider call,
       // spend recording, and NeedAuth — so a buyer-requested close can't land
       // between serving the request and claiming its cost. The channel is fixed
@@ -1212,7 +1214,7 @@ export class SellerRequestHandler {
           // The node's own refusal of an answer it could not relay (too large, corrupt) is not the
           // API's: it carries no mark, and says nothing of the API's health a buyer could not cause.
           const dataCall = dataRoute !== null;
-          const dataRefusal = dataCall && isDataResponseRefusal(response);
+          dataRefusal = dataCall && isDataResponseRefusal(response);
           if (dataCall && !dataRefusal) response = { ...response, headers: markDataProviderResponse(response.headers) };
           const upstreamError = statusCode >= 400 ? new TextDecoder().decode(upstreamBody.slice(0, 2_000)) : '';
           // A data API's 4xx says nothing the node can act on about the seller's account or health:
@@ -1359,7 +1361,10 @@ export class SellerRequestHandler {
         const finishedAt = Date.now();
         const latencyMs = finishedAt - startTime;
         // Video jobs are polled and downloaded on their own schedule: their timing says nothing about the model.
-        if (!videoRoute && requestedModel !== 'unknown') {
+        // A data API's 4xx and the node's refusal of a data answer are excluded too: neither says the
+        // API failed (a buyer can ask for a missing record, or an answer too large to relay).
+        const dataOutcomeUnjudged = dataRoute !== null && (dataRefusal || (statusCode >= 400 && statusCode < 500));
+        if (!videoRoute && requestedModel !== 'unknown' && !dataOutcomeUnjudged) {
           streamOutcome.finish(finishedAt);
           const { firstTokenAt } = streamOutcome;
           this._deps.servicePerformance?.record(provider.name, requestedModel, {
@@ -1383,6 +1388,8 @@ export class SellerRequestHandler {
             providerUsage: responseUsage,
             ...(requestedModel !== 'unknown' ? { service: requestedModel } : {}),
             ...(failureMessage ? { error: failureMessage } : {}),
+            // A data call is billed per call, never by tokens.
+            ...(dataRoute ? { perRequestCostUsdc: coveredByAllowance ? 0n : unitCostUsdc } : {}),
           });
         }
 
