@@ -164,8 +164,8 @@ const WORKER_COLUMNS: DataTableColumn<SellerWorker>[] = [
   { key: 'speed', header: 'Speed', align: 'right', render: (row) => (row.tokensPerSecond === null ? '—' : `${formatNumber(Math.round(row.tokensPerSecond))} tok/s`), sortValue: (row) => row.tokensPerSecond ?? 0 },
   { key: 'requests', header: 'Requests (7d)', align: 'right', render: (row) => formatNumber(row.requestsWeek), sortValue: (row) => row.requestsWeek },
   { key: 'online', header: 'Online (7d)', align: 'right', optional: true, render: (row) => `${formatNumber(Math.round(row.onlineHoursWeek))} h`, sortValue: (row) => row.onlineHoursWeek },
-  { key: 'earned', header: 'Earned (7d)', align: 'right', render: (row) => formatUsd(row.earnedWeekUsdc), sortValue: (row) => row.earnedWeekUsdc },
-  { key: 'total', header: 'Earned total', align: 'right', secondary: true, render: (row) => formatUsd(row.earnedTotalUsdc), sortValue: (row) => row.earnedTotalUsdc },
+  { key: 'earned', header: 'Est. earned (7d)', align: 'right', render: (row) => formatUsd(row.earnedWeekUsdc), sortValue: (row) => row.earnedWeekUsdc },
+  { key: 'total', header: 'Est. earned total', align: 'right', secondary: true, render: (row) => formatUsd(row.earnedTotalUsdc), sortValue: (row) => row.earnedTotalUsdc },
 ]
 
 /**
@@ -177,7 +177,7 @@ function WorkersPanel() {
   const workers = useSellerWorkers()
   if (!workers.data?.available) return null
   return (
-    <Panel title="Workers" description="Macs serving this seller's colony pool. Rank shows standing across models, based on reliability, speed, and your priority weights. Actual routing also depends on the requested model and current load. Earnings are each worker's share after the protocol fee and your pool's cut; the pool contract pays them at settlement." flush>
+    <Panel title="Workers" description="Macs serving this seller's colony pool. Rank shows standing across models, based on reliability, speed, and your priority weights. Actual routing also depends on the requested model and current load. Earnings are estimates from requests this seller metered locally: each worker's share after the protocol fee and your pool's cut. They are not on-chain credits or claimable balances; what the pool contract pays depends on what buyers authorize and settle." flush>
       <DataTable<SellerWorker> label="Workers" rows={workers.data.workers} rowKey={(row) => row.address}
         empty={<EmptyState title="No workers yet" body="Workers appear here once a Mac joins the pool." />}
         columns={WORKER_COLUMNS} />
