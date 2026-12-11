@@ -23,6 +23,8 @@ export const COLONY_POOL_ABI = [
   'function claimEpochEmissions(uint256[] epochs) external',
   'function claimEpochEmissionsFrom(address emissions, uint256[] epochs) external',
   'function emissionsSource(address emissions) external view returns (bool)',
+  'function emissionsSourceCount() external view returns (uint256)',
+  'function emissionsSourceAt(uint256 index) external view returns (address)',
   'function unpulledEpochCount() external view returns (uint256)',
   'function unpulledEpochAt(uint256 index) external view returns (address source, uint256 epoch)',
   'function epochUnpulled(address source, uint256 epoch) external view returns (bool)',

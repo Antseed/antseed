@@ -1406,6 +1406,34 @@ contract AntseedColonyPoolTest is Test {
         assertGt(ants.balanceOf(workerA), 0);
     }
 
+    /// An epoch an earlier source rewarded stays findable once its pull
+    /// unlists it: the pool lists every source it settled under, once each
+    /// and oldest first, so a reader scans below each one's clock.
+    function test_emissionsSources_keepAPulledEarlierEpochFindable() public {
+        bytes32 ch = _reserve(bytes32(uint256(56)), 100e6);
+        _settle(ch, 10e6, _e1(workerA, 10e6));
+        MockLegacySource legacy = new MockLegacySource(address(ants), 100 ether);
+        deal(address(ants), address(legacy), 100 ether);
+        ants.setTransferWhitelist(address(legacy), true);
+        antseedRegistry.setEmissions(address(legacy));
+        uint256 e7 = legacy.currentEpoch();
+        _settle(ch, 50e6, _e1(workerA, 50e6));
+        antseedRegistry.setEmissions(address(emissions));
+        _settle(ch, 70e6, _e1(workerA, 70e6));
+        legacy.advance();
+
+        assertEq(pool.emissionsSourceCount(), 2);
+        assertEq(pool.emissionsSourceAt(0), address(emissions));
+        assertEq(pool.emissionsSourceAt(1), address(legacy));
+        assertGt(e7, emissions.currentEpoch());
+
+        pool.claimEpochEmissionsFrom(address(legacy), _epochs1(e7));
+        assertFalse(pool.epochUnpulled(address(legacy), e7));
+        assertEq(pool.emissionsSourceCount(), 2);
+        assertGt(legacy.currentEpoch(), e7);
+        assertGt(pool.pendingAnts(workerA, _epochs1(e7)), 0);
+    }
+
     // ─── Agent custody ──────────────────────────────────────────────
 
     function test_refusesNftsFromAnyContractButTheIdentityRegistry() public {

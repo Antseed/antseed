@@ -248,6 +248,10 @@ contract AntseedColonyPool is AntseedSellerDelegation {
     ///         (`claimEpochEmissionsFrom`), so an epoch earned before the
     ///         registry switched emissions contracts can still be pulled.
     mapping(address => bool) public emissionsSource;
+    /// @dev Every `emissionsSource`, in the order the pool first settled
+    ///      under it: an epoch it earned in stays findable after its pull
+    ///      unlists it, below that source's own clock.
+    address[] internal _sources;
 
     /// @dev An epoch the pool credited weight in, under the emissions source
     ///      the registry named when it did.
@@ -780,6 +784,18 @@ contract AntseedColonyPool is AntseedSellerDelegation {
         return (entry.source, entry.epoch);
     }
 
+    /// @notice How many emissions contracts the pool settled under
+    ///         (`emissionsSource`). Every epoch it earned weight in is before
+    ///         the current epoch of one of them, pulled or not.
+    function emissionsSourceCount() external view returns (uint256) {
+        return _sources.length;
+    }
+
+    /// @notice The `index`th emissions contract the pool settled under, oldest first.
+    function emissionsSourceAt(uint256 index) external view returns (address) {
+        return _sources[index];
+    }
+
     /// @notice Whether the pool credited weight in `epoch` under `source` and
     ///         has not pulled its emissions from there yet.
     function epochUnpulled(address source, uint256 epoch) external view returns (bool) {
@@ -918,6 +934,7 @@ contract AntseedColonyPool is AntseedSellerDelegation {
         emissions = registry.emissions();
         if (emissions == address(0) || emissionsSource[emissions]) return emissions;
         emissionsSource[emissions] = true;
+        _sources.push(emissions);
         emit EmissionsSourceRecorded(emissions);
     }
 

@@ -16,8 +16,8 @@ enum GeneratedContractAddresses {
     ]
     /// Runtime code hash of a genuine AntseedColonyPool by EVM chain id; any other contract is an unverified pool.
     static let colonyPoolCodeHashes: [UInt64: String] = [
-        8453: "0xb9f883624226c34087441650e447fe81a1f778d696fcaa5ed820f6655b64fd5a", // base-mainnet
-        84532: "0xf1b8630f06cf5661d620142949e221711a927d7c8d65843ae034980a082d6f11", // base-sepolia
-        31337: "0x142ffbd97d9c9a34be6dd50c5bb6491b20f46474effa0cc1e0931fcf9efabf7f", // base-local
+        8453: "0xb75a0e5efc3e58400470f4a6a5957ed2a28e2aaec1baff90b09f6d3020a41c94", // base-mainnet
+        84532: "0xb9f1e89f6e6e678df6b236497af289bdf9801866da6fab5a3ccf2d5544d4892b", // base-sepolia
+        31337: "0x7b9408eadd251b9bab84f88b76c60bcd8419e886f151219b10907ef714e342b4", // base-local
     ]
 }
