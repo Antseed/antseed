@@ -135,6 +135,19 @@ describe('seller payment manager: worker attribution', () => {
     expect(spm.getAcceptedCumulative(channelId)).toBe(300_000n);
   });
 
+  it('after a restart, still refuses lowering a worker\'s credit but lets a channel held from before name any worker', async () => {
+    spm.recordWorkerAnswer(channelId, WORKER_A);
+    const credited = await signAt(200_000n, [{ worker: WORKER_A, cumulativeAmount: 200_000n }]);
+    expect(await spm.handleSpendingAuth(buyer.peerId, credited, mux)).toBe('accepted');
+    const restarted = new SellerPaymentManager(ident(), { rpcUrl: 'http://127.0.0.1:8545', channelsContractAddress: CONTRACT_ADDR, chainId: CHAIN_ID, dataDir: dir }, store, () => mux);
+    vi.spyOn(restarted.channelsClient, 'getSession').mockRejectedValue(new Error('no chain in this test'));
+    // Lowering workerA is refused: the floor is the auth it kept on disk.
+    expect(await restarted.handleSpendingAuth(buyer.peerId, await signAt(300_000n, [{ worker: WORKER_B, cumulativeAmount: 300_000n }], 2n), mux)).toBe('rejected');
+    // An answer from workerB before the restart was never recorded: crediting it is not refused.
+    const both = await signAt(300_000n, [{ worker: WORKER_A, cumulativeAmount: 200_000n }, { worker: WORKER_B, cumulativeAmount: 100_000n }], 2n);
+    expect(await restarted.handleSpendingAuth(buyer.peerId, both, mux)).toBe('accepted');
+  });
+
   it('refuses a signature the Channels contract would revert on', async () => {
     const auth = await signAt(100_000n, []);
     const sig = Signature.from(auth.spendingAuthSig);
