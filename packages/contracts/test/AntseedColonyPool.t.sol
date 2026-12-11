@@ -876,7 +876,8 @@ contract AntseedColonyPoolTest is Test {
         pool.close(ch, 500e6, m, abi.encodePacked(r, s, v));
         assertEq(_paid(ch, workerA), 0);
         assertEq(pool.usdcBalance(workerA), 0);
-        // Nor can the same signature claim the hold afterwards.
+        // Nor can the same signature pay from the hold afterwards.
+        vm.prank(operator);
         vm.expectRevert(AntseedColonyPool.InvalidSignature.selector);
         pool.attributeHeld(ch, 500e6, m, abi.encodePacked(r, s, v));
         _releaseAfterWindow(ch);
@@ -914,8 +915,9 @@ contract AntseedColonyPoolTest is Test {
 
     /// The operator settles the buyer's older headroom auth (no new tail)
     /// instead of the newer one crediting the worker, then closes at the
-    /// settled amount, which needs no signature. The worker, holding the
-    /// buyer's newer auth, still claims its answers from what the channel held.
+    /// settled amount, which needs no signature. Closing releases nothing: the
+    /// seller still pays the newer auth's tail from what the channel held
+    /// during the claim window. The worker cannot submit it itself.
     function test_staleSettleThenCloseAtDefaultHeadroom_workerStillPaid() public {
         bytes32 ch = _reserve(bytes32(uint256(7003)), 10e6);
         uint128 base = 1e6; // $1 already counted and attributed
@@ -936,6 +938,13 @@ contract AntseedColonyPoolTest is Test {
         assertEq(pool.heldReleaseAt(ch), block.timestamp + pool.HELD_CLAIM_WINDOW());
 
         vm.prank(workerA);
+        vm.expectRevert(AntseedSellerDelegation.NotOperator.selector);
+        pool.attributeHeld(ch, base + HEADROOM + 1, aMeta, aSig);
+        // Late in the window, before anyone can release the hold.
+        vm.warp(block.timestamp + pool.HELD_CLAIM_WINDOW() - 1);
+        vm.expectRevert();
+        pool.releaseHeld(ch);
+        vm.prank(operator);
         pool.attributeHeld(ch, base + HEADROOM + 1, aMeta, aSig);
         uint256 owed = (net * 450_000) / HEADROOM;
         assertEq(pool.usdcBalance(workerA) - paidBefore, owed, "worker paid for the headroom answers");
@@ -947,7 +956,7 @@ contract AntseedColonyPoolTest is Test {
     }
 
     /// The same at a large headroom: the honest auth can no longer settle once
-    /// the channel closed, but its tail still claims the hold.
+    /// the channel closed, but the seller still pays its tail from the hold.
     function test_staleSettleThenClose_largeHeadroom_workerStillPaid() public {
         bytes32 ch = _reserve(bytes32(uint256(9001)), 1000e6);
         bytes memory headroomMeta = _meta(500e6, new Entry[](0));
@@ -963,6 +972,7 @@ contract AntseedColonyPoolTest is Test {
         vm.expectRevert();
         pool.close(ch, 500e6 + 1, goodMeta, goodSig);
 
+        vm.prank(operator);
         pool.attributeHeld(ch, 500e6 + 1, goodMeta, goodSig);
         assertEq(pool.usdcBalance(workerA), (net * 400e6) / 500e6);
         _releaseAfterWindow(ch);
@@ -986,6 +996,7 @@ contract AntseedColonyPoolTest is Test {
         pool.releaseHeld(ch);
         assertEq(pool.usdcBalance(remainderSink), 0);
 
+        vm.prank(operator);
         pool.attributeHeld(ch, 500e6 + 1, goodMeta, goodSig);
         assertEq(pool.usdcBalance(workerA), (net * 400e6) / 500e6);
         _releaseAfterWindow(ch);
@@ -1010,7 +1021,7 @@ contract AntseedColonyPoolTest is Test {
 
         vm.prank(operator);
         pool.close(ch, 100e6, "", "");
-        vm.prank(workerA);
+        vm.prank(operator);
         pool.attributeHeld(ch, 100e6, m, sig);
         assertEq(_paid(ch, workerA), 30e6);
         assertEq(pool.usdcBalance(workerA), (net * 30e6) / 100e6);
@@ -1019,13 +1030,14 @@ contract AntseedColonyPoolTest is Test {
         _assertSolvent();
     }
 
-    /// A worker need not wait for the operator: its tail claims the hold while
-    /// the channel is open, and settling that auth later pays nothing twice.
+    /// The seller need not settle to pay a tail: it can pay it from the hold
+    /// while the channel is open, and settling that auth later pays nothing twice.
     function test_attributeHeld_whileOpen_thenSettlingTheSameAuthPaysNothingTwice() public {
         bytes32 ch = _reserve(bytes32(uint256(9006)), 1000e6);
         uint256 net1 = _settle(ch, 500e6, new Entry[](0));
         bytes memory m = _meta(500e6 + 1, _e1(workerA, 100e6));
         bytes memory sig = _signSpend(ch, 500e6 + 1, m);
+        vm.prank(operator);
         pool.attributeHeld(ch, 500e6 + 1, m, sig);
         uint256 paid = (net1 * 100e6) / 500e6;
         assertEq(pool.usdcBalance(workerA), paid);
@@ -1046,6 +1058,7 @@ contract AntseedColonyPoolTest is Test {
         bytes memory full = _meta(100e6, _e1(workerA, 100e6));
         _settleRaw(paidUp, 100e6, full);
         bytes memory fullSig = _signSpend(paidUp, 100e6, full);
+        vm.prank(operator);
         vm.expectRevert(AntseedColonyPool.NothingToClaim.selector);
         pool.attributeHeld(paidUp, 100e6, full, fullSig);
 
@@ -1054,6 +1067,7 @@ contract AntseedColonyPoolTest is Test {
         // No tail, or a malformed one.
         bytes memory bare = _head(60e6);
         bytes memory bareSig = _signSpend(ch, 60e6, bare);
+        vm.prank(operator);
         vm.expectRevert(AntseedColonyPool.NothingToClaim.selector);
         pool.attributeHeld(ch, 60e6, bare, bareSig);
         // Signed by anyone but the buyer, or for another amount.
@@ -1061,18 +1075,26 @@ contract AntseedColonyPoolTest is Test {
         (uint8 v, bytes32 r, bytes32 s) = vm.sign(
             OPERATOR_PK, _digest(keccak256(abi.encode(SPENDING_AUTH_TYPEHASH, ch, uint256(60e6), keccak256(m))))
         );
+        vm.prank(operator);
         vm.expectRevert(AntseedColonyPool.InvalidSignature.selector);
         pool.attributeHeld(ch, 60e6, m, abi.encodePacked(r, s, v));
         bytes memory sig = _signSpend(ch, 60e6, m);
+        vm.prank(operator);
         vm.expectRevert(AntseedColonyPool.InvalidSignature.selector);
         pool.attributeHeld(ch, 61e6, m, sig);
         // A made-up channels contract has nothing held under it.
+        vm.prank(operator);
         vm.expectRevert(AntseedColonyPool.NothingToClaim.selector);
         pool.attributeHeldFrom(address(0xBAD), ch, 60e6, m, sig);
+        // Anyone but an operator, even with the buyer's valid auth.
+        vm.expectRevert(AntseedSellerDelegation.NotOperator.selector);
+        pool.attributeHeld(ch, 60e6, m, sig);
 
+        vm.prank(operator);
         pool.attributeHeld(ch, 60e6, m, sig);
         assertEq(_paid(ch, workerA), 20e6);
         // The same tail again pays nothing more.
+        vm.prank(operator);
         vm.expectRevert(AntseedColonyPool.NothingToClaim.selector);
         pool.attributeHeld(ch, 60e6, m, sig);
 
@@ -1082,6 +1104,7 @@ contract AntseedColonyPoolTest is Test {
         _releaseAfterWindow(ch);
         bytes memory late = _meta(70e6, _e1(workerA, 40e6));
         bytes memory lateSig = _signSpend(ch, 70e6, late);
+        vm.prank(operator);
         vm.expectRevert(AntseedColonyPool.NothingToClaim.selector);
         pool.attributeHeld(ch, 70e6, late, lateSig);
         _assertSolvent();
@@ -1093,10 +1116,47 @@ contract AntseedColonyPoolTest is Test {
         bytes memory m = _meta(100e6, _e1(workerA, 50e6));
         bytes memory sig = _signSpend(ch, 100e6, m);
         antseedRegistry.setChannels(address(new AntseedChannels(address(antseedRegistry))));
+        vm.prank(operator);
         vm.expectRevert(AntseedColonyPool.NothingToClaim.selector);
         pool.attributeHeld(ch, 100e6, m, sig);
+        vm.expectRevert(AntseedSellerDelegation.NotOperator.selector);
+        pool.attributeHeldFrom(address(channels), ch, 100e6, m, sig);
+        vm.prank(operator);
         pool.attributeHeldFrom(address(channels), ch, 100e6, m, sig);
         assertEq(pool.usdcBalance(workerA), net / 2);
+        _assertSolvent();
+    }
+
+    /// A buyer cannot take back what its workers earned by signing a tail that
+    /// credits an address of its own and submitting it: only the seller pays
+    /// tails from the hold, and it pays the one its admission accepted.
+    function test_attributeHeld_buyerCannotPayASockpuppetTail() public {
+        bytes32 ch = _reserve(bytes32(uint256(9010)), 1000e6);
+        uint256 net = _settle(ch, 500e6, new Entry[](0));
+        address sockpuppet = address(0x500C);
+        // The tail the seller admitted, and one at the same amount crediting the buyer's own address.
+        bytes memory honest = _meta(500e6, _e1(workerA, 400e6));
+        bytes memory honestSig = _signSpend(ch, 500e6, honest);
+        bytes memory redirect = _meta(500e6, _e1(sockpuppet, 500e6));
+        bytes memory redirectSig = _signSpend(ch, 500e6, redirect);
+
+        vm.prank(buyer);
+        vm.expectRevert(AntseedSellerDelegation.NotOperator.selector);
+        pool.attributeHeld(ch, 500e6, redirect, redirectSig);
+        vm.prank(buyerOperator);
+        vm.expectRevert(AntseedSellerDelegation.NotOperator.selector);
+        pool.attributeHeldFrom(address(channels), ch, 500e6, redirect, redirectSig);
+        vm.prank(sockpuppet);
+        vm.expectRevert(AntseedSellerDelegation.NotOperator.selector);
+        pool.attributeHeld(ch, 500e6, redirect, redirectSig);
+        (uint256 heldGross,) = pool.heldUnattributed(ch);
+        assertEq(heldGross, 500e6, "nothing drawn");
+
+        vm.prank(operator);
+        pool.attributeHeld(ch, 500e6, honest, honestSig);
+        assertEq(pool.usdcBalance(workerA), (net * 400e6) / 500e6);
+        assertEq(pool.usdcBalance(sockpuppet), 0);
+        assertEq(_paid(ch, sockpuppet), 0);
         _assertSolvent();
     }
 
@@ -1898,7 +1958,7 @@ contract AntseedColonyPoolTest is Test {
     }
 
     /// A channel closed at the settled amount, with whatever it held then
-    /// claimed by a late buyer-signed tail and the rest released: every unit
+    /// paid to a late buyer-signed tail by the seller and the rest released: every unit
     /// of net is credited exactly once.
     function testFuzz_lateTailAfterCloseConserves(uint64 settledRaw, uint64 attributedRaw, uint64 lateRaw) public {
         uint128 settled = uint128(bound(settledRaw, 1, 1000e6));
@@ -1912,7 +1972,10 @@ contract AntseedColonyPoolTest is Test {
         bytes memory m = _meta(settled + 1, _e1(workerB, late));
         bytes memory sig = _signSpend(ch, settled + 1, m);
         (uint256 heldGross,) = pool.heldUnattributed(ch);
-        if (heldGross > 0 && late > 0) pool.attributeHeld(ch, settled + 1, m, sig);
+        if (heldGross > 0 && late > 0) {
+            vm.prank(operator);
+            pool.attributeHeld(ch, settled + 1, m, sig);
+        }
         if (heldGross > 0) _releaseAfterWindow(ch);
 
         assertEq(pool.totalUsdcHeld(), 0);

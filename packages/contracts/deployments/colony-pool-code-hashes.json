@@ -6,19 +6,19 @@
       "network": "base-mainnet",
       "chainId": 8453,
       "registry": "0xf33fC901BFa97326379A369401F4490E231B69B0",
-      "runtimeCodeHash": "0x52652d6d7404cbdfb6e7a16190036e9c93ef3b3e6292b9383a48856592a4f789"
+      "runtimeCodeHash": "0x6a4cf461bbee416750f77dd946ef15de4c3c3f7a0bc5e23ecce013dcd4a54cab"
     },
     {
       "network": "base-sepolia",
       "chainId": 84532,
       "registry": "0x81562e904D228Ee05DB473f5c9453F0f0D65ad5A",
-      "runtimeCodeHash": "0xabba3d6353e1b60b9be4b5b4e751ad67f5ce0a85410abe5fef1b7f58446f45a6"
+      "runtimeCodeHash": "0xc29ce600b0e828c1b043193deaa47bebdb9803f63206bccb9687c7b01fd7c393"
     },
     {
       "network": "base-local",
       "chainId": 31337,
       "registry": "0xCf7Ed3AccA5a467e9e704C703E8D87F634fB0Fc9",
-      "runtimeCodeHash": "0xb8ba87fd89e68b8c2acb9162b4c8d8235200ed7532a91aa868502fdc803b0841"
+      "runtimeCodeHash": "0xc1a95dab68c27840b9dcffc3d1aeb056f378baf69db374c3ed02d8eca6ed6f19"
     }
   ]
 }

@@ -77,16 +77,21 @@ interface IAntseedLockedSellerRewards {
  *         `keccak256(metadata)`, or, on `close` and `topUp` at the amount
  *         already settled (which AntseedChannels does not check), when this
  *         contract verifies that signature itself. Any malformation attributes
- *         nothing; tail contents never revert settlement.
+ *         nothing; tail contents never revert settlement. Only an operator
+ *         submits a tail (`settle`, `close`, `topUp`, `attributeHeld`): a
+ *         buyer's signature alone pays no one, so a buyer cannot name workers
+ *         the seller did not admit. Workers rely on the seller to pass their
+ *         tails on.
  *
  *         USDC: a settlement first pays worker attribution from its own
  *         proceeds (`net × workerDelta / delta`), then from earlier held
  *         proceeds if needed. Unattributed proceeds are held for later tails
  *         (a buyer may sign headroom first and name the worker once it
- *         answered). Anyone holding a buyer-signed tail can also draw on what
- *         a channel holds with `attributeHeld`, while it is open and for
- *         `HELD_CLAIM_WINDOW` after it ends, so a tail the operator never
- *         settled is still paid. Leftovers go to `remainderRecipient` when
+ *         answered). An operator can also pay a buyer-signed tail from what a
+ *         channel holds with `attributeHeld`, while it is open and for
+ *         `HELD_CLAIM_WINDOW` after it ends, so a tail it could not settle
+ *         (closed on an older auth, or at the reserve ceiling) is still paid.
+ *         Leftovers go to `remainderRecipient` when
  *         that window has passed (`releaseHeld`), or when holding from more
  *         than `MAX_HELD_CHUNKS` reward epochs evicts the oldest chunk.
  *         Rounding residue with no unattributed units left is credited to it
@@ -129,9 +134,9 @@ contract AntseedColonyPool is AntseedSellerDelegation {
     ///         `remainderRecipient`, so settling, closing and releasing a
     ///         channel cost a bounded amount however long it stays open.
     uint256 public constant MAX_HELD_CHUNKS = 16;
-    /// @notice How long what a channel holds stays claimable by a buyer-signed
-    ///         tail (`attributeHeld`) once the channel has ended, before
-    ///         `releaseHeld` can give it to `remainderRecipient`.
+    /// @notice How long an operator can still pay buyer-signed tails from what a
+    ///         channel holds (`attributeHeld`) once the channel has ended,
+    ///         before `releaseHeld` can give it to `remainderRecipient`.
     uint256 public constant HELD_CLAIM_WINDOW = 7 days;
 
     /// @notice Epoch of a credit made while no emissions epoch could be read
@@ -333,24 +338,25 @@ contract AntseedColonyPool is AntseedSellerDelegation {
         netPayout = super.close(channelId, finalAmount, metadata, buyerSig);
         _attribute(channelId, finalAmount, metadata, buyerSig, netPayout);
         // Closed, but the operator may have closed on an older auth than the
-        // buyer's latest: its tail can still claim what the channel holds.
+        // buyer's latest: it can still pay that tail from what the channel holds.
         _scheduleRelease(channelId, _channelKey(channelId));
     }
 
     /// @notice Pay a buyer-signed worker tail on `channelId` from what the
-    ///         channel holds (settled, not yet attributed). Callable by anyone
-    ///         with the buyer's SpendingAuth, such as the worker it pays: the
-    ///         operator may settle an older auth or close without passing the
-    ///         latest tail on, and at the reserve ceiling no auth can advance.
-    ///         Works while the channel is open and, once it ended, until its
-    ///         hold is released. Draws only on held USDC, so the auth's amount
-    ///         need not be settleable; reverts if it pays nothing.
+    ///         channel holds (settled, not yet attributed). Operator only, like
+    ///         `settle` and `close`: the buyer signs the tail, so the seller
+    ///         submits only tails its own worker admission accepted. For an
+    ///         auth that cannot settle: the operator closed on an older one, or
+    ///         at the reserve ceiling no auth can advance. Works while the
+    ///         channel is open and, once it ended, until its hold is released.
+    ///         Draws only on held USDC, so the auth's amount need not be
+    ///         settleable; reverts if it pays nothing.
     function attributeHeld(
         bytes32 channelId,
         uint128 cumulativeAmount,
         bytes calldata metadata,
         bytes calldata buyerSig
-    ) external nonReentrant {
+    ) external nonReentrant onlyOperator {
         _attributeHeldFrom(address(_channels()), channelId, cumulativeAmount, metadata, buyerSig);
     }
 
@@ -362,7 +368,7 @@ contract AntseedColonyPool is AntseedSellerDelegation {
         uint128 cumulativeAmount,
         bytes calldata metadata,
         bytes calldata buyerSig
-    ) external nonReentrant {
+    ) external nonReentrant onlyOperator {
         _attributeHeldFrom(channelsContract, channelId, cumulativeAmount, metadata, buyerSig);
     }
 
@@ -418,7 +424,7 @@ contract AntseedColonyPool is AntseedSellerDelegation {
         _releaseHeld(channelId, key);
     }
 
-    /// @dev Start the window in which an ended channel's hold stays claimable.
+    /// @dev Start the window in which an operator can still pay tails from an ended channel's hold.
     function _scheduleRelease(bytes32 channelId, bytes32 key) internal {
         if (_held[key].units == 0) return;
         uint256 releaseAt = block.timestamp + HELD_CLAIM_WINDOW;
@@ -731,7 +737,8 @@ contract AntseedColonyPool is AntseedSellerDelegation {
     }
 
     /// @notice When `releaseHeld` may give what `channelId` still holds to the
-    ///         remainder recipient; until then `attributeHeld` can claim it.
+    ///         remainder recipient; until then an operator can pay tails from it
+    ///         (`attributeHeld`).
     ///         0 while the channel is open (or the pool has not seen it end).
     function heldReleaseAt(bytes32 channelId) external view returns (uint256) {
         return _heldReleaseAt[_channelKey(channelId)];
