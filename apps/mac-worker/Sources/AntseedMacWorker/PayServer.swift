@@ -108,15 +108,14 @@ final class PayServer {
             Task { @MainActor in self?.accept(connection) }
         }
         let port: UInt16 = try await withCheckedThrowingContinuation { continuation in
-            var resumed = false
+            let resumed = OnceFlag()
             listener.stateUpdateHandler = { state in
-                guard !resumed else { return }
                 switch state {
                 case .ready:
-                    resumed = true
+                    guard resumed.claim() else { return }
                     continuation.resume(returning: listener.port?.rawValue ?? 0)
                 case .failed(let error):
-                    resumed = true
+                    guard resumed.claim() else { return }
                     listener.cancel()
                     continuation.resume(throwing: PayServerError.failed(error.localizedDescription))
                 default:

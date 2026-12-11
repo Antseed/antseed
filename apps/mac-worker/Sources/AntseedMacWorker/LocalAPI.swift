@@ -136,19 +136,18 @@ final class LocalAPIServer {
         pending = listener
         defer { if pending === listener { pending = nil } }
         try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Void, Error>) in
-            var resumed = false
+            let resumed = OnceFlag()
             listener.stateUpdateHandler = { state in
-                guard !resumed else { return }
                 switch state {
                 case .ready:
-                    resumed = true
+                    guard resumed.claim() else { return }
                     continuation.resume()
                 case .failed(let error), .waiting(let error):
-                    resumed = true
+                    guard resumed.claim() else { return }
                     listener.cancel()
                     continuation.resume(throwing: LocalAPIError.failed("Port \(port) is not available (\(error.localizedDescription))"))
                 case .cancelled:
-                    resumed = true
+                    guard resumed.claim() else { return }
                     continuation.resume(throwing: CancellationError())
                 default:
                     break
@@ -299,5 +298,21 @@ final class LocalAPIServer {
                 if let error { continuation.resume(throwing: error) } else { continuation.resume() }
             })
         }
+    }
+}
+
+/// A flag that is claimed once, from whichever thread gets there first: a listener's state handler
+/// resumes its continuation only on the first claim.
+final class OnceFlag: @unchecked Sendable {
+    private let lock = NSLock()
+    private var claimed = false
+
+    /// true the first time only.
+    func claim() -> Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        if claimed { return false }
+        claimed = true
+        return true
     }
 }
