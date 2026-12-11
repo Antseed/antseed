@@ -118,7 +118,7 @@ function deviceAttestation(kind: Device, subject: DeviceAttestationSubject, ca =
 }
 
 
-function fakePool(opts: { payments?: boolean; bpm?: Record<string, unknown>; failSigning?: boolean; now?: () => number; appleCa?: ReturnType<typeof createTestAppleCa>; deviceNotBefore?: Date; workers?: number; recipients?: number; certSeller?: string; unavailableOnce?: boolean; alwaysUnavailable?: boolean; tamper?: 'ciphertext' | 'usage' | 'cache' | 'seller-cost'; usage?: Record<string, unknown>; attest?: Attest | Attest[]; device?: Device; requireApple?: boolean; streamTamper?: 'no-end' | 'usage' | 'cache' | 'seller-cost' | 'not-sse' | 'padding' | 'start-body'; answerStatus?: number; relabelStatus?: number; certClock?: () => number; maxStreamBufferBytes?: number; failover?: boolean; forgeAnswer?: boolean; noHook?: boolean; assignFails?: boolean; reassignOnce?: boolean; reassign?: boolean; paymentRequiredOnce?: boolean; sellerRefusal?: { status: number; headers: Record<string, string>; body: string }; onPayment?: () => void; onAssign?: () => void; dropAttestation?: boolean; policy?: (workers: string[]) => { allowedWorkers?: string[]; allowedTeamIds?: string[] } } = {}) {
+function fakePool(opts: { payments?: boolean; bpm?: Record<string, unknown>; negotiator?: Record<string, unknown>; failSigning?: boolean; now?: () => number; appleCa?: ReturnType<typeof createTestAppleCa>; deviceNotBefore?: Date; workers?: number; recipients?: number; certSeller?: string; unavailableOnce?: boolean; alwaysUnavailable?: boolean; tamper?: 'ciphertext' | 'usage' | 'cache' | 'seller-cost'; usage?: Record<string, unknown>; attest?: Attest | Attest[]; device?: Device; requireApple?: boolean; streamTamper?: 'no-end' | 'usage' | 'cache' | 'seller-cost' | 'not-sse' | 'padding' | 'start-body'; answerStatus?: number; relabelStatus?: number; certClock?: () => number; maxStreamBufferBytes?: number; failover?: boolean; forgeAnswer?: boolean; noHook?: boolean; assignFails?: boolean; reassignOnce?: boolean; reassign?: boolean; paymentRequiredOnce?: boolean; sellerRefusal?: { status: number; headers: Record<string, string>; body: string }; onPayment?: () => void; onAssign?: () => void; dropAttestation?: boolean; policy?: (workers: string[]) => { allowedWorkers?: string[]; allowedTeamIds?: string[] } } = {}) {
   const workers = Array.from({ length: opts.workers ?? 1 }, () => ({ wallet: Wallet.createRandom(), key: generateWorkerEncryptionKey() }));
   let next = 0;
   let unavailable = opts.unavailableOnce === true;
@@ -261,7 +261,7 @@ function fakePool(opts: { payments?: boolean; bpm?: Record<string, unknown>; fai
   };
   const buyer = Wallet.createRandom();
   const payments = opts.payments || opts.bpm || opts.paymentRequiredOnce
-    ? recordingNegotiator(opts.bpm, opts.paymentRequiredOnce ? { handle402: async () => { opts.onPayment?.(); return { action: 'retry' }; } } : {})
+    ? recordingNegotiator(opts.bpm, { ...opts.negotiator, ...(opts.paymentRequiredOnce ? { handle402: async () => { opts.onPayment?.(); return { action: 'retry' }; } } : {}) })
     : null;
   const handler = new BuyerRequestHandler(opts.maxStreamBufferBytes ? { maxStreamBufferBytes: opts.maxStreamBufferBytes } : {}, {
     localPeerId: buyer.address.slice(2).toLowerCase() as PeerInfo['peerId'],
@@ -410,6 +410,62 @@ describe('buyer requests to colony pools', () => {
     creditable = (assigned) => assigned;
     await pool.handler.sendRequest(peer, chatRequest('c3'));
     expect(pool.assigned.length).toBe(assignments + 1);
+  });
+
+  it('meters a request retried after its channel filled its worker slots at the provider it was routed to', async () => {
+    const first = `0x${'ab'.repeat(32)}`;
+    const second = `0x${'cd'.repeat(32)}`;
+    const POOL_PRICE = { inputUsdPerMillion: 2, outputUsdPerMillion: 8 };
+    // Listed after the pool: a session pricing map keyed by service alone would hold this rate for qwen.
+    const OTHER_PRICE = { inputUsdPerMillion: 0.5, outputUsdPerMillion: 1 };
+    const shared: PeerInfo = {
+      ...sharedPeer(['colony-pool', 'openai']),
+      providerPricing: {
+        'colony-pool': { defaults: POOL_PRICE, services: { qwen: POOL_PRICE } },
+        openai: { defaults: OTHER_PRICE, services: { qwen: OTHER_PRICE } },
+      },
+    };
+    let channel = first;
+    let slotsFull = true;
+    const billing = new Map<string, { context: Record<string, unknown>; tokenPricing?: unknown }>();
+    const metered: unknown[] = [];
+    const closed: unknown[] = [];
+    const pool = fakePool({
+      bpm: {
+        getActiveSession: () => ({ sessionId: channel }),
+        latestSpendingAuth: () => null,
+        creditableWorkers: (_seller: string, assigned: string[]) => (slotsFull ? [] : assigned),
+        workerSlotsFull: () => slotsFull,
+        trackRequestBilling: (requestId: string, entry: { context: Record<string, unknown> }) => billing.set(requestId, entry),
+        // What NeedAuth validation prices the request's charge by.
+        getRequestBilling: (requestId: string) => billing.get(requestId),
+      },
+      negotiator: {
+        trackRequestBillingContext: (request: SerializedHttpRequest, service: string, route: { provider: string; tokenPricing?: unknown }) => {
+          billing.set(request.requestId, { context: { sellerPeerId: shared.peerId, provider: route.provider, service }, tokenPricing: route.tokenPricing });
+        },
+        // Like the payment manager retiring the session: every request billing entry of the seller goes.
+        requestChannelClose: async (_peer: string, _conn: unknown, options: { channelId: string }) => {
+          closed.push(options.channelId);
+          billing.clear();
+          channel = second;
+          slotsFull = false;
+          return { status: 'closed', channelId: options.channelId };
+        },
+        estimateCostFromResponse: (_peer: unknown, _response: unknown, _service: unknown, requestId: string) => {
+          metered.push(billing.get(requestId)?.tokenPricing);
+        },
+      },
+    });
+    const request = chatRequest('rollover-1');
+    const response = await pool.handler.sendRequest(shared, { ...request, headers: { ...request.headers, 'x-antseed-provider': 'colony-pool' } });
+
+    expect(JSON.parse(dec(response.body)).choices[0].message.content).toBe(ANSWER);
+    expect(closed).toEqual([first]);
+    expect(JSON.parse(dec(pool.wire.at(-1)!.body)).antseed_e2e.channel).toBe(second);
+    expect(metered).toEqual([POOL_PRICE]);
+    expect(billing.get('rollover-1')?.tokenPricing).toEqual(POOL_PRICE);
+    expect(billing.get('rollover-1')?.context).toMatchObject({ provider: 'colony-pool', service: 'qwen' });
   });
 
   it('binds a request for a service the pool prices at zero to the zero channel, with no payment, beside a paid channel', async () => {
