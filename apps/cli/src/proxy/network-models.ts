@@ -15,7 +15,8 @@ import {
   normalizedModelReputationScore,
   offerGroupKey,
   rankModelRoutes,
-  selectLowestPricedCanonicalOffers,
+  groupNetworkOffersByPeerService,
+  selectOfferFromGroup,
   type CatalogServiceCapabilities,
   type CatalogServiceProtocol,
   type NetworkServiceOffer,
@@ -311,19 +312,9 @@ export function buildNetworkModels(
   const offerFilter = options.offerFilter
   const discoveredOffers = options.offers ?? buildNetworkServiceOffers(peers)
   const allOffers = offerFilter ? discoveredOffers.filter(offerFilter) : discoveredOffers
-  const offersByPeerModel = new Map<string, NetworkServiceOffer[]>()
-  for (const offer of allOffers) {
-    const key = offerGroupKey(offer)
-    if (!key) continue
-    const peerModelKey = `${offer.peerId}\u0000${key}`
-    const duplicateOffers = offersByPeerModel.get(peerModelKey) ?? []
-    duplicateOffers.push(offer)
-    offersByPeerModel.set(peerModelKey, duplicateOffers)
-  }
-
-  const selectedOffers = new Set(selectLowestPricedCanonicalOffers(allOffers))
-  for (const duplicateOffers of offersByPeerModel.values()) {
-    const offer = duplicateOffers.find((candidate) => selectedOffers.has(candidate))
+  // One seller's offers of one model: the winner stands for it, the rest give its aliases.
+  for (const duplicateOffers of groupNetworkOffersByPeerService(allOffers)) {
+    const offer = selectOfferFromGroup(duplicateOffers)
     if (!offer) continue
     const key = offerGroupKey(offer)
     if (!key) continue

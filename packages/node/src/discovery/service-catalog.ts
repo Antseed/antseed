@@ -414,7 +414,8 @@ export function offerGroupKey(offer: Pick<NetworkServiceOffer, 'serviceId' | 'ty
   return canonicalModelKey(offer.serviceId);
 }
 
-export function selectLowestPricedCanonicalOffers(offers: NetworkServiceOffer[]): NetworkServiceOffer[] {
+/** Each seller's offers of one model or data service (`offerGroupKey`), in the order they come; an offer with no key is left out. */
+export function groupNetworkOffersByPeerService(offers: NetworkServiceOffer[]): NetworkServiceOffer[][] {
   const grouped = new Map<string, NetworkServiceOffer[]>();
   for (const offer of offers) {
     const modelKey = offerGroupKey(offer);
@@ -424,10 +425,17 @@ export function selectLowestPricedCanonicalOffers(offers: NetworkServiceOffer[])
     candidates.push(offer);
     grouped.set(key, candidates);
   }
-  return [...grouped.values()]
-    .map((candidates) => {
-      const unrestricted = candidates.filter((offer) => !CODING_ONLY_SUFFIX_RE.test(offer.serviceId));
-      return selectLowestPricedNetworkServiceOffer(unrestricted.length > 0 ? unrestricted : candidates);
-    })
+  return [...grouped.values()];
+}
+
+/** The offer a seller's group stands for: the lowest priced, preferring one not limited to coding. */
+export function selectOfferFromGroup(candidates: NetworkServiceOffer[]): NetworkServiceOffer | null {
+  const unrestricted = candidates.filter((offer) => !CODING_ONLY_SUFFIX_RE.test(offer.serviceId));
+  return selectLowestPricedNetworkServiceOffer(unrestricted.length > 0 ? unrestricted : candidates);
+}
+
+export function selectLowestPricedCanonicalOffers(offers: NetworkServiceOffer[]): NetworkServiceOffer[] {
+  return groupNetworkOffersByPeerService(offers)
+    .map(selectOfferFromGroup)
     .filter((offer): offer is NetworkServiceOffer => offer !== null);
 }
