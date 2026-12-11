@@ -6,7 +6,7 @@ import { join } from 'node:path';
 import { Wallet } from 'ethers';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import WebSocket, { WebSocketServer } from 'ws';
-import type { SerializedHttpRequest, SerializedHttpResponseChunk } from '@antseed/node';
+import { PROVIDER_BUSY_HEADER, type SerializedHttpRequest, type SerializedHttpResponseChunk } from '@antseed/node';
 import {
   WORKER_ASSIGN_PATH,
   WORKER_UNAVAILABLE_STATUS as WORKER_UNAVAILABLE,
@@ -584,6 +584,61 @@ describe('colony pool', () => {
     const response = await streaming;
     expect(response.statusCode).toBe(200);
     expect(chunks).toBeGreaterThan(1);
+  });
+
+  it('keeps answering other buyers on a worker while one buyer\'s connection is behind', async () => {
+    await setup();
+    startWorker();
+    await waitFor(() => provider.services.includes(SERVICE));
+    const slow = await buyerSeal('req-behind', true);
+    let release: () => void = () => {};
+    const behind = new Promise<void>((resolve) => { release = resolve; });
+    let slowChunks = 0;
+    let slowEnded = false;
+    const slowStream = provider.handleRequestStream(slow.request, {
+      onResponseStart: () => {},
+      onResponseChunk: (chunk) => { if (!chunk.done && slowChunks++ === 0) return behind; },
+    }).then((response) => { slowEnded = true; return response; });
+    await waitFor(() => slowChunks >= 1);
+    // A second buyer's request on the same worker (it takes two at once) is answered in full meanwhile.
+    const fast = await buyerSeal('req-meanwhile', false);
+    const answered = await Promise.race([provider.handleRequest(fast.request), sleep(3_000).then(() => null)]);
+    expect(answered?.statusCode).toBe(200);
+    expect(JSON.parse(dec(fast.sealed.opener.openBody(answered!.body))).choices[0].message.content).toBe(ANSWER);
+    // The slow buyer's answer still waits for it, not read ahead of it.
+    expect(slowChunks).toBe(1);
+    expect(slowEnded).toBe(false);
+    release();
+    const response = await slowStream;
+    expect(response.statusCode).toBe(200);
+    expect(slowChunks).toBeGreaterThan(1);
+  });
+
+  it('answers a health probe it has no free worker for as busy, not failing, while workers serve buyers', async () => {
+    await setup();
+    startWorker();
+    await waitFor(() => provider.services.includes(SERVICE));
+    const releases: Array<() => void> = [];
+    const streams: Array<Promise<unknown>> = [];
+    // Both of the worker's slots hold an answer its buyer has yet to take.
+    for (const id of ['busy-1', 'busy-2']) {
+      const { request } = await buyerSeal(id, true);
+      const behind = new Promise<void>((resolve) => { releases.push(resolve); });
+      let chunks = 0;
+      streams.push(provider.handleRequestStream(request, { onResponseStart: () => {}, onResponseChunk: (chunk) => { if (!chunk.done && chunks++ === 0) return behind; } }));
+    }
+    await waitFor(() => pool.capacity().current === 2);
+    const probe = { ...plainRequest('health-busy', false), body: enc({ model: SERVICE, max_tokens: 1, messages: [] }) };
+    const busy = await provider.handleHealthProbe(probe);
+    expect(busy.statusCode).toBe(503);
+    expect(busy.headers[PROVIDER_BUSY_HEADER]).toBe('1');
+    // No worker at all is not busy.
+    const none = await provider.handleHealthProbe({ ...probe, body: enc({ model: 'other-model', max_tokens: 1, messages: [] }) });
+    expect(none.statusCode).toBe(503);
+    expect(none.headers[PROVIDER_BUSY_HEADER]).toBeUndefined();
+    for (const release of releases) release();
+    await Promise.all(streams);
+    expect((await provider.handleHealthProbe(probe)).statusCode).toBe(200);
   });
 
   it('answers 421 worker_unavailable when the assigned worker has left, and 503 when none can be assigned', async () => {

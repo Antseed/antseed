@@ -1,4 +1,4 @@
-import { ANTSEED_STREAMING_RESPONSE_HEADER } from '@antseed/node';
+import { ANTSEED_STREAMING_RESPONSE_HEADER, PROVIDER_BUSY_HEADER } from '@antseed/node';
 import type {
   Provider,
   ProviderRequestCharge,
@@ -156,6 +156,8 @@ export class ColonyPoolProvider implements Provider {
       const response = await this.pool.probe(service, req.body, req.requestId, req.path.split('?')[0]);
       return { requestId: req.requestId, statusCode: response.status, headers: response.headers, body: response.body };
     } catch (err) {
+      // Every worker for the model is serving buyers: busy, not broken, so the health checker doesn't count it.
+      if (err instanceof NoWorkerAvailableError && err.busy) return errorResponse(req.requestId, 503, err.message, 'worker_busy', { 'retry-after': '2', [PROVIDER_BUSY_HEADER]: '1' });
       if (err instanceof NoWorkerAvailableError) return errorResponse(req.requestId, 503, err.message);
       if (err instanceof RequestTooLargeError) return errorResponse(req.requestId, 413, err.message, 'request_too_large');
       return errorResponse(req.requestId, 502, err instanceof Error ? err.message : String(err));
@@ -283,7 +285,7 @@ export class ColonyPoolProvider implements Provider {
               }
               return;
             }
-            // Resolves once the buyer's connection takes more: the pool reads no more from the worker until then.
+            // Resolves once the buyer's connection takes more: until then the pool queues this answer's next chunks.
             return streamCallbacks.onResponseChunk({ requestId: req.requestId, data, done: false });
           },
           onEnd: () => {

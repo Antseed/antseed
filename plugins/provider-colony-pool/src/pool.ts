@@ -32,6 +32,7 @@ import {
   parseWorkerFrame,
   workerAuthMessage,
   type PoolFrame,
+  type RequestFrame,
   type ServicePrice,
   type WorkerFrame,
 } from './protocol.js';
@@ -50,6 +51,12 @@ const DEFAULT_ACCEPT_TIMEOUT_MS = 20_000;
 const DEFAULT_FIRST_BYTE_TIMEOUT_MS = 120_000;
 /** Most a worker may send for one buyer response, and for one of the pool's own checks. */
 const MAX_RESPONSE_BYTES = 64 * 1024 * 1024;
+/**
+ * Most the pool queues of one response while its buyer's connection is behind.
+ * The worker's other requests keep flowing meanwhile; a buyer that falls this
+ * far behind has its request cancelled.
+ */
+const MAX_QUEUED_RESPONSE_BYTES = 16 * 1024 * 1024;
 const MAX_CHECK_RESPONSE_BYTES = 1024 * 1024;
 /** How often a join check looks for a free slot on a busy worker. */
 const CHECK_SLOT_POLL_MS = 1_000;
@@ -153,8 +160,10 @@ export interface ColonyPoolOptions {
 export interface DispatchHandlers {
   onStart(status: number, headers: Record<string, string>): void;
   /**
-   * A response chunk. A promise holds back the worker's next frames until it
-   * settles (the buyer's connection is behind), so the pool never runs ahead of it.
+   * A response chunk. A promise says the buyer's connection is behind: this
+   * response's next chunks wait in the pool (bounded) until it settles, so the
+   * pool never runs far ahead of the buyer, while the worker's other requests
+   * keep flowing.
    */
   onChunk(data: Uint8Array): void | Promise<void>;
   onEnd(): void;
@@ -171,9 +180,13 @@ function attestedModelKey({ model, sha256, engine, witness }: AttestedModel): st
 }
 
 export class NoWorkerAvailableError extends Error {
-  constructor(service: string) {
-    super(`No worker is available for ${service}`);
+  /** Workers serve the service but none has a free slot now: the pool is busy, not broken. */
+  readonly busy: boolean;
+
+  constructor(service: string, opts: { busy?: boolean } = {}) {
+    super(opts.busy ? `Every worker for ${service} is busy` : `No worker is available for ${service}`);
     this.name = 'NoWorkerAvailableError';
+    this.busy = opts.busy === true;
   }
 }
 
@@ -201,10 +214,17 @@ export class RequestTooLargeError extends Error {
   }
 }
 
+/** The `request` frame that carries `req` to a worker under `id`, with its body already encoded. */
+function requestFrame(req: DispatchRequest, id: string, body: string): RequestFrame {
+  return { t: 'request', id, method: req.method, path: req.path, headers: req.headers, body };
+}
+
+/** A dispatch ID's width (randomUUID), for sizing a request frame before it has one. */
+const DISPATCH_ID_WIDTH = '00000000-0000-0000-0000-000000000000';
+
 /** Bytes of the `request` frame that carries `req` (the body goes base64, so 4/3 of its size). */
 export function requestFrameBytes(req: DispatchRequest): number {
-  const envelope = JSON.stringify({ t: 'request', id: '00000000-0000-0000-0000-000000000000', method: req.method, path: req.path, headers: req.headers, body: '' });
-  return Buffer.byteLength(envelope) + Math.ceil(req.body.byteLength / 3) * 4;
+  return Buffer.byteLength(JSON.stringify(requestFrame(req, DISPATCH_ID_WIDTH, ''))) + Math.ceil(req.body.byteLength / 3) * 4;
 }
 
 export class WorkerBusyError extends Error {
@@ -233,6 +253,17 @@ interface InFlight {
   timer: NodeJS.Timeout | null;
   /** Re-arms `timer` with the idle deadline. */
   touch: () => void;
+  /** Re-arms `timer` with the buyer's deadline: while the buyer is behind, the response waits on it, not on the worker. */
+  stall: () => void;
+  /** Tells the worker to stop and fails the dispatch, counting it against the worker when `failure` says so. */
+  cancel: (error: Error, failure?: { reason: string; bench: boolean }) => void;
+  /** Set while the buyer's connection is behind: settles once it takes more. */
+  behind: Promise<void> | null;
+  /** Chunks that arrived while the buyer was behind, delivered in order once it catches up; bounded by MAX_QUEUED_RESPONSE_BYTES. */
+  queued: Uint8Array[];
+  queuedBytes: number;
+  /** When the worker ended the response; while chunks are still queued for the buyer, it completes once they are delivered. */
+  endedAt: number | null;
   /** Response bytes received, bounded by `maxBytes`. */
   bytes: number;
   maxBytes: number;
@@ -301,11 +332,14 @@ interface ConnectedWorker {
   assignedAt: number[];
   /** Pings sent since the last pong. */
   missedPings: number;
-  /** Buyer writes the worker's connection is paused for: it reads none of the worker's frames until they drain. */
-  heldBack: number;
   /**
-   * Frames that arrived while held back: pausing stops the socket, but frames
-   * it had already read still arrive. Handled in order once the buyer drains.
+   * Every request on the connection waits on its buyer, so the pool reads
+   * none of the worker's frames until one catches up or a new request is sent.
+   */
+  paused: boolean;
+  /**
+   * Frames that arrived while paused: pausing stops the socket, but frames it
+   * had already read still arrive. Handled in order once it is read again.
    */
   backlog: WorkerFrame[];
   /** Shared with the pool's rank table, so it outlives this connection. */
@@ -391,8 +425,8 @@ export class ColonyPool {
     });
     this.pingTimer = setInterval(() => {
       for (const worker of [...this.workers.values()]) {
-        // Paused for a slow buyer, it can't read the worker's pongs: not the worker's silence.
-        if (worker.heldBack > 0) continue;
+        // Paused for slow buyers, it can't read the worker's pongs: not the worker's silence.
+        if (worker.paused) continue;
         if (worker.missedPings >= MAX_MISSED_PINGS) {
           this.log(`worker ${worker.address} stopped answering pings; disconnecting it`);
           worker.ws.terminate(); // its close event drops it and fails what it was serving
@@ -471,9 +505,10 @@ export class ColonyPool {
   }
 
   /**
-   * The best-ranked `count` workers for a buyer (1 to MAX_WORKER_RECIPIENTS),
-   * each with its key certificate and attestations: the buyer encrypts each
-   * request for all of them, and the pool tries them in rank order. Throws
+   * Returns up to `count` ranked worker certificates (1 to
+   * MAX_WORKER_RECIPIENTS), with their attestations, for the buyer to hold.
+   * The buyer chooses which of those workers to encrypt each request for;
+   * dispatch only tries recipients named in that request. Throws
    * NoWorkerAvailableError.
    */
   assign(service: string, count = 1): WorkerAssignment[] {
@@ -644,7 +679,7 @@ export class ColonyPool {
    * buyer binding, so workers cap it as a check.
    */
   async probe(service: string, body: Uint8Array, requestId: string, path = '/v1/chat/completions', worker = this.pickWorker(service)): Promise<PlainResponse> {
-    if (!worker) throw new NoWorkerAvailableError(service);
+    if (!worker) throw new NoWorkerAvailableError(service, { busy: this.busyFor(service) });
     return this.sealedRoundTrip(worker, body, requestId, path, this.opts.firstByteTimeoutMs ?? DEFAULT_FIRST_BYTE_TIMEOUT_MS);
   }
 
@@ -673,6 +708,12 @@ export class ColonyPool {
         onError: reject,
       }, undefined, { firstByteTimeoutMs: timeoutMs, maxBytes: MAX_CHECK_RESPONSE_BYTES });
     });
+  }
+
+  /** Whether a worker serves `service` but can't take a request now only for a while (no free slot, or renewing). */
+  private busyFor(service: string): boolean {
+    const now = Date.now();
+    return [...this.workers.values()].some((worker) => onlyBusy(this.unavailableReason(worker, service, now)));
   }
 
   /** Fold one finished request's decode speed into the worker's average. */
@@ -784,7 +825,7 @@ export class ColonyPool {
       this.failDispatch(worker, dispatchId, entry, error, failure);
     };
     const onAbort = (): void => cancel(new Error('Request aborted'));
-    const arm = (ms: number, message: string, failure: { reason: string; bench: boolean }): void => {
+    const arm = (ms: number, message: string, failure?: { reason: string; bench: boolean }): void => {
       if (entry.timer) clearTimeout(entry.timer);
       entry.timer = setTimeout(() => cancel(new Error(message), failure), ms);
     };
@@ -800,6 +841,13 @@ export class ColonyPool {
         arm(firstByteTimeoutMs, `Worker ${worker.address} did not answer within ${firstByteTimeoutMs}ms`, noAnswer);
       },
       touch: () => arm(idleTimeoutMs, `Worker ${worker.address} sent nothing for ${idleTimeoutMs}ms`, { reason: 'idle', bench: false }),
+      // The buyer, not the worker, is behind: never counted against the worker.
+      stall: () => arm(idleTimeoutMs, `The buyer's connection took nothing for ${idleTimeoutMs}ms`),
+      cancel,
+      behind: null,
+      queued: [],
+      queuedBytes: 0,
+      endedAt: null,
       bytes: 0,
       maxBytes: opts.maxBytes ?? MAX_RESPONSE_BYTES,
       release: () => signal?.removeEventListener('abort', onAbort),
@@ -811,15 +859,10 @@ export class ColonyPool {
     // The worker must pick the request up quickly, then start answering in time.
     arm(acceptTimeoutMs, `Worker ${worker.address} did not take the request within ${acceptTimeoutMs}ms`, noAnswer);
     table.set(dispatchId, entry);
+    // A new request waits on no buyer: a connection paused for slow buyers is read again.
+    this.updatePaused(worker);
     signal?.addEventListener('abort', onAbort, { once: true });
-    this.sendFrame(worker.ws, {
-      t: 'request',
-      id: dispatchId,
-      method: req.method,
-      path: req.path,
-      headers: req.headers,
-      body: encodeBody(req.body),
-    });
+    this.sendFrame(worker.ws, requestFrame(req, dispatchId, encodeBody(req.body)));
     return dispatchId;
   }
 
@@ -831,32 +874,83 @@ export class ColonyPool {
   }
 
   /**
-   * Stop reading `worker`'s frames until the buyer takes `writable` (its
-   * connection was behind), so a slow buyer holds back the worker instead of
-   * the pool buffering the answer for it. Bounded by the response's idle
-   * timeout: a buyer that takes nothing for that long gets its request
-   * cancelled, and the worker is read again.
+   * Hand the buyer a chunk. When its connection is behind, the chunks that
+   * follow queue on this dispatch alone (up to MAX_QUEUED_RESPONSE_BYTES) until
+   * it catches up, so one slow buyer never holds up the other requests on the
+   * worker's connection; that connection is paused only while all of them wait
+   * on their buyers.
    */
-  private holdBack(worker: ConnectedWorker, dispatchId: string, writable: Promise<void>): void {
-    if (worker.heldBack++ === 0) worker.ws.pause();
-    let released = false;
-    const release = (): void => {
-      if (released) return;
-      released = true;
-      clearInterval(watch);
-      if (--worker.heldBack === 0) {
-        worker.missedPings = 0;
-        // A frame from the backlog can hold the worker back again; it stays paused until that drains too.
-        while (worker.heldBack === 0 && worker.backlog.length > 0 && this.workers.get(worker.address) === worker) {
-          this.handleFrame(worker, worker.backlog.shift()!);
-        }
-        if (worker.heldBack === 0) worker.ws.resume();
+  private deliver(worker: ConnectedWorker, dispatchId: string, entry: InFlight, data: Uint8Array): void {
+    const writable = entry.handlers.onChunk(data);
+    if (!writable) return;
+    entry.behind = writable;
+    entry.stall();
+    this.updatePaused(worker);
+    const caughtUp = (): void => {
+      if (entry.behind !== writable) return;
+      entry.behind = null;
+      const current = (): boolean => worker.inflight.get(dispatchId) === entry;
+      while (current() && !entry.behind && entry.queued.length > 0) {
+        const next = entry.queued.shift()!;
+        entry.queuedBytes -= next.length;
+        this.deliver(worker, dispatchId, entry, next);
       }
+      if (!current() || entry.behind) return;
+      if (entry.endedAt !== null) this.complete(worker, dispatchId, entry);
+      else entry.touch();
+      this.updatePaused(worker);
     };
-    // The response ending (cancelled, timed out, failed) releases it too: its writes no longer matter.
-    const watch = setInterval(() => { if (!worker.inflight.has(dispatchId)) release(); }, 1_000);
-    watch.unref();
-    writable.then(release, release);
+    // A failed write releases it too: the buyer's abort cancels the request.
+    writable.then(caughtUp, caughtUp);
+  }
+
+  /** Queue a chunk for a buyer that is behind; one that falls too far behind has its request cancelled. */
+  private enqueue(entry: InFlight, data: Uint8Array): void {
+    entry.queued.push(data);
+    entry.queuedBytes += data.length;
+    if (entry.queuedBytes > MAX_QUEUED_RESPONSE_BYTES) {
+      entry.cancel(new Error(`The buyer's connection fell more than ${MAX_QUEUED_RESPONSE_BYTES} bytes behind the worker's answer`));
+    }
+  }
+
+  /**
+   * Read `worker`'s connection only while some request on it does not wait on
+   * its buyer: nothing it sends for those could be delivered yet, and the rest
+   * must keep flowing.
+   */
+  private updatePaused(worker: ConnectedWorker): void {
+    let paused = worker.inflight.size > 0;
+    for (const entry of worker.inflight.values()) {
+      if (!entry.behind) {
+        paused = false;
+        break;
+      }
+    }
+    if (paused === worker.paused) return;
+    worker.paused = paused;
+    if (paused) {
+      worker.ws.pause();
+      return;
+    }
+    worker.missedPings = 0;
+    // Outside the caller's frame: the backlog first, in order, then the socket (a frame can pause it again).
+    queueMicrotask(() => {
+      while (!worker.paused && worker.backlog.length > 0 && this.workers.get(worker.address) === worker) {
+        this.handleFrame(worker, worker.backlog.shift()!);
+      }
+      if (!worker.paused) worker.ws.resume();
+    });
+  }
+
+  /** A response the worker ended and the buyer took whole: rank it, keep its timing, and tell the caller. */
+  private complete(worker: ConnectedWorker, dispatchId: string, entry: InFlight): void {
+    this.finish(worker, dispatchId);
+    this.recordAnswer(worker, entry);
+    // Paid requests are charged right after they end; free ones never read this.
+    const timing = { startedAt: entry.startedAt, firstByteAt: entry.firstByteAt, endedAt: entry.endedAt ?? Date.now(), streamed: entry.streamed };
+    worker.finished.set(dispatchId, timing);
+    setTimeout(() => { if (worker.finished.get(dispatchId) === timing) worker.finished.delete(dispatchId); }, 60_000).unref();
+    entry.handlers.onEnd();
   }
 
   private finish(worker: ConnectedWorker, dispatchId: string): void {
@@ -864,6 +958,7 @@ export class ColonyPool {
     if (entry?.timer) clearTimeout(entry.timer);
     entry?.release();
     worker.inflight.delete(dispatchId);
+    this.updatePaused(worker);
     // Still connected (drop() fails what a gone worker had, and must not take that for a renewal).
     if (worker.renewing && worker.inflight.size === 0 && this.workers.get(worker.address) === worker) this.closeToRenew(worker);
     this.wakeWaiting();
@@ -899,7 +994,7 @@ export class ColonyPool {
         worker = this.authenticate(ws, nonce, frame);
         return;
       }
-      if (worker.heldBack > 0 || worker.backlog.length > 0) {
+      if (worker.paused || worker.backlog.length > 0) {
         worker.backlog.push(frame);
         return;
       }
@@ -998,7 +1093,7 @@ export class ColonyPool {
       checks: Promise.resolve(),
       assignedAt: [],
       missedPings: 0,
-      heldBack: 0,
+      paused: false,
       backlog: [],
       rank,
     };
@@ -1171,7 +1266,13 @@ export class ColonyPool {
       const nonce = randomBytes(32).toString('hex');
       worker.attestNonce = nonce;
       this.sendFrame(worker.ws, { t: 'attest', nonce });
-      worker.attestTimer = setTimeout(() => this.attestationFailed(worker, 'did not re-attest in time'), ATTESTATION_REPLY_MS);
+      // Paused for slow buyers, the pool has not read the answer yet: not the worker's delay.
+      const expire = (): void => {
+        worker.attestTimer = worker.paused ? setTimeout(expire, 1_000) : null;
+        if (worker.attestTimer) worker.attestTimer.unref();
+        else this.attestationFailed(worker, 'did not re-attest in time');
+      };
+      worker.attestTimer = setTimeout(expire, ATTESTATION_REPLY_MS);
       worker.attestTimer.unref();
     }, this.opts.attestationIntervalMs ?? ATTESTATION_INTERVAL_MS);
     worker.attestTimer.unref();
@@ -1318,29 +1419,27 @@ export class ColonyPool {
       }
       case 'response-chunk': {
         const entry = worker.inflight.get(frame.id);
-        if (!entry?.started) return;
+        if (!entry?.started || entry.endedAt !== null) return;
         const data = decodeBody(frame.data);
         entry.bytes += data.length;
         if (entry.bytes > entry.maxBytes) {
-          this.sendFrame(worker.ws, { t: 'cancel', id: frame.id });
-          this.failDispatch(worker, frame.id, entry, new Error(`Worker ${worker.address} sent more than ${entry.maxBytes} bytes`), { reason: 'oversize', bench: false });
+          entry.cancel(new Error(`Worker ${worker.address} sent more than ${entry.maxBytes} bytes`), { reason: 'oversize', bench: false });
+          return;
+        }
+        if (entry.behind) {
+          this.enqueue(entry, data);
           return;
         }
         entry.touch();
-        const writable = entry.handlers.onChunk(data);
-        if (writable) this.holdBack(worker, frame.id, writable);
+        this.deliver(worker, frame.id, entry, data);
         return;
       }
       case 'response-end': {
         const entry = worker.inflight.get(frame.id);
-        if (!entry?.started) return;
-        this.finish(worker, frame.id);
-        this.recordAnswer(worker, entry);
-        // Paid requests are charged right after they end; free ones never read this.
-        const timing = { startedAt: entry.startedAt, firstByteAt: entry.firstByteAt, endedAt: Date.now(), streamed: entry.streamed };
-        worker.finished.set(frame.id, timing);
-        setTimeout(() => { if (worker.finished.get(frame.id) === timing) worker.finished.delete(frame.id); }, 60_000).unref();
-        entry.handlers.onEnd();
+        if (!entry?.started || entry.endedAt !== null) return;
+        entry.endedAt = Date.now();
+        // Still behind: it completes once the buyer has taken what is queued.
+        if (!entry.behind) this.complete(worker, frame.id, entry);
         return;
       }
       case 'response-error': {
@@ -1378,6 +1477,8 @@ export class ColonyPool {
     }
     this.opts.ledger.recordDisconnect(worker.connectionId);
     for (const [dispatchId, entry] of [...worker.inflight]) {
+      // Its whole answer is here, waiting on a slow buyer: it still reaches the buyer.
+      if (entry.endedAt !== null) continue;
       if (worker.closedToRenew) {
         // The pool closed it to renew its certificate: not the worker's failure. One not started yet goes to the next recipient.
         this.failDispatch(worker, dispatchId, entry, new Error(`Worker ${worker.address} reconnected to renew its key certificate`));
