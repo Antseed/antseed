@@ -12,8 +12,11 @@ import type { Identity } from '../src/p2p/identity.js';
 import { bytesToHex } from '../src/utils/hex.js';
 import { toPeerId } from '../src/types/peer.js';
 import { captureUnitBillingContext, computeCostUsdc, usageForBilling } from '@antseed/buyer-core';
+import { evaluateUnitBilling } from '@antseed/protocol/billing';
 import { BuyerPaymentNegotiator } from '../src/payments/buyer-payment-negotiator.js';
 import { computeOneOffChannelPlan, type NeedAuthPayload, type SpendingAuthPayload } from '@antseed/protocol/messages';
+import { decodeMetadata, encodeMetadata } from '../src/discovery/metadata-codec.js';
+import { METADATA_VERSION, type PeerMetadata } from '../src/discovery/peer-metadata.js';
 
 /** maxPerRequestUsdc: the most the buyer signs beyond cost it has verified ($0.05). */
 const WINDOW = 50_000n;
@@ -51,7 +54,6 @@ describe('BuyerPaymentManager: claimed cost against the buyer\'s own cost', () =
   let mux: PaymentMux;
   let sellerPeerId: string;
   let channelId: string;
-  let previousDebug: string | undefined;
   let identity: Identity;
 
   const newManager = async (overrides: Partial<BuyerPaymentConfig> = {}): Promise<void> => {
@@ -79,7 +81,6 @@ describe('BuyerPaymentManager: claimed cost against the buyer\'s own cost', () =
   };
 
   beforeEach(async () => {
-    previousDebug = process.env['ANTSEED_DEBUG'];
     tempDir = mkdtempSync(join(tmpdir(), 'buyer-needauth-claimed-cost-'));
     store = new ChannelStore(tempDir);
     sent = [];
@@ -89,8 +90,7 @@ describe('BuyerPaymentManager: claimed cost against the buyer\'s own cost', () =
   });
 
   afterEach(() => {
-    if (previousDebug === undefined) delete process.env['ANTSEED_DEBUG'];
-    else process.env['ANTSEED_DEBUG'] = previousDebug;
+    vi.unstubAllEnvs();
     vi.restoreAllMocks();
     store.close();
     rmSync(tempDir, { recursive: true, force: true });
@@ -150,19 +150,6 @@ describe('BuyerPaymentManager: claimed cost against the buyer\'s own cost', () =
       ).toBeLessThanOrEqual(owed + WINDOW);
     });
 
-    it('signPerRequestAuth caps a 1.39x claim on reported tokens at the buyer\'s cost plus rounding', async () => {
-      const { payload } = await manager.signPerRequestAuth(sellerPeerId, {
-        inputBytes: new Uint8Array(0),
-        outputBytes: new Uint8Array(0),
-        sellerClaimedCost: INFLATED,
-        reportedInputTokens: OWN_COST,
-        reportedOutputTokens: 0n,
-        service: 'example-model',
-      });
-      expect(BigInt(payload.cumulativeAmount)).toBe(OWN_COST + ROUNDING);
-      expect(signed()).toBe(OWN_COST + ROUNDING);
-    });
-
     it('an honest claim of exactly the buyer\'s cost is counted and signed in full', async () => {
       deliver('honest', OWN_COST);
       await sellerClaims('honest', OWN_COST);
@@ -172,7 +159,7 @@ describe('BuyerPaymentManager: claimed cost against the buyer\'s own cost', () =
     });
 
     it('counts and signs a claim one base unit above the buyer\'s cost, without a warning: announced prices are 32-bit floats', async () => {
-      process.env['ANTSEED_DEBUG'] = '1';
+      vi.stubEnv('ANTSEED_DEBUG', '1');
       const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
       deliver('rounded', OWN_COST);
       await sellerClaims('rounded', OWN_COST + ROUNDING, OWN_COST);
@@ -248,7 +235,7 @@ describe('BuyerPaymentManager: claimed cost against the buyer\'s own cost', () =
 
   describe('a NeedAuth whose cost is above what its own tokens price to (an upward reprice mid-channel)', () => {
     it('a 1.25x claim is not refused: verified cost is capped at the buyer\'s cost and the rest signed inside the overdraft window', async () => {
-      process.env['ANTSEED_DEBUG'] = '1';
+      vi.stubEnv('ANTSEED_DEBUG', '1');
       const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
       deliver('reprice', OWN_COST);
       await sellerClaims('reprice', 125_000n, OWN_COST);
@@ -281,7 +268,7 @@ describe('BuyerPaymentManager: claimed cost against the buyer\'s own cost', () =
     });
 
     it('a claim above both its own tokens\' price and the buyer\'s cost is counted at the lower, with one warning naming the claim as sent', async () => {
-      process.env['ANTSEED_DEBUG'] = '1';
+      vi.stubEnv('ANTSEED_DEBUG', '1');
       const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
       const ownCost = 10_000n;
       deliver('both-caps', ownCost);
@@ -491,6 +478,208 @@ describe('BuyerPaymentManager: claimed cost against the buyer\'s own cost', () =
       await manager.handleNeedAuth(sellerPeerId, needAuth('8'), mux);
       expect(sent).toHaveLength(1);
       expect(sent[0]!.cumulativeAmount).toBe('800000');
+    });
+
+    it('accepts an honest hybrid token+unit claim when float32 metadata quantization rounds both components up by one base unit, and refuses one base unit higher', async () => {
+      vi.stubEnv('ANTSEED_DEBUG', '1');
+      const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
+
+      const originalMetadata: PeerMetadata = {
+        peerId: toPeerId(sellerPeerId),
+        version: METADATA_VERSION,
+        region: 'us-east-1',
+        timestamp: 1_700_000_000_000,
+        signature: 'b'.repeat(130),
+        providers: [{
+          provider: 'openai',
+          services: ['example-image'],
+          defaultPricing: PRICING,
+          servicePricing: {
+            'example-image': { inputUsdPerMillion: 10.00250000025, outputUsdPerMillion: 0 },
+          },
+          serviceApiProtocols: { 'example-image': ['openai-images'] },
+          serviceUnitBillingModels: {
+            'example-image': {
+              'openai-images': {
+                version: 1,
+                components: [{ unit: 'output_images', priceUsd: 0.0400005, match: { size: '1024x1024' } }],
+              },
+            },
+          },
+          maxConcurrency: 4,
+          currentLoad: 0,
+        }],
+      };
+      const decodedMetadata = decodeMetadata(encodeMetadata(originalMetadata));
+      const sellerTokenPricing = originalMetadata.providers[0]!.servicePricing!['example-image']!;
+      const sellerUnitModel = originalMetadata.providers[0]!.serviceUnitBillingModels!['example-image']!['openai-images']!;
+      const buyerTokenPricing = decodedMetadata.providers[0]!.servicePricing!['example-image']!;
+      const buyerUnitModel = decodedMetadata.providers[0]!.serviceUnitBillingModels!['example-image']!['openai-images']!;
+
+      const context = {
+        sellerPeerId,
+        provider: 'openai',
+        service: 'example-image',
+        serviceApiProtocol: 'openai-images' as const,
+        attributes: { model: 'example-image', size: '1024x1024' },
+      };
+      const sellerTokenCost = computeCostUsdc(200, 0, sellerTokenPricing, 0);
+      const sellerUnitCost = evaluateUnitBilling(sellerUnitModel, context, { units: { output_images: 1 } });
+      const buyerTokenCost = computeCostUsdc(200, 0, buyerTokenPricing, 0);
+      const buyerUnitCost = evaluateUnitBilling(buyerUnitModel, context, { units: { output_images: 1 } });
+      expect(sellerTokenCost).toBe(2_001n);
+      expect(buyerTokenCost).toBe(2_000n);
+      expect(sellerUnitCost).toBe(40_001n);
+      expect(buyerUnitCost).toBe(40_000n);
+
+      const sellerTotalCost = sellerTokenCost + sellerUnitCost;
+      expect(sellerTotalCost).toBe(42_002n);
+
+      const negotiator = new BuyerPaymentNegotiator(
+        identity, manager, null, null, store, {}, { emit: vi.fn() },
+      );
+      const imageResponseBody = new TextEncoder().encode(JSON.stringify({
+        data: [{ b64_json: 'AA==' }],
+        usage: { input_tokens: 200, output_tokens: 0 },
+      }));
+
+      // Honest hybrid claim (42,002 = 2,001 + 40,001 vs buyer's 42,000 = 2,000 + 40,000).
+      manager.trackRequestBilling('hybrid-honest', {
+        context,
+        requestFacts: { kind: 'image', image: {} },
+        tokenPricing: buyerTokenPricing,
+        unitModel: buyerUnitModel,
+      });
+      manager.beginPaidRequest(sellerPeerId);
+      negotiator.estimateCostFromResponse(
+        { peerId: toPeerId(sellerPeerId) },
+        { requestId: 'hybrid-honest', statusCode: 200, headers: { 'content-type': 'application/json' }, body: imageResponseBody },
+        'example-image',
+        'hybrid-honest',
+      );
+      manager.endPaidRequest(sellerPeerId, 'hybrid-honest', true);
+
+      await manager.handleNeedAuth(sellerPeerId, {
+        channelId,
+        requestId: 'hybrid-honest',
+        requiredCumulativeAmount: sellerTotalCost.toString(),
+        currentAcceptedCumulative: '0',
+        deposit: RESERVE.toString(),
+        lastRequestCost: sellerTotalCost.toString(),
+        inputTokens: '200',
+        freshInputTokens: '200',
+        cachedInputTokens: '0',
+        outputTokens: '0',
+        billingUsage: { version: 1, units: { output_images: '1' } },
+      }, mux);
+      expect(sent).toHaveLength(1);
+      expect(manager.getVerifiedCost(sellerPeerId)).toBe(42_002n);
+      expect(signed()).toBe(42_002n);
+      expect(warn).not.toHaveBeenCalled();
+
+      // One base unit above both components' rounding allowance (42,003) is refused.
+      sent.length = 0;
+      manager.trackRequestBilling('hybrid-over', {
+        context,
+        requestFacts: { kind: 'image', image: {} },
+        tokenPricing: buyerTokenPricing,
+        unitModel: buyerUnitModel,
+      });
+      manager.beginPaidRequest(sellerPeerId);
+      negotiator.estimateCostFromResponse(
+        { peerId: toPeerId(sellerPeerId) },
+        { requestId: 'hybrid-over', statusCode: 200, headers: { 'content-type': 'application/json' }, body: imageResponseBody },
+        'example-image',
+        'hybrid-over',
+      );
+      manager.endPaidRequest(sellerPeerId, 'hybrid-over', true);
+
+      await manager.handleNeedAuth(sellerPeerId, {
+        channelId,
+        requestId: 'hybrid-over',
+        requiredCumulativeAmount: (signed() + 42_003n).toString(),
+        currentAcceptedCumulative: signed().toString(),
+        deposit: RESERVE.toString(),
+        lastRequestCost: '42003',
+        inputTokens: '200',
+        freshInputTokens: '200',
+        cachedInputTokens: '0',
+        outputTokens: '0',
+        billingUsage: { version: 1, units: { output_images: '1' } },
+      }, mux);
+      expect(sent).toHaveLength(0);
+      expect(manager.getVerifiedCost(sellerPeerId)).toBe(42_002n);
+
+      // Pure unit charge (0 tokens) still gets only one base unit of rounding: 40,002 is refused.
+      const pureImageResponseBody = new TextEncoder().encode(JSON.stringify({
+        data: [{ b64_json: 'AA==' }],
+      }));
+      manager.trackRequestBilling('unit-only-over', {
+        context,
+        requestFacts: { kind: 'image', image: {} },
+        tokenPricing: buyerTokenPricing,
+        unitModel: buyerUnitModel,
+      });
+      manager.beginPaidRequest(sellerPeerId);
+      negotiator.estimateCostFromResponse(
+        { peerId: toPeerId(sellerPeerId) },
+        { requestId: 'unit-only-over', statusCode: 200, headers: { 'content-type': 'application/json' }, body: pureImageResponseBody },
+        'example-image',
+        'unit-only-over',
+      );
+      manager.endPaidRequest(sellerPeerId, 'unit-only-over', true);
+
+      await manager.handleNeedAuth(sellerPeerId, {
+        channelId,
+        requestId: 'unit-only-over',
+        requiredCumulativeAmount: (signed() + 40_002n).toString(),
+        currentAcceptedCumulative: signed().toString(),
+        deposit: RESERVE.toString(),
+        lastRequestCost: '40002',
+        inputTokens: '0',
+        freshInputTokens: '0',
+        cachedInputTokens: '0',
+        outputTokens: '0',
+        billingUsage: { version: 1, units: { output_images: '1' } },
+      }, mux);
+      expect(sent).toHaveLength(0);
+      expect(manager.getVerifiedCost(sellerPeerId)).toBe(42_002n);
+
+      // A seller cannot fabricate a token+unit split to gain a second rounding unit of verified cost
+      // on a pure-unit response: verified cost is capped at 80,001 while the 1 excess unit draws from the overdraft window.
+      const twoImagesBody = new TextEncoder().encode(JSON.stringify({
+        data: [{ b64_json: 'AA==' }, { b64_json: 'AA==' }],
+      }));
+      manager.trackRequestBilling('two-images-fake-split', {
+        context,
+        requestFacts: { kind: 'image', image: {} },
+        tokenPricing: PRICING,
+        unitModel: IMAGE_MODEL,
+      });
+      manager.beginPaidRequest(sellerPeerId);
+      negotiator.estimateCostFromResponse(
+        { peerId: toPeerId(sellerPeerId) },
+        { requestId: 'two-images-fake-split', statusCode: 200, headers: { 'content-type': 'application/json' }, body: twoImagesBody },
+        'example-image',
+        'two-images-fake-split',
+      );
+      manager.endPaidRequest(sellerPeerId, 'two-images-fake-split', true);
+
+      await manager.handleNeedAuth(sellerPeerId, {
+        channelId,
+        requestId: 'two-images-fake-split',
+        requiredCumulativeAmount: (signed() + 80_002n).toString(),
+        currentAcceptedCumulative: signed().toString(),
+        deposit: RESERVE.toString(),
+        lastRequestCost: '80002',
+        inputTokens: '40000',
+        freshInputTokens: '40000',
+        cachedInputTokens: '0',
+        outputTokens: '0',
+        billingUsage: { version: 1, units: { output_images: '1' } },
+      }, mux);
+      expect(manager.getVerifiedCost(sellerPeerId)).toBe(42_002n + 80_001n);
+      expect(signed()).toBe(42_002n + 80_002n);
     });
   });
 });

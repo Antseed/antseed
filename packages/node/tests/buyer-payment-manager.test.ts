@@ -503,6 +503,7 @@ describe('BuyerPaymentManager', () => {
       await manager.authorizeSpending(sellerPeerId, mux, 10_000n, TEST_PRICING);
       const { payload } = await signReported(sellerPeerId, BigInt(Math.ceil(Number(REPORTED_COST) * 1.3)));
       expect(BigInt(payload.cumulativeAmount)).toBe(REPORTED_COST + 1n);
+      expect(manager.getCumulativeAmount(sellerPeerId)).toBe(REPORTED_COST + 1n);
     });
 
     it('accepts a claim one base unit above the buyer\'s cost (rounding) in full', async () => {

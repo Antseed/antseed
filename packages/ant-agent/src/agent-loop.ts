@@ -147,14 +147,53 @@ function forwardChunkAsEvents(
   }
 }
 
+/** Check whether an SSE event matches `targetType` by its `event:` header line or JSON payload `type`. */
+function isSseEventOfType(event: string, targetType: string): boolean {
+  let sawEventHeader = false;
+  const dataParts: string[] = [];
+  for (const line of event.split(/\r\n|\r|\n/)) {
+    if (line.startsWith('event:')) {
+      if (line.slice(6).trim() === targetType) return true;
+      sawEventHeader = true;
+    } else if (line.startsWith('data:')) {
+      const value = line.slice(5);
+      dataParts.push(value.startsWith(' ') ? value.slice(1) : value);
+    }
+  }
+  if (sawEventHeader || dataParts.length === 0) return false;
+  try {
+    const parsed = JSON.parse(dataParts.join('\n')) as unknown;
+    return Boolean(
+      parsed
+      && typeof parsed === 'object'
+      && !Array.isArray(parsed)
+      && (parsed as Record<string, unknown>).type === targetType,
+    );
+  } catch {
+    return false;
+  }
+}
+
 /** Check if an SSE event is an Anthropic message_start event. */
 function eventHasMessageStart(event: string): boolean {
-  return event.includes('event: message_start') || event.includes('"type":"message_start"') || event.includes('"type": "message_start"');
+  return isSseEventOfType(event, 'message_start');
 }
 
 /** Check if an SSE event is a Responses API response.created event. */
 function eventHasResponseCreated(event: string): boolean {
-  return event.includes('event: response.created');
+  return isSseEventOfType(event, 'response.created');
+}
+
+function concatBytes(parts: Uint8Array[]): Uint8Array {
+  let total = 0;
+  for (const part of parts) total += part.byteLength;
+  const out = new Uint8Array(total);
+  let offset = 0;
+  for (const part of parts) {
+    out.set(part, offset);
+    offset += part.byteLength;
+  }
+  return out;
 }
 
 
@@ -295,6 +334,38 @@ export async function runAgentLoopStream(
   const maxIterations = options?.maxIterations ?? DEFAULT_MAX_ITERATIONS;
   let headersSent = false;
   let messageStartSent = false;
+  let hasPriorIterations = false;
+  const trackForwarded = maxIterations > 0;
+  const forwardedChunks: Uint8Array[] = [];
+
+  const emitStart = (res: SerializedHttpResponse): void => {
+    if (headersSent) return;
+    if (res.body.length > 0) {
+      if (trackForwarded) forwardedChunks.push(res.body);
+      const startText = decoder.decode(res.body);
+      if (format === 'anthropic' && eventHasMessageStart(startText)) messageStartSent = true;
+      if (format === 'openai-responses' && eventHasResponseCreated(startText)) messageStartSent = true;
+    }
+    callbacks.onResponseStart(res);
+    headersSent = true;
+  };
+
+  const emitChunk = (chunk: SerializedHttpResponseChunk): void => {
+    if (trackForwarded && chunk.data.length > 0) {
+      forwardedChunks.push(chunk.data);
+    }
+    callbacks.onResponseChunk(chunk);
+  };
+
+  // When chunks were actually forwarded on the wire and either spanned multiple
+  // iterations or had events suppressed, return those exact bytes so callers
+  // that price response.body directly (such as non-SSE streams) agree with what
+  // the buyer received. When nothing was forwarded (e.g. a non-streaming JSON
+  // answer from the inner provider), keep the provider's response.body as-is.
+  const withForwardedBody = (response: SerializedHttpResponse, wireDiverged: boolean): SerializedHttpResponse =>
+    (trackForwarded && wireDiverged && forwardedChunks.length > 0
+      ? { ...response, body: concatBytes(forwardedChunks) }
+      : response);
 
   for (let i = 0; i < maxIterations; i++) {
     debugLog(`${reqTag}: stream iteration ${i + 1}/${maxIterations}`);
@@ -327,21 +398,16 @@ export async function runAgentLoopStream(
         if (messageStartSent) return;
         messageStartSent = true;
       }
-      callbacks.onResponseChunk({ requestId: req.requestId, data: encoder.encode(event), done: false });
+      emitChunk({ requestId: req.requestId, data: encoder.encode(event), done: false });
     };
     try {
       streamResponse = await inner.handleRequestStream!(augReq, {
-        onResponseStart: (res) => {
-          if (!headersSent) {
-            callbacks.onResponseStart(res);
-            headersSent = true;
-          }
-        },
+        onResponseStart: emitStart,
         onResponseChunk: (chunk) => {
           // Once suppression starts, drop everything of this iteration, including the provider's done chunk.
           if (suppressingChunks) return;
           forwardChunkAsEvents(chunk, eventBuffer, forwardEvent, (c) => {
-            if (!suppressingChunks) callbacks.onResponseChunk(c);
+            if (!suppressingChunks) emitChunk(c);
           });
         },
       });
@@ -360,12 +426,13 @@ export async function runAgentLoopStream(
         responseBody = encoder.encode(JSON.stringify(cleaned));
       } catch { /* non-JSON — use as-is */ }
       const cleanedResponse = { ...response, body: responseBody };
+      const hadForwardedBeforeCatch = forwardedChunks.length > 0;
       if (!headersSent) {
         callbacks.onResponseStart(cleanedResponse);
         headersSent = true;
       }
-      callbacks.onResponseChunk({ requestId: req.requestId, data: responseBody, done: true });
-      return cleanedResponse;
+      emitChunk({ requestId: req.requestId, data: responseBody, done: true });
+      return withForwardedBody(cleanedResponse, hasPriorIterations || suppressingChunks || hadForwardedBeforeCatch);
     }
 
     // Parse the buffered SSE response to check for tool calls
@@ -374,7 +441,7 @@ export async function runAgentLoopStream(
       responseBody = parseSSEResponse(streamResponse.body, format);
     } catch {
       // Can't parse — treat as done
-      return streamResponse;
+      return withForwardedBody(streamResponse, hasPriorIterations || suppressingChunks);
     }
 
     const action = inspectResponse(responseBody, format);
@@ -382,11 +449,13 @@ export async function runAgentLoopStream(
       if (suppressingChunks) {
         // We suppressed chunks (detected internal tool call) but inspectResponse
         // resolved as done (e.g. mixed buyer+internal calls). Close the buyer's stream.
-        callbacks.onResponseChunk({ requestId: req.requestId, data: new Uint8Array(0), done: true });
+        emitChunk({ requestId: req.requestId, data: new Uint8Array(0), done: true });
       }
       debugLog(`${reqTag}: stream iteration ${i + 1} done (no internal tool calls)`);
-      return streamResponse;
+      return withForwardedBody(streamResponse, hasPriorIterations || suppressingChunks);
     }
+
+    hasPriorIterations = true;
 
     // Internal tool calls found — execute them
     debugLog(`${reqTag}: stream iteration ${i + 1} — executing ${action.internalCalls.length} tool(s): ${action.internalCalls.map(c => c.name).join(', ')}`);
@@ -411,16 +480,13 @@ export async function runAgentLoopStream(
     if (format === 'anthropic' && messageStartSent && eventHasMessageStart(event)) return;
     // Responses API: suppress response.created if we already sent one
     if (format === 'openai-responses' && messageStartSent && eventHasResponseCreated(event)) return;
-    callbacks.onResponseChunk({ requestId: req.requestId, data: encoder.encode(event), done: false });
+    emitChunk({ requestId: req.requestId, data: encoder.encode(event), done: false });
   };
-  return inner.handleRequestStream!(finalReq, {
-    onResponseStart: (res) => {
-      if (!headersSent) {
-        callbacks.onResponseStart(res);
-      }
-    },
+  const finalResponse = await inner.handleRequestStream!(finalReq, {
+    onResponseStart: emitStart,
     onResponseChunk: (chunk) => {
-      forwardChunkAsEvents(chunk, finalEventBuffer, forwardFinalEvent, (c) => { callbacks.onResponseChunk(c); });
+      forwardChunkAsEvents(chunk, finalEventBuffer, forwardFinalEvent, (c) => { emitChunk(c); });
     },
   });
+  return withForwardedBody(finalResponse, hasPriorIterations);
 }

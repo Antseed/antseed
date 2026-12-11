@@ -1252,6 +1252,7 @@ export class BuyerPaymentNegotiator {
     // delivered response: nothing is owed for it, either way.
     if (requestId && response.statusCode < 400) this._bpm.recordDeliveredResponse(peer.peerId, requestId, {
       costUsdc,
+      ...(tokenCostUsdc > 0n && unitCostUsdc > 0n ? { tokenCostUsdc, unitCostUsdc } : {}),
       service,
       usage: {
         inputTokens: BigInt(usage.inputTokens),
