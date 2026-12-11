@@ -253,11 +253,6 @@ contract AntseedColonyPool is AntseedSellerDelegation {
     /// @notice Net ANTS (after operator fee) pulled into the pool per emissions contract and epoch.
     mapping(address => mapping(uint256 => uint256)) public epochAnts;
     mapping(address => mapping(uint256 => mapping(address => uint256))) public antsClaimed;
-    /// @notice Whether `sweepAntsDust` took an epoch's rounding residue. Its
-    ///         shares then stay with their accounts on a payout change: a
-    ///         merged share can round up past the two it merged, which the
-    ///         epoch's swept ANTS no longer cover.
-    mapping(address => mapping(uint256 => bool)) public antsDustSwept;
 
     /// @notice Emissions contracts the registry named while this pool settled:
     ///         with the registry's current one, the only ones it pulls seller
@@ -306,7 +301,6 @@ contract AntseedColonyPool is AntseedSellerDelegation {
     event UnattributedHeld(bytes32 indexed channelId, uint256 gross, uint256 net);
     event HeldReleased(bytes32 indexed channelId, uint256 net);
     event HeldReleaseScheduled(bytes32 indexed channelId, uint256 releaseAt);
-    event AntsDustSwept(address indexed emissions, uint256 indexed epoch, uint256 amount);
     event PayoutSet(address indexed worker, address indexed payout, uint256 nonce);
     event EarningsMoved(address indexed from, address indexed to, uint256 usdcAmount);
     event AgentRegistered(uint256 indexed agentId);
@@ -331,7 +325,6 @@ contract AntseedColonyPool is AntseedSellerDelegation {
     error UnexpectedToken();
     error AgentStillInUse();
     error HeldStillClaimable(uint256 releaseAt);
-    error EpochNotFullyClaimed();
     error EmissionsNotPulled(address emissions, uint256 epoch);
 
     /// @param _registry AntSeed address book.
@@ -559,8 +552,8 @@ contract AntseedColonyPool is AntseedSellerDelegation {
     /// @notice Pay a linked `worker`'s own ANTS share of funded `epochs` of
     ///         `emissions` to its payout wallet: the shares `setPayout` left
     ///         with the worker key (epochs outside its migration window, or
-    ///         whose dust was swept). Callable by anyone, since the ANTS only
-    ///         ever go where the worker itself linked.
+    ///         a replaced emissions contract's). Callable by anyone, since the
+    ///         ANTS only ever go where the worker itself linked.
     function claimAntsFor(address worker, address emissions, uint256[] calldata epochs) external nonReentrant {
         address payout = payoutOf[worker];
         if (payout == address(0) || payout == worker) revert NoPayout();
@@ -596,10 +589,10 @@ contract AntseedColonyPool is AntseedSellerDelegation {
     ///         What the worker earned before the change moves to `payout`
     ///         too: its unclaimed USDC, and its ANTS share of the current
     ///         emissions contract's current epoch and the
-    ///         `MAX_EPOCHS_PER_CLAIM` before it, except epochs whose dust was
-    ///         swept. Other ANTS shares (older epochs, or a replaced emissions
-    ///         contract's) stay with the worker key: it claims them itself, or
-    ///         anyone sends them to `payout` with `claimAntsFor`.
+    ///         `MAX_EPOCHS_PER_CLAIM` before it. Other ANTS shares (older
+    ///         epochs, or a replaced emissions contract's) stay with the
+    ///         worker key: it claims them itself, or anyone sends them to
+    ///         `payout` with `claimAntsFor`.
     function setPayout(address worker, address payout, uint256 deadline, bytes calldata signature) external {
         if (worker == address(0) || payout == address(0)) revert InvalidAddress();
         if (block.timestamp > deadline) revert SignatureExpired();
@@ -618,8 +611,7 @@ contract AntseedColonyPool is AntseedSellerDelegation {
 
     /// @dev Moves unclaimed USDC and recent epoch shares. Moving weight and
     ///      claimed amounts together keeps pending ANTS non-negative, and the
-    ///      merged floor never exceeds the two exact shares, so totals hold
-    ///      while the epoch keeps all its ANTS (not once its dust was swept).
+    ///      merged floor never exceeds the two exact shares, so totals hold.
     function _moveEarnings(address from, address to) internal {
         if (from == to) return;
         uint256 usdc = usdcBalance[from];
@@ -644,7 +636,7 @@ contract AntseedColonyPool is AntseedSellerDelegation {
     function _moveEpochShare(address emissions, uint256 epoch, address from, address to) internal {
         mapping(address => uint256) storage weights = epochWeight[emissions][epoch];
         uint256 weight = weights[from];
-        if (weight == 0 || antsDustSwept[emissions][epoch]) return;
+        if (weight == 0) return;
         weights[from] = 0;
         weights[to] += weight;
         mapping(address => uint256) storage claims = antsClaimed[emissions][epoch];
@@ -723,39 +715,6 @@ contract AntseedColonyPool is AntseedSellerDelegation {
         uint256 amount = balance - owed;
         usdc.safeTransfer(recipient, amount);
         emit OrphanUsdcSwept(recipient, amount);
-    }
-
-    /// @notice Give the ANTS rounding residue of `epoch` of `emissions` to
-    ///         `remainderRecipient` (`antsOwed`) once every share of it was
-    ///         claimed. Shares round down, so up to one unit per account is
-    ///         left behind. `accounts`, strictly ascending, must carry all of
-    ///         the epoch's weight (none still held for a later tail) and have
-    ///         nothing left to claim, so nothing anyone could claim is taken.
-    ///         The residue leaves `epochAnts`, which keeps every later pull for
-    ///         the epoch solvent, and the epoch's shares stop moving on a payout
-    ///         change (`antsDustSwept`), so no merge rounds up into it.
-    function sweepAntsDust(address emissions, uint256 epoch, address[] calldata accounts) external onlyOwner {
-        uint256 totalWeight = epochTotalWeight[emissions][epoch];
-        if (totalWeight == 0 || epochHeldWeight[emissions][epoch] != 0) revert EpochNotFullyClaimed();
-        uint256 weight;
-        uint256 claimed;
-        address prev;
-        for (uint256 i = 0; i < accounts.length; i++) {
-            address account = accounts[i];
-            if (account <= prev) revert InvalidAddress();
-            prev = account;
-            if (_pendingAnts(account, emissions, epoch) != 0) revert EpochNotFullyClaimed();
-            weight += epochWeight[emissions][epoch][account];
-            claimed += antsClaimed[emissions][epoch][account];
-        }
-        // Every account with weight is listed: an account without weight has claimed nothing.
-        if (weight != totalWeight) revert EpochNotFullyClaimed();
-        uint256 dust = epochAnts[emissions][epoch] - claimed;
-        if (dust == 0) revert NothingToClaim();
-        epochAnts[emissions][epoch] -= dust;
-        antsDustSwept[emissions][epoch] = true;
-        antsOwed[remainderRecipient] += dust;
-        emit AntsDustSwept(emissions, epoch, dust);
     }
 
     // ═══════════════════════════════════════════════════════════════════

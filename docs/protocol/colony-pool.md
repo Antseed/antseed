@@ -1180,9 +1180,8 @@ the operator fee) in proportion to its weight. Workers claim USDC with
 `claimUsdc()` and ANTS with `claimAnts(emissions, epochs)`;
 `claimAntsFor(worker, emissions, epochs)` sends a linked worker's own ANTS to
 its payout wallet. Both emit `AntsClaimed(account, to, emissions, epochs,
-amount)`. Once every share of an epoch was claimed, the owner can credit its
-rounding residue to `remainderRecipient` with `sweepAntsDust(emissions,
-epoch, accounts)`.
+amount)`. Shares round down, so a fully claimed epoch can leave a few units
+of rounding residue in the pool; nothing takes them out.
 
 The pool must own its ERC-8004 agent to be staked and to receive emissions.
 The owner mints one for the pool with `registerAgent(agentURI)` (or transfers
@@ -1211,9 +1210,8 @@ keccak256(abi.encode(keccak256("antseed-worker-payout/v1"), chainid, pool, worke
 on each change, so a link cannot be replayed. Linking also moves what the
 worker already earned: its unclaimed USDC, and its ANTS weight (with what it
 already claimed) for the current emissions contract's current epoch and the
-`MAX_EPOCHS_PER_CLAIM` before it, except epochs whose dust was swept. Other
-ANTS shares (older epochs, a replaced emissions contract's, or a swept
-epoch's) stay with the worker key: it can claim them itself, or anyone can
+`MAX_EPOCHS_PER_CLAIM` before it. Other ANTS shares (older epochs, or a
+replaced emissions contract's) stay with the worker key: it can claim them itself, or anyone can
 send them to the worker's payout wallet with
 `claimAntsFor(worker, emissions, epochs)` (which reverts while no payout is linked).
 Antseed Colony adds those epochs to its claim, so the owner's Claim pays them too.
