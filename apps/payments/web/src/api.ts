@@ -232,11 +232,11 @@ export interface ColonyState {
     antsEpochs: number[];
     /**
      * Finished epochs the pool earned ANTS for but hasn't pulled from emissions yet, each with the
-     * emissions contract it is pulled from: the current one (`emissions`, claimEpochEmissions) or one
-     * the registry has since replaced (claimEpochEmissionsFrom).
+     * emissions contract it is pulled from: the registry's current one (`emissions`) or one it has
+     * since replaced.
      */
     unpulledEpochs: ColonyEmissionsPull[];
-    /** The registry's current emissions contract: a pull from it is a plain claimEpochEmissions. */
+    /** The registry's current emissions contract, when the Mac app read it. */
     emissions: string;
     /** Epochs whose ANTS stayed with the Mac's key when it linked (older than the link moves); claimAntsFor sends them to the payout. Counted in `ants`. */
     workerAntsEpochs: number[];
@@ -244,6 +244,10 @@ export interface ColonyState {
     antsTransferable: boolean;
     /** ANTS the pool owes the payout wallet outright rather than by epoch (its operator fee, or an epoch nobody earned in); claimOwedAnts sends them. Counted in `ants`. */
     outrightAnts: string;
+    /** The block every read of this answer was made at: ANTS are claimed only from a read at or after the pull's block. */
+    block: number;
+    /** Why the ANTS could not be read, when the USDC could: the USDC can be claimed alone; the ANTS fields are empty and must not be claimed from. */
+    antsError: string | null;
   } | null;
   /** False when the Mac app could not read the pool for this answer: `claim` is then its last read, to show but not to claim from. */
   claimFresh: boolean;
@@ -259,8 +263,10 @@ export interface ColonyPayoutAuthorization {
   signature: string;
 }
 
-export async function getColony(): Promise<ColonyState> {
-  return fetchJson('/api/colony');
+/** What Antseed Colony says now; with `minBlock`, read at that block or later (after a transaction confirmed there). */
+export async function getColony(minBlock?: bigint): Promise<ColonyState> {
+  if (minBlock === undefined) return fetchJson('/api/colony');
+  return fetchJson('/api/colony', { method: 'POST', body: JSON.stringify({ minBlock: Number(minBlock) }) });
 }
 
 /** Asks the Mac app to sign a link of its earnings to `payout` (the connected wallet). */

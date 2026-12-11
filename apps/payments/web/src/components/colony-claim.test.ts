@@ -1,17 +1,18 @@
 import { describe, expect, it, vi } from 'vitest';
 import type { ColonyState } from '../api';
 import { claimColonyRewards, colonyAntsToClaim, colonyClaimable, colonyClaimComplete, colonyPulls, type ColonyClaimCall } from './colony-claim';
+import { WalletStepError } from './pool-transaction';
 
 const CURRENT = '0x8000000000000000000000000000000000000008';
 const PREVIOUS = '0x9000000000000000000000000000000000000009';
 /** An epoch to pull from the current emissions contract. */
 const at = (epoch: number) => ({ source: CURRENT, epoch });
 
-/** What the Mac app answers, with `claim` over an empty one. */
+/** What the Mac app answers, with `claim` over an empty one read at block 100 (after any pull here). */
 function colony(claim: Partial<NonNullable<ColonyState['claim']>>, claimFresh = true): ColonyState {
   return {
     pool: '0x2000000000000000000000000000000000000002', worker: '0x4000000000000000000000000000000000000004', payout: '0x3000000000000000000000000000000000000003',
-    claim: { usdc: '0', ants: '0', antsEpochs: [], unpulledEpochs: [], emissions: CURRENT, workerAntsEpochs: [], antsTransferable: true, outrightAnts: '0', ...claim },
+    claim: { usdc: '0', ants: '0', antsEpochs: [], unpulledEpochs: [], emissions: CURRENT, workerAntsEpochs: [], antsTransferable: true, outrightAnts: '0', block: 100, antsError: null, ...claim },
     claimFresh,
   };
 }
@@ -57,15 +58,15 @@ describe('colonyAntsToClaim', () => {
 describe('colonyPulls', () => {
   const pullsOf = (unpulledEpochs: unknown[]) => colonyPulls(colony({ unpulledEpochs: unpulledEpochs as never }));
 
-  it('takes pulls naming the current emissions contract, in any case, as pulls from the current one', () => {
-    expect(pullsOf([at(3), { source: CURRENT.toUpperCase().replace('0X', '0x'), epoch: 4 }])).toEqual({
-      groups: [{ source: null, epochs: [3, 4] }], count: 2, invalid: 0,
+  it('groups pulls by the emissions contract they name, in any case, each epoch once', () => {
+    expect(pullsOf([at(3), { source: CURRENT.toUpperCase().replace('0X', '0x'), epoch: 4 }, at(3)])).toEqual({
+      groups: [{ source: CURRENT, epochs: [3, 4] }], count: 2, invalid: 0,
     });
   });
 
-  it('groups pulls naming an earlier emissions contract by that contract', () => {
-    expect(pullsOf([{ source: PREVIOUS, epoch: 1 }, at(5), { source: PREVIOUS, epoch: 2 }])).toEqual({
-      groups: [{ source: PREVIOUS, epochs: [1, 2] }, { source: null, epochs: [5] }], count: 3, invalid: 0,
+  it('groups pulls naming an earlier emissions contract by that contract, in the order listed', () => {
+    expect(pullsOf([{ source: PREVIOUS, epoch: 2 }, at(5), { source: PREVIOUS, epoch: 1 }])).toEqual({
+      groups: [{ source: PREVIOUS, epochs: [2, 1] }, { source: CURRENT, epochs: [5] }], count: 3, invalid: 0,
     });
   });
 
@@ -81,8 +82,9 @@ describe('claimColonyRewards', () => {
 
   /**
    * A wallet connected as the payout account that sends every transaction, numbering their hashes
-   * in order. `reloads` answers the claim's reads of the Mac app in turn: the one before the first
-   * transaction, then the one after the pulls.
+   * (and blocks) in order. `reloads` answers the claim's reads of the Mac app in turn: the one before
+   * the first transaction, then the one after the pulls. The pool settled under PREVIOUS only; its
+   * registry names CURRENT.
    */
   function wallet(reloads: Array<ColonyState | null>) {
     const sent: ColonyClaimCall[] = [];
@@ -91,10 +93,15 @@ describe('claimColonyRewards', () => {
     const send = vi.fn(async (_pool: string, call: ColonyClaimCall, account: string) => {
       sent.push(call);
       accounts.push(account);
-      return `0x${sent.length}` as `0x${string}`;
+      return { hash: `0x${sent.length}` as `0x${string}`, block: BigInt(sent.length) };
     });
-    const reload = vi.fn(async () => reloads.shift() ?? null);
-    return { sent, accounts, active, actions: { send, reload, onStep: () => {}, wallet: () => ({ ...active }) } };
+    const reload = vi.fn(async (_minBlock?: bigint) => reloads.shift() ?? null);
+    const recordedSources = new Set<string>([PREVIOUS]);
+    const emissions = {
+      recorded: vi.fn(async (_pool: string, source: string) => recordedSources.has(source)),
+      current: vi.fn(async () => CURRENT as string),
+    };
+    return { sent, accounts, active, recordedSources, actions: { send, reload, onStep: () => {}, wallet: () => ({ ...active }), emissions } };
   }
 
   /** Claims from `start`, which the read before the first transaction confirms, then `after`. */
@@ -106,7 +113,7 @@ describe('claimColonyRewards', () => {
   it('claims the USDC, pulls the pool’s ANTS and claims what the read after the pull lists, all from the payout account', async () => {
     const { sent, accounts, run } = claim(state({ usdc: '7', unpulledEpochs: [at(2)] }), [state({ ants: '9', antsEpochs: [2], workerAntsEpochs: [1], outrightAnts: '4' }, true)]);
     await expect(run()).resolves.toEqual({
-      last: '0x5', paid: true, notes: [],
+      last: '0x5', paid: true, notes: [], deferred: [],
       confirmed: ['the USDC', 'the pull of the pool’s ANTS', 'ANTS', 'this Mac’s earlier ANTS', 'the ANTS owed outright'],
     });
     expect(sent).toEqual([
@@ -164,10 +171,10 @@ describe('claimColonyRewards', () => {
     actions.send.mockImplementation(async (_pool: string, call: ColonyClaimCall) => {
       if (call.functionName === 'claimAnts') throw new Error('User rejected the request.');
       sent.push(call);
-      return `0x${sent.length}` as `0x${string}`;
+      return { hash: `0x${sent.length}` as `0x${string}`, block: BigInt(sent.length) };
     });
     const result = await run();
-    expect(result).toEqual({ last: '0x1', paid: true, confirmed: ['the USDC'], notes: ['User rejected the request.'] });
+    expect(result).toEqual({ last: '0x1', paid: true, confirmed: ['the USDC'], notes: ['User rejected the request.'], deferred: [] });
     expect(colonyClaimComplete(result)).toBe(false);
     // Nothing after the rejected step is sent: the retry reads what is left.
     expect(sent).toEqual([{ functionName: 'claimUsdc' }]);
@@ -180,7 +187,7 @@ describe('claimColonyRewards', () => {
       accounts.push(account);
       // The user picks another account in the wallet while the USDC claim confirms.
       active.address = '0x5000000000000000000000000000000000000005';
-      return `0x${sent.length}` as `0x${string}`;
+      return { hash: `0x${sent.length}` as `0x${string}`, block: BigInt(sent.length) };
     });
     const result = await run();
     expect(result).toMatchObject({ paid: true, confirmed: ['the USDC'], notes: [expect.stringMatching(/switched accounts/)] });
@@ -194,7 +201,7 @@ describe('claimColonyRewards', () => {
     actions.send.mockImplementation(async (_pool: string, call: ColonyClaimCall) => {
       sent.push(call);
       active.connector = 'walletConnect';
-      return `0x${sent.length}` as `0x${string}`;
+      return { hash: `0x${sent.length}` as `0x${string}`, block: BigInt(sent.length) };
     });
     const result = await run();
     expect(result.notes).toEqual([expect.stringMatching(/switched accounts/)]);
@@ -216,7 +223,7 @@ describe('claimColonyRewards', () => {
 
   it('reads the pool again before the first transaction and claims what that read lists', async () => {
     const { sent, actions } = wallet([state({ ants: '3', antsEpochs: [4] }, true)]);
-    await expect(claimColonyRewards(state({ usdc: '7', ants: '3', antsEpochs: [3] }, false), actions)).resolves.toEqual({ last: '0x1', paid: true, confirmed: ['ANTS'], notes: [] });
+    await expect(claimColonyRewards(state({ usdc: '7', ants: '3', antsEpochs: [3] }, false), actions)).resolves.toEqual({ last: '0x1', paid: true, confirmed: ['ANTS'], notes: [], deferred: [] });
     expect(sent).toEqual([{ functionName: 'claimAnts', args: [[4n]] }]);
   });
 
@@ -254,17 +261,68 @@ describe('claimColonyRewards', () => {
     expect(nothing.actions.reload).toHaveBeenCalledTimes(1);
   });
 
-  it('reports a USDC claim whose emissions pull the wallet rejected as partial, not complete', async () => {
-    const { sent, actions, run } = claim(state({ usdc: '7', unpulledEpochs: [at(2)] }), [state({}, true)]);
+  it('stops at an emissions pull the user rejects in the wallet: no later pull or claim asks for approval', async () => {
+    const start = state({ usdc: '7', ants: '3', antsEpochs: [1], unpulledEpochs: [at(2), { source: PREVIOUS, epoch: 3 }] });
+    const { sent, actions, run } = claim(start, [state({ ants: '3', antsEpochs: [1] }, true)]);
     actions.send.mockImplementation(async (_pool: string, call: ColonyClaimCall) => {
-      if (call.functionName === 'claimEpochEmissions') throw new Error('User rejected the request.');
+      if (call.functionName === 'claimEpochEmissions') throw new WalletStepError('You rejected the transaction in the wallet, so it wasn’t sent.');
       sent.push(call);
-      return `0x${sent.length}` as `0x${string}`;
+      return { hash: `0x${sent.length}` as `0x${string}`, block: BigInt(sent.length) };
     });
     const result = await run();
-    expect(result).toMatchObject({ last: '0x1', paid: true });
-    expect(result.notes).toEqual([expect.stringMatching(/User rejected the request/)]);
+    expect(result).toMatchObject({ last: '0x1', paid: true, confirmed: ['the USDC'], notes: [expect.stringMatching(/You rejected/)] });
     expect(colonyClaimComplete(result)).toBe(false);
+    // Neither the second pull nor the funded epoch's claim was asked for.
+    expect(sent).toEqual([{ functionName: 'claimUsdc' }]);
+    expect(actions.reload).toHaveBeenCalledTimes(1);
+
+    // With nothing confirmed yet, the rejection is the claim's error.
+    const first = claim(state({ unpulledEpochs: [at(2), { source: PREVIOUS, epoch: 3 }] }));
+    first.actions.send.mockRejectedValueOnce(new WalletStepError('The transaction was canceled in the wallet, so it did nothing.'));
+    await expect(first.run()).rejects.toThrow(/canceled in the wallet/);
+    expect(first.actions.send).toHaveBeenCalledTimes(1);
+  });
+
+  it('claims ANTS only from a read at or after the pull’s block, never from one that predates it', async () => {
+    // The pull confirms in block 2; the Mac app's next read is from block 1, still showing the epoch unpulled.
+    const { sent, actions, run } = claim(state({ usdc: '7', unpulledEpochs: [at(2)] }), [state({ unpulledEpochs: [at(2)], block: 1 }, true)]);
+    const result = await run();
+    expect(actions.reload).toHaveBeenLastCalledWith(2n);
+    expect(result).toMatchObject({ paid: true, confirmed: ['the USDC', 'the pull of the pool’s ANTS'], notes: [expect.stringMatching(/from before the pull/)] });
+    expect(colonyClaimComplete(result)).toBe(false);
+    expect(sent.map((call) => call.functionName)).toEqual(['claimUsdc', 'claimEpochEmissions']);
+  });
+
+  it('claims the USDC alone, as partial, when the Mac app could read the USDC but not the ANTS', async () => {
+    const unread = state({ usdc: '7', antsError: 'pendingAnts reverted' });
+    expect(colonyClaimable(unread)).toMatchObject({ usdc: 7n, ants: 0n, unpulled: 0, nothing: false });
+    const { sent, run } = claim(unread);
+    const result = await run();
+    expect(sent).toEqual([{ functionName: 'claimUsdc' }]);
+    expect(result).toMatchObject({ paid: true, confirmed: ['the USDC'], notes: [expect.stringMatching(/ANTS couldn’t be read/)] });
+    expect(colonyClaimComplete(result)).toBe(false);
+  });
+
+  it('never calls a USDC-only claim complete while the pool keeps the ANTS until transfers open', async () => {
+    const { sent, run } = claim(state({ usdc: '7', ants: '3', antsEpochs: [1], antsTransferable: false }));
+    const result = await run();
+    expect(sent).toEqual([{ functionName: 'claimUsdc' }]);
+    expect(result).toMatchObject({ notes: [], deferred: [expect.stringMatching(/until ANTS transfers open/)] });
+    expect(colonyClaimComplete(result)).toBe(false);
+  });
+
+  it('pulls from exactly the planned emissions contract: by name once the pool settled under it, else only while the registry names it', async () => {
+    const recorded = claim(state({ unpulledEpochs: [at(2)] }), [state({ ants: '3', antsEpochs: [2] }, true)]);
+    recorded.recordedSources.add(CURRENT);
+    await recorded.run();
+    expect(recorded.sent[0]).toEqual({ functionName: 'claimEpochEmissionsFrom', args: [CURRENT, [2n]] });
+
+    // The registry moved to another contract after the Mac app read it: that pull is not sent.
+    const moved = claim(state({ ants: '3', antsEpochs: [1], unpulledEpochs: [at(2)] }), [state({ ants: '3', antsEpochs: [1], unpulledEpochs: [at(2)] })]);
+    moved.actions.emissions.current.mockResolvedValue('0xa00000000000000000000000000000000000000a');
+    const result = await moved.run();
+    expect(moved.sent).toEqual([{ functionName: 'claimAnts', args: [[1n]] }]);
+    expect(result.notes).toEqual([expect.stringMatching(/epochs 2 weren’t pulled \(the pool’s registry now names/)]);
   });
 
   it('does not call a pull that paid the wallet nothing a claim', async () => {

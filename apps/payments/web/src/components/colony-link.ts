@@ -1,5 +1,6 @@
 import type { Address, Hex } from 'viem';
 import type { ColonyPayoutAuthorization } from '../api';
+import type { SentTransaction } from './pool-transaction';
 
 /** Reads of payoutOf after setPayout confirms, and the wait between them (a load-balanced RPC can lag the receipt). */
 const PAYOUT_READ_ATTEMPTS = 5;
@@ -33,7 +34,7 @@ export async function linkColonyPayout(
     reviewed: ReviewedColonyLink;
     hasCode: (pool: Address) => Promise<boolean>;
     payoutOf: (pool: Address, worker: Address) => Promise<Address>;
-    send: (pool: string, call: { functionName: 'setPayout'; args: readonly [Address, Address, bigint, Hex] }, account: Address) => Promise<Hex>;
+    send: (pool: string, call: { functionName: 'setPayout'; args: readonly [Address, Address, bigint, Hex] }, account: Address) => Promise<SentTransaction>;
     wait?: (ms: number) => Promise<unknown>;
   },
 ): Promise<Hex> {
@@ -53,7 +54,7 @@ export async function linkColonyPayout(
   } catch {
     throw notPool;
   }
-  const hash = await send(authorization.pool, {
+  const { hash } = await send(authorization.pool, {
     functionName: 'setPayout',
     args: [worker, authorization.payout as Address, BigInt(authorization.deadline), authorization.signature as Hex],
   }, reviewed.payout as Address);

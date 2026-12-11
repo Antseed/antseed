@@ -28,6 +28,15 @@ export const COLONY_POOL_ABI = parseAbi([
   'function claimOwedAnts()',
   'function claimEpochEmissions(uint256[] epochs)',
   'function claimEpochEmissionsFrom(address emissions, uint256[] epochs)',
+  // Which call a pull takes: claimEpochEmissionsFrom for a contract the pool settled under, else
+  // claimEpochEmissions while the registry still names the planned one.
+  'function emissionsSource(address emissions) view returns (bool)',
+  'function registry() view returns (address)',
   // Claims wait until ANTS transfers open; the wallet shows this by name.
   'error AntsNotTransferableYet()',
+])
+
+/** AntseedRegistry: the emissions contract it names now (a colony pool's `claimEpochEmissions` pulls from it). */
+export const REGISTRY_EMISSIONS_ABI = parseAbi([
+  'function emissions() view returns (address)',
 ])

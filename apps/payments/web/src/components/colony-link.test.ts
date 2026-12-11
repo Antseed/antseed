@@ -10,7 +10,7 @@ const authorization = { chainId: 8453, pool: POOL, worker: WORKER, payout: WALLE
 
 function chain({ code = true, records = true }: { code?: boolean; records?: boolean } = {}) {
   let payout: string = ZERO;
-  const send = vi.fn(async () => { if (records) payout = WALLET; return '0xabc' as const; });
+  const send = vi.fn(async () => { if (records) payout = WALLET; return { hash: '0xabc' as const, block: 1n }; });
   const payoutOf = vi.fn(async () => payout as Address);
   const reviewed = { pool: POOL, worker: WORKER, payout: WALLET, chainId: 8453 };
   return { send, payoutOf, actions: { reviewed, hasCode: async () => code, payoutOf, send, wait: async () => {} } };

@@ -2,23 +2,26 @@ import { useCallback, useEffect, useState } from 'react';
 import { useAccount, useConfig, usePublicClient, useWriteContract } from 'wagmi';
 import { getAccount } from 'wagmi/actions';
 import { formatUnits, type Address, type Hex } from 'viem';
-import { COLONY_POOL_ABI } from '@antseed/wallet-config/abis';
+import { COLONY_POOL_ABI, REGISTRY_EMISSIONS_ABI } from '@antseed/wallet-config/abis';
 import type { PaymentConfig } from '../types';
 import { getColony, signColonyLink, type ColonyState } from '../api';
 import { getErrorMessage, usePaymentNetwork } from '../payment-network';
 import { formatAntsAmount, formatUsd, truncateAddress } from '../utils/format';
 import { ConnectWalletAction } from './ConnectWalletAction';
-import { claimColonyRewards, colonyClaimable, colonyClaimComplete, type ColonyClaimCall } from './colony-claim';
+import { claimColonyRewards, colonyClaimable, colonyClaimComplete, type ColonyClaimCall, type ColonyEmissionsReads } from './colony-claim';
 import { linkColonyPayout } from './colony-link';
-import { confirmPoolTransaction, type ActiveWallet } from './pool-transaction';
+import { confirmPoolTransaction, isWalletRejection, WalletStepError, type ActiveWallet, type SentTransaction } from './pool-transaction';
 
-/** What Antseed Colony says about its pool and payout wallet; reloads on demand. */
-export function useColony(enabled: boolean): { colony: ColonyState | null; error: string | null; reload: () => Promise<ColonyState | null> } {
+/**
+ * What Antseed Colony says about its pool and payout wallet; reloads on demand, with `minBlock`
+ * read at that block or later.
+ */
+export function useColony(enabled: boolean): { colony: ColonyState | null; error: string | null; reload: (minBlock?: bigint) => Promise<ColonyState | null> } {
   const [colony, setColony] = useState<ColonyState | null>(null);
   const [error, setError] = useState<string | null>(null);
-  const reload = useCallback(async () => {
+  const reload = useCallback(async (minBlock?: bigint) => {
     try {
-      const next = await getColony();
+      const next = await getColony(minBlock);
       setColony(next);
       setError(null);
       return next;
@@ -35,7 +38,8 @@ type PaymentNetwork = ReturnType<typeof usePaymentNetwork>;
 
 /**
  * Sends one pool transaction from `account` on the component's payment network and returns the
- * transaction that landed (a gas speed-up's, say); a cancel or a different transaction in its place throws.
+ * transaction that landed (a gas speed-up's, say) with its block. A rejection in the wallet, or a
+ * cancel or a different transaction in its place, throws a WalletStepError.
  */
 function usePoolTransaction({ expectedChainId, ensureCorrectNetwork }: Pick<PaymentNetwork, 'expectedChainId' | 'ensureCorrectNetwork'>) {
   const client = usePublicClient({ chainId: expectedChainId });
@@ -44,9 +48,15 @@ function usePoolTransaction({ expectedChainId, ensureCorrectNetwork }: Pick<Paym
     pool: string,
     call: { functionName: 'setPayout'; args: readonly [Address, Address, bigint, Hex] } | ColonyClaimCall,
     account: Address,
-  ): Promise<Hex> => {
+  ): Promise<SentTransaction> => {
     await ensureCorrectNetwork();
-    const hash = await writeContractAsync({ account, address: pool as Address, abi: COLONY_POOL_ABI, chainId: expectedChainId, ...call } as Parameters<typeof writeContractAsync>[0]);
+    let hash: Hex;
+    try {
+      hash = await writeContractAsync({ account, address: pool as Address, abi: COLONY_POOL_ABI, chainId: expectedChainId, ...call } as Parameters<typeof writeContractAsync>[0]);
+    } catch (error) {
+      if (isWalletRejection(error)) throw new WalletStepError('You rejected the transaction in the wallet, so it wasn’t sent.');
+      throw error;
+    }
     return confirmPoolTransaction(client!, hash);
   }, [client, ensureCorrectNetwork, expectedChainId, writeContractAsync]);
 }
@@ -73,6 +83,18 @@ function usePoolReads(expectedChainId: number | undefined) {
   };
 }
 
+/** Reads the emissions contracts a pull can name, on the component's payment network. */
+function useEmissionsReads(expectedChainId: number | undefined): ColonyEmissionsReads {
+  const client = usePublicClient({ chainId: expectedChainId });
+  const recorded = useCallback(async (pool: Address, source: Address) =>
+    client!.readContract({ address: pool, abi: COLONY_POOL_ABI, functionName: 'emissionsSource', args: [source] }), [client]);
+  const current = useCallback(async (pool: Address) => {
+    const registry = await client!.readContract({ address: pool, abi: COLONY_POOL_ABI, functionName: 'registry' });
+    return client!.readContract({ address: registry, abi: REGISTRY_EMISSIONS_ABI, functionName: 'emissions' });
+  }, [client]);
+  return { recorded, current };
+}
+
 interface PayColonyProps {
   config: PaymentConfig | null;
   colony: ColonyState | null;
@@ -81,8 +103,10 @@ interface PayColonyProps {
 
 /**
  * Links the Mac's earnings to the connected wallet: the Mac app signs the
- * link for this wallet, and the wallet submits it (AntseedColonyPool.setPayout),
- * which also moves what the Mac already earned.
+ * link for this wallet, and the wallet submits it (AntseedColonyPool.setPayout).
+ * setPayout moves only what the Mac's own key holds (its unclaimed USDC and its
+ * recent epochs' ANTS): what the pool already credited to an earlier payout
+ * wallet stays with that wallet.
  */
 export function PayColonyLink({ config, colony, onDone }: PayColonyProps) {
   const { address, isConnected } = useAccount();
@@ -147,9 +171,14 @@ export function PayColonyLink({ config, colony, onDone }: PayColonyProps) {
         {running && <span className="pc-pay-spinner" aria-hidden="true" />}
         {linkLabel()}
       </button>
-      <p className="pc-pay-fineprint">
-        You&apos;ll confirm one transaction. What this Mac already earned moves to this wallet too.
-      </p>
+      {!alreadyLinked && (
+        <p className="pc-pay-fineprint">
+          {colony?.payout
+            // A change: setPayout moves only what the Mac's key holds, and the earlier wallet's credits are its own.
+            ? <>You&apos;ll confirm one transaction. This Mac&apos;s earnings go to this wallet from then on. What the pool already credited to {truncateAddress(colony.payout)} stays there: claim it with that wallet.</>
+            : <>You&apos;ll confirm one transaction. This Mac&apos;s unclaimed USDC and its ANTS from recent epochs move to this wallet; older ANTS stay with the Mac&apos;s key, and Claim sends them here too.</>}
+        </p>
+      )}
     </div>
   );
 }
@@ -158,16 +187,17 @@ export function PayColonyLink({ config, colony, onDone }: PayColonyProps) {
  * Claims what the pool owes the payout wallet (claimColonyRewards). The Mac app
  * works out the epochs; this page only sends the transactions.
  */
-export function PayColonyClaim({ config, colony, onDone, reload }: PayColonyProps & { reload: () => Promise<ColonyState | null> }) {
+export function PayColonyClaim({ config, colony, onDone, reload }: PayColonyProps & { reload: (minBlock?: bigint) => Promise<ColonyState | null> }) {
   const { address, isConnected } = useAccount();
   const network = usePaymentNetwork(config);
   const { targetChainName, wrongChain, isSwitchingChain } = network;
   const send = usePoolTransaction(network);
+  const emissions = useEmissionsReads(network.expectedChainId);
   const wallet = useActiveWallet();
   const [running, setRunning] = useState(false);
   const [step, setStep] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
-  const [partial, setPartial] = useState<{ confirmed: string[]; notes: string[] } | null>(null);
+  const [partial, setPartial] = useState<{ confirmed: string[]; notes: string[]; deferred: string[] } | null>(null);
 
   if (!isConnected || !address) {
     return (
@@ -181,7 +211,7 @@ export function PayColonyClaim({ config, colony, onDone, reload }: PayColonyProp
   const payout = colony?.payout ?? null;
   const wrongWallet = Boolean(payout && payout.toLowerCase() !== address.toLowerCase());
   // Until ANTS transfers open, only the USDC can be claimed: the pool keeps the ANTS it owes.
-  const { usdc, ants, antsOpen, unpulled, nothing } = colonyClaimable(colony);
+  const { usdc, ants, antsOpen, antsError, unpulled, nothing } = colonyClaimable(colony);
 
   const claim = async () => {
     if (!colony?.pool) return;
@@ -189,11 +219,11 @@ export function PayColonyClaim({ config, colony, onDone, reload }: PayColonyProp
     setError(null);
     setPartial(null);
     try {
-      const result = await claimColonyRewards(colony, { send, reload, onStep: setStep, wallet });
+      const result = await claimColonyRewards(colony, { send, reload, onStep: setStep, wallet, emissions });
       if (colonyClaimComplete(result)) {
         onDone(result.last);
       } else {
-        // Some steps confirmed and some didn't: say which, and offer Claim again for the rest.
+        // Some steps confirmed and some didn't (or can't yet): say which, and offer Claim again for the rest.
         setPartial(result);
         await reload();
       }
@@ -230,11 +260,17 @@ export function PayColonyClaim({ config, colony, onDone, reload }: PayColonyProp
         </div>
       )}
       {error && <div className="pc-pay-error" role="alert">{error}</div>}
+      {antsError && !partial && (
+        <div className="pc-pay-error" role="status">
+          This Mac&apos;s ANTS couldn&apos;t be read just now, so Claim takes only the USDC. Reopen this page from the app to try the ANTS again.
+        </div>
+      )}
       {partial && (
         <div className="pc-pay-error" role="status">
           Not everything was claimed.
           {partial.confirmed.length > 0 && ` Confirmed: ${partial.confirmed.join(', ')}.`}
-          {' '}{partial.notes.join(' ')} Choose Claim again for the rest.
+          {partial.notes.length > 0 && ` ${partial.notes.join(' ')} Choose Claim again for the rest.`}
+          {partial.deferred.length > 0 && ` ${partial.deferred.join(' ')}`}
         </div>
       )}
       <button
