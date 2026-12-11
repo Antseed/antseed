@@ -296,8 +296,10 @@ export function buildNetworkServiceOffers(
         const billingModels = peer.providerServiceUnitBillingModels?.[provider]?.services?.[serviceId];
         // Routers are listed apart (see routing-services). Completed requests alone do not mark
         // a router: data services bill the same unit.
-        const billsCompletedRequests = Object.values(billingModels ?? {}).some(model => (model?.components ?? []).some(component => component.unit === 'completed_requests'));
-        if (protocols.some(isRoutingProtocol) || (billsCompletedRequests && !protocols.some(isDataServiceProtocol))) continue;
+        if (protocols.some(isRoutingProtocol)) continue;
+        if (!protocols.some(isDataServiceProtocol) && Object.values(billingModels ?? {}).some(
+          model => (model?.components ?? []).some(component => component.unit === 'completed_requests'),
+        )) continue;
         const capabilities = peer.providerServiceCapabilities?.[provider]?.services?.[serviceId];
         const categories = peer.providerServiceCategories?.[provider]?.services?.[serviceId];
         const protocol = resolveServiceProtocol(protocols, provider);
