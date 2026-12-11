@@ -339,8 +339,15 @@ function keyBytes(key: Uint8Array | string): Uint8Array {
  */
 export async function sealRequest(opts: SealRequestOptions): Promise<SealedRequest> {
   const parsed = JSON.parse(Buffer.from(opts.body).toString('utf-8')) as Record<string, unknown>;
-  const model = parsed['model'];
-  if (typeof model !== 'string' || model.length === 0) throw new Error('Request body must name a model');
+  const named = parsed['model'];
+  // Trimmed as the seller routes it, inside the ciphertext too: the worker checks the inner and outer names match its service.
+  const model = typeof named === 'string' ? named.trim() : '';
+  if (model.length === 0) throw new Error('Request body must name a model');
+  let body = opts.body;
+  if (model !== named) {
+    parsed['model'] = model;
+    body = new TextEncoder().encode(JSON.stringify(parsed));
+  }
   const given = opts.recipients ?? (opts.worker && opts.workerKey ? [{ worker: opts.worker, key: opts.workerKey }] : []);
   if (given.length === 0 || given.length > MAX_WORKER_RECIPIENTS) {
     throw new Error(`A request is encrypted for 1 to ${MAX_WORKER_RECIPIENTS} workers`);
@@ -349,7 +356,7 @@ export async function sealRequest(opts: SealRequestOptions): Promise<SealedReque
   if (new Set(workers.map((w) => w.toLowerCase())).size !== workers.length) throw new Error('Recipients must be distinct workers');
 
   const contentKey = randomBytes(32);
-  const ct = seal(contentKey, 0, requestAad(opts.route ?? WORKER_CHAT_ROUTE, workers, model), opts.body);
+  const ct = seal(contentKey, 0, requestAad(opts.route ?? WORKER_CHAT_ROUTE, workers, model), body);
   const responseKeys = new Map<string, Buffer>();
   const recipients = given.map((recipient, i): RequestRecipient => {
     const workerKey = keyBytes(recipient.key);
@@ -666,18 +673,21 @@ export class ResponseOpener {
 
   /**
    * Open a complete body the response carried with HTTP `status`. JSON bodies
-   * without an envelope (errors the pool itself returned) pass through
-   * unchanged and leave `verified` false; anything else that fails to open
-   * throws, as does a sealed body the worker answered with another status.
+   * without an envelope (errors the pool itself returned), and any error body
+   * that is not JSON (the seller's own refusals), pass through unchanged and
+   * leave `verified` false; anything else that fails to open throws, as does a
+   * sealed body the worker answered with another status.
    */
   openBody(body: Uint8Array, status: number): Uint8Array {
     let parsed: { antseed_e2e?: { ct?: unknown; salt?: unknown; worker?: unknown }; usage?: unknown };
     try {
       parsed = JSON.parse(Buffer.from(body).toString('utf-8')) as typeof parsed;
     } catch {
+      // The seller's own plain-text refusals (an upload too large or too slow, no capacity) are errors, never sealed.
+      if (status >= 400) return body;
       throw new Error('Worker response is not a sealed envelope');
     }
-    if (typeof parsed.antseed_e2e?.ct !== 'string') return body;
+    if (typeof parsed?.antseed_e2e?.ct !== 'string') return body;
     const named = this.keyFor(parsed.antseed_e2e.worker, parsed.antseed_e2e.salt);
     const plaintext = open(named.key, 0, responseAad(status, 0, true), Buffer.from(parsed.antseed_e2e.ct, 'base64'));
     this.key = named.key;

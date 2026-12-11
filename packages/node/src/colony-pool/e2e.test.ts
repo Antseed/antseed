@@ -51,6 +51,17 @@ describe('worker end-to-end encryption', async () => {
     expect(opened.channel).toBe(CHANNEL);
   });
 
+  it('seals a padded model name trimmed, as the seller routes it, inside the ciphertext and out', async () => {
+    const { worker, key } = setup();
+    const sealed = await sealRequest({ body: enc({ model: ' qwen ', seed: 7, messages: [] }), worker: worker.address, workerKey: key.publicKey });
+    expect(sealed.model).toBe('qwen');
+    expect(JSON.parse(dec(sealed.body)).model).toBe('qwen');
+    const opened = openRequest(sealed.body, worker.address, key);
+    expect(opened.model).toBe('qwen');
+    expect(JSON.parse(dec(opened.body))).toEqual({ model: 'qwen', seed: 7, messages: [] });
+    await expect(sealRequest({ body: enc({ model: '   ' }), worker: worker.address, workerKey: key.publicKey })).rejects.toThrow(/must name a model/);
+  });
+
   it('rejects envelopes for another worker, a swapped model, or a tampered ciphertext', async () => {
     const { worker, key, binding } = setup();
     const sealed = await sealRequest({ body: enc({ model: 'qwen', messages: [] }), worker: worker.address, workerKey: key.publicKey, buyer: binding });
@@ -205,6 +216,16 @@ describe('worker end-to-end encryption', async () => {
     const poolError = enc({ error: { message: 'No worker is available', type: 'colony_pool_error' } });
     expect(sealed.opener.openBody(poolError, 503)).toBe(poolError);
     expect(sealed.opener.verified).toBe(false);
+  });
+
+  it('passes the seller\'s plain-text refusals through as errors, never a plain-text success', async () => {
+    const { worker, key } = setup();
+    const sealed = await sealRequest({ body: enc({ model: 'qwen' }), worker: worker.address, workerKey: key.publicKey });
+    const tooLarge = new TextEncoder().encode('Request body exceeds 67108864 bytes');
+    for (const status of [408, 413, 503]) expect(sealed.opener.openBody(tooLarge, status)).toBe(tooLarge);
+    expect(sealed.opener.openBody(new Uint8Array(), 503)).toHaveLength(0);
+    expect(sealed.opener.verified).toBe(false);
+    expect(() => sealed.opener.openBody(tooLarge, 200)).toThrow(/not a sealed envelope/);
   });
 
   it('binds the worker\'s HTTP status, so a sealed error relabelled as a success (or the reverse) fails to open', async () => {

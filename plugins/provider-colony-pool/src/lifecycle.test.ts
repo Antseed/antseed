@@ -242,6 +242,18 @@ describe('worker lifecycle', () => {
     }
   });
 
+  it('serves a request whose buyer padded the model name, which the pool routed to it trimmed', async () => {
+    upstream = await startUpstream((_body, res) => answer(res));
+    start();
+    await waitFor(() => fakePool.frames.some((f) => f['t'] === 'hello'));
+    const body = enc({ model: ` ${SERVICE} `, messages: [{ role: 'user', content: 'hi' }] });
+    const sealed = await sealRequest({ body, worker: worker!.address, workerKey: workerKeyHex(key.publicKey), buyer: { address: buyer.address, channel: CHANNEL, signMessage: (m) => buyer.signMessage(m) } });
+    fakePool.send({ t: 'request', id: 'padded', method: 'POST', path: '/v1/chat/completions', headers: {}, body: encodeBody(sealed.body) });
+    await waitFor(() => fakePool.ended('padded') || fakePool.errorFor('padded') !== undefined);
+    expect(fakePool.errorFor('padded')).toBeUndefined();
+    expect(upstream.bodies).toHaveLength(1);
+  });
+
   it('seals the model\'s HTTP status into its answer, so the pool cannot relabel an error as a success', async () => {
     upstream = await startUpstream((_body, res) => {
       res.writeHead(400, { 'content-type': 'application/json' });

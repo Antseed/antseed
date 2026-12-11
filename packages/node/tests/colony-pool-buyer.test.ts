@@ -118,7 +118,7 @@ function deviceAttestation(kind: Device, subject: DeviceAttestationSubject, ca =
 }
 
 
-function fakePool(opts: { payments?: boolean; bpm?: Record<string, unknown>; failSigning?: boolean; now?: () => number; appleCa?: ReturnType<typeof createTestAppleCa>; deviceNotBefore?: Date; workers?: number; recipients?: number; certSeller?: string; unavailableOnce?: boolean; alwaysUnavailable?: boolean; tamper?: 'ciphertext' | 'usage' | 'cache' | 'seller-cost'; usage?: Record<string, unknown>; attest?: Attest | Attest[]; device?: Device; requireApple?: boolean; streamTamper?: 'no-end' | 'usage' | 'cache' | 'seller-cost' | 'not-sse' | 'padding' | 'start-body'; answerStatus?: number; relabelStatus?: number; certClock?: () => number; maxStreamBufferBytes?: number; failover?: boolean; forgeAnswer?: boolean; noHook?: boolean; assignFails?: boolean; reassignOnce?: boolean; reassign?: boolean; paymentRequiredOnce?: boolean; onPayment?: () => void; onAssign?: () => void; dropAttestation?: boolean; policy?: (workers: string[]) => { allowedWorkers?: string[]; allowedTeamIds?: string[] } } = {}) {
+function fakePool(opts: { payments?: boolean; bpm?: Record<string, unknown>; failSigning?: boolean; now?: () => number; appleCa?: ReturnType<typeof createTestAppleCa>; deviceNotBefore?: Date; workers?: number; recipients?: number; certSeller?: string; unavailableOnce?: boolean; alwaysUnavailable?: boolean; tamper?: 'ciphertext' | 'usage' | 'cache' | 'seller-cost'; usage?: Record<string, unknown>; attest?: Attest | Attest[]; device?: Device; requireApple?: boolean; streamTamper?: 'no-end' | 'usage' | 'cache' | 'seller-cost' | 'not-sse' | 'padding' | 'start-body'; answerStatus?: number; relabelStatus?: number; certClock?: () => number; maxStreamBufferBytes?: number; failover?: boolean; forgeAnswer?: boolean; noHook?: boolean; assignFails?: boolean; reassignOnce?: boolean; reassign?: boolean; paymentRequiredOnce?: boolean; sellerRefusal?: { status: number; headers: Record<string, string>; body: string }; onPayment?: () => void; onAssign?: () => void; dropAttestation?: boolean; policy?: (workers: string[]) => { allowedWorkers?: string[]; allowedTeamIds?: string[] } } = {}) {
   const workers = Array.from({ length: opts.workers ?? 1 }, () => ({ wallet: Wallet.createRandom(), key: generateWorkerEncryptionKey() }));
   let next = 0;
   let unavailable = opts.unavailableOnce === true;
@@ -130,6 +130,7 @@ function fakePool(opts: { payments?: boolean; bpm?: Record<string, unknown>; fai
   const wire: SerializedHttpRequest[] = [];
   const assigned: string[] = [];
   const encryptedFor: string[][] = [];
+  const openedModels: string[] = [];
   const respond = (onResponse: OnResponse, requestId: string, statusCode: number, body: unknown) =>
     onResponse({ requestId, statusCode, headers: { 'content-type': 'application/json' }, body: enc(body) }, { streamingStart: false });
 
@@ -172,6 +173,12 @@ function fakePool(opts: { payments?: boolean; bpm?: Record<string, unknown>; fai
         return;
       }
       sealedFor.push(envelope.recipients.map((r) => r.worker));
+      if (opts.sellerRefusal) {
+        // The seller's mux refuses the upload itself, in plain text, before any worker sees it.
+        const { status, headers, body } = opts.sellerRefusal;
+        onResponse({ requestId: req.requestId, statusCode: status, headers, body: new TextEncoder().encode(body) }, { streamingStart: false });
+        return;
+      }
       if (paymentRequired) {
         // The seller wants payment before it forwards the request to any worker.
         paymentRequired = false;
@@ -197,6 +204,8 @@ function fakePool(opts: { payments?: boolean; bpm?: Record<string, unknown>; fai
       const worker = workers.find((w) => w.wallet.address === answering)!;
       const opened = openRequest(req.body, worker.wallet.address, worker.key);
       expect(dec(opened.body)).toContain(PROMPT);
+      // The name a worker looks its service up by (openRequest already checked the inner one matches it).
+      openedModels.push(opened.model);
       const inner = JSON.parse(dec(opened.body)) as { stream?: boolean };
       const usage = opts.usage ?? { prompt_tokens: 10, completion_tokens: 5 };
       if (inner.stream) {
@@ -276,7 +285,7 @@ function fakePool(opts: { payments?: boolean; bpm?: Record<string, unknown>; fai
   const deliveries = () => (payments?.calls ?? [])
     .filter((call) => call.method === 'recordWorkerAttribution' || call.method === 'recordWorkerDelivery')
     .map((call) => call.method === 'recordWorkerAttribution' ? 'assigned' : call.args[2] === null ? 'failed' : call.args[2]);
-  return { handler, wire, assigned, workers, deliveries, encryptedFor, sealedFor, handedBack, calls: payments?.calls ?? [] };
+  return { handler, wire, assigned, workers, deliveries, encryptedFor, sealedFor, handedBack, openedModels, calls: payments?.calls ?? [] };
 }
 
 describe('buyer requests to colony pools', () => {
@@ -704,6 +713,26 @@ describe('buyer requests to colony pools', () => {
     await expect(fakePool({ relabelStatus: 500 }).handler.sendRequest(peer, chatRequest('st3'))).rejects.toThrow(/failed verification/);
   });
 
+  it('passes the seller\'s plain-text upload refusals through to the client, never as the seller\'s protocol violation', async () => {
+    const refusals = [
+      { status: 413, headers: { 'content-type': 'text/plain', 'x-antseed-max-upload-body-bytes': '67108864' }, body: 'Request body exceeds 67108864 bytes' },
+      { status: 408, headers: { 'content-type': 'text/plain' }, body: 'Upload timed out' },
+      { status: 503, headers: { 'content-type': 'text/plain', 'retry-after': '1' }, body: 'Seller is at upload capacity' },
+    ];
+    for (const refusal of refusals) {
+      const response = await fakePool({ sellerRefusal: refusal }).handler.sendRequest(peer, chatRequest(`up${refusal.status}`));
+      expect(response.statusCode).toBe(refusal.status);
+      // As for any seller: its reason reaches the client, adapted only where the client's protocol needs it.
+      expect(dec(response.body)).toContain(refusal.body);
+      for (const [name, value] of Object.entries(refusal.headers)) {
+        if (name !== 'content-type') expect(response.headers[name]).toBe(value);
+      }
+    }
+    // A plain-text success is no worker's answer.
+    const unsealed = fakePool({ sellerRefusal: { status: 200, headers: { 'content-type': 'text/plain' }, body: 'ok' } });
+    await expect(unsealed.handler.sendRequest(peer, chatRequest('up200'))).rejects.toThrow(/failed verification/);
+  });
+
   it('fails a sealed stream whose start frame carries a body, before any of it reaches the client', async () => {
     const pool = fakePool({ streamTamper: 'start-body' });
     const started = vi.fn();
@@ -850,12 +879,16 @@ describe('buyer requests to colony pools', () => {
     expect(JSON.parse(dec(ordinary.body)).choices[0].message.content).toBe('plain answer');
   });
 
-  it('encrypts a pool model named with surrounding spaces', async () => {
+  it('encrypts a pool model named with surrounding spaces under the trimmed name its worker serves', async () => {
     const pool = fakePool();
     const answer = await pool.handler.sendRequest(peer, chatRequest('w1', false, ' qwen '));
     expect(JSON.parse(dec(answer.body)).choices[0].message.content).toBe(ANSWER);
     expect(pool.wire.map((req) => req.path)).toEqual([WORKER_ASSIGN_PATH, '/v1/chat/completions']);
     expect(dec(pool.wire.at(-1)!.body)).not.toContain(PROMPT);
+    // The pool routes by the trimmed name, and the worker reads the same one inside and out.
+    expect(JSON.parse(dec(pool.wire[0]!.body)).model).toBe('qwen');
+    expect(JSON.parse(dec(pool.wire.at(-1)!.body)).model).toBe('qwen');
+    expect(pool.openedModels).toEqual(['qwen']);
   });
 
   it('encrypts a padded pool-only model on a seller listing an ordinary provider first', async () => {
