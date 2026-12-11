@@ -1,3 +1,4 @@
+import { isStreamError, parseSseBlock, SseBlockScanner } from '@antseed/api-adapter';
 import type { SerializedHttpRequest, SerializedHttpResponse } from '@antseed/protocol/http';
 import type { BuyerPeerView } from './interfaces.js';
 
@@ -213,4 +214,63 @@ export function isWorkerUnavailable(response: SerializedHttpResponse): boolean {
 /** The pool handed the request back unsent: its worker is busy and another is free. */
 export function isWorkerReassign(response: SerializedHttpResponse): boolean {
   return workerErrorCode(response) === WORKER_REASSIGN_CODE;
+}
+
+/** Whether an SSE event ends its stream: `[DONE]`, a finish or stop reason, `message_stop`, the Responses API's last event, or an error. */
+function endsStream(block: string): boolean {
+  const event = parseSseBlock(block);
+  if (!event) return false;
+  if (event.data.trim() === '[DONE]' || event.event === 'message_stop' || event.event === 'error') return true;
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(event.data);
+  } catch {
+    return false;
+  }
+  if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return false;
+  const data = parsed as Record<string, unknown>;
+  if (isStreamError(data)) return true;
+  if (data.type === 'message_stop' || data.type === 'response.completed' || data.type === 'response.incomplete') return true;
+  if (data.type === 'message_delta') return typeof (data.delta as { stop_reason?: unknown } | undefined)?.stop_reason === 'string';
+  return Array.isArray(data.choices) && data.choices.some((choice) =>
+    typeof (choice as { finish_reason?: unknown } | null)?.finish_reason === 'string' && (choice as { finish_reason: string }).finish_reason.length > 0);
+}
+
+/**
+ * Holds back the end of a worker's decrypted stream (see endsStream) and
+ * everything after it until the buyer has checked the worker's end marker and
+ * usage: a client that stops reading at `[DONE]` must not take an answer the
+ * buyer then rejects for a whole one. The deltas before it pass at once.
+ */
+export class WorkerStreamEndHold {
+  private readonly scanner = new SseBlockScanner();
+  private readonly decoder = new TextDecoder();
+  private held = '';
+  private holding = false;
+
+  /** The decrypted SSE bytes to pass on now. */
+  push(plaintext: Uint8Array): Uint8Array {
+    // Line breaks normalized, so the client splits events where this did.
+    const text = this.decoder.decode(plaintext, { stream: true }).replace(/\r\n?/g, '\n');
+    let out = '';
+    for (const block of this.scanner.push(text)) {
+      if (!this.holding && endsStream(block)) this.holding = true;
+      if (this.holding) this.held += `${block}\n\n`;
+      else out += `${block}\n\n`;
+    }
+    return new TextEncoder().encode(out);
+  }
+
+  /** What was held back, once the stream verified. */
+  release(): Uint8Array {
+    const rest = this.scanner.flush();
+    const out = this.held + (rest ? `${rest}\n\n` : '');
+    this.held = '';
+    return new TextEncoder().encode(out);
+  }
+}
+
+/** The SSE error event a client gets in place of a worker stream's end when the buyer rejects the stream. */
+export function workerStreamFailedEvent(message: string): Uint8Array {
+  return new TextEncoder().encode(`event: error\ndata: ${JSON.stringify({ type: 'error', error: { type: 'api_error', message } })}\n\n`);
 }

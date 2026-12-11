@@ -48,6 +48,8 @@ import {
   type SealedWorkerRequest,
   type WorkerE2EClient,
   type WorkerRecipientKey,
+  WorkerStreamEndHold,
+  workerStreamFailedEvent,
 } from './worker-e2e.js';
 
 export interface RequestStreamResponseMetadata {
@@ -405,6 +407,7 @@ export class BuyerRequestHandler {
       let rawBytes = 0;
       // The worker session a sealed SSE stream is opened with; null for any other stream.
       let streamSession: SealedWorkerRequest | null = null;
+      let streamEndHold: WorkerStreamEndHold | null = null;
       const timeoutMs = this._config.requestTimeoutMs ?? DEFAULT_REQUEST_TIMEOUT_MS;
       const maxStreamBufferBytes = Math.max(1, this._config.maxStreamBufferBytes ?? 16 * 1024 * 1024);
       const maxStreamDurationMs = Math.max(1, this._config.maxStreamDurationMs ?? DEFAULT_MAX_STREAM_DURATION_MS);
@@ -525,6 +528,13 @@ export class BuyerRequestHandler {
         cleanupConnectionListener();
         reject(error);
       };
+      // A worker stream the buyer rejects ends for the client with an error event, after the deltas it already had.
+      const failSealedStream = (message: string, before?: Uint8Array): void => {
+        if (forwardStreamToCallbacks) {
+          callbacks?.onResponseChunk?.({ requestId: req.requestId, data: concatChunks([before ?? new Uint8Array(0), workerStreamFailedEvent(message)]), done: false });
+        }
+        fail(peerFault(message, 'peer-protocol-violation'));
+      };
 
       // A paid request can wait at the seller while an opening reserve lands on-chain. When it
       // may, that wait cannot be told apart from the seller's own time. The read serves timing
@@ -577,6 +587,7 @@ export class BuyerRequestHandler {
             streamStartResponse = stripPeerControlledResponseHeaders(stripStreamingHeader(response));
             forwardStreamToCallbacks = response.statusCode < 400;
             streamSession = (response.headers['content-type'] ?? '').includes('text/event-stream') ? session : null;
+            streamEndHold = streamSession && forwardStreamToCallbacks ? new WorkerStreamEndHold() : null;
             // A worker's successful answer streams only as sealed SSE; anything else would skip decryption and verification.
             if (session && response.statusCode < 400 && !streamSession) {
               mux.cancelProxyRequest(req.requestId);
@@ -657,13 +668,23 @@ export class BuyerRequestHandler {
               chunk = { ...chunk, data: streamSession.pushStream(chunk.data, streamStartResponse!.statusCode) };
             } catch {
               mux.cancelProxyRequest(req.requestId);
-              fail(peerFault(`Worker stream for ${req.requestId} failed verification`, 'peer-protocol-violation'));
+              failSealedStream(`Worker stream for ${req.requestId} failed verification`);
+              return;
+            }
+            // A sealed stream counts only if the worker's end marker verified and the billed usage is the worker's.
+            if (chunk.done && streamStartResponse!.statusCode < 400 && (!streamSession.verified || !streamSession.usageConsistent)) {
+              failSealedStream(
+                `Worker stream for ${req.requestId} ${streamSession.verified ? 'billed usage that differs from its worker\'s' : 'ended without its end marker'}`,
+                streamEndHold?.push(chunk.data),
+              );
               return;
             }
           }
 
           if (forwardStreamToCallbacks) {
-            callbacks?.onResponseChunk?.(chunk);
+            // A worker stream's end reaches the client only with its last chunk, once that verified.
+            const held = streamEndHold?.push(chunk.data);
+            callbacks?.onResponseChunk?.(!held ? chunk : { ...chunk, data: chunk.done ? concatChunks([held, streamEndHold!.release()]) : held });
           }
 
           if (chunk.data.length > 0) {
@@ -686,15 +707,6 @@ export class BuyerRequestHandler {
           if (!streamStartResponse) {
             fail(peerFault(
               `Stream ${req.requestId} ended before response start`,
-              'peer-protocol-violation',
-            ));
-            return;
-          }
-
-          // A sealed stream counts only if the worker's end marker verified and the billed usage is the worker's.
-          if (streamSession && streamStartResponse.statusCode < 400 && (!streamSession.verified || !streamSession.usageConsistent)) {
-            fail(peerFault(
-              `Worker stream for ${req.requestId} ${streamSession.verified ? 'billed usage that differs from its worker\'s' : 'ended without its end marker'}`,
               'peer-protocol-violation',
             ));
             return;

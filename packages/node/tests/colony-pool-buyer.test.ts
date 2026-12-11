@@ -422,6 +422,9 @@ describe('buyer requests to colony pools', () => {
     expect(chunks.join('')).toContain(ANSWER);
     expect(chunks.join('')).not.toContain('antseed_e2e');
     expect(dec(response.body)).toContain('[DONE]');
+    // Its end comes with the last chunk, once the worker's end marker verified.
+    expect(chunks.at(-1)).toContain('[DONE]');
+    expect(chunks.slice(0, -1).join('')).not.toContain('[DONE]');
   });
 
   it('with several recipients, takes other workers once when the pool says the assigned ones are unavailable', async () => {
@@ -643,14 +646,26 @@ describe('buyer requests to colony pools', () => {
     expect((await fakePool({ streamTamper: 'seller-cost' }).handler.sendRequest(peer, chatRequest('e6', true), { onResponseChunk: () => {} })).statusCode).toBe(200);
   });
 
-  it('fails a stream that ends without the worker\'s end marker', async () => {
+  it('fails a stream that ends without the worker\'s end marker, and never shows the client its [DONE]', async () => {
     const pool = fakePool({ streamTamper: 'no-end' });
-    await expect(pool.handler.sendRequest(peer, chatRequest('e1', true), { onResponseChunk: () => {} })).rejects.toThrow(/ended without its end marker/);
+    const chunks: SerializedHttpResponseChunk[] = [];
+    await expect(pool.handler.sendRequest(peer, chatRequest('e1', true), { onResponseChunk: (chunk) => { chunks.push(chunk); } })).rejects.toThrow(/ended without its end marker/);
+    const seen = chunks.map((chunk) => dec(chunk.data)).join('');
+    // The deltas arrive as they verify; the stream's end does not, and an error event takes its place.
+    expect(seen).toContain(ANSWER);
+    expect(seen).not.toContain('[DONE]');
+    expect(seen.trimEnd().split('\n\n').at(-1)).toMatch(/^event: error\ndata: .*ended without its end marker/);
+    expect(chunks.some((chunk) => chunk.done)).toBe(false);
   });
 
-  it('fails a stream whose billed usage differs from the worker\'s sealed usage', async () => {
+  it('fails a stream whose billed usage differs from the worker\'s sealed usage, and never shows the client its [DONE]', async () => {
     const pool = fakePool({ streamTamper: 'usage' });
-    await expect(pool.handler.sendRequest(peer, chatRequest('e2', true), { onResponseChunk: () => {} })).rejects.toThrow(/differs from its worker/);
+    const chunks: SerializedHttpResponseChunk[] = [];
+    await expect(pool.handler.sendRequest(peer, chatRequest('e2', true), { onResponseChunk: (chunk) => { chunks.push(chunk); } })).rejects.toThrow(/differs from its worker/);
+    const seen = chunks.map((chunk) => dec(chunk.data)).join('');
+    expect(seen).not.toContain('[DONE]');
+    expect(seen).toContain('event: error');
+    expect(chunks.some((chunk) => chunk.done)).toBe(false);
   });
 
   it('fails an answer whose clear usage bills cache hits the worker\'s sealed usage does not report, buffered or streamed', async () => {
