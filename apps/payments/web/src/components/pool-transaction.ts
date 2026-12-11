@@ -26,6 +26,17 @@ export class WalletStepError extends Error {
   }
 }
 
+/**
+ * The wallet sent a transaction whose outcome couldn't be read (the wait for its receipt failed or
+ * timed out). It may have landed, so the action stops rather than send another in its place.
+ */
+export class UnconfirmedTransactionError extends WalletStepError {
+  constructor(readonly hash: Hex) {
+    super(`Transaction ${hash} was sent, but its result couldn’t be read: check it in your wallet before trying again.`);
+    this.name = 'UnconfirmedTransactionError';
+  }
+}
+
 /** Whether `error` (or an error it wraps) is the wallet's rejection of a request (EIP-1193 4001). */
 export function isWalletRejection(error: unknown): boolean {
   const seen = new Set<unknown>();
@@ -42,11 +53,17 @@ export function isWalletRejection(error: unknown): boolean {
  * resolves with the replacement's receipt when the wallet sends another
  * transaction at the same nonce: only a gas-only speed-up ('repriced') still
  * makes the call. A cancel or a different transaction did not, so it never
- * counts, however its own receipt ended.
+ * counts, however its own receipt ended. A wait that fails says nothing of the
+ * transaction: it throws an UnconfirmedTransactionError, never a revert.
  */
 export async function confirmPoolTransaction(client: ReceiptClient, hash: Hex): Promise<SentTransaction> {
   let replaced = null as ReplacementReason | null;
-  const receipt = await client.waitForTransactionReceipt({ hash, onReplaced: ({ reason }) => { replaced = reason; } });
+  let receipt: Awaited<ReturnType<ReceiptClient['waitForTransactionReceipt']>>;
+  try {
+    receipt = await client.waitForTransactionReceipt({ hash, onReplaced: ({ reason }) => { replaced = reason; } });
+  } catch {
+    throw new UnconfirmedTransactionError(hash);
+  }
   if (replaced === 'cancelled') throw new WalletStepError('The transaction was canceled in the wallet, so it did nothing.');
   if (replaced === 'replaced') throw new WalletStepError('The wallet replaced the transaction with a different one, so it did nothing.');
   if (receipt.status !== 'success') throw new Error('The transaction reverted.');

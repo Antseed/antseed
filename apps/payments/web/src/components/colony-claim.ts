@@ -136,7 +136,8 @@ function sameClaim(start: ColonyState, next: ColonyState): boolean {
  * ANTS dashboard's claim does), from each emissions contract the Mac app
  * lists, each pull naming the contract it was planned for. A pull that fails
  * on-chain is noted (its epochs stay for a later claim) and the funded ANTS are
- * claimed anyway; one the user rejects or cancels in the wallet ends the claim.
+ * claimed anyway; one the user rejects or cancels in the wallet, or one sent
+ * whose receipt can't be read, ends the claim.
  *
  * The pool is read again before the first transaction and after the pulls (at
  * the last pull's block or later), and every step is chosen only from a fresh
@@ -205,7 +206,7 @@ export async function claimColonyRewards(
             const call: ColonyClaimCall = { functionName: 'claimEpochEmissions', args: [source, epochs.map(BigInt)] };
             pulledAt = (await step('the pull of the pool’s ANTS', call, false)).block;
           } catch (error) {
-            // The user stopped at the wallet, or it switched: send nothing more.
+            // The user stopped at the wallet, it switched, or a sent pull can't be checked: send nothing more.
             if (error instanceof WalletChangedError || error instanceof WalletStepError) throw error;
             pullFailed = true;
             result.notes.push(`The pool’s ANTS for epochs ${epochs.join(', ')} weren’t pulled (${reason(error)}): those ANTS wait for another claim.`);

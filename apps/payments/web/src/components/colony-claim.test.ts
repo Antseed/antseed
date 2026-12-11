@@ -331,6 +331,32 @@ describe('claimColonyRewards', () => {
     expect(write).not.toHaveBeenCalled();
   });
 
+  it('stops at a sent pull whose receipt cannot be read: it is not reported as not pulled, and nothing more asks for approval', async () => {
+    const start = state({ usdc: '7', ants: '3', antsEpochs: [at(1)], unpulledEpochs: [at(2), { source: PREVIOUS, epoch: 3 }] });
+    const { sent, actions, run } = claim(start, [state({ ants: '3', antsEpochs: [at(1)] }, true)]);
+    // The wallet sends each transaction; the RPC fails while waiting for the pull's receipt.
+    const receipts = {
+      waitForTransactionReceipt: async ({ hash }: { hash: `0x${string}` }) => {
+        if (sent.at(-1)?.functionName === 'claimEpochEmissions') throw new Error('HTTP request failed');
+        return { status: 'success' as const, transactionHash: hash, blockNumber: BigInt(sent.length) };
+      },
+    };
+    actions.send.mockImplementation((_pool: string, call: ColonyClaimCall) => sendPoolTransaction(receipts, {
+      ensureNetwork: async () => {},
+      write: async () => {
+        sent.push(call);
+        return `0x${sent.length}` as `0x${string}`;
+      },
+    }));
+    const result = await run();
+    expect(result).toMatchObject({ paid: true, confirmed: ['the USDC'], notes: [expect.stringMatching(/0x2 was sent, but its result couldn’t be read/)] });
+    expect(result.notes.join(' ')).not.toMatch(/weren’t pulled/);
+    expect(colonyClaimComplete(result)).toBe(false);
+    // Neither the second pull nor the ANTS claim was asked for.
+    expect(sent.map((call) => call.functionName)).toEqual(['claimUsdc', 'claimEpochEmissions']);
+    expect(actions.reload).toHaveBeenCalledTimes(1);
+  });
+
   it('claims ANTS only from a read at or after the pull’s block, never from one that predates it', async () => {
     // The pull confirms in block 2; the Mac app's next read is from block 1, still showing the epoch unpulled.
     const { sent, actions, run } = claim(state({ usdc: '7', unpulledEpochs: [at(2)] }), [state({ unpulledEpochs: [at(2)], block: 1 }, true)]);

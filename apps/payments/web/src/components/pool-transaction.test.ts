@@ -1,6 +1,6 @@
 import { describe, expect, it, vi } from 'vitest';
 import type { Hex, ReplacementReason } from 'viem';
-import { confirmPoolTransaction, isWalletRejection, sameWallet, sendPoolTransaction, WalletStepError, type ReceiptClient } from './pool-transaction';
+import { confirmPoolTransaction, isWalletRejection, sameWallet, sendPoolTransaction, UnconfirmedTransactionError, WalletStepError, type ReceiptClient } from './pool-transaction';
 
 const SENT = '0x01' as Hex;
 const LANDED = '0x02' as Hex;
@@ -40,6 +40,16 @@ describe('confirmPoolTransaction', () => {
     await expect(confirmPoolTransaction(client('reverted'), SENT)).rejects.toThrow(/reverted/);
     await expect(confirmPoolTransaction(client('reverted', 'repriced'), SENT)).rejects.toThrow(/reverted/);
     await expect(confirmPoolTransaction(client('reverted'), SENT)).rejects.not.toBeInstanceOf(WalletStepError);
+  });
+
+  it('stops the action, naming the sent hash, when the wait for its receipt fails: it may have landed, so it is no revert', async () => {
+    const unreadable: ReceiptClient = { waitForTransactionReceipt: async () => { throw new Error('HTTP request failed'); } };
+    const waited = confirmPoolTransaction(unreadable, SENT);
+    await expect(waited).rejects.toBeInstanceOf(UnconfirmedTransactionError);
+    await expect(waited).rejects.toBeInstanceOf(WalletStepError);
+    await expect(waited).rejects.toThrow(new RegExp(`${SENT} was sent, but its result couldn’t be read`));
+    await expect(waited).rejects.not.toThrow(/reverted/);
+    await expect(waited).rejects.toMatchObject({ hash: SENT });
   });
 });
 
