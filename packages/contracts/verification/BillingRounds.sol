@@ -227,8 +227,8 @@ library BillingRounds {
         ) revert AntseedVerificationModuleBase.InvalidValue();
         if (
             p.validityEpochs < MIN_VALIDITY_EPOCHS || p.validityEpochs > MAX_VALIDITY_EPOCHS || p.allowedFaultFlags == 0
-                || p.penaltyBpsPerFaultSq > BPS || p.bonusBpsPerCacheVerified > MAX_BONUS_PER_SERVICE_BPS
-                || p.maxBonusBps > MAX_BONUS_BPS
+                || p.penaltyBpsPerFaultSq > BPS || p.buyerPenaltyShareBps > BPS
+                || p.bonusBpsPerCacheVerified > MAX_BONUS_PER_SERVICE_BPS || p.maxBonusBps > MAX_BONUS_BPS
         ) revert AntseedVerificationModuleBase.InvalidValue();
     }
 

@@ -12,7 +12,6 @@ import { IAntseedPointsModifier } from "../interfaces/IAntseedPointsModifier.sol
 import { IAntseedSellerPools } from "../interfaces/IAntseedSellerPools.sol";
 import { IAntseedUsageAccounting } from "../interfaces/IAntseedUsageAccounting.sol";
 import { IAntseedVerificationPolicy } from "../interfaces/IAntseedVerificationPolicy.sol";
-import { IBuyerTrustModule } from "../interfaces/IBuyerTrustModule.sol";
 import { IVerificationModule, VerificationEffects } from "../interfaces/IVerificationModule.sol";
 
 /// @notice The one points modifier of every verification method. It holds no verdicts: each
@@ -23,25 +22,15 @@ import { IVerificationModule, VerificationEffects } from "../interfaces/IVerific
 ///         Settlement: an agent no module ever marked costs one storage read of this contract and no
 ///         module call. Otherwise every enabled module that marked it is asked for its live effect
 ///         with a fixed gas stipend; a module that reverts, runs out of that stipend or returns too
-///         little data is skipped (fail open), and every effect is clamped to its slot's guardrails,
-///         with each slot's buyer cap at least its seller cap. Caps multiply; seller and buyer bonuses
-///         add up separately, each to `maxTotalBonusBps`; an allowed fault turns every bonus off.
-///         Anyone may clear a slot's mark once its module's live effect is neutral again
-///         (`pruneInactive`).
-///
-///         Buyers: the `buyerTrustModule` (`IBuyerTrustModule`) scores how far the buyer is trusted
-///         for this settlement (0..10,000 bps). With trust `t`, bonuses scale by `t`, and the buyer's
-///         cap blends from the seller's cap (untrusted) to the buyer cap (fully trusted): the seller
-///         gets `sellerCap * (1 + t * sellerBonus)` and the buyer `(sellerCap * (1 - t) + buyerCap *
-///         t) * (1 + t * buyerBonus)`, so more trust never earns less. The trust module is asked only
-///         when some effect applies, with the module stipend; one that fails counts as untrusted, so
-///         a failure never drops a penalty, never grants a bonus and never blocks settlement.
+///         little data is skipped (fail open), and every effect is clamped to its slot's guardrails.
+///         Seller caps and buyer caps multiply separately; seller and buyer bonuses add up
+///         separately, each to `maxTotalBonusBps`; an allowed fault turns every bonus off. The seller
+///         gets `sellerCap * (1 + sellerBonus)` and the buyer `buyerCap * (1 + buyerBonus)`. Anyone
+///         may clear a slot's mark once its module's live effect is neutral again (`pruneInactive`).
 ///
 ///         `policyActive` gates `points()` only, and starts off (shadow mode): points pass unchanged
 ///         while `agentMultipliers` already shows what would apply, and modules keep recording
-///         verdicts, marks, probation and claim cuts either way. It turns on only with a buyer trust
-///         module set, which then cannot be unset while it is on (with none, views count every buyer
-///         as fully trusted).
+///         verdicts, marks, probation and claim cuts either way.
 ///
 ///         Claim gate: an epoch is final (claimable) once it is `claimDelayEpochs` behind, and stays
 ///         final when the delay is raised. Each slot's claim-cut configuration (module, enabled,
@@ -65,6 +54,7 @@ contract AntseedVerificationPolicy is IAntseedPointsModifier, IAntseedVerificati
 
     /// @notice The guardrails a slot's effects are clamped to.
     /// @param minSellerCapBps Floor on the seller cap (10,000: the module can never cut the seller).
+    /// @param minBuyerCapBps Floor on the buyer cap (10,000: the module can never cut the buyer).
     /// @param maxSellerBonusBps, maxBuyerBonusBps Ceilings on each bonus (0..5,000).
     /// @param canSetFault Whether the module's fault flag turns off bonuses, and whether it may put
     ///        agents on probation.
@@ -91,7 +81,7 @@ contract AntseedVerificationPolicy is IAntseedPointsModifier, IAntseedVerificati
         bool canDisqualifyStanding;
     }
 
-    /// @dev The combined live effect of an agent's modules, before the buyer split.
+    /// @dev The combined live effect of an agent's modules.
     struct Aggregate {
         uint256 sellerCap;
         uint256 buyerCap;
@@ -128,8 +118,6 @@ contract AntseedVerificationPolicy is IAntseedPointsModifier, IAntseedVerificati
     uint256 public standingMinEpochPoints = 100e6;
     /// @notice Every epoch below this stays final, whatever `claimDelayEpochs` becomes.
     uint256 public highestFinalizedEpochPlusOne;
-    /// @notice Scores buyers' trust (`IBuyerTrustModule`); none trusts every buyer fully.
-    address public buyerTrustModule;
 
     ModuleSlot[16] private _slots;
     mapping(address module => uint8 slotPlusOne) public moduleSlotPlusOne;
@@ -141,7 +129,6 @@ contract AntseedVerificationPolicy is IAntseedPointsModifier, IAntseedVerificati
 
     event PolicyActiveSet(bool active);
     event MaxTotalBonusBpsSet(uint16 maxTotalBonusBps);
-    event BuyerTrustModuleSet(address indexed module);
     event ModuleCallGasLimitSet(uint32 gasLimit);
     event StandingParamsSet(
         uint256 minStandingStake, uint8 lookbackEpochs, uint8 minActiveEpochs, uint256 minEpochPoints
@@ -162,7 +149,6 @@ contract AntseedVerificationPolicy is IAntseedPointsModifier, IAntseedVerificati
     error NotModule();
     error InsufficientGas();
     error GateMismatch();
-    error BuyerTrustNotSet();
 
     constructor(address emissionsGate_, address usageAccounting_, address sellerPools_, address initialOwner)
         Ownable(initialOwner)
@@ -184,9 +170,8 @@ contract AntseedVerificationPolicy is IAntseedPointsModifier, IAntseedVerificati
     //                        ADMIN
     // ═══════════════════════════════════════════════════════════════════
 
-    /// @notice Turns `points()` adjustments on or off; on needs a buyer trust module.
+    /// @notice Turns `points()` adjustments on or off.
     function setPolicyActive(bool active) external onlyOwner {
-        if (active && buyerTrustModule == address(0)) revert BuyerTrustNotSet();
         policyActive = active;
         emit PolicyActiveSet(active);
     }
@@ -196,18 +181,6 @@ contract AntseedVerificationPolicy is IAntseedPointsModifier, IAntseedVerificati
         if (maxTotalBonusBps_ > MAX_GOOD_BONUS_BPS) revert InvalidValue();
         maxTotalBonusBps = maxTotalBonusBps_;
         emit MaxTotalBonusBpsSet(maxTotalBonusBps_);
-    }
-
-    /// @notice Sets the buyer trust module. Zero (views then trust every buyer fully) only while the
-    ///         policy is off.
-    function setBuyerTrustModule(address module) external onlyOwner {
-        if (module == address(0)) {
-            if (policyActive) revert BuyerTrustNotSet();
-        } else if (module.code.length == 0) {
-            revert InvalidAddress();
-        }
-        buyerTrustModule = module;
-        emit BuyerTrustModuleSet(module);
     }
 
     function setModuleCallGasLimit(uint32 gasLimit) external onlyOwner {
@@ -357,7 +330,7 @@ contract AntseedVerificationPolicy is IAntseedPointsModifier, IAntseedVerificati
 
     /// @dev Reads the agent's mask before any other state, so an agent no module marked costs one
     ///      storage read of this contract.
-    function points(bytes32, address buyer, address seller, uint256 sellerPoints, uint256 buyerPoints)
+    function points(bytes32, address, address seller, uint256 sellerPoints, uint256 buyerPoints)
         external
         view
         override
@@ -373,7 +346,7 @@ contract AntseedVerificationPolicy is IAntseedPointsModifier, IAntseedVerificati
         if (a.sellerCap == BPS && a.buyerCap == BPS && a.sellerBonus == 0 && a.buyerBonus == 0) {
             return (sellerPoints, buyerPoints);
         }
-        (uint256 sellerBps, uint256 buyerBps) = _multipliers(a, _buyerTrust(buyer, agentId, buyerPoints, true));
+        (uint256 sellerBps, uint256 buyerBps) = _multipliers(a);
         return ((sellerPoints * sellerBps) / BPS, (buyerPoints * buyerBps) / BPS);
     }
 
@@ -413,32 +386,16 @@ contract AntseedVerificationPolicy is IAntseedPointsModifier, IAntseedVerificati
         return _probation[agentId];
     }
 
-    /// @notice The multipliers settlements of `agentId` would get now, in bps, whether or not the
-    ///         policy is active: seller and buyer with a fully trusted buyer, then with an untrusted one.
+    /// @notice The seller and buyer multipliers settlements of `agentId` would get now, in bps,
+    ///         whether or not the policy is active.
     function agentMultipliers(uint256 agentId)
         external
         view
-        returns (
-            uint16 sellerTrustedBps,
-            uint16 buyerTrustedBps,
-            uint16 sellerUntrustedBps,
-            uint16 buyerUntrustedBps,
-            bool anyFault
-        )
+        returns (uint16 sellerBps, uint16 buyerBps, bool anyFault)
     {
         Aggregate memory a = _aggregateLive(agentId, _agentActiveMask[agentId], false);
-        (uint256 seller, uint256 buyer) = _multipliers(a, BPS);
-        sellerTrustedBps = uint16(seller);
-        buyerTrustedBps = uint16(buyer);
-        (seller, buyer) = _multipliers(a, 0);
-        sellerUntrustedBps = uint16(seller);
-        buyerUntrustedBps = uint16(buyer);
-        anyFault = a.fault;
-    }
-
-    /// @notice How far `buyer` is trusted settling `settlementPoints` with `agentId`, in bps.
-    function buyerTrustOf(address buyer, uint256 agentId, uint256 settlementPoints) external view returns (uint16) {
-        return uint16(_buyerTrust(buyer, agentId, settlementPoints, false));
+        (uint256 seller, uint256 buyer) = _multipliers(a);
+        return (uint16(seller), uint16(buyer), a.fault);
     }
 
     /// @notice Sets `agentId`'s active bit for `slotIdx` when the slot's module has a live effect on
@@ -586,7 +543,7 @@ contract AntseedVerificationPolicy is IAntseedPointsModifier, IAntseedVerificati
         return slotPlusOne - 1;
     }
 
-    /// @param settling True on the settlement path (see `_boundedCall`).
+    /// @param settling True on the settlement path (see `_liveEffect`).
     function _aggregateLive(uint256 agentId, uint256 mask, bool settling) private view returns (Aggregate memory a) {
         a.sellerCap = BPS;
         a.buyerCap = BPS;
@@ -606,75 +563,46 @@ contract AntseedVerificationPolicy is IAntseedPointsModifier, IAntseedVerificati
         a.buyerBonus = _min(a.buyerBonus, maxTotal);
     }
 
-    /// @dev Folds one slot's effect into `a`, clamped to the slot's guardrails; a trusted buyer's cap
-    ///      is never below the seller's, so more trust never earns less.
+    /// @dev Folds one slot's effect into `a`, clamped to the slot's guardrails.
     function _fold(Aggregate memory a, ModuleSlot storage slot, uint256[5] memory e) private view {
-        uint256 sellerCap = _clampCap(e[0], slot.minSellerCapBps);
-        uint256 buyerCap = _clampCap(e[1], slot.minBuyerCapBps);
-        if (buyerCap < sellerCap) buyerCap = sellerCap;
-        a.sellerCap = (a.sellerCap * sellerCap) / BPS;
-        a.buyerCap = (a.buyerCap * buyerCap) / BPS;
+        a.sellerCap = (a.sellerCap * _clampCap(e[0], slot.minSellerCapBps)) / BPS;
+        a.buyerCap = (a.buyerCap * _clampCap(e[1], slot.minBuyerCapBps)) / BPS;
         a.sellerBonus += _min(e[2], slot.maxSellerBonusBps);
         a.buyerBonus += _min(e[3], slot.maxBuyerBonusBps);
         if (slot.canSetFault && e[4] & VerificationEffects.FLAG_FAULT != 0) a.fault = true;
     }
 
+    /// @dev `module.liveEffect(agentId)` as one staticcall with the module stipend into a fixed
+    ///      five-word buffer, so neither a gas-hungry module nor an oversized or malformed return can
+    ///      revert the caller; `ok` only with a full `Effect` returned. The words are read raw and
+    ///      clamped by the caller, never ABI-validated. With `settling` (the settlement path) a call
+    ///      that cannot get its full stipend reverts (accounting then records zero points), so a
+    ///      settler cannot starve a module of gas to skip its penalty.
     function _liveEffect(address module, uint256 agentId, bool settling)
         private
         view
         returns (bool ok, uint256[5] memory e)
     {
-        ok = _boundedCall(module, abi.encodeCall(IVerificationModule.liveEffect, (agentId)), e, EFFECT_BYTES, settling);
-    }
-
-    /// @dev One staticcall with the module stipend into a fixed `outBytes` buffer at `out`, so
-    ///      neither a gas-hungry callee nor an oversized or malformed return can revert the caller;
-    ///      `ok` only with at least `outBytes` returned. The words are read raw and clamped by the
-    ///      caller, never ABI-validated. With `settling` (the settlement path) a call that cannot get
-    ///      its full stipend reverts (accounting then records zero points), so a settler cannot
-    ///      starve a module of gas to skip its penalty.
-    function _boundedCall(address target, bytes memory data, uint256[5] memory out, uint256 outBytes, bool settling)
-        private
-        view
-        returns (bool ok)
-    {
+        bytes memory data = abi.encodeCall(IVerificationModule.liveEffect, (agentId));
         uint256 gasLimit = moduleCallGasLimit;
         // The callee gets at most 63/64 of the gas left; demand enough that it gets its full stipend.
         if (settling && gasleft() < gasLimit + gasLimit / 63 + 10_000) revert InsufficientGas();
         bool success;
         uint256 size;
         assembly ("memory-safe") {
-            success := staticcall(gasLimit, target, add(data, 0x20), mload(data), out, outBytes)
+            success := staticcall(gasLimit, module, add(data, 0x20), mload(data), e, EFFECT_BYTES)
             size := returndatasize()
         }
-        ok = success && size >= outBytes;
+        ok = success && size >= EFFECT_BYTES;
     }
 
     function _isNeutral(uint256[5] memory e) private pure returns (bool) {
         return e[0] >= BPS && e[1] >= BPS && e[2] == 0 && e[3] == 0 && e[4] & VerificationEffects.FLAG_FAULT == 0;
     }
 
-    /// @dev Seller and buyer multipliers for a buyer trusted `trust` bps: bonuses scale by the trust,
-    ///      and the buyer's cap blends from the seller's cap to the buyer cap.
-    function _multipliers(Aggregate memory a, uint256 trust) private pure returns (uint256 seller, uint256 buyer) {
-        uint256 buyerCap = (a.sellerCap * (BPS - trust) + a.buyerCap * trust) / BPS;
-        seller = (a.sellerCap * (BPS + (a.sellerBonus * trust) / BPS)) / BPS;
-        buyer = (buyerCap * (BPS + (a.buyerBonus * trust) / BPS)) / BPS;
-    }
-
-    /// @dev The trust module's score, clamped to 10,000; full trust with no module, none when it
-    ///      fails.
-    function _buyerTrust(address buyer, uint256 agentId, uint256 settlementPoints, bool settling)
-        private
-        view
-        returns (uint256)
-    {
-        address module = buyerTrustModule;
-        if (module == address(0)) return BPS;
-        uint256[5] memory out;
-        bytes memory data = abi.encodeCall(IBuyerTrustModule.buyerTrustBps, (buyer, agentId, settlementPoints));
-        if (!_boundedCall(module, data, out, 32, settling)) return 0;
-        return out[0] > BPS ? BPS : out[0];
+    function _multipliers(Aggregate memory a) private pure returns (uint256 seller, uint256 buyer) {
+        seller = (a.sellerCap * (BPS + a.sellerBonus)) / BPS;
+        buyer = (a.buyerCap * (BPS + a.buyerBonus)) / BPS;
     }
 
     function _clampCap(uint256 cap, uint256 minCap) private pure returns (uint256) {

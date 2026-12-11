@@ -30,7 +30,7 @@ contract MockVerificationModule {
         mode = mode_;
     }
 
-    /// @notice A symmetric bonus: the seller and trusted buyers get `bonus`.
+    /// @notice A symmetric bonus: the seller and buyers get `bonus`.
     function setLive(uint256 sellerCap, uint256 buyerCap, uint256 bonus, uint256 flags) external {
         _live = [sellerCap, buyerCap, bonus, bonus, flags];
     }

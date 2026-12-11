@@ -776,7 +776,7 @@ contract AntseedKbfAuditsV2Test is ActivityTestBase {
         _report(auditorB, DIFF);
         IVerificationModule.Effect memory e = _effect();
         assertEq(e.sellerCapBps, BPS - 400);
-        assertEq(e.buyerCapBps, BPS, "diversified buyers are spared by default");
+        assertEq(e.buyerCapBps, BPS - 400, "buyers are cut as much as the seller by default");
         assertEq(e.sellerBonusBps, 0);
         assertEq(e.flags & 1, 1, "fault");
 
@@ -786,7 +786,7 @@ contract AntseedKbfAuditsV2Test is ActivityTestBase {
         kbf.setEffectParams(200, 5_000, 4_000, 5_000);
         e = _effect();
         assertEq(e.sellerCapBps, 0, "saturates at zero");
-        assertEq(e.buyerCapBps, BPS / 2, "half the penalty for diversified buyers");
+        assertEq(e.buyerCapBps, BPS / 2, "buyers take half the penalty");
     }
 
     function test_effect_expiresWithVerdicts() public {
@@ -807,7 +807,7 @@ contract AntseedKbfAuditsV2Test is ActivityTestBase {
         assertEq(kbf.bonusBpsPerSame(), 200);
         assertEq(kbf.maxBonusBps(), 5_000);
         assertEq(kbf.penaltyBpsPerDiffSq(), 400);
-        assertEq(kbf.trustedBuyerPenaltyShareBps(), 0);
+        assertEq(kbf.buyerPenaltyShareBps(), 10_000);
     }
 
     // ── F6: epoch claim cut ──────────────────────────────────────────

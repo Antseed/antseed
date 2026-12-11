@@ -5,12 +5,10 @@ pragma solidity ^0.8.24;
 ///         owns its own verdicts and tells `AntseedVerificationPolicy` what they mean for an agent's
 ///         points, as one `Effect`. The policy clamps every effect to the module's guardrails.
 interface IVerificationModule {
-    /// @param sellerCapBps Seller multiplier, 10,000 neutral, 0 zeroes the seller. An untrusted
-    ///        (captive) buyer shares it.
-    /// @param buyerCapBps Multiplier of a fully trusted buyer; a partly trusted one gets a blend of
-    ///        the two caps (see `IBuyerTrustModule`).
-    /// @param sellerBonusBps Seller bonus on trusted traffic, added across modules.
-    /// @param buyerBonusBps Trusted buyer bonus, added across modules.
+    /// @param sellerCapBps Seller multiplier, 10,000 neutral, 0 zeroes the seller.
+    /// @param buyerCapBps Buyer multiplier, 10,000 neutral, 0 zeroes the buyer.
+    /// @param sellerBonusBps Seller bonus, added across modules.
+    /// @param buyerBonusBps Buyer bonus, added across modules.
     /// @param flags `VerificationEffects.FLAG_FAULT` turns off every module's bonus;
     ///        `FLAG_NO_STANDING` says the verdict also costs good standing and `FLAG_PROBATION` that it
     ///        put the agent on the policy's shared probation (both informational).

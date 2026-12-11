@@ -20,12 +20,12 @@ import { AntseedModelAuditBase } from "./AntseedModelAuditBase.sol";
 ///         the grace epoch never replaces a newer one. SAME and DIFF are counted per expiry epoch, so
 ///         an agent's status sums only live verdicts.
 ///
-///         Effects: live DIFFs cut the seller (and with it untrusted buyers) by `min(10,000, diff^2 *
-///         penaltyBpsPerDiffSq)` and trusted buyers by `trustedBuyerPenaltyShareBps` of that,
-///         and flag a fault; otherwise live SAMEs give the seller and trusted buyers
-///         `min(same * bonusBpsPerSame, maxBonusBps)`. The first DIFF recorded for a service in an
-///         epoch also cuts the claim for that epoch of an agent with pool power; the cut is fixed when
-///         recorded and never moves once the epoch is claimable.
+///         Effects: live DIFFs cut the seller by `min(10,000, diff^2 * penaltyBpsPerDiffSq)` and
+///         buyers by `buyerPenaltyShareBps` of that (all of it by default), and flag a fault;
+///         otherwise live SAMEs give the seller and buyers `min(same * bonusBpsPerSame, maxBonusBps)`.
+///         The first DIFF recorded for a service in an epoch also cuts the claim for that epoch of an
+///         agent with pool power; the cut is fixed when recorded and never moves once the epoch is
+///         claimable.
 ///
 ///         The reporters that first confirm a DIFF for (epoch, agent, service, model) and can still
 ///         act each earn `confirmedBonusCredits`, for credit-worthy agents of creditable models.
@@ -81,7 +81,7 @@ contract AntseedKbfAuditsV2 is AntseedModelAuditBase {
     uint16 public bonusBpsPerSame = 200;
     uint16 public maxBonusBps = 5_000;
     uint16 public penaltyBpsPerDiffSq = 400;
-    uint16 public trustedBuyerPenaltyShareBps;
+    uint16 public buyerPenaltyShareBps = 10_000;
 
     /// @notice Whether a DIFF was confirmed for (epoch, agent, service, model); see `confirmationKey`.
     mapping(bytes32 confirmationKey => bool confirmed) public diffConfirmed;
@@ -111,7 +111,7 @@ contract AntseedKbfAuditsV2 is AntseedModelAuditBase {
     event DiffReplacementReportsSet(uint8 reports);
     event ValidityEpochsSet(uint8 validityEpochs);
     event EffectParamsSet(
-        uint16 bonusBpsPerSame, uint16 maxBonusBps, uint16 penaltyBpsPerDiffSq, uint16 trustedBuyerPenaltyShareBps
+        uint16 bonusBpsPerSame, uint16 maxBonusBps, uint16 penaltyBpsPerDiffSq, uint16 buyerPenaltyShareBps
     );
     event ModelAudited(
         bytes32 indexed modelHash,
@@ -208,17 +208,17 @@ contract AntseedKbfAuditsV2 is AntseedModelAuditBase {
         uint16 bonusBpsPerSame_,
         uint16 maxBonusBps_,
         uint16 penaltyBpsPerDiffSq_,
-        uint16 trustedBuyerPenaltyShareBps_
+        uint16 buyerPenaltyShareBps_
     ) external onlyOwner {
         if (
             bonusBpsPerSame_ > MAX_BONUS_PER_SAME_BPS || maxBonusBps_ > MAX_BONUS_BPS || penaltyBpsPerDiffSq_ > BPS
-                || trustedBuyerPenaltyShareBps_ > BPS
+                || buyerPenaltyShareBps_ > BPS
         ) revert InvalidValue();
         bonusBpsPerSame = bonusBpsPerSame_;
         maxBonusBps = maxBonusBps_;
         penaltyBpsPerDiffSq = penaltyBpsPerDiffSq_;
-        trustedBuyerPenaltyShareBps = trustedBuyerPenaltyShareBps_;
-        emit EffectParamsSet(bonusBpsPerSame_, maxBonusBps_, penaltyBpsPerDiffSq_, trustedBuyerPenaltyShareBps_);
+        buyerPenaltyShareBps = buyerPenaltyShareBps_;
+        emit EffectParamsSet(bonusBpsPerSame_, maxBonusBps_, penaltyBpsPerDiffSq_, buyerPenaltyShareBps_);
     }
 
     /// @notice Remediation for wrong model verdicts: resets each listed service of `agentId` and moves
@@ -533,7 +533,7 @@ contract AntseedKbfAuditsV2 is AntseedModelAuditBase {
         uint256 penalty = uint256(diffs) * diffs * penaltyBpsPerDiffSq;
         if (penalty > BPS) penalty = BPS;
         uint16 cap = uint16(BPS - penalty);
-        uint16 buyerCap = uint16(BPS - (penalty * trustedBuyerPenaltyShareBps) / BPS);
+        uint16 buyerCap = uint16(BPS - (penalty * buyerPenaltyShareBps) / BPS);
         return VerificationEffects.fault(cap, buyerCap, 0);
     }
 

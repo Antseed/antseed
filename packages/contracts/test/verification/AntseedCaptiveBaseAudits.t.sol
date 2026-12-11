@@ -83,6 +83,7 @@ contract AntseedCaptiveBaseAuditsTest is StateAuditTestBase {
             uint8 probation,
             uint16 moderate,
             uint16 severe,
+            uint16 buyerShare,
             uint32 freshAge,
             uint128 minPoints,
             uint128 anchor
@@ -97,6 +98,7 @@ contract AntseedCaptiveBaseAuditsTest is StateAuditTestBase {
         assertEq(probation, 4);
         assertEq(moderate, 6_400);
         assertEq(severe, 0);
+        assertEq(buyerShare, 10_000, "buyers are cut as much as the seller");
         assertEq(freshAge, 14 days);
         assertEq(minPoints, 1_000e6);
         assertEq(anchor, 2_000e6);
@@ -123,7 +125,8 @@ contract AntseedCaptiveBaseAuditsTest is StateAuditTestBase {
         assertTrue(record.beforeClaimable);
         IVerificationModule.Effect memory e = _effect();
         assertEq(e.sellerCapBps, 6_400);
-        assertEq(e.buyerCapBps, BPS, "diversified buyers keep their points");
+        assertEq(e.buyerCapBps, 6_400, "buyers share the seller's cap");
+        assertEq(record.buyerCapBps, 6_400);
         assertEq(e.flags, 3, "fault and no standing");
         assertEq(policy.agentActiveMask(AGENT), uint16(1) << SLOT);
         assertEq(policy.agentClaimBps(AGENT, AUDITED), 6_400);
@@ -418,10 +421,26 @@ contract AntseedCaptiveBaseAuditsTest is StateAuditTestBase {
             probationEpochs: 4,
             moderateSellerCapBps: 6_400,
             severeSellerCapBps: 0,
+            buyerPenaltyShareBps: 10_000,
             freshAgeSeconds: 14 days,
             minEpochPoints: 1_000e6,
             organicAnchorPoints: 2_000e6
         });
+    }
+
+    /// @dev The buyer cap is fixed with the record: a later `buyerPenaltyShareBps` moves neither the
+    ///      live effect nor the epoch effect of a record already stored.
+    function test_buyerCapFixedWhenRecorded() public {
+        AntseedCaptiveBaseAudits.CaptiveParams memory p = _defaultParams();
+        p.buyerPenaltyShareBps = 5_000;
+        audits.setParams(p);
+        _audit(AUDITED - 1, 0);
+        (AntseedCaptiveBaseAudits.CaptiveRecord memory record,) = _audit(AUDITED, 0);
+        assertEq(record.sellerCapBps, 6_400);
+        assertEq(record.buyerCapBps, 8_200, "half of the 3,600 cut");
+        audits.setParams(_defaultParams());
+        assertEq(_effect().buyerCapBps, 8_200);
+        assertEq(audits.epochEffect(AGENT, AUDITED).buyerCapBps, 8_200);
     }
 
     function test_paramsValidation() public {
@@ -447,6 +466,10 @@ contract AntseedCaptiveBaseAuditsTest is StateAuditTestBase {
         audits.setParams(p);
         p = _defaultParams();
         p.minCaptiveShareBps = 10_001;
+        vm.expectRevert(AntseedVerificationModuleBase.InvalidValue.selector);
+        audits.setParams(p);
+        p = _defaultParams();
+        p.buyerPenaltyShareBps = 10_001;
         vm.expectRevert(AntseedVerificationModuleBase.InvalidValue.selector);
         audits.setParams(p);
 

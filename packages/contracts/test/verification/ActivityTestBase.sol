@@ -5,7 +5,6 @@ import { Test } from "forge-std/Test.sol";
 
 import { AntseedVerificationPolicy } from "../../policies/AntseedVerificationPolicy.sol";
 import { AntseedAuditorRegistry } from "../../verification/AntseedAuditorRegistry.sol";
-import { AntseedBuyerDiversificationModule } from "../../verification/AntseedBuyerDiversificationModule.sol";
 import { AntseedEpochBoundaries } from "../../verification/AntseedEpochBoundaries.sol";
 import { AntseedVerificationRewards } from "../../verification/AntseedVerificationRewards.sol";
 import { MockActivityAccounting, MockActivityBlockhashStore, MockActivitySellerPools } from "../mocks/MockActivity.sol";
@@ -92,7 +91,6 @@ abstract contract ActivityTestBase is Test {
     AntseedAuditorRegistry internal registry;
     AntseedVerificationRewards internal rewards;
     AntseedEpochBoundaries internal boundaries;
-    AntseedBuyerDiversificationModule internal trust;
 
     bytes32 internal constant MINTER_ID = keccak256("example-verification-minter");
 
@@ -108,8 +106,6 @@ abstract contract ActivityTestBase is Test {
         registry = new AntseedAuditorRegistry(address(gate), address(this));
         rewards = new AntseedVerificationRewards(address(gate), MINTER_ID, address(this));
         boundaries = new AntseedEpochBoundaries(address(gate), address(blockhashStore));
-        trust = new AntseedBuyerDiversificationModule(address(accounting), address(this));
-        policy.setBuyerTrustModule(address(trust));
     }
 
     /// @notice Sets `auditor`'s payout recipient as if set the epoch before, so it applies now.

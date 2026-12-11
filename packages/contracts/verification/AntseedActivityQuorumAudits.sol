@@ -29,11 +29,12 @@ import { VerificationLib } from "./VerificationLib.sol";
 ///         evidence hash and link and is recorded once `requiredBadReports` reporters that can still
 ///         act for the epoch (holding the role, not suspended) agree; only those earn its bonus.
 ///
-///         A confirmed BAD sets the seller (and with it untrusted buyers) to `badSellerCapBps` (0 by default) while it
-///         is live (`validityEpochs` from the audited epoch), costs good standing, cuts the agent's claim for the
-///         audited epoch while that epoch is not claimable yet, and puts the agent on the policy's shared probation. A
-///         GOOD has no effect. An agent needs at least `minStakeForCanary` active stake in the audited epoch to be
-///         audited.
+///         A confirmed BAD sets the seller to `badSellerCapBps` (0 by default), and cuts buyers by
+///         `buyerPenaltyShareBps` of the seller's cut (all of it by default), while it is live
+///         (`validityEpochs` from the audited epoch), costs good standing, cuts the agent's claim for
+///         the audited epoch while that epoch is not claimable yet, and puts the agent on the policy's
+///         shared probation. A GOOD has no effect. An agent needs at least `minStakeForCanary` active
+///         stake in the audited epoch to be audited.
 ///
 ///         Credits go to `rewards.credit` for the reporter (the auditor's payout recipient in the
 ///         audited epoch): a GOOD earns `creditsPerObservation`
@@ -57,13 +58,14 @@ contract AntseedActivityQuorumAudits is AntseedVerificationModuleBase {
 
     /// @param beforeClaimable Whether the verdict landed before its epoch was claimable, so it cuts
     ///        the claim. @param cleared Cleared by the owner after its epoch was final: it keeps its
-    ///        claim cut but no longer costs standing. @param sellerCapBps The seller cap of a BAD,
-    ///        fixed when recorded.
+    ///        claim cut but no longer costs standing. @param sellerCapBps, buyerCapBps The seller and
+    ///        buyer caps of a BAD, fixed when recorded.
     struct CanaryVerdict {
         CanaryOutcome outcome;
         bool beforeClaimable;
         bool cleared;
         uint16 sellerCapBps;
+        uint16 buyerCapBps;
         uint64 auditedEpoch;
         uint64 validUntilEpoch;
         bytes32 evidenceHash;
@@ -81,6 +83,8 @@ contract AntseedActivityQuorumAudits is AntseedVerificationModuleBase {
     /// @notice The largest `validityEpochs` ever set: how far back standing looks for live BADs.
     uint8 public maxValidityEpochsUsed = 2;
     uint16 public badSellerCapBps;
+    /// @notice Share of a BAD's seller cut that buyers take too: 10,000 cuts them as much as the seller.
+    uint16 public buyerPenaltyShareBps = 10_000;
     uint32 public creditsPerObservation = 1;
     uint32 public confirmedBadBonusCredits = 2;
     uint128 public minProbeSpend = 1e6;
@@ -102,7 +106,9 @@ contract AntseedActivityQuorumAudits is AntseedVerificationModuleBase {
     mapping(uint256 agentId => CanaryVerdict verdict) private _latestBad;
 
     event QuorumParamsSet(uint8 requiredBadReports, uint8 requiredGoodReports);
-    event VerdictParamsSet(uint8 validityEpochs, uint8 probationEpochs, uint16 badSellerCapBps);
+    event VerdictParamsSet(
+        uint8 validityEpochs, uint8 probationEpochs, uint16 badSellerCapBps, uint16 buyerPenaltyShareBps
+    );
     event MinProbeSpendSet(uint128 minProbeSpend);
     event MinStakeForCanarySet(uint256 minStakeForCanary);
     event ChannelsSet(address indexed channels);
@@ -173,19 +179,22 @@ contract AntseedActivityQuorumAudits is AntseedVerificationModuleBase {
     /// @notice A verdict counts from the audited epoch for `validityEpochs` epochs; at least 2, so a
     ///         BAD reported in the grace epoch is still live when it lands. Recorded verdicts keep
     ///         their caps and expiry.
-    function setVerdictParams(uint8 validityEpochs_, uint8 probationEpochs_, uint16 badSellerCapBps_)
-        external
-        onlyOwner
-    {
+    function setVerdictParams(
+        uint8 validityEpochs_,
+        uint8 probationEpochs_,
+        uint16 badSellerCapBps_,
+        uint16 buyerPenaltyShareBps_
+    ) external onlyOwner {
         if (
             validityEpochs_ < 2 || validityEpochs_ > MAX_VALIDITY_EPOCHS || probationEpochs_ > MAX_VALIDITY_EPOCHS
-                || badSellerCapBps_ > BPS
+                || badSellerCapBps_ > BPS || buyerPenaltyShareBps_ > BPS
         ) revert InvalidValue();
         validityEpochs = validityEpochs_;
         if (validityEpochs_ > maxValidityEpochsUsed) maxValidityEpochsUsed = validityEpochs_;
         probationEpochs = probationEpochs_;
         badSellerCapBps = badSellerCapBps_;
-        emit VerdictParamsSet(validityEpochs_, probationEpochs_, badSellerCapBps_);
+        buyerPenaltyShareBps = buyerPenaltyShareBps_;
+        emit VerdictParamsSet(validityEpochs_, probationEpochs_, badSellerCapBps_, buyerPenaltyShareBps_);
     }
 
     function setMinProbeSpend(uint128 minProbeSpend_) external onlyOwner {
@@ -387,11 +396,13 @@ contract AntseedActivityQuorumAudits is AntseedVerificationModuleBase {
 
         bool beforeClaimable = !policy.claimableAt(epoch);
         uint64 validUntil = uint64(epoch + validityEpochs);
+        uint16 sellerCap = badSellerCapBps;
         CanaryVerdict memory verdict = CanaryVerdict({
             outcome: CanaryOutcome.BAD,
             beforeClaimable: beforeClaimable,
             cleared: false,
-            sellerCapBps: badSellerCapBps,
+            sellerCapBps: sellerCap,
+            buyerCapBps: uint16(BPS - ((BPS - sellerCap) * buyerPenaltyShareBps) / BPS),
             auditedEpoch: uint64(epoch),
             validUntilEpoch: validUntil,
             evidenceHash: evidenceHash
@@ -413,7 +424,9 @@ contract AntseedActivityQuorumAudits is AntseedVerificationModuleBase {
 
     function _badEffect(CanaryVerdict storage verdict) private view returns (Effect memory) {
         return VerificationEffects.fault(
-            verdict.sellerCapBps, uint16(BPS), VerificationEffects.FLAG_NO_STANDING | VerificationEffects.FLAG_PROBATION
+            verdict.sellerCapBps,
+            verdict.buyerCapBps,
+            VerificationEffects.FLAG_NO_STANDING | VerificationEffects.FLAG_PROBATION
         );
     }
 

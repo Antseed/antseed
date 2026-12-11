@@ -96,11 +96,10 @@ contract AntseedBillingAuditsTest is ActivityTestBase {
 
     // ── helpers ──────────────────────────────────────────────────────
 
-    /// @dev Slot 5 as planned: may cut sellers (and with them untrusted buyers) and set faults, never
-    ///      trusted buyers or standing, and gives at most 500 bps.
+    /// @dev Slot 5 as planned: may cut sellers and buyers and set faults, never standing, and gives
+    ///      at most 500 bps.
     function _guardrails() private pure returns (AntseedVerificationPolicy.ModuleGuardrails memory g) {
         g.enabled = true;
-        g.minBuyerCapBps = 10_000;
         g.maxSellerBonusBps = 500;
         g.maxBuyerBonusBps = 500;
         g.canSetFault = true;
@@ -215,6 +214,7 @@ contract AntseedBillingAuditsTest is ActivityTestBase {
         assertEq(p.validityEpochs, 2);
         assertEq(p.allowedFaultFlags, BillingCodes.INITIAL_ALLOWED_FAULT_FLAGS);
         assertEq(p.penaltyBpsPerFaultSq, 1_000);
+        assertEq(p.buyerPenaltyShareBps, 10_000, "buyers are cut as much as the seller");
         assertEq(p.bonusBpsPerCacheVerified, 0, "no cache bonus at launch");
         assertEq(p.maxBonusBps, 500);
 
@@ -239,6 +239,10 @@ contract AntseedBillingAuditsTest is ActivityTestBase {
         billing.setParams(bad);
         bad = _p();
         bad.penaltyBpsPerFaultSq = 10_001;
+        vm.expectRevert(AntseedVerificationModuleBase.InvalidValue.selector);
+        billing.setParams(bad);
+        bad = _p();
+        bad.buyerPenaltyShareBps = 10_001;
         vm.expectRevert(AntseedVerificationModuleBase.InvalidValue.selector);
         billing.setParams(bad);
         bad = _p();
@@ -405,7 +409,7 @@ contract AntseedBillingAuditsTest is ActivityTestBase {
         assertEq(policy.agentActiveMask(agentId), uint16(1) << SLOT);
         IVerificationModule.Effect memory e = billing.liveEffect(agentId);
         assertEq(e.sellerCapBps, 9_000);
-        assertEq(e.buyerCapBps, BPS, "trusted buyers are never cut");
+        assertEq(e.buyerCapBps, 9_000, "buyers are cut as much as the seller");
         assertEq(e.flags & 1, 1);
         assertEq(policy.agentClaimBps(agentId, EPOCH), 9_000);
     }
@@ -438,14 +442,20 @@ contract AntseedBillingAuditsTest is ActivityTestBase {
         assertEq(billing.liveEffect(agentId).sellerCapBps, 6_000, "2^2 * 1,000");
         AntseedBillingAudits.EpochFault memory f = billing.epochFault(EPOCH, agentId);
         assertEq(f.count, 2);
-        assertEq(f.capBps, 6_000);
+        assertEq(f.sellerCapBps, 6_000);
+        assertEq(f.buyerCapBps, 6_000);
         assertEq(policy.agentClaimBps(agentId, EPOCH), 6_000);
 
         AntseedBillingAudits.BillingParams memory p = _p();
         p.penaltyBpsPerFaultSq = 5_000;
+        p.buyerPenaltyShareBps = 5_000;
         billing.setParams(p);
-        assertEq(billing.liveEffect(agentId).sellerCapBps, 0, "saturates; live effects follow params");
-        assertEq(billing.epochEffect(agentId, EPOCH).sellerCapBps, 6_000, "the claim cut is fixed when recorded");
+        IVerificationModule.Effect memory e = billing.liveEffect(agentId);
+        assertEq(e.sellerCapBps, 0, "saturates; live effects follow params");
+        assertEq(e.buyerCapBps, 5_000, "buyers take half the cut");
+        e = billing.epochEffect(agentId, EPOCH);
+        assertEq(e.sellerCapBps, 6_000, "the claim cut is fixed when recorded");
+        assertEq(e.buyerCapBps, 6_000, "and so is the buyer cap");
     }
 
     function test_oneOperatorCannotConfirmAlone() public {

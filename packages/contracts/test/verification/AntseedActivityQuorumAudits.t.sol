@@ -428,6 +428,7 @@ contract AntseedActivityQuorumAuditsTest is ActivityTestBase {
     // ── params ───────────────────────────────────────────────────────
 
     function test_params() public {
+        assertEq(quorum.buyerPenaltyShareBps(), 10_000, "buyers are cut as much as the seller");
         assertEq(quorum.requiredBadReports(), 2);
         assertEq(quorum.requiredGoodReports(), 1);
         assertEq(quorum.minProbeSpend(), 1e6);
@@ -643,7 +644,7 @@ contract AntseedActivityQuorumAuditsTest is ActivityTestBase {
         assertEq(policy.agentActiveMask(agentId), uint16(1) << CANARY);
         IVerificationModule.Effect memory e = quorum.liveEffect(agentId);
         assertEq(e.sellerCapBps, 0);
-        assertEq(e.buyerCapBps, BPS, "trusted buyers keep their points");
+        assertEq(e.buyerCapBps, 0, "buyers are zeroed with the seller");
         assertEq(e.flags, 7, "fault, no standing and probation");
         _enterEpoch(EPOCH + 1, 0);
         assertEq(quorum.liveEffect(agentId).sellerCapBps, 0, "still live in the next epoch");
@@ -652,25 +653,30 @@ contract AntseedActivityQuorumAuditsTest is ActivityTestBase {
     }
 
     function test_effect_capsFixedWhenRecorded() public {
-        quorum.setVerdictParams(2, 4, 5_000);
+        quorum.setVerdictParams(2, 4, 5_000, 5_000);
         _bad(auditors[0]);
         _bad(auditors[1]);
-        quorum.setVerdictParams(3, 4, 0);
+        quorum.setVerdictParams(3, 4, 0, 10_000);
         IVerificationModule.Effect memory e = quorum.liveEffect(agentId);
         assertEq(e.sellerCapBps, 5_000);
-        assertEq(quorum.epochEffect(agentId, EPOCH).sellerCapBps, 5_000);
+        assertEq(e.buyerCapBps, 7_500, "buyers take half the seller's cut");
+        e = quorum.epochEffect(agentId, EPOCH);
+        assertEq(e.sellerCapBps, 5_000);
+        assertEq(e.buyerCapBps, 7_500);
     }
 
     /// @dev F11: a 1-epoch verdict reported in the grace epoch would expire as it lands.
     function test_f11_validityAtLeastTwoEpochs() public {
         vm.expectRevert(AntseedVerificationModuleBase.InvalidValue.selector);
-        quorum.setVerdictParams(1, 4, 0);
+        quorum.setVerdictParams(1, 4, 0, 10_000);
         vm.expectRevert(AntseedVerificationModuleBase.InvalidValue.selector);
-        quorum.setVerdictParams(53, 4, 0);
+        quorum.setVerdictParams(53, 4, 0, 10_000);
         vm.expectRevert(AntseedVerificationModuleBase.InvalidValue.selector);
-        quorum.setVerdictParams(2, 53, 0);
+        quorum.setVerdictParams(2, 53, 0, 10_000);
         vm.expectRevert(AntseedVerificationModuleBase.InvalidValue.selector);
-        quorum.setVerdictParams(2, 4, 10_001);
+        quorum.setVerdictParams(2, 4, 10_001, 10_000);
+        vm.expectRevert(AntseedVerificationModuleBase.InvalidValue.selector);
+        quorum.setVerdictParams(2, 4, 0, 10_001);
 
         _enterEpoch(EPOCH + 1, 1_000);
         _bad(auditors[0]);
@@ -811,10 +817,10 @@ contract AntseedActivityQuorumAuditsTest is ActivityTestBase {
 
     /// @dev L-01: lowering `validityEpochs` never hides a BAD that is still live from standing.
     function test_l01_loweredValidityStillCostsStanding() public {
-        quorum.setVerdictParams(4, 4, 0);
+        quorum.setVerdictParams(4, 4, 0, 10_000);
         _bad(auditors[0]);
         _bad(auditors[1]);
-        quorum.setVerdictParams(2, 4, 0);
+        quorum.setVerdictParams(2, 4, 0, 10_000);
         assertEq(quorum.maxValidityEpochsUsed(), 4);
         assertTrue(quorum.disqualifiesStandingAt(agentId, EPOCH + 3), "live until EPOCH + 4");
         assertFalse(quorum.disqualifiesStandingAt(agentId, EPOCH + 4));
@@ -822,7 +828,7 @@ contract AntseedActivityQuorumAuditsTest is ActivityTestBase {
 
     /// @dev L-04: a verdict cleared after its epoch is final keeps its claim cut, not its standing cost.
     function test_l04_clearAfterFinalRestoresStanding() public {
-        quorum.setVerdictParams(3, 4, 0);
+        quorum.setVerdictParams(3, 4, 0, 10_000);
         _bad(auditors[0]);
         _bad(auditors[1]);
         _enterEpoch(EPOCH + 2, 0);

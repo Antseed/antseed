@@ -18,18 +18,18 @@ import { AntseedStateAuditBase } from "./AntseedStateAuditBase.sol";
 ///         An epoch is a captive hit when captive buyers hold `minCaptiveShareBps` of the agent's
 ///         points and the other points stay under `organicAnchorPoints`, both measured against the
 ///         larger of the agent's points and its witnessed buyers' points (as the established-buyers
-///         audit does). Hits alone change nothing.
-///         With `requiredWindowCount` hits in the last `windowEpochs` epochs (this one included) the
-///         epoch is penalized: moderate (`moderateSellerCapBps` for the seller, and with it untrusted
-///         buyers), or severe (`severeSellerCapBps`) when fresh buyers (first channel
-///         within `freshAgeSeconds` before the epoch) hold `freshEscalateShareBps` of the points or the
-///         agent is on the policy's shared probation (which a confirmed canary BAD also sets). A
-///         penalty counts for `validityEpochs` from the audited epoch, costs good standing, cuts the
-///         claim of the audited epoch while it is not claimable, and a severe one puts the agent on
-///         the shared probation.
+///         audit does). Hits alone change nothing. With `requiredWindowCount` hits in the last
+///         `windowEpochs` epochs (this one included) the epoch is penalized: moderate
+///         (`moderateSellerCapBps` for the seller), or severe (`severeSellerCapBps`) when fresh buyers
+///         (first channel within `freshAgeSeconds` before the epoch) hold `freshEscalateShareBps` of
+///         the points or the agent is on the policy's shared probation (which a confirmed canary BAD
+///         also sets). A penalty counts for `validityEpochs` from the audited epoch, costs good
+///         standing, cuts the claim of the audited epoch while it is not claimable, and a severe one
+///         puts the agent on the shared probation.
 ///
-///         Untrusted buyers share the seller's cap, so a penalty never skews the next epoch's captive share (buyer
-///         points against seller points) while it is live. A record the owner clears after its epoch is final keeps its
+///         Buyers take `buyerPenaltyShareBps` of the seller's cut. At the default (all of it) they share the
+///         seller's cap, so a penalty never skews the next epoch's captive share (buyer points against seller
+///         points) while it is live. A record the owner clears after its epoch is final keeps its
 ///         claim cut but no longer counts as a hit or costs standing.
 contract AntseedCaptiveBaseAudits is AntseedStateAuditBase {
     struct CaptiveParams {
@@ -44,6 +44,7 @@ contract AntseedCaptiveBaseAudits is AntseedStateAuditBase {
         uint8 probationEpochs;
         uint16 moderateSellerCapBps;
         uint16 severeSellerCapBps;
+        uint16 buyerPenaltyShareBps;
         uint32 freshAgeSeconds;
         uint128 minEpochPoints;
         uint128 organicAnchorPoints;
@@ -56,6 +57,7 @@ contract AntseedCaptiveBaseAudits is AntseedStateAuditBase {
         bool severe;
         bool beforeClaimable;
         uint16 sellerCapBps;
+        uint16 buyerCapBps;
         uint16 captiveShareBps;
         uint16 freshShareBps;
         uint32 paramsVersion;
@@ -104,6 +106,7 @@ contract AntseedCaptiveBaseAudits is AntseedStateAuditBase {
                 probationEpochs: 4,
                 moderateSellerCapBps: 6_400,
                 severeSellerCapBps: 0,
+                buyerPenaltyShareBps: 10_000,
                 freshAgeSeconds: 14 days,
                 minEpochPoints: 1_000e6,
                 organicAnchorPoints: 2_000e6
@@ -277,6 +280,7 @@ contract AntseedCaptiveBaseAudits is AntseedStateAuditBase {
         record.beforeClaimable = !policy.claimableAt(epoch);
         record.severe = record.freshShareBps >= p.freshEscalateShareBps || policy.isOnProbation(epoch, agentId);
         record.sellerCapBps = record.severe ? p.severeSellerCapBps : p.moderateSellerCapBps;
+        record.buyerCapBps = uint16(BPS - ((BPS - record.sellerCapBps) * p.buyerPenaltyShareBps) / BPS);
     }
 
     function _store(CaptiveRecord memory record, uint256 epoch, uint256 agentId, uint8 probationEpochs)
@@ -314,7 +318,7 @@ contract AntseedCaptiveBaseAudits is AntseedStateAuditBase {
     function _effect(CaptiveRecord memory record) private pure returns (Effect memory) {
         uint8 flags = VerificationEffects.FLAG_NO_STANDING;
         if (record.severe) flags |= VerificationEffects.FLAG_PROBATION;
-        return VerificationEffects.fault(record.sellerCapBps, uint16(BPS), flags);
+        return VerificationEffects.fault(record.sellerCapBps, record.buyerCapBps, flags);
     }
 
     function _setParams(CaptiveParams memory p) private {
@@ -324,7 +328,7 @@ contract AntseedCaptiveBaseAudits is AntseedStateAuditBase {
                 || p.windowEpochs > MAX_WINDOW_EPOCHS || p.requiredWindowCount == 0
                 || p.requiredWindowCount > p.windowEpochs || p.validityEpochs < 2
                 || p.validityEpochs > MAX_VALIDITY_EPOCHS || p.probationEpochs > MAX_VALIDITY_EPOCHS
-                || p.moderateSellerCapBps > BPS || p.severeSellerCapBps > BPS
+                || p.moderateSellerCapBps > BPS || p.severeSellerCapBps > BPS || p.buyerPenaltyShareBps > BPS
         ) revert InvalidValue();
         params = p;
         _bumpParams();

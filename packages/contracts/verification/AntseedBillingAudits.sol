@@ -41,12 +41,12 @@ library BillingCodes {
 ///         recognition is routing data and never a fault: no discount, low recognition and no
 ///         recognition cost nothing.
 ///
-///         Effects: live FAULTs cut the seller (and with it untrusted buyers) by `min(10,000, faults^2 *
-///         penaltyBpsPerFaultSq)`, never trusted buyers, and flag a fault; otherwise live CLEAN
-///         services with verified caching give the seller and trusted buyers
+///         Effects: live FAULTs cut the seller by `min(10,000, faults^2 * penaltyBpsPerFaultSq)` and
+///         buyers by `buyerPenaltyShareBps` of that (all of it by default), and flag a fault;
+///         otherwise live CLEAN services with verified caching give the seller and buyers
 ///         `min(verified * bonusBpsPerCacheVerified, maxBonusBps)` (0 at launch). The first FAULT
-///         recorded for a service in an epoch also cuts the claim for that epoch of an agent with
-///         pool power, fixed when recorded and never moved once the epoch is claimable. Billing faults
+///         recorded for a service in an epoch also cuts the claim for that epoch of an agent with pool
+///         power, fixed when recorded and never moved once the epoch is claimable. Billing faults
 ///         never cost good standing.
 contract AntseedBillingAudits is AntseedModelAuditBase {
     /// @notice A ratio nobody measured.
@@ -78,6 +78,7 @@ contract AntseedBillingAudits is AntseedModelAuditBase {
     /// @param allowedFaultFlags The fault flags auditors may report, so new billing checks need no
     ///        redeployment (non-zero).
     /// @param penaltyBpsPerFaultSq Live and claim cut per squared FAULT count.
+    /// @param buyerPenaltyShareBps Share of the seller's cut buyers take too (0..10,000).
     /// @param bonusBpsPerCacheVerified, maxBonusBps Bonus per cache-verified service (at most 500)
     ///        and in all (at most 1,000).
     struct BillingParams {
@@ -89,6 +90,7 @@ contract AntseedBillingAudits is AntseedModelAuditBase {
         uint8 validityEpochs;
         uint16 allowedFaultFlags;
         uint16 penaltyBpsPerFaultSq;
+        uint16 buyerPenaltyShareBps;
         uint16 bonusBpsPerCacheVerified;
         uint16 maxBonusBps;
     }
@@ -123,10 +125,11 @@ contract AntseedBillingAudits is AntseedModelAuditBase {
         uint64 updatedAt;
     }
 
-    /// @notice FAULTs recorded for an agent in an epoch, and the seller cap they set on its claim then.
+    /// @notice FAULTs recorded for an agent in an epoch, and the caps they set for it then.
     struct EpochFault {
         uint32 count;
-        uint16 capBps;
+        uint16 sellerCapBps;
+        uint16 buyerCapBps;
     }
 
     struct ExpiryCounts {
@@ -236,6 +239,7 @@ contract AntseedBillingAudits is AntseedModelAuditBase {
         p.validityEpochs = 2;
         p.allowedFaultFlags = BillingCodes.INITIAL_ALLOWED_FAULT_FLAGS;
         p.penaltyBpsPerFaultSq = 1_000;
+        p.buyerPenaltyShareBps = 10_000;
         p.maxBonusBps = 500;
     }
 
@@ -359,7 +363,7 @@ contract AntseedBillingAudits is AntseedModelAuditBase {
     function epochEffect(uint256 agentId, uint256 epoch) external view override returns (Effect memory) {
         EpochFault memory f = _epochFaults[epoch][agentId];
         if (f.count == 0) return VerificationEffects.neutral();
-        return VerificationEffects.fault(f.capBps, uint16(BPS), 0);
+        return VerificationEffects.fault(f.sellerCapBps, f.buyerCapBps, 0);
     }
 
     // ═══════════════════════════════════════════════════════════════════
@@ -499,17 +503,18 @@ contract AntseedBillingAudits is AntseedModelAuditBase {
     }
 
     function _setEpochFault(uint256 epoch, uint256 agentId, uint32 count) private returns (EpochFault memory fault) {
-        fault = EpochFault(count, _faultEffect(count).sellerCapBps);
+        Effect memory e = _faultEffect(count);
+        fault = EpochFault(count, e.sellerCapBps, e.buyerCapBps);
         _epochFaults[epoch][agentId] = fault;
     }
 
-    /// @dev Trusted buyers are never cut by billing faults.
     function _faultEffect(uint32 faults) private view returns (Effect memory) {
         if (faults == 0) return VerificationEffects.neutral();
-        uint256 penalty = uint256(faults) * faults * _params.penaltyBpsPerFaultSq;
+        BillingParams storage p = _params;
+        uint256 penalty = uint256(faults) * faults * p.penaltyBpsPerFaultSq;
         if (penalty > BPS) penalty = BPS;
-        uint16 cap = uint16(BPS - penalty);
-        return VerificationEffects.fault(cap, uint16(BPS), 0);
+        uint16 buyerCap = uint16(BPS - (penalty * p.buyerPenaltyShareBps) / BPS);
+        return VerificationEffects.fault(uint16(BPS - penalty), buyerCap, 0);
     }
 
     /// @dev Sums the counters of the verdicts still live in `epoch`, up to the agent's latest expiry
