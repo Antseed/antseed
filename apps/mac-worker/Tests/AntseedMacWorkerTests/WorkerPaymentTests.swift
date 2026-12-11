@@ -340,6 +340,28 @@ final class WorkerPaymentTests: XCTestCase {
         XCTAssertNil(ledger.admit(channel: channel, attributed: 0), "one answer unpaid, so one more may run")
     }
 
+    func testAClosedChannelsShortfallIsStillClaimableWhileThePoolHoldsItsProceeds() throws {
+        let channel = "0x" + String(repeating: "ab", count: 32)
+        let now = Date(timeIntervalSince1970: 1_800_000_000)
+        XCTAssertNil(WorkerPayment.closedChannelNote(channel: channel, trusted: 900, credited: 900, held: 50, releaseAt: 0, now: now),
+                     "nothing short")
+
+        let open = try XCTUnwrap(WorkerPayment.closedChannelNote(channel: channel, trusted: 900, credited: 600, held: 50,
+                                                                 releaseAt: 1_800_086_400, now: now))
+        XCTAssertTrue(open.contains("300 of the 900"), open)
+        XCTAssertTrue(open.contains("can claim for this Mac until 2027-01-16T08:00:00Z"), open)
+
+        let notStarted = try XCTUnwrap(WorkerPayment.closedChannelNote(channel: channel, trusted: 900, credited: 600, held: 50,
+                                                                       releaseAt: 0, now: now))
+        XCTAssertTrue(notStarted.contains("until its release is started"), notStarted)
+
+        for (held, releaseAt): (UInt64, UInt64) in [(0, 1_800_086_400), (50, 1_800_000_000)] {
+            let final = try XCTUnwrap(WorkerPayment.closedChannelNote(channel: channel, trusted: 900, credited: 600, held: held,
+                                                                      releaseAt: releaseAt, now: now))
+            XCTAssertTrue(final.contains("remainder recipient took the rest"), "nothing held, or its claim window passed: \(final)")
+        }
+    }
+
     @MainActor
     func testForgetsAClosedChannel() {
         let ledger = WorkerPaymentLedger()

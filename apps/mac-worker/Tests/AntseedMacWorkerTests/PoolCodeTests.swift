@@ -7,23 +7,31 @@ final class PoolCodeTests: XCTestCase {
     private let zeroByteHash = "0xbc36789e7a1e281436464229828f817d6612f7b477d66591ff96a9e064bcc98a"
 
     func testTellsAKnownPoolContractFromALookAlike() {
-        XCTAssertEqual(PoolCode.verdict(code: Data([0]), known: [zeroByteHash]), .verified)
-        XCTAssertEqual(PoolCode.verdict(code: Data([0]), known: []), .unverified(zeroByteHash))
-        XCTAssertEqual(PoolCode.verdict(code: Data([1]), known: [zeroByteHash]).isWarning, true, "any other code is unverified")
+        XCTAssertEqual(PoolCode.verdict(code: Data([0]), known: zeroByteHash), .verified)
+        XCTAssertEqual(PoolCode.verdict(code: Data([0]), known: "0x" + zeroByteHash.dropFirst(2).uppercased()), .verified,
+                       "hex case doesn't matter")
+        XCTAssertEqual(PoolCode.verdict(code: Data([0]), known: nil), .unverified(zeroByteHash))
+        XCTAssertEqual(PoolCode.verdict(code: Data([1]), known: zeroByteHash).isWarning, true, "any other code is unverified")
         XCTAssertNotNil(PoolCode.unverified(zeroByteHash).notice)
     }
 
     func testAnAddressWithoutCodeIsTheDocumentedNoContractPool() {
-        XCTAssertEqual(PoolCode.verdict(code: Data(), known: []), .noContract)
+        XCTAssertEqual(PoolCode.verdict(code: Data(), known: nil), .noContract)
+        XCTAssertEqual(PoolCode.verdict(code: Data(), chainId: 8453), .noContract)
         XCTAssertFalse(PoolCode.noContract.isWarning)
         XCTAssertNotNil(PoolCode.noContract.notice)
         XCTAssertNil(PoolCode.verified.notice)
     }
 
-    func testKnownHashesAreLowercaseKeccakHex() {
-        for hash in AntseedColonyPoolCode.knownRuntimeHashes {
-            XCTAssertTrue(hash.hasPrefix("0x") && hash.count == 66 && hash == hash.lowercased(), hash)
+    func testKnowsTheGenuinePoolOfEachDeployedChainOnly() {
+        for chainId: UInt64 in [8453, 84532, 31337] {
+            let hash = AntseedColonyPoolCode.runtimeHash(chainId: chainId)
+            XCTAssertNotNil(hash, "chain \(chainId)")
+            if let hash { XCTAssertTrue(hash.hasPrefix("0x") && hash.count == 66 && hash == hash.lowercased(), hash) }
         }
+        XCTAssertNil(AntseedColonyPoolCode.runtimeHash(chainId: 1), "no pool contract is recognized on another chain")
+        // Each chain's pool is only that chain's: another chain's genuine code reads as unverified.
+        XCTAssertNotEqual(AntseedColonyPoolCode.runtimeHash(chainId: 8453), AntseedColonyPoolCode.runtimeHash(chainId: 84532))
     }
 
     @MainActor
@@ -34,7 +42,7 @@ final class PoolCodeTests: XCTestCase {
         let check = PoolCodeCheck(pool: pool, retryAfter: .milliseconds(10)) { address in
             reads.append(address)
             if failNext { failNext = false; throw Chain.Failure.rpc("down") }
-            return Data()
+            return .noContract
         }
         XCTAssertNil(check.state, "not joined")
         pool.send("0x2000000000000000000000000000000000000002")

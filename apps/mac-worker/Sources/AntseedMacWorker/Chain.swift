@@ -196,6 +196,18 @@ struct Chain {
                 WorkerPayment.saturating(Array(held[0..<32])))
     }
 
+    /// When the pool may give what it still holds for `channel` to its remainder recipient
+    /// (`heldReleaseAt`, unix seconds); until then a buyer-signed payment can still claim it for its
+    /// workers (`attributeHeld`). 0 while no release was scheduled: the channel is open, or it ended
+    /// without the pool's close and nobody started its release yet.
+    func heldReleaseAt(channel: String, pool: String) async throws -> UInt64 {
+        let id = try Data(hexString: channel)
+        guard id.count == 32 else { throw Failure.rpc("A channel id is 32 bytes") }
+        let word = try await ethCall(to: pool, data: Self.selector("heldReleaseAt(bytes32)") + id)
+        guard word.count == 32 else { throw Failure.rpc("Malformed heldReleaseAt answer") }
+        return WorkerPayment.saturating([UInt8](word))
+    }
+
     /// The payout wallet the pool records for `worker`; nil when none. Throws on a malformed answer.
     func payoutOf(worker: String, pool: String) async throws -> String? {
         let word = try await ethCall(to: pool, data: Self.selector("payoutOf(address)") + Self.addressWord(worker))

@@ -109,6 +109,23 @@ enum WorkerPayment {
         return !secp256k1HalfOrder.lexicographicallyPrecedes(s)
     }
 
+    /// What to log once a channel this worker served ended and the pool credited it `credited` of the
+    /// `trusted` its buyer's payments attributed to it; nil when nothing is short. What the channel
+    /// still holds unattributed (`held`) stays claimable with the buyer's signed payment
+    /// (AntseedColonyPool.attributeHeld, which anyone may submit) until `releaseAt` (unix seconds; 0
+    /// while no release was started); after that the pool's remainder recipient takes it.
+    static func closedChannelNote(channel: String, trusted: UInt64, credited: UInt64, held: UInt64, releaseAt: UInt64, now: Date = Date()) -> String? {
+        guard credited < trusted else { return nil }
+        let unpaid = "channel \(channel.prefix(18))… closed with \(trusted - credited) of the \(trusted) USDC units the buyer signed to this Mac unpaid"
+        guard held > 0, releaseAt == 0 || TimeInterval(releaseAt) > now.timeIntervalSince1970 else {
+            return unpaid + ": the pool settled an older payment, and its remainder recipient took the rest"
+        }
+        let until = releaseAt == 0
+            ? "until its release is started and the claim window after it ends"
+            : "until \(ISO8601DateFormatter().string(from: Date(timeIntervalSince1970: TimeInterval(releaseAt))))"
+        return unpaid + ": the pool still holds unattributed proceeds on it, which the buyer's signed payment can claim for this Mac \(until)"
+    }
+
     /// What of `attributed` (signed to this worker at the channel's cumulative amount `cumulative`)
     /// the pool contract can still pay it, given what it settled on the channel, credited the worker
     /// there, and holds for the channel settled but unattributed: AntseedColonyPool pays a worker's

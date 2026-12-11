@@ -174,7 +174,7 @@ final class WorkerController: ObservableObject {
             if state.closed {
                 // It never serves again, so its account can go: no old payment can be replayed on it.
                 let trusted = self.payments.forget(channel: channel)
-                // Once it ended, the pool's credit to this Mac there is final.
+                // Once it ended, only the buyer's signed payment can still add to the pool's credit there.
                 if state.ended, trusted > 0 { Task { await self.checkClosedChannel(channel, trusted: trusted, pool: pool) } }
             }
             return state.belongs
@@ -853,18 +853,23 @@ final class WorkerController: ObservableObject {
         }
     }
 
-    /// A channel this Mac served on ended: compare what the pool finally credited it there with
-    /// the most the buyer's payments attributed to it (`trusted`). An honest pool settles an auth
-    /// that pays at least that, so a shortfall means it settled an older payment and closed without
-    /// the newer one: the rest went to its remainder recipient, and nothing can recover it.
+    /// A channel this Mac served on ended: compare what the pool credited it there with the most
+    /// the buyer's payments attributed to it (`trusted`). An honest pool settles an auth that pays
+    /// at least that, so a shortfall means it settled an older payment and closed without the newer
+    /// one. What the channel still holds stays claimable with the buyer's signed payment for the
+    /// pool's claim window (WorkerPayment.closedChannelNote); this Mac sends no transaction.
     private func checkClosedChannel(_ channel: String, trusted: UInt64, pool: String) async {
         let rpcURLs = config.rpcURLs
         guard !rpcURLs.isEmpty else { return }
         do {
-            guard let credit = try await Chain(rpcURLs: rpcURLs, timeout: 2).poolCredit(channel: channel, worker: address, pool: pool),
+            let chain = Chain(rpcURLs: rpcURLs, timeout: 2)
+            guard let credit = try await chain.poolCredit(channel: channel, worker: address, pool: pool),
                   credit.credited < trusted else { return }
-            log("channel \(channel.prefix(18))… closed with \(trusted - credit.credited) of the \(trusted) USDC units the buyer signed to this Mac unpaid: "
-                + "the pool settled an older payment, and its remainder recipient took the rest")
+            let releaseAt = credit.held > 0 ? try await chain.heldReleaseAt(channel: channel, pool: pool) : 0
+            if let note = WorkerPayment.closedChannelNote(channel: channel, trusted: trusted, credited: credit.credited,
+                                                          held: credit.held, releaseAt: releaseAt) {
+                log(note)
+            }
         } catch {
             log("could not read what the pool credited this Mac on closed channel \(channel.prefix(18))…: \(error.localizedDescription)")
         }

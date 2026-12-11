@@ -97,6 +97,15 @@ final class RewardsTests: XCTestCase {
         }
     }
 
+    func testReadsWhenWhatAChannelHoldsMayBeReleased() async throws {
+        let channel = "0x" + String(repeating: "ab", count: 32)
+        StubPoolRPC.on("heldReleaseAt(bytes32)") { arguments in
+            StubPoolRPC.word(arguments == String(channel.dropFirst(2)) ? 1_800_000_000 : 0)
+        }
+        let releaseAt = try await chain().heldReleaseAt(channel: channel, pool: pool)
+        XCTAssertEqual(releaseAt, 1_800_000_000)
+    }
+
     func testCountsAndPullsWhatThePoolOwesAnOperatorFeeWalletWithNoWeight() async throws {
         let wallet = wallet
         StubPoolRPC.on("operatorFeeRecipient()") { _ in StubPoolRPC.word(address: wallet) }
