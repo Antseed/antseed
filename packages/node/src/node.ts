@@ -605,6 +605,8 @@ export interface ResponseAuthEvent {
   sellerPeerId: string;
   /** The service the request was routed to. */
   advertisedService: string;
+  /** The request was a data call, so `advertisedService` is a data service's exact name and not a model. */
+  dataCall: boolean;
   verified: boolean;
   verificationError: string | null;
 }
@@ -3092,6 +3094,7 @@ export class AntseedNode extends EventEmitter {
           requestId: record.requestId,
           sellerPeerId: context.sellerPeerId,
           advertisedService: context.requestedService,
+          dataCall: context.dataCall === true,
           verified: record.verified,
           verificationError: record.verificationError,
         };

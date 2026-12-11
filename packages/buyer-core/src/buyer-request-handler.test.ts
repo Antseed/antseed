@@ -647,7 +647,49 @@ describe('BuyerRequestHandler response receipts', () => {
     expect(inserted[0]!.record.verificationError).toBe('response_hash_mismatch');
     // The stored receipt keeps what the seller claimed; the context says who actually answered.
     expect(inserted[0]!.record.sellerPeerId).toBe(other);
-    expect(inserted[0]!.context).toEqual({ sellerPeerId: peer.peerId, requestedService: 'video-model' });
+    expect(inserted[0]!.context).toEqual({ sellerPeerId: peer.peerId, requestedService: 'video-model', dataCall: false });
+  });
+
+  it("says a data call's receipt is a data service's, so its verdict never counts against a model of that name", async () => {
+    const request = makeDataRequest();
+    const answer = response(200, { flights: [] });
+    answer.headers = { ...answer.headers, 'x-antseed-data-response': 'provider' };
+    const receipt = {
+      version: 1 as const,
+      requestId: request.requestId,
+      buyerPeerId: '4'.repeat(40),
+      sellerPeerId: makeDataPeer().peerId,
+      advertisedService: 'flights',
+      provider: 'api402',
+      statusCode: 200,
+      requestHash: hashRequest(request),
+      responseHash: 'f'.repeat(64),
+      responseStartedAt: 1,
+      responseCompletedAt: 2,
+      signature: '00',
+    };
+    const inserted: Array<{ record: StoredResponseAuth; context?: ResponseAuthContext }> = [];
+    const connection = { state: ConnectionState.Connected, send: vi.fn(), on: vi.fn(), off: vi.fn() };
+    const handler = new BuyerRequestHandler({}, {
+      localPeerId: toPeerId('4'.repeat(40)),
+      negotiator: { getOrCreatePaymentMux: vi.fn(() => ({})), trackRequestBillingContext: vi.fn(), estimateCostFromResponse: vi.fn() } as never,
+      verificationStorage: { insertResponseAuth: (record, context) => { inserted.push({ record, context }); } },
+      verificationSampler: null,
+      getConnection: async () => connection as never,
+      getMux: () => ({
+        sendProxyRequest: (_req: SerializedHttpRequest, onResponse: (value: SerializedHttpResponse, metadata: { streamingStart: boolean }) => void) =>
+          onResponse(answer, { streamingStart: false }),
+        cancelProxyRequest: vi.fn(),
+      } as never),
+      getVerificationMux: () => ({ waitForResponseAuth: vi.fn(async () => receipt) } as never),
+      registerPaymentMux: vi.fn(),
+    });
+
+    const peer = { ...makeDataPeer(), capabilities: [CONNECTION_CAPABILITY_RESPONSE_AUTH_V1] };
+    await handler.sendRequest(peer, request);
+    await vi.waitFor(() => expect(inserted).toHaveLength(1));
+
+    expect(inserted[0]!.context).toEqual({ sellerPeerId: peer.peerId, requestedService: 'flights', dataCall: true });
   });
 });
 

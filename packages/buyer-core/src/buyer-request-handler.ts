@@ -1041,7 +1041,7 @@ export class BuyerRequestHandler {
           responsePreimage: capturePreimages
             ? encodeHttpResponse(stripStreamingHeader(response))
             : null,
-        }, { sellerPeerId: peer.peerId, requestedService: advertisedService });
+        }, { sellerPeerId: peer.peerId, requestedService: advertisedService, dataCall: dataServiceRoute(request) !== null });
 
         void this._deps.verificationSampler?.maybeStoreResponseAuthSample({
           request,
