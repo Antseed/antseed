@@ -36,6 +36,18 @@ function parseNonNegativeNumber(raw: string | undefined, key: string, fallback: 
   return parseSharedNonNegativeNumber(raw === '' ? undefined : raw, key, fallback);
 }
 
+/**
+ * A boolean setting: `true`/`false` or `1`/`0`, in any case, or empty for the default. Anything else is
+ * refused, so a misspelled `COLONY_POOL_REQUIRE_DEVICE_ATTESTATION` can't start a pool without the check.
+ */
+export function parseBooleanSetting(raw: string | undefined, key: string, fallback: boolean): boolean {
+  const value = raw?.trim().toLowerCase();
+  if (!value) return fallback;
+  if (value === 'true' || value === '1') return true;
+  if (value === 'false' || value === '0') return false;
+  throw new Error(`${key} must be true or false (or 1 or 0), not "${raw}"`);
+}
+
 function parseList(raw: string | undefined): string[] {
   return raw ? raw.split(',').map((s) => s.trim()).filter(Boolean) : [];
 }
@@ -122,6 +134,8 @@ const plugin: AntseedProviderPlugin = {
     if (mdmUrl && !webhookPath) {
       throw new Error('COLONY_POOL_MDM_URL needs COLONY_POOL_MDM_WEBHOOK_PATH: at least 16 random characters (e.g. `openssl rand -hex 16`)');
     }
+    const requireDeviceAttestation = parseBooleanSetting(config['COLONY_POOL_REQUIRE_DEVICE_ATTESTATION'], 'COLONY_POOL_REQUIRE_DEVICE_ATTESTATION', false);
+    const verifyOnJoin = parseBooleanSetting(config['COLONY_POOL_VERIFY_ON_JOIN'], 'COLONY_POOL_VERIFY_ON_JOIN', true);
     const deviceBindings = parseDeviceBindings(config['COLONY_POOL_MDM_DEVICES']);
     if (mdmUrl && deviceBindings.size === 0) {
       throw new Error('COLONY_POOL_MDM_URL needs COLONY_POOL_MDM_DEVICES: each enrolled Mac\'s UDID bound to its worker address (UDID=0xworker,…)');
@@ -136,7 +150,7 @@ const plugin: AntseedProviderPlugin = {
         log: (line) => console.log(line),
       })
       : null;
-    if (config['COLONY_POOL_REQUIRE_DEVICE_ATTESTATION'] === 'true' && !deviceAttestor) {
+    if (requireDeviceAttestation && !deviceAttestor) {
       throw new Error('COLONY_POOL_REQUIRE_DEVICE_ATTESTATION needs COLONY_POOL_MDM_URL');
     }
     const dataDir = config['ANTSEED_DATA_DIR'] ?? '.';
@@ -166,10 +180,10 @@ const plugin: AntseedProviderPlugin = {
       ...(certPath && keyPath ? { tls: { cert: readFileSync(certPath, 'utf-8'), key: readFileSync(keyPath, 'utf-8') } } : {}),
       ...(allowedWorkers.length > 0 ? { allowedWorkers: new Set(allowedWorkers) } : {}),
       ...(workerPriority.size > 0 ? { workerPriority } : {}),
-      verifyOnJoin: config['COLONY_POOL_VERIFY_ON_JOIN'] !== 'false',
+      verifyOnJoin,
       ...(models.size > 0 ? { models } : {}),
       ...(attestedTeams.length > 0 ? { attestedTeams: new Set(attestedTeams) } : {}),
-      ...(deviceAttestor ? { deviceAttestor, deviceBindings, requireDeviceAttestation: config['COLONY_POOL_REQUIRE_DEVICE_ATTESTATION'] === 'true' } : {}),
+      ...(deviceAttestor ? { deviceAttestor, deviceBindings, requireDeviceAttestation } : {}),
       log: (line) => console.log(line),
     });
 

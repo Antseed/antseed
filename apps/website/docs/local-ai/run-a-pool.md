@@ -69,6 +69,8 @@ Workers then join with `--pool wss://<your host>:8790`. Serve `wss://` directly 
 | `COLONY_POOL_LEDGER_PATH` | `<data dir>/colony-pool.db` | SQLite file for worker earnings and ranks |
 | `ANTSEED_MAX_CONCURRENCY` | `64` | Concurrent requests across all workers |
 
+On/off settings take `true` or `false` (`1` or `0` also work, in any case). The pool refuses to start on any other value.
+
 Apple-verified Macs add the `COLONY_POOL_MDM_*` settings below.
 
 ## Pin the model
