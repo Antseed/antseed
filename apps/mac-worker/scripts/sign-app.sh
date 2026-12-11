@@ -19,6 +19,8 @@ APP="${OUT:-build/Antseed Colony.app}"
 ENGINE="$APP/Contents/Helpers/tensorfold"
 if [ -z "${SIGN_IDENTITY:-}" ]; then echo "error: set SIGN_IDENTITY" >&2; exit 1; fi
 if [ ! -d "$APP" ]; then echo "error: no $APP: run scripts/build-app.sh first" >&2; exit 1; fi
+# The build number build-app.sh gave the app, whoever runs this script.
+BUILD_NUMBER=$(/usr/libexec/PlistBuddy -c 'Print :CFBundleVersion' "$APP/Contents/Info.plist")
 
 TEAM=$(sed -E 's/.*\(([A-Z0-9]{10})\)$/\1/' <<<"$SIGN_IDENTITY")
 ENTITLEMENTS=$(mktemp)
