@@ -125,6 +125,7 @@ import {
   findFailingServiceRoutes,
   findMissingRouteParameters,
   findUnannouncedRequestParameters,
+  dataServiceProviderCount,
   findExactAdvertisedServiceOffer,
   findAdvertisedServiceProtocols,
   findFailingServiceOffers,
@@ -148,6 +149,7 @@ import {
   ROUTER_SERVICE_HEADER,
   withoutRouterHeaders,
   attachStreamingAntseedHeaders,
+  type DataLocationRoute,
 } from './telemetry.js'
 import { DEFAULT_BUYER_PEER_REFRESH_INTERVAL_MS } from '../config/defaults.js'
 import {
@@ -6326,6 +6328,13 @@ export class BuyerProxy {
     if (selectedRoutePlan.serviceId) {
       requestForPeer = withRoutedModel(requestForPeer, selectedRoutePlan.serviceId)
     }
+    // A data answer's Location leads back to this seller, pinned, and only when nothing else could
+    // pick the upstream: no provider named by the caller, and one provider for the service on the peer.
+    const dataService = dataServiceRoute(requestForPeer)?.service ?? null
+    const dataLocationRoute: DataLocationRoute | null = dataService === null ? null : {
+      service: dataService,
+      peerId: explicitProvider === null && dataServiceProviderCount(selectedPeer, dataService) === 1 ? selectedPeer.peerId : null,
+    }
     const clientWantsStreaming = requestWantsStreaming(serializedReq.headers, serializedReq.body)
     let adaptResponse: ((response: SerializedHttpResponse) => ServiceApiResponseTransformResult) | null = null
     let streamResponseAdapter: StreamingResponseAdapter | null = null
@@ -6347,9 +6356,8 @@ export class BuyerProxy {
         untranslatedClientEmpty?: boolean
       },
     ): PeerDispatchResult => {
-      const dataService = isData ? dataServiceRoute(requestForPeer)?.service ?? null : null
       const responseHeaders = attachAntseedTelemetryHeaders(response.headers, selectedPeer, telemetry, requestForPeer.requestId, latencyMs, isData,
-        dataService === null ? null : { service: dataService, pinnedPeerId: pinned ? selectedPeer.peerId : null })
+        isData ? dataLocationRoute : null)
       // Translated 2xx JSON replies follow the adapter's canonical no-answer verdict
       // (`endedWithoutAnswer`), matching streamed translations; native and non-JSON replies
       // keep the raw emptiness check.

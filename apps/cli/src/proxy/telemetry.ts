@@ -211,24 +211,34 @@ export function withoutRouterHeaders(headers: Record<string, string>, dataCall =
 }
 
 /**
- * The path through this proxy that a data answer's Location names. A seller relays it relative to
- * the API's base URL; it becomes `/v1/data/<service><location>`, pinned to the seller as
- * `<peerId>@<service>` when the call was pinned. Following it is a new call, billed on its own.
+ * A data call's service, and the seller its Location may lead back to: the peer that answered, when
+ * nothing else could choose the upstream that answers a call to that URL (see `withDataLocation`), else null.
  */
-export function dataServiceLocation(service: string, location: string, pinnedPeerId: string | null): string {
-  return `${DATA_SERVICE_PATH_PREFIX}${pinnedPeerId ? `${pinnedPeerId}@` : ''}${encodeURIComponent(service)}${location}`
+export type DataLocationRoute = { service: string; peerId: string | null }
+
+/**
+ * The path through this proxy that a data answer's Location names. A seller relays it relative to
+ * the API's base URL; it becomes `/v1/data/<peerId>@<service><location>`, pinned to the seller that
+ * answered. Following it is a new call, billed on its own.
+ */
+export function dataServiceLocation(service: string, location: string, peerId: string): string {
+  return `${DATA_SERVICE_PATH_PREFIX}${peerId}@${encodeURIComponent(service)}${location}`
 }
 
-/** `headers` with the upstream answer's Location as `dataServiceLocation` makes it, or with none when the seller's is not a base-relative path. */
+/**
+ * `headers` with the upstream answer's Location as `dataServiceLocation` makes it. A Location is
+ * returned only when it leads back to the same seller and provider: none when the route names no
+ * seller to pin, or the seller's is not a base-relative path.
+ */
 function withDataLocation(
   headers: Record<string, string>,
   upstreamHeaders: Record<string, string>,
-  route: { service: string; pinnedPeerId: string | null },
+  route: DataLocationRoute,
 ): Record<string, string> {
   const out = Object.fromEntries(Object.entries(headers).filter(([name]) => name.toLowerCase() !== 'location'))
   const location = Object.entries(upstreamHeaders).find(([name]) => name.toLowerCase() === 'location')?.[1]
-  if (location !== undefined && isRelayedDataLocation(location)) {
-    out['location'] = dataServiceLocation(route.service, location, route.pinnedPeerId)
+  if (route.peerId !== null && location !== undefined && isRelayedDataLocation(location)) {
+    out['location'] = dataServiceLocation(route.service, location, route.peerId)
   }
   return out
 }
@@ -240,8 +250,8 @@ export function attachAntseedTelemetryHeaders(
   requestId: string,
   latencyMs: number,
   dataCall = false,
-  /** A data call's service, and the seller it was pinned to: what its answer's Location is rewritten against. */
-  dataRoute: { service: string; pinnedPeerId: string | null } | null = null,
+  /** A data call's service, and the seller its answer's Location may lead back to. */
+  dataRoute: DataLocationRoute | null = null,
 ): Record<string, string> {
   const kept = withoutRouterHeaders(upstreamHeaders, dataCall)
   const headers: Record<string, string> = dataCall && dataRoute ? withDataLocation(kept, upstreamHeaders, dataRoute) : kept
