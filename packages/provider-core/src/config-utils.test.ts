@@ -45,6 +45,9 @@ describe('isImageModelId', () => {
     'minimax-h3-image',
     'muse-image',
     'flux-2-pro',
+    'flux-3-image',
+    'flux-3-1-image',
+    'flux-3-1-image-fast',
     'hunyuan-image-v3',
     'ideogram-v4',
     'imagineart-1.5-pro',
@@ -72,6 +75,8 @@ describe('isImageModelId', () => {
     'my-flux-2-pro-wrapper',
     'minimax-h3-image-to-video',
     'kling-v4-text-to-video',
+    'flux-3-1-image-to-video',
+    'flux-3-1-fast-text-to-video',
     'muse-spark-open',
   ])('does not classify text model %s as an image model', (model) => {
     expect(isImageModelId(model)).toBe(false);

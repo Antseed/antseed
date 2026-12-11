@@ -6,6 +6,10 @@ This project uses selective package publishing. Each release entry lists the pub
 
 ## Unreleased
 
+### Fixed
+
+- OpenAI-compatible provider: Venice's FLUX 3.1 image models (`flux-3-1-image`, `flux-3-1-image-fast`) are recognised as image models, so sellers can list them as image services (with an edit model) instead of failing to load the provider.
+
 ## 2026-12-12 — provider-colony-pool 0.1.1
 
 ### Packages
