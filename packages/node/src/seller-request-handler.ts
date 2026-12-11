@@ -364,16 +364,16 @@ export class SellerRequestHandler {
       maxUploadBodyBytes: this._deps.maxUploadBodyBytes,
       sharedUploadBudget: this._inFlightRequestBytes,
     });
-    // Aborts when the buyer's connection ends: a colony pool then drops its requests, waiting or running.
-    let connectionEnded: AbortController | null = null;
-    const connectionEndedSignal = (): AbortSignal => {
-      if (!connectionEnded) {
-        const ended = connectionEnded = new AbortController();
-        const isEnded = (state: ConnectionState): boolean => state === ConnectionState.Closed || state === ConnectionState.Failed;
-        if (isEnded(conn.state)) ended.abort();
-        else conn.on('stateChange', (state: ConnectionState) => { if (isEnded(state)) ended.abort(); });
+    // Aborts when the buyer cancels the request or its connection ends: a colony pool then drops it, waiting or running.
+    let watchingConnection = false;
+    const isEnded = (state: ConnectionState): boolean => state === ConnectionState.Closed || state === ConnectionState.Failed;
+    const requestSignal = (requestId: string): AbortSignal | undefined => {
+      if (!watchingConnection) {
+        watchingConnection = true;
+        conn.on('stateChange', (state: ConnectionState) => { if (isEnded(state)) mux.abortRequests(); });
       }
-      return connectionEnded.signal;
+      if (isEnded(conn.state)) mux.abortRequests();
+      return mux.requestSignal(requestId);
     };
 
     /** A request's buyer-limit reservation, finished with the tokens it used however the request ends. */
@@ -1189,7 +1189,7 @@ export class SellerRequestHandler {
             : isServedFree ? () => 0 : (usage) => tokenCostUsd(usage, requestPricing);
           let response = await this._executeRequest(provider, request, sellerCost, {
             // A worker's slot is held only while its buyer can still take the answer.
-            signal: isDownload ? mux.downloadSignal(request.requestId) : colonyPoolRoute ? connectionEndedSignal() : undefined,
+            signal: isDownload ? mux.downloadSignal(request.requestId) : colonyPoolRoute ? requestSignal(request.requestId) : undefined,
             onResponseStart: (streamResponseStart) => {
               markFreeAllowance(streamResponseStart.headers, coveredByAllowance);
               if (isDownload) downloadHash = createStreamingResponseHash(streamResponseStart);

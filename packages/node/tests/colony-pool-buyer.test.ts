@@ -285,7 +285,7 @@ function fakePool(opts: { payments?: boolean; bpm?: Record<string, unknown>; neg
   const deliveries = () => (payments?.calls ?? [])
     .filter((call) => call.method === 'recordWorkerAttribution' || call.method === 'recordWorkerDelivery')
     .map((call) => call.method === 'recordWorkerAttribution' ? 'assigned' : call.args[2] === null ? 'failed' : call.args[2]);
-  return { handler, wire, assigned, workers, deliveries, encryptedFor, sealedFor, handedBack, openedModels, calls: payments?.calls ?? [] };
+  return { handler, proxyMux, wire, assigned, workers, deliveries, encryptedFor, sealedFor, handedBack, openedModels, calls: payments?.calls ?? [] };
 }
 
 describe('buyer requests to colony pools', () => {
@@ -855,6 +855,18 @@ describe('buyer requests to colony pools', () => {
     const plainPeer = { ...peer, capabilities: [] };
     expect(JSON.parse(dec((await pool.handler.sendRequest(plainPeer, chatRequest('p1'))).body)).choices[0].message.content).toBe('plain answer');
     expect(dec(pool.wire[0]!.body)).toContain(PROMPT);
+  });
+
+  it('asks the mux to tell the seller when a sealed request is cancelled, never for its assign call or an ordinary provider', async () => {
+    const pool = fakePool();
+    await pool.handler.sendRequest(mixedPeer, chatRequest('o1', false, 'llama'));
+    await pool.handler.sendRequest(mixedPeer, chatRequest('s1'));
+    const options = pool.proxyMux.sendProxyRequest.mock.calls.map((call) => [(call[0] as SerializedHttpRequest).path, (call as unknown[])[3]]);
+    expect(options).toEqual([
+      ['/v1/chat/completions', undefined],
+      [WORKER_ASSIGN_PATH, undefined],
+      ['/v1/chat/completions', { cancelRemotely: true }],
+    ]);
   });
 
   it('encrypts only the colony pool\'s services on a seller that also has an ordinary provider', async () => {

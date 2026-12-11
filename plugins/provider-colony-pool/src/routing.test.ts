@@ -4,7 +4,8 @@ import { join } from 'node:path';
 import { Wallet } from 'ethers';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import WebSocket from 'ws';
-import type { SerializedHttpRequest } from '@antseed/node';
+import { ProxyMux, type SerializedHttpRequest } from '@antseed/node';
+import { decodeFrame } from '@antseed/protocol/framing';
 import {
   WORKER_ASSIGN_PATH,
   WORKER_UNAVAILABLE_STATUS,
@@ -462,6 +463,31 @@ describe('routing, failover and ranking in the pool', () => {
     expect(pool.capacity().current).toBe(0);
     // The buyer left: not the worker's failure.
     expect(summary(mac)).toMatchObject({ reliability: null, benchedUntil: null });
+  });
+
+  it('frees a slot for the next request and tells the worker to stop when the buyer cancels over the seller connection', async () => {
+    await setup({ firstByteTimeoutMs: 2_000, busyWaitMs: 5_000 });
+    const mac = await connect('accept-then-hang', undefined, 1);
+    // A buyer's and a seller's mux over one connection; the seller hands the pool each request's own signal.
+    const sellerMux: ProxyMux = new ProxyMux({ send: (data: Uint8Array) => void buyerMux.handleFrame(decodeFrame(data)!.message) } as never);
+    const buyerMux: ProxyMux = new ProxyMux({ send: (data: Uint8Array) => void sellerMux.handleFrame(decodeFrame(data)!.message) } as never);
+    sellerMux.onProxyRequest(async (req) => {
+      await provider.handleRequestStream(req, { onResponseStart: () => {}, onResponseChunk: () => {}, signal: sellerMux.requestSignal(req.requestId) });
+    });
+    buyerMux.sendProxyRequest(await requestFor(mac, 'c1'), () => {}, () => {}, { cancelRemotely: true });
+    await waitFor(() => mac.requests.length === 1);
+    buyerMux.sendProxyRequest(await requestFor(mac, 'c2'), () => {}, () => {}, { cancelRemotely: true });
+    await sleep(100);
+    // The one slot is taken: the second request waits.
+    expect(mac.requests).toHaveLength(1);
+    buyerMux.cancelProxyRequest('c1');
+    await waitFor(() => mac.events.includes(`cancel:${mac.requests[0]}`));
+    await waitFor(() => mac.requests.length === 2);
+    // The buyer left: not the worker's failure.
+    expect(summary(mac)).toMatchObject({ reliability: null, benchedUntil: null });
+    buyerMux.cancelProxyRequest('c2');
+    await waitFor(() => mac.events.includes(`cancel:${mac.requests[1]}`));
+    expect(pool.capacity().current).toBe(0);
   });
 
   it('keeps the decode speed it routes by in the ledger, across reconnects', async () => {

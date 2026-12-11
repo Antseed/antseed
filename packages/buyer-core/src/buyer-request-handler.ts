@@ -466,9 +466,10 @@ export class BuyerRequestHandler {
         cleanupConnectionListener();
         debugWarn(`[BuyerRequest] Request ${req.requestId.slice(0, 8)} aborted by caller`);
         mux.cancelProxyRequest(req.requestId);
-        // The seller is not told, so it may finish the generation and bill it: bound that by what the request
-        // allows. Only when the caller gave the request up (see RequestExecutionOptions.signal): a timeout or a
-        // closed connection is the seller's to cause, and counting it would pay a seller for answering nothing.
+        // An ordinary seller is not told, so it may finish the generation and bill it (a colony pool is told,
+        // but may have finished first): bound that by what the request allows. Only when the caller gave the
+        // request up (see RequestExecutionOptions.signal): a timeout or a closed connection is the seller's
+        // to cause, and counting it would pay a seller for answering nothing.
         const callerGaveUp = (abortSignal?.reason as { name?: unknown } | undefined)?.name === 'AbortError';
         if (requestSent && callerGaveUp && negotiator && !isFreeService) {
           const partial = { ...(streamStartResponse ?? { requestId: req.requestId, statusCode: 200, headers: {} }), body: concatChunks(streamChunks) };
@@ -719,6 +720,8 @@ export class BuyerRequestHandler {
             body: concatChunks(streamChunks),
           }, streamSession ? { ...streamStartResponse, body: concatChunks(rawChunks) } : undefined);
         },
+        // A colony pool is told when its request is cancelled, so its worker stops and frees the slot.
+        session ? { cancelRemotely: true } : undefined,
       );
       // Only once the send returned: one that throws (a closed connection) never left.
       attemptSent = true;
