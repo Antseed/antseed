@@ -2575,7 +2575,7 @@ describe('BuyerPaymentManager', () => {
 
   it('keeps a data call billed per request when its session ends while the call is in flight', async () => {
     const sellerPeerId = fakePeerId('seller-data-rollover');
-    await manager.authorizeSpending(sellerPeerId, mux, 10_000n, TEST_PRICING);
+    const original = await manager.authorizeSpending(sellerPeerId, mux, 10_000n, TEST_PRICING);
     const unitModel = { version: 1 as const, components: [{ unit: 'completed_requests' as const, priceUsd: 0.05 }] };
     const track = (requestId: string, serviceApiProtocol: string, path: string) => {
       const captured = captureUnitBillingContext({
@@ -2587,14 +2587,17 @@ describe('BuyerPaymentManager', () => {
     track('req-data-inflight', 'http-402', '/v1/data/flights/search');
     track('req-chat-inflight', 'openai-chat-completions', '/v1/chat/completions');
 
-    // What retireSession does to the exhausted channel while both calls are in flight.
-    manager.cleanupSession(sellerPeerId);
+    // The exhausted channel is retired while both calls are in flight.
+    manager.retireSession(sellerPeerId, CHANNEL_STATUS.SETTLED);
+    expect(manager.getActiveSession(sellerPeerId)).toBeNull();
 
     expect(manager.getRequestBilling('req-data-inflight')?.requestFacts?.kind).toBe('data');
     expect(manager.getRequestBilling('req-chat-inflight')).toBeUndefined();
 
     // The data answer then lands on the channel that replaced it: still one exact price and no tokens.
     const channelId = await manager.authorizeSpending(sellerPeerId, mux, 10_000n, TEST_PRICING);
+    expect(channelId).not.toBe(original);
+    expect(manager.getActiveSession(sellerPeerId)?.sessionId).toBe(channelId);
     manager.recordObservedUnitUsage('req-data-inflight', { units: { completed_requests: 1 } });
     manager.recordDeliveredResponse(sellerPeerId, 'req-data-inflight', { costUsdc: 50_000n });
     mux.sentSpendingAuths.length = 0;
@@ -2608,6 +2611,39 @@ describe('BuyerPaymentManager', () => {
     expect(mux.sentSpendingAuths.length).toBe(0);
     await manager.handleNeedAuth(sellerPeerId, needAuth(50_000n), mux);
     expect(mux.sentSpendingAuths.length).toBe(1);
+  });
+
+  it("keeps a data call's billing past the other requests' lifetime and cap, until its own run out", () => {
+    const sellerPeerId = fakePeerId('seller-data-ttl');
+    const unitModel = { version: 1 as const, components: [{ unit: 'completed_requests' as const, priceUsd: 0.05 }] };
+    const track = (requestId: string, data: boolean) => {
+      const captured = captureUnitBillingContext({
+        sellerPeerId, provider: 'api402', service: 'flights', serviceApiProtocol: data ? 'http-402' : 'openai-chat-completions',
+        request: { requestId, method: 'GET', path: data ? '/v1/data/flights/search' : '/v1/chat/completions', headers: {}, body: new Uint8Array() },
+      });
+      manager.trackRequestBilling(requestId, { context: captured.context, requestFacts: captured.requestFacts, estimatedCostUsdc: 50_000n, tokenPricing: TEST_PRICING, unitModel });
+    };
+    let now = 1_800_000_000_000;
+    const clock = vi.spyOn(Date, 'now').mockImplementation(() => now);
+    try {
+      track('req-slow-data', true);
+      track('req-slow-chat', false);
+      // Six minutes on, a new request sweeps the cache: the chat call's entry has expired, the data call's has not.
+      now += 6 * 60_000;
+      track('req-later', false);
+      expect(manager.getRequestBilling('req-slow-chat')).toBeUndefined();
+      expect(manager.getRequestBilling('req-slow-data')?.requestFacts?.kind).toBe('data');
+      // Hundreds of other requests in flight never evict it.
+      for (let i = 0; i < 600; i += 1) track(`req-busy-${i}`, false);
+      expect(manager.getRequestBilling('req-busy-0')).toBeUndefined();
+      expect(manager.getRequestBilling('req-slow-data')).toBeDefined();
+      // A data call's entry expires on its own clock.
+      now += 60 * 60_000;
+      track('req-last', false);
+      expect(manager.getRequestBilling('req-slow-data')).toBeUndefined();
+    } finally {
+      clock.mockRestore();
+    }
   });
 
   it('handleNeedAuth rejects image billingUsage claiming more images than the buyer observed', async () => {
