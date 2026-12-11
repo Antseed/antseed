@@ -1,7 +1,7 @@
 import { existsSync, readFileSync } from 'node:fs'
 import { join } from 'node:path'
 import Database from 'better-sqlite3'
-import { COLONY_POOL_LEDGER_FILE, COLONY_POOL_LEDGER_POINTER_FILE, rankScores } from '@antseed/provider-core'
+import { COLONY_POOL_LEDGER_FILE, COLONY_POOL_LEDGER_POINTER_FILE, rankWorkers } from '@antseed/provider-core'
 import type { SellerWorkers } from '../gateway/console-api/types.js'
 import { SELLER_STALE_MS } from './reader.js'
 import { median } from './statistics.js'
@@ -106,13 +106,14 @@ export function readSellerWorkers(dataDir: string, now = Date.now(), sellerSeenA
         priority: rank?.priority ?? 1,
       }
     })
-    // Rank the workers the pool would route to now, by its own score and inputs
-    // (with no load, since the dashboard shows standing, not who is busy this second).
+    // Standing among the connected workers the pool may route to, by its own score and inputs
+    // (with no load, since the dashboard shows standing, not who is busy this second). Across
+    // every model: the pool ranks each model's buyers among the workers verified for that model,
+    // which the ledger does not record, so this is not one model's routing order.
     // The weekly tokens per second shown next to it is an average, not what it routes by.
     const routable = workers.filter((w) => w.connected && w.priority > 0 && w.benchedUntil === null)
-    const scores = rankScores(routable.map((w) => ({ reliability: w.reliability, tokensPerSecond: w.routingSpeed, priority: w.priority, load: 0 })))
-    const order = routable.map((w, i) => ({ w, score: scores[i]! })).sort((a, b) => b.score - a.score)
-    const rankByAddress = new Map(order.map(({ w }, i) => [w.address, i + 1]))
+    const order = rankWorkers(routable, (w) => ({ reliability: w.reliability, tokensPerSecond: w.routingSpeed, priority: w.priority, load: 0 }))
+    const rankByAddress = new Map(order.map((w, i) => [w.address, i + 1]))
     const ranked = workers.map(({ reliability: _reliability, routingSpeed: _routingSpeed, ...w }) => ({ ...w, rank: rankByAddress.get(w.address) ?? null }))
       .sort((a, b) => Number(b.connected) - Number(a.connected) || (a.rank ?? Infinity) - (b.rank ?? Infinity) || b.earnedWeekUsdc - a.earnedWeekUsdc)
     return { available: true, workers: ranked }

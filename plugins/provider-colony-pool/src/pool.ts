@@ -24,7 +24,7 @@ import type { SerializedHttpRequest } from '@antseed/node';
 import type { WorkerLedger } from './ledger.js';
 import type { DeviceAttestor } from './mdm.js';
 import { splitModelPin } from './model-pins.js';
-import { newRank, rankScores, recordOutcome, recordSpeed, type WorkerRank } from './ranking.js';
+import { newRank, rankWorkers, recordOutcome, recordSpeed, type WorkerRank } from './ranking.js';
 import {
   COLONY_POOL_PROTOCOL_VERSION,
   decodeBody,
@@ -726,15 +726,12 @@ export class ColonyPool {
 
   /** `workers` ordered by rank score (ranking.ts), highest first; ties keep their order. */
   private byScore(workers: ConnectedWorker[], forAssignment: boolean): ConnectedWorker[] {
-    const scores = rankScores(workers.map((worker) => ({
+    return rankWorkers(workers, (worker) => ({
       reliability: worker.rank.reliability,
       tokensPerSecond: worker.rank.tokensPerSecond,
       priority: this.priority(worker.address),
       load: (worker.inflight.size + (forAssignment ? worker.assignedAt.length : 0)) / worker.maxConcurrency,
-    })));
-    return workers.map((worker, i) => ({ worker, score: scores[i]!, i }))
-      .sort((a, b) => b.score - a.score || a.i - b.i)
-      .map(({ worker }) => worker);
+    }));
   }
 
   /** Fold a buyer dispatch's outcome into the worker's rank, and record it for the dashboard. */

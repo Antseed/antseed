@@ -32,3 +32,11 @@ export function rankScores(candidates: RankCandidate[]): number[] {
     return (c.priority * (c.reliability ?? averageReliability) * speed) / (1 + c.load);
   });
 }
+
+/** `workers` ordered by rankScores, highest first; ties keep their order. */
+export function rankWorkers<T>(workers: readonly T[], candidate: (worker: T) => RankCandidate): T[] {
+  const scores = rankScores(workers.map(candidate));
+  return workers.map((worker, i) => ({ worker, score: scores[i]!, i }))
+    .sort((a, b) => b.score - a.score || a.i - b.i)
+    .map(({ worker }) => worker);
+}

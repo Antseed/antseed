@@ -70,7 +70,7 @@ export function recordOutcome(rank: WorkerRank, outcome: DispatchOutcome): Worke
 }
 
 // The score itself is shared with the seller dashboard (@antseed/provider-core).
-export { rankScores, type RankCandidate } from '@antseed/provider-core';
+export { rankScores, rankWorkers, type RankCandidate } from '@antseed/provider-core';
 
 /** Parse COLONY_POOL_WORKER_PRIORITY: `0xaddress=weight,…`; weight 0 means never route to it. */
 export function parseWorkerPriority(raw: string | undefined): Map<string, number> {
