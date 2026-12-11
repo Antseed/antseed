@@ -93,6 +93,8 @@ export { canonicalModelKey, preferredModelDisplayName, sameCanonicalModel } from
 export {
   compareNetworkServiceOfferPrice,
   offerGroupKey,
+  groupNetworkOffersByPeerService,
+  selectOfferFromGroup,
   selectLowestPricedCanonicalOffers,
   selectLowestPricedNetworkServiceOffer,
   speechOfferUsdPerCharacter,
