@@ -4035,6 +4035,52 @@ test('a data route candidate carries its per-request price, and a free data sell
   assert.equal(prices[free.peerId], 0)
 })
 
+test("a data route is priced by the service it sends, never by another whose name differs only in case", () => {
+  // The free `Flights` is listed first: `flights` must still be ranked at its own price.
+  const peer = makeDataPeer('a')
+  peer.providerServiceApiProtocols = { api402: { services: { Flights: ['http-402'], flights: ['http-402'] } } }
+  peer.providerServiceUnitBillingModels = { api402: { services: {
+    Flights: { 'http-402': { version: 1, components: [] } },
+    flights: { 'http-402': { version: 1, components: [{ unit: 'completed_requests', priceUsd: 0.005 }] } },
+  } } }
+  const proxy = makeBuyerProxyWithPeers([peer], [peer], permissiveRouter())
+  const serialized = { requestId: 'r', method: 'POST', path: '/v1/data/flights/search', headers: { 'content-type': 'application/json' }, body: Buffer.from('{"from":"TLV"}') }
+  const selection = selectCandidatePeersForRouting([peer], 'http-402', 'flights', null, { serviceFilterMode: 'strict' })
+  const plan = (proxy as any)._planModelRoutes({
+    modelPeers: selection.candidatePeers,
+    modelPlans: selection.routePlanByPeerId,
+    request: serialized,
+    shape: requestShape(serialized),
+    requestProtocol: 'http-402',
+    requestedService: 'flights',
+    explicitProvider: null,
+    requiredParameters: [],
+    requestPolicy: null,
+    preferredPeerId: null,
+    affinityKey: null,
+  })
+  assert.equal(plan.candidates.length, 1)
+  assert.equal(plan.candidates[0].serviceId, 'flights')
+  assert.equal(modelRouteTotalPrice(plan.candidates[0] as never), 0.005)
+})
+
+test('a data service whose name has no model key is routed by its exact name', async () => {
+  // `~~` normalizes to an empty model key; a data service is found by its name, not by that key.
+  const peer = makeDataPeer('a')
+  peer.providerServiceApiProtocols = { api402: { services: { '~~': ['http-402'] } } }
+  peer.providerServiceUnitBillingModels = { api402: { services: {
+    '~~': { 'http-402': { version: 1, components: [{ unit: 'completed_requests', priceUsd: 0.005 }] } },
+  } } }
+  const proxy = makeBuyerProxyWithPeers([peer], [peer], permissiveRouter())
+  const sent: Array<{ path: string; service: string | undefined }> = []
+  ;(proxy as any)._node.sendRequest = async (_peer: PeerInfo, request: { requestId: string; path: string; headers: Record<string, string> }) => {
+    sent.push({ path: request.path, service: request.headers['x-antseed-service'] })
+    return { requestId: request.requestId, statusCode: 200, headers: { 'content-type': 'application/json' }, body: Buffer.from('{"ok":true}') }
+  }
+  assert.equal((await invokeProxy(proxy, makeProxyRequest({ path: '/v1/data/~~/search', body: {} }))).statusCode, 200)
+  assert.deepEqual(sent, [{ path: '/v1/data/~~/search', service: '~~' }])
+})
+
 test('a data call is planned as one unstreamed answer, whatever its body says', () => {
   const body = Buffer.from(JSON.stringify({ stream: true, max_tokens: 1500, query: 'x'.repeat(4000) }))
   const data = { requestId: 'r', method: 'POST', path: '/v1/data/flights/search', headers: { 'content-type': 'application/json' }, body }
