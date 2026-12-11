@@ -1170,17 +1170,26 @@ describe('BuyerPaymentManager', () => {
       })).rejects.toThrow(/no verified answer/);
     });
 
-    it('still refuses a pending delivery evicted before its NeedAuth arrives', async () => {
-      const { needAuth, sellerPeerId } = await setup('seller-pool-evicted-pending');
-      for (let i = 0; i < 600; i++) manager.recordWorkerAttribution(sellerPeerId, `req-later-${i}`, worker);
+    it('keeps a pending delivery until its answer comes, refusing new worker requests meanwhile', async () => {
+      const { needAuth, sellerPeerId, answered } = await setup('seller-pool-pending-kept');
+      expect(() => {
+        for (let i = 0; i < 600; i++) manager.recordWorkerAttribution(sellerPeerId, `req-later-${i}`, worker);
+      }).toThrow(/still awaiting their answers/);
+      // req-pool was never evicted: its late answer is judged and its worker credited.
+      answered();
       await needAuth();
-      expect(mux.sentSpendingAuths).toHaveLength(0);
+      expect(mux.sentSpendingAuths).toHaveLength(1);
+      expect(decodeWorkerTail((mux.sentSpendingAuths[0] as { metadata: string }).metadata)).toEqual([{ worker, cumulativeAmount: 9000n }]);
     });
 
     it('pays no worker answer through another request\'s signing until it verified, nor one evicted unpaid', async () => {
       const { sellerPeerId } = await setup('seller-pool-aggregate');
-      // req-pool's record is evicted while pending; its late answer still arrives, priced.
-      for (let i = 0; i < 600; i++) manager.recordWorkerAttribution(sellerPeerId, `req-later-${i}`, worker);
+      // req-pool failed and was then evicted; a late answer for it still arrives, priced.
+      manager.recordWorkerDelivery('req-pool', null);
+      for (let i = 0; i < 600; i++) {
+        manager.recordWorkerAttribution(sellerPeerId, `req-later-${i}`, worker);
+        manager.recordWorkerDelivery(`req-later-${i}`, null);
+      }
       manager.recordDeliveredResponse(sellerPeerId, 'req-pool', { costUsdc: 9000n });
       // Another worker answer is priced but not yet verified.
       manager.recordWorkerAttribution(sellerPeerId, 'req-unverified', worker);
@@ -1198,8 +1207,11 @@ describe('BuyerPaymentManager', () => {
     it('still pays a verified answer whose NeedAuth comes after later requests filled the cache', async () => {
       const { needAuth, sellerPeerId, answered } = await setup('seller-pool-deferred');
       answered();
-      // 600 later worker requests would push a record out; a verified answer not yet paid is kept.
-      for (let i = 0; i < 600; i++) manager.recordWorkerAttribution(sellerPeerId, `req-later-${i}`, worker);
+      // 600 later worker requests (each failed) would push a record out; a verified answer not yet paid is kept.
+      for (let i = 0; i < 600; i++) {
+        manager.recordWorkerAttribution(sellerPeerId, `req-later-${i}`, worker);
+        manager.recordWorkerDelivery(`req-later-${i}`, null);
+      }
       await needAuth();
       expect(mux.sentSpendingAuths).toHaveLength(1);
       const sent = mux.sentSpendingAuths[0] as { metadata: string };
@@ -1392,7 +1404,10 @@ describe('BuyerPaymentManager', () => {
       // Unanswered ones still count.
       const flaky = fakePeerId('seller-pool-flaky');
       expect(() => {
-        for (let i = 0; i < 17_500; i++) manager.recordWorkerAttribution(flaky, `req-lost-${i}`, worker);
+        for (let i = 0; i < 17_500; i++) {
+          manager.recordWorkerAttribution(flaky, `req-lost-${i}`, worker);
+          manager.recordWorkerDelivery(`req-lost-${i}`, null);
+        }
       }).toThrow(/Too many unpaid colony-pool requests/);
     });
 

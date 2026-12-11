@@ -53,7 +53,7 @@ describe('WorkerDeliveryTracker', () => {
     expect(tracker.isUntrackedPoolSellerClaim(SELLER, 'failed', undefined)).toBe(false);
   });
 
-  it('evicts verified records first, then failed, then pending, keeping their ids', () => {
+  it('evicts verified records first, then failed, keeping their ids, and never a pending one', () => {
     const tracker = new WorkerDeliveryTracker();
     tracker.recordAttribution(SELLER, 'pending-0', W1);
     tracker.recordAttribution(SELLER, 'failed-0', W1);
@@ -66,9 +66,13 @@ describe('WorkerDeliveryTracker', () => {
     expect(tracker.isCompleted(SELLER, 'verified-0')).toBe(true);
     tracker.recordAttribution(SELLER, 'next-2', W1);
     expect(tracker.isForgotten(SELLER, 'failed-0')).toBe(true);
+    // Every record left is awaiting its answer: a new worker request waits for one to finish.
+    expect(() => tracker.recordAttribution(SELLER, 'next-3', W1)).toThrow(/still awaiting their answers/);
+    expect(tracker.get('pending-0')?.state).toBe('pending');
+    expect(tracker.isForgotten(SELLER, 'pending-0')).toBe(false);
+    tracker.recordDelivery('p0', null);
     tracker.recordAttribution(SELLER, 'next-3', W1);
-    expect(tracker.isForgotten(SELLER, 'pending-0')).toBe(true);
-    expect(tracker.get('p0')?.state).toBe('pending');
+    expect(tracker.get('next-3')?.state).toBe('pending');
   });
 
   it('treats a pool seller\'s claim with no id, or an id it was never sent, as untracked', () => {
@@ -149,7 +153,10 @@ describe('WorkerDeliveryTracker', () => {
     tracker.recordAttribution(SELLER, 'paid', W1);
     tracker.recordDelivery('paid', usage, W1);
     // Fill well past the cache: the owed record stays, the paid one is retired as completed.
-    for (let i = 0; i < 1_000; i++) tracker.recordAttribution(SELLER, `n${i}`, W1);
+    for (let i = 0; i < 1_000; i++) {
+      tracker.recordAttribution(SELLER, `n${i}`, W1);
+      tracker.recordDelivery(`n${i}`, null);
+    }
     expect(tracker.isCompleted(SELLER, 'paid')).toBe(true);
     expect(tracker.isCompleted(SELLER, 'capped')).toBe(false);
     expect(tracker.verifiedWorker('capped', SELLER)).toBe(W1.toLowerCase());
@@ -168,11 +175,14 @@ describe('WorkerDeliveryTracker', () => {
       tracker.recordDelivery(`o${i}`, usage, W1);
       owed.add(`o${i}`);
     }
-    // 600 owed records plus a full cache of pending ones: the pending ones evict each other, not the owed.
-    for (let i = 0; i < 512; i++) tracker.recordAttribution(OTHER, `p${i}`, W1);
+    // 600 owed records plus a full cache of failed ones: the failed ones evict each other, not the owed.
+    for (let i = 0; i < 512; i++) {
+      tracker.recordAttribution(OTHER, `p${i}`, W1);
+      tracker.recordDelivery(`p${i}`, null);
+    }
     tracker.recordAttribution(OTHER, 'p-next', W1);
     expect(tracker.isForgotten(OTHER, 'p0')).toBe(true);
-    expect(tracker.get('p1')?.state).toBe('pending');
+    expect(tracker.get('p1')?.state).toBe('failed');
     for (let i = 0; i < 600; i++) expect(tracker.get(`o${i}`)?.state).toBe('verified');
   });
 

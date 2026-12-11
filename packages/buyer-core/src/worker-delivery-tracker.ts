@@ -1,6 +1,12 @@
 import { buyerFault } from './errors.js';
 import type { WorkerUsage } from './worker-e2e.js';
 
+/**
+ * Delivery records the buyer keeps beside the owed ones (which have their own
+ * limit). A pending record is never evicted: its answer may still arrive and
+ * must then be judged and credited. With every one pending, a new worker
+ * request is refused until some finish.
+ */
 const MAX_WORKER_DELIVERIES = 512;
 /**
  * Worker requests per seller whose delivery record was evicted unpaid. Their
@@ -205,23 +211,25 @@ export class WorkerDeliveryTracker {
 
   /**
    * Make room by retiring the oldest verified record that owes nothing (paid
-   * in full, or free), else the oldest failed one, else the oldest pending
-   * one. A verified record whose cost is not fully signed is never evicted. Retiring never
-   * forgets it was a worker request (see retire).
+   * in full, or free), else the oldest failed one. A verified record whose
+   * cost is not fully signed, and a pending one (its answer may still come and
+   * must be judged and credited), are never evicted: with nothing else to
+   * retire, the new request is refused. Retiring never forgets it was a worker
+   * request (see retire).
    */
   private _evict(): void {
     let failed: string | undefined;
-    let pending: string | undefined;
     for (const [requestId, delivery] of this._deliveries) {
       if (delivery.state === 'verified') {
         if (this._owed(requestId, delivery)) continue;
         return this.retire(requestId);
       }
       if (delivery.state === 'failed') failed ??= requestId;
-      else pending ??= requestId;
     }
-    const victim = failed ?? pending;
-    if (victim !== undefined) this.retire(victim);
+    if (failed === undefined) {
+      throw buyerFault('[BuyerPayment] Too many colony-pool requests are still awaiting their answers; retry once some finish', 'buyer-session-state');
+    }
+    this.retire(failed);
   }
 
   /**
