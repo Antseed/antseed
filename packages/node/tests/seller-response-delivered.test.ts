@@ -211,7 +211,11 @@ describe('seller data answer delivery', () => {
   });
 
   it("logs a data call's method, status and sizes, never its path, query or the API's error text", async () => {
+    // Whatever the runner inherited: debug on, content-free mode off, no log filter.
     vi.stubEnv('ANTSEED_DEBUG', '1');
+    vi.stubEnv('ANTSEED_CONTENT_FREE_LOGS', '');
+    vi.stubEnv('ANTSEED_LOG_FILTER', '');
+    vi.stubEnv('ANTSEED_DEBUG_FILTER', '');
     const lines: string[] = [];
     const capture = (...args: unknown[]) => { lines.push(args.map(String).join(' ')); };
     const log = vi.spyOn(console, 'log').mockImplementation(capture);

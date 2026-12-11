@@ -651,7 +651,11 @@ describe('BuyerRequestHandler response receipts', () => {
   });
 
   it("says a data call's receipt is a data service's, so its verdict never counts against a model of that name, and logs no path", async () => {
+    // Whatever the runner inherited: debug on, content-free mode off, no log filter.
     vi.stubEnv('ANTSEED_DEBUG', '1');
+    vi.stubEnv('ANTSEED_CONTENT_FREE_LOGS', '');
+    vi.stubEnv('ANTSEED_LOG_FILTER', '');
+    vi.stubEnv('ANTSEED_DEBUG_FILTER', '');
     const lines: string[] = [];
     const log = vi.spyOn(console, 'log').mockImplementation((...args: unknown[]) => { lines.push(args.map(String).join(' ')); });
     const request = { ...makeDataRequest(), path: '/v1/data/flights/book/SENTINEL_PATH?passport=SENTINEL_QUERY' };
