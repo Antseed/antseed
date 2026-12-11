@@ -111,11 +111,17 @@ enum PoolAddress {
 }
 
 /// The worker's keys. The address key (identity and payout signer) is kept in
-/// a 0600 file. The decryption and attestation keys live in the Secure Enclave:
-/// they never leave it, and their handles are kept in the data-protection
-/// keychain under this app's access group, so only this signed app can use
-/// them. Builds without that entitlement (development) keep the handles in the
-/// file instead and attest `keyAppBound: false`.
+/// the data-protection keychain under this app's access group, so no other
+/// process can read it; `keys.json` records which keychain item holds it and
+/// its address. The decryption and attestation keys live in the Secure
+/// Enclave: they never leave it, and their handles are kept in the same
+/// keychain, so only this signed app can use them.
+///
+/// Builds without that entitlement (development) can't use the keychain: they
+/// keep the address key and the handles in the 0600 key file instead, and
+/// attest `keyAppBound: false`. A signed build moves an address key it finds
+/// there into the keychain, and removes it from the file once the keychain
+/// gives back the same key.
 struct WorkerKeys {
     let ethereum: EthereumKey
     let encryption: DecryptionKey
@@ -126,17 +132,28 @@ struct WorkerKeys {
     var encryptionKeyHex: String { encryption.publicKey.x963Representation.hex }
     var attestationKeyHex: String { attestation.publicKey.x963Representation.hex }
 
+    /// `keys.json` fields: the keychain item that holds the address key, and that key's address.
+    static let keychainAccountField = "ethereum-keychain"
+    static let addressField = "address"
+
     enum LoadError: Error, LocalizedError {
         case damaged(URL, String)
+        /// The key file names a keychain item that can't be used.
+        case keychain(URL, String)
         var errorDescription: String? {
-            guard case .damaged(let url, let reason) = self else { return nil }
-            return "\(url.path) \(reason). It holds this Mac's worker identity (the address its earnings are credited to), so it was left untouched. Restore it from a backup, or move it aside to start over as a new worker."
+            switch self {
+            case .damaged(let url, let reason):
+                "\(url.path) \(reason). It holds this Mac's worker identity (the address its earnings are credited to), so it was left untouched. Restore it from a backup, or move it aside to start over as a new worker."
+            case .keychain(let url, let reason):
+                "This Mac's worker identity (the address its earnings are credited to) is kept in the app's keychain, as \(url.path) records, but \(reason). The file and the keychain were left untouched. Run the signed Antseed Colony app, or move the file aside to start over as a new worker."
+            }
         }
     }
 
-    /// `keychain`: keep the encryption and attestation key handles in the app's keychain rather than
-    /// in the key file. Tests pass false, so they never touch the keychain (not even to probe it).
-    static func loadOrCreate(in directory: URL, keychain: Bool = Keychain.available) throws -> WorkerKeys {
+    /// `keychain`: where the address key and the encryption and attestation key handles go, rather
+    /// than the key file; nil without one (development builds). Tests pass nil or a stand-in, so they
+    /// never touch the app's keychain (not even to probe it).
+    static func loadOrCreate(in directory: URL, keychain: KeyStore? = Keychain.app) throws -> WorkerKeys {
         let url = directory.appendingPathComponent("keys.json")
         let fm = FileManager.default
         try fm.createDirectory(at: directory, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
@@ -154,24 +171,14 @@ struct WorkerKeys {
         }
         var changed = false
 
-        let ethereum: EthereumKey
-        if let hex = stored["ethereum"] {
-            do { ethereum = try EthereumKey(privateKey: try Data(hexString: hex)) } catch { throw LoadError.damaged(url, "holds an invalid address key") }
-        } else if !firstLaunch {
-            throw LoadError.damaged(url, "has no address key")
-        } else {
-            let (key, raw) = try EthereumKey.generate()
-            ethereum = key
-            stored["ethereum"] = raw.hex
-            changed = true
-        }
+        let ethereum = try addressKey(stored: &stored, changed: &changed, firstLaunch: firstLaunch, keychain: keychain, url: url)
 
-        let appBound = keychain
+        let appBound = keychain != nil
         func handle(_ name: String, create: () throws -> Data) throws -> Data {
-            if appBound {
-                if let data = try Keychain.load(name) { return data }
+            if let keychain {
+                if let data = try keychain.load(name) { return data }
                 let data = try create()
-                try Keychain.save(name, data)
+                try keychain.save(name, data, thisDeviceOnly: true)
                 return data
             }
             if let b64 = stored[name], let data = Data(base64Encoded: b64) { return data }
@@ -203,12 +210,85 @@ struct WorkerKeys {
         }
         return WorkerKeys(ethereum: ethereum, encryption: encryption, attestation: attestation, appBound: appBound && SecureEnclave.isAvailable)
     }
+
+    /// The address key: from the keychain item the key file names, else moved into the keychain from
+    /// the file (or kept there without a keychain), else new on a first launch. Never a new key in
+    /// place of one the file says exists.
+    private static func addressKey(stored: inout [String: String], changed: inout Bool, firstLaunch: Bool,
+                                   keychain: KeyStore?, url: URL) throws -> EthereumKey {
+        var fileKey: (key: EthereumKey, raw: Data)?
+        if let hex = stored["ethereum"] {
+            do {
+                let raw = try Data(hexString: hex)
+                fileKey = (try EthereumKey(privateKey: raw), raw)
+            } catch { throw LoadError.damaged(url, "holds an invalid address key") }
+        }
+
+        if let account = stored[keychainAccountField] {
+            guard let keychain else { throw LoadError.keychain(url, "this build can't open that keychain (a development build)") }
+            let raw: Data?
+            do { raw = try keychain.load(account) } catch { throw LoadError.keychain(url, "the keychain can't be read (\(error.localizedDescription))") }
+            guard let raw else { throw LoadError.keychain(url, "the keychain no longer holds it") }
+            guard let key = try? EthereumKey(privateKey: raw), key.address.lowercased() == stored[addressField]?.lowercased() else {
+                throw LoadError.keychain(url, "the keychain holds another key than the one for \(stored[addressField] ?? "the recorded address")")
+            }
+            if let fileKey {
+                // A copy left in the file: dropped only when it is the same key.
+                guard fileKey.raw == raw else { throw LoadError.keychain(url, "the file also holds a different address key") }
+                stored.removeValue(forKey: "ethereum")
+                changed = true
+            }
+            return key
+        }
+
+        if let fileKey {
+            if let keychain {
+                try moveToKeychain(fileKey.raw, address: fileKey.key.address, keychain: keychain, stored: &stored)
+                changed = true
+            }
+            return fileKey.key
+        }
+
+        guard firstLaunch else { throw LoadError.damaged(url, "has no address key") }
+        let (key, raw) = try EthereumKey.generate()
+        if let keychain {
+            try moveToKeychain(raw, address: key.address, keychain: keychain, stored: &stored)
+        } else {
+            stored["ethereum"] = raw.hex
+        }
+        changed = true
+        return key
+    }
+
+    /// Saves the address key under a new keychain item and records it in the file's fields, dropping the
+    /// file's copy, only once the keychain gives back the same bytes. The item is new for each data
+    /// directory, so two data directories never share an identity, and is not tied to this device, so
+    /// the identity can move with the owner's other keychain items.
+    private static func moveToKeychain(_ raw: Data, address: String, keychain: KeyStore, stored: inout [String: String]) throws {
+        let account = "ethereum-" + UUID().uuidString.lowercased()
+        try keychain.save(account, raw, thisDeviceOnly: false)
+        guard try keychain.load(account) == raw else { throw Keychain.KeychainError(status: errSecDecode) }
+        stored[keychainAccountField] = account
+        stored[addressField] = address
+        stored.removeValue(forKey: "ethereum")
+    }
+}
+
+/// Where the worker keeps keys outside its key file: the app's keychain, or a stand-in in tests.
+protocol KeyStore {
+    func load(_ account: String) throws -> Data?
+    /// Adds a new item. `thisDeviceOnly`: never restored onto another Mac (the Secure Enclave handles,
+    /// which work only on this one).
+    func save(_ account: String, _ data: Data, thisDeviceOnly: Bool) throws
 }
 
 /// Generic-password items in the data-protection keychain, under the app's
 /// default access group (`keychain-access-groups` entitlement).
-enum Keychain {
+struct Keychain: KeyStore {
     private static let service = "com.antseed.macworker.keys"
+
+    /// This app's keychain, or nil when the app lacks the entitlement (development builds).
+    static var app: KeyStore? { available ? Keychain() : nil }
 
     private static func query(_ account: String) -> [String: Any] {
         [
@@ -229,8 +309,8 @@ enum Keychain {
         return status == errSecSuccess || status == errSecDuplicateItem
     }()
 
-    static func load(_ account: String) throws -> Data? {
-        var q = query(account)
+    func load(_ account: String) throws -> Data? {
+        var q = Self.query(account)
         q[kSecReturnData as String] = true
         var result: CFTypeRef?
         let status = SecItemCopyMatching(q as CFDictionary, &result)
@@ -239,10 +319,10 @@ enum Keychain {
         return result as? Data
     }
 
-    static func save(_ account: String, _ data: Data) throws {
-        var q = query(account)
+    func save(_ account: String, _ data: Data, thisDeviceOnly: Bool) throws {
+        var q = Self.query(account)
         q[kSecValueData as String] = data
-        q[kSecAttrAccessible as String] = kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly
+        q[kSecAttrAccessible as String] = thisDeviceOnly ? kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly : kSecAttrAccessibleAfterFirstUnlock
         let status = SecItemAdd(q as CFDictionary, nil)
         guard status == errSecSuccess else { throw KeychainError(status: status) }
     }

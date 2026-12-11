@@ -86,7 +86,7 @@ open -a "Antseed Colony" --args --pool wss://pool.example.com:8790 --name studio
 | `--device-verification on` | Share this Mac's serial number and hardware UUID with the pool, so a pool whose MDM you enrolled in can have Apple verify the Mac (off by default; an MDM profile can turn it on with the `DeviceVerification` setting) |
 | `--rpc <url>` | The Base RPC the app checks channels and your payout wallet on (default: Base's public RPC and its fallbacks) |
 | `--channels <address>` | The Channels contract to check requests against, for a chain other than Base mainnet or Base Sepolia |
-| `--data-dir <path>` | Where the app keeps its keys and accounts (default `~/Library/Application Support/AntseedMacWorker`) |
+| `--data-dir <path>` | Where the app keeps its key file and accounts (default `~/Library/Application Support/AntseedMacWorker`). Each data directory is a separate worker identity |
 | `--link-payout <address>` | Sign a payout link for this wallet once joined, for a Mac with no one at the screen (the code is also written to the log) |
 | `--log <path>` | Append activity lines to this file |
 | `--local-port <port>` | The port of the endpoint for your own apps (default `11435`), when it is turned on |
@@ -111,6 +111,8 @@ The Antseed desktop app's **Rewards** and the ANTS dashboard (`antseed ants`) al
 - It answers only requests encrypted for it, and checks on-chain that each request's channel belongs to that buyer and that pool before it decrypts the request.
 - It serves OpenAI chat completions with tool calls. It refuses input it can't read (images, audio, files) and options it can't honor with a `400` before inference, so a buyer is never billed for a different answer than the one asked for.
 - It keeps its decryption and attestation keys in the Secure Enclave, refuses debuggers, and proves its model files by hash to the pool at every launch. See [Privacy and verification](/docs/local-ai/privacy) for what that does and doesn't protect.
+- It keeps the key behind its address, which also signs payout links, in the macOS keychain where only the signed app can read it; `keys.json` in its data directory records which keychain item holds it. Earlier versions kept that key in `keys.json`; the signed app moves it into the keychain at launch and removes it from the file once the keychain gives the same key back. A development build without the keychain entitlement keeps it in `keys.json`, readable only by you. If the keychain item is ever gone, the app stops and says so rather than starting over as a new worker, so link a payout wallet early: what the Mac earned then doesn't depend on that key.
+- It tells the pool no serial number or hardware UUID unless you turn on `--device-verification` (or an MDM profile does) for a pool that verifies Macs with Apple. Its name in the pool is `Mac` unless you choose one with `--name`.
 - It keeps each channel's account in `payments.json` in its data directory, readable only by you, so a restart never lets an old payment pay for new answers.
 
 ## Build from source

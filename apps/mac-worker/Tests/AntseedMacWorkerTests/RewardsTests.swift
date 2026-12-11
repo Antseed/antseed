@@ -141,7 +141,7 @@ final class RewardsTests: XCTestCase {
         var config = WorkerConfig()
         config.rpcURLs = [rpc]
         config.dataDirectory = directory
-        let keys = try WorkerKeys.loadOrCreate(in: directory, keychain: false)
+        let keys = try WorkerKeys.loadOrCreate(in: directory, keychain: nil)
         let pool = pool
         let payouts = WorkerPayoutController(config: config, keys: keys, log: { _ in }, session: session())
         let api = ColonyPayAPI(config: config, payouts: payouts, workerAddress: keys.ethereum.address, pool: { pool }, chainId: { 31337 }, channels: { nil })
