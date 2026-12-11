@@ -116,7 +116,10 @@ Paths under `/_antseed/provider/` are free control routes: the seller hands
 them to the provider serving the body's `model` (`Provider.handleControlRequest`)
 without payment or metering, rate limited per buyer. A pool refuses plaintext
 buyer requests with `428` `{"error":{"code":"e2e_required"}}`; it seals the
-seller's own health probes to a worker itself.
+seller's own health probes to a worker itself. A probe it has no free worker
+for, because every worker for the model is serving buyers, is answered `503`
+with `x-antseed-provider-busy: 1`, which the seller's health checker takes as
+inconclusive rather than as the model failing.
 
 ## Request envelope
 
@@ -207,7 +210,10 @@ any worker, and the buyer encrypts it for another of its held workers (at
 most twice). Only the pool's word says no worker read the request, so the
 Node buyer leaves this off by default and never sends the header: the pool
 waits for that worker's slot, and a busy hand-back reaches the client as the
-`421`.
+`421`. A request the buyer sends again for any other reason (after paying the
+seller's `402`, say) is encrypted for the same workers as before, even when
+the pool has assigned others since; only a hand-back the buyer opted into, or
+a failover with 2 or 3 recipients, shows a request to new workers.
 
 ## Response envelope
 
@@ -359,8 +365,18 @@ seal under its response key.
 - A started response that sends nothing for 60 seconds
   (`responseIdleTimeoutMs`) is cancelled and the worker frees its slot. A
   worker may send at most 64 MiB per response, and 1 MiB answering the pool's
-  own checks. The reference worker gives its local model 5 minutes to start
-  answering and 60 seconds per chunk after that.
+  own checks. A buffered (not streamed) answer may be at most 15 MiB sealed,
+  since the seller sends it to the buyer in one frame: the pool answers a
+  larger one `502` `{"error":{"code":"response_too_large"}}` and discards it,
+  and the worker counts it as not owed. The reference worker gives its local
+  model 5 minutes to start answering and 60 seconds per chunk after that.
+- When a buyer's connection falls behind, the pool queues that response's
+  next chunks (up to 16 MiB, past which it cancels the request) and keeps
+  reading the worker's other responses: one slow buyer never holds up another
+  request on the same worker. It stops reading the worker's connection only
+  while every request on it waits on its buyer. A buyer that takes nothing
+  for 60 seconds has its request cancelled, which never counts against the
+  worker.
 - Workers check channels only on the AntseedChannels contract of their own
   chain config, never one the pool names: `antseed-pool-worker --chain-id`
   (default base-mainnet) or `--channels-address`; the Mac app uses the
