@@ -8,6 +8,18 @@ const DAY_MS = 24 * 60 * 60 * 1000;
 /** Dispatch outcomes are kept this long, for the dashboard's success rates. */
 const DISPATCH_RETENTION_MS = 30 * DAY_MS;
 const PRUNE_EVERY_DISPATCHES = 1000;
+/**
+ * Connection history is bounded however many wallets join: each worker keeps
+ * its newest MAX_CONNECTIONS_PER_WORKER rows, rows that ended over
+ * CONNECTION_RETENTION_MS ago go (each worker's newest one excepted, for its
+ * last-seen time), and past MAX_CONNECTION_ROWS the oldest ended rows go,
+ * those of workers that never earned first. A worker's rank goes with the
+ * last of its connections, unless it earned.
+ */
+const MAX_CONNECTIONS_PER_WORKER = 256;
+const CONNECTION_RETENTION_MS = 8 * DAY_MS;
+const MAX_CONNECTION_ROWS = 100_000;
+const PRUNE_EVERY_CONNECTIONS = 1000;
 
 export interface EarningInput {
   /** Unique per served request (the pool's dispatch ID): buyers' own request IDs can collide. */
@@ -54,6 +66,7 @@ export class WorkerLedger {
     this.db.prepare('UPDATE connections SET disconnected_at = MAX(connected_at, seen_at) WHERE disconnected_at IS NULL').run();
     this.stmts = this.prepareStatements();
     this.pruneDispatches();
+    this.pruneConnections();
   }
 
   /** The ledger's fixed statements, compiled once. */
@@ -66,6 +79,24 @@ export class WorkerLedger {
       insertConnection: this.db.prepare('INSERT INTO connections (worker, agent, connected_at, seen_at) VALUES (?, ?, ?, ?)'),
       closeConnection: this.db.prepare('UPDATE connections SET disconnected_at = ? WHERE id = ? AND disconnected_at IS NULL'),
       heartbeat: this.db.prepare('UPDATE connections SET seen_at = ? WHERE disconnected_at IS NULL'),
+      trimWorkerConnections: this.db.prepare(`
+        DELETE FROM connections WHERE worker = @worker AND disconnected_at IS NOT NULL
+          AND id NOT IN (SELECT id FROM connections WHERE worker = @worker ORDER BY id DESC LIMIT @keep)
+      `),
+      expireConnections: this.db.prepare(`
+        DELETE FROM connections WHERE disconnected_at IS NOT NULL AND disconnected_at < ?
+          AND id NOT IN (SELECT MAX(id) FROM connections GROUP BY worker)
+      `),
+      capConnections: this.db.prepare(`
+        DELETE FROM connections WHERE id IN (
+          SELECT id FROM connections WHERE disconnected_at IS NOT NULL
+          ORDER BY worker IN (SELECT worker FROM earnings), id
+          LIMIT MAX(0, (SELECT COUNT(*) FROM connections) - @keep)
+        )
+      `),
+      pruneRanks: this.db.prepare(`
+        DELETE FROM worker_rank WHERE worker NOT IN (SELECT worker FROM connections) AND worker NOT IN (SELECT worker FROM earnings)
+      `),
       earningTotals: this.db.prepare(`
         SELECT COALESCE(SUM(worker_usdc), 0) AS earned,
                COALESCE(SUM(CASE WHEN created_at >= ? THEN worker_usdc ELSE 0 END), 0) AS today,
@@ -130,8 +161,21 @@ export class WorkerLedger {
 
   /** Returns the connection row id, to pass to `recordDisconnect`. */
   recordConnect(worker: string, agent?: string, at = Date.now()): number {
-    const result = this.stmts.insertConnection.run(worker.toLowerCase(), agent ?? null, at, at);
+    const address = worker.toLowerCase();
+    const result = this.stmts.insertConnection.run(address, agent ?? null, at, at);
+    this.stmts.trimWorkerConnections.run({ worker: address, keep: MAX_CONNECTIONS_PER_WORKER });
+    if (++this.connectionsSincePrune >= PRUNE_EVERY_CONNECTIONS) this.pruneConnections(at);
     return Number(result.lastInsertRowid);
+  }
+
+  private connectionsSincePrune = 0;
+
+  private pruneConnections(now = Date.now()): void {
+    this.connectionsSincePrune = 0;
+    this.stmts.expireConnections.run(now - CONNECTION_RETENTION_MS);
+    this.stmts.capConnections.run({ keep: MAX_CONNECTION_ROWS });
+    // A rank outlives its worker's history only when the worker earned.
+    this.stmts.pruneRanks.run();
   }
 
   /** The pool is still running at `at`: its open connections lasted at least until then, should it crash. */

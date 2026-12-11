@@ -40,6 +40,11 @@ export function newRank(): WorkerRank {
   return { reliability: null, firstByteMs: null, failures: 0, benchedUntil: 0, tokensPerSecond: 0 };
 }
 
+/** Whether `rank` is still what newRank gives: nothing measured or recorded yet. */
+export function isNewRank(rank: WorkerRank): boolean {
+  return rank.reliability === null && rank.firstByteMs === null && rank.failures === 0 && rank.benchedUntil === 0 && rank.tokensPerSecond === 0;
+}
+
 export function benchMs(failures: number): number {
   return Math.min(BENCH_MAX_MS, BENCH_BASE_MS * 2 ** Math.max(0, failures - 1));
 }

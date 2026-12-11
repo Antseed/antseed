@@ -3,6 +3,7 @@ import { mkdtempSync, rmSync } from 'node:fs';
 import { createServer, type Server } from 'node:http';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import Database from 'better-sqlite3';
 import { Wallet } from 'ethers';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import WebSocket, { WebSocketServer } from 'ws';
@@ -33,7 +34,7 @@ import { FrameEncryptor } from '../../../packages/node/src/p2p/secure-channel.js
 import type { DeviceAttestor } from './mdm.js';
 import { WorkerLedger } from './ledger.js';
 import { ColonyPool } from './pool.js';
-import { parsePoolFrame, workerAuthMessage } from './protocol.js';
+import { MAX_AGENT_BYTES, parsePoolFrame, workerAuthMessage } from './protocol.js';
 import { ColonyPoolProvider, MAX_BUFFERED_RESPONSE_BYTES, workerEarningUsdc } from './provider.js';
 import { PoolWorker, queryWorkerStats, type ChannelVerifier, type WorkerAttester } from './worker.js';
 
@@ -1016,6 +1017,41 @@ describe('colony pool', () => {
     expect(await attempt(impostor, Wallet.createRandom().address, SELLER)).toBe(4003);
     expect(await attempt(impostor, impostor.address, Wallet.createRandom().address)).toBe(4003);
     expect(pool.workerSummaries()).toEqual([]);
+  });
+
+  it('rejects an oversized agent name before writing anything, and writes no rank for an unknown wallet\'s join', async () => {
+    await setup({ verifyOnJoin: false });
+    const hello = async (signer: Wallet, agent: string): Promise<number | null> => {
+      const ws = new WebSocket(poolUrl);
+      const key = workerKeyHex(generateWorkerEncryptionKey().publicKey);
+      const expires = Math.floor(Date.now() / 1000) + 3600;
+      const closed = new Promise<number | null>((resolve) => {
+        ws.on('close', (code) => resolve(code));
+        ws.on('message', (data) => { if (parsePoolFrame(data.toString())?.t === 'welcome') { ws.close(); resolve(null); } });
+      });
+      ws.on('message', async (data) => {
+        const frame = parsePoolFrame(data.toString());
+        if (frame?.t !== 'challenge') return;
+        ws.send(JSON.stringify({
+          t: 'hello',
+          address: signer.address,
+          signature: await signer.signMessage(workerAuthMessage(frame.pool, frame.nonce)),
+          services: [SERVICE],
+          maxConcurrency: 1,
+          encryption: { key, expires, certificate: await signer.signMessage(workerKeyCertificateMessage(SELLER, key, expires)) },
+          agent,
+        }));
+      });
+      return closed;
+    };
+    const rows = (table: string): number => (new Database(join(dir, 'ledger.db'), { readonly: true }).prepare(`SELECT COUNT(*) AS n FROM ${table}`).get() as { n: number }).n;
+    expect(await hello(Wallet.createRandom(), 'x'.repeat(MAX_AGENT_BYTES + 1))).toBe(4003);
+    // Counted in bytes, not characters.
+    expect(await hello(Wallet.createRandom(), 'é'.repeat(MAX_AGENT_BYTES / 2 + 1))).toBe(4003);
+    expect(rows('connections')).toBe(0);
+    expect(await hello(Wallet.createRandom(), 'a'.repeat(MAX_AGENT_BYTES))).toBeNull();
+    expect(rows('connections')).toBe(1);
+    expect(rows('worker_rank')).toBe(0);
   });
 
   it('only lets allow-listed workers join', async () => {

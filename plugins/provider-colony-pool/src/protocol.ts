@@ -23,6 +23,9 @@ export const COLONY_POOL_PROTOCOL_VERSION = 1;
  */
 export const MAX_BUFFERED_RESPONSE_BYTES = 15 * 1024 * 1024;
 
+/** Most a worker's `agent` name may be, UTF-8 bytes: the pool keeps it with each connection. */
+export const MAX_AGENT_BYTES = 128;
+
 /** Sends `frame` as JSON when `ws` is open; false when it is not (a dropped worker or a closing pool). */
 export function sendFrame(ws: WebSocket | null, frame: PoolFrame | WorkerFrame): boolean {
   if (!ws || ws.readyState !== ws.OPEN) return false;
@@ -135,7 +138,7 @@ export interface HelloFrame {
   encryption: WorkerEncryption;
   /** Signed by `encryption.attestationKey`, answering the challenge nonce. Absent for unattested workers. */
   attestation?: WorkerAttestation;
-  /** Free-form client name and version, e.g. `antseed-mac/0.1.0`. */
+  /** Free-form client name and version, e.g. `antseed-mac/0.1.0`, at most MAX_AGENT_BYTES. */
   agent?: string;
   /** Service → the model it runs, `repo@revision` (self-reported; a pool with COLONY_POOL_MODELS refuses a mismatch). */
   models?: Record<string, string>;

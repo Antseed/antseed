@@ -24,11 +24,12 @@ import type { SerializedHttpRequest } from '@antseed/node';
 import type { WorkerLedger } from './ledger.js';
 import type { DeviceAttestor } from './mdm.js';
 import { splitModelPin } from './model-pins.js';
-import { newRank, rankWorkers, recordOutcome, recordSpeed, type WorkerRank } from './ranking.js';
+import { isNewRank, newRank, rankWorkers, recordOutcome, recordSpeed, type WorkerRank } from './ranking.js';
 import {
   COLONY_POOL_PROTOCOL_VERSION,
   decodeBody,
   encodeBody,
+  MAX_AGENT_BYTES,
   parseWorkerFrame,
   sendFrame,
   workerAuthMessage,
@@ -444,8 +445,6 @@ export class ColonyPool {
   private opts: ColonyPoolOptions;
   private readonly catalog: Set<string>;
   private readonly workers = new Map<string, ConnectedWorker>();
-  /** Every worker's rank, kept across reconnects (and in the ledger across restarts). */
-  private readonly ranks = new Map<string, WorkerRank>();
   private readonly changeListeners: Array<() => void> = [];
   private server: HttpServer | null = null;
   private wss: WebSocketServer | null = null;
@@ -1153,6 +1152,11 @@ export class ColonyPool {
   }
 
   private authenticate(ws: WebSocket, nonce: string, hello: Extract<WorkerFrame, { t: 'hello' }>): ConnectedWorker | null {
+    // Kept with the connection's row in the ledger, so it is bounded before anything is written.
+    if (hello.agent !== undefined && Buffer.byteLength(hello.agent, 'utf8') > MAX_AGENT_BYTES) {
+      this.reject(ws, `agent name is longer than ${MAX_AGENT_BYTES} bytes`);
+      return null;
+    }
     const address = this.signer(ws, nonce, hello);
     if (!address) return null;
     const certificate: WorkerKeyCertificate = {
@@ -1183,15 +1187,16 @@ export class ColonyPool {
       }
     }
     this.reconnecting.delete(address);
-    // One connection per worker: a reconnect replaces the stale socket.
-    this.workers.get(address)?.ws.close(4002, 'replaced by a new connection');
-    // Its rank survives reconnects (and, through the ledger, pool restarts), so a flaky Mac can't reset it.
-    let rank = this.ranks.get(address);
-    if (!rank) {
-      rank = this.opts.ledger.loadRank(address) ?? newRank();
-      this.ranks.set(address, rank);
-    }
-    this.opts.ledger.saveRank(address, rank, this.priority(address));
+    // One connection per worker: a reconnect replaces the stale socket, and shares its rank (which the
+    // requests still on it go on updating).
+    const replaced = this.workers.get(address);
+    replaced?.ws.close(4002, 'replaced by a new connection');
+    // Its rank survives reconnects and pool restarts through the ledger, which saves every change, so a flaky Mac can't reset it.
+    const loaded = replaced ? null : this.opts.ledger.loadRank(address);
+    const rank = replaced?.rank ?? loaded ?? newRank();
+    // Saved with the current priority, but not an unknown wallet's untouched rank at the default weight: joining
+    // alone writes no row for it (its rank is saved once it changes).
+    if (loaded || !isNewRank(rank) || this.priority(address) !== 1) this.opts.ledger.saveRank(address, rank, this.priority(address));
 
     const worker: ConnectedWorker = {
       address,
