@@ -62,13 +62,14 @@ export const MAX_CHUNK_BYTES = 4 * 1024 * 1024;
 const DEFAULT_UPSTREAM_TIMEOUT_MS = 5 * 60_000;
 const DEFAULT_UPSTREAM_IDLE_MS = 60_000;
 /**
- * A channel whose buyer requested a timeout close is read again this often
- * until it ends, for at most CLOSE_WATCH_MAX_MS, and at most MAX_CLOSING
- * channels at once; past either it is checked as it stands.
+ * A channel whose buyer requested a timeout close is read again every
+ * DEFAULT_CLOSE_RECHECK_MS for CLOSE_WATCH_MAX_MS, then every
+ * CLOSE_RECONCILE_MS until it ends; each pass reads at most MAX_CLOSE_READS.
  */
 const DEFAULT_CLOSE_RECHECK_MS = 60_000;
 const CLOSE_WATCH_MAX_MS = 24 * 60 * 60_000;
-const MAX_CLOSING = 1_000;
+const CLOSE_RECONCILE_MS = 60 * 60_000;
+const MAX_CLOSE_READS = 100;
 
 /** Whether `hostname` (as URL parses it) is this machine: localhost, 127.0.0.0/8 or ::1. */
 function isLoopbackHost(hostname: string): boolean {
@@ -251,7 +252,10 @@ export interface PoolWorkerOptions {
    * completes, a payment the contract reports pays for none of its answers.
    */
   poolCode?: PoolCodeReader;
-  /** How often a channel whose buyer requested a timeout close is read again until it ends (default 60 s). */
+  /**
+   * How often a channel whose buyer requested a timeout close is read again
+   * (default 60 s); after a day, once an hour, until it ends.
+   */
   closeRecheckMs?: number;
   /** How long the pool may send nothing (not even a ping) before the worker reconnects (default 45 s). */
   poolSilenceMs?: number;
@@ -357,8 +361,12 @@ export class PoolWorker {
    * the connection it came in on and how to settle it.
    */
   private readonly undelivered = new Map<string, { ws: WebSocket | null; settle: (delivered: boolean) => void }>();
-  /** Channels whose buyer requested a timeout close, read again until they end. */
-  private readonly closing = new Map<string, ReturnType<typeof setInterval>>();
+  /** Reads closing channels (WorkerPaymentLedger.closingChannels) until they end; null while none is. */
+  private closeTimer: ReturnType<typeof setInterval> | null = null;
+  /** Closing channels being read or checked now. */
+  private readonly closeReads = new Set<string>();
+  /** Closing channels past CLOSE_WATCH_MAX_MS: when each is read next (ms). */
+  private readonly nextCloseRead = new Map<string, number>();
   private readonly upstreamUrl: URL;
   private readonly poolUrl: string;
 
@@ -385,6 +393,8 @@ export class PoolWorker {
 
   start(): void {
     this.stopped = false;
+    // Channels whose close was pending when it last stopped are still read until they end.
+    this.watchClosing();
     this.connect();
   }
 
@@ -393,8 +403,8 @@ export class PoolWorker {
     if (this.reconnectTimer) clearTimeout(this.reconnectTimer);
     this.reconnectTimer = null;
     for (const controller of this.active.values()) controller.abort();
-    for (const timer of this.closing.values()) clearInterval(timer);
-    this.closing.clear();
+    if (this.closeTimer) clearInterval(this.closeTimer);
+    this.closeTimer = null;
     this.ws?.close(1000, 'worker stopping');
   }
 
@@ -550,8 +560,7 @@ export class PoolWorker {
         this.channelOwners.set(`${seller}|${channel}`, buyer);
         return { deposit: result === true ? null : result.deposit };
       }
-      if (result === 'closed') this.channelEnded(channel);
-      else if (result === 'closing') this.watchClose(channel, buyer, seller);
+      if (result === 'closed' || result === 'closing') this.watchClose(channel, buyer, seller, result === 'closed');
       if (result === false || result === 'closed' || result === 'closing') {
         if (this.refusedChannels.size >= MAX_CACHED_CHANNELS) this.refusedChannels.clear();
         this.refusedChannels.add(`${seller}|${channel}|${buyer}`);
@@ -606,43 +615,83 @@ export class PoolWorker {
     pending.settle(delivered);
   }
 
-  /** A channel this worker served on ended: forget its account, and check the pool's final credit against it. */
-  private channelEnded(channel: string): void {
-    const timer = this.closing.get(channel);
-    if (timer) clearInterval(timer);
-    this.closing.delete(channel);
-    // It never serves again, so its account can go: no old payment can be replayed on it.
-    const trusted = this.payments.forget(channel);
-    // Once it ended, only the buyer's signed payment can still add to the pool's credit there.
-    if (trusted > 0n) void this.checkClosedChannel(channel, trusted);
+  /**
+   * `channel`'s buyer requested a timeout close, or it ended (`ended`): it
+   * serves nothing more, but its account, with the most the buyer signed to
+   * this worker there, stays (saved with the ledger) until the channel has
+   * ended and the pool's final credit there was checked against it. A channel
+   * this worker has no account on has nothing to check.
+   */
+  private watchClose(channel: string, buyer: string, seller: string, ended: boolean): void {
+    if (!this.payments.closing(channel, { buyer, seller })) return;
+    if (ended) void this.finishClose(channel, seller);
+    this.watchClosing();
+  }
+
+  /** Read the ledger's closing channels every `closeRecheckMs` while there are any (none without a verifier). */
+  private watchClosing(): void {
+    if (this.closeTimer || this.stopped || !this.opts.channelVerifier) return;
+    if (this.payments.closingChannels().length === 0) return;
+    this.closeTimer = setInterval(() => this.readClosing(), this.opts.closeRecheckMs ?? DEFAULT_CLOSE_RECHECK_MS);
+    this.closeTimer.unref();
   }
 
   /**
-   * `channel`'s buyer requested a timeout close: it serves nothing more, but
-   * its account stays until the channel ends (the buyer withdraws, or the
-   * seller closes it), so the final credit check runs against it then. Read
-   * again every `closeRecheckMs` until it does.
+   * One pass over the closing channels: each is read every pass for
+   * CLOSE_WATCH_MAX_MS after its close was seen, then every CLOSE_RECONCILE_MS,
+   * however long it takes to end; a channel is never forgotten before that.
    */
-  private watchClose(channel: string, buyer: string, seller: string): void {
-    const verifier = this.opts.channelVerifier;
-    if (this.closing.has(channel)) return;
-    if (!verifier || this.closing.size >= MAX_CLOSING) {
-      this.channelEnded(channel);
+  private readClosing(): void {
+    const closing = this.payments.closingChannels();
+    if (closing.length === 0 && this.closeTimer) {
+      clearInterval(this.closeTimer);
+      this.closeTimer = null;
       return;
     }
-    this.payments.closing(channel);
-    const giveUpAt = Date.now() + CLOSE_WATCH_MAX_MS;
-    let reading = false;
-    const timer = setInterval(() => {
-      if (reading) return;
-      reading = true;
-      verifier(channel, buyer, seller).then(
-        (result) => { if (result !== 'closing' || Date.now() >= giveUpAt) this.channelEnded(channel); },
-        () => { if (Date.now() >= giveUpAt) this.channelEnded(channel); },
-      ).finally(() => { reading = false; });
-    }, this.opts.closeRecheckMs ?? DEFAULT_CLOSE_RECHECK_MS);
-    timer.unref();
-    this.closing.set(channel, timer);
+    const now = this.clock();
+    let reads = 0;
+    for (const close of closing) {
+      if (reads >= MAX_CLOSE_READS) break;
+      if (this.closeReads.has(close.channel) || (this.nextCloseRead.get(close.channel) ?? 0) > now) continue;
+      reads++;
+      if (now - close.since >= CLOSE_WATCH_MAX_MS) this.nextCloseRead.set(close.channel, now + CLOSE_RECONCILE_MS);
+      void this.readClose(close.channel, close.buyer, close.seller);
+    }
+  }
+
+  private async readClose(channel: string, buyer: string, seller: string): Promise<void> {
+    this.closeReads.add(channel);
+    let result: Awaited<ReturnType<ChannelVerifier>> = null;
+    try {
+      result = await withTimeout(this.opts.channelVerifier!(channel, buyer, seller), this.opts.channelWaitMs ?? DEFAULT_CHANNEL_WAIT_MS);
+    } catch {
+      // Read again by a later pass.
+    } finally {
+      this.closeReads.delete(channel);
+    }
+    if (result === 'closed') await this.finishClose(channel, seller);
+  }
+
+  /**
+   * A closing channel ended: check what the pool finally credited this worker
+   * there, then forget its account (no old payment can be replayed on it). When
+   * the credit can't be read the account stays, read again by the next pass.
+   */
+  private async finishClose(channel: string, seller: string): Promise<void> {
+    if (this.closeReads.has(channel)) return;
+    this.closeReads.add(channel);
+    try {
+      const trusted = this.payments.trusted(channel);
+      if (trusted > 0n && !(await this.checkClosedChannel(channel, trusted, seller))) return;
+      this.payments.forget(channel);
+      this.nextCloseRead.delete(channel);
+    } finally {
+      this.closeReads.delete(channel);
+    }
+  }
+
+  private clock(): number {
+    return this.opts.now?.() ?? Date.now();
   }
 
   /**
@@ -652,17 +701,19 @@ export class PoolWorker {
    * it settled an older payment and closed without the newer one. The pool's
    * seller can still pay it from what the channel holds until that is
    * released (closedChannelNote); this worker sends no transaction.
+   * Returns whether the check ran (false when the credit could not be read).
    */
-  private async checkClosedChannel(channel: string, trusted: bigint): Promise<void> {
+  private async checkClosedChannel(channel: string, trusted: bigint, pool: string): Promise<boolean> {
     const read = this.opts.poolCredit;
-    const pool = this.seller;
-    if (!read || !pool) return;
+    if (!read) return true;
     try {
       const credit = await withTimeout(read(pool, channel, this.wallet.address), this.opts.channelWaitMs ?? DEFAULT_CHANNEL_WAIT_MS);
-      const note = credit ? closedChannelNote(channel, trusted, credit, this.opts.now?.() ?? Date.now()) : null;
+      const note = credit ? closedChannelNote(channel, trusted, credit, this.clock()) : null;
       if (note) this.log(note);
+      return true;
     } catch (err) {
       this.log(`could not read what the pool credited this worker on closed channel ${channel.slice(0, 18)}…: ${err instanceof Error ? err.message : String(err)}`);
+      return false;
     }
   }
 

@@ -212,7 +212,7 @@ interface ChannelAccount {
   /** Requests admitted and still running, an answer waiting on the pool's word that its buyer took it included. */
   running: number;
   /** Its buyer requested a timeout close: it takes no more requests, and is kept until the channel ends. */
-  closing: boolean;
+  closing: ClosingChannel | null;
   /**
    * Signed payments not yet seen settled: [the channel's cumulative amount,
    * what it attributed to this worker], each attributing more than the last.
@@ -222,9 +222,28 @@ interface ChannelAccount {
   interrupted: number[];
 }
 
+/**
+ * A channel whose buyer requested a timeout close (or that ended), kept until
+ * its final credit was checked: the buyer and pool seller to read it with, and
+ * when the close was first seen (ms).
+ */
+export interface ClosingChannel {
+  buyer: string;
+  seller: string;
+  since: number;
+}
+
 /** A worker ledger as stored between runs: amounts as decimal strings. */
 export interface WorkerLedgerSnapshot {
-  channels: Record<string, { paid: string; owed: string[]; settledCost: string; provisional: string[]; checkpoints: Array<[string, string]>; interrupted: number[] }>;
+  channels: Record<string, {
+    paid: string;
+    owed: string[];
+    settledCost: string;
+    provisional: string[];
+    checkpoints: Array<[string, string]>;
+    interrupted: number[];
+    closing: ClosingChannel | null;
+  }>;
 }
 
 /** Where a worker keeps its ledger, so a restart never forgets what earlier payments already paid for. */
@@ -262,7 +281,7 @@ export class WorkerPaymentLedger {
         settledCost: BigInt(stored.settledCost),
         provisional: stored.provisional.map(BigInt),
         running: 0,
-        closing: false,
+        closing: stored.closing,
         checkpoints: stored.checkpoints.map(([c, w]) => [BigInt(c), BigInt(w)]),
         interrupted: stored.interrupted,
       });
@@ -286,7 +305,7 @@ export class WorkerPaymentLedger {
       }
       // A channel this worker no longer remembers: what its payment already
       // attributes paid for answers served before, never for new ones.
-      account = { paid: attributed, owed: [], settledCost: attributed, provisional: [], running: 0, closing: false, checkpoints: [], interrupted: [] };
+      account = { paid: attributed, owed: [], settledCost: attributed, provisional: [], running: 0, closing: null, checkpoints: [], interrupted: [] };
     }
     this.accounts.set(key, account);
     if (account.closing) throw new Error('This channel\'s buyer requested its close; it takes no more requests');
@@ -337,20 +356,38 @@ export class WorkerPaymentLedger {
   }
 
   /**
-   * `channel`'s buyer requested a timeout close: it takes no more requests, but
-   * its account stays (never evicted) until `forget`, once the channel ended,
-   * so its final credit can still be checked against what was signed.
+   * `channel`'s buyer (`buyer`, with the pool's `seller`) requested a timeout
+   * close, or the channel ended: it takes no more requests, but its account
+   * stays (never evicted, and saved) until `forget`, once the channel ended and
+   * its final credit was checked against what was signed. Returns whether this
+   * worker has an account there.
    */
-  closing(channel: string): void {
+  closing(channel: string, close: { buyer: string; seller: string }): boolean {
     const account = this.accounts.get(channel.toLowerCase());
-    if (account) account.closing = true;
+    if (!account) return false;
+    if (!account.closing) {
+      account.closing = { buyer: close.buyer.toLowerCase(), seller: close.seller.toLowerCase(), since: this.now() };
+      this.save();
+    }
+    return true;
+  }
+
+  /** The channels kept until their close finishes (`closing`), oldest first. */
+  closingChannels(): Array<{ channel: string } & ClosingChannel> {
+    const closing: Array<{ channel: string } & ClosingChannel> = [];
+    for (const [channel, account] of this.accounts) if (account.closing) closing.push({ channel, ...account.closing });
+    return closing.sort((a, b) => a.since - b.since);
+  }
+
+  /** The most a buyer-signed payment on `channel` attributed to this worker (0 when none). */
+  trusted(channel: string): bigint {
+    return this.accounts.get(channel.toLowerCase())?.paid ?? 0n;
   }
 
   /**
    * Forget `channel`: it ended on-chain, so it never gets another request to
    * replay a payment on. Returns the most a buyer-signed payment there
-   * attributed to this worker (0 when none), to compare with what the pool
-   * finally credited it.
+   * attributed to this worker (0 when none).
    */
   forget(channel: string): bigint {
     const key = channel.toLowerCase();
@@ -451,6 +488,7 @@ export class WorkerPaymentLedger {
         provisional: account.provisional.map(String),
         checkpoints: account.checkpoints.map(([c, w]) => [c.toString(), w.toString()]),
         interrupted: account.interrupted,
+        closing: account.closing,
       };
     }
     this.store.save({ channels });

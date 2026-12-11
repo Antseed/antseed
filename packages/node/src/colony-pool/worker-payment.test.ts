@@ -449,14 +449,49 @@ describe('worker payments', () => {
     const channelAt = (i: number) => `0x${i.toString(16).padStart(64, '0')}`;
     ledger.admit(channelAt(0), 9_000n);
     ledger.served(channelAt(0), 9_000n);
-    ledger.closing(channelAt(0));
+    expect(ledger.closing(channelAt(0), { buyer: buyer.address, seller: other })).toBe(true);
     expect(() => ledger.admit(channelAt(0), 9_000n)).toThrow(/requested its close/);
     // Never evicted for room while its close is pending.
     for (let i = 1; i <= MAX_TRACKED_CHANNELS; i++) {
       ledger.admit(channelAt(i), 0n);
       ledger.released(channelAt(i));
     }
+    expect(ledger.trusted(channelAt(0))).toBe(9_000n);
     expect(ledger.forget(channelAt(0))).toBe(9_000n);
+    // A channel it has no account on has nothing to keep.
+    expect(ledger.closing(channelAt(MAX_TRACKED_CHANNELS + 1), { buyer: buyer.address, seller: other })).toBe(false);
+  });
+
+  it('keeps a closing channel\'s account and its signed baseline across a restart', () => {
+    let saved: WorkerLedgerSnapshot | null = null;
+    let saving = true;
+    const store: WorkerLedgerStore = { load: () => saved, save: (snapshot) => { if (saving) saved = JSON.parse(JSON.stringify(snapshot)) as WorkerLedgerSnapshot; } };
+    let now = 5_000;
+    const ledger = new WorkerPaymentLedger(store, () => now);
+    ledger.admit(channel, 0n);
+    ledger.served(channel, 9_000n);
+    ledger.admit(channel, 9_000n, 10_000n);
+    ledger.released(channel);
+    ledger.closing(channel, { buyer: buyer.address, seller: other });
+    now = 9_000;
+    // Seen again later: still the first time it was seen.
+    ledger.closing(channel, { buyer: buyer.address, seller: other });
+    const restarted = new WorkerPaymentLedger(store, () => now);
+    expect(restarted.closingChannels()).toEqual([{ channel, buyer: buyer.address.toLowerCase(), seller: other, since: 5_000 }]);
+    expect(() => restarted.admit(channel, 9_000n)).toThrow(/requested its close/);
+    expect(restarted.trusted(channel)).toBe(9_000n);
+    // Never evicted for room after the restart either (not saving each of these keeps it quick).
+    saving = false;
+    const channelAt = (i: number) => `0x${(i + 1).toString(16).padStart(64, '0')}`;
+    for (let i = 0; i < MAX_TRACKED_CHANNELS - 1; i++) {
+      restarted.admit(channelAt(i), 0n);
+      restarted.released(channelAt(i));
+    }
+    restarted.admit(channelAt(MAX_TRACKED_CHANNELS), 0n);
+    expect(restarted.trusted(channel)).toBe(9_000n);
+    saving = true;
+    expect(restarted.forget(channel)).toBe(9_000n);
+    expect(new WorkerPaymentLedger(store).closingChannels()).toEqual([]);
   });
 
   it('forgets a closed channel, freeing its place for new ones', () => {

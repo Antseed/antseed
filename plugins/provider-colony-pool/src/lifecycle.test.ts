@@ -6,7 +6,7 @@ import { getBytes, Wallet } from 'ethers';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import { WebSocketServer, type WebSocket } from 'ws';
 import { signTestWorkerPayment } from '@antseed/node/worker-e2e/testing';
-import { generateWorkerEncryptionKey, INTERRUPTED_WINDOW_MS, requestBindingHash, sealRequest, workerKeyHex, type WorkerEncryptionKey, type WorkerPayment } from '@antseed/node/worker-e2e';
+import { generateWorkerEncryptionKey, INTERRUPTED_WINDOW_MS, requestBindingHash, sealRequest, workerKeyHex, type WorkerEncryptionKey, type WorkerLedgerSnapshot, type WorkerLedgerStore, type WorkerPayment } from '@antseed/node/worker-e2e';
 import { WorkerLedger } from './ledger.js';
 import { ColonyPool } from './pool.js';
 import { COLONY_POOL_PROTOCOL_VERSION, encodeBody } from './protocol.js';
@@ -916,6 +916,84 @@ describe('worker lifecycle', () => {
     await sleep(200);
     expect(reads).toBe(ended);
     expect(upstream.bodies).toHaveLength(1);
+  });
+
+  it('keeps a closing channel\'s account and baseline past the watch limit until it ends and its final credit was read', async () => {
+    upstream = await startUpstream((_body, res) => answer(res));
+    const domain = { chainId: 8453, channelsAddress: '0x3000000000000000000000000000000000000003' };
+    let session = { status: 1, closeRequestedAt: 0n };
+    let reads = 0;
+    let credit: () => Promise<{ settled: bigint; credited: bigint; held: bigint }> = async () => ({ settled: 0n, credited: 0n, held: 0n });
+    let saved: WorkerLedgerSnapshot | null = null;
+    const store: WorkerLedgerStore = { load: () => saved, save: (snapshot) => { saved = snapshot; } };
+    let now = 1_000_000;
+    const lines: string[] = [];
+    start({
+      now: () => now,
+      ledgerStore: store,
+      channelsDomain: domain,
+      channelVerifier: trustedChannelVerifier(async () => { reads++; return { buyer: buyer.address, seller: SELLER, deposit: 1_000_000n, ...session }; }),
+      poolCredit: () => credit(),
+      closeRecheckMs: 30,
+      log: (line: string) => lines.push(line),
+    } as Parameters<typeof start>[0]);
+    await waitFor(() => fakePool.frames.some((f) => f['t'] === 'hello'));
+    await request('k1', { payment: await signTestWorkerPayment({ signer: buyer, channel: CHANNEL, worker: worker!.address, amount: 9n, domain, cumulativeAmount: 501n }) });
+    await waitFor(() => fakePool.ended('k1'));
+    session = { status: 1, closeRequestedAt: 1n };
+    await request('k2');
+    await waitFor(() => fakePool.errorFor('k2') !== undefined);
+    const kept = () => saved!.channels[CHANNEL]?.closing ?? null;
+    expect(kept()).toEqual({ buyer: buyer.address.toLowerCase(), seller: SELLER, since: 1_000_000 });
+    // A day later it is still closing: read once an hour from then on, and still kept.
+    now += 24 * 60 * 60_000;
+    let seen = reads;
+    await waitFor(() => reads > seen);
+    await sleep(60);
+    seen = reads;
+    await sleep(200);
+    expect(reads).toBe(seen);
+    expect(kept()).not.toBeNull();
+    // It ends, but what the pool credited can't be read yet: kept for the next read.
+    session = { status: 3, closeRequestedAt: 1n };
+    credit = async () => { throw new Error('rpc down'); };
+    now += 60 * 60_000;
+    await waitFor(() => lines.some((line) => line.includes('could not read what the pool credited')));
+    expect(kept()).not.toBeNull();
+    expect(saved!.channels[CHANNEL]!.paid).toBe('9');
+    // Read an hour later: the shortfall against the signed baseline is reported, and only then is it forgotten.
+    credit = async () => ({ settled: 500n, credited: 0n, held: 0n });
+    now += 60 * 60_000;
+    await waitFor(() => lines.some((line) => line.includes('closed with 9 of the 9')));
+    await waitFor(() => saved!.channels[CHANNEL] === undefined);
+    expect(upstream.bodies).toHaveLength(1);
+  });
+
+  it('resumes reading a channel whose close was pending when the worker stopped, and checks its final credit', async () => {
+    upstream = await startUpstream((_body, res) => answer(res));
+    let saved: WorkerLedgerSnapshot | null = {
+      channels: {
+        [CHANNEL]: {
+          paid: '9', owed: [], settledCost: '9', provisional: ['9'], checkpoints: [['501', '9']], interrupted: [],
+          closing: { buyer: buyer.address.toLowerCase(), seller: SELLER, since: Date.now() },
+        },
+      },
+    };
+    const store: WorkerLedgerStore = { load: () => saved, save: (snapshot) => { saved = snapshot; } };
+    let session = { status: 1, closeRequestedAt: 1n };
+    const lines: string[] = [];
+    start({
+      ledgerStore: store,
+      channelVerifier: trustedChannelVerifier(async () => ({ buyer: buyer.address, seller: SELLER, deposit: 1_000_000n, ...session })),
+      poolCredit: async () => ({ settled: 500n, credited: 0n, held: 0n }),
+      closeRecheckMs: 30,
+      log: (line: string) => lines.push(line),
+    } as Parameters<typeof start>[0]);
+    await sleep(150);
+    expect(saved.channels[CHANNEL]).toBeDefined();
+    session = { status: 3, closeRequestedAt: 1n };
+    await waitFor(() => lines.some((line) => line.includes('closed with 9 of the 9')));
+    await waitFor(() => saved!.channels[CHANNEL] === undefined);
   });
 
   it('counts no credit from a pool contract that is not a genuine AntseedColonyPool, and none before its check completes', async () => {
