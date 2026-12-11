@@ -450,7 +450,6 @@ actor LocalModel {
         // or port of its own, takes no key, and serves no process but this one.
         let listener = try Self.listeningSocket(at: socketPath)
         defer { Darwin.close(listener) }
-        try? FileManager.default.removeItem(at: directory.appendingPathComponent("engine.key"))
         FileManager.default.createFile(atPath: logFile.path, contents: nil, attributes: [.posixPermissions: 0o600])
         let log = try FileHandle(forWritingTo: logFile)
 
