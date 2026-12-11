@@ -1,5 +1,5 @@
 import type { AbstractSigner } from 'ethers';
-import type { ColonyPoolClient, PoolTailAuth } from '../payments/evm/colony-pool-client.js';
+import { NotPoolOperatorError, type ColonyPoolClient, type PoolTailAuth } from '../payments/evm/colony-pool-client.js';
 
 /** Waited past a hold's release time, so the chain's clock has passed it too. */
 export const HELD_RELEASE_MARGIN_MS = 60_000;
@@ -14,7 +14,9 @@ export type HeldReleaseClient = Pick<
  * Channels contract it was on. First the seller's latest buyer-signed auth
  * pays its worker tail from the hold (`attributeHeld`), when that credits a
  * worker more than the settlement did: the seller may have closed at the
- * reserve ceiling or on an older auth, or never closed at all. Then the rest
+ * reserve ceiling or on an older auth, or never closed at all. Only the
+ * pool's operators may send that, so `signer` is the seller's operator key,
+ * and `latestAuth` is the auth its worker admission accepted. Then the rest
  * goes to the remainder recipient (`releaseHeld`) once the held claim window
  * has passed; a channel that ended without the pool's close starts that
  * window with its first release. Each step is simulated before it is sent, so
@@ -34,10 +36,19 @@ export async function settleEndedChannelHeld(
   const nothingHeld = async (): Promise<boolean> => (await client.heldUnattributedFrom(channelsAddress, channelId)).gross === 0n;
   if (await nothingHeld()) return null;
   const channel = `${channelId.slice(0, 18)}...`;
-  if (latestAuth && await client.attributeHeldWouldPay(channelsAddress, channelId, latestAuth)) {
-    const hash = await client.attributeHeldFrom(signer, channelsAddress, channelId, latestAuth);
-    log(`Paid the worker tail of the buyer's latest auth on colony pool channel ${channel} from what it held (tx ${hash.slice(0, 12)}...)`);
-    if (await nothingHeld()) return null;
+  if (latestAuth) {
+    try {
+      if (await client.attributeHeldWouldPay(await signer.getAddress(), channelsAddress, channelId, latestAuth)) {
+        const hash = await client.attributeHeldFrom(signer, channelsAddress, channelId, latestAuth);
+        log(`Paid the worker tail of the buyer's latest auth on colony pool channel ${channel} from what it held (tx ${hash.slice(0, 12)}...)`);
+        if (await nothingHeld()) return null;
+      }
+    } catch (err) {
+      if (!(err instanceof NotPoolOperatorError)) throw err;
+      // Only the pool's owner can make this key an operator again; the rest is
+      // still released once the window passed, as for a tail that pays nothing.
+      log(`Cannot pay the worker tail on colony pool channel ${channel} from what it held: ${err.sender} is not an operator of the pool`);
+    }
   }
   const claimableUntil = await client.heldClaimableUntil(channelsAddress, channelId);
   if (claimableUntil !== null) return Number(claimableUntil) * 1000 + HELD_RELEASE_MARGIN_MS;
@@ -49,6 +60,6 @@ export async function settleEndedChannelHeld(
   // That release started the claim window.
   const releaseAt = await client.heldClaimableUntil(channelsAddress, channelId);
   if (releaseAt === null) throw new Error(`colony pool channel ${channel} still holds USDC after a release`);
-  log(`Colony pool channel ${channel} holds USDC claimable by buyer-signed tails until ${new Date(Number(releaseAt) * 1000).toISOString()} (tx ${hash.slice(0, 12)}...)`);
+  log(`Colony pool channel ${channel} holds USDC the pool's operator can pay worker tails from until ${new Date(Number(releaseAt) * 1000).toISOString()} (tx ${hash.slice(0, 12)}...)`);
   return Number(releaseAt) * 1000 + HELD_RELEASE_MARGIN_MS;
 }

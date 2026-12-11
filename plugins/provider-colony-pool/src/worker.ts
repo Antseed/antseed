@@ -103,10 +103,11 @@ export type PoolCodeReader = (pool: string) => Promise<PoolCode>;
 /**
  * What to log once a channel this worker served ended and the pool credited
  * it `credited` of the `trusted` its buyer's payments attributed to it; null
- * when nothing is short. What the channel still holds unattributed (`held`)
- * stays claimable with the buyer's signed payment (`attributeHeld`, which
- * anyone may submit) until `heldReleaseAt` (unix seconds; 0 while no release
- * was started); after that the pool's remainder recipient takes it.
+ * when nothing is short. From what the channel still holds unattributed
+ * (`held`) the pool's seller can still pay the worker (`attributeHeld`, which
+ * only the pool's operators may submit) until `heldReleaseAt` (unix seconds;
+ * 0 while no release was started); after that the pool's remainder recipient
+ * takes it.
  */
 export function closedChannelNote(
   channel: string,
@@ -123,7 +124,7 @@ export function closedChannelNote(
   const until = releaseAt === 0n
     ? 'until its release is started and the claim window after it ends'
     : `until ${new Date(Number(releaseAt) * 1000).toISOString()}`;
-  return `${unpaid}: the pool still holds unattributed proceeds on it, which the buyer's signed payment can claim for this worker ${until}`;
+  return `${unpaid}: the pool still holds unattributed proceeds on it, from which the pool's seller can still pay this worker ${until} (a worker cannot claim them itself)`;
 }
 
 /** A channel check's outcome: verified (with its reserve, when known), refused, or not on-chain within the wait. */
@@ -523,10 +524,9 @@ export class PoolWorker {
    * A channel this worker served on closed: compare what the pool credited it
    * there with the most the buyer's payments attributed to it (`trusted`). An
    * honest pool settles an auth that pays at least that, so a shortfall means
-   * it settled an older payment and closed without the newer one. What the
-   * channel still holds stays claimable with the buyer's signed payment for
-   * the pool's claim window (closedChannelNote); this worker sends no
-   * transaction.
+   * it settled an older payment and closed without the newer one. The pool's
+   * seller can still pay it from what the channel holds during the pool's
+   * claim window (closedChannelNote); this worker sends no transaction.
    */
   private async checkClosedChannel(channel: string, trusted: bigint): Promise<void> {
     const read = this.opts.poolCredit;

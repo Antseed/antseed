@@ -860,8 +860,8 @@ final class WorkerController: ObservableObject {
     /// A channel this Mac served on ended: compare what the pool credited it there with the most
     /// the buyer's payments attributed to it (`trusted`). An honest pool settles an auth that pays
     /// at least that, so a shortfall means it settled an older payment and closed without the newer
-    /// one. What the channel still holds stays claimable with the buyer's signed payment for the
-    /// pool's claim window (WorkerPayment.closedChannelNote); this Mac sends no transaction.
+    /// one. The pool's seller can still pay it from what the channel holds during the pool's claim
+    /// window (WorkerPayment.closedChannelNote); this Mac sends no transaction.
     private func checkClosedChannel(_ channel: String, trusted: UInt64, pool: String) async {
         let rpcURLs = config.rpcURLs
         guard !rpcURLs.isEmpty else { return }

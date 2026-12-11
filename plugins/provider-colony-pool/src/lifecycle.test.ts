@@ -505,7 +505,7 @@ describe('worker lifecycle', () => {
     expect(upstream.bodies).toHaveLength(3);
   });
 
-  it('says the shortfall is still claimable with the buyer\'s payment while the pool holds proceeds in its claim window', async () => {
+  it('says the seller can still pay the shortfall while the pool holds proceeds in its claim window', async () => {
     upstream = await startUpstream((_body, res) => answer(res));
     const domain = { chainId: 8453, channelsAddress: '0x3000000000000000000000000000000000000003' };
     let status = 1;
@@ -526,7 +526,7 @@ describe('worker lifecycle', () => {
     credit = { settled: 500n, credited: 0n, held: 500n, heldReleaseAt: releaseAt };
     await request('h2');
     await waitFor(() => lines.some((line) => line.includes('closed with 9 of the 9')));
-    expect(lines.find((line) => line.includes('closed with'))).toContain(`claim for this worker until ${new Date(Number(releaseAt) * 1000).toISOString()}`);
+    expect(lines.find((line) => line.includes('closed with'))).toContain(`the pool's seller can still pay this worker until ${new Date(Number(releaseAt) * 1000).toISOString()}`);
   });
 
   it('names an unverified pool contract, and keeps serving', async () => {
@@ -869,7 +869,7 @@ describe('closedChannelNote', () => {
     expect(closedChannelNote(CHANNEL, 10n, { credited: 4n, held: 0n }, now)).toMatch(/closed with 6 of the 10 .*remainder recipient took the rest/);
     expect(closedChannelNote(CHANNEL, 10n, { credited: 4n, held: 5n, heldReleaseAt: BigInt(now / 1000) }, now)).toMatch(/remainder recipient took the rest/);
   });
-  it('says the hold stays claimable until its release is started for a channel that ended without the pool\'s close', () => {
+  it('says the seller can pay from the hold until its release is started for a channel that ended without the pool\'s close', () => {
     expect(closedChannelNote(CHANNEL, 10n, { credited: 4n, held: 5n, heldReleaseAt: 0n }, now)).toMatch(/until its release is started/);
   });
 });

@@ -110,10 +110,10 @@ enum WorkerPayment {
     }
 
     /// What to log once a channel this worker served ended and the pool credited it `credited` of the
-    /// `trusted` its buyer's payments attributed to it; nil when nothing is short. What the channel
-    /// still holds unattributed (`held`) stays claimable with the buyer's signed payment
-    /// (AntseedColonyPool.attributeHeld, which anyone may submit) until `releaseAt` (unix seconds; 0
-    /// while no release was started); after that the pool's remainder recipient takes it.
+    /// `trusted` its buyer's payments attributed to it; nil when nothing is short. From what the
+    /// channel still holds unattributed (`held`) the pool's seller can still pay this worker
+    /// (AntseedColonyPool.attributeHeld, which only the pool's operators may submit) until `releaseAt`
+    /// (unix seconds; 0 while no release was started); after that the pool's remainder recipient takes it.
     static func closedChannelNote(channel: String, trusted: UInt64, credited: UInt64, held: UInt64, releaseAt: UInt64, now: Date = Date()) -> String? {
         guard credited < trusted else { return nil }
         let unpaid = "channel \(channel.prefix(18))… closed with \(trusted - credited) of the \(trusted) USDC units the buyer signed to this Mac unpaid"
@@ -123,7 +123,7 @@ enum WorkerPayment {
         let until = releaseAt == 0
             ? "until its release is started and the claim window after it ends"
             : "until \(ISO8601DateFormatter().string(from: Date(timeIntervalSince1970: TimeInterval(releaseAt))))"
-        return unpaid + ": the pool still holds unattributed proceeds on it, which the buyer's signed payment can claim for this Mac \(until)"
+        return unpaid + ": the pool still holds unattributed proceeds on it, from which the pool's seller can still pay this Mac \(until) (a worker cannot claim them itself)"
     }
 
     /// What of `attributed` (signed to this worker at the channel's cumulative amount `cumulative`)

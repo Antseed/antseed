@@ -2,7 +2,7 @@ import { createServer, type Server } from 'node:http';
 import type { AddressInfo } from 'node:net';
 import { Interface, Wallet } from 'ethers';
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import { COLONY_POOL_ABI, ColonyPoolClient, type PoolTailAuth } from '../payments/evm/colony-pool-client.js';
+import { COLONY_POOL_ABI, ColonyPoolClient, NotPoolOperatorError, type PoolTailAuth } from '../payments/evm/colony-pool-client.js';
 import { HELD_RELEASE_MARGIN_MS, settleEndedChannelHeld, type HeldReleaseClient } from './held-release.js';
 
 const CHANNELS = '0x' + '11'.repeat(20);
@@ -63,7 +63,7 @@ describe('settleEndedChannelHeld', () => {
     expect(await settleEndedChannelHeld(pool, signer, CHANNELS, CHANNEL, null, (line) => lines.push(line)))
       .toBe(Number(RELEASE_AT) * 1000 + HELD_RELEASE_MARGIN_MS);
     expect(pool.releaseHeldFrom).toHaveBeenCalledOnce();
-    expect(lines.join('\n')).toMatch(/claimable by buyer-signed tails until 2030-/);
+    expect(lines.join('\n')).toMatch(/can pay worker tails from until 2030-/);
   });
 
   it('pays the latest auth\'s worker tail from the hold before waiting for the window', async () => {
@@ -83,8 +83,25 @@ describe('settleEndedChannelHeld', () => {
   it('sends no attribution a tail would not pay', async () => {
     const pool = fakePool({ held: 500n, claimableUntil: RELEASE_AT, tailPays: false });
     await settleEndedChannelHeld(pool, signer, CHANNELS, CHANNEL, AUTH, () => {});
-    expect(pool.attributeHeldWouldPay).toHaveBeenCalledWith(CHANNELS, CHANNEL, AUTH);
+    expect(pool.attributeHeldWouldPay).toHaveBeenCalledWith(signer.address, CHANNELS, CHANNEL, AUTH);
     expect(pool.attributeHeldFrom).not.toHaveBeenCalled();
+  });
+
+  it('says so when its key is not an operator of the pool, then releases as usual', async () => {
+    const pool = fakePool({ held: 500n, claimableUntil: null });
+    pool.attributeHeldWouldPay.mockRejectedValue(new NotPoolOperatorError(signer.address));
+    const lines: string[] = [];
+    expect(await settleEndedChannelHeld(pool, signer, CHANNELS, CHANNEL, AUTH, (line) => lines.push(line))).toBeNull();
+    expect(pool.attributeHeldFrom).not.toHaveBeenCalled();
+    expect(pool.releaseHeldFrom).toHaveBeenCalledOnce();
+    expect(lines.join('\n')).toMatch(/is not an operator of the pool/);
+  });
+
+  it('passes on any other failure to check the tail', async () => {
+    const pool = fakePool({ held: 500n, claimableUntil: null });
+    pool.attributeHeldWouldPay.mockRejectedValue(new Error('rpc down'));
+    await expect(settleEndedChannelHeld(pool, signer, CHANNELS, CHANNEL, AUTH, () => {})).rejects.toThrow('rpc down');
+    expect(pool.releaseHeldFrom).not.toHaveBeenCalled();
   });
 });
 
@@ -93,15 +110,20 @@ describe('ColonyPoolClient held claim reads', () => {
   afterEach(() => { for (const server of servers.splice(0)) server.close(); });
   const pool = new Interface(COLONY_POOL_ABI);
 
+  /** eth_call transactions the endpoints saw. */
+  const calls: Array<{ from?: string }> = [];
+
   /** A JSON-RPC endpoint whose every eth_call reverts with `revertData` (or returns empty when null). */
   async function rpc(revertData: string | null): Promise<string> {
     const server = createServer((req, res) => {
       let body = '';
       req.on('data', (chunk) => { body += chunk; });
       req.on('end', () => {
-        const parsed = JSON.parse(body) as { id: number; method: string } | Array<{ id: number; method: string }>;
-        const replies = [parsed].flat().map(({ id, method }) => {
+        type Call = { id: number; method: string; params?: unknown[] };
+        const parsed = JSON.parse(body) as Call | Call[];
+        const replies = [parsed].flat().map(({ id, method, params }) => {
           if (method === 'eth_chainId') return { jsonrpc: '2.0', id, result: '0x7a69' };
+          if (method === 'eth_call') calls.push(params?.[0] as { from?: string });
           if (method === 'eth_call' && revertData) return { jsonrpc: '2.0', id, error: { code: 3, message: 'execution reverted', data: revertData } };
           return { jsonrpc: '2.0', id, result: '0x' };
         });
@@ -132,8 +154,16 @@ describe('ColonyPoolClient held claim reads', () => {
   });
 
   it('reads a tail that pays nothing, or is not the buyer\'s, as not paying', async () => {
-    expect(await client(await rpc(pool.encodeErrorResult('NothingToClaim', []))).attributeHeldWouldPay(CHANNELS, CHANNEL, AUTH)).toBe(false);
-    expect(await client(await rpc(pool.encodeErrorResult('InvalidSignature', []))).attributeHeldWouldPay(CHANNELS, CHANNEL, AUTH)).toBe(false);
-    expect(await client(await rpc(null)).attributeHeldWouldPay(CHANNELS, CHANNEL, AUTH)).toBe(true);
+    expect(await client(await rpc(pool.encodeErrorResult('NothingToClaim', []))).attributeHeldWouldPay(signer.address, CHANNELS, CHANNEL, AUTH)).toBe(false);
+    expect(await client(await rpc(pool.encodeErrorResult('InvalidSignature', []))).attributeHeldWouldPay(signer.address, CHANNELS, CHANNEL, AUTH)).toBe(false);
+    expect(await client(await rpc(null)).attributeHeldWouldPay(signer.address, CHANNELS, CHANNEL, AUTH)).toBe(true);
+  });
+
+  it('simulates the tail from the operator key it is given, and refuses for any other', async () => {
+    calls.length = 0;
+    await client(await rpc(null)).attributeHeldWouldPay(signer.address, CHANNELS, CHANNEL, AUTH);
+    expect(calls.at(-1)?.from?.toLowerCase()).toBe(signer.address.toLowerCase());
+    await expect(client(await rpc(pool.encodeErrorResult('NotOperator', []))).attributeHeldWouldPay(signer.address, CHANNELS, CHANNEL, AUTH))
+      .rejects.toBeInstanceOf(NotPoolOperatorError);
   });
 });

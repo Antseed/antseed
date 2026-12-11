@@ -44,6 +44,7 @@ export const COLONY_POOL_ABI = [
   'error HeldStillClaimable(uint256 releaseAt)',
   'error NothingToClaim()',
   'error InvalidSignature()',
+  'error NotOperator()',
 ] as const;
 
 const POOL_ERRORS = new Interface(COLONY_POOL_ABI);
@@ -62,6 +63,14 @@ function poolRevert(err: unknown): { name: string; args: readonly unknown[] } | 
     }
   }
   return null;
+}
+
+/** `attributeHeld` refused the sender: only the pool's operators pay worker tails from held funds. */
+export class NotPoolOperatorError extends Error {
+  constructor(readonly sender: string) {
+    super(`${sender} is not an operator of the colony pool`);
+    this.name = 'NotPoolOperatorError';
+  }
 }
 
 /** A buyer-signed SpendingAuth whose metadata may carry a worker tail. */
@@ -181,8 +190,9 @@ export class ColonyPoolClient extends BaseEvmClient {
 
   /**
    * When `releaseHeld` may give what `channelId` (current Channels contract)
-   * holds to the remainder recipient, unix seconds; until then `attributeHeld`
-   * can claim it. 0 while the channel is open or its end was not seen yet.
+   * holds to the remainder recipient, unix seconds; until then the pool's
+   * operator can pay worker tails from it (`attributeHeld`). 0 while the
+   * channel is open or its end was not seen yet.
    */
   async heldReleaseAt(channelId: string): Promise<bigint> {
     return this.read().getFunction('heldReleaseAt')(channelId) as Promise<bigint>;
@@ -205,17 +215,21 @@ export class ColonyPoolClient extends BaseEvmClient {
   }
 
   /**
-   * Whether `attributeHeldFrom` with `auth` would credit a worker now: false
-   * when its tail pays nothing more from what the channel holds, or it is
-   * not the buyer's. Read by simulating it.
+   * Whether `attributeHeldFrom` with `auth`, sent from `from`, would credit a
+   * worker now: false when its tail pays nothing more from what the channel
+   * holds, or it is not the buyer's. Read by simulating it. Throws
+   * `NotPoolOperatorError` when `from` is not one of the pool's operators.
    */
-  async attributeHeldWouldPay(channelsAddress: string, channelId: string, auth: PoolTailAuth): Promise<boolean> {
+  async attributeHeldWouldPay(from: string, channelsAddress: string, channelId: string, auth: PoolTailAuth): Promise<boolean> {
     try {
-      await this.read().getFunction('attributeHeldFrom').staticCall(channelsAddress, channelId, auth.cumulativeAmount, auth.metadata, auth.signature);
+      await this.read().getFunction('attributeHeldFrom').staticCall(
+        channelsAddress, channelId, auth.cumulativeAmount, auth.metadata, auth.signature, { from },
+      );
       return true;
     } catch (err) {
       const name = poolRevert(err)?.name;
       if (name === 'NothingToClaim' || name === 'InvalidSignature') return false;
+      if (name === 'NotOperator') throw new NotPoolOperatorError(from);
       throw err;
     }
   }
@@ -270,14 +284,20 @@ export class ColonyPoolClient extends BaseEvmClient {
 
   /**
    * Pay the worker tail of the buyer-signed `auth` from what the channel
-   * holds (anyone may call): while it is open, and for the held claim window
-   * after it ended. Reverts `NothingToClaim` when the tail pays nothing more.
+   * holds: while it is open, and for the held claim window after it ended.
+   * `signer` must be one of the pool's operators (`NotPoolOperatorError`
+   * otherwise). Reverts `NothingToClaim` when the tail pays nothing more.
    */
   async attributeHeldFrom(signer: AbstractSigner, channelsAddress: string, channelId: string, auth: PoolTailAuth): Promise<string> {
-    return this._execWrite(
-      signer, COLONY_POOL_ABI, 'attributeHeldFrom',
-      channelsAddress, channelId, auth.cumulativeAmount, auth.metadata, auth.signature,
-    );
+    try {
+      return await this._execWrite(
+        signer, COLONY_POOL_ABI, 'attributeHeldFrom',
+        channelsAddress, channelId, auth.cumulativeAmount, auth.metadata, auth.signature,
+      );
+    } catch (err) {
+      if (poolRevert(err)?.name === 'NotOperator') throw new NotPoolOperatorError(await signer.getAddress());
+      throw err;
+    }
   }
 
   /**
