@@ -106,5 +106,6 @@ export {
   dataServiceRoute,
   dataServiceDelivered,
   withDataService,
+  dataServicePath,
   type DataServiceRoute,
 } from './data-service.js';

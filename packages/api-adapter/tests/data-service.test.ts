@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import { detectRequestServiceApiProtocol, selectTargetProtocolForRequest } from '../src/detect.js';
-import { dataServiceDelivered, dataServiceRoute, isDataRelayRefusal, withDataService } from '../src/data-service.js';
+import { dataServiceDelivered, dataServicePath, dataServiceRoute, isDataRelayRefusal, withDataService } from '../src/data-service.js';
 import { requestService } from '../src/native-video.js';
 
 const body = (value: unknown) => new TextEncoder().encode(JSON.stringify(value));
@@ -20,9 +20,9 @@ describe('data service requests', () => {
 
   it('names the service in the path and keeps the API path unchanged', () => {
     expect(dataServiceRoute({ path: '/v1/data/flights/api/v1/search?limit=5' }))
-      .toEqual({ protocol: 'http-402', service: 'flights', operationPath: '/api/v1/search?limit=5' });
+      .toEqual({ protocol: 'http-402', service: 'flights', operationPath: '/api/v1/search?limit=5', remainder: '/api/v1/search?limit=5' });
     expect(dataServiceRoute({ path: '/v1/data/chain%20state/blocks/latest' }))
-      .toEqual({ protocol: 'http-402', service: 'chain state', operationPath: '/blocks/latest' });
+      .toEqual({ protocol: 'http-402', service: 'chain state', operationPath: '/blocks/latest', remainder: '/blocks/latest' });
     expect(dataServiceRoute({ path: '/v1/data/' })).toBeNull();
     expect(dataServiceRoute({ path: '/v1/data/%E0%A4%A/x' })).toBeNull();
     expect(dataServiceRoute({ path: '/v1/chat/completions' })).toBeNull();
@@ -33,6 +33,17 @@ describe('data service requests', () => {
     expect(dataServiceRoute({ path: '/v1/data/flights/' })?.operationPath).toBe('/');
     expect(dataServiceRoute({ path: '/v1/data/flights?q=1' })?.operationPath).toBe('/?q=1');
     expect(dataServiceRoute({ path: '/v1/data/flights/openapi.json' })?.operationPath).toBe('/openapi.json');
+  });
+
+  it('formats a parsed route with another service, keeping a bare service, a trailing slash and a query apart', () => {
+    for (const [path, expected] of [
+      ['/v1/data/flights', '/v1/data/air%20fares'],
+      ['/v1/data/flights/', '/v1/data/air%20fares/'],
+      ['/v1/data/flights?q=1', '/v1/data/air%20fares?q=1'],
+      ['/v1/data/0xabc%40flights/orders/1', '/v1/data/air%20fares/orders/1'],
+    ] as const) {
+      expect(dataServicePath(dataServiceRoute({ path })!, 'air fares')).toBe(expected);
+    }
   });
 
   it('reads the requested service from the path, ignoring any model in the body', () => {

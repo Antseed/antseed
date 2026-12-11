@@ -58,6 +58,11 @@ export interface DataServiceRoute {
   service: string;
   /** The API's own path and query, as sent after the service. Starts with `/`. */
   operationPath: string;
+  /**
+   * Everything after the service exactly as sent: empty for a bare service, so a bare service, a
+   * trailing slash and a query right after the service stay apart (`dataServicePath`).
+   */
+  remainder: string;
 }
 
 /**
@@ -85,14 +90,18 @@ export function dataServiceRoute(request: Pick<SerializedHttpRequest, 'path'>): 
   const parsed = parseDataServicePath(request.path);
   if (!parsed) return null;
   const operationPath = parsed.remainder.startsWith('/') ? parsed.remainder : `/${parsed.remainder}`;
-  return { protocol: 'http-402', service: parsed.service, operationPath };
+  return { protocol: 'http-402', service: parsed.service, operationPath, remainder: parsed.remainder };
+}
+
+/** A parsed data route's path with `service` named in it, and the API's path and query as sent. */
+export function dataServicePath(route: Pick<DataServiceRoute, 'remainder'>, service: string): string {
+  return `${DATA_SERVICE_PATH_PREFIX}${encodeURIComponent(service)}${route.remainder}`;
 }
 
 /** The same request with another service named in its path; null when it is not a data request. */
 export function withDataService<T extends Pick<SerializedHttpRequest, 'path'>>(request: T, service: string): T | null {
-  const parsed = parseDataServicePath(request.path);
-  if (!parsed) return null;
-  return { ...request, path: `${DATA_SERVICE_PATH_PREFIX}${encodeURIComponent(service)}${parsed.remainder}` };
+  const route = dataServiceRoute(request);
+  return route ? { ...request, path: dataServicePath(route, service) } : null;
 }
 
 /**
