@@ -213,16 +213,23 @@ export class LocalRouter implements Router {
     return this._maxPriceRejection(offer, this._resolveBuyerMaxPrice(provider, requestedService));
   }
 
+  /** The provider a request names, lowercased, or null when it names none. */
+  private _requestedProviderName(req: SerializedHttpRequest): string | null {
+    return Object.entries(req.headers).find(([name]) => name.toLowerCase() === 'x-antseed-provider')?.[1]?.trim().toLowerCase() || null;
+  }
+
   private _namedProvider(req: SerializedHttpRequest, peer: PeerInfo): string | null {
-    const named = Object.entries(req.headers).find(([name]) => name.toLowerCase() === 'x-antseed-provider')?.[1]?.trim().toLowerCase();
+    const named = this._requestedProviderName(req);
     if (!named) return null;
     return peer.providers.map((provider) => provider.trim()).find((provider) => provider.toLowerCase() === named) ?? null;
   }
 
   /**
-   * The provider a data call goes through on this peer: the one it names, when the peer announces
-   * it, only if that provider serves the service on the data protocol; otherwise one chosen as for
-   * any call (`automatic` skips a failing service).
+   * The provider a data call goes through on this peer. A call that names one goes through it only
+   * when the peer announces it and it serves the service on the data protocol: never through
+   * another, which may be another API or account. A call that names none goes through the one the
+   * seller picks: its first provider serving the service on that protocol whose health check is not
+   * failing (`automatic` skips the peer when all are failing), so it is priced as it will be served.
    */
   private _dataProviderForPeer(
     req: SerializedHttpRequest,
@@ -231,11 +238,17 @@ export class LocalRouter implements Router {
     protocol: ServiceApiProtocol,
     automatic: boolean,
   ): string | null {
-    const named = this._namedProvider(req, peer);
-    if (!named) return this._selectProviderForPeer(peer, requestedService, { protocol, automatic });
-    const serves = requestedService !== null
-      && Boolean(peer.providerServiceApiProtocols?.[named]?.services?.[requestedService]?.includes(protocol));
-    return serves ? named : null;
+    if (requestedService === null) return null;
+    const serves = (provider: string): boolean =>
+      Boolean(peer.providerServiceApiProtocols?.[provider]?.services?.[requestedService]?.includes(protocol));
+    if (this._requestedProviderName(req) !== null) {
+      const named = this._namedProvider(req, peer);
+      return named !== null && serves(named) ? named : null;
+    }
+    const serving = peer.providers.map((provider) => provider.trim()).filter(serves);
+    const healthy = serving.find((provider) =>
+      !isServiceHealthFailing(providerServiceHealthFor(peer.providerServiceHealth, provider, requestedService)));
+    return healthy ?? (automatic ? null : serving[0] ?? null);
   }
 
   private _effectiveReputation(p: PeerInfo): number {
