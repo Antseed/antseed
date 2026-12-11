@@ -9,7 +9,7 @@
 #                                                          notices, as a release archive holds them) in place
 #                                                          of the pinned release: development builds only
 #   SIGN_LATER=1                                           stop before signing: scripts/sign-app.sh signs the
-#                                                          app in a later step (CI builds before it gets keys)
+#                                                          app later (releases sign on a separate runner)
 #
 # The version comes from ../VERSION; BUILD_NUMBER (default: the commit count) is CFBundleVersion.
 #

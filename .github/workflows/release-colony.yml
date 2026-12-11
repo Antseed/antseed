@@ -9,14 +9,19 @@ name: Release Antseed Colony
 #
 # Triggers:
 #   - Push of a `colony-v*` tag (must match apps/mac-worker/VERSION).
-#   - Manual dispatch from the Actions tab on main; dry_run builds without publishing.
+#   - Manual dispatch from the Actions tab on main; dry_run builds and signs without publishing.
 # Branch and pull request builds are unsigned (mac-worker.yml).
 #
-# Credentials: the signing job runs in the `release-signing` protected environment (its deployment
-# ref policy allows main and the release tags). It builds everything first (pnpm install, the
-# payments page, swift build and the app bundle) and imports the signing keys only after that, for
-# the steps that sign, notarize and sign the update. Only the publish job, which runs no repository
-# code, can write releases.
+# Jobs, each on its own fresh runner:
+#   - build: runs all repository and dependency code (pnpm install, the payments page, swift build,
+#     the app bundle) with no secrets and no environment, and uploads the unsigned app with a manifest.
+#   - sign (`release-signing` environment, whose deployment ref policy allows main and colony-v* tags):
+#     never runs code from the build. It checks the artifact against the manifest, checks every bundled
+#     binary that is not built from source against the pinned upstream release (TensorFold, Sparkle), then
+#     signs, notarizes and signs the update with system tools, Sparkle's pinned sign_update and
+#     scripts/sign-app.sh from a sparse checkout of this commit.
+#   - publish, latest: write the releases from the signed files, checking their hashes; they run no
+#     repository code.
 #
 # Secrets (shared with release-desktop.yml): MAC_CSC_LINK, MAC_CSC_KEY_PASSWORD,
 # APPLE_API_KEY_P8, APPLE_API_KEY_ID, APPLE_API_ISSUER.
@@ -32,7 +37,7 @@ on:
   workflow_dispatch:
     inputs:
       dry_run:
-        description: 'Build only, do not publish a GitHub release'
+        description: 'Build and sign only, do not publish a GitHub release'
         type: boolean
         default: true
   push:
@@ -52,12 +57,11 @@ env:
   pnpm_config_pm_on_fail: error
 
 jobs:
-  mac:
-    name: Build, sign and notarize
+  version:
+    name: Read version
     if: github.ref_type == 'tag' || github.ref == 'refs/heads/main'
-    runs-on: macos-15
-    timeout-minutes: 60
-    environment: release-signing
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
     outputs:
       version: ${{ steps.version.outputs.version }}
       build: ${{ steps.version.outputs.build }}
@@ -65,6 +69,8 @@ jobs:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
           persist-credentials: false
+          sparse-checkout: apps/mac-worker/VERSION
+          sparse-checkout-cone-mode: false
 
       - name: Read version
         id: version
@@ -87,7 +93,16 @@ jobs:
             echo "build=${build}"
           } >> "$GITHUB_OUTPUT"
 
-      # Everything that runs repository or dependency code happens here, before any key is on the machine.
+  build:
+    name: Build (unsigned)
+    needs: version
+    runs-on: macos-15
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+
       - uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6.1.1
         with:
           version: 12.26.0
@@ -102,14 +117,141 @@ jobs:
           pnpm install --frozen-lockfile
           pnpm --filter @antseed/payments run build:web
 
-      - name: Build the app (not signed yet)
+      - name: Build the app (not signed)
         working-directory: apps/mac-worker
         env:
           REQUIRE_PAY_PAGE: '1'
           UPDATES: '1'
-          BUILD_NUMBER: ${{ steps.version.outputs.build }}
+          BUILD_NUMBER: ${{ needs.version.outputs.build }}
           SIGN_LATER: '1'
         run: scripts/build-app.sh
+
+      # The manifest: the archive's hash, then every Mach-O file in the app with its hash.
+      - name: Pack the app with its manifest
+        working-directory: apps/mac-worker/build
+        run: |
+          set -euo pipefail
+          mkdir -p unsigned
+          COPYFILE_DISABLE=1 tar --no-xattrs --no-acls --no-fflags -czf unsigned/colony-unsigned.tar.gz "Antseed Colony.app"
+          (cd unsigned && shasum -a 256 colony-unsigned.tar.gz) > unsigned/manifest.txt
+          find "Antseed Colony.app" -type f -print0 | LC_ALL=C sort -z | while IFS= read -r -d '' f; do
+            if file -b "$f" | grep -q '^Mach-O'; then shasum -a 256 "$f"; fi
+          done >> unsigned/manifest.txt
+          cat unsigned/manifest.txt
+
+      - name: Upload the unsigned app
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: colony-unsigned-${{ needs.version.outputs.version }}
+          path: |
+            apps/mac-worker/build/unsigned/colony-unsigned.tar.gz
+            apps/mac-worker/build/unsigned/manifest.txt
+          if-no-files-found: error
+          retention-days: 7
+
+  sign:
+    name: Sign and notarize
+    needs: [version, build]
+    runs-on: macos-15
+    timeout-minutes: 60
+    environment: release-signing
+    outputs:
+      dmg_sha256: ${{ steps.hashes.outputs.dmg }}
+      appcast_sha256: ${{ steps.hashes.outputs.appcast }}
+    env:
+      VERSION: ${{ needs.version.outputs.version }}
+      BUILD_NUMBER: ${{ needs.version.outputs.build }}
+      COLONY_APP: apps/mac-worker/build/Antseed Colony.app
+    steps:
+      # Only data and the signing script from this commit (the commit the environment approved): nothing
+      # the build ran, and no dependencies.
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+          sparse-checkout: |
+            apps/mac-worker/VERSION
+            apps/mac-worker/scripts/build-app.sh
+            apps/mac-worker/scripts/sign-app.sh
+          sparse-checkout-cone-mode: false
+
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: colony-unsigned-${{ needs.version.outputs.version }}
+          path: ${{ runner.temp }}/unsigned
+
+      # Sparkle 2.10.1's Swift Package Manager archive: the hash is the one Sparkle's Package.swift pins
+      # for the framework the build bundled. Its sign_update is handed the update signing key.
+      - name: Fetch the pinned upstream releases
+        run: |
+          set -euo pipefail
+          pin() { sed -nE "s|^$1=([A-Za-z0-9.]+)\$|\1|p" apps/mac-worker/scripts/build-app.sh; }
+          tf_version=$(pin TENSORFOLD_VERSION)
+          tf_sha=$(pin TENSORFOLD_SHA256)
+          if ! [[ "$tf_version" =~ ^[0-9.]+$ && "$tf_sha" =~ ^[0-9a-f]{64}$ ]]; then
+            echo "No TensorFold pin in build-app.sh" >&2
+            exit 1
+          fi
+          up="$RUNNER_TEMP/upstream"
+          mkdir -p "$up/tensorfold" "$up/sparkle"
+          tf="tensorfold-${tf_version}-macos-arm64"
+          curl -fsSL --retry 3 -o "$up/$tf.tar.gz" "https://github.com/ashhart/TensorFold/releases/download/v${tf_version}/$tf.tar.gz"
+          shasum -a 256 -c <<<"${tf_sha}  $up/$tf.tar.gz"
+          tar -xzf "$up/$tf.tar.gz" -C "$up/tensorfold" --strip-components 1 "$tf/bin" "$tf/lib"
+          curl -fsSL --retry 3 -o "$up/sparkle.zip" https://github.com/sparkle-project/Sparkle/releases/download/2.10.1/Sparkle-for-Swift-Package-Manager.zip
+          shasum -a 256 -c <<<"4c2e48a3e50ebcc2c88a58a4c7264a1a99c3c31857ce754357afb9cdb323022a  $up/sparkle.zip"
+          ditto -x -k "$up/sparkle.zip" "$up/sparkle"
+
+      # The build job is untrusted: check the archive against its manifest, unpack it without paths or links
+      # that leave the folder, and accept no bundled code but the app's own executable and files identical
+      # to the pinned upstream releases.
+      - name: Check the unsigned app
+        run: |
+          set -euo pipefail
+          in="$RUNNER_TEMP/unsigned"
+          up="$RUNNER_TEMP/upstream"
+          read -r archive_sha archive_name < "$in/manifest.txt"
+          if [ "$archive_name" != "colony-unsigned.tar.gz" ]; then echo "Unexpected manifest" >&2; exit 1; fi
+          shasum -a 256 -c <<<"${archive_sha}  $in/colony-unsigned.tar.gz"
+          mkdir -p apps/mac-worker/build
+          # bsdtar refuses absolute paths, .. and writes through links unless given -P.
+          tar -xzf "$in/colony-unsigned.tar.gz" -C apps/mac-worker/build --no-same-owner --no-xattrs --no-acls --no-fflags
+          if [ "$(ls -A apps/mac-worker/build)" != "Antseed Colony.app" ]; then echo "The archive holds more than the app" >&2; exit 1; fi
+
+          # Every Mach-O file, hashed, exactly as the manifest lists them.
+          (cd apps/mac-worker/build && find "Antseed Colony.app" -type f -print0 | LC_ALL=C sort -z | while IFS= read -r -d '' f; do
+            if file -b "$f" | grep -q '^Mach-O'; then shasum -a 256 "$f"; fi
+          done) > "$RUNNER_TEMP/macho.txt"
+          diff <(tail -n +2 "$in/manifest.txt") "$RUNNER_TEMP/macho.txt"
+
+          # Files and links under a folder, with hashes and link targets.
+          listing() { (cd "$1" && find . \( -type f -o -type l \) | LC_ALL=C sort | while IFS= read -r p; do
+            if [ -L "$p" ]; then echo "link $p $(readlink "$p")"; else echo "file $p $(shasum -a 256 < "$p" | cut -d' ' -f1)"; fi
+          done); }
+          want() { if [ -z "$3" ] || [ "$2" != "$3" ]; then echo "$1 is '$2', expected '$3'" >&2; exit 1; fi; }
+          sparkle="$COLONY_APP/Contents/Frameworks/Sparkle.framework"
+          engine="$COLONY_APP/Contents/Helpers/tensorfold"
+          diff <(listing "$up/sparkle/Sparkle.xcframework/macos-arm64_x86_64/Sparkle.framework") <(listing "$sparkle")
+          diff <(listing "$up/tensorfold") <(listing "$engine")
+          want Contents/Frameworks "$(ls -A "$COLONY_APP/Contents/Frameworks")" Sparkle.framework
+          want Contents/Helpers "$(ls -A "$COLONY_APP/Contents/Helpers")" tensorfold
+          # Links only inside Sparkle (checked above), nothing but files and folders, and no code besides
+          # the app's executable, Sparkle and the engine.
+          odd=$(find "$COLONY_APP" \( -type l ! -path "$sparkle/*" \) -o \( ! -type f ! -type d ! -type l \))
+          if [ -n "$odd" ]; then echo "Unexpected links or special files: $odd" >&2; exit 1; fi
+          stray=$(cut -c67- "$RUNNER_TEMP/macho.txt" | grep -v -e '^Antseed Colony.app/Contents/Frameworks/Sparkle.framework/' \
+            -e '^Antseed Colony.app/Contents/Helpers/tensorfold/' -e '^Antseed Colony.app/Contents/MacOS/AntseedMacWorker$' || true)
+          if [ -n "$stray" ]; then echo "Unexpected code: $stray" >&2; exit 1; fi
+
+          # The identity, version and update key the app ships with.
+          pin() { sed -nE "s|^$1=([A-Za-z0-9+/=:._-]+)\$|\1|p" apps/mac-worker/scripts/build-app.sh; }
+          plist() { /usr/libexec/PlistBuddy -c "Print :$1" "$COLONY_APP/Contents/Info.plist"; }
+          want CFBundleIdentifier "$(plist CFBundleIdentifier)" com.antseed.colony
+          want CFBundleExecutable "$(plist CFBundleExecutable)" AntseedMacWorker
+          want CFBundleShortVersionString "$(plist CFBundleShortVersionString)" "$VERSION"
+          want CFBundleVersion "$(plist CFBundleVersion)" "$BUILD_NUMBER"
+          want SUPublicEDKey "$(plist SUPublicEDKey)" "$(pin SPARKLE_PUBLIC_KEY)"
+          want SUFeedURL "$(plist SUFeedURL)" "$(pin SPARKLE_FEED)"
+          echo "The unsigned app matches its manifest and the pinned upstream releases"
 
       - name: Import signing certificate
         env:
@@ -148,35 +290,25 @@ jobs:
           fi
 
       - name: Sign and notarize
-        working-directory: apps/mac-worker
         env:
           NOTARY_KEY_ID: ${{ secrets.APPLE_API_KEY_ID }}
           NOTARY_ISSUER: ${{ secrets.APPLE_API_ISSUER }}
           DMG: '1'
-        run: scripts/sign-app.sh
+        run: apps/mac-worker/scripts/sign-app.sh
 
       - name: Sign the update and write the appcast
         if: github.ref_type == 'tag' || (github.event_name == 'workflow_dispatch' && inputs.dry_run == false)
         env:
           SPARKLE_ED_PRIVATE_KEY: ${{ secrets.SPARKLE_ED_PRIVATE_KEY }}
-          GH_TOKEN: ${{ github.token }}
-          VERSION: ${{ steps.version.outputs.version }}
-          BUILD_NUMBER: ${{ steps.version.outputs.build }}
         run: |
           set -euo pipefail
           if [ -z "$SPARKLE_ED_PRIVATE_KEY" ]; then echo "SPARKLE_ED_PRIVATE_KEY is not set: installed apps could not update" >&2; exit 1; fi
-          tools="$RUNNER_TEMP/sparkle"
-          mkdir -p "$tools"
-          gh release download 2.10.1 --repo sparkle-project/Sparkle --pattern 'Sparkle-2.10.1.tar.xz' --dir "$tools"
-          # The tool is handed the update signing key: run only the archive this workflow pinned.
-          shasum -a 256 -c <<<"1a856d2a9edb8e628de88121d7be04cf0e2167f8641650b78fca00b14244cf27  $tools/Sparkle-2.10.1.tar.xz"
-          tar -xf "$tools/Sparkle-2.10.1.tar.xz" -C "$tools" ./bin/sign_update
           key="$RUNNER_TEMP/signing/sparkle.key"
           mkdir -p "$RUNNER_TEMP/signing"
           printf '%s' "$SPARKLE_ED_PRIVATE_KEY" > "$key"
           chmod 600 "$key"
           dmg="apps/mac-worker/build/Antseed-Colony-${VERSION}.dmg"
-          attributes=$("$tools/bin/sign_update" "$dmg" --ed-key-file "$key")
+          attributes=$("$RUNNER_TEMP/upstream/sparkle/bin/sign_update" "$dmg" --ed-key-file "$key")
           rm -f "$key"
           cat > apps/mac-worker/build/appcast.xml <<XML
           <?xml version="1.0" encoding="utf-8"?>
@@ -203,24 +335,32 @@ jobs:
           rm -rf "$RUNNER_TEMP/signing"
 
       - name: Check Gatekeeper accepts it
-        working-directory: apps/mac-worker
         run: |
           set -euo pipefail
-          spctl --assess --type execute --verbose "build/Antseed Colony.app"
-          spctl --assess --type open --context context:primary-signature --verbose "build/Antseed-Colony-${{ steps.version.outputs.version }}.dmg"
+          spctl --assess --type execute --verbose "$COLONY_APP"
+          spctl --assess --type open --context context:primary-signature --verbose "apps/mac-worker/build/Antseed-Colony-${VERSION}.dmg"
+
+      # The publish jobs check the files they download against these.
+      - name: Hash the signed files
+        id: hashes
+        working-directory: apps/mac-worker/build
+        run: |
+          set -euo pipefail
+          echo "dmg=$(shasum -a 256 "Antseed-Colony-${VERSION}.dmg" | cut -d' ' -f1)" >> "$GITHUB_OUTPUT"
+          if [ -f appcast.xml ]; then echo "appcast=$(shasum -a 256 appcast.xml | cut -d' ' -f1)" >> "$GITHUB_OUTPUT"; fi
 
       - name: Upload the DMG as a workflow artifact
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
-          name: antseed-colony-${{ steps.version.outputs.version }}
+          name: antseed-colony-${{ needs.version.outputs.version }}
           path: |
-            apps/mac-worker/build/Antseed-Colony-${{ steps.version.outputs.version }}.dmg
+            apps/mac-worker/build/Antseed-Colony-${{ needs.version.outputs.version }}.dmg
             apps/mac-worker/build/appcast.xml
           if-no-files-found: error
 
   publish:
     name: Publish GitHub release
-    needs: mac
+    needs: [version, sign]
     if: github.ref_type == 'tag' || (github.event_name == 'workflow_dispatch' && inputs.dry_run == false)
     runs-on: ubuntu-latest
     timeout-minutes: 15
@@ -229,18 +369,20 @@ jobs:
     steps:
       - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
         with:
-          name: antseed-colony-${{ needs.mac.outputs.version }}
+          name: antseed-colony-${{ needs.version.outputs.version }}
           path: build
 
       - name: Publish the release
         env:
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
-          VERSION: ${{ needs.mac.outputs.version }}
+          VERSION: ${{ needs.version.outputs.version }}
+          DMG_SHA256: ${{ needs.sign.outputs.dmg_sha256 }}
         run: |
           set -euo pipefail
           tag="colony-v${VERSION}"
           dmg="build/Antseed-Colony-${VERSION}.dmg"
+          shasum -a 256 -c <<<"${DMG_SHA256}  $dmg"
           notes="Antseed Colony ${VERSION}: serve a colony pool's encrypted requests on a local model and earn from them. Apple silicon, macOS 14 or later. Signed with Developer ID and notarized. Guide: https://antseed.com/docs/local-ai/mac"
           if gh release view "$tag" >/dev/null 2>&1; then
             gh release upload "$tag" "$dmg" --clobber
@@ -250,7 +392,7 @@ jobs:
 
   latest:
     name: Refresh colony-latest
-    needs: [mac, publish]
+    needs: [version, sign, publish]
     runs-on: ubuntu-latest
     timeout-minutes: 15
     permissions:
@@ -263,17 +405,21 @@ jobs:
     steps:
       - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
         with:
-          name: antseed-colony-${{ needs.mac.outputs.version }}
+          name: antseed-colony-${{ needs.version.outputs.version }}
           path: build
 
       - name: Refresh colony-latest unless it already has a newer release
         env:
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
-          VERSION: ${{ needs.mac.outputs.version }}
-          BUILD_NUMBER: ${{ needs.mac.outputs.build }}
+          VERSION: ${{ needs.version.outputs.version }}
+          BUILD_NUMBER: ${{ needs.version.outputs.build }}
+          DMG_SHA256: ${{ needs.sign.outputs.dmg_sha256 }}
+          APPCAST_SHA256: ${{ needs.sign.outputs.appcast_sha256 }}
         run: |
           set -euo pipefail
+          shasum -a 256 -c <<<"${DMG_SHA256}  build/Antseed-Colony-${VERSION}.dmg"
+          shasum -a 256 -c <<<"${APPCAST_SHA256}  build/appcast.xml"
           if gh release download colony-latest --pattern appcast.xml --dir build/current 2>/dev/null; then
             current=$(sed -nE 's|.*<sparkle:version>([0-9]+)</sparkle:version>.*|\1|p' build/current/appcast.xml | head -n1)
             # The same version again (a re-run or rebuild) may republish; an older one may not.

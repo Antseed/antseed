@@ -1,7 +1,8 @@
 #!/bin/bash
 # Signs, notarizes and packages the "Antseed Colony.app" scripts/build-app.sh built. build-app.sh runs it
-# when given SIGN_IDENTITY; CI runs it on its own after building with SIGN_LATER=1, so no build step
-# runs while the signing keys are on the machine.
+# when given SIGN_IDENTITY. Releases (release-colony.yml) build with SIGN_LATER=1 in a job without keys and
+# run this script from a sparse checkout on a fresh runner, after checking the unsigned app: it must run only
+# system tools, never code from the build or from dependencies.
 #
 #   SIGN_IDENTITY="Developer ID Application: … (TEAMID)"  sign with the hardened runtime (no debugger, no injection)
 #   PROVISIONING_PROFILE=path/to/profile.provisionprofile  embed it and the keychain entitlement that binds the
@@ -25,6 +26,7 @@ BUILD_NUMBER=$(/usr/libexec/PlistBuddy -c 'Print :CFBundleVersion' "$APP/Content
 TEAM=$(sed -E 's/.*\(([A-Z0-9]{10})\)$/\1/' <<<"$SIGN_IDENTITY")
 ENTITLEMENTS=$(mktemp)
 if [ -n "${PROVISIONING_PROFILE:-}" ]; then
+  rm -f "$APP/Contents/embedded.provisionprofile"
   cp "$PROVISIONING_PROFILE" "$APP/Contents/embedded.provisionprofile"
   cat > "$ENTITLEMENTS" <<PLIST
 <?xml version="1.0" encoding="UTF-8"?>
