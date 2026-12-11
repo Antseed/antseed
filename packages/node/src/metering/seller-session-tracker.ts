@@ -266,7 +266,7 @@ export class SellerSessionTracker {
         perRequestCostUsdc !== undefined ? Number(perRequestCostUsdc) / 10_000 : undefined,
       );
       try {
-        metering.insertReceipt(receipt);
+        metering.insertReceipt(receipt, { chargeUsdc: perRequestCostUsdc });
         session.totalCostCents += receipt.costCents;
       } catch (err) {
         debugWarn(`[SessionTracker] Failed to record usage receipt: ${err instanceof Error ? err.message : err}`);

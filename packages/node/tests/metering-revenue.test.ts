@@ -74,6 +74,36 @@ describe('seller revenue from metering', () => {
     metering.close();
   });
 
+  it('sums a call billed per request at its exact charge, not its receipt\'s rounded cents', async () => {
+    const metering = storage();
+    const t = tracker(metering);
+    // Two data calls at $0.005 (5,000 USDC base units) each: a cent in all. Each receipt rounds
+    // its half cent, so revenue read off the receipts would be 0 or 2 cents.
+    for (let i = 0; i < 2; i++) {
+      await t.recordMetering({
+        buyerPeerId: 'buyer',
+        providerName: 'flights',
+        pricing: { inputUsdPerMillion: 0, outputUsdPerMillion: 0 },
+        request: { requestId: `d-${i}`, method: 'GET', path: '/v1/data/flights/orders', headers: {}, body: new Uint8Array() },
+        statusCode: 200,
+        latencyMs: 10,
+        inputBytes: 0,
+        outputBytes: 0,
+        responseBody: new Uint8Array(),
+        perRequestCostUsdc: 5_000n,
+        streamed: false,
+      });
+    }
+    t.clearTimers();
+
+    expect(metering.getReceiptsByTimeRange(0, Number.MAX_SAFE_INTEGER).every((receipt) => receipt.tokens.totalTokens === 0)).toBe(true);
+    expect(metering.getRevenueCents(0, Number.MAX_SAFE_INTEGER)).toBeCloseTo(1, 9);
+    const chunk = metering.summarizeReceiptsAfter(0, 100);
+    expect(chunk.days.reduce((sum, day) => sum + day.revenueCents, 0)).toBeCloseTo(1, 9);
+    for (const row of metering.listEventsPage({ limit: 10 }).rows) expect(row.revenue_cents).toBeCloseTo(0.5, 9);
+    metering.close();
+  });
+
   it('keeps a request without a receipt at null and an empty range at 0', () => {
     const metering = storage();
     metering.insertEvent({
