@@ -1289,14 +1289,13 @@ export class SellerRequestHandler {
           const dataCall = dataRoute !== null;
           dataRefusal = dataResult?.kind === 'refusal';
           if (dataCall && !dataRefusal) response = { ...response, headers: markDataProviderResponse(response.headers) };
-          const upstreamError = statusCode >= 400 ? new TextDecoder().decode(upstreamBody.slice(0, 2_000)) : '';
+          // A data API's error text is its own business: never read as the account's credit, never logged.
+          const upstreamError = !dataCall && statusCode >= 400 ? new TextDecoder().decode(upstreamBody.slice(0, 2_000)) : '';
           // A data API's 4xx says nothing the node can act on about the seller's account or health:
           // its 402 may mean the seller could not pay, or an operation priced above the listed price,
           // which any buyer can call for free. A plugin that cannot pay reports it (checkUpstreamAccount).
           if (!ignoreDataHealthOutcome(dataCall, dataRefusal, statusCode)) {
-            // A data API's error text is its own business: never read as the account's credit, never logged.
-            const healthBody = dataCall ? '' : upstreamError;
-            this._deps.emit('provider:response', { provider, service: requestedModel, statusCode, body: healthBody, billable: videoRoute?.action !== 'retrieve' });
+            this._deps.emit('provider:response', { provider, service: requestedModel, statusCode, body: upstreamError, billable: videoRoute?.action !== 'retrieve' });
           }
           const upstreamStatusCode = statusCode;
           let maskedAs: 'account' | 'blocked' | 'self-health' | null = null;

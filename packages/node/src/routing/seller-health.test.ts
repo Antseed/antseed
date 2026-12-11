@@ -1,6 +1,7 @@
 import { describe, expect, it } from 'vitest';
 import {
   DATA_SERVICE_HEALTH_PREFIX,
+  dataServiceHealthKey,
   SELLER_HEALTH_HALF_LIFE_MS,
   SellerHealthBook,
   adaptiveFirstTokenTimeoutMs,
@@ -150,6 +151,11 @@ describe('seller health', () => {
     const sellers = [seller('a', 1, 3), seller('b', null as unknown as number, null as unknown as number), seller('c', 0.1, 0.3), seller('d', 0, 0)];
     expect(orderAdaptiveRoutes(sellers, (s) => s, book, SHAPE, { now: NOW, spreadTolerance: 0, explorationRate: 0 }).ordered.map((s) => s.peerId[0]))
       .toEqual(['d', 'c', 'a', 'b']);
+  });
+
+  it("names a data service's record by its exact name, in bytes a persisted book still reads", () => {
+    expect(dataServiceHealthKey('flights')).toBe('http-402:flights');
+    expect(dataServiceHealthKey('Flights|x é')).toBe('http-402:%46lights%7cx%20%c3%a9');
   });
 
   it("borrows a seller's record across its models, never between a model and a data API", () => {

@@ -42,7 +42,7 @@ import {
   rankModelRoutes,
   rotateEqualReputationHead,
   SellerHealthBook,
-  DATA_SERVICE_HEALTH_PREFIX,
+  dataServiceHealthKey,
   orderAdaptiveRoutes,
   reportedSuccessPrior,
   adaptiveFirstTokenTimeoutMs,
@@ -369,16 +369,6 @@ const PEER_STATE_PERSIST_INTERVAL_MS = 30_000
 const ZERO_ADDRESS = '0x0000000000000000000000000000000000000000'
 
 
-/**
- * A data service's health key: the protocol, then its exact name with every character but a lowercase
- * letter, digit or `-._~` percent-encoded. The health book lowercases its keys and splits them at `|`, so
- * `Flights` (`%46lights`) and `flights` stay apart, as do a `|` in a name and a model called `flights`.
- */
-function dataServiceHealthKey(service: string): string {
-  const encoded = service.replace(/[^a-z0-9._~-]/gu, (char) =>
-    [...Buffer.from(char, 'utf8')].map((byte) => `%${byte.toString(16).padStart(2, '0')}`).join(''))
-  return `${DATA_SERVICE_HEALTH_PREFIX}${encoded}`
-}
 
 /** Exact USDC decimal string from base units, e.g. 1500000n -> "1.500000". */
 function formatUsdcBaseUnits(amount: bigint): string {
@@ -6381,7 +6371,7 @@ export class BuyerProxy {
     // another seller, the seller's health, and the reply itself.
     const finishBufferedResponse = (
       response: SerializedHttpResponse,
-      { telemetry, latencyMs, sellerMs, modelNotFound, responseFault, isVideo, dataRoute, adaptedNoAnswer, untranslatedClientEmpty }: {
+      { telemetry, latencyMs, sellerMs, modelNotFound, responseFault, isVideo, adaptedNoAnswer, untranslatedClientEmpty }: {
         telemetry: ResponseTelemetry
         latencyMs: number
         /** latencyMs from the answered attempt's send (payment negotiation left out); null when not timed. */
@@ -6390,17 +6380,15 @@ export class BuyerProxy {
         responseFault: ReturnType<typeof responseFaultAttribution>
         isVideo: boolean
         /** A data call's route (the API's own answer, never judged by an inference answer's shape); null for any other. */
-        dataRoute: DataLocationRoute | null
         adaptedNoAnswer?: boolean
         untranslatedClientEmpty?: boolean
       },
     ): PeerDispatchResult => {
-      const isData = dataRoute !== null
-      const responseHeaders = attachAntseedTelemetryHeaders(response.headers, selectedPeer, telemetry, requestForPeer.requestId, latencyMs, dataRoute)
+      const responseHeaders = attachAntseedTelemetryHeaders(response.headers, selectedPeer, telemetry, requestForPeer.requestId, latencyMs, dataLocationRoute)
       // Translated 2xx JSON replies follow the adapter's canonical no-answer verdict
       // (`endedWithoutAnswer`), matching streamed translations; native and non-JSON replies
       // keep the raw emptiness check.
-      const recognizedEmptyAnswer = response.statusCode < 300 && !isVideo && !isData && (
+      const recognizedEmptyAnswer = response.statusCode < 300 && !isVideo && !dataCall && (
         adaptedNoAnswer !== undefined
           ? adaptedNoAnswer
           : isEmptyAnswer(response.headers['content-type'], response.body)
@@ -6415,7 +6403,7 @@ export class BuyerProxy {
         extraAttempt: extraAttempt && responseFault !== 'buyer',
         buyerFault: responseFault === 'buyer',
       })) {
-        return { ...dispatchFailure(response.statusCode, responseHeaders, response.body), modelNotFound, emptyAnswer: retryEmptyAnswer, ...(isData ? { dataCall: true } : {}) }
+        return { ...dispatchFailure(response.statusCode, responseHeaders, response.body), modelNotFound, emptyAnswer: retryEmptyAnswer, ...(dataCall ? { dataCall: true } : {}) }
       }
       if (response.statusCode < 300 && !emptyAutoRoutedAnswer && !isVideo && !isControlPlaneServicesPath(requestForPeer.path)) {
         this._recordSellerSuccess(selectedPeer.peerId, latencyServiceId, { firstTokenMs: sellerMs, outputTokens: telemetry.usage.outputTokens, streamed: false }, dataCall)
@@ -6424,7 +6412,7 @@ export class BuyerProxy {
       res.end(Buffer.from(response.body))
       // A reply with no body is no answer for the client either; it is
       // neither retried nor counted against the seller, as before.
-      const bodiless = !isVideo && !isData && isBodilessCompletion(response.statusCode, response.body, requestForPeer.path)
+      const bodiless = !isVideo && !dataCall && isBodilessCompletion(response.statusCode, response.body, requestForPeer.path)
       if (recognizedEmptyAnswer) return { done: true, outcome: 'empty' }
       return bodiless || untranslatedClientEmpty ? { done: true, outcome: 'incomplete-client-answer', reason: 'empty' } : { done: true, outcome: 'completed' }
     }
@@ -6784,7 +6772,7 @@ export class BuyerProxy {
 
         // Non-streamed response — check if retryable
         return finishBufferedResponse(responseForClient, {
-          telemetry, latencyMs, sellerMs: sellerClock.elapsedAt(finishedAt), modelNotFound, responseFault, isVideo: false, dataRoute: null, adaptedNoAnswer, untranslatedClientEmpty,
+          telemetry, latencyMs, sellerMs: sellerClock.elapsedAt(finishedAt), modelNotFound, responseFault, isVideo: false, adaptedNoAnswer, untranslatedClientEmpty,
         })
       } else {
         const maxVideoCostUsdc = videoRoute?.action === 'create' ? parseUsdcBaseUnits(maxVideoCostHeader) : null
@@ -6862,7 +6850,7 @@ export class BuyerProxy {
         }
 
         return finishBufferedResponse(response, {
-          telemetry, latencyMs, sellerMs: sellerClock.elapsedAt(answeredAt), modelNotFound, responseFault, isVideo: Boolean(videoRoute), dataRoute: dataLocationRoute, adaptedNoAnswer, untranslatedClientEmpty,
+          telemetry, latencyMs, sellerMs: sellerClock.elapsedAt(answeredAt), modelNotFound, responseFault, isVideo: Boolean(videoRoute), adaptedNoAnswer, untranslatedClientEmpty,
         })
       }
     } catch (err) {
