@@ -371,14 +371,16 @@ seal under its response key.
 - The pool marks its own requests (the seller's health probe and its join
   checks) with `"check": true` in the `request` frame, sealed without a buyer
   binding; nothing else sets it, and the seller's provider refuses a buyer
-  request that carries no signed binding to a nonzero channel (`428`
+  request that carries no signed binding to a nonzero channel, or, for a
+  [free service](#free-pools), to the zero channel (`428`
   `{"error":{"code":"channel_binding_required"}}`) before any worker sees it.
   A worker serves a check capped: its decrypted body is limited to 8 KiB (and
   2,048 prompt tokens in the Mac app), `max_tokens` is capped at 16 and checks
   are rate limited per hour, so a pool cannot buy real work with them. It
   refuses a check that carries a buyer binding, and a request without `check`
-  that lacks a valid buyer binding to a nonzero channel, so buyer traffic never
-  reaches the check path or spends its allowance.
+  that lacks a valid buyer binding to a nonzero channel (or to the zero
+  channel, for a model the pool prices at zero: see [Free pools](#free-pools)),
+  so buyer traffic never reaches the check path or spends its allowance.
 - Workers connect to the pool over `wss://`; the reference worker and the Mac
   app accept `ws://` only to a pool on their own machine (`localhost`,
   `127.0.0.0/8`, `[::1]`). Sealing protects prompts and answers, not the
@@ -681,8 +683,9 @@ workers serve requests it never pays for.
   float32, so the pool takes each configured price at the decimal buyers read
   back from that (`announcedPrice`: 0.70000001 becomes 0.7), and seller, worker
   and buyer price every answer the same, to the base unit. A worker
-  serves buyers no service without a price, or at all-zero prices, under
-  which no answer would ever be owed.
+  serves no paid request for a service without a price, or at all-zero
+  prices, under which no answer would ever be owed; at all-zero prices it
+  serves only [free requests](#free-pools).
 - **The worker checks the payment** before decrypting the request: the
   channel's buyer must have signed it for the worker's trusted Channels
   contract and chain, and its amount must be within the channel's on-chain
@@ -833,6 +836,44 @@ workers serve requests it never pays for.
   one a payment pays for none of the worker's answers (each channel gets only
   the unpaid answers above), and until the check completes a request that
   needs the pool's credit is refused with a retryable error.
+
+## Free pools
+
+A pool may sell a service for free: its workers serve it for nothing. The
+operator opts in with `COLONY_POOL_ALLOW_FREE=true`; without it the pool
+refuses to start with a service priced at zero. Prices are per service, so a
+pool can sell some services free and others paid.
+
+- **Buyers** send a free service's request sealed to its workers as usual,
+  signed by the buyer and bound to the zero channel (`0x00…00`), with no
+  `pay`, even when they hold a paid channel with the seller. They need worker
+  encryption (the CLI and desktop buyer have it; the web SDK does not), and
+  they refuse any charge for it.
+- **The seller's provider** routes a free service's request only when it is
+  bound to the zero channel, and a paid service's only when it is bound to a
+  nonzero one (`428` `channel_binding_required` otherwise). No charge is
+  recorded, so no worker is credited.
+- **A worker** serves a request in full (no check caps) only when it carries no
+  `check` flag, its buyer binding's signature recovers to its buyer, its
+  channel is the zero channel, and the pool's `welcome` prices that model, with
+  input, output and cached input all zero. A model the pool declared no price
+  for is not free. It serves each such binding once until `exp`, like any
+  buyer request, so a pool cannot replay it. Free requests stay out of the
+  worker's payment ledger: they share the zero channel, so one buyer's
+  cut-off answers would otherwise refuse everyone's. Nothing is looked up
+  on-chain for them.
+- **The worker's choice.** A pool sets its prices, and announces the same ones
+  to buyers, so only a pool that serves buyers for free sends free requests.
+  The reference worker serves them by default; `--no-serve-free` refuses them
+  and `--free-per-hour <n>` caps them. The Mac app serves them while it shares
+  with that pool, and shows a pool address without a contract as nothing to
+  link or claim.
+
+A free pool needs no pool contract: the seller can be its own address, with
+payments off. Buyers route to it like to any seller, so the routing trust floor
+applies: by default (`minTrustScore` 60) automatic routing skips a seller with
+no stake. Buyers reach an unstaked free pool by pinning it (`peer@model`), or
+the operator stakes its seller.
 
 ## Hardened Macs
 

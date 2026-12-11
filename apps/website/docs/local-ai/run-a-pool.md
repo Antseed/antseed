@@ -38,7 +38,7 @@ antseed config seller add-provider pool --plugin colony-pool
 antseed config seller add-service pool qwen3.5-2b --input 0.05 --output 0.2
 ```
 
-Every service the pool sells needs a price: workers are paid from what buyers pay, so a pool refuses to start with a free service, and workers refuse to serve one.
+Every service the pool sells needs a price: workers are paid from what buyers pay, so a pool refuses to start with a free service unless you opt in (see [Free pools](#free-pools)).
 
 Set the pool's settings as environment variables before `antseed seller start`:
 
@@ -61,6 +61,7 @@ Workers then join with `--pool wss://<your host>:8790`. Serve `wss://` directly 
 | `COLONY_POOL_ID` | `antseed-pool` | Name workers sign into their join message |
 | `COLONY_POOL_RPC_URL` | none | Reads the contract's operator fee (every 10 minutes), so the earnings workers see match what it pays |
 | `COLONY_POOL_WORKER_SHARE_BPS` | `9000` | Only when the seller address is your own: the share of each paid request credited to workers |
+| `COLONY_POOL_ALLOW_FREE` | `false` | Let a service priced at zero be served for free. Its workers earn nothing for it |
 | `COLONY_POOL_ALLOWED_WORKERS` | anyone | Worker addresses allowed to join |
 | `COLONY_POOL_WORKER_PRIORITY` | `1` each | Ranking weights, `0xaddress=weight,…`; `2` doubles a worker's score, `0` never routes to it |
 | `COLONY_POOL_MODELS` | none | The model each service must run, `service=repo@revision`, optionally `#<sha256>` of its files |
@@ -83,6 +84,32 @@ find -L . -type f -print0 | LC_ALL=C sort -z | xargs -0 shasum -a 256 | shasum -
 ```
 
 Both are the worker's own report: they catch a wrong revision or drifting files, not a modified worker.
+
+## Free pools
+
+A pool can serve a service for free, so the Macs in it answer real buyers' encrypted requests for nothing: for a community pool, or to test a pool on the live network before charging. Prices are per service, so one pool can sell some services free and others paid.
+
+A pool that serves only free services needs no pool contract, no chain reads and no payments. Run the seller with its own address as the pool's:
+
+```bash
+antseed config seller add-provider pool --plugin colony-pool
+antseed config seller add-service pool qwen3.5-2b --input 0 --output 0
+
+export COLONY_POOL_ALLOW_FREE=true
+export COLONY_POOL_SELLER_ADDRESS=<your seller's own address>
+export COLONY_POOL_MODELS='qwen3.5-2b=mlx-community/Qwen3.5-2B-MLX-4bit@93760be4f1f69842a46bc13dbdc0f19e291392a3'
+export ANTSEED_ENABLE_SETTLEMENT=false
+antseed seller start
+```
+
+Leave out `COLONY_POOL_RPC_URL` and `payments.sellerContract`: buyers then encrypt to workers certified for your seller's own address. `ANTSEED_ENABLE_SETTLEMENT=false` runs the seller without payments, so it needs no registration or stake to start.
+
+What each side checks:
+
+- **Buyers** send a free service's request encrypted to its workers and signed, bound to no payment channel, and pay nothing for it. They need a buyer that encrypts to workers: the Antseed CLI and desktop app do, the web SDK does not.
+- **Workers** serve a request in full only when the buyer's signature is valid, it is bound to no channel, and the pool's prices for that model, which it sends every worker on joining, are all zero. Each request is served once. A [Node.js worker](/docs/local-ai/worker) can refuse free requests with `--no-serve-free`, or cap them with `--free-per-hour <n>`. Antseed Colony serves them while it shares, and shows the pool as having no contract, with nothing to link or claim.
+
+Buyers reach your pool like any seller, so their trust floor applies: by default, automatic routing skips sellers with a trust score below 60 or none, which an unstaked seller doesn't reach. Until you stake, buyers reach your pool by pinning it, as `<peer id>@qwen3.5-2b`.
 
 ## Ranking and the Workers panel
 
