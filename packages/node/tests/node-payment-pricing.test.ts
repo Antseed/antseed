@@ -3349,13 +3349,23 @@ describe('data service seller payments', () => {
     }));
     await refusedWith('raw-too-large', 'data_response_too_large');
 
-    // The API's headers the answer keeps count toward it: a body under the cap with a long one does not fit.
+    // The API's headers the answer keeps count toward it: a body under the cap with long ones does not fit,
+    // though each header alone is within the codec's field.
     vi.mocked(harness.provider.handleRequest).mockImplementationOnce(async request => ({
       requestId: request.requestId, statusCode: 200,
-      headers: { 'content-type': 'application/json', 'content-disposition': `attachment; filename="${'x'.repeat(128 * 1024)}"` },
+      headers: { 'content-type': `application/json; x="${'x'.repeat(40 * 1024)}"`, 'content-disposition': `attachment; filename="${'x'.repeat(40 * 1024)}"` },
       body: new Uint8Array(MAX_DATA_RESPONSE_BYTES - 64 * 1024),
     }));
     await refusedWith('long-headers', 'data_response_too_large');
+
+    // A header longer than the codec's two-byte length field is refused, however small the answer:
+    // written, its length would wrap and the buyer would read the rest of the frame at the wrong place.
+    vi.mocked(harness.provider.handleRequest).mockImplementationOnce(async request => ({
+      requestId: request.requestId, statusCode: 200,
+      headers: { 'content-type': 'application/json', 'content-disposition': `attachment; filename="${'x'.repeat(0x10000)}"` },
+      body: new TextEncoder().encode('{"flights":[]}'),
+    }));
+    await refusedWith('header-over-field', 'data_response_too_large');
 
     // An answer is measured as the codec writes it: its request id and each header's two lengths
     // count too, so the largest body by its bytes alone is one past the limit.
