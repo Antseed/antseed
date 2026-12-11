@@ -679,6 +679,10 @@ that a channel's buyer is paying for its answers before it serves more of
 them. Otherwise a pool operator could open a real channel as a buyer and have
 workers serve requests it never pays for.
 
+- **Confirmed credit counts.** What a verified pool contract has credited the
+  worker on a channel counts as paid whatever payment a request carries (the
+  buyer signs before the pool picks a worker, so a request can carry an older
+  payment).
 - **The payment travels with the request.** A buyer's request envelope carries
   its latest SpendingAuth on the request's channel as `pay`:
   `{ cumulativeAmount, metadata, signature }` (the decimal amount, the signed
@@ -845,7 +849,9 @@ workers serve requests it never pays for.
   other contract can report credit and held proceeds it never pays, so under
   one a payment pays for none of the worker's answers (each channel gets only
   the unpaid answers above), and until the check completes a request that
-  needs the pool's credit is refused with a retryable error.
+  needs the pool's credit is refused with a retryable error. The code is classified before any credit is read, so an unverified contract
+  (even one without the pool's getters) gets the unpaid answers rather than a
+  retryable refusal.
 
 ## Free pools
 

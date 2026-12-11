@@ -151,7 +151,8 @@ export interface ColonyPoolOptions {
   /** How often workers are pinged; one that misses two pings in a row is disconnected (default 15 s). */
   heartbeatIntervalMs?: number;
   /**
-   * If set, only apps signed by these Apple Developer teams are labelled hardened. The label is the
+   * If set, only workers whose attestation reports one of these Apple Developer teams are labelled
+   * hardened (a self-reported team ID, not proof of who signed the build). The label is the
    * worker's own report, signed with a key it chose, so it is shown, never enforced: only Apple's
    * attestation through the operator's MDM (`requireDeviceAttestation`) gates routing.
    */
