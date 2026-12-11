@@ -46,7 +46,7 @@ import type { BillingRequestFacts } from './unit-billing.js';
 import { evaluateUnitBilling, unitUsageFromReport, validateUnitBillingUsage } from '@antseed/protocol/billing';
 import { isUnitBilledProtocol, nativeVideoUnitUsage } from './unit-billing.js';
 import { buyerFault, faultCodeOf } from './errors.js';
-import type { WorkerUsage } from './worker-e2e.js';
+import type { WorkerPaymentProof, WorkerUsage } from './worker-e2e.js';
 import { WorkerDeliveryTracker, type WorkerDelivery } from './worker-delivery-tracker.js';
 
 /** Default tolerance: accept seller claims up to 1.4x buyer's estimate. */
@@ -712,7 +712,7 @@ export class BuyerPaymentManager {
    * metadata (worker attribution included): a colony-pool request carries it
    * so its worker can check its earlier answers were paid. Null before any.
    */
-  latestSpendingAuth(sellerPeerId: string): { channelId: string; cumulativeAmount: string; metadata: string; signature: string } | null {
+  latestSpendingAuth(sellerPeerId: string): (WorkerPaymentProof & { channelId: string }) | null {
     const session = this.getActiveSession(sellerPeerId);
     if (!session?.latestSpendingAuthSig || !session.latestMetadata) return null;
     return { channelId: session.sessionId, cumulativeAmount: session.authMax, metadata: session.latestMetadata, signature: session.latestSpendingAuthSig };

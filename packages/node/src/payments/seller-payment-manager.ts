@@ -26,7 +26,7 @@ import { peerIdToAddress } from '../types/peer.js';
 import { ChannelStore, CHANNEL_KIND, CHANNEL_ROLE, CHANNEL_STATUS, type EndedChannelNotice, type StoredChannel } from './channel-store.js';
 import { classifyOnChainChannel, matchesChannelParties, type OnChainChannelState } from './channel-session-state.js';
 import { decodeWorkerTail, workerTailProblem } from '@antseed/protocol/worker-attribution';
-import { isContractSignature } from '../colony-pool/worker-payment.js';
+import { isContractSignature, type WorkerPayment } from '../colony-pool/worker-payment.js';
 
 export interface SellerPaymentConfig {
   rpcUrl: string;
@@ -1372,7 +1372,7 @@ export class SellerPaymentManager {
   async admitWorkerPayment(
     buyerPeerId: string,
     channelId: string,
-    pay: { cumulativeAmount: string; metadata: string; signature: string },
+    pay: WorkerPayment,
     paymentMux: PaymentMux,
   ): Promise<string | null> {
     const cumulativeAmount = BigInt(pay.cumulativeAmount);
