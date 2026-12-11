@@ -144,8 +144,10 @@ backed by one API, it:
   answer as is. Antseed's HTTP relay (`HttpRelay` in `@antseed/provider-core`) does this for a data
   call: it calls `<baseUrl><path>` with the query and body as sent (no `pathRewrite`, alias,
   `model` or `service` handling), reads the answer whole up to the frame limit even when it is an
-  event stream, and sends a call other than a `GET`, `HEAD` or `OPTIONS` once, with no retry and
-  no fallback upstream, since it may already have run;
+  event stream, returns a redirect as the answer instead of following it, sends every data call to
+  the first upstream that serves it and never to a fallback upstream (another account, without the
+  records earlier calls made), and sends a call other than a `GET`, `HEAD` or `OPTIONS` once, with
+  no retry, since it may already have run;
 - may refuse a request it would not serve with `Provider.checkRequest`. A refused request opens no
   channel and costs nothing.
 

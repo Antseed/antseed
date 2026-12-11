@@ -15,7 +15,8 @@ const COMPLETIONS_PATH = /^[^?]*\/(?:chat\/)?completions\/?(?:\?|$)/i;
 export interface RelayConfig {
   /**
    * Upstream redirects. Default 'error': following one would resend the buyer's request, prompt
-   * and credentials included, to a destination the seller did not configure.
+   * and credentials included, to a destination the seller did not configure. A data call ignores
+   * it: its redirect is always returned to the buyer (`manual`), with a base-relative Location.
    */
   redirect?: 'error' | 'follow' | 'manual';
   baseUrl: string;
@@ -378,10 +379,12 @@ export class HttpRelay {
       const service = dataCall
         ? serviceAliasKey(dataCall.service)
         : this._upstreams.length > 1 ? serviceOfRequest(request, jsonBody) : '';
-      // A data write may have run once the API has it, whatever came back: it goes to one upstream
-      // and is sent once, never retried or failed over (docs/protocol/data-services.md).
+      // A data write may have run once the API has it, whatever came back: it is sent once, never
+      // retried. Every data call goes to one upstream, the first that serves it in configured order,
+      // and never fails over, whatever is cooling down: another upstream is another account, without
+      // the records the calls before made (docs/protocol/data-services.md). A read may be retried there.
       const sendOnce = dataCall !== null && !REPLAYABLE_DATA_METHODS.has(request.method.toUpperCase());
-      const candidates = sendOnce ? this._candidateUpstreams(service).slice(0, 1) : this._candidateUpstreams(service);
+      const candidates = dataCall ? this._servingUpstreams(service).slice(0, 1) : this._candidateUpstreams(service);
       for (const [position, { upstream, index }] of candidates.entries()) {
         const isLast = position === candidates.length - 1;
         let attempt: UpstreamAttempt | undefined;
@@ -440,11 +443,16 @@ export class HttpRelay {
     return `Service "${service}" is not in the allowed list`;
   }
 
-  /** Upstreams that serve `service`, in configured order, with ones cooling down after a failure moved last. */
-  private _candidateUpstreams(service: string): Array<{ upstream: ResolvedUpstream; index: number }> {
-    const serving = this._upstreams
+  /** Upstreams that serve `service`, in configured order. */
+  private _servingUpstreams(service: string): Array<{ upstream: ResolvedUpstream; index: number }> {
+    return this._upstreams
       .map((upstream, index) => ({ upstream, index }))
       .filter(({ upstream }) => upstream.services === null || upstream.services.has(service));
+  }
+
+  /** Upstreams that serve `service`, in configured order, with ones cooling down after a failure moved last. */
+  private _candidateUpstreams(service: string): Array<{ upstream: ResolvedUpstream; index: number }> {
+    const serving = this._servingUpstreams(service);
     if (serving.length <= 1) return serving;
     const now = Date.now();
     const cooling = (index: number) => (this._cooldownUntil.get(`${index}:${service}`) ?? 0) > now;
@@ -646,7 +654,9 @@ export class HttpRelay {
       };
       try {
         const response = await fetch(url, {
-          redirect: this._config.redirect ?? 'error',
+          // A data API's redirect is its answer: its Location goes back to the buyer as a path
+          // (see `_deliver`), and following it would send the call, a write too, somewhere else.
+          redirect: dataCall ? 'manual' : this._config.redirect ?? 'error',
           method: swappedRequest.method,
           headers,
           // A view, not a copy: fetch takes its own copy of the bytes.

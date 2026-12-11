@@ -116,7 +116,7 @@ describe('data-service payment flow over buyer proxy', () => {
     expect(JSON.parse(operations[0]!.body)).toEqual({ from: 'TLV', to: 'LIS', model: 'economy' });
   }, 60_000);
 
-  it('serves a data call through the HTTP relay at the API\'s own path and query, with its body byte for byte, and sends a write once', async () => {
+  it('serves a data call through the HTTP relay at the API\'s own path and query, with its body byte for byte, sends a write once, and returns its redirect', async () => {
     await setupRpc();
     // A stub API under a base path, recording exactly what reached it.
     const received: Array<{ method: string; url: string; body: Buffer }> = [];
@@ -128,6 +128,12 @@ describe('data-service payment flow over buyer proxy', () => {
         if (req.url === '/v2/orders/fail') {
           res.writeHead(503, { 'content-type': 'application/json' });
           res.end('{"error":"unavailable"}');
+          return;
+        }
+        if (req.url === '/v2/bookings') {
+          // A write the API answers with a redirect to what it created, as an absolute URL.
+          res.writeHead(303, { location: `http://127.0.0.1:${(api.address() as AddressInfo).port}/v2/bookings/7` });
+          res.end();
           return;
         }
         res.writeHead(200, { 'content-type': 'application/json' });
@@ -175,10 +181,17 @@ describe('data-service payment flow over buyer proxy', () => {
       expect(failed.status).toBe(503);
       expect(await failed.text()).toBe('{"error":"unavailable"}');
 
+      // A redirect is the API's answer, returned as a path through the proxy and never followed
+      // (that would send the write elsewhere); it is not a delivered answer, so it costs nothing.
+      const booked = await fetch(`${base}/bookings`, { method: 'POST', headers: { 'content-type': 'application/json' }, body: '{}', redirect: 'manual' });
+      expect(booked.status, await booked.clone().text()).toBe(303);
+      expect(booked.headers.get('location')).toBe(`/v1/data/${discoveredSeller.peerId}@flights/bookings/7`);
+
       expect(received.map(({ method, url }) => `${method} ${url}`)).toEqual([
         'GET /v2/search?limit=5&q=New%20York',
         'POST /v2/orders',
         'POST /v2/orders/fail',
+        'POST /v2/bookings',
       ]);
       expect(received[1]!.body.toString()).toBe(body);
       expect(bpm.getVerifiedCost(discoveredSeller.peerId)).toBe(10_000n);
