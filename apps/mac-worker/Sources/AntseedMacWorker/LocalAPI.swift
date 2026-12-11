@@ -111,13 +111,17 @@ final class LocalAPIServer {
     var isStarting: Bool { pending != nil }
     /// Tests: runs once a start has its listener coming up, before it is ready.
     var whileStarting: (() -> Void)?
+    /// Requests still arriving, read before the key is checked: bounded in number and time.
+    let incoming: PendingRequests
 
     init(settings: @escaping () -> LocalAPISettings, target: @escaping () async throws -> Target?,
-         onStart: @escaping () -> Void, onEnd: @escaping () -> Void) {
+         onStart: @escaping () -> Void, onEnd: @escaping () -> Void,
+         incoming: PendingRequests = PendingRequests(limit: 16, deadline: 30)) {
         self.settings = settings
         self.target = target
         self.onStart = onStart
         self.onEnd = onEnd
+        self.incoming = incoming
     }
 
     /// Listen on 127.0.0.1:`port`; throws why it can't (the port is taken), or `CancellationError`
@@ -172,6 +176,7 @@ final class LocalAPIServer {
         listener?.cancel()
         listener = nil
         port = nil
+        incoming.cancelAll()
     }
 
     enum LocalAPIError: Error, LocalizedError {
@@ -181,8 +186,8 @@ final class LocalAPIServer {
 
     private func accept(_ connection: NWConnection) {
         connection.start(queue: .main)
-        HTTPRequest.receive(on: connection, maxBytes: Self.maxRequestBytes, maxBuffered: Self.maxRequestBytes + 65_536, chunk: 1 << 20,
-                            open: { [weak self] in self?.port != nil }) { [weak self] received in
+        incoming.receive(on: connection, maxBytes: Self.maxRequestBytes, maxBuffered: Self.maxRequestBytes + 65_536, chunk: 1 << 20,
+                         open: { [weak self] in self?.port != nil }) { [weak self] received in
             guard let self, let port = self.port else { return connection.cancel() }
             switch received {
             case .request(let request): await self.answer(request, port: port, on: connection)

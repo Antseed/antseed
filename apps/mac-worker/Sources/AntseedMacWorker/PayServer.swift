@@ -35,15 +35,19 @@ final class PayServer {
     private var listener: NWListener?
     private var starting: Task<UInt16, Error>?
     private(set) var port: UInt16?
+    /// Requests still arriving, read before the token is checked: bounded in number and time.
+    let incoming: PendingRequests
 
     /// `api` answers every `/api/…` request that passed the token check.
-    init(api: @escaping (HTTPRequest) async -> Response, engine: @escaping (String) async -> Response? = { _ in nil }) {
+    init(api: @escaping (HTTPRequest) async -> Response, engine: @escaping (String) async -> Response? = { _ in nil },
+         incoming: PendingRequests = PendingRequests(limit: 16, deadline: 10)) {
         var bytes = [UInt8](repeating: 0, count: 32)
         _ = SecRandomCopyBytes(kSecRandomDefault, bytes.count, &bytes)
         token = Data(bytes).hex
         root = Self.pageDirectory()
         self.api = api
         self.engine = engine
+        self.incoming = incoming
     }
 
     /// The bundled page, or the payments web build in the source tree during development.
@@ -131,8 +135,8 @@ final class PayServer {
 
     private func accept(_ connection: NWConnection) {
         connection.start(queue: .main)
-        HTTPRequest.receive(on: connection, maxBytes: Self.maxRequestBytes, maxBuffered: Self.maxRequestBytes, chunk: 65_536,
-                            open: { [weak self] in self != nil }) { [weak self] received in
+        incoming.receive(on: connection, maxBytes: Self.maxRequestBytes, maxBuffered: Self.maxRequestBytes, chunk: 65_536,
+                         open: { [weak self] in self != nil }) { [weak self] received in
             guard let self else { return connection.cancel() }
             switch received {
             case .request(let request): self.send(await self.respond(to: request), on: connection)
