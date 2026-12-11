@@ -17,7 +17,7 @@ function finishedEpochs(currentEpoch: number): number[] {
 const EPOCH_READS = new Interface(COLONY_POOL_ABI);
 /** The emissions contract's per-epoch view of what a pull would bring the pool, and its own clock. */
 const EMISSIONS_READS = new Interface([PENDING_EMISSIONS_ABI, 'function currentEpoch() view returns (uint256)']);
-/** Unpulled (source, epoch) pairs a pool may list: weekly epochs would take a century to reach it. */
+/** Unpulled (source, epoch) pairs a pool may list, and epochs a source's clock may report: weekly epochs would take a century to reach it. */
 const MAX_UNPULLED = 5_000;
 
 /**
@@ -63,15 +63,15 @@ async function readColonyPool(ctx: AntsContext, address: string, stack: Resolved
   // Macs linked here keep their ANTS from before the link (older epochs than it moved): this
   // wallet claims those with claimAntsFor, but only while each Mac's payout is still this wallet.
   const linked = ctx.colonyPoolWorkers(address).filter((worker) => worker !== ctx.address.toLowerCase());
-  const [listed, payoutReads, roles] = await Promise.all([
+  const [{ listed, clocks }, payoutReads, roles] = await Promise.all([
     unpulledPairs(ctx, address, current, stack.currentEpoch),
     // One batched read for every linked Mac's payout; a failed read fails the pool, never reads as unlinked.
     multicallRead(ctx.provider(), linked.map((worker) => ({ target: address, iface: EPOCH_READS, method: 'payoutOf', args: [worker] }))),
     outrightRoles(ctx, address),
   ]);
-  // The finished epochs of the current emissions contract, and those an earlier one still owes
-  // for (on its own clock, which may run past the current one's).
-  const epochs = [...new Set([...finished, ...listed.map((pull) => pull.epoch)])].sort((a, b) => a - b);
+  // Every epoch ended on some emissions contract the pool settled under: an earlier one's clock may run past
+  // the current one's, and an epoch it funded stays owed after its pull unlists it.
+  const epochs = finishedEpochs(Math.max(...clocks.values()));
   const payouts = payoutReads.map((result) => {
     const payout = result?.[0];
     if (typeof payout !== 'string') throw new Error(`Colony pool ${address}: payoutOf unavailable.`);
@@ -126,31 +126,50 @@ async function accountsAnts(ctx: AntsContext, pool: string, accounts: string[], 
 /**
  * The finished epochs the pool earned weight in and has not pulled, each with
  * the emissions contract it pulls them from (`unpulledEpochCount`,
- * `unpulledEpochAt`). The pool also lists the current, unfinished epoch: each
- * source keeps its own clock, so a pair counts once its epoch ended there
- * (`currentEpoch` is the registry's current source's). An unreadable answer
- * fails the pool rather than hide those rewards.
+ * `unpulledEpochAt`), and the current epoch of every emissions contract the
+ * pool settled under (`emissionsSourceAt`), keyed by lowercase address. The
+ * pool also lists the current, unfinished epoch: each source keeps its own
+ * clock, so a pair counts once its epoch ended there (`currentEpoch` is the
+ * registry's current source's). An unreadable answer fails the pool rather
+ * than hide those rewards.
  */
-async function unpulledPairs(ctx: AntsContext, pool: string, current: string, currentEpoch: number): Promise<ColonyEmissionsPull[]> {
-  const [count] = await readEach(ctx, pool, 'unpulledEpochCount', [[]]);
-  if (count! > BigInt(MAX_UNPULLED)) throw new Error(`Colony pool ${pool}: lists ${count} unpulled epochs, more than any real schedule.`);
-  const entries = await multicallRead(ctx.provider(), Array.from({ length: Number(count) }, (_, index) => ({
-    target: pool, iface: EPOCH_READS, method: 'unpulledEpochAt', args: [index],
-  })));
+async function unpulledPairs(
+  ctx: AntsContext, pool: string, current: string, currentEpoch: number,
+): Promise<{ listed: ColonyEmissionsPull[]; clocks: Map<string, number> }> {
+  const [count, sourceCount] = await Promise.all([
+    readEach(ctx, pool, 'unpulledEpochCount', [[]]).then(([value]) => value!),
+    readEach(ctx, pool, 'emissionsSourceCount', [[]]).then(([value]) => value!),
+  ]);
+  if (count > BigInt(MAX_UNPULLED)) throw new Error(`Colony pool ${pool}: lists ${count} unpulled epochs, more than any real schedule.`);
+  if (sourceCount > BigInt(MAX_UNPULLED)) throw new Error(`Colony pool ${pool}: lists ${sourceCount} emissions contracts, more than any real registry.`);
+  const [entries, sourceEntries] = await Promise.all([
+    multicallRead(ctx.provider(), Array.from({ length: Number(count) }, (_, index) => ({
+      target: pool, iface: EPOCH_READS, method: 'unpulledEpochAt', args: [index],
+    }))),
+    multicallRead(ctx.provider(), Array.from({ length: Number(sourceCount) }, (_, index) => ({
+      target: pool, iface: EPOCH_READS, method: 'emissionsSourceAt', args: [index],
+    }))),
+  ]);
   const listed = entries.map((entry) => {
     const [source, epoch]: unknown[] = entry ?? [];
     if (typeof source !== 'string' || typeof epoch !== 'bigint') throw new Error(`Colony pool ${pool}: unpulledEpochAt unavailable.`);
     return { source: source.toLowerCase(), epoch: Number(epoch) };
   });
-  const earlier = [...new Set(listed.map((pull) => pull.source))].filter((source) => source !== current);
-  const clocks = await multicallRead(ctx.provider(), earlier.map((source) => ({ target: source, iface: EMISSIONS_READS, method: 'currentEpoch', args: [] })));
-  const currents = new Map<string, number>([[current, currentEpoch]]);
-  earlier.forEach((source, index) => {
-    const epoch: unknown = clocks[index]?.[0];
-    if (typeof epoch !== 'bigint') throw new Error(`Emissions contract ${source}: currentEpoch unavailable.`);
-    currents.set(source, Number(epoch));
+  const sources = sourceEntries.map((entry) => {
+    const source: unknown = entry?.[0];
+    if (typeof source !== 'string') throw new Error(`Colony pool ${pool}: emissionsSourceAt unavailable.`);
+    return source.toLowerCase();
   });
-  return dedupePulls(listed.filter((pull) => pull.epoch < currents.get(pull.source)!));
+  const earlier = [...new Set([...sources, ...listed.map((pull) => pull.source)])].filter((source) => source !== current);
+  const reads = await multicallRead(ctx.provider(), earlier.map((source) => ({ target: source, iface: EMISSIONS_READS, method: 'currentEpoch', args: [] })));
+  const clocks = new Map<string, number>([[current, currentEpoch]]);
+  earlier.forEach((source, index) => {
+    const epoch: unknown = reads[index]?.[0];
+    if (typeof epoch !== 'bigint') throw new Error(`Emissions contract ${source}: currentEpoch unavailable.`);
+    if (epoch > BigInt(MAX_UNPULLED)) throw new Error(`Emissions contract ${source}: reports epoch ${epoch}, more than any real schedule.`);
+    clocks.set(source, Number(epoch));
+  });
+  return { listed: dedupePulls(listed.filter((pull) => pull.epoch < clocks.get(pull.source)!)), clocks };
 }
 
 /** `pulls` once each, by source then epoch. */
@@ -183,12 +202,14 @@ async function outrightRoles(ctx: AntsContext, pool: string): Promise<OutrightRo
  * The pulls worth making, as the Mac app reads them (Rewards.swift):
  * - a pair the pool lists (`listed`) in an epoch somebody read here has weight
  *   in, unless its source shows no seller reward for it (the pull would only
- *   spend gas). One whose reward can't be read is kept, so the pull can say why.
+ *   spend gas).
  * - a pull that credits the wallet outright: when it takes the operator fee,
  *   every listed pair and every finished epoch of the current source
  *   (`scanned`); when it is the remainder recipient, those of the scanned
- *   epochs nobody has weight in. Only a reward read as positive counts.
- * Each pair's reward is read once, in one batched read across sources.
+ *   epochs nobody has weight in.
+ * A listed pair whose reward can't be read is kept, so the pull can say why;
+ * a scanned epoch the pool doesn't list counts only on a reward read as
+ * positive. Each pair's reward is read once, in one batched read across sources.
  */
 async function pullablePairs(
   ctx: AntsContext, pool: string, listed: ColonyEmissionsPull[], weighted: Set<number>, scanned: ColonyEmissionsPull[], roles: OutrightRoles,
@@ -199,18 +220,23 @@ async function pullablePairs(
   const pending = await multicallRead(ctx.provider(), candidates.map(({ source, epoch }) => ({
     target: source, iface: EMISSIONS_READS, method: 'pendingEmissions', args: [pool, [epoch]],
   })));
+  const key = (pull: ColonyEmissionsPull) => `${pull.source}:${pull.epoch}`;
   const rewards = new Map<string, bigint>();
-  candidates.forEach(({ source, epoch }, index) => {
+  candidates.forEach((pull, index) => {
     const seller: unknown = pending[index]?.[0];
-    if (typeof seller === 'bigint') rewards.set(`${source}:${epoch}`, seller);
+    if (typeof seller === 'bigint') rewards.set(key(pull), seller);
   });
-  const reward = (pull: ColonyEmissionsPull) => rewards.get(`${pull.source}:${pull.epoch}`);
-  let credited = outright.filter((pull) => (reward(pull) ?? 0n) > 0n);
+  const isListed = new Set(listed.map(key));
+  const worthPulling = (pull: ColonyEmissionsPull): boolean => {
+    const reward = rewards.get(key(pull));
+    return reward === undefined ? isListed.has(key(pull)) : reward > 0n;
+  };
+  let credited = outright.filter(worthPulling);
   if (!roles.fee) {
     const totals = await readEach(ctx, pool, 'epochTotalWeight', credited.map((pull) => [pull.epoch]));
     credited = credited.filter((_, index) => totals[index] === 0n);
   }
-  return dedupePulls([...earned.filter((pull) => reward(pull) !== 0n), ...credited]);
+  return dedupePulls([...earned.filter(worthPulling), ...credited]);
 }
 
 export async function claimColonyPool(ctx: AntsContext, request: ColonyPoolClaimRequest, report: StepReporter): Promise<{ hashes: string[] }> {
@@ -308,7 +334,9 @@ function epochsBySource(pulls: ColonyEmissionsPull[]): Map<string, number[]> {
   const bySource = new Map<string, number[]>();
   for (const { source, epoch } of pulls) {
     const key = source.toLowerCase();
-    bySource.set(key, [...(bySource.get(key) ?? []), epoch]);
+    const epochs = bySource.get(key);
+    if (epochs) epochs.push(epoch);
+    else bySource.set(key, [epoch]);
   }
   return bySource;
 }

@@ -86,7 +86,12 @@ extension Chain {
     /// once per refresh (never cached across refreshes, so new epochs and registry changes show).
     struct RewardsContext: Sendable {
         let emissions: String
+        /// The current emissions contract's finished epochs.
         let epochs: [Int]
+        /// Every epoch ended on some emissions contract the pool settled under (`emissionsSourceAt`): an
+        /// earlier one's clock may run past the current one's, and an epoch it funded stays owed after
+        /// its pull unlists it.
+        var ended: [Int] = []
         /// The pool's own list (`unpulledEpochAt`), current and earlier emissions contracts alike.
         var pulls: [EmissionsPull] = []
         /// The pool's `antsTransferable()`; true when the pool predates it.
@@ -101,7 +106,7 @@ extension Chain {
         let registry = try await address(of: pool, "registry()")
         let emissions = try await address(of: registry, "emissions()").lowercased()
         let current = try await epochCount(of: emissions)
-        let pulls = try await unpulledPulls(pool: pool, emissions: emissions, current: current)
+        let (pulls, clocks) = try await unpulledPulls(pool: pool, emissions: emissions, current: current)
         // Independent of each other: read together.
         async let transferRead = try? await ethCall(to: pool, data: Self.selector("antsTransferable()"))
         async let feeRead = ethCall(to: pool, data: Self.selector("operatorFeeBps()"))
@@ -113,7 +118,8 @@ extension Chain {
         if feeBps > 0 { feeRecipient = try await address(of: pool, "operatorFeeRecipient()") }
         let remainder = try await remainderRead
         return RewardsContext(
-            emissions: emissions, epochs: Array(0..<current), pulls: pulls, antsTransferable: transferable,
+            emissions: emissions, epochs: Array(0..<current), ended: Array(0..<(clocks.values.max() ?? current)),
+            pulls: pulls, antsTransferable: transferable,
             operatorFeeRecipient: feeRecipient, remainderRecipient: remainder
         )
     }
@@ -129,14 +135,17 @@ extension Chain {
     }
 
     /// The pool's weighted epochs not pulled yet (`unpulledEpochCount`, `unpulledEpochAt`) that have ended
-    /// on their emissions contract, so they can be pulled now.
-    private func unpulledPulls(pool: String, emissions: String, current: Int) async throws -> [EmissionsPull] {
+    /// on their emissions contract, so they can be pulled now; and the current epoch of every emissions
+    /// contract the pool settled under or lists, by lowercase address.
+    private func unpulledPulls(pool: String, emissions: String, current: Int) async throws -> ([EmissionsPull], [String: Int]) {
+        async let sourcesRead = emissionsSources(pool: pool)
         let count = WorkerPayment.saturating([UInt8](try await ethCall(to: pool, data: Self.selector("unpulledEpochCount()"))))
         guard count <= UInt64(Self.maxRewardEpochs) else {
             throw Failure.rpc("The pool reports \(count) unpulled epochs, more than any real schedule")
         }
+        let unpulledEpochAt = Self.selector("unpulledEpochAt(uint256)")
         let answers = try await batchEthCall((0..<count).map {
-            Read(to: pool, data: Self.selector("unpulledEpochAt(uint256)") + Data(abiWord($0)))
+            Read(to: pool, data: unpulledEpochAt + Data(abiWord($0)))
         })
         let listed = try answers.map { word -> EmissionsPull in
             guard word.count >= 64 else { throw Failure.rpc("Malformed unpulledEpochAt answer") }
@@ -146,10 +155,24 @@ extension Chain {
         }
         // Each earlier emissions contract keeps its own clock: an epoch is pullable once it ended there.
         var currents = [emissions: current]
-        for source in Set(listed.map(\.source)) where currents[source] == nil {
+        for source in Set(try await sourcesRead + listed.map(\.source)) where currents[source] == nil {
             currents[source] = try await epochCount(of: source)
         }
-        return Array(Set(listed.filter { $0.epoch < currents[$0.source]! })).sorted()
+        return (Array(Set(listed.filter { $0.epoch < currents[$0.source]! })).sorted(), currents)
+    }
+
+    /// Every emissions contract the pool settled under (`emissionsSourceCount`, `emissionsSourceAt`), lowercase.
+    private func emissionsSources(pool: String) async throws -> [String] {
+        let count = WorkerPayment.saturating([UInt8](try await ethCall(to: pool, data: Self.selector("emissionsSourceCount()"))))
+        guard count <= UInt64(Self.maxRewardEpochs) else {
+            throw Failure.rpc("The pool reports \(count) emissions contracts, more than any real registry")
+        }
+        let emissionsSourceAt = Self.selector("emissionsSourceAt(uint256)")
+        let answers = try await batchEthCall((0..<count).map { Read(to: pool, data: emissionsSourceAt + Data(abiWord($0))) })
+        return try answers.map { word in
+            guard word.count >= 32 else { throw Failure.rpc("Malformed emissionsSourceAt answer") }
+            return Data(word.prefix(32).suffix(20)).prefixedHex.lowercased()
+        }
     }
 
     /// What `pool` owes `account`, over every finished epoch (pool ANTS never expire).
@@ -157,10 +180,13 @@ extension Chain {
         let resolved: RewardsContext
         if let context { resolved = context } else { resolved = try await rewardsContext(pool: pool) }
         let emissions = resolved.emissions
-        // The finished epochs of the current emissions contract, and those an earlier one still owes for
-        // (on its own clock, which may run past the current one's).
-        let epochs = Array(Set(resolved.epochs + resolved.pulls.map(\.epoch))).sorted()
+        // Every epoch ended on an emissions contract the pool settled under, funded or still to pull.
+        let epochs = Array(Set(resolved.epochs + resolved.ended + resolved.pulls.map(\.epoch))).sorted()
         let account = try Self.addressWord(account)
+        let epochWeight = Self.selector("epochWeight(uint256,address)")
+        let pendingAnts = Self.selector("pendingAnts(address,uint256[])")
+        let pendingEmissions = Self.selector("pendingEmissions(address,uint256[])")
+        let epochTotalWeight = Self.selector("epochTotalWeight(uint256)")
 
         let balances = try await batchEthCall([
             Read(to: pool, data: Self.selector("usdcBalance(address)") + account),
@@ -168,13 +194,13 @@ extension Chain {
         ])
         let (usdc, outright) = (abiDecimal(balances[0]), abiDecimal(balances[1]))
         let weights = try await reads(epochs) { epoch in
-            Read(to: pool, data: Self.selector("epochWeight(uint256,address)") + Data(abiWord(UInt64(epoch))) + account)
+            Read(to: pool, data: epochWeight + Data(abiWord(UInt64(epoch))) + account)
         }
         let weighted = epochs.filter { abiDecimal(weights[$0] ?? Data()) > 0 }
         // A one-epoch uint256[]: its offset, length and element after the address.
         @Sendable func oneEpoch(_ epoch: Int) -> Data { Data(abiWord(0x40) + abiWord(1) + abiWord(UInt64(epoch))) }
         let owed = try await reads(weighted) { epoch in
-            Read(to: pool, data: Self.selector("pendingAnts(address,uint256[])") + account + oneEpoch(epoch))
+            Read(to: pool, data: pendingAnts + account + oneEpoch(epoch))
         }
         // A pull also credits the wallet outright, whatever its weight: every rewarded epoch when it takes
         // the pool's operator fee, and a rewarded epoch nobody earned in when it is the remainder recipient.
@@ -192,14 +218,14 @@ extension Chain {
         let poolWord = try Self.addressWord(pool)
         let candidates = Array(Set(earnedPulls + outrightPulls)).sorted()
         let answers = try await batchEthCall(candidates.map {
-            Read(to: $0.source, data: Self.selector("pendingEmissions(address,uint256[])") + poolWord + oneEpoch($0.epoch))
+            Read(to: $0.source, data: pendingEmissions + poolWord + oneEpoch($0.epoch))
         })
         let rewardedPulls = Set(zip(candidates, answers).filter { abiDecimal($1.prefix(32)) > 0 }.map(\.0))
         let earned = earnedPulls.filter(rewardedPulls.contains)
         var credited = outrightPulls.filter(rewardedPulls.contains)
         if !takesFee {
             let totals = try await reads(credited.map(\.epoch)) { epoch in
-                Read(to: pool, data: Self.selector("epochTotalWeight(uint256)") + Data(abiWord(UInt64(epoch))))
+                Read(to: pool, data: epochTotalWeight + Data(abiWord(UInt64(epoch))))
             }
             credited = credited.filter { abiDecimal(totals[$0.epoch] ?? Data()) == 0 }
         }

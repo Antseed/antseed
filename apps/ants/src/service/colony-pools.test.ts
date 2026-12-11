@@ -52,6 +52,10 @@ function fixture(pools: string[] = [pool], unfunded: number[] = [], empty: numbe
     claimEpochEmissionsFrom: vi.fn(async (_signer: unknown, source: string, epochs: number[]) => { pulled = true; unlist(source, epochs); return 'pull-from-hash'; }),
     unpulledEpochCount: vi.fn(async () => BigInt(unpulled.length)),
     unpulledEpochAt: vi.fn(async (index: number): Promise<unknown> => [unpulled[index]!.source, BigInt(unpulled[index]!.epoch)]),
+    // Every emissions contract the pool settled under, oldest first.
+    sources: [emissions],
+    emissionsSourceCount: vi.fn(async () => BigInt(client.sources.length)),
+    emissionsSourceAt: vi.fn(async (index: number): Promise<unknown> => client.sources[index]),
     // The emissions contract: the seller reward a pull would bring the pool.
     pendingEmissions: vi.fn(async (_account: string, epochs: number[]) => (empty.includes(epochs[0]!) ? 0n : 5n)),
     claimUsdc: vi.fn(async () => 'usdc-hash'),
@@ -155,6 +159,16 @@ describe('colony pool rewards', () => {
     expect(client.claimEpochEmissions).toHaveBeenCalledWith(wallet, [5]);
   });
 
+  it('keeps a listed pull whose upstream reward cannot be read, so the claim pulls it and the pool says why', async () => {
+    const { ctx, client } = fixture([pool], [5]);
+    client.pendingEmissions.mockImplementation(async () => undefined as unknown as bigint);
+    expect((await colonyPools(ctx)).pools[0]!.pulls).toEqual(fromCurrent(5));
+    // The fee recipient with no weight of its own keeps it too; a finished epoch the pool doesn't list needs a reward read as positive.
+    client.epochWeight.mockResolvedValue(0n);
+    client.operatorFeeRecipient.mockResolvedValue(wallet.address);
+    expect((await colonyPools(ctx)).pools[0]!.pulls).toEqual(fromCurrent(5));
+  });
+
   it('marks the pool unreadable rather than hide pulls when its unpulled list cannot be read', async () => {
     const { ctx, client } = fixture([pool], [5]);
     client.unpulledEpochAt.mockImplementation(async () => undefined);
@@ -167,6 +181,7 @@ describe('colony pool rewards', () => {
     /** The wallet earned in epoch 3 under `previous` (ended there by epoch 5), which alone holds its reward. */
     function replaced() {
       const made = fixture([pool], [3], [3]);
+      made.client.sources = [previous, emissions];
       made.listUnpulled({ source: previous, epoch: 3 });
       const at = made.client as Record<string, unknown>;
       at[`${previous}:currentEpoch`] = vi.fn(async () => 5n);
@@ -202,6 +217,28 @@ describe('colony pool rewards', () => {
       // The weight of an epoch past the current contract's clock is read too.
       expect(client.epochWeight).toHaveBeenCalledWith(7, wallet.address);
       expect(client.epochWeight).not.toHaveBeenCalledWith(9, wallet.address);
+    });
+
+    it('keeps claiming an epoch past the current contract\'s clock that the previous one funded, after its pull unlists it', async () => {
+      const { ctx, client, listUnpulled, isPulled } = replaced();
+      // `previous` is at epoch 9; the wallet earned in its epoch 7, which the current contract (at 6) hasn't reached.
+      (client as Record<string, unknown>)[`${previous}:currentEpoch`] = vi.fn(async () => 9n);
+      (client as Record<string, unknown>)[`${previous}:pendingEmissions`] = vi.fn(async () => (isPulled() ? 0n : 5n));
+      listUnpulled({ source: previous, epoch: 7 });
+      client.epochWeight.mockImplementation(async (epoch: number) => (epoch === 4 || epoch === 7 ? 10n : 0n));
+      client.pendingAnts.mockImplementation(async (_account: string, epochs: number[]) => (epochs[0] === 4 ? 7n : epochs[0] === 7 && isPulled() ? 3n : 0n));
+      expect((await colonyPools(ctx)).pools[0]!).toMatchObject({ antsEpochs: [4], pulls: [{ source: previous, epoch: 7 }] });
+      await expect(claimColonyPool(ctx, { pool, usdc: false, ants: true }, report)).resolves.toEqual({ hashes: ['pull-from-hash', 'ants-hash'] });
+      expect(client.claimAnts).toHaveBeenCalledWith(wallet, [4, 7]);
+      // A later read (another session, or the payments page reloading) still finds it, though the pool no longer lists it.
+      expect(client.unpulledEpochCount).toHaveLastResolvedWith(0n);
+      expect((await colonyPools(ctx)).pools[0]!).toMatchObject({ antsOwed: '10', antsEpochs: [4, 7], pulls: [] });
+    });
+
+    it('marks the pool unreadable rather than hide those epochs when its emissions contracts cannot be read', async () => {
+      const { ctx, client } = replaced();
+      client.emissionsSourceAt.mockImplementation(async () => undefined);
+      expect((await colonyPools(ctx)).pools[0]!).toMatchObject({ error: expect.stringMatching(/emissionsSourceAt unavailable/) });
     });
 
     it('never pulls from an emissions contract the pool does not list', async () => {

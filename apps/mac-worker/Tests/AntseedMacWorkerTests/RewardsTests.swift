@@ -12,6 +12,11 @@ private final class StubPoolRPC: URLProtocol {
         answers[Chain.selector(signature).hex] = answer
     }
 
+    /// `on` for calls to `contract` only (an earlier emissions contract, say); it wins over `on`.
+    static func on(_ contract: String, _ signature: String, _ answer: @escaping (String) -> String) {
+        answers[contract.lowercased() + ":" + Chain.selector(signature).hex] = answer
+    }
+
     static func word(_ value: UInt64) -> String { Data(abiWord(value)).hex }
     static func word(address: String) -> String { String(repeating: "0", count: 24) + String(address.dropFirst(2)) }
 
@@ -35,10 +40,13 @@ private final class StubPoolRPC: URLProtocol {
     override func stopLoading() {}
 
     private static func answer(_ call: [String: Any]) -> [String: Any] {
-        let data = ((call["params"] as? [Any])?.first as? [String: Any])?["data"] as? String ?? "0x"
+        let params = (call["params"] as? [Any])?.first as? [String: Any]
+        let data = params?["data"] as? String ?? "0x"
+        let target = (params?["to"] as? String ?? "").lowercased()
         if failing { return ["jsonrpc": "2.0", "id": call["id"] ?? 1, "error": ["code": -32000, "message": "down"]] }
         let calldata = String(data.dropFirst(2))
-        let result = answers[String(calldata.prefix(8))]?(String(calldata.dropFirst(8))) ?? word(0)
+        let selector = String(calldata.prefix(8))
+        let result = (answers[target + ":" + selector] ?? answers[selector])?(String(calldata.dropFirst(8))) ?? word(0)
         return ["jsonrpc": "2.0", "id": call["id"] ?? 1, "result": "0x" + result]
     }
 
@@ -226,6 +234,36 @@ final class RewardsTests: XCTestCase {
         let json = try XCTUnwrap(rewards.unpulledJSON.first as? [String: Any])
         XCTAssertEqual(json["source"] as? String, earlier)
         XCTAssertEqual(json["epoch"] as? Int, 1)
+    }
+
+    /// An earlier emissions contract whose clock runs past the current one's funded an epoch the current
+    /// one hasn't reached: once its pull unlists the epoch, the claim still finds it through the pool's
+    /// list of the emissions contracts it settled under.
+    func testKeepsClaimingAPulledEpochAnEarlierEmissionsContractFundedPastTheCurrentClock() async throws {
+        let wallet = wallet
+        let current = "0x6000000000000000000000000000000000000006"
+        let earlier = "0x7000000000000000000000000000000000000007"
+        StubPoolRPC.on("registry()") { _ in StubPoolRPC.word(address: wallet) }
+        StubPoolRPC.on("emissions()") { _ in StubPoolRPC.word(address: current) }
+        StubPoolRPC.on(current, "currentEpoch()") { _ in StubPoolRPC.word(3) }
+        StubPoolRPC.on(earlier, "currentEpoch()") { _ in StubPoolRPC.word(9) }
+        let sources = [earlier, current]
+        StubPoolRPC.on("emissionsSourceCount()") { _ in StubPoolRPC.word(UInt64(sources.count)) }
+        StubPoolRPC.on("emissionsSourceAt(uint256)") { arguments in StubPoolRPC.word(address: sources[Int(RewardsTests.epoch(arguments))]) }
+        // The wallet earned in epoch 7 under the earlier contract; its pull unlisted it and funded the pool.
+        listed([])
+        // epochWeight names the epoch first, then the account.
+        StubPoolRPC.on("epochWeight(uint256,address)") { arguments in StubPoolRPC.word(RewardsTests.epoch(String(arguments.prefix(64))) == 7 ? 4 : 0) }
+        StubPoolRPC.on("pendingAnts(address,uint256[])") { arguments in StubPoolRPC.word(RewardsTests.epoch(arguments) == 7 ? 11 : 0) }
+
+        let rewards = try await chain().colonyRewards(pool: pool, account: wallet)
+        XCTAssertEqual(rewards.antsEpochs, [7])
+        XCTAssertEqual(rewards.ants, 11)
+        XCTAssertEqual(rewards.unpulled, [])
+        // Nor is an epoch past every contract's clock asked about.
+        StubPoolRPC.on(earlier, "currentEpoch()") { _ in StubPoolRPC.word(7) }
+        let early = try await chain().colonyRewards(pool: pool, account: wallet)
+        XCTAssertEqual(early.antsEpochs, [])
     }
 
     /// The payments page gets the current contract's epochs bare and an earlier one's as pairs.
