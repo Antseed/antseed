@@ -3,6 +3,7 @@ import { isServiceHealthTime, MAX_SERVICE_HEALTH_TIME_MS, METADATA_VERSION, MIN_
 import { encodeMetadata, getMetadataCodec, metadataVersionIntroducing, type MetadataVocabulary, type MetadataVocabularyNameKind } from "./metadata-codec.js";
 import { MAX_PUBLIC_ADDRESS_LENGTH, parsePublicAddress } from "./public-address.js";
 import { isUnitBilledProtocol, validateUnitBillingModelForProtocolV1, validateUnitBillingModelV1 } from "../billing/unit.js";
+import { dataServiceConfigErrors } from "./data-service-config.js";
 
 // Metadata is fetched from an untrusted HTTP endpoint. Keep the signed binary
 // snapshot bounded while allowing large aggregator catalogs.
@@ -567,6 +568,10 @@ export function validateMetadata(metadata: PeerMetadata): ValidationError[] {
           deduped.add(normalized);
         }
       }
+    }
+
+    for (const error of dataServiceConfigErrors(p)) {
+      errors.push({ field: `providers[${i}].serviceApiProtocols.${error.service}`, message: error.message });
     }
 
     if (p.serviceUnitBillingModels !== undefined) {

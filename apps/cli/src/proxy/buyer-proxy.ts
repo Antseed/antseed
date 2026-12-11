@@ -1,4 +1,4 @@
-import { nativeVideoRoute, type NativeVideoProtocol } from '@antseed/api-adapter'
+import { DATA_SERVICE_PATH_PREFIX, dataServiceRoute, isDataProviderResponse, nativeVideoRoute, withDataService, type NativeVideoProtocol } from '@antseed/api-adapter'
 import { ResourceRoutes } from './resource-routes.js'
 import { prepareVideoRequest, recordVideoAcceptance } from './native-video-proxy.js'
 import { downloadVideo, VideoDownloadSlots } from './video-download.js'
@@ -47,6 +47,7 @@ import {
   adaptiveFirstTokenTimeoutMs,
   sanitizePeerDisplayName,
   speechOfferUsdPerCharacter,
+  dataOfferUsdPerRequest,
   speechVoiceProblem,
   type AntseedNode,
   type FaultAttribution,
@@ -93,6 +94,7 @@ import {
   DEBUG,
   log,
   extractRequestedService,
+  rewritePeerPinnedDataService,
   summarizeRequestShape,
   summarizeErrorResponse,
   requestWantsStreaming,
@@ -558,8 +560,11 @@ function conversationKeySource(
 /**
  * Size of a request, for weighing a seller's price against its speed: input
  * from the body size (~4 bytes a token), output from the requested cap.
+ * A data call is one unstreamed answer priced per request: its body's
+ * `stream` or `max_tokens` fields are the API's own, so they are not read.
  */
-function requestShape(request: SerializedHttpRequest): RouteRequestShape {
+export function requestShape(request: SerializedHttpRequest): RouteRequestShape {
+  if (dataServiceRoute(request)) return { inputTokens: 0, outputTokens: 0, streamed: false }
   const fields = extractRequestBodyFields(request.headers, request.body)
   const cap = [fields?.['max_tokens'], fields?.['max_completion_tokens'], fields?.['max_output_tokens']]
     .find((value): value is number => typeof value === 'number' && Number.isFinite(value) && value > 0)
@@ -685,6 +690,8 @@ function sameRoutingServiceTarget(a: RoutingServiceTarget | undefined, b: Routin
 
 /** Returns `request` with its effective service/model field rewritten to `serviceId`, or unchanged if nothing rewrote. */
 function withRoutedModel(request: SerializedHttpRequest, serviceId: string): SerializedHttpRequest {
+  // A data request names its service in the path. Its body is the operation's own and is never rewritten.
+  if (dataServiceRoute(request)) return withDataService(request, serviceId) ?? request
   const rewritten = rewriteRoutedServiceInBody(request.body, request.headers, serviceId)
   return rewritten.overridden
     ? { ...request, body: rewritten.body, headers: rewritten.headers }
@@ -956,6 +963,9 @@ function classifyAdaptedStream(outcome: StreamingResponseOutcome, clientAborted:
   if (outcome === 'no_answer') return 'empty'
   return 'other'
 }
+
+/** Data operations that change nothing, so another seller may repeat them without a write running twice. */
+const SAFE_DATA_METHODS = new Set(['GET', 'HEAD', 'OPTIONS'])
 
 function isBuyerFault(result: DispatchFailure): boolean {
   return result.responseHeaders[ANTSEED_FAULT_ATTRIBUTION_HEADER]?.toLowerCase() === 'buyer'
@@ -2191,6 +2201,7 @@ export class BuyerProxy {
         outputUsdPerMillion: offer.outputUsdPerMillion ?? null,
         minImageUsdPerImage: offer.minImageUsdPerImage ?? null,
         speechUsdPerCharacter: speechOfferUsdPerCharacter(offer),
+        dataUsdPerRequest: requestProtocol === 'http-402' ? dataOfferUsdPerRequest(offer) : null,
       })
     }
     const now = this._now()
@@ -2279,9 +2290,9 @@ export class BuyerProxy {
       serviceId: this._healthServiceKey(candidate.serviceId),
       inputUsdPerMillion: candidate.inputUsdPerMillion,
       outputUsdPerMillion: candidate.outputUsdPerMillion,
-      requestUsd: candidate.speechUsdPerCharacter != null && speechCharacters !== null
+      requestUsd: candidate.dataUsdPerRequest ?? (candidate.speechUsdPerCharacter != null && speechCharacters !== null
         ? candidate.speechUsdPerCharacter * speechCharacters
-        : candidate.minImageUsdPerImage,
+        : candidate.minImageUsdPerImage),
       coolingDown: isCooling(candidate) || isRateLimited(candidate),
       ...(openChannels ? { channelOpen: modelRouteTotalPrice(candidate) === 0 || openChannels.has(candidate.peerId.toLowerCase()) } : {}),
       saturated: typeof candidate.peer.maxConcurrency === 'number' && candidate.peer.maxConcurrency > 0
@@ -4467,7 +4478,7 @@ export class BuyerProxy {
       res.writeHead(400, responseHeaders)
       res.end(JSON.stringify({
         error: {
-          message: `Unknown model type "${url.searchParams.get('type') ?? ''}" — expected "text", "images", "decisions", "videos", "speech", or "routers".`,
+          message: `Unknown model type "${url.searchParams.get('type') ?? ''}" — expected "text", "images", "decisions", "videos", "speech", "data", or "routers".`,
           type: 'invalid_request_error',
           param: 'type',
         },
@@ -4643,6 +4654,9 @@ export class BuyerProxy {
     // Only proxy known API paths — reject everything else with 404
     const normalizedPath = path.split('?')[0]?.trim().toLowerCase() ?? '/'
     const nativeVideo = nativeVideoRoute({ method, path })
+    // A data operation's path is the API's own (`/v1/data/flights/messages` is not a chat),
+    // and its body is the operation's input: never read for routing options or a conversation.
+    const isDataRequest = dataServiceRoute({ path }) !== null
     const isKnownApiPath = nativeVideo !== null ||
       normalizedPath.startsWith('/v1/messages') ||
       normalizedPath.startsWith('/v1/chat/completions') ||
@@ -4651,10 +4665,22 @@ export class BuyerProxy {
       normalizedPath.startsWith('/v1/images/edits') ||
       normalizedPath === '/v1/audio/speech' ||
       normalizedPath.startsWith('/v1/systemone') ||
+      normalizedPath.startsWith(DATA_SERVICE_PATH_PREFIX) ||
       normalizedPath.startsWith('/v1/models')
     if (!isKnownApiPath) {
       res.writeHead(404, { 'content-type': 'application/json' })
       res.end(JSON.stringify({ error: { message: 'Not found', type: 'invalid_request_error' } }))
+      return
+    }
+    // A data path whose service does not read (a malformed escape, no name) is refused here:
+    // read as anything else, its body would name the route.
+    if (normalizedPath.startsWith(DATA_SERVICE_PATH_PREFIX) && !isDataRequest) {
+      res.writeHead(400, { 'content-type': 'application/json' })
+      res.end(JSON.stringify({ error: {
+        message: `A data request names its service in the path: ${DATA_SERVICE_PATH_PREFIX}<service>/<path>.`,
+        type: 'invalid_request_error',
+        code: 'invalid_request_path',
+      } }))
       return
     }
 
@@ -4815,7 +4841,7 @@ export class BuyerProxy {
     // `routing` is reported only when a router serves the request.
     let routingOptions: RequestRoutingOptions = {}
     let invalidRouting: string | null = null
-    if (method === 'POST' && isCompletionRequestPath(path)) {
+    if (method === 'POST' && !isDataRequest && isCompletionRequestPath(path)) {
       const taken = takeRoutingOptions(serializedReq)
       if (taken.kind === 'options') {
         serializedReq = taken.request
@@ -4847,7 +4873,7 @@ export class BuyerProxy {
     // automatically selected routes become soft affinity, so later turns stay
     // on the same seller unless it is cooling, unavailable, or fails retryably.
     // Subagent sessions inherit their parent chat's route.
-    const isConversationRequest = method === 'POST' && isCompletionRequestPath(path)
+    const isConversationRequest = method === 'POST' && !isDataRequest && isCompletionRequestPath(path)
     const conversationBody = isConversationRequest
       ? parseRequestBodyObject(serializedReq.body, serializedReq.headers)
       : null
@@ -4933,15 +4959,16 @@ export class BuyerProxy {
     // under a router it stands for the automatic alias, unless this chat is pinned. The request
     // is only rewritten once the router path is certain (below), so a request that goes direct
     // keeps its connect-time model.
-    const systemRoutedAsAlias = routerSelection !== null && systemRoutedModel && storedConversation?.peerSource !== 'user'
+    // A data request's service is named in its path and is never a router alias, whatever its name.
+    const systemRoutedAsAlias = !isDataRequest && routerSelection !== null && systemRoutedModel && storedConversation?.peerSource !== 'user'
     const rawService = systemRoutedAsAlias ? ROUTED_MODEL_ALIAS : extractRequestedService(serializedReq)
     // `<routerPeer>@<routingServiceId>`: the request names a routing service as
     // its model, so that router picks the model and seller for this request.
     const routerPinSource = rawService === ROUTED_MODEL_ALIAS
       ? aliasTarget
       : systemRoutedModel && userChatPin ? userChatPin : rawService
-    const pinnedRouter = await this._resolvePinnedRouter(routerPinSource)
-    const autoRequested = routerSelection !== null
+    const pinnedRouter = isDataRequest ? null : await this._resolvePinnedRouter(routerPinSource)
+    const autoRequested = !isDataRequest && routerSelection !== null
       && rawService === ROUTED_MODEL_ALIAS
     const chatModelPin = storedConversation?.peerSource === 'user' ? chatPinnedModel : null
     if (autoRequested && chatModelPin) {
@@ -5201,7 +5228,12 @@ export class BuyerProxy {
     // so the regular `<peerId>@<service>` pin rewrite below picks up the
     // substituted value. Tools connected to the buyer without a gateway can
     // carry the alias, so route changes apply without config rewrites.
-    const aliasResult = substituteRoutedModelAlias(serializedReq.body, serializedReq.headers, effectiveRoutedModel)
+    // A data service is named in the path. Its body is the operation's own:
+    // a `model` or `service` field there is the provider's, never a route.
+    const isDataRequest = dataServiceRoute(serializedReq) !== null
+    const aliasResult = isDataRequest
+      ? { body: serializedReq.body, headers: serializedReq.headers, aliasRequested: false, substituted: false }
+      : substituteRoutedModelAlias(serializedReq.body, serializedReq.headers, effectiveRoutedModel)
     if (aliasResult.aliasRequested && !aliasResult.substituted) {
       log(`Request rejected: model alias "${ROUTED_MODEL_ALIAS}" with no default route set`)
       res.writeHead(400, { 'content-type': 'application/json' })
@@ -5228,7 +5260,7 @@ export class BuyerProxy {
     // does for alias-carrying configs; otherwise pinning a chat in the
     // desktop silently does nothing for intercepted apps.
     let chatPinOverrideApplied = false
-    if (systemRoutedModel && !aliasResult.aliasRequested && chatPinnedModel) {
+    if (!isDataRequest && systemRoutedModel && !aliasResult.aliasRequested && chatPinnedModel) {
       const pinOverride = overrideRoutedModelInBody(serializedReq.body, serializedReq.headers, chatPinnedModel)
       if (pinOverride.overridden) {
         serializedReq = { ...serializedReq, body: pinOverride.body, headers: pinOverride.headers }
@@ -5327,19 +5359,30 @@ export class BuyerProxy {
       : null
 
     const nativeVideo = nativeVideoRoute(request)
+    // A data operation other than a read may already have run upstream when its answer
+    // fails to arrive, and another seller cannot tell. It moves to another seller only
+    // after a refusal that comes before the operation runs.
+    const dataCall = dataServiceRoute(request)
+    const dataCallUnsafeToRetry = dataCall !== null && !SAFE_DATA_METHODS.has(request.method.toUpperCase())
     let serializedReq = request
     const { requiredParameters, requestPolicy, signal, effectivePinnedPeer,
       preferredConversationPeerId, routingConversationKey } = context
-    const {
-      body: servicePinBody,
-      headers: servicePinHeaders,
-      pinnedPeerId: bodyPinnedPeer,
-    } = rewritePeerPinnedServiceInBody(serializedReq.body, serializedReq.headers)
-    if (servicePinBody !== serializedReq.body) {
-      serializedReq = { ...serializedReq, body: servicePinBody, headers: servicePinHeaders }
-      if (bodyPinnedPeer) {
-        log(`Model peer pin applied: peer=${bodyPinnedPeer.slice(0, 12)}...`)
+    let bodyPinnedPeer: string | null
+    if (dataCall) {
+      // A data request carries its `<peerId>@<service>` pin in the path, and its body is left alone.
+      const dataPin = rewritePeerPinnedDataService(serializedReq, dataCall)
+      serializedReq = dataPin.request
+      bodyPinnedPeer = dataPin.pinnedPeerId
+    } else {
+      const servicePin = rewritePeerPinnedServiceInBody(serializedReq.body, serializedReq.headers)
+      bodyPinnedPeer = servicePin.pinnedPeerId
+      if (servicePin.body !== serializedReq.body) {
+        serializedReq = { ...serializedReq, body: servicePin.body, headers: servicePin.headers }
       }
+    }
+    // Logged only when the pin changed the request (its path, or its body).
+    if (bodyPinnedPeer && serializedReq !== request) {
+      log(`Model peer pin applied: peer=${bodyPinnedPeer.slice(0, 12)}...`)
     }
 
     const requestProtocol = detectRequestServiceApiProtocol(serializedReq)
@@ -5682,7 +5725,7 @@ export class BuyerProxy {
               // this one usually takes; the last seller gets the full timeout. A
               // probe of a seller with no recent data waits no longer than the
               // seller it stands in for would.
-              attemptTimeoutMs: unmarkedAfter && !nativeVideo
+              attemptTimeoutMs: unmarkedAfter && !nativeVideo && !dataCallUnsafeToRetry
                 ? this._attemptTimeoutMs(selected === explored ? candidates[index + 1]! : selected, shape)
                 : null,
               teeBinding,
@@ -5718,6 +5761,22 @@ export class BuyerProxy {
           // Never retry a video on another seller: a create may already have
           // started (and been charged), and follow-ups only exist on one seller.
           if (nativeVideo) return result
+          // A data operation that may have run is not sent again, to this seller or
+          // another: only a seller that does not serve it, or a payment the buyer could
+          // not make (both before the operation runs), lets another seller take it. A 429
+          // may come from the seller's API after a partial run, so it is returned too.
+          if (dataCallUnsafeToRetry && !result.modelNotFound && !isBuyerFault(result)) {
+            // It still counts against the seller like any failed attempt, and a long
+            // retry-after still sends later calls to other sellers first.
+            if (result.statusCode === 429) {
+              const askedMs = retryAfterMs(result.responseHeaders, this._now())
+              if (askedMs !== null && askedMs > MODEL_RATE_LIMIT_MAX_RETRY_AFTER_MS) this._rememberRateLimited(rateLimitKey, askedMs)
+            } else if (result.statusCode !== 402) {
+              failedSellers.set(selected.peer.peerId, { serviceId: selected.serviceId, failure: classifyFailedAttempt(result) })
+            }
+            countFailures(null)
+            return result
+          }
           lastRetry = result
           if (!isBuyerFault(result) && !result.modelNotFound && result.statusCode !== 402) {
             const failure = classifyFailedAttempt(result)
@@ -6232,7 +6291,7 @@ export class BuyerProxy {
     // another seller, the seller's health, and the reply itself.
     const finishBufferedResponse = (
       response: SerializedHttpResponse,
-      { telemetry, latencyMs, sellerMs, modelNotFound, responseFault, isVideo, adaptedNoAnswer, untranslatedClientEmpty }: {
+      { telemetry, latencyMs, sellerMs, modelNotFound, responseFault, isVideo, isData, adaptedNoAnswer, untranslatedClientEmpty }: {
         telemetry: ResponseTelemetry
         latencyMs: number
         /** latencyMs from the answered attempt's send (payment negotiation left out); null when not timed. */
@@ -6240,6 +6299,8 @@ export class BuyerProxy {
         modelNotFound: boolean
         responseFault: ReturnType<typeof responseFaultAttribution>
         isVideo: boolean
+        /** A data call: the API's own answer, never judged by an inference answer's shape. */
+        isData: boolean
         adaptedNoAnswer?: boolean
         untranslatedClientEmpty?: boolean
       },
@@ -6248,7 +6309,7 @@ export class BuyerProxy {
       // Translated 2xx JSON replies follow the adapter's canonical no-answer verdict
       // (`endedWithoutAnswer`), matching streamed translations; native and non-JSON replies
       // keep the raw emptiness check.
-      const recognizedEmptyAnswer = response.statusCode < 300 && !isVideo && (
+      const recognizedEmptyAnswer = response.statusCode < 300 && !isVideo && !isData && (
         adaptedNoAnswer !== undefined
           ? adaptedNoAnswer
           : isEmptyAnswer(response.headers['content-type'], response.body)
@@ -6272,7 +6333,7 @@ export class BuyerProxy {
       res.end(Buffer.from(response.body))
       // A reply with no body is no answer for the client either; it is
       // neither retried nor counted against the seller, as before.
-      const bodiless = !isVideo && isBodilessCompletion(response.statusCode, response.body, requestForPeer.path)
+      const bodiless = !isVideo && !isData && isBodilessCompletion(response.statusCode, response.body, requestForPeer.path)
       if (recognizedEmptyAnswer) return { done: true, outcome: 'empty' }
       return bodiless || untranslatedClientEmpty ? { done: true, outcome: 'incomplete-client-answer', reason: 'empty' } : { done: true, outcome: 'completed' }
     }
@@ -6357,7 +6418,11 @@ export class BuyerProxy {
     // Forward through P2P
     const videoRoute = nativeVideoRoute(requestForPeer)
     // Video responses are JSON job objects or a streamed MP4, never SSE.
-    const wantsStreaming = clientWantsStreaming && !videoRoute
+    // A data call is one request and one buffered response: its body may carry
+    // a `stream` field of its own, which is the operation's and not a transport choice.
+    // A data call's answer is the API's own: judged by its status, never by inference answer shapes.
+    const dataCall = dataServiceRoute(requestForPeer) !== null
+    const wantsStreaming = clientWantsStreaming && !videoRoute && !dataCall
     if (videoRoute?.action === 'retrieve') {
       // The seller hands a job only to the buyer that created it: retrieve with the same wallet.
       const { protocol, resourceId } = videoRoute
@@ -6421,8 +6486,11 @@ export class BuyerProxy {
         }
       }
       prepared = adaptOpenAICompatibleErrorResponse(prepared, requestProtocol)
-      prepared = this._withFriendlyUploadLimitError(prepared, requestForPeer.body.length, requestedService)
-      if (prepared.statusCode === 402) {
+      // A data API's own answer (the seller node marked it), its 413 and its 402 among them,
+      // reaches the client unchanged.
+      const dataApiAnswer = dataCall && isDataProviderResponse(prepared)
+      if (!dataApiAnswer) prepared = this._withFriendlyUploadLimitError(prepared, requestForPeer.body.length, requestedService)
+      if (prepared.statusCode === 402 && !dataApiAnswer) {
         prepared = inject402PeerId(prepared, selectedPeer.peerId)
       }
       return { response: prepared, freeTierRefusal, adaptedNoAnswer, untranslatedClientEmpty }
@@ -6626,7 +6694,7 @@ export class BuyerProxy {
 
         // Non-streamed response — check if retryable
         return finishBufferedResponse(responseForClient, {
-          telemetry, latencyMs, sellerMs: sellerClock.elapsedAt(finishedAt), modelNotFound, responseFault, isVideo: false, adaptedNoAnswer, untranslatedClientEmpty,
+          telemetry, latencyMs, sellerMs: sellerClock.elapsedAt(finishedAt), modelNotFound, responseFault, isVideo: false, isData: false, adaptedNoAnswer, untranslatedClientEmpty,
         })
       } else {
         const maxVideoCostUsdc = videoRoute?.action === 'create' ? parseUsdcBaseUnits(maxVideoCostHeader) : null
@@ -6680,6 +6748,8 @@ export class BuyerProxy {
         const responseFault = responseFaultAttribution(response)
         const modelNotFound = !isControlPlaneServicesPath(requestForPeer.path)
           && isModelNotFoundResponse(response)
+          // A data provider's own model_not_found is its API's answer, not the seller refusing the service.
+          && !(dataCall && isDataProviderResponse(response))
         if (modelNotFound) {
           this._onModelNotFound(selectedPeer.peerId, requestedService)
         }
@@ -6701,7 +6771,7 @@ export class BuyerProxy {
         }
 
         return finishBufferedResponse(response, {
-          telemetry, latencyMs, sellerMs: sellerClock.elapsedAt(answeredAt), modelNotFound, responseFault, isVideo: Boolean(videoRoute), adaptedNoAnswer, untranslatedClientEmpty,
+          telemetry, latencyMs, sellerMs: sellerClock.elapsedAt(answeredAt), modelNotFound, responseFault, isVideo: Boolean(videoRoute), isData: dataCall, adaptedNoAnswer, untranslatedClientEmpty,
         })
       }
     } catch (err) {

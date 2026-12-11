@@ -1,0 +1,98 @@
+import { describe, expect, it, vi } from 'vitest';
+import type { Provider, SerializedHttpRequest, SerializedHttpResponse } from '@antseed/node';
+import { usePaymentNetwork } from './helpers/payment-network.js';
+
+/** What an x402 v2 API answers when the seller has not paid it: its own 402, not Antseed's payment step. */
+const UPSTREAM_PAYMENT_REQUIRED = { x402Version: 2, error: 'payment required', accepts: [] };
+/** An API answer shaped like Antseed's own payment step: still the API's, so it must never start one. */
+const LOOKALIKE_PAYMENT_REQUIRED = { error: 'payment_required', minBudgetPerRequest: '10000' };
+
+describe('data-service payment flow over buyer proxy', () => {
+  const network = usePaymentNetwork('data-service');
+  const { setupRpc, setupProxyNetwork } = network;
+
+  it('bills each delivered call as one completed request, and passes the API\'s own errors on free', async () => {
+    await setupRpc();
+    const operations: Array<{ path: string; body: string; headers: Record<string, string> }> = [];
+    const json = (req: SerializedHttpRequest, statusCode: number, body: unknown): SerializedHttpResponse => ({
+      requestId: req.requestId, statusCode, headers: { 'content-type': 'application/json' }, body: Buffer.from(JSON.stringify(body)),
+    });
+    // A provider for one data service: a search that refuses an unknown airport, and one path where
+    // the API's own 402 reaches the seller (a seller plugin that could not pay the API passes it on).
+    const flights: Provider = {
+      name: 'flights-api',
+      services: ['flights'],
+      pricing: { defaults: { inputUsdPerMillion: 0, outputUsdPerMillion: 0 } },
+      serviceApiProtocols: { flights: ['http-402'] },
+      serviceUnitBillingModels: { flights: { 'http-402': {
+        version: 1, components: [{ unit: 'completed_requests', priceUsd: 0.005 }],
+      } } },
+      maxConcurrency: 5,
+      getCapacity: () => ({ current: 0, max: 5 }),
+      async handleRequest(req: SerializedHttpRequest): Promise<SerializedHttpResponse> {
+        // The seller sees the bare service in the path, whatever pin the buyer used.
+        if (!req.path.startsWith('/v1/data/flights/')) return json(req, 404, { error: 'not found' });
+        const operationPath = req.path.slice('/v1/data/flights'.length);
+        if (operationPath === '/premium') return json(req, 402, UPSTREAM_PAYMENT_REQUIRED);
+        if (operationPath === '/lookalike') return json(req, 402, LOOKALIKE_PAYMENT_REQUIRED);
+        const body = Buffer.from(req.body).toString();
+        operations.push({ path: operationPath, body, headers: req.headers });
+        if (JSON.parse(body).from === 'ZZZ') return json(req, 400, { error: 'unknown airport' });
+        return json(req, 200, { flights: [{ id: 'LY1' }] });
+      },
+    };
+    const { port, discoveredSeller } = await setupProxyNetwork(flights);
+    const base = `http://127.0.0.1:${port}/v1/data/${discoveredSeller.peerId}@flights`;
+    const paymentEvents: string[] = [];
+    network.buyerNode!.on('payment:required', () => paymentEvents.push('required'));
+    network.buyerNode!.on('payment:signed', () => paymentEvents.push('signed'));
+
+    // The body is the operation's own; a `model` field in it names nothing on Antseed.
+    const search = (from: string) => fetch(`${base}/search?limit=5`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ from, to: 'LIS', model: 'economy' }),
+    });
+    const bpm = network.buyerNode!.buyerPaymentManager!;
+    const first = await search('TLV');
+    expect(first.status, await first.clone().text()).toBe(200);
+    expect(await first.json()).toEqual({ flights: [{ id: 'LY1' }] });
+    // The buyer works out the charge itself, from the service named in the path.
+    await vi.waitFor(() => expect(bpm.getVerifiedCost(discoveredSeller.peerId)).toBe(5_000n));
+    // An error answer is free on both sides.
+    expect((await search('ZZZ')).status).toBe(400);
+    expect((await search('TLV')).status).toBe(200);
+
+    await vi.waitFor(() => expect(bpm.getCumulativeAmount(discoveredSeller.peerId)).toBe(10_000n));
+    expect(bpm.getVerifiedCost(discoveredSeller.peerId)).toBe(10_000n);
+
+    // An encoded parameter and a trailing slash are the operation's own path: served and billed.
+    const encoded = await fetch(`${base}/airports/New%20York/`, {
+      method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ from: 'TLV' }),
+    });
+    expect(encoded.status, await encoded.clone().text()).toBe(200);
+    await vi.waitFor(() => expect(bpm.getVerifiedCost(discoveredSeller.peerId)).toBe(15_000n));
+
+    const requiredBefore = paymentEvents.filter((event) => event === 'required').length;
+    // The API's own 402 reaches the buyer as sent: free, and never read as Antseed's payment step.
+    const premium = await fetch(`${base}/premium`, { method: 'POST', headers: { 'content-type': 'application/json' }, body: '{}' });
+    expect(premium.status).toBe(402);
+    expect(await premium.json()).toEqual(UPSTREAM_PAYMENT_REQUIRED);
+    // The API's 402 started no payment step of its own.
+    expect(paymentEvents.filter((event) => event === 'required')).toHaveLength(requiredBefore);
+    await vi.waitFor(() => expect(bpm.getVerifiedCost(discoveredSeller.peerId)).toBe(15_000n));
+
+    // Nor is a 402 whose body reads like Antseed's own payment step, and the channel carries on.
+    const lookalike = await fetch(`${base}/lookalike`, { method: 'POST', headers: { 'content-type': 'application/json' }, body: '{}' });
+    expect(lookalike.status).toBe(402);
+    expect(await lookalike.json()).toEqual(LOOKALIKE_PAYMENT_REQUIRED);
+    expect(paymentEvents.filter((event) => event === 'required')).toHaveLength(requiredBefore);
+    expect((await search('TLV')).status).toBe(200);
+    await vi.waitFor(() => expect(bpm.getCumulativeAmount(discoveredSeller.peerId)).toBe(20_000n));
+    expect(bpm.getVerifiedCost(discoveredSeller.peerId)).toBe(20_000n);
+
+    // The seller receives the bare service in the path and the operation's body unchanged.
+    expect(operations.map((entry) => entry.path)).toEqual(['/search?limit=5', '/search?limit=5', '/search?limit=5', '/airports/New%20York/', '/search?limit=5']);
+    expect(JSON.parse(operations[0]!.body)).toEqual({ from: 'TLV', to: 'LIS', model: 'economy' });
+  }, 60_000);
+});

@@ -8,7 +8,8 @@ import type { PeerMetadata } from '../src/discovery/peer-metadata.js';
 // codec signed before it was split into per-version files, v13's of the bytes
 // it signed when v14 was added, v14's of the bytes it signed before v15 (speech)
 // was added, v15's of the bytes it signed when v15 was added, and v16-v18's of
-// the bytes they signed when v19 (reasoning efforts) was added: buyers verify
+// the bytes they signed when v19 (reasoning efforts) was added, and v20's
+// of the bytes it signed when v20 (data services) was added: buyers verify
 // those exact bytes, so they must never change.
 const fixture = (version: number): PeerMetadata => {
   const metadata = {
@@ -60,6 +61,15 @@ const fixture = (version: number): PeerMetadata => {
     metadata.providers[0].serviceCapabilities.m1.reasoningEfforts = ["medium", "high", "low"];
     metadata.providers[0].serviceCapabilities.m2 = { reasoning: true, reasoningEfforts: [] };
   }
+  if (version >= 20) {
+    const provider = metadata.providers[0];
+    provider.services = [...provider.services, "flights"];
+    provider.serviceApiProtocols = { ...provider.serviceApiProtocols, flights: ["http-402"] };
+    provider.serviceUnitBillingModels = {
+      ...provider.serviceUnitBillingModels,
+      flights: { "http-402": { version: 1, components: [{ unit: "completed_requests", priceUsd: 0.012 }] } },
+    };
+  }
   if (version < 12) {
     metadata.providers = metadata.providers.map((provider: any) => {
       const { serviceCapabilities: _capabilities, ...rest } = provider;
@@ -81,6 +91,7 @@ const GOLDEN_SHA256: Record<number, string> = {
   17: '625ea49bf482f02259ec87e5a9fc5d9201dc8161f402465f81216baa3f7f6efe',
   18: 'c1d6da3bd6d583d2c1e5546faad13af66e91ef8380df9d1291c2066199fd18a6',
   19: '6f878eb25c152a3a8cf16e618334f8e250310caf01c3c5f7114ce932fc47916b',
+  20: 'b9ca7152f01c51ecce6278f0934920b7c4aa044f0dd822701f26192d4af4b954',
 };
 
 describe('metadata signing bytes', () => {
@@ -107,7 +118,7 @@ describe('metadata signing bytes', () => {
   // and survive its own codec unchanged.
   for (const version of SERVED_METADATA_VERSIONS) {
     it(`builds a valid v${version} document from the newest metadata`, () => {
-      const latest = { ...fixture(15), signature: 'ab'.repeat(65) };
+      const latest = { ...fixture(20), signature: 'ab'.repeat(65) };
       latest.providers = [...latest.providers, {
         // A wildcard provider that describes a speech service and a chat one.
         provider: 'wild', services: [], defaultPricing: { inputUsdPerMillion: 1, outputUsdPerMillion: 1 },
@@ -126,6 +137,9 @@ describe('metadata signing bytes', () => {
       const speech = document.providers.some((provider) =>
         Object.values(provider.serviceApiProtocols ?? {}).some((protocols) => protocols.includes('openai-audio-speech')));
       expect(speech).toBe(version >= 15);
+      const data = document.providers.some((provider) =>
+        provider.services.includes('flights') || Object.keys(provider.serviceApiProtocols ?? {}).includes('flights'));
+      expect(data).toBe(version >= 20);
       expect(document.providers.find((provider) => provider.provider === 'wild')?.services).toEqual([]);
     });
   }
