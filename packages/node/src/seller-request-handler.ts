@@ -1321,6 +1321,7 @@ export class SellerRequestHandler {
         const latencyMs = finishedAt - startTime;
         // Video jobs are polled and downloaded on their own schedule: their timing says nothing about the model.
         if (!videoRoute && requestedModel !== 'unknown') {
+          streamOutcome.finish(finishedAt);
           const { firstTokenAt } = streamOutcome;
           this._deps.servicePerformance?.record(provider.name, requestedModel, {
             ok: failureMessage === null && !streamOutcome.failed && !isUpstreamFailureStatus(statusCode),
