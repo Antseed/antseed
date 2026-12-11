@@ -37,17 +37,15 @@ export interface ServiceApiRequestTransformOptions {
   to: ServiceApiProtocol;
   streamRequested?: boolean;
   /**
-   * For an `openai-chat-completions` target: keep the prompt cache breakpoints the client declared as
-   * Anthropic-style `cache_control: { type: 'ephemeral' }` markers on the exact system block, tool definition,
-   * or content part the client marked, splitting multi-block text into content parts so an unmarked suffix
-   * stays unmarked after the breakpoint. A marked tool call, which Chat Completions cannot mark directly,
-   * closes the prefix on the last non-blank text of its assistant message when there is any. Empty or
-   * whitespace-only text and images are never marked, and a marker on an image, blank text, or a discarded
-   * block or tool is omitted rather than moved onto unmarked content. A text-only system, assistant or tool
-   * message that gets one is sent as content parts instead of a string. Many Chat Completions upstreams read
-   * them, but a strict one may reject the unknown field or that shape, and nothing here sends the request again
-   * without them, so this is off by default for standalone callers. Breakpoints are only kept, never
-   * synthesized, and `cache_control.ttl` is not carried.
+   * Off by default. For `openai-chat-completions` targets that accept Anthropic-style `cache_control`,
+   * preserve client-declared breakpoints (including request-level `cache_control` and validated
+   * `ttl: '5m' | '1h'`; other `ttl` values are omitted) without synthesizing new ones. Each marker
+   * stays on the exact system block, tool definition, tool result, or content part the client marked
+   * (splitting multi-block text around breakpoints); a marked tool call closes the prefix on preceding
+   * assistant text when present and is omitted when no text precedes it, while images, blank text, and
+   * discarded blocks or tools are never marked. Strict upstreams may reject `cache_control` or
+   * content-part arrays on text-only `system`, `assistant`, or `tool` messages; the adapter does not
+   * retry without them.
    */
   chatCacheControl?: boolean;
 }

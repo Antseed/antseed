@@ -1,6 +1,6 @@
 import { describe, it, expect, vi } from 'vitest';
 import type { SerializedHttpRequest, SerializedHttpResponse, ServiceApiProtocol } from '../src/types.js';
-import { transformRequest } from '../src/request-transform.js';
+import { renderRequestBodyAsOpenAIChat, transformRequest } from '../src/request-transform.js';
 import { transformResponse } from '../src/response-transform.js';
 import { createStreamingAdapter } from '../src/stream-transform.js';
 import {
@@ -744,27 +744,105 @@ describe('prompt cache breakpoints', () => {
       expect(messages[1]).toMatchObject({ role: 'assistant', content: 'Reading it.' });
     });
 
-    it('keeps a breakpoint whose marker names a ttl, and sends it without the ttl', () => {
-      const withTtl = { type: 'ephemeral', ttl: '1h' };
+    it('preserves validated cache_control.ttl (5m and 1h) on every breakpoint and drops invalid ttl or unknown keys', () => {
+      const ttl1h = { type: 'ephemeral', ttl: '1h' };
+      const ttl5m = { type: 'ephemeral', ttl: '5m' };
+      const invalidTtl = { type: 'ephemeral', ttl: '2h', scope: 'org' };
       const body = toChat({
         model: 'claude-sonnet',
         max_tokens: 128,
-        system: [{ type: 'text', text: long, cache_control: withTtl }],
+        system: [
+          { type: 'text', text: 'static rules', cache_control: ttl1h },
+          { type: 'text', text: 'recent rules', cache_control: ttl5m },
+          { type: 'text', text: 'extra rules', cache_control: invalidTtl },
+        ],
         tools: [
-          { name: 'read', description: 'Read a file', input_schema: { type: 'object' } },
-          { name: 'write', description: 'Write a file', input_schema: { type: 'object' }, cache_control: withTtl },
+          { name: 'read', description: 'Read a file', input_schema: { type: 'object' }, cache_control: ttl1h },
+          { name: 'write', description: 'Write a file', input_schema: { type: 'object' }, cache_control: ttl5m },
+          { name: 'list', description: 'List files', input_schema: { type: 'object' }, cache_control: { type: 'ephemeral', ttl: 300 } },
         ],
         messages: [
-          { role: 'user', content: 'first question' },
-          { role: 'assistant', content: 'noted' },
-          { role: 'user', content: [{ type: 'text', text: long, cache_control: withTtl }] },
+          {
+            role: 'user',
+            content: [
+              { type: 'text', text: 'part 1h', cache_control: ttl1h },
+              { type: 'text', text: 'part 5m', cache_control: ttl5m },
+              { type: 'text', text: 'part plain', cache_control: invalidTtl },
+            ],
+          },
+          {
+            role: 'assistant',
+            content: [
+              { type: 'text', text: 'Checking.' },
+              { type: 'tool_use', id: 'toolu_1', name: 'read', input: { path: 'a.ts' }, cache_control: ttl1h },
+            ],
+          },
+          {
+            role: 'assistant',
+            content: [
+              { type: 'text', text: 'Follow-up.', cache_control: ttl5m },
+              { type: 'text', text: 'Dynamic note.' },
+            ],
+          },
+          {
+            role: 'user',
+            content: [
+              { type: 'tool_result', tool_use_id: 'toolu_1', content: 'file body', cache_control: ttl1h },
+            ],
+          },
         ],
       }, true);
       const messages = messagesOf(body);
-      expect(messages[0]).toEqual({ role: 'system', content: [{ type: 'text', text: long, cache_control: ephemeral }] });
-      expect(messages.at(-1)).toEqual({ role: 'user', content: [{ type: 'text', text: long, cache_control: ephemeral }] });
-      expect((body.tools as Array<Record<string, unknown>>).at(-1)!.cache_control).toEqual(ephemeral);
-      expect(JSON.stringify(body)).not.toContain('ttl');
+      expect(messages[0]).toEqual({
+        role: 'system',
+        content: [
+          { type: 'text', text: 'static rules', cache_control: ttl1h },
+          { type: 'text', text: 'recent rules', cache_control: ttl5m },
+          { type: 'text', text: 'extra rules', cache_control: ephemeral },
+        ],
+      });
+      expect(messages[1]).toEqual({
+        role: 'user',
+        content: [
+          { type: 'text', text: 'part 1h', cache_control: ttl1h },
+          { type: 'text', text: 'part 5m', cache_control: ttl5m },
+          { type: 'text', text: 'part plain', cache_control: ephemeral },
+        ],
+      });
+      expect(messages[2]).toEqual({
+        role: 'assistant',
+        content: [
+          { type: 'text', text: 'Checking.', cache_control: ttl1h },
+          { type: 'text', text: 'Follow-up.', cache_control: ttl5m },
+          { type: 'text', text: 'Dynamic note.' },
+        ],
+        tool_calls: [{ id: 'toolu_1', type: 'function', function: { name: 'read', arguments: '{"path":"a.ts"}' } }],
+      });
+      expect(messages[3]).toEqual({
+        role: 'tool',
+        tool_call_id: 'toolu_1',
+        content: [{ type: 'text', text: 'file body', cache_control: ttl1h }],
+      });
+      expect(body.tools).toEqual([
+        { type: 'function', function: { name: 'read', description: 'Read a file', parameters: { type: 'object' } }, cache_control: ttl1h },
+        { type: 'function', function: { name: 'write', description: 'Write a file', parameters: { type: 'object' } }, cache_control: ttl5m },
+        { type: 'function', function: { name: 'list', description: 'List files', parameters: { type: 'object' } }, cache_control: ephemeral },
+      ]);
+      expect(JSON.stringify(body)).not.toContain('scope');
+      expect(JSON.stringify(body)).not.toContain('2h');
+
+      // Anthropic round-trip preserves validated ttl as well.
+      const canonical = normalizeAnthropicMessagesRequestBody({
+        model: 'claude-sonnet',
+        max_tokens: 128,
+        system: [{ type: 'text', text: long, cache_control: ttl1h }],
+        tools: [{ name: 'write', description: 'Write a file', input_schema: { type: 'object' }, cache_control: ttl5m }],
+        messages: [{ role: 'user', content: [{ type: 'text', text: long, cache_control: ttl1h }] }],
+      });
+      const rendered = renderCanonicalRequestToAnthropicMessagesBody(canonical);
+      expect(rendered.system).toEqual([{ type: 'text', text: long, cache_control: ttl1h }]);
+      expect((rendered.tools as Array<Record<string, unknown>>)[0]!.cache_control).toEqual(ttl5m);
+      expect((rendered.messages as Array<{ content: Array<Record<string, unknown>> }>)[0]!.content[0]!.cache_control).toEqual(ttl1h);
     });
 
     it('never synthesizes breakpoints a client did not declare', () => {
@@ -1133,6 +1211,206 @@ describe('prompt cache breakpoints', () => {
             { type: 'text', text: 'Dynamic question', cache_control: ephemeral },
           ],
         }]);
+      });
+
+      it('preserves top-level cache_control (with and without ttl) only when chatCacheControl is enabled, and round-trips to Anthropic', () => {
+        const autoRequest = (rootCacheControl: unknown) => ({
+          model: 'claude-sonnet',
+          max_tokens: 128,
+          cache_control: rootCacheControl,
+          system: long,
+          messages: [{ role: 'user', content: 'Explain section 4.' }],
+        });
+
+        // Plain ephemeral and validated TTLs ('5m' | '1h') survive when chatCacheControl is true.
+        expect(toChat(autoRequest({ type: 'ephemeral' }), true).cache_control).toEqual({ type: 'ephemeral' });
+        expect(toChat(autoRequest({ type: 'ephemeral', ttl: '1h' }), true).cache_control).toEqual({ type: 'ephemeral', ttl: '1h' });
+        expect(toChat(autoRequest({ type: 'ephemeral', ttl: '5m' }), true).cache_control).toEqual({ type: 'ephemeral', ttl: '5m' });
+        // Invalid ttl or extra keys are stripped to plain ephemeral.
+        expect(toChat(autoRequest({ type: 'ephemeral', ttl: '2h', scope: 'org' }), true).cache_control).toEqual({ type: 'ephemeral' });
+
+        // Fresh object copy on every render (never aliased to canonical or between renders).
+        const canonical = normalizeAnthropicMessagesRequestBody(autoRequest({ type: 'ephemeral', ttl: '1h' }));
+        expect(canonical.cacheBreakpoints).toEqual({
+          root: { type: 'ephemeral', ttl: '1h' },
+          instructions: false,
+          tools: false,
+          inputIndices: [],
+        });
+        const firstRender = renderCanonicalRequestToOpenAIChatBody(canonical, { cacheControl: true });
+        const secondRender = renderCanonicalRequestToOpenAIChatBody(canonical, { cacheControl: true });
+        expect(firstRender.cache_control).not.toBe(secondRender.cache_control);
+        expect(firstRender.cache_control).not.toBe(canonical.cacheBreakpoints!.root);
+
+        // Off by default and when chatCacheControl is false, and never emitted by renderRequestBodyAsOpenAIChat.
+        for (const chatCacheControl of [undefined, false]) {
+          const disabled = toChat(autoRequest({ type: 'ephemeral', ttl: '1h' }), chatCacheControl);
+          expect(disabled.cache_control).toBeUndefined();
+          expect(JSON.stringify(disabled)).not.toContain('cache_control');
+        }
+        expect(renderRequestBodyAsOpenAIChat('anthropic-messages', autoRequest({ type: 'ephemeral', ttl: '1h' }))!.cache_control).toBeUndefined();
+
+        // Invalid root cache_control values are ignored.
+        for (const invalid of [null, false, {}, 'ephemeral', { type: 'persistent' }]) {
+          expect(normalizeAnthropicMessagesRequestBody(autoRequest(invalid)).cacheBreakpoints).toBeUndefined();
+          expect(toChat(autoRequest(invalid), true).cache_control).toBeUndefined();
+        }
+
+        // Anthropic round-trip preserves root cache_control without synthesizing extra block breakpoints on a long prompt.
+        const anthropicRendered = renderCanonicalRequestToAnthropicMessagesBody(canonical);
+        expect(anthropicRendered.cache_control).toEqual({ type: 'ephemeral', ttl: '1h' });
+        expect(anthropicRendered.cache_control).not.toBe(canonical.cacheBreakpoints!.root);
+        expect(anthropicRendered.system).toBe(long);
+        expect((anthropicRendered.messages as Array<{ content: Array<Record<string, unknown>> }>)[0]!.content[0]!.cache_control).toBeUndefined();
+      });
+
+      it('never leaks instructions or tools breakpoints from empty/blank system blocks or discarded nameless tools', () => {
+        const discardedRequest = {
+          model: 'claude-sonnet',
+          max_tokens: 128,
+          system: [
+            { type: 'text', text: '', cache_control: ephemeral },
+            { type: 'text', text: 'dynamic system' },
+          ],
+          tools: [
+            { type: 'mcp_toolset', mcp_server_name: 'srv', cache_control: ephemeral },
+            { name: 'write', description: 'Write a file', input_schema: { type: 'object' } },
+          ],
+          messages: [{ role: 'user', content: 'hi' }],
+        };
+        const canonical = normalizeAnthropicMessagesRequestBody(discardedRequest);
+        expect(canonical.cacheBreakpoints).toBeUndefined();
+
+        // Anthropic round-trip must not shift discarded markers onto unmarked system or tool entries.
+        const anthropicRendered = renderCanonicalRequestToAnthropicMessagesBody(canonical);
+        expect(anthropicRendered.system).toBe('dynamic system');
+        expect(anthropicRendered.tools).toEqual([
+          { name: 'write', description: 'Write a file', input_schema: { type: 'object' } },
+        ]);
+
+        // Mutating canonical.instructions must not invent a system breakpoint.
+        canonical.instructions = 'mutated dynamic system';
+        const chatAfterMutation = renderCanonicalRequestToOpenAIChatBody(canonical, { cacheControl: true });
+        expect((chatAfterMutation.messages as Array<Record<string, unknown>>)[0]).toEqual({
+          role: 'system',
+          content: 'mutated dynamic system',
+        });
+
+        // Blank (whitespace-only) marked system block must also never set instructions: true or shift in Anthropic.
+        const blankCanonical = normalizeAnthropicMessagesRequestBody({
+          model: 'claude-sonnet',
+          max_tokens: 128,
+          system: [
+            { type: 'text', text: '   ', cache_control: ephemeral },
+            { type: 'text', text: 'dynamic system' },
+          ],
+          messages: [{ role: 'user', content: 'hi' }],
+        });
+        expect(blankCanonical.cacheBreakpoints).toBeUndefined();
+        expect(renderCanonicalRequestToAnthropicMessagesBody(blankCanonical).system).toBe('   \ndynamic system');
+
+        // A discarded empty system marker must not suppress synthesized caching on a long prompt.
+        const longWithEmptyMarkedSystem = normalizeAnthropicMessagesRequestBody({
+          model: 'claude-sonnet',
+          max_tokens: 128,
+          system: [{ type: 'text', text: '', cache_control: ephemeral }],
+          messages: [{ role: 'user', content: long }],
+        });
+        expect(longWithEmptyMarkedSystem.cacheBreakpoints).toBeUndefined();
+        const synthesized = renderCanonicalRequestToAnthropicMessagesBody(longWithEmptyMarkedSystem);
+        expect((synthesized.messages as Array<{ content: Array<Record<string, unknown>> }>)[0]!.content[0]!.cache_control).toEqual(ephemeral);
+      });
+
+      it('omits a marker on a text-less thinking + tool_use turn without emitting empty text or tool_calls.cache_control', () => {
+        const body = toChat({
+          model: 'claude-sonnet',
+          max_tokens: 128,
+          messages: [
+            { role: 'user', content: 'read the file' },
+            {
+              role: 'assistant',
+              content: [
+                { type: 'thinking', thinking: 'let me inspect the file', signature: 'sig_provider' },
+                { type: 'tool_use', id: 'toolu_1', name: 'read', input: { path: 'a.ts' }, cache_control: { type: 'ephemeral', ttl: '1h' } },
+              ],
+            },
+          ],
+        }, true);
+        expect(messagesOf(body).at(-1)).toEqual({
+          role: 'assistant',
+          content: '',
+          tool_calls: [{ id: 'toolu_1', type: 'function', function: { name: 'read', arguments: '{"path":"a.ts"}' } }],
+        });
+        expect(JSON.stringify(body)).not.toContain('cache_control');
+      });
+
+      it('does not shift a hand-built item-level breakpoint on an empty follow-up assistant message onto earlier unmarked text', () => {
+        const body = renderCanonicalRequestToOpenAIChatBody({
+          model: 'claude-sonnet',
+          stream: false,
+          input: [
+            { type: 'message', role: 'user', content: [{ type: 'text', text: 'read the file' }] },
+            { type: 'message', role: 'assistant', content: [{ type: 'text', text: 'Reading it.' }] },
+            { type: 'function_call', id: 'call_1', name: 'read', arguments: '{}' },
+            { type: 'message', role: 'assistant', content: [] },
+          ],
+          cacheBreakpoints: { instructions: false, tools: false, inputIndices: [3] },
+        }, { groupAssistantToolCallsWithPreviousMessage: true, cacheControl: true });
+        expect((body.messages as Array<Record<string, unknown>>).at(-1)).toEqual({
+          role: 'assistant',
+          content: 'Reading it.',
+          tool_calls: [{ id: 'call_1', type: 'function', function: { name: 'read', arguments: '{}' } }],
+        });
+      });
+
+      it('does not overwrite an existing text marker ttl when a marked tool call closes on that same text part', () => {
+        const ttl1h = { type: 'ephemeral', ttl: '1h' };
+        const ttl5m = { type: 'ephemeral', ttl: '5m' };
+        // Form 1: client marked assistant text with ttl '1h', then a plain-marked tool_use in the same turn.
+        const textThenCall = toChat({
+          model: 'claude-sonnet',
+          max_tokens: 128,
+          messages: [
+            { role: 'user', content: 'go' },
+            {
+              role: 'assistant',
+              content: [
+                { type: 'text', text: 'Checking.', cache_control: ttl1h },
+                { type: 'tool_use', id: 'toolu_1', name: 'read', input: {}, cache_control: ephemeral },
+              ],
+            },
+          ],
+        }, true);
+        expect(messagesOf(textThenCall).at(-1)).toEqual({
+          role: 'assistant',
+          content: [{ type: 'text', text: 'Checking.', cache_control: ttl1h }],
+          tool_calls: [{ id: 'toolu_1', type: 'function', function: { name: 'read', arguments: '{}' } }],
+        });
+
+        // Form 2: unmarked assistant text followed by two marked tool_use calls (ttl '1h', then '5m').
+        const twoCalls = toChat({
+          model: 'claude-sonnet',
+          max_tokens: 128,
+          messages: [
+            { role: 'user', content: 'go' },
+            {
+              role: 'assistant',
+              content: [
+                { type: 'text', text: 'Checking.' },
+                { type: 'tool_use', id: 'toolu_1', name: 'read', input: {}, cache_control: ttl1h },
+                { type: 'tool_use', id: 'toolu_2', name: 'write', input: {}, cache_control: ttl5m },
+              ],
+            },
+          ],
+        }, true);
+        expect(messagesOf(twoCalls).at(-1)).toEqual({
+          role: 'assistant',
+          content: [{ type: 'text', text: 'Checking.', cache_control: ttl1h }],
+          tool_calls: [
+            { id: 'toolu_1', type: 'function', function: { name: 'read', arguments: '{}' } },
+            { id: 'toolu_2', type: 'function', function: { name: 'write', arguments: '{}' } },
+          ],
+        });
       });
     });
   });
