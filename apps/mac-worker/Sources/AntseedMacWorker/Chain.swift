@@ -187,10 +187,11 @@ struct Chain {
                 WorkerPayment.saturating(Array(held[0..<32])))
     }
 
-    /// When the pool may give what it still holds for `channel` to its remainder recipient
-    /// (`heldReleaseAt`, unix seconds); until then the pool's seller can still pay its workers from
-    /// it (`attributeHeld`). 0 while no release was scheduled: the channel is open, or it ended
-    /// without the pool's close and nobody started its release yet.
+    /// From when anyone may release what the pool still holds for `channel` to its remainder
+    /// recipient (`heldReleaseAt`, unix seconds). It only makes that releasable: until a release
+    /// actually happens the pool's seller can still pay its workers from it (`attributeHeld`). 0 while
+    /// no release was scheduled: the channel is open, or it ended without the pool's close and nobody
+    /// started its release yet.
     func heldReleaseAt(channel: String, pool: String) async throws -> UInt64 {
         let id = try Data(hexString: channel)
         guard id.count == 32 else { throw Failure.rpc("A channel id is 32 bytes") }

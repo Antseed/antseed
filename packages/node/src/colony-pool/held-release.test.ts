@@ -63,7 +63,7 @@ describe('settleEndedChannelHeld', () => {
     expect(await settleEndedChannelHeld(pool, signer, CHANNELS, CHANNEL, null, (line) => lines.push(line)))
       .toBe(Number(RELEASE_AT) * 1000 + HELD_RELEASE_MARGIN_MS);
     expect(pool.releaseHeldFrom).toHaveBeenCalledOnce();
-    expect(lines.join('\n')).toMatch(/can pay worker tails from until 2030-/);
+    expect(lines.join('\n')).toMatch(/can pay worker tails from until it is released, which anyone may do from 2030-/);
   });
 
   it('pays the latest auth\'s worker tail from the hold before waiting for the window', async () => {

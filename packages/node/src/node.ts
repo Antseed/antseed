@@ -2041,9 +2041,9 @@ export class AntseedNode extends EventEmitter {
 
   /**
    * A colony pool contract holds what a channel settled without a worker
-   * attribution; its operators can pay buyer-signed tails from it while the
-   * channel is open and for a claim window after it ended; then a release
-   * gives the rest to the remainder recipient. Here, for each channel this
+   * attribution; its operators can pay buyer-signed tails from it until a
+   * release gives the rest to the remainder recipient, which anyone may send
+   * once a claim window after the channel ended has passed. Here, for each channel this
    * seller stopped tracking, the buyer's latest auth (the one this seller's
    * worker admission accepted) pays its worker tail from that hold, sent from
    * this node's operator key, if the settlement did not, and the rest is released once the window passed,

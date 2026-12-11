@@ -112,18 +112,19 @@ enum WorkerPayment {
     /// What to log once a channel this worker served ended and the pool credited it `credited` of the
     /// `trusted` its buyer's payments attributed to it; nil when nothing is short. From what the
     /// channel still holds unattributed (`held`) the pool's seller can still pay this worker
-    /// (AntseedColonyPool.attributeHeld, which only the pool's operators may submit) until `releaseAt`
-    /// (unix seconds; 0 while no release was started); after that the pool's remainder recipient takes it.
+    /// (AntseedColonyPool.attributeHeld, which only the pool's operators may submit) until someone
+    /// releases it to the pool's remainder recipient. `releaseAt` (unix seconds; 0 while no release was
+    /// started) is when anyone may: it makes the rest releasable, and moves nothing by itself.
     static func closedChannelNote(channel: String, trusted: UInt64, credited: UInt64, held: UInt64, releaseAt: UInt64, now: Date = Date()) -> String? {
         guard credited < trusted else { return nil }
         let unpaid = "channel \(channel.prefix(18))… closed with \(trusted - credited) of the \(trusted) USDC units the buyer signed to this Mac unpaid"
-        guard held > 0, releaseAt == 0 || TimeInterval(releaseAt) > now.timeIntervalSince1970 else {
-            return unpaid + ": the pool settled an older payment, and its remainder recipient took the rest"
-        }
-        let until = releaseAt == 0
-            ? "until its release is started and the claim window after it ends"
-            : "until \(ISO8601DateFormatter().string(from: Date(timeIntervalSince1970: TimeInterval(releaseAt))))"
-        return unpaid + ": the pool still holds unattributed proceeds on it, from which the pool's seller can still pay this Mac \(until) (a worker cannot claim them itself)"
+        guard held > 0 else { return unpaid + ": the pool settled an older payment, and holds nothing more on the channel to pay it from" }
+        let release = releaseAt == 0
+            ? "which a first release call allows after a 7-day wait"
+            : TimeInterval(releaseAt) <= now.timeIntervalSince1970
+                ? "which anyone may do now"
+                : "which anyone may do from \(ISO8601DateFormatter().string(from: Date(timeIntervalSince1970: TimeInterval(releaseAt))))"
+        return unpaid + ": the pool still holds unattributed proceeds on it, from which the pool's seller can still pay this Mac until someone releases them to the pool's remainder recipient, \(release) (a worker cannot claim them itself)"
     }
 
     /// What of `attributed` (signed to this worker at the channel's cumulative amount `cumulative`)
@@ -132,10 +133,14 @@ enum WorkerPayment {
     /// attribution from a settlement's new delta first, then from that held value, so attribution
     /// beyond what it already credited plus both is credit nothing funds. The held value is shared by
     /// the channel's workers: one may draw it first, and then `WorkerPaymentLedger.reconcile` owes the
-    /// rest again. A payment below the settled amount can no longer be submitted at all. The node
-    /// worker's redeemableAttribution.
+    /// rest again. This is the worker's admission rule, and a cautious one: a payment at or below the
+    /// settled amount can't advance settlement, so it counts only the held value (at it) or nothing
+    /// beyond what was credited (below it). The pool's operator can still pay either one's tail from
+    /// the held value with `attributeHeld`, whatever its amount; the worker counts that once the
+    /// contract credits it. The node worker's redeemableAttribution.
     static func redeemable(attributed: UInt64, cumulative: UInt64, settled: UInt64, credited: UInt64, held: UInt64) -> UInt64 {
-        // At the settled amount only a close or top-up can submit it, paying it from the held value alone.
+        // At or below the settled amount it can't advance settlement: only the held value (a close,
+        // top-up or attributeHeld at it) or what was credited (below it) counts.
         guard cumulative >= settled else { return min(attributed, credited) }
         let (partial, overflow) = credited.addingReportingOverflow(cumulative - settled)
         let (cap, overflow2) = partial.addingReportingOverflow(held)
@@ -412,8 +417,8 @@ final class WorkerPaymentLedger {
         }
         let short = account.checkpoints.contains { counted($0) < $0.attributed }
         // A payment at exactly the settled amount (a tail at the reserve ceiling, where the buyer
-        // can't advance) is paid from the held value at the channel's close or top-up, so it is
-        // kept until a settlement moves past it.
+        // can't advance) is paid from the held value at the channel's close or top-up, or by the
+        // operator's attributeHeld, so it is kept until a settlement moves past it.
         account.checkpoints.removeAll { $0.cumulative < settled }
         if short {
             let redeemable = account.checkpoints.map(counted).reduce(credited, max)

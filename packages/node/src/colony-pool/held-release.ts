@@ -19,7 +19,8 @@ export type HeldReleaseClient = Pick<
  * and `latestAuth` is the auth its worker admission accepted. Then the rest
  * goes to the remainder recipient (`releaseHeld`) once the held claim window
  * has passed; a channel that ended without the pool's close starts that
- * window with its first release. Each step is simulated before it is sent, so
+ * window with its first release. The window's end only makes the rest
+ * releasable: until a release goes through, a tail can still be paid. Each step is simulated before it is sent, so
  * a step with nothing to do costs a read, not a transaction.
  *
  * Returns when to call again (ms since the epoch) while the window is open,
@@ -60,6 +61,6 @@ export async function settleEndedChannelHeld(
   // That release started the claim window.
   const releaseAt = await client.heldClaimableUntil(channelsAddress, channelId);
   if (releaseAt === null) throw new Error(`colony pool channel ${channel} still holds USDC after a release`);
-  log(`Colony pool channel ${channel} holds USDC the pool's operator can pay worker tails from until ${new Date(Number(releaseAt) * 1000).toISOString()} (tx ${hash.slice(0, 12)}...)`);
+  log(`Colony pool channel ${channel} holds USDC the pool's operator can pay worker tails from until it is released, which anyone may do from ${new Date(Number(releaseAt) * 1000).toISOString()} (tx ${hash.slice(0, 12)}...)`);
   return Number(releaseAt) * 1000 + HELD_RELEASE_MARGIN_MS;
 }

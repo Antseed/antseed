@@ -506,17 +506,21 @@ final class WorkerPaymentTests: XCTestCase {
         let open = try XCTUnwrap(WorkerPayment.closedChannelNote(channel: channel, trusted: 900, credited: 600, held: 50,
                                                                  releaseAt: 1_800_086_400, now: now))
         XCTAssertTrue(open.contains("300 of the 900"), open)
-        XCTAssertTrue(open.contains("the pool's seller can still pay this Mac until 2027-01-16T08:00:00Z"), open)
+        XCTAssertTrue(open.contains("the pool's seller can still pay this Mac until someone releases them to the pool's remainder recipient, which anyone may do from 2027-01-16T08:00:00Z"), open)
+
+        // Past the release time nothing moved yet: the seller can still pay it until a release does.
+        let releasable = try XCTUnwrap(WorkerPayment.closedChannelNote(channel: channel, trusted: 900, credited: 600, held: 50,
+                                                                       releaseAt: 1_800_000_000, now: now))
+        XCTAssertTrue(releasable.contains("can still pay this Mac until someone releases them"), releasable)
+        XCTAssertTrue(releasable.contains("which anyone may do now"), releasable)
 
         let notStarted = try XCTUnwrap(WorkerPayment.closedChannelNote(channel: channel, trusted: 900, credited: 600, held: 50,
                                                                        releaseAt: 0, now: now))
-        XCTAssertTrue(notStarted.contains("until its release is started"), notStarted)
+        XCTAssertTrue(notStarted.contains("a first release call allows after a 7-day wait"), notStarted)
 
-        for (held, releaseAt): (UInt64, UInt64) in [(0, 1_800_086_400), (50, 1_800_000_000)] {
-            let final = try XCTUnwrap(WorkerPayment.closedChannelNote(channel: channel, trusted: 900, credited: 600, held: held,
-                                                                      releaseAt: releaseAt, now: now))
-            XCTAssertTrue(final.contains("remainder recipient took the rest"), "nothing held, or its claim window passed: \(final)")
-        }
+        let final = try XCTUnwrap(WorkerPayment.closedChannelNote(channel: channel, trusted: 900, credited: 600, held: 0,
+                                                                  releaseAt: 1_800_086_400, now: now))
+        XCTAssertTrue(final.contains("holds nothing more on the channel"), final)
     }
 
     @MainActor

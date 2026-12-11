@@ -316,7 +316,21 @@ In both cases the worker also emits the upstream `usage` in the clear (as the
 after the sealed event that carries it, before the end record) so the seller
 can meter. The buyer fails a response
 whose clear usage differs from the usage inside the ciphertext, or that does
-not verify. For a stream that includes one that ends without the
+not verify.
+
+Everyone reads that usage by one rule, the one the seller bills by
+(`parseResponseUsage` in `@antseed/buyer-core`): the seller's bill, the
+worker's record of what it is owed, the buyer's check of the clear usage
+against the sealed one, and the buyer's attribution. Input counts include
+cache hits, however the usage reports them: as a subset of the input
+(`prompt_tokens_details.cached_tokens`, `input_tokens_details.cached_tokens`,
+`prompt_cache_hit_tokens` beside `prompt_tokens`) or beside a fresh-only
+`input_tokens` (`cache_read_input_tokens`, with any `cache_creation_input_tokens`
+counted as fresh input). A cache hit reported in two fields counts once. Of a
+stream's usage events, the input and its cache hits come from the one with the
+most input, and the output is the largest any reports. Cached input is priced
+at the service's cached price (`computeUsageCostUsdc`); the Mac app passes on
+the cache hits its engine reports the same way. For a stream that includes one that ends without the
 authenticated end marker or that is not SSE: the client gets a stream error
 instead of a clean end, even though earlier events already reached it.
 
@@ -651,7 +665,8 @@ workers serve requests it never pays for.
   answers on that channel; the highest amount a worker has seen on a channel
   stands, so an older one the pool replays changes nothing.
 - **At most one answer behind.** The worker prices each answer it delivered
-  on the channel at the declared prices, with the buyer's formula. An answer
+  on the channel at the declared prices, by the rule its seller bills by
+  (above), cached input at the cached price. An answer
   is delivered once the pool sends `delivered` for it (the seller sent its end
   to the buyer); until then it counts as a request still running, and one
   the pool cancels first, or whose pool connection closes first, counts as
@@ -682,8 +697,9 @@ workers serve requests it never pays for.
   that auth (and keeps it across a restart, even once the channel settled up
   to it) and closes or tops up with it, and the contract pays the tail from
   what the channel holds. A pool that closed without it can still pay it:
-  the pool's seller submits the auth with `attributeHeld` during the claim
-  window after the channel ends (see the contract section). What it can credit is the signed amount less
+  the pool's seller submits the auth with `attributeHeld` while the channel
+  still holds funds, which an ended channel does until someone releases them
+  once its claim window has passed (see the contract section). What it can credit is the signed amount less
   every cost counted before, so a tail never adds up to more than the auth
   signs. If the pool already settled the headroom, the contract pays the
   worker from what that settlement held for a later tail (see the contract
@@ -726,11 +742,16 @@ workers serve requests it never pays for.
   earlier settlements on the channel left unattributed (the held value), so
   the worker counts a payment's attribution only up to what the pool already
   paid it, plus what the payment adds beyond the settlement, plus the held
-  value. A payment at exactly the settled amount (signed at the reserve
-  ceiling) can be submitted only by a close or a top-up, which pays it from
-  the held value alone; one below the settled amount can't be submitted at
-  all and counts only as far as the pool credited it. The held value is
-  shared by the channel's workers, so one may draw it first. On each request
+  value. That is the worker's admission rule, and it is cautious: a payment
+  at exactly the settled amount (signed at the reserve ceiling) can't advance
+  settlement, so the worker counts only the held value beyond what was
+  credited, and one below the settled amount counts only as far as the pool
+  already credited it. Recovery is wider than that. The pool's operator can
+  still submit either payment's tail with `attributeHeld`, which checks the
+  buyer's signature and pays from the held value whatever the signed amount,
+  so a worker credit the settlement left unpaid is recoverable while the
+  channel holds funds; the worker counts it once the contract credits it. The
+  held value is shared by the channel's workers, so one may draw it first. On each request
   the worker rechecks every payment it was shown since the last settlement it
   saw: once one can no longer be paid in full (the channel settled past it
   crediting less, or another worker drew the held value it counted on while it
@@ -747,13 +768,15 @@ workers serve requests it never pays for.
   time: a pool that credited it less than the most the buyer's payments
   attributed to it settled an older payment and closed without the newer one.
   The worker logs that, with the amount. While the channel still holds
-  unattributed proceeds and its claim window is open (`heldReleaseAt`), it
-  adds that the pool's seller can still pay it from those held funds until
-  then (`attributeHeld`, which only the pool's operators may submit; the
-  pool's seller node submits the latest auth it admitted). There is no
-  worker-submitted claim: the worker sends no transaction itself and relies on
-  the seller to pass that auth on.
-  Past the window the rest went to the remainder recipient. When the read
+  unattributed proceeds, it adds that the pool's seller can still pay it from
+  those held funds (`attributeHeld`, which only the pool's operators may
+  submit; the pool's seller node submits the latest auth it admitted), and
+  from when anyone may release the rest to the remainder recipient
+  (`heldReleaseAt`). That time makes the rest releasable; it moves nothing by
+  itself, and until a `releaseHeld` transaction does, the operator can still
+  pay a valid tail from what is held. There is no worker-submitted claim: the
+  worker sends no transaction itself and relies on the seller to pass that
+  auth on. When the read
   fails, the worker refuses the request with a retryable error rather than
   count attribution the pool may never pay. A pool address with no contract
   (a seller paying workers from its own address) has no credit on-chain to
@@ -1079,9 +1102,8 @@ pause of its own, `AntseedChannels` has one):
    each part at the net per unit it settled at.
 6. This settlement's own unattributed part (and its net) is held for later
    tails; rounding with no unattributed part left goes to the remainder at
-   once. While the channel is open and for `HELD_CLAIM_WINDOW` (7 days)
-   after it ends, an operator of the pool can pay a buyer-signed tail from
-   what the channel holds: it submits a SpendingAuth the buyer signed on the
+   once. While the channel holds anything, an operator of the pool can pay a
+   buyer-signed tail from it: it submits a SpendingAuth the buyer signed on the
    channel with `attributeHeld(channelId, cumulativeAmount, metadata, buyerSig)`
    (`attributeHeldFrom(channelsContract, …)` for a Channels contract the
    registry has since replaced). The contract checks the buyer's signature
@@ -1096,14 +1118,20 @@ pause of its own, `AntseedChannels` has one):
    the latest auth credited, only workers whose answers reached the buyer,
    their sum within the amount) are paid. Workers rely on the pool's seller
    to submit held attributions; the seller submits only tails its admission
-   accepted. `close` starts that window
+   accepted (it checks the stored auth's tail again before submitting it).
+   What is held stays until a release: once the channel ended, release is
+   blocked for `HELD_CLAIM_WINDOW` (7 days), a window `close` starts
    (`HeldReleaseScheduled`); for a channel that ended otherwise (its buyer
    timed it out and withdrew) the first `releaseHeld(channelId)`
    (`releaseHeldFrom(channelsContract, channelId)` for a replaced Channels
-   contract) starts it. Once it has passed, `releaseHeld` (callable by
-   anyone) gives what is left to the owner-set `remainderRecipient`; until
-   then it reverts `HeldStillClaimable(releaseAt)`. `heldReleaseAt(channelId)`
-   reads when (0 while the channel is open or its end was not seen yet). The
+   contract) starts it. Until then `releaseHeld` reverts
+   `HeldStillClaimable(releaseAt)`; once it has passed, anyone may call it to
+   give what is left to the owner-set `remainderRecipient`. The end of the
+   window only makes the rest releasable: `attributeHeld` does not check it,
+   so until a release actually happens the operator can still pay a valid
+   tail from what is held. `heldReleaseAt(channelId)` reads when release
+   becomes possible (0 while the channel is open or its end was not seen
+   yet). The
    pool's seller node handles every channel it stops tracking, closed by
    itself or ended otherwise: it submits the buyer's latest auth it holds with
    `attributeHeld` when that pays a worker more than the settlement did,

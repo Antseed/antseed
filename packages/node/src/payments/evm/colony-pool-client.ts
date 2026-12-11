@@ -184,9 +184,9 @@ export class ColonyPoolClient extends BaseEvmClient {
   /**
    * What this pool settled on the channel and paid `worker` there, and the
    * channel units it holds settled but unattributed (which a later settlement
-   * can pay attribution from), all read at one block, with when what it holds
-   * stops being claimable (`heldReleaseAt`, unix seconds; 0 when not
-   * scheduled or unread). null when no contract is deployed at the address: a
+   * can pay attribution from), all read at one block, with from when anyone
+   * may release what it holds to the remainder recipient (`heldReleaseAt`,
+   * unix seconds; 0 when not scheduled or unread). null when no contract is deployed at the address: a
    * seller that pays its workers from its own address, with no credit
    * on-chain to read.
    */
@@ -209,9 +209,10 @@ export class ColonyPoolClient extends BaseEvmClient {
 
   /**
    * When `releaseHeld` may give what `channelId` (current Channels contract)
-   * holds to the remainder recipient, unix seconds; until then the pool's
-   * operator can pay worker tails from it (`attributeHeld`). 0 while the
-   * channel is open or its end was not seen yet.
+   * holds to the remainder recipient, unix seconds. It only makes that
+   * releasable: until a release goes through, the pool's operator can still
+   * pay worker tails from it (`attributeHeld`). 0 while the channel is open
+   * or its end was not seen yet.
    */
   async heldReleaseAt(channelId: string): Promise<bigint> {
     return this.read().getFunction('heldReleaseAt')(channelId) as Promise<bigint>;

@@ -89,17 +89,28 @@ export interface EndedChannelAuth {
   signature: string;
 }
 
-/** The latest auth `channel` stored, when it carries a worker tail; null otherwise. */
-function storedWorkerTailAuth(channel: StoredChannel | null | undefined): EndedChannelAuth | null {
+/**
+ * The latest auth `channel` stored, when it carries a worker tail the seller's
+ * admission takes (workerTailProblem): within its amount, naming only
+ * `workers`, the ones recorded serving the channel. null otherwise. A pool
+ * operator can pay such a tail from what the channel holds (`attributeHeld`)
+ * whatever its amount, even below what settled, so only an admitted one may
+ * reach it. Every auth an ordinary channel keeps passed that check on its way
+ * in; a one-off channel's never did (no worker serves one), so it is checked
+ * here again.
+ */
+function storedWorkerTailAuth(channel: StoredChannel | null | undefined, workers: readonly string[]): EndedChannelAuth | null {
   const signature = channel?.latestSpendingAuthSig;
   const metadata = channel?.latestMetadata;
   if (!channel || !signature || !metadata || !channel.authMax) return null;
+  const cumulativeAmount = BigInt(channel.authMax);
   try {
     if (decodeWorkerTail(metadata) === null) return null;
+    if (workerTailProblem(metadata, cumulativeAmount, null, new Set(workers)) !== null) return null;
   } catch {
     return null;
   }
-  return { cumulativeAmount: BigInt(channel.authMax), metadata, signature };
+  return { cumulativeAmount, metadata, signature };
 }
 
 /** A buyer's opening reserve() that failed: the buyer was not served on this channel. */
@@ -687,7 +698,8 @@ export class SellerPaymentManager {
       await Promise.resolve();
       // A channel stored before its contract was recorded: the one in use now.
       const channelsAddress = notice.channelsAddress ?? (await this._resolvedAddresses).channels;
-      const callAgainAt = await onChannelEnded(channelId, channelsAddress, storedWorkerTailAuth(this._channelStore.getChannel(channelId)));
+      const latestAuth = storedWorkerTailAuth(this._channelStore.getChannel(channelId), this._channelStore.getChannelWorkers(channelId));
+      const callAgainAt = await onChannelEnded(channelId, channelsAddress, latestAuth);
       if (typeof callAgainAt === 'number') {
         if (this._channelEndedState !== 'stopped') this._channelStore.deferEndedChannelNotice(channelId, 0, callAgainAt);
         return;

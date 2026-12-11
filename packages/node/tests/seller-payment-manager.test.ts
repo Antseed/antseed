@@ -2912,6 +2912,7 @@ describe('SellerPaymentManager', () => {
       storeTimedOutChannel(channelId);
       const tail = appendWorkerTail(encodeMetadata(ZERO_METADATA), [{ worker: '0x' + '77'.repeat(20), cumulativeAmount: 400_000n }]);
       store.upsertChannel({ ...store.getChannel(channelId)!, latestMetadata: tail });
+      store.addChannelWorker(channelId, '0x' + '77'.repeat(20));
       const callAgainAt = Date.now() + 7 * 24 * 3_600_000;
       const onChannelEnded = vi.fn<NonNullable<SellerPaymentConfig['onChannelEnded']>>()
         .mockResolvedValueOnce(callAgainAt)
@@ -2946,6 +2947,38 @@ describe('SellerPaymentManager', () => {
       await withListener().checkTimeouts();
       await vi.waitFor(() => expect(onChannelEnded).toHaveBeenCalledTimes(2));
       await vi.waitFor(() => expect(store.countEndedChannelNotices()).toBe(0));
+    });
+
+    it('passes on no stored tail its worker admission would refuse, since the pool pays held tails whatever their amount', async () => {
+      const worker = '0x' + '77'.repeat(20);
+      const cases: Array<[number, Array<{ worker: string; cumulativeAmount: bigint }>, boolean]> = [
+        // A worker never recorded serving the channel (as on a one-off channel, which no worker serves).
+        [96, [{ worker, cumulativeAmount: 400_000n }], false],
+        // More attributed than the auth signs (600000).
+        [97, [{ worker, cumulativeAmount: 700_000n }], true],
+      ];
+      for (const [seed, entries, recorded] of cases) {
+        const channelId = makeChannelId(seed);
+        storeTimedOutChannel(channelId);
+        const tail = appendWorkerTail(encodeMetadata(ZERO_METADATA), entries);
+        store.upsertChannel({ ...store.getChannel(channelId)!, latestMetadata: tail });
+        if (recorded) store.addChannelWorker(channelId, worker);
+        const onChannelEnded = vi.fn();
+        const mgr = new SellerPaymentManager(sellerIdentity, {
+          rpcUrl: 'http://127.0.0.1:8545',
+          channelsContractAddress: CONTRACT_ADDR,
+          chainId: CHAIN_ID,
+          dataDir: tempDir,
+          onChannelEnded,
+        }, store);
+        vi.spyOn(mgr.channelsClient, 'getSession').mockResolvedValue(
+          makeOnChainChannel(buyerIdentity, sellerIdentity, { settled: 700_000n, status: 2 }),
+        );
+
+        await mgr.checkTimeouts();
+
+        await vi.waitFor(() => expect(onChannelEnded).toHaveBeenCalledWith(channelId, CONTRACT_ADDR, null));
+      }
     });
 
     it('reports its own close with no auth when the latest one carries no worker tail', async () => {
