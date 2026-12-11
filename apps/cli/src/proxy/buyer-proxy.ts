@@ -1,5 +1,6 @@
 import { nativeVideoRoute, type NativeVideoProtocol } from '@antseed/api-adapter'
 import { ResourceRoutes } from './resource-routes.js'
+import { DEFAULT_STREAM_KEEP_ALIVE_MS, startStreamKeepAlive, type StreamKeepAlive } from './stream-keep-alive.js'
 import { prepareVideoRequest, recordVideoAcceptance } from './native-video-proxy.js'
 import { downloadVideo, VideoDownloadSlots } from './video-download.js'
 import { createServer, type Server, type IncomingMessage, type ServerResponse } from 'node:http'
@@ -316,6 +317,11 @@ export interface BuyerProxyConfig {
   telemetry?: BuyerTelemetry
   /** `buyer.maxVideoDownloads`: finished videos streamed to clients at once. Default 6. */
   maxVideoDownloads?: number
+  /**
+   * How long a translated stream may send the client nothing before the buyer writes a keep-alive event
+   * (`stream-keep-alive.ts`). Default 15 s. Test seam.
+   */
+  streamKeepAliveMs?: number
 }
 
 /** The DepositsClient reads `GET /_antseed/balances` needs. */
@@ -1597,6 +1603,7 @@ export class BuyerProxy {
   private _stateWriteChain: Promise<void> = Promise.resolve()
   private readonly _resourceRoutes = new ResourceRoutes()
   private readonly _videoDownloadSlots: VideoDownloadSlots
+  private readonly _streamKeepAliveMs: number
   /** Retrieves of one video job run one at a time, so a job retired as failed cannot be delivered by a retrieve already under way. */
   private readonly _videoJobQueues = new Map<string, Promise<void>>()
   /** Jobs whose retirement is being saved: left out of the saved routes, still routable in memory until the save succeeds. */
@@ -1711,6 +1718,7 @@ export class BuyerProxy {
 
   constructor(config: BuyerProxyConfig) {
     this._videoDownloadSlots = new VideoDownloadSlots(config.maxVideoDownloads ?? DEFAULT_BUYER_MAX_VIDEO_DOWNLOADS)
+    this._streamKeepAliveMs = config.streamKeepAliveMs ?? DEFAULT_STREAM_KEEP_ALIVE_MS
     this._minPeerReputation = config.minPeerReputation ?? null
     this._maxPricing = config.maxPricing ? { ...config.maxPricing } : null
     this._maxReserveAmountUsdc = config.maxReserveAmountUsdc ?? null
@@ -6304,21 +6312,19 @@ export class BuyerProxy {
           'x-antseed-provider': selectedRoutePlan.provider,
         },
       }
+      // What the answer is translated back with, buffered or streamed: the same request facts either way.
+      const answerTranslation = {
+        from: strategy.to,
+        to: strategy.from,
+        fallbackModel: transformed.requestedModel,
+        includeReasoning: transformed.includeReasoning,
+        namespacedTools: transformed.namespacedTools,
+        maxOutputTokens: transformed.maxOutputTokens,
+      }
       adaptResponse = (response: SerializedHttpResponse) =>
-        transformResponseWithOutcome(response, {
-          from: strategy.to,
-          to: strategy.from,
-          streamRequested: transformed.streamRequested,
-          fallbackModel: transformed.requestedModel,
-          includeReasoning: transformed.includeReasoning,
-        }) ?? { response }
+        transformResponseWithOutcome(response, { ...answerTranslation, streamRequested: transformed.streamRequested }) ?? { response }
       if (transformed.streamRequested) {
-        streamResponseAdapter = createStreamingAdapter({
-          from: strategy.to,
-          to: strategy.from,
-          fallbackModel: transformed.requestedModel,
-          includeReasoning: transformed.includeReasoning,
-        })
+        streamResponseAdapter = createStreamingAdapter(answerTranslation)
         if (!streamResponseAdapter) {
           res.writeHead(502, { 'content-type': 'text/plain' })
           res.end(`Failed to create stream adapter for ${transformKey}`)
@@ -6442,10 +6448,13 @@ export class BuyerProxy {
     // What the client got, read to tell whether it got a whole answer: only
     // when the adapter rewrites the stream, otherwise it is the seller's own.
     let clientTracker = null as SseStreamTracker | null
+    // A translated stream only: one passed through is the seller's own, byte for byte.
+    let keepAlive: StreamKeepAlive | null = null
     const writeToClient = (bytes: Uint8Array): void => {
       if (bytes.length === 0) return
       res.write(Buffer.from(bytes))
       clientTracker?.feed(bytes)
+      keepAlive?.clientWrite()
     }
     const sellerKey = selectedPeer.peerId.toLowerCase()
     this._inFlightBySeller.set(sellerKey, (this._inFlightBySeller.get(sellerKey) ?? 0) + 1)
@@ -6479,13 +6488,23 @@ export class BuyerProxy {
             streamingHeaders['content-type'] = streamContentType(streamingHeaders['content-type'])
             if (streamResponseAdapter) clientTracker = new SseStreamTracker(streamingHeaders['content-type'])
             res.writeHead(adaptedStartResponse.statusCode, streamingHeaders)
+            res.flushHeaders?.()
             writeToClient(adaptedStartResponse.body)
             tracker.feed(startResponse.body)
+            const adapterKeepAlive = streamResponseAdapter?.keepAlive?.bind(streamResponseAdapter)
+            if (adapterKeepAlive) {
+              keepAlive = startStreamKeepAlive(adapterKeepAlive, (bytes) => {
+                if (res.writableEnded || res.destroyed) return false
+                res.write(Buffer.from(bytes))
+                return true
+              }, this._streamKeepAliveMs)
+            }
           },
           onResponseChunk: (chunk: SerializedHttpResponseChunk) => {
             const started = stream.start
             if (!started) return
             this._markModelActivity()
+            if (chunk.data.length > 0) keepAlive?.sellerActivity()
             if (!streamResponseAdapter) {
               writeToClient(chunk.data)
             } else {
@@ -6493,9 +6512,10 @@ export class BuyerProxy {
                 writeToClient(adaptedChunk.data)
               }
             }
+            if (chunk.done) keepAlive?.stop()
             started.tracker.feed(chunk.data)
           },
-        }, nodeRequestOptions)
+        }, nodeRequestOptions).finally(() => keepAlive?.stop())
 
         const started = stream.start
         const streamed = started !== null

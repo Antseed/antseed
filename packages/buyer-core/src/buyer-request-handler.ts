@@ -115,6 +115,7 @@ export interface BuyerRequestHandlerConfig {
 }
 
 const DEFAULT_REQUEST_TIMEOUT_MS = 5 * 60_000;
+const DEFAULT_STREAM_IDLE_TIMEOUT_MS = 20 * 60_000;
 const DEFAULT_MAX_STREAM_DURATION_MS = 30 * 60_000;
 const DEFAULT_RESPONSE_AUTH_GRACE_MS = 30_000;
 
@@ -297,7 +298,7 @@ export class BuyerRequestHandler {
       const maxStreamBufferBytes = Math.max(1, this._config.maxStreamBufferBytes ?? 16 * 1024 * 1024);
       const maxStreamDurationMs = Math.max(1, this._config.maxStreamDurationMs ?? DEFAULT_MAX_STREAM_DURATION_MS);
       const streamInitialResponseTimeoutMs = callbacks ? Math.max(timeoutMs, 90_000) : timeoutMs;
-      const streamIdleTimeoutMs = Math.max(timeoutMs, 60_000);
+      const streamIdleTimeoutMs = Math.max(timeoutMs, DEFAULT_STREAM_IDLE_TIMEOUT_MS);
       let settled = false;
       let streamStarted = false;
       let streamStartedAtMs = 0;
@@ -373,7 +374,7 @@ export class BuyerRequestHandler {
         connectionStateListenerAttached = true;
       }
 
-      const resetTimeout = (ms: number): void => {
+      const resetTimeout = (ms: number, message = `Request ${req.requestId} timed out`): void => {
         if (activeTimeout) clearTimeout(activeTimeout);
         activeTimeoutMs = ms;
         activeTimeout = setTimeout(() => {
@@ -386,8 +387,21 @@ export class BuyerRequestHandler {
             + `(timeout=${activeTimeoutMs}ms, stream=${callbacks ? "true" : "false"}, streamStarted=${streamStarted ? "true" : "false"}, buffered=${streamBufferedBytes}b)`,
           );
           mux.cancelProxyRequest(req.requestId);
-          reject(new Error(`Request ${req.requestId} timed out`));
+          reject(new Error(message));
         }, ms);
+      };
+
+      const resetStreamTimeout = (): void => {
+        if (isDownload) {
+          resetTimeout(streamIdleTimeoutMs);
+          return;
+        }
+        const remainingMs = Math.max(0, maxStreamDurationMs - (Date.now() - streamStartedAtMs));
+        if (remainingMs < streamIdleTimeoutMs) {
+          resetTimeout(remainingMs, `Stream ${req.requestId} exceeded max duration (${maxStreamDurationMs}ms)`);
+        } else {
+          resetTimeout(streamIdleTimeoutMs);
+        }
       };
 
       resetTimeout(streamInitialResponseTimeoutMs);
@@ -463,7 +477,7 @@ export class BuyerRequestHandler {
             streamStartResponse = stripPeerControlledResponseHeaders(stripStreamingHeader(response));
             forwardStreamToCallbacks = response.statusCode < 400;
             debugLog(`[BuyerRequest] Stream started for ${req.requestId.slice(0, 8)}; idle-timeout=${streamIdleTimeoutMs}ms`);
-            resetTimeout(streamIdleTimeoutMs);
+            resetStreamTimeout();
             if (forwardStreamToCallbacks) {
               callbacks?.onResponseStart?.(streamStartResponse, { streaming: true });
             }
@@ -496,13 +510,13 @@ export class BuyerRequestHandler {
             return;
           }
 
-          resetTimeout(streamIdleTimeoutMs);
-
           if (Date.now() - streamStartedAtMs > maxStreamDurationMs) {
             mux.cancelProxyRequest(req.requestId);
             fail(new Error(`Stream ${req.requestId} exceeded max duration (${maxStreamDurationMs}ms)`));
             return;
           }
+
+          resetStreamTimeout();
 
           if (forwardStreamToCallbacks) {
             callbacks?.onResponseChunk?.(chunk);
@@ -552,7 +566,7 @@ export class BuyerRequestHandler {
       && !externalSpendingAuth
       && (!videoRoute || isPaymentRequired402(answer));
     const executeCountedRequest = async (): Promise<SerializedHttpResponse> => {
-      bpm?.beginPaidRequest(peer.peerId);
+      bpm?.beginPaidRequest(peer.peerId, paidRequestId);
       let answered = false;
       attemptSent = false;
       try {

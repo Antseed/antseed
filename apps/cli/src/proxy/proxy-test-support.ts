@@ -54,6 +54,7 @@ export function makeProxyResponse(): {
   /** Set with `writableEnded`: the reply reaches the client whole. */
   writableFinished: boolean
   writeHead: (statusCode: number, headers: Record<string, string>) => unknown
+  flushHeaders: () => void
   setHeader: (name: string, value: string) => unknown
   write: (chunk: string | Buffer | Uint8Array) => unknown
   end: (chunk?: string | Buffer | Uint8Array) => unknown
@@ -76,6 +77,7 @@ export function makeProxyResponse(): {
       this.headersSent = true
       return this
     },
+    flushHeaders() {},
     setHeader(name: string, value: string) {
       pending[name.toLowerCase()] = value
       return this

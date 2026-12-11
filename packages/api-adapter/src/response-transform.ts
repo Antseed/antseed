@@ -6,17 +6,23 @@ import {
   renderCanonicalResponseToAnthropicMessagesBody,
   renderCanonicalResponseToOpenAIChatBody,
   renderCanonicalResponseToOpenAIResponsesBody,
+  namespacedToolFor,
   type CanonicalLlmResponse,
+  type NamespacedToolNames,
 } from './canonical.js';
+import { createLeadingThinkMarkupFilter, type ThinkMarkupPiece } from './think-markup.js';
 import {
   encodeJson,
   encodeText,
   endedWithoutAnswer,
   extractErrorMessage,
+  isToolCallCutAtCap,
+  hasReasoningText,
   NO_ANSWER_ERROR,
   openAIChatFinishReason,
   parseJsonObject,
   reasoningUsageFields,
+  responsesEndTurn,
   type ReportedUsage,
 } from './utils.js';
 
@@ -27,6 +33,10 @@ export interface ServiceApiResponseTransformOptions {
   fallbackModel?: string | null;
   /** The client takes the model's reasoning (see `includeReasoning` on transformRequest). */
   includeReasoning?: boolean;
+  /** The request's flattened namespace functions (see `namespacedTools` on transformRequest). */
+  namespacedTools?: NamespacedToolNames;
+  /** The request's output cap (see `maxOutputTokens` on transformRequest). */
+  maxOutputTokens?: number | null;
 }
 
 export interface ServiceApiResponseTransformResult {
@@ -80,13 +90,22 @@ export function transformResponseWithOutcome(
     return { response: transformErrorResponse(response, parsed, options) };
   }
 
-  const normalized = normalize(parsed, {
+  const read = normalize(parsed, {
     id: fallbackResponseId(response.requestId, options.to),
     model: options.fallbackModel ?? 'unknown',
     requestedModel: options.fallbackModel ?? null,
   });
+  // Only a Chat Completions server leaks think markup into the answer; other sellers' text is the answer.
+  const isChatSource = options.from === 'openai-chat-completions';
+  const normalized = withCutToolCall(
+    isChatSource ? withoutLeadingThinkMarkup(read, options.fallbackModel ?? null) : read,
+    options.maxOutputTokens,
+  );
   const { reasoning: _reasoning, reasoningModel: _reasoningModel, ...withoutReasoning } = normalized;
-  const canonical: CanonicalLlmResponse = options.includeReasoning === true ? normalized : withoutReasoning;
+  const canonical: CanonicalLlmResponse = withNamespacedCalls(
+    options.includeReasoning === true ? normalized : withoutReasoning,
+    options.to === 'openai-responses' ? options.namespacedTools : undefined,
+  );
   const body = render(canonical);
   const noAnswer = response.statusCode < 300
     ? canonicalEndedWithoutAnswer(canonical)
@@ -105,6 +124,76 @@ export function transformResponseWithOutcome(
   return {
     response: { ...response, ...rendered },
     ...(noAnswer !== undefined ? { noAnswer } : {}),
+  };
+}
+
+/**
+ * The answer without think markup a Chat Completions seller leaked at the start of its text (see `think-markup.ts`),
+ * read the way a stream reads it: one filter over the answer's items in order, so held text settles before a tool
+ * call. A leading block's text joins the reasoning; text left empty is dropped. A block that never closed is
+ * thinking only when the answer was cut off or went on to call a tool: when the turn ended there, it is the answer.
+ */
+function withoutLeadingThinkMarkup(response: CanonicalLlmResponse, requestedModel: string | null): CanonicalLlmResponse {
+  type OutputItem = CanonicalLlmResponse['output'][number];
+  type TextItem = Extract<OutputItem, { type: 'text' }>;
+  if (!response.output.some((item) => item.type === 'text')) return response;
+  const filter = createLeadingThinkMarkupFilter();
+  const output: OutputItem[] = [];
+  let thoughts = '';
+  let phase: TextItem['phase'];
+  const place = (pieces: ThinkMarkupPiece[]): void => {
+    const text = pieces.filter((piece) => piece.kind === 'text').map((piece) => piece.text).join('');
+    thoughts += pieces.filter((piece) => piece.kind === 'reasoning').map((piece) => piece.text).join('');
+    if (text.length > 0) output.push({ type: 'text', text, ...(phase ? { phase } : {}) });
+  };
+  for (const item of response.output) {
+    if (item.type === 'text') {
+      phase = item.phase;
+      place(filter.push(item.text));
+      continue;
+    }
+    if (item.type === 'function_call') place(filter.release());
+    output.push(item);
+  }
+  const toolCalls = response.output.filter((item) => item.type === 'function_call').length;
+  place(filter.end(responsesEndTurn(toolCalls, response.stopReason)));
+
+  const unchanged = thoughts.length === 0
+    && output.length === response.output.length
+    && output.every((item, index) => {
+      const original = response.output[index];
+      return item === original || (item.type === 'text' && original?.type === 'text' && original.text === item.text);
+    });
+  if (unchanged) return response;
+  const reasoning = (response.reasoning ?? '') + thoughts;
+  return {
+    ...response,
+    output,
+    ...(hasReasoningText(reasoning)
+      ? { reasoning, reasoningModel: response.reasoningModel ?? (requestedModel || response.model) }
+      : {}),
+  };
+}
+
+/** The answer, reported as cut by the cap when its seller called a tool call the cap cut finished (see `isToolCallCutAtCap`). */
+function withCutToolCall(
+  response: CanonicalLlmResponse,
+  maxOutputTokens: number | null | undefined,
+): CanonicalLlmResponse {
+  const calls = response.output.filter((item) => item.type === 'function_call');
+  if (!isToolCallCutAtCap(response.stopReason, calls, response.usage.outputTokens, maxOutputTokens)) return response;
+  return { ...response, stopReason: 'length', inferredCut: true, ...(response.endTurn !== undefined ? { endTurn: false } : {}) };
+}
+
+/** A call to a flattened namespace function as the client defined it: the tool's own name and its namespace. */
+function withNamespacedCalls(response: CanonicalLlmResponse, namespacedTools: NamespacedToolNames | undefined): CanonicalLlmResponse {
+  if (!namespacedTools || Object.keys(namespacedTools).length === 0) return response;
+  return {
+    ...response,
+    output: response.output.map((item) => {
+      const origin = item.type === 'function_call' ? namespacedToolFor(namespacedTools, item.name) : undefined;
+      return origin ? { ...item, name: origin.name, namespace: origin.namespace } : item;
+    }),
   };
 }
 

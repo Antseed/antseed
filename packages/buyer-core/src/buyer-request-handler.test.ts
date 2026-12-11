@@ -1,11 +1,16 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { Wallet } from 'ethers';
 import { BuyerRequestHandler, isRequestFreeByPrice, isRouteFreeByPrice, selectBillingRoute, stripPeerControlledResponseHeaders } from './buyer-request-handler.js';
+import { BuyerPaymentManager } from './buyer-payment-manager.js';
+import { BuyerPaymentNegotiator } from './buyer-payment-negotiator.js';
+import { CHANNEL_STATUS, type BuyerChannelStore, type StoredChannel } from './channel-store-types.js';
+import type { PaymentMux } from './payment-mux.js';
 import { ConnectionState, toPeerId } from '@antseed/protocol';
 import type { BuyerPeerView, ResponseAuthContext, StoredResponseAuth } from './interfaces.js';
 import { hashRequest } from './response-auth.js';
 import { faultCodeOf } from './errors.js';
 import type { ProxyMux } from './proxy-mux.js';
-import { CONNECTION_CAPABILITY_RESPONSE_AUTH_V1 } from '@antseed/protocol/messages';
+import { CONNECTION_CAPABILITY_RESPONSE_AUTH_V1, type SpendingAuthPayload } from '@antseed/protocol/messages';
 import type { SerializedHttpRequest, SerializedHttpResponse } from '@antseed/protocol/http';
 
 const VIDEO_MODEL = {
@@ -798,5 +803,220 @@ describe('BuyerRequestHandler seller timing', () => {
     expect(vi.getTimerCount()).toBe(0);
     expect(removeListener).toHaveBeenCalledWith('abort', expect.any(Function));
     expect(connection.off).toHaveBeenCalledWith('stateChange', expect.any(Function));
+  });
+
+  it('keeps an open stream alive through a 15-minute seller pause and times it out after 20 minutes of silence', async () => {
+    vi.useFakeTimers();
+    const { negotiator, connection } = makeHandler([]);
+    let deliverChunk: ((chunk: { requestId: string; data: Uint8Array; done: boolean }) => void) | null = null;
+    const cancelProxyRequest = vi.fn();
+    const sendProxyRequest = vi.fn((
+      req: SerializedHttpRequest,
+      onResponse: ProxyAnswer,
+      onChunk?: (chunk: { requestId: string; data: Uint8Array; done: boolean }) => void,
+    ) => {
+      onResponse({ requestId: req.requestId, statusCode: 200, headers: { 'content-type': 'text/event-stream' }, body: new Uint8Array() }, { streamingStart: true });
+      deliverChunk = onChunk ?? null;
+    });
+    const handler = new BuyerRequestHandler({ requestTimeoutMs: 5 * 60_000 }, {
+      localPeerId: toPeerId('4'.repeat(40)),
+      negotiator: negotiator as never,
+      verificationStorage: null,
+      verificationSampler: null,
+      getConnection: async () => connection as never,
+      getMux: () => ({ sendProxyRequest, cancelProxyRequest, activeRequestCount: () => 1 } as never),
+      getVerificationMux: () => ({ waitForResponseAuth: vi.fn(() => new Promise(() => {})) } as never),
+      registerPaymentMux: vi.fn(),
+    });
+    const peer: BuyerPeerView = {
+      peerId: toPeerId('6'.repeat(40)),
+      providers: ['openai'],
+      providerServiceApiProtocols: { openai: { services: { 'model-a': ['openai-chat-completions'] } } },
+    };
+    const req: SerializedHttpRequest = {
+      requestId: 'slow-stream-1',
+      method: 'POST',
+      path: '/v1/chat/completions',
+      headers: { 'content-type': 'application/json' },
+      body: Buffer.from(JSON.stringify({ model: 'model-a', stream: true, messages: [] })),
+    };
+
+    const finished = handler.sendRequest(peer, req, { onResponseStart: () => {}, onResponseChunk: () => {} });
+    await vi.advanceTimersByTimeAsync(15 * 60_000);
+    deliverChunk!({ requestId: req.requestId, data: Buffer.from('data: [DONE]\n\n'), done: true });
+    expect((await finished).statusCode).toBe(200);
+
+    // A stream silent for the full 20-minute ceiling still times out.
+    const stalled = handler.sendRequest(peer, { ...req, requestId: 'slow-stream-2' }, { onResponseStart: () => {}, onResponseChunk: () => {} });
+    const stalledRejection = expect(stalled).rejects.toThrow(/timed out/);
+    await vi.advanceTimersByTimeAsync(20 * 60_000);
+    await stalledRejection;
+    expect(cancelProxyRequest).toHaveBeenCalledWith('slow-stream-2');
+
+    // A silent stream whose configured maxStreamDurationMs is shorter than 20 minutes still ends at maxStreamDurationMs.
+    const shortCapHandler = new BuyerRequestHandler({ requestTimeoutMs: 5 * 60_000, maxStreamDurationMs: 60_000 }, {
+      localPeerId: toPeerId('4'.repeat(40)),
+      negotiator: negotiator as never,
+      verificationStorage: null,
+      verificationSampler: null,
+      getConnection: async () => connection as never,
+      getMux: () => ({ sendProxyRequest, cancelProxyRequest, activeRequestCount: () => 1 } as never),
+      getVerificationMux: () => ({ waitForResponseAuth: vi.fn(() => new Promise(() => {})) } as never),
+      registerPaymentMux: vi.fn(),
+    });
+    const capped = shortCapHandler.sendRequest(peer, { ...req, requestId: 'slow-stream-3' }, { onResponseStart: () => {}, onResponseChunk: () => {} });
+    const cappedRejection = expect(capped).rejects.toThrow(/exceeded max duration \(60000ms\)/);
+    await vi.advanceTimersByTimeAsync(60_000);
+    await cappedRejection;
+    expect(cancelProxyRequest).toHaveBeenCalledWith('slow-stream-3');
+
+    // A stream whose final chunk arrives at minute 29 under the default 30-minute cap ends at minute 30, not minute 49.
+    const lateStall = handler.sendRequest(peer, { ...req, requestId: 'slow-stream-4' }, { onResponseStart: () => {}, onResponseChunk: () => {} });
+    const lateStallRejection = expect(lateStall).rejects.toThrow(/exceeded max duration/);
+    await vi.advanceTimersByTimeAsync(15 * 60_000);
+    deliverChunk!({ requestId: 'slow-stream-4', data: Buffer.from('data: {"a":1}\n\n'), done: false });
+    await vi.advanceTimersByTimeAsync(14 * 60_000);
+    deliverChunk!({ requestId: 'slow-stream-4', data: Buffer.from('data: {"a":2}\n\n'), done: false });
+    await vi.advanceTimersByTimeAsync(60_000);
+    await lateStallRejection;
+    expect(cancelProxyRequest).toHaveBeenCalledWith('slow-stream-4');
+  });
+
+  it('retains provider-specific pricing across a 15-minute paid stream pause and accepts the matching NeedAuth', async () => {
+    vi.useFakeTimers();
+    const wallet = Wallet.createRandom();
+    const identity = { peerId: toPeerId(wallet.address.slice(2).toLowerCase()), wallet };
+    const channels = new Map<string, StoredChannel>();
+    const channelStore = {
+      upsertChannel: (channel: StoredChannel) => { channels.set(channel.sessionId, channel); },
+      getChannel: (id: string) => channels.get(id) ?? null,
+      getActiveChannelByPeerAndBuyer: (peerId: string, role: string, buyer: string) =>
+        [...channels.values()].find((c) =>
+          c.peerId === peerId && c.role === role && c.buyerEvmAddr === buyer && c.status === CHANNEL_STATUS.ACTIVE) ?? null,
+      getActiveChannelsByBuyer: () => [],
+      replaceMetadataServiceTotals: () => {},
+    } as unknown as BuyerChannelStore;
+    const bpm = new BuyerPaymentManager(
+      identity,
+      {
+        rpcUrl: 'http://127.0.0.1:8545',
+        depositsContractAddress: `0x${'dd'.repeat(20)}`,
+        channelsContractAddress: `0x${'cc'.repeat(20)}`,
+        usdcAddress: `0x${'ee'.repeat(20)}`,
+        identityRegistryAddress: `0x${'ff'.repeat(20)}`,
+        chainId: 31337,
+        defaultAuthDurationSecs: 3600,
+        maxPerRequestUsdc: 1_000_000n,
+        maxReserveAmountUsdc: 10_000_000n,
+        dataDir: '/nonexistent',
+      },
+      channelStore,
+    );
+    const negotiator = new BuyerPaymentNegotiator(identity, bpm, null, null, channelStore, {}, { emit: () => true });
+
+    const sellerPeerId = toPeerId('6'.repeat(40));
+    const peer: BuyerPeerView = {
+      peerId: sellerPeerId,
+      providers: ['cheap-provider', 'expensive-provider'],
+      providerServiceApiProtocols: {
+        'cheap-provider': { services: { 'model-a': ['openai-chat-completions'] } },
+        'expensive-provider': { services: { 'model-a': ['openai-chat-completions'] } },
+      },
+      providerPricing: {
+        'cheap-provider': {
+          defaults: { inputUsdPerMillion: 1, outputUsdPerMillion: 2 },
+          services: { 'model-a': { inputUsdPerMillion: 1, outputUsdPerMillion: 2 } },
+        },
+        'expensive-provider': {
+          defaults: { inputUsdPerMillion: 20, outputUsdPerMillion: 40 },
+          services: { 'model-a': { inputUsdPerMillion: 20, outputUsdPerMillion: 40 } },
+        },
+      },
+    };
+
+    const sentAuths: SpendingAuthPayload[] = [];
+    const paymentMux = {
+      sendSpendingAuth: (payload: SpendingAuthPayload) => { sentAuths.push(payload); },
+      sendReserveAuth: () => {},
+    } as unknown as PaymentMux;
+    // Open the session with the cheaper provider's rate stored in session pricing for `model-a`.
+    const channelId = await bpm.authorizeSpending(sellerPeerId, paymentMux, 10_000n, undefined, undefined, {
+      defaults: { inputUsdPerMillion: 1, outputUsdPerMillion: 2 },
+      services: { 'model-a': { inputUsdPerMillion: 1, outputUsdPerMillion: 2 } },
+    });
+    await bpm.handleAuthAck(sellerPeerId, { channelId });
+    expect(bpm.getSessionPricing(sellerPeerId, 'model-a')).toEqual({ inputUsdPerMillion: 1, outputUsdPerMillion: 2 });
+    sentAuths.length = 0;
+
+    let deliverChunk: ((chunk: { requestId: string; data: Uint8Array; done: boolean }) => void) | null = null;
+    const sendProxyRequest = vi.fn((
+      req: SerializedHttpRequest,
+      onResponse: ProxyAnswer,
+      onChunk?: (chunk: { requestId: string; data: Uint8Array; done: boolean }) => void,
+    ) => {
+      onResponse({ requestId: req.requestId, statusCode: 200, headers: { 'content-type': 'text/event-stream' }, body: new Uint8Array() }, { streamingStart: true });
+      deliverChunk = onChunk ?? null;
+    });
+    const connection = { state: ConnectionState.Connected, on: vi.fn(), off: vi.fn(), hasCapability: () => false };
+    const handler = new BuyerRequestHandler({ requestTimeoutMs: 5 * 60_000 }, {
+      localPeerId: identity.peerId,
+      negotiator,
+      verificationStorage: null,
+      verificationSampler: null,
+      getConnection: async () => connection as never,
+      getMux: () => ({ sendProxyRequest, cancelProxyRequest: vi.fn(), activeRequestCount: () => 1 } as never),
+      getVerificationMux: () => ({ waitForResponseAuth: vi.fn(() => new Promise(() => {})) } as never),
+      registerPaymentMux: vi.fn(),
+    });
+
+    const req: SerializedHttpRequest = {
+      requestId: 'slow-paid-stream',
+      method: 'POST',
+      path: '/v1/chat/completions',
+      headers: { 'content-type': 'application/json', 'x-antseed-provider': 'expensive-provider' },
+      body: Buffer.from(JSON.stringify({ model: 'model-a', stream: true, messages: [{ role: 'user', content: 'hi' }] })),
+    };
+
+    const finished = handler.sendRequest(peer, req, { onResponseStart: () => {}, onResponseChunk: () => {} });
+    await vi.advanceTimersByTimeAsync(15 * 60_000);
+
+    // 10k prompt tokens @ $20/M ($0.20) + 5k output tokens @ $40/M ($0.20) = $0.40 = 400_000 USDC base units.
+    // Under cheap-provider's session pricing ($1/$2), this would be 20_000 and NeedAuth for 400_000 would be rejected.
+    const sse = [
+      `data: ${JSON.stringify({ id: 'chatcmpl-1', model: 'model-a', choices: [{ index: 0, delta: { content: 'Done.' }, finish_reason: 'stop' }] })}\n\n`,
+      `data: ${JSON.stringify({ id: 'chatcmpl-1', model: 'model-a', choices: [], usage: { prompt_tokens: 10_000, completion_tokens: 5_000 } })}\n\n`,
+      'data: [DONE]\n\n',
+    ].join('');
+    deliverChunk!({ requestId: req.requestId, data: Buffer.from(sse), done: true });
+    expect((await finished).statusCode).toBe(200);
+
+    // Billing context survives the 15-minute pause with expensive-provider's rate.
+    expect(bpm.getRequestBilling(req.requestId)?.tokenPricing).toEqual({ inputUsdPerMillion: 20, outputUsdPerMillion: 40 });
+
+    // Seller's NeedAuth for the expensive-provider cost is accepted and clears the billing context.
+    await bpm.handleNeedAuth(sellerPeerId, {
+      channelId,
+      requiredCumulativeAmount: '400000',
+      currentAcceptedCumulative: '0',
+      deposit: '10000000',
+      requestId: req.requestId,
+      lastRequestCost: '400000',
+      inputTokens: '10000',
+      outputTokens: '5000',
+      service: 'model-a',
+    }, paymentMux);
+    expect(sentAuths.map((a) => a.cumulativeAmount)).toEqual(['400000']);
+    expect(bpm.getCumulativeAmount(sellerPeerId)).toBe(400_000n);
+    expect(bpm.getRequestBilling(req.requestId)).toBeUndefined();
+
+    // A finished request whose NeedAuth never arrives expires cleanly after the post-request TTL.
+    const orphanReq: SerializedHttpRequest = { ...req, requestId: 'orphan-paid-stream' };
+    const orphanDone = handler.sendRequest(peer, orphanReq, { onResponseStart: () => {}, onResponseChunk: () => {} });
+    await vi.advanceTimersByTimeAsync(15 * 60_000);
+    deliverChunk!({ requestId: orphanReq.requestId, data: Buffer.from(sse), done: true });
+    expect((await orphanDone).statusCode).toBe(200);
+    expect(bpm.getRequestBilling(orphanReq.requestId)).toBeDefined();
+    await vi.advanceTimersByTimeAsync(6 * 60_000);
+    expect(bpm.getRequestBilling(orphanReq.requestId)).toBeUndefined();
   });
 });

@@ -306,6 +306,119 @@ describe('HttpRelay response-body deadlines', () => {
       expect(relay.getActiveCount()).toBe(0);
     });
   });
+
+  const defaultRelayConfig: RelayConfig = {
+    baseUrl: 'https://upstream.invalid',
+    authHeaderName: 'authorization',
+    authHeaderValue: 'Bearer test-only',
+    allowedServices: ['test-model'],
+    maxConcurrency: 2,
+  };
+
+  it('allows an open SSE stream to pause for 15 minutes under default timeouts', async () => {
+    vi.useFakeTimers();
+    let controller!: ReadableStreamDefaultController<Uint8Array>;
+    let fetchStarted!: () => void;
+    const ready = new Promise<void>((resolve) => { fetchStarted = resolve; });
+    vi.stubGlobal('fetch', vi.fn(async (_url: string, init?: RequestInit) => {
+      fetchStarted();
+      return new Response(new ReadableStream<Uint8Array>({
+        start(c) {
+          controller = c;
+          init?.signal?.addEventListener('abort', () => c.error(init.signal?.reason));
+        },
+      }), { status: 200, headers: { 'content-type': 'text/event-stream' } });
+    }));
+
+    const chunks: SerializedHttpResponseChunk[] = [];
+    const relay = new HttpRelay(defaultRelayConfig, {
+      onResponse: () => undefined,
+      onResponseChunk: (chunk) => { chunks.push(chunk); },
+    });
+    const pending = relay.handleRequest(request('slow-sse'));
+    await ready;
+    await vi.advanceTimersByTimeAsync(15 * 60_000);
+    controller.enqueue(new TextEncoder().encode('data: {"ok":true}\n\n'));
+    controller.close();
+    await pending;
+    const text = chunks.map((c) => new TextDecoder().decode(c.data)).join('');
+    expect(text).toContain('"ok":true');
+    expect(text).not.toContain('timed out');
+  });
+
+  it('times out an open SSE stream after 20 minutes of silence under default timeouts', async () => {
+    vi.useFakeTimers();
+    let fetchStarted!: () => void;
+    const ready = new Promise<void>((resolve) => { fetchStarted = resolve; });
+    vi.stubGlobal('fetch', vi.fn(async (_url: string, init?: RequestInit) => {
+      fetchStarted();
+      return new Response(new ReadableStream<Uint8Array>({
+        start(c) {
+          init?.signal?.addEventListener('abort', () => c.error(init.signal?.reason));
+        },
+      }), { status: 200, headers: { 'content-type': 'text/event-stream' } });
+    }));
+
+    const chunks: SerializedHttpResponseChunk[] = [];
+    const relay = new HttpRelay(defaultRelayConfig, {
+      onResponse: () => undefined,
+      onResponseChunk: (chunk) => { chunks.push(chunk); },
+    });
+    const pending = relay.handleRequest(request('stalled-sse'));
+    await ready;
+    await vi.advanceTimersByTimeAsync(20 * 60_000);
+    await pending;
+    const text = chunks.map((c) => new TextDecoder().decode(c.data)).join('');
+    expect(text).toContain('timed out after 1200000ms');
+  });
+
+  it('still bounds waiting for upstream headers at 5 minutes under default timeouts', async () => {
+    vi.useFakeTimers();
+    let fetchStarted!: () => void;
+    const ready = new Promise<void>((resolve) => { fetchStarted = resolve; });
+    vi.stubGlobal('fetch', vi.fn((_url: string, init?: RequestInit) => {
+      fetchStarted();
+      return new Promise((_resolve, reject) => {
+        init?.signal?.addEventListener('abort', () => reject(init.signal?.reason));
+      });
+    }));
+
+    const responses: SerializedHttpResponse[] = [];
+    const relay = new HttpRelay(defaultRelayConfig, { onResponse: (res) => { responses.push(res); } });
+    const pending = relay.handleRequest(request('stalled-headers'));
+    await ready;
+    await vi.advanceTimersByTimeAsync(5 * 60_000);
+    await pending;
+    expect(responses[0]?.statusCode).toBe(502);
+    expect(new TextDecoder().decode(responses[0]?.body)).toContain('timed out after 300000ms');
+  });
+
+  it('forwards per-request bodyTimeout and headersTimeout overrides through the configured global dispatcher', async () => {
+    const { getGlobalDispatcher, setGlobalDispatcher } = await import('undici');
+    const previous = getGlobalDispatcher();
+    const dispatched: Array<Record<string, unknown>> = [];
+    const customGlobal = {
+      dispatch(opts: Record<string, unknown>) {
+        dispatched.push(opts);
+        return true;
+      },
+    };
+    setGlobalDispatcher(customGlobal as never);
+    try {
+      let seenDispatcher: { dispatch: (opts: Record<string, unknown>, handler: unknown) => boolean } | undefined;
+      vi.stubGlobal('fetch', vi.fn(async (_url: string, init?: RequestInit & { dispatcher?: typeof seenDispatcher }) => {
+        seenDispatcher = init?.dispatcher;
+        return new Response('{"ok":true}', { status: 200, headers: { 'content-type': 'application/json' } });
+      }));
+      const relay = new HttpRelay(defaultRelayConfig, { onResponse: () => undefined });
+      await relay.handleRequest(request('proxy-dispatcher-check'));
+      expect(seenDispatcher).toBeDefined();
+      seenDispatcher!.dispatch({ path: '/v1/messages', method: 'POST' }, {});
+      expect(dispatched).toEqual([{ path: '/v1/messages', method: 'POST', bodyTimeout: 0, headersTimeout: 0 }]);
+    } finally {
+      setGlobalDispatcher(previous);
+    }
+  });
 });
 
 describe('HttpRelay redirects', () => {

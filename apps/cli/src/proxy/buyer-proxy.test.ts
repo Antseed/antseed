@@ -1989,7 +1989,7 @@ function makeBuyerProxyWithPeers(
   now?: () => number,
   routingPreferences?: ModelRoutingPreferences,
   modelRoutingClient?: ModelRoutingClientApi,
-  options: Pick<BuyerProxyConfig, 'referencePrices'> = {},
+  options: Pick<BuyerProxyConfig, 'referencePrices' | 'streamKeepAliveMs'> = {},
 ): BuyerProxy {
   const proxy = new BuyerProxy({ adaptiveRouting: { spreadTolerance: 0, explorationRate: 0 },
     port: 0,
@@ -4863,6 +4863,319 @@ test('a chat model\'s reasoning reaches a streaming Responses client only when i
 
   assert.doesNotMatch(await streamed(), /reasoning_text|antseed\.reasoning/)
 })
+
+for (const client of [
+  { protocol: 'Responses', path: '/v1/responses', body: { model: 'model-a', stream: true, input: 'Write the file.' }, keepAlive: 'response.in_progress', end: 'response.completed' },
+  { protocol: 'Messages', path: '/v1/messages', body: { model: 'model-a', stream: true, max_tokens: 1024, messages: [{ role: 'user', content: 'Write the file.' }] }, keepAlive: 'ping', end: 'message_stop' },
+]) {
+  test(`a translated ${client.protocol} stream stays alive while a chat seller is silent before a whole tool call`, async () => {
+    // A client that gives up on a stream silent for longer than this, as Codex does after its idle timeout.
+    const clientIdleTimeoutMs = 300
+    const silenceMs = 700
+    const peer = makePeer('a', ['openai'])
+    peer.providerServiceApiProtocols = { openai: { services: { 'model-a': ['openai-chat-completions'] } } }
+    const proxy = makeBuyerProxyWithPeers([peer], [peer], null, undefined, undefined, undefined, { streamKeepAliveMs: 100 })
+    ;(proxy as any)._node.sendRequest = async () => { throw new Error('not buffered') }
+    ;(proxy as any)._node.sendRequestStream = async (
+      _peer: PeerInfo,
+      request: { requestId: string },
+      callbacks: { onResponseStart: (...args: unknown[]) => void; onResponseChunk: (chunk: unknown) => void },
+    ) => {
+      const frame = (delta: Record<string, unknown>, finish: string | null = null) => Buffer.from(`data: ${JSON.stringify({
+        id: 'chatcmpl-1', object: 'chat.completion.chunk', model: 'model-a', choices: [{ index: 0, delta, finish_reason: finish }],
+      })}\n\n`)
+      const headers = { 'content-type': 'text/event-stream' }
+      const send = (data: Buffer, done = false) => callbacks.onResponseChunk({ requestId: request.requestId, data, done })
+      callbacks.onResponseStart({ requestId: request.requestId, statusCode: 200, headers, body: new Uint8Array() }, { streaming: true })
+      send(frame({ role: 'assistant', content: 'Writing it now.' }))
+      await new Promise((resolve) => setTimeout(resolve, silenceMs))
+      send(frame({ tool_calls: [{ index: 0, id: 'call_1', type: 'function', function: { name: 'write', arguments: '{"path":"a.txt"}' } }] }))
+      send(frame({}, 'tool_calls'))
+      send(Buffer.from('data: [DONE]\n\n'), true)
+      return { requestId: request.requestId, statusCode: 200, headers, body: new Uint8Array() }
+    }
+
+    const res = makeProxyResponse()
+    const writes: number[] = []
+    const write = res.write.bind(res)
+    res.write = (chunk) => {
+      writes.push(Date.now())
+      return write(chunk)
+    }
+    await (proxy as any)._handleRequest(makeProxyRequest({ path: client.path, headers: { 'x-antseed-pin-peer': peer.peerId }, body: client.body }), res)
+
+    assert.equal(res.statusCode, 200)
+    const longestSilence = Math.max(...writes.slice(1).map((at, i) => at - writes[i]!))
+    assert.ok(longestSilence < clientIdleTimeoutMs, `the client saw ${longestSilence} ms without a byte, past its ${clientIdleTimeoutMs} ms idle timeout`)
+    const names = res.body.split('\n').filter((line) => line.startsWith('event: ')).map((line) => line.slice('event: '.length))
+    assert.ok(names.includes(client.keepAlive), `a ${client.keepAlive} event kept the stream alive`)
+    assert.equal(names.at(-1), client.end)
+    assert.match(res.body, /a\.txt/)
+    // Nothing is written once the answer ended.
+    const ended = writes.length
+    await new Promise((resolve) => setTimeout(resolve, 250))
+    assert.equal(writes.length, ended)
+  })
+}
+
+test('a translated stream whose seller sends its opening event with the headers stays alive through the pause after it', async () => {
+  const clientIdleTimeoutMs = 300
+  const peer = makePeer('a', ['anthropic'])
+  peer.providerServiceApiProtocols = { anthropic: { services: { 'model-a': ['anthropic-messages'] } } }
+  const proxy = makeBuyerProxyWithPeers([peer], [peer], null, undefined, undefined, undefined, { streamKeepAliveMs: 100 })
+  const sse = (event: string, data: Record<string, unknown>) => Buffer.from(`event: ${event}\ndata: ${JSON.stringify({ type: event, ...data })}\n\n`)
+  ;(proxy as any)._node.sendRequest = async () => { throw new Error('not buffered') }
+  ;(proxy as any)._node.sendRequestStream = async (
+    _peer: PeerInfo,
+    request: { requestId: string },
+    callbacks: { onResponseStart: (...args: unknown[]) => void; onResponseChunk: (chunk: unknown) => void },
+  ) => {
+    const headers = { 'content-type': 'text/event-stream' }
+    // The seller's first SSE bytes ride on the start response, before any chunk.
+    const opening = sse('message_start', { message: { id: 'msg_1', type: 'message', role: 'assistant', model: 'model-a', content: [], usage: { input_tokens: 3, output_tokens: 0 } } })
+    callbacks.onResponseStart({ requestId: request.requestId, statusCode: 200, headers, body: new Uint8Array(opening) }, { streaming: true })
+    await new Promise((resolve) => setTimeout(resolve, 700))
+    for (const data of [
+      sse('content_block_start', { index: 0, content_block: { type: 'text', text: '' } }),
+      sse('content_block_delta', { index: 0, delta: { type: 'text_delta', text: 'Done.' } }),
+      sse('content_block_stop', { index: 0 }),
+      sse('message_delta', { delta: { stop_reason: 'end_turn' }, usage: { output_tokens: 2 } }),
+    ]) callbacks.onResponseChunk({ requestId: request.requestId, data, done: false })
+    callbacks.onResponseChunk({ requestId: request.requestId, data: sse('message_stop', {}), done: true })
+    return { requestId: request.requestId, statusCode: 200, headers, body: new Uint8Array() }
+  }
+
+  const res = makeProxyResponse()
+  const writes: number[] = []
+  const write = res.write.bind(res)
+  res.write = (chunk) => {
+    writes.push(Date.now())
+    return write(chunk)
+  }
+  await (proxy as any)._handleRequest(makeProxyRequest({
+    path: '/v1/responses',
+    headers: { 'x-antseed-pin-peer': peer.peerId },
+    body: { model: 'model-a', stream: true, input: 'hi' },
+  }), res)
+
+  assert.equal(res.statusCode, 200)
+  const names = res.body.split('\n').filter((line) => line.startsWith('event: ')).map((line) => line.slice('event: '.length))
+  assert.equal(names[0], 'response.created')
+  assert.ok(names.includes('response.in_progress'), 'the pause after the opening event got keep-alives')
+  const longestSilence = Math.max(...writes.slice(1).map((at, i) => at - writes[i]!))
+  assert.ok(longestSilence < clientIdleTimeoutMs, `the client saw ${longestSilence} ms without a byte, past its ${clientIdleTimeoutMs} ms idle timeout`)
+  assert.equal(names.at(-1), 'response.completed')
+})
+
+test('a translated stream flushes HTTP headers on start even before the seller sends its first event', async () => {
+  const peer = makePeer('a', ['openai'])
+  peer.providerServiceApiProtocols = { openai: { services: { 'model-a': ['openai-chat-completions'] } } }
+  const proxy = makeBuyerProxyWithPeers([peer], [peer], null, undefined, undefined, undefined, { streamKeepAliveMs: 100 })
+  let flushedBeforeFirstChunk = false
+  let flushed = false
+  ;(proxy as any)._node.sendRequest = async () => { throw new Error('not buffered') }
+  ;(proxy as any)._node.sendRequestStream = async (
+    _peer: PeerInfo,
+    request: { requestId: string },
+    callbacks: { onResponseStart: (...args: unknown[]) => void; onResponseChunk: (chunk: unknown) => void },
+  ) => {
+    const headers = { 'content-type': 'text/event-stream' }
+    callbacks.onResponseStart({ requestId: request.requestId, statusCode: 200, headers, body: new Uint8Array() }, { streaming: true })
+    flushedBeforeFirstChunk = flushed
+    const frame = (delta: Record<string, unknown>, finish: string | null = null) => Buffer.from(`data: ${JSON.stringify({
+      id: 'chatcmpl-1', object: 'chat.completion.chunk', model: 'model-a', choices: [{ index: 0, delta, finish_reason: finish }],
+    })}\n\n`)
+    callbacks.onResponseChunk({ requestId: request.requestId, data: frame({ role: 'assistant', content: 'Hi' }), done: false })
+    callbacks.onResponseChunk({ requestId: request.requestId, data: frame({}, 'stop'), done: false })
+    callbacks.onResponseChunk({ requestId: request.requestId, data: Buffer.from('data: [DONE]\n\n'), done: true })
+    return { requestId: request.requestId, statusCode: 200, headers, body: new Uint8Array() }
+  }
+
+  const res = makeProxyResponse()
+  res.flushHeaders = () => { flushed = true }
+  await (proxy as any)._handleRequest(makeProxyRequest({
+    path: '/v1/responses',
+    headers: { 'x-antseed-pin-peer': peer.peerId },
+    body: { model: 'model-a', stream: true, input: 'hi' },
+  }), res)
+
+  assert.equal(res.statusCode, 200)
+  assert.equal(flushedBeforeFirstChunk, true)
+})
+
+test('a translated stream sends protocol keep-alives during a pause after SSE headers before the first seller event', async () => {
+  const peer = makePeer('a', ['openai'])
+  peer.providerServiceApiProtocols = { openai: { services: { 'model-a': ['openai-chat-completions'] } } }
+  const clientIdleTimeoutMs = 300
+  const proxy = makeBuyerProxyWithPeers([peer], [peer], null, undefined, undefined, undefined, { streamKeepAliveMs: 40 })
+
+  for (const [path, body, expectedHeartbeat, expectedEnd] of [
+    ['/v1/responses', { model: 'model-a', stream: true, input: 'hi' }, 'response.in_progress', 'response.completed'],
+    ['/v1/messages', { model: 'model-a', stream: true, max_tokens: 16, messages: [{ role: 'user', content: 'hi' }] }, 'ping', 'message_stop'],
+  ] as const) {
+    ;(proxy as any)._node.sendRequest = async () => { throw new Error('not buffered') }
+    ;(proxy as any)._node.sendRequestStream = async (
+      _peer: PeerInfo,
+      request: { requestId: string },
+      callbacks: { onResponseStart: (...args: unknown[]) => void; onResponseChunk: (chunk: unknown) => void },
+    ) => {
+      const headers = { 'content-type': 'text/event-stream' }
+      callbacks.onResponseStart({ requestId: request.requestId, statusCode: 200, headers, body: new Uint8Array() }, { streaming: true })
+      // Pause longer than the simulated client idle deadline BEFORE sending any seller SSE event.
+      await new Promise((resolve) => setTimeout(resolve, clientIdleTimeoutMs + 70))
+      const frame = (delta: Record<string, unknown>, finish: string | null = null) => Buffer.from(`data: ${JSON.stringify({
+        id: 'chatcmpl-late', object: 'chat.completion.chunk', model: 'model-a', choices: [{ index: 0, delta, finish_reason: finish }],
+      })}\n\n`)
+      callbacks.onResponseChunk({ requestId: request.requestId, data: frame({ role: 'assistant', content: 'Hi' }), done: false })
+      callbacks.onResponseChunk({ requestId: request.requestId, data: frame({}, 'stop'), done: false })
+      callbacks.onResponseChunk({ requestId: request.requestId, data: Buffer.from('data: [DONE]\n\n'), done: true })
+      return { requestId: request.requestId, statusCode: 200, headers, body: new Uint8Array() }
+    }
+
+    const res = makeProxyResponse()
+    const writes: number[] = []
+    res.flushHeaders = () => { writes.push(Date.now()) }
+    const write = res.write.bind(res)
+    res.write = (chunk) => {
+      writes.push(Date.now())
+      return write(chunk)
+    }
+    await (proxy as any)._handleRequest(makeProxyRequest({
+      path,
+      headers: { 'x-antseed-pin-peer': peer.peerId },
+      body,
+    }), res)
+
+    assert.equal(res.statusCode, 200)
+    const names = res.body.split('\n').filter((line) => line.startsWith('event: ')).map((line) => line.slice('event: '.length))
+    assert.ok(names.includes(expectedHeartbeat), `${path}: expected ${expectedHeartbeat} during pre-event pause, got ${names.join(', ')}`)
+    assert.equal(names.at(-1), expectedEnd)
+    const longestSilence = Math.max(...writes.slice(1).map((at, i) => at - writes[i]!))
+    assert.ok(longestSilence < clientIdleTimeoutMs, `${path}: longest silence ${longestSilence} ms exceeded ${clientIdleTimeoutMs} ms`)
+    if (path === '/v1/responses') {
+      assert.equal(names.filter((n) => n === 'response.created').length, 1)
+      const payloads = res.body.split('\n\n').filter((b) => b.includes('data: {')).map((b) => JSON.parse(b.split('data: ')[1]!))
+      const responseIds = new Set(payloads.filter((p) => p.response?.id).map((p) => p.response.id))
+      assert.equal(responseIds.size, 1, 'pre-event heartbeat and completion must share one response.id')
+    }
+  }
+})
+
+test('a tool call the output cap cut is reported cut, even when a chat seller calls it finished', async () => {
+  const peer = makePeer('a', ['openai'])
+  peer.providerServiceApiProtocols = { openai: { services: { 'model-a': ['openai-chat-completions'] } } }
+  const proxy = makeBuyerProxyWithPeers([peer], [peer])
+  ;(proxy as any)._node.sendRequest = async (_peer: PeerInfo, request: { requestId: string }) => ({
+    requestId: request.requestId,
+    statusCode: 200,
+    headers: { 'content-type': 'application/json' },
+    body: Buffer.from(JSON.stringify({
+      id: 'chatcmpl-1', model: 'model-a', usage: { prompt_tokens: 5, completion_tokens: 600 },
+      choices: [{ index: 0, finish_reason: 'tool_calls', message: { role: 'assistant', content: null, tool_calls: [{ id: 'call_1', type: 'function', function: { name: 'write', arguments: '{"path":' } }] } }],
+    })),
+  })
+  ;(proxy as any)._node.sendRequestStream = async () => { throw new Error('not streamed') }
+  const res = await invokeProxy(proxy, makeProxyRequest({
+    path: '/v1/responses',
+    headers: { 'x-antseed-pin-peer': peer.peerId },
+    body: { model: 'model-a', input: 'Write the file.', max_output_tokens: 600, tools: [{ type: 'function', name: 'write', parameters: { type: 'object' } }] },
+  }))
+  assert.equal(res.statusCode, 200)
+  const answer = JSON.parse(res.body) as { status: string; incomplete_details?: { reason: string }; output: Array<{ status: string }> }
+  assert.equal(answer.status, 'incomplete')
+  assert.deepEqual(answer.incomplete_details, { reason: 'max_output_tokens' })
+  assert.equal(answer.output[0]!.status, 'incomplete')
+})
+
+test('a stream passed through untranslated gets no keep-alive, however long the seller is silent', async () => {
+  const peer = makePeer('a', ['openai-responses'])
+  peer.providerServiceApiProtocols = { 'openai-responses': { services: { 'model-a': ['openai-responses'] } } }
+  const proxy = makeBuyerProxyWithPeers([peer], [peer], null, undefined, undefined, undefined, { streamKeepAliveMs: 50 })
+  const sellerBytes = [
+    'event: response.created\ndata: {"type":"response.created","response":{"id":"resp_1","status":"in_progress","output":[]}}\n\n',
+    'event: response.completed\ndata: {"type":"response.completed","response":{"id":"resp_1","status":"completed","output":[]}}\n\n',
+  ]
+  ;(proxy as any)._node.sendRequest = async () => { throw new Error('not buffered') }
+  ;(proxy as any)._node.sendRequestStream = async (
+    _peer: PeerInfo,
+    request: { requestId: string },
+    callbacks: { onResponseStart: (...args: unknown[]) => void; onResponseChunk: (chunk: unknown) => void },
+  ) => {
+    const headers = { 'content-type': 'text/event-stream' }
+    callbacks.onResponseStart({ requestId: request.requestId, statusCode: 200, headers, body: new Uint8Array() }, { streaming: true })
+    callbacks.onResponseChunk({ requestId: request.requestId, data: Buffer.from(sellerBytes[0]!), done: false })
+    await new Promise((resolve) => setTimeout(resolve, 300))
+    callbacks.onResponseChunk({ requestId: request.requestId, data: Buffer.from(sellerBytes[1]!), done: true })
+    return { requestId: request.requestId, statusCode: 200, headers, body: new Uint8Array() }
+  }
+  const res = await invokeProxy(proxy, makeProxyRequest({
+    path: '/v1/responses',
+    headers: { 'x-antseed-pin-peer': peer.peerId },
+    body: { model: 'model-a', stream: true, input: 'hi' },
+  }))
+  assert.equal(res.statusCode, 200)
+  assert.equal(res.body, sellerBytes.join(''))
+})
+
+for (const stream of [true, false]) {
+  test(`a Codex namespace tool reaches a chat seller flat and its call returns with its namespace (${stream ? 'streamed' : 'buffered'})`, async () => {
+    const peer = makePeer('a', ['openai'])
+    peer.providerServiceApiProtocols = { openai: { services: { 'model-a': ['openai-chat-completions'] } } }
+    const proxy = makeBuyerProxyWithPeers([peer], [peer])
+    let sentBody: Record<string, unknown> | null = null
+    const call = { id: 'call_1', type: 'function', function: { name: 'spawn_agent', arguments: '{"message":"hi"}' } }
+    ;(proxy as any)._node.sendRequest = async (_peer: PeerInfo, request: { requestId: string; body: Uint8Array }) => {
+      sentBody = JSON.parse(new TextDecoder().decode(request.body)) as Record<string, unknown>
+      return {
+        requestId: request.requestId,
+        statusCode: 200,
+        headers: { 'content-type': 'application/json' },
+        body: Buffer.from(JSON.stringify({
+          id: 'chatcmpl-1', model: 'model-a', usage: { prompt_tokens: 1, completion_tokens: 1 },
+          choices: [{ index: 0, finish_reason: 'tool_calls', message: { role: 'assistant', content: null, tool_calls: [call] } }],
+        })),
+      }
+    }
+    ;(proxy as any)._node.sendRequestStream = async (
+      _peer: PeerInfo,
+      request: { requestId: string; body: Uint8Array },
+      callbacks: { onResponseStart: (...args: unknown[]) => void; onResponseChunk: (chunk: unknown) => void },
+    ) => {
+      sentBody = JSON.parse(new TextDecoder().decode(request.body)) as Record<string, unknown>
+      const frame = (delta: Record<string, unknown>, finish: string | null = null) => Buffer.from(`data: ${JSON.stringify({
+        id: 'chatcmpl-1', object: 'chat.completion.chunk', model: 'model-a', choices: [{ index: 0, delta, finish_reason: finish }],
+      })}\n\n`)
+      const headers = { 'content-type': 'text/event-stream' }
+      callbacks.onResponseStart({ requestId: request.requestId, statusCode: 200, headers, body: new Uint8Array() }, { streaming: true })
+      for (const data of [frame({ role: 'assistant', tool_calls: [{ index: 0, ...call }] }), frame({}, 'tool_calls')]) {
+        callbacks.onResponseChunk({ requestId: request.requestId, data, done: false })
+      }
+      callbacks.onResponseChunk({ requestId: request.requestId, data: Buffer.from('data: [DONE]\n\n'), done: true })
+      return { requestId: request.requestId, statusCode: 200, headers, body: new Uint8Array() }
+    }
+    const fn = (name: string) => ({ type: 'function', name, parameters: { type: 'object' } })
+    const res = await invokeProxy(proxy, makeProxyRequest({
+      path: '/v1/responses',
+      headers: { 'x-antseed-pin-peer': peer.peerId },
+      body: {
+        model: 'model-a', stream, input: 'Start a helper.', parallel_tool_calls: true,
+        tools: [fn('exec_command'), { type: 'namespace', name: 'multi_agent_v1', description: 'Agents.', tools: [fn('spawn_agent')] }, { type: 'web_search' }],
+      },
+    }))
+    assert.equal(res.statusCode, 200)
+    const sent = sentBody as Record<string, unknown> | null
+    assert.deepEqual((sent?.tools as Array<{ function: { name: string } }>).map((tool) => tool.function.name), ['exec_command', 'spawn_agent'])
+    assert.equal(sent?.parallel_tool_calls, true)
+
+    const output = stream
+      ? (JSON.parse(res.body.split('\n').find((line) => line.startsWith('data: {"type":"response.completed"'))!.slice('data: '.length)) as { response: { output: unknown[] } }).response.output
+      : (JSON.parse(res.body) as { output: unknown[] }).output
+    assert.deepEqual(output.map((item) => {
+      const { type, name, namespace, call_id } = item as Record<string, unknown>
+      return { type, name, namespace, call_id }
+    }), [{ type: 'function_call', name: 'spawn_agent', namespace: 'multi_agent_v1', call_id: 'call_1' }])
+  })
+}
 
 test('a Responses request to a Responses seller loses only the reasoning items the adapter made', async () => {
   const peer = makePeer('a', ['openai-responses'])

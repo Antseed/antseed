@@ -1060,6 +1060,9 @@ importers:
       bottleneck:
         specifier: ^2.19.5
         version: 2.19.5
+      undici:
+        specifier: ^7.29.0
+        version: 7.29.0
     devDependencies:
       '@antseed/node':
         specifier: workspace:*

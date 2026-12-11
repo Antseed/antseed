@@ -1,3 +1,5 @@
+import { namespacedToolFor, type NamespacedToolNames } from './canonical.js';
+import { createLeadingThinkMarkupFilter, type LeadingThinkMarkupFilter, type ThinkMarkupPiece } from './think-markup.js';
 import type { SerializedHttpResponseChunk, ServiceApiProtocol } from './types.js';
 import {
   adapterThinkingSignature,
@@ -13,8 +15,8 @@ import {
   mapFinishReasonToAnthropicStopReason,
   openAIChatFinishReason,
   openAIResponsesEnding,
-  openAIResponsesItemStatus,
   openAIResponsesFunctionCallId,
+  openAIResponsesItemStatus,
   openAIResponsesMessageId,
   openAIResponsesStopReason,
   openAIResponsesUsage,
@@ -26,8 +28,10 @@ import {
   endedWithoutAnswer,
   NO_ANSWER_ERROR,
   reasoningUsageFields,
+  isToolCallCutAtCap,
   responsesEndTurn,
   textFromResponsesContent,
+  toolArgumentsWhole,
   type ReportedUsage,
 } from './utils.js';
 
@@ -37,6 +41,10 @@ export interface ServiceApiStreamTransformOptions {
   fallbackModel?: string | null;
   /** The client takes the model's reasoning (see `includeReasoning` on transformRequest). */
   includeReasoning?: boolean;
+  /** The request's flattened namespace functions (see `namespacedTools` on transformRequest). */
+  namespacedTools?: NamespacedToolNames;
+  /** The request's output cap (see `maxOutputTokens` on transformRequest). */
+  maxOutputTokens?: number | null;
 }
 
 interface CanonicalStreamToolCall {
@@ -44,6 +52,10 @@ interface CanonicalStreamToolCall {
   id: string;
   name: string;
   arguments: string;
+  /** True when the source explicitly closed this tool block (e.g. Anthropic `content_block_stop`). */
+  closed?: boolean;
+  /** The Responses namespace of the client's tool, whose own name `name` then is. */
+  namespace?: string;
 }
 
 type CanonicalStreamEvent =
@@ -63,6 +75,8 @@ type CanonicalStreamEvent =
     finishReason: string | null;
     incomplete?: boolean;
     endTurn?: boolean;
+    /** True when `length` was inferred from truncated tool arguments rather than reported explicitly by the seller. */
+    inferredCut?: boolean;
     usage: ReportedUsage;
     toolCalls: CanonicalStreamToolCall[];
   }
@@ -75,6 +89,8 @@ type CanonicalStreamRenderer = (options: StreamTransformInternals) => ProtocolSt
 interface StreamTransformInternals {
   fallbackModel: string | null;
   includeReasoning: boolean;
+  /** The request's flattened namespace functions: a Responses client gets a call to one under its own name and namespace. */
+  namespacedTools: NamespacedToolNames;
 }
 
 interface ProtocolStreamNormalizer {
@@ -87,6 +103,8 @@ interface ProtocolStreamRenderer {
     chunk: SerializedHttpResponseChunk,
     outcome: StreamingResponseOutcome | null,
   ): SerializedHttpResponseChunk[];
+  /** See `StreamingResponseAdapter.keepAlive`. `streamRequestId` is set once 2xx SSE headers were flushed. */
+  keepAlive?(streamRequestId?: string | null): Uint8Array | null;
 }
 
 const ZERO_USAGE: ReportedUsage = { inputTokens: 0, outputTokens: 0, freshInputTokens: 0, cachedInputTokens: 0 };
@@ -118,12 +136,16 @@ export function createStreamingAdapter(
   const createRenderer = STREAM_RENDERERS[options.to];
   if (!createNormalizer || !createRenderer) return null;
 
-  const internals = {
+  const isChatSource = options.from === 'openai-chat-completions';
+  const internals: StreamTransformInternals = {
     fallbackModel: options.fallbackModel ?? null,
     includeReasoning: options.includeReasoning === true,
+    namespacedTools: options.namespacedTools ?? {},
   };
   const normalizer = createNormalizer(internals);
   const renderer = createRenderer(internals);
+  // Only a Chat Completions server leaks think markup into the answer; other sellers' text is the answer.
+  const thinkMarkup = isChatSource ? createLeadingThinkMarkupFilter() : null;
   // A stream ends exactly once, and says how. Normalizers report what the source said: the first ending
   // stands, nothing after it reaches the client, and a source that stopped without one was cut off.
   let ending: StreamingResponseOutcome | null = null;
@@ -132,8 +154,13 @@ export function createStreamingAdapter(
   const adaptChunk = (chunk: SerializedHttpResponseChunk): SerializedHttpResponseChunk[] => {
     // Once ended, the source is no longer read; the renderer still gets the final chunk.
     if (ending !== null) return renderer.render([], chunk, ending);
+    const fed = normalizer.feed(chunk);
+    const transformed = withCutToolCall(
+      thinkMarkup ? withoutLeadingThinkMarkup(fed, thinkMarkup) : fed,
+      options.maxOutputTokens,
+    );
     const events: CanonicalStreamEvent[] = [];
-    for (const event of normalizer.feed(chunk)) {
+    for (const event of transformed) {
       if (ending !== null) break;
       events.push(event);
       if (event.type === 'text_delta' && event.delta.trim().length > 0) {
@@ -159,9 +186,14 @@ export function createStreamingAdapter(
     return renderer.render(events, chunk, ending);
   };
 
+  let sseStartedRequestId: string | null = null;
+  const renderKeepAlive = renderer.keepAlive;
   return {
     adaptStart(response) {
       const start = makeStreamingStartResponse(response);
+      if (start.statusCode >= 200 && start.statusCode < 300) {
+        sseStartedRequestId = response.requestId;
+      }
       // A seller may send the stream's first events in its opening frame: they are part of the answer.
       if (response.body.length === 0) return start;
       const [part] = adaptChunk({ requestId: response.requestId, data: response.body, done: false });
@@ -169,7 +201,50 @@ export function createStreamingAdapter(
     },
     adaptChunk,
     outcome: () => ending,
+    ...(renderKeepAlive ? { keepAlive: () => (ending !== null ? null : renderKeepAlive(sseStartedRequestId)) } : {}),
   };
+}
+
+/** The end of an answer, reported as cut by the cap when its seller called a tool call the cap cut finished (see `isToolCallCutAtCap`). */
+function withCutToolCall(
+  events: CanonicalStreamEvent[],
+  maxOutputTokens: number | null | undefined,
+): CanonicalStreamEvent[] {
+  let out: CanonicalStreamEvent[] | null = null;
+  for (let i = 0; i < events.length; i++) {
+    const event = events[i]!;
+    if (event.type !== 'response_done') continue;
+    if (!isToolCallCutAtCap(event.finishReason, event.toolCalls, event.usage.outputTokens, maxOutputTokens)) continue;
+    const updated = (out ??= events.slice());
+    updated[i] = { ...event, finishReason: 'length', inferredCut: true, ...(event.endTurn !== undefined ? { endTurn: false } : {}) };
+  }
+  return out ?? events;
+}
+
+/**
+ * The answer's text events with any think markup a seller leaked at its start taken out: a leading block's
+ * text becomes reasoning. Text held back while its start could still be a tag is released before a tool call
+ * or the end, whichever comes first, so it keeps its place in the answer.
+ */
+function withoutLeadingThinkMarkup(events: CanonicalStreamEvent[], filter: LeadingThinkMarkupFilter): CanonicalStreamEvent[] {
+  const out: CanonicalStreamEvent[] = [];
+  const pushPieces = (pieces: ThinkMarkupPiece[]): void => {
+    for (const piece of pieces) {
+      out.push(piece.kind === 'text' ? { type: 'text_delta', delta: piece.text } : { type: 'reasoning_delta', delta: piece.text });
+    }
+  };
+  for (const event of events) {
+    if (event.type === 'text_delta') {
+      pushPieces(filter.push(event.delta));
+      continue;
+    }
+    // Held text goes out before a tool call, where the seller sent it: after the call, a Messages client would
+    // get a second block at index 0 and a Responses client the items out of order.
+    if (event.type === 'tool_call_start') pushPieces(filter.release());
+    if (event.type === 'response_done') pushPieces(filter.end(responsesEndTurn(event.toolCalls.length, event.finishReason)));
+    out.push(event);
+  }
+  return out;
 }
 
 function createChatStreamNormalizer(options: StreamTransformInternals): ProtocolStreamNormalizer {
@@ -188,6 +263,11 @@ function createChatStreamNormalizer(options: StreamTransformInternals): Protocol
   };
 
   const parser = createChatStreamParser({
+    // The answer has started once its first frame arrives, even one that only names the assistant role:
+    // a seller may pause after it, and the client's stream must be open for keep-alives to reach it.
+    onChoice() {
+      emitStart(parser.getId(), parser.getModel());
+    },
     onText(delta) {
       emitStart(parser.getId(), parser.getModel());
       emitted.push({ type: 'text_delta', delta });
@@ -210,7 +290,7 @@ function createChatStreamNormalizer(options: StreamTransformInternals): Protocol
         id: info.id,
         model: info.model,
         finishReason: info.finishReason,
-        endTurn: responsesEndTurn(info.toolCalls.length),
+        endTurn: responsesEndTurn(info.toolCalls.length, info.finishReason),
         usage: info.usage,
         toolCalls: info.toolCalls,
       });
@@ -364,7 +444,11 @@ function createAnthropicStreamNormalizer(options: StreamTransformInternals): Pro
           if (finishReason !== null) continue;
           const blockIndex = typeof data.index === 'number' ? data.index : 0;
           const index = toolBlockIndexes.get(blockIndex);
-          if (index !== undefined) emitted.push({ type: 'tool_call_done', index });
+          if (index !== undefined) {
+            const existing = toolCalls.get(index);
+            if (existing) toolCalls.set(index, { ...existing, closed: true });
+            emitted.push({ type: 'tool_call_done', index });
+          }
           continue;
         }
 
@@ -714,16 +798,6 @@ function createAnthropicStreamRenderer(options: StreamTransformInternals): Proto
     });
   };
 
-  const isWholeJson = (text: string): boolean => {
-    if (text.trim().length === 0) return false;
-    try {
-      JSON.parse(text);
-      return true;
-    } catch {
-      return false;
-    }
-  };
-
   const closeOpenTool = (emitted: Array<{ event?: string; data: unknown | string }>): void => {
     if (openToolIndex === null) return;
     emitted.push({ event: 'content_block_stop', data: { type: 'content_block_stop', index: toolBlockIndexes.get(openToolIndex) } });
@@ -766,7 +840,7 @@ function createAnthropicStreamRenderer(options: StreamTransformInternals): Proto
 
   /** Streams held calls in order while the open block is done (`all`: every one, at the end of the response). */
   const releaseHeldTools = (emitted: Array<{ event?: string; data: unknown | string }>, all: boolean): void => {
-    while (heldTools.size > 0 && (all || openToolIndex === null || isWholeJson(openToolArguments))) {
+    while (heldTools.size > 0 && (all || openToolIndex === null || toolArgumentsWhole(openToolArguments))) {
       const [index, held] = heldTools.entries().next().value!;
       heldTools.delete(index);
       closeOpenTool(emitted);
@@ -833,7 +907,7 @@ function createAnthropicStreamRenderer(options: StreamTransformInternals): Proto
           closeThinking(emitted);
           closeText(emitted);
           if (openToolIndex === event.index || heldTools.has(event.index)) continue;
-          if (openToolIndex !== null && (heldTools.size > 0 || !isWholeJson(openToolArguments))) {
+          if (openToolIndex !== null && (heldTools.size > 0 || !toolArgumentsWhole(openToolArguments))) {
             heldTools.set(event.index, { start: event, deltas: [] });
             continue;
           }
@@ -894,6 +968,11 @@ function createAnthropicStreamRenderer(options: StreamTransformInternals): Proto
         return [{ requestId: chunk.requestId, data: new Uint8Array(0), done: true }];
       }
       return [];
+    },
+    // Anthropic's own keep-alive, which its API sends during a stream (even before message_start) and its SDKs skip.
+    keepAlive(streamRequestId = null) {
+      if (!messageStarted && streamRequestId === null) return null;
+      return encodeSseEvents([{ event: 'ping', data: { type: 'ping' } }]);
     },
   };
 }
@@ -964,14 +1043,17 @@ function createResponsesStreamRenderer(options: StreamTransformInternals): Proto
   type ItemStatus = 'completed' | 'incomplete';
   type AnswerItem =
     | { type: 'message'; id: string; role: 'assistant'; status: ItemStatus; content: Array<{ type: 'output_text'; text: string; annotations: unknown[] }>; phase?: 'commentary' }
-    | { type: 'function_call'; id: string; call_id: string; name: string; arguments: string; status: ItemStatus };
-  const answerItems = (ending: ReturnType<typeof openAIResponsesEnding>): Array<{ index: number; item: AnswerItem }> => {
+    | { type: 'function_call'; id: string; call_id: string; name: string; namespace?: string; arguments: string; status: ItemStatus };
+  const answerItems = (
+    ending: ReturnType<typeof openAIResponsesEnding>,
+    inferredCut = false,
+  ): Array<{ index: number; item: AnswerItem }> => {
     const phase = toolCalls.size > 0 ? { phase: 'commentary' as const } : {};
     const items: Array<{ index: number; item: AnswerItem }> = [];
     if (outputStarted) {
       items.push({
         index: getMessageOutputIndex(),
-        item: { type: 'message', id: getMessageId(), role: 'assistant', status: openAIResponsesItemStatus(ending, lastWritten === 'text'), content: [{ type: 'output_text', text: textBuffer, annotations: [] }], ...phase },
+        item: { type: 'message', id: getMessageId(), role: 'assistant', status: openAIResponsesItemStatus(ending, !inferredCut && lastWritten === 'text'), content: [{ type: 'output_text', text: textBuffer, annotations: [] }], ...phase },
       });
     }
     for (const toolCall of sortedToolCalls(toolCalls)) {
@@ -982,33 +1064,42 @@ function createResponsesStreamRenderer(options: StreamTransformInternals): Proto
           id: openAIResponsesFunctionCallId(toolCall.id),
           call_id: toolCall.id,
           name: toolCall.name,
+          ...namespaceOf(toolCall),
           arguments: toolCall.arguments,
-          status: openAIResponsesItemStatus(ending, toolCall.index === lastWritten, toolCall.arguments, closedToolCalls.has(toolCall.index)),
+          status: openAIResponsesItemStatus(ending, !inferredCut && toolCall.index === lastWritten, toolCall.arguments, closedToolCalls.has(toolCall.index)),
         },
       });
     }
     return items.sort((a, b) => a.index - b.index);
   };
 
+  const inProgressResponse = (): Record<string, unknown> => ({
+    id: getResponseId(),
+    object: 'response',
+    model: responseModel,
+    status: 'in_progress',
+    created_at: createdAt,
+    output: [],
+    output_text: '',
+  });
+
   const ensureResponseCreated = (
     emitted: Array<{ event?: string; data: unknown | string }>,
     event: Extract<CanonicalStreamEvent, { type: 'response_start' }> | null,
+    fallbackId?: string,
   ): void => {
+    // Once response.created has been emitted (e.g. by a pre-event keep-alive), lock id and model so later
+    // seller frames cannot introduce a conflicting response ID mid-stream.
+    if (responseCreated) return;
     if (event) {
       if (event.id.length > 0) responseId = event.id;
       if (event.model.length > 0) responseModel = event.model;
     }
-    if (responseCreated) return;
+    if (!responseId) responseId = fallbackId ? `resp_${fallbackId}` : fallbackResponsesId(options.fallbackModel);
     responseCreated = true;
     pushEvent(emitted, 'response.created', {
       response: {
-        id: getResponseId(),
-        object: 'response',
-        model: responseModel,
-        status: 'in_progress',
-        created_at: createdAt,
-        output: [],
-        output_text: '',
+        ...inProgressResponse(),
         usage: openAIResponsesUsage(event?.usage ?? ZERO_USAGE),
       },
     });
@@ -1114,11 +1205,14 @@ function createResponsesStreamRenderer(options: StreamTransformInternals): Proto
         if (event.type === 'tool_call_start') {
           closeReasoning(emitted);
           ensureResponseCreated(emitted, null);
-          const toolCall = {
+          // A call to a flattened namespace function goes back under the tool's own name and its namespace.
+          const origin = namespacedToolFor(options.namespacedTools, event.name);
+          const toolCall: CanonicalStreamToolCall = {
             index: event.index,
             id: event.id || `call_${event.index + 1}`,
-            name: event.name || 'tool',
+            name: origin?.name ?? (event.name || 'tool'),
             arguments: '',
+            ...(origin ? { namespace: origin.namespace } : {}),
           };
           toolCalls.set(event.index, toolCall);
           closedToolCalls.delete(event.index);
@@ -1131,6 +1225,7 @@ function createResponsesStreamRenderer(options: StreamTransformInternals): Proto
               id: itemId,
               call_id: toolCall.id,
               name: toolCall.name,
+              ...namespaceOf(toolCall),
               arguments: '',
               status: 'in_progress',
             },
@@ -1172,7 +1267,7 @@ function createResponsesStreamRenderer(options: StreamTransformInternals): Proto
             continue;
           }
           const ending = openAIResponsesEnding(event.finishReason);
-          const items = answerItems(ending);
+          const items = answerItems(ending, event.inferredCut === true);
           const msgId = getMessageId();
           closeReasoning(emitted);
           // Each finished item, as both its `.done` event and the final response list it.
@@ -1239,6 +1334,16 @@ function createResponsesStreamRenderer(options: StreamTransformInternals): Proto
       }
       return [];
     },
+    // `response.in_progress`: a Responses event that carries no output, which the openai SDK, Codex and pi-ai
+    // read without changing the answer. Once 2xx SSE headers have been flushed, the first heartbeat opens the
+    // stream with a locked per-request ID so pauses before the first seller frame still reset client idle timers.
+    keepAlive(streamRequestId = null) {
+      if (!responseCreated && streamRequestId === null) return null;
+      const emitted: Array<{ event?: string; data: unknown | string }> = [];
+      if (!responseCreated) ensureResponseCreated(emitted, null, streamRequestId || undefined);
+      pushEvent(emitted, 'response.in_progress', { response: inProgressResponse() });
+      return encodeSseEvents(emitted);
+    },
   };
 }
 
@@ -1295,6 +1400,10 @@ function emitCompletedResponseOutput(
       emitted.push({ type: 'tool_call_delta', index, argumentsDelta: args });
     }
   }
+}
+
+function namespaceOf(call: { namespace?: string }): { namespace?: string } {
+  return call.namespace ? { namespace: call.namespace } : {};
 }
 
 function responseToolCallId(value: unknown, index: number): string {

@@ -3,11 +3,30 @@ import type { SerializedHttpRequest, SerializedHttpResponse, SerializedHttpRespo
 import { ANTSEED_STREAMING_RESPONSE_HEADER } from '@antseed/node';
 import { swapAuthHeader, validateRequestService } from './auth-swap.js';
 import Bottleneck from 'bottleneck';
+import type { Dispatcher } from 'undici';
 import { stripRelayRequestHeaders, stripRelayResponseHeaders } from './http-headers.js';
 import { pinnedUpstreamModel } from './pinned-upstream-model.js';
 import { serviceAliasKey } from './service-alias.js';
 
 export const DEFAULT_HTTP_TIMEOUT_MS = 5 * 60_000;
+/** Idle timeout between SSE chunks once an upstream stream has started, aligned with buyer stream keep-alive. */
+const DEFAULT_STREAM_IDLE_TIMEOUT_MS = 20 * 60_000;
+
+/**
+ * Lazy Undici dispatcher forwarding every request to the process's configured global dispatcher (preserving any
+ * `ProxyAgent`, `EnvHttpProxyAgent`, or custom `Agent`) with per-request `bodyTimeout: 0` and `headersTimeout: 0`
+ * so `HttpRelay`'s own `AbortController` enforces both the 5-minute header/body deadline and the 20-minute SSE
+ * stream idle deadline.
+ */
+type UpstreamDispatcher = Pick<Dispatcher, 'dispatch'>;
+
+let upstreamDispatcherPromise: Promise<UpstreamDispatcher> | undefined;
+function getUpstreamDispatcher(): Promise<UpstreamDispatcher> {
+  return (upstreamDispatcherPromise ??= import('undici').then<UpstreamDispatcher>(({ getGlobalDispatcher }) => ({
+    dispatch: (opts, handler) =>
+      getGlobalDispatcher().dispatch({ ...opts, bodyTimeout: 0, headersTimeout: 0 }, handler),
+  })));
+}
 
 /** OpenAI Chat Completions or legacy Completions, at whatever prefix an upstream serves them. */
 const COMPLETIONS_PATH = /^[^?]*\/(?:chat\/)?completions\/?(?:\?|$)/i;
@@ -26,7 +45,11 @@ export interface RelayConfig {
   extraHeadersProvider?: () => Promise<Record<string, string> | undefined>;
   maxConcurrency: number;
   allowedServices: string[];
-  /** Timeout awaiting upstream headers or further response-body data, not a total stream-duration limit. */
+  /**
+   * Timeout awaiting upstream headers or buffered response-body data, not a total stream-duration limit.
+   * When set, this also bounds SSE stream idle between chunks; when unset, headers and buffered bodies use
+   * `DEFAULT_HTTP_TIMEOUT_MS` (5 min) and open SSE streams allow up to 20 min between chunks.
+   */
   timeoutMs?: number;
   /** Lowercase header-name prefixes to strip before forwarding upstream. */
   stripHeaderPrefixes?: string[];
@@ -607,14 +630,24 @@ export class HttpRelay {
     const timeoutMs = this._config.timeoutMs ?? DEFAULT_HTTP_TIMEOUT_MS;
 
     const doFetch = async (headers: Record<string, string>): Promise<UpstreamAttempt> => {
+      const dispatcher = await getUpstreamDispatcher();
       const controller = new AbortController();
       let paused = false;
-      const timeout = setTimeout(() => {
-        if (!paused) controller.abort(new Error(`Upstream request timed out after ${timeoutMs}ms`));
-      }, timeoutMs);
+      let activeTimeoutMs = timeoutMs;
+      const armTimeout = () => setTimeout(() => {
+        if (!paused) controller.abort(new Error(`Upstream request timed out after ${activeTimeoutMs}ms`));
+      }, activeTimeoutMs);
+      let timeout = armTimeout();
       const refreshTimeout = () => {
         paused = false;
         if (!controller.signal.aborted) timeout.refresh();
+      };
+      const setIdleTimeout = (ms: number) => {
+        paused = false;
+        if (controller.signal.aborted || ms === activeTimeoutMs) return;
+        activeTimeoutMs = ms;
+        clearTimeout(timeout);
+        timeout = armTimeout();
       };
       try {
         const response = await fetch(url, {
@@ -626,10 +659,12 @@ export class HttpRelay {
             ? Buffer.from(swappedRequest.body.buffer, swappedRequest.body.byteOffset, swappedRequest.body.byteLength)
             : undefined,
           signal: controller.signal,
+          // `undici`'s Dispatcher type and `@types/node`'s bundled `undici-types` differ slightly in TS.
+          dispatcher: dispatcher as unknown as RequestInit['dispatcher'],
         });
         refreshTimeout();
         return {
-          response, headers, url, signal: controller.signal, refreshTimeout,
+          response, headers, url, signal: controller.signal, refreshTimeout, setIdleTimeout,
           pauseTimeout: () => {
             paused = true;
           },
@@ -737,6 +772,7 @@ export class HttpRelay {
     const responseHeaders = stripRelayResponseHeaders(fetchResponse);
 
     if (isSSE && fetchResponse.body) {
+      attempt.setIdleTimeout(this._config.timeoutMs ?? DEFAULT_STREAM_IDLE_TIMEOUT_MS);
       responseHeaders[ANTSEED_STREAMING_RESPONSE_HEADER] = '1';
       this._callbacks.onResponse({
         requestId: request.requestId,
@@ -812,6 +848,8 @@ interface UpstreamAttempt {
   signal: AbortSignal;
   /** Activity resets the body timeout without capping a healthy stream's duration. */
   refreshTimeout: () => void;
+  /** Change the idle deadline for subsequent body reads (used once an SSE stream starts). */
+  setIdleTimeout: (ms: number) => void;
   /** Stop the body timeout until the next `refreshTimeout`, while nothing is being read from the upstream. */
   pauseTimeout: () => void;
   /** Clear the deadline and abort any unread response body before discarding it. */

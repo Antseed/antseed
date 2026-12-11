@@ -6,7 +6,9 @@ import {
   renderCanonicalRequestToAnthropicMessagesBody,
   renderCanonicalRequestToOpenAIChatBody,
   renderCanonicalRequestToOpenAIResponsesBody,
+  namespacedToolNames,
   type CanonicalLlmRequest,
+  type NamespacedToolNames,
 } from './canonical.js';
 import {
   encodeJson,
@@ -30,6 +32,18 @@ export interface ServiceApiRequestTransformResult {
    * seller wrote on its own for a client that did not ask.
    */
   includeReasoning: boolean;
+  /**
+   * The functions flattened out of the request's `namespace` tools, by the name the seller sees. Pass it to
+   * `createStreamingAdapter` and `transformResponse`, which then return a call to one of them to a Responses
+   * client with the tool's own name and its `namespace`, as the client defined it.
+   */
+  namespacedTools: NamespacedToolNames;
+  /**
+   * The output cap the request set, or null. Pass it to `createStreamingAdapter` and `transformResponse`:
+   * if the reply reaches the cap and any tool call's arguments are incomplete, the response adapters can
+   * infer a length stop when the seller reports `tool_calls`, `stop`, or no finish reason.
+   */
+  maxOutputTokens: number | null;
 }
 
 export interface ServiceApiRequestTransformOptions {
@@ -93,15 +107,20 @@ export function transformRequest(
 
   const normalized = normalize(body);
   const streamRequested = options.streamRequested ?? normalized.stream;
+  const responseContext = {
+    streamRequested,
+    requestedModel: normalized.model,
+    includeReasoning: requestsReasoningState(options.from, body),
+    maxOutputTokens: normalized.maxOutputTokens ?? null,
+  };
   if (options.from === options.to) {
     const repairedBody = options.from === 'openai-responses'
       ? repairLegacyResponsesItemIds(body)
       : null;
     return {
       request: repairedBody ? { ...request, body: encodeJson(repairedBody) } : request,
-      streamRequested,
-      requestedModel: normalized.model,
-      includeReasoning: requestsReasoningState(options.from, body),
+      ...responseContext,
+      namespacedTools: {},
     };
   }
 
@@ -124,9 +143,8 @@ export function transformRequest(
       headers: transformedHeaders,
       body: encodeJson(transformedBody),
     },
-    streamRequested,
-    requestedModel: normalized.model,
-    includeReasoning: requestsReasoningState(options.from, body),
+    ...responseContext,
+    namespacedTools: namespacedToolNames(normalized),
   };
 }
 

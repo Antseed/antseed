@@ -724,7 +724,6 @@ class OpenAIResponsesProvider implements Provider {
         },
         maxConcurrency: config.maxConcurrency,
         allowedServices: relayAllowedServices,
-        timeoutMs: FETCH_TIMEOUT_MS,
         retryOn401: true,
         retryOn5xx: 3,
         retryBaseDelayMs: 1000,
