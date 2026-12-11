@@ -1,5 +1,6 @@
 /** Contract ABI fragments the browser apps call through wagmi/viem. */
 import { parseAbi } from 'viem'
+import { COLONY_POOL_CLAIM_FRAGMENTS } from '@antseed/protocol/colony-pool'
 
 export const ERC20_ABI = parseAbi([
   'function balanceOf(address account) view returns (uint256)',
@@ -16,18 +17,7 @@ export const DEPOSITS_ABI = parseAbi([
 ])
 
 /**
- * AntseedColonyPool: linking a worker's earnings to a wallet, and claiming them.
- * The same signatures as COLONY_POOL_ABI in @antseed/node's colony-pool-client.
+ * AntseedColonyPool: linking a worker's earnings to a wallet, and claiming them. The signatures
+ * @antseed/node's COLONY_POOL_ABI starts with too.
  */
-export const COLONY_POOL_ABI = parseAbi([
-  'function setPayout(address worker, address payout, uint256 deadline, bytes signature)',
-  'function payoutOf(address worker) view returns (address)',
-  'function claimUsdc()',
-  'function claimAnts(address emissions, uint256[] epochs)',
-  'function claimAntsFor(address worker, address emissions, uint256[] epochs)',
-  'function claimOwedAnts()',
-  // Pulls name the emissions contract: the registry's current one or one the pool settled under.
-  'function claimEpochEmissions(address emissions, uint256[] epochs)',
-  // Claims wait until ANTS transfers open; the wallet shows this by name.
-  'error AntsNotTransferableYet()',
-])
+export const COLONY_POOL_ABI = parseAbi(COLONY_POOL_CLAIM_FRAGMENTS)

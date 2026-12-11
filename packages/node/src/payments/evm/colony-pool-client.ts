@@ -1,5 +1,8 @@
 import { Contract, Interface, getBytes, type AbstractSigner } from 'ethers';
+import { COLONY_POOL_CLAIM_FRAGMENTS, MAX_EPOCHS_PER_CLAIM, epochBatches } from '@antseed/protocol/colony-pool';
 import { BaseEvmClient } from './base-evm-client.js';
+
+export { MAX_EPOCHS_PER_CLAIM, epochBatches };
 
 export interface ColonyPoolClientConfig {
   rpcUrl: string;
@@ -9,10 +12,8 @@ export interface ColonyPoolClientConfig {
 }
 
 export const COLONY_POOL_ABI = [
-  'function claimUsdc() external',
-  'function claimAnts(address emissions, uint256[] epochs) external',
-  'function claimAntsFor(address worker, address emissions, uint256[] epochs) external',
-  'function claimOwedAnts() external',
+  // The payout and claim calls the browser pages send too (@antseed/wallet-config/abis).
+  ...COLONY_POOL_CLAIM_FRAGMENTS,
   'function releaseHeld(bytes32 channelId) external',
   'function releaseHeldFrom(address channelsContract, bytes32 channelId) external',
   'function attributeHeld(bytes32 channelId, uint128 cumulativeAmount, bytes metadata, bytes buyerSig) external',
@@ -20,14 +21,12 @@ export const COLONY_POOL_ABI = [
   'function heldReleaseAt(bytes32 channelId) external view returns (uint256)',
   'function HELD_CLAIM_WINDOW() external view returns (uint256)',
   'function payoutDigest(address worker, address payout, uint256 deadline) external view returns (bytes32)',
-  'function claimEpochEmissions(address emissions, uint256[] epochs) external',
   'function emissionsSource(address emissions) external view returns (bool)',
   'function emissionsSourceCount() external view returns (uint256)',
   'function emissionsSourceAt(uint256 index) external view returns (address)',
   'function unpulledEpochCount() external view returns (uint256)',
   'function unpulledEpochAt(uint256 index) external view returns (address source, uint256 epoch)',
   'function epochUnpulled(address source, uint256 epoch) external view returns (bool)',
-  'function setPayout(address worker, address payout, uint256 deadline, bytes signature) external',
   'function usdcBalance(address account) external view returns (uint256)',
   'function pendingAnts(address account, address emissions, uint256[] epochs) external view returns (uint256)',
   'function antsOwed(address account) external view returns (uint256)',
@@ -39,7 +38,6 @@ export const COLONY_POOL_ABI = [
   'function operatorFeeBps() external view returns (uint256)',
   'function operatorFeeRecipient() external view returns (address)',
   'function remainderRecipient() external view returns (address)',
-  'function payoutOf(address worker) external view returns (address)',
   'function payoutNonce(address worker) external view returns (uint256)',
   'function workerCredit(bytes32 channelId, address worker) external view returns (uint128 settled, uint128 credited)',
   'function antsTransferable() external view returns (bool)',
@@ -48,7 +46,6 @@ export const COLONY_POOL_ABI = [
   'event HeldReleased(bytes32 indexed channelId, uint256 net)',
   'event EpochUnpulled(address indexed emissions, uint256 indexed epoch)',
   'event EpochPulled(address indexed emissions, uint256 indexed epoch)',
-  'error AntsNotTransferableYet()',
   'error ChannelStillActive()',
   'error HeldStillClaimable(uint256 releaseAt)',
   'error NothingToClaim()',
@@ -60,15 +57,6 @@ export const COLONY_POOL_ABI = [
 
 const POOL_ERRORS = new Interface(COLONY_POOL_ABI);
 const REGISTRY_ABI = ['function channels() external view returns (address)'] as const;
-
-/** AntseedColonyPool.MAX_EPOCHS_PER_CLAIM: epochs per claimAnts / claimAntsFor / claimEpochEmissions call. */
-export const MAX_EPOCHS_PER_CLAIM = 32;
-
-/** Splits `epochs` into batches one claim call takes (`MAX_EPOCHS_PER_CLAIM` each). */
-export function epochBatches<T>(epochs: readonly T[]): T[][] {
-  return Array.from({ length: Math.ceil(epochs.length / MAX_EPOCHS_PER_CLAIM) },
-    (_, index) => epochs.slice(index * MAX_EPOCHS_PER_CLAIM, (index + 1) * MAX_EPOCHS_PER_CLAIM));
-}
 
 /** The pool's custom error a failed call reverted with (name and args), or null when it carries none. */
 function poolRevert(err: unknown): { name: string; args: readonly unknown[] } | null {

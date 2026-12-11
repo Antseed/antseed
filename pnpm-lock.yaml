@@ -1124,6 +1124,10 @@ importers:
         version: 7.0.2
 
   packages/wallet-config:
+    dependencies:
+      '@antseed/protocol':
+        specifier: workspace:*
+        version: link:../protocol
     devDependencies:
       typescript:
         specifier: 'catalog:'

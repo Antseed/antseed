@@ -93,6 +93,10 @@
       "import": "./dist/worker-attribution.js",
       "types": "./dist/worker-attribution.d.ts"
     },
+    "./colony-pool": {
+      "import": "./dist/colony-pool.js",
+      "types": "./dist/colony-pool.d.ts"
+    },
     "./model-identity": {
       "import": "./dist/model-identity.js",
       "types": "./dist/model-identity.d.ts"
