@@ -2,6 +2,7 @@ import type { DataRelayRefusalCode } from '@antseed/api-adapter';
 import { promisify } from 'node:util';
 import { brotliDecompress, gunzip, inflate, type ZlibOptions } from 'node:zlib';
 import { debugWarn } from './debug.js';
+import { httpResponseLayout } from '@antseed/protocol/request-codec';
 import { MAX_FRAME_PLAINTEXT_BYTES } from '../p2p/secure-channel.js';
 import { isExposedDataResponseHeader, isRelayedDataLocation } from './response-headers.js';
 
@@ -93,27 +94,19 @@ export async function exposedDataResponse<T extends DataAnswer>(response: T): Pr
   return fitted(response, { ...response, headers, body });
 }
 
-const utf8 = new TextEncoder();
-
 /** The largest length the response codec writes in a header name's or value's two-byte length field. */
 const MAX_CODEC_FIELD_BYTES = 0xffff;
 
 /**
  * The answer, or the node's refusal when the codec cannot carry it in one frame: its size as the
- * response codec writes it (`encodeHttpResponse`: request id, status, each header with its two
- * lengths, body), and each header name and value, and their count, within the codec's two-byte fields.
+ * response codec lays it out (`httpResponseLayout`), and each header name and value, and their
+ * count, within the codec's two-byte fields.
  */
 function fitted<T extends DataAnswer>(original: T, answer: T): DataRelayResult<T> {
-  const entries = Object.entries(answer.headers);
-  if (entries.length > MAX_CODEC_FIELD_BYTES) return tooLarge(original);
-  let size = 2 + utf8.encode(answer.requestId).length + 2 + 2 + 4 + answer.body.length;
-  for (const [name, value] of entries) {
-    const nameBytes = utf8.encode(name).length;
-    const valueBytes = utf8.encode(value).length;
-    if (nameBytes > MAX_CODEC_FIELD_BYTES || valueBytes > MAX_CODEC_FIELD_BYTES) {
-      return refusal(original, 'data_response_too_large', `A header of the data API's answer is longer than ${MAX_CODEC_FIELD_BYTES} bytes, the most one header carries.`);
-    }
-    size += 4 + nameBytes + valueBytes;
+  const layout = httpResponseLayout(answer);
+  if (layout.headers.length > MAX_CODEC_FIELD_BYTES) return tooLarge(original);
+  if (layout.headers.some(({ key, val }) => key.length > MAX_CODEC_FIELD_BYTES || val.length > MAX_CODEC_FIELD_BYTES)) {
+    return refusal(original, 'data_response_too_large', `A header of the data API's answer is longer than ${MAX_CODEC_FIELD_BYTES} bytes, the most one header carries.`);
   }
-  return size > MAX_DATA_RESPONSE_BYTES ? tooLarge(original) : { kind: 'provider', response: answer };
+  return layout.size > MAX_DATA_RESPONSE_BYTES ? tooLarge(original) : { kind: 'provider', response: answer };
 }
