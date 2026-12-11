@@ -33,6 +33,8 @@ describe('isUnambiguousDataRequestPath', () => {
     ['an empty segment', '/v1/data/flights//search'],
     ['two trailing slashes', '/v1/data/flights/search//'],
     ['a path parameter', '/v1/data/flights/search;admin'],
+    ['an encoded path parameter', '/v1/data/flights/search%3Badmin'],
+    ['a twice-encoded path parameter', '/v1/data/flights/search%253badmin'],
     ['a relative path', 'v1/data/flights/search'],
   ])('refuses %s', (_name, path) => {
     expect(isUnambiguousDataRequestPath(path)).toBe(false);

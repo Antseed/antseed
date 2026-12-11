@@ -27,7 +27,7 @@ The path is the API's own, so the seller passes it on with its percent escapes
 (`/v1/data/flights/search/`). It refuses, with `400 invalid_request_path` and before any payment
 step, a path that could reach another operation than the one billed: a dot segment (`.` or `..`),
 one that is encoded (`%2e%2e`), an encoded slash or backslash (`%2F`, `%5C`), any of these encoded
-twice (`%252F`), an encoded control character, a malformed escape, a `;`, or an empty segment
+twice (`%252F`), an encoded control character, a malformed escape, a `;` (`%3B` too), or an empty segment
 anywhere but at the end. The query string is not checked. Paths of every other service keep the
 strict rule: no percent escapes, empty segments or dot segments at all.
 
