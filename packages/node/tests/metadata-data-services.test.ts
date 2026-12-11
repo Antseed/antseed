@@ -41,10 +41,11 @@ function dataMetadata(): PeerMetadata {
 }
 
 describe('data services in peer metadata', () => {
-  it('is v20, served to buyers that ask for it', () => {
-    expect(METADATA_VERSION).toBe(20);
-    expect(DATA_SERVICES_METADATA_VERSION).toBe(20);
-    expect(SERVED_METADATA_VERSIONS).toContain(20);
+  it('is v21, served to buyers that ask for it', () => {
+    expect(METADATA_VERSION).toBe(21);
+    expect(DATA_SERVICES_METADATA_VERSION).toBe(21);
+    expect(SERVED_METADATA_VERSIONS).toContain(21);
+    expect(negotiateMetadataVersion(21)).toBe(21);
     expect(negotiateMetadataVersion(20)).toBe(20);
     expect(negotiateMetadataVersion(19)).toBe(19);
     expect(negotiateMetadataVersion(18)).toBe(18);
@@ -55,7 +56,7 @@ describe('data services in peer metadata', () => {
     const original = dataMetadata();
     expect(validateMetadata(original)).toEqual([]);
     const decoded = decodeMetadata(encodeMetadata(original));
-    expect(decoded.version).toBe(20);
+    expect(decoded.version).toBe(21);
     expect(decoded.providers[0]!.serviceApiProtocols?.['flights']).toEqual(['http-402']);
     const price = decoded.providers[0]!.serviceUnitBillingModels!['flights']!['http-402']!.components[0]!;
     expect(price.unit).toBe('completed_requests');
@@ -63,7 +64,7 @@ describe('data services in peer metadata', () => {
     expect(encodeMetadataForSigning(decoded)).toEqual(encodeMetadataForSigning(original));
   });
 
-  for (const version of [12, 13, 14, 15, 16, 17, 18, 19]) {
+  for (const version of [12, 13, 14, 15, 16, 17, 18, 19, 20]) {
     it(`leaves data services out of the v${version} document so older buyers keep the rest of the seller`, () => {
       const older = getMetadataCodec(version).fromLatest(dataMetadata());
       expect(older.version).toBe(version);
@@ -87,13 +88,13 @@ describe('data services in peer metadata', () => {
       serviceUnitBillingModels: { flights: provider.serviceUnitBillingModels!['flights']! },
       serviceCategories: undefined,
     }];
-    expect(getMetadataCodec(19).fromLatest(latest).providers).toEqual([]);
+    expect(getMetadataCodec(20).fromLatest(latest).providers).toEqual([]);
   });
 
-  it('refuses the data protocol in documents older than v20', () => {
-    const older = { ...dataMetadata(), version: 19 };
+  it('refuses the data protocol in documents older than v21', () => {
+    const older = { ...dataMetadata(), version: 20 };
     const messages = validateMetadata(older).map((error) => error.message);
-    expect(messages).toContain('Service API protocol "http-402" requires metadata version 20');
+    expect(messages).toContain('Service API protocol "http-402" requires metadata version 21');
   });
 
   it('lists data services as data offers priced per completed request', () => {
