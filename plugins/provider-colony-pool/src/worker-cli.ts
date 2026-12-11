@@ -35,6 +35,9 @@ Options:
                         (base-mainnet, base-sepolia, base-local; default base-mainnet)
   --channels-address <address>
                         Channels contract to read instead of the chain's default
+  --no-serve-free       Refuse free requests. By default a pool that prices a model at
+                        zero gets this worker's answers for it in full, for nothing
+  --free-per-hour <n>   Most free requests to serve an hour (default: no cap)
   --stats               Print this worker's earnings and exit
   --link-payout <wallet>
                         Sign a link of this worker's earnings to <wallet> and print
@@ -86,6 +89,8 @@ async function main(): Promise<void> {
       'rpc-url': { type: 'string' },
       'chain-id': { type: 'string', default: 'base-mainnet' },
       'channels-address': { type: 'string' },
+      'no-serve-free': { type: 'boolean', default: false },
+      'free-per-hour': { type: 'string' },
       stats: { type: 'boolean', default: false },
       'link-payout': { type: 'string' },
       'pool-contract': { type: 'string' },
@@ -120,6 +125,10 @@ async function main(): Promise<void> {
   const concurrency = Number.parseInt(values.concurrency!, 10);
   if (!Number.isInteger(concurrency) || concurrency < 1) throw new Error('--concurrency must be a positive whole number');
 
+  const rawFreePerHour = values['free-per-hour'];
+  if (rawFreePerHour !== undefined && !/^\d+$/.test(rawFreePerHour)) throw new Error('--free-per-hour must be a whole number');
+  const freePerHour = rawFreePerHour === undefined ? undefined : Number(rawFreePerHour);
+
   const services = parseServices(values.services!);
   const models = parseWorkerModels(values.models, Object.keys(services));
   const worker = new PoolWorker({
@@ -135,6 +144,8 @@ async function main(): Promise<void> {
     poolCode: workerPoolCodeReader(values['chain-id']!, values['rpc-url']),
     ledgerStore: fileLedgerStore(`${values['key-file']!}.payments.json`),
     maxConcurrency: concurrency,
+    serveFree: !values['no-serve-free'],
+    ...(freePerHour !== undefined ? { freePerHour } : {}),
     log: (line) => console.log(line),
   });
   console.log(`worker address: ${worker.address} (earnings go here until you link a payout wallet with --link-payout)`);

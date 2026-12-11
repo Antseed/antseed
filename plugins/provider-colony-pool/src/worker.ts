@@ -71,6 +71,15 @@ const CLOSE_WATCH_MAX_MS = 24 * 60 * 60_000;
 const CLOSE_RECONCILE_MS = 60 * 60_000;
 const MAX_CLOSE_READS = 100;
 
+/** Take one of `perHour` slots from `times` (when each was taken, ms), dropping those over an hour old; false when none is left. */
+function takeHourlySlot(times: number[], perHour: number): boolean {
+  const now = Date.now();
+  while (times.length > 0 && now - times[0]! >= 3_600_000) times.shift();
+  if (times.length >= perHour) return false;
+  times.push(now);
+  return true;
+}
+
 /** Whether `hostname` (as URL parses it) is this machine: localhost, 127.0.0.0/8 or ::1. */
 function isLoopbackHost(hostname: string): boolean {
   return hostname === 'localhost' || hostname.endsWith('.localhost') || hostname === '[::1]' || /^127(\.\d{1,3}){3}$/.test(hostname);
@@ -226,8 +235,8 @@ export interface PoolWorkerOptions {
   attester?: WorkerAttester;
   /**
    * Checks on-chain that a request's channel is an active channel of its buyer
-   * with this pool. Without it the worker refuses every buyer request and only
-   * runs the pool's checks: a signature alone proves a key, not a payment.
+   * with this pool. Without it the worker refuses every paid buyer request
+   * (free ones need none): a signature alone proves a key, not a payment.
    */
   channelVerifier?: ChannelVerifier;
   /** How long a request waits for its channel to be verified before it is refused (default 5 s). */
@@ -267,6 +276,14 @@ export interface PoolWorkerOptions {
   upstreamIdleMs?: number;
   maxConcurrency?: number;
   checksPerHour?: number;
+  /**
+   * Serve the free requests of a pool that prices a model at zero (default
+   * true): in full, for nothing. The pool sets its prices, and announces the
+   * same ones to buyers, so only a free pool sends them.
+   */
+  serveFree?: boolean;
+  /** Most free requests served an hour (default: no cap). */
+  freePerHour?: number;
   agent?: string;
   log?: (line: string) => void;
 }
@@ -343,7 +360,8 @@ export class PoolWorker {
   private paused = false;
   private welcome: WelcomeFrame | null = null;
   private seller: string | null = null;
-  private checkTimes: number[] = [];
+  private readonly checkTimes: number[] = [];
+  private readonly freeTimes: number[] = [];
   /** Verified: `seller|channel` → the buyer the chain says owns it (a channel's buyer never changes). */
   private readonly channelOwners = new Map<string, string>();
   /** Refused: `channel|buyer` pairs the chain shows are not that buyer's channel with this pool. */
@@ -517,11 +535,16 @@ export class PoolWorker {
 
   /** Room for one more pool check this hour. */
   private allowCheck(): boolean {
-    const now = Date.now();
-    this.checkTimes = this.checkTimes.filter((t) => now - t < 3_600_000);
-    if (this.checkTimes.length >= (this.opts.checksPerHour ?? DEFAULT_CHECKS_PER_HOUR)) return false;
-    this.checkTimes.push(now);
-    return true;
+    return takeHourlySlot(this.checkTimes, this.opts.checksPerHour ?? DEFAULT_CHECKS_PER_HOUR);
+  }
+
+  /**
+   * Whether the pool's price for `model` is free: declared, and zero for
+   * input, output and cached input. A model it declared no price for is not.
+   */
+  private isFree(model: string): boolean {
+    const price = this.welcome?.prices?.[model];
+    return price !== undefined && !isChargeablePrice(price);
   }
 
   /**
@@ -789,9 +812,21 @@ export class PoolWorker {
     // A buyer's request is admitted on its clear binding before it is decrypted, so a refused one is never read.
     // Only the pool's own frames are checks: a buyer's request without a binding to a channel is refused, so
     // buyer traffic can't use up the allowance the pool's health probes and join checks run on.
-    const bound = inspected.binding && !/^0x0+$/.test(inspected.binding.channel) ? inspected.binding : null;
+    const zeroChannel = inspected.binding !== null && /^0x0+$/.test(inspected.binding.channel);
+    const bound = inspected.binding && !zeroChannel ? inspected.binding : null;
     if (frame.check && inspected.binding) throw new Error('A pool check carries no buyer binding');
-    if (!frame.check && !bound) throw new Error('Buyer requests must be signed by the buyer and bound to a payment channel');
+    // Free: signed by its buyer, bound to the zero channel, for a model the pool prices at zero. Served in
+    // full and owed nothing, so it stays out of the payment ledger: every free request shares the zero channel.
+    const free = !frame.check && zeroChannel && this.isFree(inspected.model) ? inspected.binding : null;
+    if (!frame.check && !bound && !free) {
+      throw new Error(zeroChannel
+        ? `The pool prices ${inspected.model} above zero: buyer requests must be bound to a payment channel`
+        : 'Buyer requests must be signed by the buyer and bound to a payment channel');
+    }
+    if (free) {
+      if (!this.opts.services[inspected.model] || this.paused) throw new Error(`Not serving ${inspected.model}`);
+      if (this.opts.serveFree === false) throw new Error('This worker does not serve free requests');
+    }
     // The channel and price this request's answer is owed on, once admitted.
     let owed: { channel: string; price: ServicePrice } | null = null;
     if (bound) {
@@ -811,8 +846,13 @@ export class PoolWorker {
     let answered: ResponseUsage | null = null;
     const progress: ServeProgress = { output: false, whole: false, unmetered: false };
     try {
-      if (bound) this.claimOnce(bound.hash, bound.expires);
-      answered = await this.serveOpened(frame, inspected, bound, signal, send, progress);
+      const buyer = bound ?? free;
+      if (buyer) this.claimOnce(buyer.hash, buyer.expires);
+      // Counted once it is known to be new, so a replay can't use up the hour.
+      if (free && this.opts.freePerHour !== undefined && !takeHourlySlot(this.freeTimes, this.opts.freePerHour)) {
+        throw new Error('Free request limit for this hour reached');
+      }
+      answered = await this.serveOpened(frame, inspected, buyer, free !== null, signal, send, progress);
     } finally {
       if (owed) {
         const { channel } = owed;
@@ -924,6 +964,7 @@ export class PoolWorker {
     frame: RequestFrame,
     inspected: InspectedRequest,
     bound: InspectedRequest['binding'],
+    free: boolean,
     signal: AbortSignal,
     send: (out: WorkerFrame) => boolean,
     progress: ServeProgress,
@@ -954,9 +995,11 @@ export class PoolWorker {
     if (body['stream'] === true) {
       body['stream_options'] = { ...(body['stream_options'] as object | undefined), include_usage: true };
     }
-    this.log(bound
-      ? `serving ${opened.model} for buyer ${bound.buyer} on channel ${bound.channel.slice(0, 18)}…`
-      : `serving a pool check for ${opened.model}`);
+    this.log(!bound
+      ? `serving a pool check for ${opened.model}`
+      : free
+        ? `serving ${opened.model} free for buyer ${bound.buyer}`
+        : `serving ${opened.model} for buyer ${bound.buyer} on channel ${bound.channel.slice(0, 18)}…`);
     // Only an answer the pool took whole, on the connection the request came in on, can reach the buyer and be paid.
     let delivered = true;
     const { status, oversize } = await this.forwardUpstream(frame.id, frame.headers, body, opened.sealer, signal, (out) => {

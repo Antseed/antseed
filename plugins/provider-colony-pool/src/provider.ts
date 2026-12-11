@@ -9,6 +9,7 @@ import type {
   ServiceCapabilities,
 } from '@antseed/node';
 import {
+  isChargeablePrice,
   parsedEnvelopeRecipients,
   WORKER_ASSIGN_PATH,
   WORKER_E2E_CAPABILITY,
@@ -105,11 +106,16 @@ function assignPolicyOf(parsed: unknown): AssignPolicy | null {
   };
 }
 
-/** Whether a parsed sealed request carries a buyer's signed binding to a payment channel (not the zero channel). */
-function boundToChannel(parsed: unknown): boolean {
+/**
+ * The channel a parsed sealed request's buyer binding names: `paid` for a
+ * payment channel, `free` for the zero channel, null without a buyer binding.
+ * Workers check the signature; this only routes.
+ */
+function bindingOf(parsed: unknown): 'paid' | 'free' | null {
   const envelope = (parsed as { antseed_e2e?: { buyer?: unknown; sig?: unknown; channel?: unknown } } | null)?.antseed_e2e;
-  return typeof envelope?.buyer === 'string' && typeof envelope.sig === 'string'
-    && typeof envelope.channel === 'string' && /^0x[0-9a-fA-F]{64}$/.test(envelope.channel) && !/^0x0+$/.test(envelope.channel);
+  if (typeof envelope?.buyer !== 'string' || typeof envelope.sig !== 'string') return null;
+  if (typeof envelope.channel !== 'string' || !/^0x[0-9a-fA-F]{64}$/.test(envelope.channel)) return null;
+  return /^0x0+$/.test(envelope.channel) ? 'free' : 'paid';
 }
 
 /**
@@ -285,12 +291,17 @@ export class ColonyPoolProvider implements Provider {
         'e2e_required',
       ));
     }
-    // Workers serve only a buyer's request bound to its channel (an unbound one would be a check of the pool's own).
-    if (!boundToChannel(body)) {
+    // Workers serve only a buyer's signed request (an unbound one would be a check of the pool's own): bound to
+    // its channel for a paid service, to the zero channel for a free one, which pays its workers nothing.
+    const binding = bindingOf(body);
+    const free = !isChargeablePrice(this.pricing.services?.[service] ?? this.pricing.defaults);
+    if (binding !== (free ? 'free' : 'paid')) {
       return Promise.resolve(errorResponse(
         req.requestId,
         428,
-        'Requests to a colony pool must be signed by the buyer and bound to its payment channel with this seller.',
+        free
+          ? `${service} is free on this colony pool: requests must be signed by the buyer and bound to no payment channel.`
+          : 'Requests to a colony pool must be signed by the buyer and bound to its payment channel with this seller.',
         'channel_binding_required',
       ));
     }

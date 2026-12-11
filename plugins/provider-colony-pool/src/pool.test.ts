@@ -206,12 +206,14 @@ describe('colony pool', () => {
   /** Enrolled Macs bound to workers, as the operator's COLONY_POOL_MDM_DEVICES would. */
   const deviceBindings = new Map<string, string>();
 
-  async function setup(opts: { verifyOnJoin?: boolean; allowedWorkers?: Set<string>; attestedTeams?: Set<string>; attestationIntervalMs?: number; deviceAttestor?: DeviceAttestor; requireDeviceAttestation?: boolean; deviceAttestationIntervalMs?: number; models?: Map<string, string> } = {}): Promise<void> {
+  async function setup(opts: { verifyOnJoin?: boolean; allowedWorkers?: Set<string>; attestedTeams?: Set<string>; attestationIntervalMs?: number; deviceAttestor?: DeviceAttestor; requireDeviceAttestation?: boolean; deviceAttestationIntervalMs?: number; models?: Map<string, string>; free?: boolean } = {}): Promise<void> {
+    // A free pool prices SERVICE at zero, as COLONY_POOL_ALLOW_FREE lets it.
+    const price = opts.free ? { inputUsdPerMillion: 0, outputUsdPerMillion: 0 } : { inputUsdPerMillion: 1, outputUsdPerMillion: 4 };
     pool = new ColonyPool({
       poolId: 'test-pool',
       seller: SELLER,
       catalog: [SERVICE, 'other-model'],
-      prices: { [SERVICE]: { inputUsdPerMillion: 1, outputUsdPerMillion: 4 }, 'other-model': { inputUsdPerMillion: 1, outputUsdPerMillion: 4 } },
+      prices: { [SERVICE]: price, 'other-model': { inputUsdPerMillion: 1, outputUsdPerMillion: 4 } },
       workerShareBps: 9000,
       ledger,
       port: 0,
@@ -229,7 +231,7 @@ describe('colony pool', () => {
     provider = new ColonyPoolProvider({
       pool,
       ledger,
-      pricing: { defaults: { inputUsdPerMillion: 1, outputUsdPerMillion: 4 } },
+      pricing: { defaults: { inputUsdPerMillion: 1, outputUsdPerMillion: 4 }, services: { [SERVICE]: price } },
       workerShareBps: 9000,
       maxConcurrency: 64,
     });
@@ -237,7 +239,7 @@ describe('colony pool', () => {
     poolUrl = `ws://127.0.0.1:${port}`;
   }
 
-  function startWorker(opts: { key?: string; encryptionKey?: WorkerEncryptionKey; channelVerifier?: ChannelVerifier; channelWaitMs?: number; attester?: WorkerAttester; models?: Record<string, string>; paused?: boolean; bind?: boolean; ledgerStore?: WorkerLedgerStore; checksPerHour?: number } = {}): PoolWorker {
+  function startWorker(opts: { key?: string; encryptionKey?: WorkerEncryptionKey; channelVerifier?: ChannelVerifier; channelWaitMs?: number; attester?: WorkerAttester; models?: Record<string, string>; paused?: boolean; bind?: boolean; ledgerStore?: WorkerLedgerStore; checksPerHour?: number; serveFree?: boolean; freePerHour?: number } = {}): PoolWorker {
     const worker = new PoolWorker({
       poolUrl,
       baseUrl: upstream.url,
@@ -252,6 +254,8 @@ describe('colony pool', () => {
       ...(opts.models ? { models: opts.models } : {}),
       ...(opts.ledgerStore ? { ledgerStore: opts.ledgerStore } : {}),
       ...(opts.checksPerHour !== undefined ? { checksPerHour: opts.checksPerHour } : {}),
+      ...(opts.serveFree !== undefined ? { serveFree: opts.serveFree } : {}),
+      ...(opts.freePerHour !== undefined ? { freePerHour: opts.freePerHour } : {}),
     });
     workers.push(worker);
     // Each test Mac is bound to the latest worker started, unless a test says otherwise.
@@ -751,6 +755,108 @@ describe('colony pool', () => {
     const probe = await provider.handleHealthProbe({ ...plainRequest('health-1', false), body: enc({ model: SERVICE, max_tokens: 4000, messages: [] }) });
     expect(probe.statusCode).toBe(200);
     expect(upstream.requests.at(-1)!.body['max_tokens']).toBe(16);
+  });
+
+  describe('free pools', () => {
+    const ZERO_CHANNEL = `0x${'00'.repeat(32)}`;
+    /** What a buyer node sends a free service: signed, bound to the zero channel, with no payment. */
+    async function freeRequest(id: string, body: Record<string, unknown> = { model: SERVICE, max_tokens: 4000, messages: [{ role: 'user', content: PROMPT }] }) {
+      const certificate = await assign();
+      const sealed = await sealRequest({
+        body: enc(body),
+        worker: certificate.worker,
+        workerKey: certificate.key,
+        buyer: { address: buyer.address, signMessage: (m) => buyer.signMessage(m) },
+      });
+      return { certificate, sealed, request: { ...plainRequest(id, false), body: sealed.body } };
+    }
+    function dispatchError(worker: string, request: SerializedHttpRequest): Promise<Error> {
+      return new Promise<Error>((resolve) => {
+        pool.dispatch([worker], SERVICE, request, { onStart: () => {}, onChunk: () => {}, onEnd: () => {}, onError: resolve });
+      });
+    }
+
+    it('serves a buyer-signed zero-channel request in full, with no channel lookup and nothing owed or earned', async () => {
+      await setup({ verifyOnJoin: false, free: true });
+      let lookups = 0;
+      let saved: WorkerLedgerSnapshot | null = null;
+      const worker = startWorker({
+        checksPerHour: 0,
+        channelVerifier: async () => { lookups++; return true; },
+        ledgerStore: { load: () => null, save: (snapshot) => { saved = structuredClone(snapshot); } },
+      });
+      await waitFor(() => provider.services.includes(SERVICE));
+      const { sealed, request } = await freeRequest('free-1');
+      expect(JSON.parse(dec(request.body)).antseed_e2e.channel).toBe(ZERO_CHANNEL);
+      const response = await provider.handleRequest(request);
+      expect(response.statusCode).toBe(200);
+      expect(dec(sealed.opener.openBody(response.body, response.statusCode))).toContain(ANSWER);
+      // Not a check: the buyer's budget reaches the model, with no check allowance left at all.
+      expect(upstream.requests.at(-1)!.body['max_tokens']).toBe(4000);
+      expect(lookups).toBe(0);
+      provider.onResponseDelivered(request, true);
+      // The worker's payment ledger never sees the shared zero channel, and the pool credits nothing.
+      expect(saved === null || !JSON.stringify(saved).includes(ZERO_CHANNEL.slice(2))).toBe(true);
+      expect(ledger.stats(worker.address).earnedTotal).toBe('0');
+    });
+
+    it('refuses a replayed free request, and a free one the hourly cap leaves no room for', async () => {
+      await setup({ verifyOnJoin: false, free: true });
+      startWorker({ freePerHour: 1 });
+      await waitFor(() => provider.services.includes(SERVICE));
+      const { certificate, request } = await freeRequest('free-once');
+      expect((await provider.handleRequest(request)).statusCode).toBe(200);
+      const served = upstream.requests.length;
+      // The pool resends the same signed request under a new dispatch: refused before it is decrypted.
+      expect((await dispatchError(certificate.worker, request)).message).toMatch(/already served/);
+      // A new request finds the hour's one free slot taken.
+      const next = await freeRequest('free-next');
+      expect((await dispatchError(next.certificate.worker, next.request)).message).toMatch(/Free request limit/);
+      expect(upstream.requests).toHaveLength(served);
+    });
+
+    it('lets the worker owner refuse free requests', async () => {
+      await setup({ verifyOnJoin: false, free: true });
+      startWorker({ serveFree: false });
+      await waitFor(() => provider.services.includes(SERVICE));
+      const { certificate, request } = await freeRequest('free-refused');
+      const requests = upstream.requests.length;
+      expect((await dispatchError(certificate.worker, request)).message).toMatch(/does not serve free requests/);
+      expect(upstream.requests).toHaveLength(requests);
+    });
+
+    it('serves zero-channel requests only for a model the pool prices at zero', async () => {
+      await setup({ verifyOnJoin: false });
+      startWorker();
+      await waitFor(() => provider.services.includes(SERVICE));
+      const { certificate, request } = await freeRequest('not-free');
+      const requests = upstream.requests.length;
+      // The seller's provider refuses it for a paid service…
+      const refused = await provider.handleRequest(request);
+      expect(refused.statusCode).toBe(428);
+      expect(JSON.parse(dec(refused.body)).error.code).toBe('channel_binding_required');
+      // …and a worker refuses one a pool sends anyway, since its welcome price is not zero.
+      expect((await dispatchError(certificate.worker, request)).message).toMatch(/prices qwen3-30b-a3b above zero/);
+      expect(upstream.requests).toHaveLength(requests);
+    });
+
+    it('refuses a free service bound to a payment channel, and an unsigned zero-channel request', async () => {
+      await setup({ verifyOnJoin: false, free: true });
+      startWorker();
+      await waitFor(() => provider.services.includes(SERVICE));
+      const { request } = await buyerSeal('free-with-channel', false);
+      const refused = await provider.handleRequest(request);
+      expect(refused.statusCode).toBe(428);
+      expect(JSON.parse(dec(refused.body)).error.message).toMatch(/bound to no payment channel/);
+      // A zero-channel binding whose signature does not recover to its buyer is no binding: a worker refuses it.
+      const { certificate, request: signed } = await freeRequest('forged');
+      const outer = JSON.parse(dec(signed.body));
+      outer.antseed_e2e.buyer = Wallet.createRandom().address;
+      const forged = { ...signed, body: enc(outer) };
+      const requests = upstream.requests.length;
+      expect((await dispatchError(certificate.worker, forged)).message).toMatch(/signed by the buyer/);
+      expect(upstream.requests).toHaveLength(requests);
+    });
   });
 
   it('refuses a channel the chain shows belongs to someone else, from the first request on', async () => {

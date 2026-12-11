@@ -86,8 +86,9 @@ const plugin: AntseedProviderPlugin = {
     { key: 'COLONY_POOL_REQUIRE_DEVICE_ATTESTATION', label: 'Require Apple-Verified Bound Macs', type: 'boolean', required: false, default: false, description: 'true or false: only route to workers whose Mac, as bound in COLONY_POOL_MDM_DEVICES, Apple attests through your MDM (SIP on, full Secure Boot, serial matches). It checks the bound Mac\'s state, not where requests are decrypted: nothing Apple signs shows the worker\'s keys are on that Mac' },
     { key: 'COLONY_POOL_VERIFY_ON_JOIN', label: 'Verify On Join', type: 'boolean', required: false, default: true, description: 'true or false: send each newly offered model a short test completion before routing buyers to it' },
     { key: 'COLONY_POOL_LEDGER_PATH', label: 'Ledger Path', type: 'string', required: false, description: 'SQLite file for worker earnings (defaults to <data dir>/colony-pool.db)' },
-    { key: 'ANTSEED_INPUT_USD_PER_MILLION', label: 'Input Price', type: 'number', required: false, default: 0, description: 'Input price in USD per 1M tokens (a pool cannot sell a service for free)' },
-    { key: 'ANTSEED_OUTPUT_USD_PER_MILLION', label: 'Output Price', type: 'number', required: false, default: 0, description: 'Output price in USD per 1M tokens (a pool cannot sell a service for free)' },
+    { key: 'COLONY_POOL_ALLOW_FREE', label: 'Allow Free Services', type: 'boolean', required: false, default: false, description: 'true or false: let a service priced at zero be served for free. Its workers earn nothing for it, and buyers send it bound to no channel. Without it, a free service refuses to start the pool' },
+    { key: 'ANTSEED_INPUT_USD_PER_MILLION', label: 'Input Price', type: 'number', required: false, default: 0, description: 'Input price in USD per 1M tokens (zero only with COLONY_POOL_ALLOW_FREE)' },
+    { key: 'ANTSEED_OUTPUT_USD_PER_MILLION', label: 'Output Price', type: 'number', required: false, default: 0, description: 'Output price in USD per 1M tokens (zero only with COLONY_POOL_ALLOW_FREE)' },
     { key: 'ANTSEED_CACHED_INPUT_USD_PER_MILLION', label: 'Cached Input Price', type: 'number', required: false, description: 'Cached input price in USD per 1M tokens (defaults to input price)' },
     { key: 'ANTSEED_MAX_CONCURRENCY', label: 'Max Concurrency', type: 'number', required: false, default: 64, description: 'Cap on concurrent requests across all workers' },
     { key: 'ANTSEED_ALLOWED_SERVICES', label: 'Services', type: 'string[]', required: true, description: 'Services this pool sells; workers offering others are ignored' },
@@ -110,10 +111,11 @@ const plugin: AntseedProviderPlugin = {
       }),
       ...(servicePricing ? { services: Object.fromEntries(Object.entries(servicePricing).map(([service, price]) => [service, announcedServicePricing(price)])) } : {}),
     };
-    // Workers are paid from what buyers pay, and a free request reaches them without a paid channel to bind.
+    // Workers are paid from what buyers pay: a free service pays them nothing, so it is the operator's explicit choice.
+    const allowFree = parseBooleanSetting(config['COLONY_POOL_ALLOW_FREE'], 'COLONY_POOL_ALLOW_FREE', false);
     const free = catalog.filter((service) => !isChargeablePrice(pricing.services?.[service] ?? pricing.defaults));
-    if (free.length > 0) {
-      throw new Error(`A colony pool can't sell ${free.join(', ')} for free: set ANTSEED_INPUT_USD_PER_MILLION and ANTSEED_OUTPUT_USD_PER_MILLION, or ANTSEED_SERVICE_PRICING_JSON`);
+    if (free.length > 0 && !allowFree) {
+      throw new Error(`A colony pool sells ${free.join(', ')} for free only with COLONY_POOL_ALLOW_FREE=true; otherwise set ANTSEED_INPUT_USD_PER_MILLION and ANTSEED_OUTPUT_USD_PER_MILLION, or ANTSEED_SERVICE_PRICING_JSON`);
     }
 
     const rpcUrl = config['COLONY_POOL_RPC_URL'] || undefined;

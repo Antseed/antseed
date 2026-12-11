@@ -7,14 +7,34 @@ import plugin, { parseBooleanSetting } from './index.js';
 const base = { ANTSEED_ALLOWED_SERVICES: 'qwen,llama', COLONY_POOL_SELLER_ADDRESS: `0x${'aa'.repeat(20)}` };
 
 describe('colony pool configuration', () => {
-  it('refuses to sell a service for free, since its workers are paid from what buyers pay', () => {
-    expect(() => plugin.createProvider(base)).toThrow(/can't sell qwen, llama for free/);
+  it('refuses to sell a service for free unless COLONY_POOL_ALLOW_FREE says so, since its workers are paid from what buyers pay', () => {
+    expect(() => plugin.createProvider(base)).toThrow(/sells qwen, llama for free only with COLONY_POOL_ALLOW_FREE=true/);
     // A paid default with one service priced at zero still leaves that one free.
     expect(() => plugin.createProvider({
       ...base,
       ANTSEED_OUTPUT_USD_PER_MILLION: '1',
       ANTSEED_SERVICE_PRICING_JSON: JSON.stringify({ llama: { inputUsdPerMillion: 0, outputUsdPerMillion: 0 } }),
-    })).toThrow(/can't sell llama for free/);
+    })).toThrow(/sells llama for free only with COLONY_POOL_ALLOW_FREE=true/);
+    // A misspelled opt-in is refused, not read as false.
+    expect(() => plugin.createProvider({ ...base, COLONY_POOL_ALLOW_FREE: 'yes' }))
+      .toThrow('COLONY_POOL_ALLOW_FREE must be true or false (or 1 or 0), not "yes"');
+  });
+
+  it('serves free services, alone or next to paid ones, with COLONY_POOL_ALLOW_FREE', () => {
+    const dir = mkdtempSync(join(tmpdir(), 'colony-free-'));
+    try {
+      const provider = plugin.createProvider({
+        ...base,
+        ANTSEED_DATA_DIR: dir,
+        COLONY_POOL_ALLOW_FREE: 'true',
+        ANTSEED_SERVICE_PRICING_JSON: JSON.stringify({ llama: { inputUsdPerMillion: 0.5, outputUsdPerMillion: 1 } }),
+      });
+      // Workers are told the zero price, which is what lets them serve a free request.
+      const welcomePrices = (provider as unknown as { pool: { opts: { prices: Record<string, unknown> } } }).pool.opts.prices;
+      expect(welcomePrices).toEqual({ qwen: { inputUsdPerMillion: 0, outputUsdPerMillion: 0 }, llama: { inputUsdPerMillion: 0.5, outputUsdPerMillion: 1 } });
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
   });
 
   it('bills, and tells its workers, the tariff buyers read from its announcement', () => {
