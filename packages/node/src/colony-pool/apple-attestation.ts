@@ -28,7 +28,11 @@ BjAKBggqhkjOPQQDAwNpADBmAjEA1xpWmTLSpr1VH4f8Ypk8f3jMUKYz4QPG8mL5
 ZwFEh9bhKjJ+5VQ9/Do1os0u3LEkgN/r
 -----END CERTIFICATE-----`;
 
-/** Attestation certificate extensions (Apple Platform Security, "Managed Device Attestation"). */
+/**
+ * Attestation certificate extensions (Apple Platform Security, "Managed
+ * Device Attestation"; Apple's device-management schema for
+ * `DevicePropertiesAttestation`). Identity and version values are bare UTF-8.
+ */
 const OID = {
   serialNumber: '1.2.840.113635.100.8.9.1',
   udid: '1.2.840.113635.100.8.9.2',
@@ -97,7 +101,7 @@ export function deviceAttestationChallenge(subject: DeviceAttestationSubject, ud
  * The 32-byte `DeviceAttestationNonce` the pool's MDM sends. It names the
  * worker, the key buyers seal to and its attestation key, so an attestation
  * fetched for one worker or key can't be presented for another, and buyers
- * can recompute it.
+ * can recompute it. Apple puts it in the leaf's freshness code as sent.
  */
 export function deviceAttestationNonce(subject: DeviceAttestationSubject, challenge: string): Buffer {
   return createHash('sha256')
@@ -169,24 +173,25 @@ function text(value: Buffer | undefined): string | null {
 }
 
 /**
- * Apple documents these flags without their encoding: accept a DER BOOLEAN
- * or INTEGER, a single byte, or "true"/"false" text.
+ * A status Apple documents as a number (SIP: 0 on, 1 off; third-party kernel
+ * extensions: 0 none allowed, anything else some), as a DER INTEGER or as
+ * decimal text. Anything else reads as unknown, which fails the policy.
  */
-function flag(value: Buffer | undefined): boolean | null {
+function statusCode(value: Buffer | undefined): number | null {
   if (!value || value.length === 0) return null;
-  if ((value[0] === 0x01 || value[0] === 0x02) && value[1] === 0x01 && value.length === 3) return value[2] !== 0;
-  if (value.length === 1) return value[0] !== 0 && value[0] !== 0x30;
-  const s = value.toString('utf-8').toLowerCase();
-  if (s === 'true' || s === '1') return true;
-  if (s === 'false' || s === '0') return false;
-  return null;
+  if (value[0] === 0x02 && value.length >= 3 && value.length <= 6 && value[1] === value.length - 2) {
+    // A small non-negative INTEGER; a negative one is no status Apple documents.
+    if (value[2]! & 0x80) return null;
+    return value.subarray(2).reduce((n, byte) => n * 256 + byte, 0);
+  }
+  const digits = value.toString('utf-8').trim();
+  return /^\d{1,9}$/.test(digits) ? Number(digits) : null;
 }
 
-/** Apple's Secure Boot level (`full`, `reduced` or `permissive`), raw or as a DER string, lowercase. */
+/** Apple's Secure Boot status (`Full Security`, `Reduced Security` or `Permissive Security`), lowercase. */
 function secureBootLevel(value: Buffer | undefined): string | null {
   if (!value || value.length === 0) return null;
-  const derString = (value[0] === 0x0c || value[0] === 0x13 || value[0] === 0x16) && value[1] === value.length - 2;
-  return (derString ? value.subarray(2) : value).toString('utf-8').trim().toLowerCase();
+  return value.toString('utf-8').trim().toLowerCase();
 }
 
 export interface DeviceAttestationPolicy extends DeviceAttestationSubject {
@@ -242,16 +247,20 @@ export function verifyDeviceAttestation(
   } catch {
     return fail('device attestation certificate is malformed');
   }
+  // For a DeviceInformation attestation the freshness code is the DeviceAttestationNonce itself, unhashed
+  // (Apple Platform Security, "Managed Device Attestation"); only ACME's device-attest-01 hashes its token.
   const expected = deviceAttestationNonce(policy, attestation.challenge);
   if (!ext.get(OID.freshnessCode)?.equals(expected)) return fail('device attestation answers another challenge');
 
+  const sip = statusCode(ext.get(OID.sipEnabled));
+  const kexts = statusCode(ext.get(OID.thirdPartyKexts));
   const report: DeviceAttestationReport = {
     serialNumber: text(ext.get(OID.serialNumber)),
     udid: text(ext.get(OID.udid)),
     osVersion: text(ext.get(OID.osVersion)),
-    sipEnabled: flag(ext.get(OID.sipEnabled)),
+    sipEnabled: sip === null ? null : sip === 0,
     secureBoot: secureBootLevel(ext.get(OID.secureBoot)),
-    thirdPartyKexts: flag(ext.get(OID.thirdPartyKexts)),
+    thirdPartyKexts: kexts === null ? null : kexts !== 0,
     issued: Math.floor(Date.parse(certs[0]!.validFrom) / 1000),
   };
   if (report.issued < now - policy.maxAgeS) return fail('device attestation is stale');
@@ -259,7 +268,7 @@ export function verifyDeviceAttestation(
     return fail('device attestation is for another Mac');
   }
   if (report.sipEnabled !== true) return { valid: false, report, reason: 'Apple reports SIP off on this Mac' };
-  if (report.secureBoot !== 'full' && report.secureBoot !== 'full security') {
+  if (report.secureBoot !== 'full security') {
     return { valid: false, report, reason: 'Apple does not report full Secure Boot on this Mac' };
   }
   if (report.thirdPartyKexts !== false) {

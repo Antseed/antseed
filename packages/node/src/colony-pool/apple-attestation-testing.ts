@@ -64,11 +64,13 @@ const toPem = (cert: Buffer) => `-----BEGIN CERTIFICATE-----\n${cert.toString('b
 export interface TestDeviceAttestationOptions {
   serialNumber: string;
   udid: string;
+  /** The DeviceAttestationNonce: Apple's leaf carries it unhashed as its freshness code. */
   nonce: Uint8Array;
+  /** Whether SIP is on (default true): a DER INTEGER, 0 on and 1 off, as Apple encodes it. */
   sip?: boolean;
-  /** Secure Boot level as the leaf reports it (default `full`); null leaves the extension out. */
+  /** Secure Boot status as the leaf reports it (default `Full Security`); null leaves the extension out. */
   secureBoot?: string | null;
-  /** Whether third-party kernel extensions are allowed (default false); null leaves the extension out. */
+  /** Whether third-party kernel extensions are allowed (default false: a DER INTEGER 0); null leaves the extension out. */
   thirdPartyKexts?: boolean | null;
   notBefore?: Date;
 }
@@ -91,9 +93,9 @@ export function createTestAppleCa(opts: { created?: Date } = {}): { rootPem: str
         extension('1.2.840.113635.100.8.9.2', Buffer.from(opts.udid)),
         extension('1.2.840.113635.100.8.10.1', Buffer.from('26.2')),
         extension('1.2.840.113635.100.8.11.1', Buffer.from(opts.nonce)),
-        extension('1.2.840.113635.100.8.13.1', der(0x01, Buffer.from([opts.sip === false ? 0 : 0xff]))),
-        ...(opts.secureBoot === null ? [] : [extension('1.2.840.113635.100.8.13.2', Buffer.from(opts.secureBoot ?? 'full'))]),
-        ...(opts.thirdPartyKexts === null ? [] : [extension('1.2.840.113635.100.8.13.3', der(0x01, Buffer.from([opts.thirdPartyKexts ? 0xff : 0])))]),
+        extension('1.2.840.113635.100.8.13.1', der(0x02, Buffer.from([opts.sip === false ? 1 : 0]))),
+        ...(opts.secureBoot === null ? [] : [extension('1.2.840.113635.100.8.13.2', Buffer.from(opts.secureBoot ?? 'Full Security'))]),
+        ...(opts.thirdPartyKexts === null ? [] : [extension('1.2.840.113635.100.8.13.3', der(0x02, Buffer.from([opts.thirdPartyKexts ? 1 : 0])))]),
       ], opts.notBefore ?? new Date(Date.now() - 1000), 3);
       return [leaf.toString('base64'), sub.cert.toString('base64')];
     },
