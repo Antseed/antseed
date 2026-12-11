@@ -386,6 +386,7 @@ struct RunningCard: View {
                 }
                 line("cpu", worker.choice.map { "\($0.displayName) · \($0.service)" } ?? "No model chosen yet")
                 line("point.3.connected.trianglepath.dotted", worker.poolURL.map { $0.host ?? $0.absoluteString } ?? "Not joined")
+                PoolCodeNotice(check: worker.poolCode).padding(.leading, 26)
                 line("terminal", worker.localAPI.enabled ? "Your endpoint \(worker.localAPI.baseURL)" : "Your endpoint is off")
             }
             .padding(14)
@@ -661,6 +662,22 @@ struct ProtectionNotice: View {
     }
 }
 
+/// What the joined pool's address holds, as one calm line when it isn't a known pool contract.
+struct PoolCodeNotice: View {
+    @ObservedObject var check: PoolCodeCheck
+
+    var body: some View {
+        if let state = check.state, let notice = state.notice {
+            HStack(alignment: .firstTextBaseline, spacing: 8) {
+                Circle().fill(state.isWarning ? Theme.amber : Theme.textMuted).frame(width: 7, height: 7)
+                    .alignmentGuide(.firstTextBaseline) { $0[VerticalAlignment.center] + 3 }
+                Text(notice).font(.system(size: 11)).foregroundStyle(Theme.textSecondary)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+        }
+    }
+}
+
 // MARK: rows
 
 /// The model this Mac runs, and the pool's models to pick from.
@@ -775,6 +792,8 @@ struct PoolRow: View {
                     }
                     if let error { Text(error).font(.system(size: 11)).foregroundStyle(Theme.danger) }
                 }
+            } else {
+                PoolCodeNotice(check: worker.poolCode)
             }
         }
     }

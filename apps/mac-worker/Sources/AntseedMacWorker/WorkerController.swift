@@ -86,6 +86,8 @@ final class WorkerController: ObservableObject {
     @Published private(set) var stats = PoolStats()
     @Published private(set) var poolShareBps = 0
     @Published private(set) var poolSeller: String?
+    /// What the joined pool's address holds on-chain (PoolCode), for the window.
+    lazy var poolCode = PoolCodeCheck(pool: $poolSeller, rpcURLs: config.rpcURLs)
     /// The pool this Mac joins; nil until the owner enters one.
     @Published private(set) var poolURL: URL?
     /// The service this Mac sells and its checkpoint; nil until the owner picks one.
