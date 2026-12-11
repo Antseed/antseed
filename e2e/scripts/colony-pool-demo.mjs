@@ -53,7 +53,8 @@ const EXPECT_WORKERS = Number(process.env.DEMO_EXPECT_WORKERS ?? LOCAL_WORKERS);
 /**
  * Video mode: the external Mac app's owner links and claims through the real
  * dashboards. Starts the ANTS dashboard for that owner's wallet and the seller
- * dashboard for the pool operator, and writes their URLs to DEMO_LOG_DIR.
+ * dashboard for the pool operator, and writes their login links to a private
+ * directory of their own (never DEMO_LOG_DIR, which may be shared).
  */
 const VIDEO = process.env.DEMO_VIDEO === '1';
 const BUYERS = [
@@ -221,6 +222,20 @@ async function payoutLinkCode(workerWallet, poolAddress, payout, nonce) {
   return { code: `antseed-link:${Buffer.from(json).toString('base64url')}`, digest, deadline };
 }
 
+/**
+ * The dashboards' links carry their login tokens (the ANTS one signs as the Mac owner), so they go to
+ * fresh owner-only files in a directory of their own (mkdtemp makes it owner-only), removed at
+ * shutdown, never to the demo's logs.
+ */
+let linksDir = null;
+async function writeLink(name, url) {
+  if (!linksDir) {
+    linksDir = await mkdtemp(join(tmpdir(), 'colony-pool-demo-links-'));
+    await own(() => rm(linksDir, { recursive: true, force: true }));
+  }
+  writeFileSync(join(linksDir, name), `${url}\n`, { mode: 0o600, flag: 'wx' });
+}
+
 /** Video mode: the Mac owner's ANTS dashboard and the operator's seller dashboard, on the real servers. */
 async function startVideoDashboards({ provider, A, poolAddress, sellerDir, sellerNode }) {
   const { createAntsServer } = await import(join(repoRoot, 'apps', 'ants', 'dist', 'server.js'));
@@ -241,7 +256,7 @@ async function startVideoDashboards({ provider, A, poolAddress, sellerDir, selle
   const ants = await createAntsServer({ port: 3133, dataDir: antsDir, browserWallet: false, signer: owner, address: owner.address, chain, selectRpc: false });
   await ants.listen();
   await own(() => ants.close());
-  writeFileSync(join(logDir, 'ants-url'), ants.url);
+  await writeLink('ants-url', ants.url);
 
   // The seller dashboard reads the seller's data dir: daemon state, metering and the pool ledger.
   const startedAt = Date.now();
@@ -257,7 +272,8 @@ async function startVideoDashboards({ provider, A, poolAddress, sellerDir, selle
     network: async () => ({ rows: [], source: 'demo' }), explorerUrl: async () => null,
   });
   await own(() => seller.close());
-  writeFileSync(join(logDir, 'seller-url'), seller.url);
+  await writeLink('seller-url', seller.url);
+  say(`dashboard links (with their login tokens): ${linksDir}`);
   return owner;
 }
 
@@ -342,6 +358,7 @@ async function main() {
     'function setRemainderRecipient(address)', 'function usdcBalance(address) view returns (uint256)', 'function claimUsdc()',
     'function workerCredit(bytes32,address) view returns (uint128 settled, uint128 credited)',
     'function heldUnattributed(bytes32) view returns (uint256 gross, uint256 net)',
+    'function payoutOf(address) view returns (address)',
     'event UsdcCredited(address indexed account, bytes32 indexed channelId, uint256 indexed epoch, uint256 amount)',
   ], deployer);
   await send(pool, 'setRemainderRecipient', operator);
@@ -474,11 +491,13 @@ async function main() {
     // The join screen takes only wss:// beyond loopback, so a Mac on the LAN joins through --pool, and
     // checks channels on this demo's chain (--rpc, --channels) rather than Base. It offers SERVICE
     // (--service): with the pool's pin for it as --model, or else the app's default model, which an
-    // unpinned service accepts.
+    // unpinned service accepts. A new instance (-n) with a fresh --data-dir keeps the demo away from the
+    // installed app's state: its pool, identity, payments and any payout link it has not submitted yet.
     const host = reachableHost();
     const macModel = pins.has(SERVICE) ? ` --model ${pins.get(SERVICE).split('#')[0]}` : '';
-    say(`waiting for the Mac app to join. On that Mac, run:`);
-    say(`  ${C.bold}open -a "Antseed Colony" --args --pool ws://${host}:${POOL_PORT} --rpc http://${host}:8545 --channels ${A.channels} --service ${SERVICE}${macModel}${C.reset}`);
+    say(`waiting for the Mac app to join. On that Mac, quit Antseed Colony if it is running, then run:`);
+    say(`  ${C.bold}open -n -a "Antseed Colony" --args --data-dir "$(mktemp -d -t colony-demo)" --pool ws://${host}:${POOL_PORT} --rpc http://${host}:8545 --channels ${A.channels} --service ${SERVICE}${macModel}${C.reset}`);
+    say(`${C.dim}(a throwaway data directory: the demo never touches the app's usual state)${C.reset}`);
     if (host === '127.0.0.1') say(`${C.dim}(a Mac on the LAN also needs DEMO_BIND=0.0.0.0 here)${C.reset}`);
   }
   // Only workers verified for SERVICE count, and the same set is linked and paid below.
@@ -514,6 +533,7 @@ async function main() {
     }
     if (w.external) {
       // The app's own Link button signs this; until its owner pastes the code, credits stay with the Mac's key.
+      // Settlement is checked against whatever payout the pool records by then.
       say(`${w.name.padEnd(9)} not linked here ${C.dim}(press Link in the app, then paste the code in Rewards)${C.reset}`);
       continue;
     }
@@ -533,7 +553,7 @@ async function main() {
   // ── buyers ──
   const enc = new TextEncoder();
   const nameOf = (w) => {
-    const owner = workers.find((x) => x.owner?.address.toLowerCase() === w.toLowerCase());
+    const owner = workers.find((x) => (x.payout ?? x.owner?.address)?.toLowerCase() === w.toLowerCase() && x.wallet.address.toLowerCase() !== w.toLowerCase());
     return owner ? `${owner.name} owner` : workers.find((x) => x.wallet.address.toLowerCase() === w.toLowerCase())?.name ?? w;
   };
   for (const buyer of BUYERS) {
@@ -614,7 +634,7 @@ async function main() {
       && !spm.hasInFlightRequests(buyer.node.peerId)
       && !bpm._requestLedgers.get(sellerNode.peerId)?.size
       && !bpm._workerCreditDue.get(sellerNode.peerId)?.size
-      && !bpm._workerDeliveries.hasPending(sellerNode.peerId);
+      && !bpm._workerDeliveries.hasOutstanding(sellerNode.peerId);
     return covered ? latest : null;
   };
   for (const buyer of BUYERS) {
@@ -643,8 +663,15 @@ async function main() {
         throw new Error(`${buyer.name}'s channel settled ${usdc(await settledOn(buyer.channelId))} of the ${usdc(buyer.signed)} it signed`);
       });
   }
+  const settledBlock = await provider.getBlockNumber();
+  // Each worker's credits go to the payout wallet the pool records for it (the worker itself when none is
+  // linked), which an external Mac's owner may have linked in the app, outside this script.
+  for (const w of workers) {
+    const linked = await pool.payoutOf(w.wallet.address, { blockTag: settledBlock });
+    w.payout = linked === ZeroAddress ? w.wallet.address : linked;
+  }
   const channelIds = new Set(BUYERS.map((b) => b.channelId.toLowerCase()));
-  const credits = (await pool.queryFilter(pool.filters.UsdcCredited(), fromBlock + 1))
+  const credits = (await pool.queryFilter(pool.filters.UsdcCredited(), fromBlock + 1, settledBlock))
     .filter((e) => channelIds.has(e.args.channelId.toLowerCase()));
   // What no worker was attributed is held for later tails until 7 days after the channel ends.
   let held = 0n;
@@ -663,8 +690,8 @@ async function main() {
   say(`buyers paid             ${usdc(gross)}`);
   say(`protocol fee (Channels) ${usdc(gross - operatorFee - credited - held)}`);
   say(`operator fee (10%)      ${usdc(operatorFee)} → operator wallet`);
-  const payee = (w) => w.owner?.address ?? w.wallet.address;
-  for (const w of workers) say(`${w.name.padEnd(9)} credited ${C.green}${usdc(creditOf(payee(w)))}${C.reset}${w.owner ? `  ${C.dim}→ owner wallet${C.reset}` : ''}`);
+  const linkedPayout = (w) => w.payout.toLowerCase() !== w.wallet.address.toLowerCase();
+  for (const w of workers) say(`${w.name.padEnd(9)} credited ${C.green}${usdc(creditOf(w.payout))}${C.reset}${linkedPayout(w) ? `  ${C.dim}→ payout wallet ${w.payout}${C.reset}` : ''}`);
   // Each worker the buyers paid must be credited on-chain what they signed for it, at its payout wallet.
   for (const buyer of BUYERS) {
     for (const entry of buyer.attributed) {
@@ -676,8 +703,12 @@ async function main() {
   }
   const paidWorkers = new Set(BUYERS.flatMap((b) => b.attributed.filter((e) => BigInt(e.cumulativeAmount) > 0n).map((e) => e.worker.toLowerCase())));
   for (const w of workers) {
-    if (paidWorkers.has(w.wallet.address.toLowerCase()) && creditOf(payee(w)) === 0n) {
-      throw new Error(`${w.name} was paid by buyers but its payout ${payee(w)} received no USDC credit`);
+    if (paidWorkers.has(w.wallet.address.toLowerCase()) && creditOf(w.payout) === 0n) {
+      throw new Error(`${w.name} was paid by buyers but its payout ${w.payout} received no USDC credit`);
+    }
+    // A worker this script linked must pay the owner it linked.
+    if (w.owner && w.payout.toLowerCase() !== w.owner.address.toLowerCase()) {
+      throw new Error(`${w.name}'s payout is ${w.payout}, not the owner ${w.owner.address} it linked`);
     }
   }
   const remainder = creditOf(operator);
@@ -687,7 +718,9 @@ async function main() {
   await step('Owners claim their Macs\' USDC from the pool (Rewards → Claim to wallet)');
   for (const w of workers) {
     if (!w.owner) {
-      say(`${w.name.padEnd(9)} ${usdc(await pool.usdcBalance(w.wallet.address))} held for the Mac until its owner links a wallet`);
+      // An external Mac linked in the app: its owner claims from that wallet, which this script can't sign for.
+      if (linkedPayout(w)) say(`${w.name.padEnd(9)} ${usdc(await pool.usdcBalance(w.payout))} for its payout wallet ${w.payout}, whose owner claims it in Rewards`);
+      else say(`${w.name.padEnd(9)} ${usdc(await pool.usdcBalance(w.wallet.address))} held for the Mac until its owner links a wallet`);
       continue;
     }
     if (w.external) {
