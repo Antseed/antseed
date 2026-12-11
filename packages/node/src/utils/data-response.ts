@@ -15,33 +15,30 @@ const CONTENT_DECODERS = new Map<string, Decoder>([
 ]);
 
 /**
- * The most a data answer's body and the API's headers it keeps may hold. A data answer leaves in
- * one frame, which also holds its status and the headers the node adds, so the cap leaves them room.
+ * The most a data answer may take as the response codec writes it, with the API's headers it keeps.
+ * It leaves in one frame, which also holds the headers the node adds after this, so the cap leaves them room.
  */
 export const MAX_DATA_RESPONSE_BYTES = MAX_FRAME_PLAINTEXT_BYTES - 64 * 1024;
-
-/** Refusals this node wrote itself, keyed on their body, which copies of the response keep. */
-const refusals = new WeakSet<Uint8Array>();
-
-/** Whether a data answer is this node's own refusal, not the API's answer. */
-export function isDataResponseRefusal(response: { body: Uint8Array }): boolean {
-  return refusals.has(response.body);
-}
 
 function isOutputTooLarge(error: unknown): boolean {
   return error instanceof RangeError || (error as { code?: unknown } | null)?.code === 'ERR_BUFFER_TOO_LARGE';
 }
 
-type DataAnswer = { statusCode: number; headers: Record<string, string>; body: Uint8Array };
+type DataAnswer = { requestId: string; statusCode: number; headers: Record<string, string>; body: Uint8Array };
 
-function refusal<T extends DataAnswer>(response: T, code: string, message: string): T {
+/**
+ * What the node relays for a data call: the API's answer (`provider`), or the 502 the node wrote
+ * itself because it could not relay that answer (`refusal`), which is never billed or marked.
+ */
+export type DataRelayResult<T extends DataAnswer = DataAnswer> = { kind: 'provider' | 'refusal'; response: T };
+
+function refusal<T extends DataAnswer>(response: T, code: string, message: string): DataRelayResult<T> {
   debugWarn(`[SellerHandler] Data answer refused (${code}): ${message}`);
   const body = new TextEncoder().encode(JSON.stringify({ error: { code, message } }));
-  refusals.add(body);
-  return { ...response, statusCode: 502, headers: { 'content-type': 'application/json' }, body };
+  return { kind: 'refusal', response: { ...response, statusCode: 502, headers: { 'content-type': 'application/json' }, body } };
 }
 
-function tooLarge<T extends DataAnswer>(response: T): T {
+function tooLarge<T extends DataAnswer>(response: T): DataRelayResult<T> {
   return refusal(response, 'data_response_too_large', `The data API's answer is larger than ${MAX_DATA_RESPONSE_BYTES} bytes, the most one answer carries.`);
 }
 
@@ -58,9 +55,9 @@ function tooLarge<T extends DataAnswer>(response: T): T {
  * its bytes, is corrupt. Any other encoding, and a range of an encoded body, which does not decode
  * alone, goes on as sent with its Content-Encoding. A corrupt body, and one that with the API's
  * headers kept here is larger than `MAX_DATA_RESPONSE_BYTES`, as sent or decoded, is answered with
- * a 502 the node writes itself (`isDataResponseRefusal`), which is never billed.
+ * a 502 the node writes itself (a `refusal`), which is never billed.
  */
-export async function exposedDataResponse<T extends DataAnswer & { requestId: string }>(response: T): Promise<T> {
+export async function exposedDataResponse<T extends DataAnswer>(response: T): Promise<DataRelayResult<T>> {
   if (response.body.length > MAX_DATA_RESPONSE_BYTES) return tooLarge(response);
   const headers = Object.fromEntries(Object.entries(response.headers)
     .filter(([name]) => isExposedDataResponseHeader(name) && !name.toLowerCase().startsWith('x-antseed-')));
@@ -94,9 +91,12 @@ export async function exposedDataResponse<T extends DataAnswer & { requestId: st
 
 const utf8 = new TextEncoder();
 
-/** The answer, or the node's refusal when its body and the API's headers it keeps leave no room in one frame. */
-function fitted<T extends DataAnswer>(original: T, answer: T): T {
-  let size = answer.body.length;
-  for (const [name, value] of Object.entries(answer.headers)) size += utf8.encode(name).length + utf8.encode(value).length;
-  return size > MAX_DATA_RESPONSE_BYTES ? tooLarge(original) : answer;
+/**
+ * The answer, or the node's refusal when it leaves no room in one frame: its size as the response
+ * codec writes it (`encodeHttpResponse`: request id, status, each header with its two lengths, body).
+ */
+function fitted<T extends DataAnswer>(original: T, answer: T): DataRelayResult<T> {
+  let size = 2 + utf8.encode(answer.requestId).length + 2 + 2 + 4 + answer.body.length;
+  for (const [name, value] of Object.entries(answer.headers)) size += 4 + utf8.encode(name).length + utf8.encode(value).length;
+  return size > MAX_DATA_RESPONSE_BYTES ? tooLarge(original) : { kind: 'provider', response: answer };
 }
