@@ -3975,6 +3975,35 @@ test("a data API's error returned without a retry keeps its encoding and range",
   assert.equal(res.headers['content-range'], 'bytes 0-3/10')
 })
 
+test('an OPTIONS under the data prefix reaches the data API; a local page\'s CORS preflight is answered here, unpaid', async () => {
+  const data = makeDataPeer('b')
+  const proxy = makeBuyerProxyWithPeers([data], [data], permissiveRouter())
+  const sent: Array<{ method: string; path: string }> = []
+  ;(proxy as any)._node.sendRequest = async (_peer: PeerInfo, request: { requestId: string; method: string; path: string }) => {
+    sent.push({ method: request.method, path: request.path })
+    return {
+      requestId: request.requestId, statusCode: 200,
+      headers: { allow: 'GET, POST, OPTIONS', 'content-type': 'application/json', 'x-antseed-data-response': 'provider' },
+      body: Buffer.from('{"methods":["GET","POST"]}'),
+    }
+  }
+
+  const explicit = await invokeProxy(proxy, makeProxyRequest({ method: 'OPTIONS', path: '/v1/data/flights/book', rawBody: '' }))
+  assert.equal(explicit.statusCode, 200)
+  assert.equal(explicit.body, '{"methods":["GET","POST"]}')
+  assert.deepEqual(sent, [{ method: 'OPTIONS', path: '/v1/data/flights/book' }])
+
+  const preflight = await invokeProxy(proxy, makeProxyRequest({
+    method: 'OPTIONS', path: '/v1/data/flights/book', rawBody: '',
+    headers: { origin: 'http://localhost:3000', 'access-control-request-method': 'PUT', 'access-control-request-headers': 'content-type, x-trace' },
+  }))
+  assert.equal(preflight.statusCode, 204)
+  assert.equal(preflight.headers['access-control-allow-origin'], 'http://localhost:3000')
+  assert.equal(preflight.headers['access-control-allow-methods'], 'PUT')
+  assert.equal(preflight.headers['access-control-allow-headers'], 'content-type, x-trace')
+  assert.equal(sent.length, 1)
+})
+
 test('a data GET whose answer looks like an empty chat answer is a delivered answer, sent once', async () => {
   const first = makeDataPeer('a', 95)
   const second = makeDataPeer('b', 80)
