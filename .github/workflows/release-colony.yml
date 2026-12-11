@@ -120,9 +120,8 @@ jobs:
       - name: Build the payments page the app bundles
         run: |
           pnpm install --frozen-lockfile
-          # wallet-config reads the colony pool's claim calls from @antseed/protocol's built module.
-          pnpm --filter @antseed/protocol run build
-          pnpm --filter @antseed/payments run build:web
+          # Builds the workspace packages the page imports (@antseed/protocol's built modules), then the page.
+          pnpm --filter @antseed/payments run build:web:standalone
 
       - name: Build the app (not signed)
         working-directory: apps/mac-worker

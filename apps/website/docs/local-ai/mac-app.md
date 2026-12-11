@@ -128,13 +128,13 @@ The Antseed desktop app's **Rewards** and the ANTS dashboard (`antseed ants`) al
 
 ## Build from source
 
-Developers can build the app from the [Antseed repository](https://github.com/Antseed/antseed) with Xcode's command-line tools, Node.js 24 and pnpm. The app bundles the payments page that **Link wallet** and **Claim** open, so build that first:
+Developers can build the app from the [Antseed repository](https://github.com/Antseed/antseed) with Xcode's command-line tools, Node.js 24 and pnpm. The app bundles the payments page that **Link wallet** and **Claim** open, so build that first (`build:web:standalone` also builds the workspace packages the page uses):
 
 ```bash
 git clone https://github.com/Antseed/antseed.git
 cd antseed
 pnpm install
-pnpm --filter @antseed/payments run build:web
+pnpm --filter @antseed/payments run build:web:standalone
 cd apps/mac-worker
 REQUIRE_PAY_PAGE=1 scripts/build-app.sh
 open "build/Antseed Colony.app"

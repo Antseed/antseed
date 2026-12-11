@@ -70,15 +70,17 @@ cp -R "build/$TENSORFOLD/bin" "build/$TENSORFOLD/lib" "$ENGINE/"
 # From the desktop app: the panel's ant (one per status), the menu bar mark and the app icon.
 cp -R Resources/mascot Resources/menubar.png Resources/AppIcon.icns "$APP/Contents/Resources/"
 # The Antseed payments page (apps/payments web build): the app serves it on 127.0.0.1 so the owner's
-# wallet can link to this Mac and claim, in the browser.
+# wallet can link to this Mac and claim, in the browser. build:web:standalone builds the workspace
+# packages it imports first, so it works from a fresh checkout.
 PAY_WEB=../payments/dist/web
+PAY_BUILD="pnpm --filter @antseed/payments run build:web:standalone"
 if [ -f "$PAY_WEB/index.html" ]; then
   cp -R "$PAY_WEB" "$APP/Contents/Resources/pay"
 elif [ -n "${REQUIRE_PAY_PAGE:-}" ]; then
-  echo "error: build the payments page first: pnpm --filter @antseed/payments run build:web" >&2
+  echo "error: build the payments page first, from the repository root: $PAY_BUILD" >&2
   exit 1
 else
-  echo "warning: no payments page (pnpm --filter @antseed/payments run build:web): Link wallet and Claim won't open" >&2
+  echo "warning: no payments page ($PAY_BUILD, from the repository root): Link wallet and Claim won't open" >&2
 fi
 cp -R "build/$TENSORFOLD/LICENSE" "build/$TENSORFOLD/NOTICE" "build/$TENSORFOLD/THIRD_PARTY_NOTICES.md" "build/$TENSORFOLD/LICENSES" "$APP/Contents/Resources/tensorfold-licenses/"
 SPARKLE_PLIST=""
