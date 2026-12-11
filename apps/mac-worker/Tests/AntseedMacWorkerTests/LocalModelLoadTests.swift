@@ -109,6 +109,60 @@ final class LocalModelLoadTests: XCTestCase {
         XCTAssertFalse(FileManager.default.fileExists(atPath: ran.path), "the engine never ran")
     }
 
+    /// Requests that find the engine stopped share one restart: the restarted process runs before its
+    /// socket answers, and a second request must wait for it rather than fail with "Model not loaded".
+    func testConcurrentRequestsWaitForTheSharedRestart() async throws {
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let revision = String(repeating: "ab", count: 20)
+        let modelId = "antseed-test/fake@\(revision)"
+        let hub = directory.appendingPathComponent("hub")
+        let snapshot = LocalModel.snapshotDirectory(modelId, hub: hub)
+        try FileManager.default.createDirectory(at: snapshot, withIntermediateDirectories: true)
+        try Data("{}".utf8).write(to: snapshot.appendingPathComponent("config.json"))
+        try modelId.write(to: directory.appendingPathComponent("engine-model"), atomically: true, encoding: .utf8)
+        setenv("HF_HUB_CACHE", hub.path, 1)
+        defer { unsetenv("HF_HUB_CACHE") }
+        // An engine on the socket the app passes it: slow to answer after each start, like one loading a model.
+        let engine = directory.appendingPathComponent("tensorfold")
+        try #"""
+        #!/usr/bin/perl
+        use strict;
+        # Connections made before this listens again name the app as their peer, and the app hangs them up.
+        $SIG{PIPE} = "IGNORE";
+        open(my $server, "+<&=0") or die "fd 0: $!";
+        listen($server, 64) or die "listen: $!";
+        select(undef, undef, undef, 0.8);
+        while (accept(my $client, $server)) {
+            my $head = "";
+            while (sysread($client, my $byte, 1)) { $head .= $byte; last if $head =~ /\r\n\r\n$/; }
+            my ($path) = $head =~ m{^\S+ (\S+)};
+            my ($status, $body) = $path eq "/v1/models" ? ("200 OK", "{\"data\":[]}") : ("404 Not Found", "{}");
+            print $client "HTTP/1.1 $status\r\nContent-Type: application/json\r\nContent-Length: " . length($body) . "\r\nConnection: close\r\n\r\n$body";
+            close $client;
+        }
+        """#.write(to: engine, atomically: true, encoding: .utf8)
+        try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: engine.path)
+
+        let model = LocalModel(modelId: modelId, engine: engine, directory: directory, engineRequirement: nil)
+        _ = try await model.load { _ in }
+        let pidFile = directory.appendingPathComponent("engine.pid")
+        let pid = try XCTUnwrap(pid_t(try String(contentsOf: pidFile, encoding: .utf8)))
+        kill(pid, SIGKILL)
+        for _ in 0..<50 where kill(pid, 0) == 0 { try await Task.sleep(nanoseconds: 100_000_000) }
+
+        async let first = model.engineSocket()
+        async let second: EngineSocket = {
+            // Arrives while the first one's restart waits for the engine to answer.
+            try await Task.sleep(nanoseconds: 200_000_000)
+            return try await model.engineSocket()
+        }()
+        let (a, b) = try await (first, second)
+        await model.stop()
+        XCTAssertEqual(a.path, b.path, "one restart, one socket")
+        XCTAssertNotEqual(a.enginePID, pid)
+    }
+
     /// Agents compact their history when an error reads as a context overflow; OpenAI's wording is
     /// the one they all match.
     func testAPromptThatDoesNotFitReadsAsAContextOverflow() {
