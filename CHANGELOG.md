@@ -6,6 +6,10 @@ This project uses selective package publishing. Each release entry lists the pub
 
 ## Unreleased
 
+### Fixed
+
+- Colony pools (`@antseed/provider-colony-pool`): the earnings estimate workers see now takes the live protocol fee. With `COLONY_POOL_RPC_URL`, the pool reads `PLATFORM_FEE_BPS` from the Channels contract its pool contract's registry names, alongside the operator fee, and refreshes both every 10 minutes; `COLONY_POOL_PROTOCOL_FEE_BPS` is then refused. Without it, `COLONY_POOL_PROTOCOL_FEE_BPS` defaults to 400 (Base mainnet's 4%) instead of 200. Docs: the Local AI guides no longer state a 2% protocol fee (it is currently 4% on Base mainnet, set in the Channels contract), list `COLONY_POOL_PROTOCOL_FEE_BPS`, and correct other facts against the code and the live contracts.
+
 ## 2026-12-11 — CLI 0.1.279, Node 0.2.204, Desktop 0.2.111
 
 ### Packages

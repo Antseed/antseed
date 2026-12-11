@@ -38,11 +38,11 @@ The contract enforces the split for every payment the pool's seller submits, but
 
 ### How a worker gets paid
 
-- The pool tells each worker its prices when it joins. A worker serves a paid service only.
+- The pool tells each worker its prices when it joins. On a payment channel, a worker serves a paid service only (a [free pool](/docs/local-ai/run-a-pool#free-pools)'s requests carry no channel and pay nothing).
 - Each request carries the buyer's latest signed payment on its channel. A worker serves a channel only while that payment covers its earlier answers there, at most one answer behind, so nobody, the pool operator included, gets more than two unpaid answers out of it.
 - An answer cut off after the buyer started receiving it (cancelled, or the connection dropped) isn't paid, since the buyer can't verify an answer without its end. A worker serves a channel at most two such answers in 30 minutes, so cancelling every answer gets almost no work.
 - Before it counts a payment, the worker reads the pool contract to see what the pool has already settled and paid it on that channel. When a settlement credited the worker less than the buyer signed, the answers that payment covered are owed again until a later payment or settlement pays for them. They count toward the one-answer-behind limit above like any other unpaid answer, so the buyer's next request is refused only if it would pass that limit.
-- Each settlement pays the worker its share after the 2% protocol fee and the pool's operator fee (10% by default, 20% at most). Attribution a settlement couldn't cover stays owed and is paid first from the next one. A settlement's unattributed part is held until 7 days after the channel ends (after the pool sees it end, for a channel that ended outside the pool) before it goes to the pool, so the pool's seller can still pay a worker the buyer attributes it to later, even after it closed the channel, ANTS included.
+- Each settlement pays the worker its share after the protocol fee (currently 4% on Base mainnet, set in the Channels contract) and the pool's operator fee (10% by default, 20% at most). Attribution a settlement couldn't cover stays owed and is paid first from the next one. A settlement's unattributed part is held until 7 days after the channel ends (after the pool sees it end, for a channel that ended outside the pool) before it goes to the pool, so the pool's seller can still pay a worker the buyer attributes it to later, even after it closed the channel, ANTS included.
 - Workers keep their account of each channel across restarts.
 
 ### What still takes trust
