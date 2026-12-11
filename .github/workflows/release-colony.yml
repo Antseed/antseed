@@ -9,7 +9,8 @@ name: Release Antseed Colony
 #
 # Triggers:
 #   - Push of a `colony-v*` tag (must match apps/mac-worker/VERSION).
-#   - Manual dispatch from the Actions tab on main; dry_run builds and signs without publishing.
+#   - Manual dispatch from the Actions tab on main; dry_run builds and signs without publishing. A manual
+#     publish creates colony-v<version> on the commit it built, and fails if that tag already names another.
 # Branch and pull request builds are unsigned (mac-worker.yml).
 #
 # Jobs, each on its own fresh runner:
@@ -387,6 +388,24 @@ jobs:
           name="Antseed-Colony-${VERSION}.dmg"
           dmg="build/$name"
           shasum -a 256 -c <<<"${DMG_SHA256}  $dmg"
+          # The commit the tag names (an annotated tag's target), or nothing when there is no such tag.
+          tag_commit() {
+            local ref type sha
+            if ! ref=$(gh api "repos/${GH_REPO}/git/ref/tags/${tag}" --jq '.object.type + " " + .object.sha' 2>"$RUNNER_TEMP/tag.err"); then
+              grep -q 'HTTP 404' "$RUNNER_TEMP/tag.err" && return 0
+              cat "$RUNNER_TEMP/tag.err" >&2
+              return 1
+            fi
+            read -r type sha <<<"$ref"
+            if [ "$type" = tag ]; then sha=$(gh api "repos/${GH_REPO}/git/tags/${sha}" --jq '.object.sha'); fi
+            echo "$sha"
+          }
+          # A manual run from main must not attach what it built to a tag on another commit.
+          commit=$(tag_commit)
+          if [ -n "$commit" ] && [ "$commit" != "$GITHUB_SHA" ]; then
+            echo "$tag names ${commit}, not ${GITHUB_SHA}, the commit this run built; not publishing" >&2
+            exit 1
+          fi
           notes="Antseed Colony ${VERSION}: serve a colony pool's encrypted requests on a local model and earn from them. Apple silicon, macOS 14 or later. Signed with Developer ID and notarized. Guide: https://antseed.com/docs/local-ai/mac"
           # Never replace a published DMG: installed apps may already hold the appcast signature of its bytes.
           if assets=$(gh api "repos/${GH_REPO}/releases/tags/${tag}" --jq '.assets[].name' 2>"$RUNNER_TEMP/release.err"); then
@@ -404,6 +423,12 @@ jobs:
             gh release create "$tag" "$dmg" --target "$GITHUB_SHA" --title "Antseed Colony ${VERSION}" --notes "$notes" --latest=false
           else
             cat "$RUNNER_TEMP/release.err" >&2
+            exit 1
+          fi
+          # A tag pushed while this ran would have taken the DMG instead: stop before colony-latest points at it.
+          commit=$(tag_commit)
+          if [ "$commit" != "$GITHUB_SHA" ]; then
+            echo "$tag now names ${commit:-nothing}, not ${GITHUB_SHA}; check its release by hand" >&2
             exit 1
           fi
 
