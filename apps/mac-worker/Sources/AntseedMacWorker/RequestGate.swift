@@ -4,6 +4,8 @@ import Foundation
 enum Admission: Equatable {
     /// A buyer's request on a channel verified on-chain.
     case full
+    /// A buyer's signed request on the zero channel, for a model the pool prices at zero: served in full, owed nothing.
+    case free
     /// The pool's own check: small input, at most this many output tokens.
     case check(maxTokens: Int)
     case refused(String)
@@ -63,6 +65,12 @@ final class RequestGate {
         active.remove(id)
     }
 
+    /// Whether the pool's price for a model makes its requests free: declared, and zero for input,
+    /// output and cached input. A model the pool declared no price for is not free.
+    nonisolated static func isFree(_ price: WorkerPayment.Price?) -> Bool {
+        price.map { !$0.isChargeable } ?? false
+    }
+
     /// Admit a buyer's signed request once, before its expiry, so the pool can't
     /// replay it under another request ID. nil when admitted, else why not.
     func claimOnce(binding: Data, expires: Date, now: Date = Date()) -> String? {
@@ -78,8 +86,9 @@ final class RequestGate {
     /// frame's `check` flag: only the pool's own requests (health probes, join
     /// checks) carry it, with no buyer binding, and only they spend the check
     /// allowance. Any other request needs `buyer`/`channel`, its signed binding
-    /// to a nonzero channel, so buyer traffic never reaches the check path.
-    func admit(buyer: String?, channel: String?, poolCheck: Bool, bodyBytes: Int, requestedMaxTokens: Int, check: ChannelCheck, now: Date = Date()) async -> Admission {
+    /// to a nonzero channel, so buyer traffic never reaches the check path, or,
+    /// when `free` (the pool declared a zero price for the model), to the zero channel.
+    func admit(buyer: String?, channel: String?, poolCheck: Bool, bodyBytes: Int, requestedMaxTokens: Int, check: ChannelCheck, free: Bool = false, now: Date = Date()) async -> Admission {
         if poolCheck {
             guard buyer == nil else { return .refused("A pool check carries no buyer binding") }
             guard bodyBytes <= Self.checkBodyBytes else { return .refused("Check request too large") }
@@ -88,8 +97,11 @@ final class RequestGate {
             checkTimes.append(now)
             return .check(maxTokens: max(1, min(requestedMaxTokens, Self.checkMaxTokens)))
         }
-        guard buyer != nil, let channel, !channel.allSatisfy({ $0 == "0" || $0 == "x" }) else {
+        guard buyer != nil, let channel else {
             return .refused("Buyer requests must be signed by the buyer and bound to a payment channel")
+        }
+        if channel.allSatisfy({ $0 == "0" || $0 == "x" }) {
+            return free ? .free : .refused("The pool prices this model above zero: buyer requests must be bound to a payment channel")
         }
         switch check {
         case .unavailable(let reason):

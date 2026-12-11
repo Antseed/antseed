@@ -90,13 +90,38 @@ final class RequestGateTests: XCTestCase {
         let unbound = await gate.admit(buyer: nil, channel: nil, poolCheck: false, bodyBytes: 200, requestedMaxTokens: 4, check: .unavailable("No RPC"))
         let zero = await gate.admit(buyer: buyer, channel: zeroChannel, poolCheck: false, bodyBytes: 200, requestedMaxTokens: 4, check: .unavailable("No RPC"))
         XCTAssertEqual(unbound, .refused(binding))
-        XCTAssertEqual(zero, .refused(binding))
+        XCTAssertEqual(zero, .refused("The pool prices this model above zero: buyer requests must be bound to a payment channel"))
         // Nor does a pool check that carries a buyer's binding spend the allowance.
         let boundCheck = await gate.admit(buyer: buyer, channel: zeroChannel, poolCheck: true, bodyBytes: 200, requestedMaxTokens: 4, check: .unavailable("No RPC"))
         XCTAssertEqual(boundCheck, .refused("A pool check carries no buyer binding"))
         // The pool's own check still has its whole allowance.
         let probe = await gate.admit(buyer: nil, channel: nil, poolCheck: true, bodyBytes: 200, requestedMaxTokens: 4, check: .unavailable("No RPC"))
         XCTAssertEqual(probe, .check(maxTokens: 4))
+    }
+
+    func testServesAFreePoolsZeroChannelRequestsInFullWithoutAChannelCheck() async {
+        let gate = RequestGate(checksPerHour: 0)
+        var checked = false
+        let free = await gate.admit(buyer: buyer, channel: zeroChannel, poolCheck: false, bodyBytes: 100_000, requestedMaxTokens: 4096,
+                                    check: .verify { checked = true; return true }, free: true)
+        XCTAssertEqual(free, .free, "served in full: no check allowance, size or token cap")
+        XCTAssertFalse(checked, "the zero channel is never looked up on-chain")
+        // Free covers only the zero channel: a payment channel is still checked, and a free request needs a buyer's signature.
+        let paid = await gate.admit(buyer: buyer, channel: channel, poolCheck: false, bodyBytes: 100, requestedMaxTokens: 512, check: .verify { false }, free: true)
+        XCTAssertEqual(paid, .refused("Request channel does not belong to a buyer of this pool"))
+        let unsigned = await gate.admit(buyer: nil, channel: zeroChannel, poolCheck: false, bodyBytes: 100, requestedMaxTokens: 512, check: .unavailable("No RPC"), free: true)
+        XCTAssertEqual(unsigned, .refused("Buyer requests must be signed by the buyer and bound to a payment channel"))
+        // A pool check stays a check on a free pool.
+        let probe = await gate.admit(buyer: nil, channel: nil, poolCheck: true, bodyBytes: 100, requestedMaxTokens: 4, check: .unavailable("No RPC"), free: true)
+        XCTAssertEqual(probe, .refused("Check rate limit exceeded"))
+    }
+
+    func testOnlyADeclaredZeroPriceIsFree() {
+        XCTAssertTrue(RequestGate.isFree(WorkerPayment.Price(input: 0, output: 0)))
+        XCTAssertTrue(RequestGate.isFree(WorkerPayment.Price(input: 0, output: 0, cachedInput: 0)))
+        XCTAssertFalse(RequestGate.isFree(nil), "a model the pool declared no price for is not free")
+        XCTAssertFalse(RequestGate.isFree(WorkerPayment.Price(input: 0, output: 0.1)))
+        XCTAssertFalse(RequestGate.isFree(WorkerPayment.Price(input: 0, output: 0, cachedInput: 0.01)))
     }
 
     func testPoolCheckBudgetIsAlwaysPositive() async {

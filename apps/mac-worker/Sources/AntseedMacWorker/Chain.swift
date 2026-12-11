@@ -12,11 +12,15 @@ struct Chain {
     var timeout: TimeInterval? = nil
     var session: URLSession = .shared
 
-    enum Failure: Error, LocalizedError {
+    enum Failure: Error, LocalizedError, Equatable {
         case rpc(String)
+        /// A pool read answered with nothing: the pool address holds no contract (a seller paying from its own address).
+        case noContract
         var errorDescription: String? {
-            if case .rpc(let message) = self { return message }
-            return nil
+            switch self {
+            case .rpc(let message): message
+            case .noContract: "This pool has no contract: nothing to link or claim"
+            }
         }
     }
 
@@ -251,9 +255,11 @@ struct Chain {
         return WorkerPayment.saturating([UInt8](word))
     }
 
-    /// The payout wallet the pool records for `worker`; nil when none. Throws on a malformed answer.
+    /// The payout wallet the pool records for `worker`; nil when none. Throws on a malformed answer, and
+    /// `noContract` on an empty one: a call to an address without code answers with nothing.
     func payoutOf(worker: String, pool: String, block: String = "latest") async throws -> String? {
         let word = try await ethCall(to: pool, data: Self.selector("payoutOf(address)") + Self.addressWord(worker), block: block)
+        if word.isEmpty { throw Failure.noContract }
         guard word.count == 32 else { throw Failure.rpc("Malformed payoutOf answer") }
         let address = word.suffix(20)
         return address.allSatisfy { $0 == 0 } ? nil : Data(address).prefixedHex

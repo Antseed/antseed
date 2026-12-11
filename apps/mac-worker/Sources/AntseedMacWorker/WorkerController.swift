@@ -1112,8 +1112,9 @@ final class WorkerController: ObservableObject {
         var full = false
         var checkLimit = RequestGate.checkMaxTokens
         var promptLimit: Int?
+        let free = RequestGate.isFree(prices[sealed.model])
         switch await gate.admit(buyer: sealed.buyer, channel: sealed.channel, poolCheck: frame["check"] as? Bool == true,
-                                bodyBytes: sealed.bodyBytes, requestedMaxTokens: RequestGate.checkMaxTokens, check: check) {
+                                bodyBytes: sealed.bodyBytes, requestedMaxTokens: RequestGate.checkMaxTokens, check: check, free: free) {
         case .full:
             guard let channel = sealed.channel, let buyer = sealed.buyer, let price = prices[sealed.model], price.isChargeable else {
                 return fail(id, "The pool declared no price for \(sealed.model), so this worker can't check it is paid")
@@ -1133,6 +1134,13 @@ final class WorkerController: ObservableObject {
                 return fail(id, refused)
             }
             owed = (channel, price)
+            full = true
+        case .free:
+            // Owed nothing, so it never enters the payment ledger: every free request shares the zero channel.
+            guard let binding = sealed.binding, let expires = sealed.expires else { return fail(id, "Free requests must be signed by the buyer") }
+            if let refused = gate.claimOnce(binding: binding, expires: Date(timeIntervalSince1970: TimeInterval(expires))) {
+                return fail(id, refused)
+            }
             full = true
         case .check(let limit):
             checkLimit = limit

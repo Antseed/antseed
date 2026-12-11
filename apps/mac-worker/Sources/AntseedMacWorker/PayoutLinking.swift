@@ -24,6 +24,9 @@ final class WorkerPayoutController: ObservableObject {
     @Published private(set) var rewards: ColonyRewards?
     /// Why the last rewards read failed, if it did.
     @Published private(set) var rewardsError: String?
+    /// The pool address holds no contract (a free pool, or a seller paying from its own address): there is
+    /// no payout record to link and nothing to claim, so nothing is read.
+    @Published private(set) var noContract = false
 
     private static let pendingLinkFile = "payout-link.json"
     private let config: WorkerConfig
@@ -58,6 +61,7 @@ final class WorkerPayoutController: ObservableObject {
             rewards = nil
             rewardsError = nil
             linkError = nil
+            noContract = false
         }
         if let link = pendingLink, link.pool.lowercased() != pool?.lowercased() { dropPendingLink() }
         refresh(pool: pool)
@@ -91,6 +95,12 @@ final class WorkerPayoutController: ObservableObject {
         do {
             block = try await readBlock(atLeast: minBlock)
             read = try await chain.payoutOf(worker: address, pool: pool, block: Self.blockTag(block))
+        } catch Chain.Failure.noContract {
+            if isCurrent(pool) {
+                noContract = true
+                rewardsError = nil
+            }
+            return nil
         } catch {
             if isCurrent(pool), generation > refreshPublished { rewardsError = "Could not read rewards: \(error.localizedDescription)" }
             return nil
@@ -100,6 +110,7 @@ final class WorkerPayoutController: ObservableObject {
         let snapshot = PayoutSnapshot(payout: read, rewards: try? result.get())
         guard generation > refreshPublished else { return snapshot }
         refreshPublished = generation
+        noContract = false
         // Rewards read for another wallet are not this one's, even to show.
         if read?.lowercased() != payout?.lowercased() { rewards = nil }
         payout = read

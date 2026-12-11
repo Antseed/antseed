@@ -836,9 +836,22 @@ struct RewardsCard: View {
     var snapshot = false
 
     var body: some View {
+        if payouts.noContract {
+            Card {
+                Text(Chain.Failure.noContract.localizedDescription)
+                    .font(.system(size: 11)).foregroundStyle(Theme.textMuted).fixedSize(horizontal: false, vertical: true)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .padding(14)
+            }
+        } else {
+            rewardsCard
+        }
+    }
+
+    private var rewardsCard: some View {
         let rewards = payouts.rewards
         let linked = payouts.payout != nil
-        Card {
+        return Card {
             VStack(alignment: .leading, spacing: 10) {
                 HStack(alignment: .firstTextBaseline) {
                     VStack(alignment: .leading, spacing: 2) {

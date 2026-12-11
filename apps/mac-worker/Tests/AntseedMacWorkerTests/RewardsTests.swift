@@ -204,6 +204,36 @@ final class RewardsTests: XCTestCase {
         XCTAssertFalse(unknown.isFor(channels: signedFor), "figures not known to be for that contract never count")
     }
 
+    func testAPoolWithNoContractHasNothingToLinkOrClaim() async throws {
+        // A call to an address without code answers with nothing, as a free pool's seller address does.
+        StubPoolRPC.on("payoutOf(address)") { _ in "" }
+        do {
+            _ = try await chain().payoutOf(worker: worker, pool: pool)
+            XCTFail("an empty answer read as a payout record")
+        } catch {
+            XCTAssertEqual(error as? Chain.Failure, .noContract)
+        }
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        var config = WorkerConfig()
+        config.rpcURLs = [rpc]
+        config.dataDirectory = directory
+        let keys = try WorkerKeys.loadOrCreate(in: directory, keychain: nil)
+        let payouts = await WorkerPayoutController(config: config, keys: keys, log: { _ in }, session: session())
+        let read = await payouts.refreshNow(pool: pool)
+        XCTAssertFalse(read, "nothing to claim from")
+        let (noContract, error, rewards) = await (payouts.noContract, payouts.rewardsError, payouts.rewards)
+        XCTAssertTrue(noContract)
+        XCTAssertNil(error, "not shown as a failed read")
+        XCTAssertNil(rewards)
+        // The same pool address holding a contract again (a pool deployed there) is read as usual.
+        StubPoolRPC.on("payoutOf(address)") { _ in StubPoolRPC.word(0) }
+        _ = await payouts.refreshNow(pool: pool)
+        let cleared = await payouts.noContract
+        XCTAssertFalse(cleared)
+    }
+
     func testReadsThePayoutNonceAndRefusesAMalformedAnswer() async throws {
         let worker = worker
         StubPoolRPC.on("payoutNonce(address)") { arguments in StubPoolRPC.word(arguments.hasSuffix(String(worker.dropFirst(2))) ? 3 : 0) }
