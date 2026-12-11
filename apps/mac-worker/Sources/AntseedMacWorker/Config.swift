@@ -156,17 +156,20 @@ enum DeviceEnrollment {
         return pool
     }
 
-    /// Whether `a` and `b` are the same pool endpoint: scheme, host, port and path, ignoring case and a
-    /// trailing slash.
+    /// Whether `a` and `b` are the same pool endpoint: the same scheme and host (ignoring case), effective
+    /// port, and request target, the percent-encoded path and query exactly as sent (an empty path is
+    /// sent as "/"). A shared ingress may route any other path or query to another pool, so each needs
+    /// its own consent.
     static func same(_ a: URL, _ b: URL) -> Bool {
-        func key(_ url: URL) -> String {
-            let scheme = url.scheme?.lowercased() ?? ""
-            let port = url.port ?? (scheme == "wss" ? 443 : 80)
-            var path = url.path
-            while path.hasSuffix("/") { path.removeLast() }
-            return "\(scheme)://\(url.host?.lowercased() ?? ""):\(port)\(path)"
+        func key(_ url: URL) -> [String?]? {
+            guard let parts = URLComponents(url: url, resolvingAgainstBaseURL: false) else { return nil }
+            let scheme = parts.scheme?.lowercased() ?? ""
+            let port = parts.port ?? (scheme == "wss" || scheme == "https" ? 443 : 80)
+            let path = parts.percentEncodedPath.isEmpty ? "/" : parts.percentEncodedPath
+            return [scheme, parts.percentEncodedHost?.lowercased(), String(port), path, parts.percentEncodedQuery]
         }
-        return key(a) == key(b)
+        guard let left = key(a), let right = key(b) else { return false }
+        return left == right
     }
 
     /// The identifiers go to the joined pool only when device verification is on and it is the enrolled one.

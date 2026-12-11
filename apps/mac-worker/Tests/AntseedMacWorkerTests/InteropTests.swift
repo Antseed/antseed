@@ -274,6 +274,38 @@ final class InteropTests: XCTestCase {
         XCTAssertFalse(DeviceEnrollment.shares(sharing: true, enrolled: consented, joined: managed))
     }
 
+    /// Consent is for the exact endpoint the Mac connects to: another path or query on the same host and
+    /// port may reach another pool behind a shared ingress, so it inherits no enrollment.
+    func testDeviceEnrollmentIsScopedToTheExactPoolEndpoint() throws {
+        let enrolled = try XCTUnwrap(PoolAddress.parse("wss://pools.example/a?pool=1"))
+        func shares(_ joined: String) throws -> Bool {
+            DeviceEnrollment.shares(sharing: true, enrolled: enrolled, joined: try XCTUnwrap(PoolAddress.parse(joined)))
+        }
+        XCTAssertTrue(try shares("wss://pools.example/a?pool=1"))
+        XCTAssertTrue(try shares("WSS://Pools.Example:443/a?pool=1"), "scheme and host case and the default port don't matter")
+        XCTAssertFalse(try shares("wss://pools.example/a?pool=2"))
+        XCTAssertFalse(try shares("wss://pools.example/a"))
+        XCTAssertFalse(try shares("wss://pools.example/a?"))
+        XCTAssertFalse(try shares("wss://pools.example/a/?pool=1"))
+        XCTAssertFalse(try shares("wss://pools.example/A?pool=1"))
+        XCTAssertFalse(try shares("wss://pools.example/b?pool=1"))
+        XCTAssertFalse(try shares("wss://pools.example:8443/a?pool=1"))
+        XCTAssertFalse(try shares("wss://pools.example/a%3Fpool=1"))
+        // An empty path is sent as "/".
+        let root = try XCTUnwrap(PoolAddress.parse("wss://pools.example"))
+        XCTAssertTrue(DeviceEnrollment.same(root, try XCTUnwrap(URL(string: "wss://pools.example/"))))
+        XCTAssertFalse(DeviceEnrollment.same(root, try XCTUnwrap(URL(string: "wss://pools.example//"))))
+
+        // Joining another endpoint on the same host needs fresh consent.
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent("antseed-enroll-\(UUID().uuidString)", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let other = try XCTUnwrap(PoolAddress.parse("wss://pools.example/a?pool=2"))
+        XCTAssertEqual(try DeviceEnrollment.enroll(other, enrolled: enrolled, sharing: true, consent: false, in: directory), enrolled)
+        XCTAssertNil(DeviceEnrollment.saved(in: directory))
+        XCTAssertEqual(try DeviceEnrollment.enroll(other, enrolled: enrolled, sharing: true, consent: true, in: directory), other)
+        XCTAssertEqual(DeviceEnrollment.saved(in: directory), other)
+    }
+
     func testAttestationCarriesOnlyAKnownWitness() throws {
         let report = Protection.Report(identity: .init(teamId: nil, signingId: nil, cdhash: nil, hardenedRuntime: false), sip: true, debuggerDenied: false, keyAppBound: false)
         let known = EngineWitness.Known(witness: String(repeating: "01", count: 32), path: "qwen3_5-2b/metal/tp1/mlx-q4g64/text",
