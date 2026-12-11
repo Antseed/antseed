@@ -1481,8 +1481,10 @@ export class BuyerPaymentManager {
     for (const [key, job] of this._videoJobs) {
       if (job.context.sellerPeerId === sellerPeerId && !job.oneOffChannelId) this._videoJobs.delete(key);
     }
+    // A data call's price is per request, not per channel: keep its billing so an answer that
+    // lands after its channel was replaced is still priced and checked as a data call.
     for (const [requestId, entry] of this._requestBillingEntries) {
-      if (entry.context.sellerPeerId === sellerPeerId && !entry.oneOffChannelId) {
+      if (entry.context.sellerPeerId === sellerPeerId && !entry.oneOffChannelId && entry.requestFacts?.kind !== 'data') {
         this.clearRequestBilling(requestId);
       }
     }
