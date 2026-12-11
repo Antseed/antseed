@@ -585,7 +585,9 @@ workers serve requests it never pays for.
   puts the credit still owed in its close authorization too: the seller keeps
   that auth (and keeps it across a restart, even once the channel settled up
   to it) and closes or tops up with it, and the contract pays the tail from
-  what the channel holds. What it can credit is the signed amount less
+  what the channel holds. A pool that closed without it can still be made to
+  pay it: anyone holding the auth may submit it with `attributeHeld` during
+  the claim window after the channel ends (see the contract section). What it can credit is the signed amount less
   every cost counted before, so a tail never adds up to more than the auth
   signs. If the pool already settled the headroom, the contract pays the
   worker from what that settlement held for a later tail (see the contract
@@ -639,13 +641,29 @@ workers serve requests it never pays for.
   settled yet. Once the chain shows a channel ended (settled or timed out,
   not merely a close requested), the worker reads its credit there one last
   time: a pool that credited it less than the most the buyer's payments
-  attributed to it settled an older payment and closed without the newer one,
-  so the rest went to its remainder recipient. The worker logs that, with the
-  amount; nothing on-chain can recover it. When the read fails, the worker refuses the request with a
-  retryable error rather than count attribution the pool may never pay. A
-  pool address with no contract (a seller paying workers from its own
-  address) has no credit on-chain to read, so there the signed attribution
-  stands.
+  attributed to it settled an older payment and closed without the newer one.
+  The worker logs that, with the amount. While the channel still holds
+  unattributed proceeds and its claim window is open (`heldReleaseAt`), it
+  adds that the credit can still be claimed with the buyer's signed payment
+  until then (`attributeHeld`, which anyone may submit; the pool's seller node
+  submits the latest auth it holds); the worker sends no transaction itself.
+  Past the window the rest went to the remainder recipient. When the read
+  fails, the worker refuses the request with a retryable error rather than
+  count attribution the pool may never pay. A pool address with no contract
+  (a seller paying workers from its own address) has no credit on-chain to
+  read, so there the signed attribution stands.
+- **Pool code checked.** A worker reads the runtime code at the pool address
+  (`eth_getCode`) and compares its keccak-256 with the genuine
+  AntseedColonyPool's hash for its chain. The hashes are published per network
+  in `packages/contracts/deployments/colony-pool-code-hashes.json` (checked
+  against the build by `forge test`) and generated into
+  `COLONY_POOL_RUNTIME_CODE_HASHES` in `@antseed/node` and
+  `GeneratedContractAddresses.colonyPoolCodeHashes` in the Mac app. The pool's
+  only immutable is the registry, so each network has one hash. A match is a
+  verified pool; no code is the no-contract setup above; anything else is an
+  unverified pool, which the worker names (the Mac app shows **Unverified
+  pool**) but still serves: a pool contract built after the worker is not
+  necessarily a bad one.
 
 ## Hardened Macs
 
@@ -697,7 +715,9 @@ protections macOS gives a signed app, and reports them in an attestation:
 - **Secure Enclave keys bound to the app.** The decryption and attestation keys
   are created in the Secure Enclave and can't be exported. Their handles are
   stored in the data-protection keychain under the app's access group, so only
-  apps signed by that team with that identifier can use them. A build without
+  apps signed by that team with that identifier can use them. The worker's
+  address key (the one its earnings are credited to, which also signs payout
+  links) is kept in the same keychain, not in `keys.json`. A build without
   that entitlement keeps the handles in a file and reports
   `keyAppBound: false`.
 
@@ -924,15 +944,31 @@ pause of its own, `AntseedChannels` has one):
    at `net / delta` per unit, then from what the channel holds, oldest first,
    each part at the net per unit it settled at.
 6. This settlement's own unattributed part (and its net) is held for later
-   tails while the channel is active; rounding with no unattributed part left
-   goes to the remainder at once. `close` gives what the channel still holds
-   to the owner-set `remainderRecipient`, and once a channel is no longer
-   active (its buyer timed it out and withdrew) anyone can with
-   `releaseHeld(channelId)` (`releaseHeldFrom(channelsContract, channelId)` for
-   a Channels contract the registry has since replaced). The pool's seller
-   node does this itself when it finds one of its channels ended on-chain
-   without a `close`, against the Channels contract the channel was reserved
-   on. `heldUnattributed(channelId)` reads it
+   tails; rounding with no unattributed part left goes to the remainder at
+   once. What a channel holds stays claimable by a buyer-signed tail while
+   the channel is open and for `HELD_CLAIM_WINDOW` (7 days) after it ends:
+   anyone holding a SpendingAuth the buyer signed on the channel can submit
+   it with `attributeHeld(channelId, cumulativeAmount, metadata, buyerSig)`
+   (`attributeHeldFrom(channelsContract, …)` for a Channels contract the
+   registry has since replaced). The contract checks the buyer's signature
+   itself and pays the tail only from what the channel holds, so the auth's
+   amount need not be settleable; it reverts `NothingToClaim` when the tail
+   pays nothing more. This covers an operator that settled an older auth or
+   closed without passing the latest tail on, and a channel at the reserve
+   ceiling, where no auth can advance. `close` starts that window
+   (`HeldReleaseScheduled`); for a channel that ended otherwise (its buyer
+   timed it out and withdrew) the first `releaseHeld(channelId)`
+   (`releaseHeldFrom(channelsContract, channelId)` for a replaced Channels
+   contract) starts it. Once it has passed, `releaseHeld` (callable by
+   anyone) gives what is left to the owner-set `remainderRecipient`; until
+   then it reverts `HeldStillClaimable(releaseAt)`. `heldReleaseAt(channelId)`
+   reads when (0 while the channel is open or its end was not seen yet). The
+   pool's seller node handles every channel it stops tracking, closed by
+   itself or ended otherwise: it submits the buyer's latest auth it holds with
+   `attributeHeld` when that pays a worker more than the settlement did,
+   starts the window if needed, and releases once it has passed, retrying at
+   the release time (kept across restarts), against the Channels contract the
+   channel was reserved on. `heldUnattributed(channelId)` reads it
    (`heldUnattributedFrom(channelsContract, channelId)` for a replaced
    Channels contract), and `totalUsdcHeld` keeps it out of `sweepOrphanUsdc`.
    A channel holds from at most `MAX_HELD_CHUNKS` (16) reward epochs at a

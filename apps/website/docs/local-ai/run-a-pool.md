@@ -25,7 +25,9 @@ Then, as the contract's owner:
 - `registerAgent(agentURI)` mints the pool its own ERC-8004 agent, and `registerSeller(agentId)` binds it. ANTS staked for that agent makes the pool eligible for channels and emissions.
 - While ANTS transfers are still closed, the token lets only addresses its owner whitelists send ANTS, and that includes your pool. Emissions still reach the pool and every worker's share, and your fee's share, is recorded there. Claims of them wait until transfers open (or the pool is whitelisted) and fail with `AntsNotTransferableYet` until then; `antsTransferable()` tells you which. USDC is never affected.
 - `setOperatorFee(feeBps, recipient)` sets your fee (10% by default, 20% at most), taken after the 2% protocol fee.
-- `setRemainderRecipient(recipient)` names who receives the part of a settlement no worker is attributed (requests no worker answered, and rounding).
+- `setRemainderRecipient(recipient)` names who receives the part of a settlement no worker is attributed (requests no worker answered, and rounding). A settlement's unattributed part is first held for the channel, so a buyer can still name the worker of an answer its signed headroom covered: anyone holding the buyer's signed authorization can pay a worker from it with `attributeHeld` while the channel is open and for 7 days after it ends. Your seller node submits the latest authorization it holds there, then gives what is left to the remainder recipient with `releaseHeld` once those 7 days have passed.
+
+Workers compare the pool contract's code with the genuine Antseed Colony pool's published for the network, and show a contract built from other code as an **Unverified pool** (they keep serving it).
 
 Point your seller at the contract with `payments.sellerContract.address` in [Seller configuration](/docs/provide/config#payment-settings), so buyers pay the pool and check that your seller operates it.
 

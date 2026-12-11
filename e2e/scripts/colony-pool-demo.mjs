@@ -561,7 +561,7 @@ async function main() {
   const channelIds = new Set(BUYERS.map((b) => b.channelId.toLowerCase()));
   const credits = (await pool.queryFilter(pool.filters.UsdcCredited(), fromBlock + 1))
     .filter((e) => channelIds.has(e.args.channelId.toLowerCase()));
-  // What no worker was attributed is held for later tails until the channel closes.
+  // What no worker was attributed is held for later tails until 7 days after the channel ends.
   let held = 0n;
   for (const buyer of BUYERS) held += (await pool.heldUnattributed(buyer.channelId)).net;
   for (const event of credits) {
