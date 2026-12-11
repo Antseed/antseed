@@ -265,7 +265,7 @@ final class RewardsTests: XCTestCase {
         var config = WorkerConfig()
         config.rpcURLs = [rpc]
         config.dataDirectory = directory
-        let keys = try WorkerKeys.loadOrCreate(in: directory, keychain: nil)
+        let keys = try WorkerKeys.loadOrCreate(in: directory, keychain: nil, signed: false)
         let pool = pool
         let payouts = WorkerPayoutController(config: config, keys: keys, log: { _ in }, session: session())
         let api = ColonyPayAPI(config: config, payouts: payouts, workerAddress: keys.ethereum.address, pool: { pool }, chainId: { 31337 }, channels: { nil })
@@ -356,6 +356,45 @@ final class RewardsTests: XCTestCase {
         XCTAssertEqual(early.antsEpochs, [])
     }
 
+    /// Clocks each within bounds whose total is not: the ANTS read is refused before any epoch list is
+    /// built or any per-epoch view is read, and the page keeps the USDC claimable with the ANTS error.
+    @MainActor
+    func testRefusesALedgerWhoseCombinedEpochsAreTooManyAndKeepsTheUSDC() async throws {
+        let wallet = wallet
+        let current = "0x6000000000000000000000000000000000000006"
+        let sources = (1...3).map { "0x" + String(repeating: "0", count: 39) + String($0 + 6) }
+        StubPoolRPC.on("registry()") { _ in StubPoolRPC.word(address: wallet) }
+        StubPoolRPC.on("emissions()") { _ in StubPoolRPC.word(address: current) }
+        StubPoolRPC.on("emissionsSourceCount()") { _ in StubPoolRPC.word(UInt64(sources.count)) }
+        StubPoolRPC.on("emissionsSourceAt(uint256)") { arguments in StubPoolRPC.word(address: sources[Int(RewardsTests.epoch(arguments))]) }
+        StubPoolRPC.on("currentEpoch()") { _ in StubPoolRPC.word(UInt64(Chain.maxRewardEpochs / 2)) }
+        StubPoolRPC.on("usdcBalance(address)") { _ in StubPoolRPC.word(1_500_000) }
+        listed([])
+        var weightReads = 0
+        StubPoolRPC.on("epochWeight(address,uint256,address)") { _ in weightReads += 1; return StubPoolRPC.word(0) }
+
+        do {
+            _ = try await chain().colonyRewards(pool: pool, account: wallet)
+            XCTFail("a ledger past the combined budget must be refused")
+        } catch {
+            XCTAssertTrue(error.localizedDescription.contains("more than \(Chain.maxLedgerPairs) epochs"), error.localizedDescription)
+        }
+        XCTAssertEqual(weightReads, 0, "no per-epoch read was made")
+
+        let api = try colonyAPI(in: try temporaryDirectory())
+        let read = try await state(api)
+        let claim = try XCTUnwrap(read["claim"] as? [String: Any])
+        XCTAssertEqual(claim["usdc"] as? String, "1500000")
+        XCTAssertTrue((claim["antsError"] as? String)?.contains("more than \(Chain.maxLedgerPairs) epochs") == true)
+        XCTAssertEqual(weightReads, 0)
+
+        // The same clocks on fewer contracts fit.
+        StubPoolRPC.on("emissionsSourceCount()") { _ in StubPoolRPC.word(0) }
+        XCTAssertNoThrow(try Chain.ledgerBudget(sources: 1, pairs: Chain.maxRewardEpochs / 2))
+        _ = try await chain().colonyRewards(pool: pool, account: wallet)
+        XCTAssertEqual(weightReads, Chain.maxRewardEpochs / 2)
+    }
+
     /// The payments page gets every epoch with the emissions contract it is pulled from.
     func testThePaymentsPageGetsEachEpochWithItsSource() {
         let current = "0x6000000000000000000000000000000000000006"
@@ -423,7 +462,7 @@ final class RewardsTests: XCTestCase {
         var config = WorkerConfig()
         config.rpcURLs = [rpc]
         config.dataDirectory = directory
-        let keys = try WorkerKeys.loadOrCreate(in: directory, keychain: nil)
+        let keys = try WorkerKeys.loadOrCreate(in: directory, keychain: nil, signed: false)
         let payouts = WorkerPayoutController(config: config, keys: keys, log: { _ in }, session: session())
         // A directory where the link file goes: the save fails.
         let file = directory.appendingPathComponent("payout-link.json")
@@ -450,7 +489,7 @@ final class RewardsTests: XCTestCase {
         var config = WorkerConfig()
         config.rpcURLs = [rpc]
         config.dataDirectory = directory
-        let keys = try WorkerKeys.loadOrCreate(in: directory, keychain: nil)
+        let keys = try WorkerKeys.loadOrCreate(in: directory, keychain: nil, signed: false)
         let pool = pool
         let payouts = WorkerPayoutController(config: config, keys: keys, log: { _ in }, session: session())
         return ColonyPayAPI(config: config, payouts: payouts, workerAddress: keys.ethereum.address, pool: { pool }, chainId: { 31337 }, channels: { nil })

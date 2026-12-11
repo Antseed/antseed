@@ -109,6 +109,17 @@ enum WorkerPayment {
         return !secp256k1HalfOrder.lexicographicallyPrecedes(s)
     }
 
+    /// Which Channels contract a pool's credit figures are for, against `channels` (the one a payment was
+    /// checked on, or the one saved with a channel's close): the pool keys credit by the contract its
+    /// registry names (`settles`, nil when that couldn't be read), so only figures for the same one say
+    /// what the channel was credited.
+    enum CreditScope: Equatable { case same, other, unknown }
+
+    static func creditScope(_ settles: String?, channels: String) -> CreditScope {
+        guard let settles else { return .unknown }
+        return settles.lowercased() == channels.lowercased() ? .same : .other
+    }
+
     /// What to log once a channel this worker served ended and the pool credited it `credited` of the
     /// `trusted` its buyer's payments attributed to it; nil when nothing is short. From what the
     /// channel still holds unattributed (`held`) the pool's seller can still pay this worker

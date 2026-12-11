@@ -100,17 +100,12 @@ extension Chain {
     /// registry changes show).
     struct RewardsContext: Sendable {
         let emissions: String
-        /// The current emissions contract's finished epochs.
-        let epochs: [Int]
         /// "latest", or the 0x-hex block number every read of the refresh is made at.
         var block = "latest"
-        /// The current epoch of every emissions contract the pool settled under or lists (lowercase), the
-        /// registry's current one included: each contract's finished epochs can pay the pool.
-        var clocks: [String: Int] = [:]
         /// The ANTS ledger's (emissions contract, epoch) pairs (`ledgerEpochs`): every epoch ended on each
-        /// emissions contract the pool settled under (`emissionsSourceAt`) or lists. An epoch a contract
-        /// funded stays owed after its pull unlists it.
-        var ended: [SourceEpoch] = []
+        /// emissions contract the pool settled under (`emissionsSourceAt`) or lists, the registry's current
+        /// one included. An epoch a contract funded stays owed after its pull unlists it.
+        let ended: [SourceEpoch]
         /// The pool's own list (`unpulledEpochAt`), current and earlier emissions contracts alike.
         var pulls: [SourceEpoch] = []
         /// The pool's `antsTransferable()`.
@@ -137,8 +132,7 @@ extension Chain {
         if feeBps > 0 { feeRecipient = try await address(of: pool, "operatorFeeRecipient()", block: block) }
         let remainder = try await remainderRead
         return RewardsContext(
-            emissions: emissions, epochs: Array(0..<current), block: block, clocks: clocks,
-            ended: Self.ledgerEpochs(clocks), pulls: pulls, antsTransferable: transferable,
+            emissions: emissions, block: block, ended: Self.ledgerEpochs(clocks), pulls: pulls, antsTransferable: transferable,
             operatorFeeRecipient: feeRecipient, remainderRecipient: remainder
         )
     }
@@ -164,7 +158,8 @@ extension Chain {
 
     /// The pool's weighted epochs not pulled yet (`unpulledEpochCount`, `unpulledEpochAt`) that have ended
     /// on their emissions contract, so they can be pulled now; and the current epoch of every emissions
-    /// contract the pool settled under or lists, by lowercase address.
+    /// contract the pool settled under or lists, by lowercase address. Every clock is the pool's to
+    /// choose, so their total is bounded too (`ledgerBudget`) before the next one is read.
     private func unpulledPulls(pool: String, emissions: String, current: Int, block: String) async throws -> ([SourceEpoch], [String: Int]) {
         async let sourcesRead = emissionsSources(pool: pool, block: block)
         let countAnswer = try await ethCall(to: pool, data: Self.selector("unpulledEpochCount()"), block: block)
@@ -185,10 +180,29 @@ extension Chain {
         }
         // Each earlier emissions contract keeps its own clock: an epoch is pullable once it ended there.
         var currents = [emissions: current]
-        for source in Set(try await sourcesRead + listed.map(\.source)) where currents[source] == nil {
-            currents[source] = try await epochCount(of: source, block: block)
+        let sources = Set(try await sourcesRead + listed.map(\.source)).subtracting([emissions])
+        try Self.ledgerBudget(sources: sources.count + 1, pairs: current)
+        var pairs = current
+        for source in sources {
+            let clock = try await epochCount(of: source, block: block)
+            pairs += clock
+            try Self.ledgerBudget(sources: sources.count + 1, pairs: pairs)
+            currents[source] = clock
         }
         return (Array(Set(listed.filter { $0.epoch < currents[$0.source]! })).sorted(), currents)
+    }
+
+    /// Most (emissions contract, epoch) pairs a pool's ANTS ledger may span across all its emissions
+    /// contracts, each contract counting one more for its clock read: each pair is read once for each of
+    /// the at most two accounts a refresh reads (the payout wallet and this Mac's own key). Weekly epochs
+    /// would take a century to reach it on one contract.
+    static let maxLedgerPairs = 5_000
+
+    /// Throws once `sources` emissions contracts with `pairs` finished epochs among them are more than
+    /// `maxLedgerPairs`: refused before any epoch list is built or another clock is read.
+    static func ledgerBudget(sources: Int, pairs: Int) throws {
+        guard sources + pairs > maxLedgerPairs else { return }
+        throw Failure.rpc("The pool's ANTS ledger spans more than \(maxLedgerPairs) epochs across its \(sources) emissions contracts, more than this app reads")
     }
 
     /// Every emissions contract the pool settled under (`emissionsSourceCount`, `emissionsSourceAt`), lowercase.
@@ -219,9 +233,8 @@ extension Chain {
         if let context { resolved = context } else { resolved = try await rewardsContext(pool: pool) }
         let emissions = resolved.emissions
         let block = resolved.block
-        let clocks = resolved.clocks.isEmpty ? [emissions: resolved.epochs.count] : resolved.clocks
         // Every epoch ended on each emissions contract the pool settled under, funded or still to pull.
-        let epochs = Array(Set(Self.ledgerEpochs(clocks) + resolved.ended + resolved.pulls)).sorted()
+        let epochs = Array(Set(resolved.ended + resolved.pulls)).sorted()
         let account = try Self.addressWord(account)
         let epochWeight = Self.selector("epochWeight(address,uint256,address)")
         let pendingAnts = Self.selector("pendingAnts(address,address,uint256[])")
@@ -253,7 +266,7 @@ extension Chain {
         let weightedSet = Set(weighted)
         let earnedPulls = resolved.pulls.filter(weightedSet.contains)
         var outrightPulls = takesFee ? resolved.pulls : []
-        if takesFee || takesRemainder { outrightPulls += Self.ledgerEpochs(clocks) }
+        if takesFee || takesRemainder { outrightPulls += resolved.ended }
         // Only a pull the emissions contract would pay the pool for is worth making: one read of its
         // reward per pull answers that for both the earned and the outright ones. A reward that can't be
         // read (a short answer) keeps its pull, so the pull says why rather than its ANTS go missing.

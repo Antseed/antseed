@@ -29,8 +29,12 @@ struct WorkerConfig {
     var name = "Mac"
     /// Send this Mac's serial number and hardware UUID in its attestation, so a pool that manages it through
     /// MDM can verify it with Apple: `--device-verification on`, or the `DeviceVerification` managed
-    /// preference an MDM profile sets for `com.antseed.colony`. Off by default.
+    /// preference an MDM profile sets for `com.antseed.colony`. Off by default. Only the pool the Mac is
+    /// enrolled with gets them (DeviceEnrollment).
     var shareDeviceIdentity = UserDefaults.standard.bool(forKey: "DeviceVerification")
+    /// `--device-verification on` was given: the owner's consent for the pool joined at this launch,
+    /// which becomes the enrolled one.
+    var deviceVerificationConsent = false
     /// Append activity lines here.
     var logFile: URL?
     /// Sign a payout link for this wallet once joined (a Mac with no one at the
@@ -81,7 +85,9 @@ struct WorkerConfig {
             case "--log": config.logFile = URL(fileURLWithPath: value)
             case "--link-payout": config.linkPayoutTo = value
             case "--local-port": config.localPort = UInt16(value)
-            case "--device-verification": config.shareDeviceIdentity = ["on", "true", "1", "yes"].contains(value.lowercased())
+            case "--device-verification":
+                config.shareDeviceIdentity = ["on", "true", "1", "yes"].contains(value.lowercased())
+                config.deviceVerificationConsent = config.shareDeviceIdentity
             default: break
             }
         }
@@ -124,6 +130,52 @@ enum PoolAddress {
     }
 }
 
+/// The pool a Mac enrolled for Apple device verification shares its serial number and hardware UUID
+/// with, kept in the data directory. With device verification on, the first pool joined is enrolled
+/// (or the one joined at a launch with `--device-verification on`); any other pool gets no identifier
+/// until the owner shares them with that pool (`WorkerController.shareDeviceIdentityWithPool`).
+enum DeviceEnrollment {
+    static let fileName = "device-verification-pool"
+
+    static func saved(in directory: URL) -> URL? {
+        guard let text = try? String(contentsOf: directory.appendingPathComponent(fileName), encoding: .utf8) else { return nil }
+        return PoolAddress.parse(text)
+    }
+
+    static func save(_ url: URL, in directory: URL) throws {
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        try Data(url.absoluteString.utf8).write(to: directory.appendingPathComponent(fileName), options: .atomic)
+    }
+
+    /// The enrolled pool once `pool` is joined, saved before it is used: `pool` itself when verification
+    /// is on and the owner consented to it (`consent`) or no pool is enrolled yet, else `enrolled`.
+    static func enroll(_ pool: URL?, enrolled: URL?, sharing: Bool, consent: Bool, in directory: URL) throws -> URL? {
+        guard sharing, let pool, consent || enrolled == nil else { return enrolled }
+        if let enrolled, same(enrolled, pool) { return enrolled }
+        try save(pool, in: directory)
+        return pool
+    }
+
+    /// Whether `a` and `b` are the same pool endpoint: scheme, host, port and path, ignoring case and a
+    /// trailing slash.
+    static func same(_ a: URL, _ b: URL) -> Bool {
+        func key(_ url: URL) -> String {
+            let scheme = url.scheme?.lowercased() ?? ""
+            let port = url.port ?? (scheme == "wss" ? 443 : 80)
+            var path = url.path
+            while path.hasSuffix("/") { path.removeLast() }
+            return "\(scheme)://\(url.host?.lowercased() ?? ""):\(port)\(path)"
+        }
+        return key(a) == key(b)
+    }
+
+    /// The identifiers go to the joined pool only when device verification is on and it is the enrolled one.
+    static func shares(sharing: Bool, enrolled: URL?, joined: URL?) -> Bool {
+        guard sharing, let enrolled, let joined else { return false }
+        return same(enrolled, joined)
+    }
+}
+
 /// The owner's sharing switch, kept in the data directory: a Mac switched to Paused stays paused
 /// across launches (at login, say) until its owner switches sharing back on.
 enum SharingSetting {
@@ -152,10 +204,10 @@ enum SharingSetting {
 /// Enclave: they never leave it, and their handles are kept in the same
 /// keychain, so only this signed app can use them.
 ///
-/// Builds without that entitlement (development) can't use the keychain: they
-/// keep the address key and the handles in the 0600 key file instead, and
-/// attest `keyAppBound: false`. A signed build refuses a key file that holds
-/// the address key itself.
+/// Unsigned development builds can't use the keychain: they keep the address
+/// key and the handles in the 0600 key file instead, and attest
+/// `keyAppBound: false`. A signed build never does: it refuses a key file that
+/// holds the address key itself, and stops when its keychain can't be used.
 struct WorkerKeys {
     let ethereum: EthereumKey
     let encryption: DecryptionKey
@@ -174,21 +226,28 @@ struct WorkerKeys {
         case damaged(URL, String)
         /// The key file names a keychain item that can't be used.
         case keychain(URL, String)
+        /// A signed build whose keychain can't be used (the probe's status).
+        case keychainUnavailable(URL, OSStatus)
         var errorDescription: String? {
             switch self {
             case .damaged(let url, let reason):
                 "\(url.path) \(reason). It holds this Mac's worker identity (the address its earnings are credited to), so it was left untouched. Restore it from a backup, or move it aside to start over as a new worker."
             case .keychain(let url, let reason):
                 "This Mac's worker identity (the address its earnings are credited to) is kept in the app's keychain, as \(url.path) records, but \(reason). The file and the keychain were left untouched. Run the signed Antseed Colony app, or move the file aside to start over as a new worker."
+            case .keychainUnavailable(let url, let status):
+                "Antseed Colony can't use its keychain (error \(status)), where it keeps this Mac's worker identity (the address its earnings are credited to), so it stopped without creating or changing that identity in \(url.deletingLastPathComponent().path). Log out of this Mac and back in (or restart it) so your login keychain unlocks, then open Antseed Colony again. If it keeps happening, delete the app and install it again from Antseed-Colony.dmg: a modified app loses its keychain access."
             }
         }
     }
 
     /// `keychain`: where the address key and the encryption and attestation key handles go, rather
-    /// than the key file; nil without one (development builds). Tests pass nil or a stand-in, so they
-    /// never touch the app's keychain (not even to probe it).
-    static func loadOrCreate(in directory: URL, keychain: KeyStore? = Keychain.app) throws -> WorkerKeys {
+    /// than the key file; nil without one. Only an unsigned development build goes on without it: a
+    /// `signed` build (one with a team ID) stops first, `probeStatus` saying why, so a keychain that is
+    /// locked or not provisioned never puts its identity in a file. Tests pass nil or a stand-in, so
+    /// they never touch the app's keychain (not even to probe it).
+    static func loadOrCreate(in directory: URL, keychain: KeyStore?, signed: Bool, probeStatus: OSStatus = errSecSuccess) throws -> WorkerKeys {
         let url = directory.appendingPathComponent("keys.json")
+        guard keychain != nil || !signed else { throw LoadError.keychainUnavailable(url, probeStatus) }
         let fm = FileManager.default
         try fm.createDirectory(at: directory, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
         // New keys only on a first launch: a file that exists but can't be read
@@ -307,7 +366,8 @@ protocol KeyStore {
 struct Keychain: KeyStore {
     private static let service = "com.antseed.macworker.keys"
 
-    /// This app's keychain, or nil when the app lacks the entitlement (development builds).
+    /// This app's keychain, or nil when it can't be used: the app lacks the entitlement (development
+    /// builds), or the keychain is locked or not provisioned (`probeStatus` says which).
     static var app: KeyStore? { available ? Keychain() : nil }
 
     private static func query(_ account: String) -> [String: Any] {
@@ -319,15 +379,19 @@ struct Keychain: KeyStore {
         ]
     }
 
-    /// False when the app lacks the entitlement (development builds). Lookups
-    /// succeed without it, so this probes with a write.
-    static let available: Bool = {
+    /// What a test write to the keychain answered. Lookups succeed without the
+    /// entitlement, so this probes with a write.
+    static let probeStatus: OSStatus = {
         var probe = query("probe")
         probe[kSecValueData as String] = Data()
         let status = SecItemAdd(probe as CFDictionary, nil)
         SecItemDelete(query("probe") as CFDictionary)
-        return status == errSecSuccess || status == errSecDuplicateItem
+        return status
     }()
+
+    /// Whether the probe could write: false without the entitlement (development builds), and when
+    /// the keychain is locked or not provisioned.
+    static var available: Bool { probeStatus == errSecSuccess || probeStatus == errSecDuplicateItem }
 
     func load(_ account: String) throws -> Data? {
         var q = Self.query(account)

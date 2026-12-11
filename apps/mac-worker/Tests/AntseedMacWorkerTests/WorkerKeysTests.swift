@@ -18,7 +18,7 @@ final class WorkerKeysTests: XCTestCase {
     }
 
     /// File-only: a test stays in its temporary directory and never reaches the app's keychain.
-    private func load(_ keychain: KeyStore? = nil) throws -> WorkerKeys { try WorkerKeys.loadOrCreate(in: directory, keychain: keychain) }
+    private func load(_ keychain: KeyStore? = nil) throws -> WorkerKeys { try WorkerKeys.loadOrCreate(in: directory, keychain: keychain, signed: false) }
 
     private var keyFile: URL { directory.appendingPathComponent("keys.json") }
 
@@ -53,6 +53,35 @@ final class WorkerKeysTests: XCTestCase {
         XCTAssertThrowsError(try load())
         try FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: url.path)
         XCTAssertEqual(try Data(contentsOf: url), contents)
+    }
+
+    /// A signed build whose keychain can't be used stops before touching the data directory: it never
+    /// writes its address key to a file, on a first launch or a later one.
+    func testASignedBuildWithoutItsKeychainStopsWithoutWritingAKey() throws {
+        XCTAssertThrowsError(try WorkerKeys.loadOrCreate(in: directory, keychain: nil, signed: true, probeStatus: errSecInteractionNotAllowed)) { error in
+            guard case WorkerKeys.LoadError.keychainUnavailable(_, let status) = error else { return XCTFail("\(error)") }
+            XCTAssertEqual(status, errSecInteractionNotAllowed)
+            XCTAssertTrue(error.localizedDescription.contains("without creating or changing that identity"))
+            XCTAssertTrue(error.localizedDescription.contains("open Antseed Colony again"), "it says how to recover")
+        }
+        XCTAssertFalse(FileManager.default.fileExists(atPath: keyFile.path))
+        XCTAssertEqual(try FileManager.default.contentsOfDirectory(atPath: directory.path), [])
+
+        // A signed build's existing identity stays as it was too.
+        let keychain = MemoryKeychain()
+        let first = try WorkerKeys.loadOrCreate(in: directory, keychain: keychain, signed: true)
+        let saved = try Data(contentsOf: keyFile)
+        XCTAssertThrowsError(try WorkerKeys.loadOrCreate(in: directory, keychain: nil, signed: true, probeStatus: errSecNotAvailable))
+        XCTAssertEqual(try Data(contentsOf: keyFile), saved)
+        XCTAssertNil(try storedFields()["ethereum"], "the address key is only in the keychain")
+        XCTAssertEqual(try WorkerKeys.loadOrCreate(in: directory, keychain: keychain, signed: true).ethereum.address, first.ethereum.address)
+    }
+
+    /// Only an unsigned development build keeps its address key in the key file.
+    func testOnlyAnUnsignedBuildKeepsItsKeyInTheFile() throws {
+        let keys = try WorkerKeys.loadOrCreate(in: directory, keychain: nil, signed: false, probeStatus: errSecMissingEntitlement)
+        XCTAssertFalse(keys.appBound)
+        XCTAssertNotNil(try storedFields()["ethereum"])
     }
 
     func testFirstLaunchCreatesAndKeepsTheIdentity() throws {
@@ -141,7 +170,7 @@ final class WorkerKeysTests: XCTestCase {
         let keychain = MemoryKeychain()
         let first = try load(keychain)
         let other = directory.appendingPathComponent("other", isDirectory: true)
-        let second = try WorkerKeys.loadOrCreate(in: other, keychain: keychain)
+        let second = try WorkerKeys.loadOrCreate(in: other, keychain: keychain, signed: false)
         XCTAssertNotEqual(first.ethereum.address, second.ethereum.address)
     }
 }

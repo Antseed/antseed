@@ -97,6 +97,9 @@ final class WorkerController: ObservableObject {
     lazy var poolCode = PoolCodeCheck(pool: $poolSeller, rpcURLs: config.rpcURLs)
     /// The pool this Mac joins; nil until the owner enters one.
     @Published private(set) var poolURL: URL?
+    /// The pool this Mac shares its serial number and hardware UUID with (DeviceEnrollment); nil until one is enrolled.
+    @Published private(set) var deviceVerificationPool: URL?
+
     /// The service this Mac sells and its checkpoint; nil until the owner picks one.
     @Published private(set) var choice: ModelChoice?
     /// Why the chosen model failed to load (download or engine start), shown again once the pool's
@@ -180,7 +183,7 @@ final class WorkerController: ObservableObject {
         return try await Chain(rpcURLs: self.config.rpcURLs, timeout: 2)
             .channelState(channel: channel, buyer: close.buyer, pool: close.pool, channels: close.channels).ended
     }, finalCheck: { [weak self] channel, trusted, close in
-        await self?.checkClosedChannel(channel, trusted: trusted, pool: close.pool) ?? false
+        await self?.checkClosedChannel(channel, trusted: trusted, close: close) ?? false
     })
     /// On-chain channel checks (when an RPC is set), each read bounded so a slow RPC can't hold a request.
     /// Its verdicts are for `verdictsSeller` only: a challenge naming another pool seller starts a fresh one,
@@ -235,10 +238,13 @@ final class WorkerController: ObservableObject {
         self.poolURL = config.poolURL
         self.choice = config.choice
         self.sharing = SharingSetting.saved(in: config.dataDirectory)
-        let keys = try WorkerKeys.loadOrCreate(in: config.dataDirectory)
-        self.keys = keys
+        self.deviceVerificationPool = DeviceEnrollment.saved(in: config.dataDirectory)
+        // The signing identity decides where the keys may live, so it is read before any key is.
         let identity = Protection.codeIdentity()
         self.identity = identity
+        let keys = try WorkerKeys.loadOrCreate(in: config.dataDirectory, keychain: Keychain.app,
+                                               signed: identity.teamId != nil, probeStatus: Keychain.probeStatus)
+        self.keys = keys
         // Signed builds refuse debuggers for the life of the process; development builds stay debuggable.
         let denied = identity.teamId != nil && Protection.denyDebuggers()
         self.debuggerDenied = denied
@@ -247,6 +253,8 @@ final class WorkerController: ObservableObject {
         var localAPI = LocalAPISettings.load(in: config.dataDirectory)
         if let port = config.localPort { localAPI.port = port }
         self.localAPI = localAPI
+        // `--device-verification on` consents for the pool joined at this launch.
+        enrollDevice(config.poolURL, consent: config.deviceVerificationConsent)
     }
 
     /// Whether the engine serving now is protected like the app (`Protection.Report.engineConfidential`):
@@ -427,9 +435,38 @@ final class WorkerController: ObservableObject {
         return [choice.service: checkpoint]
     }
 
-    /// The Mac's serial number and hardware UUID, only once it is enrolled for Apple device verification.
+    /// The Mac's serial number and hardware UUID, only once it is enrolled for Apple device verification,
+    /// and only to the pool it enrolled with (DeviceEnrollment).
     private var attestedDevice: (serial: String?, udid: String?)? {
-        config.shareDeviceIdentity ? Protection.device : nil
+        DeviceEnrollment.shares(sharing: config.shareDeviceIdentity, enrolled: deviceVerificationPool, joined: poolURL) ? Protection.device : nil
+    }
+
+    /// Device verification is on, but the pool joined now isn't the enrolled one: it gets no identifier
+    /// unless the owner shares them with it.
+    var deviceVerificationWithheld: Bool {
+        config.shareDeviceIdentity && poolURL != nil
+            && !DeviceEnrollment.shares(sharing: true, enrolled: deviceVerificationPool, joined: poolURL)
+    }
+
+    /// Enroll `pool` when verification is on and the owner consented to it or none is enrolled yet; a
+    /// pool that can't be saved as the enrolled one gets no identifier.
+    private func enrollDevice(_ pool: URL?, consent: Bool) {
+        do {
+            let enrolled = try DeviceEnrollment.enroll(pool, enrolled: deviceVerificationPool, sharing: config.shareDeviceIdentity,
+                                                       consent: consent, in: config.dataDirectory)
+            if enrolled != deviceVerificationPool, let enrolled { log("device verification: this Mac's serial number and hardware UUID go to pool \(enrolled.host ?? "") only") }
+            deviceVerificationPool = enrolled
+        } catch {
+            log("could not save the pool enrolled for device verification, so it gets no serial number or hardware UUID: \(error.localizedDescription)")
+        }
+    }
+
+    /// The owner shares this Mac's serial number and hardware UUID with the pool joined now, instead of
+    /// the one enrolled before, and joins it again so its attestation carries them.
+    func shareDeviceIdentityWithPool() {
+        guard deviceVerificationWithheld, let poolURL else { return }
+        enrollDevice(poolURL, consent: true)
+        if !deviceVerificationWithheld { rejoin() }
     }
 
     /// The engine's witness changed while serving (it restarted, or its files changed): attest the new one from now on.
@@ -688,6 +725,8 @@ final class WorkerController: ObservableObject {
             status = .needsPool
             return
         }
+        // With none enrolled yet, the first pool joined with device verification on is.
+        enrollDevice(poolURL, consent: false)
         status = .connecting
         let task = URLSession.shared.webSocketTask(with: poolURL)
         task.maximumMessageSize = 16 * 1024 * 1024
@@ -911,18 +950,27 @@ final class WorkerController: ObservableObject {
     /// the buyer's payments attributed to it (`trusted`). An honest pool settles an auth that pays
     /// at least that, so a shortfall means it settled an older payment and closed without the newer
     /// one. The pool's seller can still pay it from what the channel holds until that is released
-    /// (WorkerPayment.closedChannelNote); this Mac sends no transaction. Returns whether the check
-    /// ran (false when the credit could not be read).
-    private func checkClosedChannel(_ channel: String, trusted: UInt64, pool: String) async -> Bool {
+    /// (WorkerPayment.closedChannelNote); this Mac sends no transaction. The figures must be for the
+    /// Channels contract saved with the close (`close.channels`), so the check needs nothing a buyer
+    /// request sets up and holds after a restart. Returns whether the check ran (false when the credit
+    /// could not be read, or not known to be for that contract).
+    private func checkClosedChannel(_ channel: String, trusted: UInt64, close: ClosingChannels.Close) async -> Bool {
         let rpcURLs = config.rpcURLs
         guard !rpcURLs.isEmpty else { return true }
+        let pool = close.pool
         do {
             let chain = Chain(rpcURLs: rpcURLs, timeout: 2)
             guard let credit = try await chain.poolCredit(channel: channel, worker: address, pool: pool) else { return true }
-            // Figures for another Channels contract's channel say nothing about this one.
-            guard let channels = trustedChannels, credit.isFor(channels: channels) else {
-                log("could not read what the pool credited this Mac on closed channel \(channel.prefix(18))…: its figures are not known to be for the Channels contract this Mac checked it on")
+            switch WorkerPayment.creditScope(credit.channels, channels: close.channels) {
+            case .unknown:
+                log("could not read which Channels contract the pool settles on for closed channel \(channel.prefix(18))…; checking its credit again later")
+                return false
+            case .other:
+                // Figures for another Channels contract's channel say nothing about this one, and never will.
+                log("the pool settles on another Channels contract than closed channel \(channel.prefix(18))…'s, so what it credited this Mac there can't be read")
                 return true
+            case .same:
+                break
             }
             guard credit.credited < trusted else { return true }
             let releaseAt = credit.held > 0 ? try await chain.heldReleaseAt(channel: channel, pool: pool, block: credit.block) : 0

@@ -74,7 +74,39 @@ enum EngineChat {
         if let n = present(request["n"]), !isNumber(n) || (n as? Int) != 1 {
             throw Unsupported(reason: "`n` must be 1; this worker returns one choice")
         }
+        if let field = reasoningRequested(request) {
+            throw Unsupported(reason: "`\(field)` asks for reasoning, which this worker's engine doesn't do (it runs with thinking off); send `reasoning_effort: \"none\"` or leave it out")
+        }
         return fields
+    }
+
+    /// The field that asks for reasoning, if any: the engine runs with thinking off (`--no-thinking`),
+    /// so a request for it is refused rather than answered, and billed, without. Each field may still
+    /// say "off": `reasoning_effort: "none"` (Chat Completions), `reasoning: {effort: "none"}` or
+    /// `{enabled: false}` (OpenRouter's), `thinking: {type: "disabled"}` (Anthropic's shape, which some
+    /// OpenAI-compatible servers take), `enable_thinking: false` and `chat_template_kwargs` that turn
+    /// thinking off, and `include_reasoning: false`.
+    static func reasoningRequested(_ request: [String: Any]) -> String? {
+        func off(_ value: Any?) -> Bool { value.map { isBool($0) && ($0 as? Bool) == false } ?? true }
+        if let effort = present(request["reasoning_effort"]), effort as? String != "none" { return "reasoning_effort" }
+        if let reasoning = present(request["reasoning"]) {
+            guard let object = reasoning as? [String: Any] else { return "reasoning" }
+            let effort = present(object["effort"])
+            let disabled = present(object["enabled"]).map { isBool($0) && ($0 as? Bool) == false } ?? false
+            // Off only when it says so and asks for nothing else: a token budget is a request to reason.
+            let budget = present(object["max_tokens"]).map { !(isNumber($0) && ($0 as? NSNumber)?.doubleValue == 0) } ?? false
+            guard effort as? String == "none" || (effort == nil && disabled), !budget else { return "reasoning" }
+        }
+        if let thinking = present(request["thinking"]) {
+            guard let object = thinking as? [String: Any], object["type"] as? String == "disabled" else { return "thinking" }
+        }
+        if !off(present(request["enable_thinking"])) { return "enable_thinking" }
+        if !off(present(request["include_reasoning"])) { return "include_reasoning" }
+        if let kwargs = present(request["chat_template_kwargs"]) {
+            guard let object = kwargs as? [String: Any] else { return "chat_template_kwargs" }
+            for key in ["enable_thinking", "thinking"] where !off(present(object[key])) { return "chat_template_kwargs.\(key)" }
+        }
+        return nil
     }
 
     /// How much to generate and how: `max_tokens` (or `max_completion_tokens`,

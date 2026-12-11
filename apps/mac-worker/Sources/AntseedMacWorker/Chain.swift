@@ -203,7 +203,7 @@ struct Chain {
         /// Whether the figures are for channels of `channels`: the pool keys credit by the Channels
         /// contract its registry names now, so after the registry replaces it a channel of the old
         /// one reads as never settled.
-        func isFor(channels: String) -> Bool { self.channels?.lowercased() == channels.lowercased() }
+        func isFor(channels: String) -> Bool { WorkerPayment.creditScope(self.channels, channels: channels) == .same }
     }
 
     /// `PoolCredit` for `channel` and `worker`. nil when no contract is deployed at `pool`: a seller

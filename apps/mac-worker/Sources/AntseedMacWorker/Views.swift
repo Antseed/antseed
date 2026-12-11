@@ -662,6 +662,26 @@ struct ProtectionNotice: View {
     }
 }
 
+/// Device verification is on but this pool isn't the one the Mac enrolled with: one calm line, and the
+/// owner's choice to share the Mac's serial number and hardware UUID with this pool instead.
+struct DeviceVerificationNotice: View {
+    @ObservedObject var worker: WorkerController
+    var snapshot = false
+
+    var body: some View {
+        HStack(alignment: .firstTextBaseline, spacing: 8) {
+            Circle().fill(Theme.amber).frame(width: 7, height: 7)
+                .alignmentGuide(.firstTextBaseline) { $0[VerticalAlignment.center] + 3 }
+            VStack(alignment: .leading, spacing: 2) {
+                Text("This pool gets no serial number or hardware UUID: device verification is for \(worker.deviceVerificationPool?.host ?? "another pool").")
+                    .font(.system(size: 11)).foregroundStyle(Theme.textSecondary)
+                    .fixedSize(horizontal: false, vertical: true)
+                TextLink(title: "Share them with this pool") { if !snapshot { worker.shareDeviceIdentityWithPool() } }
+            }
+        }
+    }
+}
+
 /// What the joined pool's address holds, as one calm line when it isn't a known pool contract.
 struct PoolCodeNotice: View {
     @ObservedObject var check: PoolCodeCheck
@@ -793,7 +813,10 @@ struct PoolRow: View {
                     if let error { Text(error).font(.system(size: 11)).foregroundStyle(Theme.danger) }
                 }
             } else {
-                PoolCodeNotice(check: worker.poolCode)
+                VStack(alignment: .leading, spacing: 6) {
+                    PoolCodeNotice(check: worker.poolCode)
+                    if worker.deviceVerificationWithheld { DeviceVerificationNotice(worker: worker, snapshot: snapshot) }
+                }
             }
         }
     }

@@ -166,8 +166,9 @@ enum Protection {
     /// `models` names the checkpoint behind each service and the digest of its files (`LocalModel.filesDigest`),
     /// with the engine's execution witness of what it loaded when the engine knows one.
     /// `device` is the Mac's serial number and hardware UUID, passed only when the owner (or the MDM managing
-    /// this Mac) enrolled it for Apple device verification (`WorkerConfig.shareDeviceIdentity`): ordinary joins
-    /// carry no identifier a pool could follow across pools or key changes.
+    /// this Mac) enrolled it for Apple device verification (`WorkerConfig.shareDeviceIdentity`), and only to the
+    /// pool it enrolled with (DeviceEnrollment): ordinary joins carry no identifier a pool could follow across
+    /// pools or key changes.
     static func attest(_ report: Report, nonce: String, worker: String, keyHex: String, signer: AttestationKey, models: [String: LocalModel.Checkpoint] = [:], device: (serial: String?, udid: String?)? = nil, issued: Int = Int(Date().timeIntervalSince1970)) throws -> [String: Any] {
         var statement: [String: Any] = [
             "v": 1,

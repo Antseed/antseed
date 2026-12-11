@@ -234,6 +234,44 @@ final class InteropTests: XCTestCase {
         XCTAssertFalse(plain.shareDeviceIdentity)
         XCTAssertTrue(try WorkerConfig.fromCommandLine(["app", "--device-verification", "on"]).shareDeviceIdentity)
         XCTAssertFalse(try WorkerConfig.fromCommandLine(["app", "--device-verification", "off"]).shareDeviceIdentity)
+        XCTAssertTrue(try WorkerConfig.fromCommandLine(["app", "--device-verification", "on"]).deviceVerificationConsent)
+        XCTAssertFalse(try WorkerConfig.fromCommandLine(["app", "--device-verification", "off"]).deviceVerificationConsent)
+    }
+
+    /// The serial number and hardware UUID go only to the pool the Mac enrolled with: joining another pool
+    /// sends none, until the owner consents for that pool; the enrolled pool is kept across launches.
+    func testDeviceIdentityGoesOnlyToTheEnrolledPool() throws {
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent("antseed-enroll-\(UUID().uuidString)", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let managed = try XCTUnwrap(PoolAddress.parse("wss://mdm-pool.example:8790"))
+        let other = try XCTUnwrap(PoolAddress.parse("wss://other-pool.example"))
+
+        // Off: nothing is enrolled and nothing is shared.
+        XCTAssertNil(try DeviceEnrollment.enroll(managed, enrolled: nil, sharing: false, consent: true, in: directory))
+        XCTAssertNil(DeviceEnrollment.saved(in: directory))
+        XCTAssertFalse(DeviceEnrollment.shares(sharing: false, enrolled: managed, joined: managed))
+
+        // On: the first pool joined is enrolled, saved for later launches.
+        let enrolled = try DeviceEnrollment.enroll(managed, enrolled: nil, sharing: true, consent: false, in: directory)
+        XCTAssertEqual(enrolled, managed)
+        XCTAssertEqual(DeviceEnrollment.saved(in: directory), managed)
+        XCTAssertTrue(DeviceEnrollment.shares(sharing: true, enrolled: enrolled, joined: managed))
+        XCTAssertTrue(DeviceEnrollment.shares(sharing: true, enrolled: enrolled, joined: try XCTUnwrap(URL(string: "wss://MDM-pool.example:8790/"))))
+
+        // Another pool joined later: still enrolled with the first, so the other gets nothing.
+        let afterSwitch = try DeviceEnrollment.enroll(other, enrolled: enrolled, sharing: true, consent: false, in: directory)
+        XCTAssertEqual(afterSwitch, managed)
+        XCTAssertFalse(DeviceEnrollment.shares(sharing: true, enrolled: afterSwitch, joined: other))
+        XCTAssertFalse(DeviceEnrollment.shares(sharing: true, enrolled: afterSwitch, joined: try XCTUnwrap(URL(string: "wss://mdm-pool.example:9000"))))
+        XCTAssertFalse(DeviceEnrollment.shares(sharing: true, enrolled: nil, joined: managed))
+        XCTAssertEqual(DeviceEnrollment.saved(in: directory), managed)
+
+        // The owner consents for the other pool: it is enrolled instead, and the first gets nothing more.
+        let consented = try DeviceEnrollment.enroll(other, enrolled: afterSwitch, sharing: true, consent: true, in: directory)
+        XCTAssertEqual(consented, other)
+        XCTAssertEqual(DeviceEnrollment.saved(in: directory), other)
+        XCTAssertTrue(DeviceEnrollment.shares(sharing: true, enrolled: consented, joined: other))
+        XCTAssertFalse(DeviceEnrollment.shares(sharing: true, enrolled: consented, joined: managed))
     }
 
     func testAttestationCarriesOnlyAKnownWitness() throws {

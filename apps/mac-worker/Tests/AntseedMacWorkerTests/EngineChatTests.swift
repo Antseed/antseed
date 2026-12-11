@@ -38,6 +38,58 @@ final class EngineChatTests: XCTestCase {
         XCTAssertNil(fields["model"], "only the fields that shape the prompt")
     }
 
+    /// A request as the buyer's JSON decodes, with `extra` fields beside one user message.
+    private func request(_ extra: String) throws -> [String: Any] {
+        let json = #"{"messages": [{"role": "user", "content": "hi"}]"# + (extra.isEmpty ? "" : ", " + extra) + "}"
+        return try XCTUnwrap(JSONSerialization.jsonObject(with: Data(json.utf8)) as? [String: Any])
+    }
+
+    /// The engine runs with thinking off: a request that asks for reasoning, in any of the shapes buyers
+    /// send it, is refused before inference rather than answered, and billed, without it.
+    func testRefusesARequestForReasoning() throws {
+        let asks = [
+            (#""reasoning_effort": "high""#, "reasoning_effort"),
+            (#""reasoning_effort": "minimal""#, "reasoning_effort"),
+            (#""reasoning_effort": 3"#, "reasoning_effort"),
+            (#""reasoning": {"effort": "medium"}"#, "reasoning"),
+            (#""reasoning": {"enabled": true}"#, "reasoning"),
+            (#""reasoning": {"max_tokens": 2000}"#, "reasoning"),
+            (#""reasoning": {"enabled": false, "max_tokens": 2000}"#, "reasoning"),
+            (#""reasoning": {}"#, "reasoning"),
+            (#""reasoning": "high""#, "reasoning"),
+            (#""thinking": {"type": "enabled", "budget_tokens": 1024}"#, "thinking"),
+            (#""thinking": {"type": "adaptive"}"#, "thinking"),
+            (#""enable_thinking": true"#, "enable_thinking"),
+            (#""include_reasoning": true"#, "include_reasoning"),
+            (#""chat_template_kwargs": {"enable_thinking": true}"#, "chat_template_kwargs.enable_thinking"),
+            (#""chat_template_kwargs": {"thinking": true}"#, "chat_template_kwargs.thinking"),
+        ]
+        for (extra, field) in asks {
+            XCTAssertThrowsError(try EngineChat.fields(of: try request(extra)), extra) { error in
+                XCTAssertEqual((error as? EngineChat.Unsupported)?.reason.hasPrefix("`\(field)` asks for reasoning"), true, "\(extra): \(error)")
+            }
+        }
+    }
+
+    /// Without reasoning, and asking for none in each of those shapes, the request is served.
+    func testServesARequestThatAsksForNoReasoning() throws {
+        let offs = [
+            "",
+            #""reasoning_effort": "none""#,
+            #""reasoning_effort": null"#,
+            #""reasoning": {"effort": "none"}"#,
+            #""reasoning": {"enabled": false}"#,
+            #""reasoning": null"#,
+            #""thinking": {"type": "disabled"}"#,
+            #""enable_thinking": false"#,
+            #""include_reasoning": false"#,
+            #""chat_template_kwargs": {"enable_thinking": false}"#,
+        ]
+        for extra in offs {
+            XCTAssertNoThrow(try EngineChat.fields(of: try request(extra)), extra)
+        }
+    }
+
     func testNamedToolChoiceIsKept() throws {
         let choice: [String: Any] = ["type": "function", "function": ["name": "weather"]]
         let fields = try EngineChat.fields(of: ["messages": [["role": "user", "content": "hi"]], "tools": [weather], "tool_choice": choice])

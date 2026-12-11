@@ -221,7 +221,11 @@ final class ClosingChannelsTests: XCTestCase {
         let watch = ClosingChannels(ledger: restarted, recheck: .milliseconds(20), read: { _, close in
             XCTAssertEqual(close.buyer, self.buyer)
             return true
-        }, finalCheck: { _, trusted, _ in
+        }, finalCheck: { _, trusted, close in
+            // The final check reads credit on the Channels contract saved with the close, not on one a
+            // buyer request since the restart would set up.
+            XCTAssertEqual(close.channels, self.channels)
+            XCTAssertEqual(close.pool, self.pool)
             checked.append(trusted)
             return true
         })
@@ -230,6 +234,33 @@ final class ClosingChannelsTests: XCTestCase {
         for _ in 0..<100 where !restarted.closingChannels.isEmpty { try? await Task.sleep(nanoseconds: 20_000_000) }
         XCTAssertEqual(checked, [9_000])
         XCTAssertTrue(restarted.closingChannels.isEmpty)
+    }
+
+    /// Credit figures count only for the Channels contract saved with the close; when the pool's contract
+    /// can't be read the account stays for a later check, and for another contract they never will.
+    func testTheFinalCreditCountsOnlyForTheSavedChannelsContract() {
+        XCTAssertEqual(WorkerPayment.creditScope("0xABCDEF0000000000000000000000000000000001", channels: "0xabcdef0000000000000000000000000000000001"), .same)
+        XCTAssertEqual(WorkerPayment.creditScope("0x" + String(repeating: "9", count: 40), channels: channels), .other)
+        XCTAssertEqual(WorkerPayment.creditScope(nil, channels: channels), .unknown)
+    }
+
+    /// A final check that couldn't tell which Channels contract the credit is for keeps the account.
+    func testAnUnconfirmedFinalCheckKeepsTheAccount() async {
+        let ledger = ledger(nil, now: Date.init)
+        var confirmed = false
+        var checks = 0
+        let watch = ClosingChannels(ledger: ledger, read: { _, _ in true }, finalCheck: { _, _, close in
+            checks += 1
+            return WorkerPayment.creditScope(confirmed ? close.channels : nil, channels: close.channels) != .unknown
+        })
+        defer { watch.stop() }
+        watch.watch(channel, buyer: buyer, pool: pool, channels: channels, ended: false)
+        await watch.pass()
+        XCTAssertEqual(checks, 1)
+        XCTAssertEqual(ledger.closingChannels.count, 1, "kept for the next pass")
+        confirmed = true
+        await watch.pass()
+        XCTAssertTrue(ledger.closingChannels.isEmpty)
     }
 
     func testAnEndedChannelIsCheckedAtOnceAndOneWithoutAnAccountIsNotKept() async {
