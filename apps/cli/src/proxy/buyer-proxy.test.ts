@@ -4033,6 +4033,29 @@ test("a seller's refusal to relay a data API's answer reaches the client and nev
   }
 })
 
+test("a seller's refusal to relay a data API's answer never counts against it, even when another seller then serves the call", async () => {
+  const refusalBody = JSON.stringify({ error: { code: 'data_response_too_large', message: 'too large' } })
+  const first = makeDataPeer('b', 95)
+  const second = makeDataPeer('c', 60)
+  const proxy = makeBuyerProxyWithPeers([first, second], [first, second], permissiveRouter())
+  const sellerFailures: string[] = []
+  const record = (proxy as any)._recordSellerFailure.bind(proxy)
+  ;(proxy as any)._recordSellerFailure = (peerId: string, serviceId: string | null, reason: string, weight?: number) => { sellerFailures.push(peerId); record(peerId, serviceId, reason, weight) }
+  const served: string[] = []
+  ;(proxy as any)._node.sendRequest = async (peer: PeerInfo, request: { requestId: string }) => {
+    served.push(peer.peerId)
+    return peer.peerId === first.peerId
+      ? { requestId: request.requestId, statusCode: 502, headers: { 'content-type': 'application/json' }, body: Buffer.from(refusalBody) }
+      : { requestId: request.requestId, statusCode: 200, headers: { 'content-type': 'application/json' }, body: Buffer.from('{"ok":true}') }
+  }
+
+  const res = await invokeProxy(proxy, makeProxyRequest({ method: 'GET', path: '/v1/data/flights/export', rawBody: '' }))
+
+  assert.equal(res.statusCode, 200)
+  assert.deepEqual(served, [first.peerId, second.peerId])
+  assert.deepEqual(sellerFailures, [])
+})
+
 test("a data answer's Location is returned only when it leads back to the same seller and provider", async () => {
   const twoProviders = (peer: PeerInfo) => {
     peer.providers = [...(peer.providers ?? []), 'api402b']
@@ -9718,7 +9741,7 @@ test("a seller's refusal to relay a data API's answer is the seller answering, w
   assert.equal(healthStatusFor({ statusCode: 502, headers: { 'content-type': 'application/json' }, body: refusal }), 200)
   assert.deepEqual(
     (({ sellerOnly, weight }) => ({ sellerOnly, weight }))(classifyFailedAttempt({ done: false, statusCode: 502, responseBody: refusal, responseHeaders: {}, errorMessage: null })),
-    { sellerOnly: false, weight: 1 },
+    { sellerOnly: false, weight: 0 },
   )
   // The same body as the data API's own answer, marked by the seller, is that API's 502.
   const marked = { 'x-antseed-data-response': 'provider' }

@@ -490,6 +490,7 @@ type FailedAttempt = {
    * count only when another seller then serves it.
    */
   sellerOnly: boolean
+  /** How much it counts against the seller; 0 never counts, whoever then serves the request. */
   weight: number
 }
 
@@ -523,9 +524,10 @@ export function healthStatusFor(response: { statusCode: number; headers?: Record
 
 /** @internal Exported for tests. */
 export function classifyFailedAttempt(result: DispatchFailure): FailedAttempt {
-  // The data API's answer, not the seller, failed: it counts only when another seller then serves the call.
+  // The data API's answer, not the seller, failed: it never counts against the seller, even when
+  // another seller then serves the call (that seller may relay a different provider's answer).
   if (isDataRelayRefusal({ statusCode: result.statusCode, headers: result.responseHeaders, body: result.responseBody })) {
-    return { description: `HTTP ${result.statusCode} (the data API's answer could not be relayed)`, sellerOnly: false, weight: 1 }
+    return { description: `HTTP ${result.statusCode} (the data API's answer could not be relayed)`, sellerOnly: false, weight: 0 }
   }
   if (result.emptyAnswer) return { description: 'answered with no text or tool call', sellerOnly: false, weight: 1 }
   if (result.timedOut) return { description: result.errorMessage ?? 'no answer in time', sellerOnly: true, weight: 0.5 }
@@ -5675,7 +5677,7 @@ export class BuyerProxy {
         for (const [peerId, { serviceId, failure }] of failedSellers) {
           // A seller that recovered on its own retry (a 429, then an answer)
           // proved nothing against itself.
-          if (peerId === servedBy) continue
+          if (peerId === servedBy || failure.weight === 0) continue
           if (servedBy === null && (!failure.sellerOnly || !buyerHealthy)) continue
           const detail = servedBy ? `${failure.description} (peer ${servedBy.slice(0, 12)}... served it)` : failure.description
           this._recordSellerFailure(peerId, serviceId, detail, failure.weight)
