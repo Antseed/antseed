@@ -69,7 +69,7 @@ import type { PendingResourceCharge, ResourceOwnershipStore } from './resources/
 import type { ServiceApiProtocol } from './types/service-api.js';
 import type { ServiceCapabilities } from './discovery/peer-metadata.js';
 import { announcedProviderId } from './discovery/provider-id.js';
-import { isDataOnlyService, isNativeVideoProtocol } from '@antseed/protocol/service-api';
+import { isDataOnlyService, isDataServiceProtocol, isNativeVideoProtocol } from '@antseed/protocol/service-api';
 import { speechVoiceProblem } from '@antseed/protocol/peer-metadata';
 import {
   detectRequestServiceApiProtocol,
@@ -121,13 +121,16 @@ export function sameNameServiceKey(providerName: string, service: string): strin
  * capabilities. Buyers see one entry per provider name and bill by it, while
  * the seller serves through whichever of those upstreams is healthy. A native
  * video service has one upstream per name: a job stays in the account that
- * accepted it, so its creates and retrieves must reach the same upstream.
+ * accepted it, so its creates and retrieves must reach the same upstream. So has a
+ * data service: equal terms do not mean shared state, and a record one call made
+ * must be there for the next call that names the same provider.
  */
 export function assertSameNameUpstreamsAgree(providers: readonly Provider[]): void {
   const terms = new Map<string, { provider: Provider; terms: string }>();
   for (const provider of providers) {
     for (const service of provider.services) {
       const video = provider.serviceApiProtocols?.[service]?.some(isNativeVideoProtocol) ?? false;
+      const data = provider.serviceApiProtocols?.[service]?.some(isDataServiceProtocol) ?? false;
       const announced = canonicalJson({
         pricing: provider.pricing.services?.[service] ?? provider.pricing.defaults,
         protocols: [...(provider.serviceApiProtocols?.[service] ?? [])].sort(),
@@ -142,6 +145,11 @@ export function assertSameNameUpstreamsAgree(providers: readonly Provider[]): vo
         throw new Error(
           `Providers sharing the name "${provider.name}" both offer the video service "${service}". `
           + 'A video job stays with the upstream that accepted it, so offer it from one of them only.',
+        );
+      } else if (data) {
+        throw new Error(
+          `Providers sharing the name "${provider.name}" both offer the data service "${service}". `
+          + 'Each upstream keeps its own state, and a call names one provider, so offer it from one of them only.',
         );
       } else if (first.terms !== announced) {
         throw new Error(
@@ -1388,7 +1396,7 @@ export class SellerRequestHandler {
             ...(requestedModel !== 'unknown' ? { service: requestedModel } : {}),
             ...(failureMessage ? { error: failureMessage } : {}),
             // A data call is billed per call, never by tokens.
-            ...(dataRoute ? { perRequestCostUsdc: coveredByAllowance ? 0n : unitCostUsdc } : {}),
+            ...(dataRoute ? { perRequestCostUsdc: coveredByAllowance ? 0n : unitCostUsdc, streamed: false } : {}),
           });
         }
 
