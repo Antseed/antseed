@@ -1,4 +1,6 @@
 import type { ClaimResult } from './antseed-node-types.js'
+import type { SellerRoutes } from './seller-routes.js'
+import type { UpstreamPolicyRead } from './upstream-policy.js'
 
 /**
  * A Capability is one independent seller attestation. The SDK offers a menu of them.
@@ -24,6 +26,11 @@ export interface CapabilityVerifyInput {
   /** Buyer policy for this capability (e.g. approved measurements). Data, never fetched. */
   policy?: unknown
   /**
+   * The upstream policy cap's policy as runVerify already read and checked it, so the cap does not
+   * read it again. A direct caller of that cap may pass `policy` instead.
+   */
+  upstreamPolicyRead?: UpstreamPolicyRead
+  /**
    * Session hash of the buyer's own connection that carried this round (64 hex), when the
    * buyer's node has one. The node cap requires its quote to commit to it.
    */
@@ -39,8 +46,21 @@ export interface CapabilityVerifyInput {
 
 /** What the caps of one round learn for the caps verified after them. */
 export interface VerifyRound {
-  /** Set by a passing seller node cap: the https origins its measured config sends prompts to. */
-  sellerNode?: { upstreams: string[] }
+  /** Set by a passing seller node cap. */
+  sellerNode?: {
+    /** The https origins its measured config sends prompts to. */
+    upstreams: string[]
+    /**
+     * Where each service of its measured config sends requests, and with what. Derived on the
+     * first call and kept, so a round without an upstream policy never derives them.
+     */
+    routes?: () => SellerRoutes
+    /**
+     * When the seller image was built (ms since the epoch), only when a build record verified in
+     * this round approves it. Absent for an image approved only by a listed digest.
+     */
+    imageBuiltAt?: number
+  }
 }
 
 /** Input to a capability's seller-side evidence collection. */

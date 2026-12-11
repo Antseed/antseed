@@ -6,6 +6,10 @@ This project uses selective package publishing. Each release entry lists the pub
 
 ## Unreleased
 
+### Added
+
+- `@antseed/antseed-verifier`: the TEE verifier can check a list of allowed upstream routes per seller service that its caller passes in (`VerifyContext.upstreamPolicy`, typed in `@antseed/node`). For each named service it reports whether every route the seller node's attested config allows, fallbacks, upstream model names, path rewrites and the injected request body included, is one the list names, as a new `seller-node-upstream-policy` claim (always present when a list is passed). When the verifier can judge the services, one sub-claim per requested service follows it; a refused list or a seller node that did not pass verification returns only the failed summary claim. It is not a required capability by default, so it does not change the verdict's `ok`, and without a list the verifier's request and claims are unchanged, unless the buyer requires the capability (`ANTSEED_VERIFIER_REQUIRED_CAPS`), which then fails with a `no-policy` summary claim. No seller image counts for the check yet. Each allowed route names its base URL: routes that require the upstream to attest itself are not part of the list yet, and a list that has one is refused.
+
 ### Changed
 
 - Source builds: building from source needs pnpm 12 (`packageManager` pins 12.26.0; pnpm 9 no longer gets fixes). The settings that were in `package.json#pnpm` and `.npmrc` now live in `pnpm-workspace.yaml`, and the dependencies allowed to run install scripts are the ones set to `true` under its `allowBuilds`. The Nix flake builds the same pnpm release.

@@ -9,6 +9,15 @@ export const TEE_REQUIRED_CLAIMS = [
 export const TEE_PROVIDER_CLAIM = 'antseed-verifier:seller-provider-tee-genuine'
 /** Reported with a passing seller node: the https origins its measured config sends prompts to, comma-separated. */
 export const TEE_UPSTREAMS_CLAIM = 'antseed-verifier:seller-node-upstreams'
+/**
+ * Present when the buyer passed an upstream policy (or required this capability): whether the
+ * seller's attested config sends each named service only to allowed routes. When the verifier can
+ * judge the services, one sub-claim per requested service follows it,
+ * `${TEE_UPSTREAM_POLICY_CLAIM}/<service key>`. A refused policy, a required capability without a
+ * policy, or a seller node that did not pass verification, returns only this summary claim,
+ * failed, with no sub-claims.
+ */
+export const TEE_UPSTREAM_POLICY_CLAIM = 'antseed-verifier:seller-node-upstream-policy'
 
 export interface TeeClaim {
   claim: string

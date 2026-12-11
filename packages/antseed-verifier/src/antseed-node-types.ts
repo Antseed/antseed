@@ -53,6 +53,38 @@ export interface VerifyContext {
   attestPath: string
   fetchFromSeller(req: SellerRequest): Promise<SellerResponse>
   signal?: AbortSignal
+  /**
+   * The upstream routes the caller allows per seller service. When present, the verifier
+   * reports whether each named service sends requests only to allowed routes. Absent: no
+   * upstream policy claim, unless `seller-node-upstream-policy` is required (then one failed
+   * `no-policy` claim).
+   */
+  upstreamPolicy?: UpstreamPolicyRequest
+}
+
+/** Upstream routes a caller allows for each of one seller's services. */
+export interface UpstreamPolicyRequest {
+  version: 1
+  /** 64 lowercase hex, chosen by the caller. The verifier echoes it and gives it no meaning. */
+  id: string
+  /** Seller service id (as the seller announces it) -> allowed routes. */
+  services: Record<string, AllowedUpstreamRoute[]>
+}
+
+/**
+ * One upstream a service may send requests to, with what it may send there. Version 1 names
+ * every route by its base URL; routes the upstream must attest itself are not part of it yet, and
+ * the verifier refuses a route with any other key.
+ */
+export interface AllowedUpstreamRoute {
+  /** The https base URL the seller sends to (no credentials, query or fragment). */
+  baseUrl: string
+  /** The exact model name the seller may send to that base URL. */
+  upstreamModel: string
+  /** The body injects the route may carry, each compared whole. Absent or empty: none. */
+  allowBodyInject?: Record<string, unknown>[]
+  /** The exact path rewrite map the route may carry. Absent: none. */
+  pathRewrite?: Record<string, string>
 }
 
 /** Buyer half (the default export). */

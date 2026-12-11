@@ -1,8 +1,10 @@
 import { describe, it, expect } from 'vitest'
-import { randomBytes } from 'node:crypto'
+import { createHash, randomBytes } from 'node:crypto'
 import { SignJWT, createLocalJWKSet, exportJWK, generateKeyPair, jwtVerify, type JWTPayload } from 'jose'
 import { CS_AUDIENCE, CS_ISSUER, CS_SECRETS_ENV, CS_SELLER_CONFIG_ENV, CS_STATE_ENV, checkConfidentialSpaceClaims, confidentialSpaceNonce, parseStateLocation } from './confidential-space.js'
-import { NODE_TEE_CAP_ID, NODE_UPSTREAMS_CLAIM, encodeConfidentialSpaceEvidence, nodeTeeCapability, providerTeeCapability, verifyTdxEvidence } from './caps/tee-tdx.js'
+import { NODE_TEE_CAP_ID, NODE_UPSTREAMS_CLAIM, encodeConfidentialSpaceEvidence, nodeTeeCapability, providerTeeCapability, verifyTdxEvidence, type ParsedTdxQuote } from './caps/tee-tdx.js'
+import { UPSTREAM_POLICY_CAP_ID, makeUpstreamPolicyCapability } from './caps/upstream-policy.js'
+import type { VerifyRound } from './capability.js'
 import { claimId, computeReportData } from './shared.js'
 import { TEST_IMAGE } from './dstack-build.fixture.js'
 import record from './image-build.fixture.json' with { type: 'json' }
@@ -12,6 +14,11 @@ const PEER = 'f'.repeat(40)
 const BINDING = 'c'.repeat(64)
 const ROUND_NONCE = confidentialSpaceNonce(computeReportData(NONCE, PEER, BINDING))
 const CONFIG = { seller: { providers: { venice: { plugin: 'openai', baseUrl: 'https://api.venice.ai/api', apiKeyEnv: 'VENICE_API_KEY', services: {} } } } }
+/** A config with one service, for the upstream policy tests. It reads the same API key as CONFIG. */
+const POLICY_CONFIG_TEXT = JSON.stringify({
+  seller: { providers: { p1: { plugin: 'openai', baseUrl: 'https://upstream.example/v1', apiKeyEnv: 'VENICE_API_KEY', services: { 'kimi-k3': { upstreamModel: 'vendor/kimi-k3' } } } } },
+})
+const sha256 = (text: string) => createHash('sha256').update(text, 'utf8').digest('hex')
 
 /** Claims as Google issues them for a conforming production workload. */
 function claims(over: Record<string, unknown> = {}, env: Record<string, string> = {}) {
@@ -48,7 +55,32 @@ const check = (c: JWTPayload) => checkConfidentialSpaceClaims(c, ROUND_NONCE, [T
 
 describe('checkConfidentialSpaceClaims', () => {
   it('accepts a production Confidential Space workload running an approved image, and reports its upstreams', () => {
-    expect(check(claims())).toEqual({ image: TEST_IMAGE, upstreams: [{ provider: 'venice', plugin: 'openai', origin: 'https://api.venice.ai' }] })
+    const checked = check(claims())
+    expect(checked).toEqual({
+      image: TEST_IMAGE,
+      upstreams: [{ provider: 'venice', plugin: 'openai', origin: 'https://api.venice.ai' }],
+      routes: expect.any(Function),
+    })
+    if ('error' in checked) throw new Error(checked.error)
+    // The config enables no service, so no service has a route.
+    const routes = checked.routes()
+    expect(routes).toEqual({ byService: new Map(), ambiguous: new Set(), configDigest: sha256(JSON.stringify(CONFIG)), injectDigest: null })
+    // Derived once and kept.
+    expect(checked.routes()).toBe(routes)
+  })
+
+  it('reports the routes of the config in the env override', () => {
+    const inject = '{"vendor_parameters":{"include_system_prompt":false}}'
+    const checked = check(claims({}, { [CS_SELLER_CONFIG_ENV]: POLICY_CONFIG_TEXT, OPENAI_BODY_INJECT_JSON: inject }))
+    if ('error' in checked) throw new Error(checked.error)
+    expect(checked.routes()).toEqual({
+      byService: new Map([['kimi-k3', [
+        { provider: 'p1', plugin: 'openai', upstream: 'primary', baseUrl: 'https://upstream.example/v1', upstreamModel: 'vendor/kimi-k3', pathRewrite: {}, bodyInject: inject },
+      ]]]),
+      ambiguous: new Set(),
+      configDigest: sha256(POLICY_CONFIG_TEXT),
+      injectDigest: sha256(inject),
+    })
   })
 
   it('requires the round and connection nonce', () => {
@@ -174,6 +206,68 @@ describe('seller node on Confidential Space', () => {
     const token = await sign(payload)
     expect((await run(token, verifyToken, nodeTeeCapability, null))[0]).toMatchObject({ ok: false, detail: expect.stringMatching(/no connection binding/) })
     expect((await run(token, verifyToken, nodeTeeCapability, 'd'.repeat(64)))[0]).toMatchObject({ ok: false, detail: expect.stringMatching(/not bound to this round and connection/) })
+  })
+
+  it('evaluates an upstream policy against the token\'s config', async () => {
+    const { sign, verifyToken } = await signer()
+    // The image the build record fixture approves, built 2026-11-07T15:07:50Z.
+    const built = 'sha256:74972a3ce21531fcfc4bdd48a3cac95d20afe39f234cb7c472fae2e004e605bc'
+    const { iss: _i, aud: _a, ...payload } = claims({}, { [CS_SELLER_CONFIG_ENV]: POLICY_CONFIG_TEXT })
+    payload.submods.container.image_digest = built
+    const token = await sign(payload)
+    const POLICY = claimId(UPSTREAM_POLICY_CAP_ID)
+    const policyFor = (upstreamModel: string) => ({ version: 1, id: 'ab'.repeat(32), services: { 'kimi-k3': [{ baseUrl: 'https://upstream.example/v1', upstreamModel }] } })
+    const verify = async (opts: { imageBuild?: unknown; images: typeof TEST_IMAGE[]; floor: string; upstreamModel?: string }) => {
+      const evidence = encodeConfidentialSpaceEvidence(token, opts.imageBuild)
+      const parsedQuote = await verifyTdxEvidence(evidence, async () => { throw new Error('no quote') }, 0, verifyToken)
+      const round: VerifyRound = {}
+      const node = await nodeTeeCapability.verify({ nonce: NONCE, peerId: PEER, evidence, parsedQuote, policy: { os: [], images: opts.images }, channelBinding: BINDING, round })
+      const cap = makeUpstreamPolicyCapability({ imagesBuiltAfter: opts.floor })
+      const out = await cap.verify({ nonce: NONCE, peerId: PEER, policy: policyFor(opts.upstreamModel ?? 'vendor/kimi-k3'), round })
+      return { node: (Array.isArray(node) ? node : [node])[0], round, claims: Array.isArray(out) ? out : [out] }
+    }
+
+    const passing = await verify({ imageBuild: record, images: [], floor: '2026-11-07T00:00:00Z' })
+    expect(passing.node?.ok).toBe(true)
+    expect(passing.round.sellerNode?.imageBuiltAt).toBe(Date.parse('2026-11-07T15:07:50Z'))
+    expect(passing.claims).toEqual([
+      { claim: POLICY, ok: true, detail: `v1 policy=${'ab'.repeat(32)} config=${sha256(POLICY_CONFIG_TEXT)} inject=none pass=1 fail=0` },
+      { claim: `${POLICY}/kimi-k3`, ok: true, detail: 'pass routes=1' },
+    ])
+    // An image on the buyer's list that also has a verified build record counts by its record.
+    const listedToo = await verify({ imageBuild: record, images: [{ version: '0.0.0-listed', digest: built }], floor: '2026-11-07T00:00:00Z' })
+    expect(listedToo.round.sellerNode?.imageBuiltAt).toBe(Date.parse('2026-11-07T15:07:50Z'))
+    expect(listedToo.claims[1]?.ok).toBe(true)
+    // A model name the policy does not list fails the service.
+    const other = await verify({ imageBuild: record, images: [], floor: '2026-11-07T00:00:00Z', upstreamModel: 'vendor/kimi-k3-TEE' })
+    expect(other.claims[1]).toMatchObject({ ok: false, detail: expect.stringMatching(/^fail route-not-allowed: /) })
+    // Approved only by the list, or built before the floor: the image does not count.
+    const listedOnly = await verify({ images: [{ version: '0.0.0-listed', digest: built }], floor: '2026-11-07T00:00:00Z' })
+    expect(listedOnly.node?.ok).toBe(true)
+    expect(listedOnly.round.sellerNode).not.toHaveProperty('imageBuiltAt')
+    expect(listedOnly.claims[1]).toMatchObject({ ok: false, detail: expect.stringMatching(/^fail unsupported-image: /) })
+    const beforeFloor = await verify({ imageBuild: record, images: [], floor: '2026-11-08T00:00:00Z' })
+    expect(beforeFloor.claims[1]).toMatchObject({ ok: false, detail: expect.stringMatching(/^fail unsupported-image: /) })
+  })
+
+  it('takes a caller-built quote whose built image has no build time, and does not count that image for the upstream policy', async () => {
+    const { sign, verifyToken } = await signer()
+    const built = 'sha256:74972a3ce21531fcfc4bdd48a3cac95d20afe39f234cb7c472fae2e004e605bc'
+    const { iss: _i, aud: _a, ...payload } = claims({}, { [CS_SELLER_CONFIG_ENV]: POLICY_CONFIG_TEXT })
+    payload.submods.container.image_digest = built
+    const evidence = encodeConfidentialSpaceEvidence(await sign(payload))
+    const verified = await verifyTdxEvidence(evidence, async () => { throw new Error('no quote') }, 0, verifyToken)
+    // ParsedTdxQuote is public: a caller may build one with an image entry that has no `builtAt`.
+    const parsedQuote: ParsedTdxQuote = { ...verified, builtImages: [{ version: '0.0.0-caller', digest: built }] }
+    const round: VerifyRound = {}
+    const node = await nodeTeeCapability.verify({ nonce: NONCE, peerId: PEER, evidence, parsedQuote, policy: { os: [], images: [] }, channelBinding: BINDING, round })
+    expect((Array.isArray(node) ? node : [node])[0]?.ok).toBe(true)
+    expect(round.sellerNode).toBeDefined()
+    expect(round.sellerNode).not.toHaveProperty('imageBuiltAt')
+    const cap = makeUpstreamPolicyCapability({ imagesBuiltAfter: '2026-11-07T00:00:00Z' })
+    const policy = { version: 1, id: 'ab'.repeat(32), services: { 'kimi-k3': [{ baseUrl: 'https://upstream.example/v1', upstreamModel: 'vendor/kimi-k3' }] } }
+    const out = await cap.verify({ nonce: NONCE, peerId: PEER, policy, round })
+    expect((Array.isArray(out) ? out : [out])[1]).toMatchObject({ ok: false, detail: expect.stringMatching(/^fail unsupported-image: /) })
   })
 
   it('is not accepted as provider evidence', async () => {
