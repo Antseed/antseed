@@ -23,7 +23,16 @@ describe('Apple device attestation', () => {
   it('accepts a chain to the root that answers this worker\'s nonce for its Mac with SIP on', () => {
     const result = verifyDeviceAttestation(issue(), policy);
     expect(result.valid).toBe(true);
-    expect(result.report).toMatchObject({ serialNumber: SERIAL, udid: UDID, osVersion: '26.2', sipEnabled: true });
+    expect(result.report).toMatchObject({ serialNumber: SERIAL, udid: UDID, osVersion: '26.2', sipEnabled: true, secureBoot: 'full', thirdPartyKexts: false });
+  });
+
+  it('requires full Secure Boot and no third-party kernel extensions, not only SIP', () => {
+    expect(verifyDeviceAttestation(issue({ secureBoot: 'Reduced' }), policy).reason).toMatch(/full Secure Boot/);
+    expect(verifyDeviceAttestation(issue({ secureBoot: 'permissive' }), policy).reason).toMatch(/full Secure Boot/);
+    expect(verifyDeviceAttestation(issue({ secureBoot: null }), policy).reason).toMatch(/full Secure Boot/);
+    expect(verifyDeviceAttestation(issue({ thirdPartyKexts: true }), policy).reason).toMatch(/kernel extensions/);
+    expect(verifyDeviceAttestation(issue({ thirdPartyKexts: null }), policy).reason).toMatch(/kernel extensions/);
+    expect(verifyDeviceAttestation(issue({ secureBoot: 'Full' }), policy).valid).toBe(true);
   });
 
   it('rejects SIP off, another Mac, another worker or challenge, a stale leaf, and other roots', () => {

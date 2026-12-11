@@ -33,12 +33,16 @@ import { PoolWorker, queryWorkerStats, type ChannelVerifier, type WorkerAttester
 const appleCa = createTestAppleCa();
 
 /** The operator's MDM, answering with test-CA attestations of whichever Mac is asked for. */
-function fakeMdm(report: { sip?: boolean; serialNumber?: string } = {}): DeviceAttestor & { asked: string[] } {
+function fakeMdm(report: { sip?: boolean; secureBoot?: string; thirdPartyKexts?: boolean; serialNumber?: string } = {}): DeviceAttestor & { asked: string[] } {
   return {
     asked: [],
     async attest(udid, nonce) {
       this.asked.push(udid);
-      return appleCa.issue({ serialNumber: report.serialNumber ?? 'C02TEST0MD6T', udid, nonce, sip: report.sip ?? true });
+      return appleCa.issue({
+        serialNumber: report.serialNumber ?? 'C02TEST0MD6T', udid, nonce, sip: report.sip ?? true,
+        ...(report.secureBoot ? { secureBoot: report.secureBoot } : {}),
+        ...(report.thirdPartyKexts !== undefined ? { thirdPartyKexts: report.thirdPartyKexts } : {}),
+      });
     },
   };
 }
@@ -871,8 +875,12 @@ describe('colony pool', () => {
     expect(mdm.asked).toEqual([TEST_UDID]);
   });
 
-  it('keeps a Mac Apple reports with SIP off out of rotation when required', async () => {
-    await setup({ verifyOnJoin: false, deviceAttestor: fakeMdm({ sip: false }), requireDeviceAttestation: true });
+  it.each([
+    ['SIP off', { sip: false }],
+    ['reduced Secure Boot', { secureBoot: 'reduced' }],
+    ['third-party kernel extensions allowed', { thirdPartyKexts: true }],
+  ])('keeps a Mac Apple reports with %s out of rotation when required', async (_label, report) => {
+    await setup({ verifyOnJoin: false, deviceAttestor: fakeMdm(report), requireDeviceAttestation: true });
     startWorker({ attester: fakeAttester() });
     await new Promise((resolve) => setTimeout(resolve, 300));
     expect(provider.services).toEqual([]);

@@ -163,6 +163,13 @@ function flag(value: Buffer | undefined): boolean | null {
   return null;
 }
 
+/** Apple's Secure Boot level (`full`, `reduced` or `permissive`), raw or as a DER string, lowercase. */
+function secureBootLevel(value: Buffer | undefined): string | null {
+  if (!value || value.length === 0) return null;
+  const derString = (value[0] === 0x0c || value[0] === 0x13 || value[0] === 0x16) && value[1] === value.length - 2;
+  return (derString ? value.subarray(2) : value).toString('utf-8').trim().toLowerCase();
+}
+
 export interface DeviceAttestationPolicy {
   worker: string;
   attestationKey: string;
@@ -177,7 +184,9 @@ export interface DeviceAttestationPolicy {
 
 /**
  * Verifies an MDA chain: it chains to Apple's root, is fresh, answers this
- * worker's nonce, names the worker's Mac, and reports SIP on.
+ * worker's nonce, names the worker's Mac, and reports SIP on, full Secure
+ * Boot and no third-party kernel extensions: anything less lets code outside
+ * Apple's signed system read the worker's memory.
  */
 export function verifyDeviceAttestation(
   attestation: DeviceAttestation,
@@ -223,7 +232,7 @@ export function verifyDeviceAttestation(
     udid: text(ext.get(OID.udid)),
     osVersion: text(ext.get(OID.osVersion)),
     sipEnabled: flag(ext.get(OID.sipEnabled)),
-    secureBoot: text(ext.get(OID.secureBoot)),
+    secureBoot: secureBootLevel(ext.get(OID.secureBoot)),
     thirdPartyKexts: flag(ext.get(OID.thirdPartyKexts)),
     issued: Math.floor(Date.parse(certs[0]!.validFrom) / 1000),
   };
@@ -232,6 +241,12 @@ export function verifyDeviceAttestation(
     return fail('device attestation is for another Mac');
   }
   if (report.sipEnabled !== true) return { valid: false, report, reason: 'Apple reports SIP off on this Mac' };
+  if (report.secureBoot !== 'full' && report.secureBoot !== 'full security') {
+    return { valid: false, report, reason: 'Apple does not report full Secure Boot on this Mac' };
+  }
+  if (report.thirdPartyKexts !== false) {
+    return { valid: false, report, reason: 'Apple does not report third-party kernel extensions off on this Mac' };
+  }
   // Until the leaf grows too old or a certificate in the chain expires.
   const validUntil = Math.min(report.issued + policy.maxAgeS, ...certs.map((cert) => Math.floor(Date.parse(cert.validTo) / 1000)));
   return { valid: true, report, validUntil };

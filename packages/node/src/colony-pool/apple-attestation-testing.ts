@@ -66,6 +66,10 @@ export interface TestDeviceAttestationOptions {
   udid: string;
   nonce: Uint8Array;
   sip?: boolean;
+  /** Secure Boot level as the leaf reports it (default `full`); null leaves the extension out. */
+  secureBoot?: string | null;
+  /** Whether third-party kernel extensions are allowed (default false); null leaves the extension out. */
+  thirdPartyKexts?: boolean | null;
   notBefore?: Date;
 }
 
@@ -88,6 +92,8 @@ export function createTestAppleCa(opts: { created?: Date } = {}): { rootPem: str
         extension('1.2.840.113635.100.8.10.1', Buffer.from('26.2')),
         extension('1.2.840.113635.100.8.11.1', Buffer.from(opts.nonce)),
         extension('1.2.840.113635.100.8.13.1', der(0x01, Buffer.from([opts.sip === false ? 0 : 0xff]))),
+        ...(opts.secureBoot === null ? [] : [extension('1.2.840.113635.100.8.13.2', Buffer.from(opts.secureBoot ?? 'full'))]),
+        ...(opts.thirdPartyKexts === null ? [] : [extension('1.2.840.113635.100.8.13.3', der(0x01, Buffer.from([opts.thirdPartyKexts ? 0xff : 0])))]),
       ], opts.notBefore ?? new Date(Date.now() - 1000), 3);
       return [leaf.toString('base64'), sub.cert.toString('base64')];
     },
