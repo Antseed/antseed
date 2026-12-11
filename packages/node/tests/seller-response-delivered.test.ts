@@ -7,7 +7,7 @@
 import { describe, expect, it, vi } from 'vitest';
 import { identityFromPrivateKeyHex } from '../src/p2p/identity.js';
 import { decodeFrame } from '../src/p2p/message-protocol.js';
-import { encodeHttpRequest } from '../src/proxy/request-codec.js';
+import { decodeHttpResponse, encodeHttpRequest } from '../src/proxy/request-codec.js';
 import { SellerRequestHandler } from '../src/seller-request-handler.js';
 import { ConnectionState } from '../src/types/connection.js';
 import { MessageType } from '../src/types/protocol.js';
@@ -150,4 +150,63 @@ describe('seller answer delivery', () => {
       expect(endsAtFlush()).toBe(1);
     });
   }
+});
+
+describe('seller data answer delivery', () => {
+  /** A data call whose provider answers with `body` under `headers`; the node relays it or refuses it. */
+  async function serveData(headers: Record<string, string>, body: Uint8Array) {
+    const delivered: boolean[] = [];
+    const provider: Provider = {
+      name: 'api402',
+      services: ['flights'],
+      pricing: { defaults: { inputUsdPerMillion: 0, outputUsdPerMillion: 0 } },
+      serviceApiProtocols: { flights: ['http-402'] },
+      serviceUnitBillingModels: { flights: { 'http-402': { version: 1, components: [{ unit: 'completed_requests', priceUsd: 0.005 }] } } },
+      maxConcurrency: 4,
+      getCapacity: () => ({ current: 0, max: 4 }),
+      handleRequest: async (request) => ({ requestId: request.requestId, statusCode: 200, headers, body }),
+      onResponseDelivered: (_request, wasDelivered) => { delivered.push(wasDelivered); },
+    };
+    const frames: Uint8Array[] = [];
+    const conn = {
+      state: ConnectionState.Open,
+      send(frame: Uint8Array) { frames.push(frame); },
+      whenFlushed: vi.fn(async () => true),
+      on() {},
+      off() {},
+      hasRemoteCapability: () => false,
+      remoteAddress: '203.0.113.7',
+    };
+    const handler = new SellerRequestHandler({
+      identity: identityFromPrivateKeyHex('11'.repeat(32)),
+      providers: [provider],
+      sellerPaymentManager: null,
+      sessionTracker: null,
+      channelsClient: null,
+      announcer: null,
+      emit: () => true,
+    });
+    const { mux } = handler.handleConnection(conn as never, '22'.repeat(20), { sendNeedAuth: vi.fn(), sendPaymentRequired: vi.fn() } as never, new VerificationMux(conn as never));
+    await mux.handleFrame({
+      type: MessageType.HttpRequest,
+      messageId: 1,
+      payload: encodeHttpRequest({ requestId: 'req-data', method: 'GET', path: '/v1/data/flights/export', headers: {}, body: new Uint8Array() }),
+    });
+    const statuses = frames
+      .map((frame) => decodeFrame(frame)!.message!)
+      .filter((message) => message.type === MessageType.HttpResponse)
+      .map((message) => decodeHttpResponse(message.payload).statusCode);
+    return { delivered, statuses };
+  }
+
+  it('tells the provider its answer did not reach the buyer when the node sent its own refusal instead', async () => {
+    // Labelled gzip but not gzip: the node answers 502 itself, and none of the provider's answer goes out.
+    const refused = await serveData({ 'content-type': 'application/json', 'content-encoding': 'gzip' }, encoder.encode('not gzip'));
+    expect(refused.statuses).toEqual([502]);
+    await vi.waitFor(() => expect(refused.delivered).toEqual([false]));
+
+    const relayed = await serveData({ 'content-type': 'application/json' }, encoder.encode('{"rows":[]}'));
+    expect(relayed.statuses).toEqual([200]);
+    await vi.waitFor(() => expect(relayed.delivered).toEqual([true]));
+  });
 });
