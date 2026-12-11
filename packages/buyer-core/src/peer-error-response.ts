@@ -161,9 +161,13 @@ export function describeFreeTierLimit(limit: FreeTierLimit): string {
   return `${reached}${resets}${stake}`;
 }
 
-/** Whether `response` is a seller's free-tier refusal (429 `free_tier_exhausted`). */
+/**
+ * Whether `response` is a seller's free-tier refusal (429 `free_tier_exhausted`). A data API's own
+ * 429 (the seller node marked it) never is, whatever its body says: it is not read.
+ */
 export function isFreeTierExhaustedResponse(response: SerializedHttpResponse): boolean {
-  return response.statusCode === 429 && parsePeerError(response).id === FREE_TIER_EXHAUSTED_ERROR_ID;
+  return response.statusCode === 429 && !isDataProviderResponse(response)
+    && parsePeerError(response).id === FREE_TIER_EXHAUSTED_ERROR_ID;
 }
 
 function parsePeerError(response: SerializedHttpResponse): PeerErrorDetails {

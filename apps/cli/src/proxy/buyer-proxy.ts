@@ -6511,6 +6511,11 @@ export class BuyerProxy {
       upstream: SerializedHttpResponse,
       allowTranslation: boolean,
     ): { response: SerializedHttpResponse; freeTierRefusal: SerializedHttpResponse | null; adaptedNoAnswer: boolean | undefined; untranslatedClientEmpty: boolean } => {
+      // A data API's own answer (the seller node marked it), an error, a 413 or a 402 among them,
+      // reaches the client byte for byte: no inference adapter or error scrubber reads it.
+      if (dataCall && isDataProviderResponse(upstream)) {
+        return { response: upstream, freeTierRefusal: null, adaptedNoAnswer: undefined, untranslatedClientEmpty: false }
+      }
       let prepared = adaptBuyerFaultErrorResponse(upstream, requestProtocol)
       const freeTierRefusal = adaptFreeTierRefusal(prepared)
       prepared = freeTierRefusal ?? adaptPeerResponse(prepared)
@@ -6534,11 +6539,8 @@ export class BuyerProxy {
         }
       }
       prepared = adaptOpenAICompatibleErrorResponse(prepared, requestProtocol)
-      // A data API's own answer (the seller node marked it), its 413 and its 402 among them,
-      // reaches the client unchanged.
-      const dataApiAnswer = dataCall && isDataProviderResponse(prepared)
-      if (!dataApiAnswer) prepared = this._withFriendlyUploadLimitError(prepared, requestForPeer.body.length, requestedService)
-      if (prepared.statusCode === 402 && !dataApiAnswer) {
+      prepared = this._withFriendlyUploadLimitError(prepared, requestForPeer.body.length, requestedService)
+      if (prepared.statusCode === 402) {
         prepared = inject402PeerId(prepared, selectedPeer.peerId)
       }
       return { response: prepared, freeTierRefusal, adaptedNoAnswer, untranslatedClientEmpty }
