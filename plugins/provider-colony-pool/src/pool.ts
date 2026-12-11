@@ -303,6 +303,11 @@ interface ConnectedWorker {
   missedPings: number;
   /** Buyer writes the worker's connection is paused for: it reads none of the worker's frames until they drain. */
   heldBack: number;
+  /**
+   * Frames that arrived while held back: pausing stops the socket, but frames
+   * it had already read still arrive. Handled in order once the buyer drains.
+   */
+  backlog: WorkerFrame[];
   /** Shared with the pool's rank table, so it outlives this connection. */
   rank: WorkerRank;
 }
@@ -844,7 +849,11 @@ export class ColonyPool {
       clearInterval(watch);
       if (--worker.heldBack === 0) {
         worker.missedPings = 0;
-        worker.ws.resume();
+        // A frame from the backlog can hold the worker back again; it stays paused until that drains too.
+        while (worker.heldBack === 0 && worker.backlog.length > 0 && this.workers.get(worker.address) === worker) {
+          this.handleFrame(worker, worker.backlog.shift()!);
+        }
+        if (worker.heldBack === 0) worker.ws.resume();
       }
     };
     // The response ending (cancelled, timed out, failed) releases it too: its writes no longer matter.
@@ -891,6 +900,10 @@ export class ColonyPool {
         if (frame.t !== 'hello') return;
         clearTimeout(helloTimer);
         worker = this.authenticate(ws, nonce, frame);
+        return;
+      }
+      if (worker.heldBack > 0 || worker.backlog.length > 0) {
+        worker.backlog.push(frame);
         return;
       }
       this.handleFrame(worker, frame);
@@ -989,6 +1002,7 @@ export class ColonyPool {
       assignedAt: [],
       missedPings: 0,
       heldBack: 0,
+      backlog: [],
       rank,
     };
     ws.on('pong', () => { worker.missedPings = 0; });
