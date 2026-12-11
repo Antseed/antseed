@@ -161,6 +161,31 @@ describe('data services in peer metadata', () => {
       });
       expect(messages.some((message) => message.startsWith(`Service "${name}" cannot be named in a /v1/data/ path`)), name).toBe(true);
     }
+    const peerId = 'ab'.repeat(20);
+    for (const [name, rule] of [
+      ['טיסות', 'is not printable ASCII'],
+      ['flights\u00e9', 'is not printable ASCII'],
+      [`${peerId}@flights`, 'reads as a seller pin'],
+      [`0x${peerId.toUpperCase()}@flights`, 'reads as a seller pin'],
+    ] as const) {
+      const messages = errorsFor((p) => {
+        p.services = [name];
+        p.serviceApiProtocols = { [name]: ['http-402'] };
+        p.serviceUnitBillingModels = { [name]: { 'http-402': perCall(0.005) } };
+        p.serviceCategories = undefined;
+      });
+      expect(messages.some((message) => message.startsWith(`Service "${name}" ${rule}`)), name).toBe(true);
+    }
+    // An "@" alone, a short hex prefix, or a name with no model key is a plain name.
+    for (const name of ['flights@v2', 'abcdef@flights', '~~']) {
+      const messages = errorsFor((p) => {
+        p.services = [name];
+        p.serviceApiProtocols = { [name]: ['http-402'] };
+        p.serviceUnitBillingModels = { [name]: { 'http-402': perCall(0.005) } };
+        p.serviceCategories = undefined;
+      });
+      expect(messages, name).toEqual([]);
+    }
   });
 
   it('lists a data price only when every call pays it', () => {

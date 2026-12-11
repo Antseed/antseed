@@ -121,6 +121,10 @@ backed by one API, it:
   its own margin, as a `completed_requests` price under `serviceUnitBillingModels`. A data service
   announces `http-402` and no other protocol: a seller that also sells chat does it under another
   service name;
+- names it so a buyer can call it: printable ASCII, with no `/`, `\`, control character or
+  surrounding space, not `.` or `..`, and not starting like a seller pin (a 40-hex peer id, then
+  `@`). A buyer matches the name exactly, letter case included. One provider name offers it from
+  one upstream: each upstream keeps its own state, so two of them under one name are refused;
 - answers every request under `/v1/data/<service>/` by calling the API at the rest of the path,
   paying the API's 402 with its own wallet or a payment service it uses, and returns the API's
   answer as is;
