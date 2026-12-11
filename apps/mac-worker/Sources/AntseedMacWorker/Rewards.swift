@@ -116,7 +116,7 @@ extension Chain {
         }
         let weighted = epochs.filter { abiDecimal(weights[$0] ?? Data()) > 0 }
         // A one-epoch uint256[]: its offset, length and element after the address.
-        func oneEpoch(_ epoch: Int) -> Data { Data(abiWord(0x40) + abiWord(1) + abiWord(UInt64(epoch))) }
+        @Sendable func oneEpoch(_ epoch: Int) -> Data { Data(abiWord(0x40) + abiWord(1) + abiWord(UInt64(epoch))) }
         async let owedRead = reads(weighted) { epoch in
             Read(to: pool, data: Self.selector("pendingAnts(address,uint256[])") + account + oneEpoch(epoch))
         }

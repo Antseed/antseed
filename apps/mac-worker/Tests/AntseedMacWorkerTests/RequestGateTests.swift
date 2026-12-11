@@ -191,7 +191,7 @@ final class LocalModelLifecycleTests: XCTestCase {
 
         LocalModel.stopEngine(in: directory, engine: engine)
         do {
-            try await loading.value
+            _ = try await loading.value
             XCTFail("a stopped download does not finish loading")
         } catch {}
         XCTAssertNotEqual(kill(pid, 0), 0, "the download process is gone")

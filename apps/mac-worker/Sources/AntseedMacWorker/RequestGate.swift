@@ -25,12 +25,12 @@ enum ChannelCheck {
 @MainActor
 final class RequestGate {
     /// Requests served at once (announced to the pool as `maxConcurrency`).
-    static let maxConcurrency = 1
+    nonisolated static let maxConcurrency = 1
     /// Pool checks: decrypted body and prompt bounds, output tokens, and rate.
     static let checkBodyBytes = 8 * 1024
     static let checkPromptTokens = 2048
     static let checkMaxTokens = 16
-    static let checksPerHour = 240
+    nonisolated static let checksPerHour = 240
     /// A buyer request's signed expiry may be at most this far ahead (the buyer's 600 s, plus clock skew).
     static let maxRequestLifetime: TimeInterval = 660
 
