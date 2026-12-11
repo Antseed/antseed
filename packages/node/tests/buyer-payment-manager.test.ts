@@ -2573,6 +2573,43 @@ describe('BuyerPaymentManager', () => {
     expect(mux.sentSpendingAuths.length).toBe(1);
   });
 
+  it('keeps a data call billed per request when its session ends while the call is in flight', async () => {
+    const sellerPeerId = fakePeerId('seller-data-rollover');
+    await manager.authorizeSpending(sellerPeerId, mux, 10_000n, TEST_PRICING);
+    const unitModel = { version: 1 as const, components: [{ unit: 'completed_requests' as const, priceUsd: 0.05 }] };
+    const track = (requestId: string, serviceApiProtocol: string, path: string) => {
+      const captured = captureUnitBillingContext({
+        sellerPeerId, provider: 'api402', service: 'flights', serviceApiProtocol,
+        request: { requestId, method: 'GET', path, headers: {}, body: new Uint8Array() },
+      });
+      manager.trackRequestBilling(requestId, { context: captured.context, requestFacts: captured.requestFacts, estimatedCostUsdc: 50_000n, tokenPricing: TEST_PRICING, unitModel });
+    };
+    track('req-data-inflight', 'http-402', '/v1/data/flights/search');
+    track('req-chat-inflight', 'openai-chat-completions', '/v1/chat/completions');
+
+    // What retireSession does to the exhausted channel while both calls are in flight.
+    manager.cleanupSession(sellerPeerId);
+
+    expect(manager.getRequestBilling('req-data-inflight')?.requestFacts?.kind).toBe('data');
+    expect(manager.getRequestBilling('req-chat-inflight')).toBeUndefined();
+
+    // The data answer then lands on the channel that replaced it: still one exact price and no tokens.
+    const channelId = await manager.authorizeSpending(sellerPeerId, mux, 10_000n, TEST_PRICING);
+    manager.recordObservedUnitUsage('req-data-inflight', { units: { completed_requests: 1 } });
+    manager.recordDeliveredResponse(sellerPeerId, 'req-data-inflight', { costUsdc: 50_000n });
+    mux.sentSpendingAuths.length = 0;
+    const needAuth = (cost: bigint, outputTokens = '0') => ({
+      channelId, requestId: 'req-data-inflight', requiredCumulativeAmount: cost.toString(), currentAcceptedCumulative: '0',
+      deposit: '5000000', lastRequestCost: cost.toString(), inputTokens: '0', outputTokens,
+      billingUsage: { version: 1 as const, units: { completed_requests: '1' } },
+    });
+    await manager.handleNeedAuth(sellerPeerId, needAuth(50_000n, '100'), mux);
+    await manager.handleNeedAuth(sellerPeerId, needAuth(60_000n), mux);
+    expect(mux.sentSpendingAuths.length).toBe(0);
+    await manager.handleNeedAuth(sellerPeerId, needAuth(50_000n), mux);
+    expect(mux.sentSpendingAuths.length).toBe(1);
+  });
+
   it('handleNeedAuth rejects image billingUsage claiming more images than the buyer observed', async () => {
     const sellerPeerId = fakePeerId('seller-image-observed');
     const channelId = await manager.authorizeSpending(
