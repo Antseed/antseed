@@ -158,13 +158,14 @@ final class WorkerController: ObservableObject {
     private lazy var payments = WorkerPaymentLedger(file: config.dataDirectory.appendingPathComponent("payments.json"))
     /// Answers sent whole, owed once the pool says their buyer took them.
     private lazy var deliveries = AnswerDeliveries(ledger: payments)
-    /// Channels whose buyer requested a timeout close, read again until they end.
-    private var closingChannels: [String: Task<Void, Never>] = [:]
-    /// How often a closing channel is read again, for how long at most, and how many are watched at once;
-    /// past either it is checked as it stands (the node worker's DEFAULT_CLOSE_RECHECK_MS and the rest).
-    private static let closeRecheck: Duration = .seconds(60)
-    private static let closeWatchLimit: TimeInterval = 24 * 3600
-    private static let maxClosing = 1_000
+    /// Channels whose buyer requested a timeout close, read until they end and their final credit was checked.
+    private lazy var closingChannels = ClosingChannels(ledger: payments, read: { [weak self] channel, close in
+        guard let self else { throw CancellationError() }
+        return try await Chain(rpcURLs: self.config.rpcURLs, timeout: 2)
+            .channelState(channel: channel, buyer: close.buyer, pool: close.pool, channels: close.channels).ended
+    }, finalCheck: { [weak self] channel, trusted, close in
+        await self?.checkClosedChannel(channel, trusted: trusted, pool: close.pool) ?? false
+    })
     /// On-chain channel checks (when an RPC is set), each read bounded so a slow RPC can't hold a request.
     /// Its verdicts are for `verdictsSeller` only: a challenge naming another pool seller starts a fresh one,
     /// whatever happened to the connection in between.
@@ -180,10 +181,8 @@ final class WorkerController: ObservableObject {
                 if self.channelDeposits.count >= 10_000 { self.channelDeposits.removeAll() }
                 self.channelDeposits[channel.lowercased()] = state.deposit
             }
-            if state.ended {
-                self.channelEnded(channel, pool: pool)
-            } else if state.closed {
-                self.watchClose(channel, buyer: buyer, pool: pool, channels: trusted)
+            if state.closed {
+                self.closingChannels.watch(channel, buyer: buyer, pool: pool, channels: trusted, ended: state.ended)
             }
             return state.belongs
         }
@@ -196,38 +195,6 @@ final class WorkerController: ObservableObject {
     }
 
     var address: String { keys.ethereum.address }
-
-    /// A channel this Mac served on ended: forget its account, and check the pool's final credit against it.
-    private func channelEnded(_ channel: String, pool: String) {
-        closingChannels.removeValue(forKey: channel.lowercased())?.cancel()
-        // It never serves again, so its account can go: no old payment can be replayed on it.
-        let trusted = payments.forget(channel: channel)
-        // Once it ended, only the buyer's signed payment can still add to the pool's credit there.
-        if trusted > 0 { Task { await checkClosedChannel(channel, trusted: trusted, pool: pool) } }
-    }
-
-    /// `channel`'s buyer requested a timeout close: it serves nothing more, but its account stays until
-    /// the channel ends (the buyer withdraws, or the seller closes it), so the final credit check runs
-    /// against it then. Read again every `closeRecheck` until it does.
-    private func watchClose(_ channel: String, buyer: String, pool: String, channels: String) {
-        let key = channel.lowercased()
-        guard closingChannels[key] == nil else { return }
-        guard closingChannels.count < Self.maxClosing else { return channelEnded(channel, pool: pool) }
-        payments.closing(channel: channel)
-        let giveUpAt = Date().addingTimeInterval(Self.closeWatchLimit)
-        let rpcURLs = config.rpcURLs
-        closingChannels[key] = Task { [weak self] in
-            while !Task.isCancelled {
-                try? await Task.sleep(for: Self.closeRecheck)
-                guard !Task.isCancelled, let self else { return }
-                let state = try? await Chain(rpcURLs: rpcURLs, timeout: 2).channelState(channel: channel, buyer: buyer, pool: pool, channels: channels)
-                if state?.ended == true || Date() >= giveUpAt {
-                    self.channelEnded(channel, pool: pool)
-                    return
-                }
-            }
-        }
-    }
 
     private func log(_ line: String) {
         Self.append(line, to: config.logFile)
@@ -306,6 +273,8 @@ final class WorkerController: ObservableObject {
         terminationSignal.resume()
         log("Antseed Colony \(config.name) · payout address \(address)")
         mac.start()
+        // Channels whose close was pending when the app last quit are still read until they end.
+        closingChannels.start()
         startPolling()
         if localAPI.enabled { startLocalAPI() }
         Task {
@@ -927,21 +896,24 @@ final class WorkerController: ObservableObject {
     /// the buyer's payments attributed to it (`trusted`). An honest pool settles an auth that pays
     /// at least that, so a shortfall means it settled an older payment and closed without the newer
     /// one. The pool's seller can still pay it from what the channel holds until that is released
-    /// (WorkerPayment.closedChannelNote); this Mac sends no transaction.
-    private func checkClosedChannel(_ channel: String, trusted: UInt64, pool: String) async {
+    /// (WorkerPayment.closedChannelNote); this Mac sends no transaction. Returns whether the check
+    /// ran (false when the credit could not be read).
+    private func checkClosedChannel(_ channel: String, trusted: UInt64, pool: String) async -> Bool {
         let rpcURLs = config.rpcURLs
-        guard !rpcURLs.isEmpty else { return }
+        guard !rpcURLs.isEmpty else { return true }
         do {
             let chain = Chain(rpcURLs: rpcURLs, timeout: 2)
             guard let credit = try await chain.poolCredit(channel: channel, worker: address, pool: pool),
-                  credit.credited < trusted else { return }
+                  credit.credited < trusted else { return true }
             let releaseAt = credit.held > 0 ? try await chain.heldReleaseAt(channel: channel, pool: pool) : 0
             if let note = WorkerPayment.closedChannelNote(channel: channel, trusted: trusted, credited: credit.credited,
                                                           held: credit.held, releaseAt: releaseAt) {
                 log(note)
             }
+            return true
         } catch {
             log("could not read what the pool credited this Mac on closed channel \(channel.prefix(18))…: \(error.localizedDescription)")
+            return false
         }
     }
 

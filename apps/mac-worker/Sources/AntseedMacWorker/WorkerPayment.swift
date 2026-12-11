@@ -244,6 +244,16 @@ final class WorkerPaymentLedger {
         var attributed: UInt64
     }
 
+    /// A channel whose buyer requested a timeout close (or that ended), kept until its final credit was
+    /// checked: the buyer, pool and Channels contract to read it with, and when the close was first seen
+    /// (unix seconds). The node worker's ClosingChannel.
+    struct Closing: Codable, Equatable {
+        var buyer: String
+        var pool: String
+        var channels: String
+        var since: Double
+    }
+
     struct Account: Codable {
         /// The most a buyer-signed payment attributed to this worker (a lower, older one never lowers it).
         var paid: UInt64 = 0
@@ -261,11 +271,11 @@ final class WorkerPaymentLedger {
         /// Requests admitted and still running, an answer waiting on the pool's word that its buyer took it
         /// included (never saved: none survive a restart).
         var running = 0
-        /// Its buyer requested a timeout close: it takes no more requests, and is kept until the channel
-        /// ends (never saved: the close is noticed again on the channel's next read).
-        var closing = false
+        /// Its buyer requested a timeout close: it takes no more requests, and is kept (saved too) until the
+        /// channel ended and its final credit was checked.
+        var closing: Closing?
 
-        enum CodingKeys: String, CodingKey { case paid, owed, settledCost, provisional, checkpoints, interrupted }
+        enum CodingKeys: String, CodingKey { case paid, owed, settledCost, provisional, checkpoints, interrupted, closing }
     }
 
     private struct Snapshot: Codable {
@@ -312,7 +322,7 @@ final class WorkerPaymentLedger {
         }
         order.append(key)
         defer { save() }
-        guard !account.closing else {
+        guard account.closing == nil else {
             accounts[key] = account
             return "This channel's buyer requested its close; it takes no more requests"
         }
@@ -369,16 +379,35 @@ final class WorkerPaymentLedger {
         save()
     }
 
-    /// `channel`'s buyer requested a timeout close: it takes no more requests, but its account stays (never
-    /// evicted) until `forget`, once the channel ended, so its final credit can still be checked.
-    func closing(channel: String) {
+    /// `channel`'s buyer (`buyer`, with `pool` on the Channels contract `channels`) requested a timeout
+    /// close, or the channel ended: it takes no more requests, but its account stays (never evicted, and
+    /// saved) until `forget`, once the channel ended and its final credit was checked against what was
+    /// signed. Returns whether this worker has an account there.
+    @discardableResult
+    func closing(channel: String, buyer: String, pool: String, channels: String) -> Bool {
         let key = channel.lowercased()
-        accounts[key]?.closing = true
+        guard var account = accounts[key] else { return false }
+        if account.closing == nil {
+            account.closing = Closing(buyer: buyer.lowercased(), pool: pool.lowercased(), channels: channels.lowercased(),
+                                      since: now().timeIntervalSince1970)
+            accounts[key] = account
+            save()
+        }
+        return true
+    }
+
+    /// The channels kept until their close finishes (`closing`), oldest first.
+    var closingChannels: [(channel: String, close: Closing)] {
+        accounts.compactMap { key, account in account.closing.map { (key, $0) } }.sorted { $0.close.since < $1.close.since }
+    }
+
+    /// The most a buyer-signed payment on `channel` attributed to this worker (0 when none).
+    func trusted(channel: String) -> UInt64 {
+        accounts[channel.lowercased()]?.paid ?? 0
     }
 
     /// Forget `channel`: it ended on-chain, so it never gets another request to replay a payment on.
-    /// Returns the most a buyer-signed payment there attributed to this worker (0 when none), to
-    /// compare with what the pool finally credited it.
+    /// Returns the most a buyer-signed payment there attributed to this worker (0 when none).
     @discardableResult
     func forget(channel: String) -> UInt64 {
         let key = channel.lowercased()
@@ -462,7 +491,7 @@ final class WorkerPaymentLedger {
     /// channel's payment never pays for new answers (see admit).
     private func evictOne() -> Bool {
         guard let index = order.firstIndex(where: { key in
-            accounts[key].map { $0.running == 0 && !$0.closing } ?? true
+            accounts[key].map { $0.running == 0 && $0.closing == nil } ?? true
         }) else { return false }
         accounts.removeValue(forKey: order.remove(at: index))
         return true

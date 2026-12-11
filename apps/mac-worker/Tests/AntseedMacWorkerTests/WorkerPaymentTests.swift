@@ -396,14 +396,41 @@ final class WorkerPaymentTests: XCTestCase {
         let channelAt = { (i: Int) in "0x" + String(repeating: "0", count: 64 - String(i, radix: 16).count) + String(i, radix: 16) }
         XCTAssertNil(ledger.admit(channel: channelAt(0), attributed: 9_000))
         ledger.served(channel: channelAt(0), cost: 9_000)
-        ledger.closing(channel: channelAt(0))
+        XCTAssertTrue(ledger.closing(channel: channelAt(0), buyer: buyer, pool: worker, channels: channels))
         XCTAssertEqual(ledger.admit(channel: channelAt(0), attributed: 9_000), "This channel's buyer requested its close; it takes no more requests")
         // Never evicted for room while its close is pending.
         for i in 1...10_000 {
             XCTAssertNil(ledger.admit(channel: channelAt(i), attributed: 0))
             ledger.released(channel: channelAt(i))
         }
+        XCTAssertEqual(ledger.trusted(channel: channelAt(0)), 9_000)
         XCTAssertEqual(ledger.forget(channel: channelAt(0)), 9_000)
+        // A channel it has no account on has nothing to keep.
+        XCTAssertFalse(ledger.closing(channel: channelAt(10_001), buyer: buyer, pool: worker, channels: channels))
+    }
+
+    @MainActor
+    func testKeepsAClosingChannelsAccountAndSignedBaselineAcrossARestart() {
+        let file = FileManager.default.temporaryDirectory.appendingPathComponent("payments-\(UUID().uuidString).json")
+        defer { try? FileManager.default.removeItem(at: file) }
+        var now = Date(timeIntervalSince1970: 5_000)
+        let ledger = WorkerPaymentLedger(file: file, now: { now })
+        XCTAssertNil(ledger.admit(channel: channel, attributed: 0))
+        ledger.served(channel: channel, cost: 9_000)
+        XCTAssertNil(ledger.admit(channel: channel, attributed: 9_000, cumulative: 10_000))
+        ledger.released(channel: channel)
+        ledger.closing(channel: channel, buyer: buyer, pool: worker, channels: channels)
+        now = Date(timeIntervalSince1970: 9_000)
+        // Seen again later: still the first time it was seen.
+        ledger.closing(channel: channel, buyer: buyer, pool: worker, channels: channels)
+        let restarted = WorkerPaymentLedger(file: file, now: { now })
+        XCTAssertEqual(restarted.closingChannels.map(\.channel), [channel])
+        XCTAssertEqual(restarted.closingChannels.first?.close,
+                       WorkerPaymentLedger.Closing(buyer: buyer.lowercased(), pool: worker, channels: channels, since: 5_000))
+        XCTAssertEqual(restarted.admit(channel: channel, attributed: 9_000), "This channel's buyer requested its close; it takes no more requests")
+        XCTAssertEqual(restarted.trusted(channel: channel), 9_000)
+        restarted.forget(channel: channel)
+        XCTAssertTrue(WorkerPaymentLedger(file: file).closingChannels.isEmpty)
     }
 
     @MainActor

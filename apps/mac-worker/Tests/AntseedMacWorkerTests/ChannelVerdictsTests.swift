@@ -150,3 +150,99 @@ final class ChannelRecordTests: XCTestCase {
         XCTAssertTrue(classify(Data(count: 64)) == (nil, false, false))
     }
 }
+
+@MainActor
+final class ClosingChannelsTests: XCTestCase {
+    private let channel = "0x" + String(repeating: "ab", count: 32)
+    private let buyer = "0x70997970c51812dc3a010c7d01b50e0d17dc79c8"
+    private let pool = "0x00000000000000000000000000000000000000aa"
+    private let channels = "0x3000000000000000000000000000000000000003"
+
+    /// A ledger with 9 000 signed to this Mac on `channel`, saved to `file` when one is given.
+    private func ledger(_ file: URL?, now: @escaping () -> Date) -> WorkerPaymentLedger {
+        let ledger = WorkerPaymentLedger(file: file, now: now)
+        XCTAssertNil(ledger.admit(channel: channel, attributed: 0))
+        ledger.served(channel: channel, cost: 9_000)
+        XCTAssertNil(ledger.admit(channel: channel, attributed: 9_000, cumulative: 10_000))
+        ledger.released(channel: channel)
+        return ledger
+    }
+
+    func testKeepsTheAccountPastTheWatchLimitUntilTheChannelEndsAndItsFinalCreditWasRead() async {
+        let file = FileManager.default.temporaryDirectory.appendingPathComponent("payments-\(UUID().uuidString).json")
+        defer { try? FileManager.default.removeItem(at: file) }
+        var now = Date(timeIntervalSince1970: 1_000_000)
+        let ledger = ledger(file, now: { now })
+        var reads = 0
+        var ended = false
+        var creditReadable = false
+        var checked: [UInt64] = []
+        let watch = ClosingChannels(ledger: ledger, recheck: .seconds(3600), now: { now }, read: { _, _ in
+            reads += 1
+            return ended
+        }, finalCheck: { _, trusted, close in
+            XCTAssertEqual(close.pool, self.pool)
+            guard creditReadable else { return false }
+            checked.append(trusted)
+            return true
+        })
+        watch.watch(channel, buyer: buyer, pool: pool, channels: channels, ended: false)
+        defer { watch.stop() }
+        XCTAssertEqual(ledger.admit(channel: channel, attributed: 9_000), "This channel's buyer requested its close; it takes no more requests")
+        // Still closing after a day: kept, and read once an hour from then on.
+        now += 24 * 3600
+        await watch.pass()
+        await watch.pass()
+        XCTAssertEqual(reads, 1)
+        XCTAssertEqual(ledger.trusted(channel: channel), 9_000)
+        // It ends, but the pool's credit can't be read yet: kept for the next read.
+        ended = true
+        now += 3600
+        await watch.pass()
+        XCTAssertEqual(reads, 2)
+        XCTAssertEqual(ledger.closingChannels.count, 1)
+        // Read an hour later: checked against the signed baseline, and only then forgotten.
+        creditReadable = true
+        now += 3600
+        await watch.pass()
+        XCTAssertEqual(checked, [9_000])
+        XCTAssertTrue(ledger.closingChannels.isEmpty)
+        XCTAssertTrue(WorkerPaymentLedger(file: file).closingChannels.isEmpty)
+        let more = await watch.pass()
+        XCTAssertFalse(more)
+    }
+
+    func testResumesAChannelWhoseClosePendedAcrossARestart() async {
+        let file = FileManager.default.temporaryDirectory.appendingPathComponent("payments-\(UUID().uuidString).json")
+        defer { try? FileManager.default.removeItem(at: file) }
+        ledger(file, now: Date.init).closing(channel: channel, buyer: buyer, pool: pool, channels: channels)
+        let restarted = WorkerPaymentLedger(file: file)
+        var checked: [UInt64] = []
+        let watch = ClosingChannels(ledger: restarted, recheck: .milliseconds(20), read: { _, close in
+            XCTAssertEqual(close.buyer, self.buyer)
+            return true
+        }, finalCheck: { _, trusted, _ in
+            checked.append(trusted)
+            return true
+        })
+        watch.start()
+        defer { watch.stop() }
+        for _ in 0..<100 where !restarted.closingChannels.isEmpty { try? await Task.sleep(nanoseconds: 20_000_000) }
+        XCTAssertEqual(checked, [9_000])
+        XCTAssertTrue(restarted.closingChannels.isEmpty)
+    }
+
+    func testAnEndedChannelIsCheckedAtOnceAndOneWithoutAnAccountIsNotKept() async {
+        let ledger = ledger(nil, now: Date.init)
+        var checked: [UInt64] = []
+        let watch = ClosingChannels(ledger: ledger, read: { _, _ in XCTFail("an ended channel needs no read"); return true },
+                                    finalCheck: { _, trusted, _ in checked.append(trusted); return true })
+        defer { watch.stop() }
+        watch.watch("0x" + String(repeating: "cd", count: 32), buyer: buyer, pool: pool, channels: channels, ended: true)
+        XCTAssertTrue(ledger.closingChannels.isEmpty)
+        watch.watch(channel, buyer: buyer, pool: pool, channels: channels, ended: true)
+        for _ in 0..<100 where !ledger.closingChannels.isEmpty { try? await Task.sleep(nanoseconds: 10_000_000) }
+        XCTAssertEqual(checked, [9_000])
+        XCTAssertTrue(ledger.closingChannels.isEmpty)
+    }
+}

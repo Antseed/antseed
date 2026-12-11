@@ -122,3 +122,115 @@ private final class ResumeOnce: @unchecked Sendable {
         continuation?.resume(returning: value)
     }
 }
+
+/// Channels whose buyer requested a timeout close, or that ended (the node worker's watchClose). The
+/// ledger keeps each one's account, with the most its buyer signed to this Mac, until the channel has
+/// ended and what the pool finally credited there was checked against it. Each is read every
+/// `recheck` for `activeFor` after its close was seen, then every `reconcileEvery`, however long it
+/// takes to end; each pass reads at most `maxReads`.
+@MainActor
+final class ClosingChannels {
+    typealias Close = WorkerPaymentLedger.Closing
+    /// Whether `channel` has ended (no longer Active); throws when it couldn't be read.
+    typealias Read = @MainActor (_ channel: String, _ close: Close) async throws -> Bool
+    /// Check what the pool finally credited this Mac on the ended `channel` against `trusted`; false
+    /// when that couldn't be read, so the account stays for the next pass.
+    typealias FinalCheck = @MainActor (_ channel: String, _ trusted: UInt64, _ close: Close) async -> Bool
+
+    private let ledger: WorkerPaymentLedger
+    private let recheck: Duration
+    private let activeFor: TimeInterval
+    private let reconcileEvery: TimeInterval
+    private let maxReads: Int
+    private let now: () -> Date
+    private let read: Read
+    private let finalCheck: FinalCheck
+    private var loop: Task<Void, Never>?
+    /// Channels whose final credit is being checked now.
+    private var finishing: Set<String> = []
+    /// Channels past `activeFor`: when each is read next.
+    private var nextRead: [String: Date] = [:]
+
+    init(ledger: WorkerPaymentLedger, recheck: Duration = .seconds(60), activeFor: TimeInterval = 24 * 3600,
+         reconcileEvery: TimeInterval = 3600, maxReads: Int = 100, now: @escaping () -> Date = Date.init,
+         read: @escaping Read, finalCheck: @escaping FinalCheck) {
+        self.ledger = ledger
+        self.recheck = recheck
+        self.activeFor = activeFor
+        self.reconcileEvery = reconcileEvery
+        self.maxReads = maxReads
+        self.now = now
+        self.read = read
+        self.finalCheck = finalCheck
+    }
+
+    /// `channel`'s buyer requested a timeout close, or it ended (`ended`): it serves nothing more, and
+    /// its account stays until it ended and its final credit was checked. A channel this Mac has no
+    /// account on has nothing to check.
+    func watch(_ channel: String, buyer: String, pool: String, channels: String, ended: Bool) {
+        let key = channel.lowercased()
+        guard ledger.closing(channel: key, buyer: buyer, pool: pool, channels: channels) else { return }
+        if ended, let close = ledger.closingChannels.first(where: { $0.channel == key })?.close {
+            Task { await finish(key, close) }
+        }
+        start()
+    }
+
+    /// Read the ledger's closing channels every `recheck` while there are any, those kept from an
+    /// earlier run included.
+    func start() {
+        guard loop == nil, !ledger.closingChannels.isEmpty else { return }
+        let recheck = self.recheck
+        loop = Task { [weak self] in
+            while !Task.isCancelled {
+                try? await Task.sleep(for: recheck)
+                guard !Task.isCancelled, let self else { return }
+                if await !self.pass() {
+                    self.loop = nil
+                    return
+                }
+            }
+        }
+    }
+
+    func stop() {
+        loop?.cancel()
+        loop = nil
+    }
+
+    /// One pass over the closing channels; false once none is left.
+    @discardableResult
+    func pass() async -> Bool {
+        let closing = ledger.closingChannels
+        guard !closing.isEmpty else { return false }
+        let now = self.now()
+        var due: [(channel: String, close: Close)] = []
+        for entry in closing where due.count < maxReads {
+            guard !finishing.contains(entry.channel), nextRead[entry.channel].map({ $0 <= now }) ?? true else { continue }
+            if now.timeIntervalSince1970 - entry.close.since >= activeFor {
+                nextRead[entry.channel] = now.addingTimeInterval(reconcileEvery)
+            }
+            due.append(entry)
+        }
+        await withTaskGroup(of: Void.self) { group in
+            for (channel, close) in due {
+                group.addTask { @MainActor in
+                    guard (try? await self.read(channel, close)) == true else { return }
+                    await self.finish(channel, close)
+                }
+            }
+        }
+        return true
+    }
+
+    /// The closing `channel` ended: check its final credit, then forget its account (no old payment can
+    /// be replayed on it). When the credit can't be read the account stays, read again by a later pass.
+    private func finish(_ channel: String, _ close: Close) async {
+        guard finishing.insert(channel).inserted else { return }
+        defer { finishing.remove(channel) }
+        let trusted = ledger.trusted(channel: channel)
+        if trusted > 0, await !finalCheck(channel, trusted, close) { return }
+        ledger.forget(channel: channel)
+        nextRead[channel] = nil
+    }
+}
