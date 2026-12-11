@@ -224,12 +224,14 @@ interface ChannelAccount {
 
 /**
  * A channel whose buyer requested a timeout close (or that ended), kept until
- * its final credit was checked: the buyer and pool seller to read it with, and
- * when the close was first seen (ms).
+ * its final credit was checked: the buyer and pool seller to read it with, the
+ * Channels contract it was verified on (lowercase; null when the worker had
+ * none), and when the close was first seen (ms).
  */
 export interface ClosingChannel {
   buyer: string;
   seller: string;
+  channels: string | null;
   since: number;
 }
 
@@ -363,11 +365,13 @@ export class WorkerPaymentLedger {
    * its final credit was checked against what was signed. Returns whether this
    * worker has an account there.
    */
-  closing(channel: string, close: { buyer: string; seller: string }): boolean {
+  closing(channel: string, close: { buyer: string; seller: string; channels: string | null }): boolean {
     const account = this.accounts.get(channel.toLowerCase());
     if (!account) return false;
     if (!account.closing) {
-      account.closing = { buyer: close.buyer.toLowerCase(), seller: close.seller.toLowerCase(), since: this.now() };
+      account.closing = {
+        buyer: close.buyer.toLowerCase(), seller: close.seller.toLowerCase(), channels: close.channels?.toLowerCase() ?? null, since: this.now(),
+      };
       this.save();
     }
     return true;

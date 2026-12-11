@@ -987,7 +987,7 @@ describe('worker lifecycle', () => {
     await request('k2');
     await waitFor(() => fakePool.errorFor('k2') !== undefined);
     const kept = () => saved!.channels[CHANNEL]?.closing ?? null;
-    expect(kept()).toEqual({ buyer: buyer.address.toLowerCase(), seller: SELLER, since: 1_000_000 });
+    expect(kept()).toEqual({ buyer: buyer.address.toLowerCase(), seller: SELLER, channels: domain.channelsAddress, since: 1_000_000 });
     // A day later it is still closing: read once an hour from then on, and still kept.
     now += 24 * 60 * 60_000;
     let seen = reads;
@@ -1018,7 +1018,7 @@ describe('worker lifecycle', () => {
       channels: {
         [CHANNEL]: {
           paid: '9', owed: [], settledCost: '9', provisional: ['9'], checkpoints: [['501', '9']], interrupted: [],
-          closing: { buyer: buyer.address.toLowerCase(), seller: SELLER, since: Date.now() },
+          closing: { buyer: buyer.address.toLowerCase(), seller: SELLER, channels: null, since: Date.now() },
         },
       },
     };
@@ -1037,6 +1037,40 @@ describe('worker lifecycle', () => {
     session = { status: 3, closeRequestedAt: 1n };
     await waitFor(() => lines.some((line) => line.includes('closed with 9 of the 9')));
     await waitFor(() => saved!.channels[CHANNEL] === undefined);
+  });
+
+  it('keeps unread a closing channel saved under another Channels contract than the one it runs with', async () => {
+    upstream = await startUpstream((_body, res) => answer(res));
+    const closing = { buyer: buyer.address.toLowerCase(), seller: SELLER, since: Date.now() };
+    const account = { paid: '9', owed: [], settledCost: '9', provisional: ['9'], checkpoints: [['501', '9']] as Array<[string, string]>, interrupted: [] };
+    const OTHER_CHANNEL = `0x${'ef'.repeat(32)}`;
+    let saved: WorkerLedgerSnapshot | null = {
+      channels: {
+        [CHANNEL]: { ...account, closing: { ...closing, channels: '0x4000000000000000000000000000000000000004' } },
+        [OTHER_CHANNEL]: { ...account, closing: { ...closing, channels: '0x3000000000000000000000000000000000000003' } },
+      },
+    };
+    const store: WorkerLedgerStore = { load: () => saved, save: (snapshot) => { saved = snapshot; } };
+    const read: string[] = [];
+    const lines: string[] = [];
+    start({
+      ledgerStore: store,
+      channelsDomain: { chainId: 8453, channelsAddress: '0x3000000000000000000000000000000000000003' },
+      channelVerifier: trustedChannelVerifier(async (channel) => {
+        read.push(channel);
+        return { buyer: buyer.address, seller: SELLER, deposit: 1_000_000n, status: 3, closeRequestedAt: 1n };
+      }),
+      poolCredit: async () => ({ settled: 500n, credited: 9n, held: 0n }),
+      closeRecheckMs: 30,
+      log: (line: string) => lines.push(line),
+    } as Parameters<typeof start>[0]);
+    // The one under this worker's contract is read, checked and forgotten.
+    await waitFor(() => saved!.channels[OTHER_CHANNEL] === undefined);
+    await sleep(120);
+    // The other is never read on a contract it isn't on, and stays, reported once.
+    expect(read.every((channel) => channel === OTHER_CHANNEL)).toBe(true);
+    expect(saved!.channels[CHANNEL]?.closing?.channels).toBe('0x4000000000000000000000000000000000000004');
+    expect(lines.filter((line) => line.includes('closed under Channels contract 0x4000'))).toHaveLength(1);
   });
 
   it('counts no credit from a pool contract that is not a genuine AntseedColonyPool, and none before its check completes', async () => {

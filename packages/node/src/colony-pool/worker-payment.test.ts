@@ -25,6 +25,8 @@ const worker = '0x1000000000000000000000000000000000000001';
 const other = '0x2000000000000000000000000000000000000002';
 const channel = `0x${'ab'.repeat(32)}`;
 const domain = { chainId: 8453, channelsAddress: '0x3000000000000000000000000000000000000003' };
+/** The Channels contract a closing channel was verified on, as a checksummed address. */
+const CHANNELS = '0xAbC0000000000000000000000000000000000003';
 
 /** A SpendingAuth on `channel` attributing `amounts` to workers, signed by `signer` for `signedDomain`. */
 async function payment(
@@ -460,7 +462,7 @@ describe('worker payments', () => {
     const channelAt = (i: number) => `0x${i.toString(16).padStart(64, '0')}`;
     ledger.admit(channelAt(0), 9_000n);
     ledger.served(channelAt(0), 9_000n);
-    expect(ledger.closing(channelAt(0), { buyer: buyer.address, seller: other })).toBe(true);
+    expect(ledger.closing(channelAt(0), { buyer: buyer.address, seller: other, channels: CHANNELS })).toBe(true);
     expect(() => ledger.admit(channelAt(0), 9_000n)).toThrow(/requested its close/);
     // Never evicted for room while its close is pending.
     for (let i = 1; i <= MAX_TRACKED_CHANNELS; i++) {
@@ -470,7 +472,7 @@ describe('worker payments', () => {
     expect(ledger.trusted(channelAt(0))).toBe(9_000n);
     expect(ledger.forget(channelAt(0))).toBe(9_000n);
     // A channel it has no account on has nothing to keep.
-    expect(ledger.closing(channelAt(MAX_TRACKED_CHANNELS + 1), { buyer: buyer.address, seller: other })).toBe(false);
+    expect(ledger.closing(channelAt(MAX_TRACKED_CHANNELS + 1), { buyer: buyer.address, seller: other, channels: CHANNELS })).toBe(false);
   });
 
   it('keeps a closing channel\'s account and its signed baseline across a restart', () => {
@@ -483,12 +485,12 @@ describe('worker payments', () => {
     ledger.served(channel, 9_000n);
     ledger.admit(channel, 9_000n, 10_000n);
     ledger.released(channel);
-    ledger.closing(channel, { buyer: buyer.address, seller: other });
+    ledger.closing(channel, { buyer: buyer.address, seller: other, channels: CHANNELS });
     now = 9_000;
     // Seen again later: still the first time it was seen.
-    ledger.closing(channel, { buyer: buyer.address, seller: other });
+    ledger.closing(channel, { buyer: buyer.address, seller: other, channels: CHANNELS });
     const restarted = new WorkerPaymentLedger(store, () => now);
-    expect(restarted.closingChannels()).toEqual([{ channel, buyer: buyer.address.toLowerCase(), seller: other, since: 5_000 }]);
+    expect(restarted.closingChannels()).toEqual([{ channel, buyer: buyer.address.toLowerCase(), seller: other, channels: CHANNELS.toLowerCase(), since: 5_000 }]);
     expect(() => restarted.admit(channel, 9_000n)).toThrow(/requested its close/);
     expect(restarted.trusted(channel)).toBe(9_000n);
     // Never evicted for room after the restart either (not saving each of these keeps it quick).

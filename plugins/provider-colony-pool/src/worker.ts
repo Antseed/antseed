@@ -368,6 +368,8 @@ export class PoolWorker {
   private closeTimer: ReturnType<typeof setInterval> | null = null;
   /** Closing channels being read or checked now. */
   private readonly closeReads = new Set<string>();
+  /** Closing channels saved under another Channels contract than this worker's, already reported. */
+  private readonly otherChannelsCloses = new Set<string>();
   /** Closing channels past CLOSE_WATCH_MAX_MS: when each is read next (ms). */
   private readonly nextCloseRead = new Map<string, number>();
   private readonly upstreamUrl: URL;
@@ -626,9 +628,14 @@ export class PoolWorker {
    * this worker has no account on has nothing to check.
    */
   private watchClose(channel: string, buyer: string, seller: string, ended: boolean): void {
-    if (!this.payments.closing(channel, { buyer, seller })) return;
+    if (!this.payments.closing(channel, { buyer, seller, channels: this.channelsAddress() })) return;
     if (ended) void this.finishClose(channel, seller);
     this.watchClosing();
+  }
+
+  /** The Channels contract this worker verifies channels and reads credit on (lowercase), null without one. */
+  private channelsAddress(): string | null {
+    return this.opts.channelsDomain?.channelsAddress.toLowerCase() ?? null;
   }
 
   /** Read the ledger's closing channels every `closeRecheckMs` while there are any (none without a verifier). */
@@ -643,6 +650,9 @@ export class PoolWorker {
    * One pass over the closing channels: each is read every pass for
    * CLOSE_WATCH_MAX_MS after its close was seen, then every CLOSE_RECONCILE_MS,
    * however long it takes to end; a channel is never forgotten before that.
+   * One saved under another Channels contract than this worker's (a restart
+   * with another --channels-address) is kept unread: its end and final credit
+   * can only be read on its own contract.
    */
   private readClosing(): void {
     const closing = this.payments.closingChannels();
@@ -653,8 +663,16 @@ export class PoolWorker {
     }
     const now = this.clock();
     let reads = 0;
+    const channels = this.channelsAddress();
     for (const close of closing) {
       if (reads >= MAX_CLOSE_READS) break;
+      if (close.channels !== null && close.channels !== channels) {
+        if (!this.otherChannelsCloses.has(close.channel)) {
+          this.otherChannelsCloses.add(close.channel);
+          this.log(`channel ${close.channel.slice(0, 18)}… closed under Channels contract ${close.channels}, not ${channels ?? 'none'} that this worker reads; its account is kept until the worker runs with that contract again`);
+        }
+        continue;
+      }
       if (this.closeReads.has(close.channel) || (this.nextCloseRead.get(close.channel) ?? 0) > now) continue;
       reads++;
       if (now - close.since >= CLOSE_WATCH_MAX_MS) this.nextCloseRead.set(close.channel, now + CLOSE_RECONCILE_MS);
@@ -1004,6 +1022,9 @@ export class PoolWorker {
     let oversize = false;
     try {
       // A redirect would take the decrypted prompt off the configured server.
+      // The body goes as the buyer sent it, reasoning fields (`reasoning_effort`,
+      // `reasoning`, `thinking`, ...) included: the local server decides whether
+      // the model reasons, so this worker neither honors nor drops them.
       const upstream = await fetch(this.upstreamUrl, {
         method: WORKER_CHAT_ROUTE.method,
         redirect: 'error',
