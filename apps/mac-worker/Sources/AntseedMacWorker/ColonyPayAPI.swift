@@ -73,7 +73,8 @@ final class ColonyPayAPI {
         let claim: Any = payouts.rewards.map {
             [
                 "usdc": ColonyRewards.integerString($0.usdc), "ants": ColonyRewards.integerString($0.ants),
-                "antsEpochs": $0.antsEpochs, "unpulledEpochs": $0.unpulledEpochs, "workerAntsEpochs": $0.workerAntsEpochs,
+                "antsEpochs": $0.antsEpochs, "unpulledEpochs": $0.unpulledJSON, "emissions": $0.emissions,
+                "workerAntsEpochs": $0.workerAntsEpochs,
                 "antsTransferable": $0.antsTransferable, "outrightAnts": ColonyRewards.integerString($0.outrightAnts),
             ] as [String: Any]
         } ?? NSNull()

@@ -193,6 +193,56 @@ final class RewardsTests: XCTestCase {
         XCTAssertEqual(third["claimFresh"] as? Bool, true)
     }
 
+    /// The pool lists `pulls` as weighted and not pulled (`unpulledEpochAt`), in that order.
+    private func listed(_ pulls: [(String, UInt64)]) {
+        StubPoolRPC.on("unpulledEpochCount()") { _ in StubPoolRPC.word(UInt64(pulls.count)) }
+        StubPoolRPC.on("unpulledEpochAt(uint256)") { arguments in
+            let (source, epoch) = pulls[Int(RewardsTests.epoch(arguments))]
+            return StubPoolRPC.word(address: source) + StubPoolRPC.word(epoch)
+        }
+    }
+
+    /// After an emissions cutover, an epoch the wallet earned under the earlier emissions contract is
+    /// still pulled, from that contract; one the current contract already paid is not.
+    func testPullsAnEpochOwedOnlyByAnEarlierEmissionsContract() async throws {
+        let wallet = wallet
+        let current = "0x6000000000000000000000000000000000000006"
+        let earlier = "0x7000000000000000000000000000000000000007"
+        StubPoolRPC.on("operatorFeeBps()") { _ in StubPoolRPC.word(0) }
+        StubPoolRPC.on("registry()") { _ in StubPoolRPC.word(address: wallet) }
+        StubPoolRPC.on("emissions()") { _ in StubPoolRPC.word(address: current) }
+        // Both contracts are in epoch 3: epoch 1 under the earlier one has ended, epochs 3 and 5 have not.
+        listed([(earlier, 1), (current, 3), (earlier, 5)])
+        StubPoolRPC.on("currentEpoch()") { _ in StubPoolRPC.word(3) }
+        StubPoolRPC.on("epochWeight(uint256,address)") { arguments in
+            StubPoolRPC.word([1, 3, 5].contains(RewardsTests.epoch(arguments)) ? 4 : 0)
+        }
+        rewarded([1, 3, 5])
+
+        let rewards = try await chain().colonyRewards(pool: pool, account: wallet)
+        XCTAssertEqual(rewards.emissions, current)
+        XCTAssertEqual(rewards.unpulled, [EmissionsPull(source: earlier, epoch: 1)], "only what has ended on its own contract")
+        XCTAssertFalse(rewards.isEmpty)
+        let json = try XCTUnwrap(rewards.unpulledJSON.first as? [String: Any])
+        XCTAssertEqual(json["source"] as? String, earlier)
+        XCTAssertEqual(json["epoch"] as? Int, 1)
+    }
+
+    /// The payments page gets the current contract's epochs bare and an earlier one's as pairs.
+    func testThePaymentsPageGetsEarlierSourcesAsPairs() {
+        let current = "0x6000000000000000000000000000000000000006"
+        let earlier = "0x7000000000000000000000000000000000000007"
+        let rewards = ColonyRewards(
+            usdc: 0, ants: 0, antsEpochs: [],
+            unpulled: [EmissionsPull(source: current, epoch: 2), EmissionsPull(source: earlier, epoch: 2)],
+            emissions: current
+        )
+        XCTAssertEqual(rewards.unpulledEpochs, [2])
+        XCTAssertEqual(rewards.unpulledJSON.count, 2)
+        XCTAssertEqual(rewards.unpulledJSON[0] as? Int, 2)
+        XCTAssertEqual((rewards.unpulledJSON[1] as? [String: Any])?["source"] as? String, earlier)
+    }
+
     func testAFeeRecipientOfAPoolWithNoFeePullsNothing() async throws {
         let wallet = wallet
         StubPoolRPC.on("operatorFeeBps()") { _ in StubPoolRPC.word(0) }
