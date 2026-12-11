@@ -1,6 +1,6 @@
 import { readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { join, resolve } from 'node:path';
-import type { AntseedProviderPlugin, Provider } from '@antseed/node';
+import { announcedServicePricing, type AntseedProviderPlugin, type Provider } from '@antseed/node';
 import {
   buildServiceApiProtocols,
   COLONY_POOL_LEDGER_FILE,
@@ -100,13 +100,15 @@ const plugin: AntseedProviderPlugin = {
     if (catalog.length === 0) throw new Error('ANTSEED_ALLOWED_SERVICES must list the services this pool sells');
 
     const servicePricing = parseServicePricingJson(config['ANTSEED_SERVICE_PRICING_JSON']);
+    // At the prices buyers read from the announcement (float32): the seller bills, and workers
+    // are told, the same tariff, so a buyer's exact check of a worker answer's cost agrees.
     const pricing: Provider['pricing'] = {
-      defaults: {
+      defaults: announcedServicePricing({
         inputUsdPerMillion: parseNonNegativeNumber(config['ANTSEED_INPUT_USD_PER_MILLION'], 'ANTSEED_INPUT_USD_PER_MILLION', 0),
         outputUsdPerMillion: parseNonNegativeNumber(config['ANTSEED_OUTPUT_USD_PER_MILLION'], 'ANTSEED_OUTPUT_USD_PER_MILLION', 0),
         ...(config['ANTSEED_CACHED_INPUT_USD_PER_MILLION'] ? { cachedInputUsdPerMillion: parseNonNegativeNumber(config['ANTSEED_CACHED_INPUT_USD_PER_MILLION'], 'ANTSEED_CACHED_INPUT_USD_PER_MILLION', 0) } : {}),
-      },
-      ...(servicePricing ? { services: servicePricing } : {}),
+      }),
+      ...(servicePricing ? { services: Object.fromEntries(Object.entries(servicePricing).map(([service, price]) => [service, announcedServicePricing(price)])) } : {}),
     };
     // Workers are paid from what buyers pay, and a free request reaches them without a paid channel to bind.
     const free = catalog.filter((service) => !isChargeablePrice(pricing.services?.[service] ?? pricing.defaults));

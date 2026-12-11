@@ -1,3 +1,6 @@
+import { mkdtempSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import { describe, expect, it } from 'vitest';
 import plugin, { parseBooleanSetting } from './index.js';
 
@@ -12,6 +15,26 @@ describe('colony pool configuration', () => {
       ANTSEED_OUTPUT_USD_PER_MILLION: '1',
       ANTSEED_SERVICE_PRICING_JSON: JSON.stringify({ llama: { inputUsdPerMillion: 0, outputUsdPerMillion: 0 } }),
     })).toThrow(/can't sell llama for free/);
+  });
+
+  it('bills, and tells its workers, the tariff buyers read from its announcement', () => {
+    const dir = mkdtempSync(join(tmpdir(), 'colony-tariff-'));
+    try {
+      // Float32 metadata cannot carry 0.70000001 or 0.30000001: everyone prices with the number buyers read.
+      const provider = plugin.createProvider({
+        ...base,
+        ANTSEED_DATA_DIR: dir,
+        ANTSEED_OUTPUT_USD_PER_MILLION: '0.70000001',
+        ANTSEED_SERVICE_PRICING_JSON: JSON.stringify({ llama: { inputUsdPerMillion: 0.30000001, outputUsdPerMillion: 1, cachedInputUsdPerMillion: 0 } }),
+      });
+      expect(provider.pricing.defaults).toEqual({ inputUsdPerMillion: 0, outputUsdPerMillion: 0.7 });
+      // An explicit zero cached-input price stays zero.
+      expect(provider.pricing.services?.llama).toEqual({ inputUsdPerMillion: 0.3, outputUsdPerMillion: 1, cachedInputUsdPerMillion: 0 });
+      const welcomePrices = (provider as unknown as { pool: { opts: { prices: Record<string, unknown> } } }).pool.opts.prices;
+      expect(welcomePrices).toEqual({ qwen: provider.pricing.defaults, llama: provider.pricing.services?.llama });
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
   });
 
   it('refuses a protocol fee that is not a whole number of basis points up to 10000', () => {

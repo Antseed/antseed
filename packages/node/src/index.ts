@@ -251,6 +251,8 @@ export { ResourceOwnershipStore } from './resources/resource-ownership-store.js'
 export type { FreeTierConsumption } from './metering/storage.js';
 export { BalanceManager } from './payments/balance-manager.js';
 export {
+  announcedPrice,
+  announcedServicePricing,
   computeCostUsdc,
   estimateTokensFromBytes,
   estimateTokensFromBytesSampled,
