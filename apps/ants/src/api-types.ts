@@ -447,6 +447,16 @@ export interface StakeUsageRequest { side: 'seller' | 'buyer'; epochs: number; s
 export interface CompoundRequest { includeBuyer?: boolean; epochs: number; targetAgentId?: number; stakeAgentId?: number; }
 export interface SubmitProofRequest { artifact: unknown; }
 
+/**
+ * An epoch's seller emissions a colony pool can pull from `source`: the
+ * registry's current emissions contract (claimEpochEmissions), or one it
+ * replaced that the pool earned under (claimEpochEmissionsFrom).
+ */
+export interface ColonyEmissionsPull {
+  source: string;
+  epoch: number;
+}
+
 /** What AntseedColonyPool contracts owe this wallet as the payout address of one or more Macs. */
 export interface ColonyPoolsView {
   pools: Array<{
@@ -465,11 +475,12 @@ export interface ColonyPoolsView {
     antsEpochs: number[];
     /**
      * Finished epochs whose emissions the pool hasn't pulled yet and whose pull
-     * brings this wallet ANTS: those it earned in, and those that credit it
-     * outright (it takes the pool's operator fee, or is the remainder recipient
-     * of an epoch nobody earned in). Claiming pulls them first.
+     * brings this wallet ANTS, with the emissions contract each is pulled from:
+     * those it earned in, and those that credit it outright (it takes the
+     * pool's operator fee, or is the remainder recipient of an epoch nobody
+     * earned in). An epoch can come from more than one. Claiming pulls them first.
      */
-    unfundedEpochs: number[];
+    pulls: ColonyEmissionsPull[];
     /**
      * Macs linked to this wallet from this dashboard whose own ANTS (epochs
      * older than the link moved) are still theirs: claiming sends them here

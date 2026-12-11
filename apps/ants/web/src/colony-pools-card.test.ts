@@ -55,8 +55,8 @@ describe('Mac earnings card', () => {
   it('shows an unreadable pool with Retry and, for a linked one, Forget, without hiding readable pools', () => {
     const broken = '0x00000000000000000000000000000000000000cc';
     state.data = { pools: [
-      { address: pool, usdcOwed: '2500000', antsOwed: '0', antsEpochs: [], unfundedEpochs: [], forgettable: false },
-      { address: broken, usdcOwed: '0', antsOwed: '0', antsEpochs: [], unfundedEpochs: [], error: 'missing revert data', forgettable: true },
+      { address: pool, usdcOwed: '2500000', antsOwed: '0', antsEpochs: [], pulls: [], forgettable: false },
+      { address: broken, usdcOwed: '0', antsOwed: '0', antsEpochs: [], pulls: [], error: 'missing revert data', forgettable: true },
     ] };
     const html = render();
     expect(html).toContain('This pool could not be read');
@@ -68,14 +68,14 @@ describe('Mac earnings card', () => {
   });
 
   it('offers no Forget for a configured pool that cannot be read', () => {
-    state.data = { pools: [{ address: pool, usdcOwed: '0', antsOwed: '0', antsEpochs: [], unfundedEpochs: [], error: 'RPC unavailable', forgettable: false }] };
+    state.data = { pools: [{ address: pool, usdcOwed: '0', antsOwed: '0', antsEpochs: [], pulls: [], error: 'RPC unavailable', forgettable: false }] };
     const html = render();
     expect(html).toContain('This pool could not be read');
     expect(html).not.toContain('Forget it');
   });
 
   it('keeps showing earlier amounts after a failed refresh, marked out of date, with claims off', () => {
-    state.data = { pools: [{ address: pool, usdcOwed: '2500000', antsOwed: '0', antsEpochs: [], unfundedEpochs: [], forgettable: false }] };
+    state.data = { pools: [{ address: pool, usdcOwed: '2500000', antsOwed: '0', antsEpochs: [], pulls: [], forgettable: false }] };
     expect(render()).not.toContain('out of date');
     expect(claim()?.disabled).toBe(false);
     state.actions = [];

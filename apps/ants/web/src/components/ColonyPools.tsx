@@ -92,7 +92,7 @@ export function ColonyPoolsCard({ stale = false }: { stale?: boolean }) {
         }
         const claim = (usdc: boolean, ants: boolean): ColonyPoolClaimRequest => ({ pool: pool.address, usdc, ants });
         // Unfunded epochs may still owe ANTS: claiming pulls their emissions into the pool first.
-        const nothing = isZero(pool.usdcOwed) && isZero(pool.antsOwed) && pool.unfundedEpochs.length === 0;
+        const nothing = isZero(pool.usdcOwed) && isZero(pool.antsOwed) && pool.pulls.length === 0;
         return (
           <div className="bucket" key={pool.address}>
             <div className="bucket-main">
@@ -100,7 +100,7 @@ export function ColonyPoolsCard({ stale = false }: { stale?: boolean }) {
             </div>
             <div className="bucket-amount mono bucket-amount--detailed">
               <span>{formatUsdc(pool.usdcOwed, 6)} <span className="unit">USDC</span></span>
-              <span className="bucket-amount-detail">{formatAnts(pool.antsOwed, 4)} ANTS{pool.unfundedEpochs.length > 0 ? ' + unclaimed epochs' : ''}</span>
+              <span className="bucket-amount-detail">{formatAnts(pool.antsOwed, 4)} ANTS{pool.pulls.length > 0 ? ' + unclaimed epochs' : ''}</span>
             </div>
             <div className="bucket-actions">
               <ActionButton
