@@ -181,6 +181,183 @@ function eventHasInternalToolCall(event: string, format: RequestFormat): boolean
   return false;
 }
 
+type JsonObject = Record<string, unknown>;
+
+function isJsonObject(value: unknown): value is JsonObject {
+  return typeof value === 'object' && value !== null && !Array.isArray(value);
+}
+
+function isInternalName(name: unknown): boolean {
+  return typeof name === 'string' && name.startsWith(TOOL_PREFIX);
+}
+
+/**
+ * Hides a round's internal (antseed_*) tool calls from the buyer, one SSE event
+ * at a time.
+ *
+ * Only the events of an internal call are dropped: its Anthropic content block,
+ * its OpenAI `tool_calls` entry, or its Responses output item. Every later
+ * block, call or item moves down by the internal ones before it, so its index
+ * still matches its position in the response the buyer sees, and a final
+ * `response.output` lists no internal call. The buyer's own tool calls and the
+ * closing events pass through. This is the stream `stripInternalToolCalls`
+ * describes for the buffered loop.
+ */
+interface InternalToolCallFilter {
+  /** The event to forward, rewritten if an index moved, or null to drop it. */
+  filter(event: string): string | null;
+  /** Marks a closing event as ending the turn, for a round that kept no tool call. */
+  endTurn(event: string): string;
+  /** An internal call started in this round. */
+  readonly sawInternalCall: boolean;
+  /** A buyer tool call started in this round. */
+  readonly sawBuyerCall: boolean;
+}
+
+function createInternalToolCallFilter(format: RequestFormat): InternalToolCallFilter {
+  // Index of each internal block, call or item seen this round.
+  const internal = new Set<number>();
+  let sawInternalCall = false;
+  let sawBuyerCall = false;
+
+  const markInternal = (index: unknown): void => {
+    sawInternalCall = true;
+    if (typeof index === 'number') internal.add(index);
+  };
+  const isInternalIndex = (index: unknown): boolean =>
+    typeof index === 'number' && internal.has(index);
+  const shift = (index: number): number => {
+    let shifted = index;
+    for (const hidden of internal) if (hidden < index) shifted--;
+    return shifted;
+  };
+
+  /** Returns true if the payload must be dropped; edits it in place otherwise. */
+  function applyAnthropic(data: JsonObject): boolean {
+    if (data.type === 'content_block_start' && isJsonObject(data.content_block)
+      && data.content_block.type === 'tool_use') {
+      if (isInternalName(data.content_block.name)) {
+        markInternal(data.index);
+        return true;
+      }
+      sawBuyerCall = true;
+    }
+    if (typeof data.index !== 'number') return false;
+    if (isInternalIndex(data.index)) return true;
+    data.index = shift(data.index);
+    return false;
+  }
+
+  function applyOpenAI(data: JsonObject): boolean {
+    const choices = Array.isArray(data.choices) ? data.choices : [];
+    let removedAll = false;
+    for (const choice of choices) {
+      if (!isJsonObject(choice) || !isJsonObject(choice.delta)) continue;
+      const delta = choice.delta;
+      if (!Array.isArray(delta.tool_calls)) continue;
+      const kept: unknown[] = [];
+      for (const call of delta.tool_calls) {
+        if (!isJsonObject(call)) {
+          kept.push(call);
+          continue;
+        }
+        const name = isJsonObject(call.function) ? call.function.name : undefined;
+        if (isInternalName(name)) {
+          markInternal(call.index);
+          continue;
+        }
+        if (isInternalIndex(call.index)) continue;
+        if (typeof name === 'string') sawBuyerCall = true;
+        kept.push(typeof call.index === 'number' ? { ...call, index: shift(call.index) } : call);
+      }
+      if (kept.length > 0) {
+        delta.tool_calls = kept;
+      } else {
+        delete delta.tool_calls;
+        removedAll = true;
+      }
+    }
+    // A chunk that only carried internal call deltas has nothing left to send.
+    return removedAll && data.usage == null && choices.every(choice =>
+      isJsonObject(choice)
+      && (!isJsonObject(choice.delta) || Object.keys(choice.delta).length === 0)
+      && choice.finish_reason == null);
+  }
+
+  function applyResponses(data: JsonObject): boolean {
+    if ((data.type === 'response.output_item.added' || data.type === 'response.output_item.done')
+      && isJsonObject(data.item) && data.item.type === 'function_call') {
+      if (isInternalName(data.item.name)) {
+        markInternal(data.output_index);
+        return true;
+      }
+      sawBuyerCall = true;
+    }
+    // response.completed (and its siblings) repeat the whole output.
+    const withoutInternal = (output: unknown[]): unknown[] => output.filter(item =>
+      !(isJsonObject(item) && item.type === 'function_call' && isInternalName(item.name)));
+    if (isJsonObject(data.response) && Array.isArray(data.response.output)) {
+      data.response.output = withoutInternal(data.response.output);
+    }
+    if (Array.isArray(data.output)) data.output = withoutInternal(data.output);
+    if (typeof data.output_index !== 'number') return false;
+    if (isInternalIndex(data.output_index)) return true;
+    data.output_index = shift(data.output_index);
+    return false;
+  }
+
+  /**
+   * Find the event's one JSON `data:` line, let `edit` change it in place, and
+   * return the event with that line rewritten if the payload changed.
+   */
+  function rewriteData(event: string, edit: (data: JsonObject) => boolean): string | null {
+    const dataLines = event.split(/\r\n|\r|\n/).filter(line => line.startsWith('data:'));
+    const line = dataLines.length === 1 ? dataLines[0]! : undefined;
+    let data: unknown;
+    try {
+      data = line ? JSON.parse(line.slice(5)) : undefined;
+    } catch {
+      data = undefined;
+    }
+    if (!line || !isJsonObject(data)) {
+      // Not one JSON payload: hide it if it names an internal call, as before.
+      if (eventHasInternalToolCall(event, format)) {
+        sawInternalCall = true;
+        return null;
+      }
+      return event;
+    }
+    const before = JSON.stringify(data);
+    if (edit(data)) return null;
+    const after = JSON.stringify(data);
+    if (after === before) return event;
+    const space = line.startsWith('data: ') ? ' ' : '';
+    return event.replace(line, () => `data:${space}${after}`);
+  }
+
+  const apply = format === 'openai' ? applyOpenAI
+    : format === 'openai-responses' ? applyResponses
+    : applyAnthropic;
+
+  return {
+    filter: (event) => rewriteData(event, apply),
+    endTurn: (event) => rewriteData(event, (data) => {
+      if (format === 'anthropic' && data.type === 'message_delta' && isJsonObject(data.delta)
+        && data.delta.stop_reason === 'tool_use') {
+        data.delta.stop_reason = 'end_turn';
+      }
+      if (format === 'openai' && Array.isArray(data.choices)) {
+        for (const choice of data.choices) {
+          if (isJsonObject(choice) && choice.finish_reason === 'tool_calls') choice.finish_reason = 'stop';
+        }
+      }
+      return false;
+    }) ?? event,
+    get sawInternalCall() { return sawInternalCall; },
+    get sawBuyerCall() { return sawBuyerCall; },
+  };
+}
+
 /** Prepare the request body: parse, resolve agent, inject system prompt + tools. */
 function prepareBody(
   req: SerializedHttpRequest,
@@ -308,26 +485,40 @@ export async function runAgentLoopStream(
     // Stream the call, forwarding whole SSE events to the buyer.
     // For Anthropic format: suppress message_start on non-first iterations and
     // message_stop on non-final iterations to maintain one continuous SSE envelope.
-    // For all formats: suppress antseed_* tool call events.
+    // For all formats: hide antseed_* tool call events. Once one appears, the rest
+    // of the round is held back: if the loop continues it is dropped, and if the
+    // round is final (the buyer's own tool calls came with it) it is sent.
     let streamResponse: SerializedHttpResponse;
-    let suppressingChunks = false;
+    const toolFilter = createInternalToolCallFilter(format);
+    const heldEvents: string[] = [];
     const eventBuffer = createSseEventBuffer();
     const forwardEvent = (event: string): void => {
-      if (suppressingChunks) return;
-      if (eventHasInternalToolCall(event, format)) {
-        suppressingChunks = true;
-        return;
-      }
-      if (format === 'anthropic' && eventHasMessageStart(event)) {
+      const visible = toolFilter.filter(event);
+      if (visible === null) return;
+      if (format === 'anthropic' && eventHasMessageStart(visible)) {
         // Suppress message_start if we already sent one (one continuous envelope)
         if (messageStartSent) return;
         messageStartSent = true;
       }
-      if (format === 'openai-responses' && eventHasResponseCreated(event)) {
+      if (format === 'openai-responses' && eventHasResponseCreated(visible)) {
         if (messageStartSent) return;
         messageStartSent = true;
       }
-      callbacks.onResponseChunk({ requestId: req.requestId, data: encoder.encode(event), done: false });
+      if (toolFilter.sawInternalCall) {
+        heldEvents.push(visible);
+        return;
+      }
+      callbacks.onResponseChunk({ requestId: req.requestId, data: encoder.encode(visible), done: false });
+    };
+    // Send the held rest of a final round, then end the buyer's stream (the
+    // provider's own end marker was held back with it).
+    const releaseHeldEvents = (): void => {
+      if (!toolFilter.sawInternalCall) return;
+      for (const event of heldEvents) {
+        const data = toolFilter.sawBuyerCall ? event : toolFilter.endTurn(event);
+        callbacks.onResponseChunk({ requestId: req.requestId, data: encoder.encode(data), done: false });
+      }
+      callbacks.onResponseChunk({ requestId: req.requestId, data: new Uint8Array(0), done: true });
     };
     try {
       streamResponse = await inner.handleRequestStream!(augReq, {
@@ -338,10 +529,10 @@ export async function runAgentLoopStream(
           }
         },
         onResponseChunk: (chunk) => {
-          // Once suppression starts, drop everything of this iteration, including the provider's done chunk.
-          if (suppressingChunks) return;
+          // Once an internal call appears, raw chunks (keep-alives and the
+          // provider's done marker) are held back with the round's events.
           forwardChunkAsEvents(chunk, eventBuffer, forwardEvent, (c) => {
-            if (!suppressingChunks) callbacks.onResponseChunk(c);
+            if (!toolFilter.sawInternalCall) callbacks.onResponseChunk(c);
           });
         },
       });
@@ -374,16 +565,15 @@ export async function runAgentLoopStream(
       responseBody = parseSSEResponse(streamResponse.body, format);
     } catch {
       // Can't parse — treat as done
+      releaseHeldEvents();
       return streamResponse;
     }
 
     const action = inspectResponse(responseBody, format);
     if (action.type === 'done') {
-      if (suppressingChunks) {
-        // We suppressed chunks (detected internal tool call) but inspectResponse
-        // resolved as done (e.g. mixed buyer+internal calls). Close the buyer's stream.
-        callbacks.onResponseChunk({ requestId: req.requestId, data: new Uint8Array(0), done: true });
-      }
+      // An internal call was hidden but the loop ends here (e.g. mixed
+      // buyer+internal calls): send the rest of the round and close the stream.
+      releaseHeldEvents();
       debugLog(`${reqTag}: stream iteration ${i + 1} done (no internal tool calls)`);
       return streamResponse;
     }

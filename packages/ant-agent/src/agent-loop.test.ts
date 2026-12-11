@@ -6,7 +6,8 @@ import type {
   ProviderStreamCallbacks,
 } from '@antseed/node';
 import { runAgentLoopStream } from './agent-loop.js';
-import { knowledgeTool } from './tools.js';
+import { knowledgeTool, stripInternalToolCalls, type AntAgentTool, type RequestFormat } from './tools.js';
+import { parseSSEResponse } from './sse-parser.js';
 import type { AntAgentDefinition, KnowledgeModule } from './loader.js';
 
 // ─── Helpers ─────────────────────────────────────────────────────
@@ -311,5 +312,236 @@ describe('runAgentLoopStream — chunk-boundary handling', () => {
     expect(events.filter(e => e.includes('message_start'))).toHaveLength(1);
     expect(events.filter(e => e.includes('event: message_stop'))).toHaveLength(1);
     expect(text).toContain('Final answer');
+  });
+});
+
+// ─── Rounds that mix internal and buyer tool calls ───────────────
+
+/** One `data:` line per event, as OpenAI Chat Completions streams. */
+function dataLine(data: Record<string, unknown> | string): string {
+  return `data: ${typeof data === 'string' ? data : JSON.stringify(data)}\n\n`;
+}
+
+// Anthropic: text, the agent's internal call, then the buyer's own tool call.
+const MIXED_ANTHROPIC_SSE = [
+  sse('message_start', { type: 'message_start', message: { id: 'msg_m', model: 'claude' } }),
+  sse('content_block_start', { type: 'content_block_start', index: 0, content_block: { type: 'text', text: '' } }),
+  sse('content_block_delta', { type: 'content_block_delta', index: 0, delta: { type: 'text_delta', text: 'Let me check. ' } }),
+  sse('content_block_stop', { type: 'content_block_stop', index: 0 }),
+  sse('content_block_start', { type: 'content_block_start', index: 1, content_block: { type: 'tool_use', id: 'toolu_agent', name: 'antseed_get_tx', input: {} } }),
+  sse('content_block_delta', { type: 'content_block_delta', index: 1, delta: { type: 'input_json_delta', partial_json: '{"hash":"0xabc"}' } }),
+  sse('content_block_stop', { type: 'content_block_stop', index: 1 }),
+  sse('content_block_start', { type: 'content_block_start', index: 2, content_block: { type: 'tool_use', id: 'toolu_buyer', name: 'web_fetch', input: {} } }),
+  sse('content_block_delta', { type: 'content_block_delta', index: 2, delta: { type: 'input_json_delta', partial_json: '{"url":"https://example.com"}' } }),
+  sse('content_block_stop', { type: 'content_block_stop', index: 2 }),
+  sse('message_delta', { type: 'message_delta', delta: { stop_reason: 'tool_use' }, usage: { output_tokens: 42 } }),
+  sse('message_stop', { type: 'message_stop' }),
+].join('');
+
+// Anthropic: the buyer's call comes before the internal one.
+const MIXED_ANTHROPIC_BUYER_FIRST_SSE = [
+  sse('message_start', { type: 'message_start', message: { id: 'msg_b', model: 'claude' } }),
+  sse('content_block_start', { type: 'content_block_start', index: 0, content_block: { type: 'tool_use', id: 'toolu_buyer', name: 'web_fetch', input: {} } }),
+  sse('content_block_delta', { type: 'content_block_delta', index: 0, delta: { type: 'input_json_delta', partial_json: '{"url":"https://example.com"}' } }),
+  sse('content_block_stop', { type: 'content_block_stop', index: 0 }),
+  sse('content_block_start', { type: 'content_block_start', index: 1, content_block: { type: 'tool_use', id: 'toolu_agent', name: 'antseed_get_tx', input: {} } }),
+  sse('content_block_delta', { type: 'content_block_delta', index: 1, delta: { type: 'input_json_delta', partial_json: '{"hash":"0xabc"}' } }),
+  sse('content_block_stop', { type: 'content_block_stop', index: 1 }),
+  sse('message_delta', { type: 'message_delta', delta: { stop_reason: 'tool_use' } }),
+  sse('message_stop', { type: 'message_stop' }),
+].join('');
+
+function openAIToolDelta(index: number, extra: Record<string, unknown>): Record<string, unknown> {
+  return { id: 'chatcmpl-m', model: 'gpt', choices: [{ index: 0, delta: { tool_calls: [{ index, ...extra }] }, finish_reason: null }] };
+}
+
+// OpenAI Chat Completions: the internal call at tool index 0, the buyer's at 1.
+const MIXED_OPENAI_SSE = [
+  dataLine({ id: 'chatcmpl-m', model: 'gpt', choices: [{ index: 0, delta: { role: 'assistant', content: 'Let me check. ' }, finish_reason: null }] }),
+  dataLine(openAIToolDelta(0, { id: 'call_agent', type: 'function', function: { name: 'antseed_get_tx', arguments: '' } })),
+  dataLine(openAIToolDelta(0, { function: { arguments: '{"hash":"0xabc"}' } })),
+  dataLine(openAIToolDelta(1, { id: 'call_buyer', type: 'function', function: { name: 'web_fetch', arguments: '' } })),
+  dataLine(openAIToolDelta(1, { function: { arguments: '{"url":"https://example.com"}' } })),
+  dataLine({ id: 'chatcmpl-m', model: 'gpt', choices: [{ index: 0, delta: {}, finish_reason: 'tool_calls' }] }),
+  dataLine('[DONE]'),
+].join('');
+
+// OpenAI Responses: a message at output 0, the internal call at 1, the buyer's at 2.
+const AGENT_CALL_ITEM = { type: 'function_call', id: 'fc_agent', call_id: 'call_agent', name: 'antseed_get_tx', arguments: '{"hash":"0xabc"}' };
+const BUYER_CALL_ITEM = { type: 'function_call', id: 'fc_buyer', call_id: 'call_buyer', name: 'web_fetch', arguments: '{"url":"https://example.com"}' };
+const MESSAGE_ITEM = { type: 'message', id: 'msg_r', role: 'assistant', content: [{ type: 'output_text', text: 'Let me check. ' }] };
+const MIXED_RESPONSES_SSE = [
+  sse('response.created', { type: 'response.created', response: { id: 'resp_m', model: 'gpt', output: [] } }),
+  sse('response.output_item.added', { type: 'response.output_item.added', output_index: 0, item: { ...MESSAGE_ITEM, content: [] } }),
+  sse('response.content_part.added', { type: 'response.content_part.added', output_index: 0, content_index: 0, part: { type: 'output_text', text: '' } }),
+  sse('response.output_text.delta', { type: 'response.output_text.delta', output_index: 0, content_index: 0, delta: 'Let me check. ' }),
+  sse('response.output_item.done', { type: 'response.output_item.done', output_index: 0, item: MESSAGE_ITEM }),
+  sse('response.output_item.added', { type: 'response.output_item.added', output_index: 1, item: { ...AGENT_CALL_ITEM, arguments: '' } }),
+  sse('response.function_call_arguments.delta', { type: 'response.function_call_arguments.delta', output_index: 1, item_id: 'fc_agent', delta: '{"hash":"0xabc"}' }),
+  sse('response.output_item.done', { type: 'response.output_item.done', output_index: 1, item: AGENT_CALL_ITEM }),
+  sse('response.output_item.added', { type: 'response.output_item.added', output_index: 2, item: { ...BUYER_CALL_ITEM, arguments: '' } }),
+  sse('response.function_call_arguments.delta', { type: 'response.function_call_arguments.delta', output_index: 2, item_id: 'fc_buyer', delta: '{"url":"https://example.com"}' }),
+  sse('response.output_item.done', { type: 'response.output_item.done', output_index: 2, item: BUYER_CALL_ITEM }),
+  sse('response.completed', { type: 'response.completed', response: { id: 'resp_m', model: 'gpt', status: 'completed', output: [MESSAGE_ITEM, AGENT_CALL_ITEM, BUYER_CALL_ITEM] } }),
+].join('');
+
+const PATHS: Record<RequestFormat, string> = {
+  'anthropic': '/v1/messages',
+  'openai': '/v1/chat/completions',
+  'openai-responses': '/v1/responses',
+};
+
+/** Run one streamed request through the loop, counting upstream calls and agent tool runs. */
+async function runMixed(format: RequestFormat, streams: string[], splits: number[][] = []) {
+  let upstreamCalls = 0;
+  const fake = streamFake(streams, splits);
+  const inner: Provider = {
+    ...fake,
+    handleRequestStream: (req, callbacks) => {
+      upstreamCalls++;
+      return fake.handleRequestStream!(req, callbacks);
+    },
+  };
+  let toolRuns = 0;
+  const getTx: AntAgentTool = {
+    name: 'get_tx',
+    description: 'Look up a transaction.',
+    parameters: { type: 'object', properties: { hash: { type: 'string' } } },
+    execute: () => { toolRuns++; return 'tx details'; },
+  };
+  const buyer = collectBuyerStream();
+  await runAgentLoopStream(
+    inner,
+    { ...makeReq(), path: PATHS[format] },
+    () => ({ definition: AGENT, tools: [getTx] }),
+    buyer.callbacks,
+  );
+  return { text: buyer.text(), doneCount: buyer.doneCount(), upstreamCalls, toolRuns };
+}
+
+/** The response the buffered loop returns for the same upstream answer. */
+function bufferedEquivalent(upstream: string, format: RequestFormat): Record<string, unknown> {
+  return stripInternalToolCalls(parseSSEResponse(encoder.encode(upstream), format), format);
+}
+
+/** Offsets every `step` bytes, so events are cut at many different places. */
+function everyOffset(text: string, step: number): number[] {
+  const offsets: number[] = [];
+  for (let i = step; i < text.length; i += step) offsets.push(i);
+  return offsets;
+}
+
+describe('runAgentLoopStream — a round mixing internal and buyer tool calls', () => {
+  it('sends the buyer its own tool call and the closing events (/v1/messages)', async () => {
+    const { text, doneCount, upstreamCalls, toolRuns } = await runMixed('anthropic', [MIXED_ANTHROPIC_SSE]);
+
+    expect(upstreamCalls).toBe(1);
+    expect(toolRuns).toBe(0);
+    expect(doneCount).toBe(1);
+    const events = expectWellFormedSse(text);
+    expect(events.map(e => e.split('\n')[0])).toEqual([
+      'event: message_start',
+      'event: content_block_start',
+      'event: content_block_delta',
+      'event: content_block_stop',
+      'event: content_block_start',
+      'event: content_block_delta',
+      'event: content_block_stop',
+      'event: message_delta',
+      'event: message_stop',
+    ]);
+    expect(text).not.toContain('antseed');
+    expect(text).not.toContain('toolu_agent');
+    // The buyer's block moves from index 2 to 1: no gap where the internal block was.
+    expect(events[4]).toContain('"index":1,"content_block":{"type":"tool_use","id":"toolu_buyer"');
+    for (const event of events.slice(4, 7)) expect(event).toContain('"index":1');
+    expect(text).not.toContain('"index":2');
+    expect(text).toContain('"usage":{"output_tokens":42}');
+  });
+
+  it.each([
+    { name: '/v1/messages', format: 'anthropic' as const, upstream: MIXED_ANTHROPIC_SSE },
+    { name: '/v1/messages, buyer call first', format: 'anthropic' as const, upstream: MIXED_ANTHROPIC_BUYER_FIRST_SSE },
+    { name: '/v1/chat/completions', format: 'openai' as const, upstream: MIXED_OPENAI_SSE },
+    { name: '/v1/responses', format: 'openai-responses' as const, upstream: MIXED_RESPONSES_SSE },
+  ])('streams the response the buffered loop returns ($name)', async ({ format, upstream }) => {
+    const { text, doneCount, upstreamCalls, toolRuns } = await runMixed(format, [upstream]);
+
+    expect(upstreamCalls).toBe(1);
+    expect(toolRuns).toBe(0);
+    expect(doneCount).toBe(1);
+    expectWellFormedSse(text.replace('data: [DONE]\n\n', ''));
+    expect(text).not.toContain('antseed');
+    expect(text).not.toContain('call_agent');
+    expect(text).toContain('web_fetch');
+    expect(parseSSEResponse(encoder.encode(text), format)).toEqual(bufferedEquivalent(upstream, format));
+  });
+
+  it('keeps the Chat Completions finish chunk and [DONE]', async () => {
+    const { text } = await runMixed('openai', [MIXED_OPENAI_SSE]);
+
+    const events = expectWellFormedSse(text.replace('data: [DONE]\n\n', ''));
+    expect(text.endsWith('data: [DONE]\n\n')).toBe(true);
+    expect(events.some(e => e.includes('"finish_reason":"tool_calls"'))).toBe(true);
+    // Only the buyer's call is left, at tool index 0.
+    expect(text).toContain('"tool_calls":[{"index":0,"id":"call_buyer"');
+    expect(text).not.toContain('"index":1,"id"');
+  });
+
+  it('lists no internal call in the Responses output', async () => {
+    const { text } = await runMixed('openai-responses', [MIXED_RESPONSES_SSE]);
+
+    const completed = expectWellFormedSse(text).find(e => e.startsWith('event: response.completed'))!;
+    const response = (JSON.parse(completed.split('\n')[1]!.slice(6)) as { response: { output: { id: string }[] } }).response;
+    expect(response.output.map(item => item.id)).toEqual(['msg_r', 'fc_buyer']);
+    expect(text).toContain('"output_index":1,"item":{"type":"function_call","id":"fc_buyer"');
+    expect(text).not.toContain('"output_index":2');
+  });
+
+  it.each([1, 7, 64])('streams the same answer when cut every %i bytes', async (step) => {
+    const { text, doneCount } = await runMixed('anthropic', [MIXED_ANTHROPIC_SSE], [everyOffset(MIXED_ANTHROPIC_SSE, step)]);
+
+    expect(doneCount).toBe(1);
+    expectWellFormedSse(text);
+    expect(text).not.toContain('antseed');
+    expect(parseSSEResponse(encoder.encode(text), 'anthropic')).toEqual(bufferedEquivalent(MIXED_ANTHROPIC_SSE, 'anthropic'));
+  });
+
+  it('keeps hiding the rest of a round whose internal call the loop runs', async () => {
+    // Only an internal call: the loop runs it and the next round answers.
+    const agentOnly = MIXED_ANTHROPIC_SSE
+      .split('\n\n')
+      .filter(e => !e.includes('toolu_buyer') && !e.includes('example.com') && !e.includes('"index":2'))
+      .join('\n\n');
+    const { text, doneCount, upstreamCalls, toolRuns } = await runMixed('anthropic', [agentOnly, ITER2_SSE]);
+
+    expect(upstreamCalls).toBe(2);
+    expect(toolRuns).toBe(1);
+    expect(doneCount).toBe(1);
+    const events = expectWellFormedSse(text);
+    expect(events.filter(e => e.includes('event: message_delta'))).toHaveLength(1);
+    expect(events.filter(e => e.includes('event: message_stop'))).toHaveLength(1);
+    expect(text).not.toContain('"stop_reason":"tool_use"');
+    expect(text).not.toContain('antseed');
+    expect(text).toContain('Final answer');
+  });
+
+  it('ends the turn when a hidden internal call leaves no tool call to run', async () => {
+    // An internal call whose arguments are not JSON is not run, so the round is
+    // final with no tool call left, as the buffered loop's finish_reason says.
+    const badArgs = MIXED_OPENAI_SSE
+      .replace('{\\"hash\\":\\"0xabc\\"}', '{not json')
+      .split('\n\n')
+      .filter(e => !e.includes('"index":1'))
+      .join('\n\n');
+    const { text, doneCount, upstreamCalls, toolRuns } = await runMixed('openai', [badArgs]);
+
+    expect(upstreamCalls).toBe(1);
+    expect(toolRuns).toBe(0);
+    expect(doneCount).toBe(1);
+    expect(text).not.toContain('antseed');
+    expect(text).toContain('"finish_reason":"stop"');
+    expect(text.endsWith('data: [DONE]\n\n')).toBe(true);
+    expect(parseSSEResponse(encoder.encode(text), 'openai')).toEqual(bufferedEquivalent(badArgs, 'openai'));
   });
 });
