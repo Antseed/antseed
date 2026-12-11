@@ -359,12 +359,14 @@ export function speechOfferUsdPerCharacter(offer: NetworkServiceOffer): number |
 }
 
 /**
- * USD per completed request an offer bills on `http-402`: its one `completed_requests`
- * price, which every call pays. 0 for a billing model with no components (free); null when
- * the offer publishes no data price.
+ * USD per completed request a data service's `http-402` billing model lists: its one
+ * `completed_requests` price, which every call pays. 0 for a model with no components (free);
+ * null without a model or when it is not one such price. The catalog and the local router
+ * price a data call by this one rule.
  */
-export function dataOfferUsdPerRequest(offer: NetworkServiceOffer): number | null {
-  const model = offer.unitBillingModels?.['http-402'];
+export function dataServiceUsdPerRequest(
+  model: { components: ReadonlyArray<{ unit: string; priceUsd: number; match?: unknown }> } | undefined,
+): number | null {
   if (!model) return null;
   const component = model.components[0];
   if (!component) return 0;
@@ -372,6 +374,11 @@ export function dataOfferUsdPerRequest(offer: NetworkServiceOffer): number | nul
     && Number.isFinite(component.priceUsd) && component.priceUsd >= 0
     ? component.priceUsd
     : null;
+}
+
+/** USD per completed request an offer bills on `http-402` (`dataServiceUsdPerRequest`). */
+export function dataOfferUsdPerRequest(offer: NetworkServiceOffer): number | null {
+  return dataServiceUsdPerRequest(offer.unitBillingModels?.['http-402']);
 }
 
 function comparableOfferPrice(offer: NetworkServiceOffer): number {
