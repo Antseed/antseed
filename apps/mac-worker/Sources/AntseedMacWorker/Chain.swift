@@ -36,11 +36,17 @@ struct Chain {
     /// is asked of the next endpoint like any other failure.
     func call<T>(_ method: String, _ params: [Any], decode: (Any) throws -> T) async throws -> T {
         let body = try JSONSerialization.data(withJSONObject: ["jsonrpc": "2.0", "id": 1, "method": method, "params": params])
+        return try await firstSuccessfulRPC { url in try decode(try await call(url, body)) }
+    }
+
+    /// `run`'s answer from the first endpoint it succeeds on, trying them in order; the last failure
+    /// when it succeeds on none.
+    private func firstSuccessfulRPC<T>(_ run: (URL) async throws -> T) async throws -> T {
         var lastError: Error = Failure.rpc("No RPC endpoint")
         for url in rpcURLs {
             try Task.checkCancellation()
             do {
-                return try decode(try await call(url, body))
+                return try await run(url)
             } catch {
                 lastError = error
             }
@@ -124,25 +130,18 @@ struct Chain {
             ["jsonrpc": "2.0", "id": id, "method": "eth_call", "params": [["to": read.to, "data": read.data.prefixedHex], block]]
         }
         let body = try JSONSerialization.data(withJSONObject: requests)
-        var lastError: Error = Failure.rpc("No RPC endpoint")
-        for url in rpcURLs {
-            try Task.checkCancellation()
-            do {
-                guard let answers = try await post(url, body) as? [[String: Any]] else { return try await oneByOne(reads, block: block) }
-                var byID: [Int: Data] = [:]
-                for answer in answers {
-                    guard let id = answer["id"] as? Int, reads.indices.contains(id) else { throw Failure.rpc("Malformed RPC answer") }
-                    byID[id] = try Self.hexData(try Self.result(of: answer))
-                }
-                return try reads.indices.map { id in
-                    guard let data = byID[id] else { throw Failure.rpc("The RPC left a read unanswered") }
-                    return data
-                }
-            } catch {
-                lastError = error
+        return try await firstSuccessfulRPC { url in
+            guard let answers = try await post(url, body) as? [[String: Any]] else { return try await oneByOne(reads, block: block) }
+            var byID: [Int: Data] = [:]
+            for answer in answers {
+                guard let id = answer["id"] as? Int, reads.indices.contains(id) else { throw Failure.rpc("Malformed RPC answer") }
+                byID[id] = try Self.hexData(try Self.result(of: answer))
+            }
+            return try reads.indices.map { id in
+                guard let data = byID[id] else { throw Failure.rpc("The RPC left a read unanswered") }
+                return data
             }
         }
-        throw lastError
     }
 
     private func oneByOne(_ reads: [Read], block: String) async throws -> [Data] {
