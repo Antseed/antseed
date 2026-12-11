@@ -219,10 +219,10 @@ final class RewardsTests: XCTestCase {
         var config = WorkerConfig()
         config.rpcURLs = [rpc]
         config.dataDirectory = directory
-        let keys = try WorkerKeys.loadOrCreate(in: directory, keychain: nil)
+        let keys = try WorkerKeys.loadOrCreate(in: directory, keychain: nil, signed: false)
         let payouts = await WorkerPayoutController(config: config, keys: keys, log: { _ in }, session: session())
         let read = await payouts.refreshNow(pool: pool)
-        XCTAssertFalse(read, "nothing to claim from")
+        XCTAssertNil(read, "nothing to claim from")
         let (noContract, error, rewards) = await (payouts.noContract, payouts.rewardsError, payouts.rewards)
         XCTAssertTrue(noContract)
         XCTAssertNil(error, "not shown as a failed read")
