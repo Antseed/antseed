@@ -248,10 +248,21 @@ contract AntseedColonyPool is AntseedSellerDelegation {
     ///         (`claimEpochEmissionsFrom`), so an epoch earned before the
     ///         registry switched emissions contracts can still be pulled.
     mapping(address => bool) public emissionsSource;
-    /// @notice Epochs whose emissions were pulled at least once.
-    mapping(uint256 => bool) public epochEmissionsPulled;
-    /// @dev The latest reward epoch any USDC was credited or held in, plus one (0: none).
-    uint256 internal _lastRewardEpochPlusOne;
+
+    /// @dev An epoch the pool credited weight in, under the emissions source
+    ///      the registry named when it did.
+    struct SourceEpoch {
+        address source;
+        uint256 epoch;
+    }
+
+    /// @dev Weighted epochs whose emissions were not pulled from their source
+    ///      yet, in no particular order: one entry per source and epoch, added
+    ///      by the first credit and removed by the pull that leaves the source
+    ///      owing the pool nothing for it. `migrateAgent` waits for it to empty.
+    SourceEpoch[] internal _unpulled;
+    /// @dev Position in `_unpulled` plus one (0: not listed), per source and epoch.
+    mapping(address => mapping(uint256 => uint256)) internal _unpulledIndex;
 
     // ─── Events ─────────────────────────────────────────────────────
     event RemainderRecipientSet(address indexed recipient);
@@ -276,6 +287,8 @@ contract AntseedColonyPool is AntseedSellerDelegation {
     event SellerRegistered(uint256 indexed agentId);
     event AgentMigrated(uint256 indexed agentId, address indexed to);
     event EmissionsSourceRecorded(address indexed emissions);
+    event EpochUnpulled(address indexed emissions, uint256 indexed epoch);
+    event EpochPulled(address indexed emissions, uint256 indexed epoch);
 
     // ─── Errors ─────────────────────────────────────────────────────
     error NothingToClaim();
@@ -293,6 +306,7 @@ contract AntseedColonyPool is AntseedSellerDelegation {
     error AgentStillInUse();
     error HeldStillClaimable(uint256 releaseAt);
     error EpochNotFullyClaimed();
+    error EmissionsNotPulled(address emissions, uint256 epoch);
 
     /// @param _registry AntSeed address book.
     /// @param initialOperator First operator; also the initial operator-fee
@@ -473,9 +487,9 @@ contract AntseedColonyPool is AntseedSellerDelegation {
             // Weights for an epoch are only final once it has ended, and every
             // emissions implementation refuses the current epoch anyway.
             if (epoch >= current) revert EpochNotFinalized();
-            epochEmissionsPulled[epoch] = true;
             single[0] = epoch;
             uint256 antsAmount = _claimUnlockedSellerEmissions(emissions, single);
+            _notePulled(emissions, epoch, single);
             if (antsAmount == 0) continue;
             if (epochTotalWeight[epoch] == 0) {
                 // No USDC was credited in this epoch, so nobody holds a share
@@ -648,21 +662,18 @@ contract AntseedColonyPool is AntseedSellerDelegation {
     /// @notice Move the pool's ERC-8004 agent to `to` (a replacement pool, say)
     ///         when retiring this one. Only once nothing still depends on it:
     ///         no channel of the current channels contract is open with the
-    ///         pool, none holds USDC for a later tail, and the latest epoch
-    ///         the pool credited is finalized and its emissions were pulled
-    ///         (pull older epochs first: they need the agent too). Credited
-    ///         USDC and ANTS stay claimable here.
+    ///         pool, none holds USDC for a later tail, and every epoch the pool
+    ///         credited weight in is finalized and its emissions were pulled from
+    ///         each source it earned them under (`unpulledEpochAt`): an emissions
+    ///         contract that pays by agent pays its current owner, so an epoch
+    ///         left behind would pay the new owner, not this pool's workers.
+    ///         Credited USDC and ANTS stay claimable here.
     function migrateAgent(uint256 agentId, address to) external nonReentrant onlyOwner {
         if (to == address(0)) revert InvalidAddress();
         address identity = registry.identityRegistry();
         if (IERC8004Registry(identity).ownerOf(agentId) != address(this)) revert NotAgentOwner();
         if (_channels().activeChannelCount(address(this)) != 0 || totalUsdcHeld != 0) revert AgentStillInUse();
-        uint256 lastPlusOne = _lastRewardEpochPlusOne;
-        if (lastPlusOne != 0) {
-            uint256 last = lastPlusOne - 1;
-            uint256 current = _tryCurrentEpoch();
-            if (current == NO_EPOCH || last >= current || !epochEmissionsPulled[last]) revert AgentStillInUse();
-        }
+        if (_unpulled.length != 0) revert EmissionsNotPulled(_unpulled[0].source, _unpulled[0].epoch);
         IERC8004AgentTransfer(identity).safeTransferFrom(address(this), to, agentId);
         emit AgentMigrated(agentId, to);
     }
@@ -754,6 +765,27 @@ contract AntseedColonyPool is AntseedSellerDelegation {
         return (_channelCumulative[key], _workerCumulative[key][worker]);
     }
 
+    /// @notice How many (emissions source, epoch) pairs the pool credited
+    ///         weight in and has not pulled the emissions of yet, including
+    ///         the current, unfinished epoch.
+    function unpulledEpochCount() external view returns (uint256) {
+        return _unpulled.length;
+    }
+
+    /// @notice The `index`th unpulled pair (in no particular order): pull it
+    ///         with `claimEpochEmissionsFrom(source, [epoch])` once `epoch` is
+    ///         before `source`'s current epoch.
+    function unpulledEpochAt(uint256 index) external view returns (address source, uint256 epoch) {
+        SourceEpoch storage entry = _unpulled[index];
+        return (entry.source, entry.epoch);
+    }
+
+    /// @notice Whether the pool credited weight in `epoch` under `source` and
+    ///         has not pulled its emissions from there yet.
+    function epochUnpulled(address source, uint256 epoch) external view returns (bool) {
+        return _unpulledIndex[source][epoch] != 0;
+    }
+
     /// @notice ANTS `account` can claim now for funded `epochs`.
     function pendingAnts(address account, uint256[] calldata epochs) external view returns (uint256 total) {
         for (uint256 i = 0; i < epochs.length; i++) {
@@ -774,8 +806,10 @@ contract AntseedColonyPool is AntseedSellerDelegation {
     ) internal {
         bytes32 key = _channelKey(channelId);
         uint128 last = _channelCumulative[key];
-        _recordEmissionsSource();
+        address emissions = _recordEmissionsSource();
         uint256 epoch = _rewardEpochAt(_tryCurrentEpoch());
+        // Everything below credits or holds all of `net` with `epoch`'s weight.
+        if (net > 0 && epoch != NO_EPOCH) _noteUnpulled(emissions, epoch);
 
         if (newCumulative <= last) {
             // AntseedChannels settled nothing new, so it did not verify the
@@ -879,12 +913,40 @@ contract AntseedColonyPool is AntseedSellerDelegation {
         return err == ECDSA.RecoverError.NoError && signer == buyer;
     }
 
-    /// @dev Remember the registry's emissions contract as one this pool earns under.
-    function _recordEmissionsSource() internal {
-        address emissions = registry.emissions();
-        if (emissions == address(0) || emissionsSource[emissions]) return;
+    /// @dev Remember the registry's emissions contract as one this pool earns under; returns it.
+    function _recordEmissionsSource() internal returns (address emissions) {
+        emissions = registry.emissions();
+        if (emissions == address(0) || emissionsSource[emissions]) return emissions;
         emissionsSource[emissions] = true;
         emit EmissionsSourceRecorded(emissions);
+    }
+
+    /// @dev List `epoch` under `emissions` as weighted and not pulled yet.
+    function _noteUnpulled(address emissions, uint256 epoch) internal {
+        if (_unpulledIndex[emissions][epoch] != 0) return;
+        _unpulled.push(SourceEpoch({ source: emissions, epoch: epoch }));
+        _unpulledIndex[emissions][epoch] = _unpulled.length;
+        emit EpochUnpulled(emissions, epoch);
+    }
+
+    /// @dev Unlist `epoch` under `emissions` after a pull, unless the source
+    ///      still reports seller emissions pending for the pool there (`single`
+    ///      is `[epoch]`). A source without the view is taken at its pull.
+    function _notePulled(address emissions, uint256 epoch, uint256[] memory single) internal {
+        uint256 index = _unpulledIndex[emissions][epoch];
+        if (index == 0) return;
+        try IAntseedEmissions(emissions).pendingEmissions(address(this), single) returns (uint256 seller, uint256) {
+            if (seller != 0) return;
+        } catch { }
+        uint256 lastIndex = _unpulled.length;
+        if (index != lastIndex) {
+            SourceEpoch memory moved = _unpulled[lastIndex - 1];
+            _unpulled[index - 1] = moved;
+            _unpulledIndex[moved.source][moved.epoch] = index;
+        }
+        _unpulled.pop();
+        delete _unpulledIndex[emissions][epoch];
+        emit EpochPulled(emissions, epoch);
     }
 
     function _payWorker(Settlement memory s, address worker, uint128 cumulative) internal {
@@ -936,7 +998,6 @@ contract AntseedColonyPool is AntseedSellerDelegation {
         if (epoch != NO_EPOCH) {
             epochHeldWeight[epoch] += net;
             epochTotalWeight[epoch] += net;
-            _noteRewardEpoch(epoch);
         }
         emit UnattributedHeld(channelId, gross, net);
     }
@@ -1016,13 +1077,8 @@ contract AntseedColonyPool is AntseedSellerDelegation {
         if (epoch != NO_EPOCH) {
             epochWeight[epoch][account] += amount;
             epochTotalWeight[epoch] += amount;
-            _noteRewardEpoch(epoch);
         }
         emit UsdcCredited(account, channelId, epoch, amount);
-    }
-
-    function _noteRewardEpoch(uint256 epoch) internal {
-        if (epoch + 1 > _lastRewardEpochPlusOne) _lastRewardEpochPlusOne = epoch + 1;
     }
 
     /// @dev Number of entries in a well-formed tail, or 0 if absent/malformed.

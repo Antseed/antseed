@@ -68,6 +68,8 @@ contract MockLegacySource {
     address public immutable token;
     uint256 public immutable rewardPerEpoch;
     uint256 public epoch = 7;
+    /// @dev While set, claims pay nothing and leave the reward pending.
+    bool public holdBack;
     mapping(uint256 => mapping(address => bool)) public claimed;
 
     constructor(address token_, uint256 rewardPerEpoch_) {
@@ -83,10 +85,26 @@ contract MockLegacySource {
         epoch += 1;
     }
 
+    function setHoldBack(bool holdBack_) external {
+        holdBack = holdBack_;
+    }
+
+    function pendingEmissions(address account, uint256[] calldata epochs)
+        external
+        view
+        returns (uint256 totalSeller, uint256 totalBuyer)
+    {
+        for (uint256 i = 0; i < epochs.length; i++) {
+            if (epochs[i] < epoch && !claimed[epochs[i]][account]) totalSeller += rewardPerEpoch;
+        }
+        return (totalSeller, 0);
+    }
+
     function accrueSellerPoints(address, uint256) external { }
     function accrueBuyerPoints(address, uint256) external { }
 
     function claimSellerEmissions(uint256[] calldata epochs) external {
+        if (holdBack) return;
         for (uint256 i = 0; i < epochs.length; i++) {
             if (claimed[epochs[i]][msg.sender]) continue;
             claimed[epochs[i]][msg.sender] = true;
@@ -1422,7 +1440,7 @@ contract AntseedColonyPoolTest is Test {
 
         // The epoch it credited must be over and pulled.
         vm.prank(owner);
-        vm.expectRevert(AntseedColonyPool.AgentStillInUse.selector);
+        vm.expectRevert(abi.encodeWithSelector(AntseedColonyPool.EmissionsNotPulled.selector, address(emissions), e0));
         pool.migrateAgent(poolAgentId, successor);
         vm.warp(block.timestamp + EPOCH_DURATION);
         pool.claimEpochEmissions(_epochs1(e0));
@@ -1435,6 +1453,98 @@ contract AntseedColonyPoolTest is Test {
         vm.prank(workerA);
         pool.claimUsdc();
         assertEq(usdc.balanceOf(workerA), credited);
+    }
+
+    /// Pulling only the newest weighted epoch is not enough: an older one left
+    /// unpulled would pay the agent's next owner, so migration waits for it,
+    /// and both stay claimable by the old pool's workers afterwards.
+    function test_migrateAgent_waitsForEveryWeightedEpoch() public {
+        address successor = address(0x5CC);
+        uint256 e0 = emissions.currentEpoch();
+        bytes32 ch = _reserve(bytes32(uint256(56)), 100e6);
+        _settle(ch, 40e6, _e1(workerA, 40e6));
+        vm.warp(block.timestamp + EPOCH_DURATION);
+        uint256 e1 = emissions.currentEpoch();
+        _settle(ch, 80e6, _e1(workerA, 80e6));
+        vm.prank(operator);
+        pool.close(ch, 80e6, "", "");
+        assertEq(pool.unpulledEpochCount(), 2);
+        assertTrue(pool.epochUnpulled(address(emissions), e0));
+        assertTrue(pool.epochUnpulled(address(emissions), e1));
+
+        vm.warp(block.timestamp + EPOCH_DURATION);
+        pool.claimEpochEmissions(_epochs1(e1));
+        assertEq(pool.unpulledEpochCount(), 1);
+        (address source, uint256 epoch) = pool.unpulledEpochAt(0);
+        assertEq(source, address(emissions));
+        assertEq(epoch, e0);
+        vm.prank(owner);
+        vm.expectRevert(abi.encodeWithSelector(AntseedColonyPool.EmissionsNotPulled.selector, address(emissions), e0));
+        pool.migrateAgent(poolAgentId, successor);
+
+        pool.claimEpochEmissions(_epochs1(e0));
+        assertEq(pool.unpulledEpochCount(), 0);
+        vm.prank(owner);
+        pool.migrateAgent(poolAgentId, successor);
+        assertEq(identityRegistry.ownerOf(poolAgentId), successor);
+
+        uint256 pot = pool.epochAnts(e0) + pool.epochAnts(e1);
+        assertGt(pool.epochAnts(e0), 0);
+        assertGt(pool.epochAnts(e1), 0);
+        vm.prank(workerA);
+        pool.claimAnts(_epochs2(e0, e1));
+        assertEq(ants.balanceOf(workerA), pot, "the only weighted worker takes both epochs");
+    }
+
+    /// An epoch earned under an emissions contract the registry has since
+    /// replaced also holds the agent until it is pulled from that contract.
+    function test_migrateAgent_waitsForAReplacedSourcesEpoch() public {
+        address successor = address(0x5CC);
+        MockLegacySource legacy = new MockLegacySource(address(ants), 100 ether);
+        deal(address(ants), address(legacy), 100 ether);
+        ants.setTransferWhitelist(address(legacy), true);
+        antseedRegistry.setEmissions(address(legacy));
+        uint256 legacyEpoch = legacy.currentEpoch();
+        bytes32 ch = _reserve(bytes32(uint256(57)), 100e6);
+        _settle(ch, 40e6, _e1(workerA, 40e6));
+
+        antseedRegistry.setEmissions(address(emissions));
+        legacy.advance();
+        uint256 e0 = emissions.currentEpoch();
+        _settle(ch, 80e6, _e1(workerA, 80e6));
+        vm.prank(operator);
+        pool.close(ch, 80e6, "", "");
+        vm.warp(block.timestamp + EPOCH_DURATION);
+
+        pool.claimEpochEmissions(_epochs1(e0));
+        vm.prank(owner);
+        vm.expectRevert(
+            abi.encodeWithSelector(AntseedColonyPool.EmissionsNotPulled.selector, address(legacy), legacyEpoch)
+        );
+        pool.migrateAgent(poolAgentId, successor);
+
+        // A pull the source skips leaves the reward pending there: still listed.
+        legacy.setHoldBack(true);
+        pool.claimEpochEmissionsFrom(address(legacy), _epochs1(legacyEpoch));
+        assertTrue(pool.epochUnpulled(address(legacy), legacyEpoch));
+        vm.prank(owner);
+        vm.expectRevert(
+            abi.encodeWithSelector(AntseedColonyPool.EmissionsNotPulled.selector, address(legacy), legacyEpoch)
+        );
+        pool.migrateAgent(poolAgentId, successor);
+
+        legacy.setHoldBack(false);
+        pool.claimEpochEmissionsFrom(address(legacy), _epochs1(legacyEpoch));
+        assertFalse(pool.epochUnpulled(address(legacy), legacyEpoch));
+        vm.prank(owner);
+        pool.migrateAgent(poolAgentId, successor);
+
+        uint256[] memory both = _epochs2(legacyEpoch, e0);
+        uint256 pot = pool.epochAnts(legacyEpoch) + pool.epochAnts(e0);
+        assertGt(pool.epochAnts(legacyEpoch), 0);
+        vm.prank(workerA);
+        pool.claimAnts(both);
+        assertEq(ants.balanceOf(workerA), pot);
     }
 
     // ─── Seller registration ────────────────────────────────────────
