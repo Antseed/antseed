@@ -115,7 +115,10 @@ describe('claimColonyRewards', () => {
       return { hash: `0x${sent.length}` as `0x${string}`, block: BigInt(sent.length) };
     });
     const reload = vi.fn(async (_minBlock?: bigint) => reloads.shift() ?? null);
-    return { sent, accounts, active, actions: { send, reload, onStep: () => {}, wallet: () => ({ ...active }) } };
+    // The pool's payout for the Mac: this wallet, unless a test re-links it.
+    const payoutOf = vi.fn(async (_pool: string, _worker: string, _block?: bigint): Promise<`0x${string}`> => PAYOUT);
+    const wait = vi.fn(async () => {});
+    return { sent, accounts, active, actions: { send, reload, onStep: () => {}, wallet: () => ({ ...active }), payoutOf, wait } };
   }
 
   /** Claims from `start`, which the read before the first transaction confirms, then `after`. */
@@ -460,6 +463,57 @@ describe('claimColonyRewards', () => {
     const result = await run();
     expect(result.notes).toEqual([expect.stringMatching(/changed its pool or payout wallet/)]);
     expect(sent).toHaveLength(1);
+  });
+
+  it('checks the pool still pays this wallet right before claiming the Mac’s earlier ANTS, and at the claim’s block', async () => {
+    const { actions, run } = claim(state({ workerAntsEpochs: [at(1)] }));
+    await expect(run()).resolves.toMatchObject({ paid: true, notes: [], confirmed: ['this Mac’s earlier ANTS'] });
+    expect(actions.payoutOf.mock.calls).toEqual([
+      ['0x2000000000000000000000000000000000000002', WORKER],
+      ['0x2000000000000000000000000000000000000002', WORKER, 1n],
+    ]);
+  });
+
+  it('sends no claimAntsFor once the payout wallet was re-linked after the read, and reports the claim as partial', async () => {
+    const NEW = '0x6000000000000000000000000000000000000006';
+    const { sent, actions, run } = claim(state({ usdc: '7', workerAntsEpochs: [at(1)], outrightAnts: '4' }));
+    actions.payoutOf.mockResolvedValue(NEW);
+    const result = await run();
+    expect(result).toMatchObject({ paid: true, confirmed: ['the USDC'], notes: [expect.stringContaining(`pays this Mac’s ANTS to ${NEW}`)] });
+    expect(colonyClaimComplete(result)).toBe(false);
+    expect(sent.map((call) => call.functionName)).toEqual(['claimUsdc']);
+  });
+
+  it('sends nothing when the payout wallet was re-linked before the first step, the Mac’s earlier ANTS', async () => {
+    const { sent, actions, run } = claim(state({ workerAntsEpochs: [at(1)] }));
+    actions.payoutOf.mockResolvedValue('0x6000000000000000000000000000000000000006');
+    await expect(run()).rejects.toThrow(/not this wallet, so its earlier ANTS weren’t claimed/);
+    expect(sent).toEqual([]);
+  });
+
+  it('reports where the Mac’s earlier ANTS went when the payout wallet was re-linked as the claim ran, never as paid to this wallet', async () => {
+    const NEW = '0x6000000000000000000000000000000000000006';
+    const { sent, actions, run } = claim(state({ workerAntsEpochs: [at(1), ...Array.from({ length: 60 }, (_, index) => at(index + 2))], outrightAnts: '4' }));
+    // This wallet when checked, another at the claim's block.
+    actions.payoutOf.mockImplementation(async (_pool, _worker, block) => (block === undefined ? PAYOUT : NEW));
+    const result = await run();
+    expect(result.paid).toBe(false);
+    expect(result.confirmed).toEqual([`this Mac’s earlier ANTS, sent to ${NEW}: the pool’s payout wallet changed during the claim`]);
+    expect(result.notes).toEqual([expect.stringContaining(`changed to ${NEW} during the claim`)]);
+    expect(colonyClaimComplete(result)).toBe(false);
+    expect(sent.map((call) => call.functionName)).toEqual(['claimAntsFor']);
+  });
+
+  it('does not count the Mac’s earlier ANTS as paid here when the payout at the claim’s block cannot be read', async () => {
+    const { actions, run } = claim(state({ workerAntsEpochs: [at(1)] }));
+    actions.payoutOf.mockImplementation(async (_pool, _worker, block) => {
+      if (block !== undefined) throw new Error('missing trie node');
+      return PAYOUT;
+    });
+    const result = await run();
+    expect(result).toMatchObject({ paid: false, confirmed: ['this Mac’s earlier ANTS, to the pool’s payout wallet when it ran'], notes: [expect.stringMatching(/could not be read/)] });
+    expect(actions.payoutOf).toHaveBeenCalledTimes(1 + 5);
+    expect(actions.wait).toHaveBeenCalledTimes(4);
   });
 
   it('stops before sending anything when the Mac app moved pools and nothing confirmed yet', async () => {

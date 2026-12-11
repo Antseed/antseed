@@ -2,9 +2,9 @@ import type { Address, Hex } from 'viem';
 import type { ColonyPayoutAuthorization, ColonyPoolCode, ColonyState } from '../api';
 import type { SentTransaction } from './pool-transaction';
 
-/** Reads of payoutOf after setPayout confirms, and the wait between them (a load-balanced RPC can lag the receipt). */
-const PAYOUT_READ_ATTEMPTS = 5;
-const PAYOUT_READ_RETRY_MS = 1_000;
+/** Reads of payoutOf after a transaction confirms, and the wait between them (a load-balanced RPC can lag the receipt). */
+export const PAYOUT_READ_ATTEMPTS = 5;
+export const PAYOUT_READ_RETRY_MS = 1_000;
 
 /**
  * Why the page won't link a wallet to the Mac's pool or claim from it, or null when it may: its

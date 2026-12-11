@@ -74,8 +74,8 @@ function usePoolReads(expectedChainId: number | undefined) {
       const code = await client!.getCode({ address: pool });
       return Boolean(code && code !== '0x');
     }, [client]),
-    payoutOf: useCallback(async (pool: Address, worker: Address) =>
-      client!.readContract({ address: pool, abi: COLONY_POOL_ABI, functionName: 'payoutOf', args: [worker] }), [client]),
+    payoutOf: useCallback(async (pool: Address, worker: Address, block?: bigint) =>
+      client!.readContract({ address: pool, abi: COLONY_POOL_ABI, functionName: 'payoutOf', args: [worker], blockNumber: block }), [client]),
   };
 }
 
@@ -180,6 +180,7 @@ export function PayColonyClaim({ config, colony, onDone, reload }: PayColonyProp
   const network = usePaymentNetwork(config);
   const { targetChainName, wrongChain, isSwitchingChain } = network;
   const send = usePoolTransaction(network);
+  const { payoutOf } = usePoolReads(network.expectedChainId);
   const wallet = useActiveWallet();
   const [running, setRunning] = useState(false);
   const [step, setStep] = useState<string | null>(null);
@@ -218,7 +219,7 @@ export function PayColonyClaim({ config, colony, onDone, reload }: PayColonyProp
     setError(null);
     setPartial(null);
     try {
-      const result = await claimColonyRewards(colony, { send, reload: reloadClaim, onStep: setStep, wallet });
+      const result = await claimColonyRewards(colony, { send, reload: reloadClaim, onStep: setStep, wallet, payoutOf });
       if (colonyClaimComplete(result)) {
         onDone(result.last);
       } else {

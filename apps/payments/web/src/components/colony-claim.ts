@@ -1,7 +1,7 @@
 import { isAddress, type Address, type Hex } from 'viem';
 import { epochBatches } from '@antseed/wallet-config';
 import type { ColonyEpoch, ColonyState } from '../api';
-import { colonyPoolProblem } from './colony-link';
+import { colonyPoolProblem, PAYOUT_READ_ATTEMPTS, PAYOUT_READ_RETRY_MS } from './colony-link';
 import { sameWallet, WalletChangedError, WalletStepError, type ActiveWallet, type SentTransaction } from './pool-transaction';
 
 /** Whether `state` is what the pool holds now, not the Mac app's last read from before a read failed. */
@@ -157,6 +157,11 @@ export function colonyClaimIsPayout(state: ColonyState | null): boolean {
  * claimed anyway; one the user rejects or cancels in the wallet, or one sent
  * whose receipt can't be read, ends the claim.
  *
+ * claimAntsFor pays the pool's payout wallet when it runs, not its sender: each
+ * one is sent only while the pool names this wallet the Mac's payout, and the
+ * payout is read again at its block, so a re-link meanwhile (from the Mac app or
+ * another tab) stops the claim and is reported, never confirmed as paid here.
+ *
  * The pool is read again before the first transaction and after the pulls (at
  * the last pull's block or later), and every step is chosen only from a fresh
  * read of the same pool, Mac, payout and wallet the page showed (`colony`), and
@@ -169,13 +174,16 @@ export function colonyClaimIsPayout(state: ColonyState | null): boolean {
  */
 export async function claimColonyRewards(
   colony: ColonyState,
-  { send, reload, onStep, wallet }: {
+  { send, reload, onStep, wallet, payoutOf, wait = (ms) => new Promise((resolve) => setTimeout(resolve, ms)) }: {
     send: (pool: string, call: ColonyClaimCall, account: Address) => Promise<SentTransaction>;
     /** Antseed Colony's answer now; with `minBlock`, read at that block or later. */
     reload: (minBlock?: bigint) => Promise<ColonyState | null>;
     onStep: (step: string) => void;
     /** The wallet the page sends from now. */
     wallet: () => ActiveWallet;
+    /** The pool's payout wallet for `worker`, now or at the end of `block`. */
+    payoutOf: (pool: Address, worker: Address, block?: bigint) => Promise<Address>;
+    wait?: (ms: number) => Promise<unknown>;
   },
 ): Promise<ColonyClaimResult> {
   const start = wallet();
@@ -208,6 +216,40 @@ export async function claimColonyRewards(
     if (pays) result.paid = true;
     result.confirmed.push(label);
     return sent;
+  };
+  const isAccount = (address: string | null) => address?.toLowerCase() === account.toLowerCase();
+  // payoutOf at the end of `block`, read until it answers (a load-balanced RPC can lag the receipt); null when it never does.
+  const payoutAt = async (block: bigint): Promise<Address | null> => {
+    for (let attempt = 0; attempt < PAYOUT_READ_ATTEMPTS; attempt++) {
+      if (attempt > 0) await wait(PAYOUT_READ_RETRY_MS);
+      try { return await payoutOf(pool, worker as Address, block); } catch { /* read again */ }
+    }
+    return null;
+  };
+  // claimAntsFor pays the payout the pool holds when it runs: sent only while that is this wallet, and checked at its block.
+  const claimWorkerAnts = async (source: Address, epochs: readonly number[]) => {
+    let payout: Address;
+    try {
+      payout = await payoutOf(pool, worker as Address);
+    } catch (error) {
+      throw new Error(`Could not read this Mac’s payout wallet in the pool (${reason(error)}), so its earlier ANTS weren’t claimed.`);
+    }
+    if (!isAccount(payout)) {
+      throw new Error(`The pool now pays this Mac’s ANTS to ${payout}, not this wallet, so its earlier ANTS weren’t claimed. Reopen this page from Antseed Colony.`);
+    }
+    const label = 'this Mac’s earlier ANTS';
+    const sent = await step(label, { functionName: 'claimAntsFor', args: [worker as Address, source, epochs.map(BigInt)] }, false);
+    const paidTo = await payoutAt(sent.block);
+    if (isAccount(paidTo)) {
+      result.paid = true;
+      return;
+    }
+    result.confirmed[result.confirmed.lastIndexOf(label)] = paidTo
+      ? `${label}, sent to ${paidTo}: the pool’s payout wallet changed during the claim`
+      : `${label}, to the pool’s payout wallet when it ran`;
+    throw new Error(paidTo
+      ? `The pool’s payout wallet for this Mac changed to ${paidTo} during the claim, so this Mac’s earlier ANTS went there, not to this wallet. Nothing more was sent.`
+      : 'This Mac’s earlier ANTS were claimed, but the pool’s payout wallet could not be read to confirm they came to this wallet. Nothing more was sent; check the wallet.');
   };
   if (antsError) result.notes.push(`This Mac’s ANTS couldn’t be read (${antsError.slice(0, 200)}), so none were claimed.`);
   if (!antsError && !antsOpen && (ants > 0n || pulls.count > 0)) {
@@ -258,7 +300,7 @@ export async function claimColonyRewards(
       for (const { source, epochs: sourceEpochs } of isPayout ? workerAntsEpochs : []) {
         for (const epochs of epochBatches(sourceEpochs)) {
           onStep('Claiming this Mac’s earlier ANTS…');
-          await step('this Mac’s earlier ANTS', { functionName: 'claimAntsFor', args: [worker as Address, source, epochs.map(BigInt)] }, true);
+          await claimWorkerAnts(source, epochs);
         }
       }
       // Not by epoch: the operator fee, or an epoch nobody earned in, which a pull above may just have credited.
