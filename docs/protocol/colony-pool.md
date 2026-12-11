@@ -108,8 +108,9 @@ its ranked list to `recipients`, so an eligible worker ranked below others is
 still assigned. The pool's filter only shortlists: the buyer still checks
 every worker it is sent. A worker that fails any check is left out of the set, and the
 buyer refuses the assignment only when no worker is left. It keeps the set
-per (seller, provider, service) while its certificates and attestations are
-usable, and asks again every 2 minutes, so workers that joined since get work
+per (seller, payee, provider, service) while its certificates and attestations are
+usable (a seller that announces another pool contract gets a new set, never
+the workers certified for the one before, even when a refresh fails), and asks again every 2 minutes, so workers that joined since get work
 from buyers that already had one. Concurrent requests that need the same
 set share one assign call; a request that is cancelled stops waiting for it,
 and the call itself stops only once no request waits for it. A refresh that fails, or that names only
@@ -240,12 +241,16 @@ workers the buyer accepts.
 The buyer asks the assign route for up to 3 workers whatever `recipients` is,
 holds them, and encrypts each request for the next `recipients` of them in
 turn, so one buyer's concurrent requests (a gateway's) spread over several
-workers. A buyer may opt into reassignment by sending
-`x-antseed-colony-reassign: 1` with a request: when that request's worker is
-busy and another worker has a free slot, the pool answers `421` with code
-`worker_reassign` at once instead of waiting, without sending the request to
-any worker, and the buyer encrypts it for another of its held workers (at
-most twice). Only the pool's word says no worker read the request, so the
+workers. A buyer may opt into reassignment. On the wire, an opted-in buyer
+sends `x-antseed-colony-reassign: 1` with each sealed request: when that
+request's worker is busy and another worker has a free slot, the pool answers
+`421` with code `worker_reassign` at once instead of waiting, without sending
+the request to any worker, and the buyer encrypts it for another of its held
+workers (at most twice). In the Node buyer the opt-in is the node option
+`colonyPoolReassign: true`; the header alone does nothing there, since the
+buyer strips it from requests it was not configured to reassign, and it is
+sent only when each request goes to one worker and more than one is held.
+Only the pool's word says no worker read the request, so the
 Node buyer leaves this off by default and never sends the header: the pool
 waits for that worker's slot, and when the wait runs out (or too many requests
 already wait) answers `503` `{"error":{"code":"worker_busy"}}` with
@@ -654,7 +659,11 @@ workers serve requests it never pays for.
 - **The pool declares its prices.** The `welcome` frame lists the token
   prices buyers pay for every service the pool sells (`prices`, USD per
   million input, output and cached input tokens), including ones the worker
-  doesn't offer yet, so a worker that joined paused can resume. A worker
+  doesn't offer yet, so a worker that joined paused can resume. They are the
+  prices the seller announces and bills by: peer metadata carries prices as
+  float32, so the pool takes each configured price at the decimal buyers read
+  back from that (`announcedPrice`: 0.70000001 becomes 0.7), and seller, worker
+  and buyer price every answer the same, to the base unit. A worker
   serves buyers no service without a price, or at all-zero prices, under
   which no answer would ever be owed.
 - **The worker checks the payment** before decrypting the request: the
