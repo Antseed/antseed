@@ -136,6 +136,17 @@ final class ChannelRecordTests: XCTestCase {
         XCTAssertEqual(Chain.channelVerdict(record(buyer: buyer, seller: pool, status: 1, closeRequestedAt: 1_700_000_000), buyer: buyer, pool: pool, anyStatus: true), true)
     }
 
+    func testOnlyAnEndedChannelHasFinalCredit() {
+        // Settled or timed out: closed, and what the pool credited on it is final.
+        XCTAssertTrue(Chain.channelClosure(record(buyer: buyer, seller: pool, status: 2), buyer: buyer, pool: pool) == (true, true))
+        XCTAssertTrue(Chain.channelClosure(record(buyer: buyer, seller: pool, status: 3), buyer: buyer, pool: pool) == (true, true))
+        // A close requested: refused, but the pool has yet to close it.
+        XCTAssertTrue(Chain.channelClosure(record(buyer: buyer, seller: pool, status: 1, closeRequestedAt: 1_700_000_000), buyer: buyer, pool: pool) == (true, false))
+        // Active, or another buyer's: neither.
+        XCTAssertTrue(Chain.channelClosure(record(buyer: buyer, seller: pool, status: 1), buyer: buyer, pool: pool) == (false, false))
+        XCTAssertTrue(Chain.channelClosure(record(buyer: buyer, seller: buyer, status: 2), buyer: buyer, pool: pool) == (false, false))
+    }
+
     func testMissingChannelIsUnknown() {
         XCTAssertNil(Chain.channelVerdict(record(buyer: "0x" + String(repeating: "0", count: 40), seller: "0x" + String(repeating: "0", count: 40), status: 0), buyer: buyer, pool: pool))
         XCTAssertNil(Chain.channelVerdict(Data(count: 64), buyer: buyer, pool: pool))

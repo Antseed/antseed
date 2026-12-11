@@ -78,9 +78,10 @@ export interface VerifiedChannel {
  * its facts when it does (`true` when they are unknown, as in tests: then no
  * payment on it verifies, since nothing bounds it by the reserve), false
  * when it does not, `'closed'` when it did but pays for nothing more,
- * `null` = not on-chain (yet).
+ * `'closing'` when its buyer requested a timeout close (it pays for nothing
+ * more either, but its seller has yet to close it), `null` = not on-chain (yet).
  */
-export type ChannelVerifier = (channel: string, buyer: string, seller: string) => Promise<VerifiedChannel | boolean | 'closed' | null>;
+export type ChannelVerifier = (channel: string, buyer: string, seller: string) => Promise<VerifiedChannel | boolean | 'closed' | 'closing' | null>;
 
 /**
  * What a pool contract settled on a channel (`settled`), credited a worker
@@ -113,7 +114,8 @@ export function trustedChannelVerifier(
     // A settled or timed-out channel keeps its buyer and seller but pays for nothing more. Nor
     // does one whose buyer requested a timeout close: it stays Active, yet the buyer can withdraw
     // its deposit once the grace period ends, and a close request is never withdrawn.
-    return session.status === CHANNEL_ACTIVE && BigInt(session.closeRequestedAt) === 0n ? { deposit: BigInt(session.deposit) } : 'closed';
+    if (session.status !== CHANNEL_ACTIVE) return 'closed';
+    return BigInt(session.closeRequestedAt) === 0n ? { deposit: BigInt(session.deposit) } : 'closing';
   };
 }
 
@@ -426,11 +428,13 @@ export class PoolWorker {
         this.channelOwners.set(`${seller}|${channel}`, buyer);
         return { deposit: result === true ? null : result.deposit };
       }
-      if (result === 'closed') {
+      if (result === 'closed' || result === 'closing') {
         // It never serves again, so its account can go: no old payment can be replayed on it.
-        this.payments.forget(channel);
+        const trusted = this.payments.forget(channel);
+        // Once it closed, the pool's credit to this worker there is final.
+        if (result === 'closed' && trusted > 0n) void this.checkClosedChannel(channel, trusted);
       }
-      if (result === false || result === 'closed') {
+      if (result === false || result === 'closed' || result === 'closing') {
         if (this.refusedChannels.size >= MAX_CACHED_CHANNELS) this.refusedChannels.clear();
         this.refusedChannels.add(`${seller}|${channel}|${buyer}`);
         this.log(`channel ${channel.slice(0, 18)}… is not an active channel of buyer ${buyer} with this pool; refusing it`);
@@ -438,6 +442,30 @@ export class PoolWorker {
       }
       if (Date.now() + CHANNEL_POLL_MS >= deadline) return null;
       await new Promise((resolve) => setTimeout(resolve, CHANNEL_POLL_MS));
+    }
+  }
+
+  /**
+   * A channel this worker served on closed: compare what the pool finally
+   * credited it there with the most the buyer's payments attributed to it
+   * (`trusted`). An honest pool settles an auth that pays at least that, so a
+   * shortfall means it settled an older payment and closed without the newer
+   * one: the rest went to its remainder recipient, and nothing can recover it.
+   */
+  private async checkClosedChannel(channel: string, trusted: bigint): Promise<void> {
+    const read = this.opts.poolCredit;
+    const pool = this.seller;
+    if (!read || !pool) return;
+    try {
+      const credit = await withTimeout(read(pool, channel, this.wallet.address), this.opts.channelWaitMs ?? DEFAULT_CHANNEL_WAIT_MS);
+      if (credit && credit.credited < trusted) {
+        this.log(
+          `channel ${channel.slice(0, 18)}… closed with ${trusted - credit.credited} of the ${trusted} USDC units the buyer signed to this worker unpaid: `
+          + 'the pool settled an older payment, and its remainder recipient took the rest',
+        );
+      }
+    } catch (err) {
+      this.log(`could not read what the pool credited this worker on closed channel ${channel.slice(0, 18)}…: ${err instanceof Error ? err.message : String(err)}`);
     }
   }
 

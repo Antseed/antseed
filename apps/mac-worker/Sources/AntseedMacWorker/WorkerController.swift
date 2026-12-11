@@ -171,8 +171,12 @@ final class WorkerController: ObservableObject {
                 if self.channelDeposits.count >= 10_000 { self.channelDeposits.removeAll() }
                 self.channelDeposits[channel.lowercased()] = state.deposit
             }
-            // It never serves again, so its account can go: no old payment can be replayed on it.
-            if state.closed { self.payments.forget(channel: channel) }
+            if state.closed {
+                // It never serves again, so its account can go: no old payment can be replayed on it.
+                let trusted = self.payments.forget(channel: channel)
+                // Once it ended, the pool's credit to this Mac there is final.
+                if state.ended, trusted > 0 { Task { await self.checkClosedChannel(channel, trusted: trusted, pool: pool) } }
+            }
             return state.belongs
         }
         verdicts.onVerdict = { [weak self] channel, buyer, verified in
@@ -849,15 +853,36 @@ final class WorkerController: ObservableObject {
         }
     }
 
+    /// A channel this Mac served on ended: compare what the pool finally credited it there with
+    /// the most the buyer's payments attributed to it (`trusted`). An honest pool settles an auth
+    /// that pays at least that, so a shortfall means it settled an older payment and closed without
+    /// the newer one: the rest went to its remainder recipient, and nothing can recover it.
+    private func checkClosedChannel(_ channel: String, trusted: UInt64, pool: String) async {
+        let rpcURLs = config.rpcURLs
+        guard !rpcURLs.isEmpty else { return }
+        do {
+            guard let credit = try await Chain(rpcURLs: rpcURLs, timeout: 2).poolCredit(channel: channel, worker: address, pool: pool),
+                  credit.credited < trusted else { return }
+            log("channel \(channel.prefix(18))… closed with \(trusted - credit.credited) of the \(trusted) USDC units the buyer signed to this Mac unpaid: "
+                + "the pool settled an older payment, and its remainder recipient took the rest")
+        } catch {
+            log("could not read what the pool credited this Mac on closed channel \(channel.prefix(18))…: \(error.localizedDescription)")
+        }
+    }
+
     /// What the request's payment attributes to this Mac: 0 when it carries
     /// none, or one that does not verify (unsigned by the buyer, for another
-    /// Channels contract, or beyond the channel's reserve).
+    /// Channels contract, beyond the channel's reserve, or on a channel whose
+    /// reserve is unknown: the buyer's own signed amount can't bound it).
     private func attributed(_ sealed: WorkerE2E.SealedRequest, channel: String, buyer: String) -> (attributed: UInt64, cumulative: UInt64) {
         guard let payment = sealed.payment, let chainId = trustedChainId, let channels = trustedChannels else { return (0, 0) }
+        guard let deposit = channelDeposits[channel.lowercased()] else {
+            log("ignoring the payment on channel \(channel.prefix(18))…: its on-chain reserve is unknown")
+            return (0, 0)
+        }
         do {
             let amount = try WorkerPayment.attributed(payment, channel: channel, buyer: buyer, worker: address,
-                                                      deposit: channelDeposits[channel.lowercased()] ?? WorkerPayment.saturating(payment.cumulativeAmount),
-                                                      chainId: chainId, channels: channels)
+                                                      deposit: deposit, chainId: chainId, channels: channels)
             return (amount, WorkerPayment.saturating(payment.cumulativeAmount))
         } catch {
             log("ignoring the payment on channel \(channel.prefix(18))…: \(error.localizedDescription)")

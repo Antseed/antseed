@@ -332,11 +332,15 @@ final class WorkerPaymentLedger {
     }
 
     /// Forget `channel`: it closed on-chain, so it never gets another request to replay a payment on.
-    func forget(channel: String) {
+    /// Returns the most a buyer-signed payment there attributed to this worker (0 when none), to
+    /// compare with what the pool finally credited it.
+    @discardableResult
+    func forget(channel: String) -> UInt64 {
         let key = channel.lowercased()
-        guard accounts.removeValue(forKey: key) != nil else { return }
+        guard let account = accounts.removeValue(forKey: key) else { return 0 }
         order.removeAll { $0 == key }
         save()
+        return account.paid
     }
 
     /// The admitted request on `channel` ended without an answer to pay for.

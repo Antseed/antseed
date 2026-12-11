@@ -316,7 +316,7 @@ describe('worker lifecycle', () => {
     // A closed channel keeps its buyer and seller but is no longer active.
     expect(await verifier(`0x${'04'.repeat(32)}`, buyer.address, SELLER)).toBe('closed');
     expect(await verifier(`0x${'05'.repeat(32)}`, buyer.address, SELLER)).toBe('closed');
-    expect(await verifier(`0x${'06'.repeat(32)}`, buyer.address, SELLER)).toBe('closed');
+    expect(await verifier(`0x${'06'.repeat(32)}`, buyer.address, SELLER)).toBe('closing');
     expect(reads).toHaveLength(6);
   });
 
@@ -472,6 +472,36 @@ describe('worker lifecycle', () => {
     credit = { settled: 1_000n, credited: 0n, held: 1_000n };
     await request('h4', { payment: await pay(18n, 1_001n) });
     await waitFor(() => fakePool.ended('h4'));
+    expect(upstream.bodies).toHaveLength(3);
+  });
+
+  it('says so when a channel closes with less credited to this worker than its buyer signed, and refuses it from then on', async () => {
+    upstream = await startUpstream((_body, res) => answer(res));
+    const domain = { chainId: 8453, channelsAddress: '0x3000000000000000000000000000000000000003' };
+    let status = 1;
+    let credit = { settled: 0n, credited: 0n, held: 0n };
+    const lines: string[] = [];
+    start({
+      channelsDomain: domain,
+      channelVerifier: trustedChannelVerifier(async () => ({ buyer: buyer.address, seller: SELLER, status, deposit: 1_000_000n, closeRequestedAt: 0n })),
+      poolCredit: async () => credit,
+      log: (line: string) => lines.push(line),
+    } as Parameters<typeof start>[0]);
+    await waitFor(() => fakePool.frames.some((f) => f['t'] === 'hello'));
+    for (const id of ['s1', 's2']) {
+      await request(id);
+      await waitFor(() => fakePool.ended(id));
+    }
+    // The buyer signs headroom, then attributes both answers one unit above it.
+    await request('s3', { payment: await signTestWorkerPayment({ signer: buyer, channel: CHANNEL, worker: worker!.address, amount: 18n, domain, cumulativeAmount: 501n }) });
+    await waitFor(() => fakePool.ended('s3'));
+    // The pool settles the older headroom auth and closes at that amount: what it held goes to its remainder.
+    status = 2;
+    credit = { settled: 500n, credited: 0n, held: 0n };
+    await request('s4');
+    await waitFor(() => fakePool.errorFor('s4') !== undefined);
+    await waitFor(() => lines.some((line) => line.includes('closed with 18 of the 18')));
+    expect(lines.find((line) => line.includes('closed with'))).toMatch(/remainder recipient/);
     expect(upstream.bodies).toHaveLength(3);
   });
 

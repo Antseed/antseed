@@ -335,7 +335,11 @@ describe('worker payments', () => {
     const ledger = new WorkerPaymentLedger();
     ledger.admit(channel, 0n);
     ledger.served(channel, 9_000n);
-    ledger.forget(channel);
+    ledger.admit(channel, 9_000n);
+    ledger.served(channel, 9_000n);
+    // Returns what its buyer signed to this worker, for a check against what the pool finally credited.
+    expect(ledger.forget(channel)).toBe(9_000n);
+    expect(ledger.forget(channel)).toBe(0n);
     // Forgotten: nothing owed on it any more (a closed channel gets no more work anyway).
     ledger.admit(channel, 0n);
     ledger.served(channel, 9_000n);

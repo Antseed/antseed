@@ -332,7 +332,10 @@ final class WorkerPaymentTests: XCTestCase {
             XCTAssertNil(ledger.admit(channel: channel, attributed: 0))
             ledger.served(channel: channel, cost: 9_000)
         }
-        ledger.forget(channel: channel)
+        // What its buyer signed to this worker, for a check against what the pool finally credited.
+        XCTAssertNil(ledger.admit(channel: channel, attributed: 9_000))
+        XCTAssertEqual(ledger.forget(channel: channel), 9_000)
+        XCTAssertEqual(ledger.forget(channel: channel), 0)
         XCTAssertNil(ledger.admit(channel: channel, attributed: 0))
     }
 

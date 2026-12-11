@@ -312,9 +312,19 @@ export class WorkerPaymentLedger {
     this.save();
   }
 
-  /** Forget `channel`: it closed on-chain, so it never gets another request to replay a payment on. */
-  forget(channel: string): void {
-    if (this.accounts.delete(channel.toLowerCase())) this.save();
+  /**
+   * Forget `channel`: it closed on-chain, so it never gets another request to
+   * replay a payment on. Returns the most a buyer-signed payment there
+   * attributed to this worker (0 when none), to compare with what the pool
+   * finally credited it.
+   */
+  forget(channel: string): bigint {
+    const key = channel.toLowerCase();
+    const account = this.accounts.get(key);
+    if (!account) return 0n;
+    this.accounts.delete(key);
+    this.save();
+    return account.paid;
   }
 
   /** The admitted request on `channel` ended without an answer to pay for. */

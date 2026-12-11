@@ -149,15 +149,26 @@ struct Chain {
         try await channelState(channel: channel, buyer: buyer, pool: pool, channels: channels).belongs
     }
 
-    /// `channelBelongs`, with the channel's reserve (what the buyer's payments on it can redeem) and
-    /// whether it was this buyer's channel with the pool but is closed, so it never pays for more.
-    func channelState(channel: String, buyer: String, pool: String, channels: String) async throws -> (belongs: Bool?, deposit: UInt64, closed: Bool) {
+    /// `channelBelongs`, with the channel's reserve (what the buyer's payments on it can redeem),
+    /// whether it was this buyer's channel with the pool but is closed, so it never pays for more,
+    /// and whether it has ended (no longer Active), not merely had its timeout close requested:
+    /// only then is what the pool credited on it final.
+    func channelState(channel: String, buyer: String, pool: String, channels: String) async throws -> (belongs: Bool?, deposit: UInt64, closed: Bool, ended: Bool) {
         let id = try Data(hexString: channel)
         guard id.count == 32 else { throw Failure.rpc("A channel id is 32 bytes") }
         let result = try await ethCall(to: channels, data: Self.selector("channels(bytes32)") + id)
         let deposit = result.count >= 96 ? WorkerPayment.saturating([UInt8](result[64..<96])) : 0
-        let verdict = Self.channelVerdict(result, buyer: buyer, pool: pool)
-        return (verdict, deposit, verdict == false && Self.channelVerdict(result, buyer: buyer, pool: pool, anyStatus: true) == true)
+        let closure = Self.channelClosure(result, buyer: buyer, pool: pool)
+        return (Self.channelVerdict(result, buyer: buyer, pool: pool), deposit, closure.closed, closure.ended)
+    }
+
+    /// Whether a `channels(bytes32)` record is the buyer's channel with the pool but pays for nothing
+    /// more (`closed`), and whether it is no longer Active at all (`ended`), not merely had its
+    /// timeout close requested.
+    static func channelClosure(_ result: Data, buyer: String, pool: String) -> (closed: Bool, ended: Bool) {
+        let closed = channelVerdict(result, buyer: buyer, pool: pool) == false
+            && channelVerdict(result, buyer: buyer, pool: pool, anyStatus: true) == true
+        return (closed, closed && [UInt8](result)[9 * 32 - 1] != activeStatus)
     }
 
     /// What the pool contract settled on `channel`, how much of the buyer's attribution to `worker`
