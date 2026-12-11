@@ -137,6 +137,8 @@ export function isWorkerE2EProvider(peer: BuyerPeerView, provider: string): bool
 export interface WorkerE2ERoute {
   /** The provider the request names itself (`x-antseed-provider`), before the buyer adds one. */
   explicitProvider?: string | null;
+  /** The provider the request is sent under, once the buyer names its route (default: `explicitProvider`). */
+  sentProvider?: string | null;
   /** The provider the buyer's billing route resolved for the service (null when none offers it). */
   routedProvider?: string | null;
 }
@@ -145,26 +147,26 @@ export interface WorkerE2ERoute {
  * True when a request on this peer, routed as `route` says, must be
  * encrypted to a worker. Plaintext is only for a request the buyer resolved to an ordinary
  * provider, because a pool must never see a prompt in the clear:
- * - a request that names a colony-pool provider is encrypted, whatever the
- *   buyer's metadata says the provider offers (pools gain models as workers
- *   join, so it may be stale);
- * - a request that names an ordinary provider stays plaintext only when that
+ * - a request that names a colony-pool provider, or is sent under one, is
+ *   encrypted, whatever the buyer's metadata says the provider offers (pools
+ *   gain models as workers join, so it may be stale);
+ * - a request sent under an ordinary provider stays plaintext only when that
  *   provider offers the service. Otherwise the seller would serve it through
- *   another provider, possibly its pool;
- * - a request that names a provider the peer does not announce (an old pin)
- *   is sent under the provider the buyer resolved instead, so that provider decides;
+ *   another provider, possibly its pool. So an old pin the buyer replaced with
+ *   the provider it resolved is judged by that provider;
  * - without a named provider, the resolved provider decides, and a service no
  *   provider announces is encrypted, since the seller could route it to its pool.
  */
 export function peerServiceUsesWorkerE2E(peer: BuyerPeerView, route: WorkerE2ERoute = {}): boolean {
   if (!peerAnnouncesWorkerE2E(peer)) return false;
   const explicit = route.explicitProvider?.trim().toLowerCase() || null;
-  const routed = route.routedProvider ?? null;
+  const sent = route.sentProvider === undefined ? explicit : route.sentProvider?.trim().toLowerCase() || null;
+  const routed = route.routedProvider?.toLowerCase() ?? null;
   if (explicit && isWorkerE2EProvider(peer, explicit)) return true;
+  if (sent && isWorkerE2EProvider(peer, sent)) return true;
   if (!routed) return true;
-  // The buyer replaces an unannounced pin with the resolved provider, so only an announced one can differ from what is sent.
-  const announced = explicit !== null && (peer.providers ?? []).some((provider) => provider.toLowerCase() === explicit);
-  if (announced && routed.toLowerCase() !== explicit) return true;
+  // The seller serves the provider the request names, not the one the buyer resolved.
+  if (sent && routed !== sent) return true;
   return isWorkerE2EProvider(peer, routed);
 }
 

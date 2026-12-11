@@ -76,6 +76,11 @@ describe('seller providers', () => {
     const peer = { capabilities: metadata.capabilities } as Parameters<typeof peerServiceUsesWorkerE2E>[0];
     expect(peerServiceUsesWorkerE2E(peer, { routedProvider: pool })).toBe(true);
     expect(peerServiceUsesWorkerE2E(peer, { routedProvider: openai })).toBe(false);
+    // Judged by the provider the request is sent under: an old pin the buyer replaced does not decide.
+    expect(peerServiceUsesWorkerE2E(peer, { explicitProvider: 'old-pin', sentProvider: openai, routedProvider: openai })).toBe(false);
+    expect(peerServiceUsesWorkerE2E(peer, { explicitProvider: pool, sentProvider: openai, routedProvider: openai })).toBe(true);
+    expect(peerServiceUsesWorkerE2E(peer, { sentProvider: openai, routedProvider: pool })).toBe(true);
+    expect(peerServiceUsesWorkerE2E(peer, { sentProvider: 'old-pin', routedProvider: openai })).toBe(true);
   });
 
   it('withdraw a colony pool\'s offers while no worker serves it, and offer them again once one does', async () => {

@@ -263,7 +263,12 @@ export class BuyerRequestHandler {
     const offeringProvider = billingRoute && providerOffersService(peer, billingRoute.provider, billingRoute.service)
       ? billingRoute.provider
       : null;
-    const needsWorkerE2E = Boolean(workerService) && peerServiceUsesWorkerE2E(peer, { explicitProvider, routedProvider: offeringProvider });
+    // Judged by the provider the request goes out under: an old pin was replaced above.
+    const needsWorkerE2E = Boolean(workerService) && peerServiceUsesWorkerE2E(peer, {
+      explicitProvider,
+      sentProvider: extractRequestedProvider(req),
+      routedProvider: offeringProvider,
+    });
     if (needsWorkerE2E && !this._deps.workerE2E) {
       throw buyerFault(
         `Service "${workerService}" on ${peer.peerId.slice(0, 12)}... is served by a colony pool, which needs worker encryption this client does not support`,
