@@ -311,6 +311,7 @@ export class NodeWorkerE2EClient implements WorkerE2EClient {
     previous: HeldAssignment | undefined,
     now: number,
   ): Promise<HeldAssignment> {
+    // The wire's `recipients` is how many certificates to send: the workers held, not those each request is encrypted for.
     const wanted = Math.max(this.recipients, ASSIGNED_WORKERS);
     const offered = parseAssignments(await assign(new TextEncoder().encode(JSON.stringify({ model: service, recipients: wanted }))));
     // Checked against the clock now that the answer is here: a certificate or attestation

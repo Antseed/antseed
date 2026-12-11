@@ -22,6 +22,11 @@ import {
   type WorkerKeyCertificate,
 } from '@antseed/node/worker-e2e';
 import { createTestAppleCa } from '@antseed/node/worker-e2e/testing';
+import { encodeHttpResponse } from '@antseed/node';
+// The buyer transport a buffered answer crosses: one ProxyMux frame in one secure-channel frame.
+import { encodeFrame } from '../../../packages/node/src/p2p/message-protocol.js';
+import { MessageType } from '../../../packages/node/src/types/protocol.js';
+import { FrameEncryptor } from '../../../packages/node/src/p2p/secure-channel.js';
 import type { DeviceAttestor } from './mdm.js';
 import { WorkerLedger } from './ledger.js';
 import { ColonyPool } from './pool.js';
@@ -539,6 +544,13 @@ describe('colony pool', () => {
     const { sealed, request } = await buyerSeal('req-after-huge', false);
     const after = await provider.handleRequest(request);
     expect(JSON.parse(dec(sealed.opener.openBody(after.body))).choices[0].message.content).toBe(ANSWER);
+    // The largest answer it lets through still fits the buyer's frame, as the seller sends it.
+    const largest = encodeFrame({
+      type: MessageType.HttpResponse,
+      messageId: 1,
+      payload: encodeHttpResponse({ ...after, body: new Uint8Array(MAX_BUFFERED_RESPONSE_BYTES) }),
+    });
+    expect(() => new FrameEncryptor(Buffer.alloc(32)).encrypt(largest)).not.toThrow();
   });
 
   it('reads no more of a worker\'s answer while the buyer\'s connection is behind', async () => {

@@ -69,12 +69,16 @@ function parsedBody(req: SerializedHttpRequest): unknown {
   }
 }
 
-/** The model a parsed request body names, and how many workers an assignment asks for. */
-function routeOf(parsed: unknown): { model: string | null; recipients: number } {
+/**
+ * The model a parsed request body names, and how many worker certificates an
+ * assignment asks for (its `recipients` field). That is how many workers the
+ * buyer holds, not how many it encrypts each request for.
+ */
+function routeOf(parsed: unknown): { model: string | null; workers: number } {
   const body = (parsed ?? {}) as { model?: unknown; recipients?: unknown };
   const model = typeof body.model === 'string' && body.model.trim() ? body.model.trim() : null;
-  const recipients = typeof body.recipients === 'number' && Number.isInteger(body.recipients) ? body.recipients : 1;
-  return { model, recipients };
+  const workers = typeof body.recipients === 'number' && Number.isInteger(body.recipients) ? body.recipients : 1;
+  return { model, workers };
 }
 
 /**
@@ -168,10 +172,10 @@ export class ColonyPoolProvider implements Provider {
     if (req.method !== 'POST' || req.path.split('?')[0] !== WORKER_ASSIGN_PATH) {
       return errorResponse(req.requestId, 404, `Unknown colony pool route ${req.method} ${req.path}`);
     }
-    const { model, recipients } = routeOf(parsedBody(req));
+    const { model, workers: count } = routeOf(parsedBody(req));
     if (!model) return errorResponse(req.requestId, 400, 'Request body must name a model');
     try {
-      const workers = this.pool.assign(model, recipients);
+      const workers = this.pool.assign(model, count);
       return {
         requestId: req.requestId,
         statusCode: 200,
