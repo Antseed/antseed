@@ -67,7 +67,7 @@ Do not publish port 8377 itself, for example with a router port forward, `socat`
 | `POST /api/v1/video/queue`, `POST /api/v1/video/retrieve` | Venice-format video jobs |
 | `POST /fal/v1/video/queue`, `POST /fal/v1/video/retrieve` | fal-format video jobs, with the fal endpoint id as `model` |
 | `<METHOD> /v1/data/<service>/<path>` | A paid HTTP API's own path, query and body, passed through unchanged; see [Paid HTTP APIs](#paid-http-apis) |
-| `GET /v1/models`, `GET /v1/models/<id>` | Network-wide model catalog, answered locally and free. Filter with `?type=text`, `images`, `videos`, `speech`, `decisions` or `data`. Routing services are listed only under `?type=router` |
+| `GET /v1/models`, `GET /v1/models/<id>` | Network-wide model catalog, answered locally and free. Filter with `?type=text`, `images`, `videos`, `speech`, `decisions` or `data`. Routing services are listed only under `?type=router`. `GET /v1/models/<id>` finds a model by its id or an alias; a data service, by its exact name, under `?type=data` (or without it when no model matches) |
 
 Your tool's format does not need to match the seller's. The proxy translates between Anthropic Messages, OpenAI Chat Completions and OpenAI Responses when needed. Image and speech endpoints are never translated: the seller must serve `openai-images` or `openai-audio-speech`.
 

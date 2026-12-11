@@ -4460,7 +4460,16 @@ export class BuyerProxy {
         modelId = modelIdRaw.trim()
       }
       const modelKey = canonicalModelKey(modelId)
-      const model = models.find((entry) => canonicalModelKey(entry.id) === modelKey)
+      // A model is found by its id or a canonical alias, as before data services existed. A data
+      // service has one exact name and no alias, and never stands in for a model: it is found by
+      // its id under `?type=data`, or otherwise only when no model matches.
+      const isModel = (entry: (typeof models)[number]): boolean => entry.type !== 'data'
+      const dataEntry = models.find((entry) => !isModel(entry) && entry.id === modelId)
+      const model = parseModelTypeFilter(url.searchParams.get('type')) === 'data'
+        ? dataEntry
+        : models.find((entry) => isModel(entry) && entry.id === modelId)
+          ?? models.find((entry) => isModel(entry) && canonicalModelKey(entry.id) === modelKey)
+          ?? dataEntry
       if (!model) {
         res.writeHead(404, responseHeaders)
         res.end(JSON.stringify({
