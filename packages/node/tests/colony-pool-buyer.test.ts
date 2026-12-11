@@ -412,6 +412,28 @@ describe('buyer requests to colony pools', () => {
     expect(pool.assigned.length).toBe(assignments + 1);
   });
 
+  it('binds a request for a service the pool prices at zero to the zero channel, with no payment, beside a paid channel', async () => {
+    const channel = `0x${'ab'.repeat(32)}`;
+    const latest = { channelId: channel, cumulativeAmount: '9000', metadata: '0x00', signature: `0x${'11'.repeat(65)}` };
+    const FREE = { inputUsdPerMillion: 0, outputUsdPerMillion: 0 };
+    const freePeer: PeerInfo = { ...peer, providerPricing: { 'colony-pool': { defaults: FREE, services: { qwen: FREE } } } };
+    const pool = fakePool({
+      workers: 2, recipients: 2,
+      // Every worker is creditable on the paid channel: a free request must not depend on it either way.
+      bpm: { getActiveSession: () => ({ sessionId: channel }), latestSpendingAuth: () => latest, creditableWorkers: () => [] },
+    });
+    const response = await pool.handler.sendRequest(freePeer, chatRequest('free-1'));
+    expect(JSON.parse(dec(response.body)).choices[0].message.content).toBe(ANSWER);
+    const sent = pool.wire.filter((req) => req.path !== WORKER_ASSIGN_PATH);
+    const envelope = JSON.parse(dec(sent[0]!.body)).antseed_e2e;
+    expect(envelope.channel).toBe(`0x${'00'.repeat(32)}`);
+    expect(envelope.pay).toBeUndefined();
+    // Still signed by the buyer, which is what a worker admits a free request on.
+    expect(openRequest(sent[0]!.body, pool.encryptedFor[0]![0]!, pool.workers.find((w) => w.wallet.address === pool.encryptedFor[0]![0])!.key).buyer).not.toBeNull();
+    // Encrypted for the workers assigned, not only those the paid channel could credit.
+    expect(pool.encryptedFor[0]).toHaveLength(2);
+  });
+
   it('releases the workers it chose when sealing then fails, so they hold no attribution slot', async () => {
     const channel = `0x${'ab'.repeat(32)}`;
     const pool = fakePool({ failSigning: true, bpm: { getActiveSession: () => ({ sessionId: channel }), creditableWorkers: (_seller: string, assigned: string[]) => assigned } });

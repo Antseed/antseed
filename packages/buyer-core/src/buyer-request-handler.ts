@@ -352,7 +352,9 @@ export class BuyerRequestHandler {
     const sealForAttempt = async (newWorkers: boolean): Promise<void> => {
       if (!workerE2E || !workerService) return;
       const bpm = this._deps.negotiator?.bpm;
-      const channelId = bpm?.getActiveSession(peer.peerId)?.sessionId ?? null;
+      // A free request is bound to the zero channel and carries no payment, even beside a paid channel
+      // with this seller: workers serve it only for a model the pool prices at zero, and owe it nothing.
+      const channelId = isFreeService ? null : bpm?.getActiveSession(peer.peerId)?.sessionId ?? null;
       // Pays the workers for their earlier answers on this channel; they serve only so far ahead of it.
       const latest = channelId ? bpm?.latestSpendingAuth(peer.peerId) : null;
       const payment = latest && latest.channelId === channelId
