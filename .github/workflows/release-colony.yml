@@ -9,10 +9,9 @@ name: Release Antseed Colony
 #
 # Triggers:
 #   - Push of a `colony-v*` tag (must match apps/mac-worker/VERSION).
-#   - Manual dispatch from the Actions tab; dry_run builds without publishing.
-#   - Push to feat/mac-worker-pool touching this workflow, apps/mac-worker or
-#     .github/colony-ci-trigger: builds like dry_run (no release, no colony-latest).
-#     Temporary, until the branch merges: a workflow only on a branch can't be dispatched.
+#   - Manual dispatch from the Actions tab on main; dry_run builds without publishing.
+# Only those refs get the signing and notarization credentials: branch and pull request
+# builds are unsigned (mac-worker.yml).
 #
 # Secrets (shared with release-desktop.yml): MAC_CSC_LINK, MAC_CSC_KEY_PASSWORD,
 # APPLE_API_KEY_P8, APPLE_API_KEY_ID, APPLE_API_ISSUER.
@@ -34,13 +33,6 @@ on:
   push:
     tags:
       - 'colony-v*'
-    # Temporary, until feat/mac-worker-pool merges: a push to the branch builds it (never publishes).
-    branches:
-      - feat/mac-worker-pool
-    paths:
-      - '.github/workflows/release-colony.yml'
-      - 'apps/mac-worker/**'
-      - '.github/colony-ci-trigger'
 
 permissions:
   contents: write
@@ -52,6 +44,9 @@ concurrency:
 jobs:
   mac:
     name: Build, sign, notarize and publish
+    # The job imports the Developer ID certificate and notarization key before it runs the
+    # checked-out build: only a release tag or main may get them.
+    if: github.ref_type == 'tag' || github.ref == 'refs/heads/main'
     runs-on: macos-15
     timeout-minutes: 60
     steps:

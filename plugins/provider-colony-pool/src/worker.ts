@@ -11,6 +11,7 @@ import {
   isSealedRequest,
   WORKER_REQUEST_TTL_SECONDS,
   type OpenedRequest,
+  redeemableAttribution,
   type UsageLike,
   usageCounts,
   workerKeyCertificateMessage,
@@ -74,18 +75,20 @@ export interface VerifiedChannel {
 
 /**
  * Whether `channel` on-chain belongs to `buyer` and to the pool's `seller`:
- * its facts when it does (`true` when they are unknown, as in tests), false
+ * its facts when it does (`true` when they are unknown, as in tests: then no
+ * payment on it verifies, since nothing bounds it by the reserve), false
  * when it does not, `'closed'` when it did but pays for nothing more,
  * `null` = not on-chain (yet).
  */
 export type ChannelVerifier = (channel: string, buyer: string, seller: string) => Promise<VerifiedChannel | boolean | 'closed' | null>;
 
 /**
- * What a pool contract settled on a channel (`settled`) and credited a worker
- * there (`credited`); null when the pool is no contract (a seller paying
- * workers from its own address).
+ * What a pool contract settled on a channel (`settled`), credited a worker
+ * there (`credited`) and holds for the channel settled but unattributed
+ * (`held`, channel units; 0 when absent), read at one block; null when the
+ * pool is no contract (a seller paying workers from its own address).
  */
-export type PoolCreditReader = (pool: string, channel: string, worker: string) => Promise<{ settled: bigint; credited: bigint } | null>;
+export type PoolCreditReader = (pool: string, channel: string, worker: string) => Promise<{ settled: bigint; credited: bigint; held?: bigint } | null>;
 
 /** A channel check's outcome: verified (with its reserve, when known), refused, or not on-chain within the wait. */
 type ChannelVerdict = { deposit: bigint | null } | false | null;
@@ -100,15 +103,17 @@ const UNVERIFIABLE = Symbol('unverifiable');
  * its own that vouches for any channel.
  */
 export function trustedChannelVerifier(
-  readChannel: (channel: string) => Promise<{ buyer: string; seller: string; status: number; deposit: bigint }>,
+  readChannel: (channel: string) => Promise<{ buyer: string; seller: string; status: number; deposit: bigint; closeRequestedAt: bigint }>,
 ): ChannelVerifier {
   return async (channel, buyer, seller) => {
     const session = await readChannel(channel);
     if (/^0x0+$/.test(session.buyer)) return null; // not visible yet
     const belongs = session.buyer.toLowerCase() === buyer.toLowerCase() && session.seller.toLowerCase() === seller.toLowerCase();
     if (!belongs) return false;
-    // A settled or timed-out channel keeps its buyer and seller but pays for nothing more.
-    return session.status === CHANNEL_ACTIVE ? { deposit: BigInt(session.deposit) } : 'closed';
+    // A settled or timed-out channel keeps its buyer and seller but pays for nothing more. Nor
+    // does one whose buyer requested a timeout close: it stays Active, yet the buyer can withdraw
+    // its deposit once the grace period ends, and a close request is never withdrawn.
+    return session.status === CHANNEL_ACTIVE && BigInt(session.closeRequestedAt) === 0n ? { deposit: BigInt(session.deposit) } : 'closed';
   };
 }
 
@@ -524,17 +529,23 @@ export class PoolWorker {
   /**
    * What the request's payment attributes to this worker: 0 when it carries
    * none, or one that does not verify (unsigned by the buyer, for another
-   * Channels contract, or beyond the channel's reserve).
+   * Channels contract, beyond the channel's reserve, or on a channel whose
+   * reserve is unknown).
    */
   private attributed(inspected: InspectedRequest, deposit: bigint | null): { attributed: bigint; cumulative: bigint } {
     const { payment, binding } = inspected;
     const domain = this.opts.channelsDomain;
     const none = { attributed: 0n, cumulative: 0n };
     if (!payment || !binding || !domain) return none;
+    // Only the on-chain reserve bounds what a payment can redeem: the buyer's own signed amount can't.
+    if (deposit === null) {
+      this.log(`ignoring the payment on channel ${binding.channel.slice(0, 18)}…: its on-chain reserve is unknown`);
+      return none;
+    }
     try {
       const attributed = attributedPayment(payment, {
         channel: binding.channel, buyer: binding.buyer, worker: this.wallet.address,
-        deposit: deposit ?? BigInt(payment.cumulativeAmount), domain,
+        deposit, domain,
       });
       return { attributed, cumulative: BigInt(payment.cumulativeAmount) };
     } catch (err) {
@@ -544,11 +555,12 @@ export class PoolWorker {
   }
 
   /**
-   * What of `paid` the pool can still pay this worker. The pool contract pays
-   * a worker from what later settlements add to the channel, so attribution
-   * beyond what it already paid this worker plus what the payment adds since
-   * the last settlement is credit nothing funds. Read with the settlement (one
-   * call, one block): once the channel settled past a payment the buyer showed
+   * What of `paid` the pool can still pay this worker (redeemableAttribution).
+   * The pool contract pays a worker from what a later settlement adds to the
+   * channel, then from what earlier settlements left unattributed, so
+   * attribution beyond what it already paid this worker plus those two is
+   * credit nothing funds. Read with the settlement (one block): once the
+   * channel settled past a payment the buyer showed
    * this worker yet credited it less, the answers that payment covered are owed
    * again (WorkerPaymentLedger.reconcile). When the read fails the request is refused (retryable):
    * attribution the pool may never pay must not clear this worker's unpaid
@@ -560,7 +572,7 @@ export class PoolWorker {
     const read = this.opts.poolCredit;
     const pool = this.seller;
     if (!read || !pool) return paid;
-    let credit: { settled: bigint; credited: bigint } | null;
+    let credit: { settled: bigint; credited: bigint; held?: bigint } | null;
     try {
       credit = await withTimeout(read(pool, channel, this.wallet.address), this.opts.channelWaitMs ?? DEFAULT_CHANNEL_WAIT_MS);
     } catch (err) {
@@ -568,12 +580,10 @@ export class PoolWorker {
       throw new Error("Could not read the pool's settlement for this channel; retry shortly");
     }
     if (!credit) return paid;
-    if (this.payments.reconcile(channel, credit.settled, credit.credited)) {
+    if (this.payments.reconcile(channel, credit.settled, credit.credited, credit.held ?? 0n)) {
       this.log(`a settlement on channel ${channel.slice(0, 18)}… credited this worker less than the buyer signed; those answers are owed again`);
     }
-    const unsettled = paid.cumulative > credit.settled ? paid.cumulative - credit.settled : 0n;
-    const cap = credit.credited + unsettled;
-    return { attributed: paid.attributed < cap ? paid.attributed : cap, cumulative: paid.cumulative };
+    return { attributed: redeemableAttribution(paid.attributed, paid.cumulative, credit), cumulative: paid.cumulative };
   }
 
   /**
@@ -633,15 +643,15 @@ export class PoolWorker {
       return null;
     }
     progress.whole = true;
+    // An error answer owes nothing, even one whose body reports usage: the seller never
+    // charges an HTTP error, so a debt for it would block the buyer's corrected request.
+    if (status >= 400) return null;
     if (opened.sealer.usage) return opened.sealer.usage;
     // A successful answer the local model reported no usage for: the buyer pays only
     // for authenticated usage, so it can't be owed, but it counts against the channel
     // like a cut-off answer, so a model that never reports usage gives away only a few.
-    // An error answer with no usage (the model refused the request) owes nothing.
-    if (status < 400) {
-      this.log('the local model reported no usage for an answer; it counts as unmetered, not owed');
-      progress.unmetered = true;
-    }
+    this.log('the local model reported no usage for an answer; it counts as unmetered, not owed');
+    progress.unmetered = true;
     return null;
   }
 

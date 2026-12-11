@@ -2,7 +2,7 @@ import type { ServicePricing } from '@antseed/buyer-core/pricing';
 import type { WorkerPaymentProof } from '@antseed/buyer-core/worker-e2e';
 import { makeChannelsDomain, SPENDING_AUTH_TYPES } from '@antseed/protocol/signatures';
 import { decodeWorkerTail } from '@antseed/protocol/worker-attribution';
-import { getAddress, keccak256, verifyTypedData } from 'ethers';
+import { getAddress, getBytes, keccak256, verifyTypedData } from 'ethers';
 
 /**
  * Payment for a worker's earlier answers, checked before it serves the next
@@ -53,6 +53,43 @@ export function isWorkerPayment(value: unknown): value is WorkerPayment {
     && typeof signature === 'string' && /^0x[0-9a-fA-F]{130}$/.test(signature);
 }
 
+/** secp256k1's group order halved: OpenZeppelin's ECDSA, which AntseedChannels recovers with, refuses a larger `s`. */
+const SECP256K1_HALF_ORDER = 0x7fffffffffffffffffffffffffffffff5d576e7357a4501ddfe92f46681b20a0n;
+
+/**
+ * Whether AntseedChannels would accept `signature` (65 bytes, r ‖ s ‖ v) as it
+ * is: OpenZeppelin's ECDSA.recover takes only `v` 27 or 28 and a low `s`. A
+ * payment it would revert on can never settle, so it pays for nothing.
+ */
+export function isContractSignature(signature: string): boolean {
+  const bytes = getBytes(signature);
+  if (bytes.length !== 65) return false;
+  const v = bytes[64]!;
+  const s = BigInt(`0x${Buffer.from(bytes.subarray(32, 64)).toString('hex')}`);
+  return (v === 27 || v === 28) && s <= SECP256K1_HALF_ORDER;
+}
+
+/**
+ * What of `attributed` (signed to a worker at the channel's cumulative amount
+ * `cumulative`) the pool contract can still pay that worker, given what it
+ * settled on the channel, credited the worker there, and holds for the channel
+ * settled but unattributed: AntseedColonyPool pays a worker's attribution from
+ * a settlement's new delta first, then from that held value, so attribution
+ * beyond what it already credited plus both of those is credit nothing funds.
+ * The held value is shared by the channel's workers: one may draw it first, and
+ * then `WorkerPaymentLedger.reconcile` owes the rest again. The Mac worker
+ * implements the same rule (WorkerPayment.redeemable).
+ */
+export function redeemableAttribution(
+  attributed: bigint,
+  cumulative: bigint,
+  credit: { settled: bigint; credited: bigint; held?: bigint },
+): bigint {
+  const unsettled = cumulative > credit.settled ? cumulative - credit.settled : 0n;
+  const cap = credit.credited + unsettled + (credit.held ?? 0n);
+  return attributed < cap ? attributed : cap;
+}
+
 /**
  * What `payment` attributes to `worker` on `channel`, once it is `buyer`'s
  * SpendingAuth for that channel and redeemable within `deposit` (the
@@ -63,6 +100,7 @@ export function attributedPayment(
   opts: { channel: string; buyer: string; worker: string; deposit: bigint; domain: ChannelsDomain },
 ): bigint {
   const cumulativeAmount = BigInt(payment.cumulativeAmount);
+  if (!isContractSignature(payment.signature)) throw new Error('The payment\'s signature is not in the form the Channels contract accepts');
   const signer = verifyTypedData(
     makeChannelsDomain(opts.domain.chainId, getAddress(opts.domain.channelsAddress)),
     SPENDING_AUTH_TYPES,
@@ -247,24 +285,28 @@ export class WorkerPaymentLedger {
   /**
    * Compare what the buyer signed to this worker on `channel` with what the
    * pool contract credited it there (`credited`), now that the channel settled
-   * up to `settled`. A payment settled past but credited short counts only as
-   * far as the contract can still pay it: what it credited, plus what each
-   * newer payment adds beyond the settlement. Answers it no longer covers are
+   * up to `settled` and holds `held` of it unattributed. A payment settled past
+   * but credited short counts only as far as the contract can still pay it (see
+   * redeemableAttribution): what it credited, plus what each newer payment adds
+   * beyond the settlement and the held value. Answers it no longer covers are
    * owed again, so the buyer gets no further work until a later payment, or a
    * later settlement, pays for them. That is no misconduct: the pool may have
    * settled an older auth at the same amount, and the contract pays what a
    * settlement could not cover from the next one. Returns whether any was short.
    */
-  reconcile(channel: string, settled: bigint, credited: bigint): boolean {
+  reconcile(channel: string, settled: bigint, credited: bigint, held = 0n): boolean {
     const account = this.accounts.get(channel.toLowerCase());
     if (!account) return false;
-    const short = account.checkpoints.some(([cumulative, attributed]) => cumulative <= settled && attributed > credited);
-    account.checkpoints = account.checkpoints.filter(([cumulative]) => cumulative > settled);
+    // A payment at exactly the settled amount (a tail at the reserve ceiling, where the buyer
+    // can't advance) is paid from the held value at the channel's close or top-up: it is short
+    // only past that, and is kept until a settlement moves past it.
+    const short = account.checkpoints.some(([cumulative, attributed]) =>
+      cumulative < settled ? attributed > credited : cumulative === settled && attributed > credited + held);
+    account.checkpoints = account.checkpoints.filter(([cumulative]) => cumulative >= settled);
     if (short) {
       let redeemable = credited;
       for (const [cumulative, attributed] of account.checkpoints) {
-        const cap = credited + (cumulative - settled);
-        const counted = attributed < cap ? attributed : cap;
+        const counted = redeemableAttribution(attributed, cumulative, { settled, credited, held });
         if (counted > redeemable) redeemable = counted;
       }
       if (redeemable < account.paid) {

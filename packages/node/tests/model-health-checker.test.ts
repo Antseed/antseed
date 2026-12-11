@@ -368,6 +368,18 @@ describe('ModelHealthChecker', () => {
     expect(probeProvider.serviceHealth).toBeUndefined();
   });
 
+  it('probes through the provider\'s own health-probe hook when it has one, never its buyer request path', async () => {
+    const provider = makeProvider({
+      services: ['model-a', 'model-b'],
+      onRequest: async () => { throw new Error('the buyer request path must not be probed'); },
+      handleHealthProbe: statusSequence({ 'model-a': [500], 'model-b': [200] }),
+    });
+    const checker = new ModelHealthChecker({ targets: [{ provider }], failureThreshold: 1 });
+
+    await checker.runSweep();
+    expect(failingServices(provider)).toEqual(['model-a']);
+  });
+
   it('picks the probe shape from the service API protocol', async () => {
     const paths: string[] = [];
     const provider = makeProvider({

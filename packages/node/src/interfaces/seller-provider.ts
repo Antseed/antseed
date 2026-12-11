@@ -71,6 +71,14 @@ export interface Provider {
   handleRequest(req: SerializedHttpRequest): Promise<SerializedHttpResponse>;
 
   /**
+   * Optional handler for the seller's own model health probes, when they must
+   * not take the buyer request path: only the in-process health checker calls
+   * it, so nothing a buyer sends (a request ID, a body) can select it. Without
+   * it the checker probes through `handleRequest`.
+   */
+  handleHealthProbe?(req: SerializedHttpRequest): Promise<SerializedHttpResponse>;
+
+  /**
    * Optional local check of a request the provider would refuse anyway,
    * without calling the upstream: for example a video whose paid `duration`
    * is not the length of its inline source. The seller runs it before any

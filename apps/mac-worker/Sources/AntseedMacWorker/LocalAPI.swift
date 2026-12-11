@@ -109,6 +109,8 @@ final class LocalAPIServer {
     private(set) var port: UInt16?
     /// A start is waiting for its listener.
     var isStarting: Bool { pending != nil }
+    /// Tests: runs once a start has its listener coming up, before it is ready.
+    var whileStarting: (() -> Void)?
 
     init(settings: @escaping () -> LocalAPISettings, target: @escaping () async throws -> Target?,
          onStart: @escaping () -> Void, onEnd: @escaping () -> Void) {
@@ -153,6 +155,7 @@ final class LocalAPIServer {
                 }
             }
             listener.start(queue: .main)
+            whileStarting?()
         }
         // Stopped after it became ready but before this resumed: it must not start serving.
         guard generation == started else {
@@ -179,23 +182,13 @@ final class LocalAPIServer {
 
     private func accept(_ connection: NWConnection) {
         connection.start(queue: .main)
-        receive(on: connection, buffer: Data())
-    }
-
-    private func receive(on connection: NWConnection, buffer: Data) {
-        connection.receive(minimumIncompleteLength: 1, maximumLength: 1 << 20) { [weak self] data, _, done, error in
-            Task { @MainActor in
-                guard let self, let port = self.port else { connection.cancel(); return }
-                var buffer = buffer
-                if let data { buffer.append(data) }
-                if buffer.count > Self.maxRequestBytes + 65_536 { return self.reply(413, "Request too large", on: connection) }
-                switch HTTPRequest.parse(buffer, maxBytes: Self.maxRequestBytes) {
-                case .request(let request): return await self.answer(request, port: port, on: connection)
-                case .malformed: return self.reply(400, "Bad request", on: connection)
-                case .incomplete: break
-                }
-                if done || error != nil { return connection.cancel() }
-                self.receive(on: connection, buffer: buffer)
+        HTTPRequest.receive(on: connection, maxBytes: Self.maxRequestBytes, maxBuffered: Self.maxRequestBytes + 65_536, chunk: 1 << 20,
+                            open: { [weak self] in self?.port != nil }) { [weak self] received in
+            guard let self, let port = self.port else { return connection.cancel() }
+            switch received {
+            case .request(let request): await self.answer(request, port: port, on: connection)
+            case .tooLarge: self.reply(413, "Request too large", on: connection)
+            case .malformed: self.reply(400, "Bad request", on: connection)
             }
         }
     }

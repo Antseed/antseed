@@ -1,4 +1,4 @@
-import { randomUUID } from 'node:crypto';
+import { createHash, randomUUID, timingSafeEqual } from 'node:crypto';
 import { createServer, type Server } from 'node:http';
 
 /**
@@ -56,6 +56,30 @@ export const MAX_WEBHOOK_BODY_BYTES = 64 * 1024;
 export const MIN_WEBHOOK_PATH_LENGTH = 16;
 
 /**
+ * The MDM gets the operator's API key in every request: only over HTTPS, or
+ * plain HTTP to this machine (a local NanoMDM or a tunnel's local end).
+ */
+export function requireSecureMdmUrl(raw: string): void {
+  let url: URL;
+  try {
+    url = new URL(raw);
+  } catch {
+    throw new Error(`The MDM URL "${raw}" is not a URL`);
+  }
+  if (url.protocol === 'https:') return;
+  const host = url.hostname.replace(/^\[|\]$/g, '');
+  const loopback = host === 'localhost' || host === '::1' || /^127(\.\d{1,3}){3}$/.test(host);
+  if (url.protocol === 'http:' && loopback) return;
+  throw new Error(`The MDM URL must use https (plain http only to this machine), since every request carries its API key: ${url.origin}`);
+}
+
+/** Whether a request path is the webhook's secret path, compared in constant time. */
+function samePath(received: string, expected: string): boolean {
+  const digest = (value: string): Buffer => createHash('sha256').update(value).digest();
+  return timingSafeEqual(digest(received), digest(expected));
+}
+
+/**
  * NanoMDM (github.com/micromdm/nanomdm): commands are queued with
  * `PUT /v1/enqueue/<udid>` and answers arrive on its MicroMDM-style webhook
  * (`acknowledge_event.raw_payload`).
@@ -68,12 +92,13 @@ export class NanoMdmAttestor implements DeviceAttestor {
     if (opts.webhookPath.replace(/^\//, '').length < MIN_WEBHOOK_PATH_LENGTH) {
       throw new Error(`The MDM webhook path is its only secret: use at least ${MIN_WEBHOOK_PATH_LENGTH} random characters`);
     }
+    requireSecureMdmUrl(opts.url);
   }
 
   async start(): Promise<void> {
     const path = `/${this.opts.webhookPath.replace(/^\//, '')}`;
     const server = createServer((req, res) => {
-      if (req.method !== 'POST' || req.url !== path) {
+      if (req.method !== 'POST' || !samePath(req.url ?? '', path)) {
         res.writeHead(404).end();
         return;
       }

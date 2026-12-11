@@ -106,10 +106,11 @@ final class ChannelRecordTests: XCTestCase {
     private let buyer = "0x70997970c51812dc3a010c7d01b50e0d17dc79c8"
     private let pool = "0x9fe46736679d2d9a65f0992f2272de9f3c7fa6e0"
 
-    private func record(buyer: String, seller: String, status: UInt8) -> Data {
+    private func record(buyer: String, seller: String, status: UInt8, closeRequestedAt: UInt64 = 0) -> Data {
         func address(_ hex: String) -> [UInt8] { [UInt8](repeating: 0, count: 12) + [UInt8](try! Data(hexString: hex)) }
         var words = address(buyer) + address(seller)
-        words += [UInt8](repeating: 0, count: 6 * 32) // deposit … closeRequestedAt
+        words += [UInt8](repeating: 0, count: 5 * 32) // deposit … settledAt
+        words += abiWord(closeRequestedAt)
         words += [UInt8](repeating: 0, count: 31) + [status]
         return Data(words)
     }
@@ -126,6 +127,13 @@ final class ChannelRecordTests: XCTestCase {
         XCTAssertEqual(Chain.channelVerdict(record(buyer: buyer, seller: pool, status: 2), buyer: buyer, pool: pool, anyStatus: true), true)
         XCTAssertEqual(Chain.channelVerdict(record(buyer: buyer, seller: buyer, status: 2), buyer: buyer, pool: pool, anyStatus: true), false)
         XCTAssertEqual(Chain.channelVerdict(record(buyer: buyer, seller: pool, status: 3), buyer: buyer, pool: pool), false)
+    }
+
+    func testAChannelWhoseBuyerRequestedACloseIsRefused() {
+        // Still Active, but the buyer can withdraw the deposit once the grace period ends.
+        XCTAssertEqual(Chain.channelVerdict(record(buyer: buyer, seller: pool, status: 1, closeRequestedAt: 1_700_000_000), buyer: buyer, pool: pool), false)
+        // It was this buyer's channel with the pool: its account can be retired.
+        XCTAssertEqual(Chain.channelVerdict(record(buyer: buyer, seller: pool, status: 1, closeRequestedAt: 1_700_000_000), buyer: buyer, pool: pool, anyStatus: true), true)
     }
 
     func testMissingChannelIsUnknown() {

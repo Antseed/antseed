@@ -14,6 +14,13 @@ final class InteropTests: XCTestCase {
         )
     }
 
+    func testPayoutLinksRefuseTheZeroAddress() {
+        XCTAssertNil(WorkerPayoutController.payoutWalletProblem("0x70997970C51812dc3A010C7d01b50e0d17dc79C8"))
+        XCTAssertNotNil(WorkerPayoutController.payoutWalletProblem("0x" + String(repeating: "0", count: 40)), "the pool contract rejects it")
+        XCTAssertNotNil(WorkerPayoutController.payoutWalletProblem("0x1234"))
+        XCTAssertNotNil(WorkerPayoutController.payoutWalletProblem("0x" + String(repeating: "g", count: 40)))
+    }
+
     func testPayoutLinkSignatureMatchesTheContractDigest() throws {
         let key = try EthereumKey(privateKey: try Data(hexString: "0xac0974bec39a17e36ba4a6b4d238ff944bacb478cbed5efcae784d7bf4f2ff80"))
         let digest = PayoutAuthorization.digest(chainId: 31337, pool: "0xa85233c63b9ee964add6f2cffe00fd84eb32338f", worker: key.address,
@@ -163,6 +170,26 @@ final class InteropTests: XCTestCase {
         XCTAssertNotNil(attested["a"]?["witness"])
         XCTAssertNil(attested["b"]?["witness"])
         XCTAssertNil(attested["c"]?["witness"], "a witness of another executable is not attested")
+    }
+
+    func testAttestationNamesTheMacOnlyWhenEnrolledForDeviceVerification() throws {
+        let report = Protection.Report(identity: .init(teamId: nil, signingId: nil, cdhash: nil, hardenedRuntime: false), sip: true, debuggerDenied: false, keyAppBound: false)
+        let signer = AttestationKey(P256.Signing.PrivateKey())
+        let ordinary = try Protection.attest(report, nonce: "n1", worker: "0x70997970C51812dc3A010C7d01b50e0d17dc79C8", keyHex: "04ab", signer: signer)
+        XCTAssertTrue(ordinary["serial"] is NSNull)
+        XCTAssertTrue(ordinary["udid"] is NSNull)
+        let enrolled = try Protection.attest(report, nonce: "n1", worker: "0x70997970C51812dc3A010C7d01b50e0d17dc79C8", keyHex: "04ab", signer: signer,
+                                             device: (serial: "C02TEST0MD6T", udid: "00000000-0000-1000-8000-0123456789AB"))
+        XCTAssertEqual(enrolled["serial"] as? String, "C02TEST0MD6T")
+        XCTAssertEqual(enrolled["udid"] as? String, "00000000-0000-1000-8000-0123456789AB")
+    }
+
+    func testDeviceVerificationAndANameAreOptIn() {
+        let plain = WorkerConfig.fromCommandLine(["app"])
+        XCTAssertEqual(plain.name, "Mac", "the computer's own name can carry its owner's name")
+        XCTAssertFalse(plain.shareDeviceIdentity)
+        XCTAssertTrue(WorkerConfig.fromCommandLine(["app", "--device-verification", "on"]).shareDeviceIdentity)
+        XCTAssertFalse(WorkerConfig.fromCommandLine(["app", "--device-verification", "off"]).shareDeviceIdentity)
     }
 
     func testAttestationCarriesOnlyAKnownWitness() throws {

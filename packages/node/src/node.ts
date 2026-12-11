@@ -429,12 +429,20 @@ export interface NodeConfig {
    * How many of a colony pool's top-ranked workers each request is encrypted
    * for (1 to 3, default 1). With 1, each request is readable by a single
    * worker and is never sent to another: the buyer holds up to 3 assigned
-   * workers and rotates between them, and a request whose worker is busy
-   * while another is free is handed back unsent and encrypted for the next. With 2 or 3, the pool can fail over
+   * workers and rotates between them (with `colonyPoolReassign`, a request
+   * whose worker is busy while another is free is handed back unsent and
+   * encrypted for the next). With 2 or 3, the pool can fail over
    * between them without a round trip, and a request none of them could take
    * is encrypted again for new workers once: any of them could read it.
    */
   colonyPoolRecipients?: number;
+  /**
+   * With one recipient, let a colony pool hand a request back unsent when its
+   * worker is busy and another is free, and encrypt it for that one (default
+   * off: only the pool's word says no worker read it, so the request waits for
+   * its own worker).
+   */
+  colonyPoolReassign?: boolean;
   /** Allow private/loopback IPs in DHT lookups. Default: false. Set true for local testing. */
   allowPrivateIPs?: boolean;
   /** Use only the provided bootstrapNodes and skip the official public DHT nodes. Default: false.
@@ -2034,6 +2042,7 @@ export class AntseedNode extends EventEmitter {
     return {
       requireAppleVerifiedWorkers: this._config.requireAppleVerifiedWorkers === true,
       ...(this._config.colonyPoolRecipients !== undefined ? { recipients: this._config.colonyPoolRecipients } : {}),
+      ...(this._config.colonyPoolReassign === true ? { reassign: true } : {}),
     };
   }
 
@@ -2429,6 +2438,7 @@ export class AntseedNode extends EventEmitter {
           const serviceApiProtocols = this._config.announceProviderIds
             ? withDefaultServiceApiProtocols(p.name, p.services, p.serviceApiProtocols)
             : p.serviceApiProtocols;
+          const isColonyPool = p.peerCapabilities?.includes(WORKER_E2E_CAPABILITY) === true;
           return {
           provider: announcedName(p.name),
           services: p.services,
@@ -2440,7 +2450,9 @@ export class AntseedNode extends EventEmitter {
           serviceHealth: () => announcedServiceHealth(p),
           servicePerformance: () => this._servicePerformance.snapshot(p.name, p.services),
           maxConcurrency: p.maxConcurrency,
-          isAvailable: () => this._advertisingPausedReason === null,
+          // A colony pool offers only the services its connected workers serve: with none it
+          // leaves the snapshot, since its configured protocols alone would still read as offers.
+          isAvailable: () => this._advertisingPausedReason === null && !(isColonyPool && p.services.length === 0),
           pricing: {
             // Announce every default price, the cached-input one included: a default the seller bills by but does not
             // announce is a cost buyers cannot see. (A cached-input price of 0 reads back as none on the wire.)

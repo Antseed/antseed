@@ -62,8 +62,9 @@ struct Chain {
         return result
     }
 
-    func ethCall(to: String, data: Data) async throws -> Data {
-        let result = try await call("eth_call", [["to": to, "data": data.prefixedHex], "latest"])
+    /// `block`: "latest", or a block number as 0x-hex, so several reads see one state.
+    func ethCall(to: String, data: Data, block: String = "latest") async throws -> Data {
+        let result = try await call("eth_call", [["to": to, "data": data.prefixedHex], block])
         return try Data(hexString: result as? String ?? "0x")
     }
 
@@ -159,20 +160,29 @@ struct Chain {
         return (verdict, deposit, verdict == false && Self.channelVerdict(result, buyer: buyer, pool: pool, anyStatus: true) == true)
     }
 
-    /// What the pool contract settled on `channel`, and how much of the buyer's attribution to `worker`
-    /// there it paid: one call (`workerCredit`), so both come from the same block.
+    /// What the pool contract settled on `channel`, how much of the buyer's attribution to `worker`
+    /// there it paid (`workerCredit`), and the channel units it holds settled but unattributed
+    /// (`heldUnattributed`, which a later settlement pays attribution from), all read at one block.
     /// nil when no contract is deployed at `pool`: a seller paying its workers
     /// from its own address, with no credit on-chain to read.
-    func poolCredit(channel: String, worker: String, pool: String) async throws -> (settled: UInt64, credited: UInt64)? {
+    func poolCredit(channel: String, worker: String, pool: String) async throws -> (settled: UInt64, credited: UInt64, held: UInt64)? {
         let id = try Data(hexString: channel)
         guard id.count == 32 else { throw Failure.rpc("A channel id is 32 bytes") }
-        let words = [UInt8](try await ethCall(to: pool, data: Self.selector("workerCredit(bytes32,address)") + id + Self.addressWord(worker)))
+        guard let latest = try await call("eth_blockNumber", []) as? String, latest.hasPrefix("0x") else {
+            throw Failure.rpc("Malformed eth_blockNumber answer")
+        }
+        async let creditWords = ethCall(to: pool, data: Self.selector("workerCredit(bytes32,address)") + id + Self.addressWord(worker), block: latest)
+        async let heldWords = ethCall(to: pool, data: Self.selector("heldUnattributed(bytes32)") + id, block: latest)
+        let words = [UInt8](try await creditWords)
         if words.isEmpty {
             let deployed = try await hasCode(pool)
             if !deployed { return nil }
         }
         guard words.count == 64 else { throw Failure.rpc("Malformed workerCredit answer") }
-        return (WorkerPayment.saturating(Array(words[0..<32])), WorkerPayment.saturating(Array(words[32..<64])))
+        let held = [UInt8](try await heldWords)
+        guard held.count == 64 else { throw Failure.rpc("Malformed heldUnattributed answer") }
+        return (WorkerPayment.saturating(Array(words[0..<32])), WorkerPayment.saturating(Array(words[32..<64])),
+                WorkerPayment.saturating(Array(held[0..<32])))
     }
 
     /// The payout wallet the pool records for `worker`; nil when none. Throws on a malformed answer.
@@ -198,6 +208,9 @@ struct Chain {
 
     /// Decodes the `channels(bytes32)` getter: buyer, seller, deposit, settled,
     /// metadataHash, deadline, settledAt, closeRequestedAt, status (9 words).
+    /// A channel whose buyer requested a timeout close stays Active, yet the buyer
+    /// can withdraw its deposit once the grace period ends (and a close request is
+    /// never withdrawn), so it counts as closed too.
     static func channelVerdict(_ result: Data, buyer: String, pool: String, anyStatus: Bool = false) -> Bool? {
         let bytes = [UInt8](result)
         guard bytes.count >= 9 * 32 else { return nil }
@@ -206,9 +219,10 @@ struct Chain {
         if onChainBuyer == "0x" + String(repeating: "0", count: 40) { return nil }
         let status = bytes[8 * 32 + 31]
         let statusHigh = bytes[(8 * 32)..<(8 * 32 + 31)]
+        let closeRequested = bytes[(7 * 32)..<(8 * 32)].contains { $0 != 0 }
         return onChainBuyer.lowercased() == buyer.lowercased()
             && onChainSeller.lowercased() == pool.lowercased()
-            && (anyStatus || (statusHigh.allSatisfy { $0 == 0 } && status == activeStatus))
+            && (anyStatus || (statusHigh.allSatisfy { $0 == 0 } && status == activeStatus && !closeRequested))
     }
 }
 

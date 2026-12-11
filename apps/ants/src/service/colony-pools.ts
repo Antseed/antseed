@@ -187,16 +187,43 @@ export async function claimColonyPool(ctx: AntsContext, request: ColonyPoolClaim
   const address = request.pool.toLowerCase();
   if (!ctx.colonyPoolAddresses().includes(address)) throw new Error('Unknown colony pool');
   const pool = ctx.colonyPool(request.pool);
-  const stack = ctx.address === ZeroAddress ? undefined : await ctx.stack();
-  const view = stack && await readColonyPool(ctx, address, finishedEpochs(stack.currentEpoch), stack);
+  const connected = ctx.address !== ZeroAddress;
   const hashes: string[] = [];
-  if (request.usdc && view && BigInt(view.usdcOwed) > 0n) {
+  // USDC needs only the wallet's balance: an ANTS-side read (an epoch, a linked Mac) never blocks it.
+  if (request.usdc && connected && await pool.usdcBalance(ctx.address) > 0n) {
     const hash = await pool.claimUsdc(signer);
     hashes.push(hash);
     await report('USDC claimed from the colony pool', hash);
   }
-  let antsEpochs = view?.antsEpochs ?? [];
-  if (request.ants && view && view.unfundedEpochs.length > 0) {
+  let antsOpen = true;
+  if (request.ants && connected) {
+    try {
+      antsOpen = await claimAnts(ctx, address, pool, signer, hashes, report);
+    } catch (error) {
+      // Claimed USDC stays claimed: report the ANTS failure as its own step rather than fail the whole claim.
+      if (hashes.length === 0) throw error;
+      await report(`ANTS not claimed: ${error instanceof Error ? error.message : String(error)}`);
+    }
+  }
+  if (hashes.length === 0) {
+    throw new Error(antsOpen ? 'Nothing to claim from this colony pool' : 'Nothing to claim yet: this pool\'s ANTS stay owed until ANTS transfers open');
+  }
+  return { hashes };
+}
+
+/** Pull and claim the ANTS a pool owes the wallet and the Macs linked to it; pushes each hash. Returns whether ANTS transfers are open. */
+async function claimAnts(
+  ctx: AntsContext,
+  address: string,
+  pool: ReturnType<AntsContext['colonyPool']>,
+  signer: ReturnType<AntsContext['requireSigner']>,
+  hashes: string[],
+  report: StepReporter,
+): Promise<boolean> {
+  const stack = await ctx.stack();
+  const view = await readColonyPool(ctx, address, finishedEpochs(stack.currentEpoch), stack);
+  let antsEpochs = view.antsEpochs;
+  if (view.unfundedEpochs.length > 0) {
     // The pool holds no ANTS for an epoch until someone pulls its emissions (anyone may; repeats are no-ops).
     // A pull can fail (e.g. the seller reward is still locked); the funded epochs are claimed anyway.
     for (const epochs of batches(view.unfundedEpochs, MAX_EPOCHS_PER_CLAIM)) {
@@ -211,38 +238,36 @@ export async function claimColonyPool(ctx: AntsContext, request: ColonyPoolClaim
     antsEpochs = await withNewlyFunded(ctx, address, ctx.address, antsEpochs, view.unfundedEpochs);
   }
   // Until ANTS transfers open, the pool keeps what it owes: say so rather than send claims that revert.
-  const antsOpen = !request.ants || await pool.antsTransferable().catch(() => true);
-  if (request.ants && !antsOpen && (antsEpochs.length > 0 || (view?.workerAnts?.length ?? 0) > 0 || view?.outrightAnts !== undefined)) {
-    await report('ANTS stay owed in the colony pool until ANTS transfers open; claim them then');
+  const antsOpen = await pool.antsTransferable().catch(() => true);
+  if (!antsOpen) {
+    if (antsEpochs.length > 0 || (view.workerAnts?.length ?? 0) > 0 || view.outrightAnts !== undefined) {
+      await report('ANTS stay owed in the colony pool until ANTS transfers open; claim them then');
+    }
+    return false;
   }
-  if (request.ants && antsOpen) {
-    for (const epochs of batches(antsEpochs, MAX_EPOCHS_PER_CLAIM)) {
-      const hash = await pool.claimAnts(signer, epochs);
+  for (const epochs of batches(antsEpochs, MAX_EPOCHS_PER_CLAIM)) {
+    const hash = await pool.claimAnts(signer, epochs);
+    hashes.push(hash);
+    await report('ANTS claimed from the colony pool', hash);
+  }
+  // Each linked Mac's own older ANTS: the pool pays them only to its payout, this wallet.
+  for (const linked of view.workerAnts ?? []) {
+    const epochs = view.unfundedEpochs.length > 0
+      ? await withNewlyFunded(ctx, address, linked.worker, linked.antsEpochs, view.unfundedEpochs)
+      : linked.antsEpochs;
+    for (const batch of batches(epochs, MAX_EPOCHS_PER_CLAIM)) {
+      const hash = await pool.claimAntsFor(signer, linked.worker, batch);
       hashes.push(hash);
-      await report('ANTS claimed from the colony pool', hash);
-    }
-    // Each linked Mac's own older ANTS: the pool pays them only to its payout, this wallet.
-    for (const linked of view?.workerAnts ?? []) {
-      const epochs = view!.unfundedEpochs.length > 0
-        ? await withNewlyFunded(ctx, address, linked.worker, linked.antsEpochs, view!.unfundedEpochs)
-        : linked.antsEpochs;
-      for (const batch of batches(epochs, MAX_EPOCHS_PER_CLAIM)) {
-        const hash = await pool.claimAntsFor(signer, linked.worker, batch);
-        hashes.push(hash);
-        await report(`ANTS a linked Mac (${linked.worker.slice(0, 10)}…) earned before its link claimed to this wallet`, hash);
-      }
-    }
-    // Read now, not from the view: a pull above credits the operator fee of the epochs it funded.
-    if (view && await pool.antsOwed(ctx.address) > 0n) {
-      const hash = await pool.claimOwedAnts(signer);
-      hashes.push(hash);
-      await report('ANTS the colony pool owed this wallet outright claimed', hash);
+      await report(`ANTS a linked Mac (${linked.worker.slice(0, 10)}…) earned before its link claimed to this wallet`, hash);
     }
   }
-  if (hashes.length === 0) {
-    throw new Error(antsOpen ? 'Nothing to claim from this colony pool' : 'Nothing to claim yet: this pool\'s ANTS stay owed until ANTS transfers open');
+  // Read now, not from the view: a pull above credits the operator fee of the epochs it funded.
+  if (await pool.antsOwed(ctx.address) > 0n) {
+    const hash = await pool.claimOwedAnts(signer);
+    hashes.push(hash);
+    await report('ANTS the colony pool owed this wallet outright claimed', hash);
   }
-  return { hashes };
+  return true;
 }
 
 /** `epochs`, plus those of `pulled` that owe `account` ANTS now their emissions were pulled. */
@@ -253,9 +278,12 @@ async function withNewlyFunded(ctx: AntsContext, pool: string, account: string, 
 
 /**
  * Submit a Mac's signed payout authorization from the connected wallet, so the
- * pool pays that Mac's future earnings here.
+ * pool pays that Mac's future earnings here. Idempotent: when the pool already
+ * pays this Mac to the wallet (an earlier submission confirmed but its follow-up
+ * failed, or the Mac linked through its own app), it records the pool and the Mac
+ * here without sending the spent authorization again.
  */
-export async function linkWorkerPayout(ctx: AntsContext, request: WorkerPayoutLinkRequest, report: StepReporter): Promise<{ hash: string; pool: string; worker: string }> {
+export async function linkWorkerPayout(ctx: AntsContext, request: WorkerPayoutLinkRequest, report: StepReporter): Promise<{ hash: string | null; pool: string; worker: string }> {
   const authorization = parseWorkerPayoutLink(request.code);
   if (!authorization) throw new Error('This is not a valid Mac link code');
   if (authorization.chainId !== ctx.chain.evmChainId) throw new Error(`This link is for chain ${authorization.chainId}, not ${ctx.chain.evmChainId}`);
@@ -268,23 +296,38 @@ export async function linkWorkerPayout(ctx: AntsContext, request: WorkerPayoutLi
   // since a call to an account without code succeeds and would link nothing.
   if (await ctx.provider().getCode(authorization.pool) === '0x') throw new Error(`${authorization.pool} is not a contract, so this link code is not for a colony pool`);
   const pool = ctx.colonyPool(authorization.pool);
+  let current: string;
   try {
-    await pool.payoutOf(authorization.worker);
+    current = await pool.payoutOf(authorization.worker);
   } catch {
     throw new Error(`${authorization.pool} is not a colony pool, so this link code cannot be submitted`);
   }
-  const hash = await pool.setPayout(signer, authorization);
-  // Report success, and remember the pool, only once the contract records this wallet.
-  // A read can lag the confirmed transaction on a load-balanced RPC, so give it a few tries.
-  let recorded = await pool.payoutOf(authorization.worker);
-  for (let attempt = 1; attempt < PAYOUT_READ_ATTEMPTS && recorded.toLowerCase() !== authorization.payout.toLowerCase(); attempt++) {
-    await new Promise((resolve) => setTimeout(resolve, PAYOUT_READ_RETRY_MS));
-    recorded = await pool.payoutOf(authorization.worker);
+  const isPayout = (recorded: string | null): boolean => recorded?.toLowerCase() === authorization.payout.toLowerCase();
+  let hash: string | null = null;
+  if (isPayout(current)) {
+    await report('This Mac already pays to this wallet: nothing to send');
+  } else {
+    hash = await pool.setPayout(signer, authorization);
+    // Report success, and remember the pool, only once the contract records this wallet.
+    // A read can lag (or fail on) a load-balanced RPC right after the confirmed transaction, so give it a few tries.
+    let recorded: string | null = null;
+    let lastError: unknown = null;
+    for (let attempt = 0; attempt < PAYOUT_READ_ATTEMPTS && !isPayout(recorded); attempt++) {
+      if (attempt > 0) await new Promise((resolve) => setTimeout(resolve, PAYOUT_READ_RETRY_MS));
+      try {
+        recorded = await pool.payoutOf(authorization.worker);
+        lastError = null;
+      } catch (error) {
+        lastError = error;
+      }
+    }
+    if (!isPayout(recorded)) {
+      throw new Error(recorded === null
+        ? `Could not read the Mac's payout after the link confirmed (${lastError instanceof Error ? lastError.message : String(lastError)}); submit the same code again to finish`
+        : `The colony pool did not record this wallet for the Mac (it pays ${recorded})`);
+    }
+    await report('Mac linked: its earnings now pay to this wallet', hash);
   }
-  if (recorded.toLowerCase() !== authorization.payout.toLowerCase()) {
-    throw new Error(`The colony pool did not record this wallet for the Mac (it pays ${recorded})`);
-  }
-  await report('Mac linked: its earnings now pay to this wallet', hash);
   // The link is on-chain either way; a failed save only means a restart forgets the pool (until it is
   // configured) or the Mac (whose ANTS from before the link this wallet then can't see here).
   try {

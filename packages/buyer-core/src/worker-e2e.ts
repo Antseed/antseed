@@ -25,6 +25,12 @@ export const WORKER_REASSIGN_HEADER = 'x-antseed-colony-reassign';
  * without sending it to any worker: encrypt it for another and send it again.
  */
 export const WORKER_REASSIGN_CODE = 'worker_reassign';
+/**
+ * Code of the error a WorkerE2EClient throws when no assigned worker can be
+ * credited on the buyer's channel (its worker slots are taken): the buyer
+ * closes the channel and takes the workers on a new one.
+ */
+export const WORKER_SLOTS_FULL_CODE = 'worker_slots_full';
 
 export interface SealedWorkerRequest {
   /** Workers the request is encrypted for, in the order the pool tries them. */
@@ -98,6 +104,14 @@ export interface WorkerE2EClient {
    * that failed may already have read it, so it is not shown to another.
    */
   readonly failover: boolean;
+  /**
+   * Whether a request the pool hands back busy (WORKER_REASSIGN_CODE) is
+   * encrypted again for another held worker. Only the pool's word says no
+   * worker read it, so a buyer that keeps each request for one worker leaves
+   * this off: the request stays with its worker, and WORKER_REASSIGN_HEADER
+   * is not sent, so the pool waits for that worker's slot.
+   */
+  readonly reassign?: boolean;
 }
 
 /**
@@ -137,6 +151,8 @@ export interface WorkerE2ERoute {
  * - a request that names an ordinary provider stays plaintext only when that
  *   provider offers the service. Otherwise the seller would serve it through
  *   another provider, possibly its pool;
+ * - a request that names a provider the peer does not announce (an old pin)
+ *   is sent under the provider the buyer resolved instead, so that provider decides;
  * - without a named provider, the resolved provider decides, and a service no
  *   provider announces is encrypted, since the seller could route it to its pool.
  */
@@ -146,7 +162,9 @@ export function peerServiceUsesWorkerE2E(peer: BuyerPeerView, route: WorkerE2ERo
   const routed = route.routedProvider ?? null;
   if (explicit && isWorkerE2EProvider(peer, explicit)) return true;
   if (!routed) return true;
-  if (explicit && routed.toLowerCase() !== explicit) return true;
+  // The buyer replaces an unannounced pin with the resolved provider, so only an announced one can differ from what is sent.
+  const announced = explicit !== null && (peer.providers ?? []).some((provider) => provider.toLowerCase() === explicit);
+  if (announced && routed.toLowerCase() !== explicit) return true;
   return isWorkerE2EProvider(peer, routed);
 }
 

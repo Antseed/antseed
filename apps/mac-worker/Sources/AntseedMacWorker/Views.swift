@@ -611,7 +611,7 @@ struct LocalEndpointRow: View {
                 VStack(alignment: .leading, spacing: 6) {
                     if on {
                         HStack(spacing: 8) {
-                            Text(settings.key).font(.system(size: 11, design: .monospaced)).foregroundStyle(Theme.textSecondary)
+                            Text(Self.shownKey(settings.key, snapshot: snapshot)).font(.system(size: 11, design: .monospaced)).foregroundStyle(Theme.textSecondary)
                                 .lineLimit(1).truncationMode(.middle)
                             Spacer(minLength: 4)
                             TextLink(title: copied == "url" ? "Copied" : "Copy URL") { copy(settings.baseURL, "url") }
@@ -630,6 +630,11 @@ struct LocalEndpointRow: View {
                 }
             }
         }
+    }
+
+    /// A snapshot is made to be shared (docs, demos): it shows a stand-in, never the live key.
+    static func shownKey(_ key: String, snapshot: Bool) -> String {
+        snapshot ? "sk-antseed-local-••••••••" : key
     }
 
     private func copy(_ text: String, _ which: String) {

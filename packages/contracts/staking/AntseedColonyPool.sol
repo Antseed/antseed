@@ -27,12 +27,19 @@ interface IAntseedRewardedEpochFloor {
     function firstRewardedEpoch() external view returns (uint256);
 }
 
-/// @dev AntseedChannels' public `channels` getter, for a channel's status.
+/// @dev AntseedChannels' public `channels` getter, for a channel's buyer and
+///      status, and its EIP-712 domain, to check a buyer's SpendingAuth.
 interface IAntseedChannelState {
     function channels(bytes32 channelId)
         external
         view
         returns (address, address, uint128, uint128, bytes32, uint256, uint256, uint256, uint8);
+    function domainSeparator() external view returns (bytes32);
+}
+
+/// @dev The ERC-8004 IdentityRegistry's ERC-721 transfer, to move the pool's agent.
+interface IERC8004AgentTransfer {
+    function safeTransferFrom(address from, address to, uint256 agentId) external;
 }
 
 /// @dev ANTSToken's transfer gate: before `transfersEnabled`, only whitelisted senders may transfer.
@@ -65,14 +72,21 @@ interface IAntseedLockedSellerRewards {
  *             abi.encode(v4 fields…) ‖ entries ‖ uint8 count ‖ bytes32 WORKER_TAIL_MAGIC
  *             entry = address worker (20 bytes) ‖ uint128 cumulativeAmount (16 bytes, big-endian)
  *
- *         The tail is only trusted when AntseedChannels actually settled a new
- *         amount in this call, i.e. when it verified the buyer's EIP-712
- *         signature over `keccak256(metadata)`. Any malformation attributes
+ *         The tail is trusted when AntseedChannels settled a new amount in
+ *         this call, i.e. when it verified the buyer's EIP-712 signature over
+ *         `keccak256(metadata)`, or, on `close` and `topUp` at the amount
+ *         already settled (which AntseedChannels does not check), when this
+ *         contract verifies that signature itself. Any malformation attributes
  *         nothing; tail contents never revert settlement.
  *
- *         USDC: each worker is credited `net × workerDelta / delta`; the rest
- *         (unattributed requests and rounding) is credited to
- *         `remainderRecipient`. Everything is pull-based (`claimUsdc`).
+ *         USDC: each worker is credited `net × workerDelta / delta`. What a
+ *         settlement leaves unattributed is held for the channel: a later tail
+ *         on it (a buyer may sign headroom first and name the worker once
+ *         it answered) draws from it. What a channel still holds when it
+ *         closes or is released (`releaseHeld`), or from more than
+ *         `MAX_HELD_CHUNKS` reward epochs, is credited to
+ *         `remainderRecipient`, as is rounding when nothing unattributed is
+ *         left. Everything is pull-based (`claimUsdc`).
  *
  *         ANTS: every USDC credit also adds weight for the emissions epoch
  *         that rewards the settlement: the current epoch, or the emissions
@@ -96,6 +110,10 @@ contract AntseedColonyPool is AntseedSellerDelegation {
 
     /// @notice Maximum worker entries in a tail (bounds settlement gas).
     uint256 public constant MAX_WORKERS_PER_CHANNEL = 8;
+
+    /// @dev AntseedChannels' SpendingAuth type, to check a tail signed at the settled amount.
+    bytes32 private constant _SPENDING_AUTH_TYPEHASH =
+        keccak256("SpendingAuth(bytes32 channelId,uint256 cumulativeAmount,bytes32 metadataHash)");
 
     /// @notice Domain tag of the worker payout authorization digest.
     bytes32 public constant PAYOUT_TAG = keccak256("antseed-worker-payout/v1");
@@ -209,6 +227,16 @@ contract AntseedColonyPool is AntseedSellerDelegation {
     mapping(uint256 => uint256) public epochAnts;
     mapping(uint256 => mapping(address => uint256)) public antsClaimed;
 
+    /// @notice Emissions contracts the registry named while this pool settled:
+    ///         the only ones it pulls seller emissions from
+    ///         (`claimEpochEmissionsFrom`), so an epoch earned before the
+    ///         registry switched emissions contracts can still be pulled.
+    mapping(address => bool) public emissionsSource;
+    /// @notice Epochs whose emissions were pulled at least once.
+    mapping(uint256 => bool) public epochEmissionsPulled;
+    /// @dev The latest reward epoch any USDC was credited or held in, plus one (0: none).
+    uint256 internal _lastRewardEpochPlusOne;
+
     // ─── Events ─────────────────────────────────────────────────────
     event RemainderRecipientSet(address indexed recipient);
     event ChannelAttributed(
@@ -228,6 +256,8 @@ contract AntseedColonyPool is AntseedSellerDelegation {
     event EarningsMoved(address indexed from, address indexed to, uint256 usdcAmount);
     event AgentRegistered(uint256 indexed agentId);
     event SellerRegistered(uint256 indexed agentId);
+    event AgentMigrated(uint256 indexed agentId, address indexed to);
+    event EmissionsSourceRecorded(address indexed emissions);
 
     // ─── Errors ─────────────────────────────────────────────────────
     error NothingToClaim();
@@ -240,6 +270,9 @@ contract AntseedColonyPool is AntseedSellerDelegation {
     error NoPayout();
     error ChannelStillActive();
     error AntsNotTransferableYet();
+    error UnknownEmissionsSource();
+    error UnexpectedToken();
+    error AgentStillInUse();
 
     /// @param _registry AntSeed address book.
     /// @param initialOperator First operator; also the initial operator-fee
@@ -263,7 +296,7 @@ contract AntseedColonyPool is AntseedSellerDelegation {
         bytes calldata reserveSig
     ) public override nonReentrant returns (uint256 netPayout) {
         netPayout = super.topUp(channelId, cumulativeAmount, metadata, spendingSig, newMaxAmount, deadline, reserveSig);
-        _attribute(channelId, cumulativeAmount, metadata, netPayout);
+        _attribute(channelId, cumulativeAmount, metadata, spendingSig, netPayout);
     }
 
     function settle(bytes32 channelId, uint128 cumulativeAmount, bytes calldata metadata, bytes calldata buyerSig)
@@ -273,7 +306,7 @@ contract AntseedColonyPool is AntseedSellerDelegation {
         returns (uint256 netPayout)
     {
         netPayout = super.settle(channelId, cumulativeAmount, metadata, buyerSig);
-        _attribute(channelId, cumulativeAmount, metadata, netPayout);
+        _attribute(channelId, cumulativeAmount, metadata, buyerSig, netPayout);
     }
 
     function close(bytes32 channelId, uint128 finalAmount, bytes calldata metadata, bytes calldata buyerSig)
@@ -283,7 +316,7 @@ contract AntseedColonyPool is AntseedSellerDelegation {
         returns (uint256 netPayout)
     {
         netPayout = super.close(channelId, finalAmount, metadata, buyerSig);
-        _attribute(channelId, finalAmount, metadata, netPayout);
+        _attribute(channelId, finalAmount, metadata, buyerSig, netPayout);
         // Closed: no later tail can claim what the channel held.
         _releaseHeld(channelId, _channelKey(channelId));
     }
@@ -329,17 +362,31 @@ contract AntseedColonyPool is AntseedSellerDelegation {
     ///         this contract. Callable by anyone, and more than once per
     ///         epoch (later pulls accumulate).
     function claimEpochEmissions(uint256[] calldata epochs) external nonReentrant {
+        _claimEpochEmissions(registry.emissions(), epochs);
+    }
+
+    /// @notice `claimEpochEmissions` from `emissions`, an emissions contract
+    ///         the registry named while this pool settled (`emissionsSource`)
+    ///         and may since have replaced: rewards the pool earned there, by
+    ///         its own address, can only be pulled by the pool. Callable by anyone.
+    function claimEpochEmissionsFrom(address emissions, uint256[] calldata epochs) external nonReentrant {
+        if (!emissionsSource[emissions]) revert UnknownEmissionsSource();
+        _claimEpochEmissions(emissions, epochs);
+    }
+
+    function _claimEpochEmissions(address emissions, uint256[] calldata epochs) internal {
         uint256 len = epochs.length;
         if (len == 0 || len > MAX_EPOCHS_PER_CLAIM) revert InvalidEpochs();
-        uint256 current = _currentEmissionsEpoch();
+        uint256 current = IAntseedEmissions(emissions).currentEpoch();
         uint256[] memory single = new uint256[](1);
         for (uint256 i = 0; i < len; i++) {
             uint256 epoch = epochs[i];
             // Weights for an epoch are only final once it has ended, and every
             // emissions implementation refuses the current epoch anyway.
             if (epoch >= current) revert EpochNotFinalized();
+            epochEmissionsPulled[epoch] = true;
             single[0] = epoch;
-            uint256 antsAmount = _claimUnlockedSellerEmissions(single);
+            uint256 antsAmount = _claimUnlockedSellerEmissions(emissions, single);
             if (antsAmount == 0) continue;
             if (epochTotalWeight[epoch] == 0) {
                 // No USDC was credited in this epoch, so nobody holds a share
@@ -502,9 +549,33 @@ contract AntseedColonyPool is AntseedSellerDelegation {
         emit SellerRegistered(agentId);
     }
 
-    /// @notice Accept ERC-8004 agents minted with `_safeMint` or transferred in.
-    function onERC721Received(address, address, uint256, bytes calldata) external pure returns (bytes4) {
+    /// @notice Accept ERC-8004 agents minted with `_safeMint` or transferred
+    ///         in; any other ERC-721 is refused rather than stranded here.
+    function onERC721Received(address, address, uint256, bytes calldata) external view returns (bytes4) {
+        if (msg.sender != registry.identityRegistry()) revert UnexpectedToken();
         return this.onERC721Received.selector;
+    }
+
+    /// @notice Move the pool's ERC-8004 agent to `to` (a replacement pool, say)
+    ///         when retiring this one. Only once nothing still depends on it:
+    ///         no channel of the current channels contract is open with the
+    ///         pool, none holds USDC for a later tail, and the latest epoch
+    ///         the pool credited is finalized and its emissions were pulled
+    ///         (pull older epochs first: they need the agent too). Credited
+    ///         USDC and ANTS stay claimable here.
+    function migrateAgent(uint256 agentId, address to) external nonReentrant onlyOwner {
+        if (to == address(0)) revert InvalidAddress();
+        address identity = registry.identityRegistry();
+        if (IERC8004Registry(identity).ownerOf(agentId) != address(this)) revert NotAgentOwner();
+        if (_channels().activeChannelCount(address(this)) != 0 || totalUsdcHeld != 0) revert AgentStillInUse();
+        uint256 lastPlusOne = _lastRewardEpochPlusOne;
+        if (lastPlusOne != 0) {
+            uint256 last = lastPlusOne - 1;
+            uint256 current = _tryCurrentEpoch();
+            if (current == NO_EPOCH || last >= current || !epochEmissionsPulled[last]) revert AgentStillInUse();
+        }
+        IERC8004AgentTransfer(identity).safeTransferFrom(address(this), to, agentId);
+        emit AgentMigrated(agentId, to);
     }
 
     function setRemainderRecipient(address recipient) external onlyOwner {
@@ -567,16 +638,28 @@ contract AntseedColonyPool is AntseedSellerDelegation {
     //                        INTERNAL
     // ═══════════════════════════════════════════════════════════════════
 
-    function _attribute(bytes32 channelId, uint128 newCumulative, bytes calldata metadata, uint256 net) internal {
+    function _attribute(
+        bytes32 channelId,
+        uint128 newCumulative,
+        bytes calldata metadata,
+        bytes calldata buyerSig,
+        uint256 net
+    ) internal {
         bytes32 key = _channelKey(channelId);
         uint128 last = _channelCumulative[key];
+        _recordEmissionsSource();
         uint256 epoch = _rewardEpochAt(_tryCurrentEpoch());
 
         if (newCumulative <= last) {
             // AntseedChannels settled nothing new, so it did not verify the
-            // buyer's signature over `metadata`: ignore the tail entirely.
+            // buyer's signature over `metadata`. A tail at the settled amount
+            // (signed at the reserve ceiling, when no auth can advance) is
+            // paid from what the channel holds only if this contract verifies
+            // that signature itself; otherwise the tail is ignored.
+            uint256 paid;
+            if (newCumulative == last && _held[key].units > 0) paid = _attributeHeld(channelId, key, epoch, newCumulative, metadata, buyerSig);
             if (net > 0) _credit(remainderRecipient, channelId, net, epoch);
-            emit ChannelAttributed(channelId, 0, net, 0, false);
+            emit ChannelAttributed(channelId, 0, net, paid, paid > 0);
             return;
         }
 
@@ -615,6 +698,65 @@ contract AntseedColonyPool is AntseedSellerDelegation {
         emit ChannelAttributed(channelId, delta, net, n, n > 0);
     }
 
+    /// @dev Pay a tail signed at the already-settled `amount` from what the
+    ///      channel holds; returns its entry count, or 0 when it is malformed or
+    ///      not the buyer's. Never reverts.
+    function _attributeHeld(
+        bytes32 channelId,
+        bytes32 key,
+        uint256 epoch,
+        uint128 amount,
+        bytes calldata metadata,
+        bytes calldata buyerSig
+    ) internal returns (uint256 n) {
+        n = _validTailCount(metadata);
+        if (n == 0 || !_buyerSigned(channelId, amount, metadata, buyerSig)) return 0;
+        Settlement memory s = Settlement({
+            channelId: channelId,
+            key: key,
+            epoch: epoch,
+            delta: 0,
+            net: 0,
+            fresh: 0,
+            held: _held[key].units,
+            creditedFresh: 0
+        });
+        uint256 base = metadata.length - _TAIL_TRAILER_BYTES - _ENTRY_BYTES * n;
+        for (uint256 i = 0; i < n; i++) {
+            (address worker, uint128 cumulative) = _readEntry(metadata, base + _ENTRY_BYTES * i);
+            _payWorker(s, worker, cumulative);
+        }
+    }
+
+    /// @dev Whether the channel's buyer signed a SpendingAuth for `amount` over
+    ///      `metadata`, checked as AntseedChannels checks one. Never reverts.
+    function _buyerSigned(bytes32 channelId, uint128 amount, bytes calldata metadata, bytes calldata signature)
+        internal
+        view
+        returns (bool)
+    {
+        IAntseedChannelState channelsState = IAntseedChannelState(address(_channels()));
+        (address buyer,,,,,,,,) = channelsState.channels(channelId);
+        if (buyer == address(0)) return false;
+        bytes32 domain;
+        try channelsState.domainSeparator() returns (bytes32 d) {
+            domain = d;
+        } catch {
+            return false;
+        }
+        bytes32 structHash = keccak256(abi.encode(_SPENDING_AUTH_TYPEHASH, channelId, uint256(amount), keccak256(metadata)));
+        (address signer, ECDSA.RecoverError err,) = ECDSA.tryRecover(MessageHashUtils.toTypedDataHash(domain, structHash), signature);
+        return err == ECDSA.RecoverError.NoError && signer == buyer;
+    }
+
+    /// @dev Remember the registry's emissions contract as one this pool earns under.
+    function _recordEmissionsSource() internal {
+        address emissions = registry.emissions();
+        if (emissions == address(0) || emissionsSource[emissions]) return;
+        emissionsSource[emissions] = true;
+        emit EmissionsSourceRecorded(emissions);
+    }
+
     function _payWorker(Settlement memory s, address worker, uint128 cumulative) internal {
         uint128 prev = _workerCumulative[s.key][worker];
         if (cumulative <= prev) return;
@@ -633,8 +775,8 @@ contract AntseedColonyPool is AntseedSellerDelegation {
 
         address payout = payoutOf[worker];
         address account = payout == address(0) ? worker : payout;
-        // Σ floor(net·fᵢ/delta) ≤ net.
-        uint256 amount = (s.net * fromFresh) / s.delta;
+        // Σ floor(net·fᵢ/delta) ≤ net. A tail paid only from held value has no delta.
+        uint256 amount = fromFresh > 0 ? (s.net * fromFresh) / s.delta : 0;
         s.creditedFresh += amount;
         if (amount > 0) _credit(account, s.channelId, amount, s.epoch);
         if (fromHeld > 0) _drawHeld(s.channelId, s.key, account, fromHeld);
@@ -664,6 +806,7 @@ contract AntseedColonyPool is AntseedSellerDelegation {
         if (epoch != NO_EPOCH) {
             epochHeldWeight[epoch] += net;
             epochTotalWeight[epoch] += net;
+            _noteRewardEpoch(epoch);
         }
         emit UnattributedHeld(channelId, gross, net);
     }
@@ -739,8 +882,13 @@ contract AntseedColonyPool is AntseedSellerDelegation {
         if (epoch != NO_EPOCH) {
             epochWeight[epoch][account] += amount;
             epochTotalWeight[epoch] += amount;
+            _noteRewardEpoch(epoch);
         }
         emit UsdcCredited(account, channelId, epoch, amount);
+    }
+
+    function _noteRewardEpoch(uint256 epoch) internal {
+        if (epoch + 1 > _lastRewardEpochPlusOne) _lastRewardEpochPlusOne = epoch + 1;
     }
 
     /// @dev Number of entries in a well-formed tail, or 0 if absent/malformed.
@@ -830,14 +978,11 @@ contract AntseedColonyPool is AntseedSellerDelegation {
     ///      claimed with nothing reaching this contract, and only the seller
     ///      itself could later release it. Reverting leaves the epoch
     ///      unclaimed upstream until the pool may claim it unlocked.
-    function _claimUnlockedSellerEmissions(uint256[] memory epochs) internal returns (uint256 antsAmount) {
-        (address lockPool, uint256 lockedBefore) = _lockedSellerRewards();
+    function _claimUnlockedSellerEmissions(address emissions, uint256[] memory epochs) internal returns (uint256 antsAmount) {
+        (address lockPool, uint256 lockedBefore) = _lockedSellerRewards(emissions);
         // As `_claimSellerEmissions`, but the operator fee is credited, not sent:
         // a pull must work while ANTS transfers are still closed.
-        IERC20 antsToken = IERC20(registry.antsToken());
-        uint256 beforeBal = antsToken.balanceOf(address(this));
-        IAntseedEmissions(registry.emissions()).claimSellerEmissions(epochs);
-        uint256 gross = antsToken.balanceOf(address(this)) - beforeBal;
+        uint256 gross = _pullSellerEmissions(emissions, epochs);
         uint256 fee = _operatorFeeAmount(gross);
         if (fee > 0) antsOwed[operatorFeeRecipient] += fee;
         antsAmount = gross - fee;
@@ -846,8 +991,8 @@ contract AntseedColonyPool is AntseedSellerDelegation {
         }
     }
 
-    function _lockedSellerRewards() internal view returns (address lockPool, uint256 locked) {
-        try IAntseedLockingEmissions(registry.emissions()).sellerRewardsPool() returns (address p) {
+    function _lockedSellerRewards(address emissions) internal view returns (address lockPool, uint256 locked) {
+        try IAntseedLockingEmissions(emissions).sellerRewardsPool() returns (address p) {
             if (p == address(0)) return (address(0), 0);
             try IAntseedLockedSellerRewards(p).lockedRewards(address(this)) returns (uint256 l) {
                 return (p, l);

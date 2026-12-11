@@ -201,6 +201,17 @@ describe('colony pool rewards', () => {
     expect(client.claimAnts).toHaveBeenCalledWith(wallet, [4]);
   });
 
+  it('claims USDC even when an ANTS read fails, and reports the ANTS failure as its own step', async () => {
+    const { ctx, client } = fixture();
+    client.epochWeight.mockRejectedValue(new Error('rpc down'));
+    await expect(claimColonyPool(ctx, { pool, usdc: true, ants: false }, report)).resolves.toEqual({ hashes: ['usdc-hash'] });
+    expect(client.epochWeight).not.toHaveBeenCalled();
+    report.mockClear();
+    await expect(claimColonyPool(ctx, { pool, usdc: true, ants: true }, report)).resolves.toEqual({ hashes: ['usdc-hash'] });
+    expect(report).toHaveBeenCalledWith(expect.stringMatching(/ANTS not claimed: rpc down/));
+    await expect(claimColonyPool(ctx, { pool, usdc: false, ants: true }, report)).rejects.toThrow();
+  });
+
   it('reads only the pool being claimed', async () => {
     const other = Wallet.createRandom().address.toLowerCase();
     const { ctx, client } = fixture([pool, other]);
@@ -244,7 +255,9 @@ describe('colony pool rewards', () => {
     client.epochAnts.mockImplementation(async () => undefined as unknown as bigint);
     const [view] = (await colonyPools(ctx)).pools;
     expect(view).toMatchObject({ address: pool, usdcOwed: '0', antsOwed: '0', error: expect.stringMatching(/epochAnts unavailable/) });
-    await expect(claimColonyPool(ctx, { pool, usdc: true, ants: true }, report)).rejects.toThrow(/epochAnts unavailable/);
+    // USDC doesn't depend on epoch reads: it is still claimed, and the ANTS read failure is reported.
+    await expect(claimColonyPool(ctx, { pool, usdc: true, ants: true }, report)).resolves.toEqual({ hashes: ['usdc-hash'] });
+    await expect(claimColonyPool(ctx, { pool, usdc: false, ants: true }, report)).rejects.toThrow(/epochAnts unavailable/);
   });
 
   it('keeps showing valid pools when a remembered one cannot be read, and lets it be forgotten', async () => {
@@ -289,6 +302,42 @@ describe('colony pool rewards', () => {
       await vi.runAllTimersAsync();
       await settled;
       expect(ctx.colonyPoolAddresses()).toEqual([]);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it('finishes a link whose confirmed write was followed by a failed read, without resending it', async () => {
+    vi.useFakeTimers();
+    try {
+      const { ctx, client } = fixture([]);
+      const reads = client.payoutOf.getMockImplementation()!;
+      let failing = false;
+      client.payoutOf.mockImplementation(async () => { if (failing) throw new Error('rpc timeout'); return reads(); });
+      client.setPayout.mockImplementation(async (_signer: unknown, authorization: { payout: string }) => { client.payout = authorization.payout; failing = true; return 'link-hash'; });
+      const linking = linkWorkerPayout(ctx, { code: linkCode() }, report);
+      const settled = expect(linking).rejects.toThrow(/submit the same code again/);
+      await vi.runAllTimersAsync();
+      await settled;
+      expect(ctx.colonyPoolAddresses()).toEqual([]);
+      failing = false;
+      await expect(linkWorkerPayout(ctx, { code: linkCode() }, report)).resolves.toEqual({ hash: null, pool, worker });
+      expect(client.setPayout).toHaveBeenCalledTimes(1);
+      expect(ctx.colonyPoolAddresses()).toEqual([pool]);
+      expect(ctx.colonyPoolWorkers(pool)).toEqual([worker]);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it('retries a payout read that fails right after the link confirms', async () => {
+    vi.useFakeTimers();
+    try {
+      const { ctx, client } = fixture([]);
+      client.payoutOf.mockResolvedValueOnce('0x0000000000000000000000000000000000000000').mockRejectedValueOnce(new Error('rpc timeout'));
+      const linking = linkWorkerPayout(ctx, { code: linkCode() }, report);
+      await vi.runAllTimersAsync();
+      await expect(linking).resolves.toMatchObject({ hash: 'link-hash' });
     } finally {
       vi.useRealTimers();
     }

@@ -168,7 +168,10 @@ enum Protection {
     /// A signed attestation answering the pool's `nonce` (WorkerAttestation in @antseed/node/worker-e2e).
     /// `models` names the checkpoint behind each service and the digest of its files (`LocalModel.filesDigest`),
     /// with the engine's execution witness of what it loaded when the engine knows one.
-    static func attest(_ report: Report, nonce: String, worker: String, keyHex: String, signer: AttestationKey, models: [String: LocalModel.Checkpoint] = [:], issued: Int = Int(Date().timeIntervalSince1970)) throws -> [String: Any] {
+    /// `device` is the Mac's serial number and hardware UUID, passed only when the owner (or the MDM managing
+    /// this Mac) enrolled it for Apple device verification (`WorkerConfig.shareDeviceIdentity`): ordinary joins
+    /// carry no identifier a pool could follow across pools or key changes.
+    static func attest(_ report: Report, nonce: String, worker: String, keyHex: String, signer: AttestationKey, models: [String: LocalModel.Checkpoint] = [:], device: (serial: String?, udid: String?)? = nil, issued: Int = Int(Date().timeIntervalSince1970)) throws -> [String: Any] {
         var statement: [String: Any] = [
             "v": 1,
             "teamId": report.identity.teamId ?? NSNull(),
@@ -181,8 +184,8 @@ enum Protection {
             "debuggerDenied": report.debuggerDenied && report.engineConfidential,
             "keyAppBound": report.keyAppBound,
             "os": osVersion,
-            "serial": device.serial ?? NSNull(),
-            "udid": device.udid ?? NSNull(),
+            "serial": device?.serial ?? NSNull(),
+            "udid": device?.udid ?? NSNull(),
             "models": models.mapValues(attestedModel),
             "issued": issued,
             "nonce": nonce,

@@ -132,23 +132,13 @@ final class PayServer {
 
     private func accept(_ connection: NWConnection) {
         connection.start(queue: .main)
-        receive(on: connection, buffer: Data())
-    }
-
-    private func receive(on connection: NWConnection, buffer: Data) {
-        connection.receive(minimumIncompleteLength: 1, maximumLength: 65_536) { [weak self] data, _, done, error in
-            Task { @MainActor in
-                guard let self else { connection.cancel(); return }
-                var buffer = buffer
-                if let data { buffer.append(data) }
-                if buffer.count > Self.maxRequestBytes { return self.send(.error(413, "Request too large"), on: connection) }
-                switch HTTPRequest.parse(buffer, maxBytes: Self.maxRequestBytes) {
-                case .request(let request): return self.send(await self.respond(to: request), on: connection)
-                case .malformed: return self.send(.error(400, "Bad request"), on: connection)
-                case .incomplete: break
-                }
-                if done || error != nil { return connection.cancel() }
-                self.receive(on: connection, buffer: buffer)
+        HTTPRequest.receive(on: connection, maxBytes: Self.maxRequestBytes, maxBuffered: Self.maxRequestBytes, chunk: 65_536,
+                            open: { [weak self] in self != nil }) { [weak self] received in
+            guard let self else { return connection.cancel() }
+            switch received {
+            case .request(let request): self.send(await self.respond(to: request), on: connection)
+            case .tooLarge: self.send(.error(413, "Request too large"), on: connection)
+            case .malformed: self.send(.error(400, "Bad request"), on: connection)
             }
         }
     }

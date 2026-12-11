@@ -24,7 +24,13 @@ struct WorkerConfig {
         .appendingPathComponent("AntseedMacWorker", isDirectory: true)
     /// Write PNG renderings of the dashboard here every few seconds.
     var snapshotDirectory: URL?
-    var name = Host.current().localizedName ?? "Mac"
+    /// How the pool lists this Mac: `--name`, else a generic label (the computer's own name often carries
+    /// its owner's name).
+    var name = "Mac"
+    /// Send this Mac's serial number and hardware UUID in its attestation, so a pool that manages it through
+    /// MDM can verify it with Apple: `--device-verification on`, or the `DeviceVerification` managed
+    /// preference an MDM profile sets for `com.antseed.colony`. Off by default.
+    var shareDeviceIdentity = UserDefaults.standard.bool(forKey: "DeviceVerification")
     /// Append activity lines here.
     var logFile: URL?
     /// Sign a payout link for this wallet once joined (a Mac with no one at the
@@ -61,6 +67,7 @@ struct WorkerConfig {
             case "--log": config.logFile = URL(fileURLWithPath: value)
             case "--link-payout": config.linkPayoutTo = value
             case "--local-port": config.localPort = UInt16(value)
+            case "--device-verification": config.shareDeviceIdentity = ["on", "true", "1", "yes"].contains(value.lowercased())
             default: break
             }
         }

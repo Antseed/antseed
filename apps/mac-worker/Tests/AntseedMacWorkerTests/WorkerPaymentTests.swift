@@ -35,6 +35,55 @@ final class WorkerPaymentTests: XCTestCase {
         XCTAssertThrowsError(try WorkerPayment.attributed(proof, channel: channel, buyer: buyer, worker: worker, deposit: 123_455, chainId: 8453, channels: channels))
     }
 
+    func testRefusesASignatureTheChannelsContractWouldRevertOn() throws {
+        let r = "0x8f5b609de6b15d394f895052309c18398c3e293d887924f8bbaa6bb5925e0864"
+        // The same signature with v as 1: the recovery helper takes it, OpenZeppelin's ECDSA does not.
+        let raw = WorkerPayment.parse(["cumulativeAmount": "123456", "metadata": metadata,
+                                       "signature": r + "63b2cd802ea891c54389449b5fbc6ffcb68369de289e67324f5a3419f8f8195e01"])!
+        // Its malleated twin (n - s, the other v): it recovers the same buyer, yet OpenZeppelin refuses a high s.
+        let high = WorkerPayment.parse(["cumulativeAmount": "123456", "metadata": metadata,
+                                        "signature": r + "9c4d327fd1576e3abc76bb64a0439002042b730886aa390970782a72d73e27e31b"])!
+        XCTAssertTrue(WorkerPayment.isContractSignature(proof.signature))
+        for bad in [raw, high] {
+            XCTAssertFalse(WorkerPayment.isContractSignature(bad.signature))
+            XCTAssertThrowsError(try WorkerPayment.attributed(bad, channel: channel, buyer: buyer, worker: worker, deposit: 1_000_000, chainId: 8453, channels: channels)) {
+                XCTAssertEqual($0 as? WorkerPayment.Failure, .signatureForm)
+            }
+        }
+    }
+
+    func testCountsAttributionOnlyAsFarAsThePoolCanStillPayIt() {
+        // Prepaid headroom settled unattributed (1000 held): a one-unit advance redeems the worker's 18 from it.
+        XCTAssertEqual(WorkerPayment.redeemable(attributed: 18, cumulative: 1_001, settled: 1_000, credited: 0, held: 1_000), 18)
+        // Nothing held: only the advance. The node worker's vectors (redeemableAttribution).
+        XCTAssertEqual(WorkerPayment.redeemable(attributed: 18, cumulative: 1_001, settled: 1_000, credited: 0, held: 0), 1)
+        XCTAssertEqual(WorkerPayment.redeemable(attributed: 18, cumulative: 1_000, settled: 1_000, credited: 18, held: 0), 18)
+        XCTAssertEqual(WorkerPayment.redeemable(attributed: 18, cumulative: 40, settled: 0, credited: 0, held: 0), 18)
+    }
+
+    @MainActor
+    func testCountsWhatThePoolHoldsForTheChannelWhenItReconciles() {
+        func ledger() -> WorkerPaymentLedger {
+            let ledger = WorkerPaymentLedger()
+            XCTAssertNil(ledger.admit(channel: channel, attributed: 0))
+            ledger.served(channel: channel, cost: 9_000)
+            XCTAssertNil(ledger.admit(channel: channel, attributed: 9_000, cumulative: 10_000))
+            ledger.served(channel: channel, cost: 9_000)
+            // A newer auth, one unit past the next settlement, attributes both answers.
+            XCTAssertNil(ledger.admit(channel: channel, attributed: 18_000, cumulative: 10_001))
+            ledger.served(channel: channel, cost: 9_000)
+            return ledger
+        }
+        // The pool settled the first auth crediting nothing but holds its 20,000 unattributed: the newer auth still pays both.
+        let held = ledger()
+        XCTAssertFalse(held.reconcile(channel: channel, settled: 10_000, credited: 0, held: 20_000))
+        XCTAssertNil(held.admit(channel: channel, attributed: 18_000, cumulative: 10_001))
+        // Holding nothing, the newer auth redeems only its one-unit advance: the answers are owed again.
+        let none = ledger()
+        XCTAssertTrue(none.reconcile(channel: channel, settled: 10_000, credited: 0, held: 0))
+        XCTAssertNotNil(none.admit(channel: channel, attributed: 18_000, cumulative: 10_001))
+    }
+
     /// A signed vector: `tail` after the 256-byte zero head, authorizing `cumulative`.
     private func signed(_ cumulative: String, tail: String, signature: String) -> WorkerPayment.Proof {
         WorkerPayment.parse(["cumulativeAmount": cumulative, "metadata": "0x" + String(repeating: "00", count: 256) + tail, "signature": signature])!
@@ -201,6 +250,23 @@ final class WorkerPaymentTests: XCTestCase {
         XCTAssertNotNil(ledger.admit(channel: channel, attributed: 9_000, cumulative: 20_000))
         // The buyer is not refused: a payment that covers both answers is served.
         XCTAssertNil(ledger.admit(channel: channel, attributed: 27_000, cumulative: 40_000))
+    }
+
+    @MainActor
+    func testAPaymentAtTheReserveCeilingIsPaidFromWhatThePoolHoldsUntilClose() {
+        let ledger = WorkerPaymentLedger()
+        XCTAssertNil(ledger.admit(channel: channel, attributed: 0, cumulative: 1_000))
+        ledger.served(channel: channel, cost: 9_000)
+        XCTAssertNil(ledger.admit(channel: channel, attributed: 0, cumulative: 1_000))
+        ledger.served(channel: channel, cost: 9_000)
+        // Settled at its ceiling, unattributed: the buyer attributes both answers at the same amount.
+        XCTAssertNil(ledger.admit(channel: channel, attributed: 18_000, cumulative: 1_000))
+        ledger.served(channel: channel, cost: 9_000)
+        XCTAssertFalse(ledger.reconcile(channel: channel, settled: 1_000, credited: 0, held: 20_000))
+        XCTAssertEqual(WorkerPayment.redeemable(attributed: 18_000, cumulative: 1_000, settled: 1_000, credited: 0, held: 20_000), 18_000)
+        // Holding less than it names: short, and the rest is owed again.
+        XCTAssertTrue(ledger.reconcile(channel: channel, settled: 1_000, credited: 0, held: 9_000))
+        XCTAssertNotNil(ledger.admit(channel: channel, attributed: 18_000, cumulative: 1_000))
     }
 
     @MainActor

@@ -8,6 +8,7 @@ import type { SerializedHttpRequest, SerializedHttpResponse, SerializedHttpRespo
 import type { PeerInfo } from '../src/types/peer.js';
 import { createTestAppleCa } from '../src/colony-pool/apple-attestation-testing.js';
 import { ASSIGNMENT_REFRESH_S } from '../src/colony-pool/client.js';
+import { WORKER_CERTIFICATE_USABILITY_MARGIN_S } from '../src/colony-pool/worker-crypto.js';
 import {
   NodeWorkerE2EClient,
   deviceAttestationNonce,
@@ -114,7 +115,8 @@ function deviceAttestation(kind: Device, worker: string, attestationKey: string,
   };
 }
 
-function fakePool(opts: { payments?: boolean; bpm?: Record<string, unknown>; failSigning?: boolean; now?: () => number; appleCa?: ReturnType<typeof createTestAppleCa>; deviceNotBefore?: Date; workers?: number; recipients?: number; certSeller?: string; unavailableOnce?: boolean; alwaysUnavailable?: boolean; tamper?: 'ciphertext' | 'usage' | 'seller-cost'; attest?: Attest | Attest[]; device?: Device; requireApple?: boolean; streamTamper?: 'no-end' | 'usage' | 'seller-cost' | 'not-sse' | 'padding'; maxStreamBufferBytes?: number; failover?: boolean; forgeAnswer?: boolean; noHook?: boolean; assignFails?: boolean; reassignOnce?: boolean } = {}) {
+
+function fakePool(opts: { payments?: boolean; bpm?: Record<string, unknown>; failSigning?: boolean; now?: () => number; appleCa?: ReturnType<typeof createTestAppleCa>; deviceNotBefore?: Date; workers?: number; recipients?: number; certSeller?: string; unavailableOnce?: boolean; alwaysUnavailable?: boolean; tamper?: 'ciphertext' | 'usage' | 'seller-cost'; attest?: Attest | Attest[]; device?: Device; requireApple?: boolean; streamTamper?: 'no-end' | 'usage' | 'seller-cost' | 'not-sse' | 'padding'; maxStreamBufferBytes?: number; failover?: boolean; forgeAnswer?: boolean; noHook?: boolean; assignFails?: boolean; reassignOnce?: boolean; reassign?: boolean; onAssign?: () => void; dropAttestation?: boolean } = {}) {
   const workers = Array.from({ length: opts.workers ?? 1 }, () => ({ wallet: Wallet.createRandom(), key: generateWorkerEncryptionKey() }));
   let next = 0;
   let unavailable = opts.unavailableOnce === true;
@@ -130,6 +132,7 @@ function fakePool(opts: { payments?: boolean; bpm?: Record<string, unknown>; fai
     sendProxyRequest: vi.fn((req: SerializedHttpRequest, onResponse: OnResponse, onChunk: OnChunk) => {
       wire.push(req);
       if (req.path === WORKER_ASSIGN_PATH) {
+        opts.onAssign?.();
         if (opts.assignFails) {
           respond(onResponse, req.requestId, 503, { error: { message: 'No worker is available for qwen' } });
           return;
@@ -149,7 +152,8 @@ function fakePool(opts: { payments?: boolean; bpm?: Record<string, unknown>; fai
             return {
               worker: worker.wallet.address, key, expires, pool,
               certificate: worker.wallet.signMessageSync(workerKeyCertificateMessage(pool, key, expires, attested?.attestationKey)),
-              ...(attested ?? {}),
+              // A pool that forwards Apple's proof after the worker's own statement lapsed.
+              ...(attested ? (opts.dropAttestation ? { attestationKey: attested.attestationKey } : attested) : {}),
               ...(attested && opts.device ? { deviceAttestation: deviceAttestation(opts.device, worker.wallet.address, attested.attestationKey, opts.appleCa, opts.deviceNotBefore) } : {}),
             };
           }),
@@ -242,6 +246,8 @@ function fakePool(opts: { payments?: boolean; bpm?: Record<string, unknown>; fai
       requireAppleVerifiedWorkers: opts.requireApple === true,
       deviceAttestationRoots: [(opts.appleCa ?? appleCa).rootPem],
       ...(opts.now ? { now: opts.now } : {}),
+      // The buyer opted into reassignment of a request the pool hands back busy.
+      ...(opts.reassign ? { reassign: true } : {}),
     }),
   });
   const deliveries = () => (payments?.calls ?? [])
@@ -313,6 +319,27 @@ describe('buyer requests to colony pools', () => {
     clock += ASSIGNMENT_REFRESH_S;
     expect((await full.handler.sendRequest(peer, chatRequest('f2'))).statusCode).toBe(200);
     expect(full.encryptedFor).toEqual([[full.workers[0]!.wallet.address], [full.workers[0]!.wallet.address]]);
+  });
+
+  it('rechecks an assignment against the clock once the pool answers, never sealing to one that expired meanwhile', async () => {
+    const start = Math.floor(Date.now() / 1000);
+    let clock = start;
+    // The fake pool certifies keys for an hour; buyers stop using one 5 minutes before it expires.
+    const pastUsable = start + 3600 - WORKER_CERTIFICATE_USABILITY_MARGIN_S + 1;
+    const late = fakePool({ now: () => clock, onAssign: () => { clock = pastUsable; } });
+    await expect(late.handler.sendRequest(peer, chatRequest('e1'))).rejects.toThrow(/no longer usable/);
+    expect(late.encryptedFor).toHaveLength(0);
+
+    // A usable cached assignment whose refresh fails after it expired: the cached one is not used either.
+    clock = start;
+    const opts = { now: () => clock, assignFails: false, onAssign: () => {} };
+    const cached = fakePool(opts);
+    expect((await cached.handler.sendRequest(peer, chatRequest('e2'))).statusCode).toBe(200);
+    clock = start + ASSIGNMENT_REFRESH_S;
+    opts.assignFails = true;
+    opts.onAssign = () => { clock = pastUsable; };
+    await expect(cached.handler.sendRequest(peer, chatRequest('e3'))).rejects.toThrow();
+    expect(cached.encryptedFor).toHaveLength(1);
   });
 
   it('reassigns after worker_unavailable within a budget, so a busy pool cannot use up the assign rate limit', async () => {
@@ -392,13 +419,27 @@ describe('buyer requests to colony pools', () => {
     // One assign call for all three, and each request readable by one worker only.
     expect(pool.assigned).toHaveLength(1);
     expect(pool.encryptedFor).toEqual(pool.workers.map((w) => [w.wallet.address]));
+    // The pool is not told it may hand a request back: only its word would say no worker read it.
     const sealedWire = pool.wire.filter((req) => req.path !== WORKER_ASSIGN_PATH);
-    expect(sealedWire.every((req) => req.headers['x-antseed-colony-reassign'] === '1')).toBe(true);
+    expect(sealedWire.some((req) => 'x-antseed-colony-reassign' in req.headers)).toBe(false);
     expect(JSON.parse(dec(pool.wire[0]!.body))).toMatchObject({ recipients: 3 });
+    const optedIn = fakePool({ workers: 3, reassign: true });
+    await optedIn.handler.sendRequest(peer, chatRequest('r-opt'));
+    expect(optedIn.wire.find((req) => req.path !== WORKER_ASSIGN_PATH)!.headers['x-antseed-colony-reassign']).toBe('1');
   });
 
-  it('encrypts a request the pool hands back busy for another held worker, without asking the pool again', async () => {
-    const pool = fakePool({ workers: 2, reassignOnce: true });
+  it('keeps a request the pool hands back busy with its worker, unless the buyer opted into reassignment', async () => {
+    // The pool's reassignment answer is untrusted: the same prompt is never encrypted for a second worker.
+    const kept = fakePool({ workers: 2, reassignOnce: true });
+    const busy = await kept.handler.sendRequest(peer, chatRequest('h0'));
+    expect(busy.statusCode).toBe(421);
+    expect(kept.handedBack).toHaveLength(1);
+    expect(kept.wire.filter((req) => req.path !== WORKER_ASSIGN_PATH)).toHaveLength(1);
+    expect(kept.encryptedFor).toHaveLength(0);
+  });
+
+  it('encrypts a request the pool hands back busy for another held worker when the buyer opted in, without asking the pool again', async () => {
+    const pool = fakePool({ workers: 2, reassignOnce: true, reassign: true });
     const response = await pool.handler.sendRequest(peer, chatRequest('h1'));
     expect(response.statusCode).toBe(200);
     expect(pool.handedBack).toHaveLength(1);
@@ -431,6 +472,13 @@ describe('buyer requests to colony pools', () => {
     await expect(fakePool({ attest: 'hardened', requireApple: true }).handler.sendRequest(peer, chatRequest('d2'))).rejects.toThrow(/Apple does not attest/);
     await expect(fakePool({ attest: 'hardened', device: 'apple-sip-off' }).handler.sendRequest(peer, chatRequest('d3'))).rejects.toThrow(/SIP off/);
     await expect(fakePool({ attest: 'hardened', device: 'other-mac' }).handler.sendRequest(peer, chatRequest('d4'))).rejects.toThrow(/another Mac/);
+  });
+
+  it('serves a worker whose own attestation lapsed as unattested, unless the buyer requires Apple\'s', async () => {
+    const lapsed = fakePool({ attest: 'hardened', device: 'apple', dropAttestation: true });
+    expect((await lapsed.handler.sendRequest(peer, chatRequest('l1'))).statusCode).toBe(200);
+    const required = fakePool({ attest: 'hardened', device: 'apple', dropAttestation: true, requireApple: true });
+    await expect(required.handler.sendRequest(peer, chatRequest('l2'))).rejects.toThrow(/invalid Apple device attestation/);
   });
 
   it('accepts Apple\'s cached attestation for 8 days, Apple\'s 7-day reissue interval plus a day', async () => {
@@ -599,7 +647,12 @@ describe('buyer requests to colony pools', () => {
     expect(fallback.wire[0]!.headers['x-antseed-provider']).toBeUndefined();
     const noHook = fakePool({ noHook: true });
     await expect(noHook.handler.sendRequest(mixedPeer, naming('y3', 'openai', 'qwen'))).rejects.toThrow(/needs worker encryption/);
-    await expect(noHook.handler.sendRequest(mixedPeer, naming('y4', 'unknown', 'llama'))).rejects.toThrow(/needs worker encryption/);
+    // A pin the seller does not announce is replaced by the ordinary provider offering the model, so that route decides.
+    const oldPin = await noHook.handler.sendRequest(mixedPeer, naming('y4', 'unknown', 'llama'));
+    expect(JSON.parse(dec(oldPin.body)).choices[0].message.content).toBe('plain answer');
+    expect(noHook.wire.pop()!.headers['x-antseed-provider']).toBe('openai');
+    // An unknown pin for a pool-only model still fails closed.
+    await expect(noHook.handler.sendRequest(mixedPeer, naming('y4b', 'unknown', 'qwen'))).rejects.toThrow(/needs worker encryption/);
     // Unnamed, a model no provider announces falls back to the ordinary provider listed first, which is no proof it is safe.
     await expect(noHook.handler.sendRequest(mixedPeer, chatRequest('y6', false, 'unlisted'))).rejects.toThrow(/needs worker encryption/);
     expect(noHook.wire).toHaveLength(0);

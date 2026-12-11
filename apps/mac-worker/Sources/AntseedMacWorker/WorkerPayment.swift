@@ -52,9 +52,10 @@ enum WorkerPayment {
     }
 
     enum Failure: Error, LocalizedError {
-        case notTheBuyer, beyondReserve, overAttributed
+        case notTheBuyer, beyondReserve, overAttributed, signatureForm
         var errorDescription: String? {
             switch self {
+            case .signatureForm: "The payment's signature is not in the form the Channels contract accepts"
             case .notTheBuyer: "The payment is not signed by the channel's buyer"
             case .beyondReserve: "The payment exceeds the channel's reserve"
             case .overAttributed: "The payment attributes more to workers than it authorizes"
@@ -76,6 +77,7 @@ enum WorkerPayment {
     /// SpendingAuth for that channel on the Channels contract `channels` of
     /// chain `chainId`, and within `deposit` (the channel's on-chain reserve).
     static func attributed(_ proof: Proof, channel: String, buyer: String, worker: String, deposit: UInt64, chainId: UInt64, channels: String) throws -> UInt64 {
+        guard isContractSignature(proof.signature) else { throw Failure.signatureForm }
         let digest = try spendingAuthDigest(channel: Data(hexString: channel), cumulativeAmount: proof.cumulativeAmount,
                                             metadata: proof.metadata, chainId: chainId, channels: Data(hexString: channels))
         guard let signer = try? recoverAddress(digest: digest, signature: proof.signature),
@@ -92,6 +94,33 @@ enum WorkerPayment {
         }
         let wanted = worker.lowercased()
         return tail.first { $0.worker == wanted }?.amount ?? 0
+    }
+
+    /// secp256k1's group order halved: OpenZeppelin's ECDSA, which AntseedChannels recovers with, refuses a larger `s`.
+    private static let secp256k1HalfOrder: [UInt8] = Array(try! Data(hexString: "7fffffffffffffffffffffffffffffff5d576e7357a4501ddfe92f46681b20a0"))
+
+    /// Whether AntseedChannels would accept `signature` (r ‖ s ‖ v) as it is: OpenZeppelin's
+    /// ECDSA.recover takes only `v` 27 or 28 and a low `s`. A payment it would revert on can
+    /// never settle, so it pays for nothing (the node worker's isContractSignature).
+    static func isContractSignature(_ signature: Data) -> Bool {
+        let bytes = [UInt8](signature)
+        guard bytes.count == 65, bytes[64] == 27 || bytes[64] == 28 else { return false }
+        let s = Array(bytes[32..<64])
+        return !secp256k1HalfOrder.lexicographicallyPrecedes(s)
+    }
+
+    /// What of `attributed` (signed to this worker at the channel's cumulative amount `cumulative`)
+    /// the pool contract can still pay it, given what it settled on the channel, credited the worker
+    /// there, and holds for the channel settled but unattributed: AntseedColonyPool pays a worker's
+    /// attribution from a settlement's new delta first, then from that held value, so attribution
+    /// beyond what it already credited plus both is credit nothing funds. The held value is shared by
+    /// the channel's workers: one may draw it first, and then `WorkerPaymentLedger.reconcile` owes the
+    /// rest again. The node worker's redeemableAttribution.
+    static func redeemable(attributed: UInt64, cumulative: UInt64, settled: UInt64, credited: UInt64, held: UInt64) -> UInt64 {
+        let unsettled = cumulative > settled ? cumulative - settled : 0
+        let (partial, overflow) = credited.addingReportingOverflow(unsettled)
+        let (cap, overflow2) = partial.addingReportingOverflow(held)
+        return overflow || overflow2 ? attributed : min(attributed, cap)
     }
 
     private static let domainTypeHash = keccak256(Array("EIP712Domain(string name,string version,uint256 chainId,address verifyingContract)".utf8))
@@ -317,25 +346,32 @@ final class WorkerPaymentLedger {
     }
 
     /// Compare what the buyer signed to this worker on `channel` with what the pool
-    /// contract credited it there, now that the channel settled up to `settled`. A
-    /// payment settled past but credited short counts only as far as the contract
-    /// can still pay it: what it credited, plus what each newer payment adds beyond
-    /// the settlement. Answers it no longer covers are owed again, so the buyer gets
+    /// contract credited it there, now that the channel settled up to `settled` and
+    /// holds `held` of it unattributed. A payment settled past but credited short
+    /// counts only as far as the contract can still pay it (WorkerPayment.redeemable):
+    /// what it credited, plus what each newer payment adds beyond the settlement and
+    /// the held value. Answers it no longer covers are owed again, so the buyer gets
     /// no further work until a later payment, or a later settlement, pays for them.
     /// That is no misconduct: the pool may have settled an older auth at the same
     /// amount, and the contract pays what a settlement could not cover from the next
     /// one. Returns whether any was short.
     @discardableResult
-    func reconcile(channel: String, settled: UInt64, credited: UInt64) -> Bool {
+    func reconcile(channel: String, settled: UInt64, credited: UInt64, held: UInt64 = 0) -> Bool {
         let key = channel.lowercased()
         guard var account = accounts[key] else { return false }
-        let short = account.checkpoints.contains { $0.cumulative <= settled && $0.attributed > credited }
-        account.checkpoints.removeAll { $0.cumulative <= settled }
+        // A payment at exactly the settled amount (a tail at the reserve ceiling, where the buyer
+        // can't advance) is paid from the held value at the channel's close or top-up: it is short
+        // only past that, and is kept until a settlement moves past it.
+        let (withHeld, overflow) = credited.addingReportingOverflow(held)
+        let short = account.checkpoints.contains {
+            $0.cumulative < settled ? $0.attributed > credited : $0.cumulative == settled && !overflow && $0.attributed > withHeld
+        }
+        account.checkpoints.removeAll { $0.cumulative < settled }
         if short {
             var redeemable = credited
             for checkpoint in account.checkpoints {
-                let (cap, overflow) = credited.addingReportingOverflow(checkpoint.cumulative - settled)
-                redeemable = max(redeemable, overflow ? checkpoint.attributed : min(checkpoint.attributed, cap))
+                redeemable = max(redeemable, WorkerPayment.redeemable(attributed: checkpoint.attributed, cumulative: checkpoint.cumulative,
+                                                                      settled: settled, credited: credited, held: held))
             }
             if redeemable < account.paid {
                 account.paid = redeemable

@@ -40,7 +40,7 @@ describe('NanoMDM device attestor', () => {
 
   it('enqueues DeviceInformation with the nonce and returns the attestation chain from the webhook', async () => {
     let commandSeen: Record<string, any> = {};
-    const attestor = new NanoMdmAttestor({ url: '', apiKey: 'k', webhookPort: 0, webhookHost: '127.0.0.1', webhookPath: SECRET });
+    const attestor = new NanoMdmAttestor({ url: 'http://127.0.0.1:1', apiKey: 'k', webhookPort: 0, webhookHost: '127.0.0.1', webhookPath: SECRET });
     const mdm = await fakeNanoMdm(() => `http://127.0.0.1:${(attestor as any).server.address().port}/${SECRET}`, (command) => {
       commandSeen = command;
       return ack(command['CommandUUID'], ['AQID', 'BAUG']);
@@ -57,7 +57,7 @@ describe('NanoMDM device attestor', () => {
   });
 
   it('fails when the Mac returns an error or no attestation', async () => {
-    const attestor = new NanoMdmAttestor({ url: '', apiKey: 'k', webhookPort: 0, webhookHost: '127.0.0.1', webhookPath: SECRET });
+    const attestor = new NanoMdmAttestor({ url: 'http://127.0.0.1:1', apiKey: 'k', webhookPort: 0, webhookHost: '127.0.0.1', webhookPath: SECRET });
     const mdm = await fakeNanoMdm(() => `http://127.0.0.1:${(attestor as any).server.address().port}/${SECRET}`, (command) =>
       `<plist version="1.0"><dict><key>CommandUUID</key><string>${command['CommandUUID']}</string><key>Status</key><string>Error</string></dict></plist>`);
     stops.push(() => new Promise((r) => mdm.server.close(() => r())), () => attestor.stop());
@@ -86,12 +86,34 @@ describe('NanoMDM device attestor', () => {
     expect(unhandled).not.toHaveBeenCalled();
   });
 
+  it('sends its API key only over HTTPS, or plain HTTP to this machine', () => {
+    const make = (url: string) => new NanoMdmAttestor({ url, apiKey: 'k', webhookPort: 0, webhookPath: SECRET });
+    expect(() => make('http://mdm.example.com')).toThrow(/must use https/);
+    expect(() => make('http://10.0.0.5:9000')).toThrow(/must use https/);
+    expect(() => make('ftp://mdm.example.com')).toThrow(/must use https/);
+    expect(() => make('not a url')).toThrow(/is not a URL/);
+    expect(() => make('https://mdm.example.com')).not.toThrow();
+    expect(() => make('http://127.0.0.1:9000')).not.toThrow();
+    expect(() => make('http://localhost:9000')).not.toThrow();
+    expect(() => make('http://[::1]:9000')).not.toThrow();
+  });
+
+  it('answers 404 to any other path, the secret path included only exactly', async () => {
+    const attestor = new NanoMdmAttestor({ url: 'http://127.0.0.1:1', apiKey: 'k', webhookPort: 0, webhookHost: '127.0.0.1', webhookPath: SECRET });
+    await attestor.start();
+    stops.push(() => attestor.stop());
+    const base = `http://127.0.0.1:${(attestor as any).server.address().port}`;
+    for (const path of [`/${SECRET.slice(0, -1)}`, `/${SECRET}x`, '/']) {
+      expect((await fetch(`${base}${path}`, { method: 'POST', body: '' })).status).toBe(404);
+    }
+  });
+
   it('refuses a guessable webhook path', () => {
-    expect(() => new NanoMdmAttestor({ url: '', apiKey: 'k', webhookPort: 0, webhookPath: 'mdm-webhook' })).toThrow(/at least 16/);
+    expect(() => new NanoMdmAttestor({ url: 'http://127.0.0.1:1', apiKey: 'k', webhookPort: 0, webhookPath: 'mdm-webhook' })).toThrow(/at least 16/);
   });
 
   it('refuses oversized webhook bodies with 413 without buffering them', async () => {
-    const attestor = new NanoMdmAttestor({ url: '', apiKey: 'k', webhookPort: 0, webhookHost: '127.0.0.1', webhookPath: SECRET });
+    const attestor = new NanoMdmAttestor({ url: 'http://127.0.0.1:1', apiKey: 'k', webhookPort: 0, webhookHost: '127.0.0.1', webhookPath: SECRET });
     await attestor.start();
     stops.push(() => attestor.stop());
     const webhook = `http://127.0.0.1:${(attestor as any).server.address().port}/${SECRET}`;

@@ -481,7 +481,7 @@ export class ModelHealthChecker {
       }
       const request = buildHealthProbeRequest(service, protocol);
       const response = await withTimeout(
-        probeProvider.handleRequest(request),
+        probeProvider.handleHealthProbe ? probeProvider.handleHealthProbe(request) : probeProvider.handleRequest(request),
         this._probeTimeoutMs,
         `health probe for ${service} timed out after ${this._probeTimeoutMs}ms`,
       );

@@ -61,6 +61,44 @@ contract ReentrantChannels {
     }
 }
 
+/// @dev An emissions contract the registry has replaced that still pays a
+///      seller's earlier epochs by caller, as legacy EmissionsV2 does through
+///      its escrow after the cutover.
+contract MockLegacySource {
+    address public immutable token;
+    uint256 public immutable rewardPerEpoch;
+    uint256 public epoch = 7;
+    mapping(uint256 => mapping(address => bool)) public claimed;
+
+    constructor(address token_, uint256 rewardPerEpoch_) {
+        token = token_;
+        rewardPerEpoch = rewardPerEpoch_;
+    }
+
+    function currentEpoch() external view returns (uint256) {
+        return epoch;
+    }
+
+    function advance() external {
+        epoch += 1;
+    }
+
+    function accrueSellerPoints(address, uint256) external { }
+    function accrueBuyerPoints(address, uint256) external { }
+
+    function claimSellerEmissions(uint256[] calldata epochs) external {
+        for (uint256 i = 0; i < epochs.length; i++) {
+            if (claimed[epochs[i]][msg.sender]) continue;
+            claimed[epochs[i]][msg.sender] = true;
+            require(IERC20Like(token).transfer(msg.sender, rewardPerEpoch), "transfer");
+        }
+    }
+}
+
+interface IERC20Like {
+    function transfer(address to, uint256 amount) external returns (bool);
+}
+
 contract AntseedColonyPoolTest is Test {
     uint256 constant OWNER_PK = 0x0A;
     uint256 constant OPERATOR_PK = 0x0B;
@@ -781,6 +819,62 @@ contract AntseedColonyPoolTest is Test {
         assertEq(_paid(ch, workerB), 0);
     }
 
+    /// At the reserve ceiling the buyer cannot advance, so it signs the worker's
+    /// tail at the settled amount. AntseedChannels checks no signature there;
+    /// the pool checks it and pays the tail from what the channel held.
+    function test_close_atSettled_paysABuyerSignedTailFromWhatItHeld() public {
+        bytes32 ch = _reserve(bytes32(uint256(24)), 500e6);
+        uint256 net1 = _settle(ch, 500e6, new Entry[](0));
+        bytes memory m = _meta(500e6, _e1(workerA, 100e6));
+        bytes memory sig = _signSpend(ch, 500e6, m);
+        vm.prank(operator);
+        uint256 net = pool.close(ch, 500e6, m, sig);
+        assertEq(net, 0);
+        assertEq(_paid(ch, workerA), 100e6);
+        assertEq(pool.usdcBalance(workerA), (net1 * 100e6) / 500e6);
+        // Closed: the rest of what was held is the remainder's.
+        assertEq(pool.usdcBalance(remainderSink), net1 - (net1 * 100e6) / 500e6);
+        _assertSolvent();
+    }
+
+    function test_atSettled_ignoresATailSignedByAnyoneButTheBuyer() public {
+        bytes32 ch = _reserve(bytes32(uint256(25)), 500e6);
+        uint256 net1 = _settle(ch, 500e6, new Entry[](0));
+        bytes memory m = _meta(500e6, _e1(workerA, 100e6));
+        (uint8 v, bytes32 r, bytes32 s) = vm.sign(
+            OPERATOR_PK, _digest(keccak256(abi.encode(SPENDING_AUTH_TYPEHASH, ch, uint256(500e6), keccak256(m))))
+        );
+        vm.prank(operator);
+        pool.close(ch, 500e6, m, abi.encodePacked(r, s, v));
+        assertEq(_paid(ch, workerA), 0);
+        assertEq(pool.usdcBalance(workerA), 0);
+        assertEq(pool.usdcBalance(remainderSink), net1);
+        _assertSolvent();
+    }
+
+    function test_topUp_atSettled_paysABuyerSignedTailFromWhatItHeld() public {
+        bytes32 ch = _reserve(bytes32(uint256(26)), 100e6);
+        uint256 net1 = _settle(ch, 90e6, new Entry[](0));
+        _setupBuyer(100e6);
+        uint256 deadline = block.timestamp + 1 days;
+        bytes memory reserveSig = _signReserve(ch, 200e6, deadline);
+        bytes memory m = _meta(90e6, _e1(workerA, 45e6));
+        bytes memory spendSig = _signSpend(ch, 90e6, m);
+        vm.prank(operator);
+        pool.topUp(ch, 90e6, m, spendSig, 200e6, deadline, reserveSig);
+        assertEq(_paid(ch, workerA), 45e6);
+        assertEq(pool.usdcBalance(workerA), net1 / 2);
+        (uint256 heldGross,) = pool.heldUnattributed(ch);
+        assertEq(heldGross, 45e6, "the rest stays held while the channel is open");
+        // The same tail again (on close) pays nothing more.
+        uint256 paidA = pool.usdcBalance(workerA);
+        vm.prank(operator);
+        pool.close(ch, 90e6, m, spendSig);
+        assertEq(pool.usdcBalance(workerA), paidA);
+        assertEq(pool.usdcBalance(remainderSink), net1 - paidA);
+        _assertSolvent();
+    }
+
     // ─── Access control ─────────────────────────────────────────────
 
     function test_nonOperator_cannotSettle() public {
@@ -955,6 +1049,78 @@ contract AntseedColonyPoolTest is Test {
         // The rewarded epoch can't be pulled before it ends.
         vm.expectRevert(AntseedColonyPool.EpochNotFinalized.selector);
         pool.claimEpochEmissions(_epochs1(rewarded));
+    }
+
+    /// Rewards the pool earned under an emissions contract the registry has
+    /// since replaced can still be pulled from it, and only from a contract
+    /// the pool settled under.
+    function test_emissions_pulledFromAReplacedSourceItEarnedUnder() public {
+        MockLegacySource legacy = new MockLegacySource(address(ants), 100 ether);
+        deal(address(ants), address(legacy), 100 ether);
+        ants.setTransferWhitelist(address(legacy), true);
+        antseedRegistry.setEmissions(address(legacy));
+        uint256 e0 = legacy.currentEpoch();
+        bytes32 ch = _reserve(bytes32(uint256(54)), 100e6);
+        _settle(ch, 100e6, _e1(workerA, 100e6));
+        assertTrue(pool.emissionsSource(address(legacy)));
+
+        // The registry moves on before the pool pulled e0.
+        antseedRegistry.setEmissions(address(emissions));
+        legacy.advance();
+
+        vm.expectRevert(AntseedColonyPool.UnknownEmissionsSource.selector);
+        pool.claimEpochEmissionsFrom(address(0xBAD), _epochs1(e0));
+
+        pool.claimEpochEmissionsFrom(address(legacy), _epochs1(e0));
+        assertGt(pool.epochAnts(e0), 0);
+        vm.prank(workerA);
+        pool.claimAnts(_epochs1(e0));
+        assertGt(ants.balanceOf(workerA), 0);
+    }
+
+    // ─── Agent custody ──────────────────────────────────────────────
+
+    function test_refusesNftsFromAnyContractButTheIdentityRegistry() public {
+        vm.prank(address(0xBAD));
+        vm.expectRevert(AntseedColonyPool.UnexpectedToken.selector);
+        pool.onERC721Received(address(this), address(this), 1, "");
+        vm.prank(address(identityRegistry));
+        assertEq(pool.onERC721Received(address(this), address(this), 1, ""), pool.onERC721Received.selector);
+    }
+
+    function test_migrateAgent_onlyOnceNothingDependsOnIt() public {
+        address successor = address(0x5CC);
+        uint256 e0 = emissions.currentEpoch();
+        bytes32 ch = _reserve(bytes32(uint256(55)), 100e6);
+        _settle(ch, 50e6, _e1(workerA, 25e6));
+
+        vm.prank(operator);
+        vm.expectRevert(abi.encodeWithSelector(Ownable.OwnableUnauthorizedAccount.selector, operator));
+        pool.migrateAgent(poolAgentId, successor);
+
+        // An open channel, then USDC held for a later tail, keep it.
+        vm.startPrank(owner);
+        vm.expectRevert(AntseedColonyPool.AgentStillInUse.selector);
+        pool.migrateAgent(poolAgentId, successor);
+        vm.stopPrank();
+        vm.prank(operator);
+        pool.close(ch, 50e6, "", "");
+
+        // The epoch it credited must be over and pulled.
+        vm.prank(owner);
+        vm.expectRevert(AntseedColonyPool.AgentStillInUse.selector);
+        pool.migrateAgent(poolAgentId, successor);
+        vm.warp(block.timestamp + EPOCH_DURATION);
+        pool.claimEpochEmissions(_epochs1(e0));
+
+        uint256 credited = pool.usdcBalance(workerA);
+        vm.prank(owner);
+        pool.migrateAgent(poolAgentId, successor);
+        assertEq(identityRegistry.ownerOf(poolAgentId), successor);
+        // What was credited stays claimable here.
+        vm.prank(workerA);
+        pool.claimUsdc();
+        assertEq(usdc.balanceOf(workerA), credited);
     }
 
     // ─── Seller registration ────────────────────────────────────────

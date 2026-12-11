@@ -78,6 +78,29 @@ describe('seller providers', () => {
     expect(peerServiceUsesWorkerE2E(peer, { routedProvider: openai })).toBe(false);
   });
 
+  it('withdraw a colony pool\'s offers while no worker serves it, and offer them again once one does', async () => {
+    const services: string[] = ['qwen'];
+    const node = await startSeller([
+      provider('openai'),
+      provider('colony-pool', {
+        services,
+        serviceApiProtocols: { qwen: ['openai-chat-completions'] },
+        peerCapabilities: [WORKER_E2E_CAPABILITY, workerE2EProviderCapability('colony-pool')],
+      }),
+    ]);
+    const announcer = (node as unknown as { _announcer: PeerAnnouncer })._announcer;
+    const announced = async (): Promise<string[]> => {
+      await announcer.refreshMetadata();
+      return announcer.getLatestMetadata()!.providers.map((p) => p.provider);
+    };
+    expect(await announced()).toEqual(['openai', 'colony-pool']);
+    // The last worker leaves: the pool empties its live list (an ordinary empty list would read as a wildcard).
+    services.splice(0);
+    expect(await announced()).toEqual(['openai']);
+    services.push('qwen');
+    expect(await announced()).toEqual(['openai', 'colony-pool']);
+  });
+
   it('are stopped when the node stops, and a failing stop does not block the others', async () => {
     const stopA = vi.fn(async () => { throw new Error('busy'); });
     const stopB = vi.fn(async () => {});

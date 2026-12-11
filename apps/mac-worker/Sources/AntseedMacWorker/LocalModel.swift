@@ -142,6 +142,21 @@ actor LocalModel {
         return Checkpoint(model: modelId, sha256: digest, witness: witness, engine: engineSHA)
     }
 
+    /// A restart in progress, which every caller that finds the engine stopped waits for: the
+    /// restarted process is published before its socket answers, so a second caller checking
+    /// `isRunning` alone would go on to a socket that isn't there yet.
+    private var restarting: Task<Void, Error>?
+
+    /// The engine running and answering, restarting it (once, shared) when it stopped.
+    private func ensureEngine() async throws {
+        if let restarting { return try await restarting.value }
+        guard server?.isRunning != true else { return }
+        let restart = Task { try await self.restartEngine() }
+        restarting = restart
+        defer { restarting = nil }
+        try await restart.value
+    }
+
     /// Start the engine again after it stopped, on the files the load attested: refused when any of
     /// them changed since, before and after it starts, so a restarted engine never serves other
     /// files under the attested digest.
@@ -284,7 +299,7 @@ actor LocalModel {
         temperature: Float,
         onOutput: @escaping @Sendable (Output) async -> Void
     ) async throws -> Result {
-        if server?.isRunning != true { try await restartEngine() }
+        try await ensureEngine()
 
         // Checked after tokenizing and before prefill, the costly part.
         let promptTokens = try await countTokens(chat)
@@ -492,7 +507,7 @@ actor LocalModel {
     /// The running engine's socket, starting the engine again if it stopped: for the owner's own
     /// requests (LocalAPI) and the dashboard, which go to the engine as they are.
     func engineSocket() async throws -> EngineSocket {
-        if server?.isRunning != true { try await restartEngine() }
+        try await ensureEngine()
         guard let socket else { throw EngineError.failed("Model not loaded") }
         return socket
     }

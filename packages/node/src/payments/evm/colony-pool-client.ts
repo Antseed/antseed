@@ -120,14 +120,21 @@ export class ColonyPoolClient extends BaseEvmClient {
   }
 
   /**
-   * What this pool settled on the channel and paid `worker` there, from one
-   * read. null when no contract is deployed at the address: a seller that pays
-   * its workers from its own address, with no credit on-chain to read.
+   * What this pool settled on the channel and paid `worker` there, and the
+   * channel units it holds settled but unattributed (which a later settlement
+   * can pay attribution from), all read at one block. null when no contract is
+   * deployed at the address: a seller that pays its workers from its own
+   * address, with no credit on-chain to read.
    */
-  async workerCredit(channelId: string, worker: string): Promise<{ settled: bigint; credited: bigint } | null> {
+  async workerCredit(channelId: string, worker: string): Promise<{ settled: bigint; credited: bigint; held: bigint } | null> {
     try {
-      const [settled, credited] = await this.read().getFunction('workerCredit')(channelId, worker) as [bigint, bigint];
-      return { settled, credited };
+      const blockTag = await this._provider.getBlockNumber();
+      const contract = this.read();
+      const [[settled, credited], [held]] = await Promise.all([
+        contract.getFunction('workerCredit')(channelId, worker, { blockTag }) as Promise<[bigint, bigint]>,
+        contract.getFunction('heldUnattributed')(channelId, { blockTag }) as Promise<[bigint, bigint]>,
+      ]);
+      return { settled, credited, held };
     } catch (err) {
       if (await this._provider.getCode(this._contractAddress) === '0x') return null;
       throw err;

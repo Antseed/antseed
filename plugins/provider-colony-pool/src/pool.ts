@@ -152,7 +152,11 @@ export interface ColonyPoolOptions {
 
 export interface DispatchHandlers {
   onStart(status: number, headers: Record<string, string>): void;
-  onChunk(data: Uint8Array): void;
+  /**
+   * A response chunk. A promise holds back the worker's next frames until it
+   * settles (the buyer's connection is behind), so the pool never runs ahead of it.
+   */
+  onChunk(data: Uint8Array): void | Promise<void>;
   onEnd(): void;
   onError(error: Error): void;
   /** The request went to `worker` under the pool's `dispatchId` (once per failover attempt). */
@@ -297,6 +301,8 @@ interface ConnectedWorker {
   assignedAt: number[];
   /** Pings sent since the last pong. */
   missedPings: number;
+  /** Buyer writes the worker's connection is paused for: it reads none of the worker's frames until they drain. */
+  heldBack: number;
   /** Shared with the pool's rank table, so it outlives this connection. */
   rank: WorkerRank;
 }
@@ -380,6 +386,8 @@ export class ColonyPool {
     });
     this.pingTimer = setInterval(() => {
       for (const worker of [...this.workers.values()]) {
+        // Paused for a slow buyer, it can't read the worker's pongs: not the worker's silence.
+        if (worker.heldBack > 0) continue;
         if (worker.missedPings >= MAX_MISSED_PINGS) {
           this.log(`worker ${worker.address} stopped answering pings; disconnecting it`);
           worker.ws.terminate(); // its close event drops it and fails what it was serving
@@ -820,6 +828,31 @@ export class ColonyPool {
     entry.handlers.onError(error);
   }
 
+  /**
+   * Stop reading `worker`'s frames until the buyer takes `writable` (its
+   * connection was behind), so a slow buyer holds back the worker instead of
+   * the pool buffering the answer for it. Bounded by the response's idle
+   * timeout: a buyer that takes nothing for that long gets its request
+   * cancelled, and the worker is read again.
+   */
+  private holdBack(worker: ConnectedWorker, dispatchId: string, writable: Promise<void>): void {
+    if (worker.heldBack++ === 0) worker.ws.pause();
+    let released = false;
+    const release = (): void => {
+      if (released) return;
+      released = true;
+      clearInterval(watch);
+      if (--worker.heldBack === 0) {
+        worker.missedPings = 0;
+        worker.ws.resume();
+      }
+    };
+    // The response ending (cancelled, timed out, failed) releases it too: its writes no longer matter.
+    const watch = setInterval(() => { if (!worker.inflight.has(dispatchId)) release(); }, 1_000);
+    watch.unref();
+    writable.then(release, release);
+  }
+
   private finish(worker: ConnectedWorker, dispatchId: string): void {
     const entry = worker.inflight.get(dispatchId);
     if (entry?.timer) clearTimeout(entry.timer);
@@ -955,6 +988,7 @@ export class ColonyPool {
       checks: Promise.resolve(),
       assignedAt: [],
       missedPings: 0,
+      heldBack: 0,
       rank,
     };
     ws.on('pong', () => { worker.missedPings = 0; });
@@ -1038,8 +1072,13 @@ export class ColonyPool {
     this.emitChangeIfNeeded();
   }
 
+  /**
+   * Apple's attestation counts only beside the worker's own: it is bound to the
+   * serial and attestation key that one reports, so a worker whose app
+   * statement lapsed (optional attestation) is served as plainly unattested.
+   */
   private appleVerified(worker: ConnectedWorker): boolean {
-    return worker.deviceAttestation !== null && worker.deviceValidUntil > Math.floor(Date.now() / 1000);
+    return worker.attestation !== null && worker.deviceAttestation !== null && worker.deviceValidUntil > Math.floor(Date.now() / 1000);
   }
 
   /**
@@ -1277,7 +1316,8 @@ export class ColonyPool {
           return;
         }
         entry.touch();
-        entry.handlers.onChunk(data);
+        const writable = entry.handlers.onChunk(data);
+        if (writable) this.holdBack(worker, frame.id, writable);
         return;
       }
       case 'response-end': {

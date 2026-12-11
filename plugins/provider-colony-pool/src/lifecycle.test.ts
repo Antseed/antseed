@@ -299,12 +299,14 @@ describe('worker lifecycle', () => {
 
   it('reads channels only through the trusted Channels contract', async () => {
     const reads: string[] = [];
-    const sessions: Record<string, { buyer: string; seller: string; status: number; deposit: bigint }> = {
-      [`0x${'01'.repeat(32)}`]: { buyer: buyer.address, seller: SELLER, status: 1, deposit: 1_000_000n },
-      [`0x${'02'.repeat(32)}`]: { buyer: buyer.address, seller: '0x00000000000000000000000000000000000000bb', status: 1, deposit: 1_000_000n },
-      [`0x${'03'.repeat(32)}`]: { buyer: '0x0000000000000000000000000000000000000000', seller: '0x0000000000000000000000000000000000000000', status: 0, deposit: 1_000_000n },
-      [`0x${'04'.repeat(32)}`]: { buyer: buyer.address, seller: SELLER, status: 2, deposit: 1_000_000n }, // settled
-      [`0x${'05'.repeat(32)}`]: { buyer: buyer.address, seller: SELLER, status: 3, deposit: 1_000_000n }, // timed out
+    const sessions: Record<string, { buyer: string; seller: string; status: number; deposit: bigint; closeRequestedAt: bigint }> = {
+      [`0x${'01'.repeat(32)}`]: { buyer: buyer.address, seller: SELLER, status: 1, deposit: 1_000_000n, closeRequestedAt: 0n },
+      [`0x${'02'.repeat(32)}`]: { buyer: buyer.address, seller: '0x00000000000000000000000000000000000000bb', status: 1, deposit: 1_000_000n, closeRequestedAt: 0n },
+      [`0x${'03'.repeat(32)}`]: { buyer: '0x0000000000000000000000000000000000000000', seller: '0x0000000000000000000000000000000000000000', status: 0, deposit: 1_000_000n, closeRequestedAt: 0n },
+      [`0x${'04'.repeat(32)}`]: { buyer: buyer.address, seller: SELLER, status: 2, deposit: 1_000_000n, closeRequestedAt: 0n }, // settled
+      [`0x${'05'.repeat(32)}`]: { buyer: buyer.address, seller: SELLER, status: 3, deposit: 1_000_000n, closeRequestedAt: 0n }, // timed out
+      // Still Active, but its buyer requested a timeout close and can withdraw the deposit after the grace period.
+      [`0x${'06'.repeat(32)}`]: { buyer: buyer.address, seller: SELLER, status: 1, deposit: 1_000_000n, closeRequestedAt: 1_700_000_000n },
     };
     const verifier = trustedChannelVerifier(async (channel) => { reads.push(channel); return sessions[channel]!; });
     expect(await verifier(`0x${'01'.repeat(32)}`, buyer.address.toLowerCase(), SELLER)).toEqual({ deposit: 1_000_000n });
@@ -314,7 +316,8 @@ describe('worker lifecycle', () => {
     // A closed channel keeps its buyer and seller but is no longer active.
     expect(await verifier(`0x${'04'.repeat(32)}`, buyer.address, SELLER)).toBe('closed');
     expect(await verifier(`0x${'05'.repeat(32)}`, buyer.address, SELLER)).toBe('closed');
-    expect(reads).toHaveLength(5);
+    expect(await verifier(`0x${'06'.repeat(32)}`, buyer.address, SELLER)).toBe('closed');
+    expect(reads).toHaveLength(6);
   });
 
   it('reconnects when the pool goes silent without closing', async () => {
@@ -350,7 +353,7 @@ describe('worker lifecycle', () => {
 
   it('refuses a channel closed before its first lookup', async () => {
     upstream = await startUpstream((_body, res) => answer(res));
-    start({ channelVerifier: trustedChannelVerifier(async () => ({ buyer: buyer.address, seller: SELLER, status: 2 })) });
+    start({ channelVerifier: trustedChannelVerifier(async () => ({ buyer: buyer.address, seller: SELLER, status: 2, deposit: 1_000_000n, closeRequestedAt: 0n })) });
     await waitFor(() => fakePool.frames.some((f) => f['t'] === 'hello'));
     await request('closed');
     await waitFor(() => fakePool.errorFor('closed') !== undefined);
@@ -361,7 +364,7 @@ describe('worker lifecycle', () => {
     upstream = await startUpstream((_body, res) => answer(res));
     let status = 1;
     let reads = 0;
-    start({ channelVerifier: trustedChannelVerifier(async () => { reads++; return { buyer: buyer.address, seller: SELLER, status, deposit: 1_000_000n }; }) });
+    start({ channelVerifier: trustedChannelVerifier(async () => { reads++; return { buyer: buyer.address, seller: SELLER, status, deposit: 1_000_000n, closeRequestedAt: 0n }; }) });
     await waitFor(() => fakePool.frames.some((f) => f['t'] === 'hello'));
     await request('v1');
     await waitFor(() => fakePool.ended('v1'));
@@ -382,7 +385,7 @@ describe('worker lifecycle', () => {
   it('serves a buyer that never pays only two answers on a channel, and serves it again once it pays', async () => {
     upstream = await startUpstream((_body, res) => answer(res));
     const domain = { chainId: 8453, channelsAddress: '0x3000000000000000000000000000000000000003' };
-    start({ channelsDomain: domain, channelVerifier: trustedChannelVerifier(async () => ({ buyer: buyer.address, seller: SELLER, status: 1, deposit: 1_000_000n })) });
+    start({ channelsDomain: domain, channelVerifier: trustedChannelVerifier(async () => ({ buyer: buyer.address, seller: SELLER, status: 1, deposit: 1_000_000n, closeRequestedAt: 0n })) });
     await waitFor(() => fakePool.frames.some((f) => f['t'] === 'hello'));
     /** The buyer's SpendingAuth attributing `amount` to this worker, signed by `signer`. */
     const pay = (amount: bigint, signer: Wallet = buyer): Promise<WorkerPayment> =>
@@ -412,7 +415,7 @@ describe('worker lifecycle', () => {
     let credit = { settled: 0n, credited: 0n };
     start({
       channelsDomain: domain,
-      channelVerifier: trustedChannelVerifier(async () => ({ buyer: buyer.address, seller: SELLER, status: 1, deposit: 1_000_000n })),
+      channelVerifier: trustedChannelVerifier(async () => ({ buyer: buyer.address, seller: SELLER, status: 1, deposit: 1_000_000n, closeRequestedAt: 0n })),
       poolCredit: async (pool, channel, address) => { reads.push([pool, channel, address]); return credit; },
     });
     await waitFor(() => fakePool.frames.some((f) => f['t'] === 'hello'));
@@ -444,6 +447,51 @@ describe('worker lifecycle', () => {
     expect(upstream.bodies).toHaveLength(4);
   });
 
+  it('redeems attribution from value the pool holds for the channel unattributed', async () => {
+    upstream = await startUpstream((_body, res) => answer(res));
+    const domain = { chainId: 8453, channelsAddress: '0x3000000000000000000000000000000000000003' };
+    let credit: { settled: bigint; credited: bigint; held?: bigint } = { settled: 0n, credited: 0n };
+    start({
+      channelsDomain: domain,
+      channelVerifier: trustedChannelVerifier(async () => ({ buyer: buyer.address, seller: SELLER, status: 1, deposit: 1_000_000n, closeRequestedAt: 0n })),
+      poolCredit: async () => credit,
+    });
+    await waitFor(() => fakePool.frames.some((f) => f['t'] === 'hello'));
+    const pay = (amount: bigint, cumulativeAmount: bigint): Promise<WorkerPayment> =>
+      signTestWorkerPayment({ signer: buyer, channel: CHANNEL, worker: worker!.address, amount, domain, cumulativeAmount });
+    for (const id of ['h1', 'h2']) {
+      await request(id);
+      await waitFor(() => fakePool.ended(id));
+    }
+    // Prepaid headroom settled to 1000 with no attribution; nothing held for it: a one-unit advance pays 1 of 18.
+    credit = { settled: 1_000n, credited: 0n, held: 0n };
+    await request('h3', { payment: await pay(18n, 1_001n) });
+    await waitFor(() => fakePool.errorFor('h3') !== undefined);
+    expect(fakePool.errorFor('h3')).toMatch(/has not arrived/);
+    // The pool holds those 1000 units for the channel: the next settlement pays the worker's 18 from them.
+    credit = { settled: 1_000n, credited: 0n, held: 1_000n };
+    await request('h4', { payment: await pay(18n, 1_001n) });
+    await waitFor(() => fakePool.ended('h4'));
+    expect(upstream.bodies).toHaveLength(3);
+  });
+
+  it('ignores payments on a channel whose on-chain reserve is unknown, never bounding them by the buyer\'s own amount', async () => {
+    upstream = await startUpstream((_body, res) => answer(res));
+    const domain = { chainId: 8453, channelsAddress: '0x3000000000000000000000000000000000000003' };
+    // A verifier that vouches for the channel without its facts.
+    start({ channelsDomain: domain, channelVerifier: async () => true });
+    await waitFor(() => fakePool.frames.some((f) => f['t'] === 'hello'));
+    for (const id of ['d1', 'd2']) {
+      await request(id);
+      await waitFor(() => fakePool.ended(id));
+    }
+    const payment = await signTestWorkerPayment({ signer: buyer, channel: CHANNEL, worker: worker!.address, amount: 18n, domain });
+    await request('d3', { payment });
+    await waitFor(() => fakePool.errorFor('d3') !== undefined);
+    expect(fakePool.errorFor('d3')).toMatch(/has not arrived/);
+    expect(upstream.bodies).toHaveLength(2);
+  });
+
   it('serves only a few answers cut off after their output was sent, and serves the buyer again once they age out', async () => {
     let cutOff = true;
     upstream = await startUpstream((_body, res) => {
@@ -452,7 +500,7 @@ describe('worker lifecycle', () => {
       res.write(`data: ${JSON.stringify({ choices: [{ delta: { content: 'most of an answer' } }] })}\n\n`);
     });
     let now = 1_000_000;
-    start({ now: () => now, channelVerifier: trustedChannelVerifier(async () => ({ buyer: buyer.address, seller: SELLER, status: 1, deposit: 1_000_000n })) });
+    start({ now: () => now, channelVerifier: trustedChannelVerifier(async () => ({ buyer: buyer.address, seller: SELLER, status: 1, deposit: 1_000_000n, closeRequestedAt: 0n })) });
     await waitFor(() => fakePool.frames.some((f) => f['t'] === 'hello'));
     const chunked = (id: string): boolean => fakePool.frames.some((f) => f['t'] === 'response-chunk' && f['id'] === id);
     // The buyer takes output, then cancels before the answer completes, twice.
@@ -477,7 +525,7 @@ describe('worker lifecycle', () => {
 
   it('releases a request cancelled before any of its answer was sent', async () => {
     upstream = await startUpstream(() => { /* never answers */ });
-    start({ channelVerifier: trustedChannelVerifier(async () => ({ buyer: buyer.address, seller: SELLER, status: 1, deposit: 1_000_000n })) });
+    start({ channelVerifier: trustedChannelVerifier(async () => ({ buyer: buyer.address, seller: SELLER, status: 1, deposit: 1_000_000n, closeRequestedAt: 0n })) });
     await waitFor(() => fakePool.frames.some((f) => f['t'] === 'hello'));
     for (const id of ['y1', 'y2', 'y3']) {
       await request(id);
@@ -495,7 +543,7 @@ describe('worker lifecycle', () => {
     let read: () => Promise<{ settled: bigint; credited: bigint } | null> = async () => { throw new Error('rpc down'); };
     start({
       channelsDomain: domain,
-      channelVerifier: trustedChannelVerifier(async () => ({ buyer: buyer.address, seller: SELLER, status: 1, deposit: 1_000_000n })),
+      channelVerifier: trustedChannelVerifier(async () => ({ buyer: buyer.address, seller: SELLER, status: 1, deposit: 1_000_000n, closeRequestedAt: 0n })),
       poolCredit: () => read(),
     });
     await waitFor(() => fakePool.frames.some((f) => f['t'] === 'hello'));
@@ -521,7 +569,7 @@ describe('worker lifecycle', () => {
       res.writeHead(200, { 'content-type': 'application/json' });
       res.end(JSON.stringify({ choices: [{ message: { role: 'assistant', content: 'ready' } }] }));
     });
-    start({ channelVerifier: trustedChannelVerifier(async () => ({ buyer: buyer.address, seller: SELLER, status: 1, deposit: 1_000_000n })) });
+    start({ channelVerifier: trustedChannelVerifier(async () => ({ buyer: buyer.address, seller: SELLER, status: 1, deposit: 1_000_000n, closeRequestedAt: 0n })) });
     await waitFor(() => fakePool.frames.some((f) => f['t'] === 'hello'));
     for (const id of ['u1', 'u2']) {
       await request(id);
@@ -533,12 +581,13 @@ describe('worker lifecycle', () => {
     expect(upstream.bodies).toHaveLength(2);
   });
 
-  it('owes nothing for error answers without usage, so a buyer\'s corrected request still reaches the model', async () => {
+  it('owes nothing for error answers, even ones reporting usage, so a buyer\'s corrected request still reaches the model', async () => {
     let refuse = 2;
     upstream = await startUpstream((_body, res) => {
       if (refuse-- > 0) {
         res.writeHead(400, { 'content-type': 'application/json' });
-        res.end(JSON.stringify({ error: { message: 'bad request' } }));
+        // The seller charges no HTTP error, whatever usage its body reports.
+        res.end(JSON.stringify({ error: { message: 'bad request' }, usage: { prompt_tokens: 5, completion_tokens: 1, total_tokens: 6 } }));
         return;
       }
       answer(res);
@@ -590,7 +639,7 @@ describe('worker lifecycle', () => {
       channelVerifier: trustedChannelVerifier(async () => {
         reads++;
         await sleep(100);
-        return { buyer: buyer.address, seller: SELLER, status: 1, deposit: 1_000_000n };
+        return { buyer: buyer.address, seller: SELLER, status: 1, deposit: 1_000_000n, closeRequestedAt: 0n };
       }),
     });
     await waitFor(() => fakePool.frames.some((f) => f['t'] === 'hello'));

@@ -136,15 +136,19 @@ final class LocalAPITests: XCTestCase {
     func testAStartStoppedBeforeItIsReadyNeverServes() async throws {
         let port = try freePort()
         let server = server(port, Switch())
-        let starting = Task { @MainActor in try await server.start(port: port) }
-        while !server.isStarting { await Task.yield() }
-        server.stop()
+        defer { server.stop() }
+        var stoppedWhileStarting = false
+        server.whileStarting = {
+            stoppedWhileStarting = server.isStarting
+            server.stop()
+        }
         do {
-            try await starting.value
+            try await server.start(port: port)
             XCTFail("a stopped start must not succeed")
         } catch {
             XCTAssertTrue(error is CancellationError, "\(error)")
         }
+        XCTAssertTrue(stoppedWhileStarting, "stopped while its listener was still coming up")
         XCTAssertNil(server.port)
         XCTAssertFalse(server.isStarting)
         let status = await modelsStatus(port)

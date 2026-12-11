@@ -38,6 +38,8 @@ import { buyerFault, peerFault } from './errors.js';
 import { adaptPeerFaultErrorResponse } from './peer-error-response.js';
 import {
   WORKER_ASSIGN_PATH,
+  WORKER_REASSIGN_HEADER,
+  WORKER_SLOTS_FULL_CODE,
   isWorkerReassign,
   isWorkerUnavailable,
   peerAnnouncesWorkerE2E,
@@ -359,7 +361,10 @@ export class BuyerRequestHandler {
         headers: { 'content-type': 'application/json', ...(provider ? { 'x-antseed-provider': provider } : {}) },
         body,
       }, undefined, { controlPlane: true, ...(options?.signal ? { signal: options.signal } : {}) }), channelId, { payment, chooseRecipients, avoid: handedBack });
-      req = sealed.request;
+      // Without the buyer's consent to reassignment, the pool must not be told it may hand the request back.
+      req = workerE2E.reassign
+        ? sealed.request
+        : { ...sealed.request, headers: Object.fromEntries(Object.entries(sealed.request.headers).filter(([name]) => name.toLowerCase() !== WORKER_REASSIGN_HEADER)) };
     };
 
     let startTime = Date.now();
@@ -477,8 +482,9 @@ export class BuyerRequestHandler {
         if (activeTimeout) clearTimeout(activeTimeout);
         cleanupAbortListener();
         cleanupConnectionListener();
-        wireResponse = stripPeerControlledResponseHeaders(stripStreamingHeader(raw));
         const cleaned = stripPeerControlledResponseHeaders(stripStreamingHeader(response));
+        // The wire bytes differ only for a sealed worker answer; receipts otherwise use the cleaned response.
+        wireResponse = raw === response ? null : stripPeerControlledResponseHeaders(stripStreamingHeader(raw));
         debugLog(`[BuyerRequest] Response for ${req.requestId.slice(0, 8)}: status=${cleaned.statusCode} (${Date.now() - startTime}ms, ${cleaned.body.length}b)`);
         resolve(cleaned);
       };
@@ -694,7 +700,7 @@ export class BuyerRequestHandler {
         } catch (error) {
           // The channel credits as many workers as one can, and the pool now assigns others: settle
           // and close it (its workers are paid with it), then take them on a new channel.
-          if ((error as { code?: unknown })?.code !== 'worker_slots_full' || !negotiator) throw error;
+          if ((error as { code?: unknown })?.code !== WORKER_SLOTS_FULL_CODE || !negotiator) throw error;
           const bpm = negotiator.bpm;
           const channelId = bpm?.getActiveSession(peer.peerId)?.sessionId;
           if (!channelId || !bpm?.workerSlotsFull(peer.peerId)) throw error;
@@ -703,9 +709,10 @@ export class BuyerRequestHandler {
           first = await attempt();
         }
         let { answer, session } = first;
-        // Handed back unsent (its worker busy, another free): no worker read it, so it is
-        // encrypted for another of the held workers and sent again (a pool assigns up to 3).
-        for (let reassigned = 0; session && isWorkerReassign(answer) && reassigned < 2; reassigned++) {
+        // Handed back unsent (its worker busy, another free): encrypted for another of the held
+        // workers and sent again (a pool assigns up to 3), only when the buyer opted into that:
+        // nothing but the pool's word says the first worker never read it.
+        for (let reassigned = 0; workerE2E?.reassign && session && isWorkerReassign(answer) && reassigned < 2; reassigned++) {
           for (const worker of session.recipients) handedBack.add(worker.toLowerCase());
           delivered(session);
           ({ answer, session } = await attempt());

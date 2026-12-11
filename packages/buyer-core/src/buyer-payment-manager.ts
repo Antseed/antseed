@@ -811,6 +811,21 @@ export class BuyerPaymentManager {
    * (and its usage set) from the authenticated usage, at the request's own
    * pricing. An answer that authenticated no usage owes nothing.
    */
+  /**
+   * Whether an open ledger record may be paid through another request's
+   * signing (post-response or catch-up). A worker request is paid only once
+   * its answer verified, so one still pending, failed, sent free or evicted
+   * unpaid (forgotten) is not: its cost would reach the pool without the
+   * worker's authenticated usage or attribution.
+   */
+  private _ledgerRecordPayable(sellerPeerId: string, requestId: string, record: DeliveredResponse): boolean {
+    if (record.cutOff) return false;
+    if (this._workerDeliveries.isForgotten(sellerPeerId, requestId)) return false;
+    const delivery = this._workerDeliveries.get(requestId);
+    if (!delivery || delivery.sellerPeerId !== sellerPeerId) return true;
+    return delivery.state === 'verified' && !delivery.free && Boolean(delivery.usage);
+  }
+
   private _priceFromWorkerUsage(sellerPeerId: string, requestId: string): void {
     const record = this._requestLedgers.get(sellerPeerId)?.get(requestId);
     const delivery = this._workerDeliveries.get(requestId);
@@ -1087,7 +1102,10 @@ export class BuyerPaymentManager {
       return { version: 1, channelId: session.sessionId };
     }
 
-    const currentMeta = this._sanitizeMetadata(this._metadata.get(sellerPeerId));
+    // Worker credit still owed rides the close from signed headroom: the pool
+    // pays a tail signed at the settled amount from what it holds.
+    const credit = this._creditWorkers(sellerPeerId, this._sanitizeMetadata(this._metadata.get(sellerPeerId)), 0n, [], cumulativeAmount);
+    const currentMeta = credit.metadata;
     const metadataHash = computeMetadataHash(currentMeta);
     const metadataMsg: SpendingAuthMessage = {
       channelId: session.sessionId,
@@ -1114,6 +1132,10 @@ export class BuyerPaymentManager {
         updatedAt: Date.now(),
       }, currentMeta) === 'committed';
     if (!live) throw writeDropped(sellerPeerId);
+    if (!capped && credit.metadata.workers !== this._metadata.get(sellerPeerId)?.workers) {
+      this._metadata.set(sellerPeerId, currentMeta);
+      this._commitWorkerCredit(sellerPeerId, credit.due);
+    }
 
     return {
       version: 1,
@@ -1266,7 +1288,7 @@ export class BuyerPaymentManager {
     let nextVerifiedCost = verifiedCost;
     for (const [requestId, record] of this._requestLedgers.get(sellerPeerId) ?? []) {
       if (nextVerifiedCost >= cap) break;
-      if (record.cutOff || record.costUsdc <= 0n) continue;
+      if (record.costUsdc <= 0n || !this._ledgerRecordPayable(sellerPeerId, requestId, record)) continue;
       nextVerifiedCost += record.costUsdc;
       counted.push([requestId, record]);
     }
@@ -1867,7 +1889,8 @@ export class BuyerPaymentManager {
         }
       }
     }
-    ledger.set(requestId, { ...delivered });
+    // A worker request evicted unpaid is never paid: its late answer owes nothing.
+    ledger.set(requestId, this._workerDeliveries.isForgotten(sellerPeerId, requestId) ? { ...delivered, costUsdc: 0n } : { ...delivered });
     this._priceFromWorkerUsage(sellerPeerId, requestId);
   }
 
@@ -2105,7 +2128,7 @@ export class BuyerPaymentManager {
     // paid only through its NeedAuth. A response with no request ID cannot be
     // recorded, and is paid as reported.
     const ledger = this._requestLedgers.get(sellerPeerId);
-    const counted = [...ledger ?? []].filter(([, record]) => !record.cutOff);
+    const counted = [...ledger ?? []].filter(([requestId, record]) => this._ledgerRecordPayable(sellerPeerId, requestId, record));
     const alreadyCounted = responseStats.requestId != null && !counted.some(([requestId]) => requestId === responseStats.requestId);
     const reportedCost = responseStats.requestId != null ? 0n : acceptedCost;
     acceptedCost = reportedCost;
@@ -2170,14 +2193,15 @@ export class BuyerPaymentManager {
     // The verified worker answers counted here are credited to their workers.
     const countedCosts = counted.map(([requestId, record]) => [requestId, record.costUsdc] as const);
     // Worker credit from headroom already signed rides an auth one base unit
-    // higher, so the pool can settle it even when it already settled that
-    // headroom (AntseedChannels never re-settles, or checks the signature of a
-    // close at, an amount already settled; see countUnsigned). At the reserve
-    // ceiling nothing can advance: then that credit stays owed for a later advance.
-    let credit = this._creditWorkers(sellerPeerId, usageMeta, signedDelta, countedCosts, newAmount);
-    if (credit.metadata !== usageMeta && newAmount === prevAmount) {
-      if (newAmount < this._settleableCeiling(sellerPeerId)) newAmount += 1n;
-      else credit = this._creditWorkers(sellerPeerId, usageMeta, signedDelta, countedCosts);
+    // higher when the reserve allows, so the pool can settle it mid-channel
+    // even when it already settled that headroom (AntseedChannels never
+    // re-settles an amount already settled; see countUnsigned). At the reserve
+    // ceiling the auth is re-signed at the same amount: the pool pays a tail
+    // signed at the settled amount from what it holds when the seller closes or
+    // tops up with it (AntseedColonyPool._attribute).
+    const credit = this._creditWorkers(sellerPeerId, usageMeta, signedDelta, countedCosts, newAmount);
+    if (credit.metadata !== usageMeta && newAmount === prevAmount && newAmount < this._settleableCeiling(sellerPeerId)) {
+      newAmount += 1n;
     }
     const newMeta = credit.metadata;
     debugLog(
@@ -2221,7 +2245,8 @@ export class BuyerPaymentManager {
     this._reportSpend({
       sellerPeerId,
       requestId: responseStats.requestId ?? null,
-      amountUsdc: signedDelta.toString(),
+      // What was actually committed, with any base unit added to carry worker credit.
+      amountUsdc: (newAmount - prevAmount).toString(),
       inputTokens: (alreadyCounted ? 0n : estimatedInputTokens).toString(),
       cachedInputTokens: (alreadyCounted ? 0n : estimatedCachedInputTokens).toString(),
       outputTokens: (alreadyCounted ? 0n : estimatedOutputTokens).toString(),
@@ -2572,17 +2597,21 @@ export class BuyerPaymentManager {
       if (!record) return;
       const counted = [[payload.requestId!, verifiedCostDelta] as const];
       const metadata = this._sanitizeMetadata(this._metadata.get(sellerPeerId));
-      // At the reserve ceiling no auth can advance, so none can carry the credit
-      // to the pool: it stays owed until a top-up or a later advance pays it.
+      // At the reserve ceiling no auth can advance: the credit is signed at the
+      // same amount, which the pool pays from what it holds when the seller
+      // closes or tops up with it (AntseedColonyPool._attribute).
       const canAdvance = currentCumulative < this._settleableCeiling(sellerPeerId);
-      const credit = this._creditWorkers(sellerPeerId, metadata, 0n, counted, canAdvance ? currentCumulative : undefined);
+      const credit = this._creditWorkers(sellerPeerId, metadata, 0n, counted, currentCumulative);
       let signed: SpendingAuthPayload | null = null;
       if (credit.metadata !== metadata) {
+        const amount = canAdvance ? currentCumulative + 1n : currentCumulative;
         // The session as it is when this runs (a deposit read may have replaced it with a non-null one).
-        const spendingAuth = await this._commitUpdatedSpendingAuth(session!, sellerPeerId, currentCumulative + 1n, credit.metadata);
+        const spendingAuth = await this._commitUpdatedSpendingAuth(session!, sellerPeerId, amount, credit.metadata);
         if (typeof spendingAuth === 'string') return;
         this._metadata.set(sellerPeerId, credit.metadata);
         signed = spendingAuth;
+        // The base unit that carries the credit is spent like any other.
+        if (canAdvance) this._reportSpend({ sellerPeerId, requestId: payload.requestId ?? null, amountUsdc: '1', inputTokens: '0', cachedInputTokens: '0', outputTokens: '0', outputImages: '0' });
       }
       // Counted and credited as soon as the authorization is committed, before it is sent: a send
       // that fails leaves nothing to credit again when the seller asks once more.

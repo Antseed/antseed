@@ -1,0 +1,49 @@
+import type { Address, Hex } from 'viem';
+import type { ColonyPayoutAuthorization } from '../api';
+
+/** Reads of payoutOf after setPayout confirms, and the wait between them (a load-balanced RPC can lag the receipt). */
+const PAYOUT_READ_ATTEMPTS = 5;
+const PAYOUT_READ_RETRY_MS = 1_000;
+
+/**
+ * Submits a Mac's signed payout link from the connected wallet and returns its
+ * transaction only once the pool records the wallet. A call to an account
+ * without code succeeds and records nothing (a pool payee that is a plain
+ * wallet, say), so the pool must have code and answer payoutOf before the
+ * wallet is asked for anything, and must name the wallet after the receipt.
+ */
+export async function linkColonyPayout(
+  authorization: ColonyPayoutAuthorization,
+  { hasCode, payoutOf, send, wait = (ms) => new Promise((resolve) => setTimeout(resolve, ms)) }: {
+    hasCode: (pool: Address) => Promise<boolean>;
+    payoutOf: (pool: Address, worker: Address) => Promise<Address>;
+    send: (pool: string, call: { functionName: 'setPayout'; args: readonly [Address, Address, bigint, Hex] }) => Promise<Hex>;
+    wait?: (ms: number) => Promise<unknown>;
+  },
+): Promise<Hex> {
+  const pool = authorization.pool as Address;
+  const worker = authorization.worker as Address;
+  const notPool = new Error(`${authorization.pool} is not a colony pool contract, so this Mac can’t be linked there. Check the pool address in Antseed Colony.`);
+  if (!await hasCode(pool)) throw notPool;
+  try {
+    await payoutOf(pool, worker);
+  } catch {
+    throw notPool;
+  }
+  const hash = await send(authorization.pool, {
+    functionName: 'setPayout',
+    args: [worker, authorization.payout as Address, BigInt(authorization.deadline), authorization.signature as Hex],
+  });
+  const wanted = authorization.payout.toLowerCase();
+  let recorded: string | null = null;
+  for (let attempt = 0; attempt < PAYOUT_READ_ATTEMPTS && recorded?.toLowerCase() !== wanted; attempt++) {
+    if (attempt > 0) await wait(PAYOUT_READ_RETRY_MS);
+    try { recorded = await payoutOf(pool, worker); } catch { /* read again */ }
+  }
+  if (recorded?.toLowerCase() !== wanted) {
+    throw new Error(recorded === null
+      ? 'The transaction confirmed, but the pool’s payout wallet could not be read. Reopen this page from the app to check.'
+      : `The transaction confirmed, but the pool did not record this wallet (it pays ${recorded}).`);
+  }
+  return hash;
+}

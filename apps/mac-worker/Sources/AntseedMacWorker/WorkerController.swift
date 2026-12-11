@@ -397,6 +397,11 @@ final class WorkerController: ObservableObject {
         return [choice.service: checkpoint]
     }
 
+    /// The Mac's serial number and hardware UUID, only once it is enrolled for Apple device verification.
+    private var attestedDevice: (serial: String?, udid: String?)? {
+        config.shareDeviceIdentity ? Protection.device : nil
+    }
+
     /// The engine's witness changed while serving (it restarted, or its files changed): attest the new one from now on.
     private func noteWitness(_ witness: EngineWitness.Snapshot?, from local: LocalModel) {
         guard model === local, var current = checkpoint, current.witness != witness else { return }
@@ -764,7 +769,7 @@ final class WorkerController: ObservableObject {
                         "certificate": try keys.ethereum.personalSign(WorkerE2E.keyCertificateMessage(pool: seller, keyHex: keyHex, expires: expires, attestationKeyHex: keys.attestationKeyHex)),
                         "attestationKey": keys.attestationKeyHex,
                     ],
-                    "attestation": try Protection.attest(protection, nonce: nonce, worker: address, keyHex: keyHex, signer: keys.attestation, models: attestedModels),
+                    "attestation": try Protection.attest(protection, nonce: nonce, worker: address, keyHex: keyHex, signer: keys.attestation, models: attestedModels, device: attestedDevice),
                     "agent": "antseed-mac/0.1.0 (\(config.name))",
                 ])
             } catch {
@@ -799,7 +804,7 @@ final class WorkerController: ObservableObject {
         case "attest":
             guard let nonce = frame["nonce"] as? String else { return }
             guard refreshProtection() else { socket?.cancel(with: .goingAway, reason: nil); return }
-            if let attestation = try? Protection.attest(protection, nonce: nonce, worker: address, keyHex: keys.encryptionKeyHex, signer: keys.attestation, models: attestedModels) {
+            if let attestation = try? Protection.attest(protection, nonce: nonce, worker: address, keyHex: keys.encryptionKeyHex, signer: keys.attestation, models: attestedModels, device: attestedDevice) {
                 send(["t": "attestation", "attestation": attestation])
             }
         case "cancel":
@@ -858,11 +863,11 @@ final class WorkerController: ObservableObject {
         }
     }
 
-    /// What of `paid` the pool can still pay this Mac, and a settlement check. The
-    /// pool contract pays a worker from what later settlements add to the channel,
-    /// so attribution beyond what it already paid this Mac plus what the payment
-    /// adds since the last settlement is credit nothing funds. Read with the
-    /// settlement (one call): once the channel settled past a payment the buyer
+    /// What of `paid` the pool can still pay this Mac (WorkerPayment.redeemable), and a
+    /// settlement check. The pool contract pays a worker from what a later settlement
+    /// adds to the channel, then from what earlier settlements left unattributed, so
+    /// attribution beyond what it already paid this Mac plus those two is credit
+    /// nothing funds. Read with the settlement (one block): once the channel settled past a payment the buyer
     /// showed this Mac yet credited it less, the answers that payment covered are
     /// owed again (WorkerPaymentLedger.reconcile). When
     /// the read fails it returns nil and the request is refused (retryable):
@@ -872,7 +877,7 @@ final class WorkerController: ObservableObject {
     private func redeemable(channel: String, paid: (attributed: UInt64, cumulative: UInt64)) async -> (attributed: UInt64, cumulative: UInt64)? {
         let rpcURLs = config.rpcURLs
         guard !rpcURLs.isEmpty, let pool = poolSeller else { return paid }
-        let read: (settled: UInt64, credited: UInt64)?
+        let read: (settled: UInt64, credited: UInt64, held: UInt64)?
         do {
             read = try await Chain(rpcURLs: rpcURLs, timeout: 2).poolCredit(channel: channel, worker: address, pool: pool)
         } catch {
@@ -880,12 +885,11 @@ final class WorkerController: ObservableObject {
             return nil
         }
         guard let credit = read else { return paid }
-        if payments.reconcile(channel: channel, settled: credit.settled, credited: credit.credited) {
+        if payments.reconcile(channel: channel, settled: credit.settled, credited: credit.credited, held: credit.held) {
             log("a settlement on channel \(channel.prefix(18))… credited this Mac less than the buyer signed; those answers are owed again")
         }
-        let unsettled = paid.cumulative > credit.settled ? paid.cumulative - credit.settled : 0
-        let (cap, overflow) = credit.credited.addingReportingOverflow(unsettled)
-        return (overflow ? paid.attributed : min(paid.attributed, cap), paid.cumulative)
+        return (WorkerPayment.redeemable(attributed: paid.attributed, cumulative: paid.cumulative,
+                                         settled: credit.settled, credited: credit.credited, held: credit.held), paid.cumulative)
     }
 
     private func serve(_ frame: [String: Any], id: String) async {
@@ -1057,15 +1061,16 @@ final class WorkerController: ObservableObject {
     }
 
     /// Answers a request the worker can't serve as asked (a part or role the model
-    /// can't read) with a sealed OpenAI error, before any inference.
+    /// can't read) with a sealed OpenAI error, before any inference. `message` can quote
+    /// the decrypted request, so only the buyer reads it: the log and the pool get a fixed line.
     private func refuse(_ id: String, status: Int, _ message: String, code: String? = nil, sealer: ResponseSealer, connection: URLSessionWebSocketTask?) async {
         var detail: [String: Any] = ["message": message, "type": "invalid_request_error"]
         if let code { detail["code"] = code }
         let error: [String: Any] = ["error": detail]
         guard let body = try? jsonString(error), let sealed = try? sealer.sealBody(Data(body.utf8), usage: nil) else {
-            return fail(id, message)
+            return fail(id, "The worker could not seal its error answer")
         }
-        log("refused a request: \(message)")
+        log("refused a request the model can't serve as asked (\(code ?? "invalid_request_error"), HTTP \(status))")
         if await sendBufferedBody(sealed, id: id, status: status, connection: connection) {
             send(["t": "response-end", "id": id], on: connection)
         }

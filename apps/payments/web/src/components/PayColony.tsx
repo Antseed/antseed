@@ -6,11 +6,13 @@ import { getColony, signColonyLink, type ColonyState } from '../api';
 import { getErrorMessage, usePaymentNetwork } from '../payment-network';
 import { formatColonyAnts, formatUsd, truncateAddress } from '../utils/format';
 import { ConnectWalletAction } from './ConnectWalletAction';
-import { claimColonyRewards, colonyClaimable, type ColonyClaimCall } from './colony-claim';
+import { claimColonyRewards, colonyClaimable, colonyClaimComplete, type ColonyClaimCall } from './colony-claim';
+import { linkColonyPayout } from './colony-link';
 
 /** AntseedColonyPool: linking a worker's earnings to a wallet, and claiming them. */
 const COLONY_POOL_ABI = parseAbi([
   'function setPayout(address worker, address payout, uint256 deadline, bytes signature)',
+  'function payoutOf(address worker) view returns (address)',
   'function claimUsdc()',
   'function claimAnts(uint256[] epochs)',
   'function claimAntsFor(address worker, uint256[] epochs)',
@@ -58,6 +60,19 @@ function usePoolTransaction({ expectedChainId, ensureCorrectNetwork }: Pick<Paym
   }, [client, ensureCorrectNetwork, expectedChainId, writeContractAsync]);
 }
 
+/** Reads the link checks need from the component's payment network. */
+function usePoolReads(expectedChainId: number | undefined) {
+  const client = usePublicClient({ chainId: expectedChainId });
+  return {
+    hasCode: useCallback(async (pool: Address) => {
+      const code = await client!.getCode({ address: pool });
+      return Boolean(code && code !== '0x');
+    }, [client]),
+    payoutOf: useCallback(async (pool: Address, worker: Address) =>
+      client!.readContract({ address: pool, abi: COLONY_POOL_ABI, functionName: 'payoutOf', args: [worker] }), [client]),
+  };
+}
+
 interface PayColonyProps {
   config: PaymentConfig | null;
   colony: ColonyState | null;
@@ -74,6 +89,7 @@ export function PayColonyLink({ config, colony, onDone }: PayColonyProps) {
   const network = usePaymentNetwork(config);
   const { targetChainName, wrongChain, isSwitchingChain } = network;
   const send = usePoolTransaction(network);
+  const { hasCode, payoutOf } = usePoolReads(network.expectedChainId);
   const [running, setRunning] = useState(false);
   const [error, setError] = useState<string | null>(null);
 
@@ -93,11 +109,8 @@ export function PayColonyLink({ config, colony, onDone }: PayColonyProps) {
     setError(null);
     try {
       const authorization = await signColonyLink(address);
-      const hash = await send(authorization.pool, {
-        functionName: 'setPayout',
-        args: [authorization.worker as Address, authorization.payout as Address, BigInt(authorization.deadline), authorization.signature as Hex],
-      });
-      onDone(hash);
+      // Success only once the pool records this wallet: a call to a payee without code "succeeds" and links nothing.
+      onDone(await linkColonyPayout(authorization, { hasCode, payoutOf, send }));
     } catch (err) {
       setError(getErrorMessage(err, 'Linking failed.'));
     } finally {
@@ -149,6 +162,7 @@ export function PayColonyClaim({ config, colony, onDone, reload }: PayColonyProp
   const [running, setRunning] = useState(false);
   const [step, setStep] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
+  const [partial, setPartial] = useState<string[]>([]);
 
   if (!isConnected || !address) {
     return (
@@ -168,8 +182,16 @@ export function PayColonyClaim({ config, colony, onDone, reload }: PayColonyProp
     if (!colony?.pool) return;
     setRunning(true);
     setError(null);
+    setPartial([]);
     try {
-      onDone(await claimColonyRewards(colony, { send, reload, onStep: setStep }));
+      const result = await claimColonyRewards(colony, { send, reload, onStep: setStep });
+      if (colonyClaimComplete(result)) {
+        onDone(result.last);
+      } else {
+        // Some steps paid (or only pulled) and some didn't: say which, and offer Claim again for the rest.
+        setPartial(result.notes);
+        await reload();
+      }
     } catch (err) {
       setError(getErrorMessage(err, 'Claim failed.'));
       // Some transactions may have gone through (the USDC, say): what is left to claim
@@ -203,6 +225,11 @@ export function PayColonyClaim({ config, colony, onDone, reload }: PayColonyProp
         </div>
       )}
       {error && <div className="pc-pay-error" role="alert">{error}</div>}
+      {partial.length > 0 && (
+        <div className="pc-pay-error" role="status">
+          Not everything was claimed. {partial.join(' ')} Choose Claim again for the rest.
+        </div>
+      )}
       <button
         type="button"
         className="pc-pay-button"

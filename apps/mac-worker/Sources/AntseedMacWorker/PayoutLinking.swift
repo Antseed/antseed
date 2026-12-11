@@ -135,14 +135,23 @@ final class WorkerPayoutController: ObservableObject {
         pasteboard.setString(link.code, forType: .string)
     }
 
+    /// Why `wallet` can't receive payouts, or nil when it can. The pool contract refuses the
+    /// zero address, so a link to it is never signed.
+    nonisolated static func payoutWalletProblem(_ wallet: String) -> String? {
+        guard wallet.count == 42, wallet.hasPrefix("0x"), let bytes = try? Data(hexString: wallet) else {
+            return "Enter a wallet address (0x…)"
+        }
+        return bytes.allSatisfy { $0 == 0 } ? "The zero address can't receive payouts; enter your wallet address" : nil
+    }
+
     /// Sign the instruction for the pool contract to pay this Mac's earnings to
     /// `wallet`, and copy it. Returns whether a new link was signed; on failure
     /// `linkError` says why.
     @discardableResult
     func link(to wallet: String, pool: String?, copy: Bool = true) async -> Bool {
         let wallet = wallet.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard wallet.count == 42, wallet.hasPrefix("0x"), (try? Data(hexString: wallet)) != nil else {
-            linkError = "Enter a wallet address (0x…)"
+        if let problem = Self.payoutWalletProblem(wallet) {
+            linkError = problem
             return false
         }
         guard !config.rpcURLs.isEmpty, let pool else {

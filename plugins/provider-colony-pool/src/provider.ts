@@ -21,8 +21,13 @@ import {
 import type { WorkerLedger } from './ledger.js';
 import { NoWorkerAvailableError, RequestTooLargeError, WorkerBusyError, WorkerReassignError, WorkerUnavailableError, type ColonyPool } from './pool.js';
 
-/** Request IDs the seller's model health checker uses for its probes. */
-const HEALTH_PROBE_PREFIX = 'health-';
+/**
+ * Most a buffered (non-streamed) answer may be: the seller sends it to the
+ * buyer in one frame, which the secure channel caps at 16 MiB of plaintext, so
+ * this leaves room for the status, headers and framing. A streamed answer goes
+ * in chunks and is bounded only by the pool's own limit.
+ */
+export const MAX_BUFFERED_RESPONSE_BYTES = 15 * 1024 * 1024;
 
 export interface ColonyPoolProviderOptions {
   pool: ColonyPool;
@@ -43,6 +48,16 @@ function errorResponse(requestId: string, statusCode: number, message: string, c
     headers: { 'content-type': 'application/json', ...headers },
     body: new TextEncoder().encode(JSON.stringify({ error: { message, type: 'colony_pool_error', ...(code ? { code } : {}) } })),
   };
+}
+
+/** The buyer's answer to a dispatch that failed before any of the response reached it; null for an error it doesn't map. */
+function dispatchErrorResponse(requestId: string, error: unknown): SerializedHttpResponse | null {
+  if (error instanceof RequestTooLargeError) return errorResponse(requestId, 413, error.message, 'request_too_large');
+  // Every recipient failed: the buyer takes other workers (the pool benches one that never answered).
+  if (error instanceof WorkerReassignError) return errorResponse(requestId, WORKER_UNAVAILABLE_STATUS, error.message, WORKER_REASSIGN_CODE);
+  if (error instanceof WorkerBusyError) return errorResponse(requestId, 503, error.message, 'worker_busy', { 'retry-after': '2' });
+  if (error instanceof WorkerUnavailableError) return errorResponse(requestId, WORKER_UNAVAILABLE_STATUS, error.message, WORKER_UNAVAILABLE_CODE);
+  return null;
 }
 
 /** A request's body as parsed JSON; null when it is not JSON. */
@@ -130,6 +145,24 @@ export class ColonyPoolProvider implements Provider {
     return this.forward(req, callbacks);
   }
 
+  /**
+   * The seller's health probe: the pool seals it to a worker itself, as a
+   * check. Only the in-process health checker calls this; a buyer's request
+   * always takes `forward`, which serves only requests sealed to a worker.
+   */
+  async handleHealthProbe(req: SerializedHttpRequest): Promise<SerializedHttpResponse> {
+    const { model: service } = routeOf(parsedBody(req));
+    if (!service) return errorResponse(req.requestId, 400, 'Request body must name a model');
+    try {
+      const response = await this.pool.probe(service, req.body, req.requestId, req.path.split('?')[0]);
+      return { requestId: req.requestId, statusCode: response.status, headers: response.headers, body: response.body };
+    } catch (err) {
+      if (err instanceof NoWorkerAvailableError) return errorResponse(req.requestId, 503, err.message);
+      if (err instanceof RequestTooLargeError) return errorResponse(req.requestId, 413, err.message, 'request_too_large');
+      return errorResponse(req.requestId, 502, err instanceof Error ? err.message : String(err));
+    }
+  }
+
   /** Free route: assign the top-ranked workers the buyer asks for and hand it their key certificates. */
   async handleControlRequest(req: SerializedHttpRequest): Promise<SerializedHttpResponse> {
     if (req.method !== 'POST' || req.path.split('?')[0] !== WORKER_ASSIGN_PATH) {
@@ -179,18 +212,6 @@ export class ColonyPoolProvider implements Provider {
     this.services.splice(0, this.services.length, ...this.pool.availableServices());
   }
 
-  /** The seller's health probe: the pool seals it to a worker itself, as a check. */
-  private async probe(req: SerializedHttpRequest, service: string): Promise<SerializedHttpResponse> {
-    try {
-      const response = await this.pool.probe(service, req.body, req.requestId, req.path.split('?')[0]);
-      return { requestId: req.requestId, statusCode: response.status, headers: response.headers, body: response.body };
-    } catch (err) {
-      if (err instanceof NoWorkerAvailableError) return errorResponse(req.requestId, 503, err.message);
-      if (err instanceof RequestTooLargeError) return errorResponse(req.requestId, 413, err.message, 'request_too_large');
-      return errorResponse(req.requestId, 502, err instanceof Error ? err.message : String(err));
-    }
-  }
-
   private forward(req: SerializedHttpRequest, callbacks: ProviderStreamCallbacks | null): Promise<SerializedHttpResponse> {
     // Parsed once: a sealed request's body is as large as the prompt it carries.
     const body = parsedBody(req);
@@ -198,7 +219,6 @@ export class ColonyPoolProvider implements Provider {
     if (!service) return Promise.resolve(errorResponse(req.requestId, 400, 'Request body must name a model'));
     const recipients = parsedEnvelopeRecipients(body);
     if (recipients.length === 0) {
-      if (req.requestId.startsWith(HEALTH_PROBE_PREFIX)) return this.probe(req, service);
       return Promise.resolve(errorResponse(
         req.requestId,
         428,
@@ -214,6 +234,21 @@ export class ColonyPoolProvider implements Provider {
       // The buyer's callbacks while the response streams to it (an SSE response to a streaming request).
       let streamCallbacks: ProviderStreamCallbacks | null = null;
       const chunks: Uint8Array[] = [];
+      let bufferedBytes = 0;
+      // Settled early (an answer too large to send whole): what the dispatch does next no longer reaches the buyer.
+      let settled = false;
+      const settle = (response: SerializedHttpResponse | Error): void => {
+        if (settled) return;
+        settled = true;
+        if (response instanceof Error) reject(response);
+        else resolve(response);
+      };
+      // Cancels the dispatch with the buyer's request, or when this provider gives up on it.
+      const cancel = new AbortController();
+      const onBuyerAbort = (): void => cancel.abort();
+      if (callbacks?.signal?.aborted) cancel.abort();
+      else callbacks?.signal?.addEventListener('abort', onBuyerAbort, { once: true });
+      const done = (): void => callbacks?.signal?.removeEventListener('abort', onBuyerAbort);
       const response = (): SerializedHttpResponse => ({
         requestId: req.requestId,
         statusCode: start!.statusCode,
@@ -236,36 +271,38 @@ export class ColonyPoolProvider implements Provider {
             streamCallbacks?.onResponseStart({ ...response(), headers: { ...headers, [ANTSEED_STREAMING_RESPONSE_HEADER]: '1' } });
           },
           onChunk: (data) => {
+            if (settled) return;
             chunks.push(data);
-            void streamCallbacks?.onResponseChunk({ requestId: req.requestId, data, done: false });
+            if (!streamCallbacks) {
+              // Sent to the buyer in one frame: past the transport's limit it could never arrive, so it fails here, not there.
+              bufferedBytes += data.length;
+              if (bufferedBytes > MAX_BUFFERED_RESPONSE_BYTES) {
+                chunks.length = 0;
+                done();
+                settle(errorResponse(req.requestId, 502, `The worker's answer is larger than the ${MAX_BUFFERED_RESPONSE_BYTES} bytes a buffered answer may be; ask for a streamed answer`, 'response_too_large'));
+                cancel.abort();
+              }
+              return;
+            }
+            // Resolves once the buyer's connection takes more: the pool reads no more from the worker until then.
+            return streamCallbacks.onResponseChunk({ requestId: req.requestId, data, done: false });
           },
           onEnd: () => {
+            done();
+            if (settled) return;
             void streamCallbacks?.onResponseChunk({ requestId: req.requestId, data: new Uint8Array(0), done: true });
             this.servedBy.set(req, { worker, dispatchId });
-            resolve(response());
+            settle(response());
           },
           onError: (error) => {
-            // Nothing reached the buyer and every recipient failed: it takes other workers (the pool benches one that never answered).
-            if (!start && error instanceof WorkerReassignError) resolve(errorResponse(req.requestId, WORKER_UNAVAILABLE_STATUS, error.message, WORKER_REASSIGN_CODE));
-            else if (!start && error instanceof WorkerBusyError) resolve(errorResponse(req.requestId, 503, error.message, 'worker_busy', { 'retry-after': '2' }));
-            else if (!start) resolve(errorResponse(req.requestId, WORKER_UNAVAILABLE_STATUS, error.message, WORKER_UNAVAILABLE_CODE));
-            else reject(error);
+            done();
+            // Nothing reached the buyer: answered in full; else the stream breaks off.
+            settle(start ? error : dispatchErrorResponse(req.requestId, error) ?? errorResponse(req.requestId, WORKER_UNAVAILABLE_STATUS, error.message, WORKER_UNAVAILABLE_CODE));
           },
-        }, callbacks?.signal, { reassign: canReassign });
+        }, cancel.signal, { reassign: canReassign });
       } catch (err) {
-        if (err instanceof RequestTooLargeError) {
-          resolve(errorResponse(req.requestId, 413, err.message, 'request_too_large'));
-          return;
-        }
-        if (err instanceof WorkerReassignError) {
-          resolve(errorResponse(req.requestId, WORKER_UNAVAILABLE_STATUS, err.message, WORKER_REASSIGN_CODE));
-          return;
-        }
-        if (err instanceof WorkerUnavailableError) {
-          resolve(errorResponse(req.requestId, WORKER_UNAVAILABLE_STATUS, err.message, WORKER_UNAVAILABLE_CODE));
-          return;
-        }
-        reject(err);
+        done();
+        settle(dispatchErrorResponse(req.requestId, err) ?? (err instanceof Error ? err : new Error(String(err))));
       }
     });
   }

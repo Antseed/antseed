@@ -537,6 +537,23 @@ describe('SellerPaymentManager.handleCloseChannelRequest', () => {
     );
   });
 
+  it('sends the buyer\'s latest auth when it closes at the already-settled amount, for a colony pool to verify', async () => {
+    const auth = await buildSpendingAuth(buyer, 400_000n);
+    await manager.handleSpendingAuth(buyer.peerId, auth, mux);
+    manager.recordSpend(CHANNEL_ID, 400_000n);
+    // A settlement already took the channel to that auth's amount.
+    vi.spyOn(manager.channelsClient, 'getSession').mockResolvedValue(onChainChannel(buyer, seller, 400_000n));
+
+    const result = await manager.handleCloseChannelRequest(buyer.peerId, { version: 1, channelId: CHANNEL_ID }, mux);
+
+    expect(result.status).toBe('closed');
+    expect(result.finalAmount).toBe('400000');
+    const [, , amount, metadata, sig] = vi.mocked(manager.channelsClient.close).mock.calls.at(-1)!;
+    expect(amount).toBe(400_000n);
+    expect(metadata).not.toBe('0x');
+    expect(sig).not.toBe('0x');
+  });
+
   it('keeps RPC credentials out of the close result sent to the buyer', async () => {
     const endpoint = new URL('https://rpc.example/path-credential?key=query-credential');
     endpoint.username = 'example-user';

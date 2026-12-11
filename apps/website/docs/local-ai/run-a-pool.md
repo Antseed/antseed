@@ -92,6 +92,8 @@ Optionally, you run your own MDM server ([NanoMDM](https://github.com/micromdm/n
 
 You need an Apple MDM push certificate and Macs with Apple silicon on macOS 14 or later. Enrolling gives you MDM powers over a Mac, which its owner should weigh.
 
+Antseed Colony keeps the Mac's serial number and hardware UUID out of its attestation unless the Mac is enrolled for device verification, and without them the pool can't ask Apple about the Mac. Push a configuration profile with the managed preference `DeviceVerification` = `true` for `com.antseed.colony` to enrolled Macs (or have their owners launch the app with `--device-verification on`).
+
 | Setting | What it does |
 |---|---|
 | `COLONY_POOL_MDM_URL`, `COLONY_POOL_MDM_API_KEY` | Your NanoMDM server and its API key |

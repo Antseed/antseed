@@ -1,5 +1,6 @@
 import type { BuyerPeerView, BuyerSigner } from '@antseed/buyer-core';
 import type { SealedWorkerRequest, WorkerE2EClient, WorkerSealOptions } from '@antseed/buyer-core/worker-e2e';
+import { WORKER_SLOTS_FULL_CODE } from '@antseed/buyer-core/worker-e2e';
 import { peerIdToAddress } from '@antseed/protocol/peer-id';
 import type { SerializedHttpRequest, SerializedHttpResponse } from '../types/http.js';
 import { DEVICE_ATTESTATION_MAX_AGE_S, isDeviceAttestation, verifyDeviceAttestation } from './apple-attestation.js';
@@ -16,7 +17,7 @@ import {
 import { usageCounts } from './worker-payment.js';
 
 /** Error code of a request no assigned worker could be encrypted for: the channel's worker slots are taken. */
-export const WORKER_SLOTS_FULL = 'worker_slots_full';
+export { WORKER_SLOTS_FULL_CODE as WORKER_SLOTS_FULL } from '@antseed/buyer-core/worker-e2e';
 
 const MAX_CACHED_ASSIGNMENTS = 1024;
 /** Pools re-attest workers every 5 minutes; an older attestation means the pool stopped checking. */
@@ -50,6 +51,13 @@ export interface NodeWorkerE2EClientOptions {
   requireAppleVerifiedWorkers?: boolean;
   /** Trust anchors for device attestations; Apple's root unless a test overrides it. */
   deviceAttestationRoots?: string[];
+  /**
+   * Let the pool hand a request back unsent when its one worker is busy, and
+   * encrypt it again for another held worker (default off). Only the pool's word
+   * says no worker read it, so off keeps each request with its one worker: the
+   * pool waits for that worker's slot.
+   */
+  reassign?: boolean;
   now?: () => number;
 }
 
@@ -119,6 +127,8 @@ export class NodeWorkerE2EClient implements WorkerE2EClient {
   private readonly recentAssigns = new Map<string, number[]>();
   private readonly now: () => number;
   private readonly recipients: number;
+  /** Whether a request the pool hands back busy is encrypted again for another held worker (NodeWorkerE2EClientOptions.reassign). */
+  readonly reassign: boolean;
   /** Per assignment key: where the next request starts in its held workers. */
   private readonly rotation = new Map<string, number>();
 
@@ -129,6 +139,7 @@ export class NodeWorkerE2EClient implements WorkerE2EClient {
       throw new Error(`colonyPoolRecipients must be 1 to ${MAX_WORKER_RECIPIENTS}`);
     }
     this.recipients = wanted;
+    this.reassign = options.reassign === true;
   }
 
   async seal(
@@ -164,7 +175,7 @@ export class NodeWorkerE2EClient implements WorkerE2EClient {
       this.forget(peer.peerId, service);
       throw Object.assign(
         new Error('This channel already credits the most workers one channel can, and the pool assigned none of them; retry once it settles'),
-        { code: WORKER_SLOTS_FULL },
+        { code: WORKER_SLOTS_FULL_CODE },
       );
     }
     this.rotation.set(key, (this.rotation.get(key) ?? 0) + 1);
@@ -181,8 +192,8 @@ export class NodeWorkerE2EClient implements WorkerE2EClient {
       },
     });
     const headers: Record<string, string> = Object.fromEntries(Object.entries(request.headers).filter(([name]) => name.toLowerCase() !== 'content-length'));
-    // Readable by one worker: the pool may hand it back unsent when that one is busy and another is free.
-    if (this.recipients === 1 && held.workers.length > 1) headers[WORKER_REASSIGN_HEADER] = '1';
+    // Readable by one worker, and the buyer opted in: the pool may hand it back unsent when that one is busy and another is free.
+    if (this.reassign && this.recipients === 1 && held.workers.length > 1) headers[WORKER_REASSIGN_HEADER] = '1';
     return {
       recipients: workers.map((w) => w.worker),
       get worker() {
@@ -246,8 +257,9 @@ export class NodeWorkerE2EClient implements WorkerE2EClient {
     try {
       return await request;
     } catch (err) {
-      if (!usable) throw err;
-      // Busy or rate limited: what it has still works, and is asked about again later.
+      // Busy or rate limited: what it has still works, and is asked about again later. Rechecked
+      // now, not when the call began: an assignment that expired while it ran must seal nothing.
+      if (!usable || this.now() >= cached.usableUntil) throw err;
       cached.assignedAt = now;
       return cached;
     }
@@ -281,6 +293,9 @@ export class NodeWorkerE2EClient implements WorkerE2EClient {
   ): Promise<HeldAssignment> {
     const wanted = Math.max(this.recipients, ASSIGNED_WORKERS);
     const offered = parseAssignments(await assign(new TextEncoder().encode(JSON.stringify({ model: service, recipients: wanted }))));
+    // Checked against the clock now that the answer is here: a certificate or attestation
+    // that expired while the call ran must not encrypt a request.
+    now = this.now();
     const seen = new Set<string>();
     const workers: WorkerAssignment[] = [];
     let usableUntil = Infinity;
@@ -289,7 +304,9 @@ export class NodeWorkerE2EClient implements WorkerE2EClient {
       if (seen.has(certificate.worker.toLowerCase())) throw new Error('Colony pool assigned the same worker twice');
       seen.add(certificate.worker.toLowerCase());
       try {
-        usableUntil = Math.min(usableUntil, this.check(peer, certificate, now));
+        const until = this.check(peer, certificate, now);
+        if (until <= now) throw new Error('Colony pool assigned a worker whose key or attestation is no longer usable');
+        usableUntil = Math.min(usableUntil, until);
         workers.push(certificate);
       } catch (err) {
         // A recipient that does not meet this buyer's policy is left out; the others still serve.
@@ -326,7 +343,9 @@ export class NodeWorkerE2EClient implements WorkerE2EClient {
     let usableUntil = certificate.expires - WORKER_CERTIFICATE_USABILITY_MARGIN_S;
     if (certificate.attestation) usableUntil = Math.min(usableUntil, certificate.attestation.issued + ATTESTATION_MAX_AGE_S);
     // Apple's attestation must name the Mac the worker attests it runs on, and this worker's key.
-    if (certificate.deviceAttestation) {
+    // Without the worker's own attestation it names nothing to check against: unless this buyer
+    // requires Apple's, the worker is served as unattested (an older pool may still forward it).
+    if (certificate.deviceAttestation && (certificate.attestation || this.options.requireAppleVerifiedWorkers)) {
       const device = verifyDeviceAttestation(certificate.deviceAttestation, {
         worker: certificate.worker,
         attestationKey: certificate.attestationKey ?? '',

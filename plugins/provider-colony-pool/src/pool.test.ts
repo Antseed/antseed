@@ -26,7 +26,7 @@ import type { DeviceAttestor } from './mdm.js';
 import { WorkerLedger } from './ledger.js';
 import { ColonyPool } from './pool.js';
 import { parsePoolFrame, workerAuthMessage } from './protocol.js';
-import { ColonyPoolProvider } from './provider.js';
+import { ColonyPoolProvider, MAX_BUFFERED_RESPONSE_BYTES } from './provider.js';
 import { PoolWorker, queryWorkerStats, type ChannelVerifier, type WorkerAttester } from './worker.js';
 
 /** A software stand-in for the Mac app's Secure Enclave attester. */
@@ -169,6 +169,8 @@ function plainRequest(requestId: string, stream: boolean, model = SERVICE): Seri
     body: enc({ model, stream, messages: [{ role: 'user', content: PROMPT }] }),
   };
 }
+
+const sleep = (ms: number): Promise<void> => new Promise((resolve) => setTimeout(resolve, ms));
 
 async function waitFor(condition: () => boolean, timeoutMs = 5_000): Promise<void> {
   const deadline = Date.now() + timeoutMs;
@@ -500,9 +502,64 @@ describe('colony pool', () => {
     await setup();
     startWorker();
     await waitFor(() => provider.services.includes(SERVICE));
-    const response = await provider.handleRequest({ ...plainRequest('health-abc', false), body: enc({ model: SERVICE, max_tokens: 1, messages: [] }) });
+    const response = await provider.handleHealthProbe({ ...plainRequest('health-abc', false), body: enc({ model: SERVICE, max_tokens: 1, messages: [] }) });
     expect(response.statusCode).toBe(200);
     expect(JSON.parse(dec(response.body)).choices[0].message.content).toBe(ANSWER);
+  });
+
+  it('never takes a buyer\'s plaintext request down the health-probe path, whatever its request ID', async () => {
+    await setup();
+    startWorker();
+    await waitFor(() => provider.services.includes(SERVICE));
+    const requests = upstream.requests.length;
+    const response = await provider.handleRequest({ ...plainRequest('health-abc', false), body: enc({ model: SERVICE, max_tokens: 1, messages: [] }) });
+    expect(response.statusCode).toBe(428);
+    expect(JSON.parse(dec(response.body)).error.code).toBe('e2e_required');
+    expect(upstream.requests).toHaveLength(requests);
+  });
+
+  it('refuses a buffered answer too large to reach the buyer in one frame, before reporting success', async () => {
+    await setup();
+    startWorker();
+    await waitFor(() => provider.services.includes(SERVICE));
+    jsonAnswer = 'x'.repeat(MAX_BUFFERED_RESPONSE_BYTES); // sealed, past what one buyer frame carries
+    try {
+      const { request } = await buyerSeal('req-huge', false);
+      const response = await provider.handleRequest(request);
+      expect(response.statusCode).toBe(502);
+      expect(JSON.parse(dec(response.body)).error.code).toBe('response_too_large');
+    } finally {
+      jsonAnswer = ANSWER;
+    }
+    // The worker serves the next request.
+    const { sealed, request } = await buyerSeal('req-after-huge', false);
+    const after = await provider.handleRequest(request);
+    expect(JSON.parse(dec(sealed.opener.openBody(after.body))).choices[0].message.content).toBe(ANSWER);
+  });
+
+  it('reads no more of a worker\'s answer while the buyer\'s connection is behind', async () => {
+    await setup();
+    startWorker();
+    await waitFor(() => provider.services.includes(SERVICE));
+    const { request } = await buyerSeal('req-slow', true);
+    let release: () => void = () => {};
+    const behind = new Promise<void>((resolve) => { release = resolve; });
+    let chunks = 0;
+    let ended = false;
+    const streaming = provider.handleRequestStream(request, {
+      onResponseStart: () => {},
+      // The first chunk leaves the buyer's connection behind until released.
+      onResponseChunk: (chunk) => { if (!chunk.done && chunks++ === 0) return behind; },
+    }).then((response) => { ended = true; return response; });
+    await waitFor(() => chunks >= 1);
+    await sleep(300);
+    // The worker sent its whole answer long ago, but the pool has read only the first chunk.
+    expect(chunks).toBe(1);
+    expect(ended).toBe(false);
+    release();
+    const response = await streaming;
+    expect(response.statusCode).toBe(200);
+    expect(chunks).toBeGreaterThan(1);
   });
 
   it('answers 421 worker_unavailable when the assigned worker has left, and 503 when none can be assigned', async () => {
@@ -758,6 +815,20 @@ describe('colony pool', () => {
     startWorker({ attester });
     await waitFor(() => pool.workerSummaries()[0]?.appleVerified === true);
     await waitFor(() => logs.some((line) => line.includes('failed re-attestation') && line.includes('disconnecting it')));
+  });
+
+  it('omits Apple\'s attestation from assignments once a worker\'s own lapses, when neither is required', async () => {
+    const mdm = cachingMdm(DAY_MS);
+    await setup({ verifyOnJoin: false, attestationIntervalMs: 50, deviceAttestor: mdm });
+    startWorker({ attester: fakeAttester({ staleAfter: 1 }) });
+    await waitFor(() => pool.workerSummaries()[0]?.appleVerified === true);
+    await waitFor(() => logs.some((line) => line.includes('keeps serving without its attestation label')));
+    // Served as plainly unattested: no app statement, so no device proof bound to its serial either.
+    expect(pool.workerSummaries()[0]).toMatchObject({ attested: false, appleVerified: false });
+    expect(provider.services).toContain(SERVICE);
+    const assignment = await assign() as WorkerKeyCertificate & { attestation?: unknown; deviceAttestation?: unknown };
+    expect(assignment.attestation).toBeUndefined();
+    expect(assignment.deviceAttestation).toBeUndefined();
   });
 
   it('re-attests on a timer and admits unattested workers when not required', async () => {

@@ -67,7 +67,8 @@ asks the pool for its top-ranked workers:
 
 ```
 POST /_antseed/provider/colony-pool/assign
-{ "model": "<service>", "recipients": 2 }
+x-antseed-provider: <pool provider>
+{ "model": "<service>", "recipients": 3 }
 
 200 { "workers": [
   { "worker": "0x…", "key": "04…", "expires": <unix>, "certificate": "0x<sig>", "pool": "0x…",
@@ -76,8 +77,13 @@ POST /_antseed/provider/colony-pool/assign
 ] }
 ```
 
-`recipients` is the node option `colonyPoolRecipients`: 1 to 3, default 1.
-The pool returns up to that many distinct workers, best-ranked first (see
+`x-antseed-provider` names the pool: a seller with several pools serving the
+same service otherwise hands the call to the first one that offers it.
+`recipients` is the number of workers (certificates) asked for, 1 to 3. The
+Node buyer always asks for 3 and holds them; its own option
+`colonyPoolRecipients` (1 to 3, default 1) is separate: the most workers it
+encrypts any one request for (see [Request envelope](#request-envelope)).
+The pool returns up to `recipients` distinct workers, best-ranked first (see
 [Routing and failover](#routing-and-failover)). For each one the buyer checks
 that the certificate recovers to `worker`, that `pool` is the seller it is
 paying, and that it has not expired. When an attestation is present it must
@@ -148,6 +154,12 @@ for each recipient i (worker key Wᵢ, fresh ephemeral key eᵢ):
   wkᵢ      = AES-256-GCM(wrapKeyᵢ, nonce = 12 zero bytes, aad = "antseed-worker-e2e/v3|wrap|" ‖ list ‖ "|" ‖ model, contentKey)
 ```
 
+Encodings: `AES-256-GCM(…)` above is the ciphertext followed by its 16-byte
+tag (`ct = ciphertext ‖ tag`, `wkᵢ = wrapped key ‖ tag`, so `wkᵢ` is 48
+bytes), and `ct`, `wk` and `epk` are standard base64 of those bytes. There is
+no separate tag field. `keccak256(ct)` in the signature below hashes the same
+decoded bytes, tag included.
+
 A worker finds its own entry, unwraps `contentKey` with its own ECDH secret,
 and opens `ct`. It rejects the request unless it is named in `recipients`
 (exactly once), and unless the inner body's `model` equals the outer `model`
@@ -175,12 +187,15 @@ worker received for another; 2 or 3 trade that for availability.
 The buyer asks the assign route for up to 3 workers whatever `recipients` is,
 holds them, and encrypts each request for the next `recipients` of them in
 turn, so one buyer's concurrent requests (a gateway's) spread over several
-workers. With 1 it sends `x-antseed-colony-reassign: 1` on each request: when
-that request's worker is busy and another worker has a free slot, the pool
-answers `421` with code `worker_reassign` at once instead of waiting, without
-sending the request to any worker, and the buyer encrypts it for another of
-its held workers (at most twice). A buyer without the header waits for the
-slot as before.
+workers. A buyer may opt into reassignment by sending
+`x-antseed-colony-reassign: 1` with a request: when that request's worker is
+busy and another worker has a free slot, the pool answers `421` with code
+`worker_reassign` at once instead of waiting, without sending the request to
+any worker, and the buyer encrypts it for another of its held workers (at
+most twice). Only the pool's word says no worker read the request, so the
+Node buyer leaves this off by default and never sends the header: the pool
+waits for that worker's slot, and a busy hand-back reaches the client as the
+`421`.
 
 ## Response envelope
 
@@ -204,17 +219,23 @@ Non-streaming: the worker answers
 where `worker` is the answering worker and `ct` is the upstream body sealed
 with `responseKey`, nonce 0, AAD `"antseed-worker-e2e/v3|resp|0|end"`.
 
-Streaming: each upstream SSE event `data: X` becomes
+Streaming: each upstream SSE event becomes
 
 ```
 data: {"antseed_e2e":{"seq":n,"ct":"<base64>"}}
 ```
 
-sealed with `responseKey`, nonce = `seq` as a 96-bit big-endian counter starting
-at 0, AAD `"antseed-worker-e2e/v3|resp|<seq>"`. The `seq` 0 event also carries
-`"worker"` and `"salt"`. The last event sets
-`"end":true` and uses AAD `"antseed-worker-e2e/v3|resp|<seq>|end"`, so a
-truncated stream fails to verify.
+where the plaintext of `ct` is the whole event as UTF-8 text, all its lines
+(`data: X`, and any `event:` or `id:` lines) with line endings normalized to
+`\n` and without the blank line that ends it. The buyer emits each opened
+plaintext followed by `\n\n`. Each record is sealed with `responseKey`,
+nonce = `seq` as a 96-bit big-endian counter starting at 0, AAD
+`"antseed-worker-e2e/v3|resp|<seq>"`, and like the request `ct` is
+ciphertext ‖ 16-byte tag in base64. The `seq` 0 event also carries
+`"worker"` and `"salt"`. After the last upstream event the worker sends one
+more record that sets `"end":true`, seals an empty plaintext, and uses AAD
+`"antseed-worker-e2e/v3|resp|<seq>|end"`, so a truncated stream fails to
+verify; the buyer emits nothing for it.
 
 The buyer opens the answer with the response key of the worker it names, and
 only of a worker the request was encrypted for. A label naming another
@@ -622,13 +643,18 @@ Attestations travel in `hello` and answer the pool's challenge nonce:
 {
   "v": 1, "teamId": "H3M5BXXQR2", "signingId": "com.antseed.colony", "cdhash": "<hex>",
   "sip": true, "hardenedRuntime": true, "debuggerDenied": true, "keyAppBound": true,
-  "os": "macOS 26.2", "serial": "<serial number>", "udid": "<hardware UUID>",
+  "os": "macOS 26.2", "serial": "<serial number or null>", "udid": "<hardware UUID or null>",
   "models": { "<service>": { "model": "<repo@revision>", "sha256": "<files digest>", "engine": "<engine binary sha256>",
                              "witness": { "path": "…", "engine": "…", "binary": "…", "text": "…" } } },
   "issued": <unix>, "nonce": "<challenge nonce>",
   "signature": "<base64 DER ECDSA-P256-SHA256 by the attestation key>"
 }
 ```
+
+`serial` and `udid` identify the Mac, so Antseed Colony sends them only when
+the Mac is enrolled for device verification (the `--device-verification on`
+flag, or the `DeviceVerification` managed preference of `com.antseed.colony`
+that an MDM profile sets); otherwise both are `null` and signed as empty.
 
 The signature covers:
 
@@ -706,7 +732,9 @@ certificate chain signed by the Apple Enterprise Attestation Root CA that
 states the Mac's serial number, OS version and SIP status, and that answers a
 nonce naming the worker and its attestation key.
 
-1. The worker's signed attestation names its Mac (`serial`, `udid`).
+1. The worker's signed attestation names its Mac (`serial`, `udid`): the
+   Mac app sends them only once the Mac is enrolled for device verification
+   (see above), so the operator's MDM profile sets `DeviceVerification`.
 2. The pool asks its MDM to send that Mac a `DeviceInformation` command
    querying `DevicePropertiesAttestation`, with
    `DeviceAttestationNonce = sha256("antseed-device-attestation/v1\n" ‖ worker ‖ "\n" ‖ attestationKey ‖ "\n" ‖ challenge)`,

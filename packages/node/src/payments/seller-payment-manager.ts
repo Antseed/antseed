@@ -2965,10 +2965,15 @@ export class SellerPaymentManager {
         const authUsable = attempts < TIMED_OUT_AUTH_CLOSE_ATTEMPTS
           && authAmount > state.channel.settled
           && authAmount <= state.channel.deposit;
-        // Closing at the settled amount needs no signature; the contract skips verification.
+        // Closing at the settled amount needs no signature; Channels skips verification. The
+        // latest auth at that amount still goes along: a colony pool verifies it and pays its
+        // worker attribution from what the channel held unattributed.
+        const atSettled = Boolean(authSig) && attempts < TIMED_OUT_AUTH_CLOSE_ATTEMPTS && authAmount === state.channel.settled;
         const { amount, metadata, sig, useAuth } = authSig && authUsable
           ? { amount: authAmount, metadata: await this._storedAuthMetadata(channel), sig: authSig, useAuth: true }
-          : { amount: state.channel.settled, metadata: '0x', sig: '0x', useAuth: false };
+          : atSettled
+            ? { amount: state.channel.settled, metadata: await this._storedAuthMetadata(channel), sig: authSig!, useAuth: false }
+            : { amount: state.channel.settled, metadata: '0x', sig: '0x', useAuth: false };
 
         debugLog(
           `[SellerPayment] Retrying close of timed-out channel ${channelId.slice(0, 18)}... ` +
@@ -3476,8 +3481,12 @@ export class SellerPaymentManager {
 
     const useSignedAuth = best.sig !== '0x' && best.amount > onChainSettled;
     const finalAmount = useSignedAuth ? best.amount : onChainSettled;
-    const metadata = useSignedAuth ? best.metadata : '0x';
-    const sig = useSignedAuth ? best.sig : '0x';
+    // At the settled amount the buyer's latest auth still goes along: Channels skips its
+    // check, but a colony pool verifies it and pays the worker attribution it carries from
+    // what earlier settlements held unattributed (a tail at the reserve ceiling).
+    const sendAuth = best.sig !== '0x' && best.amount >= onChainSettled;
+    const metadata = sendAuth ? best.metadata : '0x';
+    const sig = sendAuth ? best.sig : '0x';
 
     debugLog(
       `[SellerPayment] Buyer-requested close of ${channelId.slice(0, 18)}... ` +

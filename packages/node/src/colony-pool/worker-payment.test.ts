@@ -7,10 +7,12 @@ import {
   answerCostUsdc,
   attributedPayment,
   isChargeablePrice,
+  isContractSignature,
   MAX_TRACKED_CHANNELS,
   MAX_UNPAID_ANSWERS,
   INTERRUPTED_WINDOW_MS,
   MAX_INTERRUPTED_ANSWERS,
+  redeemableAttribution,
   usageCounts,
   WorkerPaymentLedger,
   type WorkerLedgerSnapshot,
@@ -71,6 +73,34 @@ describe('worker payments', () => {
     expect(() => attributedPayment(pastIt, check)).toThrow(/attributes more/);
     // Exactly what it authorizes is fine.
     expect(attributedPayment(await sign(30_000n, 50_000n, [{ worker: other, cumulativeAmount: 20_000n }]), check)).toBe(30_000n);
+  });
+
+  it('refuses a signature the Channels contract would revert on: a raw recovery byte, or a high s', async () => {
+    const paid = await payment(50_000n, [[worker, 30_000n]]);
+    expect(isContractSignature(paid.signature)).toBe(true);
+    const bytes = Buffer.from(paid.signature.slice(2), 'hex');
+    // The same signature with v as 0 or 1: ecrecover-style tools accept it, OpenZeppelin's ECDSA does not.
+    const raw = Buffer.from(bytes);
+    raw[64] = bytes[64]! - 27;
+    expect(() => attributedPayment({ ...paid, signature: `0x${raw.toString('hex')}` }, check)).toThrow(/form the Channels contract accepts/);
+    // Its malleated twin (n - s, the other v) recovers the same signer, yet OpenZeppelin refuses it.
+    const n = 0xfffffffffffffffffffffffffffffffebaaedce6af48a03bbfd25e8cd0364141n;
+    const high = Buffer.from(bytes);
+    high.set(Buffer.from((n - BigInt(`0x${bytes.subarray(32, 64).toString('hex')}`)).toString(16).padStart(64, '0'), 'hex'), 32);
+    high[64] = bytes[64] === 27 ? 28 : 27;
+    expect(isContractSignature(`0x${high.toString('hex')}`)).toBe(false);
+    expect(() => attributedPayment({ ...paid, signature: `0x${high.toString('hex')}` }, check)).toThrow();
+  });
+
+  it('counts attribution only as far as the pool contract can still pay it: credited, the unsettled advance, and what it holds', () => {
+    // Prepaid headroom settled unattributed (1000 held); a one-unit advance redeems the worker's 18 from it.
+    expect(redeemableAttribution(18n, 1_001n, { settled: 1_000n, credited: 0n, held: 1_000n })).toBe(18n);
+    // Nothing held: only the advance.
+    expect(redeemableAttribution(18n, 1_001n, { settled: 1_000n, credited: 0n, held: 0n })).toBe(1n);
+    expect(redeemableAttribution(18n, 1_001n, { settled: 1_000n, credited: 0n })).toBe(1n);
+    // Already credited, or within the unsettled part: all of it.
+    expect(redeemableAttribution(18n, 1_000n, { settled: 1_000n, credited: 18n, held: 0n })).toBe(18n);
+    expect(redeemableAttribution(18n, 40n, { settled: 0n, credited: 0n })).toBe(18n);
   });
 
   it('serves only pools whose prices charge something', () => {
@@ -190,6 +220,46 @@ describe('worker payments', () => {
     expect(() => ledger.admit(channel, 9_000n, 20_000n)).toThrow(/2 unpaid/);
     // The buyer is not refused: a payment that covers both answers is served.
     ledger.admit(channel, 27_000n, 40_000n);
+  });
+
+  it('counts what the pool holds for the channel unattributed when it reconciles', () => {
+    const ledgerFor = (): WorkerPaymentLedger => {
+      const ledger = new WorkerPaymentLedger();
+      ledger.admit(channel, 0n);
+      ledger.served(channel, 9_000n);
+      ledger.admit(channel, 9_000n, 10_000n);
+      ledger.served(channel, 9_000n);
+      // A newer auth, one unit past the next settlement, attributes both answers.
+      ledger.admit(channel, 18_000n, 10_001n);
+      ledger.served(channel, 9_000n);
+      return ledger;
+    };
+    // The pool settled the first auth crediting nothing but holds its 20,000 unattributed: nothing is short, and the newer auth pays both.
+    const held = ledgerFor();
+    expect(held.reconcile(channel, 10_000n, 0n, 20_000n)).toBe(false);
+    held.admit(channel, 18_000n, 10_001n);
+    // Holding nothing, the newer auth redeems only its one-unit advance: the answers are owed again.
+    const none = ledgerFor();
+    expect(none.reconcile(channel, 10_000n, 0n, 0n)).toBe(true);
+    expect(() => none.admit(channel, 18_000n, 10_001n)).toThrow(/unpaid/);
+  });
+
+  it('counts a payment at the reserve ceiling, at the settled amount, as paid from what the pool holds until close', () => {
+    const ledger = new WorkerPaymentLedger();
+    ledger.admit(channel, 0n, 1_000n);
+    ledger.served(channel, 9_000n);
+    ledger.admit(channel, 0n, 1_000n);
+    ledger.served(channel, 9_000n);
+    // The channel settled at its ceiling, unattributed: the buyer can't advance, so it attributes both answers at the same amount.
+    ledger.admit(channel, 18_000n, 1_000n);
+    ledger.served(channel, 9_000n);
+    // The pool holds what that settlement left unattributed and pays the tail from it at close: not short.
+    expect(ledger.reconcile(channel, 1_000n, 0n, 20_000n)).toBe(false);
+    expect(redeemableAttribution(18_000n, 1_000n, { settled: 1_000n, credited: 0n, held: 1_000n })).toBe(1_000n);
+    expect(redeemableAttribution(18_000n, 1_000n, { settled: 1_000n, credited: 0n, held: 20_000n })).toBe(18_000n);
+    // Holding less than it names: short, and the rest is owed again.
+    expect(ledger.reconcile(channel, 1_000n, 0n, 9_000n)).toBe(true);
+    expect(() => ledger.admit(channel, 18_000n, 1_000n)).toThrow(/unpaid/);
   });
 
   it('keeps an older same-amount settlement from refusing a buyer whose newer auth attributes more', () => {

@@ -82,7 +82,8 @@ open -a "Antseed Colony" --args --pool wss://pool.example.com:8790 --name studio
 | `--pool <url>` | The pool to join, instead of the one saved in the app |
 | `--service <id>` | The service to serve, instead of the one chosen in the app (default `qwen3.5-2b`) |
 | `--model <repo@commit>` | The model that serves it, pinned to a full 40-character commit, instead of the one chosen in the app. The app refuses an unpinned model, since it could change under the service name |
-| `--name <text>` | The name the pool's operator sees (default: your Mac's name) |
+| `--name <text>` | The name the pool's operator sees (default: `Mac`) |
+| `--device-verification on` | Share this Mac's serial number and hardware UUID with the pool, so a pool whose MDM you enrolled in can have Apple verify the Mac (off by default; an MDM profile can turn it on with the `DeviceVerification` setting) |
 | `--rpc <url>` | The Base RPC the app checks channels and your payout wallet on (default: Base's public RPC and its fallbacks) |
 | `--channels <address>` | The Channels contract to check requests against, for a chain other than Base mainnet or Base Sepolia |
 | `--data-dir <path>` | Where the app keeps its keys and accounts (default `~/Library/Application Support/AntseedMacWorker`) |
@@ -103,7 +104,7 @@ Linking also moves what the Mac already earned to that wallet. The window then s
 
 The **Rewards** card in the window shows what the pool owes your wallet: USDC, and ANTS for finished epochs. Choose **Claim**, connect the same wallet on the payments page, and confirm the transactions: USDC first, then ANTS. When the pool hasn't pulled its ANTS for some finished epochs yet, the claim pulls them first, as the card notes. The pool's operator can pause new settlements, but never these claims. While ANTS transfers are still closed, the card says so and **Claim** takes only the USDC: the pool keeps the ANTS it owes you until transfers open.
 
-The Antseed desktop app's **Rewards** and the ANTS dashboard (`antseed ants`) also show and claim a linked Mac's earnings.
+The Antseed desktop app's **Rewards** and the ANTS dashboard (`antseed ants`) also show and claim a linked Mac's earnings, but only on the colony pools they know: those configured for their chain, and those you linked a Mac from in the dashboard itself. Linking from the app doesn't add its pool there, so claim those earnings from the app. To add the pool to the dashboard, paste a link code for the Mac (from `--link-payout`) into **Link a Mac**: when the Mac already pays to that wallet, the dashboard records the pool without another transaction.
 
 ## What the app does with requests
 
