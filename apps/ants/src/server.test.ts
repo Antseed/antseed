@@ -432,6 +432,26 @@ it('keeps each dashboard session\'s linked colony pools its own, though they sha
   expect(first.context.colonyPoolAddresses()).toEqual([configured, linked.toLowerCase()]);
 });
 
+it('saves a re-link from a session that still shows a pool another session of the same key forgot', async () => {
+  vi.spyOn(AntsContext.prototype, 'selectRpc').mockResolvedValue();
+  const dataDir = await mkdtemp(path.join(tmpdir(), 'ants-colony-pools-relink-test-'));
+  directories.push(dataDir);
+  const linked = Wallet.createRandom().address;
+  const options = () => ({ port: 0, dataDir, address: Wallet.createRandom().address, stateKey: 'member-a', chain: { chainId: 'base-local' as const, evmChainId: 31337, rpcUrl: 'http://127.0.0.1:1', fallbackRpcUrls: [], explorerApiUrl: '' } });
+  const setup = await createAntsServer(options());
+  servers.push(setup);
+  await setup.context.rememberColonyPool(linked);
+  // Two sessions of the same member and workspace start with the pool; the first forgets it.
+  const [first, second] = [await createAntsServer(options()), await createAntsServer(options())];
+  servers.push(first, second);
+  await first.context.forgetColonyPool(linked);
+  // The second still shows it: linking it again there saves it again rather than skip the save.
+  expect(second.context.colonyPoolAddresses()).toEqual([linked.toLowerCase()]);
+  await second.context.rememberColonyPool(linked);
+  expect(second.context.colonyPoolAddresses()).toEqual([linked.toLowerCase()]);
+  expect((await createAntsServer(options()).then((server) => { servers.push(server); return server; })).context.colonyPoolAddresses()).toEqual([linked.toLowerCase()]);
+});
+
 it('forgets a linked colony pool, also after a restart, but never a configured one', async () => {
   vi.spyOn(AntsContext.prototype, 'selectRpc').mockResolvedValue();
   const dataDir = await mkdtemp(path.join(tmpdir(), 'ants-colony-pools-forget-test-'));

@@ -300,21 +300,22 @@ export class AntsContext {
     return [...new Set((this.chain.colonyPoolAddresses ?? []).map((address) => address.toLowerCase()))];
   }
   /**
-   * Persist a newly linked pool through the host, then show it. Saved first: a failed save leaves
-   * nothing in memory, so linking again retries the save instead of finding the pool already known.
+   * Persist a linked pool through the host, then show it. Saved first, and saved even when it is
+   * shown already (the host's add is idempotent): another session sharing the file may have forgotten it.
    */
   async rememberColonyPool(address: string): Promise<void> {
     await this.saveColonyPool?.({ add: address.toLowerCase() });
-    this.chain.colonyPoolAddresses = [...(this.chain.colonyPoolAddresses ?? []), address];
+    if (!this.colonyPoolAddresses().includes(address.toLowerCase())) {
+      this.chain.colonyPoolAddresses = [...(this.chain.colonyPoolAddresses ?? []), address];
+    }
   }
   /** The Macs linked to a wallet from this dashboard on `pool`. */
   colonyPoolWorkers(pool: string): string[] {
     return this.colonyWorkers.get(pool.toLowerCase()) ?? [];
   }
-  /** Persist a Mac linked on `pool` through the host, then remember it (saved first, like the pool). */
+  /** Persist a Mac linked on `pool` through the host, then remember it (saved first, and always, like the pool). */
   async rememberColonyPoolWorker(pool: string, worker: string): Promise<void> {
     const key = pool.toLowerCase();
-    if (this.colonyPoolWorkers(key).includes(worker.toLowerCase())) return;
     await this.saveColonyPoolWorker?.(key, worker.toLowerCase());
     const workers = this.colonyPoolWorkers(key);
     if (!workers.includes(worker.toLowerCase())) this.colonyWorkers.set(key, [...workers, worker.toLowerCase()]);

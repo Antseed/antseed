@@ -182,9 +182,17 @@ export class BrowserSigning {
   }
   /** Wait for `hash` and check it is the reviewed transaction, sent by the same wallet, and that it succeeded. */
   private async verify(reviewed: Reviewed, hash: string): Promise<TransactionResponse> {
-    const receipt = await this.awaitReceipt(reviewed.provider, hash);
+    // The wallet may have sent it: a read that fails leaves its outcome unknown, never a failed transaction.
+    const checked = async <T>(read: () => Promise<T>): Promise<T> => {
+      try {
+        return await read();
+      } catch {
+        throw new WalletStepError(`Transaction ${hash} was sent, but the RPC endpoints could not check it. It may have gone through; check it in your wallet or the explorer before retrying. Nothing was automatically resubmitted.`);
+      }
+    };
+    const receipt = await checked(() => this.awaitReceipt(reviewed.provider, hash));
     if (!receipt) throw new WalletStepError(`Transaction ${hash} was not confirmed within 30 minutes. It may still be pending in your wallet; check it there before retrying. Nothing was automatically resubmitted.`);
-    const tx = await this.lookupTransaction(reviewed.provider, hash);
+    const tx = await checked(() => this.lookupTransaction(reviewed.provider, hash));
     const expected = reviewed.request;
     if (!tx) throw new WalletStepError(`Transaction ${hash} confirmed but could not be read back from the RPC endpoints. Check it in the explorer before retrying.`);
     const sameSender = tx.nonce >= reviewed.nonceFloor && tx.chainId === BigInt(expected.chainId) && getAddress(tx.from) === expected.from;
@@ -192,7 +200,7 @@ export class BrowserSigning {
     // An EIP-7702 smart account (MetaMask's delegator) routes the call through its delegation
     // framework, so the outer transaction targets that framework instead of our contract.
     // Accept it when the same account sent it and the reviewed contract emitted an event in the receipt.
-    if (!verbatim && !(sameSender && await isDelegatedAccount(reviewed.provider, expected.from) && receipt.logs.some(log => getAddress(log.address) === expected.to))) {
+    if (!verbatim && !(sameSender && await checked(() => isDelegatedAccount(reviewed.provider, expected.from)) && receipt.logs.some(log => getAddress(log.address) === expected.to))) {
       throw new WalletStepError('Submitted transaction does not match the reviewed wallet request.');
     }
     if (receipt.status !== 1) throw new Error('Transaction failed on-chain. Check the transaction before retrying.');

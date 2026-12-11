@@ -26,11 +26,19 @@ vi.mock('@antseed/node/payments', async (importOriginal) => ({
   }),
 }));
 
+// A genuine pool's runtime code on the fixture's chain is POOL_CODE (the published hash, here).
+const POOL_CODE = '0x6080';
+vi.mock('@antseed/node', async (importOriginal) => ({
+  ...(await importOriginal<typeof import('@antseed/node')>()),
+  COLONY_POOL_RUNTIME_CODE_HASHES: { 'base-local': (await import('ethers')).keccak256('0x6080') },
+}));
+
 const wallet = Wallet.createRandom();
 const pool = '0x00000000000000000000000000000000000000aa';
 const worker = '0x00000000000000000000000000000000000000bb';
 const operator = '0x00000000000000000000000000000000000000dd';
 const emissions = '0x00000000000000000000000000000000000000ee';
+const registry = '0x00000000000000000000000000000000000000ff';
 /** `epochs` of the registry's current emissions contract, as pulls or as epochs with ANTS owed. */
 const fromCurrent = (...epochs: number[]) => epochs.map((epoch) => ({ source: emissions, epoch }));
 
@@ -67,6 +75,12 @@ function fixture(pools: string[] = [pool], unfunded: number[] = [], empty: numbe
     unfundedSource: emissions,
     // The emissions contract the registry names when a pull lands.
     registryEmissions: emissions,
+    // The pool's registry, the emissions contract it names when the pool is read, and that contract's clock.
+    registry: vi.fn(async () => registry),
+    currentSource: emissions,
+    emissions: vi.fn(async (): Promise<unknown> => client.currentSource),
+    clock: 6,
+    currentEpoch: vi.fn(async (): Promise<unknown> => BigInt(client.clock)),
     pendingAnts: vi.fn(async (_account: string, source: string, epochs: number[]) =>
       (source === emissions && epochs[0] === 4 ? 7n : pulled && source === client.unfundedSource && unfunded.includes(epochs[0]!) ? 3n : 0n)),
     epochWeight: vi.fn(async (source: string, epoch: number, _account: string) => (earned(source, epoch) ? 10n : 0n)),
@@ -104,19 +118,22 @@ function fixture(pools: string[] = [pool], unfunded: number[] = [], empty: numbe
     payoutOf: vi.fn(async (): Promise<string> => client.payout),
     setPayout: vi.fn(async (_signer: unknown, authorization: { payout: string }) => { client.payout = authorization.payout; return 'link-hash'; }),
   };
-  const code = new Map<string, string>([[pool, '0x6080']]);
+  const code = new Map<string, string>([[pool, POOL_CODE]]);
   multicall.client = client as unknown as Record<string, (...args: unknown[]) => Promise<unknown>>;
   multicall.calls = [];
   multicall.blockTags = [];
-  const chain = { evmChainId: 31337, colonyPoolAddresses: pools };
+  const chain = { chainId: 'base-local', evmChainId: 31337, colonyPoolAddresses: pools };
   const configured = new Set(pools.map((a) => a.toLowerCase()));
   const linkedWorkers = new Map<string, string[]>();
   const ctx = {
     address: wallet.address,
     chain,
-    stack: async () => ({ currentEpoch: 6, registryPointers: { emissions, staking: '0x' } }),
+    // The dashboard's own stack: colony pool reads never use it (the pool's registry names its source).
+    stack: async () => { throw new Error('stack read'); },
     colonyPoolAddresses: () => (chain.colonyPoolAddresses ?? []).map((a) => a.toLowerCase()),
-    rememberColonyPool: async (address: string) => { chain.colonyPoolAddresses = [...chain.colonyPoolAddresses, address]; },
+    rememberColonyPool: vi.fn(async (address: string) => {
+      if (!chain.colonyPoolAddresses.some((a) => a.toLowerCase() === address.toLowerCase())) chain.colonyPoolAddresses = [...chain.colonyPoolAddresses, address];
+    }),
     colonyPoolWorkers: (address: string) => linkedWorkers.get(address.toLowerCase()) ?? [],
     rememberColonyPoolWorker: async (address: string, linked: string) => {
       linkedWorkers.set(address.toLowerCase(), [...(linkedWorkers.get(address.toLowerCase()) ?? []), linked.toLowerCase()]);
@@ -331,6 +348,37 @@ describe('colony pool rewards', () => {
       expect(client.claimAnts).not.toHaveBeenCalled();
     });
 
+    it('reads the current emissions contract\'s clock from the contract the pool\'s registry names, at the ledger\'s block', async () => {
+      const { ctx, client, listUnpulled } = replaced();
+      // The pool's registry has moved on to `newer`, whose clock (3) is behind the previous contract's;
+      // the dashboard's own stack is never asked (the fixture's throws).
+      const newer = '0x00000000000000000000000000000000000000e2';
+      client.currentSource = newer;
+      client.registryEmissions = newer;
+      client.sources = [previous, emissions, newer];
+      const at = client as Record<string, unknown>;
+      at[`${newer}:currentEpoch`] = vi.fn(async () => 3n);
+      at[`${newer}:pendingEmissions`] = vi.fn(async () => 5n);
+      // Epoch 2 of `newer` ended there; its epoch 3 is still running, though the other contracts are past it.
+      listUnpulled({ source: newer, epoch: 2 }, { source: newer, epoch: 3 });
+      client.epochWeight.mockImplementation(async (source: string, epoch: number) =>
+        ((source === emissions && epoch === 4) || (source === newer && epoch >= 2) ? 10n : 0n));
+      expect((await colonyPools(ctx)).pools[0]!.pulls).toEqual([{ source: newer, epoch: 2 }]);
+      expect(client.epochWeight).not.toHaveBeenCalledWith(newer, 3, wallet.address);
+      // After the pull, the registry and every clock are read at the pull's block, like the ledger.
+      multicall.calls = [];
+      multicall.blockTags = [];
+      report.mockClear();
+      await claimColonyPool(ctx, { pool, usdc: false, ants: true }, report);
+      expect(client.claimEpochEmissions).toHaveBeenCalledWith(wallet, newer, [2]);
+      expect(report).toHaveBeenCalledWith('Colony pool emissions pulled for finished epochs', 'pull-hash');
+      const readAt = (method: string) => multicall.calls.flatMap((called, index) => (called === method ? [multicall.blockTags[index]] : []));
+      expect(readAt('registry')).toEqual([undefined, 42]);
+      expect(readAt('emissions')).toEqual([undefined, 42]);
+      expect(readAt('currentEpoch')).toEqual([undefined, 42]);
+      expect(readAt('unpulledEpochCount')).toEqual([undefined, 42]);
+    });
+
     it('marks the pool unreadable rather than hide those rewards when the previous contract\'s epoch cannot be read', async () => {
       const { ctx, client } = replaced();
       (client as Record<string, unknown>)[`${previous}:currentEpoch`] = vi.fn(async () => undefined);
@@ -402,6 +450,23 @@ describe('colony pool rewards', () => {
     expect(client.claimAnts).not.toHaveBeenCalled();
     expect(report).toHaveBeenCalledWith(expect.stringMatching(/until ANTS transfers open/));
     await expect(claimColonyPool(ctx, { pool, usdc: false, ants: true }, report)).rejects.toThrow(/until ANTS transfers open/);
+  });
+
+  it('stops at a sent pull it cannot check: no later pull or claim asks for approval, and the hash is reported', async () => {
+    const { ctx, client, listUnpulled } = fixture([pool], [5]);
+    listUnpulled(...fromCurrent(5), { source: '0x00000000000000000000000000000000000000e1', epoch: 2 });
+    client.sources = [emissions, '0x00000000000000000000000000000000000000e1'];
+    (client as Record<string, unknown>)['0x00000000000000000000000000000000000000e1:currentEpoch'] = vi.fn(async () => 5n);
+    client.epochWeight.mockImplementation(async (_source: string, epoch: number) => (epoch === 2 || epoch === 4 || epoch === 5 ? 10n : 0n));
+    const sentHash = `0x${'ab'.repeat(32)}`;
+    // The browser signer's answer when the wallet sent the pull but its receipt can't be read.
+    client.claimEpochEmissions.mockRejectedValueOnce(new WalletStepError(`Transaction ${sentHash} was sent, but the RPC endpoints could not check it. It may have gone through; check it in your wallet or the explorer before retrying.`));
+    report.mockClear();
+    await expect(claimColonyPool(ctx, { pool, usdc: true, ants: true }, report)).resolves.toEqual({ hashes: ['usdc-hash'] });
+    expect(client.claimEpochEmissions).toHaveBeenCalledTimes(1);
+    expect(client.claimAnts).not.toHaveBeenCalled();
+    expect(report).not.toHaveBeenCalledWith(expect.stringMatching(/not pulled yet/));
+    expect(report).toHaveBeenLastCalledWith(expect.stringContaining(`ANTS not claimed: Transaction ${sentHash} was sent`));
   });
 
   it('still claims funded epochs when pulling emissions fails', async () => {
@@ -507,7 +572,7 @@ describe('colony pool rewards', () => {
     const { ctx, client } = fixture();
     // Earned in epoch 4 (long past any recent window) and in each of epochs 40..79.
     const earned = (epoch: number) => epoch === 4 || (epoch >= 40 && epoch < 80);
-    (ctx as unknown as { stack: () => Promise<unknown> }).stack = async () => ({ currentEpoch: 100, registryPointers: { emissions, staking: '0x' } });
+    client.clock = 100;
     client.epochWeight.mockImplementation(async (_source: string, epoch: number) => (earned(epoch) ? 10n : 0n));
     client.pendingAnts.mockImplementation(async (_account: string, _source: string, epochs: number[]) => (earned(epochs[0]!) ? 1n : 0n));
     const view = (await colonyPools(ctx)).pools[0]!;
@@ -537,9 +602,15 @@ describe('colony pool rewards', () => {
     await expect(claimColonyPool(ctx, { pool, usdc: false, ants: true }, report)).rejects.toThrow(/pendingAnts unavailable/);
   });
 
-  it('keeps the USDC shown and claimable when the registry\'s emissions stack cannot be read', async () => {
-    const { ctx } = fixture();
-    (ctx as unknown as { stack: () => Promise<unknown> }).stack = async () => { throw new Error('emissions() reverted'); };
+  it('marks the pool\'s ANTS unreadable when the current emissions contract\'s own clock cannot be read', async () => {
+    const { ctx, client } = fixture();
+    client.currentEpoch.mockResolvedValue(undefined);
+    expect((await colonyPools(ctx)).pools[0]!).toMatchObject({ usdcOwed: '2500', antsError: expect.stringMatching(/currentEpoch unavailable/) });
+  });
+
+  it('keeps the USDC shown and claimable when the pool\'s registry cannot be read', async () => {
+    const { ctx, client } = fixture();
+    client.emissions.mockRejectedValue(new Error('emissions() reverted'));
     const [view] = (await colonyPools(ctx)).pools;
     expect(view).toMatchObject({ address: pool, usdcOwed: '2500', antsOwed: '0', antsEpochs: [], pulls: [], antsError: expect.stringMatching(/emissions\(\) reverted/) });
     expect(view).not.toHaveProperty('error');
@@ -549,7 +620,7 @@ describe('colony pool rewards', () => {
   it('refuses a pool whose epochs and linked Macs together take too many reads, before building any read list', async () => {
     const { ctx, client } = fixture();
     // Each count is within its own limit: a clock of 5,000 epochs and four linked Macs paying this wallet.
-    (ctx as unknown as { stack: () => Promise<unknown> }).stack = async () => ({ currentEpoch: 5_000, registryPointers: { emissions, staking: '0x' } });
+    client.clock = 5_000;
     const macs = ['0x00000000000000000000000000000000000000c1', '0x00000000000000000000000000000000000000c2', '0x00000000000000000000000000000000000000c3', '0x00000000000000000000000000000000000000c4'];
     for (const mac of macs) await ctx.rememberColonyPoolWorker(pool, mac);
     client.payout = wallet.address;
@@ -567,14 +638,14 @@ describe('colony pool rewards', () => {
   });
 
   it('shares one read budget across every colony pool', async () => {
-    const second = '0x00000000000000000000000000000000000000ab';
-    const { ctx } = fixture([pool, second]);
-    // 7,000 epochs take 28,000 reads: one pool fits, both together don't.
-    (ctx as unknown as { stack: () => Promise<unknown> }).stack = async () => ({ currentEpoch: 7_000, registryPointers: { emissions, staking: '0x' } });
+    const [second, third] = ['0x00000000000000000000000000000000000000ab', '0x00000000000000000000000000000000000000ac'];
+    const { ctx, client } = fixture([pool, second, third]);
+    // 5,000 epochs take 20,000 reads: two pools fit, all three together don't.
+    client.clock = 5_000;
     const { pools } = await colonyPools(ctx);
-    expect(pools.map((entry) => entry.usdcOwed)).toEqual(['2500', '2500']);
+    expect(pools.map((entry) => entry.usdcOwed)).toEqual(['2500', '2500', '2500']);
     expect(pools.filter((entry) => entry.antsError?.match(/more than the \d+ left/))).toHaveLength(1);
-    expect(pools.filter((entry) => entry.antsError === undefined && entry.antsEpochs.length === 1)).toHaveLength(1);
+    expect(pools.filter((entry) => entry.antsError === undefined && entry.antsEpochs.length === 1)).toHaveLength(2);
   });
 
   it('keeps showing valid pools when a remembered one cannot be read, and lets it be forgotten', async () => {
@@ -604,6 +675,42 @@ describe('colony pool rewards', () => {
     await expect(linkWorkerPayout(ctx, { code: linkCode() }, report)).rejects.toThrow(/not a colony pool/);
     expect(client.setPayout).not.toHaveBeenCalled();
     expect(ctx.colonyPoolAddresses()).toEqual([]);
+  });
+
+  it('rejects a link to a contract that answers payoutOf but is not a genuine colony pool, before trusting its answer', async () => {
+    const { ctx, client, code } = fixture([]);
+    // A look-alike: answers payoutOf with the linking wallet, so it would pass as already linked.
+    code.set(pool, '0x6081');
+    client.payout = wallet.address;
+    report.mockClear();
+    await expect(linkWorkerPayout(ctx, { code: linkCode() }, report)).rejects.toThrow(/not an Antseed colony pool contract/);
+    expect(client.payoutOf).not.toHaveBeenCalled();
+    expect(client.setPayout).not.toHaveBeenCalled();
+    expect(report).not.toHaveBeenCalled();
+    expect(ctx.colonyPoolAddresses()).toEqual([]);
+  });
+
+  it('rejects a link on a chain with no published colony pool code unless the pool is configured', async () => {
+    const { ctx, client, chain } = fixture([]);
+    (chain as { chainId: string }).chainId = 'custom-chain';
+    await expect(linkWorkerPayout(ctx, { code: linkCode() }, report)).rejects.toThrow(/No Antseed colony pool code is published for chain custom-chain/);
+    expect(client.setPayout).not.toHaveBeenCalled();
+    // A pool the operator configured is trusted as configured, whatever its code.
+    const configured = fixture([pool]);
+    (configured.chain as { chainId: string }).chainId = 'custom-chain';
+    configured.code.set(pool, '0x6081');
+    await expect(linkWorkerPayout(configured.ctx, { code: linkCode() }, report)).resolves.toMatchObject({ hash: 'link-hash', pool, worker });
+  });
+
+  it('saves a re-link even when this session still shows the pool', async () => {
+    const { ctx, client } = fixture([]);
+    await linkWorkerPayout(ctx, { code: linkCode() }, report);
+    // Another session forgot it on disk; this one still shows it, and the Mac still pays here.
+    expect(ctx.colonyPoolAddresses()).toEqual([pool]);
+    await expect(linkWorkerPayout(ctx, { code: linkCode() }, report)).resolves.toEqual({ hash: null, pool, worker });
+    expect(ctx.rememberColonyPool).toHaveBeenCalledTimes(2);
+    expect(client.setPayout).toHaveBeenCalledTimes(1);
+    expect(ctx.colonyPoolAddresses()).toEqual([pool]);
   });
 
   it('does not report or remember a link the pool did not record', async () => {
