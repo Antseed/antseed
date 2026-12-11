@@ -1,6 +1,6 @@
 import { COLONY_POOL_ABI, epochBatches, multicallRead, parseWorkerPayoutLink, PENDING_EMISSIONS_ABI } from '@antseed/node/payments';
 import { Interface, ZeroAddress } from 'ethers';
-import type { WorkerPayoutLinkRequest, ColonyEmissionsPull, ColonyPoolClaimRequest, ColonyPoolForgetRequest, ColonyPoolsView } from '../api-types.js';
+import type { WorkerPayoutLinkRequest, ColonyEmissionsPull, ColonyEpoch, ColonyPoolClaimRequest, ColonyPoolForgetRequest, ColonyPoolsView } from '../api-types.js';
 import { WalletStepError } from '../wallet-errors.js';
 import type { AntsContext, ResolvedStack } from './context.js';
 import type { StepReporter } from './steps.js';
@@ -90,8 +90,8 @@ export async function colonyPools(ctx: AntsContext): Promise<ColonyPoolsView> {
 }
 
 type ColonyPoolView = ColonyPoolsView['pools'][number];
-/** A pool's ANTS for the connected wallet, and every emissions contract the pool settled under (lowercase). */
-type ColonyAnts = Pick<ColonyPoolView, 'antsOwed' | 'antsEpochs' | 'pulls' | 'outrightAnts' | 'workerAnts'> & { recorded: Set<string> };
+/** A pool's ANTS for the connected wallet. */
+type ColonyAnts = Pick<ColonyPoolView, 'antsOwed' | 'antsEpochs' | 'pulls' | 'outrightAnts' | 'workerAnts'>;
 
 /**
  * What one colony pool owes the connected wallet. Its USDC is read on its own: an ANTS read that
@@ -109,18 +109,22 @@ async function readColonyPool(ctx: AntsContext, address: string, stack: Resolved
       antsError: error instanceof Error ? error.message : String(error), forgettable,
     };
   }
-  const { recorded: _recorded, ...view } = ants;
-  return { address, usdcOwed: usdcOwed!.toString(), ...view, forgettable };
+  return { address, usdcOwed: usdcOwed!.toString(), ...ants, forgettable };
 }
 
 /**
- * The epochs the pool's ANTS ledger (epochWeight, pendingAnts, epochTotalWeight, claimAnts) can owe
- * in: it is keyed by epoch alone, so every epoch ended on some emissions contract the pool settled
- * under (`clocks`, each contract's current epoch) is one entry. An earlier contract's clock may run
- * past the current one's, and an epoch it funded stays owed after its pull unlists it.
+ * The (emissions contract, epoch) pairs the pool's ANTS ledger (epochWeight, pendingAnts,
+ * epochTotalWeight, claimAnts) can owe in: it is keyed by both, so every epoch ended on each
+ * emissions contract the pool settled under or lists (`clocks`, each contract's current epoch) is
+ * one entry, by source then epoch. An epoch a source funded stays owed after its pull unlists it.
  */
-function ledgerEpochs(clocks: Map<string, number>): number[] {
-  return finishedEpochs(Math.max(...clocks.values()));
+function ledgerEpochs(clocks: Map<string, number>): ColonyEpoch[] {
+  return dedupePulls([...clocks].flatMap(([source, clock]) => finishedEpochs(clock).map((epoch) => ({ source, epoch }))));
+}
+
+/** A (source, epoch) pair as one set or map key. */
+function epochKey({ source, epoch }: ColonyEpoch): string {
+  return `${source.toLowerCase()}:${epoch}`;
 }
 
 /** The ANTS one colony pool owes the connected wallet over every finished epoch, read against `stack` at `at`. */
@@ -129,7 +133,7 @@ async function readColonyAnts(ctx: AntsContext, address: string, stack: Resolved
   // Macs linked here keep their ANTS from before the link (older epochs than it moved): this
   // wallet claims those with claimAntsFor, but only while each Mac's payout is still this wallet.
   const linked = ctx.colonyPoolWorkers(address).filter((worker) => worker !== ctx.address.toLowerCase());
-  const [{ listed, clocks, recorded }, payoutReads, roles] = await Promise.all([
+  const [{ listed, clocks }, payoutReads, roles] = await Promise.all([
     unpulledPairs(ctx, address, current, stack.currentEpoch, at),
     // One batched read for every linked Mac's payout; a failed read fails the pool, never reads as unlinked.
     multicallRead(ctx.provider(), linked.map((worker) => ({ target: address, iface: EPOCH_READS, method: 'payoutOf', args: [worker] })), readOptions(at)),
@@ -145,44 +149,42 @@ async function readColonyAnts(ctx: AntsContext, address: string, stack: Resolved
     readEach(ctx, address, 'antsOwed', [[ctx.address]], at),
     accountsAnts(ctx, address, [ctx.address, ...workers], ledgerEpochs(clocks), at) as Promise<[AccountAnts, ...AccountAnts[]]>,
   ]);
-  const weighted = new Set([own, ...workerEarnings].flatMap((earned) => earned.weighted));
+  const weighted = new Set([own, ...workerEarnings].flatMap((earned) => earned.weighted.map(epochKey)));
   // Every epoch ended on each emissions contract the pool settled under, pulled from that contract.
-  const scanned = [...clocks].flatMap(([source, clock]) => finishedEpochs(clock).map((epoch) => ({ source, epoch })));
-  const pulls = await pullablePairs(ctx, address, listed, weighted, scanned, roles, at);
-  const pullable = new Set(pulls.map((pull) => pull.epoch));
+  const pulls = await pullablePairs(ctx, address, listed, weighted, ledgerEpochs(clocks), roles, at);
+  const pullable = new Set(pulls.map(epochKey));
   // A linked Mac stays in the claim while it has ANTS to claim now or after a pull of its epochs.
   const workerAnts = workers
     .map((worker, index) => ({ worker, earned: workerEarnings[index]! }))
-    .filter(({ earned }) => earned.epochs.length > 0 || earned.weighted.some((epoch) => pullable.has(epoch)))
+    .filter(({ earned }) => earned.epochs.length > 0 || earned.weighted.some((pair) => pullable.has(epochKey(pair))))
     .map(({ worker, earned }) => ({ worker, antsOwed: earned.owed.toString(), antsEpochs: earned.epochs }));
   const antsOwed = workerEarnings.reduce((sum, earned) => sum + earned.owed, own.owed + outright!);
   return {
     antsOwed: antsOwed.toString(), antsEpochs: own.epochs, pulls,
     ...(outright! > 0n ? { outrightAnts: outright!.toString() } : {}),
     ...(workerAnts.length > 0 ? { workerAnts } : {}),
-    recorded,
   };
 }
 
-interface AccountAnts { owed: bigint; epochs: number[]; weighted: number[] }
+interface AccountAnts { owed: bigint; epochs: ColonyEpoch[]; weighted: ColonyEpoch[] }
 
 /**
  * What each of `accounts` has earned in ANTS on a pool over `epochs` (in
- * `accounts` order): the epochs it has weight in, and what it can claim now.
- * One batched read per phase covers every account.
+ * `accounts` order): the (source, epoch) pairs it has weight in, and what it
+ * can claim now. One batched read per phase covers every account.
  */
-async function accountsAnts(ctx: AntsContext, pool: string, accounts: string[], epochs: number[], at: ReadAt): Promise<AccountAnts[]> {
-  const pairs = accounts.flatMap((account) => epochs.map((epoch) => ({ account, epoch })));
+async function accountsAnts(ctx: AntsContext, pool: string, accounts: string[], epochs: ColonyEpoch[], at: ReadAt): Promise<AccountAnts[]> {
+  const pairs = accounts.flatMap((account) => epochs.map(({ source, epoch }) => ({ account, source, epoch })));
   // Only an epoch the account has weight in can owe it ANTS, so the rest cost one batched read each.
-  const weights = await readEach(ctx, pool, 'epochWeight', pairs.map(({ account, epoch }) => [epoch, account]), at);
+  const weights = await readEach(ctx, pool, 'epochWeight', pairs.map(({ account, source, epoch }) => [source, epoch, account]), at);
   const weighted = pairs.filter((_, index) => weights[index]! > 0n);
-  const owed = await readEach(ctx, pool, 'pendingAnts', weighted.map(({ account, epoch }) => [account, [epoch]]), at);
+  const owed = await readEach(ctx, pool, 'pendingAnts', weighted.map(({ account, source, epoch }) => [account, source, [epoch]]), at);
   const byAccount = new Map(accounts.map((account): [string, AccountAnts] => [account, { owed: 0n, epochs: [], weighted: [] }]));
-  weighted.forEach(({ account, epoch }, index) => {
+  weighted.forEach(({ account, source, epoch }, index) => {
     const earned = byAccount.get(account)!;
-    earned.weighted.push(epoch);
+    earned.weighted.push({ source, epoch });
     earned.owed += owed[index]!;
-    if (owed[index]! > 0n) earned.epochs.push(epoch);
+    if (owed[index]! > 0n) earned.epochs.push({ source, epoch });
   });
   return accounts.map((account) => byAccount.get(account)!);
 }
@@ -191,8 +193,7 @@ async function accountsAnts(ctx: AntsContext, pool: string, accounts: string[], 
  * The finished epochs the pool earned weight in and has not pulled, each with
  * the emissions contract it pulls them from (`unpulledEpochCount`,
  * `unpulledEpochAt`); the current epoch of every emissions contract the pool
- * settled under or lists, keyed by lowercase address; and the ones it settled
- * under (`emissionsSourceAt`), which `claimEpochEmissionsFrom` accepts. The
+ * settled under (`emissionsSourceAt`) or lists, keyed by lowercase address. The
  * pool also lists the current, unfinished epoch: each source keeps its own
  * clock, so a pair counts once its epoch ended there (`currentEpoch` is the
  * registry's current source's). An unreadable answer fails the pool rather
@@ -200,7 +201,7 @@ async function accountsAnts(ctx: AntsContext, pool: string, accounts: string[], 
  */
 async function unpulledPairs(
   ctx: AntsContext, pool: string, current: string, currentEpoch: number, at: ReadAt,
-): Promise<{ listed: ColonyEmissionsPull[]; clocks: Map<string, number>; recorded: Set<string> }> {
+): Promise<{ listed: ColonyEmissionsPull[]; clocks: Map<string, number> }> {
   const [count, sourceCount] = await Promise.all([
     readEach(ctx, pool, 'unpulledEpochCount', [[]], at).then(([value]) => value!),
     readEach(ctx, pool, 'emissionsSourceCount', [[]], at).then(([value]) => value!),
@@ -234,12 +235,12 @@ async function unpulledPairs(
     if (epoch > BigInt(MAX_UNPULLED)) throw new Error(`Emissions contract ${source}: reports epoch ${epoch}, more than any real schedule.`);
     clocks.set(source, Number(epoch));
   });
-  return { listed: dedupePulls(listed.filter((pull) => pull.epoch < clocks.get(pull.source)!)), clocks, recorded: new Set(sources) };
+  return { listed: dedupePulls(listed.filter((pull) => pull.epoch < clocks.get(pull.source)!)), clocks };
 }
 
 /** `pulls` once each, by source then epoch. */
-function dedupePulls(pulls: ColonyEmissionsPull[]): ColonyEmissionsPull[] {
-  const unique = new Map(pulls.map((pull) => [`${pull.source}:${pull.epoch}`, pull]));
+function dedupePulls(pulls: ColonyEpoch[]): ColonyEpoch[] {
+  const unique = new Map(pulls.map((pull) => [epochKey(pull), pull]));
   return [...unique.values()].sort((a, b) => (a.source === b.source ? a.epoch - b.epoch : a.source < b.source ? -1 : 1));
 }
 
@@ -265,8 +266,8 @@ async function outrightRoles(ctx: AntsContext, pool: string, at: ReadAt): Promis
 
 /**
  * The pulls worth making, as the Mac app reads them (Rewards.swift):
- * - a pair the pool lists (`listed`) in an epoch somebody read here has weight
- *   in, unless its source shows no seller reward for it (the pull would only
+ * - a pair the pool lists (`listed`) that somebody read here has weight in
+ *   (`weighted`, `epochKey`s), unless its source shows no seller reward for it (the pull would only
  *   spend gas).
  * - a pull that credits the wallet outright: when it takes the operator fee,
  *   every listed pair and every finished epoch of each emissions contract the
@@ -277,24 +278,23 @@ async function outrightRoles(ctx: AntsContext, pool: string, at: ReadAt): Promis
  * once, in one batched read across sources.
  */
 async function pullablePairs(
-  ctx: AntsContext, pool: string, listed: ColonyEmissionsPull[], weighted: Set<number>, scanned: ColonyEmissionsPull[], roles: OutrightRoles, at: ReadAt,
+  ctx: AntsContext, pool: string, listed: ColonyEmissionsPull[], weighted: Set<string>, scanned: ColonyEmissionsPull[], roles: OutrightRoles, at: ReadAt,
 ): Promise<ColonyEmissionsPull[]> {
-  const earned = listed.filter((pull) => weighted.has(pull.epoch));
+  const earned = listed.filter((pull) => weighted.has(epochKey(pull)));
   const outright = dedupePulls([...(roles.fee ? listed : []), ...(roles.fee || roles.remainder ? scanned : [])]);
   const candidates = dedupePulls([...earned, ...outright]);
   const pending = await multicallRead(ctx.provider(), candidates.map(({ source, epoch }) => ({
     target: source, iface: EMISSIONS_READS, method: 'pendingEmissions', args: [pool, [epoch]],
   })), readOptions(at));
-  const key = (pull: ColonyEmissionsPull) => `${pull.source}:${pull.epoch}`;
   const rewards = new Map<string, bigint>();
   candidates.forEach((pull, index) => {
     const seller: unknown = pending[index]?.[0];
-    if (typeof seller === 'bigint') rewards.set(key(pull), seller);
+    if (typeof seller === 'bigint') rewards.set(epochKey(pull), seller);
   });
-  const worthPulling = (pull: ColonyEmissionsPull): boolean => (rewards.get(key(pull)) ?? 1n) > 0n;
+  const worthPulling = (pull: ColonyEmissionsPull): boolean => (rewards.get(epochKey(pull)) ?? 1n) > 0n;
   let credited = outright.filter(worthPulling);
   if (!roles.fee) {
-    const totals = await readEach(ctx, pool, 'epochTotalWeight', credited.map((pull) => [pull.epoch]), at);
+    const totals = await readEach(ctx, pool, 'epochTotalWeight', credited.map((pull) => [pull.source, pull.epoch]), at);
     credited = credited.filter((_, index) => totals[index] === 0n);
   }
   return dedupePulls([...earned.filter(worthPulling), ...credited]);
@@ -330,26 +330,6 @@ export async function claimColonyPool(ctx: AntsContext, request: ColonyPoolClaim
   return { hashes };
 }
 
-/**
- * Pull the pool's emissions for `source`'s `epochs`, from exactly that emissions contract: by name
- * once the pool settled under it (`claimEpochEmissionsFrom`), else (only ever the registry's
- * current one, which the pool has not recorded yet) with `claimEpochEmissions`, after checking the
- * registry still names it, so a pull planned for one contract never runs against another.
- */
-async function pullEmissions(
-  ctx: AntsContext,
-  pool: ReturnType<AntsContext['colonyPool']>,
-  signer: ReturnType<AntsContext['requireSigner']>,
-  source: string,
-  recorded: Set<string>,
-  epochs: number[],
-): Promise<string> {
-  if (recorded.has(source)) return pool.claimEpochEmissionsFrom(signer, source, epochs);
-  const now = (await ctx.registry().emissions()).toLowerCase();
-  if (now !== source) throw new Error(`the registry now names emissions contract ${now}, not ${source}; claim again to read what it holds`);
-  return pool.claimEpochEmissions(signer, epochs);
-}
-
 /** The block `hash` confirmed in, read back with retries (an endpoint can lag the one that confirmed it). */
 async function receiptBlock(ctx: AntsContext, hash: string): Promise<number> {
   const { value, error } = await readUntil(() => ctx.provider().getTransactionReceipt(hash), (receipt) => receipt !== null);
@@ -372,13 +352,14 @@ async function claimAnts(
   let view = await readColonyAnts(ctx, address, stack);
   if (view.pulls.length > 0) {
     // The pool holds no ANTS for an epoch until someone pulls its emissions (anyone may; repeats are no-ops),
-    // from each emissions contract that holds them. A pull can fail on-chain (e.g. the seller reward is still
+    // from each emissions contract that holds them, named in the call (claimEpochEmissions refuses one the
+    // pool never settled under that the registry doesn't name either). A pull can fail on-chain (e.g. the seller reward is still
     // locked); the funded epochs are claimed anyway. A wallet step the user stopped ends the claim instead.
     let lastPull: string | null = null;
     for (const [source, sourceEpochs] of epochsBySource(view.pulls)) {
       for (const batch of epochBatches(sourceEpochs)) {
         try {
-          const hash = await pullEmissions(ctx, pool, signer, source, view.recorded, batch);
+          const hash = await pool.claimEpochEmissions(signer, source, batch);
           hashes.push(hash);
           lastPull = hash;
           await report(source === stack.registryPointers.emissions.toLowerCase()
@@ -407,17 +388,22 @@ async function claimAnts(
     }
     return false;
   }
-  for (const batch of epochBatches(view.antsEpochs)) {
-    const hash = await pool.claimAnts(signer, batch);
-    hashes.push(hash);
-    await report('ANTS claimed from the colony pool', hash);
+  // One claim per emissions contract (and MAX_EPOCHS_PER_CLAIM epochs): the pool keys ANTS by both.
+  for (const [source, epochs] of epochsBySource(view.antsEpochs)) {
+    for (const batch of epochBatches(epochs)) {
+      const hash = await pool.claimAnts(signer, source, batch);
+      hashes.push(hash);
+      await report('ANTS claimed from the colony pool', hash);
+    }
   }
   // Each linked Mac's own older ANTS: the pool pays them only to its payout, this wallet.
   for (const linked of view.workerAnts ?? []) {
-    for (const batch of epochBatches(linked.antsEpochs)) {
-      const hash = await pool.claimAntsFor(signer, linked.worker, batch);
-      hashes.push(hash);
-      await report(`ANTS a linked Mac (${linked.worker.slice(0, 10)}…) earned before its link claimed to this wallet`, hash);
+    for (const [source, epochs] of epochsBySource(linked.antsEpochs)) {
+      for (const batch of epochBatches(epochs)) {
+        const hash = await pool.claimAntsFor(signer, linked.worker, source, batch);
+        hashes.push(hash);
+        await report(`ANTS a linked Mac (${linked.worker.slice(0, 10)}…) earned before its link claimed to this wallet`, hash);
+      }
     }
   }
   if (view.outrightAnts !== undefined) {
@@ -429,7 +415,7 @@ async function claimAnts(
 }
 
 /** The epochs of `pulls` per emissions contract (lowercase), in order. */
-function epochsBySource(pulls: ColonyEmissionsPull[]): Map<string, number[]> {
+function epochsBySource(pulls: ColonyEpoch[]): Map<string, number[]> {
   const bySource = new Map<string, number[]>();
   for (const { source, epoch } of pulls) {
     const key = source.toLowerCase();

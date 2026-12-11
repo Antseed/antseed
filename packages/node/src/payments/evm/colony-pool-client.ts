@@ -147,9 +147,10 @@ export class ColonyPoolClient extends BaseEvmClient {
     return this.read().getFunction('usdcBalance')(account);
   }
 
-  async pendingAnts(account: string, epochs: number[]): Promise<bigint> {
+  /** ANTS `account` can claim now for funded `epochs` of the emissions contract `emissions`. */
+  async pendingAnts(account: string, emissions: string, epochs: number[]): Promise<bigint> {
     if (epochs.length === 0) return 0n;
-    return this.read().getFunction('pendingAnts')(account, epochs);
+    return this.read().getFunction('pendingAnts')(account, emissions, epochs);
   }
 
   /**
@@ -172,13 +173,14 @@ export class ColonyPoolClient extends BaseEvmClient {
     return { gross, net };
   }
 
-  async epochAnts(epoch: number): Promise<bigint> {
-    return this.read().getFunction('epochAnts')(epoch);
+  /** The ANTS the pool pulled for `epoch` of `emissions` that its workers share by weight. */
+  async epochAnts(emissions: string, epoch: number): Promise<bigint> {
+    return this.read().getFunction('epochAnts')(emissions, epoch);
   }
 
-  /** The account's credited weight in `epoch` (its share of that epoch's ANTS). */
-  async epochWeight(epoch: number, account: string): Promise<bigint> {
-    return this.read().getFunction('epochWeight')(epoch, account);
+  /** The account's credited weight in `epoch` of `emissions` (its share of that epoch's ANTS). */
+  async epochWeight(emissions: string, epoch: number, account: string): Promise<bigint> {
+    return this.read().getFunction('epochWeight')(emissions, epoch, account);
   }
 
   /**
@@ -267,27 +269,25 @@ export class ColonyPoolClient extends BaseEvmClient {
     return this._execWrite(signer, COLONY_POOL_ABI, 'claimUsdc');
   }
 
-  /** Pull the pool's seller emissions for finished epochs into the contract (anyone may call). */
-  async claimEpochEmissions(signer: AbstractSigner, epochs: number[]): Promise<string> {
-    return this._execWrite(signer, COLONY_POOL_ABI, 'claimEpochEmissions', epochs);
-  }
-
   /**
-   * `claimEpochEmissions` from `emissions`, an emissions contract the registry
-   * named while the pool settled and may since have replaced (the pool's
-   * `emissionsSource`; `unpulledEpochAt` lists what it still has to pull).
+   * Pull the pool's seller emissions for finished `epochs` of `emissions` into
+   * the contract (anyone may call). `emissions` is the registry's current
+   * emissions contract or one the pool settled under and the registry may
+   * since have replaced (`emissionsSource`; `unpulledEpochAt` lists what it
+   * still has to pull); any other reverts `UnknownEmissionsSource`.
    */
-  async claimEpochEmissionsFrom(signer: AbstractSigner, emissions: string, epochs: number[]): Promise<string> {
-    return this._execWrite(signer, COLONY_POOL_ABI, 'claimEpochEmissionsFrom', emissions, epochs);
+  async claimEpochEmissions(signer: AbstractSigner, emissions: string, epochs: number[]): Promise<string> {
+    return this._execWrite(signer, COLONY_POOL_ABI, 'claimEpochEmissions', emissions, epochs);
   }
 
-  async claimAnts(signer: AbstractSigner, epochs: number[]): Promise<string> {
-    return this._execWrite(signer, COLONY_POOL_ABI, 'claimAnts', epochs);
+  /** Claim the signer's ANTS share of funded `epochs` of `emissions`. */
+  async claimAnts(signer: AbstractSigner, emissions: string, epochs: number[]): Promise<string> {
+    return this._execWrite(signer, COLONY_POOL_ABI, 'claimAnts', emissions, epochs);
   }
 
-  /** Pay a linked worker's own ANTS for `epochs` (older than its link moved) to its payout wallet (anyone may call). */
-  async claimAntsFor(signer: AbstractSigner, worker: string, epochs: number[]): Promise<string> {
-    return this._execWrite(signer, COLONY_POOL_ABI, 'claimAntsFor', worker, epochs);
+  /** Pay a linked worker's own ANTS for `epochs` of `emissions` (outside what its link moved) to its payout wallet (anyone may call). */
+  async claimAntsFor(signer: AbstractSigner, worker: string, emissions: string, epochs: number[]): Promise<string> {
+    return this._execWrite(signer, COLONY_POOL_ABI, 'claimAntsFor', worker, emissions, epochs);
   }
 
   /** Claim the ANTS the pool owes the signer outright (see `antsOwed`). */

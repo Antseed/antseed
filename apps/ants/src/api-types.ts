@@ -448,14 +448,21 @@ export interface CompoundRequest { includeBuyer?: boolean; epochs: number; targe
 export interface SubmitProofRequest { artifact: unknown; }
 
 /**
- * An epoch's seller emissions a colony pool can pull from `source`: the
- * registry's current emissions contract (claimEpochEmissions), or one it
- * replaced that the pool earned under (claimEpochEmissionsFrom).
+ * One epoch of one emissions contract (`source`, lowercase): a colony pool
+ * keeps ANTS weights, pulled ANTS and claims per pair, since epoch N of one
+ * emissions contract has nothing to do with epoch N of another.
  */
-export interface ColonyEmissionsPull {
+export interface ColonyEpoch {
   source: string;
   epoch: number;
 }
+
+/**
+ * An epoch's seller emissions a colony pool can pull with
+ * claimEpochEmissions(source, epochs): from the registry's current emissions
+ * contract, or one it replaced that the pool earned under.
+ */
+export type ColonyEmissionsPull = ColonyEpoch;
 
 /** What AntseedColonyPool contracts owe this wallet as the payout address of one or more Macs. */
 export interface ColonyPoolsView {
@@ -471,8 +478,8 @@ export interface ColonyPoolsView {
      * USDC in): claiming takes it with claimOwedAnts.
      */
     outrightAnts?: string;
-    /** Finished epochs with ANTS owed. */
-    antsEpochs: number[];
+    /** Finished epochs with ANTS owed, each with its emissions contract (claimAnts(source, epochs)). */
+    antsEpochs: ColonyEpoch[];
     /**
      * Finished epochs whose emissions the pool hasn't pulled yet and whose pull
      * brings this wallet ANTS, with the emissions contract each is pulled from:
@@ -483,10 +490,10 @@ export interface ColonyPoolsView {
     pulls: ColonyEmissionsPull[];
     /**
      * Macs linked to this wallet from this dashboard whose own ANTS (epochs
-     * older than the link moved) are still theirs: claiming sends them here
-     * with claimAntsFor. Counted in `antsOwed`.
+     * outside what the link moved) are still theirs: claiming sends them here
+     * with claimAntsFor(worker, source, epochs). Counted in `antsOwed`.
      */
-    workerAnts?: Array<{ worker: string; antsOwed: string; antsEpochs: number[] }>;
+    workerAnts?: Array<{ worker: string; antsOwed: string; antsEpochs: ColonyEpoch[] }>;
     /** Why this pool could not be read; its amounts are then zero and must not be claimed. */
     error?: string;
     /**
