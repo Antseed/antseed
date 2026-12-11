@@ -19,7 +19,7 @@ import { spawn, spawnSync } from 'node:child_process';
 import { createWriteStream, writeFileSync } from 'node:fs';
 import { mkdir, mkdtemp, readFile, rm } from 'node:fs/promises';
 import { createServer } from 'node:http';
-import { tmpdir } from 'node:os';
+import { networkInterfaces, tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { setTimeout as sleep } from 'node:timers/promises';
 import { fileURLToPath } from 'node:url';
@@ -70,10 +70,27 @@ function logTo(name, line) {
   if (!streams.has(name)) streams.set(name, createWriteStream(join(logDir, `${name}.log`), { flags: 'w' }));
   streams.get(name).write(`${stamp()} ${line}\n`);
 }
+/**
+ * Aborted when shutdown begins (the demo's end, Ctrl+C or SIGTERM): pauses and polling stop, and a
+ * resource that finishes starting after it is closed at once instead of outliving the demo.
+ */
+const stopping = new AbortController();
+const cleanup = [];
+/** Registers `close` for shutdown; once shutdown has begun, closes the resource now and stops startup. */
+async function own(close) {
+  if (stopping.signal.aborted) {
+    await Promise.resolve().then(close).catch(() => {});
+    throw stopping.signal.reason;
+  }
+  cleanup.push(close);
+}
+const pause = (ms) => sleep(ms, undefined, { signal: stopping.signal });
+
 const C = { dim: '\x1b[2m', bold: '\x1b[1m', green: '\x1b[32m', cyan: '\x1b[36m', yellow: '\x1b[33m', magenta: '\x1b[35m', reset: '\x1b[0m' };
 async function step(title) {
+  stopping.signal.throwIfAborted();
   console.log(`\n${C.bold}${C.cyan}▸ ${title}${C.reset}`);
-  await sleep(PAUSE_MS);
+  await pause(PAUSE_MS);
 }
 const say = (line) => console.log(`  ${line}`);
 const short = (text, n = 72) => (text.length > n ? `${text.slice(0, n)}…` : text);
@@ -88,11 +105,19 @@ function run(command, args, cwd) {
 async function waitFor(fn, label, timeoutMs = 30_000, intervalMs = 250) {
   const deadline = Date.now() + timeoutMs;
   for (;;) {
+    stopping.signal.throwIfAborted();
     const value = await fn().catch(() => null);
     if (value) return value;
     if (Date.now() > deadline) throw new Error(`timed out waiting for ${label}`);
-    await sleep(intervalMs);
+    await pause(intervalMs);
   }
+}
+
+/** The address a Mac running Antseed Colony reaches this machine's chain and pool on. */
+function reachableHost() {
+  if (BIND !== '0.0.0.0') return BIND;
+  const lan = Object.values(networkInterfaces()).flat().find((net) => net && net.family === 'IPv4' && !net.internal);
+  return lan?.address ?? '127.0.0.1';
 }
 
 /** A logging pass-through in front of Ollama: shows what each worker's local model receives. */
@@ -150,7 +175,7 @@ async function startVideoDashboards({ provider, A, poolAddress, sellerDir, selle
   await provider.send('anvil_setBalance', [owner.address, '0xDE0B6B3A7640000']);
   writeFileSync(join(logDir, 'mac-owner.txt'), owner.address);
   const antsDir = await mkdtemp(join(tmpdir(), 'pool-ants-'));
-  cleanup.push(() => rm(antsDir, { recursive: true, force: true }));
+  await own(() => rm(antsDir, { recursive: true, force: true }));
   const chain = {
     chainId: 'base-local', evmChainId: CHAIN_ID, rpcUrl: RPC_URL, fallbackRpcUrls: [],
     registryContractAddress: A.registry, depositsContractAddress: A.deposits, channelsContractAddress: A.channels, usdcContractAddress: A.usdc,
@@ -160,7 +185,7 @@ async function startVideoDashboards({ provider, A, poolAddress, sellerDir, selle
   // Local signing stands in for the browser wallet's approval.
   const ants = await createAntsServer({ port: 3133, dataDir: antsDir, browserWallet: false, signer: owner, address: owner.address, chain, selectRpc: false });
   await ants.listen();
-  cleanup.push(() => ants.close());
+  await own(() => ants.close());
   writeFileSync(join(logDir, 'ants-url'), ants.url);
 
   // The seller dashboard reads the seller's data dir: daemon state, metering and the pool ledger.
@@ -170,18 +195,17 @@ async function startVideoDashboards({ provider, A, poolAddress, sellerDir, selle
   }));
   writeState();
   const stateTimer = setInterval(writeState, 2000);
-  cleanup.push(() => clearInterval(stateTimer));
+  await own(() => clearInterval(stateTimer));
   writeFileSync(join(sellerDir, 'config.json'), JSON.stringify({ identity: { displayName: 'Demo Mac pool' } }));
   const seller = await startSellerDashboard({
     dataDir: sellerDir, configPath: join(sellerDir, 'config.json'), version: cliVersion, port: 3134,
     network: async () => ({ rows: [], source: 'demo' }), explorerUrl: async () => null,
   });
-  cleanup.push(() => seller.close());
+  await own(() => seller.close());
   writeFileSync(join(logDir, 'seller-url'), seller.url);
   return owner;
 }
 
-const cleanup = [];
 async function main() {
   console.log(`${C.bold}Antseed colony pool — end-to-end demo${C.reset}`);
   console.log(`${C.dim}logs: ${logDir}${C.reset}`);
@@ -195,7 +219,7 @@ async function main() {
   }
   const anvil = spawn('anvil', ['--host', BIND, '--port', '8545', '--chain-id', String(CHAIN_ID)], { stdio: ['ignore', 'pipe', 'pipe'] });
   // Awaited, so the next run finds the RPC port free.
-  cleanup.push(() => anvil.exitCode !== null || anvil.signalCode !== null ? undefined : new Promise((resolve) => {
+  await own(() => anvil.exitCode !== null || anvil.signalCode !== null ? undefined : new Promise((resolve) => {
     anvil.once('exit', resolve);
     anvil.kill('SIGTERM');
     setTimeout(() => { anvil.kill('SIGKILL'); resolve(); }, 3000).unref();
@@ -229,12 +253,12 @@ async function main() {
 
   // ── identities ──
   const sellerDir = await mkdtemp(join(tmpdir(), 'pool-seller-'));
-  cleanup.push(() => rm(sellerDir, { recursive: true, force: true }));
+  await own(() => rm(sellerDir, { recursive: true, force: true }));
   const sellerIdentity = await loadOrCreateIdentity(sellerDir);
   const operator = sellerIdentity.wallet.address;
   for (const buyer of BUYERS) {
     buyer.dir = await mkdtemp(join(tmpdir(), `pool-buyer-${buyer.name}-`));
-    cleanup.push(() => rm(buyer.dir, { recursive: true, force: true }));
+    await own(() => rm(buyer.dir, { recursive: true, force: true }));
     buyer.identity = await loadOrCreateIdentity(buyer.dir);
     buyer.address = buyer.identity.wallet.address;
   }
@@ -287,7 +311,7 @@ async function main() {
   await step('Start the seller node with the colony-pool provider');
   const bootstrap = new DHTNode({ peerId: toPeerId('0'.repeat(40)), port: 0, bootstrapNodes: [], reannounceIntervalMs: 60_000, operationTimeoutMs: 5_000 });
   await bootstrap.start();
-  cleanup.push(() => bootstrap.stop());
+  await own(() => bootstrap.stop());
   const bootstrapNodes = [{ host: '127.0.0.1', port: bootstrap.getPort() }];
   const payments = (channelsAddress) => ({
     // minSettleDelta 0: the demo's channels carry cents, below the default settlement minimum.
@@ -341,14 +365,14 @@ async function main() {
     };
   }
   await colonyPool.start();
-  cleanup.push(() => colonyPool.stop());
+  await own(() => colonyPool.stop());
   const sellerNode = new AntseedNode({
     role: 'seller', dataDir: sellerDir, identity: sellerIdentity, dhtPort: 0, signalingPort: 0, bootstrapNodes, noOfficialBootstrap: true, allowPrivateIPs: true,
     sellerContract: { sellerContract: poolAddress }, payments: payments(poolAddress),
   });
   sellerNode.registerProvider(poolProvider);
   await sellerNode.start();
-  cleanup.push(() => sellerNode.stop());
+  await own(() => sellerNode.stop());
   logTo('pool', `seller node ${sellerNode.peerId} up; workers connect to ws://127.0.0.1:${POOL_PORT}`);
   let macOwner = null;
   if (VIDEO) macOwner = await startVideoDashboards({ provider, A, poolAddress, sellerDir, sellerNode });
@@ -361,7 +385,7 @@ async function main() {
   const workers = [];
   for (const name of ['worker-a', 'worker-b'].slice(0, LOCAL_WORKERS)) {
     const tap = await startModelTap(name);
-    cleanup.push(() => tap.close());
+    await own(() => tap.close());
     const wallet = Wallet.createRandom();
     const worker = new PoolWorker({
       poolUrl: `ws://127.0.0.1:${POOL_PORT}`,
@@ -386,12 +410,19 @@ async function main() {
       log: (line) => logTo(name, line),
     });
     worker.start();
-    cleanup.push(() => worker.stop());
+    await own(() => worker.stop());
     workers.push({ name, wallet, worker });
     logTo(name, `worker address (payout) ${wallet.address}`);
     say(`${name}: ${wallet.address}`);
   }
-  if (EXPECT_WORKERS > LOCAL_WORKERS) say(`waiting for the Mac app to join ws://<this Mac>:${POOL_PORT}…`);
+  if (EXPECT_WORKERS > LOCAL_WORKERS) {
+    // The join screen takes only wss:// beyond loopback, so a Mac on the LAN joins through --pool, and
+    // checks channels on this demo's chain (--rpc, --channels) rather than Base.
+    const host = reachableHost();
+    say(`waiting for the Mac app to join. On that Mac, run:`);
+    say(`  ${C.bold}open -a "Antseed Colony" --args --pool ws://${host}:${POOL_PORT} --rpc http://${host}:8545 --channels ${A.channels}${C.reset}`);
+    if (host === '127.0.0.1') say(`${C.dim}(a Mac on the LAN also needs DEMO_BIND=0.0.0.0 here)${C.reset}`);
+  }
   await waitFor(async () => poolProvider.services.includes(SERVICE) && colonyPool.workerSummaries().filter((w) => w.services.length).length >= EXPECT_WORKERS, 'workers verified', Number(process.env.DEMO_WORKER_WAIT_MS ?? 300_000), 500);
   for (const summary of colonyPool.workerSummaries()) {
     if (workers.some((w) => w.wallet.address.toLowerCase() === summary.address)) continue;
@@ -441,7 +472,7 @@ async function main() {
     await step(`Buyer ${buyer.name} discovers the seller on the DHT and gets its top-ranked Macs assigned`);
     buyer.node = new AntseedNode({ role: 'buyer', dataDir: buyer.dir, identity: buyer.identity, dhtPort: 0, bootstrapNodes, noOfficialBootstrap: true, allowPrivateIPs: true, payments: payments(A.channels) });
     await buyer.node.start();
-    cleanup.push(() => buyer.node.stop());
+    await own(() => buyer.node.stop());
     buyer.peer = await waitFor(async () => {
       await sellerNode._announcer?.announce?.().catch(() => undefined);
       const peers = await buyer.node.discoverPeers(SERVICE);
@@ -458,9 +489,13 @@ async function main() {
       };
       console.log(`\n  ${C.bold}${buyer.name}:${C.reset} ${prompt}`);
       process.stdout.write(`  ${C.bold}${C.green}model:${C.reset} `);
+      // Every prompt must get a complete answer: a failed one ends the demo rather than settle earlier payments.
+      const failed = (why) => new Error(`${buyer.name}'s request ${i + 1} failed: ${why}`);
       if (stream) {
         let buffered = '';
-        await buyer.node.sendRequestStream(buyer.peer, request, {
+        let text = '';
+        let finished = false;
+        const response = await buyer.node.sendRequestStream(buyer.peer, request, {
           onResponseChunk: (chunk) => {
             buffered += new TextDecoder().decode(chunk.data);
             const events = buffered.split('\n\n');
@@ -468,18 +503,29 @@ async function main() {
             for (const event of events) {
               const data = event.replace(/^data: /, '');
               if (!data.startsWith('{')) continue;
-              const delta = JSON.parse(data).choices?.[0]?.delta?.content;
-              if (delta) process.stdout.write(delta.replace(/\n/g, ' '));
+              const choice = JSON.parse(data).choices?.[0];
+              if (choice?.finish_reason) finished = true;
+              const delta = choice?.delta?.content;
+              if (delta) {
+                text += delta;
+                process.stdout.write(delta.replace(/\n/g, ' '));
+              }
             }
           },
         });
+        if (response.statusCode !== 200) throw failed(`HTTP ${response.statusCode} ${short(new TextDecoder().decode(response.body), 200)}`);
+        if (!finished || !text.trim()) throw failed('the stream ended without a complete answer');
         console.log(`  ${C.dim}(streamed, decrypted by the buyer)${C.reset}`);
       } else {
         const response = await buyer.node.sendRequest(buyer.peer, request);
-        const text = JSON.parse(new TextDecoder().decode(response.body)).choices?.[0]?.message?.content ?? `(HTTP ${response.statusCode})`;
+        const body = new TextDecoder().decode(response.body);
+        if (response.statusCode !== 200) throw failed(`HTTP ${response.statusCode} ${short(body, 200)}`);
+        const choice = JSON.parse(body).choices?.[0];
+        const text = choice?.message?.content ?? '';
+        if (!choice?.finish_reason || !text.trim()) throw failed('the answer is incomplete');
         console.log(`${text.replace(/\s+/g, ' ').trim()}  ${C.dim}(decrypted by the buyer)${C.reset}`);
       }
-      await sleep(PAUSE_MS / 2);
+      await pause(PAUSE_MS / 2);
     }
     buyer.channelId = buyer.node.buyerPaymentManager.getActiveSession(sellerNode.peerId).sessionId;
   }
@@ -488,10 +534,15 @@ async function main() {
   await step('What each buyer signed: per-worker totals inside its SpendingAuth metadata');
   for (const buyer of BUYERS) {
     const latest = await waitFor(async () => sellerNode._sellerPaymentManager?._latestAuth?.get?.(buyer.channelId) ?? null, 'latest auth', 10_000);
-    buyer.signed = latest.cumulativeAmount;
+    buyer.signed = BigInt(latest.cumulativeAmount);
+    buyer.attributed = decodeWorkerTail(latest.metadata) ?? [];
     say(`${buyer.name.padEnd(5)} channel ${buyer.channelId.slice(0, 14)}…  signed ${usdc(latest.cumulativeAmount)}`);
-    for (const entry of decodeWorkerTail(latest.metadata) ?? []) {
+    for (const entry of buyer.attributed) {
       say(`      ↳ ${nameOf(entry.worker).padEnd(9)} ${entry.worker}  ${usdc(entry.cumulativeAmount)}`);
+    }
+    // A zero authorization would settle "exactly" and prove nothing: the buyer must have paid workers.
+    if (buyer.signed === 0n || !buyer.attributed.some((entry) => BigInt(entry.cumulativeAmount) > 0n)) {
+      throw new Error(`${buyer.name} signed no payment to any worker (${usdc(buyer.signed)} in total)`);
     }
   }
 
@@ -529,6 +580,21 @@ async function main() {
   say(`operator fee (10%)      ${usdc(operatorFee)} → operator wallet`);
   const payee = (w) => w.owner?.address ?? w.wallet.address;
   for (const w of workers) say(`${w.name.padEnd(9)} credited ${C.green}${usdc(creditOf(payee(w)))}${C.reset}${w.owner ? `  ${C.dim}→ owner wallet${C.reset}` : ''}`);
+  // Each worker the buyers paid must be credited on-chain what they signed for it, at its payout wallet.
+  for (const buyer of BUYERS) {
+    for (const entry of buyer.attributed) {
+      const { credited: onChain } = await pool.workerCredit(buyer.channelId, entry.worker);
+      if (onChain < BigInt(entry.cumulativeAmount)) {
+        throw new Error(`the pool credited ${nameOf(entry.worker)} ${usdc(onChain)} of the ${usdc(entry.cumulativeAmount)} ${buyer.name} signed for it`);
+      }
+    }
+  }
+  const paidWorkers = new Set(BUYERS.flatMap((b) => b.attributed.filter((e) => BigInt(e.cumulativeAmount) > 0n).map((e) => e.worker.toLowerCase())));
+  for (const w of workers) {
+    if (paidWorkers.has(w.wallet.address.toLowerCase()) && creditOf(payee(w)) === 0n) {
+      throw new Error(`${w.name} was paid by buyers but its payout ${payee(w)} received no USDC credit`);
+    }
+  }
   const remainder = creditOf(operator);
   if (remainder > 0n) say(`remainder credited ${usdc(remainder)} (rounding)`);
   if (held > 0n) say(`held for later tails  ${usdc(held)} (unattributed; the remainder's once the channels close)`);
@@ -554,23 +620,30 @@ async function main() {
       continue;
     }
     const before = await usdcToken.balanceOf(w.owner.address);
-    if ((await poolClient.usdcBalance(w.owner.address)) > 0n) {
+    const owed = await poolClient.usdcBalance(w.owner.address);
+    if (owed > 0n) {
       const hash = await poolClient.claimUsdc(w.owner);
       logTo('chain', `claimUsdc by ${w.name} owner (tx ${hash.slice(0, 12)}…)`);
+    } else if (paidWorkers.has(w.wallet.address.toLowerCase())) {
+      throw new Error(`${w.name}'s owner has nothing to claim, though buyers paid that worker`);
     }
     const after = await usdcToken.balanceOf(w.owner.address);
+    if (after - before !== owed || (await poolClient.usdcBalance(w.owner.address)) !== 0n) {
+      throw new Error(`${w.name}'s owner claimed ${usdc(after - before)} of the ${usdc(owed)} the pool owed`);
+    }
     say(`${w.name.padEnd(9)} owner wallet USDC ${usdc(before)} → ${C.green}${usdc(after)}${C.reset}`);
     logTo(w.name, `${C.green}owner claimed ${usdc(after - before)} USDC from the pool contract${C.reset}`);
   }
 
   console.log(`\n${C.bold}${C.green}✓ Done:${C.reset} encrypted requests, buyer-signed attribution, payout links, on-chain split, owner claims.`);
-  await sleep(Number(process.env.DEMO_HOLD_MS ?? 3000));
+  await pause(Number(process.env.DEMO_HOLD_MS ?? 3000));
 }
 
 /** Stop everything the demo started, once: on its end, and on Ctrl+C or a supervisor's SIGTERM. */
 let shuttingDown = null;
 function shutdown(code) {
   if (process.exitCode === undefined || code !== 0) process.exitCode = code;
+  stopping.abort(new Error('the demo is stopping'));
   shuttingDown ??= (async () => {
     for (const fn of cleanup.reverse()) await Promise.resolve().then(fn).catch(() => {});
     for (const s of streams.values()) s.end();
@@ -587,6 +660,8 @@ for (const signal of ['SIGINT', 'SIGTERM']) {
 
 main()
   .then(() => shutdown(0), (err) => {
+    // A signal stopped startup: shutdown is already under way with its own exit code.
+    if (stopping.signal.aborted && shuttingDown) return shuttingDown;
     console.error(`\n${C.yellow}demo failed:${C.reset}`, err instanceof Error ? err.stack : err);
     return shutdown(1);
   });
