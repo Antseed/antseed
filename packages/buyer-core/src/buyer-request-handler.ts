@@ -234,7 +234,7 @@ export class BuyerRequestHandler {
 
     // Track which service the buyer requested so auth validation uses buyer's own pricing.
     const requestProtocol = options?.controlPlane ? null : detectRequestServiceApiProtocol(req);
-    const { requestedService, billingRoute, videoRoute, freeByPrice } = resolveRequestBilling(peer, req, options?.controlPlane === true);
+    const { requestedService, routedService, billingRoute, videoRoute, freeByPrice } = resolveRequestBilling(peer, req, options?.controlPlane === true);
     // Set when a video create is priced; reported on its accepted response so the caller can reserve it until delivery.
     let videoPriceUsdc: bigint | undefined;
     const adaptPeerResponse = (response: SerializedHttpResponse): SerializedHttpResponse => {
@@ -244,9 +244,6 @@ export class BuyerRequestHandler {
       return { ...adapted, headers: { ...headers, [VIDEO_PRICE_HEADER]: videoPriceUsdc.toString() } };
     };
     const explicitProvider = extractRequestedProvider(req);
-    // The seller trims the model name, so the route is resolved trimmed too (resolveRequestBilling):
-    // otherwise a padded pool-only model falls back to another provider and is sent in the clear.
-    const routedService = requestedService?.trim() || requestedService;
     // Name the provider the request is billed under, so the seller serves it
     // through the same upstream instead of choosing one by itself. This also
     // replaces a provider the peer does not announce (see selectProviderForService).
@@ -344,7 +341,10 @@ export class BuyerRequestHandler {
     // Workers were chosen (and reserved) for this request, though sealing it may still fail.
     let reserved = false;
     let wireResponse: SerializedHttpResponse | null = null;
-    const sealForAttempt = async (): Promise<void> => {
+    // Workers the latest attempt was encrypted for: a retry (after a payment, say) stays with them.
+    let sealedFor: readonly string[] | null = null;
+    /** Seal the request for this attempt; only with `newWorkers` (a handback or a failover) may it go to workers it was not sealed for. */
+    const sealForAttempt = async (newWorkers: boolean): Promise<void> => {
       if (!workerE2E || !workerService) return;
       const bpm = this._deps.negotiator?.bpm;
       const channelId = bpm?.getActiveSession(peer.peerId)?.sessionId ?? null;
@@ -374,7 +374,13 @@ export class BuyerRequestHandler {
         // Assigned by the pool the request goes to.
         headers: { 'content-type': 'application/json', ...(provider ? { 'x-antseed-provider': provider } : {}) },
         body,
-      }, undefined, { controlPlane: true, ...(options?.signal ? { signal: options.signal } : {}) }), channelId, { payment, chooseRecipients, avoid: handedBack });
+      }, undefined, { controlPlane: true, ...(options?.signal ? { signal: options.signal } : {}) }), channelId, {
+        payment,
+        chooseRecipients,
+        avoid: handedBack,
+        ...(sealedFor && !newWorkers ? { pin: sealedFor } : {}),
+      });
+      sealedFor = sealed.recipients;
       // Without the buyer's consent to reassignment, the pool must not be told it may hand the request back.
       req = workerE2E.reassign
         ? sealed.request
@@ -711,9 +717,9 @@ export class BuyerRequestHandler {
         const verified = session.verified && session.usageConsistent;
         this._deps.negotiator?.bpm?.recordWorkerDelivery(plainReq.requestId, verified ? session.usage : null, session.worker);
       };
-      const attempt = async (): Promise<{ answer: SerializedHttpResponse; session: SealedWorkerRequest | null }> => {
+      const attempt = async (newWorkers = false): Promise<{ answer: SerializedHttpResponse; session: SealedWorkerRequest | null }> => {
         try {
-          await sealForAttempt();
+          await sealForAttempt(newWorkers);
         } catch (error) {
           // Its chosen workers are released even when sealing failed after choosing them.
           if (sealed || reserved) this._deps.negotiator?.bpm?.recordWorkerDelivery(plainReq.requestId, null);
@@ -751,7 +757,7 @@ export class BuyerRequestHandler {
         for (let reassigned = 0; workerE2E?.reassign && session && isWorkerReassign(answer) && reassigned < 2; reassigned++) {
           for (const worker of session.recipients) handedBack.add(worker.toLowerCase());
           delivered(session);
-          ({ answer, session } = await attempt());
+          ({ answer, session } = await attempt(true));
         }
         if (session && isWorkerUnavailable(answer)) {
           // None of the assigned workers could take it (the pool already tried each).
@@ -759,7 +765,7 @@ export class BuyerRequestHandler {
           // Take new ones, once, only if the buyer already lets several workers read a request.
           if (workerE2E!.failover) {
             delivered(session);
-            ({ answer, session } = await attempt());
+            ({ answer, session } = await attempt(true));
           }
         }
         answered = true;
@@ -1353,16 +1359,19 @@ function resolveRequestBilling(
   controlPlane = false,
 ): {
   requestedService: string | undefined;
+  /** The service the request is routed by: the seller trims the model name, so it is trimmed here too. */
+  routedService: string | undefined;
   billingRoute: SelectedBillingRoute | null;
   videoRoute: ReturnType<typeof nativeVideoRoute>;
   freeByPrice: boolean;
 } {
   const requestedService = controlPlane ? undefined : extractRequestedService(peer, request);
+  // Untrimmed, a padded pool-only model would fall back to another provider and be sent in the clear.
   const routedService = requestedService?.trim() || requestedService;
   const billingRoute = routedService ? selectBillingRoute(peer, request, routedService) : null;
   const videoRoute = nativeVideoRoute(request);
   const freeByPrice = requestedService ? isResolvedServiceFree(peer, requestedService, billingRoute) : false;
-  return { requestedService, billingRoute, videoRoute, freeByPrice };
+  return { requestedService, routedService, billingRoute, videoRoute, freeByPrice };
 }
 
 /**

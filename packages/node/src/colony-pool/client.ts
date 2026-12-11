@@ -173,9 +173,17 @@ export class NodeWorkerE2EClient implements WorkerE2EClient {
     const provider = Object.entries(request.headers).find(([name]) => name.toLowerCase() === 'x-antseed-provider')?.[1].trim().toLowerCase() ?? '';
     const key = assignmentKey(peer.peerId, provider, service);
     const held = await this.assignment(peer, provider, service, assign);
+    // A retry stays with the workers its first attempt was encrypted for, whatever the pool assigns since.
+    const pinned = options.pin ? new Set(options.pin.map((w) => w.toLowerCase())) : null;
+    const previous = held.previous && this.now() < held.previous.usableUntil ? held.previous : undefined;
+    if (pinned && ![...held.workers, ...(previous?.workers ?? [])].some((w) => pinned.has(w.worker.toLowerCase()))) {
+      throw new Error('The worker this request was encrypted for is no longer assigned; it is not encrypted for another');
+    }
     // This request's workers: the held ones it was not handed back by, rotated so a buyer's
     // concurrent requests start on different workers, then the first `recipients` the channel can credit.
     const creditable = (assigned: WorkerAssignment[]): WorkerAssignment[] => {
+      if (pinned) assigned = assigned.filter((w) => pinned.has(w.worker.toLowerCase()));
+      if (assigned.length === 0) return [];
       const open = assigned.filter((w) => !options.avoid?.has(w.worker.toLowerCase()));
       const candidates = open.length > 0 ? open : assigned;
       const start = (this.rotation.get(key) ?? 0) % candidates.length;
@@ -185,10 +193,10 @@ export class NodeWorkerE2EClient implements WorkerE2EClient {
       return ordered.filter((w) => chosen.has(w.worker.toLowerCase())).slice(0, this.recipients);
     };
     let workers = creditable(held.workers);
-    if (workers.length === 0 && held.previous && this.now() < held.previous.usableUntil) {
+    if (workers.length === 0 && previous) {
       // A refresh only spreads work: the channel can't credit the new workers, so it stays with the ones it had.
-      workers = creditable(held.previous.workers);
-      if (workers.length > 0) this.keep(key, held, { ...held.previous, assignedAt: this.now() });
+      workers = creditable(previous.workers);
+      if (workers.length > 0 && !pinned) this.keep(key, held, { ...previous, assignedAt: this.now() });
     }
     if (workers.length === 0) {
       // Assigned again next time: the pool may then rank a worker this channel can credit.
@@ -198,8 +206,11 @@ export class NodeWorkerE2EClient implements WorkerE2EClient {
         { code: WORKER_SLOTS_FULL_CODE },
       );
     }
-    this.rotation.set(key, (this.rotation.get(key) ?? 0) + 1);
-    if (this.rotation.size > MAX_CACHED_ASSIGNMENTS) this.rotation.delete(this.rotation.keys().next().value!);
+    // A retry is the same request: the next new one starts on the next worker.
+    if (!pinned) {
+      this.rotation.set(key, (this.rotation.get(key) ?? 0) + 1);
+      if (this.rotation.size > MAX_CACHED_ASSIGNMENTS) this.rotation.delete(this.rotation.keys().next().value!);
+    }
     const payment = options.payment;
     const sealed = await sealRequest({
       body: request.body,

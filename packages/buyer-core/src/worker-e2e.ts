@@ -80,6 +80,13 @@ export interface WorkerSealOptions {
   chooseRecipients?: (assigned: string[], limit: number) => string[];
   /** Workers not to encrypt for: they handed this request back busy (WORKER_REASSIGN_CODE). */
   avoid?: ReadonlySet<string>;
+  /**
+   * Encrypt only for these workers: the ones an earlier attempt of the same
+   * request was encrypted for (a retry after a payment, say). Only a handback
+   * or a failover shows a request to new workers; with none of these still
+   * held, the seal fails before anything is encrypted.
+   */
+  pin?: readonly string[];
 }
 
 export interface WorkerE2EClient {

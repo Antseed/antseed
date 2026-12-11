@@ -67,7 +67,7 @@ function chatRequest(requestId: string, stream = false, model = 'qwen'): Seriali
 }
 
 /** A stand-in for the payment negotiator that records what the handler tells its payment manager. */
-function recordingNegotiator(bpm: Record<string, unknown> = {}) {
+function recordingNegotiator(bpm: Record<string, unknown> = {}, negotiator: Record<string, unknown> = {}) {
   const calls: Array<{ method: string; args: unknown[] }> = [];
   const recorder = (target: Record<string, unknown> = {}) => new Proxy(target, {
     get: (object, prop) => {
@@ -76,7 +76,7 @@ function recordingNegotiator(bpm: Record<string, unknown> = {}) {
       return (...args: unknown[]) => { calls.push({ method: String(prop), args }); return undefined; };
     },
   });
-  return { negotiator: recorder({ bpm: recorder(bpm) }), calls };
+  return { negotiator: recorder({ ...negotiator, bpm: recorder(bpm) }), calls };
 }
 
 /** A pool with workers that really decrypt and encrypt, behind a fake mux. */
@@ -116,12 +116,15 @@ function deviceAttestation(kind: Device, worker: string, attestationKey: string,
 }
 
 
-function fakePool(opts: { payments?: boolean; bpm?: Record<string, unknown>; failSigning?: boolean; now?: () => number; appleCa?: ReturnType<typeof createTestAppleCa>; deviceNotBefore?: Date; workers?: number; recipients?: number; certSeller?: string; unavailableOnce?: boolean; alwaysUnavailable?: boolean; tamper?: 'ciphertext' | 'usage' | 'seller-cost'; attest?: Attest | Attest[]; device?: Device; requireApple?: boolean; streamTamper?: 'no-end' | 'usage' | 'seller-cost' | 'not-sse' | 'padding'; maxStreamBufferBytes?: number; failover?: boolean; forgeAnswer?: boolean; noHook?: boolean; assignFails?: boolean; reassignOnce?: boolean; reassign?: boolean; onAssign?: () => void; dropAttestation?: boolean; policy?: (workers: string[]) => { allowedWorkers?: string[]; allowedTeamIds?: string[] } } = {}) {
+function fakePool(opts: { payments?: boolean; bpm?: Record<string, unknown>; failSigning?: boolean; now?: () => number; appleCa?: ReturnType<typeof createTestAppleCa>; deviceNotBefore?: Date; workers?: number; recipients?: number; certSeller?: string; unavailableOnce?: boolean; alwaysUnavailable?: boolean; tamper?: 'ciphertext' | 'usage' | 'seller-cost'; attest?: Attest | Attest[]; device?: Device; requireApple?: boolean; streamTamper?: 'no-end' | 'usage' | 'seller-cost' | 'not-sse' | 'padding'; maxStreamBufferBytes?: number; failover?: boolean; forgeAnswer?: boolean; noHook?: boolean; assignFails?: boolean; reassignOnce?: boolean; reassign?: boolean; paymentRequiredOnce?: boolean; onPayment?: () => void; onAssign?: () => void; dropAttestation?: boolean; policy?: (workers: string[]) => { allowedWorkers?: string[]; allowedTeamIds?: string[] } } = {}) {
   const workers = Array.from({ length: opts.workers ?? 1 }, () => ({ wallet: Wallet.createRandom(), key: generateWorkerEncryptionKey() }));
   let next = 0;
   let unavailable = opts.unavailableOnce === true;
   let reassign = opts.reassignOnce === true;
+  let paymentRequired = opts.paymentRequiredOnce === true;
   const handedBack: string[][] = [];
+  /** The recipients of every sealed request the pool received, whatever it answered. */
+  const sealedFor: string[][] = [];
   const wire: SerializedHttpRequest[] = [];
   const assigned: string[] = [];
   const encryptedFor: string[][] = [];
@@ -164,6 +167,13 @@ function fakePool(opts: { payments?: boolean; bpm?: Record<string, unknown>; fai
       // An ordinary provider's plaintext answer.
       if (!envelope) {
         respond(onResponse, req.requestId, 200, { choices: [{ message: { content: 'plain answer' } }] });
+        return;
+      }
+      sealedFor.push(envelope.recipients.map((r) => r.worker));
+      if (paymentRequired) {
+        // The seller wants payment before it forwards the request to any worker.
+        paymentRequired = false;
+        respond(onResponse, req.requestId, 402, { error: 'payment_required' });
         return;
       }
       if (reassign) {
@@ -231,7 +241,9 @@ function fakePool(opts: { payments?: boolean; bpm?: Record<string, unknown>; fai
     activeRequestCount: () => 0,
   };
   const buyer = Wallet.createRandom();
-  const payments = opts.payments || opts.bpm ? recordingNegotiator(opts.bpm) : null;
+  const payments = opts.payments || opts.bpm || opts.paymentRequiredOnce
+    ? recordingNegotiator(opts.bpm, opts.paymentRequiredOnce ? { handle402: async () => { opts.onPayment?.(); return { action: 'retry' }; } } : {})
+    : null;
   const handler = new BuyerRequestHandler(opts.maxStreamBufferBytes ? { maxStreamBufferBytes: opts.maxStreamBufferBytes } : {}, {
     localPeerId: buyer.address.slice(2).toLowerCase() as PeerInfo['peerId'],
     negotiator: (payments?.negotiator ?? null) as any,
@@ -254,7 +266,7 @@ function fakePool(opts: { payments?: boolean; bpm?: Record<string, unknown>; fai
   const deliveries = () => (payments?.calls ?? [])
     .filter((call) => call.method === 'recordWorkerAttribution' || call.method === 'recordWorkerDelivery')
     .map((call) => call.method === 'recordWorkerAttribution' ? 'assigned' : call.args[1] === null ? 'failed' : call.args[1]);
-  return { handler, wire, assigned, workers, deliveries, encryptedFor, handedBack, calls: payments?.calls ?? [] };
+  return { handler, wire, assigned, workers, deliveries, encryptedFor, sealedFor, handedBack, calls: payments?.calls ?? [] };
 }
 
 describe('buyer requests to colony pools', () => {
@@ -450,6 +462,28 @@ describe('buyer requests to colony pools', () => {
     expect(pool.encryptedFor[0]).toHaveLength(1);
     expect(pool.encryptedFor[0]).not.toEqual(pool.handedBack[0]);
     expect(pool.assigned).toHaveLength(1);
+  });
+
+  it('retries a request after paying for it encrypted for the same worker, never rotating it to another', async () => {
+    const pool = fakePool({ workers: 2, paymentRequiredOnce: true });
+    const response = await pool.handler.sendRequest(peer, chatRequest('p1'));
+    expect(response.statusCode).toBe(200);
+    const first = pool.workers[0]!.wallet.address;
+    // Only the seller's word says no worker read the first attempt: the retry is readable by the same one.
+    expect(pool.sealedFor).toEqual([[first], [first]]);
+    // The next request still rotates to the other held worker.
+    await pool.handler.sendRequest(peer, chatRequest('p2'));
+    expect(pool.sealedFor.at(-1)).toEqual([pool.workers[1]!.wallet.address]);
+  });
+
+  it('keeps a paid retry with its worker after the pool assigns others meanwhile', async () => {
+    let clock = Math.floor(Date.now() / 1000);
+    // The payment takes long enough for the buyer to ask the pool again, which now ranks other workers first.
+    const pool = fakePool({ workers: 4, now: () => clock, paymentRequiredOnce: true, onPayment: () => { clock += ASSIGNMENT_REFRESH_S; } });
+    expect((await pool.handler.sendRequest(peer, chatRequest('p3'))).statusCode).toBe(200);
+    expect(pool.assigned).toHaveLength(2);
+    const first = pool.workers[0]!.wallet.address;
+    expect(pool.sealedFor).toEqual([[first], [first]]);
   });
 
   it('refuses a worker key certified for a different seller', async () => {
