@@ -275,6 +275,21 @@ final class WorkerPaymentTests: XCTestCase {
         XCTAssertNotNil(ledger.admit(channel: channel, attributed: redeemable, cumulative: 1_000))
     }
 
+    func testComputesRedeemableCreditFromTheSameVectorsAsTheNodeWorker() {
+        // (attributed, cumulative, settled, credited, held, redeemable): worker-payment.test.ts has the same table.
+        let vectors: [(UInt64, UInt64, UInt64, UInt64, UInt64, UInt64)] = [
+            (18000, 10001, 10000, 0, 20000, 18000),
+            (18000, 10001, 10000, 0, 0, 1),
+            (18000, 1000, 1000, 0, 9000, 9000),
+            (18000, 900, 1000, 5000, 20000, 5000),
+            (18000, 1100, 1000, 5000, 2000, 7100),
+            (3000, 2000, 1000, 1000, 0, 2000),
+        ]
+        for (attributed, cumulative, settled, credited, held, redeemable) in vectors {
+            XCTAssertEqual(WorkerPayment.redeemable(attributed: attributed, cumulative: cumulative, settled: settled, credited: credited, held: held), redeemable)
+        }
+    }
+
     func testCountsAPaymentTheChannelSettledPastOnlyAsFarAsThePoolCreditedIt() {
         // Nothing can submit it any more, so neither the held value nor its amount pays more.
         XCTAssertEqual(WorkerPayment.redeemable(attributed: 18_000, cumulative: 900, settled: 1_000, credited: 5_000, held: 20_000), 5_000)

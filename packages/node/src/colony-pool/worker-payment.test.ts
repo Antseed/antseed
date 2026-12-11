@@ -265,6 +265,21 @@ describe('worker payments', () => {
     expect(() => ledger.admit(channel, redeemableAttribution(18_000n, 1_000n, { settled: 1_000n, credited: 0n, held: 9_000n }), 1_000n)).toThrow(/unpaid/);
   });
 
+  it('computes redeemable credit from the same vectors as the Mac worker', () => {
+    // [attributed, cumulative, settled, credited, held, redeemable]: WorkerPaymentTests.swift has the same table.
+    const vectors: Array<[bigint, bigint, bigint, bigint, bigint, bigint]> = [
+      [18000n, 10001n, 10000n, 0n, 20000n, 18000n],
+      [18000n, 10001n, 10000n, 0n, 0n, 1n],
+      [18000n, 1000n, 1000n, 0n, 9000n, 9000n],
+      [18000n, 900n, 1000n, 5000n, 20000n, 5000n],
+      [18000n, 1100n, 1000n, 5000n, 2000n, 7100n],
+      [3000n, 2000n, 1000n, 1000n, 0n, 2000n],
+    ];
+    for (const [attributed, cumulative, settled, credited, held, redeemable] of vectors) {
+      expect(redeemableAttribution(attributed, cumulative, { settled, credited, held })).toBe(redeemable);
+    }
+  });
+
   it('counts a payment the channel already settled past only as far as the pool credited it', () => {
     // Nothing can submit it any more, so neither the held value nor its amount pays more.
     expect(redeemableAttribution(18_000n, 900n, { settled: 1_000n, credited: 5_000n, held: 20_000n })).toBe(5_000n);
