@@ -15,7 +15,7 @@
  * and a built workspace (`pnpm run build`).
  */
 
-import { spawn, spawnSync } from 'node:child_process';
+import { spawn } from 'node:child_process';
 import { createWriteStream, writeFileSync } from 'node:fs';
 import { mkdir, mkdtemp, readFile, rm } from 'node:fs/promises';
 import { createServer } from 'node:http';
@@ -41,7 +41,7 @@ const CHAIN_ID = 31337;
 const DEPLOYER_KEY = '0xac0974bec39a17e36ba4a6b4d238ff944bacb478cbed5efcae784d7bf4f2ff80';
 const OLLAMA_URL = process.env.OLLAMA_URL ?? 'http://127.0.0.1:11434';
 const OLLAMA_MODEL = process.env.OLLAMA_MODEL ?? 'qwen2.5:0.5b';
-/** Pass qwen3.5-2b when the Mac app joins with its default model. */
+/** The service buyers request. A Mac that joins is told to offer it (the LAN command below). */
 const SERVICE = process.env.DEMO_SERVICE ?? 'qwen2.5-0.5b';
 const POOL_PORT = 8790;
 const PAUSE_MS = Number(process.env.DEMO_PAUSE_MS ?? 1500);
@@ -96,10 +96,50 @@ const say = (line) => console.log(`  ${line}`);
 const short = (text, n = 72) => (text.length > n ? `${text.slice(0, n)}…` : text);
 const usdc = (units) => `$${formatUnits(units, 6)}`;
 
-function run(command, args, cwd) {
-  const result = spawnSync(command, args, { cwd, encoding: 'utf8', maxBuffer: 64 * 1024 * 1024 });
-  if (result.status !== 0) throw new Error(`${command} ${args.join(' ')} failed:\n${result.stdout}${result.stderr}`);
-  return result.stdout + result.stderr;
+/**
+ * The environment Forge runs in: the demo's own deployer and reserve, never a deployment key or Foundry
+ * setting exported in this shell (DEPLOYER_PRIVATE_KEY, PROTOCOL_RESERVE, FOUNDRY_*, ETH_*).
+ */
+function forgeEnv() {
+  const env = Object.fromEntries(Object.entries(process.env)
+    .filter(([key]) => !/^(FOUNDRY_|DAPP_|ETH_)/.test(key) && key !== 'DEPLOYER_PRIVATE_KEY' && key !== 'PROTOCOL_RESERVE'));
+  return { ...env, DEPLOYER_PRIVATE_KEY: DEPLOYER_KEY, PROTOCOL_RESERVE: new Wallet(DEPLOYER_KEY).address };
+}
+
+const FORGE_TIMEOUT_MS = Number(process.env.DEMO_FORGE_TIMEOUT_MS ?? 15 * 60_000);
+
+/**
+ * Runs Forge to completion and returns its output. Shutdown (or the timeout) stops it and the compilers it
+ * started, before the chain is stopped.
+ */
+async function forge(args, cwd) {
+  stopping.signal.throwIfAborted();
+  // Its own process group, so stopping it stops its solc subprocesses too.
+  const child = spawn('forge', args, { cwd, env: forgeEnv(), detached: true, stdio: ['ignore', 'pipe', 'pipe'] });
+  let output = '';
+  child.stdout.on('data', (chunk) => { output += chunk; });
+  child.stderr.on('data', (chunk) => { output += chunk; });
+  const done = new Promise((resolveDone) => {
+    child.once('error', (err) => resolveDone(err));
+    child.once('close', (code, signal) => resolveDone(code ?? signal));
+  });
+  const signalGroup = (signal) => { try { process.kill(-child.pid, signal); } catch { /* already gone */ } };
+  const stop = async () => {
+    if (child.pid === undefined || child.exitCode !== null || child.signalCode !== null) return;
+    signalGroup('SIGTERM');
+    const kill = setTimeout(() => signalGroup('SIGKILL'), 3000);
+    await done;
+    clearTimeout(kill);
+  };
+  await own(stop);
+  let timedOut = false;
+  const timer = setTimeout(() => { timedOut = true; void stop(); }, FORGE_TIMEOUT_MS);
+  const status = await done.finally(() => clearTimeout(timer));
+  stopping.signal.throwIfAborted();
+  if (status instanceof Error) throw new Error(`forge could not start: ${status.message}`);
+  if (timedOut) throw new Error(`forge ${args[0]} timed out after ${FORGE_TIMEOUT_MS / 1000}s (DEMO_FORGE_TIMEOUT_MS)`);
+  if (status !== 0) throw new Error(`forge ${args.join(' ')} failed:\n${output}`);
+  return output;
 }
 
 async function waitFor(fn, label, timeoutMs = 30_000, intervalMs = 250) {
@@ -123,22 +163,37 @@ function reachableHost() {
 /** A logging pass-through in front of Ollama: shows what each worker's local model receives. */
 function startModelTap(name) {
   const server = createServer((req, res) => {
+    // The worker gave up on this request (timeout, cancel) or the demo is stopping: stop Ollama too,
+    // so a cancelled generation doesn't keep the shared model busy.
+    const upstreamAbort = new AbortController();
+    const cancel = () => upstreamAbort.abort();
+    const onClose = () => { if (!res.writableFinished) cancel(); };
+    res.once('close', onClose);
+    stopping.signal.addEventListener('abort', cancel, { once: true });
     const chunks = [];
     req.on('data', (c) => chunks.push(c));
     req.on('end', () => {
-      tap(Buffer.concat(chunks), req, res).catch((err) => {
+      tap(Buffer.concat(chunks), req, res, upstreamAbort.signal).catch((err) => {
+        if (upstreamAbort.signal.aborted) {
+          logTo(name, `${C.yellow}[local model]${C.reset} request cancelled; stopped the local model`);
+          res.destroy();
+          return;
+        }
         // An Ollama failure answers this request instead of crashing the demo before its cleanup.
         logTo(name, `${C.yellow}[local model]${C.reset} upstream failed: ${err instanceof Error ? err.message : err}`);
         if (!res.headersSent) res.writeHead(502, { 'content-type': 'application/json' }).end(JSON.stringify({ error: 'upstream_failed' }));
         else res.destroy();
+      }).finally(() => {
+        res.off('close', onClose);
+        stopping.signal.removeEventListener('abort', cancel);
       });
     });
   });
-  async function tap(body, req, res) {
+  async function tap(body, req, res, signal) {
     const parsed = JSON.parse(body.toString());
     const prompt = parsed.messages?.at(-1)?.content ?? '';
     logTo(name, `${C.magenta}[local model]${C.reset} prompt in plaintext: "${short(String(prompt), 80)}"`);
-    const upstream = await fetch(`${OLLAMA_URL}${req.url}`, { method: 'POST', headers: { 'content-type': 'application/json' }, body });
+    const upstream = await fetch(`${OLLAMA_URL}${req.url}`, { method: 'POST', headers: { 'content-type': 'application/json' }, body, signal });
     res.writeHead(upstream.status, { 'content-type': upstream.headers.get('content-type') ?? 'application/json' });
     let text = '';
     for await (const chunk of upstream.body) {
@@ -235,7 +290,7 @@ async function main() {
   anvilEnded.catch(() => {});
   await Promise.race([waitFor(() => provider.getBlockNumber().then(() => anvilExit === null), 'anvil'), anvilEnded]);
   const contractsDir = join(repoRoot, 'packages', 'contracts');
-  const deployOut = run('forge', ['script', 'script/Deploy.s.sol', '--rpc-url', RPC_URL, '--broadcast', '--slow', '--skip', 'test'], contractsDir);
+  const deployOut = await forge(['script', 'script/Deploy.s.sol', '--rpc-url', RPC_URL, '--broadcast', '--slow', '--skip', 'test'], contractsDir);
   const addr = (label) => deployOut.match(new RegExp(`${label}:\\s+(0x[0-9a-fA-F]{40})`))[1];
   const A = {
     usdc: addr('MockUSDC'), identity: addr('MockERC8004Registry'), ants: addr('ANTSToken'), registry: addr('AntseedRegistry'),
@@ -265,7 +320,7 @@ async function main() {
 
   // ── pool contract ──
   await step('Deploy AntseedColonyPool — the on-chain seller that splits revenue between Macs');
-  const poolOut = run('forge', ['create', 'staking/AntseedColonyPool.sol:AntseedColonyPool', '--rpc-url', RPC_URL, '--private-key', DEPLOYER_KEY, '--broadcast', '--skip', 'test', '--constructor-args', A.registry, operator], contractsDir);
+  const poolOut = await forge(['create', 'staking/AntseedColonyPool.sol:AntseedColonyPool', '--rpc-url', RPC_URL, '--private-key', DEPLOYER_KEY, '--broadcast', '--skip', 'test', '--constructor-args', A.registry, operator], contractsDir);
   const poolAddress = poolOut.match(/Deployed to:\s+(0x[0-9a-fA-F]{40})/)[1];
   deployer.reset();
   logTo('chain', `deployed pool     ${poolAddress} (operator = seller node ${operator})`);
@@ -417,14 +472,27 @@ async function main() {
   }
   if (EXPECT_WORKERS > LOCAL_WORKERS) {
     // The join screen takes only wss:// beyond loopback, so a Mac on the LAN joins through --pool, and
-    // checks channels on this demo's chain (--rpc, --channels) rather than Base.
+    // checks channels on this demo's chain (--rpc, --channels) rather than Base. It offers SERVICE
+    // (--service): with the pool's pin for it as --model, or else the app's default model, which an
+    // unpinned service accepts.
     const host = reachableHost();
+    const macModel = pins.has(SERVICE) ? ` --model ${pins.get(SERVICE).split('#')[0]}` : '';
     say(`waiting for the Mac app to join. On that Mac, run:`);
-    say(`  ${C.bold}open -a "Antseed Colony" --args --pool ws://${host}:${POOL_PORT} --rpc http://${host}:8545 --channels ${A.channels}${C.reset}`);
+    say(`  ${C.bold}open -a "Antseed Colony" --args --pool ws://${host}:${POOL_PORT} --rpc http://${host}:8545 --channels ${A.channels} --service ${SERVICE}${macModel}${C.reset}`);
     if (host === '127.0.0.1') say(`${C.dim}(a Mac on the LAN also needs DEMO_BIND=0.0.0.0 here)${C.reset}`);
   }
-  await waitFor(async () => poolProvider.services.includes(SERVICE) && colonyPool.workerSummaries().filter((w) => w.services.length).length >= EXPECT_WORKERS, 'workers verified', Number(process.env.DEMO_WORKER_WAIT_MS ?? 300_000), 500);
-  for (const summary of colonyPool.workerSummaries()) {
+  // Only workers verified for SERVICE count, and the same set is linked and paid below.
+  const ready = await waitFor(async () => {
+    if (!poolProvider.services.includes(SERVICE)) return null;
+    const serving = colonyPool.workerSummaries().filter((w) => w.services.includes(SERVICE));
+    return serving.length >= EXPECT_WORKERS ? serving : null;
+  }, `${EXPECT_WORKERS} workers verified for ${SERVICE}`, Number(process.env.DEMO_WORKER_WAIT_MS ?? 300_000), 500);
+  const readyAddresses = new Set(ready.map((summary) => summary.address));
+  for (const w of workers.filter((x) => !readyAddresses.has(x.wallet.address.toLowerCase()))) {
+    workers.splice(workers.indexOf(w), 1);
+    say(`${w.name}: not verified for ${SERVICE} yet; left out of this run`);
+  }
+  for (const summary of ready) {
     if (workers.some((w) => w.wallet.address.toLowerCase() === summary.address)) continue;
     workers.push({ name: 'mac-app', wallet: { address: summary.address }, external: true, agent: summary.agent });
     say(`mac-app: ${summary.address}  ${C.dim}(${summary.agent} · ${summary.attested ? 'attested hardened Mac' : 'not attested as hardened'})${C.reset}`);
@@ -532,8 +600,25 @@ async function main() {
 
   // ── attribution ──
   await step('What each buyer signed: per-worker totals inside its SpendingAuth metadata');
+  // The seller asks for each answer's payment (NeedAuth) only after sending it, so the buyer's last
+  // SpendingAuth can still be on its way: settle only once the seller holds the auth the buyer signed last
+  // and it covers every answer served on the channel, with no answer still waiting for its worker's credit.
+  const spm = sellerNode._sellerPaymentManager;
+  const paidUp = (buyer) => {
+    const bpm = buyer.node.buyerPaymentManager;
+    const latest = spm._latestAuth.get(buyer.channelId);
+    const signed = bpm.latestSpendingAuth(sellerNode.peerId);
+    const covered = latest && signed && signed.channelId === buyer.channelId
+      && latest.spendingAuthSig === signed.signature
+      && latest.cumulativeAmount >= spm.getCumulativeSpend(buyer.channelId)
+      && !spm.hasInFlightRequests(buyer.node.peerId)
+      && !bpm._requestLedgers.get(sellerNode.peerId)?.size
+      && !bpm._workerCreditDue.get(sellerNode.peerId)?.size
+      && !bpm._workerDeliveries.hasPending(sellerNode.peerId);
+    return covered ? latest : null;
+  };
   for (const buyer of BUYERS) {
-    const latest = await waitFor(async () => sellerNode._sellerPaymentManager?._latestAuth?.get?.(buyer.channelId) ?? null, 'latest auth', 10_000);
+    const latest = await waitFor(async () => paidUp(buyer), `${buyer.name}'s payment for its last answer`, 30_000);
     buyer.signed = BigInt(latest.cumulativeAmount);
     buyer.attributed = decodeWorkerTail(latest.metadata) ?? [];
     say(`${buyer.name.padEnd(5)} channel ${buyer.channelId.slice(0, 14)}…  signed ${usdc(latest.cumulativeAmount)}`);
