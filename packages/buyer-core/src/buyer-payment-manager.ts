@@ -534,12 +534,13 @@ export class BuyerPaymentManager {
   }
 
   /**
-   * A video's price is fixed by the seller's advertised unit pricing, known
-   * before the job starts and reported to callers as its price: it is paid
-   * exactly, never with the tolerance that covers token estimates.
+   * A video's price, and a data call's, is fixed by the seller's advertised
+   * unit pricing, known before the request starts: it is paid exactly, never
+   * with the tolerance that covers token estimates.
    */
   private _costToleranceFor(billing: BuyerRequestBillingEntry | undefined | null): number {
-    return billing?.requestFacts?.kind === 'video' ? 1 : this._costTolerance;
+    const kind = billing?.requestFacts?.kind;
+    return kind === 'video' || kind === 'data' ? 1 : this._costTolerance;
   }
 
   private get _disableMetadataV2Services(): boolean {
@@ -2088,6 +2089,10 @@ export class BuyerPaymentManager {
         const tokenEstimate = pricing
           ? computeCostUsdc(Number(freshIn), Number(reportedOutputTokens), pricing, Number(reportedCachedInputTokens))
           : 0n;
+        if (requestBilling?.requestFacts?.kind === 'data' && tokenEstimate + reportedInputTokens + reportedCachedInputTokens + reportedOutputTokens > 0n) {
+          // A data call is priced per completed request only; tokens are never part of its charge.
+          throw new Error('A data call claims token usage');
+        }
         let acceptedUnitCost = 0n;
         if (!requestBilling || !unitBillingModel) {
           if (sellerTotalCost > 0n) {
