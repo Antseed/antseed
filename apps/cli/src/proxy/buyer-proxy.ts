@@ -4981,7 +4981,8 @@ export class BuyerProxy {
     // Use this chat's router override when present; otherwise follow the buyer's default choice.
     const conversationSelection = storedConversation?.routingSelection ?? null
     // Keep this request's choice stable; later selection changes affect subsequent requests.
-    const routerSelection = structuredClone(conversationSelection ?? this._defaultRouter)
+    // A data request names its service in its path: no router ranks it, whatever the default.
+    const routerSelection = isDataRequest ? null : structuredClone(conversationSelection ?? this._defaultRouter)
     const storedAutoRoute = storedConversation?.peerSource === 'auto' && storedConversation.pinnedModel
       ? parsePeerPinnedService(storedConversation.pinnedModel)
       : null
@@ -5037,16 +5038,16 @@ export class BuyerProxy {
     // under a router it stands for the automatic alias, unless this chat is pinned. The request
     // is only rewritten once the router path is certain (below), so a request that goes direct
     // keeps its connect-time model.
-    // A data request's service is named in its path and is never a router alias, whatever its name.
-    const systemRoutedAsAlias = !isDataRequest && routerSelection !== null && systemRoutedModel && storedConversation?.peerSource !== 'user'
+    const systemRoutedAsAlias = routerSelection !== null && systemRoutedModel && storedConversation?.peerSource !== 'user'
     const rawService = systemRoutedAsAlias ? ROUTED_MODEL_ALIAS : extractRequestedService(serializedReq)
     // `<routerPeer>@<routingServiceId>`: the request names a routing service as
     // its model, so that router picks the model and seller for this request.
     const routerPinSource = rawService === ROUTED_MODEL_ALIAS
       ? aliasTarget
       : systemRoutedModel && userChatPin ? userChatPin : rawService
+    // A data service named like the alias stands for itself, never for a default model that pins a router.
     const pinnedRouter = isDataRequest ? null : await this._resolvePinnedRouter(routerPinSource)
-    const autoRequested = !isDataRequest && routerSelection !== null
+    const autoRequested = routerSelection !== null
       && rawService === ROUTED_MODEL_ALIAS
     const chatModelPin = storedConversation?.peerSource === 'user' ? chatPinnedModel : null
     if (autoRequested && chatModelPin) {
