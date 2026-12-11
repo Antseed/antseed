@@ -4096,6 +4096,31 @@ test("a data answer's Location is returned only when it leads back to the same s
   }
 })
 
+test('a pinned data call naming a provider its seller no longer announces is sent nowhere, write or read', async () => {
+  for (const method of ['POST', 'GET'] as const) {
+    const data = makeDataPeer('b')
+    // The seller still serves the service, through another provider: another API, account and price.
+    data.providers = ['api402b']
+    data.providerServiceApiProtocols = { api402b: { services: { flights: ['http-402'] } } }
+    data.providerServiceUnitBillingModels = {
+      api402b: { services: { flights: { 'http-402': { version: 1, components: [{ unit: 'completed_requests', priceUsd: 0.009 }] } } } },
+    }
+    const proxy = makeBuyerProxyWithPeers([data], [data], permissiveRouter())
+    const sent: string[] = []
+    ;(proxy as any)._node.sendRequest = async (_peer: PeerInfo, request: SerializedHttpRequest) => {
+      sent.push(request.headers['x-antseed-provider'] ?? '')
+      return { requestId: request.requestId, statusCode: 201, headers: { 'content-type': 'application/json' }, body: Buffer.from('{}') }
+    }
+    const res = await invokeProxy(proxy, makeProxyRequest({
+      method, path: `/v1/data/${data.peerId}@flights/orders`,
+      ...(method === 'POST' ? { body: { flight: 'LY1' } } : { rawBody: '' }),
+      headers: { 'x-antseed-provider': 'api402' },
+    }))
+    assert.ok(res.statusCode >= 400, `${method}: ${res.statusCode}`)
+    assert.deepEqual(sent, [], method)
+  }
+})
+
 test("a data API's error returned without a retry keeps its Location as a proxy path", async () => {
   const data = makeDataPeer('b')
   const proxy = makeBuyerProxyWithPeers([data], [data], permissiveRouter())

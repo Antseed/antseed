@@ -553,8 +553,10 @@ export function resolvePeerRoutePlan(
   const named = explicitProvider !== null && providers.includes(explicitProvider)
   // A pinned request (lenient) naming a provider its peer does not announce,
   // such as a plugin name from before sellers announced provider IDs, states
-  // no preference; automatic routing skips the peer.
-  if (explicitProvider && !named && serviceFilterMode !== 'lenient') {
+  // no preference; automatic routing skips the peer. A data call naming one
+  // runs only there, pinned or not: another provider is another API, account
+  // and price, and a write must not run against it.
+  if (explicitProvider && !named && (serviceFilterMode !== 'lenient' || isDataServiceProtocol(requestProtocol))) {
     return null
   }
 
