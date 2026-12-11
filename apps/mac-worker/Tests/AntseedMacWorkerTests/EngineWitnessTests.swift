@@ -19,6 +19,20 @@ final class EngineWitnessTests: XCTestCase {
         XCTAssertEqual(EngineWitness.snapshot(try object(confidential))?.known?.confidential, true)
     }
 
+    /// TensorFold 1.4.2 answers `"confidential": {"keep_seconds": 0}` on each reply where the witness endpoint
+    /// still says `true`: either shape keeps the hardened label, and nothing else earns it.
+    func testReadsBothShapesOfConfidential() throws {
+        let json = #"{"schema":1,"state":"known","confidential":CONFIDENTIAL,"witness":"\#(digest)","path":"p","components":{"engine":"\#(digest)","binary":"\#(digest)","text":"\#(digest)"}}"#
+        func confidential(_ value: String) throws -> Bool? {
+            EngineWitness.snapshot(try object(json.replacingOccurrences(of: "CONFIDENTIAL", with: value)))?.known?.confidential
+        }
+        XCTAssertEqual(try confidential("true"), true)
+        XCTAssertEqual(try confidential(#"{"keep_seconds":0}"#), true)
+        for value in ["false", "1", #""true""#, "null", "{}", #"{"keep_seconds":30}"#, #"{"keep_seconds":false}"#, #"{"keep_seconds":"0"}"#, "[]"] {
+            XCTAssertEqual(try confidential(value), false, value)
+        }
+    }
+
     func testReadsUnknownReasons() throws {
         let pending = try XCTUnwrap(EngineWitness.snapshot(try object(#"{"schema":1,"state":"unknown","reason":"pending","instance":"00","epoch":1}"#)))
         XCTAssertTrue(pending.settling)

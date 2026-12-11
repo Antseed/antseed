@@ -17,7 +17,8 @@ enum EngineWitness {
         let binary: String
         /// `components.text`: the tokenizer, template and special-token files.
         let text: String
-        /// The engine runs `serve --confidential` (`"confidential": true`, bound by `components.preparation`).
+        /// The engine runs `serve --confidential` keeping nothing of a request once it ends (`isConfidential`,
+        /// bound by `components.preparation`).
         var confidential = false
     }
 
@@ -61,11 +62,23 @@ enum EngineWitness {
                   let engine = components?["engine"] as? String, let binary = components?["binary"] as? String,
                   let text = components?["text"] as? String, [witness, engine, binary, text].allSatisfy(isDigest) else { return nil }
             return .known(Known(witness: witness, path: path, engine: engine, binary: binary, text: text,
-                                confidential: object["confidential"] as? Bool == true))
+                                confidential: isConfidential(object["confidential"])))
         }
         guard state == "unknown", let reason = object["reason"] as? String else { return nil }
         return .unknown(reason: reason, feature: object["feature"] as? String)
     }
+
+    /// A witness's `confidential`: `true` (what `GET /v1/execution/witness` answers), or the object TensorFold
+    /// 1.4.2 puts on each reply, `{"keep_seconds": 0}`. Only a JSON boolean counts, and an object only when
+    /// it says the engine keeps nothing (`--confidential-keep-seconds` 0): one that keeps request content
+    /// for a while, or says nothing about it, doesn't protect prompts from this Mac's owner.
+    static func isConfidential(_ value: Any?) -> Bool {
+        if let flag = value as? NSNumber { return isBool(flag) && flag.boolValue }
+        guard let fields = value as? [String: Any], let keep = fields["keep_seconds"] as? NSNumber else { return false }
+        return !isBool(keep) && keep == 0
+    }
+
+    private static func isBool(_ number: NSNumber) -> Bool { CFGetTypeID(number) == CFBooleanGetTypeID() }
 
     /// A reply's `execution_witness`: known when the engine read the same known witness when it took
     /// the request and when the reply ended.
