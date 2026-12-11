@@ -119,9 +119,8 @@ enum PoolAddress {
 ///
 /// Builds without that entitlement (development) can't use the keychain: they
 /// keep the address key and the handles in the 0600 key file instead, and
-/// attest `keyAppBound: false`. A signed build moves an address key it finds
-/// there into the keychain, and removes it from the file once the keychain
-/// gives back the same key.
+/// attest `keyAppBound: false`. A signed build refuses a key file that holds
+/// the address key itself.
 struct WorkerKeys {
     let ethereum: EthereumKey
     let encryption: DecryptionKey
@@ -204,55 +203,42 @@ struct WorkerKeys {
         }
 
         if changed {
-            stored.removeValue(forKey: "encryption") // the v1 X25519 key
             try JSONSerialization.data(withJSONObject: stored).write(to: url, options: .atomic)
             try fm.setAttributes([.posixPermissions: 0o600], ofItemAtPath: url.path)
         }
         return WorkerKeys(ethereum: ethereum, encryption: encryption, attestation: attestation, appBound: appBound && SecureEnclave.isAvailable)
     }
 
-    /// The address key: from the keychain item the key file names, else moved into the keychain from
-    /// the file (or kept there without a keychain), else new on a first launch. Never a new key in
-    /// place of one the file says exists.
+    /// The address key: from the keychain item the key file names (signed builds) or from the file
+    /// (development builds), else new on a first launch. Never a new key in place of one the file
+    /// says exists.
     private static func addressKey(stored: inout [String: String], changed: inout Bool, firstLaunch: Bool,
                                    keychain: KeyStore?, url: URL) throws -> EthereumKey {
-        var fileKey: (key: EthereumKey, raw: Data)?
-        if let hex = stored["ethereum"] {
-            do {
-                let raw = try Data(hexString: hex)
-                fileKey = (try EthereumKey(privateKey: raw), raw)
-            } catch { throw LoadError.damaged(url, "holds an invalid address key") }
-        }
-
         if let account = stored[keychainAccountField] {
             guard let keychain else { throw LoadError.keychain(url, "this build can't open that keychain (a development build)") }
+            guard stored["ethereum"] == nil else { throw LoadError.keychain(url, "the file also holds an address key") }
             let raw: Data?
             do { raw = try keychain.load(account) } catch { throw LoadError.keychain(url, "the keychain can't be read (\(error.localizedDescription))") }
             guard let raw else { throw LoadError.keychain(url, "the keychain no longer holds it") }
             guard let key = try? EthereumKey(privateKey: raw), key.address.lowercased() == stored[addressField]?.lowercased() else {
                 throw LoadError.keychain(url, "the keychain holds another key than the one for \(stored[addressField] ?? "the recorded address")")
             }
-            if let fileKey {
-                // A copy left in the file: dropped only when it is the same key.
-                guard fileKey.raw == raw else { throw LoadError.keychain(url, "the file also holds a different address key") }
-                stored.removeValue(forKey: "ethereum")
-                changed = true
-            }
             return key
         }
 
-        if let fileKey {
-            if let keychain {
-                try moveToKeychain(fileKey.raw, address: fileKey.key.address, keychain: keychain, stored: &stored)
-                changed = true
+        if let hex = stored["ethereum"] {
+            // Only a development build keeps the address key in the file.
+            guard keychain == nil else { throw LoadError.damaged(url, "holds a development build's address key, which the signed app keeps only in its keychain") }
+            guard let raw = try? Data(hexString: hex), let key = try? EthereumKey(privateKey: raw) else {
+                throw LoadError.damaged(url, "holds an invalid address key")
             }
-            return fileKey.key
+            return key
         }
 
         guard firstLaunch else { throw LoadError.damaged(url, "has no address key") }
         let (key, raw) = try EthereumKey.generate()
         if let keychain {
-            try moveToKeychain(raw, address: key.address, keychain: keychain, stored: &stored)
+            try saveToKeychain(raw, address: key.address, keychain: keychain, stored: &stored)
         } else {
             stored["ethereum"] = raw.hex
         }
@@ -260,17 +246,16 @@ struct WorkerKeys {
         return key
     }
 
-    /// Saves the address key under a new keychain item and records it in the file's fields, dropping the
-    /// file's copy, only once the keychain gives back the same bytes. The item is new for each data
-    /// directory, so two data directories never share an identity, and is not tied to this device, so
-    /// the identity can move with the owner's other keychain items.
-    private static func moveToKeychain(_ raw: Data, address: String, keychain: KeyStore, stored: inout [String: String]) throws {
+    /// Saves the address key under a new keychain item and records it in the file's fields, only once
+    /// the keychain gives back the same bytes. The item is new for each data directory, so two data
+    /// directories never share an identity, and is not tied to this device, so the identity can move
+    /// with the owner's other keychain items.
+    private static func saveToKeychain(_ raw: Data, address: String, keychain: KeyStore, stored: inout [String: String]) throws {
         let account = "ethereum-" + UUID().uuidString.lowercased()
         try keychain.save(account, raw, thisDeviceOnly: false)
         guard try keychain.load(account) == raw else { throw Keychain.KeychainError(status: errSecDecode) }
         stored[keychainAccountField] = account
         stored[addressField] = address
-        stored.removeValue(forKey: "ethereum")
     }
 }
 

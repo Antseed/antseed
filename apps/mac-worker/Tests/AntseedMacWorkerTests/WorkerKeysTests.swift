@@ -71,39 +71,29 @@ final class WorkerKeysTests: XCTestCase {
 
     private let plaintextKey = String(repeating: "11", count: 32)
 
-    func testMovesAPlaintextAddressKeyIntoTheKeychain() throws {
-        try Data("{\"ethereum\": \"\(plaintextKey)\"}".utf8).write(to: keyFile)
-        let expected = try EthereumKey(privateKey: try Data(hexString: plaintextKey)).address
+    func testASignedBuildRefusesAKeyFileHoldingTheAddressKey() throws {
+        let contents = Data("{\"ethereum\": \"\(plaintextKey)\"}".utf8)
+        try assertRefusedAndUntouched(contents, keychain: MemoryKeychain())
+        // Beside a keychain item, too.
+        try FileManager.default.removeItem(at: keyFile)
         let keychain = MemoryKeychain()
-
-        let keys = try load(keychain)
-        XCTAssertEqual(keys.ethereum.address, expected, "the same identity, now from the keychain")
-        let stored = try storedFields()
-        XCTAssertNil(stored["ethereum"], "no plaintext copy is left in the file")
-        XCTAssertFalse(String(decoding: try Data(contentsOf: keyFile), as: UTF8.self).contains(plaintextKey))
-        let account = try XCTUnwrap(stored[WorkerKeys.keychainAccountField])
-        XCTAssertEqual(stored[WorkerKeys.addressField], expected)
-        XCTAssertEqual(keychain.items[account], try Data(hexString: plaintextKey))
-        XCTAssertEqual(keychain.portable[account], true, "the identity is not pinned to this Mac like the Secure Enclave handles")
-        XCTAssertEqual(try load(keychain).ethereum.address, expected)
+        _ = try load(keychain)
+        var stored = try storedFields()
+        stored["ethereum"] = plaintextKey
+        let both = try JSONSerialization.data(withJSONObject: stored)
+        try both.write(to: keyFile)
+        XCTAssertThrowsError(try load(keychain))
+        XCTAssertEqual(try Data(contentsOf: keyFile), both)
     }
 
-    func testKeepsThePlaintextKeyWhenTheKeychainDoesNotGiveItBack() throws {
-        let contents = Data("{\"ethereum\": \"\(plaintextKey)\"}".utf8)
-        try contents.write(to: keyFile)
-        let keychain = MemoryKeychain()
-        keychain.garbleReads = true
-        XCTAssertThrowsError(try load(keychain))
-        XCTAssertEqual(try Data(contentsOf: keyFile), contents, "the only copy that reads back stays in the file")
-    }
-
-    func testKeepsThePlaintextKeyWhenTheKeychainRefusesIt() throws {
-        let contents = Data("{\"ethereum\": \"\(plaintextKey)\"}".utf8)
-        try contents.write(to: keyFile)
-        let keychain = MemoryKeychain()
-        keychain.refuseSaves = true
-        XCTAssertThrowsError(try load(keychain))
-        XCTAssertEqual(try Data(contentsOf: keyFile), contents)
+    func testAFirstLaunchFailsWhenTheKeychainDoesNotKeepTheAddressKey() throws {
+        let garbled = MemoryKeychain()
+        garbled.garbleReads = true
+        XCTAssertThrowsError(try load(garbled))
+        let refusing = MemoryKeychain()
+        refusing.refuseSaves = true
+        XCTAssertThrowsError(try load(refusing))
+        XCTAssertFalse(FileManager.default.fileExists(atPath: keyFile.path), "no identity is recorded that the keychain doesn't hold")
     }
 
     func testNeverReplacesAnIdentityTheKeychainNoLongerHolds() throws {
@@ -135,23 +125,6 @@ final class WorkerKeysTests: XCTestCase {
         stored[WorkerKeys.addressField] = "0x70997970C51812dc3A010C7d01b50e0d17dc79C8"
         try JSONSerialization.data(withJSONObject: stored).write(to: keyFile)
         XCTAssertThrowsError(try load(keychain))
-    }
-
-    func testALeftoverPlaintextCopyIsDroppedOnlyWhenItIsTheSameKey() throws {
-        let keychain = MemoryKeychain()
-        _ = try load(keychain)
-        var stored = try storedFields()
-        let account = try XCTUnwrap(stored[WorkerKeys.keychainAccountField])
-        stored["ethereum"] = String(repeating: "22", count: 32)
-        let conflicting = try JSONSerialization.data(withJSONObject: stored)
-        try conflicting.write(to: keyFile)
-        XCTAssertThrowsError(try load(keychain))
-        XCTAssertEqual(try Data(contentsOf: keyFile), conflicting)
-
-        stored["ethereum"] = try XCTUnwrap(keychain.items[account]).hex
-        try JSONSerialization.data(withJSONObject: stored).write(to: keyFile)
-        _ = try load(keychain)
-        XCTAssertNil(try storedFields()["ethereum"])
     }
 
     func testFirstLaunchWithAKeychainWritesNoKeyToTheFile() throws {
