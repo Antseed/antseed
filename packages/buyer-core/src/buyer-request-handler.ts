@@ -47,6 +47,7 @@ import {
   isWorkerE2EProvider,
   type SealedWorkerRequest,
   type WorkerE2EClient,
+  type WorkerRecipientKey,
 } from './worker-e2e.js';
 
 export interface RequestStreamResponseMetadata {
@@ -341,8 +342,8 @@ export class BuyerRequestHandler {
     // Workers were chosen (and reserved) for this request, though sealing it may still fail.
     let reserved = false;
     let wireResponse: SerializedHttpResponse | null = null;
-    // Workers the latest attempt was encrypted for: a retry (after a payment, say) stays with them.
-    let sealedFor: readonly string[] | null = null;
+    // Workers and keys the latest attempt was encrypted to: a retry (after a payment, say) stays with them.
+    let sealedFor: readonly WorkerRecipientKey[] | null = null;
     /** Seal the request for this attempt; only with `newWorkers` (a handback or a failover) may it go to workers it was not sealed for. */
     const sealForAttempt = async (newWorkers: boolean): Promise<void> => {
       if (!workerE2E || !workerService) return;
@@ -380,7 +381,7 @@ export class BuyerRequestHandler {
         avoid: handedBack,
         ...(sealedFor && !newWorkers ? { pin: sealedFor } : {}),
       });
-      sealedFor = sealed.recipients;
+      sealedFor = sealed.recipientKeys;
       // Without the buyer's consent to reassignment, the pool must not be told it may hand the request back.
       req = workerE2E.reassign
         ? sealed.request
@@ -577,6 +578,12 @@ export class BuyerRequestHandler {
               fail(peerFault(`Worker stream for ${req.requestId} is not sealed SSE`, 'peer-protocol-violation'));
               return;
             }
+            // Its bytes arrive only as sealed chunks: a start-frame body would reach the client unauthenticated.
+            if (session && response.statusCode < 400 && response.body.length > 0) {
+              mux.cancelProxyRequest(req.requestId);
+              fail(peerFault(`Worker stream for ${req.requestId} started with an unsealed body`, 'peer-protocol-violation'));
+              return;
+            }
             debugLog(`[BuyerRequest] Stream started for ${req.requestId.slice(0, 8)}; idle-timeout=${streamIdleTimeoutMs}ms`);
             resetTimeout(streamIdleTimeoutMs);
             if (forwardStreamToCallbacks) {
@@ -588,7 +595,7 @@ export class BuyerRequestHandler {
           let plainResponse = response;
           if (session) {
             try {
-              plainResponse = { ...response, body: session.openBody(response.body) };
+              plainResponse = { ...response, body: session.openBody(response.body, response.statusCode) };
               // Only the pool's own errors may arrive unsealed.
               if (response.statusCode < 400 && !session.verified) throw new Error('unsealed success');
               if (!session.usageConsistent) throw new Error('usage mismatch');
@@ -642,7 +649,7 @@ export class BuyerRequestHandler {
             }
             rawChunks.push(chunk.data);
             try {
-              chunk = { ...chunk, data: streamSession.pushStream(chunk.data) };
+              chunk = { ...chunk, data: streamSession.pushStream(chunk.data, streamStartResponse!.statusCode) };
             } catch {
               mux.cancelProxyRequest(req.requestId);
               fail(peerFault(`Worker stream for ${req.requestId} failed verification`, 'peer-protocol-violation'));

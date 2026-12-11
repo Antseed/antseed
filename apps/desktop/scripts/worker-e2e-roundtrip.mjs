@@ -12,6 +12,6 @@ const opened = openRequest(sealed.body, worker, key);
 assert.deepEqual(Buffer.from(opened.body), Buffer.from(body));
 
 const answer = new TextEncoder().encode(JSON.stringify({ answer: 1 }));
-assert.deepEqual(Buffer.from(sealed.opener.openBody(opened.sealer.sealBody(answer))), Buffer.from(answer));
+assert.deepEqual(Buffer.from(sealed.opener.openBody(opened.sealer.sealBody(answer, 200), 200)), Buffer.from(answer));
 assert.equal(sealed.opener.verified, true);
 console.log(`ok electron=${process.versions.electron}`);

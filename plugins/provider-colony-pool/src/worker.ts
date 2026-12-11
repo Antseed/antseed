@@ -9,6 +9,7 @@ import {
   type InspectedRequest,
   isChargeablePrice,
   isSealedRequest,
+  WORKER_CHAT_ROUTE,
   WORKER_REQUEST_TTL_SECONDS,
   type OpenedRequest,
   redeemableAttribution,
@@ -26,6 +27,7 @@ import {
   encodeBody,
   MAX_BUFFERED_RESPONSE_BYTES,
   parsePoolFrame,
+  sendFrame,
   workerAuthMessage,
   type PoolFrame,
   type RequestFrame,
@@ -36,8 +38,6 @@ import {
 } from './protocol.js';
 import { parseModelPins } from './model-pins.js';
 
-/** The only upstream route a pool may reach on the worker's machine. */
-const ALLOWED_PATHS = new Set(['/v1/chat/completions']);
 const MAX_BACKOFF_MS = 60_000;
 const CERTIFICATE_LIFETIME_S = 24 * 60 * 60;
 /** Requests without a buyer binding are the pool's own checks: kept tiny and rare. */
@@ -61,6 +61,20 @@ export const MAX_CHUNK_BYTES = 4 * 1024 * 1024;
 /** How long the local model has to send response headers, and then each next chunk. */
 const DEFAULT_UPSTREAM_TIMEOUT_MS = 5 * 60_000;
 const DEFAULT_UPSTREAM_IDLE_MS = 60_000;
+
+/**
+ * Where the worker sends decrypted requests: the one route it serves
+ * (WORKER_CHAT_ROUTE) on the configured server's origin. Fixed by the worker's
+ * own configuration, never by a pool's frame, so a pool can't send a prompt
+ * anywhere else.
+ */
+export function upstreamChatUrl(baseUrl: string): URL {
+  const base = new URL(baseUrl);
+  if (base.protocol !== 'http:' && base.protocol !== 'https:') throw new Error(`The local model URL must be http or https, not ${base.protocol}`);
+  const url = new URL(WORKER_CHAT_ROUTE.path, base);
+  if (url.origin !== base.origin) throw new Error('The local model route left the configured server');
+  return url;
+}
 
 /** Signs attestations about the machine the worker runs on (the Mac app does this with the Secure Enclave). */
 export interface WorkerAttester {
@@ -299,9 +313,11 @@ export class PoolWorker {
   /** The pool address whose code was checked (or is being checked), and what it holds. */
   private codeCheckedPool: string | null = null;
   private poolCodeState: PoolCode | null = null;
+  private readonly upstreamUrl: URL;
 
   constructor(opts: PoolWorkerOptions) {
     this.opts = opts;
+    this.upstreamUrl = upstreamChatUrl(opts.baseUrl);
     this.wallet = new Wallet(opts.privateKey);
     this.payments = new WorkerPaymentLedger(opts.ledgerStore, opts.now);
   }
@@ -557,7 +573,7 @@ export class PoolWorker {
    * more than `maxConcurrency` at once, and it is cancellable throughout.
    */
   private async serve(frame: RequestFrame, ws: WebSocket | null): Promise<void> {
-    const send = (out: WorkerFrame): boolean => this.sendOn(ws, out);
+    const send = (out: WorkerFrame): boolean => sendFrame(ws, out);
     const fail = (message: string): void => { send({ t: 'response-error', id: frame.id, message }); };
     if (this.active.has(frame.id)) {
       fail('Duplicate request id');
@@ -579,7 +595,8 @@ export class PoolWorker {
   }
 
   private async run(frame: RequestFrame, signal: AbortSignal, send: (out: WorkerFrame) => boolean): Promise<void> {
-    if (frame.method !== 'POST' || !ALLOWED_PATHS.has(frame.path)) throw new Error(`Unsupported route ${frame.method} ${frame.path}`);
+    // The worker serves one route, and the request AAD binds it: nothing else is even decrypted.
+    if (frame.method !== WORKER_CHAT_ROUTE.method || frame.path !== WORKER_CHAT_ROUTE.path) throw new Error('Unsupported route');
     const sealedBody = decodeBody(frame.body);
     if (!isSealedRequest(sealedBody)) throw new Error('Refusing an unencrypted request');
     let inspected: InspectedRequest;
@@ -703,7 +720,7 @@ export class PoolWorker {
     let opened: OpenedRequest;
     let body: Record<string, unknown>;
     try {
-      opened = decryptRequest(inspected, this.opts.encryptionKey);
+      opened = decryptRequest(inspected, this.opts.encryptionKey, WORKER_CHAT_ROUTE);
       body = JSON.parse(new TextDecoder().decode(opened.body)) as Record<string, unknown>;
     } catch {
       throw new Error('Request could not be decrypted for this worker');
@@ -731,7 +748,7 @@ export class PoolWorker {
       : `serving a pool check for ${opened.model}`);
     // Only an answer the pool took whole, on the connection the request came in on, can reach the buyer and be paid.
     let delivered = true;
-    const { status, oversize } = await this.forwardUpstream(frame, body, opened.sealer, signal, (out) => {
+    const { status, oversize } = await this.forwardUpstream(frame.id, frame.headers, body, opened.sealer, signal, (out) => {
       const sent = send(out);
       delivered = sent && delivered;
       if (sent && out.t === 'response-chunk') progress.output = true;
@@ -767,7 +784,8 @@ export class PoolWorker {
    * buffered and larger than the pool passes on (MAX_BUFFERED_RESPONSE_BYTES).
    */
   private async forwardUpstream(
-    frame: RequestFrame,
+    id: string,
+    headers: Record<string, string>,
     body: Record<string, unknown>,
     sealer: OpenedRequest['sealer'],
     signal: AbortSignal,
@@ -786,36 +804,38 @@ export class PoolWorker {
     const idleMs = this.opts.upstreamIdleMs ?? DEFAULT_UPSTREAM_IDLE_MS;
     const sendChunks = (bytes: Uint8Array): void => {
       for (let at = 0; at < bytes.length; at += MAX_CHUNK_BYTES) {
-        send({ t: 'response-chunk', id: frame.id, data: encodeBody(bytes.subarray(at, at + MAX_CHUNK_BYTES)) });
+        send({ t: 'response-chunk', id, data: encodeBody(bytes.subarray(at, at + MAX_CHUNK_BYTES)) });
       }
     };
     arm(this.opts.upstreamTimeoutMs ?? DEFAULT_UPSTREAM_TIMEOUT_MS);
     let oversize = false;
     try {
-      const upstream = await fetch(new URL(frame.path, this.opts.baseUrl), {
-        method: 'POST',
-        headers: { 'content-type': 'application/json', accept: frame.headers['accept'] ?? 'application/json' },
+      // A redirect would take the decrypted prompt off the configured server.
+      const upstream = await fetch(this.upstreamUrl, {
+        method: WORKER_CHAT_ROUTE.method,
+        redirect: 'error',
+        headers: { 'content-type': 'application/json', accept: headers['accept'] ?? 'application/json' },
         body: JSON.stringify(body),
         signal: upstreamAbort.signal,
       });
+      const { status } = upstream;
       const contentType = upstream.headers.get('content-type') ?? '';
       if (contentType.includes('text/event-stream') && upstream.body) {
-        send({ t: 'response-start', id: frame.id, status: upstream.status, headers: { 'content-type': contentType } });
+        send({ t: 'response-start', id, status, headers: { 'content-type': contentType } });
         arm(idleMs);
         for await (const chunk of upstream.body) {
           arm(idleMs);
-          const sealed = sealer.pushStream(chunk as Uint8Array);
-          sendChunks(sealed);
+          sendChunks(sealer.pushStream(chunk as Uint8Array, status));
         }
-        sendChunks(sealer.finishStream());
+        sendChunks(sealer.finishStream(status));
       } else {
-        const sealed = sealer.sealBody(new Uint8Array(await upstream.arrayBuffer()));
+        const sealed = sealer.sealBody(new Uint8Array(await upstream.arrayBuffer()), status);
         oversize = sealed.length > MAX_BUFFERED_RESPONSE_BYTES;
-        send({ t: 'response-start', id: frame.id, status: upstream.status, headers: { 'content-type': 'application/json' } });
+        send({ t: 'response-start', id, status, headers: { 'content-type': 'application/json' } });
         sendChunks(sealed);
       }
-      send({ t: 'response-end', id: frame.id });
-      return { status: upstream.status, oversize };
+      send({ t: 'response-end', id });
+      return { status, oversize };
     } catch (err) {
       if (timedOut && !signal.aborted) throw new Error('Local model timed out');
       throw err;
@@ -826,13 +846,7 @@ export class PoolWorker {
   }
 
   private send(frame: WorkerFrame): boolean {
-    return this.sendOn(this.ws, frame);
-  }
-
-  private sendOn(ws: WebSocket | null, frame: WorkerFrame): boolean {
-    if (ws?.readyState !== WebSocket.OPEN) return false;
-    ws.send(JSON.stringify(frame));
-    return true;
+    return sendFrame(this.ws, frame);
   }
 
   private log(line: string): void {

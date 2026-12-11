@@ -120,6 +120,11 @@ interface HeldAssignment {
   previous?: HeldAssignment | undefined;
 }
 
+/** A worker address and its encryption key, as a retry pins them. */
+function pinKey(recipient: { worker: string; key: string }): string {
+  return `${recipient.worker.toLowerCase()}|${recipient.key.toLowerCase()}`;
+}
+
 function assignmentKey(peerId: string, provider: string, service: string): string {
   return `${peerId.toLowerCase()}|${provider}|${service}`;
 }
@@ -173,16 +178,18 @@ export class NodeWorkerE2EClient implements WorkerE2EClient {
     const provider = Object.entries(request.headers).find(([name]) => name.toLowerCase() === 'x-antseed-provider')?.[1].trim().toLowerCase() ?? '';
     const key = assignmentKey(peer.peerId, provider, service);
     const held = await this.assignment(peer, provider, service, assign);
-    // A retry stays with the workers its first attempt was encrypted for, whatever the pool assigns since.
-    const pinned = options.pin ? new Set(options.pin.map((w) => w.toLowerCase())) : null;
+    // A retry stays with the workers and keys its first attempt was encrypted to, whatever the pool
+    // assigns since: another Mac that took over a worker's wallet under a new key must not read it.
+    const pinned = options.pin ? new Set(options.pin.map(pinKey)) : null;
+    const isPinned = (w: WorkerAssignment): boolean => pinned!.has(pinKey(w));
     const previous = held.previous && this.now() < held.previous.usableUntil ? held.previous : undefined;
-    if (pinned && ![...held.workers, ...(previous?.workers ?? [])].some((w) => pinned.has(w.worker.toLowerCase()))) {
-      throw new Error('The worker this request was encrypted for is no longer assigned; it is not encrypted for another');
+    if (pinned && ![...held.workers, ...(previous?.workers ?? [])].some(isPinned)) {
+      throw new Error('The worker key this request was encrypted to is no longer assigned; it is not encrypted to another');
     }
     // This request's workers: the held ones it was not handed back by, rotated so a buyer's
     // concurrent requests start on different workers, then the first `recipients` the channel can credit.
     const creditable = (assigned: WorkerAssignment[]): WorkerAssignment[] => {
-      if (pinned) assigned = assigned.filter((w) => pinned.has(w.worker.toLowerCase()));
+      if (pinned) assigned = assigned.filter(isPinned);
       if (assigned.length === 0) return [];
       const open = assigned.filter((w) => !options.avoid?.has(w.worker.toLowerCase()));
       const candidates = open.length > 0 ? open : assigned;
@@ -214,6 +221,7 @@ export class NodeWorkerE2EClient implements WorkerE2EClient {
     const payment = options.payment;
     const sealed = await sealRequest({
       body: request.body,
+      route: { method: request.method.toUpperCase(), path: request.path },
       recipients: workers.map((w) => ({ worker: w.worker, key: w.key })),
       buyer: {
         address: this.signer.address,
@@ -227,12 +235,13 @@ export class NodeWorkerE2EClient implements WorkerE2EClient {
     if (this.reassign && this.recipients === 1 && held.workers.length > 1) headers[WORKER_REASSIGN_HEADER] = '1';
     return {
       recipients: workers.map((w) => w.worker),
+      recipientKeys: workers.map((w) => ({ worker: w.worker, key: w.key.toLowerCase() })),
       get worker() {
         return sealed.opener.worker;
       },
       request: { ...request, headers, body: sealed.body },
-      openBody: (body) => sealed.opener.openBody(body),
-      pushStream: (chunk) => sealed.opener.pushStream(chunk),
+      openBody: (body, status) => sealed.opener.openBody(body, status),
+      pushStream: (chunk, status) => sealed.opener.pushStream(chunk, status),
       get verified() {
         return sealed.opener.verified;
       },

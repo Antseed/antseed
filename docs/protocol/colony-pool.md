@@ -153,11 +153,13 @@ distinct workers, in the order the pool assigned them.
 
 Key schedule, per request (a fresh content key and a fresh ephemeral key per
 recipient every time). `list` is the recipients' addresses, lowercase, joined
-by commas, in envelope order:
+by commas, in envelope order. `route` is the request's method and path as the
+buyer sends it, joined by one space: `POST /v1/chat/completions`, the only
+route workers serve:
 
 ```
 contentKey = 32 random bytes
-ct         = AES-256-GCM(contentKey, nonce = 12 zero bytes, aad = "antseed-worker-e2e/v3|req|" ‖ list ‖ "|" ‖ model)
+ct         = AES-256-GCM(contentKey, nonce = 12 zero bytes, aad = "antseed-worker-e2e/v3|req|" ‖ route ‖ "|" ‖ list ‖ "|" ‖ model)
 
 for each recipient i (worker key Wᵢ, fresh ephemeral key eᵢ):
   sharedᵢ  = ECDH-P256(eᵢ, Wᵢ)   (the x-coordinate, 32 bytes)
@@ -177,7 +179,12 @@ A worker finds its own entry, unwraps `contentKey` with its own ECDH secret,
 and opens `ct`. It rejects the request unless it is named in `recipients`
 (exactly once), and unless the inner body's `model` equals the outer `model`
 (the AADs already bind it and the recipient list: reordering, dropping or
-adding a recipient makes the request fail to open).
+adding a recipient makes the request fail to open). It opens `ct` with its own
+route, never the one in the pool's `request` frame, and refuses a frame that
+names any other method or path before decrypting anything: a request the
+buyer sealed for another route fails to open. The reference worker sends a
+decrypted request only to that route on the origin of its configured model
+server (`--base-url`), and follows no redirects.
 
 `sig` is the buyer's EIP-191 signature over
 `keccak256("antseed-worker-e2e/v3" ‖ worker₁ ‖ … ‖ workerₙ ‖ channel ‖ exp ‖ keccak256(ct))`
@@ -211,9 +218,12 @@ most twice). Only the pool's word says no worker read the request, so the
 Node buyer leaves this off by default and never sends the header: the pool
 waits for that worker's slot, and a busy hand-back reaches the client as the
 `421`. A request the buyer sends again for any other reason (after paying the
-seller's `402`, say) is encrypted for the same workers as before, even when
-the pool has assigned others since; only a hand-back the buyer opted into, or
-a failover with 2 or 3 recipients, shows a request to new workers.
+seller's `402`, say) is encrypted for the same workers, under the same
+encryption keys, as before, even when the pool has assigned others since; when
+none of those keys is still assigned (another Mac took a worker's wallet over
+under a key of its own, say), the retry fails instead of being encrypted to a
+new key. Only a hand-back the buyer opted into, or a failover with 2 or 3
+recipients, shows a request to new workers or keys.
 
 ## Response envelope
 
@@ -235,7 +245,9 @@ Non-streaming: the worker answers
 ```
 
 where `worker` is the answering worker and `ct` is the upstream body sealed
-with `responseKey`, nonce 0, AAD `"antseed-worker-e2e/v3|resp|0|end"`.
+with `responseKey`, nonce 0, AAD `"antseed-worker-e2e/v3|resp|<status>|0|end"`.
+`<status>` is the HTTP status the worker answers with (its `response-start`
+frame's `status`), in decimal: `200`, or `400` for a sealed refusal, say.
 
 Streaming: each upstream SSE event becomes
 
@@ -248,12 +260,22 @@ where the plaintext of `ct` is the whole event as UTF-8 text, all its lines
 normalized to `\n` and without the blank line that ends it. The buyer emits each opened
 plaintext followed by `\n\n`. Each record is sealed with `responseKey`,
 nonce = `seq` as a 96-bit big-endian counter starting at 0, AAD
-`"antseed-worker-e2e/v3|resp|<seq>"`, and like the request `ct` is
+`"antseed-worker-e2e/v3|resp|<status>|<seq>"` (`<status>` the stream's
+`response-start` status), and like the request `ct` is
 ciphertext ‖ 16-byte tag in base64. The `seq` 0 event also carries
 `"worker"` and `"salt"`. After the last upstream event the worker sends one
 more record that sets `"end":true`, seals an empty plaintext, and uses AAD
-`"antseed-worker-e2e/v3|resp|<seq>|end"`, so a truncated stream fails to
-verify; the buyer emits nothing for it.
+`"antseed-worker-e2e/v3|resp|<status>|<seq>|end"`, so a truncated stream fails
+to verify; the buyer emits nothing for it. The stream's `response-start`
+carries no body: every byte of a sealed stream arrives in these records, and
+the buyer fails a successful sealed stream whose start carries one.
+
+The buyer opens an answer with the HTTP status it arrived with, so a pool that
+relabels a worker's sealed answer (a sealed `400` sent as `200`, or the
+reverse) makes it fail to open, and the buyer fails it as a protocol violation.
+Only the pool's own errors arrive unsealed, and only with an error status: a
+JSON body without `antseed_e2e` passes through, unverified, as the pool's
+error, and an unsealed success is refused.
 
 The buyer opens the answer with the response key of the worker it names, and
 only of a worker the request was encrypted for. A label naming another
@@ -370,6 +392,9 @@ seal under its response key.
   larger one `502` `{"error":{"code":"response_too_large"}}` and discards it,
   and the worker counts it as not owed. The reference worker gives its local
   model 5 minutes to start answering and 60 seconds per chunk after that.
+  Workers send an answer in `response-chunk` frames of at most 4 MiB of
+  sealed bytes each, so a base64-encoded frame stays under the pool's 16 MiB
+  WebSocket message limit; a buffered answer is split the same way.
 - When a buyer's connection falls behind, the pool queues that response's
   next chunks (up to 16 MiB, past which it cancels the request) and keeps
   reading the worker's other responses: one slow buyer never holds up another

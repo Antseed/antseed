@@ -169,8 +169,23 @@ function recipientList(workers: readonly string[]): string {
   return workers.map((worker) => worker.toLowerCase()).join(',');
 }
 
-function requestAad(workers: readonly string[], model: string): string {
-  return `${INFO}|req|${recipientList(workers)}|${model}`;
+/** The route a sealed request is for: the request AAD binds it, so a pool can't send the request to another. */
+export interface WorkerRoute {
+  method: string;
+  path: string;
+}
+
+/** The one route workers serve. */
+export const WORKER_CHAT_ROUTE: Readonly<WorkerRoute> = { method: 'POST', path: '/v1/chat/completions' };
+
+/** `METHOD /path`, as the request AAD binds it. */
+function routeLine(route: WorkerRoute): string {
+  if (!/^[A-Z]+$/.test(route.method) || !route.path.startsWith('/') || /[\s|]/.test(route.path)) throw new Error('Malformed request route');
+  return `${route.method} ${route.path}`;
+}
+
+function requestAad(route: WorkerRoute, workers: readonly string[], model: string): string {
+  return `${INFO}|req|${routeLine(route)}|${recipientList(workers)}|${model}`;
 }
 
 function wrapAad(workers: readonly string[], model: string): string {
@@ -189,8 +204,10 @@ function responseKey(base: Buffer, salt: Buffer): Buffer {
   return Buffer.from(hkdfSync('sha256', base, salt, `${INFO}|resp-key`, 32));
 }
 
-function responseAad(seq: number, end: boolean): string {
-  return `${INFO}|resp|${seq}${end ? '|end' : ''}`;
+/** Binds the worker's HTTP status too, so a pool can't relabel a sealed error as a success, or the reverse. */
+function responseAad(status: number, seq: number, end: boolean): string {
+  if (!Number.isInteger(status) || status < 100 || status > 599) throw new Error('Response status must be an HTTP status code');
+  return `${INFO}|resp|${status}|${seq}${end ? '|end' : ''}`;
 }
 
 /** How long a buyer's signed request stays valid; workers serve each one at most once within it. */
@@ -300,6 +317,8 @@ export interface SealRequestOptions {
   recipients?: SealRecipient[];
   /** Buyer identity that signs the request binding; omitted for pool health checks. */
   buyer?: BuyerBinding;
+  /** The route the request is sent to (default WORKER_CHAT_ROUTE). */
+  route?: WorkerRoute;
 }
 
 export interface SealedRequest {
@@ -329,7 +348,7 @@ export async function sealRequest(opts: SealRequestOptions): Promise<SealedReque
   if (new Set(workers.map((w) => w.toLowerCase())).size !== workers.length) throw new Error('Recipients must be distinct workers');
 
   const contentKey = randomBytes(32);
-  const ct = seal(contentKey, 0, requestAad(workers, model), opts.body);
+  const ct = seal(contentKey, 0, requestAad(opts.route ?? WORKER_CHAT_ROUTE, workers, model), opts.body);
   const responseKeys = new Map<string, Buffer>();
   const recipients = given.map((recipient, i): RequestRecipient => {
     const workerKey = keyBytes(recipient.key);
@@ -461,16 +480,18 @@ export function inspectRequest(body: Uint8Array, workerAddress: string): Inspect
 }
 
 /**
- * Worker side: decrypt an inspected request. Throws when the envelope fails
- * authentication or the inner model differs from the outer one.
+ * Worker side: decrypt an inspected request for the route the worker serves
+ * it on (never one the pool names). Throws when the envelope fails
+ * authentication, it was sealed for another route, or the inner model differs
+ * from the outer one.
  */
-export function decryptRequest(request: InspectedRequest, workerKey: WorkerEncryptionKey): OpenedRequest {
+export function decryptRequest(request: InspectedRequest, workerKey: WorkerEncryptionKey, route: WorkerRoute = WORKER_CHAT_ROUTE): OpenedRequest {
   const { model, workers, binding } = request;
   const epk = new Uint8Array(Buffer.from(request.recipient.epk, 'base64'));
   const shared = diffieHellman({ privateKey: privateKeyObject(workerKey), publicKey: publicKeyObject(epk) });
   const keys = deriveKeys(shared, epk, workerKey.publicKey);
   const contentKey = open(keys.wrapKey, 0, wrapAad(workers, model), Buffer.from(request.recipient.wk, 'base64'));
-  const plaintext = open(contentKey, 0, requestAad(workers, model), request.ciphertext);
+  const plaintext = open(contentKey, 0, requestAad(route, workers, model), request.ciphertext);
   const inner = JSON.parse(plaintext.toString('utf-8')) as Record<string, unknown>;
   if (inner['model'] !== model) throw new Error('Inner and outer model differ');
   return {
@@ -490,8 +511,8 @@ export function decryptRequest(request: InspectedRequest, workerKey: WorkerEncry
  * Throws when it is not, the envelope fails authentication, or the inner
  * model differs from the outer one.
  */
-export function openRequest(body: Uint8Array, workerAddress: string, workerKey: WorkerEncryptionKey): OpenedRequest {
-  return decryptRequest(inspectRequest(body, workerAddress), workerKey);
+export function openRequest(body: Uint8Array, workerAddress: string, workerKey: WorkerEncryptionKey, route: WorkerRoute = WORKER_CHAT_ROUTE): OpenedRequest {
+  return decryptRequest(inspectRequest(body, workerAddress), workerKey, route);
 }
 
 // ── responses ──
@@ -536,11 +557,11 @@ export class ResponseSealer {
     this.salt = salt.toString('base64');
   }
 
-  /** Seal a complete (non-streamed) body, exposing `usage` in the clear for metering. */
-  sealBody(body: Uint8Array): Uint8Array {
+  /** Seal a complete (non-streamed) body answered with HTTP `status`, exposing `usage` in the clear for metering. */
+  sealBody(body: Uint8Array, status: number): Uint8Array {
     this.ended = true;
     const envelope: Record<string, unknown> = {
-      antseed_e2e: { v: WORKER_E2E_VERSION, worker: this.worker, salt: this.salt, ct: seal(this.key, 0, responseAad(0, true), body).toString('base64') },
+      antseed_e2e: { v: WORKER_E2E_VERSION, worker: this.worker, salt: this.salt, ct: seal(this.key, 0, responseAad(status, 0, true), body).toString('base64') },
     };
     const usage = usageOf(Buffer.from(body).toString('utf-8'));
     if (usage) envelope['usage'] = usage;
@@ -553,30 +574,30 @@ export class ResponseSealer {
     return this.lastUsage;
   }
 
-  /** Seal upstream SSE bytes; returns the SSE bytes to send (possibly empty). */
-  pushStream(chunk: Uint8Array): Uint8Array {
+  /** Seal upstream SSE bytes of a stream answered with HTTP `status`; returns the SSE bytes to send (possibly empty). */
+  pushStream(chunk: Uint8Array, status: number): Uint8Array {
     // Upstream chunks can end mid-character; the decoder keeps the partial bytes for the next one.
     this.buffer += this.decoder.write(Buffer.from(chunk));
     const { events, rest } = splitEvents(this.buffer);
     this.buffer = rest;
-    return new TextEncoder().encode(events.map((event) => this.sealEvent(event)).join(''));
+    return new TextEncoder().encode(events.map((event) => this.sealEvent(event, status)).join(''));
   }
 
   /** Flush buffered input and emit the authenticated end marker. */
-  finishStream(): Uint8Array {
+  finishStream(status: number): Uint8Array {
     if (this.ended) return new Uint8Array(0);
     this.ended = true;
     this.buffer += this.decoder.end();
-    const tail = this.buffer.trim().length > 0 ? this.sealEvent(this.buffer) : '';
+    const tail = this.buffer.trim().length > 0 ? this.sealEvent(this.buffer, status) : '';
     this.buffer = '';
     const seq = this.seq++;
-    const ct = seal(this.key, seq, responseAad(seq, true), new Uint8Array(0)).toString('base64');
+    const ct = seal(this.key, seq, responseAad(status, seq, true), new Uint8Array(0)).toString('base64');
     return new TextEncoder().encode(`${tail}data: ${JSON.stringify({ antseed_e2e: { seq, end: true, ct, ...this.saltFor(seq) } })}\n\n`);
   }
 
-  private sealEvent(event: string): string {
+  private sealEvent(event: string, status: number): string {
     const seq = this.seq++;
-    const ct = seal(this.key, seq, responseAad(seq, false), Buffer.from(event)).toString('base64');
+    const ct = seal(this.key, seq, responseAad(status, seq, false), Buffer.from(event)).toString('base64');
     let out = `data: ${JSON.stringify({ antseed_e2e: { seq, ct, ...this.saltFor(seq) } })}\n\n`;
     const data = eventData(event);
     const usage = data ? usageOf(data) : null;
@@ -634,11 +655,12 @@ export class ResponseOpener {
   }
 
   /**
-   * Open a complete body. JSON bodies without an envelope (errors the pool
-   * itself returned) pass through unchanged and leave `verified` false;
-   * anything else that fails to open throws.
+   * Open a complete body the response carried with HTTP `status`. JSON bodies
+   * without an envelope (errors the pool itself returned) pass through
+   * unchanged and leave `verified` false; anything else that fails to open
+   * throws, as does a sealed body the worker answered with another status.
    */
-  openBody(body: Uint8Array): Uint8Array {
+  openBody(body: Uint8Array, status: number): Uint8Array {
     let parsed: { antseed_e2e?: { ct?: unknown; salt?: unknown; worker?: unknown }; usage?: unknown };
     try {
       parsed = JSON.parse(Buffer.from(body).toString('utf-8')) as typeof parsed;
@@ -647,7 +669,7 @@ export class ResponseOpener {
     }
     if (typeof parsed.antseed_e2e?.ct !== 'string') return body;
     const named = this.keyFor(parsed.antseed_e2e.worker, parsed.antseed_e2e.salt);
-    const plaintext = open(named.key, 0, responseAad(0, true), Buffer.from(parsed.antseed_e2e.ct, 'base64'));
+    const plaintext = open(named.key, 0, responseAad(status, 0, true), Buffer.from(parsed.antseed_e2e.ct, 'base64'));
     this.key = named.key;
     this.answeredBy = named.worker;
     this.complete = true;
@@ -656,8 +678,12 @@ export class ResponseOpener {
     return new Uint8Array(plaintext);
   }
 
-  /** Decrypt streamed SSE bytes; returns plaintext SSE bytes for the client. Throws on tampering. */
-  pushStream(chunk: Uint8Array): Uint8Array {
+  /**
+   * Decrypt streamed SSE bytes of a stream that started with HTTP `status`;
+   * returns plaintext SSE bytes for the client. Throws on tampering, and on a
+   * stream the worker started with another status.
+   */
+  pushStream(chunk: Uint8Array, status: number): Uint8Array {
     this.buffer += this.decoder.write(Buffer.from(chunk));
     const { events, rest } = splitEvents(this.buffer);
     this.buffer = rest;
@@ -680,7 +706,7 @@ export class ResponseOpener {
       if (envelope.seq !== this.seq || typeof envelope.ct !== 'string') throw new Error('Worker response events are out of order');
       const end = envelope.end === true;
       const named = this.seq === 0 ? this.keyFor(envelope.worker, envelope.salt) : { key: this.key!, worker: this.answeredBy! };
-      const plaintext = open(named.key, this.seq, responseAad(this.seq, end), Buffer.from(envelope.ct, 'base64')).toString('utf-8');
+      const plaintext = open(named.key, this.seq, responseAad(status, this.seq, end), Buffer.from(envelope.ct, 'base64')).toString('utf-8');
       this.key = named.key;
       this.answeredBy = named.worker;
       this.seq++;

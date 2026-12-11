@@ -32,17 +32,29 @@ export const WORKER_REASSIGN_CODE = 'worker_reassign';
  */
 export const WORKER_SLOTS_FULL_CODE = 'worker_slots_full';
 
+/** A worker and the encryption key (lowercase hex) a request was sealed for. */
+export interface WorkerRecipientKey {
+  worker: string;
+  key: string;
+}
+
 export interface SealedWorkerRequest {
   /** Workers the request is encrypted for, in the order the pool tries them. */
   recipients: string[];
+  /** The same workers with the keys the request was encrypted to: a retry is pinned to these exact keys. */
+  recipientKeys: readonly WorkerRecipientKey[];
   /** The recipient whose sealed answer opened (null until one did). Only it is paid. */
   readonly worker: string | null;
   /** The request as sent on the wire. */
   request: SerializedHttpRequest;
-  /** Decrypt a complete body; bodies the pool itself answered pass through. Throws on tampering. */
-  openBody(body: Uint8Array): Uint8Array;
-  /** Decrypt streamed bytes into plaintext SSE. Throws on tampering. */
-  pushStream(chunk: Uint8Array): Uint8Array;
+  /**
+   * Decrypt a complete body that arrived with HTTP `status`; bodies the pool
+   * itself answered pass through. Throws on tampering, including a sealed
+   * answer relabelled with another status.
+   */
+  openBody(body: Uint8Array, status: number): Uint8Array;
+  /** Decrypt streamed bytes of a stream that started with HTTP `status` into plaintext SSE. Throws on tampering. */
+  pushStream(chunk: Uint8Array, status: number): Uint8Array;
   /** True once the worker's end marker verified. */
   readonly verified: boolean;
   /** False when the usage the pool showed in the clear (what it bills) differs from the worker's sealed usage. */
@@ -81,12 +93,13 @@ export interface WorkerSealOptions {
   /** Workers not to encrypt for: they handed this request back busy (WORKER_REASSIGN_CODE). */
   avoid?: ReadonlySet<string>;
   /**
-   * Encrypt only for these workers: the ones an earlier attempt of the same
-   * request was encrypted for (a retry after a payment, say). Only a handback
-   * or a failover shows a request to new workers; with none of these still
-   * held, the seal fails before anything is encrypted.
+   * Encrypt only to these workers and keys: the ones an earlier attempt of
+   * the same request was encrypted to (a retry after a payment, say). Only a
+   * handback or a failover shows a request to new workers or keys; with none
+   * of these still held under the same key, the seal fails before anything
+   * is encrypted.
    */
-  pin?: readonly string[];
+  pin?: readonly WorkerRecipientKey[];
 }
 
 export interface WorkerE2EClient {

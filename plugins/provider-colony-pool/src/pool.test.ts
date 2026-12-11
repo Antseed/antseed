@@ -392,7 +392,7 @@ describe('colony pool', () => {
     const response = await provider.handleRequest({ ...plainRequest('tools', true), body: sealed.body });
     expect(response.statusCode).toBe(200);
     expect(upstream.requests.at(-1)!.body).toMatchObject({ messages, tools, tool_choice: 'auto' });
-    const plain = dec(sealed.opener.pushStream(response.body));
+    const plain = dec(sealed.opener.pushStream(response.body, 200));
     expect(plain).toContain('"tool_calls":[{"index":0,"id":"call_2"');
     expect(sealed.opener.verified).toBe(true);
   });
@@ -426,7 +426,7 @@ describe('colony pool', () => {
     expect(JSON.stringify(upstream.requests.at(-1)!.body)).toContain(PROMPT);
     expect(upstream.requests.at(-1)!.body).toMatchObject({ model: LOCAL_MODEL, stream_options: { include_usage: true } });
 
-    const plain = dec(sealed.opener.pushStream(response.body));
+    const plain = dec(sealed.opener.pushStream(response.body, 200));
     expect(plain).toContain(ANSWER.slice(0, 5));
     expect(plain).toContain('[DONE]');
     expect(sealed.opener.verified).toBe(true);
@@ -465,7 +465,7 @@ describe('colony pool', () => {
     const response = await provider.handleRequest(request);
     expect(response.statusCode).toBe(200);
     expect(dec(response.body)).not.toContain(ANSWER);
-    expect(JSON.parse(dec(sealed.opener.openBody(response.body))).choices[0].message.content).toBe(ANSWER);
+    expect(JSON.parse(dec(sealed.opener.openBody(response.body, 200))).choices[0].message.content).toBe(ANSWER);
   });
 
   it('splits a large non-streamed answer across frames instead of dropping the worker', async () => {
@@ -477,13 +477,13 @@ describe('colony pool', () => {
       const { sealed, request } = await buyerSeal('req-large', false);
       const response = await provider.handleRequest(request);
       expect(response.statusCode).toBe(200);
-      expect(JSON.parse(dec(sealed.opener.openBody(response.body))).choices[0].message.content).toBe(jsonAnswer);
+      expect(JSON.parse(dec(sealed.opener.openBody(response.body, 200))).choices[0].message.content).toBe(jsonAnswer);
     } finally {
       jsonAnswer = ANSWER;
     }
     const { sealed, request } = await buyerSeal('req-after', false);
     const after = await provider.handleRequest(request);
-    expect(JSON.parse(dec(sealed.opener.openBody(after.body))).choices[0].message.content).toBe(ANSWER);
+    expect(JSON.parse(dec(sealed.opener.openBody(after.body, 200))).choices[0].message.content).toBe(ANSWER);
   });
 
   it('refuses plaintext buyer requests', async () => {
@@ -551,7 +551,7 @@ describe('colony pool', () => {
     // The worker serves the next request.
     const { sealed, request } = await buyerSeal('req-after-huge', false);
     const after = await provider.handleRequest(request);
-    expect(JSON.parse(dec(sealed.opener.openBody(after.body))).choices[0].message.content).toBe(ANSWER);
+    expect(JSON.parse(dec(sealed.opener.openBody(after.body, 200))).choices[0].message.content).toBe(ANSWER);
     // The largest answer it lets through still fits the buyer's frame, as the seller sends it.
     const largest = encodeFrame({
       type: MessageType.HttpResponse,
@@ -604,7 +604,7 @@ describe('colony pool', () => {
     const fast = await buyerSeal('req-meanwhile', false);
     const answered = await Promise.race([provider.handleRequest(fast.request), sleep(3_000).then(() => null)]);
     expect(answered?.statusCode).toBe(200);
-    expect(JSON.parse(dec(fast.sealed.opener.openBody(answered!.body))).choices[0].message.content).toBe(ANSWER);
+    expect(JSON.parse(dec(fast.sealed.opener.openBody(answered!.body, 200))).choices[0].message.content).toBe(ANSWER);
     // The slow buyer's answer still waits for it, not read ahead of it.
     expect(slowChunks).toBe(1);
     expect(slowEnded).toBe(false);

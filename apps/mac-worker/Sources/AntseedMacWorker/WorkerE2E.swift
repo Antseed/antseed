@@ -8,6 +8,9 @@ enum WorkerE2E {
     static let version = 3
     /// Most workers one request is encrypted for.
     static let maxRecipients = 3
+    /// The one route a worker serves. The request AAD binds it, so a pool can't send a request elsewhere.
+    static let routeMethod = "POST"
+    static let routePath = "/v1/chat/completions"
 
     enum Failure: Error, LocalizedError {
         case notEncrypted
@@ -50,8 +53,9 @@ enum WorkerE2E {
         return try AES.GCM.open(box, using: key, authenticating: Data(aad.utf8))
     }
 
-    static func responseAAD(_ seq: Int, end: Bool) -> String {
-        "\(info)|resp|\(seq)\(end ? "|end" : "")"
+    /// Binds the HTTP status the worker answers with too, so a pool can't relabel a sealed error as a success.
+    static func responseAAD(status: Int, _ seq: Int, end: Bool) -> String {
+        "\(info)|resp|\(status)|\(seq)\(end ? "|end" : "")"
     }
 
     struct OpenedRequest {
@@ -153,7 +157,8 @@ enum WorkerE2E {
 
     /// Decrypts an inspected request: unwraps the content key with this
     /// worker's own ECDH secret, then the body. The AADs bind the ordered
-    /// recipient list and the model.
+    /// recipient list and the model; the body's also binds the route this
+    /// worker serves, so one sealed for another route doesn't open.
     static func decrypt(_ request: SealedRequest, key: DecryptionKey) throws -> OpenedRequest {
         let epk: P256.KeyAgreement.PublicKey
         do {
@@ -177,7 +182,7 @@ enum WorkerE2E {
         let plaintext: Data
         do {
             let contentKey = SymmetricKey(data: try open(wrapKey, seq: 0, aad: "\(info)|wrap|\(list)|\(model)", request.wrapped))
-            plaintext = try open(contentKey, seq: 0, aad: "\(info)|req|\(list)|\(model)", request.ct)
+            plaintext = try open(contentKey, seq: 0, aad: "\(info)|req|\(routeMethod) \(routePath)|\(list)|\(model)", request.ct)
         } catch {
             throw Failure.malformed
         }
@@ -223,29 +228,29 @@ final class ResponseSealer {
         return ["antseed_e2e": fields]
     }
 
-    /// A complete (non-streamed) body.
-    func sealBody(_ body: Data, usage: [String: Any]?) throws -> Data {
-        let ct = try WorkerE2E.seal(key, seq: 0, aad: WorkerE2E.responseAAD(0, end: true), body)
+    /// A complete (non-streamed) body, answered with HTTP `status`.
+    func sealBody(_ body: Data, status: Int, usage: [String: Any]?) throws -> Data {
+        let ct = try WorkerE2E.seal(key, seq: 0, aad: WorkerE2E.responseAAD(status: status, 0, end: true), body)
         var envelope = envelope(["v": WorkerE2E.version, "ct": ct.base64EncodedString()], seq: 0)
         if let usage { envelope["usage"] = usage }
         return Data(try jsonString(envelope).utf8)
     }
 
-    /// One SSE event (`data: …`, without the blank-line separator).
-    func sealEvent(_ event: String, usage: [String: Any]? = nil) throws -> Data {
+    /// One SSE event (`data: …`, without the blank-line separator) of a stream started with HTTP `status`.
+    func sealEvent(_ event: String, status: Int, usage: [String: Any]? = nil) throws -> Data {
         let current = seq
         seq += 1
-        let ct = try WorkerE2E.seal(key, seq: current, aad: WorkerE2E.responseAAD(current, end: false), Data(event.utf8))
+        let ct = try WorkerE2E.seal(key, seq: current, aad: WorkerE2E.responseAAD(status: status, current, end: false), Data(event.utf8))
         var out = try "data: " + jsonString(envelope(["seq": current, "ct": ct.base64EncodedString()], seq: current)) + "\n\n"
         if let usage { out += try "data: " + jsonString(["choices": [Any](), "usage": usage]) + "\n\n" }
         return Data(out.utf8)
     }
 
     /// The authenticated end marker; a stream without it fails to verify.
-    func finish() throws -> Data {
+    func finish(status: Int) throws -> Data {
         let current = seq
         seq += 1
-        let ct = try WorkerE2E.seal(key, seq: current, aad: WorkerE2E.responseAAD(current, end: true), Data())
+        let ct = try WorkerE2E.seal(key, seq: current, aad: WorkerE2E.responseAAD(status: status, current, end: true), Data())
         return try Data(("data: " + jsonString(envelope(["seq": current, "end": true, "ct": ct.base64EncodedString()], seq: current)) + "\n\n").utf8)
     }
 }

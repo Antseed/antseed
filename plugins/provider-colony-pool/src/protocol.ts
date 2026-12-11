@@ -1,5 +1,6 @@
 import { isWorkerAttestation, type WorkerAttestation, type WorkerKeyCertificate } from '@antseed/node/worker-e2e';
 import type { ServicePricing } from '@antseed/node';
+import type { WebSocket } from 'ws';
 
 /**
  * Colony pool wire protocol (v1).
@@ -21,6 +22,13 @@ export const COLONY_POOL_PROTOCOL_VERSION = 1;
  * answer goes in chunks and is bounded only by the pool's own limit.
  */
 export const MAX_BUFFERED_RESPONSE_BYTES = 15 * 1024 * 1024;
+
+/** Sends `frame` as JSON when `ws` is open; false when it is not (a dropped worker or a closing pool). */
+export function sendFrame(ws: WebSocket | null, frame: PoolFrame | WorkerFrame): boolean {
+  if (!ws || ws.readyState !== ws.OPEN) return false;
+  ws.send(JSON.stringify(frame));
+  return true;
+}
 
 /** Message a worker signs (EIP-191 personal_sign) to prove its address. */
 export function workerAuthMessage(poolId: string, nonce: string): string {

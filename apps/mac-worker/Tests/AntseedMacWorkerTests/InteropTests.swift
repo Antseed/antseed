@@ -33,8 +33,9 @@ final class InteropTests: XCTestCase {
         )
     }
 
+    /// sealRequest({ worker, buyer }) in @antseed/node/worker-e2e, for POST /v1/chat/completions.
     func testOpensARequestSealedByTheBuyerAndVerifiesItsBinding() throws {
-        let body = #"{"model":"qwen2.5-0.5b","stream":true,"antseed_e2e":{"v":3,"recipients":[{"worker":"0x70997970C51812dc3A010C7d01b50e0d17dc79C8","epk":"BPQkh7pyUxv3QVK83Q4KAyvKRpaUtRgn6fP/okQNz6sAW2h9oosHvoLZuhZHgpgJpp+VosytNOGDvc1dm7qnFsA=","wk":"eUKFGQo95l9JWaVPgBwgiK1887YmlUv6tuGWbRTpTG7qpDbiw+FWiF5f0HAqI87Y"}],"ct":"sjt09i7KQOxQPEhQU1Koj2zYsABtsCafzKWK9YfCnK5x3Jg/u/qLnUAZklY7dHrT+CW16CQ76zgJS8TgAkTbudKxIdkY32OkvGXhjLQBGDPPchK+tnCvy3UKTEGQjomhmcX9P7NPayzUq+Ha","buyer":"0x3C44CdDdB6a900fa2b585dd299e03d12FA4293BC","channel":"0xcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcd","exp":2000000000,"sig":"0xac8e502271d1970675990d0fd234d63105fb29671038b4688468197a48f052102b214bb3a0bd8c7fc7fab05e9701207171d2a5967efae07c3d056a56374a035d1b"}}"#
+        let body = #"{"model":"qwen2.5-0.5b","stream":true,"antseed_e2e":{"v":3,"recipients":[{"worker":"0x70997970C51812dc3A010C7d01b50e0d17dc79C8","epk":"BAQipAckWjR3Cu2Q2MG+u+jMLhzlzesEVp+jvzYZ79vBIYdeArfCM7Dx51+Uv6CpZq7chYTxuRWh0gBQCSE/AN0=","wk":"GFpYtMwHBQqCxQZqfl2V3KjUgkcgHa48jBxXi3GuPAroXgDuf4nK+QxwuCB1OPoy"}],"ct":"Ww31Q/JEqNwIRnQYgWzhH9ijbvEvF/dToy0HYoJBmVwGsbCpQ7XIlONcPZGMFQCkD2q25sba9wD+S05wmFFn06oLDm4zlJJ93TctEAC0o+rKFMIhcu7UUW3/M6GaeAli3nxBHQQ3YOJqt8Xn","buyer":"0x3C44CdDdB6a900fa2b585dd299e03d12FA4293BC","channel":"0xcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcd","exp":2000000000,"sig":"0x9742b55275ddd202aa328be3fad98e994df6581bae0d7c3070bf751c31dee4211d75690fa52df82a29238aacd4b82b00a32f0dfea95daad36c3a0ee2cab7d09c1b"}}"#
         let worker = "0x70997970C51812dc3A010C7d01b50e0d17dc79C8"
         let key = try P256.KeyAgreement.PrivateKey(rawRepresentation: try Data(hexString: "c9afa9d845ba75166b5c215767b1d6934e50c3db36e89b127b8a622b120f6721"))
         let opened = try WorkerE2E.openRequest(Data(body.utf8), workerAddress: worker, key: key)
@@ -57,9 +58,18 @@ final class InteropTests: XCTestCase {
         XCTAssertEqual(try WorkerE2E.decrypt(sealed, key: key).body, opened.body)
     }
 
+    func testRefusesARequestSealedForAnotherRoute() throws {
+        // sealRequest({ worker, buyer, route: { method: "POST", path: "/v1/embeddings" } }): the request AAD binds the route.
+        let body = Data(#"{"model":"qwen2.5-0.5b","stream":true,"antseed_e2e":{"v":3,"recipients":[{"worker":"0x70997970C51812dc3A010C7d01b50e0d17dc79C8","epk":"BJzZmi9i+ByBefYlJab8VME3ilTtlnlUaeV4PqtyCN2KyCIBKTUn9rVFzDlwzGGN16kgBFH/gA+HE4vew8LzhHs=","wk":"llHtfWCg0x6mmFf9haibHpE3PFB1nx6LbYh2Kvuap1n+wdKK3DZWtdK6OO8b47PF"}],"ct":"jTIR/VLFJrmFrzSxIEo3qpqGSE7Cmo0Dgr8/abUrtvw/NDj29CI3J25MSl35gAbJD2twGUsuaZjM6yLRfJYjNHGDifpH79qwh1S95e9rZ6ojTgUJinbvongryfdGRzZOK6+7mtMvylGeRoq8","buyer":"0x3C44CdDdB6a900fa2b585dd299e03d12FA4293BC","channel":"0xcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcd","exp":2000000000,"sig":"0x332a2a3c8785dbfe08028ae06afb48640f2ed6ffd476a9910e57d39c4dfb79e174ed575240419e6af10896786c8a4ba5c7eaf6ea0974f7f52dbc71226491d72c1b"}}"#.utf8)
+        let key = try P256.KeyAgreement.PrivateKey(rawRepresentation: try Data(hexString: "c9afa9d845ba75166b5c215767b1d6934e50c3db36e89b127b8a622b120f6721"))
+        let sealed = try WorkerE2E.inspectRequest(body, workerAddress: "0x70997970C51812dc3A010C7d01b50e0d17dc79C8")
+        XCTAssertNotNil(sealed.buyer, "the binding itself verifies")
+        XCTAssertThrowsError(try WorkerE2E.decrypt(sealed, key: key)) { XCTAssertEqual($0 as? WorkerE2E.Failure, .malformed) }
+    }
+
     func testEachRecipientOpensARequestSealedForTwoWorkers() throws {
         // sealRequest({ recipients: [w1, w2], buyer }) in @antseed/node/worker-e2e.
-        let body = Data(#"{"model":"qwen2.5-0.5b","stream":true,"antseed_e2e":{"v":3,"recipients":[{"worker":"0x70997970C51812dc3A010C7d01b50e0d17dc79C8","epk":"BICh5Jgr/pAgDPGInQXnxRc0F0L/dWuurJA53yaN5NmXHEdkn/UtWpcvLbU9MCHwQxXn/Qkryjk5Npwq2+QrDDs=","wk":"qjeMp0Pqos3encqibzGS8JKG+jAR93znG100N85/VOH15X4vWSRrszKsWb61P5oK"},{"worker":"0x90F79bf6EB2c4f870365E785982E1f101E93b906","epk":"BP1peFokuN9LgpGgg9Ejw2ovI4XIGnDkOhIcsF3OuOhNDcwibfBUFMp5cIaFOUpT8dAJYd878rDWfsCG3XW8JTQ=","wk":"MqWFcmPczitoXlFOL3unk2+HJxBwmBGypPNqpxdOv0Vl83lIfh0ZAq6oVjRlsTee"}],"ct":"1dWaylsSxIMKPhn6MSwGO8r+a+BFqU1h8iWVhJcmylzo815cdIIJBWv8tEjoj4Ire5LS1Ou9Tx5bVTl/WhiIo5Ru55KyAniisSyEKrzlS/IimZgXTpXhSLnivGUFryhT0l5+Kqn06XByFUhg","buyer":"0x3C44CdDdB6a900fa2b585dd299e03d12FA4293BC","channel":"0xcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcd","exp":2000000000,"sig":"0x19940421401d79a2842711c90277ce01906ca966ff4f3d28c5967e322244786243cf11260c2b60379391b59645dc9f2cf7cd034a5bd16a4983dcce10f775f2a81c"}}"#.utf8)
+        let body = Data(#"{"model":"qwen2.5-0.5b","stream":true,"antseed_e2e":{"v":3,"recipients":[{"worker":"0x70997970C51812dc3A010C7d01b50e0d17dc79C8","epk":"BMt6xg+uowiKJ8Rx2k9WJ+OBWvS0+d8U18EdYST4aRv4Ri0rZi2zc5VO6FcZcucyD9Fvgb19O8Za4UTMRifmW5k=","wk":"g+NGao8A0RCk38aIz3/mCP1d8z8hFAMQK9HkZAbTEhVCsj9DlKLwltPp/fGXHFeI"},{"worker":"0x90F79bf6EB2c4f870365E785982E1f101E93b906","epk":"BI7yq3X6sgj3z9tdAql/I4TigL3pWmBX85qq9dJqgQRSkhbyTHfxTJWbMCAgItj+knpsgGO4UTRXZ7C9aGAxr7Y=","wk":"FIGWM8zeixZc0v/rtRIZDxRq9knWyzL8XuZjvbWeUNWHCA6mT1Wheq2nysIuJ9FG"}],"ct":"PmuuSLaoTyM63wQJHUQGUFgkfe9lIoVNABmZ8/4hRSipwM90WpAp2HyxPEqvCFRWhDYbQ3kAjjvMKy3hvlbzM7nE9vUBw8k7Ok2TPTwXcONMLxXencktRvi9xHRrfMpksZVM2unaCnl5lWRv","buyer":"0x3C44CdDdB6a900fa2b585dd299e03d12FA4293BC","channel":"0xcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcd","exp":2000000000,"sig":"0x20216d27fefff5fd3b0959ff36e3729cd30bed23231a8a41fa30f11a71d9645614655085a4a82ec426cce4f4e49800dad0fddc9b9d6bc64478aaef6e40a22e731c"}}"#.utf8)
         let w1 = "0x70997970C51812dc3A010C7d01b50e0d17dc79C8"
         let w2 = "0x90F79bf6EB2c4f870365E785982E1f101E93b906"
         let k1 = try P256.KeyAgreement.PrivateKey(rawRepresentation: try Data(hexString: "c9afa9d845ba75166b5c215767b1d6934e50c3db36e89b127b8a622b120f6721"))
@@ -86,18 +96,61 @@ final class InteropTests: XCTestCase {
 
     func testAnswerNamesTheWorkerAndOpensWithItsResponseKey() throws {
         let sealer = ResponseSealer(key: SymmetricKey(data: Data(repeating: 0x11, count: 32)), worker: "0x90F79bf6EB2c4f870365E785982E1f101E93b906", salt: Data(repeating: 0x22, count: 16))
-        let body = try JSONSerialization.jsonObject(with: try sealer.sealBody(Data(#"{"answer":1}"#.utf8), usage: nil)) as! [String: Any]
+        let body = try JSONSerialization.jsonObject(with: try sealer.sealBody(Data(#"{"answer":1}"#.utf8), status: 200, usage: nil)) as! [String: Any]
         let envelope = body["antseed_e2e"] as! [String: Any]
         XCTAssertEqual(envelope["worker"] as? String, "0x90F79bf6EB2c4f870365E785982E1f101E93b906")
         let key = ResponseSealer.responseKey(base: SymmetricKey(data: Data(repeating: 0x11, count: 32)), salt: Data(repeating: 0x22, count: 16))
-        let plain = try WorkerE2E.open(key, seq: 0, aad: WorkerE2E.responseAAD(0, end: true), Data(base64Encoded: envelope["ct"] as! String)!)
+        let plain = try WorkerE2E.open(key, seq: 0, aad: WorkerE2E.responseAAD(status: 200, 0, end: true), Data(base64Encoded: envelope["ct"] as! String)!)
         XCTAssertEqual(String(decoding: plain, as: UTF8.self), #"{"answer":1}"#)
         // A stream names it on its first event only.
         let stream = ResponseSealer(key: SymmetricKey(data: Data(repeating: 0x11, count: 32)), worker: "0xabc")
-        let first = String(decoding: try stream.sealEvent("data: {}"), as: UTF8.self)
-        let second = String(decoding: try stream.sealEvent("data: {}"), as: UTF8.self)
+        let first = String(decoding: try stream.sealEvent("data: {}", status: 200), as: UTF8.self)
+        let second = String(decoding: try stream.sealEvent("data: {}", status: 200), as: UTF8.self)
         XCTAssertTrue(first.contains(#""worker":"0xabc""#))
         XCTAssertFalse(second.contains("worker"))
+    }
+
+    func testSealsTheAnswerStatusAsNodeDoes() throws {
+        let base = SymmetricKey(data: Data(repeating: 0x11, count: 32))
+        let salt = Data(repeating: 0x22, count: 16)
+        let worker = "0x90F79bf6EB2c4f870365E785982E1f101E93b906"
+        // new ResponseSealer(0x11…, worker, 0x22…).sealBody('{"answer":1}', 400) in @antseed/node/worker-e2e.
+        let refusal = try JSONSerialization.jsonObject(with: try ResponseSealer(key: base, worker: worker, salt: salt).sealBody(Data(#"{"answer":1}"#.utf8), status: 400, usage: nil)) as! [String: Any]
+        let ct = try XCTUnwrap((refusal["antseed_e2e"] as? [String: Any])?["ct"] as? String)
+        XCTAssertEqual(ct, "sUSju58i2LzeJcdsRd+Xp71snZvsVv5tf8QYlg==")
+        // The pool relabelling it 200 makes it fail to open: the buyer opens with the status it received.
+        let key = ResponseSealer.responseKey(base: base, salt: salt)
+        XCTAssertThrowsError(try WorkerE2E.open(key, seq: 0, aad: WorkerE2E.responseAAD(status: 200, 0, end: true), Data(base64Encoded: ct)!))
+        XCTAssertNoThrow(try WorkerE2E.open(key, seq: 0, aad: WorkerE2E.responseAAD(status: 400, 0, end: true), Data(base64Encoded: ct)!))
+        // pushStream('data: {}\n\n', 200) then finishStream(200) on the same sealer in Node.
+        let stream = ResponseSealer(key: base, worker: worker, salt: salt)
+        let wire = String(decoding: try stream.sealEvent("data: {}", status: 200) + stream.finish(status: 200), as: UTF8.self)
+        let records = wire.components(separatedBy: "\n\n").filter { !$0.isEmpty }.map { event in
+            (try! JSONSerialization.jsonObject(with: Data(event.dropFirst("data: ".count).utf8)) as! [String: Any])["antseed_e2e"] as! [String: Any]
+        }
+        XCTAssertEqual(records.map { $0["ct"] as? String }, ["rge2tNZ1xrMFkgaYazlrnPGw3UbKV2EQ", "Oqhjh7ujIh8OkyAIwyn/xw=="])
+        XCTAssertEqual(records.last?["end"] as? Bool, true)
+    }
+
+    func testChunksABufferedAnswerToFitThePoolsMessageLimit() throws {
+        // 13 MiB sealed: under the 15 MiB buffered cap, but over the pool's 16 MiB message limit once base64-encoded.
+        let sealed = Data((0..<(13 * 1024 * 1024)).map { UInt8(truncatingIfNeeded: $0 &* 31) })
+        XCTAssertLessThan(sealed.count, WorkerController.maxBufferedAnswerBytes)
+        let frames = WorkerController.chunkFrames(sealed, id: "r1")
+        XCTAssertEqual(frames.count, 4)
+        var joined = Data()
+        for frame in frames {
+            XCTAssertEqual(frame["t"] as? String, "response-chunk")
+            XCTAssertEqual(frame["id"] as? String, "r1")
+            XCTAssertLessThan(try jsonString(frame).utf8.count, 16 * 1024 * 1024)
+            joined += try XCTUnwrap(Data(base64Encoded: try XCTUnwrap(frame["data"] as? String)))
+        }
+        XCTAssertEqual(joined, sealed)
+        // A slice of a larger buffer chunks the same, and nothing is no frames.
+        let slice = (Data([0xff]) + Data("abcdefg".utf8)).dropFirst()
+        XCTAssertEqual(WorkerController.chunkFrames(slice, id: "r2", maxChunkBytes: 3).compactMap { $0["data"] as? String }.map { Data(base64Encoded: $0)! },
+                       [Data("abc".utf8), Data("def".utf8), Data("g".utf8)])
+        XCTAssertTrue(WorkerController.chunkFrames(Data(), id: "r3").isEmpty)
     }
 
     func testResponseKeyFromSaltMatchesNode() {

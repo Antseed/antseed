@@ -30,8 +30,8 @@ import {
   decodeBody,
   encodeBody,
   parseWorkerFrame,
+  sendFrame,
   workerAuthMessage,
-  type PoolFrame,
   type RequestFrame,
   type ServicePrice,
   type WorkerFrame,
@@ -684,7 +684,7 @@ export class ColonyPool {
   }
 
   private async sealedRoundTrip(worker: ConnectedWorker, body: Uint8Array, requestId: string, path: string, timeoutMs: number): Promise<PlainResponse> {
-    const sealed = await sealRequest({ body, worker: worker.address, workerKey: worker.certificate.key });
+    const sealed = await sealRequest({ body, worker: worker.address, workerKey: worker.certificate.key, route: { method: 'POST', path } });
     const req: DispatchRequest = { requestId, method: 'POST', path, headers: { 'content-type': 'application/json' }, body: sealed.body };
     const bytes = requestFrameBytes(req);
     if (bytes > MAX_FRAME_BYTES) throw new RequestTooLargeError(bytes, MAX_FRAME_BYTES);
@@ -699,7 +699,7 @@ export class ColonyPool {
           try {
             const raw = Buffer.concat(chunks);
             const streamed = (headers['content-type'] ?? '').includes('text/event-stream');
-            const plain = streamed ? sealed.opener.pushStream(raw) : sealed.opener.openBody(raw);
+            const plain = streamed ? sealed.opener.pushStream(raw, status) : sealed.opener.openBody(raw, status);
             resolve({ status, headers, body: plain });
           } catch (err) {
             reject(err instanceof Error ? err : new Error(String(err)));
@@ -821,7 +821,7 @@ export class ColonyPool {
     const dispatchId = randomUUID();
     const cancel = (error: Error, failure?: { reason: string; bench: boolean }): void => {
       if (table.get(dispatchId) !== entry) return;
-      this.sendFrame(worker.ws, { t: 'cancel', id: dispatchId });
+      sendFrame(worker.ws, { t: 'cancel', id: dispatchId });
       this.failDispatch(worker, dispatchId, entry, error, failure);
     };
     const onAbort = (): void => cancel(new Error('Request aborted'));
@@ -862,7 +862,7 @@ export class ColonyPool {
     // A new request waits on no buyer: a connection paused for slow buyers is read again.
     this.updatePaused(worker);
     signal?.addEventListener('abort', onAbort, { once: true });
-    this.sendFrame(worker.ws, requestFrame(req, dispatchId, encodeBody(req.body)));
+    sendFrame(worker.ws, requestFrame(req, dispatchId, encodeBody(req.body)));
     return dispatchId;
   }
 
@@ -970,7 +970,7 @@ export class ColonyPool {
       this.log('a connection sent no valid hello in time; closing it');
       ws.close(4001, 'no hello');
     }, HELLO_TIMEOUT_MS);
-    this.sendFrame(ws, { t: 'challenge', version: COLONY_POOL_PROTOCOL_VERSION, pool: this.opts.poolId, nonce, seller: this.opts.seller });
+    sendFrame(ws, { t: 'challenge', version: COLONY_POOL_PROTOCOL_VERSION, pool: this.opts.poolId, nonce, seller: this.opts.seller });
     let worker: ConnectedWorker | null = null;
 
     ws.on('message', (data, isBinary) => {
@@ -985,7 +985,7 @@ export class ColonyPool {
           clearTimeout(helloTimer);
           const address = this.signer(ws, nonce, frame);
           if (!address) return;
-          this.sendFrame(ws, { t: 'stats', id: 'stats', stats: this.opts.ledger.stats(address) });
+          sendFrame(ws, { t: 'stats', id: 'stats', stats: this.opts.ledger.stats(address) });
           ws.close(1000, 'stats sent');
           return;
         }
@@ -1105,7 +1105,7 @@ export class ColonyPool {
     // Every catalog price, not only the services offered now: a worker that joined paused offers none, and resumes on this welcome.
     // And the model each pinned service runs, so a worker without one can let its owner pick.
     const models = this.opts.models?.size ? { models: Object.fromEntries(this.opts.models) } : {};
-    this.sendFrame(ws, { t: 'welcome', workerId: address, accepted, rejected, workerShareBps: this.opts.workerShareBps, prices: this.opts.prices ?? {}, ...models });
+    sendFrame(ws, { t: 'welcome', workerId: address, accepted, rejected, workerShareBps: this.opts.workerShareBps, prices: this.opts.prices ?? {}, ...models });
     this.log(`worker ${address} joined (${worker.agent}${hardened ? ', reports a hardened Mac' : ''}) offering ${accepted.join(', ') || 'nothing'}`);
     this.noteAttestedModels(worker, null);
     this.noteAttested();
@@ -1265,7 +1265,7 @@ export class ColonyPool {
     worker.attestTimer = setTimeout(() => {
       const nonce = randomBytes(32).toString('hex');
       worker.attestNonce = nonce;
-      this.sendFrame(worker.ws, { t: 'attest', nonce });
+      sendFrame(worker.ws, { t: 'attest', nonce });
       // Paused for slow buyers, the pool has not read the answer yet: not the worker's delay.
       const expire = (): void => {
         worker.attestTimer = worker.paused ? setTimeout(expire, 1_000) : null;
@@ -1325,7 +1325,7 @@ export class ColonyPool {
 
   private reject(ws: WebSocket, message: string): void {
     this.log(`rejected a worker: ${message}`);
-    this.sendFrame(ws, { t: 'error', message });
+    sendFrame(ws, { t: 'error', message });
     ws.close(4003, message);
   }
 
@@ -1397,7 +1397,7 @@ export class ColonyPool {
         this.setOffered(worker, frame.services);
         return;
       case 'stats-request':
-        this.sendFrame(worker.ws, { t: 'stats', id: frame.id, stats: this.opts.ledger.stats(worker.address) });
+        sendFrame(worker.ws, { t: 'stats', id: frame.id, stats: this.opts.ledger.stats(worker.address) });
         return;
       case 'accepted': {
         const entry = worker.inflight.get(frame.id);
@@ -1517,10 +1517,6 @@ export class ColonyPool {
     if (services === this.lastServices) return;
     this.lastServices = services;
     for (const listener of this.changeListeners) listener();
-  }
-
-  private sendFrame(ws: WebSocket, frame: PoolFrame): void {
-    if (ws.readyState === ws.OPEN) ws.send(JSON.stringify(frame));
   }
 
   private log(line: string): void {

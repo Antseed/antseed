@@ -100,11 +100,11 @@ describe('worker end-to-end encryption', async () => {
     const sealed = await sealRequest({ body: enc({ model: 'qwen' }), worker: worker.address, workerKey: key.publicKey });
     const { sealer } = openRequest(sealed.body, worker.address, key);
     const usage = { prompt_tokens: 10, completion_tokens: 5 };
-    const response = sealer.sealBody(enc({ choices: [{ message: { content: 'private answer' } }], usage }));
+    const response = sealer.sealBody(enc({ choices: [{ message: { content: 'private answer' } }], usage }), 200);
 
     expect(dec(response)).not.toContain('private answer');
     expect(JSON.parse(dec(response)).usage).toEqual(usage);
-    const plain = sealed.opener.openBody(response);
+    const plain = sealed.opener.openBody(response, 200);
     expect(JSON.parse(dec(plain)).choices[0].message.content).toBe('private answer');
     expect(sealed.opener.verified).toBe(true);
     expect(sealed.opener.usage).toEqual({ authenticated: usage, clear: usage });
@@ -123,14 +123,14 @@ describe('worker end-to-end encryption', async () => {
     ].join('');
 
     let wire = '';
-    for (let i = 0; i < upstream.length; i += 7) wire += dec(sealer.pushStream(new TextEncoder().encode(upstream.slice(i, i + 7))));
-    wire += dec(sealer.finishStream());
+    for (let i = 0; i < upstream.length; i += 7) wire += dec(sealer.pushStream(new TextEncoder().encode(upstream.slice(i, i + 7)), 200));
+    wire += dec(sealer.finishStream(200));
     expect(wire).not.toContain('hel');
     // The pool can meter from the clear usage line alone.
     expect(wire).toContain(JSON.stringify({ choices: [], usage }));
 
     let plain = '';
-    for (let i = 0; i < wire.length; i += 11) plain += dec(sealed.opener.pushStream(new TextEncoder().encode(wire.slice(i, i + 11))));
+    for (let i = 0; i < wire.length; i += 11) plain += dec(sealed.opener.pushStream(new TextEncoder().encode(wire.slice(i, i + 11)), 200));
     expect(plain).toBe(upstream);
     expect(sealed.opener.verified).toBe(true);
     expect(sealed.opener.usage.authenticated).toEqual(usage);
@@ -140,24 +140,24 @@ describe('worker end-to-end encryption', async () => {
     const { worker, key } = setup();
     const sealed = await sealRequest({ body: enc({ model: 'qwen', stream: true }), worker: worker.address, workerKey: key.publicKey });
     const { sealer } = openRequest(sealed.body, worker.address, key);
-    const events = dec(sealer.pushStream(new TextEncoder().encode('data: {"a":1}\n\ndata: {"b":2}\n\n'))).split('\n\n').filter(Boolean);
+    const events = dec(sealer.pushStream(new TextEncoder().encode('data: {"a":1}\n\ndata: {"b":2}\n\n'), 200)).split('\n\n').filter(Boolean);
 
     // Truncated: never reaches the end marker, so it is not attributable.
-    sealed.opener.pushStream(new TextEncoder().encode(`${events[0]}\n\n`));
+    sealed.opener.pushStream(new TextEncoder().encode(`${events[0]}\n\n`), 200);
     expect(sealed.opener.verified).toBe(false);
 
     const second = await sealRequest({ body: enc({ model: 'qwen', stream: true }), worker: worker.address, workerKey: key.publicKey });
     const secondSealer = openRequest(second.body, worker.address, key).sealer;
-    const reordered = dec(secondSealer.pushStream(new TextEncoder().encode('data: {"a":1}\n\ndata: {"b":2}\n\n'))).split('\n\n').filter(Boolean);
-    expect(() => second.opener.pushStream(new TextEncoder().encode(`${reordered[1]}\n\n`))).toThrow(/out of order/);
+    const reordered = dec(secondSealer.pushStream(new TextEncoder().encode('data: {"a":1}\n\ndata: {"b":2}\n\n'), 200)).split('\n\n').filter(Boolean);
+    expect(() => second.opener.pushStream(new TextEncoder().encode(`${reordered[1]}\n\n`), 200)).toThrow(/out of order/);
   });
 
   it('seals each answer to a replayed request under its own salt and key', async () => {
     const { worker, key } = setup();
     const sealed = await sealRequest({ body: enc({ model: 'qwen' }), worker: worker.address, workerKey: key.publicKey });
     // The pool replays the same ciphertext to the worker twice; the answers differ.
-    const first = openRequest(sealed.body, worker.address, key).sealer.sealBody(enc({ answer: 'first' }));
-    const second = openRequest(sealed.body, worker.address, key).sealer.sealBody(enc({ answer: 'second' }));
+    const first = openRequest(sealed.body, worker.address, key).sealer.sealBody(enc({ answer: 'first' }), 200);
+    const second = openRequest(sealed.body, worker.address, key).sealer.sealBody(enc({ answer: 'second' }), 200);
     const envelope = (bytes: Uint8Array) => JSON.parse(dec(bytes)).antseed_e2e as { salt: string; ct: string };
     expect(envelope(first).salt).not.toBe(envelope(second).salt);
 
@@ -169,16 +169,16 @@ describe('worker end-to-end encryption', async () => {
     expect(Buffer.from(xor).equals(Buffer.from(plainXor))).toBe(false);
 
     const bases = (sealed.opener as unknown as { bases: Map<string, Buffer> }).bases;
-    expect(JSON.parse(dec(new ResponseOpener(bases).openBody(first)))).toEqual({ answer: 'first' });
-    expect(JSON.parse(dec(new ResponseOpener(bases).openBody(second)))).toEqual({ answer: 'second' });
+    expect(JSON.parse(dec(new ResponseOpener(bases).openBody(first, 200)))).toEqual({ answer: 'first' });
+    expect(JSON.parse(dec(new ResponseOpener(bases).openBody(second, 200)))).toEqual({ answer: 'second' });
   });
 
   it('rejects a response without its salt', async () => {
     const { worker, key } = setup();
     const sealed = await sealRequest({ body: enc({ model: 'qwen' }), worker: worker.address, workerKey: key.publicKey });
-    const response = JSON.parse(dec(openRequest(sealed.body, worker.address, key).sealer.sealBody(enc({ answer: 1 }))));
+    const response = JSON.parse(dec(openRequest(sealed.body, worker.address, key).sealer.sealBody(enc({ answer: 1 }), 200)));
     delete response.antseed_e2e.salt;
-    expect(() => sealed.opener.openBody(enc(response))).toThrow(/salt/);
+    expect(() => sealed.opener.openBody(enc(response), 200)).toThrow(/salt/);
   });
 
   it('keeps multi-byte characters intact when a chunk splits them at any byte', async () => {
@@ -187,8 +187,8 @@ describe('worker end-to-end encryption', async () => {
       const { worker, key } = setup();
       const sealed = await sealRequest({ body: enc({ model: 'qwen', stream: true }), worker: worker.address, workerKey: key.publicKey });
       const { sealer } = openRequest(sealed.body, worker.address, key);
-      const wire = Buffer.concat([sealer.pushStream(upstream.subarray(0, cut)), sealer.pushStream(upstream.subarray(cut)), sealer.finishStream()]);
-      const plain = Buffer.concat([sealed.opener.pushStream(wire.subarray(0, cut)), sealed.opener.pushStream(wire.subarray(cut))]);
+      const wire = Buffer.concat([sealer.pushStream(upstream.subarray(0, cut), 200), sealer.pushStream(upstream.subarray(cut), 200), sealer.finishStream(200)]);
+      const plain = Buffer.concat([sealed.opener.pushStream(wire.subarray(0, cut), 200), sealed.opener.pushStream(wire.subarray(cut), 200)]);
       expect(plain.equals(Buffer.from(upstream))).toBe(true);
       expect(sealed.opener.verified).toBe(true);
     }
@@ -198,8 +198,42 @@ describe('worker end-to-end encryption', async () => {
     const { worker, key } = setup();
     const sealed = await sealRequest({ body: enc({ model: 'qwen' }), worker: worker.address, workerKey: key.publicKey });
     const poolError = enc({ error: { message: 'No worker is available', type: 'colony_pool_error' } });
-    expect(sealed.opener.openBody(poolError)).toBe(poolError);
+    expect(sealed.opener.openBody(poolError, 503)).toBe(poolError);
     expect(sealed.opener.verified).toBe(false);
+  });
+
+  it('binds the worker\'s HTTP status, so a sealed error relabelled as a success (or the reverse) fails to open', async () => {
+    const { worker, key } = setup();
+    const sealed = await sealRequest({ body: enc({ model: 'qwen' }), worker: worker.address, workerKey: key.publicKey });
+    const { sealer } = openRequest(sealed.body, worker.address, key);
+    const refusal = sealer.sealBody(enc({ error: { message: 'unsupported part', type: 'invalid_request_error' } }), 400);
+    expect(() => sealed.opener.openBody(refusal, 200)).toThrow();
+    expect(sealed.opener.verified).toBe(false);
+    expect(JSON.parse(dec(sealed.opener.openBody(refusal, 400))).error.message).toBe('unsupported part');
+
+    const answer = await sealRequest({ body: enc({ model: 'qwen' }), worker: worker.address, workerKey: key.publicKey });
+    const ok = openRequest(answer.body, worker.address, key).sealer.sealBody(enc({ answer: 1 }), 200);
+    expect(() => answer.opener.openBody(ok, 500)).toThrow();
+
+    // A stream started with another status fails at its first event.
+    const stream = await sealRequest({ body: enc({ model: 'qwen', stream: true }), worker: worker.address, workerKey: key.publicKey });
+    const streamSealer = openRequest(stream.body, worker.address, key).sealer;
+    const wire = Buffer.concat([streamSealer.pushStream(enc('data: {"error":"x"}\n\n'), 400), streamSealer.finishStream(400)]);
+    expect(() => stream.opener.pushStream(wire, 200)).toThrow();
+    expect(() => sealer.sealBody(enc({}), 99)).toThrow(/HTTP status/);
+  });
+
+  it('binds the route the buyer sent the request to, so a pool cannot point it at another', async () => {
+    const { worker, key, binding } = setup();
+    const body = enc({ model: 'qwen', messages: [] });
+    const chat = await sealRequest({ body, worker: worker.address, workerKey: key.publicKey, buyer: binding });
+    expect(dec(openRequest(chat.body, worker.address, key, { method: 'POST', path: '/v1/chat/completions' }).body)).toBe(dec(body));
+    expect(() => openRequest(chat.body, worker.address, key, { method: 'POST', path: '/v1/completions' })).toThrow();
+    expect(() => openRequest(chat.body, worker.address, key, { method: 'PUT', path: '/v1/chat/completions' })).toThrow();
+    // Sealed for another route: a worker serving chat completions can't open it.
+    const other = await sealRequest({ body, worker: worker.address, workerKey: key.publicKey, buyer: binding, route: { method: 'POST', path: '/v1/embeddings' } });
+    expect(() => openRequest(other.body, worker.address, key)).toThrow();
+    await expect(sealRequest({ body, worker: worker.address, workerKey: key.publicKey, route: { method: 'POST', path: 'http://elsewhere/v1/chat/completions' } })).rejects.toThrow(/route/);
   });
 
   it('verifies key certificates for the right pool only, until they expire', async () => {
@@ -371,8 +405,8 @@ describe('worker end-to-end encryption for several recipients', () => {
       expect(opened.recipients).toEqual(workers.map((w) => w.wallet.address));
     }
     // The second recipient answers: the buyer opens it and knows who answered.
-    const answer = openRequest(sealed.body, workers[1]!.wallet.address, workers[1]!.key).sealer.sealBody(enc({ answer: 'two', usage: { completion_tokens: 3 } }));
-    expect(JSON.parse(dec(sealed.opener.openBody(answer)))).toEqual({ answer: 'two', usage: { completion_tokens: 3 } });
+    const answer = openRequest(sealed.body, workers[1]!.wallet.address, workers[1]!.key).sealer.sealBody(enc({ answer: 'two', usage: { completion_tokens: 3 } }), 200);
+    expect(JSON.parse(dec(sealed.opener.openBody(answer, 200)))).toEqual({ answer: 'two', usage: { completion_tokens: 3 } });
     expect(sealed.opener.verified).toBe(true);
     expect(sealed.opener.worker).toBe(workers[1]!.wallet.address);
   });
@@ -381,9 +415,9 @@ describe('worker end-to-end encryption for several recipients', () => {
     const workers = recipients(2);
     const sealed = await sealFor(workers, undefined, enc({ model: 'qwen', stream: true }));
     const { sealer } = openRequest(sealed.body, workers[1]!.wallet.address, workers[1]!.key);
-    const wire = Buffer.concat([sealer.pushStream(new TextEncoder().encode('data: {"choices":[{"delta":{"content":"hi"}}]}\n\n')), sealer.finishStream()]);
+    const wire = Buffer.concat([sealer.pushStream(new TextEncoder().encode('data: {"choices":[{"delta":{"content":"hi"}}]}\n\n'), 200), sealer.finishStream(200)]);
     expect(sealed.opener.worker).toBeNull();
-    expect(dec(sealed.opener.pushStream(wire))).toContain('"hi"');
+    expect(dec(sealed.opener.pushStream(wire, 200))).toContain('"hi"');
     expect(sealed.opener.verified).toBe(true);
     expect(sealed.opener.worker).toBe(workers[1]!.wallet.address);
   });
@@ -400,13 +434,13 @@ describe('worker end-to-end encryption for several recipients', () => {
   it('fails an answer one recipient seals and labels as another\'s', async () => {
     const workers = recipients(2);
     const sealed = await sealFor(workers);
-    const forged = JSON.parse(dec(openRequest(sealed.body, workers[1]!.wallet.address, workers[1]!.key).sealer.sealBody(enc({ answer: 'mine' }))));
+    const forged = JSON.parse(dec(openRequest(sealed.body, workers[1]!.wallet.address, workers[1]!.key).sealer.sealBody(enc({ answer: 'mine' }), 200)));
     forged.antseed_e2e.worker = workers[0]!.wallet.address;
-    expect(() => sealed.opener.openBody(enc(forged))).toThrow();
+    expect(() => sealed.opener.openBody(enc(forged), 200)).toThrow();
     expect(sealed.opener.verified).toBe(false);
     // Naming a worker the request was not encrypted for is refused outright.
     forged.antseed_e2e.worker = Wallet.createRandom().address;
-    expect(() => sealed.opener.openBody(enc(forged))).toThrow(/not encrypted for/);
+    expect(() => sealed.opener.openBody(enc(forged), 200)).toThrow(/not encrypted for/);
   });
 
   it('binds the ciphertext and the buyer\'s signature to the ordered recipient list', async () => {

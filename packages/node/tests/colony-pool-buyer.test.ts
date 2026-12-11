@@ -116,7 +116,7 @@ function deviceAttestation(kind: Device, worker: string, attestationKey: string,
 }
 
 
-function fakePool(opts: { payments?: boolean; bpm?: Record<string, unknown>; failSigning?: boolean; now?: () => number; appleCa?: ReturnType<typeof createTestAppleCa>; deviceNotBefore?: Date; workers?: number; recipients?: number; certSeller?: string; unavailableOnce?: boolean; alwaysUnavailable?: boolean; tamper?: 'ciphertext' | 'usage' | 'seller-cost'; attest?: Attest | Attest[]; device?: Device; requireApple?: boolean; streamTamper?: 'no-end' | 'usage' | 'seller-cost' | 'not-sse' | 'padding'; maxStreamBufferBytes?: number; failover?: boolean; forgeAnswer?: boolean; noHook?: boolean; assignFails?: boolean; reassignOnce?: boolean; reassign?: boolean; paymentRequiredOnce?: boolean; onPayment?: () => void; onAssign?: () => void; dropAttestation?: boolean; policy?: (workers: string[]) => { allowedWorkers?: string[]; allowedTeamIds?: string[] } } = {}) {
+function fakePool(opts: { payments?: boolean; bpm?: Record<string, unknown>; failSigning?: boolean; now?: () => number; appleCa?: ReturnType<typeof createTestAppleCa>; deviceNotBefore?: Date; workers?: number; recipients?: number; certSeller?: string; unavailableOnce?: boolean; alwaysUnavailable?: boolean; tamper?: 'ciphertext' | 'usage' | 'seller-cost'; attest?: Attest | Attest[]; device?: Device; requireApple?: boolean; streamTamper?: 'no-end' | 'usage' | 'seller-cost' | 'not-sse' | 'padding' | 'start-body'; answerStatus?: number; relabelStatus?: number; certClock?: () => number; maxStreamBufferBytes?: number; failover?: boolean; forgeAnswer?: boolean; noHook?: boolean; assignFails?: boolean; reassignOnce?: boolean; reassign?: boolean; paymentRequiredOnce?: boolean; onPayment?: () => void; onAssign?: () => void; dropAttestation?: boolean; policy?: (workers: string[]) => { allowedWorkers?: string[]; allowedTeamIds?: string[] } } = {}) {
   const workers = Array.from({ length: opts.workers ?? 1 }, () => ({ wallet: Wallet.createRandom(), key: generateWorkerEncryptionKey() }));
   let next = 0;
   let unavailable = opts.unavailableOnce === true;
@@ -148,7 +148,7 @@ function fakePool(opts: { payments?: boolean; bpm?: Record<string, unknown>; fai
           workers: chosen.map((index) => {
             const worker = workers[index]!;
             const key = workerKeyHex(worker.key.publicKey);
-            const expires = Math.floor(Date.now() / 1000) + 3600;
+            const expires = (opts.certClock?.() ?? Math.floor(Date.now() / 1000)) + 3600;
             const pool = opts.certSeller ?? SELLER;
             const kind = Array.isArray(opts.attest) ? opts.attest[index] : opts.attest;
             const attested = kind ? attestation(kind, worker.wallet.address, key) : null;
@@ -199,23 +199,26 @@ function fakePool(opts: { payments?: boolean; bpm?: Record<string, unknown>; fai
       const usage = { prompt_tokens: 10, completion_tokens: 5 };
       if (inner.stream) {
         const contentType = opts.streamTamper === 'not-sse' ? 'application/json' : 'text/event-stream';
-        onResponse({ requestId: req.requestId, statusCode: 200, headers: { 'content-type': contentType, [ANTSEED_STREAMING_RESPONSE_HEADER]: '1' }, body: new Uint8Array() }, { streamingStart: true });
+        // A start-frame body is outside the worker's sealed chunks: the pool's own bytes.
+        const startBody = opts.streamTamper === 'start-body' ? enc('data: {"choices":[{"delta":{"content":"pool says hi"}}]}\n\n') : new Uint8Array();
+        onResponse({ requestId: req.requestId, statusCode: 200, headers: { 'content-type': contentType, [ANTSEED_STREAMING_RESPONSE_HEADER]: '1' }, body: startBody }, { streamingStart: true });
         const upstream = `data: ${JSON.stringify({ choices: [{ delta: { content: ANSWER } }] })}\n\ndata: ${JSON.stringify({ choices: [], usage })}\n\ndata: [DONE]\n\n`;
-        const parts = [opened.sealer.pushStream(enc(upstream).subarray(0, 0)), opened.sealer.pushStream(new TextEncoder().encode(upstream))];
+        const parts = [opened.sealer.pushStream(enc(upstream).subarray(0, 0), 200), opened.sealer.pushStream(new TextEncoder().encode(upstream), 200)];
         // The pool bills more than the worker's sealed usage in a clear line of its own.
         if (opts.streamTamper === 'usage') parts.push(new TextEncoder().encode(`data: ${JSON.stringify({ choices: [], usage: { ...usage, completion_tokens: 50 } })}\n\n`));
         // The seller adds its cost estimate to the clear usage, as it does for every token-priced answer.
         if (opts.streamTamper === 'seller-cost') parts.push(new TextEncoder().encode(`data: ${JSON.stringify({ choices: [], usage: { ...usage, estimated_cost: 0.000123 } })}\n\n`));
         // Events the opener ignores: wire bytes without any plaintext.
         if (opts.streamTamper === 'padding') parts.push(new TextEncoder().encode(`data: ${JSON.stringify({ pad: 'x'.repeat(200) })}\n\n`.repeat(50)));
-        if (opts.streamTamper !== 'no-end') parts.push(opened.sealer.finishStream());
+        if (opts.streamTamper !== 'no-end') parts.push(opened.sealer.finishStream(200));
         const sealed = Buffer.concat(parts);
         void onChunk({ requestId: req.requestId, data: sealed.subarray(0, 40), done: false });
         void onChunk({ requestId: req.requestId, data: sealed.subarray(40), done: false });
         void onChunk({ requestId: req.requestId, data: new Uint8Array(), done: true });
         return;
       }
-      let sealed = opened.sealer.sealBody(enc({ choices: [{ message: { content: ANSWER } }], usage }));
+      const status = opts.answerStatus ?? 200;
+      let sealed = opened.sealer.sealBody(enc(status < 400 ? { choices: [{ message: { content: ANSWER } }], usage } : { error: { message: ANSWER, type: 'invalid_request_error' } }), status);
       if (opts.forgeAnswer) {
         // The second recipient answers but claims to be the first, to be paid in its place.
         const envelope = JSON.parse(dec(sealed)) as { antseed_e2e: { worker: string } };
@@ -235,7 +238,8 @@ function fakePool(opts: { payments?: boolean; bpm?: Record<string, unknown>; fai
         }
         sealed = enc(envelope);
       }
-      onResponse({ requestId: req.requestId, statusCode: 200, headers: { 'content-type': 'application/json' }, body: sealed }, { streamingStart: false });
+      // The pool may relabel the worker's status: the sealed answer binds the one the worker sent.
+      onResponse({ requestId: req.requestId, statusCode: opts.relabelStatus ?? status, headers: { 'content-type': 'application/json' }, body: sealed }, { streamingStart: false });
     }),
     cancelProxyRequest: vi.fn(),
     activeRequestCount: () => 0,
@@ -486,6 +490,34 @@ describe('buyer requests to colony pools', () => {
     expect(pool.sealedFor).toEqual([[first], [first]]);
   });
 
+  it('keeps a paid retry on the key its first attempt was encrypted to when the worker\'s wallet is reassigned under another', async () => {
+    let clock = Math.floor(Date.now() / 1000);
+    const sealedBodies = (pool: ReturnType<typeof fakePool>) => pool.wire.filter((req) => req.path !== WORKER_ASSIGN_PATH).map((req) => req.body);
+    // While the buyer pays, another Mac takes over the worker's wallet with a key of its own, and the buyer asks the pool again.
+    const kept = fakePool({
+      workers: 1, now: () => clock, paymentRequiredOnce: true,
+      onPayment: () => { clock += ASSIGNMENT_REFRESH_S; kept.workers[0]!.key = generateWorkerEncryptionKey(); },
+    });
+    const original = kept.workers[0]!.key;
+    // The earlier assignment is still usable: the retry goes to the original key, which the new Mac can't open.
+    await expect(kept.handler.sendRequest(peer, chatRequest('p4'))).rejects.toThrow();
+    expect(kept.assigned).toHaveLength(2);
+    const [first, retry] = sealedBodies(kept);
+    for (const body of [first!, retry!]) {
+      expect(dec(openRequest(body, kept.workers[0]!.wallet.address, original).body)).toContain(PROMPT);
+      expect(() => openRequest(body, kept.workers[0]!.wallet.address, kept.workers[0]!.key)).toThrow();
+    }
+
+    // The original key is no longer usable either: the retry fails closed, encrypted to nobody new.
+    const refused = fakePool({
+      workers: 1, now: () => clock, certClock: () => clock, paymentRequiredOnce: true,
+      onPayment: () => { clock += 3_400; refused.workers[0]!.key = generateWorkerEncryptionKey(); },
+    });
+    await expect(refused.handler.sendRequest(peer, chatRequest('p5'))).rejects.toThrow(/no longer assigned/);
+    expect(refused.assigned).toHaveLength(2);
+    expect(sealedBodies(refused)).toHaveLength(1);
+  });
+
   it('refuses a worker key certified for a different seller', async () => {
     const pool = fakePool({ certSeller: Wallet.createRandom().address });
     await expect(pool.handler.sendRequest(peer, chatRequest('x1'))).rejects.toThrow(/not certified for this seller/);
@@ -599,6 +631,26 @@ describe('buyer requests to colony pools', () => {
   it('fails a stream whose billed usage differs from the worker\'s sealed usage', async () => {
     const pool = fakePool({ streamTamper: 'usage' });
     await expect(pool.handler.sendRequest(peer, chatRequest('e2', true), { onResponseChunk: () => {} })).rejects.toThrow(/differs from its worker/);
+  });
+
+  it('passes a worker\'s sealed error through with its status, and fails one the pool relabels as a success', async () => {
+    const refused = await fakePool({ answerStatus: 400 }).handler.sendRequest(peer, chatRequest('st1'));
+    expect(refused.statusCode).toBe(400);
+    expect(JSON.parse(dec(refused.body)).error.message).toBe(ANSWER);
+    const started = vi.fn();
+    const relabelled = fakePool({ answerStatus: 400, relabelStatus: 200 });
+    await expect(relabelled.handler.sendRequest(peer, chatRequest('st2'), { onResponseStart: started })).rejects.toThrow(/failed verification/);
+    expect(started).not.toHaveBeenCalled();
+    await expect(fakePool({ relabelStatus: 500 }).handler.sendRequest(peer, chatRequest('st3'))).rejects.toThrow(/failed verification/);
+  });
+
+  it('fails a sealed stream whose start frame carries a body, before any of it reaches the client', async () => {
+    const pool = fakePool({ streamTamper: 'start-body' });
+    const started = vi.fn();
+    const chunks = vi.fn();
+    await expect(pool.handler.sendRequest(peer, chatRequest('sb1', true), { onResponseStart: started, onResponseChunk: chunks })).rejects.toThrow(/unsealed body/);
+    expect(started).not.toHaveBeenCalled();
+    expect(chunks).not.toHaveBeenCalled();
   });
 
   it('fails a successful worker stream that is not sealed SSE', async () => {

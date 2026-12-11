@@ -534,6 +534,22 @@ final class WorkerController: ObservableObject {
     /// (MAX_BUFFERED_RESPONSE_BYTES in the pool's protocol.ts), so its buyer never receives it.
     static let maxBufferedAnswerBytes = 15 * 1024 * 1024
 
+    /// Sealed bytes per response-chunk frame: base64 and the JSON around it keep each frame well under
+    /// the pool's 16 MiB WebSocket message limit (MAX_CHUNK_BYTES in the reference worker).
+    static let maxChunkBytes = 4 * 1024 * 1024
+
+    /// A streamed answer starts once output does, so always as a success: errors are answered whole.
+    static let streamStatus = 200
+
+    /// `sealed` as response-chunk frames of `id`, each carrying at most `maxChunkBytes` of it.
+    nonisolated static func chunkFrames(_ sealed: Data, id: String, maxChunkBytes: Int = maxChunkBytes) -> [[String: Any]] {
+        stride(from: 0, to: sealed.count, by: maxChunkBytes).map { at in
+            let start = sealed.startIndex + at
+            let piece = sealed[start..<min(start + maxChunkBytes, sealed.endIndex)]
+            return ["t": "response-chunk", "id": id, "data": piece.base64EncodedString()]
+        }
+    }
+
     /// The owner is using the model: the Mac stops offering it to the pool, so the pool assigns
     /// buyers elsewhere instead of sending requests the Mac would turn away.
     private var ownerUsing = false
@@ -931,7 +947,7 @@ final class WorkerController: ObservableObject {
 
     private func serve(_ frame: [String: Any], id: String) async {
         let connection = socket
-        guard frame["method"] as? String == "POST", frame["path"] as? String == "/v1/chat/completions",
+        guard frame["method"] as? String == WorkerE2E.routeMethod, frame["path"] as? String == WorkerE2E.routePath,
               let bodyB64 = frame["body"] as? String, let body = Data(base64Encoded: bodyB64) else {
             return fail(id, "Unsupported route")
         }
@@ -1070,7 +1086,7 @@ final class WorkerController: ObservableObject {
         let result = try await model.generate(chat: chat, maxTokens: maxTokens, maxPromptTokens: promptLimit, temperature: temperature) { [weak self] output in
             guard stream else { return }
             await self?.startStream(id, connection: connection)
-            guard let event = try? "data: " + jsonString(response.chunk(output)), let sealed = try? sealer.sealEvent(event) else { return }
+            guard let event = try? "data: " + jsonString(response.chunk(output)), let sealed = try? sealer.sealEvent(event, status: Self.streamStatus) else { return }
             await self?.sendOutput(id, sealed, connection: connection)
         }
         noteWitness(result.witness, from: model)
@@ -1079,17 +1095,18 @@ final class WorkerController: ObservableObject {
         var oversize = false
         if stream {
             startStream(id, connection: connection)
-            var tail = try sealer.sealEvent("data: " + jsonString(response.finish(result)))
-            tail += try sealer.sealEvent("data: " + jsonString(EngineChat.Response.usageEvent(usage)), usage: usage)
-            tail += try sealer.sealEvent("data: [DONE]")
-            tail += try sealer.finish()
-            sent = await sendConfirmed(["t": "response-chunk", "id": id, "data": tail.base64EncodedString()], on: connection)
+            var tail = try sealer.sealEvent("data: " + jsonString(response.finish(result)), status: Self.streamStatus)
+            tail += try sealer.sealEvent("data: " + jsonString(EngineChat.Response.usageEvent(usage)), status: Self.streamStatus, usage: usage)
+            tail += try sealer.sealEvent("data: [DONE]", status: Self.streamStatus)
+            tail += try sealer.finish(status: Self.streamStatus)
+            sent = await sendChunks(tail, id: id, connection: connection)
             if sent { sentOutput.insert(id) }
         } else {
-            let sealed = try sealer.sealBody(Data(try jsonString(response.completion(result)).utf8), usage: usage)
+            let sealed = try sealer.sealBody(Data(try jsonString(response.completion(result)).utf8), status: 200, usage: usage)
+            // Decided before sending: the pool discards a larger one whole, so it is never owed.
+            oversize = sealed.count > Self.maxBufferedAnswerBytes
             sent = await sendBufferedBody(sealed, id: id, status: 200, connection: connection)
             if sent { sentOutput.insert(id) }
-            oversize = sealed.count > Self.maxBufferedAnswerBytes
         }
         guard sent, await sendConfirmed(["t": "response-end", "id": id], on: connection), socket === connection else {
             log(sentOutput.contains(id)
@@ -1113,7 +1130,7 @@ final class WorkerController: ObservableObject {
         var detail: [String: Any] = ["message": message, "type": "invalid_request_error"]
         if let code { detail["code"] = code }
         let error: [String: Any] = ["error": detail]
-        guard let body = try? jsonString(error), let sealed = try? sealer.sealBody(Data(body.utf8), usage: nil) else {
+        guard let body = try? jsonString(error), let sealed = try? sealer.sealBody(Data(body.utf8), status: status, usage: nil) else {
             return fail(id, "The worker could not seal its error answer")
         }
         log("refused a request the model can't serve as asked (\(code ?? "invalid_request_error"), HTTP \(status))")
@@ -1122,12 +1139,20 @@ final class WorkerController: ObservableObject {
         }
     }
 
-    /// A whole (not streamed) sealed JSON answer: its response-start and its one chunk, on `connection`.
+    /// A whole (not streamed) sealed JSON answer: its response-start and its chunks, on `connection`.
     /// False when the connection didn't take all of it; nothing more is sent after a send that failed.
     @discardableResult
     private func sendBufferedBody(_ sealed: Data, id: String, status: Int, connection: URLSessionWebSocketTask?) async -> Bool {
         guard await sendConfirmed(["t": "response-start", "id": id, "status": status, "headers": ["content-type": "application/json"]], on: connection) else { return false }
-        return await sendConfirmed(["t": "response-chunk", "id": id, "data": sealed.base64EncodedString()], on: connection)
+        return await sendChunks(sealed, id: id, connection: connection)
+    }
+
+    /// `sealed` in bounded response-chunk frames (chunkFrames), in order; false once one didn't go.
+    private func sendChunks(_ sealed: Data, id: String, connection: URLSessionWebSocketTask?) async -> Bool {
+        for frame in Self.chunkFrames(sealed, id: id) {
+            guard await sendConfirmed(frame, on: connection) else { return false }
+        }
+        return true
     }
 
     /// Sends one streamed output of `id`'s answer, recording that the buyer may now hold it.
@@ -1141,7 +1166,7 @@ final class WorkerController: ObservableObject {
     /// until response-start, so model startup and prefill get that allowance rather than the idle one.
     private func startStream(_ id: String, connection: URLSessionWebSocketTask?) {
         guard startedStreams.insert(id).inserted else { return }
-        send(["t": "response-start", "id": id, "status": 200, "headers": ["content-type": "text/event-stream"]], on: connection)
+        send(["t": "response-start", "id": id, "status": Self.streamStatus, "headers": ["content-type": "text/event-stream"]], on: connection)
     }
 
     // MARK: earnings
