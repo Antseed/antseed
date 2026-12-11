@@ -24,8 +24,11 @@ function electronBinary() {
 test('a buyer under the desktop runtime encrypts for a Colony pool worker and opens its answer', (t) => {
   const binary = process.env.ANTSEED_TEST_ELECTRON ?? electronBinary();
   if (!binary) {
-    assert.ok(!process.env.CI, 'CI installs Electron: its binary is missing');
-    return t.skip('Electron is not installed here');
+    // CI installs Electron unless it was told to skip the download (ELECTRON_SKIP_BINARY_DOWNLOAD), as
+    // a runner without the binary is: only a CI install that should have it fails here.
+    const downloadSkipped = Boolean(process.env.ELECTRON_SKIP_BINARY_DOWNLOAD) && process.env.ELECTRON_SKIP_BINARY_DOWNLOAD !== '0';
+    assert.ok(!process.env.CI || downloadSkipped, 'CI installs Electron: its binary is missing');
+    return t.skip(downloadSkipped ? 'Electron download skipped (ELECTRON_SKIP_BINARY_DOWNLOAD)' : 'Electron is not installed here');
   }
   const output = execFileSync(binary, [path.join(here, 'worker-e2e-roundtrip.mjs')], {
     cwd: path.join(here, '..'),
