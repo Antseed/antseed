@@ -145,14 +145,31 @@ async function forge(args, cwd) {
   return output;
 }
 
-async function waitFor(fn, label, timeoutMs = 30_000, intervalMs = 250) {
+/**
+ * Polls `fn` until it returns a value. Its errors count as "not yet" (an RPC or peer still coming up),
+ * unless `strict`: a check that reads only local state has no such errors, and fails the demo on one.
+ */
+async function waitFor(fn, label, timeoutMs = 30_000, intervalMs = 250, { strict = false } = {}) {
   const deadline = Date.now() + timeoutMs;
   for (;;) {
     stopping.signal.throwIfAborted();
-    const value = await fn().catch(() => null);
+    const value = strict ? await fn() : await fn().catch(() => null);
     if (value) return value;
     if (Date.now() > deadline) throw new Error(`timed out waiting for ${label}`);
     await pause(intervalMs);
+  }
+}
+
+/**
+ * The node internals the demo reads to know when a channel is paid up (no public API has them).
+ * Checked as each node starts, so a renamed one stops the demo by name instead of as a timeout.
+ */
+function requireInternals(owner, label, members) {
+  for (const [path, kind] of members) {
+    const value = path.split('.').reduce((object, key) => object?.[key], owner);
+    if (kind === 'method' ? typeof value !== 'function' : !(value instanceof kind)) {
+      throw new Error(`the demo reads ${label}.${path} (${kind === 'method' ? 'a method' : `a ${kind.name}`}), which this build does not have; update the demo`);
+    }
   }
 }
 
@@ -448,6 +465,10 @@ async function main() {
   sellerNode.registerProvider(poolProvider);
   await sellerNode.start();
   await own(() => sellerNode.stop());
+  requireInternals(sellerNode, 'seller node', [
+    ['_announcer.announce', 'method'], ['_sellerPaymentManager._latestAuth', Map], ['_sellerPaymentManager.getCumulativeSpend', 'method'],
+    ['_sellerPaymentManager.hasInFlightRequests', 'method'], ['_sellerPaymentManager.settleSession', 'method'],
+  ]);
   logTo('pool', `seller node ${sellerNode.peerId} up; workers connect to ws://127.0.0.1:${POOL_PORT}`);
   let macOwner = null;
   if (VIDEO) macOwner = await startVideoDashboards({ provider, A, poolAddress, sellerDir, sellerNode });
@@ -497,11 +518,15 @@ async function main() {
     // (--service): with the pool's pin for it as --model, or else the app's default model, which an
     // unpinned service accepts. A new instance (-n) with a fresh --data-dir keeps the demo away from the
     // installed app's state: its pool, identity, payments and any payout link it has not submitted yet.
+    // In video mode, --link-payout has the app sign a link to the demo owner's wallet once it joins: it
+    // copies the code and writes it to its --log, for the owner to paste in the ANTS dashboard. (The app's
+    // Link wallet button opens its payments page instead, which links the browser wallet it connects.)
     const host = reachableHost();
     const macModel = pins.has(SERVICE) ? ` --model ${pins.get(SERVICE).split('#')[0]}` : '';
+    const macLink = macOwner ? ` --log "$d/activity.log" --link-payout ${macOwner.address}` : '';
     say(`waiting for the Mac app to join. On that Mac, quit Antseed Colony if it is running, then run:`);
     if (host !== '127.0.0.1') say(`  ${C.bold}ssh -N -L ${POOL_PORT}:127.0.0.1:${POOL_PORT} -L 8545:127.0.0.1:8545 ${userInfo().username}@${host} &${C.reset}  ${C.dim}(skip on this Mac)${C.reset}`);
-    say(`  ${C.bold}open -n -a "Antseed Colony" --args --data-dir "$(mktemp -d -t colony-demo)" --pool ws://127.0.0.1:${POOL_PORT} --rpc http://127.0.0.1:8545 --channels ${A.channels} --service ${SERVICE}${macModel}${C.reset}`);
+    say(`  ${C.bold}d="$(mktemp -d -t colony-demo)"; open -n -a "Antseed Colony" --args --data-dir "$d" --pool ws://127.0.0.1:${POOL_PORT} --rpc http://127.0.0.1:8545 --channels ${A.channels} --service ${SERVICE}${macModel}${macLink}${C.reset}`);
     say(`${C.dim}(a throwaway data directory: the demo never touches the app's usual state)${C.reset}`);
     if (host === '127.0.0.1') say(`${C.dim}(for a Mac on the LAN, run this with DEMO_BIND=0.0.0.0 for its tunnel command)${C.reset}`);
   }
@@ -529,7 +554,8 @@ async function main() {
   const poolReader = new Contract(poolAddress, ['function payoutNonce(address) view returns (uint256)', 'function payoutDigest(address,address,uint256) view returns (bytes32)'], provider);
   for (const w of workers) {
     if (w.external && macOwner) {
-      say(`${w.name.padEnd(9)} the app signs a link for ${macOwner.address}; its owner pastes it in Rewards → Link a Mac…`);
+      say(`${w.name.padEnd(9)} the app signed a link for ${macOwner.address} when it joined (--link-payout) and copied its code`);
+      say(`          ${C.dim}(also in "$d/activity.log" on that Mac, after "link code"): paste it in the ANTS dashboard, Rewards → Link a Mac…${C.reset}`);
       await waitFor(async () => (await poolClient.payoutOf(w.wallet.address)).toLowerCase() === macOwner.address.toLowerCase(), 'the Mac owner to link', 600_000, 500);
       w.owner = macOwner;
       logTo('chain', `setPayout mac-app → owner ${macOwner.address} (submitted from the ANTS dashboard)`);
@@ -537,9 +563,9 @@ async function main() {
       continue;
     }
     if (w.external) {
-      // The app's own Link button signs this; until its owner pastes the code, credits stay with the Mac's key.
-      // Settlement is checked against whatever payout the pool records by then.
-      say(`${w.name.padEnd(9)} not linked here ${C.dim}(press Link in the app, then paste the code in Rewards)${C.reset}`);
+      // The app's Link wallet button opens its payments page, which links the browser wallet it connects;
+      // until then, credits stay with the Mac's key. Settlement is checked against whatever payout the pool records by then.
+      say(`${w.name.padEnd(9)} not linked here ${C.dim}(its owner can press Link wallet in the app to link a browser wallet)${C.reset}`);
       continue;
     }
     w.owner = Wallet.createRandom().connect(provider);
@@ -566,8 +592,13 @@ async function main() {
     buyer.node = new AntseedNode({ role: 'buyer', dataDir: buyer.dir, identity: buyer.identity, dhtPort: 0, bootstrapNodes, noOfficialBootstrap: true, allowPrivateIPs: true, payments: payments(A.channels) });
     await buyer.node.start();
     await own(() => buyer.node.stop());
+    requireInternals(buyer.node, `buyer ${buyer.name}`, [
+      ['buyerPaymentManager.getActiveSession', 'method'], ['buyerPaymentManager.latestSpendingAuth', 'method'],
+      ['buyerPaymentManager._requestLedgers', Map], ['buyerPaymentManager._workerCreditDue', Map],
+      ['buyerPaymentManager._workerDeliveries.hasOutstanding', 'method'],
+    ]);
     buyer.peer = await waitFor(async () => {
-      await sellerNode._announcer?.announce?.().catch(() => undefined);
+      await sellerNode._announcer.announce().catch(() => undefined);
       const peers = await buyer.node.discoverPeers(SERVICE);
       return peers.find((p) => p.peerId === sellerNode.peerId && (p.capabilities ?? []).includes(WORKER_E2E_CAPABILITY));
     }, 'seller discovery', 60_000, 1000);
@@ -643,7 +674,7 @@ async function main() {
     return covered ? latest : null;
   };
   for (const buyer of BUYERS) {
-    const latest = await waitFor(async () => paidUp(buyer), `${buyer.name}'s payment for its last answer`, 30_000);
+    const latest = await waitFor(async () => paidUp(buyer), `${buyer.name}'s payment for its last answer`, 30_000, 250, { strict: true });
     buyer.signed = BigInt(latest.cumulativeAmount);
     buyer.attributed = decodeWorkerTail(latest.metadata) ?? [];
     say(`${buyer.name.padEnd(5)} channel ${buyer.channelId.slice(0, 14)}…  signed ${usdc(latest.cumulativeAmount)}`);
