@@ -6,8 +6,8 @@ struct AntseedMacWorkerApp: App {
     @StateObject private var worker: WorkerController
 
     init() {
-        let config = WorkerConfig.fromCommandLine()
         do {
+            let config = try WorkerConfig.fromCommandLine()
             let controller = try WorkerController(config: config)
             _worker = StateObject(wrappedValue: controller)
             controller.start()
@@ -20,7 +20,7 @@ struct AntseedMacWorkerApp: App {
                 Snapshots.start(worker: controller, into: directory)
             }
         } catch {
-            // e.g. a damaged key file: say what to do instead of crashing.
+            // e.g. a damaged key file or a plaintext remote --pool: say what to do instead of crashing.
             _ = NSApplication.shared
             let alert = NSAlert()
             alert.messageText = "Antseed Colony could not start"

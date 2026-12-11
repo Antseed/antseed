@@ -228,12 +228,12 @@ final class InteropTests: XCTestCase {
         XCTAssertEqual(enrolled["udid"] as? String, "00000000-0000-1000-8000-0123456789AB")
     }
 
-    func testDeviceVerificationAndANameAreOptIn() {
-        let plain = WorkerConfig.fromCommandLine(["app"])
+    func testDeviceVerificationAndANameAreOptIn() throws {
+        let plain = try WorkerConfig.fromCommandLine(["app"])
         XCTAssertEqual(plain.name, "Mac", "the computer's own name can carry its owner's name")
         XCTAssertFalse(plain.shareDeviceIdentity)
-        XCTAssertTrue(WorkerConfig.fromCommandLine(["app", "--device-verification", "on"]).shareDeviceIdentity)
-        XCTAssertFalse(WorkerConfig.fromCommandLine(["app", "--device-verification", "off"]).shareDeviceIdentity)
+        XCTAssertTrue(try WorkerConfig.fromCommandLine(["app", "--device-verification", "on"]).shareDeviceIdentity)
+        XCTAssertFalse(try WorkerConfig.fromCommandLine(["app", "--device-verification", "off"]).shareDeviceIdentity)
     }
 
     func testAttestationCarriesOnlyAKnownWitness() throws {

@@ -20,11 +20,11 @@ final class ModelChoiceTests: XCTestCase {
     func testKeepsTheChoiceAcrossLaunchesAndTheCommandLineOverridesIt() throws {
         let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString, isDirectory: true)
         defer { try? FileManager.default.removeItem(at: directory) }
-        XCTAssertNil(WorkerConfig.fromCommandLine(["app", "--data-dir", directory.path]).choice)
+        XCTAssertNil(try WorkerConfig.fromCommandLine(["app", "--data-dir", directory.path]).choice)
         let picked = ModelChoice(service: "qwen3.5-9b", model: "mlx-community/Qwen3.5-9B-MLX-4bit@\(commit)")
         try picked.save(in: directory)
-        XCTAssertEqual(WorkerConfig.fromCommandLine(["app", "--data-dir", directory.path]).choice, picked)
-        let override = WorkerConfig.fromCommandLine(["app", "--data-dir", directory.path, "--model", "org/repo@\(commit)"]).choice
+        XCTAssertEqual(try WorkerConfig.fromCommandLine(["app", "--data-dir", directory.path]).choice, picked)
+        let override = try WorkerConfig.fromCommandLine(["app", "--data-dir", directory.path, "--model", "org/repo@\(commit)"]).choice
         XCTAssertEqual(override, ModelChoice(service: ModelChoice.fallback.service, model: "org/repo@\(commit)"))
     }
 

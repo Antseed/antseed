@@ -21,7 +21,7 @@ import { spawn } from 'node:child_process';
 import { createWriteStream, writeFileSync } from 'node:fs';
 import { mkdir, mkdtemp, readFile, rm } from 'node:fs/promises';
 import { createServer } from 'node:http';
-import { networkInterfaces, tmpdir } from 'node:os';
+import { networkInterfaces, tmpdir, userInfo } from 'node:os';
 import { join, resolve } from 'node:path';
 import { setTimeout as sleep } from 'node:timers/promises';
 import { fileURLToPath } from 'node:url';
@@ -491,17 +491,19 @@ async function main() {
     say(`${name}: ${wallet.address}`);
   }
   if (EXPECT_WORKERS > LOCAL_WORKERS) {
-    // The join screen takes only wss:// beyond loopback, so a Mac on the LAN joins through --pool, and
-    // checks channels on this demo's chain (--rpc, --channels) rather than Base. It offers SERVICE
+    // The app joins plaintext ws:// only on loopback (window and --pool alike), so a Mac on the LAN reaches
+    // this machine's pool and chain through an SSH tunnel, as its own 127.0.0.1. It joins through --pool
+    // and checks channels on this demo's chain (--rpc, --channels) rather than Base. It offers SERVICE
     // (--service): with the pool's pin for it as --model, or else the app's default model, which an
     // unpinned service accepts. A new instance (-n) with a fresh --data-dir keeps the demo away from the
     // installed app's state: its pool, identity, payments and any payout link it has not submitted yet.
     const host = reachableHost();
     const macModel = pins.has(SERVICE) ? ` --model ${pins.get(SERVICE).split('#')[0]}` : '';
     say(`waiting for the Mac app to join. On that Mac, quit Antseed Colony if it is running, then run:`);
-    say(`  ${C.bold}open -n -a "Antseed Colony" --args --data-dir "$(mktemp -d -t colony-demo)" --pool ws://${host}:${POOL_PORT} --rpc http://${host}:8545 --channels ${A.channels} --service ${SERVICE}${macModel}${C.reset}`);
+    if (host !== '127.0.0.1') say(`  ${C.bold}ssh -N -L ${POOL_PORT}:127.0.0.1:${POOL_PORT} -L 8545:127.0.0.1:8545 ${userInfo().username}@${host} &${C.reset}  ${C.dim}(skip on this Mac)${C.reset}`);
+    say(`  ${C.bold}open -n -a "Antseed Colony" --args --data-dir "$(mktemp -d -t colony-demo)" --pool ws://127.0.0.1:${POOL_PORT} --rpc http://127.0.0.1:8545 --channels ${A.channels} --service ${SERVICE}${macModel}${C.reset}`);
     say(`${C.dim}(a throwaway data directory: the demo never touches the app's usual state)${C.reset}`);
-    if (host === '127.0.0.1') say(`${C.dim}(a Mac on the LAN also needs DEMO_BIND=0.0.0.0 here)${C.reset}`);
+    if (host === '127.0.0.1') say(`${C.dim}(for a Mac on the LAN, run this with DEMO_BIND=0.0.0.0 for its tunnel command)${C.reset}`);
   }
   // Only workers verified for SERVICE count, and the same set is linked and paid below.
   const ready = await waitFor(async () => {

@@ -47,7 +47,19 @@ struct WorkerConfig {
         return parts[1].count == 40 && parts[1].allSatisfy(\.isHexDigit)
     }
 
-    static func fromCommandLine(_ arguments: [String] = CommandLine.arguments) -> WorkerConfig {
+    enum ConfigError: Error, LocalizedError, Equatable {
+        case invalidPool(String)
+        var errorDescription: String? {
+            switch self {
+            case .invalidPool(let value):
+                "--pool \(value) is not a pool address this app joins: it needs wss://, or ws:// only to this Mac (127.0.0.1, localhost or ::1)."
+            }
+        }
+    }
+
+    /// Throws on a `--pool` that isn't one the app would join from its window (PoolAddress.parse),
+    /// rather than falling back to the saved pool.
+    static func fromCommandLine(_ arguments: [String] = CommandLine.arguments) throws -> WorkerConfig {
         var config = WorkerConfig()
         var service: String?
         var model: String?
@@ -55,7 +67,9 @@ struct WorkerConfig {
         while let flag = iterator.next() {
             guard let value = iterator.next() else { break }
             switch flag {
-            case "--pool": config.poolURL = URL(string: value)
+            case "--pool":
+                guard let url = PoolAddress.parse(value) else { throw ConfigError.invalidPool(value) }
+                config.poolURL = url
             case "--service": service = value
             case "--model": model = value
             case "--engine": config.engineURL = URL(fileURLWithPath: value)

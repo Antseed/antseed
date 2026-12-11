@@ -89,7 +89,7 @@ open -a "Antseed Colony" --args --pool wss://pool.example.com:8790 --name studio
 
 | Option | What it does |
 |---|---|
-| `--pool <url>` | The pool to join, instead of the one saved in the app |
+| `--pool <url>` | The pool to join, instead of the one saved in the app: `wss://`, or `ws://` only to a pool on this Mac |
 | `--service <id>` | The service to serve, instead of the one chosen in the app (default `qwen3.5-2b`) |
 | `--model <repo@commit>` | The model that serves it, pinned to a full 40-character commit, instead of the one chosen in the app. The app refuses an unpinned model, since it could change under the service name |
 | `--name <text>` | The name the pool's operator sees (default: `Mac`) |
