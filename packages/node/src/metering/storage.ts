@@ -116,19 +116,15 @@ export interface ReceiptDayTotals {
  * row): the exact charge of a call billed per request (`charge_usdc`, USDC base units, 10,000
  * to the cent), else its tokens at its unit price, and nothing for a request that failed
  * (status >= 400), which no buyer pays for. `cost_cents` floors every receipt at one cent, so
- * summing it counts requests, not revenue.
+ * summing it counts requests, not revenue. A database from before migration 011 has no
+ * `charge_usdc` (a reader opened read-only runs no migration, and its seller may not have started
+ * since an upgrade), so the charge is read only where the column exists.
  */
-const RECEIPT_REVENUE_CENTS =
-  'CASE WHEN COALESCE(e.status_code, 0) >= 400 THEN 0 WHEN r.charge_usdc IS NOT NULL THEN r.charge_usdc / 10000.0 '
-  + 'ELSE r.total_tokens * r.unit_price_cents_per_thousand_tokens / 1000.0 END';
-
-/**
- * `RECEIPT_REVENUE_CENTS` on a database from before migration 011, which has no `charge_usdc`:
- * a reader opened read-only runs no migration, and its seller may not have started since an upgrade.
- */
-const LEGACY_RECEIPT_REVENUE_CENTS =
-  'CASE WHEN COALESCE(e.status_code, 0) >= 400 THEN 0 '
-  + 'ELSE r.total_tokens * r.unit_price_cents_per_thousand_tokens / 1000.0 END';
+function receiptRevenueSql(hasChargeColumn: boolean): string {
+  return 'CASE WHEN COALESCE(e.status_code, 0) >= 400 THEN 0 '
+    + (hasChargeColumn ? 'WHEN r.charge_usdc IS NOT NULL THEN r.charge_usdc / 10000.0 ' : '')
+    + 'ELSE r.total_tokens * r.unit_price_cents_per_thousand_tokens / 1000.0 END';
+}
 
 export interface RowidChunkSummary<T> {
   /** Highest rowid read; the cursor for the next call. */
@@ -175,7 +171,7 @@ export class MeteringStorage {
       const columns = this.db.pragma('table_info(usage_receipts)') as Array<{ name: string }>;
       this.hasReceiptCharge = columns.some((column) => column.name === 'charge_usdc');
     }
-    return this.hasReceiptCharge ? RECEIPT_REVENUE_CENTS : LEGACY_RECEIPT_REVENUE_CENTS;
+    return receiptRevenueSql(this.hasReceiptCharge);
   }
 
   // --- Metering Events ---
