@@ -1090,7 +1090,9 @@ function extractRequestedService(peer: BuyerPeerView, request: SerializedHttpReq
     return findRoutingService(peer.providerServiceApiProtocols, routingProtocol)?.serviceId;
   }
   // Video routes and data requests name their service outside the body.
-  if (nativeVideoRoute(request) || dataServiceRoute(request)) return requestService(request);
+  const dataRoute = dataServiceRoute(request);
+  if (dataRoute) return dataRoute.service;
+  if (nativeVideoRoute(request)) return requestService(request);
   const parsed = extractRequestBodyFields(request.headers, request.body);
   const service = parsed?.service ?? parsed?.model;
   if (typeof service === 'string' && service.length > 0) return service;
@@ -1104,12 +1106,11 @@ function extractRequestedService(peer: BuyerPeerView, request: SerializedHttpReq
  * accounts (see selectProviderForService).
  */
 function refuseUnservedNamedDataProvider(peer: BuyerPeerView, request: SerializedHttpRequest): void {
-  if (!dataServiceRoute(request)) return;
+  const dataRoute = dataServiceRoute(request);
+  if (!dataRoute) return;
   const named = extractRequestedProvider(request);
-  if (!named) return;
-  const service = extractRequestedService(peer, request);
-  if (service && !selectBillingRoute(peer, request, service)) {
-    throw buyerFault(`Provider "${named}" does not serve the data service "${service}" on http-402`, 'invalid-request');
+  if (named && !selectBillingRoute(peer, request, dataRoute.service)) {
+    throw buyerFault(`Provider "${named}" does not serve the data service "${dataRoute.service}" on http-402`, 'invalid-request');
   }
 }
 

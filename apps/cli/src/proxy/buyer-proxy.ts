@@ -1,4 +1,4 @@
-import { DATA_SERVICE_PATH_PREFIX, dataServiceRoute, isDataProviderResponse, isDataRelayRefusal, nativeVideoRoute, withDataService, type NativeVideoProtocol } from '@antseed/api-adapter'
+import { DATA_SERVICE_PATH_PREFIX, dataServiceRoute, isDataProviderResponse, isDataRelayRefusal, loggableRequestTarget, nativeVideoRoute, withDataService, type NativeVideoProtocol } from '@antseed/api-adapter'
 import { ResourceRoutes } from './resource-routes.js'
 import { prepareVideoRequest, recordVideoAcceptance } from './native-video-proxy.js'
 import { downloadVideo, VideoDownloadSlots } from './video-download.js'
@@ -98,7 +98,6 @@ import {
   rewritePeerPinnedDataService,
   summarizeRequestShape,
   summarizeErrorForLog,
-  loggableRequestTarget,
   requestWantsStreaming,
   parsePeerPinnedService,
   rewritePeerPinnedServiceInBody,
@@ -717,7 +716,8 @@ function sameRoutingServiceTarget(a: RoutingServiceTarget | undefined, b: Routin
 /** Returns `request` with its effective service/model field rewritten to `serviceId`, or unchanged if nothing rewrote. */
 function withRoutedModel(request: SerializedHttpRequest, serviceId: string): SerializedHttpRequest {
   // A data request names its service in the path. Its body is the operation's own and is never rewritten.
-  if (dataServiceRoute(request)) return withDataService(request, serviceId) ?? request
+  const dataRequest = withDataService(request, serviceId)
+  if (dataRequest) return dataRequest
   const rewritten = rewriteRoutedServiceInBody(request.body, request.headers, serviceId)
   return rewritten.overridden
     ? { ...request, body: rewritten.body, headers: rewritten.headers }
@@ -6355,7 +6355,8 @@ export class BuyerProxy {
       peerId: explicitProvider === null && dataServiceProviderCount(selectedPeer, dataService) === 1 ? selectedPeer.peerId : null,
     }
     const dataCall = dataLocationRoute !== null
-    const clientWantsStreaming = requestWantsStreaming(serializedReq.headers, serializedReq.body)
+    // A data call's body is its API's own (a `stream` field in it is the operation's) and its answer is always read whole.
+    const clientWantsStreaming = !dataCall && requestWantsStreaming(serializedReq.headers, serializedReq.body)
     let adaptResponse: ((response: SerializedHttpResponse) => ServiceApiResponseTransformResult) | null = null
     let streamResponseAdapter: StreamingResponseAdapter | null = null
     // The end of a reply that was not streamed, on either path: whether to ask
@@ -6489,11 +6490,9 @@ export class BuyerProxy {
 
     // Forward through P2P
     const videoRoute = nativeVideoRoute(requestForPeer)
-    // Video responses are JSON job objects or a streamed MP4, never SSE.
-    // A data call is one request and one buffered response: its body may carry
-    // a `stream` field of its own, which is the operation's and not a transport choice.
-    // A data call's answer is the API's own: judged by its status, never by inference answer shapes.
-    const wantsStreaming = clientWantsStreaming && !videoRoute && !dataCall
+    // Video responses are JSON job objects or a streamed MP4, never SSE; a data call never asks to
+    // stream (see `clientWantsStreaming`), and its answer is judged by its status, never by inference answer shapes.
+    const wantsStreaming = clientWantsStreaming && !videoRoute
     if (videoRoute?.action === 'retrieve') {
       // The seller hands a job only to the buyer that created it: retrieve with the same wallet.
       const { protocol, resourceId } = videoRoute

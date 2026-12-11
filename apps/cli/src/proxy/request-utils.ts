@@ -1,5 +1,5 @@
 import { isRouterOptions, shouldEmitDebugLine, type PeerInfo, type RouterOptions, type SerializedHttpRequest, type SerializedHttpResponse } from '@antseed/node'
-import { DATA_SERVICE_PATH_PREFIX, dataServicePath, dataServiceRoute, extractRequestBodyFields, forEachMultipartPart, headerValue, isMultipartFormData, nativeVideoRoute, parseJsonObject, requestService, type DataServiceRoute } from '@antseed/api-adapter'
+import { dataServicePath, dataServiceRoute, extractRequestBodyFields, forEachMultipartPart, headerValue, isMultipartFormData, loggableRequestTarget, nativeVideoRoute, parseJsonObject, requestService, type DataServiceRoute } from '@antseed/api-adapter'
 
 function isTruthyDebugValue(value: string | undefined): boolean {
   return ['1', 'true', 'yes', 'on'].includes((value ?? '').trim().toLowerCase())
@@ -137,17 +137,6 @@ function summarizeMessageShape(messagesRaw: unknown): string {
     `lastRole=${lastRole}`,
     `invalidMsgs=${String(invalidMessages)}`,
   ].join(' ')
-}
-
-/**
- * A request target for the debug log. A data call's API path and query are its caller's own (search
- * terms, record ids), so only its service shows, with how many characters were left out.
- */
-export function loggableRequestTarget(path: string): string {
-  const route = dataServiceRoute({ path })
-  if (route) return `${DATA_SERVICE_PATH_PREFIX}${encodeURIComponent(route.service)}/[${route.remainder.length} chars not logged]`
-  if (!path.toLowerCase().startsWith(DATA_SERVICE_PATH_PREFIX)) return path
-  return `${DATA_SERVICE_PATH_PREFIX}[${path.length - DATA_SERVICE_PATH_PREFIX.length} chars not logged]`
 }
 
 /** A request's shape for the debug log; a data call's body is its API's own, so only its size shows. */

@@ -1,4 +1,4 @@
-import { DATA_SERVICE_PATH_PREFIX, dataServiceRoute } from '@antseed/api-adapter';
+import { DATA_SERVICE_PATH_PREFIX, dataServicePath, dataServiceRoute } from '@antseed/api-adapter';
 import { isDataServiceProtocol, type ServiceApiProtocol } from '@antseed/protocol/service-api';
 import type { ServiceUnitBillingModelsV1 } from '@antseed/protocol/billing';
 import { validateUnitBillingModelForProtocolV1 } from '../billing/unit.js';
@@ -21,7 +21,7 @@ export interface DataServiceConfigError {
  * `/v1/data/<service>/`, and the seller must read the same name back from a path it serves.
  */
 export function isCallableDataServiceName(service: string): boolean {
-  const path = `${DATA_SERVICE_PATH_PREFIX}${encodeURIComponent(service)}/`;
+  const path = dataServicePath({ remainder: '/' }, service);
   return isUnambiguousDataRequestPath(path) && dataServiceRoute({ path })?.service === service;
 }
 

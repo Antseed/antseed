@@ -98,6 +98,18 @@ export function dataServicePath(route: Pick<DataServiceRoute, 'remainder'>, serv
   return `${DATA_SERVICE_PATH_PREFIX}${encodeURIComponent(service)}${route.remainder}`;
 }
 
+/**
+ * A request target fit for a log. A data call's API path and query are its caller's own (search
+ * terms, record ids), so only its service shows, with how many characters were left out; any other
+ * target is returned as it is.
+ */
+export function loggableRequestTarget(path: string): string {
+  const route = dataServiceRoute({ path });
+  if (route) return `${DATA_SERVICE_PATH_PREFIX}${encodeURIComponent(route.service)}/[${route.remainder.length} chars not logged]`;
+  if (!path.toLowerCase().startsWith(DATA_SERVICE_PATH_PREFIX)) return path;
+  return `${DATA_SERVICE_PATH_PREFIX}[${path.length - DATA_SERVICE_PATH_PREFIX.length} chars not logged]`;
+}
+
 /** The same request with another service named in its path; null when it is not a data request. */
 export function withDataService<T extends Pick<SerializedHttpRequest, 'path'>>(request: T, service: string): T | null {
   const route = dataServiceRoute(request);
