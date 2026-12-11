@@ -24,10 +24,15 @@ struct DownloadProgress: Equatable, Sendable {
 
     /// e.g. "Downloading model · 23.4 of 110.2 GB (21%)".
     var label: String {
+        amount.map { "Downloading model · \($0)" } ?? "Downloading model"
+    }
+
+    /// e.g. "23.4 of 110.2 GB (21%)"; nil before anything is on disk and the total is known.
+    var amount: String? {
         if let total, let fraction {
-            return "Downloading model · \(Self.gigabytes(min(done, total))) of \(Self.gigabytes(total)) GB (\(Int(fraction * 100))%)"
+            return "\(Self.gigabytes(min(done, total))) of \(Self.gigabytes(total)) GB (\(Int(fraction * 100))%)"
         }
-        return done > 0 ? "Downloading model · \(Self.gigabytes(done)) GB" : "Downloading model"
+        return done > 0 ? "\(Self.gigabytes(done)) GB" : nil
     }
 
     /// The engine's own count (`reported`, whose total covers the weights) or the blocks its files take

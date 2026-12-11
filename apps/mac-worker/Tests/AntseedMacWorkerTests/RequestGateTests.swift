@@ -207,6 +207,8 @@ final class LocalModelParsingTests: XCTestCase {
         let gb: UInt64 = 1_000_000_000
         XCTAssertEqual(DownloadProgress(done: 23_400_000_000, total: 110_200_000_000).label, "Downloading model · 23.4 of 110.2 GB (21%)")
         XCTAssertEqual(DownloadProgress(done: 0, total: nil).label, "Downloading model")
+        XCTAssertNil(DownloadProgress(done: 0, total: nil).amount)
+        XCTAssertEqual(DownloadProgress(done: 5 * gb, total: 10 * gb).amount, "5.0 of 10.0 GB (50%)")
         XCTAssertEqual(DownloadProgress(done: 3 * gb, total: nil).label, "Downloading model · 3.0 GB")
         // Files beside the weights can take the count past the engine's total: it stops at 100%.
         XCTAssertEqual(DownloadProgress(done: 12 * gb, total: 10 * gb).label, "Downloading model · 10.0 of 10.0 GB (100%)")
