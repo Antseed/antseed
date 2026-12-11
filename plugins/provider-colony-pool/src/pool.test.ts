@@ -19,6 +19,7 @@ import {
   workerKeyCertificateMessage,
   workerKeyHex,
   type AttestedModel,
+  type WorkerEncryptionKey,
   type WorkerKeyCertificate,
 } from '@antseed/node/worker-e2e';
 import { createTestAppleCa } from '@antseed/node/worker-e2e/testing';
@@ -234,13 +235,13 @@ describe('colony pool', () => {
     poolUrl = `ws://127.0.0.1:${port}`;
   }
 
-  function startWorker(opts: { key?: string; channelVerifier?: ChannelVerifier; channelWaitMs?: number; attester?: WorkerAttester; models?: Record<string, string>; paused?: boolean; bind?: boolean } = {}): PoolWorker {
+  function startWorker(opts: { key?: string; encryptionKey?: WorkerEncryptionKey; channelVerifier?: ChannelVerifier; channelWaitMs?: number; attester?: WorkerAttester; models?: Record<string, string>; paused?: boolean; bind?: boolean } = {}): PoolWorker {
     const worker = new PoolWorker({
       poolUrl,
       baseUrl: upstream.url,
       services: { [SERVICE]: LOCAL_MODEL },
       privateKey: opts.key ?? Wallet.createRandom().privateKey,
-      encryptionKey: generateWorkerEncryptionKey(),
+      encryptionKey: opts.encryptionKey ?? generateWorkerEncryptionKey(),
       maxConcurrency: 2,
       // Workers refuse buyer requests they can't verify; these tests don't run a chain.
       channelVerifier: opts.channelVerifier ?? (async () => true),
@@ -1006,16 +1007,18 @@ describe('colony pool', () => {
     const mdm = cachingMdm(3 * DAY_MS);
     await setup({ verifyOnJoin: false, deviceAttestor: mdm, requireDeviceAttestation: true, deviceAttestationIntervalMs: 50 });
     const key = Wallet.createRandom().privateKey;
+    const encryptionKey = generateWorkerEncryptionKey();
     const attester = fakeAttester();
-    const first = startWorker({ key, attester });
+    const first = startWorker({ key, encryptionKey, attester });
     await waitFor(() => pool.workerSummaries()[0]?.appleVerified === true);
     const assignment = await assign() as WorkerKeyCertificate & { deviceAttestation?: { chain: string[]; challenge: string } };
-    expect(assignment.deviceAttestation?.challenge).toBe(deviceAttestationChallenge(first.address, attester.publicKey, TEST_UDID));
+    expect(assignment.deviceAttestation?.challenge)
+      .toBe(deviceAttestationChallenge({ worker: first.address, key: assignment.key, attestationKey: attester.publicKey }, TEST_UDID));
 
     // A reconnect asks again; Apple answers with the cached attestation, which still answers the derived challenge.
     first.stop();
     await waitFor(() => pool.workerSummaries().length === 0);
-    startWorker({ key, attester });
+    startWorker({ key, encryptionKey, attester });
     await waitFor(() => pool.workerSummaries()[0]?.appleVerified === true);
     expect(mdm.asked).toBe(2);
     expect(mdm.issued).toBe(1);
@@ -1044,6 +1047,24 @@ describe('colony pool', () => {
 
     // Same worker and Mac, new attestation key: Apple's cached attestation names the old key, so the Mac waits.
     startWorker({ key, attester: fakeAttester() });
+    await waitFor(() => mdm.asked === 2);
+    await new Promise((resolve) => setTimeout(resolve, 200));
+    expect(mdm.issued).toBe(1);
+    expect(pool.workerSummaries()).toEqual([]);
+  });
+
+  it('needs Apple\'s next attestation when the key buyers seal to changes under the same attestation key', async () => {
+    const mdm = cachingMdm(DAY_MS);
+    await setup({ verifyOnJoin: false, deviceAttestor: mdm, requireDeviceAttestation: true });
+    const key = Wallet.createRandom().privateKey;
+    const attester = fakeAttester();
+    const first = startWorker({ key, attester });
+    await waitFor(() => pool.workerSummaries()[0]?.appleVerified === true);
+    first.stop();
+    await waitFor(() => pool.workerSummaries().length === 0);
+
+    // Apple's cached attestation names the old encryption key: one swapped in (say, held off the Mac) can't borrow it.
+    startWorker({ key, encryptionKey: generateWorkerEncryptionKey(), attester });
     await waitFor(() => mdm.asked === 2);
     await new Promise((resolve) => setTimeout(resolve, 200));
     expect(mdm.issued).toBe(1);

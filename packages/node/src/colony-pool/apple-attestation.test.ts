@@ -4,15 +4,17 @@ import { createTestAppleCa } from './apple-attestation-testing.js';
 import { APPLE_ENTERPRISE_ATTESTATION_ROOT_CA, deviceAttestationNonce, verifyDeviceAttestation } from './apple-attestation.js';
 
 const WORKER = '0x70997970C51812dc3A010C7d01b50e0d17dc79C8';
-const KEY = `04${'ab'.repeat(64)}`;
+const KEY = `04${'cd'.repeat(64)}`;
+const ATTESTATION_KEY = `04${'ab'.repeat(64)}`;
+const SUBJECT = { worker: WORKER, key: KEY, attestationKey: ATTESTATION_KEY };
 const SERIAL = 'C02TEST0MD6T';
 const UDID = '00000000-0000-1000-8000-0123456789AB';
 
 describe('Apple device attestation', () => {
   const ca = createTestAppleCa();
-  const policy = { worker: WORKER, attestationKey: KEY, serialNumber: SERIAL, maxAgeS: 600, roots: [ca.rootPem] };
+  const policy = { ...SUBJECT, serialNumber: SERIAL, maxAgeS: 600, roots: [ca.rootPem] };
   const issue = (overrides: Partial<Parameters<typeof ca.issue>[0]> = {}, challenge = 'c1') =>
-    ({ challenge, chain: ca.issue({ serialNumber: SERIAL, udid: UDID, nonce: deviceAttestationNonce(WORKER, KEY, challenge), ...overrides }) });
+    ({ challenge, chain: ca.issue({ serialNumber: SERIAL, udid: UDID, nonce: deviceAttestationNonce(SUBJECT, challenge), ...overrides }) });
 
   it('embeds Apple\'s Enterprise Attestation Root CA', () => {
     const root = new X509Certificate(APPLE_ENTERPRISE_ATTESTATION_ROOT_CA);
@@ -40,6 +42,9 @@ describe('Apple device attestation', () => {
     expect(verifyDeviceAttestation(issue({ serialNumber: 'OTHER' }), policy).reason).toMatch(/another Mac/);
     expect(verifyDeviceAttestation(issue(), { ...policy, worker: '0x0000000000000000000000000000000000000001' }).reason).toMatch(/another challenge/);
     expect(verifyDeviceAttestation({ ...issue(), challenge: 'c2' }, policy).reason).toMatch(/another challenge/);
+    // The nonce names the key buyers seal to and the attestation key, not only the worker.
+    expect(verifyDeviceAttestation(issue(), { ...policy, key: `04${'ef'.repeat(64)}` }).reason).toMatch(/another challenge/);
+    expect(verifyDeviceAttestation(issue(), { ...policy, attestationKey: `04${'ef'.repeat(64)}` }).reason).toMatch(/another challenge/);
     expect(verifyDeviceAttestation(issue({ notBefore: new Date(Date.now() - 3600_000) }), policy).reason).toMatch(/stale/);
     expect(verifyDeviceAttestation(issue(), { ...policy, roots: [createTestAppleCa().rootPem] }).reason).toMatch(/chain to Apple/);
     // With Apple's real root, a test chain never passes.

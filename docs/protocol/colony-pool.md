@@ -95,8 +95,9 @@ that the certificate recovers to `worker`, that `pool` is the seller it is
 paying, and that it has not expired. When an attestation is present it must
 verify (see [Hardened Macs](#hardened-macs)), but its hardening is never a
 requirement: the worker signs it with a key it chose. A buyer configured with
-`requireAppleVerifiedWorkers` also requires Apple's attestation of the
-worker's Mac. A buyer can also restrict which workers it encrypts for, by
+`requireAppleVerifiedWorkers` also requires Apple's attestation of the Mac
+the operator bound to the worker (see [Apple-verified Macs](#apple-verified-macs)
+for what that does and doesn't prove). A buyer can also restrict which workers it encrypts for, by
 worker address (or by the Apple team that signed the worker app, which the
 worker reports itself and so keeps out other builds, not a Mac the operator
 runs). Without such a list it accepts any worker certified for the seller,
@@ -840,8 +841,9 @@ The attestation key is one the worker certifies itself, so hardening is the
 worker's own report: pools and buyers show it as a label and never require
 it. `COLONY_POOL_ATTESTED_TEAMS` limits which Apple Developer teams earn the
 label, and a pool started with `COLONY_POOL_REQUIRE_ATTESTATION` refuses to
-start. The enforceable check is Apple's attestation through the operator's MDM
-(`COLONY_POOL_MDM_URL` with `COLONY_POOL_REQUIRE_DEVICE_ATTESTATION`; buyers:
+start. The enforceable check is Apple's attestation of the Mac the operator
+bound to the worker, through the operator's MDM (`COLONY_POOL_MDM_URL` with
+`COLONY_POOL_REQUIRE_DEVICE_ATTESTATION`; buyers:
 `requireAppleVerifiedWorkers`).
 
 **Limits.** This is a hardened Mac, not a TEE. Memory is not encrypted, so a
@@ -858,16 +860,18 @@ Optionally, a pool operator runs their own MDM server and the Mac owners who
 want the higher level enroll their Macs in it. Antseed runs no MDM. The pool
 then gets an **Apple Managed Device Attestation** for each enrolled Mac: a
 certificate chain signed by the Apple Enterprise Attestation Root CA that
-states the Mac's serial number, OS version and SIP status, and that answers a
-nonce naming the worker and its attestation key.
+states the Mac's serial number, OS version, SIP and Secure Boot status, and
+that answers a nonce naming the worker, the encryption key buyers seal to and
+its attestation key.
 
 1. The worker's signed attestation names its Mac (`serial`, `udid`): the
    Mac app sends them only once the Mac is enrolled for device verification
    (see above), so the operator's MDM profile sets `DeviceVerification`.
 2. The pool asks its MDM to send that Mac a `DeviceInformation` command
    querying `DevicePropertiesAttestation`, with
-   `DeviceAttestationNonce = sha256("antseed-device-attestation/v1\n" ‖ worker ‖ "\n" ‖ attestationKey ‖ "\n" ‖ challenge)`,
-   where `challenge = hex(sha256("antseed-device-challenge/v1\n" ‖ worker ‖ "\n" ‖ attestationKey ‖ "\n" ‖ udid))`.
+   `DeviceAttestationNonce = sha256("antseed-device-attestation/v2\n" ‖ worker ‖ "\n" ‖ key ‖ "\n" ‖ attestationKey ‖ "\n" ‖ challenge)`,
+   where `challenge = hex(sha256("antseed-device-challenge/v2\n" ‖ worker ‖ "\n" ‖ key ‖ "\n" ‖ attestationKey ‖ "\n" ‖ udid))`,
+   `key` is the certificate's encryption key, and the worker and both keys are lowercase hex.
    The challenge is derived, not random: Apple issues a new attestation for a
    device at most once every 7 days and returns the cached one in between,
    whatever nonce is sent, so the cached one must still answer it, also after
@@ -875,27 +879,33 @@ nonce naming the worker and its attestation key.
    leaf's issue time.
 3. It verifies that the chain leads to Apple's root, that the freshness code
    (OID 1.2.840.113635.100.8.11.1) equals that nonce, that the serial number
-   (…8.9.1) is the one the worker attested, that SIP (…8.13.1) is on, and
-   that the leaf is at most 8 days old. The pool asks again once the
-   attestation is 7 days old, then daily while Apple still returns it, and
-   stops treating the Mac as Apple-verified once it is 8 days old.
+   (…8.9.1) is the one the worker attested, that SIP (…8.13.1) is on, that
+   Secure Boot (…8.13.2) is full, that third-party kernel extensions
+   (…8.13.3) are off, and that the leaf is at most 8 days old. The pool asks
+   again once the attestation is 7 days old, then daily while Apple still
+   returns it, and stops treating the Mac as Apple-verified once it is 8 days
+   old.
 4. Assignments carry `deviceAttestation: { chain, challenge }`. Buyers
-   recompute the nonce from the worker, its certified attestation key and the
-   challenge, and verify the chain themselves (accepting one up to 8 days old,
-   and dropping a cached assignment when it passes that age or a certificate
-   in the chain expires). A buyer with `requireAppleVerifiedWorkers` refuses workers without
-   it.
+   recompute the nonce from the worker, its certified encryption and
+   attestation keys and the challenge, and verify the chain themselves
+   (accepting one up to 8 days old, and dropping a cached assignment when it
+   passes that age or a certificate in the chain expires). A buyer with
+   `requireAppleVerifiedWorkers` refuses workers without it.
 
-Because the nonce names the worker and its attestation key, the pool can't
-reuse one Mac's attestation for another worker. It also means a worker whose
-attestation key changes (a reinstall, or keys created again) is not
-Apple-verified until Apple issues its next attestation, up to 7 days later.
+Because the nonce names the worker and both its keys, the pool can't reuse
+one Mac's attestation for another worker, or for another key of the same
+worker. It also means a worker whose keys change (a reinstall, or keys
+created again) is not Apple-verified until Apple issues its next attestation,
+up to 7 days later.
 
-So "Apple-verified" means: Apple attested, within the last 8 days, that this
-Mac had SIP on and that this worker and attestation key asked for the
-attestation. Turning SIP off needs a reboot into Recovery; in between Apple's
-attestations, it is the app's own attestation every 5 minutes (self-reported,
-see Hardened Macs) that reports SIP, and the app stops serving when it is off.
+So "Apple-verified" means: Apple attested, within the last 8 days, that the
+Mac the operator bound to this worker had SIP on, full Secure Boot and no
+third-party kernel extensions, in an answer to a nonce naming this worker and
+the keys it certifies. It does not prove that those keys are on that Mac
+(see Limits below). Turning SIP off needs a reboot into Recovery; in between
+Apple's attestations, it is the app's own attestation every 5 minutes
+(self-reported, see Hardened Macs) that reports SIP, and the app stops
+serving when it is off.
 
 Pool settings: `COLONY_POOL_MDM_URL`, `COLONY_POOL_MDM_API_KEY`,
 `COLONY_POOL_MDM_WEBHOOK_PORT`, `COLONY_POOL_MDM_WEBHOOK_HOST`,
@@ -910,7 +920,7 @@ front of it and point NanoMDM at that, with
 between hosts, since anyone who sees it can post to the webhook. Set the host
 to another address only when the proxy or tunnel needs it, and keep that
 address unreachable from anywhere else.
-`COLONY_POOL_REQUIRE_DEVICE_ATTESTATION` routes only to Apple-verified Macs.
+`COLONY_POOL_REQUIRE_DEVICE_ATTESTATION` routes only to Apple-verified workers.
 Other MDMs can implement the `DeviceAttestor` interface.
 
 What the operator needs: an MDM server, an Apple MDM push certificate (it
@@ -926,13 +936,21 @@ may run on several Macs, a Mac belongs to one worker). The pool asks Apple
 about a Mac only for the worker it is bound to: a worker naming a Mac bound to
 no one, or to another worker, is never Apple-verified.
 
-**Limits.** Apple vouches for the Mac and its SIP state, not for which app
-holds the decryption key. The owner of an enrolled Mac, running a modified
-app on it or on a second Mac under the bound worker's key, could still
-present the enrolled Mac's attestation.
-Tying the key to the device needs the worker's attestation key to come from the MDM itself (an ACME
-hardware-bound key, whose certificate Apple also attests), which this
-version does not do yet. Prompts are still in unencrypted memory, as above.
+**Limits.** Apple vouches for the Mac and its security state, not for where
+the worker's keys are or which app holds them. The Mac answers whatever
+nonce the operator's MDM sends it, and Apple's certificate carries no key the
+worker holds, so nothing in it shows that the decryption key buyers seal to
+is on that Mac: that rests on the operator's binding of the Mac to the
+worker. The owner of an enrolled Mac, running a modified app on it or on a
+second Mac under the bound worker's keys, could still present the enrolled
+Mac's attestation. `COLONY_POOL_REQUIRE_DEVICE_ATTESTATION` and
+`requireAppleVerifiedWorkers` therefore require an operator-bound Mac that
+Apple attests, not proof of where requests are decrypted.
+Proving that would need the decryption key itself to be one Apple attests:
+an ACME hardware-bound key (device-attest-01), whose attestation certificate
+carries that key, used by the worker as its encryption key. This version
+does not do that. Even then, the attestation covers the Mac, not the app
+using the key. Prompts are still in unencrypted memory, as above.
 
 ## Attribution in SpendingAuth metadata
 

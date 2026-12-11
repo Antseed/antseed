@@ -4,6 +4,12 @@ import { X509Certificate, createHash } from 'node:crypto';
  * Apple Managed Device Attestation (MDA): an Apple-signed certificate the
  * pool operator's own MDM obtains from an enrolled Mac, vouching for its
  * serial number and security state (docs/protocol/colony-pool.md, "Apple-verified Macs").
+ *
+ * It vouches for the Mac, not for where a worker's keys are: the attestation
+ * answers a nonce naming the worker and its keys, but the MDM sends that
+ * nonce to whichever Mac the operator bound to the worker, and no key the
+ * worker holds is in the certificate. That a worker's keys live on the Mac
+ * rests on the operator's binding.
  */
 
 /** Apple Enterprise Attestation Root CA (https://www.apple.com/certificateauthority/), SHA-256 CC:F5:9E:F8:…:F0:5B. */
@@ -38,7 +44,7 @@ const OID = {
 export interface DeviceAttestation {
   /** Base64 DER certificates, leaf first, as the MDM returned them. */
   chain: string[];
-  /** The pool's challenge; the freshness code is deviceAttestationNonce(worker, attestationKey, challenge). */
+  /** The pool's challenge; the freshness code is deviceAttestationNonce(subject, challenge). */
   challenge: string;
 }
 
@@ -62,27 +68,40 @@ export const APPLE_ATTESTATION_REISSUE_S = 7 * 24 * 3600;
 /** Oldest Apple attestation buyers and pools accept: the reissue interval plus a day to fetch the next. */
 export const DEVICE_ATTESTATION_MAX_AGE_S = 8 * 24 * 3600;
 
+/** The worker an attestation is asked for, with the keys its certificate names. */
+export interface DeviceAttestationSubject {
+  worker: string;
+  /** The encryption key buyers seal requests to. */
+  key: string;
+  attestationKey: string;
+}
+
+function subjectLines({ worker, key, attestationKey }: DeviceAttestationSubject): string {
+  return `${worker.toLowerCase()}\n${key.toLowerCase()}\n${attestationKey.toLowerCase()}`;
+}
+
 /**
  * The challenge a pool sends for a worker's Mac. It is derived, not random,
  * so the cached attestation Apple returns within its reissue interval still
  * answers it, also after the worker reconnects or the pool restarts. Freshness
- * comes from the leaf's issue time; the nonce binds the attestation to the
- * worker and its attestation key, so a new key needs Apple's next issuance.
+ * comes from the leaf's issue time; the nonce names the worker and both its
+ * keys, so new keys need Apple's next issuance.
  */
-export function deviceAttestationChallenge(worker: string, attestationKey: string, udid: string): string {
+export function deviceAttestationChallenge(subject: DeviceAttestationSubject, udid: string): string {
   return createHash('sha256')
-    .update(`antseed-device-challenge/v1\n${worker.toLowerCase()}\n${attestationKey.toLowerCase()}\n${udid}`)
+    .update(`antseed-device-challenge/v2\n${subjectLines(subject)}\n${udid}`)
     .digest('hex');
 }
 
 /**
  * The 32-byte `DeviceAttestationNonce` the pool's MDM sends. It names the
- * worker and its attestation key, so an attestation fetched for one worker
- * can't be presented for another, and buyers can recompute it.
+ * worker, the key buyers seal to and its attestation key, so an attestation
+ * fetched for one worker or key can't be presented for another, and buyers
+ * can recompute it.
  */
-export function deviceAttestationNonce(worker: string, attestationKey: string, challenge: string): Buffer {
+export function deviceAttestationNonce(subject: DeviceAttestationSubject, challenge: string): Buffer {
   return createHash('sha256')
-    .update(`antseed-device-attestation/v1\n${worker.toLowerCase()}\n${attestationKey.toLowerCase()}\n${challenge}`)
+    .update(`antseed-device-attestation/v2\n${subjectLines(subject)}\n${challenge}`)
     .digest();
 }
 
@@ -170,9 +189,7 @@ function secureBootLevel(value: Buffer | undefined): string | null {
   return (derString ? value.subarray(2) : value).toString('utf-8').trim().toLowerCase();
 }
 
-export interface DeviceAttestationPolicy {
-  worker: string;
-  attestationKey: string;
+export interface DeviceAttestationPolicy extends DeviceAttestationSubject {
   /** The device the worker says it runs on (from its signed attestation). */
   serialNumber: string;
   /** Oldest acceptable leaf, in seconds before now. */
@@ -183,10 +200,11 @@ export interface DeviceAttestationPolicy {
 }
 
 /**
- * Verifies an MDA chain: it chains to Apple's root, is fresh, answers this
- * worker's nonce, names the worker's Mac, and reports SIP on, full Secure
- * Boot and no third-party kernel extensions: anything less lets code outside
- * Apple's signed system read the worker's memory.
+ * Verifies an MDA chain: it chains to Apple's root, is fresh, answers the
+ * nonce for this worker and its keys, names the worker's Mac, and reports
+ * SIP on, full Secure Boot and no third-party kernel extensions: anything
+ * less lets code outside Apple's signed system read the worker's memory.
+ * It does not prove the worker's keys are on that Mac (see above).
  */
 export function verifyDeviceAttestation(
   attestation: DeviceAttestation,
@@ -224,7 +242,7 @@ export function verifyDeviceAttestation(
   } catch {
     return fail('device attestation certificate is malformed');
   }
-  const expected = deviceAttestationNonce(policy.worker, policy.attestationKey, attestation.challenge);
+  const expected = deviceAttestationNonce(policy, attestation.challenge);
   if (!ext.get(OID.freshnessCode)?.equals(expected)) return fail('device attestation answers another challenge');
 
   const report: DeviceAttestationReport = {

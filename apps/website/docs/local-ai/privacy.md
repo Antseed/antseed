@@ -32,14 +32,14 @@ The Mac app runs as a signed app with the hardened runtime, keeps its decryption
 
 ## Apple-verified Macs
 
-A pool operator can run an MDM server and enroll Macs in it. Apple then attests, about once a week, that the Mac with that serial number has SIP on, in a certificate chain that leads to Apple's Enterprise Attestation root and that names the worker and its attestation key. The operator binds each enrolled Mac to the worker that runs on it.
+A pool operator can run an MDM server and enroll Macs in it. Apple then attests, about once a week, that the Mac with that serial number has SIP on, in a certificate chain that leads to Apple's Enterprise Attestation root and that names the worker and its keys. The operator binds each enrolled Mac to the worker that runs on it.
 
-Buyers verify Apple's chain themselves and accept one up to 8 days old. A buyer whose SDK sets `requireAppleVerifiedWorkers` only uses Apple-verified workers. A pool with `COLONY_POOL_REQUIRE_DEVICE_ATTESTATION` only routes to them.
+Buyers verify Apple's chain themselves and accept one up to 8 days old. A buyer whose SDK sets `requireAppleVerifiedWorkers` only uses Apple-verified workers. A pool with `COLONY_POOL_REQUIRE_DEVICE_ATTESTATION` only routes to them. Apple-verified means Apple attests the Mac the operator bound to the worker; it doesn't prove that the worker's keys, or its decryption of requests, are on that Mac.
 
 ## Limits
 
 - **Not a TEE.** Memory is not encrypted. A kernel exploit or a gap in macOS's enforcement exposes prompts, and so does the engine process today. For hardware-encrypted inference, use [TEE sellers](/docs/verify-tee).
-- **Apple vouches for the Mac, not the app.** The owner of an enrolled Mac could run a modified app under the bound worker's key and still present the Mac's attestation.
+- **Apple vouches for the Mac, not the app.** The owner of an enrolled Mac could run a modified app under the bound worker's key and still present the Mac's attestation. Nor does Apple's attestation show where the worker's keys are: that rests on the operator's binding of the Mac to the worker.
 - **Model reports are self-reported.** Pinned models and file hashes catch a wrong revision or drift, not a modified worker.
 - **Routing is the operator's.** The operator chooses which workers get work, within the set each buyer signed, and may run some of those workers itself (see [The operator picks the workers](#the-operator-picks-the-workers)).
 

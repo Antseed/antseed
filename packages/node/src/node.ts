@@ -422,8 +422,10 @@ export interface NodeConfig {
   maxStreamDurationMs?: number;
   /**
    * Only send colony pools requests for workers whose Mac Apple attests, from
-   * the pool operator's MDM (docs/protocol/colony-pool.md). A worker's own
-   * hardening report is self-signed, so it is shown but never enforced.
+   * the pool operator's MDM (docs/protocol/colony-pool.md). Apple attests the
+   * Mac the operator bound to the worker, not that the worker's keys are on it.
+   * A worker's own hardening report is self-signed, so it is shown but never
+   * enforced.
    */
   requireAppleVerifiedWorkers?: boolean;
   /**

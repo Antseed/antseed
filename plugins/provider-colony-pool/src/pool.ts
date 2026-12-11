@@ -142,7 +142,11 @@ export interface ColonyPoolOptions {
    * a worker naming a Mac bound to no one, or to another worker, gets none.
    */
   deviceBindings?: Map<string, string>;
-  /** Only route to Macs Apple attests through the operator's MDM (SIP on, serial matches). */
+  /**
+   * Only route to workers whose bound Mac Apple attests through the operator's MDM (SIP on, full
+   * Secure Boot, serial matches). It proves the Mac's state, not that the worker's keys are on it:
+   * that rests on `deviceBindings`.
+   */
   requireDeviceAttestation?: boolean;
   /**
    * Service → the model workers must report for it (`repo@revision`); services not listed take any.
@@ -355,7 +359,7 @@ export interface WorkerSummary {
   tokensPerSecond: number;
   /** The worker's latest attestation reports a hardened Mac (self-reported; shown, not enforced). */
   attested: boolean;
-  /** Apple attests this Mac (SIP on) through the operator's MDM. */
+  /** Apple attests the Mac bound to this worker (SIP on, full Secure Boot) through the operator's MDM. */
   appleVerified: boolean;
   /** Smoothed share of buyer dispatches that ended well, null until the first one. */
   reliability: number | null;
@@ -1150,7 +1154,7 @@ export class ColonyPool {
     worker.ws.close(4006, 'renew key certificate');
   }
 
-  /** With `requireDeviceAttestation`, only Macs Apple attests get buyers. */
+  /** With `requireDeviceAttestation`, only workers whose bound Mac Apple attests get buyers. */
   private routable(worker: ConnectedWorker): boolean {
     if (worker.certificate.expires <= Math.floor(Date.now() / 1000) + WORKER_CERTIFICATE_USABILITY_MARGIN_S) return false;
     return !this.opts.requireDeviceAttestation || this.appleVerified(worker);
@@ -1180,8 +1184,10 @@ export class ColonyPool {
 
   /**
    * Apple's attestation counts only beside the worker's own: it is bound to the
-   * serial and attestation key that one reports, so a worker whose app
-   * statement lapsed (optional attestation) is served as plainly unattested.
+   * serial and keys that one reports, so a worker whose app statement lapsed
+   * (optional attestation) is served as plainly unattested. Apple-verified
+   * means Apple attests the Mac the operator bound to this worker, not that
+   * the worker's keys are on it (docs/protocol/colony-pool.md).
    */
   private appleVerified(worker: ConnectedWorker): boolean {
     return worker.attestation !== null && worker.deviceAttestation !== null && worker.deviceValidUntil > Math.floor(Date.now() / 1000);
@@ -1189,9 +1195,8 @@ export class ColonyPool {
 
   /**
    * Ask the operator's MDM for Apple's attestation of the Mac this worker
-   * says it runs on, bound to the worker and its attestation key. Apple
-   * issues a new one at most every 7 days and returns the cached one in
-   * between, so the challenge is derived (deviceAttestationChallenge) and the
+   * says it runs on, naming the worker and its keys. Apple issues a new one
+   * at most every 7 days and returns the cached one in between, so the challenge is derived (deviceAttestationChallenge) and the
    * pool asks again once the attestation is 7 days old, then daily until
    * Apple issues the next. A pool that requires it disconnects workers that fail.
    */
@@ -1200,7 +1205,7 @@ export class ColonyPool {
     // A newer lookup (the worker named another Mac) or a dropped connection makes this one's result moot.
     const current = (): boolean => this.workers.get(worker.address) === worker && worker.deviceGeneration === generation;
     const attestation = worker.attestation;
-    const attestationKey = worker.certificate.attestationKey;
+    const { key, attestationKey } = worker.certificate;
     const retryMs = this.opts.deviceAttestationIntervalMs ?? DEVICE_ATTESTATION_INTERVAL_MS;
     let reason: string | undefined;
     let nextMs = retryMs;
@@ -1210,11 +1215,12 @@ export class ColonyPool {
     } else if (boundTo?.toLowerCase() !== worker.address.toLowerCase()) {
       reason = `the Mac it reports (${attestation.udid}) is not bound to it in COLONY_POOL_MDM_DEVICES`;
     } else {
-      const challenge = deviceAttestationChallenge(worker.address, attestationKey, attestation.udid);
+      const subject = { worker: worker.address, key, attestationKey };
+      const challenge = deviceAttestationChallenge(subject, attestation.udid);
       try {
-        const chain = await this.opts.deviceAttestor!.attest(attestation.udid, deviceAttestationNonce(worker.address, attestationKey, challenge));
+        const chain = await this.opts.deviceAttestor!.attest(attestation.udid, deviceAttestationNonce(subject, challenge));
         const check = verifyDeviceAttestation({ chain, challenge }, {
-          worker: worker.address, attestationKey, serialNumber: attestation.serial, maxAgeS: DEVICE_ATTESTATION_MAX_AGE_S,
+          ...subject, serialNumber: attestation.serial, maxAgeS: DEVICE_ATTESTATION_MAX_AGE_S,
           ...(this.opts.deviceAttestationRoots ? { roots: this.opts.deviceAttestationRoots } : {}),
         });
         if (check.valid && check.report && check.validUntil !== undefined) {

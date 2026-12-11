@@ -44,9 +44,12 @@ export interface NodeWorkerE2EClientOptions {
    */
   recipients?: number;
   /**
-   * Only encrypt to workers on a Mac Apple attests (through the pool
-   * operator's MDM). A worker's hardening report is signed by a key the worker
-   * chose, so it is never a requirement.
+   * Only encrypt to workers whose Mac Apple attests (through the pool
+   * operator's MDM), in an attestation naming the worker and the key requests
+   * are sealed to. It proves the state of the Mac the operator bound to the
+   * worker, not that the worker's keys are on it: that rests on the operator.
+   * A worker's hardening report is signed by a key the worker chose, so it is
+   * never a requirement.
    */
   requireAppleVerifiedWorkers?: boolean;
   /**
@@ -290,7 +293,7 @@ export class NodeWorkerE2EClient implements WorkerE2EClient {
     let request = this.pending.get(key);
     if (!request) {
       this.noteAssign(key, now);
-      request = this.requestAssignment(peer, key, service, assign, usable && !cached.forgotten ? cached : undefined, now)
+      request = this.requestAssignment(peer, key, service, assign, usable && !cached.forgotten ? cached : undefined)
         .finally(() => this.pending.delete(key));
       this.pending.set(key, request);
     }
@@ -329,14 +332,13 @@ export class NodeWorkerE2EClient implements WorkerE2EClient {
     service: string,
     assign: (body: Uint8Array) => Promise<SerializedHttpResponse>,
     previous: HeldAssignment | undefined,
-    now: number,
   ): Promise<HeldAssignment> {
     // The wire's `recipients` is how many certificates to send: the workers held, not those each request is encrypted for.
     const wanted = Math.max(this.recipients, ASSIGNED_WORKERS);
     const offered = parseAssignments(await assign(new TextEncoder().encode(JSON.stringify({ model: service, recipients: wanted }))));
     // Checked against the clock now that the answer is here: a certificate or attestation
     // that expired while the call ran must not encrypt a request.
-    now = this.now();
+    const now = this.now();
     const seen = new Set<string>();
     const workers: WorkerAssignment[] = [];
     let usableUntil = Infinity;
@@ -389,12 +391,13 @@ export class NodeWorkerE2EClient implements WorkerE2EClient {
     }
     let usableUntil = certificate.expires - WORKER_CERTIFICATE_USABILITY_MARGIN_S;
     if (certificate.attestation) usableUntil = Math.min(usableUntil, certificate.attestation.issued + ATTESTATION_MAX_AGE_S);
-    // Apple's attestation must name the Mac the worker attests it runs on, and this worker's key.
+    // Apple's attestation must name the Mac the worker attests it runs on, this worker and its keys.
     // Without the worker's own attestation it names nothing to check against: unless this buyer
     // requires Apple's, the worker is served as unattested (an older pool may still forward it).
     if (certificate.deviceAttestation && (certificate.attestation || this.options.requireAppleVerifiedWorkers)) {
       const device = verifyDeviceAttestation(certificate.deviceAttestation, {
         worker: certificate.worker,
+        key: certificate.key,
         attestationKey: certificate.attestationKey ?? '',
         serialNumber: certificate.attestation?.serial ?? '',
         maxAgeS: DEVICE_ATTESTATION_MAX_AGE_S,

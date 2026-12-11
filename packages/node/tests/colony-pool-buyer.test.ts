@@ -20,6 +20,7 @@ import {
   workerAttestationMessage,
   workerKeyCertificateMessage,
   workerKeyHex,
+  type DeviceAttestationSubject,
 } from '../src/colony-pool/e2e.js';
 
 const enc = (value: unknown) => new TextEncoder().encode(JSON.stringify(value));
@@ -81,7 +82,8 @@ function recordingNegotiator(bpm: Record<string, unknown> = {}, negotiator: Reco
 
 /** A pool with workers that really decrypt and encrypt, behind a fake mux. */
 type Attest = 'hardened' | 'sip-off' | 'forged';
-type Device = 'apple' | 'apple-sip-off' | 'other-mac';
+/** `other-key`: Apple's attestation was asked for another encryption key than the one the worker certifies. */
+type Device = 'apple' | 'apple-sip-off' | 'other-mac' | 'other-key';
 const appleCa = createTestAppleCa();
 
 /** What the pool forwards for an attested worker: its attestation key in the certificate, and a signed attestation. */
@@ -101,7 +103,7 @@ function attestation(kind: Attest, worker: string, key: string) {
   return { attestationKey: certified.hex, attestation: { ...statement, signature } };
 }
 
-function deviceAttestation(kind: Device, worker: string, attestationKey: string, ca = appleCa, notBefore?: Date) {
+function deviceAttestation(kind: Device, subject: DeviceAttestationSubject, ca = appleCa, notBefore?: Date) {
   const challenge = 'mdm-challenge';
   return {
     challenge,
@@ -109,7 +111,7 @@ function deviceAttestation(kind: Device, worker: string, attestationKey: string,
       ...(notBefore ? { notBefore } : {}),
       serialNumber: kind === 'other-mac' ? 'SOMEONEELSE1' : 'C02TEST0MD6T',
       udid: '00000000-0000-1000-8000-0123456789AB',
-      nonce: deviceAttestationNonce(worker, attestationKey, challenge),
+      nonce: deviceAttestationNonce(subject, challenge),
       sip: kind !== 'apple-sip-off',
     }),
   };
@@ -157,7 +159,7 @@ function fakePool(opts: { payments?: boolean; bpm?: Record<string, unknown>; fai
               certificate: worker.wallet.signMessageSync(workerKeyCertificateMessage(pool, key, expires, attested?.attestationKey)),
               // A pool that forwards Apple's proof after the worker's own statement lapsed.
               ...(attested ? (opts.dropAttestation ? { attestationKey: attested.attestationKey } : attested) : {}),
-              ...(attested && opts.device ? { deviceAttestation: deviceAttestation(opts.device, worker.wallet.address, attested.attestationKey, opts.appleCa, opts.deviceNotBefore) } : {}),
+              ...(attested && opts.device ? { deviceAttestation: deviceAttestation(opts.device, { worker: worker.wallet.address, key: opts.device === 'other-key' ? workerKeyHex(generateWorkerEncryptionKey().publicKey) : key, attestationKey: attested.attestationKey }, opts.appleCa, opts.deviceNotBefore) } : {}),
             };
           }),
         });
@@ -539,6 +541,8 @@ describe('buyer requests to colony pools', () => {
     await expect(fakePool({ attest: 'hardened', requireApple: true }).handler.sendRequest(peer, chatRequest('d2'))).rejects.toThrow(/Apple does not attest/);
     await expect(fakePool({ attest: 'hardened', device: 'apple-sip-off' }).handler.sendRequest(peer, chatRequest('d3'))).rejects.toThrow(/SIP off/);
     await expect(fakePool({ attest: 'hardened', device: 'other-mac' }).handler.sendRequest(peer, chatRequest('d4'))).rejects.toThrow(/another Mac/);
+    // Apple's answer names the key requests are sealed to: one asked for another key doesn't cover this one.
+    await expect(fakePool({ attest: 'hardened', device: 'other-key', requireApple: true }).handler.sendRequest(peer, chatRequest('d5'))).rejects.toThrow(/another challenge/);
   });
 
   it('serves a worker whose own attestation lapsed as unattested, unless the buyer requires Apple\'s', async () => {

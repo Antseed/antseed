@@ -15,5 +15,6 @@ export {
   verifyDeviceAttestation,
   type DeviceAttestation,
   type DeviceAttestationReport,
+  type DeviceAttestationSubject,
 } from './apple-attestation.js';
 export { NodeWorkerE2EClient, sellerPayeeAddress } from './client.js';
