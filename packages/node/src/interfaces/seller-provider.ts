@@ -3,6 +3,13 @@ import type { ServiceApiProtocol } from '../types/service-api.js';
 import type { ServiceUnitBillingModelsV1 } from '../types/billing.js';
 import type { ServiceCapabilities, ServiceHealth } from '../discovery/peer-metadata.js';
 
+/**
+ * Set to `1` on a health probe's answer when the provider could not run the
+ * probe only because it is busy (every upstream slot for the service taken):
+ * the checker takes it as inconclusive, never as the model failing.
+ */
+export const PROVIDER_BUSY_HEADER = 'x-antseed-provider-busy';
+
 export interface ProviderTokenPricingUsdPerMillion {
   inputUsdPerMillion: number;
   outputUsdPerMillion: number;
@@ -74,7 +81,8 @@ export interface Provider {
    * Optional handler for the seller's own model health probes, when they must
    * not take the buyer request path: only the in-process health checker calls
    * it, so nothing a buyer sends (a request ID, a body) can select it. Without
-   * it the checker probes through `handleRequest`.
+   * it the checker probes through `handleRequest`. A provider too busy to run
+   * the probe answers with PROVIDER_BUSY_HEADER.
    */
   handleHealthProbe?(req: SerializedHttpRequest): Promise<SerializedHttpResponse>;
 
