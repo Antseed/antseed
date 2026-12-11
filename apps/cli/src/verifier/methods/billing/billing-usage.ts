@@ -1,7 +1,7 @@
 import { decodeHttpRequest, decodeHttpResponse, usageForBilling } from '@antseed/node'
 import { promptTokensOfBody } from '@antseed/node/payments'
 import { isRecord, parseObject, readOutput } from '../shared/output-usage.js'
-import { signedExchange, type SignedSellerRequestV1, type VerifierProbePath } from '../shared/signed-seller-request.js'
+import type { VerifierProbePath } from '../shared/signed-seller-request.js'
 
 /**
  * The billing check's reading of one seller-signed request and answer, in any of the three API shapes the verifier
@@ -74,12 +74,6 @@ export function readSignedBillingUsage(requestPreimage: Uint8Array, responsePrei
     return null
   }
   return readBillingExchange(exchange)
-}
-
-/** Reads a signed request's verified exchange (`signedExchange`); null without one, or without a reading. */
-export function readSignedRequestBillingUsage(request: SignedSellerRequestV1): SignedBillingReadingV1 | null {
-  const exchange = signedExchange(request)
-  return exchange ? readBillingExchange(exchange) : null
 }
 
 /**

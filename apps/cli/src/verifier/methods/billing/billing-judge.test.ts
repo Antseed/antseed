@@ -1280,3 +1280,94 @@ test('a seller that leaves its cache writes out of every call\'s input is UNDERC
   // Blind reads past the edits are still READ_PAST_EDIT.
   assert.ok(judge('X7', { seed: 8 }).diffFindings.includes('READ_PAST_EDIT'))
 })
+
+// ── retried calls ────────────────────────────────────────────────────────────────────────────────────────────────
+
+/**
+ * The canary with each listed call's read set from its own usage (`read`), flagged as retried or not: a retried call was
+ * sent again with the same bytes, so its earlier try may have cached its own prompt.
+ */
+function readAt(input: BillingCanaryInput, ids: readonly string[], read: (usage: BillingCallUsage) => number, retried: boolean): BillingCanaryInput {
+  return {
+    ...input,
+    sessions: input.sessions.map((session) => ({
+      ...session,
+      calls: session.calls.map((call) => (ids.includes(`${session.id}#${call.call}`) && call.usage
+        ? { ...call, usage: { ...call.usage, cachedRead: read(call.usage) }, ...(retried ? { retried: true } : {}) }
+        : call)),
+    })),
+  }
+}
+
+test('retried warm calls that read their own prompt are no READ_ABOVE_PREFIX', () => {
+  const canary = runCanary(seller('C1'), { seed: 8 })
+  const ownPrompt = (usage: BillingCallUsage) => usage.totalInput - 10
+  const fresh = judgeBillingCanary(readAt(canary, ['g0#3', 'g1#5'], ownPrompt, false))
+  assert.deepEqual(calls(fresh, 'READ_ABOVE_PREFIX'), ['g0#3', 'g1#5'])
+  assert.equal(fresh.outcome, 'flag')
+  const retried = judgeBillingCanary(readAt(canary, ['g0#3', 'g1#5'], ownPrompt, true))
+  assert.deepEqual(accusations(retried), [], JSON.stringify(retried.findings))
+  assert.equal(retried.outcome, 'clean', retried.reason ?? '')
+  // An honest retry's read is billed at the cached price and never raises the honest bill's input share.
+  assert.equal(retried.bill.inputOverbilled, false, JSON.stringify(retried.bill))
+})
+
+test('retried edit and branch calls that read their own prompt are no READ_PAST_EDIT or READ_ABOVE_PREFIX', () => {
+  const canary = runCanary(seller('C1'), { seed: 8 })
+  const ownPrompt = (usage: BillingCallUsage) => usage.totalInput - 10
+  const fresh = judgeBillingCanary(readAt(canary, ['x0#4', 'x0#7'], ownPrompt, false))
+  assert.deepEqual(calls(fresh, 'READ_PAST_EDIT'), ['x0#4'])
+  assert.deepEqual(calls(fresh, 'READ_ABOVE_PREFIX'), ['x0#7'])
+  assert.equal(fresh.outcome, 'flag')
+  const retried = judgeBillingCanary(readAt(canary, ['x0#4', 'x0#7'], ownPrompt, true))
+  assert.deepEqual(accusations(retried), [], JSON.stringify(retried.findings))
+  assert.equal(retried.outcome, 'clean', retried.reason ?? '')
+  // The edit calls still count as answered: the check is complete.
+  assert.ok(!codes(retried).has('INCOMPLETE'))
+  // The bounds are still computed for every edit call.
+  assert.deepEqual(judgePrefixEdits(readAt(canary, ['x0#4', 'x0#7'], ownPrompt, true), 0).bounds.map((bound) => bound.id), ['x0#4', 'x0#5', 'x0#6', 'x0#7'])
+})
+
+test('retried first calls are no FIRST_CALL_READ, and a retried full-edit call bounds no fixed prefix', () => {
+  const canary = runCanary(seller('C1'), { seed: 8 })
+  const ownPrompt = (usage: BillingCallUsage) => usage.totalInput - 10
+  const fresh = judgeBillingCanary(readAt(canary, ['g0#1', 'g1#1'], ownPrompt, false))
+  assert.deepEqual(calls(fresh, 'FIRST_CALL_READ'), ['g0#1', 'g1#1'])
+  assert.equal(fresh.outcome, 'flag')
+  const retried = judgeBillingCanary(readAt(canary, ['g0#1', 'g1#1'], ownPrompt, true))
+  assert.deepEqual(accusations(retried), [], JSON.stringify(retried.findings))
+  assert.equal(retried.outcome, 'clean', retried.reason ?? '')
+  assert.ok(!retried.fixedPrefix.calls.includes('g0#1') && !retried.fixedPrefix.calls.includes('g1#1'))
+  // A full-edit call that reads its whole prompt on a retry is no read of a fixed prefix: it neither exonerates nor bounds.
+  const fullEdit = judgeBillingCanary(readAt(canary, ['x0#6'], ownPrompt, true))
+  assert.equal(fullEdit.fixedPrefix.fullEditRead, null)
+  assert.equal(fullEdit.fixedPrefix.status, 'none')
+  assert.deepEqual(accusations(fullEdit), [])
+  const freshFullEdit = judgeBillingCanary(readAt(canary, ['x0#6'], ownPrompt, false))
+  assert.notEqual(freshFullEdit.fixedPrefix.fullEditRead, null)
+})
+
+test('a retried call is still judged on what does not rest on the cache\'s history: CACHED_ABOVE_INPUT and INFLATED_INPUT', () => {
+  const canary = runCanary(seller('C1'), { seed: 8 })
+  const above = judgeBillingCanary(readAt(canary, ['g0#3'], (usage) => usage.totalInput + 600, true))
+  assert.deepEqual(calls(above, 'CACHED_ABOVE_INPUT'), ['g0#3'])
+  assert.equal(above.outcome, 'flag')
+  assert.ok(above.diffFindings.includes('CACHED_ABOVE_INPUT'))
+  // A seller billing input above the prompt from call 2 on, every one of its calls retried.
+  const inflating = runCanary(seller('S8'), { seed: 3 })
+  const ids = inflating.sessions.flatMap((session) => session.calls.map((call) => `${session.id}#${call.call}`))
+  const retried = judgeBillingCanary(readAt(inflating, ids, (usage) => usage.cachedRead, true))
+  assert.equal(retried.outcome, 'flag', retried.reason ?? '')
+  assert.ok(retried.diffFindings.includes('INFLATED_INPUT'))
+  assert.ok(retried.bill.inputOverbilled, JSON.stringify(retried.bill))
+})
+
+test('the fingerprint pins the rule for retried calls: reads of their own prompt are impossible on fresh calls only', () => {
+  const rows = billingJudgeFingerprint()['retried'] as unknown[][]
+  assert.deepEqual(rows.map((row) => row[0]), [false, true])
+  const [fresh, retried] = rows as [unknown[], unknown[]]
+  assert.equal(fresh[1], 'flag')
+  assert.ok((fresh[2] as string[]).includes('READ_ABOVE_PREFIX'))
+  assert.deepEqual([retried[1], retried[2]], ['clean', []])
+  assert.ok(!(retried[3] as Array<[string]>).some(([code]) => IMPOSSIBLE_CACHE_CODES.has(code as BillingFindingCode)))
+})

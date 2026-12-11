@@ -34,6 +34,7 @@ import {
   type TokenizerReferenceAskV1,
 } from './tokenizer-precheck.js'
 import type { SellerClock } from '../shared/seller-clock.js'
+import { totalClock } from '../shared/seller-clock.test-support.js'
 
 /**
  * The first-round pair of a seller of the model that counts like the reference, signed by `peerId`: what a
@@ -391,6 +392,32 @@ test('a seller off the reference in every round is not a mismatch when no other 
   assert.doesNotThrow(() => validateTokenizerPrecheck(unasked))
 })
 
+test('waiting for a slow seller of the crowd does not use up the audited seller\'s total time', async () => {
+  const clock = totalClock()
+  const measured = await measuredReference()
+  const target = seller({ usage: (content) => 12 + OTHER_TOKENIZER(content) })
+  try {
+    const record = await runTokenizerPrecheck({
+      proxyBaseUrl: 'http://127.0.0.1:8390/', peerId: PEER_ID, service: SERVICE, reference: measured,
+      responseAuthReader: target.responseAuthReader, limiter: new ConcurrencyLimiter(2), fetchFn: target.fetchFn, clock,
+      // The audited seller is off in every round; the other seller of the model then takes 300ms, while only 50ms of the
+      // audited seller's total time are left.
+      crowd: async (own) => {
+        clock.leave(50)
+        await new Promise((resolve) => setTimeout(resolve, 300))
+        const backer = await backingAsk(measured, '03'.repeat(20))
+        return tokenizerCrowd([own.delta, backer.ask.delta], measured.rounds[0]!.delta!, TOKENIZER_PRECHECK_RULE, [], [backer])
+      },
+    })
+    assert.equal(clock.signal.aborted, false, 'the crowd\'s wait ran on the audited seller\'s total time')
+    assert.ok(clock.offClockWaits > 0, 'the crowd\'s wait is not off the audit\'s clock')
+    assert.equal(record.outcome, 'mismatch', record.reason ?? '')
+    assert.doesNotThrow(() => validateTokenizerPrecheck(record))
+  } finally {
+    clock.dispose()
+  }
+})
+
 test('a seller that signs no more input for the longer request has measured nothing, however often it repeats it', async () => {
   // A gateway that signs one fallback count for every request: a difference of zero, the same on every ask.
   const flat = seller({ usage: () => 512 })
@@ -497,13 +524,14 @@ test('a count with cached input can match the model, and is never held against t
   const undecided = await precheck(netOfCache)
   assert.equal(undecided.outcome, 'inconclusive')
   const round = undecided.rounds[0]!
-  // The reason names the totals too, signed and counted: a difference alone hides a prompt the seller adds to both.
+  // The reason names the counts too, as each side reported them: a difference alone hides a prompt the seller adds
+  // to both. They are not called totals: a gateway like this one leaves the cached part out of its count.
   const [asked] = round.seller
   const [counted] = round.reference.asks
   assert.match(undecided.reason!, new RegExp(
     `^the seller signed ${asked!.delta} input tokens where the model counts ${round.reference.delta} `
-    + `\\(signed ${asked!.base.signedInputTokens}→${asked!.probed!.signedInputTokens} total input tokens `
-    + `vs model ${counted!.baseTokens}→${counted!.probedTokens}\\), `
+    + `\\(seller reported ${asked!.base.signedInputTokens}→${asked!.probed!.signedInputTokens} input tokens `
+    + `vs reference reported ${counted!.baseTokens}→${counted!.probedTokens}\\), `
     + 'but its response reports cached input, whose count cannot be held against it$',
   ))
   assert.equal(netOfCache.contents.length, 2, 'not asked again: the cache would be in play again')

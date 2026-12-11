@@ -32,6 +32,26 @@ export function untilAborted<T>(promise: Promise<T>, signal: AbortSignal | undef
   })
 }
 
+/**
+ * What `promise` gives, or `fallback` once `signal` is aborted first: a wait the caller gives up on without failing. A
+ * rejection is passed on. Unlike `untilAborted`, an abort resolves instead of rejecting.
+ */
+export function untilAbortedOr<T, U>(promise: Promise<T>, signal: AbortSignal, fallback: U): Promise<T | U> {
+  if (signal.aborted) {
+    // The promise is left behind here: its own rejection must be handled, or Node ends the process on it.
+    promise.catch(() => undefined)
+    return Promise.resolve(fallback)
+  }
+  return new Promise<T | U>((resolve, reject) => {
+    const stop = (): void => resolve(fallback)
+    signal.addEventListener('abort', stop, { once: true })
+    promise.then(
+      (value) => { signal.removeEventListener('abort', stop); resolve(value) },
+      (error: unknown) => { signal.removeEventListener('abort', stop); reject(error) },
+    )
+  })
+}
+
 /** A seller's peer id as the verifier compares it: lower case, without `0x`. It does not trim. */
 export function peerComparisonKey(peerId: string): string {
   return peerId.toLowerCase().replace(/^0x/, '')

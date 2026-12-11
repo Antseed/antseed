@@ -226,6 +226,12 @@ export interface BillingCanaryCall {
   prices: BillingCallPrices | null
   /** Micro-USDC the buyer signed for this call (the auditor's own channel); null or absent when unknown. */
   paidMicroUsd?: bigint | null
+  /**
+   * The call was sent more than once with the same bytes: an earlier try may have been served and cached before its
+   * answer was lost, so the call can read its own prompt. No cache accusation rests on what it read, and no other call's
+   * cache bound rests on it. Its signed usage is judged as any other call's on everything else.
+   */
+  retried?: boolean
 }
 
 export interface BillingCanarySession {
@@ -581,9 +587,9 @@ export interface FixedPrefixObservation {
  * a prefix that is sent and billed). Then the prefix is `min(reads, full-edit read)` (SELLER_PREAMBLE). If any fails,
  * the prefix is 0 and each such call is FIRST_CALL_READ.
  *
- * The allowance is the larger of `firstCallReadAllowance` and the most any reference ask read from cache; reads at or
- * under it plus the prompt tolerance (cache misses included) are no evidence and are left out of the conditions. A
- * condition that cannot be evaluated (no full-edit read, or one at or under that threshold: a miss; fewer than two
+ * The allowance is the larger of `firstCallReadAllowance` and the most a fresh-prefix reference ask asked once read from
+ * cache; reads at or under it plus the prompt tolerance (cache misses included) are no evidence and are left out of the
+ * conditions. A condition that cannot be evaluated (no full-edit read, or one at or under that threshold: a miss; fewer than two
  * reads; no reference) does not fail. When (iii) is the only failing condition, nothing is decided (`unverified`: the
  * prefix is allowed and no FIRST_CALL_READ is made) if (i) and (ii) both hold, or if the reference is not backed by the
  * crowd: a reference that read its own host's prompt cold says nothing about a prefix every session reads the same. With
@@ -684,14 +690,15 @@ export function judgePrefixEdits(input: Pick<BillingCanaryInput, 'sessions'>, ho
         if (kept >= 1) {
           const maxRead = basis.sent + slack(basis.sent, rule.readSlack)
           bounds.push({ id, scope: call.edit.scope ?? null, kept, read: usage.cachedRead, maxRead })
-          if (usage.cachedRead > maxRead) aboveBranch.push(id)
+          // A retried call may read what its own earlier try cached: no bound holds it.
+          if (usage.cachedRead > maxRead && call.retried !== true) aboveBranch.push(id)
         } else {
           // Against what was sent before, as the branch bound: an earlier call billed below it narrows nothing.
           const prefix = Math.min(honestFixedPrefix, basis.sent)
           const buyerBasis = Math.max(0, basis.sent - prefix)
           const maxRead = prefix + Math.round(kept * buyerBasis) + slack(basis.sent, rule.editSlack)
           bounds.push({ id, scope: call.edit.scope ?? null, kept, read: usage.cachedRead, maxRead })
-          if (usage.cachedRead > maxRead) pastEdit.push(id)
+          if (usage.cachedRead > maxRead && call.retried !== true) pastEdit.push(id)
         }
       }
       seen.set(call.call, { ...usage, sent: sentBefore(call, usage) })
@@ -1063,10 +1070,12 @@ export function judgeBillingCanary(input: BillingCanaryInput, rule: BillingRule 
     if (unstable.length) add('UNSTABLE_OVERHEAD', unstable, 'the tokens billed above the prompt change between turns of one conversation')
   }
 
-  // The message-1 fixed prefix, then reads no cache can produce.
-  const firstCalls: FixedPrefixObservation[] = answered.filter((entry) => entry.call.kind === 'cold' || entry.call.call === 1)
+  // The message-1 fixed prefix, then reads no cache can produce. A retried call may read what its own earlier try
+  // cached, so it is no first call behind a fresh nonce, and no full-edit read that bounds a prefix.
+  const fresh = answered.filter((entry) => entry.call.retried !== true)
+  const firstCalls: FixedPrefixObservation[] = fresh.filter((entry) => entry.call.kind === 'cold' || entry.call.call === 1)
     .map((entry) => ({ id: entry.id, read: entry.usage.cachedRead, total: entry.usage.totalInput, refPrompt: entry.ref }))
-  const fullEdits = answered.filter((entry) => entry.call.kind === 'edit' && entry.call.edit && entry.call.edit.kept <= 0)
+  const fullEdits = fresh.filter((entry) => entry.call.kind === 'edit' && entry.call.edit && entry.call.edit.kept <= 0)
   const fullEdit = fullEdits.length
     ? fullEdits.map((entry): FixedPrefixObservation => ({ id: entry.id, read: entry.usage.cachedRead, total: entry.usage.totalInput, refPrompt: entry.ref }))
       .reduce((best, entry) => (entry.read > best.read ? entry : best))
@@ -1088,7 +1097,8 @@ export function judgeBillingCanary(input: BillingCanaryInput, rule: BillingRule 
     for (const { call, usage } of ordered(session)) {
       // What was sent before: the earlier prompt as billed, or as the reference counts it when billed below that
       // (a cold call that leaves its cache write out is COLD_UNDERCOUNT, never a read above the prefix).
-      if (usage && (call.kind === 'warm' || call.kind === 'resume') && previous && previous.call === call.call - 1) {
+      // A retried call may read its own prompt, cached by its earlier try: no accusation rests on its read.
+      if (usage && (call.kind === 'warm' || call.kind === 'resume') && call.retried !== true && previous && previous.call === call.call - 1) {
         if (usage.cachedRead > previous.sent + slack(previous.sent, rule.readSlack)) abovePrefix.push(callId(session, call.call))
       }
       previous = usage ? { call: call.call, sent: sentBefore(call, usage) } : null
@@ -1140,7 +1150,9 @@ export function judgeBillingCanary(input: BillingCanaryInput, rule: BillingRule 
             ? basis.usage.totalInput
             : Math.min(Math.max(basis.usage.totalInput, basis.ref), inputCap(basis.ref, rule)))
           let plausible: number
-          if (call.kind === 'cold' || call.call === 1) plausible = Math.min(read, fixedPrefix.honestFixedPrefix + Math.max(0, input.refFirstCallCached))
+          // A retried call can honestly read up to its own prompt, which its earlier try may have cached.
+          if (call.retried === true) plausible = Math.min(read, Math.min(billed, cap))
+          else if (call.kind === 'cold' || call.call === 1) plausible = Math.min(read, fixedPrefix.honestFixedPrefix + Math.max(0, input.refFirstCallCached))
           else if (call.kind === 'edit' && call.edit) {
             const basis = seen.get(call.edit.of)
             const kept = Math.max(0, Math.min(1, Number.isFinite(call.edit.kept) ? call.edit.kept : 0))
@@ -1261,6 +1273,58 @@ export function billingJudgeFingerprint(): Record<string, unknown> {
       return [behaviour, judged.outcome, judged.diffFindings, judged.findings.map((finding) => [finding.code, finding.calls]), judged.cache.verdict,
         round(judged.cache.h), round(judged.cache.hLow), round(judged.cache.editShare), judged.cache.branchHits, judged.bill]
     }),
+    // Calls that read their own whole prompt, as a retry can after its first try was cached: judged as fresh calls,
+    // then as retried ones.
+    retried: [false, true].map((retried) => {
+      const judged = judgeBillingCanary(sampleRetriedCanary(retried))
+      return [retried, judged.outcome, judged.diffFindings, judged.findings.map((finding) => [finding.code, finding.calls]), judged.fixedPrefix.status, judged.bill]
+    }),
+    // Fresh first calls that read a fixed prompt billed as no extra input, bounded by the full-edit call's read: a
+    // fresh full-edit call bounds the prefix (unverified), a retried one bounds nothing (FIRST_CALL_READ).
+    retriedFullEdit: [false, true].map((retried) => {
+      const judged = judgeBillingCanary(sampleFullEditCanary(retried))
+      return [retried, judged.outcome, judged.diffFindings, judged.findings.map((finding) => [finding.code, finding.calls]), judged.fixedPrefix.status,
+        judged.fixedPrefix.honestFixedPrefix, judged.fixedPrefix.fullEditRead]
+    }),
+  }
+}
+
+/**
+ * The `exact` canary whose first call of each session and full-edit call each read 3,000 tokens with nothing billed
+ * above the reference's count, and are paid their usage; the full-edit call flagged as retried or not (`retried`).
+ */
+function sampleFullEditCanary(retried: boolean): BillingCanaryInput {
+  const canary = sampleCanary('exact')
+  return {
+    ...canary,
+    sessions: canary.sessions.map((session) => ({
+      ...session,
+      calls: session.calls.map((call) => {
+        if (!call.usage) return call
+        const fullEdit = call.kind === 'edit' && call.edit !== undefined && call.edit.kept <= 0
+        if (call.call !== 1 && !fullEdit) return call
+        const usage = { ...call.usage, cachedRead: 3_000 }
+        return { ...call, usage, paidMicroUsd: fairUsageMicroUsd(usage, SAMPLE_PRICES), ...(fullEdit && retried ? { retried: true } : {}) }
+      }),
+    })),
+  }
+}
+
+/**
+ * The `exact` canary with a cold call, two warm calls and the full-edit call each reading its own whole prompt, flagged
+ * as retried or not (`retried`): a fresh call reading that much is impossible, a retried one is not.
+ */
+function sampleRetriedCanary(retried: boolean): BillingCanaryInput {
+  const canary = sampleCanary('exact')
+  const own = new Set(['g0#2', 'g0#3', 'g1#1', 'x0#6'])
+  return {
+    ...canary,
+    sessions: canary.sessions.map((session) => ({
+      ...session,
+      calls: session.calls.map((call) => (own.has(`${session.id}#${call.call}`) && call.usage
+        ? { ...call, usage: { ...call.usage, cachedRead: call.usage.totalInput }, ...(retried ? { retried: true } : {}) }
+        : call)),
+    })),
   }
 }
 

@@ -48,6 +48,7 @@ import {
 import type { ProxyAuditEvidenceV1, ProxyAuditSkipEvidenceV1 } from './proxy-evidence.js'
 import { createResponseAuthReader, type ResponseAuthReader } from './response-auth-reader.js'
 import { referenceFixture } from './model-audit-fixtures.test-support.js'
+import type { SellerClock } from './methods/shared/seller-clock.js'
 
 function peer(overrides: Partial<PeerInfo> = {}): PeerInfo {
   return {
@@ -1837,4 +1838,86 @@ test('the crowd carries the APIs each seller advertises for the service, so the 
     { peerId: id('c1'), service: 'claude-test', protocols: ['anthropic-messages'] },
     { peerId: id('c2'), service: 'claude-test' },
   ])
+})
+
+test('a slow input overhead reference after the tokenizer pre-check\'s requests leaves a fast seller its question batches', async (t) => {
+  t.mock.timers.enable({ apis: ['setTimeout', 'Date'], now: Date.parse('2026-12-01T00:00:00.000Z') })
+  const directory = await mkdtemp(join(tmpdir(), 'antseed-verifier-overhead-clock-'))
+  try {
+    const auditMaxTimeoutMs = 10 * 60_000
+    const service = 'GPT-5.6-SOL'
+    const target = peer()
+    const asked = { precheck: 0, overhead: 0, batches: 0 }
+    // The seller answers the pre-check's requests at once; the first one starts the audit's total clock.
+    const tokenizerPrecheck = {
+      ready: async () => null,
+      check: async (_seller: unknown, _bank: unknown, clock: SellerClock) => {
+        for (let request = 0; request < 2; request += 1) {
+          clock.start()
+          clock.finish(true)
+          asked.precheck += 1
+        }
+        return null
+      },
+    }
+    // The input overhead check's reference answers after longer than the audit's whole time; the seller then at once.
+    const inputOverhead = {
+      ready: async () => {
+        t.mock.timers.tick(auditMaxTimeoutMs + 60_000)
+        return null
+      },
+      check: async (_seller: unknown, _bank: unknown, clock: SellerClock) => {
+        clock.start()
+        clock.finish(true)
+        asked.overhead += 1
+        return null
+      },
+    }
+    const count = 40
+    const fetchFn: typeof fetch = async (_url, init) => {
+      asked.batches += 1
+      const body = JSON.parse(new TextDecoder().decode(init!.body as Uint8Array)) as Record<string, unknown>
+      const requestId = new Headers(init?.headers).get('x-antseed-request-id')!
+      return Response.json({
+        choices: [{ message: { content: correctAnswers(body) }, finish_reason: 'stop' }],
+        usage: { completion_tokens: 20, completion_tokens_details: { reasoning_tokens: 0 } },
+      }, { headers: {
+        'x-antseed-request-id': requestId,
+        'x-antseed-input-tokens': '100', 'x-antseed-output-tokens': '20', 'x-antseed-total-tokens': '120',
+        'x-antseed-input-usd-per-million': '1', 'x-antseed-output-usd-per-million': '2',
+        'x-antseed-estimated-cost-usd': '0.00014', 'x-antseed-token-source': 'usage',
+        'x-antseed-provider': 'test', 'x-antseed-service': service,
+      } })
+    }
+    const result = await verifyModelTarget({
+      context: {
+        proxy: { baseUrl: 'http://127.0.0.1:8377', statePath: join(directory, 'buyer.state.json'), pid: process.pid, peers: [target] },
+        evidenceDir: directory,
+        requestTimeoutMs: 2 * 60 * 60_000,
+        // The audit's longest time is never below the idle limit.
+        auditTimeoutMs: 5 * 60_000,
+        auditMaxTimeoutMs,
+        responseAuthReader: verifiedReader(),
+        batchConcurrency: 1,
+        batchConcurrencyPromotionLatencyMs: 30_000,
+        batchLimiter: new ConcurrencyLimiter(1),
+        fetchFn,
+        sleepFn: async () => undefined,
+        tokenizerPrecheck: tokenizerPrecheck as never,
+        inputOverhead: inputOverhead as never,
+      },
+      target,
+      service,
+      reference: reference(count),
+    })
+    assert.deepEqual([asked.precheck, asked.overhead], [2, 1])
+    if (result.status === 'SKIPPED') throw new Error(`unexpected skip: ${result.reason}`)
+    const evidence = JSON.parse(await readFile(result.evidencePath, 'utf8')) as ProxyAuditEvidenceV1
+    assert.equal(asked.batches, count / 10, `the seller was asked ${asked.batches} of ${count / 10} question batches`)
+    assert.deepEqual(evidence.exchanges.map((exchange) => exchange.status), ['succeeded', 'succeeded', 'succeeded', 'succeeded'])
+    assert.equal(result.parsedProbeCount, count)
+  } finally {
+    t.mock.timers.reset()
+    await rm(directory, { recursive: true, force: true })
+  }
 })

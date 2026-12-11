@@ -31,17 +31,20 @@ import {
 } from '@antseed/node'
 import { BuyerProxy } from '../../../proxy/buyer-proxy.js'
 import { createReferencePriceSource } from '../../../proxy/reference-prices.js'
+import { NATIVE_PROTOCOL_ONLY_HEADER } from '../../../proxy/routing.js'
 import { ConcurrencyLimiter } from '../../audit-concurrency.js'
 import { openResponseAuthReader } from '../../response-auth-reader.js'
 import { openRequestSpendReader, verifierSpendTag } from '../../spend-reader.js'
-import { fairUsageMicroUsd } from './billing-judge.js'
+import { fairUsageMicroUsd, judgeBillingCanary } from './billing-judge.js'
 import { readSignedBillingUsage } from './billing-usage.js'
-import { createBillingScreen, measureBillingReference, summarizeBilling, validateBilling, type BillingV1 } from './billing.js'
+import { billingCanaryInput, createBillingScreen, measureBillingReference, summarizeBilling, validateBilling, type BillingV1 } from './billing.js'
 import { MOCK_PRICES, mockPromptOf, mockReferenceAsk, mockSeller, sellerWallet, type MockSellerBehaviour } from './billing.test-support.js'
 
 const CLAUDE = 'claude-sonnet-5'
 const GPT = 'gpt-5'
 const CAPTURE_HEADER = 'x-antseed-capture-response-auth-preimages'
+/** Input billed above the prompt from call 2 on: within the cost tolerance at the fresh rate, above it at a near-free cached rate. */
+const SPOOF_FLIP_INFLATION = 300
 const NO_WAIT = { gapMs: () => 0, pause: async () => {} }
 
 const MESSAGES: MockSellerBehaviour = { protocols: ['anthropic-messages'], cache: 'exact' }
@@ -62,9 +65,18 @@ after(async () => {
   await rm(home, { recursive: true, force: true })
 })
 
+/** A seller's prices for a service, as its offer advertises them. */
+interface Prices { inputUsdPerMillion: number; outputUsdPerMillion: number; cachedInputUsdPerMillion?: number }
+
 interface Seller {
   behaviour: MockSellerBehaviour
   service: string
+  /** Its offer's prices; `MOCK_PRICES` by default. */
+  prices?: Prices
+  /** The offers of the service, one per provider, each in its own APIs; one offer in `behaviour.protocols` by default. */
+  offers?: ReadonlyArray<{ provider: string; protocols: ServiceApiProtocol[]; prices: Prices }>
+  /** Headers the seller's responses carry beside the content type. */
+  responseHeaders?: Record<string, string>
   /** The cost the buyer's payment manager is told for each of the seller's responses, against its fair cost. */
   claimRatio?: { numerator: bigint; denominator: bigint }
   /**
@@ -77,7 +89,12 @@ interface Seller {
 interface Exchange { peerId: string; path: string; headers: Record<string, string>; captured: boolean; statusCode: number }
 
 /** The billing check of `audited` among `others`, through a real buyer proxy and its stores. */
-async function auditThroughBuyer(audited: Seller, options: { others?: Seller[]; reference?: Parameters<typeof mockReferenceAsk>[0] } = {}) {
+async function auditThroughBuyer(audited: Seller, options: {
+  others?: Seller[]
+  reference?: Parameters<typeof mockReferenceAsk>[0]
+  /** Sent through the same buyer proxy once the check has run, before its record is validated. */
+  alsoSend?: (proxyBaseUrl: string, peerId: string) => Promise<void>
+} = {}) {
   const dataDir = await mkdtemp(join(home, 'buyer-'))
   const buyer = new Wallet(Wallet.createRandom().privateKey)
   const storage = new VerificationStorage(join(dataDir, 'verification.db'))
@@ -101,21 +118,23 @@ async function auditThroughBuyer(audited: Seller, options: { others?: Seller[]; 
     onSpendingAuth() {}, onAuthAck() {}, onPaymentRequired() {}, onNeedAuth() {}, handleFrame() {},
   }
   const channels = new Map<string, Promise<string>>()
+  const pricesOf = (seller: Seller): Prices => seller.prices ?? MOCK_PRICES
   const channelOf = (peerId: string) => {
     let channel = channels.get(peerId)
-    if (!channel) channels.set(peerId, channel = payments.authorizeSpending(peerId, paymentMux as never, 10_000n, MOCK_PRICES))
+    if (!channel) channels.set(peerId, channel = payments.authorizeSpending(peerId, paymentMux as never, 10_000n, pricesOf(byPeer.get(peerId)!.seller)))
     return channel
   }
   const conversations = new Map<string, { index: number; calls: number }>()
 
+  const offersOf = (seller: Seller) => seller.offers ?? [{ provider: 'mock', protocols: seller.behaviour.protocols as ServiceApiProtocol[], prices: pricesOf(seller) }]
   const peers: PeerInfo[] = sellers.map(({ seller, wallet }) => ({
     peerId: wallet.peerId as PeerInfo['peerId'],
     lastSeen: Date.now(),
-    providers: ['mock'],
+    providers: offersOf(seller).map((offer) => offer.provider),
     onChainReputationScore: 80,
     displayName: 'Example Seller',
-    providerPricing: { mock: { defaults: { ...MOCK_PRICES } } },
-    providerServiceApiProtocols: { mock: { services: { [seller.service]: seller.behaviour.protocols as ServiceApiProtocol[] } } },
+    providerPricing: Object.fromEntries(offersOf(seller).map((offer) => [offer.provider, { defaults: { ...offer.prices } }])),
+    providerServiceApiProtocols: Object.fromEntries(offersOf(seller).map((offer) => [offer.provider, { services: { [seller.service]: offer.protocols } }])),
   }))
 
   // The buyer's node: it reaches a seller, which answers and signs; it checks the ResponseAuth and stores it.
@@ -129,7 +148,7 @@ async function auditThroughBuyer(audited: Seller, options: { others?: Seller[]; 
       const response: SerializedHttpResponse = {
         requestId: request.requestId,
         statusCode: answer.statusCode,
-        headers: { 'content-type': 'application/json' },
+        headers: { 'content-type': 'application/json', ...entry.seller.responseHeaders },
         body: new TextEncoder().encode(JSON.stringify(answer.body)),
       }
       exchanges.push({
@@ -165,7 +184,7 @@ async function auditThroughBuyer(audited: Seller, options: { others?: Seller[]; 
       const usage = requestPreimage && responsePreimage && answer.statusCode === 200 ? readSignedBillingUsage(requestPreimage, responsePreimage) : null
       if (usage) {
         await channelOf(peer.peerId)
-        const fair = fairUsageMicroUsd(usage, MOCK_PRICES)
+        const fair = fairUsageMicroUsd(usage, pricesOf(entry.seller))
         const cost = entry.seller.claimRatio ? (fair * entry.seller.claimRatio.numerator) / entry.seller.claimRatio.denominator : fair
         payments.recordDeliveredResponse(peer.peerId, request.requestId, { costUsdc: cost })
         // The audited seller's first conversation is the session g1: count its calls by the nonce leading its system prompt.
@@ -224,13 +243,16 @@ async function auditThroughBuyer(audited: Seller, options: { others?: Seller[]; 
     })
     const peerId = sellers[0]!.wallet.peerId
     const record = await screen.check(
-      { peerId, service: audited.service, serviceAliases: [], protocols: audited.behaviour.protocols, pricing: MOCK_PRICES },
+      { peerId, service: audited.service, serviceAliases: [], protocols: audited.behaviour.protocols, pricing: pricesOf(audited) },
       null,
       { suppression: null, unsuppressed: false },
     )
+    const probes = exchanges.length
+    await options.alsoSend?.(`http://127.0.0.1:${port}`, peerId)
+    const after = exchanges.splice(probes)
     const stored = JSON.parse(JSON.stringify(record)) as BillingV1
     validateBilling(stored, { auditedPeerId: peerId })
-    return { record, peerId, exchanges: exchanges.filter((exchange) => exchange.peerId === peerId), all: exchanges, signatureFailures, spendFeed: spendReader !== null }
+    return { record, peerId, exchanges: exchanges.filter((exchange) => exchange.peerId === peerId), all: exchanges, after, signatureFailures, spendFeed: spendReader !== null }
   } finally {
     responseAuthReader.close()
     spendReader?.close()
@@ -248,7 +270,7 @@ function assertTransport(result: Awaited<ReturnType<typeof auditThroughBuyer>>, 
   assert.deepEqual(result.signatureFailures, [])
   assert.ok(result.all.every((exchange) => exchange.captured), 'every request asks the node for the exact preimages')
   for (const exchange of result.all) {
-    for (const local of [CAPTURE_HEADER, 'x-antseed-pin-peer', 'x-antseed-request-id', 'x-antseed-attribution-tag']) {
+    for (const local of [CAPTURE_HEADER, 'x-antseed-pin-peer', 'x-antseed-request-id', 'x-antseed-attribution-tag', NATIVE_PROTOCOL_ONLY_HEADER]) {
       assert.equal(exchange.headers[local], undefined, `${local} reached the seller`)
     }
   }
@@ -364,4 +386,75 @@ test('local buyer: a backing seller that speaks Messages only is asked in Messag
   assert.equal(result.record.outcome, 'flag', result.record.reason ?? '')
   assert.equal(result.record.crowd?.backers.length, 1)
   assert.equal(result.record.crowd!.backers[0]!.request.variant, 'messages+cc')
+})
+
+test('local buyer: a cached-input price in the seller\'s response headers never stands in for an offer that has none', async () => {
+  // The offer has no cached-input rate, so the buyer charges cache hits at the fresh rate. The seller's responses claim
+  // a deep cache discount, which would make the input it bills above the prompt weigh far more against a smaller bill.
+  const fresh: Prices = { inputUsdPerMillion: 2, outputUsdPerMillion: 10 }
+  const result = await auditThroughBuyer(
+    {
+      behaviour: { ...MESSAGES, inflateInput: SPOOF_FLIP_INFLATION, inflateFrom: 2 },
+      service: CLAUDE,
+      prices: fresh,
+      responseHeaders: { 'x-antseed-cached-input-usd-per-million': '0.01' },
+    },
+    { others: [{ behaviour: CHAT, service: CLAUDE }] },
+  )
+  assertTransport(result, '/v1/messages')
+  const calls = result.record.sessions.flatMap((session) => session.calls)
+  assert.equal(calls.length, 23)
+  assert.deepEqual(
+    calls.filter((call) => call.prices?.cachedInputUsdPerMillion !== undefined || call.attemptCosts.some((cost) => cost.cachedInputUsdPerMillion !== undefined))
+      .map((call) => [call.call, call.prices?.cachedInputUsdPerMillion]),
+    [],
+    'the seller\'s cached-input price reached the record',
+  )
+  assert.ok(calls.every((call) => call.prices?.inputUsdPerMillion === 2 && call.prices.outputUsdPerMillion === 10))
+  // Judged at the rate the buyer charges: the same verdict as with every cached price taken off the calls.
+  const atFreshRate = JSON.parse(JSON.stringify(result.record)) as BillingV1
+  for (const call of atFreshRate.sessions.flatMap((session) => session.calls)) {
+    if (call.prices) delete call.prices.cachedInputUsdPerMillion
+    for (const cost of call.attemptCosts) delete cost.cachedInputUsdPerMillion
+  }
+  const expected = judgeBillingCanary(billingCanaryInput(atFreshRate))
+  assert.equal(result.record.judgement!.bill.fairInputMicroUsd, expected.bill.fairInputMicroUsd)
+  assert.equal(expected.outcome, 'clean', expected.reason ?? '')
+  assert.equal(result.record.outcome, 'clean', result.record.reason ?? '')
+})
+
+test('local buyer: billing probes stay on the API the check chose, though the seller offers the model cheaper over another API', async () => {
+  // One seller, one model: Responses at $2/$4 and Chat Completions at $1/$2. Normal routing picks the cheaper offer and
+  // translates; the check judges Responses exchanges, so its probes must reach the seller as Responses requests.
+  const result = await auditThroughBuyer(
+    {
+      behaviour: RESPONSES,
+      service: GPT,
+      prices: { inputUsdPerMillion: 2, outputUsdPerMillion: 4 },
+      offers: [
+        { provider: 'mock-responses', protocols: ['openai-responses'], prices: { inputUsdPerMillion: 2, outputUsdPerMillion: 4 } },
+        { provider: 'mock-chat', protocols: ['openai-chat-completions'], prices: { inputUsdPerMillion: 1, outputUsdPerMillion: 2 } },
+      ],
+    },
+    {
+      // A request of the buyer's own client, pinned to the same seller, without the check's header.
+      alsoSend: async (proxyBaseUrl, peerId) => {
+        const answer = await fetch(`${proxyBaseUrl}/v1/responses`, {
+          method: 'POST',
+          headers: { 'content-type': 'application/json', 'x-antseed-pin-peer': peerId },
+          body: JSON.stringify({ model: GPT, input: [{ role: 'user', content: 'Reply with OK.' }], max_output_tokens: 16, store: false }),
+        })
+        await answer.arrayBuffer()
+        assert.equal(answer.status, 200)
+      },
+    },
+  )
+  assert.equal(result.record.variant, 'responses+key')
+  assertTransport(result, '/v1/responses')
+  const calls = result.record.sessions.flatMap((session) => session.calls)
+  assert.equal(calls.length, 23)
+  assert.ok(calls.every((call) => call.usage !== null))
+  assert.equal(result.record.outcome, 'clean', result.record.reason ?? '')
+  // Normal requests still go to the cheaper offer, translated.
+  assert.deepEqual(result.after.map((exchange) => exchange.path), ['/v1/chat/completions'])
 })

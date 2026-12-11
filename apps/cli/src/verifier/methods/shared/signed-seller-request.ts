@@ -147,14 +147,16 @@ export async function sendSignedRequest<SellerRequest extends SignedSellerReques
       break
     }
     const requestId = randomUUID()
-    record.requestIds.push(requestId)
-    // The record holds the last try: its ResponseAuth, and what the caller read from it.
-    record.responseAuth = null
-    hooks.reset?.(record)
     let out = false
     let answered = false
     try {
-      const { response, text } = await input.limiter.run(async () => {
+      const sent = await input.limiter.run(async () => {
+        // Stopped while it waited for a slot: the try never leaves, and is neither counted nor paid.
+        if (input.signal?.aborted || input.clock?.signal.aborted) return null
+        record.requestIds.push(requestId)
+        // The record holds the last try: its ResponseAuth, and what the caller read from it.
+        record.responseAuth = null
+        hooks.reset?.(record)
         input.onSend?.()
         const live = input.clock?.start()
         out = input.clock !== undefined
@@ -174,6 +176,11 @@ export async function sendSignedRequest<SellerRequest extends SignedSellerReques
         })
         return { response: answer, text: await answer.text() }
       })
+      if (sent === null) {
+        record.failureReason = 'the audit was stopped'
+        break
+      }
+      const { response, text } = sent
       record.statusCode = response.status
       const cost = parseProxyAuditExchangeCost(Object.fromEntries(response.headers.entries()))
       if (cost) record.attemptCosts.push(cost)

@@ -246,3 +246,23 @@ test('a path the verifier does not probe is never sent', async () => {
   assert.equal(record.requestIds.length, 0)
   assert.match(record.failureReason ?? '', /path/)
 })
+
+test('a request stopped while it waits for a slot of the limiter is not sent once the slot comes free', async () => {
+  const { input, events } = seller([{ status: 200 }])
+  const limiter = new ConcurrencyLimiter(1)
+  let release: () => void = () => {}
+  const held = limiter.run(() => new Promise<void>((resolve) => { release = resolve }))
+  const stop = new AbortController()
+  let sent = 0
+  const asking = askSellerSigned(input({ limiter, signal: stop.signal, onSend: () => { sent += 1 } }), { messages: [] })
+  // The audit stops while every slot is taken; the slot comes free after it.
+  await new Promise((resolve) => setTimeout(resolve, 10))
+  stop.abort()
+  release()
+  await held
+  const record = await asking
+  assert.deepEqual(events, [], 'the request reached the buyer proxy after the audit stopped')
+  assert.equal(sent, 0, 'the request was counted as sent')
+  assert.equal(record.statusCode, null)
+  assert.equal(record.failureReason, 'the audit was stopped')
+})

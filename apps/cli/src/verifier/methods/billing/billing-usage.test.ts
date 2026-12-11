@@ -6,12 +6,11 @@ import { promptTokensOfBody } from '@antseed/node/payments'
 import {
   readBillingExchange,
   readSignedBillingUsage,
-  readSignedRequestBillingUsage,
   readSignedUsageCounts,
   strictJsonMembers,
   type SignedBillingExchange,
 } from './billing-usage.js'
-import type { SignedSellerRequestV1 } from '../shared/signed-seller-request.js'
+import { signedExchange, type SignedSellerRequestV1 } from '../shared/signed-seller-request.js'
 
 const bytes = (text: string): Uint8Array => new TextEncoder().encode(text)
 const json = (value: unknown): Uint8Array => bytes(JSON.stringify(value))
@@ -122,8 +121,11 @@ test('reads the encoded preimages a ResponseAuth signs, and a signed request rec
       },
     } as unknown as SignedSellerRequestV1['responseAuth'],
   }
-  assert.deepEqual(readSignedRequestBillingUsage(record), reading)
-  assert.equal(readSignedRequestBillingUsage({ ...record, responseAuth: null }), null, 'no verified ResponseAuth')
+  // The pair the check reads a call with: the verified exchange decoded once, then read.
+  const decoded = signedExchange(record)
+  assert.ok(decoded)
+  assert.deepEqual(readBillingExchange(decoded), reading)
+  assert.equal(signedExchange({ ...record, responseAuth: null }), null, 'no verified ResponseAuth')
 })
 
 test('reads reasoning and the visible answer through the output reader', () => {

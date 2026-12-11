@@ -188,6 +188,27 @@ export function withoutRouterHeaders(headers: Record<string, string>): Record<st
     isExposedResponseHeader(name) && !BUYER_ROUTING_HEADERS.has(name.toLowerCase())))
 }
 
+/**
+ * Headers only the buyer sets on a response it passes on: its own request and timing, the seller it chose, the prices it
+ * resolved from the seller's offer, and the usage it signs for. A seller's copy of any of them is dropped in any letter
+ * case, so the client reads the buyer's value or none: a rate the offer does not set (a cached-input rate) stays absent,
+ * and the buyer then charges those tokens at the fresh rate.
+ */
+const BUYER_TELEMETRY_HEADERS: ReadonlySet<string> = new Set([
+  'x-antseed-input-usd-per-million', 'x-antseed-output-usd-per-million', 'x-antseed-cached-input-usd-per-million',
+  'x-antseed-estimated-cost-usd', 'x-antseed-unit-priced',
+  'x-antseed-request-id', 'x-antseed-latency-ms', 'x-antseed-first-token-ms',
+  'x-antseed-peer-id', 'x-antseed-peer-address', 'x-antseed-peer-providers', 'x-antseed-peer-reputation',
+  'x-antseed-peer-current-load', 'x-antseed-peer-max-concurrency', 'x-antseed-provider', 'x-antseed-service',
+  'x-antseed-token-source', 'x-antseed-input-tokens', 'x-antseed-cached-input-tokens', 'x-antseed-output-tokens',
+  'x-antseed-total-tokens',
+])
+
+/** The seller's headers the buyer passes on (`withoutRouterHeaders`), without its copies of the buyer's own telemetry. */
+function withoutBuyerTelemetryHeaders(headers: Record<string, string>): Record<string, string> {
+  return Object.fromEntries(Object.entries(withoutRouterHeaders(headers)).filter(([name]) => !BUYER_TELEMETRY_HEADERS.has(name.toLowerCase())))
+}
+
 export function attachAntseedTelemetryHeaders(
   upstreamHeaders: Record<string, string>,
   selectedPeer: PeerInfo,
@@ -195,7 +216,7 @@ export function attachAntseedTelemetryHeaders(
   requestId: string,
   latencyMs: number,
 ): Record<string, string> {
-  const headers: Record<string, string> = withoutRouterHeaders(upstreamHeaders)
+  const headers: Record<string, string> = withoutBuyerTelemetryHeaders(upstreamHeaders)
   headers['x-antseed-request-id'] = requestId
   headers['x-antseed-latency-ms'] = String(Math.max(0, Math.floor(latencyMs)))
   setPeerIdentityHeaders(headers, selectedPeer)
@@ -229,7 +250,7 @@ export function attachStreamingAntseedHeaders(
   request: SerializedHttpRequest,
   firstTokenMs?: number,
 ): Record<string, string> {
-  const headers: Record<string, string> = withoutRouterHeaders(upstreamHeaders)
+  const headers: Record<string, string> = withoutBuyerTelemetryHeaders(upstreamHeaders)
   headers['x-antseed-request-id'] = request.requestId
   if (firstTokenMs !== undefined) headers['x-antseed-first-token-ms'] = String(Math.max(0, Math.floor(firstTokenMs)))
   setPeerIdentityHeaders(headers, selectedPeer)

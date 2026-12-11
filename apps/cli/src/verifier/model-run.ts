@@ -941,10 +941,12 @@ export async function verifyModelTarget(input: {
     if (runsTests) {
       await Promise.all(tests.map(({ check, asking }) => (check.phase === 'after-questions' ? asking?.ready?.(auditStart) : undefined)))
     }
-    // A test before the questions waits for its own reference first: the wait is the auditor's, not the seller's.
+    // A test before the questions waits for its own reference first: the wait is the auditor's, not the seller's, so it
+    // is off the audit's total time, which an earlier test's requests may have started.
     for (const { check, asking } of tests) {
       if (check.phase !== 'before-questions' || !asking) continue
-      await asking.ready?.(auditStart)
+      const ready = asking.ready
+      if (ready) await deadline.offClock(async () => ready(auditStart))
       keep(check, await asking.check(sellerAudit(check, null)))
     }
     // Discovery runs whenever the seller is still to be asked something whose declaration needs its own setting: a

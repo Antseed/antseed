@@ -6,7 +6,7 @@ import { fileURLToPath } from 'node:url'
 import { encodeHttpResponse } from '@antseed/node'
 import { VERIFIER_VERDICT } from '@antseed/node/payments'
 import { flaggingChecks, passedChecks, type AuditCheckId } from '../../audit-checks.js'
-import { ConcurrencyLimiter } from '../../audit-concurrency.js'
+import { ConcurrencyLimiter, type AuditTaskLimiter } from '../../audit-concurrency.js'
 import { settleAuditVerdict } from '../../close-call.js'
 import { validateAuditMatchesSummary } from '../../model-audit.js'
 import type { ModelVerificationTargetResult } from '../../model-run.js'
@@ -14,11 +14,15 @@ import type { ResponseAuthReader } from '../../response-auth-reader.js'
 import { CONFIRMATION_MIN_DELAY_SECONDS, decide, type FirstFlag } from '../../same-check.js'
 import { MODEL_TOKENIZER, PEER_ID, SERVICE, audit, referenceAsk, signedRecord, signedRequestBase64 } from '../../seller-audit.test-support.js'
 import type { TokenizerPrecheckV1 } from '../tokens/tokenizer-precheck.js'
+import type { SellerClock } from '../shared/seller-clock.js'
+import { totalClock } from '../shared/seller-clock.test-support.js'
+import { waitUnlessStopped } from '../shared/signed-seller-request.js'
 import {
   INPUT_OVERHEAD_RULE,
   createInputOverheadScreen,
   describeInputOverhead,
   generateInputOverheadText,
+  inputOverheadCost,
   inputOverheadCrowd,
   inputOverheadRequestCount,
   isInputOverheadText,
@@ -224,7 +228,14 @@ type Usage = (content: string, call: number) => number | Record<string, unknown>
  * A model's sellers behind one buyer proxy, with the run's input overhead screen over them. Each seller signs the usage
  * its function gives (a number is `prompt_tokens`). `check` runs one seller's check.
  */
-function market(sellers: Record<string, Usage>, options: { reference?: () => Promise<InputOverheadReferenceV1> } = {}) {
+function market(sellers: Record<string, Usage>, options: {
+  reference?: () => Promise<InputOverheadReferenceV1>
+  /** The limiter every request waits for a slot of; four slots by default. */
+  limiter?: AuditTaskLimiter
+  crowdTimeLimitMs?: number
+  /** Runs as a request reaches the buyer proxy, before the seller answers it. */
+  onFetch?: (peer: string, content: string, call: number, signal: AbortSignal | undefined) => Promise<void> | void
+} = {}) {
   const peers = Object.keys(sellers)
   const calls = new Map<string, string[]>(peers.map((peer) => [peer, []]))
   const signed = new Map<string, number | Record<string, unknown> | null>()
@@ -236,6 +247,7 @@ function market(sellers: Record<string, Usage>, options: { reference?: () => Pro
     const peer = headers.get('x-antseed-pin-peer')!
     const content = (JSON.parse(new TextDecoder().decode(init!.body as Uint8Array)) as { messages: Array<{ content: string }> }).messages[0]!.content
     const call = calls.get(peer)!.push(content)
+    await options.onFetch?.(peer, content, call, init?.signal ?? undefined)
     signed.set(requestId, sellers[peer]!(content, call))
     return Response.json({}, {
       headers: {
@@ -274,7 +286,10 @@ function market(sellers: Record<string, Usage>, options: { reference?: () => Pro
     close() {},
   }
   const listed = peers.map((peerId) => ({ peerId, service: SERVICE }))
-  const shared = { sellers: listed, proxyBaseUrl: 'http://127.0.0.1:8390', responseAuthReader, limiter: new ConcurrencyLimiter(4), fetchFn }
+  const shared = {
+    sellers: listed, proxyBaseUrl: 'http://127.0.0.1:8390', responseAuthReader, limiter: options.limiter ?? new ConcurrencyLimiter(4), fetchFn,
+    ...(options.crowdTimeLimitMs !== undefined ? { crowdTimeLimitMs: options.crowdTimeLimitMs } : {}),
+  }
   let referenceAsks = 0
   const unbacked: boolean[] = []
   const screen = createInputOverheadScreen<null>({
@@ -285,7 +300,7 @@ function market(sellers: Record<string, Usage>, options: { reference?: () => Pro
       return options.reference ? options.reference() : measureInputOverheadReference({ ask: referenceAsk() })
     },
   })
-  const check = async (peerId: string): Promise<{ record: InputOverheadV1 }> => ({ record: await screen.check({ peerId, service: SERVICE }, null) })
+  const check = async (peerId: string, clock?: SellerClock): Promise<{ record: InputOverheadV1 }> => ({ record: await screen.check({ peerId, service: SERVICE }, null, clock) })
   /** The long-text asks a seller was sent. */
   const longAsked = (peerId: string): number => calls.get(peerId)!.filter(isLong).length
   return { check, ready: () => screen.ready(null), calls, longAsks: longAsked, unbacked, referenceAsks: () => referenceAsks }
@@ -605,4 +620,55 @@ test('every seller in the recorded audits would be within the line on the long t
     }
   }
   assert.ok(honest >= 3, String(honest))
+})
+
+test('waiting for a slow seller of the crowd does not use up the audited seller\'s total time', async () => {
+  const clock = totalClock()
+  // The audited seller answers at once, over the line; the other seller of the model takes 300ms, well within the
+  // crowd's own time, while only 50ms of the audited seller's total time are left by then.
+  const sellers = market({ a: (content) => referenceCount7(content) + 6_501, b: referenceCount7 }, {
+    crowdTimeLimitMs: 5_000,
+    onFetch: async (peer, _content, _call, signal) => {
+      if (peer !== 'b') return
+      clock.leave(50)
+      await waitUnlessStopped(300, signal)
+    },
+  })
+  try {
+    const { record } = await sellers.check('a', clock)
+    assert.equal(clock.signal.aborted, false, 'the crowd\'s wait ran on the audited seller\'s total time')
+    assert.ok(clock.offClockWaits > 0, 'the crowd\'s wait is not off the audit\'s clock')
+    assert.equal(record.outcome, 'inflated', record.reason ?? '')
+    assert.equal(record.crowd!.backers[0]!.peerId, 'b')
+    valid(record, 'a')
+  } finally {
+    clock.dispose()
+  }
+})
+
+test('a crowd request still waiting for a slot of the limiter when the crowd\'s time runs out is never sent nor counted', async () => {
+  const limiter = new ConcurrencyLimiter(1)
+  let release: () => void = () => {}
+  const held = new Promise<void>((resolve) => { release = resolve })
+  // Once the audited seller's last ask is out, other work takes the limiter's only slot and keeps it.
+  const sellers = market({ a: (content) => referenceCount7(content) + 6_501, b: referenceCount7 }, {
+    limiter,
+    crowdTimeLimitMs: 100,
+    onFetch: (peer, _content, call) => {
+      if (peer === 'a' && call === INPUT_OVERHEAD_RULE.sellerAsks) void limiter.run(() => held)
+    },
+  })
+  const { record } = await sellers.check('a')
+  assert.equal(record.outcome, 'inconclusive')
+  assert.match(record.reason!, /not every other seller of the model answered within 100ms/)
+  // Only the audited seller's own asks left the limiter: the queued crowd request is no request sent, nor one without a cost.
+  assert.equal(record.crowdRequests, undefined, JSON.stringify(record.crowdRequests))
+  assert.equal(inputOverheadRequestCount(record), INPUT_OVERHEAD_RULE.sellerAsks)
+  assert.equal(inputOverheadCost(record).pricedExchangeCount, INPUT_OVERHEAD_RULE.sellerAsks)
+  assert.equal(inputOverheadCost(record).missingCostExchangeCount, 0)
+  valid(record, 'a')
+  // The slot comes free after the crowd's time: the queued request is dropped, not sent late.
+  release()
+  await new Promise((resolve) => setTimeout(resolve, 50))
+  assert.equal(sellers.calls.get('b')!.length, 0, 'a crowd request was sent after the crowd\'s time ran out')
 })

@@ -289,18 +289,31 @@ export interface BillingProbeRequest {
   body: Record<string, unknown>
 }
 
+/** The buyer proxy path each variant is posted to. */
+const BILLING_PATHS: Readonly<Record<BillingProbeVariant, VerifierProbePath>> = Object.freeze({
+  'messages+cc': '/v1/messages',
+  'responses+key': '/v1/responses',
+  'chat+cc': '/v1/chat/completions',
+  chat: '/v1/chat/completions',
+})
+
+/** The buyer proxy path a variant is posted to: the one mapping for sending, reporting and the fingerprint. */
+export function billingPathOf(variant: BillingProbeVariant): VerifierProbePath {
+  return BILLING_PATHS[variant]
+}
+
 /** The request of a variant. `cacheKey` is required by `responses+key` and ignored by the others. */
 export function buildBillingRequest(variant: BillingProbeVariant, input: BillingBodyInput & { cacheKey?: string }): BillingProbeRequest {
   switch (variant) {
     case 'messages+cc':
-      return { variant, path: '/v1/messages', headers: { 'anthropic-version': ANTHROPIC_VERSION }, body: buildMessagesBody(input) }
+      return { variant, path: billingPathOf(variant), headers: { 'anthropic-version': ANTHROPIC_VERSION }, body: buildMessagesBody(input) }
     case 'responses+key': {
       if (input.cacheKey === undefined) throw new RangeError('responses+key needs a prompt cache key')
-      return { variant, path: '/v1/responses', headers: {}, body: buildResponsesBody(input) }
+      return { variant, path: billingPathOf(variant), headers: {}, body: buildResponsesBody(input) }
     }
     case 'chat+cc':
     case 'chat':
-      return { variant, path: '/v1/chat/completions', headers: {}, body: buildChatBody({ ...input, cacheControl: variant === 'chat+cc' }) }
+      return { variant, path: billingPathOf(variant), headers: {}, body: buildChatBody({ ...input, cacheControl: variant === 'chat+cc' }) }
     default:
       throw new RangeError(`unknown billing probe variant ${String(variant)}`)
   }

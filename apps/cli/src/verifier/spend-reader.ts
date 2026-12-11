@@ -2,6 +2,7 @@ import { access } from 'node:fs/promises'
 import { join } from 'node:path'
 import Database from 'better-sqlite3'
 import { SPEND_ATTRIBUTION_DB_FILE } from '../proxy/spend-attribution.js'
+import { waitUnlessStopped } from './methods/shared/signed-seller-request.js'
 import { sleep } from './utils.js'
 
 /** How long `waitForSpend` waits for a request's spend by default: the buyer signs it right after the answer. */
@@ -130,6 +131,8 @@ export function createRequestSpendReader(
   defaultTimeoutMs = DEFAULT_SPEND_WAIT_TIMEOUT_MS,
   sleepFn: (delayMs: number) => Promise<void> = sleep,
 ): RequestSpendReader {
+  // The default wait ends as soon as the caller's signal fires: a reader given up on returns at once.
+  const pause = (ms: number, signal: AbortSignal | undefined): Promise<void> => (sleepFn === sleep ? waitUnlessStopped(ms, signal) : sleepFn(ms))
   return {
     async waitForSpend(input) {
       const timeoutMs = input.timeoutMs ?? defaultTimeoutMs
@@ -146,7 +149,7 @@ export function createRequestSpendReader(
         const spend = inferenceSpendOf(rows)
         if (spend !== null) return spend
         if (Date.now() >= deadline) return null
-        await sleepFn(Math.min(SPEND_POLL_INTERVAL_MS, Math.max(1, deadline - Date.now())))
+        await pause(Math.min(SPEND_POLL_INTERVAL_MS, Math.max(1, deadline - Date.now())), input.signal)
       }
     },
     close() {

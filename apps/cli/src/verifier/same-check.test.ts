@@ -10,11 +10,14 @@ import { canonicalHashBytes32, canonicalJsonStringify } from '@antseed/fingerpri
 import { transformRequest } from '@antseed/api-adapter'
 import { bytesToHex, decodeHttpRequest, encodeHttpRequest, encodeResponseAuthSigningPayload, signData, type SerializedHttpRequest } from '@antseed/node'
 import { VERIFIER_VERDICT, serviceHash, type ModelAuditedEvent, type ServiceAuditedEvent, type VerifierVerdict } from '@antseed/node/payments'
-import { flaggingChecks, passedChecks } from './audit-checks.js'
+import { assertSellerSignatures, flaggingChecks, passedChecks } from './audit-checks.js'
 import { prepareAuditPublication } from './ipfs-publication.js'
 import { modelAuditUpstreams, prepareModelAudits, writeModelAuditEvidence, type PreparedModelAudit } from './model-audit.js'
 import { FIXTURE_CONFIG, peerIdOf, referenceFixture, signedBilling, signedInputOverhead, writeSignedAuditRun, type FixtureAudit } from './model-audit-fixtures.test-support.js'
 import type { MockSellerBehaviour } from './methods/billing/billing.test-support.js'
+import { judgeBillingCanary } from './methods/billing/billing-judge.js'
+import { billingCanaryInput, validateBilling } from './methods/billing/billing.js'
+import { INPUT_OVERHEAD_RULE, inputOverheadCrowd, inputOverheadCrowdObjection, validateInputOverhead } from './methods/input-overhead/input-overhead.js'
 import {
   CONFIRMATION_MIN_DELAY_SECONDS,
   attachFirstFlags,
@@ -770,4 +773,85 @@ test('a dry run\'s verifier.testTiming shortens the fresh-material delay a confi
   assert.equal(decide(soon, [waiting], undefined, null).kind, 'exclude')
   assert.equal(decide(soon, [waiting], undefined, { confirmationMinDelaySeconds: 300 }).kind, 'send')
   assert.equal(decide(soon, [waiting], undefined, { confirmationMinDelaySeconds: 301 }).kind, 'exclude')
+})
+
+test('a crowd count off the reference without a signed answer behind it cannot overturn the backing of a billing flag', async () => {
+  const directory = await mkdtemp(join(tmpdir(), 'antseed-same-check-'))
+  try {
+    const reference = referenceFixture(MODEL, 20)
+    // One genuine backer, and two counts off the reference that no signed exchange stands behind. Rejudged
+    // with them, the record leaves the flag undecided: the reference is no longer backed.
+    const inflating: MockSellerBehaviour = { protocols: ['anthropic-messages'], cache: 'exact', inflateInput: 1_500, inflateFrom: 2 }
+    const billing = await signedBilling({ audit: fixture('2', 'SAME'), behaviour: inflating })
+    assert.equal(billing.outcome, 'flag')
+    validateBilling(structuredClone(billing), { auditedPeerId: peerIdOf(sellers[1]!) })
+    const backed = billing.crowd!.counts[0]!
+    billing.crowd!.counts = [backed, backed + 2_000, backed + 2_000]
+    const rejudged = judgeBillingCanary(billingCanaryInput(billing))
+    assert.equal(rejudged.outcome, 'inconclusive')
+    assert.ok(rejudged.findings.some((finding) => finding.code === 'REFERENCE_NOT_BACKED'))
+    Object.assign(billing, { judgement: rejudged, outcome: rejudged.outcome, reason: rejudged.reason })
+    assert.throws(() => validateBilling(structuredClone(billing), { auditedPeerId: peerIdOf(sellers[1]!) }), /crowd/)
+
+    // Nor is it accepted for submission.
+    const refused = await prepare(directory, first, 'unsigned-billing-votes', [{ ...fixture('2', 'SAME'), reference, billing }])
+    assert.deepEqual(refused.prepared.audits.flatMap((entry) => entry.results), [])
+    assert.match(refused.prepared.excluded.map((entry) => entry.reason).join('\n'), /invalid audit evidence: .*billing check.*crowd/)
+  } finally {
+    await rm(directory, { recursive: true, force: true })
+  }
+})
+
+test('a crowd count off the reference without a signed answer behind it cannot overturn the backing of an input overhead flag', async () => {
+  const directory = await mkdtemp(join(tmpdir(), 'antseed-same-check-'))
+  try {
+    const reference = referenceFixture(MODEL, 20)
+    // One genuine backer and the audited seller's own count, and one count off the reference, the same
+    // as the seller's, that no signed exchange stands behind: two off it outvote the one on it.
+    const overhead = await signedInputOverhead({ audit: fixture('3', 'SAME'), auditor: first, overhead: 6_501 })
+    assert.equal(overhead.outcome, 'inflated')
+    const own = overhead.seller[0]!.signedInputTokens!
+    const tallied = inputOverheadCrowd([...overhead.crowd!.counts, own], overhead.reference.count!, INPUT_OVERHEAD_RULE, overhead.crowd!.requests, overhead.crowd!.backers)
+    assert.deepEqual([tallied.agree, tallied.largestGroup, tallied.outvoted], [1, 2, true])
+    Object.assign(overhead, { crowd: tallied, outcome: 'inconclusive', reason: inputOverheadCrowdObjection(tallied, overhead.reference.count!) })
+    assert.throws(() => validateInputOverhead(structuredClone(overhead), { auditedPeerId: peerIdOf(sellers[2]!) }), /crowd/)
+
+    // Nor is it accepted for submission.
+    const refused = await prepare(directory, first, 'unsigned-overhead-votes', [{ ...fixture('3', 'SAME'), reference, inputOverhead: overhead }])
+    assert.deepEqual(refused.prepared.audits.flatMap((entry) => entry.results), [])
+    assert.match(refused.prepared.excluded.map((entry) => entry.reason).join('\n'), /invalid audit evidence: .*input overhead check.*crowd/)
+  } finally {
+    await rm(directory, { recursive: true, force: true })
+  }
+})
+
+test('an input overhead crowd seller off the reference is bound to its own signed answer, at submission and when a confirmer reads it', async () => {
+  const directory = await mkdtemp(join(tmpdir(), 'antseed-same-check-'))
+  try {
+    const reference = referenceFixture(MODEL, 20)
+    // One backer of the reference, and one more seller of the model off it, on another count than the audited seller's.
+    const overhead = await signedInputOverhead({ audit: fixture('2', 'DIFF'), auditor: first, overhead: 6_501, offReference: 2_000 })
+    assert.equal(overhead.outcome, 'inflated')
+    assert.deepEqual([overhead.crowd!.agree, overhead.crowd!.measured, overhead.crowd!.others.length], [1, 3, 1])
+    validateInputOverhead(structuredClone(overhead), { auditedPeerId: peerIdOf(sellers[1]!) })
+    assertSellerSignatures({ exchanges: [], inputOverhead: overhead })
+    const accepted = await prepare(directory, first, 'signed-overhead-voter', [{ ...fixture('2', 'DIFF'), reference, inputOverhead: overhead }])
+    assert.deepEqual(accepted.prepared.excluded, [])
+
+    // The vote stored for another seller than the one that signed it is not sent.
+    const renamed = structuredClone(overhead)
+    renamed.crowd!.others[0]!.peerId = peerIdOf(randomWallet())
+    const refused = await prepare(directory, first, 'renamed-overhead-voter', [{ ...fixture('2', 'DIFF'), reference, inputOverhead: renamed }])
+    assert.deepEqual(refused.prepared.audits.flatMap((entry) => entry.results), [])
+    assert.match(refused.prepared.excluded.map((entry) => entry.reason).join('\n'), /invalid audit evidence: .*input overhead check crowd seller 1 off the reference: its response is not signed by it/)
+
+    // Its signed record renamed with it, the record reads as whole, but a confirmer reading the published evidence
+    // finds the signature is not that seller's.
+    const forged = structuredClone(renamed)
+    forged.crowd!.others[0]!.request.responseAuth!.record!.sellerPeerId = forged.crowd!.others[0]!.peerId
+    validateInputOverhead(structuredClone(forged), { auditedPeerId: peerIdOf(sellers[1]!) })
+    assert.throws(() => assertSellerSignatures({ exchanges: [], inputOverhead: forged }), /input overhead check: an answer in the evidence is not authenticated/)
+  } finally {
+    await rm(directory, { recursive: true, force: true })
+  }
 })

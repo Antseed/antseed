@@ -4,11 +4,15 @@ import { KBF_THINKING_PREFILL, computeReferenceId, type KbfReferenceV1 } from '@
 import { ConcurrencyLimiter } from '../../audit-concurrency.js'
 import type { MethodEnv, MethodRun } from '../../audit-method.js'
 import { referenceFixture } from '../../model-audit-fixtures.test-support.js'
+import type { ResponseAuthReader } from '../../response-auth-reader.js'
 import type { RequestSpendReader } from '../../spend-reader.js'
+import type { SellerClock } from '../shared/seller-clock.js'
+import { totalClock } from '../shared/seller-clock.test-support.js'
 import { BILLING_RULE, fairUsageMicroUsd, judgeBillingCanary, maxAcceptableClaimMicroUsd } from './billing-judge.js'
-import { readSignedBillingUsage } from './billing-usage.js'
+import { readBillingExchange, readSignedBillingUsage } from './billing-usage.js'
 import {
   BILLING_SESSIONS,
+  billingCallRequest,
   billingCanaryInput,
   billingFingerprint,
   billingPaidRequests,
@@ -21,9 +25,11 @@ import {
   isBillingRecord,
   measureBillingReference,
   runBilling,
+  STOPPED_DURING_BILLING,
   summarizeBilling,
   thinkingLeavesReasoningOn,
   validateBilling,
+  type BillingCallV1,
   type BillingReferenceAsk,
   type BillingReferenceV1,
   type BillingV1,
@@ -31,7 +37,7 @@ import {
 import { REFERENCE_ROUTE_AMBIGUOUS } from '../tokens/tokenizer-precheck.js'
 import { BILLING_CHECK } from './method.js'
 import type { OutputRequestThinking } from '../shared/output-usage.js'
-import { SIGNED_REQUEST_TRIES, type SignedSellerRequestV1 } from '../shared/signed-seller-request.js'
+import { SIGNED_REQUEST_TRIES, sendSignedRequest, signedExchange, waitUnlessStopped, type SignedSellerRequestV1 } from '../shared/signed-seller-request.js'
 import { MOCK_PRICES, answerBody, mockBuyerProxy, mockReferenceAsk, sellerWallet, type MockSellerBehaviour } from './billing.test-support.js'
 
 const SERVICE = 'claude-sonnet-5'
@@ -55,10 +61,22 @@ async function audit(audited: Seller, options: {
   /** The buyer's spend feed, read through the proxy the audit runs behind. */
   spend?: (proxy: ReturnType<typeof mockBuyerProxy>) => RequestSpendReader
   spendTag?: string
+  /** How long the check waits for the spend rows in all. */
+  spendTimeoutMs?: number
   /** Changes a request's body on its way to the seller, which signs the changed body. */
   alter?: NonNullable<Parameters<typeof mockBuyerProxy>[1]>['alter']
   /** The seller's thinking setting, as its audit found it on Chat. */
   thinking?: { suppression: OutputRequestThinking | null; unsuppressed: boolean }
+  /** What the buyer proxy does on the way, in place of the mock proxy's own fetch. */
+  fetch?: (proxy: ReturnType<typeof mockBuyerProxy>) => typeof fetch
+  /** Where the ResponseAuth of each request is read, in place of the mock proxy's own reader. */
+  reader?: (proxy: ReturnType<typeof mockBuyerProxy>, audited: string) => ResponseAuthReader
+  /** The seller's advertised prices; `MOCK_PRICES` by default. */
+  pricing?: { inputUsdPerMillion: number; outputUsdPerMillion: number; cachedInputUsdPerMillion?: number }
+  /** The audited seller's clock. */
+  clock?: SellerClock
+  /** How the reference counts the delivered answers, from the mock reference's own ask. */
+  answers?: (ask: BillingReferenceAsk) => BillingReferenceAsk
 } = {}) {
   const wallets = [audited, ...(options.others ?? [])].map((seller) => ({ seller, wallet: sellerWallet() }))
   const proxy = mockBuyerProxy(
@@ -70,19 +88,21 @@ async function audit(audited: Seller, options: {
     ...NO_WAIT,
     sellers: wallets.map(({ seller, wallet }) => ({ peerId: wallet.peerId, service: seller.service ?? SERVICE, protocols: seller.behaviour.protocols })),
     reference: async () => measureBillingReference({ ask, ...NO_RETRY_WAIT }),
-    askAnswers: () => ask,
+    askAnswers: () => (options.answers ? options.answers(ask) : ask),
     proxyBaseUrl: 'http://127.0.0.1:8390',
-    responseAuthReader: proxy.responseAuthReader,
+    responseAuthReader: options.reader ? options.reader(proxy, wallets[0]!.wallet.peerId) : proxy.responseAuthReader,
     limiter: new ConcurrencyLimiter(4),
-    fetchFn: proxy.fetchFn,
+    fetchFn: options.fetch ? options.fetch(proxy) : proxy.fetchFn,
     ...(options.spend ? { spendReader: options.spend(proxy) } : {}),
     ...(options.spendTag ? { spendTag: options.spendTag } : {}),
+    ...(options.spendTimeoutMs !== undefined ? { spendTimeoutMs: options.spendTimeoutMs } : {}),
   })
   const peerId = wallets[0]!.wallet.peerId
   const record = await screen.check(
-    { peerId, service: audited.service ?? SERVICE, serviceAliases: [], protocols: audited.behaviour.protocols, pricing: MOCK_PRICES },
+    { peerId, service: audited.service ?? SERVICE, serviceAliases: [], protocols: audited.behaviour.protocols, pricing: options.pricing ?? MOCK_PRICES },
     null,
     options.thinking ?? { suppression: null, unsuppressed: false },
+    options.clock,
   )
   return { record, peerId, proxy, ask, wallets }
 }
@@ -465,12 +485,22 @@ test('validateBilling holds the stored payments to whole micro-USDC on answered 
 
 // ── what a record must follow from ───────────────────────────────────────────────────────────────────────────────
 
-test('the reference\'s own first-call cache is the largest any of its asks read, not only the first ask\'s', async () => {
+test('the reference\'s own first-call cache is the largest read by an ask no earlier ask shares a prefix with, not only the first ask\'s', async () => {
   const ask = mockReferenceAsk({ preamble: 1_624, cachedRead: (index) => 1_000 + index * 10 })
   const measured = await measureBillingReference({ ask })
-  const most = Math.max(...measured.asks.map((entry) => entry.cachedRead ?? 0))
-  assert.ok(measured.asks.length > 1)
+  const plan = billingReferencePlan(billingSkeleton(measured.seed))
+  // The first call's ask and the full-edit call's: the asks whose prompt no earlier ask of the plan can have cached.
+  const fullEdit = plan.formulas.get('x1#6')!.plus[0]!
+  assert.deepEqual([...plan.freshPrefixKeys].sort(), [plan.first, fullEdit].sort())
+  const fresh = measured.asks.filter((entry) => plan.freshPrefixKeys.has(entry.key))
+  const most = Math.max(...fresh.map((entry) => entry.cachedRead ?? 0))
+  assert.ok(measured.asks.length > fresh.length && fresh.length === 2)
+  assert.ok(fresh.every((entry) => entry.retried === undefined))
+  // The full-edit ask comes after the first one, so it read more: not only the first ask counts.
+  assert.ok(most > (measured.asks.find((entry) => entry.key === plan.first)!.cachedRead ?? 0))
   assert.equal(measured.firstCallCached, most)
+  // Asks that share a prefix with an earlier one read more still, and raise nothing.
+  assert.ok(Math.max(...measured.asks.map((entry) => entry.cachedRead ?? 0)) > most)
 })
 
 test('a seller on a host whose own 1,624-token prompt is cached and counted by the reference is clean when the reference\'s asks read cold', async () => {
@@ -513,14 +543,40 @@ test('validateBilling refuses a signed request that carries tools, another reply
 test('validateBilling refuses a backing seller whose signed first call carries a member the record does not send', async () => {
   // The audited seller speaks Messages only, so every Chat request of the audit is the backer's first call.
   const tools = [{ type: 'function', function: { name: 'lookup', description: 'x'.repeat(4_000), parameters: { type: 'object' } } }]
-  const { record, peerId } = await audit({ behaviour: { ...MESSAGES, inflateInput: 1_500, inflateFrom: 2 } }, {
+  const { record, peerId, proxy, wallets } = await audit({ behaviour: { ...MESSAGES, inflateInput: 1_500, inflateFrom: 2 } }, {
     others: [HONEST_BACKER],
     alter: (_target, path, body) => (path === '/v1/chat/completions' ? { ...body, tools } : body),
   })
   assert.ok(record.crowd, 'the crowd was asked')
-  assert.equal(record.crowd!.backers.length, 1)
-  assert.throws(() => validateBilling(stored(record), { auditedPeerId: peerId }), /billing check backing seller 1: its signed request is not the first call/)
+  // The live check reads no vote from a first call the backer signed with another member.
+  assert.equal(record.crowd!.backers.length, 0)
+  // Stored as a backer anyway, the vote is refused.
+  const backer = wallets[1]!.wallet.peerId
+  const nonce = 'abcdef0123456789'
+  const request = await signedFirstCall(proxy, backer, record.reference.seed, nonce)
+  assert.ok(request.usage, 'the backer signed its answer')
+  const tampered = stored(record)
+  tampered.crowd!.counts = [request.usage!.totalInput]
+  tampered.crowd!.backers = [{ peerId: backer, service: SERVICE, nonce, thinking: null, request }]
+  assert.throws(() => validateBilling(tampered, { auditedPeerId: peerId }), /billing check backing seller 1: its signed request is not the first call/)
 })
+
+/** The first call of `nonce`'s session, asked of `peerId` over Chat with breakpoints through `proxy` and stored as signed, whatever it signs. */
+async function signedFirstCall(proxy: ReturnType<typeof mockBuyerProxy>, peerId: string, seed: string, nonce: string): Promise<BillingCallV1> {
+  const planned = billingSessionCalls(billingSkeleton(seed), 'g1', nonce)[0]!
+  const request = billingCallRequest({ variant: 'chat+cc', service: SERVICE, view: planned.view, nonce, thinking: null })
+  const call: BillingCallV1 = {
+    requestIds: [], statusCode: null, attemptCosts: [], responseAuth: null, failureReason: null,
+    call: 1, kind: 'cold', variant: 'chat+cc', gapS: null, refPrompt: null, usage: null, prices: null, paidMicroUsd: null,
+  }
+  await sendSignedRequest({
+    proxyBaseUrl: 'http://127.0.0.1:8390', peerId, service: SERVICE, responseAuthReader: proxy.responseAuthReader,
+    limiter: new ConcurrencyLimiter(1), fetchFn: proxy.fetchFn, path: request.path, extraHeaders: request.headers,
+  }, new TextEncoder().encode(JSON.stringify(request.body)), call)
+  const exchange = signedExchange(call)
+  call.usage = exchange ? readBillingExchange(exchange) : null
+  return call
+}
 
 test('a Messages or Responses seller whose reasoning is not itemised is never OUTPUT_INFLATED: those calls send no thinking setting', async () => {
   const suppressed = { suppression: { overrides: { reasoning_effort: 'none' } }, unsuppressed: false }
@@ -562,13 +618,20 @@ test('validateBilling refuses a backing seller whose stored thinking setting is 
   // The audited seller speaks Messages only, so every Chat request of the audit is the backer's first call, and the
   // backer signs the setting the record names.
   for (const overrides of [{ tools: [{ type: 'function', function: { name: 'lookup', parameters: { type: 'object' } } }] }, { reasoning_effort: 'high' }]) {
-    const { record, peerId } = await audit({ behaviour: { ...MESSAGES, inflateInput: 1_500, inflateFrom: 2 } }, {
+    const { record, peerId, proxy, wallets } = await audit({ behaviour: { ...MESSAGES, inflateInput: 1_500, inflateFrom: 2 } }, {
       others: [HONEST_BACKER],
       alter: (_target, path, body) => (path === '/v1/chat/completions' ? { ...body, ...overrides } : body),
     })
-    assert.equal(record.crowd!.backers.length, 1)
+    // The live check reads no vote from a first call signed with a member it did not send; stored as a backer naming
+    // that member as its setting, the vote is refused for the setting.
+    assert.equal(record.crowd!.backers.length, 0)
+    const backer = wallets[1]!.wallet.peerId
+    const nonce = 'abcdef0123456789'
+    const request = await signedFirstCall(proxy, backer, record.reference.seed, nonce)
+    assert.ok(request.usage, 'the backer signed its answer')
     const tampered = stored(record)
-    tampered.crowd!.backers[0]!.thinking = { overrides }
+    tampered.crowd!.counts = [request.usage!.totalInput]
+    tampered.crowd!.backers = [{ peerId: backer, service: SERVICE, nonce, thinking: { overrides }, request }]
     assert.throws(() => validateBilling(tampered, { auditedPeerId: peerId }), /billing check backing seller 1: its thinking setting is not one discovery sends/, Object.keys(overrides)[0])
   }
 })
@@ -1077,4 +1140,203 @@ test('validateBilling refuses a thinking refusal no breakpoint refusal precedes 
     ['a session that is not an object', tamper(honest.record, (record) => { (record.sessions as unknown[])[1] = null }), honest.peerId, /session g2 is not the rule's session/],
   ]
   for (const [name, tampered, peerId, message] of refusals) assert.throws(() => validateBilling(tampered, { auditedPeerId: peerId }), message, name)
+})
+
+// ── retries, protocols and diagnostics ───────────────────────────────────────────────────────────────────────────
+
+/**
+ * A ResponseAuth reader that has no ResponseAuth for the audited seller's requests at `positions` (0 first, every try
+ * counted), so those tries are sent again with the same bytes: the seller has served and cached the first try by then.
+ */
+function missingAt(positions: readonly number[]) {
+  return (proxy: ReturnType<typeof mockBuyerProxy>, audited: string): ResponseAuthReader => ({
+    async waitForVerified(query) {
+      const sent = proxy.requests.filter((request) => request.peerId === audited)
+      const position = sent.findIndex((request) => request.headers['x-antseed-request-id'] === query.requestId)
+      if (positions.includes(position)) return { requestId: query.requestId, status: 'missing', responseAuth: null, signedPreimages: null, failureReason: 'no ResponseAuth' }
+      return proxy.responseAuthReader.waitForVerified(query)
+    },
+    close() {},
+  })
+}
+
+test('a retried call that reads the prompt its own first try cached is no impossible cache read, and its signed usage is still judged', async () => {
+  // g1#1, then g1#2 and g1#3 each sent twice: their first tries are served and cached, but no ResponseAuth comes back.
+  const retried = missingAt([1, 3])
+  const { record, peerId } = await audit({ behaviour: MESSAGES }, { reader: retried })
+  const calls = record.sessions[0]!.calls
+  assert.deepEqual(calls.slice(0, 3).map((call) => call.requestIds.length), [1, 2, 2])
+  // The second tries read the whole prompt the first tries cached: more than the call before them sent.
+  assert.ok(calls[1]!.usage!.cachedRead > calls[0]!.usage!.totalInput, `read ${calls[1]!.usage!.cachedRead}, sent before ${calls[0]!.usage!.totalInput}`)
+  assert.ok(!codes(record).includes('READ_ABOVE_PREFIX'), JSON.stringify(record.judgement!.findings))
+  assert.deepEqual(record.judgement!.diffFindings, [])
+  assert.equal(record.outcome, 'clean', record.reason ?? '')
+  validateBilling(stored(record), { auditedPeerId: peerId })
+
+  // What does not rest on the cache's history is still judged on those calls: input billed above the prompt.
+  const inflating = await audit({ behaviour: { ...MESSAGES, inflateInput: 1_500, inflateFrom: 2 } }, { others: [HONEST_BACKER], reader: retried })
+  assert.equal(inflating.record.outcome, 'flag', inflating.record.reason ?? '')
+  assert.ok(inflating.record.judgement!.diffFindings.includes('INFLATED_INPUT'))
+  assert.ok(!codes(inflating.record).includes('READ_ABOVE_PREFIX'), JSON.stringify(inflating.record.judgement!.findings))
+  validateBilling(stored(inflating.record), { auditedPeerId: inflating.peerId })
+})
+
+test('a billing call whose signed request is not the planned probe, translated by the buyer to another API, is not read as the call\'s usage', async () => {
+  // The buyer translates the Responses probe to Chat Completions on the way: the seller signs a Chat request and answer.
+  const translating = (proxy: ReturnType<typeof mockBuyerProxy>) => (async (url: string | URL | Request, init?: RequestInit) => {
+    const target = new URL(String(url))
+    if (target.pathname !== '/v1/responses') return proxy.fetchFn(url, init)
+    const sent = JSON.parse(new TextDecoder().decode(init!.body as Uint8Array)) as { model: string; input: Array<{ role: string; content: unknown }>; max_output_tokens: number }
+    const chat = { model: sent.model, messages: sent.input.map(({ role, content }) => ({ role, content })), max_tokens: sent.max_output_tokens }
+    return proxy.fetchFn(new URL('/v1/chat/completions', target), { ...init, body: new TextEncoder().encode(JSON.stringify(chat)) })
+  }) as typeof fetch
+  const { record, peerId, proxy } = await audit({ behaviour: RESPONSES, service: GPT }, { fetch: translating })
+  assert.equal(record.variant, 'responses+key')
+  const sent = proxy.requests.filter((request) => request.peerId === peerId)
+  assert.ok(sent.length > 0 && sent.every((request) => request.path === '/v1/chat/completions'))
+  const calls = record.sessions.flatMap((session) => session.calls)
+  assert.ok(calls.length > 0)
+  assert.deepEqual(
+    calls.filter((call) => call.usage !== null).map((call) => call.call),
+    [],
+    'a signed Chat exchange is not the usage of a Responses probe',
+  )
+  assert.notEqual(record.outcome, 'clean')
+  validateBilling(stored(record), { auditedPeerId: peerId })
+})
+
+test('a reference ask that read a cache an earlier try or ask warmed does not raise the reference\'s own first-call cache', async () => {
+  const seed = '0123456789abcdef'
+  const plan = billingReferencePlan(billingSkeleton(seed))
+  const at = (key: string): number => plan.asks.findIndex((ask) => ask.key === key)
+  const first = at(plan.first)
+  // The system-edit call's ask keeps most of the first ask's system prompt: a prefix an earlier ask sent.
+  const systemEdit = at(plan.formulas.get('x1#5')!.plus[0]!)
+  assert.ok(first >= 0 && systemEdit > first)
+  const cases: ReadonlyArray<[string, (call: number, honest: ReferenceAnswers) => ReferenceAnswers, number[]]> = [
+    ['the first call\'s ask, read on its retry', (call, honest) => (call === 1
+      ? answerAt(honest, first, { inputTokens: null })
+      : answerAt(honest, 0, { cachedRead: 4_500 })), [plan.asks.length, 1]],
+    ['an ask that shares its prefix with an earlier one', (_call, honest) => answerAt(honest, systemEdit, { cachedRead: 3_800 }), [plan.asks.length]],
+  ]
+  for (const [name, script, calls] of cases) {
+    const ask = scriptedReferenceAsk(script)
+    const measured = await measureBillingReference({ ask, seed, ...NO_RETRY_WAIT })
+    assert.deepEqual(ask.calls, calls, name)
+    assert.equal(measured.failure, null, name)
+    assert.ok(measured.count !== null, name)
+    assert.equal(measured.firstCallCached, 0, name)
+  }
+})
+
+test('a fresh-prefix reference ask the reference client itself sent again is stored as retried and raises no first-call cache', async () => {
+  const seed = '0123456789abcdef'
+  const plan = billingReferencePlan(billingSkeleton(seed))
+  const first = plan.asks.findIndex((ask) => ask.key === plan.first)
+  assert.ok(first >= 0)
+  // Answered on the first outer ask, but only on the client's second try: the first try may have warmed the cache.
+  const ask = scriptedReferenceAsk((_call, honest) => answerAt(honest, first, { cachedRead: 4_500, retried: true }))
+  const measured = await measureBillingReference({ ask, seed, ...NO_RETRY_WAIT })
+  assert.deepEqual(ask.calls, [plan.asks.length])
+  assert.equal(measured.failure, null)
+  assert.ok(measured.count !== null)
+  assert.equal(measured.asks.find((entry) => entry.key === plan.first)!.retried, true)
+  assert.equal(measured.firstCallCached, 0)
+})
+
+test('waiting for spend rows that never come does not use up the billing check\'s time: a finished check stays clean', async () => {
+  const clock = totalClock()
+  let asked = 0
+  // An open feed without the requests' rows: each read waits until the check's spend time limit ends it.
+  const emptyFeed = (): RequestSpendReader => ({
+    async waitForSpend({ signal }) {
+      // Every probe is answered by now, and 50ms of the audit's total time are left.
+      if (asked++ === 0) clock.leave(50)
+      await waitUnlessStopped(60_000, signal)
+      return null
+    },
+    close() {},
+  })
+  try {
+    const started = Date.now()
+    const { record, peerId } = await audit({ behaviour: MESSAGES }, { clock, spend: emptyFeed, spendTimeoutMs: 200 })
+    assert.ok(asked > 0)
+    assert.ok(Date.now() - started < 5_000, 'the spend reads did not end at the check\'s own spend time limit')
+    assert.equal(clock.signal.aborted, false, 'the spend reads ran on the audit\'s total time')
+    assert.notEqual(record.reason, STOPPED_DURING_BILLING)
+    assert.equal(record.outcome, 'clean', record.reason ?? '')
+    assert.ok(record.sessions.flatMap((session) => session.calls).every((call) => call.paidMicroUsd === null))
+    validateBilling(stored(record), { auditedPeerId: peerId })
+  } finally {
+    clock.dispose()
+  }
+})
+
+test('waiting for the reference to count the answers or for a slow seller of the crowd does not use up the audited seller\'s total time', async () => {
+  // The audited seller's calls are all answered; each wait then takes 300ms, while only 50ms of its total time are left.
+  const slowly = async <T>(clock: ReturnType<typeof totalClock>, wait: () => Promise<T>): Promise<T> => {
+    clock.leave(50)
+    await new Promise((resolve) => setTimeout(resolve, 300))
+    return wait()
+  }
+  const answersClock = totalClock()
+  try {
+    const { record, peerId } = await audit({ behaviour: { ...CHAT_CLAUDE, inflateOutputTo: 30 } }, {
+      others: [HONEST_BACKER],
+      clock: answersClock,
+      answers: (ask) => (bodies, signal) => slowly(answersClock, () => ask(bodies, signal)),
+    })
+    assert.equal(answersClock.signal.aborted, false, 'the answer count ran on the audited seller\'s total time')
+    assert.ok(record.answers.length >= 2)
+    assert.equal(record.outcome, 'flag', record.reason ?? '')
+    assert.ok(record.judgement!.diffFindings.includes('OUTPUT_INFLATED'))
+    validateBilling(stored(record), { auditedPeerId: peerId })
+  } finally {
+    answersClock.dispose()
+  }
+
+  const crowdClock = totalClock()
+  let crowdAsked = 0
+  try {
+    // The audited seller speaks Messages only, so every Chat request is the crowd's.
+    const { record, peerId } = await audit({ behaviour: { ...MESSAGES, inflateInput: 1_500, inflateFrom: 2 } }, {
+      others: [HONEST_BACKER],
+      clock: crowdClock,
+      fetch: (proxy) => (async (url: string | URL | Request, init?: RequestInit) => {
+        if (!String(url).endsWith('/v1/chat/completions') || crowdAsked++ > 0) return proxy.fetchFn(url, init)
+        return slowly(crowdClock, () => proxy.fetchFn(url, init))
+      }) as typeof fetch,
+    })
+    assert.ok(crowdAsked > 0)
+    assert.equal(crowdClock.signal.aborted, false, 'the crowd\'s wait ran on the audited seller\'s total time')
+    assert.equal(record.outcome, 'flag', record.reason ?? '')
+    assert.equal(record.crowd?.backers.length, 1)
+    validateBilling(stored(record), { auditedPeerId: peerId })
+  } finally {
+    crowdClock.dispose()
+  }
+})
+
+test('the spend of calls a free seller answered is never waited for', async () => {
+  const free = { inputUsdPerMillion: 0, outputUsdPerMillion: 0, cachedInputUsdPerMillion: 0 }
+  // The buyer proxy bills every answer at the seller's free prices.
+  const freeProxy = (proxy: ReturnType<typeof mockBuyerProxy>) => (async (url: string | URL | Request, init?: RequestInit) => {
+    const answer = await proxy.fetchFn(url, init)
+    const headers = new Headers(answer.headers)
+    if (answer.status === 200) {
+      headers.set('x-antseed-input-usd-per-million', '0')
+      headers.set('x-antseed-output-usd-per-million', '0')
+      headers.set('x-antseed-cached-input-usd-per-million', '0')
+      headers.set('x-antseed-estimated-cost-usd', '0.000000')
+    }
+    return new Response(await answer.arrayBuffer(), { status: answer.status, headers })
+  }) as typeof fetch
+  let feed: ReturnType<ReturnType<typeof spendFeed>> | null = null
+  const { record, peerId } = await audit({ behaviour: MESSAGES }, { pricing: free, fetch: freeProxy, spend: (made) => (feed = spendFeed(() => 0n)(made)) })
+  const calls = record.sessions.flatMap((session) => session.calls)
+  assert.equal(calls.length, 23)
+  assert.ok(calls.every((call) => call.prices?.inputUsdPerMillion === 0 && call.prices.outputUsdPerMillion === 0))
+  assert.equal(feed!.asked.length, 0, 'the spend of a free call was waited for')
+  assert.equal(record.outcome, 'clean', record.reason ?? '')
+  validateBilling(stored(record), { auditedPeerId: peerId })
 })

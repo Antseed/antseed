@@ -12,6 +12,7 @@ import {
   measureInputOverheadReference,
   runInputOverhead,
   summarizeInputOverhead,
+  type InputOverheadBackerV1,
   type InputOverheadV1,
 } from './methods/input-overhead/input-overhead.js'
 import { billingCost, createBillingScreen, measureBillingReference, summarizeBilling, type BillingV1 } from './methods/billing/billing.js'
@@ -715,13 +716,15 @@ async function signedTokenizerMatch(input: {
  * An input overhead check made by the real check (`runInputOverhead`) against a seller that genuinely signs `overhead`
  * input tokens on top of the model's count of the long text, such as a prompt of its own it adds to every call. The
  * model's other seller signs the model's count and backs the reference (`backer: false`: the model has none). Over the
- * line on every ask with a backer it is `inflated`; within it, `clean`.
+ * line on every ask with a backer it is `inflated`; within it, `clean`. With `offReference`, one more seller of the
+ * model signs the model's count plus that many tokens: a vote off the reference, stored with its signed request.
  */
 export async function signedInputOverhead(input: {
   audit: FixtureAudit
   auditor: Wallet
   overhead: number
   backer?: boolean
+  offReference?: number
 }): Promise<InputOverheadV1> {
   const { audit } = input
   const modelTokens = (text: string): number => 5 + Math.ceil(text.length / 4)
@@ -742,9 +745,18 @@ export async function signedInputOverhead(input: {
       const backer = signedTokenizerSeller({ ...input, peerId: peerIdOf(signer), signer, count: modelTokens })
       const asked = await runInputOverhead({ ...backer, reference: async () => reference })
       const request = asked.seller[0]!
-      return inputOverheadCrowd([own.signedInputTokens, request.signedInputTokens], reference.count!, INPUT_OVERHEAD_RULE, [], [
-        { peerId: backer.peerId, service: audit.service, request },
-      ])
+      const others: InputOverheadBackerV1[] = []
+      if (input.offReference !== undefined) {
+        const otherSigner = new Wallet(Wallet.createRandom().privateKey)
+        const extra = input.offReference
+        const other = signedTokenizerSeller({ ...input, peerId: peerIdOf(otherSigner), signer: otherSigner, count: (text) => modelTokens(text) + extra })
+        const voted = await runInputOverhead({ ...other, reference: async () => reference })
+        others.push({ peerId: other.peerId, service: audit.service, request: voted.seller[0]! })
+      }
+      return inputOverheadCrowd(
+        [own.signedInputTokens, request.signedInputTokens, ...others.map((other) => other.request.signedInputTokens)],
+        reference.count!, INPUT_OVERHEAD_RULE, [], [{ peerId: backer.peerId, service: audit.service, request }], others,
+      )
     },
   })
 }

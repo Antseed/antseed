@@ -128,7 +128,9 @@ import {
   findFailingServiceOffers,
   getExplicitProviderOverride,
   getExplicitPeerIdOverride,
+  isNativeProtocolOnlyHeader,
   isOfferFreeByPrice,
+  NATIVE_PROTOCOL_ONLY_HEADER,
   narrowOfferToFreeProtocols,
   parseRequiredParametersHeader,
   REQUIRED_PARAMETERS_HEADER,
@@ -5351,6 +5353,9 @@ export class BuyerProxy {
     log(`Routing: protocol=${requestProtocol ?? 'null'} service=${requestedService ?? 'null'}`)
     const explicitProvider = getExplicitProviderOverride(serializedReq)
     const explicitPeerId = getExplicitPeerIdOverride(serializedReq, effectivePinnedPeer ?? undefined, bodyPinnedPeer)
+    // A pinned request that must reach its seller in its own API (the verifier's billing probes): never translated.
+    // Honoured only with a pin, so a client cannot make automatic routing refuse sellers that translate.
+    const nativeProtocolOnly = Boolean(explicitPeerId) && isNativeProtocolOnlyHeader(serializedReq.headers[NATIVE_PROTOCOL_ONLY_HEADER])
     log(`Routing hints: provider=${explicitProvider ?? 'auto'} pin-peer=${explicitPeerId ?? 'none'}`)
     const trace = traceFor(res)
     if (trace) {
@@ -5792,7 +5797,7 @@ export class BuyerProxy {
       requestProtocol,
       requestedService,
       explicitProvider,
-      { serviceFilterMode: 'lenient', voice: requestedVoice, preferFreeRoutes: pinnedFreeOnly, requiredParameters },
+      { serviceFilterMode: 'lenient', voice: requestedVoice, preferFreeRoutes: pinnedFreeOnly, requiredParameters, nativeProtocolOnly },
     )
 
     let hasForcedRefresh = false
@@ -5893,6 +5898,7 @@ export class BuyerProxy {
         voice: requestedVoice,
         preferFreeRoutes: pinnedFreeOnly,
         requiredParameters,
+        nativeProtocolOnly,
       })
     const pinnedServiceId = selectedPlan?.serviceId ?? requestedService
     const missingRequired = selectedPlan
@@ -6176,8 +6182,10 @@ export class BuyerProxy {
   ): Promise<PeerDispatchResult> {
     traceFor(res)?.noteAttempt(selectedPeer.peerId, Date.now())
     const gatewayAutoRoute = gatewayRouted && !pinned
+    // Only a pinned request may ask for a native route; the header is stripped below either way.
+    const nativeProtocolOnly = pinned && isNativeProtocolOnlyHeader(serializedReq.headers[NATIVE_PROTOCOL_ONLY_HEADER])
     const selectedRoutePlan = routePlanByPeerId.get(selectedPeer.peerId)
-      ?? resolvePeerRoutePlan(selectedPeer, requestProtocol, requestedService, explicitProvider, { serviceFilterMode: 'lenient' })
+      ?? resolvePeerRoutePlan(selectedPeer, requestProtocol, requestedService, explicitProvider, { serviceFilterMode: 'lenient', nativeProtocolOnly })
 
     if (!selectedRoutePlan) {
       return { done: false, statusCode: 502, responseBody: Buffer.from('No compatible provider route'), responseHeaders: { 'content-type': 'text/plain' }, errorMessage: null }
@@ -6207,6 +6215,7 @@ export class BuyerProxy {
       [BUYER_IDENTITY_HEADER]: buyerIdentity,
       [MAX_VIDEO_COST_HEADER]: maxVideoCostHeader,
       [REQUIRED_PARAMETERS_HEADER]: _requiredParameters,
+      [NATIVE_PROTOCOL_ONLY_HEADER]: _nativeProtocolOnly,
       'x-vpr-session-id': _vprSession,
       // Legacy desktop builds (pre AntStation → VPR rename) still send this.
       'x-antstation-session-id': _antstationSession,
@@ -6277,6 +6286,17 @@ export class BuyerProxy {
       return bodiless || untranslatedClientEmpty ? { done: true, outcome: 'incomplete-client-answer', reason: 'empty' } : { done: true, outcome: 'completed' }
     }
 
+    if (selectedRoutePlan.selection?.requiresTransform && nativeProtocolOnly) {
+      // Defence in depth: routing plans no translated route for such a request, and none is sent.
+      // The buyer refused it, so it never counts against the seller's health.
+      return {
+        done: false,
+        statusCode: 502,
+        responseBody: Buffer.from('No provider route speaks the request\'s API natively'),
+        responseHeaders: { 'content-type': 'text/plain', [ANTSEED_FAULT_ATTRIBUTION_HEADER]: 'buyer' },
+        errorMessage: null,
+      }
+    }
     if (selectedRoutePlan.selection?.requiresTransform) {
       const transformKey = `${requestProtocol}→${selectedRoutePlan.selection.targetProtocol}`
       const strategy = PROTOCOL_TRANSFORMS[transformKey]

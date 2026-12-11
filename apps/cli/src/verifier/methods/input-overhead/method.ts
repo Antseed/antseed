@@ -36,7 +36,8 @@ export const INPUT_OVERHEAD_CHECK: RecordCheck<'inputOverhead'> = {
   validate: (record, context) => validateInputOverhead(record, { auditedPeerId: context.auditedPeerId }),
   requests: (record) => [
     ...record.seller.map((request) => stored('audited', request)),
-    ...(record.crowd?.backers ?? []).map((backer) => stored({ peerId: backer.peerId, service: backer.service }, backer.request)),
+    // Every vote that can change the tally: the backers and the sellers off the reference alike.
+    ...[...(record.crowd?.backers ?? []), ...(record.crowd?.others ?? [])].map((voter) => stored({ peerId: voter.peerId, service: voter.service }, voter.request)),
   ],
   paid: inputOverheadPaidRequests,
   describeFlag: describeInputOverhead,

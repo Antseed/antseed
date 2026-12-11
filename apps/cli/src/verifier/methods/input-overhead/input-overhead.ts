@@ -1,11 +1,11 @@
 import { randomInt } from 'node:crypto'
 import { canonicalJsonStringify } from '@antseed/fingerprints'
-import { isSafeProbe, signedResponseInputUsage } from '@antseed/node/payments'
+import { isSafeProbe } from '@antseed/node/payments'
 import type { AuditTaskLimiter } from '../../audit-concurrency.js'
 import { costOfRequests, requestCountOf, type AuditCostSummaryV1, type PaidRequest } from '../../proxy-evidence.js'
 import type { ResponseAuthReader } from '../../response-auth-reader.js'
 import type { SellerClock } from '../shared/seller-clock.js'
-import { sendSignedRequest, signedExchange, type SignedSellerRequestInput } from '../shared/signed-seller-request.js'
+import { sendSignedRequest, type SignedSellerRequestInput } from '../shared/signed-seller-request.js'
 import {
   REFERENCE_ROUTE_AMBIGUOUS,
   REFERENCE_TIME_LIMIT_MS,
@@ -15,8 +15,8 @@ import {
   type TokenizerReferenceAsk,
   type TokenizerSellerRequestV1,
 } from '../tokens/tokenizer-precheck.js'
-import { requestAsksOnly } from '../tokens/tokenizer-request.js'
-import { asError, peerComparisonKey } from '../../utils.js'
+import { signedAsStored, signedFor, signedUsage } from '../tokens/signed-input.js'
+import { asError, peerComparisonKey, untilAbortedOr } from '../../utils.js'
 
 /**
  * The input overhead check: whether a seller bills input tokens of its own on top of what the buyer sent.
@@ -131,7 +131,7 @@ export interface InputOverheadReferenceV1 {
   failure: string | null
 }
 
-/** Another seller of the model that counted the long text within the line of the reference: the request it signed. */
+/** Another seller of the model whose count of the long text is in the crowd's tally: the request it signed. */
 export interface InputOverheadBackerV1 {
   peerId: string
   service: string
@@ -158,6 +158,11 @@ export interface InputOverheadCrowdV1 {
   requests: PaidRequest[]
   /** Every seller counted in `agree`, with the request it signed. */
   backers: InputOverheadBackerV1[]
+  /**
+   * Every other seller measured off the reference, with the request it signed: its count can outvote the backers, so it
+   * is held to its signed answer too. The audited seller's own count is its first ask (`InputOverheadV1.seller`).
+   */
+  others: InputOverheadBackerV1[]
 }
 
 /** A seller's input overhead check, as stored in its audit evidence. */
@@ -236,7 +241,7 @@ export async function measureInputOverheadReference(input: {
   const timeLimitMs = input.timeLimitMs ?? REFERENCE_TIME_LIMIT_MS
   const limit = AbortSignal.timeout(timeLimitMs)
   try {
-    const asked = await untilAborted(input.ask(Array.from({ length: rule.referenceAsks }, () => text), limit), limit, null)
+    const asked = await untilAbortedOr(input.ask(Array.from({ length: rule.referenceAsks }, () => text), limit), limit, null)
     if (!asked) return { upstream: null, text, asks: [], count: null, failure: `the reference did not answer within ${timeLimitMs}ms` }
     const asks = asked.results.map((result): InputOverheadReferenceAskV1 => ({
       inputTokens: result.inputTokens,
@@ -271,6 +276,7 @@ export function inputOverheadCrowd(
   rule: InputOverheadRule = INPUT_OVERHEAD_RULE,
   requests: PaidRequest[] = [],
   backers: InputOverheadBackerV1[] = [],
+  others: InputOverheadBackerV1[] = [],
 ): InputOverheadCrowdV1 {
   const measured = counts.filter((count): count is number => typeof count === 'number').sort((left, right) => left - right)
   const off = measured.filter((count) => !withinLine(count, reference, rule))
@@ -289,6 +295,7 @@ export function inputOverheadCrowd(
     outvoted: largestGroup >= rule.outvoteSellers && largestGroup > agree,
     requests,
     backers,
+    others,
   }
 }
 
@@ -392,7 +399,12 @@ export async function runInputOverhead(input: SellerAskInput & {
   let crowd: InputOverheadCrowdV1 | undefined
   let unfinished: { reason: string; requests: PaidRequest[] } | null = null
   try {
-    crowd = await input.crowd?.(seller[0]!, reference)
+    // The crowd runs on its own time limit; waiting for other sellers is no time of this seller's audit.
+    const ask = input.crowd
+    if (ask) {
+      const wait = (): Promise<InputOverheadCrowdV1> => ask(seller[0]!, reference)
+      crowd = await (input.clock?.offClock ? input.clock.offClock(wait) : wait())
+    }
   } catch (error) {
     unfinished = { reason: asError(error).message, requests: error instanceof InputOverheadCrowdIncomplete ? error.requests : [] }
   }
@@ -405,13 +417,20 @@ export async function runInputOverhead(input: SellerAskInput & {
 }
 
 /** One request of the long text (`sendSignedRequest`): enough only when the signed response reports its input tokens. */
-async function askSeller(input: SellerAskInput, rule: InputOverheadRule, content: string, onRecord?: (record: TokenizerSellerRequestV1) => void): Promise<TokenizerSellerRequestV1> {
+async function askSeller(
+  input: SellerAskInput,
+  rule: InputOverheadRule,
+  content: string,
+  onRecord?: (record: TokenizerSellerRequestV1) => void,
+  /** Called each time a try leaves the limiter for the seller. */
+  onSend?: () => void,
+): Promise<TokenizerSellerRequestV1> {
   const record: TokenizerSellerRequestV1 = {
     requestIds: [], statusCode: null, signedInputTokens: null, cachedInput: false, attemptCosts: [], responseAuth: null, failureReason: null,
   }
   onRecord?.(record)
   const body = new TextEncoder().encode(JSON.stringify({ model: input.service, messages: [{ role: 'user', content }], max_tokens: rule.maxTokens, stream: false }))
-  return sendSignedRequest(input, body, record, {
+  return sendSignedRequest({ ...input, ...(onSend ? { onSend } : {}) }, body, record, {
     reset: (request) => {
       request.signedInputTokens = null
       request.cachedInput = false
@@ -425,12 +444,6 @@ async function askSeller(input: SellerAskInput, rule: InputOverheadRule, content
       return usage.inputTokens === null ? 'the response the seller signed reports no input tokens' : null
     },
   })
-}
-
-/** What a stored request's signed response carries: the whole input as the buyer bills it, read as the run read it. */
-function signedUsage(request: TokenizerSellerRequestV1): ReturnType<typeof signedResponseInputUsage> {
-  const preimages = request.responseAuth?.status === 'verified' ? request.responseAuth.signedPreimages : null
-  return preimages ? signedResponseInputUsage(Buffer.from(preimages.responseBase64, 'base64')) : { inputTokens: null, cachedInput: false, cache: {} }
 }
 
 /** A seller this check asks. */
@@ -497,21 +510,27 @@ export function createInputOverheadScreen<Settings>(input: {
         const requests: PaidRequest[] = []
         let pending = false
         const inTime = async (vote: Promise<Vote>): Promise<Vote | null> => {
-          const answer = await untilAborted(vote, limit, null)
+          const answer = await untilAbortedOr(vote, limit, null)
           if (answer === null) pending = true
           return answer
         }
         const askAfresh = async (peer: string, other: InputOverheadSeller): Promise<Vote> => {
-          // The record fills as tries leave and answers come back: a request the crowd's time cuts off is still counted.
-          const sent: TokenizerSellerRequestV1[] = []
-          const asked = askSeller(askInput({ ...other, serviceAliases: other.serviceAliases ?? seller.serviceAliases }, { signal: limit }), rule, measured.text, (request) => { sent.push(request) })
-            .then((request) => ({ seller: other, request }), () => ({ seller: other, request: null }))
+          // The record fills as tries leave and answers come back: a request the crowd's time cuts off is still counted,
+          // but only the tries that left the limiter: one still waiting for a slot is never sent.
+          let sent: TokenizerSellerRequestV1 | null = null
+          let dispatched = 0
+          const asked = askSeller(
+            askInput({ ...other, serviceAliases: other.serviceAliases ?? seller.serviceAliases }, { signal: limit }),
+            rule,
+            measured.text,
+            (request) => { sent = request },
+            () => { dispatched += 1 },
+          ).then((request) => ({ seller: other, request }), () => ({ seller: other, request: null }))
           votes.set(peer, asked)
           void asked.then((vote) => { if (!measuredVote(vote) && votes.get(peer) === asked) votes.delete(peer) })
           const vote = await inTime(asked)
-          for (const request of sent.filter((entry) => entry.requestIds.length > 0)) {
-            requests.push({ requestCount: request.requestIds.length, attemptCosts: [...request.attemptCosts] })
-          }
+          const request = sent as TokenizerSellerRequestV1 | null
+          if (request && dispatched > 0) requests.push({ requestCount: dispatched, attemptCosts: [...request.attemptCosts] })
           return vote ?? { seller: other, request: null }
         }
         const collected = await Promise.all([...peers].map(async ([peer, other]): Promise<Vote> => {
@@ -527,12 +546,13 @@ export function createInputOverheadScreen<Settings>(input: {
             + 'and the ones that did not could outvote the reference', requests)
         }
         const count = measured.count!
-        const backers = collected.flatMap((vote): InputOverheadBackerV1[] => (
-          key(vote.seller) !== key(seller) && measuredVote(vote) && withinLine(vote.request!.signedInputTokens!, count, rule)
-            ? [{ peerId: vote.seller.peerId, service: vote.seller.service, request: vote.request! }]
-            : []
-        ))
-        return inputOverheadCrowd(collected.map((vote) => vote.request?.signedInputTokens ?? null), count, rule, requests, backers)
+        // Every other seller's measured vote, with its signed request: within the line it backs the reference, off it
+        // it may outvote the reference. The audited seller's own vote is its first ask, stored with the record.
+        const voters = collected.filter((vote) => key(vote.seller) !== key(seller) && measuredVote(vote))
+        const stored = (vote: Vote): InputOverheadBackerV1 => ({ peerId: vote.seller.peerId, service: vote.seller.service, request: vote.request! })
+        const backers = voters.filter((vote) => withinLine(vote.request!.signedInputTokens!, count, rule)).map(stored)
+        const others = voters.filter((vote) => !withinLine(vote.request!.signedInputTokens!, count, rule)).map(stored)
+        return inputOverheadCrowd(collected.map((vote) => vote.request?.signedInputTokens ?? null), count, rule, requests, backers, others)
       }
       const record = await runInputOverhead({
         ...askInput(seller, own),
@@ -551,22 +571,6 @@ export function createInputOverheadScreen<Settings>(input: {
       return record
     },
   }
-}
-
-/** What `promise` gives, or `otherwise` once `signal` is aborted first. A rejection is passed on. */
-function untilAborted<T, U>(promise: Promise<T>, signal: AbortSignal, otherwise: U): Promise<T | U> {
-  if (signal.aborted) {
-    promise.catch(() => undefined)
-    return Promise.resolve(otherwise)
-  }
-  return new Promise<T | U>((resolve, reject) => {
-    const stop = (): void => resolve(otherwise)
-    signal.addEventListener('abort', stop, { once: true })
-    promise.then(
-      (value) => { signal.removeEventListener('abort', stop); resolve(value) },
-      (error: unknown) => { signal.removeEventListener('abort', stop); reject(error) },
-    )
-  })
 }
 
 // ── reading a record ─────────────────────────────────────────────────────────────────────────────
@@ -646,19 +650,6 @@ export function describeInputOverhead(record: InputOverheadV1): string {
 
 // ── validation ───────────────────────────────────────────────────────────────────────────────────
 
-/** Whether a stored request's count and cache are the ones its signed response gives. */
-function signedAsStored(request: TokenizerSellerRequestV1, signed: ReturnType<typeof signedUsage>): boolean {
-  const cacheAsSigned = request.cache === undefined || canonicalJsonStringify(request.cache) === canonicalJsonStringify(signed.cache)
-  return signed.inputTokens === request.signedInputTokens && signed.cachedInput === request.cachedInput && cacheAsSigned
-}
-
-/** Whether a request whose signed response gives a count was sent `content` and nothing else, read from the signed bytes. */
-function signedFor(request: TokenizerSellerRequestV1, content: string, usage: ReturnType<typeof signedUsage>): boolean {
-  if (usage.inputTokens === null && !usage.cachedInput) return true
-  const exchange = signedExchange(request)
-  return exchange !== null && requestAsksOnly(exchange.requestBody, content)
-}
-
 /**
  * Checks that a stored record follows from what it stores: the rule is one this CLI knows; the long text is one the
  * rule asks, and the reference's count follows from its asks; every seller count is the one the seller signed under a
@@ -698,39 +689,65 @@ export function validateInputOverhead(record: InputOverheadV1, context: { audite
   if (record.crowd) {
     if (!needsCrowd) throw new Error('input overhead check stores a crowd for a seller that was not over the line, or was within it on an ask')
     const crowd = record.crowd
-    const tallied = inputOverheadCrowd(crowd.counts, count!, rule, crowd.requests, crowd.backers)
+    if (!Array.isArray(crowd.counts) || !Array.isArray(crowd.backers) || !Array.isArray(crowd.others) || !Array.isArray(crowd.requests)) {
+      throw new Error('input overhead check crowd is not well formed')
+    }
+    const tallied = inputOverheadCrowd(crowd.counts, count!, rule, crowd.requests, crowd.backers, crowd.others)
     if (canonicalJsonStringify(tallied) !== canonicalJsonStringify(crowd)) throw new Error('input overhead check crowd does not follow from its counts')
     if (!crowd.counts.includes(record.seller[0]!.signedInputTokens)) throw new Error('input overhead check crowd leaves out the seller\'s own count')
-    validateBackers(crowd, reference.text, count!, rule, new Set(requestIds), context.auditedPeerId)
+    validateVoters(crowd, record.seller[0]!.signedInputTokens!, reference.text, count!, rule, new Set(requestIds), context.auditedPeerId)
   }
   if (needsCrowd) outcome = inputOverheadCrowdObjection(record.crowd, count, rule) === null ? 'inflated' : 'inconclusive'
   fail(outcome)
 }
 
-/** The crowd's backers against its tallies: one per seller counted on the reference's side, each another peer's own signed request for the long text, within the line. */
-function validateBackers(crowd: InputOverheadCrowdV1, text: string, count: number, rule: InputOverheadRule, requestIds: Set<string>, auditedPeerId: string | undefined): void {
-  const backers = Array.isArray(crowd.backers) ? crowd.backers : []
-  if (backers.length !== crowd.agree) throw new Error(`input overhead check crowd counts ${crowd.agree} seller(s) within the line but holds the signed answers of ${backers.length}`)
+/**
+ * The crowd's votes against its tallies: every measured count is the audited seller's own first ask, a backer's or
+ * another seller's off the reference, each of them another peer's own signed request for the long text, within the line
+ * for a backer and off it for the others. A count no signed request stands behind is refused: it could outvote the backers.
+ */
+function validateVoters(
+  crowd: InputOverheadCrowdV1,
+  own: number,
+  text: string,
+  count: number,
+  rule: InputOverheadRule,
+  requestIds: Set<string>,
+  auditedPeerId: string | undefined,
+): void {
+  if (crowd.backers.length !== crowd.agree) throw new Error(`input overhead check crowd counts ${crowd.agree} seller(s) within the line but holds the signed answers of ${crowd.backers.length}`)
+  // The audited seller's own count is off the line (it is over it), so every other count off it is another seller's.
+  const off = crowd.measured - crowd.agree - 1
+  if (crowd.others.length !== off) throw new Error(`input overhead check crowd counts ${off} other seller(s) off the line but holds the signed answers of ${crowd.others.length}`)
   const peers = new Set(auditedPeerId ? [peerComparisonKey(auditedPeerId)] : [])
-  const unclaimed = [...crowd.counts]
-  for (const [index, backer] of backers.entries()) {
-    const where = `input overhead check backing seller ${index + 1}`
-    if (typeof backer.peerId !== 'string' || peers.has(peerComparisonKey(backer.peerId))) throw new Error(`${where} is the audited seller or another backing seller`)
-    peers.add(peerComparisonKey(backer.peerId))
-    const request = backer.request
+  const verified: number[] = [own]
+  const check = (voter: InputOverheadBackerV1, where: string, within: boolean): void => {
+    if (!voter || typeof voter.peerId !== 'string' || peers.has(peerComparisonKey(voter.peerId))) throw new Error(`${where} is the audited seller or another seller of the crowd`)
+    peers.add(peerComparisonKey(voter.peerId))
+    const request = voter.request
+    if (!request || !Array.isArray(request.requestIds)) throw new Error(`${where} stores no request`)
     const usage = signedUsage(request)
     if (!signedAsStored(request, usage)) throw new Error(`${where}: its input tokens are not the ones in its signed responses`)
     if (!signedFor(request, text, usage)) throw new Error(`${where}: its signed request is not the long text`)
     const signer = request.responseAuth?.record?.sellerPeerId
-    if (typeof signer !== 'string' || peerComparisonKey(signer) !== peerComparisonKey(backer.peerId)) throw new Error(`${where}: its response is not signed by it`)
+    if (typeof signer !== 'string' || peerComparisonKey(signer) !== peerComparisonKey(voter.peerId)) throw new Error(`${where}: its response is not signed by it`)
     for (const id of request.requestIds) {
       if (requestIds.has(id)) throw new Error(`${where}: counts a request more than once`)
       requestIds.add(id)
     }
-    if (request.signedInputTokens === null || !withinLine(request.signedInputTokens, count, rule)) throw new Error(`${where} does not count within the line of the reference`)
-    const at = unclaimed.indexOf(request.signedInputTokens)
-    if (at === -1) throw new Error(`${where}: its count is not among the crowd's`)
-    unclaimed.splice(at, 1)
+    if (request.signedInputTokens === null) throw new Error(`${where} has no signed count`)
+    if (withinLine(request.signedInputTokens, count, rule) !== within) {
+      throw new Error(within ? `${where} does not count within the line of the reference` : `${where} counts within the line of the reference`)
+    }
+    verified.push(request.signedInputTokens)
+  }
+  for (const [index, backer] of crowd.backers.entries()) check(backer, `input overhead check backing seller ${index + 1}`, true)
+  for (const [index, other] of crowd.others.entries()) check(other, `input overhead check crowd seller ${index + 1} off the reference`, false)
+  // Every measured count, and no other, is one a signed request stands behind.
+  verified.sort((left, right) => left - right)
+  const measured = crowd.counts.filter((value): value is number => value !== null)
+  if (canonicalJsonStringify(verified) !== canonicalJsonStringify(measured)) {
+    throw new Error('input overhead check crowd counts are not the ones its sellers signed')
   }
 }
 

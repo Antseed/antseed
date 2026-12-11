@@ -13,6 +13,7 @@ import { GatewayServer, workspaceOutOfCreditsBody, type GatewayServerOptions, ty
 import { SpendFeedPoller } from './spend-feed.js'
 import { DEFAULT_BUYER_IDENTITY } from '@antseed/node'
 import { BUYER_IDENTITY_HEADER } from '../proxy/request-utils.js'
+import { NATIVE_PROTOCOL_ONLY_HEADER } from '../proxy/routing.js'
 import { GatewayStore } from './store.js'
 import { liveBuyerIdentityAddress } from './runtime.js'
 import { Wallet, recoverAddress } from 'ethers'
@@ -393,7 +394,7 @@ test('GET /v1/key/savings compares the key\'s own requests with retail prices', 
   }
 })
 
-test('gateway never forwards the verifier\'s request-id or preimage-capture headers', async () => {
+test('gateway never forwards the verifier\'s request-id, preimage-capture or native-only headers', async () => {
   const { store, cleanup } = tempDataDir()
   const buyer = await fakeBuyer()
   const { secret } = store.createKey({ label: 'Team', buyerIdentity: DEFAULT_BUYER_IDENTITY, limits: NO_LIMITS, expiresAt: null })
@@ -402,11 +403,13 @@ test('gateway never forwards the verifier\'s request-id or preimage-capture head
     const headers = {
       'x-antseed-request-id': '6b0c5a52-5b8f-4b44-9a43-1e4f4f6f2a11',
       'x-antseed-capture-response-auth-preimages': '1',
+      [NATIVE_PROTOCOL_ONLY_HEADER]: '1',
     }
     assert.equal((await request(gateway.port, '/v1/responses', { method: 'POST', key: secret, body: '{}', headers })).status, 200)
     assert.equal(buyer.captured.length, 1)
     assert.equal(buyer.captured[0]!.headers['x-antseed-request-id'], undefined)
     assert.equal(buyer.captured[0]!.headers['x-antseed-capture-response-auth-preimages'], undefined)
+    assert.equal(buyer.captured[0]!.headers[NATIVE_PROTOCOL_ONLY_HEADER], undefined)
   } finally {
     await gateway.stop()
     await buyer.close()
