@@ -46,6 +46,10 @@ describe('data service requests', () => {
   it('renames the service in the path without touching the API path', () => {
     expect(withDataService({ path: '/v1/data/alias/search?q=1' }, 'flights')?.path).toBe('/v1/data/flights/search?q=1');
     expect(withDataService({ path: '/v1/data/alias' }, 'flights')?.path).toBe('/v1/data/flights');
+    // A trailing slash and a query right after the service stay as sent.
+    expect(withDataService({ path: '/v1/data/alias/' }, 'flights')?.path).toBe('/v1/data/flights/');
+    expect(withDataService({ path: '/v1/data/alias?q=1' }, 'flights')?.path).toBe('/v1/data/flights?q=1');
+    expect(withDataService({ path: '/v1/data/%E0%A4%A/x' }, 'flights')).toBeNull();
     expect(withDataService({ path: '/v1/chat/completions' }, 'flights')).toBeNull();
   });
 
