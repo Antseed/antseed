@@ -42,6 +42,13 @@ enum WorkerStatus: Equatable {
         return sharing ? .serving : .paused
     }
 
+    /// The services a Mac offers the pool: its chosen one, once loaded, while sharing and while its
+    /// owner isn't using the model.
+    static func offered(sharing: Bool, ownerUsing: Bool, loaded: Bool, choice: ModelChoice?) -> [String] {
+        guard sharing, !ownerUsing, loaded, let choice else { return [] }
+        return [choice.service]
+    }
+
     /// The status once the pool's welcome arrives (it lists the models the owner can pick):
     /// picking one when none is chosen, serving once the chosen one loaded, still saying why it
     /// failed to load when it did (the picker and Retry are offered beside it), and otherwise
@@ -122,8 +129,17 @@ final class WorkerController: ObservableObject {
     /// The owner's own endpoint to the model (LocalAPI), and why it couldn't start if it couldn't.
     @Published private(set) var localAPI: LocalAPISettings
     @Published private(set) var localAPIError: String?
+    /// The owner's switch, kept across launches (SharingSetting); separate from the withdrawal while
+    /// the owner uses the model (`ownerUsing`).
     @Published var sharing = true {
-        didSet { if oldValue != sharing { announceServices(); mac.refreshAwake() } }
+        didSet {
+            guard oldValue != sharing else { return }
+            do { try SharingSetting.save(sharing, in: config.dataDirectory) } catch {
+                log("could not save that sharing is \(sharing ? "on" : "paused") for later launches: \(error.localizedDescription)")
+            }
+            announceServices()
+            mac.refreshAwake()
+        }
     }
 
     let config: WorkerConfig
@@ -218,6 +234,7 @@ final class WorkerController: ObservableObject {
         self.config = config
         self.poolURL = config.poolURL
         self.choice = config.choice
+        self.sharing = SharingSetting.saved(in: config.dataDirectory)
         let keys = try WorkerKeys.loadOrCreate(in: config.dataDirectory)
         self.keys = keys
         let identity = Protection.codeIdentity()
@@ -399,11 +416,9 @@ final class WorkerController: ObservableObject {
         choose(choice)
     }
 
-    /// The services this Mac offers the pool now: its chosen one, once loaded, while sharing and
-    /// while its owner isn't using the model.
+    /// The services this Mac offers the pool now (WorkerStatus.offered).
     private var offeredServices: [String] {
-        guard sharing, !ownerUsing, checkpoint != nil, let choice else { return [] }
-        return [choice.service]
+        WorkerStatus.offered(sharing: sharing, ownerUsing: ownerUsing, loaded: checkpoint != nil, choice: choice)
     }
 
     /// The checkpoint each service runs, for the attestation: a pool that pins its files' digest routes only on it.

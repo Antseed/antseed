@@ -124,6 +124,27 @@ enum PoolAddress {
     }
 }
 
+/// The owner's sharing switch, kept in the data directory: a Mac switched to Paused stays paused
+/// across launches (at login, say) until its owner switches sharing back on.
+enum SharingSetting {
+    static let pausedFileName = "sharing-paused"
+
+    /// Whether sharing is on: true unless the owner paused it.
+    static func saved(in directory: URL) -> Bool {
+        !FileManager.default.fileExists(atPath: directory.appendingPathComponent(pausedFileName).path)
+    }
+
+    static func save(_ sharing: Bool, in directory: URL) throws {
+        let file = directory.appendingPathComponent(pausedFileName)
+        if sharing {
+            do { try FileManager.default.removeItem(at: file) } catch CocoaError.fileNoSuchFile {}
+        } else {
+            try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+            try Data().write(to: file, options: .atomic)
+        }
+    }
+}
+
 /// The worker's keys. The address key (identity and payout signer) is kept in
 /// the data-protection keychain under this app's access group, so no other
 /// process can read it; `keys.json` records which keychain item holds it and

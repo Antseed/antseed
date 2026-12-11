@@ -46,7 +46,7 @@ A model already complete in the Hugging Face cache (`~/.cache/huggingface`) is m
 
 The app keeps your choice for later launches. **Settings** → **Model** → **Change** switches to another of the pool's models; the app stops serving while the new one downloads. A pool that pins no models gets the built-in one, `qwen3.5-2b` on Qwen3.5-2B (4-bit MLX).
 
-The window shows the app's status, today's estimated earnings, what the Mac runs (its model, its pool and your endpoint) and what protects the prompts it serves. The switch at the top pauses sharing without leaving the pool, and the gear opens **Settings**: the pool and model, your endpoint and **This Mac**.
+The window shows the app's status, today's estimated earnings, what the Mac runs (its model, its pool and your endpoint) and what protects the prompts it serves. The switch at the top pauses sharing without leaving the pool, and stays paused when the app starts again (at login, say) until you switch it back on. The gear opens **Settings**: the pool and model, your endpoint and **This Mac**.
 
 ## See what it's doing
 
