@@ -214,7 +214,7 @@ interface PendingTopUp {
   reserveAuthSig: string
 }
 
-/** Workers a channel can credit (MAX_WORKERS_PER_CHANNEL) is far fewer: this only bounds a buyer flooding requests. */
+/** Answering workers recorded per channel: a channel credits at most 8, so this only bounds a buyer flooding requests. */
 const MAX_CHANNEL_WORKERS = 64;
 
 type SpendingAuthOutcome = 'accepted' | 'reserved' | 'rejected' | 'awaiting-top-up';
@@ -1294,8 +1294,8 @@ export class SellerPaymentManager {
    * turn covered every payment a worker was shown: admitWorkerPayment), must
    * add up to no more than it signs, and may name only workers that served
    * the channel (any, on a channel held from before this seller started).
-   * Otherwise a buyer could show a worker one attribution and
-   * have the pool settle another that pays someone else.
+   * Otherwise a buyer could show a worker one attribution and have the pool
+   * settle another that pays someone else.
    */
   private _workerTailProblem(channelId: string, cumulativeAmount: bigint, metadata: string): string | null {
     const latest = this._latestAuth.get(channelId);
