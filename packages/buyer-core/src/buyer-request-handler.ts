@@ -1149,13 +1149,12 @@ function selectProviderForService(
     ? providers.find((candidate) => candidate.toLowerCase() === requestedProvider)
     : undefined;
   if (named) {
-    if (isEligible(named)) return named;
-    // A named provider that cannot serve this request: the seller's matchProvider falls back to
-    // another eligible provider, except for video, whose jobs live with the named one, and for
-    // data: the named provider is the API the caller chose, and another may be another API or
-    // account. The seller refuses such a call; it is not sent.
+    // A named provider is the one the request is billed under, or there is no route. A video job
+    // lives with the named provider whatever protocol it lists; a data call needs the named
+    // provider to serve the service on http-402, since another provider may be another API or
+    // account (the seller refuses such a call too).
     if (videoRoute) return providerOffersService(peer, named, service) ? named : null;
-    if (dataRoute) return null;
+    return isEligible(named) ? named : null;
   }
   // A data call names only a provider the catalog lists for it (data services are newer than
   // provider IDs): one the peer does not announce is refused, never chosen for, as above.
