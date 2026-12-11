@@ -1404,6 +1404,56 @@ describe('BuyerPaymentManager', () => {
     expect(mux.sentSpendingAuths.length).toBe(1);
   });
 
+  it('handleNeedAuth pays a data call exactly its listed price, with no token usage', async () => {
+    const sellerPeerId = fakePeerId('seller-data-exact');
+    const channelId = await manager.authorizeSpending(sellerPeerId, mux, 10_000n, TEST_PRICING);
+    const unitModel = { version: 1 as const, components: [{ unit: 'completed_requests' as const, priceUsd: 0.05 }] };
+    const captured = captureUnitBillingContext({
+      sellerPeerId,
+      provider: 'api402',
+      service: 'flights',
+      serviceApiProtocol: 'http-402',
+      request: {
+        requestId: 'req-data-exact',
+        method: 'POST',
+        path: '/v1/data/flights/search',
+        headers: { 'content-type': 'application/json' },
+        body: new TextEncoder().encode(JSON.stringify({ from: 'TLV' })),
+      },
+    });
+    manager.trackRequestBilling('req-data-exact', {
+      context: captured.context,
+      requestFacts: captured.requestFacts,
+      estimatedCostUsdc: 50_000n,
+      tokenPricing: TEST_PRICING,
+      unitModel,
+    });
+    manager.recordObservedUnitUsage('req-data-exact', { units: { completed_requests: 1 } });
+    manager.recordDeliveredResponse(sellerPeerId, 'req-data-exact', { costUsdc: 50_000n });
+    mux.sentSpendingAuths.length = 0;
+    const needAuth = (cost: bigint, outputTokens = '0') => ({
+      channelId,
+      requestId: 'req-data-exact',
+      requiredCumulativeAmount: cost.toString(),
+      currentAcceptedCumulative: '0',
+      deposit: '5000000',
+      lastRequestCost: cost.toString(),
+      inputTokens: '0',
+      outputTokens,
+      billingUsage: { version: 1 as const, units: { completed_requests: '1' } },
+    });
+
+    // $0.06 is within the 1.4x tolerance of $0.05, but a data call's price is exact.
+    await manager.handleNeedAuth(sellerPeerId, needAuth(60_000n), mux);
+    expect(mux.sentSpendingAuths.length).toBe(0);
+    // Tokens are never part of a data call's charge.
+    await manager.handleNeedAuth(sellerPeerId, needAuth(50_000n, '100'), mux);
+    expect(mux.sentSpendingAuths.length).toBe(0);
+    await manager.handleNeedAuth(sellerPeerId, needAuth(50_000n), mux);
+    expect(mux.sentSpendingAuths.length).toBe(1);
+    expect(manager.getVerifiedCost(sellerPeerId)).toBe(50_000n);
+  });
+
   it('handleNeedAuth rejects image billingUsage claiming more images than the buyer observed', async () => {
     const sellerPeerId = fakePeerId('seller-image-observed');
     const channelId = await manager.authorizeSpending(
