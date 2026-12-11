@@ -526,19 +526,30 @@ function isBuyerPaymentNegotiationError(body: Buffer): boolean {
  * busy, which never escalates to a cooldown.
  * @internal Exported for tests.
  */
-export function healthStatusFor(response: { statusCode: number; headers?: Record<string, string>; body: Uint8Array }): number {
-  // A seller's refusal to relay a data API's answer (too large, undecodable) is the seller answering:
-  // what failed is that API's answer, which a smaller call through the same seller would not repeat.
-  if (response.headers && isDataRelayRefusal({ statusCode: response.statusCode, headers: response.headers, body: response.body })) return 200
+export function healthStatusFor(response: { statusCode: number; headers?: Record<string, string>; body: Uint8Array }, dataCall = false): number {
+  if (dataCall && response.headers) {
+    const headers = response.headers
+    // A seller's refusal to relay a data API's answer (too large, undecodable) is the seller answering:
+    // what failed is that API's answer, which a smaller call through the same seller would not repeat.
+    if (isDataRelayRefusal({ statusCode: response.statusCode, headers, body: response.body })) return 200
+    // So is the API's own client error (busy aside): it may be about the call, not the seller.
+    if (isDataApiClientError(response.statusCode, headers) && response.statusCode !== 429) return 200
+  }
   if (response.statusCode >= 500 && isBuyerPaymentNegotiationError(Buffer.from(response.body.buffer, response.body.byteOffset, response.body.byteLength))) return 429
   return response.statusCode
 }
 
+/** A data API's own 4xx answer, as the seller marked it (never one the node or Antseed wrote). */
+function isDataApiClientError(statusCode: number, headers: Record<string, string>): boolean {
+  return statusCode >= 400 && statusCode < 500 && isDataProviderResponse({ headers })
+}
+
 /** @internal Exported for tests. */
-export function classifyFailedAttempt(result: DispatchFailure): FailedAttempt {
+export function classifyFailedAttempt(result: DispatchFailure, dataCall = false): FailedAttempt {
   // The data API's answer, not the seller, failed: it never counts against the seller, even when
   // another seller then serves the call (that seller may relay a different provider's answer).
-  if (isDataRelayRefusal({ statusCode: result.statusCode, headers: result.responseHeaders, body: result.responseBody })) {
+  // Only a data call can carry one: any other call's 502 is its seller's, whatever its body says.
+  if (dataCall && isDataRelayRefusal({ statusCode: result.statusCode, headers: result.responseHeaders, body: result.responseBody })) {
     return { description: `HTTP ${result.statusCode} (the data API's answer could not be relayed)`, sellerOnly: false, weight: 0 }
   }
   if (result.emptyAnswer) return { description: 'answered with no text or tool call', sellerOnly: false, weight: 1 }
@@ -546,6 +557,11 @@ export function classifyFailedAttempt(result: DispatchFailure): FailedAttempt {
   if (result.errorMessage) return { description: `request failed (${result.errorMessage.split('\n')[0]!.slice(0, 120)})`, sellerOnly: true, weight: 1 }
   // Busy is not broken: it costs the seller less, and only when another seller served.
   if (result.statusCode === 429) return { description: 'HTTP 429 (busy)', sellerOnly: false, weight: 0.5 }
+  // A data API's own client error (a 401 or 403 among them) may be about the call as much as the
+  // seller's account: like any client error, it counts only when another seller then serves the call.
+  if (dataCall && isDataApiClientError(result.statusCode, result.responseHeaders)) {
+    return { description: `HTTP ${result.statusCode} (the data API's own answer)`, sellerOnly: false, weight: 1 }
+  }
   // The buyer's own payment state with the seller (a catch-up still short, a
   // channel being recovered) is transient and partly the buyer's: count it
   // like busy, not as a broken seller.
@@ -5834,14 +5850,14 @@ export class BuyerProxy {
               const askedMs = retryAfterMs(result.responseHeaders, this._now())
               if (askedMs !== null && askedMs > MODEL_RATE_LIMIT_MAX_RETRY_AFTER_MS) this._rememberRateLimited(rateLimitKey, askedMs)
             } else if (result.statusCode !== 402) {
-              failedSellers.set(selected.peer.peerId, { serviceId: selected.serviceId, failure: classifyFailedAttempt(result) })
+              failedSellers.set(selected.peer.peerId, { serviceId: selected.serviceId, failure: classifyFailedAttempt(result, dataCall !== null) })
             }
             countFailures(null)
             return result
           }
           lastRetry = result
           if (!isBuyerFault(result) && !result.modelNotFound && result.statusCode !== 402) {
-            const failure = classifyFailedAttempt(result)
+            const failure = classifyFailedAttempt(result, dataCall !== null)
             failedSellers.set(selected.peer.peerId, { serviceId: selected.serviceId, failure })
             if (!failure.sellerOnly && result.statusCode !== 429) {
               comparisonUsed = true
@@ -6131,7 +6147,7 @@ export class BuyerProxy {
     // A pinned peer is never retried against another peer; the caller reports
     // any failure. Failures only the seller can cause still count against it.
     if (!result.done && !isBuyerFault(result) && this._attribution.isBuyerHealthy(this._now())) {
-      const failure = classifyFailedAttempt(result)
+      const failure = classifyFailedAttempt(result, isDataServiceProtocol(requestProtocol))
       if (failure.sellerOnly) this._recordSellerFailure(selectedPeer.peerId, pinnedServiceId ?? requestedService, failure.description, failure.weight, isDataServiceProtocol(requestProtocol))
     }
     return result
@@ -6730,7 +6746,7 @@ export class BuyerProxy {
           this._recordPeerFailure(selectedPeer.peerId, 'buyer-local', 'buyer')
         } else {
           this._recordPeerResponseHealth(
-            selectedPeer.peerId, healthStatusFor(responseForClient), requestForPeer.path, { streamFailed: interruptionReason !== null },
+            selectedPeer.peerId, healthStatusFor(responseForClient, dataCall), requestForPeer.path, { streamFailed: interruptionReason !== null },
           )
         }
 
@@ -6840,7 +6856,7 @@ export class BuyerProxy {
         if (responseFault === 'buyer') {
           this._recordPeerFailure(selectedPeer.peerId, 'buyer-local', 'buyer')
         } else {
-          this._recordPeerResponseHealth(selectedPeer.peerId, healthStatusFor(response), requestForPeer.path)
+          this._recordPeerResponseHealth(selectedPeer.peerId, healthStatusFor(response, dataCall), requestForPeer.path)
         }
 
         return finishBufferedResponse(response, {

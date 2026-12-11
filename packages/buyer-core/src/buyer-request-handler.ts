@@ -1,4 +1,4 @@
-import { dataServiceRoute, isDataProviderResponse, nativeVideoDelivered, nativeVideoRoute, requestService } from '@antseed/api-adapter';
+import { dataServiceRoute, isDataProviderResponse, loggableRequestTarget, nativeVideoDelivered, nativeVideoRoute, requestService } from '@antseed/api-adapter';
 import {
   ANTSEED_FAULT_ATTRIBUTION_HEADER,
   ANTSEED_STREAMING_RESPONSE_HEADER,
@@ -192,7 +192,7 @@ export class BuyerRequestHandler {
     if (!options?.controlPlane) refuseUnservedNamedDataProvider(peer, req);
 
     const opName = callbacks ? "sendRequestStream" : "sendRequest";
-    debugLog(`[BuyerRequest] ${opName} ${req.method} ${req.path} → peer ${peer.peerId.slice(0, 12)}... (reqId=${req.requestId.slice(0, 8)})`);
+    debugLog(`[BuyerRequest] ${opName} ${req.method} ${loggableRequestTarget(req.path)} → peer ${peer.peerId.slice(0, 12)}... (reqId=${req.requestId.slice(0, 8)})`);
 
     const conn = await this._deps.getConnection(peer);
     debugLog(`[BuyerRequest] Connection to ${peer.peerId.slice(0, 12)}... state=${conn.state}`);

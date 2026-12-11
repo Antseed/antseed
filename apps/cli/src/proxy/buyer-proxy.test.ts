@@ -8473,6 +8473,42 @@ test('a data service keeps its own health, apart from a model and from a data se
   assert.equal(failuresOf(false), modelBefore)
 })
 
+test("a data write's API client error is not held against its seller, and its long retry-after sends later calls elsewhere", async () => {
+  const clock = makeTestClock()
+  const cheap = makeDataPeer('a', 90)
+  const pricier = makeDataPeer('b', 90)
+  pricier.providerServiceUnitBillingModels = { api402: { services: { flights: { 'http-402': { version: 1, components: [{ unit: 'completed_requests', priceUsd: 0.006 }] } } } } }
+  const proxy = makeBuyerProxyWithPeers([cheap, pricier], [cheap, pricier], permissiveRouter(), clock.now, priceAndTrustPreferences)
+  const attempts: string[] = []
+  let answer: { statusCode: number; headers: Record<string, string> } = { statusCode: 401, headers: {} }
+  ;(proxy as any)._node.sendRequest = async (peer: PeerInfo, request: { requestId: string }) => {
+    attempts.push(peer.peerId)
+    const headers = { 'content-type': 'application/json', 'x-antseed-data-response': 'provider', ...answer.headers }
+    return { requestId: request.requestId, statusCode: answer.statusCode, headers, body: Buffer.from('{"error":"bad passport"}') }
+  }
+  const write = async (): Promise<number> => {
+    attempts.length = 0
+    return (await invokeProxy(proxy, makeProxyRequest({ path: '/v1/data/flights/orders', body: { passport: 'X' } }))).statusCode
+  }
+  const dataFailures = (peer: PeerInfo): number => {
+    const key = (proxy as any)._healthServiceKey('flights', true)
+    return (proxy as any)._sellerHealth.hasRecord(peer.peerId, key) ? (proxy as any)._sellerHealth.stats(peer.peerId, key, clock.now()).failures : 0
+  }
+
+  // The API refused the call: it may be the call's fault, and nothing else served it to tell.
+  for (let i = 0; i < 3; i += 1) assert.equal(await write(), 401)
+  assert.deepEqual(attempts, [cheap.peerId])
+  assert.equal(dataFailures(cheap), 0)
+
+  // A busy answer with a long retry-after: the write is not sent again, and later calls go to the other seller first.
+  answer = { statusCode: 429, headers: { 'retry-after': '3600' } }
+  assert.equal(await write(), 429)
+  assert.deepEqual(attempts, [cheap.peerId])
+  answer = { statusCode: 200, headers: {} }
+  assert.equal(await write(), 200)
+  assert.deepEqual(attempts, [pricier.peerId])
+})
+
 test('failures fade with time, with no timer: a seller that failed a while ago is first again', async () => {
   const clock = makeTestClock()
   const { cheap, pricier } = makeModelSellers()
@@ -9852,15 +9888,35 @@ test('a buyer payment negotiation failure counts like a busy answer, flat or ada
 
 test("a seller's refusal to relay a data API's answer is the seller answering, while the API's own 502 is not", () => {
   const refusal = Buffer.from(JSON.stringify({ error: { code: 'data_response_undecodable', message: 'corrupt' } }))
-  assert.equal(healthStatusFor({ statusCode: 502, headers: { 'content-type': 'application/json' }, body: refusal }), 200)
-  assert.deepEqual(
-    (({ sellerOnly, weight }) => ({ sellerOnly, weight }))(classifyFailedAttempt({ done: false, statusCode: 502, responseBody: refusal, responseHeaders: {}, errorMessage: null })),
-    { sellerOnly: false, weight: 0 },
-  )
+  const plain = { 'content-type': 'application/json' }
+  const failure = (statusCode: number, responseHeaders: Record<string, string>, dataCall: boolean) =>
+    (({ sellerOnly, weight }) => ({ sellerOnly, weight }))(classifyFailedAttempt({ done: false, statusCode, responseBody: refusal, responseHeaders, errorMessage: null }, dataCall))
+  assert.equal(healthStatusFor({ statusCode: 502, headers: plain, body: refusal }, true), 200)
+  assert.deepEqual(failure(502, {}, true), { sellerOnly: false, weight: 0 })
   // The same body as the data API's own answer, marked by the seller, is that API's 502.
   const marked = { 'x-antseed-data-response': 'provider' }
-  assert.equal(healthStatusFor({ statusCode: 502, headers: marked, body: refusal }), 502)
-  assert.equal(classifyFailedAttempt({ done: false, statusCode: 502, responseBody: refusal, responseHeaders: marked, errorMessage: null }).sellerOnly, true)
+  assert.equal(healthStatusFor({ statusCode: 502, headers: marked, body: refusal }, true), 502)
+  assert.deepEqual(failure(502, marked, true), { sellerOnly: true, weight: 1 })
+  // Only a data call can carry a relay refusal: any other call's 502 is its seller's, whatever its body.
+  assert.equal(healthStatusFor({ statusCode: 502, headers: plain, body: refusal }), 502)
+  assert.deepEqual(failure(502, {}, false), { sellerOnly: true, weight: 1 })
+})
+
+test("a data API's own client error counts against its seller only when another seller then serves the call", () => {
+  const body = Buffer.from(JSON.stringify({ error: 'bad passport number' }))
+  const marked = { 'content-type': 'application/json', 'x-antseed-data-response': 'provider' }
+  const failure = (statusCode: number, responseHeaders: Record<string, string>, dataCall: boolean) =>
+    (({ sellerOnly, weight }) => ({ sellerOnly, weight }))(classifyFailedAttempt({ done: false, statusCode, responseBody: body, responseHeaders, errorMessage: null }, dataCall))
+  for (const statusCode of [401, 403]) {
+    assert.deepEqual(failure(statusCode, marked, true), { sellerOnly: false, weight: 1 })
+    assert.equal(healthStatusFor({ statusCode, headers: marked, body }, true), 200)
+    // An unmarked 401 or 403 is the node's or the seller's, and a chat call's stays the seller's.
+    assert.deepEqual(failure(statusCode, { 'content-type': 'application/json' }, true), { sellerOnly: true, weight: 1 })
+    assert.deepEqual(failure(statusCode, marked, false), { sellerOnly: true, weight: 1 })
+    assert.equal(healthStatusFor({ statusCode, headers: marked, body }), statusCode)
+  }
+  // The API's busy answer is busy, as for any seller.
+  assert.equal(healthStatusFor({ statusCode: 429, headers: marked, body }, true), 429)
 })
 
 test('speech requests route only to speech services and return the audio unchanged', async () => {
