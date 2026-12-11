@@ -188,10 +188,58 @@ actor AsyncGate {
 }
 
 final class LocalModelParsingTests: XCTestCase {
-    func testPullFractionReadsProgressLinesOnly() {
-        XCTAssertEqual(LocalModel.pullFraction("  0.80 of 1.60 GiB, 35.2 MiB/s"), 0.5)
-        XCTAssertNil(LocalModel.pullFraction("  config.json: 0.00 MiB"))
-        XCTAssertNil(LocalModel.pullFraction("stored repo at /path"))
+    func testPullProgressReadsProgressLinesOnly() {
+        let gib: UInt64 = 1 << 30
+        // TensorFold 1.4's line, as `tensorfold pull` prints it to a pipe.
+        let current = LocalModel.pullProgress("  [################----]  81% 0.80/1.60 GiB, 25.9 MiB/s, ETA 2s")
+        XCTAssertEqual(current, DownloadProgress(done: gib * 8 / 10, total: gib * 16 / 10))
+        XCTAssertEqual(current?.fraction, 0.5)
+        XCTAssertEqual(LocalModel.pullProgress("  [--------------------]   0% 0.00/110.00 GiB, 0.0 MiB/s, ETA --"), DownloadProgress(done: 0, total: 110 * gib))
+        // Earlier releases.
+        XCTAssertEqual(LocalModel.pullProgress("  0.80 of 1.60 GiB, 35.2 MiB/s")?.fraction, 0.5)
+        XCTAssertNil(LocalModel.pullProgress("  config.json: 0.00 MiB"))
+        XCTAssertNil(LocalModel.pullProgress("  model-00001-of-00004.safetensors: 5.00 GiB in 40 pieces"))
+        XCTAssertNil(LocalModel.pullProgress("stored repo at /path"))
+        XCTAssertNil(LocalModel.pullProgress("  [--]   0% 0.00/inf GiB"))
+    }
+
+    func testDownloadProgressReadsLikeTheWindowShowsIt() {
+        let gb: UInt64 = 1_000_000_000
+        XCTAssertEqual(DownloadProgress(done: 23_400_000_000, total: 110_200_000_000).label, "Downloading model · 23.4 of 110.2 GB (21%)")
+        XCTAssertEqual(DownloadProgress(done: 0, total: nil).label, "Downloading model")
+        XCTAssertNil(DownloadProgress(done: 0, total: nil).amount)
+        XCTAssertEqual(DownloadProgress(done: 5 * gb, total: 10 * gb).amount, "5.0 of 10.0 GB (50%)")
+        XCTAssertEqual(DownloadProgress(done: 3 * gb, total: nil).label, "Downloading model · 3.0 GB")
+        // Files beside the weights can take the count past the engine's total: it stops at 100%.
+        XCTAssertEqual(DownloadProgress(done: 12 * gb, total: 10 * gb).label, "Downloading model · 10.0 of 10.0 GB (100%)")
+        XCTAssertEqual(WorkerStatus.loadingModel(DownloadProgress(done: 5 * gb, total: 10 * gb)).label, "Downloading model · 5.0 of 10.0 GB (50%)")
+        XCTAssertEqual(WorkerStatus.loadingModel(nil).label, "Loading model")
+        // The disk count runs ahead of the engine's lines (it prints one every few seconds); the engine's total stays.
+        XCTAssertEqual(DownloadProgress.combined(reported: DownloadProgress(done: 2 * gb, total: 10 * gb), onDisk: 3 * gb), DownloadProgress(done: 3 * gb, total: 10 * gb))
+        XCTAssertEqual(DownloadProgress.combined(reported: DownloadProgress(done: 4 * gb, total: 10 * gb), onDisk: 3 * gb), DownloadProgress(done: 4 * gb, total: 10 * gb))
+        XCTAssertEqual(DownloadProgress.combined(reported: nil, onDisk: gb), DownloadProgress(done: gb, total: nil))
+        // The checkpoint's size from the Hugging Face API, once read, is the total.
+        XCTAssertEqual(DownloadProgress(done: gb, total: 2 * gb).withTotal(4 * gb), DownloadProgress(done: gb, total: 4 * gb))
+        XCTAssertEqual(DownloadProgress(done: gb, total: 2 * gb).withTotal(nil), DownloadProgress(done: gb, total: 2 * gb))
+    }
+
+    /// The engine sizes a weights file in full before filling it in: only the blocks written count.
+    func testDownloadedBytesCountsWhatIsOnDiskNotFileLengths() throws {
+        let blobs = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString, isDirectory: true)
+        try FileManager.default.createDirectory(at: blobs, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: blobs) }
+        XCTAssertEqual(LocalModel.downloadedBytes(in: blobs.appendingPathComponent("missing")), 0)
+        let sparse = blobs.appendingPathComponent("weights")
+        XCTAssertTrue(FileManager.default.createFile(atPath: sparse.path, contents: nil))
+        let handle = try FileHandle(forWritingTo: sparse)
+        try handle.truncate(atOffset: 1 << 30)
+        try handle.close()
+        XCTAssertLessThan(LocalModel.downloadedBytes(in: blobs), 1 << 20, "a preallocated, unwritten file counts as nothing")
+        try Data(repeating: 7, count: 4 << 20).write(to: blobs.appendingPathComponent("config"))
+        let counted = LocalModel.downloadedBytes(in: blobs)
+        XCTAssertGreaterThanOrEqual(counted, 4 << 20)
+        XCTAssertLessThan(counted, 5 << 20)
+        XCTAssertEqual(LocalModel.blobsDirectory("org/repo@abc", hub: URL(fileURLWithPath: "/hub")).path, "/hub/models--org--repo/blobs")
     }
 
     func testParseEventReadsContentRateAndUsage() throws {

@@ -559,14 +559,17 @@ struct ActivityCard: View {
     }
 
     private func headline(_ activity: Activity) -> String {
-        guard worker.modelReady else { return "No model running" }
+        guard worker.modelReady else {
+            if case .loadingModel(let download) = worker.status { return download == nil ? "Loading model" : "Downloading model" }
+            return "No model running"
+        }
         return activity.busy ? "Reading the prompt" : "Idle"
     }
 
     /// Who the model works for right now.
     private func doing(_ activity: Activity) -> String {
         guard worker.modelReady else {
-            if case .loadingModel = worker.status { return worker.status.label }
+            if case .loadingModel(let download) = worker.status, let amount = download?.amount { return amount }
             return "Starts once a model loads"
         }
         let running = activity.engine?.running ?? 0

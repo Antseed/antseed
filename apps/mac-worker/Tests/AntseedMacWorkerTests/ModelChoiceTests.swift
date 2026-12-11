@@ -26,6 +26,10 @@ final class ModelChoiceTests: XCTestCase {
         XCTAssertEqual(try WorkerConfig.fromCommandLine(["app", "--data-dir", directory.path]).choice, picked)
         let override = try WorkerConfig.fromCommandLine(["app", "--data-dir", directory.path, "--model", "org/repo@\(commit)"]).choice
         XCTAssertEqual(override, ModelChoice(service: ModelChoice.fallback.service, model: "org/repo@\(commit)"))
+        // Only a model on the command line (a host run headless) keeps the window from opening by itself.
+        XCTAssertFalse(try WorkerConfig.fromCommandLine(["app", "--data-dir", directory.path]).modelFromCommandLine)
+        XCTAssertTrue(try WorkerConfig.fromCommandLine(["app", "--data-dir", directory.path, "--model", "org/repo@\(commit)"]).modelFromCommandLine)
+        XCTAssertTrue(try WorkerConfig.fromCommandLine(["app", "--data-dir", directory.path, "--service", "qwen3.5-9b"]).modelFromCommandLine)
     }
 
     func testFitsWhenTheWeightsTakeAtMostHalfTheMemory() {

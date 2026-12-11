@@ -112,13 +112,15 @@ actor LocalModel {
     /// Download (first run), hash the pinned snapshot's files and start the engine on that snapshot.
     /// Cancelling it stops its download or engine and never starts one afterwards, so a superseded
     /// load can't stop the engine a newer one started.
-    func load(progress: @escaping @Sendable (Double) -> Void) async throws -> Checkpoint {
+    /// `progress` follows a download (nil once it is done and the engine loads).
+    func load(progress: @escaping @Sendable (DownloadProgress?) -> Void) async throws -> Checkpoint {
         guard FileManager.default.isExecutableFile(atPath: engine.path) else { throw EngineError.missing(engine) }
         try Task.checkCancellation()
         Self.stopEngine(in: directory, engine: engine)
         let snapshot = Self.snapshotDirectory(modelId)
         if (try? String(contentsOf: pulledMarker, encoding: .utf8)) != modelId || !FileManager.default.fileExists(atPath: snapshot.path) {
             try await pull(progress: progress)
+            progress(nil)
             try Task.checkCancellation()
             try modelId.write(to: pulledMarker, atomically: true, encoding: .utf8)
         }
@@ -377,12 +379,64 @@ actor LocalModel {
         kill(pid, SIGTERM)
     }
 
-    /// Fraction done from a `tensorfold pull` line such as `0.35 of 1.60 GiB, 35.2 MiB/s`.
-    static func pullFraction(_ line: String) -> Double? {
-        let words = line.split(whereSeparator: \.isWhitespace)
-        guard words.count >= 4, words[1] == "of", words[3].hasPrefix("GiB"),
-              let done = Double(words[0]), let total = Double(words[2]), total > 0 else { return nil }
-        return min(done / total, 1)
+    /// Bytes done and in all from a `tensorfold pull` progress line: `[####----]  81% 0.26/0.31 GiB, 25.9 MiB/s, ETA 2s`
+    /// (TensorFold 1.4) or `0.35 of 1.60 GiB, 35.2 MiB/s` (earlier releases); nil for any other line.
+    static func pullProgress(_ line: String) -> DownloadProgress? {
+        let words = line.split(whereSeparator: \.isWhitespace).map(String.init)
+        guard let unit = words.firstIndex(where: { $0 == "GiB" || $0 == "GiB," }), unit >= 1 else { return nil }
+        let pair: [String]
+        if unit >= 3, words[unit - 2] == "of" {
+            pair = [words[unit - 3], words[unit - 1]]
+        } else {
+            pair = words[unit - 1].split(separator: "/").map(String.init)
+        }
+        // A download past 1 PiB is no model: a misread line.
+        guard pair.count == 2, let done = Double(pair[0]), let total = Double(pair[1]),
+              done >= 0, total > 0, total < 1_048_576 else { return nil }
+        let gib = Double(1 << 30)
+        return DownloadProgress(done: UInt64(min(done, total) * gib), total: UInt64(total * gib))
+    }
+
+    /// The cache folder the engine downloads `modelId`'s files into (`models--org--repo/blobs`).
+    static func blobsDirectory(_ modelId: String, hub: URL = hubCache()) -> URL {
+        snapshotDirectory(modelId, hub: hub).deletingLastPathComponent().deletingLastPathComponent().appendingPathComponent("blobs")
+    }
+
+    /// What a download has written under `directory` so far: the blocks its files take on disk, not their
+    /// length, since the engine sizes each weights file in full before filling it in. Reads file metadata
+    /// only (cheap enough to poll every second), never the bytes.
+    static func downloadedBytes(in directory: URL) -> UInt64 {
+        let keys: [URLResourceKey] = [.isRegularFileKey, .totalFileAllocatedSizeKey]
+        guard let files = FileManager.default.enumerator(at: directory, includingPropertiesForKeys: keys) else { return 0 }
+        var total: UInt64 = 0
+        for case let url as URL in files {
+            guard let values = try? url.resourceValues(forKeys: Set(keys)), values.isRegularFile == true,
+                  let size = values.totalFileAllocatedSize, size > 0 else { continue }
+            total += UInt64(size)
+        }
+        return total
+    }
+
+    /// The engine's latest progress line combined with what its files take on disk, polled between
+    /// its lines (it prints one every few seconds).
+    final class PullMeter: @unchecked Sendable {
+        private let lock = NSLock()
+        private var reported: DownloadProgress?
+        private var onDisk: UInt64 = 0
+
+        func report(_ progress: DownloadProgress) -> DownloadProgress {
+            lock.withLock {
+                reported = progress
+                return DownloadProgress.combined(reported: reported, onDisk: onDisk)
+            }
+        }
+
+        func poll(onDisk bytes: UInt64) -> DownloadProgress {
+            lock.withLock {
+                onDisk = bytes
+                return DownloadProgress.combined(reported: reported, onDisk: onDisk)
+            }
+        }
     }
 
     // MARK: engine process
@@ -391,7 +445,7 @@ actor LocalModel {
     private var pulledMarker: URL { directory.appendingPathComponent("engine-model") }
     private var logFile: URL { directory.appendingPathComponent("engine.log") }
 
-    private func pull(progress: @escaping @Sendable (Double) -> Void) async throws {
+    private func pull(progress: @escaping @Sendable (DownloadProgress?) -> Void) async throws {
         let process = try engineProcess(["pull", modelId], offline: false)
         let pipe = Pipe()
         process.standardOutput = pipe
@@ -404,12 +458,23 @@ actor LocalModel {
         }
         // Recorded like the server's, so quitting mid-download stops it too.
         try String(pid).write(to: directory.appendingPathComponent(Self.pidFile), atomically: true, encoding: .utf8)
+        let meter = PullMeter()
+        let blobs = Self.blobsDirectory(modelId)
+        progress(meter.poll(onDisk: Self.downloadedBytes(in: blobs)))
+        let poller = Task.detached {
+            while !Task.isCancelled {
+                try? await Task.sleep(nanoseconds: 1_000_000_000)
+                guard !Task.isCancelled else { return }
+                progress(meter.poll(onDisk: Self.downloadedBytes(in: blobs)))
+            }
+        }
+        defer { poller.cancel() }
         var last = ""
         // Cancelled (another model was picked): stop the download, which ends its output.
         try await withTaskCancellationHandler {
             for try await line in pipe.fileHandleForReading.bytes.lines {
                 last = line
-                if let fraction = Self.pullFraction(line) { progress(fraction) }
+                if let reported = Self.pullProgress(line) { progress(meter.report(reported)) }
             }
         } onCancel: {
             kill(pid, SIGTERM)
