@@ -28,7 +28,7 @@ name: Release Antseed Colony
 # APPLE_API_KEY_P8, APPLE_API_KEY_ID, APPLE_API_ISSUER.
 # Updates: SPARKLE_ED_PRIVATE_KEY (base64 ed25519 key whose public half is SPARKLE_PUBLIC_KEY in
 # apps/mac-worker/scripts/build-app.sh). Every release signs its DMG with it and refreshes the
-# `colony-latest` release, unless that already has a newer version: appcast.xml (the app's update feed)
+# `colony-latest` release, unless a newer version is already published: appcast.xml (the app's update feed)
 # and Antseed-Colony.dmg (a fixed download link for the website).
 # A published colony-v<version> DMG is never replaced: the appcast that signs it may already be live, so a
 # rerun republishes only byte-identical files (a rerun of the failed jobs reuses the run's artifacts), and a
@@ -462,24 +462,43 @@ jobs:
           set -euo pipefail
           shasum -a 256 -c <<<"${DMG_SHA256}  build/Antseed-Colony-${VERSION}.dmg"
           shasum -a 256 -c <<<"${APPCAST_SHA256}  build/appcast.xml"
-          # Only a missing release or feed is a first release. Any other failure to read the current feed stops
-          # here and leaves it alone, so an older release can never slip past the check below.
+          # The high-water mark: the newest colony-v release whose DMG is published (this run's is one, as
+          # publish ran first). colony-latest's own appcast can't be the only record: an interrupted --clobber
+          # upload can leave that release without one. Any failure to list the releases stops here.
+          releases=$(gh api --paginate "repos/${GH_REPO}/releases?per_page=100" \
+            --jq '.[] | select(.draft | not) | select(.tag_name | startswith("colony-v")) | .tag_name + " " + ([.assets[].name] | join(","))')
+          current=0
+          while read -r tag assets; do
+            v=${tag#colony-v}
+            if ! [[ "$v" =~ ^([0-9]+)\.([0-9]{1,3})\.([0-9]{1,3})$ ]]; then continue; fi
+            if [[ ",${assets}," != *",Antseed-Colony-${v}.dmg,"* ]]; then continue; fi
+            build=$((10#${BASH_REMATCH[1]} * 1000000 + 10#${BASH_REMATCH[2]} * 1000 + 10#${BASH_REMATCH[3]}))
+            if [ "$build" -gt "$current" ]; then current=$build; fi
+          done <<<"$releases"
+          if [ "$current" -lt "$BUILD_NUMBER" ]; then
+            echo "colony-v${VERSION} is not among the published releases yet; not refreshing colony-latest" >&2
+            exit 1
+          fi
+          # The live feed may name a build no release lists (one published by hand): that counts too. Only a
+          # missing colony-latest release is a first publish; any other failure to read it stops here.
           exists=false
-          current=
           if assets=$(gh api "repos/${GH_REPO}/releases/tags/colony-latest" --jq '.assets[].name' 2>"$RUNNER_TEMP/latest.err"); then
             exists=true
             if grep -Fxq appcast.xml <<<"$assets"; then
               gh release download colony-latest --pattern appcast.xml --dir build/current
-              current=$(sed -nE 's|.*<sparkle:version>([0-9]+)</sparkle:version>.*|\1|p' build/current/appcast.xml | head -n1)
-              if [ -z "$current" ]; then echo "colony-latest's appcast.xml has no build number; not replacing it" >&2; exit 1; fi
+              live=$(sed -nE 's|.*<sparkle:version>([0-9]+)</sparkle:version>.*|\1|p' build/current/appcast.xml | head -n1)
+              if [ -z "$live" ]; then echo "colony-latest's appcast.xml has no build number; not replacing it" >&2; exit 1; fi
+              if [ "$live" -gt "$current" ]; then current=$live; fi
+            else
+              echo "colony-latest has no appcast.xml (an interrupted upload?); the newest published release is build ${current}"
             fi
           elif ! grep -q 'HTTP 404' "$RUNNER_TEMP/latest.err"; then
             cat "$RUNNER_TEMP/latest.err" >&2
             exit 1
           fi
           # The same version again may republish (publish has checked its DMG is the published one); an older one may not.
-          if [ -n "$current" ] && [ "$BUILD_NUMBER" -lt "$current" ]; then
-            echo "colony-latest has build ${current}; not replacing it with ${VERSION} (build ${BUILD_NUMBER})"
+          if [ "$BUILD_NUMBER" -lt "$current" ]; then
+            echo "build ${current} is already published; not replacing colony-latest with ${VERSION} (build ${BUILD_NUMBER})"
             exit 0
           fi
           # The fixed links: the update feed installed apps check, and the website's download.
