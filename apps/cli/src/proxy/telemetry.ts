@@ -1,4 +1,4 @@
-import { computeCostUsdc, isExposedDataResponseHeader, isExposedResponseHeader, isRelayedDataLocation, usageForBilling, type PeerInfo, type SerializedHttpRequest, type SerializedHttpResponse } from '@antseed/node'
+import { computeCostUsdc, usdToMicroUsdc, isExposedDataResponseHeader, isExposedResponseHeader, isRelayedDataLocation, usageForBilling, type PeerInfo, type SerializedHttpRequest, type SerializedHttpResponse } from '@antseed/node'
 import { DATA_SERVICE_PATH_PREFIX, dataServiceDelivered, dataServiceRoute } from '@antseed/api-adapter'
 import { ROUTE_SELECTION_HEADER } from './route-selection.js'
 import { pickProviderForPeer } from './routing.js'
@@ -146,9 +146,10 @@ export function computeResponseTelemetry(
     // Nothing is signed for an error reply, nor charged for one the seller's free allowance covered.
     estimatedCostUsd = 0
   } else if (dataCall) {
-    // A data call costs its price per call when the API delivered an answer, as it is billed.
+    // A data call costs its price per call when the API delivered an answer, rounded to USDC base
+    // units as it is billed.
     const price = dataPricePerCall(selectedPeer, provider, service)
-    if (price !== null) estimatedCostUsd = dataServiceDelivered(response) ? price : 0
+    if (price !== null) estimatedCostUsd = dataServiceDelivered(response) ? Number(usdToMicroUsdc(price)) / 1_000_000 : 0
   } else if (
     pricing.inputUsdPerMillion !== null &&
     pricing.outputUsdPerMillion !== null &&
