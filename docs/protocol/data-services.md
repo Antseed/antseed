@@ -175,7 +175,9 @@ Health probes are off for data services: a call costs the seller money.
 - The buyer's price caps in `router-local` are per million tokens, so they do not apply to a data
   service: a data route is never refused for its price, and its per-request price is the one
   shown before the call. `router-local` sends a data call only to a provider serving the service
-  on `http-402`, and ranks data sellers by their price per call.
+  on `http-402` (in automatic routing, not to one whose health check reports it failing, named or
+  not), ranks data sellers by their price per call, and never prices another call at a provider
+  that offers its name only as a data service.
 - Streaming answers are not supported: every data call is buffered.
 
 ## Not covered yet
