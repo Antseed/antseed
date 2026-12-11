@@ -28,6 +28,25 @@ export function isDataProviderResponse(response: { headers: Record<string, strin
     name.toLowerCase() === DATA_PROVIDER_RESPONSE_HEADER && value === 'provider');
 }
 
+/**
+ * The codes of the 502 a seller node writes itself when it cannot relay a data provider's answer:
+ * too large for one frame, or a body that does not decode. It is never marked or billed, and it
+ * says the seller answered: what failed is the API's answer, so it is no sign of an unhealthy seller.
+ */
+export const DATA_RELAY_REFUSAL_CODES = ['data_response_too_large', 'data_response_undecodable'] as const;
+export type DataRelayRefusalCode = (typeof DATA_RELAY_REFUSAL_CODES)[number];
+
+/** Whether a response is a seller node's own refusal to relay a data answer (`DATA_RELAY_REFUSAL_CODES`). */
+export function isDataRelayRefusal(response: { statusCode: number; headers: Record<string, string>; body: Uint8Array }): boolean {
+  if (response.statusCode !== 502 || isDataProviderResponse(response)) return false;
+  try {
+    const code = (JSON.parse(new TextDecoder().decode(response.body)) as { error?: { code?: unknown } } | null)?.error?.code;
+    return (DATA_RELAY_REFUSAL_CODES as readonly unknown[]).includes(code);
+  } catch {
+    return false;
+  }
+}
+
 /** `headers` marked as a data provider's own answer, replacing any value the provider sent. */
 export function markDataProviderResponse(headers: Record<string, string>): Record<string, string> {
   const out = Object.fromEntries(Object.entries(headers).filter(([name]) => name.toLowerCase() !== DATA_PROVIDER_RESPONSE_HEADER));

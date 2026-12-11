@@ -1,4 +1,4 @@
-import { DATA_SERVICE_PATH_PREFIX, dataServiceRoute, isDataProviderResponse, nativeVideoRoute, withDataService, type NativeVideoProtocol } from '@antseed/api-adapter'
+import { DATA_SERVICE_PATH_PREFIX, dataServiceRoute, isDataProviderResponse, isDataRelayRefusal, nativeVideoRoute, withDataService, type NativeVideoProtocol } from '@antseed/api-adapter'
 import { ResourceRoutes } from './resource-routes.js'
 import { prepareVideoRequest, recordVideoAcceptance } from './native-video-proxy.js'
 import { downloadVideo, VideoDownloadSlots } from './video-download.js'
@@ -511,13 +511,20 @@ function isBuyerPaymentNegotiationError(body: Buffer): boolean {
  * busy, which never escalates to a cooldown.
  * @internal Exported for tests.
  */
-export function healthStatusFor(response: { statusCode: number; body: Uint8Array }): number {
+export function healthStatusFor(response: { statusCode: number; headers?: Record<string, string>; body: Uint8Array }): number {
+  // A seller's refusal to relay a data API's answer (too large, undecodable) is the seller answering:
+  // what failed is that API's answer, which a smaller call through the same seller would not repeat.
+  if (response.headers && isDataRelayRefusal({ statusCode: response.statusCode, headers: response.headers, body: response.body })) return 200
   if (response.statusCode >= 500 && isBuyerPaymentNegotiationError(Buffer.from(response.body.buffer, response.body.byteOffset, response.body.byteLength))) return 429
   return response.statusCode
 }
 
 /** @internal Exported for tests. */
 export function classifyFailedAttempt(result: DispatchFailure): FailedAttempt {
+  // The data API's answer, not the seller, failed: it counts only when another seller then serves the call.
+  if (isDataRelayRefusal({ statusCode: result.statusCode, headers: result.responseHeaders, body: result.responseBody })) {
+    return { description: `HTTP ${result.statusCode} (the data API's answer could not be relayed)`, sellerOnly: false, weight: 1 }
+  }
   if (result.emptyAnswer) return { description: 'answered with no text or tool call', sellerOnly: false, weight: 1 }
   if (result.timedOut) return { description: result.errorMessage ?? 'no answer in time', sellerOnly: true, weight: 0.5 }
   if (result.errorMessage) return { description: `request failed (${result.errorMessage.split('\n')[0]!.slice(0, 120)})`, sellerOnly: true, weight: 1 }
@@ -6789,8 +6796,9 @@ export class BuyerProxy {
           this._onModelNotFound(selectedPeer.peerId, requestedService)
         }
         const noAnswerFailure = !pinned && adaptedNoAnswer === true
-        // Report result to router for learning
-        if (router && responseFault !== 'buyer') {
+        // Report result to router for learning. A seller's refusal to relay a data API's answer
+        // says nothing of the seller, as a buyer fault says nothing of it.
+        if (router && responseFault !== 'buyer' && !(dataCall && isDataRelayRefusal(response))) {
           router.onResult(selectedPeer, {
             success: !modelNotFound && !noAnswerFailure
               && isRouterSuccess(response.statusCode, requestForPeer.path, retryableStatusCodesFor(gatewayAutoRoute)),

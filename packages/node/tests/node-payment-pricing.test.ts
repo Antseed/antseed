@@ -8,6 +8,7 @@ import { decodeHttpResponse, encodeHttpRequest, encodeHttpResponse } from '../sr
 import { MAX_DATA_RESPONSE_BYTES } from '../src/utils/data-response.js';
 import { MAX_FRAME_PLAINTEXT_BYTES } from '../src/p2p/secure-channel.js';
 import { FRAME_HEADER_SIZE } from '@antseed/protocol/messages';
+import { isDataRelayRefusal } from '@antseed/api-adapter';
 import { decodeFrame } from '../src/p2p/message-protocol.js';
 import { MessageType, PAYMENT_CODE_CHANNEL_EXHAUSTED } from '../src/types/protocol.js';
 import { ANTSEED_ATTEST_PATH, type Prover, type SellerRequest } from '../src/interfaces/plugin.js';
@@ -3327,6 +3328,8 @@ describe('data service seller payments', () => {
       expect(JSON.parse(new TextDecoder().decode(response.body))).toMatchObject({ error: { code } });
       // The node's own refusal, not the API's answer.
       expect(response.headers['x-antseed-data-response']).toBeUndefined();
+      // What a buyer reads as the seller's relay refusal, never as a sick seller.
+      expect(isDataRelayRefusal(response)).toBe(true);
       expect(harness.spm.recordSpend).toHaveBeenLastCalledWith('session-1', 0n);
     };
     // A provider hands its body over as its Content-Encoding says: plain bytes labelled gzip are not an answer.

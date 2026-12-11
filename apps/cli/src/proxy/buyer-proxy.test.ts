@@ -4004,6 +4004,34 @@ test('an OPTIONS under the data prefix reaches the data API; a local page\'s COR
   assert.equal(sent.length, 1)
 })
 
+test("a seller's refusal to relay a data API's answer reaches the client and never counts against that seller", async () => {
+  const refusalBody = JSON.stringify({ error: { code: 'data_response_too_large', message: 'too large' } })
+  for (const [label, body, penalized] of [['relay refusal', refusalBody, false], ['plain 502', '{"error":"bad gateway"}', true]] as const) {
+    for (const pinned of [false, true]) {
+      const data = makeDataPeer('b')
+      const results: boolean[] = []
+      const proxy = makeBuyerProxyWithPeers([data], [data], { allowsPeerForPolicy: () => true, onResult: (_peer: PeerInfo, r: { success: boolean }) => { results.push(r.success) } })
+      const sellerFailures: string[] = []
+      const record = (proxy as any)._recordSellerFailure.bind(proxy)
+      ;(proxy as any)._recordSellerFailure = (peerId: string, serviceId: string | null, reason: string, weight?: number) => { sellerFailures.push(reason); record(peerId, serviceId, reason, weight) }
+      ;(proxy as any)._node.sendRequest = async (_peer: PeerInfo, request: { requestId: string }) => (
+        { requestId: request.requestId, statusCode: 502, headers: { 'content-type': 'application/json' }, body: Buffer.from(body) }
+      )
+
+      const path = pinned ? `/v1/data/${data.peerId}@flights/export` : '/v1/data/flights/export'
+      const res = await invokeProxy(proxy, makeProxyRequest({ method: 'GET', path, rawBody: '' }))
+
+      const where = `${label}, ${pinned ? 'pinned' : 'routed'}`
+      assert.equal(res.statusCode, 502, where)
+      if (!penalized) assert.equal(JSON.parse(res.body).error.code, 'data_response_too_large', where)
+      const health = (proxy as any)._peerHealth.get(data.peerId)
+      assert.equal(health?.lastReason === 'seller-5xx', penalized, where)
+      assert.equal(sellerFailures.length > 0, penalized, where)
+      assert.equal(results.includes(false), penalized, where)
+    }
+  }
+})
+
 test('a data GET whose answer looks like an empty chat answer is a delivered answer, sent once', async () => {
   const first = makeDataPeer('a', 95)
   const second = makeDataPeer('b', 80)
@@ -9604,6 +9632,19 @@ test('a buyer payment negotiation failure counts like a busy answer, flat or ada
   // Any other 503 is still the seller's.
   assert.equal(classifyFailedAttempt({ done: false, statusCode: 503, responseBody: Buffer.from('{"error":"overloaded"}'), responseHeaders: {}, errorMessage: null }).sellerOnly, true)
   assert.equal(healthStatusFor({ statusCode: 503, body: Buffer.from('{"error":"overloaded"}') }), 503)
+})
+
+test("a seller's refusal to relay a data API's answer is the seller answering, while the API's own 502 is not", () => {
+  const refusal = Buffer.from(JSON.stringify({ error: { code: 'data_response_undecodable', message: 'corrupt' } }))
+  assert.equal(healthStatusFor({ statusCode: 502, headers: { 'content-type': 'application/json' }, body: refusal }), 200)
+  assert.deepEqual(
+    (({ sellerOnly, weight }) => ({ sellerOnly, weight }))(classifyFailedAttempt({ done: false, statusCode: 502, responseBody: refusal, responseHeaders: {}, errorMessage: null })),
+    { sellerOnly: false, weight: 1 },
+  )
+  // The same body as the data API's own answer, marked by the seller, is that API's 502.
+  const marked = { 'x-antseed-data-response': 'provider' }
+  assert.equal(healthStatusFor({ statusCode: 502, headers: marked, body: refusal }), 502)
+  assert.equal(classifyFailedAttempt({ done: false, statusCode: 502, responseBody: refusal, responseHeaders: marked, errorMessage: null }).sellerOnly, true)
 })
 
 test('speech requests route only to speech services and return the audio unchanged', async () => {
