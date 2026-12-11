@@ -826,15 +826,15 @@ function extractRequestedService(peer: BuyerPeerView, request: SerializedHttpReq
 }
 
 /**
- * Refuses a data call that names a provider of this seller which does not serve the service on
- * http-402, before any connection, provider rewrite or payment step: the named provider is the API
- * the caller chose, and the seller's other providers may be other APIs or accounts
- * (see selectProviderForService). A provider the seller does not announce is chosen for, as before.
+ * Refuses a data call that names a provider which does not serve the service on http-402 for this
+ * seller, announced or not, before any connection, provider rewrite or payment step: the named
+ * provider is the API the caller chose, and the seller's other providers may be other APIs or
+ * accounts (see selectProviderForService).
  */
 function refuseUnservedNamedDataProvider(peer: BuyerPeerView, request: SerializedHttpRequest): void {
   if (!dataServiceRoute(request)) return;
   const named = extractRequestedProvider(request);
-  if (!named || !(peer.providers ?? []).some((provider) => provider.toLowerCase() === named)) return;
+  if (!named) return;
   const service = extractRequestedService(peer, request);
   if (service && !selectBillingRoute(peer, request, service)) {
     throw buyerFault(`Provider "${named}" does not serve the data service "${service}" on http-402`, 'invalid-request');
@@ -904,6 +904,9 @@ function selectProviderForService(
     if (videoRoute) return providerOffersService(peer, named, service) ? named : null;
     if (dataRoute) return null;
   }
+  // A data call names only a provider the catalog lists for it (data services are newer than
+  // provider IDs): one the peer does not announce is refused, never chosen for, as above.
+  if (dataRoute && requestedProvider && !named) return null;
   // No provider named, or one the peer does not announce (a pin from before
   // sellers announced provider IDs, or a plugin name): choose one.
 

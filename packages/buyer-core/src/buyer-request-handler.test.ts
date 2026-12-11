@@ -690,6 +690,31 @@ describe('BuyerRequestHandler data call naming a provider', () => {
     expect(getConnection).not.toHaveBeenCalled();
     expect(getOrCreatePaymentMux).not.toHaveBeenCalled();
   });
+
+  it('refuses a provider the seller does not announce, rather than sending the call to one of its providers', async () => {
+    const getConnection = vi.fn();
+    const getOrCreatePaymentMux = vi.fn();
+    const handler = new BuyerRequestHandler({}, {
+      localPeerId: toPeerId('4'.repeat(40)),
+      negotiator: { getOrCreatePaymentMux, trackRequestBillingContext: vi.fn(), estimateCostFromResponse: vi.fn(), handle402: vi.fn() } as never,
+      verificationStorage: { insertResponseAuth: vi.fn() },
+      verificationSampler: null,
+      getConnection,
+      getMux: vi.fn(),
+      getVerificationMux: vi.fn(),
+      registerPaymentMux: vi.fn(),
+    });
+    const named = { ...makeDataRequest(), headers: { 'content-type': 'application/json', 'x-antseed-provider': 'other-api' } };
+    await expect(handler.sendRequest(makeDataPeer(), named)).rejects.toMatchObject({
+      message: 'Provider "other-api" does not serve the data service "flights" on http-402',
+      code: 'invalid-request',
+      attribution: 'buyer',
+    });
+    expect(getConnection).not.toHaveBeenCalled();
+    expect(getOrCreatePaymentMux).not.toHaveBeenCalled();
+    // Nor is one chosen for it when the route is planned.
+    expect(selectBillingRoute(makeDataPeer(), named, 'flights')).toBeNull();
+  });
 });
 
 describe('stripPeerControlledResponseHeaders', () => {
