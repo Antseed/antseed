@@ -977,6 +977,36 @@ describe('BuyerPaymentManager', () => {
       expect(mux.sentSpendingAuths).toHaveLength(0);
     });
 
+    it('signs a headroom-covered answer\'s usage with its worker credit, and counts it once', async () => {
+      const { needAuth, sellerPeerId, answered } = await setup('seller-pool-covered-usage');
+      await manager.handleNeedAuth(sellerPeerId, { channelId: manager.getActiveSession(sellerPeerId)!.sessionId, requiredCumulativeAmount: '19000', currentAcceptedCumulative: '10000', deposit: '1000000' }, mux);
+      const before = decodeSpendingAuthMetadata(manager.latestSpendingAuth(sellerPeerId)!.metadata);
+      answered();
+      mux.sentSpendingAuths.length = 0;
+      await needAuth();
+      // The auth that carries the worker's credit also carries the answer's usage: a settle or close
+      // with it hands Stats the full totals.
+      const sent = decodeSpendingAuthMetadata((mux.sentSpendingAuths[0] as { metadata: string }).metadata);
+      expect(sent.workers).toEqual([{ worker, cumulativeAmount: 9000n }]);
+      expect(sent.cumulativeInputTokens).toBe(before.cumulativeInputTokens + 1000n);
+      expect(sent.cumulativeOutputTokens).toBe(before.cumulativeOutputTokens + 400n);
+      expect(sent.cumulativeRequestCount).toBe(before.cumulativeRequestCount + 1n);
+      const close = decodeSpendingAuthMetadata((await manager.buildCloseChannelRequest(sellerPeerId)).metadata!);
+      expect(close.cumulativeInputTokens).toBe(sent.cumulativeInputTokens);
+      expect(close.cumulativeRequestCount).toBe(sent.cumulativeRequestCount);
+      // The seller's frame again, and the buyer's own signing after the response, count nothing more.
+      await needAuth();
+      const { payload } = await manager.signPerRequestAuth(sellerPeerId, {
+        inputBytes: SAMPLE_INPUT, outputBytes: SAMPLE_OUTPUT, requestId: 'req-pool',
+        reportedInputTokens: 1000n, reportedOutputTokens: 400n,
+      });
+      const after = decodeSpendingAuthMetadata(payload.metadata);
+      expect(after.cumulativeInputTokens).toBe(sent.cumulativeInputTokens);
+      expect(after.cumulativeOutputTokens).toBe(sent.cumulativeOutputTokens);
+      expect(after.cumulativeRequestCount).toBe(sent.cumulativeRequestCount);
+      expect(after.workers).toEqual([{ worker, cumulativeAmount: 9000n }]);
+    });
+
     it('reports the base unit that carries headroom worker credit as spend, on both signing paths', async () => {
       for (const path of ['need-auth', 'after-response'] as const) {
         const { needAuth, sellerPeerId, answered } = await setup(`seller-pool-spend-${path}`);

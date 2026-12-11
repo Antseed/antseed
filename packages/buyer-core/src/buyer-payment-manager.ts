@@ -645,6 +645,27 @@ export class BuyerPaymentManager {
     );
   }
 
+  /** `metadata` with one counted response's service and usage, at `amount`. */
+  private _advanceByResponse(
+    metadata: SpendingAuthMetadata | undefined,
+    service: string | undefined,
+    usage: NonNullable<DeliveredResponse['usage']>,
+    amount: bigint,
+  ): SpendingAuthMetadata {
+    const images = countUnits(usage.unitUsage, 'output_images');
+    return this._advanceUsageMetadata(metadata, service, {
+      amount,
+      inputTokens: usage.inputTokens,
+      cachedInputTokens: usage.cachedInputTokens,
+      outputTokens: usage.outputTokens + images * OUTPUT_IMAGE_TOKEN_EQUIVALENT,
+      requests: 1n,
+      outputImages: images,
+      videoGenerations: countUnits(usage.unitUsage, 'video_generations'),
+      videoSeconds: countUnits(usage.unitUsage, 'video_seconds'),
+      inputCharacters: countUnits(usage.unitUsage, 'input_characters'),
+    });
+  }
+
   /**
    * `metadata` with the worker credit a SpendingAuth signing `signedDelta`
    * more pays, once the verified worker answers it counts (`counted`, with
@@ -2176,18 +2197,7 @@ export class BuyerPaymentManager {
     let othersAmount = 0n;
     for (const [requestId, { costUsdc, service, usage }] of counted) {
       if (requestId === responseStats.requestId || !usage) continue;
-      const images = countUnits(usage.unitUsage, 'output_images');
-      otherMeta = this._advanceUsageMetadata(otherMeta, service, {
-        amount: costUsdc,
-        inputTokens: usage.inputTokens,
-        cachedInputTokens: usage.cachedInputTokens,
-        outputTokens: usage.outputTokens + images * OUTPUT_IMAGE_TOKEN_EQUIVALENT,
-        requests: 1n,
-        outputImages: images,
-        videoGenerations: countUnits(usage.unitUsage, 'video_generations'),
-        videoSeconds: countUnits(usage.unitUsage, 'video_seconds'),
-        inputCharacters: countUnits(usage.unitUsage, 'input_characters'),
-      });
+      otherMeta = this._advanceByResponse(otherMeta, service, usage, costUsdc);
       othersAmount += costUsdc;
     }
     const usageMeta = this._advanceUsageMetadata(
@@ -2607,7 +2617,8 @@ export class BuyerPaymentManager {
     // the buyer's own signing before a close, signs up to it. The record stays,
     // counted at no cost, so that close still attributes the response's usage.
     // Its worker is credited from signed headroom when there is some (the auth
-    // is re-signed with the worker in its tail), otherwise from a later signed
+    // is re-signed with the worker in its tail, and with the response's usage,
+    // so a settlement with it records both), otherwise from a later signed
     // advance. The re-signed auth is one base unit higher whenever the reserve
     // allows: the pool contract trusts a tail only from a settlement that
     // advances the channel (it pays it from what the earlier one held), and
@@ -2616,29 +2627,47 @@ export class BuyerPaymentManager {
     const countUnsigned = async (): Promise<void> => {
       if (!record) return;
       const counted = [[payload.requestId!, verifiedCostDelta] as const];
-      const metadata = this._sanitizeMetadata(this._metadata.get(sellerPeerId));
+      const usage = record.usage ?? {
+        inputTokens: reportedInputTokens,
+        cachedInputTokens: reportedCachedInputTokens,
+        outputTokens: reportedOutputTokens,
+        ...(payload.billingUsage ? { unitUsage: unitUsageFromReport(payload.billingUsage) } : {}),
+      };
+      const usageMeta = this._advanceByResponse(this._metadata.get(sellerPeerId), record.service ?? buyerService, usage, verifiedCostDelta);
       // At the reserve ceiling no auth can advance: the credit is signed at the
       // same amount, which the pool pays from what it holds when the seller
       // closes or tops up with it (AntseedColonyPool._attribute).
       const canAdvance = currentCumulative < this._settleableCeiling(sellerPeerId);
-      const credit = this._creditWorkers(sellerPeerId, metadata, 0n, counted, currentCumulative);
-      let signed: SpendingAuthPayload | null = null;
-      if (credit.metadata !== metadata) {
-        const amount = canAdvance ? currentCumulative + 1n : currentCumulative;
-        // The session as it is when this runs (a deposit read may have replaced it with a non-null one).
-        const spendingAuth = await this._commitUpdatedSpendingAuth(session!, sellerPeerId, amount, credit.metadata);
-        if (typeof spendingAuth === 'string') return;
-        this._metadata.set(sellerPeerId, credit.metadata);
-        signed = spendingAuth;
-        // The base unit that carries the credit is spent like any other.
-        if (canAdvance) this._reportSpend({ sellerPeerId, requestId: payload.requestId ?? null, amountUsdc: '1', inputTokens: '0', cachedInputTokens: '0', outputTokens: '0', outputImages: '0' });
+      const credit = this._creditWorkers(sellerPeerId, usageMeta, 0n, counted, currentCumulative);
+      if (credit.metadata === usageMeta) {
+        // No worker to credit: nothing is signed, and the record stays, counted at no cost, for its usage.
+        ledger!.set(payload.requestId!, { ...record, costUsdc: 0n, costCounted: true });
+        this._verifiedCost.set(sellerPeerId, nextVerifiedCost);
+        this._commitWorkerCredit(sellerPeerId, credit.due, counted);
+        return;
       }
-      // Counted and credited as soon as the authorization is committed, before it is sent: a send
-      // that fails leaves nothing to credit again when the seller asks once more.
-      ledger!.set(payload.requestId!, { ...record, costUsdc: 0n, costCounted: true });
+      const amount = canAdvance ? currentCumulative + 1n : currentCumulative;
+      // The session as it is when this runs (a deposit read may have replaced it with a non-null one).
+      const signed = await this._commitUpdatedSpendingAuth(session!, sellerPeerId, amount, credit.metadata);
+      if (typeof signed === 'string') return;
+      // Counted, attributed and credited as soon as the authorization is committed, before it is
+      // sent: a send that fails leaves nothing to count again when the seller asks once more.
+      this._metadata.set(sellerPeerId, credit.metadata);
+      ledger!.delete(payload.requestId!);
       this._verifiedCost.set(sellerPeerId, nextVerifiedCost);
       this._commitWorkerCredit(sellerPeerId, credit.due, counted);
-      if (signed) paymentMux.sendSpendingAuth(signed);
+      // The base unit that carries the credit is spent like any other, with the usage now signed.
+      const images = countUnits(usage.unitUsage, 'output_images');
+      this._reportSpend({
+        sellerPeerId,
+        requestId: payload.requestId ?? null,
+        amountUsdc: canAdvance ? '1' : '0',
+        inputTokens: usage.inputTokens.toString(),
+        cachedInputTokens: usage.cachedInputTokens.toString(),
+        outputTokens: (usage.outputTokens + images * OUTPUT_IMAGE_TOKEN_EQUIVALENT).toString(),
+        outputImages: images.toString(),
+      });
+      paymentMux.sendSpendingAuth(signed);
     };
     if (coveredByHeadroom) {
       await countUnsigned();
