@@ -119,7 +119,7 @@ export function ColonyPoolsCard({ stale = false }: { stale?: boolean }) {
       {forgetError ? <p className="error-text" role="alert">{forgetError}</p> : null}
       <div className="hero-actions">
         <Input label="Link a Mac" placeholder="antseed-link:…" value={code} onChange={(event) => setCode(event.target.value)} width="lg"
-          hint="For a Mac running antseed-pool-worker: run it with --link-payout <this wallet> --pool-contract <pool> and paste the code it prints. Antseed Colony links from its own Link wallet button instead." />
+          hint="For a Mac running antseed-pool-worker: run it with --link-payout <this wallet> --pool-contract <pool> and paste the code it prints. Antseed Colony links from its own Link wallet button; to show a pool it already linked here, paste the code from its --link-payout option (no new transaction)." />
         <ActionButton
           label="Link Mac"
           size="sm"
