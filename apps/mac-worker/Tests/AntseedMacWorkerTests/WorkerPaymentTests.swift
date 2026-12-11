@@ -355,6 +355,77 @@ final class WorkerPaymentTests: XCTestCase {
     }
 
     @MainActor
+    func testCountsWhatThePoolContractCreditedEvenWhenTheRequestCarriesAnOlderPaymentOrNoneFromTheSameVectorsAsTheNodeWorker() {
+        // (answer costs, each served unpaid; what the pool credited from a newer auth; what the request's older
+        // payment, which the channel settled past, attributes (0: none; it counts only as far as the pool
+        // credited); requests admitted after): worker-payment.test.ts has the same table.
+        let vectors: [([UInt64], UInt64, UInt64, Int)] = [
+            ([9_000, 9_000], 0, 0, 0),
+            ([9_000, 9_000], 0, 9_000, 0),
+            ([9_000, 9_000], 8_999, 0, 0),
+            ([9_000, 9_000], 9_000, 0, 1),
+            ([9_000, 9_000], 17_999, 9_000, 1),
+            ([9_000, 9_000], 18_000, 0, 2),
+            ([9_000, 9_000], 18_000, 9_000, 2),
+            ([5_000, 7_000], 11_999, 5_000, 1),
+            ([5_000, 7_000], 12_000, 5_000, 2),
+        ]
+        for viaAdmit in [false, true] {
+            for (costs, credited, stale, admittedAfter) in vectors {
+                let ledger = WorkerPaymentLedger()
+                for cost in costs {
+                    XCTAssertNil(ledger.admit(channel: channel, attributed: 0))
+                    ledger.served(channel: channel, cost: cost)
+                }
+                let settled: UInt64 = 100_000
+                let cumulative: UInt64 = stale == 0 ? 0 : 1_000
+                // The worker reads the pool's credit before admitting (reconcile), and admission counts it too.
+                if !viaAdmit { ledger.reconcile(channel: channel, settled: settled, credited: credited) }
+                let counted = WorkerPayment.redeemable(attributed: stale, cumulative: cumulative, settled: settled, credited: credited, held: 0)
+                var admitted = 0
+                while admitted <= WorkerPayment.maxUnpaidAnswers,
+                      ledger.admit(channel: channel, attributed: counted, cumulative: cumulative, credited: credited) == nil {
+                    admitted += 1
+                }
+                XCTAssertEqual(admitted, admittedAfter, "\(costs) credited \(credited) stale \(stale)")
+            }
+        }
+    }
+
+    @MainActor
+    func testNeverLetsWhatTheContractCreditedAForgottenChannelPayForNewAnswers() {
+        let ledger = WorkerPaymentLedger()
+        for _ in 0..<2 {
+            XCTAssertNil(ledger.admit(channel: channel, attributed: 0, credited: 18_000))
+            ledger.served(channel: channel, cost: 9_000)
+        }
+        XCTAssertNotNil(ledger.admit(channel: channel, attributed: 0, credited: 18_000))
+        ledger.reconcile(channel: channel, settled: 100_000, credited: 36_000)
+        XCTAssertNil(ledger.admit(channel: channel, attributed: 0, credited: 36_000))
+    }
+
+    @MainActor
+    func testKeepsWhatTheContractCreditedAsAFloorAcrossALowerReadAndARestart() {
+        let file = FileManager.default.temporaryDirectory.appendingPathComponent("payments-\(UUID().uuidString).json")
+        defer { try? FileManager.default.removeItem(at: file) }
+        let ledger = WorkerPaymentLedger(file: file)
+        for _ in 0..<2 {
+            XCTAssertNil(ledger.admit(channel: channel, attributed: 0))
+            ledger.served(channel: channel, cost: 9_000)
+        }
+        ledger.reconcile(channel: channel, settled: 100_000, credited: 18_000)
+        // A stale read (another RPC behind) never undoes it.
+        let restarted = WorkerPaymentLedger(file: file)
+        restarted.reconcile(channel: channel, settled: 100_000, credited: 0)
+        for _ in 0..<2 {
+            XCTAssertNil(restarted.admit(channel: channel, attributed: 0))
+            restarted.served(channel: channel, cost: 9_000)
+        }
+        XCTAssertNotNil(restarted.admit(channel: channel, attributed: 0))
+        XCTAssertEqual(restarted.trusted(channel: channel), 18_000)
+    }
+
+    @MainActor
     func testReversesProvisionalCreditForTwoAnswersPaidByOneAuthIntoTwoUnpaidAnswersLeavingNoSlot() {
         let ledger = WorkerPaymentLedger()
         for _ in 0..<2 {

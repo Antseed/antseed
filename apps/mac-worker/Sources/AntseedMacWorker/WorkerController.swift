@@ -1005,37 +1005,59 @@ final class WorkerController: ObservableObject {
         }
     }
 
-    /// What of `paid` the pool can still pay this Mac (WorkerPayment.redeemable), and a
-    /// settlement check. The pool contract pays a worker from what a later settlement
-    /// adds to the channel, then from what earlier settlements left unattributed, so
-    /// attribution beyond what it already paid this Mac plus those two is credit
-    /// nothing funds. Read with the settlement (one block): once a payment the buyer
-    /// showed this Mac can no longer be paid in full (the channel settled past it
-    /// crediting less, or another worker drew the held value it counted on), the
-    /// answers it covered are owed again (WorkerPaymentLedger.reconcile). When
-    /// the read fails the request is refused (retryable): attribution the pool
-    /// may never pay must not clear this Mac's unpaid answers. A pool that is no
-    /// contract (a seller paying workers from its own address) has nothing
-    /// on-chain to check, so the signed attribution stands. A contract's figures
-    /// count only once its code is a recognized AntseedColonyPool's (PoolCode):
-    /// any other contract may report credit it never pays, so under one the
-    /// payment pays for nothing, and until the check completes the request is
-    /// refused (retryable). Returns why it is refused, or what the payment counts for.
-    private func redeemable(channel: String, paid: (attributed: UInt64, cumulative: UInt64)) async -> Result<(attributed: UInt64, cumulative: UInt64), Refusal> {
+    /// What of `paid` the pool can still pay this Mac (WorkerPayment.redeemable), what the pool contract
+    /// has credited it on the channel (`credited`, 0 when nothing on-chain counts: that is paid whatever
+    /// payment the request carries), and a settlement check. The pool contract pays a worker from what a
+    /// later settlement adds to the channel, then from what earlier settlements left unattributed, so
+    /// attribution beyond what it already paid this Mac plus those two is credit nothing funds. Read with
+    /// the settlement (one block): once a payment the buyer showed this Mac can no longer be paid in full
+    /// (the channel settled past it crediting less, or another worker drew the held value it counted on),
+    /// the answers it covered are owed again (WorkerPaymentLedger.reconcile). When the read fails the
+    /// request is refused (retryable): attribution the pool may never pay must not clear this Mac's unpaid
+    /// answers. A contract's figures count only once its code is a recognized AntseedColonyPool's
+    /// (PoolCode), so the code is classified before any figure is read: a pool that is no contract (a
+    /// seller paying workers from its own address) has nothing on-chain to check, so the signed attribution
+    /// stands; any other contract may report credit it never pays (or have no such getters at all), so
+    /// under one the payment pays for nothing and the request gets only the unpaid allowance; and until
+    /// the check completes the request is refused (retryable). Returns why it is refused, or what the
+    /// payment counts for.
+    private func redeemable(channel: String, paid: (attributed: UInt64, cumulative: UInt64)) async -> Result<Counted, Refusal> {
         let rpcURLs = config.rpcURLs
-        guard !rpcURLs.isEmpty, let pool = poolSeller else { return .success(paid) }
-        let read: Chain.PoolCredit?
+        guard !rpcURLs.isEmpty, let pool = poolSeller else { return .success((paid.attributed, paid.cumulative, 0)) }
+        let code = await poolCode.verdict(for: pool)
+        let worker = address
+        return await Self.redeemable(channel: channel, paid: paid, code: code, trustedChannels: trustedChannels, read: {
+            try await Chain(rpcURLs: rpcURLs, timeout: 2).poolCredit(channel: channel, worker: worker, pool: pool)
+        }, reconcile: { [weak self] credit in
+            guard let self, self.payments.reconcile(channel: channel, settled: credit.settled, credited: credit.credited, held: credit.held) else { return }
+            self.log("the pool can pay this Mac less on channel \(channel.prefix(18))… than the buyer signed; those answers are owed again")
+        }, log: { [weak self] line in self?.log(line) })
+    }
+
+    /// What a request's payment counts for: what it attributes to this Mac as far as the pool can still pay
+    /// it, the channel's cumulative amount it is signed at, and what the pool contract credited this Mac there.
+    typealias Counted = (attributed: UInt64, cumulative: UInt64, credited: UInt64)
+
+    /// `redeemable`'s rule for a request on `channel`, given the pool's code verdict (`code`, nil while unknown), the Channels contract
+    /// this Mac checks payments on, and how to read the pool's credit (nil for an address with no contract)
+    /// and reconcile the ledger with it.
+    static func redeemable(channel: String, paid: (attributed: UInt64, cumulative: UInt64), code: PoolCode?, trustedChannels: String?,
+                           read: () async throws -> Chain.PoolCredit?, reconcile: (Chain.PoolCredit) -> Void,
+                           log: (String) -> Void) async -> Result<Counted, Refusal> {
+        let signed: Counted = (paid.attributed, paid.cumulative, 0)
+        switch code {
+        case .verified?: break
+        case .noContract?: return .success(signed)
+        case .unverified?: return .success((0, paid.cumulative, 0))
+        case .checking?, .unreadable?, nil: return .failure(Refusal("Could not check the pool's contract; retry shortly"))
+        }
+        let credit: Chain.PoolCredit
         do {
-            read = try await Chain(rpcURLs: rpcURLs, timeout: 2).poolCredit(channel: channel, worker: address, pool: pool)
+            guard let read = try await read() else { return .success(signed) }
+            credit = read
         } catch {
             log("could not read the pool's credit on channel \(channel.prefix(18))…: \(error.localizedDescription)")
             return .failure(Refusal("Could not read the pool's settlement for this channel; retry shortly"))
-        }
-        guard let credit = read else { return .success(paid) }
-        switch await poolCode.verdict(for: pool)?.creditCounts {
-        case true?: break
-        case false?: return .success((0, paid.cumulative))
-        case nil: return .failure(Refusal("Could not check the pool's contract; retry shortly"))
         }
         // The pool keys credit by the Channels contract its registry names now: once that is no longer the
         // one this Mac checks payments on, this channel's figures read as never settled, so none count.
@@ -1046,11 +1068,10 @@ final class WorkerController: ObservableObject {
             log("the pool settles on Channels contract \(current), not \(channels) that this Mac checks payments on; refusing paid requests")
             return .failure(Refusal("The pool settles on another Channels contract than the one this worker checks payments on"))
         }
-        if payments.reconcile(channel: channel, settled: credit.settled, credited: credit.credited, held: credit.held) {
-            log("the pool can pay this Mac less on channel \(channel.prefix(18))… than the buyer signed; those answers are owed again")
-        }
+        reconcile(credit)
         return .success((WorkerPayment.redeemable(attributed: paid.attributed, cumulative: paid.cumulative,
-                                                  settled: credit.settled, credited: credit.credited, held: credit.held), paid.cumulative))
+                                                  settled: credit.settled, credited: credit.credited, held: credit.held),
+                         paid.cumulative, credit.credited))
     }
 
     /// Why a request is refused, retryably.
@@ -1120,12 +1141,12 @@ final class WorkerController: ObservableObject {
                 return fail(id, "The pool declared no price for \(sealed.model), so this worker can't check it is paid")
             }
             // Paid before served: the buyer's signed payments must cover this Mac's earlier answers on the channel.
-            let paid: (attributed: UInt64, cumulative: UInt64)
+            let paid: Counted
             switch await redeemable(channel: channel, paid: attributed(sealed, channel: channel, buyer: buyer)) {
             case .success(let counted): paid = counted
             case .failure(let refusal): return fail(id, refusal.message)
             }
-            if let refused = payments.admit(channel: channel, attributed: paid.attributed, cumulative: paid.cumulative) {
+            if let refused = payments.admit(channel: channel, attributed: paid.attributed, cumulative: paid.cumulative, credited: paid.credited) {
                 return fail(id, refused)
             }
             if let binding = sealed.binding, let expires = sealed.expires,

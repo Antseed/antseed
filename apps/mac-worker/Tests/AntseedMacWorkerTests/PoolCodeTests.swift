@@ -151,3 +151,67 @@ private final class StubCodeRPC: URLProtocol {
 
     override func stopLoading() {}
 }
+
+/// The worker classifies the pool's code before it reads any credit figure (WorkerController.redeemable).
+@MainActor
+final class PoolCreditOrderTests: XCTestCase {
+    private let channel = "0x" + String(repeating: "ab", count: 32)
+    private let channels = "0x3000000000000000000000000000000000000003"
+    private struct MissingGetter: Error {}
+
+    private func counted(code: PoolCode?, credit: Result<Chain.PoolCredit?, Error> = .failure(MissingGetter()))
+        async -> (result: Result<WorkerController.Counted, WorkerController.Refusal>, reads: Int, reconciled: Int) {
+        var reads = 0
+        var reconciled = 0
+        let result = await WorkerController.redeemable(channel: channel, paid: (9_000, 10_000), code: code, trustedChannels: channels, read: {
+            reads += 1
+            return try credit.get()
+        }, reconcile: { _ in reconciled += 1 }, log: { _ in })
+        return (result, reads, reconciled)
+    }
+
+    /// A deployed contract without the pool's getters: classified unverified, never read, so its payment
+    /// pays for nothing and the request gets the unpaid allowance instead of a retryable refusal.
+    func testAnUnverifiedPoolGetsTheUnpaidAllowanceWithoutACreditRead() async {
+        let (result, reads, reconciled) = await counted(code: .unverified("0x" + String(repeating: "12", count: 32)))
+        guard case .success(let paid) = result else { return XCTFail("refused: \(result)") }
+        XCTAssertEqual(paid.attributed, 0)
+        XCTAssertEqual(paid.credited, 0)
+        XCTAssertEqual(reads, 0)
+        XCTAssertEqual(reconciled, 0)
+    }
+
+    func testAPoolWithNoContractKeepsTheSignedPaymentWithoutACreditRead() async {
+        let (result, reads, _) = await counted(code: .noContract)
+        guard case .success(let paid) = result else { return XCTFail("refused: \(result)") }
+        XCTAssertEqual(paid.attributed, 9_000)
+        XCTAssertEqual(reads, 0)
+    }
+
+    func testAPoolWhoseCodeIsNotKnownYetIsRefusedRetryablyWithoutACreditRead() async {
+        for code in [nil, PoolCode.checking, .unreadable] {
+            let (result, reads, _) = await counted(code: code)
+            guard case .failure(let refusal) = result else { return XCTFail("served under \(String(describing: code))") }
+            XCTAssertTrue(refusal.message.contains("Could not check the pool's contract"))
+            XCTAssertEqual(reads, 0)
+        }
+    }
+
+    func testAVerifiedPoolsFailedCreditReadIsRefusedRetryably() async {
+        let (result, reads, _) = await counted(code: .verified)
+        guard case .failure(let refusal) = result else { return XCTFail("served") }
+        XCTAssertTrue(refusal.message.contains("Could not read the pool's settlement"))
+        XCTAssertEqual(reads, 1)
+    }
+
+    func testAVerifiedPoolsCreditIsReconciledAndCounted() async {
+        let credit = Chain.PoolCredit(settled: 100_000, credited: 18_000, held: 0, channels: channels, block: "0x1")
+        let (result, reads, reconciled) = await counted(code: .verified, credit: .success(credit))
+        guard case .success(let paid) = result else { return XCTFail("refused: \(result)") }
+        // The older payment, settled past, counts only as far as the pool credited; the credit counts in full.
+        XCTAssertEqual(paid.attributed, 9_000)
+        XCTAssertEqual(paid.credited, 18_000)
+        XCTAssertEqual(reads, 1)
+        XCTAssertEqual(reconciled, 1)
+    }
+}

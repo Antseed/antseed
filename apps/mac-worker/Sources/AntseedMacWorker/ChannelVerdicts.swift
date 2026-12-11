@@ -127,7 +127,7 @@ private final class ResumeOnce: @unchecked Sendable {
 /// ledger keeps each one's account, with the most its buyer signed to this Mac, until the channel has
 /// ended and what the pool finally credited there was checked against it. Each is read every
 /// `recheck` for `activeFor` after its close was seen, then every `reconcileEvery`, however long it
-/// takes to end; each pass reads at most `maxReads`.
+/// takes to end; each pass reads at most `maxReads`, those read least recently first.
 @MainActor
 final class ClosingChannels {
     typealias Close = WorkerPaymentLedger.Closing
@@ -148,8 +148,8 @@ final class ClosingChannels {
     private var loop: Task<Void, Never>?
     /// Channels whose final credit is being checked now.
     private var finishing: Set<String> = []
-    /// Channels past `activeFor`: when each is read next.
-    private var nextRead: [String: Date] = [:]
+    /// When each channel was last read.
+    private var lastRead: [String: Date] = [:]
 
     init(ledger: WorkerPaymentLedger, recheck: Duration = .seconds(60), activeFor: TimeInterval = 24 * 3600,
          reconcileEvery: TimeInterval = 3600, maxReads: Int = 100, now: @escaping () -> Date = Date.init,
@@ -204,14 +204,19 @@ final class ClosingChannels {
         let closing = ledger.closingChannels
         guard !closing.isEmpty else { return false }
         let now = self.now()
-        var due: [(channel: String, close: Close)] = []
-        for entry in closing where due.count < maxReads {
-            guard !finishing.contains(entry.channel), nextRead[entry.channel].map({ $0 <= now }) ?? true else { continue }
-            if now.timeIntervalSince1970 - entry.close.since >= activeFor {
-                nextRead[entry.channel] = now.addingTimeInterval(reconcileEvery)
-            }
-            due.append(entry)
+        let due = closing.filter { entry in
+            guard !finishing.contains(entry.channel) else { return false }
+            guard let last = lastRead[entry.channel], now.timeIntervalSince1970 - entry.close.since >= activeFor else { return true }
+            return now.timeIntervalSince(last) >= reconcileEvery
         }
+        // Least recently read first (never read first of all, oldest close first), so channels past the
+        // per-pass limit take their turn instead of the same ones being read every pass.
+        .enumerated().sorted { a, b in
+            let (left, right) = (lastRead[a.element.channel] ?? .distantPast, lastRead[b.element.channel] ?? .distantPast)
+            return left == right ? a.offset < b.offset : left < right
+        }
+        .prefix(maxReads).map(\.element)
+        for entry in due { lastRead[entry.channel] = now }
         await withTaskGroup(of: Void.self) { group in
             for (channel, close) in due {
                 group.addTask { @MainActor in
@@ -231,6 +236,6 @@ final class ClosingChannels {
         let trusted = ledger.trusted(channel: channel)
         if trusted > 0, await !finalCheck(channel, trusted, close) { return }
         ledger.forget(channel: channel)
-        nextRead[channel] = nil
+        lastRead[channel] = nil
     }
 }

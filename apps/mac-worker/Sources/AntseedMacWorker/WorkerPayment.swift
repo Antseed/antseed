@@ -266,8 +266,12 @@ final class WorkerPaymentLedger {
     }
 
     struct Account: Codable {
-        /// The most a buyer-signed payment attributed to this worker (a lower, older one never lowers it).
+        /// What counts as paid to this worker: the most a buyer-signed payment attributed to it (a lower,
+        /// older one never lowers it), never less than `credited`.
         var paid: UInt64 = 0
+        /// The most the pool contract credited this worker on the channel: paid for good, whatever payment a
+        /// request carries.
+        var credited: UInt64 = 0
         /// The cost of each answer served and not yet covered by `paid`, oldest first.
         var owed: [UInt64] = []
         /// Cost of every answer served before `owed`.
@@ -286,7 +290,7 @@ final class WorkerPaymentLedger {
         /// channel ended and its final credit was checked.
         var closing: Closing?
 
-        enum CodingKeys: String, CodingKey { case paid, owed, settledCost, provisional, checkpoints, interrupted, closing }
+        enum CodingKeys: String, CodingKey { case paid, credited, owed, settledCost, provisional, checkpoints, interrupted, closing }
     }
 
     private struct Snapshot: Codable {
@@ -315,9 +319,12 @@ final class WorkerPaymentLedger {
         order = snapshot.order.filter { snapshot.channels[$0] != nil }
     }
 
-    /// nil when a request on `channel`, whose payment at the channel's cumulative
-    /// amount `cumulative` attributes `attributed` to this worker, may be served; else why not.
-    func admit(channel: String, attributed: UInt64, cumulative: UInt64 = 0) -> String? {
+    /// nil when a request on `channel`, whose payment at the channel's cumulative amount `cumulative`
+    /// attributes `attributed` to this worker, where the pool contract has credited this worker `credited`,
+    /// may be served; else why not. What the contract credited counts however old the request's payment
+    /// is: the buyer signs before the pool picks a worker, so a request can carry an older payment than
+    /// the one the pool has since settled.
+    func admit(channel: String, attributed: UInt64, cumulative: UInt64 = 0, credited: UInt64 = 0) -> String? {
         let key = channel.lowercased()
         var account: Account
         if let existing = accounts[key] {
@@ -327,9 +334,10 @@ final class WorkerPaymentLedger {
             if accounts.count >= Self.maxChannels, !evictOne() {
                 return "This worker is serving too many channels at once to take another"
             }
-            // A channel this worker no longer remembers: what its payment already
-            // attributes paid for answers served before, never for new ones.
-            account = Account(paid: attributed, settledCost: attributed)
+            // A channel this worker no longer remembers: what its payment already attributes, or the
+            // contract credited, paid for answers served before, never for new ones.
+            let covered = max(attributed, credited)
+            account = Account(paid: covered, credited: credited, settledCost: covered)
         }
         order.append(key)
         defer { save() }
@@ -342,15 +350,7 @@ final class WorkerPaymentLedger {
             account.checkpoints.append(Checkpoint(cumulative: cumulative, attributed: attributed))
             if account.checkpoints.count > Self.maxCheckpoints { account.checkpoints.removeFirst() }
         }
-        // Answers paid for leave `owed`, oldest first, and stay provisional until the pool credits them.
-        while let first = account.owed.first {
-            let (settled, overflow) = account.settledCost.addingReportingOverflow(first)
-            guard !overflow, settled <= account.paid else { break }
-            account.settledCost = settled
-            account.owed.removeFirst()
-            account.provisional.append(first)
-            if account.provisional.count > Self.maxProvisional { account.provisional.removeFirst() }
-        }
+        Self.apply(credited: credited, to: &account)
         guard account.owed.count + account.running + 1 <= WorkerPayment.maxUnpaidAnswers else {
             accounts[key] = account
             return "Payment for this worker's earlier answers on this channel has not arrived (\(account.owed.count) unpaid); retry once it is signed"
@@ -451,6 +451,8 @@ final class WorkerPaymentLedger {
     func reconcile(channel: String, settled: UInt64, credited: UInt64, held: UInt64 = 0) -> Bool {
         let key = channel.lowercased()
         guard var account = accounts[key] else { return false }
+        account.credited = max(account.credited, credited)
+        let credited = account.credited
         func counted(_ checkpoint: Checkpoint) -> UInt64 {
             WorkerPayment.redeemable(attributed: checkpoint.attributed, cumulative: checkpoint.cumulative,
                                      settled: settled, credited: credited, held: held)
@@ -477,7 +479,27 @@ final class WorkerPaymentLedger {
                 }
             }
         }
-        // What the contract credited is paid for good: those answers are never owed again.
+        Self.apply(credited: credited, to: &account)
+        accounts[key] = account
+        save()
+        return short
+    }
+
+    /// Count what the pool contract credited this worker on a channel (`credited`, the most it ever
+    /// reported): it is paid for good, so it covers answers still owed even when no payment a request
+    /// carried covers them, and the answers it covers are never owed again. The node worker's applyCredit.
+    private static func apply(credited: UInt64, to account: inout Account) {
+        account.credited = max(account.credited, credited)
+        account.paid = max(account.paid, account.credited)
+        // Answers paid for leave `owed`, oldest first, and stay provisional until the pool credits them.
+        while let first = account.owed.first {
+            let (settled, overflow) = account.settledCost.addingReportingOverflow(first)
+            guard !overflow, settled <= account.paid else { break }
+            account.settledCost = settled
+            account.owed.removeFirst()
+            account.provisional.append(first)
+            if account.provisional.count > maxProvisional { account.provisional.removeFirst() }
+        }
         // Each is part of `settledCost`, so their sum never exceeds it.
         let pending = account.provisional.reduce(UInt64(0)) { sum, cost in
             let (total, overflow) = sum.addingReportingOverflow(cost)
@@ -486,13 +508,10 @@ final class WorkerPaymentLedger {
         var final = account.settledCost - min(account.settledCost, pending)
         while let first = account.provisional.first {
             let (covered, overflow) = final.addingReportingOverflow(first)
-            guard !overflow, covered <= credited else { break }
+            guard !overflow, covered <= account.credited else { break }
             final = covered
             account.provisional.removeFirst()
         }
-        accounts[key] = account
-        save()
-        return short
     }
 
     /// Drop the least recently used account with nothing running and no close pending. A buyer's last

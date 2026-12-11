@@ -263,6 +263,33 @@ final class ClosingChannelsTests: XCTestCase {
         XCTAssertTrue(ledger.closingChannels.isEmpty)
     }
 
+    /// More closing channels than one pass reads: the older ones still active, a newer one already ended.
+    /// Each pass reads those read least recently first, so the newer one gets its final check too.
+    func testRotatesTheBoundedCloseReadsSoANewerClosingChannelIsReadToo() async {
+        var now = Date(timeIntervalSince1970: 1_000_000)
+        let ledger = WorkerPaymentLedger(now: { now })
+        let ids = (1...5).map { "0x" + String(format: "%064x", $0) }
+        for id in ids {
+            XCTAssertNil(ledger.admit(channel: id, attributed: 0))
+            ledger.served(channel: id, cost: 9_000)
+            XCTAssertNil(ledger.admit(channel: id, attributed: 9_000, cumulative: 10_000))
+            ledger.released(channel: id)
+            ledger.closing(channel: id, buyer: buyer, pool: pool, channels: channels)
+            now += 1
+        }
+        let newest = ids.last!
+        var read: [String] = []
+        let watch = ClosingChannels(ledger: ledger, recheck: .seconds(3600), maxReads: 2, now: { now }, read: { channel, _ in
+            read.append(channel)
+            return channel == newest
+        }, finalCheck: { _, _, _ in true })
+        defer { watch.stop() }
+        for _ in 0..<3 { await watch.pass() }
+        XCTAssertEqual(Set(read), Set(ids))
+        XCTAssertEqual(ledger.closingChannels.count, 4)
+        XCTAssertFalse(ledger.closingChannels.contains { $0.channel == newest })
+    }
+
     func testAnEndedChannelIsCheckedAtOnceAndOneWithoutAnAccountIsNotKept() async {
         let ledger = ledger(nil, now: Date.init)
         var checked: [UInt64] = []
