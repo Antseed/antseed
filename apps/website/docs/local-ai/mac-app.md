@@ -28,6 +28,16 @@ On first launch the app creates its keys. Models run on the bundled [TensorFold]
 
 In the window, enter the pool's address from its operator (`wss://…`) under **Pool**, and choose **Join**. The app keeps the address for later launches; **Settings** (the gear) → **Pool** → **Change** switches to another one.
 
+## What your Mac shares
+
+When it joins, the app tells the pool about the Mac, and the pool passes the keys and the signed attestation on to buyers with each assignment:
+
+- **Every time it joins:** its worker address (the key its earnings are tied to), its encryption and attestation public keys, the name it gives the pool (`Mac` unless you set `--name`), the services and pinned models it runs with their file hashes, and a signed attestation of the app: its signing team and code hash, whether SIP and the hardened runtime are on, and the macOS version. The pool also sees the IP address the Mac connects from.
+- **Only with device verification on:** the Mac's serial number and hardware UUID, signed into the attestation, so buyers see them too. It is off unless you start the app with `--device-verification on` or an MDM profile you installed sets `DeviceVerification`. Turn it on only for a pool whose MDM you enrolled the Mac in, so that Apple can [verify the Mac](/docs/local-ai/privacy#apple-verified-macs).
+- **When you link a wallet:** the pool contract records your wallet next to the Mac's worker address, on-chain and public.
+
+The pool never receives requests you send to your own endpoint (see [Use the model yourself](#use-the-model-yourself)).
+
 ## Choose a model
 
 Once joined, the app lists the models the pool runs: each service it sells, the exact model pinned for it, and its download size. Pick one. The app downloads that pinned model, checks its files and starts serving it. Models whose weights take more than half your Mac's memory are marked **needs more memory** and can't be picked. A Mac with more than 48 GB can go further: it runs any model that leaves 24 GB free (up to 104 GB of weights on a 128 GB Mac).
@@ -104,7 +114,7 @@ Linking also moves what the Mac already earned to that wallet. The window then s
 
 The **Rewards** card in the window shows what the pool owes your wallet: USDC, and ANTS for finished epochs. Choose **Claim**, connect the same wallet on the payments page, and confirm the transactions: USDC first, then ANTS. When the pool hasn't pulled its ANTS for some finished epochs yet, the claim pulls them first, as the card notes. The pool's operator can pause new settlements, but never these claims. While ANTS transfers are still closed, the card says so and **Claim** takes only the USDC: the pool keeps the ANTS it owes you until transfers open.
 
-The Antseed desktop app's **Rewards** and the ANTS dashboard (`antseed ants`) also show and claim a linked Mac's earnings, but only on the colony pools they know: those configured for their chain, and those you linked a Mac from in the dashboard itself. Linking from the app doesn't add its pool there, so claim those earnings from the app. To add the pool to the dashboard, paste a link code for the Mac (from `--link-payout`) into **Link a Mac**: when the Mac already pays to that wallet, the dashboard records the pool without another transaction.
+The Antseed desktop app's **Rewards** and the ANTS dashboard (`antseed ants`) also show and claim a linked Mac's earnings, but only on the colony pools they know: those configured for their chain, and those you linked a Mac from in the dashboard itself. Linking from the app doesn't add its pool there, so claim those earnings from the app. To add the pool to the dashboard, start the app with `--link-payout <your wallet>` (once joined, it copies the link code and writes it to its log) and paste the code into **Link a Mac**: when the Mac already pays to that wallet, the dashboard records the pool without another transaction.
 
 ## What the app does with requests
 

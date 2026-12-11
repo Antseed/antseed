@@ -7,7 +7,8 @@ split honest without trusting the pool operator:
 
 1. **End-to-end encryption.** The buyer encrypts each request to the worker's
    key, and the worker encrypts its response to the buyer. The pool routes
-   ciphertext and cannot read prompts or forge which worker answered.
+   ciphertext and cannot read prompts in transit or forge which worker
+   answered.
 2. **Buyer-signed attribution.** The buyer appends each worker's cumulative
    amount to the metadata it already signs in every SpendingAuth.
 3. **On-chain split.** `AntseedColonyPool` settles through the same
@@ -20,7 +21,12 @@ What still requires trust: the operator decides routing (it can starve a
 worker, which then leaves), an operator colluding with a buyer is wash
 trading, handled like any other seller, and the worker's machine decrypts the
 prompt. [Hardened Macs](#hardened-macs) keep the machine's owner out of it.
-That protection is weaker than a TEE.
+That protection is weaker than a TEE. The operator also chooses which workers
+a buyer encrypts for, and may run workers itself: a worker it runs decrypts
+the requests routed to it as their intended recipient. A buyer that must keep
+prompts from the operator restricts which workers it encrypts for (see
+[Assignment](#assignment)). Requiring Apple-verified workers does not close
+this, since the operator can enroll its own Mac in its own MDM.
 
 ## Keys
 
@@ -90,7 +96,11 @@ paying, and that it has not expired. When an attestation is present it must
 verify (see [Hardened Macs](#hardened-macs)), but its hardening is never a
 requirement: the worker signs it with a key it chose. A buyer configured with
 `requireAppleVerifiedWorkers` also requires Apple's attestation of the
-worker's Mac. A worker that fails any check is left out of the set, and the
+worker's Mac. A buyer can also restrict which workers it encrypts for, by
+worker address (or by the Apple team that signed the worker app, which the
+worker reports itself and so keeps out other builds, not a Mac the operator
+runs). Without such a list it accepts any worker certified for the seller,
+whoever runs it. A worker that fails any check is left out of the set, and the
 buyer refuses the assignment only when no worker is left. It keeps the set
 per (seller, provider, service) while its certificates and attestations are
 usable, and asks again every 2 minutes, so workers that joined since get work
@@ -181,8 +191,10 @@ it pays for their earlier answers there ([Paid before served](#paid-before-serve
 decrypt the request if the pool forwards it to them. The pool forwards to one
 at a time, in rank order, and only within the set the buyer signed (see
 [Routing and failover](#routing-and-failover)). With the default of 1, only
-one Mac can ever read a request, and the buyer never re-encrypts a request a
-worker received for another; 2 or 3 trade that for availability.
+one Mac can ever read a request: unless the buyer opts into reassignment
+(below), it never encrypts a request again for another worker on the pool's
+word that the first did not get it. 2 or 3 trade that for availability. Which Mac that is remains the operator's choice, among the
+workers the buyer accepts.
 
 The buyer asks the assign route for up to 3 workers whatever `recipients` is,
 holds them, and encrypts each request for the next `recipients` of them in
@@ -226,8 +238,8 @@ data: {"antseed_e2e":{"seq":n,"ct":"<base64>"}}
 ```
 
 where the plaintext of `ct` is the whole event as UTF-8 text, all its lines
-(`data: X`, and any `event:` or `id:` lines) with line endings normalized to
-`\n` and without the blank line that ends it. The buyer emits each opened
+(`data: X`, and any `event:` or `id:` lines) with CRLF line endings
+normalized to `\n` and without the blank line that ends it. The buyer emits each opened
 plaintext followed by `\n\n`. Each record is sealed with `responseKey`,
 nonce = `seq` as a 96-bit big-endian counter starting at 0, AAD
 `"antseed-worker-e2e/v3|resp|<seq>"`, and like the request `ct` is
@@ -243,8 +255,9 @@ recipient fails to open (only the named worker holds that key), and a label
 naming any other worker is refused.
 
 In both cases the worker also emits the upstream `usage` in the clear (as the
-`usage` field, or as one plain `data: {"choices":[],"usage":{…}}` event before
-the final encrypted event) so the seller can meter. The buyer fails a response
+`usage` field, or as a plain `data: {"choices":[],"usage":{…}}` event right
+after the sealed event that carries it, before the end record) so the seller
+can meter. The buyer fails a response
 whose clear usage differs from the usage inside the ciphertext, or that does
 not verify. For a stream that includes one that ends without the
 authenticated end marker or that is not SSE: the client gets a stream error

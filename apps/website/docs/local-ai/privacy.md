@@ -2,14 +2,14 @@
 title: Privacy and verification
 slug: /local-ai/privacy
 sidebar_label: Privacy and verification
-description: How colony pools keep prompts away from the pool operator, what the Mac app's hardening and Apple's device attestation prove, and where the limits are.
+description: How colony pools keep prompts away from the pool seller that relays them, what the Mac app's hardening and Apple's device attestation prove, and where the limits are.
 ---
 
 # Privacy and verification
 
 A request to a colony pool passes through two parties: the pool seller, which routes it, and the worker machine that answers it. Buyers' clients handle the encryption below automatically; nothing needs setting up.
 
-## The pool operator sees ciphertext
+## The pool seller sees ciphertext
 
 - The buyer asks the pool for its top-ranked workers and checks each one's key certificate, signed by the worker's own address, before using it.
 - It encrypts the request for those workers only (P-256 key agreement per worker, AES-256-GCM). The pool sees the model name, whether the answer streams and the token limit, and nothing else.
@@ -17,6 +17,12 @@ A request to a colony pool passes through two parties: the pool seller, which ro
 - A pool refuses plaintext requests, and buyers never send a pool request in plaintext.
 
 By default each request is encrypted for one worker, so only one Mac can ever read it. A buyer's SDK option `colonyPoolRecipients` (2 or 3) trades that for failover: the pool may then try the next worker in the set without a round trip, but any of them could read the request.
+
+## The operator picks the workers
+
+The encryption keeps prompts from the pool seller, not from the worker it hands them to. The pool's operator chooses which workers get each buyer's requests, and it can run workers of its own. A buyer's client accepts any worker with a valid key certificate for that pool, so an operator that also runs a worker can route prompts to it, and that worker reads them as their intended recipient. Requiring Apple-verified workers doesn't change this: the operator can enroll its own Mac in its own MDM.
+
+A buyer that doesn't want to trust the operator's choice can restrict which workers it encrypts for. Its client then leaves every other worker out of the pool's assignment, and refuses the assignment when none of the chosen workers is in it.
 
 ## Hardened Macs
 
@@ -35,6 +41,6 @@ Buyers verify Apple's chain themselves and accept one up to 8 days old. A buyer 
 - **Not a TEE.** Memory is not encrypted. A kernel exploit or a gap in macOS's enforcement exposes prompts, and so does the engine process today. For hardware-encrypted inference, use [TEE sellers](/docs/verify-tee).
 - **Apple vouches for the Mac, not the app.** The owner of an enrolled Mac could run a modified app under the bound worker's key and still present the Mac's attestation.
 - **Model reports are self-reported.** Pinned models and file hashes catch a wrong revision or drift, not a modified worker.
-- **Routing is the operator's.** The operator chooses which workers get work, within the set each buyer signed.
+- **Routing is the operator's.** The operator chooses which workers get work, within the set each buyer signed, and may run some of those workers itself (see [The operator picks the workers](#the-operator-picks-the-workers)).
 
 The [colony pool specification](https://github.com/Antseed/antseed/blob/main/docs/protocol/colony-pool.md) has the exact key schedule, attestation format and checks.

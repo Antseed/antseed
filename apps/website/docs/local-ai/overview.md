@@ -30,7 +30,7 @@ buyer ◀─encrypted answer──── pool seller ◀── worker
 
 Three things keep the split honest without trusting the pool operator:
 
-1. **End-to-end encryption.** The buyer encrypts each request for the worker that will answer it, and the worker encrypts its answer back. The pool routes ciphertext: it can't read prompts or claim that another worker answered. See [Privacy and verification](/docs/local-ai/privacy).
+1. **End-to-end encryption.** The buyer encrypts each request for the worker that will answer it, and the worker encrypts its answer back. The pool seller routes ciphertext: it can't read prompts on the way through or claim that another worker answered. See [Privacy and verification](/docs/local-ai/privacy).
 2. **Buyer-signed attribution.** Every payment the buyer signs names how much it has paid each worker on that channel.
 3. **On-chain split.** The `AntseedColonyPool` contract settles like any seller, reads that attribution, and credits each worker its share of the USDC and of the pool's ANTS emissions. Workers, or the wallets they link, claim directly from the contract.
 
@@ -46,6 +46,7 @@ Three things keep the split honest without trusting the pool operator:
 ### What still takes trust
 
 - The operator decides routing. It can stop sending work to a worker, which then leaves for another pool.
+- The operator picks which workers get each request, and may run workers itself. A worker it runs reads the prompts routed to it. A buyer can restrict which workers it encrypts for. See [The operator picks the workers](/docs/local-ai/privacy#the-operator-picks-the-workers).
 - The machine that answers decrypts the prompt. The Mac app keeps the machine's owner out of the app itself, but this is weaker than a TEE. See [Limits](/docs/local-ai/privacy#limits).
 
 ## In this section
