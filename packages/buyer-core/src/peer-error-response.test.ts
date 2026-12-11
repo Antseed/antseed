@@ -113,3 +113,16 @@ describe('video job holds', () => {
     expect(JSON.parse(new TextDecoder().decode(adapted.body)).error.antseed_fault).toBe('peer');
   });
 });
+
+describe('a data API error', () => {
+  it('is passed on as sent without being read, whatever its shape', () => {
+    const depth = 10_000;
+    // An API's own error, nested deeper than a recursive reader goes.
+    const body = new TextEncoder().encode('{"error":{"message":"bad","details":' + '{"a":'.repeat(depth) + '{}' + '}'.repeat(depth) + '}}');
+    const response = { requestId: 'r', statusCode: 400, headers: { 'content-type': 'application/json', 'x-antseed-data-response': 'provider' }, body };
+    const adapted = adaptPeerFaultErrorResponse(response, 'http-402');
+    expect(adapted.statusCode).toBe(400);
+    expect(adapted.body).toBe(body);
+    expect(adapted.headers['x-antseed-fault-attribution']).toBe('peer');
+  });
+});

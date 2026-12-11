@@ -627,6 +627,33 @@ describe('BuyerRequestHandler response receipts', () => {
   });
 });
 
+describe("BuyerRequestHandler receipt for a data API's 402", () => {
+  it("waits for the seller's receipt of a data API's own 402, the operation's answer", async () => {
+    const apiRefusal = response(402, { error: { message: 'card declined' } });
+    apiRefusal.headers = { ...apiRefusal.headers, 'x-antseed-data-response': 'provider' };
+    const waitForResponseAuth = vi.fn(() => new Promise(() => {}));
+    const connection = { state: ConnectionState.Connected, send: vi.fn(), on: vi.fn(), off: vi.fn() };
+    const handler = new BuyerRequestHandler({}, {
+      localPeerId: toPeerId('4'.repeat(40)),
+      negotiator: { getOrCreatePaymentMux: vi.fn(() => ({})), trackRequestBillingContext: vi.fn(), estimateCostFromResponse: vi.fn(), handle402: vi.fn() } as never,
+      verificationStorage: { insertResponseAuth: vi.fn() },
+      verificationSampler: null,
+      getConnection: async () => connection as never,
+      getMux: () => ({
+        sendProxyRequest: (_req: SerializedHttpRequest, onResponse: (value: SerializedHttpResponse, metadata: { streamingStart: boolean }) => void) =>
+          onResponse(apiRefusal, { streamingStart: false }),
+        cancelProxyRequest: vi.fn(),
+      } as never),
+      getVerificationMux: () => ({ waitForResponseAuth } as never),
+      registerPaymentMux: vi.fn(),
+    });
+
+    const peer = { ...makeDataPeer(), capabilities: [CONNECTION_CAPABILITY_RESPONSE_AUTH_V1] };
+    expect((await handler.sendRequest(peer, makeDataRequest())).statusCode).toBe(402);
+    expect(waitForResponseAuth).toHaveBeenCalledWith(makeDataRequest().requestId, expect.anything());
+  });
+});
+
 describe('stripPeerControlledResponseHeaders', () => {
   it('drops a seller copy of every buyer-only header, in any letter case', () => {
     const response = {

@@ -744,7 +744,7 @@ export class BuyerRequestHandler {
     verificationMux: VerificationMux,
     capturePreimages: boolean,
   ): void {
-    if (!shouldExpectResponseAuth(peer, response, requestedService)) {
+    if (!shouldExpectResponseAuth(peer, request, response, requestedService)) {
       return;
     }
     // Snapshot the headers: callers add headers to the returned response
@@ -1094,11 +1094,14 @@ function buyerPaymentsInactiveResponse(
 
 function shouldExpectResponseAuth(
   peer: BuyerPeerView,
+  request: SerializedHttpRequest,
   response: SerializedHttpResponse,
   requestedService: string | undefined,
 ): boolean {
   if (!requestedService) return false;
-  if (response.statusCode === 402) return false;
+  // A seller's payment step carries no receipt. A data API's own 402 is the operation's answer,
+  // and the seller signs it like any other.
+  if (response.statusCode === 402 && !(dataServiceRoute(request) && isDataProviderResponse(response))) return false;
   return peer.capabilities?.includes(CONNECTION_CAPABILITY_RESPONSE_AUTH_V1) === true;
 }
 

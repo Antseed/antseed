@@ -256,18 +256,18 @@ export function adaptPeerFaultErrorResponse(
     return response;
   }
 
-  const details = parsePeerError(response);
-  const paymentRequired = response.statusCode === 402
-    && (details.body?.error === 'payment_required' || details.error?.type === 'payment_required');
-  if (paymentRequired) return response;
-
   const headers = {
     ...response.headers,
     [ANTSEED_FAULT_ATTRIBUTION_HEADER]: 'peer',
   };
-  // A data API's own error body (the seller node marked it) is passed on as sent. The seller's
-  // own refusals of a data call are adapted like any other.
+  // A data API's own error body (the seller node marked it) is passed on as sent, never read: it
+  // is the API's, whatever its shape. The seller's own refusals of a data call are adapted like any other.
   if (requestProtocol === 'http-402' && isDataProviderResponse(response)) return { ...response, headers };
+
+  const details = parsePeerError(response);
+  const paymentRequired = response.statusCode === 402
+    && (details.body?.error === 'payment_required' || details.error?.type === 'payment_required');
+  if (paymentRequired) return response;
   if (response.statusCode === 429 && details.id === FREE_TIER_EXHAUSTED_ERROR_ID) {
     // Rewritten from the seller's numbers only, so clients can show the
     // message and link to this seller's pool without trusting seller prose.
