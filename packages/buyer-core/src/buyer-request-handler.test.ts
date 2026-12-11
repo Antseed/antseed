@@ -68,7 +68,7 @@ function makeHandler(responses: SerializedHttpResponse[], freeTierDelegationsHea
     trackFreeUsageRequestService: vi.fn(),
     prepareFreeUsageOpen: vi.fn(async () => {}),
     estimateCostFromResponse: vi.fn(),
-    bpm: { clearRequestBilling: vi.fn(), markRequestCovered: vi.fn(), releaseRequestCoverage: vi.fn(), beginPaidRequest: vi.fn(), endPaidRequest: vi.fn(), trackVideoRetrieve: vi.fn(() => true), videoJobDuration: vi.fn(() => undefined), videoDeliveryUnsaved: vi.fn(() => false), recordVideoDelivered: vi.fn(), recordVideoFailed: vi.fn(), getActiveSession: vi.fn(() => null), getResponseAuthChannelId: vi.fn(() => null), isOpeningReservePending: vi.fn(() => false), isWorkerSeller: vi.fn(() => false) },
+    bpm: { getRequestBilling: vi.fn(() => undefined), trackRequestBilling: vi.fn(), clearRequestBilling: vi.fn(), markRequestCovered: vi.fn(), releaseRequestCoverage: vi.fn(), beginPaidRequest: vi.fn(), endPaidRequest: vi.fn(), trackVideoRetrieve: vi.fn(() => true), videoJobDuration: vi.fn(() => undefined), videoDeliveryUnsaved: vi.fn(() => false), recordVideoDelivered: vi.fn(), recordVideoFailed: vi.fn(), getActiveSession: vi.fn(() => null), getResponseAuthChannelId: vi.fn(() => null), isOpeningReservePending: vi.fn(() => false), isWorkerSeller: vi.fn(() => false) },
     handle402,
     applyExternalSpendingAuth: vi.fn(async () => {}),
   };
@@ -254,6 +254,27 @@ describe('BuyerRequestHandler data service 402', () => {
     expect(JSON.parse(Buffer.from(result.body).toString()).currentAcceptedCumulative).toBe('400000');
     expect(handle402).toHaveBeenCalledOnce();
     expect(sendProxyRequest).toHaveBeenCalledTimes(2);
+  });
+
+  it('keeps a data call billed per request on the channel that replaces an exhausted one', async () => {
+    const { handler, handle402, negotiator } = makeHandler([PAYMENT_REQUIRED, ACCEPTED]);
+    // The bpm's own bookkeeping: retiring an exhausted channel drops the billing of every request on it.
+    const billing = new Map<string, unknown>();
+    const dataBilling = { context: { service: 'flights' }, requestFacts: { kind: 'data' }, unitModel: { version: 1, components: [] }, estimatedCostUsdc: 5_000n };
+    Object.assign(negotiator.bpm, {
+      getRequestBilling: vi.fn((id: string) => billing.get(id)),
+      trackRequestBilling: vi.fn((id: string, entry: unknown) => { billing.set(id, entry); }),
+    });
+    negotiator.trackRequestBillingContext.mockImplementation((req: SerializedHttpRequest) => { billing.set(req.requestId, dataBilling); });
+    handle402.mockImplementation(async () => {
+      billing.clear();
+      return { action: 'retry' as const };
+    });
+
+    expect((await handler.sendRequest(makeDataPeer(), makeDataRequest())).statusCode).toBe(200);
+    expect(handle402).toHaveBeenCalledOnce();
+    // The retry's NeedAuth is judged against this billing: one completed request at the listed price.
+    expect(billing.get('video-request')).toEqual(dataBilling);
   });
 
   it('still negotiates the seller payment contract on a data call', async () => {

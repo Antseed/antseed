@@ -16,6 +16,7 @@ import type { ProxyMux } from './proxy-mux.js';
 import { PaymentMux } from './payment-mux.js';
 import { ConnectionState } from '@antseed/protocol/connection-state';
 import type { BuyerPaymentNegotiator, SelectedBillingRoute } from './buyer-payment-negotiator.js';
+import type { BuyerPaymentManager } from './buyer-payment-manager.js';
 import { debugLog, debugWarn } from './debug.js';
 import type { VerificationMux } from './verification-mux.js';
 import type { ResponseAuthSink } from './interfaces.js';
@@ -787,16 +788,7 @@ export class BuyerRequestHandler {
           // route it was priced on, not the new session's pricing, which may hold another provider's rate.
           const billing = bpm.getRequestBilling(plainReq.requestId);
           await negotiator.requestChannelClose(peer.peerId, conn, { channelId });
-          if (billing && !bpm.getRequestBilling(plainReq.requestId)) {
-            const { context, requestFacts, unitModel, tokenPricing, estimatedCostUsdc } = billing;
-            bpm.trackRequestBilling(plainReq.requestId, {
-              context,
-              ...(requestFacts ? { requestFacts } : {}),
-              ...(unitModel ? { unitModel } : {}),
-              ...(tokenPricing ? { tokenPricing } : {}),
-              ...(estimatedCostUsdc !== undefined ? { estimatedCostUsdc } : {}),
-            });
-          }
+          restoreRequestBilling(bpm, plainReq.requestId, billing);
           first = await attempt();
         }
         let { answer, session } = first;
@@ -881,10 +873,15 @@ export class BuyerRequestHandler {
           options.onPaymentWait();
           if (options.signal?.aborted) throw new Error(`Request ${req.requestId} aborted`);
         }
+        // Replacing an exhausted channel drops the billing of every request on it, this one's too. A
+        // data call is billed per completed request only through that billing, so it is put back for
+        // the resend: without it the retry's charge has nothing to be judged against.
+        const dataBilling = dataRoute ? negotiator.bpm?.getRequestBilling(req.requestId) : undefined;
         const result = await negotiator.handle402(paymentResponse, peer, conn, req, mux.activeRequestCount() + 1);
         if (result.action === 'return') {
           return adaptPeerResponse(result.response);
         }
+        if (negotiator.bpm) restoreRequestBilling(negotiator.bpm, req.requestId, dataBilling);
         startTime = Date.now();
         const retriedResponse = await executeCountedRequest();
         // A data provider's own answer, as the seller marked it, is the operation's result:
@@ -1067,6 +1064,26 @@ export class BuyerRequestHandler {
  * service of that protocol; on a data request, the service in its path; else `service`/`model`
  * from a JSON or multipart body.
  */
+/**
+ * Puts back a request's billing that closing or replacing its channel dropped, so the request is
+ * still metered at the route it was priced on, not the next session's pricing.
+ */
+function restoreRequestBilling(
+  bpm: Pick<BuyerPaymentManager, 'getRequestBilling' | 'trackRequestBilling'>,
+  requestId: string,
+  billing: ReturnType<BuyerPaymentManager['getRequestBilling']>,
+): void {
+  if (!billing || bpm.getRequestBilling(requestId)) return;
+  const { context, requestFacts, unitModel, tokenPricing, estimatedCostUsdc } = billing;
+  bpm.trackRequestBilling(requestId, {
+    context,
+    ...(requestFacts ? { requestFacts } : {}),
+    ...(unitModel ? { unitModel } : {}),
+    ...(tokenPricing ? { tokenPricing } : {}),
+    ...(estimatedCostUsdc !== undefined ? { estimatedCostUsdc } : {}),
+  });
+}
+
 function extractRequestedService(peer: BuyerPeerView, request: SerializedHttpRequest): string | undefined {
   const routingProtocol = routingProtocolForPath(request.path);
   if (routingProtocol && routingWireProtocol(routingProtocol).oneServicePerSeller) {
