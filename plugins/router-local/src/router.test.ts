@@ -230,10 +230,33 @@ describe('LocalRouter', () => {
     // The seller never sends a data call named to its chat provider to another provider.
     expect(router.allowsPeerForPolicy(naming('chat'), mixed)).toBe(false);
     expect(router.selectPeer(naming('chat'), [mixed])).toBeNull();
-    expect(router.selectPeer(naming('chat'), [mixed, other])?.peerId).toBe(other.peerId);
+    // Nor does a seller that does not announce the named provider: it would refuse the call.
+    expect(router.selectPeer(naming('chat'), [mixed, other])).toBeNull();
+    expect(router.allowsPeerForPolicy(naming('chat'), other)).toBe(false);
+    expect(router.selectPeer(naming('elsewhere'), [other])).toBeNull();
     // Named to its data provider, it goes there, priced at that provider's price per call.
     expect(router.allowsPeerForPolicy(naming('api402'), mixed)).toBe(true);
     expect(router.selectPeer(naming('api402'), [other, mixed])?.peerId).toBe(mixed.peerId);
+  });
+
+  it('prices a data call that names no provider at the provider the seller will serve it through', () => {
+    const router = new LocalRouter({ maxPricing: { defaults: { inputUsdPerMillion: 1_000, outputUsdPerMillion: 1_000 } } });
+    // The seller serves it through its first healthy provider on http-402 ($0.10). Its second ($0.01)
+    // lists a token price for the service, which must not make it the one the seller is ranked by.
+    const twoProviders = makePeer({
+      peerId: '1'.repeat(40) as PeerInfo['peerId'],
+      providers: ['first', 'second'],
+      providerPricing: { second: { defaults: { inputUsdPerMillion: 0, outputUsdPerMillion: 0 }, services: { flights: { inputUsdPerMillion: 0, outputUsdPerMillion: 0 } } } },
+      providerServiceApiProtocols: { first: { services: { flights: ['http-402'] } }, second: { services: { flights: ['http-402'] } } },
+      providerServiceUnitBillingModels: {
+        ...dataServiceOf('first', 0.1).providerServiceUnitBillingModels,
+        ...dataServiceOf('second', 0.01).providerServiceUnitBillingModels,
+      },
+    });
+    const single = makePeer({ peerId: '2'.repeat(40) as PeerInfo['peerId'], providers: ['api402'], ...dataServiceOf('api402', 0.05) });
+    const dataRequest: SerializedHttpRequest = { ...makeRequest('flights'), path: '/v1/data/flights/search' };
+    expect(router.selectPeer(dataRequest, [twoProviders, single])?.peerId).toBe(single.peerId);
+    expect(router.selectPeer(dataRequest, [single, twoProviders])?.peerId).toBe(single.peerId);
   });
 
   it('ranks data sellers by their price per call, not by the token prices they list', () => {
