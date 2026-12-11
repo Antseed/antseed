@@ -160,7 +160,9 @@ service and the API path of a request.
 Peer metadata v21 adds the `http-402` protocol. Sellers still serve v12 to v20 to older buyers
 with data services left out, so those buyers keep seeing the seller's other services.
 
-Data services are listed with type `data` (`GET /v1/models?type=data`), priced per request.
+Data services are listed with type `data` (`GET /v1/models?type=data`), priced per request, and
+only there: the untyped `GET /v1/models` and `GET /v1/models/<name>` leave them out, since a client
+that knows only models would take one for a model.
 
 A service that announces `http-402` announces nothing else, and lists one per-request price. A
 seller node refuses to start a provider whose data service breaks this, with an error naming the

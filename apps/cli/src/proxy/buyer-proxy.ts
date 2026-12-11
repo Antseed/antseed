@@ -4472,15 +4472,13 @@ export class BuyerProxy {
       }
       const modelKey = canonicalModelKey(modelId)
       // A model is found by its id or a canonical alias, as before data services existed. A data
-      // service has one exact name and no alias, and never stands in for a model: it is found by
-      // its id under `?type=data`, or otherwise only when no model matches.
+      // service has one exact name and no alias, and is found only under `?type=data`: a client
+      // that knows models only never sees one.
       const isModel = (entry: (typeof models)[number]): boolean => entry.type !== 'data'
-      const dataEntry = models.find((entry) => !isModel(entry) && entry.id === modelId)
       const model = parseModelTypeFilter(url.searchParams.get('type')) === 'data'
-        ? dataEntry
+        ? models.find((entry) => !isModel(entry) && entry.id === modelId)
         : models.find((entry) => isModel(entry) && entry.id === modelId)
           ?? models.find((entry) => isModel(entry) && canonicalModelKey(entry.id) === modelKey)
-          ?? dataEntry
       if (!model) {
         res.writeHead(404, responseHeaders)
         res.end(JSON.stringify({
@@ -4518,7 +4516,9 @@ export class BuyerProxy {
       return
     }
 
-    const data = typeFilter === 'all' ? models : models.filter((entry) => entry.type === typeFilter)
+    // Data services are listed only when asked for (`?type=data`): a client that reads every entry
+    // as a model (the console's network catalog among them) would offer one as a text model.
+    const data = typeFilter === 'all' ? models.filter((entry) => entry.type !== 'data') : models.filter((entry) => entry.type === typeFilter)
     log(`GET /v1/models answered locally: ${data.length} models across ${peers.length} peers${typeFilter ? ` (type=${typeFilter})` : ''}`)
     res.writeHead(200, responseHeaders)
     res.end(JSON.stringify({ object: 'list', data }))
