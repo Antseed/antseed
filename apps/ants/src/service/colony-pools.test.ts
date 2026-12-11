@@ -537,6 +537,46 @@ describe('colony pool rewards', () => {
     await expect(claimColonyPool(ctx, { pool, usdc: false, ants: true }, report)).rejects.toThrow(/pendingAnts unavailable/);
   });
 
+  it('keeps the USDC shown and claimable when the registry\'s emissions stack cannot be read', async () => {
+    const { ctx } = fixture();
+    (ctx as unknown as { stack: () => Promise<unknown> }).stack = async () => { throw new Error('emissions() reverted'); };
+    const [view] = (await colonyPools(ctx)).pools;
+    expect(view).toMatchObject({ address: pool, usdcOwed: '2500', antsOwed: '0', antsEpochs: [], pulls: [], antsError: expect.stringMatching(/emissions\(\) reverted/) });
+    expect(view).not.toHaveProperty('error');
+    await expect(claimColonyPool(ctx, { pool, usdc: true, ants: false }, report)).resolves.toEqual({ hashes: ['usdc-hash'] });
+  });
+
+  it('refuses a pool whose epochs and linked Macs together take too many reads, before building any read list', async () => {
+    const { ctx, client } = fixture();
+    // Each count is within its own limit: a clock of 5,000 epochs and four linked Macs paying this wallet.
+    (ctx as unknown as { stack: () => Promise<unknown> }).stack = async () => ({ currentEpoch: 5_000, registryPointers: { emissions, staking: '0x' } });
+    const macs = ['0x00000000000000000000000000000000000000c1', '0x00000000000000000000000000000000000000c2', '0x00000000000000000000000000000000000000c3', '0x00000000000000000000000000000000000000c4'];
+    for (const mac of macs) await ctx.rememberColonyPoolWorker(pool, mac);
+    client.payout = wallet.address;
+    const [view] = (await colonyPools(ctx)).pools;
+    expect(view).toMatchObject({ address: pool, usdcOwed: '2500', antsEpochs: [], pulls: [], antsError: expect.stringMatching(/60000 reads/) });
+    expect(view).not.toHaveProperty('error');
+    expect(client.epochWeight).not.toHaveBeenCalled();
+    expect(multicall.calls).not.toContain('epochWeight');
+
+    // With two of the Macs paying another wallet, the same epochs fit.
+    client.payoutOf.mockImplementation(async (...args: unknown[]) => (macs.slice(2).includes(args[0] as string) ? operator : wallet.address));
+    const [fits] = (await colonyPools(ctx)).pools;
+    expect(fits).not.toHaveProperty('antsError');
+    expect(fits!.antsEpochs).toEqual(fromCurrent(4));
+  });
+
+  it('shares one read budget across every colony pool', async () => {
+    const second = '0x00000000000000000000000000000000000000ab';
+    const { ctx } = fixture([pool, second]);
+    // 7,000 epochs take 28,000 reads: one pool fits, both together don't.
+    (ctx as unknown as { stack: () => Promise<unknown> }).stack = async () => ({ currentEpoch: 7_000, registryPointers: { emissions, staking: '0x' } });
+    const { pools } = await colonyPools(ctx);
+    expect(pools.map((entry) => entry.usdcOwed)).toEqual(['2500', '2500']);
+    expect(pools.filter((entry) => entry.antsError?.match(/more than the \d+ left/))).toHaveLength(1);
+    expect(pools.filter((entry) => entry.antsError === undefined && entry.antsEpochs.length === 1)).toHaveLength(1);
+  });
+
   it('keeps showing valid pools when a remembered one cannot be read, and lets it be forgotten', async () => {
     const broken = '0x00000000000000000000000000000000000000cc';
     const { ctx, client } = fixture([pool]);
