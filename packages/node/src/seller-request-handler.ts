@@ -63,7 +63,7 @@ import { ANTSEED_STREAMING_RESPONSE_HEADER, VIDEO_DOWNLOAD_STREAM_HEADER, VIDEO_
 import { isServiceHealthFailing, preferHealthyUpstream, serviceHealthOf } from '@antseed/protocol/peer-metadata';
 import { hasJsonContentType, tryParseJsonObject } from './utils/json-codec.js';
 import type { UnitBillingContext, UnitBillingModelV1, UnitBillingUsage, UnitBillingUsageReportV1 } from './types/billing.js';
-import { captureUnitBillingContext, computeFinalUnitBilling, estimateUnitRequestCost, isFreeUnitBillingModel, type BillingRequestFacts } from './billing/unit.js';
+import { captureUnitBillingContext, computeFinalUnitBilling, estimateUnitRequestCost, isFreeServicePricing, isZeroTokenPricing, type BillingRequestFacts } from './billing/unit.js';
 import { dataServiceRoute, markDataProviderResponse, withDataService, nativeVideoAcceptance, nativeVideoDelivered, nativeVideoRoute, requestService, type NativeVideoRoute } from '@antseed/api-adapter';
 import type { PendingResourceCharge, ResourceOwnershipStore } from './resources/resource-ownership-store.js';
 import type { ServiceApiProtocol } from './types/service-api.js';
@@ -177,12 +177,6 @@ function canonicalJson(value: unknown): string {
 }
 
 const FREE_TOKEN_PRICING: ProviderTokenPricing = { inputUsdPerMillion: 0, outputUsdPerMillion: 0 };
-
-function isZeroTokenPricing(pricing: ProviderTokenPricing): boolean {
-  return pricing.inputUsdPerMillion === 0
-    && pricing.outputUsdPerMillion === 0
-    && (pricing.cachedInputUsdPerMillion == null || pricing.cachedInputUsdPerMillion === 0);
-}
 
 /**
  * Set a header the seller controls. Header names are case-insensitive, so any
@@ -566,11 +560,8 @@ export class SellerRequestHandler {
       const videoRoute = nativeVideoRoute(request);
       if (videoRoute && this._handleVideoPrecheck(mux, request, videoRoute, buyerPeerId, unitBillingModel)) return;
       const isVideoRetrieve = videoRoute?.action === 'retrieve';
-      // A data operation never charges tokens: its billing model (required above) alone says
-      // whether it is free, whatever the provider's token prices.
-      const isFreeService = isVideoRetrieve || (dataRoute && unitBillingModel
-        ? isFreeUnitBillingModel(unitBillingModel)
-        : isZeroTokenPricing(requestPricing) && (!unitBillingModel || isFreeUnitBillingModel(unitBillingModel)));
+      // A data operation's billing model is required above; the buyer applies the same rule.
+      const isFreeService = isVideoRetrieve || isFreeServicePricing(requestPricing, unitBillingModel, dataRoute !== null);
       // A video retrieve is paid by its job's create, never by the free tier:
       // status polls and downloads must not use up or report free usage.
       const isFreeTierRequest = isFreeService && !isVideoRetrieve;

@@ -4,6 +4,7 @@ import {
   captureUnitBillingContext,
   computeFinalUnitBilling,
   estimateUnitRequestCost,
+  isFreeServicePricing,
   isUnitBilledProtocol,
   validateUnitBillingModelForProtocolV1,
 } from './unit-billing.js';
@@ -67,5 +68,26 @@ describe('data billing', () => {
     expect(computeFinalUnitBilling(perCall, call.context, answer(502), call.requestFacts).costUsdc).toBe(0n);
     expect(computeFinalUnitBilling(perCall, call.context, answer(402, json({ x402Version: 2, accepts: [] })), call.requestFacts).costUsdc).toBe(0n);
     expect(computeFinalUnitBilling(perCall, call.context, answer(200, new Uint8Array()), call.requestFacts).costUsdc).toBe(0n);
+  });
+});
+
+describe('isFreeServicePricing', () => {
+  const zero = { inputUsdPerMillion: 0, outputUsdPerMillion: 0 };
+  const priced = { inputUsdPerMillion: 1, outputUsdPerMillion: 2 };
+  const freeCall: UnitBillingModelV1 = { version: 1, components: [{ unit: 'completed_requests', priceUsd: 0 }] };
+
+  it('prices a data operation by its billing model alone, whatever its token prices', () => {
+    expect(isFreeServicePricing(zero, perCall, true)).toBe(false);
+    expect(isFreeServicePricing(priced, freeCall, true)).toBe(true);
+  });
+
+  it('holds any other service to its token prices and its billing model', () => {
+    expect(isFreeServicePricing(zero, undefined, false)).toBe(true);
+    expect(isFreeServicePricing(zero, perCall, false)).toBe(false);
+    expect(isFreeServicePricing(priced, freeCall, false)).toBe(false);
+    expect(isFreeServicePricing({ ...zero, cachedInputUsdPerMillion: 0.5 }, undefined, false)).toBe(false);
+    // No prices at all is not free.
+    expect(isFreeServicePricing(undefined, undefined, false)).toBe(false);
+    expect(isFreeServicePricing(undefined, freeCall, true)).toBe(true);
   });
 });
