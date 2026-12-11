@@ -2082,6 +2082,12 @@ export class BuyerPaymentManager {
         const sellerFreshExplicit = payload.freshInputTokens != null
           ? BigInt(payload.freshInputTokens)
           : null;
+        // A data call is priced per completed request only: tokens are never part of its charge,
+        // so every token field it reports is zero (a sum could cancel opposite signs out).
+        if (requestBilling?.requestFacts?.kind === 'data'
+          && [reportedInputTokens, reportedCachedInputTokens, reportedOutputTokens, sellerFreshExplicit ?? 0n].some((count) => count !== 0n)) {
+          throw new Error('A data call claims token usage');
+        }
         const freshIn = sellerFreshExplicit ?? (reportedCachedInputTokens > 0n
           ? BigInt(Math.max(0, Number(reportedInputTokens) - Number(reportedCachedInputTokens)))
           : reportedInputTokens);
@@ -2089,10 +2095,6 @@ export class BuyerPaymentManager {
         const tokenEstimate = pricing
           ? computeCostUsdc(Number(freshIn), Number(reportedOutputTokens), pricing, Number(reportedCachedInputTokens))
           : 0n;
-        if (requestBilling?.requestFacts?.kind === 'data' && tokenEstimate + reportedInputTokens + reportedCachedInputTokens + reportedOutputTokens > 0n) {
-          // A data call is priced per completed request only; tokens are never part of its charge.
-          throw new Error('A data call claims token usage');
-        }
         let acceptedUnitCost = 0n;
         if (!requestBilling || !unitBillingModel) {
           if (sellerTotalCost > 0n) {
