@@ -72,8 +72,6 @@ const plugin: AntseedProviderPlugin = {
     { key: 'COLONY_POOL_MDM_DEVICES', label: 'MDM Devices', type: 'string', required: false, description: 'Each enrolled Mac bound to the worker that runs on it, as UDID=0xworker,… (required with the MDM: Apple attests the Mac, not the worker)' },
     { key: 'COLONY_POOL_MDM_WEBHOOK_PATH', label: 'MDM Webhook Path', type: 'secret', required: false, description: 'Secret path for that webhook URL, at least 16 random characters (required with the MDM)' },
     { key: 'COLONY_POOL_REQUIRE_DEVICE_ATTESTATION', label: 'Require Apple Attestation', type: 'boolean', required: false, default: false, description: 'Only route to workers whose bound Mac Apple attests through your MDM (SIP on, full Secure Boot, serial matches). It proves the Mac\'s state, not that the worker\'s keys are on it: that rests on COLONY_POOL_MDM_DEVICES' },
-    // Retired: listed only so the CLI forwards it from the environment and the pool refuses to start with it.
-    { key: 'COLONY_POOL_REQUIRE_ATTESTATION', label: 'Require Attestation (retired)', type: 'boolean', required: false, description: 'Retired: the pool refuses to start while it is set. Use COLONY_POOL_REQUIRE_DEVICE_ATTESTATION' },
     { key: 'COLONY_POOL_VERIFY_ON_JOIN', label: 'Verify On Join', type: 'boolean', required: false, default: true, description: 'Send each newly offered model a short test completion before routing buyers to it' },
     { key: 'COLONY_POOL_LEDGER_PATH', label: 'Ledger Path', type: 'string', required: false, description: 'SQLite file for worker earnings (defaults to <data dir>/colony-pool.db)' },
     { key: 'ANTSEED_INPUT_USD_PER_MILLION', label: 'Input Price', type: 'number', required: false, default: 0, description: 'Input price in USD per 1M tokens (a pool cannot sell a service for free)' },
@@ -116,11 +114,6 @@ const plugin: AntseedProviderPlugin = {
     const keyPath = config['COLONY_POOL_TLS_KEY'];
     if (Boolean(certPath) !== Boolean(keyPath)) throw new Error('Set both COLONY_POOL_TLS_CERT and COLONY_POOL_TLS_KEY, or neither');
     const allowedWorkers = parseList(config['COLONY_POOL_ALLOWED_WORKERS']).map((address) => address.toLowerCase());
-    // Any value but off: a pool started without the restriction it asked for is worse than one that doesn't start.
-    const retiredAttestation = config['COLONY_POOL_REQUIRE_ATTESTATION']?.trim().toLowerCase();
-    if (retiredAttestation && retiredAttestation !== 'false' && retiredAttestation !== '0') {
-      throw new Error('COLONY_POOL_REQUIRE_ATTESTATION is no longer supported: a worker\'s hardening report is signed with a key the worker chooses, so a pool can\'t enforce it. Require Apple\'s attestation through your MDM instead (COLONY_POOL_MDM_URL and COLONY_POOL_REQUIRE_DEVICE_ATTESTATION)');
-    }
     const attestedTeams = parseList(config['COLONY_POOL_ATTESTED_TEAMS']);
     const models = parseModels(config['COLONY_POOL_MODELS'], catalog);
     const workerPriority = parseWorkerPriority(config['COLONY_POOL_WORKER_PRIORITY']);

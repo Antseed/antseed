@@ -862,8 +862,7 @@ cannot forge an attestation or move one to another worker.
 The attestation key is one the worker certifies itself, so hardening is the
 worker's own report: pools and buyers show it as a label and never require
 it. `COLONY_POOL_ATTESTED_TEAMS` limits which Apple Developer teams earn the
-label, and a pool started with `COLONY_POOL_REQUIRE_ATTESTATION` refuses to
-start. The enforceable check is Apple's attestation of the Mac the operator
+label. The enforceable check is Apple's attestation of the Mac the operator
 bound to the worker, through the operator's MDM (`COLONY_POOL_MDM_URL` with
 `COLONY_POOL_REQUIRE_DEVICE_ATTESTATION`; buyers:
 `requireAppleVerifiedWorkers`).
