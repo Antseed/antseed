@@ -27,9 +27,10 @@ name: Release Antseed Colony
 # Secrets (shared with release-desktop.yml): MAC_CSC_LINK, MAC_CSC_KEY_PASSWORD,
 # APPLE_API_KEY_P8, APPLE_API_KEY_ID, APPLE_API_ISSUER.
 # Updates: SPARKLE_ED_PRIVATE_KEY (base64 ed25519 key whose public half is SPARKLE_PUBLIC_KEY in
-# apps/mac-worker/scripts/build-app.sh). Every release signs its DMG with it and refreshes the
-# `colony-latest` release, unless a newer version is already published: appcast.xml (the app's update feed)
-# and Antseed-Colony.dmg (a fixed download link for the website).
+# apps/mac-worker/scripts/build-app.sh). Every release signs its DMG with it, keeps that appcast.xml on
+# its own release, and refreshes the `colony-latest` release to the newest published release (its own, or a
+# newer one's files): appcast.xml (the app's update feed) and Antseed-Colony.dmg (a fixed download link for
+# the website).
 # A published colony-v<version> DMG is never replaced: the appcast that signs it may already be live, so a
 # rerun republishes only byte-identical files (a rerun of the failed jobs reuses the run's artifacts), and a
 # rebuild of the same version fails at publish. Bump apps/mac-worker/VERSION to ship different bytes.
@@ -382,6 +383,7 @@ jobs:
           GH_REPO: ${{ github.repository }}
           VERSION: ${{ needs.version.outputs.version }}
           DMG_SHA256: ${{ needs.sign.outputs.dmg_sha256 }}
+          APPCAST_SHA256: ${{ needs.sign.outputs.appcast_sha256 }}
         run: |
           set -euo pipefail
           tag="colony-v${VERSION}"
@@ -425,6 +427,11 @@ jobs:
             cat "$RUNNER_TEMP/release.err" >&2
             exit 1
           fi
+          # The release keeps the appcast that signs its DMG, so any later refresh of colony-latest can publish
+          # this release's feed. One already there signs the same DMG bytes (checked above), so it stays.
+          shasum -a 256 -c <<<"${APPCAST_SHA256}  build/appcast.xml"
+          assets=$(gh api "repos/${GH_REPO}/releases/tags/${tag}" --jq '.assets[].name')
+          if ! grep -Fxq appcast.xml <<<"$assets"; then gh release upload "$tag" build/appcast.xml; fi
           # A tag pushed while this ran would have taken the DMG instead: stop before colony-latest points at it.
           commit=$(tag_commit)
           if [ "$commit" != "$GITHUB_SHA" ]; then
@@ -439,8 +446,9 @@ jobs:
     timeout-minutes: 15
     permissions:
       contents: write
-    # One run at a time across every tag, and never an older release over a newer one: installed apps
-    # update from this appcast.
+    # One run at a time across every tag. GitHub keeps at most one pending run per group, and a run queued
+    # later replaces it, so a newer release's refresh can be dropped for an older one: each run therefore
+    # publishes the newest published release's feed, not only its own. Installed apps update from it.
     concurrency:
       group: release-colony-latest
       cancel-in-progress: false
@@ -450,7 +458,7 @@ jobs:
           name: antseed-colony-${{ needs.version.outputs.version }}
           path: build
 
-      - name: Refresh colony-latest unless it already has a newer release
+      - name: Refresh colony-latest to the newest published release
         env:
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
@@ -467,44 +475,80 @@ jobs:
           # upload can leave that release without one. Any failure to list the releases stops here.
           releases=$(gh api --paginate "repos/${GH_REPO}/releases?per_page=100" \
             --jq '.[] | select(.draft | not) | select(.tag_name | startswith("colony-v")) | .tag_name + " " + ([.assets[].name] | join(","))')
-          current=0
+          newest=0
+          newest_version=""
+          newest_has_appcast=false
           while read -r tag assets; do
             v=${tag#colony-v}
             if ! [[ "$v" =~ ^([0-9]+)\.([0-9]{1,3})\.([0-9]{1,3})$ ]]; then continue; fi
             if [[ ",${assets}," != *",Antseed-Colony-${v}.dmg,"* ]]; then continue; fi
             build=$((10#${BASH_REMATCH[1]} * 1000000 + 10#${BASH_REMATCH[2]} * 1000 + 10#${BASH_REMATCH[3]}))
-            if [ "$build" -gt "$current" ]; then current=$build; fi
+            if [ "$build" -gt "$newest" ]; then
+              newest=$build
+              newest_version=$v
+              newest_has_appcast=false
+              if [[ ",${assets}," == *",appcast.xml,"* ]]; then newest_has_appcast=true; fi
+            fi
           done <<<"$releases"
-          if [ "$current" -lt "$BUILD_NUMBER" ]; then
+          if [ "$newest" -lt "$BUILD_NUMBER" ]; then
             echo "colony-v${VERSION} is not among the published releases yet; not refreshing colony-latest" >&2
             exit 1
+          fi
+          # The files to publish: this run's when it is the newest release, else the newest release's own.
+          mkdir -p build/latest
+          if [ "$newest" -eq "$BUILD_NUMBER" ]; then
+            cp build/appcast.xml build/latest/appcast.xml
+            cp "build/Antseed-Colony-${VERSION}.dmg" build/latest/Antseed-Colony.dmg
+          elif [ "$newest_has_appcast" = true ]; then
+            src="colony-v${newest_version}"
+            dmg="build/newest/Antseed-Colony-${newest_version}.dmg"
+            gh release download "$src" --pattern appcast.xml --pattern "Antseed-Colony-${newest_version}.dmg" --dir build/newest
+            # Its appcast must describe that release's DMG: its build, its download link and its exact length.
+            size=$(wc -c <"$dmg" | tr -d ' ')
+            if ! grep -Fq "<sparkle:version>${newest}</sparkle:version>" build/newest/appcast.xml \
+              || ! grep -Fq "/releases/download/${src}/Antseed-Colony-${newest_version}.dmg\"" build/newest/appcast.xml \
+              || ! grep -Fq "length=\"${size}\"" build/newest/appcast.xml; then
+              echo "${src}'s appcast.xml does not describe its DMG; not refreshing colony-latest" >&2
+              exit 1
+            fi
+            cp build/newest/appcast.xml build/latest/appcast.xml
+            cp "$dmg" build/latest/Antseed-Colony.dmg
+            echo "${src} (build ${newest}) is newer than ${VERSION}; publishing its feed instead"
+          else
+            # Its publish uploads the appcast after the DMG and before its own refresh runs.
+            echo "colony-v${newest_version} (build ${newest}) has no appcast.xml yet; leaving colony-latest to its refresh (rerun its failed jobs if its publish failed)"
+            exit 0
           fi
           # The live feed may name a build no release lists (one published by hand): that counts too. Only a
           # missing colony-latest release is a first publish; any other failure to read it stops here.
           exists=false
+          complete=false
+          live=0
           if assets=$(gh api "repos/${GH_REPO}/releases/tags/colony-latest" --jq '.assets[].name' 2>"$RUNNER_TEMP/latest.err"); then
             exists=true
             if grep -Fxq appcast.xml <<<"$assets"; then
               gh release download colony-latest --pattern appcast.xml --dir build/current
               live=$(sed -nE 's|.*<sparkle:version>([0-9]+)</sparkle:version>.*|\1|p' build/current/appcast.xml | head -n1)
               if [ -z "$live" ]; then echo "colony-latest's appcast.xml has no build number; not replacing it" >&2; exit 1; fi
-              if [ "$live" -gt "$current" ]; then current=$live; fi
+              if grep -Fxq Antseed-Colony.dmg <<<"$assets"; then complete=true; fi
             else
-              echo "colony-latest has no appcast.xml (an interrupted upload?); the newest published release is build ${current}"
+              echo "colony-latest has no appcast.xml (an interrupted upload?); the newest published release is build ${newest}"
             fi
           elif ! grep -q 'HTTP 404' "$RUNNER_TEMP/latest.err"; then
             cat "$RUNNER_TEMP/latest.err" >&2
             exit 1
           fi
-          # The same version again may republish (publish has checked its DMG is the published one); an older one may not.
-          if [ "$BUILD_NUMBER" -lt "$current" ]; then
-            echo "build ${current} is already published; not replacing colony-latest with ${VERSION} (build ${BUILD_NUMBER})"
+          if [ "$live" -gt "$newest" ]; then
+            echo "build ${live} is already live; not replacing colony-latest with build ${newest}"
+            exit 0
+          fi
+          # The same build again is republished by its own run (which may repair an interrupted upload), or
+          # by any run when colony-latest is missing a file.
+          if [ "$live" -eq "$newest" ] && [ "$newest" -ne "$BUILD_NUMBER" ] && [ "$complete" = true ]; then
+            echo "build ${newest} is already live"
             exit 0
           fi
           # The fixed links: the update feed installed apps check, and the website's download.
-          mkdir -p build/latest
-          cp build/appcast.xml build/latest/appcast.xml
-          cp "build/Antseed-Colony-${VERSION}.dmg" build/latest/Antseed-Colony.dmg
           if [ "$exists" = false ]; then
             gh release create colony-latest --target "$GITHUB_SHA" --title "Antseed Colony (latest)" --prerelease --latest=false \
               --notes "Always the newest Antseed Colony: Antseed-Colony.dmg, and appcast.xml, the feed installed apps update from."
