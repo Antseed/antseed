@@ -13,14 +13,6 @@ describe('isSpeechModelId', () => {
   });
 });
 
-describe('isImageModelId: flux-3', () => {
-  it('matches the flux-3 image model but not the flux-3 video models', () => {
-    expect(isImageModelId('flux-3-image')).toBe(true);
-    expect(isImageModelId('flux-3-image-to-video')).toBe(false);
-    expect(isImageModelId('flux-3-text-to-video')).toBe(false);
-  });
-});
-
 describe('parseServiceCapabilitiesJson speech', () => {
   it('keeps and validates speech options', () => {
     expect(parseServiceCapabilitiesJson(JSON.stringify({ 'tts-kokoro': { speech: { voices: ['af_sky'], customVoices: false } } })))
@@ -75,6 +67,8 @@ describe('isImageModelId', () => {
     'my-flux-2-pro-wrapper',
     'minimax-h3-image-to-video',
     'kling-v4-text-to-video',
+    'flux-3-image-to-video',
+    'flux-3-text-to-video',
     'flux-3-1-image-to-video',
     'flux-3-1-fast-text-to-video',
     'muse-spark-open',
