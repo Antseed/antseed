@@ -3176,6 +3176,20 @@ describe('data service seller payments', () => {
     }
   });
 
+  it('never runs a call named to one provider on another', async () => {
+    const harness = setup();
+    const named = (provider: string) => harness.send(provider, {
+      headers: { 'content-type': 'application/json', 'x-antseed-provider': provider },
+    });
+    const stale = await named('gone');
+    expect(stale.statusCode).toBe(400);
+    expect(JSON.parse(new TextDecoder().decode(stale.body)).error.code).toBe('model_not_found');
+    expect(harness.provider.handleRequest).not.toHaveBeenCalled();
+    expect(harness.paymentMux.sendPaymentRequired).not.toHaveBeenCalled();
+    expect((await named('api402')).statusCode).toBe(200);
+    expect(harness.provider.handleRequest).toHaveBeenCalledOnce();
+  });
+
   it('lets the provider refuse an operation it does not serve, before any payment step', async () => {
     const harness = setup({ hasSession: () => false });
     harness.provider.checkRequest = vi.fn(request => request.path.startsWith('/v1/data/flights/search')
