@@ -27,9 +27,9 @@ function isUnambiguousDataSegment(segment: string): boolean {
   if (!DATA_PATH_SEGMENT.test(segment)) return false;
   let value = segment;
   for (let round = 0; round <= DATA_PATH_DECODE_ROUNDS; round += 1) {
-    // A dot segment resolves; a slash or backslash splits the segment; a control character
-    // (a NUL among them) cuts it short in some servers.
-    if (value === '.' || value === '..' || /[/\\\u0000-\u001f\u007f]/.test(value)) return false;
+    // A dot segment resolves; a slash or backslash splits the segment; a `;` starts path
+    // parameters some routers strip; a control character (a NUL among them) cuts it short in some servers.
+    if (value === '.' || value === '..' || /[/\\;\u0000-\u001f\u007f]/.test(value)) return false;
     const next = percentDecoded(value);
     if (next === value) return true;
     value = next;
@@ -42,7 +42,7 @@ function isUnambiguousDataSegment(segment: string): boolean {
  * API's own, so encoded parameters (`/airports/New%20York`) and a trailing slash
  * (`/search/`) are passed on as sent. What could reach a different operation than the one billed
  * is refused: a dot segment, an encoded slash, backslash or dot segment (also encoded twice), a
- * control character, a malformed escape, a `;` and an empty segment anywhere but at the end.
+ * control character, a malformed escape, a `;` (also encoded) and an empty segment anywhere but at the end.
  * The query string is not part of the path.
  */
 export function isUnambiguousDataRequestPath(path: string): boolean {
