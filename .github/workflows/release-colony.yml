@@ -429,9 +429,26 @@ jobs:
             exit 1
           fi
           notes="Antseed Colony ${VERSION}: serve a colony pool's encrypted requests on a local model and earn from them. Apple silicon, macOS 14 or later. Signed with Developer ID and notarized. Guide: https://antseed.com/docs/local-ai/mac"
+          # The release's assets as "name state id" lines. Only an "uploaded" asset is published: a failed
+          # upload can leave one under its name in another state, with none or part of its bytes.
+          release_assets() {
+            gh api "repos/${GH_REPO}/releases/tags/${tag}" --jq '.assets[] | .name + " " + .state + " " + (.id | tostring)'
+          }
+          # "state id" of the asset named $1 in $assets, or nothing.
+          asset_of() { awk -v n="$1" '$1 == n { print $2 " " $3 }' <<<"$assets"; }
+          # Uploads a file the release has no uploaded asset for, deleting an incomplete one under its name first.
+          upload_again() {
+            local file=$1 state asset_id
+            read -r state asset_id <<<"$(asset_of "$(basename "$file")")"
+            if [ -n "${asset_id:-}" ]; then
+              echo "$tag has an incomplete $(basename "$file") (${state}); uploading it again"
+              gh api -X DELETE "repos/${GH_REPO}/releases/assets/${asset_id}"
+            fi
+            gh release upload "$tag" "$file"
+          }
           # Never replace a published DMG: installed apps may already hold the appcast signature of its bytes.
-          if assets=$(gh api "repos/${GH_REPO}/releases/tags/${tag}" --jq '.assets[].name' 2>"$RUNNER_TEMP/release.err"); then
-            if grep -Fxq "$name" <<<"$assets"; then
+          if assets=$(release_assets 2>"$RUNNER_TEMP/release.err"); then
+            if [ "$(asset_of "$name" | cut -d' ' -f1)" = uploaded ]; then
               gh release download "$tag" --pattern "$name" --dir build/published
               if ! shasum -a 256 -c <<<"${DMG_SHA256}  build/published/$name"; then
                 echo "$tag already has a different $name; bump apps/mac-worker/VERSION to release new bytes" >&2
@@ -439,7 +456,7 @@ jobs:
               fi
               echo "$tag already has this $name"
             else
-              gh release upload "$tag" "$dmg"
+              upload_again "$dmg"
             fi
           elif grep -q 'HTTP 404' "$RUNNER_TEMP/release.err"; then
             gh release create "$tag" "$dmg" --target "$GITHUB_SHA" --title "Antseed Colony ${VERSION}" --notes "$notes" --latest=false
@@ -447,11 +464,16 @@ jobs:
             cat "$RUNNER_TEMP/release.err" >&2
             exit 1
           fi
+          assets=$(release_assets)
+          if [ "$(asset_of "$name" | cut -d' ' -f1)" != uploaded ]; then
+            echo "$tag's $name did not finish uploading; rerun this job to upload it again" >&2
+            exit 1
+          fi
           # The release keeps the appcast that signs its DMG, so any later refresh of colony-latest can publish
-          # this release's feed. One already there signs the same DMG bytes (checked above), so it stays.
+          # this release's feed. An uploaded one already there signs the same DMG bytes (checked above), so it
+          # stays; an incomplete one is uploaded again.
           shasum -a 256 -c <<<"${APPCAST_SHA256}  build/appcast.xml"
-          assets=$(gh api "repos/${GH_REPO}/releases/tags/${tag}" --jq '.assets[].name')
-          if ! grep -Fxq appcast.xml <<<"$assets"; then gh release upload "$tag" build/appcast.xml; fi
+          if [ "$(asset_of appcast.xml | cut -d' ' -f1)" != uploaded ]; then upload_again build/appcast.xml; fi
           # A tag pushed while this ran would have taken the DMG instead: stop before colony-latest points at it.
           commit=$(tag_commit)
           if [ "$commit" != "$GITHUB_SHA" ]; then
@@ -493,8 +515,9 @@ jobs:
           # The high-water mark: the newest colony-v release whose DMG is published (this run's is one, as
           # publish ran first). colony-latest's own appcast can't be the only record: an interrupted --clobber
           # upload can leave that release without one. Any failure to list the releases stops here.
+          # Only uploaded assets count: a failed upload can leave a named asset without its bytes.
           releases=$(gh api --paginate "repos/${GH_REPO}/releases?per_page=100" \
-            --jq '.[] | select(.draft | not) | select(.tag_name | startswith("colony-v")) | .tag_name + " " + ([.assets[].name] | join(","))')
+            --jq '.[] | select(.draft | not) | select(.tag_name | startswith("colony-v")) | .tag_name + " " + ([.assets[] | select(.state == "uploaded") | .name] | join(","))')
           newest=0
           newest_version=""
           newest_has_appcast=false
@@ -544,7 +567,8 @@ jobs:
           exists=false
           complete=false
           live=0
-          if assets=$(gh api "repos/${GH_REPO}/releases/tags/colony-latest" --jq '.assets[].name' 2>"$RUNNER_TEMP/latest.err"); then
+          # Its uploaded assets only: an incomplete one is replaced by the --clobber upload below.
+          if assets=$(gh api "repos/${GH_REPO}/releases/tags/colony-latest" --jq '.assets[] | select(.state == "uploaded") | .name' 2>"$RUNNER_TEMP/latest.err"); then
             exists=true
             if grep -Fxq appcast.xml <<<"$assets"; then
               gh release download colony-latest --pattern appcast.xml --dir build/current
