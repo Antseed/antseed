@@ -3923,6 +3923,29 @@ test('a data POST answered 429 by the provider is returned, not sent again to an
   assert.deepEqual(attempts, [first.peerId])
 })
 
+test("a data API's error returned without a retry keeps its encoding and range", async () => {
+  // A 503 sends a read on to another seller; a POST, which may have run, is returned as the API sent it.
+  const first = makeDataPeer('a', 95)
+  const second = makeDataPeer('b', 80)
+  const proxy = makeBuyerProxyWithPeers([first, second], [first, second], permissiveRouter())
+  const attempts: string[] = []
+  ;(proxy as any)._node.sendRequest = async (peer: PeerInfo, request: { requestId: string }) => {
+    attempts.push(peer.peerId)
+    return {
+      requestId: request.requestId, statusCode: 503,
+      headers: { 'content-type': 'application/json', 'content-encoding': 'zstd', 'content-range': 'bytes 0-3/10', 'x-antseed-data-response': 'provider' },
+      body: Buffer.from([0x28, 0xb5, 0x2f, 0xfd]),
+    }
+  }
+
+  const res = await invokeProxy(proxy, makeProxyRequest({ path: '/v1/data/flights/book', body: { flight: 'LY1' } }))
+
+  assert.equal(res.statusCode, 503)
+  assert.deepEqual(attempts, [first.peerId])
+  assert.equal(res.headers['content-encoding'], 'zstd')
+  assert.equal(res.headers['content-range'], 'bytes 0-3/10')
+})
+
 test('a data GET whose answer looks like an empty chat answer is a delivered answer, sent once', async () => {
   const first = makeDataPeer('a', 95)
   const second = makeDataPeer('b', 80)
