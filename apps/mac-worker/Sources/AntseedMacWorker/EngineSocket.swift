@@ -25,9 +25,7 @@ struct EngineSocket: Sendable {
     func send(_ method: String, _ target: String, body: Data? = nil) async throws -> Reply {
         let connection = try Connection(path: path, timeout: timeout)
         do {
-            guard connection.peerPID() == enginePID else {
-                throw SocketError.failed("Another process is listening on the engine's socket")
-            }
+            try await waitForEngine(on: connection)
             if let requirement {
                 // The audit token names this exact process, which a reused PID can't fake.
                 guard let token = connection.peerAuditToken(), token.val.5 == UInt32(bitPattern: enginePID),
@@ -47,6 +45,23 @@ struct EngineSocket: Sendable {
         } catch {
             connection.close()
             throw error
+        }
+    }
+
+    /// Wait until the engine took `connection`. The app listens on the socket and hands the engine
+    /// its descriptor, so until the engine accepts a connection the kernel names this app as its other
+    /// end; then the engine. Any other process there is refused at once, and an engine that doesn't
+    /// accept within `timeout` is given up on. Ends when the task is cancelled.
+    private func waitForEngine(on connection: Connection) async throws {
+        let deadline = ContinuousClock.now + .seconds(timeout)
+        var pause = Duration.milliseconds(1)
+        while true {
+            let peer = connection.peerPID()
+            if peer == enginePID { return }
+            guard peer == getpid() else { throw SocketError.failed("Another process is listening on the engine's socket") }
+            guard ContinuousClock.now < deadline else { throw SocketError.failed("The engine did not accept the connection") }
+            try await Task.sleep(for: pause)
+            pause = min(pause * 2, .milliseconds(50))
         }
     }
 

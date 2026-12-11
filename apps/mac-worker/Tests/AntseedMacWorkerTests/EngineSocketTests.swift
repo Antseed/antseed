@@ -63,6 +63,60 @@ final class EngineSocketTests: XCTestCase {
         }
     }
 
+    /// A server in another process. By default it serves the socket the test listens on, passed as its
+    /// standard input as the app passes the engine its socket, and accepts only after `delay` seconds;
+    /// with `ownSocket` it listens on the path itself, as a process that took the engine's path would.
+    /// It answers each connection `200 OK` and writes what it received to `received`.
+    private final class ChildEngine {
+        let path: String
+        let received: String
+        let process = Process()
+
+        init(delay: Double = 0, ownSocket: Bool = false) throws {
+            path = try LocalModel.newSocketPath()
+            received = path + ".received"
+            let script = #"""
+            use strict; use Socket;
+            $SIG{PIPE} = "IGNORE";
+            my ($delay, $path, $received, $own) = @ARGV;
+            my $server;
+            if ($own) {
+                socket($server, PF_UNIX, SOCK_STREAM, 0) or die "socket: $!";
+                bind($server, pack_sockaddr_un($path)) or die "bind: $!";
+                listen($server, 8) or die "listen: $!";
+            } else {
+                open($server, "+<&=0") or die "fd 0: $!";
+            }
+            select(undef, undef, undef, $delay);
+            while (accept(my $client, $server)) {
+                my $head = "";
+                while (sysread($client, my $byte, 1)) { $head .= $byte; last if $head =~ /\r\n\r\n$/; }
+                open(my $out, ">", $received) or die; print $out $head; close $out;
+                print $client "HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok";
+                close $client;
+            }
+            """#
+            process.executableURL = URL(fileURLWithPath: "/usr/bin/perl")
+            process.arguments = ["-e", script, String(delay), path, received, ownSocket ? "1" : ""]
+            if ownSocket {
+                try process.run()
+                for _ in 0..<50 where !FileManager.default.fileExists(atPath: path) { Thread.sleep(forTimeInterval: 0.05) }
+            } else {
+                let listener = try LocalModel.listeningSocket(at: path)
+                defer { Darwin.close(listener) }
+                process.standardInput = FileHandle(fileDescriptor: listener, closeOnDealloc: false)
+                try process.run()
+            }
+        }
+
+        func finish() {
+            if process.isRunning { process.terminate() }
+            process.waitUntilExit()
+            unlink(path)
+            unlink(received)
+        }
+    }
+
     func testStreamsAChunkedReplyAsLinesAndSendsTheKey() async throws {
         let events = "data: {\"a\":1}\n\ndata: [DONE]\n\n"
         let split = events.index(events.startIndex, offsetBy: 9)
@@ -92,16 +146,53 @@ final class EngineSocketTests: XCTestCase {
     }
 
     func testRefusesASocketThatAnotherProcessListensOn() async throws {
-        let engine = try FakeEngine(reply: "HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n")
-        defer { engine.finish() }
+        let other = try ChildEngine(ownSocket: true)
+        defer { other.finish() }
+        let started = ContinuousClock.now
         do {
-            _ = try await EngineSocket(path: engine.path, enginePID: getpid() + 1, apiKey: "k").send("GET", "/v1/models")
+            _ = try await EngineSocket(path: other.path, enginePID: other.process.processIdentifier + 1, apiKey: "k").send("GET", "/v1/models")
             XCTFail("expected a refusal")
         } catch {
             XCTAssertEqual(error.localizedDescription, "Another process is listening on the engine's socket")
         }
-        engine.finish()
-        XCTAssertEqual(engine.request, "", "nothing, the key included, is sent to another process")
+        XCTAssertLessThan(ContinuousClock.now - started, .seconds(2), "refused at once, not waited on")
+        for _ in 0..<50 where !FileManager.default.fileExists(atPath: other.received) { try await Task.sleep(nanoseconds: 50_000_000) }
+        XCTAssertEqual(try String(contentsOfFile: other.received, encoding: .utf8), "", "nothing, the key included, is sent to another process")
+    }
+
+    /// The engine serves the socket the app listens on: until it accepts a connection, the kernel names
+    /// the app as the connection's other end. A request waits for it rather than refusing the engine.
+    func testWaitsForTheEngineToAcceptBeforeCheckingItsProcess() async throws {
+        let engine = try ChildEngine(delay: 0.6)
+        defer { engine.finish() }
+        let socket = EngineSocket(path: engine.path, enginePID: engine.process.processIdentifier, apiKey: "k", timeout: 5)
+        for _ in 0..<2 {
+            let reply = try await socket.send("GET", "/v1/models")
+            XCTAssertEqual(reply.status, 200)
+            let body = try await reply.data()
+            XCTAssertEqual(body, Data("ok".utf8))
+        }
+    }
+
+    func testGivesUpOnAnEngineThatNeverAccepts() async throws {
+        let engine = try ChildEngine(delay: 30)
+        defer { engine.finish() }
+        do {
+            _ = try await EngineSocket(path: engine.path, enginePID: engine.process.processIdentifier, timeout: 1).send("GET", "/v1/models")
+            XCTFail("expected it to give up")
+        } catch {
+            XCTAssertEqual(error.localizedDescription, "The engine did not accept the connection")
+        }
+        // Cancelling a request that waits for the engine ends it at once.
+        let waiting = Task { try await EngineSocket(path: engine.path, enginePID: engine.process.processIdentifier).send("GET", "/v1/models") }
+        try await Task.sleep(nanoseconds: 100_000_000)
+        let started = ContinuousClock.now
+        waiting.cancel()
+        do {
+            _ = try await waiting.value
+            XCTFail("a cancelled request must not finish")
+        } catch {}
+        XCTAssertLessThan(ContinuousClock.now - started, .seconds(2))
     }
 
     func testRefusesAnEngineThatIsNotSignedByThisTeam() async throws {
