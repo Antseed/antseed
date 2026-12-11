@@ -6,7 +6,9 @@
  *   → two workers serving a real local model through Ollama
  *   → buyer node: encrypted requests, buyer-signed per-worker attribution
  *   → each Mac owner links a payout wallet (the Mac's signed setPayout)
- *   → settlement through the pool → owners claim their USDC.
+ *   → settlement through the pool → owners claim their USDC
+ *   → a week later, the pool's ANTS for that (emissions contract, epoch) are
+ *     pulled and owners claim their share.
  *
  * Each component logs to its own file in DEMO_LOG_DIR (for side-by-side
  * viewing); the narration goes to stdout.
@@ -23,7 +25,7 @@ import { networkInterfaces, tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { setTimeout as sleep } from 'node:timers/promises';
 import { fileURLToPath } from 'node:url';
-import { AbiCoder, Contract, JsonRpcProvider, NonceManager, Wallet, ZeroAddress, formatUnits, getBytes, id, keccak256 } from 'ethers';
+import { AbiCoder, Contract, JsonRpcProvider, MaxUint256, NonceManager, Wallet, ZeroAddress, formatUnits, getBytes, id, keccak256 } from 'ethers';
 
 import { AntseedNode, ChannelsClient, loadOrCreateIdentity, toPeerId } from '@antseed/node';
 import { ColonyPoolClient, parseWorkerPayoutLink } from '@antseed/node/payments';
@@ -359,7 +361,8 @@ async function main() {
     'function workerCredit(bytes32,address) view returns (uint128 settled, uint128 credited)',
     'function heldUnattributed(bytes32) view returns (uint256 gross, uint256 net)',
     'function payoutOf(address) view returns (address)',
-    'event UsdcCredited(address indexed account, bytes32 indexed channelId, uint256 indexed epoch, uint256 amount)',
+    // The credit weighs in `epoch` of the emissions contract `emissions` (no epoch: MaxUint256).
+    'event UsdcCredited(address indexed account, bytes32 indexed channelId, uint256 indexed epoch, address emissions, uint256 amount)',
   ], deployer);
   await send(pool, 'setRemainderRecipient', operator);
   const settledOn = async (channelId) => (await pool.workerCredit(channelId, ZeroAddress)).settled;
@@ -753,7 +756,62 @@ async function main() {
     logTo(w.name, `${C.green}owner claimed ${usdc(after - before)} USDC from the pool contract${C.reset}`);
   }
 
-  console.log(`\n${C.bold}${C.green}✓ Done:${C.reset} encrypted requests, buyer-signed attribution, payout links, on-chain split, owner claims.`);
+  await step('A week on: pull the pool\'s ANTS for the epoch the credits weigh in, and owners claim their share');
+  // The pool keeps its ANTS ledger per (emissions contract, epoch): every credit names both.
+  const antsEpochs = [...new Map(credits.filter((e) => e.args.epoch !== MaxUint256).map((e) =>
+    [`${e.args.emissions.toLowerCase()}:${e.args.epoch}`, { emissions: e.args.emissions, epoch: Number(e.args.epoch) }])).values()];
+  if (antsEpochs.length === 0) throw new Error('no credit weighed in an emissions epoch');
+  for (const { emissions, epoch } of antsEpochs) {
+    for (const w of workers) {
+      const weight = await poolClient.epochWeight(emissions, epoch, w.payout);
+      logTo('chain', `epochWeight(${emissions.slice(0, 10)}…, ${epoch}, ${w.name}'s payout) = ${usdc(weight)}`);
+      if (paidWorkers.has(w.wallet.address.toLowerCase()) && weight === 0n) {
+        throw new Error(`${w.name}'s payout has no ANTS weight in epoch ${epoch} of ${emissions}, though buyers paid it`);
+      }
+    }
+  }
+  // Weights are final once the epoch ends: move the chain a week on (the emissions epoch is 7 days here).
+  await provider.send('evm_increaseTime', [7 * 24 * 3600 + 1]);
+  await provider.send('evm_mine', []);
+  // Anyone may pull; the deployer pays the gas here.
+  for (const { emissions, epoch } of antsEpochs) {
+    const hash = await poolClient.claimEpochEmissions(deployerWallet, emissions, [epoch]);
+    deployer.reset();
+    const pulled = await poolClient.epochAnts(emissions, epoch);
+    logTo('chain', `claimEpochEmissions(${emissions}, [${epoch}]) (tx ${hash.slice(0, 12)}…): ${formatUnits(pulled, 18)} ANTS for the workers`);
+    say(`epoch ${epoch} of emissions ${emissions.slice(0, 10)}…: ${C.green}${formatUnits(pulled, 18)} ANTS${C.reset} pulled into the pool for its workers`);
+    if (pulled === 0n) throw new Error(`the pool pulled no ANTS for epoch ${epoch} of ${emissions}`);
+  }
+  // ANTS transfers are still closed on this chain: the token's owner lets the pool pay them out.
+  const antsToken = new Contract(A.ants, ['function setTransferWhitelist(address,bool)', 'function balanceOf(address) view returns (uint256)'], deployer);
+  await send(antsToken, 'setTransferWhitelist', poolAddress, true);
+  for (const w of workers) {
+    if (!w.owner || w.external) {
+      for (const { emissions, epoch } of antsEpochs) {
+        const owed = await poolClient.pendingAnts(w.payout, emissions, [epoch]);
+        if (owed > 0n) say(`${w.name.padEnd(9)} ${formatUnits(owed, 18)} ANTS for ${w.payout}, whose owner claims them in Rewards`);
+      }
+      continue;
+    }
+    for (const { emissions, epoch } of antsEpochs) {
+      const owed = await poolClient.pendingAnts(w.owner.address, emissions, [epoch]);
+      if (owed === 0n) {
+        if (paidWorkers.has(w.wallet.address.toLowerCase())) throw new Error(`${w.name}'s owner has no ANTS to claim for epoch ${epoch}, though buyers paid that worker`);
+        continue;
+      }
+      const before = await antsToken.balanceOf(w.owner.address);
+      const hash = await poolClient.claimAnts(w.owner, emissions, [epoch]);
+      logTo('chain', `claimAnts(${emissions.slice(0, 10)}…, [${epoch}]) by ${w.name} owner (tx ${hash.slice(0, 12)}…)`);
+      const after = await antsToken.balanceOf(w.owner.address);
+      if (after - before !== owed || (await poolClient.pendingAnts(w.owner.address, emissions, [epoch])) !== 0n) {
+        throw new Error(`${w.name}'s owner claimed ${formatUnits(after - before, 18)} of the ${formatUnits(owed, 18)} ANTS the pool owed`);
+      }
+      say(`${w.name.padEnd(9)} owner wallet ANTS ${formatUnits(before, 18)} → ${C.green}${formatUnits(after, 18)}${C.reset}`);
+      logTo(w.name, `${C.green}owner claimed ${formatUnits(owed, 18)} ANTS from the pool contract${C.reset}`);
+    }
+  }
+
+  console.log(`\n${C.bold}${C.green}✓ Done:${C.reset} encrypted requests, buyer-signed attribution, payout links, on-chain split, owner USDC and ANTS claims.`);
   await pause(Number(process.env.DEMO_HOLD_MS ?? 3000));
 }
 
