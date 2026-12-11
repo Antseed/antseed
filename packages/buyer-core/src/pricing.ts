@@ -75,17 +75,26 @@ export function computeCostUsdc(
   return BigInt(costBaseUnits);
 }
 
+/** Token counts as `parseResponseUsage` reads them: the input count includes its cached tokens. */
+export interface UsageCounts {
+  inputTokens: bigint | number;
+  cachedInputTokens: bigint | number;
+  outputTokens: bigint | number;
+  /** The input beyond the cache hits; when absent, the input count less the cached one. */
+  freshInputTokens?: bigint | number;
+}
+
 /**
- * USDC cost of a usage report whose input count includes its cached tokens
- * (OpenAI-style prompt_tokens): what a buyer and a colony worker both price an
- * answer at, so they agree on what it owes.
+ * USDC cost of token usage as `parseResponseUsage` (`UsageTally`) reads it, cached input at the
+ * service's cached price: what a seller bills, what a buyer verifies and attributes, and what a colony
+ * worker records as owed, so all of them agree on what an answer costs. Those counts always have
+ * fresh = input − cached, so a worker's counts, which carry no fresh figure, price the same.
  */
-export function computeUsageCostUsdc(
-  usage: { inputTokens: bigint; cachedInputTokens: bigint; outputTokens: bigint },
-  pricing: ServicePricing,
-): bigint {
-  const fresh = usage.inputTokens > usage.cachedInputTokens ? usage.inputTokens - usage.cachedInputTokens : 0n;
-  return computeCostUsdc(Number(fresh), Number(usage.outputTokens), pricing, Number(usage.cachedInputTokens));
+export function computeUsageCostUsdc(usage: UsageCounts, pricing: ServicePricing): bigint {
+  const input = BigInt(usage.inputTokens);
+  const cached = BigInt(usage.cachedInputTokens);
+  const fresh = usage.freshInputTokens !== undefined ? BigInt(usage.freshInputTokens) : input > cached ? input - cached : 0n;
+  return computeCostUsdc(Number(fresh), Number(usage.outputTokens), pricing, Number(cached));
 }
 
 /**

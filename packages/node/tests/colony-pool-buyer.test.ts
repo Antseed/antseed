@@ -118,7 +118,7 @@ function deviceAttestation(kind: Device, subject: DeviceAttestationSubject, ca =
 }
 
 
-function fakePool(opts: { payments?: boolean; bpm?: Record<string, unknown>; failSigning?: boolean; now?: () => number; appleCa?: ReturnType<typeof createTestAppleCa>; deviceNotBefore?: Date; workers?: number; recipients?: number; certSeller?: string; unavailableOnce?: boolean; alwaysUnavailable?: boolean; tamper?: 'ciphertext' | 'usage' | 'seller-cost'; attest?: Attest | Attest[]; device?: Device; requireApple?: boolean; streamTamper?: 'no-end' | 'usage' | 'seller-cost' | 'not-sse' | 'padding' | 'start-body'; answerStatus?: number; relabelStatus?: number; certClock?: () => number; maxStreamBufferBytes?: number; failover?: boolean; forgeAnswer?: boolean; noHook?: boolean; assignFails?: boolean; reassignOnce?: boolean; reassign?: boolean; paymentRequiredOnce?: boolean; onPayment?: () => void; onAssign?: () => void; dropAttestation?: boolean; policy?: (workers: string[]) => { allowedWorkers?: string[]; allowedTeamIds?: string[] } } = {}) {
+function fakePool(opts: { payments?: boolean; bpm?: Record<string, unknown>; failSigning?: boolean; now?: () => number; appleCa?: ReturnType<typeof createTestAppleCa>; deviceNotBefore?: Date; workers?: number; recipients?: number; certSeller?: string; unavailableOnce?: boolean; alwaysUnavailable?: boolean; tamper?: 'ciphertext' | 'usage' | 'cache' | 'seller-cost'; usage?: Record<string, unknown>; attest?: Attest | Attest[]; device?: Device; requireApple?: boolean; streamTamper?: 'no-end' | 'usage' | 'cache' | 'seller-cost' | 'not-sse' | 'padding' | 'start-body'; answerStatus?: number; relabelStatus?: number; certClock?: () => number; maxStreamBufferBytes?: number; failover?: boolean; forgeAnswer?: boolean; noHook?: boolean; assignFails?: boolean; reassignOnce?: boolean; reassign?: boolean; paymentRequiredOnce?: boolean; onPayment?: () => void; onAssign?: () => void; dropAttestation?: boolean; policy?: (workers: string[]) => { allowedWorkers?: string[]; allowedTeamIds?: string[] } } = {}) {
   const workers = Array.from({ length: opts.workers ?? 1 }, () => ({ wallet: Wallet.createRandom(), key: generateWorkerEncryptionKey() }));
   let next = 0;
   let unavailable = opts.unavailableOnce === true;
@@ -198,7 +198,7 @@ function fakePool(opts: { payments?: boolean; bpm?: Record<string, unknown>; fai
       const opened = openRequest(req.body, worker.wallet.address, worker.key);
       expect(dec(opened.body)).toContain(PROMPT);
       const inner = JSON.parse(dec(opened.body)) as { stream?: boolean };
-      const usage = { prompt_tokens: 10, completion_tokens: 5 };
+      const usage = opts.usage ?? { prompt_tokens: 10, completion_tokens: 5 };
       if (inner.stream) {
         const contentType = opts.streamTamper === 'not-sse' ? 'application/json' : 'text/event-stream';
         // A start-frame body is outside the worker's sealed chunks: the pool's own bytes.
@@ -208,6 +208,8 @@ function fakePool(opts: { payments?: boolean; bpm?: Record<string, unknown>; fai
         const parts = [opened.sealer.pushStream(enc(upstream).subarray(0, 0), 200), opened.sealer.pushStream(new TextEncoder().encode(upstream), 200)];
         // The pool bills more than the worker's sealed usage in a clear line of its own.
         if (opts.streamTamper === 'usage') parts.push(new TextEncoder().encode(`data: ${JSON.stringify({ choices: [], usage: { ...usage, completion_tokens: 50 } })}\n\n`));
+        // The pool bills part of the input as cache hits the worker never reported.
+        if (opts.streamTamper === 'cache') parts.push(new TextEncoder().encode(`data: ${JSON.stringify({ choices: [], usage: { ...usage, prompt_cache_hit_tokens: 8 } })}\n\n`));
         // The seller adds its cost estimate to the clear usage, as it does for every token-priced answer.
         if (opts.streamTamper === 'seller-cost') parts.push(new TextEncoder().encode(`data: ${JSON.stringify({ choices: [], usage: { ...usage, estimated_cost: 0.000123 } })}\n\n`));
         // Events the opener ignores: wire bytes without any plaintext.
@@ -228,9 +230,11 @@ function fakePool(opts: { payments?: boolean; bpm?: Record<string, unknown>; fai
         sealed = enc(envelope);
       }
       if (opts.tamper) {
-        const envelope = JSON.parse(dec(sealed)) as { antseed_e2e: { ct: string }; usage: { completion_tokens: number; estimated_cost?: number } };
+        const envelope = JSON.parse(dec(sealed)) as { antseed_e2e: { ct: string }; usage: { completion_tokens: number; estimated_cost?: number; prompt_cache_hit_tokens?: number } };
         if (opts.tamper === 'seller-cost') {
           envelope.usage.estimated_cost = 0.000123; // the seller's own cost estimate, beside the worker's token counts
+        } else if (opts.tamper === 'cache') {
+          envelope.usage.prompt_cache_hit_tokens = 8; // the pool bills cache hits the worker never reported
         } else if (opts.tamper === 'ciphertext') {
           const ct = Buffer.from(envelope.antseed_e2e.ct, 'base64');
           ct[0] ^= 1;
@@ -638,6 +642,12 @@ describe('buyer requests to colony pools', () => {
     await expect(pool.handler.sendRequest(peer, chatRequest('e2', true), { onResponseChunk: () => {} })).rejects.toThrow(/differs from its worker/);
   });
 
+  it('fails an answer whose clear usage bills cache hits the worker\'s sealed usage does not report, buffered or streamed', async () => {
+    await expect(fakePool({ tamper: 'cache' }).handler.sendRequest(peer, chatRequest('c1'))).rejects.toThrow(/failed verification/);
+    await expect(fakePool({ streamTamper: 'cache' }).handler.sendRequest(peer, chatRequest('c2', true), { onResponseChunk: () => {} }))
+      .rejects.toThrow(/differs from its worker/);
+  });
+
   it('passes a worker\'s sealed error through with its status, and fails one the pool relabels as a success', async () => {
     const refused = await fakePool({ answerStatus: 400 }).handler.sendRequest(peer, chatRequest('st1'));
     expect(refused.statusCode).toBe(400);
@@ -850,6 +860,11 @@ describe('buyer requests to colony pools', () => {
     const streamed = fakePool({ payments: true });
     await streamed.handler.sendRequest(peer, chatRequest('v2', true), { onResponseChunk: () => {} });
     expect(streamed.deliveries()).toEqual(['assigned', { inputTokens: 10n, cachedInputTokens: 0n, outputTokens: 5n }]);
+
+    // Cache hits count as the seller bills them, whichever field reports them.
+    const cached = fakePool({ payments: true, usage: { prompt_tokens: 10, completion_tokens: 5, prompt_cache_hit_tokens: 8 } });
+    await cached.handler.sendRequest(peer, chatRequest('v6', true), { onResponseChunk: () => {} });
+    expect(cached.deliveries()).toEqual(['assigned', { inputTokens: 10n, cachedInputTokens: 8n, outputTokens: 5n }]);
 
     const tampered = fakePool({ payments: true, tamper: 'ciphertext' });
     await expect(tampered.handler.sendRequest(peer, chatRequest('v3'))).rejects.toThrow();

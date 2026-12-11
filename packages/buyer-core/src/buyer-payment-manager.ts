@@ -147,7 +147,8 @@ function workerDeliveryProblem(
   const fresh = payload.freshInputTokens != null
     ? BigInt(payload.freshInputTokens)
     : cached > 0n ? (input > cached ? input - cached : 0n) : input;
-  const authenticatedFresh = usage.inputTokens - usage.cachedInputTokens;
+  // The worker's counts are read as the seller bills them, where fresh is the input less its cache hits.
+  const authenticatedFresh = usage.inputTokens > usage.cachedInputTokens ? usage.inputTokens - usage.cachedInputTokens : 0n;
   // Each priced component on its own: moving cached input to fresh (or
   // inflating either) would raise the price without raising the total.
   if (
@@ -157,12 +158,10 @@ function workerDeliveryProblem(
     return `billed tokens (in=${input} fresh=${fresh} cached=${cached} out=${output}) exceed the worker's authenticated usage `
       + `(in=${usage.inputTokens} fresh=${authenticatedFresh} cached=${usage.cachedInputTokens} out=${usage.outputTokens})`;
   }
-  // A token-billed request's cost is capped by the authenticated usage itself,
-  // without the tolerance an estimate gets. Unit-billed costs are judged as usual.
+  // A token-billed request's cost is capped by the authenticated usage itself, priced as the
+  // seller bills it, without the tolerance an estimate gets. Unit-billed costs are judged as usual.
   if (pricing && !unitBilled && payload.lastRequestCost != null) {
-    const allowed = computeCostUsdc(
-      Number(authenticatedFresh), Number(usage.outputTokens), pricing, Number(usage.cachedInputTokens),
-    );
+    const allowed = computeUsageCostUsdc(usage, pricing);
     if (BigInt(payload.lastRequestCost) > allowed) {
       return `billed cost ${payload.lastRequestCost} exceeds ${allowed} for the worker's authenticated usage`;
     }
@@ -878,12 +877,6 @@ export class BuyerPaymentManager {
   }
 
   /**
-   * A verified worker answer is owed what the worker authenticated, never the
-   * buyer's estimate from the response it parsed: its ledger record is priced
-   * (and its usage set) from the authenticated usage, at the request's own
-   * pricing. An answer that authenticated no usage owes nothing.
-   */
-  /**
    * Whether an open ledger record may be paid through another request's
    * signing (post-response or catch-up). A worker request is paid only once
    * its answer verified, so one still pending, failed, sent free or evicted
@@ -898,6 +891,13 @@ export class BuyerPaymentManager {
     return delivery.state === 'verified' && !delivery.free && Boolean(delivery.usage);
   }
 
+  /**
+   * A verified worker answer is owed what the worker authenticated, never the
+   * buyer's estimate from the response it parsed: its ledger record is priced
+   * (and its usage set) from the authenticated usage, at the request's own
+   * pricing and by the rule its seller bills by (computeUsageCostUsdc), cached
+   * input included. An answer that authenticated no usage owes nothing.
+   */
   private _priceFromWorkerUsage(sellerPeerId: string, requestId: string): void {
     const record = this._requestLedgers.get(sellerPeerId)?.get(requestId);
     const delivery = this._workerDeliveries.get(sellerPeerId, requestId);

@@ -176,8 +176,16 @@ final class LocalModelParsingTests: XCTestCase {
         XCTAssertEqual(finish.tokensPerSecond, 140.5)
         XCTAssertEqual(finish.finishReason, "stop")
         let usage = try XCTUnwrap(EngineChat.parseEvent(#"data: {"choices":[],"usage":{"prompt_tokens":26,"completion_tokens":10}}"#)?.usage)
-        XCTAssertEqual(usage.prompt, 26)
-        XCTAssertEqual(usage.completion, 10)
+        XCTAssertEqual(usage, EngineChat.Usage(prompt: 26, cached: 0, completion: 10))
+        // Cache hits the engine reports are kept, and a usage object reporting no tokens is no usage.
+        let cached = try XCTUnwrap(EngineChat.parseEvent(#"data: {"choices":[],"usage":{"prompt_tokens":26,"completion_tokens":10,"prompt_tokens_details":{"cached_tokens":20}}}"#)?.usage)
+        XCTAssertEqual(cached, EngineChat.Usage(prompt: 26, cached: 20, completion: 10))
+        XCTAssertNil(EngineChat.parseEvent(#"data: {"choices":[],"usage":{"prompt_tokens":0}}"#)?.usage)
+        // Reports of one answer fold as the seller reads them: the input from the largest, the largest output.
+        var folded = EngineChat.Usage()
+        folded.add(cached)
+        folded.add(EngineChat.Usage(prompt: 5, cached: 0, completion: 12))
+        XCTAssertEqual(folded, EngineChat.Usage(prompt: 26, cached: 20, completion: 12))
         XCTAssertNil(EngineChat.parseEvent("data: [DONE]"))
         XCTAssertNil(EngineChat.parseEvent(""))
     }

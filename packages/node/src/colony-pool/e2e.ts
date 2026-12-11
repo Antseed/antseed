@@ -18,3 +18,4 @@ export {
   type DeviceAttestationSubject,
 } from './apple-attestation.js';
 export { NodeWorkerE2EClient, sellerPayeeAddress } from './client.js';
+export type { ResponseUsage } from '@antseed/buyer-core/response-usage';

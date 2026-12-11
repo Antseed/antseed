@@ -296,11 +296,11 @@ export class NodeWorkerE2EClient implements WorkerE2EClient {
       get usageConsistent() {
         const { authenticated, clear } = sealed.opener.usage;
         if (clear === null) return true;
-        // Token counts only: the seller adds its own fields to the clear usage
-        // (estimated_cost), which the worker never authenticated.
-        const a = usageCounts(authenticated);
-        const c = usageCounts(clear);
-        return a.inputTokens === c.inputTokens && a.cachedInputTokens === c.cachedInputTokens && a.outputTokens === c.outputTokens;
+        // Every token count the seller bills by, read the same way on both copies: the seller adds
+        // its own fields to the clear usage (estimated_cost), which the worker never authenticated.
+        const a = authenticated ?? { inputTokens: 0, freshInputTokens: 0, cachedInputTokens: 0, outputTokens: 0 };
+        return a.inputTokens === clear.inputTokens && a.freshInputTokens === clear.freshInputTokens
+          && a.cachedInputTokens === clear.cachedInputTokens && a.outputTokens === clear.outputTokens;
       },
       get usage() {
         return usageCounts(sealed.opener.usage.authenticated);

@@ -107,7 +107,10 @@ describe('worker end-to-end encryption', async () => {
     const plain = sealed.opener.openBody(response, 200);
     expect(JSON.parse(dec(plain)).choices[0].message.content).toBe('private answer');
     expect(sealed.opener.verified).toBe(true);
-    expect(sealed.opener.usage).toEqual({ authenticated: usage, clear: usage });
+    // Read as the seller bills it.
+    const counted = { inputTokens: 10, freshInputTokens: 10, cachedInputTokens: 0, outputTokens: 5 };
+    expect(sealed.opener.usage).toEqual({ authenticated: counted, clear: counted });
+    expect(sealer.usage).toEqual(counted);
   });
 
   it('streams SSE across arbitrary chunk boundaries and verifies the end marker', async () => {
@@ -133,7 +136,9 @@ describe('worker end-to-end encryption', async () => {
     for (let i = 0; i < wire.length; i += 11) plain += dec(sealed.opener.pushStream(new TextEncoder().encode(wire.slice(i, i + 11)), 200));
     expect(plain).toBe(upstream);
     expect(sealed.opener.verified).toBe(true);
-    expect(sealed.opener.usage.authenticated).toEqual(usage);
+    const counted = { inputTokens: 3, freshInputTokens: 3, cachedInputTokens: 0, outputTokens: 2 };
+    expect(sealed.opener.usage).toEqual({ authenticated: counted, clear: counted });
+    expect(sealer.usage).toEqual(counted);
   });
 
   it('detects a truncated or reordered stream', async () => {

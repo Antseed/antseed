@@ -81,7 +81,7 @@ async function startFakePool() {
       frames.push(frame);
       if (frame['t'] === 'response-end' && pool.deliver) ws.send(JSON.stringify({ t: 'delivered', id: frame['id'] }));
       if (frame['t'] === 'hello') {
-        ws.send(JSON.stringify({ t: 'welcome', workerId: frame['address'], accepted: frame['services'], rejected: [], workerShareBps: 9000, prices: Object.fromEntries((frame['services'] as string[]).map((service) => [service, { inputUsdPerMillion: 1, outputUsdPerMillion: 4 }])) }));
+        ws.send(JSON.stringify({ t: 'welcome', workerId: frame['address'], accepted: frame['services'], rejected: [], workerShareBps: 9000, prices: Object.fromEntries((frame['services'] as string[]).map((service) => [service, { inputUsdPerMillion: 1, outputUsdPerMillion: 4, cachedInputUsdPerMillion: 0.5 }])) }));
       }
     });
     ws.send(JSON.stringify({ t: 'challenge', version: COLONY_POOL_PROTOCOL_VERSION, pool: 'fake', nonce: 'ab'.repeat(32), seller: SELLER }));
@@ -503,6 +503,34 @@ describe('worker lifecycle', () => {
     expect(upstream.bodies).toHaveLength(3);
   });
 
+  it('owes an answer\'s cache hits at the cached price, as its seller bills and its buyer attributes them', async () => {
+    // 1000 input tokens, 800 of them cache hits reported on their own, and 10 out.
+    const usage = { prompt_tokens: 1000, completion_tokens: 10, prompt_cache_hit_tokens: 800 };
+    upstream = await startUpstream((_body, res) => {
+      res.writeHead(200, { 'content-type': 'application/json' });
+      res.end(JSON.stringify({ choices: [{ message: { role: 'assistant', content: 'ready' } }], usage }));
+    });
+    const domain = { chainId: 8453, channelsAddress: '0x3000000000000000000000000000000000000003' };
+    start({ channelsDomain: domain, channelVerifier: trustedChannelVerifier(async () => ({ buyer: buyer.address, seller: SELLER, status: 1, deposit: 1_000_000n, closeRequestedAt: 0n })) });
+    await waitFor(() => fakePool.frames.some((f) => f['t'] === 'hello'));
+    const pay = (amount: bigint): Promise<WorkerPayment> =>
+      signTestWorkerPayment({ signer: buyer, channel: CHANNEL, worker: worker!.address, amount, domain });
+    for (const id of ['q1', 'q2']) {
+      await request(id);
+      await waitFor(() => fakePool.ended(id));
+    }
+    // The seller's bill for each: 200 fresh at $1, 800 cached at $0.50 and 10 out at $4 per million.
+    const cost = 640n;
+    // One unit short of paying for the first answer: both are still unpaid.
+    await request('q3', { payment: await pay(cost - 1n) });
+    await waitFor(() => fakePool.errorFor('q3') !== undefined);
+    expect(fakePool.errorFor('q3')).toMatch(/has not arrived \(2 unpaid\)/);
+    // Exactly the first answer's bill pays for it, so the buyer is one answer behind and served.
+    await request('q4', { payment: await pay(cost) });
+    await waitFor(() => fakePool.ended('q4'));
+    expect(upstream.bodies).toHaveLength(3);
+  });
+
   it('counts only attribution the pool can still pay, and owes again what a settlement left uncredited', async () => {
     upstream = await startUpstream((_body, res) => answer(res));
     const domain = { chainId: 8453, channelsAddress: '0x3000000000000000000000000000000000000003' };
@@ -596,7 +624,7 @@ describe('worker lifecycle', () => {
     await request('s4');
     await waitFor(() => fakePool.errorFor('s4') !== undefined);
     await waitFor(() => lines.some((line) => line.includes('closed with 18 of the 18')));
-    expect(lines.find((line) => line.includes('closed with'))).toMatch(/remainder recipient/);
+    expect(lines.find((line) => line.includes('closed with'))).toMatch(/holds nothing more on the channel to pay it from/);
     expect(upstream.bodies).toHaveLength(3);
   });
 
@@ -621,7 +649,7 @@ describe('worker lifecycle', () => {
     credit = { settled: 500n, credited: 0n, held: 500n, heldReleaseAt: releaseAt };
     await request('h2');
     await waitFor(() => lines.some((line) => line.includes('closed with 9 of the 9')));
-    expect(lines.find((line) => line.includes('closed with'))).toContain(`the pool's seller can still pay this worker until ${new Date(Number(releaseAt) * 1000).toISOString()}`);
+    expect(lines.find((line) => line.includes('closed with'))).toContain(`the pool's seller can still pay this worker until someone releases them to the pool's remainder recipient, which anyone may do from ${new Date(Number(releaseAt) * 1000).toISOString()}`);
   });
 
   it('names an unverified pool contract, and keeps serving', async () => {
@@ -1081,11 +1109,17 @@ describe('closedChannelNote', () => {
   it('is null when nothing is short', () => {
     expect(closedChannelNote(CHANNEL, 10n, { credited: 10n, held: 5n, heldReleaseAt: 0n }, now)).toBeNull();
   });
-  it('says the remainder recipient took the rest when nothing is held or the window has passed', () => {
-    expect(closedChannelNote(CHANNEL, 10n, { credited: 4n, held: 0n }, now)).toMatch(/closed with 6 of the 10 .*remainder recipient took the rest/);
-    expect(closedChannelNote(CHANNEL, 10n, { credited: 4n, held: 5n, heldReleaseAt: BigInt(now / 1000) }, now)).toMatch(/remainder recipient took the rest/);
+  it('says nothing is left to pay it from when the channel holds nothing', () => {
+    expect(closedChannelNote(CHANNEL, 10n, { credited: 4n, held: 0n }, now)).toMatch(/closed with 6 of the 10 .*holds nothing more on the channel/);
   });
-  it('says the seller can pay from the hold until its release is started for a channel that ended without the pool\'s close', () => {
-    expect(closedChannelNote(CHANNEL, 10n, { credited: 4n, held: 5n, heldReleaseAt: 0n }, now)).toMatch(/until its release is started/);
+  it('says the seller can pay from the hold until it is released, the release time only making it releasable', () => {
+    const later = BigInt(now / 1000 + 86_400);
+    expect(closedChannelNote(CHANNEL, 10n, { credited: 4n, held: 5n, heldReleaseAt: later }, now))
+      .toMatch(/can still pay this worker until someone releases them .*which anyone may do from 2027-01-16T08:00:00\.000Z/);
+    // Past the release time, nothing moved yet: the seller can still pay it.
+    expect(closedChannelNote(CHANNEL, 10n, { credited: 4n, held: 5n, heldReleaseAt: BigInt(now / 1000) }, now))
+      .toMatch(/can still pay this worker until someone releases them .*which anyone may do now/);
+    // A channel that ended without the pool's close: no release started yet.
+    expect(closedChannelNote(CHANNEL, 10n, { credited: 4n, held: 5n, heldReleaseAt: 0n }, now)).toMatch(/a first release call allows after a 7-day wait/);
   });
 });

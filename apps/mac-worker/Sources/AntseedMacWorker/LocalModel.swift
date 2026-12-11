@@ -29,9 +29,12 @@ actor LocalModel {
         let toolCalls: [[String: Any]]
         /// The engine's: "stop", "length", "tool_calls", …
         let finishReason: String
+        /// Prompt tokens, `cachedTokens` included.
         let promptTokens: Int
         let completionTokens: Int
         let tokensPerSecond: Double
+        /// Of `promptTokens`, the ones the engine's prompt cache served, billed at the service's cached price.
+        var cachedTokens = 0
         /// The reply's binding to the engine's witness, when the engine had a known one to bind it to.
         var binding: EngineWitness.Binding? = nil
         /// The engine's witness once the reply ended: read again when the reply wasn't bound to the one before.
@@ -326,7 +329,7 @@ actor LocalModel {
         var text = ""
         var toolCalls = EngineChat.ToolCalls()
         var finishReason: String?
-        var usage: (prompt: Int, completion: Int)?
+        var usage: EngineChat.Usage?
         var tokensPerSecond = 0.0
         var binding: EngineWitness.Binding?
         // Disconnecting (a cancelled task ends this loop) cancels the request in the engine.
@@ -343,7 +346,11 @@ actor LocalModel {
             }
             if let reason = event.finishReason { finishReason = reason }
             if let rate = event.tokensPerSecond { tokensPerSecond = rate }
-            if let reported = event.usage { usage = reported }
+            if let reported = event.usage {
+                var folded = usage ?? EngineChat.Usage()
+                folded.add(reported)
+                usage = folded
+            }
             if let bound = event.witness { binding = bound }
         }
         // The buyer pays on these numbers: a stream that ends without them failed.
@@ -353,7 +360,7 @@ actor LocalModel {
         let calls = toolCalls.message
         return Result(text: text, toolCalls: calls, finishReason: finishReason ?? (calls.isEmpty ? "stop" : "tool_calls"),
                       promptTokens: usage.prompt, completionTokens: usage.completion, tokensPerSecond: tokensPerSecond,
-                      binding: binding, witness: witness)
+                      cachedTokens: min(usage.cached, usage.prompt), binding: binding, witness: witness)
     }
 
     /// Stop the engine process (server or model download) this data directory

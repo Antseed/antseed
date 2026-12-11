@@ -13,7 +13,7 @@ import {
   WORKER_REQUEST_TTL_SECONDS,
   type OpenedRequest,
   redeemableAttribution,
-  type UsageLike,
+  type ResponseUsage,
   usageCounts,
   workerKeyCertificateMessage,
   workerKeyHex,
@@ -151,9 +151,10 @@ export type PoolCodeReader = (pool: string) => Promise<PoolCode>;
  * it `credited` of the `trusted` its buyer's payments attributed to it; null
  * when nothing is short. From what the channel still holds unattributed
  * (`held`) the pool's seller can still pay the worker (`attributeHeld`, which
- * only the pool's operators may submit) until `heldReleaseAt` (unix seconds;
- * 0 while no release was started); after that the pool's remainder recipient
- * takes it.
+ * only the pool's operators may submit) until someone releases it to the
+ * pool's remainder recipient. `heldReleaseAt` (unix seconds; 0 while no
+ * release was started) is when anyone may: it makes the rest releasable, and
+ * moves nothing by itself.
  */
 export function closedChannelNote(
   channel: string,
@@ -163,14 +164,14 @@ export function closedChannelNote(
 ): string | null {
   if (credit.credited >= trusted) return null;
   const unpaid = `channel ${channel.slice(0, 18)}… closed with ${trusted - credit.credited} of the ${trusted} USDC units the buyer signed to this worker unpaid`;
+  if ((credit.held ?? 0n) === 0n) return `${unpaid}: the pool settled an older payment, and holds nothing more on the channel to pay it from`;
   const releaseAt = credit.heldReleaseAt ?? 0n;
-  if ((credit.held ?? 0n) === 0n || (releaseAt > 0n && Number(releaseAt) * 1000 <= nowMs)) {
-    return `${unpaid}: the pool settled an older payment, and its remainder recipient took the rest`;
-  }
-  const until = releaseAt === 0n
-    ? 'until its release is started and the claim window after it ends'
-    : `until ${new Date(Number(releaseAt) * 1000).toISOString()}`;
-  return `${unpaid}: the pool still holds unattributed proceeds on it, from which the pool's seller can still pay this worker ${until} (a worker cannot claim them itself)`;
+  const release = releaseAt === 0n
+    ? 'which a first release call allows after a 7-day wait'
+    : Number(releaseAt) * 1000 <= nowMs
+      ? 'which anyone may do now'
+      : `which anyone may do from ${new Date(Number(releaseAt) * 1000).toISOString()}`;
+  return `${unpaid}: the pool still holds unattributed proceeds on it, from which the pool's seller can still pay this worker until someone releases them to the pool's remainder recipient, ${release} (a worker cannot claim them itself)`;
 }
 
 /** A channel check's outcome: verified (with its reserve, when known), refused, or not on-chain within the wait. */
@@ -649,8 +650,8 @@ export class PoolWorker {
    * there with the most the buyer's payments attributed to it (`trusted`). An
    * honest pool settles an auth that pays at least that, so a shortfall means
    * it settled an older payment and closed without the newer one. The pool's
-   * seller can still pay it from what the channel holds during the pool's
-   * claim window (closedChannelNote); this worker sends no transaction.
+   * seller can still pay it from what the channel holds until that is
+   * released (closedChannelNote); this worker sends no transaction.
    */
   private async checkClosedChannel(channel: string, trusted: bigint): Promise<void> {
     const read = this.opts.poolCredit;
@@ -735,7 +736,7 @@ export class PoolWorker {
       this.payments.admit(channel, paid.attributed, paid.cumulative);
       owed = { channel, price };
     }
-    let answered: UsageLike | null = null;
+    let answered: ResponseUsage | null = null;
     const progress: ServeProgress = { output: false, whole: false, unmetered: false };
     try {
       if (bound) this.claimOnce(bound.hash, bound.expires);
@@ -849,7 +850,7 @@ export class PoolWorker {
     signal: AbortSignal,
     send: (out: WorkerFrame) => boolean,
     progress: ServeProgress,
-  ): Promise<UsageLike | null> {
+  ): Promise<ResponseUsage | null> {
     let opened: OpenedRequest;
     let body: Record<string, unknown>;
     try {

@@ -1,4 +1,5 @@
-import type { WorkerPaymentProof } from '@antseed/buyer-core/worker-e2e';
+import type { ResponseUsage } from '@antseed/buyer-core/response-usage';
+import type { WorkerPaymentProof, WorkerUsage } from '@antseed/buyer-core/worker-e2e';
 import { makeChannelsDomain, SPENDING_AUTH_TYPES } from '@antseed/protocol/signatures';
 import { decodeWorkerTail } from '@antseed/protocol/worker-attribution';
 import { getAddress, getBytes, keccak256, verifyTypedData } from 'ethers';
@@ -120,8 +121,12 @@ export function isContractSignature(signature: string): boolean {
  * settled but unattributed: AntseedColonyPool pays a worker's attribution from
  * a settlement's new delta first, then from that held value, so attribution
  * beyond what it already credited plus both of those is credit nothing funds.
- * A payment below the settled amount can no longer be submitted at all.
- * The held value is shared by the channel's workers: one may draw it first, and
+ * This is the worker's admission rule, and a cautious one: a payment at or
+ * below the settled amount can't advance settlement, so it counts only the
+ * held value (at it) or nothing beyond what was credited (below it). The
+ * pool's operator can still pay either one's tail from the held value with
+ * `attributeHeld`, whatever its amount; the worker counts that once the
+ * contract credits it. The held value is shared by the channel's workers: one may draw it first, and
  * then `WorkerPaymentLedger.reconcile` owes the rest again. The Mac worker
  * implements the same rule (WorkerPayment.redeemable).
  */
@@ -130,8 +135,8 @@ export function redeemableAttribution(
   cumulative: bigint,
   credit: { settled: bigint; credited: bigint; held?: bigint },
 ): bigint {
-  // Below the settled amount nothing can submit the payment any more; at it,
-  // only a close or top-up, which pays it from the held value alone.
+  // At or below the settled amount the payment can't advance settlement: only the held value
+  // (a close, top-up or attributeHeld at it) or what was credited (below it) counts.
   const cap = cumulative < credit.settled
     ? credit.credited
     : credit.credited + (cumulative - credit.settled) + (credit.held ?? 0n);
@@ -166,21 +171,16 @@ export function attributedPayment(
   return entries.find((entry) => entry.worker.toLowerCase() === worker)?.cumulativeAmount ?? 0n;
 }
 
-function count(value: unknown): bigint {
-  return typeof value === 'number' && Number.isSafeInteger(value) && value > 0 ? BigInt(value) : 0n;
-}
-
-/** Token counts from an OpenAI-style (or Anthropic-style) usage object. */
-export function usageCounts(usage: Record<string, unknown> | null): { inputTokens: bigint; cachedInputTokens: bigint; outputTokens: bigint } {
-  if (!usage) return { inputTokens: 0n, cachedInputTokens: 0n, outputTokens: 0n };
-  const details = usage['prompt_tokens_details'] as { cached_tokens?: unknown } | undefined;
-  const cached = count(details?.cached_tokens) + count(usage['cache_read_input_tokens']);
-  // Anthropic-style input_tokens excludes cached tokens; prompt_tokens includes them.
-  const input = usage['prompt_tokens'] !== undefined ? count(usage['prompt_tokens']) : count(usage['input_tokens']) + cached;
+/**
+ * An answer's token counts as a worker prices them and a buyer attributes and checks them: the
+ * sealed usage read as its seller bills it (ResponseSealer.usage, ResponseOpener.usage). Zero when
+ * it reported none.
+ */
+export function usageCounts(usage: ResponseUsage | null): WorkerUsage {
   return {
-    inputTokens: input,
-    cachedInputTokens: cached,
-    outputTokens: count(usage['completion_tokens'] ?? usage['output_tokens']),
+    inputTokens: BigInt(usage?.inputTokens ?? 0),
+    cachedInputTokens: BigInt(usage?.cachedInputTokens ?? 0),
+    outputTokens: BigInt(usage?.outputTokens ?? 0),
   };
 }
 
@@ -191,7 +191,10 @@ export function usageCounts(usage: Record<string, unknown> | null): { inputToken
  */
 export { isChargeablePrice } from '../billing/priced-service.js';
 
-/** USDC base units an answer costs at a price: the buyer's own formula. */
+/**
+ * USDC base units an answer costs at a price, cached input at the cached price: the rule its seller
+ * bills by and its buyer attributes by (computeUsageCostUsdc).
+ */
 export { computeUsageCostUsdc as answerCostUsdc } from '@antseed/buyer-core/pricing';
 
 interface ChannelAccount {
@@ -385,8 +388,8 @@ export class WorkerPaymentLedger {
     const short = account.checkpoints.some(([cumulative, attributed]) =>
       redeemableAttribution(attributed, cumulative, credit) < attributed);
     // A payment at exactly the settled amount (a tail at the reserve ceiling, where the buyer
-    // can't advance) is paid from the held value at the channel's close or top-up, so it is
-    // kept until a settlement moves past it.
+    // can't advance) is paid from the held value at the channel's close or top-up, or by the
+    // operator's attributeHeld, so it is kept until a settlement moves past it.
     account.checkpoints = account.checkpoints.filter(([cumulative]) => cumulative >= settled);
     if (short) {
       let redeemable = credited;

@@ -16,6 +16,9 @@ import { decodeSpendingAuthMetadata, getServiceMetadataId, MAX_METADATA_SERVICES
 import { decodeWorkerTail } from '@antseed/protocol/worker-attribution';
 import type { SpendingAuthPayload } from '@antseed/protocol/messages';
 import { captureUnitBillingContext } from '@antseed/buyer-core';
+import { parseResponseUsage } from '@antseed/buyer-core/response-usage';
+import { computeUsageCostUsdc } from '../src/payments/pricing.js';
+import { answerCostUsdc, generateWorkerEncryptionKey, openRequest, sealRequest, usageCounts } from '../src/colony-pool/e2e.js';
 
 const enc = new TextEncoder();
 
@@ -1072,7 +1075,7 @@ describe('BuyerPaymentManager', () => {
       mux.sentSpendingAuths.length = 0;
       manager.recordWorkerAttribution(sellerPeerId, 'req-pool', worker);
       // Priced consistently with TEST_PRICING ($3 in, $15 out per million): 1000 in + 400 out = 9000.
-      const needAuth = (claim: { inputTokens: string; outputTokens: string; lastRequestCost: string; cachedInputTokens?: string; freshInputTokens?: string } = { inputTokens: '1000', outputTokens: '400', lastRequestCost: '9000' }) => manager.handleNeedAuth(sellerPeerId, {
+      const needAuth = (claim: { inputTokens: string; outputTokens: string; lastRequestCost: string; cachedInputTokens?: string; freshInputTokens?: string; requiredCumulativeAmount?: string } = { inputTokens: '1000', outputTokens: '400', lastRequestCost: '9000' }) => manager.handleNeedAuth(sellerPeerId, {
         channelId, requiredCumulativeAmount: '19000', currentAcceptedCumulative: '10000', deposit: '1000000',
         requestId: 'req-pool', ...claim,
       }, mux);
@@ -1513,6 +1516,50 @@ describe('BuyerPaymentManager', () => {
         answered(cachedUsage, 6570n);
         await needAuth({ inputTokens: '1000', cachedInputTokens: '5000', freshInputTokens: '100', outputTokens: '400', lastRequestCost: '7770' });
         expect(mux.sentSpendingAuths).toHaveLength(0);
+      });
+
+      // Each reports 1000 input tokens, 900 of them cache hits (the last also a cache write), and 400 out.
+      const cacheReports: Array<[string, Record<string, unknown>]> = [
+        ['separate cache-hit counts', { prompt_tokens: 1000, completion_tokens: 400, prompt_cache_hit_tokens: 900, prompt_cache_miss_tokens: 100 }],
+        ['cache hits as a subset of input', { input_tokens: 1000, output_tokens: 400, input_tokens_details: { cached_tokens: 900 } }],
+        ['the same cache hits twice', { prompt_tokens: 1000, completion_tokens: 400, prompt_tokens_details: { cached_tokens: 900 }, cache_read_input_tokens: 900 }],
+        ['cache reads and a cache write', { input_tokens: 50, cache_creation_input_tokens: 50, cache_read_input_tokens: 900, output_tokens: 400 }],
+      ];
+
+      it.each(cacheReports)('bills, attributes and verifies a sealed answer reporting %s identically', async (_name, reported) => {
+        for (const stream of [false, true]) {
+          const { needAuth, answered } = await setup(`seller-pool-cache-${_name}-${stream}`, cachedPricing);
+          const workerKey = generateWorkerEncryptionKey();
+          const sealed = await sealRequest({ body: enc.encode(JSON.stringify({ model: 'qwen', stream })), worker, workerKey: workerKey.publicKey });
+          const { sealer } = openRequest(sealed.body, worker, workerKey);
+          let wire: Uint8Array;
+          if (stream) {
+            const events = `data: ${JSON.stringify({ choices: [{ delta: { content: 'hi' } }] })}\n\ndata: ${JSON.stringify({ choices: [], usage: reported })}\n\ndata: [DONE]\n\n`;
+            wire = new Uint8Array([...sealer.pushStream(enc.encode(events), 200), ...sealer.finishStream(200)]);
+            sealed.opener.pushStream(wire, 200);
+          } else {
+            wire = sealer.sealBody(enc.encode(JSON.stringify({ choices: [{ message: { content: 'hi' } }], usage: reported })), 200);
+            sealed.opener.openBody(wire, 200);
+          }
+          // The seller bills what it reads from the clear copy, as seller-request-handler does.
+          const billed = parseResponseUsage(wire);
+          const cost = computeUsageCostUsdc(billed, cachedPricing);
+          expect(cost).toBe(6570n);
+          // The worker records the same cost as owed.
+          expect(answerCostUsdc(usageCounts(sealer.usage), cachedPricing)).toBe(cost);
+          // The buyer finds the clear copy matches the sealed one, signs the seller's claim and attributes the same cost.
+          const { authenticated, clear } = sealed.opener.usage;
+          expect(clear).toEqual(authenticated);
+          answered(usageCounts(authenticated), cost);
+          mux.sentSpendingAuths.length = 0;
+          await needAuth({
+            inputTokens: String(billed.inputTokens), cachedInputTokens: String(billed.cachedInputTokens),
+            freshInputTokens: String(billed.freshInputTokens), outputTokens: String(billed.outputTokens),
+            lastRequestCost: String(cost), requiredCumulativeAmount: String(10_000n + cost),
+          });
+          expect(mux.sentSpendingAuths).toHaveLength(1);
+          expect(decodeWorkerTail((mux.sentSpendingAuths[0] as { metadata: string }).metadata)).toEqual([{ worker, cumulativeAmount: cost }]);
+        }
       });
 
       it('refuses a cost above the authenticated usage even within the estimate tolerance', async () => {

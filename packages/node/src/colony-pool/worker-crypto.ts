@@ -9,6 +9,7 @@ import {
   type KeyObject,
 } from 'node:crypto';
 import { StringDecoder } from 'node:string_decoder';
+import { type ResponseUsage, UsageTally } from '@antseed/buyer-core/response-usage';
 import { getAddress, getBytes, keccak256, solidityPacked, verifyMessage } from 'ethers';
 import type { DeviceAttestation } from './apple-attestation.js';
 import { b64url, p256Jwk, publicKeyObject } from './p256.js';
@@ -547,7 +548,7 @@ export class ResponseSealer {
   private seq = 0;
   private buffer = '';
   private ended = false;
-  private lastUsage: UsageLike | null = null;
+  private readonly tally = new UsageTally();
   private readonly key: Buffer;
   private readonly salt: string;
   private readonly decoder = new StringDecoder('utf8');
@@ -564,14 +565,19 @@ export class ResponseSealer {
       antseed_e2e: { v: WORKER_E2E_VERSION, worker: this.worker, salt: this.salt, ct: seal(this.key, 0, responseAad(status, 0, true), body).toString('base64') },
     };
     const usage = usageOf(Buffer.from(body).toString('utf-8'));
-    if (usage) envelope['usage'] = usage;
-    this.lastUsage = usage;
+    if (usage) {
+      envelope['usage'] = usage;
+      this.tally.add({ usage });
+    }
     return new TextEncoder().encode(JSON.stringify(envelope));
   }
 
-  /** The usage the sealed answer reports (its last usage event, when streamed), or null before any. */
-  get usage(): UsageLike | null {
-    return this.lastUsage;
+  /**
+   * The tokens the usage the answer exposed in the clear reports, read as its seller bills them
+   * (UsageTally), or null before any.
+   */
+  get usage(): ResponseUsage | null {
+    return this.tally.reported ? this.tally.usage : null;
   }
 
   /** Seal upstream SSE bytes of a stream answered with HTTP `status`; returns the SSE bytes to send (possibly empty). */
@@ -602,7 +608,7 @@ export class ResponseSealer {
     const data = eventData(event);
     const usage = data ? usageOf(data) : null;
     if (usage) {
-      this.lastUsage = usage;
+      this.tally.add({ usage });
       out += `data: ${JSON.stringify({ choices: [], usage })}\n\n`;
     }
     return out;
@@ -619,8 +625,8 @@ export class ResponseOpener {
   private seq = 0;
   private buffer = '';
   private complete = false;
-  private authenticatedUsage: UsageLike | null = null;
-  private clearUsage: UsageLike | null = null;
+  private readonly authenticatedUsage = new UsageTally();
+  private readonly clearUsage = new UsageTally();
 
   /** The response's own key, once its worker and salt arrived. */
   private key: Buffer | null = null;
@@ -649,9 +655,13 @@ export class ResponseOpener {
     return this.answeredBy;
   }
 
-  /** Usage inside the ciphertext, and usage the pool saw in the clear (they should match). */
-  get usage(): { authenticated: UsageLike | null; clear: UsageLike | null } {
-    return { authenticated: this.authenticatedUsage, clear: this.clearUsage };
+  /**
+   * The tokens the usage inside the ciphertext reports, and those the usage the pool saw in the clear
+   * reports (they should match), each read as the seller bills it (UsageTally); null where none.
+   */
+  get usage(): { authenticated: ResponseUsage | null; clear: ResponseUsage | null } {
+    const read = (tally: UsageTally) => (tally.reported ? tally.usage : null);
+    return { authenticated: read(this.authenticatedUsage), clear: read(this.clearUsage) };
   }
 
   /**
@@ -673,8 +683,9 @@ export class ResponseOpener {
     this.key = named.key;
     this.answeredBy = named.worker;
     this.complete = true;
-    this.authenticatedUsage = usageOf(plaintext.toString('utf-8'));
-    this.clearUsage = parsed.usage && typeof parsed.usage === 'object' ? parsed.usage as UsageLike : null;
+    const usage = usageOf(plaintext.toString('utf-8'));
+    if (usage) this.authenticatedUsage.add({ usage });
+    if (parsed.usage && typeof parsed.usage === 'object') this.clearUsage.add({ usage: parsed.usage });
     return new Uint8Array(plaintext);
   }
 
@@ -699,7 +710,7 @@ export class ResponseOpener {
       }
       const envelope = parsed.antseed_e2e;
       if (!envelope) {
-        if (parsed.usage && typeof parsed.usage === 'object') this.clearUsage = parsed.usage as UsageLike;
+        if (parsed.usage && typeof parsed.usage === 'object') this.clearUsage.add({ usage: parsed.usage });
         continue;
       }
       if (this.complete) throw new Error('Worker response continued after its end marker');
@@ -716,7 +727,7 @@ export class ResponseOpener {
       }
       const innerData = eventData(plaintext);
       const usage = innerData ? usageOf(innerData) : null;
-      if (usage) this.authenticatedUsage = usage;
+      if (usage) this.authenticatedUsage.add({ usage });
       out += `${plaintext}\n\n`;
     }
     return new TextEncoder().encode(out);

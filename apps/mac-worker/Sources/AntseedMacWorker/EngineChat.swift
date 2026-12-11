@@ -203,7 +203,8 @@ enum EngineChat {
         var toolCalls: [[String: Any]]?
         var finishReason: String?
         var tokensPerSecond: Double?
-        var usage: (prompt: Int, completion: Int)?
+        /// The tokens a usage object reports, read as the seller bills them (`usageCounts`).
+        var usage: Usage?
         /// The reply's binding to the engine's execution witness, on the finish chunk when asked for.
         var witness: EngineWitness.Binding?
     }
@@ -219,12 +220,54 @@ enum EngineChat {
         if let calls = delta?["tool_calls"] as? [[String: Any]], !calls.isEmpty { event.toolCalls = calls }
         event.finishReason = choice?["finish_reason"] as? String
         event.tokensPerSecond = (object["tensorfold"] as? [String: Any])?["tokens_per_second"] as? Double
-        if let reported = object["usage"] as? [String: Any],
-           let prompt = reported["prompt_tokens"] as? Int, let completion = reported["completion_tokens"] as? Int {
-            event.usage = (prompt, completion)
+        if let reported = object["usage"] as? [String: Any] {
+            let usage = usageCounts(reported)
+            if usage.prompt > 0 || usage.completion > 0 { event.usage = usage }
         }
         if let witness = object["execution_witness"] as? [String: Any] { event.witness = EngineWitness.binding(witness) }
         return event
+    }
+
+    /// Token counts an answer is billed on: `prompt` includes the cache hits (`cached`) and any cache write.
+    struct Usage: Equatable {
+        var prompt = 0
+        var cached = 0
+        var completion = 0
+
+        /// Folds in another report of the same answer as the seller does (UsageTally in @antseed/buyer-core):
+        /// the input and its cache hits from the report with the most input, the largest output.
+        mutating func add(_ report: Usage) {
+            if report.prompt > 0, report.prompt >= prompt { (prompt, cached) = (report.prompt, report.cached) }
+            completion = max(completion, report.completion)
+        }
+    }
+
+    /// A usage object's token counts, read as the seller bills them (extractUsage in
+    /// @antseed/api-adapter), so the worker owes, the seller bills and the buyer attributes the same
+    /// cost. Cache hits come as a subset of the input (`prompt_tokens`, or `input_tokens` with
+    /// `input_tokens_details.cached_tokens`) or beside a fresh-only `input_tokens`
+    /// (`cache_read_input_tokens`, `prompt_cache_hit_tokens`); both fields for one hit count once.
+    static func usageCounts(_ usage: [String: Any]) -> Usage {
+        func given(_ value: Any?) -> Any? { value is NSNull ? nil : value }
+        func count(_ value: Any?) -> Int {
+            let number = (value as? NSNumber)?.doubleValue ?? (value as? String).flatMap { Double($0) } ?? 0
+            guard number.isFinite, number > 0 else { return 0 }
+            return number >= Double(Int.max) ? Int.max : Int(number.rounded(.down))
+        }
+        let promptDetails = usage["prompt_tokens_details"] as? [String: Any] ?? [:]
+        let inputDetails = usage["input_tokens_details"] as? [String: Any] ?? [:]
+        let hasPromptTokens = given(usage["prompt_tokens"]) != nil
+        let baseInput = count(given(usage["prompt_tokens"]) ?? usage["input_tokens"])
+        let completion = count(given(usage["completion_tokens"]) ?? usage["output_tokens"])
+        let subsetCached = count(given(promptDetails["cached_tokens"]) ?? inputDetails["cached_tokens"])
+        let separateCached = count(given(usage["cache_read_input_tokens"]) ?? usage["prompt_cache_hit_tokens"])
+        let cached = max(subsetCached, separateCached)
+        // A present (even null) input_tokens_details.cached_tokens means subset counts, as prompt_tokens does.
+        if hasPromptTokens || inputDetails["cached_tokens"] != nil {
+            return Usage(prompt: baseInput, cached: cached, completion: completion)
+        }
+        let fresh = baseInput + count(usage["cache_creation_input_tokens"])
+        return Usage(prompt: fresh + cached, cached: cached, completion: completion)
     }
 
     /// Joins streamed tool-call deltas into whole calls, for an answer that isn't streamed.
@@ -288,12 +331,15 @@ enum EngineChat {
             ]
         }
 
+        /// The answer's usage, in the form the seller reads back as exactly these counts (`usageCounts`).
         static func usage(_ result: LocalModel.Result) -> [String: Any] {
-            [
+            var usage: [String: Any] = [
                 "prompt_tokens": result.promptTokens,
                 "completion_tokens": result.completionTokens,
                 "total_tokens": result.promptTokens + result.completionTokens,
             ]
+            if result.cachedTokens > 0 { usage["prompt_tokens_details"] = ["cached_tokens": result.cachedTokens] }
+            return usage
         }
 
         /// The stream's usage event, which the buyer is charged on.

@@ -926,8 +926,8 @@ final class WorkerController: ObservableObject {
     /// A channel this Mac served on ended: compare what the pool credited it there with the most
     /// the buyer's payments attributed to it (`trusted`). An honest pool settles an auth that pays
     /// at least that, so a shortfall means it settled an older payment and closed without the newer
-    /// one. The pool's seller can still pay it from what the channel holds during the pool's claim
-    /// window (WorkerPayment.closedChannelNote); this Mac sends no transaction.
+    /// one. The pool's seller can still pay it from what the channel holds until that is released
+    /// (WorkerPayment.closedChannelNote); this Mac sends no transaction.
     private func checkClosedChannel(_ channel: String, trusted: UInt64, pool: String) async {
         let rpcURLs = config.rpcURLs
         guard !rpcURLs.isEmpty else { return }
@@ -1037,14 +1037,16 @@ final class WorkerController: ObservableObject {
         }
         // The channel and price this request's answer is owed on, once admitted: settled when it ends.
         var owed: (channel: String, price: WorkerPayment.Price)?
-        var answered: (promptTokens: Int, completionTokens: Int)?
+        var answered: (promptTokens: Int, cachedTokens: Int, completionTokens: Int)?
         defer {
             let cutOff = sentOutput.remove(id) != nil
             if let owed {
                 if let answered, !Task.isCancelled {
                     // The pool took it whole, but the buyer may not have yet: owed once the pool says the
                     // buyer took its end, cut off when it cancels it first.
-                    deliveries.sent(id, channel: owed.channel, cost: WorkerPayment.cost(promptTokens: answered.promptTokens, completionTokens: answered.completionTokens, price: owed.price))
+                    // Priced on the usage it sealed (EngineChat.Response.usage), cache hits at the cached price.
+                    deliveries.sent(id, channel: owed.channel, cost: WorkerPayment.cost(promptTokens: answered.promptTokens, cachedTokens: answered.cachedTokens,
+                                                                                       completionTokens: answered.completionTokens, price: owed.price))
                 } else if answered != nil || cutOff {
                     // Output sent and then cut off (cancelled, failed, or the pool connection
                     // dropped): not owed, since the buyer never pays for an answer without its end,
@@ -1121,7 +1123,7 @@ final class WorkerController: ObservableObject {
             guard let result = try await generateAndSend(id: id, model: model, service: service, chat: chat, maxTokens: maxTokens, promptLimit: promptLimit,
                                                          temperature: generation.temperature, stream: generation.stream,
                                                          sealer: opened.sealer, connection: connection) else { return }
-            answered = (result.promptTokens, result.completionTokens)
+            answered = (result.promptTokens, result.cachedTokens, result.completionTokens)
             let calls = result.toolCalls.isEmpty ? "" : " · \(result.toolCalls.count) tool call(s)"
             log("answered with TensorFold: \(result.promptTokens) in / \(result.completionTokens) out\(calls) · \(Int(result.tokensPerSecond)) tok/s · sealed for the buyer")
             requestStats()

@@ -127,8 +127,10 @@ describe('worker payments', () => {
 
   it('prices an answer exactly as the buyer does', () => {
     const price = { inputUsdPerMillion: 0.15, outputUsdPerMillion: 0.6, cachedInputUsdPerMillion: 0.075 };
-    const usage = usageCounts({ prompt_tokens: 1234, completion_tokens: 567, prompt_tokens_details: { cached_tokens: 200 } });
+    const usage = usageCounts({ inputTokens: 1234, freshInputTokens: 1034, cachedInputTokens: 200, outputTokens: 567 });
+    expect(usage).toEqual({ inputTokens: 1234n, cachedInputTokens: 200n, outputTokens: 567n });
     expect(answerCostUsdc(usage, price)).toBe(computeCostUsdc(1034, 567, price, 200));
+    expect(usageCounts(null)).toEqual({ inputTokens: 0n, cachedInputTokens: 0n, outputTokens: 0n });
   });
 
   it('lets a buyer that never pays run only MAX_UNPAID_ANSWERS answers ahead on a channel', () => {

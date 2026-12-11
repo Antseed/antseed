@@ -319,4 +319,30 @@ final class InteropTests: XCTestCase {
         let signature = try P256.Signing.ECDSASignature(derRepresentation: Data(base64Encoded: attestation["signature"] as! String)!)
         XCTAssertTrue(signer.publicKey.isValidSignature(signature, for: Data(message.utf8)))
     }
+
+    /// parseResponseUsage and computeUsageCostUsdc in @antseed/buyer-core: what a seller bills, at $3 fresh,
+    /// $0.30 cached and $15 out per million.
+    func testReadsUsageAndPricesItAsTheSellerBillsIt() throws {
+        let price = WorkerPayment.Price(input: 3, output: 15, cachedInput: 0.3)
+        let vectors: [(json: String, prompt: Int, cached: Int, completion: Int, cost: UInt64)] = [
+            (#"{"prompt_tokens":1000,"completion_tokens":400,"prompt_cache_hit_tokens":900,"prompt_cache_miss_tokens":100}"#, 1000, 900, 400, 6570),
+            (#"{"input_tokens":1000,"output_tokens":400,"input_tokens_details":{"cached_tokens":900}}"#, 1000, 900, 400, 6570),
+            (#"{"prompt_tokens":1000,"completion_tokens":400,"prompt_tokens_details":{"cached_tokens":900},"cache_read_input_tokens":900}"#, 1000, 900, 400, 6570),
+            (#"{"input_tokens":50,"cache_creation_input_tokens":50,"cache_read_input_tokens":900,"output_tokens":400}"#, 1000, 900, 400, 6570),
+            (#"{"prompt_tokens":26,"completion_tokens":10}"#, 26, 0, 10, 228),
+            (#"{"input_tokens":7,"output_tokens":3,"input_tokens_details":{"cached_tokens":null},"cache_read_input_tokens":2}"#, 7, 2, 3, 61),
+            (#"{"prompt_tokens":null,"input_tokens":12,"cache_read_input_tokens":4,"completion_tokens":5}"#, 16, 4, 5, 112),
+        ]
+        for vector in vectors {
+            let object = try XCTUnwrap(JSONSerialization.jsonObject(with: Data(vector.json.utf8)) as? [String: Any])
+            let usage = EngineChat.usageCounts(object)
+            XCTAssertEqual(usage, EngineChat.Usage(prompt: vector.prompt, cached: vector.cached, completion: vector.completion), vector.json)
+            // The usage the worker seals for those counts reads back as them, and it owes what the seller bills.
+            let result = LocalModel.Result(text: "", toolCalls: [], finishReason: "stop", promptTokens: usage.prompt,
+                                           completionTokens: usage.completion, tokensPerSecond: 0, cachedTokens: usage.cached)
+            XCTAssertEqual(EngineChat.usageCounts(EngineChat.Response.usage(result)), usage, vector.json)
+            XCTAssertEqual(WorkerPayment.cost(promptTokens: usage.prompt, cachedTokens: usage.cached, completionTokens: usage.completion, price: price),
+                           vector.cost, vector.json)
+        }
+    }
 }

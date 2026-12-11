@@ -44,6 +44,7 @@ import type {
 } from './types/http.js';
 import {
   computeCostUsdc,
+  computeUsageCostUsdc,
   estimateTokensFromBytesSampled,
 } from './payments/pricing.js';
 import { debugLog, debugWarn, isContentFreeLogging } from './utils/debug.js';
@@ -1394,12 +1395,8 @@ export class SellerRequestHandler {
         // The buyer validates the cost independently and responds with SpendingAuth.
         if (spm && isBillable) {
           const usage = responseUsage;
-          const tokenCostUsdc = computeCostUsdc(
-            usage.freshInputTokens,
-            usage.outputTokens,
-            requestPricing,
-            usage.cachedInputTokens,
-          );
+          // The same rule a buyer and a colony worker price an answer by.
+          const tokenCostUsdc = computeUsageCostUsdc(usage, requestPricing);
           const costUsdc = tokenCostUsdc + unitCostUsdc;
           // Only the channel that admitted this request, never one that replaced it.
           const current = spm.getChannelByPeer(buyerPeerId);
