@@ -239,6 +239,51 @@ describe('LocalRouter', () => {
     expect(router.selectPeer(naming('api402'), [other, mixed])?.peerId).toBe(mixed.peerId);
   });
 
+  it('never checks a chat request against a data-only offer of the same name, listed first or named', () => {
+    const router = new LocalRouter({ maxPricing: { defaults: { inputUsdPerMillion: 5, outputUsdPerMillion: 5 } } });
+    const free = { inputUsdPerMillion: 0, outputUsdPerMillion: 0 };
+    const dear = { inputUsdPerMillion: 50, outputUsdPerMillion: 50 };
+    // The data provider comes first and lists a zero token price for the name; the chat provider is over the cap.
+    const peer = makePeer({
+      providers: ['api402', 'chat'],
+      providerPricing: { api402: { defaults: free, services: { flights: free } }, chat: { defaults: dear, services: { flights: dear } } },
+      providerServiceApiProtocols: {
+        api402: { services: { flights: ['http-402'] } },
+        chat: { services: { flights: ['openai-chat-completions'] } },
+      },
+      providerServiceUnitBillingModels: dataServiceOf('api402').providerServiceUnitBillingModels,
+    });
+    expect(router.allowsPeerForPolicy(makeRequest('flights'), peer)).toBe(false);
+    expect(router.selectPeer(makeRequest('flights'), [peer])).toBeNull();
+    const namingData = { ...makeRequest('flights'), headers: { ...makeRequest('flights').headers, 'x-antseed-provider': 'api402' } };
+    expect(router.allowsPeerForPolicy(namingData, peer)).toBe(false);
+    // A seller that offers the name only as a data service has no provider for a chat request.
+    const dataOnly = makePeer({ providers: ['api402'], providerPricing: { api402: { defaults: free, services: { flights: free } } }, ...dataServiceOf('api402') });
+    expect(router.allowsPeerForPolicy(makeRequest('flights'), dataOnly)).toBe(false);
+    expect(router.selectPeer(makeRequest('flights'), [dataOnly])).toBeNull();
+    // A provider that announces no protocols still serves as before.
+    const legacy = makePeer({ providers: ['chat'], providerPricing: { chat: { defaults: free, services: { flights: free } } } });
+    expect(router.selectPeer(makeRequest('flights'), [legacy])?.peerId).toBe(legacy.peerId);
+  });
+
+  it('skips a seller reporting a named data provider failing in automatic routing, and still lets a pin reach it', () => {
+    const router = new LocalRouter({ maxPricing: { defaults: { inputUsdPerMillion: 1_000, outputUsdPerMillion: 1_000 } } });
+    // The cheaper seller reports the named provider's service failing.
+    const failing = makePeer({
+      peerId: '1'.repeat(40) as PeerInfo['peerId'],
+      providers: ['api402'],
+      ...dataServiceOf('api402', 0.01),
+      providerServiceHealth: { api402: { services: { flights: { status: 'failing', reason: 'timeout' } } } },
+    });
+    const healthy = makePeer({ peerId: '2'.repeat(40) as PeerInfo['peerId'], providers: ['api402'], ...dataServiceOf('api402', 0.05) });
+    const request = { ...makeRequest('flights'), path: '/v1/data/flights/search' };
+    const named = { ...request, headers: { ...request.headers, 'x-antseed-provider': 'api402' } };
+    expect(router.selectPeer(named, [failing, healthy])?.peerId).toBe(healthy.peerId);
+    expect(router.selectPeer(named, [failing])).toBeNull();
+    // A pinned call is checked against policy only, and still reaches the named provider on its seller.
+    expect(router.allowsPeerForPolicy(named, failing)).toBe(true);
+  });
+
   it('prices a data call that names no provider at the provider the seller will serve it through', () => {
     const router = new LocalRouter({ maxPricing: { defaults: { inputUsdPerMillion: 1_000, outputUsdPerMillion: 1_000 } } });
     // The seller serves it through its first healthy provider on http-402 ($0.10). Its second ($0.01)
