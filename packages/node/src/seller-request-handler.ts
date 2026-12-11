@@ -1867,7 +1867,9 @@ export class SellerRequestHandler {
       provider = pick(serving.filter((candidate) =>
         candidate.name.toLowerCase() === requestedProvider || this.announcedProviderId(candidate.name) === requestedProvider));
     }
-    if (!provider && !(videoRoute && requestedProvider)) {
+    // A video job, or a data call, named to one provider never runs on another:
+    // the other could be a different API or account, under different terms.
+    if (!provider && !((videoRoute || dataRoute) && requestedProvider)) {
       provider = pick(serving);
     }
     return provider;
