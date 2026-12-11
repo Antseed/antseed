@@ -1,6 +1,6 @@
 import { isAddress, type Address, type Hex } from 'viem';
 import { epochBatches } from '@antseed/wallet-config';
-import type { ColonyState } from '../api';
+import type { ColonyEpoch, ColonyState } from '../api';
 import { sameWallet, WalletChangedError, WalletStepError, type ActiveWallet, type SentTransaction } from './pool-transaction';
 
 /** Whether `state` is what the pool holds now, not the Mac app's last read from before a read failed. */
@@ -17,7 +17,7 @@ function isFresh(state: ColonyState | null): state is ColonyState {
  * one from a block before the pull at `pulledAt`) there is no telling what to
  * claim, so this throws rather than claim nothing and report success.
  */
-export function colonyAntsToClaim(fresh: ColonyState | null, pulledAt?: bigint): { antsEpochs: number[]; workerAntsEpochs: number[]; outright: boolean } {
+export function colonyAntsToClaim(fresh: ColonyState | null, pulledAt?: bigint): { antsEpochs: ColonyEpochGroup[]; workerAntsEpochs: ColonyEpochGroup[]; outright: boolean } {
   if (!isFresh(fresh)) throw new Error('Could not read what is left to claim after pulling the pool’s ANTS. Choose Claim again.');
   const { claim } = fresh;
   if (claim?.antsError) throw new Error(`Could not read the ANTS left to claim (${claim.antsError}). Choose Claim again.`);
@@ -26,7 +26,12 @@ export function colonyAntsToClaim(fresh: ColonyState | null, pulledAt?: bigint):
   }
   // Until ANTS transfers open the pool can't send ANTS: they stay owed there, and only USDC is claimed.
   if (!claim?.antsTransferable) return { antsEpochs: [], workerAntsEpochs: [], outright: false };
-  return { antsEpochs: claim.antsEpochs, workerAntsEpochs: claim.workerAntsEpochs, outright: BigInt(claim.outrightAnts) > 0n };
+  const antsEpochs = groupBySource(claim.antsEpochs);
+  const workerAntsEpochs = groupBySource(claim.workerAntsEpochs);
+  if (antsEpochs.invalid + workerAntsEpochs.invalid > 0) {
+    throw new Error('Antseed Colony listed ANTS epochs this page can’t read, so no ANTS were claimed. Update the app and try again.');
+  }
+  return { antsEpochs: antsEpochs.groups, workerAntsEpochs: workerAntsEpochs.groups, outright: BigInt(claim.outrightAnts) > 0n };
 }
 
 /** Whether a claim from this state can send ANTS now. */
@@ -34,31 +39,35 @@ export function colonyAntsTransferable(state: ColonyState | null): boolean {
   return state?.claim?.antsTransferable !== false;
 }
 
-/** The epochs a claim pulls from one emissions contract (lowercase address). */
-export interface ColonyPullGroup {
+/** The epochs a claim pulls from, or claims ANTS of, one emissions contract (lowercase address). */
+export interface ColonyEpochGroup {
   source: Address;
   epochs: number[];
 }
 
 /**
- * The pulls the Mac app lists (`unpulledEpochs`), grouped by the emissions
- * contract each comes from, each epoch once (in the order listed). `invalid`
- * counts entries without an epoch and an address, which a claim refuses rather
- * than skip.
+ * `entries` grouped by emissions contract, each epoch once (in the order listed): one pull or ANTS
+ * claim names one contract. `invalid` counts entries without an epoch and an address, which a claim
+ * refuses rather than skip.
  */
-export function colonyPulls(state: ColonyState | null): { groups: ColonyPullGroup[]; count: number; invalid: number } {
+function groupBySource(entries: readonly ColonyEpoch[] | undefined): { groups: ColonyEpochGroup[]; count: number; invalid: number } {
   const bySource = new Map<Address, Set<number>>();
   let invalid = 0;
-  for (const pull of state?.claim?.unpulledEpochs ?? []) {
-    if (!Number.isSafeInteger(pull?.epoch) || pull.epoch < 0 || !isAddress(pull.source ?? '', { strict: false })) {
+  for (const entry of entries ?? []) {
+    if (!Number.isSafeInteger(entry?.epoch) || entry.epoch < 0 || !isAddress(entry.source ?? '', { strict: false })) {
       invalid++;
       continue;
     }
-    const source = pull.source.toLowerCase() as Address;
-    bySource.set(source, (bySource.get(source) ?? new Set()).add(pull.epoch));
+    const source = entry.source.toLowerCase() as Address;
+    bySource.set(source, (bySource.get(source) ?? new Set()).add(entry.epoch));
   }
   const groups = [...bySource].map(([source, epochs]) => ({ source, epochs: [...epochs] }));
   return { groups, count: groups.reduce((sum, group) => sum + group.epochs.length, 0), invalid };
+}
+
+/** The pulls the Mac app lists (`unpulledEpochs`), grouped by the emissions contract each comes from. */
+export function colonyPulls(state: ColonyState | null): { groups: ColonyEpochGroup[]; count: number; invalid: number } {
+  return groupBySource(state?.claim?.unpulledEpochs);
 }
 
 /**
@@ -76,32 +85,15 @@ export function colonyClaimable(state: ColonyState | null): { usdc: bigint; ants
   return { usdc, ants, antsOpen, antsError, unpulled, nothing: usdc === 0n && (!antsOpen || ants === 0n) && unpulled === 0 };
 }
 
-/** A pool transaction a claim sends. */
+/**
+ * A pool transaction a claim sends. Every pull and ANTS claim names its emissions contract: the pool
+ * takes the registry's current one or one it settled under (else `UnknownEmissionsSource`), so a
+ * pull planned for one contract never runs against another.
+ */
 export type ColonyClaimCall =
   | { functionName: 'claimUsdc' | 'claimOwedAnts'; args?: undefined }
-  | { functionName: 'claimAnts' | 'claimEpochEmissions'; args: readonly [readonly bigint[]] }
-  | { functionName: 'claimAntsFor' | 'claimEpochEmissionsFrom'; args: readonly [Address, readonly bigint[]] };
-
-/** The chain reads that choose a pull's call right before it is sent. */
-export interface ColonyEmissionsReads {
-  /** Whether the pool settled under `source` (`emissionsSource`), so claimEpochEmissionsFrom takes it. */
-  recorded: (pool: Address, source: Address) => Promise<boolean>;
-  /** The emissions contract the pool's registry names now: claimEpochEmissions pulls from it. */
-  current: (pool: Address) => Promise<string>;
-}
-
-/**
- * The call that pulls `epochs` from exactly `source`: by name once the pool settled under it, else
- * (only ever the registry's current contract, not recorded yet) claimEpochEmissions, after checking
- * the registry still names it, so a pull planned for one contract never runs against another.
- */
-async function pullCall(reads: ColonyEmissionsReads, pool: Address, source: Address, epochs: number[]): Promise<ColonyClaimCall> {
-  const args = epochs.map(BigInt);
-  if (await reads.recorded(pool, source)) return { functionName: 'claimEpochEmissionsFrom', args: [source, args] };
-  const now = (await reads.current(pool)).toLowerCase();
-  if (now !== source) throw new Error(`the pool’s registry now names emissions contract ${now}, not ${source}`);
-  return { functionName: 'claimEpochEmissions', args: [args] };
-}
+  | { functionName: 'claimAnts' | 'claimEpochEmissions'; args: readonly [Address, readonly bigint[]] }
+  | { functionName: 'claimAntsFor'; args: readonly [Address, Address, readonly bigint[]] };
 
 /** What a claim did: the last transaction sent, whether any of them paid the wallet, what confirmed and what it left undone. */
 export interface ColonyClaimResult {
@@ -157,14 +149,13 @@ function sameClaim(start: ColonyState, next: ColonyState): boolean {
  */
 export async function claimColonyRewards(
   colony: ColonyState,
-  { send, reload, onStep, wallet, emissions }: {
+  { send, reload, onStep, wallet }: {
     send: (pool: string, call: ColonyClaimCall, account: Address) => Promise<SentTransaction>;
     /** Antseed Colony's answer now; with `minBlock`, read at that block or later. */
     reload: (minBlock?: bigint) => Promise<ColonyState | null>;
     onStep: (step: string) => void;
     /** The wallet the page sends from now. */
     wallet: () => ActiveWallet;
-    emissions: ColonyEmissionsReads;
   },
 ): Promise<ColonyClaimResult> {
   const start = wallet();
@@ -211,7 +202,8 @@ export async function claimColonyRewards(
         for (const epochs of epochBatches(sourceEpochs)) {
           onStep('Pulling the pool’s ANTS for finished epochs…');
           try {
-            pulledAt = (await step('the pull of the pool’s ANTS', await pullCall(emissions, pool, source, epochs), false)).block;
+            const call: ColonyClaimCall = { functionName: 'claimEpochEmissions', args: [source, epochs.map(BigInt)] };
+            pulledAt = (await step('the pull of the pool’s ANTS', call, false)).block;
           } catch (error) {
             // The user stopped at the wallet, or it switched: send nothing more.
             if (error instanceof WalletChangedError || error instanceof WalletStepError) throw error;
@@ -230,14 +222,19 @@ export async function claimColonyRewards(
         }
       }
       const { antsEpochs, workerAntsEpochs, outright } = colonyAntsToClaim(fresh, pulledAt);
-      for (const epochs of epochBatches(antsEpochs)) {
-        onStep('Claiming ANTS…');
-        await step('ANTS', { functionName: 'claimAnts', args: [epochs.map(BigInt)] }, true);
+      // One claim per emissions contract (and MAX_EPOCHS_PER_CLAIM epochs): the pool keys ANTS by both.
+      for (const { source, epochs: sourceEpochs } of antsEpochs) {
+        for (const epochs of epochBatches(sourceEpochs)) {
+          onStep('Claiming ANTS…');
+          await step('ANTS', { functionName: 'claimAnts', args: [source, epochs.map(BigInt)] }, true);
+        }
       }
       // ANTS from before the link stay with the Mac's key; the pool sends them to this wallet.
-      for (const epochs of epochBatches(workerAntsEpochs)) {
-        onStep('Claiming this Mac’s earlier ANTS…');
-        await step('this Mac’s earlier ANTS', { functionName: 'claimAntsFor', args: [worker as Address, epochs.map(BigInt)] }, true);
+      for (const { source, epochs: sourceEpochs } of workerAntsEpochs) {
+        for (const epochs of epochBatches(sourceEpochs)) {
+          onStep('Claiming this Mac’s earlier ANTS…');
+          await step('this Mac’s earlier ANTS', { functionName: 'claimAntsFor', args: [worker as Address, source, epochs.map(BigInt)] }, true);
+        }
       }
       // Not by epoch: the operator fee, or an epoch nobody earned in, which a pull above may just have credited.
       if (outright) {

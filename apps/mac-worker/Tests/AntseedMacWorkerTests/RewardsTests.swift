@@ -98,6 +98,28 @@ final class RewardsTests: XCTestCase {
     /// The epoch a call names in its last argument word.
     private static func epoch(_ arguments: String) -> UInt64 { UInt64(arguments.suffix(16), radix: 16) ?? .max }
 
+    /// A call's argument word `index` (0-based) as a number, or as a lowercase 0x address.
+    private static func argument(_ arguments: String, _ index: Int) -> UInt64 {
+        epoch(String(arguments.dropFirst(64 * index).prefix(64)))
+    }
+    private static func address(_ arguments: String, _ index: Int) -> String {
+        "0x" + String(arguments.dropFirst(64 * index + 24).prefix(40)).lowercased()
+    }
+
+    /// The pool's ANTS views by their (emissions contract, epoch) signatures, the only ones it has: `weight`
+    /// answers epochWeight(source, epoch, account), `owed` pendingAnts(account, source, [epoch]).
+    private func ledger(weight: @escaping (String, UInt64, String) -> UInt64, owed: @escaping (String, String, UInt64) -> UInt64 = { _, _, _ in 0 }) {
+        StubPoolRPC.on("epochWeight(address,uint256,address)") { arguments in
+            StubPoolRPC.word(weight(RewardsTests.address(arguments, 0), RewardsTests.argument(arguments, 1), RewardsTests.address(arguments, 2)))
+        }
+        StubPoolRPC.on("pendingAnts(address,address,uint256[])") { arguments in
+            // The account, the source, the array's offset (three head words) and length, then the epoch.
+            XCTAssertEqual(RewardsTests.argument(arguments, 2), 0x60)
+            XCTAssertEqual(RewardsTests.argument(arguments, 3), 1)
+            return StubPoolRPC.word(owed(RewardsTests.address(arguments, 0), RewardsTests.address(arguments, 1), RewardsTests.argument(arguments, 4)))
+        }
+    }
+
     /// A pool three epochs in that can send ANTS, where nobody has weight or USDC, and `other` takes
     /// the 10% operator fee and the remainder.
     override func setUp() {
@@ -159,12 +181,12 @@ final class RewardsTests: XCTestCase {
         XCTAssertEqual(rewards.outrightAnts, 5)
         XCTAssertEqual(rewards.ants, 5, "the outright balance is claimable ANTS")
         XCTAssertEqual(rewards.antsEpochs, [])
-        XCTAssertEqual(rewards.unpulledEpochs, [1], "a pull of the rewarded epoch pays the fee")
+        XCTAssertEqual(rewards.unpulled.map(\.epoch), [1], "a pull of the rewarded epoch pays the fee")
         XCTAssertFalse(rewards.isEmpty)
 
         let key = try await chain().colonyRewards(pool: pool, account: worker)
         XCTAssertEqual(key.outrightAnts, 9)
-        XCTAssertEqual(key.unpulledEpochs, [], "a pull credits the key nothing")
+        XCTAssertEqual(key.unpulled, [], "a pull credits the key nothing")
         let merged = rewards.adding(worker: key)
         XCTAssertEqual(merged.ants, 5)
         XCTAssertEqual(merged.outrightAnts, 5)
@@ -174,10 +196,10 @@ final class RewardsTests: XCTestCase {
         let wallet = wallet
         StubPoolRPC.on("remainderRecipient()") { _ in StubPoolRPC.word(address: wallet) }
         rewarded([0, 2])
-        StubPoolRPC.on("epochTotalWeight(uint256)") { arguments in StubPoolRPC.word(RewardsTests.epoch(arguments) == 0 ? 10 : 0) }
+        StubPoolRPC.on("epochTotalWeight(address,uint256)") { arguments in StubPoolRPC.word(RewardsTests.epoch(arguments) == 0 ? 10 : 0) }
 
         let rewards = try await chain().colonyRewards(pool: pool, account: wallet)
-        XCTAssertEqual(rewards.unpulledEpochs, [2])
+        XCTAssertEqual(rewards.unpulled.map(\.epoch), [2])
         XCTAssertEqual(rewards.ants, 0)
     }
 
@@ -238,16 +260,15 @@ final class RewardsTests: XCTestCase {
         // Both contracts are in epoch 3: epoch 1 under the earlier one has ended, epochs 3 and 5 have not.
         listed([(earlier, 1), (current, 3), (earlier, 5)])
         StubPoolRPC.on("currentEpoch()") { _ in StubPoolRPC.word(3) }
-        StubPoolRPC.on("epochWeight(uint256,address)") { arguments in
-            StubPoolRPC.word([1, 3, 5].contains(RewardsTests.epoch(arguments)) ? 4 : 0)
-        }
+        // The wallet earned in epoch 1 of the earlier contract only, and in epochs 3 and 5 of both.
+        ledger(weight: { source, epoch, _ in source == earlier && epoch == 1 || [3, 5].contains(epoch) ? 4 : 0 })
         rewarded([1, 3, 5])
 
         let rewards = try await chain().colonyRewards(pool: pool, account: wallet)
         XCTAssertEqual(rewards.emissions, current)
-        XCTAssertEqual(rewards.unpulled, [EmissionsPull(source: earlier, epoch: 1)], "only what has ended on its own contract")
+        XCTAssertEqual(rewards.unpulled, [SourceEpoch(source: earlier, epoch: 1)], "only what has ended on its own contract")
         XCTAssertFalse(rewards.isEmpty)
-        let json = try XCTUnwrap(rewards.unpulledJSON.first)
+        let json = try XCTUnwrap(SourceEpoch.json(rewards.unpulled).first)
         XCTAssertEqual(json["source"] as? String, earlier)
         XCTAssertEqual(json["epoch"] as? Int, 1)
     }
@@ -268,12 +289,13 @@ final class RewardsTests: XCTestCase {
         StubPoolRPC.on("emissionsSourceAt(uint256)") { arguments in StubPoolRPC.word(address: sources[Int(RewardsTests.epoch(arguments))]) }
         // The wallet earned in epoch 7 under the earlier contract; its pull unlisted it and funded the pool.
         listed([])
-        // epochWeight names the epoch first, then the account.
-        StubPoolRPC.on("epochWeight(uint256,address)") { arguments in StubPoolRPC.word(RewardsTests.epoch(String(arguments.prefix(64))) == 7 ? 4 : 0) }
-        StubPoolRPC.on("pendingAnts(address,uint256[])") { arguments in StubPoolRPC.word(RewardsTests.epoch(arguments) == 7 ? 11 : 0) }
+        ledger(
+            weight: { source, epoch, _ in source == earlier && epoch == 7 ? 4 : 0 },
+            owed: { _, source, epoch in source == earlier && epoch == 7 ? 11 : 0 }
+        )
 
         let rewards = try await chain().colonyRewards(pool: pool, account: wallet)
-        XCTAssertEqual(rewards.antsEpochs, [7])
+        XCTAssertEqual(rewards.antsEpochs, [SourceEpoch(source: earlier, epoch: 7)])
         XCTAssertEqual(rewards.ants, 11)
         XCTAssertEqual(rewards.unpulled, [])
         // Nor is an epoch past every contract's clock asked about.
@@ -286,15 +308,46 @@ final class RewardsTests: XCTestCase {
     func testThePaymentsPageGetsEachEpochWithItsSource() {
         let current = "0x6000000000000000000000000000000000000006"
         let earlier = "0x7000000000000000000000000000000000000007"
-        let rewards = ColonyRewards(
-            usdc: 0, ants: 0, antsEpochs: [],
-            unpulled: [EmissionsPull(source: current, epoch: 2), EmissionsPull(source: earlier, epoch: 2)],
-            emissions: current
-        )
-        XCTAssertEqual(rewards.unpulledEpochs, [2])
-        XCTAssertEqual(rewards.unpulledJSON.count, 2)
-        XCTAssertEqual(rewards.unpulledJSON.map { $0["source"] as? String }, [current, earlier])
-        XCTAssertEqual(rewards.unpulledJSON.map { $0["epoch"] as? Int }, [2, 2])
+        let json = SourceEpoch.json([SourceEpoch(source: current, epoch: 2), SourceEpoch(source: earlier, epoch: 2)])
+        XCTAssertEqual(json.count, 2)
+        XCTAssertEqual(json.map { $0["source"] as? String }, [current, earlier])
+        XCTAssertEqual(json.map { $0["epoch"] as? Int }, [2, 2])
+    }
+
+    /// The same epoch of two emissions contracts is two ledger entries: each weighs, owes and is claimed
+    /// on its own, and the payments page gets every list (`antsEpochs`, `workerAntsEpochs`,
+    /// `unpulledEpochs`) as `{source, epoch}` pairs.
+    @MainActor
+    func testKeepsTheSameEpochOfTwoEmissionsContractsApart() async throws {
+        let api = try colonyAPI(in: try temporaryDirectory())
+        let registry = wallet
+        let current = "0x6000000000000000000000000000000000000006"
+        let earlier = "0x7000000000000000000000000000000000000007"
+        StubPoolRPC.on("registry()") { _ in StubPoolRPC.word(address: registry) }
+        StubPoolRPC.on("emissions()") { _ in StubPoolRPC.word(address: current) }
+        let sources = [earlier, current]
+        StubPoolRPC.on("emissionsSourceCount()") { _ in StubPoolRPC.word(UInt64(sources.count)) }
+        StubPoolRPC.on("emissionsSourceAt(uint256)") { arguments in StubPoolRPC.word(address: sources[Int(RewardsTests.epoch(arguments))]) }
+        listed([])
+        // Epoch 1 of both contracts owes the Mac: 2 ANTS from the earlier one, 3 from the current one.
+        ledger(weight: { _, epoch, _ in epoch == 1 ? 4 : 0 }, owed: { _, source, epoch in epoch == 1 ? (source == earlier ? 2 : 3) : 0 })
+
+        let read = try await state(api)
+        let claim = try XCTUnwrap(read["claim"] as? [String: Any])
+        XCTAssertEqual(claim["ants"] as? String, "5")
+        let epochs = try XCTUnwrap(claim["antsEpochs"] as? [[String: Any]])
+        XCTAssertEqual(epochs.map { $0["source"] as? String }, [current, earlier])
+        XCTAssertEqual(epochs.map { $0["epoch"] as? Int }, [1, 1])
+        XCTAssertEqual((claim["workerAntsEpochs"] as? [[String: Any]])?.count, 0)
+        XCTAssertEqual((claim["unpulledEpochs"] as? [[String: Any]])?.count, 0)
+    }
+
+    /// The selectors these reads use are the pool's own (`forge inspect AntseedColonyPool
+    /// methodIdentifiers`): a signature that drifted from the contract would read nothing.
+    func testUsesThePoolsANTSViewSelectors() {
+        XCTAssertEqual(Chain.selector("epochWeight(address,uint256,address)").hex, "8e965e02")
+        XCTAssertEqual(Chain.selector("pendingAnts(address,address,uint256[])").hex, "05752a66")
+        XCTAssertEqual(Chain.selector("epochTotalWeight(address,uint256)").hex, "f5b145e5")
     }
 
     func testAFeeRecipientOfAPoolWithNoFeePullsNothing() async throws {
@@ -304,7 +357,7 @@ final class RewardsTests: XCTestCase {
         rewarded([1])
 
         let rewards = try await chain().colonyRewards(pool: pool, account: wallet)
-        XCTAssertEqual(rewards.unpulledEpochs, [])
+        XCTAssertEqual(rewards.unpulled, [])
         XCTAssertTrue(rewards.isEmpty)
     }
 
@@ -412,7 +465,7 @@ final class RewardsTests: XCTestCase {
             StubPoolRPC.word(RewardsTests.epoch(arguments) == 2 ? 7 : 0) + StubPoolRPC.word(0)
         }
         let rewards = try await chain().colonyRewards(pool: pool, account: wallet)
-        XCTAssertEqual(rewards.unpulled, [EmissionsPull(source: earlier, epoch: 2)])
+        XCTAssertEqual(rewards.unpulled, [SourceEpoch(source: earlier, epoch: 2)])
     }
 
     /// A pull whose reward can't be read (a short answer) is kept, listed or scanned, so the claim
@@ -422,6 +475,6 @@ final class RewardsTests: XCTestCase {
         StubPoolRPC.on("operatorFeeRecipient()") { _ in StubPoolRPC.word(address: wallet) }
         StubPoolRPC.on("pendingEmissions(address,uint256[])") { _ in "" }
         let rewards = try await chain().colonyRewards(pool: pool, account: wallet)
-        XCTAssertEqual(rewards.unpulledEpochs, [0, 1, 2])
+        XCTAssertEqual(rewards.unpulled.map(\.epoch), [0, 1, 2])
     }
 }

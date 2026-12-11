@@ -1,13 +1,14 @@
 import { describe, expect, it } from 'vitest'
 import { encodeFunctionData } from 'viem'
-import { COLONY_POOL_ABI, REGISTRY_EMISSIONS_ABI } from './abis'
+import { COLONY_POOL_ABI } from './abis'
 
 describe('colony pool ABI', () => {
-  it('encodes the reads that choose which emissions contract a pull names', () => {
+  it('names the emissions contract on every pull and ANTS claim', () => {
     const source = '0x8000000000000000000000000000000000000008'
-    // The selectors AntseedColonyPool and AntseedRegistry expose.
-    expect(encodeFunctionData({ abi: COLONY_POOL_ABI, functionName: 'emissionsSource', args: [source] }).slice(0, 10)).toBe('0xca47288a')
-    expect(encodeFunctionData({ abi: COLONY_POOL_ABI, functionName: 'registry' })).toBe('0x7b103999')
-    expect(encodeFunctionData({ abi: REGISTRY_EMISSIONS_ABI, functionName: 'emissions' })).toBe('0x2267716c')
+    const worker = '0x9000000000000000000000000000000000000009'
+    // The selectors AntseedColonyPool exposes.
+    expect(encodeFunctionData({ abi: COLONY_POOL_ABI, functionName: 'claimEpochEmissions', args: [source, [1n]] }).slice(0, 10)).toBe('0x5d7713de')
+    expect(encodeFunctionData({ abi: COLONY_POOL_ABI, functionName: 'claimAnts', args: [source, [1n]] }).slice(0, 10)).toBe('0xce39dabb')
+    expect(encodeFunctionData({ abi: COLONY_POOL_ABI, functionName: 'claimAntsFor', args: [worker, source, [1n]] }).slice(0, 10)).toBe('0x59418524')
   })
 })

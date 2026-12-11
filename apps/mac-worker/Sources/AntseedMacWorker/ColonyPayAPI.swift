@@ -75,12 +75,17 @@ final class ColonyPayAPI {
     /// `claimFresh` is whether `claim` was read from the chain for this answer; when not, it is the
     /// last read, good to show but not to choose a claim's transactions from. A fresh `claim` with an
     /// `antsError` read its USDC but not its ANTS: only the USDC may be claimed from it.
+    ///
+    /// Every epoch list in `claim` (`antsEpochs`, `workerAntsEpochs`, `unpulledEpochs`) is an array of
+    /// (emissions contract, epoch) pairs, `[{"source": "0x…", "epoch": 3}]`, since the pool keys ANTS by
+    /// both: the payments page (apps/payments web/src/api.ts `ColonyEpoch`) groups them by source into
+    /// claimAnts(source, epochs), claimAntsFor(worker, source, epochs) and claimEpochEmissions(source, epochs).
     private func colonyState(claimFresh: Bool) -> [String: Any] {
         let claim: Any = payouts.rewards.map {
             [
                 "usdc": ColonyRewards.integerString($0.usdc), "ants": ColonyRewards.integerString($0.ants),
-                "antsEpochs": $0.antsEpochs, "unpulledEpochs": $0.unpulledJSON, "emissions": $0.emissions,
-                "workerAntsEpochs": $0.workerAntsEpochs,
+                "antsEpochs": SourceEpoch.json($0.antsEpochs), "unpulledEpochs": SourceEpoch.json($0.unpulled), "emissions": $0.emissions,
+                "workerAntsEpochs": SourceEpoch.json($0.workerAntsEpochs),
                 "antsTransferable": $0.antsTransferable, "outrightAnts": ColonyRewards.integerString($0.outrightAnts),
                 "block": $0.block, "antsError": $0.antsError ?? NSNull(),
             ] as [String: Any]

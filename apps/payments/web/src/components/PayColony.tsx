@@ -2,13 +2,13 @@ import { useCallback, useEffect, useState } from 'react';
 import { useAccount, useConfig, usePublicClient, useWriteContract } from 'wagmi';
 import { getAccount } from 'wagmi/actions';
 import { formatUnits, type Address, type Hex } from 'viem';
-import { COLONY_POOL_ABI, REGISTRY_EMISSIONS_ABI } from '@antseed/wallet-config/abis';
+import { COLONY_POOL_ABI } from '@antseed/wallet-config/abis';
 import type { PaymentConfig } from '../types';
 import { getColony, signColonyLink, type ColonyState } from '../api';
 import { getErrorMessage, usePaymentNetwork } from '../payment-network';
 import { formatAntsAmount, formatUsd, truncateAddress } from '../utils/format';
 import { ConnectWalletAction } from './ConnectWalletAction';
-import { claimColonyRewards, colonyClaimable, colonyClaimComplete, type ColonyClaimCall, type ColonyEmissionsReads } from './colony-claim';
+import { claimColonyRewards, colonyClaimable, colonyClaimComplete, type ColonyClaimCall } from './colony-claim';
 import { linkColonyPayout } from './colony-link';
 import { confirmPoolTransaction, isWalletRejection, WalletStepError, type ActiveWallet, type SentTransaction } from './pool-transaction';
 
@@ -81,18 +81,6 @@ function usePoolReads(expectedChainId: number | undefined) {
     payoutOf: useCallback(async (pool: Address, worker: Address) =>
       client!.readContract({ address: pool, abi: COLONY_POOL_ABI, functionName: 'payoutOf', args: [worker] }), [client]),
   };
-}
-
-/** Reads the emissions contracts a pull can name, on the component's payment network. */
-function useEmissionsReads(expectedChainId: number | undefined): ColonyEmissionsReads {
-  const client = usePublicClient({ chainId: expectedChainId });
-  const recorded = useCallback(async (pool: Address, source: Address) =>
-    client!.readContract({ address: pool, abi: COLONY_POOL_ABI, functionName: 'emissionsSource', args: [source] }), [client]);
-  const current = useCallback(async (pool: Address) => {
-    const registry = await client!.readContract({ address: pool, abi: COLONY_POOL_ABI, functionName: 'registry' });
-    return client!.readContract({ address: registry, abi: REGISTRY_EMISSIONS_ABI, functionName: 'emissions' });
-  }, [client]);
-  return { recorded, current };
 }
 
 interface PayColonyProps {
@@ -192,7 +180,6 @@ export function PayColonyClaim({ config, colony, onDone, reload }: PayColonyProp
   const network = usePaymentNetwork(config);
   const { targetChainName, wrongChain, isSwitchingChain } = network;
   const send = usePoolTransaction(network);
-  const emissions = useEmissionsReads(network.expectedChainId);
   const wallet = useActiveWallet();
   const [running, setRunning] = useState(false);
   const [step, setStep] = useState<string | null>(null);
@@ -219,7 +206,7 @@ export function PayColonyClaim({ config, colony, onDone, reload }: PayColonyProp
     setError(null);
     setPartial(null);
     try {
-      const result = await claimColonyRewards(colony, { send, reload, onStep: setStep, wallet, emissions });
+      const result = await claimColonyRewards(colony, { send, reload, onStep: setStep, wallet });
       if (colonyClaimComplete(result)) {
         onDone(result.last);
       } else {

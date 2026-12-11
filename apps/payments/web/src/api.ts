@@ -213,8 +213,14 @@ export async function saveFreeTierDelegation(delegation: { staker: string; expir
   });
 }
 
-/** An epoch's ANTS to pull into the pool from the emissions contract `source`. */
-export interface ColonyEmissionsPull {
+/**
+ * One epoch of one emissions contract (`source`, a 0x address): the colony pool keeps ANTS weights,
+ * pulls and claims per pair (epoch N of one emissions contract has nothing to do with epoch N of
+ * another). The Mac app sends every epoch list of `ColonyState.claim` (`antsEpochs`,
+ * `workerAntsEpochs`, `unpulledEpochs`) as an array of these, `[{ "source": "0x…", "epoch": 3 }]`
+ * (ColonyPayAPI.swift `colonyState`, which documents the same shape).
+ */
+export interface ColonyEpoch {
   source: string;
   epoch: number;
 }
@@ -228,18 +234,21 @@ export interface ColonyState {
   claim: {
     usdc: string;
     ants: string;
-    /** Finished epochs with ANTS owed to the payout wallet. */
-    antsEpochs: number[];
+    /** Finished epochs with ANTS owed to the payout wallet, each with its emissions contract: claimAnts(source, epochs). */
+    antsEpochs: ColonyEpoch[];
     /**
      * Finished epochs the pool earned ANTS for but hasn't pulled from emissions yet, each with the
      * emissions contract it is pulled from: the registry's current one (`emissions`) or one it has
      * since replaced.
      */
-    unpulledEpochs: ColonyEmissionsPull[];
+    unpulledEpochs: ColonyEpoch[];
     /** The registry's current emissions contract, when the Mac app read it. */
     emissions: string;
-    /** Epochs whose ANTS stayed with the Mac's key when it linked (older than the link moves); claimAntsFor sends them to the payout. Counted in `ants`. */
-    workerAntsEpochs: number[];
+    /**
+     * Epochs whose ANTS stayed with the Mac's key when it linked (outside what the link moves), each
+     * with its emissions contract: claimAntsFor(worker, source, epochs) sends them to the payout. Counted in `ants`.
+     */
+    workerAntsEpochs: ColonyEpoch[];
     /** Whether the pool can send ANTS yet; false while ANTS transfers are closed (the ANTS stay owed in the pool). */
     antsTransferable: boolean;
     /** ANTS the pool owes the payout wallet outright rather than by epoch (its operator fee, or an epoch nobody earned in); claimOwedAnts sends them. Counted in `ants`. */
