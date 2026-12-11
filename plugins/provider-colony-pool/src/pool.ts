@@ -1178,7 +1178,7 @@ export class ColonyPool {
       if (before && attestedModelKey(before) === attestedModelKey(attested)) continue;
       const { witness } = attested;
       const engine = witness ? `${witness.path}, engine ${witness.engine}, binary ${witness.binary}, text ${witness.text}` : 'none';
-      this.log(`worker ${worker.address} attests ${attested.model} for ${service}, files sha256 ${attested.sha256}, engine binary ${attested.engine ?? 'none'}, engine witness ${engine}`);
+      this.log(`worker ${worker.address} attests ${attested.model} for ${service}, files sha256 ${attested.sha256}, engine binary ${attested.engine}, engine witness ${engine}`);
     }
     this.emitChangeIfNeeded();
   }

@@ -302,60 +302,59 @@ describe('worker attestations', () => {
   });
 
   it('signs the models it attests, sorted by service, and leaves the message unchanged without them', () => {
-    const models = { zeta: { model: 'org/z@1', sha256: 'cd'.repeat(32) }, alpha: { model: 'org/a@2', sha256: 'ab'.repeat(32) } };
+    const models = { zeta: { model: 'org/z@1', sha256: 'cd'.repeat(32), engine: 'ee'.repeat(32) }, alpha: { model: 'org/a@2', sha256: 'ab'.repeat(32), engine: 'ee'.repeat(32) } };
     const { cert, attestation } = attestedWorker({ models });
     expect(isWorkerAttestation(attestation)).toBe(true);
     expect(verifyWorkerAttestation(attestation, cert, { maxAgeS: 60 }).valid).toBe(true);
     const message = workerAttestationMessage(cert.worker, cert.key, attestation);
-    expect(message).toContain(`\nmodels:alpha=org/a@2#${'ab'.repeat(32)},zeta=org/z@1#${'cd'.repeat(32)}\nissued:`);
+    expect(message).toContain(`\nmodels:alpha=org/a@2#${'ab'.repeat(32)}#${'ee'.repeat(32)},zeta=org/z@1#${'cd'.repeat(32)}#${'ee'.repeat(32)}\nissued:`);
     // Other files, or dropping the models, breaks the signature.
-    expect(verifyWorkerAttestation({ ...attestation, models: { ...models, alpha: { model: 'org/a@2', sha256: 'ef'.repeat(32) } } }, cert, { maxAgeS: 60 }).valid).toBe(false);
+    expect(verifyWorkerAttestation({ ...attestation, models: { ...models, alpha: { ...models.alpha, sha256: 'ef'.repeat(32) } } }, cert, { maxAgeS: 60 }).valid).toBe(false);
     expect(verifyWorkerAttestation({ ...attestation, models: undefined }, cert, { maxAgeS: 60 }).valid).toBe(false);
     const { models: _models, ...without } = attestation;
     expect(workerAttestationMessage(cert.worker, cert.key, { ...without, models: {} })).toBe(workerAttestationMessage(cert.worker, cert.key, without));
     expect(workerAttestationMessage(cert.worker, cert.key, without)).not.toContain('models:');
-    for (const bad of [{ a: { model: 'org/a', sha256: 'ab'.repeat(32) } }, { a: { model: 'org/a@1', sha256: 'AB'.repeat(32) } }, { 'a,b': { model: 'org/a@1', sha256: 'ab'.repeat(32) } }, { a: 'org/a@1' }]) {
+    const engine = 'ee'.repeat(32);
+    for (const bad of [{ a: { model: 'org/a', sha256: 'ab'.repeat(32), engine } }, { a: { model: 'org/a@1', sha256: 'AB'.repeat(32), engine } }, { 'a,b': { model: 'org/a@1', sha256: 'ab'.repeat(32), engine } }, { a: 'org/a@1' }]) {
       expect(isWorkerAttestation({ ...attestation, models: bad })).toBe(false);
     }
   });
 
   it('signs the engine witness of the services that have one, after the models', () => {
     const witness = { path: 'qwen3_5-2b/metal/tp1/mlx-q4g64/text', engine: '01'.repeat(32), binary: '02'.repeat(32), text: '03'.repeat(32) };
-    const models = { zeta: { model: 'org/z@1', sha256: 'cd'.repeat(32), witness }, alpha: { model: 'org/a@2', sha256: 'ab'.repeat(32) } };
+    const models = { zeta: { model: 'org/z@1', sha256: 'cd'.repeat(32), engine: '02'.repeat(32), witness }, alpha: { model: 'org/a@2', sha256: 'ab'.repeat(32), engine: '02'.repeat(32) } };
     const { cert, attestation } = attestedWorker({ models });
     expect(isWorkerAttestation(attestation)).toBe(true);
     expect(verifyWorkerAttestation(attestation, cert, { maxAgeS: 60 }).valid).toBe(true);
     expect(workerAttestationMessage(cert.worker, cert.key, attestation)).toContain(
-      `\nmodels:alpha=org/a@2#${'ab'.repeat(32)},zeta=org/z@1#${'cd'.repeat(32)}\nwitness:zeta=${witness.path}#${'01'.repeat(32)}#${'02'.repeat(32)}#${'03'.repeat(32)}\nissued:`,
+      `\nmodels:alpha=org/a@2#${'ab'.repeat(32)}#${'02'.repeat(32)},zeta=org/z@1#${'cd'.repeat(32)}#${'02'.repeat(32)}\nwitness:zeta=${witness.path}#${'01'.repeat(32)}#${'02'.repeat(32)}#${'03'.repeat(32)}\nissued:`,
     );
     // Another engine digest, or dropping the witness, breaks the signature.
     const swapped = { ...models, zeta: { ...models.zeta, witness: { ...witness, engine: '04'.repeat(32) } } };
     expect(verifyWorkerAttestation({ ...attestation, models: swapped }, cert, { maxAgeS: 60 }).valid).toBe(false);
-    const dropped = { ...models, zeta: { model: 'org/z@1', sha256: 'cd'.repeat(32) } };
+    const dropped = { ...models, zeta: { model: 'org/z@1', sha256: 'cd'.repeat(32), engine: '02'.repeat(32) } };
     expect(verifyWorkerAttestation({ ...attestation, models: dropped }, cert, { maxAgeS: 60 }).valid).toBe(false);
     for (const bad of [{ ...witness, path: 'a,b' }, { ...witness, path: 'a#b' }, { ...witness, binary: 'AB'.repeat(32) }, { ...witness, extra: 'x' }, 'qwen']) {
       expect(isWorkerAttestation({ ...attestation, models: { zeta: { ...models.zeta, witness: bad } } })).toBe(false);
     }
   });
 
-  it('signs the engine binary digest of every model after its files digest, and only when attested', () => {
+  it('signs the engine binary digest of every model after its files digest', () => {
     const witness = { path: 'qwen3_5-2b/metal/tp1/mlx-q4g64/text', engine: '01'.repeat(32), binary: 'ee'.repeat(32), text: '03'.repeat(32) };
     const models = {
       zeta: { model: 'org/z@1', sha256: 'cd'.repeat(32), engine: 'ee'.repeat(32), witness },
       alpha: { model: 'org/a@2', sha256: 'ab'.repeat(32), engine: 'ee'.repeat(32) },
-      old: { model: 'org/o@3', sha256: 'ef'.repeat(32) },
     };
     const { cert, attestation } = attestedWorker({ models });
     expect(isWorkerAttestation(attestation)).toBe(true);
     expect(verifyWorkerAttestation(attestation, cert, { maxAgeS: 60 }).valid).toBe(true);
     expect(workerAttestationMessage(cert.worker, cert.key, attestation)).toContain(
-      `\nmodels:alpha=org/a@2#${'ab'.repeat(32)}#${'ee'.repeat(32)},old=org/o@3#${'ef'.repeat(32)},zeta=org/z@1#${'cd'.repeat(32)}#${'ee'.repeat(32)}\nwitness:zeta=`,
+      `\nmodels:alpha=org/a@2#${'ab'.repeat(32)}#${'ee'.repeat(32)},zeta=org/z@1#${'cd'.repeat(32)}#${'ee'.repeat(32)}\nwitness:zeta=`,
     );
-    // Another engine digest, or dropping it, breaks the signature.
+    // Another engine digest breaks the signature.
     expect(verifyWorkerAttestation({ ...attestation, models: { ...models, alpha: { ...models.alpha, engine: 'dd'.repeat(32) } } }, cert, { maxAgeS: 60 }).valid).toBe(false);
-    expect(verifyWorkerAttestation({ ...attestation, models: { ...models, alpha: { model: 'org/a@2', sha256: 'ab'.repeat(32) } } }, cert, { maxAgeS: 60 }).valid).toBe(false);
-    // A malformed digest, or a witness naming another executable, is not an attestation.
-    for (const bad of [{ ...models.alpha, engine: 'EE'.repeat(32) }, { ...models.alpha, engine: 'ee' }, { ...models.zeta, engine: 'dd'.repeat(32) }]) {
+    // A missing or malformed digest, or a witness naming another executable, is not an attestation.
+    for (const bad of [{ model: 'org/a@2', sha256: 'ab'.repeat(32) }, { ...models.alpha, engine: 'EE'.repeat(32) }, { ...models.alpha, engine: 'ee' }, { ...models.zeta, engine: 'dd'.repeat(32) }]) {
       expect(isWorkerAttestation({ ...attestation, models: { ...models, alpha: bad } })).toBe(false);
     }
   });

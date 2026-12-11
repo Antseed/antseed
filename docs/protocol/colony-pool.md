@@ -824,7 +824,7 @@ key-app-bound:<1|0>
 os:<os>
 serial:<serial or empty>
 udid:<udid or empty>
-models:<service>=<repo@revision>#<sha256>[#<engine>],…   (only when it attests models; sorted bytewise by service)
+models:<service>=<repo@revision>#<sha256>#<engine>,…   (only when it attests models; sorted bytewise by service)
 witness:<service>=<path>#<engine>#<binary>#<text>,…   (only for services with a witness)
 issued:<unix>
 nonce:<nonce>
@@ -832,10 +832,9 @@ nonce:<nonce>
 
 `engine` is the SHA-256 of the engine executable the Mac app runs for that
 service, which the app hashes once per launch after checking the engine's code
-signature. The app attests it for every model, with or without a witness, and
-an attestation without it signs exactly as before (no `#<engine>`). When both
-are present, `witness.binary` must equal `engine`: an attestation where they
-differ is malformed, and the app attests no witness that names another
+signature. Every attested model carries it, with or without a witness, and a
+model without it is malformed. With a witness, `witness.binary` must equal
+`engine`: an attestation where they differ is malformed, and the app attests no witness that names another
 executable. The app also stamps every file of the snapshot (size, modification
 and change times, inode and device) as it hashes it, and takes the stamps again
 once the engine is ready: if any file changed, appeared or disappeared, the

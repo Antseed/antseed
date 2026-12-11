@@ -90,13 +90,13 @@ actor LocalModel {
         let sha256: String
         var witness: EngineWitness.Snapshot?
         /// SHA-256 of the engine executable that serves it, attested for every model (witness or not).
-        var engine: String? = nil
+        let engine: String
 
         /// The witness to attest: only one naming the engine binary this app hashed, since the witness
         /// and `engine` must describe the same executable.
         var attestableWitness: EngineWitness.Known? {
             guard let known = witness?.known else { return nil }
-            return engine == nil || known.binary == engine ? known : nil
+            return known.binary == engine ? known : nil
         }
     }
 

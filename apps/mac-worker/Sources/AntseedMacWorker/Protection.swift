@@ -113,8 +113,7 @@ enum Protection {
     }
 
     private static func attestedModel(_ checkpoint: LocalModel.Checkpoint) -> [String: Any] {
-        var model: [String: Any] = ["model": checkpoint.model, "sha256": checkpoint.sha256]
-        if let engine = checkpoint.engine { model["engine"] = engine }
+        var model: [String: Any] = ["model": checkpoint.model, "sha256": checkpoint.sha256, "engine": checkpoint.engine]
         if let known = checkpoint.attestableWitness {
             model["witness"] = ["path": known.path, "engine": known.engine, "binary": known.binary, "text": known.text]
         }
@@ -130,9 +129,7 @@ enum Protection {
         let modelsLine = services
             .map { service -> String in
                 let model = models[service] ?? [:]
-                // The engine's digest only when attested, so attestations without it sign as before.
-                let engine = (model["engine"] as? String).map { "#\($0)" } ?? ""
-                return "\(service)=\(model["model"] as? String ?? "")#\(model["sha256"] as? String ?? "")\(engine)"
+                return "\(service)=\(model["model"] as? String ?? "")#\(model["sha256"] as? String ?? "")#\(model["engine"] as? String ?? "")"
             }
             .joined(separator: ",")
         // Service → the engine's execution witness, for the services that have one.

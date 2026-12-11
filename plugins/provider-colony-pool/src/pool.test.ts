@@ -362,13 +362,13 @@ describe('colony pool', () => {
     await setup({ verifyOnJoin: false, attestationIntervalMs: 50, models: new Map([[SERVICE, `${model}#${digest}`]]) });
     // Reports the model but attests nothing, then other files: neither is routed.
     startWorker({ models: { [SERVICE]: model } });
-    startWorker({ models: { [SERVICE]: model }, attester: fakeAttester({ models: () => ({ [SERVICE]: { model, sha256: 'cd'.repeat(32) } }) }) });
+    startWorker({ models: { [SERVICE]: model }, attester: fakeAttester({ models: () => ({ [SERVICE]: { model, sha256: 'cd'.repeat(32), engine: 'ee'.repeat(32) } }) }) });
     await waitFor(() => pool.workerSummaries().length === 2);
     await new Promise((resolve) => setTimeout(resolve, 100));
     expect(provider.services).toEqual([]);
     expect(logs.some((line) => line.includes(`files sha256 ${'cd'.repeat(32)}`))).toBe(true);
     let files = digest;
-    const right = startWorker({ models: { [SERVICE]: model }, attester: fakeAttester({ models: () => ({ [SERVICE]: { model, sha256: files } }) }) });
+    const right = startWorker({ models: { [SERVICE]: model }, attester: fakeAttester({ models: () => ({ [SERVICE]: { model, sha256: files, engine: 'ee'.repeat(32) } }) }) });
     await waitFor(() => provider.services.includes(SERVICE));
     expect((await assign()).worker).toBe(right.address.toLowerCase());
     // Its next attestation names other files: the pool stops routing the service to it.
