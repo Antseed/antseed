@@ -271,7 +271,7 @@ function fakePool(opts: { payments?: boolean; bpm?: Record<string, unknown>; fai
   });
   const deliveries = () => (payments?.calls ?? [])
     .filter((call) => call.method === 'recordWorkerAttribution' || call.method === 'recordWorkerDelivery')
-    .map((call) => call.method === 'recordWorkerAttribution' ? 'assigned' : call.args[1] === null ? 'failed' : call.args[1]);
+    .map((call) => call.method === 'recordWorkerAttribution' ? 'assigned' : call.args[2] === null ? 'failed' : call.args[2]);
   return { handler, wire, assigned, workers, deliveries, encryptedFor, sealedFor, handedBack, calls: payments?.calls ?? [] };
 }
 
@@ -403,7 +403,8 @@ describe('buyer requests to colony pools', () => {
     const pool = fakePool({ failSigning: true, bpm: { getActiveSession: () => ({ sessionId: channel }), creditableWorkers: (_seller: string, assigned: string[]) => assigned } });
     await expect(pool.handler.sendRequest(peer, chatRequest('f1'))).rejects.toThrow(/signer locked/);
     const recorded = pool.calls.filter((call) => call.method === 'recordWorkerAttribution' || call.method === 'recordWorkerDelivery').map((call) => [call.method, call.args[0], call.args[1]]);
-    expect(recorded).toEqual([['recordWorkerAttribution', peer.peerId, 'f1'], ['recordWorkerDelivery', 'f1', null]]);
+    expect(recorded).toEqual([['recordWorkerAttribution', peer.peerId, 'f1'], ['recordWorkerDelivery', peer.peerId, 'f1']]);
+    expect(pool.calls.find((call) => call.method === 'recordWorkerDelivery')!.args[2]).toBeNull();
     expect(pool.wire.filter((req) => req.path !== WORKER_ASSIGN_PATH)).toHaveLength(0);
   });
 
@@ -889,8 +890,9 @@ describe('buyer requests to colony pools', () => {
     const attribution = pool.calls.find((call) => call.method === 'recordWorkerAttribution')!;
     expect(attribution.args[2]).toEqual([pool.workers[0]!.wallet.address, pool.workers[1]!.wallet.address]);
     const delivery = pool.calls.find((call) => call.method === 'recordWorkerDelivery')!;
-    expect(delivery.args[1]).toEqual({ inputTokens: 10n, cachedInputTokens: 0n, outputTokens: 5n });
-    expect(delivery.args[2]).toBe(pool.workers[1]!.wallet.address);
+    expect(delivery.args[0]).toBe(peer.peerId);
+    expect(delivery.args[2]).toEqual({ inputTokens: 10n, cachedInputTokens: 0n, outputTokens: 5n });
+    expect(delivery.args[3]).toBe(pool.workers[1]!.wallet.address);
   });
 
   it('fails an answer one recipient seals but labels as another\'s', async () => {

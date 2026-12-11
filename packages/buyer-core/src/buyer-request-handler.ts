@@ -722,14 +722,14 @@ export class BuyerRequestHandler {
       const delivered = (session: SealedWorkerRequest | null): void => {
         if (!session) return;
         const verified = session.verified && session.usageConsistent;
-        this._deps.negotiator?.bpm?.recordWorkerDelivery(plainReq.requestId, verified ? session.usage : null, session.worker);
+        this._deps.negotiator?.bpm?.recordWorkerDelivery(peer.peerId, plainReq.requestId, verified ? session.usage : null, session.worker);
       };
       const attempt = async (newWorkers = false): Promise<{ answer: SerializedHttpResponse; session: SealedWorkerRequest | null }> => {
         try {
           await sealForAttempt(newWorkers);
         } catch (error) {
           // Its chosen workers are released even when sealing failed after choosing them.
-          if (sealed || reserved) this._deps.negotiator?.bpm?.recordWorkerDelivery(plainReq.requestId, null);
+          if (sealed || reserved) this._deps.negotiator?.bpm?.recordWorkerDelivery(peer.peerId, plainReq.requestId, null);
           throw error;
         }
         const session: SealedWorkerRequest | null = sealed;
@@ -738,7 +738,7 @@ export class BuyerRequestHandler {
         try {
           return { answer: await executeRequest(), session };
         } catch (error) {
-          if (session) this._deps.negotiator?.bpm?.recordWorkerDelivery(plainReq.requestId, null);
+          if (session) this._deps.negotiator?.bpm?.recordWorkerDelivery(peer.peerId, plainReq.requestId, null);
           throw error;
         }
       };

@@ -380,6 +380,7 @@ export class ChannelStore {
         reserveAuthPending: channel.reserveAuthPending,
         confirmedReserveAmount: channel.confirmedReserveAmount,
         oneOffVideoJob: channel.oneOffVideoJob,
+        workerCreditDue: channel.workerCreditDue,
         channelsAddress: channel.channelsAddress,
       }),
       oneOffRequestId: channel.oneOffRequestId ?? null,
