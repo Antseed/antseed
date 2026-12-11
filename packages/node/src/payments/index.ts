@@ -128,7 +128,7 @@ export type { ANTSTokenClientConfig } from './evm/ants-token-client.js';
 
 // Emissions
 export { EmissionsClient, PENDING_EMISSIONS_ABI } from './evm/emissions-client.js';
-export { COLONY_POOL_ABI, ColonyPoolClient, encodeWorkerPayoutLink, parseWorkerPayoutLink } from './evm/colony-pool-client.js';
+export { COLONY_POOL_ABI, ColonyPoolClient, MAX_EPOCHS_PER_CLAIM, encodeWorkerPayoutLink, epochBatches, parseWorkerPayoutLink } from './evm/colony-pool-client.js';
 export type { ColonyPoolClientConfig, PoolTailAuth, WorkerPayoutAuthorization } from './evm/colony-pool-client.js';
 export type { EmissionsClientConfig, EmissionsEpochParams } from './evm/emissions-client.js';
 export { RegistryClient } from './evm/registry-client.js';

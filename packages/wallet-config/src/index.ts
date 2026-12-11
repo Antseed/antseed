@@ -24,6 +24,20 @@ export const BASE_PUBLIC_RPC_URLS: readonly string[] = [
 const USDC_DECIMALS = 6
 
 /**
+ * AntseedColonyPool.MAX_EPOCHS_PER_CLAIM: epochs per claimAnts / claimAntsFor /
+ * claimEpochEmissions call. The same constant and batching as @antseed/node's
+ * colony-pool-client, which the browser pages can't import (the Mac app's CI
+ * builds its payments page without @antseed/node).
+ */
+export const MAX_EPOCHS_PER_CLAIM = 32
+
+/** Splits `epochs` into batches one claim call takes (`MAX_EPOCHS_PER_CLAIM` each). */
+export function epochBatches<T>(epochs: readonly T[]): T[][] {
+  return Array.from({ length: Math.ceil(epochs.length / MAX_EPOCHS_PER_CLAIM) },
+    (_, index) => epochs.slice(index * MAX_EPOCHS_PER_CLAIM, (index + 1) * MAX_EPOCHS_PER_CLAIM))
+}
+
+/**
  * A dollar amount as USDC base units (6 decimals), computed on the digits (no
  * float error). Extra decimals round half up to the nearest base unit, as the
  * desktop's QR code always did; null when it is not a positive number.

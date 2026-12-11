@@ -21,6 +21,8 @@ export const COLONY_POOL_ABI = [
   'function HELD_CLAIM_WINDOW() external view returns (uint256)',
   'function payoutDigest(address worker, address payout, uint256 deadline) external view returns (bytes32)',
   'function claimEpochEmissions(uint256[] epochs) external',
+  'function claimEpochEmissionsFrom(address emissions, uint256[] epochs) external',
+  'function emissionsSource(address emissions) external view returns (bool)',
   'function setPayout(address worker, address payout, uint256 deadline, bytes signature) external',
   'function usdcBalance(address account) external view returns (uint256)',
   'function pendingAnts(address account, uint256[] epochs) external view returns (uint256)',
@@ -48,6 +50,15 @@ export const COLONY_POOL_ABI = [
 ] as const;
 
 const POOL_ERRORS = new Interface(COLONY_POOL_ABI);
+
+/** AntseedColonyPool.MAX_EPOCHS_PER_CLAIM: epochs per claimAnts / claimAntsFor / claimEpochEmissions call. */
+export const MAX_EPOCHS_PER_CLAIM = 32;
+
+/** Splits `epochs` into batches one claim call takes (`MAX_EPOCHS_PER_CLAIM` each). */
+export function epochBatches<T>(epochs: readonly T[]): T[][] {
+  return Array.from({ length: Math.ceil(epochs.length / MAX_EPOCHS_PER_CLAIM) },
+    (_, index) => epochs.slice(index * MAX_EPOCHS_PER_CLAIM, (index + 1) * MAX_EPOCHS_PER_CLAIM));
+}
 
 /** The pool's custom error a failed call reverted with (name and args), or null when it carries none. */
 function poolRevert(err: unknown): { name: string; args: readonly unknown[] } | null {
@@ -250,6 +261,15 @@ export class ColonyPoolClient extends BaseEvmClient {
   /** Pull the pool's seller emissions for finished epochs into the contract (anyone may call). */
   async claimEpochEmissions(signer: AbstractSigner, epochs: number[]): Promise<string> {
     return this._execWrite(signer, COLONY_POOL_ABI, 'claimEpochEmissions', epochs);
+  }
+
+  /**
+   * `claimEpochEmissions` from `emissions`, an emissions contract the registry
+   * named while the pool settled and may since have replaced (the pool's
+   * `emissionsSource`).
+   */
+  async claimEpochEmissionsFrom(signer: AbstractSigner, emissions: string, epochs: number[]): Promise<string> {
+    return this._execWrite(signer, COLONY_POOL_ABI, 'claimEpochEmissionsFrom', emissions, epochs);
   }
 
   async claimAnts(signer: AbstractSigner, epochs: number[]): Promise<string> {
