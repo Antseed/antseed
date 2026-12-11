@@ -12,14 +12,34 @@ function chain({ code = true, records = true }: { code?: boolean; records?: bool
   let payout: string = ZERO;
   const send = vi.fn(async () => { if (records) payout = WALLET; return '0xabc' as const; });
   const payoutOf = vi.fn(async () => payout as Address);
-  return { send, payoutOf, actions: { hasCode: async () => code, payoutOf, send, wait: async () => {} } };
+  const reviewed = { pool: POOL, worker: WORKER, payout: WALLET, chainId: 8453 };
+  return { send, payoutOf, actions: { reviewed, hasCode: async () => code, payoutOf, send, wait: async () => {} } };
 }
 
 describe('linkColonyPayout', () => {
   it('links and returns the transaction once the pool records the wallet', async () => {
     const { send, actions } = chain();
     await expect(linkColonyPayout(authorization, actions)).resolves.toBe('0xabc');
-    expect(send).toHaveBeenCalledWith(POOL, expect.objectContaining({ functionName: 'setPayout' }));
+    expect(send).toHaveBeenCalledWith(POOL, expect.objectContaining({ functionName: 'setPayout' }), WALLET);
+  });
+
+  it('sends nothing when the Mac app signed for another pool, Mac, wallet or chain than the page showed', async () => {
+    const changes = [
+      { pool: '0x5000000000000000000000000000000000000005' },
+      { worker: '0x6000000000000000000000000000000000000006' },
+      { payout: '0x7000000000000000000000000000000000000007' },
+      { chainId: 84532 },
+    ];
+    for (const change of changes) {
+      const { send, actions } = chain();
+      await expect(linkColonyPayout({ ...authorization, ...change }, actions)).rejects.toThrow(/nothing was sent/);
+      expect(send).not.toHaveBeenCalled();
+    }
+  });
+
+  it('accepts the reviewed link whatever the address case', async () => {
+    const { actions } = chain();
+    await expect(linkColonyPayout({ ...authorization, pool: POOL.toUpperCase().replace('0X', '0x') }, actions)).resolves.toBe('0xabc');
   });
 
   it('asks the wallet for nothing when the pool address has no code', async () => {

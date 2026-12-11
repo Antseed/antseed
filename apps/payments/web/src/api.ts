@@ -213,6 +213,12 @@ export async function saveFreeTierDelegation(delegation: { staker: string; expir
   });
 }
 
+/** An epoch's ANTS to pull into the pool from the emissions contract `source`. */
+export interface ColonyEmissionsPull {
+  source: string;
+  epoch: number;
+}
+
 /** Antseed Colony (the Mac app): its pool, its worker key, the wallet its earnings go to, and what that wallet can claim. */
 export interface ColonyState {
   pool: string | null;
@@ -224,8 +230,15 @@ export interface ColonyState {
     ants: string;
     /** Finished epochs with ANTS owed to the payout wallet. */
     antsEpochs: number[];
-    /** Finished epochs the pool earned ANTS for but hasn't pulled from emissions yet (claimEpochEmissions). */
-    unpulledEpochs: number[];
+    /**
+     * Finished epochs the pool earned ANTS for but hasn't pulled from emissions yet. A number is an
+     * epoch on the registry's current emissions contract (claimEpochEmissions); `{ source, epoch }`
+     * names the emissions contract it is pulled from, one the registry has since replaced
+     * (claimEpochEmissionsFrom) or the current one (`emissions`).
+     */
+    unpulledEpochs: Array<number | ColonyEmissionsPull>;
+    /** The registry's current emissions contract, when the Mac app read it: a pull from it is a plain claimEpochEmissions. */
+    emissions?: string;
     /** Epochs whose ANTS stayed with the Mac's key when it linked (older than the link moves); claimAntsFor sends them to the payout. Counted in `ants`. */
     workerAntsEpochs?: number[];
     /** Whether the pool can send ANTS yet; false while ANTS transfers are closed (the ANTS stay owed in the pool). */

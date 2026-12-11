@@ -1,14 +1,16 @@
 import { useCallback, useEffect, useState } from 'react';
-import { useAccount, usePublicClient, useWriteContract } from 'wagmi';
+import { useAccount, useConfig, usePublicClient, useWriteContract } from 'wagmi';
+import { getAccount } from 'wagmi/actions';
 import { formatUnits, type Address, type Hex } from 'viem';
 import { COLONY_POOL_ABI } from '@antseed/wallet-config/abis';
 import type { PaymentConfig } from '../types';
 import { getColony, signColonyLink, type ColonyState } from '../api';
 import { getErrorMessage, usePaymentNetwork } from '../payment-network';
-import { formatColonyAnts, formatUsd, truncateAddress } from '../utils/format';
+import { formatAntsAmount, formatUsd, truncateAddress } from '../utils/format';
 import { ConnectWalletAction } from './ConnectWalletAction';
 import { claimColonyRewards, colonyClaimable, colonyClaimComplete, type ColonyClaimCall } from './colony-claim';
 import { linkColonyPayout } from './colony-link';
+import { confirmPoolTransaction, type ActiveWallet } from './pool-transaction';
 
 /** What Antseed Colony says about its pool and payout wallet; reloads on demand. */
 export function useColony(enabled: boolean): { colony: ColonyState | null; error: string | null; reload: () => Promise<ColonyState | null> } {
@@ -31,20 +33,31 @@ export function useColony(enabled: boolean): { colony: ColonyState | null; error
 
 type PaymentNetwork = ReturnType<typeof usePaymentNetwork>;
 
-/** Sends one pool transaction from the connected wallet on the component's payment network and waits for it to land. */
+/**
+ * Sends one pool transaction from `account` on the component's payment network and returns the
+ * transaction that landed (a gas speed-up's, say); a cancel or a different transaction in its place throws.
+ */
 function usePoolTransaction({ expectedChainId, ensureCorrectNetwork }: Pick<PaymentNetwork, 'expectedChainId' | 'ensureCorrectNetwork'>) {
   const client = usePublicClient({ chainId: expectedChainId });
   const { writeContractAsync } = useWriteContract();
   return useCallback(async (
     pool: string,
     call: { functionName: 'setPayout'; args: readonly [Address, Address, bigint, Hex] } | ColonyClaimCall,
+    account: Address,
   ): Promise<Hex> => {
     await ensureCorrectNetwork();
-    const hash = await writeContractAsync({ address: pool as Address, abi: COLONY_POOL_ABI, chainId: expectedChainId, ...call } as Parameters<typeof writeContractAsync>[0]);
-    const receipt = await client!.waitForTransactionReceipt({ hash });
-    if (receipt.status !== 'success') throw new Error('The transaction reverted.');
-    return hash;
+    const hash = await writeContractAsync({ account, address: pool as Address, abi: COLONY_POOL_ABI, chainId: expectedChainId, ...call } as Parameters<typeof writeContractAsync>[0]);
+    return confirmPoolTransaction(client!, hash);
   }, [client, ensureCorrectNetwork, expectedChainId, writeContractAsync]);
+}
+
+/** The wallet the page sends from now: read at call time, so a switch mid-action shows. */
+function useActiveWallet(): () => ActiveWallet {
+  const config = useConfig();
+  return useCallback(() => {
+    const { address, connector } = getAccount(config);
+    return { address, connector: connector?.uid };
+  }, [config]);
 }
 
 /** Reads the link checks need from the component's payment network. */
@@ -92,12 +105,16 @@ export function PayColonyLink({ config, colony, onDone }: PayColonyProps) {
   const alreadyLinked = Boolean(colony?.payout && colony.payout.toLowerCase() === address.toLowerCase());
   const link = async () => {
     if (!colony?.pool) return;
+    const { pool, worker } = colony;
     setRunning(true);
     setError(null);
     try {
+      if (!network.expectedChainId) throw new Error('Payments network is not configured.');
+      // What the page shows: the authorization the Mac app signs must be for this pool, Mac, wallet and chain.
+      const reviewed = { pool, worker, payout: address, chainId: network.expectedChainId };
       const authorization = await signColonyLink(address);
       // Success only once the pool records this wallet: a call to a payee without code "succeeds" and links nothing.
-      onDone(await linkColonyPayout(authorization, { hasCode, payoutOf, send }));
+      onDone(await linkColonyPayout(authorization, { reviewed, hasCode, payoutOf, send }));
     } catch (err) {
       setError(getErrorMessage(err, 'Linking failed.'));
     } finally {
@@ -146,6 +163,7 @@ export function PayColonyClaim({ config, colony, onDone, reload }: PayColonyProp
   const network = usePaymentNetwork(config);
   const { targetChainName, wrongChain, isSwitchingChain } = network;
   const send = usePoolTransaction(network);
+  const wallet = useActiveWallet();
   const [running, setRunning] = useState(false);
   const [step, setStep] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
@@ -171,7 +189,7 @@ export function PayColonyClaim({ config, colony, onDone, reload }: PayColonyProp
     setError(null);
     setPartial(null);
     try {
-      const result = await claimColonyRewards(colony, { send, reload, onStep: setStep });
+      const result = await claimColonyRewards(colony, { send, reload, onStep: setStep, wallet });
       if (colonyClaimComplete(result)) {
         onDone(result.last);
       } else {
@@ -195,7 +213,7 @@ export function PayColonyClaim({ config, colony, onDone, reload }: PayColonyProp
     if (wrongChain) return `Switch to ${targetChainName}`;
     if (running) return step ?? 'Confirm in your wallet…';
     if (nothing) return !antsOpen && ants > 0n ? 'ANTS claimable once ANTS transfers open' : 'Nothing to claim yet';
-    const antsLabel = antsOpen && ants > 0n ? ` + ${formatColonyAnts(ants)} ANTS` : '';
+    const antsLabel = antsOpen && ants > 0n ? ` + ${formatAntsAmount(ants, 2)} ANTS` : '';
     return `Claim $${formatUsd(Number(formatUnits(usdc, 6)))} USDC${antsLabel}`;
   };
 
@@ -229,7 +247,7 @@ export function PayColonyClaim({ config, colony, onDone, reload }: PayColonyProp
         {claimLabel()}
       </button>
       <p className="pc-pay-fineprint">
-        You&apos;ll confirm one transaction per step: USDC, then ANTS{unpulled.length > 0 ? ' (after pulling the pool’s ANTS for finished epochs)' : ''}.
+        You&apos;ll confirm one transaction per step: USDC, then ANTS{unpulled > 0 ? ' (after pulling the pool’s ANTS for finished epochs)' : ''}.
       </p>
     </div>
   );

@@ -59,18 +59,15 @@ export function formatTimestampDate(
   return new Date(timestampToMs(timestamp)).toLocaleDateString('en-US', options);
 }
 
-/** A colony pool's ANTS, as the Mac app shows them: two decimals, "<0.01" below that. */
-export function formatColonyAnts(wei: bigint): string {
-  const value = Number(formatUnits(wei, ANTS_DECIMALS));
-  if (value === 0) return '0';
-  if (value < 0.01) return '<0.01';
-  return value.toLocaleString('en-US', { maximumFractionDigits: 2 });
-}
-
-export function formatAntsAmount(amountWei: string | bigint): string {
+/**
+ * ANTS with at most `digits` decimals, and "< 0.0001" (or "< 0.01") below the
+ * smallest digit shown. Antseed Colony's pages show two, as the Mac app does.
+ */
+export function formatAntsAmount(amountWei: string | bigint, digits: 2 | 4 = 4): string {
   const amount = typeof amountWei === 'bigint' ? amountWei : bigintFromString(amountWei);
   if (amount === 0n) return '0';
   const num = Number(formatUnits(amount, ANTS_DECIMALS));
-  if (num > 0 && num < 0.0001) return '< 0.0001';
-  return num.toLocaleString('en-US', { maximumFractionDigits: 4 });
+  const smallest = 10 ** -digits;
+  if (num > 0 && num < smallest) return `< ${smallest}`;
+  return num.toLocaleString('en-US', { maximumFractionDigits: digits });
 }

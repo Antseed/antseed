@@ -9,7 +9,7 @@ import { PayColonyClaim, PayColonyLink, useColony } from '../components/PayColon
 import { openRewardsDashboard } from '../api';
 import { Button } from '@antseed/ui';
 import { notifyPaymentCompleted } from '../api';
-import { formatColonyAnts, formatUsd, truncateAddress } from '../utils/format';
+import { formatAntsAmount, formatUsd, truncateAddress } from '../utils/format';
 import { getExplorerTxUrl } from '../utils/txLink';
 import './PayPage.scss';
 
@@ -122,11 +122,14 @@ export function PayPage({ action, amount: amountParam, channelId, popup, config,
     if (Number.isFinite(available) && available > 0) setAmount(balance.available);
   }, [action, amount, balance]);
 
-  const handleDeposited = useCallback(async (txHash: string | null) => {
+  const finish = useCallback((txHash: string | null) => {
     setDoneTxHash(txHash);
     setDone(true);
+  }, []);
+  const handleDeposited = useCallback(async (txHash: string | null) => {
+    finish(txHash);
     await refreshBalance();
-  }, [refreshBalance]);
+  }, [finish, refreshBalance]);
 
   // The authorize action has no inline pane — the shared modal handles it.
   useEffect(() => {
@@ -235,7 +238,7 @@ export function PayPage({ action, amount: amountParam, channelId, popup, config,
               {action === 'colony-claim' && colony?.claim && (
                 <div className="pay-checkout-fact">
                   <dt>Claimable</dt>
-                  <dd>${formatUsd(Number(colony.claim.usdc) / 1e6)} USDC · {formatColonyAnts(BigInt(colony.claim.ants))} ANTS</dd>
+                  <dd>${formatUsd(Number(colony.claim.usdc) / 1e6)} USDC · {formatAntsAmount(colony.claim.ants, 2)} ANTS</dd>
                 </div>
               )}
               {action === 'claim' && (
@@ -339,13 +342,13 @@ export function PayPage({ action, amount: amountParam, channelId, popup, config,
                 {action === 'colony-link' && (
                   <>
                     <p className="pay-checkout-subtitle">{copy.subtitle}</p>
-                    <PayColonyLink config={config} colony={colony} onDone={handleDeposited} />
+                    <PayColonyLink config={config} colony={colony} onDone={finish} />
                   </>
                 )}
                 {action === 'colony-claim' && (
                   <>
                     <p className="pay-checkout-subtitle">{copy.subtitle}</p>
-                    <PayColonyClaim config={config} colony={colony} onDone={handleDeposited} reload={reloadColony} />
+                    <PayColonyClaim config={config} colony={colony} onDone={finish} reload={reloadColony} />
                   </>
                 )}
                 {action === 'authorize' && (
