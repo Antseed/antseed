@@ -1,5 +1,8 @@
 import { describe, expect, it, vi } from 'vitest';
+import { createServer, type Server } from 'node:http';
+import type { AddressInfo } from 'node:net';
 import type { Provider, SerializedHttpRequest, SerializedHttpResponse } from '@antseed/node';
+import { BaseProvider } from '@antseed/provider-core';
 import { usePaymentNetwork } from './helpers/payment-network.js';
 
 /** What an x402 v2 API answers when the seller has not paid it: its own 402, not Antseed's payment step. */
@@ -111,5 +114,76 @@ describe('data-service payment flow over buyer proxy', () => {
     // The seller receives the bare service in the path and the operation's body unchanged.
     expect(operations.map((entry) => entry.path)).toEqual(['/search?limit=5', '/search?limit=5', '/search?limit=5', '/airports/New%20York/', '/search?limit=5']);
     expect(JSON.parse(operations[0]!.body)).toEqual({ from: 'TLV', to: 'LIS', model: 'economy' });
+  }, 60_000);
+
+  it('serves a data call through the HTTP relay at the API\'s own path and query, with its body byte for byte, and sends a write once', async () => {
+    await setupRpc();
+    // A stub API under a base path, recording exactly what reached it.
+    const received: Array<{ method: string; url: string; body: Buffer }> = [];
+    const api: Server = createServer((req, res) => {
+      const chunks: Buffer[] = [];
+      req.on('data', (chunk: Buffer) => chunks.push(chunk));
+      req.on('end', () => {
+        received.push({ method: req.method ?? '', url: req.url ?? '', body: Buffer.concat(chunks) });
+        if (req.url === '/v2/orders/fail') {
+          res.writeHead(503, { 'content-type': 'application/json' });
+          res.end('{"error":"unavailable"}');
+          return;
+        }
+        res.writeHead(200, { 'content-type': 'application/json' });
+        res.end(JSON.stringify({ ok: true, url: req.url }));
+      });
+    });
+    await new Promise<void>((resolve) => api.listen(0, '127.0.0.1', resolve));
+    try {
+      const apiPort = (api.address() as AddressInfo).port;
+      const flights = new BaseProvider({
+        name: 'flights-api',
+        services: ['flights'],
+        pricing: { defaults: { inputUsdPerMillion: 0, outputUsdPerMillion: 0 } },
+        serviceApiProtocols: { flights: ['http-402'] },
+        serviceUnitBillingModels: { flights: { 'http-402': {
+          version: 1, components: [{ unit: 'completed_requests', priceUsd: 0.005 }],
+        } } },
+        relay: {
+          baseUrl: `http://127.0.0.1:${apiPort}/v2`,
+          authHeaderName: 'authorization',
+          authHeaderValue: 'Bearer seller-key',
+          maxConcurrency: 5,
+          allowedServices: ['flights'],
+          // A seller that retries its API: never for a write, which may already have run.
+          retryOn5xx: 2,
+          retryBaseDelayMs: 0,
+        },
+      });
+      const { port, discoveredSeller } = await setupProxyNetwork(flights as unknown as Provider);
+      const base = `http://127.0.0.1:${port}/v1/data/${discoveredSeller.peerId}@flights`;
+      const bpm = network.buyerNode!.buyerPaymentManager!;
+
+      const read = await fetch(`${base}/search?limit=5&q=New%20York`);
+      expect(read.status, await read.clone().text()).toBe(200);
+      await vi.waitFor(() => expect(bpm.getVerifiedCost(discoveredSeller.peerId)).toBe(5_000n));
+
+      // The operation's own fields, `model` and `service` among them, in the API's own formatting.
+      const body = '{ "model" : "economy",\n  "service": "premium", "from": "TLV" }';
+      const write = await fetch(`${base}/orders`, { method: 'POST', headers: { 'content-type': 'application/json' }, body });
+      expect(write.status, await write.clone().text()).toBe(200);
+      await vi.waitFor(() => expect(bpm.getVerifiedCost(discoveredSeller.peerId)).toBe(10_000n));
+
+      // A write the API fails is sent to it once, comes back as sent, and costs nothing.
+      const failed = await fetch(`${base}/orders/fail`, { method: 'POST', headers: { 'content-type': 'application/json' }, body: '{}' });
+      expect(failed.status).toBe(503);
+      expect(await failed.text()).toBe('{"error":"unavailable"}');
+
+      expect(received.map(({ method, url }) => `${method} ${url}`)).toEqual([
+        'GET /v2/search?limit=5&q=New%20York',
+        'POST /v2/orders',
+        'POST /v2/orders/fail',
+      ]);
+      expect(received[1]!.body.toString()).toBe(body);
+      expect(bpm.getVerifiedCost(discoveredSeller.peerId)).toBe(10_000n);
+    } finally {
+      await new Promise<void>((resolve) => api.close(() => resolve()));
+    }
   }, 60_000);
 });

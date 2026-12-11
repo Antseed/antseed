@@ -2,6 +2,7 @@ import { describe, it, expect, vi, beforeEach, afterEach, type MockInstance } fr
 import { HttpRelay, DATA_RESPONSE_READ_LIMIT, fallbackServesService, type RelayConfig, type RelayCallbacks } from './http-relay.js';
 import { baseRelativeLocation } from './http-headers.js';
 import type { SerializedHttpRequest, SerializedHttpResponse, SerializedHttpResponseChunk } from '@antseed/node';
+import { ANTSEED_STREAMING_RESPONSE_HEADER } from '@antseed/node';
 
 function makeRequest(overrides?: Partial<SerializedHttpRequest>): SerializedHttpRequest {
   return {
@@ -1669,5 +1670,143 @@ describe('HttpRelay data answer size', () => {
     const other = new HttpRelay(makeConfig({ baseUrl: 'https://api.example.com/' }), { onResponse: (res) => responses.push(res) });
     await other.handleRequest(makeRequest());
     expect(responses[1]!.body.byteLength).toBe(20 * 1024 * 1024);
+  });
+});
+
+describe('HttpRelay data calls', () => {
+  const originalFetch = globalThis.fetch;
+  afterEach(() => {
+    globalThis.fetch = originalFetch;
+  });
+
+  const json = (status: number, body: unknown, headers: Record<string, string> = {}) =>
+    new Response(JSON.stringify(body), { status, headers: { 'content-type': 'application/json', ...headers } });
+  const dataConfig = (overrides?: Partial<RelayConfig>) =>
+    makeConfig({ baseUrl: 'https://api.example.com/v2/', allowedServices: ['flights'], ...overrides });
+
+  it('calls the API at its own path and query under the base URL, with no body for a GET', async () => {
+    const fetchMock = vi.fn().mockResolvedValue(json(200, { flights: [] }));
+    globalThis.fetch = fetchMock as unknown as typeof fetch;
+    const responses: SerializedHttpResponse[] = [];
+    const relay = new HttpRelay(dataConfig(), { onResponse: (res) => responses.push(res) });
+    await relay.handleRequest(makeRequest({ method: 'GET', path: '/v1/data/flights/search?limit=5&q=New%20York', body: new Uint8Array() }));
+    await relay.handleRequest(makeRequest({ method: 'GET', path: '/v1/data/flights', body: new Uint8Array() }));
+    await relay.handleRequest(makeRequest({ method: 'GET', path: '/v1/data/flights?page=2', body: new Uint8Array() }));
+    expect(fetchMock.mock.calls.map(([url]) => url)).toEqual([
+      'https://api.example.com/v2/search?limit=5&q=New%20York',
+      'https://api.example.com/v2/',
+      'https://api.example.com/v2/?page=2',
+    ]);
+    expect(fetchMock.mock.calls[0]![1].body).toBeUndefined();
+    expect(responses.map((res) => res.statusCode)).toEqual([200, 200, 200]);
+  });
+
+  it('sends a data body byte for byte: its `model` and `service` are the API\'s fields, never checked or rewritten', async () => {
+    const fetchMock = vi.fn().mockResolvedValue(json(200, { ok: true }));
+    globalThis.fetch = fetchMock as unknown as typeof fetch;
+    const body = new TextEncoder().encode('{ "model" : "economy",\n  "service": "premium", "stream": true }');
+    const responses: SerializedHttpResponse[] = [];
+    const relay = new HttpRelay(dataConfig({
+      serviceRewriteMap: { economy: 'rewritten', premium: 'rewritten' },
+      injectJsonFields: { injected: true },
+      omitJsonFields: () => ['stream'],
+      pathRewrite: { '/v1/data/flights/search': '/elsewhere' },
+    }), { onResponse: (res) => responses.push(res) });
+    await relay.handleRequest(makeRequest({ path: '/v1/data/flights/search', body }));
+    expect(responses[0]!.statusCode).toBe(200);
+    const [url, init] = fetchMock.mock.calls[0]!;
+    expect(url).toBe('https://api.example.com/v2/search');
+    expect(new Uint8Array(init.body)).toEqual(body);
+  });
+
+  it('checks the service in the path against the allowed list', async () => {
+    const fetchMock = vi.fn().mockResolvedValue(json(200, {}));
+    globalThis.fetch = fetchMock as unknown as typeof fetch;
+    const responses: SerializedHttpResponse[] = [];
+    const relay = new HttpRelay(dataConfig(), { onResponse: (res) => responses.push(res) });
+    await relay.handleRequest(makeRequest({ path: '/v1/data/hotels/search', body: new TextEncoder().encode('{"model":"flights"}') }));
+    await relay.handleRequest(makeRequest({ path: '/v1/data/%zz/search' }));
+    expect(responses.map((res) => res.statusCode)).toEqual([403, 400]);
+    expect(fetchMock).not.toHaveBeenCalled();
+  });
+
+  it.each(['POST', 'PUT', 'PATCH', 'DELETE'])('sends a data %s once: no retry on a 5xx, a 401 or a lost answer, and no fallback', async (method) => {
+    const fallback = { baseUrl: 'https://backup.example.com/v2' };
+    for (const outcome of ['503', '401', 'lost'] as const) {
+      const fetchMock = vi.fn().mockImplementation(async () => {
+        if (outcome === 'lost') throw new Error('socket hang up');
+        return json(Number(outcome), { error: 'upstream' });
+      });
+      globalThis.fetch = fetchMock as unknown as typeof fetch;
+      const refresh = vi.fn().mockResolvedValue('fresh');
+      const responses: SerializedHttpResponse[] = [];
+      const relay = new HttpRelay(dataConfig({
+        retryOn5xx: 3, retryBaseDelayMs: 0, retryOn401: true, fallbackUpstreams: [fallback],
+        authHeaderName: 'authorization', tokenProvider: { getToken: async () => 'token', forceRefresh: refresh } as never,
+      }), { onResponse: (res) => responses.push(res) });
+      await relay.handleRequest(makeRequest({ method, path: '/v1/data/flights/orders', body: new TextEncoder().encode('{"flight":"LY1"}') }));
+      expect(fetchMock, `${method} ${outcome}`).toHaveBeenCalledTimes(1);
+      expect(refresh).not.toHaveBeenCalled();
+      expect(responses).toHaveLength(1);
+      expect(responses[0]!.statusCode).toBe(outcome === 'lost' ? 502 : Number(outcome));
+    }
+  });
+
+  it('retries and fails over a data read, which may be sent again', async () => {
+    const fetchMock = vi.fn()
+      .mockResolvedValueOnce(json(503, {}))
+      .mockResolvedValueOnce(json(503, {}))
+      .mockResolvedValueOnce(json(200, { flights: [] }));
+    globalThis.fetch = fetchMock as unknown as typeof fetch;
+    const responses: SerializedHttpResponse[] = [];
+    const relay = new HttpRelay(dataConfig({
+      retryOn5xx: 1, retryBaseDelayMs: 0, fallbackUpstreams: [{ baseUrl: 'https://backup.example.com/v2' }],
+    }), { onResponse: (res) => responses.push(res) });
+    await relay.handleRequest(makeRequest({ method: 'GET', path: '/v1/data/flights/search', body: new Uint8Array() }));
+    expect(fetchMock.mock.calls.map(([url]) => url)).toEqual([
+      'https://api.example.com/v2/search', 'https://api.example.com/v2/search', 'https://backup.example.com/v2/search',
+    ]);
+    expect(responses.map((res) => res.statusCode)).toEqual([200]);
+  });
+
+  it('fails a data read over when its event-stream answer breaks before it is read whole', async () => {
+    const broken = new ReadableStream<Uint8Array>({
+      start(controller) {
+        controller.enqueue(new TextEncoder().encode('data: partial\n\n'));
+        controller.error(new Error('connection reset'));
+      },
+    });
+    const fetchMock = vi.fn()
+      .mockResolvedValueOnce(new Response(broken, { status: 200, headers: { 'content-type': 'text/event-stream' } }))
+      .mockResolvedValueOnce(json(200, { rows: [] }));
+    globalThis.fetch = fetchMock as unknown as typeof fetch;
+    const responses: SerializedHttpResponse[] = [];
+    const relay = new HttpRelay(dataConfig({ fallbackUpstreams: [{ baseUrl: 'https://backup.example.com/v2' }] }), { onResponse: (res) => responses.push(res) });
+    await relay.handleRequest(makeRequest({ method: 'GET', path: '/v1/data/flights/export', body: new Uint8Array() }));
+    expect(fetchMock).toHaveBeenCalledTimes(2);
+    expect(responses.map((res) => res.statusCode)).toEqual([200]);
+    expect(new TextDecoder().decode(responses[0]!.body)).toBe('{"rows":[]}');
+  });
+
+  it('reads a data answer sent as an event stream whole, up to the limit, and never streams it', async () => {
+    const state = { pulled: 0, cancelled: false };
+    const body = new ReadableStream<Uint8Array>({
+      pull(controller) {
+        state.pulled += 1;
+        controller.enqueue(new TextEncoder().encode(`data: ${'x'.repeat(1024 * 1024)}\n\n`));
+      },
+      cancel() { state.cancelled = true; },
+    }, { highWaterMark: 0 });
+    globalThis.fetch = vi.fn().mockResolvedValueOnce(new Response(body, { status: 200, headers: { 'content-type': 'text/event-stream' } })) as unknown as typeof fetch;
+    const responses: SerializedHttpResponse[] = [];
+    const chunks: SerializedHttpResponseChunk[] = [];
+    const relay = new HttpRelay(dataConfig(), { onResponse: (res) => responses.push(res), onResponseChunk: (chunk) => { chunks.push(chunk); } });
+    await relay.handleRequest(makeRequest({ method: 'GET', path: '/v1/data/flights/export', headers: { accept: 'text/event-stream' }, body: new Uint8Array() }));
+    expect(chunks).toEqual([]);
+    expect(responses).toHaveLength(1);
+    expect(responses[0]!.headers[ANTSEED_STREAMING_RESPONSE_HEADER]).toBeUndefined();
+    expect(responses[0]!.body.byteLength).toBe(DATA_RESPONSE_READ_LIMIT + 1);
+    expect(state.cancelled).toBe(true);
+    expect(state.pulled).toBeLessThan(20);
   });
 });
