@@ -1,15 +1,11 @@
 // SPDX-License-Identifier: MIT
 pragma solidity ^0.8.24;
 
-import { Ownable } from "@openzeppelin/contracts/access/Ownable.sol";
-import { Ownable2Step } from "@openzeppelin/contracts/access/Ownable2Step.sol";
-
 import { IAntseedAuditorRegistry } from "../interfaces/IAntseedAuditorRegistry.sol";
-import { IAntseedEmissionsGateSource } from "../interfaces/IAntseedEmissionsGateSource.sol";
-import { IAntseedEpochSchedule } from "../interfaces/IAntseedEpochSchedule.sol";
-import { IAntseedVerificationPolicy } from "../interfaces/IAntseedVerificationPolicy.sol";
 import { IERC8004Registry } from "../interfaces/IERC8004Registry.sol";
 import { IVerificationModule, VerificationEffects } from "../interfaces/IVerificationModule.sol";
+import { AntseedVerificationModuleBase } from "./AntseedVerificationModuleBase.sol";
+import { VerificationLib } from "./VerificationLib.sol";
 
 /// @notice TEE attestation audits, a bonus-only verification module: auditors check a seller's
 ///         attestation off chain and confirm the level it proves for an epoch.
@@ -21,7 +17,7 @@ import { IVerificationModule, VerificationEffects } from "../interfaces/IVerific
 ///         Admission is loose: any auditor that `auditorRegistry.canActAt(epoch, ROLE_TEE_ATTESTATION)`
 ///         may report for the current epoch and the one before it, never on an agent owned by itself
 ///         or by its payout recipient (`payoutOfAt`, which never moves within an epoch). Per (epoch,
-///         agent, round) each key and each payout recipient makes one attestation and one revocation,
+///         agent, round) each reporter (payout recipient) makes one attestation and one revocation,
 ///         so several keys of one operator never make a quorum alone and nobody backs two levels. An
 ///         attestation is confirmed once `requiredReports` reporters agree on (level, image); a
 ///         revocation once `requiredRevokeReports` report NONE. A confirmed revocation, an owner clear
@@ -31,13 +27,13 @@ import { IVerificationModule, VerificationEffects } from "../interfaces/IVerific
 ///         or by an approved image while its own is not approved. Contracts set as
 ///         `attestationVerifiers` (on-chain quote verifiers) record directly.
 ///
-///         A confirmed level gives `nodeBonusBps` or `fullStackBonusBps` for `validityEpochs` from the
-///         audited epoch, only for an approved image while `requireApprovedMeasurement` is on (reports
-///         of an unapproved image are refused then). It never
+///         A confirmed level gives the seller `nodeSellerBonusBps` or `fullStackSellerBonusBps`, and
+///         diversified buyers `nodeBuyerBonusBps` or `fullStackBuyerBonusBps`, for `validityEpochs` from
+///         the audited epoch, only for an approved image while `requireApprovedMeasurement` is on
+///         (reports of an unapproved image are refused then). It never
 ///         cuts points or claims and never costs standing. Verifying an attestation costs no inference,
 ///         so it earns no auditor credits.
-contract AntseedTeeAttestationAudits is IVerificationModule, Ownable2Step {
-    uint256 public constant BPS = 10_000;
+contract AntseedTeeAttestationAudits is AntseedVerificationModuleBase {
     uint256 public constant MAX_EVIDENCE_URI_BYTES = 256;
     uint8 public constant MAX_VALIDITY_EPOCHS = 52;
     uint8 public constant MAX_REQUIRED_REPORTS = 5;
@@ -57,14 +53,13 @@ contract AntseedTeeAttestationAudits is IVerificationModule, Ownable2Step {
         uint64 validUntilEpoch;
     }
 
-    IAntseedAuditorRegistry public immutable auditorRegistry;
-    IAntseedVerificationPolicy public immutable policy;
     IERC8004Registry public immutable identityRegistry;
-    address public immutable emissionsGate;
     uint32 private immutable _roleTee;
 
-    uint16 public nodeBonusBps = 500;
-    uint16 public fullStackBonusBps = 1_000;
+    uint16 public nodeSellerBonusBps = 500;
+    uint16 public fullStackSellerBonusBps = 1_000;
+    uint16 public nodeBuyerBonusBps;
+    uint16 public fullStackBuyerBonusBps;
     uint8 public validityEpochs = 2;
     uint8 public requiredReports = 2;
     uint8 public requiredRevokeReports = 2;
@@ -77,13 +72,19 @@ contract AntseedTeeAttestationAudits is IVerificationModule, Ownable2Step {
     /// @notice Distinct reporters per report key; see `reportKey`.
     mapping(bytes32 reportKey => uint256 reports) public reportCount;
     mapping(bytes32 reportKey => bool confirmed) public confirmed;
-    // Per position key (epoch, agent, round, revoke): whether a key or a payout recipient has reported.
-    mapping(bytes32 positionKey => mapping(address account => bool reported)) private _reportedBy;
+    // Per position key (epoch, agent, round, revoke): whether a reporter (payout recipient) has
+    // reported. Keyed by reporter only, so a key's own address never collides with a recipient.
+    mapping(bytes32 positionKey => mapping(address reporter => bool reported)) private _reportedBy;
 
     mapping(uint256 epoch => mapping(uint256 agentId => TeeAttestation attestation)) private _attestations;
     mapping(uint256 agentId => TeeAttestation attestation) private _latest;
 
-    event BonusParamsSet(uint16 nodeBonusBps, uint16 fullStackBonusBps);
+    event BonusParamsSet(
+        uint16 nodeSellerBonusBps,
+        uint16 fullStackSellerBonusBps,
+        uint16 nodeBuyerBonusBps,
+        uint16 fullStackBuyerBonusBps
+    );
     event ValidityEpochsSet(uint8 validityEpochs);
     event RequiredReportsSet(uint8 requiredReports, uint8 requiredRevokeReports);
     event RequireApprovedMeasurementSet(bool required);
@@ -110,42 +111,40 @@ contract AntseedTeeAttestationAudits is IVerificationModule, Ownable2Step {
     event TeeAttestationRevoked(uint256 indexed epoch, uint256 indexed agentId, bytes32 evidenceHash);
     event TeeAttestationCleared(uint256 indexed agentId, uint256 round);
 
-    error InvalidAddress();
-    error InvalidValue();
     error EpochClosed();
-    error UnknownAgent();
-    error SelfAudit();
     error NotAuditor();
     error NotVerifier();
     error AlreadyReported();
-    error InvalidEvidenceUri();
-    error GateMismatch();
     error MeasurementNotApproved();
 
     constructor(address auditorRegistry_, address policy_, address identityRegistry_, address initialOwner)
-        Ownable(initialOwner)
+        AntseedVerificationModuleBase(auditorRegistry_, policy_, initialOwner)
     {
-        if (auditorRegistry_.code.length == 0 || policy_.code.length == 0 || identityRegistry_.code.length == 0) {
-            revert InvalidAddress();
-        }
-        auditorRegistry = IAntseedAuditorRegistry(auditorRegistry_);
-        policy = IAntseedVerificationPolicy(policy_);
+        if (identityRegistry_.code.length == 0) revert InvalidAddress();
         identityRegistry = IERC8004Registry(identityRegistry_);
         _roleTee = IAntseedAuditorRegistry(auditorRegistry_).ROLE_TEE_ATTESTATION();
-        address gate = IAntseedVerificationPolicy(policy_).emissionsGate();
-        if (IAntseedEmissionsGateSource(auditorRegistry_).emissionsGate() != gate) revert GateMismatch();
-        emissionsGate = gate;
     }
 
     // ═══════════════════════════════════════════════════════════════════
     //                        ADMIN
     // ═══════════════════════════════════════════════════════════════════
 
-    function setBonusParams(uint16 nodeBonusBps_, uint16 fullStackBonusBps_) external onlyOwner {
-        if (nodeBonusBps_ > fullStackBonusBps_ || fullStackBonusBps_ > MAX_BONUS_BPS) revert InvalidValue();
-        nodeBonusBps = nodeBonusBps_;
-        fullStackBonusBps = fullStackBonusBps_;
-        emit BonusParamsSet(nodeBonusBps_, fullStackBonusBps_);
+    /// @notice Per side, NODE gives at most what FULL_STACK gives, and FULL_STACK at most 5,000 bps.
+    function setBonusParams(
+        uint16 nodeSellerBonusBps_,
+        uint16 fullStackSellerBonusBps_,
+        uint16 nodeBuyerBonusBps_,
+        uint16 fullStackBuyerBonusBps_
+    ) external onlyOwner {
+        if (
+            nodeSellerBonusBps_ > fullStackSellerBonusBps_ || fullStackSellerBonusBps_ > MAX_BONUS_BPS
+                || nodeBuyerBonusBps_ > fullStackBuyerBonusBps_ || fullStackBuyerBonusBps_ > MAX_BONUS_BPS
+        ) revert InvalidValue();
+        nodeSellerBonusBps = nodeSellerBonusBps_;
+        fullStackSellerBonusBps = fullStackSellerBonusBps_;
+        nodeBuyerBonusBps = nodeBuyerBonusBps_;
+        fullStackBuyerBonusBps = fullStackBuyerBonusBps_;
+        emit BonusParamsSet(nodeSellerBonusBps_, fullStackSellerBonusBps_, nodeBuyerBonusBps_, fullStackBuyerBonusBps_);
     }
 
     /// @notice At least 2, so an attestation confirmed in the grace epoch is still live when it lands.
@@ -211,15 +210,14 @@ contract AntseedTeeAttestationAudits is IVerificationModule, Ownable2Step {
         string calldata evidenceUri
     ) external {
         _checkReport(epoch, agentId, level, imageDigest, evidenceHash);
-        _validateEvidenceUri(evidenceUri);
+        VerificationLib.validateUri(evidenceUri, MAX_EVIDENCE_URI_BYTES);
         if (!auditorRegistry.canActAt(msg.sender, epoch, _roleTee)) revert NotAuditor();
         address reporter = auditorRegistry.payoutOfAt(msg.sender, epoch);
-        _checkNotOwner(agentId, reporter);
+        VerificationLib.checkNotSelfAudit(identityRegistry, agentId, msg.sender, reporter);
 
         uint256 round = currentRound(agentId);
         bytes32 position = keccak256(abi.encode(epoch, agentId, round, level == TeeLevel.NONE));
-        if (_reportedBy[position][msg.sender] || _reportedBy[position][reporter]) revert AlreadyReported();
-        _reportedBy[position][msg.sender] = true;
+        if (_reportedBy[position][reporter]) revert AlreadyReported();
         _reportedBy[position][reporter] = true;
 
         bytes32 key = reportKey(epoch, agentId, level, imageDigest, round);
@@ -241,7 +239,7 @@ contract AntseedTeeAttestationAudits is IVerificationModule, Ownable2Step {
     ) external {
         if (!attestationVerifiers[msg.sender]) revert NotVerifier();
         _checkReport(epoch, agentId, level, imageDigest, evidenceHash);
-        _checkNotOwner(agentId, address(0));
+        VerificationLib.checkNotSelfAudit(identityRegistry, agentId, msg.sender, address(0));
         _apply(epoch, agentId, level, imageDigest, evidenceHash);
     }
 
@@ -253,26 +251,15 @@ contract AntseedTeeAttestationAudits is IVerificationModule, Ownable2Step {
     function liveEffect(uint256 agentId) external view override returns (Effect memory) {
         TeeAttestation storage latest = _latest[agentId];
         if (!_isLive(latest)) return VerificationEffects.neutral();
-        return VerificationEffects.bonus(latest.level == TeeLevel.FULL_STACK ? fullStackBonusBps : nodeBonusBps);
-    }
-
-    /// @inheritdoc IVerificationModule
-    function epochEffect(uint256, uint256) external pure override returns (Effect memory) {
-        return VerificationEffects.neutral();
-    }
-
-    /// @inheritdoc IVerificationModule
-    function disqualifiesStandingAt(uint256, uint256) external pure override returns (bool) {
-        return false;
+        if (latest.level == TeeLevel.FULL_STACK) {
+            return VerificationEffects.bonus(fullStackSellerBonusBps, fullStackBuyerBonusBps);
+        }
+        return VerificationEffects.bonus(nodeSellerBonusBps, nodeBuyerBonusBps);
     }
 
     // ═══════════════════════════════════════════════════════════════════
     //                        VIEWS
     // ═══════════════════════════════════════════════════════════════════
-
-    function currentEpoch() public view returns (uint256) {
-        return IAntseedEpochSchedule(emissionsGate).currentEpoch();
-    }
 
     function reportKey(uint256 epoch, uint256 agentId, TeeLevel level, bytes32 imageDigest, uint256 round)
         public
@@ -287,9 +274,9 @@ contract AntseedTeeAttestationAudits is IVerificationModule, Ownable2Step {
         return revocationRound[agentId] + auditorRegistry.revocationNonce();
     }
 
-    /// @notice Whether a (key or payout recipient) `account` already reported in this position.
-    function hasReported(uint256 epoch, uint256 agentId, bool revoke, address account) external view returns (bool) {
-        return _reportedBy[keccak256(abi.encode(epoch, agentId, currentRound(agentId), revoke))][account];
+    /// @notice Whether `reporter` (a payout recipient) already reported in this position.
+    function hasReported(uint256 epoch, uint256 agentId, bool revoke, address reporter) external view returns (bool) {
+        return _reportedBy[keccak256(abi.encode(epoch, agentId, currentRound(agentId), revoke))][reporter];
     }
 
     function latestAttestation(uint256 agentId) external view returns (TeeAttestation memory) {
@@ -314,15 +301,13 @@ contract AntseedTeeAttestationAudits is IVerificationModule, Ownable2Step {
     {
         uint256 nowEpoch = currentEpoch();
         if (epoch > nowEpoch || epoch + 1 < nowEpoch) revert EpochClosed();
-        if (agentId == 0) revert UnknownAgent();
+        if (agentId == 0) revert VerificationLib.UnknownAgent();
         if (evidenceHash == bytes32(0)) revert InvalidValue();
         if ((level == TeeLevel.NONE) != (imageDigest == bytes32(0))) revert InvalidValue();
         if (level != TeeLevel.NONE && !_measurementOk(imageDigest)) revert MeasurementNotApproved();
     }
 
-    function _apply(uint256 epoch, uint256 agentId, TeeLevel level, bytes32 imageDigest, bytes32 evidenceHash)
-        private
-    {
+    function _apply(uint256 epoch, uint256 agentId, TeeLevel level, bytes32 imageDigest, bytes32 evidenceHash) private {
         TeeAttestation storage latest = _latest[agentId];
         if (level == TeeLevel.NONE) {
             TeeAttestation memory revoked = TeeAttestation(TeeLevel.NONE, bytes32(0), evidenceHash, uint64(epoch), 0);
@@ -336,13 +321,14 @@ contract AntseedTeeAttestationAudits is IVerificationModule, Ownable2Step {
             return;
         }
         uint64 validUntil = uint64(epoch + validityEpochs);
-        TeeAttestation memory attestation =
-            TeeAttestation(level, imageDigest, evidenceHash, uint64(epoch), validUntil);
-        if (_replaces(_attestations[epoch][agentId], level)) _attestations[epoch][agentId] = attestation;
-        if (epoch > latest.auditedEpoch || (epoch == latest.auditedEpoch && _replaces(latest, level))) {
-            _latest[agentId] = attestation;
-        }
-        policy.markActive(agentId);
+        TeeAttestation memory attestation = TeeAttestation(level, imageDigest, evidenceHash, uint64(epoch), validUntil);
+        bool epochUpdated = _replaces(_attestations[epoch][agentId], level);
+        if (epochUpdated) _attestations[epoch][agentId] = attestation;
+        bool latestUpdated = epoch > latest.auditedEpoch || (epoch == latest.auditedEpoch && _replaces(latest, level));
+        if (latestUpdated) _latest[agentId] = attestation;
+        // A confirmation that changes nothing (a lower level of an epoch already recorded) is silent.
+        if (!epochUpdated && !latestUpdated) return;
+        if (latestUpdated) policy.markActive(agentId);
         emit TeeAttestationConfirmed(epoch, agentId, level, imageDigest, validUntil, evidenceHash);
     }
 
@@ -359,32 +345,5 @@ contract AntseedTeeAttestationAudits is IVerificationModule, Ownable2Step {
     function _isLive(TeeAttestation storage attestation) private view returns (bool) {
         return attestation.level != TeeLevel.NONE && currentEpoch() < attestation.validUntilEpoch
             && _measurementOk(attestation.imageDigest);
-    }
-
-    function _checkNotOwner(uint256 agentId, address reporter) private view {
-        try identityRegistry.ownerOf(agentId) returns (address agentOwner) {
-            if (agentOwner == address(0)) revert UnknownAgent();
-            if (agentOwner == msg.sender || agentOwner == reporter) revert SelfAudit();
-        } catch {
-            revert UnknownAgent();
-        }
-    }
-
-    /// @dev Empty, or an `ipfs://` / `https://` link of at most `MAX_EVIDENCE_URI_BYTES` with no spaces,
-    ///      control characters, quotes, angle brackets, backslashes or backticks.
-    function _validateEvidenceUri(string calldata uri) private pure {
-        bytes calldata b = bytes(uri);
-        uint256 length = b.length;
-        if (length == 0) return;
-        if (length > MAX_EVIDENCE_URI_BYTES) revert InvalidEvidenceUri();
-        bool https = length > 8 && bytes8(b[:8]) == bytes8("https://");
-        bool ipfs = length > 7 && bytes7(b[:7]) == bytes7("ipfs://");
-        if (!https && !ipfs) revert InvalidEvidenceUri();
-        for (uint256 i; i < length; ++i) {
-            bytes1 c = b[i];
-            if (c <= 0x20 || c == 0x7f || c == '"' || c == "'" || c == "<" || c == ">" || c == "\\" || c == "`") {
-                revert InvalidEvidenceUri();
-            }
-        }
     }
 }

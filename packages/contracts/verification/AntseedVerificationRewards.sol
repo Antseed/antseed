@@ -7,30 +7,38 @@ import { Pausable } from "@openzeppelin/contracts/utils/Pausable.sol";
 import { ReentrancyGuard } from "@openzeppelin/contracts/utils/ReentrancyGuard.sol";
 import { Checkpoints } from "@openzeppelin/contracts/utils/structs/Checkpoints.sol";
 
-import { IAntseedAuditorRegistry } from "../interfaces/IAntseedAuditorRegistry.sol";
-import { IAntseedEmissionsGateSource } from "../interfaces/IAntseedEmissionsGateSource.sol";
 import { IAntseedEmissionsGate } from "../interfaces/IAntseedEmissionsGate.sol";
 import { IAntseedVerificationRewards } from "../interfaces/IAntseedVerificationRewards.sol";
 
-/// @notice The verification emission controller: credits per audit, epoch and payout recipient, and
-///         the claims that pay them. See `IAntseedVerificationRewards`.
+/// @notice The verification emission controller: credits and bounties per audit, epoch and
+///         recipient, the claims that pay them and the settlement of what nobody can claim. See
+///         `IAntseedVerificationRewards`.
 ///
-///         Per audit (at most `MAX_AUDITS` ever listed): a share of the controller's epoch budget,
-///         checkpointed from the next epoch so a running or finished epoch's split never changes
-///         (shares sum to at most 100%); a rewards start epoch (default off); a per-recipient credit
-///         cap per epoch (default 100); and a per-recipient share cap (default 20%) applied at claim.
+///         Per audit (at most `MAX_AUDITS` ever listed): a mode fixed when first listed; a share of
+///         the controller's epoch budget, checkpointed from the next epoch so a running or finished
+///         epoch's split never changes (shares sum to at most 100%); a rewards start epoch (default
+///         off); a per-recipient credit cap per epoch (default 100); and a per-recipient share cap
+///         (default 20%), checkpointed from the next epoch, so every claimant of one epoch sees the
+///         same cap.
 ///
-///         Claims follow `AntseedVerificationResults`: `gross = auditBudget * credits / totalCredits`,
-///         the recipient receives up to the share cap and the rest is minted to the emissions reserve
-///         in the same claim. Credits for epoch `e` may arrive until the end of `e + 1` (a grace epoch
-///         for late reports), so `e` becomes claimable at `currentEpoch >= e + 1 + claimDelayEpochs`
-///         and `claimDelayEpochs` is at least 1: every grace credit lands before anyone can claim.
+///         `PRO_RATA` claims follow `AntseedVerificationResults`: `gross = auditBudget * credits /
+///         totalCredits`, the recipient receives up to the share cap and the rest is minted to the
+///         emissions reserve in the same claim. `BOUNTY` claims pay the awarded amount. Credits
+///         for epoch `e` may arrive until the end of `e + 1` (a grace epoch for late
+///         reports), and bounties until `e` is claimable. After the grace epoch come
+///         `claimDelayEpochs` full epochs of holdback, while the owner can still forfeit, so `e`
+///         becomes claimable at `currentEpoch >= e + 2 + claimDelayEpochs`; `claimDelayEpochs` is at
+///         least 1 and raising it never locks an epoch that was claimable.
 ///
-/// @dev The gate identifies the controller by `msg.sender` (`claim(epoch, recipient, amount)` and
+///         Nothing before `firstEpoch` (the epoch after the one it was deployed in, the first with a
+///         share) is ever credited, awarded or settled here, so a gate minter id that paid another
+///         controller before never lets anyone sweep that controller's unpaid epochs.
+///
+/// @dev The gate identifies the controller by `msg.sender` (`claim`, `claimRemainder` and
 ///      `controllerEpochBudget(address(this), epoch)`); `minterId` records the gate minter this
 ///      contract was deployed for, for indexers and deployment checks.
 contract AntseedVerificationRewards is IAntseedVerificationRewards, Ownable2Step, Pausable, ReentrancyGuard {
-    using Checkpoints for Checkpoints.Trace256;
+    using Checkpoints for Checkpoints.Trace208;
 
     uint256 public constant BPS = 10_000;
     uint256 public constant MAX_AUDITS = 32;
@@ -44,34 +52,43 @@ contract AntseedVerificationRewards is IAntseedVerificationRewards, Ownable2Step
     struct AuditConfig {
         bool listed;
         bool allowed;
-        uint16 maxAuditorShareBps;
+        AuditMode mode;
         uint32 maxCreditsPerAuditorPerEpoch;
         uint64 rewardsStartEpoch;
     }
 
     IAntseedEmissionsGate public immutable emissionsGate;
     bytes32 public immutable minterId;
-    IAntseedAuditorRegistry public immutable auditorRegistry;
+    /// @notice The first epoch this contract credits, awards or settles: the one after its deployment,
+    ///         the first any audit share can apply to.
+    uint256 public immutable firstEpoch;
 
     uint8 public override claimDelayEpochs = 1;
+    /// @notice Every epoch below this stays claimable, whatever `claimDelayEpochs` becomes.
+    uint256 public highestClaimableEpochPlusOne;
     /// @notice Sum of every audit's latest share (what applies from the next epoch); never above BPS.
     uint256 public totalShareBps;
     /// @notice Every audit ever listed, in order.
     address[] public auditList;
 
     mapping(address audit => AuditConfig config) private _audits;
-    mapping(address audit => Checkpoints.Trace256 shares) private _shares;
-    mapping(address audit => mapping(uint256 epoch => mapping(address recipient => uint256 credits))) public
+    mapping(address audit => Checkpoints.Trace208 shares) private _shares;
+    mapping(address audit => Checkpoints.Trace208 caps) private _maxShares;
+    mapping(address audit => mapping(uint256 epoch => mapping(address recipient => uint256 credits)))
+        public
         override recipientCredits;
     mapping(address audit => mapping(uint256 epoch => uint256 credits)) public override epochTotalCredits;
-    mapping(address audit => mapping(uint256 epoch => mapping(address recipient => bool done))) public override
-        claimed;
-    /// @notice Whether anyone has claimed `audit`'s rewards for `epoch`: its credits are final from then on.
-    mapping(address audit => mapping(uint256 epoch => bool any)) public claimStarted;
+    mapping(address audit => mapping(uint256 epoch => mapping(address recipient => uint256 amount)))
+        public
+        override recipientBounties;
+    mapping(address audit => mapping(uint256 epoch => uint256 amount)) public override epochBountiesTotal;
+    mapping(address audit => mapping(uint256 epoch => mapping(address recipient => bool done))) public override claimed;
+    mapping(uint256 epoch => bool settled) public epochRemainderSettled;
 
     error InvalidAddress();
     error InvalidValue();
     error NotAudit();
+    error WrongMode();
     error UnknownAudit();
     error TooManyAudits();
     error SharesExceedBps();
@@ -80,64 +97,67 @@ contract AntseedVerificationRewards is IAntseedVerificationRewards, Ownable2Step
     error ForfeitWindowClosed();
     error AlreadyClaimed();
     error NothingToClaim();
-    error GateMismatch();
+    error BudgetExceeded();
 
-    constructor(address emissionsGate_, bytes32 minterId_, address auditorRegistry_, address initialOwner)
-        Ownable(initialOwner)
-    {
-        if (emissionsGate_.code.length == 0 || auditorRegistry_.code.length == 0) revert InvalidAddress();
+    constructor(address emissionsGate_, bytes32 minterId_, address initialOwner) Ownable(initialOwner) {
+        if (emissionsGate_.code.length == 0) revert InvalidAddress();
         if (minterId_ == bytes32(0)) revert InvalidValue();
-        // Credits are keyed by the registry's epochs and paid by this gate's: they must be one schedule.
-        if (IAntseedEmissionsGateSource(auditorRegistry_).emissionsGate() != emissionsGate_) revert GateMismatch();
         emissionsGate = IAntseedEmissionsGate(emissionsGate_);
         minterId = minterId_;
-        auditorRegistry = IAntseedAuditorRegistry(auditorRegistry_);
+        firstEpoch = IAntseedEmissionsGate(emissionsGate_).currentEpoch() + 1;
     }
 
     // ═══════════════════════════════════════════════════════════════════
     //                        ADMIN
     // ═══════════════════════════════════════════════════════════════════
 
-    /// @notice Allows or stops an audit's credits. The first approval lists it with the default caps
-    ///         and its rewards off. A stopped audit keeps its settings, so credits it granted stay claimable.
-    function setAudit(address audit, bool allowed) external onlyOwner {
+    /// @notice Allows or stops an audit. The first approval lists it in `mode` with the default caps
+    ///         and its rewards off; a listed audit keeps its mode for life. A stopped audit keeps its
+    ///         settings, so what it granted stays claimable.
+    function setAudit(address audit, bool allowed, AuditMode mode) external onlyOwner {
         if (audit.code.length == 0) revert InvalidAddress();
         AuditConfig storage config = _audits[audit];
-        if (allowed && !config.listed) {
+        if (!config.listed) {
+            if (!allowed) revert UnknownAudit();
             if (auditList.length >= MAX_AUDITS) revert TooManyAudits();
             auditList.push(audit);
             config.listed = true;
-            config.maxAuditorShareBps = DEFAULT_MAX_AUDITOR_SHARE_BPS;
+            config.mode = mode;
             config.maxCreditsPerAuditorPerEpoch = DEFAULT_MAX_CREDITS_PER_AUDITOR_PER_EPOCH;
             config.rewardsStartEpoch = REWARDS_OFF;
+        } else if (config.mode != mode) {
+            revert WrongMode();
         }
         config.allowed = allowed;
-        emit AuditSet(audit, allowed);
+        emit AuditSet(audit, allowed, mode);
     }
 
     /// @notice Sets a listed audit's share of the budget from the next epoch on.
     function setAuditShareBps(address audit, uint16 shareBps) external onlyOwner {
         _listed(audit);
-        Checkpoints.Trace256 storage shares = _shares[audit];
+        Checkpoints.Trace208 storage shares = _shares[audit];
         uint256 total = totalShareBps - shares.latest() + shareBps;
         if (total > BPS) revert SharesExceedBps();
         totalShareBps = total;
-        uint256 fromEpoch = emissionsGate.currentEpoch() + 1;
-        shares.push(fromEpoch, shareBps);
+        uint256 fromEpoch = _nextEpochKey();
+        shares.push(uint48(fromEpoch), shareBps);
         emit AuditShareBpsSet(audit, shareBps, fromEpoch);
     }
 
-    /// @notice Credits for audited epochs before this one are not granted; `REWARDS_OFF` stops new credits.
+    /// @notice Credits and bounties for audited epochs before this one are not granted;
+    ///         `REWARDS_OFF` stops new ones.
     function setRewardsStartEpoch(address audit, uint64 epoch) external onlyOwner {
         _listed(audit).rewardsStartEpoch = epoch;
         emit RewardsStartEpochSet(audit, epoch);
     }
 
-    /// @notice Most of an audit's epoch budget one recipient receives; applies to every later claim.
+    /// @notice Most of an audit's epoch budget one `PRO_RATA` recipient receives, from the next epoch on.
     function setMaxAuditorShareBps(address audit, uint16 shareBps) external onlyOwner {
         if (shareBps == 0 || shareBps > BPS) revert InvalidValue();
-        _listed(audit).maxAuditorShareBps = shareBps;
-        emit MaxAuditorShareBpsSet(audit, shareBps);
+        _listed(audit);
+        uint256 fromEpoch = _nextEpochKey();
+        _maxShares[audit].push(uint48(fromEpoch), shareBps);
+        emit MaxAuditorShareBpsSet(audit, shareBps, fromEpoch);
     }
 
     function setMaxCreditsPerAuditorPerEpoch(address audit, uint32 maxCredits) external onlyOwner {
@@ -146,22 +166,36 @@ contract AntseedVerificationRewards is IAntseedVerificationRewards, Ownable2Step
         emit MaxCreditsPerAuditorPerEpochSet(audit, maxCredits);
     }
 
-    /// @notice Epochs of holdback after the grace epoch, 1 to 8.
+    /// @notice Epochs of holdback after the grace epoch, 1 to 8. Raising it never locks an epoch
+    ///         that is already claimable.
     function setClaimDelayEpochs(uint8 epochs) external onlyOwner {
         if (epochs < MIN_CLAIM_DELAY_EPOCHS || epochs > MAX_CLAIM_DELAY_EPOCHS) revert InvalidValue();
+        uint256 bound = _claimableBound();
+        if (bound > highestClaimableEpochPlusOne) {
+            highestClaimableEpochPlusOne = bound;
+            emit ClaimableEpochFloorSet(bound);
+        }
         claimDelayEpochs = epochs;
         emit ClaimDelayEpochsSet(epochs);
     }
 
-    /// @notice Misconduct brake: drops `recipient`'s credits of `audit` for `epoch` while the epoch is
-    ///         still held back, so they never pay out. The other recipients' shares grow accordingly.
+    /// @notice Misconduct brake: drops `recipient`'s credits or bounties of `audit` for `epoch` while
+    ///         the epoch is still held back. Claims need a claimable epoch and an epoch never stops
+    ///         being claimable, so nobody has claimed it yet and no claim is ever over-paid.
     function forfeitAuditorEpochCredits(address audit, uint256 epoch, address recipient) external onlyOwner {
-        // Once anyone claimed, the epoch's total is spent against: a forfeit would over-pay the rest.
-        if (isClaimable(epoch) || claimStarted[audit][epoch]) revert ForfeitWindowClosed();
-        uint256 forfeited = recipientCredits[audit][epoch][recipient];
-        if (forfeited == 0) revert NothingToClaim();
-        recipientCredits[audit][epoch][recipient] = 0;
-        epochTotalCredits[audit][epoch] -= forfeited;
+        if (isClaimable(epoch)) revert ForfeitWindowClosed();
+        uint256 forfeited;
+        if (_audits[audit].mode == AuditMode.BOUNTY) {
+            forfeited = recipientBounties[audit][epoch][recipient];
+            if (forfeited == 0) revert NothingToClaim();
+            recipientBounties[audit][epoch][recipient] = 0;
+            epochBountiesTotal[audit][epoch] -= forfeited;
+        } else {
+            forfeited = recipientCredits[audit][epoch][recipient];
+            if (forfeited == 0) revert NothingToClaim();
+            recipientCredits[audit][epoch][recipient] = 0;
+            epochTotalCredits[audit][epoch] -= forfeited;
+        }
         emit CreditsForfeited(audit, epoch, recipient, forfeited);
     }
 
@@ -174,26 +208,24 @@ contract AntseedVerificationRewards is IAntseedVerificationRewards, Ownable2Step
     }
 
     // ═══════════════════════════════════════════════════════════════════
-    //                        CREDITS
+    //                        CREDITS AND BOUNTIES
     // ═══════════════════════════════════════════════════════════════════
 
-    function credit(uint256 auditedEpoch, address auditor, uint256 credits)
+    function credit(uint256 auditedEpoch, address recipient, uint256 credits)
         external
         override
         whenNotPaused
         returns (uint256 credited)
     {
-        AuditConfig storage config = _audits[msg.sender];
-        if (!config.allowed) revert NotAudit();
-        if (auditor == address(0)) revert InvalidAddress();
-        if (credits == 0) revert InvalidValue();
+        AuditConfig storage config = _caller(AuditMode.PRO_RATA, recipient, credits);
         uint256 nowEpoch = emissionsGate.currentEpoch();
-        if (auditedEpoch != nowEpoch && auditedEpoch + 1 != nowEpoch) revert EpochClosed();
+        if (
+            (auditedEpoch != nowEpoch && auditedEpoch + 1 != nowEpoch) || auditedEpoch < firstEpoch
+                || isClaimable(auditedEpoch)
+        ) revert EpochClosed();
         // No share of the epoch's budget means nothing could ever pay these credits: grant none.
         if (auditedEpoch < config.rewardsStartEpoch || auditShareBpsAt(msg.sender, auditedEpoch) == 0) return 0;
 
-        // The audited epoch's recipient: one key maps to one recipient, and one cap, per epoch.
-        address recipient = auditorRegistry.payoutOfAt(auditor, auditedEpoch);
         uint256 have = recipientCredits[msg.sender][auditedEpoch][recipient];
         uint256 cap = config.maxCreditsPerAuditorPerEpoch;
         if (have < cap) {
@@ -201,48 +233,79 @@ contract AntseedVerificationRewards is IAntseedVerificationRewards, Ownable2Step
             recipientCredits[msg.sender][auditedEpoch][recipient] = have + credited;
             epochTotalCredits[msg.sender][auditedEpoch] += credited;
         }
-        emit CreditsRecorded(msg.sender, auditedEpoch, auditor, recipient, credits, credited);
+        emit CreditsRecorded(msg.sender, auditedEpoch, recipient, credits, credited);
+    }
+
+    /// @dev Open for the running epoch and every earlier one until it is claimable.
+    function awardBounty(uint256 epoch, address recipient, uint256 amount) external override whenNotPaused {
+        AuditConfig storage config = _caller(AuditMode.BOUNTY, recipient, amount);
+        if (epoch > emissionsGate.currentEpoch() || epoch < firstEpoch || isClaimable(epoch)) revert EpochClosed();
+        if (epoch < config.rewardsStartEpoch || auditShareBpsAt(msg.sender, epoch) == 0) revert EpochClosed();
+        uint256 total = epochBountiesTotal[msg.sender][epoch] + amount;
+        if (total > auditBudget(msg.sender, epoch)) revert BudgetExceeded();
+        epochBountiesTotal[msg.sender][epoch] = total;
+        recipientBounties[msg.sender][epoch][recipient] += amount;
+        emit BountyAwarded(msg.sender, epoch, recipient, amount);
     }
 
     // ═══════════════════════════════════════════════════════════════════
     //                        CLAIMS
     // ═══════════════════════════════════════════════════════════════════
 
-    function claimAuditorReward(address audit, uint256 epoch)
+    function claimAuditorReward(address audit, uint256 epoch, address recipient)
         external
         override
         nonReentrant
         whenNotPaused
         returns (uint256 claimedAmount)
     {
+        if (recipient == address(0)) revert InvalidAddress();
         if (!isClaimable(epoch)) revert EpochNotClaimable();
-        // Credits sit with the recipient of the audited epoch, so resolve it at that epoch.
-        address recipient = auditorRegistry.payoutOfAt(msg.sender, epoch);
         if (claimed[audit][epoch][recipient]) revert AlreadyClaimed();
-        claimedAmount = _claim(audit, epoch, recipient);
+        bool any;
+        (claimedAmount, any) = _claim(audit, epoch, recipient);
+        if (!any) revert NothingToClaim();
     }
 
-    function claimAuditorRewardsBatch(address[] calldata audits, uint256[] calldata epochs)
+    function claimAuditorRewardsBatch(address[] calldata audits, uint256[] calldata epochs, address recipient)
         external
         override
         nonReentrant
         whenNotPaused
         returns (uint256 totalClaimed)
     {
+        if (recipient == address(0)) revert InvalidAddress();
         uint256 count = audits.length;
         if (count == 0 || count > MAX_BATCH_CLAIMS || count != epochs.length) revert InvalidValue();
         bool any;
         for (uint256 i; i < count; ++i) {
             address audit = audits[i];
             uint256 epoch = epochs[i];
-            address recipient = auditorRegistry.payoutOfAt(msg.sender, epoch);
             if (!isClaimable(epoch) || claimed[audit][epoch][recipient]) continue;
-            (uint256 gross,,) = _amounts(audit, epoch, recipient);
-            if (gross == 0) continue;
-            totalClaimed += _claim(audit, epoch, recipient);
-            any = true;
+            (uint256 reward, bool paid) = _claim(audit, epoch, recipient);
+            totalClaimed += reward;
+            if (paid) any = true;
         }
         if (!any) revert NothingToClaim();
+    }
+
+    /// @notice Settles `epoch`'s budget that no audit can pay (no share, or a `PRO_RATA` audit with no
+    ///         credits, or a `BOUNTY` audit's unawarded budget) through the emissions gate, once.
+    function settleEpochRemainder(uint256 epoch)
+        external
+        override
+        nonReentrant
+        whenNotPaused
+        returns (uint256 burnedAmount, uint256 reserveAmount)
+    {
+        if (!isClaimable(epoch)) revert EpochNotClaimable();
+        if (epochRemainderSettled[epoch]) revert AlreadyClaimed();
+        uint256 unallocated = pendingEpochRemainder(epoch);
+        if (unallocated == 0) revert NothingToClaim();
+        epochRemainderSettled[epoch] = true;
+        (burnedAmount, reserveAmount) =
+            emissionsGate.claimRemainder(epoch, emissionsGate.emissionsReserve(), unallocated);
+        emit VerificationRemainderSettled(epoch, unallocated, burnedAmount, reserveAmount);
     }
 
     // ═══════════════════════════════════════════════════════════════════
@@ -275,7 +338,12 @@ contract AntseedVerificationRewards is IAntseedVerificationRewards, Ownable2Step
     }
 
     function auditShareBpsAt(address audit, uint256 epoch) public view override returns (uint16) {
-        return uint16(_shares[audit].upperLookupRecent(epoch));
+        return uint16(_shares[audit].upperLookupRecent(_key(epoch)));
+    }
+
+    function maxAuditorShareBpsAt(address audit, uint256 epoch) public view override returns (uint16) {
+        uint256 cap = _maxShares[audit].upperLookupRecent(_key(epoch));
+        return cap == 0 ? DEFAULT_MAX_AUDITOR_SHARE_BPS : uint16(cap);
     }
 
     function auditBudget(address audit, uint256 epoch) public view override returns (uint256) {
@@ -283,9 +351,7 @@ contract AntseedVerificationRewards is IAntseedVerificationRewards, Ownable2Step
     }
 
     function isClaimable(uint256 epoch) public view override returns (bool) {
-        uint256 nowEpoch = emissionsGate.currentEpoch();
-        uint256 lag = 1 + uint256(claimDelayEpochs);
-        return nowEpoch >= lag && epoch <= nowEpoch - lag;
+        return epoch < _claimableBound();
     }
 
     function pendingAuditorReward(address audit, address recipient, uint256 epoch)
@@ -298,33 +364,74 @@ contract AntseedVerificationRewards is IAntseedVerificationRewards, Ownable2Step
         (, reward, overflowToReserve) = _amounts(audit, epoch, recipient);
     }
 
+    /// @notice The part of `epoch`'s budget no audit can pay; 0 once settled and before `firstEpoch`.
+    function pendingEpochRemainder(uint256 epoch) public view returns (uint256) {
+        if (epochRemainderSettled[epoch] || epoch < firstEpoch) return 0;
+        uint256 totalBudget = emissionsGate.controllerEpochBudget(address(this), epoch);
+        uint256 allocated;
+        uint256 count = auditList.length;
+        for (uint256 i; i < count; ++i) {
+            address audit = auditList[i];
+            uint256 share = auditShareBpsAt(audit, epoch);
+            if (share == 0) continue;
+            if (_audits[audit].mode == AuditMode.BOUNTY) {
+                allocated += epochBountiesTotal[audit][epoch];
+            } else if (epochTotalCredits[audit][epoch] != 0) {
+                allocated += (totalBudget * share) / BPS;
+            }
+        }
+        return allocated >= totalBudget ? 0 : totalBudget - allocated;
+    }
+
     // ═══════════════════════════════════════════════════════════════════
     //                        INTERNAL
     // ═══════════════════════════════════════════════════════════════════
 
-    /// @dev Marks the claim, then mints the recipient's part and the part above the cap to the reserve.
-    function _claim(address audit, uint256 epoch, address recipient) private returns (uint256 claimable) {
+    /// @dev The first epoch that is not claimable: the grace epoch, then `claimDelayEpochs` of holdback.
+    function _claimableBound() private view returns (uint256) {
+        uint256 nowEpoch = emissionsGate.currentEpoch();
+        uint256 lag = uint256(claimDelayEpochs) + 1;
+        uint256 bound = nowEpoch > lag ? nowEpoch - lag : 0;
+        uint256 floor = highestClaimableEpochPlusOne;
+        return floor > bound ? floor : bound;
+    }
+
+    function _caller(AuditMode mode, address recipient, uint256 amount)
+        private
+        view
+        returns (AuditConfig storage config)
+    {
+        config = _audits[msg.sender];
+        if (!config.allowed) revert NotAudit();
+        if (config.mode != mode) revert WrongMode();
+        if (recipient == address(0)) revert InvalidAddress();
+        if (amount == 0) revert InvalidValue();
+    }
+
+    /// @dev Marks the claim, then mints the recipient's part and the part above the cap to the reserve;
+    ///      `any` is false, and nothing happens, when the recipient has nothing.
+    function _claim(address audit, uint256 epoch, address recipient) private returns (uint256, bool any) {
         (uint256 gross, uint256 reward, uint256 reserve) = _amounts(audit, epoch, recipient);
-        if (gross == 0) revert NothingToClaim();
+        if (gross == 0) return (0, false);
         claimed[audit][epoch][recipient] = true;
-        claimStarted[audit][epoch] = true;
         if (reward != 0) emissionsGate.claim(epoch, recipient, reward);
         if (reserve != 0) {
             address reserveRecipient = emissionsGate.emissionsReserve();
             if (reserveRecipient == address(0)) revert InvalidAddress();
             emissionsGate.claim(epoch, reserveRecipient, reserve);
         }
+        bool bounty = _audits[audit].mode == AuditMode.BOUNTY;
         emit AuditorRewardClaimed(
             audit,
             epoch,
             recipient,
-            recipientCredits[audit][epoch][recipient],
-            epochTotalCredits[audit][epoch],
+            bounty ? 0 : recipientCredits[audit][epoch][recipient],
+            bounty ? 0 : epochTotalCredits[audit][epoch],
             gross,
             reward,
             reserve
         );
-        return reward;
+        return (reward, true);
     }
 
     function _amounts(address audit, uint256 epoch, address recipient)
@@ -332,12 +439,16 @@ contract AntseedVerificationRewards is IAntseedVerificationRewards, Ownable2Step
         view
         returns (uint256 gross, uint256 reward, uint256 reserve)
     {
+        if (_audits[audit].mode == AuditMode.BOUNTY) {
+            gross = recipientBounties[audit][epoch][recipient];
+            return (gross, gross, 0);
+        }
         uint256 credits = recipientCredits[audit][epoch][recipient];
         uint256 totalCredits = epochTotalCredits[audit][epoch];
         if (credits == 0 || totalCredits == 0) return (0, 0, 0);
         uint256 budget = auditBudget(audit, epoch);
         gross = (budget * credits) / totalCredits;
-        uint256 cap = (budget * _audits[audit].maxAuditorShareBps) / BPS;
+        uint256 cap = (budget * maxAuditorShareBpsAt(audit, epoch)) / BPS;
         reward = gross < cap ? gross : cap;
         reserve = gross - reward;
     }
@@ -345,5 +456,14 @@ contract AntseedVerificationRewards is IAntseedVerificationRewards, Ownable2Step
     function _listed(address audit) private view returns (AuditConfig storage config) {
         config = _audits[audit];
         if (!config.listed) revert UnknownAudit();
+    }
+
+    function _nextEpochKey() private view returns (uint256 fromEpoch) {
+        fromEpoch = emissionsGate.currentEpoch() + 1;
+        if (fromEpoch > type(uint48).max) revert InvalidValue();
+    }
+
+    function _key(uint256 epoch) private pure returns (uint48) {
+        return epoch > type(uint48).max ? type(uint48).max : uint48(epoch);
     }
 }

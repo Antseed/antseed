@@ -7,32 +7,34 @@ import { AntseedStateAuditBase } from "./AntseedStateAuditBase.sol";
 /// @notice Captive-base audits, a penalty-only verification module: a seller whose epoch points come
 ///         almost only from buyers that spend nowhere else is penalized.
 ///
-///         A buyer is captive when its spend at other agents is below `minExternalWeightedBps` of its
-///         lifetime weighted points, which anyone can prove from on-chain totals. A buyer above that is
+///         A buyer is captive when its spend at other agents is below `minExternalBps` of its
+///         lifetime points, which anyone can prove from on-chain totals. A buyer above that is
 ///         captive only on a witness operator's word (`ROLE_STATE_WITNESS` in the auditor registry,
 ///         checked again on every chunk and at finalization): the operator's `otherGoodAgents` list
 ///         must then fall short of `minOtherGoodSellers` good standing agents holding
-///         `minExternalWeightedBps` (the second alone `minSecondSellerBps`). Anyone else must pass
+///         `minExternalBps` (the second alone `minSecondSellerBps`). Anyone else must pass
 ///         empty lists, and those buyers count as not captive.
 ///
 ///         An epoch is a captive hit when captive buyers hold `minCaptiveShareBps` of the agent's
-///         points and the other points stay under `organicAnchorPoints`. Hits alone change nothing.
+///         points and the other points stay under `organicAnchorPoints`, both measured against the
+///         larger of the agent's points and its witnessed buyers' points (as the established-buyers
+///         audit does). Hits alone change nothing.
 ///         With `requiredWindowCount` hits in the last `windowEpochs` epochs (this one included) the
-///         epoch is penalized: moderate (`moderateSellerCapBps` for the seller and captive buyers), or
-///         severe (`severeSellerCapBps` and `severeCaptiveBuyerCapBps`) when fresh buyers (first channel
+///         epoch is penalized: moderate (`moderateSellerCapBps` for the seller, and with it untrusted
+///         buyers), or severe (`severeSellerCapBps`) when fresh buyers (first channel
 ///         within `freshAgeSeconds` before the epoch) hold `freshEscalateShareBps` of the points or the
-///         agent is on probation. A penalty counts for `validityEpochs` from the audited epoch, costs
-///         good standing, cuts the claim of the audited epoch while it is not claimable, and a severe
-///         one puts the agent on probation.
+///         agent is on the policy's shared probation (which a confirmed canary BAD also sets). A
+///         penalty counts for `validityEpochs` from the audited epoch, costs good standing, cuts the
+///         claim of the audited epoch while it is not claimable, and a severe one puts the agent on
+///         the shared probation.
 ///
-///         The captive share compares buyer points with seller points, so a penalty keeps the seller
-///         and captive buyer caps equal: unequal caps would skew the next epoch's share while it is
-///         live. A record the owner clears after its epoch is final keeps its claim cut but no longer
-///         counts as a hit or costs standing.
-contract AntseedCaptiveBaseAudits is AntseedStateAuditBase, IVerificationModule {
+///         Untrusted buyers share the seller's cap, so a penalty never skews the next epoch's captive share (buyer
+///         points against seller points) while it is live. A record the owner clears after its epoch is final keeps its
+///         claim cut but no longer counts as a hit or costs standing.
+contract AntseedCaptiveBaseAudits is AntseedStateAuditBase {
     struct CaptiveParams {
         uint8 minOtherGoodSellers;
-        uint16 minExternalWeightedBps;
+        uint16 minExternalBps;
         uint16 minSecondSellerBps;
         uint16 minCaptiveShareBps;
         uint16 freshEscalateShareBps;
@@ -42,7 +44,6 @@ contract AntseedCaptiveBaseAudits is AntseedStateAuditBase, IVerificationModule 
         uint8 probationEpochs;
         uint16 moderateSellerCapBps;
         uint16 severeSellerCapBps;
-        uint16 severeCaptiveBuyerCapBps;
         uint32 freshAgeSeconds;
         uint128 minEpochPoints;
         uint128 organicAnchorPoints;
@@ -55,7 +56,6 @@ contract AntseedCaptiveBaseAudits is AntseedStateAuditBase, IVerificationModule 
         bool severe;
         bool beforeClaimable;
         uint16 sellerCapBps;
-        uint16 captiveBuyerCapBps;
         uint16 captiveShareBps;
         uint16 freshShareBps;
         uint32 paramsVersion;
@@ -63,17 +63,11 @@ contract AntseedCaptiveBaseAudits is AntseedStateAuditBase, IVerificationModule 
         uint64 validUntilEpoch;
     }
 
-    struct Probation {
-        uint64 fromEpoch;
-        uint64 untilEpoch;
-    }
-
     uint8 public constant MAX_WINDOW_EPOCHS = 16;
 
     CaptiveParams public params;
     mapping(uint256 epoch => mapping(uint256 agentId => CaptiveRecord record)) private _records;
     mapping(uint256 agentId => CaptiveRecord record) private _latestPenalty;
-    mapping(uint256 agentId => Probation probation) private _probation;
     /// @notice Records cleared after their epoch was final: kept for the claim cut, ignored otherwise.
     mapping(uint256 epoch => mapping(uint256 agentId => bool cleared)) public recordCleared;
 
@@ -89,7 +83,6 @@ contract AntseedCaptiveBaseAudits is AntseedStateAuditBase, IVerificationModule 
         bool recorded
     );
     event RecordCleared(uint256 indexed epoch, uint256 indexed agentId, bool historyCleared);
-    event ProbationSet(uint256 indexed agentId, uint64 fromEpoch, uint64 untilEpoch);
 
     constructor(
         address auditorRegistry_,
@@ -101,7 +94,7 @@ contract AntseedCaptiveBaseAudits is AntseedStateAuditBase, IVerificationModule 
         _setParams(
             CaptiveParams({
                 minOtherGoodSellers: 2,
-                minExternalWeightedBps: 1_000,
+                minExternalBps: 1_000,
                 minSecondSellerBps: 500,
                 minCaptiveShareBps: 9_000,
                 freshEscalateShareBps: 5_000,
@@ -111,7 +104,6 @@ contract AntseedCaptiveBaseAudits is AntseedStateAuditBase, IVerificationModule 
                 probationEpochs: 4,
                 moderateSellerCapBps: 6_400,
                 severeSellerCapBps: 0,
-                severeCaptiveBuyerCapBps: 0,
                 freshAgeSeconds: 14 days,
                 minEpochPoints: 1_000e6,
                 organicAnchorPoints: 2_000e6
@@ -129,18 +121,14 @@ contract AntseedCaptiveBaseAudits is AntseedStateAuditBase, IVerificationModule 
 
     /// @notice Emergency removal of a wrong record. Its live effect, standing cost and window hit
     ///         always go; the record itself (and its claim cut) only while `epoch` is not claimable, so
-    ///         a final epoch's claim never moves. Probation it caused stays until `clearProbation`.
+    ///         a final epoch's claim never moves. Probation it caused stays until the policy's
+    ///         `clearProbation`.
     function clearRecord(uint256 epoch, uint256 agentId) external onlyOwner {
         if (_latestPenalty[agentId].auditedEpoch == epoch) delete _latestPenalty[agentId];
         bool historyCleared = !policy.claimableAt(epoch);
         if (historyCleared) delete _records[epoch][agentId];
         else recordCleared[epoch][agentId] = true;
         emit RecordCleared(epoch, agentId, historyCleared);
-    }
-
-    function clearProbation(uint256 agentId) external onlyOwner {
-        delete _probation[agentId];
-        emit ProbationSet(agentId, 0, 0);
     }
 
     // ═══════════════════════════════════════════════════════════════════
@@ -151,16 +139,21 @@ contract AntseedCaptiveBaseAudits is AntseedStateAuditBase, IVerificationModule 
     ///         epoch stores nothing, and a record replaces an earlier one for the same epoch only when it
     ///         is stronger and the epoch is not claimable yet.
     function finalizeAudit(bytes32 subId) external returns (CaptiveRecord memory record, bool recorded) {
-        (Submission storage sub, uint256 captive, uint256 shareBps) = _finalize(subId);
+        (Submission storage sub,,) = _finalize(subId);
         CaptiveParams memory p = params;
         uint256 epoch = sub.epoch;
         uint256 agentId = sub.agentId;
         uint256 points = sub.agentEpochPoints;
-        if (shareBps >= p.minCaptiveShareBps && points - captive < p.organicAnchorPoints) {
-            record = _evaluate(p, epoch, agentId, points, shareBps, sub.freshEpochPoints);
+        uint256 captive = sub.matchedEpochPoints;
+        uint256 witnessed = sub.witnessedEpochPoints;
+        // Matched points are part of the witnessed ones, so the share never exceeds 10,000.
+        uint256 base = witnessed > points ? witnessed : points;
+        uint256 shareBps = (captive * BPS) / base;
+        if (shareBps >= p.minCaptiveShareBps && base - captive < p.organicAnchorPoints) {
+            record = _evaluate(p, epoch, agentId, base, shareBps, sub.freshEpochPoints);
             recorded = _store(record, epoch, agentId, p.probationEpochs);
         }
-        emit CaptiveAuditFinalized(subId, epoch, agentId, record, points, captive, sub.witnessedEpochPoints, recorded);
+        emit CaptiveAuditFinalized(subId, epoch, agentId, record, points, captive, witnessed, recorded);
     }
 
     // ═══════════════════════════════════════════════════════════════════
@@ -212,16 +205,6 @@ contract AntseedCaptiveBaseAudits is AntseedStateAuditBase, IVerificationModule 
         return _latestPenalty[agentId];
     }
 
-    function isOnProbation(uint256 epoch, uint256 agentId) public view returns (bool) {
-        Probation memory probation = _probation[agentId];
-        return probation.fromEpoch <= epoch && epoch < probation.untilEpoch;
-    }
-
-    function probationOf(uint256 agentId) external view returns (uint64 fromEpoch, uint64 untilEpoch) {
-        Probation memory probation = _probation[agentId];
-        return (probation.fromEpoch, probation.untilEpoch);
-    }
-
     /// @notice Current-parameter captive hits of `agentId` in the `window` epochs ending at `endEpoch`.
     function hitsInWindow(uint256 endEpoch, uint256 agentId, uint256 window) public view returns (uint256 hits) {
         if (window == 0) return 0;
@@ -258,7 +241,7 @@ contract AntseedCaptiveBaseAudits is AntseedStateAuditBase, IVerificationModule 
         if (!operator && others.length != 0) revert NotWitnessOperator();
         CaptiveParams memory p = params;
         uint256 agentId = sub.agentId;
-        captive = _provablyCaptive(buyer, agentId, p.minExternalWeightedBps)
+        captive = _provablyCaptive(buyer, agentId, p.minExternalBps)
             || (operator
                 && !_spendsElsewhere(
                     subId,
@@ -267,7 +250,7 @@ contract AntseedCaptiveBaseAudits is AntseedStateAuditBase, IVerificationModule 
                     buyer,
                     others,
                     p.minOtherGoodSellers,
-                    p.minExternalWeightedBps,
+                    p.minExternalBps,
                     p.minSecondSellerBps
                 ));
         fresh = captive && firstChannelAt != 0 && firstChannelAt + p.freshAgeSeconds >= epochStart;
@@ -292,14 +275,8 @@ contract AntseedCaptiveBaseAudits is AntseedStateAuditBase, IVerificationModule 
         if (earlier + 1 < p.requiredWindowCount) return record;
         record.penalized = true;
         record.beforeClaimable = !policy.claimableAt(epoch);
-        record.severe = record.freshShareBps >= p.freshEscalateShareBps || isOnProbation(epoch, agentId);
-        if (record.severe) {
-            record.sellerCapBps = p.severeSellerCapBps;
-            record.captiveBuyerCapBps = p.severeCaptiveBuyerCapBps;
-        } else {
-            record.sellerCapBps = p.moderateSellerCapBps;
-            record.captiveBuyerCapBps = p.moderateSellerCapBps;
-        }
+        record.severe = record.freshShareBps >= p.freshEscalateShareBps || policy.isOnProbation(epoch, agentId);
+        record.sellerCapBps = record.severe ? p.severeSellerCapBps : p.moderateSellerCapBps;
     }
 
     function _store(CaptiveRecord memory record, uint256 epoch, uint256 agentId, uint8 probationEpochs)
@@ -321,9 +298,10 @@ contract AntseedCaptiveBaseAudits is AntseedStateAuditBase, IVerificationModule 
         if (!latest.penalized || latest.paramsVersion != record.paramsVersion || epoch >= latest.auditedEpoch) {
             _latestPenalty[agentId] = record;
         }
-        if (record.severe) _extendProbation(agentId, uint64(epoch + 1), record.validUntilEpoch + probationEpochs);
         policy.markActive(agentId);
-        if (record.beforeClaimable) policy.markPenalized(epoch, agentId);
+        if (record.severe) {
+            policy.extendProbation(agentId, uint64(epoch + 1), record.validUntilEpoch + probationEpochs);
+        }
         return true;
     }
 
@@ -334,37 +312,19 @@ contract AntseedCaptiveBaseAudits is AntseedStateAuditBase, IVerificationModule 
     }
 
     function _effect(CaptiveRecord memory record) private pure returns (Effect memory) {
-        return VerificationEffects.fault(
-            record.sellerCapBps, record.captiveBuyerCapBps, uint16(BPS), VerificationEffects.FLAG_NO_STANDING
-        );
-    }
-
-    function _extendProbation(uint256 agentId, uint64 fromEpoch, uint64 untilEpoch) private {
-        Probation storage probation = _probation[agentId];
-        uint64 currentFrom = probation.fromEpoch;
-        uint64 currentUntil = probation.untilEpoch;
-        if (currentUntil == 0 || fromEpoch > currentUntil) {
-            probation.fromEpoch = fromEpoch;
-            probation.untilEpoch = untilEpoch;
-        } else if (untilEpoch < currentFrom) {
-            // A backfilled probation that ended before the current one began: never bridge the gap.
-            return;
-        } else {
-            if (fromEpoch < currentFrom) probation.fromEpoch = fromEpoch;
-            if (untilEpoch > currentUntil) probation.untilEpoch = untilEpoch;
-        }
-        emit ProbationSet(agentId, probation.fromEpoch, probation.untilEpoch);
+        uint8 flags = VerificationEffects.FLAG_NO_STANDING;
+        if (record.severe) flags |= VerificationEffects.FLAG_PROBATION;
+        return VerificationEffects.fault(record.sellerCapBps, uint16(BPS), flags);
     }
 
     function _setParams(CaptiveParams memory p) private {
         if (
-            p.minOtherGoodSellers == 0 || p.minExternalWeightedBps > BPS || p.minSecondSellerBps > BPS
+            p.minOtherGoodSellers == 0 || p.minExternalBps > BPS || p.minSecondSellerBps > BPS
                 || p.minCaptiveShareBps > BPS || p.freshEscalateShareBps > BPS || p.windowEpochs == 0
                 || p.windowEpochs > MAX_WINDOW_EPOCHS || p.requiredWindowCount == 0
                 || p.requiredWindowCount > p.windowEpochs || p.validityEpochs < 2
                 || p.validityEpochs > MAX_VALIDITY_EPOCHS || p.probationEpochs > MAX_VALIDITY_EPOCHS
                 || p.moderateSellerCapBps > BPS || p.severeSellerCapBps > BPS
-                || p.severeCaptiveBuyerCapBps != p.severeSellerCapBps
         ) revert InvalidValue();
         params = p;
         _bumpParams();

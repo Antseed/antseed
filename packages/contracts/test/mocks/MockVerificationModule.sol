@@ -4,7 +4,7 @@ pragma solidity ^0.8.24;
 import { IAntseedVerificationPolicy } from "../../interfaces/IAntseedVerificationPolicy.sol";
 
 /// @notice A verification module with settable raw effects and failure modes. `liveEffect` returns
-///         five raw words, so it can return values no honest `Effect` could hold.
+///         six raw words, so it can return values no honest `Effect` could hold.
 contract MockVerificationModule {
     enum Mode {
         NORMAL,
@@ -18,23 +18,35 @@ contract MockVerificationModule {
     uint256[5] private _live;
     uint256[5] private _epoch;
     bool public disqualifies;
+    bool public epochReverts;
     uint256 public liveCalls;
 
     constructor() {
-        _live = [uint256(10_000), 10_000, 10_000, 0, 0];
-        _epoch = [uint256(10_000), 10_000, 10_000, 0, 0];
+        _live = [uint256(10_000), 10_000, 0, 0, 0];
+        _epoch = [uint256(10_000), 10_000, 0, 0, 0];
     }
 
     function setMode(Mode mode_) external {
         mode = mode_;
     }
 
-    function setLive(uint256 sellerCap, uint256 captiveCap, uint256 buyerCap, uint256 bonus, uint256 flags) external {
-        _live = [sellerCap, captiveCap, buyerCap, bonus, flags];
+    /// @notice A symmetric bonus: the seller and trusted buyers get `bonus`.
+    function setLive(uint256 sellerCap, uint256 buyerCap, uint256 bonus, uint256 flags) external {
+        _live = [sellerCap, buyerCap, bonus, bonus, flags];
+    }
+
+    function setLiveSplit(uint256 sellerCap, uint256 buyerCap, uint256 sellerBonus, uint256 buyerBonus, uint256 flags)
+        external
+    {
+        _live = [sellerCap, buyerCap, sellerBonus, buyerBonus, flags];
     }
 
     function setEpoch(uint256 sellerCap) external {
         _epoch[0] = sellerCap;
+    }
+
+    function setEpochReverts(bool value) external {
+        epochReverts = value;
     }
 
     function setDisqualifies(bool value) external {
@@ -45,8 +57,10 @@ contract MockVerificationModule {
         policy.markActive(agentId);
     }
 
-    function penalize(IAntseedVerificationPolicy policy, uint256 epoch, uint256 agentId) external {
-        policy.markPenalized(epoch, agentId);
+    function probation(IAntseedVerificationPolicy policy, uint256 agentId, uint64 fromEpoch, uint64 untilEpoch)
+        external
+    {
+        policy.extendProbation(agentId, fromEpoch, untilEpoch);
     }
 
     function liveEffect(uint256) external view returns (uint256, uint256, uint256, uint256, uint256) {
@@ -69,7 +83,7 @@ contract MockVerificationModule {
             assembly {
                 mstore(0, 10000)
                 mstore(32, 10000)
-                mstore(64, 10000)
+                mstore(64, 0)
                 mstore(96, 0)
                 mstore(128, 0)
                 return(0, 100000)
@@ -79,6 +93,7 @@ contract MockVerificationModule {
     }
 
     function epochEffect(uint256, uint256) external view returns (uint256, uint256, uint256, uint256, uint256) {
+        if (epochReverts) revert("history down");
         return (_epoch[0], _epoch[1], _epoch[2], _epoch[3], _epoch[4]);
     }
 

@@ -8,6 +8,7 @@ import { AntseedStateAuditBase } from "../../verification/AntseedStateAuditBase.
 import { MockVerificationEmissionsGate } from "../mocks/MockVerificationEmissionsGate.sol";
 import { MockVerificationModule } from "../mocks/MockVerificationModule.sol";
 import { StateAuditTestBase } from "./StateAuditTestBase.sol";
+import { AntseedVerificationModuleBase } from "../../verification/AntseedVerificationModuleBase.sol";
 
 contract AntseedEstablishedBuyersAuditsTest is StateAuditTestBase {
     uint8 private constant SLOT = 3;
@@ -50,7 +51,7 @@ contract AntseedEstablishedBuyersAuditsTest is StateAuditTestBase {
     }
 
     function _bonus() private view returns (uint16) {
-        return audits.liveEffect(AGENT).bonusBps;
+        return audits.liveEffect(AGENT).sellerBonusBps;
     }
 
     // ── bonus curve ──────────────────────────────────────────────────
@@ -83,7 +84,8 @@ contract AntseedEstablishedBuyersAuditsTest is StateAuditTestBase {
         assertEq(record.shareBps, 7_300);
         assertEq(record.validUntilEpoch, AUDITED + 2);
         IVerificationModule.Effect memory e = audits.liveEffect(AGENT);
-        assertEq(e.bonusBps, 530);
+        assertEq(e.sellerBonusBps, 530);
+        assertEq(e.buyerBonusBps, 530, "established buyers earn their buyers the same bonus");
         assertEq(e.sellerCapBps, BPS);
         assertEq(e.flags, 0);
         assertEq(policy.agentActiveMask(AGENT), uint16(1) << SLOT);
@@ -115,6 +117,24 @@ contract AntseedEstablishedBuyersAuditsTest is StateAuditTestBase {
         others[0] = _othersAB();
         others[1] = _othersAB();
         bytes32 subId = _stageAndWitness(audits, anyone, AUDITED, AGENT, buyers, others, 2);
+        vm.prank(anyone);
+        vm.expectRevert(abi.encodeWithSelector(AntseedEstablishedBuyersAudits.ThresholdNotMet.selector, 0));
+        audits.finalizeAudit(subId);
+    }
+
+    /// @dev Option 3.5 (whale bypass): $3 at a seller whose pool weighs 400x is not outside spend
+    ///      that makes a $1,000 buyer established; raw points decide.
+    function test_whaleBypass_rawPointsDecideEstablishment() public {
+        accounting.setAgentEpochPoints(AUDITED, AGENT, AGENT_POINTS);
+        address buyer = _nextBuyer();
+        accounting.setBuyerEpochPoints(AUDITED, buyer, AGENT, 8_000e6);
+        accounting.addBuyerUsage(buyer, AGENT, 1_000e6, 1_000e6);
+        accounting.addBuyerUsage(buyer, OTHER_A, 3e6, 1_200e6);
+        deposits.setFirstChannelAt(buyer, _old(AUDITED));
+        uint256[][] memory others = new uint256[][](1);
+        others[0] = new uint256[](1);
+        others[0][0] = OTHER_A;
+        bytes32 subId = _stageAndWitness(audits, anyone, AUDITED, AGENT, _one(buyer), others, 1);
         vm.prank(anyone);
         vm.expectRevert(abi.encodeWithSelector(AntseedEstablishedBuyersAudits.ThresholdNotMet.selector, 0));
         audits.finalizeAudit(subId);
@@ -184,9 +204,9 @@ contract AntseedEstablishedBuyersAuditsTest is StateAuditTestBase {
     function test_neverCutsClaimsOrStanding() public {
         _audit(AUDITED, 8_000);
         assertEq(audits.epochEffect(AGENT, AUDITED).sellerCapBps, BPS);
-        assertEq(audits.epochEffect(AGENT, AUDITED).bonusBps, 0);
+        assertEq(audits.epochEffect(AGENT, AUDITED).sellerBonusBps, 0);
         assertFalse(audits.disqualifiesStandingAt(AGENT, NOW_EPOCH));
-        assertEq(policy.penalizedAgents(AUDITED).length, 0);
+        assertEq(policy.agentClaimBps(AGENT, AUDITED), BPS);
     }
 
     function test_paramsChangeDropsLiveBonus() public {
@@ -210,7 +230,7 @@ contract AntseedEstablishedBuyersAuditsTest is StateAuditTestBase {
     function _defaultParams() private pure returns (AntseedEstablishedBuyersAudits.EstablishedParams memory) {
         return AntseedEstablishedBuyersAudits.EstablishedParams({
             minOtherGoodSellers: 2,
-            minExternalWeightedBps: 3_000,
+            minExternalBps: 3_000,
             minSecondSellerBps: 500,
             minShareBps: 4_000,
             fullShareBps: 8_000,
@@ -225,27 +245,27 @@ contract AntseedEstablishedBuyersAuditsTest is StateAuditTestBase {
     function test_paramsValidation() public {
         AntseedEstablishedBuyersAudits.EstablishedParams memory p = _defaultParams();
         p.fullShareBps = 3_999;
-        vm.expectRevert(AntseedStateAuditBase.InvalidValue.selector);
+        vm.expectRevert(AntseedVerificationModuleBase.InvalidValue.selector);
         audits.setParams(p);
         p = _defaultParams();
         p.maxBonusBps = 199;
-        vm.expectRevert(AntseedStateAuditBase.InvalidValue.selector);
+        vm.expectRevert(AntseedVerificationModuleBase.InvalidValue.selector);
         audits.setParams(p);
         p = _defaultParams();
         p.maxBonusBps = 5_001;
-        vm.expectRevert(AntseedStateAuditBase.InvalidValue.selector);
+        vm.expectRevert(AntseedVerificationModuleBase.InvalidValue.selector);
         audits.setParams(p);
         p = _defaultParams();
         p.validityEpochs = 1;
-        vm.expectRevert(AntseedStateAuditBase.InvalidValue.selector);
+        vm.expectRevert(AntseedVerificationModuleBase.InvalidValue.selector);
         audits.setParams(p);
         p = _defaultParams();
         p.minShareBps = 0;
-        vm.expectRevert(AntseedStateAuditBase.InvalidValue.selector);
+        vm.expectRevert(AntseedVerificationModuleBase.InvalidValue.selector);
         audits.setParams(p);
         p = _defaultParams();
         p.minOtherGoodSellers = 0;
-        vm.expectRevert(AntseedStateAuditBase.InvalidValue.selector);
+        vm.expectRevert(AntseedVerificationModuleBase.InvalidValue.selector);
         audits.setParams(p);
 
         p = _defaultParams();
@@ -257,7 +277,7 @@ contract AntseedEstablishedBuyersAuditsTest is StateAuditTestBase {
     function test_constructorRejectsGateMismatch() public {
         MockVerificationEmissionsGate otherGate = new MockVerificationEmissionsGate();
         AntseedAuditorRegistry otherRegistry = new AntseedAuditorRegistry(address(otherGate), address(this));
-        vm.expectRevert(AntseedStateAuditBase.GateMismatch.selector);
+        vm.expectRevert(AntseedVerificationModuleBase.GateMismatch.selector);
         new AntseedEstablishedBuyersAudits(
             address(otherRegistry), address(policy), address(accounting), address(deposits), address(this)
         );
@@ -282,8 +302,7 @@ contract AntseedEstablishedBuyersAuditsTest is StateAuditTestBase {
     function test_m04_shareUsesTheLargerDenominator() public {
         accounting.setAgentEpochPoints(AUDITED, AGENT, AGENT_POINTS);
         address established = _established(AUDITED, 8_000e6);
-        address young =
-            _diversifiedBuyer(AUDITED, AGENT, 8_000e6, 100, 50, 50, policy.epochStartTime(AUDITED) - 1 days);
+        address young = _diversifiedBuyer(AUDITED, AGENT, 8_000e6, 100, 50, 50, policy.epochStartTime(AUDITED) - 1 days);
         address[] memory buyers = new address[](2);
         buyers[0] = established;
         buyers[1] = young;

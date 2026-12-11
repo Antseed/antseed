@@ -1,29 +1,24 @@
 // SPDX-License-Identifier: MIT
 pragma solidity ^0.8.24;
 
-import { Ownable } from "@openzeppelin/contracts/access/Ownable.sol";
-import { Ownable2Step } from "@openzeppelin/contracts/access/Ownable2Step.sol";
-
 import { IAntseedAuditorRegistry } from "../interfaces/IAntseedAuditorRegistry.sol";
 import { IAntseedDepositsView } from "../interfaces/IAntseedDepositsView.sol";
-import { IAntseedEmissionsGateSource } from "../interfaces/IAntseedEmissionsGateSource.sol";
-import { IAntseedEpochSchedule } from "../interfaces/IAntseedEpochSchedule.sol";
 import { IAntseedUsageAccounting } from "../interfaces/IAntseedUsageAccounting.sol";
-import { IAntseedVerificationPolicy } from "../interfaces/IAntseedVerificationPolicy.sol";
+import { AntseedVerificationModuleBase } from "./AntseedVerificationModuleBase.sol";
 
 /// @notice Shared machinery of state audits: verdicts computed from on-chain usage alone, with a
 ///         witness that lists a seller's buyers for a finished epoch. A state audit earns no auditor
 ///         credits and has no rewards contract.
 ///
-///         An audit is staged for (epoch, agent), fed with buyer chunks in strictly ascending buyer
-///         order (so no buyer counts twice, across any number of chunks), then finalized by the
-///         concrete module. Each witnessed buyer comes with the other agents it claims to spend at,
-///         strictly ascending; only agents in good standing (`policy.isInGoodStanding`) count. Points
-///         of buyers missing from the witness count as unmatched, so leaving buyers out can only lower
-///         the matched share. Every parameter change bumps `paramsVersion`; an audit staged under older
-///         parameters cannot finish.
-abstract contract AntseedStateAuditBase is Ownable2Step {
-    uint256 public constant BPS = 10_000;
+///         An audit is staged for (epoch, agent), fed with buyer chunks in strictly ascending buyer order (so no buyer
+///         counts twice, across any number of chunks), then finalized by the concrete module. Each witnessed buyer
+///         comes with the other agents it claims to spend at, strictly ascending; only agents in good standing
+///         (`policy.isInGoodStanding`) count. Points of buyers missing from the witness count as unmatched, so leaving
+///         buyers out can only lower the matched share. Every parameter change bumps `paramsVersion`; an audit staged
+///         under older parameters, or under another policy (whose standing it read), cannot finish. Buyer spend is
+///         compared in raw points, never stake-weighted ones: weighted points scale with each seller's pool, so a large
+///         pool could otherwise make a buyer look diversified (or captive) at will.
+abstract contract AntseedStateAuditBase is AntseedVerificationModuleBase {
     uint256 public constant MAX_CHUNK_BUYERS = 64;
     uint256 public constant MAX_OTHER_AGENTS = 8;
     uint8 public constant MAX_VALIDITY_EPOCHS = 52;
@@ -43,13 +38,11 @@ abstract contract AntseedStateAuditBase is Ownable2Step {
         uint256 matchedEpochPoints;
         uint256 freshEpochPoints;
         uint256 witnessedEpochPoints;
+        address policyAtStage;
     }
 
-    IAntseedAuditorRegistry public immutable auditorRegistry;
-    IAntseedVerificationPolicy public immutable policy;
     IAntseedUsageAccounting public immutable usageAccounting;
     IAntseedDepositsView public immutable deposits;
-    address public immutable emissionsGate;
     uint32 internal immutable _roleWitness;
 
     mapping(bytes32 subId => Submission submission) internal _submissions;
@@ -61,9 +54,6 @@ abstract contract AntseedStateAuditBase is Ownable2Step {
     event StateAuditStaged(bytes32 indexed subId, uint256 indexed epoch, uint256 indexed agentId, address stager);
     event WitnessChunkAdded(bytes32 indexed subId, uint256 buyers, address lastBuyer);
 
-    error InvalidAddress();
-    error InvalidValue();
-    error GateMismatch();
     error EpochNotFinished();
     error UnknownAgent();
     error BelowMinEpochPoints();
@@ -83,22 +73,14 @@ abstract contract AntseedStateAuditBase is Ownable2Step {
         address usageAccounting_,
         address deposits_,
         address initialOwner
-    ) Ownable(initialOwner) {
-        if (
-            auditorRegistry_.code.length == 0 || policy_.code.length == 0 || usageAccounting_.code.length == 0
-                || deposits_.code.length == 0
-        ) revert InvalidAddress();
-        auditorRegistry = IAntseedAuditorRegistry(auditorRegistry_);
-        policy = IAntseedVerificationPolicy(policy_);
+    ) AntseedVerificationModuleBase(auditorRegistry_, policy_, initialOwner) {
+        if (usageAccounting_.code.length == 0 || deposits_.code.length == 0) {
+            revert InvalidAddress();
+        }
+        _checkGate(usageAccounting_);
         usageAccounting = IAntseedUsageAccounting(usageAccounting_);
         deposits = IAntseedDepositsView(deposits_);
         _roleWitness = IAntseedAuditorRegistry(auditorRegistry_).ROLE_STATE_WITNESS();
-        address gate = IAntseedVerificationPolicy(policy_).emissionsGate();
-        if (
-            IAntseedEmissionsGateSource(auditorRegistry_).emissionsGate() != gate
-                || IAntseedEmissionsGateSource(usageAccounting_).emissionsGate() != gate
-        ) revert GateMismatch();
-        emissionsGate = gate;
     }
 
     // ═══════════════════════════════════════════════════════════════════
@@ -126,16 +108,15 @@ abstract contract AntseedStateAuditBase is Ownable2Step {
             agentEpochPoints: agentPoints,
             matchedEpochPoints: 0,
             freshEpochPoints: 0,
-            witnessedEpochPoints: 0
+            witnessedEpochPoints: 0,
+            policyAtStage: address(policy)
         });
         emit StateAuditStaged(subId, epoch, agentId, msg.sender);
     }
 
     /// @notice Adds buyers to an open audit. `otherGoodAgents[i]` lists, strictly ascending, the
     ///         other agents `buyers[i]` spends at.
-    function addWitnessChunk(bytes32 subId, address[] calldata buyers, uint256[][] calldata otherGoodAgents)
-        external
-    {
+    function addWitnessChunk(bytes32 subId, address[] calldata buyers, uint256[][] calldata otherGoodAgents) external {
         Submission storage sub = _open(subId);
         uint256 count = buyers.length;
         if (count == 0 || count > MAX_CHUNK_BUYERS || count != otherGoodAgents.length) revert LengthMismatch();
@@ -175,10 +156,6 @@ abstract contract AntseedStateAuditBase is Ownable2Step {
         return _submissions[subId];
     }
 
-    function currentEpoch() public view returns (uint256) {
-        return IAntseedEpochSchedule(emissionsGate).currentEpoch();
-    }
-
     // ═══════════════════════════════════════════════════════════════════
     //                        HOOKS
     // ═══════════════════════════════════════════════════════════════════
@@ -204,10 +181,7 @@ abstract contract AntseedStateAuditBase is Ownable2Step {
     // ═══════════════════════════════════════════════════════════════════
 
     /// @dev Opens the stager's submission for finalization and returns its matched share.
-    function _finalize(bytes32 subId)
-        internal
-        returns (Submission storage sub, uint256 matched, uint256 shareBps)
-    {
+    function _finalize(bytes32 subId) internal returns (Submission storage sub, uint256 matched, uint256 shareBps) {
         sub = _open(subId);
         sub.finalized = true;
         uint256 points = sub.agentEpochPoints;
@@ -220,8 +194,8 @@ abstract contract AntseedStateAuditBase is Ownable2Step {
     }
 
     /// @dev Whether agents other than `agentId` in good standing hold enough of `buyer`'s lifetime
-    ///      weighted points: at least `minGood` of them, together `minExternalBps`, and the second
-    ///      largest alone `minSecondBps` when two or more are required.
+    ///      points: at least `minGood` of them, together `minExternalBps`, and the second largest
+    ///      alone `minSecondBps` when two or more are required.
     function _spendsElsewhere(
         bytes32 subId,
         uint256 epoch,
@@ -232,7 +206,7 @@ abstract contract AntseedStateAuditBase is Ownable2Step {
         uint256 minExternalBps,
         uint256 minSecondBps
     ) internal returns (bool) {
-        uint256 total = usageAccounting.buyerUsageTotal(buyer).weightedPoints;
+        uint256 total = usageAccounting.buyerUsageTotal(buyer).points;
         uint256 previous;
         uint256 good;
         uint256 combined;
@@ -243,15 +217,15 @@ abstract contract AntseedStateAuditBase is Ownable2Step {
             if (other <= previous || other == agentId) revert OtherAgentsNotAscending();
             previous = other;
             if (!_goodStanding(subId, epoch, other)) continue;
-            uint256 weighted = usageAccounting.buyerAgentUsageTotal(buyer, other).weightedPoints;
-            if (weighted == 0) continue;
+            uint256 spent = usageAccounting.buyerAgentUsageTotal(buyer, other).points;
+            if (spent == 0) continue;
             ++good;
-            combined += weighted;
-            if (weighted > top1) {
+            combined += spent;
+            if (spent > top1) {
                 top2 = top1;
-                top1 = weighted;
-            } else if (weighted > top2) {
-                top2 = weighted;
+                top1 = spent;
+            } else if (spent > top2) {
+                top2 = spent;
             }
         }
         if (total == 0 || good < minGood || good == 0) return false;
@@ -261,11 +235,11 @@ abstract contract AntseedStateAuditBase is Ownable2Step {
     }
 
     /// @dev True when `buyer`'s spend at agents other than `agentId` is below `minExternalBps` of its
-    ///      lifetime weighted points: captive from on-chain totals alone, whoever the witness is.
+    ///      lifetime points: captive from on-chain totals alone, whoever the witness is.
     function _provablyCaptive(address buyer, uint256 agentId, uint256 minExternalBps) internal view returns (bool) {
-        uint256 total = usageAccounting.buyerUsageTotal(buyer).weightedPoints;
+        uint256 total = usageAccounting.buyerUsageTotal(buyer).points;
         if (total == 0) return true;
-        uint256 withAgent = usageAccounting.buyerAgentUsageTotal(buyer, agentId).weightedPoints;
+        uint256 withAgent = usageAccounting.buyerAgentUsageTotal(buyer, agentId).points;
         uint256 externalTotal = total > withAgent ? total - withAgent : 0;
         return externalTotal * BPS < minExternalBps * total;
     }
@@ -278,14 +252,15 @@ abstract contract AntseedStateAuditBase is Ownable2Step {
         return good;
     }
 
-    /// @dev The stager's open submission, still under the current parameters. An operator's witness
-    ///      is trusted only while the operator still is one (role held now, not suspended, attested).
+    /// @dev The stager's open submission, still under the current parameters and policy. An
+    ///      operator's witness is trusted only while the operator still is one (role held now, not
+    ///      suspended).
     function _open(bytes32 subId) private view returns (Submission storage sub) {
         sub = _submissions[subId];
         if (sub.stager == address(0)) revert UnknownSubmission();
         if (sub.stager != msg.sender) revert NotStager();
         if (sub.finalized) revert AlreadyFinalized();
-        if (sub.paramsVersion != paramsVersion) revert ConfigChanged();
+        if (sub.paramsVersion != paramsVersion || sub.policyAtStage != address(policy)) revert ConfigChanged();
         if (sub.operatorMode && !_isWitness(currentEpoch())) revert NotWitnessOperator();
     }
 

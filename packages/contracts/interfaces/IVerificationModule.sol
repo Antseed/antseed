@@ -5,17 +5,20 @@ pragma solidity ^0.8.24;
 ///         owns its own verdicts and tells `AntseedVerificationPolicy` what they mean for an agent's
 ///         points, as one `Effect`. The policy clamps every effect to the module's guardrails.
 interface IVerificationModule {
-    /// @param sellerCapBps Seller multiplier, 10,000 neutral, 0 zeroes the seller.
-    /// @param captiveBuyerCapBps Multiplier of a buyer with no meaningful spend at other agents.
-    /// @param buyerCapBps Multiplier of a diversified buyer.
-    /// @param bonusBps Bonus for the seller and a diversified buyer, added across modules.
+    /// @param sellerCapBps Seller multiplier, 10,000 neutral, 0 zeroes the seller. An untrusted
+    ///        (captive) buyer shares it.
+    /// @param buyerCapBps Multiplier of a fully trusted buyer; a partly trusted one gets a blend of
+    ///        the two caps (see `IBuyerTrustModule`).
+    /// @param sellerBonusBps Seller bonus on trusted traffic, added across modules.
+    /// @param buyerBonusBps Trusted buyer bonus, added across modules.
     /// @param flags `VerificationEffects.FLAG_FAULT` turns off every module's bonus;
-    ///        `FLAG_NO_STANDING` says the verdict also costs good standing (informational).
+    ///        `FLAG_NO_STANDING` says the verdict also costs good standing and `FLAG_PROBATION` that it
+    ///        put the agent on the policy's shared probation (both informational).
     struct Effect {
         uint16 sellerCapBps;
-        uint16 captiveBuyerCapBps;
         uint16 buyerCapBps;
-        uint16 bonusBps;
+        uint16 sellerBonusBps;
+        uint16 buyerBonusBps;
         uint8 flags;
     }
 
@@ -34,22 +37,31 @@ interface IVerificationModule {
 /// @notice Constants and constructors every verification module uses for its effects.
 library VerificationEffects {
     uint16 internal constant BPS = 10_000;
-    uint8 internal constant FLAG_FAULT = 1;
-    uint8 internal constant FLAG_NO_STANDING = 2;
+    uint8 internal constant FLAG_FAULT = 1 << 0;
+    uint8 internal constant FLAG_NO_STANDING = 1 << 1;
+    uint8 internal constant FLAG_PROBATION = 1 << 2;
 
     function neutral() internal pure returns (IVerificationModule.Effect memory) {
-        return IVerificationModule.Effect(BPS, BPS, BPS, 0, 0);
+        return IVerificationModule.Effect(BPS, BPS, 0, 0, 0);
     }
 
-    function bonus(uint16 bonusBps) internal pure returns (IVerificationModule.Effect memory) {
-        return IVerificationModule.Effect(BPS, BPS, BPS, bonusBps, 0);
-    }
-
-    function fault(uint16 sellerCapBps, uint16 captiveBuyerCapBps, uint16 buyerCapBps, uint8 flags)
+    function bonus(uint16 sellerBonusBps, uint16 buyerBonusBps)
         internal
         pure
         returns (IVerificationModule.Effect memory)
     {
-        return IVerificationModule.Effect(sellerCapBps, captiveBuyerCapBps, buyerCapBps, 0, flags | FLAG_FAULT);
+        return IVerificationModule.Effect(BPS, BPS, sellerBonusBps, buyerBonusBps, 0);
+    }
+
+    function symmetricBonus(uint16 bonusBps) internal pure returns (IVerificationModule.Effect memory) {
+        return IVerificationModule.Effect(BPS, BPS, bonusBps, bonusBps, 0);
+    }
+
+    function fault(uint16 sellerCapBps, uint16 buyerCapBps, uint8 flags)
+        internal
+        pure
+        returns (IVerificationModule.Effect memory)
+    {
+        return IVerificationModule.Effect(sellerCapBps, buyerCapBps, 0, 0, flags | FLAG_FAULT);
     }
 }

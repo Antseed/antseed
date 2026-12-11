@@ -10,8 +10,11 @@ contract MockActivityAccounting {
     bool public reverts;
 
     mapping(uint256 epoch => mapping(uint256 agentId => uint256 points)) private _agentEpochPoints;
-    mapping(address buyer => uint256 weighted) private _buyerTotal;
-    mapping(address buyer => mapping(uint256 agentId => uint256 weighted)) private _buyerAgentTotal;
+    /// @dev Lifetime raw points, and stake-weighted points, per buyer and per (buyer, agent).
+    mapping(address buyer => uint256 points) private _buyerTotal;
+    mapping(address buyer => mapping(uint256 agentId => uint256 points)) private _buyerAgentTotal;
+    mapping(address buyer => uint256 weighted) private _buyerWeightedTotal;
+    mapping(address buyer => mapping(uint256 agentId => uint256 weighted)) private _buyerAgentWeightedTotal;
     mapping(uint256 epoch => mapping(address buyer => mapping(uint256 agentId => uint256 points))) private
         _buyerAgentEpoch;
 
@@ -35,10 +38,23 @@ contract MockActivityAccounting {
         _agentEpochPoints[epoch][agentId] += points;
     }
 
-    /// @notice Adds lifetime weighted points of `buyer` with `agentId` (and to the buyer's total).
+    /// @notice Adds lifetime usage of `buyer` with `agentId` (and to the buyer's total), with raw and
+    ///         weighted points alike: a seller whose pool weighs 1x.
     function addBuyerWeighted(address buyer, uint256 agentId, uint256 weighted) external {
-        _buyerTotal[buyer] += weighted;
-        _buyerAgentTotal[buyer][agentId] += weighted;
+        _addBuyerUsage(buyer, agentId, weighted, weighted);
+    }
+
+    /// @notice Adds lifetime usage of `buyer` with `agentId`: `points` raw (the spend) and `weighted`
+    ///         after the seller's pool weight, which grows with its stake.
+    function addBuyerUsage(address buyer, uint256 agentId, uint256 points, uint256 weighted) external {
+        _addBuyerUsage(buyer, agentId, points, weighted);
+    }
+
+    function _addBuyerUsage(address buyer, uint256 agentId, uint256 points, uint256 weighted) private {
+        _buyerTotal[buyer] += points;
+        _buyerAgentTotal[buyer][agentId] += points;
+        _buyerWeightedTotal[buyer] += weighted;
+        _buyerAgentWeightedTotal[buyer][agentId] += weighted;
     }
 
     function setBuyerEpochPoints(uint256 epoch, address buyer, uint256 agentId, uint256 points) external {
@@ -58,7 +74,7 @@ contract MockActivityAccounting {
     function buyerUsageTotal(address buyer) external view returns (IAntseedUsageAccounting.BuyerUsage memory usage) {
         if (reverts) revert("accounting down");
         usage.points = _buyerTotal[buyer];
-        usage.weightedPoints = _buyerTotal[buyer];
+        usage.weightedPoints = _buyerWeightedTotal[buyer];
     }
 
     function buyerAgentUsageTotal(address buyer, uint256 agentId)
@@ -68,7 +84,7 @@ contract MockActivityAccounting {
     {
         if (reverts) revert("accounting down");
         usage.points = _buyerAgentTotal[buyer][agentId];
-        usage.weightedPoints = _buyerAgentTotal[buyer][agentId];
+        usage.weightedPoints = _buyerAgentWeightedTotal[buyer][agentId];
     }
 
     function buyerAgentEpochUsage(uint256 epoch, address buyer, uint256 agentId)

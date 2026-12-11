@@ -9,7 +9,7 @@ import { AntseedStateAuditBase } from "./AntseedStateAuditBase.sol";
 ///
 ///         A buyer is established when its first channel is at least `minBuyerAgeSeconds` older than
 ///         the epoch and at least `minOtherGoodSellers` good standing agents hold
-///         `minExternalWeightedBps` of its lifetime weighted points (the second alone
+///         `minExternalBps` of its lifetime points (the second alone
 ///         `minSecondSellerBps`). Anyone may audit: leaving buyers or agents out only lowers the share,
 ///         and a fuller witness replaces a lower bonus.
 ///
@@ -21,12 +21,12 @@ import { AntseedStateAuditBase } from "./AntseedStateAuditBase.sol";
 ///         The bonus rises linearly with the established share: `minBonusBps` at `minShareBps`,
 ///         `maxBonusBps` from `fullShareBps` on. It counts for `validityEpochs` from the audited epoch,
 ///         never cuts a claim and never costs standing.
-contract AntseedEstablishedBuyersAudits is AntseedStateAuditBase, IVerificationModule {
+contract AntseedEstablishedBuyersAudits is AntseedStateAuditBase {
     uint16 public constant MAX_BONUS_BPS = 5_000;
 
     struct EstablishedParams {
         uint8 minOtherGoodSellers;
-        uint16 minExternalWeightedBps;
+        uint16 minExternalBps;
         uint16 minSecondSellerBps;
         uint16 minShareBps;
         uint16 fullShareBps;
@@ -75,7 +75,7 @@ contract AntseedEstablishedBuyersAudits is AntseedStateAuditBase, IVerificationM
         _setParams(
             EstablishedParams({
                 minOtherGoodSellers: 2,
-                minExternalWeightedBps: 3_000,
+                minExternalBps: 3_000,
                 minSecondSellerBps: 500,
                 minShareBps: 4_000,
                 fullShareBps: 8_000,
@@ -128,9 +128,7 @@ contract AntseedEstablishedBuyersAudits is AntseedStateAuditBase, IVerificationM
             validUntilEpoch: uint64(epoch + p.validityEpochs)
         });
         recorded = _store(record, epoch, agentId);
-        emit EstablishedAuditFinalized(
-            subId, epoch, agentId, record, points, matched, witnessed, recorded
-        );
+        emit EstablishedAuditFinalized(subId, epoch, agentId, record, points, matched, witnessed, recorded);
     }
 
     // ═══════════════════════════════════════════════════════════════════
@@ -140,21 +138,10 @@ contract AntseedEstablishedBuyersAudits is AntseedStateAuditBase, IVerificationM
     /// @inheritdoc IVerificationModule
     function liveEffect(uint256 agentId) external view override returns (Effect memory) {
         EstablishedRecord memory latest = _latest[agentId];
-        if (
-            latest.bonusBps == 0 || latest.paramsVersion != paramsVersion
-                || currentEpoch() >= latest.validUntilEpoch
-        ) return VerificationEffects.neutral();
-        return VerificationEffects.bonus(latest.bonusBps);
-    }
-
-    /// @inheritdoc IVerificationModule
-    function epochEffect(uint256, uint256) external pure override returns (Effect memory) {
-        return VerificationEffects.neutral();
-    }
-
-    /// @inheritdoc IVerificationModule
-    function disqualifiesStandingAt(uint256, uint256) external pure override returns (bool) {
-        return false;
+        if (latest.bonusBps == 0 || latest.paramsVersion != paramsVersion || currentEpoch() >= latest.validUntilEpoch) {
+            return VerificationEffects.neutral();
+        }
+        return VerificationEffects.symmetricBonus(latest.bonusBps);
     }
 
     // ═══════════════════════════════════════════════════════════════════
@@ -167,8 +154,8 @@ contract AntseedEstablishedBuyersAudits is AntseedStateAuditBase, IVerificationM
         if (shareBps < p.minShareBps) return 0;
         if (shareBps >= p.fullShareBps || p.fullShareBps == p.minShareBps) return p.maxBonusBps;
         return uint16(
-            p.minBonusBps
-                + ((shareBps - p.minShareBps) * (p.maxBonusBps - p.minBonusBps)) / (p.fullShareBps - p.minShareBps)
+            p.minBonusBps + ((shareBps - p.minShareBps) * (p.maxBonusBps - p.minBonusBps))
+                / (p.fullShareBps - p.minShareBps)
         );
     }
 
@@ -209,7 +196,7 @@ contract AntseedEstablishedBuyersAudits is AntseedStateAuditBase, IVerificationM
                 buyer,
                 others,
                 p.minOtherGoodSellers,
-                p.minExternalWeightedBps,
+                p.minExternalBps,
                 p.minSecondSellerBps
             );
         return (established, false);
@@ -232,10 +219,9 @@ contract AntseedEstablishedBuyersAudits is AntseedStateAuditBase, IVerificationM
 
     function _setParams(EstablishedParams memory p) private {
         if (
-            p.minOtherGoodSellers == 0 || p.minExternalWeightedBps > BPS || p.minSecondSellerBps > BPS
-                || p.minShareBps == 0 || p.fullShareBps < p.minShareBps || p.fullShareBps > BPS
-                || p.maxBonusBps < p.minBonusBps || p.maxBonusBps > MAX_BONUS_BPS || p.validityEpochs < 2
-                || p.validityEpochs > MAX_VALIDITY_EPOCHS
+            p.minOtherGoodSellers == 0 || p.minExternalBps > BPS || p.minSecondSellerBps > BPS || p.minShareBps == 0
+                || p.fullShareBps < p.minShareBps || p.fullShareBps > BPS || p.maxBonusBps < p.minBonusBps
+                || p.maxBonusBps > MAX_BONUS_BPS || p.validityEpochs < 2 || p.validityEpochs > MAX_VALIDITY_EPOCHS
         ) revert InvalidValue();
         params = p;
         _bumpParams();

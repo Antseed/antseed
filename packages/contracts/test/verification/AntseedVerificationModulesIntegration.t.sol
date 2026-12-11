@@ -66,10 +66,10 @@ contract AntseedVerificationModulesIntegrationTest is StateAuditTestBase {
         AntseedVerificationPolicy.ModuleGuardrails memory g;
         g.enabled = true;
         g.minSellerCapBps = 10_000;
-        g.minCaptiveBuyerCapBps = 10_000;
         g.minBuyerCapBps = 10_000;
-        g.maxBonusBps = 1_500;
-        policy.setModule(TEE_SLOT, address(tee), g);
+        g.maxSellerBonusBps = 1_500;
+        g.maxBuyerBonusBps = 1_500;
+        _setModuleFromStart(TEE_SLOT, address(tee), g);
 
         billingPools = new MockVerificationSellerPools();
         billingPools.setPower(AGENT, NOW_EPOCH, 1e18);
@@ -79,15 +79,15 @@ contract AntseedVerificationModulesIntegrationTest is StateAuditTestBase {
             address(rewards),
             address(billingPools),
             address(identity),
-            registry.ROLE_BILLING(),
             address(this)
         );
         AntseedVerificationPolicy.ModuleGuardrails memory b;
         b.enabled = true;
         b.minBuyerCapBps = 10_000;
-        b.maxBonusBps = 500;
+        b.maxSellerBonusBps = 500;
+        b.maxBuyerBonusBps = 500;
         b.canSetFault = true;
-        policy.setModule(BILLING_SLOT, address(billing), b);
+        _setModuleFromStart(BILLING_SLOT, address(billing), b);
         policy.setPolicyActive(true);
 
         chain = new AntseedPointsPolicyRegistry(address(this));
@@ -99,19 +99,24 @@ contract AntseedVerificationModulesIntegrationTest is StateAuditTestBase {
         }
     }
 
-    /// @dev Both billing auditors report `verdict` for one of AGENT's services, with `cache`.
+    /// @dev Both billing auditors report `verdict` for one of AGENT's services, with a cache status.
     function _billingAudit(
         bytes32 service,
         AntseedBillingAudits.BillingVerdict verdict,
         uint16 faultFlags,
-        AntseedBillingAudits.CacheSample memory cache
+        AntseedBillingAudits.CacheStatus cacheStatus,
+        uint16 hLowBps,
+        uint16 discountBps
     ) private {
         AntseedBillingAudits.ServiceBillingResult[] memory list = new AntseedBillingAudits.ServiceBillingResult[](1);
         list[0].agentId = AGENT;
         list[0].serviceHash = service;
         list[0].verdict = verdict;
         list[0].faultFlags = faultFlags;
-        list[0].cache = cache;
+        list[0].cacheStatus = cacheStatus;
+        list[0].cacheHLowBps = hLowBps;
+        list[0].cacheDiscountBps = discountBps;
+        list[0].diagnosticsHash = keccak256("diagnostics");
         for (uint256 i; i < billingAuditors.length; ++i) {
             vm.prank(billingAuditors[i]);
             billing.submitBillingAudit(NOW_EPOCH, BILLED_MODEL, keccak256("evidence"), "", list);
@@ -119,25 +124,37 @@ contract AntseedVerificationModulesIntegrationTest is StateAuditTestBase {
     }
 
     function _billingFault() private {
-        AntseedBillingAudits.CacheSample memory none;
-        _billingAudit(bytes32(uint256(1)), AntseedBillingAudits.BillingVerdict.FAULT, BillingCodes.FAULT_INPUT_OVERBILL, none);
+        _billingAudit(
+            bytes32(uint256(1)),
+            AntseedBillingAudits.BillingVerdict.FAULT,
+            BillingCodes.FAULT_INPUT_OVERBILL,
+            AntseedBillingAudits.CacheStatus.UNMEASURED,
+            0,
+            type(uint16).max
+        );
     }
 
-    /// @dev Cached input at a tenth of the input price, 80% hits, a 60% lower bound: verified caching.
+    /// @dev Cached input at a tenth of the input price with a 60% lower hit-rate bound: verified caching.
     function _billingCacheVerified(bytes32 service) private {
-        AntseedBillingAudits.CacheSample memory cache = AntseedBillingAudits.CacheSample({
-            probeVariant: BillingCodes.VARIANT_MESSAGES_CC,
-            sessions: 3,
-            warmCalls: 20,
-            hBps: 8_000,
-            hLowBps: 6_000,
-            discountBps: 1_000,
-            editShareBps: type(uint16).max,
-            retained7mBps: type(uint16).max,
-            cacheFlags: 0
-        });
-        _billingAudit(service, AntseedBillingAudits.BillingVerdict.CLEAN, 0, cache);
+        _billingAudit(
+            service,
+            AntseedBillingAudits.BillingVerdict.CLEAN,
+            0,
+            AntseedBillingAudits.CacheStatus.VERIFIED,
+            6_000,
+            1_000
+        );
         assertTrue(billing.isCacheVerified(AGENT, service));
+    }
+
+    function _billingEffectParams(uint16 penaltyBpsPerFaultSq, uint16 bonusBpsPerCacheVerified, uint16 maxBonusBps)
+        private
+    {
+        AntseedBillingAudits.BillingParams memory p = billing.params();
+        p.penaltyBpsPerFaultSq = penaltyBpsPerFaultSq;
+        p.bonusBpsPerCacheVerified = bonusBpsPerCacheVerified;
+        p.maxBonusBps = maxBonusBps;
+        billing.setParams(p);
     }
 
     function _settle(address buyer) private view returns (uint256 sellerPoints, uint256 buyerPoints) {
@@ -156,8 +173,9 @@ contract AntseedVerificationModulesIntegrationTest is StateAuditTestBase {
     /// @dev An established-buyers audit of AUDITED with one buyer at 80%: a 600 bps bonus.
     function _establishedAudit() private {
         accounting.setAgentEpochPoints(AUDITED, AGENT, 10_000e6);
-        diversifiedBuyer =
-            _diversifiedBuyer(AUDITED, AGENT, 8_000e6, 100, 50, 50, policy.epochStartTime(AUDITED) - 28 days);
+        diversifiedBuyer = _diversifiedBuyer(
+            AUDITED, AGENT, 8_000e6, 100 * RAW, 50 * RAW, 50 * RAW, policy.epochStartTime(AUDITED) - 28 days
+        );
         uint256[][] memory others = new uint256[][](1);
         others[0] = _othersAB();
         bytes32 subId = _stageAndWitness(established, anyone, AUDITED, AGENT, _one(diversifiedBuyer), others, 1);
@@ -188,25 +206,26 @@ contract AntseedVerificationModulesIntegrationTest is StateAuditTestBase {
         _establishedAudit();
         _attestFullStack();
         (uint256 s, uint256 b) = _settle(diversifiedBuyer);
-        assertEq(s, (RAW * 11_600) / BPS, "TEE +10% and established +6%");
-        assertEq(b, (RAW * 11_600) / BPS);
+        assertEq(s, (RAW * 11_600) / BPS, "seller: TEE +10% and established +6%");
+        assertEq(b, (RAW * 10_600) / BPS, "buyer: established +6%; a TEE gives buyers nothing by default");
         (s, b) = _settle(captiveBuyer);
         assertEq(s, RAW, "no TEE bonus on a captive buyer's spend");
         assertEq(b, RAW);
 
-        policy.setBonusParams(1_200, 1_000);
+        policy.setMaxTotalBonusBps(1_200);
         (s,) = _settle(diversifiedBuyer);
         assertEq(s, (RAW * 11_200) / BPS, "capped by maxTotalBonusBps");
 
-        tee.setBonusParams(500, 5_000);
-        policy.setBonusParams(5_000, 1_000);
-        (s,) = _settle(diversifiedBuyer);
-        assertEq(s, (RAW * 12_100) / BPS, "the TEE slot's guardrail caps it at 15%");
+        tee.setBonusParams(500, 5_000, 0, 2_000);
+        policy.setMaxTotalBonusBps(5_000);
+        (s, b) = _settle(diversifiedBuyer);
+        assertEq(s, (RAW * 12_100) / BPS, "the TEE slot's seller guardrail caps it at 15%");
+        assertEq(b, (RAW * 12_100) / BPS, "the TEE slot's buyer guardrail caps it at 15%");
     }
 
     function test_diffFaultWipesTeeBonus() public {
         _attestFullStack();
-        diffModule.setLive(9_600, 9_600, 10_000, 0, 1);
+        diffModule.setLive(9_600, 10_000, 0, 1);
         diffModule.mark(policy, AGENT);
         (uint256 s, uint256 b) = _settle(_establishedBuyerOnly());
         assertEq(s, (RAW * 9_600) / BPS);
@@ -224,7 +243,6 @@ contract AntseedVerificationModulesIntegrationTest is StateAuditTestBase {
         assertEq(s, (RAW * 6_400) / BPS);
         assertEq(b, (RAW * 6_400) / BPS);
         assertEq(policy.agentClaimBps(AGENT, AUDITED), 6_400, "the TEE slot never touches claims");
-        assertEq(policy.penalizedAgents(AUDITED)[0], AGENT);
     }
 
     function test_brokenModuleNeverBlocksTheOthers() public {
@@ -242,10 +260,11 @@ contract AntseedVerificationModulesIntegrationTest is StateAuditTestBase {
         _makeGoodStanding(AGENT, NOW_EPOCH);
         _establishedAudit();
         _attestFullStack();
-        diffModule.setLive(10_000, 10_000, 10_000, 500, 0);
+        diffModule.setLive(10_000, 10_000, 500, 0);
         diffModule.mark(policy, AGENT);
         (uint256 s, uint256 b) = _settle(diversifiedBuyer);
         assertEq(s, (RAW * 12_100) / BPS, "model +5%, TEE +10%, established +6%");
+        assertEq(b, (RAW * 11_100) / BPS, "model +5%, established +6%");
         assertTrue(policy.isInGoodStanding(NOW_EPOCH, AGENT));
 
         _billingFault();
@@ -256,33 +275,33 @@ contract AntseedVerificationModulesIntegrationTest is StateAuditTestBase {
         assertEq(s, (RAW * 9_000) / BPS);
         assertEq(b, (RAW * 9_000) / BPS, "a captive buyer is cut with the seller");
         assertEq(policy.agentClaimBps(AGENT, NOW_EPOCH), 9_000);
-        assertEq(policy.penalizedAgents(NOW_EPOCH)[0], AGENT);
         assertTrue(policy.isInGoodStanding(NOW_EPOCH, AGENT), "billing faults never cost standing");
     }
 
     /// @dev Slot 5: verified caching, when its bonus is on, stacks with TEE and established buyers for
     ///      diversified buyers only, within the slot's 500 bps and the policy's total.
     function test_billingCacheBonusStacksForDiversifiedBuyersOnly() public {
-        billing.setEffectParams(1_000, 500, 500);
+        _billingEffectParams(1_000, 500, 500);
         _establishedAudit();
         _attestFullStack();
         _billingCacheVerified(bytes32(uint256(1)));
         assertEq(policy.agentActiveMask(AGENT) & (uint16(1) << BILLING_SLOT), uint16(1) << BILLING_SLOT);
         (uint256 s, uint256 b) = _settle(diversifiedBuyer);
         assertEq(s, (RAW * 12_100) / BPS, "TEE +10%, established +6%, cache +5%");
-        assertEq(b, (RAW * 12_100) / BPS);
+        assertEq(b, (RAW * 11_100) / BPS, "established +6%, cache +5%");
         (s, b) = _settle(captiveBuyer);
         assertEq(s, RAW, "no bonus on a captive buyer's spend");
         assertEq(b, RAW);
 
-        policy.setBonusParams(1_200, 1_000);
+        policy.setMaxTotalBonusBps(1_200);
         (s,) = _settle(diversifiedBuyer);
         assertEq(s, (RAW * 11_200) / BPS, "capped by maxTotalBonusBps");
 
-        policy.setBonusParams(5_000, 1_000);
-        billing.setEffectParams(1_000, 500, 1_000);
+        policy.setMaxTotalBonusBps(5_000);
+        _billingEffectParams(1_000, 500, 1_000);
         _billingCacheVerified(bytes32(uint256(2)));
-        assertEq(billing.liveEffect(AGENT).bonusBps, 1_000);
+        assertEq(billing.liveEffect(AGENT).sellerBonusBps, 1_000);
+        assertEq(billing.liveEffect(AGENT).buyerBonusBps, 1_000);
         (s,) = _settle(diversifiedBuyer);
         assertEq(s, (RAW * 12_100) / BPS, "the billing slot's guardrail caps it at 5%");
         assertEq(policy.agentClaimBps(AGENT, NOW_EPOCH), BPS, "a bonus never touches claims");
@@ -291,7 +310,8 @@ contract AntseedVerificationModulesIntegrationTest is StateAuditTestBase {
     /// @dev A buyer with half its lifetime spend at other agents.
     function _establishedBuyerOnly() private returns (address buyer) {
         buyer = _nextBuyer();
-        accounting.addBuyerWeighted(buyer, AGENT, 100);
-        accounting.addBuyerWeighted(buyer, OTHER_A, 100);
+        // N1: a lifetime history far larger than one settlement, so the settlement keeps it at 50%.
+        accounting.addBuyerWeighted(buyer, AGENT, 100 * RAW);
+        accounting.addBuyerWeighted(buyer, OTHER_A, 100 * RAW);
     }
 }

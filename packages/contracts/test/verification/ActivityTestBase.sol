@@ -5,6 +5,8 @@ import { Test } from "forge-std/Test.sol";
 
 import { AntseedVerificationPolicy } from "../../policies/AntseedVerificationPolicy.sol";
 import { AntseedAuditorRegistry } from "../../verification/AntseedAuditorRegistry.sol";
+import { AntseedBuyerDiversificationModule } from "../../verification/AntseedBuyerDiversificationModule.sol";
+import { AntseedEpochBoundaries } from "../../verification/AntseedEpochBoundaries.sol";
 import { AntseedVerificationRewards } from "../../verification/AntseedVerificationRewards.sol";
 import { MockActivityAccounting, MockActivityBlockhashStore, MockActivitySellerPools } from "../mocks/MockActivity.sol";
 import { MockVerificationEmissionsGate } from "../mocks/MockVerificationEmissionsGate.sol";
@@ -75,8 +77,8 @@ library TestHeaders {
 }
 
 /// @notice Shared wiring for verification tests: a mock gate on a fixed schedule, mock usage
-///         accounting and seller pools, the real verification policy, auditor registry and rewards,
-///         and helpers to move through epochs and record epoch boundaries.
+///         accounting and seller pools, the real verification policy, auditor registry, rewards and
+///         epoch boundaries, and helpers to move through epochs and record epoch boundaries.
 abstract contract ActivityTestBase is Test {
     uint256 internal constant GENESIS = 1_000_000;
     uint256 internal constant EPOCH_DURATION = 7 days;
@@ -89,6 +91,8 @@ abstract contract ActivityTestBase is Test {
     AntseedVerificationPolicy internal policy;
     AntseedAuditorRegistry internal registry;
     AntseedVerificationRewards internal rewards;
+    AntseedEpochBoundaries internal boundaries;
+    AntseedBuyerDiversificationModule internal trust;
 
     bytes32 internal constant MINTER_ID = keccak256("example-verification-minter");
 
@@ -100,19 +104,29 @@ abstract contract ActivityTestBase is Test {
         accounting.setSellerPools(address(pools));
         accounting.setEmissionsGate(address(gate));
         blockhashStore = new MockActivityBlockhashStore();
-        policy = new AntseedVerificationPolicy(
-            address(gate), address(accounting), address(pools), address(blockhashStore), address(this)
-        );
+        policy = new AntseedVerificationPolicy(address(gate), address(accounting), address(pools), address(this));
         registry = new AntseedAuditorRegistry(address(gate), address(this));
-        rewards = new AntseedVerificationRewards(address(gate), MINTER_ID, address(registry), address(this));
+        rewards = new AntseedVerificationRewards(address(gate), MINTER_ID, address(this));
+        boundaries = new AntseedEpochBoundaries(address(gate), address(blockhashStore));
+        trust = new AntseedBuyerDiversificationModule(address(accounting), address(this));
+        policy.setBuyerTrustModule(address(trust));
     }
 
     /// @notice Sets `auditor`'s payout recipient as if set the epoch before, so it applies now.
     function _payoutNow(address auditor, address recipient) internal {
         uint256 epoch = gate.currentEpoch();
         gate.setCurrentEpoch(epoch - 1);
-        registry.setPayoutRecipient(auditor, recipient);
+        _setPayout(auditor, recipient);
         gate.setCurrentEpoch(epoch);
+    }
+
+    /// @notice Moves `auditor`'s payout recipient from the next epoch on, with the recipient's consent.
+    function _setPayout(address auditor, address recipient) internal {
+        registry.setPayoutRecipient(auditor, recipient);
+        if (recipient != address(0) && recipient != auditor) {
+            vm.prank(recipient);
+            registry.acceptPayoutRecipient(auditor);
+        }
     }
 
     /// @notice Gives `auditor` `roleMask` from the current epoch on.
@@ -126,30 +140,43 @@ abstract contract ActivityTestBase is Test {
         vm.warp(GENESIS + epoch * EPOCH_DURATION + (EPOCH_DURATION * elapsedBps) / BPS);
     }
 
-    /// @notice Open guardrails: the module may cut to zero, give up to 5,000 bps and set faults.
+    /// @notice Open guardrails: the module may cut to zero, give up to 5,000 bps on each side and set
+    ///         faults.
     function _openGuardrails() internal pure returns (AntseedVerificationPolicy.ModuleGuardrails memory g) {
         g.enabled = true;
-        g.maxBonusBps = 5_000;
+        g.maxSellerBonusBps = 5_000;
+        g.maxBuyerBonusBps = 5_000;
         g.canSetFault = true;
         g.canDisqualifyStanding = true;
     }
 
-    /// @notice Registers `module` in `slotIdx` with open guardrails.
+    /// @notice Registers `module` in `slotIdx` with open guardrails, from the start (see `_setModuleFromStart`).
     function _registerModule(uint8 slotIdx, address module) internal {
-        policy.setModule(slotIdx, module, _openGuardrails());
+        _setModuleFromStart(slotIdx, module, _openGuardrails());
     }
 
-    /// @notice Records the boundary of `epoch` through the policy with headers whose canonical hash
-    ///         is served by `blockhash` (tier 1). Returns the first block's hash.
+    /// @notice Sets a slot as if before epoch 1, so its claim config covers every epoch a test uses. A
+    ///         slot set now cuts claims only from the next epoch (`test_setModule_claimConfigFromNextEpoch`).
+    function _setModuleFromStart(uint8 slotIdx, address module, AntseedVerificationPolicy.ModuleGuardrails memory g)
+        internal
+    {
+        uint256 epoch = gate.currentEpoch();
+        gate.setCurrentEpoch(0);
+        policy.setModule(slotIdx, module, g);
+        gate.setCurrentEpoch(epoch);
+    }
+
+    /// @notice Records the boundary of `epoch` through the boundaries contract with headers whose
+    ///         canonical hash is served by `blockhash` (tier 1). Returns the first block's hash.
     function _recordBoundary(uint256 epoch) internal returns (bytes32 firstHash) {
-        uint256 start = policy.epochStartTime(epoch);
+        uint256 start = boundaries.epochStartTime(epoch);
         uint256 number = 1_000 + epoch * 100;
         bytes memory previous = TestHeaders.header(keccak256(abi.encode("parent", epoch)), number - 1, start - 1);
         bytes memory first = TestHeaders.header(keccak256(previous), number, start);
         firstHash = keccak256(first);
         if (block.number <= number) vm.roll(number + 1);
         vm.setBlockhash(number, firstHash);
-        policy.recordEpochStartBlock(epoch, first, previous);
+        boundaries.recordEpochStartBlock(epoch, first, previous);
     }
 
     /// @notice Makes `agentId` pass `isInGoodStanding` for epochs up to `epoch`.
