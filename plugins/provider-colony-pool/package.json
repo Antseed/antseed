@@ -32,6 +32,7 @@
     "typecheck": "tsc --noEmit"
   },
   "dependencies": {
+    "@antseed/protocol": "workspace:*",
     "@antseed/provider-core": "workspace:*",
     "better-sqlite3": "^12.6.2",
     "ethers": "~6.16.0",

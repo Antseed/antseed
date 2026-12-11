@@ -25,6 +25,13 @@ export { ColonyPoolProvider } from './provider.js';
 export * from './protocol.js';
 export { NanoMdmAttestor, parseDeviceBindings, parsePlist, deviceInformationCommand, type DeviceAttestor, type NanoMdmAttestorOptions } from './mdm.js';
 
+/** Defaults shared by the settings schema and the parsing below, so the shown default is the one used. */
+const DEFAULT_WORKER_PORT = 8790;
+const DEFAULT_MDM_WEBHOOK_PORT = 8791;
+const DEFAULT_WORKER_SHARE_BPS = 9000;
+const DEFAULT_PROTOCOL_FEE_BPS = 200;
+const DEFAULT_MAX_CONCURRENCY = 64;
+
 /** provider-core's parser, with an empty setting meaning the default. */
 function parseBasisPoints(raw: string | undefined, key: string, fallback: number): number {
   const value = parseNonNegativeNumber(raw, key, fallback);
@@ -64,22 +71,22 @@ const plugin: AntseedProviderPlugin = {
   type: 'provider',
   description: 'Serve buyers from a pool of worker machines (e.g. Macs running local models) that connect to this seller',
   configSchema: [
-    { key: 'COLONY_POOL_PORT', label: 'Worker Port', type: 'number', required: false, default: 8790, description: 'Port workers connect to (WebSocket)' },
+    { key: 'COLONY_POOL_PORT', label: 'Worker Port', type: 'number', required: false, default: DEFAULT_WORKER_PORT, description: 'Port workers connect to (WebSocket)' },
     { key: 'COLONY_POOL_HOST', label: 'Worker Bind Host', type: 'string', required: false, default: '0.0.0.0', description: 'Interface the worker server binds to' },
     { key: 'COLONY_POOL_SELLER_ADDRESS', label: 'Seller Address', type: 'string', required: true, description: 'Address buyers pay: the AntseedColonyPool contract (or this seller\'s own address). Workers certify their encryption keys for it.' },
     { key: 'COLONY_POOL_ID', label: 'Pool ID', type: 'string', required: false, description: 'Name workers sign into their join message (defaults to "antseed-pool")' },
     { key: 'COLONY_POOL_TLS_CERT', label: 'TLS Certificate', type: 'string', required: false, description: 'Path to a PEM certificate; serve wss:// directly instead of behind a TLS proxy' },
     { key: 'COLONY_POOL_TLS_KEY', label: 'TLS Key', type: 'string', required: false, description: 'Path to the PEM private key for COLONY_POOL_TLS_CERT' },
     { key: 'COLONY_POOL_RPC_URL', label: 'RPC URL', type: 'string', required: false, description: 'Chain RPC for an AntseedColonyPool seller address: the worker share is read from its operator fee (and refreshed every 10 minutes), so estimates match what it pays' },
-    { key: 'COLONY_POOL_WORKER_SHARE_BPS', label: 'Worker Share', type: 'number', required: false, default: 9000, description: 'Only when the seller address is this seller\'s own: the share of each paid request it credits workers, in basis points (9000 = 90%). A pool contract\'s share comes from its operator fee instead (COLONY_POOL_RPC_URL)' },
-    { key: 'COLONY_POOL_PROTOCOL_FEE_BPS', label: 'Protocol Fee', type: 'number', required: false, default: 200, description: 'AntseedChannels protocol fee in basis points, for the local earnings estimate workers see' },
+    { key: 'COLONY_POOL_WORKER_SHARE_BPS', label: 'Worker Share', type: 'number', required: false, default: DEFAULT_WORKER_SHARE_BPS, description: 'Only when the seller address is this seller\'s own: the share of each paid request it credits workers, in basis points (9000 = 90%). A pool contract\'s share comes from its operator fee instead (COLONY_POOL_RPC_URL)' },
+    { key: 'COLONY_POOL_PROTOCOL_FEE_BPS', label: 'Protocol Fee', type: 'number', required: false, default: DEFAULT_PROTOCOL_FEE_BPS, description: 'AntseedChannels protocol fee in basis points, for the local earnings estimate workers see' },
     { key: 'COLONY_POOL_ALLOWED_WORKERS', label: 'Allowed Workers', type: 'string[]', required: false, description: 'Worker addresses allowed to join (empty = anyone)' },
     { key: 'COLONY_POOL_WORKER_PRIORITY', label: 'Worker Priority', type: 'string[]', required: false, description: 'Weights for ranking workers, as address=weight (default 1; 2 doubles its score; 0 never routes to it)' },
     { key: 'COLONY_POOL_ATTESTED_TEAMS', label: 'Attested Teams', type: 'string[]', required: false, description: 'Apple Developer team IDs whose signed worker apps are labelled hardened (empty = any team). The label is the worker\'s own report, shown but not enforced; COLONY_POOL_REQUIRE_DEVICE_ATTESTATION (Apple\'s attestation of the Mac you bind to a worker) is the enforced check' },
     { key: 'COLONY_POOL_MODELS', label: 'Models', type: 'string[]', required: false, description: 'The model each service must run, as service=repo@revision (a pinned Hugging Face revision), optionally with #sha256 (the digest of its files, which workers must attest). Workers reporting another model for that service, or not attesting those files, are not routed it' },
     { key: 'COLONY_POOL_MDM_URL', label: 'MDM URL', type: 'string', required: false, description: 'Your NanoMDM server, for Apple-signed attestations of enrolled Macs (optional; you run it, Macs enroll in it)' },
     { key: 'COLONY_POOL_MDM_API_KEY', label: 'MDM API Key', type: 'secret', required: false, description: 'NanoMDM API key' },
-    { key: 'COLONY_POOL_MDM_WEBHOOK_PORT', label: 'MDM Webhook Port', type: 'number', required: false, default: 8791, description: 'Port NanoMDM posts command results to, behind an HTTPS proxy or private tunnel' },
+    { key: 'COLONY_POOL_MDM_WEBHOOK_PORT', label: 'MDM Webhook Port', type: 'number', required: false, default: DEFAULT_MDM_WEBHOOK_PORT, description: 'Port NanoMDM posts command results to, behind an HTTPS proxy or private tunnel' },
     { key: 'COLONY_POOL_MDM_WEBHOOK_HOST', label: 'MDM Webhook Host', type: 'string', required: false, default: '127.0.0.1', description: 'Address the plain-HTTP webhook listens on: loopback by default, so only a local HTTPS proxy or tunnel reaches it' },
     { key: 'COLONY_POOL_MDM_DEVICES', label: 'MDM Devices', type: 'string', required: false, description: 'Each enrolled Mac bound to the worker you expect on it, as UDID=0xworker,… (required with the MDM: Apple attests the Mac, not the worker, so this binding is your word, not Apple\'s)' },
     { key: 'COLONY_POOL_MDM_WEBHOOK_PATH', label: 'MDM Webhook Path', type: 'secret', required: false, description: 'Secret path for that webhook URL, at least 16 random characters (required with the MDM)' },
@@ -90,7 +97,7 @@ const plugin: AntseedProviderPlugin = {
     { key: 'ANTSEED_INPUT_USD_PER_MILLION', label: 'Input Price', type: 'number', required: false, default: 0, description: 'Input price in USD per 1M tokens (zero only with COLONY_POOL_ALLOW_FREE)' },
     { key: 'ANTSEED_OUTPUT_USD_PER_MILLION', label: 'Output Price', type: 'number', required: false, default: 0, description: 'Output price in USD per 1M tokens (zero only with COLONY_POOL_ALLOW_FREE)' },
     { key: 'ANTSEED_CACHED_INPUT_USD_PER_MILLION', label: 'Cached Input Price', type: 'number', required: false, description: 'Cached input price in USD per 1M tokens (defaults to input price)' },
-    { key: 'ANTSEED_MAX_CONCURRENCY', label: 'Max Concurrency', type: 'number', required: false, default: 64, description: 'Cap on concurrent requests across all workers' },
+    { key: 'ANTSEED_MAX_CONCURRENCY', label: 'Max Concurrency', type: 'number', required: false, default: DEFAULT_MAX_CONCURRENCY, description: 'Cap on concurrent buyer requests across all workers; more wait for a slot' },
     { key: 'ANTSEED_ALLOWED_SERVICES', label: 'Services', type: 'string[]', required: true, description: 'Services this pool sells; workers offering others are ignored' },
     { key: 'ANTSEED_SERVICE_PRICING_JSON', label: 'Service Pricing JSON', type: 'string', required: false, description: 'Per-service pricing JSON' },
     { key: 'ANTSEED_SERVICE_CAPABILITIES_JSON', label: 'Service Capabilities JSON', type: 'string', required: false, description: 'Per-service model capability JSON' },
@@ -122,10 +129,11 @@ const plugin: AntseedProviderPlugin = {
     if (rpcUrl && config['COLONY_POOL_WORKER_SHARE_BPS']) {
       throw new Error('COLONY_POOL_WORKER_SHARE_BPS is read from the pool contract\'s operator fee when COLONY_POOL_RPC_URL is set; remove it');
     }
-    const workerShareBps = parseBasisPoints(config['COLONY_POOL_WORKER_SHARE_BPS'], 'COLONY_POOL_WORKER_SHARE_BPS', 9000);
-    const protocolFeeBps = parseBasisPoints(config['COLONY_POOL_PROTOCOL_FEE_BPS'], 'COLONY_POOL_PROTOCOL_FEE_BPS', 200);
-    const maxConcurrency = parseNonNegativeNumber(config['ANTSEED_MAX_CONCURRENCY'], 'ANTSEED_MAX_CONCURRENCY', 64);
-    const port = parseNonNegativeNumber(config['COLONY_POOL_PORT'], 'COLONY_POOL_PORT', 8790);
+    const workerShareBps = parseBasisPoints(config['COLONY_POOL_WORKER_SHARE_BPS'], 'COLONY_POOL_WORKER_SHARE_BPS', DEFAULT_WORKER_SHARE_BPS);
+    const protocolFeeBps = parseBasisPoints(config['COLONY_POOL_PROTOCOL_FEE_BPS'], 'COLONY_POOL_PROTOCOL_FEE_BPS', DEFAULT_PROTOCOL_FEE_BPS);
+    const maxConcurrency = parseNonNegativeNumber(config['ANTSEED_MAX_CONCURRENCY'], 'ANTSEED_MAX_CONCURRENCY', DEFAULT_MAX_CONCURRENCY);
+    if (!Number.isInteger(maxConcurrency) || maxConcurrency < 1) throw new Error('ANTSEED_MAX_CONCURRENCY must be a whole number of at least 1');
+    const port = parseNonNegativeNumber(config['COLONY_POOL_PORT'], 'COLONY_POOL_PORT', DEFAULT_WORKER_PORT);
     const certPath = config['COLONY_POOL_TLS_CERT'];
     const keyPath = config['COLONY_POOL_TLS_KEY'];
     if (Boolean(certPath) !== Boolean(keyPath)) throw new Error('Set both COLONY_POOL_TLS_CERT and COLONY_POOL_TLS_KEY, or neither');
@@ -148,7 +156,7 @@ const plugin: AntseedProviderPlugin = {
       ? new NanoMdmAttestor({
         url: mdmUrl,
         apiKey: config['COLONY_POOL_MDM_API_KEY'] ?? '',
-        webhookPort: parseNonNegativeNumber(config['COLONY_POOL_MDM_WEBHOOK_PORT'], 'COLONY_POOL_MDM_WEBHOOK_PORT', 8791),
+        webhookPort: parseNonNegativeNumber(config['COLONY_POOL_MDM_WEBHOOK_PORT'], 'COLONY_POOL_MDM_WEBHOOK_PORT', DEFAULT_MDM_WEBHOOK_PORT),
         webhookHost: config['COLONY_POOL_MDM_WEBHOOK_HOST'] || undefined,
         webhookPath,
         log: (line) => console.log(line),
@@ -180,6 +188,7 @@ const plugin: AntseedProviderPlugin = {
       workerShareBps,
       ledger,
       port,
+      maxConcurrency,
       ...(config['COLONY_POOL_HOST'] ? { host: config['COLONY_POOL_HOST'] } : {}),
       ...(certPath && keyPath ? { tls: { cert: readFileSync(certPath, 'utf-8'), key: readFileSync(keyPath, 'utf-8') } } : {}),
       ...(allowedWorkers.length > 0 ? { allowedWorkers: new Set(allowedWorkers) } : {}),

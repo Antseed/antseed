@@ -19,6 +19,7 @@ import {
   WORKER_UNAVAILABLE_STATUS,
   workerE2EProviderCapability,
 } from '@antseed/node/worker-e2e';
+import { tryParseJsonObject } from '@antseed/protocol/json-codec';
 import type { WorkerLedger } from './ledger.js';
 import { NoWorkerAvailableError, RequestTooLargeError, WorkerBusyError, WorkerReassignError, WorkerUnavailableError, type AssignPolicy, type ColonyPool, type DeliveryDecision } from './pool.js';
 import { MAX_BUFFERED_RESPONSE_BYTES } from './protocol.js';
@@ -56,24 +57,14 @@ function dispatchErrorResponse(requestId: string, error: unknown): SerializedHtt
   return null;
 }
 
-/** A request's body as parsed JSON; null when it is not JSON. */
-function parsedBody(req: SerializedHttpRequest): unknown {
-  try {
-    return JSON.parse(new TextDecoder().decode(req.body));
-  } catch {
-    return null;
-  }
-}
-
 /**
  * The model a parsed request body names, and how many worker certificates an
  * assignment asks for (its `recipients` field). That is how many workers the
  * buyer holds, not how many it encrypts each request for.
  */
-function routeOf(parsed: unknown): { model: string | null; workers: number } {
-  const body = (parsed ?? {}) as { model?: unknown; recipients?: unknown };
-  const model = typeof body.model === 'string' && body.model.trim() ? body.model.trim() : null;
-  const workers = typeof body.recipients === 'number' && Number.isInteger(body.recipients) ? body.recipients : 1;
+function routeOf(body: Record<string, unknown> | null): { model: string | null; workers: number } {
+  const model = typeof body?.model === 'string' && body.model.trim() ? body.model.trim() : null;
+  const workers = typeof body?.recipients === 'number' && Number.isInteger(body.recipients) ? body.recipients : 1;
   return { model, workers };
 }
 
@@ -85,8 +76,8 @@ const MAX_POLICY_ENTRIES = 1024;
  * field), so the pool ranks only workers the buyer accepts; null when it is
  * malformed.
  */
-function assignPolicyOf(parsed: unknown): AssignPolicy | null {
-  const raw = (parsed as { policy?: unknown } | null)?.policy;
+function assignPolicyOf(body: Record<string, unknown> | null): AssignPolicy | null {
+  const raw = body?.policy;
   if (raw === undefined) return {};
   if (typeof raw !== 'object' || raw === null) return null;
   const { workers, teamIds, appleVerifiedBoundMacs } = raw as { workers?: unknown; teamIds?: unknown; appleVerifiedBoundMacs?: unknown };
@@ -111,8 +102,8 @@ function assignPolicyOf(parsed: unknown): AssignPolicy | null {
  * payment channel, `free` for the zero channel, null without a buyer binding.
  * Workers check the signature; this only routes.
  */
-function bindingOf(parsed: unknown): 'paid' | 'free' | null {
-  const envelope = (parsed as { antseed_e2e?: { buyer?: unknown; sig?: unknown; channel?: unknown } } | null)?.antseed_e2e;
+function bindingOf(body: Record<string, unknown> | null): 'paid' | 'free' | null {
+  const envelope = body?.antseed_e2e as { buyer?: unknown; sig?: unknown; channel?: unknown } | undefined;
   if (typeof envelope?.buyer !== 'string' || typeof envelope.sig !== 'string') return null;
   if (typeof envelope.channel !== 'string' || !/^0x[0-9a-fA-F]{64}$/.test(envelope.channel)) return null;
   return /^0x0+$/.test(envelope.channel) ? 'free' : 'paid';
@@ -205,7 +196,7 @@ export class ColonyPoolProvider implements Provider {
    * always takes `forward`, which serves only requests sealed to a worker.
    */
   async handleHealthProbe(req: SerializedHttpRequest): Promise<SerializedHttpResponse> {
-    const { model: service } = routeOf(parsedBody(req));
+    const { model: service } = routeOf(tryParseJsonObject(req.body));
     if (!service) return errorResponse(req.requestId, 400, 'Request body must name a model');
     try {
       const response = await this.pool.probe(service, req.body, req.requestId, req.path.split('?')[0]);
@@ -224,7 +215,7 @@ export class ColonyPoolProvider implements Provider {
     if (req.method !== 'POST' || req.path.split('?')[0] !== WORKER_ASSIGN_PATH) {
       return errorResponse(req.requestId, 404, `Unknown colony pool route ${req.method} ${req.path}`);
     }
-    const parsed = parsedBody(req);
+    const parsed = tryParseJsonObject(req.body);
     const { model, workers: count } = routeOf(parsed);
     if (!model) return errorResponse(req.requestId, 400, 'Request body must name a model');
     const policy = assignPolicyOf(parsed);
@@ -279,7 +270,7 @@ export class ColonyPoolProvider implements Provider {
 
   private forward(req: SerializedHttpRequest, callbacks: ProviderStreamCallbacks | null): Promise<SerializedHttpResponse> {
     // Parsed once: a sealed request's body is as large as the prompt it carries.
-    const body = parsedBody(req);
+    const body = tryParseJsonObject(req.body);
     const { model: service } = routeOf(body);
     if (!service) return Promise.resolve(errorResponse(req.requestId, 400, 'Request body must name a model'));
     const recipients = parsedEnvelopeRecipients(body);

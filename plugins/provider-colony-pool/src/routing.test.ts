@@ -98,6 +98,14 @@ describe('worker ranking', () => {
     expect(() => parseWorkerPriority('0x12=1')).toThrow(/address=weight/);
     expect(() => parseWorkerPriority(`${a}=-1`)).toThrow(/address=weight/);
   });
+
+  it('refuses a blank weight instead of reading it as 0, which would stop routing to the worker', () => {
+    const a = Wallet.createRandom().address;
+    expect(() => parseWorkerPriority(`${a}=`)).toThrow(/address=weight/);
+    expect(() => parseWorkerPriority(`${a}=  `)).toThrow(/address=weight/);
+    expect(() => parseWorkerPriority(a)).toThrow(/address=weight/);
+    expect(parseWorkerPriority(`${a}=0`).get(a.toLowerCase())).toBe(0);
+  });
 });
 
 type Behavior =
@@ -226,7 +234,7 @@ describe('routing, failover and ranking in the pool', () => {
   let poolUrl: string;
   const workers: ScriptedWorker[] = [];
 
-  async function setup(opts: { firstByteTimeoutMs?: number; acceptTimeoutMs?: number; workerPriority?: Map<string, number>; busyWaitMs?: number; maxWaiting?: number } = {}): Promise<void> {
+  async function setup(opts: { firstByteTimeoutMs?: number; acceptTimeoutMs?: number; workerPriority?: Map<string, number>; busyWaitMs?: number; maxWaiting?: number; maxConcurrency?: number } = {}): Promise<void> {
     pool = new ColonyPool({
       poolId: 'test-pool', seller: SELLER, catalog: [SERVICE], prices: { [SERVICE]: { inputUsdPerMillion: 1, outputUsdPerMillion: 4 } }, workerShareBps: 9000, ledger, port: 0, host: '127.0.0.1',
       verifyOnJoin: false,
@@ -235,8 +243,9 @@ describe('routing, failover and ranking in the pool', () => {
       ...(opts.busyWaitMs !== undefined ? { busyWaitMs: opts.busyWaitMs } : {}),
       ...(opts.maxWaiting !== undefined ? { maxWaiting: opts.maxWaiting } : {}),
       ...(opts.workerPriority ? { workerPriority: opts.workerPriority } : {}),
+      ...(opts.maxConcurrency !== undefined ? { maxConcurrency: opts.maxConcurrency } : {}),
     });
-    provider = new ColonyPoolProvider({ pool, ledger, pricing: { defaults: { inputUsdPerMillion: 1, outputUsdPerMillion: 4 } }, workerShareBps: 9000, maxConcurrency: 64 });
+    provider = new ColonyPoolProvider({ pool, ledger, pricing: { defaults: { inputUsdPerMillion: 1, outputUsdPerMillion: 4 } }, workerShareBps: 9000, maxConcurrency: opts.maxConcurrency ?? 64 });
     poolUrl = `ws://127.0.0.1:${await pool.start()}`;
   }
 
@@ -411,6 +420,37 @@ describe('routing, failover and ranking in the pool', () => {
     await mac.close();
     expect((await hung).statusCode).toBe(WORKER_UNAVAILABLE_STATUS);
     expect((await waiting).statusCode).toBe(WORKER_UNAVAILABLE_STATUS);
+  });
+
+  it('runs no more buyer requests at once than the pool-wide cap, however many workers are free', async () => {
+    await setup({ firstByteTimeoutMs: 2_000, busyWaitMs: 2_000, maxConcurrency: 1 });
+    const a = await connect({ acceptThenAnswerAfterMs: 300 });
+    const b = await connect({ acceptThenAnswerAfterMs: 300 });
+    const first = provider.handleRequest(await requestFor(a, 'cap-1'));
+    const second = provider.handleRequest(await requestFor(b, 'cap-2'));
+    await waitFor(() => a.requests.length === 1);
+    await sleep(150);
+    // b is idle, but the pool is at its cap: the second request waits for the first.
+    expect(b.requests).toHaveLength(0);
+    expect(pool.capacity().current).toBe(1);
+    expect((await first).statusCode).toBe(200);
+    expect((await second).statusCode).toBe(200);
+    expect(b.requests).toHaveLength(1);
+    expect(pool.capacity().current).toBe(0);
+  });
+
+  it('frees a running request\'s slot and tells its worker to stop when the buyer leaves', async () => {
+    await setup({ firstByteTimeoutMs: 2_000 });
+    const mac = await connect('accept-then-hang', undefined, 1);
+    const gone = new AbortController();
+    const running = provider.handleRequestStream(await requestFor(mac, 'r1'), { onResponseStart: () => {}, onResponseChunk: () => {}, signal: gone.signal });
+    await waitFor(() => mac.requests.length === 1);
+    gone.abort();
+    await running;
+    await waitFor(() => mac.events.includes(`cancel:${mac.requests[0]}`));
+    expect(pool.capacity().current).toBe(0);
+    // The buyer left: not the worker's failure.
+    expect(summary(mac)).toMatchObject({ reliability: null, benchedUntil: null });
   });
 
   it('keeps the decode speed it routes by in the ledger, across reconnects', async () => {

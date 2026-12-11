@@ -1440,6 +1440,9 @@ importers:
 
   plugins/provider-colony-pool:
     dependencies:
+      '@antseed/protocol':
+        specifier: workspace:*
+        version: link:../../packages/protocol
       '@antseed/provider-core':
         specifier: workspace:*
         version: link:../../packages/provider-core

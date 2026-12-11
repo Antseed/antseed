@@ -49,8 +49,9 @@ export class WorkerLedger {
     this.db = new Database(path);
     this.db.pragma('journal_mode = WAL');
     runMigrations(this.db, ledgerMigrations);
-    // A pool that crashed left sessions open; they ended no later than now.
-    this.db.prepare('UPDATE connections SET disconnected_at = ? WHERE disconnected_at IS NULL').run(Date.now());
+    // A pool that crashed left sessions open: each ended when the pool last saw it
+    // (heartbeat), not now, so the time the seller was down counts as no one's uptime.
+    this.db.prepare('UPDATE connections SET disconnected_at = MAX(connected_at, seen_at) WHERE disconnected_at IS NULL').run();
     this.stmts = this.prepareStatements();
     this.pruneDispatches();
   }
@@ -62,8 +63,9 @@ export class WorkerLedger {
         INSERT OR IGNORE INTO earnings (request_id, worker, service, gross_usdc, worker_usdc, input_tokens, output_tokens, stream_ms, created_at)
         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
       `),
-      insertConnection: this.db.prepare('INSERT INTO connections (worker, agent, connected_at) VALUES (?, ?, ?)'),
+      insertConnection: this.db.prepare('INSERT INTO connections (worker, agent, connected_at, seen_at) VALUES (?, ?, ?, ?)'),
       closeConnection: this.db.prepare('UPDATE connections SET disconnected_at = ? WHERE id = ? AND disconnected_at IS NULL'),
+      heartbeat: this.db.prepare('UPDATE connections SET seen_at = ? WHERE disconnected_at IS NULL'),
       earningTotals: this.db.prepare(`
         SELECT COALESCE(SUM(worker_usdc), 0) AS earned,
                COALESCE(SUM(CASE WHEN created_at >= ? THEN worker_usdc ELSE 0 END), 0) AS today,
@@ -128,8 +130,13 @@ export class WorkerLedger {
 
   /** Returns the connection row id, to pass to `recordDisconnect`. */
   recordConnect(worker: string, agent?: string, at = Date.now()): number {
-    const result = this.stmts.insertConnection.run(worker.toLowerCase(), agent ?? null, at);
+    const result = this.stmts.insertConnection.run(worker.toLowerCase(), agent ?? null, at, at);
     return Number(result.lastInsertRowid);
+  }
+
+  /** The pool is still running at `at`: its open connections lasted at least until then, should it crash. */
+  heartbeat(at = Date.now()): void {
+    this.stmts.heartbeat.run(at);
   }
 
   recordDisconnect(connectionId: number, at = Date.now()): void {

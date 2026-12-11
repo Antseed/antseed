@@ -31,7 +31,8 @@ export const migration: Migration = {
         worker TEXT NOT NULL,
         agent TEXT,
         connected_at INTEGER NOT NULL,
-        disconnected_at INTEGER
+        disconnected_at INTEGER,
+        seen_at INTEGER NOT NULL
       );
       CREATE INDEX IF NOT EXISTS connections_worker ON connections (worker, connected_at);
       CREATE TABLE IF NOT EXISTS dispatches (

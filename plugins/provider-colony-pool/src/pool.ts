@@ -138,6 +138,12 @@ export interface ColonyPoolOptions {
   busyWaitMs?: number;
   /** How many requests may wait for a free slot at once (default 64). */
   maxWaiting?: number;
+  /**
+   * Most buyer requests the pool runs at once across all its workers
+   * (ANTSEED_MAX_CONCURRENCY); past it, requests wait for a slot like they do
+   * when their workers are busy. Unlimited when unset.
+   */
+  maxConcurrency?: number;
   /** Operator weights by worker address (COLONY_POOL_WORKER_PRIORITY); 1 by default, 0 never routes. */
   workerPriority?: Map<string, number>;
   /** How long a started response may go without a chunk before it is cancelled. */
@@ -444,6 +450,8 @@ export class ColonyPool {
   private wss: WebSocketServer | null = null;
   /** Requests waiting for a worker's slot, in the order they came. */
   private readonly waiting = new Set<{ retry: () => void; stop: () => void }>();
+  /** Buyer dispatches in flight on every worker, against `maxConcurrency`. */
+  private buyerInflight = 0;
   /** Workers the pool closed to renew their certificate → until when (ms) requests wait for them to reconnect. */
   private readonly reconnecting = new Map<string, number>();
   private waking = false;
@@ -485,6 +493,8 @@ export class ColonyPool {
       });
     });
     this.pingTimer = setInterval(() => {
+      // Open connections end here, not at the next start, if the seller dies before closing them.
+      if (this.workers.size > 0) this.opts.ledger.heartbeat();
       for (const worker of [...this.workers.values()]) {
         // Paused for slow buyers, it can't read the worker's pongs: not the worker's silence. Still pinged,
         // so the worker keeps hearing from the pool while the buyer catches up (up to the buyer-stall deadline).
@@ -738,7 +748,7 @@ export class ColonyPool {
     if (this.priority(worker.address) === 0) return refused('the operator routes nothing to it');
     if (now < worker.rank.benchedUntil) return refused('benched after failing to answer');
     if (worker.renewing) return RENEWING;
-    if (worker.inflight.size >= worker.maxConcurrency) return AT_CAPACITY;
+    if (worker.inflight.size >= worker.maxConcurrency || this.buyerInflight >= (this.opts.maxConcurrency ?? Infinity)) return AT_CAPACITY;
     return null;
   }
 
@@ -937,6 +947,7 @@ export class ColonyPool {
     // The worker must pick the request up quickly, then start answering in time.
     arm(acceptTimeoutMs, `Worker ${worker.address} did not take the request within ${acceptTimeoutMs}ms`, noAnswer);
     table.set(dispatchId, entry);
+    if (entry.ranked) this.buyerInflight += 1;
     // A new request waits on no buyer: a connection paused for slow buyers is read again.
     this.updatePaused(worker);
     signal?.addEventListener('abort', onAbort, { once: true });
@@ -1063,6 +1074,7 @@ export class ColonyPool {
     const entry = worker.inflight.get(dispatchId);
     if (entry?.timer) clearTimeout(entry.timer);
     entry?.release();
+    if (entry?.ranked) this.buyerInflight -= 1;
     worker.inflight.delete(dispatchId);
     this.updatePaused(worker);
     this.closeIfDrained(worker);

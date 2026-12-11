@@ -77,8 +77,9 @@ export function parseWorkerPriority(raw: string | undefined): Map<string, number
   const priorities = new Map<string, number>();
   for (const entry of (raw ?? '').split(',').map((part) => part.trim()).filter(Boolean)) {
     const [address, weight] = entry.split('=', 2).map((part) => part.trim());
-    const value = Number(weight);
-    if (!address || !/^0x[0-9a-fA-F]{40}$/.test(address) || weight === undefined || !Number.isFinite(value) || value < 0) {
+    // A blank weight is a mistake, not 0 (which takes the worker out of routing).
+    const value = weight ? Number(weight) : NaN;
+    if (!address || !/^0x[0-9a-fA-F]{40}$/.test(address) || !Number.isFinite(value) || value < 0) {
       throw new Error(`COLONY_POOL_WORKER_PRIORITY: "${entry}" is not address=weight (weight ≥ 0)`);
     }
     priorities.set(address.toLowerCase(), value);
