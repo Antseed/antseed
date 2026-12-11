@@ -141,7 +141,9 @@ backed by one API, it:
   one upstream: each upstream keeps its own state, so two of them under one name are refused;
 - answers every request under `/v1/data/<service>/` by calling the API at the rest of the path,
   paying the API's 402 with its own wallet or a payment service it uses, and returns the API's
-  answer as is. Antseed's HTTP relay (`HttpRelay` in `@antseed/provider-core`) does this for a data
+  answer as is, whole. The node takes the answer only once `handleRequest` returns it, so the
+  provider bounds its own read: an answer larger than `MAX_DATA_RESPONSE_BYTES` (`@antseed/node`)
+  is refused as too large, and nothing past one byte beyond that limit need be read. Antseed's HTTP relay (`HttpRelay` in `@antseed/provider-core`) does this for a data
   call: it calls `<baseUrl><path>` with the query and body as sent (no `pathRewrite`, alias,
   `model` or `service` handling), reads the answer whole up to the frame limit even when it is an
   event stream, returns a redirect as the answer instead of following it, sends every data call to

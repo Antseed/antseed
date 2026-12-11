@@ -325,6 +325,7 @@ export {
   shouldEmitDebugLine,
 } from './utils/debug.js';
 export { exposedResponseHeaders, isExposedDataResponseHeader, isExposedResponseHeader, isRelayedDataLocation } from './utils/response-headers.js';
+export { MAX_DATA_RESPONSE_BYTES } from './utils/data-response.js';
 export { sameNameCapabilitiesKey, sameNameServiceKey } from './seller-request-handler.js';
 export { withFileLock, type FileLockOptions } from './utils/file-lock.js';
 export {
