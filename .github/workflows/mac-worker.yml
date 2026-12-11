@@ -3,10 +3,30 @@ name: Mac app
 on:
   push:
     branches: [main]
-    paths: ['apps/mac-worker/**', 'apps/payments/web/**', '.github/workflows/mac-worker.yml']
+    paths:
+      - 'apps/mac-worker/**'
+      # Everything the bundled payments page build reads: its Vite config, package and sources, the workspace
+      # packages it imports, and the dependency and toolchain pins.
+      - 'apps/payments/**'
+      - 'packages/ui/**'
+      - 'packages/wallet-config/**'
+      - 'pnpm-lock.yaml'
+      - 'pnpm-workspace.yaml'
+      - 'package.json'
+      - '.nvmrc'
+      - '.github/workflows/mac-worker.yml'
   pull_request:
     branches: [main]
-    paths: ['apps/mac-worker/**', 'apps/payments/web/**', '.github/workflows/mac-worker.yml']
+    paths:
+      - 'apps/mac-worker/**'
+      - 'apps/payments/**'
+      - 'packages/ui/**'
+      - 'packages/wallet-config/**'
+      - 'pnpm-lock.yaml'
+      - 'pnpm-workspace.yaml'
+      - 'package.json'
+      - '.nvmrc'
+      - '.github/workflows/mac-worker.yml'
 
 permissions:
   contents: read
