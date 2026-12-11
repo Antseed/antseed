@@ -1,7 +1,7 @@
 import type { TokenProvider } from '@antseed/node';
 import type { SerializedHttpRequest, SerializedHttpResponse, SerializedHttpResponseChunk } from '@antseed/node';
 import { ANTSEED_STREAMING_RESPONSE_HEADER } from '@antseed/node';
-import { swapAuthHeader, validateRequestService } from './auth-swap.js';
+import { swapAuthHeader, validateAllowedService, validateRequestService } from './auth-swap.js';
 import Bottleneck from 'bottleneck';
 import { baseRelativeLocation, stripRelayRequestHeaders, stripRelayResponseHeaders } from './http-headers.js';
 import { pinnedUpstreamModel } from './pinned-upstream-model.js';
@@ -359,7 +359,7 @@ export class HttpRelay {
     // Validate service against pre-computed set (normalized at construction time).
     const jsonBody = new JsonBody(request);
     const validationError = dataCall
-      ? this._validateDataService(dataCall.service)
+      ? validateAllowedService(dataCall.service, this._validationServices)
       : validateRequestService(request, this._validationServices, jsonBody.read);
     if (validationError) {
       this._sendError(request.requestId, 403, validationError);
@@ -438,11 +438,6 @@ export class HttpRelay {
   }
 
   /** A data call's service against the allowed list, read from its path; null when it may go on. */
-  private _validateDataService(service: string): string | null {
-    if (this._validationServices.size === 0 || this._validationServices.has(serviceAliasKey(service))) return null;
-    return `Service "${service}" is not in the allowed list`;
-  }
-
   /** Upstreams that serve `service`, in configured order. */
   private _servingUpstreams(service: string): Array<{ upstream: ResolvedUpstream; index: number }> {
     return this._upstreams

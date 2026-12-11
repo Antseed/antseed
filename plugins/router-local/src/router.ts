@@ -41,7 +41,7 @@ export interface LocalRouterConfig {
  * is a data call.
  */
 const nodeDataServices = antseedNode as Partial<Pick<typeof antseedNode,
-  'dataServiceRoute' | 'isDataServiceProtocol' | 'dataServiceUsdPerRequest'>>;
+  'dataServiceRoute' | 'isDataServiceProtocol' | 'isDataOnlyService' | 'dataServiceUsdPerRequest'>>;
 
 function dataServiceRoute(req: SerializedHttpRequest): { service: string } | null {
   return nodeDataServices.dataServiceRoute?.(req) ?? null;
@@ -272,7 +272,7 @@ export class LocalRouter implements Router {
    */
   private _servesOnlyData(peer: PeerInfo, provider: string, service: string | null): boolean {
     const protocols = service === null ? undefined : peer.providerServiceApiProtocols?.[provider]?.services?.[service];
-    return protocols !== undefined && protocols.length > 0 && protocols.every((protocol) => isDataServiceProtocol(protocol));
+    return nodeDataServices.isDataOnlyService?.(protocols) ?? false;
   }
 
   private _effectiveReputation(p: PeerInfo): number {
