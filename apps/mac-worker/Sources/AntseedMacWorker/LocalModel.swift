@@ -397,13 +397,13 @@ actor LocalModel {
         process.standardOutput = pipe
         process.standardError = pipe
         try process.run()
-        // Recorded like the server's, so quitting mid-download stops it too.
         let pid = process.processIdentifier
-        try String(pid).write(to: directory.appendingPathComponent(Self.pidFile), atomically: true, encoding: .utf8)
         defer {
             if process.isRunning { process.terminate() }
             Self.removePIDFile(in: directory, ifItIs: pid)
         }
+        // Recorded like the server's, so quitting mid-download stops it too.
+        try String(pid).write(to: directory.appendingPathComponent(Self.pidFile), atomically: true, encoding: .utf8)
         var last = ""
         // Cancelled (another model was picked): stop the download, which ends its output.
         try await withTaskCancellationHandler {
@@ -457,6 +457,15 @@ actor LocalModel {
         // or port of its own, takes no key, and serves no process but this one.
         let listener = try Self.listeningSocket(at: socketPath)
         defer { Darwin.close(listener) }
+        // Until the engine answers, any failure or cancellation removes the socket and stops the engine
+        // this start launched; once it answers, the running model owns both (`stop`).
+        var started = false
+        defer {
+            if !started {
+                stop()
+                unlink(socketPath)
+            }
+        }
         FileManager.default.createFile(atPath: logFile.path, contents: nil, attributes: [.posixPermissions: 0o600])
         let log = try FileHandle(forWritingTo: logFile)
 
@@ -487,27 +496,22 @@ actor LocalModel {
         server = process
         try String(process.processIdentifier).write(to: directory.appendingPathComponent(Self.pidFile), atomically: true, encoding: .utf8)
         let candidate = EngineSocket(path: socketPath, enginePID: process.processIdentifier, requirement: engineRequirement)
-
-        do {
-            for _ in 0..<600 {
-                guard process.isRunning else { break }
-                var probe = candidate
-                probe.timeout = 2
-                if let reply = try? await probe.send("GET", "/v1/models") {
-                    reply.close()
-                    if reply.status == 200 {
-                        socket = candidate
-                        return
-                    }
+        for _ in 0..<600 {
+            guard process.isRunning else { break }
+            var probe = candidate
+            probe.timeout = 2
+            if let reply = try? await probe.send("GET", "/v1/models") {
+                reply.close()
+                if reply.status == 200 {
+                    socket = candidate
+                    started = true
+                    return
                 }
-                // Throws once cancelled: the engine this load started is stopped below.
-                try await Task.sleep(nanoseconds: 200_000_000)
             }
-            throw EngineError.failed("The engine did not start (see \(logFile.path))")
-        } catch {
-            stop()
-            throw error
+            // Throws once cancelled: the engine this load started is stopped on the way out.
+            try await Task.sleep(nanoseconds: 200_000_000)
         }
+        throw EngineError.failed("The engine did not start (see \(logFile.path))")
     }
 
     /// The running engine's socket, starting the engine again if it stopped: for the owner's own

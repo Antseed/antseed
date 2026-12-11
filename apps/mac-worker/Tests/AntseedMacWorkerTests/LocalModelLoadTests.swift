@@ -128,7 +128,7 @@ final class LocalModelLoadTests: XCTestCase {
         try #"""
         #!/usr/bin/perl
         use strict;
-        # Connections made before this listens again name the app as their peer, and the app hangs them up.
+        # Connections made before this accepts name the app as their peer, and the app waits for the accept.
         $SIG{PIPE} = "IGNORE";
         open(my $server, "+<&=0") or die "fd 0: $!";
         listen($server, 64) or die "listen: $!";
@@ -161,6 +161,106 @@ final class LocalModelLoadTests: XCTestCase {
         await model.stop()
         XCTAssertEqual(a.path, b.path, "one restart, one socket")
         XCTAssertNotEqual(a.enginePID, pid)
+    }
+
+    /// A model whose pinned snapshot is already in a fresh cache (HF_HUB_CACHE, set until the test ends), with
+    /// its data directory at `root/data` and an engine that writes its socket's path and its pid to
+    /// `root/started`, then runs `body` (Perl).
+    private func cachedModel(engine body: String) throws -> (root: URL, data: URL, model: LocalModel, started: URL) {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        let data = root.appendingPathComponent("data")
+        try FileManager.default.createDirectory(at: data, withIntermediateDirectories: true)
+        let modelId = "antseed-test/fake@\(String(repeating: "cd", count: 20))"
+        let hub = root.appendingPathComponent("hub")
+        let snapshot = LocalModel.snapshotDirectory(modelId, hub: hub)
+        try FileManager.default.createDirectory(at: snapshot, withIntermediateDirectories: true)
+        try Data("{}".utf8).write(to: snapshot.appendingPathComponent("config.json"))
+        try modelId.write(to: data.appendingPathComponent("engine-model"), atomically: true, encoding: .utf8)
+        setenv("HF_HUB_CACHE", hub.path, 1)
+        addTeardownBlock {
+            unsetenv("HF_HUB_CACHE")
+            try? FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: data.path)
+            try? FileManager.default.removeItem(at: root)
+        }
+        let started = root.appendingPathComponent("started")
+        let engine = root.appendingPathComponent("tensorfold")
+        try """
+        #!/usr/bin/perl
+        use strict; use Socket;
+        open(my $server, "+<&=0") or die "fd 0: $!";
+        my $path = unpack_sockaddr_un(getsockname($server));
+        open(my $out, ">", "\(started.path).tmp") or die; print $out "$path\n$$\n"; close $out;
+        rename("\(started.path).tmp", "\(started.path)");
+        \(body)
+        """.write(to: engine, atomically: true, encoding: .utf8)
+        try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: engine.path)
+        return (root, data, LocalModel(modelId: modelId, engine: engine, directory: data, engineRequirement: nil), started)
+    }
+
+    /// The socket path and pid the engine wrote, once it did.
+    private func engineStarted(_ started: URL) async throws -> (path: String, pid: pid_t) {
+        for _ in 0..<100 where !FileManager.default.fileExists(atPath: started.path) { try await Task.sleep(nanoseconds: 50_000_000) }
+        let lines = try String(contentsOf: started, encoding: .utf8).split(separator: "\n").map(String.init)
+        return (lines[0], try XCTUnwrap(pid_t(lines[1])))
+    }
+
+    private func waitUntilGone(_ pid: pid_t) async throws -> Bool {
+        for _ in 0..<50 where kill(pid, 0) == 0 { try await Task.sleep(nanoseconds: 100_000_000) }
+        return kill(pid, 0) != 0
+    }
+
+    func testAnEngineThatFailsToStartLeavesNoSocketBehind() async throws {
+        let (_, data, model, started) = try cachedModel(engine: "exit 1;")
+        do {
+            _ = try await model.load { _ in }
+            XCTFail("the engine never answers")
+        } catch {}
+        let engine = try await engineStarted(started)
+        XCTAssertFalse(FileManager.default.fileExists(atPath: engine.path), "the socket is removed")
+        XCTAssertFalse(FileManager.default.fileExists(atPath: data.appendingPathComponent("engine.pid").path))
+    }
+
+    func testACancelledEngineStartStopsTheEngineAndRemovesItsSocket() async throws {
+        let (_, data, model, started) = try cachedModel(engine: "sleep 30;")
+        let load = Task { try await model.load { _ in } }
+        let engine = try await engineStarted(started)
+        XCTAssertTrue(FileManager.default.fileExists(atPath: engine.path))
+        load.cancel()
+        do {
+            _ = try await load.value
+            XCTFail("a cancelled load must not finish")
+        } catch {}
+        XCTAssertFalse(FileManager.default.fileExists(atPath: engine.path), "the socket is removed")
+        XCTAssertFalse(FileManager.default.fileExists(atPath: data.appendingPathComponent("engine.pid").path))
+        let gone = try await waitUntilGone(engine.pid)
+        XCTAssertTrue(gone, "the engine is stopped")
+    }
+
+    func testAnEngineWhosePIDCannotBeRecordedIsStopped() async throws {
+        let (_, data, model, started) = try cachedModel(engine: "sleep 30;")
+        // The engine's log already exists; nothing else can be written there, the PID file included.
+        FileManager.default.createFile(atPath: data.appendingPathComponent("engine.log").path, contents: nil, attributes: [.posixPermissions: 0o600])
+        try FileManager.default.setAttributes([.posixPermissions: 0o500], ofItemAtPath: data.path)
+        let sockets = try engineSockets()
+        do {
+            _ = try await model.load { _ in }
+            XCTFail("expected the PID file write to fail")
+        } catch {
+            XCTAssertEqual((error as NSError).domain, NSCocoaErrorDomain, error.localizedDescription)
+        }
+        XCTAssertEqual(try engineSockets(), sockets, "the socket is removed")
+        // Stopped at once, the engine may never get as far as saying it started; if it did, it is gone.
+        try await Task.sleep(nanoseconds: 1_000_000_000)
+        if FileManager.default.fileExists(atPath: started.path) {
+            let gone = try await waitUntilGone(try await engineStarted(started).pid)
+            XCTAssertTrue(gone, "an engine no PID file records is stopped, not left running")
+        }
+    }
+
+    /// The engine sockets in this user's temporary directory, where `LocalModel.newSocketPath` puts them.
+    private func engineSockets() throws -> Set<String> {
+        let directory = URL(fileURLWithPath: try LocalModel.newSocketPath()).deletingLastPathComponent()
+        return Set(try FileManager.default.contentsOfDirectory(atPath: directory.path).filter { $0.hasPrefix("antseed-engine-") })
     }
 
     /// Agents compact their history when an error reads as a context overflow; OpenAI's wording is
