@@ -528,6 +528,23 @@ final class WorkerPaymentTests: XCTestCase {
     }
 
     @MainActor
+    func testKeepsARequestIDTakenUntilItsAnswersDeliveryIsDecided() {
+        let ledger = WorkerPaymentLedger()
+        let deliveries = AnswerDeliveries(ledger: ledger)
+        XCTAssertFalse(deliveries.awaiting("d1"))
+        XCTAssertNil(ledger.admit(channel: channel, attributed: 0))
+        deliveries.sent("d1", channel: channel, cost: 9_000)
+        // Still waiting on the pool's word: a request reusing the ID is refused (WorkerController), so that word settles this one.
+        XCTAssertTrue(deliveries.awaiting("d1"))
+        deliveries.delivered("d1", running: false)
+        XCTAssertFalse(deliveries.awaiting("d1"))
+        XCTAssertNil(ledger.admit(channel: channel, attributed: 0))
+        deliveries.sent("d2", channel: channel, cost: 9_000)
+        deliveries.cancelled("d2")
+        XCTAssertFalse(deliveries.awaiting("d2"))
+    }
+
+    @MainActor
     func testNeverOwesAnAnswerThePoolCancelsBeforeTheBuyerTookItsEnd() {
         var now = Date(timeIntervalSince1970: 1_000_000)
         let ledger = WorkerPaymentLedger(now: { now })

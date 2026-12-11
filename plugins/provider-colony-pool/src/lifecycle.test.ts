@@ -902,6 +902,26 @@ describe('worker lifecycle', () => {
     expect(upstream.bodies).toHaveLength(3);
   });
 
+  it('refuses a request ID whose earlier answer still waits on its delivery decision', async () => {
+    upstream = await startUpstream((_body, res) => answer(res));
+    start({ channelVerifier: trustedChannelVerifier(async () => ({ buyer: buyer.address, seller: SELLER, status: 1, deposit: 1_000_000n, closeRequestedAt: 0n })) });
+    await waitFor(() => fakePool.frames.some((f) => f['t'] === 'hello'));
+    fakePool.pool.deliver = false;
+    await request('d1');
+    await waitFor(() => fakePool.ended('d1'));
+    // Reused before the pool said whether the first answer reached its buyer: refused, so that word still settles the first.
+    await request('d1');
+    await waitFor(() => fakePool.errorFor('d1') !== undefined);
+    expect(fakePool.errorFor('d1')).toMatch(/Duplicate request id/);
+    expect(upstream.bodies).toHaveLength(1);
+    // Decided: the ID is free again.
+    fakePool.send({ t: 'delivered', id: 'd1' });
+    fakePool.pool.deliver = true;
+    await request('d2');
+    await waitFor(() => fakePool.ended('d2'));
+    expect(upstream.bodies).toHaveLength(2);
+  });
+
   it('never owes an answer the pool cancels before the buyer took its end, so a buyer gone mid-drain is not refused for it', async () => {
     upstream = await startUpstream((_body, res) => answer(res));
     let now = 1_000_000;

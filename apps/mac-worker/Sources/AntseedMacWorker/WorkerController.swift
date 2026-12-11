@@ -888,6 +888,8 @@ final class WorkerController: ObservableObject {
             payouts.joined(pool: poolSeller)
         case "request":
             guard let id = frame["id"] as? String else { return }
+            // An ID is taken until its answer's delivery is decided, not only while it runs.
+            if deliveries.awaiting(id) { return fail(id, "Duplicate request id") }
             // The slot is taken before any asynchronous work, so the pool can't run more at once than announced.
             if let refusal = gate.reserve(id) { return fail(id, refusal) }
             active[id] = Task {

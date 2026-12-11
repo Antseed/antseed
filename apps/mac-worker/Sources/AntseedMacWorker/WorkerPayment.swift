@@ -546,6 +546,12 @@ final class AnswerDeliveries {
         self.ledger = ledger
     }
 
+    /// Whether request `id`'s answer still waits on the pool's word: its ID stays taken until then, so a
+    /// request reusing it can't take over that word.
+    func awaiting(_ id: String) -> Bool {
+        pending[id] != nil
+    }
+
     /// Request `id`'s answer on `channel`, costing `cost`, went to the pool whole.
     func sent(_ id: String, channel: String, cost: UInt64) {
         if early.remove(id) != nil {

@@ -787,7 +787,8 @@ export class PoolWorker {
   private async serve(frame: RequestFrame, ws: WebSocket | null): Promise<void> {
     const send = (out: WorkerFrame): boolean => sendFrame(ws, out);
     const fail = (message: string): void => { send({ t: 'response-error', id: frame.id, message }); };
-    if (this.active.has(frame.id)) {
+    // Reserved until its answer's delivery is decided too: a reused ID would take over that decision.
+    if (this.active.has(frame.id) || this.undelivered.has(frame.id)) {
       fail('Duplicate request id');
       return;
     }
