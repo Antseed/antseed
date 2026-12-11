@@ -141,7 +141,11 @@ backed by one API, it:
   one upstream: each upstream keeps its own state, so two of them under one name are refused;
 - answers every request under `/v1/data/<service>/` by calling the API at the rest of the path,
   paying the API's 402 with its own wallet or a payment service it uses, and returns the API's
-  answer as is;
+  answer as is. Antseed's HTTP relay (`HttpRelay` in `@antseed/provider-core`) does this for a data
+  call: it calls `<baseUrl><path>` with the query and body as sent (no `pathRewrite`, alias,
+  `model` or `service` handling), reads the answer whole up to the frame limit even when it is an
+  event stream, and sends a call other than a `GET`, `HEAD` or `OPTIONS` once, with no retry and
+  no fallback upstream, since it may already have run;
 - may refuse a request it would not serve with `Provider.checkRequest`. A refused request opens no
   channel and costs nothing.
 
