@@ -2457,6 +2457,195 @@ describe('BuyerPaymentManager', () => {
     expect(mux.sentSpendingAuths.length).toBe(1);
   });
 
+  it('handleNeedAuth pays a data call exactly its listed price, with no token usage', async () => {
+    const sellerPeerId = fakePeerId('seller-data-exact');
+    const channelId = await manager.authorizeSpending(sellerPeerId, mux, 10_000n, TEST_PRICING);
+    const unitModel = { version: 1 as const, components: [{ unit: 'completed_requests' as const, priceUsd: 0.05 }] };
+    const captured = captureUnitBillingContext({
+      sellerPeerId,
+      provider: 'api402',
+      service: 'flights',
+      serviceApiProtocol: 'http-402',
+      request: {
+        requestId: 'req-data-exact',
+        method: 'POST',
+        path: '/v1/data/flights/search',
+        headers: { 'content-type': 'application/json' },
+        body: new TextEncoder().encode(JSON.stringify({ from: 'TLV' })),
+      },
+    });
+    manager.trackRequestBilling('req-data-exact', {
+      context: captured.context,
+      requestFacts: captured.requestFacts,
+      estimatedCostUsdc: 50_000n,
+      tokenPricing: TEST_PRICING,
+      unitModel,
+    });
+    manager.recordObservedUnitUsage('req-data-exact', { units: { completed_requests: 1 } });
+    manager.recordDeliveredResponse(sellerPeerId, 'req-data-exact', { costUsdc: 50_000n });
+    mux.sentSpendingAuths.length = 0;
+    const needAuth = (cost: bigint, outputTokens = '0') => ({
+      channelId,
+      requestId: 'req-data-exact',
+      requiredCumulativeAmount: cost.toString(),
+      currentAcceptedCumulative: '0',
+      deposit: '5000000',
+      lastRequestCost: cost.toString(),
+      inputTokens: '0',
+      outputTokens,
+      billingUsage: { version: 1 as const, units: { completed_requests: '1' } },
+    });
+
+    // $0.06 is within the 1.4x tolerance of $0.05, but a data call's price is exact.
+    await manager.handleNeedAuth(sellerPeerId, needAuth(60_000n), mux);
+    expect(mux.sentSpendingAuths.length).toBe(0);
+    // Tokens are never part of a data call's charge.
+    await manager.handleNeedAuth(sellerPeerId, needAuth(50_000n, '100'), mux);
+    expect(mux.sentSpendingAuths.length).toBe(0);
+    await manager.handleNeedAuth(sellerPeerId, needAuth(50_000n), mux);
+    expect(mux.sentSpendingAuths.length).toBe(1);
+    expect(manager.getVerifiedCost(sellerPeerId)).toBe(50_000n);
+  });
+
+  it('handleNeedAuth refuses a data call reporting any token field other than zero, whatever they sum to', async () => {
+    const sellerPeerId = fakePeerId('seller-data-tokens');
+    const channelId = await manager.authorizeSpending(sellerPeerId, mux, 10_000n, TEST_PRICING);
+    const unitModel = { version: 1 as const, components: [{ unit: 'completed_requests' as const, priceUsd: 0.05 }] };
+    const zeroPricing = { inputUsdPerMillion: 0, outputUsdPerMillion: 0 };
+    const track = (requestId: string) => {
+      const captured = captureUnitBillingContext({
+        sellerPeerId, provider: 'api402', service: 'flights', serviceApiProtocol: 'http-402',
+        request: { requestId, method: 'GET', path: '/v1/data/flights/search', headers: {}, body: new Uint8Array() },
+      });
+      // Free tokens: a token field cannot show up in a token cost.
+      manager.trackRequestBilling(requestId, { context: captured.context, requestFacts: captured.requestFacts, estimatedCostUsdc: 50_000n, tokenPricing: zeroPricing, unitModel });
+      manager.recordObservedUnitUsage(requestId, { units: { completed_requests: 1 } });
+      manager.recordDeliveredResponse(sellerPeerId, requestId, { costUsdc: 50_000n });
+    };
+    const needAuth = (requestId: string, tokens: Record<string, string>) => ({
+      channelId, requestId, requiredCumulativeAmount: '50000', currentAcceptedCumulative: '0', deposit: '5000000',
+      lastRequestCost: '50000', inputTokens: '0', outputTokens: '0', ...tokens,
+      billingUsage: { version: 1 as const, units: { completed_requests: '1' } },
+    });
+    mux.sentSpendingAuths.length = 0;
+    for (const [requestId, tokens] of [
+      ['req-data-cancel', { inputTokens: '5', outputTokens: '-5' }],
+      ['req-data-fresh', { freshInputTokens: '7' }],
+      ['req-data-cached', { cachedInputTokens: '3', inputTokens: '-3' }],
+    ] as const) {
+      track(requestId);
+      await manager.handleNeedAuth(sellerPeerId, needAuth(requestId, tokens), mux);
+      expect(mux.sentSpendingAuths.length, requestId).toBe(0);
+    }
+    track('req-data-clean');
+    await manager.handleNeedAuth(sellerPeerId, needAuth('req-data-clean', {}), mux);
+    expect(mux.sentSpendingAuths.length).toBe(1);
+  });
+
+  it('handleNeedAuth refuses token fields on a data call without a billingUsage report as well, a bare cost or none', async () => {
+    const sellerPeerId = fakePeerId('seller-data-tokens-bare');
+    const channelId = await manager.authorizeSpending(sellerPeerId, mux, 10_000n, TEST_PRICING);
+    const unitModel = { version: 1 as const, components: [{ unit: 'completed_requests' as const, priceUsd: 0.05 }] };
+    const track = (requestId: string) => {
+      const captured = captureUnitBillingContext({
+        sellerPeerId, provider: 'api402', service: 'flights', serviceApiProtocol: 'http-402',
+        request: { requestId, method: 'GET', path: '/v1/data/flights/search', headers: {}, body: new Uint8Array() },
+      });
+      manager.trackRequestBilling(requestId, { context: captured.context, requestFacts: captured.requestFacts, estimatedCostUsdc: 50_000n, tokenPricing: { inputUsdPerMillion: 0, outputUsdPerMillion: 0 }, unitModel });
+    };
+    // A free answer (an error) has no ledger entry and no cost; its frame still carries token fields into the signed usage.
+    const needAuth = (requestId: string, fields: Record<string, string>) => ({
+      channelId, requestId, requiredCumulativeAmount: '1', currentAcceptedCumulative: '0', deposit: '5000000',
+      inputTokens: '0', outputTokens: '0', ...fields,
+    });
+    mux.sentSpendingAuths.length = 0;
+    for (const [requestId, fields] of [
+      ['req-bare-zero', { lastRequestCost: '0', inputTokens: '5' }],
+      ['req-bare-none', { outputTokens: '9' }],
+      ['req-bare-fresh', { lastRequestCost: '0', freshInputTokens: '7' }],
+    ] as const) {
+      track(requestId);
+      await manager.handleNeedAuth(sellerPeerId, needAuth(requestId, fields), mux);
+      expect(mux.sentSpendingAuths.length, requestId).toBe(0);
+    }
+    track('req-bare-clean');
+    await manager.handleNeedAuth(sellerPeerId, needAuth('req-bare-clean', { lastRequestCost: '0' }), mux);
+    expect(mux.sentSpendingAuths.length).toBe(1);
+  });
+
+  it('keeps a data call billed per request when its session ends while the call is in flight', async () => {
+    const sellerPeerId = fakePeerId('seller-data-rollover');
+    const original = await manager.authorizeSpending(sellerPeerId, mux, 10_000n, TEST_PRICING);
+    const unitModel = { version: 1 as const, components: [{ unit: 'completed_requests' as const, priceUsd: 0.05 }] };
+    const track = (requestId: string, serviceApiProtocol: string, path: string) => {
+      const captured = captureUnitBillingContext({
+        sellerPeerId, provider: 'api402', service: 'flights', serviceApiProtocol,
+        request: { requestId, method: 'GET', path, headers: {}, body: new Uint8Array() },
+      });
+      manager.trackRequestBilling(requestId, { context: captured.context, requestFacts: captured.requestFacts, estimatedCostUsdc: 50_000n, tokenPricing: TEST_PRICING, unitModel });
+    };
+    track('req-data-inflight', 'http-402', '/v1/data/flights/search');
+    track('req-chat-inflight', 'openai-chat-completions', '/v1/chat/completions');
+
+    // The exhausted channel is retired while both calls are in flight.
+    manager.retireSession(sellerPeerId, CHANNEL_STATUS.SETTLED);
+    expect(manager.getActiveSession(sellerPeerId)).toBeNull();
+
+    expect(manager.getRequestBilling('req-data-inflight')?.requestFacts?.kind).toBe('data');
+    expect(manager.getRequestBilling('req-chat-inflight')).toBeUndefined();
+
+    // The data answer then lands on the channel that replaced it: still one exact price and no tokens.
+    const channelId = await manager.authorizeSpending(sellerPeerId, mux, 10_000n, TEST_PRICING);
+    expect(channelId).not.toBe(original);
+    expect(manager.getActiveSession(sellerPeerId)?.sessionId).toBe(channelId);
+    manager.recordObservedUnitUsage('req-data-inflight', { units: { completed_requests: 1 } });
+    manager.recordDeliveredResponse(sellerPeerId, 'req-data-inflight', { costUsdc: 50_000n });
+    mux.sentSpendingAuths.length = 0;
+    const needAuth = (cost: bigint, outputTokens = '0') => ({
+      channelId, requestId: 'req-data-inflight', requiredCumulativeAmount: cost.toString(), currentAcceptedCumulative: '0',
+      deposit: '5000000', lastRequestCost: cost.toString(), inputTokens: '0', outputTokens,
+      billingUsage: { version: 1 as const, units: { completed_requests: '1' } },
+    });
+    await manager.handleNeedAuth(sellerPeerId, needAuth(50_000n, '100'), mux);
+    await manager.handleNeedAuth(sellerPeerId, needAuth(60_000n), mux);
+    expect(mux.sentSpendingAuths.length).toBe(0);
+    await manager.handleNeedAuth(sellerPeerId, needAuth(50_000n), mux);
+    expect(mux.sentSpendingAuths.length).toBe(1);
+  });
+
+  it("keeps a data call's billing past the other requests' lifetime and cap, until its own run out", () => {
+    const sellerPeerId = fakePeerId('seller-data-ttl');
+    const unitModel = { version: 1 as const, components: [{ unit: 'completed_requests' as const, priceUsd: 0.05 }] };
+    const track = (requestId: string, data: boolean) => {
+      const captured = captureUnitBillingContext({
+        sellerPeerId, provider: 'api402', service: 'flights', serviceApiProtocol: data ? 'http-402' : 'openai-chat-completions',
+        request: { requestId, method: 'GET', path: data ? '/v1/data/flights/search' : '/v1/chat/completions', headers: {}, body: new Uint8Array() },
+      });
+      manager.trackRequestBilling(requestId, { context: captured.context, requestFacts: captured.requestFacts, estimatedCostUsdc: 50_000n, tokenPricing: TEST_PRICING, unitModel });
+    };
+    let now = 1_800_000_000_000;
+    const clock = vi.spyOn(Date, 'now').mockImplementation(() => now);
+    try {
+      track('req-slow-data', true);
+      track('req-slow-chat', false);
+      // Six minutes on, a new request sweeps the cache: the chat call's entry has expired, the data call's has not.
+      now += 6 * 60_000;
+      track('req-later', false);
+      expect(manager.getRequestBilling('req-slow-chat')).toBeUndefined();
+      expect(manager.getRequestBilling('req-slow-data')?.requestFacts?.kind).toBe('data');
+      // Hundreds of other requests in flight never evict it.
+      for (let i = 0; i < 600; i += 1) track(`req-busy-${i}`, false);
+      expect(manager.getRequestBilling('req-busy-0')).toBeUndefined();
+      expect(manager.getRequestBilling('req-slow-data')).toBeDefined();
+      // A data call's entry expires on its own clock.
+      now += 60 * 60_000;
+      track('req-last', false);
+      expect(manager.getRequestBilling('req-slow-data')).toBeUndefined();
+    } finally {
+      clock.mockRestore();
+    }
+  });
+
   it('handleNeedAuth rejects image billingUsage claiming more images than the buyer observed', async () => {
     const sellerPeerId = fakePeerId('seller-image-observed');
     const channelId = await manager.authorizeSpending(

@@ -1,4 +1,5 @@
-import { computeCostUsdc, isExposedResponseHeader, usageForBilling, type PeerInfo, type SerializedHttpRequest, type SerializedHttpResponse } from '@antseed/node'
+import { computeCostUsdc, usdToMicroUsdc, isExposedDataResponseHeader, listedUsdPrice, isExposedResponseHeader, isRelayedDataLocation, usageForBilling, type PeerInfo, type SerializedHttpRequest, type SerializedHttpResponse } from '@antseed/node'
+import { DATA_SERVICE_PATH_PREFIX, dataServiceDelivered, dataServiceRoute } from '@antseed/api-adapter'
 import { ROUTE_SELECTION_HEADER } from './route-selection.js'
 import { pickProviderForPeer } from './routing.js'
 import { extractRequestedService } from './request-utils.js'
@@ -111,6 +112,14 @@ function resolvePeerPricing(peer: PeerInfo, provider: string, service: string | 
   }
 }
 
+/** A data service's listed price per call: zero when its billing has no price, null when it has none at all. */
+function dataPricePerCall(peer: PeerInfo, provider: string, service: string | null): number | null {
+  if (!service) return null
+  const model = peer.providerServiceUnitBillingModels?.[provider]?.services?.[service]?.['http-402']
+  if (!model) return null
+  return listedUsdPrice(model.components[0]?.priceUsd ?? 0)
+}
+
 /**
  * The usage and cost of a seller's response, as the buyer signs for it: `response` is the seller's
  * own answer, before it is translated for the client, since that is what the charge is computed on.
@@ -123,8 +132,11 @@ export function computeResponseTelemetry(
   const provider = pickProviderForPeer(selectedPeer, request)
   const service = extractRequestedService(request)
   const pricing = resolvePeerPricing(selectedPeer, provider, service)
-  // The seller bills the same figure from the same bytes.
-  const { usage: billed, estimated } = usageForBilling(request.body, response)
+  const dataCall = dataServiceRoute(request) !== null
+  // The seller bills the same figure from the same bytes. A data call bills no tokens.
+  const { usage: billed, estimated } = dataCall
+    ? { usage: { inputTokens: 0, freshInputTokens: 0, cachedInputTokens: 0, outputTokens: 0 }, estimated: false }
+    : usageForBilling(request.body, response)
   const totalTokens = billed.inputTokens + billed.outputTokens
   const usage: TokenUsageSummary = { ...billed, totalTokens, source: estimated || totalTokens === 0 ? 'estimated' : 'usage' }
 
@@ -132,6 +144,11 @@ export function computeResponseTelemetry(
   if (response.statusCode >= 400 || coveredByFreeAllowance(response.headers)) {
     // Nothing is signed for an error reply, nor charged for one the seller's free allowance covered.
     estimatedCostUsd = 0
+  } else if (dataCall) {
+    // A data call costs its price per call when the API delivered an answer, rounded to USDC base
+    // units as it is billed.
+    const price = dataPricePerCall(selectedPeer, provider, service)
+    if (price !== null) estimatedCostUsd = dataServiceDelivered(response) ? Number(usdToMicroUsdc(price)) / 1_000_000 : 0
   } else if (
     pricing.inputUsdPerMillion !== null &&
     pricing.outputUsdPerMillion !== null &&
@@ -183,9 +200,47 @@ const BUYER_ROUTING_HEADERS = new Set([ROUTER_PEER_ID_HEADER, ROUTER_SERVICE_HEA
  * dropped here too, so sellers on older versions that still pass it on are
  * covered (`isExposedResponseHeader` is the same rule a seller applies).
  */
-export function withoutRouterHeaders(headers: Record<string, string>): Record<string, string> {
-  return Object.fromEntries(Object.entries(headers).filter(([name]) =>
-    isExposedResponseHeader(name) && !BUYER_ROUTING_HEADERS.has(name.toLowerCase())))
+export function withoutRouterHeaders(headers: Record<string, string>, dataCall = false): Record<string, string> {
+  // A data answer also keeps its encoding and range: the API's own representation (`isExposedDataResponseHeader`),
+  // and a Location once it is a path through this proxy (`withDataLocation`).
+  const exposed = dataCall ? isExposedDataResponseHeader : isExposedResponseHeader
+  return Object.fromEntries(Object.entries(headers).filter(([name, value]) =>
+    dataCall && name.toLowerCase() === 'location'
+      ? value.startsWith(DATA_SERVICE_PATH_PREFIX)
+      : exposed(name) && !BUYER_ROUTING_HEADERS.has(name.toLowerCase())))
+}
+
+/**
+ * A data call's service, and the seller its Location may lead back to: the peer that answered, when
+ * nothing else could choose the upstream that answers a call to that URL (see `withDataLocation`), else null.
+ */
+export type DataLocationRoute = { service: string; peerId: string | null }
+
+/**
+ * The path through this proxy that a data answer's Location names. A seller relays it relative to
+ * the API's base URL; it becomes `/v1/data/<peerId>@<service><location>`, pinned to the seller that
+ * answered. Following it is a new call, billed on its own.
+ */
+export function dataServiceLocation(service: string, location: string, peerId: string): string {
+  return `${DATA_SERVICE_PATH_PREFIX}${peerId}@${encodeURIComponent(service)}${location}`
+}
+
+/**
+ * `headers` with the upstream answer's Location as `dataServiceLocation` makes it. A Location is
+ * returned only when it leads back to the same seller and provider: none when the route names no
+ * seller to pin, or the seller's is not a base-relative path.
+ */
+function withDataLocation(
+  headers: Record<string, string>,
+  upstreamHeaders: Record<string, string>,
+  route: DataLocationRoute,
+): Record<string, string> {
+  const out = Object.fromEntries(Object.entries(headers).filter(([name]) => name.toLowerCase() !== 'location'))
+  const location = Object.entries(upstreamHeaders).find(([name]) => name.toLowerCase() === 'location')?.[1]
+  if (route.peerId !== null && location !== undefined && isRelayedDataLocation(location)) {
+    out['location'] = dataServiceLocation(route.service, location, route.peerId)
+  }
+  return out
 }
 
 export function attachAntseedTelemetryHeaders(
@@ -194,8 +249,14 @@ export function attachAntseedTelemetryHeaders(
   telemetry: ResponseTelemetry,
   requestId: string,
   latencyMs: number,
+  /**
+   * A data call's service and the seller its answer's Location may lead back to; null for any
+   * other call. A data answer keeps the API's headers a data answer may carry.
+   */
+  dataRoute: DataLocationRoute | null = null,
 ): Record<string, string> {
-  const headers: Record<string, string> = withoutRouterHeaders(upstreamHeaders)
+  const kept = withoutRouterHeaders(upstreamHeaders, dataRoute !== null)
+  const headers: Record<string, string> = dataRoute ? withDataLocation(kept, upstreamHeaders, dataRoute) : kept
   headers['x-antseed-request-id'] = requestId
   headers['x-antseed-latency-ms'] = String(Math.max(0, Math.floor(latencyMs)))
   setPeerIdentityHeaders(headers, selectedPeer)

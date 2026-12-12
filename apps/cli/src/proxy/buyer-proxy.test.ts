@@ -10,6 +10,8 @@ import { invokeProxy, makeProxyRequest, makeProxyResponse, repeatSseFrameBeyondI
 import test, { type TestContext } from 'node:test'
 import localPlugin from '@antseed/router-local'
 import type { ModelRoutingClientApi } from '@antseed/router-core'
+import { dataServiceRoute } from '@antseed/api-adapter'
+import { withoutRouterHeaders } from './telemetry.js'
 import { ResourceRoutes } from './resource-routes.js'
 import {
   ANTSEED_BUYER_FAULT_ERROR_CODE,
@@ -19,6 +21,7 @@ import {
   adaptPeerFaultErrorResponse,
   buyerFault,
   computeTrustScore,
+  modelRouteTotalPrice,
   requestBodyService,
   type ModelRoutingPreferences,
   type RouteSelectionContext,
@@ -48,6 +51,7 @@ import {
   parsePeerPinnedService,
   parsePersistedPeers,
   rewritePeerPinnedServiceInBody,
+  requestShape,
   sanitizePeerBuyerFaultMarker,
   selectCandidatePeersForRouting,
   substituteRoutedModelAlias,
@@ -3533,6 +3537,955 @@ test('POST /v1/systemone routes only to peers advertising typesafe-systemone', a
 
   assert.equal(res.statusCode, 200)
   assert.deepEqual(attempts, [decision.peerId])
+})
+
+/** A seller of the `flights` data service at half a cent a call. */
+function makeDataPeer(seed: string, reputation = 80): PeerInfo {
+  const peer = makePeer(seed, ['api402'])
+  peer.reputationScore = reputation
+  peer.providerServiceApiProtocols = { api402: { services: { flights: ['http-402'] } } }
+  peer.providerServiceUnitBillingModels = {
+    api402: { services: { flights: { 'http-402': { version: 1, components: [{ unit: 'completed_requests', priceUsd: 0.005 }] } } } },
+  }
+  return peer
+}
+
+test('a data request routes only to peers advertising http-402, with its path and body unchanged', async () => {
+  const chatOnly = makePeer('a', ['openai'])
+  chatOnly.reputationScore = 95
+  chatOnly.providerServiceApiProtocols = { openai: { services: { flights: ['openai-chat-completions'] } } }
+  const data = makeDataPeer('b')
+  const proxy = makeBuyerProxyWithPeers([chatOnly, data], [chatOnly, data], permissiveRouter())
+  const sent: Array<{ peerId: string; method: string; path: string; body: string }> = []
+  ;(proxy as any)._node.sendRequest = async (peer: PeerInfo, request: { requestId: string; method: string; path: string; body: Uint8Array }) => {
+    sent.push({ peerId: peer.peerId, method: request.method, path: request.path, body: Buffer.from(request.body).toString() })
+    return { requestId: request.requestId, statusCode: 200, headers: { 'content-type': 'application/json' }, body: Buffer.from(JSON.stringify({ flights: [] })) }
+  }
+
+  // The body is the operation's own: `model` and `service` fields in it name nothing on Antseed.
+  const body = { from: 'TLV', to: 'LIS', model: 'economy', service: 'direct' }
+  const res = await invokeProxy(proxy, makeProxyRequest({ path: '/v1/data/flights/search?limit=5', body }))
+
+  assert.equal(res.statusCode, 200)
+  assert.deepEqual(sent.map((entry) => entry.peerId), [data.peerId])
+  assert.equal(sent[0]!.path, '/v1/data/flights/search?limit=5')
+  assert.deepEqual(JSON.parse(sent[0]!.body), body)
+})
+
+test('a data request never goes through a router: under a default router, on a system-routed connection, named like the alias or pinned to a routing service', async () => {
+  const data = makeDataPeer('b')
+  const priced = { 'http-402': { version: 1 as const, components: [{ unit: 'completed_requests' as const, priceUsd: 0.005 }] } }
+  // A data service may be called `antseed`, the routing alias: for data it is only a name.
+  data.providerServiceApiProtocols = { api402: { services: { flights: ['http-402'], antseed: ['http-402'] } } }
+  data.providerServiceUnitBillingModels = { api402: { services: { flights: priced, antseed: priced } } }
+  const routingPeer = makePeer('d', ['alpha'])
+  routingPeer.metadata = {
+    peerId: routingPeer.peerId, version: 12, timestamp: Date.now(), signature: '', region: 'test',
+    providers: [{ provider: 'alpha', services: ['alpha-route'], maxConcurrency: 1, currentLoad: 0,
+      defaultPricing: { inputUsdPerMillion: 0, outputUsdPerMillion: 0 },
+      serviceApiProtocols: { 'alpha-route': ['irp-suggest'] },
+      serviceUnitBillingModels: { 'alpha-route': { 'irp-suggest': { version: 1, components: [{ unit: 'completed_requests', priceUsd: 0.001 }] } } },
+    }],
+  } as PeerInfo['metadata']
+  let rankings = 0
+  const client: ModelRoutingClientApi = {
+    listModels: listModelsWith(),
+    async selectRoute() { rankings += 1; return [] },
+  }
+  const proxy = makeBuyerProxyWithPeers([data, routingPeer], [data, routingPeer], permissiveRouter(), undefined, undefined, client)
+  setRouter(proxy, { kind: 'router', service: { peerId: routingPeer.peerId, provider: 'alpha', serviceId: 'alpha-route' } })
+  const sent: Array<{ peerId: string; path: string }> = []
+  ;(proxy as any)._node.sendRequest = async (peer: PeerInfo, request: { requestId: string; path: string }) => {
+    sent.push({ peerId: peer.peerId, path: request.path })
+    return { requestId: request.requestId, statusCode: 200, headers: { 'content-type': 'application/json' }, body: Buffer.from('{"flights":[]}') }
+  }
+
+  for (const [path, headers] of [
+    ['/v1/data/flights/search', {}],
+    ['/v1/data/flights/search', { 'x-antseed-system-routed': '1' }],
+    ['/v1/data/antseed/search', {}],
+  ] as const) {
+    const res = await invokeProxy(proxy, makeProxyRequest({ path, headers, body: { from: 'TLV' } }))
+    assert.equal(res.statusCode, 200, path)
+  }
+  // A data call pinned to a routing service is a data call to a seller that serves no such data.
+  const pinned = await invokeProxy(proxy, makeProxyRequest({ path: `/v1/data/${routingPeer.peerId}@alpha-route/search`, body: { from: 'TLV' } }))
+  assert.notEqual(pinned.statusCode, 200)
+  // A default model that pins the routing service is what the alias stands for in a chat, never in a data path.
+  setDefaultModel(proxy, `${routingPeer.peerId}@alpha-route`)
+  assert.equal((await invokeProxy(proxy, makeProxyRequest({ path: '/v1/data/antseed/search', body: { from: 'TLV' } }))).statusCode, 200)
+
+  assert.equal(rankings, 0)
+  assert.deepEqual(sent, [
+    { peerId: data.peerId, path: '/v1/data/flights/search' },
+    { peerId: data.peerId, path: '/v1/data/flights/search' },
+    { peerId: data.peerId, path: '/v1/data/antseed/search' },
+    { peerId: data.peerId, path: '/v1/data/antseed/search' },
+  ])
+})
+
+test("debug logs show a data call's method, status, timing and sizes, never its path, query, body or the API's error text", async (t) => {
+  // Whatever the runner inherited: debug on, content-free mode off, no log filter.
+  for (const [name, value] of [['ANTSEED_DEBUG', '1'], ['ANTSEED_CONTENT_FREE_LOGS', ''], ['ANTSEED_LOG_FILTER', ''], ['ANTSEED_DEBUG_FILTER', '']] as const) {
+    const previous = process.env[name]
+    process.env[name] = value
+    t.after(() => { if (previous === undefined) delete process.env[name]; else process.env[name] = previous })
+  }
+  const lines: string[] = []
+  t.mock.method(console, 'log', (...args: unknown[]) => { lines.push(args.map(String).join(' ')) })
+  const data = makeDataPeer('b')
+  const proxy = makeBuyerProxyWithPeers([data], [data], permissiveRouter())
+  ;(proxy as any)._node.sendRequest = async (_peer: PeerInfo, request: { requestId: string }) => ({
+    requestId: request.requestId,
+    statusCode: 404,
+    headers: { 'content-type': 'application/json', 'x-antseed-data-response': 'provider' },
+    body: Buffer.from(JSON.stringify({ error: { message: 'no booking SENTINEL_ERROR' } })),
+  })
+
+  const get = await invokeProxy(proxy, makeProxyRequest({ method: 'GET', path: '/v1/data/flights/bookings/SENTINEL_PATH?passport=SENTINEL_QUERY' }))
+  const post = await invokeProxy(proxy, makeProxyRequest({ path: '/v1/data/flights/search', body: { messages: ['SENTINEL_BODY'], SENTINEL_KEY: 1 } }))
+
+  assert.equal(get.statusCode, 404)
+  assert.equal(post.statusCode, 404)
+  // Logging was on: the call's method and outcome are there, with the service it went to.
+  assert.ok(lines.some((line) => line.includes('GET /v1/data/flights/')), lines.join('\n'))
+  assert.ok(lines.some((line) => /Response: 404 \(\d+ms, \d+ bytes\)/.test(line)), lines.join('\n'))
+  assert.ok(lines.some((line) => line.includes('Outbound request shape: method=POST')), lines.join('\n'))
+  assert.deepEqual(lines.filter((line) => line.includes('SENTINEL')), [])
+})
+
+test('a data request reads a `<peerId>@<service>` pin from its path and sends the bare service', async () => {
+  const cheaper = makeDataPeer('a', 95)
+  const pinned = makeDataPeer('b', 10)
+  const proxy = makeBuyerProxyWithPeers([cheaper, pinned], [cheaper, pinned], permissiveRouter())
+  const sent: Array<{ peerId: string; path: string }> = []
+  ;(proxy as any)._node.sendRequest = async (peer: PeerInfo, request: { requestId: string; path: string }) => {
+    sent.push({ peerId: peer.peerId, path: request.path })
+    return { requestId: request.requestId, statusCode: 200, headers: { 'content-type': 'application/json' }, body: Buffer.from('{"flights":[]}') }
+  }
+
+  const res = await invokeProxy(proxy, makeProxyRequest({ path: `/v1/data/${pinned.peerId}@flights/search`, body: { from: 'TLV' } }))
+
+  assert.equal(res.statusCode, 200)
+  assert.deepEqual(sent, [{ peerId: pinned.peerId, path: '/v1/data/flights/search' }])
+})
+
+test('a data request goes to the service it names, never to one whose name is an alias of it', async () => {
+  // `flights-latest` reads as an alias of `flights` for models; for data they are two APIs, and the alias is cheaper.
+  const peer = makeDataPeer('a')
+  peer.providerServiceApiProtocols = { api402: { services: { flights: ['http-402'], 'flights-latest': ['http-402'], Flights: ['http-402'] } } }
+  peer.providerServiceUnitBillingModels = { api402: { services: {
+    flights: { 'http-402': { version: 1, components: [{ unit: 'completed_requests', priceUsd: 0.005 }] } },
+    'flights-latest': { 'http-402': { version: 1, components: [{ unit: 'completed_requests', priceUsd: 0.001 }] } },
+    Flights: { 'http-402': { version: 1, components: [{ unit: 'completed_requests', priceUsd: 0.001 }] } },
+  } } }
+  const proxy = makeBuyerProxyWithPeers([peer], [peer], permissiveRouter())
+  const sent: string[] = []
+  ;(proxy as any)._node.sendRequest = async (_peer: PeerInfo, request: { requestId: string; path: string }) => {
+    sent.push(request.path)
+    return { requestId: request.requestId, statusCode: 200, headers: { 'content-type': 'application/json' }, body: Buffer.from('{"flights":[]}') }
+  }
+
+  for (const path of ['/v1/data/flights/search', `/v1/data/${peer.peerId}@flights/search`]) {
+    assert.equal((await invokeProxy(proxy, makeProxyRequest({ path, body: { from: 'TLV' } }))).statusCode, 200)
+  }
+  assert.deepEqual(sent, ['/v1/data/flights/search', '/v1/data/flights/search'])
+})
+
+test("a data request's pin comes from its path, never from a `<peerId>@<service>` in its body", async () => {
+  const bodyNamed = makeDataPeer('a', 95)
+  const pinned = makeDataPeer('b', 10)
+  const proxy = makeBuyerProxyWithPeers([bodyNamed, pinned], [bodyNamed, pinned], permissiveRouter())
+  const sent: Array<{ peerId: string; path: string; body: string }> = []
+  ;(proxy as any)._node.sendRequest = async (peer: PeerInfo, request: { requestId: string; path: string; body: Uint8Array }) => {
+    sent.push({ peerId: peer.peerId, path: request.path, body: Buffer.from(request.body).toString() })
+    return { requestId: request.requestId, statusCode: 200, headers: { 'content-type': 'application/json' }, body: Buffer.from('{"flights":[]}') }
+  }
+
+  const raw = JSON.stringify({ model: `${bodyNamed.peerId}@flights`, from: 'TLV' })
+  const viaPath = await invokeProxy(proxy, makeProxyRequest({ path: `/v1/data/${pinned.peerId}@flights/search`, rawBody: raw }))
+  // With no pin in its path, the body's `<peerId>@<service>` still pins nothing.
+  const unpinned = await invokeProxy(proxy, makeProxyRequest({ path: '/v1/data/flights/search', rawBody: raw, headers: { 'x-antseed-pin-peer': pinned.peerId } }))
+
+  assert.equal(viaPath.statusCode, 200)
+  assert.equal(unpinned.statusCode, 200)
+  assert.deepEqual(sent, [
+    { peerId: pinned.peerId, path: '/v1/data/flights/search', body: raw },
+    { peerId: pinned.peerId, path: '/v1/data/flights/search', body: raw },
+  ])
+})
+
+test('a data request honours the x-antseed-pin-peer header and never forwards it', async () => {
+  const preferred = makeDataPeer('a', 95)
+  const pinned = makeDataPeer('b', 10)
+  const proxy = makeBuyerProxyWithPeers([preferred, pinned], [preferred, pinned], permissiveRouter())
+  const sent: Array<{ peerId: string; path: string; pinHeader: string | undefined }> = []
+  ;(proxy as any)._node.sendRequest = async (peer: PeerInfo, request: { requestId: string; path: string; headers: Record<string, string> }) => {
+    sent.push({ peerId: peer.peerId, path: request.path, pinHeader: request.headers['x-antseed-pin-peer'] })
+    return { requestId: request.requestId, statusCode: 200, headers: { 'content-type': 'application/json' }, body: Buffer.from('{"flights":[]}') }
+  }
+
+  const res = await invokeProxy(proxy, makeProxyRequest({ path: '/v1/data/flights/search', body: { from: 'TLV' }, headers: { 'x-antseed-pin-peer': pinned.peerId } }))
+
+  assert.equal(res.statusCode, 200)
+  assert.deepEqual(sent, [{ peerId: pinned.peerId, path: '/v1/data/flights/search', pinHeader: undefined }])
+})
+
+test('a GET of a data service root or of a document path goes to the seller as a call, unchanged', async () => {
+  const data = makeDataPeer('b')
+  const proxy = makeBuyerProxyWithPeers([data], [data], permissiveRouter())
+  const sent: Array<{ method: string; path: string }> = []
+  ;(proxy as any)._node.sendRequest = async (_peer: PeerInfo, request: { requestId: string; method: string; path: string }) => {
+    sent.push({ method: request.method, path: request.path })
+    return { requestId: request.requestId, statusCode: 200, headers: { 'content-type': 'application/json' }, body: Buffer.from('{"rows":[]}') }
+  }
+
+  for (const path of ['/v1/data/flights', '/v1/data/flights/openapi.json']) {
+    const res = await invokeProxy(proxy, makeProxyRequest({ method: 'GET', path, rawBody: '' }))
+    assert.equal(res.statusCode, 200)
+  }
+  assert.deepEqual(sent, [{ method: 'GET', path: '/v1/data/flights' }, { method: 'GET', path: '/v1/data/flights/openapi.json' }])
+})
+
+test('a data request body is passed on byte for byte, whatever its `model`, `service` or content type', async () => {
+  const data = makeDataPeer('b')
+  const proxy = makeBuyerProxyWithPeers([data], [data], permissiveRouter())
+  const sent: Array<{ body: Buffer; contentType: string | undefined }> = []
+  ;(proxy as any)._node.sendRequest = async (_peer: PeerInfo, request: { requestId: string; headers: Record<string, string>; body: Uint8Array }) => {
+    sent.push({ body: Buffer.from(request.body), contentType: request.headers['content-type'] })
+    return { requestId: request.requestId, statusCode: 200, headers: { 'content-type': 'application/json' }, body: Buffer.from('{"flights":[]}') }
+  }
+
+  // `antseed` is the routed-model alias on inference requests. In a data call it is the operation's own value.
+  const aliasBody = '{ "model" : "antseed", "service":"ANTSEED",\n  "from": "TLV" }'
+  const alias = await invokeProxy(proxy, makeProxyRequest({ path: '/v1/data/flights/search', rawBody: aliasBody }))
+  const form = 'from=TLV&to=LIS&model=antseed'
+  const formRes = await invokeProxy(proxy, makeProxyRequest({
+    path: '/v1/data/flights/search',
+    rawBody: form,
+    headers: { 'content-type': 'application/x-www-form-urlencoded' },
+  }))
+
+  assert.equal(alias.statusCode, 200)
+  assert.equal(formRes.statusCode, 200)
+  assert.deepEqual(sent.map((entry) => entry.body.toString()), [aliasBody, form])
+  assert.equal(sent[1]!.contentType, 'application/x-www-form-urlencoded')
+})
+
+test('a data operation whose path ends like a chat path keeps its `routing` field and is no conversation', async () => {
+  const data = makeDataPeer('b')
+  const proxy = makeBuyerProxyWithPeers([data], [data], permissiveRouter())
+  const sent: Array<{ path: string; body: Buffer; headers: Record<string, string> }> = []
+  ;(proxy as any)._node.sendRequest = async (_peer: PeerInfo, request: { requestId: string; path: string; headers: Record<string, string>; body: Uint8Array }) => {
+    sent.push({ path: request.path, body: Buffer.from(request.body), headers: request.headers })
+    return { requestId: request.requestId, statusCode: 200, headers: { 'content-type': 'application/json' }, body: Buffer.from('{"sent":true}') }
+  }
+
+  // `routing`, `model`, `service` and `messages` are the provider's own fields here, not Antseed's.
+  const raw = '{"routing":{"carrier":"LY"},  "model":"economy","service":"direct",\n"messages":[{"role":"user","content":"hi"}]}'
+  // The conversation store is shared with the other tests in this file, so compare before and after.
+  const conversationsBefore = (proxy as any)._conversations.list().length
+  const res = await invokeProxy(proxy, makeProxyRequest({ path: '/v1/data/flights/messages', rawBody: raw }))
+
+  assert.equal(res.statusCode, 200)
+  assert.equal(sent.length, 1)
+  assert.equal(sent[0]!.path, '/v1/data/flights/messages')
+  assert.equal(sent[0]!.body.toString(), raw)
+  // Not read as a chat: no conversation session key is added and none is stored.
+  assert.equal(sent[0]!.headers['session_id'], undefined)
+  assert.equal((proxy as any)._conversations.list().length, conversationsBefore)
+
+  // Nor is a data path ending in count_tokens answered locally: the seller runs it.
+  const counted = await invokeProxy(proxy, makeProxyRequest({ path: '/v1/data/flights/messages/count_tokens', rawBody: raw }))
+  assert.equal(counted.statusCode, 200)
+  assert.equal(counted.body, '{"sent":true}')
+  assert.equal(sent.length, 2)
+  assert.equal(sent[1]!.path, '/v1/data/flights/messages/count_tokens')
+})
+
+test('a data request with `stream: true` in its body is sent as one buffered request', async () => {
+  const data = makeDataPeer('b')
+  const proxy = makeBuyerProxyWithPeers([data], [data], permissiveRouter())
+  let buffered = 0
+  ;(proxy as any)._node.sendRequest = async (_peer: PeerInfo, request: { requestId: string }) => {
+    buffered += 1
+    return { requestId: request.requestId, statusCode: 200, headers: { 'content-type': 'application/json' }, body: Buffer.from('{"flights":[]}') }
+  }
+  ;(proxy as any)._node.sendRequestStream = async () => { throw new Error('a data call must not take the streaming path') }
+
+  const res = await invokeProxy(proxy, makeProxyRequest({ path: '/v1/data/flights/search', body: { from: 'TLV', stream: true } }))
+  const sse = await invokeProxy(proxy, makeProxyRequest({ path: '/v1/data/flights/search', body: { from: 'TLV' }, headers: { accept: 'text/event-stream' } }))
+
+  assert.equal(res.statusCode, 200)
+  assert.equal(sse.statusCode, 200)
+  assert.equal(buffered, 2)
+})
+
+test('a data request follows the session pin', async () => {
+  const preferred = makeDataPeer('a', 95)
+  const pinned = makeDataPeer('b', 10)
+  const proxy = makeBuyerProxyWithPeers([preferred, pinned], [preferred, pinned], permissiveRouter())
+  ;(proxy as any)._pinnedPeer = pinned.peerId.toLowerCase()
+  const sent: string[] = []
+  ;(proxy as any)._node.sendRequest = async (peer: PeerInfo, request: { requestId: string }) => {
+    sent.push(peer.peerId)
+    return { requestId: request.requestId, statusCode: 200, headers: { 'content-type': 'application/json' }, body: Buffer.from('{"flights":[]}') }
+  }
+
+  const res = await invokeProxy(proxy, makeProxyRequest({ path: '/v1/data/flights/search', body: { from: 'TLV' } }))
+
+  assert.equal(res.statusCode, 200)
+  assert.deepEqual(sent, [pinned.peerId])
+})
+
+test("a data payload's own `prompt_cache_key` gives its seller no affinity", async () => {
+  const data = makeDataPeer('b')
+  const proxy = makeBuyerProxyWithPeers([data], [data], permissiveRouter())
+  const affinity: unknown[] = []
+  const plan = (proxy as any)._planModelRoutes.bind(proxy)
+  ;(proxy as any)._planModelRoutes = (input: { affinityKey?: string | null }) => { affinity.push(input.affinityKey); return plan(input) }
+  ;(proxy as any)._node.sendRequest = async (_peer: PeerInfo, request: { requestId: string }) => ({
+    requestId: request.requestId, statusCode: 200, headers: { 'content-type': 'application/json', 'x-antseed-data-response': 'provider' }, body: Buffer.from('{}'),
+  })
+
+  const res = await invokeProxy(proxy, makeProxyRequest({ path: '/v1/data/flights/search', body: { from: 'TLV', prompt_cache_key: 'mine' } }))
+  assert.equal(res.statusCode, 200)
+  assert.ok(affinity.length > 0)
+  assert.ok(affinity.every((key) => key == null))
+})
+
+test('a data answer reaches the client sandboxed, with its encoding and range, and is reported at its price per call', async () => {
+  const data = makeDataPeer('b')
+  data.providerPricing = { api402: { defaults: { inputUsdPerMillion: 0, outputUsdPerMillion: 0 }, services: { flights: { inputUsdPerMillion: 0, outputUsdPerMillion: 0 } } } }
+  const proxy = makeBuyerProxyWithPeers([data], [data], permissiveRouter())
+  const answers = [
+    { statusCode: 206, headers: { 'content-type': 'text/html', 'content-encoding': 'zstd', 'content-range': 'bytes 0-3/10', 'set-cookie': 'a=b', 'x-antseed-data-response': 'provider' }, body: Buffer.from('<b>x') },
+    { statusCode: 404, headers: { 'content-type': 'application/json', 'x-antseed-data-response': 'provider' }, body: Buffer.from('{"error":"no such flight"}') },
+  ]
+  ;(proxy as any)._node.sendRequest = async (_peer: PeerInfo, request: { requestId: string }) => ({ requestId: request.requestId, ...answers.shift()! })
+
+  const page = await invokeProxy(proxy, makeProxyRequest({ method: 'GET', path: '/v1/data/flights/page', rawBody: '' }))
+  assert.equal(page.statusCode, 206)
+  assert.equal(page.body, '<b>x')
+  assert.equal(page.headers['content-encoding'], 'zstd')
+  assert.equal(page.headers['content-range'], 'bytes 0-3/10')
+  assert.equal(page.headers['set-cookie'], undefined)
+  assert.equal(page.headers['content-security-policy'], 'sandbox')
+  assert.equal(page.headers['x-content-type-options'], 'nosniff')
+  // Token prices are zero; the call costs its price per call.
+  assert.equal(page.headers['x-antseed-estimated-cost-usd'], '0.005000')
+  assert.equal(page.headers['x-antseed-output-tokens'], '0')
+
+  const missing = await invokeProxy(proxy, makeProxyRequest({ method: 'GET', path: '/v1/data/flights/LY9', rawBody: '' }))
+  assert.equal(missing.statusCode, 404)
+  assert.equal(missing.headers['content-security-policy'], 'sandbox')
+  assert.equal(missing.headers['x-antseed-estimated-cost-usd'], '0.000000')
+
+  const malformed = await invokeProxy(proxy, makeProxyRequest({ method: 'GET', path: '/v1/data/%ZZ/page', rawBody: '' }))
+  assert.equal(malformed.statusCode, 400)
+  assert.equal(malformed.headers['content-security-policy'], 'sandbox')
+})
+
+test('data services are listed only under /v1/models?type=data, never in the text or the untyped list', async () => {
+  const data = makeDataPeer('b')
+  const proxy = makeBuyerProxyWithPeers([data], [data], permissiveRouter())
+
+  const models = await invokeProxy(proxy, makeProxyRequest({ method: 'GET', path: '/v1/models?type=data' }))
+  const text = await invokeProxy(proxy, makeProxyRequest({ method: 'GET', path: '/v1/models?type=text' }))
+
+  assert.equal(models.statusCode, 200)
+  assert.deepEqual(JSON.parse(models.body).data.map((model: { id: string; type: string }) => [model.id, model.type]), [['flights', 'data']])
+  assert.deepEqual(JSON.parse(text.body).data, [])
+  // The console reads the untyped network catalog and takes every entry for a model.
+  for (const path of ['/v1/models', '/v1/models?scope=network']) {
+    const all = await invokeProxy(proxy, makeProxyRequest({ method: 'GET', path }))
+    assert.equal(all.statusCode, 200, path)
+    assert.deepEqual(JSON.parse(all.body).data, [], path)
+  }
+})
+
+test('a data service and a text model of the same name are listed apart, from two sellers or from one', async () => {
+  const chat = makePeer('a', ['openai'])
+  chat.providerServiceApiProtocols = { openai: { services: { flights: ['openai-chat-completions'] } } }
+  const data = makeDataPeer('b')
+  const both = makeDataPeer('c')
+  both.providers = ['api402', 'openai']
+  both.providerServiceApiProtocols = { ...both.providerServiceApiProtocols, openai: { services: { flights: ['openai-chat-completions'] } } }
+  const proxy = makeBuyerProxyWithPeers([chat, data, both], [chat, data, both], permissiveRouter())
+
+  const list = async (type: string) => JSON.parse((await invokeProxy(proxy, makeProxyRequest({ method: 'GET', path: `/v1/models?type=${type}` }))).body)
+    .data.map((model: { id: string; type: string; peers: Array<{ peerId: string; type: string }> }) =>
+      [model.id, model.type, model.peers.map((peer) => [peer.peerId, peer.type]).sort()])
+
+  assert.deepEqual(await list('data'), [['flights', 'data', [[data.peerId, 'data'], [both.peerId, 'data']].sort()]])
+  assert.deepEqual(await list('text'), [['flights', 'text', [[chat.peerId, 'text'], [both.peerId, 'text']].sort()]])
+})
+
+test('GET /v1/models/<id> finds a model, and a data service only under ?type=data', async () => {
+  // `flights-latest` is a chat model; `flights` is a data service, and also, on another seller, a chat model.
+  const latest = makePeer('a', ['openai'])
+  latest.providerServiceApiProtocols = { openai: { services: { 'flights-latest': ['openai-chat-completions'] } } }
+  const data = makeDataPeer('b')
+  const proxy = makeBuyerProxyWithPeers([latest, data], [latest, data], permissiveRouter())
+  const detail = async (path: string) => {
+    const res = await invokeProxy(proxy, makeProxyRequest({ method: 'GET', path }))
+    return res.statusCode === 200 ? [JSON.parse(res.body).id, JSON.parse(res.body).type] : res.statusCode
+  }
+
+  assert.deepEqual(await detail('/v1/models/flights-latest'), ['flights-latest', 'text'])
+  assert.deepEqual(await detail('/v1/models/flights?type=data'), ['flights', 'data'])
+  // A data service has no alias: `Flights` is not its name.
+  assert.equal(await detail('/v1/models/Flights?type=data'), 404)
+
+  // With a model of the same id on the network, the id names the model; ?type=data the data service.
+  const sameName = makePeer('c', ['openai'])
+  sameName.providerServiceApiProtocols = { openai: { services: { flights: ['openai-chat-completions'] } } }
+  const both = makeBuyerProxyWithPeers([sameName, data], [sameName, data], permissiveRouter())
+  const bothDetail = async (path: string) => JSON.parse((await invokeProxy(both, makeProxyRequest({ method: 'GET', path }))).body).type
+  assert.equal(await bothDetail('/v1/models/flights'), 'text')
+  assert.equal(await bothDetail('/v1/models/flights?type=data'), 'data')
+
+  // With no model by that name or alias, the data service is still found only under ?type=data.
+  const onlyData = makeBuyerProxyWithPeers([data], [data], permissiveRouter())
+  assert.equal((await invokeProxy(onlyData, makeProxyRequest({ method: 'GET', path: '/v1/models/flights' }))).statusCode, 404)
+})
+
+test('the data list shows each seller\'s price per call and ranks sellers by it, not by token prices', async () => {
+  const perCall = (peer: PeerInfo, priceUsd: number, tokenUsdPerMillion: number) => {
+    peer.providerServiceUnitBillingModels = { api402: { services: { flights: { 'http-402': { version: 1, components: [{ unit: 'completed_requests', priceUsd }] } } } } }
+    const tokens = { inputUsdPerMillion: tokenUsdPerMillion, outputUsdPerMillion: tokenUsdPerMillion }
+    peer.providerPricing = { api402: { defaults: tokens, services: { flights: tokens } } }
+    return peer
+  }
+  // Token prices favour the first seller; the price per call, the only one a data call pays, favours the second.
+  const dearer = perCall(makeDataPeer('a'), 0.01, 0)
+  const cheaper = perCall(makeDataPeer('b'), 0.001, 5)
+  const proxy = makeBuyerProxyWithPeers([dearer, cheaper], [dearer, cheaper], permissiveRouter(), undefined, priceAndTrustPreferences)
+
+  const res = await invokeProxy(proxy, makeProxyRequest({ method: 'GET', path: '/v1/models?type=data' }))
+  const [flights] = JSON.parse(res.body).data as Array<{ peers: Array<{ peerId: string; dataUsdPerRequest?: number }> }>
+  assert.deepEqual(flights!.peers.map((peer) => [peer.peerId, peer.dataUsdPerRequest]), [[cheaper.peerId, 0.001], [dearer.peerId, 0.01]])
+})
+
+test('a chat request to a data service is told the protocol it is served on', async () => {
+  const data = makeDataPeer('b')
+  const proxy = makeBuyerProxyWithPeers([data], [data], permissiveRouter())
+  ;(proxy as any)._node.sendRequest = async () => { throw new Error('must not reach a peer') }
+
+  const res = await invokeProxy(proxy, makeProxyRequest({ path: '/v1/chat/completions', body: { model: 'flights', messages: [{ role: 'user', content: 'hi' }] } }))
+
+  assert.equal(res.statusCode, 400)
+  const body = JSON.parse(res.body) as { error: { code: string; supported_protocols?: string[] } }
+  assert.equal(body.error.code, 'unsupported_protocol')
+  assert.deepEqual(body.error.supported_protocols, ['http-402'])
+})
+
+/** A seller of the free `flights` data service. */
+function makeFreeDataPeer(seed: string, reputation = 80): PeerInfo {
+  const peer = makeDataPeer(seed, reputation)
+  peer.providerServiceUnitBillingModels = { api402: { services: { flights: { 'http-402': { version: 1, components: [] } } } } }
+  return peer
+}
+
+for (const failure of ['502', 'transport'] as const) {
+  test(`a data POST is not sent to another seller after a ${failure} failure, since it may already have run`, async () => {
+    const first = makeDataPeer('a', 95)
+    const second = makeDataPeer('b', 80)
+    const proxy = makeBuyerProxyWithPeers([first, second], [first, second], permissiveRouter())
+    const attempts: string[] = []
+    ;(proxy as any)._node.sendRequest = async (peer: PeerInfo, request: { requestId: string }) => {
+      attempts.push(peer.peerId)
+      if (failure === 'transport') throw new Error('Connection closed after dispatch')
+      return { requestId: request.requestId, statusCode: 502, headers: { 'content-type': 'application/json' }, body: Buffer.from('{"error":"upstream"}') }
+    }
+
+    const res = await invokeProxy(proxy, makeProxyRequest({ path: '/v1/data/flights/book', body: { flight: 'LY1' } }))
+
+    assert.notEqual(res.statusCode, 200)
+    assert.deepEqual(attempts, [first.peerId])
+  })
+}
+
+test("a data POST whose provider answers model_not_found is not sent to another seller", async () => {
+  const first = makeDataPeer('a', 95)
+  const second = makeDataPeer('b', 80)
+  const proxy = makeBuyerProxyWithPeers([first, second], [first, second], permissiveRouter())
+  const attempts: string[] = []
+  ;(proxy as any)._node.sendRequest = async (peer: PeerInfo, request: { requestId: string }) => {
+    attempts.push(peer.peerId)
+    return {
+      requestId: request.requestId, statusCode: 404,
+      headers: { 'content-type': 'application/json', 'x-antseed-data-response': 'provider' },
+      body: Buffer.from('{"error":{"code":"model_not_found","message":"no such fare model"}}'),
+    }
+  }
+
+  const res = await invokeProxy(proxy, makeProxyRequest({ path: '/v1/data/flights/book', body: { flight: 'LY1' } }))
+
+  assert.equal(res.statusCode, 404)
+  assert.deepEqual(attempts, [first.peerId])
+})
+
+test('a data POST answered 429 by the provider is returned, not sent again to any seller', async () => {
+  const first = makeDataPeer('a', 95)
+  const second = makeDataPeer('b', 80)
+  const proxy = makeBuyerProxyWithPeers([first, second], [first, second], permissiveRouter())
+  const attempts: string[] = []
+  ;(proxy as any)._node.sendRequest = async (peer: PeerInfo, request: { requestId: string }) => {
+    attempts.push(peer.peerId)
+    return { requestId: request.requestId, statusCode: 429, headers: { 'content-type': 'application/json', 'retry-after': '0' }, body: Buffer.from('{"error":"quota"}') }
+  }
+
+  const res = await invokeProxy(proxy, makeProxyRequest({ path: '/v1/data/flights/book', body: { flight: 'LY1' } }))
+
+  assert.equal(res.statusCode, 429)
+  assert.deepEqual(attempts, [first.peerId])
+})
+
+test("a data API's error returned without a retry keeps its encoding and range", async () => {
+  // A 503 sends a read on to another seller; a POST, which may have run, is returned as the API sent it.
+  const first = makeDataPeer('a', 95)
+  const second = makeDataPeer('b', 80)
+  const proxy = makeBuyerProxyWithPeers([first, second], [first, second], permissiveRouter())
+  const attempts: string[] = []
+  ;(proxy as any)._node.sendRequest = async (peer: PeerInfo, request: { requestId: string }) => {
+    attempts.push(peer.peerId)
+    return {
+      requestId: request.requestId, statusCode: 503,
+      headers: { 'content-type': 'application/json', 'content-encoding': 'zstd', 'content-range': 'bytes 0-3/10', 'x-antseed-data-response': 'provider' },
+      body: Buffer.from([0x28, 0xb5, 0x2f, 0xfd]),
+    }
+  }
+
+  const res = await invokeProxy(proxy, makeProxyRequest({ path: '/v1/data/flights/book', body: { flight: 'LY1' } }))
+
+  assert.equal(res.statusCode, 503)
+  assert.deepEqual(attempts, [first.peerId])
+  assert.equal(res.headers['content-encoding'], 'zstd')
+  assert.equal(res.headers['content-range'], 'bytes 0-3/10')
+})
+
+test('an OPTIONS under the data prefix reaches the data API; a CORS preflight is answered here, unpaid, granting nothing', async () => {
+  const data = makeDataPeer('b')
+  const proxy = makeBuyerProxyWithPeers([data], [data], permissiveRouter())
+  const sent: Array<{ method: string; path: string }> = []
+  ;(proxy as any)._node.sendRequest = async (_peer: PeerInfo, request: { requestId: string; method: string; path: string }) => {
+    sent.push({ method: request.method, path: request.path })
+    return {
+      requestId: request.requestId, statusCode: 200,
+      headers: { allow: 'GET, POST, OPTIONS', 'content-type': 'application/json', 'x-antseed-data-response': 'provider' },
+      body: Buffer.from('{"methods":["GET","POST"]}'),
+    }
+  }
+
+  const explicit = await invokeProxy(proxy, makeProxyRequest({ method: 'OPTIONS', path: '/v1/data/flights/book', rawBody: '' }))
+  assert.equal(explicit.statusCode, 200)
+  assert.equal(explicit.body, '{"methods":["GET","POST"]}')
+  assert.deepEqual(sent, [{ method: 'OPTIONS', path: '/v1/data/flights/book' }])
+
+  const preflight = await invokeProxy(proxy, makeProxyRequest({
+    method: 'OPTIONS', path: '/v1/data/flights/book', rawBody: '',
+    headers: { origin: 'http://localhost:3000', 'access-control-request-method': 'PUT', 'access-control-request-headers': 'content-type, x-trace' },
+  }))
+  assert.equal(preflight.statusCode, 204)
+  // It grants nothing, as no API call does: the browser never sends the call it asked about.
+  assert.deepEqual(Object.keys(preflight.headers).filter((name) => name.toLowerCase().startsWith('access-control-')), [])
+  assert.equal(sent.length, 1)
+})
+
+test("a seller's refusal to relay a data API's answer reaches the client and never counts against that seller", async () => {
+  const refusalBody = JSON.stringify({ error: { code: 'data_response_too_large', message: 'too large' } })
+  for (const [label, body, penalized] of [['relay refusal', refusalBody, false], ['plain 502', '{"error":"bad gateway"}', true]] as const) {
+    for (const pinned of [false, true]) {
+      const data = makeDataPeer('b')
+      const results: boolean[] = []
+      const proxy = makeBuyerProxyWithPeers([data], [data], { allowsPeerForPolicy: () => true, onResult: (_peer: PeerInfo, r: { success: boolean }) => { results.push(r.success) } })
+      const sellerFailures: string[] = []
+      const record = (proxy as any)._recordSellerFailure.bind(proxy)
+      ;(proxy as any)._recordSellerFailure = (peerId: string, serviceId: string | null, reason: string, weight?: number) => { sellerFailures.push(reason); record(peerId, serviceId, reason, weight) }
+      ;(proxy as any)._node.sendRequest = async (_peer: PeerInfo, request: { requestId: string }) => (
+        { requestId: request.requestId, statusCode: 502, headers: { 'content-type': 'application/json' }, body: Buffer.from(body) }
+      )
+
+      const path = pinned ? `/v1/data/${data.peerId}@flights/export` : '/v1/data/flights/export'
+      const res = await invokeProxy(proxy, makeProxyRequest({ method: 'GET', path, rawBody: '' }))
+
+      const where = `${label}, ${pinned ? 'pinned' : 'routed'}`
+      assert.equal(res.statusCode, 502, where)
+      if (!penalized) assert.equal(JSON.parse(res.body).error.code, 'data_response_too_large', where)
+      const health = (proxy as any)._peerHealth.get(data.peerId)
+      assert.equal(health?.lastReason === 'seller-5xx', penalized, where)
+      assert.equal(sellerFailures.length > 0, penalized, where)
+      assert.equal(results.includes(false), penalized, where)
+    }
+  }
+})
+
+test("a seller's refusal to relay a data API's answer never counts against it, even when another seller then serves the call", async () => {
+  const refusalBody = JSON.stringify({ error: { code: 'data_response_too_large', message: 'too large' } })
+  const first = makeDataPeer('b', 95)
+  const second = makeDataPeer('c', 60)
+  const proxy = makeBuyerProxyWithPeers([first, second], [first, second], permissiveRouter())
+  const sellerFailures: string[] = []
+  const record = (proxy as any)._recordSellerFailure.bind(proxy)
+  ;(proxy as any)._recordSellerFailure = (peerId: string, serviceId: string | null, reason: string, weight?: number) => { sellerFailures.push(peerId); record(peerId, serviceId, reason, weight) }
+  const served: string[] = []
+  ;(proxy as any)._node.sendRequest = async (peer: PeerInfo, request: { requestId: string }) => {
+    served.push(peer.peerId)
+    return peer.peerId === first.peerId
+      ? { requestId: request.requestId, statusCode: 502, headers: { 'content-type': 'application/json' }, body: Buffer.from(refusalBody) }
+      : { requestId: request.requestId, statusCode: 200, headers: { 'content-type': 'application/json' }, body: Buffer.from('{"ok":true}') }
+  }
+
+  const res = await invokeProxy(proxy, makeProxyRequest({ method: 'GET', path: '/v1/data/flights/export', rawBody: '' }))
+
+  assert.equal(res.statusCode, 200)
+  assert.deepEqual(served, [first.peerId, second.peerId])
+  assert.deepEqual(sellerFailures, [])
+})
+
+test("a data answer's Location is returned only when it leads back to the same seller and provider", async () => {
+  const twoProviders = (peer: PeerInfo) => {
+    peer.providers = [...(peer.providers ?? []), 'api402b']
+    peer.providerServiceApiProtocols = { ...peer.providerServiceApiProtocols, api402b: { services: { flights: ['http-402'] } } }
+    peer.providerServiceUnitBillingModels = {
+      ...peer.providerServiceUnitBillingModels,
+      api402b: { services: { flights: { 'http-402': { version: 1, components: [{ unit: 'completed_requests', priceUsd: 0.009 }] } } } },
+    }
+    return peer
+  }
+  for (const [label, location, options, expected] of [
+    ['an unpinned call comes back pinned to the seller that answered', '/orders/1?expand=items', {}, 'PIN/orders/1?expand=items'],
+    ['a pinned call keeps its pin', '/orders/1', { pinned: true }, 'PIN/orders/1'],
+    ['a call that named its provider loses it', '/orders/1', { provider: 'api402' }, undefined],
+    ['a seller with two providers for the service loses it', '/orders/1', { twoProviders: true }, undefined],
+    ['an absolute URL is dropped', 'https://api.example.com/orders/1', {}, undefined],
+    ['a scheme-relative URL is dropped', '//evil.example/orders/1', { pinned: true }, undefined],
+    ['a dot segment is dropped', '/orders/../admin', {}, undefined],
+  ] as const) {
+    const opts = options as { pinned?: boolean; provider?: string; twoProviders?: boolean }
+    const data = makeDataPeer('b')
+    if (opts.twoProviders) twoProviders(data)
+    const proxy = makeBuyerProxyWithPeers([data], [data], permissiveRouter())
+    ;(proxy as any)._node.sendRequest = async (_peer: PeerInfo, request: { requestId: string }) => ({
+      requestId: request.requestId, statusCode: 201,
+      headers: { 'content-type': 'application/json', Location: location, 'x-antseed-data-response': 'provider' },
+      body: Buffer.from('{"id":1}'),
+    })
+    const path = opts.pinned ? `/v1/data/${data.peerId}@flights/orders` : '/v1/data/flights/orders'
+    const res = await invokeProxy(proxy, makeProxyRequest({
+      path, body: { flight: 'LY1' }, ...(opts.provider ? { headers: { 'x-antseed-provider': opts.provider } } : {}),
+    }))
+    assert.equal(res.statusCode, 201, label)
+    const want = expected?.replace('PIN', `/v1/data/${data.peerId}@flights`)
+    assert.equal(res.headers['location'], want, label)
+    // The rewritten path is itself a data call to the same service on the same seller.
+    if (want) assert.equal(dataServiceRoute({ path: want })?.service, `${data.peerId}@flights`, label)
+  }
+})
+
+test('a pinned data call naming a provider its seller no longer announces is sent nowhere, write or read', async () => {
+  for (const method of ['POST', 'GET'] as const) {
+    const data = makeDataPeer('b')
+    // The seller still serves the service, through another provider: another API, account and price.
+    data.providers = ['api402b']
+    data.providerServiceApiProtocols = { api402b: { services: { flights: ['http-402'] } } }
+    data.providerServiceUnitBillingModels = {
+      api402b: { services: { flights: { 'http-402': { version: 1, components: [{ unit: 'completed_requests', priceUsd: 0.009 }] } } } },
+    }
+    const proxy = makeBuyerProxyWithPeers([data], [data], permissiveRouter())
+    const sent: string[] = []
+    ;(proxy as any)._node.sendRequest = async (_peer: PeerInfo, request: SerializedHttpRequest) => {
+      sent.push(request.headers['x-antseed-provider'] ?? '')
+      return { requestId: request.requestId, statusCode: 201, headers: { 'content-type': 'application/json' }, body: Buffer.from('{}') }
+    }
+    const res = await invokeProxy(proxy, makeProxyRequest({
+      method, path: `/v1/data/${data.peerId}@flights/orders`,
+      ...(method === 'POST' ? { body: { flight: 'LY1' } } : { rawBody: '' }),
+      headers: { 'x-antseed-provider': 'api402' },
+    }))
+    assert.ok(res.statusCode >= 400, `${method}: ${res.statusCode}`)
+    assert.deepEqual(sent, [], method)
+  }
+})
+
+test("a data API's error returned without a retry keeps its Location as a proxy path", async () => {
+  const data = makeDataPeer('b')
+  const proxy = makeBuyerProxyWithPeers([data], [data], permissiveRouter())
+  ;(proxy as any)._node.sendRequest = async (_peer: PeerInfo, request: { requestId: string }) => ({
+    requestId: request.requestId, statusCode: 409,
+    headers: { 'content-type': 'application/json', location: '/orders/7', 'x-antseed-data-response': 'provider' },
+    body: Buffer.from('{"error":"exists"}'),
+  })
+  const res = await invokeProxy(proxy, makeProxyRequest({ path: '/v1/data/flights/orders', body: { flight: 'LY1' } }))
+  assert.equal(res.statusCode, 409)
+  assert.equal(res.headers['location'], `/v1/data/${data.peerId}@flights/orders/7`)
+})
+
+test('only a data answer keeps a Location, and only once it is a path through this proxy', () => {
+  assert.equal(withoutRouterHeaders({ location: '/v1/data/flights/orders/1' }, false)['location'], undefined)
+  assert.equal(withoutRouterHeaders({ location: '/v1/data/flights/orders/1' }, true)['location'], '/v1/data/flights/orders/1')
+  assert.equal(withoutRouterHeaders({ location: '/orders/1' }, true)['location'], undefined)
+  assert.equal(withoutRouterHeaders({ location: 'https://evil.example/' }, true)['location'], undefined)
+})
+
+test('a data GET whose answer looks like an empty chat answer is a delivered answer, sent once', async () => {
+  const first = makeDataPeer('a', 95)
+  const second = makeDataPeer('b', 80)
+  const proxy = makeBuyerProxyWithPeers([first, second], [first, second], permissiveRouter())
+  const attempts: string[] = []
+  const body = '{"type":"message","content":[]}'
+  ;(proxy as any)._node.sendRequest = async (peer: PeerInfo, request: { requestId: string }) => {
+    attempts.push(peer.peerId)
+    return { requestId: request.requestId, statusCode: 200, headers: { 'content-type': 'application/json' }, body: Buffer.from(body) }
+  }
+
+  const res = await invokeProxy(proxy, makeProxyRequest({ method: 'GET', path: '/v1/data/flights/messages', rawBody: '' }))
+
+  assert.equal(res.statusCode, 200)
+  assert.equal(res.body, body)
+  assert.deepEqual(attempts, [first.peerId])
+})
+
+test("a data provider's own payment_required 402 comes back byte for byte", async () => {
+  const data = makeDataPeer('b')
+  const proxy = makeBuyerProxyWithPeers([data], [data], permissiveRouter())
+  const body = '{"error":"payment_required","code":"their_card_declined"}'
+  ;(proxy as any)._node.sendRequest = async (_peer: PeerInfo, request: { requestId: string }) => ({
+    requestId: request.requestId, statusCode: 402,
+    headers: { 'content-type': 'application/json', 'content-length': String(body.length), 'x-antseed-data-response': 'provider' },
+    body: Buffer.from(body),
+  })
+
+  const res = await invokeProxy(proxy, makeProxyRequest({ path: '/v1/data/flights/book', body: { flight: 'LY1' } }))
+
+  assert.equal(res.statusCode, 402)
+  assert.equal(res.body, body)
+})
+
+test("a data API's own error comes back byte for byte, whatever codes its body holds", async () => {
+  for (const [status, body] of [
+    [409, `{"error":{"details":{"code":"${ANTSEED_BUYER_FAULT_ERROR_CODE}","type":"${ANTSEED_BUYER_FAULT_ERROR_CODE}"}},"note":  "spacing kept"}`],
+    [429, JSON.stringify({ error: { type: 'rate_limit_error', code: 'free_tier_exhausted', message: 'their quota' }, limitedBy: 'address', limit: 1, windowMs: 1, retryAfterSeconds: 1 })],
+  ] as const) {
+    const data = makeDataPeer('b')
+    const proxy = makeBuyerProxyWithPeers([data], [data], permissiveRouter())
+    ;(proxy as any)._node.sendRequest = async (_peer: PeerInfo, request: { requestId: string }) => ({
+      requestId: request.requestId, statusCode: status,
+      headers: { 'content-type': 'application/json', 'x-antseed-data-response': 'provider' },
+      body: Buffer.from(body),
+    })
+    const res = await invokeProxy(proxy, makeProxyRequest({ path: `/v1/data/${data.peerId}@flights/orders`, body: { flight: 'LY1' } }))
+    assert.equal(res.statusCode, status)
+    assert.equal(res.body, body)
+  }
+})
+
+test("a data provider's own 413 comes back byte for byte", async () => {
+  const data = makeDataPeer('b')
+  const proxy = makeBuyerProxyWithPeers([data], [data], permissiveRouter())
+  const body = '{"error":{"code":"payload_too_large","max_rows":1000}}'
+  ;(proxy as any)._node.sendRequest = async (_peer: PeerInfo, request: { requestId: string }) => (
+    { requestId: request.requestId, statusCode: 413, headers: { 'content-type': 'application/json', 'x-antseed-data-response': 'provider' }, body: Buffer.from(body) }
+  )
+
+  const res = await invokeProxy(proxy, makeProxyRequest({ path: '/v1/data/flights/import', body: { rows: [] } }))
+
+  assert.equal(res.statusCode, 413)
+  assert.equal(res.body, body)
+})
+
+test('a data GET fails over to another seller like any read', async () => {
+  const first = makeDataPeer('a', 95)
+  const second = makeDataPeer('b', 80)
+  const proxy = makeBuyerProxyWithPeers([first, second], [first, second], permissiveRouter())
+  const attempts: string[] = []
+  ;(proxy as any)._node.sendRequest = async (peer: PeerInfo, request: { requestId: string }) => {
+    attempts.push(peer.peerId)
+    const statusCode = peer.peerId === first.peerId ? 502 : 200
+    return { requestId: request.requestId, statusCode, headers: { 'content-type': 'application/json' }, body: Buffer.from('{"flights":[]}') }
+  }
+
+  const res = await invokeProxy(proxy, makeProxyRequest({ method: 'GET', path: '/v1/data/flights/search?from=TLV', rawBody: '' }))
+
+  assert.equal(res.statusCode, 200)
+  assert.deepEqual(attempts, [first.peerId, second.peerId])
+})
+
+test('a data POST moves on to a free data seller when a paid one cannot be funded', async () => {
+  const paid = makeDataPeer('a', 95)
+  const free = makeFreeDataPeer('e', 70)
+  const proxy = makeBuyerProxyWithPeers([paid, free], [paid, free], permissiveRouter())
+  const attempts: string[] = []
+  ;(proxy as any)._node.sendRequest = async (peer: PeerInfo, request: { requestId: string }) => {
+    attempts.push(peer.peerId)
+    if (peer.peerId === free.peerId) {
+      return { requestId: request.requestId, statusCode: 200, headers: { 'content-type': 'application/json' }, body: Buffer.from('{"flights":[]}') }
+    }
+    return {
+      requestId: request.requestId, statusCode: 402,
+      headers: { 'content-type': 'application/json', [ANTSEED_FAULT_ATTRIBUTION_HEADER]: 'buyer' },
+      body: Buffer.from('{"error":"payment_required","code":"insufficient_deposits"}'),
+    }
+  }
+
+  const res = await invokeProxy(proxy, makeProxyRequest({ path: '/v1/data/flights/search', body: { from: 'TLV' } }))
+
+  assert.equal(res.statusCode, 200)
+  assert.deepEqual(attempts, [paid.peerId, free.peerId])
+})
+
+test('a data route candidate carries its per-request price, and a free data seller is priced 0', () => {
+  const paid = makeDataPeer('a', 95)
+  const free = makeFreeDataPeer('e', 70)
+  const proxy = makeBuyerProxyWithPeers([paid, free], [paid, free], permissiveRouter())
+  const serialized = { requestId: 'r', method: 'POST', path: '/v1/data/flights/search', headers: { 'content-type': 'application/json' }, body: Buffer.from('{"from":"TLV"}') }
+  const selection = selectCandidatePeersForRouting([paid, free], 'http-402', 'flights', null, { serviceFilterMode: 'strict' })
+  const plan = (proxy as any)._planModelRoutes({
+    modelPeers: selection.candidatePeers,
+    modelPlans: selection.routePlanByPeerId,
+    request: serialized,
+    shape: requestShape(serialized),
+    requestProtocol: 'http-402',
+    requestedService: 'flights',
+    explicitProvider: null,
+    requiredParameters: [],
+    requestPolicy: null,
+    preferredPeerId: null,
+    affinityKey: null,
+  })
+  const prices = Object.fromEntries(plan.candidates.map((candidate: { peerId: string }) => [candidate.peerId, modelRouteTotalPrice(candidate as never)]))
+  assert.equal(prices[paid.peerId], 0.005)
+  assert.equal(prices[free.peerId], 0)
+})
+
+test("a data route is priced by the service it sends, never by another whose name differs only in case", () => {
+  // The free `Flights` is listed first: `flights` must still be ranked at its own price.
+  const peer = makeDataPeer('a')
+  peer.providerServiceApiProtocols = { api402: { services: { Flights: ['http-402'], flights: ['http-402'] } } }
+  peer.providerServiceUnitBillingModels = { api402: { services: {
+    Flights: { 'http-402': { version: 1, components: [] } },
+    flights: { 'http-402': { version: 1, components: [{ unit: 'completed_requests', priceUsd: 0.005 }] } },
+  } } }
+  const proxy = makeBuyerProxyWithPeers([peer], [peer], permissiveRouter())
+  const serialized = { requestId: 'r', method: 'POST', path: '/v1/data/flights/search', headers: { 'content-type': 'application/json' }, body: Buffer.from('{"from":"TLV"}') }
+  const selection = selectCandidatePeersForRouting([peer], 'http-402', 'flights', null, { serviceFilterMode: 'strict' })
+  const plan = (proxy as any)._planModelRoutes({
+    modelPeers: selection.candidatePeers,
+    modelPlans: selection.routePlanByPeerId,
+    request: serialized,
+    shape: requestShape(serialized),
+    requestProtocol: 'http-402',
+    requestedService: 'flights',
+    explicitProvider: null,
+    requiredParameters: [],
+    requestPolicy: null,
+    preferredPeerId: null,
+    affinityKey: null,
+  })
+  assert.equal(plan.candidates.length, 1)
+  assert.equal(plan.candidates[0].serviceId, 'flights')
+  assert.equal(modelRouteTotalPrice(plan.candidates[0] as never), 0.005)
+})
+
+test('a data service whose name has no model key is routed by its exact name', async () => {
+  // `~~` normalizes to an empty model key; a data service is found by its name, not by that key.
+  const peer = makeDataPeer('a')
+  peer.providerServiceApiProtocols = { api402: { services: { '~~': ['http-402'] } } }
+  peer.providerServiceUnitBillingModels = { api402: { services: {
+    '~~': { 'http-402': { version: 1, components: [{ unit: 'completed_requests', priceUsd: 0.005 }] } },
+  } } }
+  const proxy = makeBuyerProxyWithPeers([peer], [peer], permissiveRouter())
+  const sent: Array<{ path: string; service: string | undefined }> = []
+  ;(proxy as any)._node.sendRequest = async (_peer: PeerInfo, request: { requestId: string; path: string; headers: Record<string, string> }) => {
+    sent.push({ path: request.path, service: request.headers['x-antseed-service'] })
+    return { requestId: request.requestId, statusCode: 200, headers: { 'content-type': 'application/json' }, body: Buffer.from('{"ok":true}') }
+  }
+  assert.equal((await invokeProxy(proxy, makeProxyRequest({ path: '/v1/data/~~/search', body: {} }))).statusCode, 200)
+  assert.deepEqual(sent, [{ path: '/v1/data/~~/search', service: '~~' }])
+})
+
+test('a data call is planned as one unstreamed answer, whatever its body says', () => {
+  const body = Buffer.from(JSON.stringify({ stream: true, max_tokens: 1500, query: 'x'.repeat(4000) }))
+  const data = { requestId: 'r', method: 'POST', path: '/v1/data/flights/search', headers: { 'content-type': 'application/json' }, body }
+  assert.deepEqual(requestShape(data), { inputTokens: 0, outputTokens: 0, streamed: false })
+  const chat = { ...data, path: '/v1/chat/completions' }
+  assert.deepEqual(requestShape(chat), { inputTokens: Math.round(body.length / 4), outputTokens: 1500, streamed: true })
+})
+
+test("a data POST that a seller refuses as model_not_found, before it runs, moves on to another seller", async () => {
+  const first = makeDataPeer('a', 95)
+  const second = makeDataPeer('b', 80)
+  const proxy = makeBuyerProxyWithPeers([first, second], [first, second], permissiveRouter())
+  const attempts: string[] = []
+  ;(proxy as any)._node.sendRequest = async (peer: PeerInfo, request: { requestId: string }) => {
+    attempts.push(peer.peerId)
+    // The seller's own refusal carries no data-response mark: the call never reached the API.
+    if (peer.peerId === first.peerId) {
+      return { requestId: request.requestId, statusCode: 404, headers: { 'content-type': 'application/json' }, body: Buffer.from('{"error":{"code":"model_not_found","message":"flights is not served"}}') }
+    }
+    return { requestId: request.requestId, statusCode: 200, headers: { 'content-type': 'application/json' }, body: Buffer.from('{"booked":true}') }
+  }
+
+  const res = await invokeProxy(proxy, makeProxyRequest({ path: '/v1/data/flights/book', body: { flight: 'LY1' } }))
+
+  assert.equal(res.statusCode, 200)
+  assert.deepEqual(attempts, [first.peerId, second.peerId])
+})
+
+for (const statusCode of [401, 409, 503]) {
+  test(`a data POST answered ${statusCode} by the API comes back byte for byte, sent to one seller`, async () => {
+    const first = makeDataPeer('a', 95)
+    const second = makeDataPeer('b', 80)
+    const proxy = makeBuyerProxyWithPeers([first, second], [first, second], permissiveRouter())
+    const attempts: string[] = []
+    const body = `{"error":{"code":"flights_${statusCode}","detail":"from the flights API"}}`
+    ;(proxy as any)._node.sendRequest = async (peer: PeerInfo, request: { requestId: string }) => {
+      attempts.push(peer.peerId)
+      return { requestId: request.requestId, statusCode, headers: { 'content-type': 'application/json', 'x-antseed-data-response': 'provider' }, body: Buffer.from(body) }
+    }
+
+    const res = await invokeProxy(proxy, makeProxyRequest({ path: '/v1/data/flights/book', body: { flight: 'LY1' } }))
+
+    assert.equal(res.statusCode, statusCode)
+    assert.equal(res.body, body)
+    assert.deepEqual(attempts, [first.peerId])
+  })
+}
+
+test('a data path whose service does not read is refused with 400 before any seller is asked', async () => {
+  const data = makeDataPeer('a')
+  const proxy = makeBuyerProxyWithPeers([data], [data], permissiveRouter())
+  let sent = 0
+  ;(proxy as any)._node.sendRequest = async () => { sent += 1; throw new Error('must not be sent') }
+
+  for (const path of ['/v1/data/%ZZ/search', '/v1/data/', '/v1/data/%20/search']) {
+    const res = await invokeProxy(proxy, makeProxyRequest({ path, body: { flight: 'LY1' } }))
+    assert.equal(res.statusCode, 400, path)
+    assert.equal(JSON.parse(res.body).error.code, 'invalid_request_path')
+  }
+  assert.equal(sent, 0)
+})
+
+test('a data POST waits for its seller in full, while a data GET may give up early for another', async () => {
+  for (const [method, expected] of [['POST', 0], ['GET', 1]] as const) {
+    const first = makeDataPeer('a', 95)
+    const second = makeDataPeer('b', 80)
+    const proxy = makeBuyerProxyWithPeers([first, second], [first, second], permissiveRouter())
+    let timeouts = 0
+    const original = (proxy as any)._attemptTimeoutMs.bind(proxy)
+    ;(proxy as any)._attemptTimeoutMs = (...args: unknown[]) => { timeouts += 1; return original(...args) }
+    ;(proxy as any)._node.sendRequest = async (_peer: PeerInfo, request: { requestId: string }) => (
+      { requestId: request.requestId, statusCode: 200, headers: { 'content-type': 'application/json' }, body: Buffer.from('{"flights":[]}') }
+    )
+
+    const res = await invokeProxy(proxy, makeProxyRequest(method === 'GET'
+      ? { method, path: '/v1/data/flights/search', rawBody: '' }
+      : { path: '/v1/data/flights/book', body: { flight: 'LY1' } }))
+
+    assert.equal(res.statusCode, 200)
+    assert.equal(timeouts, expected, method)
+  }
 })
 
 test('a model whose every seller reports it failing gets a self health error, not model_not_found', async () => {
@@ -7519,6 +8472,98 @@ test('a seller whose signed response fails verification falls behind; buyer-side
   assert.deepEqual(attempts, [pricier.peerId])
 })
 
+test('a data service keeps its own health, apart from a model and from a data service whose name differs only in case', async () => {
+  const twoServices = (seed: string, priceUsd: number): PeerInfo => {
+    const peer = makeDataPeer(seed, 90)
+    const model = { version: 1, components: [{ unit: 'completed_requests', priceUsd }] }
+    peer.providerServiceApiProtocols = { api402: { services: { flights: ['http-402'], Flights: ['http-402'] } } }
+    peer.providerServiceUnitBillingModels = { api402: { services: { flights: { 'http-402': model }, Flights: { 'http-402': model } } } } as never
+    return peer
+  }
+  const clock = makeTestClock()
+  const cheap = twoServices('a', 0.004)
+  const pricier = twoServices('b', 0.005)
+  const node = Object.assign(new EventEmitter(), { router: permissiveRouter() })
+  const proxy = new BuyerProxy({ adaptiveRouting: { spreadTolerance: 0, explorationRate: 0 }, port: 0, dataDir: '/tmp/antseed-test', node: node as any, now: clock.now, routingPreferences: priceAndTrustPreferences })
+  ;(proxy as any)._getPeers = async () => [cheap, pricier]
+  ;(proxy as any)._cacheLastUpdatedAtMs = Date.now()
+  const attempts: string[] = []
+  let failing: string | null = null
+  ;(proxy as any)._node.sendRequest = async (peer: PeerInfo, request: { requestId: string }) => {
+    attempts.push(peer.peerId)
+    const statusCode = peer.peerId === failing ? 503 : 200
+    return { requestId: request.requestId, statusCode, headers: { 'content-type': 'application/json' }, body: Buffer.from('{"flights":[]}') }
+  }
+  const call = async (service: string): Promise<string[]> => {
+    attempts.length = 0
+    await invokeProxy(proxy, makeProxyRequest({ method: 'GET', path: `/v1/data/${service}/search?from=TLV` }))
+    return [...attempts]
+  }
+
+  // A model called `flights` failing on the cheaper seller, and its data API `Flights`, leave `flights` alone.
+  // (A service with no record of its own borrows the seller's others at half weight: give it one.)
+  ;(proxy as any)._recordSellerSuccess(cheap.peerId, 'flights', { firstTokenMs: 100, outputTokens: 0, streamed: false }, true)
+  for (let i = 0; i < 3; i += 1) (proxy as any)._recordSellerFailure(cheap.peerId, 'flights', 'HTTP 503')
+  for (let i = 0; i < 3; i += 1) (proxy as any)._recordSellerFailure(cheap.peerId, 'Flights', 'HTTP 503', 1, true)
+  assert.deepEqual(await call('flights'), [cheap.peerId])
+  assert.deepEqual(await call('Flights'), [pricier.peerId])
+
+  // A receipt failing verification on a data call counts against that data service, not a model of its name.
+  node.emit('response-auth', { requestId: 'r1', sellerPeerId: pricier.peerId, advertisedService: 'Flights', dataCall: false, verified: false, verificationError: 'response_hash_mismatch' })
+  assert.deepEqual(await call('Flights'), [pricier.peerId])
+  for (let i = 0; i < 3; i += 1) {
+    node.emit('response-auth', { requestId: `r${i + 2}`, sellerPeerId: cheap.peerId, advertisedService: 'flights', dataCall: true, verified: false, verificationError: 'response_hash_mismatch' })
+  }
+  assert.deepEqual(await call('flights'), [pricier.peerId])
+
+  // A failed call that another seller then served is written under the data service's own record.
+  const failuresOf = (dataCall: boolean): number => {
+    const key = (proxy as any)._healthServiceKey('flights', dataCall)
+    return (proxy as any)._sellerHealth.hasRecord(pricier.peerId, key) ? (proxy as any)._sellerHealth.stats(pricier.peerId, key, clock.now()).failures : 0
+  }
+  const [dataBefore, modelBefore] = [failuresOf(true), failuresOf(false)]
+  failing = pricier.peerId
+  assert.deepEqual(await call('flights'), [pricier.peerId, cheap.peerId])
+  assert.ok(failuresOf(true) > dataBefore)
+  assert.equal(failuresOf(false), modelBefore)
+})
+
+test("a data write's API client error is not held against its seller, and its long retry-after sends later calls elsewhere", async () => {
+  const clock = makeTestClock()
+  const cheap = makeDataPeer('a', 90)
+  const pricier = makeDataPeer('b', 90)
+  pricier.providerServiceUnitBillingModels = { api402: { services: { flights: { 'http-402': { version: 1, components: [{ unit: 'completed_requests', priceUsd: 0.006 }] } } } } }
+  const proxy = makeBuyerProxyWithPeers([cheap, pricier], [cheap, pricier], permissiveRouter(), clock.now, priceAndTrustPreferences)
+  const attempts: string[] = []
+  let answer: { statusCode: number; headers: Record<string, string> } = { statusCode: 401, headers: {} }
+  ;(proxy as any)._node.sendRequest = async (peer: PeerInfo, request: { requestId: string }) => {
+    attempts.push(peer.peerId)
+    const headers = { 'content-type': 'application/json', 'x-antseed-data-response': 'provider', ...answer.headers }
+    return { requestId: request.requestId, statusCode: answer.statusCode, headers, body: Buffer.from('{"error":"bad passport"}') }
+  }
+  const write = async (): Promise<number> => {
+    attempts.length = 0
+    return (await invokeProxy(proxy, makeProxyRequest({ path: '/v1/data/flights/orders', body: { passport: 'X' } }))).statusCode
+  }
+  const dataFailures = (peer: PeerInfo): number => {
+    const key = (proxy as any)._healthServiceKey('flights', true)
+    return (proxy as any)._sellerHealth.hasRecord(peer.peerId, key) ? (proxy as any)._sellerHealth.stats(peer.peerId, key, clock.now()).failures : 0
+  }
+
+  // The API refused the call: it may be the call's fault, and nothing else served it to tell.
+  for (let i = 0; i < 3; i += 1) assert.equal(await write(), 401)
+  assert.deepEqual(attempts, [cheap.peerId])
+  assert.equal(dataFailures(cheap), 0)
+
+  // A busy answer with a long retry-after: the write is not sent again, and later calls go to the other seller first.
+  answer = { statusCode: 429, headers: { 'retry-after': '3600' } }
+  assert.equal(await write(), 429)
+  assert.deepEqual(attempts, [cheap.peerId])
+  answer = { statusCode: 200, headers: {} }
+  assert.equal(await write(), 200)
+  assert.deepEqual(attempts, [pricier.peerId])
+})
+
 test('failures fade with time, with no timer: a seller that failed a while ago is first again', async () => {
   const clock = makeTestClock()
   const { cheap, pricier } = makeModelSellers()
@@ -8894,6 +9939,39 @@ test('a buyer payment negotiation failure counts like a busy answer, flat or ada
   // Any other 503 is still the seller's.
   assert.equal(classifyFailedAttempt({ done: false, statusCode: 503, responseBody: Buffer.from('{"error":"overloaded"}'), responseHeaders: {}, errorMessage: null }).sellerOnly, true)
   assert.equal(healthStatusFor({ statusCode: 503, body: Buffer.from('{"error":"overloaded"}') }), 503)
+})
+
+test("a seller's refusal to relay a data API's answer is the seller answering, while the API's own 502 is not", () => {
+  const refusal = Buffer.from(JSON.stringify({ error: { code: 'data_response_undecodable', message: 'corrupt' } }))
+  const plain = { 'content-type': 'application/json' }
+  const failure = (statusCode: number, responseHeaders: Record<string, string>, dataCall: boolean) =>
+    (({ sellerOnly, weight }) => ({ sellerOnly, weight }))(classifyFailedAttempt({ done: false, statusCode, responseBody: refusal, responseHeaders, errorMessage: null }, dataCall))
+  assert.equal(healthStatusFor({ statusCode: 502, headers: plain, body: refusal }, true), 200)
+  assert.deepEqual(failure(502, {}, true), { sellerOnly: false, weight: 0 })
+  // The same body as the data API's own answer, marked by the seller, is that API's 502.
+  const marked = { 'x-antseed-data-response': 'provider' }
+  assert.equal(healthStatusFor({ statusCode: 502, headers: marked, body: refusal }, true), 502)
+  assert.deepEqual(failure(502, marked, true), { sellerOnly: true, weight: 1 })
+  // Only a data call can carry a relay refusal: any other call's 502 is its seller's, whatever its body.
+  assert.equal(healthStatusFor({ statusCode: 502, headers: plain, body: refusal }), 502)
+  assert.deepEqual(failure(502, {}, false), { sellerOnly: true, weight: 1 })
+})
+
+test("a data API's own client error counts against its seller only when another seller then serves the call", () => {
+  const body = Buffer.from(JSON.stringify({ error: 'bad passport number' }))
+  const marked = { 'content-type': 'application/json', 'x-antseed-data-response': 'provider' }
+  const failure = (statusCode: number, responseHeaders: Record<string, string>, dataCall: boolean) =>
+    (({ sellerOnly, weight }) => ({ sellerOnly, weight }))(classifyFailedAttempt({ done: false, statusCode, responseBody: body, responseHeaders, errorMessage: null }, dataCall))
+  for (const statusCode of [401, 403]) {
+    assert.deepEqual(failure(statusCode, marked, true), { sellerOnly: false, weight: 1 })
+    assert.equal(healthStatusFor({ statusCode, headers: marked, body }, true), 200)
+    // An unmarked 401 or 403 is the node's or the seller's, and a chat call's stays the seller's.
+    assert.deepEqual(failure(statusCode, { 'content-type': 'application/json' }, true), { sellerOnly: true, weight: 1 })
+    assert.deepEqual(failure(statusCode, marked, false), { sellerOnly: true, weight: 1 })
+    assert.equal(healthStatusFor({ statusCode, headers: marked, body }), statusCode)
+  }
+  // The API's busy answer is busy, as for any seller.
+  assert.equal(healthStatusFor({ statusCode: 429, headers: marked, body }, true), 429)
 })
 
 test('speech requests route only to speech services and return the audio unchanged', async () => {

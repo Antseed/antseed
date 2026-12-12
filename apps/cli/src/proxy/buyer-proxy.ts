@@ -1,4 +1,4 @@
-import { nativeVideoRoute, type NativeVideoProtocol } from '@antseed/api-adapter'
+import { DATA_SERVICE_PATH_PREFIX, dataServiceRoute, isDataProviderResponse, isDataRelayRefusal, loggableRequestTarget, nativeVideoRoute, withDataService, type NativeVideoProtocol } from '@antseed/api-adapter'
 import { ResourceRoutes } from './resource-routes.js'
 import { prepareVideoRequest, recordVideoAcceptance } from './native-video-proxy.js'
 import { downloadVideo, VideoDownloadSlots } from './video-download.js'
@@ -42,11 +42,13 @@ import {
   rankModelRoutes,
   rotateEqualReputationHead,
   SellerHealthBook,
+  dataServiceHealthKey,
   orderAdaptiveRoutes,
   reportedSuccessPrior,
   adaptiveFirstTokenTimeoutMs,
   sanitizePeerDisplayName,
   speechOfferUsdPerCharacter,
+  dataOfferUsdPerRequest,
   speechVoiceProblem,
   type AntseedNode,
   type FaultAttribution,
@@ -80,6 +82,7 @@ import {
   createStreamingAdapter,
   detectRequestServiceApiProtocol,
   extractRequestBodyFields,
+  isDataServiceProtocol,
   type ServiceApiProtocol,
   type ServiceApiResponseTransformResult,
   type StreamingResponseAdapter,
@@ -93,8 +96,9 @@ import {
   DEBUG,
   log,
   extractRequestedService,
+  rewritePeerPinnedDataService,
   summarizeRequestShape,
-  summarizeErrorResponse,
+  summarizeErrorForLog,
   requestWantsStreaming,
   parsePeerPinnedService,
   rewritePeerPinnedServiceInBody,
@@ -123,6 +127,7 @@ import {
   findFailingServiceRoutes,
   findMissingRouteParameters,
   findUnannouncedRequestParameters,
+  dataServiceProviderCount,
   findExactAdvertisedServiceOffer,
   findAdvertisedServiceProtocols,
   findFailingServiceOffers,
@@ -146,6 +151,7 @@ import {
   ROUTER_SERVICE_HEADER,
   withoutRouterHeaders,
   attachStreamingAntseedHeaders,
+  type DataLocationRoute,
 } from './telemetry.js'
 import { DEFAULT_BUYER_PEER_REFRESH_INTERVAL_MS } from '../config/defaults.js'
 import {
@@ -363,6 +369,7 @@ const PEER_STATE_PERSIST_INTERVAL_MS = 30_000
 const ZERO_ADDRESS = '0x0000000000000000000000000000000000000000'
 
 
+
 /** Exact USDC decimal string from base units, e.g. 1500000n -> "1.500000". */
 function formatUsdcBaseUnits(amount: bigint): string {
   const sign = amount < 0n ? '-' : ''
@@ -486,6 +493,7 @@ type FailedAttempt = {
    * count only when another seller then serves it.
    */
   sellerOnly: boolean
+  /** How much it counts against the seller; 0 never counts, whoever then serves the request. */
   weight: number
 }
 
@@ -509,18 +517,42 @@ function isBuyerPaymentNegotiationError(body: Buffer): boolean {
  * busy, which never escalates to a cooldown.
  * @internal Exported for tests.
  */
-export function healthStatusFor(response: { statusCode: number; body: Uint8Array }): number {
+export function healthStatusFor(response: { statusCode: number; headers?: Record<string, string>; body: Uint8Array }, dataCall = false): number {
+  if (dataCall && response.headers) {
+    const headers = response.headers
+    // A seller's refusal to relay a data API's answer (too large, undecodable) is the seller answering:
+    // what failed is that API's answer, which a smaller call through the same seller would not repeat.
+    if (isDataRelayRefusal({ statusCode: response.statusCode, headers, body: response.body })) return 200
+    // So is the API's own client error (busy aside): it may be about the call, not the seller.
+    if (isDataApiClientError(response.statusCode, headers) && response.statusCode !== 429) return 200
+  }
   if (response.statusCode >= 500 && isBuyerPaymentNegotiationError(Buffer.from(response.body.buffer, response.body.byteOffset, response.body.byteLength))) return 429
   return response.statusCode
 }
 
+/** A data API's own 4xx answer, as the seller marked it (never one the node or Antseed wrote). */
+function isDataApiClientError(statusCode: number, headers: Record<string, string>): boolean {
+  return statusCode >= 400 && statusCode < 500 && isDataProviderResponse({ headers })
+}
+
 /** @internal Exported for tests. */
-export function classifyFailedAttempt(result: DispatchFailure): FailedAttempt {
+export function classifyFailedAttempt(result: DispatchFailure, dataCall = false): FailedAttempt {
+  // The data API's answer, not the seller, failed: it never counts against the seller, even when
+  // another seller then serves the call (that seller may relay a different provider's answer).
+  // Only a data call can carry one: any other call's 502 is its seller's, whatever its body says.
+  if (dataCall && isDataRelayRefusal({ statusCode: result.statusCode, headers: result.responseHeaders, body: result.responseBody })) {
+    return { description: `HTTP ${result.statusCode} (the data API's answer could not be relayed)`, sellerOnly: false, weight: 0 }
+  }
   if (result.emptyAnswer) return { description: 'answered with no text or tool call', sellerOnly: false, weight: 1 }
   if (result.timedOut) return { description: result.errorMessage ?? 'no answer in time', sellerOnly: true, weight: 0.5 }
   if (result.errorMessage) return { description: `request failed (${result.errorMessage.split('\n')[0]!.slice(0, 120)})`, sellerOnly: true, weight: 1 }
   // Busy is not broken: it costs the seller less, and only when another seller served.
   if (result.statusCode === 429) return { description: 'HTTP 429 (busy)', sellerOnly: false, weight: 0.5 }
+  // A data API's own client error (a 401 or 403 among them) may be about the call as much as the
+  // seller's account: like any client error, it counts only when another seller then serves the call.
+  if (dataCall && isDataApiClientError(result.statusCode, result.responseHeaders)) {
+    return { description: `HTTP ${result.statusCode} (the data API's own answer)`, sellerOnly: false, weight: 1 }
+  }
   // The buyer's own payment state with the seller (a catch-up still short, a
   // channel being recovered) is transient and partly the buyer's: count it
   // like busy, not as a broken seller.
@@ -534,6 +566,8 @@ export function classifyFailedAttempt(result: DispatchFailure): FailedAttempt {
  * for requests sharing it to land where their cache is.
  */
 function promptCacheKey(request: SerializedHttpRequest): string | null {
+  // A data operation's body is the API's own: a `prompt_cache_key` in it asks nothing of Antseed.
+  if (dataServiceRoute(request)) return null
   const value = extractRequestBodyFields(request.headers, request.body)?.['prompt_cache_key']
   return typeof value === 'string' && value.trim() ? `cache:${value.trim().slice(0, 256)}` : null
 }
@@ -558,8 +592,11 @@ function conversationKeySource(
 /**
  * Size of a request, for weighing a seller's price against its speed: input
  * from the body size (~4 bytes a token), output from the requested cap.
+ * A data call is one unstreamed answer priced per request: its body's
+ * `stream` or `max_tokens` fields are the API's own, so they are not read.
  */
-function requestShape(request: SerializedHttpRequest): RouteRequestShape {
+export function requestShape(request: SerializedHttpRequest): RouteRequestShape {
+  if (dataServiceRoute(request)) return { inputTokens: 0, outputTokens: 0, streamed: false }
   const fields = extractRequestBodyFields(request.headers, request.body)
   const cap = [fields?.['max_tokens'], fields?.['max_completion_tokens'], fields?.['max_output_tokens']]
     .find((value): value is number => typeof value === 'number' && Number.isFinite(value) && value > 0)
@@ -685,6 +722,9 @@ function sameRoutingServiceTarget(a: RoutingServiceTarget | undefined, b: Routin
 
 /** Returns `request` with its effective service/model field rewritten to `serviceId`, or unchanged if nothing rewrote. */
 function withRoutedModel(request: SerializedHttpRequest, serviceId: string): SerializedHttpRequest {
+  // A data request names its service in the path. Its body is the operation's own and is never rewritten.
+  const dataRequest = withDataService(request, serviceId)
+  if (dataRequest) return dataRequest
   const rewritten = rewriteRoutedServiceInBody(request.body, request.headers, serviceId)
   return rewritten.overridden
     ? { ...request, body: rewritten.body, headers: rewritten.headers }
@@ -904,6 +944,8 @@ type PeerDispatchResult =
     emptyAnswer?: boolean
     /** Given up on after the per-attempt timeout: slow, not necessarily broken. */
     timedOut?: boolean
+    /** A data API's answer: it keeps its representation headers (encoding, range) when it reaches the client. */
+    dataCall?: boolean
   }
 
 export type DispatchFailure = Extract<PeerDispatchResult, { done: false }>
@@ -916,7 +958,7 @@ function writeDispatchFailure(res: ServerResponse, result: DispatchFailure): voi
   if (res.headersSent || res.writableEnded) return
   traceFor(res)?.noteFailure(result)
   // A refusal can carry the seller's own headers: never let it name a router.
-  res.writeHead(result.statusCode, withoutRouterHeaders(result.responseHeaders))
+  res.writeHead(result.statusCode, withoutRouterHeaders(result.responseHeaders, result.dataCall === true))
   res.end(result.responseBody)
 }
 
@@ -956,6 +998,9 @@ function classifyAdaptedStream(outcome: StreamingResponseOutcome, clientAborted:
   if (outcome === 'no_answer') return 'empty'
   return 'other'
 }
+
+/** Data operations that change nothing, so another seller may repeat them without a write running twice. */
+const SAFE_DATA_METHODS = new Set(['GET', 'HEAD', 'OPTIONS'])
 
 function isBuyerFault(result: DispatchFailure): boolean {
   return result.responseHeaders[ANTSEED_FAULT_ATTRIBUTION_HEADER]?.toLowerCase() === 'buyer'
@@ -1794,7 +1839,7 @@ export class BuyerProxy {
         if (event.verified || !isSellerVerificationFailure(event.verificationError)) return
         // A forged or mismatched receipt can only be the seller's doing: it
         // counts as several failed requests.
-        this._recordSellerFailure(event.sellerPeerId, event.advertisedService, `response failed verification (${event.verificationError})`, 3)
+        this._recordSellerFailure(event.sellerPeerId, event.advertisedService, `response failed verification (${event.verificationError})`, 3, event.dataCall === true)
         log(`Peer ${event.sellerPeerId.slice(0, 12)}... response failed verification (${event.verificationError}); counted against its ${event.advertisedService} health.`)
       })
     }
@@ -2048,9 +2093,14 @@ export class BuyerProxy {
     return { trust: raw === null ? null : cut ? raw * DIFF_VERIFICATION_REPUTATION_MULTIPLIER : raw, raw, cut }
   }
 
-  /** Health is tracked per seller and model: one seller can serve a small model fast and a large one slowly. */
-  private _healthServiceKey(serviceId: string | null): string | null {
-    return serviceId ? policyModelKey(serviceId) : null
+  /**
+   * Health is tracked per seller and model: one seller can serve a small model fast and a large one slowly.
+   * A data service keeps its own record under its exact name (see `dataServiceHealthKey`), apart from a
+   * model of the same name and from another data service whose name differs only in case.
+   */
+  private _healthServiceKey(serviceId: string | null, dataCall = false): string | null {
+    if (!serviceId) return null
+    return dataCall ? dataServiceHealthKey(serviceId) : policyModelKey(serviceId)
   }
 
   /**
@@ -2071,20 +2121,21 @@ export class BuyerProxy {
   private _attemptTimeoutMs(
     timedLike: { peerId: string; serviceId: string },
     shape: Pick<RouteRequestShape, 'outputTokens' | 'streamed'>,
+    dataCall = false,
   ): number | null {
-    const stats = this._sellerHealth.stats(timedLike.peerId, this._healthServiceKey(timedLike.serviceId), this._now())
+    const stats = this._sellerHealth.stats(timedLike.peerId, this._healthServiceKey(timedLike.serviceId, dataCall), this._now())
     return adaptiveFirstTokenTimeoutMs(stats, shape.outputTokens, shape.streamed === true)
   }
 
   /** A seller answered: count the success and how fast the answer came. */
-  private _recordSellerSuccess(peerId: string, serviceId: string | null, timing: SellerSuccessSample): void {
-    this._sellerHealth.recordSuccess(peerId, this._healthServiceKey(serviceId), this._now(), timing)
+  private _recordSellerSuccess(peerId: string, serviceId: string | null, timing: SellerSuccessSample, dataCall = false): void {
+    this._sellerHealth.recordSuccess(peerId, this._healthServiceKey(serviceId, dataCall), this._now(), timing)
     this._schedulePeerStatePersist()
   }
 
   /** A seller failed a request: count it against that seller and model. */
-  private _recordSellerFailure(peerId: string, serviceId: string | null, reason: string, weight = 1): void {
-    this._sellerHealth.recordFailure(peerId, this._healthServiceKey(serviceId), this._now(), reason, weight)
+  private _recordSellerFailure(peerId: string, serviceId: string | null, reason: string, weight = 1, dataCall = false): void {
+    this._sellerHealth.recordFailure(peerId, this._healthServiceKey(serviceId, dataCall), this._now(), reason, weight)
     this._schedulePeerStatePersist()
   }
 
@@ -2124,6 +2175,7 @@ export class BuyerProxy {
     openChannels?: () => Set<string> | null
   }) {
     const { modelPeers, modelPlans, request, shape, requestProtocol, requestedService, explicitProvider, requiredParameters } = input
+    const dataRoute = isDataServiceProtocol(requestProtocol)
     const policyRouter = this._node.router as BuyerPolicyRouter | null | undefined
     const requestPolicy = input.requestPolicy
     // Under a gateway policy the buyer's config is the top level of the
@@ -2193,6 +2245,7 @@ export class BuyerProxy {
         outputUsdPerMillion: offer.outputUsdPerMillion ?? null,
         minImageUsdPerImage: offer.minImageUsdPerImage ?? null,
         speechUsdPerCharacter: speechOfferUsdPerCharacter(offer),
+        dataUsdPerRequest: dataRoute ? dataOfferUsdPerRequest(offer) : null,
       })
     }
     const now = this._now()
@@ -2278,12 +2331,12 @@ export class BuyerProxy {
     // reorders afterwards, but still tries unhealthy sellers late.
     const adaptive = orderAdaptiveRoutes(candidates, (candidate) => ({
       peerId: candidate.peerId,
-      serviceId: this._healthServiceKey(candidate.serviceId),
+      serviceId: this._healthServiceKey(candidate.serviceId, dataRoute),
       inputUsdPerMillion: candidate.inputUsdPerMillion,
       outputUsdPerMillion: candidate.outputUsdPerMillion,
-      requestUsd: candidate.speechUsdPerCharacter != null && speechCharacters !== null
+      requestUsd: candidate.dataUsdPerRequest ?? (candidate.speechUsdPerCharacter != null && speechCharacters !== null
         ? candidate.speechUsdPerCharacter * speechCharacters
-        : candidate.minImageUsdPerImage,
+        : candidate.minImageUsdPerImage),
       coolingDown: isCooling(candidate) || isRateLimited(candidate),
       ...(openChannels ? { channelOpen: modelRouteTotalPrice(candidate) === 0 || openChannels.has(candidate.peerId.toLowerCase()) } : {}),
       saturated: typeof candidate.peer.maxConcurrency === 'number' && candidate.peer.maxConcurrency > 0
@@ -2380,7 +2433,7 @@ export class BuyerProxy {
       if (latency !== null) verdict.reasons.push(`first token ~${Math.round(latency)}ms`)
       const throughput = health.observedTokensPerSecond
       if (throughput !== null) verdict.reasons.push(`~${Math.round(throughput)} tok/s`)
-      const healthKey = this._healthServiceKey(candidate.serviceId)
+      const healthKey = this._healthServiceKey(candidate.serviceId, dataRoute)
       const stats = health.stats
       const inPool = pool.includes(candidate)
       const maxConcurrency = typeof candidate.peer.maxConcurrency === 'number' && candidate.peer.maxConcurrency > 0 ? candidate.peer.maxConcurrency : null
@@ -4447,7 +4500,14 @@ export class BuyerProxy {
         modelId = modelIdRaw.trim()
       }
       const modelKey = canonicalModelKey(modelId)
-      const model = models.find((entry) => canonicalModelKey(entry.id) === modelKey)
+      // A model is found by its id or a canonical alias, as before data services existed. A data
+      // service has one exact name and no alias, and is found only under `?type=data`: a client
+      // that knows models only never sees one.
+      const isModel = (entry: (typeof models)[number]): boolean => entry.type !== 'data'
+      const model = parseModelTypeFilter(url.searchParams.get('type')) === 'data'
+        ? models.find((entry) => !isModel(entry) && entry.id === modelId)
+        : models.find((entry) => isModel(entry) && entry.id === modelId)
+          ?? models.find((entry) => isModel(entry) && canonicalModelKey(entry.id) === modelKey)
       if (!model) {
         res.writeHead(404, responseHeaders)
         res.end(JSON.stringify({
@@ -4469,7 +4529,7 @@ export class BuyerProxy {
       res.writeHead(400, responseHeaders)
       res.end(JSON.stringify({
         error: {
-          message: `Unknown model type "${url.searchParams.get('type') ?? ''}" — expected "text", "images", "decisions", "videos", "speech", or "routers".`,
+          message: `Unknown model type "${url.searchParams.get('type') ?? ''}" — expected "text", "images", "decisions", "videos", "speech", "data", or "routers".`,
           type: 'invalid_request_error',
           param: 'type',
         },
@@ -4485,7 +4545,9 @@ export class BuyerProxy {
       return
     }
 
-    const data = typeFilter === 'all' ? models : models.filter((entry) => entry.type === typeFilter)
+    // Data services are listed only when asked for (`?type=data`): a client that reads every entry
+    // as a model (the console's network catalog among them) would offer one as a text model.
+    const data = typeFilter === 'all' ? models.filter((entry) => entry.type !== 'data') : models.filter((entry) => entry.type === typeFilter)
     log(`GET /v1/models answered locally: ${data.length} models across ${peers.length} peers${typeFilter ? ` (type=${typeFilter})` : ''}`)
     res.writeHead(200, responseHeaders)
     res.end(JSON.stringify({ object: 'list', data }))
@@ -4624,7 +4686,7 @@ export class BuyerProxy {
     const method = req.method ?? 'GET'
     const path = req.url ?? '/'
 
-    log(`${method} ${path}`)
+    log(`${method} ${loggableRequestTarget(path)}`)
 
     // Every route spends from the deposit or changes local state: only local
     // clients and local pages may reach it (see local-request-guard.ts).
@@ -4645,6 +4707,9 @@ export class BuyerProxy {
     // Only proxy known API paths — reject everything else with 404
     const normalizedPath = path.split('?')[0]?.trim().toLowerCase() ?? '/'
     const nativeVideo = nativeVideoRoute({ method, path })
+    // A data operation's path is the API's own (`/v1/data/flights/messages` is not a chat),
+    // and its body is the operation's input: never read for routing options or a conversation.
+    const isDataRequest = dataServiceRoute({ path }) !== null
     const isKnownApiPath = nativeVideo !== null ||
       normalizedPath.startsWith('/v1/messages') ||
       normalizedPath.startsWith('/v1/chat/completions') ||
@@ -4653,10 +4718,38 @@ export class BuyerProxy {
       normalizedPath.startsWith('/v1/images/edits') ||
       normalizedPath === '/v1/audio/speech' ||
       normalizedPath.startsWith('/v1/systemone') ||
+      normalizedPath.startsWith(DATA_SERVICE_PATH_PREFIX) ||
       normalizedPath.startsWith('/v1/models')
     if (!isKnownApiPath) {
       res.writeHead(404, { 'content-type': 'application/json' })
       res.end(JSON.stringify({ error: { message: 'Not found', type: 'invalid_request_error' } }))
+      return
+    }
+    if (normalizedPath.startsWith(DATA_SERVICE_PATH_PREFIX)) {
+      // A data answer is an API's own document, of any type: a browser opened to one runs no
+      // script and has no origin, so it cannot act on this proxy's endpoints.
+      res.setHeader('content-security-policy', 'sandbox')
+      res.setHeader('x-content-type-options', 'nosniff')
+    }
+    // A data path whose service does not read (a malformed escape, no name) is refused here:
+    // read as anything else, its body would name the route.
+    if (normalizedPath.startsWith(DATA_SERVICE_PATH_PREFIX) && !isDataRequest) {
+      res.writeHead(400, { 'content-type': 'application/json' })
+      res.end(JSON.stringify({ error: {
+        message: `A data request names its service in the path: ${DATA_SERVICE_PATH_PREFIX}<service>/<path>.`,
+        type: 'invalid_request_error',
+        code: 'invalid_request_path',
+      } }))
+      return
+    }
+
+    // OPTIONS is a data operation, sent on and paid for like any other. A browser's CORS preflight
+    // (an Origin and an Access-Control-Request-Method) is not: it is answered here, never sent on,
+    // and grants nothing. API calls get no cross-origin access, an inference call none either, so a
+    // page on another origin never sends the call the preflight asked about.
+    if (isDataRequest && method === 'OPTIONS' && req.headers.origin !== undefined && req.headers['access-control-request-method'] !== undefined) {
+      res.writeHead(204)
+      res.end()
       return
     }
 
@@ -4671,7 +4764,7 @@ export class BuyerProxy {
     // a turn — Anthropic tools call it before most turns to size the context.
     // Answering it locally keeps it off the wire: routed to a seller it costs
     // a full inference and answers in a shape the caller cannot read.
-    if (method === 'POST' && isCountTokensPath(normalizedPath)) {
+    if (method === 'POST' && !isDataRequest && isCountTokensPath(normalizedPath)) {
       const inputTokens = estimateAnthropicPromptTokens(new Uint8Array(body))
       log(`count_tokens answered locally: ${inputTokens} tokens`)
       res.writeHead(200, { 'content-type': 'application/json' })
@@ -4815,9 +4908,12 @@ export class BuyerProxy {
     // Per-request routing options (`routing` in the body) are read here and
     // stripped, so they never reach a seller, whatever the model. A malformed
     // `routing` is reported only when a router serves the request.
+    // A completion request: its body carries the routing options and the conversation identity.
+    // A data call never does, whatever its path.
+    const isConversationRequest = method === 'POST' && !isDataRequest && isCompletionRequestPath(path)
     let routingOptions: RequestRoutingOptions = {}
     let invalidRouting: string | null = null
-    if (method === 'POST' && isCompletionRequestPath(path)) {
+    if (isConversationRequest) {
       const taken = takeRoutingOptions(serializedReq)
       if (taken.kind === 'options') {
         serializedReq = taken.request
@@ -4849,7 +4945,6 @@ export class BuyerProxy {
     // automatically selected routes become soft affinity, so later turns stay
     // on the same seller unless it is cooling, unavailable, or fails retryably.
     // Subagent sessions inherit their parent chat's route.
-    const isConversationRequest = method === 'POST' && isCompletionRequestPath(path)
     const conversationBody = isConversationRequest
       ? parseRequestBodyObject(serializedReq.body, serializedReq.headers)
       : null
@@ -4879,7 +4974,8 @@ export class BuyerProxy {
     // Use this chat's router override when present; otherwise follow the buyer's default choice.
     const conversationSelection = storedConversation?.routingSelection ?? null
     // Keep this request's choice stable; later selection changes affect subsequent requests.
-    const routerSelection = structuredClone(conversationSelection ?? this._defaultRouter)
+    // A data request names its service in its path: no router ranks it, whatever the default.
+    const routerSelection = isDataRequest ? null : structuredClone(conversationSelection ?? this._defaultRouter)
     const storedAutoRoute = storedConversation?.peerSource === 'auto' && storedConversation.pinnedModel
       ? parsePeerPinnedService(storedConversation.pinnedModel)
       : null
@@ -4942,7 +5038,8 @@ export class BuyerProxy {
     const routerPinSource = rawService === ROUTED_MODEL_ALIAS
       ? aliasTarget
       : systemRoutedModel && userChatPin ? userChatPin : rawService
-    const pinnedRouter = await this._resolvePinnedRouter(routerPinSource)
+    // A data service named like the alias stands for itself, never for a default model that pins a router.
+    const pinnedRouter = isDataRequest ? null : await this._resolvePinnedRouter(routerPinSource)
     const autoRequested = routerSelection !== null
       && rawService === ROUTED_MODEL_ALIAS
     const chatModelPin = storedConversation?.peerSource === 'user' ? chatPinnedModel : null
@@ -5203,7 +5300,12 @@ export class BuyerProxy {
     // so the regular `<peerId>@<service>` pin rewrite below picks up the
     // substituted value. Tools connected to the buyer without a gateway can
     // carry the alias, so route changes apply without config rewrites.
-    const aliasResult = substituteRoutedModelAlias(serializedReq.body, serializedReq.headers, effectiveRoutedModel)
+    // A data service is named in the path. Its body is the operation's own:
+    // a `model` or `service` field there is the provider's, never a route.
+    const isDataRequest = dataServiceRoute(serializedReq) !== null
+    const aliasResult = isDataRequest
+      ? { body: serializedReq.body, headers: serializedReq.headers, aliasRequested: false, substituted: false }
+      : substituteRoutedModelAlias(serializedReq.body, serializedReq.headers, effectiveRoutedModel)
     if (aliasResult.aliasRequested && !aliasResult.substituted) {
       log(`Request rejected: model alias "${ROUTED_MODEL_ALIAS}" with no default route set`)
       res.writeHead(400, { 'content-type': 'application/json' })
@@ -5230,7 +5332,7 @@ export class BuyerProxy {
     // does for alias-carrying configs; otherwise pinning a chat in the
     // desktop silently does nothing for intercepted apps.
     let chatPinOverrideApplied = false
-    if (systemRoutedModel && !aliasResult.aliasRequested && chatPinnedModel) {
+    if (!isDataRequest && systemRoutedModel && !aliasResult.aliasRequested && chatPinnedModel) {
       const pinOverride = overrideRoutedModelInBody(serializedReq.body, serializedReq.headers, chatPinnedModel)
       if (pinOverride.overridden) {
         serializedReq = { ...serializedReq, body: pinOverride.body, headers: pinOverride.headers }
@@ -5329,19 +5431,30 @@ export class BuyerProxy {
       : null
 
     const nativeVideo = nativeVideoRoute(request)
+    // A data operation other than a read may already have run upstream when its answer
+    // fails to arrive, and another seller cannot tell. It moves to another seller only
+    // after a refusal that comes before the operation runs.
+    const dataCall = dataServiceRoute(request)
+    const dataCallUnsafeToRetry = dataCall !== null && !SAFE_DATA_METHODS.has(request.method.toUpperCase())
     let serializedReq = request
     const { requiredParameters, requestPolicy, signal, effectivePinnedPeer,
       preferredConversationPeerId, routingConversationKey } = context
-    const {
-      body: servicePinBody,
-      headers: servicePinHeaders,
-      pinnedPeerId: bodyPinnedPeer,
-    } = rewritePeerPinnedServiceInBody(serializedReq.body, serializedReq.headers)
-    if (servicePinBody !== serializedReq.body) {
-      serializedReq = { ...serializedReq, body: servicePinBody, headers: servicePinHeaders }
-      if (bodyPinnedPeer) {
-        log(`Model peer pin applied: peer=${bodyPinnedPeer.slice(0, 12)}...`)
+    let bodyPinnedPeer: string | null
+    if (dataCall) {
+      // A data request carries its `<peerId>@<service>` pin in the path, and its body is left alone.
+      const dataPin = rewritePeerPinnedDataService(serializedReq, dataCall)
+      serializedReq = dataPin.request
+      bodyPinnedPeer = dataPin.pinnedPeerId
+    } else {
+      const servicePin = rewritePeerPinnedServiceInBody(serializedReq.body, serializedReq.headers)
+      bodyPinnedPeer = servicePin.pinnedPeerId
+      if (servicePin.body !== serializedReq.body) {
+        serializedReq = { ...serializedReq, body: servicePin.body, headers: servicePin.headers }
       }
+    }
+    // Logged only when the pin changed the request (its path, or its body).
+    if (bodyPinnedPeer && serializedReq !== request) {
+      log(`Model peer pin applied: peer=${bodyPinnedPeer.slice(0, 12)}...`)
     }
 
     const requestProtocol = detectRequestServiceApiProtocol(serializedReq)
@@ -5594,10 +5707,10 @@ export class BuyerProxy {
         for (const [peerId, { serviceId, failure }] of failedSellers) {
           // A seller that recovered on its own retry (a 429, then an answer)
           // proved nothing against itself.
-          if (peerId === servedBy) continue
+          if (peerId === servedBy || failure.weight === 0) continue
           if (servedBy === null && (!failure.sellerOnly || !buyerHealthy)) continue
           const detail = servedBy ? `${failure.description} (peer ${servedBy.slice(0, 12)}... served it)` : failure.description
-          this._recordSellerFailure(peerId, serviceId, detail, failure.weight)
+          this._recordSellerFailure(peerId, serviceId, detail, failure.weight, dataCall !== null)
           log(`Peer ${peerId.slice(0, 12)}... ${detail}; counted against its ${serviceId} health.`)
         }
       }
@@ -5684,8 +5797,8 @@ export class BuyerProxy {
               // this one usually takes; the last seller gets the full timeout. A
               // probe of a seller with no recent data waits no longer than the
               // seller it stands in for would.
-              attemptTimeoutMs: unmarkedAfter && !nativeVideo
-                ? this._attemptTimeoutMs(selected === explored ? candidates[index + 1]! : selected, shape)
+              attemptTimeoutMs: unmarkedAfter && !nativeVideo && !dataCallUnsafeToRetry
+                ? this._attemptTimeoutMs(selected === explored ? candidates[index + 1]! : selected, shape, dataCall !== null)
                 : null,
               teeBinding,
             },
@@ -5720,9 +5833,25 @@ export class BuyerProxy {
           // Never retry a video on another seller: a create may already have
           // started (and been charged), and follow-ups only exist on one seller.
           if (nativeVideo) return result
+          // A data operation that may have run is not sent again, to this seller or
+          // another: only a seller that does not serve it, or a payment the buyer could
+          // not make (both before the operation runs), lets another seller take it. A 429
+          // may come from the seller's API after a partial run, so it is returned too.
+          if (dataCallUnsafeToRetry && !result.modelNotFound && !isBuyerFault(result)) {
+            // It still counts against the seller like any failed attempt, and a long
+            // retry-after still sends later calls to other sellers first.
+            if (result.statusCode === 429) {
+              const askedMs = retryAfterMs(result.responseHeaders, this._now())
+              if (askedMs !== null && askedMs > MODEL_RATE_LIMIT_MAX_RETRY_AFTER_MS) this._rememberRateLimited(rateLimitKey, askedMs)
+            } else if (result.statusCode !== 402) {
+              failedSellers.set(selected.peer.peerId, { serviceId: selected.serviceId, failure: classifyFailedAttempt(result, dataCall !== null) })
+            }
+            countFailures(null)
+            return result
+          }
           lastRetry = result
           if (!isBuyerFault(result) && !result.modelNotFound && result.statusCode !== 402) {
-            const failure = classifyFailedAttempt(result)
+            const failure = classifyFailedAttempt(result, dataCall !== null)
             failedSellers.set(selected.peer.peerId, { serviceId: selected.serviceId, failure })
             if (!failure.sellerOnly && result.statusCode !== 429) {
               comparisonUsed = true
@@ -6012,8 +6141,8 @@ export class BuyerProxy {
     // A pinned peer is never retried against another peer; the caller reports
     // any failure. Failures only the seller can cause still count against it.
     if (!result.done && !isBuyerFault(result) && this._attribution.isBuyerHealthy(this._now())) {
-      const failure = classifyFailedAttempt(result)
-      if (failure.sellerOnly) this._recordSellerFailure(selectedPeer.peerId, pinnedServiceId ?? requestedService, failure.description, failure.weight)
+      const failure = classifyFailedAttempt(result, isDataServiceProtocol(requestProtocol))
+      if (failure.sellerOnly) this._recordSellerFailure(selectedPeer.peerId, pinnedServiceId ?? requestedService, failure.description, failure.weight, isDataServiceProtocol(requestProtocol))
     }
     return result
   }
@@ -6227,7 +6356,17 @@ export class BuyerProxy {
     if (selectedRoutePlan.serviceId) {
       requestForPeer = withRoutedModel(requestForPeer, selectedRoutePlan.serviceId)
     }
-    const clientWantsStreaming = requestWantsStreaming(serializedReq.headers, serializedReq.body)
+    // A data call's one route descriptor (null for any other call), parsed once here. Its answer's
+    // Location leads back to this seller, pinned, and only when nothing else could pick the
+    // upstream: no provider named by the caller, and one provider for the service on the peer.
+    const dataService = dataServiceRoute(requestForPeer)?.service ?? null
+    const dataLocationRoute: DataLocationRoute | null = dataService === null ? null : {
+      service: dataService,
+      peerId: explicitProvider === null && dataServiceProviderCount(selectedPeer, dataService) === 1 ? selectedPeer.peerId : null,
+    }
+    const dataCall = dataLocationRoute !== null
+    // A data call's body is its API's own (a `stream` field in it is the operation's) and its answer is always read whole.
+    const clientWantsStreaming = !dataCall && requestWantsStreaming(serializedReq.headers, serializedReq.body)
     let adaptResponse: ((response: SerializedHttpResponse) => ServiceApiResponseTransformResult) | null = null
     let streamResponseAdapter: StreamingResponseAdapter | null = null
     // The end of a reply that was not streamed, on either path: whether to ask
@@ -6242,15 +6381,16 @@ export class BuyerProxy {
         modelNotFound: boolean
         responseFault: ReturnType<typeof responseFaultAttribution>
         isVideo: boolean
+        /** A data call's route (the API's own answer, never judged by an inference answer's shape); null for any other. */
         adaptedNoAnswer?: boolean
         untranslatedClientEmpty?: boolean
       },
     ): PeerDispatchResult => {
-      const responseHeaders = attachAntseedTelemetryHeaders(response.headers, selectedPeer, telemetry, requestForPeer.requestId, latencyMs)
+      const responseHeaders = attachAntseedTelemetryHeaders(response.headers, selectedPeer, telemetry, requestForPeer.requestId, latencyMs, dataLocationRoute)
       // Translated 2xx JSON replies follow the adapter's canonical no-answer verdict
       // (`endedWithoutAnswer`), matching streamed translations; native and non-JSON replies
       // keep the raw emptiness check.
-      const recognizedEmptyAnswer = response.statusCode < 300 && !isVideo && (
+      const recognizedEmptyAnswer = response.statusCode < 300 && !isVideo && !dataCall && (
         adaptedNoAnswer !== undefined
           ? adaptedNoAnswer
           : isEmptyAnswer(response.headers['content-type'], response.body)
@@ -6265,16 +6405,16 @@ export class BuyerProxy {
         extraAttempt: extraAttempt && responseFault !== 'buyer',
         buyerFault: responseFault === 'buyer',
       })) {
-        return { ...dispatchFailure(response.statusCode, responseHeaders, response.body), modelNotFound, emptyAnswer: retryEmptyAnswer }
+        return { ...dispatchFailure(response.statusCode, responseHeaders, response.body), modelNotFound, emptyAnswer: retryEmptyAnswer, ...(dataCall ? { dataCall: true } : {}) }
       }
       if (response.statusCode < 300 && !emptyAutoRoutedAnswer && !isVideo && !isControlPlaneServicesPath(requestForPeer.path)) {
-        this._recordSellerSuccess(selectedPeer.peerId, latencyServiceId, { firstTokenMs: sellerMs, outputTokens: telemetry.usage.outputTokens, streamed: false })
+        this._recordSellerSuccess(selectedPeer.peerId, latencyServiceId, { firstTokenMs: sellerMs, outputTokens: telemetry.usage.outputTokens, streamed: false }, dataCall)
       }
       res.writeHead(response.statusCode, responseHeaders)
       res.end(Buffer.from(response.body))
       // A reply with no body is no answer for the client either; it is
       // neither retried nor counted against the seller, as before.
-      const bodiless = !isVideo && isBodilessCompletion(response.statusCode, response.body, requestForPeer.path)
+      const bodiless = !isVideo && !dataCall && isBodilessCompletion(response.statusCode, response.body, requestForPeer.path)
       if (recognizedEmptyAnswer) return { done: true, outcome: 'empty' }
       return bodiless || untranslatedClientEmpty ? { done: true, outcome: 'incomplete-client-answer', reason: 'empty' } : { done: true, outcome: 'completed' }
     }
@@ -6359,7 +6499,8 @@ export class BuyerProxy {
 
     // Forward through P2P
     const videoRoute = nativeVideoRoute(requestForPeer)
-    // Video responses are JSON job objects or a streamed MP4, never SSE.
+    // Video responses are JSON job objects or a streamed MP4, never SSE; a data call never asks to
+    // stream (see `clientWantsStreaming`), and its answer is judged by its status, never by inference answer shapes.
     const wantsStreaming = clientWantsStreaming && !videoRoute
     if (videoRoute?.action === 'retrieve') {
       // The seller hands a job only to the buyer that created it: retrieve with the same wallet.
@@ -6401,6 +6542,11 @@ export class BuyerProxy {
       upstream: SerializedHttpResponse,
       allowTranslation: boolean,
     ): { response: SerializedHttpResponse; freeTierRefusal: SerializedHttpResponse | null; adaptedNoAnswer: boolean | undefined; untranslatedClientEmpty: boolean } => {
+      // A data API's own answer (the seller node marked it), an error, a 413 or a 402 among them,
+      // reaches the client byte for byte: no inference adapter or error scrubber reads it.
+      if (dataCall && isDataProviderResponse(upstream)) {
+        return { response: upstream, freeTierRefusal: null, adaptedNoAnswer: undefined, untranslatedClientEmpty: false }
+      }
       let prepared = adaptBuyerFaultErrorResponse(upstream, requestProtocol)
       const freeTierRefusal = adaptFreeTierRefusal(prepared)
       prepared = freeTierRefusal ?? adaptPeerResponse(prepared)
@@ -6518,7 +6664,7 @@ export class BuyerProxy {
         log(`Response: ${responseForClient.statusCode} (${latencyMs}ms, ${responseForClient.body.length} bytes)`)
         if (responseForClient.statusCode >= 400) {
           const prefix = adaptResponse && !streamed ? 'Upstream adapted error detail' : 'Upstream error detail'
-          log(`${prefix}: ${summarizeErrorResponse(responseForClient)}`)
+          log(`${prefix}: ${summarizeErrorForLog(responseForClient, dataCall)}`)
         }
 
         const telemetry = computeResponseTelemetry(requestForPeer, response, selectedPeer)
@@ -6593,19 +6739,19 @@ export class BuyerProxy {
           this._recordPeerFailure(selectedPeer.peerId, 'buyer-local', 'buyer')
         } else {
           this._recordPeerResponseHealth(
-            selectedPeer.peerId, healthStatusFor(responseForClient), requestForPeer.path, { streamFailed: interruptionReason !== null },
+            selectedPeer.peerId, healthStatusFor(responseForClient, dataCall), requestForPeer.path, { streamFailed: interruptionReason !== null },
           )
         }
 
         if (started) {
           // Already sent, so there is nothing to compare against: an empty
           // answer counts against an automatically chosen seller by itself.
-          if (streamResult.outcome === 'empty' && !pinned) this._recordSellerFailure(selectedPeer.peerId, latencyServiceId, 'streamed an answer with no text or tool call')
+          if (streamResult.outcome === 'empty' && !pinned) this._recordSellerFailure(selectedPeer.peerId, latencyServiceId, 'streamed an answer with no text or tool call', 1, dataCall)
           else if (interruptionReason) {
             // Auto-routing attributes it with the other attempts; a pinned
             // request has no other attempts, so count it here.
             if (pinned && this._attribution.isBuyerHealthy(this._now())) {
-              this._recordSellerFailure(selectedPeer.peerId, latencyServiceId, streamFailureDescription(interruptionReason))
+              this._recordSellerFailure(selectedPeer.peerId, latencyServiceId, streamFailureDescription(interruptionReason), 1, dataCall)
             }
           } else if (streamedOk && !requestSignal.aborted) {
             // An answer that could not be timed still gives its speed, from the first frame to the end.
@@ -6614,7 +6760,7 @@ export class BuyerProxy {
               streamMs: finishedAt - started.at,
               outputTokens: telemetry.usage.outputTokens,
               streamed: true,
-            })
+            }, dataCall)
           }
           // Headers already sent to client, can't retry
           if (!res.writableEnded) {
@@ -6638,7 +6784,7 @@ export class BuyerProxy {
           ...(maxVideoCostUsdc !== null ? { maxVideoCostUsdc } : {}),
         })
         if (upstreamResponse.statusCode >= 400 && !adaptResponse) {
-          log(`Upstream raw error detail: ${summarizeErrorResponse(upstreamResponse)}`)
+          log(`Upstream raw error detail: ${summarizeErrorForLog(upstreamResponse, dataCall)}`)
         }
 
         recordRouterUsage(this._modelRoutingClient, routingConversationKey, requestForPeer, upstreamResponse, selectedPeer, requestSignal)
@@ -6668,7 +6814,7 @@ export class BuyerProxy {
         log(`Response: ${response.statusCode} (${latencyMs}ms, ${response.body.length} bytes)`)
         if (response.statusCode >= 400) {
           const prefix = adaptResponse ? 'Upstream adapted error detail' : 'Upstream error detail'
-          log(`${prefix}: ${summarizeErrorResponse(response)}`)
+          log(`${prefix}: ${summarizeErrorForLog(response, dataCall)}`)
         }
 
         const telemetry = computeResponseTelemetry(requestForPeer, upstreamResponse, selectedPeer)
@@ -6683,12 +6829,15 @@ export class BuyerProxy {
         const responseFault = responseFaultAttribution(response)
         const modelNotFound = !isControlPlaneServicesPath(requestForPeer.path)
           && isModelNotFoundResponse(response)
+          // A data provider's own model_not_found is its API's answer, not the seller refusing the service.
+          && !(dataCall && isDataProviderResponse(response))
         if (modelNotFound) {
           this._onModelNotFound(selectedPeer.peerId, requestedService)
         }
         const noAnswerFailure = !pinned && adaptedNoAnswer === true
-        // Report result to router for learning
-        if (router && responseFault !== 'buyer') {
+        // Report result to router for learning. A seller's refusal to relay a data API's answer
+        // says nothing of the seller, as a buyer fault says nothing of it.
+        if (router && responseFault !== 'buyer' && !(dataCall && isDataRelayRefusal(response))) {
           router.onResult(selectedPeer, {
             success: !modelNotFound && !noAnswerFailure
               && isRouterSuccess(response.statusCode, requestForPeer.path, retryableStatusCodesFor(gatewayAutoRoute)),
@@ -6700,7 +6849,7 @@ export class BuyerProxy {
         if (responseFault === 'buyer') {
           this._recordPeerFailure(selectedPeer.peerId, 'buyer-local', 'buyer')
         } else {
-          this._recordPeerResponseHealth(selectedPeer.peerId, healthStatusFor(response), requestForPeer.path)
+          this._recordPeerResponseHealth(selectedPeer.peerId, healthStatusFor(response, dataCall), requestForPeer.path)
         }
 
         return finishBufferedResponse(response, {
@@ -6786,7 +6935,7 @@ export class BuyerProxy {
         if (adapterOutcome === 'no_answer') {
           if (!pinned) {
             if (router) router.onResult(selectedPeer, { success: false, latencyMs, tokens: 0 })
-            this._recordSellerFailure(selectedPeer.peerId, latencyServiceId, 'streamed an answer with no text or tool call')
+            this._recordSellerFailure(selectedPeer.peerId, latencyServiceId, 'streamed an answer with no text or tool call', 1, dataCall)
           }
           return { done: true, outcome: 'empty' }
         }

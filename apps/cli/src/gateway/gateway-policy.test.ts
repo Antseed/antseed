@@ -829,6 +829,28 @@ test('a $0 spend limit hides video offers from model discovery, while an explici
   }
 })
 
+test('model discovery never lists a data service, which the gateway does not route, for any key', async () => {
+  const ctx = await setup({
+    models: [
+      { id: 'chat', aliases: [], type: 'text' },
+      { id: 'flights', aliases: [], type: 'data' },
+    ],
+  })
+  try {
+    const { secret } = ctx.store.createKey({ label: 'open-models', limits: NO_LIMITS, expiresAt: null })
+    const headers = { authorization: `Bearer ${secret}` }
+    const list = await fetch(`http://127.0.0.1:${ctx.port}/v1/models`, { headers })
+    assert.equal(list.status, 200)
+    assert.deepEqual(((await list.json()) as { data: Array<{ id: string }> }).data.map((m) => m.id), ['chat'])
+    const detail = await fetch(`http://127.0.0.1:${ctx.port}/v1/models/flights`, { headers })
+    assert.equal(detail.status, 404)
+    assert.equal(((await detail.json()) as { error: { code: string } }).error.code, 'model_not_found')
+    assert.equal((await fetch(`http://127.0.0.1:${ctx.port}/v1/models/chat`, { headers })).status, 200)
+  } finally {
+    await ctx.close()
+  }
+})
+
 test('a free-only routing policy keeps working once its workspace budget is spent; paid keys are still refused', async () => {
   const ctx = await setup({ costUsdc: 400_000 })
   try {

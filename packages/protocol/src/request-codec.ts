@@ -152,27 +152,41 @@ export function decodeHttpRequest(data: Uint8Array): SerializedHttpRequest {
  * [headerCount:2][for each header: keyLen:2, key:N, valLen:2, val:N]
  * [bodyLen:4][body:N]
  */
+/** How `encodeHttpResponse` lays a response out: its UTF-8 request id and header fields, and its size in bytes. */
+export interface HttpResponseLayout {
+  requestId: Uint8Array;
+  headers: Array<{ key: Uint8Array; val: Uint8Array }>;
+  /** The encoded response's length: request id, status, each header with its two lengths, body. */
+  size: number;
+}
+
+/**
+ * The layout `encodeHttpResponse` writes, without allocating the frame or copying the body: what a
+ * caller that must refuse a response the codec cannot carry measures it by.
+ */
+export function httpResponseLayout(resp: Pick<SerializedHttpResponse, 'requestId' | 'headers'> & { body?: Uint8Array }): HttpResponseLayout {
+  const requestId = encoder.encode(resp.requestId);
+  const headers: Array<{ key: Uint8Array; val: Uint8Array }> = [];
+  let headersSize = 0;
+  for (const [key, val] of Object.entries(resp.headers)) {
+    const keyBytes = encoder.encode(key);
+    const valBytes = encoder.encode(val);
+    headers.push({ key: keyBytes, val: valBytes });
+    headersSize += 2 + keyBytes.length + 2 + valBytes.length;
+  }
+  const size =
+    2 + requestId.length +
+    2 +
+    2 + headersSize +
+    4 + (resp.body?.length ?? 0);
+  return { requestId, headers, size };
+}
+
 export function encodeHttpResponse(resp: SerializedHttpResponse): Uint8Array {
   if (!resp.body) {
     resp = { ...resp, body: new Uint8Array(0) };
   }
-  const requestIdBytes = encoder.encode(resp.requestId);
-
-  const headerEntries = Object.entries(resp.headers);
-  const encodedHeaders: Array<{ key: Uint8Array; val: Uint8Array }> = [];
-  let headersSize = 0;
-  for (const [key, val] of headerEntries) {
-    const keyBytes = encoder.encode(key);
-    const valBytes = encoder.encode(val);
-    encodedHeaders.push({ key: keyBytes, val: valBytes });
-    headersSize += 2 + keyBytes.length + 2 + valBytes.length;
-  }
-
-  const totalSize =
-    2 + requestIdBytes.length +
-    2 +
-    2 + headersSize +
-    4 + resp.body.length;
+  const { requestId: requestIdBytes, headers: encodedHeaders, size: totalSize } = httpResponseLayout(resp);
 
   const buf = new Uint8Array(totalSize);
   const view = new DataView(buf.buffer);
@@ -189,7 +203,7 @@ export function encodeHttpResponse(resp: SerializedHttpResponse): Uint8Array {
   offset += 2;
 
   // headers
-  view.setUint16(offset, headerEntries.length);
+  view.setUint16(offset, encodedHeaders.length);
   offset += 2;
   for (const { key, val } of encodedHeaders) {
     view.setUint16(offset, key.length);

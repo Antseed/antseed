@@ -1,4 +1,4 @@
-import { nativeVideoDelivered, nativeVideoRoute, requestService } from '@antseed/api-adapter';
+import { dataServiceRoute, isDataProviderResponse, loggableRequestTarget, nativeVideoDelivered, nativeVideoRoute, requestService } from '@antseed/api-adapter';
 import {
   ANTSEED_FAULT_ATTRIBUTION_HEADER,
   ANTSEED_STREAMING_RESPONSE_HEADER,
@@ -16,6 +16,7 @@ import type { ProxyMux } from './proxy-mux.js';
 import { PaymentMux } from './payment-mux.js';
 import { ConnectionState } from '@antseed/protocol/connection-state';
 import type { BuyerPaymentNegotiator, SelectedBillingRoute } from './buyer-payment-negotiator.js';
+import type { BuyerPaymentManager } from './buyer-payment-manager.js';
 import { debugLog, debugWarn } from './debug.js';
 import type { VerificationMux } from './verification-mux.js';
 import type { ResponseAuthSink } from './interfaces.js';
@@ -26,8 +27,8 @@ import { encodeHttpRequest, encodeHttpResponse } from '@antseed/protocol/request
 import { isFreeUnitBillingModel } from '@antseed/protocol/billing';
 import { isServiceHealthFailing, providerServiceHealthFor } from '@antseed/protocol/peer-metadata';
 import { findRoutingService, routingProtocolForPath, routingWireProtocol } from '@antseed/protocol/routing';
-import { isUnitBilledProtocol } from './unit-billing.js';
-import { isNativeVideoProtocol, type ServiceApiProtocol } from '@antseed/protocol/service-api';
+import { isFreeServicePricing, isUnitBilledProtocol, isZeroTokenPricing } from './unit-billing.js';
+import { isDataServiceProtocol, isNativeVideoProtocol, matchesServiceRouteProtocol, type ServiceApiProtocol } from '@antseed/protocol/service-api';
 import {
   detectRequestServiceApiProtocol,
   extractRequestBodyFields,
@@ -188,8 +189,10 @@ export class BuyerRequestHandler {
       throw buyerFault("requestId must be a non-empty string", 'invalid-request');
     }
 
+    if (!options?.controlPlane) refuseUnservedNamedDataProvider(peer, req);
+
     const opName = callbacks ? "sendRequestStream" : "sendRequest";
-    debugLog(`[BuyerRequest] ${opName} ${req.method} ${req.path} → peer ${peer.peerId.slice(0, 12)}... (reqId=${req.requestId.slice(0, 8)})`);
+    debugLog(`[BuyerRequest] ${opName} ${req.method} ${loggableRequestTarget(req.path)} → peer ${peer.peerId.slice(0, 12)}... (reqId=${req.requestId.slice(0, 8)})`);
 
     const conn = await this._deps.getConnection(peer);
     debugLog(`[BuyerRequest] Connection to ${peer.peerId.slice(0, 12)}... state=${conn.state}`);
@@ -283,7 +286,10 @@ export class BuyerRequestHandler {
     }
     // Decide free vs paid from the resolved route (provider + protocol), mirroring
     // the seller's per-request gate so both sides classify the request the same way.
+    const dataRoute = dataServiceRoute(req);
     if (videoRoute && !billingRoute?.unitModel) throw new Error('Video requests require advertised unit pricing');
+    // A data call is priced per request only. Without that price it has none: never free, never tokens.
+    if (dataRoute && !billingRoute?.unitModel) throw new Error('Data service requests require advertised per-request pricing');
     // Free by its announced price. A video retrieve is also free to send, but its job is paid.
     const isFreeByPrice = freeByPrice;
     const isFreeService = videoRoute?.action === 'retrieve' || isFreeByPrice;
@@ -729,12 +735,14 @@ export class BuyerRequestHandler {
 
     // A control-plane call is never charged, so it is not named to the payment manager.
     const paidRequestId = negotiator ? req.requestId : undefined;
-    // Provider video APIs may use HTTP 402 for their own errors; only start
-    // Antseed payment negotiation when the response is our payment contract.
+    // Provider video and data APIs may use HTTP 402 for their own errors; only
+    // start Antseed payment negotiation when the response is our payment contract.
+    // A data provider's own answer, as the seller marked it, never is.
     const startsPaymentNegotiation = (answer: SerializedHttpResponse): boolean => answer.statusCode === 402
       && Boolean(negotiator)
       && !externalSpendingAuth
-      && (!videoRoute || isPaymentRequired402(answer));
+      && !(dataRoute && isDataProviderResponse(answer))
+      && ((!videoRoute && !dataRoute) || isPaymentRequired402(answer));
     const executeCountedRequest = async (): Promise<SerializedHttpResponse> => {
       bpm?.beginPaidRequest(peer.peerId);
       let answered = false;
@@ -780,16 +788,7 @@ export class BuyerRequestHandler {
           // route it was priced on, not the new session's pricing, which may hold another provider's rate.
           const billing = bpm.getRequestBilling(plainReq.requestId);
           await negotiator.requestChannelClose(peer.peerId, conn, { channelId });
-          if (billing && !bpm.getRequestBilling(plainReq.requestId)) {
-            const { context, requestFacts, unitModel, tokenPricing, estimatedCostUsdc } = billing;
-            bpm.trackRequestBilling(plainReq.requestId, {
-              context,
-              ...(requestFacts ? { requestFacts } : {}),
-              ...(unitModel ? { unitModel } : {}),
-              ...(tokenPricing ? { tokenPricing } : {}),
-              ...(estimatedCostUsdc !== undefined ? { estimatedCostUsdc } : {}),
-            });
-          }
+          restoreRequestBilling(bpm, plainReq.requestId, billing);
           first = await attempt();
         }
         let { answer, session } = first;
@@ -841,6 +840,7 @@ export class BuyerRequestHandler {
       && !options?.controlPlane
       && !externalSpendingAuth
       && isPaymentRequired402(response)
+      && !(dataRoute && isDataProviderResponse(response))
     ) {
       debugWarn(
         `[BuyerRequest] Seller ${peer.peerId.slice(0, 12)}... requires payment but payments are not running on this buyer — returning buyer-fault error`,
@@ -873,12 +873,23 @@ export class BuyerRequestHandler {
           options.onPaymentWait();
           if (options.signal?.aborted) throw new Error(`Request ${req.requestId} aborted`);
         }
+        // Replacing an exhausted channel drops the billing of every request on it, this one's too. A
+        // data call is billed per completed request only through that billing, so it is put back for
+        // the resend: without it the retry's charge has nothing to be judged against.
+        const dataBilling = dataRoute ? negotiator.bpm?.getRequestBilling(req.requestId) : undefined;
         const result = await negotiator.handle402(paymentResponse, peer, conn, req, mux.activeRequestCount() + 1);
         if (result.action === 'return') {
           return adaptPeerResponse(result.response);
         }
+        if (negotiator.bpm) restoreRequestBilling(negotiator.bpm, req.requestId, dataBilling);
         startTime = Date.now();
         const retriedResponse = await executeCountedRequest();
+        // A data provider's own answer, as the seller marked it, is the operation's result:
+        // never another payment step.
+        if (dataRoute && isDataProviderResponse(retriedResponse)) {
+          finalResponse = retriedResponse;
+          break;
+        }
         const previous = catchUpState(paymentResponse);
         const current = catchUpState(retriedResponse);
         if (current == null || previous == null) {
@@ -987,7 +998,7 @@ export class BuyerRequestHandler {
     verificationMux: VerificationMux,
     capturePreimages: boolean,
   ): void {
-    if (!shouldExpectResponseAuth(peer, response, requestedService)) {
+    if (!shouldExpectResponseAuth(peer, request, response, requestedService)) {
       return;
     }
     // Snapshot the headers: callers add headers to the returned response
@@ -1030,7 +1041,7 @@ export class BuyerRequestHandler {
           responsePreimage: capturePreimages
             ? encodeHttpResponse(stripStreamingHeader(response))
             : null,
-        }, { sellerPeerId: peer.peerId, requestedService: advertisedService });
+        }, { sellerPeerId: peer.peerId, requestedService: advertisedService, dataCall: dataServiceRoute(request) !== null });
 
         void this._deps.verificationSampler?.maybeStoreResponseAuthSample({
           request,
@@ -1050,18 +1061,57 @@ export class BuyerRequestHandler {
 
 /**
  * The requested service: on a routing protocol whose paths name no service, the peer's single
- * service of that protocol; else `service`/`model` from a JSON or multipart body.
+ * service of that protocol; on a data request, the service in its path; else `service`/`model`
+ * from a JSON or multipart body.
  */
+/**
+ * Puts back a request's billing that closing or replacing its channel dropped, so the request is
+ * still metered at the route it was priced on, not the next session's pricing.
+ */
+function restoreRequestBilling(
+  bpm: Pick<BuyerPaymentManager, 'getRequestBilling' | 'trackRequestBilling'>,
+  requestId: string,
+  billing: ReturnType<BuyerPaymentManager['getRequestBilling']>,
+): void {
+  if (!billing || bpm.getRequestBilling(requestId)) return;
+  const { context, requestFacts, unitModel, tokenPricing, estimatedCostUsdc } = billing;
+  bpm.trackRequestBilling(requestId, {
+    context,
+    ...(requestFacts ? { requestFacts } : {}),
+    ...(unitModel ? { unitModel } : {}),
+    ...(tokenPricing ? { tokenPricing } : {}),
+    ...(estimatedCostUsdc !== undefined ? { estimatedCostUsdc } : {}),
+  });
+}
+
 function extractRequestedService(peer: BuyerPeerView, request: SerializedHttpRequest): string | undefined {
   const routingProtocol = routingProtocolForPath(request.path);
   if (routingProtocol && routingWireProtocol(routingProtocol).oneServicePerSeller) {
     return findRoutingService(peer.providerServiceApiProtocols, routingProtocol)?.serviceId;
   }
+  // Video routes and data requests name their service outside the body.
+  const dataRoute = dataServiceRoute(request);
+  if (dataRoute) return dataRoute.service;
   if (nativeVideoRoute(request)) return requestService(request);
   const parsed = extractRequestBodyFields(request.headers, request.body);
   const service = parsed?.service ?? parsed?.model;
   if (typeof service === 'string' && service.length > 0) return service;
   return undefined;
+}
+
+/**
+ * Refuses a data call that names a provider which does not serve the service on http-402 for this
+ * seller, announced or not, before any connection, provider rewrite or payment step: the named
+ * provider is the API the caller chose, and the seller's other providers may be other APIs or
+ * accounts (see selectProviderForService).
+ */
+function refuseUnservedNamedDataProvider(peer: BuyerPeerView, request: SerializedHttpRequest): void {
+  const dataRoute = dataServiceRoute(request);
+  if (!dataRoute) return;
+  const named = extractRequestedProvider(request);
+  if (named && !selectBillingRoute(peer, request, dataRoute.service)) {
+    throw buyerFault(`Provider "${named}" does not serve the data service "${dataRoute.service}" on http-402`, 'invalid-request');
+  }
 }
 
 /** The provider, protocol and pricing a request to `peer` is billed under. Exported for tests. */
@@ -1106,12 +1156,27 @@ function selectProviderForService(
   request: SerializedHttpRequest,
 ): string | null {
   const providers = peer.providers ?? [];
+  const videoRoute = nativeVideoRoute(request);
+  const dataRoute = dataServiceRoute(request);
+  // Video and data requests need a provider that serves the service on their protocol.
+  const routeProtocol = videoRoute?.protocol ?? dataRoute?.protocol;
+  const protocolsOf = (provider: string) => peer.providerServiceApiProtocols?.[provider]?.services[service];
+  const isEligible = (provider: string): boolean => providerOffersService(peer, provider, service)
+    && matchesServiceRouteProtocol(protocolsOf(provider), routeProtocol);
   const named = requestedProvider
     ? providers.find((candidate) => candidate.toLowerCase() === requestedProvider)
     : undefined;
   if (named) {
-    return providerOffersService(peer, named, service) ? named : null;
+    // A named provider is the one the request is billed under, or there is no route. A video job
+    // lives with the named provider whatever protocol it lists; a data call needs the named
+    // provider to serve the service on http-402, since another provider may be another API or
+    // account (the seller refuses such a call too).
+    if (videoRoute) return providerOffersService(peer, named, service) ? named : null;
+    return isEligible(named) ? named : null;
   }
+  // A data call names only a provider the catalog lists for it (data services are newer than
+  // provider IDs): one the peer does not announce is refused, never chosen for, as above.
+  if (dataRoute && requestedProvider && !named) return null;
   // No provider named, or one the peer does not announce (a pin from before
   // sellers announced provider IDs, or a plugin name): choose one.
 
@@ -1119,11 +1184,7 @@ function selectProviderForService(
   // provider serving its protocol, and takes the first one, so a job's
   // retrieves reach the provider that accepted it whatever its health is now.
   // Other requests prefer a provider whose self health check is not failing.
-  const videoRoute = nativeVideoRoute(request);
-  const eligible = providers.filter((provider) =>
-    providerOffersService(peer, provider, service)
-    && (!videoRoute || Boolean(peer.providerServiceApiProtocols?.[provider]?.services[service]?.includes(videoRoute.protocol))),
-  );
+  const eligible = providers.filter(isEligible);
   const healthy = videoRoute ? undefined : eligible.find((provider) =>
     !isServiceHealthFailing(providerServiceHealthFor(peer.providerServiceHealth, provider, service)),
   );
@@ -1181,15 +1242,6 @@ function peerDefaultPricing(peer: BuyerPeerView): SelectedBillingRoute["tokenPri
     outputUsdPerMillion: peer.defaultOutputUsdPerMillion ?? 0,
     cachedInputUsdPerMillion: peer.defaultCachedInputUsdPerMillion,
   };
-}
-
-function isZeroTokenPricing(pricing: SelectedBillingRoute["tokenPricing"]): boolean {
-  return Boolean(
-    pricing
-    && pricing.inputUsdPerMillion === 0
-    && pricing.outputUsdPerMillion === 0
-    && (pricing.cachedInputUsdPerMillion == null || pricing.cachedInputUsdPerMillion === 0),
-  );
 }
 
 function extractRequestedProvider(request: SerializedHttpRequest): string | null {
@@ -1328,23 +1380,27 @@ function buyerPaymentsInactiveResponse(
 
 function shouldExpectResponseAuth(
   peer: BuyerPeerView,
+  request: SerializedHttpRequest,
   response: SerializedHttpResponse,
   requestedService: string | undefined,
 ): boolean {
   if (!requestedService) return false;
-  if (response.statusCode === 402) return false;
+  // A seller's payment step carries no receipt. A data API's own 402 is the operation's answer,
+  // and the seller signs it like any other.
+  if (response.statusCode === 402 && !(dataServiceRoute(request) && isDataProviderResponse(response))) return false;
   return peer.capabilities?.includes(CONNECTION_CAPABILITY_RESPONSE_AUTH_V1) === true;
 }
 
 /**
  * Free/paid gate for a resolved billing route. Mirrors the seller's
- * per-request gate (seller-request-handler isFreeService): free iff the
+ * per-request gate (seller-request-handler isFreeService): a data route with a
+ * billing model is free iff that model is; any other route is free iff the
  * resolved token pricing is zero AND the unit model resolved for the selected
  * protocol is absent or free.
  */
-function isBillingRouteFree(route: Pick<SelectedBillingRoute, 'tokenPricing' | 'unitModel'>): boolean {
-  return isZeroTokenPricing(route.tokenPricing)
-    && (!route.unitModel || isFreeUnitBillingModel(route.unitModel));
+function isBillingRouteFree(route: Pick<SelectedBillingRoute, 'tokenPricing' | 'unitModel' | 'serviceApiProtocol'>): boolean {
+  // A data route without a billing model is refused before it is sent (see sendRequest).
+  return isFreeServicePricing(route.tokenPricing, route.unitModel, isDataServiceProtocol(route.serviceApiProtocol));
 }
 
 function isResolvedServiceFree(
@@ -1386,7 +1442,7 @@ export function isRouteFreeByPrice(
     ?? provider;
   const pricing = resolveRoutePricing(peer, matchedProvider, service, protocol);
   if (isNativeVideoProtocol(protocol) && !pricing.unitModel) return false;
-  return isBillingRouteFree(pricing);
+  return isBillingRouteFree({ ...pricing, serviceApiProtocol: protocol });
 }
 
 function resolveRequestBilling(
@@ -1423,7 +1479,7 @@ export function isRequestFreeByPrice(
     return false;
   }
   const { billingRoute, videoRoute, freeByPrice } = resolveRequestBilling(peer, request);
-  if (videoRoute && !billingRoute?.unitModel) return false;
+  if ((videoRoute || dataServiceRoute(request)) && !billingRoute?.unitModel) return false;
   return freeByPrice;
 }
 

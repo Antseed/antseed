@@ -16,6 +16,7 @@ import { canonicalModelKey } from '@antseed/node/model-identity'
 import {
   extractRequestBodyFields,
   inferProviderDefaultServiceApiProtocols,
+  isDataServiceProtocol,
   isNativeVideoProtocol,
   selectTargetProtocolForRequest,
   type ServiceApiProtocol,
@@ -229,15 +230,50 @@ export function findExactAdvertisedServiceOffer(
 ): NetworkServiceOffer | null {
   const wantedProvider = provider.toLowerCase()
   const wantedService = serviceId.trim().toLowerCase()
-  const modelKey = canonicalModelKey(serviceId)
-  if (!wantedService || !modelKey) return null
+  if (!wantedService) return null
   const offers = buildNetworkServiceOffers([peer], {
     includeFailing,
-    modelKey,
+    // A data service whose name has no model key ('' groups them) is still found by its exact name.
+    modelKey: canonicalModelKey(serviceId),
     only: (offerProvider, advertisedService) => offerProvider.toLowerCase() === wantedProvider
       && advertisedService.trim().toLowerCase() === wantedService,
   })
-  return offers[0] ?? null
+  // A data service is matched by its exact name, as sellers match it: `Flights` is another API
+  // than `flights`, with its own price. A model matches in any letter case.
+  return offers.find((offer) => offer.serviceId === serviceId)
+    ?? offers.find((offer) => offer.type !== 'data')
+    ?? null
+}
+
+/**
+ * A data service's offers from one provider: its exact name, never another service through
+ * model-name normalization, and found even when that name has no model key.
+ */
+function findDataServiceOffers(
+  peer: PeerInfo,
+  provider: string,
+  service: string,
+  includeFailing: boolean,
+): NetworkServiceOffer[] {
+  const wantedProvider = provider.toLowerCase()
+  return buildNetworkServiceOffers([peer], {
+    includeFailing,
+    modelKey: canonicalModelKey(service),
+    only: (offerProvider, advertisedService) => offerProvider.toLowerCase() === wantedProvider && advertisedService === service,
+  })
+}
+
+/**
+ * How many of a peer's providers announce `service`, by its exact name, as a data service. Failing
+ * ones count: the seller may still serve the call through any of them.
+ */
+export function dataServiceProviderCount(peer: PeerInfo, service: string): number {
+  const offers = buildNetworkServiceOffers([peer], {
+    includeFailing: true,
+    modelKey: canonicalModelKey(service),
+    only: (_provider, advertisedService) => advertisedService === service,
+  })
+  return new Set(offers.filter((offer) => offer.type === 'data').map((offer) => offer.provider.toLowerCase())).size
 }
 
 /**
@@ -437,8 +473,13 @@ function selectAdvertisedServiceByProtocol(
   requiredParameters: readonly string[],
 ): PeerProtocolRoutePlan | null {
   const compatible: Array<{ offer: NetworkServiceOffer; plan: CompatiblePlan }> = []
+  // A data service is an API, not a model: no alias stands in for it, and
+  // sellers match its name exactly.
+  const exactServiceOnly = isDataServiceProtocol(requestProtocol)
   for (const provider of candidates) {
-    const offers = findAdvertisedServiceOffers(peer, provider, requestedService, includeFailing)
+    const offers = exactServiceOnly
+      ? findDataServiceOffers(peer, provider, requestedService, includeFailing)
+      : findAdvertisedServiceOffers(peer, provider, requestedService, includeFailing)
     for (const offer of offers) {
       let supportedProtocols: ServiceApiProtocol[] = []
       if (offer.protocols.length > 0) {
@@ -450,6 +491,7 @@ function selectAdvertisedServiceByProtocol(
           || protocol === 'openai-audio-speech'
           || protocol === 'typesafe-systemone'
           || isNativeVideoProtocol(protocol)
+          || isDataServiceProtocol(protocol)
         ))
       } else if (offer.protocol) {
         supportedProtocols = [offer.protocol]
@@ -511,8 +553,10 @@ export function resolvePeerRoutePlan(
   const named = explicitProvider !== null && providers.includes(explicitProvider)
   // A pinned request (lenient) naming a provider its peer does not announce,
   // such as a plugin name from before sellers announced provider IDs, states
-  // no preference; automatic routing skips the peer.
-  if (explicitProvider && !named && serviceFilterMode !== 'lenient') {
+  // no preference; automatic routing skips the peer. A data call naming one
+  // runs only there, pinned or not: another provider is another API, account
+  // and price, and a write must not run against it.
+  if (explicitProvider && !named && (serviceFilterMode !== 'lenient' || isDataServiceProtocol(requestProtocol))) {
     return null
   }
 
@@ -568,7 +612,8 @@ export function resolvePeerRoutePlan(
       )
       if (exactPlan) return exactPlan
     }
-    if (isNativeVideoProtocol(requestProtocol)) return null
+    // A video job and a data API are served only under the service they name, never by protocol alone.
+    if (isNativeVideoProtocol(requestProtocol) || isDataServiceProtocol(requestProtocol)) return null
     // Failing offers count here too: a model the peer announces as failing
     // must not slip through the protocol-only fallback below.
     const hasAdvertisedCanonicalOffer = candidates.some(

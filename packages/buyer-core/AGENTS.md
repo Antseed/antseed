@@ -20,7 +20,7 @@ Published to npm. Every buyer runs it (the CLI buyer, and so the desktop and gat
 | Environment-free means no `node:*` or built-in imports, no `Buffer`, native modules, files or sockets (storage is a `BuyerChannelStore`, transport a `BuyerConnection`). `process` is read only through `readEnv` in `debug.ts`. | review only |
 | A signed authorization is persisted, and the store's `flush()` awaited, before it is sent (`_commitAuthorization`). A crash after sending never loses a signature the seller holds. | review only |
 | A signature for a channel replaced or retired while being signed never touches the new channel. Of two racing signatures, the higher stays committed and nothing lower is sent. | `packages/node/tests/buyer-payment-stale-write.test.ts` |
-| A seller's claimed cost is capped at `costToleranceMultiplier` times the buyer's own estimate. A video is paid at its advertised price, with no tolerance. | `packages/node/tests/buyer-payment-manager.test.ts` |
+| A seller's claimed cost is capped at `costToleranceMultiplier` times the buyer's own estimate. A video or a data call is paid at its advertised price, with no tolerance, and a data call claims no tokens. | `packages/node/tests/buyer-payment-manager.test.ts` |
 | A response counted on one path is not counted again on the other; an image adds `OUTPUT_IMAGE_TOKEN_EQUIVALENT` output tokens once. | `src/channel-usage-accounting.test.ts` |
 | Transactions never pay ethers' 1 gwei fallback tip; a failed tip read falls back to `DEFAULT_PRIORITY_FEE_WEI`. | `src/base-evm-client.test.ts` |
 | A receipt is filed under the peer the request went to and the service the buyer asked for (`ResponseAuthContext`), never the fields the seller wrote. | `src/buyer-request-handler.test.ts` (the peer) |

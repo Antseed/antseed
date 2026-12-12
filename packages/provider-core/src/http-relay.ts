@@ -1,9 +1,9 @@
 import type { TokenProvider } from '@antseed/node';
 import type { SerializedHttpRequest, SerializedHttpResponse, SerializedHttpResponseChunk } from '@antseed/node';
 import { ANTSEED_STREAMING_RESPONSE_HEADER } from '@antseed/node';
-import { swapAuthHeader, validateRequestService } from './auth-swap.js';
+import { swapAuthHeader, validateAllowedService, validateRequestService } from './auth-swap.js';
 import Bottleneck from 'bottleneck';
-import { stripRelayRequestHeaders, stripRelayResponseHeaders } from './http-headers.js';
+import { baseRelativeLocation, stripRelayRequestHeaders, stripRelayResponseHeaders } from './http-headers.js';
 import { pinnedUpstreamModel } from './pinned-upstream-model.js';
 import { serviceAliasKey } from './service-alias.js';
 
@@ -15,7 +15,8 @@ const COMPLETIONS_PATH = /^[^?]*\/(?:chat\/)?completions\/?(?:\?|$)/i;
 export interface RelayConfig {
   /**
    * Upstream redirects. Default 'error': following one would resend the buyer's request, prompt
-   * and credentials included, to a destination the seller did not configure.
+   * and credentials included, to a destination the seller did not configure. A data call ignores
+   * it: its redirect is always returned to the buyer (`manual`), with a base-relative Location.
    */
   redirect?: 'error' | 'follow' | 'manual';
   baseUrl: string;
@@ -349,9 +350,17 @@ export class HttpRelay {
   }
 
   async handleRequest(request: SerializedHttpRequest): Promise<void> {
+    // A data call names its service in the path, and its body is the API's own: nothing in it is read.
+    const dataCall = dataCallTarget(request.path);
+    if (dataCall === undefined) {
+      this._sendError(request.requestId, 400, 'A data call names its service in the path: /v1/data/<service>/<path>');
+      return;
+    }
     // Validate service against pre-computed set (normalized at construction time).
     const jsonBody = new JsonBody(request);
-    const validationError = validateRequestService(request, this._validationServices, jsonBody.read);
+    const validationError = dataCall
+      ? validateAllowedService(dataCall.service, this._validationServices)
+      : validateRequestService(request, this._validationServices, jsonBody.read);
     if (validationError) {
       this._sendError(request.requestId, 403, validationError);
       return;
@@ -367,14 +376,21 @@ export class HttpRelay {
     this._activeCount++;
 
     try {
-      const service = this._upstreams.length > 1 ? serviceOfRequest(request, jsonBody) : '';
-      const candidates = this._candidateUpstreams(service);
+      const service = dataCall
+        ? serviceAliasKey(dataCall.service)
+        : this._upstreams.length > 1 ? serviceOfRequest(request, jsonBody) : '';
+      // A data write may have run once the API has it, whatever came back: it is sent once, never
+      // retried. Every data call goes to one upstream, the first that serves it in configured order,
+      // and never fails over, whatever is cooling down: another upstream is another account, without
+      // the records the calls before made (docs/protocol/data-services.md). A read may be retried there.
+      const sendOnce = dataCall !== null && !REPLAYABLE_DATA_METHODS.has(request.method.toUpperCase());
+      const candidates = dataCall ? this._servingUpstreams(service).slice(0, 1) : this._candidateUpstreams(service);
       for (const [position, { upstream, index }] of candidates.entries()) {
         const isLast = position === candidates.length - 1;
         let attempt: UpstreamAttempt | undefined;
         try {
           try {
-            attempt = await this._fetchUpstream(request, upstream, jsonBody);
+            attempt = await this._fetchUpstream(request, upstream, jsonBody, dataCall, sendOnce);
           } catch (err) {
             if (isLast) throw err;
             this._coolDown(index, service, null);
@@ -386,11 +402,12 @@ export class HttpRelay {
             this._logFailover(service, upstream, candidates[position + 1]!.upstream, `HTTP ${attempt.response.status}`);
             continue;
           }
-          if (!isStreamingAttempt(attempt)) {
+          // A data answer is always read whole, up to the limit, whatever its content type says.
+          if (dataCall || !isStreamingAttempt(attempt)) {
             // Buffer a complete response before delivering it, so a connection that
             // drops mid-body can still fail over: nothing has reached the buyer yet.
             try {
-              attempt.body = await readUpstreamBody(attempt);
+              attempt.body = await readUpstreamBody(attempt, dataCall ? DATA_RESPONSE_READ_LIMIT : undefined);
             } catch (err) {
               const error = attempt.signal.aborted ? attempt.signal.reason : err;
               if (isLast) throw error;
@@ -402,7 +419,7 @@ export class HttpRelay {
           if (attempt.response.status < 400) {
             this._cooldownUntil.delete(`${index}:${service}`);
           }
-          await this._deliver(request, attempt);
+          await this._deliver(request, attempt, dataCall !== null);
           return;
         } finally {
           // fetch() resolves at headers, not at the end of the body. Keep its
@@ -420,11 +437,17 @@ export class HttpRelay {
     }
   }
 
-  /** Upstreams that serve `service`, in configured order, with ones cooling down after a failure moved last. */
-  private _candidateUpstreams(service: string): Array<{ upstream: ResolvedUpstream; index: number }> {
-    const serving = this._upstreams
+  /** A data call's service against the allowed list, read from its path; null when it may go on. */
+  /** Upstreams that serve `service`, in configured order. */
+  private _servingUpstreams(service: string): Array<{ upstream: ResolvedUpstream; index: number }> {
+    return this._upstreams
       .map((upstream, index) => ({ upstream, index }))
       .filter(({ upstream }) => upstream.services === null || upstream.services.has(service));
+  }
+
+  /** Upstreams that serve `service`, in configured order, with ones cooling down after a failure moved last. */
+  private _candidateUpstreams(service: string): Array<{ upstream: ResolvedUpstream; index: number }> {
+    const serving = this._servingUpstreams(service);
     if (serving.length <= 1) return serving;
     const now = Date.now();
     const cooling = (index: number) => (this._cooldownUntil.get(`${index}:${service}`) ?? 0) > now;
@@ -456,11 +479,18 @@ export class HttpRelay {
     console.warn(`[http-relay] ${name}: dropped ${fields.join(', ')} (the upstream rejects them for this model)`);
   }
 
-  private async _fetchUpstream(request: SerializedHttpRequest, upstream: ResolvedUpstream, jsonBody: JsonBody): Promise<UpstreamAttempt> {
+  private async _fetchUpstream(
+    request: SerializedHttpRequest,
+    upstream: ResolvedUpstream,
+    jsonBody: JsonBody,
+    dataCall: DataCallTarget | null,
+    sendOnce: boolean,
+  ): Promise<UpstreamAttempt> {
     // Every decision below reads the path fetch will send, so a decision and the URL cannot disagree.
     const { pathname, search } = new URL(`http://local${request.path.startsWith('/') ? '' : '/'}${request.path}`);
     const requestPath = `${pathname}${search}`;
-    const upstreamPath = upstream.pathRewrite?.[requestPath] ?? requestPath;
+    // A data call goes to the API's own path and query under its base URL, as the buyer sent them.
+    const upstreamPath = dataCall ? dataCall.apiPath : upstream.pathRewrite?.[requestPath] ?? requestPath;
 
     // Resolve dynamic auth token if provider uses OAuth / keychain
     let effectiveConfig: { authHeaderName: string; authHeaderValue: string; extraHeaders?: Record<string, string> } = {
@@ -510,7 +540,8 @@ export class HttpRelay {
     // Normalize the requested service into the upstream model for both JSON
     // and multipart Images API requests. Multipart edits otherwise bypass
     // alias rewriting and some upstreams report the model as missing.
-    if (swappedRequest.method !== 'GET' && swappedRequest.method !== 'HEAD') {
+    // A data call's body is the API's own and goes on byte for byte: a `model` or `service` in it is the API's field.
+    if (!dataCall && swappedRequest.method !== 'GET' && swappedRequest.method !== 'HEAD') {
       const contentType = getHeader(swappedRequest.headers, 'content-type');
       if (/^multipart\/form-data/i.test(contentType.trim())) {
         const fields = readMultipartTextFields(swappedRequest.body, contentType, ['service', 'model', 'modelId']);
@@ -618,7 +649,9 @@ export class HttpRelay {
       };
       try {
         const response = await fetch(url, {
-          redirect: this._config.redirect ?? 'error',
+          // A data API's redirect is its answer: its Location goes back to the buyer as a path
+          // (see `_deliver`), and following it would send the call, a write too, somewhere else.
+          redirect: dataCall ? 'manual' : this._config.redirect ?? 'error',
           method: swappedRequest.method,
           headers,
           // A view, not a copy: fetch takes its own copy of the bytes.
@@ -629,7 +662,7 @@ export class HttpRelay {
         });
         refreshTimeout();
         return {
-          response, headers, url, signal: controller.signal, refreshTimeout,
+          response, headers, url, baseUrl: upstream.baseUrl, signal: controller.signal, refreshTimeout,
           pauseTimeout: () => {
             paused = true;
           },
@@ -648,7 +681,7 @@ export class HttpRelay {
     };
 
     let currentHeaders = fetchHeaders;
-    const maxRetries = this._config.retryOn5xx ?? 0;
+    const maxRetries = sendOnce ? 0 : this._config.retryOn5xx ?? 0;
     const baseDelay = this._config.retryBaseDelayMs ?? 1000;
     const retryableStatusCodes = new Set(this._config.retryStatusCodes ?? []);
 
@@ -683,7 +716,7 @@ export class HttpRelay {
 
     let result = await fetchWithRetries();
 
-    if (result.response.status === 401 && upstream.authHeaderValue === null && this._config.retryOn401 && this._config.tokenProvider?.forceRefresh) {
+    if (!sendOnce && result.response.status === 401 && upstream.authHeaderValue === null && this._config.retryOn401 && this._config.tokenProvider?.forceRefresh) {
       result.dispose();
       const refreshedToken = await this._config.tokenProvider.forceRefresh();
       const isBearer = this._config.authHeaderName === 'authorization';
@@ -727,14 +760,23 @@ export class HttpRelay {
     }
   }
 
-  private async _deliver(request: SerializedHttpRequest, attempt: UpstreamAttempt): Promise<void> {
+  private async _deliver(request: SerializedHttpRequest, attempt: UpstreamAttempt, dataCall: boolean): Promise<void> {
     const { response: fetchResponse, url } = attempt;
-    const isSSE = isStreamingAttempt(attempt);
+    // A data answer is one buffered response, whatever its content type (docs/protocol/data-services.md).
+    const isSSE = !dataCall && isStreamingAttempt(attempt);
 
     // Build response headers, stripping hop-by-hop and encoding headers.
     // Node.js fetch auto-decompresses gzip/br responses, so we must strip
     // content-encoding to prevent the client from double-decompressing.
     const responseHeaders = stripRelayResponseHeaders(fetchResponse);
+    // A data call's Location goes on only as a path under the API's base URL, the form a data
+    // answer relays (docs/protocol/data-services.md); any other is dropped, never passed on as
+    // received. Every other call's Location is left as the upstream sent it.
+    if (responseHeaders['location'] !== undefined && dataCall) {
+      const location = baseRelativeLocation(responseHeaders['location'], fetchResponse.url || url, attempt.baseUrl);
+      if (location === null) delete responseHeaders['location'];
+      else responseHeaders['location'] = location;
+    }
 
     if (isSSE && fetchResponse.body) {
       responseHeaders[ANTSEED_STREAMING_RESPONSE_HEADER] = '1';
@@ -794,7 +836,7 @@ export class HttpRelay {
       });
     } else {
       // Complete response
-      const body = attempt.body ?? await readUpstreamBody(attempt);
+      const body = attempt.body ?? await readUpstreamBody(attempt, dataCall ? DATA_RESPONSE_READ_LIMIT : undefined);
       this._callbacks.onResponse({
         requestId: request.requestId,
         statusCode: fetchResponse.status,
@@ -805,10 +847,55 @@ export class HttpRelay {
   }
 }
 
+/**
+ * The path prefix a seller hands a data call to its provider under (`DATA_SERVICE_PATH_PREFIX` in
+ * `@antseed/api-adapter`), written out so this package still works with a node that predates data services.
+ */
+const DATA_SERVICE_PATH_PREFIX = '/v1/data/';
+
+/** Methods a data call may be sent again with: they do not change what the API holds. */
+const REPLAYABLE_DATA_METHODS: ReadonlySet<string> = new Set(['GET', 'HEAD', 'OPTIONS']);
+
+interface DataCallTarget {
+  /** The service, decoded from the path. */
+  service: string;
+  /** The API's own path and query after the service, starting with `/`: what the API is called at under its base URL. */
+  apiPath: string;
+}
+
+/**
+ * A data call's service and the API's path after it, null for any other call, and undefined for a
+ * data path whose service does not read (the node refuses one before a provider sees it).
+ */
+function dataCallTarget(path: string): DataCallTarget | null | undefined {
+  if (!path.toLowerCase().startsWith(DATA_SERVICE_PATH_PREFIX)) return null;
+  const rest = path.slice(DATA_SERVICE_PATH_PREFIX.length);
+  const end = rest.search(/[/?]/);
+  const encodedService = end === -1 ? rest : rest.slice(0, end);
+  const after = end === -1 ? '' : rest.slice(end);
+  let service: string;
+  try {
+    service = decodeURIComponent(encodedService);
+  } catch {
+    return undefined;
+  }
+  if (service.length === 0) return undefined;
+  return { service, apiPath: after.startsWith('/') ? after : `/${after}` };
+}
+
+/**
+ * The most of a data answer read from the API: one Antseed frame (16 MiB). A node relays less than
+ * that (`MAX_DATA_RESPONSE_BYTES` in `@antseed/node`) and refuses a larger answer as too large, so
+ * past this the rest is never read: the body handed over stops one byte after it.
+ */
+export const DATA_RESPONSE_READ_LIMIT = 16 * 1024 * 1024;
+
 interface UpstreamAttempt {
   response: Response;
   headers: Record<string, string>;
   url: string;
+  /** The base URL of the upstream this attempt was sent to. */
+  baseUrl: string;
   signal: AbortSignal;
   /** Activity resets the body timeout without capping a healthy stream's duration. */
   refreshTimeout: () => void;
@@ -820,7 +907,11 @@ interface UpstreamAttempt {
   body?: Uint8Array;
 }
 
-async function readUpstreamBody(attempt: UpstreamAttempt): Promise<Uint8Array> {
+/**
+ * The upstream's whole body, or with `limit` at most `limit + 1` bytes of it: past the limit the
+ * rest is cancelled, never read, and the body handed over is one byte longer than the limit.
+ */
+async function readUpstreamBody(attempt: UpstreamAttempt, limit?: number): Promise<Uint8Array> {
   if (!attempt.response.body) return new Uint8Array(0);
   const reader = attempt.response.body.getReader();
   const chunks: Uint8Array[] = [];
@@ -830,6 +921,12 @@ async function readUpstreamBody(attempt: UpstreamAttempt): Promise<Uint8Array> {
       const { done, value } = await reader.read();
       if (done) break;
       attempt.refreshTimeout();
+      if (limit !== undefined && size + value.byteLength > limit) {
+        chunks.push(value.subarray(0, limit + 1 - size));
+        size = limit + 1;
+        await reader.cancel().catch(() => {});
+        break;
+      }
       chunks.push(value);
       size += value.byteLength;
     }

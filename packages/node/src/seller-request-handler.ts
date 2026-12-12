@@ -66,13 +66,13 @@ import { ANTSEED_STREAMING_RESPONSE_HEADER, VIDEO_DOWNLOAD_STREAM_HEADER, VIDEO_
 import { isServiceHealthFailing, preferHealthyUpstream, serviceHealthOf } from '@antseed/protocol/peer-metadata';
 import { hasJsonContentType, tryParseJsonObject } from './utils/json-codec.js';
 import type { UnitBillingContext, UnitBillingModelV1, UnitBillingUsage, UnitBillingUsageReportV1 } from './types/billing.js';
-import { captureUnitBillingContext, computeFinalUnitBilling, estimateUnitRequestCost, isFreeUnitBillingModel, type BillingRequestFacts } from './billing/unit.js';
-import { nativeVideoAcceptance, nativeVideoDelivered, nativeVideoRoute, requestService, type NativeVideoRoute } from '@antseed/api-adapter';
+import { captureUnitBillingContext, computeFinalUnitBilling, estimateUnitRequestCost, isFreeServicePricing, isZeroTokenPricing, type BillingRequestFacts } from './billing/unit.js';
+import { dataServicePath, dataServiceRoute, loggableRequestTarget, markDataProviderResponse, nativeVideoAcceptance, nativeVideoDelivered, nativeVideoRoute, requestService, type NativeVideoRoute } from '@antseed/api-adapter';
 import type { PendingResourceCharge, ResourceOwnershipStore } from './resources/resource-ownership-store.js';
 import type { ServiceApiProtocol } from './types/service-api.js';
 import type { ServiceCapabilities } from './discovery/peer-metadata.js';
 import { announcedProviderId } from './discovery/provider-id.js';
-import { isNativeVideoProtocol } from '@antseed/protocol/service-api';
+import { isDataServiceProtocol, isNativeVideoProtocol, matchesServiceRouteProtocol } from '@antseed/protocol/service-api';
 import { speechVoiceProblem } from '@antseed/protocol/peer-metadata';
 import {
   detectRequestServiceApiProtocol,
@@ -80,9 +80,10 @@ import {
 } from '@antseed/api-adapter';
 import { parseResponseUsage, type ResponseUsage } from './utils/response-usage.js';
 import { exposedResponseHeaders } from './utils/response-headers.js';
+import { exposedDataResponse, type DataRelayResult } from './utils/data-response.js';
 import { ExposedSseStream, exposedJsonBody, type SellerCost } from './utils/response-body.js';
 import { usageForBilling } from '@antseed/buyer-core';
-import { isCanonicalRequestPath } from './proxy/request-path.js';
+import { isCanonicalRequestPath, isUnambiguousDataRequestPath } from './proxy/request-path.js';
 import { SERVICE_REQUIRED, billedRequestBody, requestedMaxOutputTokens, type BilledRequestBody } from './requested-service.js';
 import { FreeRouteLimiter } from './free-route-limiter.js';
 import { buildSelfHealthErrorResponse, buildUpstreamRateLimitedResponse, buildUpstreamUnavailableResponse, describeUpstreamError, isUpstreamAccountError, isUpstreamFailureStatus, isVideoDownloadBusy, upstreamBotBlock } from './health/self-health-error.js';
@@ -124,13 +125,16 @@ export function sameNameServiceKey(providerName: string, service: string): strin
  * capabilities. Buyers see one entry per provider name and bill by it, while
  * the seller serves through whichever of those upstreams is healthy. A native
  * video service has one upstream per name: a job stays in the account that
- * accepted it, so its creates and retrieves must reach the same upstream.
+ * accepted it, so its creates and retrieves must reach the same upstream. So has a
+ * data service: equal terms do not mean shared state, and a record one call made
+ * must be there for the next call that names the same provider.
  */
 export function assertSameNameUpstreamsAgree(providers: readonly Provider[]): void {
   const terms = new Map<string, { provider: Provider; terms: string }>();
   for (const provider of providers) {
     for (const service of provider.services) {
       const video = provider.serviceApiProtocols?.[service]?.some(isNativeVideoProtocol) ?? false;
+      const data = provider.serviceApiProtocols?.[service]?.some(isDataServiceProtocol) ?? false;
       const announced = canonicalJson({
         pricing: provider.pricing.services?.[service] ?? provider.pricing.defaults,
         protocols: [...(provider.serviceApiProtocols?.[service] ?? [])].sort(),
@@ -145,6 +149,11 @@ export function assertSameNameUpstreamsAgree(providers: readonly Provider[]): vo
         throw new Error(
           `Providers sharing the name "${provider.name}" both offer the video service "${service}". `
           + 'A video job stays with the upstream that accepted it, so offer it from one of them only.',
+        );
+      } else if (data) {
+        throw new Error(
+          `Providers sharing the name "${provider.name}" both offer the data service "${service}". `
+          + 'Each upstream keeps its own state, and a call names one provider, so offer it from one of them only.',
         );
       } else if (first.terms !== announced) {
         throw new Error(
@@ -181,18 +190,13 @@ function canonicalJson(value: unknown): string {
 
 const FREE_TOKEN_PRICING: ProviderTokenPricing = { inputUsdPerMillion: 0, outputUsdPerMillion: 0 };
 
-function isZeroTokenPricing(pricing: ProviderTokenPricing): boolean {
-  return pricing.inputUsdPerMillion === 0
-    && pricing.outputUsdPerMillion === 0
-    && (pricing.cachedInputUsdPerMillion == null || pricing.cachedInputUsdPerMillion === 0);
-}
-
 /**
  * Set a header the seller controls. Header names are case-insensitive, so any
  * buyer-sent copy (in any letter case) is removed first and only ours remains.
  */
 /** What a buyer is told when the provider throws; the exception itself stays in the seller's log. */
 const PROVIDER_FAILURE_MESSAGE = 'The seller could not complete the request upstream';
+const INVALID_DATA_PATH_MESSAGE = 'A data request path must be unambiguous: no dot segments, encoded slashes, backslashes or dots (also encoded twice), control characters, malformed escapes, ";", characters outside a URL path, or empty segments before the end.';
 
 /**
  * The service a request is priced and billed as, or why it names none: as read from the body, with
@@ -291,6 +295,16 @@ const DEFAULT_OUTPUT_RESERVATION_TOKENS = 8_192;
 const ATTEST_RATE_MAX_PER_WINDOW = 10;
 /** Per-buyer limit a minute for free provider control routes (its remote address gets ten buyers' worth). */
 const CONTROL_RATE_MAX_PER_WINDOW = 30;
+
+/**
+ * Whether a data call's outcome is left out of the seller's account and service health: a data
+ * API's 4xx, and the node's refusal of an answer it could not relay, say nothing about the API
+ * failing (a buyer can ask for a missing record, or for an answer too large to relay).
+ */
+function ignoreDataHealthOutcome(dataCall: boolean, relayRefused: boolean, statusCode: number): boolean {
+  return dataCall && (relayRefused || (statusCode >= 400 && statusCode < 500));
+}
+
 /**
  * Handles all seller-side request processing: provider matching, execution,
  * cost tracking, payment auth checks, and load management.
@@ -378,8 +392,10 @@ export class SellerRequestHandler {
 
     /** A request's buyer-limit reservation, finished with the tokens it used however the request ends. */
     const handleProxyRequest = async (request: SerializedHttpRequest, usageHold: BuyerUsageHold): Promise<void> => {
-      debugLog(`[SellerHandler] Received request: ${request.method} ${request.path} (reqId=${request.requestId.slice(0, 8)})`);
-      // Response auth signs the request as the buyer sent it, so keep its headers before removing seller-only ones.
+      debugLog(`[SellerHandler] Received request: ${request.method} ${loggableRequestTarget(request.path)} (reqId=${request.requestId.slice(0, 8)})`);
+      // Response auth signs the request as the buyer sent it, so keep its path and headers before
+      // the seller rewrites a data path or removes seller-only headers.
+      const wirePath = request.path;
       const wireHeaders = { ...request.headers };
       let wireBody = request.body;
       // Delegations are for this seller only: no route may pass them on to a provider or prover.
@@ -410,6 +426,14 @@ export class SellerRequestHandler {
 
       if (pathOnly.startsWith(ANTSEED_PROVIDER_CONTROL_PATH + '/')) {
         mux.sendProxyResponse(await this._handleProviderControl(request, buyerPeerId, conn.remoteAddress));
+        return;
+      }
+
+      // A data call's path is the API's own: refused before any payment step when it could reach
+      // another operation than the one billed.
+      const dataRoute = dataServiceRoute(request);
+      if (dataRoute && !isUnambiguousDataRequestPath(request.path)) {
+        this._sendJsonError(mux, request.requestId, 400, 'invalid_request_path', INVALID_DATA_PATH_MESSAGE);
         return;
       }
 
@@ -484,8 +508,9 @@ export class SellerRequestHandler {
         return;
       }
 
-      // Everything below bills and routes by this path as written.
-      if (!isCanonicalRequestPath(request.path)) {
+      // Everything below bills and routes by this path as written. A data operation's path was
+      // checked above: it is the API's own, whose parameters may be encoded.
+      if (!dataRoute && !isCanonicalRequestPath(request.path)) {
         this._sendJsonError(mux, request.requestId, 400, 'invalid_request_path', 'The request path must be in normal form: no dot segments, empty segments or percent escapes.');
         return;
       }
@@ -521,6 +546,9 @@ export class SellerRequestHandler {
       // The service this request is priced and billed as, which the provider serves. The provider is
       // handed the body the seller wrote from what it read, so no reader after it finds other fields.
       // A matched provider means a service was named, so this always applies.
+      // A data call reaches the provider in one form, whatever escapes and case the buyer used:
+      // `/v1/data/<service>/` with the service it is billed as, and the API's path as sent.
+      if (dataRoute) request.path = dataServicePath(dataRoute, dataRoute.service);
       const billed = this._requestedService(request);
       if (billed.service !== null) {
         setTrustedHeader(request.headers, 'x-antseed-service', billed.service);
@@ -560,6 +588,12 @@ export class SellerRequestHandler {
         this._sendJsonError(mux, request.requestId, 400, 'invalid_billing_request', error instanceof Error ? error.message : String(error));
         return;
       }
+      // A data call is priced per request only. Without that price it is refused before any payment
+      // step: it is never served free, nor billed by tokens read from the API's own answer.
+      if (dataRoute && !unitBillingModel) {
+        this._sendJsonError(mux, request.requestId, 503, 'billing_configuration_error', 'Data service requires explicit per-request pricing');
+        return;
+      }
       const speechFacts = requestBilling?.requestFacts.kind === 'speech' ? requestBilling.requestFacts.speech : null;
       if (requestBilling && speechFacts) {
         // A buyer that asked for a voice gets that voice or an error, never another voice.
@@ -572,8 +606,8 @@ export class SellerRequestHandler {
       const videoRoute = nativeVideoRoute(request);
       if (videoRoute && this._handleVideoPrecheck(mux, request, videoRoute, buyerPeerId, unitBillingModel)) return;
       const isVideoRetrieve = videoRoute?.action === 'retrieve';
-      const isFreeService = isVideoRetrieve || isZeroTokenPricing(requestPricing)
-        && (!unitBillingModel || isFreeUnitBillingModel(unitBillingModel));
+      // A data operation's billing model is required above; the buyer applies the same rule.
+      const isFreeService = isVideoRetrieve || isFreeServicePricing(requestPricing, unitBillingModel, dataRoute !== null);
       // A video retrieve is paid by its job's create, never by the free tier:
       // status polls and downloads must not use up or report free usage.
       const isFreeTierRequest = isFreeService && !isVideoRetrieve;
@@ -1087,11 +1121,12 @@ export class SellerRequestHandler {
       // response auth signs: it is hashed here, so both bodies are not held while the request is served.
       let wireRequestHash: string | undefined;
       if (wireBody !== request.body) {
-        if (buyerSupportsResponseAuth) wireRequestHash = hashRequest({ ...request, headers: wireHeaders, body: wireBody });
+        if (buyerSupportsResponseAuth) wireRequestHash = hashRequest({ ...request, path: wirePath, headers: wireHeaders, body: wireBody });
         wireBody = new Uint8Array(0);
       }
       const responseAuthRequest: SerializedHttpRequest = {
         ...request,
+        path: wirePath,
         headers: wireHeaders,
         body: wireBody,
       };
@@ -1126,6 +1161,8 @@ export class SellerRequestHandler {
       let responseUsage: import('./utils/response-usage.js').ResponseUsage = { inputTokens: 0, outputTokens: 0, freshInputTokens: 0, cachedInputTokens: 0 };
       let billingUsageReport: UnitBillingUsageReportV1 | null = null;
       let unitCostUsdc = 0n;
+      /** The node's own refusal of a data answer it could not relay (a `refusal` from `exposedDataResponse`). */
+      let dataRefusal = false;
       // The provider returned an answer: it is told once whether the answer's end reached the buyer's connection.
       let providerAnswered = false;
       let deliveryReported = false;
@@ -1187,7 +1224,15 @@ export class SellerRequestHandler {
           // served free (a free service or the free allowance) costs the buyer nothing, and says so.
           const sellerCost: SellerCost | undefined = unitBillingModel ? undefined
             : isServedFree ? () => 0 : (usage) => tokenCostUsd(usage, requestPricing);
-          let response = await this._executeRequest(provider, request, sellerCost, {
+          // A data call is one buffered request and response, whatever the provider can stream, so the
+          // seller marks and checks the whole answer before the buyer sees any of it. Its headers go
+          // through the filter for data answers, and its body is the provider's own API answer, sent
+          // as is (only decoded): like a video download, it skips the cost rewrite, since a data
+          // API's `usage` or `cost` field is its own data, not the seller's upstream cost.
+          const dataResult: DataRelayResult<SerializedHttpResponse> | null = dataRoute
+            ? await exposedDataResponse(await provider.handleRequest(request))
+            : null;
+          let response = dataResult ? dataResult.response : await this._executeRequest(provider, request, sellerCost, {
             // A worker's slot is held only while its buyer can still take the answer.
             signal: isDownload ? mux.downloadSignal(request.requestId) : colonyPoolRoute ? requestSignal(request.requestId) : undefined,
             onResponseStart: (streamResponseStart) => {
@@ -1236,23 +1281,40 @@ export class SellerRequestHandler {
           // The upstream's answer for its account and model health (an out-of-credit error is seen here first).
           // Polling or downloading a video already paid for says nothing about the account's credit.
           const upstreamBody = response.body ?? new Uint8Array(0);
-          const upstreamError = statusCode >= 400 ? new TextDecoder().decode(upstreamBody.slice(0, 2_000)) : '';
-          this._deps.emit('provider:response', { provider, service: requestedModel, statusCode, body: upstreamError, billable: videoRoute?.action !== 'retrieve' });
+          // Every answer a data API gave is marked as the provider's, so the buyer never reads it as
+          // an Antseed payment step or service refusal. Its errors are the API's own: never
+          // rewritten as an inference account, rate-limit or health error.
+          // The node's own refusal of an answer it could not relay (too large, corrupt) is not the
+          // API's: it carries no mark, and says nothing of the API's health a buyer could not cause.
+          const dataCall = dataRoute !== null;
+          dataRefusal = dataResult?.kind === 'refusal';
+          if (dataCall && !dataRefusal) response = { ...response, headers: markDataProviderResponse(response.headers) };
+          // A data API's error text is its own business: never read as the account's credit, never logged.
+          const upstreamError = !dataCall && statusCode >= 400 ? new TextDecoder().decode(upstreamBody.slice(0, 2_000)) : '';
+          // A data API's 4xx says nothing the node can act on about the seller's account or health:
+          // its 402 may mean the seller could not pay, or an operation priced above the listed price,
+          // which any buyer can call for free. A plugin that cannot pay reports it (checkUpstreamAccount).
+          if (!ignoreDataHealthOutcome(dataCall, dataRefusal, statusCode)) {
+            this._deps.emit('provider:response', { provider, service: requestedModel, statusCode, body: upstreamError, billable: videoRoute?.action !== 'retrieve' });
+          }
           const upstreamStatusCode = statusCode;
           let maskedAs: 'account' | 'blocked' | 'self-health' | null = null;
-          if (!streamedResponseStarted && isUpstreamAccountError(statusCode, upstreamError)) {
-            // A Cloudflare block is masked too: it refused the seller's request, and its page names the upstream.
-            maskedAs = upstreamBotBlock(statusCode, upstreamError) ? 'blocked' : 'account';
-            response = buildUpstreamUnavailableResponse(request.requestId, requestedModel);
-            statusCode = response.statusCode;
-          } else if (!streamedResponseStarted && statusCode === 429 && !isVideoDownloadBusy(statusCode, upstreamError)) {
-            response = buildUpstreamRateLimitedResponse(request.requestId, requestedModel, takeHeader({ ...response.headers }, 'retry-after'));
-          }
-          const health = serviceHealthOf(provider.serviceHealth, requestedModel);
-          if (!streamedResponseStarted && isServiceHealthFailing(health) && isUpstreamFailureStatus(statusCode)) {
-            response = buildSelfHealthErrorResponse(request.requestId, requestedModel, health, response);
-            statusCode = response.statusCode;
-            maskedAs ??= 'self-health';
+          // None of these rewrites touches a data API's answer, which is the operation's own.
+          if (!streamedResponseStarted && !dataCall) {
+            if (isUpstreamAccountError(statusCode, upstreamError)) {
+              // A Cloudflare block is masked too: it refused the seller's request, and its page names the upstream.
+              maskedAs = upstreamBotBlock(statusCode, upstreamError) ? 'blocked' : 'account';
+              response = buildUpstreamUnavailableResponse(request.requestId, requestedModel);
+              statusCode = response.statusCode;
+            } else if (statusCode === 429 && !isVideoDownloadBusy(statusCode, upstreamError)) {
+              response = buildUpstreamRateLimitedResponse(request.requestId, requestedModel, takeHeader({ ...response.headers }, 'retry-after'));
+            }
+            const health = serviceHealthOf(provider.serviceHealth, requestedModel);
+            if (isServiceHealthFailing(health) && isUpstreamFailureStatus(statusCode)) {
+              response = buildSelfHealthErrorResponse(request.requestId, requestedModel, health, response);
+              statusCode = response.statusCode;
+              maskedAs ??= 'self-health';
+            }
           }
           if (maskedAs) {
             // The buyer gets a generic 503; the seller's log keeps what the upstream said.
@@ -1265,7 +1327,8 @@ export class SellerRequestHandler {
           responseForAuth = response;
           if (downloadHash) responseForAuth = { ...response, streamedBody: downloadHash.finish() };
           if (statusCode >= 400) {
-            const errBody = new TextDecoder().decode(responseBody).slice(0, 200);
+            // A data API's error text can repeat its caller's inputs: only its size is logged.
+            const errBody = dataCall ? `(${responseBody.length}b, not logged for a data call)` : new TextDecoder().decode(responseBody).slice(0, 200);
             debugWarn(`[SellerHandler] Provider error response: status=${statusCode} provider="${provider.name}" model="${requestedModel}" buyer=${buyerPeerId.slice(0, 12)}... (${Date.now() - startTime}ms) body=${errBody}`);
           } else {
             debugLog(`[SellerHandler] Provider responded: status=${statusCode} (${Date.now() - startTime}ms, ${responseBody.length}b)`);
@@ -1291,7 +1354,9 @@ export class SellerRequestHandler {
           }
           debugLog(`[SellerHandler] Raw provider usage: in=${responseUsage.inputTokens} fresh=${responseUsage.freshInputTokens} cached=${responseUsage.cachedInputTokens} out=${responseUsage.outputTokens}`);
           if (!streamedResponseStarted) {
-            reportDelivery(mux.sendProxyResponse(response));
+            const endSent = mux.sendProxyResponse(response);
+            // The node's own refusal of a data answer went out instead of it: none of the provider's answer reached the buyer.
+            reportDelivery(endSent && !dataRefusal);
           } else if (heldDoneChunkData !== null) {
             // Streaming: send the held done chunk as-is (no trailer).
             // Cost data is sent via NeedAuth on the PaymentMux.
@@ -1376,7 +1441,8 @@ export class SellerRequestHandler {
         const finishedAt = Date.now();
         const latencyMs = finishedAt - startTime;
         // Video jobs are polled and downloaded on their own schedule: their timing says nothing about the model.
-        if (!videoRoute && requestedModel !== 'unknown') {
+        // A data API's 4xx and the node's refusal of a data answer are excluded too.
+        if (!videoRoute && requestedModel !== 'unknown' && !ignoreDataHealthOutcome(dataRoute !== null, dataRefusal, statusCode)) {
           streamOutcome.finish(finishedAt);
           const { firstTokenAt } = streamOutcome;
           this._deps.servicePerformance?.record(provider.name, requestedModel, {
@@ -1400,6 +1466,8 @@ export class SellerRequestHandler {
             providerUsage: responseUsage,
             ...(requestedModel !== 'unknown' ? { service: requestedModel } : {}),
             ...(failureMessage ? { error: failureMessage } : {}),
+            // A data call is billed per call, never by tokens.
+            ...(dataRoute ? { perRequestCostUsdc: coveredByAllowance ? 0n : unitCostUsdc, streamed: false } : {}),
           });
         }
 
@@ -1871,9 +1939,12 @@ export class SellerRequestHandler {
     }
     const requestedProvider = this._extractRequestedProvider(request);
     const videoRoute = nativeVideoRoute(request);
+    const dataRoute = dataServiceRoute(request);
+    const routeProtocol = videoRoute?.protocol ?? dataRoute?.protocol;
     const providers = this._deps.providers;
     const matchesService = (provider: Provider): boolean =>
-      provider.services.includes(requestedService) && (!videoRoute || Boolean(provider.serviceApiProtocols?.[requestedService]?.includes(videoRoute.protocol)));
+      provider.services.includes(requestedService)
+      && matchesServiceRouteProtocol(provider.serviceApiProtocols?.[requestedService], routeProtocol);
 
     // Several upstreams can share a provider name (with the same terms, see
     // assertSameNameUpstreamsAgree); buyers merge their announcements with the
@@ -1888,7 +1959,9 @@ export class SellerRequestHandler {
     if (requestedProvider) {
       provider = pick(serving.filter((candidate) => this._matchesRequestedProvider(candidate, requestedProvider)));
     }
-    if (!provider && !(videoRoute && requestedProvider)) {
+    // A video job, or a data call, named to one provider never runs on another:
+    // the other could be a different API or account, under different terms.
+    if (!provider && !((videoRoute || dataRoute) && requestedProvider)) {
       provider = pick(serving);
     }
     return provider;
@@ -1983,6 +2056,9 @@ export class SellerRequestHandler {
     if (routingProtocol && routingWireProtocol(routingProtocol).oneServicePerSeller) {
       return named(routingServices(this._deps.providers, routingProtocol)[0]?.service);
     }
+    // A data request names its service in the path; its body is the operation's own.
+    const dataRoute = dataServiceRoute(request);
+    if (dataRoute) return named(dataRoute.service);
     const videoRoute = nativeVideoRoute(request);
     if (videoRoute?.action === 'retrieve') return named(requestService(request));
     const requested = billedRequestBody(request);
@@ -2073,7 +2149,8 @@ export class SellerRequestHandler {
     pricing: ProviderTokenPricing,
     unitModel: UnitBillingModelV1 | undefined,
   ): { cost: bigint; inputTokens: number; maxOutputTokens: number } | null {
-    const tokenEstimate = this._estimateMaxTokenRequestCostUsdc(request, pricing);
+    // A data operation's body is the API's own input: never read as tokens or output limits.
+    const tokenEstimate = dataServiceRoute(request) ? null : this._estimateMaxTokenRequestCostUsdc(request, pricing);
     const unitEstimate = unitModel
       ? this._estimateUnitRequestCostUsdc(requestBilling, unitModel)
       : null;

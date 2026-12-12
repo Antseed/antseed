@@ -100,6 +100,8 @@ export interface StoredResponseAuth extends ResponseAuthPayload {
 export interface ResponseAuthContext {
   sellerPeerId: string;
   requestedService: string;
+  /** The request was a data call (`/v1/data/<service>/`), so `requestedService` is a data service's exact name. */
+  dataCall?: boolean;
 }
 
 /** Sink for seller-signed per-response receipts (sqlite on node, optional elsewhere). */

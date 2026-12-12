@@ -92,9 +92,15 @@ export * from './billing/index.js';
 export { canonicalModelKey, preferredModelDisplayName, sameCanonicalModel } from './model-identity.js';
 export {
   compareNetworkServiceOfferPrice,
+  offerGroupKey,
+  groupNetworkOffersByPeerService,
+  selectOfferFromGroup,
   selectLowestPricedCanonicalOffers,
   selectLowestPricedNetworkServiceOffer,
   speechOfferUsdPerCharacter,
+  dataOfferUsdPerRequest,
+  dataServiceUsdPerRequest,
+  listedUsdPrice,
 } from './discovery/service-catalog.js';
 
 // Fault attribution — lets consumers tell a dead peer from a broken buyer.
@@ -151,6 +157,9 @@ export {
   isNativeVideoProtocol,
   AUDIO_SPEECH_PROTOCOLS,
   isAudioSpeechProtocol,
+  DATA_SERVICE_PROTOCOLS,
+  isDataOnlyService,
+  isDataServiceProtocol,
   SERVICE_CAPABILITY_MODALITIES,
   MAX_CAPABILITY_TOKEN_COUNT,
   MAX_CAPABILITY_SUPPORTED_PARAMETERS,
@@ -184,10 +193,12 @@ export {
   type VideoOptions,
   type SpeechOptions,
   type AudioSpeechProtocol,
+  type DataServiceProtocol,
   SPEECH_METADATA_VERSION,
   VIDEO_OPTION_PRICING_METADATA_VERSION,
   REFERENCE_VIDEO_PRICING_METADATA_VERSION,
   INPUT_IMAGE_PRICING_METADATA_VERSION,
+  DATA_SERVICES_METADATA_VERSION,
   speechVoiceProblem,
   type PeerMetadata,
   type PeerVerifications,
@@ -316,7 +327,8 @@ export {
   isContentFreeLogging,
   shouldEmitDebugLine,
 } from './utils/debug.js';
-export { exposedResponseHeaders, isExposedResponseHeader } from './utils/response-headers.js';
+export { exposedResponseHeaders, isExposedDataResponseHeader, isExposedResponseHeader, isRelayedDataLocation } from './utils/response-headers.js';
+export { MAX_DATA_RESPONSE_BYTES } from './utils/data-response.js';
 export { sameNameCapabilitiesKey, sameNameServiceKey } from './seller-request-handler.js';
 export { withFileLock, type FileLockOptions } from './utils/file-lock.js';
 export {
@@ -442,12 +454,14 @@ export {
 export { resolveProvider } from './proxy/provider-detection.js';
 export {
   detectRequestServiceApiProtocol,
+  dataServiceRoute,
   createStreamingAdapter,
   inferProviderDefaultServiceApiProtocols,
   renderRequestBodyAsOpenAIChat,
   selectTargetProtocolForRequest,
   transformRequest,
   transformResponse,
+  type DataServiceRoute,
   type TargetProtocolSelection,
   type ServiceApiRequestTransformOptions,
   type ServiceApiRequestTransformResult,
@@ -478,6 +492,8 @@ export {
   successProbability,
   adaptiveFirstTokenTimeoutMs,
   sellerHealthKey,
+  DATA_SERVICE_HEALTH_PREFIX,
+  dataServiceHealthKey,
   reportedSuccessPrior,
   MIN_REPORTED_REQUESTS,
   DEFAULT_TIME_VALUE_USD_PER_SECOND,

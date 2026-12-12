@@ -1084,7 +1084,8 @@ export class GatewayServer {
           // A client that dropped while its answer is kept is not finished yet: the answer is still being generated.
           res.once('close', () => { if (!resumable?.waitingForRetry) finish!(status, buyerRequestId) })
           const modelListPolicy = request.modelListPolicy
-          if ((modelListPolicy || request.hideVideoModels) && status === 200) {
+          // Every model answer is filtered: a data service is never listed, as the gateway does not route data calls.
+          if (request.requestPath === MODELS_PATH && status === 200) {
             const chunks: Buffer[] = []
             upstreamRes.on('data', (chunk: Buffer) => chunks.push(chunk))
             upstreamRes.once('end', () => {
@@ -1815,6 +1816,8 @@ function modelEntryAllowed(
   policy: RoutingPolicy | null,
   hideVideoModels = false,
 ): boolean {
+  // A data service is not a model, and the gateway does not route `/v1/data/` calls.
+  if (entry?.type === 'data') return false
   if (hideVideoModels && entry?.type === 'video') return false
   if (!policy) return true
   const names = [entry?.id, ...(Array.isArray(entry?.aliases) ? entry.aliases : [])]
@@ -1822,8 +1825,8 @@ function modelEntryAllowed(
 }
 
 /**
- * A `/v1/models` listing without the models the policy or `$0` video budget
- * restriction does not allow, or for `/v1/models/<id>` a 404 when not allowed.
+ * A `/v1/models` listing without data services and without the models the policy or `$0` video
+ * budget restriction does not allow, or for `/v1/models/<id>` a 404 when not allowed.
  */
 function filterModelAnswer(body: Buffer, policy: RoutingPolicy | null, hideVideoModels = false): { status: number; body: Buffer } {
   let answer: { data?: unknown; id?: unknown; aliases?: unknown; type?: unknown }

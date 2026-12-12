@@ -75,6 +75,13 @@ const coveredRequestKey = (sellerPeerId: string, requestId: string): string => `
 const VIDEO_JOB_TTL_MS = 30 * 24 * 60 * 60_000;
 const MAX_VIDEO_JOBS = 1_000;
 const MAX_REQUEST_BILLING_ENTRIES = 512;
+/**
+ * A data call is priced per completed request only through its billing entry, so its entry is kept
+ * apart from the others: for as long as a call can take and be claimed, and never evicted by them.
+ */
+const DATA_BILLING_TTL_MS = 60 * 60_000;
+const MAX_DATA_BILLING_ENTRIES = 4_096;
+const isDataBilling = (entry: { requestFacts?: BillingRequestFacts }): boolean => entry.requestFacts?.kind === 'data';
 /** How long NeedAuth validation waits for the buyer's own response processing
  *  to record delivered unit usage before rejecting a positive claim. */
 const OBSERVED_UNIT_USAGE_WAIT_MS = 5_000;
@@ -649,12 +656,13 @@ export class BuyerPaymentManager {
   }
 
   /**
-   * A video's price is fixed by the seller's advertised unit pricing, known
-   * before the job starts and reported to callers as its price: it is paid
-   * exactly, never with the tolerance that covers token estimates.
+   * A video's price, and a data call's, is fixed by the seller's advertised
+   * unit pricing, known before the request starts: it is paid exactly, never
+   * with the tolerance that covers token estimates.
    */
   private _costToleranceFor(billing: BuyerRequestBillingEntry | undefined | null): number {
-    return billing?.requestFacts?.kind === 'video' ? 1 : this._costTolerance;
+    const kind = billing?.requestFacts?.kind;
+    return kind === 'video' || kind === 'data' ? 1 : this._costTolerance;
   }
 
   private get _disableMetadataV2Services(): boolean {
@@ -1460,17 +1468,18 @@ export class BuyerPaymentManager {
 
   private _cleanupRequestBillingCache(now = Date.now()): void {
     for (const [requestId, entry] of this._requestBillingEntries) {
-      if (now - entry.createdAtMs > REQUEST_BILLING_TTL_MS) {
+      if (now - entry.createdAtMs > (isDataBilling(entry) ? DATA_BILLING_TTL_MS : REQUEST_BILLING_TTL_MS)) {
         this.clearRequestBilling(requestId);
       }
     }
   }
 
+  /** Evicts the oldest entries past each kind's cap: data calls and the rest never evict each other. */
   private _trimRequestBillingCache(): void {
-    while (this._requestBillingEntries.size > MAX_REQUEST_BILLING_ENTRIES) {
-      const oldest = this._requestBillingEntries.keys().next().value;
-      if (oldest === undefined) break;
-      this.clearRequestBilling(oldest);
+    for (const data of [false, true]) {
+      const cap = data ? MAX_DATA_BILLING_ENTRIES : MAX_REQUEST_BILLING_ENTRIES;
+      const ids = [...this._requestBillingEntries].filter(([, entry]) => isDataBilling(entry) === data).map(([requestId]) => requestId);
+      for (const requestId of ids.slice(0, Math.max(0, ids.length - cap))) this.clearRequestBilling(requestId);
     }
   }
 
@@ -1480,8 +1489,10 @@ export class BuyerPaymentManager {
     for (const [key, job] of this._videoJobs) {
       if (job.context.sellerPeerId === sellerPeerId && !job.oneOffChannelId) this._videoJobs.delete(key);
     }
+    // A data call's price is per request, not per channel: keep its billing so an answer that
+    // lands after its channel was replaced is still priced and checked as a data call.
     for (const [requestId, entry] of this._requestBillingEntries) {
-      if (entry.context.sellerPeerId === sellerPeerId && !entry.oneOffChannelId) {
+      if (entry.context.sellerPeerId === sellerPeerId && !entry.oneOffChannelId && !isDataBilling(entry)) {
         this.clearRequestBilling(requestId);
       }
     }
@@ -2556,6 +2567,18 @@ export class BuyerPaymentManager {
     const reportedOutputTokens = BigInt(payload.outputTokens ?? '0');
 
     const unitBillingModel = requestBilling?.unitModel;
+
+    // A data call is priced per completed request only: tokens are never part of its charge, so
+    // every token field its frame reports is zero, checked one by one (a sum could cancel opposite
+    // signs out), and whatever else the frame carries: a billingUsage report, a bare cost or neither.
+    // Each field reaches the signed usage below.
+    if (requestBilling?.requestFacts?.kind === 'data') {
+      const reportedFreshInputTokens = BigInt(payload.freshInputTokens ?? '0');
+      if ([reportedInputTokens, reportedCachedInputTokens, reportedOutputTokens, reportedFreshInputTokens].some((count) => count !== 0n)) {
+        debugWarn(`[BuyerPayment] NeedAuth rejected: a data call claims token usage`);
+        return false;
+      }
+    }
 
     // Validate the seller's claimed cost if reported
     if (payload.billingUsage) {

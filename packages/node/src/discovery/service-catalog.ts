@@ -1,6 +1,6 @@
 import { CODING_ONLY_SUFFIX_RE, canonicalModelKey } from '../model-identity.js';
 import { parseVerifierCapabilities } from './verifier-capabilities.js';
-import { AUDIO_SPEECH_PROTOCOLS, NATIVE_VIDEO_PROTOCOLS, isAudioSpeechProtocol, isNativeVideoProtocol, isRoutingProtocol, type AudioSpeechProtocol, type NativeVideoProtocol } from '@antseed/protocol/service-api';
+import { AUDIO_SPEECH_PROTOCOLS, DATA_SERVICE_PROTOCOLS, NATIVE_VIDEO_PROTOCOLS, isAudioSpeechProtocol, isDataServiceProtocol, isNativeVideoProtocol, isRoutingProtocol, type AudioSpeechProtocol, type DataServiceProtocol, type NativeVideoProtocol } from '@antseed/protocol/service-api';
 import { isServiceHealthFailing, providerServiceHealthFor, providerServicePerformanceFor, type ServiceCapabilities, type ServiceHealth, type ServicePerformance } from '@antseed/protocol/peer-metadata';
 import type { ProviderServiceHealthMatrixEntry, ProviderServicePerformanceMatrixEntry } from '@antseed/protocol/peer-pricing';
 import { componentMatchesAttributes } from '@antseed/protocol/billing';
@@ -12,7 +12,8 @@ export type CatalogServiceProtocol =
   | 'openai-images'
   | 'typesafe-systemone'
   | NativeVideoProtocol
-  | AudioSpeechProtocol;
+  | AudioSpeechProtocol
+  | DataServiceProtocol;
 
 /** Signed capabilities, with modalities as plain strings. */
 export type CatalogServiceCapabilities = Omit<ServiceCapabilities, 'inputs' | 'outputs'> & {
@@ -63,8 +64,9 @@ export type NetworkServiceCatalogPeer = {
 /**
  * `decision`: System One models return typed answers, not text or images.
  * `speech`: text-to-speech models return an audio file.
+ * `data`: an HTTP API that charges per request over HTTP 402, billed per completed request.
  */
-export type NetworkServiceOfferType = 'text' | 'image' | 'decision' | 'video' | 'speech';
+export type NetworkServiceOfferType = 'text' | 'image' | 'decision' | 'video' | 'speech' | 'data';
 
 export type NetworkServiceOffer = {
   unitBillingModels?: NonNullable<NetworkServiceCatalogPeer['providerServiceUnitBillingModels']>[string]['services'][string];
@@ -116,6 +118,7 @@ const VALID_PROTOCOLS = new Set<string>([
   'typesafe-systemone',
   ...NATIVE_VIDEO_PROTOCOLS,
   ...AUDIO_SPEECH_PROTOCOLS,
+  ...DATA_SERVICE_PROTOCOLS,
 ]);
 
 export function inferServiceProtocol(provider: string): Exclude<CatalogServiceProtocol, 'openai-images'> | null {
@@ -268,6 +271,7 @@ export function serviceOfferType(
 ): NetworkServiceOfferType {
   if (isNativeVideoProtocol(protocol)) return 'video';
   if (isAudioSpeechProtocol(protocol)) return 'speech';
+  if (isDataServiceProtocol(protocol)) return 'data';
   if (protocol === 'typesafe-systemone') return 'decision';
   if (protocol === 'openai-images' || capabilities?.outputs?.includes('image')) return 'image';
   return 'text';
@@ -290,13 +294,18 @@ export function buildNetworkServiceOffers(
         const performance = providerServicePerformanceFor(peer.providerServicePerformance, provider, serviceId);
         const protocols = peer.providerServiceApiProtocols?.[provider]?.services?.[serviceId] ?? [];
         const billingModels = peer.providerServiceUnitBillingModels?.[provider]?.services?.[serviceId];
-        if (protocols.some(isRoutingProtocol) || Object.values(billingModels ?? {}).some(model => (model?.components ?? []).some(component => component.unit === 'completed_requests'))) continue;
+        // Routers are listed apart (see routing-services). Completed requests alone do not mark
+        // a router: data services bill the same unit.
+        if (protocols.some(isRoutingProtocol)) continue;
+        if (!protocols.some(isDataServiceProtocol) && Object.values(billingModels ?? {}).some(
+          model => (model?.components ?? []).some(component => component.unit === 'completed_requests'),
+        )) continue;
         const capabilities = peer.providerServiceCapabilities?.[provider]?.services?.[serviceId];
         const categories = peer.providerServiceCategories?.[provider]?.services?.[serviceId];
         const protocol = resolveServiceProtocol(protocols, provider);
         const type = serviceOfferType(protocol, capabilities);
         const pricing = resolvePricing(peer, provider, serviceId);
-        const unitPriced = type === 'video' || type === 'speech';
+        const unitPriced = type === 'video' || type === 'speech' || type === 'data';
         if (!verifierIds) {
           verifierIds = parseVerifierCapabilities(peer.capabilities).supported;
           if (memo) memo.verifierIds = verifierIds;
@@ -349,9 +358,35 @@ export function speechOfferUsdPerCharacter(offer: NetworkServiceOffer): number |
     : null;
 }
 
+/**
+ * USD per completed request a data service's `http-402` billing model lists: its one
+ * `completed_requests` price, which every call pays. 0 for a model with no components (free);
+ * null without a model or when it is not one such price. The catalog and the local router
+ * price a data call by this one rule.
+ */
+export function dataServiceUsdPerRequest(
+  model: { components: ReadonlyArray<{ unit: string; priceUsd: number; match?: unknown }> } | undefined,
+): number | null {
+  if (!model) return null;
+  const component = model.components[0];
+  if (!component) return 0;
+  return component.unit === 'completed_requests' && component.match === undefined ? listedUsdPrice(component.priceUsd) : null;
+}
+
+/** A listed USD price as a number a price can be: finite and not negative, else null. */
+export function listedUsdPrice(price: number): number | null {
+  return Number.isFinite(price) && price >= 0 ? price : null;
+}
+
+/** USD per completed request an offer bills on `http-402` (`dataServiceUsdPerRequest`). */
+export function dataOfferUsdPerRequest(offer: NetworkServiceOffer): number | null {
+  return dataServiceUsdPerRequest(offer.unitBillingModels?.['http-402']);
+}
+
 function comparableOfferPrice(offer: NetworkServiceOffer): number {
   if (offer.type === 'image') return offer.minImageUsdPerImage ?? Number.POSITIVE_INFINITY;
   if (offer.type === 'speech') return speechOfferUsdPerCharacter(offer) ?? Number.POSITIVE_INFINITY;
+  if (offer.type === 'data') return dataOfferUsdPerRequest(offer) ?? Number.POSITIVE_INFINITY;
   if (offer.inputUsdPerMillion === undefined || offer.outputUsdPerMillion === undefined) {
     return Number.POSITIVE_INFINITY;
   }
@@ -369,20 +404,38 @@ export function selectLowestPricedNetworkServiceOffer(offers: NetworkServiceOffe
 }
 
 /** One cheapest advertised route per peer and canonical model, across providers and aliases. */
-export function selectLowestPricedCanonicalOffers(offers: NetworkServiceOffer[]): NetworkServiceOffer[] {
+/**
+ * The key a catalog groups offers under: the canonical model key, but for a
+ * data service only offers of its exact name on data. A data service's name
+ * is an API's, which no alias, and no model of the same name, stands in for.
+ */
+export function offerGroupKey(offer: Pick<NetworkServiceOffer, 'serviceId' | 'type'>): string {
+  if (offer.type === 'data') return offer.serviceId.trim() ? `data\u0000${offer.serviceId}` : '';
+  return canonicalModelKey(offer.serviceId);
+}
+
+/** Each seller's offers of one model or data service (`offerGroupKey`), in the order they come; an offer with no key is left out. */
+export function groupNetworkOffersByPeerService(offers: NetworkServiceOffer[]): NetworkServiceOffer[][] {
   const grouped = new Map<string, NetworkServiceOffer[]>();
   for (const offer of offers) {
-    const modelKey = canonicalModelKey(offer.serviceId);
+    const modelKey = offerGroupKey(offer);
     if (!modelKey) continue;
     const key = `${offer.peerId}\u0000${modelKey}`;
     const candidates = grouped.get(key) ?? [];
     candidates.push(offer);
     grouped.set(key, candidates);
   }
-  return [...grouped.values()]
-    .map((candidates) => {
-      const unrestricted = candidates.filter((offer) => !CODING_ONLY_SUFFIX_RE.test(offer.serviceId));
-      return selectLowestPricedNetworkServiceOffer(unrestricted.length > 0 ? unrestricted : candidates);
-    })
+  return [...grouped.values()];
+}
+
+/** The offer a seller's group stands for: the lowest priced, preferring one not limited to coding. */
+export function selectOfferFromGroup(candidates: NetworkServiceOffer[]): NetworkServiceOffer | null {
+  const unrestricted = candidates.filter((offer) => !CODING_ONLY_SUFFIX_RE.test(offer.serviceId));
+  return selectLowestPricedNetworkServiceOffer(unrestricted.length > 0 ? unrestricted : candidates);
+}
+
+export function selectLowestPricedCanonicalOffers(offers: NetworkServiceOffer[]): NetworkServiceOffer[] {
+  return groupNetworkOffersByPeerService(offers)
+    .map(selectOfferFromGroup)
     .filter((offer): offer is NetworkServiceOffer => offer !== null);
 }

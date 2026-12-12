@@ -2,6 +2,7 @@ import { mkdtempSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { describe, expect, it } from 'vitest';
+import Database from 'better-sqlite3';
 import { MeteringStorage } from '../src/metering/storage.js';
 import { SellerSessionTracker } from '../src/metering/seller-session-tracker.js';
 import { ReceiptGenerator } from '../src/metering/receipt-generator.js';
@@ -9,8 +10,12 @@ import type { Identity } from '../src/p2p/identity.js';
 
 // Revenue a seller sees is the receipts' unrounded value, not the sum of their
 // one-cent floors, and failed requests earn nothing (issue #1319).
-function storage(): MeteringStorage {
-  return new MeteringStorage(join(mkdtempSync(join(tmpdir(), 'metering-revenue-')), 'metering.db'));
+function dbPath(): string {
+  return join(mkdtempSync(join(tmpdir(), 'metering-revenue-')), 'metering.db');
+}
+
+function storage(path = dbPath()): MeteringStorage {
+  return new MeteringStorage(path);
 }
 
 function tracker(metering: MeteringStorage): SellerSessionTracker {
@@ -72,6 +77,71 @@ describe('seller revenue from metering', () => {
     expect(detail.session!.total_cost_cents).toBe(15);
     expect(detail.session!.revenue_cents).toBeCloseTo(0.4, 9);
     metering.close();
+  });
+
+  it('sums a call billed per request at its exact charge, not its receipt\'s rounded cents', async () => {
+    const metering = storage();
+    const t = tracker(metering);
+    // Two data calls at $0.005 (5,000 USDC base units) each: a cent in all. Each receipt rounds
+    // its half cent, so revenue read off the receipts would be 0 or 2 cents.
+    for (let i = 0; i < 2; i++) {
+      await t.recordMetering({
+        buyerPeerId: 'buyer',
+        providerName: 'flights',
+        pricing: { inputUsdPerMillion: 0, outputUsdPerMillion: 0 },
+        request: { requestId: `d-${i}`, method: 'GET', path: '/v1/data/flights/orders', headers: {}, body: new Uint8Array() },
+        statusCode: 200,
+        latencyMs: 10,
+        inputBytes: 0,
+        outputBytes: 0,
+        responseBody: new Uint8Array(),
+        perRequestCostUsdc: 5_000n,
+        streamed: false,
+      });
+    }
+    t.clearTimers();
+
+    expect(metering.getReceiptsByTimeRange(0, Number.MAX_SAFE_INTEGER).every((receipt) => receipt.tokens.totalTokens === 0)).toBe(true);
+    expect(metering.getRevenueCents(0, Number.MAX_SAFE_INTEGER)).toBeCloseTo(1, 9);
+    const chunk = metering.summarizeReceiptsAfter(0, 100);
+    expect(chunk.days.reduce((sum, day) => sum + day.revenueCents, 0)).toBeCloseTo(1, 9);
+    for (const row of metering.listEventsPage({ limit: 10 }).rows) expect(row.revenue_cents).toBeCloseTo(0.5, 9);
+    metering.close();
+  });
+
+  it('reads a database from before the per-request charge read-only, and the charge once a seller has migrated it', async () => {
+    const path = dbPath();
+    const seller = storage(path);
+    const t = tracker(seller);
+    for (let i = 0; i < 10; i++) await record(t, 200, { inputTokens: 2_000, outputTokens: 500 });
+    t.clearTimers();
+    seller.close();
+    // The database as a seller from before migration 011 left it.
+    const old = new Database(path);
+    old.exec('ALTER TABLE usage_receipts DROP COLUMN charge_usdc; DELETE FROM schema_version WHERE version = 11;');
+    old.close();
+
+    // A monitor or metrics exporter upgraded first opens it read-only and runs no migration.
+    const reader = new MeteringStorage(path, { readonly: true });
+    expect(reader.getRevenueCents(0, Number.MAX_SAFE_INTEGER)).toBeCloseTo(0.4, 9);
+    expect(reader.summarizeReceiptsAfter(0, 100).days.reduce((sum, day) => sum + day.revenueCents, 0)).toBeCloseTo(0.4, 9);
+    const row = reader.listEventsPage({ limit: 100 }).rows[0]!;
+    expect(row.revenue_cents).toBeCloseTo(0.04, 9);
+    expect(reader.getEventDetail(row.event_id)!.session!.revenue_cents).toBeCloseTo(0.4, 9);
+
+    // The upgraded seller starts, migrates and serves a data call: the open reader sees its exact charge.
+    const upgraded = storage(path);
+    const after = tracker(upgraded);
+    await after.recordMetering({
+      buyerPeerId: 'buyer', providerName: 'flights', pricing: { inputUsdPerMillion: 0, outputUsdPerMillion: 0 },
+      request: { requestId: 'd-after', method: 'GET', path: '/v1/data/flights/orders', headers: {}, body: new Uint8Array() },
+      statusCode: 200, latencyMs: 10, inputBytes: 0, outputBytes: 0, responseBody: new Uint8Array(),
+      perRequestCostUsdc: 5_000n, streamed: false,
+    });
+    after.clearTimers();
+    expect(reader.getRevenueCents(0, Number.MAX_SAFE_INTEGER)).toBeCloseTo(0.9, 9);
+    reader.close();
+    upgraded.close();
   });
 
   it('keeps a request without a receipt at null and an empty range at 0', () => {

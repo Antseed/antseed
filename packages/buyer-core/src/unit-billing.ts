@@ -13,6 +13,8 @@ import {
   parseMultipartForm,
   extractSpeechRequestFacts,
   speechAudioDelivered,
+  dataServiceRoute,
+  dataServiceDelivered,
   extractProviderResponseFacts,
   extractRequestBodyFields,
   parseJsonObject,
@@ -37,10 +39,11 @@ import type {
 import {
   componentMatchesAttributes,
   evaluateUnitBilling,
+  isFreeUnitBillingModel,
   unitUsageToBillingReport,
   validateUnitBillingModelV1,
 } from '@antseed/protocol/billing';
-import { AUDIO_SPEECH_PROTOCOLS, NATIVE_VIDEO_PROTOCOLS, ROUTING_PROTOCOLS, isRoutingProtocol, type RoutingProtocol, type ServiceApiProtocol } from '@antseed/protocol/service-api';
+import { AUDIO_SPEECH_PROTOCOLS, DATA_SERVICE_PROTOCOLS, NATIVE_VIDEO_PROTOCOLS, ROUTING_PROTOCOLS, isDataServiceProtocol, isRoutingProtocol, type RoutingProtocol, type ServiceApiProtocol } from '@antseed/protocol/service-api';
 import { routingWireProtocol } from '@antseed/protocol/routing';
 
 const ZERO_TOKEN_USAGE: TokenUsage = {
@@ -56,7 +59,9 @@ export type BillingRequestFacts =
   | { kind: 'video'; video: NativeVideoFacts }
   | { kind: 'speech'; speech: SpeechRequestFacts }
   /** `candidateIds`: the ids the rank request sent; a ranking is billable only when it names one. */
-  | { kind: 'routing'; protocol: RoutingProtocol; candidateIds: string[] };
+  | { kind: 'routing'; protocol: RoutingProtocol; candidateIds: string[] }
+  /** One call to a data service's API. */
+  | { kind: 'data' };
 
 export interface CapturedUnitBillingContext {
   context: UnitBillingContext;
@@ -176,11 +181,40 @@ const speechBillingAdapter: UnitBillingAdapter = {
   },
 };
 
+// Data services charge one completed request per delivered call: a 2xx answer with a body.
+// Any refusal, error or empty answer is free. Buyer and seller run the same function on the
+// same bytes.
+const dataBillingAdapter: UnitBillingAdapter = {
+  name: 'data billing',
+  units: ['completed_requests'],
+  protocols: DATA_SERVICE_PROTOCOLS,
+  capture: (args) => {
+    if (!dataServiceRoute(args.request)) throw new Error('Data billing requires a /v1/data/<service>/ request');
+    const units = { completed_requests: 1 };
+    return {
+      context: {
+        sellerPeerId: args.sellerPeerId,
+        provider: args.provider,
+        service: args.service,
+        serviceApiProtocol: args.serviceApiProtocol,
+        unitLimits: units,
+      },
+      requestUsage: { units },
+      requestFacts: { kind: 'data' },
+    };
+  },
+  measure: (response, requestFacts) => {
+    if (requestFacts.kind !== 'data') return wrongFacts('data billing', requestFacts);
+    return { usage: { units: { completed_requests: dataServiceDelivered(response) ? 1 : 0 } }, tokenUsage: ZERO_TOKEN_USAGE };
+  },
+};
+
 const UNIT_BILLING_ADAPTERS: readonly UnitBillingAdapter[] = [
   imageBillingAdapter,
   routingBillingAdapter,
   videoBillingAdapter,
   speechBillingAdapter,
+  dataBillingAdapter,
 ];
 
 function adapterForProtocol(protocol: ServiceApiProtocol): UnitBillingAdapter | undefined {
@@ -191,12 +225,46 @@ function resolveUnitBillingAdapter(protocol: ServiceApiProtocol, model: UnitBill
   const protocolAdapter = adapterForProtocol(protocol);
   if (!protocolAdapter) throw new Error(`Unit billing is not supported for ${protocol}`);
   for (const component of model.components) {
-    const unitAdapter = UNIT_BILLING_ADAPTERS.find((adapter) => adapter.units.includes(component.unit));
+    if (protocolAdapter.units.includes(component.unit)) continue;
+    // A unit may be billed by more than one adapter (completed requests: routing and data).
+    const unitAdapters = UNIT_BILLING_ADAPTERS.filter((adapter) => adapter.units.includes(component.unit));
+    const unitAdapter = unitAdapters[0];
     if (!unitAdapter) throw new Error(`No unit billing adapter for ${component.unit}`);
-    if (unitAdapter.protocols.length === 0) throw new Error(`${unitAdapter.name} is not implemented`);
-    if (unitAdapter !== protocolAdapter) throw new Error(`${component.unit} is not supported for ${protocol}`);
+    if (unitAdapters.every((adapter) => adapter.protocols.length === 0)) throw new Error(`${unitAdapter.name} is not implemented`);
+    throw new Error(`${component.unit} is not supported for ${protocol}`);
   }
   return protocolAdapter;
+}
+
+/** A service's token prices, as far as whether it charges for tokens: no prices at all is not free. */
+export interface TokenPrices {
+  inputUsdPerMillion: number;
+  outputUsdPerMillion: number;
+  cachedInputUsdPerMillion?: number | null;
+}
+
+export function isZeroTokenPricing(pricing: TokenPrices | null | undefined): boolean {
+  return Boolean(
+    pricing
+    && pricing.inputUsdPerMillion === 0
+    && pricing.outputUsdPerMillion === 0
+    && (pricing.cachedInputUsdPerMillion == null || pricing.cachedInputUsdPerMillion === 0),
+  );
+}
+
+/**
+ * Whether a request to a service costs nothing, the same rule for the buyer and the seller. A
+ * unit-only service (a data operation) never charges tokens: its billing model alone says whether
+ * it is free, whatever its token prices. Any other service is free when its token prices are zero
+ * and its billing model, if it has one, is free.
+ */
+export function isFreeServicePricing(
+  tokenPricing: TokenPrices | null | undefined,
+  unitModel: UnitBillingModelV1 | null | undefined,
+  unitOnly: boolean,
+): boolean {
+  if (unitOnly && unitModel) return isFreeUnitBillingModel(unitModel);
+  return isZeroTokenPricing(tokenPricing) && (!unitModel || isFreeUnitBillingModel(unitModel));
 }
 
 export function isUnitBilledProtocol(protocol: string | null | undefined): protocol is ServiceApiProtocol {
@@ -213,6 +281,11 @@ export function validateUnitBillingModelForProtocolV1(
     resolveUnitBillingAdapter(protocol, model);
   } catch (error) {
     errors.push(error instanceof Error ? error.message : String(error));
+  }
+  // A data service has one price, which every call pays: the price it lists is the price it bills.
+  if (isDataServiceProtocol(protocol)) {
+    if (model.components.length > 1) errors.push(`${protocol} has one price per service: at most one completed_requests component`);
+    if (model.components.some((component) => component.match !== undefined)) errors.push(`${protocol} prices every call alike: a component cannot have match`);
   }
   return errors;
 }

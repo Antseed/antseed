@@ -44,7 +44,11 @@ export function buildSignaturePayload(receipt: Omit<UsageReceipt, 'signature'>):
  * @returns Cost in USD cents (rounded to nearest cent)
  */
 export function calculateCost(totalTokens: number, unitPriceCentsPerThousandTokens: number): number {
-  const raw = (totalTokens / 1000) * unitPriceCentsPerThousandTokens;
+  return roundReceiptCents((totalTokens / 1000) * unitPriceCentsPerThousandTokens);
+}
+
+/** A receipt's cost in whole USD cents: nearest cent, and at least one for any charge. */
+function roundReceiptCents(raw: number): number {
   return raw > 0 ? Math.max(1, Math.round(raw)) : 0;
 }
 
@@ -67,6 +71,7 @@ export class ReceiptGenerator {
    * @param buyerPeerId - Buyer's peer ID
    * @param tokens - Token estimate
    * @param unitPriceCentsPerThousandTokens - Effective unit price in USD cents per 1,000 tokens
+   * @param perRequestCents - The cost in USD cents of a request billed per call, not by tokens; rounded as token costs are
    * @returns Signed UsageReceipt
    */
   generate(
@@ -75,11 +80,14 @@ export class ReceiptGenerator {
     provider: ProviderType,
     buyerPeerId: string,
     tokens: TokenCount,
-    unitPriceCentsPerThousandTokens: number
+    unitPriceCentsPerThousandTokens: number,
+    perRequestCents?: number,
   ): UsageReceipt {
     const receiptId = randomUUID();
     const timestamp = Date.now();
-    const costCents = calculateCost(tokens.totalTokens, unitPriceCentsPerThousandTokens);
+    const costCents = perRequestCents !== undefined
+      ? roundReceiptCents(perRequestCents)
+      : calculateCost(tokens.totalTokens, unitPriceCentsPerThousandTokens);
 
     const receiptData: Omit<UsageReceipt, 'signature'> = {
       receiptId,

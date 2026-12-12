@@ -49,3 +49,28 @@ export function stripRelayResponseHeaders(response: Response): Record<string, st
   });
   return headers;
 }
+
+/**
+ * An upstream's `Location` as a path relative to the API's base URL, or null. The value is
+ * resolved against the URL the request was sent to (RFC 3986, so `orders/1` and `../x` work), and
+ * kept only when it is on the base URL's origin and under its base path, which is then stripped:
+ * with base `https://api.example.com/v2`, `/v2/orders/1` and `https://api.example.com/v2/orders/1`
+ * are both `/orders/1`, while `/v1/x`, `/v2` itself and another origin are null. A fragment is not kept.
+ */
+export function baseRelativeLocation(location: string, requestUrl: string, baseUrl: string): string | null {
+  let resolved: URL;
+  let base: URL;
+  try {
+    resolved = new URL(location, requestUrl);
+    base = new URL(baseUrl);
+  } catch {
+    return null;
+  }
+  if (resolved.origin === 'null' || resolved.origin !== base.origin) return null;
+  const basePath = base.pathname.replace(/\/+$/, '');
+  const { pathname } = resolved;
+  // The base path without its trailing slash (`/v2` under `/v2/`) has no relative form: `/` reads
+  // back as `/v2/`, which an API may serve differently, so it is dropped.
+  if (!pathname.startsWith(`${basePath}/`)) return null;
+  return `${pathname.slice(basePath.length)}${resolved.search}`;
+}
