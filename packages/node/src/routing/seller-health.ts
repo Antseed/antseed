@@ -216,6 +216,31 @@ export class SellerHealthBook {
     }))
   }
 
+  /**
+   * Subtract a previously recorded failure's remaining decayed weight when an
+   * outage rollback determines the failure was buyer-side. Preserves later
+   * successes and any non-rolled-back failures on the same seller/model.
+   */
+  rollbackFailure(peerId: string, serviceId: string | null, recordedAt: number, weight: number, now: number): void {
+    const key = sellerHealthKey(peerId, serviceId)
+    const current = this._entries.get(key)
+    if (!current || weight <= 0) return
+    const effectiveNow = Math.max(now, current.decayedAt)
+    const decayed = this._decayed(current, now)
+    const elapsed = Math.max(0, effectiveNow - recordedAt)
+    const remainingWeight = weight * (0.5 ** (elapsed / this._halfLifeMs))
+    const nextFailures = Math.max(0, decayed.failures - remainingWeight)
+    if (nextFailures < 1e-9 && decayed.successes === 0 && decayed.lastSuccessAt === 0) {
+      this._entries.delete(key)
+      return
+    }
+    this._entries.set(key, {
+      ...decayed,
+      failures: nextFailures < 1e-9 ? 0 : nextFailures,
+      ...(nextFailures < 1e-9 ? { lastFailureAt: 0, lastFailureReason: null } : {}),
+    })
+  }
+
   /** A failure that applies to every model the seller serves (e.g. a forged receipt) when the model is unknown. */
   recordSellerFailure(peerId: string, now: number, reason: string, weight = 1): void {
     const prefix = sellerHealthKey(peerId, null)

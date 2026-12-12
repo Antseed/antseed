@@ -103,16 +103,19 @@ export function recordPeerFailureEntry(
   // Two requests to the same dead peer failing together are one episode; without
   // this they would skip a doubling step each time concurrency rises.
   const episodeStartedAt = prev.episodeStartedAt
-  if (episodeStartedAt > 0 && now - episodeStartedAt < PEER_HEALTH_COALESCE_MS && now >= prev.lastFailureAt) {
+  if (episodeStartedAt > 0 && now - episodeStartedAt < PEER_HEALTH_COALESCE_MS && now >= episodeStartedAt) {
     return { ...prev, lastFailureAt: now, lastReason: reason }
   }
 
-  const windowLapsed = prev.lastFailureAt <= 0
+  // Age the streak against the last counted episode, never diagnostic-only
+  // failures (e.g. link-down or suppressed probes), so outages cannot extend
+  // a prior failure window.
+  const windowLapsed = episodeStartedAt <= 0
     // Clock stepped backwards; the old window is meaningless.
-    || now < prev.lastFailureAt
+    || now < episodeStartedAt
     // A cooldown can outlast the window. A failure while it is live continues
     // the streak, so a peer that is still failing is not released early.
-    || (now - prev.lastFailureAt > PEER_HEALTH_WINDOW_MS && !isCoolingDown(prev, now))
+    || (!isWithinPeerFailureWindow(episodeStartedAt, now) && !isCoolingDown(prev, now))
 
   const failureStreak = windowLapsed ? 1 : prev.failureStreak + 1
   const cooldownMs = computeCooldownMs(failureStreak)
@@ -157,6 +160,22 @@ export function resetPeerFailureStreak(entry: PeerHealthEntry): PeerHealthEntry 
     episodeStartedAt: 0,
     cooldownUntil: 0,
   }
+}
+
+/** Whether `at` falls within the active failure-streak window relative to `now`. */
+export function isWithinPeerFailureWindow(at: number, now: number): boolean {
+  return at > 0 && at <= now && now - at <= PEER_HEALTH_WINDOW_MS
+}
+
+/** Whether a failure update changed a peer's streak, cooldown, or episode start. */
+export function didFailureEpisodeChange(
+  previous: PeerHealthEntry | undefined,
+  next: PeerHealthEntry,
+): boolean {
+  return !previous
+    || previous.failureStreak !== next.failureStreak
+    || previous.cooldownUntil !== next.cooldownUntil
+    || previous.episodeStartedAt !== next.episodeStartedAt
 }
 
 export function isCoolingDown(entry: PeerHealthEntry | undefined, now: number): boolean {
@@ -236,7 +255,7 @@ export function parsePersistedPeerHealth(
       failureStreak,
       windowStartedAt: Math.min(finiteNonNegative(entry.windowStartedAt), now),
       episodeStartedAt: Math.min(
-        finiteNonNegative(entry.episodeStartedAt) || lastFailureAt,
+        finiteNonNegative(entry.episodeStartedAt) || (failureStreak > 0 ? lastFailureAt : 0),
         now,
       ),
       lastFailureAt,
