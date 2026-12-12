@@ -6,6 +6,10 @@ This project uses selective package publishing. Each release entry lists the pub
 
 ## Unreleased
 
+### Fixed
+
+- Buyers (`@antseed/buyer-core`, used by the CLI buyer, the desktop, the gateway and the browser SDK): a request whose connection to the seller dropped while it was still being prepared (waiting on a colony pool's worker assignment, opening its free-usage channel, or paying a 402) is now sent on a new connection, as a new request would be. Before, it failed with `Cannot send in state failed` and the caller had to retry it. A request whose connection drops after it was sent still fails with a connection error and is not sent again, since the seller may already be serving it.
+
 ## 2026-12-12 — CLI 0.1.280, Node 0.2.205, Desktop 0.2.112
 
 ### Packages
