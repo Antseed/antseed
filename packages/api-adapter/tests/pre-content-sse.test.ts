@@ -50,7 +50,7 @@ describe('pre-content SSE classifier (shared across proxy, buyer-core, and selle
     expect(classifyPreContentEvent(event, eventName)).toBe(expected);
   });
 
-  it('extractStreamErrorDetails distinguishes seller-caused vs request-caused in-stream errors', () => {
+  it('extractStreamErrorDetails attaches a request, seller or unknown cause from code and type only', () => {
     expect(extractStreamErrorDetails({
       type: 'response.failed',
       response: { error: { code: 'server_is_overloaded', message: 'Busy' } },
@@ -58,7 +58,8 @@ describe('pre-content SSE classifier (shared across proxy, buyer-core, and selle
       code: 'server_is_overloaded',
       type: null,
       message: 'Busy',
-      requestCaused: false,
+      cause: 'seller',
+      rateLimited: false,
     });
 
     expect(extractStreamErrorDetails({
@@ -68,7 +69,8 @@ describe('pre-content SSE classifier (shared across proxy, buyer-core, and selle
       code: 'context_length_exceeded',
       type: null,
       message: 'Too many tokens',
-      requestCaused: true,
+      cause: 'request',
+      rateLimited: false,
     });
 
     expect(extractStreamErrorDetails({
@@ -78,17 +80,43 @@ describe('pre-content SSE classifier (shared across proxy, buyer-core, and selle
       code: null,
       type: 'invalid_request_error',
       message: 'Bad parameter',
-      requestCaused: true,
+      cause: 'request',
+      rateLimited: false,
     });
 
     for (const code of ['invalid_request', 'max_tokens_exceeded', 'validation_error']) {
       expect(extractStreamErrorDetails({
         type: 'response.failed',
         response: { error: { code, message: 'bad input' } },
-      })?.requestCaused, code).toBe(true);
+      })?.cause, code).toBe('request');
     }
 
     expect(extractStreamErrorDetails({ type: 'response.completed' })).toBeNull();
+  });
+
+  it('extractStreamErrorDetails reads an integer HTTP status code and marks rate limits', () => {
+    expect(extractStreamErrorDetails({ error: { code: 429, message: 'Too many requests' } })).toEqual({
+      code: '429', type: null, message: 'Too many requests', cause: 'seller', rateLimited: true,
+    });
+    expect(extractStreamErrorDetails({ error: { code: 503 } })).toEqual({
+      code: '503', type: null, message: null, cause: 'seller', rateLimited: false,
+    });
+    expect(extractStreamErrorDetails({
+      type: 'response.failed',
+      response: { status: 'failed', error: { code: 400, message: 'Bad input' } },
+    })?.cause).toBe('request');
+    expect(extractStreamErrorDetails({ error: { code: 404 } })?.cause).toBe('unknown');
+    // A top-level integer code counts as well when the error object has none.
+    expect(extractStreamErrorDetails({ type: 'error', code: 502, error: { message: 'Bad gateway' } })?.code).toBe('502');
+    // Only finite integers: anything else is no code at all.
+    for (const code of [429.5, Number.NaN, Number.POSITIVE_INFINITY, true, { status: 429 }]) {
+      const details = extractStreamErrorDetails({ error: { code } });
+      expect(details?.code, String(code)).toBeNull();
+      expect(details?.cause, String(code)).toBe('unknown');
+    }
+    // A string rate-limit code is busy as well.
+    expect(extractStreamErrorDetails({ error: { code: 'rate_limit_exceeded' } })?.rateLimited).toBe(true);
+    expect(extractStreamErrorDetails({ error: { code: 'server_is_overloaded' } })?.rateLimited).toBe(false);
   });
 
   it('isEarlyFailedSseResponse detects early-failed / pre-content-EOF streams and never falsely flags delivered or fail-open streams', () => {
@@ -214,45 +242,185 @@ describe('pre-content SSE classifier (shared across proxy, buyer-core, and selle
     expect(multiByteInspector.finish()).toBe(false);
   });
 
-  it('classifies Responses metadata events, request-caused policy/audio/access-program codes, and Anthropic compaction shells', () => {
-    // Responses non-content metadata events stay 'opening' (both by data.type and by SSE event name)
-    expect(classifyPreContentEvent({ type: 'response.metadata', metadata: { type: 'safety_buffering' } })).toBe('opening');
-    expect(classifyPreContentEvent({ type: 'codex.response.metadata', headers: { 'openai-model': 'example-model' } })).toBe('opening');
-    expect(classifyPreContentEvent({ type: 'responsesapi.websocket_timing', timing_ms: 12 })).toBe('opening');
-    expect(classifyPreContentEvent({ headers: { 'openai-model': 'example-model' } }, 'codex.response.metadata')).toBe('opening');
-    expect(classifyPreContentEvent({ timing_ms: 12 }, 'responsesapi.websocket_timing')).toBe('opening');
+  describe('response.metadata envelopes', () => {
+    it.each([
+      ['type only', { type: 'response.metadata' }, ''],
+      ['scalar envelope keys', { type: 'response.metadata', sequence_number: 2, response_id: 'resp_1', id: 'meta_1', created_at: 1_700_000_000, model: 'example-model', service_tier: 'default' }, 'response.metadata'],
+      ['bounded scalar metadata map', { type: 'response.metadata', metadata: { type: 'example_buffering', delay_ms: 12, final: false, note: null } }, ''],
+      ['bounded scalar headers map', { type: 'response.metadata', sequence_number: 1, headers: { 'x-request-id': 'req_1', 'x-example-model': 'example-model', 'x-retry': 0 } }, 'response.metadata'],
+      ['null headers', { type: 'response.metadata', headers: null }, ''],
+      ['empty metadata map', { type: 'response.metadata', metadata: {} }, 'response.metadata'],
+      ['null metadata', { type: 'response.metadata', metadata: null }, ''],
+      ['64-character metadata key', { type: 'response.metadata', metadata: { ['k'.repeat(64)]: 1 } }, ''],
+    ] as const)('verified envelope stays opening: %s', (_label, event, eventName) => {
+      expect(classifyPreContentEvent(event, eventName)).toBe('opening');
+    });
 
-    // response.created -> response.metadata -> response.failed(server_is_overloaded) is early-failed
-    const metadataThenFailed = enc.encode(
-      'event: response.created\ndata: {"type":"response.created","response":{"status":"in_progress","output":[]}}\n\n'
-      + 'event: response.metadata\ndata: {"type":"response.metadata","headers":{"openai-model":"example-model"}}\n\n'
-      + 'event: response.failed\ndata: {"type":"response.failed","response":{"status":"failed","error":{"code":"server_is_overloaded","message":"At capacity"}}}\n\n',
-    );
-    expect(isEarlyFailedSseResponse({ statusCode: 200, headers: { 'content-type': 'text/event-stream' }, body: metadataThenFailed })).toBe(true);
+    it.each([
+      ['non-empty output', { type: 'response.metadata', output: [{ type: 'message', content: [{ type: 'output_text', text: 'hi' }] }] }, ''],
+      ['empty output key (not an envelope key)', { type: 'response.metadata', output: [] }, ''],
+      ['content', { type: 'response.metadata', content: 'generated text' }, ''],
+      ['delta', { type: 'response.metadata', delta: 'generated text' }, ''],
+      ['item', { type: 'response.metadata', item: { type: 'function_call', name: 'ls' } }, ''],
+      ['artifact', { type: 'response.metadata', artifact: { signed_result: 'opaque' } }, ''],
+      ['result', { type: 'response.metadata', result: 'opaque' }, ''],
+      ['payload', { type: 'response.metadata', payload: { data: 'opaque' } }, ''],
+      ['unknown top-level field', { type: 'response.metadata', trace: { 'x-model': 'example-model' } }, ''],
+      ['nested value inside headers', { type: 'response.metadata', headers: { 'x-model': { name: 'example-model' } } }, ''],
+      ['array inside headers', { type: 'response.metadata', headers: { 'x-tags': ['a'] } }, ''],
+      ['content-like key inside headers', { type: 'response.metadata', headers: { output: 'generated text' } }, ''],
+      ['oversized string inside headers', { type: 'response.metadata', headers: { 'x-note': 'x'.repeat(257) } }, ''],
+      ['too many headers', { type: 'response.metadata', headers: Object.fromEntries(Array.from({ length: 17 }, (_, i) => [`x-${i}`, i])) }, ''],
+      ['headers that are not an object', { type: 'response.metadata', headers: 'opaque' }, ''],
+      ['empty choices beside output', { type: 'response.metadata', choices: [], output: [{ type: 'message', content: [{ type: 'output_text', text: 'already produced' }] }] }, ''],
+      ['empty choices with only the event name', { choices: [] }, 'response.metadata'],
+      ['empty choices alone', { type: 'response.metadata', choices: [] }, 'response.metadata'],
+      ['unknown scalar field', { type: 'response.metadata', timing_ms: 12 }, ''],
+      ['content-like key inside metadata', { type: 'response.metadata', metadata: { content: 'generated text' } }, ''],
+      ['nested value inside metadata', { type: 'response.metadata', metadata: { trace: { step: 1 } } }, ''],
+      ['array inside metadata', { type: 'response.metadata', metadata: { tags: ['a'] } }, ''],
+      ['oversized string inside metadata', { type: 'response.metadata', metadata: { note: 'x'.repeat(257) } }, ''],
+      ['too many metadata keys', { type: 'response.metadata', metadata: Object.fromEntries(Array.from({ length: 17 }, (_, i) => [`k${i}`, i])) }, ''],
+      ['oversized key inside metadata', { type: 'response.metadata', metadata: { ['k'.repeat(65)]: 1 } }, ''],
+      ['oversized key inside headers', { type: 'response.metadata', headers: { [`x-${'h'.repeat(63)}`]: 'req_1' } }, ''],
+      ['non-scalar envelope value', { type: 'response.metadata', model: { name: 'example-model' } }, ''],
+      ['metadata that is not an object', { type: 'response.metadata', metadata: 'opaque' }, ''],
+      ['mismatched SSE event name', { type: 'response.metadata' }, 'response.output_text.delta'],
+      ['event name without a matching type', {}, 'response.metadata'],
+      ['event name with an unknown type', { type: 'custom.metadata' }, 'response.metadata'],
+    ] as const)('unverified envelope fails open: %s', (_label, event, eventName) => {
+      expect(classifyPreContentEvent(event, eventName)).toBe('unrecognized');
+    });
 
-    // Non-retryable policy, audio, and access-program error codes are requestCaused: true even without error.type
-    for (const code of [
-      'cyber_policy',
-      'bio_policy',
-      'misalignment_policy_violation',
-      'audio_too_large',
-      'audio_too_short',
-      'invalid_audio',
-      'invalid_audio_data',
-      'invalid_audio_format',
-      'missing_audio_sample_rate',
-      'invalid_access_program',
-      'unsupported_access_program',
-    ]) {
+    it('recognizes an error before metadata', () => {
+      expect(classifyPreContentEvent({ type: 'response.metadata', error: { code: 'server_is_overloaded' } })).toBe('failed');
+      expect(classifyPreContentEvent({ type: 'response.metadata' }, 'error')).toBe('failed');
+    });
+
+    it.each([
+      ['response.artifact.metadata', { type: 'response.artifact.metadata', artifact: { signed_result: 'opaque' } }, ''],
+      ['vendor.response.metadata', { type: 'vendor.response.metadata', headers: { 'x-model': 'example-model' } }, ''],
+      ['vendor.response.metadata by event name', { headers: { 'x-model': 'example-model' } }, 'vendor.response.metadata'],
+      ['vendor.stream.timing', { type: 'vendor.stream.timing', timing_ms: 12 }, ''],
+      ['vendor.stream.timing by event name', { timing_ms: 12 }, 'vendor.stream.timing'],
+      ['custom metadata event', { type: 'custom.metadata', metadata: {} }, ''],
+      ['custom timing event', { type: 'vendor_timing', elapsed_ms: 3 }, ''],
+    ] as const)('other metadata-like event %s fails open', (_label, event, eventName) => {
+      expect(classifyPreContentEvent(event, eventName)).toBe('unrecognized');
+    });
+  });
+
+  it('billing inspector agrees with the classifier on metadata envelopes and compaction shells', () => {
+    const created = 'event: response.created\ndata: {"type":"response.created","response":{"status":"in_progress","output":[]}}\n\n';
+    const failed = 'event: response.failed\ndata: {"type":"response.failed","response":{"status":"failed","error":{"code":"server_is_overloaded","message":"At capacity"}}}\n\n';
+    const messageStart = 'event: message_start\ndata: {"type":"message_start","message":{"content":[],"usage":{"input_tokens":50000,"output_tokens":0}}}\n\n';
+    const anthropicError = 'event: error\ndata: {"type":"error","error":{"type":"overloaded_error"}}\n\n';
+    const cases: Array<[string, string, boolean]> = [
+      // Verified metadata envelope: still pre-content, so the stream failed early.
+      ['verified response.metadata then failure', created + 'event: response.metadata\ndata: {"type":"response.metadata","sequence_number":1,"metadata":{"type":"example_buffering"}}\n\n' + failed, true],
+      ['verified response.metadata with scalar headers then failure', created + 'event: response.metadata\ndata: {"type":"response.metadata","sequence_number":1,"headers":{"x-request-id":"req_1"}}\n\n' + failed, true],
+      ['verified response.metadata then EOF', created + 'event: response.metadata\ndata: {"type":"response.metadata"}\n\n', true],
+      // Rejected envelopes and private names commit: the failure is no longer early.
+      ['response.metadata with output then failure', created + 'event: response.metadata\ndata: {"type":"response.metadata","output":[{"type":"message","content":[{"type":"output_text","text":"hi"}]}]}\n\n' + failed, false],
+      ['response.metadata with unknown field then failure', created + 'event: response.metadata\ndata: {"type":"response.metadata","timing_ms":12}\n\n' + failed, false],
+      ['response.metadata with nested headers then failure', created + 'event: response.metadata\ndata: {"type":"response.metadata","headers":{"x-model":{"name":"example-model"}}}\n\n' + failed, false],
+      ['response.metadata with empty choices and output then failure', created + 'event: response.metadata\ndata: {"type":"response.metadata","choices":[],"output":[{"type":"message","content":[{"type":"output_text","text":"already produced"}]}]}\n\n' + failed, false],
+      ['response.metadata event name without a type then failure', created + 'event: response.metadata\ndata: {"sequence_number":1}\n\n' + failed, false],
+      ['vendor.response.metadata then failure', created + 'event: vendor.response.metadata\ndata: {"type":"vendor.response.metadata","headers":{"x-model":"example-model"}}\n\n' + failed, false],
+      ['vendor.stream.timing then failure', created + 'event: vendor.stream.timing\ndata: {"type":"vendor.stream.timing","timing_ms":12}\n\n' + failed, false],
+      ['response.artifact.metadata then failure', created + 'event: response.artifact.metadata\ndata: {"type":"response.artifact.metadata","artifact":{"signed_result":"opaque"}}\n\n' + failed, false],
+      // Anthropic compaction: empty shells are opening, content commits.
+      ['empty compaction block then error', messageStart + 'event: content_block_start\ndata: {"type":"content_block_start","index":0,"content_block":{"type":"compaction","content":null}}\n\n' + anthropicError, true],
+      ['empty compaction_delta then error', messageStart + 'event: content_block_delta\ndata: {"type":"content_block_delta","index":0,"delta":{"type":"compaction_delta","content":""}}\n\n' + anthropicError, true],
+      ['non-empty compaction block then error', messageStart + 'event: content_block_start\ndata: {"type":"content_block_start","index":0,"content_block":{"type":"compaction","content":"summary"}}\n\n' + anthropicError, false],
+      ['encrypted compaction_delta then error', messageStart + 'event: content_block_delta\ndata: {"type":"content_block_delta","index":0,"delta":{"type":"compaction_delta","encrypted_content":"enc_chunk"}}\n\n' + anthropicError, false],
+    ];
+    for (const [label, body, expected] of cases) {
+      expect(isEarlyFailedSseResponse({ statusCode: 200, headers: { 'content-type': 'text/event-stream' }, body: enc.encode(body) }), label).toBe(expected);
+      // Fed one byte at a time, the incremental inspector the seller uses reaches the same decision.
+      const inspector = createPreContentSseInspector(200, { 'content-type': 'text/event-stream' }, { isStreaming: true });
+      for (const byte of enc.encode(body)) inspector.feed(Uint8Array.of(byte));
+      expect(inspector.finish(), `${label} (incremental)`).toBe(expected);
+    }
+  });
+
+  it('extractStreamErrorDetails keeps unfamiliar codes unknown and canonical types canonical', () => {
+    // Private policy, audio and access-program codes carry no canonical meaning on their own.
+    for (const code of ['custom_policy_code', 'custom_audio_code', 'custom_program_code', 'vendor_custom_rule']) {
       const details = extractStreamErrorDetails({
         type: 'response.failed',
         response: { status: 'failed', error: { code, message: `Rejected: ${code}` } },
       }, 'response.failed');
       expect(details?.code).toBe(code);
-      expect(details?.requestCaused).toBe(true);
+      expect(details?.cause, code).toBe('unknown');
     }
+    // A canonical type decides when the code is private.
+    expect(extractStreamErrorDetails({
+      type: 'response.failed',
+      response: { status: 'failed', error: { code: 'vendor_custom_rule', type: 'invalid_request_error', message: 'Rejected' } },
+    })?.cause).toBe('request');
+    expect(extractStreamErrorDetails({
+      type: 'error',
+      error: { type: 'overloaded_error', message: 'Overloaded' },
+    })?.cause).toBe('seller');
+    // Contradictory canonical signals stay unknown.
+    expect(extractStreamErrorDetails({
+      type: 'response.failed',
+      response: { status: 'failed', error: { code: 'context_length_exceeded', type: 'server_error' } },
+    })?.cause).toBe('unknown');
+    // A code-less explicit error is unknown, never a seller fault by default.
+    expect(extractStreamErrorDetails({}, 'error')).toEqual({ code: null, type: null, message: null, cause: 'unknown', rateLimited: false });
+    expect(extractStreamErrorDetails({ type: 'error' })).toEqual({ code: null, type: null, message: null, cause: 'unknown', rateLimited: false });
+    // Free-form messages are never read.
+    expect(extractStreamErrorDetails({ error: { message: 'context_length_exceeded: prompt too long' } })?.cause).toBe('unknown');
+  });
 
-    // Anthropic compaction empty shells stay 'opening'; non-empty compaction commits as 'content'
+  it('extractStreamErrorDetails reads a top-level error type as an HTTP error body is read, never a stream envelope type', () => {
+    // Nested and top-level `type` agree: `event: error` + `data: {"type":"rate_limit_error",...}`.
+    for (const [label, event] of [
+      ['nested', { type: 'error', error: { type: 'rate_limit_error', message: 'Busy' } }],
+      ['top-level', { type: 'rate_limit_error', message: 'Busy' }],
+    ] as const) {
+      expect(extractStreamErrorDetails(event, 'error'), label).toEqual({ code: null, type: 'rate_limit_error', message: 'Busy', cause: 'seller', rateLimited: true });
+    }
+    for (const [label, event] of [
+      ['nested', { type: 'error', error: { type: 'invalid_request_error' } }],
+      ['top-level', { type: 'invalid_request_error' }],
+    ] as const) {
+      expect(extractStreamErrorDetails(event, 'error'), label).toEqual({ code: null, type: 'invalid_request_error', message: null, cause: 'request', rateLimited: false });
+    }
+    for (const [label, event] of [
+      ['nested', { type: 'error', error: { type: 'authentication_error' } }],
+      ['top-level', { type: 'authentication_error' }],
+    ] as const) {
+      expect(extractStreamErrorDetails(event, 'error')?.cause, label).toBe('seller');
+    }
+    // A nested type wins over the top-level one, unless the nested type is blank/whitespace.
+    expect(extractStreamErrorDetails({ type: 'overloaded_error', error: { type: 'invalid_request_error' } }, 'error')?.type).toBe('invalid_request_error');
+    expect(extractStreamErrorDetails({ type: 'rate_limit_error', error: { type: '   ', message: 'Busy' } }, 'error')).toEqual({
+      code: null,
+      type: 'rate_limit_error',
+      message: 'Busy',
+      cause: 'seller',
+      rateLimited: true,
+    });
+    expect(extractStreamErrorDetails({ type: '  invalid_request_error  ', error: { type: '\t\n' } }, 'error')).toEqual({
+      code: null,
+      type: 'invalid_request_error',
+      message: null,
+      cause: 'request',
+      rateLimited: false,
+    });
+    // Stream envelope discriminators name no error.
+    for (const type of ['error', 'response.failed', 'response.incomplete', 'message_start', 'content_block_delta', 'ping']) {
+      expect(extractStreamErrorDetails({ type }, 'error'), type).toEqual({ code: null, type: null, message: null, cause: 'unknown', rateLimited: false });
+    }
+    expect(extractStreamErrorDetails({ type: 'response.failed', response: { status: 'failed', error: { code: 'vendor_custom_rule' } } })?.type).toBeNull();
+    // An event that is no error event at all is never read as one through its type.
+    expect(extractStreamErrorDetails({ type: 'rate_limit_error' })).toBeNull();
+  });
+
+  it('classifies Anthropic compaction shells as opening and compaction content as content', () => {
     expect(classifyPreContentEvent({ type: 'content_block_start', content_block: { type: 'compaction', content: null, encrypted_content: null } })).toBe('opening');
     expect(classifyPreContentEvent({ type: 'content_block_start', content_block: { type: 'compaction', content: '', encrypted_content: '' } })).toBe('opening');
     expect(classifyPreContentEvent({ type: 'content_block_start', content_block: { type: 'compaction', content: 'summary' } })).toBe('content');

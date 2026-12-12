@@ -57,6 +57,8 @@ export interface BuyerSellerStackOptions {
   serviceApiProtocols?: ServiceApiProtocol[];
   /** Optional streaming handler override for tests driving real SSE streams through SellerRequestHandler. */
   handleRequestStream?: Provider['handleRequestStream'];
+  /** The seller's provider name, as the peer announces it (defaults to the helper's usual one). */
+  providerName?: string;
 }
 
 export interface BuyerSellerStack {
@@ -81,7 +83,7 @@ export interface BuyerSellerStack {
 export function setupBuyerSellerStack(options: BuyerSellerStackOptions): BuyerSellerStack {
   const directory = mkdtempSync(join(tmpdir(), 'antseed-buyer-seller-'));
   const service = 'chat-model';
-  const providerName = 'venice';
+  const providerName = options.providerName ?? 'venice';
   const buyerIdentity = identity();
   const sellerIdentity = identity();
   const buyerStore = new ChannelStore(join(directory, 'buyer'));

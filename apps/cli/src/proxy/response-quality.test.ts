@@ -779,11 +779,70 @@ test('SseStreamTracker preContentState: byte-by-byte chunking, CRLF/CR/LF, multi
   customDelta.feed(Buffer.from('data: {"choices":[{"index":0,"delta":{"custom_reasoning":"step 1"},"finish_reason":null}]}\n\n'))
   assert.equal(customDelta.preContentState, 'commit')
 
-  // Structured error details distinguish seller-caused vs request-caused in-stream errors.
+  // Structured error details carry the error's cause from its code and type.
   const reqErr = new SseStreamTracker(SSE_TYPE)
   reqErr.feed(Buffer.from('event: response.failed\ndata: {"type":"response.failed","response":{"error":{"code":"context_length_exceeded","message":"Prompt too long"}}}\n\n'))
   assert.equal(reqErr.preContentState, 'failed')
-  assert.deepEqual(reqErr.errorDetails, { code: 'context_length_exceeded', type: null, message: 'Prompt too long', requestCaused: true })
+  assert.deepEqual(reqErr.errorDetails, { code: 'context_length_exceeded', type: null, message: 'Prompt too long', cause: 'request', rateLimited: false })
+})
+
+test('SseStreamTracker explicitError: an error event name waits for its payload; transport EOF is no explicit error', () => {
+  // `event: error` and its `data:` line in separate chunks: the cause is unknown until the payload is read.
+  const split = new SseStreamTracker(SSE_TYPE)
+  split.feed(Buffer.from('event: message_start\ndata: {"type":"message_start","message":{"content":[]}}\n\n'))
+  assert.equal(split.explicitError, 'none')
+  split.feed(Buffer.from('event: error\n'))
+  assert.equal(split.preContentState, 'failed')
+  assert.equal(split.explicitError, 'awaiting-payload')
+  assert.equal(split.errorDetails, null)
+  split.feed(Buffer.from('data: {"error":{"code":"unknown_vendor_code"}}\n'))
+  assert.equal(split.explicitError, 'awaiting-payload', 'the event is not complete before its blank line')
+  split.feed(Buffer.from('\n'))
+  assert.equal(split.explicitError, 'observed')
+  assert.deepEqual(split.errorDetails, { code: 'unknown_vendor_code', type: null, message: null, cause: 'unknown', rateLimited: false })
+
+  // A code-less explicit error is observed, with no structured cause.
+  const codeless = new SseStreamTracker(SSE_TYPE)
+  codeless.feed(Buffer.from('event: error\ndata: {}\n\n'))
+  assert.equal(codeless.explicitError, 'observed')
+  assert.deepEqual(codeless.errorDetails, { code: null, type: null, message: null, cause: 'unknown', rateLimited: false })
+  // A plain-text error frame (what a relay writes when its upstream times out) is an error event,
+  // but has no structured payload: no details, so the failure policy reads it as a broken stream.
+  for (const frame of ['event: error\ndata: Upstream request timed out after 30000ms\n\n', 'event: error\ndata: The seller could not complete the request upstream\n\n']) {
+    const plainText = new SseStreamTracker(SSE_TYPE)
+    plainText.feed(Buffer.from(frame))
+    assert.equal(plainText.preContentState, 'failed')
+    assert.equal(plainText.explicitError, 'observed')
+    assert.equal(plainText.errorDetails, null)
+  }
+  // Integer HTTP status codes are read, and a 429 is a rate limit.
+  const numeric = new SseStreamTracker(SSE_TYPE)
+  numeric.feed(Buffer.from('data: {"error":{"code":429,"message":"Too many requests"}}\n\n'))
+  assert.deepEqual(numeric.errorDetails, { code: '429', type: null, message: 'Too many requests', cause: 'seller', rateLimited: true })
+  const typeOnly = new SseStreamTracker(SSE_TYPE)
+  typeOnly.feed(Buffer.from('data: {"type":"error"}\n\n'))
+  assert.equal(typeOnly.explicitError, 'observed')
+  assert.equal(typeOnly.errorDetails?.cause, 'unknown')
+
+  // An error name whose payload never arrives is resolved at EOF.
+  const nameAtEof = new SseStreamTracker(SSE_TYPE)
+  nameAtEof.feed(Buffer.from('event: error\n'))
+  assert.equal(nameAtEof.explicitError, 'awaiting-payload')
+  nameAtEof.finish()
+  assert.equal(nameAtEof.explicitError, 'observed')
+
+  // Line-delimited errors are read eagerly with their details.
+  const eager = new SseStreamTracker(SSE_TYPE)
+  eager.feed(Buffer.from('data: {"choices":[{"index":0,"delta":{"role":"assistant"},"finish_reason":null}]}\ndata: {"error":{"code":"server_is_overloaded"}}\n'))
+  assert.equal(eager.explicitError, 'observed')
+  assert.equal(eager.errorDetails?.cause, 'seller')
+
+  // A stream cut off before content with no error event has no explicit error.
+  const eof = new SseStreamTracker(SSE_TYPE)
+  eof.feed(Buffer.from('event: message_start\ndata: {"type":"message_start","message":{"content":[]}}\n\n'))
+  eof.finish()
+  assert.equal(eof.preContentState, 'holding')
+  assert.equal(eof.explicitError, 'none')
 })
 
 test('classifier parity: SseStreamTracker and isEarlyFailedSseResponse agree across edge-case framing fixtures', () => {
@@ -939,15 +998,88 @@ test('classifier parity: SseStreamTracker and isEarlyFailedSseResponse agree acr
       expectedEarlyFail: false,
     },
     {
-      name: 'Responses response.created -> response.metadata -> response.failed stays early-failed',
+      name: 'Responses response.created -> verified response.metadata -> response.failed stays early-failed',
       contentType: SSE_TYPE,
-      body: 'event: response.created\ndata: {"type":"response.created","response":{"status":"in_progress","output":[]}}\n\nevent: response.metadata\ndata: {"type":"response.metadata","headers":{"openai-model":"example-model"}}\n\nevent: response.failed\ndata: {"type":"response.failed","response":{"status":"failed","error":{"code":"server_is_overloaded"}}}\n\n',
+      body: 'event: response.created\ndata: {"type":"response.created","response":{"status":"in_progress","output":[]}}\n\nevent: response.metadata\ndata: {"type":"response.metadata","sequence_number":1,"metadata":{"type":"example_buffering"}}\n\nevent: response.failed\ndata: {"type":"response.failed","response":{"status":"failed","error":{"code":"server_is_overloaded"}}}\n\n',
       expectedEarlyFail: true,
+    },
+    {
+      name: 'response.metadata with a bounded scalar headers map stays early-failed',
+      contentType: SSE_TYPE,
+      body: 'event: response.created\ndata: {"type":"response.created","response":{"status":"in_progress","output":[]}}\n\nevent: response.metadata\ndata: {"type":"response.metadata","sequence_number":1,"headers":{"x-request-id":"req_1","x-example-model":"example-model"}}\n\nevent: response.failed\ndata: {"type":"response.failed","response":{"status":"failed","error":{"code":"server_is_overloaded"}}}\n\n',
+      expectedEarlyFail: true,
+    },
+    {
+      name: 'response.metadata carrying an unknown field commits (fail open)',
+      contentType: SSE_TYPE,
+      body: 'event: response.created\ndata: {"type":"response.created","response":{"status":"in_progress","output":[]}}\n\nevent: response.metadata\ndata: {"type":"response.metadata","timing_ms":12}\n\nevent: response.failed\ndata: {"type":"response.failed","response":{"status":"failed","error":{"code":"server_is_overloaded"}}}\n\n',
+      expectedEarlyFail: false,
+    },
+    {
+      name: 'response.metadata with nested headers commits (fail open)',
+      contentType: SSE_TYPE,
+      body: 'event: response.created\ndata: {"type":"response.created","response":{"status":"in_progress","output":[]}}\n\nevent: response.metadata\ndata: {"type":"response.metadata","headers":{"x-model":{"name":"example-model"}}}\n\nevent: response.failed\ndata: {"type":"response.failed","response":{"status":"failed","error":{"code":"server_is_overloaded"}}}\n\n',
+      expectedEarlyFail: false,
+    },
+    {
+      name: 'response.metadata with empty choices beside output commits (never read as an empty Chat chunk)',
+      contentType: SSE_TYPE,
+      body: 'event: response.created\ndata: {"type":"response.created","response":{"status":"in_progress","output":[]}}\n\nevent: response.metadata\ndata: {"type":"response.metadata","choices":[],"output":[{"type":"message","content":[{"type":"output_text","text":"already produced"}]}]}\n\nevent: response.failed\ndata: {"type":"response.failed","response":{"status":"failed","error":{"code":"server_is_overloaded"}}}\n\n',
+      expectedEarlyFail: false,
+    },
+    {
+      name: 'response.metadata event name with no type in its data commits on both sides',
+      contentType: SSE_TYPE,
+      body: 'event: response.created\ndata: {"type":"response.created","response":{"status":"in_progress","output":[]}}\n\nevent: response.metadata\ndata: {"sequence_number":1}\n\nevent: response.failed\ndata: {"type":"response.failed","response":{"status":"failed","error":{"code":"server_is_overloaded"}}}\n\n',
+      expectedEarlyFail: false,
+    },
+    {
+      name: 'response.metadata carrying output commits (fail open)',
+      contentType: SSE_TYPE,
+      body: 'event: response.created\ndata: {"type":"response.created","response":{"status":"in_progress","output":[]}}\n\nevent: response.metadata\ndata: {"type":"response.metadata","output":[{"type":"message","content":[{"type":"output_text","text":"hi"}]}]}\n\nevent: response.failed\ndata: {"type":"response.failed","response":{"status":"failed","error":{"code":"server_is_overloaded"}}}\n\n',
+      expectedEarlyFail: false,
+    },
+    {
+      name: 'vendor.response.metadata is not opening: commits (fail open)',
+      contentType: SSE_TYPE,
+      body: 'event: response.created\ndata: {"type":"response.created","response":{"status":"in_progress","output":[]}}\n\nevent: vendor.response.metadata\ndata: {"type":"vendor.response.metadata","headers":{"x-model":"example-model"}}\n\nevent: response.failed\ndata: {"type":"response.failed","response":{"status":"failed","error":{"code":"server_is_overloaded"}}}\n\n',
+      expectedEarlyFail: false,
+    },
+    {
+      name: 'vendor.stream.timing is not opening: commits (fail open)',
+      contentType: SSE_TYPE,
+      body: 'event: response.created\ndata: {"type":"response.created","response":{"status":"in_progress","output":[]}}\n\nevent: vendor.stream.timing\ndata: {"type":"vendor.stream.timing","timing_ms":12}\n\nevent: response.failed\ndata: {"type":"response.failed","response":{"status":"failed","error":{"code":"server_is_overloaded"}}}\n\n',
+      expectedEarlyFail: false,
+    },
+    {
+      name: 'response.artifact.metadata with an artifact commits (fail open)',
+      contentType: SSE_TYPE,
+      body: 'event: response.created\ndata: {"type":"response.created","response":{"status":"in_progress","output":[]}}\n\nevent: response.artifact.metadata\ndata: {"type":"response.artifact.metadata","artifact":{"signed_result":"opaque"}}\n\nevent: response.failed\ndata: {"type":"response.failed","response":{"status":"failed","error":{"code":"server_is_overloaded"}}}\n\n',
+      expectedEarlyFail: false,
+    },
+    {
+      name: 'Anthropic message_start -> non-empty compaction -> event: error commits',
+      contentType: SSE_TYPE,
+      body: 'event: message_start\ndata: {"type":"message_start","message":{"id":"msg_1","type":"message","role":"assistant","content":[]}}\n\nevent: content_block_start\ndata: {"type":"content_block_start","index":0,"content_block":{"type":"compaction","content":"summary"}}\n\nevent: error\ndata: {"type":"error","error":{"type":"overloaded_error","message":"Overloaded"}}\n\n',
+      expectedEarlyFail: false,
     },
     {
       name: 'Anthropic message_start -> empty compaction shell -> event: error stays early-failed',
       contentType: SSE_TYPE,
       body: 'event: message_start\ndata: {"type":"message_start","message":{"id":"msg_1","type":"message","role":"assistant","content":[]}}\n\nevent: content_block_start\ndata: {"type":"content_block_start","index":0,"content_block":{"type":"compaction","content":null,"encrypted_content":null}}\n\nevent: error\ndata: {"type":"error","error":{"type":"overloaded_error","message":"Overloaded"}}\n\n',
+      expectedEarlyFail: true,
+    },
+    {
+      // Each line read on its own still carries the event's name: `custom` is no metadata envelope.
+      name: 'multi-line event: custom with two response.metadata data lines commits on both sides (fail open)',
+      contentType: SSE_TYPE,
+      body: 'event: response.created\ndata: {"type":"response.created","response":{"status":"in_progress","output":[]}}\n\nevent: custom\ndata: {"type":"response.metadata"}\ndata: {"type":"response.metadata"}\n\nevent: response.failed\ndata: {"type":"response.failed","response":{"status":"failed","error":{"code":"server_is_overloaded"}}}\n\n',
+      expectedEarlyFail: false,
+    },
+    {
+      name: 'multi-line unnamed event with two response.metadata data lines stays early-failed on both sides',
+      contentType: SSE_TYPE,
+      body: 'event: response.created\ndata: {"type":"response.created","response":{"status":"in_progress","output":[]}}\n\ndata: {"type":"response.metadata"}\ndata: {"type":"response.metadata"}\n\nevent: response.failed\ndata: {"type":"response.failed","response":{"status":"failed","error":{"code":"server_is_overloaded"}}}\n\n',
       expectedEarlyFail: true,
     },
   ]

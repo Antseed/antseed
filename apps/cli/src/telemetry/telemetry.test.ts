@@ -1462,6 +1462,10 @@ test('buyer_seller_attempt: each way a dispatch finished is recorded as it was',
     { result: { done: true, outcome: 'incomplete-client-answer', reason: 'unfinished' }, status: 200, outcome: 'success', failureReason: 'none', emptyAnswer: false, unfinished: true, answered: false },
     { result: { done: true, outcome: 'seller-interrupted', reason: 'stream-error' }, status: 200, firstByte: true, outcome: 'failed', failureReason: 'seller_dropped_mid_answer', emptyAnswer: false, answered: false },
     { result: { done: true, outcome: 'seller-interrupted', reason: 'missing-end-signal' }, status: 200, outcome: 'failed', failureReason: 'seller_dropped_before_output', emptyAnswer: false, unfinished: true, answered: false },
+    // A stream that ended on a request-caused upstream error is no seller's drop.
+    { result: { done: true, outcome: 'seller-interrupted', reason: 'stream-error', streamFailurePolicy: { retry: 'compare', attribution: 'neutral', rateLimited: false } }, status: 200, outcome: 'failed', failureReason: 'request_rejected', emptyAnswer: false, answered: false },
+    // One of unknown cause may still be the seller's.
+    { result: { done: true, outcome: 'seller-interrupted', reason: 'stream-error', streamFailurePolicy: { retry: 'compare', attribution: 'compare', rateLimited: false } }, status: 200, outcome: 'failed', failureReason: 'seller_dropped_before_output', emptyAnswer: false, answered: false },
     { result: { done: true, outcome: 'buyer-interrupted' }, status: 200, outcome: 'failed', failureReason: 'local_error', emptyAnswer: false, answered: false },
     { result: { done: true, outcome: 'cancelled' }, status: 499, outcome: 'cancelled', failureReason: 'none', emptyAnswer: false, answered: false },
   ]

@@ -8,7 +8,7 @@ This project uses selective package publishing. Each release entry lists the pub
 
 ### Fixed
 
-- (`@antseed/cli`) Retry eligible automatically routed streams that fail before content, while preserving the failed seller's cooldown.
+- (`@antseed/cli`, `@antseed/api-adapter`, `@antseed/buyer-core`) Retry eligible automatically routed streams that fail before content, while preserving the failed seller's cooldown. A stream that breaks, or sends an error event with no structured error in it, fails over through every eligible seller and counts against its seller; so do overloads and server errors, while a rate limit counts as busy rather than broken. A request-caused error gets one comparison seller and counts against no seller; an error of unknown cause gets one comparison seller and counts against its seller only if a later seller serves the request. Upstream errors are classified by their standard code and type (including an HTTP status used as the code) in one shared classifier for streams and HTTP errors, and a seller's own credential, account or model error is never passed on as the buyer's. A `response.metadata` event, and an empty Anthropic compaction block, count as the stream's opening only when they provably carry no output.
 - (`@antseed/api-adapter`, `@antseed/buyer-core`, `@antseed/node`) Waive charges on updated sellers for streams that fail before content, and cap settlement with legacy sellers using observed usage and separate request IDs.
 
 ## 2026-12-12 — CLI 0.1.280, Node 0.2.205, Desktop 0.2.112

@@ -1185,6 +1185,105 @@ describe('BuyerPaymentManager: a NeedAuth cost is owed only for a response the b
       expect(spendEvents[1]).toMatchObject({ sellerPeerId, requestId: 'req-grace-2', amountUsdc: '1250' });
     });
 
+    for (const abort of [
+      { reason: 'AntseedPreContentFailedAbortError', owed: true },
+      { reason: 'Error', owed: false },
+    ] as const) {
+      it(`an error event after content, then a stall cut by ${abort.reason}: ${abort.owed ? 'the delivered content is priced and verified as on a clean close' : 'the delivered content goes unpriced and the claim unverified'}`, async () => {
+        const negotiator = makeNegotiator();
+        const estimateSpy = vi.spyOn(negotiator, 'estimateCostFromResponse');
+        const { BuyerRequestHandler } = await import('../src/buyer-request-handler.js');
+        const { ProxyMux } = await import('../src/proxy/proxy-mux.js');
+        const { VerificationMux } = await import('../src/verification/verification-mux.js');
+        const { connectionPair, wireFrames } = await import('./helpers/framed-connection.js');
+
+        const { buyerSide, sellerSide } = connectionPair();
+        const buyerProxy = new ProxyMux(buyerSide);
+        const sellerProxy = new ProxyMux(sellerSide);
+        const buyerVerif = new VerificationMux(buyerSide);
+        wireFrames(buyerSide, { proxy: buyerProxy, verification: buyerVerif });
+        wireFrames(sellerSide, { proxy: sellerProxy });
+
+        const peerView = {
+          peerId: toPeerId(sellerPeerId),
+          lastSeen: Date.now(),
+          providers: ['example-provider'],
+          providerPricing: { 'example-provider': { defaults: PRICING, services: { 'example-model': PRICING } } },
+          providerServiceApiProtocols: { 'example-provider': { services: { 'example-model': ['anthropic-messages' as const] } } },
+        };
+
+        let releaseStall!: () => void;
+        const stalled = new Promise<void>((resolve) => { releaseStall = resolve; });
+        const abortController = new AbortController();
+        const errorChunk = 'event: error\ndata: {"type":"error","error":{"type":"overloaded_error","message":"Overloaded"}}\n\n';
+
+        sellerProxy.onProxyRequest(async (req) => {
+          sellerProxy.sendProxyResponse({
+            requestId: req.requestId,
+            statusCode: 200,
+            headers: { 'content-type': 'text/event-stream', [ANTSEED_STREAMING_RESPONSE_HEADER]: '1' },
+            body: encoder.encode('event: message_start\ndata: {"type":"message_start","message":{"id":"msg_post","type":"message","role":"assistant","content":[],"usage":{"input_tokens":50000,"output_tokens":0}}}\n\n'),
+          });
+          sellerProxy.sendProxyChunk({
+            requestId: req.requestId,
+            data: encoder.encode('event: content_block_delta\ndata: {"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"partial answer"}}\n\n'),
+            done: false,
+          });
+          sellerProxy.sendProxyChunk({ requestId: req.requestId, data: encoder.encode(errorChunk), done: false });
+          // Stalls after its terminal error: the buyer proxy's cleanup timer cuts the attempt.
+          await stalled;
+        });
+
+        const handler = new BuyerRequestHandler({ requestTimeoutMs: 30_000 }, {
+          localPeerId: buyerIdentity.peerId,
+          negotiator,
+          verificationStorage: null,
+          verificationSampler: null,
+          getConnection: async () => buyerSide,
+          getMux: () => buyerProxy,
+          getVerificationMux: () => buyerVerif,
+          registerPaymentMux: () => {},
+        });
+
+        const requestId = `req-post-content-${abort.reason}`;
+        let received = '';
+        const sendPromise = handler.sendRequest(peerView, {
+          requestId,
+          method: 'POST',
+          path: '/v1/messages',
+          headers: { 'content-type': 'application/json', 'x-antseed-service': 'example-model', 'x-antseed-provider': 'example-provider' },
+          body: encoder.encode(JSON.stringify({ model: 'example-model', stream: true, messages: [{ role: 'user', content: 'hi' }] })),
+        }, {
+          onResponseStart: () => {},
+          onResponseChunk: (chunk) => {
+            received += new TextDecoder().decode(chunk.data);
+            if (!received.includes('event: error')) return;
+            const err = new Error('stream ended on an error event and did not close in time');
+            err.name = abort.reason;
+            abortController.abort(err);
+          },
+        }, { signal: abortController.signal });
+
+        await expect(sendPromise).rejects.toThrow(/aborted/);
+        releaseStall();
+
+        // The seller bills the 50,000 input tokens it reported (50,000 uUSDC at $1/M).
+        await sellerSends(claim(requestId, 50_000n, 50_000n));
+        if (abort.owed) {
+          // Priced from the observed bytes exactly as a clean close prices them: an answer, not a pre-content cutOff.
+          expect(estimateSpy).toHaveBeenCalledTimes(1);
+          expect(new TextDecoder().decode(estimateSpy.mock.calls[0]![1].body)).toContain('partial answer');
+          expect(signed(), 'delivered content stays billable').toBe(50_000n);
+          expect(manager.getVerifiedCost(sellerPeerId), 'the claim is checked against the delivered answer').toBe(50_000n);
+        } else {
+          // Why the proxy never cuts a stall after content with a plain Error: the delivered answer goes
+          // unpriced, so the request counts as unanswered and the claim is signed blind, inside the window.
+          expect(estimateSpy).not.toHaveBeenCalled();
+          expect(manager.getVerifiedCost(sellerPeerId), 'nothing verified').toBe(0n);
+        }
+      });
+    }
+
     it('Option A end-to-end (real SellerRequestHandler + BuyerRequestHandler): Anthropic message_start(50k input) -> event: error followed by a healthy request to the same seller charges ONLY the healthy request', async () => {
       let callCount = 0;
       const pricing = { inputUsdPerMillion: 5, outputUsdPerMillion: 15 };
@@ -1234,6 +1333,124 @@ describe('BuyerPaymentManager: a NeedAuth cost is owed only for a response the b
         expect(stack.totalSigned(), 'no deferred overcharge from failed Request 1').toBe(6_500n);
       } finally {
         stack.cleanup();
+      }
+    });
+
+    describe('real buyer and seller accounting follow the shared opening classification (metadata envelopes, compaction shells)', () => {
+      const pricing = { inputUsdPerMillion: 5, outputUsdPerMillion: 15 };
+      const responsesCreated = 'event: response.created\ndata: {"type":"response.created","response":{"id":"resp_m","status":"in_progress","output":[]}}\n\n';
+      const responsesFailed = 'event: response.failed\ndata: {"type":"response.failed","response":{"id":"resp_m","status":"failed","output":[],"error":{"code":"server_is_overloaded","message":"At capacity"},"usage":{"input_tokens":50000,"output_tokens":0}}}\n\n';
+      const messageStart = 'event: message_start\ndata: {"type":"message_start","message":{"id":"msg_c","type":"message","role":"assistant","content":[],"usage":{"input_tokens":50000,"output_tokens":0}}}\n\n';
+      const anthropicError = 'event: error\ndata: {"type":"error","error":{"type":"overloaded_error","message":"Overloaded"}}\n\n';
+      const cases: Array<{ name: string; protocol: 'openai-responses' | 'anthropic-messages'; body: string; earlyFailed: boolean }> = [
+        {
+          name: 'verified response.metadata envelope before response.failed',
+          protocol: 'openai-responses',
+          body: responsesCreated + 'event: response.metadata\ndata: {"type":"response.metadata","sequence_number":1,"metadata":{"type":"example_buffering"}}\n\n' + responsesFailed,
+          earlyFailed: true,
+        },
+        {
+          name: 'response.metadata with a bounded scalar headers map before response.failed',
+          protocol: 'openai-responses',
+          body: responsesCreated + 'event: response.metadata\ndata: {"type":"response.metadata","sequence_number":1,"headers":{"x-request-id":"req_1","x-example-model":"example-model"}}\n\n' + responsesFailed,
+          earlyFailed: true,
+        },
+        {
+          name: 'response.metadata carrying an unknown field before response.failed',
+          protocol: 'openai-responses',
+          body: responsesCreated + 'event: response.metadata\ndata: {"type":"response.metadata","timing_ms":12}\n\n' + responsesFailed,
+          earlyFailed: false,
+        },
+        {
+          name: 'response.metadata with nested headers before response.failed',
+          protocol: 'openai-responses',
+          body: responsesCreated + 'event: response.metadata\ndata: {"type":"response.metadata","headers":{"x-model":{"name":"example-model"}}}\n\n' + responsesFailed,
+          earlyFailed: false,
+        },
+        {
+          name: 'response.metadata carrying output before response.failed',
+          protocol: 'openai-responses',
+          body: responsesCreated + 'event: response.metadata\ndata: {"type":"response.metadata","output":[{"type":"message","content":[{"type":"output_text","text":"already produced"}]}]}\n\n' + responsesFailed,
+          earlyFailed: false,
+        },
+        {
+          name: 'response.metadata with empty choices beside output before response.failed',
+          protocol: 'openai-responses',
+          body: responsesCreated + 'event: response.metadata\ndata: {"type":"response.metadata","choices":[],"output":[{"type":"message","content":[{"type":"output_text","text":"already produced"}]}]}\n\n' + responsesFailed,
+          earlyFailed: false,
+        },
+        {
+          name: 'response.metadata event name with no type in its data before response.failed',
+          protocol: 'openai-responses',
+          body: responsesCreated + 'event: response.metadata\ndata: {"sequence_number":1}\n\n' + responsesFailed,
+          earlyFailed: false,
+        },
+        {
+          name: 'private metadata-like event before response.failed',
+          protocol: 'openai-responses',
+          body: responsesCreated + 'event: vendor.response.metadata\ndata: {"type":"vendor.response.metadata","timing_ms":12}\n\n' + responsesFailed,
+          earlyFailed: false,
+        },
+        {
+          name: 'empty compaction shell before event: error',
+          protocol: 'anthropic-messages',
+          body: messageStart + 'event: content_block_start\ndata: {"type":"content_block_start","index":0,"content_block":{"type":"compaction","content":null}}\n\n'
+            + 'event: content_block_delta\ndata: {"type":"content_block_delta","index":0,"delta":{"type":"compaction_delta","content":""}}\n\n' + anthropicError,
+          earlyFailed: true,
+        },
+        {
+          name: 'encrypted compaction content before event: error',
+          protocol: 'anthropic-messages',
+          body: messageStart + 'event: content_block_start\ndata: {"type":"content_block_start","index":0,"content_block":{"type":"compaction","content":null}}\n\n'
+            + 'event: content_block_delta\ndata: {"type":"content_block_delta","index":0,"delta":{"type":"compaction_delta","encrypted_content":"enc_chunk"}}\n\n' + anthropicError,
+          earlyFailed: false,
+        },
+      ];
+
+      for (const tc of cases) {
+        it(`${tc.name}: ${tc.earlyFailed ? 'charges nothing on either side' : 'takes the ordinary delivered-response path on both sides'}`, async () => {
+          const stack = setupBuyerSellerStack({
+            sellerPricing: { defaults: pricing },
+            providerName: 'example-provider',
+            announced: { providerPricing: { 'example-provider': { defaults: pricing } } },
+            serviceApiProtocols: [tc.protocol],
+            usage: { promptTokens: 0, cachedTokens: 0, completionTokens: 0 },
+            maxPerRequestUsdc: 500_000n,
+            maxReserveAmountUsdc: 1_000_000n,
+            handleRequestStream: async (request, callbacks) => {
+              const headers = { 'content-type': 'text/event-stream', [ANTSEED_STREAMING_RESPONSE_HEADER]: '1' };
+              const body = encoder.encode(tc.body);
+              callbacks.onResponseStart({ requestId: request.requestId, statusCode: 200, headers, body: new Uint8Array(0) });
+              // Split mid-event so both inspectors classify incrementally across chunk boundaries.
+              const cut = Math.floor(body.length / 2);
+              await callbacks.onResponseChunk({ requestId: request.requestId, data: body.subarray(0, cut), done: false });
+              await callbacks.onResponseChunk({ requestId: request.requestId, data: body.subarray(cut), done: false });
+              await callbacks.onResponseChunk({ requestId: request.requestId, data: new Uint8Array(0), done: true });
+              return { requestId: request.requestId, statusCode: 200, headers, body };
+            },
+          });
+          try {
+            const req = stack.chat(`req-classify-${tc.protocol}-${tc.earlyFailed}`);
+            if (tc.protocol === 'openai-responses') {
+              req.path = '/v1/responses';
+              req.body = encoder.encode(JSON.stringify({ model: 'chat-model', stream: true, input: 'hi' }));
+            } else {
+              req.path = '/v1/messages';
+              req.body = encoder.encode(JSON.stringify({ model: 'chat-model', stream: true, messages: [{ role: 'user', content: 'hi' }] }));
+            }
+            const res = await stack.sendStream(req);
+            expect(res.statusCode).toBe(200);
+            await stack.settle();
+            if (tc.earlyFailed) {
+              expect(stack.totalSigned(), `${tc.name}: an early-failed stream is charged 0n`).toBe(0n);
+            } else {
+              // Committed on both sides: the 50,000 reported input tokens are billed (50,000 * $5/M).
+              expect(stack.totalSigned(), `${tc.name}: a committed stream is billed its reported usage`).toBe(250_000n);
+            }
+          } finally {
+            stack.cleanup();
+          }
+        });
       }
     });
   });

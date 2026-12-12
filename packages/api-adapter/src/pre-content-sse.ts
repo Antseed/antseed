@@ -1,4 +1,5 @@
 import type { SerializedHttpResponse } from './types.js';
+import { classifyUpstreamErrorDetails, type UpstreamErrorCause } from './upstream-error.js';
 import {
   headerValue,
   isStreamError,
@@ -22,8 +23,10 @@ export interface StreamErrorDetails {
   code: string | null;
   type: string | null;
   message: string | null;
-  /** True when the error code/type indicates a client/request problem rather than a broken seller. */
-  requestCaused: boolean;
+  /** Who caused the error, from its structured `code` and `type` only (`classifyUpstreamErrorDetails`). */
+  cause: UpstreamErrorCause;
+  /** A seller-caused rate or request limit (`classifyUpstreamErrorDetails`): busy, not broken. */
+  rateLimited: boolean;
 }
 
 /**
@@ -112,50 +115,39 @@ const KNOWN_CHAT_DELTA_KEYS = new Set([
   'images',
 ]);
 
-const REQUEST_CAUSED_ERROR_CODES = new Set([
-  'context_length_exceeded',
-  'invalid_request',
-  'invalid_request_error',
-  'max_tokens_exceeded',
-  'request_too_large',
-  'content_policy_violation',
-  'invalid_prompt',
-  'string_above_max_length',
-  'model_context_window_exceeded',
-  'bad_request',
-  'unsupported_parameter',
-  'invalid_value',
-  'missing_required_parameter',
-  'invalid_image',
-  'invalid_image_format',
-  'image_parse_error',
-  'validation_error',
-  'cyber_policy',
-  'bio_policy',
-  'misalignment_policy_violation',
-  'audio_too_large',
-  'audio_too_short',
-  'invalid_audio',
-  'invalid_audio_data',
-  'invalid_audio_format',
-  'missing_audio_sample_rate',
-  'invalid_access_program',
-  'unsupported_access_program',
+/**
+ * Top-level keys a `response.metadata` envelope may carry and still count as
+ * opening. Any other key, or a value outside the bounds below, fails open.
+ */
+const METADATA_ENVELOPE_SCALAR_KEYS = new Set([
+  'type',
+  'sequence_number',
+  'response_id',
+  'id',
+  'created_at',
+  'model',
+  'service_tier',
 ]);
-
-const OPENING_METADATA_EVENT_TYPES = new Set([
-  'response.metadata',
-  'codex.response.metadata',
-  'responsesapi.websocket_timing',
-]);
-
-const REQUEST_CAUSED_ERROR_TYPES = new Set([
-  'invalid_request',
-  'invalid_request_error',
-  'max_tokens_exceeded',
-  'request_too_large',
-  'content_policy_violation',
-  'validation_error',
+const METADATA_MAP_MAX_KEYS = 16;
+const METADATA_MAX_KEY_LENGTH = 64;
+const METADATA_MAX_STRING_CHARS = 256;
+/** Names that carry output in some protocol: never accepted inside a metadata map. */
+const CONTENT_LIKE_KEYS = new Set([
+  'output',
+  'content',
+  'delta',
+  'item',
+  'items',
+  'choices',
+  'result',
+  'artifact',
+  'payload',
+  'error',
+  'text',
+  'data',
+  'message',
+  'arguments',
+  'part',
 ]);
 
 function asObject(value: unknown): Json | null {
@@ -173,6 +165,49 @@ function hasNonEmptyValue(value: unknown): boolean {
   if (Array.isArray(value)) return value.length > 0;
   if (value && typeof value === 'object') return Object.keys(value as Json).length > 0;
   return false;
+}
+
+function isBoundedScalar(value: unknown): boolean {
+  if (value === null || typeof value === 'boolean') return true;
+  if (typeof value === 'number') return Number.isFinite(value);
+  return typeof value === 'string' && value.length <= METADATA_MAX_STRING_CHARS;
+}
+
+/** A `metadata` or `headers` map: null, or at most a few bounded scalars under short non-content names. */
+function isBoundedScalarMap(value: unknown): boolean {
+  if (value === null) return true;
+  const map = asObject(value);
+  if (!map) return false;
+  const entries = Object.entries(map);
+  if (entries.length > METADATA_MAP_MAX_KEYS) return false;
+  return entries.every(([key, entry]) => key.length <= METADATA_MAX_KEY_LENGTH
+    && !CONTENT_LIKE_KEYS.has(key.toLowerCase())
+    && isBoundedScalar(entry));
+}
+
+/**
+ * Whether an event is a `response.metadata` envelope that provably carries no
+ * output: its `type` (and SSE event name, when present) is `response.metadata`,
+ * every top-level key is a known envelope key with a bounded scalar value, and
+ * its optional `metadata` and `headers` maps hold at most a few bounded scalars
+ * under non-content names. Anything else (a missing `type`, an unknown key, a
+ * nested value, a non-empty `output`, `content`, `delta`, `item`, ...) is not
+ * provably empty, so the caller fails open. No other metadata-like event name
+ * is treated as opening.
+ */
+function isNonContentMetadataEvent(event: Json, eventName: string): boolean {
+  if (event['type'] !== 'response.metadata') return false;
+  const name = eventName.trim();
+  if (name !== '' && name !== 'response.metadata') return false;
+  for (const [key, value] of Object.entries(event)) {
+    if (METADATA_ENVELOPE_SCALAR_KEYS.has(key)) {
+      if (!isBoundedScalar(value)) return false;
+      continue;
+    }
+    if (key !== 'metadata' && key !== 'headers') return false;
+    if (!isBoundedScalarMap(value)) return false;
+  }
+  return true;
 }
 
 function hasItems(value: unknown): boolean {
@@ -253,6 +288,13 @@ function anthropicDeltaHasPreContent(delta: Json): boolean {
 export function classifyPreContentEvent(event: Json, eventName = ''): PreContentEventKind {
   if (isStreamError(event) || isStreamErrorType(eventName)) return 'failed';
 
+  // A `response.metadata` event is opening only as a verified envelope. Decided
+  // here, before any protocol branch, so no other shape (such as an empty
+  // `choices` list beside an `output`) can make it opening.
+  if (event['type'] === 'response.metadata' || eventName.trim() === 'response.metadata') {
+    return isNonContentMetadataEvent(event, eventName) ? 'opening' : 'unrecognized';
+  }
+
   // OpenAI Chat / Legacy Completions
   if (Array.isArray(event['choices'])) {
     let sawTerminal = false;
@@ -294,11 +336,7 @@ export function classifyPreContentEvent(event: Json, eventName = ''): PreContent
   const rawType = event['type'];
   const type = typeof rawType === 'string'
     ? rawType
-    : (eventName.startsWith('response.') || ANTHROPIC_STREAM_EVENT_TYPES.has(eventName) || OPENING_METADATA_EVENT_TYPES.has(eventName) ? eventName : undefined);
-
-  if (typeof type === 'string' && OPENING_METADATA_EVENT_TYPES.has(type)) {
-    return 'opening';
-  }
+    : (eventName.startsWith('response.') || ANTHROPIC_STREAM_EVENT_TYPES.has(eventName) ? eventName : undefined);
 
   // OpenAI Responses
   if (typeof type === 'string' && type.startsWith('response.')) {
@@ -378,31 +416,55 @@ export function classifyPreContentEvent(event: Json, eventName = ''): PreContent
 
 /**
  * Extracts structured error details from an in-stream error event (OpenAI Responses
- * `response.failed`, Anthropic `error`, or inline `{ error }` chunk) and classifies
- * whether the error is request-caused (e.g. `context_length_exceeded`).
+ * `response.failed`, Anthropic `error`, or inline `{ error }` chunk), with its cause
+ * from the structured `code` and `type` (`classifyUpstreamError`).
  */
 export function extractStreamErrorDetails(event: Json, eventName = ''): StreamErrorDetails | null {
   if (!isStreamError(event) && !isStreamErrorType(eventName)) return null;
   const responseErr = asObject(asObject(event['response'])?.['error']);
   const directErr = asObject(event['error']);
   const errObj = responseErr ?? directErr;
-  const code = typeof errObj?.['code'] === 'string' && errObj['code'].length > 0
-    ? errObj['code']
-    : typeof event['code'] === 'string' && event['code'].length > 0
-      ? event['code']
-      : null;
-  const type = typeof errObj?.['type'] === 'string' && errObj['type'].length > 0
-    ? errObj['type']
-    : null;
+  const code = errorCodeOf(errObj?.['code']) ?? errorCodeOf(event['code']);
+  // The error's own `type`, else the event's top-level one (`data: {"type":"rate_limit_error",...}`),
+  // as an HTTP error body is read: never a stream envelope's own event type.
+  const type = errorTypeOf(errObj?.['type']) ?? errorTypeOf(event['type'], { topLevel: true });
   const message = typeof errObj?.['message'] === 'string' && errObj['message'].length > 0
     ? errObj['message']
     : typeof event['message'] === 'string' && event['message'].length > 0
       ? event['message']
       : null;
-  const normCode = code?.toLowerCase() ?? '';
-  const normType = type?.toLowerCase() ?? '';
-  const requestCaused = REQUEST_CAUSED_ERROR_CODES.has(normCode) || REQUEST_CAUSED_ERROR_TYPES.has(normType);
-  return { code, type, message, requestCaused };
+  return { code, type, message, ...classifyUpstreamErrorDetails({ code, type }) };
+}
+
+/**
+ * An error `type`: a non-empty string. At the top level of an event, `type` is
+ * also the stream's own event discriminator (`error`, `response.failed`,
+ * `message_start`, ...), which names no error: those are not error types.
+ */
+function errorTypeOf(value: unknown, options?: { topLevel?: boolean }): string | null {
+  if (typeof value !== 'string') return null;
+  const trimmed = value.trim();
+  if (trimmed.length === 0) return null;
+  if (options?.topLevel && isStreamEnvelopeType(trimmed)) return null;
+  return trimmed;
+}
+
+/** A stream event's own discriminator rather than an error taxonomy identifier. */
+function isStreamEnvelopeType(type: string): boolean {
+  const normalized = type.trim();
+  return isStreamErrorType(normalized)
+    || normalized.includes('.')
+    || ANTHROPIC_STREAM_EVENT_TYPES.has(normalized);
+}
+
+/** An error `code`: a non-empty string, or an integer (an HTTP status some upstreams use) as its decimal string. */
+function errorCodeOf(value: unknown): string | null {
+  if (typeof value === 'string') {
+    const trimmed = value.trim();
+    return trimmed.length > 0 ? trimmed : null;
+  }
+  if (typeof value === 'number' && Number.isInteger(value)) return String(value);
+  return null;
 }
 
 /**
@@ -703,7 +765,7 @@ export function createPreContentSseInspector(
  * unrecognized frame.
  *
  * - Guards explicit non-SSE `content-type` (e.g. `text/plain`, `application/json`),
- *   while still scanning omitted `content-type` (e.g. Codex/Responses upstreams).
+ *   while still scanning a stream sent with no `content-type` at all.
  * - When `options.isStreaming` is true and `content-type` is omitted, an empty
  *   2xx streaming body is treated as an early-failed SSE stream (matching proxy
  *   failover), while empty non-streaming responses remain false.

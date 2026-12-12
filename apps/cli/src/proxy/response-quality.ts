@@ -25,6 +25,16 @@ import type { FinishReason } from '../telemetry/buyer.js'
 
 export { isSseContentType, type PreContentState, type StreamErrorDetails }
 
+/**
+ * Whether a stream carried an explicit upstream error event: `none`; an
+ * `event: error` (or `event: response.failed`) name whose payload has not been
+ * read yet, so its cause is not known; or `observed`, its payload read (which
+ * may still carry no code, or not be JSON at all). It only keeps held bytes
+ * while an error's payload is on its way; who caused a failure is read from
+ * `errorDetails`, which only a structured JSON error payload sets.
+ */
+export type ExplicitStreamError = 'none' | 'awaiting-payload' | 'observed'
+
 type Json = Record<string, unknown>
 
 /** Non-streamed bodies longer than this are not read: they count as answers. A stream is read whatever its length. */
@@ -449,6 +459,7 @@ export class SseStreamTracker {
   private _preContentState: PreContentState
   private _sawContent = false
   private _errorDetails: StreamErrorDetails | null = null
+  private _explicitError: ExplicitStreamError = 'none'
   private finishReason: FinishReason | null = null
   private sawResponsesToolCall = false
   private lineState: 'start' | 'event' | 'data' | 'ignore' = 'start'
@@ -481,6 +492,11 @@ export class SseStreamTracker {
 
   get errorDetails(): StreamErrorDetails | null {
     return this._errorDetails
+  }
+
+  /** Whether an explicit upstream error was seen, and whether its payload (and so its cause) was read. */
+  get explicitError(): ExplicitStreamError {
+    return this._errorDetails !== null ? 'observed' : this._explicitError
   }
 
   private markPreContentCommit(fromContent: boolean): void {
@@ -644,6 +660,8 @@ export class SseStreamTracker {
     else if (this.lineState === 'start') this.markPreContentCommit(false)
     else if (this.lineState === 'event' && isStreamErrorType(this.eventName.trim())) {
       this.hasError = true
+      // The event's `data:` lines, which say what the error was, may arrive in a later chunk.
+      if (this._explicitError === 'none') this._explicitError = 'awaiting-payload'
       this.markPreContentFailed()
     } else if (this.lineState === 'data') this.finishCurrentDataLine(true)
     this.lineState = 'start'
@@ -679,6 +697,12 @@ export class SseStreamTracker {
    * text presence, and finish reasons.
    */
   private consumePendingEvent(name: string, closed: boolean): void {
+    this.readPendingEvent(name, closed)
+    // The event is complete (or the stream ended): an error it reported has been read whole.
+    if (this.hasError) this._explicitError = 'observed'
+  }
+
+  private readPendingEvent(name: string, closed: boolean): void {
     const isNamedError = isStreamErrorType(name)
     if (isNamedError) {
       this.hasError = true
@@ -692,7 +716,9 @@ export class SseStreamTracker {
         this._errorDetails ??= extractStreamErrorDetails(event, name)
         this.markPreContentFailed()
       } else if (this._preContentState === 'holding' || !this._sawContent) {
-        this.applyPreContentKind(classifyPreContentEvent(event, name))
+        // The event as sent, with its `event:` name beside it, exactly as the seller's
+        // billing inspector reads it: both must agree on every frame.
+        this.applyPreContentKind(classifyPreContentEvent(pending.event, name))
       }
       if (closed) {
         this.feedTypedEvent(event)
@@ -823,10 +849,12 @@ export class SseStreamTracker {
       return false
     }
     lines.parsedAny = true
-    const kind = classifyPreContentEvent(event)
+    const eventName = this.eventName.trim()
+    // With the event's `event:` name beside it, as the seller's billing inspector reads each line.
+    const kind = classifyPreContentEvent(event, eventName)
     if (kind === 'failed') {
       lines.error = true
-      lines.errorDetails ??= extractStreamErrorDetails(event)
+      lines.errorDetails ??= extractStreamErrorDetails(event, eventName)
       lines.firstTransition ??= 'failed'
     } else if (kind === 'content') {
       lines.sawContent = true
@@ -838,7 +866,7 @@ export class SseStreamTracker {
       lines.sawUnrecognized = true
       lines.firstTransition ??= 'unrecognized'
     }
-    if (lines.firstLineStatus === 'parsed' && typeFromEventName(this.eventName.trim()) === null && lines.firstTransition !== 'done') {
+    if (lines.firstLineStatus === 'parsed' && typeFromEventName(eventName) === null && lines.firstTransition !== 'done') {
       if (kind === 'failed' && lines.errorDetails) this._errorDetails ??= lines.errorDetails
       if (kind !== 'opening') this.applyPreContentKind(kind)
     }

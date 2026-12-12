@@ -180,6 +180,7 @@ import {
 } from './peer-health.js'
 import { PeerAttributionTracker, HEARTBEAT_MS } from './peer-attribution.js'
 import { classifySellerStream, isEmptyAnswer, isSellerVerificationFailure, isSseContentType, readAnswerBody, SseStreamTracker, summarizeStreamedReply, type SellerStreamVerdict, type StreamErrorDetails } from './response-quality.js'
+import { streamFailurePolicy, type StreamFailurePolicy } from './stream-failure-policy.js'
 import { completedStreamDispatch, dispatchInterruption, type CompletedPeerDispatch } from './dispatch-result.js'
 import { estimateAnthropicPromptTokens, isCountTokensPath } from './count-tokens.js'
 import { runVerifier, selectVerifier, verifierSupportFingerprint, type VerifierPolicy, type SellerReach, type VerifyOutcome } from '../plugins/verifier.js'
@@ -517,11 +518,9 @@ export function healthStatusFor(response: { statusCode: number; body: Uint8Array
 /** @internal Exported for tests. */
 export function classifyFailedAttempt(result: DispatchFailure): FailedAttempt {
   if (result.streamInterruption) {
-    return {
-      description: streamFailureDescription(result.streamInterruption),
-      sellerOnly: !result.requestCausedStreamError,
-      weight: 1,
-    }
+    // A neutral failure (a request-caused error) is never recorded by the routing loop.
+    return streamFailedAttempt(result.streamInterruption, result.streamFailurePolicy)
+      ?? { description: `${streamFailureDescription(result.streamInterruption)} (request-caused error)`, sellerOnly: false, weight: 1 }
   }
   if (result.emptyAnswer) return { description: 'answered with no text or tool call', sellerOnly: false, weight: 1 }
   if (result.timedOut) return { description: result.errorMessage ?? 'no answer in time', sellerOnly: true, weight: 0.5 }
@@ -928,8 +927,8 @@ type PeerDispatchResult =
     timedOut?: boolean
     /** A 2xx stream that failed or ended before any content was committed to the client. */
     streamInterruption?: 'stream-error' | 'missing-end-signal'
-    /** True when a pre-content stream error was caused by the request (uses 1-extra-seller comparison, not pool-wide 5xx). */
-    requestCausedStreamError?: boolean
+    /** How the buyer retries and attributes `streamInterruption` (`streamFailurePolicy`); set with it. */
+    streamFailurePolicy?: StreamFailurePolicy
     /** Milliseconds this attempt spent holding pre-content SSE frames, deducted from the request's total hold budget. */
     heldMs?: number
   }
@@ -974,6 +973,32 @@ function streamContentType(value: string | undefined): string {
 /** How a seller failure reads when its stream broke, or ended without its end signal. */
 function streamFailureDescription(reason: 'stream-error' | 'missing-end-signal'): string {
   return reason === 'missing-end-signal' ? 'stream ended unfinished' : 'stream interrupted'
+}
+
+/**
+ * Whether a stream failure is counted other than as the seller's broken stream
+ * (a rate limit, or an error of request or unknown cause): only then does a
+ * finished dispatch carry its `streamFailurePolicy`.
+ */
+function departsFromSellerDefault(policy: StreamFailurePolicy): boolean {
+  return policy.attribution !== 'seller' || policy.rateLimited
+}
+
+/**
+ * How a failed stream counts among the request's failed sellers, by its
+ * `streamFailurePolicy` (none: a transport failure, the seller's): null when it
+ * counts for no seller.
+ */
+function streamFailedAttempt(reason: 'stream-error' | 'missing-end-signal', policy: StreamFailurePolicy | undefined): FailedAttempt | null {
+  const description = streamFailureDescription(reason)
+  if (!policy || policy.attribution === 'seller') {
+    // Busy is not broken: like an HTTP 429, half weight, and only when another seller served.
+    if (policy?.rateLimited) return { description: `${description} (rate-limited)`, sellerOnly: false, weight: 0.5 }
+    return { description, sellerOnly: true, weight: 1 }
+  }
+  // An error of unknown cause counts like a client error: only when another seller served.
+  if (policy.attribution === 'compare') return { description: `${description} (error of unknown cause)`, sellerOnly: false, weight: 1 }
+  return null
 }
 
 /** Maps a translated stream's adapter outcome onto `SellerStreamVerdict`: upstream errors still count after client abort, while cut-offs and empty endings after abort map to `'other'`. */
@@ -5749,12 +5774,12 @@ export class BuyerProxy {
             if (trace && interruption) trace.interrupted = interruption
             // A stream that broke after its headers, or ended without its end
             // signal, proves nothing for the sellers before it, and counts
-            // against this one like any other transport failure.
-            if (result.outcome === 'seller-interrupted' && !result.requestCaused) {
-              failedSellers.set(selected.peer.peerId, {
-                serviceId: selected.serviceId,
-                failure: { description: streamFailureDescription(result.reason), sellerOnly: true, weight: 1 },
-              })
+            // against this one as its stream failure policy says: a transport
+            // failure fully, a rate limit as busy, an error of unknown cause only
+            // if a later seller serves, a request-caused error never.
+            if (result.outcome === 'seller-interrupted') {
+              const failure = streamFailedAttempt(result.reason, result.streamFailurePolicy)
+              if (failure) failedSellers.set(selected.peer.peerId, { serviceId: selected.serviceId, failure })
             }
             const answered = isDispatchAnswer(result, res.statusCode)
             // It ends the mark that was there when it went out; a newer one,
@@ -5777,6 +5802,14 @@ export class BuyerProxy {
             remainingHoldBudgetMs = Math.max(0, remainingHoldBudgetMs - result.heldMs)
           }
           lastRetry = result
+          if (result.streamFailurePolicy?.attribution === 'neutral') {
+            // A request-caused stream error counts for no seller, not even once
+            // a later one serves the request. It gets the request's one comparison.
+            // (An error of unknown cause is recorded below like a client error.)
+            comparisonUsed = true
+            log(`Peer ${selected.peer.peerId.slice(0, 12)}... ${classifyFailedAttempt(result).description}; asking one more seller.`)
+            break
+          }
           if (!isBuyerFault(result) && !result.modelNotFound && result.statusCode !== 402) {
             const failure = classifyFailedAttempt(result)
             failedSellers.set(selected.peer.peerId, { serviceId: selected.serviceId, failure })
@@ -5800,7 +5833,8 @@ export class BuyerProxy {
           // A seller that asks for longer than the buyer waits goes last for
           // later requests until then. One that asks for more than 10 seconds
           // is not asked again for this request.
-          if (result.statusCode !== 429) break
+          // A rate limit inside a stream already cost an attempt: go to the next seller.
+          if (result.statusCode !== 429 || result.streamInterruption) break
           const askedMs = retryAfterMs(result.responseHeaders, this._now())
           if (askedMs !== null && askedMs > MODEL_RATE_LIMIT_MAX_RETRY_AFTER_MS) {
             this._rememberRateLimited(rateLimitKey, askedMs)
@@ -6490,8 +6524,12 @@ export class BuyerProxy {
       return { response: prepared, freeTierRefusal, adaptedNoAnswer, untranslatedClientEmpty }
     }
     const startTime = Date.now()
-    const canHoldPreContent = !pinned && preContentHoldMs > 0 && wantsStreaming && isCompletionRequestPath(requestForPeer.path)
-    const sellerClock = createSellerAttemptClock(startTime, requestSignal, attemptTimeoutMs, canHoldPreContent)
+    // A streamed completion's attempt can be cut short: for failover while it is held, and once an
+    // error event ended a stream the client already has, when the seller does not close it. Only
+    // then does `sellerClock.abortAttempt` reach the node.
+    const streamedCompletion = wantsStreaming && isCompletionRequestPath(requestForPeer.path)
+    const canHoldPreContent = !pinned && preContentHoldMs > 0 && streamedCompletion
+    const sellerClock = createSellerAttemptClock(startTime, requestSignal, attemptTimeoutMs, streamedCompletion)
     const nodeRequestOptions = {
       signal: sellerClock.signal,
       pinned,
@@ -6519,6 +6557,14 @@ export class BuyerProxy {
     let holdFlushTimer: ReturnType<typeof setTimeout> | null = null
     let failedGraceTimer: ReturnType<typeof setTimeout> | null = null
     let abortedAfterPreContentFailure = false
+    // Not a hold timer: it runs on after the stream is committed to the client.
+    let committedErrorTimer: ReturnType<typeof setTimeout> | null = null
+    const clearCommittedErrorTimer = (): void => {
+      if (committedErrorTimer) {
+        clearTimeout(committedErrorTimer)
+        committedErrorTimer = null
+      }
+    }
     const heldElapsedMs = (): number => (holdStartedAt === null ? 0 : Math.max(0, Date.now() - holdStartedAt))
     const clearHoldTimers = (): void => {
       if (holdFlushTimer) {
@@ -6538,6 +6584,74 @@ export class BuyerProxy {
     }
     // Set once the seller starts streaming: when the first frame arrived, its body, and its tracker.
     const stream: { start: { at: number; body: Uint8Array; tracker: SseStreamTracker } | null } = { start: null }
+    /**
+     * How a failure of this stream is retried and attributed, from what its tracker read so far.
+     * Only a structured JSON error payload is evidence of its cause; an error event in plain text
+     * (as a relay writes when its upstream times out) or with no payload is a broken stream.
+     */
+    const failurePolicyOf = (tracker: SseStreamTracker | null): StreamFailurePolicy => streamFailurePolicy({
+      error: tracker?.errorDetails ?? null,
+      contentDelivered: tracker?.sawContent === true,
+    })
+    /** Whether this attempt may hand the request to another seller under `policy`. */
+    const retriesElsewhere = (policy: StreamFailurePolicy): boolean =>
+      policy.retry === 'pool' || (policy.retry === 'compare' && extraAttempt)
+    const commitHeldStream = (): void => {
+      if (headersCommitted || discardedForRetry || !heldStart || requestSignal.aborted || res.destroyed || res.writableEnded) return
+      headersCommitted = true
+      clearHoldTimers()
+      const commitAt = Date.now()
+      heldStart.headers['x-antseed-first-token-ms'] = String(Math.max(0, Math.floor(commitAt - startTime)))
+      traceFor(res)?.noteFirstByte(commitAt)
+      res.writeHead(heldStart.statusCode, heldStart.headers)
+      heldStart = null
+      const chunks = pendingClientChunks
+      pendingClientChunks = []
+      pendingClientBytes = 0
+      for (const buf of chunks) {
+        writeToClient(buf)
+      }
+    }
+    /**
+     * A structured error event, read whole, ended a stream the client already has, before or after
+     * content: the seller should close it now. One that stalls instead is cut after the same grace
+     * window as a held stream, so the attempt finishes (and is counted by its failure policy in the
+     * catch below) instead of waiting on its EOF for good.
+     *
+     * Money: the cut always carries `AntseedPreContentFailedAbortError`, never a plain Error or an
+     * `AbortError`. On it, buyer-core prices exactly the bytes that arrived (`estimateCostFromResponse`
+     * on the observed stream) and ends the paid request as answered, as a clean close at that moment
+     * would: before content that is the capped pre-content cutOff; after content it is the ordinary
+     * delivered-answer price, so delivered content stays billable and the seller's claim is checked
+     * against it. A plain Error would leave it unpriced (the request counts as unanswered, and the
+     * claim is signed blind inside the per-request window); an `AbortError` would bill up to the
+     * request's output cap.
+     */
+    const armCommittedErrorCleanup = (tracker: SseStreamTracker): void => {
+      if (committedErrorTimer || !streamedCompletion || !headersCommitted) return
+      if (tracker.explicitError !== 'observed' || tracker.errorDetails === null) return
+      const afterContent = tracker.sawContent
+      committedErrorTimer = setTimeout(() => {
+        committedErrorTimer = null
+        if (requestSignal.aborted) return
+        sellerClock.abortAttempt(createPreContentFailedAbortError(afterContent
+          ? 'stream ended on an error event after content and did not close in time'
+          : undefined))
+      }, PRE_CONTENT_FAILED_EOF_GRACE_MS)
+      committedErrorTimer.unref?.()
+    }
+    /**
+     * Peer health for a stream that ended on a seller's rate limit. Before content nothing was
+     * billed: busy, like an HTTP 429, which shows the seller alive and clears its streak. After
+     * content a broken answer was billed: reached without recovery, so its streak and cooldown stay.
+     */
+    const recordRateLimitedStreamHealth = (sawContent: boolean, healthStatus: number): void => {
+      if (sawContent) {
+        this._recordPeerResponseHealth(selectedPeer.peerId, healthStatus, requestForPeer.path, { streamFailed: true })
+      } else {
+        this._recordPeerResponseHealth(selectedPeer.peerId, 429, requestForPeer.path)
+      }
+    }
     const buildPreContentFailureResult = (
       interruption: 'stream-error' | 'missing-end-signal',
       healthStatus: number,
@@ -6545,9 +6659,12 @@ export class BuyerProxy {
       latencyMs: number,
       tokens: number,
       errorDetails: StreamErrorDetails | null,
+      policy: StreamFailurePolicy,
     ): DispatchFailure => {
-      const requestCaused = errorDetails?.requestCaused === true
-      if (router && responseFault !== 'buyer' && !requestCaused) {
+      // Only a seller-attributed failure counts at once: an error of request or unknown
+      // cause gets no router result and no seller-5xx (`streamFailurePolicy`).
+      const sellerAttributed = policy.attribution === 'seller'
+      if (router && responseFault !== 'buyer' && sellerAttributed) {
         router.onResult(selectedPeer, {
           success: false,
           latencyMs,
@@ -6556,30 +6673,37 @@ export class BuyerProxy {
       }
       if (responseFault === 'buyer') {
         this._recordPeerFailure(selectedPeer.peerId, 'buyer-local', 'buyer')
+      } else if (policy.rateLimited) {
+        // Recorded like an HTTP 429: alive and busy, never a broken seller.
+        this._recordPeerResponseHealth(selectedPeer.peerId, 429, requestForPeer.path)
       } else {
         this._recordPeerResponseHealth(
           selectedPeer.peerId,
           healthStatus,
           requestForPeer.path,
-          requestCaused ? { streamFailed: true } : { streamFailed: true, preContentFailure: true },
+          sellerAttributed ? { streamFailed: true, preContentFailure: true } : { streamFailed: true },
         )
       }
-      const errorType = errorDetails?.type ?? (requestCaused ? 'invalid_request_error' : 'api_error')
+      const requestCaused = errorDetails?.cause === 'request'
+      const errorType = errorDetails?.type ?? (requestCaused ? 'invalid_request_error' : policy.rateLimited ? 'rate_limit_error' : 'api_error')
       const errorCode = errorDetails?.code ?? (interruption === 'stream-error' ? 'stream_error' : 'stream_unfinished')
       const errorMessage = errorDetails?.message ?? `Peer ${selectedPeer.peerId.slice(0, 12)}... ${streamFailureDescription(interruption)} before sending content.`
       const rawErrorBody = requestProtocol === 'anthropic-messages'
         ? { type: 'error', error: { type: errorType, message: errorMessage } }
         : { error: { type: errorType, code: errorCode, message: errorMessage } }
+      // Only a seller-caused failure reads as the seller's 503; an error of
+      // unknown cause is the upstream's own, passed on as a 502.
+      const statusCode = requestCaused ? 400 : policy.rateLimited ? 429 : sellerAttributed ? 503 : 502
       const peerErrorResponse = adaptPeerFaultErrorResponse({
         requestId: requestForPeer.requestId,
-        statusCode: requestCaused ? 400 : 503,
+        statusCode,
         headers: { 'content-type': 'application/json' },
         body: Buffer.from(JSON.stringify(rawErrorBody)),
       }, requestProtocol, { pinned, peerId: selectedPeer.peerId })
       return {
         ...dispatchFailure(peerErrorResponse.statusCode, peerErrorResponse.headers, peerErrorResponse.body),
         streamInterruption: interruption,
-        ...(requestCaused ? { requestCausedStreamError: true } : {}),
+        streamFailurePolicy: policy,
         heldMs: heldElapsedMs(),
       }
     }
@@ -6587,38 +6711,25 @@ export class BuyerProxy {
     this._inFlightBySeller.set(sellerKey, (this._inFlightBySeller.get(sellerKey) ?? 0) + 1)
     try {
       if (wantsStreaming) {
-        const commitHeldStream = (): void => {
-          if (headersCommitted || discardedForRetry || !heldStart || requestSignal.aborted || res.destroyed || res.writableEnded) return
-          headersCommitted = true
-          clearHoldTimers()
-          const commitAt = Date.now()
-          heldStart.headers['x-antseed-first-token-ms'] = String(Math.max(0, Math.floor(commitAt - startTime)))
-          traceFor(res)?.noteFirstByte(commitAt)
-          res.writeHead(heldStart.statusCode, heldStart.headers)
-          heldStart = null
-          const chunks = pendingClientChunks
-          pendingClientChunks = []
-          pendingClientBytes = 0
-          for (const buf of chunks) {
-            writeToClient(buf)
-          }
-        }
+        // Buffered frames are dropped only once the error's payload says it goes to another seller:
+        // an `event: error` name alone may still turn out to be an error that is forwarded intact.
         const isRetryableFailureConfirmed = (tracker: SseStreamTracker): boolean =>
           tracker.preContentState === 'failed'
           && !streamResponseAdapter
-          && (extraAttempt || (tracker.errorDetails !== null && !tracker.errorDetails.requestCaused))
+          && tracker.explicitError === 'observed'
+          && retriesElsewhere(failurePolicyOf(tracker))
         const maybeCommitHeldStream = (tracker: SseStreamTracker): void => {
           if (headersCommitted) return
           if (tracker.preContentState === 'failed') {
-            // Once our 1-extra-seller comparison is already spent on a request-caused error,
-            // commit and pass the upstream error stream through rather than failing over further.
-            if (tracker.errorDetails?.requestCaused && !extraAttempt) {
+            // An error that goes to no other seller (a request-caused or unknown error once the
+            // request's one comparison is spent): commit and pass the upstream error stream through.
+            if (tracker.explicitError === 'observed' && !retriesElsewhere(failurePolicyOf(tracker))) {
               commitHeldStream()
               return
             }
             // Stop the hold-flush timer and arm a short grace timer for EOF. Only drop
             // buffered frames once failover is confirmed (never while waiting on the data:
-            // payload of a named error event on !extraAttempt, or on a translated stream).
+            // payload of a named error event, or on a translated stream).
             if (holdFlushTimer) {
               clearTimeout(holdFlushTimer)
               holdFlushTimer = null
@@ -6669,7 +6780,7 @@ export class BuyerProxy {
               requestForPeer,
               at - startTime,
             )
-            // Ensure content-type is set for SSE — some upstream APIs (e.g. Codex)
+            // Ensure content-type is set for SSE — some upstream APIs
             // omit it, which can cause the client's fetch body reader to not
             // detect end-of-stream properly.
             streamingHeaders['content-type'] = streamContentType(streamingHeaders['content-type'])
@@ -6686,6 +6797,7 @@ export class BuyerProxy {
               res.writeHead(adaptedStartResponse.statusCode, streamingHeaders)
               writeToClient(adaptedStartResponse.body)
               tracker.feed(startResponse.body)
+              armCommittedErrorCleanup(tracker)
               return
             }
 
@@ -6694,6 +6806,7 @@ export class BuyerProxy {
             pushHeldClientChunk(adaptedStartResponse.body)
             tracker.feed(startResponse.body)
             maybeCommitHeldStream(tracker)
+            armCommittedErrorCleanup(tracker)
             if (!headersCommitted && tracker.preContentState === 'holding') {
               holdFlushTimer = setTimeout(() => {
                 holdFlushTimer = null
@@ -6717,6 +6830,7 @@ export class BuyerProxy {
                 }
               }
               started.tracker.feed(chunk.data)
+              armCommittedErrorCleanup(started.tracker)
               return
             }
             const dropHeld = discardedForRetry || isRetryableFailureConfirmed(started.tracker)
@@ -6744,12 +6858,14 @@ export class BuyerProxy {
             }
             started.tracker.feed(chunk.data)
             maybeCommitHeldStream(started.tracker)
+            armCommittedErrorCleanup(started.tracker)
           },
         }, nodeRequestOptions)
 
         const started = stream.start
         const streamed = started !== null
         clearHoldTimers()
+        clearCommittedErrorTimer()
 
         const { response: responseForClient, freeTierRefusal, adaptedNoAnswer, untranslatedClientEmpty } = prepareClientResponse(response, !streamed)
 
@@ -6815,11 +6931,12 @@ export class BuyerProxy {
           && adapterOutcome !== 'completed'
           && adapterOutcome !== 'incomplete'
           && sellerSummary?.streamState === 'no_events'
-        const requestCausedPreContentError = started?.tracker.errorDetails?.requestCaused === true
+        // Read after the tracker finished, so an error event's payload has been read whole.
+        const failurePolicy = failurePolicyOf(started?.tracker ?? null)
         const retryablePreContent = started !== null
           && !headersCommitted
           && (discardedForRetry || started.tracker.preContentState !== 'commit')
-          && (!requestCausedPreContentError || extraAttempt)
+          && (discardedForRetry || retriesElsewhere(failurePolicy))
           && (sellerStream === 'error' || sellerStream === 'unfinished' || preContentNoEvents)
 
         if (started && !headersCommitted) {
@@ -6845,6 +6962,7 @@ export class BuyerProxy {
               latencyMs,
               telemetry.usage.totalTokens,
               started.tracker.errorDetails,
+              failurePolicy,
             )
           }
           commitHeldStream()
@@ -6877,10 +6995,14 @@ export class BuyerProxy {
         )
         // An error event or a cut-off answer: the seller was reached, but did not answer.
         const interruptionReason = streamResult.outcome === 'seller-interrupted' ? streamResult.reason : null
+        // A stream that ended on an error of request or unknown cause counts against no
+        // seller here; one of unknown cause may still count once a later seller serves.
+        const unattributedFailure = interruptionReason !== null && failurePolicy.attribution !== 'seller'
+        const rateLimitedFailure = interruptionReason !== null && failurePolicy.rateLimited
         const preContentFailure = started !== null
-          && (((interruptionReason !== null && !started.tracker.sawContent) && !requestCausedPreContentError) || preContentNoEvents)
+          && (((interruptionReason !== null && !started.tracker.sawContent) && !unattributedFailure && !rateLimitedFailure) || preContentNoEvents)
         const noAnswerFailure = !pinned && (adaptedNoAnswer === true || (adapterOutcome !== null && sellerStream === 'empty'))
-        if (router && responseFault !== 'buyer' && !requestCausedPreContentError) {
+        if (router && responseFault !== 'buyer' && !unattributedFailure) {
           router.onResult(selectedPeer, {
             success: !modelNotFound && interruptionReason === null && !noAnswerFailure && !preContentFailure
               && isRouterSuccess(responseForClient.statusCode, requestForPeer.path, retryableStatusCodesFor(gatewayAutoRoute)),
@@ -6891,6 +7013,8 @@ export class BuyerProxy {
 
         if (responseFault === 'buyer') {
           this._recordPeerFailure(selectedPeer.peerId, 'buyer-local', 'buyer')
+        } else if (rateLimitedFailure) {
+          recordRateLimitedStreamHealth(started?.tracker.sawContent === true, healthStatusFor(responseForClient))
         } else {
           this._recordPeerResponseHealth(
             selectedPeer.peerId,
@@ -6907,7 +7031,7 @@ export class BuyerProxy {
           else if (interruptionReason) {
             // Auto-routing attributes it with the other attempts; a pinned
             // request has no other attempts, so count it here.
-            if (pinned && !requestCausedPreContentError && this._attribution.isBuyerHealthy(this._now())) {
+            if (pinned && !unattributedFailure && !rateLimitedFailure && this._attribution.isBuyerHealthy(this._now())) {
               this._recordSellerFailure(selectedPeer.peerId, latencyServiceId, streamFailureDescription(interruptionReason))
             }
           } else if (streamedOk && !requestSignal.aborted && !preContentFailure) {
@@ -6927,8 +7051,8 @@ export class BuyerProxy {
           if (pinned && interruptionReason === 'missing-end-signal') {
             log(`Peer ${selectedPeer.peerId.slice(0, 12)}... ended its stream without finishing the answer; counted as a failed answer.`)
           }
-          return streamResult.outcome === 'seller-interrupted' && requestCausedPreContentError
-            ? { ...streamResult, requestCaused: true }
+          return streamResult.outcome === 'seller-interrupted' && departsFromSellerDefault(failurePolicy)
+            ? { ...streamResult, streamFailurePolicy: failurePolicy }
             : streamResult
         }
 
@@ -7060,9 +7184,15 @@ export class BuyerProxy {
       const faultCode = faultCodeOf(err)
 
       const hadSentHeaders = res.headersSent
-      if (abortedAfterPreContentFailure && !hadSentHeaders) {
-        // Seller emitted a pre-content error event and then stalled past the EOF grace window:
-        // account identically to a cleanly closed pre-content stream-error (seller-5xx, weight 1).
+      const tracker = stream.start?.tracker ?? null
+      // A structured error the seller sent before its stream broke says whose failure it is,
+      // whatever broke the stream after it, before or after content; the buyer's own faults keep
+      // their own handling. Only an uncommitted stream before content can still go elsewhere.
+      const observedStreamError = fault !== 'buyer' && tracker !== null && tracker.errorDetails !== null
+      if ((abortedAfterPreContentFailure || (observedStreamError && !tracker.sawContent)) && !hadSentHeaders) {
+        // The seller sent a pre-content error event, then stalled past the EOF grace window or
+        // broke the stream: account identically to a cleanly closed pre-content stream error. An
+        // error event whose payload never arrived is a broken stream (`failurePolicyOf`).
         discardHeldStream()
         return buildPreContentFailureResult(
           'stream-error',
@@ -7070,7 +7200,8 @@ export class BuyerProxy {
           'peer',
           latencyMs,
           0,
-          stream.start?.tracker.errorDetails ?? null,
+          tracker?.errorDetails ?? null,
+          failurePolicyOf(tracker),
         )
       }
       if (hadSentHeaders) {
@@ -7107,6 +7238,42 @@ export class BuyerProxy {
             this._recordSellerFailure(selectedPeer.peerId, latencyServiceId, 'streamed an answer with no text or tool call')
           }
           return { done: true, outcome: 'empty' }
+        }
+      }
+
+      if (hadSentHeaders && observedStreamError) {
+        // The client already has the seller's error event, and its stream then broke or stalled
+        // (cut by the committed error cleanup timer): count it as the stream's failure policy says,
+        // as when the stream closes cleanly after it, never more leniently.
+        const failurePolicy = failurePolicyOf(tracker)
+        const sellerAttributed = failurePolicy.attribution === 'seller'
+        const healthStatus = streamedStatusCode || 200
+        // Seller errors and rate limits count against the router at once; errors of request or
+        // unknown cause never do (`streamFailurePolicy`).
+        if (router && sellerAttributed) router.onResult(selectedPeer, { success: false, latencyMs, tokens: 0 })
+        if (failurePolicy.rateLimited) {
+          recordRateLimitedStreamHealth(tracker.sawContent, healthStatus)
+        } else if (sellerAttributed) {
+          // Match clean close: escalate to seller-5xx only when the stream failed before content;
+          // post-content failures stay reached without recovery.
+          this._recordPeerResponseHealth(selectedPeer.peerId, healthStatus, requestForPeer.path, {
+            streamFailed: true,
+            preContentFailure: !tracker.sawContent,
+          })
+        } else {
+          // Reached, without recovery: its streak and cooldown stay as they are.
+          this._recordPeerResponseHealth(selectedPeer.peerId, healthStatus, requestForPeer.path, { streamFailed: true })
+        }
+        // Auto-routing attributes it with the other attempts; a pinned request has no other
+        // attempts, so count a known seller failure here just as on a clean close.
+        if (pinned && sellerAttributed && !failurePolicy.rateLimited && this._attribution.isBuyerHealthy(this._now())) {
+          this._recordSellerFailure(selectedPeer.peerId, latencyServiceId, streamFailureDescription('stream-error'))
+        }
+        return {
+          done: true,
+          outcome: 'seller-interrupted',
+          reason: 'stream-error',
+          ...(departsFromSellerDefault(failurePolicy) ? { streamFailurePolicy: failurePolicy } : {}),
         }
       }
 
@@ -7164,6 +7331,7 @@ export class BuyerProxy {
       }
     } finally {
       discardHeldStream()
+      clearCommittedErrorTimer()
       sellerClock.stopDeadline()
       const remaining = (this._inFlightBySeller.get(sellerKey) ?? 1) - 1
       if (remaining > 0) this._inFlightBySeller.set(sellerKey, remaining)

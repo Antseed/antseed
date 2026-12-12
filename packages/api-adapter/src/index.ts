@@ -90,6 +90,15 @@ export {
 } from './pre-content-sse.js';
 
 export {
+  classifyUpstreamError,
+  classifyUpstreamErrorDetails,
+  isRateLimitUpstreamError,
+  type UpstreamErrorCause,
+  type UpstreamErrorClassification,
+  type UpstreamErrorIdentity,
+} from './upstream-error.js';
+
+export {
   type SerializedHttpRequest,
   type SerializedHttpResponse,
   type SerializedHttpResponseChunk,
