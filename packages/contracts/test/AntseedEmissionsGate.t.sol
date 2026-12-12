@@ -3041,7 +3041,7 @@ contract AntseedEmissionsGateTest is Test {
         sellerPools.setRewardStaker(address(sellerPoolsRewards), true);
         _setSellerPoolsMinter(address(sellerPoolsRewards));
         if (capStake != 0) {
-            AntseedPoolPowerCapPolicy cap = new AntseedPoolPowerCapPolicy(address(usageAccounting), capStake, address(this));
+            AntseedPoolPowerCapPolicy cap = new AntseedPoolPowerCapPolicy(capStake, address(this));
             assertEq(cap.MAX_STAKE_EPOCHS(), sellerPools.MAX_STAKE_EPOCHS(), "cap uses the pools' longest lock");
             usageAccounting.setPoolWeightPolicy(address(cap));
         }

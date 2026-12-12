@@ -8,7 +8,7 @@ This project uses selective package publishing. Each release entry lists the pub
 
 ### Added
 
-- Pool power cap policy (contracts): `AntseedPoolPowerCapPolicy` is an opt-in pool weight policy that counts a seller pool's power toward its reward weight up to a ceiling, `maxPoolStake` of position weight at the longest lock (104 epochs). Past the ceiling, more stake no longer raises the pool's reward weight, so for a given usage mix it no longer raises the pool's share of rewards for its seller, its buyers or its stakers: stakers still split the pool's share by their raw position power, so stake above the ceiling dilutes them. The staker budget still follows total active stake. The owner can change the ceiling; a change applies from the next epoch. A settlement costs about 5,800 more gas with it installed. USDC settlement does not change. This change does not deploy or install the policy.
+- Pool power cap policy (contracts): `AntseedPoolPowerCapPolicy` is an opt-in pool weight policy that counts a seller pool's power toward its reward weight up to an owner-set ceiling, `maxPoolStake` of position weight at the longest lock (104 epochs). Past the ceiling, more stake no longer raises the pool's share of rewards for its seller, its buyers or its stakers; stakers still split the pool's share by their raw position power, so stake above the ceiling dilutes them. A change to the ceiling applies to the next settlement. A settlement costs about 5,400 more gas with it installed. USDC settlement does not change. This change does not deploy or install the policy.
 
 ### Changed
 
