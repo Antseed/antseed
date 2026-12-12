@@ -6,6 +6,10 @@ This project uses selective package publishing. Each release entry lists the pub
 
 ## Unreleased
 
+### Added
+
+- Pool power cap policy (contracts): `AntseedPoolPowerCapPolicy` is an opt-in pool weight policy that counts a seller pool's power toward rewards up to a fixed ceiling, `maxPoolStake` ANTS at the longest lock (104 epochs). Past the ceiling, more stake no longer makes the pool's usage worth more for its seller, its buyers or its stakers: stakers still split the pool's reward by their raw position power, so stake above the ceiling dilutes them instead of adding to the pool. The ceiling is fixed at deployment, and a settlement costs about 3,100 more gas with it installed. USDC settlement does not change. This change does not deploy or install the policy.
+
 ### Changed
 
 - Source builds: building from source needs pnpm 12 (`packageManager` pins 12.26.0; pnpm 9 no longer gets fixes). The settings that were in `package.json#pnpm` and `.npmrc` now live in `pnpm-workspace.yaml`, and the dependencies allowed to run install scripts are the ones set to `true` under its `allowBuilds`. The Nix flake builds the same pnpm release.

@@ -19,6 +19,7 @@ import { IAntseedPoolWeightPolicy } from "../interfaces/IAntseedPoolWeightPolicy
 import { AntseedSellerRewardsPool } from "../rewards/AntseedSellerRewardsPool.sol";
 import { AntseedSellerDelegation } from "../staking/AntseedSellerDelegation.sol";
 import { MockERC8004Registry } from "./mocks/MockERC8004Registry.sol";
+import { AntseedPoolPowerCapPolicy } from "../policies/AntseedPoolPowerCapPolicy.sol";
 
 contract MockDepositsForEmissionsGate {
     mapping(address => address) private _operators;
@@ -3017,4 +3018,102 @@ contract AntseedEmissionsGateTest is Test {
         assertEq(usageAccounting.buyerPointsByEpoch(4, buyer), 100);
     }
 
+    // ─── Pool power cap policy ──────────────────────────────────────────
+
+    struct PowerCapRun {
+        uint256 bigPoolPower;
+        uint256 bigPoolWeighted;
+        uint256 smallPoolWeighted;
+        uint256 sellerReward;
+        uint256 backerReward;
+        uint256 smallPoolReward;
+        uint256 stakerBudget;
+    }
+
+    /// @dev Two pools with the same usage. The big pool holds 300 ANTS from its seller plus
+    ///      `backerStake` from a backer, all locked 52 epochs; the small pool holds 100 ANTS for
+    ///      52 epochs. With `capStake` non-zero the real cap policy is installed.
+    function _powerCapRun(uint256 capStake, uint256 backerStake) internal returns (PowerCapRun memory run) {
+        _deployGate(4);
+        sellerPools = new AntseedSellerPools(address(token), address(gate), address(identityRegistry), address(sellerAgentLookup));
+        usageAccounting.setSellerPools(address(sellerPools));
+        sellerPoolsRewards = new AntseedSellerPoolsRewards(address(gate), address(sellerPools), address(usageAccounting));
+        sellerPools.setRewardStaker(address(sellerPoolsRewards), true);
+        _setSellerPoolsMinter(address(sellerPoolsRewards));
+        if (capStake != 0) usageAccounting.setPoolWeightPolicy(address(new AntseedPoolPowerCapPolicy(capStake)));
+
+        deal(address(token), seller, 300 ether);
+        uint256 sellerPosition = _stakeAgentPool(sellerPools, seller, 300 ether, 52);
+        deal(address(token), otherSeller, 100 ether);
+        uint256 smallPosition = _stakeAgentPool(sellerPools, otherSeller, 100 ether, 52);
+        uint256 backerPosition;
+        if (backerStake != 0) {
+            vm.startPrank(staker);
+            token.approve(address(sellerPools), backerStake);
+            backerPosition = sellerPools.stake(_agentId(seller), backerStake, 52);
+            vm.stopPrank();
+        }
+
+        _warpGateEpoch(5);
+        usageAccounting.accruePoints(keccak256("big"), buyer, seller, 1_000);
+        usageAccounting.accruePoints(keccak256("small"), address(0x21), otherSeller, 1_000);
+        run.bigPoolPower = sellerPools.poolWeightAtEpoch(_agentId(seller), 5);
+        run.bigPoolWeighted = usageAccounting.weightedPoolPointsByEpoch(5, _agentId(seller));
+        run.smallPoolWeighted = usageAccounting.weightedPoolPointsByEpoch(5, _agentId(otherSeller));
+        assertEq(usageAccounting.weightedBuyerPointsByEpoch(5, buyer), run.bigPoolWeighted, "buyer earns on counted power");
+
+        _warpGateEpoch(6);
+        run.stakerBudget = sellerPoolsRewards.stakerEpochBudget(5);
+        run.sellerReward = sellerPoolsRewards.pendingStakerReward(sellerPosition, 5);
+        if (backerPosition != 0) run.backerReward = sellerPoolsRewards.pendingStakerReward(backerPosition, 5);
+        run.smallPoolReward = sellerPoolsRewards.pendingStakerReward(smallPosition, 5);
+    }
+
+    function test_poolPowerCapCountsPowerUpToTheCap() public {
+        // Cap: 100 ANTS at the longest lock = 10,400 ANTS-epochs. Big pool: 300 x 52 = 15,600.
+        PowerCapRun memory run = _powerCapRun(100 ether, 0);
+        assertEq(run.bigPoolPower, 300 ether * 52);
+        assertEq(run.bigPoolWeighted, 1_000 * 100 ether * 104);
+        // The small pool is under the cap and keeps its full power.
+        assertEq(run.smallPoolWeighted, 1_000 * 100 ether * 52);
+        // Same usage: the big pool now gets 2/3 of the staker budget instead of 3/4.
+        assertApproxEqAbs(run.sellerReward, (run.stakerBudget * 2) / 3, 2);
+        assertApproxEqAbs(run.smallPoolReward, run.stakerBudget / 3, 2);
+    }
+
+    function test_poolPowerCapUncappedMatchesLinearWeight() public {
+        PowerCapRun memory run = _powerCapRun(0, 0);
+        assertEq(run.bigPoolWeighted, 1_000 * 300 ether * 52);
+        assertApproxEqAbs(run.sellerReward, (run.stakerBudget * 3) / 4, 2);
+        assertApproxEqAbs(run.smallPoolReward, run.stakerBudget / 4, 2);
+    }
+
+    function test_poolPowerCapStakeAboveCapDilutesThePoolsStakers() public {
+        uint256 snapshot = vm.snapshotState();
+        PowerCapRun memory alone = _powerCapRun(100 ether, 0);
+        vm.revertToState(snapshot);
+        PowerCapRun memory backed = _powerCapRun(100 ether, 300 ether);
+
+        // The backer doubles the pool's raw power but its counted power is already at the cap,
+        // so the pool's reward and the other pool's reward do not move.
+        assertEq(backed.bigPoolPower, alone.bigPoolPower * 2);
+        assertEq(backed.bigPoolWeighted, alone.bigPoolWeighted);
+        assertEq(backed.smallPoolReward, alone.smallPoolReward);
+        assertApproxEqAbs(backed.sellerReward + backed.backerReward, alone.sellerReward, 2);
+        // The same reward is split by raw power: the seller's share halves.
+        assertApproxEqAbs(backed.sellerReward, alone.sellerReward / 2, 2);
+        assertApproxEqAbs(backed.backerReward, backed.sellerReward, 2);
+    }
+
+    function test_poolPowerCapStakeBelowCapStillRaisesThePool() public {
+        // Cap of 1,000 ANTS at the longest lock: neither pool is near it.
+        uint256 snapshot = vm.snapshotState();
+        PowerCapRun memory alone = _powerCapRun(1_000 ether, 0);
+        vm.revertToState(snapshot);
+        PowerCapRun memory backed = _powerCapRun(1_000 ether, 300 ether);
+
+        assertEq(backed.bigPoolWeighted, alone.bigPoolWeighted * 2);
+        assertGt(backed.sellerReward + backed.backerReward, alone.sellerReward);
+        assertLt(backed.smallPoolReward, alone.smallPoolReward);
+    }
 }
