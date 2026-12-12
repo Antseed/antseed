@@ -1,10 +1,9 @@
 // SPDX-License-Identifier: MIT
 pragma solidity ^0.8.24;
 
-/// @notice One verification method (KBF, captive base, established buyers, TEE attestation,
-///         billing...). It owns its own verdicts and tells `AntseedVerificationRegistry` what they
-///         mean for an agent's points, as one `Effect`. The verification registry clamps every effect
-///         to the module's guardrails.
+/// @notice One verification method (KBF, captive base, TEE attestation, billing...). It owns its own
+///         verdicts and tells `AntseedVerificationRegistry` what they mean for an agent's points, as
+///         one `Effect`. The verification registry clamps every effect to the module's guardrails.
 interface IVerificationModule {
     /// @param sellerCapBps Seller multiplier, 10,000 neutral, 0 zeroes the seller.
     /// @param buyerCapBps Buyer multiplier, 10,000 neutral, 0 zeroes the buyer.

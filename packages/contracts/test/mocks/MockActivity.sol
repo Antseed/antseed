@@ -15,6 +15,7 @@ contract MockActivityAccounting {
     mapping(address buyer => mapping(uint256 agentId => uint256 points)) private _buyerAgentTotal;
     mapping(address buyer => uint256 weighted) private _buyerWeightedTotal;
     mapping(address buyer => mapping(uint256 agentId => uint256 weighted)) private _buyerAgentWeightedTotal;
+    mapping(uint256 epoch => mapping(address buyer => uint256 points)) private _buyerEpoch;
     mapping(uint256 epoch => mapping(address buyer => mapping(uint256 agentId => uint256 points))) private
         _buyerAgentEpoch;
 
@@ -58,6 +59,8 @@ contract MockActivityAccounting {
     }
 
     function setBuyerEpochPoints(uint256 epoch, address buyer, uint256 agentId, uint256 points) external {
+        uint256 previous = _buyerAgentEpoch[epoch][buyer][agentId];
+        _buyerEpoch[epoch][buyer] = _buyerEpoch[epoch][buyer] - previous + points;
         _buyerAgentEpoch[epoch][buyer][agentId] = points;
     }
 
@@ -87,11 +90,22 @@ contract MockActivityAccounting {
         usage.weightedPoints = _buyerAgentWeightedTotal[buyer][agentId];
     }
 
+    function buyerEpochUsage(uint256 epoch, address buyer)
+        external
+        view
+        returns (IAntseedUsageAccounting.BuyerUsage memory usage)
+    {
+        if (reverts) revert("accounting down");
+        usage.points = _buyerEpoch[epoch][buyer];
+        usage.weightedPoints = usage.points;
+    }
+
     function buyerAgentEpochUsage(uint256 epoch, address buyer, uint256 agentId)
         external
         view
         returns (IAntseedUsageAccounting.BuyerUsage memory usage)
     {
+        if (reverts) revert("accounting down");
         usage.points = _buyerAgentEpoch[epoch][buyer][agentId];
         usage.weightedPoints = usage.points;
     }
@@ -122,27 +136,14 @@ contract MockActivitySellerPools {
         reverts = value;
     }
 
-    function poolActiveStakeAtEpoch(uint256 agentId, uint256 epoch) external view returns (uint256) {
+    function poolActiveStakeAtEpoch(uint256 agentId, uint256 epoch) public view returns (uint256) {
         if (reverts) revert("pools down");
         uint256 stake = _stake[agentId][epoch];
         return stake != 0 ? stake : _flatStake[agentId];
     }
-}
 
-/// @notice `AntseedDeposits.buyers` with a settable first-channel time.
-contract MockActivityDeposits {
-    mapping(address buyer => uint256 firstChannelAt) public firstChannelAt;
-
-    function setFirstChannelAt(address buyer, uint256 timestamp) external {
-        firstChannelAt[buyer] = timestamp;
-    }
-
-    function buyers(address buyer) external view returns (uint256, uint256, uint256, uint256, address, uint256) {
-        return (0, 0, 0, firstChannelAt[buyer], address(0), 0);
-    }
-
-    function uniqueSellersCharged(address) external pure returns (uint256) {
-        return 0;
+    function poolWeightAtEpoch(uint256 agentId, uint256 epoch) external view returns (uint256) {
+        return poolActiveStakeAtEpoch(agentId, epoch);
     }
 }
 

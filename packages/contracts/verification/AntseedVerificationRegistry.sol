@@ -498,9 +498,12 @@ contract AntseedVerificationRegistry is IAntseedVerificationRegistry, Ownable2St
         return e[0] >= BPS && e[1] >= BPS && e[2] == 0 && e[3] == 0 && e[4] & VerificationEffects.FLAG_FAULT == 0;
     }
 
+    /// @dev Enforces `buyer <= seller` so no combination of module guardrails or asymmetric penalty
+    ///      shares can inflate buyer points above seller points on a settlement.
     function _multipliers(Aggregate memory a) private pure returns (uint256 seller, uint256 buyer) {
         seller = (a.sellerCap * (BPS + a.sellerBonus)) / BPS;
         buyer = (a.buyerCap * (BPS + a.buyerBonus)) / BPS;
+        if (buyer > seller) buyer = seller;
     }
 
     function _clampCap(uint256 cap, uint256 minCap) private pure returns (uint256) {

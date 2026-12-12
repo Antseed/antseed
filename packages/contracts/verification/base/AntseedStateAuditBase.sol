@@ -1,7 +1,6 @@
 // SPDX-License-Identifier: MIT
 pragma solidity ^0.8.24;
 
-import { IAntseedDepositsView } from "../../interfaces/IAntseedDepositsView.sol";
 import { IAntseedSellerPools } from "../../interfaces/IAntseedSellerPools.sol";
 import { IAntseedUsageAccounting } from "../../interfaces/IAntseedUsageAccounting.sol";
 import { AntseedVerificationModuleBase } from "./AntseedVerificationModuleBase.sol";
@@ -12,14 +11,13 @@ import { AntseedVerificationModuleBase } from "./AntseedVerificationModuleBase.s
 ///
 ///         An audit is staged for (epoch, agent), fed with buyer chunks in strictly ascending buyer
 ///         order (so no buyer counts twice, across any number of chunks), then finalized by the
-///         concrete module. Each witnessed buyer comes with the other agents it claims to spend at,
-///         strictly ascending; only agents in good standing (`isInGoodStanding`)
-///         count. Points of buyers missing from the witness count as unmatched, so leaving buyers out
-///         can only lower the matched share. Every parameter change bumps `paramsVersion`; an audit
-///         staged under older parameters, or under another verification registry (whose standing it
-///         read), cannot finish. Buyer spend is compared in raw points, never stake-weighted ones:
-///         weighted points scale with each seller's pool, so a large pool could otherwise make a buyer
-///         look diversified (or captive) at will.
+///         concrete module. Each witnessed buyer comes with the other agents it spends at, strictly
+///         ascending. Points of buyers missing from the witness count as unmatched, so leaving buyers
+///         out can only lower the matched share. Every parameter change bumps `paramsVersion`; an
+///         audit staged under older parameters, or under another verification registry, cannot
+///         finish. Buyer spend is compared in unweighted recognized points, never stake-weighted
+///         ones: weighted points scale with each seller's pool, so a large pool could otherwise make
+///         a buyer look diversified (or captive) at will.
 abstract contract AntseedStateAuditBase is AntseedVerificationModuleBase {
     uint256 public constant MAX_CHUNK_BUYERS = 64;
     uint256 public constant MAX_OTHER_AGENTS = 8;
@@ -44,7 +42,6 @@ abstract contract AntseedStateAuditBase is AntseedVerificationModuleBase {
 
     IAntseedUsageAccounting public immutable usageAccounting;
     IAntseedSellerPools public immutable sellerPools;
-    IAntseedDepositsView public immutable deposits;
 
     // ── good standing (see `isInGoodStanding`) ──
     uint8 public standingLookbackEpochs = 4;
@@ -53,7 +50,7 @@ abstract contract AntseedStateAuditBase is AntseedVerificationModuleBase {
     uint256 public standingMinEpochPoints = 100e6;
 
     mapping(bytes32 subId => Submission submission) internal _submissions;
-    // Good-standing lookups cached per submission: 1 = good, 2 = not.
+    // Established-seller lookups cached per submission: 1 = established, 2 = not.
     mapping(bytes32 subId => mapping(uint256 agentId => uint8 standing)) private _standing;
     uint256 public submissionNonce;
     uint32 public paramsVersion;
@@ -81,16 +78,14 @@ abstract contract AntseedStateAuditBase is AntseedVerificationModuleBase {
         address verificationRegistry_,
         address usageAccounting_,
         address sellerPools_,
-        address deposits_,
         address initialOwner
     ) AntseedVerificationModuleBase(auditorRegistry_, verificationRegistry_, initialOwner) {
-        if (usageAccounting_.code.length == 0 || sellerPools_.code.length == 0 || deposits_.code.length == 0) {
+        if (usageAccounting_.code.length == 0 || sellerPools_.code.length == 0) {
             revert InvalidAddress();
         }
         _checkGate(usageAccounting_);
         usageAccounting = IAntseedUsageAccounting(usageAccounting_);
         sellerPools = IAntseedSellerPools(sellerPools_);
-        deposits = IAntseedDepositsView(deposits_);
     }
 
     // ═══════════════════════════════════════════════════════════════════
@@ -114,17 +109,14 @@ abstract contract AntseedStateAuditBase is AntseedVerificationModuleBase {
         emit StandingParamsSet(minStake, lookback, minActive, minEpochPoints);
     }
 
-    /// @notice Good standing in `epoch`: at least `minStandingStake` of active pool stake, at least
+    /// @notice Whether `agentId` met the frozen stake and activity floors at `epoch`: at least
+    ///         `minStandingStake` of active pool weight in `epoch` and at least
     ///         `standingMinActiveEpochs` epochs with `standingMinEpochPoints` in the last
-    ///         `standingLookbackEpochs` (this one included), and no module of the verification
-    ///         registry disqualifying the agent (`isDisqualifiedAt`).
-    function isInGoodStanding(uint256 epoch, uint256 agentId) public view returns (bool) {
+    ///         `standingLookbackEpochs` (this one included). Reverts if the pool lookup fails so
+    ///         unreadable state is never treated as proof of bad standing.
+    function isEstablishedSeller(uint256 epoch, uint256 agentId) public view returns (bool) {
         if (agentId == 0) return false;
-        try sellerPools.poolActiveStakeAtEpoch(agentId, epoch) returns (uint256 stake) {
-            if (stake < minStandingStake) return false;
-        } catch {
-            return false;
-        }
+        if (sellerPools.poolActiveStakeAtEpoch(agentId, epoch) < minStandingStake) return false;
         uint256 lookback = standingLookbackEpochs;
         uint256 first = epoch + 1 >= lookback ? epoch + 1 - lookback : 0;
         uint256 needed = standingMinActiveEpochs;
@@ -133,7 +125,13 @@ abstract contract AntseedStateAuditBase is AntseedVerificationModuleBase {
         for (uint256 e = first; e <= epoch && active < needed; ++e) {
             if (usageAccounting.agentEpochUsage(e, agentId).points >= minPoints) ++active;
         }
-        if (active < needed) return false;
+        return active >= needed;
+    }
+
+    /// @notice Good standing in `epoch`: `isEstablishedSeller(epoch, agentId)` and no module of the
+    ///         verification registry disqualifying the agent (`isDisqualifiedAt`).
+    function isInGoodStanding(uint256 epoch, uint256 agentId) public view returns (bool) {
+        if (!isEstablishedSeller(epoch, agentId)) return false;
         return !verificationRegistry.isDisqualifiedAt(epoch, agentId);
     }
 
@@ -143,8 +141,52 @@ abstract contract AntseedStateAuditBase is AntseedVerificationModuleBase {
 
     /// @notice Opens an audit of `agentId` for the finished `epoch`.
     function stageAudit(uint256 epoch, uint256 agentId) external returns (bytes32 subId) {
+        return _stageAudit(epoch, agentId);
+    }
+
+    /// @notice Adds buyers to an open audit. `otherAgents[i]` lists, strictly ascending, the other
+    ///         agents `buyers[i]` spends at.
+    function addWitnessChunk(bytes32 subId, address[] calldata buyers, uint256[][] calldata otherAgents) external {
+        _addWitnessChunk(subId, buyers, otherAgents);
+    }
+
+    function submission(bytes32 subId) external view returns (Submission memory) {
+        return _submissions[subId];
+    }
+
+    // ═══════════════════════════════════════════════════════════════════
+    //                        HOOKS
+    // ═══════════════════════════════════════════════════════════════════
+
+    /// @dev Seller points an agent needs in the epoch before it can be audited.
+    function _minEpochPoints() internal view virtual returns (uint256);
+
+    /// @dev Maximum `otherAgents[i].length` accepted per buyer in a witness chunk.
+    function _maxOtherAgents() internal view virtual returns (uint256) {
+        return MAX_OTHER_AGENTS;
+    }
+
+    /// @dev Optional pre-staging check run after `epoch < currentEpoch()` and `agentId != 0`.
+    function _beforeStageAudit(uint256, uint256) internal view virtual { }
+
+    /// @dev Whether the module's rule matches `buyer` (whose `buyerPoints` in `sub.epoch` at
+    ///      `sub.agentId` were already read from `usageAccounting`).
+    function _scoreBuyer(
+        bytes32 subId,
+        Submission storage sub,
+        address buyer,
+        uint256 buyerPoints,
+        uint256[] calldata others
+    ) internal virtual returns (bool matched);
+
+    // ═══════════════════════════════════════════════════════════════════
+    //                        INTERNAL
+    // ═══════════════════════════════════════════════════════════════════
+
+    function _stageAudit(uint256 epoch, uint256 agentId) internal returns (bytes32 subId) {
         if (epoch >= currentEpoch()) revert EpochNotFinished();
         if (agentId == 0) revert UnknownAgent();
+        _beforeStageAudit(epoch, agentId);
         uint256 agentPoints = usageAccounting.agentEpochUsage(epoch, agentId).points;
         if (agentPoints == 0 || agentPoints < _minEpochPoints()) revert BelowMinEpochPoints();
 
@@ -165,16 +207,14 @@ abstract contract AntseedStateAuditBase is AntseedVerificationModuleBase {
         emit StateAuditStaged(subId, epoch, agentId, msg.sender);
     }
 
-    /// @notice Adds buyers to an open audit. `otherGoodAgents[i]` lists, strictly ascending, the
-    ///         other agents `buyers[i]` spends at.
-    function addWitnessChunk(bytes32 subId, address[] calldata buyers, uint256[][] calldata otherGoodAgents) external {
+    function _addWitnessChunk(bytes32 subId, address[] calldata buyers, uint256[][] calldata otherAgents) internal {
         Submission storage sub = _open(subId);
         uint256 count = buyers.length;
-        if (count == 0 || count > MAX_CHUNK_BUYERS || count != otherGoodAgents.length) revert LengthMismatch();
+        if (count == 0 || count > MAX_CHUNK_BUYERS || count != otherAgents.length) revert LengthMismatch();
 
         uint256 epoch = sub.epoch;
         uint256 agentId = sub.agentId;
-        uint256 epochStart = verificationRegistry.epochStartTime(epoch);
+        uint256 maxOthers = _maxOtherAgents();
         address last = sub.lastBuyer;
         uint256 matched;
         uint256 witnessed;
@@ -182,12 +222,11 @@ abstract contract AntseedStateAuditBase is AntseedVerificationModuleBase {
             address buyer = buyers[i];
             if (buyer <= last) revert BuyersNotAscending();
             last = buyer;
-            if (otherGoodAgents[i].length > MAX_OTHER_AGENTS) revert LengthMismatch();
+            if (otherAgents[i].length > maxOthers) revert LengthMismatch();
             uint256 buyerPoints = usageAccounting.buyerAgentEpochUsage(epoch, buyer, agentId).points;
             if (buyerPoints == 0) revert BuyerNotActive(buyer);
             witnessed += buyerPoints;
-            (,,, uint256 firstChannelAt,,) = deposits.buyers(buyer);
-            if (_scoreBuyer(subId, sub, buyer, firstChannelAt, epochStart, otherGoodAgents[i])) {
+            if (_scoreBuyer(subId, sub, buyer, buyerPoints, otherAgents[i])) {
                 matched += buyerPoints;
             }
         }
@@ -198,90 +237,25 @@ abstract contract AntseedStateAuditBase is AntseedVerificationModuleBase {
         emit WitnessChunkAdded(subId, count, last);
     }
 
-    function submission(bytes32 subId) external view returns (Submission memory) {
-        return _submissions[subId];
-    }
-
-    // ═══════════════════════════════════════════════════════════════════
-    //                        HOOKS
-    // ═══════════════════════════════════════════════════════════════════
-
-    /// @dev Seller points an agent needs in the epoch before it can be audited.
-    function _minEpochPoints() internal view virtual returns (uint256);
-
-    /// @dev Whether the module's rule matches `buyer`.
-    function _scoreBuyer(
-        bytes32 subId,
-        Submission storage sub,
-        address buyer,
-        uint256 firstChannelAt,
-        uint256 epochStart,
-        uint256[] calldata others
-    ) internal virtual returns (bool matched);
-
-    // ═══════════════════════════════════════════════════════════════════
-    //                        INTERNAL
-    // ═══════════════════════════════════════════════════════════════════
-
-    /// @dev Opens the stager's submission for finalization and returns its matched points.
-    function _finalize(bytes32 subId) internal returns (Submission storage sub, uint256 matched) {
+    /// @dev Opens the stager's submission and marks it finalized.
+    function _finalize(bytes32 subId) internal returns (Submission storage sub) {
         sub = _open(subId);
         sub.finalized = true;
-        uint256 points = sub.agentEpochPoints;
-        matched = sub.matchedEpochPoints > points ? points : sub.matchedEpochPoints;
     }
 
     function _bumpParams() internal {
         ++paramsVersion;
     }
 
-    /// @dev Whether agents other than `agentId` in good standing hold enough of `buyer`'s lifetime
-    ///      points: at least `minGood` of them, together `minExternalBps`, and the second largest
-    ///      alone `minSecondBps` when two or more are required.
-    function _spendsElsewhere(
-        bytes32 subId,
-        uint256 epoch,
-        uint256 agentId,
-        address buyer,
-        uint256[] calldata others,
-        uint256 minGood,
-        uint256 minExternalBps,
-        uint256 minSecondBps
-    ) internal returns (bool) {
-        uint256 total = usageAccounting.buyerUsageTotal(buyer).points;
-        uint256 previous;
-        uint256 good;
-        uint256 combined;
-        uint256 top1;
-        uint256 top2;
-        for (uint256 j; j < others.length; ++j) {
-            uint256 other = others[j];
-            if (other <= previous || other == agentId) revert OtherAgentsNotAscending();
-            previous = other;
-            if (!_goodStanding(subId, epoch, other)) continue;
-            uint256 spent = usageAccounting.buyerAgentUsageTotal(buyer, other).points;
-            if (spent == 0) continue;
-            ++good;
-            combined += spent;
-            if (spent > top1) {
-                top2 = top1;
-                top1 = spent;
-            } else if (spent > top2) {
-                top2 = spent;
-            }
-        }
-        if (total == 0 || good < minGood || good == 0) return false;
-        if (combined * BPS < minExternalBps * total) return false;
-        if (minGood >= 2 && top2 * BPS < minSecondBps * total) return false;
-        return true;
-    }
-
-    function _goodStanding(bytes32 subId, uint256 epoch, uint256 agentId) private returns (bool) {
+    /// @dev Cached `isEstablishedSeller(epoch, agentId)` lookup for one submission. Because epoch
+    ///      stake and past epoch usage are frozen once `epoch` finishes, the cache cannot go stale
+    ///      across chunks.
+    function _establishedSeller(bytes32 subId, uint256 epoch, uint256 agentId) internal returns (bool) {
         uint8 cached = _standing[subId][agentId];
         if (cached != 0) return cached == 1;
-        bool good = isInGoodStanding(epoch, agentId);
-        _standing[subId][agentId] = good ? 1 : 2;
-        return good;
+        bool established = isEstablishedSeller(epoch, agentId);
+        _standing[subId][agentId] = established ? 1 : 2;
+        return established;
     }
 
     /// @dev The stager's open submission, still under the current parameters and verification registry.

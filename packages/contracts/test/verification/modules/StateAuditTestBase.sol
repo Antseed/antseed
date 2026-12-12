@@ -2,7 +2,6 @@
 pragma solidity ^0.8.24;
 
 import { AntseedStateAuditBase } from "../../../verification/base/AntseedStateAuditBase.sol";
-import { MockActivityDeposits } from "../../mocks/MockActivity.sol";
 import { ActivityTestBase } from "./ActivityTestBase.sol";
 
 /// @notice Fixtures for state audits: three other agents in good standing, buyers that spend only
@@ -16,13 +15,11 @@ abstract contract StateAuditTestBase is ActivityTestBase {
     uint256 internal constant OTHER_C = 103;
 
     address internal operator = address(0x0FE8);
-    MockActivityDeposits internal deposits;
     uint256 private _buyerSeq;
 
     function _setUpStateAudits() internal {
         _deployStack();
         _enterEpoch(NOW_EPOCH, 1_000);
-        deposits = new MockActivityDeposits();
         _addAuditor(operator, registry.ROLE_STATE_WITNESS());
         pools.setFlatStake(OTHER_A, 25_000e18);
         pools.setFlatStake(OTHER_B, 25_000e18);
@@ -40,38 +37,29 @@ abstract contract StateAuditTestBase is ActivityTestBase {
     }
 
     /// @dev A buyer that spends only with `agentId`.
-    function _captiveBuyer(uint256 epoch, uint256 agentId, uint256 points, uint256 firstChannelAt)
-        internal
-        returns (address buyer)
-    {
+    function _captiveBuyer(uint256 epoch, uint256 agentId, uint256 points) internal returns (address buyer) {
         buyer = _nextBuyer();
         accounting.setBuyerEpochPoints(epoch, buyer, agentId, points);
         accounting.addBuyerWeighted(buyer, agentId, points);
-        deposits.setFirstChannelAt(buyer, firstChannelAt);
     }
 
-    /// @dev A buyer with `agentId` and the good-standing others A and B, at the given lifetime weights.
+    /// @dev A buyer with `agentId` and the established others A and B, at the given per-epoch points.
     function _diversifiedBuyer(
         uint256 epoch,
         uint256 agentId,
         uint256 points,
-        uint256 agentWeight,
-        uint256 weightA,
-        uint256 weightB,
-        uint256 firstChannelAt
+        uint256 agentEpochPts,
+        uint256 otherAPts,
+        uint256 otherBPts
     ) internal returns (address buyer) {
         buyer = _nextBuyer();
-        accounting.setBuyerEpochPoints(epoch, buyer, agentId, points);
-        accounting.addBuyerWeighted(buyer, agentId, agentWeight);
-        if (weightA != 0) accounting.addBuyerWeighted(buyer, OTHER_A, weightA);
-        if (weightB != 0) accounting.addBuyerWeighted(buyer, OTHER_B, weightB);
-        deposits.setFirstChannelAt(buyer, firstChannelAt);
-    }
-
-    function _othersAB() internal pure returns (uint256[] memory others) {
-        others = new uint256[](2);
-        others[0] = OTHER_A;
-        others[1] = OTHER_B;
+        uint256 atAgent = agentEpochPts != 0 ? agentEpochPts : points;
+        accounting.setBuyerEpochPoints(epoch, buyer, agentId, atAgent);
+        if (otherAPts != 0) accounting.setBuyerEpochPoints(epoch, buyer, OTHER_A, otherAPts);
+        if (otherBPts != 0) accounting.setBuyerEpochPoints(epoch, buyer, OTHER_B, otherBPts);
+        accounting.addBuyerWeighted(buyer, agentId, atAgent);
+        if (otherAPts != 0) accounting.addBuyerWeighted(buyer, OTHER_A, otherAPts);
+        if (otherBPts != 0) accounting.addBuyerWeighted(buyer, OTHER_B, otherBPts);
     }
 
     function _noOthers(uint256 count) internal pure returns (uint256[][] memory) {

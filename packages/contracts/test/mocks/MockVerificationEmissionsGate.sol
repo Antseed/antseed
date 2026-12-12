@@ -4,6 +4,7 @@ pragma solidity ^0.8.24;
 /// @notice Minimal emissions gate for verification reward tests: one controller budget per epoch.
 contract MockVerificationEmissionsGate {
     uint256 public currentEpoch;
+    uint256 public effectiveEpoch;
     uint256 public genesis;
     uint256 public epochDuration = 7 days;
     mapping(address controller => mapping(uint256 epoch => uint256 budget)) public controllerEpochBudget;

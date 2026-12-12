@@ -263,7 +263,7 @@ contract AntseedVerificationRegistryTest is ActivityTestBase {
         assertEq(b, RAW);
         (uint16 sellerBps, uint16 buyerBps, bool fault) = verificationRegistry.agentMultipliers(AGENT);
         assertEq(sellerBps, 5_000);
-        assertEq(buyerBps, 10_000);
+        assertEq(buyerBps, 5_000, "buyer multiplier never exceeds seller multiplier");
         assertTrue(fault);
     }
 
@@ -300,12 +300,19 @@ contract AntseedVerificationRegistryTest is ActivityTestBase {
     function test_capsMultiplyAndBonusesAdd() public {
         _mark(moduleA);
         _mark(moduleB);
+        moduleA.setLive(8_000, 7_000, 300, 0);
+        moduleB.setLive(5_000, 5_000, 400, 0);
+        (uint256 s, uint256 b) = _points();
+        // seller 8,000 * 5,000 = 4,000 bps, buyer 7,000 * 5,000 = 3,500 bps; both times 1.07.
+        assertEq(s, (RAW * 4_000 * 10_700) / BPS / BPS);
+        assertEq(b, (RAW * 3_500 * 10_700) / BPS / BPS);
+
+        // When buyer's product exceeds seller's, buyer clamps to seller.
         moduleA.setLive(8_000, 9_000, 300, 0);
         moduleB.setLive(5_000, 10_000, 400, 0);
-        (uint256 s, uint256 b) = _points();
-        // seller 8,000 * 5,000 = 4,000 bps, buyer 9,000; both times 1.07.
+        (s, b) = _points();
         assertEq(s, (RAW * 4_000 * 10_700) / BPS / BPS);
-        assertEq(b, (RAW * 9_000 * 10_700) / BPS / BPS);
+        assertEq(b, s, "buyer multiplier clamps to <= seller multiplier");
     }
 
     function test_totalBonusCapped() public {
@@ -327,7 +334,7 @@ contract AntseedVerificationRegistryTest is ActivityTestBase {
         moduleB.setLive(9_600, 10_000, 0, 1);
         (uint256 s, uint256 b) = _points();
         assertEq(s, (RAW * 9_600) / BPS);
-        assertEq(b, RAW);
+        assertEq(b, s, "fault suppresses bonuses and clamps buyer to <= seller");
     }
 
     function test_guardrailsClampARogueModule() public {
@@ -342,7 +349,7 @@ contract AntseedVerificationRegistryTest is ActivityTestBase {
         moduleA.setLive(0, 0, 50_000, 1);
         (uint256 s, uint256 b) = _points();
         assertEq(s, (RAW * 5_000 * 11_000) / BPS / BPS, "floor and bonus ceiling; its fault is ignored");
-        assertEq(b, (RAW * 7_000 * 11_000) / BPS / BPS, "the buyer cap has its own floor");
+        assertEq(b, s, "buyer multiplier is clamped to <= seller multiplier");
 
         moduleA.setLive(type(uint256).max, 10_001, 0, 0);
         (s, b) = _points();
@@ -368,7 +375,7 @@ contract AntseedVerificationRegistryTest is ActivityTestBase {
         verificationRegistry.setModule(0, address(moduleA), g);
         (s, b) = _points();
         assertEq(s, (RAW * 10_500) / BPS);
-        assertEq(b, (RAW * 11_000) / BPS);
+        assertEq(b, s, "buyer multiplier never exceeds seller multiplier");
     }
 
     function test_faultOnlyFromModulesAllowedToSetIt() public {
@@ -436,14 +443,14 @@ contract AntseedVerificationRegistryTest is ActivityTestBase {
 
     // ── buyer caps ───────────────────────────────────────────────────
 
-    /// @dev The buyer's multiplier is its own caps times its own bonuses: never blended with, raised
-    ///      to or lowered to the seller's.
+    /// @dev The buyer's multiplier may fall below the seller's, but is always clamped so it can
+    ///      never exceed the seller's (preserving `buyerPoints <= sellerPoints` for state audits).
     function test_buyerCapIndependentOfSellerCap() public {
         _mark(moduleA);
         moduleA.setLiveSplit(4_000, 10_000, 1_000, 2_000, 0);
         (uint256 s, uint256 b) = _points();
         assertEq(s, (RAW * 4_000 * 11_000) / BPS / BPS);
-        assertEq(b, (RAW * 12_000) / BPS);
+        assertEq(b, s, "buyer multiplier never exceeds seller multiplier");
 
         moduleA.setLiveSplit(10_000, 2_000, 0, 0, 1);
         (s, b) = _points();
@@ -755,11 +762,13 @@ contract AntseedVerificationRegistryTest is ActivityTestBase {
         }
         uint256 cap = want[4] == 1 ? 0 : maxTotal;
         uint256 sellerBps = (want[0] * (BPS + (want[2] < cap ? want[2] : cap))) / BPS;
-        uint256 buyerBps = (want[1] * (BPS + (want[3] < cap ? want[3] : cap))) / BPS;
+        uint256 rawBuyerBps = (want[1] * (BPS + (want[3] < cap ? want[3] : cap))) / BPS;
+        uint256 buyerBps = rawBuyerBps > sellerBps ? sellerBps : rawBuyerBps;
 
         (uint256 s, uint256 b) = pointsPolicy.points(bytes32(0), buyer, seller, raw, raw);
         assertEq(s, (raw * sellerBps) / BPS, "seller: caps times bonuses");
-        assertEq(b, (raw * buyerBps) / BPS, "buyer: its own caps times its own bonuses");
+        assertEq(b, (raw * buyerBps) / BPS, "buyer: clamped to <= seller");
+        assertLe(b, s, "buyer points never exceed seller points");
         assertLe(s, (raw * (BPS + maxTotal)) / BPS);
         assertLe(b, (raw * (BPS + maxTotal)) / BPS);
         if (raw == 0) assertEq(s + b, 0);

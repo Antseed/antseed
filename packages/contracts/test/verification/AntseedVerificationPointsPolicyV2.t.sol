@@ -77,7 +77,7 @@ contract AntseedVerificationPointsPolicyV2Test is ActivityTestBase {
         module.mark(verificationRegistry, AGENT);
         (uint256 s, uint256 b) = _points();
         assertEq(s, (RAW * 4_000 * 11_000) / BPS / BPS);
-        assertEq(b, (RAW * 9_000 * 12_000) / BPS / BPS);
+        assertEq(b, s, "buyer multiplier is clamped to <= seller multiplier");
         (s, b) = pointsPolicy.points(bytes32(0), buyer, seller, 3 * RAW, 0);
         assertEq(s, (3 * RAW * 4_400) / BPS);
         assertEq(b, 0);
