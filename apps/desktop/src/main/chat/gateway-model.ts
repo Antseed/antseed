@@ -53,6 +53,15 @@ export const CHAT_MAX_OUTPUT_TOKENS_CEILING = 32_000;
  */
 export const CHAT_DEFAULT_MAX_OUTPUT_TOKENS = 16_384;
 
+/**
+ * The reply limit asked of a route whose lowest announced limit is `limit`:
+ * at most the ceiling, and at most the default while a seller that announces
+ * none may answer it (Auto). The chat and the connected apps both ask this.
+ */
+export function cappedMaxOutputTokens(limit: number, quietSellerMayAnswer: boolean): number {
+  return Math.min(limit, quietSellerMayAnswer ? CHAT_DEFAULT_MAX_OUTPUT_TOKENS : CHAT_MAX_OUTPUT_TOKENS_CEILING);
+}
+
 type TokenLimits = Pick<ChatModel, 'contextWindow' | 'contextWindowBySeller' | 'maxOutputTokens' | 'maxOutputTokensBySeller' | 'outputLimitUnannounced'>;
 
 /**
@@ -77,7 +86,7 @@ export function chatTokenLimits(model: TokenLimits | null, modelId: string): { c
   const limit = announced ?? CHAT_DEFAULT_MAX_OUTPUT_TOKENS;
   // In Auto, a seller that announces none may answer, so it counts as the default.
   const quietSellerInAuto = !seller && model?.outputLimitUnannounced === true;
-  const maxTokens = Math.min(limit, quietSellerInAuto ? CHAT_DEFAULT_MAX_OUTPUT_TOKENS : CHAT_MAX_OUTPUT_TOKENS_CEILING);
+  const maxTokens = cappedMaxOutputTokens(limit, quietSellerInAuto);
   return contextWindow === undefined ? { maxTokens } : { contextWindow, maxTokens };
 }
 

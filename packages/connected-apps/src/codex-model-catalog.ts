@@ -4,13 +4,13 @@
  * installed on this machine, so the entries match its version. The config
  * writer decides when to reference, restore or drop it.
  */
-import { ANTSEED_MODEL_CONTEXT_WINDOW } from '@antseed/protocol/service-api';
 import { execFile } from 'node:child_process';
 import { readFileSync, unlinkSync } from 'node:fs';
 import path from 'node:path';
 import {
   CONNECTED_APP_DEFAULT_REASONING,
   CONNECTED_APP_REASONING_LEVELS,
+  modelContextWindow,
   sha256Hex,
   writeTextFile,
   type ConfigPatchModel,
@@ -56,8 +56,9 @@ function codexReasoningFields(model: ConfigPatchModel): JsonObject {
 }
 
 /**
- * The catalog for `models`. Entries take their instructions and limits from
- * the installed Codex's bundled models. Null when Codex can't be asked.
+ * The catalog for `models`. Entries take base instructions and truncation
+ * policy from the installed Codex's bundled model, and context windows from
+ * modelContextWindow. Returns null when Codex can't be asked.
  */
 export async function buildCodexModelCatalog(configPath: string, models: ReadonlyArray<ConfigPatchModel>): Promise<string | null> {
   try {
@@ -78,7 +79,7 @@ export async function buildCodexModelCatalog(configPath: string, models: Readonl
         supported_in_api: true,
         priority,
         support_verbosity: false,
-        context_window: ANTSEED_MODEL_CONTEXT_WINDOW,
+        context_window: modelContextWindow(model),
         truncation_policy: base['truncation_policy'],
         base_instructions: base['base_instructions'],
       })),

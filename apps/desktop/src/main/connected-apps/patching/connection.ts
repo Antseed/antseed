@@ -11,7 +11,7 @@
  */
 import { existsSync, readFileSync, rmSync } from 'node:fs';
 import { mkdir, writeFile } from 'node:fs/promises';
-import { finishConfigPatch, isConfigPatchConnected, removeConfigPatch, writeConfigPatch, type ConfigPatchDef } from '@antseed/connected-apps/config-patch';
+import { finishConfigPatch, isConfigPatchConnected, removeConfigPatch, writeConfigPatch, type ConfigPatchDef, type WrittenModels } from '@antseed/connected-apps/config-patch';
 import { RETIRED_APP_PROFILES } from '@antseed/connected-apps/defaults';
 import { readWslTargets } from '@antseed/connected-apps/wsl';
 import type { AppLaunchTarget } from '../launch-settings.js';
@@ -184,6 +184,15 @@ async function restartApps(profileNames: string[]): Promise<void> {
   }
 }
 
+/** A write with what the catalog that landed after it states of each model. */
+function withCatalog(written: WrittenModels, catalog: WrittenModels['capabilities']): WrittenModels {
+  const ids = new Set([...Object.keys(written.capabilities), ...Object.keys(catalog)]);
+  return {
+    ...written,
+    capabilities: Object.fromEntries([...ids].map((id) => [id, { ...written.capabilities[id], ...catalog[id] }])),
+  };
+}
+
 /** Patches one app; throws on failure. */
 async function patchApp(name: string, modelsFor: (endpoint: GatewayEndpoint) => Promise<AppModels>): Promise<void> {
   const profile = findConnectableProfile(name);
@@ -197,10 +206,16 @@ async function patchApp(name: string, modelsFor: (endpoint: GatewayEndpoint) => 
   // holds the gateway URL and key, and disconnect has to find it.
   const target = patchTarget(endpoint, models);
   const written = writeConfigPatch(profile.configPatch, target, connectedAppsWslTargetsPath());
-  configChanges.recordWrite(name, target, written);
   // Codex's model catalog runs Codex itself: awaited here, off the main
-  // thread, and dropped if quit starts before it lands.
-  await finishConfigPatch(profile.configPatch, target, { isCurrent: () => !shuttingDown });
+  // thread, and dropped if quit starts before it lands. What it states of
+  // each model's window is part of the write the restart check compares.
+  let catalog: WrittenModels['capabilities'] | undefined;
+  try {
+    catalog = await finishConfigPatch(profile.configPatch, target, { isCurrent: () => !shuttingDown });
+  } finally {
+    // Written either way: a catalog that failed to land leaves the config as written.
+    configChanges.recordWrite(name, target, catalog ? withCatalog(written, catalog) : written);
+  }
   log(`${profile.label}: connected to the gateway at ${endpoint.origin}`);
 }
 

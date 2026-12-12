@@ -1,4 +1,4 @@
-import { ANTSEED_MODEL_CONTEXT_WINDOW, ANTSEED_MODEL_MAX_OUTPUT_TOKENS } from '@antseed/protocol/service-api';
+import { ANTSEED_MODEL_MAX_OUTPUT_TOKENS } from '@antseed/protocol/service-api';
 import { execFileSync } from 'node:child_process';
 import { existsSync, mkdirSync, readdirSync, readFileSync, unlinkSync } from 'node:fs';
 import { homedir } from 'node:os';
@@ -20,6 +20,8 @@ import {
   backupConfigFile,
   expandTilde,
   forgetSelection,
+  modelContextWindow,
+  modelMaxOutputTokens,
   parseJsoncObject,
   pickModel,
   pickModels,
@@ -31,6 +33,10 @@ import {
   stripJsoncTrailingCommas,
   tryReadConfigPatchFile,
   writeJsonFile,
+  writtenModelCapabilities,
+  writtenModelCapabilityFields,
+  type ModelCapabilities,
+  type ModelCapabilityField,
   writePrivateFile,
   type ConfigPatchModel,
   type JsonObject,
@@ -54,6 +60,7 @@ import {
 
 export { ROUTED_MODEL_ALIAS, parseJsoncObject, stripJsoncComments, stripJsoncTrailingCommas };
 export type { ConfigPatchModel };
+export { writtenModelCapabilities, type ModelCapabilities, type ModelCapabilityField } from './config-patch-files.js';
 export { unescapeTomlBasicString } from './config-patch/codex.js';
 
 const ROUTED_MODEL_ALIAS_LABEL = 'Antseed Auto';
@@ -425,7 +432,41 @@ export type ConfigPatchTarget = {
 export type WrittenModels = {
   readonly modelIds: readonly string[];
   readonly defaulted: readonly string[];
+  /**
+   * The window, reply limit and image input the config states for each listed
+   * model, defaults applied: only the fields the app's config has. An app that
+   * keeps none of them (T3 Code, Claude Code) gets none, so a change to one
+   * changes nothing for it. Codex's come with its catalog (finishConfigPatch).
+   */
+  readonly capabilities: Readonly<Record<string, Partial<ModelCapabilities>>>;
 };
+
+/**
+ * The capability fields each format writes per listed model, so
+ * `WrittenModels.capabilities` states what the config states (the writers'
+ * tests check the two agree). Codex's window is in its catalog, which lands
+ * after the write: `finishConfigPatch` reports it.
+ */
+const WRITTEN_CAPABILITY_FIELDS: Partial<Record<NonNullable<ConfigPatchDef['format']>, readonly ModelCapabilityField[]>> = {
+  opencode: ['contextWindow', 'maxOutputTokens', 'images'],
+  droid: ['maxOutputTokens'],
+  pi: ['contextWindow', 'maxOutputTokens'],
+  crush: ['contextWindow', 'maxOutputTokens'],
+  goose: ['contextWindow'],
+  hermes: ['contextWindow'],
+  zed: ['contextWindow'],
+};
+
+/** The capabilities the config states for `modelIds`, given the fields its format writes. */
+function writtenCapabilities(t: ResolvedTarget, modelIds: readonly string[], fields: readonly ModelCapabilityField[]): Record<string, Partial<ModelCapabilities>> {
+  if (fields.length === 0) return {};
+  // A listed model wins over an unlisted one of the same id, as in the writers.
+  const byId = new Map([...t.unlistedModels, ...t.models].map((model) => [model.id, model]));
+  return Object.fromEntries(modelIds.flatMap((id) => {
+    const model = byId.get(id);
+    return model ? [[id, writtenModelCapabilityFields(model, fields)]] : [];
+  }));
+}
 
 /** A ConfigPatchTarget (or legacy buyer port) normalized for the writers. */
 export type ResolvedTarget = {
@@ -554,9 +595,12 @@ export function writeConfigPatch(patch: ConfigPatchDef, target: ConfigPatchTarge
   };
   writeConfigPatchFor(patch, t, wslTargetsFile);
   // A writer that doesn't pick (it lists the target's models and selects none) writes the target's list.
+  const written = [...(picked ? modelIds : t.modelIds)].sort();
   return {
-    modelIds: [...(picked ? modelIds : t.modelIds)].sort(),
+    modelIds: written,
     defaulted: [...defaulted].sort(),
+    // The numeric buyer port writes its fixed alias with the defaults, whatever is announced.
+    capabilities: t.legacy ? {} : writtenCapabilities(t, written, WRITTEN_CAPABILITY_FIELDS[patch.format ?? 'opencode'] ?? []),
   };
 }
 
@@ -820,13 +864,17 @@ function applyOpencodeProviderToFile(filePath: string, patch: OpencodeConfigPatc
       apiKey: t.apiKey,
     },
     models: t.modelsLoaded
-      ? Object.fromEntries(pick.models.map((model) => [model.id, {
-        name: modelLabel(model),
-        attachment: true,
-        modalities: { input: ['text', 'image'], output: ['text'] },
-        ...(model.reasoning ? { reasoning: true } : {}),
-        limit: { context: ANTSEED_MODEL_CONTEXT_WINDOW, output: ANTSEED_MODEL_MAX_OUTPUT_TOKENS },
-      }]))
+      ? Object.fromEntries(pick.models.map((model) => {
+        // OpenCode reads image input from both fields: one value keeps them in step.
+        const { contextWindow, maxOutputTokens, images: attachment } = writtenModelCapabilities(model);
+        return [model.id, {
+          name: modelLabel(model),
+          attachment,
+          modalities: { input: attachment ? ['text', 'image'] : ['text'], output: ['text'] },
+          ...(model.reasoning ? { reasoning: true } : {}),
+          limit: { context: contextWindow, output: maxOutputTokens },
+        }];
+      }))
       : asObject(asObject(providers[patch.providerKey])['models']),
   };
   config['provider'] = providers;
@@ -1096,6 +1144,7 @@ function applyDroidModelToFile(filePath: string, patch: DroidConfigPatchDef, bas
       id: droidGatewayModelId(model, index),
       displayName: modelLabel(model),
       ...commonFields,
+      maxOutputTokens: modelMaxOutputTokens(model),
       // Droid has no per-model list of levels: it offers off/low/medium/high
       // for a model that names a default effort, starting at that one.
       ...(model.reasoning ? { reasoningEffort: DROID_DEFAULT_REASONING } : {}),
@@ -1291,14 +1340,16 @@ function applyCodexConfigPatch(patch: CodexConfigPatchDef, t: ResolvedTarget, ws
  * built and checked by the Codex on this machine. It lands only while the
  * config is still the one `writeConfigPatch` wrote and `isCurrent()` holds, so
  * a newer patch or a disconnect in the meantime wins. A no-op for other formats.
+ * Returns the capabilities the catalog gives Codex (each model's window) when
+ * Codex now reads them from it, for the write's `WrittenModels.capabilities`.
  */
 export async function finishConfigPatch(
   patch: ConfigPatchDef,
   target: ConfigPatchTarget | number,
   options: { isCurrent?: () => boolean } = {},
-): Promise<void> {
-  if (patch.format !== 'codex') return;
-  await finishCodexConfigPatch(patch, resolveTarget(target), options);
+): Promise<WrittenModels['capabilities'] | undefined> {
+  if (patch.format !== 'codex') return undefined;
+  return finishCodexConfigPatch(patch, resolveTarget(target), options);
 }
 
 function removeCodexConfigPatch(patch: CodexConfigPatchDef, wslTargetsFile?: string): boolean {
@@ -1349,8 +1400,8 @@ function applyPiProviderToFiles(modelsPath: string, settingsPath: string, patch:
         id: model.id,
         name: modelLabel(model),
         ...(model.reasoning ? { reasoning: true } : {}),
-        contextWindow: ANTSEED_MODEL_CONTEXT_WINDOW,
-        maxTokens: ANTSEED_MODEL_MAX_OUTPUT_TOKENS,
+        contextWindow: modelContextWindow(model),
+        maxTokens: modelMaxOutputTokens(model),
       }))
       : savedList(asObject(providers[patch.providerKey])['models']),
   };
@@ -1462,8 +1513,8 @@ function applyCrushProviderToFile(filePath: string, patch: CrushConfigPatchDef, 
       ? pick.models.map((model) => ({
         id: model.id,
         name: modelLabel(model),
-        context_window: ANTSEED_MODEL_CONTEXT_WINDOW,
-        default_max_tokens: ANTSEED_MODEL_MAX_OUTPUT_TOKENS,
+        context_window: modelContextWindow(model),
+        default_max_tokens: modelMaxOutputTokens(model),
         ...(model.reasoning
           ? { can_reason: true, reasoning_levels: [...CONNECTED_APP_REASONING_LEVELS], default_reasoning_effort: CONNECTED_APP_DEFAULT_REASONING }
           : {}),
@@ -1581,7 +1632,7 @@ function applyHermesConfigPatch(patch: HermesConfigPatchDef, t: ResolvedTarget):
   const providerDefault = selected ?? (t.modelsLoaded ? undefined : saved['default_model']);
   const models = t.modelsLoaded
     ? Object.fromEntries(pick.models.map((model) => [model.id, {
-      context_length: ANTSEED_MODEL_CONTEXT_WINDOW,
+      context_length: modelContextWindow(model),
     }]))
     : asObject(saved['models']);
   document.setIn(['providers', patch.providerKey], {
@@ -1686,7 +1737,7 @@ function applyZedConfigPatch(patch: ZedConfigPatchDef, t: ResolvedTarget): void 
     api_url: t.baseUrl(patch.baseURL),
     available_models: t.modelsLoaded
       ? pick.models.map((model) => (
-        { name: model.id, display_name: modelLabel(model), max_tokens: ANTSEED_MODEL_CONTEXT_WINDOW }
+        { name: model.id, display_name: modelLabel(model), max_tokens: modelContextWindow(model) }
       ))
       : savedList(asObject(compatible[patch.providerName])['available_models']),
   };

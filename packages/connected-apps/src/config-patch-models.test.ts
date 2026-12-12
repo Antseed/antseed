@@ -12,7 +12,7 @@ import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { parse, parseDocument } from 'yaml';
 
-import { finishConfigPatch, removeConfigPatch, writeConfigPatch, type ConfigPatchDef, type ConfigPatchModel, type ConfigPatchTarget } from './config-patch.js';
+import { finishConfigPatch, removeConfigPatch, writeConfigPatch, type ConfigPatchDef, type ConfigPatchModel, type ConfigPatchTarget, type WrittenModels } from './config-patch.js';
 
 const KEY = 'antseed_test_0123456789';
 const A = { id: 'model-a', label: 'Model A' };
@@ -35,16 +35,49 @@ async function withDir(fn: (dir: string) => Promise<void>): Promise<void> {
 const readJson = async (file: string): Promise<Record<string, any>> => JSON.parse(await readFile(file, 'utf8'));
 const readYaml = async (file: string): Promise<Record<string, any>> => (parse(await readFile(file, 'utf8')) ?? {}) as Record<string, any>;
 
+/** What a config says about a model's limits and image input; each app keeps only some of these. */
+type Caps = { context?: number; output?: number; images?: boolean };
+
 /** One writer: its patch, and how to read (and, as the user would in the app, change) its list and selection. */
 type Writer = {
   name: string;
   patch: (dir: string) => ConfigPatchDef;
   /** The model ids the config lists; null for a tool that keeps no list. */
   listed: (dir: string) => Promise<string[] | null>;
+  /** Each listed model's capabilities as the config writes them, read from the same list as `listed`. */
+  caps?: (dir: string) => Promise<Array<[string, Caps]>>;
   /** Every selection the config holds (Crush has two). */
   selected: (dir: string) => Promise<unknown[]>;
   select: (dir: string, id: string) => Promise<void>;
 };
+
+/** A listing writer's models in config order, as [id, entry] pairs: one traversal for `listed` and `caps`. */
+type ModelReader<T> = (dir: string) => Promise<Array<[string, T]>>;
+const ids = <T>(read: ModelReader<T>) => async (dir: string): Promise<string[]> => (await read(dir)).map(([id]) => id);
+const capsOf = <T>(read: ModelReader<T>, project: (model: T, id: string) => Caps) =>
+  async (dir: string): Promise<Array<[string, Caps]>> => (await read(dir)).map(([id, model]) => [id, project(model, id)]);
+
+type OpencodeModel = { attachment: boolean; modalities: { input: string[] }; limit: { context: number; output: number } };
+const readOpencodeModels: ModelReader<OpencodeModel> = async (dir) =>
+  Object.entries((await readJson(path.join(dir, 'opencode.json')))['provider']['antseed']['models'] as Record<string, OpencodeModel>);
+type DroidModel = { model: string; maxOutputTokens: number };
+const readDroidModels: ModelReader<DroidModel> = async (dir) =>
+  (((await readJson(path.join(dir, 'droid.json')))['customModels'] ?? []) as DroidModel[]).map((entry) => [entry.model, entry]);
+type PiModel = { id: string; contextWindow: number; maxTokens: number };
+const readPiModels: ModelReader<PiModel> = async (dir) =>
+  ((await readJson(path.join(dir, 'models.json')))['providers']['antseed']['models'] as PiModel[]).map((model) => [model.id, model]);
+type CrushModel = { id: string; context_window: number; default_max_tokens: number };
+const readCrushModels: ModelReader<CrushModel> = async (dir) =>
+  ((await readJson(path.join(dir, 'crush.json')))['providers']['antseed']['models'] as CrushModel[]).map((model) => [model.id, model]);
+type GooseModel = { name: string; context_limit: number };
+const readGooseModels: ModelReader<GooseModel> = async (dir) =>
+  ((await readJson(path.join(dir, 'custom_providers', 'custom_antseed.json')))['models'] as GooseModel[]).map((model) => [model.name, model]);
+type HermesModel = { context_length: number };
+const readHermesModels: ModelReader<HermesModel> = async (dir) =>
+  Object.entries((await readYaml(path.join(dir, 'hermes.yaml')))['providers']['antseed']['models'] as Record<string, HermesModel>);
+type ZedModel = { name: string; max_tokens: number };
+const readZedModels: ModelReader<ZedModel> = async (dir) =>
+  ((await readJson(path.join(dir, 'zed.json')))['language_models']['openai_compatible']['Antseed']['available_models'] as ZedModel[]).map((model) => [model.name, model]);
 
 async function editJson(file: string, edit: (config: Record<string, any>) => void): Promise<void> {
   const config = await readJson(file);
@@ -56,14 +89,20 @@ const WRITERS: Writer[] = [
   {
     name: 'OpenCode',
     patch: (dir) => ({ configPath: path.join(dir, 'opencode.json'), providerKey: 'antseed', npm: '@ai-sdk/openai-compatible', providerName: 'Antseed', baseURL: 'http://localhost:{buyerPort}/v1' }),
-    listed: async (dir) => Object.keys((await readJson(path.join(dir, 'opencode.json')))['provider']['antseed']['models']),
+    listed: ids(readOpencodeModels),
+    caps: capsOf(readOpencodeModels, (model, id) => {
+      // OpenCode decides on attachments from both fields; they must agree.
+      assert.equal(model.attachment, model.modalities.input.includes('image'), id);
+      return { context: model.limit.context, output: model.limit.output, images: model.attachment };
+    }),
     selected: async (dir) => [(await readJson(path.join(dir, 'opencode.json')))['model']?.replace(/^antseed\//, '')],
     select: (dir, id) => editJson(path.join(dir, 'opencode.json'), (config) => { config['model'] = `antseed/${id}`; }),
   },
   {
     name: 'Droid',
     patch: (dir) => ({ format: 'droid', configPath: path.join(dir, 'droid.json'), providerKey: 'antseed', providerName: 'Antseed Auto', baseURL: 'http://localhost:{buyerPort}/v1', originator: 'droid' }),
-    listed: async (dir) => ((await readJson(path.join(dir, 'droid.json')))['customModels'] ?? []).map((entry: { model: string }) => entry.model),
+    listed: ids(readDroidModels),
+    caps: capsOf(readDroidModels, (entry) => ({ output: entry.maxOutputTokens })),
     selected: async (dir) => {
       const config = await readJson(path.join(dir, 'droid.json'));
       const id = config['sessionDefaultSettings']?.['model'];
@@ -77,14 +116,16 @@ const WRITERS: Writer[] = [
   {
     name: 'pi',
     patch: (dir) => ({ format: 'pi', configPath: path.join(dir, 'models.json'), settingsPath: path.join(dir, 'settings.json'), providerKey: 'antseed', baseURL: 'http://localhost:{buyerPort}/v1', api: 'openai-completions' }),
-    listed: async (dir) => (await readJson(path.join(dir, 'models.json')))['providers']['antseed']['models'].map((model: { id: string }) => model.id),
+    listed: ids(readPiModels),
+    caps: capsOf(readPiModels, (model) => ({ context: model.contextWindow, output: model.maxTokens })),
     selected: async (dir) => [(await readJson(path.join(dir, 'settings.json')))['defaultModel']],
     select: (dir, id) => editJson(path.join(dir, 'settings.json'), (settings) => { settings['defaultModel'] = id; }),
   },
   {
     name: 'Crush',
     patch: (dir) => ({ format: 'crush', configPath: path.join(dir, 'crush.json'), providerKey: 'antseed', providerName: 'Antseed', baseURL: 'http://localhost:{buyerPort}/v1' }),
-    listed: async (dir) => (await readJson(path.join(dir, 'crush.json')))['providers']['antseed']['models'].map((model: { id: string }) => model.id),
+    listed: ids(readCrushModels),
+    caps: capsOf(readCrushModels, (model) => ({ context: model.context_window, output: model.default_max_tokens })),
     selected: async (dir) => {
       const models = (await readJson(path.join(dir, 'crush.json')))['models'];
       return [models['large']['model'], models['small']['model']];
@@ -97,7 +138,8 @@ const WRITERS: Writer[] = [
   {
     name: 'goose',
     patch: (dir) => ({ format: 'goose', configPath: path.join(dir, 'config.yaml'), providerKey: 'openai', baseURL: 'http://localhost:{buyerPort}' }),
-    listed: async (dir) => (await readJson(path.join(dir, 'custom_providers', 'custom_antseed.json')))['models'].map((model: { name: string }) => model.name),
+    listed: ids(readGooseModels),
+    caps: capsOf(readGooseModels, (model) => ({ context: model.context_limit })),
     selected: async (dir) => [(await readYaml(path.join(dir, 'config.yaml')))['GOOSE_MODEL']],
     select: async (dir, id) => {
       const file = path.join(dir, 'config.yaml');
@@ -107,7 +149,8 @@ const WRITERS: Writer[] = [
   {
     name: 'Hermes',
     patch: (dir) => ({ format: 'hermes', configPath: path.join(dir, 'hermes.yaml'), providerKey: 'antseed', baseURL: 'http://localhost:{buyerPort}/v1' }),
-    listed: async (dir) => Object.keys((await readYaml(path.join(dir, 'hermes.yaml')))['providers']['antseed']['models']),
+    listed: ids(readHermesModels),
+    caps: capsOf(readHermesModels, (model) => ({ context: model.context_length })),
     selected: async (dir) => {
       const config = await readYaml(path.join(dir, 'hermes.yaml'));
       return [config['model']['default'], config['providers']['antseed']['default_model']];
@@ -122,7 +165,8 @@ const WRITERS: Writer[] = [
   {
     name: 'Zed',
     patch: (dir) => ({ format: 'zed', configPath: path.join(dir, 'zed.json'), providerKey: 'antseed', providerName: 'Antseed', baseURL: 'http://localhost:{buyerPort}/v1' }),
-    listed: async (dir) => (await readJson(path.join(dir, 'zed.json')))['language_models']['openai_compatible']['Antseed']['available_models'].map((model: { name: string }) => model.name),
+    listed: ids(readZedModels),
+    caps: capsOf(readZedModels, (model) => ({ context: model.max_tokens })),
     selected: async (dir) => [(await readJson(path.join(dir, 'zed.json')))['agent']['default_model']['model']],
     select: (dir, id) => editJson(path.join(dir, 'zed.json'), (config) => { config['agent']['default_model']['model'] = id; }),
   },
@@ -216,16 +260,21 @@ for (const writer of WRITERS) {
   test(`${writer.name}: a write reports the models the config got, not the target's`, async () => {
     await withDir(async (dir) => {
       const patch = writer.patch(dir);
+      // The models and the default; the capabilities have their own test.
+      const writeModels = (t: ConfigPatchTarget) => {
+        const { modelIds, defaulted } = writeConfigPatch(patch, t);
+        return { modelIds, defaulted };
+      };
       // A first write selects the default: the tool had none.
-      assert.deepEqual(writeConfigPatch(patch, target([A, B], { unlistedModels: [C] })), { modelIds: [A.id, B.id], defaulted: [A.id] });
+      assert.deepEqual(writeModels(target([A, B], { unlistedModels: [C] })), { modelIds: [A.id, B.id], defaulted: [A.id] });
       // On a listed model: unlisted ones and the default don't reach the config.
       await writer.select(dir, B.id);
-      assert.deepEqual(writeConfigPatch(patch, target([A, B], { unlistedModels: [C], defaultModel: A.id })), { modelIds: [A.id, B.id], defaulted: [] });
+      assert.deepEqual(writeModels(target([A, B], { unlistedModels: [C], defaultModel: A.id })), { modelIds: [A.id, B.id], defaulted: [] });
       // On an unlisted model: it is listed, and only it.
       writeConfigPatch(patch, target([A, B, C]));
       await writer.select(dir, C.id);
       const extra = { id: 'model-d', label: 'Model D' };
-      assert.deepEqual(writeConfigPatch(patch, target([A, B], { unlistedModels: [C, extra] })), { modelIds: [A.id, B.id, C.id], defaulted: [] });
+      assert.deepEqual(writeModels(target([A, B], { unlistedModels: [C, extra] })), { modelIds: [A.id, B.id, C.id], defaulted: [] });
       removeConfigPatch(patch);
     });
   });
@@ -306,13 +355,35 @@ test('Droid: a gateway serving no text models removes our entries and gives the 
   });
 });
 
-test('Codex: the catalog lists a model the user is on that the gateway serves unlisted, and goes with the text models', { skip: process.platform === 'win32' }, async () => {
+type CodexHarness = {
+  configPath: string;
+  catalogPath: string;
+  patch: ConfigPatchDef;
+  /** A patch as the desktop runs it: the config write, then the catalog. Returns what each reported. */
+  apply: (t: ConfigPatchTarget) => Promise<{ written: WrittenModels; catalog: WrittenModels['capabilities'] | undefined }>;
+  /** From now on Codex accepts (true) or rejects the catalogs it is asked to check. */
+  acceptCatalogs: (accept: boolean) => Promise<void>;
+  /** The top-level `model_context_window` as written, or undefined when the config has none. */
+  contextWindow: () => Promise<string | undefined>;
+  /** Each catalog model's window by slug. */
+  catalogWindows: () => Promise<Record<string, number>>;
+};
+
+/**
+ * A Codex install for one test: a stub `codex` on PATH that answers the
+ * catalog's bundled-model query (`validate: false` makes it reject the
+ * catalog), and the config's paths.
+ */
+async function withCodexPatch(fn: (codex: CodexHarness) => Promise<void>, { validate = true }: { validate?: boolean } = {}): Promise<void> {
   await withDir(async (dir) => {
     const bin = path.join(dir, 'bin');
     await mkdir(bin);
+    const verdict = path.join(dir, 'validate-exit');
+    const acceptCatalogs = (accept: boolean) => writeFile(verdict, accept ? '0' : '1', 'utf8');
+    await acceptCatalogs(validate);
     await writeFile(path.join(bin, 'codex'), `#!/bin/sh
 if [ "$3" = "--bundled" ]; then echo '{"models":[{"base_instructions":"be good","truncation_policy":{"mode":"tokens","limit":1}}]}'; exit 0; fi
-exit 0
+exit $(cat '${verdict}')
 `, { mode: 0o755 });
     const originalPath = process.env['PATH'];
     process.env['PATH'] = `${bin}${path.delimiter}${originalPath}`;
@@ -320,26 +391,167 @@ exit 0
       const configPath = path.join(dir, 'config.toml');
       const catalogPath = path.join(dir, 'antseed-models.json');
       const patch: ConfigPatchDef = { format: 'codex', configPath, providerKey: 'antseed', providerName: 'Antseed', baseURL: 'http://localhost:{buyerPort}/v1' };
-      const apply = async (t: ConfigPatchTarget) => {
-        writeConfigPatch(patch, t);
-        await finishConfigPatch(patch, t);
-      };
-      await apply(target([A, B, C]));
-      await writeFile(configPath, (await readFile(configPath, 'utf8')).replace(/^model = ".*"$/m, `model = "${C.id}"`), 'utf8');
-      await apply(target([A, B], { unlistedModels: [C] }));
-      const slugs = async () => (await readJson(catalogPath))['models'].map((model: { slug: string }) => model.slug);
-      assert.deepEqual(await slugs(), [A.id, B.id, C.id]);
-
-      // Unread: the catalog stays as it was.
-      await apply({ ...target([]), modelsLoaded: false });
-      assert.deepEqual(await slugs(), [A.id, B.id, C.id]);
-      // No text models at all: no catalog naming models the gateway doesn't serve.
-      await apply(target([]));
-      assert.equal(existsSync(catalogPath), false);
-      assert.ok(!(await readFile(configPath, 'utf8')).includes('model_catalog_json'));
-      removeConfigPatch(patch);
+      await fn({
+        configPath,
+        catalogPath,
+        patch,
+        apply: async (t) => {
+          const written = writeConfigPatch(patch, t);
+          return { written, catalog: await finishConfigPatch(patch, t) };
+        },
+        acceptCatalogs,
+        contextWindow: async () => /^model_context_window = (\S+)$/m.exec(await readFile(configPath, 'utf8'))?.[1],
+        catalogWindows: async () => Object.fromEntries((await readJson(catalogPath))['models']
+          .map((model: { slug: string; context_window: number }) => [model.slug, model.context_window])),
+      });
     } finally {
       process.env['PATH'] = originalPath;
     }
+  });
+}
+
+test('Codex: the catalog lists a model the user is on that the gateway serves unlisted, and goes with the text models', { skip: process.platform === 'win32' }, async () => {
+  await withCodexPatch(async ({ configPath, catalogPath, patch, apply }) => {
+    await apply(target([A, B, C]));
+    await writeFile(configPath, (await readFile(configPath, 'utf8')).replace(/^model = ".*"$/m, `model = "${C.id}"`), 'utf8');
+    await apply(target([A, B], { unlistedModels: [C] }));
+    const slugs = async () => (await readJson(catalogPath))['models'].map((model: { slug: string }) => model.slug);
+    assert.deepEqual(await slugs(), [A.id, B.id, C.id]);
+
+    // Unread: the catalog stays as it was.
+    await apply({ ...target([]), modelsLoaded: false });
+    assert.deepEqual(await slugs(), [A.id, B.id, C.id]);
+    // No text models at all: no catalog naming models the gateway doesn't serve.
+    await apply(target([]));
+    assert.equal(existsSync(catalogPath), false);
+    assert.ok(!(await readFile(configPath, 'utf8')).includes('model_catalog_json'));
+    removeConfigPatch(patch);
+  });
+});
+
+// What the gateway reports per model reaches each app's config: a small
+// text-only model must not be listed with the default window or image input.
+const SMALL: ConfigPatchModel = { id: 'small-7b', label: 'Small 7B', contextWindow: 32_768, maxOutputTokens: 4_096, images: false };
+const ROOMY: ConfigPatchModel = { id: 'roomy', label: 'Roomy', contextWindow: 200_000, maxOutputTokens: 64_000, images: true };
+// A reply limit as large as the window leaves the prompt no room: half the window.
+const TIGHT: ConfigPatchModel = { id: 'tight', label: 'Tight', contextWindow: 8_192, maxOutputTokens: 8_192, images: false };
+// A caller that reports no capabilities gets what every model got before.
+const PLAIN: ConfigPatchModel = { id: 'plain', label: 'Plain' };
+
+const EXPECTED_CAPS: Record<string, Required<Caps>> = {
+  [SMALL.id]: { context: 32_768, output: 4_096, images: false },
+  [ROOMY.id]: { context: 200_000, output: 64_000, images: true },
+  [TIGHT.id]: { context: 8_192, output: 4_096, images: false },
+  [PLAIN.id]: { context: 280_000, output: 8_192, images: true },
+};
+
+for (const writer of WRITERS) {
+  const readCaps = writer.caps;
+  if (!readCaps) continue;
+  test(`${writer.name}: each model is listed with the window, reply limit and image input the gateway reports`, async () => {
+    await withDir(async (dir) => {
+      const reported = writeConfigPatch(writer.patch(dir), target([SMALL, ROOMY, TIGHT, PLAIN])).capabilities;
+      const caps = Object.fromEntries(await readCaps(dir));
+      for (const [id, expected] of Object.entries(EXPECTED_CAPS)) {
+        // Each app keeps only some of the fields; compare those it writes.
+        const written = caps[id];
+        assert.ok(written, `${writer.name} lists ${id}`);
+        for (const field of Object.keys(written) as Array<keyof Caps>) {
+          assert.equal(written[field], expected[field], `${writer.name} ${id} ${field}`);
+        }
+        // The write reports what the config states, and only that: the restart check compares it.
+        const stated = reported[id] ?? {};
+        assert.deepEqual(
+          { context: stated.contextWindow, output: stated.maxOutputTokens, images: stated.images },
+          { context: written.context, output: written.output, images: written.images },
+          `${writer.name} ${id} reported`,
+        );
+      }
+    });
+  });
+}
+
+for (const writer of WRITERS.filter((writer) => !writer.caps)) {
+  test(`${writer.name}: a config that states no window, reply limit or image input reports none`, async () => {
+    await withDir(async (dir) => {
+      assert.deepEqual(writeConfigPatch(writer.patch(dir), target([SMALL, ROOMY])).capabilities, {});
+    });
+  });
+}
+
+test('Codex: with the catalog in use each model gets its own window, and no top-level window overrides it', { skip: process.platform === 'win32' }, async () => {
+  await withCodexPatch(async ({ configPath, patch, apply, contextWindow, catalogWindows }) => {
+    const { written, catalog } = await apply(target([SMALL, ROOMY, PLAIN]));
+    assert.deepEqual(await catalogWindows(), { [SMALL.id]: 32_768, [ROOMY.id]: 200_000, [PLAIN.id]: 280_000 });
+    // The config itself states no window; the catalog that landed states each model's.
+    assert.deepEqual(written.capabilities, {});
+    assert.deepEqual(catalog, { [SMALL.id]: { contextWindow: 32_768 }, [ROOMY.id]: { contextWindow: 200_000 }, [PLAIN.id]: { contextWindow: 280_000 } });
+    // Codex applies a top-level window to whatever model the session is on,
+    // over the catalog's: with none, a switch to SMALL gets 32,768 and back to ROOMY 200,000.
+    assert.equal(await contextWindow(), undefined);
+    // The user moves to another model inside Codex: the next refresh adds no window back.
+    await writeFile(configPath, (await readFile(configPath, 'utf8')).replace(/^model = ".*"$/m, `model = "${SMALL.id}"`), 'utf8');
+    await apply(target([SMALL, ROOMY, PLAIN]));
+    assert.equal(await contextWindow(), undefined);
+    // Nor does a refresh that couldn't read the list: the catalog stays, so no fallback.
+    await apply({ ...target([]), modelsLoaded: false });
+    assert.equal(await contextWindow(), undefined);
+    assert.deepEqual(await catalogWindows(), { [SMALL.id]: 32_768, [ROOMY.id]: 200_000, [PLAIN.id]: 280_000 });
+    // No text models: the catalog goes, and the fallback comes back.
+    await apply(target([]));
+    assert.equal(await contextWindow(), '280000');
+    removeConfigPatch(patch);
+  });
+});
+
+test('Codex: a window the user had is theirs again on disconnect, and one they set while connected stays', { skip: process.platform === 'win32' }, async () => {
+  await withCodexPatch(async ({ configPath, patch, apply, contextWindow }) => {
+    await writeFile(configPath, 'model = "gpt-5"\nmodel_context_window = 128_000\n', 'utf8');
+    await apply(target([SMALL, ROOMY]));
+    assert.equal(await contextWindow(), undefined);
+    removeConfigPatch(patch);
+    assert.equal(await contextWindow(), '128_000');
+
+    // A window the user writes in while connected is theirs: a refresh doesn't drop it.
+    await apply(target([SMALL, ROOMY]));
+    await writeFile(configPath, (await readFile(configPath, 'utf8')).replace(/^(model_provider = .*)$/m, '$1\nmodel_context_window = 64000'), 'utf8');
+    await apply(target([SMALL, ROOMY]));
+    assert.equal(await contextWindow(), '64000');
+    removeConfigPatch(patch);
+  });
+});
+
+test('Codex: a catalog Codex rejects goes, and the fallback window comes back with it', { skip: process.platform === 'win32' }, async () => {
+  await withCodexPatch(async ({ catalogPath, patch, apply, contextWindow }) => {
+    const { catalog } = await apply(target([SMALL, ROOMY]));
+    assert.equal(existsSync(catalogPath), false);
+    assert.equal(await contextWindow(), '280000');
+    // No catalog in use: Codex reads no window of a model from it.
+    assert.equal(catalog, undefined);
+    removeConfigPatch(patch);
+  }, { validate: false });
+});
+
+test('Codex: a refreshed catalog Codex rejects leaves a window the user set while connected', { skip: process.platform === 'win32' }, async () => {
+  await withCodexPatch(async ({ configPath, catalogPath, patch, apply, acceptCatalogs, contextWindow }) => {
+    await apply(target([SMALL, ROOMY]));
+    await writeFile(configPath, (await readFile(configPath, 'utf8')).replace(/^(model_provider = .*)$/m, '$1\nmodel_context_window = 64000'), 'utf8');
+    await acceptCatalogs(false);
+    await apply(target([SMALL, ROOMY]));
+    assert.equal(existsSync(catalogPath), false);
+    assert.equal(await contextWindow(), '64000');
+    removeConfigPatch(patch);
+  });
+});
+
+test('Codex: the legacy buyer proxy gets no catalog and keeps the fallback window', { skip: process.platform === 'win32' }, async () => {
+  await withCodexPatch(async ({ catalogPath, patch, apply, contextWindow }) => {
+    await apply(target([SMALL, ROOMY]));
+    assert.equal(await contextWindow(), undefined);
+    writeConfigPatch(patch, 8377);
+    await finishConfigPatch(patch, 8377);
+    assert.equal(existsSync(catalogPath), false);
+    assert.equal(await contextWindow(), '280000');
+    removeConfigPatch(patch);
   });
 });

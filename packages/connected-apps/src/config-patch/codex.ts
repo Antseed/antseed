@@ -25,10 +25,12 @@ import {
   backupConfigFile,
   expandTilde,
   forgetSelection,
+  modelContextWindow,
   pickModel,
   readSelection,
   rememberSelection,
   writeTextFile,
+  type ModelCapabilities,
 } from '../config-patch-files.js';
 
 /**
@@ -113,20 +115,56 @@ function removeTomlTopLevelKey(lines: readonly string[], key: string): string[] 
   return [...lines.slice(0, index), ...lines.slice(index + 1)];
 }
 
+/** A top-level value as written, unquoted: TOML also allows forms like 128_000. */
+function readTomlTopLevelRaw(lines: readonly string[], key: string): string | undefined {
+  return /=\s*([^\s#]+)/.exec(lines[tomlTopLevelKeyIndex(lines, key)] ?? '')?.[1];
+}
+
+/**
+ * The window Antseed tells Codex while no catalog of ours lists each model's
+ * own. A top-level `model_context_window` overrides the catalog's per-model
+ * `context_window` for whatever model the session is on, so it is written only
+ * while Codex has no such catalog (the legacy proxy, a Codex inside WSL, one
+ * that rejected the catalog) and dropped once the catalog is in use.
+ */
+const FALLBACK_CONTEXT_WINDOW = String(ANTSEED_MODEL_CONTEXT_WINDOW);
+
+function withFallbackContextWindow(lines: readonly string[]): string[] {
+  return setTomlTopLevelValue(lines, 'model_context_window', FALLBACK_CONTEXT_WINDOW);
+}
+
+/**
+ * The fallback, unless a config already pointed at the gateway names a window:
+ * that one the user set while connected, and it stays.
+ */
+function withFallbackUnlessSet(lines: readonly string[]): string[] {
+  return readTomlTopLevelRaw(lines, 'model_context_window') === undefined ? withFallbackContextWindow(lines) : [...lines];
+}
+
+/** Drops only our fallback: a window the user set while connected stays. */
+function withoutFallbackContextWindow(lines: readonly string[]): string[] {
+  return readTomlTopLevelRaw(lines, 'model_context_window') === FALLBACK_CONTEXT_WINDOW
+    ? removeTomlTopLevelKey(lines, 'model_context_window')
+    : [...lines];
+}
+
+/** Whether the config points Codex at our catalog and that catalog is on disk. */
+function usesOwnCodexCatalog(filePath: string, lines: readonly string[]): boolean {
+  return readTomlTopLevelString(lines, 'model_catalog_json') === CODEX_MODEL_CATALOG_FILE && codexModelCatalogOwner(filePath) === 'ours';
+}
+
 export function applyCodexProviderToFile(filePath: string, patch: CodexConfigPatchDef, baseURL: string, t: ResolvedTarget): void {
   backupConfigFile(filePath);
   const raw = existsSync(filePath) ? readFileSync(filePath, 'utf8') : '';
   let lines = raw.length > 0 ? raw.split('\n') : [];
   // Only a model selected under our provider counts as the user's pick;
   // a model chosen for another provider is replaced along with the provider.
-  const ownedSelection = readTomlTopLevelString(lines, 'model_provider') === patch.providerKey
-    ? readTomlTopLevelString(lines, 'model')
-    : undefined;
+  const alreadyOurs = readTomlTopLevelString(lines, 'model_provider') === patch.providerKey;
+  const ownedSelection = alreadyOurs ? readTomlTopLevelString(lines, 'model') : undefined;
   const { selected } = pickModel(t, ownedSelection);
-  if (readTomlTopLevelString(lines, 'model_provider') !== patch.providerKey) {
+  if (!alreadyOurs) {
     const userCatalog = readTomlTopLevelString(lines, 'model_catalog_json');
-    // The value as written: TOML also allows forms like 128_000.
-    const contextWindow = /=\s*([^\s#]+)/.exec(lines[tomlTopLevelKeyIndex(lines, 'model_context_window')] ?? '')?.[1];
+    const contextWindow = readTomlTopLevelRaw(lines, 'model_context_window');
     rememberSelection(filePath, {
       ...Object.fromEntries(['model', 'model_provider'].flatMap((key) => {
         const value = readTomlTopLevelString(lines, key);
@@ -139,7 +177,16 @@ export function applyCodexProviderToFile(filePath: string, patch: CodexConfigPat
   lines = removeCodexProviderTable(lines, patch.providerKey).lines;
   lines = setTomlTopLevelString(lines, 'model_provider', patch.providerKey);
   if (selected) lines = setTomlTopLevelString(lines, 'model', selected);
-  lines = setTomlTopLevelValue(lines, 'model_context_window', String(ANTSEED_MODEL_CONTEXT_WINDOW));
+  // The legacy proxy serves one alias, so a gateway's model catalog no longer
+  // applies; nor does it to a gateway that serves no text models (one that
+  // could not be read keeps the catalog until it can).
+  const dropsCatalog = t.legacy || (t.modelsLoaded && !selected);
+  // A catalog of ours that stays (finishConfigPatch refreshes it) already gives
+  // each model its window; until one is in use, Codex gets the fallback. On
+  // connect it replaces the user's window (theirs again on disconnect); once
+  // connected, a window the user set stays.
+  if (!dropsCatalog && usesOwnCodexCatalog(filePath, lines)) lines = withoutFallbackContextWindow(lines);
+  else lines = alreadyOurs ? withFallbackUnlessSet(lines) : withFallbackContextWindow(lines);
   while (lines.length > 0 && lines[lines.length - 1]!.trim() === '') lines.pop();
   lines.push(
     '',
@@ -153,10 +200,7 @@ export function applyCodexProviderToFile(filePath: string, patch: CodexConfigPat
     'wire_api = "responses"',
     ...(t.legacy ? [] : [`experimental_bearer_token = ${tomlBasicString(t.apiKey)}`]),
   );
-  // The legacy proxy serves one alias, so a gateway's model catalog no longer
-  // applies; nor does it to a gateway that serves no text models (one that
-  // could not be read keeps the catalog until it can).
-  if (t.legacy || (t.modelsLoaded && !selected)) {
+  if (dropsCatalog) {
     writeTextFile(filePath, `${withoutManagedCodexCatalog(filePath, lines).join('\n')}\n`);
     removeCodexModelCatalog(filePath);
     return;
@@ -170,29 +214,30 @@ export function applyCodexProviderToFile(filePath: string, patch: CodexConfigPat
  * Codex's half of `finishConfigPatch`: the catalog listing the gateway's
  * models, built and checked by the Codex on this machine. It lands only while
  * the config is still the one `writeConfigPatch` wrote and `isCurrent()`
- * holds, so a newer patch or a disconnect in the meantime wins.
+ * holds, so a newer patch or a disconnect in the meantime wins. Returns each
+ * catalog model's window when Codex now reads it from the catalog.
  */
 export async function finishCodexConfigPatch(
   patch: CodexConfigPatchDef,
   t: ResolvedTarget,
   { isCurrent = () => true }: { isCurrent?: () => boolean } = {},
-): Promise<void> {
+): Promise<Record<string, Partial<ModelCapabilities>> | undefined> {
   const filePath = expandTilde(patch.configPath);
   // A catalog can only be built by the Codex on this machine, not one inside WSL.
-  if (t.legacy || filePath.startsWith('\\\\')) return;
+  if (t.legacy || filePath.startsWith('\\\\')) return undefined;
   let written: string;
   try {
     written = readFileSync(filePath, 'utf8');
   } catch {
-    return;
+    return undefined;
   }
   const lines = written.endsWith('\n') ? written.slice(0, -1).split('\n') : written.split('\n');
   // Only a config this patch points at the gateway (Codex may live only in WSL).
-  if (readTomlTopLevelString(lines, 'model_provider') !== patch.providerKey) return;
+  if (readTomlTopLevelString(lines, 'model_provider') !== patch.providerKey) return undefined;
   // The catalog lists what the config was written for: a model the user is
   // on that the gateway serves without listing it, too.
   const { models } = pickModel(t, readTomlTopLevelString(lines, 'model'));
-  if (models.length === 0) return;
+  if (models.length === 0) return undefined;
   const fileIs = (expected: string) => {
     try {
       return readFileSync(filePath, 'utf8') === expected;
@@ -202,32 +247,55 @@ export async function finishCodexConfigPatch(
   };
   const catalog = await buildCodexModelCatalog(filePath, models);
   // A catalog of the user's under our file name is never overwritten.
-  if (!catalog || !isCurrent() || !fileIs(written) || !writeCodexModelCatalog(filePath, catalog)) return;
-  const withCatalog = `${setTomlTopLevelString(lines, 'model_catalog_json', CODEX_MODEL_CATALOG_FILE).join('\n')}\n`;
+  if (!catalog || !isCurrent() || !fileIs(written) || !writeCodexModelCatalog(filePath, catalog)) return undefined;
+  const catalogLines = setTomlTopLevelString(lines, 'model_catalog_json', CODEX_MODEL_CATALOG_FILE);
+  const withCatalog = `${catalogLines.join('\n')}\n`;
   writeTextFile(filePath, withCatalog);
   // Codex refuses to start on a catalog it can't parse, so never leave one behind.
   try {
     await validateCodexModelCatalog(filePath);
   } catch {
-    // A newer refresh wrote its own catalog since: that one is left to its own check.
-    if (!codexModelCatalogIs(filePath, catalog)) return;
-    // Even when superseded or edited meanwhile: a config still naming the
-    // rejected catalog would stop Codex starting. Only our reference goes;
-    // whatever else changed in the config stays.
-    let current: string | null = null;
-    try {
-      current = readFileSync(filePath, 'utf8');
-    } catch {
-      // No config left to point at the catalog.
-    }
-    if (current !== null) {
-      const currentLines = current.endsWith('\n') ? current.slice(0, -1).split('\n') : current.split('\n');
-      if (isManagedCodexCatalogRef(filePath, readTomlTopLevelString(currentLines, 'model_catalog_json'))) {
-        writeTextFile(filePath, `${withoutManagedCodexCatalog(filePath, currentLines).join('\n')}\n`);
-      }
-    }
-    removeCodexModelCatalog(filePath);
+    dropRejectedCodexModelCatalog(filePath, patch, catalog);
+    return undefined;
   }
+  // Codex reads each model's window from the catalog now, so the fallback
+  // that would override it goes. Only from the config this call wrote; a
+  // newer patch decides for itself (applyCodexProviderToFile).
+  if (!isCurrent() || !fileIs(withCatalog) || !codexModelCatalogIs(filePath, catalog)) return undefined;
+  const inUse = withoutFallbackContextWindow(catalogLines);
+  writeTextFile(filePath, `${inUse.join('\n')}\n`);
+  // A window the user set overrides the catalog's for every model: then the catalog's tell Codex nothing.
+  if (readTomlTopLevelRaw(inUse, 'model_context_window') !== undefined) return undefined;
+  return Object.fromEntries(models.map((model) => [model.id, { contextWindow: modelContextWindow(model) }]));
+}
+
+/**
+ * A catalog Codex rejected goes, with our reference to it. Even when superseded
+ * or edited meanwhile: a config still naming the rejected catalog would stop
+ * Codex starting. Only our reference goes; whatever else changed in the config
+ * stays, a window the user set while connected included.
+ */
+function dropRejectedCodexModelCatalog(filePath: string, patch: CodexConfigPatchDef, catalog: string): void {
+  // A newer refresh wrote its own catalog since: that one is left to its own check.
+  if (!codexModelCatalogIs(filePath, catalog)) return;
+  let current: string | null = null;
+  try {
+    current = readFileSync(filePath, 'utf8');
+  } catch {
+    // No config left to point at the catalog.
+  }
+  if (current !== null) {
+    const currentLines = current.endsWith('\n') ? current.slice(0, -1).split('\n') : current.split('\n');
+    if (isManagedCodexCatalogRef(filePath, readTomlTopLevelString(currentLines, 'model_catalog_json'))) {
+      const withoutCatalog = withoutManagedCodexCatalog(filePath, currentLines);
+      // No catalog to read windows from: a config still pointed at the gateway gets the fallback back.
+      const restored = readTomlTopLevelString(withoutCatalog, 'model_provider') === patch.providerKey
+        ? withFallbackUnlessSet(withoutCatalog)
+        : withoutCatalog;
+      writeTextFile(filePath, `${restored.join('\n')}\n`);
+    }
+  }
+  removeCodexModelCatalog(filePath);
 }
 
 /**

@@ -3,20 +3,46 @@
  * its key's `/v1/models`.
  */
 import { APP_MODEL_MIN_TRUST, fetchGatewayModelEntries, toGatewayModel, type GatewayModel, type GatewayModelEntry } from '../../gateway/models.js';
-import { recommendAppModels, toTrustedChatModels, type ChatModel } from '../../gateway/catalog.js';
+import { readEntryCapabilities, recommendAppModels, toTrustedChatModels, type ChatModel } from '../../gateway/catalog.js';
+import { cappedMaxOutputTokens } from '../../chat/gateway-model.js';
 import { listedModels } from '../../../shared/chat-model-ranking.js';
 import type { ConfigPatchModel, ConfigPatchTarget } from '@antseed/connected-apps/config-patch';
 import type { GatewayEndpoint } from '../../gateway/service.js';
 import { oncePerGatewayKey } from './once-per-key.js';
 
+/**
+ * A model as the apps list it: what the gateway reports for it, read as the
+ * chat reads it (`readEntryCapabilities`), so an app is told the same window,
+ * reply limit and image input the chat uses for that model.
+ */
+export type AppModel = GatewayModel & Pick<ConfigPatchModel, 'contextWindow' | 'maxOutputTokens' | 'images'>;
+
+/**
+ * The window is the lowest its sellers announce. The reply limit is the one
+ * the chat asks for in Auto (`cappedMaxOutputTokens`): the lowest its sellers
+ * announce, at most the chat's ceiling, and at most its default while a seller
+ * that announces none may answer. Image input is whether every seller it may
+ * be routed to takes images. Each is unset when no seller says: the app keeps
+ * the default, as before.
+ */
+function toAppModel(entry: GatewayModelEntry): AppModel {
+  const { context, output, supportsImages, announcesInputs } = readEntryCapabilities(entry);
+  return {
+    ...toGatewayModel(entry),
+    ...(context.lowest ? { contextWindow: context.lowest } : {}),
+    ...(output.lowest ? { maxOutputTokens: cappedMaxOutputTokens(output.lowest, output.unannounced) } : {}),
+    ...(announcesInputs ? { images: supportsImages } : {}),
+  };
+}
+
 /** Text models for the apps, plus the ones worth defaulting to. */
 export type AppModels = {
-  models: GatewayModel[];
+  models: AppModel[];
   /**
    * Text models the gateway serves that `models` leaves out: an app already
    * on one keeps it (`unlistedModels` in the patch target).
    */
-  unlisted: GatewayModel[];
+  unlisted: AppModel[];
   /** Best first: works without funds (`compareDefaultModels`), and always one of `models`. */
   recommended: ChatModel[];
   /** False when the list could not be read: apps keep the one written last. True for an empty list the gateway did return. */
@@ -35,12 +61,12 @@ export function appModelsFromEntries(entries: GatewayModelEntry[]): AppModels & 
   const isText = (model: GatewayModel): boolean => model.type === null || model.type === 'text';
   const models = entries
     .filter((entry) => listed.has(entry.id))
-    .map(toGatewayModel)
+    .map(toAppModel)
     .filter(isText);
   const ids = new Set(models.map((model) => model.id));
   return {
     models,
-    unlisted: entries.filter((entry) => !listed.has(entry.id)).map(toGatewayModel).filter(isText),
+    unlisted: entries.filter((entry) => !listed.has(entry.id)).map(toAppModel).filter(isText),
     recommended: recommendAppModels(chat).filter((model) => ids.has(model.id)),
     modelsLoaded: true,
     left: entries.filter((entry) => !listed.has(entry.id)).length,
@@ -71,11 +97,14 @@ export function appModelsReader(options: { freshModels?: boolean }, deps: AppMod
   });
 }
 
-function toPatchModel(model: GatewayModel): ConfigPatchModel {
+function toPatchModel(model: AppModel): ConfigPatchModel {
   return {
     id: model.id,
     label: model.label,
     ...(model.reasoning ? { reasoning: true } : {}),
+    ...(model.contextWindow ? { contextWindow: model.contextWindow } : {}),
+    ...(model.maxOutputTokens ? { maxOutputTokens: model.maxOutputTokens } : {}),
+    ...(model.images !== undefined ? { images: model.images } : {}),
   };
 }
 

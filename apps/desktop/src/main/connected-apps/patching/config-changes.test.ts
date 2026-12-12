@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
-import { writeConfigPatch, type ConfigPatchTarget, type WrittenModels } from '@antseed/connected-apps/config-patch';
+import { writeConfigPatch, writtenModelCapabilities, type ConfigPatchTarget, type WrittenModels } from '@antseed/connected-apps/config-patch';
 import { createConfigChangeLog, runningAppNeedsRestart, type ConfigChangeLog } from './config-changes.js';
 
 const target = (overrides: Partial<ConfigPatchTarget> = {}): ConfigPatchTarget => ({
@@ -15,8 +15,22 @@ const target = (overrides: Partial<ConfigPatchTarget> = {}): ConfigPatchTarget =
   ...overrides,
 });
 
-/** What a write of `t` gives an app whose config lists the target's models and has a selection. */
-const listed = (t: ConfigPatchTarget): WrittenModels => ({ modelIds: t.models.map((model) => model.id), defaulted: [] });
+/**
+ * What a write of `t` gives an app that lists `modelIds` (the target's by
+ * default), has a selection, and states each model's window, reply limit and
+ * image input, as OpenCode does.
+ */
+const listed = (t: ConfigPatchTarget, modelIds = t.models.map((model) => model.id)): WrittenModels => {
+  const byId = new Map([...(t.unlistedModels ?? []), ...t.models].map((model) => [model.id, model]));
+  return {
+    modelIds,
+    defaulted: [],
+    capabilities: Object.fromEntries(modelIds.flatMap((id) => {
+      const model = byId.get(id);
+      return model ? [[id, writtenModelCapabilities(model)]] : [];
+    })),
+  };
+};
 
 function record(log: ConfigChangeLog, name: string, t: ConfigPatchTarget): boolean {
   return log.recordWrite(name, t, listed(t));
@@ -67,6 +81,69 @@ test('a model list the gateway could not return leaves the app\'s list as it was
   // A gateway that really serves no text models empties the list.
   time.advance(1_000);
   assert.equal(record(log, 'codex', target({ models: [], modelsLoaded: true, apiKey: 'key-two', defaultModel: undefined })), true);
+});
+
+test('a model whose window, reply limit or image input changed under the same id is a change, and a running app restarts', () => {
+  const time = clock();
+  const log = createConfigChangeLog(time.now);
+  const small = { id: 'model-a', label: 'Model A', contextWindow: 128_000, maxOutputTokens: 8_192, images: true };
+  record(log, 'opencode', target({ models: [small] }));
+  time.advance(1_000);
+  const managed = { launchedAt: time.now() };
+  const running = { running: true };
+  for (const changed of [
+    { ...small, contextWindow: 32_768 },
+    { ...small, contextWindow: 32_768, maxOutputTokens: 4_096 },
+    { ...small, contextWindow: 32_768, maxOutputTokens: 4_096, images: false },
+  ]) {
+    time.advance(1_000);
+    assert.equal(record(log, 'opencode', target({ models: [changed] })), true, JSON.stringify(changed));
+    assert.equal(runningAppNeedsRestart(running, managed, log.changedAt()['opencode'] ?? null), true);
+  }
+});
+
+test('a limit left unset and the same default spelled out are one config', () => {
+  const log = createConfigChangeLog(clock().now);
+  record(log, 'opencode', target({ models: [{ id: 'model-a', label: 'Model A' }] }));
+  // The writers fill in 280,000 / 8,192 / image input for a model that announces nothing.
+  assert.equal(record(log, 'opencode', target({ models: [{ id: 'model-a', label: 'Model A', contextWindow: 280_000, maxOutputTokens: 8_192, images: true }] })), false);
+});
+
+test('a capability of a model the app does not list, or a list that could not be read, changes nothing', () => {
+  const time = clock();
+  const log = createConfigChangeLog(time.now);
+  const unlisted = { id: 'model-c', label: 'Model C', contextWindow: 64_000 };
+  const write = (t: ConfigPatchTarget) => log.recordWrite('opencode', t, listed(t, ['model-a', 'model-b']));
+  write(target({ unlistedModels: [unlisted] }));
+  time.advance(1_000);
+  // The app isn't on model-c, so its config doesn't carry it.
+  assert.equal(write(target({ unlistedModels: [{ ...unlisted, contextWindow: 16_000 }] })), false);
+  // Unread: the app keeps the list written last, so the fingerprint stays too.
+  assert.equal(log.recordWrite('opencode', target({ models: [], modelsLoaded: false, defaultModel: undefined }), { modelIds: ['model-a', 'model-b'], defaulted: [], capabilities: {} }), false);
+});
+
+test('a capability the app\'s config doesn\'t state changes nothing for it', () => {
+  const time = clock();
+  const log = createConfigChangeLog(time.now);
+  // T3 Code lists model ids only: its write states no window, reply limit or image input.
+  const idsOnly = (t: ConfigPatchTarget): WrittenModels => ({ ...listed(t), capabilities: {} });
+  const small = { id: 'model-a', label: 'Model A', contextWindow: 128_000 };
+  log.recordWrite('t3code', target({ models: [small] }), idsOnly(target({ models: [small] })));
+  time.advance(1_000);
+  const managed = { launchedAt: time.now() };
+  time.advance(1_000);
+  const changed = target({ models: [{ ...small, contextWindow: 32_768, images: false }] });
+  assert.equal(log.recordWrite('t3code', changed, idsOnly(changed)), false);
+  assert.equal(runningAppNeedsRestart({ running: true }, managed, log.changedAt()['t3code'] ?? null), false);
+  // Droid states the reply limit alone: a new window under the same limit is no change for it.
+  const droid = (t: ConfigPatchTarget): WrittenModels => ({
+    ...listed(t),
+    capabilities: Object.fromEntries(Object.entries(listed(t).capabilities).map(([id, caps]) => [id, { maxOutputTokens: caps.maxOutputTokens }])),
+  });
+  const roomy = { id: 'model-a', label: 'Model A', contextWindow: 200_000, maxOutputTokens: 8_192 };
+  log.recordWrite('droid', target({ models: [roomy] }), droid(target({ models: [roomy] })));
+  const wider = target({ models: [{ ...roomy, contextWindow: 400_000 }] });
+  assert.equal(log.recordWrite('droid', wider, droid(wider)), false);
 });
 
 test('an app connected again after a disconnect has a changed config', () => {

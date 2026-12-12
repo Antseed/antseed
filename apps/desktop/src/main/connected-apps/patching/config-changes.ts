@@ -33,18 +33,32 @@ function normalize(value: unknown): unknown {
 }
 
 /**
+ * The models the config got, each with what the config states of its window,
+ * reply limit and image input (`WrittenModels.capabilities`: defaults applied,
+ * and only the fields that app's config has). A limit left unset and the same
+ * limit spelled out are one config to the app, and a capability its config
+ * doesn't state is none of its business.
+ */
+function writtenModels(written: WrittenModels): unknown[] {
+  return written.modelIds.map((id) => ({ id, ...written.capabilities[id] }));
+}
+
+/**
  * What a patch writes, as the connection's and the model list's fingerprints.
  * The model list is what the app's config got (`modelIds`), not the target's:
- * the app lists only the unlisted model it is on. `chosen` is the selection
- * Antseed last made for the app where it had none it could keep (the
- * target's default): a selection the user made in the app isn't Antseed's
- * change, so it isn't part of the fingerprint.
+ * the app lists only the unlisted model it is on, and a capability of a model
+ * it doesn't list changes nothing for it. A model whose window, reply limit
+ * or image input changed under the same id is a change, where the app's
+ * config states that field. `chosen` is the
+ * selection Antseed last made for the app where it had none it could keep
+ * (the target's default): a selection the user made in the app isn't
+ * Antseed's change, so it isn't part of the fingerprint.
  */
-function configPatchFingerprint(target: ConfigPatchTarget, modelIds: readonly string[], chosen: readonly string[]): { connection: string; models: string } {
+function configPatchFingerprint(target: ConfigPatchTarget, written: WrittenModels, chosen: readonly string[]): { connection: string; models: string } {
   const fields = Object.entries(target as Record<string, unknown>);
   return {
     connection: fingerprint(Object.fromEntries(fields.filter(([key]) => !MODEL_LIST_FIELDS.has(key)))),
-    models: fingerprint({ modelIds: [...modelIds].sort(), chosen: [...chosen].sort() }),
+    models: fingerprint({ models: writtenModels(written), chosen: [...chosen].sort() }),
   };
 }
 
@@ -69,7 +83,7 @@ export function createConfigChangeLog(now: () => number = Date.now): ConfigChang
       // that choice (now the app's selection) reports nothing, and the config
       // still holds the earlier choice, so it stays recorded.
       const chosen = written.defaulted.length > 0 ? written.defaulted : last?.chosen ?? [];
-      const next: RecordedWrite = { ...configPatchFingerprint(target, written.modelIds, chosen), chosen };
+      const next: RecordedWrite = { ...configPatchFingerprint(target, written, chosen), chosen };
       // A model list the gateway couldn't return leaves the app's list as it was.
       const unread = target.modelsLoaded === false || (target.modelsLoaded === undefined && target.models.length === 0);
       if (last && unread) {
