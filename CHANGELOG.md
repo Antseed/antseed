@@ -6,6 +6,10 @@ This project uses selective package publishing. Each release entry lists the pub
 
 ## Unreleased
 
+### Fixed
+
+- Buyer proxy (`@antseed/api-adapter`, `@antseed/cli`): an Anthropic Messages request translated for an OpenAI Chat Completions seller keeps the prompt cache breakpoints its client declared — including request-level automatic caching (`cache_control`) and validated `ttl` (`'5m'` or `'1h'`) — as `cache_control: { type: 'ephemeral' }` on the exact system blocks, message parts, tool results and tool definitions the client marked, instead of dropping them. Multi-block system prompts and messages stay split around each breakpoint so unmarked suffixes remain unmarked; a marked tool call closes the prefix on the last non-blank text of its assistant message when there is any (and is omitted when no text precedes it), while images and empty or whitespace-only text are never marked and a marker on an image, blank text, or a discarded block or tool is omitted rather than moved onto unmarked content. Nothing is marked that the client did not mark. The adapter keeps them only when asked (`chatCacheControl`), which the buyer proxy does for this translation.
+
 ## 2026-12-12 — provider-colony-pool 0.1.1
 
 ### Packages

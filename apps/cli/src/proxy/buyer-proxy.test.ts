@@ -9499,3 +9499,113 @@ test('a duplicate request ID at the ceiling drops no other chat\'s entry', (t) =
   assert.equal(proxy._requestConversations.size, MAX_REQUEST_CONVERSATIONS, 'the refused ID adds nothing and drops nothing')
   assert.ok(proxy._requestConversations.has('ended-0'), 'the oldest-ended entry, still within its hour, stays')
 })
+
+// Prompt cache breakpoints an Anthropic Messages client declares, toward a Chat Completions seller.
+
+const EPHEMERAL = { type: 'ephemeral' }
+
+/** A seller that speaks only Chat Completions for `example-model`, and says nothing about cache markers. */
+function chatOnlySeller(seed: string): PeerInfo {
+  const peer = makePeer(seed, ['openai'])
+  peer.providerServiceApiProtocols = {
+    openai: { services: { 'example-model': ['openai-chat-completions'] } },
+  }
+  return peer
+}
+
+/** An Anthropic Messages body that declares breakpoints on its system prompt and its last user turn. */
+function cachedMessagesBody(): Record<string, unknown> {
+  return {
+    model: 'example-model',
+    max_tokens: 256,
+    system: [{ type: 'text', text: 'You are a careful assistant.', cache_control: EPHEMERAL }],
+    messages: [
+      { role: 'user', content: 'first question' },
+      { role: 'assistant', content: 'noted' },
+      { role: 'user', content: [{ type: 'text', text: 'the long shared context', cache_control: EPHEMERAL }] },
+    ],
+  }
+}
+
+function messagesRequest(body: Record<string, unknown>) {
+  return makeProxyRequest({ path: '/v1/messages', body })
+}
+
+function chatAnswer(requestId: string) {
+  return jsonResponse(requestId, 200, {
+    id: 'chatcmpl-1',
+    object: 'chat.completion',
+    model: 'example-model',
+    choices: [{ index: 0, message: { role: 'assistant', content: 'hello' }, finish_reason: 'stop' }],
+    usage: { prompt_tokens: 12, completion_tokens: 3 },
+  })
+}
+
+test('chat cache_control: an Anthropic request keeps its breakpoints toward a Chat Completions seller with no metadata or config for them', async () => {
+  const peer = chatOnlySeller('c')
+  const proxy = makeBuyerProxyWithPeers([peer], [peer], permissiveRouter())
+  const sent: SerializedHttpRequest[] = []
+  ;(proxy as any)._node.sendRequest = async (_peer: PeerInfo, request: SerializedHttpRequest) => {
+    sent.push(request)
+    return chatAnswer(request.requestId)
+  }
+  ;(proxy as any)._node.sendRequestStream = async () => { throw new Error('not streamed') }
+
+  const res = await invokeProxy(proxy, messagesRequest(cachedMessagesBody()))
+
+  assert.equal(res.statusCode, 200, res.body)
+  assert.equal(sent.length, 1)
+  assert.equal(sent[0]!.path, '/v1/chat/completions')
+  const messages = parseJsonBody(sent[0]!.body).messages as Array<Record<string, unknown>>
+  assert.deepEqual(messages[0], { role: 'system', content: [{ type: 'text', text: 'You are a careful assistant.', cache_control: EPHEMERAL }] })
+  assert.deepEqual(messages.at(-1), { role: 'user', content: [{ type: 'text', text: 'the long shared context', cache_control: EPHEMERAL }] })
+  assert.equal(JSON.parse(res.body).type, 'message')
+})
+
+test('chat cache_control: a streamed Anthropic request keeps the same breakpoints toward a Chat Completions seller', async () => {
+  const peer = chatOnlySeller('c')
+  const proxy = makeBuyerProxyWithPeers([peer], [peer], permissiveRouter())
+  const sent: SerializedHttpRequest[] = []
+  ;(proxy as any)._node.sendRequest = async () => { throw new Error('not buffered') }
+  const frame = (delta: Record<string, unknown>, finish: string | null = null) => `data: ${JSON.stringify({
+    id: 'chatcmpl-1', object: 'chat.completion.chunk', model: 'example-model', choices: [{ index: 0, delta, finish_reason: finish }],
+  })}\n\n`
+  const stream = streamingSellerStub([frame({ role: 'assistant', content: 'hello' }), frame({}, 'stop'), 'data: [DONE]\n\n'])
+  const captureStream: typeof stream = (...args) => {
+    sent.push(args[1])
+    return stream(...args)
+  }
+  ;(proxy as any)._node.sendRequestStream = captureStream
+
+  const res = await invokeProxy(proxy, messagesRequest({ ...cachedMessagesBody(), stream: true }))
+
+  assert.equal(res.statusCode, 200, res.body)
+  assert.equal(sent.length, 1)
+  assert.equal(sent[0]!.path, '/v1/chat/completions')
+  const body = parseJsonBody(sent[0]!.body)
+  assert.equal(body.stream, true)
+  const messages = body.messages as Array<Record<string, unknown>>
+  assert.deepEqual(messages[0], { role: 'system', content: [{ type: 'text', text: 'You are a careful assistant.', cache_control: EPHEMERAL }] })
+  assert.deepEqual(messages.at(-1), { role: 'user', content: [{ type: 'text', text: 'the long shared context', cache_control: EPHEMERAL }] })
+  assert.match(res.body, /message_start/)
+})
+
+test('chat cache_control: a Responses request translated for a Chat Completions seller gets no cache_control', async () => {
+  const raw = JSON.stringify({
+    model: 'example-model',
+    instructions: 'You are a careful assistant.',
+    input: [{ role: 'user', content: [{ type: 'input_text', text: 'the long shared context', cache_control: EPHEMERAL }] }],
+  })
+  const sent = await bytesSentToPeer(chatOnlySeller('c'), raw, '/v1/responses')
+  const body = JSON.parse(sent) as Record<string, unknown>
+  assert.ok(Array.isArray(body.messages), 'the request was translated to Chat Completions')
+  assert.ok(!sent.includes('cache_control'), sent)
+})
+
+test('chat cache_control: an Anthropic request to an Anthropic seller passes as sent, markers and all', async () => {
+  const peer = makePeer('a', ['anthropic'])
+  peer.providerServiceApiProtocols = { anthropic: { services: { 'example-model': ['anthropic-messages'] } } }
+  // The spacing is not what a re-serialized body would have, so equal bytes mean no translation ran.
+  const raw = JSON.stringify(cachedMessagesBody(), null, 1)
+  assert.equal(await bytesSentToPeer(peer, raw, '/v1/messages'), raw)
+})
