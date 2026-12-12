@@ -2,23 +2,34 @@
 pragma solidity ^0.8.24;
 
 import { IAntseedAuditorRegistry } from "../../interfaces/IAntseedAuditorRegistry.sol";
+import { IAntseedSellerPools } from "../../interfaces/IAntseedSellerPools.sol";
+import { IAntseedVerificationRewards } from "../../interfaces/IAntseedVerificationRewards.sol";
+import { IERC8004Registry } from "../../interfaces/IERC8004Registry.sol";
 import { IVerificationModule, VerificationEffects } from "../../interfaces/IVerificationModule.sol";
-import { AntseedModelAuditBase } from "../base/AntseedModelAuditBase.sol";
+import { AntseedVerificationModuleBase } from "../base/AntseedVerificationModuleBase.sol";
+import { VerificationLib } from "../lib/VerificationLib.sol";
 
 /// @notice KBF (Knowledge Boundary Fingerprinting) model audits, as a verification module that
-///         owns its model verdicts. Admission, reporters and credits: `AntseedModelAuditBase`.
+///         owns its model verdicts.
 ///
-///         Verdicts (as `AntseedKbfAudits`): a verdict is recorded once `requiredReports[verdict]`
-///         distinct auditors report it for the same (agent, service, model) in the same epoch and
-///         report round (defaults: SAME 1, DIFF 2, UNDETERMINED 1); a DIFF counts only auditors that
-///         can still act for the epoch. Replacing a live DIFF needs `diffReplacementReports`
-///         (default 2, as many as confirming one).
-///         An auditor repeating its report confirms a verdict that already has enough reports (after
-///         `requiredReports` was lowered) once per round. A round moves on whenever the service's DIFF
-///         state moves, the owner clears it, or any auditor loses a role (`revocationNonce`). Each
-///         (agent, service) keeps its latest verdict and the epoch it stops counting in; a report about
-///         the grace epoch never replaces a newer one. SAME and DIFF are counted per expiry epoch, so
-///         an agent's status sums only live verdicts.
+///         Verdicts and submission rules follow `AntseedKbfAudits`: any auditor holding `ROLE_KBF`
+///         may submit one model's sorted (agent, service) results for the current epoch. Unknown
+///         agents are skipped; an auditor never audits an agent owned by itself or by its payout
+///         recipient (`payoutOfAt`). A verdict is recorded once `requiredReports[verdict]` distinct
+///         auditors report it for the same (agent, service, model) in the same epoch and report
+///         round (defaults: SAME 1, DIFF 2, UNDETERMINED 1). Replacing a live DIFF needs at least
+///         `diffReplacementReports` reports (default 1). A later report replaces the auditor's
+///         earlier one; a repeated report adds no support, so it records again only when one report
+///         is enough. A round moves whenever the service's DIFF state moves, the owner clears it, or
+///         any auditor loses a role (`revocationNonce`). SAME and DIFF are counted per expiry epoch,
+///         so an agent's status sums only live verdicts.
+///
+///         Credits follow `AntseedKbfAudits`: a submission covering at least one staked agent
+///         (`poolWeightAtEpoch != 0`) earns `creditsFor(modelHash)` credits (`creditsPerAudit`,
+///         default 1, or a per-model override in `modelCreditsPerAudit`) through `rewards.credit`
+///         for the auditor's `payoutOfAt` recipient, for at most `maxCreditsPerModelPerEpoch`
+///         credited audits per auditor, model and epoch (default 1). A rewards contract that refuses
+///         never blocks a verdict.
 ///
 ///         Effects: live DIFFs cut the seller by `min(10,000, diff^2 * penaltyBpsPerDiffSq)` and
 ///         buyers by `buyerPenaltyShareBps` of that (all of it by default), and flag a fault;
@@ -26,15 +37,12 @@ import { AntseedModelAuditBase } from "../base/AntseedModelAuditBase.sol";
 ///         The first DIFF recorded for a service in an epoch also cuts the claim for that epoch of an
 ///         agent with pool power; the cut is fixed when recorded and never moves once the epoch is
 ///         claimable.
-///
-///         The auditors that first confirm a DIFF for (epoch, agent, service, model) and can still act
-///         each earn `confirmedBonusCredits` (routed to their `payoutOfAt` recipient), for
-///         credit-worthy agents of creditable models.
-contract AntseedKbfAuditsV2 is AntseedModelAuditBase {
+contract AntseedKbfAuditsV2 is AntseedVerificationModuleBase {
+    uint256 public constant MAX_RESULTS_PER_AUDIT = 256;
+    uint256 public constant MAX_EVIDENCE_URI_BYTES = 256;
+    uint256 internal constant MAX_CLEARS_PER_CALL = 64;
     /// @notice Most epochs a KBF verdict can count for, including the one it was given in.
-    uint8 internal constant MAX_VALIDITY_EPOCHS = 4;
-    /// @notice A verdict about the grace epoch must still be live when it lands.
-    uint8 internal constant MIN_VALIDITY_EPOCHS = 2;
+    uint8 public constant MAX_VALIDITY_EPOCHS = 4;
     uint16 internal constant MAX_BONUS_PER_SAME_BPS = 1_000;
     uint16 internal constant MAX_BONUS_BPS = 5_000;
 
@@ -73,17 +81,22 @@ contract AntseedKbfAuditsV2 is AntseedModelAuditBase {
         uint32 diff;
     }
 
-    /// @dev One auditor's vote in a round, packed in one slot: its current verdict and whether it is
-    ///      already listed in `_diffReporters`.
-    struct Vote {
-        ModelVerdict verdict;
-        bool diffListed;
-    }
+    IAntseedVerificationRewards public immutable rewards;
+    IAntseedSellerPools public immutable sellerPools;
+    IERC8004Registry public immutable identityRegistry;
+    uint32 public immutable requiredRole;
 
     // ── reports ──
     mapping(ModelVerdict verdict => uint8 reports) public requiredReports;
-    uint8 public diffReplacementReports = 2;
+    uint8 public diffReplacementReports = 1;
     uint8 public validityEpochs = 2;
+
+    // ── credits ──
+    uint32 public maxCreditsPerModelPerEpoch = 1;
+    uint32 public creditsPerAudit = 1;
+    mapping(bytes32 modelHash => uint32 credits) public modelCreditsPerAudit;
+    mapping(uint256 epoch => mapping(address auditor => mapping(bytes32 modelHash => uint256 audits))) public
+        creditedAudits;
 
     // ── effects ──
     uint16 public bonusBpsPerSame = 200;
@@ -91,16 +104,9 @@ contract AntseedKbfAuditsV2 is AntseedModelAuditBase {
     uint16 public penaltyBpsPerDiffSq = 400;
     uint16 public buyerPenaltyShareBps = 10_000;
 
-    /// @notice Whether a DIFF was confirmed for (epoch, agent, service, model); see `confirmationKey`.
-    mapping(bytes32 confirmationKey => bool confirmed) public diffConfirmed;
-
-    // Per report key (epoch, agent, service, model, round): reports per verdict, each auditor's vote,
-    // and the auditors that reported DIFF in that round in order.
+    // Per report key (epoch, agent, service, model, round): reports per verdict and each auditor's report.
     mapping(bytes32 reportKey => mapping(ModelVerdict verdict => uint256 reports)) private _reportCounts;
-    mapping(bytes32 reportKey => mapping(address auditor => Vote vote)) private _reports;
-    mapping(bytes32 reportKey => address[] auditors) private _diffReporters;
-    /// @dev Bit `verdict` is set once that verdict was recorded from the key.
-    mapping(bytes32 reportKey => uint8 verdicts) private _recordedVerdicts;
+    mapping(bytes32 reportKey => mapping(address auditor => ModelVerdict verdict)) private _reports;
 
     // ── verdicts ──
     mapping(uint256 agentId => mapping(bytes32 serviceHash => ModelServiceStatus status)) private _services;
@@ -116,6 +122,10 @@ contract AntseedKbfAuditsV2 is AntseedModelAuditBase {
     event RequiredReportsSet(ModelVerdict indexed verdict, uint8 reports);
     event DiffReplacementReportsSet(uint8 reports);
     event ValidityEpochsSet(uint8 validityEpochs);
+    event MaxCreditsPerModelPerEpochSet(uint32 maxCredits);
+    event CreditsPerAuditSet(uint32 credits);
+    /// @param credits Credits an audit of `modelHash` earns; 0 means it earns `creditsPerAudit`.
+    event ModelCreditsPerAuditSet(bytes32 indexed modelHash, uint32 credits);
     event EffectParamsSet(
         uint16 bonusBpsPerSame, uint16 maxBonusBps, uint16 penaltyBpsPerDiffSq, uint16 buyerPenaltyShareBps
     );
@@ -125,11 +135,9 @@ contract AntseedKbfAuditsV2 is AntseedModelAuditBase {
         uint256 indexed epoch,
         bytes32 evidenceHash,
         string evidenceUri,
-        uint256 resultCount,
-        uint256 stakedResults,
-        uint256 realResults
+        uint256 resultCount
     );
-    /// @param round The service's report round. @param reports Distinct reporters of `verdict` this
+    /// @param round The service's report round. @param reports Distinct auditors of `verdict` this
     ///        epoch and round. @param required Reports `verdict` needs to be recorded.
     event ServiceAudited(
         uint256 indexed agentId,
@@ -141,13 +149,10 @@ contract AntseedKbfAuditsV2 is AntseedModelAuditBase {
         uint256 reports,
         uint256 required
     );
-    event DiffConfirmed(
-        uint256 indexed epoch,
-        uint256 indexed agentId,
-        bytes32 indexed serviceHash,
-        bytes32 modelHash,
-        uint256 reporters
+    event AuditCredited(
+        uint256 indexed epoch, address indexed recipient, bytes32 indexed modelHash, uint256 requested, uint256 credited
     );
+    event UnknownAgentSkipped(uint256 indexed agentId, bytes32 indexed modelHash);
     event ModelServiceStatusChanged(
         uint256 indexed agentId,
         bytes32 indexed serviceHash,
@@ -164,6 +169,11 @@ contract AntseedKbfAuditsV2 is AntseedModelAuditBase {
     );
     event EpochDiffCleared(uint256 indexed epoch, uint256 indexed agentId, bytes32 indexed serviceHash, EpochDiff diff);
 
+    error NotAuditor();
+    error InvalidResults();
+    error EpochChanged();
+    error EpochFinal();
+
     constructor(
         address auditorRegistry_,
         address verificationRegistry_,
@@ -171,17 +181,15 @@ contract AntseedKbfAuditsV2 is AntseedModelAuditBase {
         address sellerPools_,
         address identityRegistry_,
         address initialOwner
-    )
-        AntseedModelAuditBase(
-            auditorRegistry_,
-            verificationRegistry_,
-            rewards_,
-            sellerPools_,
-            identityRegistry_,
-            IAntseedAuditorRegistry(auditorRegistry_).ROLE_KBF(),
-            initialOwner
-        )
-    {
+    ) AntseedVerificationModuleBase(auditorRegistry_, verificationRegistry_, initialOwner) {
+        if (rewards_.code.length == 0 || sellerPools_.code.length == 0 || identityRegistry_.code.length == 0) {
+            revert InvalidAddress();
+        }
+        _checkGate(rewards_);
+        rewards = IAntseedVerificationRewards(rewards_);
+        sellerPools = IAntseedSellerPools(sellerPools_);
+        identityRegistry = IERC8004Registry(identityRegistry_);
+        requiredRole = IAntseedAuditorRegistry(auditorRegistry_).ROLE_KBF();
         requiredReports[ModelVerdict.SAME] = 1;
         requiredReports[ModelVerdict.DIFF] = 2;
         requiredReports[ModelVerdict.UNDETERMINED] = 1;
@@ -204,9 +212,30 @@ contract AntseedKbfAuditsV2 is AntseedModelAuditBase {
     }
 
     function setValidityEpochs(uint8 epochs) external onlyOwner {
-        if (epochs < MIN_VALIDITY_EPOCHS || epochs > MAX_VALIDITY_EPOCHS) revert InvalidValue();
+        if (epochs == 0 || epochs > MAX_VALIDITY_EPOCHS) revert InvalidValue();
         validityEpochs = epochs;
         emit ValidityEpochsSet(epochs);
+    }
+
+    function setCreditsPerAudit(uint32 credits) external onlyOwner {
+        if (credits == 0) revert InvalidValue();
+        creditsPerAudit = credits;
+        emit CreditsPerAuditSet(credits);
+    }
+
+    /// @notice Credits an audit of `modelHash` earns; 0 removes the override so it earns
+    ///         `creditsPerAudit` again.
+    function setModelCreditsPerAudit(bytes32 modelHash, uint32 credits) external onlyOwner {
+        if (modelHash == bytes32(0)) revert InvalidValue();
+        modelCreditsPerAudit[modelHash] = credits;
+        emit ModelCreditsPerAuditSet(modelHash, credits);
+    }
+
+    /// @notice Safety limit on credited audits of one model per auditor and epoch.
+    function setMaxCreditsPerModelPerEpoch(uint32 maxCredits) external onlyOwner {
+        if (maxCredits == 0) revert InvalidValue();
+        maxCreditsPerModelPerEpoch = maxCredits;
+        emit MaxCreditsPerModelPerEpochSet(maxCredits);
     }
 
     /// @notice Applies to live effects at once; an epoch's claim cut stays what it was when recorded.
@@ -257,22 +286,27 @@ contract AntseedKbfAuditsV2 is AntseedModelAuditBase {
     //                        AUDITS
     // ═══════════════════════════════════════════════════════════════════
 
-    /// @notice Verdicts of one model's services, sorted by (agentId, serviceHash), about the current
-    ///         epoch or the one before it.
+    /// @notice Verdicts of one model's services, sorted by (agentId, serviceHash), for the current epoch.
     function submitModelAudit(
-        uint256 auditedEpoch,
+        uint256 expectedEpoch,
         bytes32 modelHash,
         bytes32 evidenceHash,
         string calldata evidenceUri,
         ServiceResult[] calldata serviceResults
     ) external {
+        uint256 epoch = currentEpoch();
+        if (epoch != expectedEpoch) revert EpochChanged();
+        if (!auditorRegistry.canActAt(msg.sender, epoch, requiredRole)) revert NotAuditor();
+        if (modelHash == bytes32(0) || evidenceHash == bytes32(0)) revert InvalidValue();
+        VerificationLib.validateUri(evidenceUri, MAX_EVIDENCE_URI_BYTES);
         uint256 count = serviceResults.length;
-        Batch memory b = _admit(auditedEpoch, modelHash, evidenceHash, evidenceUri, count);
-        uint256 tally;
-        bool newAgent;
+        if (count == 0 || count > MAX_RESULTS_PER_AUDIT) revert InvalidResults();
+
+        address payout = auditorRegistry.payoutOfAt(msg.sender, epoch);
+        uint256 nonce = auditorRegistry.revocationNonce();
+        bool anyStaked;
         bool skipAgent;
         bool stakedAgent;
-        bool creditWorthy;
         uint256 previousAgent;
         bytes32 previousService;
         for (uint256 i; i < count; ++i) {
@@ -282,24 +316,18 @@ contract AntseedKbfAuditsV2 is AntseedModelAuditBase {
                     || result.agentId < previousAgent
                     || (result.agentId == previousAgent && result.serviceHash <= previousService)
             ) revert InvalidResults();
-            newAgent = i == 0 || result.agentId != previousAgent;
-            if (newAgent) {
-                (skipAgent, stakedAgent, creditWorthy) = _checkAgent(result.agentId, auditedEpoch, modelHash, b.payout);
+            if (i == 0 || result.agentId != previousAgent) {
+                (skipAgent, stakedAgent) = _checkAgent(result.agentId, epoch, modelHash, payout);
+                if (stakedAgent) anyStaked = true;
                 previousAgent = result.agentId;
             }
             previousService = result.serviceHash;
             if (skipAgent) continue;
-            if (creditWorthy) {
-                tally =
-                    _tally(tally, newAgent, result.verdict == ModelVerdict.SAME || result.verdict == ModelVerdict.DIFF);
-            }
-            _report(result.agentId, result.serviceHash, result.verdict, b, stakedAgent, creditWorthy);
+            _report(result.agentId, result.serviceHash, modelHash, result.verdict, epoch, nonce, stakedAgent);
         }
 
-        emit ModelAudited(
-            modelHash, msg.sender, auditedEpoch, evidenceHash, evidenceUri, count, uint64(tally >> 64), uint64(tally)
-        );
-        _creditRoutine(auditedEpoch, modelHash, b.payout, tally);
+        emit ModelAudited(modelHash, msg.sender, epoch, evidenceHash, evidenceUri, count);
+        if (anyStaked) _creditAudit(epoch, modelHash, payout);
     }
 
     // ═══════════════════════════════════════════════════════════════════
@@ -330,20 +358,28 @@ contract AntseedKbfAuditsV2 is AntseedModelAuditBase {
     //                        VIEWS
     // ═══════════════════════════════════════════════════════════════════
 
+    function creditsFor(bytes32 modelHash) public view returns (uint256) {
+        uint32 credits = modelCreditsPerAudit[modelHash];
+        return credits == 0 ? creditsPerAudit : credits;
+    }
+
+    function reportKey(uint256 epoch, uint256 agentId, bytes32 serviceHash, bytes32 modelHash, uint256 round)
+        public
+        pure
+        returns (bytes32)
+    {
+        return keccak256(abi.encode(epoch, agentId, serviceHash, modelHash, round));
+    }
+
     /// @notice The service's report round: only reports made in it count. It moves when the
     ///         service's DIFF state moves, when the owner clears it and when any auditor loses a role.
     function reportRound(uint256 agentId, bytes32 serviceHash) external view returns (uint256) {
         return _round(agentId, serviceHash, auditorRegistry.revocationNonce());
     }
 
-    /// @notice The report round of reports about `epoch`, under that epoch's roster.
-    function reportRoundAt(uint256 epoch, uint256 agentId, bytes32 serviceHash) external view returns (uint256) {
-        return _round(agentId, serviceHash, auditorRegistry.revocationNonceAt(epoch));
-    }
-
     /// @notice The report of `auditor` under `key`.
     function reportOf(bytes32 key, address auditor) external view returns (ModelVerdict) {
-        return _reports[key][auditor].verdict;
+        return _reports[key][auditor];
     }
 
     function reportCount(bytes32 key, ModelVerdict verdict) external view returns (uint256) {
@@ -373,61 +409,55 @@ contract AntseedKbfAuditsV2 is AntseedModelAuditBase {
     }
 
     // ═══════════════════════════════════════════════════════════════════
-    //                        INTERNAL: REPORTS
+    //                        INTERNAL: REPORTS & CREDITS
     // ═══════════════════════════════════════════════════════════════════
 
     function _round(uint256 agentId, bytes32 serviceHash, uint256 nonce) private view returns (uint256) {
         return _diffChanges[agentId][serviceHash] + _serviceClears[agentId][serviceHash] + nonce;
     }
 
+    function _checkAgent(uint256 agentId, uint256 epoch, bytes32 modelHash, address payout)
+        private
+        returns (bool skip, bool staked)
+    {
+        if (agentId == 0) revert VerificationLib.UnknownAgent();
+        (bool known, address owner) = VerificationLib.agentOwner(identityRegistry, agentId);
+        if (!known) {
+            emit UnknownAgentSkipped(agentId, modelHash);
+            return (true, false);
+        }
+        if (owner == msg.sender || owner == payout) revert VerificationLib.SelfAudit();
+        staked = VerificationLib.poolWeight(sellerPools, agentId, epoch) != 0;
+    }
+
     function _report(
         uint256 agentId,
         bytes32 serviceHash,
+        bytes32 modelHash,
         ModelVerdict verdict,
-        Batch memory b,
-        bool stakedAgent,
-        bool creditWorthy
+        uint256 epoch,
+        uint256 nonce,
+        bool stakedAgent
     ) private {
-        uint256 round = _round(agentId, serviceHash, b.nonce);
-        bytes32 key = reportKey(b.epoch, agentId, serviceHash, b.modelHash, round);
-        bool addsSupport = _vote(key, msg.sender, verdict);
-        bool diff = verdict == ModelVerdict.DIFF;
-        uint256 required = _requiredFor(verdict, agentId, serviceHash, b.nowEpoch);
-        uint256 reports = _reportCounts[key][verdict];
-        // A DIFF counts only auditors that can still act for the epoch.
-        if (diff && reports >= required) reports = _liveDiffReporters(key, b.epoch, false, 0, b.modelHash);
-        emit ServiceAudited(agentId, serviceHash, msg.sender, b.modelHash, verdict, round, reports, required);
-        if (reports < required) return;
-        // A repeat confirms only a verdict this key has not recorded yet (`requiredReports` lowered),
-        // so one auditor can never flip a service back and forth.
-        uint8 bit = uint8(1) << uint8(verdict);
-        uint8 recorded = _recordedVerdicts[key];
-        if (!addsSupport && recorded & bit != 0) return;
-        _recordedVerdicts[key] = recorded | bit;
-
-        _record(agentId, serviceHash, b.modelHash, verdict, b.epoch, stakedAgent);
-        if (diff) _confirmDiff(key, b.epoch, agentId, serviceHash, b.modelHash, creditWorthy);
-    }
-
-    /// @dev Moves `auditor`'s vote under `key` to `verdict` and lists a first DIFF once. Returns
-    ///      whether the vote changed.
-    function _vote(bytes32 key, address auditor, ModelVerdict verdict) private returns (bool addsSupport) {
-        Vote storage v = _reports[key][auditor];
-        ModelVerdict previous = v.verdict;
-        addsSupport = previous != verdict;
+        uint256 round = _round(agentId, serviceHash, nonce);
+        bytes32 key = reportKey(epoch, agentId, serviceHash, modelHash, round);
+        ModelVerdict previous = _reports[key][msg.sender];
+        bool addsSupport = previous != verdict;
         if (addsSupport) {
             if (previous != ModelVerdict.NONE) _reportCounts[key][previous] -= 1;
             _reportCounts[key][verdict] += 1;
-            v.verdict = verdict;
+            _reports[key][msg.sender] = verdict;
         }
-        if (verdict == ModelVerdict.DIFF && !v.diffListed) {
-            v.diffListed = true;
-            _diffReporters[key].push(auditor);
-        }
+        uint256 reports = _reportCounts[key][verdict];
+        uint256 required = _requiredFor(verdict, agentId, serviceHash, epoch);
+        emit ServiceAudited(agentId, serviceHash, msg.sender, modelHash, verdict, round, reports, required);
+        if (reports < required || (!addsSupport && required != 1)) return;
+
+        _record(agentId, serviceHash, modelHash, verdict, epoch, stakedAgent);
     }
 
-    /// @dev Reporters `verdict` needs; replacing a live DIFF takes at least `diffReplacementReports`.
-    function _requiredFor(ModelVerdict verdict, uint256 agentId, bytes32 serviceHash, uint256 nowEpoch)
+    /// @dev Auditors `verdict` needs; replacing a live DIFF takes at least `diffReplacementReports`.
+    function _requiredFor(ModelVerdict verdict, uint256 agentId, bytes32 serviceHash, uint256 epoch)
         private
         view
         returns (uint256 required)
@@ -435,42 +465,22 @@ contract AntseedKbfAuditsV2 is AntseedModelAuditBase {
         required = requiredReports[verdict];
         if (
             verdict != ModelVerdict.DIFF && diffReplacementReports > required
-                && _liveModel(_services[agentId][serviceHash], nowEpoch) == ModelVerdict.DIFF
+                && _liveModel(_services[agentId][serviceHash], epoch) == ModelVerdict.DIFF
         ) required = diffReplacementReports;
     }
 
-    /// @dev Counts (and with `pay`, credits the `payoutOfAt` recipient of) the listed DIFF auditors
-    ///      that still report DIFF under `key` and can still act for `epoch`.
-    function _liveDiffReporters(bytes32 key, uint256 epoch, bool pay, uint256 bonus, bytes32 modelHash)
-        private
-        returns (uint256 live)
-    {
-        address[] storage auditors = _diffReporters[key];
-        uint256 count = auditors.length;
-        for (uint256 i; i < count; ++i) {
-            address auditor = auditors[i];
-            if (_reports[key][auditor].verdict != ModelVerdict.DIFF || !_canAct(auditor, epoch)) continue;
-            ++live;
-            if (pay && bonus != 0) _credit(epoch, auditorRegistry.payoutOfAt(auditor, epoch), modelHash, true, bonus);
-        }
-    }
-
-    /// @dev The first confirmation of a DIFF for (epoch, agent, service, model) pays every reporter
-    ///      that still reports DIFF in the confirming round and can still act.
-    function _confirmDiff(
-        bytes32 key,
-        uint256 epoch,
-        uint256 agentId,
-        bytes32 serviceHash,
-        bytes32 modelHash,
-        bool creditWorthy
-    ) private {
-        bytes32 confirmation = confirmationKey(epoch, agentId, serviceHash, modelHash);
-        if (diffConfirmed[confirmation]) return;
-        diffConfirmed[confirmation] = true;
-        uint256 bonus = _confirmationBonus(creditWorthy, modelHash);
-        uint256 paid = _liveDiffReporters(key, epoch, true, bonus, modelHash);
-        emit DiffConfirmed(epoch, agentId, serviceHash, modelHash, paid);
+    /// @dev `creditsFor(modelHash)` credits per audit, for at most `maxCreditsPerModelPerEpoch`
+    ///      credited audits per auditor, model and epoch. A rewards contract that refuses never
+    ///      blocks a verdict.
+    function _creditAudit(uint256 epoch, bytes32 modelHash, address payout) private {
+        if (creditedAudits[epoch][msg.sender][modelHash] >= maxCreditsPerModelPerEpoch) return;
+        uint256 requested = creditsFor(modelHash);
+        uint256 credited;
+        try rewards.credit(epoch, payout, requested) returns (uint256 granted) {
+            credited = granted;
+        } catch { }
+        if (credited != 0) creditedAudits[epoch][msg.sender][modelHash] += 1;
+        emit AuditCredited(epoch, payout, modelHash, requested, credited);
     }
 
     // ═══════════════════════════════════════════════════════════════════
@@ -485,11 +495,8 @@ contract AntseedKbfAuditsV2 is AntseedModelAuditBase {
         uint256 epoch,
         bool stakedAgent
     ) private {
-        // The claim cut of the audited epoch lands even when a newer status already exists.
         if (verdict == ModelVerdict.DIFF && stakedAgent) _recordEpochDiff(epoch, agentId, serviceHash);
         ModelServiceStatus storage service = _services[agentId][serviceHash];
-        // A report about the grace epoch never replaces a status from the current one.
-        if (epoch < service.epoch) return;
         if (service.modelHash != modelHash) {
             if (service.modelHash != bytes32(0)) _resetService(agentId, serviceHash, service, epoch);
             service.modelHash = modelHash;

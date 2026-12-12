@@ -384,11 +384,11 @@ contract AntseedVerificationModulesIntegrationTest is StateAuditTestBase {
         bytes32 serviceB = bytes32(uint256(2));
         verificationRegistry.setGraceSeconds(1 days);
         rewards.setGraceSeconds(1 days);
-        _kbfCredits();
+        _kbfAndBillingCredits();
         billingPools.setPower(AGENT, n + 1, 1e18);
 
-        // Epoch N on the built-in roster: the first DIFF.
-        _kbfReport(kbfAuditors[0], n, serviceA, AntseedKbfAuditsV2.ModelVerdict.DIFF);
+        // Epoch N on the built-in roster: the first billing FAULT.
+        _billingFaultFrom(billingAuditors[0], n, serviceA);
 
         address enclaveA = address(0xE1);
         address enclaveB = address(0xE2);
@@ -407,20 +407,25 @@ contract AntseedVerificationModulesIntegrationTest is StateAuditTestBase {
         _enterEpoch(n + 1, 50);
         assertLt(block.timestamp, verificationRegistry.epochStartTime(n + 1) + 1 days, "inside the grace");
 
-        // Grace report about N: built-in roster and nonce, so it completes N's quorum.
-        assertEq(kbf.reportRoundAt(n, AGENT, serviceA), registry.revocationNonceAt(n));
-        _kbfReport(kbfAuditors[1], n, serviceA, AntseedKbfAuditsV2.ModelVerdict.DIFF);
-        assertEq(uint8(kbf.liveModelVerdict(AGENT, serviceA)), uint8(AntseedKbfAuditsV2.ModelVerdict.DIFF));
-        assertGt(rewards.recipientCredits(address(kbf), n, kbfAuditors[1]), 0, "the built-in key is credited");
-        // A built-in key is no auditor of the new epoch.
+        // Grace report about N (billing): built-in roster and nonce, so it completes N's quorum.
+        assertEq(billing.reportRoundAt(n, AGENT, serviceA), registry.revocationNonceAt(n));
+        _billingFaultFrom(billingAuditors[1], n, serviceA);
+        assertEq(
+            uint8(billing.serviceStatus(AGENT, serviceA).verdict), uint8(AntseedBillingAudits.BillingVerdict.FAULT)
+        );
+        assertGt(rewards.recipientCredits(address(billing), n, billingAuditors[1]), 0, "the built-in key is credited");
+        // KBF accepts only the current epoch; a built-in key is no auditor of the new epoch.
+        vm.prank(kbfAuditors[1]);
+        vm.expectRevert(AntseedKbfAuditsV2.EpochChanged.selector);
+        kbf.submitModelAudit(n, KBF_MODEL, keccak256("evidence"), "ipfs://example", _kbfList(serviceA));
         vm.prank(kbfAuditors[0]);
-        vm.expectRevert(AntseedModelAuditBase.NotAuditor.selector);
+        vm.expectRevert(AntseedKbfAuditsV2.NotAuditor.selector);
         kbf.submitModelAudit(n + 1, KBF_MODEL, keccak256("evidence"), "ipfs://example", _kbfList(serviceB));
 
         // Reports about N + 1: the backend's roster, recipients and nonce.
-        assertEq(kbf.reportRoundAt(n + 1, AGENT, serviceB), ((n + 1) << 128) + 3);
+        assertEq(kbf.reportRound(AGENT, serviceB), ((n + 1) << 128) + 3);
         _kbfReport(enclaveA, n + 1, serviceB, AntseedKbfAuditsV2.ModelVerdict.DIFF);
-        bytes32 keyB = kbf.reportKey(n + 1, AGENT, serviceB, KBF_MODEL, kbf.reportRoundAt(n + 1, AGENT, serviceB));
+        bytes32 keyB = kbf.reportKey(n + 1, AGENT, serviceB, KBF_MODEL, kbf.reportRound(AGENT, serviceB));
         assertEq(kbf.reportCount(keyB, AntseedKbfAuditsV2.ModelVerdict.DIFF), 1);
         assertEq(uint8(kbf.reportOf(keyB, enclaveA)), uint8(AntseedKbfAuditsV2.ModelVerdict.DIFF));
         assertEq(uint8(kbf.liveModelVerdict(AGENT, serviceB)), uint8(AntseedKbfAuditsV2.ModelVerdict.NONE));
@@ -435,18 +440,21 @@ contract AntseedVerificationModulesIntegrationTest is StateAuditTestBase {
         assertEq(rewards.recipientCredits(address(kbf), n + 1, enclaveA), 0);
         assertEq(rewards.recipientCredits(address(kbf), n + 1, enclaveB), 0);
 
-        // After the grace, N is closed for good.
+        // After the grace, N is closed for billing too.
         vm.warp(verificationRegistry.epochStartTime(n + 1) + 1 days);
-        vm.prank(kbfAuditors[1]);
+        vm.prank(billingAuditors[1]);
         vm.expectRevert(AntseedModelAuditBase.EpochClosed.selector);
-        kbf.submitModelAudit(n, KBF_MODEL, keccak256("evidence"), "ipfs://example", _kbfList(serviceB));
+        billing.submitBillingAudit(n, BILLED_MODEL, keccak256("evidence"), "", _billingFaultList(serviceB));
     }
 
-    /// @dev KBF earns credits: a 40% share from NOW_EPOCH and any model creditable.
-    function _kbfCredits() private {
+    /// @dev KBF and billing earn credits from NOW_EPOCH.
+    function _kbfAndBillingCredits() private {
         gate.setCurrentEpoch(NOW_EPOCH - 1);
+        rewards.setAudit(address(billing), true, IAntseedVerificationRewards.AuditMode.PRO_RATA);
         rewards.setAuditShareBps(address(kbf), 4_000);
+        rewards.setAuditShareBps(address(billing), 4_000);
         rewards.setRewardsStartEpoch(address(kbf), 0);
+        rewards.setRewardsStartEpoch(address(billing), 0);
         gate.setCurrentEpoch(NOW_EPOCH);
         AntseedModelAuditBase.CreditParams memory p;
         (
@@ -457,9 +465,29 @@ contract AntseedVerificationModulesIntegrationTest is StateAuditTestBase {
             p.maxCreditedAuditsPerModelPerEpoch,
             p.requireAllowlistedModelForCredits,
             p.minPoolPowerForCredits
-        ) = kbf.creditParams();
+        ) = billing.creditParams();
         p.requireAllowlistedModelForCredits = false;
-        kbf.setCreditParams(p);
+        billing.setCreditParams(p);
+    }
+
+    function _billingFaultList(bytes32 service)
+        private
+        pure
+        returns (AntseedBillingAudits.ServiceBillingResult[] memory list)
+    {
+        list = new AntseedBillingAudits.ServiceBillingResult[](1);
+        list[0].agentId = AGENT;
+        list[0].serviceHash = service;
+        list[0].verdict = AntseedBillingAudits.BillingVerdict.FAULT;
+        list[0].faultFlags = BillingCodes.FAULT_INPUT_OVERBILL;
+        list[0].cacheStatus = AntseedBillingAudits.CacheStatus.UNMEASURED;
+        list[0].cacheDiscountBps = type(uint16).max;
+        list[0].diagnosticsHash = keccak256("diagnostics");
+    }
+
+    function _billingFaultFrom(address auditor, uint256 epoch, bytes32 service) private {
+        vm.prank(auditor);
+        billing.submitBillingAudit(epoch, BILLED_MODEL, keccak256("evidence"), "", _billingFaultList(service));
     }
 
     function _kbfList(bytes32 service) private pure returns (AntseedKbfAuditsV2.ServiceResult[] memory list) {

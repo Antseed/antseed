@@ -5,13 +5,12 @@ import { IAntseedVerificationRewards } from "../../../interfaces/IAntseedVerific
 import { IVerificationModule } from "../../../interfaces/IVerificationModule.sol";
 import { AntseedAuditorRegistry } from "../../../verification/AntseedAuditorRegistry.sol";
 import { AntseedKbfAuditsV2 } from "../../../verification/modules/AntseedKbfAuditsV2.sol";
-import { AntseedModelAuditBase } from "../../../verification/base/AntseedModelAuditBase.sol";
+import { AntseedVerificationModuleBase } from "../../../verification/base/AntseedVerificationModuleBase.sol";
 import { VerificationLib } from "../../../verification/lib/VerificationLib.sol";
 import { MockERC8004Registry } from "../../mocks/MockERC8004Registry.sol";
 import { MockVerificationEmissionsGate } from "../../mocks/MockVerificationEmissionsGate.sol";
 import { MockVerificationSellerPools } from "../../mocks/MockVerificationSellerPools.sol";
 import { ActivityTestBase } from "./ActivityTestBase.sol";
-import { AntseedVerificationModuleBase } from "../../../verification/base/AntseedVerificationModuleBase.sol";
 
 contract AntseedKbfAuditsV2Test is ActivityTestBase {
     uint256 private constant EPOCH = 5;
@@ -56,10 +55,6 @@ contract AntseedKbfAuditsV2Test is ActivityTestBase {
             address(this)
         );
         _registerModule(KBF_SLOT, address(kbf));
-        bytes32[] memory models = new bytes32[](2);
-        models[0] = MODEL_A;
-        models[1] = MODEL_B;
-        kbf.setModelCredits(models, 1);
         rewards.setAudit(address(kbf), true, IAntseedVerificationRewards.AuditMode.PRO_RATA);
         rewards.setAuditShareBps(address(kbf), 4_000);
         rewards.setRewardsStartEpoch(address(kbf), 0);
@@ -113,99 +108,37 @@ contract AntseedKbfAuditsV2Test is ActivityTestBase {
         return kbf.reportKey(EPOCH, agentId, SERVICE_A, MODEL_A, kbf.reportRound(agentId, SERVICE_A));
     }
 
-    function _creditParams() private view returns (AntseedModelAuditBase.CreditParams memory p) {
-        (
-            p.creditsPerAudit,
-            p.confirmedBonusCredits,
-            p.minRealResultsBps,
-            p.minStakedAgentsForCredits,
-            p.maxCreditedAuditsPerModelPerEpoch,
-            p.requireAllowlistedModelForCredits,
-            p.minPoolPowerForCredits
-        ) = kbf.creditParams();
-    }
-
-    function _models(bytes32 model) private pure returns (bytes32[] memory models) {
-        models = new bytes32[](1);
-        models[0] = model;
-    }
-
     // ── admission ────────────────────────────────────────────────────
 
     function test_admission_needsKbfRole() public {
         vm.prank(address(0xE0A));
-        vm.expectRevert(AntseedModelAuditBase.NotAuditor.selector);
+        vm.expectRevert(AntseedKbfAuditsV2.NotAuditor.selector);
         kbf.submitModelAudit(EPOCH, MODEL_A, EVIDENCE, EVIDENCE_URI, _one(agentId, SERVICE_A, SAME));
 
-        address quorumOnly = address(0x0904);
-        _addAuditor(quorumOnly, registry.ROLE_ACTIVITY_QUORUM());
-        vm.prank(quorumOnly);
-        vm.expectRevert(AntseedModelAuditBase.NotAuditor.selector);
+        address billingOnly = address(0x0904);
+        _addAuditor(billingOnly, registry.ROLE_BILLING());
+        vm.prank(billingOnly);
+        vm.expectRevert(AntseedKbfAuditsV2.NotAuditor.selector);
         kbf.submitModelAudit(EPOCH, MODEL_A, EVIDENCE, EVIDENCE_URI, _one(agentId, SERVICE_A, SAME));
 
         registry.setAuditorRoles(auditorA, 0);
         vm.prank(auditorA);
-        vm.expectRevert(AntseedModelAuditBase.NotAuditor.selector);
+        vm.expectRevert(AntseedKbfAuditsV2.NotAuditor.selector);
         kbf.submitModelAudit(EPOCH, MODEL_A, EVIDENCE, EVIDENCE_URI, _one(agentId, SERVICE_A, SAME));
     }
 
-    /// @dev Option 3.5: the current epoch and the grace epoch before it are open, nothing else.
-    function test_admission_currentOrGraceEpoch() public {
-        vm.startPrank(auditorA);
-        vm.expectRevert(AntseedModelAuditBase.EpochClosed.selector);
-        kbf.submitModelAudit(EPOCH - 2, MODEL_A, EVIDENCE, EVIDENCE_URI, _one(agentId, SERVICE_A, SAME));
-        vm.expectRevert(AntseedModelAuditBase.EpochClosed.selector);
-        kbf.submitModelAudit(EPOCH + 1, MODEL_A, EVIDENCE, EVIDENCE_URI, _one(agentId, SERVICE_A, SAME));
-        kbfPools.setPower(agentId, EPOCH - 1, 1e18);
-        kbf.submitModelAudit(EPOCH - 1, MODEL_A, EVIDENCE, EVIDENCE_URI, _one(agentId, SERVICE_A, SAME));
-        vm.stopPrank();
-        AntseedKbfAuditsV2.ModelServiceStatus memory status = kbf.serviceStatus(agentId, SERVICE_A);
-        assertEq(status.epoch, EPOCH - 1);
-        assertEq(status.validUntilEpoch, EPOCH + 1, "counted from the audited epoch");
-        assertEq(uint8(_verdict()), uint8(SAME));
-    }
-
-    /// @dev With the default window (no grace) the previous epoch is closed, as in M003.
-    function test_admission_defaultWindowClosesThePreviousEpoch() public {
-        verificationRegistry.setGraceSeconds(0);
-        kbfPools.setPower(agentId, EPOCH - 1, 1e18);
-        vm.prank(auditorA);
-        vm.expectRevert(AntseedModelAuditBase.EpochClosed.selector);
-        kbf.submitModelAudit(EPOCH - 1, MODEL_A, EVIDENCE, EVIDENCE_URI, _one(agentId, SERVICE_A, SAME));
-        _report(auditorA, SAME);
-        assertEq(kbf.reportCount(_key(), SAME), 1, "the running epoch stays open");
-    }
-
-    /// @dev A one-day grace: audits of E land until a day into E + 1 and close at that second,
-    ///      when E becomes final.
-    function test_admission_subEpochGrace() public {
+    /// @dev Matches old KBF: only the current epoch is accepted, regardless of registry graceSeconds.
+    function test_admission_currentEpochOnly() public {
         verificationRegistry.setGraceSeconds(1 days);
-        _enterEpoch(EPOCH + 1, 0);
-        uint256 start = verificationRegistry.epochStartTime(EPOCH + 1);
-        vm.warp(start + 1 days - 1);
-        vm.prank(auditorA);
+        kbfPools.setPower(agentId, EPOCH - 1, 1e18);
+        vm.startPrank(auditorA);
+        vm.expectRevert(AntseedKbfAuditsV2.EpochChanged.selector);
+        kbf.submitModelAudit(EPOCH - 1, MODEL_A, EVIDENCE, EVIDENCE_URI, _one(agentId, SERVICE_A, SAME));
+        vm.expectRevert(AntseedKbfAuditsV2.EpochChanged.selector);
+        kbf.submitModelAudit(EPOCH + 1, MODEL_A, EVIDENCE, EVIDENCE_URI, _one(agentId, SERVICE_A, SAME));
         kbf.submitModelAudit(EPOCH, MODEL_A, EVIDENCE, EVIDENCE_URI, _one(agentId, SERVICE_A, SAME));
-        assertFalse(verificationRegistry.claimableAt(EPOCH));
-        vm.warp(start + 1 days);
-        assertTrue(verificationRegistry.claimableAt(EPOCH));
-        vm.prank(auditorB);
-        vm.expectRevert(AntseedModelAuditBase.EpochClosed.selector);
-        kbf.submitModelAudit(EPOCH, MODEL_A, EVIDENCE, EVIDENCE_URI, _one(agentId, SERVICE_A, SAME));
-    }
-
-    /// @dev Option 3.5: a grace-epoch DIFF cuts that epoch's claim, but never replaces a newer status.
-    function test_graceEpoch_diffCutsItsEpochButNeverReplacesNewerStatus() public {
-        _enterEpoch(EPOCH + 1, 0);
-        kbfPools.setPower(agentId, EPOCH + 1, 1e18);
-        _report(auditorC, SAME);
-        vm.prank(auditorA);
-        kbf.submitModelAudit(EPOCH, MODEL_A, EVIDENCE, EVIDENCE_URI, _one(agentId, SERVICE_A, DIFF));
-        vm.prank(auditorB);
-        kbf.submitModelAudit(EPOCH, MODEL_A, EVIDENCE, EVIDENCE_URI, _one(agentId, SERVICE_A, DIFF));
-        assertEq(kbf.epochDiff(EPOCH, agentId).count, 1, "the grace epoch's claim is cut");
-        assertEq(verificationRegistry.agentClaimBps(agentId, EPOCH), BPS - 400);
-        assertEq(uint8(_verdict()), uint8(SAME), "the newer SAME stays live");
-        assertEq(kbf.serviceStatus(agentId, SERVICE_A).epoch, EPOCH + 1);
+        vm.stopPrank();
+        assertEq(uint8(_verdict()), uint8(SAME));
     }
 
     function test_selfAudit_ownerAndPayoutRecipient() public {
@@ -228,13 +161,13 @@ contract AntseedKbfAuditsV2Test is ActivityTestBase {
         kbf.submitModelAudit(EPOCH, bytes32(0), EVIDENCE, EVIDENCE_URI, _one(agentId, SERVICE_A, SAME));
         vm.expectRevert(AntseedVerificationModuleBase.InvalidValue.selector);
         kbf.submitModelAudit(EPOCH, MODEL_A, bytes32(0), EVIDENCE_URI, _one(agentId, SERVICE_A, SAME));
-        vm.expectRevert(AntseedModelAuditBase.InvalidResults.selector);
+        vm.expectRevert(AntseedKbfAuditsV2.InvalidResults.selector);
         kbf.submitModelAudit(EPOCH, MODEL_A, EVIDENCE, EVIDENCE_URI, new AntseedKbfAuditsV2.ServiceResult[](0));
-        vm.expectRevert(AntseedModelAuditBase.InvalidResults.selector);
+        vm.expectRevert(AntseedKbfAuditsV2.InvalidResults.selector);
         kbf.submitModelAudit(EPOCH, MODEL_A, EVIDENCE, EVIDENCE_URI, new AntseedKbfAuditsV2.ServiceResult[](257));
-        vm.expectRevert(AntseedModelAuditBase.InvalidResults.selector);
+        vm.expectRevert(AntseedKbfAuditsV2.InvalidResults.selector);
         kbf.submitModelAudit(EPOCH, MODEL_A, EVIDENCE, EVIDENCE_URI, _one(agentId, bytes32(0), SAME));
-        vm.expectRevert(AntseedModelAuditBase.InvalidResults.selector);
+        vm.expectRevert(AntseedKbfAuditsV2.InvalidResults.selector);
         kbf.submitModelAudit(EPOCH, MODEL_A, EVIDENCE, EVIDENCE_URI, _one(agentId, SERVICE_A, NONE));
         vm.expectRevert(VerificationLib.UnknownAgent.selector);
         kbf.submitModelAudit(EPOCH, MODEL_A, EVIDENCE, EVIDENCE_URI, _one(0, SERVICE_A, SAME));
@@ -242,14 +175,14 @@ contract AntseedKbfAuditsV2Test is ActivityTestBase {
         AntseedKbfAuditsV2.ServiceResult[] memory list = new AntseedKbfAuditsV2.ServiceResult[](2);
         list[0] = AntseedKbfAuditsV2.ServiceResult(agentId, SERVICE_B, SAME);
         list[1] = AntseedKbfAuditsV2.ServiceResult(agentId, SERVICE_A, SAME);
-        vm.expectRevert(AntseedModelAuditBase.InvalidResults.selector);
+        vm.expectRevert(AntseedKbfAuditsV2.InvalidResults.selector);
         kbf.submitModelAudit(EPOCH, MODEL_A, EVIDENCE, EVIDENCE_URI, list);
         list[1] = AntseedKbfAuditsV2.ServiceResult(agentId, SERVICE_B, SAME);
-        vm.expectRevert(AntseedModelAuditBase.InvalidResults.selector);
+        vm.expectRevert(AntseedKbfAuditsV2.InvalidResults.selector);
         kbf.submitModelAudit(EPOCH, MODEL_A, EVIDENCE, EVIDENCE_URI, list);
         list[0] = AntseedKbfAuditsV2.ServiceResult(agentId2, SERVICE_A, SAME);
         list[1] = AntseedKbfAuditsV2.ServiceResult(agentId, SERVICE_A, SAME);
-        vm.expectRevert(AntseedModelAuditBase.InvalidResults.selector);
+        vm.expectRevert(AntseedKbfAuditsV2.InvalidResults.selector);
         kbf.submitModelAudit(EPOCH, MODEL_A, EVIDENCE, EVIDENCE_URI, list);
         vm.stopPrank();
     }
@@ -267,12 +200,22 @@ contract AntseedKbfAuditsV2Test is ActivityTestBase {
         vm.stopPrank();
     }
 
+    function test_evidenceUriRejectsUnsafeCharacters() public {
+        string[5] memory rejected = ["ipfs://a b", "ipfs://a\"b", "ipfs://<x>", "ipfs://a\\b", "ipfs://a`b"];
+        vm.startPrank(auditorA);
+        for (uint256 i; i < rejected.length; ++i) {
+            vm.expectRevert(VerificationLib.InvalidUri.selector);
+            kbf.submitModelAudit(EPOCH, MODEL_A, EVIDENCE, rejected[i], _one(agentId, SERVICE_A, SAME));
+        }
+        vm.stopPrank();
+    }
+
     function test_unknownAgentSkipped() public {
         AntseedKbfAuditsV2.ServiceResult[] memory list = new AntseedKbfAuditsV2.ServiceResult[](2);
         list[0] = AntseedKbfAuditsV2.ServiceResult(agentId, SERVICE_A, SAME);
         list[1] = AntseedKbfAuditsV2.ServiceResult(999, SERVICE_A, DIFF);
         vm.expectEmit(true, true, false, false, address(kbf));
-        emit AntseedModelAuditBase.UnknownAgentSkipped(999, MODEL_A);
+        emit AntseedKbfAuditsV2.UnknownAgentSkipped(999, MODEL_A);
         _submit(auditorA, MODEL_A, list);
         assertEq(uint8(_verdict()), uint8(SAME));
         assertEq(uint8(kbf.liveModelVerdict(999, SERVICE_A)), 0);
@@ -294,60 +237,49 @@ contract AntseedKbfAuditsV2Test is ActivityTestBase {
         );
     }
 
-    function test_diff_needsTwoReportersAndPaysConfirmationBonus() public {
-        _report(auditorA, DIFF);
-        assertEq(uint8(_verdict()), 0, "one DIFF is not enough");
-        assertEq(_credits(auditorA), 1, "routine credit only");
-
-        _report(auditorB, DIFF);
-        assertEq(uint8(_verdict()), uint8(DIFF));
-        assertTrue(kbf.diffConfirmed(kbf.confirmationKey(EPOCH, agentId, SERVICE_A, MODEL_A)));
-        assertEq(_credits(auditorA), 1 + 2, "confirmation bonus");
-        assertEq(_credits(auditorB), 2, "bonus only: the model's routine credit went to the first audit");
-
-        _report(auditorC, DIFF);
-        assertEq(_credits(auditorC), 0, "a DIFF after the confirmation earns nothing");
-    }
-
-    function test_diff_votesTrackAuditorAndCreditsRouteToPayout() public {
+    function test_diff_needsTwoAuditorsAndRoutesCreditsToPayout() public {
         address coldA = address(0xC01A);
         address coldB = address(0xC01B);
         _payoutNow(auditorA, coldA);
         _payoutNow(auditorB, coldB);
+
         _report(auditorA, DIFF);
+        assertEq(uint8(_verdict()), 0, "one DIFF is not enough");
         assertEq(uint8(kbf.reportOf(_key(), auditorA)), uint8(DIFF), "keyed by auditor, not payout");
         assertEq(uint8(kbf.reportOf(_key(), coldA)), 0);
-        assertEq(uint8(_verdict()), 0);
+        assertEq(rewards.recipientCredits(address(kbf), EPOCH, coldA), 1, "routine credit only");
 
         _report(auditorB, DIFF);
         assertEq(uint8(_verdict()), uint8(DIFF));
-        assertEq(rewards.recipientCredits(address(kbf), EPOCH, coldA), 1 + 2);
-        assertEq(rewards.recipientCredits(address(kbf), EPOCH, coldB), 2);
+        assertEq(rewards.recipientCredits(address(kbf), EPOCH, coldA), 1, "no DIFF confirmation bonus");
+        assertEq(rewards.recipientCredits(address(kbf), EPOCH, coldB), 1, "each auditor earns its own routine credit");
         assertEq(rewards.recipientCredits(address(kbf), EPOCH, auditorA), 0);
         assertEq(rewards.recipientCredits(address(kbf), EPOCH, auditorB), 0);
     }
 
-    function test_diff_bonusOnlyForReportersStillReportingDiff() public {
+    function test_diff_sameAuditorRepeatDoesNotConfirmAlone() public {
         _report(auditorA, DIFF);
-        _report(auditorA, SAME);
-        assertEq(uint8(_verdict()), uint8(SAME), "the reporter switched to SAME");
-        // SAME recorded: the DIFF state did not move (no DIFF yet), so the round is the same.
-        _report(auditorB, DIFF);
-        _report(auditorC, DIFF);
-        assertEq(uint8(_verdict()), uint8(DIFF));
-        assertEq(_credits(auditorA), 1, "listed as a DIFF reporter, but its report is SAME now");
-        assertEq(_credits(auditorB), 2);
-        assertEq(_credits(auditorC), 2);
+        _report(auditorA, DIFF);
+        assertEq(kbf.reportCount(_key(), DIFF), 1);
+        assertEq(uint8(_verdict()), 0);
     }
 
-    /// @dev N4: by default one report cannot clear a live DIFF, whatever `requiredReports` says.
-    function test_n4_oneReportDoesNotClearLiveDiff() public {
-        assertEq(kbf.diffReplacementReports(), 2);
+    /// @dev Matches old KBF: `diffReplacementReports` defaults to 1, and owner can raise it to 2.
+    function test_diffReplacementReports_defaultsToOneAndConfigurable() public {
+        assertEq(kbf.diffReplacementReports(), 1);
+        _report(auditorA, DIFF);
+        _report(auditorB, DIFF);
+        assertEq(uint8(_verdict()), uint8(DIFF));
+
+        _report(auditorC, SAME);
+        assertEq(uint8(_verdict()), uint8(SAME), "default 1 replaces a live DIFF");
+
+        kbf.setDiffReplacementReports(2);
         _report(auditorA, DIFF);
         _report(auditorB, DIFF);
         assertEq(uint8(_verdict()), uint8(DIFF));
         _report(auditorC, SAME);
-        assertEq(uint8(_verdict()), uint8(DIFF), "one SAME cannot replace a live DIFF");
+        assertEq(uint8(_verdict()), uint8(DIFF), "one SAME cannot replace when diffReplacementReports is 2");
         _report(auditorD, SAME);
         assertEq(uint8(_verdict()), uint8(SAME));
     }
@@ -371,10 +303,9 @@ contract AntseedKbfAuditsV2Test is ActivityTestBase {
         kbf.clearModelServiceStatuses(agentId, services);
         assertEq(uint8(_verdict()), 0);
         _report(auditorC, DIFF);
-        assertEq(uint8(_verdict()), 0, "a fresh round needs two reporters again");
+        assertEq(uint8(_verdict()), 0, "a fresh round needs two auditors again");
         _report(auditorD, DIFF);
         assertEq(uint8(_verdict()), uint8(DIFF));
-        assertEq(_credits(auditorD), 0, "this epoch's DIFF was already confirmed once");
     }
 
     function test_undetermined() public {
@@ -382,99 +313,56 @@ contract AntseedKbfAuditsV2Test is ActivityTestBase {
         assertEq(uint8(_verdict()), uint8(UNDETERMINED));
         (uint32 same, uint32 diff) = kbf.modelStatus(agentId);
         assertEq(same + diff, 0);
+        assertEq(_credits(auditorA), 1, "matches old KBF: staked agent earns routine credit even on UNDETERMINED");
     }
 
-    // ── routine credits ──────────────────────────────────────────────
+    // ── credits (old KBF rules) ──────────────────────────────────────
 
-    function test_credits_needRealResultsOnStakedAgents() public {
-        _submit(auditorA, MODEL_A, _one(agentId, SERVICE_A, UNDETERMINED));
-        assertEq(_credits(auditorA), 0, "no SAME or DIFF among staked results");
+    function test_credits_perAuditorPerModelCapAndNoAllowlist() public {
+        bytes32 anyModel = keccak256("example-any-model");
+        _submit(auditorA, anyModel, _one(agentId, SERVICE_A, SAME));
+        _submit(auditorA, anyModel, _one(agentId, SERVICE_B, SAME));
+        assertEq(_credits(auditorA), 1, "capped at maxCreditsPerModelPerEpoch per auditor");
+        assertEq(kbf.creditedAudits(EPOCH, auditorA, anyModel), 1);
 
-        kbfPools.setPower(agentId2, EPOCH, 0);
-        _submit(auditorB, MODEL_A, _one(agentId2, SERVICE_A, SAME));
-        assertEq(_credits(auditorB), 0, "unstaked agents earn nothing");
+        _submit(auditorB, anyModel, _one(agentId, SERVICE_B, SAME));
+        assertEq(_credits(auditorB), 1, "each auditor earns its own credit for the model");
 
-        AntseedKbfAuditsV2.ServiceResult[] memory list = new AntseedKbfAuditsV2.ServiceResult[](5);
-        list[0] = AntseedKbfAuditsV2.ServiceResult(agentId, bytes32(uint256(11)), SAME);
-        for (uint256 i = 1; i < 5; ++i) {
-            list[i] = AntseedKbfAuditsV2.ServiceResult(agentId, bytes32(uint256(11 + i)), UNDETERMINED);
-        }
-        _submit(auditorC, MODEL_A, list);
-        assertEq(_credits(auditorC), 1, "1 of 5 real meets 20%");
+        _submit(auditorA, MODEL_B, _one(agentId, bytes32(uint256(7)), SAME));
+        assertEq(_credits(auditorA), 2, "another model");
+
+        kbf.setMaxCreditsPerModelPerEpoch(2);
+        _submit(auditorA, anyModel, _one(agentId2, SERVICE_A, SAME));
+        assertEq(_credits(auditorA), 3, "higher per-auditor cap");
     }
 
-    function test_credits_belowRealShare() public {
-        AntseedModelAuditBase.CreditParams memory p = _creditParams();
-        p.minRealResultsBps = 5_000;
-        kbf.setCreditParams(p);
-        AntseedKbfAuditsV2.ServiceResult[] memory list = new AntseedKbfAuditsV2.ServiceResult[](3);
-        list[0] = AntseedKbfAuditsV2.ServiceResult(agentId, SERVICE_A, SAME);
-        list[1] = AntseedKbfAuditsV2.ServiceResult(agentId, SERVICE_B, UNDETERMINED);
-        list[2] = AntseedKbfAuditsV2.ServiceResult(agentId, bytes32(uint256(3)), UNDETERMINED);
-        _submit(auditorA, MODEL_A, list);
-        assertEq(_credits(auditorA), 0, "1 of 3 is below 50%");
-    }
-
-    function test_credits_capPerModelPerEpochAcrossAuditors() public {
-        _submit(auditorA, MODEL_A, _one(agentId, SERVICE_A, SAME));
-        _submit(auditorB, MODEL_A, _one(agentId, SERVICE_B, SAME));
-        assertEq(_credits(auditorA), 1);
-        assertEq(_credits(auditorB), 0, "the model was already audited this epoch");
-        assertEq(kbf.creditedAudits(EPOCH, MODEL_A), 1);
-
-        _submit(auditorB, MODEL_B, _one(agentId, bytes32(uint256(7)), SAME));
-        assertEq(_credits(auditorB), 1, "another model");
-
-        AntseedModelAuditBase.CreditParams memory p = _creditParams();
-        p.maxCreditedAuditsPerModelPerEpoch = 3;
-        kbf.setCreditParams(p);
-        _submit(auditorC, MODEL_A, _one(agentId2, SERVICE_A, SAME));
-        assertEq(_credits(auditorC), 1, "a higher cap lets another audit earn");
-    }
-
-    function test_credits_perModelOverride() public {
-        kbf.setModelCredits(_models(MODEL_A), 5);
+    function test_credits_perModelOverrideAndDefault() public {
+        kbf.setCreditsPerAudit(2);
+        kbf.setModelCreditsPerAudit(MODEL_A, 5);
         assertEq(kbf.creditsFor(MODEL_A), 5);
-        assertEq(kbf.creditsFor(MODEL_B), 1);
+        assertEq(kbf.creditsFor(MODEL_B), 2);
         _report(auditorA, SAME);
         assertEq(_credits(auditorA), 5);
+
+        kbf.setModelCreditsPerAudit(MODEL_A, 0);
+        assertEq(kbf.creditsFor(MODEL_A), 2, "zero removes override and falls back to creditsPerAudit");
+        _report(auditorB, SAME);
+        assertEq(_credits(auditorB), 2);
+
         vm.expectRevert(AntseedVerificationModuleBase.InvalidValue.selector);
-        kbf.setModelCredits(_models(bytes32(0)), 1);
+        kbf.setModelCreditsPerAudit(bytes32(0), 1);
     }
 
-    /// @dev Option 3.5: a 1-wei pool earns no credits (no dust snatch), yet its verdict still lands
-    ///      and its DIFF still cuts its claim.
-    function test_credits_minPoolPowerBlocksDustSnatch() public {
-        AntseedModelAuditBase.CreditParams memory p = _creditParams();
-        p.minPoolPowerForCredits = 25_000e18;
-        kbf.setCreditParams(p);
-        kbfPools.setPower(agentId, EPOCH, 1);
-        _report(auditorA, DIFF);
-        _report(auditorB, DIFF);
-        assertEq(uint8(_verdict()), uint8(DIFF), "the verdict lands");
-        assertEq(verificationRegistry.agentClaimBps(agentId, EPOCH), BPS - 400, "and cuts the claim of a staked agent");
-        assertEq(_credits(auditorA), 0, "no routine credit");
-        assertEq(_credits(auditorB), 0, "no confirmation bonus");
-        assertEq(kbf.creditedAudits(EPOCH, MODEL_A), 0);
-
-        kbfPools.setPower(agentId2, EPOCH, 25_000e18);
-        _submit(auditorC, MODEL_A, _one(agentId2, SERVICE_A, SAME));
-        assertEq(_credits(auditorC), 1, "a pool at the minimum earns");
-    }
-
-    /// @dev Option 3.5: routine credits need `minStakedAgentsForCredits` credit-worthy results.
-    function test_credits_minStakedAgents() public {
-        AntseedModelAuditBase.CreditParams memory p = _creditParams();
-        p.minStakedAgentsForCredits = 2;
-        kbf.setCreditParams(p);
-        _submit(auditorA, MODEL_A, _one(agentId, SERVICE_A, SAME));
-        assertEq(_credits(auditorA), 0, "one agent is not enough");
-
-        AntseedKbfAuditsV2.ServiceResult[] memory list = new AntseedKbfAuditsV2.ServiceResult[](2);
-        list[0] = AntseedKbfAuditsV2.ServiceResult(agentId, SERVICE_B, SAME);
-        list[1] = AntseedKbfAuditsV2.ServiceResult(agentId2, SERVICE_A, SAME);
-        _submit(auditorB, MODEL_A, list);
-        assertEq(_credits(auditorB), 1);
+    function test_credits_unstakedAgentGetsVerdictButNoCreditAndNoClaimCut() public {
+        vm.prank(sellerOwner);
+        uint256 dummy = identity.register();
+        _submit(auditorA, MODEL_A, _one(dummy, SERVICE_A, DIFF));
+        _submit(auditorB, MODEL_A, _one(dummy, SERVICE_A, DIFF));
+        assertEq(uint8(kbf.liveModelVerdict(dummy, SERVICE_A)), uint8(DIFF), "the live verdict still lands");
+        assertEq(kbf.epochDiff(EPOCH, dummy).count, 0);
+        assertEq(verificationRegistry.agentClaimBps(dummy, EPOCH), BPS);
+        assertEq(_credits(auditorA), 0);
+        assertEq(_credits(auditorB), 0);
     }
 
     function test_credits_revertingPoolsWithholdOnlyCredits() public {
@@ -490,7 +378,7 @@ contract AntseedKbfAuditsV2Test is ActivityTestBase {
         _report(auditorB, DIFF);
         assertEq(uint8(_verdict()), uint8(DIFF));
         assertEq(_credits(auditorA), 0);
-        assertEq(kbf.creditedAudits(EPOCH, MODEL_A), 0, "an ungranted credit does not use the model's slot");
+        assertEq(kbf.creditedAudits(EPOCH, auditorA, MODEL_A), 0, "an ungranted credit does not use the auditor's slot");
 
         rewards.unpause();
         rewards.setAudit(address(kbf), false, IAntseedVerificationRewards.AuditMode.PRO_RATA);
@@ -508,70 +396,16 @@ contract AntseedKbfAuditsV2Test is ActivityTestBase {
         assertEq(kbf.epochDiff(EPOCH, agentId).count, 1);
     }
 
-    /// @dev H-03: an agent without pool power gets its live verdict, but no claim cut and no DIFF
-    ///      bonus for its reporters.
-    function test_h03_unstakedAgentDiffCutsNoClaimAndEarnsNoBonus() public {
-        vm.prank(sellerOwner);
-        uint256 dummy = identity.register();
-        _submit(auditorA, MODEL_A, _one(dummy, SERVICE_A, DIFF));
-        _submit(auditorB, MODEL_A, _one(dummy, SERVICE_A, DIFF));
-        assertEq(uint8(kbf.liveModelVerdict(dummy, SERVICE_A)), uint8(DIFF), "the live verdict still lands");
-        assertEq(kbf.epochDiff(EPOCH, dummy).count, 0);
-        assertEq(verificationRegistry.agentClaimBps(dummy, EPOCH), BPS);
-        assertEq(_credits(auditorA), 0);
-        assertEq(_credits(auditorB), 0);
-
-        _report(auditorA, DIFF);
-        _report(auditorB, DIFF);
-        assertEq(verificationRegistry.agentClaimBps(agentId, EPOCH), BPS - 400, "a staked agent's claim is still cut");
-        assertEq(_credits(auditorB), 2, "and its confirmation still pays");
-    }
-
-    /// @dev I-04: after `requiredReports` is lowered, a reporter repeating its report confirms once.
-    function test_i04_loweredQuorumConfirmsOnRepeat() public {
-        _report(auditorA, DIFF);
-        assertEq(uint8(_verdict()), uint8(NONE));
-        kbf.setRequiredReports(DIFF, 1);
-        _report(auditorA, DIFF);
-        assertEq(uint8(_verdict()), uint8(DIFF));
-        assertEq(kbf.epochDiff(EPOCH, agentId).count, 1);
-        assertEq(verificationRegistry.agentClaimBps(agentId, EPOCH), BPS - 400);
-    }
-
-    /// @dev Option 3.5: an auditor that can no longer act for the epoch neither counts toward a DIFF
-    ///      quorum nor earns the confirmation bonus. The registry is mocked so the round stays (a
-    ///      suspension would also move it) and the report stays on file.
-    function test_expiredAuditor_noDiffQuorumAndNoBonus() public {
-        _report(auditorA, DIFF);
-        uint256 round = kbf.reportRound(agentId, SERVICE_A);
-        vm.mockCall(address(registry), abi.encodeCall(registry.canActAt, (auditorA, EPOCH, roleKbf)), abi.encode(false));
-        assertEq(kbf.reportRound(agentId, SERVICE_A), round);
-        _report(auditorB, DIFF);
-        assertEq(kbf.reportCount(_key(), DIFF), 2);
-        assertEq(uint8(_verdict()), 0, "the expired auditor's DIFF does not count");
-        _report(auditorC, DIFF);
-        assertEq(uint8(_verdict()), uint8(DIFF));
-        assertEq(_credits(auditorA), 1, "routine credit only, no bonus");
-        assertEq(_credits(auditorB), 2);
-        assertEq(_credits(auditorC), 2);
-    }
-
     // ── params ───────────────────────────────────────────────────────
 
     function test_params() public {
         assertEq(kbf.requiredReports(SAME), 1);
         assertEq(kbf.requiredReports(DIFF), 2);
         assertEq(kbf.requiredReports(UNDETERMINED), 1);
-        assertEq(kbf.diffReplacementReports(), 2);
+        assertEq(kbf.diffReplacementReports(), 1);
         assertEq(kbf.validityEpochs(), 2);
-        AntseedModelAuditBase.CreditParams memory p = _creditParams();
-        assertEq(p.creditsPerAudit, 1);
-        assertEq(p.confirmedBonusCredits, 2);
-        assertEq(p.minRealResultsBps, 2_000);
-        assertEq(p.minStakedAgentsForCredits, 1);
-        assertEq(p.maxCreditedAuditsPerModelPerEpoch, 1);
-        assertTrue(p.requireAllowlistedModelForCredits);
-        assertEq(p.minPoolPowerForCredits, 1);
+        assertEq(kbf.creditsPerAudit(), 1);
+        assertEq(kbf.maxCreditsPerModelPerEpoch(), 1);
 
         vm.expectRevert(AntseedVerificationModuleBase.InvalidValue.selector);
         kbf.setRequiredReports(NONE, 1);
@@ -585,37 +419,23 @@ contract AntseedKbfAuditsV2Test is ActivityTestBase {
         kbf.setValidityEpochs(0);
         vm.expectRevert(AntseedVerificationModuleBase.InvalidValue.selector);
         kbf.setValidityEpochs(5);
+        kbf.setValidityEpochs(1);
+        assertEq(kbf.validityEpochs(), 1, "1..4 allowed as in old KBF");
         kbf.setValidityEpochs(4);
         vm.expectRevert(AntseedVerificationModuleBase.InvalidValue.selector);
-        kbf.setValidityEpochs(1);
-        p.creditsPerAudit = 0;
+        kbf.setCreditsPerAudit(0);
         vm.expectRevert(AntseedVerificationModuleBase.InvalidValue.selector);
-        kbf.setCreditParams(p);
-        p = _creditParams();
-        p.maxCreditedAuditsPerModelPerEpoch = 0;
-        vm.expectRevert(AntseedVerificationModuleBase.InvalidValue.selector);
-        kbf.setCreditParams(p);
-        p = _creditParams();
-        p.minRealResultsBps = 10_001;
-        vm.expectRevert(AntseedVerificationModuleBase.InvalidValue.selector);
-        kbf.setCreditParams(p);
-        p = _creditParams();
-        p.minStakedAgentsForCredits = 0;
-        vm.expectRevert(AntseedVerificationModuleBase.InvalidValue.selector);
-        kbf.setCreditParams(p);
-        p = _creditParams();
-        p.minPoolPowerForCredits = 0;
-        vm.expectRevert(AntseedVerificationModuleBase.InvalidValue.selector);
-        kbf.setCreditParams(p);
-        p = _creditParams();
+        kbf.setMaxCreditsPerModelPerEpoch(0);
 
         vm.startPrank(address(0xBAD));
         vm.expectRevert();
         kbf.setRequiredReports(SAME, 2);
         vm.expectRevert();
-        kbf.setCreditParams(p);
+        kbf.setCreditsPerAudit(2);
         vm.expectRevert();
-        kbf.setModelCredits(_models(MODEL_A), 3);
+        kbf.setModelCreditsPerAudit(MODEL_A, 3);
+        vm.expectRevert();
+        kbf.setMaxCreditsPerModelPerEpoch(2);
         vm.expectRevert();
         kbf.setValidityEpochs(3);
         vm.stopPrank();
@@ -639,63 +459,6 @@ contract AntseedKbfAuditsV2Test is ActivityTestBase {
         );
     }
 
-    // ── end to end ───────────────────────────────────────────────────
-
-    function test_endToEnd_claimAfterHoldback() public {
-        _enterEpoch(EPOCH - 1, 0);
-        rewards.setMaxAuditorShareBps(address(kbf), 10_000);
-        _enterEpoch(EPOCH, 0);
-        _report(auditorA, DIFF);
-        _report(auditorB, DIFF);
-        gate.setBudget(address(rewards), EPOCH, 10_000e18);
-        gate.setEmissionsReserve(address(0x5E5E));
-        _enterEpoch(EPOCH + 3, 0);
-        // 3 of 5 credits of a 4,000 budget.
-        assertEq(rewards.claimAuditorReward(address(kbf), EPOCH, auditorA), 2_400e18);
-        assertEq(rewards.claimAuditorReward(address(kbf), EPOCH, auditorB), 1_600e18);
-    }
-
-    // ── review regressions ───────────────────────────────────────────
-
-    /// @dev E2: three invented services of one agent once met `minStakedAgentsForCredits = 3`.
-    function test_e2_minStakedAgentsCountsDistinctAgents() public {
-        AntseedModelAuditBase.CreditParams memory p = _creditParams();
-        p.minStakedAgentsForCredits = 3;
-        kbf.setCreditParams(p);
-        AntseedKbfAuditsV2.ServiceResult[] memory list = new AntseedKbfAuditsV2.ServiceResult[](3);
-        for (uint256 i; i < 3; ++i) {
-            list[i] = AntseedKbfAuditsV2.ServiceResult(agentId, bytes32(i + 1), SAME);
-        }
-        _submit(auditorA, MODEL_A, list);
-        assertEq(_credits(auditorA), 0, "one agent, however many services");
-    }
-
-    /// @dev E3: with room for several credited audits per model, one reporter once took them all by
-    ///      resubmitting; each reporter is credited once per (epoch, model).
-    function test_e3_oneRoutineCreditPerReporterAndModel() public {
-        AntseedModelAuditBase.CreditParams memory p = _creditParams();
-        p.maxCreditedAuditsPerModelPerEpoch = 3;
-        kbf.setCreditParams(p);
-        for (uint256 i; i < 3; ++i) {
-            _submit(auditorA, MODEL_A, _one(agentId, SERVICE_A, SAME));
-        }
-        assertEq(_credits(auditorA), 1);
-        assertEq(kbf.creditedAudits(EPOCH, MODEL_A), 1, "slots left for other auditors");
-        assertTrue(kbf.routineCredited(EPOCH, MODEL_A, auditorA));
-        _submit(auditorB, MODEL_A, _one(agentId, SERVICE_A, SAME));
-        assertEq(_credits(auditorB), 1);
-    }
-
-    function test_evidenceUriRejectsUnsafeCharacters() public {
-        string[5] memory rejected = ["ipfs://a b", "ipfs://a\"b", "ipfs://<x>", "ipfs://a\\b", "ipfs://a`b"];
-        vm.startPrank(auditorA);
-        for (uint256 i; i < rejected.length; ++i) {
-            vm.expectRevert(VerificationLib.InvalidUri.selector);
-            kbf.submitModelAudit(EPOCH, MODEL_A, EVIDENCE, rejected[i], _one(agentId, SERVICE_A, SAME));
-        }
-        vm.stopPrank();
-    }
-
     function test_constructorRejectsGateMismatch() public {
         MockVerificationEmissionsGate otherGate = new MockVerificationEmissionsGate();
         AntseedAuditorRegistry otherRegistry = new AntseedAuditorRegistry(address(otherGate), address(this));
@@ -710,30 +473,20 @@ contract AntseedKbfAuditsV2Test is ActivityTestBase {
         );
     }
 
-    // ── F9: creditable models ────────────────────────────────────────
+    // ── end to end ───────────────────────────────────────────────────
 
-    function test_f9_unlistedModelEarnsNoRoutineOrDiffBonus() public {
-        bytes32 fake = keccak256("example-unlisted-model");
-        assertFalse(kbf.isCreditableModel(fake));
-        _submit(auditorA, fake, _one(agentId, SERVICE_A, DIFF));
-        _submit(auditorB, fake, _one(agentId, SERVICE_A, DIFF));
-        assertEq(uint8(_verdict()), uint8(DIFF), "the verdict still lands");
-        assertTrue(kbf.diffConfirmed(kbf.confirmationKey(EPOCH, agentId, SERVICE_A, fake)));
-        assertEq(_credits(auditorA), 0, "no routine credit");
-        assertEq(_credits(auditorB), 0, "no DIFF bonus");
-        assertEq(kbf.creditedAudits(EPOCH, fake), 0);
-    }
-
-    function test_f9_allowlistAndOverrides() public {
-        bytes32 other = keccak256("example-other-model");
-        kbf.setModelCredits(_models(other), 3);
-        assertTrue(kbf.isCreditableModel(other), "a model with its own rate is creditable");
-        kbf.setModelCredits(_models(MODEL_A), 0);
-        assertFalse(kbf.isCreditableModel(MODEL_A), "a zero rate removes it");
-        AntseedModelAuditBase.CreditParams memory p = _creditParams();
-        p.requireAllowlistedModelForCredits = false;
-        kbf.setCreditParams(p);
-        assertTrue(kbf.isCreditableModel(MODEL_A));
+    function test_endToEnd_claimAfterHoldback() public {
+        _enterEpoch(EPOCH - 1, 0);
+        rewards.setMaxAuditorShareBps(address(kbf), 10_000);
+        _enterEpoch(EPOCH, 0);
+        _report(auditorA, DIFF);
+        _report(auditorB, DIFF);
+        gate.setBudget(address(rewards), EPOCH, 10_000e18);
+        gate.setEmissionsReserve(address(0x5E5E));
+        _enterEpoch(EPOCH + 3, 0);
+        // 1 of 2 credits each of a 4,000 budget.
+        assertEq(rewards.claimAuditorReward(address(kbf), EPOCH, auditorA), 2_000e18);
+        assertEq(rewards.claimAuditorReward(address(kbf), EPOCH, auditorB), 2_000e18);
     }
 
     // ── module effects ───────────────────────────────────────────────
@@ -799,7 +552,7 @@ contract AntseedKbfAuditsV2Test is ActivityTestBase {
         assertEq(kbf.buyerPenaltyShareBps(), 10_000);
     }
 
-    // ── F6: epoch claim cut ──────────────────────────────────────────
+    // ── epoch claim cut ──────────────────────────────────────────────
 
     function test_f6_diffCutsTheEpochClaimOncePerService() public {
         _report(auditorA, DIFF);
@@ -834,7 +587,7 @@ contract AntseedKbfAuditsV2Test is ActivityTestBase {
         _submit(auditorB, MODEL_A, _one(agentId, SERVICE_B, DIFF));
         _enterEpoch(EPOCH + 2, 0);
         assertTrue(verificationRegistry.claimableAt(EPOCH));
-        vm.expectRevert(AntseedModelAuditBase.EpochFinal.selector);
+        vm.expectRevert(AntseedKbfAuditsV2.EpochFinal.selector);
         kbf.clearEpochDiff(EPOCH, agentId, SERVICE_B);
         assertEq(kbf.epochEffect(agentId, EPOCH).sellerCapBps, BPS - 400);
     }
