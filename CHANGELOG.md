@@ -6,6 +6,10 @@ This project uses selective package publishing. Each release entry lists the pub
 
 ## Unreleased
 
+### Changed
+
+- Website: the /apps page description now says what the page is for search engines and AI answers: "Antseed Gateway is an OpenAI-compatible API gateway", with fallback across providers and one console for keys and budgets. It previously opened on lower cost and never used the phrase people search for.
+
 ### Fixed
 
 - Desktop Studio: the project chat shows the agent at work on the ant above the message box, instead of a second, small walking ant under the messages. The ant keeps its thinking face until the request ends, shows the request's current step beside it, and looks happy only when a reply has finished. The main chat keeps its walking ant.
