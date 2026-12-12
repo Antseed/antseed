@@ -3040,7 +3040,11 @@ contract AntseedEmissionsGateTest is Test {
         sellerPoolsRewards = new AntseedSellerPoolsRewards(address(gate), address(sellerPools), address(usageAccounting));
         sellerPools.setRewardStaker(address(sellerPoolsRewards), true);
         _setSellerPoolsMinter(address(sellerPoolsRewards));
-        if (capStake != 0) usageAccounting.setPoolWeightPolicy(address(new AntseedPoolPowerCapPolicy(capStake)));
+        if (capStake != 0) {
+            AntseedPoolPowerCapPolicy cap = new AntseedPoolPowerCapPolicy(address(usageAccounting), capStake, address(this));
+            assertEq(cap.MAX_STAKE_EPOCHS(), sellerPools.MAX_STAKE_EPOCHS(), "cap uses the pools' longest lock");
+            usageAccounting.setPoolWeightPolicy(address(cap));
+        }
 
         deal(address(token), seller, 300 ether);
         uint256 sellerPosition = _stakeAgentPool(sellerPools, seller, 300 ether, 52);
@@ -3048,6 +3052,7 @@ contract AntseedEmissionsGateTest is Test {
         uint256 smallPosition = _stakeAgentPool(sellerPools, otherSeller, 100 ether, 52);
         uint256 backerPosition;
         if (backerStake != 0) {
+            deal(address(token), staker, backerStake);
             vm.startPrank(staker);
             token.approve(address(sellerPools), backerStake);
             backerPosition = sellerPools.stake(_agentId(seller), backerStake, 52);
@@ -3103,6 +3108,23 @@ contract AntseedEmissionsGateTest is Test {
         // The same reward is split by raw power: the seller's share halves.
         assertApproxEqAbs(backed.sellerReward, alone.sellerReward / 2, 2);
         assertApproxEqAbs(backed.backerReward, backed.sellerReward, 2);
+    }
+
+    function test_poolPowerCapStakeAboveCapKeepsTheShareWhenTheBudgetGrows() public {
+        uint256 snapshot = vm.snapshotState();
+        PowerCapRun memory alone = _powerCapRun(100 ether, 0);
+        vm.revertToState(snapshot);
+        PowerCapRun memory backed = _powerCapRun(100 ether, 10_000_000 ether);
+
+        // Enough stake to raise the network staker budget: weighted points do not move, but the
+        // budget does, so every pool's payout rises while the capped pool's share stays at 2/3.
+        assertGt(backed.stakerBudget, alone.stakerBudget, "budget grows with total stake");
+        assertEq(backed.bigPoolWeighted, alone.bigPoolWeighted);
+        assertEq(backed.smallPoolWeighted, alone.smallPoolWeighted);
+        assertGt(backed.sellerReward + backed.backerReward, alone.sellerReward);
+        assertGt(backed.smallPoolReward, alone.smallPoolReward);
+        assertApproxEqAbs(backed.sellerReward + backed.backerReward, (backed.stakerBudget * 2) / 3, 2);
+        assertApproxEqAbs(backed.smallPoolReward, backed.stakerBudget / 3, 2);
     }
 
     function test_poolPowerCapStakeBelowCapStillRaisesThePool() public {
