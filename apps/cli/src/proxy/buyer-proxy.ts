@@ -967,6 +967,7 @@ type DefaultRouterSelection = RouterSelection & { service: RoutingServiceTarget 
 type ProtocolTransformStrategy = {
   from: ServiceApiProtocol
   to: ServiceApiProtocol
+  chatCacheControl?: boolean
 }
 
 function adaptOpenAICompatibleErrorResponse(
@@ -1162,6 +1163,7 @@ const PROTOCOL_TRANSFORMS: Record<string, ProtocolTransformStrategy> = {
   'anthropic-messages→openai-chat-completions': {
     from: 'anthropic-messages',
     to: 'openai-chat-completions',
+    chatCacheControl: true,
   },
   'anthropic-messages→openai-responses': {
     from: 'anthropic-messages',
@@ -6291,6 +6293,7 @@ export class BuyerProxy {
         from: strategy.from,
         to: strategy.to,
         streamRequested: clientWantsStreaming,
+        chatCacheControl: strategy.chatCacheControl,
       })
       if (!transformed) {
         res.writeHead(502, { 'content-type': 'text/plain' })

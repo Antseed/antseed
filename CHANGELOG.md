@@ -10,6 +10,64 @@ This project uses selective package publishing. Each release entry lists the pub
 
 - Buyers (`@antseed/buyer-core` with `@antseed/protocol`, and so the CLI, desktop, gateway and browser SDK): a seller's charge for a response counts only up to the buyer's own price for it, worked out from the usage in the response the buyer received, plus a rounding allowance: `1 + ceil(cost / 2^23)` USDC base units on each priced token and unit part of a charge, where `cost` is the buyer's price for that part, which covers the gap between a seller's configured price and the 32-bit float it announces, and one base unit on a priced part that rounds to zero at the buyer's prices. Before, a charge up to 1.4 times that price was accepted, so a seller could add up to 40% to every request while the usage it reported looked honest. An honest seller charges the buyer's price, so nothing changes for it. For replies billed without a unit model, this holds when the response carried no token usage too: the buyer prices it by the same token estimate from the same request and answer that the seller bills by, so a seller can no longer get the old 40% back by leaving usage out. A token charge above the limit is not immediately refused: the buyer counts it at its own price for the request (the seller's announced price as the buyer holds it when the request is sent) and can sign any excess only within the current channel's overdraft window (`maxPerRequestUsdc`), and it may replace the channel if catch-up cannot cover the remaining spend. Unit-billed charges (images, speech) are now held to the buyer's price plus rounding too: a unit claim that fails unit-usage or price validation is refused, while a validated claim above the buyer's delivered-response cap counts only up to that cap and can draw only on the remaining overdraft window for any excess; a one-off video claim is now refused if its reported usage prices below the fixed advertised amount by more than the rounding allowance, while the signed amount must still match that fixed price exactly. The browser SDK's `costToleranceMultiplier` still sets a wider limit for a buyer that wants one.
 
+## 2026-12-12 — CLI 0.1.280, Node 0.2.205, Desktop 0.2.112
+
+### Packages
+
+- `@antseed/api-adapter@0.1.76`
+- `@antseed/buyer-core@0.1.66`
+- `@antseed/node@0.2.205`
+- `@antseed/provider-core@0.2.76`
+- `@antseed/web-sdk@0.1.60`
+- `@antseed/provider-alibaba-video@0.1.25`
+- `@antseed/provider-anthropic@0.1.70`
+- `@antseed/provider-claude-code@0.1.70`
+- `@antseed/provider-claude-oauth@0.1.76`
+- `@antseed/provider-colony-pool@0.1.3`
+- `@antseed/provider-fal-image@0.1.21`
+- `@antseed/provider-fal-video@0.1.37`
+- `@antseed/provider-free-model-router@0.1.1`
+- `@antseed/provider-irp-router@0.1.1`
+- `@antseed/provider-local-llm@0.1.70`
+- `@antseed/provider-openai@0.2.69`
+- `@antseed/provider-openai-responses@0.1.65`
+- `@antseed/provider-runware-image@0.1.7`
+- `@antseed/provider-runware-video@0.1.6`
+- `@antseed/provider-typesafe@0.1.22`
+- `@antseed/provider-venice-video@0.1.38`
+- `@antseed/cli@0.1.280`
+- `@antseed/payments@0.1.132`
+- `@antseed/ants@0.1.91`
+
+### Desktop
+
+- `@antseed/desktop@0.2.112`
+
+### Changed
+
+- Website: llms.txt now links the five Local AI docs pages (overview, Earn with your Mac, other machines, run a colony pool, privacy) and states Colony's phase 1 status from the 12 Dec post: a testing round, with the earning colony on a private test chain. Before, agents reading llms.txt found no Local AI page and only a waitlist line, which left room to answer that Macs already earn on the public network.
+- Website: the /providers page description (the line Google and AI answers show) now opens with "Sell AI inference on Antseed", the words people use for this job. The rest of the sentence is unchanged.
+- Website: the /apps page description now says what the page is for search engines and AI answers: "Antseed Gateway is an OpenAI-compatible API gateway", with fallback across providers and one console for keys and budgets. It previously opened on lower cost and never used the phrase people search for.
+
+### Fixed
+
+- Antseed Colony: a request to the Mac's local endpoint that is refused because no model is loaded yet no longer counts as the owner using the model. Before, it withdrew the Mac from the pool for the 60-second idle delay, so a model that finished loading meanwhile was not offered to the pool until the delay ran out.
+- Antseed Colony: switching to another model no longer announces the new model while the previous one is still loaded. A reconnect in between offered the new service with the old checkpoint's attestation, which the pool refused, so the Mac kept rejoining without serving; it now offers nothing until the new model loads.
+- Website: the home FAQ answer to "Isn't this just like P2P file sharing?" no longer says the network has "no markup", which contradicted the 4% protocol fee shown on the same page. It now says buyers pay the provider's own price and the protocol fee today is 4%, taken out of the provider's payout.
+- Desktop Studio: the project chat shows the agent at work on the ant above the message box, instead of a second, small walking ant under the messages. The ant keeps its thinking face until the request ends, shows the request's current step beside it, and looks happy only when a reply has finished. The main chat keeps its walking ant.
+- Buyer proxy (`@antseed/api-adapter`, `@antseed/cli`): an Anthropic Messages request translated for an OpenAI Chat Completions seller keeps the prompt cache breakpoints its client declared — including request-level automatic caching (`cache_control`) and validated `ttl` (`'5m'` or `'1h'`) — as `cache_control: { type: 'ephemeral' }` on the exact system blocks, message parts, tool results and tool definitions the client marked, instead of dropping them. Multi-block system prompts and messages stay split around each breakpoint so unmarked suffixes remain unmarked; a marked tool call closes the prefix on the last non-blank text of its assistant message when there is any (and is omitted when no text precedes it), while images and empty or whitespace-only text are never marked and a marker on an image, blank text, or a discarded block or tool is omitted rather than moved onto unmarked content. Nothing is marked that the client did not mark. The adapter keeps them only when asked (`chatCacheControl`), which the buyer proxy does for this translation.
+- OpenAI-compatible provider: Venice's FLUX 3.1 image models (`flux-3-1-image`, `flux-3-1-image-fast`) are recognised as image models, so sellers can list them as image services (with an edit model) instead of failing to load the provider.
+
+## 2026-12-12 — provider-colony-pool 0.1.2
+
+### Packages
+
+- `@antseed/provider-colony-pool@0.1.2`
+
+### Fixed
+
+- Colony pools (`@antseed/provider-colony-pool`): the reference worker (`antseed-pool-worker`) passes the pool's join check with thinking models such as Qwen3.5 behind Ollama or mlx_lm.server. It now asks its local server for the check with thinking off (`reasoning_effort: "none"` and `chat_template_kwargs.enable_thinking: false`); before, the model spent the check's 16 tokens reasoning, answered nothing, and the pool never routed to it.
+
 ## 2026-12-12 — provider-colony-pool 0.1.1
 
 ### Packages
@@ -117,6 +175,7 @@ This project uses selective package publishing. Each release entry lists the pub
 
 ### Fixed
 
+- Website: the `/vs/openrouter/` page says Antseed is funded by card or USDC, in its description, first screen and payments row, and no longer lists a credit-card account as a reason to pick OpenRouter.
 - Buyer proxy (`@antseed/api-adapter`, CLI, gateway, desktop): a streamed answer that is translated for the client, or adapted by the AI VPN's system proxy, is read with an optional space after each SSE field's colon (`data:{...}` and `data: {...}` are the same line), CRLF or LF line endings (including CRLF split across chunks), and colonless fields as empty values. The system proxy also keeps a character whose bytes arrive in two network chunks, which it used to garble.
 - Buyer proxy (`@antseed/api-adapter`, CLI, gateway, desktop): instructions sent as messages stay instructions when a request is translated for a seller that speaks another protocol. A Chat Completions `developer` message was dropped, and a Responses input item with role `developer` or `system` became a user turn. Both now join the seller's system prompt, after `instructions` and in the order sent, wherever they sit among the turns. Instructions that end a request after an assistant turn, or make up all of it, stay at the end as a user turn, since they are what the model answers.
 - Verifier (`@antseed/antseed-verifier`): raise the minimum `@phala/dcap-qvl` version to `0.5.4` to fix [GHSA-hm75-537v-xx2c](https://github.com/Phala-Network/dcap-qvl/security/advisories/GHSA-hm75-537v-xx2c) in TDX quote verification.
