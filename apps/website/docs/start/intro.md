@@ -8,7 +8,9 @@ hide_title: true
 
 # Antseed documentation
 
-Antseed is a peer-to-peer network for AI services. Independent providers offer models, agents and other AI services, and your requests go straight to them over an encrypted connection. Each request is paid from your own balance, funded by card or with USDC on Base, and no Antseed account or company sits in the middle.
+Antseed is the open intelligence network. Anyone can provide AI directly to buyers. Providers compete for every request, and you choose who serves you. This leads to open access, the best available prices, and privacy on your terms.
+
+We're building the world's largest inference liquidity network, where anyone can supply intelligence and everyone can access it.
 
 ## Choose your path
 

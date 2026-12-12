@@ -1,5 +1,6 @@
 import { describe, it, expect } from 'vitest';
 import { encodeMetadata, decodeMetadata, encodeMetadataForSigning, getMetadataCodec, negotiateMetadataVersion, SERVED_METADATA_VERSIONS } from '../src/discovery/metadata-codec.js';
+import { announcedServicePricing, computeUsageCostUsdc } from '../src/payments/pricing.js';
 import { LEGACY_METADATA_VERSION, METADATA_VERSION, SERVICE_CAPABILITIES_METADATA_VERSION, SERVICE_HEALTH_METADATA_VERSION, SERVICE_UNIT_BILLING_METADATA_VERSION, type PeerMetadata } from '../src/discovery/peer-metadata.js';
 
 function makeMetadata(overrides?: Partial<PeerMetadata>): PeerMetadata {
@@ -49,11 +50,30 @@ describe('encodeMetadata / decodeMetadata', () => {
     const decoded = decodeMetadata(encodeMetadata(original));
     expect(decoded.version).toBe(METADATA_VERSION);
     expect(decoded.providers[0]!.serviceUnitBillingModels!.route).toEqual({
-      'irp-suggest': { version: 1, components: [{ unit: 'completed_requests', priceUsd: Math.fround(price) }] },
+      'irp-suggest': { version: 1, components: [{ unit: 'completed_requests', priceUsd: price }] },
     });
     expect(Math.round(decoded.providers[0]!.serviceUnitBillingModels!.route!['irp-suggest']!.components[0]!.priceUsd * 1_000_000)).toBe(Math.round(price * 1_000_000));
     expect(decoded.providers[0]!.serviceUnitBillingModels!.image?.['openai-images']?.version).toBe(1);
     expect(encodeMetadataForSigning(decoded)).toEqual(encodeMetadataForSigning(original));
+  });
+
+  it('reads token prices back at the decimal they were announced at, so seller, worker and buyer price an answer the same', () => {
+    // 0.7 travels as float32 0.699999988: read as that, 5 output tokens cost 3 base units instead of the seller's 4.
+    const seller = announcedServicePricing({ inputUsdPerMillion: 0, outputUsdPerMillion: 0.7 });
+    const beyondFloat32 = announcedServicePricing({ inputUsdPerMillion: 0.123456789, outputUsdPerMillion: 2.718281828, cachedInputUsdPerMillion: 0.0123456789 });
+    const decoded = decodeMetadata(encodeMetadata(makeMetadata({ providers: [{
+      provider: 'colony-pool', services: ['qwen', 'llama'], maxConcurrency: 1, currentLoad: 0,
+      defaultPricing: seller, servicePricing: { llama: beyondFloat32 },
+    }] })));
+    const buyer = decoded.providers[0]!;
+    expect(buyer.defaultPricing).toEqual(seller);
+    expect(buyer.servicePricing!.llama).toEqual(beyondFloat32);
+    for (let tokens = 0n; tokens <= 2_000n; tokens += 1n) {
+      const usage = { inputTokens: tokens * 3n, cachedInputTokens: tokens, outputTokens: tokens };
+      expect(computeUsageCostUsdc(usage, buyer.defaultPricing)).toBe(computeUsageCostUsdc(usage, seller));
+      expect(computeUsageCostUsdc(usage, buyer.servicePricing!.llama!)).toBe(computeUsageCostUsdc(usage, beyondFloat32));
+    }
+    expect(computeUsageCostUsdc({ inputTokens: 0n, cachedInputTokens: 0n, outputTokens: 5n }, buyer.defaultPricing)).toBe(4n);
   });
 
   it('rejects unknown units and model versions in the existing component encoding', () => {

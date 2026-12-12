@@ -5,6 +5,7 @@ import { swapAuthHeader, validateRequestService } from './auth-swap.js';
 import Bottleneck from 'bottleneck';
 import { stripRelayRequestHeaders, stripRelayResponseHeaders } from './http-headers.js';
 import { pinnedUpstreamModel } from './pinned-upstream-model.js';
+import { serviceAliasKey } from './service-alias.js';
 
 export const DEFAULT_HTTP_TIMEOUT_MS = 5 * 60_000;
 
@@ -33,6 +34,14 @@ export interface RelayConfig {
   serviceRewriteMap?: Record<string, string>;
   /** Headers set only when the request does not carry them (any case; a blank value counts as missing). */
   defaultHeaders?: Record<string, string>;
+  /**
+   * A buyer User-Agent that matches is sent upstream; any other buyer User-Agent is still
+   * dropped. Only for a login that belongs to one client app, whose upstream
+   * reads that app's User-Agent (Anthropic rejects newer models by the Claude Code version in
+   * `claude-cli/<version>`). A public API never sets it: bot protection in front of it may refuse
+   * a buyer's client. A User-Agent the plugin sets in `extraHeaders` or `extraHeadersProvider` wins.
+   */
+  forwardClientUserAgent?: RegExp;
   /**
    * Top-level JSON body fields to drop, given the path sent upstream (no query string) and the
    * model the upstream will see (after alias rewrite and pin). For fields the upstream's own
@@ -90,6 +99,17 @@ export interface RelayFallbackUpstream {
   pathRewrite?: Record<string, string>;
 }
 
+/** The services a fallback serves, keyed as the relay reads a request's service; null serves every service. */
+function fallbackServiceKeys(services: readonly string[] | undefined): ReadonlySet<string> | null {
+  return services ? new Set(services.map(serviceAliasKey)) : null;
+}
+
+/** Whether the relay may send a request for `service` to this fallback upstream (the rule it picks fallbacks by). */
+export function fallbackServesService(fallback: Pick<RelayFallbackUpstream, 'services'>, service: string): boolean {
+  const keys = fallbackServiceKeys(fallback.services);
+  return keys === null || keys.has(serviceAliasKey(service));
+}
+
 /**
  * Upstream statuses that move a request to the next upstream: auth, credit,
  * missing model, rate limit or quota, and server errors. Request errors such
@@ -132,6 +152,52 @@ function deepMerge(target: Record<string, unknown>, source: Record<string, unkno
 export function getHeader(headers: Record<string, string>, name: string): string {
   const entry = Object.entries(headers).find(([key]) => key.toLowerCase() === name.toLowerCase());
   return entry?.[1] ?? '';
+}
+
+function deleteHeader(headers: Record<string, string>, name: string): void {
+  const lowerName = name.toLowerCase();
+  for (const key of Object.keys(headers)) {
+    if (key.toLowerCase() === lowerName) delete headers[key];
+  }
+}
+
+function setHeaderDefault(headers: Record<string, string>, name: string, value: string): void {
+  if (getHeader(headers, name).trim().length > 0) return;
+  deleteHeader(headers, name);
+  headers[name] = value;
+}
+
+function findNonBlankHeader(headers: Record<string, string> | undefined, name: string): [string, string] | null {
+  if (!headers) return null;
+  const lowerName = name.toLowerCase();
+  let found: [string, string] | null = null;
+  for (const [key, value] of Object.entries(headers)) {
+    if (key.toLowerCase() === lowerName && value.trim().length > 0) {
+      found = [key, value];
+    }
+  }
+  return found;
+}
+
+/**
+ * Resolves the upstream User-Agent case-insensitively across seller sources
+ * (dynamic override > static override > forwarded client > configured default),
+ * removing all existing case variants before writing the selected header. With none of them
+ * the request names no User-Agent, so the upstream sees fetch's own (`node`), as for any Node
+ * client: the buyer's client is not passed on, and the seller announces nothing about itself.
+ */
+function applySellerUserAgent(
+  headers: Record<string, string>,
+  sources: ReadonlyArray<Record<string, string> | undefined>,
+): void {
+  deleteHeader(headers, 'user-agent');
+  for (const source of sources) {
+    const entry = findNonBlankHeader(source, 'user-agent');
+    if (entry) {
+      headers[entry[0]] = entry[1];
+      return;
+    }
+  }
 }
 
 function multipartBoundary(contentType: string): string {
@@ -262,7 +328,7 @@ export class HttpRelay {
         serviceRewriteMap: config.serviceRewriteMap || fallback.serviceRewriteMap
           ? { ...config.serviceRewriteMap, ...fallback.serviceRewriteMap }
           : undefined,
-        services: fallback.services ? new Set(fallback.services.map((m) => m.trim().toLowerCase())) : null,
+        services: fallbackServiceKeys(fallback.services),
         pathRewrite: fallback.pathRewrite ?? config.pathRewrite,
         primary: false,
       })),
@@ -409,8 +475,9 @@ export class HttpRelay {
       const headerValue = isBearer ? `Bearer ${freshToken}` : freshToken;
       effectiveConfig = { ...effectiveConfig, authHeaderValue: headerValue };
     }
+    let providedHeaders: Record<string, string> | undefined;
     if (this._config.extraHeadersProvider) {
-      const providedHeaders = await this._config.extraHeadersProvider();
+      providedHeaders = await this._config.extraHeadersProvider();
       if (providedHeaders && Object.keys(providedHeaders).length > 0) {
         effectiveConfig = {
           ...effectiveConfig,
@@ -422,19 +489,22 @@ export class HttpRelay {
       }
     }
 
-    // Swap auth headers
+    // Swap auth headers. applySellerUserAgent then drops the buyer's User-Agent so script UAs
+    // (e.g. Python-urllib) never reach upstreams behind Cloudflare, while letting seller plugins
+    // supply their own via extraHeadersProvider/extraHeaders/defaultHeaders.
     let swappedRequest = swapAuthHeader(request, effectiveConfig);
-    if (this._config.defaultHeaders) {
-      const headers = { ...swappedRequest.headers };
-      for (const [name, value] of Object.entries(this._config.defaultHeaders)) {
-        if (getHeader(headers, name).trim().length > 0) continue;
-        for (const key of Object.keys(headers)) {
-          if (key.toLowerCase() === name.toLowerCase()) delete headers[key];
-        }
-        headers[name] = value;
-      }
-      swappedRequest = { ...swappedRequest, headers };
+    const headers = swappedRequest.headers;
+    for (const [name, value] of Object.entries(this._config.defaultHeaders ?? {})) {
+      setHeaderDefault(headers, name, value);
     }
+    // Only a buyer that is the login's own client app keeps its User-Agent (`forwardClientUserAgent`).
+    const clientUserAgent = getHeader(request.headers, 'user-agent').trim();
+    // `search`, not `test`: `test` moves the `lastIndex` of a `g` or `y` regex, so every other request would miss.
+    const forwardPattern = this._config.forwardClientUserAgent;
+    const forwardedClient = clientUserAgent && forwardPattern && clientUserAgent.search(forwardPattern) >= 0
+      ? { 'user-agent': clientUserAgent }
+      : undefined;
+    applySellerUserAgent(headers, [providedHeaders, this._config.extraHeaders, forwardedClient, this._config.defaultHeaders]);
     const pinnedModel = pinnedUpstreamModel(request);
 
     // Normalize the requested service into the upstream model for both JSON
@@ -622,12 +692,15 @@ export class HttpRelay {
         ...currentHeaders,
         [this._config.authHeaderName]: newHeaderValue,
       };
+      let refreshedHeaders: Record<string, string> | undefined;
       if (this._config.extraHeadersProvider) {
-        const providedHeaders = await this._config.extraHeadersProvider();
-        if (providedHeaders) {
-          retryHeaders = { ...retryHeaders, ...providedHeaders };
+        refreshedHeaders = await this._config.extraHeadersProvider();
+        if (refreshedHeaders) {
+          retryHeaders = { ...retryHeaders, ...refreshedHeaders };
         }
       }
+      // A refresh that names no User-Agent keeps the one the plugin supplied for the first attempt.
+      applySellerUserAgent(retryHeaders, [refreshedHeaders, providedHeaders, this._config.extraHeaders, forwardedClient, this._config.defaultHeaders]);
       // The same filter as the first request, so the retry sends upstream only what it would.
       currentHeaders = stripRelayRequestHeaders(retryHeaders, {
         stripHeaderPrefixes: stripPrefixes,

@@ -76,3 +76,23 @@ test('set, force and invalidate', async () => {
   assert.equal(cache.peek('usdc:0xabc'), null)
   assert.equal(loads, 1)
 })
+
+test('afterInFlight waits for the load in flight and shares one more load', async () => {
+  const cache = new ChainReadCache()
+  let release: () => void = () => {}
+  const held = new Promise<void>((resolve) => { release = resolve })
+  let loads = 0
+  const load = async () => { loads++; const n = loads; if (n === 1) await held; return n }
+  const first = cache.read('k', { ttlMs: 100 }, load)
+  const forced = cache.read('k', { ttlMs: 100, force: true, afterInFlight: true }, load)
+  const shared = cache.read('k', { ttlMs: 100, force: true, afterInFlight: true }, load)
+  // Plain force still joins the load in flight.
+  const joined = cache.read('k', { ttlMs: 100, force: true }, load)
+  release()
+  assert.equal((await first).value, 1)
+  assert.equal((await joined).value, 1)
+  assert.equal((await forced).value, 2)
+  assert.equal((await shared).value, 2)
+  assert.equal(loads, 2)
+  assert.equal((await cache.read('k', { ttlMs: 100 }, load)).value, 2)
+})

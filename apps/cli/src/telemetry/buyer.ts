@@ -35,7 +35,7 @@ import {
 import { CLI_EVENT_CATALOG, CLIENT_TOOLS, CONNECTED_APP_TOOLS, REQUEST_PROTOCOLS, ROUTING_VERSION, SELLER_ID_PATTERN, type SellerChoice } from './catalog.js'
 import { posthogConfig, resolveCliConsent } from './settings.js'
 import { detectInstallMethod } from '../update/install-method.js'
-import type { CompletedPeerDispatch } from '../proxy/dispatch-result.js'
+import { dispatchInterruption, type CompletedPeerDispatch } from '../proxy/dispatch-result.js'
 import pkg from '../../package.json' with { type: 'json' }
 
 export type RouteMode = 'auto' | 'pinned' | 'router'
@@ -233,11 +233,15 @@ export class RequestTrace {
     let failureReason: AttemptFailureReason = 'none'
     let httpStatus: number | undefined
     // An answer the client got empty is empty, whatever made it so.
-    const emptyAnswer = result.emptyAnswer === true || (result.done && result.clientAnswer === 'empty')
-    const unfinished = result.done && (result.clientAnswer === 'unfinished' || result.sellerInterruption === 'missing-end-signal')
+    const emptyAnswer = result.done
+      ? result.outcome === 'empty' || (result.outcome === 'incomplete-client-answer' && result.reason === 'empty')
+      : result.emptyAnswer === true
+    const unfinished = result.done
+      && ((result.outcome === 'incomplete-client-answer' && result.reason === 'unfinished')
+        || (result.outcome === 'seller-interrupted' && result.reason === 'missing-end-signal'))
     if (result.done) {
       // A video download marks the trace itself instead of returning this.
-      const interrupted = result.interrupted ?? this.interrupted
+      const interrupted = dispatchInterruption(result) ?? this.interrupted
       if (interrupted === 'cancelled') {
         outcome = 'cancelled'
       } else if (interrupted === 'seller') {

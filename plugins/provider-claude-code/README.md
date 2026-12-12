@@ -35,6 +35,10 @@ No API key configuration is required. The plugin reads credentials from the syst
 
 Uses a custom `ClaudeCodeTokenProvider` that reads OAuth tokens from the macOS keychain via `keytar`. Tokens are automatically refreshed when they expire. The provider relays requests to `https://api.anthropic.com` using the retrieved credentials.
 
+### Reasoning efforts (testing only)
+
+When `antseed seller start` starts the provider, it reads Anthropic's Models API (`GET https://api.anthropic.com/v1/models`) with the same OAuth token and headers the relay sends (`anthropic-beta: oauth-2025-04-20`), as the `anthropic` plugin does with an API key, and announces each model's supported `capabilities.effort` levels as `capabilities.reasoningEfforts` for the services whose config sets no list. If the API can't be read, the provider logs one line and announces the configured capabilities. The whole read ends after 30 seconds.
+
 ## Requirements
 
 - macOS with Claude Code installed and authenticated

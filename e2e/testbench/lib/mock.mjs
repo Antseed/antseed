@@ -78,8 +78,11 @@ export function usageCost(price = {}, { prompt = 0, completion = 0, images = 0 }
  *
  * `random` only seeds the mock: each request draws from its own stream keyed by tag and attempt, so what a request
  * gets does not depend on the order concurrent requests arrive in. The ledger records the drawn `latencyMs`.
+ *
+ * `reasoningEfforts` (`{ model: ['low', ...] }`) lists those models' reasoning levels in `/v1/models` the way xAI
+ * does (`capabilities.reasoning_effort`); every other model is listed without levels.
  */
-export async function startMock({ models, label = 'mock', latencyMs = 0, usage = 'fixed', latencyRangeMs = [50, 3000], outTokens = [100, 4000], fault500Rate = 0, disconnectRate = 0, pricing = {}, random = Math.random }) {
+export async function startMock({ models, label = 'mock', latencyMs = 0, usage = 'fixed', latencyRangeMs = [50, 3000], outTokens = [100, 4000], fault500Rate = 0, disconnectRate = 0, pricing = {}, reasoningEfforts = {}, random = Math.random }) {
   const png = await readFile(FIXTURE_PNG);
   const state = { latencyMs, faults: { fault500Rate, disconnectRate }, requests: [], deliveries: new Map(), active: 0, maxActive: 0 };
   const known = new Set(models);
@@ -281,14 +284,15 @@ export async function startMock({ models, label = 'mock', latencyMs = 0, usage =
       const path = (request.url ?? '/').split('?')[0];
       const last = Array.isArray(body.messages) ? body.messages.at(-1) : null;
       const requestRecord = {
-        method: request.method, path, model: body.model ?? null, stream: Boolean(body.stream), includeUsage: body.stream_options?.include_usage ?? null, maxTokens: requestedMaxTokens(body), at: Date.now(),
+        method: request.method, path, model: body.model ?? null, stream: Boolean(body.stream), includeUsage: body.stream_options?.include_usage ?? null, maxTokens: requestedMaxTokens(body), reasoningEffort: body.reasoning_effort ?? null, at: Date.now(),
         // What a client's tool reported back (the start of the last tool message), e.g. how much a write wrote.
         ...(last?.role === 'tool' ? { toolResult: (typeof last.content === 'string' ? last.content : JSON.stringify(last.content)).slice(0, 200) } : {}),
       };
       state.requests.push(requestRecord);
       if (request.method === 'GET' && path === '/v1/models') {
         if (state.latencyMs > 0) await sleep(state.latencyMs);
-        return json(200, { object: 'list', data: models.map((id) => ({ id, object: 'model', owned_by: 'antseed-testbench' })) });
+        const entry = (id) => ({ id, object: 'model', owned_by: 'antseed-testbench', ...(Object.hasOwn(reasoningEfforts, id) ? { capabilities: { reasoning_effort: [...reasoningEfforts[id]] } } : {}) });
+        return json(200, { object: 'list', data: models.map(entry) });
       }
       if (request.method !== 'POST') return json(404, { error: { message: `No mock route for ${request.method} ${path}`, type: 'invalid_request_error' } });
       if (body.model !== undefined && !known.has(body.model)) {

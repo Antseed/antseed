@@ -173,7 +173,7 @@ async function startGateway(
     identityAddress,
     spendFeedState: () => feed.state,
     refreshSpendFeed: () => feed.pollOnce(),
-    videoBudgetEnforced: () => feed.videoBudgetEnforced,
+    buyerHasCapability: (name) => feed.hasCapability(name),
     onLog: (message) => logs.push(message),
     ...extra,
   })

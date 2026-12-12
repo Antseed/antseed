@@ -107,6 +107,10 @@ import {
   type StoredChannel,
 } from "./payments/index.js";
 import { debugLog, debugWarn } from "./utils/debug.js";
+import { NodeWorkerE2EClient, type NodeWorkerE2EClientOptions } from "./colony-pool/client.js";
+import { WORKER_E2E_CAPABILITY, workerE2EProviderCapability } from "./colony-pool/worker-crypto.js";
+import { ColonyPoolClient } from "./payments/evm/colony-pool-client.js";
+import { endedColonyPool, settleEndedChannelHeld } from "./colony-pool/held-release.js";
 import { formatRpcErrorForLog } from "./payments/rpc-error-log.js";
 import { parsePublicAddress } from "./discovery/public-address.js";
 import { MAX_PEER_CAPABILITIES } from "./discovery/metadata-validator.js";
@@ -119,7 +123,7 @@ import { SellerPoolsClient } from "./payments/evm/seller-pools-client.js";
 import { FreeTierStakeResolver } from "./payments/free-tier-stake-resolver.js";
 import { encodeFreeTierDelegationsHeader, type FreeTierDelegation } from "./payments/free-tier-delegation.js";
 import { Contract as EthersContract, type AbstractProvider } from "ethers";
-import { SellerPaymentManager, type SellerPaymentConfig } from "./payments/seller-payment-manager.js";
+import { SellerPaymentManager, type EndedChannelAuth, type SellerPaymentConfig } from "./payments/seller-payment-manager.js";
 import { IdentityClient } from "./payments/evm/identity-client.js";
 import { SellerRequestHandler, assertSameNameUpstreamsAgree, assertSingleRoutingService } from "./seller-request-handler.js";
 import { ServicePerformanceTracker } from "./health/service-performance.js";
@@ -416,6 +420,46 @@ export interface NodeConfig {
   maxInFlightRequestBytes?: number;
   /** Maximum wall time allowed for a streaming response. Default: 30 minutes. */
   maxStreamDurationMs?: number;
+  /**
+   * Only send colony pools requests for workers whose operator-bound Mac Apple
+   * attests, from the pool operator's MDM (docs/protocol/colony-pool.md). Apple
+   * attests the Mac the operator bound to the worker, not that the worker's
+   * keys, or its decryption of requests, are on it.
+   * A worker's own hardening report is self-signed, so it is shown but never
+   * enforced.
+   */
+  requireAppleVerifiedBoundMacs?: boolean;
+  /**
+   * How many of a colony pool's top-ranked workers each request is encrypted
+   * for (1 to 3, default 1). With 1, each request is readable by a single
+   * worker and is never sent to another: the buyer holds up to 3 assigned
+   * workers and rotates between them (with `colonyPoolReassign`, a request
+   * whose worker is busy while another is free is handed back unsent and
+   * encrypted for the next). With 2 or 3, the pool can fail over
+   * between them without a round trip, and a request none of them could take
+   * is encrypted again for new workers once: any of them could read it.
+   */
+  colonyPoolRecipients?: number;
+  /**
+   * With one recipient, let a colony pool hand a request back unsent when its
+   * worker is busy and another is free, and encrypt it for that one (default
+   * off: only the pool's word says no worker read it, so the request waits for
+   * its own worker).
+   */
+  colonyPoolReassign?: boolean;
+  /**
+   * Only encrypt colony pool requests to these worker addresses. The pool
+   * operator chooses the workers and may run some itself; unset, any worker
+   * certified for the seller is used.
+   */
+  colonyPoolAllowedWorkers?: string[];
+  /**
+   * Only encrypt colony pool requests to workers whose own attestation names
+   * one of these Apple Developer team IDs. The team ID is self-reported, not
+   * proof of who signed the worker's build: a modified worker can report any
+   * team. Use `colonyPoolAllowedWorkers` to restrict who reads a request.
+   */
+  colonyPoolAllowedTeamIds?: string[];
   /** Allow private/loopback IPs in DHT lookups. Default: false. Set true for local testing. */
   allowPrivateIPs?: boolean;
   /** Use only the provided bootstrapNodes and skip the official public DHT nodes. Default: false.
@@ -547,6 +591,11 @@ const BUYER_CHANNEL_RECONCILE_INTERVAL_MS = 5 * 60_000;
  * after it is kept in the channel store and resubmitted on the next start.
  */
 const SELLER_STOP_TOP_UP_WAIT_MS = 5_000;
+/**
+ * How long a stop waits for channel-ended calls still running. One that
+ * outlasts it keeps its stored notice and is made again on the next start.
+ */
+const SELLER_STOP_CHANNEL_ENDED_WAIT_MS = 5_000;
 
 /** Verdict on one seller-signed response receipt, emitted as `response-auth`. */
 export interface ResponseAuthEvent {
@@ -559,12 +608,37 @@ export interface ResponseAuthEvent {
   verificationError: string | null;
 }
 
+/** `capabilities` without repeats and without any already in `present`, in first-seen order. */
+function uniqueCapabilities(capabilities: readonly string[], present: readonly string[] = []): string[] {
+  const seen = new Set(present);
+  const result: string[] = [];
+  for (const capability of capabilities) {
+    if (seen.has(capability)) continue;
+    seen.add(capability);
+    result.push(capability);
+  }
+  return result;
+}
+
+/**
+ * A provider's peer capabilities, with its colony-pool capability naming it
+ * as buyers see it (its ID under announceProviderIds), so buyers that resolve
+ * a pool's service to that ID still encrypt to its workers.
+ */
+export function providerPeerCapabilities(provider: Provider, announcedName: string): string[] {
+  const own = workerE2EProviderCapability(provider.name);
+  return (provider.peerCapabilities ?? []).map((capability) =>
+    capability === own ? workerE2EProviderCapability(announcedName) : capability);
+}
+
 export class AntseedNode extends EventEmitter {
   private _config: NodeConfig;
   private _identity: Identity | null = null;
   private _dht: DHTNode | null = null;
   private _connectionManager: ConnectionManager | null = null;
   private _providers: Provider[] = [];
+  /** stop() stopped the registered providers: what their init() opened is released, and only their host can init them again. */
+  private _providersStopped = false;
   private _provers: Prover[] = [];
   private _router: Router | null = null;
   private _started = false;
@@ -625,6 +699,9 @@ export class AntseedNode extends EventEmitter {
   private _buyerHandler: BuyerRequestHandler | null = null;
   /** Seller-side payment manager (initialized when seller has payment config). */
   private _sellerPaymentManager: SellerPaymentManager | null = null;
+  /** This seller's colony pool contract, once a channel of it ended without the pool's close. */
+  /** Per pool contract: an ended channel's hold is in the pool it was reserved for. */
+  private readonly _colonyPoolClients = new Map<string, ColonyPoolClient>();
   /** Shared channel store for payment persistence. */
   private _channelStore: ChannelStore | null = null;
   /** Buyer-side response authentication storage. */
@@ -844,6 +921,10 @@ export class AntseedNode extends EventEmitter {
     if (this._started) {
       throw new Error("Node already started");
     }
+    // A provider stopped by an earlier stop() (also a failed start's) would serve from what it closed.
+    if (this._providersStopped) {
+      throw new Error("This node stopped its providers; start a new node with freshly initialized providers");
+    }
     this._stopping = false;
 
     const dataDir = this._config.dataDir ?? join(homedir(), ".antseed");
@@ -869,7 +950,8 @@ export class AntseedNode extends EventEmitter {
       }
     } catch (error) {
       // A start that fails partway (say the DHT after the payment store and
-      // RPC monitor) releases what it opened, so a retry starts clean.
+      // RPC monitor) releases what it opened, so a retry starts clean. That
+      // stops its providers too: a seller retries with a new node and providers.
       this._started = true;
       await this.stop().catch((err: unknown) => {
         debugWarn(`[Node] Cleanup after a failed start failed: ${err instanceof Error ? err.message : err}`);
@@ -973,7 +1055,15 @@ export class AntseedNode extends EventEmitter {
     // it a moment to land now that no new work can arrive.
     if (this._sellerPaymentManager) {
       await this._sellerPaymentManager.waitForRunningTopUps(SELLER_STOP_TOP_UP_WAIT_MS);
+      // A channel-ended call still running would write to the channel store closed below.
+      await this._sellerPaymentManager.stopChannelEndedCalls(SELLER_STOP_CHANNEL_ENDED_WAIT_MS);
     }
+
+    // Providers last among the seller's parts: no request can reach them now.
+    if (this._providers.some((provider) => provider.stop)) this._providersStopped = true;
+    await Promise.all(this._providers.map((provider) => provider.stop?.().catch((err: unknown) => {
+      debugWarn(`[Node] Failed to stop provider "${provider.name}": ${err instanceof Error ? err.message : err}`);
+    })));
 
     // Stop DHT
     if (this._dht) {
@@ -1952,6 +2042,67 @@ export class AntseedNode extends EventEmitter {
   }
 
   /**
+   * A colony pool contract holds what a channel settled without a worker
+   * attribution; its operators can pay buyer-signed tails from it until a
+   * release gives the rest to the remainder recipient, which anyone may send
+   * once a claim window after the channel ended has passed. Here, for each channel this
+   * seller stopped tracking, the buyer's latest auth (the one this seller's
+   * worker admission accepted) pays its worker tail from that hold, sent from
+   * this node's operator key, if the settlement did not, and the rest is released once the window passed,
+   * under the Channels contract the channel was on: the pool keeps holdings
+   * per Channels contract, and the registry may point at another by now.
+   * Returns when to look again while the window is open. A failure rejects,
+   * so the payment manager keeps the channel's notice and calls this again; a
+   * release already made reads as nothing held. The hold is read in `pool`,
+   * the one the channel ended with (_endedColonyPool, stored with its
+   * notice): a node restarted with another seller contract, or with no colony
+   * pool at all, still settles the old one's.
+   */
+  private async _releaseColonyPoolHeld(channelId: string, channelsAddress: string, latestAuth: EndedChannelAuth | null, pool: string | null): Promise<number | void> {
+    if (!pool) return;
+    const payments = this._config.payments;
+    // Tried again later, not dropped: the pool still holds what the channel settled.
+    if (!payments?.rpcUrl || !this._identity) throw new Error(`No chain access to settle what colony pool ${pool} holds`);
+    let client = this._colonyPoolClients.get(pool.toLowerCase());
+    if (!client) {
+      client = new ColonyPoolClient({
+        rpcUrl: payments.rpcUrl,
+        ...(payments.fallbackRpcUrls ? { fallbackRpcUrls: payments.fallbackRpcUrls } : {}),
+        contractAddress: pool,
+        ...(payments.chainId ? { evmChainId: payments.chainId } : {}),
+      });
+      this._colonyPoolClients.set(pool.toLowerCase(), client);
+    }
+    const callAgainAt = await settleEndedChannelHeld(client, this._identity.wallet, channelsAddress, channelId, latestAuth, (line) => debugLog(`[Node] ${line}`));
+    return callAgainAt ?? undefined;
+  }
+
+  /** The colony pool holding what `channel` settled, as it ends (endedColonyPool); null for none. */
+  private _endedColonyPool(channel: StoredChannel): string | null {
+    if (!this._identity) return null;
+    return endedColonyPool(
+      channel.sellerEvmAddr,
+      {
+        servesColony: this._providers.some((provider) => provider.peerCapabilities?.includes(WORKER_E2E_CAPABILITY)),
+        channelWorkers: this._channelStore?.getChannelWorkers(channel.sessionId).length ?? 0,
+      },
+      this._config.sellerContract?.sellerContract,
+      this._identity.wallet.address,
+    );
+  }
+
+  /** Colony pool trust policy, the same for every buyer identity. */
+  private _workerPolicy(): NodeWorkerE2EClientOptions {
+    return {
+      requireAppleVerifiedBoundMacs: this._config.requireAppleVerifiedBoundMacs === true,
+      ...(this._config.colonyPoolRecipients !== undefined ? { recipients: this._config.colonyPoolRecipients } : {}),
+      ...(this._config.colonyPoolReassign === true ? { reassign: true } : {}),
+      ...(this._config.colonyPoolAllowedWorkers ? { allowedWorkers: this._config.colonyPoolAllowedWorkers } : {}),
+      ...(this._config.colonyPoolAllowedTeamIds ? { allowedTeamIds: this._config.colonyPoolAllowedTeamIds } : {}),
+    };
+  }
+
+  /**
    * Let this buyer node also pay as another wallet. The identity reuses the
    * node's discovery, routing and chain clients; sellers see it as its own
    * buyer with its own connections, channels and deposits. Select it per
@@ -1993,6 +2144,7 @@ export class AntseedNode extends EventEmitter {
       },
       maxUploadBodyBytes: this._config.maxUploadBodyBytes,
       requireSecureTransport: this._config.requireSecureTransport,
+      workerPolicy: this._workerPolicy(),
       freeTierDelegationsHeader: () => this._freeTierDelegationsHeader(identity.wallet.address),
       shared: {
         channelStore: this._channelStore,
@@ -2323,12 +2475,18 @@ export class AntseedNode extends EventEmitter {
 
     // Set up announcer for providers
     if (this._providers.length > 0) {
-      const baseCapabilities = [
+      // One set: providers (two colony pools, say) can contribute the same
+      // capability, and metadata with a duplicate fails validation.
+      const builtin = builtinPeerCapabilities(this._depositRelayer !== null);
+      const announcedName = (providerName: string): string =>
+        announcedProviderName(identity.privateKey, providerName, this._config.announceProviderIds === true);
+      const baseCapabilities = uniqueCapabilities([
         ...(this._connectionManager.supportsWebRtc ? [CONNECTION_CAPABILITY_WEBRTC_V1] : []),
         ...(this._config.capabilities ?? []),
-      ];
-      const usedCapabilities = builtinPeerCapabilities(this._depositRelayer !== null).length + baseCapabilities.length;
-      const extraCapabilities = [...baseCapabilities, ...this._freeTierCapabilities(usedCapabilities)];
+        ...this._providers.flatMap((provider) => providerPeerCapabilities(provider, announcedName(provider.name))),
+      ], builtin);
+      const usedCapabilities = builtin.length + baseCapabilities.length;
+      const extraCapabilities = uniqueCapabilities([...baseCapabilities, ...this._freeTierCapabilities(usedCapabilities)], builtin);
       const announcerConfig: AnnouncerConfig = {
         identity,
         dht: this._dht,
@@ -2337,8 +2495,9 @@ export class AntseedNode extends EventEmitter {
           const serviceApiProtocols = this._config.announceProviderIds
             ? withDefaultServiceApiProtocols(p.name, p.services, p.serviceApiProtocols)
             : p.serviceApiProtocols;
+          const isColonyPool = p.peerCapabilities?.includes(WORKER_E2E_CAPABILITY) === true;
           return {
-          provider: announcedProviderName(identity.privateKey, p.name, this._config.announceProviderIds === true),
+          provider: announcedName(p.name),
           services: p.services,
           ...(p.serviceCategories ? { serviceCategories: { ...p.serviceCategories } } : {}),
           ...(serviceApiProtocols ? { serviceApiProtocols: { ...serviceApiProtocols } } : {}),
@@ -2348,10 +2507,12 @@ export class AntseedNode extends EventEmitter {
           serviceHealth: () => announcedServiceHealth(p),
           servicePerformance: () => this._servicePerformance.snapshot(p.name, p.services),
           maxConcurrency: p.maxConcurrency,
-          isAvailable: () => this._advertisingPausedReason === null,
+          // A colony pool offers only the services its connected workers serve: with none it
+          // leaves the snapshot, since its configured protocols alone would still read as offers.
+          isAvailable: () => this._advertisingPausedReason === null && !(isColonyPool && p.services.length === 0),
           pricing: {
             // Announce every default price, the cached-input one included: a default the seller bills by but does not
-            // announce is a cost buyers cannot see. (A cached-input price of 0 reads back as none on the wire.)
+            // announce is a cost buyers cannot see. A cached-input price of 0 is signed as free from metadata v20 on.
             defaults: { ...p.pricing.defaults },
             ...(p.pricing.services ? { services: { ...p.pricing.services } } : {}),
           },
@@ -2364,7 +2525,7 @@ export class AntseedNode extends EventEmitter {
         region: "unknown",
         pricing: new Map(
           this._providers.map((p) => [
-            announcedProviderName(identity.privateKey, p.name, this._config.announceProviderIds === true),
+            announcedName(p.name),
             {
               defaults: { ...p.pricing.defaults },
               ...(p.pricing.services ? { services: { ...p.pricing.services } } : {}),
@@ -2382,6 +2543,11 @@ export class AntseedNode extends EventEmitter {
       };
       this._announcer = new PeerAnnouncer(announcerConfig);
       this._announcer.startPeriodicAnnounce();
+      for (const provider of this._providers) {
+        provider.setServicesChangedListener?.(() => {
+          void this.refreshSellerMetadata().catch((err) => debugWarn(`[Node] Metadata refresh after ${provider.name} services changed failed: ${err instanceof Error ? err.message : err}`));
+        });
+      }
 
       // Serve metadata on the signaling port (HTTP requests are auto-detected)
       this._connectionManager!.setMetadataProvider(
@@ -2530,6 +2696,7 @@ export class AntseedNode extends EventEmitter {
         getVerificationMux: (peerId, conn) => this._getOrCreateVerificationMux(peerId, conn as PeerConnection),
         registerPaymentMux: (peerId, pmux) => this._paymentMuxes.set(peerId, pmux),
         freeTierDelegationsHeader: () => this._freeTierDelegationsHeader(identity.wallet.address),
+        workerE2E: new NodeWorkerE2EClient(identity.wallet, this._workerPolicy()),
       },
     );
 
@@ -2829,6 +2996,8 @@ export class AntseedNode extends EventEmitter {
         ...(payments.serveWhileClosePending !== undefined
           ? { serveWhileClosePending: payments.serveWhileClosePending }
           : {}),
+        onChannelEnded: (channelId, channelsAddress, latestAuth, pool) => this._releaseColonyPoolHeld(channelId, channelsAddress, latestAuth, pool),
+        endedChannelPool: (channel) => this._endedColonyPool(channel),
         onReserveFailed: (failure) => this.emit('payment:reserve-failed', failure),
         ...(depositsClient
           ? { readBuyerAvailableDeposit: async (buyerEvmAddr: string) => (await depositsClient.getBuyerBalance(buyerEvmAddr)).available }

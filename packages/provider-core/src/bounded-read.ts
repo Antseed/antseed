@@ -43,9 +43,13 @@ export async function readJsonObject(response: Response, maxBytes: number): Prom
 /** The JSON object in `body`, or null when it is not JSON or not an object. */
 export function jsonObject(body: Buffer): Record<string, unknown> | null {
   try {
-    const parsed = JSON.parse(body.toString('utf8')) as unknown;
-    return parsed && typeof parsed === 'object' && !Array.isArray(parsed) ? parsed as Record<string, unknown> : null;
+    return asJsonObject(JSON.parse(body.toString('utf8')) as unknown);
   } catch {
     return null;
   }
+}
+
+/** `value` when it is a JSON object (not null, not an array), else null. */
+export function asJsonObject(value: unknown): Record<string, unknown> | null {
+  return value && typeof value === 'object' && !Array.isArray(value) ? value as Record<string, unknown> : null;
 }

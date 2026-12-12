@@ -172,13 +172,28 @@ function range(value, label, max) {
   return [value[0], value[1]];
 }
 
+function reasoningEfforts(value, label) {
+  if (!value || typeof value !== 'object' || Array.isArray(value)) throw new Error(`${label} must map model ids to lists of levels`);
+  const out = {};
+  for (const [model, levels] of Object.entries(value)) {
+    if (!Array.isArray(levels) || levels.length === 0 || !levels.every((level) => typeof level === 'string' && level.length > 0)) {
+      throw new Error(`${label}.${model} must be a non-empty list of level names`);
+    }
+    out[model] = [...levels];
+  }
+  return out;
+}
+
 function rate(value, label) {
   if (value === undefined) return 0;
   if (typeof value !== 'number' || !(value >= 0 && value <= 1)) throw new Error(`${label} must be a rate between 0 and 1`);
   return value;
 }
 
-/** A seller's mock upstream: latency, usage mode and the fault rates it starts with (all but usage can change at run time). */
+/**
+ * A seller's mock upstream: latency, usage mode and the fault rates it starts with (all but usage can change at run
+ * time), and optionally `reasoningEfforts` (`{ model: ['low', ...] }`), the levels its `/v1/models` lists per model.
+ */
 export function normalizeMock(mock, id) {
   const latencyMs = mock.latencyMs ?? 0;
   if (!Number.isInteger(latencyMs) || latencyMs < 0 || latencyMs > 60_000) throw new Error(`seller ${id} mock.latencyMs must be 0-60000`);
@@ -191,6 +206,8 @@ export function normalizeMock(mock, id) {
   } else if (mock.latencyRangeMs !== undefined || mock.outTokens !== undefined) {
     throw new Error(`seller ${id} mock.latencyRangeMs and mock.outTokens need mock.usage 'load'`);
   }
+  // Left out when unset, so topologies (and their fingerprints) from before the option read the same.
+  if (mock.reasoningEfforts !== undefined) normalized.reasoningEfforts = reasoningEfforts(mock.reasoningEfforts, `seller ${id} mock.reasoningEfforts`);
   return normalized;
 }
 

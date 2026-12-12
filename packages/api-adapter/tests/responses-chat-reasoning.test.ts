@@ -98,8 +98,9 @@ describe('chat reasoning in a translated Responses stream', () => {
   it('tags the reasoning with the requested model, or the seller\'s label when the request named none', () => {
     const streamTag = (fallbackModel: string | null, sellerModel?: string): unknown => {
       const adapter = createStreamingAdapter({ from: 'openai-chat-completions', to: 'openai-responses', fallbackModel, includeReasoning: true })!;
-      const reasoningFrame = `data: ${JSON.stringify({ ...(sellerModel ? { model: sellerModel } : {}), choices: [{ index: 0, delta: { reasoning_content: 'Hm.' }, finish_reason: 'stop' }] })}\n\n`;
-      const sse = adapter.adaptChunk({ requestId: 'r', data: encoder.encode(`${reasoningFrame}data: [DONE]\n\n`), done: true })
+      const chatFrame = (delta: Record<string, unknown>, finishReason: string | null) => `data: ${JSON.stringify({ ...(sellerModel ? { model: sellerModel } : {}), choices: [{ index: 0, delta, finish_reason: finishReason }] })}\n\n`;
+      const stream = chatFrame({ reasoning_content: 'Hm.' }, null) + chatFrame({ content: 'Done.' }, 'stop');
+      const sse = adapter.adaptChunk({ requestId: 'r', data: encoder.encode(`${stream}data: [DONE]\n\n`), done: true })
         .map((out) => decoder.decode(out.data)).join('');
       return JSON.parse(parseSseBuffer(sse).events.find((e) => e.event === 'response.completed')!.data).response.output[0].encrypted_content;
     };

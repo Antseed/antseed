@@ -6,9 +6,22 @@ import { isSpeechAudio } from './speech-audio.js';
 const encoder = new TextEncoder();
 const decoder = new TextDecoder();
 
+export type StreamingResponseOutcome =
+  | 'completed'
+  | 'incomplete'
+  | 'no_answer'
+  | 'error'
+  | 'cut_off';
+
 export interface StreamingResponseAdapter {
   adaptStart(response: SerializedHttpResponse): SerializedHttpResponse;
   adaptChunk(chunk: SerializedHttpResponseChunk): SerializedHttpResponseChunk[];
+  /**
+   * Canonical terminal verdict of the translated stream, or `null` until the stream has ended.
+   * For a Responses client `'no_answer'` ends the stream as `response.failed`; Messages and
+   * Chat Completions clients still receive their normal closing frames.
+   */
+  outcome?(): StreamingResponseOutcome | null;
 }
 
 export interface ParsedSseEvent {
@@ -16,9 +29,9 @@ export interface ParsedSseEvent {
   data: string;
 }
 
-export function parseJsonObject(body: Uint8Array): Record<string, unknown> | null {
+export function parseJsonObject(body: Uint8Array | string): Record<string, unknown> | null {
   try {
-    const parsed = JSON.parse(decoder.decode(body)) as unknown;
+    const parsed = JSON.parse(typeof body === 'string' ? body : decoder.decode(body)) as unknown;
     if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
       return null;
     }
@@ -116,6 +129,53 @@ export function responsesReasoningTextFor(item: Record<string, unknown>, model: 
 
 export function openAIResponsesFunctionCallId(callId: string): string {
   return callId.startsWith('fc_') ? callId : `fc_${callId}`;
+}
+
+/** Whether an SSE event type or name reports a failure: an Anthropic `error` or an OpenAI Responses `response.failed`. */
+export function isStreamErrorType(type: unknown): boolean {
+  return type === 'error' || type === 'response.failed';
+}
+
+/** Whether a parsed stream event reports a failure: an error event in the OpenAI chat, OpenAI Responses or Anthropic Messages stream. */
+export function isStreamError(event: Record<string, unknown>): boolean {
+  const error = event.error;
+  return isStreamErrorType(event.type) || (Boolean(error) && typeof error === 'object' && !Array.isArray(error));
+}
+
+/**
+ * Splits streamed SSE text into line fragments across chunk boundaries,
+ * handling LF (`\n`), bare CR (`\r`), and CRLF (`\r\n`) split across chunks.
+ * Calls `onFragment(start, end, endsLine)` for each slice `text.slice(start, end)`
+ * without its line terminator; `endsLine` is true when a line break ended it.
+ * Empty input is a no-op so an empty chunk between `\r` and `\n` keeps them one break.
+ */
+export class SseLineScanner {
+  private _pendingCr = false;
+
+  push(text: string, onFragment: (start: number, end: number, endsLine: boolean) => void): void {
+    if (text.length === 0) return;
+    let i = 0;
+    if (this._pendingCr) {
+      this._pendingCr = false;
+      if (text.charCodeAt(0) === 0x0a) i = 1;
+    }
+    while (i < text.length) {
+      let end = i;
+      while (end < text.length) {
+        const code = text.charCodeAt(end);
+        if (code === 0x0a || code === 0x0d) break;
+        end += 1;
+      }
+      const endsLine = end < text.length;
+      onFragment(i, end, endsLine);
+      if (!endsLine) return;
+      if (text.charCodeAt(end) === 0x0d) {
+        if (end + 1 === text.length) this._pendingCr = true;
+        else if (text.charCodeAt(end + 1) === 0x0a) end += 1;
+      }
+      i = end + 1;
+    }
+  }
 }
 
 export function parseJsonSafe(raw: string): unknown {
@@ -444,7 +504,7 @@ export function isImageEditPath(path: string): boolean {
   return path.split('?')[0]?.toLowerCase() === '/v1/images/edits';
 }
 
-interface MultipartPart {
+export interface MultipartPart {
   name: string;
   /** Whether the part names a filename (a file part). */
   isFile: boolean;
@@ -454,7 +514,7 @@ interface MultipartPart {
 }
 
 /** Calls `visit` for each part of a multipart/form-data body; false when the content type names no boundary. */
-function forEachMultipartPart(
+export function forEachMultipartPart(
   body: Uint8Array,
   contentType: string | undefined,
   visit: (part: MultipartPart) => void,
@@ -576,7 +636,8 @@ export function isDeliveredImageOutput(value: unknown): boolean {
   return isNonEmptyString(item.b64_json) || isNonEmptyString(item.url);
 }
 
-function isNonEmptyString(value: unknown): boolean {
+/** Whether a value is a string that holds more than whitespace. */
+export function isNonEmptyString(value: unknown): value is string {
   return typeof value === 'string' && value.trim().length > 0;
 }
 
@@ -651,37 +712,189 @@ export function toStringContent(value: unknown): string {
   return String(value);
 }
 
+/** Canonical stop reason for an OpenAI Responses answer (streamed or buffered). */
+export function openAIResponsesStopReason(
+  response: Record<string, unknown>,
+  hasToolCalls: boolean,
+): string | null {
+  if (response.status === 'incomplete') {
+    const details = response.incomplete_details && typeof response.incomplete_details === 'object' && !Array.isArray(response.incomplete_details)
+      ? response.incomplete_details as Record<string, unknown>
+      : {};
+    if (details.reason === 'max_output_tokens') return 'length';
+    if (details.reason === 'content_filter') return 'content_filter';
+    return typeof details.reason === 'string' && details.reason.length > 0 ? details.reason : null;
+  }
+
+  return hasToolCalls ? 'tool_calls' : 'stop';
+}
+
+/** How a Responses answer reports a canonical finish reason: one cut at a limit is `incomplete`, with the reason. */
+export function openAIResponsesEnding(finishReason: string | null): {
+  status: 'completed' | 'incomplete';
+  incomplete_details?: { reason: string };
+} {
+  if (finishReason === 'length') return { status: 'incomplete', incomplete_details: { reason: 'max_output_tokens' } };
+  if (finishReason === 'content_filter') return { status: 'incomplete', incomplete_details: { reason: 'content_filter' } };
+  return { status: 'completed' };
+}
+
+/**
+ * The status of one item of a Responses answer, streamed or not. An answer cut at a limit was cut in the item it
+ * was writing (`writtenLast`), and in any tool call whose arguments stop mid-value or never arrived (`toolClosed`
+ * marks a closed no-argument Anthropic tool block whose empty streamed arguments are complete); the other items
+ * are whole.
+ */
+export function openAIResponsesItemStatus(
+  ending: { status: 'completed' | 'incomplete' },
+  writtenLast: boolean,
+  toolArguments?: unknown,
+  toolClosed = false,
+): 'completed' | 'incomplete' {
+  if (ending.status === 'completed') return 'completed';
+  return writtenLast || !toolArgumentsWhole(toolArguments, toolClosed) ? 'incomplete' : 'completed';
+}
+
+/** Whether a tool call's arguments end where they should: a structured object, a closed no-arg block, or one whole JSON value. */
+function toolArgumentsWhole(args: unknown, allowEmpty = false): boolean {
+  if (typeof args !== 'string') return true;
+  if (args.trim() === '') return allowEmpty;
+  try {
+    JSON.parse(args);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+export function anthropicStopReasonToCanonical(stopReason: unknown): string | null {
+  if (typeof stopReason !== 'string' || stopReason.length === 0) return null;
+  if (stopReason === 'end_turn') return 'stop';
+  if (stopReason === 'max_tokens' || stopReason === 'model_context_window_exceeded') return 'length';
+  if (stopReason === 'tool_use') return 'tool_calls';
+  return stopReason;
+}
+
+export function openAIResponsesUsage(usage: ReportedUsage): Record<string, unknown> {
+  return {
+    input_tokens: usage.inputTokens,
+    output_tokens: usage.outputTokens,
+    total_tokens: usage.inputTokens + usage.outputTokens,
+    ...(usage.cachedInputTokens > 0
+      ? { input_tokens_details: { cached_tokens: usage.cachedInputTokens } }
+      : {}),
+    ...reasoningUsageFields(usage, 'openai-responses'),
+  };
+}
+
+/** Extracts visible text and refusal text from a Responses message `content` array or string. */
+export function textFromResponsesContent(value: unknown): string {
+  if (typeof value === 'string') return value;
+  if (!Array.isArray(value)) return '';
+  return value
+    .filter((part): part is Record<string, unknown> => Boolean(part) && typeof part === 'object')
+    .map((part) => (
+      typeof part.text === 'string'
+        ? part.text
+        : typeof part.refusal === 'string'
+          ? part.refusal
+          : ''
+    ))
+    .filter((text) => text.length > 0)
+    .join('\n');
+}
+
+export function openAIChatFinishReason(
+  finishReason: string | null,
+  incomplete: boolean,
+  hasToolCalls = false,
+): string | null {
+  if (incomplete) return finishReason === 'length' || finishReason === 'content_filter' ? finishReason : null;
+  return finishReason ?? (hasToolCalls ? 'tool_calls' : 'stop');
+}
+
 export function mapFinishReasonToAnthropicStopReason(value: unknown): string | null {
   if (typeof value !== 'string' || value.length === 0) return null;
   if (value === 'stop') return 'end_turn';
   if (value === 'length') return 'max_tokens';
   if (value === 'tool_calls' || value === 'function_call') return 'tool_use';
+  if (value === 'content_filter') return 'refusal';
   return value;
 }
 
-export function parseSseBuffer(buffer: string): { events: ParsedSseEvent[]; remainder: string } {
-  const normalized = buffer.replace(/\r\n/g, '\n');
-  const blocks = normalized.split('\n\n');
-  const remainder = blocks.pop() ?? '';
-  const events: ParsedSseEvent[] = [];
+/**
+ * Splits decoded SSE text pushed chunk by chunk into complete blocks (LF line
+ * ends), supporting LF (`\n`) and CRLF (`\r\n`) line endings including CRLF
+ * split across chunk boundaries.
+ */
+export class SseBlockScanner {
+  private _partial = '';
+  private _block: string[] = [];
 
-  for (const block of blocks) {
-    const lines = block.split('\n');
-    let event: string | null = null;
-    const dataLines: string[] = [];
-    for (const line of lines) {
-      if (line.startsWith('event: ')) {
-        event = line.slice('event: '.length);
-      } else if (line.startsWith('data: ')) {
-        dataLines.push(line.slice('data: '.length));
+  push(text: string): string[] {
+    const blocks: string[] = [];
+    let start = 0;
+    for (;;) {
+      const nl = text.indexOf('\n', start);
+      if (nl === -1) break;
+      const raw = this._partial.length > 0 ? this._partial + text.slice(start, nl) : text.slice(start, nl);
+      this._partial = '';
+      const line = raw.endsWith('\r') ? raw.slice(0, -1) : raw;
+      if (line.length === 0) {
+        if (this._block.length > 0) {
+          blocks.push(this._block.join('\n'));
+          this._block = [];
+        }
+      } else {
+        this._block.push(line);
       }
+      start = nl + 1;
     }
-    if (dataLines.length > 0) {
-      events.push({ event, data: dataLines.join('\n') });
+    if (start < text.length) {
+      this._partial += text.slice(start);
     }
+    return blocks;
   }
 
-  return { events, remainder };
+  /** Returns any unfinished block at EOF (LF-joined, with no trailing line break), or null if empty. */
+  flush(): string | null {
+    if (this._partial.length > 0) {
+      this._block.push(this._partial);
+      this._partial = '';
+    }
+    if (this._block.length === 0) return null;
+    const block = this._block.join('\n');
+    this._block = [];
+    return block;
+  }
+}
+
+/** Reads one block's fields as the WHATWG standard defines them (LF or CRLF lines); null for a block with no data. */
+export function parseSseBlock(block: string): ParsedSseEvent | null {
+  let event: string | null = null;
+  const dataLines: string[] = [];
+  for (const rawLine of block.split('\n')) {
+    const line = rawLine.endsWith('\r') ? rawLine.slice(0, -1) : rawLine;
+    // The name ends at the first colon, and one space after the colon is not
+    // part of the value. A line with no colon is a name with an empty value.
+    // A comment has an empty name, so like `id` and `retry` it is not read.
+    const colon = line.indexOf(':');
+    const field = colon === -1 ? line : line.slice(0, colon);
+    const value = colon === -1 ? '' : line.slice(colon + 1).replace(/^ /, '');
+    if (field === 'event') {
+      event = value || null;
+    } else if (field === 'data') {
+      dataLines.push(value);
+    }
+  }
+  return dataLines.length > 0 ? { event, data: dataLines.join('\n') } : null;
+}
+
+/** Parses a complete SSE buffer into its events; `remainder` is any unfinished trailing block (LF-joined, not resumable across chunk boundaries). */
+export function parseSseBuffer(buffer: string): { events: ParsedSseEvent[]; remainder: string } {
+  const scanner = new SseBlockScanner();
+  const events = scanner.push(buffer).flatMap((block) => parseSseBlock(block) ?? []);
+  return { events, remainder: scanner.flush() ?? '' };
 }
 
 export function encodeSseEvents(events: Array<{ event?: string; data: unknown | string }>): Uint8Array {
@@ -694,6 +907,29 @@ export function encodeSseEvents(events: Array<{ event?: string; data: unknown | 
     chunks.push(`data: ${data}\n\n`);
   }
   return encoder.encode(chunks.join(''));
+}
+
+/** The message of an error body in any of the standards, or a generic one. */
+export function extractErrorMessage(parsed: Record<string, unknown>): string {
+  const error = parsed.error;
+  if (error && typeof error === 'object' && !Array.isArray(error)) {
+    const message = (error as Record<string, unknown>).message;
+    if (typeof message === 'string' && message.length > 0) return message;
+  }
+  if (typeof parsed.message === 'string' && parsed.message.length > 0) return parsed.message;
+  if (typeof error === 'string' && error.length > 0) return error;
+  return 'Upstream error';
+}
+
+/**
+ * Whether an SSE event reports a failure, in any of the standards: an `event: error` frame (a seller's
+ * relay sends plain text, a vendor JSON), an event of type `error`, or a chunk with an `error` field.
+ */
+export function isSseFailure(event: ParsedSseEvent, parsed: unknown): boolean {
+  if (event.event === 'error') return true;
+  if (!parsed || typeof parsed !== 'object') return false;
+  const { type, error } = parsed as Record<string, unknown>;
+  return type === 'error' || Boolean(error);
 }
 
 export function makeStreamingStartResponse(response: SerializedHttpResponse): SerializedHttpResponse {
@@ -770,7 +1006,10 @@ export interface ChatStreamCallbacks {
   onReasoning?(delta: string): void;
   onToolCallStart(index: number, id: string, name: string): void;
   onToolCallDelta(index: number, id: string, argumentsDelta: string): void;
+  /** The stream ended after saying so, with a `finish_reason` or `[DONE]`. */
   onFinish(info: ChatStreamFinishInfo): void;
+  /** The stream reported a failure before saying it finished. `failure` is the event's parsed data. */
+  onError(failure: unknown): void;
 }
 
 export interface ChatStreamParser {
@@ -783,12 +1022,13 @@ export function createChatStreamParser(
   callbacks: ChatStreamCallbacks,
   fallbacks?: { id?: string; model?: string },
 ): ChatStreamParser {
-  let rawBuffer = '';
+  const sseBlocks = new SseBlockScanner();
   const streamDecoder = new TextDecoder();
   let id = fallbacks?.id ?? '';
   let model = fallbacks?.model ?? 'unknown';
   let usage: ReportedUsage = { inputTokens: 0, outputTokens: 0, freshInputTokens: 0, cachedInputTokens: 0 };
   let finishReason: string | null = null;
+  let sawDoneMarker = false;
   const toolCalls = new Map<number, { id: string; name: string; arguments: string }>();
   // Upstream `index` -> our tool call slot. Some OpenAI-compatible upstreams
   // send parallel calls under one index (or none) and tell them apart only by
@@ -830,15 +1070,21 @@ export function createChatStreamParser(
     getId: () => id,
     getModel: () => model,
     feed(data, done) {
-      if (data.length > 0) {
-        rawBuffer += streamDecoder.decode(data, { stream: !done });
-      }
-      const { events, remainder } = parseSseBuffer(rawBuffer);
-      rawBuffer = remainder;
+      const decoded = data.length > 0 ? streamDecoder.decode(data, { stream: !done }) : '';
 
-      for (const event of events) {
-        if (event.data === '[DONE]') continue;
+      for (const block of sseBlocks.push(decoded)) {
+        const event = parseSseBlock(block);
+        if (!event) continue;
+        // [DONE] is the stream's last word: nothing after it is part of the answer.
+        if (sawDoneMarker || event.data === '[DONE]') {
+          sawDoneMarker = true;
+          continue;
+        }
         const parsed = parseJsonSafe(event.data);
+        if (isSseFailure(event, parsed)) {
+          if (finishReason === null) callbacks.onError(parsed);
+          continue;
+        }
         if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) continue;
         const p = parsed as Record<string, unknown>;
 
@@ -848,6 +1094,9 @@ export function createChatStreamParser(
         if (p.usage && typeof p.usage === 'object') {
           usage = extractReportedUsage(p, 'openai-chat-completions');
         }
+
+        // Once the first finish reason arrives, only trailing usage and [DONE] still matter.
+        if (finishReason !== null) continue;
 
         const choices = Array.isArray(p.choices) ? p.choices : [];
         const firstChoice = choices[0] && typeof choices[0] === 'object'
@@ -864,7 +1113,9 @@ export function createChatStreamParser(
           if (reasoningDelta.length > 0 || delta.reasoning_encrypted === true) onReasoningDelta(delta, reasoningDelta);
         }
 
-        const textDelta = typeof delta?.content === 'string' ? delta.content : '';
+        // A refusal is the model's answer: it is carried as text, as a refusal in a whole response is.
+        const textDelta = (typeof delta?.content === 'string' ? delta.content : '')
+          + (typeof delta?.refusal === 'string' ? delta.refusal : '');
         const deltaToolCalls = Array.isArray(delta?.tool_calls) ? delta.tool_calls : [];
         if (textDelta.length > 0 || deltaToolCalls.length > 0) flushHeldReasoning();
         if (textDelta.length > 0) {
@@ -914,11 +1165,26 @@ export function createChatStreamParser(
 
       if (done) {
         flushHeldReasoning();
-        const sorted = [...toolCalls.entries()]
-          .sort((a, b) => a[0] - b[0])
-          .map(([index, tc]) => ({ index, ...tc }));
-        callbacks.onFinish({ id, model, usage, finishReason, toolCalls: sorted });
+        if (finishReason !== null || sawDoneMarker) {
+          const sorted = [...toolCalls.entries()]
+            .sort((a, b) => a[0] - b[0])
+            .map(([index, tc]) => ({ index, ...tc }));
+          callbacks.onFinish({ id, model, usage, finishReason, toolCalls: sorted });
+        }
       }
     },
   };
+}
+
+/** The error a Responses `failed` carries when the model gave no answer. */
+export const NO_ANSWER_ERROR = { code: 'server_error', message: 'The upstream sent no answer' } as const;
+
+/**
+ * True when a model stopped normally (`stop`, `tool_calls` or no reason) with no tool call and no
+ * text but whitespace: nothing an agent can act on, though reasoning may have come before it. Any
+ * other stop (the output limit, a refusal, a content filter, a pause) is the model's own outcome.
+ */
+export function endedWithoutAnswer(hasText: boolean, hasToolCalls: boolean, finishReason: string | null): boolean {
+  return !hasText && !hasToolCalls
+    && (finishReason === null || finishReason === 'stop' || finishReason === 'tool_calls');
 }

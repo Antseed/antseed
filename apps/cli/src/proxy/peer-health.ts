@@ -19,7 +19,7 @@ const MAX_FAILURES = 3
 const BASE_COOLDOWN_MS = 30_000
 const MAX_DOUBLINGS = 4
 
-/** Failures older than this start a fresh streak rather than compounding. */
+/** A gap longer than this starts a fresh streak unless the peer is still cooling down. */
 export const PEER_HEALTH_WINDOW_MS = 5 * 60_000
 /** Concurrent requests failing together count as one episode, not several. */
 export const PEER_HEALTH_COALESCE_MS = 1_000
@@ -108,9 +108,11 @@ export function recordPeerFailureEntry(
   }
 
   const windowLapsed = prev.lastFailureAt <= 0
-    || now - prev.lastFailureAt > PEER_HEALTH_WINDOW_MS
     // Clock stepped backwards; the old window is meaningless.
     || now < prev.lastFailureAt
+    // A cooldown can outlast the window. A failure while it is live continues
+    // the streak, so a peer that is still failing is not released early.
+    || (now - prev.lastFailureAt > PEER_HEALTH_WINDOW_MS && !isCoolingDown(prev, now))
 
   const failureStreak = windowLapsed ? 1 : prev.failureStreak + 1
   const cooldownMs = computeCooldownMs(failureStreak)
@@ -126,21 +128,34 @@ export function recordPeerFailureEntry(
   }
 }
 
+/** Stamp an answer from the peer, leaving its streak and cooldown as they are. */
+export function markPeerAnswered(
+  previous: PeerHealthEntry | undefined,
+  now: number,
+): PeerHealthEntry {
+  return { ...(previous ?? emptyEntry()), lastSuccessAt: now }
+}
+
 /**
- * Any response from a peer is proof of life, so a success wipes the streak and
- * releases the cooldown. `lastSuccessAt` is kept for diagnostics.
+ * An answer that proves the peer is serving again: wipe the streak and release
+ * the cooldown. `lastSuccessAt` is kept for diagnostics. A 5xx or 408 shows
+ * reachability but not recovery, so it only gets `markPeerAnswered`.
  */
 export function clearPeerHealthEntry(
   previous: PeerHealthEntry | undefined,
   now: number,
 ): PeerHealthEntry {
+  return resetPeerFailureStreak(markPeerAnswered(previous, now))
+}
+
+/** End a peer's failure streak and release its cooldown, keeping the rest. */
+export function resetPeerFailureStreak(entry: PeerHealthEntry): PeerHealthEntry {
   return {
-    ...(previous ?? emptyEntry()),
+    ...entry,
     failureStreak: 0,
     windowStartedAt: 0,
     episodeStartedAt: 0,
     cooldownUntil: 0,
-    lastSuccessAt: now,
   }
 }
 

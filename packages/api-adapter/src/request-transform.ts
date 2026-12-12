@@ -36,6 +36,18 @@ export interface ServiceApiRequestTransformOptions {
   from: ServiceApiProtocol;
   to: ServiceApiProtocol;
   streamRequested?: boolean;
+  /**
+   * Off by default. For `openai-chat-completions` targets that accept Anthropic-style `cache_control`,
+   * preserve client-declared breakpoints (including request-level `cache_control` and validated
+   * `ttl: '5m' | '1h'`; other `ttl` values are omitted) without synthesizing new ones. Each marker
+   * stays on the exact system block, tool definition, tool result, or content part the client marked
+   * (splitting multi-block text around breakpoints); a marked tool call closes the prefix on preceding
+   * assistant text when present and is omitted when no text precedes it, while images, blank text, and
+   * discarded blocks or tools are never marked. Strict upstreams may reject `cache_control` or
+   * content-part arrays on text-only `system`, `assistant`, or `tool` messages; the adapter does not
+   * retry without them.
+   */
+  chatCacheControl?: boolean;
 }
 
 const CLIENT_STREAM_REQUESTED_HEADER = 'x-antseed-client-stream-requested';
@@ -63,6 +75,7 @@ const REQUEST_RENDERERS: Partial<Record<ServiceApiProtocol, RequestRenderer>> = 
       // A model's own earlier reasoning, which a Responses or Messages client returns, goes back to it
       // (see normalizeOpenAIResponsesRequestBody, adapterThinkingTextFor); a plain rendering leaves it out.
       reasoningContent: true,
+      cacheControl: options.chatCacheControl === true,
     },
   ),
   'openai-responses': (request, options) => renderCanonicalRequestToOpenAIResponsesBody(

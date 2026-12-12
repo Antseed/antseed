@@ -1,4 +1,4 @@
-import { isEncryptedReasoning, parseJsonObject } from '@antseed/api-adapter';
+import { isEncryptedReasoning, isStreamError, parseJsonObject } from '@antseed/api-adapter';
 import { estimateTokensFromBytes, estimateTokensFromBytesSampled } from './pricing.js';
 import { parseResponseUsage, readStreamEvents, type ResponseUsage } from './response-usage.js';
 
@@ -22,10 +22,7 @@ function isRecord(value: unknown): value is Record<string, unknown> {
   return Boolean(value) && typeof value === 'object' && !Array.isArray(value);
 }
 
-/** Whether a parsed stream event reports a failure: an error event in the OpenAI chat, OpenAI Responses or Anthropic Messages stream. */
-export function isStreamError(event: Record<string, unknown>): boolean {
-  return event.type === 'error' || event.type === 'response.failed' || isRecord(event.error);
-}
+export { isStreamError } from '@antseed/api-adapter';
 
 /** Every string the model wrote in a chat message or delta: content, reasoning, tool names and arguments. */
 function generatedText(value: unknown): string {

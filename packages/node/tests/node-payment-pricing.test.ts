@@ -1,4 +1,6 @@
 import { describe, expect, it, vi } from 'vitest';
+import { WORKER_E2E_CAPABILITY } from '../src/colony-pool/worker-crypto.js';
+import type { FreeRouteLimiter } from '../src/free-route-limiter.js';
 import { SellerBuyerLimiter } from '../src/payments/seller-buyer-limiter.js';
 import { SellerFreeTierLimiter } from '../src/payments/seller-free-tier-limiter.js';
 import { SellerRequestHandler, assertSingleRoutingService } from '../src/seller-request-handler.js';
@@ -164,6 +166,24 @@ describe('completed-request seller payments', () => {
       release();
       await Promise.all([first, second]);
     }
+  });
+  it('reports each paid charge to the provider that served it', async () => {
+    const harness = setup({}, false);
+    const onRequestCharged = vi.fn();
+    harness.provider.onRequestCharged = onRequestCharged;
+    vi.mocked(harness.provider.handleRequest).mockImplementation(async request => ({
+      requestId: request.requestId, statusCode: 200, headers: { 'content-type': 'application/json' },
+      body: new TextEncoder().encode(JSON.stringify({ choices: [{ message: { content: 'hi' } }], usage: { prompt_tokens: 1000, completion_tokens: 500 } })),
+    }));
+    const response = await harness.send('chat-1', {
+      path: '/v1/chat/completions', headers: { 'content-type': 'application/json', 'x-antseed-provider': 'alpha' },
+      body: new TextEncoder().encode(JSON.stringify({ model: 'image', messages: [{ role: 'user', content: 'hi' }] })),
+    });
+    expect(response.statusCode).toBe(200);
+    // 1000 × $10/M + 500 × $10/M = $0.015
+    expect(onRequestCharged).toHaveBeenCalledWith(expect.objectContaining({
+      requestId: 'chat-1', service: 'image', costUsdc: 15_000n, inputTokens: 1000, outputTokens: 500,
+    }));
   });
   it('keeps legacy image charges and v1 reports unchanged on a mixed seller', async () => {
     const harness = setup();
@@ -421,6 +441,7 @@ function makeConn(sentFrames: Uint8Array[]): any {
     send(frame: Uint8Array) {
       sentFrames.push(frame);
     },
+    on: () => {},
     hasRemoteCapability: () => false,
     remoteAddress: '203.0.113.7',
   };
@@ -1365,7 +1386,7 @@ describe('SellerRequestHandler payment pricing selection', () => {
     expect(prove).toHaveBeenCalledTimes(10);
   });
 
-  it('hard-bounds tracked attestation rate-limit peers', () => {
+  it('keeps serving new buyers once throwaway peers fill the attestation limiter', () => {
     const handler = makeSellerRequestHandler({
       providers: [],
       sellerPaymentManager: null,
@@ -1373,17 +1394,13 @@ describe('SellerRequestHandler payment pricing selection', () => {
       channelsClient: null,
       announcer: null,
       emit: () => false,
-    }) as unknown as {
-      _allowAttest(peerId: string): boolean;
-      _attestRateWindows: Map<string, unknown>;
-    };
+    }) as unknown as { _attestLimiter: FreeRouteLimiter };
 
-    for (let i = 0; i < 1024; i++) {
-      expect(handler._allowAttest(`peer-${i}`)).toBe(true);
-    }
-    expect(handler._attestRateWindows.size).toBe(1024);
-    expect(handler._allowAttest('peer-overflow')).toBe(false);
-    expect(handler._attestRateWindows.size).toBe(1024);
+    // Throwaway peers from one address use up that address, not the slots other buyers need.
+    let served = 0;
+    for (let i = 0; i < 5000; i++) if (handler._attestLimiter.allow(`peer-${i}`, '203.0.113.7')) served++;
+    expect(served).toBe(100);
+    expect(handler._attestLimiter.allow('peer-new', '198.51.100.1')).toBe(true);
   });
 
   it('matches the requested provider and service pricing instead of using the first provider defaults', () => {
@@ -1448,11 +1465,27 @@ describe('SellerRequestHandler payment pricing selection', () => {
     expect(handler.matchProvider(request)).toBe(recorded);
   });
 
+  /**
+   * A load change also refreshes the announced metadata, after a short debounce: run that timer
+   * here, on a fake clock, so it never fires after the test has ended.
+   */
+  function expectLoadReported(adjust: () => void, refreshMetadata: ReturnType<typeof vi.fn>): void {
+    vi.useFakeTimers();
+    try {
+      adjust();
+      vi.runOnlyPendingTimers();
+      expect(refreshMetadata).toHaveBeenCalledTimes(1);
+    } finally {
+      vi.useRealTimers();
+    }
+  }
+
   it('routes by the provider ID it announces, keeps the provider name working, and reports load under the ID', () => {
     const venice = makeProvider(0, 0, { name: 'venice', services: ['m'] });
     const other = makeProvider(0, 0, { name: 'other', services: ['m'] });
     const updateLoad = vi.fn();
-    const handler = makeSellerRequestHandler({ providers: [venice, other], sellerPaymentManager: null, sessionTracker: null, channelsClient: null, announcer: { updateLoad } as any, announceProviderIds: true, emit: () => false });
+    const refreshMetadata = vi.fn(async () => {});
+    const handler = makeSellerRequestHandler({ providers: [venice, other], sellerPaymentManager: null, sessionTracker: null, channelsClient: null, announcer: { updateLoad, refreshMetadata } as any, announceProviderIds: true, emit: () => false });
     const otherId = handler.announcedProviderId('other');
     expect(otherId).toMatch(/^[0-9a-f]{12}$/);
     expect(otherId).not.toBe(handler.announcedProviderId('venice'));
@@ -1460,15 +1493,16 @@ describe('SellerRequestHandler payment pricing selection', () => {
     expect(handler.matchProvider(request)).toBe(other);
     request.headers['x-antseed-provider'] = 'OTHER';
     expect(handler.matchProvider(request)).toBe(other);
-    handler.adjustProviderLoad('other', 1);
+    expectLoadReported(() => handler.adjustProviderLoad('other', 1), refreshMetadata);
     expect(updateLoad).toHaveBeenCalledWith(otherId, 1);
   });
 
   it('announces and reports load under the provider name unless provider IDs are on', () => {
     const updateLoad = vi.fn();
-    const handler = makeSellerRequestHandler({ providers: [makeProvider(0, 0, { name: 'venice', services: ['m'] })], sellerPaymentManager: null, sessionTracker: null, channelsClient: null, announcer: { updateLoad } as any, emit: () => false });
+    const refreshMetadata = vi.fn(async () => {});
+    const handler = makeSellerRequestHandler({ providers: [makeProvider(0, 0, { name: 'venice', services: ['m'] })], sellerPaymentManager: null, sessionTracker: null, channelsClient: null, announcer: { updateLoad, refreshMetadata } as any, emit: () => false });
     expect(handler.announcedProviderName('venice')).toBe('venice');
-    handler.adjustProviderLoad('venice', 1);
+    expectLoadReported(() => handler.adjustProviderLoad('venice', 1), refreshMetadata);
     expect(updateLoad).toHaveBeenCalledWith('venice', 1);
   });
 
@@ -2058,9 +2092,69 @@ describe('SellerRequestHandler payment pricing selection', () => {
     expect(Object.keys(headers).map((name) => name.toLowerCase())).not.toContain('x-antseed-free-tier');
   });
 
+  describe('colony pool payments', () => {
+    const channel = '0x' + 'ab'.repeat(32);
+    const pay = { cumulativeAmount: '5000', metadata: '0x', signature: '0x' + '11'.repeat(65) };
+    const send = async (spmOverrides: Record<string, unknown>, envelopeChannel = channel) => {
+      const provider = makeProvider(1, 1, { name: 'colony', services: ['k3'] });
+      provider.peerCapabilities = [WORKER_E2E_CAPABILITY];
+      const worker = '0x' + '77'.repeat(20);
+      provider.handleRequest = vi.fn(async (req) => ({ requestId: req.requestId, statusCode: 200, headers: { 'content-type': 'application/json' }, body: new TextEncoder().encode(JSON.stringify({ antseed_e2e: { v: 3, worker, salt: 's', ct: 'c' }, usage: { prompt_tokens: 6, completion_tokens: 3 } })) }));
+      const recordWorkerAnswer = vi.fn();
+      const handler = makeSellerRequestHandler({
+        providers: [provider],
+        sellerPaymentManager: makeSpmMock({ getChannelByPeer: () => ({ sessionId: channel, authMax: '1000000' }), recordWorkerAnswer, ...spmOverrides }),
+        sessionTracker: null,
+        channelsClient: {} as any,
+        announcer: null,
+        emit: () => false,
+      });
+      const sentFrames: Uint8Array[] = [];
+      const { mux } = handler.handleConnection(makeConn(sentFrames), 'b'.repeat(40), { sendNeedAuth: vi.fn(), sendPaymentRequired: vi.fn() } as any);
+      await mux.handleFrame({
+        type: MessageType.HttpRequest,
+        messageId: 1,
+        payload: encodeHttpRequest({
+          requestId: 'colony-1',
+          method: 'POST',
+          path: '/v1/chat/completions',
+          headers: { 'content-type': 'application/json' },
+          body: new TextEncoder().encode(JSON.stringify({ model: 'k3', antseed_e2e: { v: 3, recipients: [], ct: '', channel: envelopeChannel, pay } })),
+        }),
+      });
+      const frame = sentFrames.map((f) => decodeFrame(f)).find((d) => d?.message.type === MessageType.HttpResponse);
+      return { provider, recordWorkerAnswer, worker, response: decodeHttpResponse(frame!.message.payload) };
+    };
+
+    it('admits the payment a request carries before its worker gets it, and records the worker that answered', async () => {
+      const admitWorkerPayment = vi.fn(async () => null);
+      const { provider, recordWorkerAnswer, worker, response } = await send({ admitWorkerPayment });
+      expect(admitWorkerPayment).toHaveBeenCalledWith('b'.repeat(40), channel, pay, expect.anything());
+      expect(provider.handleRequest).toHaveBeenCalledOnce();
+      expect(response.statusCode).toBe(200);
+      expect(recordWorkerAnswer).toHaveBeenCalledWith(channel, worker);
+    });
+
+    it('never sends a worker a request whose payment the seller would not settle', async () => {
+      const { provider, response } = await send({ admitWorkerPayment: vi.fn(async () => 'it credits a worker more') });
+      expect(provider.handleRequest).not.toHaveBeenCalled();
+      expect(response.statusCode).toBe(409);
+      expect(JSON.parse(new TextDecoder().decode(response.body)).error.code).toBe('worker_payment_refused');
+    });
+
+    it('never sends a worker a request whose payment is for another channel', async () => {
+      const admitWorkerPayment = vi.fn(async () => null);
+      const { provider, response } = await send({ admitWorkerPayment }, '0x' + 'cd'.repeat(32));
+      expect(admitWorkerPayment).not.toHaveBeenCalled();
+      expect(provider.handleRequest).not.toHaveBeenCalled();
+      expect(response.statusCode).toBe(409);
+    });
+  });
+
   describe('free allowance on a priced service', () => {
-    const send = async (covered: boolean, screen: () => unknown = serveAll) => {
+    const send = async (covered: boolean, screen: () => unknown = serveAll, colonyPool = false) => {
       const provider = makeProvider(1, 1, { name: 'paid-tier', services: ['k3'] });
+      if (colonyPool) provider.peerCapabilities = [WORKER_E2E_CAPABILITY];
       provider.handleRequest = vi.fn(async (req) => ({ requestId: req.requestId, statusCode: 200, headers: { 'content-type': 'application/json' }, body: new TextEncoder().encode(JSON.stringify({ ok: true, usage: { prompt_tokens: 600, completion_tokens: 300 } })) }));
       const appliesTo = vi.fn((_service: string, options?: { paid?: boolean }) => options?.paid === true);
       const consume = vi.fn(() => ({ allowed: covered, limitedBy: covered ? undefined : 'stake_required', buyerAddress: '0xb' }));
@@ -2102,6 +2196,14 @@ describe('SellerRequestHandler payment pricing selection', () => {
       expect(sendNeedAuth).not.toHaveBeenCalled();
       // The buyer pays nothing for it, and the body's price says the same.
       expect(JSON.parse(new TextDecoder().decode(response.body)).usage.estimated_cost).toBe(0);
+    });
+
+    it('never covers a colony pool\'s answer, which its worker is paid for only by the buyer', async () => {
+      const { provider, consume, response } = await send(true, serveAll, true);
+      expect(consume).not.toHaveBeenCalled();
+      expect(provider.handleRequest).not.toHaveBeenCalled();
+      expect(response.statusCode).toBe(402);
+      expect(response.headers['x-antseed-free-tier']).toBeUndefined();
     });
 
     it('asks for payment, not a 429, once the allowance does not cover the buyer', async () => {

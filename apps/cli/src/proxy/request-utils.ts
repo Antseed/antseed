@@ -1,5 +1,5 @@
 import { isRouterOptions, shouldEmitDebugLine, type PeerInfo, type RouterOptions, type SerializedHttpRequest, type SerializedHttpResponse } from '@antseed/node'
-import { extractRequestBodyFields, nativeVideoRoute, parseJsonObject, requestService } from '@antseed/api-adapter'
+import { extractRequestBodyFields, forEachMultipartPart, headerValue, isMultipartFormData, nativeVideoRoute, parseJsonObject, requestService } from '@antseed/api-adapter'
 
 function isTruthyDebugValue(value: string | undefined): boolean {
   return ['1', 'true', 'yes', 'on'].includes((value ?? '').trim().toLowerCase())
@@ -220,7 +220,11 @@ export function summarizeErrorResponse(response: SerializedHttpResponse): string
   return `body="${snippet}"`
 }
 
-export function requestWantsStreaming(headers: Record<string, string>, body: Uint8Array): boolean {
+export function requestWantsStreaming(
+  headers: Record<string, string>,
+  body: Uint8Array,
+  bodyFields?: Record<string, unknown> | null,
+): boolean {
   if (getHeader(headers, 'accept').toLowerCase().includes('text/event-stream')) {
     return true
   }
@@ -229,7 +233,7 @@ export function requestWantsStreaming(headers: Record<string, string>, body: Uin
     return false
   }
 
-  const parsed = parseJsonObject(body)
+  const parsed = bodyFields !== undefined ? bodyFields : parseJsonObject(body)
   return parsed?.stream === true
 }
 
@@ -326,6 +330,79 @@ export const BUYER_IDENTITY_HEADER = 'x-antseed-buyer-identity'
     limit. Local to the buyer — stripped before dispatch. */
 export const MAX_VIDEO_COST_HEADER = 'x-antseed-max-video-usdc'
 
+/** Stamps `x-antseed-provider` case-insensitively so buyer-core bills and routes under the chosen provider. */
+export function withProviderHeader(request: SerializedHttpRequest, provider: string): SerializedHttpRequest {
+  const headers: Record<string, string> = {}
+  for (const [key, value] of Object.entries(request.headers)) {
+    if (key.toLowerCase() !== 'x-antseed-provider') headers[key] = value
+  }
+  headers['x-antseed-provider'] = provider
+  return { ...request, headers }
+}
+
+function rewriteMultipartServiceField(
+  body: Uint8Array,
+  contentType: string,
+  serviceId: string,
+): Uint8Array | null {
+  const utf8 = new TextDecoder()
+  const targets: Array<{ start: number; end: number }> = []
+  const parsed = forEachMultipartPart(body, contentType, (part) => {
+    if (part.isFile || (part.name !== 'service' && part.name !== 'model')) return
+    if (part.end - part.start > 64 * 1024) return
+    const value = utf8.decode(body.subarray(part.start, part.end)).trim()
+    if (value.length > 0 && value !== serviceId) {
+      targets.push({ start: part.start, end: part.end })
+    }
+  })
+  if (!parsed || targets.length === 0) return null
+
+  targets.sort((a, b) => a.start - b.start)
+  const replacement = new TextEncoder().encode(serviceId)
+  const chunks: Uint8Array[] = []
+  let cursor = 0
+  for (const target of targets) {
+    chunks.push(body.subarray(cursor, target.start), replacement)
+    cursor = target.end
+  }
+  chunks.push(body.subarray(cursor))
+  return Buffer.concat(chunks)
+}
+
+/**
+ * Rewrite every present routed service/model field (`service` and/or `model`)
+ * in a JSON or `multipart/form-data` request body without altering binary file parts.
+ */
+export function rewriteRoutedServiceInBody(
+  body: Uint8Array,
+  headers: Record<string, string>,
+  serviceId: string,
+): { body: Uint8Array; headers: Record<string, string>; overridden: boolean } {
+  if (body.length === 0) return { body, headers, overridden: false }
+  const contentType = headerValue(headers, 'content-type')
+  if (contentType && isMultipartFormData(contentType)) {
+    const rewritten = rewriteMultipartServiceField(body, contentType, serviceId)
+    if (!rewritten) return { body, headers, overridden: false }
+    return { body: rewritten, headers: withContentLength(headers, rewritten.length), overridden: true }
+  }
+  if (contentType.trim() !== '' && !contentType.toLowerCase().includes('application/json')) {
+    return { body, headers, overridden: false }
+  }
+  const obj = parseJsonObject(body)
+  if (!obj) return { body, headers, overridden: false }
+  const rawService = typeof obj['service'] === 'string' ? obj['service'].trim() : ''
+  const rawModel = typeof obj['model'] === 'string' ? obj['model'].trim() : ''
+  const needsService = rawService.length > 0 && rawService !== serviceId
+  const needsModel = rawModel.length > 0 && rawModel !== serviceId
+  if (!needsService && !needsModel) {
+    return { body, headers, overridden: false }
+  }
+  if (needsService) obj['service'] = serviceId
+  if (needsModel) obj['model'] = serviceId
+  const { body: rewritten, headers: updatedHeaders } = encodeRewrittenJsonBody(obj, headers)
+  return { body: rewritten, headers: updatedHeaders, overridden: true }
+}
+
 /**
  * Replace a proxy-assigned model with the chat's pinned route. Only used for
  * requests carrying SYSTEM_ROUTED_MODEL_HEADER — client-chosen models are
@@ -365,10 +442,10 @@ function encodeRewrittenJsonBody(
 
 function withContentLength(headers: Record<string, string>, length: number): Record<string, string> {
   const updatedHeaders = { ...headers }
-  if ('content-length' in updatedHeaders) {
-    updatedHeaders['content-length'] = String(length)
-  } else if ('Content-Length' in updatedHeaders) {
-    updatedHeaders['Content-Length'] = String(length)
+  for (const key of Object.keys(updatedHeaders)) {
+    if (key.toLowerCase() === 'content-length') {
+      updatedHeaders[key] = String(length)
+    }
   }
   return updatedHeaders
 }
