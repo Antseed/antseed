@@ -782,6 +782,26 @@ export class BuyerPaymentManager {
     });
   }
 
+  /** Signed spend on this channel not yet attributed to any service. */
+  private _unattributedSigned(metadata: SpendingAuthMetadata | undefined, signedCumulative: bigint): bigint {
+    let attributed = 0n;
+    for (const service of this._sanitizeMetadata(metadata).services ?? []) {
+      attributed += service.cumulativeAmount;
+    }
+    return signedCumulative > attributed ? signedCumulative - attributed : 0n;
+  }
+
+  /** Cap a service's attributed amount so total service spend never exceeds `signedCumulative`. */
+  private _capServiceAttribution(
+    metadata: SpendingAuthMetadata | undefined,
+    signedCumulative: bigint,
+    desired: bigint,
+  ): bigint {
+    if (desired <= 0n) return 0n;
+    const unattributed = this._unattributedSigned(metadata, signedCumulative);
+    return desired < unattributed ? desired : unattributed;
+  }
+
   /**
    * `metadata` with the worker credit a SpendingAuth signing `signedDelta`
    * more pays, once the verified worker answers it counts (`counted`, with
@@ -1215,7 +1235,9 @@ export class BuyerPaymentManager {
     const counted = reopened.counted.map(([id, record]) => [id, record.costUsdc] as const);
     let usageMeta = this._sanitizeMetadata(this._metadata.get(sellerPeerId));
     for (const [, { costUsdc, service, usage }] of reopened.counted) {
-      if (usage) usageMeta = this._advanceByResponse(usageMeta, service, usage, costUsdc);
+      if (!usage) continue;
+      const amount = this._capServiceAttribution(usageMeta, nextCumulative, costUsdc);
+      usageMeta = this._advanceByResponse(usageMeta, service, usage, amount);
     }
     const credit = this._creditWorkers(sellerPeerId, usageMeta, nextCumulative - currentCumulative, counted, nextCumulative);
     const spendingAuth = await this._commitUpdatedSpendingAuth(
@@ -2402,9 +2424,15 @@ export class BuyerPaymentManager {
     let othersAmount = 0n;
     for (const [requestId, { costUsdc, service, usage }] of counted) {
       if (requestId === responseStats.requestId || !usage) continue;
-      otherMeta = this._advanceByResponse(otherMeta, service, usage, costUsdc);
+      const amount = this._capServiceAttribution(otherMeta, newAmount, costUsdc);
+      otherMeta = this._advanceByResponse(otherMeta, service, usage, amount);
       othersAmount += costUsdc;
     }
+    const thisRequestAmount = this._capServiceAttribution(
+      otherMeta,
+      newAmount,
+      (signedDelta > acceptedCost ? signedDelta : acceptedCost) - othersAmount,
+    );
     const usageMeta = this._advanceUsageMetadata(
       otherMeta,
       responseStats.service,
@@ -2421,8 +2449,9 @@ export class BuyerPaymentManager {
           inputCharacters: estimatedInputCharacters,
         }, { deliveredResponse: true, alreadyCounted }),
         // Any remainder of a NeedAuth-counted request is still this service's amount,
-        // as is a cost counted here that a seller prompt had already signed for.
-        amount: (signedDelta > acceptedCost ? signedDelta : acceptedCost) - othersAmount,
+        // as is a cost counted here that a seller prompt had already signed for,
+        // bounded by unattributed signed spend so service totals never exceed newAmount.
+        amount: thisRequestAmount,
       },
     );
     // The verified worker answers counted here are credited to their workers,
@@ -2897,7 +2926,12 @@ export class BuyerPaymentManager {
         outputTokens: reportedOutputTokens,
         ...(payload.billingUsage ? { unitUsage: unitUsageFromReport(payload.billingUsage) } : {}),
       };
-      const usageMeta = this._advanceByResponse(this._metadata.get(sellerPeerId), record.service ?? buyerService, usage, verifiedCostDelta);
+      const serviceAmount = this._capServiceAttribution(
+        this._metadata.get(sellerPeerId),
+        currentCumulative,
+        claimedCost,
+      );
+      const usageMeta = this._advanceByResponse(this._metadata.get(sellerPeerId), record.service ?? buyerService, usage, serviceAmount);
       const credit = this._creditWorkers(sellerPeerId, usageMeta, 0n, counted, currentCumulative);
       const workerCredit = { due: credit.due, verifiedCost: nextVerifiedCost };
       if (credit.metadata === usageMeta) {
@@ -2995,8 +3029,15 @@ export class BuyerPaymentManager {
     // channel authorization, but must not increment request or token usage.
     const deliveredResponse = payload.lastRequestCost != null || payload.billingUsage != null;
     const signedDelta = effectiveAmount - currentCumulative;
-    const serviceAmountDelta = verifiedCostDelta > 0n
-      ? (verifiedCostDelta < signedDelta ? verifiedCostDelta : signedDelta)
+    // Attribute the signed portion of this response's claim to its service
+    // (never unrelated catch-up or headroom, and never above effectiveAmount),
+    // while verifiedCostDelta stays capped for the overdraft window and worker attribution.
+    const serviceAmountDelta = deliveredResponse && claimedCost > 0n
+      ? this._capServiceAttribution(
+        this._metadata.get(sellerPeerId),
+        effectiveAmount,
+        claimedCost < signedDelta ? claimedCost : signedDelta,
+      )
       : 0n;
     // Attribution only — never cost; mirrors signPerRequestAuth.
     let attributedInputTokens = reportedInputTokens;

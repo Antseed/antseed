@@ -1918,10 +1918,12 @@ describe('BuyerPaymentManager', () => {
 
       it('caps a headroom-covered worker NeedAuth through maxClaimForDeliveredResponse when the buyer ledger is lower', async () => {
         const { sellerPeerId, needAuth, answered } = await setup('seller-pool-headroom-ledger-cap', cachedPricing);
+        const channelId = manager.getActiveSession(sellerPeerId)!.sessionId;
+        manager.trackRequestService('req-pool', 'qwen');
         // Pre-sign 10,000 headroom ahead of the worker answer so requiredCumulativeAmount <= currentCumulative
         // takes the coveredByHeadroom -> accountForResponseWithoutFullAdvance -> _signWorkerCredit path.
         await manager.handleNeedAuth(sellerPeerId, {
-          channelId: manager.getActiveSession(sellerPeerId)!.sessionId,
+          channelId,
           requiredCumulativeAmount: '10000',
           currentAcceptedCumulative: '0',
           deposit: '1000000',
@@ -1933,7 +1935,8 @@ describe('BuyerPaymentManager', () => {
         // _priceFromWorkerUsage keeps min(6570, 5000) = 5000.
         answered(cachedUsage, 5000n);
         // workerDeliveryProblem allows 6570 (exact authenticated cost), and
-        // maxClaimForDeliveredResponse still caps verified cost and worker credit at 5002 (5000 + 2 rounding).
+        // maxClaimForDeliveredResponse still caps verified cost and worker credit at 5002 (5000 + 2 rounding),
+        // while per-service attribution records the full 6570 claim covered by the 10,000 signed headroom.
         await needAuth({
           inputTokens: '1000', cachedInputTokens: '900', freshInputTokens: '100', outputTokens: '400',
           lastRequestCost: '6570', requiredCumulativeAmount: '6570',
@@ -1944,6 +1947,12 @@ describe('BuyerPaymentManager', () => {
         // Re-signed one base unit above the headroom so the pool contract accepts the tail.
         expect(BigInt(sent.cumulativeAmount)).toBe(10_001n);
         expect(decodeWorkerTail(sent.metadata)).toEqual([{ worker, cumulativeAmount: 5002n }]);
+        expect(decodeMetadataServices(sent.metadata)).toEqual([
+          expect.objectContaining({ serviceId: id('qwen'), cumulativeAmount: 6570n, cumulativeRequestCount: 1n }),
+        ]);
+        expect(store.getServiceTotals(channelId)).toEqual([
+          expect.objectContaining({ serviceId: id('qwen'), cumulativeAmount: '6570', cumulativeRequestCount: '1' }),
+        ]);
       });
 
       it('clears pre-worker pricedParts on a worker answer so no-pricing claims cannot verify a rounding unit and zero retires cleanly', async () => {
@@ -1976,6 +1985,12 @@ describe('BuyerPaymentManager', () => {
 
         // With pricing and zero authenticated usage, a positive claim is refused and a zero claim cleanly retires the delivery.
         const { sellerPeerId, needAuth } = await setup('seller-pool-zero-worker-priced-parts', cachedPricing);
+        const workerDeliveries = (manager as unknown as {
+          _workerDeliveries: {
+            get(peerId: string, requestId: string): unknown;
+            isCompleted(peerId: string, requestId: string): boolean;
+          };
+        })._workerDeliveries;
         manager.recordDeliveredResponse(sellerPeerId, 'req-pool', {
           costUsdc: 0n,
           pricedParts: { tokenUsdc: 0n },
@@ -1987,6 +2002,8 @@ describe('BuyerPaymentManager', () => {
           lastRequestCost: '1', requiredCumulativeAmount: '1',
         });
         expect(mux.sentSpendingAuths).toHaveLength(0);
+        expect(workerDeliveries.isCompleted(sellerPeerId, 'req-pool')).toBe(false);
+        expect(workerDeliveries.get(sellerPeerId, 'req-pool')).toBeDefined();
         // A zero-cost NeedAuth with no advance cleanly retires the zero-usage worker delivery.
         await needAuth({
           inputTokens: '0', cachedInputTokens: '0', freshInputTokens: '0', outputTokens: '0',
@@ -1994,12 +2011,15 @@ describe('BuyerPaymentManager', () => {
         });
         expect(mux.sentSpendingAuths).toHaveLength(0);
         expect(manager.getVerifiedCost(sellerPeerId)).toBe(0n);
-        // A subsequent positive claim for the retired request is refused (isCompleted).
+        expect(workerDeliveries.isCompleted(sellerPeerId, 'req-pool')).toBe(true);
+        expect(workerDeliveries.get(sellerPeerId, 'req-pool')).toBeUndefined();
+        // Separate no-payment assertion: replaying a positive claim after retirement still signs nothing.
         await needAuth({
           inputTokens: '0', cachedInputTokens: '0', freshInputTokens: '0', outputTokens: '0',
           lastRequestCost: '1', requiredCumulativeAmount: '1',
         });
         expect(mux.sentSpendingAuths).toHaveLength(0);
+        expect(manager.getVerifiedCost(sellerPeerId)).toBe(0n);
       });
     });
 

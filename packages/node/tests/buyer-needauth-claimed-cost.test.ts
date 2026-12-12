@@ -13,6 +13,7 @@ import { captureUnitBillingContext, computeCostUsdc, usageForBilling, type Servi
 import { evaluateUnitBilling, maxAcceptableClaim, type UnitBillingModelV1 } from '@antseed/protocol/billing';
 import { BuyerPaymentNegotiator } from '../src/payments/buyer-payment-negotiator.js';
 import { computeOneOffChannelPlan, type NeedAuthPayload, type SpendingAuthPayload } from '@antseed/protocol/messages';
+import { decodeSpendingAuthMetadata, getServiceMetadataId } from '@antseed/protocol/signatures';
 import { decodeMetadata, encodeMetadata } from '../src/discovery/metadata-codec.js';
 import { METADATA_VERSION, type PeerMetadata } from '../src/discovery/peer-metadata.js';
 
@@ -108,11 +109,11 @@ describe('BuyerPaymentManager: claimed cost against the buyer\'s own cost', () =
   const signed = (): bigint => manager.getCumulativeAmount(sellerPeerId);
 
   /** The buyer sent a paid request and priced its response at `cost` from the usage in its body. */
-  const deliver = (requestId: string, cost: bigint): void => {
+  const deliver = (requestId: string, cost: bigint, service = 'example-model'): void => {
     manager.beginPaidRequest(sellerPeerId);
     manager.recordDeliveredResponse(sellerPeerId, requestId, {
       costUsdc: cost,
-      service: 'example-model',
+      service,
       usage: { inputTokens: cost, cachedInputTokens: 0n, outputTokens: 0n },
     });
     manager.endPaidRequest(sellerPeerId, requestId, true);
@@ -255,12 +256,29 @@ describe('BuyerPaymentManager: claimed cost against the buyer\'s own cost', () =
     it('a 1.25x claim is not refused: verified cost is capped at the buyer\'s cost and the rest signed inside the overdraft window', async () => {
       vi.stubEnv('ANTSEED_DEBUG', '1');
       const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
+      manager.trackRequestService('reprice', 'example-model');
       deliver('reprice', OWN_COST);
       await sellerClaims('reprice', 125_000n, OWN_COST);
       expect(sent).toHaveLength(1);
       expect(manager.getVerifiedCost(sellerPeerId)).toBe(OWN_COST + ROUNDING);
       expect(signed()).toBe(125_000n);
       expect(BigInt(sent[0]!.cumulativeAmount)).toBe(125_000n);
+
+      const serviceId = getServiceMetadataId('example-model');
+      expect(store.getServiceTotals(channelId)).toEqual([
+        expect.objectContaining({
+          serviceId,
+          cumulativeAmount: '125000',
+          cumulativeRequestCount: '1',
+        }),
+      ]);
+      expect(decodeSpendingAuthMetadata(sent[0]!.metadata).services).toEqual([
+        expect.objectContaining({
+          serviceId,
+          cumulativeAmount: 125_000n,
+          cumulativeRequestCount: 1n,
+        }),
+      ]);
 
       const lines = warn.mock.calls.map((args) => args.map(String).join(' '));
       const capLine = lines.find((line) => line.includes('claims 125000') && line.includes('reprice'));
@@ -271,18 +289,180 @@ describe('BuyerPaymentManager: claimed cost against the buyer\'s own cost', () =
       expect(capLine).not.toMatch(/0x[0-9a-f]{64}/i);
     });
 
+    it('attributes only the response claim to its service when signedDelta includes unrelated catch-up or headroom', async () => {
+      // Honest response (10,000) accompanied by 20,000 of unrelated catch-up/headroom in requiredCumulativeAmount.
+      manager.trackRequestService('catchup-honest', 'model-honest');
+      deliver('catchup-honest', 10_000n, 'model-honest');
+      await manager.handleNeedAuth(sellerPeerId, {
+        channelId,
+        requestId: 'catchup-honest',
+        lastRequestCost: '10000',
+        inputTokens: '10000',
+        freshInputTokens: '10000',
+        cachedInputTokens: '0',
+        outputTokens: '0',
+        requiredCumulativeAmount: '30000',
+        currentAcceptedCumulative: '0',
+        deposit: reserve.toString(),
+      }, mux);
+      expect(sent).toHaveLength(1);
+      expect(signed()).toBe(30_000n);
+      expect(manager.getVerifiedCost(sellerPeerId)).toBe(10_000n);
+
+      // Repriced response (buyer cost 10,000, seller claims 15,000) accompanied by 5,000 of extra catch-up/headroom (signedDelta = 20,000).
+      manager.trackRequestService('catchup-repriced', 'model-repriced');
+      deliver('catchup-repriced', 10_000n, 'model-repriced');
+      await manager.handleNeedAuth(sellerPeerId, {
+        channelId,
+        requestId: 'catchup-repriced',
+        lastRequestCost: '15000',
+        inputTokens: '10000',
+        freshInputTokens: '10000',
+        cachedInputTokens: '0',
+        outputTokens: '0',
+        requiredCumulativeAmount: '50000',
+        currentAcceptedCumulative: '30000',
+        deposit: reserve.toString(),
+      }, mux);
+      expect(sent).toHaveLength(2);
+      expect(signed()).toBe(50_000n);
+      expect(manager.getVerifiedCost(sellerPeerId)).toBe(20_002n);
+
+      // Mismatch-stripped frame (buyer recorded a zero-cost cut-off attempt, seller claims 10,000):
+      // signed inside overdraft as a prompt, but attributes 0 spend and 0 requests to its service.
+      manager.trackRequestService('mismatch-cutoff', 'model-cutoff');
+      manager.recordDeliveredResponse(sellerPeerId, 'mismatch-cutoff', { costUsdc: 0n, cutOff: true, service: 'model-cutoff' });
+      await manager.handleNeedAuth(sellerPeerId, {
+        channelId,
+        requestId: 'mismatch-cutoff',
+        lastRequestCost: '10000',
+        inputTokens: '10000',
+        freshInputTokens: '10000',
+        cachedInputTokens: '0',
+        outputTokens: '0',
+        requiredCumulativeAmount: '60000',
+        currentAcceptedCumulative: '50000',
+        deposit: reserve.toString(),
+      }, mux);
+      expect(sent).toHaveLength(3);
+      expect(signed()).toBe(60_000n);
+      expect(manager.getVerifiedCost(sellerPeerId)).toBe(20_002n);
+
+      const honestId = getServiceMetadataId('model-honest');
+      const repricedId = getServiceMetadataId('model-repriced');
+      const cutoffId = getServiceMetadataId('model-cutoff');
+      const storedById = new Map(store.getServiceTotals(channelId).map((row) => [row.serviceId, row]));
+      expect(storedById.get(honestId)).toEqual(expect.objectContaining({
+        cumulativeAmount: '10000',
+        cumulativeRequestCount: '1',
+      }));
+      expect(storedById.get(repricedId)).toEqual(expect.objectContaining({
+        cumulativeAmount: '15000',
+        cumulativeRequestCount: '1',
+      }));
+      expect(storedById.get(cutoffId)).toEqual(expect.objectContaining({
+        cumulativeAmount: '0',
+        cumulativeRequestCount: '0',
+      }));
+      const metadataById = new Map(
+        decodeSpendingAuthMetadata(sent[sent.length - 1]!.metadata).services.map((row) => [row.serviceId, row]),
+      );
+      expect(metadataById.get(honestId)?.cumulativeAmount).toBe(10_000n);
+      expect(metadataById.get(repricedId)?.cumulativeAmount).toBe(15_000n);
+      expect(metadataById.get(cutoffId)?.cumulativeAmount).toBe(0n);
+    });
+
     it('a 1.5x claim is not refused, and a second one stays bounded by the overdraft window', async () => {
+      manager.trackRequestService('first', 'example-model');
       deliver('first', OWN_COST);
       await sellerClaims('first', 150_000n, OWN_COST);
       expect(sent).toHaveLength(1);
       expect(manager.getVerifiedCost(sellerPeerId)).toBe(OWN_COST + ROUNDING);
       expect(signed()).toBe(150_000n);
 
+      manager.trackRequestService('second', 'example-model');
       deliver('second', OWN_COST);
       await sellerClaims('second', 150_000n, OWN_COST);
       const verified = manager.getVerifiedCost(sellerPeerId);
       expect(verified).toBe(2n * (OWN_COST + ROUNDING));
-      expect(signed()).toBeLessThanOrEqual(verified + WINDOW);
+      expect(signed()).toBe(verified + WINDOW);
+      // Only the signed portion (150,000 + 100,004 = 250,004) is attributed — never the unsigned part of the second claim.
+      const serviceId = getServiceMetadataId('example-model');
+      expect(store.getServiceTotals(channelId)).toEqual([
+        expect.objectContaining({
+          serviceId,
+          cumulativeAmount: (verified + WINDOW).toString(),
+          cumulativeRequestCount: '2',
+        }),
+      ]);
+      expect(decodeSpendingAuthMetadata(sent[1]!.metadata).services).toEqual([
+        expect.objectContaining({
+          serviceId,
+          cumulativeAmount: verified + WINDOW,
+          cumulativeRequestCount: 2n,
+        }),
+      ]);
+    });
+
+    it('keeps total attributed service spend at or below signed cumulative when post-response signing counts a response after a repriced NeedAuth', async () => {
+      // 1. Repriced NeedAuth signs 125,000 (verified 100,002) and attributes all 125,000 to model-a.
+      manager.trackRequestService('reprice-a', 'model-a');
+      deliver('reprice-a', OWN_COST, 'model-a');
+      await sellerClaims('reprice-a', 125_000n, OWN_COST);
+      expect(signed()).toBe(125_000n);
+      expect(manager.getVerifiedCost(sellerPeerId)).toBe(OWN_COST + ROUNDING);
+
+      // 2. A second response on model-b (cost 40,000) has no NeedAuth and is counted by signPerRequestAuth
+      //    (e.g. before cooperative close): signed rises by 15,002 to 140,002.
+      manager.trackRequestService('post-b', 'model-b');
+      deliver('post-b', 40_000n, 'model-b');
+      const { payload } = await manager.signPerRequestAuth(sellerPeerId, {
+        inputBytes: new Uint8Array(),
+        outputBytes: new Uint8Array(),
+        reportedInputTokens: 40_000n,
+        reportedOutputTokens: 0n,
+        service: 'model-b',
+        requestId: 'post-b',
+      });
+      expect(signed()).toBe(140_002n);
+      expect(BigInt(payload.cumulativeAmount)).toBe(140_002n);
+
+      const stored = store.getServiceTotals(channelId);
+      const storedById = new Map(stored.map((row) => [row.serviceId, BigInt(row.cumulativeAmount)]));
+      expect(storedById.get(getServiceMetadataId('model-a'))).toBe(125_000n);
+      expect(storedById.get(getServiceMetadataId('model-b'))).toBe(15_002n);
+      const storedSum = stored.reduce((sum, row) => sum + BigInt(row.cumulativeAmount), 0n);
+      expect(storedSum).toBeLessThanOrEqual(signed());
+      expect(storedSum).toBe(140_002n);
+
+      const metadataSum = decodeSpendingAuthMetadata(payload.metadata).services
+        .reduce((sum, row) => sum + row.cumulativeAmount, 0n);
+      expect(metadataSum).toBeLessThanOrEqual(signed());
+      expect(metadataSum).toBe(140_002n);
+    });
+
+    it('keeps total attributed service spend at or below signed cumulative when catch-up extension reopens a response after a repriced NeedAuth', async () => {
+      // 1. Repriced NeedAuth signs 150,002 (exhausting the overdraft window: verified 100,002, maxSignable 150,002)
+      //    and attributes all 150,002 to model-a.
+      manager.trackRequestService('reprice-a', 'model-a');
+      deliver('reprice-a', OWN_COST, 'model-a');
+      await sellerClaims('reprice-a', OWN_COST + ROUNDING + WINDOW, OWN_COST);
+      expect(signed()).toBe(150_002n);
+
+      // 2. Response on model-b (cost 40,000) is missed; with the overdraft window collapsed, a 402 catch-up
+      //    target of 160,000 reopens model-b and signs +9,998 to 160,000.
+      manager.trackRequestService('reopen-b', 'model-b');
+      deliver('reopen-b', 40_000n, 'model-b');
+      await manager.extendCurrentSpendingAuth(sellerPeerId, 10_000n, mux, 160_000n);
+      expect(signed()).toBe(160_000n);
+
+      const stored = store.getServiceTotals(channelId);
+      const storedById = new Map(stored.map((row) => [row.serviceId, BigInt(row.cumulativeAmount)]));
+      expect(storedById.get(getServiceMetadataId('model-a'))).toBe(150_002n);
+      expect(storedById.get(getServiceMetadataId('model-b'))).toBe(9_998n);
+      const storedSum = stored.reduce((sum, row) => sum + BigInt(row.cumulativeAmount), 0n);
+      expect(storedSum).toBeLessThanOrEqual(signed());
+      expect(storedSum).toBe(160_000n);
     });
 
     it('a claim above both its own tokens\' price and the buyer\'s cost is counted at the lower, with one warning naming the claim as sent', async () => {
