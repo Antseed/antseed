@@ -1,10 +1,20 @@
 import type {FaqItem} from '../../../parts/Faq';
+import {LiveProviderCount} from './LiveProviderCount';
 
 export const HOME_QUESTIONS: readonly FaqItem[] = [
   {
+    question: 'What is a decentralized AI inference network?',
+    answer: (
+      <>
+        A network where independent providers serve AI models straight to buyers, with no central platform in the middle. Antseed is one, with <LiveProviderCount /> registered providers. You pay per request by card or USDC, with no account.
+      </>
+    ),
+    schema: 'A network where independent providers serve AI models straight to buyers, with no central platform in the middle. Antseed is one, and the live count of providers is on antscan.co. You pay per request by card or USDC, with no account.',
+  },
+  {
     question: 'What is the difference between the gateway and Antseed Desktop?',
     answer: 'Use the gateway to manage shared access: run your own endpoint on a server and give each agent, app, or teammate their own API key, with budgets and the models and providers you choose. Use Antseed Desktop to connect the tools on your computer, without deploying a server. Both reach the same network.',
-    link: {href: '/docs/gateway/', label: 'Read the gateway docs →'},
+    link: {href: '/docs/gateway/', label: 'Read the gateway docs →'},
   },
   {
     question: 'How is this different from OpenRouter?',

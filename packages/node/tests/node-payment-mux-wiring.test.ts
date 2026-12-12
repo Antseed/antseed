@@ -177,7 +177,7 @@ describe('BuyerRequestHandler payment mux wiring', () => {
       {
         localPeerId: 'a'.repeat(40) as PeerId,
         negotiator: {
-          bpm: { trackRequestService, releaseRequestCoverage: vi.fn() },
+          bpm: { trackRequestService, releaseRequestCoverage: vi.fn(), isWorkerSeller: vi.fn(() => false) },
           getOrCreatePaymentMux: vi.fn().mockReturnValue({}),
           prepareFreeUsageOpen,
           trackFreeUsageRequestService,
@@ -247,7 +247,7 @@ describe('BuyerRequestHandler payment mux wiring', () => {
       {
         localPeerId: 'a'.repeat(40) as PeerId,
         negotiator: {
-          bpm: { trackRequestService: vi.fn(), releaseRequestCoverage: vi.fn() },
+          bpm: { trackRequestService: vi.fn(), releaseRequestCoverage: vi.fn(), isWorkerSeller: vi.fn(() => false) },
           getOrCreatePaymentMux: vi.fn().mockReturnValue({}),
           prepareFreeUsageOpen,
           trackFreeUsageRequestService: vi.fn(),
