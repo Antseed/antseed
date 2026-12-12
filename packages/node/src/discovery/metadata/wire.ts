@@ -3,6 +3,8 @@
  * are big-endian.
  */
 
+import { announcedPrice } from '@antseed/buyer-core/pricing';
+
 const textEncoder = new TextEncoder();
 const textDecoder = new TextDecoder();
 
@@ -140,8 +142,9 @@ export class MetadataReader {
     return Number(this.view(8).getBigUint64(0, false));
   }
 
+  /** Every float32 in metadata is a price: read back as the decimal it was announced at (announcedPrice). */
   f32(): number {
-    return this.view(4).getFloat32(0, false);
+    return announcedPrice(this.view(4).getFloat32(0, false));
   }
 
   bytes(count: number): Uint8Array {
