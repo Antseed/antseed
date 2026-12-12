@@ -8,6 +8,7 @@ This project uses selective package publishing. Each release entry lists the pub
 
 ### Changed
 
+- Website: the /providers page description (the line Google and AI answers show) now opens with "Sell AI inference on Antseed", the words people use for this job. The rest of the sentence is unchanged.
 - Website: the /apps page description now says what the page is for search engines and AI answers: "Antseed Gateway is an OpenAI-compatible API gateway", with fallback across providers and one console for keys and budgets. It previously opened on lower cost and never used the phrase people search for.
 
 ### Fixed
