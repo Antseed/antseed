@@ -2,33 +2,40 @@
 pragma solidity ^0.8.24;
 
 import { Vm } from "forge-std/Vm.sol";
+import { console2 } from "forge-std/console2.sol";
+import { ERC721 } from "@openzeppelin/contracts/token/ERC721/ERC721.sol";
+import { ERC1967Proxy } from "@openzeppelin/contracts/proxy/ERC1967/ERC1967Proxy.sol";
 
+import { IERC8004Registry } from "../../../interfaces/IERC8004Registry.sol";
 import { IVerificationModule } from "../../../interfaces/IVerificationModule.sol";
 import { AntseedVerificationRegistry } from "../../../verification/AntseedVerificationRegistry.sol";
 import { AntseedAuditorRegistry } from "../../../verification/AntseedAuditorRegistry.sol";
 import { AntseedTeeAttestationAudits } from "../../../verification/modules/AntseedTeeAttestationAudits.sol";
 import { VerificationLib } from "../../../verification/lib/VerificationLib.sol";
-import { MockActivityAccounting } from "../../mocks/MockActivity.sol";
+import { MockAuditorBackend } from "../../mocks/MockAuditorBackend.sol";
 import { MockERC8004Registry } from "../../mocks/MockERC8004Registry.sol";
 import { MockVerificationEmissionsGate } from "../../mocks/MockVerificationEmissionsGate.sol";
 import { ActivityTestBase } from "./ActivityTestBase.sol";
 import { AntseedVerificationModuleBase } from "../../../verification/base/AntseedVerificationModuleBase.sol";
 
-/// @notice Stands in for an on-chain quote verifier that records what it checked.
-contract MockTeeQuoteVerifier {
-    function record(AntseedTeeAttestationAudits tee, uint256 epoch, uint256 agentId, bytes32 image) external {
-        tee.recordVerifiedAttestation(
-            epoch, agentId, AntseedTeeAttestationAudits.TeeLevel.FULL_STACK, image, keccak256("example-quote")
-        );
+/// @dev A plain OpenZeppelin ERC721 standing in for the ERC-8004 identity registry; the module only
+///      calls `ownerOf`.
+contract OzAgentRegistry is ERC721 {
+    constructor() ERC721("Example Agents", "AGENT") { }
+
+    function mint(address to, uint256 tokenId) external {
+        _mint(to, tokenId);
     }
 }
 
 contract AntseedTeeAttestationAuditsTest is ActivityTestBase {
     uint8 private constant SLOT = 4;
+    uint8 private constant SHADOW_SLOT = 5;
     uint256 private constant EPOCH = 5;
     bytes32 private constant IMAGE = keccak256("example-seller-image");
+    bytes32 private constant OTHER_IMAGE = keccak256("example-other-image");
     bytes32 private constant EVIDENCE = keccak256("example-attestation-bundle");
-    string private constant EVIDENCE_URI = "https://example.com/attestation";
+    bytes32 private constant OTHER_EVIDENCE = keccak256("example-other-attestation-bundle");
 
     AntseedTeeAttestationAudits.TeeLevel private constant NONE = AntseedTeeAttestationAudits.TeeLevel.NONE;
     AntseedTeeAttestationAudits.TeeLevel private constant NODE = AntseedTeeAttestationAudits.TeeLevel.NODE;
@@ -37,6 +44,7 @@ contract AntseedTeeAttestationAuditsTest is ActivityTestBase {
     MockERC8004Registry private identity;
     AntseedTeeAttestationAudits private tee;
     address private sellerOwner = address(0x0A11);
+    address private newOwner = address(0x0A22);
     address[] private auditors;
     uint256 private agentId;
     uint32 private roleTee;
@@ -50,171 +58,768 @@ contract AntseedTeeAttestationAuditsTest is ActivityTestBase {
         );
         _setModuleFromStart(SLOT, address(tee), _teeGuardrails());
         roleTee = registry.ROLE_TEE_ATTESTATION();
-        for (uint256 i; i < 3; ++i) {
-            auditors.push(address(uint160(0x7EE0 + i)));
-            _addAuditor(auditors[i], roleTee);
-        }
+        _moreAuditors(4);
         vm.prank(sellerOwner);
         agentId = identity.register();
         _enterEpoch(EPOCH, 1_000);
     }
 
+    /// @dev Production-shaped: seller-only bonuses within the 1,000 bps captive-base headroom.
     function _teeGuardrails() private pure returns (AntseedVerificationRegistry.ModuleGuardrails memory g) {
         g.enabled = true;
         g.minSellerCapBps = 10_000;
         g.minBuyerCapBps = 10_000;
-        g.maxSellerBonusBps = 1_500;
-        g.maxBuyerBonusBps = 1_500;
+        g.maxSellerBonusBps = 1_000;
+        g.maxBuyerBonusBps = 0;
+    }
+
+    function _moreAuditors(uint256 count) private {
+        for (uint256 i; i < count; ++i) {
+            auditors.push(address(uint160(0x7EE0 + auditors.length)));
+            _addAuditor(auditors[auditors.length - 1], roleTee);
+        }
+    }
+
+    function _attestOn(
+        AntseedTeeAttestationAudits module,
+        address auditor,
+        AntseedTeeAttestationAudits.TeeLevel level,
+        bytes32 image,
+        bytes32 evidence
+    ) private {
+        uint256 epoch = module.currentEpoch();
+        uint256 round = module.currentRound(agentId);
+        address owner = _ownerIn(module.identityRegistry());
+        vm.prank(auditor);
+        module.submitTeeAttestation(epoch, round, agentId, owner, level, image, evidence);
+    }
+
+    /// @dev `agentId`'s owner in `identityRegistry`, or zero when `ownerOf` reverts.
+    function _ownerIn(IERC8004Registry identityRegistry) private view returns (address) {
+        try identityRegistry.ownerOf(agentId) returns (address owner) {
+            return owner;
+        } catch {
+            return address(0);
+        }
     }
 
     function _attest(address auditor, AntseedTeeAttestationAudits.TeeLevel level, bytes32 image) private {
+        _attestOn(tee, auditor, level, image, EVIDENCE);
+    }
+
+    function _revoke(address auditor) private {
+        _attest(auditor, NONE, bytes32(0));
+    }
+
+    /// @dev Submits at the current epoch and round and expects `selector`.
+    function _attestReverts(address auditor, AntseedTeeAttestationAudits.TeeLevel level, bytes32 image, bytes4 selector)
+        private
+    {
+        uint256 epoch = tee.currentEpoch();
+        uint256 round = tee.currentRound(agentId);
+        address owner = _ownerIn(identity);
         vm.prank(auditor);
-        tee.submitTeeAttestation(EPOCH, agentId, level, image, EVIDENCE, EVIDENCE_URI);
+        vm.expectRevert(selector);
+        tee.submitTeeAttestation(epoch, round, agentId, owner, level, image, EVIDENCE);
+    }
+
+    function _submitAt(address auditor, uint256 epoch, uint256 round, bytes4 selector) private {
+        _submitFor(auditor, epoch, round, sellerOwner, FULL, IMAGE, selector);
+    }
+
+    /// @dev Submits a report prepared for `epoch`, `round` and `owner` and expects `selector`.
+    function _submitFor(
+        address auditor,
+        uint256 epoch,
+        uint256 round,
+        address owner,
+        AntseedTeeAttestationAudits.TeeLevel level,
+        bytes32 image,
+        bytes4 selector
+    ) private {
+        vm.prank(auditor);
+        vm.expectRevert(selector);
+        tee.submitTeeAttestation(epoch, round, agentId, owner, level, image, EVIDENCE);
+    }
+
+    function _confirm(AntseedTeeAttestationAudits.TeeLevel level) private {
+        _attest(auditors[0], level, IMAGE);
+        _attest(auditors[1], level, IMAGE);
     }
 
     function _bonus() private view returns (uint16) {
         return tee.liveEffect(agentId).sellerBonusBps;
     }
 
+    function _settledSellerBps() private view returns (uint16 s) {
+        (s,) = verificationRegistry.settlementMultipliers(agentId);
+    }
+
+    function _activeBit(uint8 slot) private view returns (bool) {
+        return verificationRegistry.agentActiveMask(agentId) & (uint16(1) << slot) != 0;
+    }
+
+    function _key(AntseedTeeAttestationAudits.TeeLevel level, bytes32 image) private view returns (bytes32) {
+        return tee.reportKey(EPOCH, agentId, sellerOwner, level, image, tee.currentRound(agentId));
+    }
+
     // ── quorum ───────────────────────────────────────────────────────
 
-    function test_nodeNeedsTwoReporters() public {
+    function test_nodeNeedsQuorum() public {
         _attest(auditors[0], NODE, IMAGE);
         assertEq(_bonus(), 0, "one report is not a quorum");
         assertFalse(tee.isTeeVerified(agentId));
+        assertEq(verificationRegistry.agentActiveMask(agentId), 0);
+
         _attest(auditors[1], NODE, IMAGE);
         assertEq(_bonus(), 500);
         assertTrue(tee.isTeeVerified(agentId));
         AntseedTeeAttestationAudits.TeeAttestation memory a = tee.latestAttestation(agentId);
+        assertEq(a.owner, sellerOwner);
         assertEq(uint8(a.level), uint8(NODE));
-        assertEq(a.imageDigest, IMAGE);
+        assertEq(a.auditedEpoch, EPOCH);
         assertEq(a.validUntilEpoch, EPOCH + 2);
-        assertEq(uint8(tee.attestationAt(EPOCH, agentId).level), uint8(NODE));
         assertEq(verificationRegistry.agentActiveMask(agentId), uint16(1) << SLOT);
+        assertTrue(tee.confirmed(_key(NODE, IMAGE)));
+
         IVerificationModule.Effect memory e = tee.liveEffect(agentId);
         assertEq(e.sellerCapBps, BPS);
+        assertEq(e.buyerCapBps, BPS);
+        assertEq(e.buyerBonusBps, 0, "a TEE gives buyers nothing");
         assertEq(e.flags, 0);
+    }
 
-        _enterEpoch(EPOCH + 2, 0);
+    function test_quorumOfOneAndThree() public {
+        tee.setParams(500, 1_000, 2, 1);
+        _attest(auditors[0], FULL, IMAGE);
+        assertEq(_bonus(), 1_000, "a quorum of one confirms at once");
+
+        tee.clearAttestation(agentId);
+        tee.setParams(500, 1_000, 2, 3);
+        _attest(auditors[0], NODE, IMAGE);
+        _attest(auditors[1], NODE, IMAGE);
+        assertEq(_bonus(), 0);
+        _attest(auditors[2], NODE, IMAGE);
+        assertEq(_bonus(), 500);
+    }
+
+    function test_maxQuorumAndMaxValidity() public {
+        _moreAuditors(1);
+        tee.setParams(500, 1_000, 52, 5);
+        for (uint256 i; i < 4; ++i) {
+            _attest(auditors[i], FULL, IMAGE);
+        }
+        assertEq(_bonus(), 0, "four of five");
+        _attest(auditors[4], FULL, IMAGE);
+        assertEq(_bonus(), 1_000);
+        assertEq(tee.latestAttestation(agentId).validUntilEpoch, EPOCH + 52);
+        _enterEpoch(EPOCH + 51, 9_999);
+        assertEq(_bonus(), 1_000, "the 52nd epoch");
+        _enterEpoch(EPOCH + 52, 0);
         assertEq(_bonus(), 0, "expired");
     }
 
     function test_reportersMustAgreeOnLevelAndImage() public {
         _attest(auditors[0], NODE, IMAGE);
-        _attest(auditors[1], NODE, keccak256("example-other-image"));
-        assertEq(_bonus(), 0);
+        _attest(auditors[1], NODE, OTHER_IMAGE);
+        assertEq(_bonus(), 0, "other image");
         _attest(auditors[2], FULL, IMAGE);
-        assertEq(_bonus(), 0);
+        assertEq(_bonus(), 0, "other level");
+        assertEq(tee.reportCount(_key(NODE, IMAGE)), 1);
+        assertEq(tee.reportCount(_key(NODE, OTHER_IMAGE)), 1);
+        assertEq(tee.reportCount(_key(FULL, IMAGE)), 1);
+        _attest(auditors[3], NODE, IMAGE);
+        assertEq(_bonus(), 500);
+    }
+
+    function test_differentEvidenceReachesQuorum() public {
+        _attestOn(tee, auditors[0], FULL, IMAGE, EVIDENCE);
+        uint256 epoch = tee.currentEpoch();
+        uint256 round = tee.currentRound(agentId);
+        vm.expectEmit(address(tee));
+        emit AntseedTeeAttestationAudits.TeeAttestationConfirmed(
+            EPOCH, agentId, sellerOwner, FULL, IMAGE, uint40(EPOCH + 2), OTHER_EVIDENCE
+        );
+        vm.prank(auditors[1]);
+        tee.submitTeeAttestation(epoch, round, agentId, sellerOwner, FULL, IMAGE, OTHER_EVIDENCE);
+        assertEq(_bonus(), 1_000, "evidence bundles may differ; level and image agree");
     }
 
     function test_fullStackUpgradesNodeInTheSameEpoch() public {
-        _attest(auditors[0], NODE, IMAGE);
-        _attest(auditors[1], NODE, IMAGE);
-        vm.prank(auditors[0]);
-        vm.expectRevert(AntseedTeeAttestationAudits.AlreadyReported.selector);
-        tee.submitTeeAttestation(EPOCH, agentId, FULL, IMAGE, EVIDENCE, EVIDENCE_URI);
-        tee.setRequiredReports(1, 2);
+        _confirm(NODE);
+        assertEq(_bonus(), 500);
+
+        _attestReverts(auditors[0], FULL, IMAGE, AntseedTeeAttestationAudits.AlreadyReported.selector);
+
         _attest(auditors[2], FULL, IMAGE);
+        _attest(auditors[3], FULL, IMAGE);
         assertEq(_bonus(), 1_000);
-        assertEq(uint8(tee.attestationAt(EPOCH, agentId).level), uint8(FULL));
+        assertEq(uint8(tee.latestAttestation(agentId).level), uint8(FULL));
     }
 
-    function test_f1_reportedByTrackedPerAuditor() public {
+    function test_nextEpochDowngradesFullStackToNode() public {
+        _confirm(FULL);
+        _enterEpoch(EPOCH + 1, 0);
+        assertEq(_bonus(), 1_000);
+        _confirm(NODE);
+        assertEq(_bonus(), 500, "a later epoch replaces the level, even with a lower one");
+        AntseedTeeAttestationAudits.TeeAttestation memory a = tee.latestAttestation(agentId);
+        assertEq(uint8(a.level), uint8(NODE));
+        assertEq(a.auditedEpoch, EPOCH + 1);
+        assertEq(a.validUntilEpoch, EPOCH + 3);
+    }
+
+    function test_twoKeysSharingOnePayoutAreOneReporter() public {
         address cold = address(0x0FE7);
         _payoutNow(auditors[0], cold);
         _payoutNow(auditors[1], cold);
+        vm.expectEmit(address(tee));
+        emit AntseedTeeAttestationAudits.TeeAttestationSubmitted(
+            EPOCH, agentId, auditors[0], cold, 0, FULL, IMAGE, EVIDENCE, 1
+        );
         _attest(auditors[0], FULL, IMAGE);
-        assertTrue(tee.hasReported(EPOCH, agentId, false, auditors[0]));
-        assertFalse(tee.hasReported(EPOCH, agentId, false, cold));
-        vm.prank(auditors[0]);
-        vm.expectRevert(AntseedTeeAttestationAudits.AlreadyReported.selector);
-        tee.submitTeeAttestation(EPOCH, agentId, FULL, IMAGE, EVIDENCE, EVIDENCE_URI);
+        assertTrue(tee.hasReported(agentId, false, cold));
+        assertFalse(tee.hasReported(agentId, false, auditors[0]), "deduplicated by payout address");
 
-        _attest(auditors[1], FULL, IMAGE);
-        assertEq(_bonus(), 1_000, "distinct auditors confirm regardless of payout address");
+        _attestReverts(auditors[1], FULL, IMAGE, AntseedTeeAttestationAudits.AlreadyReported.selector);
+        assertEq(_bonus(), 0);
+
+        _attest(auditors[2], FULL, IMAGE);
+        assertEq(_bonus(), 1_000, "a second operator completes the quorum");
+    }
+
+    /// @dev A real `setAuditorPayout` applies from the next epoch: two keys are two reporters in the
+    ///      epoch they route to one cold wallet, and one reporter from the next epoch on.
+    function test_payoutChangeAppliesFromTheNextEpoch() public {
+        address cold = address(0x0FE7);
+        vm.prank(auditors[0]);
+        registry.setAuditorPayout(auditors[0], cold);
+        vm.prank(auditors[1]);
+        registry.setAuditorPayout(auditors[1], cold);
+        vm.prank(auditors[3]);
+        registry.setAuditorPayout(auditors[3], sellerOwner);
+
+        _confirm(NODE);
+        assertEq(_bonus(), 500, "still two reporters in this epoch");
+        assertTrue(tee.hasReported(agentId, false, auditors[0]));
+        _attest(auditors[3], NODE, IMAGE);
+
+        _enterEpoch(EPOCH + 1, 0);
+        _attest(auditors[0], FULL, IMAGE);
+        assertTrue(tee.hasReported(agentId, false, cold));
+        _attestReverts(auditors[1], FULL, IMAGE, AntseedTeeAttestationAudits.AlreadyReported.selector);
+        _attestReverts(auditors[3], FULL, IMAGE, VerificationLib.SelfAudit.selector);
+        assertEq(_bonus(), 500);
+        _attest(auditors[2], FULL, IMAGE);
+        assertEq(_bonus(), 1_000);
+    }
+
+    /// @dev A backend switch applies from the next epoch, with its own roster, payouts and a round
+    ///      that never comes back; switching back to the built-in roster works the same way.
+    function test_backendSwitchAndBack() public {
+        address enclaveA = address(0xE1);
+        address enclaveB = address(0xE2);
+        address otherEnclave = address(0xE3);
+        address cold = address(0xC01D);
+        MockAuditorBackend v2 = new MockAuditorBackend(address(gate));
+        v2.setRoles(enclaveA, roleTee);
+        v2.setRoles(enclaveB, roleTee);
+        v2.setRoles(otherEnclave, roleTee);
+        v2.setPayout(enclaveA, cold);
+        v2.setPayout(enclaveB, cold);
+        registry.setBackend(address(v2));
+
+        _attestReverts(enclaveA, NODE, IMAGE, AntseedTeeAttestationAudits.NotAuditor.selector);
+        _confirm(NODE);
+        assertEq(tee.currentRound(agentId), 0);
+
+        _enterEpoch(EPOCH + 1, 0);
+        uint256 backendRound = (EPOCH + 1) << 128;
+        assertEq(tee.currentRound(agentId), backendRound);
+        _attestReverts(auditors[2], FULL, IMAGE, AntseedTeeAttestationAudits.NotAuditor.selector);
+        _attest(enclaveA, FULL, IMAGE);
+        _attestReverts(enclaveB, FULL, IMAGE, AntseedTeeAttestationAudits.AlreadyReported.selector);
+        _attest(otherEnclave, FULL, IMAGE);
+        assertEq(_bonus(), 1_000);
+
+        registry.setBackend(address(0));
+        _enterEpoch(EPOCH + 2, 0);
+        assertEq(tee.currentRound(agentId), (EPOCH + 2) << 128, "the built-in roster, in a later round");
+        _attestReverts(enclaveA, NODE, IMAGE, AntseedTeeAttestationAudits.NotAuditor.selector);
+        _confirm(NODE);
+        assertEq(_bonus(), 500);
     }
 
     function test_selfAttestationRejected() public {
         _addAuditor(sellerOwner, roleTee);
-        vm.prank(sellerOwner);
-        vm.expectRevert(VerificationLib.SelfAudit.selector);
-        tee.submitTeeAttestation(EPOCH, agentId, FULL, IMAGE, EVIDENCE, EVIDENCE_URI);
+        _attestReverts(sellerOwner, FULL, IMAGE, VerificationLib.SelfAudit.selector);
 
         _payoutNow(auditors[0], sellerOwner);
+        _attestReverts(auditors[0], FULL, IMAGE, VerificationLib.SelfAudit.selector);
+    }
+
+    // ── ownership ────────────────────────────────────────────────────
+
+    function test_ownerTransferDropsPendingReports() public {
+        _attest(auditors[0], NODE, IMAGE);
+        identity.setOwner(agentId, newOwner);
+        assertFalse(tee.hasReported(agentId, false, auditors[0]), "a new owner is a new position");
+
+        _attest(auditors[1], NODE, IMAGE);
+        assertEq(_bonus(), 0, "the old owner's report does not combine with the new owner's");
+        uint256 round = tee.currentRound(agentId);
+        assertEq(tee.reportCount(tee.reportKey(EPOCH, agentId, sellerOwner, NODE, IMAGE, round)), 1);
+        assertEq(tee.reportCount(tee.reportKey(EPOCH, agentId, newOwner, NODE, IMAGE, round)), 1);
+
+        _attest(auditors[0], NODE, IMAGE);
+        assertEq(_bonus(), 500, "the same auditor may report on the new owner");
+        assertEq(tee.latestAttestation(agentId).owner, newOwner);
+    }
+
+    function test_ownerTransferVoidsConfirmedAttestation() public {
+        _confirm(FULL);
+        assertEq(_bonus(), 1_000);
+        identity.setOwner(agentId, newOwner);
+
+        IVerificationModule.Effect memory e = tee.liveEffect(agentId);
+        assertEq(e.sellerBonusBps, 0, "the old owner's attestation gives the new owner nothing");
+        assertEq(e.sellerCapBps, BPS);
+        assertFalse(tee.isTeeVerified(agentId));
+        assertEq(_settledSellerBps(), BPS);
+        assertTrue(verificationRegistry.pruneInactive(SLOT, agentId));
+        assertFalse(_activeBit(SLOT));
+
+        _confirm(NODE);
+        assertEq(_bonus(), 500, "the new owner attests NODE in the same epoch over the old FULL_STACK");
+        AntseedTeeAttestationAudits.TeeAttestation memory a = tee.latestAttestation(agentId);
+        assertEq(a.owner, newOwner);
+        assertEq(uint8(a.level), uint8(NODE));
+        assertTrue(_activeBit(SLOT), "re-attestation restores the active bit");
+        assertEq(_settledSellerBps(), 10_500);
+    }
+
+    /// @dev Reports prepared for the old owner, an attestation or a revocation, revert once the agent
+    ///      changed hands before they mined, and record nothing.
+    function test_inFlightReportsForTheOldOwnerRevert() public {
+        _confirm(FULL);
+        uint256 round = tee.currentRound(agentId);
+        identity.setOwner(agentId, newOwner);
+
+        _submitFor(
+            auditors[2], EPOCH, round, sellerOwner, NONE, bytes32(0), AntseedTeeAttestationAudits.StaleOwner.selector
+        );
+        _submitFor(auditors[2], EPOCH, round, sellerOwner, NODE, IMAGE, AntseedTeeAttestationAudits.StaleOwner.selector);
+        assertFalse(tee.hasReported(agentId, true, auditors[2]));
+        assertFalse(tee.hasReported(agentId, false, auditors[2]));
+        assertEq(tee.reportCount(tee.reportKey(EPOCH, agentId, sellerOwner, NODE, IMAGE, round)), 0);
+        assertEq(tee.reportCount(tee.reportKey(EPOCH, agentId, sellerOwner, NONE, bytes32(0), round)), 0);
+        assertEq(tee.revocationRound(agentId), 0);
+
+        vm.prank(auditors[2]);
+        tee.submitTeeAttestation(EPOCH, round, agentId, newOwner, NODE, IMAGE, EVIDENCE);
+        vm.prank(auditors[3]);
+        tee.submitTeeAttestation(EPOCH, round, agentId, newOwner, NODE, IMAGE, EVIDENCE);
+        assertEq(_bonus(), 500, "reports naming the new owner confirm");
+        assertEq(tee.latestAttestation(agentId).owner, newOwner);
+
         vm.prank(auditors[0]);
-        vm.expectRevert(VerificationLib.SelfAudit.selector);
-        tee.submitTeeAttestation(EPOCH, agentId, FULL, IMAGE, EVIDENCE, EVIDENCE_URI);
+        tee.submitTeeAttestation(EPOCH, round, agentId, newOwner, NONE, bytes32(0), EVIDENCE);
+        vm.prank(auditors[1]);
+        tee.submitTeeAttestation(EPOCH, round, agentId, newOwner, NONE, bytes32(0), EVIDENCE);
+        assertEq(_bonus(), 0, "revocations naming the new owner confirm");
+        assertEq(tee.revocationRound(agentId), 1);
+    }
+
+    function test_staleOwnerForAStrangerReverts() public {
+        _attest(auditors[0], FULL, IMAGE);
+        _submitFor(auditors[1], EPOCH, 0, newOwner, FULL, IMAGE, AntseedTeeAttestationAudits.StaleOwner.selector);
+        _submitFor(auditors[1], EPOCH, 0, address(0), FULL, IMAGE, AntseedTeeAttestationAudits.StaleOwner.selector);
+        assertEq(_bonus(), 0);
+    }
+
+    /// @dev `A -> B` voids the bonus and lets anyone prune the bit; `B -> A` before expiry makes `A`'s
+    ///      attestation live again, and `syncActive` brings it back to settlements.
+    function test_transferAwayPruneAndBackNeedsSyncActive() public {
+        _confirm(FULL);
+        assertEq(_settledSellerBps(), 11_000);
+
+        identity.setOwner(agentId, newOwner);
+        assertTrue(verificationRegistry.pruneInactive(SLOT, agentId));
+        assertFalse(_activeBit(SLOT));
+        assertEq(_settledSellerBps(), BPS, "raw under B");
+
+        _enterEpoch(EPOCH + 1, 0);
+        identity.setOwner(agentId, sellerOwner);
+        assertEq(_bonus(), 1_000, "A's attestation is live again");
+        assertTrue(tee.isTeeVerified(agentId));
+        assertFalse(_activeBit(SLOT));
+        assertEq(_settledSellerBps(), BPS, "settlements skip the pruned slot until synced");
+
+        vm.prank(sellerOwner);
+        assertTrue(verificationRegistry.syncActive(SLOT, agentId));
+        assertTrue(_activeBit(SLOT));
+        assertEq(_settledSellerBps(), 11_000, "syncActive restores the bonus");
+    }
+
+    function test_transferToAuditorInheritsNoBonus() public {
+        _confirm(FULL);
+        identity.setOwner(agentId, auditors[2]);
+        assertEq(_bonus(), 0);
+        assertFalse(tee.isTeeVerified(agentId));
+        _attestReverts(auditors[2], FULL, IMAGE, VerificationLib.SelfAudit.selector);
+
+        identity.setOwner(agentId, sellerOwner);
+        assertEq(_bonus(), 1_000, "the owner it was confirmed for gets it back while unexpired");
+    }
+
+    function test_unknownAgentIsNeverLive() public {
+        _confirm(FULL);
+        vm.mockCallRevert(address(identity), abi.encodeCall(identity.ownerOf, (agentId)), "burned");
+        assertEq(_bonus(), 0);
+        assertFalse(tee.isTeeVerified(agentId));
+        assertFalse(tee.hasReported(agentId, false, auditors[0]));
+        _attestReverts(auditors[2], FULL, IMAGE, VerificationLib.UnknownAgent.selector);
+    }
+
+    // ── stale epoch and round ────────────────────────────────────────
+
+    function test_staleEpoch() public {
+        uint256 round = tee.currentRound(agentId);
+        _submitAt(auditors[0], EPOCH - 1, round, AntseedTeeAttestationAudits.StaleEpoch.selector);
+        _submitAt(auditors[0], EPOCH + 1, round, AntseedTeeAttestationAudits.StaleEpoch.selector);
+        _enterEpoch(EPOCH + 1, 0);
+        _submitAt(auditors[0], EPOCH, round, AntseedTeeAttestationAudits.StaleEpoch.selector);
+    }
+
+    function test_staleRoundAfterClear() public {
+        uint256 round = tee.currentRound(agentId);
+        tee.clearAttestation(agentId);
+        _submitAt(auditors[0], EPOCH, round, AntseedTeeAttestationAudits.StaleRound.selector);
+        _submitAt(auditors[0], EPOCH, round + 2, AntseedTeeAttestationAudits.StaleRound.selector);
+    }
+
+    function test_staleRoundAfterRevocation() public {
+        uint256 round = tee.currentRound(agentId);
+        _revoke(auditors[0]);
+        _revoke(auditors[1]);
+        _submitAt(auditors[2], EPOCH, round, AntseedTeeAttestationAudits.StaleRound.selector);
+    }
+
+    function test_staleRoundAfterRoleSuspension() public {
+        uint256 round = tee.currentRound(agentId);
+        registry.setAuditorRoles(auditors[3], 0);
+        _submitAt(auditors[0], EPOCH, round, AntseedTeeAttestationAudits.StaleRound.selector);
+    }
+
+    function test_staleRoundAfterQuorumChange() public {
+        uint256 round = tee.currentRound(agentId);
+        tee.setParams(500, 1_000, 2, 3);
+        _submitAt(auditors[0], EPOCH, round, AntseedTeeAttestationAudits.StaleRound.selector);
     }
 
     // ── revocation ───────────────────────────────────────────────────
 
     function test_revocationZeroesAndANewRoundCanReattest() public {
-        _attest(auditors[0], FULL, IMAGE);
-        _attest(auditors[1], FULL, IMAGE);
+        _confirm(FULL);
         assertEq(_bonus(), 1_000);
-        _attest(auditors[0], NONE, bytes32(0));
-        assertEq(_bonus(), 1_000, "one revocation is not a quorum");
-        _attest(auditors[1], NONE, bytes32(0));
-        assertEq(_bonus(), 0);
-        assertEq(tee.revocationRound(agentId), 1);
-        assertEq(uint8(tee.attestationAt(EPOCH, agentId).level), uint8(NONE));
 
-        _attest(auditors[0], NODE, IMAGE);
-        _attest(auditors[2], NODE, IMAGE);
+        _revoke(auditors[0]);
+        assertEq(_bonus(), 1_000, "one revocation is not a quorum");
+        assertTrue(tee.hasReported(agentId, true, auditors[0]));
+        _attestReverts(auditors[0], NONE, bytes32(0), AntseedTeeAttestationAudits.AlreadyReported.selector);
+
+        _revoke(auditors[1]);
+        assertEq(_bonus(), 0);
+        assertFalse(tee.isTeeVerified(agentId));
+        assertEq(tee.revocationRound(agentId), 1);
+        assertEq(uint8(tee.latestAttestation(agentId).level), uint8(NONE));
+
+        assertFalse(tee.hasReported(agentId, false, auditors[0]), "a new round");
+        _confirm(NODE);
         assertEq(_bonus(), 500, "re-attested after the TEE came back");
     }
 
-    function test_graceAttestationNeverOverridesNewerRevocation() public {
-        _enterEpoch(EPOCH + 1, 0);
-        vm.prank(auditors[0]);
-        tee.submitTeeAttestation(EPOCH + 1, agentId, NONE, bytes32(0), EVIDENCE, EVIDENCE_URI);
-        vm.prank(auditors[1]);
-        tee.submitTeeAttestation(EPOCH + 1, agentId, NONE, bytes32(0), EVIDENCE, EVIDENCE_URI);
-        _attest(auditors[0], FULL, IMAGE);
-        _attest(auditors[1], FULL, IMAGE);
-        assertEq(uint8(tee.attestationAt(EPOCH, agentId).level), uint8(FULL));
-        assertEq(_bonus(), 0, "the revocation is newer");
+    function test_revocationWithoutAttestationStillBumpsTheRound() public {
+        _attest(auditors[0], NODE, IMAGE);
+        _revoke(auditors[1]);
+        _revoke(auditors[2]);
+        assertEq(tee.revocationRound(agentId), 1);
+        _attest(auditors[3], NODE, IMAGE);
+        assertEq(_bonus(), 0, "the pre-revocation report is in the old round");
+        _attest(auditors[0], NODE, IMAGE);
+        assertEq(_bonus(), 500);
     }
 
-    function test_approvedMeasurementAllowlist() public {
-        _attest(auditors[0], FULL, IMAGE);
-        _attest(auditors[1], FULL, IMAGE);
-        tee.setRequireApprovedMeasurement(true);
-        assertEq(_bonus(), 0, "the image is not approved");
-        bytes32[] memory images = new bytes32[](1);
-        images[0] = IMAGE;
-        tee.setApprovedMeasurements(images, true);
-        assertEq(_bonus(), 1_000);
-        images[0] = bytes32(0);
-        vm.expectRevert(AntseedVerificationModuleBase.InvalidValue.selector);
-        tee.setApprovedMeasurements(images, true);
+    function test_twoKeysSharingOnePayoutCannotRevokeAlone() public {
+        _attest(auditors[2], FULL, IMAGE);
+        _attest(auditors[3], FULL, IMAGE);
+        address cold = address(0x0FE7);
+        _payoutNow(auditors[0], cold);
+        _payoutNow(auditors[1], cold);
+
+        _revoke(auditors[0]);
+        _attestReverts(auditors[1], NONE, bytes32(0), AntseedTeeAttestationAudits.AlreadyReported.selector);
+        assertEq(_bonus(), 1_000, "one operator is one revocation");
+        _revoke(auditors[2]);
+        assertEq(_bonus(), 0);
     }
 
     function test_clearAttestation() public {
-        _attest(auditors[0], FULL, IMAGE);
-        _attest(auditors[1], FULL, IMAGE);
+        _confirm(FULL);
+        vm.expectEmit(address(tee));
+        emit AntseedTeeAttestationAudits.TeeAttestationCleared(agentId, 1);
         tee.clearAttestation(agentId);
         assertEq(_bonus(), 0);
+        assertFalse(tee.isTeeVerified(agentId));
         assertEq(tee.revocationRound(agentId), 1);
+
+        _confirm(FULL);
+        assertEq(_bonus(), 1_000, "the new round can attest again");
+
         vm.prank(auditors[0]);
         vm.expectRevert();
         tee.clearAttestation(agentId);
     }
 
-    // ── verifier seam ────────────────────────────────────────────────
-
-    function test_verifierRecordsDirectly() public {
-        MockTeeQuoteVerifier verifier = new MockTeeQuoteVerifier();
-        vm.expectRevert(AntseedTeeAttestationAudits.NotVerifier.selector);
-        verifier.record(tee, EPOCH, agentId, IMAGE);
-        vm.expectRevert(AntseedVerificationModuleBase.InvalidAddress.selector);
-        tee.setAttestationVerifier(address(0x1234), true);
-        tee.setAttestationVerifier(address(verifier), true);
-        verifier.record(tee, EPOCH, agentId, IMAGE);
+    function test_roleSuspensionStartsANewRound() public {
+        _attest(auditors[0], FULL, IMAGE);
+        registry.setAuditorRoles(auditors[0], 0);
+        assertEq(tee.currentRound(agentId), 1);
+        _attest(auditors[1], FULL, IMAGE);
+        assertEq(_bonus(), 0, "the suspended key's report is in the old round");
+        _attest(auditors[2], FULL, IMAGE);
         assertEq(_bonus(), 1_000);
-        tee.setAttestationVerifier(address(verifier), false);
-        vm.expectRevert(AntseedTeeAttestationAudits.NotVerifier.selector);
-        verifier.record(tee, EPOCH, agentId, IMAGE);
+
+        _attestReverts(auditors[0], FULL, IMAGE, AntseedTeeAttestationAudits.NotAuditor.selector);
+    }
+
+    // ── expiry ───────────────────────────────────────────────────────
+
+    function test_expiresAfterValidityEpochs() public {
+        _confirm(FULL);
+        _enterEpoch(EPOCH + 1, 9_999);
+        assertEq(_bonus(), 1_000);
+        _enterEpoch(EPOCH + 2, 0);
+        assertEq(_bonus(), 0, "expired");
+        assertFalse(tee.isTeeVerified(agentId));
+
+        _confirm(NODE);
+        assertEq(_bonus(), 500, "a later epoch attests again, at any level");
+        assertEq(tee.latestAttestation(agentId).validUntilEpoch, EPOCH + 4);
+    }
+
+    function test_validityOfOneEpoch() public {
+        tee.setParams(500, 1_000, 1, 2);
+        _confirm(NODE);
+        assertEq(tee.latestAttestation(agentId).validUntilEpoch, EPOCH + 1);
+        assertEq(_bonus(), 500);
+        _enterEpoch(EPOCH + 1, 0);
+        assertEq(_bonus(), 0, "only the audited epoch");
+    }
+
+    function test_attestInEpochZero() public {
+        _enterEpoch(0, 0);
+        _confirm(NODE);
+        AntseedTeeAttestationAudits.TeeAttestation memory a = tee.latestAttestation(agentId);
+        assertEq(uint8(a.level), uint8(NODE));
+        assertEq(a.auditedEpoch, 0);
+        assertEq(a.validUntilEpoch, 2);
+        assertEq(_bonus(), 500);
+        _enterEpoch(1, 0);
+        _attest(auditors[2], NODE, IMAGE);
+        _attest(auditors[3], NODE, IMAGE);
+        assertEq(tee.latestAttestation(agentId).auditedEpoch, 1, "a later epoch refreshes the same level");
+        assertEq(tee.latestAttestation(agentId).validUntilEpoch, 3);
+    }
+
+    // ── pruning ──────────────────────────────────────────────────────
+
+    function test_pruneLifecycle() public {
+        _confirm(FULL);
+        assertFalse(verificationRegistry.pruneInactive(SLOT, agentId), "live: keeps its bit");
+
+        _enterEpoch(EPOCH + 2, 0);
+        assertTrue(verificationRegistry.pruneInactive(SLOT, agentId), "expired");
+        assertFalse(_activeBit(SLOT));
+        _confirm(NODE);
+        assertTrue(_activeBit(SLOT), "re-attestation restores the bit");
+        assertEq(_settledSellerBps(), 10_500);
+
+        tee.clearAttestation(agentId);
+        assertTrue(verificationRegistry.pruneInactive(SLOT, agentId), "cleared");
+        _confirm(FULL);
+        assertTrue(_activeBit(SLOT));
+
+        _revoke(auditors[2]);
+        _revoke(auditors[3]);
+        assertTrue(verificationRegistry.pruneInactive(SLOT, agentId), "revoked");
+        _confirm(NODE);
+        assertTrue(_activeBit(SLOT));
+        assertEq(_settledSellerBps(), 10_500);
+    }
+
+    // ── registry wiring ──────────────────────────────────────────────
+
+    /// @dev Disabling the slot pauses the bonus without losing the active bit, since a live
+    ///      attestation always has a positive bonus.
+    function test_disabledSlotPausesBonusAndKeepsActiveBit() public {
+        _confirm(FULL);
+        assertEq(_settledSellerBps(), 11_000);
+        verificationRegistry.setModuleEnabled(SLOT, false);
+        assertEq(_settledSellerBps(), BPS, "no settlement bonus while disabled");
+        assertFalse(verificationRegistry.pruneInactive(SLOT, agentId), "the bit stays");
+        assertTrue(_activeBit(SLOT));
+        verificationRegistry.setModuleEnabled(SLOT, true);
+        assertEq(_settledSellerBps(), 11_000, "re-enabling restores it at once");
+    }
+
+    function test_unregisteredModuleRollsBackTheConfirmingReport() public {
+        AntseedTeeAttestationAudits loose = new AntseedTeeAttestationAudits(
+            address(registry), address(verificationRegistry), address(identity), address(this)
+        );
+        _attestOn(loose, auditors[0], FULL, IMAGE, EVIDENCE);
+        uint256 round = loose.currentRound(agentId);
+        vm.prank(auditors[1]);
+        vm.expectRevert(AntseedVerificationRegistry.NotModule.selector);
+        loose.submitTeeAttestation(EPOCH, round, agentId, sellerOwner, FULL, IMAGE, EVIDENCE);
+
+        bytes32 key = loose.reportKey(EPOCH, agentId, sellerOwner, FULL, IMAGE, round);
+        assertEq(loose.reportCount(key), 1, "the confirming report rolled back");
+        assertFalse(loose.confirmed(key));
+        assertFalse(loose.hasReported(agentId, false, auditors[1]));
+        assertTrue(loose.hasReported(agentId, false, auditors[0]));
+        assertEq(uint8(loose.latestAttestation(agentId).level), uint8(NONE));
+    }
+
+    function test_shadowModeRecordsWithoutBonus() public {
+        AntseedTeeAttestationAudits shadow = new AntseedTeeAttestationAudits(
+            address(registry), address(verificationRegistry), address(identity), address(this)
+        );
+        AntseedVerificationRegistry.ModuleGuardrails memory g = _teeGuardrails();
+        g.enabled = false;
+        _setModuleFromStart(SHADOW_SLOT, address(shadow), g);
+
+        _attestOn(shadow, auditors[0], FULL, IMAGE, EVIDENCE);
+        _attestOn(shadow, auditors[1], FULL, IMAGE, EVIDENCE);
+        assertEq(uint8(shadow.latestAttestation(agentId).level), uint8(FULL));
+        assertTrue(shadow.isTeeVerified(agentId));
+        assertTrue(_activeBit(SHADOW_SLOT), "marked while in shadow mode");
+        assertEq(_settledSellerBps(), BPS, "no bonus until enabled");
+
+        verificationRegistry.setModuleEnabled(SHADOW_SLOT, true);
+        assertEq(_settledSellerBps(), 11_000);
+    }
+
+    /// @dev A cold `liveEffect` (module, identity registry and gate untouched) fits the registry's
+    ///      minimum module stipend.
+    function test_liveEffectFitsTheMinimumStipend() public {
+        uint256 used = _coldLiveEffectGas(address(identity), new address[](0));
+        console2.log("cold liveEffect gas, mock registry:", used);
+    }
+
+    /// @dev The same against a plain OpenZeppelin ERC721.
+    function test_liveEffectFitsTheMinimumStipendWithOzErc721() public {
+        OzAgentRegistry nft = new OzAgentRegistry();
+        nft.mint(sellerOwner, agentId);
+        uint256 used = _coldLiveEffectGas(address(nft), new address[](0));
+        console2.log("cold liveEffect gas, OZ ERC721:", used);
+    }
+
+    /// @dev The same against an OpenZeppelin ERC721 behind an ERC-1967 proxy, the shape of the
+    ///      upgradeable ERC-8004 registry on Base: one more cold account and one more cold slot.
+    function test_liveEffectFitsTheMinimumStipendWithOzErc721Proxy() public {
+        OzAgentRegistry implementation = new OzAgentRegistry();
+        ERC1967Proxy proxy =
+            new ERC1967Proxy(address(implementation), abi.encodeCall(OzAgentRegistry.mint, (sellerOwner, agentId)));
+        address[] memory extraCold = new address[](1);
+        extraCold[0] = address(implementation);
+        uint256 used = _coldLiveEffectGas(address(proxy), extraCold);
+        console2.log("cold liveEffect gas, OZ ERC721 behind ERC1967Proxy:", used);
+    }
+
+    /// @dev Confirms FULL_STACK on a fresh module reading `identityRegistry`, then, with every account
+    ///      `liveEffect` touches cooled, calls it directly with the registry's minimum stipend and
+    ///      settles through the registry at that stipend. Returns the gas the module's frame used.
+    function _coldLiveEffectGas(address identityRegistry, address[] memory extraCold) private returns (uint256 used) {
+        AntseedTeeAttestationAudits module = new AntseedTeeAttestationAudits(
+            address(registry), address(verificationRegistry), identityRegistry, address(this)
+        );
+        _setModuleFromStart(SHADOW_SLOT, address(module), _teeGuardrails());
+        _attestOn(module, auditors[0], FULL, IMAGE, EVIDENCE);
+        _attestOn(module, auditors[1], FULL, IMAGE, EVIDENCE);
+        uint32 stipend = verificationRegistry.MIN_MODULE_CALL_GAS();
+        verificationRegistry.setModuleCallGasLimit(stipend);
+
+        _coolAll(address(module), identityRegistry, extraCold);
+        IVerificationModule.Effect memory e = module.liveEffect{ gas: stipend }(agentId);
+        used = vm.lastCallGas().gasTotalUsed;
+        assertEq(e.sellerBonusBps, 1_000, "a cold call returns the bonus");
+        assertLt(used, stipend, "within the minimum stipend");
+
+        _coolAll(address(module), identityRegistry, extraCold);
+        assertEq(_settledSellerBps(), 11_000, "a cold settlement gets the bonus at the minimum stipend");
+    }
+
+    function _coolAll(address module, address identityRegistry, address[] memory extraCold) private {
+        vm.cool(module);
+        vm.cool(identityRegistry);
+        for (uint256 i; i < extraCold.length; ++i) {
+            vm.cool(extraCold[i]);
+        }
+        vm.cool(address(gate));
+        vm.cool(address(registry));
+        vm.cool(address(verificationRegistry));
+    }
+
+    // ── no-op confirmations ──────────────────────────────────────────
+
+    function test_lowerOrSameLevelConfirmationIsSilent() public {
+        _moreAuditors(2);
+        _confirm(FULL);
+        assertEq(_bonus(), 1_000);
+
+        _attest(auditors[2], NODE, IMAGE);
+        vm.expectCall(address(verificationRegistry), abi.encodeCall(verificationRegistry.markActive, (agentId)), 0);
+        vm.recordLogs();
+        _attest(auditors[3], NODE, IMAGE);
+        _attest(auditors[4], FULL, OTHER_IMAGE);
+        _attest(auditors[5], FULL, OTHER_IMAGE);
+        Vm.Log[] memory logs = vm.getRecordedLogs();
+        for (uint256 i; i < logs.length; ++i) {
+            assertTrue(
+                logs[i].topics[0] != AntseedTeeAttestationAudits.TeeAttestationConfirmed.selector, "no confirmation"
+            );
+        }
+        assertTrue(tee.confirmed(_key(NODE, IMAGE)), "quorum is recorded");
+        assertTrue(tee.confirmed(_key(FULL, OTHER_IMAGE)));
+        assertEq(uint8(tee.latestAttestation(agentId).level), uint8(FULL));
+        assertEq(_bonus(), 1_000);
+    }
+
+    function test_noOpConfirmationKeepsValidityAfterParamsChange() public {
+        _confirm(FULL);
+        tee.setParams(500, 1_000, 5, 2);
+        _attest(auditors[2], NODE, IMAGE);
+        _attest(auditors[3], NODE, IMAGE);
+        AntseedTeeAttestationAudits.TeeAttestation memory a = tee.latestAttestation(agentId);
+        assertEq(uint8(a.level), uint8(FULL));
+        assertEq(a.validUntilEpoch, EPOCH + 2, "a no-op confirmation leaves validity alone");
+    }
+
+    function test_confirmationEmitsOnce() public {
+        _attest(auditors[0], NODE, IMAGE);
+        vm.expectEmit(address(tee));
+        emit AntseedTeeAttestationAudits.TeeAttestationConfirmed(
+            EPOCH, agentId, sellerOwner, NODE, IMAGE, uint40(EPOCH + 2), EVIDENCE
+        );
+        _attest(auditors[1], NODE, IMAGE);
+
+        vm.recordLogs();
+        _attest(auditors[2], NODE, IMAGE);
+        Vm.Log[] memory logs = vm.getRecordedLogs();
+        assertEq(logs.length, 1, "only the submission");
+        assertEq(logs[0].topics[0], AntseedTeeAttestationAudits.TeeAttestationSubmitted.selector);
+        assertEq(tee.reportCount(_key(NODE, IMAGE)), 3);
     }
 
     // ── validation ───────────────────────────────────────────────────
@@ -222,117 +827,105 @@ contract AntseedTeeAttestationAuditsTest is ActivityTestBase {
     function test_validation() public {
         vm.startPrank(auditors[0]);
         vm.expectRevert(AntseedVerificationModuleBase.InvalidValue.selector);
-        tee.submitTeeAttestation(EPOCH, agentId, NODE, bytes32(0), EVIDENCE, EVIDENCE_URI);
+        tee.submitTeeAttestation(EPOCH, 0, agentId, sellerOwner, NODE, bytes32(0), EVIDENCE);
         vm.expectRevert(AntseedVerificationModuleBase.InvalidValue.selector);
-        tee.submitTeeAttestation(EPOCH, agentId, NONE, IMAGE, EVIDENCE, EVIDENCE_URI);
+        tee.submitTeeAttestation(EPOCH, 0, agentId, sellerOwner, NONE, IMAGE, EVIDENCE);
         vm.expectRevert(AntseedVerificationModuleBase.InvalidValue.selector);
-        tee.submitTeeAttestation(EPOCH, agentId, NODE, IMAGE, bytes32(0), EVIDENCE_URI);
+        tee.submitTeeAttestation(EPOCH, 0, agentId, sellerOwner, NODE, IMAGE, bytes32(0));
         vm.expectRevert(VerificationLib.UnknownAgent.selector);
-        tee.submitTeeAttestation(EPOCH, 0, NODE, IMAGE, EVIDENCE, EVIDENCE_URI);
+        tee.submitTeeAttestation(EPOCH, 0, 0, sellerOwner, NODE, IMAGE, EVIDENCE);
         vm.expectRevert(VerificationLib.UnknownAgent.selector);
-        tee.submitTeeAttestation(EPOCH, 999, NODE, IMAGE, EVIDENCE, EVIDENCE_URI);
-        vm.expectRevert(AntseedTeeAttestationAudits.EpochClosed.selector);
-        tee.submitTeeAttestation(EPOCH + 1, agentId, NODE, IMAGE, EVIDENCE, EVIDENCE_URI);
+        tee.submitTeeAttestation(EPOCH, 0, 999, sellerOwner, NODE, IMAGE, EVIDENCE);
         vm.stopPrank();
+        assertFalse(tee.hasReported(999, false, auditors[0]));
 
-        vm.prank(address(0xE0A));
-        vm.expectRevert(AntseedTeeAttestationAudits.NotAuditor.selector);
-        tee.submitTeeAttestation(EPOCH, agentId, NODE, IMAGE, EVIDENCE, EVIDENCE_URI);
+        _attestReverts(address(0xE0A), NODE, IMAGE, AntseedTeeAttestationAudits.NotAuditor.selector);
         address kbfOnly = address(0xCBF);
         _addAuditor(kbfOnly, registry.ROLE_KBF());
-        vm.prank(kbfOnly);
-        vm.expectRevert(AntseedTeeAttestationAudits.NotAuditor.selector);
-        tee.submitTeeAttestation(EPOCH, agentId, NODE, IMAGE, EVIDENCE, EVIDENCE_URI);
-
-        _enterEpoch(EPOCH + 2, 0);
-        vm.prank(auditors[0]);
-        vm.expectRevert(AntseedTeeAttestationAudits.EpochClosed.selector);
-        tee.submitTeeAttestation(EPOCH, agentId, NODE, IMAGE, EVIDENCE, EVIDENCE_URI);
-    }
-
-    /// @dev With the default window (no grace) the previous epoch is closed, as in M003.
-    function test_submit_defaultWindowClosesThePreviousEpoch() public {
-        verificationRegistry.setGraceSeconds(0);
-        vm.prank(auditors[0]);
-        vm.expectRevert(AntseedTeeAttestationAudits.EpochClosed.selector);
-        tee.submitTeeAttestation(EPOCH - 1, agentId, NODE, IMAGE, EVIDENCE, EVIDENCE_URI);
-        _attest(auditors[0], NODE, IMAGE);
-        assertTrue(tee.hasReported(EPOCH, agentId, false, auditors[0]), "the running epoch stays open");
-    }
-
-    /// @dev F10: the evidence link is shown to people, so it must be a plain https or ipfs link.
-    function test_f10_evidenceUriSanitized() public {
-        string[7] memory rejected = [
-            "http://example.com/a",
-            "https://a b",
-            "https://a\"b",
-            "ipfs://<x>",
-            "ipfs://a\\b",
-            "https://a`b",
-            string(abi.encodePacked("https://", new bytes(249)))
-        ];
-        vm.startPrank(auditors[0]);
-        for (uint256 i; i < rejected.length; ++i) {
-            vm.expectRevert(VerificationLib.InvalidUri.selector);
-            tee.submitTeeAttestation(EPOCH, agentId, NODE, IMAGE, EVIDENCE, rejected[i]);
-        }
-        tee.submitTeeAttestation(EPOCH, agentId, NODE, IMAGE, EVIDENCE, "ipfs://example-bundle");
-        vm.stopPrank();
+        _attestReverts(kbfOnly, NODE, IMAGE, AntseedTeeAttestationAudits.NotAuditor.selector);
     }
 
     // ── params ───────────────────────────────────────────────────────
 
-    function test_params() public {
+    function test_setParams() public {
         assertEq(tee.nodeSellerBonusBps(), 500);
         assertEq(tee.fullStackSellerBonusBps(), 1_000);
-        assertEq(tee.nodeBuyerBonusBps(), 0);
-        assertEq(tee.fullStackBuyerBonusBps(), 0);
         assertEq(tee.validityEpochs(), 2);
-        assertEq(tee.requiredReports(), 2);
-        assertEq(tee.requiredRevokeReports(), 2);
-        assertFalse(tee.requireApprovedMeasurement());
+        assertEq(tee.quorum(), 2);
+        assertEq(tee.quorumRound(), 0);
+
         vm.expectRevert(AntseedVerificationModuleBase.InvalidValue.selector);
-        tee.setBonusParams(1_001, 1_000, 0, 0);
+        tee.setParams(1_001, 1_000, 2, 2);
         vm.expectRevert(AntseedVerificationModuleBase.InvalidValue.selector);
-        tee.setBonusParams(500, 5_001, 0, 0);
+        tee.setParams(500, 5_001, 2, 2);
         vm.expectRevert(AntseedVerificationModuleBase.InvalidValue.selector);
-        tee.setBonusParams(500, 1_000, 101, 100);
+        tee.setParams(0, 1_000, 2, 2);
         vm.expectRevert(AntseedVerificationModuleBase.InvalidValue.selector);
-        tee.setBonusParams(500, 1_000, 0, 5_001);
+        tee.setParams(0, 0, 2, 2);
         vm.expectRevert(AntseedVerificationModuleBase.InvalidValue.selector);
-        tee.setValidityEpochs(1);
+        tee.setParams(500, 1_000, 0, 2);
         vm.expectRevert(AntseedVerificationModuleBase.InvalidValue.selector);
-        tee.setValidityEpochs(53);
+        tee.setParams(500, 1_000, 53, 2);
         vm.expectRevert(AntseedVerificationModuleBase.InvalidValue.selector);
-        tee.setRequiredReports(0, 2);
+        tee.setParams(500, 1_000, 2, 0);
         vm.expectRevert(AntseedVerificationModuleBase.InvalidValue.selector);
-        tee.setRequiredReports(2, 6);
-        tee.setBonusParams(300, 800, 100, 200);
-        tee.setValidityEpochs(4);
-        _attest(auditors[0], NODE, IMAGE);
-        _attest(auditors[1], NODE, IMAGE);
+        tee.setParams(500, 1_000, 2, 6);
+
+        tee.setParams(5_000, 5_000, 52, 5);
+        assertEq(tee.quorumRound(), 1);
+        tee.setParams(1, 1, 1, 1);
+        assertEq(tee.quorumRound(), 2);
+
+        vm.expectEmit(address(tee));
+        emit AntseedTeeAttestationAudits.ParamsSet(300, 800, 4, 2);
+        tee.setParams(300, 800, 4, 2);
+        assertEq(tee.quorumRound(), 3);
+        tee.setParams(300, 800, 4, 2);
+        assertEq(tee.quorumRound(), 3, "an unchanged quorum keeps the round");
+        _confirm(NODE);
         assertEq(_bonus(), 300);
-        assertEq(tee.liveEffect(agentId).buyerBonusBps, 100);
+        assertEq(tee.liveEffect(agentId).buyerBonusBps, 0);
         assertEq(tee.latestAttestation(agentId).validUntilEpoch, EPOCH + 4);
+        tee.setParams(400, 800, 4, 2);
+        assertEq(_bonus(), 400, "bonuses apply at once to live attestations");
+
         vm.prank(auditors[0]);
         vm.expectRevert();
-        tee.setBonusParams(500, 1_000, 0, 0);
+        tee.setParams(500, 1_000, 2, 2);
     }
 
-    /// @dev Option 3.5: by default a TEE seller gets +10% (full stack) and its buyers nothing extra.
-    function test_asymmetricBonusByDefault() public {
+    /// @dev A quorum change drops pending reports and keeps the live attestation.
+    function test_quorumChangeStartsAFreshRound() public {
+        _confirm(FULL);
+        _enterEpoch(EPOCH + 1, 0);
         _attest(auditors[0], FULL, IMAGE);
+        uint256 round = tee.currentRound(agentId);
+
+        tee.setParams(500, 1_000, 2, 3);
+        assertEq(tee.currentRound(agentId), round + 1);
+        assertEq(_bonus(), 1_000, "the live attestation stays");
+        assertFalse(tee.hasReported(agentId, false, auditors[0]), "the pending report is dropped");
+
         _attest(auditors[1], FULL, IMAGE);
-        IVerificationModule.Effect memory e = tee.liveEffect(agentId);
-        assertEq(e.sellerBonusBps, 1_000);
-        assertEq(e.buyerBonusBps, 0);
-        assertEq(e.sellerCapBps, BPS);
-        assertEq(e.buyerCapBps, BPS);
-        assertEq(e.flags, 0);
+        _attest(auditors[2], FULL, IMAGE);
+        assertEq(tee.latestAttestation(agentId).auditedEpoch, EPOCH, "two of the new three");
+        _attest(auditors[0], FULL, IMAGE);
+        assertEq(tee.latestAttestation(agentId).auditedEpoch, EPOCH + 1);
+        assertEq(tee.latestAttestation(agentId).validUntilEpoch, EPOCH + 3);
     }
 
-    /// @dev Option 3.5: the module moves to another verification registry on the same clock, and
-    ///      only such a one.
+    function test_storageLayoutIsPacked() public {
+        // Slot 2: verificationRegistry (20 bytes), bonuses (2 + 2), validity, quorum, quorumRound (6).
+        tee.setParams(1_234, 4_321, 7, 3);
+        uint256 word = uint256(vm.load(address(tee), bytes32(uint256(2))));
+        assertEq(address(uint160(word)), address(verificationRegistry));
+        assertEq(uint16(word >> 160), 1_234);
+        assertEq(uint16(word >> 176), 4_321);
+        assertEq(uint8(word >> 192), 7);
+        assertEq(uint8(word >> 200), 3);
+        assertEq(uint48(word >> 208), 1);
+    }
+
     function test_setVerificationRegistry() public {
         AntseedVerificationRegistry next = new AntseedVerificationRegistry(address(gate), address(this));
         tee.setVerificationRegistry(address(next));
@@ -349,11 +942,12 @@ contract AntseedTeeAttestationAuditsTest is ActivityTestBase {
     }
 
     function test_neverCutsClaimsOrStanding() public {
-        _attest(auditors[0], FULL, IMAGE);
-        _attest(auditors[1], FULL, IMAGE);
+        _confirm(FULL);
         IVerificationModule.Effect memory e = tee.epochEffect(agentId, EPOCH);
         assertEq(e.sellerCapBps, BPS);
+        assertEq(e.buyerCapBps, BPS);
         assertEq(e.sellerBonusBps, 0);
+        assertEq(e.buyerBonusBps, 0);
         assertFalse(tee.disqualifiesStandingAt(agentId, EPOCH + 1));
     }
 
@@ -368,123 +962,11 @@ contract AntseedTeeAttestationAuditsTest is ActivityTestBase {
         new AntseedTeeAttestationAudits(
             address(registry), address(verificationRegistry), address(0x1234), address(this)
         );
-    }
-
-    // ── hardening ────────────────────────────────────────────────────
-
-    function _moreAuditors(uint256 count) private {
-        for (uint256 i; i < count; ++i) {
-            auditors.push(address(uint160(0x7EF0 + i)));
-            _addAuditor(auditors[auditors.length - 1], roleTee);
-        }
-    }
-
-    /// @dev M-02: a report from a key suspended before the quorum completed never counts.
-    function test_m02_suspensionStartsANewRound() public {
-        _attest(auditors[0], FULL, IMAGE);
-        registry.setAuditorRoles(auditors[0], 0);
-        assertEq(tee.currentRound(agentId), 1);
-        _attest(auditors[1], FULL, IMAGE);
-        assertEq(_bonus(), 0, "the suspended key's report is in the old round");
-        _attest(auditors[2], FULL, IMAGE);
-        assertEq(_bonus(), 1_000);
-    }
-
-    /// @dev M-03: while the allowlist is on an unapproved image is refused, and within an epoch a
-    ///      confirmed attestation is replaced only by a higher level or over an unapproved image.
-    function test_m03_unapprovedImageNeverReplacesSameLevel() public {
-        bytes32 other = keccak256("example-other-image");
-        _moreAuditors(2);
-        tee.setRequireApprovedMeasurement(true);
-        bytes32[] memory images = new bytes32[](1);
-        images[0] = IMAGE;
-        tee.setApprovedMeasurements(images, true);
-        vm.prank(auditors[0]);
-        vm.expectRevert(AntseedTeeAttestationAudits.MeasurementNotApproved.selector);
-        tee.submitTeeAttestation(EPOCH, agentId, NODE, other, EVIDENCE, EVIDENCE_URI);
-        _attest(auditors[0], NODE, IMAGE);
-        _attest(auditors[1], NODE, IMAGE);
-        assertEq(_bonus(), 500);
-
-        tee.setRequireApprovedMeasurement(false);
-        _attest(auditors[2], NODE, other);
-        _attest(auditors[3], NODE, other);
-        assertEq(tee.latestAttestation(agentId).imageDigest, IMAGE, "same level, other image: kept");
-        assertEq(tee.attestationAt(EPOCH, agentId).imageDigest, IMAGE);
-        tee.setRequireApprovedMeasurement(true);
-        assertEq(_bonus(), 500);
-    }
-
-    function test_m03_approvedImageReplacesUnapprovedOne() public {
-        bytes32 other = keccak256("example-other-image");
-        _moreAuditors(2);
-        _attest(auditors[0], NODE, other);
-        _attest(auditors[1], NODE, other);
-        tee.setRequireApprovedMeasurement(true);
-        bytes32[] memory images = new bytes32[](1);
-        images[0] = IMAGE;
-        tee.setApprovedMeasurements(images, true);
-        assertEq(_bonus(), 0);
-        _attest(auditors[2], NODE, IMAGE);
-        _attest(auditors[3], NODE, IMAGE);
-        assertEq(tee.latestAttestation(agentId).imageDigest, IMAGE);
-        assertEq(_bonus(), 500);
-    }
-
-    /// @dev L-02: a late revocation of an earlier epoch never touches a newer attestation or its round.
-    function test_l02_lateRevocationKeepsNewerAttestation() public {
-        _enterEpoch(EPOCH + 1, 0);
-        vm.prank(auditors[0]);
-        tee.submitTeeAttestation(EPOCH + 1, agentId, FULL, IMAGE, EVIDENCE, EVIDENCE_URI);
-        vm.prank(auditors[1]);
-        tee.submitTeeAttestation(EPOCH + 1, agentId, FULL, IMAGE, EVIDENCE, EVIDENCE_URI);
-        _attest(auditors[0], NONE, bytes32(0));
-        _attest(auditors[1], NONE, bytes32(0));
-        assertEq(_bonus(), 1_000);
-        assertEq(tee.revocationRound(agentId), 0);
-        AntseedTeeAttestationAudits.TeeAttestation memory revoked = tee.attestationAt(EPOCH, agentId);
-        assertEq(uint8(revoked.level), uint8(NONE));
-        assertEq(revoked.evidenceHash, EVIDENCE);
-        assertEq(revoked.validUntilEpoch, 0);
-    }
-
-    function test_l02_clearDropsTheEpochRecord() public {
-        _attest(auditors[0], FULL, IMAGE);
-        _attest(auditors[1], FULL, IMAGE);
-        tee.clearAttestation(agentId);
-        assertEq(uint8(tee.attestationAt(EPOCH, agentId).level), uint8(NONE));
-        assertEq(tee.attestationAt(EPOCH, agentId).imageDigest, bytes32(0));
-    }
-
-    /// @dev I-02: a verifier cannot record an agent that does not exist.
-    function test_i02_verifierNeedsAKnownAgent() public {
-        MockTeeQuoteVerifier verifier = new MockTeeQuoteVerifier();
-        tee.setAttestationVerifier(address(verifier), true);
-        vm.expectRevert(VerificationLib.UnknownAgent.selector);
-        verifier.record(tee, EPOCH, 999, IMAGE);
-    }
-
-    /// @dev L-04: a lower level confirmed for an epoch that already holds a higher one changes
-    ///      nothing, so it neither emits a confirmation nor marks the agent active again.
-    function test_l04_noopLowerLevelConfirmationDoesNotEmitOrMarkActive() public {
-        _moreAuditors(2);
-        _attest(auditors[0], FULL, IMAGE);
-        _attest(auditors[1], FULL, IMAGE);
-        assertEq(_bonus(), 1_000);
-        _attest(auditors[2], NODE, IMAGE);
-
-        vm.expectCall(address(verificationRegistry), abi.encodeCall(verificationRegistry.markActive, (agentId)), 0);
-        vm.recordLogs();
-        _attest(auditors[3], NODE, IMAGE);
-        Vm.Log[] memory logs = vm.getRecordedLogs();
-        for (uint256 i; i < logs.length; ++i) {
-            assertTrue(
-                logs[i].topics[0] != AntseedTeeAttestationAudits.TeeAttestationConfirmed.selector, "no confirmation"
-            );
-        }
-        assertTrue(tee.confirmed(tee.reportKey(EPOCH, agentId, NODE, IMAGE, tee.currentRound(agentId))));
-        assertEq(uint8(tee.attestationAt(EPOCH, agentId).level), uint8(FULL));
-        assertEq(uint8(tee.latestAttestation(agentId).level), uint8(FULL));
-        assertEq(_bonus(), 1_000);
+        vm.expectRevert(AntseedVerificationModuleBase.InvalidAddress.selector);
+        new AntseedTeeAttestationAudits(
+            address(0x1234), address(verificationRegistry), address(identity), address(this)
+        );
+        vm.expectRevert(AntseedVerificationModuleBase.InvalidAddress.selector);
+        new AntseedTeeAttestationAudits(address(registry), address(0x1234), address(identity), address(this));
     }
 }

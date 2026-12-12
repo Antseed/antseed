@@ -2,55 +2,92 @@
 pragma solidity ^0.8.24;
 
 import { IAntseedAuditorRegistry } from "../../interfaces/IAntseedAuditorRegistry.sol";
+import { IAntseedSellerPools } from "../../interfaces/IAntseedSellerPools.sol";
+import { IAntseedVerificationRewards } from "../../interfaces/IAntseedVerificationRewards.sol";
+import { IERC8004Registry } from "../../interfaces/IERC8004Registry.sol";
 import { IVerificationModule, VerificationEffects } from "../../interfaces/IVerificationModule.sol";
-import { AntseedModelAuditBase } from "../base/AntseedModelAuditBase.sol";
-import { BillingRounds } from "../lib/BillingRounds.sol";
+import { AntseedVerificationModuleBase } from "../base/AntseedVerificationModuleBase.sol";
+import { VerificationLib } from "../lib/VerificationLib.sol";
 
-/// @notice Fault flags of `AntseedBillingAudits` results. A library, so they cost the audit contract
-///         no code.
+/// @notice Check bit indices and flag masks for `AntseedBillingAudits`. Bits `0..4` are pre-assigned;
+///         bits `5..15` can be enabled dynamically via `setCheckSeverity` without redeployment.
 library BillingCodes {
-    uint16 internal constant FAULT_INPUT_OVERBILL = 1 << 0;
-    uint16 internal constant FAULT_OUTPUT_OVERBILL = 1 << 1;
-    uint16 internal constant FAULT_IMPOSSIBLE_CACHE = 1 << 2;
-    /// @notice Reserved: a signed claim above the response's own usage.
-    uint16 internal constant FAULT_CLAIM_OVERCHARGE = 1 << 3;
-    uint16 internal constant INITIAL_ALLOWED_FAULT_FLAGS = (1 << 4) - 1;
+    uint8 internal constant CHECK_INPUT_OVERBILL = 0;
+    uint8 internal constant CHECK_OUTPUT_OVERBILL = 1;
+    uint8 internal constant CHECK_IMPOSSIBLE_CACHE = 2;
+    /// @notice Payment above signed usage (e.g. `PAID_ABOVE_USAGE`), starts in `OBSERVE` mode.
+    uint8 internal constant CHECK_CLAIM_OVERCHARGE = 3;
+    /// @notice Advertised price excessively above reference pricing on a high-usage model: off-chain
+    ///         auditors evaluate models above the >10% usage threshold against market reference caps
+    ///         and submit confirmed `FAULT`s with signed offer + reference snapshot evidence.
+    uint8 internal constant CHECK_EXCESSIVE_PRICE = 4;
+
+    uint16 internal constant FAULT_INPUT_OVERBILL = uint16(1) << CHECK_INPUT_OVERBILL;
+    uint16 internal constant FAULT_OUTPUT_OVERBILL = uint16(1) << CHECK_OUTPUT_OVERBILL;
+    uint16 internal constant FAULT_IMPOSSIBLE_CACHE = uint16(1) << CHECK_IMPOSSIBLE_CACHE;
+    uint16 internal constant FAULT_CLAIM_OVERCHARGE = uint16(1) << CHECK_CLAIM_OVERCHARGE;
+    uint16 internal constant FAULT_EXCESSIVE_PRICE = uint16(1) << CHECK_EXCESSIVE_PRICE;
 }
 
-/// @notice Billing integrity and prompt-cache recognition audits, as a verification module that owns
-///         its verdicts. It answers "does this seller bill truthfully and deliver prompt caching?",
-///         apart from model audits, which answer "does this seller serve the genuine model?".
-///         Admission, reporters and credits: `AntseedModelAuditBase`.
+/// @notice Billing integrity audits, as a penalty-only verification module that owns its verdicts.
+///         It answers "does this seller bill truthfully and price within bounds?", apart from model
+///         audits (KBF), which answer "does this seller serve the genuine model?".
 ///
-///         Verdicts per (agent, service, model), epoch and report round: CLEAN, FAULT (with the billing checks that
-///         failed, `faultFlags`) or UNDETERMINED. A verdict is recorded once `requiredReports[verdict]` distinct
-///         reporters report it (defaults: CLEAN 1, FAULT 2, UNDETERMINED 1); a FAULT needs that many reporters that can
-///         still act behind the same failed check, and records only the checks that have them. Replacing a live FAULT
-///         needs `faultReplacementReports` (default 2, as many as confirming one). A round moves whenever the service's
-///         FAULT state moves, the owner clears it, or any auditor loses a role (`revocationNonce`). A report about the
-///         grace epoch never replaces a newer one.
+///         Dynamic check categories: up to 16 billing check bits (`0..15`) map to an owner-configured
+///         `Severity` category:
+///         - `DISABLED`: check bit cannot be submitted.
+///         - `OBSERVE`: shadow / canary rollout — recorded and emitted on chain with 0% penalty,
+///           never overwrites a `CLEAN` verdict, never sets `FLAG_FAULT`, never cuts claims, and
+///           never marks the agent active. Auditors may attach `OBSERVE` bits to `CLEAN`,
+///           `UNDETERMINED` or `FAULT` results.
+///         - `MINOR`: soft billing fault (default: `INPUT_OVERBILL`, 2 reports, 1,000 bps/fault^2).
+///         - `SEVERE`: clear billing fraud (default: `OUTPUT_OVERBILL` and `IMPOSSIBLE_CACHE`,
+///           2 reports, 5,000 bps/fault^2).
+///         - `CRITICAL`: zero-incentive billing fault (default: `EXCESSIVE_PRICE`, 2 reports,
+///           10,000 bps/fault^2 = 100% cut on a single flagged service).
 ///
-///         Cache prior: auditors classify a service's prompt caching off chain and report its status,
-///         a conservative hit-rate bound (`cacheHLowBps`) and the cached-to-input price ratio
-///         (`cacheDiscountBps`); the full measurement is behind `diagnosticsHash` and the evidence
-///         link. Once `requiredCacheReports` reporters back one status for a key, it is published with
-///         the lowest bound and the highest measured ratio (the least discount) of the reporters
-///         backing it then, never an average, so a vote withdrawn or corrected never lingers. VERIFIED is
-///         published only with a CLEAN verdict (MEASURED otherwise), and a confirmed impossible-cache
-///         fault publishes IMPOSSIBLE. The prior lives as long as the service's verdict. Cache
-///         recognition is routing data and never a fault: no discount, low recognition and no
-///         recognition cost nothing.
+///         Each category has its own `requiredReports`, quadratic penalty (`penaltyBpsPerFaultSq`),
+///         whether it cuts the audited epoch's claim (`cutsClaim`), and whether live faults set
+///         `FLAG_FAULT` (`setsFaultFlag`, turning off bonuses across all modules). New checks can be
+///         enabled in `OBSERVE` mode first and promoted to `MINOR`, `SEVERE` or `CRITICAL` without
+///         redeployment.
 ///
-///         Effects: live FAULTs cut the seller by `min(10,000, faults^2 * penaltyBpsPerFaultSq)` and
-///         buyers by `buyerPenaltyShareBps` of that (all of it by default), and flag a fault;
-///         otherwise live CLEAN services with verified caching give the seller and buyers
-///         `min(verified * bonusBpsPerCacheVerified, maxBonusBps)` (0 at launch). The first FAULT
-///         recorded for a service in an epoch also cuts the claim for that epoch of an agent with pool
-///         power, fixed when recorded and never moved once the epoch is claimable. Billing faults
+///         Verdicts and submission rules: any auditor holding `ROLE_BILLING` may submit one model's
+///         sorted `(agent, service)` results while `verificationRegistry.isAuditWindowOpen(epoch)`
+///         is open (the current epoch, or the previous epoch during `graceSeconds`). Unknown agents
+///         are skipped; an auditor never audits an agent owned by itself or by its `payoutOfAt`
+///         recipient. Votes are counted per auditor (`msg.sender`); a check bit confirms once
+///         `categories[severity].requiredReports` distinct auditors back that bit in the same
+///         `(epoch, agent, service, model, round)`. Replacing a live penalizing `FAULT` (`MINOR`,
+///         `SEVERE` or `CRITICAL`) needs at least `faultReplacementReports` (default 2). A report
+///         about the grace epoch never replaces a live status from a newer epoch, though its claim
+///         cut still lands while the epoch is not claimable. A round moves whenever a service enters,
+///         escalates, extends or leaves a penalizing fault, when the owner clears it, when check
+///         severities change (`configRound`), or when any auditor loses a role (`revocationNonceAt`).
+///
+///         Effects: live penalizing faults cut seller and buyer symmetrically by
+///         `min(10,000, minor^2 * minorPenalty + severe^2 * severePenalty + critical^2 * criticalPenalty)`
+///         (matching the verification registry's `buyer <= seller` invariant) and flag a fault if
+///         configured. Clean or observe-only agents are never marked active and cost settlements
+///         nothing. The highest claim-cutting severity recorded for a service in an epoch updates the
+///         agent's frozen `EpochFault` seller claim cap while `!claimableAt(epoch)`. Billing faults
 ///         never cost good standing.
-contract AntseedBillingAudits is AntseedModelAuditBase {
-    /// @notice A ratio nobody measured.
-    uint16 internal constant UNMEASURED_U16 = BillingRounds.UNMEASURED_U16;
+///
+///         Credits follow `AntseedKbfAuditsV2`: a submission covering at least one staked agent
+///         (`poolWeightAtEpoch != 0`) earns `creditsFor(modelHash)` through `rewards.credit` for the
+///         auditor's `payoutOfAt` recipient, up to `maxCreditsPerModelPerEpoch` per `(epoch, auditor,
+///         model)`. A rewards contract that refuses never blocks a verdict.
+contract AntseedBillingAudits is AntseedVerificationModuleBase {
+    uint256 public constant MAX_RESULTS_PER_AUDIT = 256;
+    uint256 public constant MAX_EVIDENCE_URI_BYTES = 256;
+    uint256 internal constant MAX_CLEARS_PER_CALL = 64;
+    uint8 public constant MAX_CHECKS = 16;
+    /// @notice A verdict about the grace epoch must still be live when it lands.
+    uint8 public constant MIN_VALIDITY_EPOCHS = 2;
+    /// @notice Most epochs a billing verdict can count for, including the one it was given in.
+    ///         Bounds `liveEffect` to at most this many counter reads.
+    uint8 public constant MAX_VALIDITY_EPOCHS = 4;
+    uint8 public constant MAX_REQUIRED_REPORTS = 5;
 
     enum BillingVerdict {
         NONE,
@@ -59,158 +96,195 @@ contract AntseedBillingAudits is AntseedModelAuditBase {
         UNDETERMINED
     }
 
-    enum CacheStatus {
-        UNMEASURED,
-        VERIFIED,
-        MEASURED,
-        LOW,
-        NONE_DELIVERED,
-        IMPOSSIBLE,
-        NO_DISCOUNT,
-        INCONCLUSIVE
+    enum Severity {
+        DISABLED,
+        OBSERVE,
+        MINOR,
+        SEVERE,
+        CRITICAL
     }
 
-    /// @param requiredCleanReports, requiredFaultReports, requiredUndeterminedReports Reporters a
-    ///        verdict needs (1..5); a FAULT needs them behind one failed check.
-    /// @param faultReplacementReports Reporters a verdict replacing a live FAULT needs at least (1..5).
-    /// @param requiredCacheReports Reporters a cache status needs to be published (1..5).
-    /// @param validityEpochs Epochs a verdict counts for, the audited one included (2..4).
-    /// @param allowedFaultFlags The fault flags auditors may report, so new billing checks need no
-    ///        redeployment (non-zero).
-    /// @param penaltyBpsPerFaultSq Live and claim cut per squared FAULT count.
-    /// @param buyerPenaltyShareBps Share of the seller's cut buyers take too (0..10,000).
-    /// @param bonusBpsPerCacheVerified, maxBonusBps Bonus per cache-verified service (at most 500)
-    ///        and in all (at most 1,000).
-    struct BillingParams {
-        uint8 requiredCleanReports;
-        uint8 requiredFaultReports;
-        uint8 requiredUndeterminedReports;
-        uint8 faultReplacementReports;
-        uint8 requiredCacheReports;
-        uint8 validityEpochs;
-        uint16 allowedFaultFlags;
+    /// @param requiredReports Distinct auditors needed behind the same check bit (1..5).
+    /// @param penaltyBpsPerFaultSq Live and claim cut per squared faulted service (0..10,000; 0 for OBSERVE).
+    /// @param cutsClaim Whether confirmed faults cut the audited epoch's claim (false for OBSERVE).
+    /// @param setsFaultFlag Whether live faults set `FLAG_FAULT` (false for OBSERVE).
+    struct CategoryConfig {
+        uint8 requiredReports;
         uint16 penaltyBpsPerFaultSq;
-        uint16 buyerPenaltyShareBps;
-        uint16 bonusBpsPerCacheVerified;
-        uint16 maxBonusBps;
+        bool cutsClaim;
+        bool setsFaultFlag;
     }
 
-    /// @param faultFlags Non-zero exactly for a FAULT.
-    /// @param cacheStatus Classified off chain; UNMEASURED or IMPOSSIBLE (with the impossible-cache
-    ///        flag) on a FAULT, VERIFIED only on a CLEAN.
-    /// @param cacheHLowBps Conservative hit-rate bound; 0 unless VERIFIED, MEASURED or LOW.
-    /// @param cacheDiscountBps Cached-to-input price ratio, or `UNMEASURED_U16`.
-    /// @param diagnosticsHash keccak256 of the full off-chain measurement.
+    /// @param faultFlags For `FAULT`: non-zero mask of enabled check bits. For `CLEAN` /
+    ///        `UNDETERMINED`: 0 or a mask of `OBSERVE` check bits only.
     struct ServiceBillingResult {
         uint256 agentId;
         bytes32 serviceHash;
         BillingVerdict verdict;
         uint16 faultFlags;
-        CacheStatus cacheStatus;
-        uint16 cacheHLowBps;
-        uint16 cacheDiscountBps;
-        bytes32 diagnosticsHash;
     }
 
-    /// @dev Two storage slots: the model, then everything else.
+    /// @dev Two storage slots: `modelHash`, then everything else (30 bytes).
     struct BillingServiceStatus {
         bytes32 modelHash;
         BillingVerdict verdict;
-        CacheStatus cacheStatus;
+        Severity severity;
         uint16 faultFlags;
-        uint16 cacheHLowBps;
-        uint16 cacheDiscountBps;
+        uint16 observedFlags;
         uint64 epoch;
         uint64 validUntilEpoch;
         uint64 updatedAt;
     }
 
-    /// @notice FAULTs recorded for an agent in an epoch, and the caps they set for it then.
+    /// @notice Penalizing faults recorded for an agent in an epoch, and the frozen claim cap they set.
     struct EpochFault {
-        uint32 count;
+        uint32 minorCount;
+        uint32 severeCount;
+        uint32 criticalCount;
         uint16 sellerCapBps;
-        uint16 buyerCapBps;
     }
 
     struct ExpiryCounts {
         uint32 clean;
-        uint32 fault;
-        uint32 cacheVerified;
+        uint32 minorFault;
+        uint32 severeFault;
+        uint32 criticalFault;
     }
 
-    /// @notice Applies to live effects at once; an epoch's claim cut stays what it was when recorded.
-    ///         Agents with verified caching recorded while the bonus was 0 get it once anyone calls
-    ///         `verificationRegistry.syncActive` for them, or at their next audit.
-    BillingParams private _params;
+    struct Report {
+        BillingVerdict verdict;
+        uint16 faultFlags;
+    }
 
-    /// @notice Whether a FAULT was confirmed for (epoch, agent, service, model); see `confirmationKey`.
-    mapping(bytes32 confirmationKey => bool confirmed) public faultConfirmed;
+    struct Round {
+        mapping(BillingVerdict verdict => uint256 reports) counts;
+        mapping(address auditor => Report report) reports;
+        /// @dev 16 counters of 16 bits: distinct auditors behind each check bit.
+        uint256 faultBits;
+        /// @dev Bit `verdict` is set once that non-FAULT verdict was recorded from this round.
+        uint8 recordedVerdicts;
+        /// @dev Check bits already confirmed from this round.
+        uint16 recordedFlags;
+    }
 
-    /// @dev Report bookkeeping per report key (epoch, agent, service, model, round).
-    mapping(bytes32 reportKey => BillingRounds.Round round) private _rounds;
+    struct FlagEvaluation {
+        uint16 confirmedPenalizing;
+        Severity confirmedSeverity;
+        bool hasMinor;
+        bool hasSevere;
+        bool hasCritical;
+        uint16 confirmedObserved;
+        uint256 bestReports;
+        uint256 bestRequired;
+    }
 
-    // ── verdicts ──
-    mapping(uint256 agentId => BillingRounds.Agent agent) private _agents;
-    mapping(uint256 agentId => mapping(bytes32 serviceHash => uint256 clears)) private _serviceClears;
+    IAntseedVerificationRewards public immutable rewards;
+    IAntseedSellerPools public immutable sellerPools;
+    IERC8004Registry public immutable identityRegistry;
+    uint32 public immutable requiredRole;
+
+    // ── report & check configuration (packed into one slot) ──
+    uint8 public requiredCleanReports = 1;
+    uint8 public requiredUndeterminedReports = 1;
+    uint8 public faultReplacementReports = 2;
+    uint8 public validityEpochs = 2;
+    /// @notice Bitmask of check bits with severity != `DISABLED`.
+    uint16 public enabledChecks;
+    /// @notice Bitmask of check bits with severity == `OBSERVE`.
+    uint16 public observeChecks;
+    /// @notice Bumped whenever any check bit changes severity, starting a fresh report round.
+    uint64 public configRound;
+
+    Severity[16] private _checkSeverity;
+    mapping(Severity category => CategoryConfig config) private _categories;
+
+    // ── credits (mirrors AntseedKbfAuditsV2) ──
+    uint32 public maxCreditsPerModelPerEpoch = 1;
+    uint32 public creditsPerAudit = 1;
+    mapping(bytes32 modelHash => uint32 credits) public modelCreditsPerAudit;
+    mapping(uint256 epoch => mapping(address auditor => mapping(bytes32 modelHash => uint256 audits))) public
+        creditedAudits;
+
+    // ── rounds & verdicts ──
+    mapping(bytes32 reportKey => Round round) private _rounds;
+    mapping(uint256 agentId => mapping(bytes32 serviceHash => BillingServiceStatus status)) private _services;
+    mapping(uint256 agentId => mapping(uint256 validUntilEpoch => ExpiryCounts counts)) private _expiryCounts;
+    /// @dev Latest expiry any of the agent's CLEAN or penalizing FAULT verdicts ever had; 0 while none.
+    mapping(uint256 agentId => uint64 expiry) private _lastExpiry;
+    mapping(uint256 agentId => mapping(bytes32 serviceHash => uint256 nonce)) private _roundNonce;
     mapping(uint256 epoch => mapping(uint256 agentId => EpochFault fault)) private _epochFaults;
-    mapping(uint256 epoch => mapping(uint256 agentId => mapping(bytes32 serviceHash => bool recorded))) private
-        _epochFaultRecorded;
+    mapping(uint256 epoch => mapping(uint256 agentId => mapping(bytes32 serviceHash => Severity recorded))) private
+        _epochFaultSeverity;
 
-    event ParamsSet(BillingParams params);
+    event ReportParamsSet(
+        uint8 requiredCleanReports,
+        uint8 requiredUndeterminedReports,
+        uint8 faultReplacementReports,
+        uint8 validityEpochs
+    );
+    event CategoryConfigSet(Severity indexed category, CategoryConfig config);
+    event CheckSeveritySet(uint8 indexed checkBit, Severity severity, uint64 configRound);
+    event MaxCreditsPerModelPerEpochSet(uint32 maxCredits);
+    event CreditsPerAuditSet(uint32 credits);
+    /// @param credits Credits an audit of `modelHash` earns; 0 means it earns `creditsPerAudit`.
+    event ModelCreditsPerAuditSet(bytes32 indexed modelHash, uint32 credits);
     event BillingModelAudited(
         bytes32 indexed modelHash,
         address indexed auditor,
         uint256 indexed epoch,
         bytes32 evidenceHash,
         string evidenceUri,
-        uint256 resultCount,
-        uint256 stakedResults,
-        uint256 realResults
+        uint256 resultCount
     );
-    /// @param reports Distinct reporters of `verdict` (for a FAULT: behind its best-backed check)
-    ///        this epoch and round. @param required Reports `verdict` needs to be recorded.
+    /// @param reports Distinct auditors behind `verdict` (for `FAULT`: behind the highest-progress
+    ///        check bit in `faultFlags`) this epoch and round.
+    /// @param required Reports needed to confirm.
     event ServiceBillingAudited(
         uint256 indexed agentId,
         bytes32 indexed serviceHash,
         address indexed auditor,
         bytes32 modelHash,
-        ServiceBillingResult result,
+        BillingVerdict verdict,
+        uint16 faultFlags,
         uint256 round,
         uint256 reports,
         uint256 required
     );
-    event FaultConfirmed(
+    event BillingCheckObserved(
         uint256 indexed epoch,
         uint256 indexed agentId,
         bytes32 indexed serviceHash,
         bytes32 modelHash,
-        uint16 faultFlags,
-        uint256 reporters
+        uint16 observedFlags
     );
-    /// @notice The service's verdict moved; `serviceStatus` has the rest.
     event BillingServiceStatusChanged(
         uint256 indexed agentId,
         bytes32 indexed serviceHash,
+        bytes32 modelHash,
         BillingVerdict verdict,
         BillingVerdict previous,
+        Severity severity,
         uint16 faultFlags,
         uint64 validUntilEpoch
     );
-    event CachePriorSet(
-        uint256 indexed agentId,
-        bytes32 indexed serviceHash,
-        CacheStatus status,
-        uint16 hLowBps,
-        uint16 discountBps,
-        uint64 validUntilEpoch
+    event BillingServiceCleared(
+        uint256 indexed agentId, bytes32 indexed serviceHash, uint256 epoch, uint256 roundNonce
     );
-    event BillingServiceCleared(uint256 indexed agentId, bytes32 indexed serviceHash, uint256 epoch, uint256 clears);
     event EpochFaultRecorded(
-        uint256 indexed epoch, uint256 indexed agentId, bytes32 indexed serviceHash, EpochFault fault
+        uint256 indexed epoch, uint256 indexed agentId, bytes32 indexed serviceHash, Severity severity, EpochFault fault
     );
     event EpochFaultCleared(
         uint256 indexed epoch, uint256 indexed agentId, bytes32 indexed serviceHash, EpochFault fault
     );
+    event AuditCredited(
+        uint256 indexed epoch, address indexed recipient, bytes32 indexed modelHash, uint256 requested, uint256 credited
+    );
+    event UnknownAgentSkipped(uint256 indexed agentId, bytes32 indexed modelHash);
+
+    error NotAuditor();
+    error InvalidResults();
+    error EpochClosed();
+    error EpochFinal();
 
     constructor(
         address auditorRegistry_,
@@ -219,76 +293,164 @@ contract AntseedBillingAudits is AntseedModelAuditBase {
         address sellerPools_,
         address identityRegistry_,
         address initialOwner
-    )
-        AntseedModelAuditBase(
-            auditorRegistry_,
-            verificationRegistry_,
-            rewards_,
-            sellerPools_,
-            identityRegistry_,
-            IAntseedAuditorRegistry(auditorRegistry_).ROLE_BILLING(),
-            initialOwner
-        )
-    {
-        BillingParams storage p = _params;
-        p.requiredCleanReports = 1;
-        p.requiredFaultReports = 2;
-        p.requiredUndeterminedReports = 1;
-        p.faultReplacementReports = 2;
-        p.requiredCacheReports = 1;
-        p.validityEpochs = 2;
-        p.allowedFaultFlags = BillingCodes.INITIAL_ALLOWED_FAULT_FLAGS;
-        p.penaltyBpsPerFaultSq = 1_000;
-        p.buyerPenaltyShareBps = 10_000;
-        p.maxBonusBps = 500;
+    ) AntseedVerificationModuleBase(auditorRegistry_, verificationRegistry_, initialOwner) {
+        if (rewards_.code.length == 0 || sellerPools_.code.length == 0 || identityRegistry_.code.length == 0) {
+            revert InvalidAddress();
+        }
+        _checkGate(rewards_);
+        rewards = IAntseedVerificationRewards(rewards_);
+        sellerPools = IAntseedSellerPools(sellerPools_);
+        identityRegistry = IERC8004Registry(identityRegistry_);
+        requiredRole = IAntseedAuditorRegistry(auditorRegistry_).ROLE_BILLING();
+
+        _categories[Severity.OBSERVE] =
+            CategoryConfig({ requiredReports: 1, penaltyBpsPerFaultSq: 0, cutsClaim: false, setsFaultFlag: false });
+        _categories[Severity.MINOR] =
+            CategoryConfig({ requiredReports: 2, penaltyBpsPerFaultSq: 1_000, cutsClaim: true, setsFaultFlag: true });
+        _categories[Severity.SEVERE] =
+            CategoryConfig({ requiredReports: 2, penaltyBpsPerFaultSq: 5_000, cutsClaim: true, setsFaultFlag: true });
+        _categories[Severity.CRITICAL] =
+            CategoryConfig({ requiredReports: 2, penaltyBpsPerFaultSq: 10_000, cutsClaim: true, setsFaultFlag: true });
+
+        _setCheckBit(BillingCodes.CHECK_INPUT_OVERBILL, Severity.MINOR);
+        _setCheckBit(BillingCodes.CHECK_OUTPUT_OVERBILL, Severity.SEVERE);
+        _setCheckBit(BillingCodes.CHECK_IMPOSSIBLE_CACHE, Severity.SEVERE);
+        _setCheckBit(BillingCodes.CHECK_CLAIM_OVERCHARGE, Severity.OBSERVE);
+        _setCheckBit(BillingCodes.CHECK_EXCESSIVE_PRICE, Severity.CRITICAL);
     }
 
     // ═══════════════════════════════════════════════════════════════════
     //                        ADMIN
     // ═══════════════════════════════════════════════════════════════════
 
-    function setParams(BillingParams calldata p) external onlyOwner {
-        BillingRounds.checkParams(p);
-        _params = p;
-        emit ParamsSet(p);
+    function setReportParams(
+        uint8 requiredCleanReports_,
+        uint8 requiredUndeterminedReports_,
+        uint8 faultReplacementReports_,
+        uint8 validityEpochs_
+    ) external onlyOwner {
+        if (
+            !_reportsOk(requiredCleanReports_) || !_reportsOk(requiredUndeterminedReports_)
+                || !_reportsOk(faultReplacementReports_) || validityEpochs_ < MIN_VALIDITY_EPOCHS
+                || validityEpochs_ > MAX_VALIDITY_EPOCHS
+        ) revert InvalidValue();
+        requiredCleanReports = requiredCleanReports_;
+        requiredUndeterminedReports = requiredUndeterminedReports_;
+        faultReplacementReports = faultReplacementReports_;
+        validityEpochs = validityEpochs_;
+        emit ReportParamsSet(
+            requiredCleanReports_, requiredUndeterminedReports_, faultReplacementReports_, validityEpochs_
+        );
     }
 
-    function params() external view returns (BillingParams memory) {
-        return _params;
+    /// @notice Configures a severity category (`OBSERVE`, `MINOR`, `SEVERE` or `CRITICAL`). Live
+    ///         effects follow immediately; already-recorded epoch claim cuts stay frozen.
+    function setCategoryConfig(Severity category, CategoryConfig calldata config) external onlyOwner {
+        if (category == Severity.DISABLED || !_reportsOk(config.requiredReports) || config.penaltyBpsPerFaultSq > BPS) {
+            revert InvalidValue();
+        }
+        if (
+            category == Severity.OBSERVE
+                && (config.penaltyBpsPerFaultSq != 0 || config.cutsClaim || config.setsFaultFlag)
+        ) {
+            revert InvalidValue();
+        }
+        _categories[category] = config;
+        emit CategoryConfigSet(category, config);
     }
 
-    /// @notice Remediation for wrong billing verdicts: resets each listed service of `agentId` with its
-    ///         cache prior, and moves its `reportRound`, so reports made before the clear stop
-    ///         counting. Claim cuts already recorded stay; `clearEpochFault` removes those while the
-    ///         epoch is not claimable.
+    /// @notice Assigns check bit `checkBit` (`0..15`) to `severity`. Changing a bit's severity bumps
+    ///         `configRound`, starting a fresh report round so pending votes never mix severities.
+    function setCheckSeverity(uint8 checkBit, Severity severity) external onlyOwner {
+        if (checkBit >= MAX_CHECKS) revert InvalidValue();
+        if (_checkSeverity[checkBit] == severity) return;
+        _setCheckBit(checkBit, severity);
+        uint64 nextRound = ++configRound;
+        emit CheckSeveritySet(checkBit, severity, nextRound);
+    }
+
+    /// @notice Batch version of `setCheckSeverity`; bumps `configRound` at most once if anything changed.
+    function setCheckSeverities(uint8[] calldata checkBits, Severity[] calldata severities) external onlyOwner {
+        uint256 count = checkBits.length;
+        if (count == 0 || count != severities.length || count > MAX_CHECKS) revert InvalidValue();
+        bool changed;
+        for (uint256 i; i < count; ++i) {
+            uint8 bit = checkBits[i];
+            if (bit >= MAX_CHECKS) revert InvalidValue();
+            if (_checkSeverity[bit] != severities[i]) {
+                _setCheckBit(bit, severities[i]);
+                changed = true;
+            }
+        }
+        if (!changed) return;
+        uint64 nextRound = ++configRound;
+        for (uint256 i; i < count; ++i) {
+            emit CheckSeveritySet(checkBits[i], severities[i], nextRound);
+        }
+    }
+
+    function setCreditsPerAudit(uint32 credits) external onlyOwner {
+        if (credits == 0) revert InvalidValue();
+        creditsPerAudit = credits;
+        emit CreditsPerAuditSet(credits);
+    }
+
+    /// @notice Credits an audit of `modelHash` earns; 0 removes the override so it earns
+    ///         `creditsPerAudit` again.
+    function setModelCreditsPerAudit(bytes32 modelHash, uint32 credits) external onlyOwner {
+        if (modelHash == bytes32(0)) revert InvalidValue();
+        modelCreditsPerAudit[modelHash] = credits;
+        emit ModelCreditsPerAuditSet(modelHash, credits);
+    }
+
+    /// @notice Safety limit on credited audits of one model per auditor and epoch.
+    function setMaxCreditsPerModelPerEpoch(uint32 maxCredits) external onlyOwner {
+        if (maxCredits == 0) revert InvalidValue();
+        maxCreditsPerModelPerEpoch = maxCredits;
+        emit MaxCreditsPerModelPerEpochSet(maxCredits);
+    }
+
+    /// @notice Remediation for wrong billing verdicts: resets each listed service of `agentId` and
+    ///         moves its `reportRound`, so reports made before the clear stop counting. Claim cuts
+    ///         already recorded stay; `clearEpochFault` removes those while the epoch is not claimable.
     function clearBillingServiceStatuses(uint256 agentId, bytes32[] calldata serviceHashes) external onlyOwner {
         uint256 count = serviceHashes.length;
         if (count == 0 || count > MAX_CLEARS_PER_CALL) revert InvalidValue();
         uint256 epoch = currentEpoch();
         for (uint256 i; i < count; ++i) {
             bytes32 serviceHash = serviceHashes[i];
-            uint256 clears = _serviceClears[agentId][serviceHash] + 1;
-            _serviceClears[agentId][serviceHash] = clears;
-            BillingRounds.reset(_agents[agentId], agentId, serviceHash, epoch);
-            emit BillingServiceCleared(agentId, serviceHash, epoch, clears);
+            _resetService(agentId, serviceHash, epoch);
+            uint256 nextNonce = ++_roundNonce[agentId][serviceHash];
+            emit BillingServiceCleared(agentId, serviceHash, epoch, nextNonce);
         }
     }
 
-    /// @notice Removes a wrong FAULT from `epoch`'s claim cut; only while the epoch is not claimable.
+    /// @notice Removes a wrong FAULT from `epoch`'s claim cut while the epoch is not claimable.
+    ///         Never worsens the remaining claim cap even if category penalties were raised since.
     function clearEpochFault(uint256 epoch, uint256 agentId, bytes32 serviceHash) external onlyOwner {
         if (verificationRegistry.claimableAt(epoch)) revert EpochFinal();
-        if (!_epochFaultRecorded[epoch][agentId][serviceHash]) revert InvalidValue();
-        _epochFaultRecorded[epoch][agentId][serviceHash] = false;
-        EpochFault memory fault = _setEpochFault(epoch, agentId, _epochFaults[epoch][agentId].count - 1);
-        emit EpochFaultCleared(epoch, agentId, serviceHash, fault);
+        Severity prev = _epochFaultSeverity[epoch][agentId][serviceHash];
+        if (prev == Severity.DISABLED) revert InvalidValue();
+        _epochFaultSeverity[epoch][agentId][serviceHash] = Severity.DISABLED;
+        EpochFault storage f = _epochFaults[epoch][agentId];
+        if (prev == Severity.MINOR) f.minorCount -= 1;
+        else if (prev == Severity.SEVERE) f.severeCount -= 1;
+        else f.criticalCount -= 1;
+        if (f.minorCount == 0 && f.severeCount == 0 && f.criticalCount == 0) {
+            f.sellerCapBps = 0;
+        } else {
+            uint16 recomputed = _faultCap(f.minorCount, f.severeCount, f.criticalCount);
+            if (recomputed > f.sellerCapBps) f.sellerCapBps = recomputed;
+        }
+        emit EpochFaultCleared(epoch, agentId, serviceHash, f);
     }
 
     // ═══════════════════════════════════════════════════════════════════
     //                        AUDITS
     // ═══════════════════════════════════════════════════════════════════
 
-    /// @notice Billing results of one model's services, sorted by (agentId, serviceHash), about the
-    ///         current epoch or the one before it.
+    /// @notice Billing results of one model's services, sorted by `(agentId, serviceHash)`, about
+    ///         the current epoch or the previous epoch during `graceSeconds`.
     function submitBillingAudit(
         uint256 auditedEpoch,
         bytes32 modelHash,
@@ -296,48 +458,48 @@ contract AntseedBillingAudits is AntseedModelAuditBase {
         string calldata evidenceUri,
         ServiceBillingResult[] calldata serviceResults
     ) external {
+        uint256 nowEpoch = currentEpoch();
+        if (!verificationRegistry.isAuditWindowOpen(auditedEpoch)) revert EpochClosed();
+        if (!auditorRegistry.canActAt(msg.sender, auditedEpoch, requiredRole)) revert NotAuditor();
+        if (modelHash == bytes32(0) || evidenceHash == bytes32(0)) revert InvalidValue();
+        VerificationLib.validateUri(evidenceUri, MAX_EVIDENCE_URI_BYTES);
         uint256 count = serviceResults.length;
-        Batch memory b = _admit(auditedEpoch, modelHash, evidenceHash, evidenceUri, count);
-        uint256 tally = _reportAll(b, serviceResults);
+        if (count == 0 || count > MAX_RESULTS_PER_AUDIT) revert InvalidResults();
 
-        emit BillingModelAudited(
-            modelHash, msg.sender, auditedEpoch, evidenceHash, evidenceUri, count, uint64(tally >> 64), uint64(tally)
-        );
-        _creditRoutine(auditedEpoch, modelHash, b.payout, tally);
-    }
-
-    /// @dev Records each result, in (agentId, serviceHash) order; returns the credit tally (see
-    ///      `_tally`).
-    function _reportAll(Batch memory b, ServiceBillingResult[] calldata serviceResults)
-        private
-        returns (uint256 tally)
-    {
-        bool newAgent;
+        address payout = auditorRegistry.payoutOfAt(msg.sender, auditedEpoch);
+        uint256 nonce = auditorRegistry.revocationNonceAt(auditedEpoch);
+        uint16 enabled = enabledChecks;
+        uint16 observe = observeChecks;
+        bool anyStaked;
         bool skipAgent;
         bool stakedAgent;
-        bool creditWorthy;
         uint256 previousAgent;
         bytes32 previousService;
-        uint256 count = serviceResults.length;
+
         for (uint256 i; i < count; ++i) {
             ServiceBillingResult calldata result = serviceResults[i];
             if (
-                result.agentId < previousAgent
+                result.serviceHash == bytes32(0) || result.verdict == BillingVerdict.NONE
+                    || result.agentId < previousAgent
                     || (result.agentId == previousAgent && result.serviceHash <= previousService)
             ) revert InvalidResults();
-            BillingRounds.validate(
-                result, _params.allowedFaultFlags, BillingCodes.FAULT_IMPOSSIBLE_CACHE, UNMEASURED_U16
-            );
-            newAgent = i == 0 || result.agentId != previousAgent;
-            if (newAgent) {
-                (skipAgent, stakedAgent, creditWorthy) = _checkAgent(result.agentId, b.epoch, b.modelHash, b.payout);
+            if (result.verdict == BillingVerdict.FAULT) {
+                if (result.faultFlags == 0 || result.faultFlags & ~enabled != 0) revert InvalidResults();
+            } else if (result.faultFlags & ~observe != 0) {
+                revert InvalidResults();
+            }
+            if (i == 0 || result.agentId != previousAgent) {
+                (skipAgent, stakedAgent) = _checkAgent(result.agentId, auditedEpoch, modelHash, payout);
+                if (stakedAgent) anyStaked = true;
                 previousAgent = result.agentId;
             }
             previousService = result.serviceHash;
             if (skipAgent) continue;
-            if (creditWorthy) tally = _tally(tally, newAgent, result.verdict != BillingVerdict.UNDETERMINED);
-            _report(result, b, stakedAgent, creditWorthy);
+            _report(result, auditedEpoch, nowEpoch, modelHash, nonce, stakedAgent, observe);
         }
+
+        emit BillingModelAudited(modelHash, msg.sender, auditedEpoch, evidenceHash, evidenceUri, count);
+        if (anyStaked) _creditAudit(auditedEpoch, modelHash, payout);
     }
 
     // ═══════════════════════════════════════════════════════════════════
@@ -345,33 +507,51 @@ contract AntseedBillingAudits is AntseedModelAuditBase {
     // ═══════════════════════════════════════════════════════════════════
 
     /// @inheritdoc IVerificationModule
-    /// @dev Reads at most `BillingRounds.MAX_VALIDITY_EPOCHS` counters.
+    /// @dev Reads at most `MAX_VALIDITY_EPOCHS` expiry buckets.
     function liveEffect(uint256 agentId) external view override returns (Effect memory) {
-        uint256 last = _agents[agentId].lastExpiry;
+        uint256 last = _lastExpiry[agentId];
         if (last == 0) return VerificationEffects.neutral();
         uint256 epoch = currentEpoch();
         if (last <= epoch) return VerificationEffects.neutral();
-        (, uint32 faults, uint32 verified) = _statusAt(agentId, epoch);
-        if (faults != 0) return _faultEffect(faults);
-        BillingParams memory p = _params;
-        uint256 bonus = uint256(verified) * p.bonusBpsPerCacheVerified;
-        uint256 maxBonus = p.maxBonusBps;
-        return VerificationEffects.symmetricBonus(uint16(bonus > maxBonus ? maxBonus : bonus));
+        (, uint32 minor, uint32 severe, uint32 critical) = _statusAt(agentId, epoch);
+        if (minor == 0 && severe == 0 && critical == 0) return VerificationEffects.neutral();
+        return _liveFaultEffect(minor, severe, critical);
     }
 
     /// @inheritdoc IVerificationModule
     function epochEffect(uint256 agentId, uint256 epoch) external view override returns (Effect memory) {
         EpochFault memory f = _epochFaults[epoch][agentId];
-        if (f.count == 0) return VerificationEffects.neutral();
-        return VerificationEffects.fault(f.sellerCapBps, f.buyerCapBps, 0);
+        if (f.minorCount == 0 && f.severeCount == 0 && f.criticalCount == 0) return VerificationEffects.neutral();
+        return VerificationEffects.fault(f.sellerCapBps, f.sellerCapBps, 0);
     }
 
     // ═══════════════════════════════════════════════════════════════════
     //                        VIEWS
     // ═══════════════════════════════════════════════════════════════════
 
-    /// @notice The service's report round: only reports made in it count. It moves when the
-    ///         service's FAULT state moves, when the owner clears it and when any auditor loses a role.
+    function categoryConfig(Severity category) external view returns (CategoryConfig memory) {
+        return _categories[category];
+    }
+
+    function checkSeverity(uint8 checkBit) external view returns (Severity) {
+        if (checkBit >= MAX_CHECKS) revert InvalidValue();
+        return _checkSeverity[checkBit];
+    }
+
+    function creditsFor(bytes32 modelHash) public view returns (uint256) {
+        uint32 credits = modelCreditsPerAudit[modelHash];
+        return credits == 0 ? creditsPerAudit : credits;
+    }
+
+    function reportKey(uint256 epoch, uint256 agentId, bytes32 serviceHash, bytes32 modelHash, uint256 round)
+        public
+        pure
+        returns (bytes32)
+    {
+        return keccak256(abi.encode(epoch, agentId, serviceHash, modelHash, round));
+    }
+
+    /// @notice The service's current report round: only reports made in it count.
     function reportRound(uint256 agentId, bytes32 serviceHash) external view returns (uint256) {
         return _round(agentId, serviceHash, auditorRegistry.revocationNonce());
     }
@@ -381,44 +561,40 @@ contract AntseedBillingAudits is AntseedModelAuditBase {
         return _round(agentId, serviceHash, auditorRegistry.revocationNonceAt(epoch));
     }
 
+    function reportOf(bytes32 key, address auditor) external view returns (BillingVerdict verdict, uint16 faultFlags) {
+        Report storage r = _rounds[key].reports[auditor];
+        return (r.verdict, r.faultFlags);
+    }
+
+    function reportCount(bytes32 key, BillingVerdict verdict) external view returns (uint256) {
+        return _rounds[key].counts[verdict];
+    }
+
+    function faultFlagCount(bytes32 key, uint8 checkBit) external view returns (uint256) {
+        if (checkBit >= MAX_CHECKS) revert InvalidValue();
+        return (_rounds[key].faultBits >> (16 * uint256(checkBit))) & 0xffff;
+    }
+
     function serviceStatus(uint256 agentId, bytes32 serviceHash) external view returns (BillingServiceStatus memory) {
-        return _agents[agentId].services[serviceHash];
+        return _services[agentId][serviceHash];
     }
 
-    /// @notice The audited cache prior for routing a buyer's first turns to the service, while its
-    ///         verdict is live; UNMEASURED (bound 0, ratio `UNMEASURED_U16`) otherwise. Routing
-    ///         compares `discountBps` with the seller's current price ratio off chain.
-    function cachePrior(uint256 agentId, bytes32 serviceHash)
-        public
-        view
-        returns (CacheStatus status, uint16 hLowBps, uint16 discountBps, uint64 validUntilEpoch)
-    {
-        BillingServiceStatus storage service = _agents[agentId].services[serviceHash];
-        if (BillingRounds.liveVerdict(service, currentEpoch()) == BillingVerdict.NONE) {
-            return (CacheStatus.UNMEASURED, 0, UNMEASURED_U16, 0);
-        }
-        return (service.cacheStatus, service.cacheHLowBps, service.cacheDiscountBps, service.validUntilEpoch);
-    }
-
-    /// @notice Whether the service bills cleanly and its caching is verified, now.
-    function isCacheVerified(uint256 agentId, bytes32 serviceHash) external view returns (bool) {
-        BillingServiceStatus storage service = _agents[agentId].services[serviceHash];
-        return BillingRounds.liveVerdict(service, currentEpoch()) == BillingVerdict.CLEAN
-            && service.cacheStatus == CacheStatus.VERIFIED;
+    function liveBillingVerdict(uint256 agentId, bytes32 serviceHash) external view returns (BillingVerdict) {
+        return _liveVerdict(_services[agentId][serviceHash], currentEpoch());
     }
 
     function agentBillingStatus(uint256 agentId)
         public
         view
-        returns (uint32 cleanCount, uint32 faultCount, uint32 cacheVerifiedCount)
+        returns (uint32 cleanCount, uint32 minorFaultCount, uint32 severeFaultCount, uint32 criticalFaultCount)
     {
-        if (_agents[agentId].lastExpiry == 0) return (0, 0, 0);
+        if (_lastExpiry[agentId] == 0) return (0, 0, 0, 0);
         return _statusAt(agentId, currentEpoch());
     }
 
     function isBillingClean(uint256 agentId) external view returns (bool) {
-        (uint32 clean, uint32 faults,) = agentBillingStatus(agentId);
-        return clean > 0 && faults == 0;
+        (uint32 clean, uint32 minor, uint32 severe, uint32 critical) = agentBillingStatus(agentId);
+        return clean > 0 && minor == 0 && severe == 0 && critical == 0;
     }
 
     function epochFault(uint256 epoch, uint256 agentId) external view returns (EpochFault memory) {
@@ -426,158 +602,450 @@ contract AntseedBillingAudits is AntseedModelAuditBase {
     }
 
     // ═══════════════════════════════════════════════════════════════════
-    //                        INTERNAL: REPORTS
+    //                        INTERNAL: REPORTS & CREDITS
     // ═══════════════════════════════════════════════════════════════════
 
     function _round(uint256 agentId, bytes32 serviceHash, uint256 nonce) private view returns (uint256) {
-        return _agents[agentId].faultChanges[serviceHash] + _serviceClears[agentId][serviceHash] + nonce;
+        return _roundNonce[agentId][serviceHash] + configRound + nonce;
     }
 
-    function _report(ServiceBillingResult calldata result, Batch memory b, bool stakedAgent, bool creditWorthy)
+    function _checkAgent(uint256 agentId, uint256 epoch, bytes32 modelHash, address payout)
         private
+        returns (bool skip, bool staked)
     {
+        if (agentId == 0) revert VerificationLib.UnknownAgent();
+        (bool known, address owner) = VerificationLib.agentOwner(identityRegistry, agentId);
+        if (!known) {
+            emit UnknownAgentSkipped(agentId, modelHash);
+            return (true, false);
+        }
+        if (owner == msg.sender || owner == payout) revert VerificationLib.SelfAudit();
+        staked = VerificationLib.poolWeight(sellerPools, agentId, epoch) != 0;
+    }
+
+    function _report(
+        ServiceBillingResult calldata result,
+        uint256 epoch,
+        uint256 nowEpoch,
+        bytes32 modelHash,
+        uint256 nonce,
+        bool stakedAgent,
+        uint16 observeMask
+    ) private {
         uint256 agentId = result.agentId;
         bytes32 serviceHash = result.serviceHash;
         BillingVerdict verdict = result.verdict;
-        uint256 epoch = b.epoch;
-        bytes32 modelHash = b.modelHash;
-        uint256 round = _round(agentId, serviceHash, b.nonce);
-        bytes32 key = reportKey(epoch, agentId, serviceHash, modelHash, round);
-        (bool record, bool cacheMoved, uint16 confirmed) = BillingRounds.submit(
-            _rounds[key],
-            BillingRounds.Context({
-                registry: auditorRegistry,
-                role: requiredRole,
-                epoch: epoch,
-                modelHash: modelHash,
-                roundNo: round,
-                required: _required(verdict, _agents[agentId].services[serviceHash], b.nowEpoch),
-                requiredCache: _params.requiredCacheReports
-            }),
-            result
-        );
-        if (!record) {
-            if (cacheMoved) {
-                BillingRounds.Verdict memory v = _verdict(result, modelHash, 0, epoch);
-                if (BillingRounds.refresh(_agents[agentId], _rounds[key], v)) verificationRegistry.markActive(agentId);
+        uint16 flags = result.faultFlags;
+
+        uint256 roundNo = _round(agentId, serviceHash, nonce);
+        bytes32 key = reportKey(epoch, agentId, serviceHash, modelHash, roundNo);
+        Round storage r = _rounds[key];
+        (bool addsVerdictSupport, bool addsFlagSupport) = _vote(r, msg.sender, verdict, flags);
+
+        FlagEvaluation memory ev;
+        if (flags != 0) {
+            ev = _evaluateFlags(r.faultBits, flags);
+            uint16 newObserved = ev.confirmedObserved & ~r.recordedFlags;
+            if (newObserved != 0) {
+                r.recordedFlags |= newObserved;
+                _recordObserved(agentId, serviceHash, modelHash, epoch, newObserved);
             }
+        }
+
+        if (verdict == BillingVerdict.FAULT) {
+            emit ServiceBillingAudited(
+                agentId, serviceHash, msg.sender, modelHash, verdict, flags, roundNo, ev.bestReports, ev.bestRequired
+            );
+            if (ev.confirmedPenalizing == 0) return;
+            uint16 newPenalizing = ev.confirmedPenalizing & ~r.recordedFlags;
+            if (!addsFlagSupport && newPenalizing == 0) return;
+            r.recordedFlags |= ev.confirmedPenalizing;
+            if (stakedAgent) {
+                Severity claimSev = _claimSeverity(ev.hasMinor, ev.hasSevere, ev.hasCritical);
+                if (claimSev != Severity.DISABLED) _recordEpochFault(epoch, agentId, serviceHash, claimSev);
+            }
+            _recordFault(
+                agentId,
+                serviceHash,
+                modelHash,
+                ev.confirmedPenalizing,
+                ev.confirmedSeverity,
+                r.recordedFlags & observeMask,
+                epoch,
+                nowEpoch
+            );
             return;
         }
-        // The claim cut of the audited epoch lands even when a newer status already exists.
-        if (verdict == BillingVerdict.FAULT && stakedAgent) _recordEpochFault(epoch, agentId, serviceHash);
-        if (BillingRounds.recordVerdict(_agents[agentId], _rounds[key], _verdict(result, modelHash, confirmed, epoch)))
-        {
-            verificationRegistry.markActive(agentId);
-        }
-        if (verdict == BillingVerdict.FAULT) {
-            _confirmFault(key, epoch, agentId, serviceHash, modelHash, confirmed, creditWorthy);
-        }
-    }
 
-    /// @dev The first confirmation of a FAULT for (epoch, agent, service, model) pays every reporter
-    ///      that still reports FAULT with a confirmed check and can still act.
-    function _confirmFault(
-        bytes32 key,
-        uint256 epoch,
-        uint256 agentId,
-        bytes32 serviceHash,
-        bytes32 modelHash,
-        uint16 confirmed,
-        bool creditWorthy
-    ) private {
-        bytes32 confirmation = confirmationKey(epoch, agentId, serviceHash, modelHash);
-        if (faultConfirmed[confirmation]) return;
-        faultConfirmed[confirmation] = true;
-        uint256 paid = BillingRounds.payConfirmed(
-            _rounds[key],
-            BillingRounds.Payout(auditorRegistry, requiredRole, rewards, epoch, modelHash),
-            confirmed,
-            _confirmationBonus(creditWorthy, modelHash)
+        uint256 reports = r.counts[verdict];
+        uint256 required = _requiredNonFault(verdict, agentId, serviceHash, nowEpoch);
+        emit ServiceBillingAudited(
+            agentId, serviceHash, msg.sender, modelHash, verdict, flags, roundNo, reports, required
         );
-        emit FaultConfirmed(epoch, agentId, serviceHash, modelHash, confirmed, paid);
+        uint8 bit = uint8(1) << uint8(verdict);
+        uint8 recorded = r.recordedVerdicts;
+        if (reports < required || (!addsVerdictSupport && recorded & bit != 0)) return;
+        r.recordedVerdicts = recorded | bit;
+        _recordNonFault(agentId, serviceHash, modelHash, verdict, r.recordedFlags & observeMask, epoch, nowEpoch);
     }
 
-    /// @dev The first FAULT recorded for a service in an epoch adds to the agent's claim cut for it,
-    ///      with the penalty parameters of that moment.
-    function _recordEpochFault(uint256 epoch, uint256 agentId, bytes32 serviceHash) private {
-        if (_epochFaultRecorded[epoch][agentId][serviceHash] || verificationRegistry.claimableAt(epoch)) return;
-        _epochFaultRecorded[epoch][agentId][serviceHash] = true;
-        EpochFault memory fault = _setEpochFault(epoch, agentId, _epochFaults[epoch][agentId].count + 1);
-        emit EpochFaultRecorded(epoch, agentId, serviceHash, fault);
-    }
-
-    function _setEpochFault(uint256 epoch, uint256 agentId, uint32 count) private returns (EpochFault memory fault) {
-        Effect memory e = _faultEffect(count);
-        fault = EpochFault(count, e.sellerCapBps, e.buyerCapBps);
-        _epochFaults[epoch][agentId] = fault;
-    }
-
-    function _faultEffect(uint32 faults) private view returns (Effect memory) {
-        if (faults == 0) return VerificationEffects.neutral();
-        BillingParams storage p = _params;
-        uint256 penalty = uint256(faults) * faults * p.penaltyBpsPerFaultSq;
-        if (penalty > BPS) penalty = BPS;
-        uint16 buyerCap = uint16(BPS - (penalty * p.buyerPenaltyShareBps) / BPS);
-        return VerificationEffects.fault(uint16(BPS - penalty), buyerCap, 0);
-    }
-
-    /// @dev Sums the counters of the verdicts still live in `epoch`, up to the agent's latest expiry
-    ///      (never more than `BillingRounds.MAX_VALIDITY_EPOCHS` ahead), saturating at uint32.
-    function _statusAt(uint256 agentId, uint256 epoch) private view returns (uint32, uint32, uint32) {
-        uint256 clean;
-        uint256 faults;
-        uint256 verified;
-        BillingRounds.Agent storage agent = _agents[agentId];
-        uint256 last = agent.lastExpiry;
-        for (uint256 until = epoch + 1; until <= last; ++until) {
-            ExpiryCounts storage counts = agent.expiry[until];
-            clean += counts.clean;
-            faults += counts.fault;
-            verified += counts.cacheVerified;
-        }
-        return (_sat32(clean), _sat32(faults), _sat32(verified));
-    }
-
-    function _sat32(uint256 value) private pure returns (uint32) {
-        return uint32(value > type(uint32).max ? type(uint32).max : value);
-    }
-
-    // ═══════════════════════════════════════════════════════════════════
-    //                        INTERNAL: CHECKS
-    // ═══════════════════════════════════════════════════════════════════
-
-    function _verdict(ServiceBillingResult calldata result, bytes32 modelHash, uint16 confirmed, uint256 epoch)
+    function _vote(Round storage r, address auditor, BillingVerdict verdict, uint16 flags)
         private
-        view
-        returns (BillingRounds.Verdict memory)
+        returns (bool addsVerdictSupport, bool addsFlagSupport)
     {
-        BillingParams storage p = _params;
-        return BillingRounds.Verdict({
-            agentId: result.agentId,
-            serviceHash: result.serviceHash,
-            modelHash: modelHash,
-            verdict: result.verdict,
-            confirmed: confirmed,
-            epoch: epoch,
-            validityEpochs: p.validityEpochs,
-            requiredCache: p.requiredCacheReports,
-            bonusOn: p.bonusBpsPerCacheVerified != 0
-        });
+        Report storage report = r.reports[auditor];
+        BillingVerdict prevVerdict = report.verdict;
+        uint16 prevFlags = report.faultFlags;
+        addsVerdictSupport = prevVerdict != verdict;
+        addsFlagSupport = prevFlags != flags;
+        if (addsVerdictSupport) {
+            if (prevVerdict != BillingVerdict.NONE) r.counts[prevVerdict] -= 1;
+            r.counts[verdict] += 1;
+            report.verdict = verdict;
+        }
+        if (addsFlagSupport) {
+            r.faultBits = r.faultBits + _spreadBits(flags & ~prevFlags) - _spreadBits(prevFlags & ~flags);
+            report.faultFlags = flags;
+        }
     }
 
-    /// @dev Reporters `verdict` needs; replacing a FAULT live now takes at least `faultReplacementReports`.
-    function _required(BillingVerdict verdict, BillingServiceStatus storage service, uint256 nowEpoch)
+    function _evaluateFlags(uint256 counters, uint16 flags) private view returns (FlagEvaluation memory ev) {
+        uint8 obsReq = _categories[Severity.OBSERVE].requiredReports;
+        uint8 minReq = _categories[Severity.MINOR].requiredReports;
+        uint8 sevReq = _categories[Severity.SEVERE].requiredReports;
+        uint8 critReq = _categories[Severity.CRITICAL].requiredReports;
+        bool sawPenalizing;
+        for (uint256 b; b < MAX_CHECKS; ++b) {
+            uint16 mask = uint16(1 << b);
+            if (flags & mask == 0) continue;
+            Severity sev = _checkSeverity[b];
+            uint256 bitReports = (counters >> (16 * b)) & 0xffff;
+            uint8 req = sev == Severity.CRITICAL
+                ? critReq
+                : (sev == Severity.SEVERE ? sevReq : (sev == Severity.MINOR ? minReq : obsReq));
+            bool penalizing = sev >= Severity.MINOR;
+            if (penalizing && (!sawPenalizing || bitReports > ev.bestReports)) {
+                sawPenalizing = true;
+                ev.bestReports = bitReports;
+                ev.bestRequired = req;
+            } else if (!sawPenalizing && bitReports > ev.bestReports) {
+                ev.bestReports = bitReports;
+                ev.bestRequired = req;
+            }
+            if (bitReports < req) continue;
+            if (sev == Severity.OBSERVE) {
+                ev.confirmedObserved |= mask;
+            } else {
+                ev.confirmedPenalizing |= mask;
+                if (sev == Severity.CRITICAL) {
+                    ev.hasCritical = true;
+                    ev.confirmedSeverity = Severity.CRITICAL;
+                } else if (sev == Severity.SEVERE) {
+                    ev.hasSevere = true;
+                    if (ev.confirmedSeverity < Severity.SEVERE) ev.confirmedSeverity = Severity.SEVERE;
+                } else {
+                    ev.hasMinor = true;
+                    if (ev.confirmedSeverity < Severity.MINOR) ev.confirmedSeverity = Severity.MINOR;
+                }
+            }
+        }
+    }
+
+    function _claimSeverity(bool hasMinor, bool hasSevere, bool hasCritical) private view returns (Severity) {
+        if (hasCritical && _categories[Severity.CRITICAL].cutsClaim) return Severity.CRITICAL;
+        if (hasSevere && _categories[Severity.SEVERE].cutsClaim) return Severity.SEVERE;
+        if (hasMinor && _categories[Severity.MINOR].cutsClaim) return Severity.MINOR;
+        return Severity.DISABLED;
+    }
+
+    function _requiredNonFault(BillingVerdict verdict, uint256 agentId, bytes32 serviceHash, uint256 nowEpoch)
         private
         view
         returns (uint256 required)
     {
-        BillingParams memory p = _params;
-        if (verdict == BillingVerdict.FAULT) return p.requiredFaultReports;
-        required = verdict == BillingVerdict.CLEAN ? p.requiredCleanReports : p.requiredUndeterminedReports;
+        required = verdict == BillingVerdict.CLEAN ? requiredCleanReports : requiredUndeterminedReports;
+        BillingServiceStatus storage service = _services[agentId][serviceHash];
         if (
-            p.faultReplacementReports > required && BillingRounds.liveVerdict(service, nowEpoch) == BillingVerdict.FAULT
+            faultReplacementReports > required && _liveVerdict(service, nowEpoch) == BillingVerdict.FAULT
+                && service.severity >= Severity.MINOR
         ) {
-            required = p.faultReplacementReports;
+            required = faultReplacementReports;
         }
+    }
+
+    function _creditAudit(uint256 epoch, bytes32 modelHash, address payout) private {
+        if (creditedAudits[epoch][msg.sender][modelHash] >= maxCreditsPerModelPerEpoch) return;
+        uint256 requested = creditsFor(modelHash);
+        uint256 credited;
+        try rewards.credit(epoch, payout, requested) returns (uint256 granted) {
+            credited = granted;
+        } catch { }
+        if (credited != 0) creditedAudits[epoch][msg.sender][modelHash] += 1;
+        emit AuditCredited(epoch, payout, modelHash, requested, credited);
+    }
+
+    // ═══════════════════════════════════════════════════════════════════
+    //                        INTERNAL: VERDICTS
+    // ═══════════════════════════════════════════════════════════════════
+
+    function _recordObserved(
+        uint256 agentId,
+        bytes32 serviceHash,
+        bytes32 modelHash,
+        uint256 epoch,
+        uint16 observedFlags
+    ) private {
+        BillingServiceStatus storage service = _services[agentId][serviceHash];
+        if (service.epoch == epoch && service.modelHash == modelHash) {
+            service.observedFlags |= observedFlags;
+        }
+        emit BillingCheckObserved(epoch, agentId, serviceHash, modelHash, observedFlags);
+    }
+
+    function _recordFault(
+        uint256 agentId,
+        bytes32 serviceHash,
+        bytes32 modelHash,
+        uint16 confirmedFlags,
+        Severity confirmedSeverity,
+        uint16 observedFlags,
+        uint256 epoch,
+        uint256 nowEpoch
+    ) private {
+        BillingServiceStatus storage service = _services[agentId][serviceHash];
+        if (epoch < service.epoch) return;
+
+        bool sameEpochFault =
+            service.modelHash == modelHash && service.verdict == BillingVerdict.FAULT && service.epoch == epoch;
+        BillingVerdict previous = _liveVerdict(service, nowEpoch);
+        Severity prevLiveSeverity = previous == BillingVerdict.FAULT ? service.severity : Severity.DISABLED;
+        uint16 prevFlags = sameEpochFault ? service.faultFlags : 0;
+        uint16 mergedFlags = prevFlags | confirmedFlags;
+        Severity baseSeverity = sameEpochFault ? service.severity : Severity.DISABLED;
+        Severity newSeverity = confirmedSeverity > baseSeverity ? confirmedSeverity : baseSeverity;
+        uint16 mergedObserved = (sameEpochFault ? service.observedFlags : 0) | observedFlags;
+        uint64 validUntil = uint64(epoch + validityEpochs);
+
+        if (
+            sameEpochFault && mergedFlags == service.faultFlags && newSeverity == service.severity
+                && mergedObserved == service.observedFlags && validUntil == service.validUntilEpoch
+        ) return;
+
+        _uncount(agentId, service);
+        service.modelHash = modelHash;
+        service.verdict = BillingVerdict.FAULT;
+        service.severity = newSeverity;
+        service.faultFlags = mergedFlags;
+        service.observedFlags = mergedObserved;
+        service.epoch = uint64(epoch);
+        service.validUntilEpoch = validUntil;
+        _count(agentId, service);
+
+        if (previous != BillingVerdict.FAULT) service.updatedAt = uint64(block.timestamp);
+        if (
+            prevLiveSeverity < Severity.MINOR || mergedFlags != prevFlags || newSeverity > prevLiveSeverity
+                || !sameEpochFault
+        ) {
+            _roundNonce[agentId][serviceHash] += 1;
+        }
+        verificationRegistry.markActive(agentId);
+        emit BillingServiceStatusChanged(
+            agentId, serviceHash, modelHash, BillingVerdict.FAULT, previous, newSeverity, mergedFlags, validUntil
+        );
+    }
+
+    function _recordNonFault(
+        uint256 agentId,
+        bytes32 serviceHash,
+        bytes32 modelHash,
+        BillingVerdict verdict,
+        uint16 observedFlags,
+        uint256 epoch,
+        uint256 nowEpoch
+    ) private {
+        BillingServiceStatus storage service = _services[agentId][serviceHash];
+        if (epoch < service.epoch) return;
+
+        bool sameModelEpoch = service.modelHash == modelHash && service.epoch == epoch;
+        BillingVerdict previous = _liveVerdict(service, nowEpoch);
+        Severity prevLiveSeverity = previous == BillingVerdict.FAULT ? service.severity : Severity.DISABLED;
+        uint64 validUntil = uint64(epoch + validityEpochs);
+        uint16 mergedObserved = (sameModelEpoch ? service.observedFlags : 0) | observedFlags;
+
+        if (
+            sameModelEpoch && service.verdict == verdict && service.validUntilEpoch == validUntil
+                && service.observedFlags == mergedObserved
+        ) return;
+
+        _uncount(agentId, service);
+        service.modelHash = modelHash;
+        service.verdict = verdict;
+        service.severity = Severity.DISABLED;
+        service.faultFlags = 0;
+        service.observedFlags = mergedObserved;
+        service.epoch = uint64(epoch);
+        service.validUntilEpoch = validUntil;
+        _count(agentId, service);
+
+        if (previous != verdict) service.updatedAt = uint64(block.timestamp);
+        if (prevLiveSeverity >= Severity.MINOR) _roundNonce[agentId][serviceHash] += 1;
+        emit BillingServiceStatusChanged(
+            agentId, serviceHash, modelHash, verdict, previous, Severity.DISABLED, 0, validUntil
+        );
+    }
+
+    function _resetService(uint256 agentId, bytes32 serviceHash, uint256 epoch) private {
+        BillingServiceStatus storage service = _services[agentId][serviceHash];
+        BillingVerdict previous = _liveVerdict(service, epoch);
+        bytes32 modelHash = service.modelHash;
+        _uncount(agentId, service);
+        service.modelHash = bytes32(0);
+        service.verdict = BillingVerdict.NONE;
+        service.severity = Severity.DISABLED;
+        service.faultFlags = 0;
+        service.observedFlags = 0;
+        service.epoch = 0;
+        service.validUntilEpoch = 0;
+        service.updatedAt = uint64(block.timestamp);
+        if (previous != BillingVerdict.NONE) {
+            emit BillingServiceStatusChanged(
+                agentId, serviceHash, modelHash, BillingVerdict.NONE, previous, Severity.DISABLED, 0, 0
+            );
+        }
+    }
+
+    function _count(uint256 agentId, BillingServiceStatus storage service) private {
+        BillingVerdict verdict = service.verdict;
+        if (verdict != BillingVerdict.CLEAN && verdict != BillingVerdict.FAULT) return;
+        uint64 validUntil = service.validUntilEpoch;
+        if (validUntil > _lastExpiry[agentId]) _lastExpiry[agentId] = validUntil;
+        ExpiryCounts storage counts = _expiryCounts[agentId][validUntil];
+        if (verdict == BillingVerdict.CLEAN) {
+            counts.clean += 1;
+        } else if (service.severity == Severity.MINOR) {
+            counts.minorFault += 1;
+        } else if (service.severity == Severity.SEVERE) {
+            counts.severeFault += 1;
+        } else if (service.severity == Severity.CRITICAL) {
+            counts.criticalFault += 1;
+        }
+    }
+
+    function _uncount(uint256 agentId, BillingServiceStatus storage service) private {
+        BillingVerdict stored = service.verdict;
+        if (stored == BillingVerdict.CLEAN) {
+            _expiryCounts[agentId][service.validUntilEpoch].clean -= 1;
+        } else if (stored == BillingVerdict.FAULT) {
+            ExpiryCounts storage counts = _expiryCounts[agentId][service.validUntilEpoch];
+            if (service.severity == Severity.MINOR) counts.minorFault -= 1;
+            else if (service.severity == Severity.SEVERE) counts.severeFault -= 1;
+            else if (service.severity == Severity.CRITICAL) counts.criticalFault -= 1;
+        }
+    }
+
+    function _recordEpochFault(uint256 epoch, uint256 agentId, bytes32 serviceHash, Severity severity) private {
+        if (verificationRegistry.claimableAt(epoch)) return;
+        Severity prev = _epochFaultSeverity[epoch][agentId][serviceHash];
+        if (severity <= prev) return;
+        _epochFaultSeverity[epoch][agentId][serviceHash] = severity;
+        EpochFault storage f = _epochFaults[epoch][agentId];
+        bool hadPrior = f.minorCount != 0 || f.severeCount != 0 || f.criticalCount != 0;
+        if (prev == Severity.MINOR) f.minorCount -= 1;
+        else if (prev == Severity.SEVERE) f.severeCount -= 1;
+        if (severity == Severity.MINOR) f.minorCount += 1;
+        else if (severity == Severity.SEVERE) f.severeCount += 1;
+        else f.criticalCount += 1;
+        uint16 cap = _faultCap(f.minorCount, f.severeCount, f.criticalCount);
+        if (!hadPrior || cap < f.sellerCapBps) f.sellerCapBps = cap;
+        emit EpochFaultRecorded(epoch, agentId, serviceHash, severity, f);
+    }
+
+    function _liveFaultEffect(uint32 minor, uint32 severe, uint32 critical) private view returns (Effect memory) {
+        CategoryConfig storage minorCfg = _categories[Severity.MINOR];
+        CategoryConfig storage severeCfg = _categories[Severity.SEVERE];
+        CategoryConfig storage criticalCfg = _categories[Severity.CRITICAL];
+        uint256 penalty = _penalty(
+            minor,
+            minorCfg.penaltyBpsPerFaultSq,
+            severe,
+            severeCfg.penaltyBpsPerFaultSq,
+            critical,
+            criticalCfg.penaltyBpsPerFaultSq
+        );
+        bool setsFault = (minor != 0 && minorCfg.setsFaultFlag) || (severe != 0 && severeCfg.setsFaultFlag)
+            || (critical != 0 && criticalCfg.setsFaultFlag);
+        if (penalty == 0 && !setsFault) return VerificationEffects.neutral();
+        uint16 cap = uint16(BPS - penalty);
+        return setsFault ? VerificationEffects.fault(cap, cap, 0) : Effect(cap, cap, 0, 0, 0);
+    }
+
+    function _faultCap(uint32 minor, uint32 severe, uint32 critical) private view returns (uint16) {
+        uint256 penalty = _penalty(
+            minor,
+            _categories[Severity.MINOR].penaltyBpsPerFaultSq,
+            severe,
+            _categories[Severity.SEVERE].penaltyBpsPerFaultSq,
+            critical,
+            _categories[Severity.CRITICAL].penaltyBpsPerFaultSq
+        );
+        return uint16(BPS - penalty);
+    }
+
+    function _penalty(
+        uint32 minor,
+        uint16 minorBpsPerSq,
+        uint32 severe,
+        uint16 severeBpsPerSq,
+        uint32 critical,
+        uint16 criticalBpsPerSq
+    ) private pure returns (uint256 penalty) {
+        penalty = uint256(minor) * minor * minorBpsPerSq + uint256(severe) * severe * severeBpsPerSq + uint256(critical)
+            * critical * criticalBpsPerSq;
+        if (penalty > BPS) penalty = BPS;
+    }
+
+    function _statusAt(uint256 agentId, uint256 epoch) private view returns (uint32, uint32, uint32, uint32) {
+        uint256 clean;
+        uint256 minor;
+        uint256 severe;
+        uint256 critical;
+        uint256 last = _lastExpiry[agentId];
+        for (uint256 until = epoch + 1; until <= last; ++until) {
+            ExpiryCounts storage counts = _expiryCounts[agentId][until];
+            clean += counts.clean;
+            minor += counts.minorFault;
+            severe += counts.severeFault;
+            critical += counts.criticalFault;
+        }
+        return (_sat32(clean), _sat32(minor), _sat32(severe), _sat32(critical));
+    }
+
+    function _liveVerdict(BillingServiceStatus storage service, uint256 epoch) private view returns (BillingVerdict) {
+        BillingVerdict stored = service.verdict;
+        if (stored == BillingVerdict.NONE || epoch >= service.validUntilEpoch) return BillingVerdict.NONE;
+        return stored;
+    }
+
+    function _setCheckBit(uint8 checkBit, Severity severity) private {
+        _checkSeverity[checkBit] = severity;
+        uint16 mask = uint16(1) << checkBit;
+        if (severity == Severity.DISABLED) enabledChecks &= ~mask;
+        else enabledChecks |= mask;
+        if (severity == Severity.OBSERVE) observeChecks |= mask;
+        else observeChecks &= ~mask;
+    }
+
+    function _reportsOk(uint8 reports) private pure returns (bool) {
+        return reports != 0 && reports <= MAX_REQUIRED_REPORTS;
+    }
+
+    function _spreadBits(uint256 flags) private pure returns (uint256 spread) {
+        for (uint256 b; b < MAX_CHECKS; ++b) {
+            if (flags & (1 << b) != 0) spread |= uint256(1) << (16 * b);
+        }
+    }
+
+    function _sat32(uint256 value) private pure returns (uint32) {
+        return uint32(value > type(uint32).max ? type(uint32).max : value);
     }
 }

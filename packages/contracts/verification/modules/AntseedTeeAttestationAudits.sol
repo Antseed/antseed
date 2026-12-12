@@ -8,34 +8,53 @@ import { AntseedVerificationModuleBase } from "../base/AntseedVerificationModule
 import { VerificationLib } from "../lib/VerificationLib.sol";
 
 /// @notice TEE attestation audits, a bonus-only verification module: auditors check a seller's
-///         attestation off chain and confirm the level it proves for an epoch.
+///         attestation off chain and confirm the level it proves in the current epoch.
 ///
-///         NODE: the seller node runs in a TEE on an approved measured image and signs as the seller.
+///         NODE: the seller node runs in a TEE on a measured image and signs as the seller.
 ///         FULL_STACK: the upstream provider's GPUs are attested as well. NONE revokes: the seller
 ///         turned its TEE off.
 ///
-///         Admission is loose: any auditor that `auditorRegistry.canActAt(epoch, ROLE_TEE_ATTESTATION)`
-///         may report for the current epoch and the one before it, never on an agent owned by itself
-///         or by its payout recipient (`payoutOfAt`, which never moves within an epoch). Per (epoch,
-///         agent, round) each auditor makes one attestation and one revocation, so nobody backs two
-///         levels. An attestation is confirmed once `requiredReports` auditors agree on (level,
-///         image); a revocation once `requiredRevokeReports` report NONE. A confirmed revocation, an
-///         owner clear or any role an auditor loses (`revocationNonce`) starts a new round, so a
-///         revoked auditor's pending reports never complete a quorum and a seller that turns its TEE
-///         back on can be attested again. Within an epoch a confirmed attestation is replaced only by a
-///         higher level, or by an approved image while its own is not approved. Contracts set as
-///         `attestationVerifiers` (on-chain quote verifiers) record directly.
+///         Any auditor that `auditorRegistry.canActAt(currentEpoch, ROLE_TEE_ATTESTATION)` may report,
+///         never on an agent owned by itself or by its payout address. A report names the epoch, round
+///         and owner it observed and reverts when any of them moved on, so a report prepared for one
+///         owner never lands on the next. Reports are deduplicated by payout
+///         address, so several keys of one operator count as one reporter: per (epoch, agent, owner,
+///         round) each reporter makes one attestation and one revocation. An attestation is confirmed
+///         once `quorum` reporters agree on (level, image); a revocation once `quorum` report NONE. A
+///         confirmed revocation, an owner clear, a quorum change or any role an auditor loses
+///         (`revocationNonce`) starts a new round, so pending reports of the old round never complete
+///         a quorum. Within an epoch a confirmed attestation of the same owner is replaced only by a
+///         higher level.
 ///
-///         A confirmed level gives the seller `nodeSellerBonusBps` or `fullStackSellerBonusBps`, and
-///         diversified buyers `nodeBuyerBonusBps` or `fullStackBuyerBonusBps`, for `validityEpochs` from
-///         the audited epoch, only for an approved image while `requireApprovedMeasurement` is on
-///         (reports of an unapproved image are refused then). It never
-///         cuts points or claims and never costs standing. Verifying an attestation costs no inference,
-///         so it earns no auditor credits.
+///         Reports and attestations are bound to the agent's owner when reported: once the agent
+///         changes hands, pending reports no longer count and a confirmed attestation gives nothing,
+///         so the new owner needs its own attestation.
+///
+///         An attestation stays bound to the owner it was confirmed for, so an agent that goes from
+///         `A` to `B` and back to `A` before `validUntilEpoch` gets `A`'s attestation back at once. If
+///         `verificationRegistry.pruneInactive` cleared the active bit while `B` owned it, settlements
+///         skip the module until anyone (e.g. `A`) calls `verificationRegistry.syncActive(slot, agentId)`
+///         to restore the bit.
+///
+///         A confirmed level gives the seller `nodeSellerBonusBps` or `fullStackSellerBonusBps` for
+///         `validityEpochs` from the audited epoch, and buyers nothing. It never cuts points or claims
+///         and never costs standing. Verifying an attestation costs no inference, so it earns no
+///         auditor credits.
+///
+///         Parameter lifetimes: bonuses apply at once to every live attestation; `validityEpochs`
+///         applies to confirmations from then on; a quorum change starts a new round (pending reports
+///         are dropped, live attestations stay). To pause TEE bonuses, disable the slot with
+///         `verificationRegistry.setModuleEnabled(slot, false)`: both bonuses stay positive, so live
+///         attestations keep their active bit and come back at once when the slot is re-enabled.
+///
+///         Auditor registry requirements: `payoutOfAt` is stable within an epoch, and
+///         `revocationNonce()` never decreases.
 contract AntseedTeeAttestationAudits is AntseedVerificationModuleBase {
-    uint256 public constant MAX_EVIDENCE_URI_BYTES = 256;
     uint8 public constant MAX_VALIDITY_EPOCHS = 52;
-    uint8 public constant MAX_REQUIRED_REPORTS = 5;
+    uint8 public constant MAX_QUORUM = 5;
+    /// @notice Bonuses are seller-only, so a seller earns up to `1 + bonus` points per point a buyer
+    ///         earns. Where captive-base audits flag a 90% captive share, keep the slot's seller
+    ///         guardrail at or below 1,000 bps (`1 / 1.10 = 90.90%`).
     uint16 public constant MAX_BONUS_BPS = 5_000;
 
     enum TeeLevel {
@@ -44,76 +63,67 @@ contract AntseedTeeAttestationAudits is AntseedVerificationModuleBase {
         FULL_STACK
     }
 
+    /// @dev One storage slot (31 bytes).
     struct TeeAttestation {
+        address owner;
         TeeLevel level;
-        bytes32 imageDigest;
-        bytes32 evidenceHash;
-        uint64 auditedEpoch;
-        uint64 validUntilEpoch;
+        uint40 auditedEpoch;
+        uint40 validUntilEpoch;
     }
 
     IERC8004Registry public immutable identityRegistry;
     uint32 private immutable _roleTee;
 
+    // Packed with `verificationRegistry` into one slot.
     uint16 public nodeSellerBonusBps = 500;
     uint16 public fullStackSellerBonusBps = 1_000;
-    uint16 public nodeBuyerBonusBps;
-    uint16 public fullStackBuyerBonusBps;
     uint8 public validityEpochs = 2;
-    uint8 public requiredReports = 2;
-    uint8 public requiredRevokeReports = 2;
-    bool public requireApprovedMeasurement;
+    uint8 public quorum = 2;
+    /// @notice Bumped by every quorum change; part of `currentRound`.
+    uint48 public quorumRound;
 
-    mapping(bytes32 imageDigest => bool approved) public approvedMeasurements;
-    mapping(address verifier => bool allowed) public attestationVerifiers;
     /// @notice Bumped by every confirmed revocation and owner clear; reports of older rounds stop counting.
     mapping(uint256 agentId => uint256 round) public revocationRound;
     /// @notice Distinct reporters per report key; see `reportKey`.
     mapping(bytes32 reportKey => uint256 reports) public reportCount;
+    /// @notice Whether a report key reached its quorum. A quorum that changes nothing (the same or a
+    ///         lower level of this epoch and owner) is recorded here too, but emits no
+    ///         `TeeAttestationConfirmed`, which marks only applied live-state updates.
     mapping(bytes32 reportKey => bool confirmed) public confirmed;
-    // Per position key (epoch, agent, round, revoke): whether an auditor has reported.
-    mapping(bytes32 positionKey => mapping(address auditor => bool reported)) private _reportedBy;
-
-    mapping(uint256 epoch => mapping(uint256 agentId => TeeAttestation attestation)) private _attestations;
+    // Per position (epoch, agent, owner, round, revoke): whether a reporter (payout address) has reported.
+    mapping(bytes32 position => mapping(address reporter => bool reported)) private _reportedBy;
     mapping(uint256 agentId => TeeAttestation attestation) private _latest;
 
-    event BonusParamsSet(
-        uint16 nodeSellerBonusBps,
-        uint16 fullStackSellerBonusBps,
-        uint16 nodeBuyerBonusBps,
-        uint16 fullStackBuyerBonusBps
-    );
-    event ValidityEpochsSet(uint8 validityEpochs);
-    event RequiredReportsSet(uint8 requiredReports, uint8 requiredRevokeReports);
-    event RequireApprovedMeasurementSet(bool required);
-    event ApprovedMeasurementSet(bytes32 indexed imageDigest, bool approved);
-    event AttestationVerifierSet(address indexed verifier, bool allowed);
+    event ParamsSet(uint16 nodeSellerBonusBps, uint16 fullStackSellerBonusBps, uint8 validityEpochs, uint8 quorum);
     event TeeAttestationSubmitted(
         uint256 indexed epoch,
         uint256 indexed agentId,
         address indexed auditor,
+        address reporter,
+        uint256 round,
         TeeLevel level,
         bytes32 imageDigest,
         bytes32 evidenceHash,
-        string evidenceUri,
         uint256 reports
     );
+    /// @notice A confirmed attestation that changed the live state.
     event TeeAttestationConfirmed(
         uint256 indexed epoch,
         uint256 indexed agentId,
+        address indexed owner,
         TeeLevel level,
         bytes32 imageDigest,
-        uint64 validUntilEpoch,
+        uint40 validUntilEpoch,
         bytes32 evidenceHash
     );
     event TeeAttestationRevoked(uint256 indexed epoch, uint256 indexed agentId, bytes32 evidenceHash);
-    event TeeAttestationCleared(uint256 indexed agentId, uint256 round);
+    event TeeAttestationCleared(uint256 indexed agentId, uint256 revocationRound);
 
-    error EpochClosed();
     error NotAuditor();
-    error NotVerifier();
     error AlreadyReported();
-    error MeasurementNotApproved();
+    error StaleEpoch();
+    error StaleRound();
+    error StaleOwner();
 
     constructor(
         address auditorRegistry_,
@@ -130,67 +140,30 @@ contract AntseedTeeAttestationAudits is AntseedVerificationModuleBase {
     //                        ADMIN
     // ═══════════════════════════════════════════════════════════════════
 
-    /// @notice Per side, NODE gives at most what FULL_STACK gives, and FULL_STACK at most 5,000 bps.
-    function setBonusParams(
+    /// @notice Both bonuses are positive, NODE gives at most what FULL_STACK gives, and FULL_STACK at
+    ///         most `MAX_BONUS_BPS`. Bonuses apply at once to live attestations, `validityEpochs_` to
+    ///         later confirmations, and a new `quorum_` starts a new round.
+    function setParams(
         uint16 nodeSellerBonusBps_,
         uint16 fullStackSellerBonusBps_,
-        uint16 nodeBuyerBonusBps_,
-        uint16 fullStackBuyerBonusBps_
+        uint8 validityEpochs_,
+        uint8 quorum_
     ) external onlyOwner {
         if (
-            nodeSellerBonusBps_ > fullStackSellerBonusBps_ || fullStackSellerBonusBps_ > MAX_BONUS_BPS
-                || nodeBuyerBonusBps_ > fullStackBuyerBonusBps_ || fullStackBuyerBonusBps_ > MAX_BONUS_BPS
+            nodeSellerBonusBps_ == 0 || nodeSellerBonusBps_ > fullStackSellerBonusBps_
+                || fullStackSellerBonusBps_ > MAX_BONUS_BPS || validityEpochs_ == 0
+                || validityEpochs_ > MAX_VALIDITY_EPOCHS || quorum_ == 0 || quorum_ > MAX_QUORUM
         ) revert InvalidValue();
+        if (quorum_ != quorum) quorumRound += 1;
         nodeSellerBonusBps = nodeSellerBonusBps_;
         fullStackSellerBonusBps = fullStackSellerBonusBps_;
-        nodeBuyerBonusBps = nodeBuyerBonusBps_;
-        fullStackBuyerBonusBps = fullStackBuyerBonusBps_;
-        emit BonusParamsSet(nodeSellerBonusBps_, fullStackSellerBonusBps_, nodeBuyerBonusBps_, fullStackBuyerBonusBps_);
+        validityEpochs = validityEpochs_;
+        quorum = quorum_;
+        emit ParamsSet(nodeSellerBonusBps_, fullStackSellerBonusBps_, validityEpochs_, quorum_);
     }
 
-    /// @notice At least 2, so an attestation confirmed in the grace epoch is still live when it lands.
-    function setValidityEpochs(uint8 epochs) external onlyOwner {
-        if (epochs < 2 || epochs > MAX_VALIDITY_EPOCHS) revert InvalidValue();
-        validityEpochs = epochs;
-        emit ValidityEpochsSet(epochs);
-    }
-
-    function setRequiredReports(uint8 requiredReports_, uint8 requiredRevokeReports_) external onlyOwner {
-        if (
-            requiredReports_ == 0 || requiredReports_ > MAX_REQUIRED_REPORTS || requiredRevokeReports_ == 0
-                || requiredRevokeReports_ > MAX_REQUIRED_REPORTS
-        ) revert InvalidValue();
-        requiredReports = requiredReports_;
-        requiredRevokeReports = requiredRevokeReports_;
-        emit RequiredReportsSet(requiredReports_, requiredRevokeReports_);
-    }
-
-    function setRequireApprovedMeasurement(bool required) external onlyOwner {
-        requireApprovedMeasurement = required;
-        emit RequireApprovedMeasurementSet(required);
-    }
-
-    function setApprovedMeasurements(bytes32[] calldata imageDigests, bool approved) external onlyOwner {
-        uint256 count = imageDigests.length;
-        for (uint256 i; i < count; ++i) {
-            bytes32 imageDigest = imageDigests[i];
-            if (imageDigest == bytes32(0)) revert InvalidValue();
-            approvedMeasurements[imageDigest] = approved;
-            emit ApprovedMeasurementSet(imageDigest, approved);
-        }
-    }
-
-    /// @notice Allows an on-chain quote verifier to record attestations without a quorum.
-    function setAttestationVerifier(address verifier, bool allowed) external onlyOwner {
-        if (verifier == address(0) || (allowed && verifier.code.length == 0)) revert InvalidAddress();
-        attestationVerifiers[verifier] = allowed;
-        emit AttestationVerifierSet(verifier, allowed);
-    }
-
-    /// @notice Drops `agentId`'s live attestation, and its epoch record, and starts a new report round.
+    /// @notice Drops `agentId`'s live attestation and starts a new report round.
     function clearAttestation(uint256 agentId) external onlyOwner {
-        TeeAttestation storage latest = _latest[agentId];
-        if (latest.level != TeeLevel.NONE) delete _attestations[latest.auditedEpoch][agentId];
         delete _latest[agentId];
         uint256 round = ++revocationRound[agentId];
         emit TeeAttestationCleared(agentId, round);
@@ -200,48 +173,65 @@ contract AntseedTeeAttestationAudits is AntseedVerificationModuleBase {
     //                        REPORTS
     // ═══════════════════════════════════════════════════════════════════
 
-    /// @notice Reports the TEE level `agentId` proved in `epoch`; NONE (with no image) reports that it
-    ///         no longer runs in a TEE.
+    /// @notice Reports the TEE level `agentId` proves in the current epoch; NONE (with no image)
+    ///         reports that it no longer runs in a TEE. Reverts unless `expectedEpoch`,
+    ///         `expectedRound` and `expectedOwner` are `currentEpoch()`, `currentRound(agentId)` and
+    ///         the agent's owner now.
     function submitTeeAttestation(
-        uint256 epoch,
+        uint256 expectedEpoch,
+        uint256 expectedRound,
         uint256 agentId,
-        TeeLevel level,
-        bytes32 imageDigest,
-        bytes32 evidenceHash,
-        string calldata evidenceUri
-    ) external {
-        _checkReport(epoch, agentId, level, imageDigest, evidenceHash);
-        VerificationLib.validateUri(evidenceUri, MAX_EVIDENCE_URI_BYTES);
-        if (!auditorRegistry.canActAt(msg.sender, epoch, _roleTee)) revert NotAuditor();
-        address payout = auditorRegistry.payoutOfAt(msg.sender, epoch);
-        VerificationLib.checkNotSelfAudit(identityRegistry, agentId, msg.sender, payout);
-
-        uint256 round = currentRoundAt(epoch, agentId);
-        bytes32 position = keccak256(abi.encode(epoch, agentId, round, level == TeeLevel.NONE));
-        if (_reportedBy[position][msg.sender]) revert AlreadyReported();
-        _reportedBy[position][msg.sender] = true;
-
-        bytes32 key = reportKey(epoch, agentId, level, imageDigest, round);
-        uint256 reports = ++reportCount[key];
-        emit TeeAttestationSubmitted(epoch, agentId, msg.sender, level, imageDigest, evidenceHash, evidenceUri, reports);
-        uint256 required = level == TeeLevel.NONE ? requiredRevokeReports : requiredReports;
-        if (reports < required || confirmed[key]) return;
-        confirmed[key] = true;
-        _apply(epoch, agentId, level, imageDigest, evidenceHash);
-    }
-
-    /// @notice Records a level an approved on-chain verifier checked itself; NONE revokes.
-    function recordVerifiedAttestation(
-        uint256 epoch,
-        uint256 agentId,
+        address expectedOwner,
         TeeLevel level,
         bytes32 imageDigest,
         bytes32 evidenceHash
     ) external {
-        if (!attestationVerifiers[msg.sender]) revert NotVerifier();
-        _checkReport(epoch, agentId, level, imageDigest, evidenceHash);
-        VerificationLib.checkNotSelfAudit(identityRegistry, agentId, msg.sender, address(0));
-        _apply(epoch, agentId, level, imageDigest, evidenceHash);
+        if (agentId == 0) revert VerificationLib.UnknownAgent();
+        if (evidenceHash == bytes32(0)) revert InvalidValue();
+        if ((level == TeeLevel.NONE) != (imageDigest == bytes32(0))) revert InvalidValue();
+
+        uint256 epoch = currentEpoch();
+        if (expectedEpoch != epoch) revert StaleEpoch();
+        if (!auditorRegistry.canActAt(msg.sender, epoch, _roleTee)) revert NotAuditor();
+        address reporter = auditorRegistry.payoutOfAt(msg.sender, epoch);
+        (bool known, address owner) = VerificationLib.agentOwner(identityRegistry, agentId);
+        if (!known) revert VerificationLib.UnknownAgent();
+        if (owner != expectedOwner) revert StaleOwner();
+        if (owner == msg.sender || owner == reporter) revert VerificationLib.SelfAudit();
+
+        uint256 round = currentRound(agentId);
+        if (expectedRound != round) revert StaleRound();
+        bytes32 position = _position(epoch, agentId, owner, round, level == TeeLevel.NONE);
+        if (_reportedBy[position][reporter]) revert AlreadyReported();
+        _reportedBy[position][reporter] = true;
+
+        bytes32 key = reportKey(epoch, agentId, owner, level, imageDigest, round);
+        uint256 reports = ++reportCount[key];
+        emit TeeAttestationSubmitted(
+            epoch, agentId, msg.sender, reporter, round, level, imageDigest, evidenceHash, reports
+        );
+        if (reports < quorum || confirmed[key]) return;
+        confirmed[key] = true;
+
+        if (level == TeeLevel.NONE) {
+            delete _latest[agentId];
+            revocationRound[agentId] += 1;
+            emit TeeAttestationRevoked(epoch, agentId, evidenceHash);
+            return;
+        }
+
+        TeeAttestation memory latest = _latest[agentId];
+        // A confirmation that changes nothing (the same or a lower level of this epoch and owner) is
+        // silent. An attestation of a previous owner never blocks the current one.
+        if (
+            latest.level != TeeLevel.NONE && latest.owner == owner && epoch <= latest.auditedEpoch
+                && level <= latest.level
+        ) return;
+        uint256 validUntil = epoch + validityEpochs;
+        if (validUntil > type(uint40).max) revert InvalidValue();
+        _latest[agentId] = TeeAttestation(owner, level, uint40(epoch), uint40(validUntil));
+        verificationRegistry.markActive(agentId);
+        emit TeeAttestationConfirmed(epoch, agentId, owner, level, imageDigest, uint40(validUntil), evidenceHash);
     }
 
     // ═══════════════════════════════════════════════════════════════════
@@ -250,107 +240,63 @@ contract AntseedTeeAttestationAudits is AntseedVerificationModuleBase {
 
     /// @inheritdoc IVerificationModule
     function liveEffect(uint256 agentId) external view override returns (Effect memory) {
-        TeeAttestation storage latest = _latest[agentId];
-        if (!_isLive(latest)) return VerificationEffects.neutral();
-        if (latest.level == TeeLevel.FULL_STACK) {
-            return VerificationEffects.bonus(fullStackSellerBonusBps, fullStackBuyerBonusBps);
-        }
-        return VerificationEffects.bonus(nodeSellerBonusBps, nodeBuyerBonusBps);
+        TeeAttestation memory latest = _latest[agentId];
+        if (!_isLive(agentId, latest)) return VerificationEffects.neutral();
+        return VerificationEffects.bonus(
+            latest.level == TeeLevel.FULL_STACK ? fullStackSellerBonusBps : nodeSellerBonusBps, 0
+        );
     }
 
     // ═══════════════════════════════════════════════════════════════════
     //                        VIEWS
     // ═══════════════════════════════════════════════════════════════════
 
-    function reportKey(uint256 epoch, uint256 agentId, TeeLevel level, bytes32 imageDigest, uint256 round)
-        public
-        pure
-        returns (bytes32)
-    {
-        return keccak256(abi.encode(epoch, agentId, level, imageDigest, round));
+    function reportKey(
+        uint256 epoch,
+        uint256 agentId,
+        address owner,
+        TeeLevel level,
+        bytes32 imageDigest,
+        uint256 round
+    ) public pure returns (bytes32) {
+        return keccak256(abi.encode(epoch, agentId, owner, level, imageDigest, round));
     }
 
-    /// @notice The report round of `agentId` now: its revocations and clears plus the current
-    ///         roster's revocation nonce.
+    /// @notice The report round of `agentId` now: its revocations and clears, the quorum changes and
+    ///         the roster's revocation nonce.
     function currentRound(uint256 agentId) public view returns (uint256) {
-        return revocationRound[agentId] + auditorRegistry.revocationNonce();
+        return revocationRound[agentId] + quorumRound + auditorRegistry.revocationNonce();
     }
 
-    /// @notice The report round of reports about `epoch`: the revocation nonce comes from that
-    ///         epoch's roster, so a grace report keeps the roster it was audited under.
-    function currentRoundAt(uint256 epoch, uint256 agentId) public view returns (uint256) {
-        return revocationRound[agentId] + auditorRegistry.revocationNonceAt(epoch);
+    /// @notice Whether `reporter` (a payout address) already reported on `agentId` in the current
+    ///         epoch, under its current owner and round; false for an unknown agent.
+    function hasReported(uint256 agentId, bool revoke, address reporter) external view returns (bool) {
+        (bool known, address owner) = VerificationLib.agentOwner(identityRegistry, agentId);
+        if (!known) return false;
+        return _reportedBy[_position(currentEpoch(), agentId, owner, currentRound(agentId), revoke)][reporter];
     }
 
-    /// @notice Whether `auditor` already reported in this position.
-    function hasReported(uint256 epoch, uint256 agentId, bool revoke, address auditor) external view returns (bool) {
-        return _reportedBy[keccak256(abi.encode(epoch, agentId, currentRoundAt(epoch, agentId), revoke))][auditor];
-    }
-
+    /// @notice The stored attestation, live or not; see `isTeeVerified`.
     function latestAttestation(uint256 agentId) external view returns (TeeAttestation memory) {
         return _latest[agentId];
     }
 
-    function attestationAt(uint256 epoch, uint256 agentId) external view returns (TeeAttestation memory) {
-        return _attestations[epoch][agentId];
-    }
-
+    /// @notice Whether `agentId` has an unexpired attestation confirmed under its current owner.
     function isTeeVerified(uint256 agentId) external view returns (bool) {
-        return _isLive(_latest[agentId]);
+        return _isLive(agentId, _latest[agentId]);
     }
 
-    // ═══════════════════════════════════════════════════════════════════
-    //                        INTERNAL
-    // ═══════════════════════════════════════════════════════════════════
+    function _isLive(uint256 agentId, TeeAttestation memory latest) private view returns (bool) {
+        if (latest.level == TeeLevel.NONE || currentEpoch() >= latest.validUntilEpoch) return false;
+        (bool known, address owner) = VerificationLib.agentOwner(identityRegistry, agentId);
+        return known && owner == latest.owner;
+    }
 
-    function _checkReport(uint256 epoch, uint256 agentId, TeeLevel level, bytes32 imageDigest, bytes32 evidenceHash)
+    function _position(uint256 epoch, uint256 agentId, address owner, uint256 round, bool revoke)
         private
-        view
+        pure
+        returns (bytes32)
     {
-        if (!verificationRegistry.isAuditWindowOpen(epoch)) revert EpochClosed();
-        if (agentId == 0) revert VerificationLib.UnknownAgent();
-        if (evidenceHash == bytes32(0)) revert InvalidValue();
-        if ((level == TeeLevel.NONE) != (imageDigest == bytes32(0))) revert InvalidValue();
-        if (level != TeeLevel.NONE && !_measurementOk(imageDigest)) revert MeasurementNotApproved();
-    }
-
-    function _apply(uint256 epoch, uint256 agentId, TeeLevel level, bytes32 imageDigest, bytes32 evidenceHash) private {
-        TeeAttestation storage latest = _latest[agentId];
-        if (level == TeeLevel.NONE) {
-            TeeAttestation memory revoked = TeeAttestation(TeeLevel.NONE, bytes32(0), evidenceHash, uint64(epoch), 0);
-            _attestations[epoch][agentId] = revoked;
-            // A late revocation of an earlier epoch never touches a newer attestation or its round.
-            if (epoch >= latest.auditedEpoch) {
-                revocationRound[agentId] += 1;
-                _latest[agentId] = revoked;
-            }
-            emit TeeAttestationRevoked(epoch, agentId, evidenceHash);
-            return;
-        }
-        uint64 validUntil = uint64(epoch + validityEpochs);
-        TeeAttestation memory attestation = TeeAttestation(level, imageDigest, evidenceHash, uint64(epoch), validUntil);
-        bool epochUpdated = _replaces(_attestations[epoch][agentId], level);
-        if (epochUpdated) _attestations[epoch][agentId] = attestation;
-        bool latestUpdated = epoch > latest.auditedEpoch || (epoch == latest.auditedEpoch && _replaces(latest, level));
-        if (latestUpdated) _latest[agentId] = attestation;
-        // A confirmation that changes nothing (a lower level of an epoch already recorded) is silent.
-        if (!epochUpdated && !latestUpdated) return;
-        if (latestUpdated) verificationRegistry.markActive(agentId);
-        emit TeeAttestationConfirmed(epoch, agentId, level, imageDigest, validUntil, evidenceHash);
-    }
-
-    /// @dev Within one epoch: a higher level, or anything over an empty or no-longer-approved one.
-    function _replaces(TeeAttestation storage current, TeeLevel level) private view returns (bool) {
-        TeeLevel currentLevel = current.level;
-        return currentLevel == TeeLevel.NONE || level > currentLevel || !_measurementOk(current.imageDigest);
-    }
-
-    function _measurementOk(bytes32 imageDigest) private view returns (bool) {
-        return !requireApprovedMeasurement || approvedMeasurements[imageDigest];
-    }
-
-    function _isLive(TeeAttestation storage attestation) private view returns (bool) {
-        return attestation.level != TeeLevel.NONE && currentEpoch() < attestation.validUntilEpoch
-            && _measurementOk(attestation.imageDigest);
+        return keccak256(abi.encode(epoch, agentId, owner, round, revoke));
     }
 }
