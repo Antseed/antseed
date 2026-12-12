@@ -938,6 +938,18 @@ test('classifier parity: SseStreamTracker and isEarlyFailedSseResponse agree acr
       body: JSON.stringify({ id: 'resp_1', output: [] }),
       expectedEarlyFail: false,
     },
+    {
+      name: 'Responses response.created -> response.metadata -> response.failed stays early-failed',
+      contentType: SSE_TYPE,
+      body: 'event: response.created\ndata: {"type":"response.created","response":{"status":"in_progress","output":[]}}\n\nevent: response.metadata\ndata: {"type":"response.metadata","headers":{"openai-model":"example-model"}}\n\nevent: response.failed\ndata: {"type":"response.failed","response":{"status":"failed","error":{"code":"server_is_overloaded"}}}\n\n',
+      expectedEarlyFail: true,
+    },
+    {
+      name: 'Anthropic message_start -> empty compaction shell -> event: error stays early-failed',
+      contentType: SSE_TYPE,
+      body: 'event: message_start\ndata: {"type":"message_start","message":{"id":"msg_1","type":"message","role":"assistant","content":[]}}\n\nevent: content_block_start\ndata: {"type":"content_block_start","index":0,"content_block":{"type":"compaction","content":null,"encrypted_content":null}}\n\nevent: error\ndata: {"type":"error","error":{"type":"overloaded_error","message":"Overloaded"}}\n\n',
+      expectedEarlyFail: true,
+    },
   ]
 
   for (const fx of fixtures) {

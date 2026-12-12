@@ -213,4 +213,53 @@ describe('pre-content SSE classifier (shared across proxy, buyer-core, and selle
     expect(multiByteInspector.isDecided).toBe(true);
     expect(multiByteInspector.finish()).toBe(false);
   });
+
+  it('classifies Responses metadata events, request-caused policy/audio/access-program codes, and Anthropic compaction shells', () => {
+    // Responses non-content metadata events stay 'opening' (both by data.type and by SSE event name)
+    expect(classifyPreContentEvent({ type: 'response.metadata', metadata: { type: 'safety_buffering' } })).toBe('opening');
+    expect(classifyPreContentEvent({ type: 'codex.response.metadata', headers: { 'openai-model': 'example-model' } })).toBe('opening');
+    expect(classifyPreContentEvent({ type: 'responsesapi.websocket_timing', timing_ms: 12 })).toBe('opening');
+    expect(classifyPreContentEvent({ headers: { 'openai-model': 'example-model' } }, 'codex.response.metadata')).toBe('opening');
+    expect(classifyPreContentEvent({ timing_ms: 12 }, 'responsesapi.websocket_timing')).toBe('opening');
+
+    // response.created -> response.metadata -> response.failed(server_is_overloaded) is early-failed
+    const metadataThenFailed = enc.encode(
+      'event: response.created\ndata: {"type":"response.created","response":{"status":"in_progress","output":[]}}\n\n'
+      + 'event: response.metadata\ndata: {"type":"response.metadata","headers":{"openai-model":"example-model"}}\n\n'
+      + 'event: response.failed\ndata: {"type":"response.failed","response":{"status":"failed","error":{"code":"server_is_overloaded","message":"At capacity"}}}\n\n',
+    );
+    expect(isEarlyFailedSseResponse({ statusCode: 200, headers: { 'content-type': 'text/event-stream' }, body: metadataThenFailed })).toBe(true);
+
+    // Non-retryable policy, audio, and access-program error codes are requestCaused: true even without error.type
+    for (const code of [
+      'cyber_policy',
+      'bio_policy',
+      'misalignment_policy_violation',
+      'audio_too_large',
+      'audio_too_short',
+      'invalid_audio',
+      'invalid_audio_data',
+      'invalid_audio_format',
+      'missing_audio_sample_rate',
+      'invalid_access_program',
+      'unsupported_access_program',
+    ]) {
+      const details = extractStreamErrorDetails({
+        type: 'response.failed',
+        response: { status: 'failed', error: { code, message: `Rejected: ${code}` } },
+      }, 'response.failed');
+      expect(details?.code).toBe(code);
+      expect(details?.requestCaused).toBe(true);
+    }
+
+    // Anthropic compaction empty shells stay 'opening'; non-empty compaction commits as 'content'
+    expect(classifyPreContentEvent({ type: 'content_block_start', content_block: { type: 'compaction', content: null, encrypted_content: null } })).toBe('opening');
+    expect(classifyPreContentEvent({ type: 'content_block_start', content_block: { type: 'compaction', content: '', encrypted_content: '' } })).toBe('opening');
+    expect(classifyPreContentEvent({ type: 'content_block_start', content_block: { type: 'compaction', content: 'summary' } })).toBe('content');
+    expect(classifyPreContentEvent({ type: 'content_block_start', content_block: { type: 'compaction', encrypted_content: 'enc_blob' } })).toBe('content');
+    expect(classifyPreContentEvent({ type: 'content_block_delta', delta: { type: 'compaction_delta', content: null, encrypted_content: null } })).toBe('opening');
+    expect(classifyPreContentEvent({ type: 'content_block_delta', delta: { type: 'compaction_delta', content: '' } })).toBe('opening');
+    expect(classifyPreContentEvent({ type: 'content_block_delta', delta: { type: 'compaction_delta', content: 'chunk' } })).toBe('content');
+    expect(classifyPreContentEvent({ type: 'content_block_delta', delta: { type: 'compaction_delta', encrypted_content: 'enc_chunk' } })).toBe('content');
+  });
 });

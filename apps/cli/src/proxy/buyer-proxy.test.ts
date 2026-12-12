@@ -10610,4 +10610,25 @@ test('regression: unclosed SSE content, line-delimited content->error, request-c
     assert.doesNotMatch(res.body, /response\.failed/)
     assert.deepEqual(attempts, [cheap.peerId, pricier.peerId])
   }
+
+  // 5. Responses metadata event (response.created -> response.metadata -> response.failed) holds headers and fails over cleanly
+  {
+    const clock = makeTestClock()
+    const cheap = makeResp('m', 1, 2)
+    const pricier = makeResp('n', 1, 2.4)
+    const proxy = makeBuyerProxyWithPeers([cheap, pricier], [cheap, pricier], permissiveRouter(), clock.now, priceAndTrustPreferences)
+    const attempts: string[] = []
+    ;(proxy as any)._node.sendRequestStream = streamingSellers(attempts, (peer) => peer.peerId === cheap.peerId
+      ? 'event: response.created\ndata: {"type":"response.created","response":{"status":"in_progress","output":[]}}\n\n'
+        + 'event: response.metadata\ndata: {"type":"response.metadata","headers":{"openai-model":"gpt-5"}}\n\n'
+        + 'event: response.failed\ndata: {"type":"response.failed","response":{"status":"failed","error":{"code":"server_is_overloaded","message":"At capacity"}}}\n\n'
+      : 'event: response.created\ndata: {"type":"response.created","response":{"status":"in_progress","output":[]}}\n\n'
+        + 'event: response.output_text.delta\ndata: {"type":"response.output_text.delta","delta":"recovered after metadata"}\n\n'
+        + 'event: response.completed\ndata: {"type":"response.completed","response":{"status":"completed","output":[{"type":"message","content":[{"type":"output_text","text":"recovered after metadata"}]}]}}\n\n')
+    const res = await invokeProxy(proxy, streamedResponsesRequest())
+    assert.equal(res.statusCode, 200)
+    assert.match(res.body, /recovered after metadata/)
+    assert.doesNotMatch(res.body, /response\.failed/)
+    assert.deepEqual(attempts, [cheap.peerId, pricier.peerId])
+  }
 })

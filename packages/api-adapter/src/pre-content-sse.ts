@@ -130,6 +130,23 @@ const REQUEST_CAUSED_ERROR_CODES = new Set([
   'invalid_image_format',
   'image_parse_error',
   'validation_error',
+  'cyber_policy',
+  'bio_policy',
+  'misalignment_policy_violation',
+  'audio_too_large',
+  'audio_too_short',
+  'invalid_audio',
+  'invalid_audio_data',
+  'invalid_audio_format',
+  'missing_audio_sample_rate',
+  'invalid_access_program',
+  'unsupported_access_program',
+]);
+
+const OPENING_METADATA_EVENT_TYPES = new Set([
+  'response.metadata',
+  'codex.response.metadata',
+  'responsesapi.websocket_timing',
 ]);
 
 const REQUEST_CAUSED_ERROR_TYPES = new Set([
@@ -212,6 +229,7 @@ function anthropicBlockHasPreContent(block: Json): boolean {
   ) return true;
   if (type === 'text') return hasNonEmptyString(block['text']);
   if (type === 'thinking') return hasNonEmptyString(block['thinking']) || hasNonEmptyString(block['signature']);
+  if (type === 'compaction') return hasNonEmptyValue(block['content']) || hasNonEmptyValue(block['encrypted_content']);
   // Fail open on unfamiliar content block types.
   return typeof type === 'string' && type.length > 0;
 }
@@ -223,6 +241,7 @@ function anthropicDeltaHasPreContent(delta: Json): boolean {
   if (type === 'input_json_delta') return hasNonEmptyString(delta['partial_json']);
   if (type === 'signature_delta') return hasNonEmptyString(delta['signature']);
   if (type === 'citations_delta') return asObject(delta['citation']) !== null;
+  if (type === 'compaction_delta') return hasNonEmptyValue(delta['content']) || hasNonEmptyValue(delta['encrypted_content']);
   // Fail open on unfamiliar delta types that carry data.
   return hasNonEmptyValue(delta);
 }
@@ -275,7 +294,11 @@ export function classifyPreContentEvent(event: Json, eventName = ''): PreContent
   const rawType = event['type'];
   const type = typeof rawType === 'string'
     ? rawType
-    : (eventName.startsWith('response.') || ANTHROPIC_STREAM_EVENT_TYPES.has(eventName) ? eventName : undefined);
+    : (eventName.startsWith('response.') || ANTHROPIC_STREAM_EVENT_TYPES.has(eventName) || OPENING_METADATA_EVENT_TYPES.has(eventName) ? eventName : undefined);
+
+  if (typeof type === 'string' && OPENING_METADATA_EVENT_TYPES.has(type)) {
+    return 'opening';
+  }
 
   // OpenAI Responses
   if (typeof type === 'string' && type.startsWith('response.')) {
