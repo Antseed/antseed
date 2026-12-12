@@ -1,6 +1,6 @@
 {
   "name": "@antseed/node",
-  "version": "0.2.204",
+  "version": "0.2.205",
   "description": "Protocol SDK for Antseed, the open intelligence network",
   "type": "module",
   "files": [

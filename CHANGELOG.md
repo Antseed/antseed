@@ -6,13 +6,49 @@ This project uses selective package publishing. Each release entry lists the pub
 
 ## Unreleased
 
+## 2026-12-12 — CLI 0.1.280, Node 0.2.205, Desktop 0.2.112
+
+### Packages
+
+- `@antseed/api-adapter@0.1.76`
+- `@antseed/buyer-core@0.1.66`
+- `@antseed/node@0.2.205`
+- `@antseed/provider-core@0.2.76`
+- `@antseed/web-sdk@0.1.60`
+- `@antseed/provider-alibaba-video@0.1.25`
+- `@antseed/provider-anthropic@0.1.70`
+- `@antseed/provider-claude-code@0.1.70`
+- `@antseed/provider-claude-oauth@0.1.76`
+- `@antseed/provider-colony-pool@0.1.3`
+- `@antseed/provider-fal-image@0.1.21`
+- `@antseed/provider-fal-video@0.1.37`
+- `@antseed/provider-free-model-router@0.1.1`
+- `@antseed/provider-irp-router@0.1.1`
+- `@antseed/provider-local-llm@0.1.70`
+- `@antseed/provider-openai@0.2.69`
+- `@antseed/provider-openai-responses@0.1.65`
+- `@antseed/provider-runware-image@0.1.7`
+- `@antseed/provider-runware-video@0.1.6`
+- `@antseed/provider-typesafe@0.1.22`
+- `@antseed/provider-venice-video@0.1.38`
+- `@antseed/cli@0.1.280`
+- `@antseed/payments@0.1.132`
+- `@antseed/ants@0.1.91`
+
+### Desktop
+
+- `@antseed/desktop@0.2.112`
+
 ### Changed
 
+- Website: llms.txt now links the five Local AI docs pages (overview, Earn with your Mac, other machines, run a colony pool, privacy) and states Colony's phase 1 status from the 12 Dec post: a testing round, with the earning colony on a private test chain. Before, agents reading llms.txt found no Local AI page and only a waitlist line, which left room to answer that Macs already earn on the public network.
+- Website: the /providers page description (the line Google and AI answers show) now opens with "Sell AI inference on Antseed", the words people use for this job. The rest of the sentence is unchanged.
 - Website: the /apps page description now says what the page is for search engines and AI answers: "Antseed Gateway is an OpenAI-compatible API gateway", with fallback across providers and one console for keys and budgets. It previously opened on lower cost and never used the phrase people search for.
 
 ### Fixed
 
 - Desktop: Home's savings now include requests sent straight to the local buyer or made before the gateway was set up, including free requests with a retail price. Requests through the gateway still count once, even when a model is no longer advertised. **Requests** and **Spent, all time** keep updating while savings are calculated. A remote gateway still shows savings for the desktop's key only.
+- Antseed Colony: a request to the Mac's local endpoint that is refused because no model is loaded yet no longer counts as the owner using the model. Before, it withdrew the Mac from the pool for the 60-second idle delay, so a model that finished loading meanwhile was not offered to the pool until the delay ran out.
 - Antseed Colony: switching to another model no longer announces the new model while the previous one is still loaded. A reconnect in between offered the new service with the old checkpoint's attestation, which the pool refused, so the Mac kept rejoining without serving; it now offers nothing until the new model loads.
 - Website: the home FAQ answer to "Isn't this just like P2P file sharing?" no longer says the network has "no markup", which contradicted the 4% protocol fee shown on the same page. It now says buyers pay the provider's own price and the protocol fee today is 4%, taken out of the provider's payout.
 - Desktop Studio: the project chat shows the agent at work on the ant above the message box, instead of a second, small walking ant under the messages. The ant keeps its thinking face until the request ends, shows the request's current step beside it, and looks happy only when a reply has finished. The main chat keeps its walking ant.
