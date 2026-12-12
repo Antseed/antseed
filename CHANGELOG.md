@@ -47,6 +47,7 @@ This project uses selective package publishing. Each release entry lists the pub
 
 ### Fixed
 
+- Antseed Colony: a request to the Mac's local endpoint that is refused because no model is loaded yet no longer counts as the owner using the model. Before, it withdrew the Mac from the pool for the 60-second idle delay, so a model that finished loading meanwhile was not offered to the pool until the delay ran out.
 - Antseed Colony: switching to another model no longer announces the new model while the previous one is still loaded. A reconnect in between offered the new service with the old checkpoint's attestation, which the pool refused, so the Mac kept rejoining without serving; it now offers nothing until the new model loads.
 - Website: the home FAQ answer to "Isn't this just like P2P file sharing?" no longer says the network has "no markup", which contradicted the 4% protocol fee shown on the same page. It now says buyers pay the provider's own price and the protocol fee today is 4%, taken out of the provider's payout.
 - Desktop Studio: the project chat shows the agent at work on the ant above the message box, instead of a second, small walking ant under the messages. The ant keeps its thinking face until the request ends, shows the request's current step beside it, and looks happy only when a reply has finished. The main chat keeps its walking ant.
