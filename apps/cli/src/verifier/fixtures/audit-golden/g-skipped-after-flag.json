@@ -85,7 +85,9 @@
   "tokenizerPrecheck": {"rule":"tokenizer-precheck-v1","outcome":"mismatch","sellerTokens":[165,169,162],"modelTokens":[103,106,101]},
   "inactive": [
    {"check":"output-cap","cause":"rule","reason":"the cap check is recorded only for now: the audit rules do not count it toward the verdict"},
-   {"check":"flips","cause":"rule","reason":"the randomness check is recorded only for now: the audit rules do not count it toward the verdict"}
+   {"check":"flips","cause":"rule","reason":"the randomness check is recorded only for now: the audit rules do not count it toward the verdict"},
+   {"check":"input-overhead","cause":"run","reason":"the input overhead check does not run for this model in this run"},
+   {"check":"billing","cause":"run","reason":"the billing check does not run for this model in this run"}
   ]
  },
  "evidence": {
@@ -94,6 +96,10 @@
   "evidenceLevel": "proxy-observation-with-verified-response-auth-no-payment-evidence",
   "exchanges": [{"record":"exchange-0a804d9dac5fd6c3"}],
   "kind": "antseed-buyer-proxy-kbf-audit",
+  "noRecord": [
+   {"reason":"the input overhead check does not run for this model in this run","slot":"inputOverhead"},
+   {"reason":"the billing check does not run for this model in this run","slot":"billing"}
+  ],
   "reference": {"record":"reference-723f83ee13c8a30f"},
   "result": {
    "cost": {"estimatedCostUsd":0.0029000000000000007,"inputTokens":2420,"missingCostExchangeCount":1,"outputTokens":260,"pricedExchangeCount":20,"totalTokens":2680},

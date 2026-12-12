@@ -42,7 +42,7 @@ function score(value: number | null): string {
 
 /**
  * The trust routing ranks a provider by: for a picked model, its trust for that model (cut to
- * 10% by a live DIFF model check); across all models, its trust score.
+ * 10% by a live DIFF verifier check); across all models, its trust score.
  */
 function providerTrust(peer: Peer, model: string): number | null {
   if (!model) return peer.trustScore
@@ -55,7 +55,7 @@ function TrustCell({ peer, model }: { peer: Peer; model: string }) {
   const cut = trust !== peer.trustScore && peer.trustScore !== null
   const diffs = peer.diffServices?.length ?? 0
   return (
-    <span className="gc-nowrap gc-trust-cell" title={cut ? `Cut from ${Math.round(peer.trustScore!)}: a DIFF model check on ${model}` : diffs > 0 ? diffRoutingNote(peer) ?? undefined : undefined}>
+    <span className="gc-nowrap gc-trust-cell" title={cut ? `Cut from ${Math.round(peer.trustScore!)}: a verifier check failed (DIFF) on ${model} (open the audit for the reason)` : diffs > 0 ? diffRoutingNote(peer) ?? undefined : undefined}>
       {!model && diffs > 0 && <span className="gc-attention" aria-hidden="true" />}
       {score(trust)}
     </span>

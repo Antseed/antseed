@@ -52,7 +52,7 @@ test('an active test with no result never blocks a SAME today (`blocksSame` fals
   const readings = readingsOfEvidence(open, 'SAME')
   assert.deepEqual([verdictOf(readings, 'SAME').verdict, verdictOf(readings, 'SAME').openTests], ['SAME', undefined])
   // Were the echo check required again (`blocksSame` true): UNDETERMINED, its reason naming the test.
-  const required = readings.map(({ flagOnly: _flagOnly, ...reading }) => reading)
+  const required = readings.map(({ flagOnly, ...reading }) => (reading.check === 'output-echo' ? reading : { ...reading, ...(flagOnly ? { flagOnly } : {}) }))
   const verdict = verdictOf(required, 'SAME')
   assert.equal(verdict.verdict, 'UNDETERMINED')
   assert.deepEqual(verdict.openTests, ['output-echo'])
@@ -110,7 +110,8 @@ test('a seller-side no result never blocks SAME: an audit whose cap check gave t
   assert.doesNotThrow(() => validateAuditMatchesSummary(evidence, result))
   const passed = await audit({ usage: MODEL_TOKENIZER, outputCap: capScreen({ ...cap('pass'), asks: [] }) })
   assert.equal(passed.result.status, 'SAME')
-  assert.deepEqual(passed.result.inactive?.map((entry) => entry.check), ['output-cap', 'output-echo', 'output-offset', 'flips'])
+  // The tests the audit had no screen for did not run for the model: not active either.
+  assert.deepEqual(passed.result.inactive?.map((entry) => entry.check), ['output-cap', 'output-echo', 'output-offset', 'flips', 'input-overhead', 'billing'])
 })
 
 test('FLIPS is flag-only: counted and with no result beside every other test passed it is SAME; a counted FLIPS flag is DIFF', () => {

@@ -14,6 +14,7 @@ import {
 } from '@antseed/fingerprints'
 import type { StoredResponseAuth } from '@antseed/node'
 import type { VerificationOutcomeReasonV1 } from './outcome-reason.js'
+import { TELEMETRY_HEADERS } from '../proxy/telemetry-headers.js'
 import { safeServiceSlug } from './slug.js'
 import type { ThinkingDiscoveryAttemptV1, ThinkingDiscoveryRuleId, ThinkingDiscoveryStrategy } from './thinking-suppression.js'
 import type { AuditCheckId, CheckRecords } from './audit-checks.js'
@@ -129,6 +130,13 @@ export interface ProxyAuditExchangeCostV1 {
   tokenSource: string | null
   provider: string | null
   service: string | null
+  /**
+   * Cached input tokens of the answer, as the buyer proxy billed them (`x-antseed-cached-input-tokens`). Absent when
+   * the proxy sent no such header, so evidence stored before it keeps its bytes.
+   */
+  cachedInputTokens?: number
+  /** The cached input price the answer was billed at (`x-antseed-cached-input-usd-per-million`); absent likewise. */
+  cachedInputUsdPerMillion?: number
 }
 
 export interface AuditCostSummaryV1 {
@@ -353,12 +361,12 @@ export function summarizeAuditExchangeCosts(
 export function parseProxyAuditExchangeCost(
   headers: Record<string, string>,
 ): ProxyAuditExchangeCostV1 | null {
-  const inputTokens = parseNonNegativeInteger(headers['x-antseed-input-tokens'])
-  const outputTokens = parseNonNegativeInteger(headers['x-antseed-output-tokens'])
-  const totalTokens = parseNonNegativeInteger(headers['x-antseed-total-tokens'])
-  const inputUsdPerMillion = parseNonNegativeNumber(headers['x-antseed-input-usd-per-million'])
-  const outputUsdPerMillion = parseNonNegativeNumber(headers['x-antseed-output-usd-per-million'])
-  const estimatedCostUsd = parseNonNegativeNumber(headers['x-antseed-estimated-cost-usd'])
+  const inputTokens = parseNonNegativeInteger(headers[TELEMETRY_HEADERS.inputTokens])
+  const outputTokens = parseNonNegativeInteger(headers[TELEMETRY_HEADERS.outputTokens])
+  const totalTokens = parseNonNegativeInteger(headers[TELEMETRY_HEADERS.totalTokens])
+  const inputUsdPerMillion = parseNonNegativeNumber(headers[TELEMETRY_HEADERS.inputPrice])
+  const outputUsdPerMillion = parseNonNegativeNumber(headers[TELEMETRY_HEADERS.outputPrice])
+  const estimatedCostUsd = parseNonNegativeNumber(headers[TELEMETRY_HEADERS.estimatedCost])
   if (
     inputTokens === null
     || outputTokens === null
@@ -367,6 +375,9 @@ export function parseProxyAuditExchangeCost(
     || outputUsdPerMillion === null
     || estimatedCostUsd === null
   ) return null
+  // Optional, each on its own: a missing or malformed one leaves no key and drops nothing else.
+  const cachedInputTokens = parseNonNegativeInteger(headers[TELEMETRY_HEADERS.cachedInputTokens])
+  const cachedInputUsdPerMillion = parseNonNegativeNumber(headers[TELEMETRY_HEADERS.cachedInputPrice])
   return {
     inputTokens,
     outputTokens,
@@ -374,9 +385,11 @@ export function parseProxyAuditExchangeCost(
     inputUsdPerMillion,
     outputUsdPerMillion,
     estimatedCostUsd,
-    tokenSource: nonEmptyHeader(headers['x-antseed-token-source']),
-    provider: nonEmptyHeader(headers['x-antseed-provider']),
-    service: nonEmptyHeader(headers['x-antseed-service']),
+    tokenSource: nonEmptyHeader(headers[TELEMETRY_HEADERS.tokenSource]),
+    provider: nonEmptyHeader(headers[TELEMETRY_HEADERS.provider]),
+    service: nonEmptyHeader(headers[TELEMETRY_HEADERS.service]),
+    ...(cachedInputTokens !== null ? { cachedInputTokens } : {}),
+    ...(cachedInputUsdPerMillion !== null ? { cachedInputUsdPerMillion } : {}),
   }
 }
 

@@ -11,10 +11,12 @@ import {
   type ProxyAuditExchangeCostV1,
 } from '../../proxy-evidence.js'
 import type { ResponseAuthReader } from '../../response-auth-reader.js'
-import type { SellerClock } from '../shared/seller-clock.js'
-import { SIGNED_REQUEST_TRIES, sendSignedRequest, signedExchange, type SignedSellerRequestInput, type SignedSellerRequestV1 } from '../shared/signed-seller-request.js'
-import { requestAsksOnly } from './tokenizer-request.js'
-import { asError, peerComparisonKey } from '../../utils.js'
+import { runOffClock, type SellerClock } from '../shared/seller-clock.js'
+import { SIGNED_REQUEST_TRIES, sellerAskInput, type SignedSellerRequestInput, type SignedSellerRequestV1 } from '../shared/signed-seller-request.js'
+import { createCrowdDeadline, createCrowdVoteCache } from '../shared/crowd-votes.js'
+import { largestSortedGroup } from '../shared/token-tolerance.js'
+import { asError, peerComparisonKey, untilAbortedOr } from '../../utils.js'
+import { askSignedInput, signedAsStored, signedFor, signedUsage } from './signed-input.js'
 
 /**
  * The tokenizer pre-check: a cheap screen `verifier run` runs before a seller's KBF questions.
@@ -384,12 +386,7 @@ export function tokenizerCrowd(
 ): TokenizerCrowdV1 {
   const measured = sellerDeltas.filter((delta): delta is number => delta !== null).sort((left, right) => left - right)
   const off = measured.filter((delta) => Math.abs(delta - reference) > rule.toleranceTokens)
-  let largestGroup = 0
-  let groupDelta: number | null = null
-  for (let start = 0, end = 0; start < off.length; start += 1) {
-    while (end < off.length && off[end]! - off[start]! <= rule.toleranceTokens) end += 1
-    if (end - start > largestGroup) [largestGroup, groupDelta] = [end - start, off[start]!]
-  }
+  const { size: largestGroup, first: groupDelta } = largestSortedGroup(off, (candidate, start) => candidate - start <= rule.toleranceTokens)
   const agree = measured.length - off.length
   return {
     deltas: [...measured, ...new Array<null>(sellerDeltas.length - measured.length).fill(null)],
@@ -509,7 +506,7 @@ export async function measureTokenizerReference(input: {
   const measure = async (probe: TokenizerProbeV1): Promise<TokenizerReferenceRoundV1> => {
     const contents = Array.from({ length: rule.referenceAsks }, () => [probe.a, probe.a + probe.b]).flat()
     try {
-      const asked = await untilAborted(input.ask(contents, limit), limit, null)
+      const asked = await untilAbortedOr(input.ask(contents, limit), limit, null)
       if (!asked) return { asks: [], delta: null, failure: `the reference did not answer within ${timeLimitMs}ms` }
       upstream = asked.upstream
       const asks = Array.from({ length: rule.referenceAsks }, (_ask, ask): TokenizerReferenceAskV1 => {
@@ -606,7 +603,14 @@ export async function runTokenizerPrecheck(input: SellerAskInput & {
       const verdict = judgeTokenizerRound(roundDeltas(round, rule), rule)
       if (verdict === 'match') return done('match', null)
       if (cacheBlocks({ base, probed }, rule)) {
-        return done('inconclusive', `the seller signed ${delta} input tokens where the model counts ${round.reference.delta}, `
+        // The counts too, as each side reported them: the difference alone hides input the seller adds to both texts.
+        // They are not totals: a gateway may leave the cached part out of its count.
+        const [counted] = round.reference.asks
+        const totals = base.signedInputTokens !== null && probed?.signedInputTokens != null
+          && typeof counted?.baseTokens === 'number' && typeof counted.probedTokens === 'number'
+          ? ` (seller reported ${base.signedInputTokens}→${probed.signedInputTokens} input tokens vs reference reported ${counted.baseTokens}→${counted.probedTokens})`
+          : ''
+        return done('inconclusive', `the seller signed ${delta} input tokens where the model counts ${round.reference.delta}${totals}, `
           + 'but its response reports cached input, whose count cannot be held against it')
       }
       if (verdict === 'unstable') {
@@ -619,7 +623,9 @@ export async function runTokenizerPrecheck(input: SellerAskInput & {
   let crowd: TokenizerCrowdV1 | undefined
   let unfinished: { reason: string; requests: TokenizerCrowdV1['requests'] } | null = null
   try {
-    crowd = await input.crowd?.(rounds[0]!.seller[0]!)
+    // The crowd runs on its own time limit; waiting for other sellers is no time of this seller's audit.
+    const ask = input.crowd
+    if (ask) crowd = await runOffClock(input.clock, () => ask(rounds[0]!.seller[0]!))
   } catch (error) {
     unfinished = { reason: asError(error).message, requests: error instanceof TokenizerCrowdIncomplete ? error.requests : [] }
   }
@@ -647,8 +653,8 @@ async function askSellerPair(
   probe: TokenizerProbeV1,
   onRecord?: (record: TokenizerSellerRequestV1) => void,
 ): Promise<TokenizerSellerAskV1> {
-  const base = await askSeller(input, rule, probe.a, onRecord)
-  const probed = base.signedInputTokens === null ? null : await askSeller(input, rule, probe.a + probe.b, onRecord)
+  const base = await askSignedInput(input, rule.maxTokens, probe.a, onRecord)
+  const probed = base.signedInputTokens === null ? null : await askSignedInput(input, rule.maxTokens, probe.a + probe.b, onRecord)
   return { base, probed, delta: sellerDelta(base, probed) }
 }
 
@@ -722,18 +728,9 @@ export function createTokenizerPrecheckScreen<Settings>(input: {
   const ready = (settings: Settings): Promise<TokenizerPrecheckReferenceV1> => (reference ??= input.reference(settings))
   // Each peer's first-round first ask, measured or in flight: its own check's, or one sent for another seller's crowd.
   type Vote = { seller: TokenizerPrecheckSeller; ask: TokenizerSellerAskV1 | null }
-  const votes = new Map<string, Promise<Vote>>()
   // A vote that measured nothing is dropped, so the next check that needs the crowd asks that seller again.
-  const keepIfMeasured = (peer: string, entry: Promise<Vote>, vote: Vote): void => {
-    if (tokenizerVote(vote.ask, rule) === null && votes.get(peer) === entry) votes.delete(peer)
-  }
+  const votes = createCrowdVoteCache<Vote>((vote) => tokenizerVote(vote.ask, rule) !== null)
   const told = new Set<'outvoted' | 'uncorroborated'>()
-  const askInput = (seller: TokenizerPrecheckSeller, stop: { signal?: AbortSignal; clock?: SellerClock }): SellerAskInput => ({
-    proxyBaseUrl: input.proxyBaseUrl, peerId: seller.peerId, service: seller.service, serviceAliases: seller.serviceAliases,
-    responseAuthReader: input.responseAuthReader, limiter: input.limiter, requestTimeoutMs: input.requestTimeoutMs, fetchFn: input.fetchFn,
-    ...(stop.signal ? { signal: stop.signal } : {}),
-    ...(stop.clock ? { clock: stop.clock } : {}),
-  })
   const askVote = (
     seller: TokenizerPrecheckSeller, ask: SellerAskInput, probe: TokenizerProbeV1, onRecord?: (record: TokenizerSellerRequestV1) => void,
   ): Promise<Vote> => (
@@ -754,25 +751,19 @@ export function createTokenizerPrecheckScreen<Settings>(input: {
       // paid for by the other seller's check, so this one asks again and counts its own.
       let firstAsk: TokenizerSellerAskV1 | null = null
       if (measurable) {
-        const ownVote = askVote(seller, askInput(seller, own), probe)
-        if (!votes.has(key(seller))) votes.set(key(seller), ownVote)
-        const vote = await ownVote
-        keepIfMeasured(key(seller), ownVote, vote)
-        firstAsk = vote.ask
+        const ownVote = askVote(seller, sellerAskInput(input, seller, own), probe)
+        votes.rememberIfAbsent(key(seller), ownVote)
+        firstAsk = (await ownVote).ask
       }
       const crowd = async (ownAsk: TokenizerSellerAskV1): Promise<TokenizerCrowdV1> => {
         // The crowd's own time, cut short when this seller's audit stops. A vote that comes later is not counted.
         const timeLimitMs = input.crowdTimeLimitMs ?? CROWD_TIME_LIMIT_MS
-        const limit = AbortSignal.any([AbortSignal.timeout(timeLimitMs), ...(clock ? [clock.signal] : [])])
+        const deadline = createCrowdDeadline(timeLimitMs, clock?.signal)
+        const limit = deadline.signal
         const requests: TokenizerCrowdV1['requests'] = []
         // A vote still out when the time is up could have outvoted the reference, so the crowd then decides
         // nothing. A vote that failed or was refused in time is only not measured.
-        let pending = false
-        const inTime = async (vote: Promise<Vote>): Promise<Vote | null> => {
-          const answer = await untilAborted(vote, limit, null)
-          if (answer === null) pending = true
-          return answer
-        }
+        const inTime = (vote: Promise<Vote>): Promise<Vote | null> => deadline.waitForVote(vote)
         const askAfresh = async (peer: string, other: TokenizerPrecheckSeller): Promise<Vote> => {
           // The names a seller may sign are the model's, so this seller's stand for all of them.
           // The records of this pair's requests, filling as tries leave and answers come back: a pair the crowd's time
@@ -780,11 +771,10 @@ export function createTokenizerPrecheckScreen<Settings>(input: {
           // arrived is priced, also while its ResponseAuth was still awaited).
           const ended: TokenizerSellerRequestV1[] = []
           const asked = askVote(
-            other, askInput({ ...other, serviceAliases: other.serviceAliases ?? seller.serviceAliases }, { signal: limit }), probe!,
+            other, sellerAskInput(input, { ...other, serviceAliases: other.serviceAliases ?? seller.serviceAliases }, { signal: limit }), probe!,
             (request) => { ended.push(request) },
           )
-          votes.set(peer, asked)
-          void asked.then((vote) => keepIfMeasured(peer, asked, vote))
+          votes.track(peer, asked)
           const vote = await inTime(asked)
           const counted = vote === null
             ? ended.filter((request) => request.requestIds.length > 0)
@@ -798,18 +788,10 @@ export function createTokenizerPrecheckScreen<Settings>(input: {
         const collected = await Promise.all([...peers].map(async ([peer, other]): Promise<Vote> => {
           // In its own crowd a seller votes with its own first ask, the one its record holds.
           if (peer === key(seller)) return { seller, ask: ownAsk }
-          const known = votes.get(peer)
-          if (!known) return askAfresh(peer, other)
-          const vote = await inTime(known)
-          if (vote === null) return { seller: other, ask: null }
-          if (tokenizerVote(vote.ask, rule) !== null) return vote
-          // A shared ask that ended without a measure (it failed, or another check stopped it) is asked again, once:
-          // a check that finds another's new ask for that seller already out waits for it.
-          const replacement = votes.get(peer)
-          if (replacement && replacement !== known) return (await inTime(replacement)) ?? { seller: other, ask: null }
-          return askAfresh(peer, other)
+          // A shared ask that ended without a measure (it failed, or another check stopped it) is asked again, once.
+          return (await votes.resolve(peer, inTime, () => askAfresh(peer, other))) ?? { seller: other, ask: null }
         }))
-        if (pending) {
+        if (deadline.timedOut()) {
           throw new TokenizerCrowdIncomplete(`not every other seller of the model answered within ${timeLimitMs}ms, `
             + 'and the ones that did not could outvote the reference', requests)
         }
@@ -822,7 +804,7 @@ export function createTokenizerPrecheckScreen<Settings>(input: {
         })
         return tokenizerCrowd(collected.map((vote) => tokenizerVote(vote.ask, rule)), referenceDelta, rule, requests, backers)
       }
-      const record = await runTokenizerPrecheck({ ...askInput(seller, own), reference: measured, rule, crowd, ...(firstAsk ? { firstAsk } : {}) })
+      const record = await runTokenizerPrecheck({ ...sellerAskInput(input, seller, own), reference: measured, rule, crowd, ...(firstAsk ? { firstAsk } : {}) })
       if (record.crowd && record.outcome !== 'mismatch') {
         const kind = record.crowd.outvoted ? 'outvoted' : 'uncorroborated'
         if (!told.has(kind)) {
@@ -835,63 +817,9 @@ export function createTokenizerPrecheckScreen<Settings>(input: {
   }
 }
 
-/**
- * One request of the pre-check (`sendSignedRequest`): a try is enough only when the response the seller signed reports
- * its input tokens, which are stored exactly as `validateTokenizerPrecheck` reads the kept bytes again, also when there
- * is no count (a response can report cached input and no count that can be read).
- */
-async function askSeller(
-  input: SellerAskInput,
-  rule: TokenizerPrecheckRule,
-  content: string,
-  onRecord?: (record: TokenizerSellerRequestV1) => void,
-): Promise<TokenizerSellerRequestV1> {
-  const record: TokenizerSellerRequestV1 = {
-    requestIds: [], statusCode: null, signedInputTokens: null, cachedInput: false, attemptCosts: [], responseAuth: null, failureReason: null,
-  }
-  onRecord?.(record)
-  const body = new TextEncoder().encode(JSON.stringify({
-    model: input.service,
-    messages: [{ role: 'user', content }],
-    max_tokens: rule.maxTokens,
-    stream: false,
-  }))
-  return sendSignedRequest(input, body, record, {
-    reset: (request) => {
-      request.signedInputTokens = null
-      request.cachedInput = false
-      delete request.cache
-    },
-    inspect: (request) => {
-      const usage = signedUsage(request)
-      request.signedInputTokens = usage.inputTokens
-      request.cachedInput = usage.cachedInput
-      if (usage.cachedInput) request.cache = { ...usage.cache }
-      return usage.inputTokens === null ? 'the response the seller signed reports no input tokens' : null
-    },
-  })
-}
-
 /** A peer ID as the pre-check compares them: without `0x`, in lower case. */
 function peerKey(peerId: string): string {
   return peerComparisonKey(peerId)
-}
-
-/** What `promise` gives, or `otherwise` once `signal` is aborted first. A rejection is passed on. */
-function untilAborted<T, U>(promise: Promise<T>, signal: AbortSignal, otherwise: U): Promise<T | U> {
-  if (signal.aborted) {
-    // The promise is left behind here: its own rejection must be handled, or Node ends the process on it.
-    promise.catch(() => undefined)
-    return Promise.resolve(otherwise)
-  }
-  return new Promise<T | U>((resolve, reject) => {
-    const stop = (): void => resolve(otherwise)
-    signal.addEventListener('abort', stop, { once: true })
-    promise.then(
-      (value) => { signal.removeEventListener('abort', stop); resolve(value) },
-      (error: unknown) => { signal.removeEventListener('abort', stop); reject(error) },
-    )
-  })
 }
 
 /** A round's differences as the rule judges them. */
@@ -904,12 +832,6 @@ function roundDeltas(round: TokenizerPrecheckRoundV1, rule: TokenizerPrecheckRul
     // An ask with any cache reported: never below the reference by `belowEveryAsk`.
     cacheReported: round.seller.map((ask) => ask.base.cachedInput || ask.probed?.cachedInput === true),
   }
-}
-
-/** What a stored request's signed response carries for the pre-check, read as the run read it. */
-function signedUsage(request: TokenizerSellerRequestV1): { inputTokens: number | null; cachedInput: boolean; cache: Readonly<Record<string, number>> } {
-  const preimages = request.responseAuth?.status === 'verified' ? request.responseAuth.signedPreimages : null
-  return preimages ? signedResponseInputUsage(Buffer.from(preimages.responseBase64, 'base64')) : { inputTokens: null, cachedInput: false, cache: {} }
 }
 
 /** Every request the pre-check sent to the seller, tried or answered. */
@@ -1079,24 +1001,6 @@ export function validateTokenizerPrecheck(record: TokenizerPrecheckV1, auditedPe
 /** An ask's requests with the text each was sent: A for the base request, A + B for the one with the follow-up. */
 function askedTexts(ask: Pick<TokenizerSellerAskV1, 'base' | 'probed'>, probe: TokenizerProbeV1): Array<[TokenizerSellerRequestV1, string]> {
   return [[ask.base, probe.a], ...(ask.probed ? [[ask.probed, probe.a + probe.b] as [TokenizerSellerRequestV1, string]] : [])]
-}
-
-/**
- * Whether a request whose signed response gives a count or a cache was sent `content`, read from the request bytes the
- * seller signed with that response: so a count is the one the seller signed for the text the record compares, never one
- * it signed for another prompt. A request whose signed response gives neither measures nothing.
- */
-function signedFor(request: TokenizerSellerRequestV1, content: string, usage: ReturnType<typeof signedUsage>): boolean {
-  if (usage.inputTokens === null && !usage.cachedInput) return true
-  const exchange = signedExchange(request)
-  return exchange !== null && requestAsksOnly(exchange.requestBody, content)
-}
-
-/** Whether a stored request's count and cache flag are the ones its kept signed response gives. */
-function signedAsStored(request: TokenizerSellerRequestV1, signed: ReturnType<typeof signedUsage>): boolean {
-  // A stored cache is the signed one; a record from before it was kept has none, and then never cancels.
-  const cacheAsSigned = request.cache === undefined || canonicalJsonStringify(request.cache) === canonicalJsonStringify(signed.cache)
-  return signed.inputTokens === request.signedInputTokens && signed.cachedInput === request.cachedInput && cacheAsSigned
 }
 
 /**

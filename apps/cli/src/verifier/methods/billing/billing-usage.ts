@@ -1,0 +1,273 @@
+import { decodeHttpRequest, decodeHttpResponse, usageForBilling } from '@antseed/node'
+import { promptTokensOfBody } from '@antseed/node/payments'
+import { isRecord, parseObject, readOutput } from '../shared/output-usage.js'
+import type { VerifierProbePath } from '../shared/signed-seller-request.js'
+
+/**
+ * The billing check's reading of one seller-signed request and answer, in any of the three API shapes the verifier
+ * probes natively (`/v1/chat/completions`, `/v1/messages`, `/v1/responses`). Every count is read exactly as the buyer
+ * bills it (`extractUsage` in `@antseed/api-adapter`, through `usageForBilling`), and agrees with the strict byte
+ * reader of the signed input (`promptTokensOfBody`) and with the output reader of the output checks (`readOutput`).
+ * One pure function, so the auditor that asked, `verifier submit` and a confirming auditor read the same numbers.
+ */
+export interface SignedBillingReadingV1 {
+  shape: 'chat' | 'messages' | 'responses'
+  /** Total billed input tokens (fresh + cache write + cache read), equal to `promptTokensOfBody`. */
+  totalInput: number
+  /** Input tokens billed at the input price: `totalInput - cachedRead`, never below zero (`extractUsage`'s fresh input). */
+  freshInput: number
+  /** Cached input tokens, billed at the cached input price. */
+  cachedRead: number
+  /** Cache creation tokens (billed at the input price, inside `freshInput`). */
+  cacheWrite: number
+  /** Billed output tokens (`completion_tokens`, else `output_tokens`). */
+  outputTokens: number
+  /** Itemised reasoning tokens (`completion_tokens_details` / `output_tokens_details`); null when none is itemised. */
+  reasoningTokens: number | null
+  /** The answer shows reasoning in any form: an itemised count above zero, a reasoning field, a thinking block, a reasoning item. */
+  reasoningMarker: boolean
+  /** The visible answer (thinking and reasoning excluded); null when unreadable or more than one answer. */
+  visibleText: string | null
+  /** The model stopped on its own (`stop`, `end_turn`, `completed`), not on the limit or a filter. */
+  finished: boolean
+  /** The usage carries a cache member, even a zero one. */
+  cacheFields: boolean
+}
+
+/** The usage counts of one signed answer, read as the buyer bills them; null when they cannot be read strictly. */
+export interface SignedUsageCountsV1 {
+  totalInput: number
+  freshInput: number
+  cachedRead: number
+  cacheWrite: number
+  outputTokens: number
+  /** `prompt_tokens` or a Responses `input_tokens_details.cached_tokens` makes the read a part of the total. */
+  subset: boolean
+  cacheFields: boolean
+}
+
+/** The API shape each probe path is answered in. */
+export const BILLING_SHAPE_OF_PATH: Readonly<Record<VerifierProbePath, SignedBillingReadingV1['shape']>> = Object.freeze({
+  '/v1/chat/completions': 'chat',
+  '/v1/messages': 'messages',
+  '/v1/responses': 'responses',
+})
+
+/** The seller-signed exchange as `signedExchange` decodes it. */
+export interface SignedBillingExchange {
+  requestPath: string
+  requestBody: Uint8Array
+  response: { statusCode: number; body: Uint8Array }
+}
+
+/**
+ * Reads the encoded preimages a verified ResponseAuth signed (`antseed-http-codec-v1`). Null when they do not decode,
+ * or when `readBillingExchange` has no reading.
+ */
+export function readSignedBillingUsage(requestPreimage: Uint8Array, responsePreimage: Uint8Array): SignedBillingReadingV1 | null {
+  let exchange: SignedBillingExchange
+  try {
+    const sent = decodeHttpRequest(requestPreimage)
+    const answered = decodeHttpResponse(responsePreimage)
+    exchange = { requestPath: sent.path, requestBody: sent.body, response: { statusCode: answered.statusCode, body: answered.body } }
+  } catch {
+    return null
+  }
+  return readBillingExchange(exchange)
+}
+
+/**
+ * Reads one decoded exchange. Fails closed (null) on anything two readers could read differently, or that is no
+ * billed answer: a status other than 200, a body that is not exactly one JSON object in strict UTF-8 (a stream, a cut
+ * body, text after it), a repeated member name anywhere, an escaped member name anywhere, an error sent with 200, a
+ * path other than the three probe paths or an answer of another shape than its path, a usage count that is not a
+ * whole number (null counts as absent), and any disagreement between this reading, the buyer's billing reading and
+ * the strict byte reader of the signed input.
+ */
+export function readBillingExchange(exchange: SignedBillingExchange): SignedBillingReadingV1 | null {
+  const shape = shapeOfPath(exchange.requestPath)
+  if (shape === null || exchange.response.statusCode !== 200) return null
+  const body = exchange.response.body
+  const counts = readSignedUsageCounts(body)
+  if (!counts) return null
+  const output = readOutput(exchange.requestBody, exchange.response)
+  if (output.shape !== shape || output.billedOutputTokens === null || output.estimated) return null
+  if (output.billedOutputTokens !== counts.outputTokens) return null
+  // The buyer's own billing reading of the same bytes: the same input, read and output, or no reading.
+  const billed = usageForBilling(exchange.requestBody, exchange.response)
+  if (billed.estimated
+    || billed.usage.inputTokens !== counts.totalInput
+    || billed.usage.cachedInputTokens !== counts.cachedRead
+    || billed.usage.freshInputTokens !== counts.freshInput
+    || billed.usage.outputTokens !== counts.outputTokens) return null
+  return {
+    shape,
+    totalInput: counts.totalInput,
+    freshInput: counts.freshInput,
+    cachedRead: counts.cachedRead,
+    cacheWrite: counts.cacheWrite,
+    outputTokens: counts.outputTokens,
+    reasoningTokens: output.reasoningTokens,
+    reasoningMarker: output.reasoningMarker,
+    visibleText: output.text,
+    finished: output.finished,
+    cacheFields: counts.cacheFields,
+  }
+}
+
+/** The usage members read, directly inside `usage`, and inside its details objects. */
+const USAGE_COUNTS = [
+  'prompt_tokens', 'input_tokens', 'completion_tokens', 'output_tokens',
+  'cache_read_input_tokens', 'cache_creation_input_tokens', 'prompt_cache_hit_tokens',
+] as const
+const DETAIL_OBJECTS = ['prompt_tokens_details', 'input_tokens_details'] as const
+const DETAIL_COUNTS = ['cached_tokens', 'cache_write_tokens'] as const
+
+/**
+ * The usage counts of one answer body, read exactly as `extractUsage` bills them, from the top-level `usage` only.
+ * Chat Completions: `prompt_tokens` is the whole input and the read (`prompt_tokens_details.cached_tokens`, or a
+ * top-level `cache_read_input_tokens` / `prompt_cache_hit_tokens`, the larger) is a part of it. Responses:
+ * `input_tokens` is the whole input when `input_tokens_details.cached_tokens` is there (even zero or null), and the
+ * read is that member. Messages: `input_tokens` is fresh only, and `cache_creation_input_tokens` and the read are
+ * added. The total must equal `promptTokensOfBody` of the same bytes. Null when there is no strict reading.
+ */
+export function readSignedUsageCounts(body: Uint8Array): SignedUsageCountsV1 | null {
+  if (!strictJsonMembers(body)) return null
+  const strictInput = promptTokensOfBody(body)
+  if (strictInput === null) return null
+  const answer = parseObject(body)
+  if (!answer || (answer['error'] !== undefined && answer['error'] !== null)) return null
+  const usage = answer['usage']
+  if (!isRecord(usage)) return null
+  const details: Record<string, Record<string, unknown>> = {}
+  for (const key of DETAIL_OBJECTS) {
+    const value = usage[key]
+    if (value === undefined || value === null) { details[key] = {}; continue }
+    if (!isRecord(value)) return null
+    details[key] = value
+  }
+  const counts = new Map<string, number | undefined>()
+  for (const key of USAGE_COUNTS) {
+    const value = wholeCount(usage[key])
+    if (value === false) return null
+    counts.set(key, value)
+  }
+  for (const object of DETAIL_OBJECTS) {
+    for (const key of DETAIL_COUNTS) {
+      const value = wholeCount(details[object]![key])
+      if (value === false) return null
+      counts.set(`${object}.${key}`, value)
+    }
+  }
+  const get = (key: string): number | undefined => counts.get(key)
+  const promptDetails = details['prompt_tokens_details']!
+  const inputDetails = details['input_tokens_details']!
+  const hasPrompt = get('prompt_tokens') !== undefined
+  const base = get('prompt_tokens') ?? get('input_tokens')
+  if (base === undefined) return null
+  // As `extractUsage`: the input field decides the shape, and a Responses `cached_tokens` that is there, whatever its
+  // value, makes `input_tokens` the whole input.
+  const subset = hasPrompt || inputDetails['cached_tokens'] !== undefined
+  const subsetRead = get('prompt_tokens_details.cached_tokens') ?? get('input_tokens_details.cached_tokens') ?? 0
+  const separateRead = get('cache_read_input_tokens') ?? get('prompt_cache_hit_tokens') ?? 0
+  const cachedRead = Math.max(subsetRead, separateRead)
+  const creation = get('cache_creation_input_tokens') ?? 0
+  const totalInput = subset ? base : base + creation + cachedRead
+  if (!Number.isSafeInteger(totalInput) || totalInput !== strictInput) return null
+  const cacheWrite = subset
+    ? (get('prompt_tokens_details.cache_write_tokens') ?? get('input_tokens_details.cache_write_tokens') ?? 0)
+    : creation
+  const outputTokens = get('completion_tokens') ?? get('output_tokens')
+  if (outputTokens === undefined) return null
+  const cacheFields = 'cached_tokens' in promptDetails || 'cached_tokens' in inputDetails
+    || 'cache_write_tokens' in promptDetails || 'cache_write_tokens' in inputDetails
+    || 'cache_read_input_tokens' in usage || 'prompt_cache_hit_tokens' in usage || 'cache_creation_input_tokens' in usage
+  return {
+    totalInput,
+    freshInput: Math.max(0, totalInput - cachedRead),
+    cachedRead,
+    cacheWrite,
+    outputTokens,
+    subset,
+    cacheFields,
+  }
+}
+
+/** The shape a probe path is answered in; null for any other path (a query string included). */
+export function shapeOfPath(path: string): SignedBillingReadingV1['shape'] | null {
+  return Object.prototype.hasOwnProperty.call(BILLING_SHAPE_OF_PATH, path)
+    ? BILLING_SHAPE_OF_PATH[path as VerifierProbePath]
+    : null
+}
+
+/** A usage count: undefined when absent or null, the number when a non-negative safe integer, false otherwise. */
+function wholeCount(value: unknown): number | undefined | false {
+  if (value === undefined || value === null) return undefined
+  return typeof value === 'number' && Number.isSafeInteger(value) && value >= 0 ? value : false
+}
+
+/**
+ * Whether every object member name in the JSON bytes is written without an escape and appears once in its object.
+ * JSON readers disagree on a repeated member (most keep the last, some the first) and a byte reader cannot see what an
+ * escaped name decodes to, so a signed body with either has no reading. Bytes that are not well-formed JSON fail too.
+ */
+export function strictJsonMembers(body: Uint8Array): boolean {
+  try {
+    return membersOnceUnescaped(body)
+  } catch {
+    return false
+  }
+}
+
+const NAME_DECODER = new TextDecoder('utf-8', { fatal: true, ignoreBOM: true })
+
+function membersOnceUnescaped(body: Uint8Array): boolean {
+  // One frame per open object or array: the member names seen, for objects; null for arrays.
+  const frames: Array<Set<string> | null> = []
+  // Whether the next string in the innermost object is a member name.
+  let expectName = false
+  let i = 0
+  const n = body.length
+  while (i < n) {
+    const c = body[i]!
+    if (c === 0x7b) { // {
+      frames.push(new Set())
+      expectName = true
+      i++
+    } else if (c === 0x5b) { // [
+      frames.push(null)
+      expectName = false
+      i++
+    } else if (c === 0x7d || c === 0x5d) { // } ]
+      const frame = frames.pop()
+      if (frame === undefined || (c === 0x7d) !== (frame !== null)) return false
+      expectName = false
+      i++
+    } else if (c === 0x2c) { // ,
+      const top = frames[frames.length - 1]
+      if (top === undefined) return false
+      expectName = top !== null
+      i++
+    } else if (c === 0x22) { // "
+      let j = i + 1
+      let escaped = false
+      while (j < n && body[j] !== 0x22) {
+        if (body[j] === 0x5c) { escaped = true; j += 2 } else j++
+      }
+      if (j >= n) return false
+      if (expectName) {
+        if (escaped) return false
+        const frame = frames[frames.length - 1]
+        if (!frame) return false
+        const name = NAME_DECODER.decode(body.subarray(i + 1, j))
+        if (frame.has(name)) return false
+        frame.add(name)
+        expectName = false
+      }
+      i = j + 1
+    } else {
+      i++
+    }
+  }
+  return frames.length === 0
+}

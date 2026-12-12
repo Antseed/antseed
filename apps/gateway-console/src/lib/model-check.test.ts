@@ -1,13 +1,24 @@
 import { describe, expect, it } from 'vitest'
-import { diffRoutingNote, hasDiffVerdict, modelCheckLabel, offerTrustLabel } from './model-check'
+import { diffRoutingNote, hasDiffVerdict, modelCheckLabel, modelCheckTitle, offerTrustLabel } from './model-check'
 
 const diff = { verdict: 'diff' as const, auditUrl: 'https://explorer.test/verification-service/1~0x01' }
 const same = { verdict: 'same' as const, auditUrl: null }
 
 describe('model check', () => {
   it('labels each verdict', () => {
-    expect(modelCheckLabel(diff)).toBe('Model check: DIFF')
+    expect(modelCheckLabel(diff)).toBe('Verifier check: DIFF')
     expect(modelCheckLabel(same)).toBe('Verified model')
+  })
+
+  it('explains a DIFF as a failed verifier check, not as a different model', () => {
+    // A DIFF can come from a billing check alone while the seller serves the genuine model.
+    for (const check of [diff, { ...diff, auditUrl: null }]) {
+      const title = modelCheckTitle(check)
+      expect(title).not.toMatch(/different model/i)
+      expect(title).toMatch(/verifier check failed/i)
+      expect(title).toMatch(/10%/)
+      expect(title).toMatch(/audit.*reason/i)
+    }
   })
 
   it('shows the routing cut next to trust only for DIFF', () => {

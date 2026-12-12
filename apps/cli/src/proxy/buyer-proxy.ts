@@ -128,7 +128,9 @@ import {
   findFailingServiceOffers,
   getExplicitProviderOverride,
   getExplicitPeerIdOverride,
+  isNativeProtocolOnlyHeader,
   isOfferFreeByPrice,
+  NATIVE_PROTOCOL_ONLY_HEADER,
   narrowOfferToFreeProtocols,
   parseRequiredParametersHeader,
   REQUIRED_PARAMETERS_HEADER,
@@ -5353,6 +5355,10 @@ export class BuyerProxy {
     log(`Routing: protocol=${requestProtocol ?? 'null'} service=${requestedService ?? 'null'}`)
     const explicitProvider = getExplicitProviderOverride(serializedReq)
     const explicitPeerId = getExplicitPeerIdOverride(serializedReq, effectivePinnedPeer ?? undefined, bodyPinnedPeer)
+    // A pinned request that must reach its seller in its own API (the verifier's billing probes): never translated.
+    // Honoured only with the caller's own pin, so a client cannot make automatic routing, or a seller a routing service
+    // picked, refuse sellers that translate.
+    const nativeProtocolOnly = source === 'direct' && Boolean(explicitPeerId) && isNativeProtocolOnlyHeader(serializedReq.headers[NATIVE_PROTOCOL_ONLY_HEADER])
     log(`Routing hints: provider=${explicitProvider ?? 'auto'} pin-peer=${explicitPeerId ?? 'none'}`)
     const trace = traceFor(res)
     if (trace) {
@@ -5789,12 +5795,14 @@ export class BuyerProxy {
     }
 
     const pinnedFreeOnly = isFreeOnlyPolicy(requestPolicy)
+    // One set of options for choosing the pinned peer's route and for planning it again below, so the two never drift.
+    const pinnedRouteOptions = { serviceFilterMode: 'lenient' as const, voice: requestedVoice, preferFreeRoutes: pinnedFreeOnly, requiredParameters, nativeProtocolOnly }
     const selectPeers = (candidateSources: PeerInfo[]): CandidatePeerRouteSelection => selectCandidatePeersForRouting(
       narrowToPinned(candidateSources),
       requestProtocol,
       requestedService,
       explicitProvider,
-      { serviceFilterMode: 'lenient', voice: requestedVoice, preferFreeRoutes: pinnedFreeOnly, requiredParameters },
+      pinnedRouteOptions,
     )
 
     let hasForcedRefresh = false
@@ -5890,12 +5898,9 @@ export class BuyerProxy {
     }
     const policyRouter = router as BuyerPolicyRouter | null | undefined
     const selectedPlan = routingPlans.get(selectedPeer.peerId)
-      ?? resolvePeerRoutePlan(selectedPeer, requestProtocol, requestedService, explicitProvider, {
-        serviceFilterMode: 'lenient',
-        voice: requestedVoice,
-        preferFreeRoutes: pinnedFreeOnly,
-        requiredParameters,
-      })
+      ?? resolvePeerRoutePlan(selectedPeer, requestProtocol, requestedService, explicitProvider, pinnedRouteOptions)
+    // Dispatch takes the plan the policy checks below judged, never a route chosen again from the provider list.
+    if (selectedPlan && !routingPlans.has(selectedPeer.peerId)) routingPlans.set(selectedPeer.peerId, selectedPlan)
     const pinnedServiceId = selectedPlan?.serviceId ?? requestedService
     const missingRequired = selectedPlan
       ? findMissingRouteParameters(selectedPeer, selectedPlan, pinnedServiceId, requiredParameters)
@@ -5911,6 +5916,9 @@ export class BuyerProxy {
       }))
     }
     const pinnedRequest = pinnedServiceId ? withRoutedModel(serializedReq, pinnedServiceId) : serializedReq
+    // The request as the planned provider receives it: the policy checks judge that provider's offer, which is the one
+    // dispatched and billed, not the one the router would pick for the model by itself.
+    const pinnedPolicyRequest = selectedPlan ? withProviderHeader(pinnedRequest, selectedPlan.provider) : pinnedRequest
     // A hard pin cannot escape the gateway's policy: an excluded seller is
     // refused rather than silently swapped for another. Only the gateway
     // policy and the buyer's hard limits judge a pin, never the buyer's
@@ -5928,7 +5936,6 @@ export class BuyerProxy {
       })
       const reasons = pinnedPeerExclusionReasons(requestPolicy, facts, requestedService)
       if (freeOnly && selectedPlan) {
-        const pinnedPolicyRequest = withProviderHeader(pinnedRequest, selectedPlan.provider)
         const nativeBillingReason = this._nativeBillingExclusion(selectedPeer, pinnedPolicyRequest, selectedPlan.selection?.requiresTransform === true)
         if (nativeBillingReason) reasons.push(nativeBillingReason)
       }
@@ -5944,7 +5951,7 @@ export class BuyerProxy {
         }))
       }
     }
-    if (!peerAllowedByPolicy(policyRouter, pinnedRequest, selectedPeer)) {
+    if (!peerAllowedByPolicy(policyRouter, pinnedPolicyRequest, selectedPeer)) {
       log(`Pinned peer ${selectedPeer.peerId.slice(0, 12)}... filtered out by buyer routing policy`)
       return dispatchFailure(502, { 'content-type': 'text/plain' },
         `Pinned peer ${selectedPeer.peerId.slice(0, 12)}... is outside your buyer routing policy. `
@@ -6178,8 +6185,10 @@ export class BuyerProxy {
   ): Promise<PeerDispatchResult> {
     traceFor(res)?.noteAttempt(selectedPeer.peerId, Date.now())
     const gatewayAutoRoute = gatewayRouted && !pinned
+    // Only a pinned request may ask for a native route; the header is stripped below either way.
+    const nativeProtocolOnly = pinned && isNativeProtocolOnlyHeader(serializedReq.headers[NATIVE_PROTOCOL_ONLY_HEADER])
     const selectedRoutePlan = routePlanByPeerId.get(selectedPeer.peerId)
-      ?? resolvePeerRoutePlan(selectedPeer, requestProtocol, requestedService, explicitProvider, { serviceFilterMode: 'lenient' })
+      ?? resolvePeerRoutePlan(selectedPeer, requestProtocol, requestedService, explicitProvider, { serviceFilterMode: 'lenient', nativeProtocolOnly })
 
     if (!selectedRoutePlan) {
       return { done: false, statusCode: 502, responseBody: Buffer.from('No compatible provider route'), responseHeaders: { 'content-type': 'text/plain' }, errorMessage: null }
@@ -6209,6 +6218,7 @@ export class BuyerProxy {
       [BUYER_IDENTITY_HEADER]: buyerIdentity,
       [MAX_VIDEO_COST_HEADER]: maxVideoCostHeader,
       [REQUIRED_PARAMETERS_HEADER]: _requiredParameters,
+      [NATIVE_PROTOCOL_ONLY_HEADER]: _nativeProtocolOnly,
       'x-vpr-session-id': _vprSession,
       // Legacy desktop builds (pre AntStation → VPR rename) still send this.
       'x-antstation-session-id': _antstationSession,
@@ -6279,6 +6289,15 @@ export class BuyerProxy {
       return bodiless || untranslatedClientEmpty ? { done: true, outcome: 'incomplete-client-answer', reason: 'empty' } : { done: true, outcome: 'completed' }
     }
 
+    if (selectedRoutePlan.selection?.requiresTransform && nativeProtocolOnly) {
+      // Defence in depth: routing plans no translated route for such a request, and none is sent.
+      // The buyer refused it, so it never counts against the seller's health.
+      return dispatchFailure(
+        502,
+        { 'content-type': 'text/plain', [ANTSEED_FAULT_ATTRIBUTION_HEADER]: 'buyer' },
+        'No provider route speaks the request\'s API natively',
+      )
+    }
     if (selectedRoutePlan.selection?.requiresTransform) {
       const transformKey = `${requestProtocol}→${selectedRoutePlan.selection.targetProtocol}`
       const strategy = PROTOCOL_TRANSFORMS[transformKey]

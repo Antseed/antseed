@@ -18,6 +18,7 @@ import {
   writeVerifierStatus,
 } from './audit-artifacts.js'
 import { emptyAuditCostSummary } from './proxy-evidence.js'
+import type { BillingCacheSummary } from './methods/billing/billing.js'
 import { REFERENCE_VOTE_DECISION_RULE } from './model-consensus-evidence.js'
 
 test('verifier artifacts use model-first epoch directories', async () => {
@@ -133,6 +134,41 @@ test('verifier artifacts use model-first epoch directories', async () => {
         cost: emptyAuditCostSummary(), evidencePath: join(auditPackDirectory, 'evidence.json'),
         evidenceHash: `0x${'bc'.repeat(32)}`,
         tokenizerPrecheck: { rule: 'tokenizer-precheck-v1', outcome: 'mismatch', sellerTokens: [190, 170, 170], modelTokens: [141, 130, 145] },
+      }, {
+        // A DIFF from the input overhead check: the seller bills a prompt of its own, and its questions say SAME.
+        peerId: '44'.repeat(20), displayName: 'Seller D', status: 'DIFF', questionsStatus: 'SAME', parsedProbeCount: 10,
+        probeCount: 10, correctProbeCount: 10, incorrectProbeCount: 0, correctRate: 1,
+        agentId: '4', service: 'Model A', auditId: `0x${'de'.repeat(32)}`, requestCount: 13,
+        cost: emptyAuditCostSummary(), evidencePath: join(auditPackDirectory, 'evidence.json'),
+        evidenceHash: `0x${'f0'.repeat(32)}`,
+        tokenizerPrecheck: { rule: 'tokenizer-precheck-v1', outcome: 'match' },
+        inputOverhead: { rule: 'input-overhead-v1', outcome: 'inflated', signedTokens: 11_701, referenceTokens: 5_200, excessTokens: 6_501, excessPercent: 125 },
+      }, {
+        // A DIFF from the billing check: input billed above the prompt from call 2 on, its questions SAME. Its cache is
+        // still measured and shown, and changes nothing.
+        peerId: '55'.repeat(20), displayName: 'Seller E', status: 'DIFF', questionsStatus: 'SAME', parsedProbeCount: 10,
+        probeCount: 10, correctProbeCount: 10, incorrectProbeCount: 0, correctRate: 1,
+        agentId: '5', service: 'Model A', auditId: `0x${'e5'.repeat(32)}`, requestCount: 34,
+        cost: emptyAuditCostSummary(), evidencePath: join(auditPackDirectory, 'evidence.json'),
+        evidenceHash: `0x${'e6'.repeat(32)}`,
+        tokenizerPrecheck: { rule: 'tokenizer-precheck-v1', outcome: 'match' },
+        billing: {
+          rule: 'billing-v1', outcome: 'flag', protocol: 'messages+cc', path: '/v1/messages', breakpointsDropped: false,
+          diffFindings: ['INFLATED_INPUT'], inputExcessPercent: 41.5, outputExcessPercent: 0,
+          cache: billingCache({ h: 0.9312, hLow: 0.9011, hHigh: 0.9613 }),
+        },
+      }, {
+        // A SAME whose billing check is clean: only its cache recognition is shown, in the cache table.
+        peerId: '66'.repeat(20), displayName: 'Seller F', status: 'SAME', questionsStatus: 'SAME', parsedProbeCount: 10,
+        probeCount: 10, correctProbeCount: 10, incorrectProbeCount: 0, correctRate: 1,
+        agentId: '6', service: 'Model A', auditId: `0x${'f6'.repeat(32)}`, requestCount: 34,
+        cost: emptyAuditCostSummary(), evidencePath: join(auditPackDirectory, 'evidence.json'),
+        evidenceHash: `0x${'f7'.repeat(32)}`,
+        tokenizerPrecheck: { rule: 'tokenizer-precheck-v1', outcome: 'match' },
+        billing: {
+          rule: 'billing-v1', outcome: 'clean', protocol: 'chat', path: '/v1/chat/completions', breakpointsDropped: true, diffFindings: [],
+          cache: billingCache({ h: 0.0412, hLow: 0, hHigh: 0.1, verdict: 'no-recognition', editShare: null, branchHits: 0, findings: ['NO_WARM_HITS'] }),
+        },
       }], failures: [], skipped: [], cost: emptyAuditCostSummary(),
       consensusEvidencePath: consensusPath,
       referenceIntegrityPaths: [referencePath],
@@ -173,6 +209,22 @@ test('verifier artifacts use model-first epoch directories', async () => {
     assert.match(report, /tokenizer pre-check \(tokenizer-precheck-v1\): signed 193\/176\/176 input tokens where the model counts 141\/130\/145/)
     // The test that flagged is named also when the questions ran and say otherwise, next to the questions' own result.
     assert.match(report, /flagged by tokenizer pre-check \(tokenizer-precheck-v1\): signed 190\/170\/170 input tokens where the model counts 141\/130\/145; questions SAME/)
+    // Inflated input names what the seller signed for the long text next to what the model counts, with the rule.
+    assert.match(report, /flagged by input overhead check \(input-overhead-v1\): inflated input: signed 11701 input tokens where the model counts 5200 \(6501 more, \+125%\); questions SAME/)
+    assert.equal(report.match(/inflated input/g)?.length, 1, 'only on the seller it flagged')
+    // A billing DIFF names its findings and excess, with the rule and the API it was asked in.
+    assert.match(report, /flagged by billing check \(billing-v1\): billing: input billed above the prompt \(INFLATED_INPUT\), input \+41\.5% over the honest bill on messages\+cc; questions SAME/)
+    assert.equal(report.match(/flagged by billing check/g)?.length, 1, 'only on the seller it flagged: a clean billing check attributes nothing')
+    // The cache recognition of every seller whose billing check measured one, flagged or not, in its own table.
+    assert.match(report, /<h3>Cache recognition \(billing check\)<\/h3>/)
+    assert.match(report, /never changes a verdict/)
+    const cacheTable = report.slice(report.indexOf('Cache recognition (billing check)'))
+    assert.match(cacheTable, /Seller E \(555555555555…\)<\/td>\s*<td>messages\+cc \(\/v1\/messages\)<\/td>\s*<td class="numeric">93\.1% \[90\.1%–96\.1%\] over 14 warm calls<\/td>\s*<td class="numeric">81\.2%<\/td>\s*<td class="numeric">1\/1<\/td>\s*<td>measured<\/td>/)
+    assert.match(cacheTable, /Seller F \(666666666666…\)<\/td>\s*<td>chat \(\/v1\/chat\/completions\), breakpoints refused<\/td>\s*<td class="numeric">4\.1% \[0\.0%–10\.0%\] over 14 warm calls<\/td>\s*<td class="numeric">—<\/td>\s*<td class="numeric">0\/1<\/td>\s*<td>no-recognition<\/td>/)
+    assert.doesNotMatch(cacheTable, /Seller [ABCD] /, 'sellers without a billing check have no line')
+    // No recognition is no verdict: the seller stays SAME.
+    const sellerF = report.slice(report.indexOf('Seller F'))
+    assert.match(sellerF.slice(0, sellerF.indexOf('</tr>')), /<span class="badge same">SAME<\/span>/)
     assert.match(report, /Open audit folder/)
     assert.match(report, /Probe consensus JSON/)
     assert.match(report, /href="#audit-integrity">Audit Integrity<\/a>/)
@@ -201,3 +253,13 @@ test('verifier artifacts use model-first epoch directories', async () => {
     await rm(directory, { recursive: true, force: true })
   }
 })
+
+/** A billing check's cache recognition summary (`BillingCacheSummary`) with the usual measured values, for a report. */
+function billingCache(overrides: Partial<BillingCacheSummary> = {}): BillingCacheSummary {
+  return {
+    verdict: 'measured', h: 0.95, hLow: 0.93, hHigh: 0.97, sessions: 2, warmCalls: 14, hits: 14, steadyCalls: 6, steadyMisses: 0,
+    retained7m: null, resumeCalls: 0, resumeHits: 0, editShare: 0.8123, systemEditShare: 0.75, laterMessageEditShare: 0.8,
+    branchCalls: 1, branchHits: 1, discountRatio: 0.1, findings: [],
+    ...overrides,
+  }
+}

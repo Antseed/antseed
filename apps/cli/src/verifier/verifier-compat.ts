@@ -53,6 +53,8 @@ import {
 } from './audit-checks.js'
 import { OUTPUT_ECHO_RULE } from './methods/output-echo/output-echo.js'
 import { TOKENIZER_PRECHECK_RULE } from './methods/tokens/tokenizer-precheck.js'
+import { INPUT_OVERHEAD_RULE } from './methods/input-overhead/input-overhead.js'
+import { BILLING_RULE } from './methods/billing/billing-judge.js'
 import { AUDIT_TEST_COUNTS, testBlocksSame, type AuditTestRule, type CountedTestId } from './audit-test-counts.js'
 import { METHODS } from './methods/index.js'
 import { resolveThinking } from './audit-thinking.js'
@@ -386,10 +388,24 @@ const SAMPLE_CONFIRMATION_IDENTITIES: ReadonlyArray<readonly [ConfirmationIdenti
   [{ checks: ['output-cap'] }, { checks: ['output-cap'] }],
 ]
 
+const sampleInputOverhead = (outcome: string) => ({ rule: INPUT_OVERHEAD_RULE, outcome, reason: null, reference: { count: 5_000 }, seller: [] })
+const sampleBilling = (outcome: string, count: number | null = 6_000) => ({
+  rule: BILLING_RULE, outcome, reason: null, service: 'sample-model', protocols: ['anthropic-messages'], variant: 'messages+cc', pricing: null,
+  thinking: null, reasoningUnsuppressed: false, reference: { seed: '0123456789abcdef', asks: [], count }, sessions: [], answers: [], judgement: null,
+})
+
 const SAMPLE_CARRIES = [
   { tokenizerPrecheck: { outcome: 'match' }, outputCap: { outcome: 'inconclusive' } },
   { tokenizerPrecheck: { outcome: 'inconclusive' }, outputEcho: { outcome: 'pass', growth: { outcome: 'pass' }, fixedAmount: { outcome: 'pass' } } },
   { tokenizerPrecheck: { outcome: 'match' }, outputEcho: { outcome: 'pass', growth: { outcome: 'pass' }, fixedAmount: { outcome: 'pass' } } },
+  // With the record's shape (`isInputOverheadRecord`), or the carry drops it as damaged before the rule is read.
+  { tokenizerPrecheck: { outcome: 'match' }, inputOverhead: sampleInputOverhead('clean') },
+  { tokenizerPrecheck: { outcome: 'match' }, inputOverhead: sampleInputOverhead('inflated') },
+  { tokenizerPrecheck: { outcome: 'match' }, inputOverhead: sampleInputOverhead('inconclusive') },
+  // The same for the billing check (`isBillingRecord`): a retry carries a clean or flagged record, and asks an undecided one again.
+  { tokenizerPrecheck: { outcome: 'match' }, billing: sampleBilling('clean') },
+  { tokenizerPrecheck: { outcome: 'match' }, billing: sampleBilling('flag') },
+  { tokenizerPrecheck: { outcome: 'match' }, billing: sampleBilling('inconclusive') },
 ]
 
 /** Fixed readings for the verdict rule: test outcomes, the questions' verdict, the tests confirmed, questions pending. */
@@ -417,6 +433,18 @@ const SAMPLE_ACTIVE_EVIDENCE: readonly ActiveTestsInput[] = [
     tokenizerPrecheck: { rule: TOKENIZER_PRECHECK_RULE, outcome: 'match', reason: null, rounds: [{ reference: { delta: 12 } }, { reference: { delta: 14 } }] },
     outputEcho: { rule: OUTPUT_ECHO_RULE, mode: 'plain' },
   } as unknown as ActiveTestsInput,
+  // An input overhead check without a reference count of its long text, and one with it.
+  {
+    reference: { referenceModel: 'sample-model' },
+    inputOverhead: { rule: INPUT_OVERHEAD_RULE, outcome: 'inconclusive', reason: 'no reference to compare with: sample', reference: { count: null }, seller: [] },
+  } as unknown as ActiveTestsInput,
+  {
+    reference: { referenceModel: 'sample-model' },
+    inputOverhead: { rule: INPUT_OVERHEAD_RULE, outcome: 'clean', reason: null, reference: { count: 5_000 }, seller: [] },
+  } as unknown as ActiveTestsInput,
+  // A billing check without a reference count of its skeleton (not active for the model), and one with it.
+  { reference: { referenceModel: 'sample-model' }, billing: { ...sampleBilling('inconclusive', null), reason: 'no reference to compare with: sample' } } as unknown as ActiveTestsInput,
+  { reference: { referenceModel: 'sample-model' }, billing: sampleBilling('clean') } as unknown as ActiveTestsInput,
 ]
 
 /** Readings and the questions' verdict, the tests a confirmation repeats, a waiting close call, and the tests that are not active. */
@@ -449,6 +477,23 @@ const SAMPLE_VERDICTS: ReadonlyArray<readonly [
   [[['tokens', 'pass'], ['output-cap', 'pass'], ['flips', 'flag'], ['kbf', 'pass']], 'SAME', null, false, []],
   // A confirmation whose repeated test passed and whose other active test did not decide: UNDETERMINED.
   [[['output-cap', 'pass'], ['output-echo', 'inconclusive'], ['kbf', 'pass']], 'SAME', ['output-cap'], false, []],
+  // The input overhead check is flag-only: its flag is a DIFF, its no result never blocks a SAME.
+  [[['tokens', 'pass'], ['input-overhead', 'flag'], ['kbf', 'pass']], 'SAME', null, false, []],
+  [[['tokens', 'pass'], ['input-overhead', 'inconclusive'], ['kbf', 'pass']], 'SAME', null, false, []],
+  // A confirmation of it: flagged again is a DIFF, passed a SAME, and undecided beside questions that did not decide or
+  // another test's flag is UNDETERMINED.
+  [[['tokens', 'pass'], ['input-overhead', 'flag'], ['kbf', 'pass']], 'SAME', ['input-overhead'], false, []],
+  [[['tokens', 'pass'], ['input-overhead', 'pass'], ['kbf', 'pass']], 'SAME', ['input-overhead'], false, []],
+  [[['tokens', 'pass'], ['input-overhead', 'inconclusive'], ['kbf', 'inconclusive']], 'UNDETERMINED', ['input-overhead'], false, []],
+  [[['tokens', 'flag'], ['input-overhead', 'inconclusive'], ['kbf', 'pass']], 'SAME', ['input-overhead'], false, []],
+  // The billing check is flag-only too: its flag is a DIFF, its no result never blocks a SAME, and a confirmation of it
+  // follows the same rule.
+  [[['tokens', 'pass'], ['billing', 'flag'], ['kbf', 'pass']], 'SAME', null, false, []],
+  [[['tokens', 'pass'], ['billing', 'inconclusive'], ['kbf', 'pass']], 'SAME', null, false, []],
+  [[['tokens', 'pass'], ['billing', 'flag'], ['kbf', 'pass']], 'SAME', ['billing'], false, []],
+  [[['tokens', 'pass'], ['billing', 'pass'], ['kbf', 'pass']], 'SAME', ['billing'], false, []],
+  [[['tokens', 'pass'], ['billing', 'inconclusive'], ['kbf', 'inconclusive']], 'UNDETERMINED', ['billing'], false, []],
+  [[['tokens', 'pass'], ['input-overhead', 'flag'], ['billing', 'flag'], ['kbf', 'pass']], 'SAME', null, false, []],
 ]
 
 const SAMPLE_CONFIRMATIONS: ReadonlyArray<readonly [AuditCheckId[], AuditCheckId[], AuditCheckId[], 'SAME' | 'DIFF' | 'UNDETERMINED']> = [
@@ -464,6 +509,14 @@ const SAMPLE_CONFIRMATIONS: ReadonlyArray<readonly [AuditCheckId[], AuditCheckId
   [['output-cap'], ['output-cap'], [], 'DIFF'],
   [['kbf'], ['tokens'], [], 'UNDETERMINED'],
   [['tokens'], [], [], 'UNDETERMINED'],
+  // A waiting input overhead DIFF: flagged again confirms, passed clears, and a first look that did not decide it answers nothing.
+  [['input-overhead'], ['input-overhead'], [], 'DIFF'],
+  [['input-overhead'], [], ['input-overhead', 'kbf'], 'SAME'],
+  [['input-overhead'], [], ['kbf'], 'SAME'],
+  // A waiting billing DIFF: flagged again confirms, passed clears, and a first look that did not decide it answers nothing.
+  [['billing'], ['billing'], [], 'DIFF'],
+  [['billing'], [], ['billing', 'kbf'], 'SAME'],
+  [['billing'], [], ['kbf'], 'SAME'],
 ]
 
 /** Replies that take the parser's different paths, with the probes asked: a change to how it reads them shows up. */

@@ -6,12 +6,12 @@ import type {
 } from './audit-method.js'
 import type { TestThinking } from './audit-thinking.js'
 import { METHODS } from './methods/index.js'
+import { isAuditedModelService } from './methods/shared/audited-model.js'
 import type { ProxyAuditEvidenceV1 } from './proxy-evidence.js'
 import { matchesEnrolledService } from './response-auth-reader.js'
 import { AUDIT_TEST_COUNTS, notCountedReason, testBlocksSame, testCounts } from './audit-test-counts.js'
 import { sanitizeOutcomeSummary } from './outcome-reason.js'
 import { sellerSignatureProblem } from './seller-signature.js'
-import { sameModelService } from './service-discovery.js'
 
 /**
  * The checks of a seller audit, behind one description each, so that every rule that reads them (which flagged, which
@@ -374,6 +374,9 @@ export function checkLabel(check: AuditCheckId): string {
  * - `tokens`: the tokenizer pre-check found a mismatch.
  * - `output-cap`: the cap check flagged (`output-cap.ts`).
  * - `output-echo`, `output-offset`: the echo check flagged a growth or a fixed amount (`output-echo.ts`).
+ * - `input-overhead`: the input overhead check found inflated input (`input-overhead.ts`).
+ * - `billing`: the billing check flagged a multi-turn conversation billed beyond what was sent and delivered, or
+ *   cache usage no cache can produce (`billing.ts`). Its cache recognition and its payment report never flag.
  * - `kbf`: questions were asked and the questions' verdict (after any close-call extra sets, which is
  *   what `kbfVerdict` must be) is DIFF.
  *
@@ -566,7 +569,7 @@ export interface ReportOfAudit {
 
 function storedAuditContext(evidence: StoredCheckRecords & StoredAuditTarget, reader: StoredAuditContext['reader'], report: ReportOfAudit): StoredAuditContext {
   return {
-    auditedPeerId: evidence.target.peerId, records: evidence, reader,
+    auditedPeerId: evidence.target.peerId, auditedService: evidence.target.service, records: evidence, reader,
     audit: {
       ...(evidence.confirming ? { confirming: evidence.confirming.checks } : {}),
       referenceModel: evidence.reference.referenceModel,
@@ -611,20 +614,16 @@ export function sellerBindingOf(evidence: StoredAuditTarget): SellerBinding {
   }
 }
 
-/** A signed service that is the audited model: its own name or a built-in name of it, by `sameModelService`. */
-function serviceOfModel(signed: string, seller: SellerBinding): boolean {
-  if (!seller.model) return false
-  return [seller.model, ...seller.serviceAliases].some((name) => sameModelService(signed, name))
-}
-
 const peerKey = peerComparisonKey
 
 /**
  * Every verified reply a check stored is the one asked of the seller it is stored for: signed by that seller (the
  * audited one, or the backer or crowd seller named beside it), for a request this record sent (the signed request ID
  * is the one beside it and among the record's tries), and for the service it was asked as (the audited service, or
- * the one stored with a backer; the model's other names count as the same). A reply that is not verified is left to
- * the check, which does not count it.
+ * the one stored with a backer; the model's other names count as the same). When the audited model is known, every
+ * reply, a backer's and a crowd vote's too, is also signed for that model or one of its names, whatever service is
+ * stored beside it: a genuine answer for another model is no vote about this one. A reply that is not verified is left
+ * to the check, which does not count it.
  */
 export function assertBoundToSeller(requests: readonly StoredRequest[], seller: SellerBinding, what: string): void {
   for (const request of requests) {
@@ -639,12 +638,14 @@ export function assertBoundToSeller(requests: readonly StoredRequest[], seller: 
     if (record.requestId !== auth.requestId || !request.requestIds.includes(record.requestId)) {
       throw new Error(`${what}: a signed reply answers another request than the one stored with it`)
     }
-    // One rule for the audited seller, a backer and a crowd vote alike: the service asked, or any spelling of the
-    // audited model by the rule sellers are admitted with (`sameModelService`), so a voter asked under its own spelling
-    // binds although the evidence stores no service for it.
+    // One rule for the audited seller, a backer and a crowd vote alike: the service asked, or, with the audited model
+    // known, a name of that model by the rule the checks hold votes to (`isAuditedModelService`), so a voter asked under
+    // its own spelling binds although the evidence stores no service for it.
     const service = request.signer === 'audited' ? seller.service : request.signer.service ?? seller.service
     const signed = record.advertisedService
-    if (typeof signed !== 'string' || !(matchesEnrolledService(service, signed, seller.serviceAliases) || serviceOfModel(signed, seller))) {
+    const ofModel = seller.model ? isAuditedModelService(signed, { model: seller.model, service: seller.service, serviceAliases: seller.serviceAliases }) : false
+    const signedAs = (asked: string): boolean => typeof signed === 'string' && (matchesEnrolledService(asked, signed, seller.serviceAliases) || ofModel)
+    if (!signedAs(service) || (seller.model && !signedAs(seller.service))) {
       throw new Error(`${what}: a reply is signed for another service than the one asked`)
     }
   }

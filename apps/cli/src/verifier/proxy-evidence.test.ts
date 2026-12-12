@@ -183,3 +183,30 @@ test('proxy evidence verification rejects non-canonical files', async () => {
     await rm(directory, { recursive: true, force: true })
   }
 })
+
+test('cached input telemetry headers are kept on the cost, and absent ones leave no key', () => {
+  const headers = {
+    'x-antseed-input-tokens': '8000',
+    'x-antseed-output-tokens': '20',
+    'x-antseed-total-tokens': '8020',
+    'x-antseed-input-usd-per-million': '2.5',
+    'x-antseed-output-usd-per-million': '12.5',
+    'x-antseed-estimated-cost-usd': '0.00475',
+  }
+  const cached = parseProxyAuditExchangeCost({
+    ...headers,
+    'x-antseed-cached-input-tokens': '7200',
+    'x-antseed-cached-input-usd-per-million': '0.25',
+  })
+  assert.equal(cached?.cachedInputTokens, 7200)
+  assert.equal(cached?.cachedInputUsdPerMillion, 0.25)
+  const plain = parseProxyAuditExchangeCost(headers)
+  assert.ok(plain)
+  assert.equal('cachedInputTokens' in plain, false, 'no key, so stored evidence without the headers keeps its bytes')
+  assert.equal('cachedInputUsdPerMillion' in plain, false)
+  const malformed = parseProxyAuditExchangeCost({ ...headers, 'x-antseed-cached-input-tokens': '7.5', 'x-antseed-cached-input-usd-per-million': '-1' })
+  assert.ok(malformed, 'a malformed cached header drops only itself')
+  assert.equal('cachedInputTokens' in malformed, false)
+  assert.equal('cachedInputUsdPerMillion' in malformed, false)
+  assert.equal(parseProxyAuditExchangeCost({ ...headers, 'x-antseed-cached-input-tokens': '0' })?.cachedInputTokens, 0)
+})

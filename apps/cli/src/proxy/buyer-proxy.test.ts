@@ -37,7 +37,7 @@ import { TeeVerification } from './tee-verification.js'
 import { ConversationStore, conversationId } from './conversation-store.js'
 import { isCoolingDown } from './peer-health.js'
 import { SseStreamTracker, type SseStreamSummary } from './response-quality.js'
-import { findFailingServiceOffers, resolvePeerRoutePlan } from './routing.js'
+import { findFailingServiceOffers, NATIVE_PROTOCOL_ONLY_HEADER, resolvePeerRoutePlan } from './routing.js'
 import {
   BuyerProxy,
   classifyFailedAttempt,
@@ -7853,6 +7853,53 @@ test('a buffered Chat reply with empty choices translated to Messages fails over
   assert.deepEqual(attempts, [cheap.peerId, pricier.peerId])
   assert.equal(sellerHealthOf(proxy, cheap, clock.now())?.failures ?? 0, 1)
   assert.equal(sellerHealthOf(proxy, cheap, clock.now())?.successes ?? 0, 0)
+})
+
+test('the native-only header without a pin routes as usual: a translating seller serves it and records no failure', async () => {
+  const clock = makeTestClock()
+  const { cheap, pricier } = makeModelSellers()
+  const proxy = makeBuyerProxyWithPeers([cheap, pricier], [cheap, pricier], permissiveRouter(), clock.now, priceAndTrustPreferences)
+  const attempts: string[] = []
+  const forwarded: Array<string | undefined> = []
+  ;(proxy as any)._node.sendRequest = async (peer: PeerInfo, request: SerializedHttpRequest) => {
+    attempts.push(peer.peerId)
+    forwarded.push(request.headers[NATIVE_PROTOCOL_ONLY_HEADER])
+    return jsonResponse(request.requestId, 200, answer('translated'))
+  }
+
+  const res = await invokeProxy(proxy, makeProxyRequest({
+    path: '/v1/messages',
+    headers: { 'anthropic-version': '2023-06-01', [NATIVE_PROTOCOL_ONLY_HEADER]: '1' },
+    body: { model: 'gpt-5', max_tokens: 100, messages: [{ role: 'user', content: 'hi' }] },
+  }))
+  assert.equal(res.statusCode, 200)
+  assert.equal(JSON.parse(res.body).content?.[0]?.text, 'translated')
+  assert.deepEqual(attempts, [cheap.peerId])
+  assert.deepEqual(forwarded, [undefined], 'the header never reaches a seller')
+  assert.equal(sellerHealthOf(proxy, cheap, clock.now())?.failures ?? 0, 0)
+  assert.equal(sellerHealthOf(proxy, pricier, clock.now())?.failures ?? 0, 0)
+})
+
+test('the native-only header on an unpinned request is ignored when a routing service names a seller that must translate', async () => {
+  const { proxy, peers, calls } = makeRankedRoutingFixture([], [{ serviceId: 'model-a', peerId: 'a'.repeat(40) }])
+  const forwarded: Array<string | undefined> = []
+  ;(proxy as any)._node.sendRequest = async (peer: PeerInfo, request: SerializedHttpRequest) => {
+    calls.requests.push({ peer, request })
+    forwarded.push(request.headers[NATIVE_PROTOCOL_ONLY_HEADER])
+    return jsonResponse(request.requestId, 200, answer('translated'))
+  }
+
+  const res = await invokeProxy(proxy, makeProxyRequest({
+    path: '/v1/messages',
+    headers: { 'anthropic-version': '2023-06-01', [NATIVE_PROTOCOL_ONLY_HEADER]: '1' },
+    body: { model: 'antseed', max_tokens: 100, messages: [{ role: 'user', content: 'hi' }] },
+  }))
+  assert.doesNotMatch(res.body, /speaks the request's API natively/)
+  assert.equal(res.statusCode, 200, res.body)
+  assert.equal(JSON.parse(res.body).content?.[0]?.text, 'translated')
+  assert.equal(calls.routing, 1)
+  assert.deepEqual(calls.requests.map(entry => entry.peer.peerId), [peers[0]!.peerId])
+  assert.deepEqual(forwarded, [undefined], 'the header never reaches a seller')
 })
 
 test('a keepalive-only Chat stream translated to Messages is scored as an unfinished seller failure, not a success', async () => {

@@ -47,7 +47,7 @@ test('each test\'s block is in the rules fingerprint under the test\'s slot, wit
 
 test('a test\'s switch set away from the value the compat number stands for is named: once per switch, in the list\'s order', () => {
   const switches = [...new Map(METHODS.map((check) => [check.toggle.key, check.toggle.pinned] as const))]
-  assert.deepEqual(switches, [['tokenizerPrecheck', true], ['outputChecks', true], ['flips', true]])
+  assert.deepEqual(switches, [['tokenizerPrecheck', true], ['outputChecks', true], ['flips', true], ['billing', true]])
   // Tests behind one switch stand for one value of it.
   for (const check of METHODS) assert.equal(check.toggle.pinned, new Map(switches).get(check.toggle.key), check.slot)
   for (const [key, pinned] of switches) {

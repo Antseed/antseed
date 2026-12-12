@@ -17,7 +17,7 @@
  */
 
 /** The tests of the table: every finding with a record, by the id a verdict attributes it to. */
-export type CountedTestId = 'tokens' | 'output-cap' | 'output-echo' | 'output-offset' | 'flips'
+export type CountedTestId = 'tokens' | 'output-cap' | 'output-echo' | 'output-offset' | 'flips' | 'input-overhead' | 'billing'
 
 /** One test's line of the table. */
 export interface AuditTestRule {
@@ -26,9 +26,9 @@ export interface AuditTestRule {
 }
 
 /**
- * Today ("if the questions pass and there is no DIFF, call it SAME"): no test blocks a SAME. The pre-check and the echo
- * check's two findings count, so their flags are DIFFs. The cap check and FLIPS do not count: FLIPS flags too many honest
- * sellers to decide a verdict yet, and the cap check is switched off.
+ * Today ("if the questions pass and there is no DIFF, call it SAME"): no test blocks a SAME. The pre-check, the echo
+ * check's two findings, the input overhead check and the billing check count, so their flags are DIFFs. The cap check
+ * and FLIPS do not count: FLIPS flags too many honest sellers to decide a verdict yet, and the cap check is switched off.
  */
 export const AUDIT_TEST_COUNTS: Readonly<Record<CountedTestId, Readonly<AuditTestRule>>> = Object.freeze({
   tokens: Object.freeze({ counts: true, blocksSame: false }),
@@ -36,6 +36,8 @@ export const AUDIT_TEST_COUNTS: Readonly<Record<CountedTestId, Readonly<AuditTes
   'output-echo': Object.freeze({ counts: true, blocksSame: false }),
   'output-offset': Object.freeze({ counts: true, blocksSame: false }),
   flips: Object.freeze({ counts: false, blocksSame: false }),
+  'input-overhead': Object.freeze({ counts: true, blocksSame: false }),
+  billing: Object.freeze({ counts: true, blocksSame: false }),
 })
 
 const ruleOf = (id: string): Readonly<AuditTestRule> | null => (id in AUDIT_TEST_COUNTS ? AUDIT_TEST_COUNTS[id as CountedTestId] : null)

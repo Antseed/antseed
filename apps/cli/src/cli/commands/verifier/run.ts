@@ -112,6 +112,7 @@ import {
   type ProxyAuditEvidenceV1,
 } from '../../../verifier/proxy-evidence.js'
 import { openResponseAuthReader } from '../../../verifier/response-auth-reader.js'
+import { openRequestSpendReader, type RequestSpendReader } from '../../../verifier/spend-reader.js'
 import { writeEpochOverview } from '../../../verifier/epoch-overview.js'
 import {
   CONFIRMATION_ATTEMPTS,
@@ -1025,6 +1026,8 @@ export async function runVerifierRound(
       }
       const runLock = await acquirePidFileLock(join(evidenceDir, '.run.lock'))
       let responseAuthReader: Awaited<ReturnType<typeof openResponseAuthReader>> | null = null
+      // The buyer's spend feed, read-only: the billing check compares payments with signed usage. Null without one.
+      let spendReader: RequestSpendReader | null = null
       let status: VerifierStatusV1 | null = null
       let runProgress: VerifierRunProgress | null = null
       const enrollmentFailures = new Map<string, string>()
@@ -1088,6 +1091,7 @@ export async function runVerifierRound(
               const eligibility = classifyVerificationTargetServices(peer, services, {
                 minReputation: peerList.settings?.minPeerReputation ?? configBuyer.minPeerReputation,
                 priceCap,
+                billingEnabled: config.verifier?.billing !== false,
               })
               return eligibility.eligible || eligibility.code === 'model_not_advertised' ? null : eligibility.reason
             },
@@ -1319,6 +1323,7 @@ export async function runVerifierRound(
         const targetPolicyFor = (model: string): VerificationTargetPolicy => ({
           minReputation: buyerLimits.minPeerReputation,
           priceCap: priceCaps.caps.get(model)!,
+          billingEnabled: config.verifier?.billing !== false,
         })
         if (selectedPeerId && !resumeOnly) {
           const advertisedModels = runModels.filter((model) => {
@@ -1345,6 +1350,7 @@ export async function runVerifierRound(
           dataDir: globalOptions.dataDir,
           timeoutMs: config.verifier?.responseAuthWaitTimeoutMs,
         })
+        spendReader = await openRequestSpendReader({ dataDir: globalOptions.dataDir })
         const startedAtMs = Date.now()
         const runId = canonicalHashBytes32({
           domain: 'antseed-verifier-epoch-run-v1',
@@ -1747,6 +1753,7 @@ export async function runVerifierRound(
               responseAuthReader: responseAuthReader!,
               limiter: batchLimiter,
               requestTimeoutMs: config.verifier?.probeRequestTimeoutMs ?? 120_000,
+              spendReader,
             },
             reference: bankRouteOracle({
               model,
@@ -2540,6 +2547,7 @@ export async function runVerifierRound(
       } finally {
         runProgress?.finish()
         responseAuthReader?.close()
+        spendReader?.close()
         await runLock.release()
       }
 }

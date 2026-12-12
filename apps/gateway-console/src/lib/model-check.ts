@@ -1,7 +1,10 @@
 /**
- * On-chain model checks: auditors give each seller's offer of a model a
- * verdict, SAME (the genuine model) or DIFF (very likely a different one).
- * Routing keeps 10% of a DIFF offer's reputation, as the buyer does.
+ * On-chain verifier checks: auditors give each seller's offer of a model a
+ * verdict, SAME (the auditor's verdict that the seller serves the model; the
+ * audit says which checks ran and what they found) or DIFF (a verifier check
+ * failed: a different model, inflated token counts or impossible cache
+ * reporting; the audit says which). Routing keeps 10% of a DIFF offer's
+ * reputation, as the buyer does.
  */
 import type { ModelCheckView, Peer } from '../api/types'
 
@@ -11,12 +14,12 @@ export const DIFF_ROUTING_SHARE = 0.1
 export const DIFF_ROUTING_NOTE = `${Math.round(DIFF_ROUTING_SHARE * 100)}% in routing`
 
 export function modelCheckLabel(check: ModelCheckView): string {
-  return check.verdict === 'diff' ? 'Model check: DIFF' : 'Verified model'
+  return check.verdict === 'diff' ? 'Verifier check: DIFF' : 'Verified model'
 }
 
 export function modelCheckTitle(check: ModelCheckView): string {
   return check.verdict === 'diff'
-    ? `Auditors found this seller very likely serves a different model here, so routing counts only ${Math.round(DIFF_ROUTING_SHARE * 100)}% of its reputation for it.`
+    ? `A verifier check failed for this seller here, so routing counts only ${Math.round(DIFF_ROUTING_SHARE * 100)}% of its reputation for it. ${check.auditUrl ? 'Open' : 'See'} the audit for the reason.`
     : 'Auditors checked this seller and found it serves this model.'
 }
 
