@@ -48,6 +48,11 @@ export interface SellerAlertsOptions {
   sellerName: string;
   peerId?: string;
   env?: NodeJS.ProcessEnv;
+  /**
+   * Whether the seller is a TEE seller, which leaves the alert settings saved in its data dir out; `isTeeSeller(env)`
+   * when omitted.
+   */
+  teeSeller?: boolean;
   fetch?: typeof fetch;
   now?: () => number;
   log?: (line: string) => void;
@@ -91,6 +96,7 @@ export class SellerAlerts {
       dataDir: options.dataDir,
       ...(options.configPath ? { configPath: options.configPath } : { config: options.config }),
       ...(options.env ? { env: options.env } : {}),
+      ...(options.teeSeller !== undefined ? { teeSeller: options.teeSeller } : {}),
       now: this._now,
     });
     for (const [key, at] of Object.entries(readHistory(options.dataDir))) this._lastSent.set(key, { at, open: false });

@@ -72,6 +72,26 @@ test('loadConfig preserves the verification contract address', async () => {
   );
 });
 
+test('loadConfig keeps seller.verifiers, which seller start reads to pick its verifiers', async () => {
+  await withTempConfig(
+    JSON.stringify({ seller: { verifiers: ['antseed-verifier', 'other-verifier'] } }),
+    async (configPath) => {
+      assert.deepEqual((await loadConfig(configPath)).seller.verifiers, ['antseed-verifier', 'other-verifier']);
+    },
+  );
+  assert.deepEqual(configFromObject({ seller: { verifiers: ['antseed-verifier'] } }).seller.verifiers, ['antseed-verifier']);
+  assert.equal(configFromObject({}).seller.verifiers, undefined);
+  assert.equal(configFromObject({ seller: {} }).seller.verifiers, undefined);
+  // Only a list is read; an empty list stays empty (no verifiers).
+  assert.equal(configFromObject({ seller: { verifiers: 'antseed-verifier' } }).seller.verifiers, undefined);
+  assert.deepEqual(configFromObject({ seller: { verifiers: [] } }).seller.verifiers, []);
+  // The loaded list is a copy of the input's.
+  const input = { seller: { verifiers: ['antseed-verifier'] } };
+  const loaded = configFromObject(input);
+  input.seller.verifiers.push('other-verifier');
+  assert.deepEqual(loaded.seller.verifiers, ['antseed-verifier']);
+});
+
 test('createDefaultConfig uses a higher seller concurrency default', () => {
   const config = createDefaultConfig();
 

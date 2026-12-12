@@ -518,6 +518,7 @@ function mergeSellerConfig(
       ...(typeof defaults.maxUploadBodyBytes === 'number' ? { maxUploadBodyBytes: defaults.maxUploadBodyBytes } : {}),
       ...(typeof defaults.maxInFlightRequestBytes === 'number' ? { maxInFlightRequestBytes: defaults.maxInFlightRequestBytes } : {}),
       ...(defaults.blockedBuyers ? { blockedBuyers: [...defaults.blockedBuyers] } : {}),
+      ...(defaults.verifiers ? { verifiers: [...defaults.verifiers] } : {}),
       ...(typeof defaults.maxInboundConnections === 'number' ? { maxInboundConnections: defaults.maxInboundConnections } : {}),
       ...(typeof defaults.maxInboundConnectionsPerIp === 'number' ? { maxInboundConnectionsPerIp: defaults.maxInboundConnectionsPerIp } : {}),
       ...metadataLimit,
@@ -560,6 +561,12 @@ function mergeSellerConfig(
       ? { blockedBuyers: value['blockedBuyers'] as string[] }
       : defaults.blockedBuyers
         ? { blockedBuyers: [...defaults.blockedBuyers] }
+        : {}),
+    // A list, as `verifiersFromRawConfig` reads it: `seller start` loads its provers from it.
+    ...(Array.isArray(value['verifiers'])
+      ? { verifiers: [...value['verifiers']] as string[] }
+      : defaults.verifiers
+        ? { verifiers: [...defaults.verifiers] }
         : {}),
     ...(typeof value['maxInboundConnections'] === 'number'
       ? { maxInboundConnections: value['maxInboundConnections'] }

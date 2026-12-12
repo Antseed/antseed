@@ -41,6 +41,27 @@ export async function readDaemonState(dataDir: string): Promise<Record<string, u
   }
 }
 
+/** Whether daemon.state.json was written by a seller that is still running (rewritten within `SELLER_STALE_MS`). */
+export function isDaemonStateFresh(state: Record<string, unknown> | null | undefined, now = Date.now()): boolean {
+  const updatedAt = numOrNull(state?.updatedAt)
+  return updatedAt !== null && now - updatedAt < SELLER_STALE_MS
+}
+
+/** The field a running seller writes into daemon.state.json, which `runningSellerTeeMode` reads back. */
+export function sellerModeState(teeSeller: boolean): { teeSeller: boolean } {
+  return { teeSeller }
+}
+
+/**
+ * Whether the seller running from this data dir is a TEE seller, as it recorded at start: another process (the CLI,
+ * the dashboard, the gateway) may not share the environment that made it one. Null when no seller runs there, or
+ * it is one from before the field.
+ */
+export async function runningSellerTeeMode(dataDir: string, now = Date.now()): Promise<boolean | null> {
+  const state = await readDaemonState(dataDir)
+  return isDaemonStateFresh(state, now) && typeof state?.teeSeller === 'boolean' ? state.teeSeller : null
+}
+
 const HEALTH_ORDER: Record<SellerModelHealth['status'], number> = { failing: 0, unknown: 1, healthy: 2 }
 
 function parseHealthStatus(entry: Record<string, unknown>): SellerModelHealth['status'] {
@@ -122,7 +143,7 @@ export async function readSellerStatus(dataDir: string | null, version: string, 
   const updatedAt = numOrNull(state?.updatedAt)
   return {
     available: true,
-    running: updatedAt !== null && now - updatedAt < SELLER_STALE_MS,
+    running: isDaemonStateFresh(state, now),
     dataDir,
     peerId: strOrNull(state?.peerId),
     provider: strOrNull(state?.provider),
