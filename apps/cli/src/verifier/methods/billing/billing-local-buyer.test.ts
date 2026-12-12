@@ -15,6 +15,7 @@ import { join } from 'node:path'
 import test, { after, before } from 'node:test'
 import { randomBytes } from 'node:crypto'
 import { Wallet } from 'ethers'
+import localPlugin from '@antseed/router-local'
 import {
   BuyerPaymentManager,
   ChannelStore,
@@ -457,4 +458,82 @@ test('local buyer: billing probes stay on the API the check chose, though the se
   assert.equal(result.record.outcome, 'clean', result.record.reason ?? '')
   // Normal requests still go to the cheaper offer, translated.
   assert.deepEqual(result.after.map((exchange) => exchange.path), ['/v1/chat/completions'])
+})
+
+test('local buyer: pinned native billing probes enforce the buyer policy price cap against the dispatched native offer while ordinary pinned requests still use the cheaper offer', async () => {
+  // One seller, one model: Chat Completions at $1/$2 (within the buyer's $2/$4 cap) and Messages at $5/$20 (above it).
+  const dataDir = await mkdtemp(join(home, 'buyer-'))
+  const wallet = sellerWallet()
+  const peers: PeerInfo[] = [{
+    peerId: wallet.peerId as PeerInfo['peerId'],
+    lastSeen: Date.now(),
+    providers: ['mock-chat', 'mock-messages'],
+    onChainReputationScore: 80,
+    displayName: 'Example Seller',
+    providerPricing: {
+      'mock-chat': { defaults: { inputUsdPerMillion: 1, outputUsdPerMillion: 2 } },
+      'mock-messages': { defaults: { inputUsdPerMillion: 5, outputUsdPerMillion: 20 } },
+    },
+    providerServiceApiProtocols: {
+      'mock-chat': { services: { [CLAUDE]: ['openai-chat-completions'] } },
+      'mock-messages': { services: { [CLAUDE]: ['anthropic-messages'] } },
+    },
+  }]
+  const router = await localPlugin.createRouter({ ANTSEED_MAX_PRICING_JSON: JSON.stringify({ defaults: { inputUsdPerMillion: 2, outputUsdPerMillion: 4 } }) })
+  const dispatched: Array<{ path: string; provider: string | undefined }> = []
+  const node = Object.assign(new EventEmitter(), {
+    getChannelBinding: () => 'c'.repeat(64),
+    router,
+    buyerIdentities: () => [],
+    sendRequest: async (_peer: PeerInfo, request: SerializedHttpRequest): Promise<SerializedHttpResponse> => {
+      dispatched.push({ path: request.path, provider: request.headers['x-antseed-provider'] })
+      const body = request.path === '/v1/messages'
+        ? {
+          id: 'msg_1', type: 'message', role: 'assistant', model: CLAUDE, content: [{ type: 'text', text: 'OK' }],
+          stop_reason: 'end_turn', stop_sequence: null, usage: { input_tokens: 12, output_tokens: 1 },
+        }
+        : {
+          id: 'chatcmpl-1', object: 'chat.completion', created: 0, model: CLAUDE,
+          choices: [{ index: 0, message: { role: 'assistant', content: 'OK' }, finish_reason: 'stop' }],
+          usage: { prompt_tokens: 12, completion_tokens: 1, total_tokens: 13 },
+        }
+      return { requestId: request.requestId, statusCode: 200, headers: { 'content-type': 'application/json' }, body: new TextEncoder().encode(JSON.stringify(body)) }
+    },
+  })
+  const proxy = new BuyerProxy({
+    adaptiveRouting: { spreadTolerance: 0, explorationRate: 0 },
+    port: 0,
+    dataDir,
+    node: node as never,
+    referencePrices: createReferencePriceSource({ fetchPrices: async () => null }),
+  })
+  ;(proxy as any)._getPeers = async () => peers
+  ;(proxy as any)._cachedPeers = peers
+  ;(proxy as any)._cacheLastUpdatedAtMs = Date.now()
+  ;(proxy as any)._mergeStateFile = async () => {}
+  const server = (proxy as any)._server as import('node:http').Server
+  await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve))
+  const { port } = server.address() as AddressInfo
+  assert.notEqual(port, 8377)
+  const send = async (headers: Record<string, string>) => {
+    const answer = await fetch(`http://127.0.0.1:${port}/v1/messages`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json', 'anthropic-version': '2023-06-01', 'x-antseed-pin-peer': wallet.peerId, ...headers },
+      body: JSON.stringify({ model: CLAUDE, max_tokens: 16, messages: [{ role: 'user', content: 'Reply with OK.' }] }),
+    })
+    return { status: answer.status, body: await answer.text() }
+  }
+  try {
+    // The billing probe stays on the Messages offer, which the buyer's price policy refuses: nothing reaches the seller.
+    const probe = await send({ [NATIVE_PROTOCOL_ONLY_HEADER]: '1' })
+    assert.equal(probe.status, 502, probe.body)
+    assert.deepEqual(dispatched, [])
+    // The buyer's own pinned request still goes to the cheaper Chat offer, translated.
+    const ordinary = await send({})
+    assert.equal(ordinary.status, 200, ordinary.body)
+    assert.deepEqual(dispatched, [{ path: '/v1/chat/completions', provider: 'mock-chat' }])
+  } finally {
+    await new Promise<void>((resolve) => server.close(() => resolve()))
+    ;(proxy as any)._spendAttribution?.close()
+  }
 })

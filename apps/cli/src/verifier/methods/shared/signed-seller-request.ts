@@ -30,9 +30,6 @@ export type VerifierProbePath = '/v1/chat/completions' | '/v1/messages' | '/v1/r
 
 export const VERIFIER_PROBE_PATHS: readonly VerifierProbePath[] = Object.freeze(['/v1/chat/completions', '/v1/messages', '/v1/responses'] as const)
 
-/** The headers every probe sends itself; none is ever taken from `extraHeaders`. */
-const MANDATORY_HEADERS: ReadonlySet<string> = new Set(['content-type', 'x-antseed-pin-peer', 'x-antseed-request-id', 'x-antseed-capture-response-auth-preimages'])
-
 export interface SignedSellerRequestInput {
   proxyBaseUrl: string
   peerId: string
@@ -70,7 +67,34 @@ export interface SignedSellerRequestInput {
 
 /** Times one request is sent before it counts as failed: the pre-check's and the output checks' alike. */
 export const SIGNED_REQUEST_TRIES = 2
-const SIGNED_REQUEST_TIMEOUT_MS = 60_000
+/** The longest a single try may take, whatever the caller's `requestTimeoutMs`. */
+export const SIGNED_REQUEST_TIMEOUT_MS = 60_000
+
+/** The transport fields of a seller request that every audit screen copies from its own input. */
+export type SellerAskTransport = Pick<SignedSellerRequestInput, 'proxyBaseUrl' | 'responseAuthReader' | 'limiter' | 'requestTimeoutMs' | 'fetchFn'>
+
+/**
+ * What a request to `seller` needs: the screen's transport, the seller's identity, and what stops it (the audit's signal
+ * and the seller's clock, each only when given).
+ */
+export function sellerAskInput(
+  transport: SellerAskTransport,
+  seller: { peerId: string; service: string; serviceAliases?: readonly string[] },
+  stop: { signal?: AbortSignal; clock?: SellerClock },
+): Omit<SignedSellerRequestInput, 'onSend'> {
+  return {
+    proxyBaseUrl: transport.proxyBaseUrl,
+    peerId: seller.peerId,
+    service: seller.service,
+    serviceAliases: seller.serviceAliases,
+    responseAuthReader: transport.responseAuthReader,
+    limiter: transport.limiter,
+    requestTimeoutMs: transport.requestTimeoutMs,
+    fetchFn: transport.fetchFn,
+    ...(stop.signal ? { signal: stop.signal } : {}),
+    ...(stop.clock ? { clock: stop.clock } : {}),
+  }
+}
 
 /**
  * The wait before the next try after a 429 or a 5xx: the seller's `Retry-After`, at most `maxMs`, or `defaultMs` when it
@@ -136,7 +160,6 @@ export async function sendSignedRequest<SellerRequest extends SignedSellerReques
     return record
   }
   const url = `${input.proxyBaseUrl.replace(/\/$/, '')}${path}`
-  const extraHeaders = optionalHeaders(input.extraHeaders)
   // Set by a try answered 429 or 5xx: how long to wait before the next one.
   let waitMs = 0
   for (let attempt = 1; attempt <= SIGNED_REQUEST_TRIES; attempt += 1) {
@@ -167,16 +190,16 @@ export async function sendSignedRequest<SellerRequest extends SignedSellerReques
         const live = input.clock?.start()
         out = input.clock !== undefined
         const signals = [AbortSignal.timeout(timeoutMs), ...(live ? [live] : []), ...(input.signal ? [input.signal] : [])]
+        // The headers every probe sends itself; none is ever taken from `extraHeaders`.
+        const requiredHeaders: Record<string, string> = {
+          'content-type': 'application/json',
+          'x-antseed-pin-peer': input.peerId,
+          'x-antseed-request-id': requestId,
+          'x-antseed-capture-response-auth-preimages': '1',
+        }
         const answer = await (input.fetchFn ?? fetch)(url, {
           method: 'POST',
-          headers: {
-            // First, so no mandatory header below can be replaced by one of them.
-            ...extraHeaders,
-            'content-type': 'application/json',
-            'x-antseed-pin-peer': input.peerId,
-            'x-antseed-request-id': requestId,
-            'x-antseed-capture-response-auth-preimages': '1',
-          },
+          headers: { ...optionalHeaders(input.extraHeaders, requiredHeaders), ...requiredHeaders },
           body,
           signal: AbortSignal.any(signals),
         })
@@ -321,12 +344,12 @@ export function assertRequestIdentities(
   if (authenticated.some(({ request, id }) => id !== null && !request.requestIds.includes(id))) throw new Error(messages.authenticatedNotAttempt)
 }
 
-/** The extra headers of a request, lower-cased, without any mandatory header or a value that is not a string. */
-function optionalHeaders(extra: Readonly<Record<string, string>> | undefined): Record<string, string> {
+/** The extra headers of a request, lower-cased, without any of the `required` ones or a value that is not a string. */
+function optionalHeaders(extra: Readonly<Record<string, string>> | undefined, required: Readonly<Record<string, string>>): Record<string, string> {
   const headers: Record<string, string> = {}
   for (const [name, value] of Object.entries(extra ?? {})) {
     const key = name.toLowerCase()
-    if (typeof value !== 'string' || MANDATORY_HEADERS.has(key)) continue
+    if (typeof value !== 'string' || Object.hasOwn(required, key)) continue
     headers[key] = value
   }
   return headers

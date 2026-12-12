@@ -1,3 +1,5 @@
+import { untilAbortedOr } from '../../utils.js'
+
 /**
  * The votes of a model's sellers that a check's crowds share in one run, measured or still in flight: each seller's own
  * first ask, or one sent for another seller's crowd. A vote that ends without a measure is dropped, so the next crowd
@@ -45,5 +47,30 @@ export function createCrowdVoteCache<Vote>(isMeasured: (vote: Vote) => boolean):
       if (replacement && replacement !== known) return waitForVote(replacement)
       return askAfresh()
     },
+  }
+}
+
+/**
+ * One crowd's time: `signal` ends when `timeLimitMs` is up or `stop` fires (the audited seller's clock). `waitForVote`
+ * waits for a vote until then, null when the time ran out first, and `timedOut` says whether any vote was still pending
+ * at that point (a vote that failed in time is no timeout).
+ */
+export interface CrowdDeadline {
+  signal: AbortSignal
+  waitForVote: <Vote>(pending: Promise<Vote>) => Promise<Vote | null>
+  timedOut: () => boolean
+}
+
+export function createCrowdDeadline(timeLimitMs: number, stop?: AbortSignal): CrowdDeadline {
+  const signal = AbortSignal.any([AbortSignal.timeout(timeLimitMs), ...(stop ? [stop] : [])])
+  let pending = false
+  return {
+    signal,
+    waitForVote: async <Vote>(vote: Promise<Vote>): Promise<Vote | null> => {
+      const answer = await untilAbortedOr(vote, signal, null)
+      if (answer === null) pending = true
+      return answer
+    },
+    timedOut: () => pending,
   }
 }

@@ -32,6 +32,10 @@ import { ConcurrencyLimiter } from './audit-concurrency.js'
 import { readingsOfEvidence, validateCheckRecordsAgainstSummary } from './audit-checks.js'
 import { createBillingScreen, measureBillingReference, validateBilling } from './methods/billing/billing.js'
 import { mockBuyerProxy, mockReferenceAsk, sellerWallet } from './methods/billing/billing.test-support.js'
+import { INPUT_OVERHEAD_RULE, createInputOverheadScreen, measureInputOverheadReference } from './methods/input-overhead/input-overhead.js'
+import { waitUnlessStopped } from './methods/shared/signed-seller-request.js'
+import { INPUT_OVERHEAD_CHECK, boundedProbeClock } from './methods/input-overhead/method.js'
+import type { SellerAudit } from './audit-method.js'
 import { writeJsonAtomic } from './atomic-files.js'
 import { kbfAuditBatches } from './kbf-batching.js'
 import {
@@ -48,6 +52,7 @@ import {
 import type { ProxyAuditEvidenceV1, ProxyAuditSkipEvidenceV1 } from './proxy-evidence.js'
 import { createResponseAuthReader, type ResponseAuthReader } from './response-auth-reader.js'
 import { referenceFixture } from './model-audit-fixtures.test-support.js'
+import { referenceAsk } from './seller-audit.test-support.js'
 import type { SellerClock } from './methods/shared/seller-clock.js'
 
 function peer(overrides: Partial<PeerInfo> = {}): PeerInfo {
@@ -1606,6 +1611,8 @@ async function auditWithBilling(t: TestContext, options: {
   questionMs: number
   gapMs: number
   onBillingCall?: (call: number) => void
+  /** The seller's connection drops when the audit stops it: a batch still out then fails rather than answers. */
+  dropWhenStopped?: boolean
   /** An earlier attempt's checkpoint this audit resumes from. */
   resume?: ModelVerificationResumeInput
   auditId?: string
@@ -1638,6 +1645,7 @@ async function auditWithBilling(t: TestContext, options: {
       const requestId = new Headers(init?.headers).get('x-antseed-request-id')!
       // The seller takes its share of the questions' time to answer each batch.
       t.mock.timers.tick(options.questionMs / (count / 10))
+      if (options.dropWhenStopped && init?.signal?.aborted) throw new DOMException('aborted', 'AbortError')
       return Response.json({
         choices: [{ message: { content: correctAnswers(body) }, finish_reason: 'stop' }],
         usage: { completion_tokens: 20, completion_tokens_details: { reasoning_tokens: 0 } },
@@ -1957,4 +1965,228 @@ test('a slow input overhead reference after the tokenizer pre-check\'s requests 
     t.mock.timers.reset()
     await rm(directory, { recursive: true, force: true })
   }
+})
+
+test('classifyVerificationTarget, auditableSellers, and sellerOfferTerms enforce the audit price cap and terms on the dispatched native billing offer', () => {
+  const id = (byte: string) => byte.repeat(20) as PeerId
+  const model = 'claude-sonnet-5'
+  const offer = (input: number, output: number) => ({
+    defaults: { inputUsdPerMillion: input, outputUsdPerMillion: output },
+    services: { [model]: { inputUsdPerMillion: input, outputUsdPerMillion: output } },
+  })
+  const policy = {
+    minReputation: 50,
+    priceCap: { ...targetPolicy.priceCap, model, reference: { inputUsdPerMillion: 2, outputUsdPerMillion: 4 } },
+  }
+  const twoOffers = (peerId: PeerId, chat: ReturnType<typeof offer>, messages: ReturnType<typeof offer>) => peer({
+    peerId,
+    providers: ['openai-compat', 'anthropic'],
+    providerPricing: { 'openai-compat': chat, anthropic: messages },
+    providerServiceApiProtocols: {
+      'openai-compat': { services: { [model]: ['openai-chat-completions'] } },
+      anthropic: { services: { [model]: ['anthropic-messages'] } },
+    },
+    reputationScore: 90,
+  } as Partial<PeerInfo>)
+  // The billing check probes the Messages offer natively: its price, above the cap, is the one the audit pays.
+  const mixed = twoOffers(id('f1'), offer(1, 2), offer(5, 20))
+  const classified = classifyVerificationTarget(mixed, model, policy)
+  assert.equal(classified.eligible, false, JSON.stringify(classified))
+  assert.equal((classified as { code?: string }).code, 'price_above_reference')
+  assert.deepEqual(auditableSellers([mixed], [model], policy), [])
+  assert.deepEqual(sellerOfferTerms(mixed, model).pricing, { inputUsdPerMillion: 5, outputUsdPerMillion: 20 })
+
+  // Both offers within the cap: audited, and the billing check reads the Messages offer's prices.
+  const within = twoOffers(id('f2'), offer(1, 2), offer(1.5, 3))
+  assert.equal(classifyVerificationTarget(within, model, policy).eligible, true)
+  assert.deepEqual(sellerOfferTerms(within, model).pricing, { inputUsdPerMillion: 1.5, outputUsdPerMillion: 3 })
+})
+
+test('the native billing offer gates a seller only when the billing check is on', () => {
+  const id = (byte: string) => byte.repeat(20) as PeerId
+  const model = 'claude-sonnet-5'
+  const offer = (input: number, output: number) => ({
+    defaults: { inputUsdPerMillion: input, outputUsdPerMillion: output },
+    services: { [model]: { inputUsdPerMillion: input, outputUsdPerMillion: output } },
+  })
+  const capped = { ...targetPolicy.priceCap, model, reference: { inputUsdPerMillion: 2, outputUsdPerMillion: 4 } }
+  const twoOffers = (peerId: PeerId, messages: ReturnType<typeof offer>) => peer({
+    peerId,
+    providers: ['openai-compat', 'anthropic'],
+    providerPricing: { 'openai-compat': offer(1, 2), anthropic: messages },
+    providerServiceApiProtocols: {
+      'openai-compat': { services: { [model]: ['openai-chat-completions'] } },
+      anthropic: { services: { [model]: ['anthropic-messages'] } },
+    },
+    reputationScore: 90,
+  } as Partial<PeerInfo>)
+  // Both sellers' Chat offers are within the cap; one's native Messages offer is dearer, the other's is invalid.
+  const sellers = [
+    { seller: twoOffers(id('f3'), offer(5, 20)), code: 'price_above_reference' },
+    { seller: twoOffers(id('f4'), offer(-1, 2)), code: 'policy_rejected' },
+  ]
+
+  // With the billing check off no native probe is sent, so the native offer blocks none of the other checks.
+  const off = { minReputation: 50, priceCap: capped, billingEnabled: false }
+  for (const { seller } of sellers) {
+    assert.deepEqual(classifyVerificationTarget(seller, model, off), { eligible: true, service: model })
+    assert.deepEqual(classifyVerificationTargetServices(seller, [model], off), { eligible: true, service: model })
+  }
+  assert.deepEqual(auditableSellers(sellers.map(({ seller }) => seller), [model], off).map((entry) => entry.peerId), [id('f3'), id('f4')])
+
+  // With it on, or left unset, the audit would pay the native offer, so both sellers are refused.
+  for (const on of [
+    { minReputation: 50, priceCap: capped, billingEnabled: true },
+    { minReputation: 50, priceCap: capped },
+  ]) {
+    for (const { seller, code } of sellers) {
+      const classified = classifyVerificationTarget(seller, model, on)
+      assert.equal(classified.eligible, false, JSON.stringify(classified))
+      assert.equal((classified as { code?: string }).code, code)
+      const byServices = classifyVerificationTargetServices(seller, [model], on)
+      assert.equal((byServices as { code?: string }).code, code)
+    }
+    assert.deepEqual(auditableSellers(sellers.map(({ seller }) => seller), [model], on), [])
+  }
+})
+
+test('a billing check stopped when the first question batch hits the audit deadline is recorded as stopped without sending any billing call', async (t) => {
+  // The first question batch alone takes 61 minutes of the audit's hour, and the seller's answer is cut off with it.
+  const run = await auditWithBilling(t, { auditMaxTimeoutMs: 60 * 60_000, questionMs: 4 * 61 * 60_000, gapMs: 11_500, dropWhenStopped: true })
+  assert.equal(run.evidence.exchanges[0]!.status, 'failed')
+  assert.equal(run.evidence.exchanges[0]!.outcomeReason?.code, 'deadline_exceeded')
+  assert.equal(run.billingCalls, 0)
+  const billing = run.evidence.billing
+  assert.ok(billing, 'the evidence stores the billing check')
+  assert.equal(billing.outcome, 'inconclusive')
+  assert.equal(billing.reason, 'the audit was stopped before the billing check started')
+  assert.deepEqual(billing.sessions, [])
+  assert.equal(billing.judgement!.answeredCalls, 0)
+  assert.equal(run.result.billing?.outcome, 'inconclusive')
+  validateBilling(JSON.parse(JSON.stringify(billing)), { auditedPeerId: run.peerId, auditedService: run.evidence.target.service })
+  validateCheckRecordsAgainstSummary(run.evidence, run.result)
+})
+
+test('a long input-overhead probe exceeding a short seller idle timeout ends inconclusive without preventing the audit questions from running', async () => {
+  const directory = await mkdtemp(join(tmpdir(), 'antseed-verifier-overhead-idle-'))
+  try {
+    const service = 'GPT-5.6-SOL'
+    const target = peer()
+    const count = 40
+    const reader = verifiedReader()
+    let longAsks = 0
+    const fetchFn: typeof fetch = async (_url, init) => {
+      const body = JSON.parse(new TextDecoder().decode(init!.body as Uint8Array)) as Record<string, unknown>
+      const content = (body.messages as Array<{ content: string }>).at(-1)!.content
+      const requestId = new Headers(init?.headers).get('x-antseed-request-id')!
+      if (content.length >= INPUT_OVERHEAD_RULE.textChars) {
+        // The long text takes longer than the seller's idle limit, far less than the request's own time limit.
+        longAsks += 1
+        await waitUnlessStopped(350, init?.signal ?? undefined)
+        if (init?.signal?.aborted) throw new DOMException('aborted', 'AbortError')
+        return new Response('unavailable', { status: 503 })
+      }
+      return Response.json({
+        choices: [{ message: { content: correctAnswers(body) }, finish_reason: 'stop' }],
+        usage: { completion_tokens: 20, completion_tokens_details: { reasoning_tokens: 0 } },
+      }, { headers: {
+        'x-antseed-request-id': requestId,
+        'x-antseed-input-tokens': '100', 'x-antseed-output-tokens': '20', 'x-antseed-total-tokens': '120',
+        'x-antseed-input-usd-per-million': '1', 'x-antseed-output-usd-per-million': '2',
+        'x-antseed-estimated-cost-usd': '0.00014', 'x-antseed-token-source': 'usage',
+        'x-antseed-provider': 'test', 'x-antseed-service': service,
+      } })
+    }
+    const measured = await measureInputOverheadReference({ ask: referenceAsk() })
+    const inputOverhead = createInputOverheadScreen({
+      sellers: [{ peerId: target.peerId, service }],
+      reference: async () => measured,
+      proxyBaseUrl: 'http://127.0.0.1:8377',
+      responseAuthReader: reader,
+      limiter: new ConcurrencyLimiter(2),
+      requestTimeoutMs: 5_000,
+      fetchFn,
+    })
+    const result = await verifyModelTarget({
+      context: {
+        proxy: { baseUrl: 'http://127.0.0.1:8377', statePath: join(directory, 'buyer.state.json'), pid: process.pid, peers: [target] },
+        evidenceDir: directory,
+        requestTimeoutMs: 5_000,
+        auditTimeoutMs: 150,
+        auditMaxTimeoutMs: 10_000,
+        responseAuthReader: reader,
+        batchConcurrency: 1,
+        batchConcurrencyPromotionLatencyMs: 30_000,
+        batchLimiter: new ConcurrencyLimiter(1),
+        fetchFn,
+        sleepFn: async () => undefined,
+        inputOverhead,
+      },
+      target,
+      service,
+      reference: reference(count),
+    })
+    assert.ok(longAsks > 0, 'the seller was asked the long text')
+    if (result.status === 'SKIPPED') throw new Error(`unexpected skip: ${result.reason}`)
+    const evidence = JSON.parse(await readFile(result.evidencePath, 'utf8')) as ProxyAuditEvidenceV1
+    assert.equal(evidence.inputOverhead?.outcome, 'inconclusive')
+    assert.deepEqual(evidence.exchanges.map((exchange) => exchange.status), ['succeeded', 'succeeded', 'succeeded', 'succeeded'])
+    assert.equal(result.parsedProbeCount, count)
+    assert.equal(result.questionsStatus, 'SAME')
+    assert.equal(result.status, 'SAME')
+  } finally {
+    await rm(directory, { recursive: true, force: true })
+  }
+})
+
+test('the long input-overhead probe still ends at once when the audit itself is stopped while it is out, and its own time limit never stops the audit', async () => {
+  // A parent clock as the audit keeps it, with a long idle limit: only the audit's own stop can end the probe here.
+  const audit = new AbortController()
+  const parent: SellerClock = { signal: audit.signal, start: () => audit.signal, finish: () => {}, idleMs: 60_000 }
+  const service = 'GPT-5.6-SOL'
+  const target = peer()
+  let longSignal: AbortSignal | null = null
+  let abortedAfterMs: number | null = null
+  const fetchFn: typeof fetch = async (_url, init) => {
+    const body = JSON.parse(new TextDecoder().decode(init!.body as Uint8Array)) as Record<string, unknown>
+    const content = (body.messages as Array<{ content: string }>).at(-1)!.content
+    assert.ok(content.length >= INPUT_OVERHEAD_RULE.textChars, 'only the long text is asked')
+    const signal = init!.signal!
+    longSignal = signal
+    const sent = Date.now()
+    // The seller never answers: the request ends only when its signal fires.
+    await new Promise<void>((resolve) => signal.addEventListener('abort', () => resolve(), { once: true }))
+    abortedAfterMs = Date.now() - sent
+    throw new DOMException('aborted', 'AbortError')
+  }
+  const measured = await measureInputOverheadReference({ ask: referenceAsk() })
+  const own = createInputOverheadScreen({
+    sellers: [{ peerId: target.peerId, service }],
+    reference: async () => measured,
+    proxyBaseUrl: 'http://127.0.0.1:8377',
+    responseAuthReader: verifiedReader(),
+    limiter: new ConcurrencyLimiter(2),
+    requestTimeoutMs: 60_000,
+    fetchFn,
+  })
+  const screen = INPUT_OVERHEAD_CHECK.screen(own as never)
+  const checked = screen.check({ seller: { peerId: target.peerId, service }, bank: reference(40), clock: parent } as unknown as SellerAudit)
+  while (longSignal === null) await waitUnlessStopped(5, undefined)
+  assert.equal((longSignal as AbortSignal).aborted, false)
+  audit.abort()
+  const record = await checked as { outcome?: string } | null
+  assert.equal((longSignal as AbortSignal).aborted, true, 'the audit\'s stop reaches the probe')
+  assert.ok(abortedAfterMs !== null && abortedAfterMs < 1_000, `the probe ended ${abortedAfterMs}ms after the audit stopped`)
+  assert.notEqual(record?.outcome, 'clean')
+  assert.notEqual(record?.outcome, 'inflated')
+
+  // The probe's own limit ends only the probe: the audit's clock runs on, and closing it leaves no timer behind.
+  const quiet = new AbortController()
+  const bounded = boundedProbeClock({ signal: quiet.signal, start: () => quiet.signal, finish: () => {}, idleMs: 30 })
+  const out = bounded.start()
+  await waitUnlessStopped(200, out)
+  assert.equal(out.aborted, true, 'the probe stops after its idle limit')
+  assert.equal(quiet.signal.aborted, false, 'the audit is not stopped by the probe\'s limit')
+  bounded.finish(false)
+  bounded.close()
 })

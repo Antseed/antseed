@@ -5897,6 +5897,8 @@ export class BuyerProxy {
     const policyRouter = router as BuyerPolicyRouter | null | undefined
     const selectedPlan = routingPlans.get(selectedPeer.peerId)
       ?? resolvePeerRoutePlan(selectedPeer, requestProtocol, requestedService, explicitProvider, pinnedRouteOptions)
+    // Dispatch takes the plan the policy checks below judged, never a route chosen again from the provider list.
+    if (selectedPlan && !routingPlans.has(selectedPeer.peerId)) routingPlans.set(selectedPeer.peerId, selectedPlan)
     const pinnedServiceId = selectedPlan?.serviceId ?? requestedService
     const missingRequired = selectedPlan
       ? findMissingRouteParameters(selectedPeer, selectedPlan, pinnedServiceId, requiredParameters)
@@ -5912,6 +5914,9 @@ export class BuyerProxy {
       }))
     }
     const pinnedRequest = pinnedServiceId ? withRoutedModel(serializedReq, pinnedServiceId) : serializedReq
+    // The request as the planned provider receives it: the policy checks judge that provider's offer, which is the one
+    // dispatched and billed, not the one the router would pick for the model by itself.
+    const pinnedPolicyRequest = selectedPlan ? withProviderHeader(pinnedRequest, selectedPlan.provider) : pinnedRequest
     // A hard pin cannot escape the gateway's policy: an excluded seller is
     // refused rather than silently swapped for another. Only the gateway
     // policy and the buyer's hard limits judge a pin, never the buyer's
@@ -5929,7 +5934,6 @@ export class BuyerProxy {
       })
       const reasons = pinnedPeerExclusionReasons(requestPolicy, facts, requestedService)
       if (freeOnly && selectedPlan) {
-        const pinnedPolicyRequest = withProviderHeader(pinnedRequest, selectedPlan.provider)
         const nativeBillingReason = this._nativeBillingExclusion(selectedPeer, pinnedPolicyRequest, selectedPlan.selection?.requiresTransform === true)
         if (nativeBillingReason) reasons.push(nativeBillingReason)
       }
@@ -5945,7 +5949,7 @@ export class BuyerProxy {
         }))
       }
     }
-    if (!peerAllowedByPolicy(policyRouter, pinnedRequest, selectedPeer)) {
+    if (!peerAllowedByPolicy(policyRouter, pinnedPolicyRequest, selectedPeer)) {
       log(`Pinned peer ${selectedPeer.peerId.slice(0, 12)}... filtered out by buyer routing policy`)
       return dispatchFailure(502, { 'content-type': 'text/plain' },
         `Pinned peer ${selectedPeer.peerId.slice(0, 12)}... is outside your buyer routing policy. `

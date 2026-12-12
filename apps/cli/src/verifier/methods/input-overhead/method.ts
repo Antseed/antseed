@@ -12,12 +12,22 @@ import {
   summarizeInputOverhead,
   validateInputOverhead,
 } from './input-overhead.js'
+import type { SellerClock } from '../shared/seller-clock.js'
+import { SIGNED_REQUEST_TIMEOUT_MS } from '../shared/signed-seller-request.js'
 
 /**
  * The input overhead check as the list of tests holds it (`../index.ts`): how its record is read, and how a run and an
  * audit run it. Inflated input is a DIFF of its own (`input-overhead`, a billing finding): the seller bills input the
  * buyer never sent. It is flag-only (`AUDIT_TEST_COUNTS`): no result never keeps an audit from SAME. Every seller is
  * asked the run's long text; it reads no other test's record.
+ *
+ * The long text is built of several sections, each of a different structure, so no one line grammar runs through it.
+ * A local text generator can in principle still be learned by a seller that wants to answer it alone honestly; the
+ * backstop is the crowd (the model's other sellers backing the reference) and confirmation by a second, independent
+ * auditor.
+ *
+ * The long text is asked before the questions on a clock of its own (`boundedProbeClock`): a seller slow on the long
+ * text ends this check inconclusive, without stopping the audit, while the audit's own stop still ends it at once.
  */
 export const INPUT_OVERHEAD_CHECK: RecordCheck<'inputOverhead'> = {
   slot: 'inputOverhead',
@@ -60,7 +70,14 @@ export const INPUT_OVERHEAD_CHECK: RecordCheck<'inputOverhead'> = {
   },
   screen: (own) => ({
     ready: (audit) => own.ready(audit.bank),
-    check: (audit) => own.check(audit.seller, audit.bank, audit.clock),
+    check: async (audit) => {
+      const probeClock = boundedProbeClock(audit.clock)
+      try {
+        return await own.check(audit.seller, audit.bank, probeClock)
+      } finally {
+        probeClock.close()
+      }
+    },
   }),
   // It counts input tokens as the pre-check does, and shares its switch.
   toggle: { key: 'tokenizerPrecheck', pinned: true },
@@ -90,4 +107,53 @@ export const INPUT_OVERHEAD_CHECK: RecordCheck<'inputOverhead'> = {
       return measured
     },
   }),
+}
+
+/**
+ * The long-text probe's own clock: it stops the probe after the seller's idle limit (`parent.idleMs`, or the longest a
+ * signed request may take) without an answer, as the audit's clock would, but aborts only the probe, never the audit,
+ * so the questions are still asked. The audit's stop ends the probe at once. The audit's total time is not run by the
+ * probe; the auditor's own waits still go to the audit's clock (`offClock`). `close` clears its timer.
+ */
+export function boundedProbeClock(parent: SellerClock): SellerClock & { close(): void } {
+  const probeController = new AbortController()
+  const boundMs = parent.idleMs ?? SIGNED_REQUEST_TIMEOUT_MS
+  const signal = AbortSignal.any([parent.signal, probeController.signal])
+  let inFlight = 0
+  let idleLeftMs = boundMs
+  let idleRunningSince = 0
+  let timer: ReturnType<typeof setTimeout> | null = null
+  const clear = (): void => {
+    if (timer) clearTimeout(timer)
+    timer = null
+  }
+  const arm = (): void => {
+    clear()
+    if (signal.aborted) return
+    idleRunningSince = Date.now()
+    timer = setTimeout(() => {
+      timer = null
+      probeController.abort(new Error(`the seller did not answer the long text within ${boundMs}ms`))
+    }, idleLeftMs)
+  }
+  return {
+    signal,
+    idleMs: boundMs,
+    start: () => {
+      if (signal.aborted) return signal
+      inFlight += 1
+      if (inFlight === 1) arm()
+      return signal
+    },
+    finish: (answered) => {
+      if (inFlight === 0) return
+      inFlight -= 1
+      if (answered) idleLeftMs = boundMs
+      else idleLeftMs = Math.max(0, idleLeftMs - (Date.now() - idleRunningSince))
+      if (inFlight > 0) arm()
+      else clear()
+    },
+    ...(parent.offClock ? { offClock: <T>(fn: () => Promise<T>): Promise<T> => parent.offClock!(fn) } : {}),
+    close: clear,
+  }
 }

@@ -4,7 +4,8 @@
  *
  * Token counts are a fixed toy tokenizer (`tokensOf`): every request costs `REQUEST_TOKENS`, every message
  * `MESSAGE_TOKENS` plus a token per four characters, so a reference that counts messages the same way counts exactly
- * what an honest seller bills.
+ * what an honest seller bills. A seller and a reference can share another tokenizer whose density varies with the
+ * text (`densityTokensOf`), so an unchanged prefix can hold a larger share of the tokens than of the characters.
  */
 import { keccak256, Wallet } from 'ethers'
 import {
@@ -23,6 +24,18 @@ export const MESSAGE_TOKENS = 4
 
 /** The toy tokenizer: a token per four characters. */
 export const tokensOf = (text: string): number => Math.ceil(text.length / 4)
+
+/** Counts a text's tokens; the seller and the reference of one test count with the same one. */
+export type MockTokenizer = (text: string) => number
+
+/**
+ * A tokenizer whose density varies with the text: every character of the lines that `dense` picks is a token, and
+ * every other line a token per eight characters (each line rounded up). Its count of a prefix never passes its count of
+ * the whole text.
+ */
+export function densityTokenizer(dense: (line: string) => boolean): MockTokenizer {
+  return (text) => text.split('\n').reduce((sum, line) => sum + (dense(line) ? line.length : Math.ceil(line.length / 8)), 0)
+}
 
 /** How a mock seller serves and bills. */
 export interface MockSellerBehaviour {
@@ -45,6 +58,8 @@ export interface MockSellerBehaviour {
   preamble?: number
   /** Leaves the reasoning count out of a Responses answer's usage (no `output_tokens_details`). */
   hideReasoning?: boolean
+  /** Counts each message's text (`tokensOf` by default). */
+  tokenizer?: MockTokenizer
 }
 
 /** One conversation as the seller reads it from a request: its texts in order. */
@@ -76,16 +91,19 @@ export function mockPromptOf(path: string, body: Uint8Array): MockPrompt | null 
 }
 
 /** The tokens of a conversation's messages (without the request's own). */
-const messageTokens = (pieces: readonly string[]): number => pieces.reduce((sum, piece) => sum + MESSAGE_TOKENS + tokensOf(piece), 0)
+const messageTokens = (pieces: readonly string[], tokenizer: MockTokenizer = tokensOf): number =>
+  pieces.reduce((sum, piece) => sum + MESSAGE_TOKENS + tokenizer(piece), 0)
 
 /** The tokens of the prefix two conversations share, counted on the first. */
-function sharedTokens(a: readonly string[], b: readonly string[]): number {
+function sharedTokens(a: readonly string[], b: readonly string[], tokenizer?: MockTokenizer): number {
   let tokens = 0
   for (let index = 0; index < Math.min(a.length, b.length); index++) {
-    if (a[index] === b[index]) { tokens += MESSAGE_TOKENS + tokensOf(a[index]!); continue }
+    if (a[index] === b[index]) { tokens += MESSAGE_TOKENS + (tokenizer ?? tokensOf)(a[index]!); continue }
     let chars = 0
     while (chars < a[index]!.length && chars < b[index]!.length && a[index]![chars] === b[index]![chars]) chars++
-    return tokens + (chars > 0 ? MESSAGE_TOKENS + Math.floor(chars / 4) : 0)
+    // The tokens of the shared characters: whole tokens only, as a cache serves them.
+    const shared = tokenizer ? tokenizer(a[index]!.slice(0, chars)) : Math.floor(chars / 4)
+    return tokens + (chars > 0 ? MESSAGE_TOKENS + shared : 0)
   }
   return tokens
 }
@@ -139,16 +157,17 @@ export function mockSeller(behaviour: MockSellerBehaviour): { serve: (path: stri
       return { statusCode: 400, body: { error: { type: 'invalid_request_error', message: 'reasoning_effort is not supported by this model' } } }
     }
     const preamble = behaviour.preamble ?? 0
-    const total = REQUEST_TOKENS + preamble + messageTokens(prompt.pieces)
+    const tokenizer = behaviour.tokenizer
+    const total = REQUEST_TOKENS + preamble + messageTokens(prompt.pieces, tokenizer)
     let read = preamble
     if (behaviour.cache !== 'none') {
       let best = 0
       let bestTotal = 0
       for (const earlier of served) {
-        const shared = sharedTokens(prompt.pieces, earlier.pieces)
-        if (shared > best) { best = shared; bestTotal = messageTokens(earlier.pieces) }
+        const shared = sharedTokens(prompt.pieces, earlier.pieces, tokenizer)
+        if (shared > best) { best = shared; bestTotal = messageTokens(earlier.pieces, tokenizer) }
       }
-      read += behaviour.cache === 'blind' && best > 0 ? Math.min(bestTotal, messageTokens(prompt.pieces)) : best
+      read += behaviour.cache === 'blind' && best > 0 ? Math.min(bestTotal, messageTokens(prompt.pieces, tokenizer)) : best
     }
     served.push(prompt)
     // The conversation's position: calls with the same first eight characters of the system prompt's nonce line.
@@ -198,6 +217,10 @@ export function mockReferenceAsk(options: {
   cachedRead?: (index: number) => number | null
   /** Reports 0 input tokens for the body at `index` of the reference's `call`-th request (1 first). */
   zero?: (call: number, index: number) => boolean
+  /** Fails every body of the reference's `call`-th request (1 first), as an outage after the first. */
+  failCall?: (call: number) => boolean
+  /** Counts each message's text (`tokensOf` by default), as the seller of the test does. */
+  tokenizer?: MockTokenizer
 } = {}): BillingReferenceAsk & { asked: number; calls: number[] } {
   const ask = (async (bodies: readonly Record<string, unknown>[]) => {
     ask.asked += bodies.length
@@ -206,10 +229,10 @@ export function mockReferenceAsk(options: {
     return {
       upstream: { name: 'referenceEndpoint', type: 'openai', model: 'mock-model' },
       results: bodies.map((body, index) => {
-        if (options.fail) return { inputTokens: null, cachedRead: null, provider: null, failure: 'HTTP 503' }
+        if (options.fail || options.failCall?.(call)) return { inputTokens: null, cachedRead: null, provider: null, failure: 'HTTP 503' }
         const messages = body['messages'] as Array<{ content: string }>
         return {
-          inputTokens: options.zero?.(call, index) ? 0 : REQUEST_TOKENS + (options.preamble ?? 0) + messageTokens(messages.map((message) => message.content)),
+          inputTokens: options.zero?.(call, index) ? 0 : REQUEST_TOKENS + (options.preamble ?? 0) + messageTokens(messages.map((message) => message.content), options.tokenizer),
           cachedRead: options.cachedRead ? options.cachedRead(index) : options.preamble ? options.preamble : null,
           provider: options.provider === undefined ? 'Provider-A' : options.provider,
           failure: null,

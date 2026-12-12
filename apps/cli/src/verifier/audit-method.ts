@@ -34,7 +34,7 @@ import type { RequestSpendReader } from './spend-reader.js'
  * The checks of a seller audit that can end in DIFF, by the name a DIFF is attributed to. A DIFF is recorded on chain
  * only when a second auditor's check of the same name flags the seller too, on its own fresh material (`same-check.ts`).
  */
-export type AuditCheckId = 'tokens' | 'output-cap' | 'output-echo' | 'output-offset' | 'flips' | 'input-overhead' | 'billing' | 'kbf'
+export type AuditCheckId = CountedTestId | 'kbf'
 
 /** What a check judges: which model answers, or how the seller bills. */
 export type CheckSubject = 'model' | 'billing'

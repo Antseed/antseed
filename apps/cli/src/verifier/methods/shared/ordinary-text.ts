@@ -135,10 +135,14 @@ export class TextWriter {
 
 // ── long documents ──────────────────────────────────────────────────────────────────────────────
 
-/** One kind of document: its title lines and its body lines. */
+/**
+ * One kind of document section: its title lines, any lines that set up its body (a table's column row, a sheet's
+ * field names), and several line grammars its body lines are drawn from, no two consecutive lines of one grammar.
+ */
 interface DocumentShape {
   open: (w: TextWriter) => string[]
-  line: (w: TextWriter, index: number) => string
+  head?: (w: TextWriter) => string[]
+  lines: ReadonlyArray<(w: TextWriter, index: number) => string>
 }
 
 const DOCUMENT_WORDS = words('notes log memo sheet tally record report digest summary roster diary journal minutes list')
@@ -146,6 +150,8 @@ const LEADS = words('Briefly Quickly Question Also Then Now Finally Lastly Pleas
 const QUANTITIES = words('count number total share tally sum')
 const LEVELS = words('INFO WARN DEBUG ERROR NOTICE TRACE')
 const COLUMNS = words('Code Name Item Count Weight Price Status Owner Place Date Batch Shelf Region Supplier Grade Notes')
+const SETTINGS = words('limit retries window depth timeout ratio interval budget ceiling floor margin spacing cadence offset')
+const TONES = words('thanks sorry noted agreed understood confirmed sure right fine okay')
 
 /** A clause: who did what to how many of which things, and where. */
 const deed = (w: TextWriter): string => `${w.name()} ${w.one(VERBS)} ${w.count(999)} ${w.one(ITEMS)} ${w.one(PREPOSITIONS)} ${w.name()}`
@@ -160,55 +166,176 @@ const aside = (w: TextWriter): string => {
   }
 }
 
+/** Sometimes a short parenthetical, mostly nothing. */
+const maybeNote = (w: TextWriter): string => {
+  switch (w.below(5)) {
+    case 0: return ` (${w.code()})`
+    case 1: return ` (${w.one(STATUSES)})`
+    case 2: return ` (${w.count(99)} ${w.one(UNITS)})`
+    default: return ''
+  }
+}
+
 const DOCUMENT_SHAPES: readonly DocumentShape[] = Object.freeze([
   // Day notes: dated prose.
   {
     open: (w) => [`${w.name()} ${w.one(DOCUMENT_WORDS)}, ${w.date()} to ${w.date()}`],
-    line: (w) => `${w.date()}, ${deed(w)}. ${capital(aside(w))}.`,
+    lines: [
+      (w) => `${w.date()}, ${deed(w)}. ${capital(aside(w))}.`,
+      (w) => `${w.one(WEEKDAYS)} ${w.date()} - ${w.one(ADJECTIVES)} ${w.one(TOPICS)}; ${aside(w)}`,
+      (w) => `${capital(deed(w))} on ${w.date()}${maybeNote(w)}.`,
+      (w) => `Around ${w.clock()} ${w.name()} ${w.one(VERBS)} ${w.count(99)} ${w.one(ITEMS)}, ${w.one(PREPOSITIONS)} ${w.name()}.`,
+      (w) => `${w.date()}: ${w.one(ADJECTIVES)} day. ${capital(aside(w))}; ${aside(w)}.`,
+      (w) => `Then ${w.one(VERBS)} ${w.int(2, 999)} ${w.one(MATERIALS)} ${w.one(ITEMS)}, ${w.int(2, 40)} for ${w.name()}`,
+    ],
   },
   // An internal memo: labelled paragraphs.
   {
     open: (w) => [`To: ${w.name()} ${w.name()}`, `From: ${w.name()} ${w.name()}`, `Re: ${w.one(TOPICS)} ${w.code()}`],
-    line: (w) => `${capital(w.one(TOPICS))}: ${deed(w)}, and ${aside(w)}.`,
+    lines: [
+      (w) => `${capital(w.one(TOPICS))}: ${deed(w)}, and ${aside(w)}.`,
+      (w) => `On ${w.one(TOPICS)}, ${w.name()} wants ${w.count(99)} ${w.one(ITEMS)} ${w.one(VERBS)} by ${w.date()}.`,
+      (w) => `${capital(w.one(TOPICS))} (${w.code()}): ${w.one(STATUSES)} ${w.date()}, ${w.name()}${maybeNote(w)}.`,
+      (w) => `So ${deed(w)}; ${w.one(TONES)}, ${w.name()}.`,
+      (w) => `${capital(w.one(TOPICS))} ${w.code()}: ${w.one(STATUSES)} for ${w.name()} since ${w.date()}.`,
+      (w) => `${capital(w.one(TOPICS))} ${w.count()}, ${w.one(QUANTITIES)} ${w.decimal(100)} kept for ${w.name()}.`,
+    ],
   },
   // An operations log: stamped lines.
   {
     open: (w) => [`${w.name()}-${w.int(1, 99)} ${w.one(DOCUMENT_WORDS)} ${w.date()}`],
-    line: (w) => `${w.clock(true)} ${w.one(LEVELS)} ${w.one(COMPONENTS)}-${w.int(1, 99)} ${w.one(VERBS)} ${w.count()} ${w.one(ITEMS)} in ${w.int(3, 9_999)} ms (${w.name()}, ${w.code()})`,
+    lines: [
+      (w) => `${w.clock(true)} ${w.one(LEVELS)} ${w.one(COMPONENTS)}-${w.int(1, 99)} ${w.one(VERBS)} ${w.count()} ${w.one(ITEMS)} in ${w.int(3, 9_999)} ms (${w.name()}, ${w.code()})`,
+      (w) => `${w.clock(true)} ${w.one(LEVELS)} ${w.one(COMPONENTS)} ${w.one(STATUSES)}`,
+      (w) => `${w.date()} ${w.clock(true)} ${w.one(COMPONENTS)}.${w.one(COMPONENTS)}#${w.int(1, 999)} ${w.one(LEVELS)} ${w.code()}`,
+      (w) => `${w.one(LEVELS)} ${w.clock(true)} ${w.code()} took ${w.decimal(60)}s; ${w.int(1, 999)} queued`,
+      (w) => `${w.clock(true)} ${w.one(COMPONENTS)} @ ${w.name()}: ${w.one(VERBS)} ${w.int(1, 99)}/${w.int(100, 999)}`,
+      (w) => `${w.clock(true)} ${w.one(LEVELS)} ${w.one(COMPONENTS)}=${w.int(1, 9_999)} ${w.one(COMPONENTS)}=${w.one(STATUSES)} by=${w.name()}`,
+    ],
   },
   // A pipe table.
   {
-    open: (w) => [`${w.name()} ${w.one(TOPICS)} ${w.one(DOCUMENT_WORDS)} ${w.date()}`, `| ${Array.from({ length: 6 }, () => w.one(COLUMNS)).join(' | ')} |`],
-    line: (w) => `| ${w.code()} | ${w.name()} | ${w.one(STATUSES)} | ${w.count()} | ${w.one(ITEMS)} ${w.int(1, 999)} | ${w.decimal()} |`,
+    open: (w) => [`${w.name()} ${w.one(TOPICS)} ${w.one(DOCUMENT_WORDS)} ${w.date()}`],
+    head: (w) => [`| ${Array.from({ length: 6 }, () => w.one(COLUMNS)).join(' | ')} |`],
+    lines: [
+      (w) => `| ${w.code()} | ${w.name()} | ${w.one(STATUSES)} | ${w.count()} | ${w.one(ITEMS)} ${w.int(1, 999)} | ${w.decimal()} |`,
+      (w) => `| ${w.name()} ${w.name()} | ${w.date()} | ${w.one(MATERIALS)} | | ${w.int(1, 99)} | ${w.one(STATUSES)} |`,
+      (w) => `| ${w.int(1, 999)} | ${w.one(ADJECTIVES)} ${w.one(ITEMS)} | ${w.decimal(50)} ${w.one(UNITS)} | ${w.code()} | ${w.name()} | - |`,
+      (w) => `| ${w.count()} | ${w.one(STATUSES)} | ${w.count()} | ${w.name()} | ${w.clock()} | ${w.date()} |`,
+      (w) => `| ${w.code()} | ${w.one(ITEMS)} ${w.int(1, 999)} ${w.one(MATERIALS)} | ${w.decimal()} | ${w.decimal()} | ${w.name()} | ${w.int(1, 9)} |`,
+    ],
   },
   // A field narrative: longer prose with times of day.
   {
     open: (w) => [`${w.name()} ${w.one(DOCUMENT_WORDS)} ${w.one(PREPOSITIONS)} ${w.name()}, ${w.date()}`],
-    line: (w) => `By ${w.clock()} the ${w.count(99)} ${w.one(ADJECTIVES)} ${w.one(ITEMS)} ${w.one(PREPOSITIONS)} ${w.name()} were ${w.one(VERBS)}; ${deed(w)} before ${w.clock()}.`,
+    lines: [
+      (w) => `By ${w.clock()} the ${w.count(99)} ${w.one(ADJECTIVES)} ${w.one(ITEMS)} ${w.one(PREPOSITIONS)} ${w.name()} were ${w.one(VERBS)}; ${deed(w)} before ${w.clock()}.`,
+      (w) => `Ground ${w.one(PREPOSITIONS)} ${w.name()} was ${w.one(ADJECTIVES)} at ${w.clock()}, so ${w.name()} ${w.one(VERBS)} ${w.int(2, 99)} ${w.one(ITEMS)} by ${w.clock()}.`,
+      (w) => `Reached ${w.name()} after ${w.int(2, 90)} ${w.one(UNITS)}${maybeNote(w)}; ${aside(w)}.`,
+      (w) => `${w.name()} counted ${w.count(999)}, ${w.name()} ${w.count(999)}, ${w.name()} ${w.count(999)}.`,
+      (w) => `At ${w.clock()}, ${w.one(ADJECTIVES)}; at ${w.clock()}, ${w.one(ADJECTIVES)} at ${w.name()}.`,
+      (w) => `${w.name()} ${w.one(VERBS)} ${w.count(999)} ${w.one(MATERIALS)} ${w.one(ITEMS)} for ${w.name()} ${w.one(PREPOSITIONS)} ${w.name()}.`,
+    ],
   },
   // A numbered checklist.
   {
     open: (w) => [`${w.name()} ${w.one(TOPICS)} ${w.one(DOCUMENT_WORDS)} ${w.code()}`],
-    line: (w, index) => `${index + 1}) ${capital(w.one(VERBS))} ${w.count(999)} ${w.one(ITEMS)} ${w.one(PREPOSITIONS)} ${w.name()} - ${w.name()} - ${w.one(STATUSES)} ${w.date()}`,
+    lines: [
+      (w, index) => `${index + 1}) ${capital(w.one(VERBS))} ${w.count(999)} ${w.one(ITEMS)} ${w.one(PREPOSITIONS)} ${w.name()} - ${w.name()} - ${w.one(STATUSES)} ${w.date()}`,
+      (w, index) => `${index + 1}) ${capital(w.one(ITEMS))} ${w.code()} - ${w.one(STATUSES)} - ${w.name()}`,
+      (w, index) => `${index + 1}. ${capital(w.one(VERBS))} ${w.count(99)} ${w.one(MATERIALS)} ${w.one(ITEMS)} - ask ${w.name()}${maybeNote(w)}`,
+      (w, index) => `${index + 1}) ${w.code()} - ${w.int(1, 99)} ${w.one(UNITS)} - due ${w.one(WEEKDAYS)} ${w.clock()}`,
+      (w, index) => `${index + 1}) ${capital(w.one(ADJECTIVES))} ${w.one(ITEMS)} to ${w.name()}, ${w.name()} signs - ${w.clock()}`,
+      (w, index) => `${index + 1}) ${w.name()} ${w.one(TOPICS)} - ${w.code()} ${w.one(STATUSES)} - ${w.name()} has ${w.count(99)}`,
+    ],
   },
   // A support thread: messages with sender and time.
   {
     open: (w) => [`${w.code()} ${w.one(TOPICS)} ${w.name()} ${w.date()}`],
-    line: (w, index) => (index % 3 === 0
-      ? `From: ${w.name()} ${w.name()}, ${w.one(WEEKDAYS)} ${w.date()} ${w.clock()}`
-      : `${capital(deed(w))}; ${aside(w)}.`),
+    lines: [
+      (w) => `From: ${w.name()} ${w.name()}, ${w.one(WEEKDAYS)} ${w.date()} ${w.clock()}`,
+      (w) => `${capital(deed(w))}; ${aside(w)}.`,
+      (w) => `${capital(w.one(TONES))}, ${w.name()}. ${w.code()} is ${w.one(STATUSES)}, ${w.count(99)} ${w.one(ITEMS)} with ${w.name()}.`,
+      (w) => `News on ${w.code()}? Asked ${w.name()} ${w.date()}.`,
+      (w) => `${w.name()}, ${w.date()}: ${w.count(99)} ${w.one(ITEMS)} at ${w.clock()}, ${w.one(ADJECTIVES)} ${w.code()}.`,
+      (w) => `${w.code()} ${w.one(STATUSES)} at ${w.clock()} - ${w.one(TONES)}, ${w.name()}`,
+    ],
   },
   // An inventory sheet: comma-separated records.
   {
-    open: (w) => [`${w.name()} ${w.one(DOCUMENT_WORDS)} ${w.code()}`, Array.from({ length: 7 }, () => w.one(COLUMNS).toLowerCase()).join(',')],
-    line: (w) => `${w.code()},${w.one(MATERIALS)} ${w.one(ITEMS)},${w.int(2, 9_999)},${w.name()},${w.one(STATUSES)},${w.date()},${w.decimal()}`,
+    open: (w) => [`${w.name()} ${w.one(DOCUMENT_WORDS)} ${w.code()}`],
+    head: (w) => [Array.from({ length: 7 }, () => w.one(COLUMNS).toLowerCase()).join(',')],
+    lines: [
+      (w) => `${w.code()},${w.one(MATERIALS)} ${w.one(ITEMS)},${w.int(2, 9_999)},${w.name()},${w.one(STATUSES)},${w.date()},${w.decimal()}`,
+      (w) => `${w.code()},${w.one(ITEMS)},,${w.name()},${w.one(STATUSES)},,`,
+      (w) => `${w.int(1, 99_999)},${w.one(ADJECTIVES)} ${w.one(MATERIALS)} ${w.one(ITEMS)},${w.decimal()},${w.decimal()},${w.name()} ${w.name()},${w.date()},${w.one(STATUSES)}`,
+      (w) => `"${w.name()}, ${w.name()}",${w.code()},${w.int(2, 999)},${w.one(UNITS)},${w.one(STATUSES)},${w.clock()},0`,
+      (w) => `${w.code()};${w.one(ITEMS)};${w.int(2, 999)};${w.name()};${w.date()}`,
+      (w) => `${w.code()},${w.one(MATERIALS)},${w.int(2, 99)},${w.int(2, 99)},${w.int(2, 99)},${w.name()},${w.one(STATUSES)}`,
+    ],
   },
   // An experiment schedule: runs with settings and results.
   {
     open: (w) => [`${w.name()} ${w.one(TOPICS)} runs, ${w.date()}`],
-    line: (w) => `Run ${w.code()} ${w.date()} ${w.clock()}, ${w.one(COMPONENTS)} ${w.decimal()}, ${w.one(COMPONENTS)} ${w.decimal()}, ${w.name()} saw ${w.count(999)} ${w.one(ADJECTIVES)} ${w.one(ITEMS)} ${w.code()}`,
+    lines: [
+      (w) => `Run ${w.code()} ${w.date()} ${w.clock()}, ${w.one(COMPONENTS)} ${w.decimal()}, ${w.one(COMPONENTS)} ${w.decimal()}, ${w.name()} saw ${w.count(999)} ${w.one(ADJECTIVES)} ${w.one(ITEMS)} ${w.code()}`,
+      (w) => `${w.code()}: ${w.one(SETTINGS)} ${w.int(1, 999)} x ${w.one(SETTINGS)} ${w.decimal(10)} gave ${w.decimal()} (${w.int(2, 40)} trials)`,
+      (w) => `${w.one(WEEKDAYS)} ${w.clock()} - ${w.clock()} for ${w.name()}, ${w.one(MATERIALS)} batch ${w.code()}`,
+      (w) => `Redo ${w.code()}, ${w.one(SETTINGS)} ${w.decimal(100)}%, ${w.name()} ${w.date()}`,
+      (w) => `${w.date()} / ${w.name()} / ${w.one(COMPONENTS)} ${w.decimal(100)} / ${w.one(COMPONENTS)} ${w.decimal(100)} / ${w.one(STATUSES)}`,
+      (w) => `Arm ${w.int(1, 9)}: ${w.count(999)} ${w.one(ITEMS)}, mean ${w.decimal(100)}, spread ${w.decimal(10)}`,
+    ],
+  },
+  // Configuration entries: lowercase keys and values.
+  {
+    open: (w) => [`${w.one(COMPONENTS)} ${w.one(SETTINGS)} for ${w.name()} ${w.code()}`],
+    lines: [
+      (w) => `${w.one(COMPONENTS)}.${w.one(SETTINGS)} = ${w.int(1, 9_999)}`,
+      (w) => `${w.one(COMPONENTS)}_${w.one(SETTINGS)}=${w.decimal(100)}  # ${w.one(ADJECTIVES)}, ${w.name()} ${w.date()}`,
+      (w) => `${w.one(COMPONENTS)}-${w.int(1, 999)}.${w.one(SETTINGS)} = ${w.one(STATUSES)}:${w.int(1, 9_999)}`,
+      (w) => `${w.one(SETTINGS)} = ${w.int(1, 99)} ${w.one(UNITS)}, ${w.one(SETTINGS)} = ${w.int(1, 99)} ${w.one(UNITS)}`,
+      (w) => `# ${w.name()} ${w.one(VERBS)} ${w.code()} on ${w.date()}${maybeNote(w)}`,
+      (w) => `${w.one(COMPONENTS)}-${w.int(1, 99)}.host = ${w.word(2)}.${w.word(2)}.${w.one(COMPONENTS)}`,
+    ],
+  },
+  // A shipping manifest: slash-separated consignments.
+  {
+    open: (w) => [`${w.name()} to ${w.name()} ${w.code()}, ${w.one(WEEKDAYS)} ${w.date()}`],
+    lines: [
+      (w) => `${w.code()} / ${w.count(99)} ${w.one(ITEMS)} / ${w.decimal(900)} kg / ${w.name()}`,
+      (w) => `${w.code()} ${w.one(MATERIALS)} ${w.one(ITEMS)} x${w.int(2, 99)} ~ ${w.decimal(90)} m3 ~ bay ${w.int(1, 40)}`,
+      (w) => `seal ${w.code()} on ${w.int(1, 9)}/${w.int(10, 99)}, driver ${w.name()}, ${w.clock()} out`,
+      (w) => `${w.int(1, 999)} + ${w.int(1, 999)} ${w.one(UNITS)} for ${w.name()} (${w.one(STATUSES)})`,
+      (w) => `${w.name()} ${w.name()} @ ${w.name()} dock ${w.int(1, 20)} / ${w.date()} / ${w.count(999)} ${w.one(UNITS)}`,
+    ],
+  },
+  // A ledger: signed amounts with payees.
+  {
+    open: (w) => [`${w.name()} ${w.one(TOPICS)} ledger ${w.code()}, ${w.date()}`],
+    lines: [
+      (w) => `${w.date()}  +${w.count()}.${String(w.below(100)).padStart(2, '0')}  ${w.name()} ${w.one(TOPICS)}`,
+      (w) => `${w.date()}  -${w.decimal(9_000)}  ${w.one(ITEMS)} from ${w.name()}${maybeNote(w)}`,
+      (w) => `${w.code()} ${w.one(TOPICS)} ${w.decimal(500)} x ${w.int(2, 40)} = ${w.decimal(20_000)}`,
+      (w) => `carried ${w.count()} to ${w.one(MONTHS)}, left ${w.decimal(99_999)}`,
+      (w) => `${w.one(MONTHS)} ${w.int(1, 28)} refund ${w.code()} ${w.decimal(300)} to ${w.name()} ${w.name()}`,
+      (w) => `${w.int(10, 99)}% of ${w.count()} for ${w.one(TOPICS)}, ${w.int(10, 99)}% for ${w.name()}`,
+    ],
   },
 ])
+
+/** A section title after the first: one of several heading or transition styles, or the shape's own title. */
+function sectionTitle(w: TextWriter, shape: DocumentShape): string[] {
+  switch (w.below(8)) {
+    case 0: return [`${capital(w.one(TOPICS))} ${w.one(DOCUMENT_WORDS)} ${w.code()}`]
+    case 1: return [`${w.name()} ${w.one(DOCUMENT_WORDS)}, ${w.one(WEEKDAYS)} ${w.date()}`]
+    case 2: return [`${w.int(2, 9)}. ${capital(w.one(TOPICS))} (${w.name()})`]
+    case 3: return [`${w.name()} ${w.name()} on ${w.one(TOPICS)}, ${w.date()}:`]
+    case 4: return [`-- ${w.one(TOPICS)} ${w.one(DOCUMENT_WORDS)} ${w.date()} --`]
+    case 5: return [`${capital(w.one(ADJECTIVES))} ${w.one(TOPICS)} ${w.one(DOCUMENT_WORDS)} from ${w.name()}`]
+    case 6: return [`${w.one(MONTHS)} ${w.int(1, 28)} ${w.one(TOPICS)} update, ${w.name()}`]
+    default: return shape.open(w)
+  }
+}
 
 const NOTE_VERBS = words('note log list count mark flag file tally')
 const SHOW_VERBS = words('show give reach hold need carry')
@@ -252,40 +379,77 @@ function documentClosing(w: TextWriter): string | null {
   }
 }
 
-/** The document shape of a sequence: its first two picks, as `writeOrdinaryDocument` makes them. */
-function pickDocumentShape(w: TextWriter): number {
+/** How many sections a long document has, at least and at most. */
+const SECTIONS_MIN = 4
+const SECTIONS_MAX = 6
+
+/** The sections of a sequence: its first picks, distinct shapes in order, as `writeOrdinaryDocument` makes them. */
+function pickDocumentSections(w: TextWriter): number[] {
   // The first pick of a seeded sequence can follow its seed closely (`fixedSequence`): it decides nothing.
   w.below(2)
-  return w.below(DOCUMENT_SHAPES.length)
+  const order = Array.from({ length: DOCUMENT_SHAPES.length }, (_, shape) => shape)
+  const count = SECTIONS_MIN + w.below(SECTIONS_MAX - SECTIONS_MIN + 1)
+  // A partial Fisher-Yates shuffle: `count` shapes, none twice.
+  for (let index = 0; index < count; index += 1) {
+    const swap = index + w.below(order.length - index)
+    ;[order[index], order[swap]] = [order[swap]!, order[index]!]
+  }
+  return order.slice(0, count)
 }
 
-/** How many shapes a long document takes. */
+/** How many shapes a long document's sections are drawn from. */
 export const ORDINARY_DOCUMENT_SHAPES = DOCUMENT_SHAPES.length
 
-/** The shape (0 to `ORDINARY_DOCUMENT_SHAPES` - 1) `writeOrdinaryDocument` gives a fresh sequence of `random`. */
+/** The section shapes (each 0 to `ORDINARY_DOCUMENT_SHAPES` - 1, none twice) `writeOrdinaryDocument` gives a fresh sequence of `random`. */
+export function ordinaryDocumentSections(random: RandomPick): number[] {
+  return pickDocumentSections(new TextWriter(random))
+}
+
+/** The shape of the first section `writeOrdinaryDocument` gives a fresh sequence of `random`. */
 export function ordinaryDocumentShape(random: RandomPick): number {
-  return pickDocumentShape(new TextWriter(random))
+  return ordinaryDocumentSections(random)[0]!
 }
 
 /**
- * A long ordinary document of `minChars` to 1.5 times `minChars` characters, its length drawn afresh: one of several
- * shapes, its title, body lines until it is long enough, and mostly a closing line (a question, a request, a note or a
- * total), sometimes none. Lines are joined by newlines. The same `random` sequence gives the same document.
+ * A long ordinary document of at least `minChars` characters, its length drawn afresh: four to six sections of
+ * distinct shapes, each with its own title and body lines drawn from several line grammars, the length split unevenly
+ * between them, and mostly a closing line (a question, a request, a note or a total), sometimes none. The target length
+ * is drawn from `minChars` to 1.5 times `minChars`, and the text stops on the first line that reaches it, so a
+ * document can run past 1.5 times `minChars` by up to one line. Lines are joined by newlines. The same `random`
+ * sequence gives the same document.
  */
 export function writeOrdinaryDocument(random: RandomPick, minChars: number): string {
   const w = new TextWriter(random)
-  const shape = DOCUMENT_SHAPES[pickDocumentShape(w)]!
-  const lines = shape.open(w)
+  const sections = pickDocumentSections(w).map((index) => DOCUMENT_SHAPES[index]!)
   const target = minChars + w.below(Math.floor(minChars / 2) + 1)
+  const weights = sections.map(() => 2 + w.below(4))
+  const totalWeight = weights.reduce((sum, weight) => sum + weight, 0)
   const closing = documentClosing(w)
   const closingLength = closing === null ? 0 : closing.length + 1
-  let length = lines.reduce((sum, line) => sum + line.length + 1, 0)
+  const lines: string[] = []
   // Lines are joined by newlines: the text is `length` - 1 characters long before its closing line.
-  while (length - 1 + closingLength < target) {
-    const line = shape.line(w, lines.length)
+  let length = 0
+  const push = (line: string): void => {
     lines.push(line)
     length += line.length + 1
   }
-  if (closing !== null) lines.push(closing)
+  let budget = 0
+  sections.forEach((shape, section) => {
+    const last = section === sections.length - 1
+    budget += Math.round(((target - closingLength) * weights[section]!) / totalWeight)
+    for (const line of section === 0 ? shape.open(w) : sectionTitle(w, shape)) push(line)
+    for (const line of shape.head?.(w) ?? []) push(line)
+    let index = 0
+    let previous = -1
+    const grammars = shape.lines.length
+    // At least two body lines a section; the last section runs until the document is long enough.
+    while (index < 2 || (last ? length - 1 + closingLength < target : length < budget)) {
+      const grammar = previous < 0 ? w.below(grammars) : (previous + 1 + w.below(grammars - 1)) % grammars
+      previous = grammar
+      push(shape.lines[grammar]!(w, index))
+      index += 1
+    }
+  })
+  if (closing !== null) push(closing)
   return lines.join('\n')
 }

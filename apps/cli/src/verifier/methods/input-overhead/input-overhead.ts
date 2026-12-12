@@ -5,9 +5,9 @@ import type { AuditTaskLimiter } from '../../audit-concurrency.js'
 import { costOfRequests, requestCountOf, type AuditCostSummaryV1, type PaidRequest } from '../../proxy-evidence.js'
 import type { ResponseAuthReader } from '../../response-auth-reader.js'
 import { isAuditedModelService, type AuditedModel } from '../shared/audited-model.js'
-import { createCrowdVoteCache } from '../shared/crowd-votes.js'
+import { createCrowdDeadline, createCrowdVoteCache } from '../shared/crowd-votes.js'
 import { runOffClock, type SellerClock } from '../shared/seller-clock.js'
-import type { SignedSellerRequestInput } from '../shared/signed-seller-request.js'
+import { sellerAskInput, type SignedSellerRequestInput } from '../shared/signed-seller-request.js'
 import { largestSortedGroup, overTokenLine, withinTokenLine } from '../shared/token-tolerance.js'
 import {
   REFERENCE_ROUTE_AMBIGUOUS,
@@ -220,10 +220,13 @@ type RandomInt = (max: number) => number
 
 /**
  * A fresh long text for one run and model, written locally so it costs nothing and no seller has seen it: an ordinary
- * document of one of several shapes (notes, a memo, a log, a table, a narrative, a checklist, a thread, an inventory
- * sheet, a run schedule), with its target length drawn from `textChars` to 1.5 times `textChars` characters and a
- * varied closing (`writeOrdinaryDocument`). No opening, closing or line is fixed text a seller could match to tell the
- * check apart from a buyer's request. Every line is one the probe guard accepts.
+ * document of four to six sections, each of a different shape (notes, a memo, a log, a table, a narrative, a checklist,
+ * a thread, an inventory sheet, a run schedule, configuration entries, a shipping manifest, a ledger), whose lines vary
+ * in layout within each section, with its target length drawn from `textChars` to 1.5 times `textChars` characters,
+ * split unevenly over the sections, and a varied closing (`writeOrdinaryDocument`). No opening, closing, line or line
+ * layout is fixed text a seller could match to tell the check apart from a buyer's request. A local generator can in
+ * principle still be learned; the backstop is the crowd and a second, independent auditor. Every line is one the probe
+ * guard accepts.
  */
 export function generateInputOverheadText(random: RandomInt = randomInt, rule: InputOverheadRule = INPUT_OVERHEAD_RULE): string {
   return writeOrdinaryDocument(random, rule.textChars)
@@ -492,12 +495,6 @@ export function createInputOverheadScreen<Settings>(input: {
   // Each peer's long-text count, measured or in flight: its own check's first ask, or one sent for another's crowd.
   const votes = createCrowdVoteCache<Vote>(measuredVote)
   let told = false
-  const askInput = (seller: InputOverheadSeller, stop: { signal?: AbortSignal; clock?: SellerClock }): SellerAskInput => ({
-    proxyBaseUrl: input.proxyBaseUrl, peerId: seller.peerId, service: seller.service, serviceAliases: seller.serviceAliases,
-    responseAuthReader: input.responseAuthReader, limiter: input.limiter, requestTimeoutMs: input.requestTimeoutMs, fetchFn: input.fetchFn,
-    ...(stop.signal ? { signal: stop.signal } : {}),
-    ...(stop.clock ? { clock: stop.clock } : {}),
-  })
   return {
     ready,
     async check(seller, settings, clock) {
@@ -505,21 +502,17 @@ export function createInputOverheadScreen<Settings>(input: {
       const own = clock ? { clock, signal: clock.signal } : {}
       const crowd = async (ownRequest: TokenizerSellerRequestV1, measured: InputOverheadReferenceV1, decision: 'over' | 'clean'): Promise<InputOverheadCrowdV1> => {
         const timeLimitMs = input.crowdTimeLimitMs ?? CROWD_TIME_LIMIT_MS
-        const limit = AbortSignal.any([AbortSignal.timeout(timeLimitMs), ...(clock ? [clock.signal] : [])])
+        const deadline = createCrowdDeadline(timeLimitMs, clock?.signal)
+        const limit = deadline.signal
         const requests: PaidRequest[] = []
-        let pending = false
-        const inTime = async (vote: Promise<Vote>): Promise<Vote | null> => {
-          const answer = await untilAbortedOr(vote, limit, null)
-          if (answer === null) pending = true
-          return answer
-        }
+        const inTime = (vote: Promise<Vote>): Promise<Vote | null> => deadline.waitForVote(vote)
         const askAfresh = async (peer: string, other: InputOverheadSeller): Promise<Vote> => {
           // The record fills as tries leave and answers come back: a request the crowd's time cuts off is still counted,
           // but only the tries that left the limiter: one still waiting for a slot is never sent.
           let sent: TokenizerSellerRequestV1 | null = null
           let dispatched = 0
           const asked = askSignedInput(
-            askInput({ ...other, serviceAliases: other.serviceAliases ?? seller.serviceAliases }, { signal: limit }),
+            sellerAskInput(input, { ...other, serviceAliases: other.serviceAliases ?? seller.serviceAliases }, { signal: limit }),
             rule.maxTokens,
             measured.text,
             (request) => { sent = request },
@@ -539,7 +532,7 @@ export function createInputOverheadScreen<Settings>(input: {
           // A shared ask that ended without a measure is asked again, once.
           return (await votes.resolve(peer, inTime, () => askAfresh(peer, other))) ?? { seller: other, request: null }
         }))
-        if (pending) {
+        if (deadline.timedOut()) {
           throw new InputOverheadCrowdIncomplete(`not every other seller of the model answered within ${timeLimitMs}ms, `
             + 'and the ones that did not could outvote the reference', requests)
         }
@@ -554,7 +547,7 @@ export function createInputOverheadScreen<Settings>(input: {
       }
       const hasOtherSellers = [...peers.keys()].some((peer) => peer !== key(seller))
       const record = await runInputOverhead({
-        ...askInput(seller, own),
+        ...sellerAskInput(input, seller, own),
         rule,
         reference: () => ready(settings),
         crowd,

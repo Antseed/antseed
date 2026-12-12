@@ -638,6 +638,27 @@ export function piecesOf(view: BillingPromptView): string[] {
   return [view.system, ...view.turns.flatMap((turn, i) => (i < last ? [turn.user, turn.answer] : [turn.user]))]
 }
 
+/**
+ * The texts two views share from their start, in order: every piece the same in both, then, at the first piece that
+ * differs, the characters it starts with in both (when there are any). An edit's unchanged prefix, piece by piece, for
+ * the reference to count in tokens.
+ */
+export function unchangedPrefixPieces(before: BillingPromptView, after: BillingPromptView): string[] {
+  const left = piecesOf(before)
+  const right = piecesOf(after)
+  const shared: string[] = []
+  for (let index = 0; index < Math.min(left.length, right.length); index++) {
+    const a = left[index]!
+    const b = right[index]!
+    if (a === b) { shared.push(a); continue }
+    let same = 0
+    while (same < a.length && same < b.length && a[same] === b[same]) same++
+    if (same > 0) shared.push(a.slice(0, same))
+    break
+  }
+  return shared
+}
+
 function fromPieces(pieces: readonly string[], view: BillingPromptView): BillingPromptView {
   return {
     system: pieces[0]!,

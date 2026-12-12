@@ -4,7 +4,7 @@ import type { SellerClock } from './seller-clock.js'
  * The audited seller's clock as the audit keeps it: its total time runs except in the auditor's own off-clock waits,
  * `leave` says how much of it is left from then on, and `offClockWaits` counts the waits run off it.
  */
-export function totalClock(): Required<SellerClock> & { offClockWaits: number; leave(ms: number): void; dispose(): void } {
+export function totalClock(): Required<Omit<SellerClock, 'idleMs'>> & { offClockWaits: number; leave(ms: number): void; dispose(): void } {
   const stop = new AbortController()
   let off = 0
   let left: number | null = null

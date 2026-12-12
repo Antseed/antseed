@@ -12,8 +12,8 @@ import {
 } from '../../proxy-evidence.js'
 import type { ResponseAuthReader } from '../../response-auth-reader.js'
 import { runOffClock, type SellerClock } from '../shared/seller-clock.js'
-import { SIGNED_REQUEST_TRIES, type SignedSellerRequestInput, type SignedSellerRequestV1 } from '../shared/signed-seller-request.js'
-import { createCrowdVoteCache } from '../shared/crowd-votes.js'
+import { SIGNED_REQUEST_TRIES, sellerAskInput, type SignedSellerRequestInput, type SignedSellerRequestV1 } from '../shared/signed-seller-request.js'
+import { createCrowdDeadline, createCrowdVoteCache } from '../shared/crowd-votes.js'
 import { largestSortedGroup } from '../shared/token-tolerance.js'
 import { asError, peerComparisonKey, untilAbortedOr } from '../../utils.js'
 import { askSignedInput, signedAsStored, signedFor, signedUsage } from './signed-input.js'
@@ -731,12 +731,6 @@ export function createTokenizerPrecheckScreen<Settings>(input: {
   // A vote that measured nothing is dropped, so the next check that needs the crowd asks that seller again.
   const votes = createCrowdVoteCache<Vote>((vote) => tokenizerVote(vote.ask, rule) !== null)
   const told = new Set<'outvoted' | 'uncorroborated'>()
-  const askInput = (seller: TokenizerPrecheckSeller, stop: { signal?: AbortSignal; clock?: SellerClock }): SellerAskInput => ({
-    proxyBaseUrl: input.proxyBaseUrl, peerId: seller.peerId, service: seller.service, serviceAliases: seller.serviceAliases,
-    responseAuthReader: input.responseAuthReader, limiter: input.limiter, requestTimeoutMs: input.requestTimeoutMs, fetchFn: input.fetchFn,
-    ...(stop.signal ? { signal: stop.signal } : {}),
-    ...(stop.clock ? { clock: stop.clock } : {}),
-  })
   const askVote = (
     seller: TokenizerPrecheckSeller, ask: SellerAskInput, probe: TokenizerProbeV1, onRecord?: (record: TokenizerSellerRequestV1) => void,
   ): Promise<Vote> => (
@@ -757,23 +751,19 @@ export function createTokenizerPrecheckScreen<Settings>(input: {
       // paid for by the other seller's check, so this one asks again and counts its own.
       let firstAsk: TokenizerSellerAskV1 | null = null
       if (measurable) {
-        const ownVote = askVote(seller, askInput(seller, own), probe)
+        const ownVote = askVote(seller, sellerAskInput(input, seller, own), probe)
         votes.rememberIfAbsent(key(seller), ownVote)
         firstAsk = (await ownVote).ask
       }
       const crowd = async (ownAsk: TokenizerSellerAskV1): Promise<TokenizerCrowdV1> => {
         // The crowd's own time, cut short when this seller's audit stops. A vote that comes later is not counted.
         const timeLimitMs = input.crowdTimeLimitMs ?? CROWD_TIME_LIMIT_MS
-        const limit = AbortSignal.any([AbortSignal.timeout(timeLimitMs), ...(clock ? [clock.signal] : [])])
+        const deadline = createCrowdDeadline(timeLimitMs, clock?.signal)
+        const limit = deadline.signal
         const requests: TokenizerCrowdV1['requests'] = []
         // A vote still out when the time is up could have outvoted the reference, so the crowd then decides
         // nothing. A vote that failed or was refused in time is only not measured.
-        let pending = false
-        const inTime = async (vote: Promise<Vote>): Promise<Vote | null> => {
-          const answer = await untilAbortedOr(vote, limit, null)
-          if (answer === null) pending = true
-          return answer
-        }
+        const inTime = (vote: Promise<Vote>): Promise<Vote | null> => deadline.waitForVote(vote)
         const askAfresh = async (peer: string, other: TokenizerPrecheckSeller): Promise<Vote> => {
           // The names a seller may sign are the model's, so this seller's stand for all of them.
           // The records of this pair's requests, filling as tries leave and answers come back: a pair the crowd's time
@@ -781,7 +771,7 @@ export function createTokenizerPrecheckScreen<Settings>(input: {
           // arrived is priced, also while its ResponseAuth was still awaited).
           const ended: TokenizerSellerRequestV1[] = []
           const asked = askVote(
-            other, askInput({ ...other, serviceAliases: other.serviceAliases ?? seller.serviceAliases }, { signal: limit }), probe!,
+            other, sellerAskInput(input, { ...other, serviceAliases: other.serviceAliases ?? seller.serviceAliases }, { signal: limit }), probe!,
             (request) => { ended.push(request) },
           )
           votes.track(peer, asked)
@@ -801,7 +791,7 @@ export function createTokenizerPrecheckScreen<Settings>(input: {
           // A shared ask that ended without a measure (it failed, or another check stopped it) is asked again, once.
           return (await votes.resolve(peer, inTime, () => askAfresh(peer, other))) ?? { seller: other, ask: null }
         }))
-        if (pending) {
+        if (deadline.timedOut()) {
           throw new TokenizerCrowdIncomplete(`not every other seller of the model answered within ${timeLimitMs}ms, `
             + 'and the ones that did not could outvote the reference', requests)
         }
@@ -814,7 +804,7 @@ export function createTokenizerPrecheckScreen<Settings>(input: {
         })
         return tokenizerCrowd(collected.map((vote) => tokenizerVote(vote.ask, rule)), referenceDelta, rule, requests, backers)
       }
-      const record = await runTokenizerPrecheck({ ...askInput(seller, own), reference: measured, rule, crowd, ...(firstAsk ? { firstAsk } : {}) })
+      const record = await runTokenizerPrecheck({ ...sellerAskInput(input, seller, own), reference: measured, rule, crowd, ...(firstAsk ? { firstAsk } : {}) })
       if (record.crowd && record.outcome !== 'mismatch') {
         const kind = record.crowd.outvoted ? 'outvoted' : 'uncorroborated'
         if (!told.has(kind)) {

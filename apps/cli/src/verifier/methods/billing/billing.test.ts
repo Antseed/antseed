@@ -10,7 +10,7 @@ import type { RequestSpendReader } from '../../spend-reader.js'
 import type { SellerClock } from '../shared/seller-clock.js'
 import { totalClock } from '../shared/seller-clock.test-support.js'
 import { BILLING_RULE, fairUsageMicroUsd, judgeBillingCanary, maxAcceptableClaimMicroUsd } from './billing-judge.js'
-import { NONCE_PREFIX_MAX_CHARS, WORKSPACE_SHAPE_COUNT } from './billing-prompts.js'
+import { NONCE_PREFIX_MAX_CHARS, WORKSPACE_SHAPE_COUNT, systemPrompt } from './billing-prompts.js'
 import { readBillingExchange, readSignedBillingUsage } from './billing-usage.js'
 import {
   BILLING_SESSIONS,
@@ -20,6 +20,7 @@ import {
   billingCost,
   billingFingerprint,
   billingPaidRequests,
+  billingReferenceKept,
   billingReferencePlan,
   billingRequestCount,
   billingSessionCalls,
@@ -42,7 +43,7 @@ import { REFERENCE_ROUTE_AMBIGUOUS } from '../tokens/tokenizer-precheck.js'
 import { BILLING_CHECK } from './method.js'
 import type { OutputRequestThinking } from '../shared/output-usage.js'
 import { SIGNED_REQUEST_TRIES, sendSignedRequest, signedExchange, waitUnlessStopped, type SignedSellerRequestV1 } from '../shared/signed-seller-request.js'
-import { MOCK_PRICES, answerBody, mockBuyerProxy, mockReferenceAsk, sellerWallet, type MockSellerBehaviour } from './billing.test-support.js'
+import { MOCK_PRICES, answerBody, densityTokenizer, mockBuyerProxy, mockReferenceAsk, sellerWallet, type MockSellerBehaviour, type MockTokenizer } from './billing.test-support.js'
 
 const SERVICE = 'claude-sonnet-5'
 const GPT = 'gpt-5'
@@ -281,6 +282,9 @@ test('a seller that reads its cache past the edits is a flag (READ_PAST_EDIT), t
   const pastEdit = record.judgement!.findings.find((finding) => finding.code === 'READ_PAST_EDIT')!
   assert.ok(pastEdit.calls.includes('x1#4'), pastEdit.calls.join(','))
   assert.equal(record.judgement!.cache.verdict, 'impossible-usage')
+  // Each partial edit is judged on the reference's count of its unchanged prefix, so the accusation can stand.
+  const edits = record.sessions.find((session) => session.id === 'x1')!.calls.filter((call) => call.edit && call.edit.kept < 1)
+  assert.ok(edits.length === 3 && edits.every((call) => typeof call.refKept === 'number'), JSON.stringify(edits.map((call) => call.refKept)))
   validateAudited(stored(record), { auditedPeerId: peerId })
 })
 
@@ -1705,4 +1709,95 @@ test('two crowds waiting on a seller\'s vote that comes back unmeasured share on
   const nonces = new Set(records.flatMap((record) => [...(record.crowd?.backers ?? []), ...(record.crowd?.others ?? [])])
     .filter((voter) => voter.peerId === peers[0]).map((voter) => voter.nonce))
   assert.ok(nonces.size <= 1, 'the crowds tallied different votes of C')
+})
+
+// ── edits whose unchanged prefix is denser in tokens than in characters ─────────────────────────────────────────────
+
+const DENSITY_SEED = '0f1e2d3c4b5a6978'
+
+/**
+ * A tokenizer for the skeleton of `DENSITY_SEED` under which the system prompt is dense (a token per character, but for
+ * its first line, which holds the session's nonce) and every turn sparse: an edit's unchanged prefix, mostly system
+ * prompt, holds a far larger share of the tokens than of the characters.
+ */
+function denseSystemTokenizer(): MockTokenizer {
+  const lines = new Set(systemPrompt(DENSITY_SEED).split('\n').slice(1))
+  return densityTokenizer((line) => lines.has(line))
+}
+
+/** The billing check of one seller run directly, its reference counting with `tokenizer` as the seller does. */
+async function densityAudit(behaviour: MockSellerBehaviour) {
+  const wallet = sellerWallet()
+  const proxy = mockBuyerProxy(new Map([[wallet.peerId, { behaviour, wallet, service: SERVICE }]]))
+  const reference = await measureBillingReference({ ask: mockReferenceAsk({ tokenizer: behaviour.tokenizer }), seed: DENSITY_SEED, ...NO_RETRY_WAIT })
+  const record = await runBilling({
+    ...NO_WAIT,
+    proxyBaseUrl: 'http://127.0.0.1:8390', peerId: wallet.peerId, service: SERVICE, responseAuthReader: proxy.responseAuthReader,
+    limiter: new ConcurrencyLimiter(4), fetchFn: proxy.fetchFn, protocols: behaviour.protocols, pricing: MOCK_PRICES,
+    reference: async () => reference,
+  })
+  return { record, peerId: wallet.peerId }
+}
+
+const editCall = (record: BillingV1, call: number): BillingCallV1 => record.sessions.find((session) => session.id === 'x1')!.calls.find((entry) => entry.call === call)!
+
+test('an honest prefix cache whose unchanged prefix is denser in tokens than in characters is clean against the reference\'s count of that prefix', async () => {
+  const tokenizer = denseSystemTokenizer()
+  const { record, peerId } = await densityAudit({ ...MESSAGES, tokenizer })
+  assert.equal(record.outcome, 'clean', record.reason ?? '')
+  assert.ok(!codes(record).includes('READ_PAST_EDIT'), JSON.stringify(record.judgement!.findings))
+  // The reference's count of each unchanged prefix is stored on its edit, and is never below what the cache served.
+  const kept = billingReferenceKept(record.reference)
+  for (const call of [4, 5, 6]) {
+    const entry = editCall(record, call)
+    assert.equal(entry.refKept, kept.get(`x1#${call}`), `x1#${call}`)
+    assert.ok(entry.usage!.cachedRead <= entry.refKept!, `x1#${call}: read ${entry.usage!.cachedRead} above ${entry.refKept}`)
+  }
+  assert.equal(editCall(record, 6).refKept, 0)
+  assert.equal(editCall(record, 7).refKept, undefined)
+  assert.ok(record.sessions.filter((session) => session.id !== 'x1').every((session) => session.calls.every((call) => call.refKept === undefined)))
+  // The reads hold far more than the character share: judged on that share alone they would pass it, reported only.
+  for (const call of [4, 5]) {
+    const entry = editCall(record, call)
+    assert.ok(entry.usage!.cachedRead > entry.edit!.kept * editCall(record, entry.edit!.of).usage!.totalInput * 1.1, `x1#${call}`)
+  }
+  const unmeasured = billingCanaryInput(stored(record))
+  const judged = judgeBillingCanary({
+    ...unmeasured,
+    sessions: unmeasured.sessions.map((session) => ({ ...session, calls: session.calls.map((call) => (call.edit ? { ...call, edit: { of: call.edit.of, kept: call.edit.kept, scope: call.edit.scope } } : call)) })),
+  })
+  assert.deepEqual(judged.findings.find((finding) => finding.code === 'READ_PAST_EDIT')?.calls, ['x1#4', 'x1#5'])
+  assert.notEqual(judged.outcome, 'flag')
+  assert.notEqual(judged.cache.verdict, 'impossible-usage')
+  validateAudited(stored(record), { auditedPeerId: peerId })
+})
+
+test('validateBilling refuses an unchanged-prefix count that does not follow from the reference, or one stored on a call that has none', async () => {
+  const { record, peerId } = await densityAudit({ ...MESSAGES, tokenizer: denseSystemTokenizer() })
+  validateAudited(stored(record), { auditedPeerId: peerId })
+  const tamper = (change: (copy: BillingV1) => void): BillingV1 => {
+    const copy = stored(record)
+    change(copy)
+    return copy
+  }
+  // Raised so the honest bound would let a larger read pass, or dropped so the bound is only reported.
+  assert.throws(() => validateAudited(tamper((copy) => { editCall(copy, 4).refKept! += 2_000 }), { auditedPeerId: peerId }), /x1 call 4: its unchanged-prefix reference count does not follow from the reference/)
+  assert.throws(() => validateAudited(tamper((copy) => { editCall(copy, 5).refKept = null }), { auditedPeerId: peerId }), /x1 call 5: its unchanged-prefix reference count does not follow from the reference/)
+  assert.throws(() => validateAudited(tamper((copy) => { delete editCall(copy, 6).refKept }), { auditedPeerId: peerId }), /x1 call 6: its unchanged-prefix reference count does not follow from the reference/)
+  assert.throws(() => validateAudited(tamper((copy) => { editCall(copy, 7).refKept = 0 }), { auditedPeerId: peerId }), /x1 call 7: stores an unchanged-prefix count on a call that has none/)
+  assert.throws(() => validateAudited(tamper((copy) => { copy.sessions[0]!.calls[1]!.refKept = 10 }), { auditedPeerId: peerId }), /g1 call 2: stores an unchanged-prefix count on a call that has none/)
+})
+
+test('output suspects the reference cannot count once the prompt counts are in leave the check inconclusive, never clean', async () => {
+  // The reference counts the plan, then fails every ask of the delivered answers.
+  const { record, peerId, ask } = await audit({ behaviour: { ...CHAT_CLAUDE, inflateOutputTo: 30 } }, { reference: { failCall: (call) => call >= 2 } })
+  assert.ok(record.reference.count !== null)
+  assert.ok(ask.calls.length >= 2, 'the answers were asked')
+  assert.ok(record.answers.length >= 2)
+  assert.ok(record.answers.every((answer) => answer.inputTokens === null))
+  assert.equal(record.outcome, 'inconclusive', record.reason ?? '')
+  assert.ok(codes(record).includes('UNMEASURED_OUTPUT'), codes(record).join(','))
+  assert.match(record.reason ?? '', /output suspects? could not be measured by the reference/)
+  assert.deepEqual(record.judgement!.diffFindings, [])
+  validateAudited(stored(record), { auditedPeerId: peerId })
 })

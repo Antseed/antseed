@@ -1091,6 +1091,7 @@ export async function runVerifierRound(
               const eligibility = classifyVerificationTargetServices(peer, services, {
                 minReputation: peerList.settings?.minPeerReputation ?? configBuyer.minPeerReputation,
                 priceCap,
+                billingEnabled: config.verifier?.billing !== false,
               })
               return eligibility.eligible || eligibility.code === 'model_not_advertised' ? null : eligibility.reason
             },
@@ -1322,6 +1323,7 @@ export async function runVerifierRound(
         const targetPolicyFor = (model: string): VerificationTargetPolicy => ({
           minReputation: buyerLimits.minPeerReputation,
           priceCap: priceCaps.caps.get(model)!,
+          billingEnabled: config.verifier?.billing !== false,
         })
         if (selectedPeerId && !resumeOnly) {
           const advertisedModels = runModels.filter((model) => {

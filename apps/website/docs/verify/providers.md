@@ -52,7 +52,7 @@ It prints `SAME`, `DIFF` or `UNDETERMINED`. It asks the questions of the latest 
 
 ## If you get a DIFF
 
-A DIFF means two auditors, each with its own audit, found the same problem: your service answers differently from the genuine model, counts input tokens differently, bills more input tokens than the buyer sent, bills more output than the model wrote, or bills an agent conversation beyond what was sent and delivered. The evidence names the check. For the reply limit, check that your gateway passes `max_tokens` on to the model. For input, check that nothing on your side adds a prompt or other input of its own to the buyer's request. For the billing check, check that the usage you report is what your upstream reported, cache reads included. Otherwise start with the upstream:
+A DIFF means two auditors, each with its own audit, found the same problem: your service answers differently from the genuine model, counts input tokens differently, bills more input tokens than the buyer sent, bills more output than the model wrote, bills an agent conversation beyond what was sent and delivered, or reports cache reads no cache can produce. The evidence names the check. For the reply limit, check that your gateway passes `max_tokens` on to the model. For input, check that nothing on your side adds a prompt or other input of its own to the buyer's request. For the billing check, check that the usage you report is what your upstream reported, cache reads included. Otherwise start with the upstream:
 
 - Is the upstream serving the exact model you advertise, and not a smaller, distilled or heavily quantized version?
 - Does your model ID map to the right upstream model?

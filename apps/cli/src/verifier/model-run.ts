@@ -46,8 +46,9 @@ import { AuditNotStarted, type MethodScreen, type SellerAudit, type SellerAuditS
 import { asSuppression, needsSellerDiscovery, referenceDiscoveryStrategy, requestApiOf, requestCarries, resolveThinking, type ThinkingSetting } from './audit-thinking.js'
 import { settleAuditVerdict } from './close-call.js'
 import { parsePersistedPeers } from '../proxy/buyer-proxy.js'
-import { findAdvertisedServiceProtocols } from '../proxy/routing.js'
-import { BILLING_NATIVE_PROTOCOLS } from './methods/billing/billing-prompts.js'
+import { findAdvertisedServiceProtocols, resolvePeerRoutePlan } from '../proxy/routing.js'
+import type { ServiceApiProtocol } from '../proxy/service-api-adapter.js'
+import { BILLING_NATIVE_PROTOCOLS, chooseBillingVariant, type BillingProbeVariant } from './methods/billing/billing-prompts.js'
 import { auditPriceRejection, type AuditPriceCap } from './audit-price.js'
 import { kbfAuditBatches } from './kbf-batching.js'
 import {
@@ -529,6 +530,12 @@ export interface VerificationTargetPolicy {
    * (`price_above_reference`) before any request is sent.
    */
   priceCap: AuditPriceCap
+  /**
+   * Whether the run's billing check is on (`verifier.billing`); on when left unset. The billing check pays the
+   * seller's native offer, so only then is that offer held to the cap and refused when invalid. When it is off no
+   * native billing probe is sent, and an invalid or above-cap native offer does not keep the seller from the other checks.
+   */
+  billingEnabled?: boolean
 }
 
 export async function loadBuyerProxySnapshot(dataDir: string): Promise<BuyerProxySnapshot> {
@@ -620,6 +627,27 @@ export function classifyVerificationTarget(
     return { eligible: false, code: 'price_above_reference', service, reason: priceRejection }
   }
 
+  // The billing check probes the seller in its own API, on the offer that route is dispatched to: the audit pays that
+  // offer's price, so it is held to the same cap, and an invalid one is refused as the buyer refuses it. With the
+  // billing check off that offer is never paid, so it is not read.
+  if (policy.billingEnabled !== false) {
+    const nativeAdvertised = resolveNativeBillingOffer(peer, match.service)
+    if (nativeAdvertised?.kind === 'invalid') {
+      return {
+        eligible: false,
+        code: 'policy_rejected',
+        service,
+        reason: `the advertised price of the native offer for ${service} is invalid (${nativeAdvertised.problem}), so the buyer refuses it · not audited`,
+      }
+    }
+    if (nativeAdvertised?.kind === 'valid') {
+      const nativeRejection = auditPriceRejection(nativeAdvertised.offer, policy.priceCap)
+      if (nativeRejection) {
+        return { eligible: false, code: 'price_above_reference', service, reason: `native offer: ${nativeRejection}` }
+      }
+    }
+  }
+
   return { eligible: true, service }
 }
 
@@ -687,24 +715,48 @@ function resolveAdvertisedOffer(
   ].filter((provider, index, all) => provider.trim().length > 0 && all.indexOf(provider) === index)
 
   for (const provider of providers) {
-    const matrixEntry = Object.entries(peer.providerPricing ?? {})
-      .find(([name]) => name.toLowerCase() === provider.toLowerCase())?.[1]
-    const announcement = peer.metadata?.providers?.find(
-      (entry) => entry.provider.toLowerCase() === provider.toLowerCase(),
-    )
-    const matrixService = Object.entries(matrixEntry?.services ?? {})
-      .find(([service]) => service.trim().toLowerCase() === normalizedModel)?.[1]
-    const announcedService = announcement?.services
-      .some((service) => service.trim().toLowerCase() === normalizedModel) ?? false
-    const announcementServicePrice = Object.entries(announcement?.servicePricing ?? {})
-      .find(([service]) => service.trim().toLowerCase() === normalizedModel)?.[1]
-
-    if (!matrixService && !announcedService && !announcementServicePrice) continue
-    const offer = matrixService ?? announcementServicePrice ?? matrixEntry?.defaults ?? announcement?.defaultPricing
-    if (isValidOffer(offer)) return { kind: 'valid', offer }
-    if (offer) return { kind: 'invalid', problem: offerProblem(offer) }
+    const listed = providerOfferFor(peer, provider, normalizedModel)
+    if (!listed.listsService) continue
+    if (isValidOffer(listed.offer)) return { kind: 'valid', offer: listed.offer }
+    if (listed.offer) return { kind: 'invalid', problem: offerProblem(listed.offer) }
   }
 
+  return peerDefaultOffer(peer)
+}
+
+/**
+ * One provider's offer for a service, as the buyer's router reads it: its price for the service, else the provider's
+ * defaults. `listsService` says whether the provider names the service in its prices or its announcement.
+ */
+function providerOfferFor(
+  peer: PeerInfo,
+  provider: string,
+  normalizedModel: string,
+): { listsService: boolean; offer: TokenPricingUsdPerMillion | undefined } {
+  const matrixEntry = Object.entries(peer.providerPricing ?? {})
+    .find(([name]) => name.toLowerCase() === provider.toLowerCase())?.[1]
+  const announcement = peer.metadata?.providers?.find(
+    (entry) => entry.provider.toLowerCase() === provider.toLowerCase(),
+  )
+  const matrixService = Object.entries(matrixEntry?.services ?? {})
+    .find(([service]) => service.trim().toLowerCase() === normalizedModel)?.[1]
+  const announcedService = announcement?.services
+    .some((service) => service.trim().toLowerCase() === normalizedModel) ?? false
+  const announcementServicePrice = Object.entries(announcement?.servicePricing ?? {})
+    .find(([service]) => service.trim().toLowerCase() === normalizedModel)?.[1]
+  return {
+    listsService: !!matrixService || announcedService || !!announcementServicePrice,
+    offer: matrixService ?? announcementServicePrice ?? matrixEntry?.defaults ?? announcement?.defaultPricing,
+  }
+}
+
+/** The peer's default price, when it announces a complete one. */
+function peerDefaultOffer(
+  peer: PeerInfo,
+):
+  | { kind: 'valid'; offer: TokenPricingUsdPerMillion }
+  | { kind: 'invalid'; problem: string }
+  | null {
   if (
     isFiniteNonNegative(peer.defaultInputUsdPerMillion)
     && isFiniteNonNegative(peer.defaultOutputUsdPerMillion)
@@ -760,13 +812,57 @@ function preferredBillingProtocols(peer: PeerInfo, service: string): string[] {
   return findAdvertisedServiceProtocols([peer], service, true)
 }
 
+/** The API a billing probe variant is sent in. */
+function billingProtocolOf(variant: BillingProbeVariant): ServiceApiProtocol {
+  switch (variant) {
+    case 'messages+cc': return 'anthropic-messages'
+    case 'responses+key': return 'openai-responses'
+    case 'chat+cc':
+    case 'chat': return 'openai-chat-completions'
+  }
+}
+
 /**
- * The APIs a seller advertises for a service (`preferredBillingProtocols`) and its valid advertised prices for it, as a test that probes the seller
- * in its own API reads them (`SellerAuditStart.seller`). Each is left out when the seller announces none.
+ * The exact offer of one provider for one service, as the buyer's router prices a request it dispatches there: the
+ * provider's price for the service, else its defaults, else the peer's default price. An invalid one is refused, never
+ * replaced; null when there is none, or when the provider does not list the service (a route planned on its APIs alone).
+ */
+function resolveProviderOffer(
+  peer: PeerInfo,
+  provider: string,
+  serviceId: string,
+):
+  | { kind: 'valid'; offer: TokenPricingUsdPerMillion }
+  | { kind: 'invalid'; problem: string }
+  | null {
+  const { listsService, offer } = providerOfferFor(peer, provider, serviceId.trim().toLowerCase())
+  if (!listsService) return null
+  if (isValidOffer(offer)) return { kind: 'valid', offer }
+  if (offer) return { kind: 'invalid', problem: offerProblem(offer) }
+  return peerDefaultOffer(peer)
+}
+
+/**
+ * The offer the billing check's probes are dispatched to: the provider and service the buyer proxy plans for a pinned,
+ * native-only request in the API the check chooses for the seller. Null when no native route is planned.
+ */
+function resolveNativeBillingOffer(peer: PeerInfo, service: string): ReturnType<typeof resolveProviderOffer> {
+  const protocols = preferredBillingProtocols(peer, service)
+  const variant = chooseBillingVariant({ protocols, model: service })
+  const plan = resolvePeerRoutePlan(peer, billingProtocolOf(variant), service, null, { serviceFilterMode: 'lenient', nativeProtocolOnly: true })
+  if (!plan) return null
+  return resolveProviderOffer(peer, plan.provider, plan.serviceId ?? service)
+}
+
+/**
+ * The APIs a seller advertises for a service (`preferredBillingProtocols`) and the valid advertised prices of the offer
+ * its native billing probes are dispatched to, as a test that probes the seller in its own API reads them
+ * (`SellerAuditStart.seller`). Each is left out when the seller announces none, and the prices when that offer's are
+ * invalid, rather than read from another provider.
  */
 export function sellerOfferTerms(peer: PeerInfo, service: string): { protocols?: string[]; pricing?: TokenPricingUsdPerMillion } {
   const protocols = preferredBillingProtocols(peer, service)
-  const offer = resolveAdvertisedOffer(peer, service.trim().toLowerCase())
+  const offer = resolveNativeBillingOffer(peer, service) ?? resolveAdvertisedOffer(peer, service.trim().toLowerCase())
   return {
     ...(protocols.length > 0 ? { protocols } : {}),
     ...(offer?.kind === 'valid' ? { pricing: { ...offer.offer } } : {}),
@@ -932,6 +1028,7 @@ export async function verifyModelTarget(input: {
     start: () => deadline.start(),
     finish: (answered: boolean) => deadline.finish(answered),
     offClock: <T>(fn: () => Promise<T>): Promise<T> => deadline.offClock(fn),
+    idleMs: deadline.idleMs,
   })
   /** The tests finished so far, as the checkpoint and the evidence store them. */
   const records = (): StoredCheckRecords => inRunOrder(found)
@@ -1021,6 +1118,8 @@ export async function verifyModelTarget(input: {
     let skip: VerificationSkipSignal | null = null
     /** The questions ended in a seller failure (its first batch failed): no other test is started in this attempt. */
     let sellerFailed = false
+    /** The first batch failed because the audit's own time ran out, not because of the seller. */
+    let firstBatchDeadline = false
     try {
       // A test finished before the questions is kept, so an interrupted audit does not ask it again.
       if (tests.some(({ check, asking }) => check.phase === 'before-questions' && asking !== null && found[check.slot] != null)) await persistCheckpoint()
@@ -1062,6 +1161,7 @@ export async function verifyModelTarget(input: {
     } catch (error) {
       if (error instanceof VerificationTerminalTransientSignal) {
         sellerFailed = true
+        firstBatchDeadline = error.exchange.outcomeReason?.code === 'deadline_exceeded' && deadline.controller.signal.aborted
         exchangeByBatch.set(error.exchange.batchIndex, error.exchange)
         for (const { probes, batchIndex } of pending) {
           if (!exchangeByBatch.has(batchIndex)) {
@@ -1087,13 +1187,14 @@ export async function verifyModelTarget(input: {
     // audit is a DIFF with its questions unfinished, and nothing more is asked of the seller), or the questions ended in
     // a seller failure. Once the time limit is reached, a test started then could only find nothing, and a retry asks
     // it again: it is left out, unless it records being stopped (`recordWhenStopped`), so its evidence says why it has
-    // no result.
-    if (runsTests && !skip && !sellerFailed) {
+    // no result. A first batch cut off by the audit's own time limit is that same stop, not a seller failure: only the
+    // tests that record being stopped run then.
+    if (runsTests && !skip && (!sellerFailed || firstBatchDeadline)) {
       // The time is checked before each test.
       const timeLeft = (): boolean => !deadline.controller.signal.aborted
       for (const { check, asking } of tests) {
         if (check.phase !== 'after-questions' || !asking) continue
-        if (!timeLeft() && !asking.recordWhenStopped) continue
+        if ((firstBatchDeadline || !timeLeft()) && !asking.recordWhenStopped) continue
         if (keep(check, await asking.check(sellerAudit(check, discovery?.record ?? null)))) await persistCheckpoint(asking.bestEffortCheckpoint ? { bestEffort: true } : {})
       }
     }

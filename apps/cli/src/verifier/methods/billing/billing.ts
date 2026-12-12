@@ -10,12 +10,13 @@ import type { ResponseAuthReader } from '../../response-auth-reader.js'
 import { DEFAULT_SPEND_WAIT_TIMEOUT_MS, type RequestSpendReader } from '../../spend-reader.js'
 import { isDiscoveryMember, isDiscoveryPrefill, settingLevel } from '../../audit-thinking.js'
 import { isAuditedModelService, type AuditedModel } from '../shared/audited-model.js'
-import { createCrowdVoteCache } from '../shared/crowd-votes.js'
+import { createCrowdDeadline, createCrowdVoteCache } from '../shared/crowd-votes.js'
 import { isRecord, parseObject, type OutputRequestThinking } from '../shared/output-usage.js'
 import { runOffClock, type SellerClock } from '../shared/seller-clock.js'
 import {
   SIGNED_REQUEST_TRIES,
   assertRequestIdentities,
+  sellerAskInput,
   sendSignedRequest,
   signedExchange,
   signedRecordRequestId,
@@ -59,6 +60,7 @@ import {
   longUserTurn,
   piecesOf,
   systemPrompt,
+  unchangedPrefixPieces,
   userTurn,
   workspaceShapeOf,
   BILLING_PROBE_VARIANTS,
@@ -235,6 +237,14 @@ interface PromptFormula {
 export interface BillingReferencePlan {
   asks: BillingReferenceAskPlan[]
   formulas: Map<string, PromptFormula>
+  /**
+   * How the reference's count of each partial edit's unchanged prefix (an edit call with `kept` below 1, by
+   * `<session>#<call>`) follows from the asks: the pieces it shares with the earlier call it edits
+   * (`unchangedPrefixPieces`), counted as a conversation of their own. Never below the prefix's tokens: a piece cut
+   * inside counts as a whole message, and a prefix of the system prompt alone is counted behind the short base user turn.
+   * An edit from the first character keeps nothing and counts 0.
+   */
+  keptFormulas: Map<string, PromptFormula>
   first: string
   answerBase: string
   /**
@@ -266,31 +276,58 @@ export function billingReferencePlan(skeleton: BillingSkeleton, rule: BillingRul
   const first = need(messagesOf([skeleton.system, firstUser]))
   const fresh = new Set<string>([first])
   const formulas = new Map<string, PromptFormula>()
+  const keptFormulas = new Map<string, PromptFormula>()
+  // A conversation of at least two pieces: its first two messages, then each following pair (and a lone trailing answer,
+  // behind the base user turn) on the short base.
+  const conversationFormula = (pieces: readonly string[]): { plus: string[]; minus: string[]; head: string | null } => {
+    const plus: string[] = []
+    const minus: string[] = []
+    let head: string | null = null
+    if (pieces[0] === skeleton.system) {
+      plus.push(first)
+      if (pieces[1] !== firstUser) {
+        plus.push(need(messagesOf([BASE_SYSTEM, pieces[1]!])))
+        minus.push(need(messagesOf([BASE_SYSTEM, firstUser])))
+      }
+    } else {
+      head = need(messagesOf([pieces[0]!, pieces[1]!]))
+      plus.push(head)
+    }
+    let index = 2
+    for (; index + 1 < pieces.length; index += 2) {
+      plus.push(need(messagesOf([BASE_SYSTEM, BASE_USER, pieces[index]!, pieces[index + 1]!])))
+      minus.push(base)
+    }
+    if (index < pieces.length) {
+      plus.push(need(messagesOf([BASE_SYSTEM, BASE_USER, pieces[index]!, BASE_USER])))
+      minus.push(base)
+    }
+    return { plus, minus, head }
+  }
   for (const session of BILLING_SESSIONS) {
+    const byCall = new Map<number, BillingPlannedCall>()
     for (const planned of billingSessionCalls(skeleton, session.id, skeleton.seed, rule)) {
-      const pieces = piecesOf(planned.view)
-      const plus: string[] = []
-      const minus: string[] = []
-      if (pieces[0] === skeleton.system) {
-        plus.push(first)
-        if (pieces[1] !== firstUser) {
-          plus.push(need(messagesOf([BASE_SYSTEM, pieces[1]!])))
-          minus.push(need(messagesOf([BASE_SYSTEM, firstUser])))
-        }
-      } else {
-        const head = need(messagesOf([pieces[0]!, pieces[1]!]))
-        plus.push(head)
-        // Changed from its first character: no earlier ask shares any of its prefix.
-        if (planned.edit?.scope === 'full') fresh.add(head)
-      }
-      for (let index = 2; index + 1 < pieces.length; index += 2) {
-        plus.push(need(messagesOf([BASE_SYSTEM, BASE_USER, pieces[index]!, pieces[index + 1]!])))
-        minus.push(base)
-      }
+      byCall.set(planned.call, planned)
+      const { plus, minus, head } = conversationFormula(piecesOf(planned.view))
+      // Changed from its first character: no earlier ask shares any of its prefix.
+      if (head !== null && planned.edit?.scope === 'full') fresh.add(head)
       formulas.set(`${session.id}#${planned.call}`, { plus, minus })
+      if (planned.kind === 'edit' && planned.edit && planned.edit.kept < 1) {
+        const earlier = byCall.get(planned.edit.of)
+        if (!earlier) throw new Error(`billing plan: call ${planned.call} of ${session.id} edits a call it does not have`)
+        const shared = unchangedPrefixPieces(earlier.view, planned.view)
+        let formula: PromptFormula
+        if (shared.length === 0) formula = { plus: [], minus: [] }
+        else if (shared.length === 1) formula = { plus: [need(messagesOf([shared[0]!, BASE_USER]))], minus: [] }
+        else {
+          const { plus: keptPlus, minus: keptMinus } = conversationFormula(shared)
+          formula = { plus: keptPlus, minus: keptMinus }
+        }
+        keptFormulas.set(`${session.id}#${planned.call}`, formula)
+      }
     }
   }
-  return { asks: [...asks].map(([key, messages]) => ({ key, messages })), formulas, first, answerBase, freshPrefixKeys: fresh }
+  return { asks: [...asks].map(([key, messages]) => ({ key, messages })), formulas, keptFormulas, first, answerBase, freshPrefixKeys: fresh }
 }
 
 /** One reference ask as stored: its key in the plan and the input it counted. */
@@ -430,6 +467,31 @@ function evaluatePromptFormulas(formulas: ReadonlyMap<string, PromptFormula>, co
   return prompts
 }
 
+/**
+ * Each partial edit's count of its unchanged prefix, by `<session>#<call>`: 0 for an edit from the first character, and
+ * any other only when it is not below 0.
+ */
+function evaluateKeptFormulas(formulas: ReadonlyMap<string, PromptFormula>, counts: ReadonlyMap<string, number>): Map<string, number> {
+  const kept = new Map<string, number>()
+  for (const [id, formula] of formulas) {
+    if (formula.plus.length === 0 && formula.minus.length === 0) { kept.set(id, 0); continue }
+    const value = evaluateFormula(formula, counts)
+    if (value >= 0) kept.set(id, value)
+  }
+  return kept
+}
+
+/** Each partial edit's reference count of its unchanged prefix (`BillingReferencePlan.keptFormulas`); empty without counts. */
+export function billingReferenceKept(reference: BillingReferenceV1, rule: BillingRule = BILLING_RULE): Map<string, number> {
+  return billingReferenceKeptFromPlan(reference, billingReferencePlan(billingSkeleton(reference.seed, rule), rule))
+}
+
+/** Each partial edit's count of its unchanged prefix against a plan already built (`billingReferenceKept`). */
+function billingReferenceKeptFromPlan(reference: Pick<BillingReferenceV1, 'asks' | 'ambiguous'>, plan: BillingReferencePlan): Map<string, number> {
+  const { counts } = readReferenceCounts(reference, plan)
+  return counts ? evaluateKeptFormulas(plan.keptFormulas, counts) : new Map()
+}
+
 /** Each planned call's reference count, by `<session>#<call>`; empty without counts. */
 export function billingReferencePrompts(reference: BillingReferenceV1, rule: BillingRule = BILLING_RULE): Map<string, number> {
   return billingReferencePromptsFromPlan(reference, billingReferencePlan(billingSkeleton(reference.seed, rule), rule))
@@ -519,6 +581,11 @@ export interface BillingCallV1 extends SignedSellerRequestV1 {
   refPrompt: number | null
   /** The reference's count of the delivered answer, measured for an output suspect only. */
   refAnswer?: number | null
+  /**
+   * The reference's count of the unchanged prefix of a partial edit (`billingReferenceKept`): on edit calls with `kept`
+   * below 1 only, null when the reference gave none.
+   */
+  refKept?: number | null
   /** The signed usage, read strictly (`readBillingExchange`) from the call's own signed request; null when the call has none. */
   usage: SignedBillingReadingV1 | null
   /** The prices the call was billed at: its last try's, else the seller's advertised ones. */
@@ -743,7 +810,7 @@ export function billingCanaryInput(record: Pick<BillingV1, 'sessions' | 'referen
       calls: session.calls.map((call): BillingCanaryCall => ({
         call: call.call,
         kind: call.kind,
-        ...(call.edit ? { edit: call.edit } : {}),
+        ...(call.edit ? { edit: { ...call.edit, ...(call.refKept !== undefined ? { refKept: call.refKept } : {}) } } : {}),
         gapS: call.gapS,
         refPrompt: call.refPrompt,
         ...(call.refAnswer !== undefined ? { refAnswer: call.refAnswer } : {}),
@@ -876,6 +943,32 @@ async function sendCall(
   })
 }
 
+/** The session (or crowd vote) a planned call is sent under: its ID, nonce and request ID secret. */
+interface BillingSessionIdentity {
+  id: BillingSessionId
+  nonce: string
+  requestIdSalt: string
+}
+
+/**
+ * Sends a planned call as `call.variant` under the session's nonce, each try under its own request ID derived from what
+ * the call sends (`billingProbeRequestId`), the body written for `input.service`. Never rejects.
+ */
+function sendPlannedCall(
+  input: SellerAskInput & { extraHeaders?: Readonly<Record<string, string>> },
+  session: BillingSessionIdentity,
+  plannedCall: BillingPlannedCall,
+  call: BillingCallV1,
+  thinking: OutputRequestThinking | null,
+  onSend?: () => void,
+): Promise<BillingCallV1> {
+  const { id: sessionId, nonce, requestIdSalt: salt } = session
+  const hasThinking = carriesThinking(call.variant) && thinking !== null
+  const requestIdForAttempt = (attempt: number): string => billingProbeRequestId({ salt, nonce, sessionId, call: plannedCall.call, variant: call.variant, hasThinking, attempt })
+  const request = billingCallRequest({ variant: call.variant, service: input.service, view: plannedCall.view, nonce, requestIdSalt: salt, thinking })
+  return sendCall({ ...input, requestIdForAttempt }, call, request, onSend)
+}
+
 /** Whether a request was refused with HTTP 400 and no signed answer: the seller turned its body down. */
 const refused400 = (request: SignedSellerRequestV1): boolean => request.statusCode === 400 && signedExchange(request) === null
 
@@ -961,7 +1054,9 @@ export async function runBilling(input: SellerAskInput & BillingTiming & {
     return record
   }
   const skeleton = billingSkeleton(reference.seed, rule)
-  const prompts = billingReferencePromptsFromPlan(reference, billingReferencePlan(skeleton, rule))
+  const plan = billingReferencePlan(skeleton, rule)
+  const prompts = billingReferencePromptsFromPlan(reference, plan)
+  const keptPrompts = billingReferenceKeptFromPlan(reference, plan)
   const sellerInput: SellerAskInput & { extraHeaders?: Record<string, string> } = {
     ...input,
     ...(stop ? { signal: stop } : {}),
@@ -970,15 +1065,6 @@ export async function runBilling(input: SellerAskInput & BillingTiming & {
   let sessionVariant = variant
   let dropped = false
   let activeThinking = thinking
-  // Each try of a call under its own request ID, derived from what the call sends (`billingProbeRequestId`).
-  const sendPlanned = (
-    session: BillingSessionV1, plannedCall: BillingPlannedCall, call: BillingCallV1, sending: OutputRequestThinking | null,
-  ): Promise<BillingCallV1> => {
-    const { id: sessionId, nonce, requestIdSalt: salt } = session
-    const hasThinking = carriesThinking(call.variant) && sending !== null
-    const requestIdForAttempt = (attempt: number): string => billingProbeRequestId({ salt, nonce, sessionId, call: plannedCall.call, variant: call.variant, hasThinking, attempt })
-    return sendCall({ ...sellerInput, requestIdForAttempt }, call, billingCallRequest({ variant: call.variant, service: input.service, view: plannedCall.view, nonce, requestIdSalt: salt, thinking: sending }))
-  }
   // The seller's first call as its vote, published as it leaves and always settled, also when the check ends first.
   let firstVote: { resolve: (first: BillingFirstCall) => void } | null = null
   try {
@@ -1005,7 +1091,7 @@ export async function runBilling(input: SellerAskInput & BillingTiming & {
         }
         let call = newCall(plannedCall, session.variant, gapS)
         session.calls.push(call)
-        call = await sendPlanned(session, plannedCall, call, activeThinking)
+        call = await sendPlannedCall(sellerInput, session, plannedCall, call, activeThinking)
         // A seller that refuses the breakpoints with HTTP 400 is asked without them, once, and so on from then on. With a
         // thinking setting sent too, the breakpoints go first: an HTTP 400 does not say which member was refused, and
         // dropping the setting first would end output judging for a seller that refuses only the breakpoints, while
@@ -1019,7 +1105,7 @@ export async function runBilling(input: SellerAskInput & BillingTiming & {
           dropped = true
           call = newCall(plannedCall, fallback, gapS)
           session.calls[0] = call
-          call = await sendPlanned(session, plannedCall, call, activeThinking)
+          call = await sendPlannedCall(sellerInput, session, plannedCall, call, activeThinking)
         }
         // A Chat seller that refuses its thinking setting with HTTP 400 on the first call is asked without it, once, and
         // every call after it too: its reasoning is then not suppressed, so output that itemises none is not judged.
@@ -1030,10 +1116,13 @@ export async function runBilling(input: SellerAskInput & BillingTiming & {
           record.reasoningUnsuppressed = true
           call = newCall(plannedCall, session.variant, gapS)
           session.calls[0] = call
-          call = await sendPlanned(session, plannedCall, call, null)
+          call = await sendPlannedCall(sellerInput, session, plannedCall, call, null)
         }
         lastEnded = now()
         call.refPrompt = prompts.get(`${planned.id}#${plannedCall.call}`) ?? null
+        if (plannedCall.kind === 'edit' && plannedCall.edit && plannedCall.edit.kept < 1) {
+          call.refKept = keptPrompts.get(`${planned.id}#${plannedCall.call}`) ?? null
+        }
         call.prices = billingCallPrices(call, pricing)
         if (first && firstVote) {
           firstVote.resolve({ call: call.usage ? call : null, nonce, requestIdSalt, thinking: activeThinking })
@@ -1058,7 +1147,7 @@ export async function runBilling(input: SellerAskInput & BillingTiming & {
     // A wait on the reference, not on the seller: off the audit's total time.
     const askAnswers = input.askAnswers
     record.answers = await runOffClock(input.clock, () => measureAnswers(askAnswers, record, suspects, { stop, retryDelayMs: input.retryDelayMs ?? REFERENCE_RETRY_DELAY_MS }))
-    applyAnswers(record)
+    applyAnswers(record, plan)
     judgement = judgeBillingCanary(billingCanaryInput(record), rule)
   }
   if (billingNeedsCrowd(judgement) && input.crowd) {
@@ -1153,9 +1242,9 @@ async function measureAnswers(
 }
 
 /** Sets each suspect's `refAnswer` from the answers asked: the answer's count over the count of the lead alone. */
-function applyAnswers(record: BillingV1): void {
+function applyAnswers(record: BillingV1, plan: BillingReferencePlan): void {
   for (const call of record.sessions.flatMap((session) => session.calls)) delete call.refAnswer
-  for (const [id, refAnswer] of billingRefAnswers(record)) {
+  for (const [id, refAnswer] of billingRefAnswersFromPlan(record, plan)) {
     const call = callById(record, id)
     if (call) call.refAnswer = refAnswer
   }
@@ -1233,12 +1322,6 @@ export function createBillingScreen<Settings>(input: BillingTiming & {
   // Each peer's signed first call, measured or in flight: its own check's, or one sent for another seller's crowd.
   const votes = createCrowdVoteCache<Vote>(measured)
   let told = false
-  const askInput = (seller: { peerId: string; service: string; serviceAliases?: readonly string[] }, stop: { signal?: AbortSignal; clock?: SellerClock }): SellerAskInput => ({
-    proxyBaseUrl: input.proxyBaseUrl, peerId: seller.peerId, service: seller.service, serviceAliases: seller.serviceAliases,
-    responseAuthReader: input.responseAuthReader, limiter: input.limiter, requestTimeoutMs: input.requestTimeoutMs, fetchFn: input.fetchFn,
-    ...(stop.signal ? { signal: stop.signal } : {}),
-    ...(stop.clock ? { clock: stop.clock } : {}),
-  })
   return {
     ready,
     async check(seller, settings, thinking, clock) {
@@ -1246,20 +1329,16 @@ export function createBillingScreen<Settings>(input: BillingTiming & {
       const own = clock ? { clock, signal: clock.signal } : {}
       const crowd = async (measuredReference: BillingReferenceV1): Promise<BillingCrowdV1> => {
         const timeLimitMs = input.crowdTimeLimitMs ?? CROWD_TIME_LIMIT_MS
-        const limit = AbortSignal.any([AbortSignal.timeout(timeLimitMs), ...(clock ? [clock.signal] : [])])
+        const deadline = createCrowdDeadline(timeLimitMs, clock?.signal)
+        const limit = deadline.signal
         const skeleton = billingSkeleton(measuredReference.seed, rule)
         const requests: PaidRequest[] = []
-        let pending = false
-        const inTime = async (vote: Promise<Vote>): Promise<Vote | null> => {
-          const answer = await untilAbortedOr(vote, limit, null)
-          if (answer === null) pending = true
-          return answer
-        }
+        const inTime = (vote: Promise<Vote>): Promise<Vote | null> => deadline.waitForVote(vote)
         const askAfresh = async (peer: string, other: Peer): Promise<Vote> => {
           const nonce = billingNonce(randomUUID())
           const requestIdSalt = newRequestIdSalt()
           const planned = billingSessionCalls(skeleton, 'g1', nonce, rule)[0]!
-          const asking = askInput({ ...other, serviceAliases: other.serviceAliases ?? seller.serviceAliases }, { signal: limit })
+          const asking = sellerAskInput(input, { ...other, serviceAliases: other.serviceAliases ?? seller.serviceAliases }, { signal: limit })
           // Asked in its own API, so the buyer proxy sends the request as the check wrote it and translates nothing. Each
           // request counts the tries that left the limiter: one still waiting for a slot is never sent.
           const sent: Array<{ call: BillingCallV1; dispatched: number }> = []
@@ -1267,11 +1346,7 @@ export function createBillingScreen<Settings>(input: BillingTiming & {
             const entry = { call: newCall(planned, variant, null), dispatched: 0 }
             sent.push(entry)
             // Each try under its own request ID, as the seller's own first call is sent (`billingProbeRequestId`).
-            const requestIdForAttempt = (attempt: number): string => billingProbeRequestId({ salt: requestIdSalt, nonce, sessionId: 'g1', call: 1, variant, hasThinking: false, attempt })
-            return sendCall(
-              { ...asking, requestIdForAttempt }, entry.call,
-              billingCallRequest({ variant, service: other.service, view: planned.view, nonce, requestIdSalt, thinking: null }), () => { entry.dispatched += 1 },
-            )
+            return sendPlannedCall(asking, { id: 'g1', nonce, requestIdSalt }, planned, entry.call, null, () => { entry.dispatched += 1 })
           }
           const asked = (async (): Promise<Vote> => {
             const variant = chooseBillingVariant({ protocols: [...new Set(other.protocols ?? [])].sort(), model: other.service })
@@ -1291,14 +1366,14 @@ export function createBillingScreen<Settings>(input: BillingTiming & {
           // A shared vote that ended without a measure is asked again, once.
           return (await votes.resolve(peer, inTime, () => askAfresh(peer, other))) ?? unanswered
         }))
-        if (pending) {
+        if (deadline.timedOut()) {
           throw new BillingCrowdIncomplete(`not every other seller of the model answered within ${timeLimitMs}ms, `
             + 'and the ones that did not could outvote the reference', requests)
         }
         return billingCrowd(collected, measuredReference.count!, rule, requests)
       }
       const record = await runBilling({
-        ...askInput(seller, own),
+        ...sellerAskInput(input, seller, own),
         ...(input.gapMs ? { gapMs: input.gapMs } : {}),
         ...(input.pause ? { pause: input.pause } : {}),
         ...(input.now ? { now: input.now } : {}),
@@ -1581,6 +1656,7 @@ export function validateBilling(
     return
   }
   const prompts = billingReferencePromptsFromPlan(reference, plan)
+  const keptPrompts = billingReferenceKeptFromPlan(reference, plan)
   // Sessions: a prefix of the plan, each a prefix of its calls.
   if (record.sessions.length > BILLING_SESSIONS.length) throw new Error('billing check sent more sessions than the rule has')
   const nonces = new Set<string>([reference.seed])
@@ -1643,6 +1719,9 @@ export function validateBilling(
       if (call.variant !== session.variant) throw new Error(`${at} was not sent as its session's variant`)
       if (position === 0 ? call.gapS !== null : !(typeof call.gapS === 'number' && Number.isFinite(call.gapS) && call.gapS >= 0)) throw new Error(`${at} has no gap`)
       if (call.refPrompt !== (prompts.get(`${planned.id}#${expected.call}`) ?? null)) throw new Error(`${at}: its reference count does not follow from the reference`)
+      if (expected.kind === 'edit' && expected.edit && expected.edit.kept < 1) {
+        if (call.refKept !== (keptPrompts.get(`${planned.id}#${expected.call}`) ?? null)) throw new Error(`${at}: its unchanged-prefix reference count does not follow from the reference`)
+      } else if (call.refKept !== undefined) throw new Error(`${at}: stores an unchanged-prefix count on a call that has none`)
       if (!sameJson(call.prices, billingCallPrices(call, record.pricing))) throw new Error(`${at}: its prices are not the ones it was billed at`)
       if (call.paidMicroUsd !== null && !(typeof call.paidMicroUsd === 'string' && /^(0|[1-9][0-9]{0,30})$/.test(call.paidMicroUsd))) throw new Error(`${at}: its payment is not a whole number of micro-USDC`)
       if (call.paidMicroUsd !== null && call.usage === null) throw new Error(`${at}: a payment is stored for a call without a signed answer`)
@@ -1861,6 +1940,9 @@ export function billingFingerprint(): Record<string, unknown> {
     referencePlan: plan.asks.map((ask) => ask.key),
     formulas: [...plan.formulas].map(([id, formula]) => [id, formula.plus, formula.minus]),
     referenceCounts: [counted.count, counted.firstCallCached, [...billingReferencePrompts(counted)]],
+    // How each partial edit's unchanged prefix is counted, and what the sample counts give for it.
+    keptFormulas: [...plan.keptFormulas].map(([id, formula]) => [id, formula.plus, formula.minus]),
+    referenceKept: [...billingReferenceKept(counted)],
     freshPrefixKeys: [...plan.freshPrefixKeys],
     retriedReference: [retried.count, retried.firstCallCached],
     // The request ID of each try of a call (`billingProbeRequestId`), under two secrets: what says whether a signed

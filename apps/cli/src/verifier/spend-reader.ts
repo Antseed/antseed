@@ -286,11 +286,17 @@ function sharedSpendReader(
   /** Reads `(afterSeq, upToSeq]` for `readers` and hands each its own rows. */
   const read = (afterSeq: number, upToSeq: number, readers: readonly SpendWaiter[]): void => {
     if (readers.length === 0 || upToSeq <= afterSeq) return
-    const ids = [...new Set(readers.map((waiter) => waiter.requestId))]
-    for (const row of lookup.spendRowsInRange(afterSeq, upToSeq, ids)) {
+    // Each row goes only to the waits for its request ID: several waits for one request each receive it.
+    const byRequestId = new Map<string, SpendWaiter[]>()
+    for (const waiter of readers) {
+      const bucket = byRequestId.get(waiter.requestId)
+      if (bucket) bucket.push(waiter)
+      else byRequestId.set(waiter.requestId, [waiter])
+    }
+    for (const row of lookup.spendRowsInRange(afterSeq, upToSeq, [...byRequestId.keys()])) {
       const seller = typeof row.sellerPeerId === 'string' ? row.sellerPeerId.toLowerCase() : ''
-      for (const waiter of readers) {
-        if (waiter.requestId === row.requestId && waiter.seller === seller) {
+      for (const waiter of byRequestId.get(row.requestId) ?? []) {
+        if (waiter.seller === seller) {
           waiter.rows.set(row.seq, { amountUsdc: row.amountUsdc, inputTokens: row.inputTokens, outputTokens: row.outputTokens, purpose: row.purpose })
         }
       }

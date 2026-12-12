@@ -18,7 +18,7 @@ import { fixedSequence, type TokenizerPrecheckV1 } from '../tokens/tokenizer-pre
 import type { SellerClock } from '../shared/seller-clock.js'
 import { totalClock } from '../shared/seller-clock.test-support.js'
 import { SIGNED_REQUEST_TRIES, waitUnlessStopped } from '../shared/signed-seller-request.js'
-import { ORDINARY_DOCUMENT_SHAPES } from '../shared/ordinary-text.js'
+import { ORDINARY_DOCUMENT_SHAPES, ordinaryDocumentSections } from '../shared/ordinary-text.js'
 import {
   INPUT_OVERHEAD_RULE,
   createInputOverheadScreen,
@@ -706,7 +706,7 @@ test('generated long texts vary in framing, length and structure with no 24-char
     const leadPattern = /^(Briefly|Quickly|Question|Also|Then|Now|Finally|Lastly|Please|Next), .*\?$/
     assert.ok(lastLines.filter((line) => !leadPattern.test(line)).length >= 25, `batch ${batch}: too many closings share one question pattern`)
   }
-  // Rules fingerprint pins every document shape (all nine) so editing any shape moves the compat rules hash.
+  // Rules fingerprint pins every document shape (all twelve) so editing any shape moves the compat rules hash.
   const fp = inputOverheadFingerprint()
   const samples = fp['sampleTexts'] as Array<[number, number, number, string]>
   assert.equal(samples.length, ORDINARY_DOCUMENT_SHAPES)
@@ -715,7 +715,45 @@ test('generated long texts vary in framing, length and structure with no 24-char
   // Pin one hash across 200 seeded texts so an edit to any of the 18 closing branches or 9 shapes is caught here.
   const sweep = createHash('sha256')
   for (let seed = 1; seed <= 200; seed += 1) sweep.update(generateInputOverheadText(fixedSequence(seed))).update('\0')
-  assert.equal(sweep.digest('hex'), '222be1fc34660b2b4e79c0a660d36d9f92967c17a285259faed79dd380dcf808')
+  assert.equal(sweep.digest('hex'), 'ce33952193eeed5527f936e28efe426f23a7610e428715296d5e66e084cc6022')
+})
+
+/** A line's grammar: each run of letters a word (W), each run of digits a number (N), each run of space one space. */
+const lineStructure = (line: string): string => line.replace(/[A-Za-z]+/g, 'W').replace(/\d+/g, 'N').replace(/\s+/g, ' ')
+
+/** A line's template: its grammar with each run of words one word, so only its fields and punctuation are left. */
+const collapsedStructure = (line: string): string => lineStructure(line).replace(/(?:W )+W/g, 'W')
+
+/** The share of the lines taken by the most frequent value, and the number of distinct values. */
+function mostCommonShare(values: readonly string[]): { share: number; value: string; distinct: number } {
+  const counts = new Map<string, number>()
+  for (const value of values) counts.set(value, (counts.get(value) ?? 0) + 1)
+  let top: [string, number] = ['', 0]
+  for (const entry of counts) if (entry[1] > top[1]) top = entry
+  return { share: top[1] / values.length, value: top[0], distinct: counts.size }
+}
+
+test('each generated long text varies structure across multiple distinct sections so no single line grammar dominates a document', () => {
+  const texts = Array.from({ length: 50 }, (_, index) => generateInputOverheadText(fixedSequence(index + 1)))
+  texts.forEach((text, index) => {
+    const seed = index + 1
+    assert.ok(isInputOverheadText(text), `seed ${seed}: ${text.slice(0, 80)}`)
+    const lines = text.split('\n')
+    const exact = mostCommonShare(lines.map(lineStructure))
+    assert.ok(exact.share <= 0.15, `seed ${seed}: one line grammar ${JSON.stringify(exact.value)} covers ${(exact.share * 100).toFixed(1)}% of ${lines.length} lines`)
+    const collapsed = mostCommonShare(lines.map(collapsedStructure))
+    assert.ok(collapsed.share <= 0.20, `seed ${seed}: one line template ${JSON.stringify(collapsed.value)} covers ${(collapsed.share * 100).toFixed(1)}% of ${lines.length} lines`)
+    assert.ok(exact.distinct >= 15, `seed ${seed}: only ${exact.distinct} distinct line grammars`)
+  })
+})
+
+test('each generated long text has four to six sections, none of them the same shape', () => {
+  for (let seed = 1; seed <= 50; seed += 1) {
+    const sections = ordinaryDocumentSections(fixedSequence(seed))
+    assert.ok(sections.length >= 4 && sections.length <= 6, `seed ${seed}: ${sections.length} sections`)
+    assert.equal(new Set(sections).size, sections.length, `seed ${seed}: a section shape repeats in ${sections.join(', ')}`)
+    for (const shape of sections) assert.ok(Number.isInteger(shape) && shape >= 0 && shape < ORDINARY_DOCUMENT_SHAPES, `seed ${seed}: shape ${shape}`)
+  }
 })
 
 // ── recorded sellers ────────────────────────────────────────────────────────────────────────────

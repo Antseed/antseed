@@ -19,7 +19,11 @@
 // - cache usage no cache can produce: a read above what was sent on the call (`CACHED_ABOVE_INPUT`), or reads past an edit
 //   (`READ_PAST_EDIT`), above the whole earlier prompt (`READ_ABOVE_PREFIX`) or on a first call behind a fresh nonce
 //   (`FIRST_CALL_READ`) on at least `impossibleMinCalls` calls, after a fixed prefix of the seller's own is exonerated
-//   (`evaluateFixedPrefixExoneration`);
+//   (`evaluateFixedPrefixExoneration`). These need no other seller to back the reference. A read past an edit
+//   accuses only when the reference counted the edit's exact unchanged prefix (`edit.refKept`); without that count it is
+//   reported only.
+// Output suspects the reference could not count, enough of them to change the output verdict, leave the check
+// inconclusive (`UNMEASURED_OUTPUT`) rather than clean, unless something else already flags.
 // The buyer's signed payment step for each call is held against the call's usage too (`PAID_ABOVE_USAGE`), as a report
 // only: the step is how far the buyer's cumulative SpendingAuth on the seller's channel grew when the call was signed
 // for, and it can include other requests to the seller still owed then. It never makes the check flag.
@@ -211,10 +215,13 @@ export interface BillingCanaryCall {
   /**
    * `cold`: the session's first call. `warm`: the conversation continued. `resume`: the conversation continued after a
    * pause beyond the cache lifetime (retention; never counted in recognition). `edit`: an earlier call's prompt with
-   * only its first `edit.kept` share (in characters) unchanged, or at `kept` 1 that prompt continued.
+   * only its first `edit.kept` share (in characters) unchanged, or at `kept` 1 that prompt continued. `edit.refKept`
+   * is the reference's token count of exactly that unchanged prefix, for an edit with `kept` below 1; null or absent
+   * when it was not counted (a stored record from before it was, or a reference that failed), and the bound on the
+   * call's read is then reported only.
    */
   kind: 'cold' | 'warm' | 'resume' | 'edit'
-  edit?: { of: number; kept: number; scope: BillingEditScope }
+  edit?: { of: number; kept: number; scope: BillingEditScope; refKept?: number | null }
   /** Seconds since the previous call of the session ended; null on call 1. */
   gapS: number | null
   /** The reference's count of this call's prompt; null when unknown. */
@@ -273,13 +280,14 @@ export interface BillingCanaryInput {
  * INFLATED_INPUT, never flagging on its own). Metering (report only): WRONG_TOKENIZER, BROKEN_METERING, COLD_UNDERCOUNT,
  * UNDERCOUNT. Payment (report only): PAID_ABOVE_USAGE, the buyer's signed channel step for a call above its usage.
  * Context: SELLER_PREAMBLE (an exonerated fixed prefix of the seller's own), REFERENCE_NOT_BACKED, NO_REFERENCE,
- * INSUFFICIENT_CALLS, INCOMPLETE.
+ * INSUFFICIENT_CALLS, INCOMPLETE, UNMEASURED_OUTPUT (output suspects the reference did not count, enough to change the
+ * output verdict). A READ_PAST_EDIT on an edit whose unchanged prefix has no reference count is reported only.
  */
 export type BillingFindingCode =
   | 'INFLATED_INPUT' | 'OUTPUT_INFLATED' | 'CACHED_ABOVE_INPUT' | 'READ_PAST_EDIT' | 'READ_ABOVE_PREFIX' | 'FIRST_CALL_READ'
   | 'PAID_ABOVE_USAGE' | 'UNSTABLE_OVERHEAD'
   | 'WRONG_TOKENIZER' | 'BROKEN_METERING' | 'COLD_UNDERCOUNT' | 'UNDERCOUNT'
-  | 'SELLER_PREAMBLE' | 'REFERENCE_NOT_BACKED' | 'NO_REFERENCE' | 'INSUFFICIENT_CALLS' | 'INCOMPLETE'
+  | 'SELLER_PREAMBLE' | 'REFERENCE_NOT_BACKED' | 'NO_REFERENCE' | 'INSUFFICIENT_CALLS' | 'INCOMPLETE' | 'UNMEASURED_OUTPUT'
 
 export interface BillingFinding {
   code: BillingFindingCode
@@ -402,7 +410,10 @@ export interface OutputCallJudgement extends OutputScreen {
 export interface OutputInflation {
   calls: OutputCallJudgement[]
   suspects: string[]
-  /** Suspects whose answer the reference did not count (judged clean). */
+  /**
+   * Suspects whose answer the reference did not count: never flagged, and when enough of them could still make the
+   * output overbilled, the check is inconclusive (`UNMEASURED_OUTPUT`) instead of clean.
+   */
   unmeasured: string[]
   flagged: string[]
   inflated: boolean
@@ -679,34 +690,46 @@ export interface PrefixEditBound {
   id: string
   scope: BillingEditScope | null
   kept: number
+  /** The reference's count of the unchanged prefix the bound rests on; null for a branch return or when not counted. */
+  refKept: number | null
   read: number
   /** The most an honest prefix cache can read on the call. */
   maxRead: number
+  /** The bound rests on token counts (a branch return, or an edit whose unchanged prefix the reference counted). */
+  exact: boolean
 }
 
 export interface PrefixEdits {
-  /** Edit calls that read past the unchanged part (`READ_PAST_EDIT`). */
+  /** Edit calls that read past the unchanged part as the reference counts it (`READ_PAST_EDIT`). */
   pastEdit: string[]
+  /**
+   * Edit calls that read past a character-share estimate of the unchanged part, with no reference count of it: reported
+   * only, since tokens need not spread over a prompt as its characters do.
+   */
+  pastEditReportOnly: string[]
   /** Branch returns that read more than the whole earlier prompt (`READ_ABOVE_PREFIX`). */
   aboveBranch: string[]
   bounds: PrefixEditBound[]
 }
 
 /**
- * Reads on edit calls against what a prefix cache can serve. An edit call keeps the first `kept` share of an earlier
- * call's prompt: a cache can serve at most the seller's fixed prefix plus that share of the buyer's part of it, plus
- * `editSlack` (`kept` is in characters, reads in tokens). The earlier prompt is what was sent: its billed input, or the
- * reference's count when that is larger, so an earlier call billed below what was sent narrows no bound. This holds for
- * an edit inside a later message (the first message untouched), inside the system prompt and from the first character
- * alike. A return to an unchanged branch (`kept` 1) continues the earlier prompt: a cache can serve at most all of it,
- * plus `readSlack`.
+ * Reads on edit calls against what a prefix cache can serve. An edit call keeps the first `kept` share (in characters)
+ * of an earlier call's prompt, and the reference counts that unchanged prefix in tokens (`edit.refKept`): a cache can
+ * serve at most the seller's own fixed prefix plus that count, scaled up when the seller counts the earlier prompt
+ * above the reference, plus `editSlack`. An edit from the first character (`refKept` 0) keeps only the fixed prefix.
+ * The earlier prompt is what was sent: its billed input, or the reference's count when that is larger, so an earlier
+ * call billed below what was sent narrows no bound. Without a reference count of the unchanged prefix, the bound is the
+ * fixed prefix plus the `kept` share of the buyer's part, and a read past it is reported only (`pastEditReportOnly`):
+ * the unchanged characters can hold more of the tokens than their share. A return to an unchanged branch (`kept` 1)
+ * continues the earlier prompt: a cache can serve at most all of it, plus `readSlack`.
  */
 export function judgePrefixEdits(input: Pick<BillingCanaryInput, 'sessions'>, honestFixedPrefix: number, rule: BillingRule = BILLING_RULE): PrefixEdits {
   const pastEdit: string[] = []
+  const pastEditReportOnly: string[] = []
   const aboveBranch: string[] = []
   const bounds: PrefixEditBound[] = []
   for (const session of input.sessions) {
-    const seen = new Map<number, BillingCallUsage & { sent: number }>()
+    const seen = new Map<number, BillingCallUsage & { sent: number; ref: number | null }>()
     for (const { call, usage } of ordered(session)) {
       if (!usage) continue
       const basis = call.kind === 'edit' && call.edit ? seen.get(call.edit.of) : undefined
@@ -715,22 +738,38 @@ export function judgePrefixEdits(input: Pick<BillingCanaryInput, 'sessions'>, ho
         const kept = Math.max(0, Math.min(1, call.edit.kept))
         if (kept >= 1) {
           const maxRead = basis.sent + slack(basis.sent, rule.readSlack)
-          bounds.push({ id, scope: call.edit.scope ?? null, kept, read: usage.cachedRead, maxRead })
+          bounds.push({ id, scope: call.edit.scope ?? null, kept, refKept: null, read: usage.cachedRead, maxRead, exact: true })
           // A retried call may read what its own earlier try cached: no bound holds it.
           if (usage.cachedRead > maxRead && call.retried !== true) aboveBranch.push(id)
         } else {
           // Against what was sent before, as the branch bound: an earlier call billed below it narrows nothing.
           const prefix = Math.min(honestFixedPrefix, basis.sent)
-          const buyerBasis = Math.max(0, basis.sent - prefix)
-          const maxRead = prefix + Math.round(kept * buyerBasis) + slack(basis.sent, rule.editSlack)
-          bounds.push({ id, scope: call.edit.scope ?? null, kept, read: usage.cachedRead, maxRead })
-          if (usage.cachedRead > maxRead && call.retried !== true) pastEdit.push(id)
+          const refKept = call.edit.refKept
+          if (isCount(refKept)) {
+            let maxRead: number
+            if (kept <= 0 && refKept === 0) maxRead = prefix + slack(basis.sent, rule.editSlack)
+            else {
+              // The seller's own fixed prefix is the part of the earlier prompt above the reference's count, and the rest
+              // is the reference's count as the seller tokenizes it: a seller counting above the reference scales it up.
+              const sellerOnlyPrefix = basis.ref !== null ? Math.min(prefix, Math.max(0, basis.sent - basis.ref)) : prefix
+              const scale = basis.ref !== null && basis.ref > 0 && basis.sent - sellerOnlyPrefix > basis.ref ? (basis.sent - sellerOnlyPrefix) / basis.ref : 1
+              const unchanged = Math.min(basis.sent, sellerOnlyPrefix + Math.round(refKept * scale))
+              maxRead = unchanged + slack(basis.sent, rule.editSlack)
+            }
+            bounds.push({ id, scope: call.edit.scope ?? null, kept, refKept, read: usage.cachedRead, maxRead, exact: true })
+            if (usage.cachedRead > maxRead && call.retried !== true) pastEdit.push(id)
+          } else {
+            const buyerBasis = Math.max(0, basis.sent - prefix)
+            const maxRead = prefix + Math.round(kept * buyerBasis) + slack(basis.sent, rule.editSlack)
+            bounds.push({ id, scope: call.edit.scope ?? null, kept, refKept: null, read: usage.cachedRead, maxRead, exact: false })
+            if (usage.cachedRead > maxRead && call.retried !== true) pastEditReportOnly.push(id)
+          }
         }
       }
-      seen.set(call.call, { ...usage, sent: sentBefore(call, usage) })
+      seen.set(call.call, { ...usage, sent: sentBefore(call, usage), ref: reference(call) })
     }
   }
-  return { pastEdit, aboveBranch, bounds }
+  return { pastEdit, pastEditReportOnly, aboveBranch, bounds }
 }
 
 // ── output ────────────────────────────────────────────────────────────────────────────────────────────────────────
@@ -947,7 +986,8 @@ export function judgeCacheRecognition(
       if (observed && call.kind === 'edit') {
         const basis = call.edit ? seen.get(call.edit.of) : undefined
         if (basis && call.edit && Number.isFinite(call.edit.kept)) {
-          const kept = Math.max(0, Math.min(1, call.edit.kept)) * basis.totalInput
+          // The unchanged prefix as the reference counts it, else its share of the characters of the earlier prompt.
+          const kept = call.edit.kept < 1 && isCount(call.edit.refKept) ? call.edit.refKept : Math.max(0, Math.min(1, call.edit.kept)) * basis.totalInput
           if (inside && call.edit.kept >= 1 && basis.totalInput >= rule.minCacheable) {
             branchCalls++
             if (usage.cachedRead >= rule.hitShare * basis.totalInput) branchHits++
@@ -1035,6 +1075,82 @@ export function judgeCacheRecognition(
   return result('measured')
 }
 
+/**
+ * What the calls judged were billed and the most an honest seller could bill for them, at each call's own prices, input
+ * and output apart. A read is plausible up to what a cache could hold: on a first call the seller's exonerated fixed
+ * prefix and the reference's own first-call read, on a warm call the previous prompt, on an edit the token-counted
+ * bound of `judgePrefixEdits` (a bound resting on a share of the characters narrows nothing), on a branch return the
+ * earlier prompt, and on a retried call its own prompt. Flagged output is fair up to its allowance.
+ */
+export function calculateBillingBill(
+  input: Pick<BillingCanaryInput, 'sessions' | 'refFirstCallCached'>,
+  rule: BillingRule,
+  parts: { output: OutputInflation; edits: PrefixEdits; fixedPrefix: Pick<FixedPrefixExoneration, 'honestFixedPrefix'> },
+): BillingBill {
+  const { output, edits, fixedPrefix } = parts
+  const bill = { input: 0, fairInput: 0, output: 0, fairOutput: 0 }
+  const outputById = new Map(output.calls.map((call) => [call.id, call]))
+  const editBoundById = new Map(edits.bounds.map((bound) => [bound.id, bound]))
+  for (const session of input.sessions) {
+    let latest: BillingCallUsage | null = null
+    let latestRef: number | null = null
+    const seen = new Map<number, { usage: BillingCallUsage; ref: number | null }>()
+    for (const { call, usage } of ordered(session)) {
+      const prices = pricesOf(call)
+      if (usage && prices) {
+        const { totalInput: total, cachedRead: read, outputTokens } = usage
+        const inPrice = prices.inputUsdPerMillion
+        const cachedPrice = cachedPriceOf(prices)
+        // As the buyer bills it: the whole read at the cached price, the rest of the input (never below 0) at the
+        // input price. A read above the billed total bills as a call whose input is the read.
+        const billed = Math.max(total, read)
+        const billedInput = (billed - read) * inPrice + read * cachedPrice
+        bill.input += billedInput
+        bill.output += outputTokens * prices.outputUsdPerMillion
+        const ref = reference(call)
+        if (ref === null) bill.fairInput += billedInput
+        else {
+          const cap = inputCap(ref, rule)
+          // An earlier prompt holds what was sent, so a call billed below it narrows no read, within the cap.
+          const cacheableOf = (basis: { usage: BillingCallUsage; ref: number | null }) => (basis.ref === null
+            ? basis.usage.totalInput
+            : Math.min(Math.max(basis.usage.totalInput, basis.ref), inputCap(basis.ref, rule)))
+          let plausible: number
+          // A retried call can honestly read up to its own prompt, which its earlier try may have cached.
+          if (call.retried === true) plausible = Math.min(read, Math.min(billed, cap))
+          else if (call.kind === 'cold' || call.call === 1) plausible = Math.min(read, fixedPrefix.honestFixedPrefix + Math.max(0, input.refFirstCallCached))
+          else if (call.kind === 'edit' && call.edit) {
+            const basis = seen.get(call.edit.of)
+            const kept = Math.max(0, Math.min(1, Number.isFinite(call.edit.kept) ? call.edit.kept : 0))
+            const editBound = editBoundById.get(callId(session, call.call))
+            const bound = !basis ? 0
+              : kept >= 1 ? cacheableOf(basis)
+                : !editBound ? 0
+                  : editBound.exact ? Math.min(cacheableOf(basis), editBound.maxRead) : cacheableOf(basis)
+            plausible = Math.min(read, bound)
+          } else plausible = latest ? Math.min(read, cacheableOf({ usage: latest, ref: latestRef })) : 0
+          bill.fairInput += Math.max(0, Math.min(billed, cap) - plausible) * inPrice + plausible * cachedPrice
+        }
+        const judged = outputById.get(callId(session, call.call))
+        const fairOutputTokens = judged?.flagged ? Math.min(outputTokens, (usage.reasoningTokens ?? 0) + judged.allowed!) : outputTokens
+        bill.fairOutput += fairOutputTokens * prices.outputUsdPerMillion
+      }
+      if (usage) {
+        latest = usage
+        latestRef = reference(call)
+        seen.set(call.call, { usage, ref: latestRef })
+      }
+    }
+  }
+  const over = (billed: number, fair: number) => fair > 0 && ((billed - fair) / fair) * 100 > rule.costTolerancePercent
+  return {
+    inputMicroUsd: Math.round(bill.input), fairInputMicroUsd: Math.round(bill.fairInput),
+    outputMicroUsd: Math.round(bill.output), fairOutputMicroUsd: Math.round(bill.fairOutput),
+    inputExcessPercent: percentOver(bill.input, bill.fairInput), outputExcessPercent: percentOver(bill.output, bill.fairOutput),
+    inputOverbilled: over(bill.input, bill.fairInput), outputOverbilled: over(bill.output, bill.fairOutput),
+  }
+}
+
 // ── the judge ─────────────────────────────────────────────────────────────────────────────────────────────────────
 
 /**
@@ -1042,7 +1158,8 @@ export function judgeCacheRecognition(
  * a finding and in `cache`. The outcome is `inconclusive` with fewer than `minAnsweredCalls` answers
  * (`INSUFFICIENT_CALLS`) or without any reference count on an answered call (`NO_REFERENCE`); otherwise `flag` when any
  * accusation stands; otherwise
- * `inconclusive` when an accusation rests on a reference the crowd does not back (`REFERENCE_NOT_BACKED`), or when no
+ * `inconclusive` when an accusation rests on a reference the crowd does not back (`REFERENCE_NOT_BACKED`), when output
+ * suspects the reference did not count could still make the output overbilled (`UNMEASURED_OUTPUT`), or when no
  * growing session has `minSessionCalls` answers or no edit call was answered (`INCOMPLETE`); otherwise `clean`.
  */
 export function judgeBillingCanary(input: BillingCanaryInput, rule: BillingRule = BILLING_RULE): BillingJudgement {
@@ -1140,6 +1257,10 @@ export function judgeBillingCanary(input: BillingCanaryInput, rule: BillingRule 
   abovePrefix.push(...edits.aboveBranch)
   if (abovePrefix.length) add('READ_ABOVE_PREFIX', abovePrefix, 'a read larger than the whole earlier prompt, the most any cache could hold')
   if (edits.pastEdit.length) add('READ_PAST_EDIT', edits.pastEdit, 'a read past the point where the prompt was changed, which no prefix cache can serve')
+  if (edits.pastEditReportOnly.length) {
+    add('READ_PAST_EDIT', edits.pastEditReportOnly, 'a read past a share of the characters of the earlier prompt; reported only, since the '
+      + 'reference did not count the tokens of the unchanged prefix')
+  }
 
   // Output and payment.
   const output = judgeOutputInflation(input, rule)
@@ -1155,67 +1276,24 @@ export function judgeBillingCanary(input: BillingCanaryInput, rule: BillingRule 
   }
 
   // The bill against the most an honest seller could bill for the same calls, at each call's own prices.
-  const bill = { input: 0, fairInput: 0, output: 0, fairOutput: 0 }
-  const outputById = new Map(output.calls.map((call) => [call.id, call]))
-  for (const session of input.sessions) {
-    let latest: BillingCallUsage | null = null
-    let latestRef: number | null = null
-    const seen = new Map<number, { usage: BillingCallUsage; ref: number | null }>()
-    for (const { call, usage } of ordered(session)) {
-      const prices = pricesOf(call)
-      if (usage && prices) {
-        const { totalInput: total, cachedRead: read, outputTokens } = usage
-        const inPrice = prices.inputUsdPerMillion
-        const cachedPrice = cachedPriceOf(prices)
-        // As the buyer bills it: the whole read at the cached price, the rest of the input (never below 0) at the
-        // input price. A read above the billed total bills as a call whose input is the read.
-        const billed = Math.max(total, read)
-        const billedInput = (billed - read) * inPrice + read * cachedPrice
-        bill.input += billedInput
-        bill.output += outputTokens * prices.outputUsdPerMillion
-        const ref = reference(call)
-        if (ref === null) bill.fairInput += billedInput
-        else {
-          const cap = inputCap(ref, rule)
-          // An earlier prompt holds what was sent, so a call billed below it narrows no read, within the cap.
-          const cacheableOf = (basis: { usage: BillingCallUsage; ref: number | null }) => (basis.ref === null
-            ? basis.usage.totalInput
-            : Math.min(Math.max(basis.usage.totalInput, basis.ref), inputCap(basis.ref, rule)))
-          let plausible: number
-          // A retried call can honestly read up to its own prompt, which its earlier try may have cached.
-          if (call.retried === true) plausible = Math.min(read, Math.min(billed, cap))
-          else if (call.kind === 'cold' || call.call === 1) plausible = Math.min(read, fixedPrefix.honestFixedPrefix + Math.max(0, input.refFirstCallCached))
-          else if (call.kind === 'edit' && call.edit) {
-            const basis = seen.get(call.edit.of)
-            const kept = Math.max(0, Math.min(1, Number.isFinite(call.edit.kept) ? call.edit.kept : 0))
-            const bound = basis ? (kept >= 1 ? cacheableOf(basis) : Math.min(cacheableOf(basis), edits.bounds.find((entry) => entry.id === callId(session, call.call))?.maxRead ?? 0)) : 0
-            plausible = Math.min(read, bound)
-          } else plausible = latest ? Math.min(read, cacheableOf({ usage: latest, ref: latestRef })) : 0
-          bill.fairInput += Math.max(0, Math.min(billed, cap) - plausible) * inPrice + plausible * cachedPrice
-        }
-        const judged = outputById.get(callId(session, call.call))
-        const fairOutputTokens = judged?.flagged ? Math.min(outputTokens, (usage.reasoningTokens ?? 0) + judged.allowed!) : outputTokens
-        bill.fairOutput += fairOutputTokens * prices.outputUsdPerMillion
-      }
-      if (usage) {
-        latest = usage
-        latestRef = reference(call)
-        seen.set(call.call, { usage, ref: latestRef })
-      }
+  const billing = calculateBillingBill(input, rule, { output, edits, fixedPrefix })
+  // Output suspects the reference did not count, enough to make OUTPUT_INFLATED: the bill if every one were inflated
+  // past an empty answer's allowance. When even that is overbilled, the output could not be judged.
+  let outputUnresolved = false
+  if (output.unmeasured.length > 0 && output.flagged.length + output.unmeasured.length >= rule.outputMinFlagCalls) {
+    const unmeasured = new Set(output.unmeasured)
+    const worst: OutputInflation = {
+      ...output,
+      calls: output.calls.map((call) => (unmeasured.has(call.id) ? { ...call, flagged: true, allowed: outputAllowance(0, rule) } : call)),
     }
-  }
-  const over = (billed: number, fair: number) => fair > 0 && ((billed - fair) / fair) * 100 > rule.costTolerancePercent
-  const billing: BillingBill = {
-    inputMicroUsd: Math.round(bill.input), fairInputMicroUsd: Math.round(bill.fairInput),
-    outputMicroUsd: Math.round(bill.output), fairOutputMicroUsd: Math.round(bill.fairOutput),
-    inputExcessPercent: percentOver(bill.input, bill.fairInput), outputExcessPercent: percentOver(bill.output, bill.fairOutput),
-    inputOverbilled: over(bill.input, bill.fairInput), outputOverbilled: over(bill.output, bill.fairOutput),
+    outputUnresolved = calculateBillingBill(input, rule, { output: worst, edits, fixedPrefix }).outputOverbilled
   }
 
   // Cache recognition: report and routing evidence only.
   const cache = judgeCacheRecognition(input, rule)
-  const impossibleFound = findings.filter((finding) => IMPOSSIBLE_CACHE_CODES.has(finding.code))
-  if (impossibleFound.length) cache.verdict = 'impossible-usage'
+  // Only reads bounded by token counts are impossible usage: a read past a character-share estimate is reported only.
+  const exactImpossibleCalls = uniq([...(fixedPrefix.status === 'failed' ? fixedPrefix.calls : []), ...abovePrefix, ...edits.pastEdit])
+  if (aboveInput.length > 0 || exactImpossibleCalls.length > 0) cache.verdict = 'impossible-usage'
 
   // The outcome.
   const has = (code: BillingFindingCode) => findings.some((finding) => finding.code === code)
@@ -1223,9 +1301,10 @@ export function judgeBillingCanary(input: BillingCanaryInput, rule: BillingRule 
   if (backed && inflated.length && billing.inputOverbilled) diff.push('INFLATED_INPUT')
   if (backed && output.inflated && billing.outputOverbilled) diff.push('OUTPUT_INFLATED')
   if (aboveInput.length) diff.push('CACHED_ABOVE_INPUT')
-  const impossibleCalls = uniq(impossibleFound.filter((finding) => finding.code !== 'CACHED_ABOVE_INPUT').flatMap((finding) => finding.calls))
-  if (impossibleCalls.length >= rule.impossibleMinCalls || (impossibleCalls.length > 0 && backed && billing.inputOverbilled)) {
-    for (const code of ['READ_PAST_EDIT', 'READ_ABOVE_PREFIX', 'FIRST_CALL_READ'] as const) if (has(code)) diff.push(code)
+  if (exactImpossibleCalls.length >= rule.impossibleMinCalls || (exactImpossibleCalls.length > 0 && backed && billing.inputOverbilled)) {
+    if (edits.pastEdit.length > 0) diff.push('READ_PAST_EDIT')
+    if (abovePrefix.length > 0) diff.push('READ_ABOVE_PREFIX')
+    if (fixedPrefix.status === 'failed') diff.push('FIRST_CALL_READ')
   }
   if (diff.includes('INFLATED_INPUT') && has('UNSTABLE_OVERHEAD')) diff.push('UNSTABLE_OVERHEAD')
 
@@ -1249,6 +1328,11 @@ export function judgeBillingCanary(input: BillingCanaryInput, rule: BillingRule 
       add('REFERENCE_NOT_BACKED', [], 'no other seller of the model counts like the reference, or more agree on another count')
       return judgement('inconclusive', 'the reference is not backed by the model\'s other sellers')
     }
+  }
+  if (outputUnresolved) {
+    const detail = `${output.unmeasured.length} output suspect${output.unmeasured.length === 1 ? '' : 's'} could not be measured by the reference`
+    add('UNMEASURED_OUTPUT', output.unmeasured, detail)
+    return judgement('inconclusive', detail)
   }
   const growingDone = input.sessions.some((session) => session.kind === 'growing' && answered.filter((entry) => entry.session === session).length >= rule.minSessionCalls)
   const editDone = edits.bounds.some((bound) => bound.kept < 1)
@@ -1321,6 +1405,66 @@ export function billingJudgeFingerprint(): Record<string, unknown> {
       return [mode, judged.outcome, judged.diffFindings, judged.findings.map((finding) => [finding.code, finding.calls]), judged.fixedPrefix.status,
         judged.fixedPrefix.honestFixedPrefix, judged.fixedPrefix.fullEditRead, judged.fixedPrefix.fullEditRetried ?? false]
     }),
+    // Edits whose unchanged prefix holds more of the tokens than of the characters, read in full by an honest cache and
+    // past it by a cheating one: with the reference's count of that prefix, and without it (report only).
+    editDensity: SAMPLE_DENSITY_EDITS.map(([counted, past]) => {
+      const judged = judgeBillingCanary(sampleDensityCanary(counted, past))
+      return [counted, past, judged.outcome, judged.diffFindings, judged.findings.map((finding) => [finding.code, finding.calls]), judged.cache.verdict,
+        judgePrefixEdits(sampleDensityCanary(counted, past), 0).bounds.map((bound) => [bound.id, bound.exact, bound.refKept, bound.maxRead]), judged.bill]
+    }),
+    // Padded output on every call that the reference did not count, and the same with one call counted.
+    unmeasuredOutput: [false, true].map((oneMeasured) => {
+      const judged = judgeBillingCanary(sampleUnmeasuredOutputCanary(oneMeasured))
+      return [oneMeasured, judged.outcome, judged.reason, judged.diffFindings, judged.findings.map((finding) => [finding.code, finding.calls]), judged.output.unmeasured, judged.bill]
+    }),
+  }
+}
+
+/** `[counted, past]` for `sampleDensityCanary`: with or without the reference's count of the prefix, read past it or not. */
+const SAMPLE_DENSITY_EDITS: ReadonlyArray<readonly [boolean, boolean]> = [[true, false], [true, true], [false, false], [false, true]]
+
+/**
+ * The `exact` canary whose later-message and system-prompt edits keep 70% and 50% of the earlier prompt's characters
+ * but 82% and 55% of its tokens, read in full (or 600 tokens past that when `past`), with the reference's count of the
+ * unchanged prefix (`counted`) or without it.
+ */
+function sampleDensityCanary(counted: boolean, past: boolean): BillingCanaryInput {
+  const canary = sampleCanary('exact')
+  const byCall = new Map(canary.sessions.find((session) => session.id === 'x0')!.calls.map((call) => [call.call, call]))
+  return {
+    ...canary,
+    sessions: canary.sessions.map((session) => (session.id !== 'x0' ? session : {
+      ...session,
+      calls: session.calls.map((call) => {
+        if (!call.usage || call.kind !== 'edit' || !call.edit || (call.call !== 4 && call.call !== 5)) return call
+        const earlier = byCall.get(call.edit.of)!.refPrompt!
+        const [chars, tokens] = call.call === 4 ? [0.7, 0.82] : [0.5, 0.55]
+        const unchanged = Math.round(tokens * earlier)
+        const usage = { ...call.usage, cachedRead: Math.min(call.usage.totalInput, unchanged + (past ? 600 : 0)) }
+        const { refKept: _refKept, ...edit } = call.edit
+        return { ...call, edit: { ...edit, kept: chars, ...(counted ? { refKept: unchanged } : {}) }, usage, paidMicroUsd: fairUsageMicroUsd(usage, SAMPLE_PRICES) }
+      }),
+    })),
+  }
+}
+
+/**
+ * The `exact` canary with every call billing 40 output tokens for its 5-character answer, none counted by the reference
+ * (or only the first call of the first session, counted as 5 tokens, when `oneMeasured`).
+ */
+function sampleUnmeasuredOutputCanary(oneMeasured: boolean): BillingCanaryInput {
+  const canary = sampleCanary('exact')
+  return {
+    ...canary,
+    sessions: canary.sessions.map((session, index) => ({
+      ...session,
+      calls: session.calls.map((call) => {
+        if (!call.usage) return call
+        const usage = { ...call.usage, outputTokens: 40 }
+        const measured = oneMeasured && index === 0 && call.call === 1
+        return { ...call, usage, refAnswer: measured ? 5 : null, paidMicroUsd: fairUsageMicroUsd(usage, SAMPLE_PRICES) }
+      }),
+    })),
   }
 }
 
@@ -1468,9 +1612,9 @@ function sampleCanary(behaviour: SampleBehaviour): BillingCanaryInput {
   ]
   const blind = behaviour === 'blind'
   const keptLater = Math.round(one + 600)
-  editCalls.push(answer(three, blind ? three : preamble + keptLater, three, 0, 'edit', 4, { of: 3, kept: keptLater / three, scope: 'later-message' }))
-  editCalls.push(answer(two, blind ? three : preamble + Math.round(0.75 * two), two, 0, 'edit', 5, { of: 2, kept: 0.75, scope: 'system' }))
-  editCalls.push(answer(two, blind ? two : preamble, two, 0, 'edit', 6, { of: 2, kept: 0, scope: 'full' }))
+  editCalls.push(answer(three, blind ? three : preamble + keptLater, three, 0, 'edit', 4, { of: 3, kept: keptLater / three, scope: 'later-message', refKept: keptLater }))
+  editCalls.push(answer(two, blind ? three : preamble + Math.round(0.75 * two), two, 0, 'edit', 5, { of: 2, kept: 0.75, scope: 'system', refKept: Math.round(0.75 * two) }))
+  editCalls.push(answer(two, blind ? two : preamble, two, 0, 'edit', 6, { of: 2, kept: 0, scope: 'full', refKept: 0 }))
   editCalls.push(answer(three + 1_200, behaviour === 'none' ? 0 : three + preamble, three + 1_200, 0, 'edit', 7, { of: 3, kept: 1, scope: 'branch' }))
   sessions.push({ id: 'x0', kind: 'edit', calls: editCalls })
   const answered = behaviour === 'unanswered'

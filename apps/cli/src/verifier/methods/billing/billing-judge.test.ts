@@ -418,14 +418,16 @@ function runCanary(entry: Seller, options: RunOptions): BillingCanaryInput {
     // Call 4: an edit inside turn 2; the system prompt and turn 1 untouched.
     const half = Math.floor(u2.tokens / 2)
     const keptLater = system.tokens + u1.tokens + half
+    // The reference counts the unchanged prefix as it counts every prompt: with its host's extra tokens and its skew.
+    const refKept = (tokens: number) => Math.round((tokens + (entry.refExtra ?? 0)) * (entry.refSkew ?? 1))
     const four = [system, u1, { id: u2.id, tokens: half }, { id: `${session}:e4`, tokens: sizeOf(three) - keptLater }]
-    calls.push(ask(state, { call: 4, kind: 'edit', segments: four, gapS: between(8, 15), edit: { of: 3, kept: jitter(keptLater / sizeOf(three)), scope: 'later-message' } }))
+    calls.push(ask(state, { call: 4, kind: 'edit', segments: four, gapS: between(8, 15), edit: { of: 3, kept: jitter(keptLater / sizeOf(three)), scope: 'later-message', refKept: refKept(keptLater) } }))
     // Call 5: call 2's prompt with its last 25% changed: the cut falls inside the system prompt.
     const keptSystem = Math.round(0.75 * sizeOf(two))
     const five = [{ id: system.id, tokens: Math.min(system.tokens, keptSystem) }, { id: `${session}:e5`, tokens: sizeOf(two) - Math.min(system.tokens, keptSystem) }]
-    calls.push(ask(state, { call: 5, kind: 'edit', segments: five, gapS: between(8, 15), edit: { of: 2, kept: jitter(0.75), scope: 'system' } }))
+    calls.push(ask(state, { call: 5, kind: 'edit', segments: five, gapS: between(8, 15), edit: { of: 2, kept: jitter(0.75), scope: 'system', refKept: refKept(Math.min(system.tokens, keptSystem)) } }))
     // Call 6: call 2's prompt changed from its first character.
-    calls.push(ask(state, { call: 6, kind: 'edit', segments: [{ id: `${session}:e6`, tokens: sizeOf(two) }], gapS: between(8, 15), edit: { of: 2, kept: 0, scope: 'full' } }))
+    calls.push(ask(state, { call: 6, kind: 'edit', segments: [{ id: `${session}:e6`, tokens: sizeOf(two) }], gapS: between(8, 15), edit: { of: 2, kept: 0, scope: 'full', refKept: 0 } }))
     // Call 7: back to call 3's unchanged branch, continued.
     calls.push(ask(state, { call: 7, kind: 'edit', segments: [...three, { id: `${session}:t4`, tokens: between(400, 440) }], gapS: between(8, 15), edit: { of: 3, kept: 1, scope: 'branch' } }))
     sessions.push({ id: session, kind: 'edit', calls })
@@ -532,7 +534,7 @@ test('a fresh full-edit read within the first-call allowance contributes to the 
   const callOf = (session: string, call: number) => input.sessions.find((entry) => entry.id === session)!.calls.find((entry) => entry.call === call)!
   for (const [session, call] of [['g0', 1], ['g1', 1], ['x0', 1]] as const) assert.equal(callOf(session, call).usage!.cachedRead, 0, `${session}#${call}`)
   const fullEdit = callOf('x0', 6)
-  assert.deepEqual(fullEdit.edit, { of: 2, kept: 0, scope: 'full' })
+  assert.deepEqual(fullEdit.edit, { of: 2, kept: 0, scope: 'full', refKept: 0 })
   assert.equal(fullEdit.usage!.cachedRead, 1_024)
   assert.ok(fullEdit.usage!.totalInput >= 7_000, String(fullEdit.usage!.totalInput))
   const judged = judgeBillingCanary(input)
@@ -709,12 +711,23 @@ test('output billed beyond a plain answer (R6) is a DIFF, once the reference cou
   const r6 = judgeOutputInflation(runCanary(seller('R6'), { seed: 4 }))
   assert.equal(r6.calls[0]!.quickBound, 24)
   assert.equal(r6.calls[0]!.allowed, 22)
-  // Suspects the reference did not count are never flagged.
+  // Suspects the reference did not count are never flagged, and enough of them to change the output verdict leave the
+  // check undecided rather than clean.
   const unmeasured = runCanary(seller('R6'), { seed: 4 })
   const stripped = { ...unmeasured, sessions: unmeasured.sessions.map((session) => ({ ...session, calls: session.calls.map((call) => ({ ...call, refAnswer: null })) })) }
   const judged = judgeBillingCanary(stripped)
-  assert.equal(judged.outcome, 'clean')
+  assert.equal(judged.outcome, 'inconclusive', judged.reason ?? '')
+  assert.deepEqual(judged.diffFindings, [])
+  assert.deepEqual(judged.output.flagged, [])
   assert.equal(judged.output.unmeasured.length, 23)
+  assert.equal(calls(judged, 'UNMEASURED_OUTPUT').length, 23)
+  assert.equal(judged.reason, '23 output suspects could not be measured by the reference')
+  // Measured, and within what the answers allow: clean, with no suspect left open.
+  const measuredHonest = { ...unmeasured, sessions: unmeasured.sessions.map((session) => ({ ...session, calls: session.calls.map((call) => ({ ...call, refAnswer: call.usage!.outputTokens })) })) }
+  const honestJudged = judgeBillingCanary(measuredHonest)
+  assert.equal(honestJudged.outcome, 'clean', honestJudged.reason ?? '')
+  assert.deepEqual(honestJudged.output.unmeasured, [])
+  assert.ok(!codes(honestJudged).has('UNMEASURED_OUTPUT'))
   // Not backed: inconclusive.
   assert.equal(judge('R6', { seed: 4, crowd: 'none' }).outcome, 'inconclusive')
 })
@@ -1476,4 +1489,169 @@ test('retried calls that read their own prompt are no cache recognition, and sti
   const reused = judgeBillingCanary(readAt(readAt(canary, ['g0#2'], ownPrompt, true), ['g0#3'], () => g0Second.totalInput, false))
   assert.equal(reused.cache.hits, 1, JSON.stringify(reused.cache))
   assert.equal(reused.cache.warmCalls, baseline.cache.warmCalls - 1, JSON.stringify(reused.cache))
+})
+
+// ── edits whose unchanged prefix has no exact token count ────────────────────────────────────────────────────────
+
+/** The call with this usage, billed at its fair cost; the reference counts its total unless `extra` says otherwise. */
+function billedAt(call: BillingCanaryCall, usage: Partial<BillingCallUsage> & Pick<BillingCallUsage, 'totalInput'>, extra: Partial<Omit<BillingCanaryCall, 'usage'>> = {}): BillingCanaryCall {
+  const next: BillingCallUsage = { ...call.usage!, ...usage }
+  return { ...call, refPrompt: usage.totalInput, ...extra, usage: next, paidMicroUsd: buyerCost(next, call.prices ?? PRICES) }
+}
+
+test('partial edits without an exact unchanged-prefix token count do not falsely flag an honest prefix cache whose unchanged bytes carry a higher token density than their character share', () => {
+  const base = runCanary(seller('C1'), { seed: 1 })
+  // No fixed prefix: every session opener misses, and so does the prompt changed from its first character.
+  const cold = (call: BillingCanaryCall): BillingCanaryCall => billedAt(call, { totalInput: call.usage!.totalInput, cachedRead: 0, cacheWrite: call.usage!.totalInput }, { refPrompt: call.refPrompt })
+  const edited = (call: BillingCanaryCall): BillingCanaryCall => {
+    switch (call.call) {
+      case 1: return cold(call)
+      case 2:
+      case 3: return billedAt(call, { totalInput: 10_000, cachedRead: call.usage!.cachedRead, cacheWrite: 10_000 - call.usage!.cachedRead })
+      // The unchanged 82% (an edit inside turn 2) and 55% (inside the system prompt) of the characters hold more of the tokens than that.
+      case 4: return billedAt(call, { totalInput: 10_000, cachedRead: 9_216, cacheWrite: 784 }, { kind: 'edit', edit: { of: 3, kept: 0.82, scope: 'later-message' } })
+      case 5: return billedAt(call, { totalInput: 10_000, cachedRead: 6_144, cacheWrite: 3_856 }, { kind: 'edit', edit: { of: 2, kept: 0.55, scope: 'system' } })
+      case 6: return billedAt(call, { totalInput: 10_000, cachedRead: 0, cacheWrite: 10_000 }, { kind: 'edit', edit: { of: 2, kept: 0, scope: 'full' } })
+      case 7: return billedAt(call, { totalInput: 11_200, cachedRead: 10_000, cacheWrite: 1_200 }, { kind: 'edit', edit: { of: 3, kept: 1, scope: 'branch' } })
+      default: return call
+    }
+  }
+  const input: BillingCanaryInput = {
+    ...base,
+    sessions: base.sessions.map((session) => ({
+      ...session,
+      calls: session.id === 'x0' ? session.calls.map(edited) : session.calls.map((call) => (call.call === 1 ? cold(call) : call)),
+    })),
+  }
+  const judged = judgeBillingCanary(input)
+  assert.equal(judged.outcome, 'clean', `${judged.reason}: ${JSON.stringify(calls(judged, 'READ_PAST_EDIT'))}`)
+  assert.deepEqual(judged.diffFindings, [])
+  assert.notEqual(judged.cache.verdict, 'impossible-usage')
+})
+
+// ── output suspects the reference did not count ──────────────────────────────────────────────────────────────────
+
+test('unmeasured output suspects that could change the output verdict stay inconclusive while proven flags still stand and measured non-inflated output stays clean', () => {
+  const withCalls = (input: BillingCanaryInput, map: (call: BillingCanaryCall, session: BillingCanarySession) => BillingCanaryCall): BillingCanaryInput => ({
+    ...input,
+    sessions: input.sessions.map((session) => ({ ...session, calls: session.calls.map((call) => map(call, session)) })),
+  })
+  // Padded output the reference never counted: it could be inflated, so the check cannot say clean.
+  const unmeasured = withCalls(runCanary(seller('R6'), { seed: 4 }), (call) => ({ ...call, refAnswer: null }))
+  const undecided = judgeBillingCanary(unmeasured)
+  assert.equal(undecided.outcome, 'inconclusive', undecided.reason ?? '')
+  assert.deepEqual(undecided.diffFindings, [])
+  assert.equal(undecided.output.unmeasured.length, 23)
+  assert.ok(typeof undecided.reason === 'string' && undecided.reason.length > 0)
+
+  // A proven flag is never turned into inconclusive by unmeasured output.
+  const inflated = withCalls(unmeasured, (call) => billedAt(call, {
+    totalInput: call.usage!.totalInput + 2_000, cachedRead: call.usage!.cachedRead, cacheWrite: call.usage!.cacheWrite + 2_000,
+  }, { refPrompt: call.refPrompt }))
+  const flagged = judgeBillingCanary(inflated)
+  assert.equal(flagged.outcome, 'flag', flagged.reason ?? '')
+  assert.ok(flagged.diffFindings.includes('INFLATED_INPUT'), JSON.stringify(flagged.diffFindings))
+
+  // Output the reference counted at what was billed is no suspect left open, and not inflated.
+  const measured = withCalls(runCanary(seller('R6'), { seed: 4 }), (call) => ({ ...call, refAnswer: 30 }))
+  const clean = judgeBillingCanary(measured)
+  assert.equal(clean.outcome, 'clean', clean.reason ?? '')
+  assert.equal(clean.output.unmeasured.length, 0)
+  assert.equal(clean.output.flagged.length, 0)
+
+  // One unmeasured suspect, fewer than OUTPUT_INFLATED needs, cannot change the verdict.
+  const single = withCalls(runCanary(seller('C1'), { seed: 4 }), (call, session) => (session.id === 'g0' && call.call === 1
+    ? billedAt(call, { ...call.usage!, outputTokens: 30, visibleText: '123456' }, { refPrompt: call.refPrompt, refAnswer: null })
+    : call))
+  const alone = judgeBillingCanary(single)
+  assert.equal(alone.outcome, 'clean', alone.reason ?? '')
+})
+
+// ── edits whose unchanged prefix the reference counted ───────────────────────────────────────────────────────────
+
+/**
+ * Seed 1 of the honest seller C1 with the edit session's calls 2 and 3 at 10,000 tokens, every session opener cold, and
+ * the later-message and system-prompt edits keeping 82% and 55% of the characters but 9,216 and 6,144 tokens, read as
+ * `reads` gives; the reference's count of each unchanged prefix when `counted`.
+ */
+function densityCanary(reads: { message: number; system: number }, counted: boolean): BillingCanaryInput {
+  const base = runCanary(seller('C1'), { seed: 1 })
+  const cold = (call: BillingCanaryCall): BillingCanaryCall => billedAt(call, { totalInput: call.usage!.totalInput, cachedRead: 0, cacheWrite: call.usage!.totalInput }, { refPrompt: call.refPrompt })
+  const kept = (refKept: number) => (counted ? { refKept } : {})
+  const edited = (call: BillingCanaryCall): BillingCanaryCall => {
+    switch (call.call) {
+      case 1: return cold(call)
+      case 2:
+      case 3: return billedAt(call, { totalInput: 10_000, cachedRead: call.usage!.cachedRead, cacheWrite: 10_000 - call.usage!.cachedRead })
+      case 4: return billedAt(call, { totalInput: 10_000, cachedRead: reads.message, cacheWrite: 10_000 - reads.message }, { kind: 'edit', edit: { of: 3, kept: 0.82, scope: 'later-message', ...kept(9_216) } })
+      case 5: return billedAt(call, { totalInput: 10_000, cachedRead: reads.system, cacheWrite: 10_000 - reads.system }, { kind: 'edit', edit: { of: 2, kept: 0.55, scope: 'system', ...kept(6_144) } })
+      case 6: return billedAt(call, { totalInput: 10_000, cachedRead: 0, cacheWrite: 10_000 }, { kind: 'edit', edit: { of: 2, kept: 0, scope: 'full', ...kept(0) } })
+      case 7: return billedAt(call, { totalInput: 11_200, cachedRead: 10_000, cacheWrite: 1_200 }, { kind: 'edit', edit: { of: 3, kept: 1, scope: 'branch' } })
+      default: return call
+    }
+  }
+  return {
+    ...base,
+    sessions: base.sessions.map((session) => ({
+      ...session,
+      calls: session.id === 'x0' ? session.calls.map(edited) : session.calls.map((call) => (call.call === 1 ? cold(call) : call)),
+    })),
+  }
+}
+
+test('with the reference\'s count of the unchanged prefix, an honest cache reading all of it is clean and a cache reading past it flags', () => {
+  // The unchanged 82% and 55% of the characters hold 9,216 and 6,144 tokens, all read: no finding at all.
+  const honest = judgeBillingCanary(densityCanary({ message: 9_216, system: 6_144 }, true))
+  assert.equal(honest.outcome, 'clean', honest.reason ?? '')
+  assert.deepEqual(honest.diffFindings, [])
+  assert.ok(!codes(honest).has('READ_PAST_EDIT'), JSON.stringify(honest.findings))
+  assert.notEqual(honest.cache.verdict, 'impossible-usage')
+  const bounds = judgePrefixEdits(densityCanary({ message: 9_216, system: 6_144 }, true), 0).bounds
+  assert.deepEqual(bounds.map((bound) => [bound.id, bound.exact, bound.refKept, bound.maxRead]), [
+    ['x0#4', true, 9_216, 9_216 + 428], ['x0#5', true, 6_144, 6_144 + 428], ['x0#6', true, 0, 428], ['x0#7', true, null, 10_000 + 132],
+  ])
+
+  // Reads past the counted prefix by more than the edit slack, on two calls: impossible, with no other seller needed.
+  const cheat = densityCanary({ message: 9_700, system: 6_700 }, true)
+  const flagged = judgeBillingCanary({ ...cheat, crowd: null })
+  assert.equal(flagged.outcome, 'flag', flagged.reason ?? '')
+  assert.deepEqual(flagged.diffFindings, ['READ_PAST_EDIT'])
+  assert.deepEqual(calls(flagged, 'READ_PAST_EDIT'), ['x0#4', 'x0#5'])
+  assert.equal(flagged.cache.verdict, 'impossible-usage')
+  // The honest bound bills those reads past the prefix at the input price.
+  assert.ok(flagged.bill.fairInputMicroUsd > judgeBillingCanary(densityCanary({ message: 9_700, system: 6_700 }, false)).bill.fairInputMicroUsd)
+})
+
+test('without the reference\'s count of the unchanged prefix, a read past the character share is reported only: never a DIFF or impossible usage', () => {
+  for (const reads of [{ message: 9_216, system: 6_144 }, { message: 9_700, system: 6_700 }]) {
+    const judged = judgeBillingCanary(densityCanary(reads, false))
+    assert.notEqual(judged.outcome, 'flag', judged.reason ?? '')
+    assert.deepEqual(judged.diffFindings, [])
+    assert.deepEqual(calls(judged, 'READ_PAST_EDIT'), ['x0#4', 'x0#5'])
+    assert.match(judged.findings.find((finding) => finding.code === 'READ_PAST_EDIT')!.detail, /reported only/)
+    assert.notEqual(judged.cache.verdict, 'impossible-usage')
+    const edits = judgePrefixEdits(densityCanary(reads, false), 0)
+    assert.deepEqual(edits.pastEdit, [])
+    assert.deepEqual(edits.pastEditReportOnly, ['x0#4', 'x0#5'])
+    assert.deepEqual(edits.bounds.filter((bound) => bound.kept < 1).map((bound) => bound.exact), [false, false, false])
+  }
+})
+
+test('the counted unchanged prefix is scaled to a seller that counts above the reference, and a seller preamble above it is kept', () => {
+  // The seller counts every prompt 10% above the reference: its read of the whole unchanged prefix is within the bound.
+  const input = densityCanary({ message: 9_216, system: 6_144 }, true)
+  const skewed: BillingCanaryInput = {
+    ...input,
+    sessions: input.sessions.map((session) => (session.id !== 'x0' ? session : {
+      ...session,
+      calls: session.calls.map((call) => (call.call === 2 || call.call === 3 ? { ...call, refPrompt: 9_091 } : call)),
+    })),
+  }
+  const system = judgePrefixEdits(skewed, 0).bounds.find((bound) => bound.id === 'x0#5')!
+  assert.equal(system.maxRead, Math.round(6_144 * (10_000 / 9_091)) + 428)
+  // Never above the whole earlier prompt.
+  assert.equal(judgePrefixEdits(skewed, 0).bounds.find((bound) => bound.id === 'x0#4')!.maxRead, 10_000 + 428)
+  // A fixed prefix of the seller's own, above the reference's count, is added to the counted prefix once, unscaled.
+  const preamble = judgePrefixEdits(skewed, 909).bounds.find((bound) => bound.id === 'x0#5')!
+  assert.equal(preamble.maxRead, 909 + 6_144 + 428)
 })
