@@ -245,6 +245,61 @@ describe('IndexedDbChannelStore', () => {
     expect(recoveredManager.getReserveCeiling(sellerPeerId)).toBe(1_500_000n);
     await restored.close();
   });
+
+  it('persists deferred per-service attribution across an IndexedDB reload and drains it after top-up', async () => {
+    const databaseName = `antseed-test-${crypto.randomUUID()}`;
+    databases.push(databaseName);
+    const wallet = Wallet.createRandom();
+    const identity = { wallet, peerId: toPeerId(wallet.address.slice(2).toLowerCase()) };
+    const sellerPeerId = '77'.repeat(20);
+    const tightConfig: BuyerPaymentConfig = {
+      ...paymentConfig(),
+      maxPerRequestUsdc: 50_000n,
+      maxReserveAmountUsdc: 60_000n,
+    };
+
+    const first = await IndexedDbChannelStore.open({ databaseName, indexedDB });
+    const manager = new BuyerPaymentManager(identity, tightConfig, first);
+    vi.spyOn(manager, 'getBalance').mockResolvedValue({ available: 0n, reserved: 60_000n });
+    const mux = paymentMux();
+    const channelId = await manager.authorizeSpending(sellerPeerId, mux, 10_000n, 60_000n, {
+      inputUsdPerMillion: 1,
+      outputUsdPerMillion: 1,
+    });
+    await manager.handleAuthAck(sellerPeerId, { channelId });
+    await manager.handleNeedAuth(sellerPeerId, {
+      channelId,
+      requiredCumulativeAmount: '50000',
+      currentAcceptedCumulative: '0',
+      deposit: '60000',
+    }, mux);
+    manager.trackRequestService('r1', 'browser-model');
+    manager.recordDeliveredResponse(sellerPeerId, 'r1', {
+      costUsdc: 80_000n,
+      service: 'browser-model',
+      usage: { inputTokens: 80_000n, cachedInputTokens: 0n, outputTokens: 0n },
+    });
+    await manager.extendCurrentSpendingAuth(sellerPeerId, 10_000n, mux, 80_000n);
+    expect(manager.getCumulativeAmount(sellerPeerId)).toBe(60_000n);
+    expect(first.getChannelMetadata(first.getChannel(channelId)!).services).toEqual([
+      expect.objectContaining({ cumulativeAmount: 60_000n, cumulativeRequestCount: 1n }),
+    ]);
+    await first.close();
+
+    const restored = await IndexedDbChannelStore.open({ databaseName, indexedDB });
+    const recoveredManager = new BuyerPaymentManager(identity, tightConfig, restored);
+    await recoveredManager.reconcileReserveAmount(sellerPeerId, 120_000n);
+    const replayMux = paymentMux();
+    await recoveredManager.extendCurrentSpendingAuth(sellerPeerId, 10_000n, replayMux, 80_000n);
+    expect(recoveredManager.getCumulativeAmount(sellerPeerId)).toBe(80_000n);
+    // Draining deferred attribution adds only service spend and leaves hydrated verifiedCost unchanged.
+    expect(recoveredManager.getVerifiedCost(sellerPeerId)).toBe(60_000n);
+    expect(restored.getChannelMetadata(restored.getChannel(channelId)!).services).toEqual([
+      expect.objectContaining({ cumulativeAmount: 80_000n, cumulativeRequestCount: 1n }),
+    ]);
+    expect(restored.getChannel(channelId)!.deferredServiceAttribution ?? null).toBeNull();
+    await restored.close();
+  });
 });
 
 function paymentConfig(): BuyerPaymentConfig {

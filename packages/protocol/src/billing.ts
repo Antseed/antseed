@@ -270,13 +270,9 @@ export function maxAcceptableClaim(
 }
 
 /** What the buyer made of a seller's unit usage report that passed validation. */
-export interface ValidatedUnitBillingUsage {
-  /** The buyer's own price of the reported usage. */
-  costUsdc: bigint;
+export interface ValidatedUnitBillingUsage extends EvaluatedUnitBilling {
   /** The reported usage, parsed. */
   usage: UnitBillingUsage;
-  /** Whether the usage meets a positive price, even if `costUsdc` rounds to `0n`. */
-  priced: boolean;
 }
 
 /**
@@ -305,7 +301,8 @@ export function validateUnitBillingUsageDetails(
   } else if (sellerCost > 0n) {
     throw new Error('Positive unit billing cost claimed before the buyer observed the delivered response');
   }
-  const { costUsdc: buyerEstimate, priced: unitPriced } = evaluateUnitBillingDetails(model, context, usage);
+  const evaluated = evaluateUnitBillingDetails(model, context, usage);
+  const { costUsdc: buyerEstimate, priced: unitPriced } = evaluated;
   if (sellerCost > 0n && buyerEstimate <= 0n && !unitPriced) {
     throw new Error('Positive unit billing cost recomputed to zero');
   }
@@ -314,7 +311,7 @@ export function validateUnitBillingUsageDetails(
   if (sellerCost > maxAcceptable) {
     throw new Error(`Seller unit billing cost ${sellerCost} exceeds buyer estimate ${buyerEstimate}`);
   }
-  return { costUsdc: buyerEstimate, usage, priced: unitPriced };
+  return { ...evaluated, usage };
 }
 
 /** `validateUnitBillingUsageDetails`, returning only the buyer's price of the usage. */

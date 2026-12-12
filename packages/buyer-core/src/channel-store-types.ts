@@ -79,6 +79,14 @@ export interface StoredChannel {
    * still credits them and uses the headroom it had signed ahead.
    */
   workerCreditDue?: string | null;
+  /**
+   * Buyer side: per-service spend amounts clipped when counted responses
+   * exceeded the signed cumulative (e.g. at a reserve ceiling), stored FIFO
+   * as local-only JSON with the signed cumulative so a restarted buyer still
+   * drains them when later authorizations create room. Never placed in signed
+   * SpendingAuthMetadata or sent on the wire.
+   */
+  deferredServiceAttribution?: string | null;
   /** Seller side: the AntseedChannels contract the channel was reserved on. */
   channelsAddress?: string | null;
   createdAt: number;
