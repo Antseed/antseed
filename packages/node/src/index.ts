@@ -262,11 +262,25 @@ export {
 export { DepositsClient, type DepositsClientConfig, type BuyerBalanceInfo } from './payments/evm/deposits-client.js';
 export {
   DepositRelayClient,
+  EIP1271_PROBE_DIGEST,
+  checkEip3009SignerSupport,
+  parseEip7702Delegate,
+  type CheckEip3009SignerSupportOptions,
   type DepositRelayClientConfig,
+  type Eip3009SignerSupportResult,
   type SweepParams,
   type SweepProfitEstimate,
   type SweepEventConfirmation,
 } from './payments/evm/deposit-relay-client.js';
+export {
+  EIP1271_SWEEP_ADAPTERS,
+  getEip1271SweepAdapter,
+  hashSweepEip3009Digest,
+  verifyEip1271WrappedSweepSignature,
+  verifyAnySweepSignature,
+  type Eip1271SweepAdapter,
+  type SweepSignatureKind,
+} from './payments/evm/eip1271-sweep-adapters.js';
 export { DepositRelayer, type DepositRelayerConfig, type SweepHandleResult, type SweepRelayFailure } from './payments/deposit-relayer.js';
 export { ChannelsClient, type ChannelsClientConfig, type ChannelInfo, type AgentStats } from './payments/evm/channels-client.js';
 export {

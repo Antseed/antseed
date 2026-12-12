@@ -1,10 +1,10 @@
-import { formatEther, verifyTypedData } from 'ethers';
+import { formatEther } from 'ethers';
 import type { Identity } from '../p2p/identity.js';
 import type { PeerId } from '../types/peer.js';
 import type { SweepRequestPayload, SweepReceiptPayload } from '../types/protocol.js';
 import type { SweepMux } from '../p2p/sweep-mux.js';
-import { DepositRelayClient } from './evm/deposit-relay-client.js';
-import { RECEIVE_WITH_AUTHORIZATION_TYPES, makeUsdcDomain } from './evm/signatures.js';
+import { DepositRelayClient, type SweepParams } from './evm/deposit-relay-client.js';
+import { verifyAnySweepSignature } from './evm/eip1271-sweep-adapters.js';
 import { debugLog, debugWarn } from '../utils/debug.js';
 import { formatRpcErrorForLog } from './rpc-error-log.js';
 
@@ -136,7 +136,7 @@ export class DepositRelayer {
 
     this._rememberNonce(nonceKey);
 
-    const params = {
+    const params: SweepParams = {
       from: payload.from,
       amount,
       validAfter: BigInt(payload.validAfter),
@@ -214,20 +214,15 @@ export class DepositRelayer {
   }
 
   private _verifySignature(payload: SweepRequestPayload, amount: bigint): boolean {
-    try {
-      const usdcDomain = makeUsdcDomain(this._config.evmChainId, this._config.usdcAddress);
-      const recovered = verifyTypedData(usdcDomain, RECEIVE_WITH_AUTHORIZATION_TYPES, {
-        from: payload.from,
-        to: this._config.relayAddress,
-        value: amount,
-        validAfter: BigInt(payload.validAfter),
-        validBefore: BigInt(payload.validBefore),
-        nonce: payload.nonce,
-      }, payload.sig3009);
-      return recovered.toLowerCase() === payload.from.toLowerCase();
-    } catch {
-      return false;
-    }
+    return verifyAnySweepSignature(
+      {
+        ...payload,
+        evmChainId: this._config.evmChainId,
+        relayAddress: this._config.relayAddress,
+        amount: amount.toString(),
+      },
+      this._config.usdcAddress,
+    ) !== null;
   }
 
   private _admitPeerRequest(peerId: PeerId): boolean {

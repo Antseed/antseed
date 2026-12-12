@@ -34,6 +34,7 @@ This project uses selective package publishing. Each release entry lists the pub
 
 ### Fixed
 
+- Deposits (`@antseed/protocol`, `@antseed/node`, CLI): support EIP-1271 wrapped USDC deposit-sweep signatures (`payments.relays-sweeps-eip1271.v1`) for delegated wallets that require wrapped signatures (`Biz.v1.0.0`, `SemiModularAccount7702`), allowing automatic gasless deposits without modifying wallet delegations.
 - Colony pools (`@antseed/provider-colony-pool`): the earnings estimate workers see now takes the live protocol fee. With `COLONY_POOL_RPC_URL`, the pool reads `PLATFORM_FEE_BPS` from the Channels contract its pool contract's registry names, alongside the operator fee, and refreshes both every 10 minutes; `COLONY_POOL_PROTOCOL_FEE_BPS` is then refused. Without it, `COLONY_POOL_PROTOCOL_FEE_BPS` defaults to 400 (Base mainnet's 4%) instead of 200. Docs: the Local AI guides no longer state a 2% protocol fee (it is currently 4% on Base mainnet, set in the Channels contract), list `COLONY_POOL_PROTOCOL_FEE_BPS`, and correct other facts against the code and the live contracts.
 - Antseed Colony opens its window by itself when it has no model to run yet (also when started with a pool address) and when you open the app again, so the model picker is never hidden behind the menu bar, and shows download progress while a model downloads.
 

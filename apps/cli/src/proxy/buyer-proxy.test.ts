@@ -18,7 +18,12 @@ import {
   CONNECTION_CAPABILITY_RELAYS_SWEEPS_V1,
   adaptPeerFaultErrorResponse,
   buyerFault,
+  EIP1271_SWEEP_ADAPTERS,
+  buildReceiveAuthorization,
   computeTrustScore,
+  hashSweepEip3009Digest,
+  loadOrCreateIdentity,
+  makeUsdcDomain,
   requestBodyService,
   type ModelRoutingPreferences,
   type RouteSelectionContext,
@@ -2315,6 +2320,90 @@ test('sweep control endpoint validates and dispatches sequentially via the runni
   // Unknown nonce returns null receipt.
   const missing = await invokeProxy(proxy, makeProxyRequest({ method: 'GET', path: `/_antseed/sweep/0x${'bb'.repeat(32)}` }))
   assert.deepEqual(JSON.parse(missing.body), { ok: true, receipt: null })
+})
+
+test('POST /_antseed/sweep validates raw and EIP-1271 wrapped signatures and forwards requireEip1271', async (t) => {
+  const dirA = await mkdtemp(join(tmpdir(), 'antseed-sweep-eip1271-a-'))
+  const dirB = await mkdtemp(join(tmpdir(), 'antseed-sweep-eip1271-b-'))
+  t.after(async () => {
+    await rm(dirA, { recursive: true, force: true })
+    await rm(dirB, { recursive: true, force: true })
+  })
+  const identityA = await loadOrCreateIdentity(dirA)
+  const identityB = await loadOrCreateIdentity(dirB)
+  const usdcAddress = '0x' + '22'.repeat(20)
+  const relayAddress = '0x' + '8a'.repeat(20)
+  const domain = makeUsdcDomain(8453, usdcAddress)
+  const { message, signature: rawSig } = await buildReceiveAuthorization(identityA.wallet, domain, {
+    to: relayAddress,
+    value: 5_000_000n,
+    validAfter: 0n,
+    validBefore: 2_000_000_000n,
+  })
+  const baseSweep = {
+    version: 1 as const,
+    evmChainId: 8453,
+    relayAddress,
+    from: identityA.wallet.address,
+    amount: '5000000',
+    validAfter: 0,
+    validBefore: 2_000_000_000,
+    nonce: message.nonce,
+    sig3009: rawSig,
+  }
+  const digest = hashSweepEip3009Digest(baseSweep, usdcAddress)
+  const bizAdapter = EIP1271_SWEEP_ADAPTERS.find((a) => a.id === 'Biz.v1.0.0')!
+  const smaAdapter = EIP1271_SWEEP_ADAPTERS.find((a) => a.id === 'SemiModularAccount7702')!
+
+  const dispatches: Array<{ payload: { sig3009: string }; opts?: { requireEip1271?: boolean } }> = []
+  const proxy = new BuyerProxy({
+    adaptiveRouting: { spreadTolerance: 0, explorationRate: 0 },
+    port: 0,
+    dataDir: dirA,
+    usdcAddress,
+    node: {
+      router: null,
+      on: () => {},
+      dispatchSweepRequest: async (payload: { sig3009: string }, opts?: { requireEip1271?: boolean }) => {
+        dispatches.push({ payload, opts })
+        return { offered: 1, accepted: true }
+      },
+    } as any,
+  })
+
+  // 1. Valid raw 65B EIP-3009 signature -> 200, requireEip1271 not set.
+  const rawRes = await invokeProxy(proxy, makeProxyRequest({ path: '/_antseed/sweep', body: baseSweep }))
+  assert.equal(rawRes.statusCode, 200)
+  assert.equal(dispatches.at(-1)?.opts, undefined)
+
+  // 2. Valid 65B Biz.v1.0.0 wrapped signature -> 200, requireEip1271: true.
+  const bizSig = bizAdapter.sign(identityA.wallet, digest, 8453, identityA.wallet.address)
+  const bizRes = await invokeProxy(proxy, makeProxyRequest({ path: '/_antseed/sweep', body: { ...baseSweep, sig3009: bizSig } }))
+  assert.equal(bizRes.statusCode, 200)
+  assert.deepEqual(dispatches.at(-1)?.opts, { requireEip1271: true })
+
+  // 3. Valid 72B SemiModularAccount7702 wrapped signature -> 200, requireEip1271: true.
+  const smaSig = smaAdapter.sign(identityA.wallet, digest, 8453, identityA.wallet.address)
+  const smaRes = await invokeProxy(proxy, makeProxyRequest({ path: '/_antseed/sweep', body: { ...baseSweep, sig3009: smaSig } }))
+  assert.equal(smaRes.statusCode, 200)
+  assert.deepEqual(dispatches.at(-1)?.opts, { requireEip1271: true })
+  assert.equal(dispatches.length, 3)
+
+  // 4. Invalid / wrong-signer / bad-prefix / short signatures -> 400 (never dispatched).
+  const wrongRaw = (await buildReceiveAuthorization(identityB.wallet, domain, {
+    to: relayAddress,
+    value: 5_000_000n,
+    validAfter: 0n,
+    validBefore: 2_000_000_000n,
+    nonce: message.nonce,
+  })).signature
+  const wrongSma = smaAdapter.sign(identityB.wallet, digest, 8453, identityA.wallet.address)
+  const badPrefixSma = '0x0200000000ff00' + smaSig.slice(16)
+  for (const badSig of [wrongRaw, wrongSma, badPrefixSma, '0x' + 'ab'.repeat(64)]) {
+    const res = await invokeProxy(proxy, makeProxyRequest({ path: '/_antseed/sweep', body: { ...baseSweep, sig3009: badSig } }))
+    assert.equal(res.statusCode, 400)
+  }
+  assert.equal(dispatches.length, 3, 'invalid sweep signatures must never reach dispatchSweepRequest')
 })
 
 test('peer refresh drops services a seller stopped advertising', () => {
