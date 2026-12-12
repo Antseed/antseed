@@ -176,6 +176,29 @@ final class LocalAPITests: XCTestCase {
         XCTAssertEqual(off, 403)
     }
 
+    /// A request refused because no model is loaded is not the owner using the model: counting it
+    /// would keep the Mac out of the pool for the idle delay after its model loads.
+    @MainActor
+    func testARequestBeforeTheModelLoadsIsNotOwnerUse() async throws {
+        let port = try freePort()
+        let key = key
+        var started = 0, ended = 0
+        let server = LocalAPIServer(settings: { LocalAPISettings(enabled: true, port: port, key: key) }, target: { nil },
+                                    onStart: { started += 1 }, onEnd: { ended += 1 })
+        try await server.start(port: port)
+        defer { server.stop() }
+        var request = URLRequest(url: URL(string: "http://127.0.0.1:\(port)/v1/chat/completions")!)
+        request.httpMethod = "POST"
+        request.setValue("Bearer \(key)", forHTTPHeaderField: "Authorization")
+        request.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        request.httpBody = Data(#"{"model":"x","messages":[{"role":"user","content":"hi"}]}"#.utf8)
+        request.timeoutInterval = 5
+        let status = ((try? await URLSession.shared.data(for: request))?.1 as? HTTPURLResponse)?.statusCode
+        XCTAssertEqual(status, 503)
+        XCTAssertEqual(started, 0, "a refused request never withdraws the Mac from the pool")
+        XCTAssertEqual(ended, 0)
+    }
+
     /// Snapshots are made to be shared (docs, demos), so the settings snapshot draws a stand-in for the key.
     func testSnapshotsNeverShowTheLiveKey() {
         let live = LocalAPISettings.newKey()
