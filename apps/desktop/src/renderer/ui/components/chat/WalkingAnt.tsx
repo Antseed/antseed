@@ -1,6 +1,7 @@
 import { useEffect, useRef, useState } from 'react';
 import styles from './WalkingAnt.module.scss';
 import { pickThinkingPhrase } from './thinking-phrases';
+import { formatThinkingStatus, SLOW_AFTER_MS } from './thinking-status';
 
 type WalkingAntProps = {
   /** A real step of the request (paying, switching mode); shown instead of a meme. */
@@ -15,9 +16,6 @@ type WalkingAntProps = {
 export const PHRASE_EVERY_MS = 5_000;
 /** The timer stays hidden for quick answers. */
 export const SHOW_TIMER_AFTER_MS = 2_000;
-/** Long enough that a working seller has usually started answering. */
-export const SLOW_AFTER_MS = 30_000;
-export const SLOW_MESSAGE = 'Still waiting on this provider. You can stop and try another model.';
 
 export function formatElapsed(ms: number): string {
   const s = Math.floor(ms / 1000);
@@ -32,8 +30,8 @@ export function antLine({ elapsedMs, phaseLabel, phrase }: { elapsedMs: number; 
   const slow = elapsedMs >= SLOW_AFTER_MS;
   return {
     slow,
-    shown: slow ? SLOW_MESSAGE : `${phaseLabel ?? phrase}...`,
-    spoken: slow ? SLOW_MESSAGE : `${phaseLabel ?? 'Thinking'}...`,
+    shown: formatThinkingStatus(slow, phaseLabel ?? phrase),
+    spoken: formatThinkingStatus(slow, phaseLabel ?? 'Thinking'),
     timer: elapsedMs >= SHOW_TIMER_AFTER_MS ? ` · ${formatElapsed(elapsedMs)}` : '',
   };
 }
