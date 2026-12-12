@@ -37,6 +37,8 @@ import { TeeVerification } from './tee-verification.js'
 import { ConversationStore, conversationId } from './conversation-store.js'
 import { isCoolingDown } from './peer-health.js'
 import { SseStreamTracker, type SseStreamSummary } from './response-quality.js'
+import { decodeServedSelection, ROUTE_SELECTION_HEADER } from './route-selection.js'
+import { SPEND_ATTRIBUTION_HEADER } from './spend-attribution.js'
 import { findFailingServiceOffers, resolvePeerRoutePlan } from './routing.js'
 import {
   BuyerProxy,
@@ -1166,8 +1168,10 @@ test('model-only routing exhausts its allowed sellers before trying the next rec
   assert.equal(attempts.findIndex(([, model]) => model === 'model-b'), modelA.length)
   assert.ok(isRotatedPrefix(modelA, ['a', 'b', 'c'].map(seed => seed.repeat(40))) && modelA.length === 3, modelA.join(','))
   assert.deepEqual(attempts.filter(([, model]) => model === 'model-b'), [['b'.repeat(40), 'model-b']])
-  // Sellers of one model share the recommendation's billing ID, as in normal model routing; each recommendation gets its own.
-  assert.equal(new Set(calls.requests.map(entry => entry.request.requestId)).size, 2)
+  // Every seller attempt gets its own billing ID (instead of sharing one ID across sellers of a model)
+  // so delayed NeedAuth or billing lookups for a failed candidate can never collide with a failover candidate.
+  assert.equal(calls.requests.length, 4)
+  assert.equal(new Set(calls.requests.map(entry => entry.request.requestId)).size, 4)
 })
 
 test('model-only routing uses the normal seller selection, restricted to allowed providers', async () => {
@@ -9608,4 +9612,1002 @@ test('chat cache_control: an Anthropic request to an Anthropic seller passes as 
   // The spacing is not what a re-serialized body would have, so equal bytes mean no translation ran.
   const raw = JSON.stringify(cachedMessagesBody(), null, 1)
   assert.equal(await bytesSentToPeer(peer, raw, '/v1/messages'), raw)
+})
+
+test('auto-routed Responses stream that fails with response.failed before content fails over to healthy seller, penalizes health/cooldown, isolates requestIds, and updates conversation affinity', async () => {
+  const clock = makeTestClock()
+  const makeResponsesSeller = (seed: string, input: number, output: number): PeerInfo => {
+    const peer = makePeer(seed, ['openai'])
+    peer.reputationScore = 80
+    peer.providerPricing = {
+      openai: {
+        defaults: { inputUsdPerMillion: input, outputUsdPerMillion: output },
+        services: { 'gpt-5': { inputUsdPerMillion: input, outputUsdPerMillion: output } },
+      },
+    }
+    peer.providerServiceApiProtocols = { openai: { services: { 'gpt-5': ['openai-responses'] } } }
+    return peer
+  }
+  const cheap = makeResponsesSeller('a', 1, 2)
+  const pricier = makeResponsesSeller('b', 1, 2.4)
+  const routerResults: Array<{ peerId: string; success: boolean }> = []
+  const router = {
+    allowsPeerForPolicy: () => true,
+    onResult: (peer: PeerInfo, result: { success: boolean }) => {
+      routerResults.push({ peerId: peer.peerId, success: result.success })
+    },
+  }
+  const proxy = makeBuyerProxyWithPeers([cheap, pricier], [cheap, pricier], router, clock.now, priceAndTrustPreferences)
+  // Corroborate buyer connectivity via another peer so seller-5xx failures escalate immediately.
+  ;(proxy as any)._rememberSuccessfulPeer(pricier.peerId)
+  const attempts: Array<{ peerId: string; requestId: string }> = []
+
+  const failedFrames = [
+    'event: response.created\ndata: {"type":"response.created","response":{"id":"resp_fail_1","status":"in_progress","output":[]}}\n\n',
+    'event: response.in_progress\ndata: {"type":"response.in_progress","response":{"id":"resp_fail_1","status":"in_progress","output":[]}}\n\n',
+    'event: response.failed\ndata: {"type":"response.failed","response":{"id":"resp_fail_1","status":"failed","output":[],"error":{"code":"server_is_overloaded","message":"Selected model is at capacity.","headers":{"retry-after":"322"}}}}\n\n',
+  ]
+  const healthyFrames = [
+    'event: response.created\ndata: {"type":"response.created","response":{"id":"resp_ok_1","status":"in_progress","output":[]}}\n\n',
+    'event: response.output_text.delta\ndata: {"type":"response.output_text.delta","delta":"hello from fallback"}\n\n',
+    'event: response.completed\ndata: {"type":"response.completed","response":{"id":"resp_ok_1","status":"completed","output":[{"type":"message","content":[{"type":"output_text","text":"hello from fallback"}]}]}}\n\n',
+  ]
+
+  ;(proxy as any)._node.sendRequestStream = async (
+    peer: PeerInfo,
+    request: SerializedHttpRequest,
+    callbacks: RequestStreamCallbacks,
+  ): Promise<SerializedHttpResponse> => {
+    attempts.push({ peerId: peer.peerId, requestId: request.requestId })
+    // Omit content-type on Seller 1 to also cover Codex/Responses upstreams that omit it.
+    const headers: Record<string, string> = peer.peerId === cheap.peerId ? {} : { 'content-type': 'text/event-stream' }
+    const frames = peer.peerId === cheap.peerId ? failedFrames : healthyFrames
+    callbacks.onResponseStart?.({ requestId: request.requestId, statusCode: 200, headers, body: new Uint8Array() }, { streaming: true })
+    for (const frame of frames) {
+      callbacks.onResponseChunk?.({ requestId: request.requestId, data: Buffer.from(frame), done: false })
+    }
+    callbacks.onResponseChunk?.({ requestId: request.requestId, data: new Uint8Array(), done: true })
+    const body = Buffer.from(frames.join(''))
+    if (peer.peerId === pricier.peerId) {
+      ;(proxy as any)._spendAttribution.record({
+        sellerPeerId: peer.peerId,
+        requestId: request.requestId,
+        buyerIdentity: 'default',
+        amountUsdc: '1500',
+        inputTokens: '100',
+        cachedInputTokens: '0',
+        outputTokens: '50',
+        outputImages: '0',
+      })
+    }
+    return { requestId: request.requestId, statusCode: 200, headers, body }
+  }
+
+  const sessionId = '11111111-2222-4333-8444-555555555555'
+  const gatewayTag = `gw-tag-pre-content-${randomUUID()}`
+  const beforeSpendCursor = (proxy as any)._spendAttribution.page(0).cursor
+  const turn1 = await invokeProxy(proxy, makeProxyRequest({
+    path: '/v1/responses',
+    headers: {
+      accept: 'text/event-stream',
+      'session-id': sessionId,
+      [SPEND_ATTRIBUTION_HEADER]: gatewayTag,
+    },
+    body: { model: 'gpt-5', stream: true, input: 'hello', prompt_cache_key: 'cache-pre-content-1' },
+  }))
+
+  assert.equal(turn1.statusCode, 200)
+  assert.match(turn1.body, /hello from fallback/)
+  assert.doesNotMatch(turn1.body, /response\.failed/)
+  assert.equal(turn1.headers['x-antseed-peer-id'], pricier.peerId)
+  const servedSelection = decodeServedSelection(turn1.headers[ROUTE_SELECTION_HEADER])
+  assert.ok(servedSelection, 'x-antseed-route-selection should be present and valid')
+  assert.equal(servedSelection.pick, 'failover')
+  assert.equal(servedSelection.attempt, 1)
+
+  assert.deepEqual(attempts.map((a) => a.peerId), [cheap.peerId, pricier.peerId])
+  assert.notEqual(attempts[0]!.requestId, attempts[1]!.requestId, 'failover attempt must use a distinct requestId')
+  const spendPage = (proxy as any)._spendAttribution.page(beforeSpendCursor)
+  assert.equal(spendPage.events.length, 1)
+  assert.equal(spendPage.events[0].tag, gatewayTag)
+  assert.equal(spendPage.events[0].sellerPeerId, pricier.peerId)
+  assert.equal(spendPage.events[0].requestId, attempts[1]!.requestId)
+
+  assert.deepEqual(routerResults, [
+    { peerId: cheap.peerId, success: false },
+    { peerId: pricier.peerId, success: true },
+  ])
+  assert.equal(sellerHealthOf(proxy, cheap, clock.now()).failures, 1)
+  assert.equal(sellerHealthOf(proxy, cheap, clock.now()).successes, 0)
+  const cheapHealth = healthOf(proxy, cheap)
+  assert.equal(cheapHealth?.lastReason, 'seller-5xx')
+  assert.equal(cheapHealth?.failureStreak, 1)
+
+  // Turn 2 of the same conversation routes directly to pricier (conversation affinity updated).
+  attempts.length = 0
+  clock.advance(5_000)
+  const turn2 = await invokeProxy(proxy, makeProxyRequest({
+    path: '/v1/responses',
+    headers: { accept: 'text/event-stream', 'session-id': sessionId },
+    body: { model: 'gpt-5', stream: true, input: 'follow up', prompt_cache_key: 'cache-pre-content-1' },
+  }))
+  assert.equal(turn2.statusCode, 200)
+  assert.match(turn2.body, /hello from fallback/)
+  assert.deepEqual(attempts.map((a) => a.peerId), [pricier.peerId])
+
+  // Repeated pre-content failures on cheap (with corroboration from pricier's success) escalate to cooldown.
+  for (let i = 0; i < 2; i += 1) {
+    clock.advance(5_000)
+    await invokeProxy(proxy, makeProxyRequest({
+      path: '/v1/responses',
+      headers: { accept: 'text/event-stream', 'x-antseed-pin-peer': cheap.peerId },
+      body: { model: 'gpt-5', stream: true, input: `fail-${i}` },
+    }))
+  }
+  const cooled = healthOf(proxy, cheap)
+  assert.equal(cooled?.lastReason, 'seller-5xx')
+  assert.equal(cooled?.failureStreak, 3)
+  assert.equal(isCoolingDown(cooled, clock.now()), true, '3 corroborated pre-content failures must trigger cooldown')
+})
+
+test('pre-content failover works across Anthropic Messages, OpenAI Chat Completions, premature EOF, keepalive-only, and transport disconnects', async () => {
+  const makeProtocolSellers = (protocol: 'anthropic-messages' | 'openai-chat-completions' | 'openai-responses') => {
+    const seller = (seed: string, input: number, output: number): PeerInfo => {
+      const peer = makePeer(seed, ['openai'])
+      peer.reputationScore = 80
+      peer.providerPricing = { openai: { defaults: { inputUsdPerMillion: input, outputUsdPerMillion: output }, services: { 'gpt-5': { inputUsdPerMillion: input, outputUsdPerMillion: output } } } }
+      peer.providerServiceApiProtocols = { openai: { services: { 'gpt-5': [protocol] } } }
+      return peer
+    }
+    return { cheap: seller('a', 1, 2), pricier: seller('b', 1, 2.4) }
+  }
+
+  // 1. Anthropic Messages: message_start -> ping -> empty content_block_start(text) -> event: error -> failover
+  {
+    const clock = makeTestClock()
+    const { cheap, pricier } = makeProtocolSellers('anthropic-messages')
+    const proxy = makeBuyerProxyWithPeers([cheap, pricier], [cheap, pricier], permissiveRouter(), clock.now, priceAndTrustPreferences)
+    const attempts: string[] = []
+    ;(proxy as any)._node.sendRequestStream = streamingSellers(attempts, (peer) => peer.peerId === cheap.peerId
+      ? 'event: message_start\ndata: {"type":"message_start","message":{"id":"m1","content":[],"usage":{"input_tokens":100}}}\n\n'
+        + 'event: ping\ndata: {"type":"ping"}\n\n'
+        + 'event: content_block_start\ndata: {"type":"content_block_start","index":0,"content_block":{"type":"text","text":""}}\n\n'
+        + 'event: error\ndata: {"type":"error","error":{"type":"overloaded_error","message":"Overloaded"}}\n\n'
+      : 'event: message_start\ndata: {"type":"message_start","message":{"id":"m2","content":[]}}\n\n'
+        + 'event: content_block_start\ndata: {"type":"content_block_start","index":0,"content_block":{"type":"text","text":""}}\n\n'
+        + 'event: content_block_delta\ndata: {"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"from anthropic fallback"}}\n\n'
+        + 'event: message_delta\ndata: {"type":"message_delta","delta":{"stop_reason":"end_turn"}}\n\n'
+        + 'event: message_stop\ndata: {"type":"message_stop"}\n\n')
+    const res = await invokeProxy(proxy, makeProxyRequest({
+      path: '/v1/messages',
+      headers: { accept: 'text/event-stream', 'anthropic-version': '2023-06-01' },
+      body: { model: 'gpt-5', max_tokens: 100, stream: true, messages: [{ role: 'user', content: 'hi' }] },
+    }))
+    assert.equal(res.statusCode, 200)
+    assert.match(res.body, /from anthropic fallback/)
+    assert.doesNotMatch(res.body, /overloaded_error/)
+    assert.deepEqual(attempts, [cheap.peerId, pricier.peerId])
+    assert.equal(sellerHealthOf(proxy, cheap, clock.now()).failures, 1)
+  }
+
+  // 2. OpenAI Chat Completions: role-only chunk -> inline { error } -> failover
+  {
+    const clock = makeTestClock()
+    const { cheap, pricier } = makeProtocolSellers('openai-chat-completions')
+    const proxy = makeBuyerProxyWithPeers([cheap, pricier], [cheap, pricier], permissiveRouter(), clock.now, priceAndTrustPreferences)
+    const attempts: string[] = []
+    ;(proxy as any)._node.sendRequestStream = streamingSellers(attempts, (peer) => peer.peerId === cheap.peerId
+      ? 'data: {"choices":[{"index":0,"delta":{"role":"assistant"},"finish_reason":null}]}\n\n'
+        + 'data: {"error":{"message":"server overloaded"}}\n\n'
+      : textChatStream('from chat fallback'))
+    const res = await invokeProxy(proxy, makeProxyRequest({
+      path: '/v1/chat/completions',
+      headers: { accept: 'text/event-stream' },
+      body: { model: 'gpt-5', stream: true, messages: [{ role: 'user', content: 'hi' }] },
+    }))
+    assert.equal(res.statusCode, 200)
+    assert.match(res.body, /from chat fallback/)
+    assert.doesNotMatch(res.body, /server overloaded/)
+    assert.deepEqual(attempts, [cheap.peerId, pricier.peerId])
+    assert.equal(sellerHealthOf(proxy, cheap, clock.now()).failures, 1)
+  }
+
+  // 3. Premature EOF after opening frames & keepalive-only (: keepalive\n\n) -> failover, router false/true, seller-5xx
+  for (const [label, earlyBody] of [
+    ['premature EOF after response.created', 'event: response.created\ndata: {"type":"response.created","response":{"status":"in_progress","output":[]}}\n\n'],
+    ['keepalive-only then EOF', ': keepalive\n\n'],
+  ] as const) {
+    const clock = makeTestClock()
+    const { cheap, pricier } = makeProtocolSellers('openai-responses')
+    const routerResults: Array<{ peerId: string; success: boolean }> = []
+    const router = { allowsPeerForPolicy: () => true, onResult: (p: PeerInfo, r: { success: boolean }) => { routerResults.push({ peerId: p.peerId, success: r.success }) } }
+    const proxy = makeBuyerProxyWithPeers([cheap, pricier], [cheap, pricier], router, clock.now, priceAndTrustPreferences)
+    ;(proxy as any)._rememberSuccessfulPeer(pricier.peerId)
+    const attempts: string[] = []
+    ;(proxy as any)._node.sendRequestStream = streamingSellers(attempts, (peer) => peer.peerId === cheap.peerId
+      ? earlyBody
+      : 'event: response.created\ndata: {"type":"response.created","response":{"status":"in_progress","output":[]}}\n\n'
+        + 'event: response.output_text.delta\ndata: {"type":"response.output_text.delta","delta":"recovered"}\n\n'
+        + 'event: response.completed\ndata: {"type":"response.completed","response":{"status":"completed","output":[{"type":"message","content":[{"type":"output_text","text":"recovered"}]}]}}\n\n')
+    const res = await invokeProxy(proxy, streamedResponsesRequest())
+    assert.equal(res.statusCode, 200, label)
+    assert.match(res.body, /recovered/, label)
+    assert.deepEqual(attempts, [cheap.peerId, pricier.peerId], label)
+    assert.deepEqual(routerResults, [
+      { peerId: cheap.peerId, success: false },
+      { peerId: pricier.peerId, success: true },
+    ], label)
+    assert.equal(healthOf(proxy, cheap)?.lastReason, 'seller-5xx', label)
+    assert.equal(healthOf(proxy, cheap)?.failureStreak, 1, label)
+  }
+
+  // 4. Transport disconnect (ECONNRESET) after response.created -> failover
+  {
+    const clock = makeTestClock()
+    const { cheap, pricier } = makeProtocolSellers('openai-responses')
+    const proxy = makeBuyerProxyWithPeers([cheap, pricier], [cheap, pricier], permissiveRouter(), clock.now, priceAndTrustPreferences)
+    const attempts: string[] = []
+    ;(proxy as any)._node.sendRequestStream = async (peer: PeerInfo, request: SerializedHttpRequest, callbacks: RequestStreamCallbacks) => {
+      attempts.push(peer.peerId)
+      const headers = { 'content-type': 'text/event-stream' }
+      callbacks.onResponseStart?.({ requestId: request.requestId, statusCode: 200, headers, body: new Uint8Array() }, { streaming: true })
+      if (peer.peerId === cheap.peerId) {
+        callbacks.onResponseChunk?.({ requestId: request.requestId, data: Buffer.from('event: response.created\ndata: {"type":"response.created","response":{"status":"in_progress","output":[]}}\n\n'), done: false })
+        throw new Error('ECONNRESET')
+      }
+      const ok = Buffer.from(
+        'event: response.created\ndata: {"type":"response.created","response":{"status":"in_progress","output":[]}}\n\n'
+        + 'event: response.output_text.delta\ndata: {"type":"response.output_text.delta","delta":"after reset"}\n\n'
+        + 'event: response.completed\ndata: {"type":"response.completed","response":{"status":"completed","output":[{"type":"message","content":[{"type":"output_text","text":"after reset"}]}]}}\n\n',
+      )
+      callbacks.onResponseChunk?.({ requestId: request.requestId, data: ok, done: false })
+      callbacks.onResponseChunk?.({ requestId: request.requestId, data: new Uint8Array(), done: true })
+      return { requestId: request.requestId, statusCode: 200, headers, body: ok }
+    }
+    const res = await invokeProxy(proxy, streamedResponsesRequest())
+    assert.equal(res.statusCode, 200)
+    assert.match(res.body, /after reset/)
+    assert.deepEqual(attempts, [cheap.peerId, pricier.peerId])
+  }
+})
+
+test('translated streams fail over cleanly on pre-content errors without leaking adapted opening frames', async () => {
+  // 1. Responses client <- Chat seller 1 failing pre-content -> fails over to Chat seller 2
+  {
+    const clock = makeTestClock()
+    const { cheap, pricier } = makeModelSellers()
+    const proxy = makeBuyerProxyWithPeers([cheap, pricier], [cheap, pricier], permissiveRouter(), clock.now, priceAndTrustPreferences)
+    const attempts: string[] = []
+    ;(proxy as any)._node.sendRequestStream = streamingSellers(attempts, (peer) => peer.peerId === cheap.peerId
+      ? 'data: {"id":"chatcmpl-bad","object":"chat.completion.chunk","model":"gpt-5","choices":[{"index":0,"delta":{"role":"assistant"},"finish_reason":null}]}\n\n'
+        + 'data: {"error":{"message":"backend overloaded"}}\n\n'
+      : textChatStream('translated ok'))
+    const res = await invokeProxy(proxy, streamedResponsesRequest())
+    assert.equal(res.statusCode, 200)
+    assert.match(res.body, /translated ok/)
+    assert.doesNotMatch(res.body, /backend overloaded/)
+    assert.equal(terminalResponsesEvent(res.body).type, 'response.completed')
+    assert.deepEqual(attempts, [cheap.peerId, pricier.peerId])
+  }
+
+  // 2. Messages client <- Responses seller 1 (response.created -> response.failed) -> fails over to Responses seller 2 without leaking message_start
+  {
+    const clock = makeTestClock()
+    const makeResp = (seed: string, input: number, output: number): PeerInfo => {
+      const peer = makePeer(seed, ['openai'])
+      peer.reputationScore = 80
+      peer.providerPricing = { openai: { defaults: { inputUsdPerMillion: input, outputUsdPerMillion: output }, services: { 'gpt-5': { inputUsdPerMillion: input, outputUsdPerMillion: output } } } }
+      peer.providerServiceApiProtocols = { openai: { services: { 'gpt-5': ['openai-responses'] } } }
+      return peer
+    }
+    const cheap = makeResp('a', 1, 2)
+    const pricier = makeResp('b', 1, 2.4)
+    const proxy = makeBuyerProxyWithPeers([cheap, pricier], [cheap, pricier], permissiveRouter(), clock.now, priceAndTrustPreferences)
+    const attempts: string[] = []
+    ;(proxy as any)._node.sendRequestStream = streamingSellers(attempts, (peer) => peer.peerId === cheap.peerId
+      ? 'event: response.created\ndata: {"type":"response.created","response":{"id":"r_bad","status":"in_progress","output":[]}}\n\n'
+        + 'event: response.failed\ndata: {"type":"response.failed","response":{"id":"r_bad","status":"failed","output":[],"error":{"code":"server_is_overloaded","message":"overloaded"}}}\n\n'
+      : 'event: response.created\ndata: {"type":"response.created","response":{"id":"r_ok","status":"in_progress","output":[]}}\n\n'
+        + 'event: response.output_text.delta\ndata: {"type":"response.output_text.delta","delta":"messages ok"}\n\n'
+        + 'event: response.completed\ndata: {"type":"response.completed","response":{"id":"r_ok","status":"completed","output":[{"type":"message","content":[{"type":"output_text","text":"messages ok"}]}]}}\n\n')
+    const res = await invokeProxy(proxy, makeProxyRequest({
+      path: '/v1/messages',
+      headers: { accept: 'text/event-stream', 'anthropic-version': '2023-06-01' },
+      body: { model: 'gpt-5', max_tokens: 100, stream: true, messages: [{ role: 'user', content: 'hi' }] },
+    }))
+    assert.equal(res.statusCode, 200)
+    assert.match(res.body, /messages ok/)
+    assert.match(res.body, /event: message_stop/)
+    assert.equal((res.body.match(/event: message_start/g) ?? []).length, 1, 'no leaked message_start from failed seller')
+    assert.deepEqual(attempts, [cheap.peerId, pricier.peerId])
+  }
+})
+
+test('content-bearing events commit immediately so subsequent mid-stream errors do not fail over', async () => {
+  const makeResp = (seed: string, input: number, output: number): PeerInfo => {
+    const peer = makePeer(seed, ['openai'])
+    peer.reputationScore = 80
+    peer.providerPricing = { openai: { defaults: { inputUsdPerMillion: input, outputUsdPerMillion: output }, services: { 'gpt-5': { inputUsdPerMillion: input, outputUsdPerMillion: output } } } }
+    peer.providerServiceApiProtocols = { openai: { services: { 'gpt-5': ['openai-responses'] } } }
+    return peer
+  }
+
+  for (const [label, contentFrame] of [
+    ['reasoning summary delta', 'event: response.reasoning_summary_text.delta\ndata: {"type":"response.reasoning_summary_text.delta","delta":"thinking"}\n\n'],
+    ['zero-arg function_call', 'event: response.output_item.added\ndata: {"type":"response.output_item.added","item":{"type":"function_call","name":"ping","arguments":""}}\n\n'],
+    ['whitespace text delta', 'event: response.output_text.delta\ndata: {"type":"response.output_text.delta","delta":" "}\n\n'],
+    ['refusal delta', 'event: response.refusal.delta\ndata: {"type":"response.refusal.delta","delta":"Sorry"}\n\n'],
+  ] as const) {
+    const clock = makeTestClock()
+    const cheap = makeResp('a', 1, 2)
+    const pricier = makeResp('b', 1, 2.4)
+    const proxy = makeBuyerProxyWithPeers([cheap, pricier], [cheap, pricier], permissiveRouter(), clock.now, priceAndTrustPreferences)
+    // Seed both cooling so cheap still ranks first by price while we verify mid-stream failure preserves streak=3.
+    seedCoolingPeer(proxy, cheap, clock.now())
+    seedCoolingPeer(proxy, pricier, clock.now())
+    const attempts: string[] = []
+    ;(proxy as any)._node.sendRequestStream = streamingSellers(attempts, () =>
+      'event: response.created\ndata: {"type":"response.created","response":{"status":"in_progress","output":[]}}\n\n'
+      + contentFrame
+      + 'event: response.failed\ndata: {"type":"response.failed","response":{"status":"failed","error":{"code":"server_is_overloaded"}}}\n\n')
+    const res = await invokeProxy(proxy, streamedResponsesRequest())
+    assert.equal(res.statusCode, 200, label)
+    assert.match(res.body, /response\.failed/, `${label}: committed before mid-stream error`)
+    assert.deepEqual(attempts, [cheap.peerId], `${label}: no failover after content committed`)
+    // Mid-stream failure preserves existing streak without escalating past 3.
+    assert.equal(healthOf(proxy, cheap)?.failureStreak, 3, label)
+  }
+})
+
+test('pinned seller, last/single seller, clean response.incomplete, and >256 KiB opening frames commit without failover', async () => {
+  const makeResp = (seed: string, input: number, output: number): PeerInfo => {
+    const peer = makePeer(seed, ['openai'])
+    peer.reputationScore = 80
+    peer.providerPricing = { openai: { defaults: { inputUsdPerMillion: input, outputUsdPerMillion: output }, services: { 'gpt-5': { inputUsdPerMillion: input, outputUsdPerMillion: output } } } }
+    peer.providerServiceApiProtocols = { openai: { services: { 'gpt-5': ['openai-responses'] } } }
+    return peer
+  }
+
+  // Pinned seller streams immediately without failover, still records seller-5xx without clearing cooldown.
+  {
+    const clock = makeTestClock()
+    const cheap = makeResp('a', 1, 2)
+    const pricier = makeResp('b', 1, 2.4)
+    const proxy = makeBuyerProxyWithPeers([cheap, pricier], [cheap, pricier], permissiveRouter(), clock.now, priceAndTrustPreferences)
+    ;(proxy as any)._rememberSuccessfulPeer(pricier.peerId)
+    const attempts: string[] = []
+    ;(proxy as any)._node.sendRequestStream = streamingSellers(attempts, () =>
+      'event: response.created\ndata: {"type":"response.created","response":{"status":"in_progress","output":[]}}\n\n'
+      + 'event: response.failed\ndata: {"type":"response.failed","response":{"status":"failed","error":{"code":"server_is_overloaded"}}}\n\n')
+    const res = await invokeProxy(proxy, streamedResponsesRequest({ 'x-antseed-pin-peer': cheap.peerId }))
+    assert.equal(res.statusCode, 200)
+    assert.match(res.body, /response\.failed/)
+    assert.deepEqual(attempts, [cheap.peerId])
+    assert.equal(healthOf(proxy, cheap)?.lastReason, 'seller-5xx')
+    assert.equal(healthOf(proxy, cheap)?.failureStreak, 1)
+  }
+
+  // Single/last seller streams immediately without holding; keepalive-only EOF still records seller-5xx and never recovers cooldown.
+  {
+    const clock = makeTestClock()
+    const cheap = makeResp('a', 1, 2)
+    const other = makeResp('b', 1, 2.4)
+    const routerResults: boolean[] = []
+    const router = { allowsPeerForPolicy: () => true, onResult: (_p: PeerInfo, r: { success: boolean }) => { routerResults.push(r.success) } }
+    const proxy = makeBuyerProxyWithPeers([cheap], [cheap], router, clock.now, priceAndTrustPreferences)
+    ;(proxy as any)._rememberSuccessfulPeer(other.peerId)
+    seedCoolingPeer(proxy, cheap, clock.now())
+    let headersSentDuringStart = false
+    const res = makeProxyResponse()
+    ;(proxy as any)._node.sendRequestStream = async (_peer: PeerInfo, request: SerializedHttpRequest, callbacks: RequestStreamCallbacks) => {
+      const headers = { 'content-type': 'text/event-stream' }
+      callbacks.onResponseStart?.({ requestId: request.requestId, statusCode: 200, headers, body: new Uint8Array() }, { streaming: true })
+      headersSentDuringStart = res.headersSent
+      const body = Buffer.from(': keepalive\n\n')
+      callbacks.onResponseChunk?.({ requestId: request.requestId, data: body, done: false })
+      callbacks.onResponseChunk?.({ requestId: request.requestId, data: new Uint8Array(), done: true })
+      return { requestId: request.requestId, statusCode: 200, headers, body }
+    }
+    clock.advance(5_000)
+    await (proxy as any)._handleRequest(streamedResponsesRequest(), res)
+    assert.equal(headersSentDuringStart, true, 'single/last seller must stream immediately without holding')
+    assert.deepEqual(routerResults, [false])
+    assert.equal(healthOf(proxy, cheap)?.lastReason, 'seller-5xx')
+    assert.equal(healthOf(proxy, cheap)?.failureStreak, 4, 'keepalive-only EOF on single/last seller escalates streak and never clears cooldown')
+    assert.equal(sellerHealthOf(proxy, cheap, clock.now())?.successes ?? 0, 0)
+  }
+
+  // Clean response.incomplete (max_output_tokens) commits without failover.
+  {
+    const clock = makeTestClock()
+    const cheap = makeResp('a', 1, 2)
+    const pricier = makeResp('b', 1, 2.4)
+    const proxy = makeBuyerProxyWithPeers([cheap, pricier], [cheap, pricier], permissiveRouter(), clock.now, priceAndTrustPreferences)
+    const attempts: string[] = []
+    ;(proxy as any)._node.sendRequestStream = streamingSellers(attempts, () =>
+      'event: response.created\ndata: {"type":"response.created","response":{"status":"in_progress","output":[]}}\n\n'
+      + 'event: response.incomplete\ndata: {"type":"response.incomplete","response":{"status":"incomplete","incomplete_details":{"reason":"max_output_tokens"},"output":[]}}\n\n')
+    const res = await invokeProxy(proxy, streamedResponsesRequest())
+    assert.equal(res.statusCode, 200)
+    assert.match(res.body, /response\.incomplete/)
+    assert.deepEqual(attempts, [cheap.peerId])
+  }
+
+  // Held opening frames > 256 KiB fail open and commit immediately.
+  {
+    const clock = makeTestClock()
+    const cheap = makeResp('a', 1, 2)
+    const pricier = makeResp('b', 1, 2.4)
+    const proxy = makeBuyerProxyWithPeers([cheap, pricier], [cheap, pricier], permissiveRouter(), clock.now, priceAndTrustPreferences)
+    const attempts: string[] = []
+    const hugeComment = `:${' '.repeat(260 * 1024)}\n\n`
+    const failedEvent = 'event: response.failed\ndata: {"type":"response.failed","response":{"status":"failed","error":{"code":"server_is_overloaded"}}}\n\n'
+    ;(proxy as any)._node.sendRequestStream = async (peer: PeerInfo, request: SerializedHttpRequest, callbacks: RequestStreamCallbacks) => {
+      attempts.push(peer.peerId)
+      const headers = { 'content-type': 'text/event-stream' }
+      callbacks.onResponseStart?.({ requestId: request.requestId, statusCode: 200, headers, body: new Uint8Array() }, { streaming: true })
+      callbacks.onResponseChunk?.({ requestId: request.requestId, data: Buffer.from(hugeComment), done: false })
+      callbacks.onResponseChunk?.({ requestId: request.requestId, data: Buffer.from(failedEvent), done: false })
+      callbacks.onResponseChunk?.({ requestId: request.requestId, data: new Uint8Array(), done: true })
+      return { requestId: request.requestId, statusCode: 200, headers, body: Buffer.from(hugeComment + failedEvent) }
+    }
+    const res = await invokeProxy(proxy, streamedResponsesRequest())
+    assert.equal(res.statusCode, 200)
+    assert.match(res.body, /response\.failed/)
+    assert.deepEqual(attempts, [cheap.peerId], 'buffer cap exceeded -> failed open before error arrived')
+  }
+})
+
+test('hold timeouts, total hold budget, failed EOF grace timer, and client disconnects', async (t) => {
+  const makeResp = (seed: string, input: number, output: number): PeerInfo => {
+    const peer = makePeer(seed, ['openai'])
+    peer.reputationScore = 80
+    peer.providerPricing = { openai: { defaults: { inputUsdPerMillion: input, outputUsdPerMillion: output }, services: { 'gpt-5': { inputUsdPerMillion: input, outputUsdPerMillion: output } } } }
+    peer.providerServiceApiProtocols = { openai: { services: { 'gpt-5': ['openai-responses'] } } }
+    return peer
+  }
+
+  // 1. Warm seller silently thinking past 25s holdFlushTimer AND past 30s attemptTimeoutMs -> fails open at 25s, NEVER aborted or penalized
+  {
+    t.mock.timers.enable({ apis: ['setTimeout', 'Date'], now: 1_000_000 })
+    const clock = makeTestClock()
+    const cheap = makeResp('a', 1, 2)
+    const pricier = makeResp('b', 1, 2.4)
+    const proxy = makeBuyerProxyWithPeers([cheap, pricier], [cheap, pricier], permissiveRouter(), clock.now, priceAndTrustPreferences)
+    for (let i = 0; i < 3; i += 1) {
+      ;(proxy as any)._recordSellerSuccess(cheap.peerId, 'gpt-5', { firstTokenMs: 1_000, streamMs: 1_000, outputTokens: 100, streamed: true })
+    }
+    const attempts: string[] = []
+    let releaseContent!: () => void
+    const waitContent = new Promise<void>((resolve) => { releaseContent = resolve })
+    const res = makeProxyResponse()
+    ;(proxy as any)._node.sendRequestStream = async (peer: PeerInfo, request: SerializedHttpRequest, callbacks: RequestStreamCallbacks, options: NodeRequestOptions) => {
+      attempts.push(peer.peerId)
+      const headers = { 'content-type': 'text/event-stream' }
+      callbacks.onResponseStart?.({ requestId: request.requestId, statusCode: 200, headers, body: new Uint8Array() }, { streaming: true })
+      callbacks.onResponseChunk?.({ requestId: request.requestId, data: Buffer.from('event: response.created\ndata: {"type":"response.created","response":{"status":"in_progress","output":[]}}\n\n'), done: false })
+      await waitContent
+      assert.equal(options.signal?.aborted, false, 'warm seller silently reasoning past 30s must NEVER be aborted')
+      const content = Buffer.from(
+        'event: response.output_text.delta\ndata: {"type":"response.output_text.delta","delta":"warm slow reasoning answer"}\n\n'
+        + 'event: response.completed\ndata: {"type":"response.completed","response":{"status":"completed","output":[{"type":"message","content":[{"type":"output_text","text":"warm slow reasoning answer"}]}]}}\n\n',
+      )
+      callbacks.onResponseChunk?.({ requestId: request.requestId, data: content, done: false })
+      callbacks.onResponseChunk?.({ requestId: request.requestId, data: new Uint8Array(), done: true })
+      return { requestId: request.requestId, statusCode: 200, headers, body: content }
+    }
+
+    const pending = (proxy as any)._handleRequest(streamedResponsesRequest(), res)
+    for (let i = 0; i < 5; i += 1) await new Promise((r) => setImmediate(r))
+    assert.equal(res.headersSent, false, 'held before 25s')
+    t.mock.timers.tick(25_000)
+    for (let i = 0; i < 5; i += 1) await new Promise((r) => setImmediate(r))
+    assert.equal(res.headersSent, true, 'flushed open at 25s')
+    // Advance another 15s (past warm seller's 30s 4*firstTokenMs) to prove deadline stayed stopped!
+    t.mock.timers.tick(15_000)
+    for (let i = 0; i < 5; i += 1) await new Promise((r) => setImmediate(r))
+    releaseContent()
+    await pending
+    assert.equal(res.statusCode, 200)
+    assert.match(res.body, /warm slow reasoning answer/)
+    assert.deepEqual(attempts, [cheap.peerId])
+    assert.equal(sellerHealthOf(proxy, cheap, clock.now()).failures, 0)
+    t.mock.timers.reset()
+  }
+
+  // 2. Per-request 30s total hold budget across 3 sellers: Seller 1 holds 18s then fails, Seller 2 holds 11s then fails and takes 1.5s to EOF (total 30.5s >= 30s), Seller 3 streams immediately (0 budget left)
+  {
+    t.mock.timers.enable({ apis: ['setTimeout', 'Date'], now: 2_000_000 })
+    const clock = makeTestClock()
+    const s1 = makeResp('a', 1, 2)
+    const s2 = makeResp('b', 1, 2.2)
+    const s3 = makeResp('c', 1, 2.4)
+    const proxy = makeBuyerProxyWithPeers([s1, s2, s3], [s1, s2, s3], permissiveRouter(), clock.now, priceAndTrustPreferences)
+    const attempts: string[] = []
+    let s3HeadersSentOnStart = false
+    const res = makeProxyResponse()
+    ;(proxy as any)._node.sendRequestStream = async (peer: PeerInfo, request: SerializedHttpRequest, callbacks: RequestStreamCallbacks) => {
+      attempts.push(peer.peerId)
+      const headers = { 'content-type': 'text/event-stream' }
+      callbacks.onResponseStart?.({ requestId: request.requestId, statusCode: 200, headers, body: new Uint8Array() }, { streaming: true })
+      if (peer.peerId === s1.peerId || peer.peerId === s2.peerId) {
+        const delayMs = peer.peerId === s1.peerId ? 18_000 : 11_000
+        callbacks.onResponseChunk?.({ requestId: request.requestId, data: Buffer.from('event: response.created\ndata: {"type":"response.created","response":{"status":"in_progress","output":[]}}\n\n'), done: false })
+        await new Promise((resolve) => setTimeout(resolve, delayMs))
+        const err = Buffer.from('event: response.failed\ndata: {"type":"response.failed","response":{"status":"failed","error":{"code":"server_is_overloaded"}}}\n\n')
+        callbacks.onResponseChunk?.({ requestId: request.requestId, data: err, done: false })
+        if (peer.peerId === s2.peerId) {
+          await new Promise((resolve) => setTimeout(resolve, 1_500))
+        }
+        callbacks.onResponseChunk?.({ requestId: request.requestId, data: new Uint8Array(), done: true })
+        return { requestId: request.requestId, statusCode: 200, headers, body: err }
+      }
+      s3HeadersSentOnStart = res.headersSent
+      const ok = Buffer.from('event: response.output_text.delta\ndata: {"type":"response.output_text.delta","delta":"budget ok"}\n\nevent: response.completed\ndata: {"type":"response.completed","response":{"status":"completed","output":[{"type":"message","content":[{"type":"output_text","text":"budget ok"}]}]}}\n\n')
+      callbacks.onResponseChunk?.({ requestId: request.requestId, data: ok, done: false })
+      callbacks.onResponseChunk?.({ requestId: request.requestId, data: new Uint8Array(), done: true })
+      return { requestId: request.requestId, statusCode: 200, headers, body: ok }
+    }
+    const pending = (proxy as any)._handleRequest(streamedResponsesRequest(), res)
+    for (let i = 0; i < 5; i += 1) await new Promise((r) => setImmediate(r))
+    t.mock.timers.tick(18_000)
+    for (let i = 0; i < 10; i += 1) await new Promise((r) => setImmediate(r))
+    t.mock.timers.tick(11_000)
+    for (let i = 0; i < 10; i += 1) await new Promise((r) => setImmediate(r))
+    t.mock.timers.tick(1_500)
+    for (let i = 0; i < 10; i += 1) await new Promise((r) => setImmediate(r))
+    await pending
+    assert.equal(res.statusCode, 200)
+    assert.match(res.body, /budget ok/)
+    assert.deepEqual(attempts, [s1.peerId, s2.peerId, s3.peerId])
+    assert.equal(s3HeadersSentOnStart, true, 'Seller 3 streams immediately once 30s hold budget is exhausted')
+    t.mock.timers.reset()
+  }
+
+  // 3. Seller emits response.failed and stalls before EOF -> aborts at 2s grace timer with non-AbortError, records seller-5xx + weight 1 (not timedOut 0.5), fails over
+  {
+    t.mock.timers.enable({ apis: ['setTimeout', 'Date'], now: 3_000_000 })
+    const clock = makeTestClock()
+    const cheap = makeResp('a', 1, 2)
+    const pricier = makeResp('b', 1, 2.4)
+    const proxy = makeBuyerProxyWithPeers([cheap, pricier], [cheap, pricier], permissiveRouter(), clock.now, priceAndTrustPreferences)
+    ;(proxy as any)._rememberSuccessfulPeer(pricier.peerId)
+    const attempts: string[] = []
+    let stallAbortReason: unknown
+    ;(proxy as any)._node.sendRequestStream = async (peer: PeerInfo, request: SerializedHttpRequest, callbacks: RequestStreamCallbacks, options: NodeRequestOptions) => {
+      attempts.push(peer.peerId)
+      const headers = { 'content-type': 'text/event-stream' }
+      callbacks.onResponseStart?.({ requestId: request.requestId, statusCode: 200, headers, body: new Uint8Array() }, { streaming: true })
+      if (peer.peerId === cheap.peerId) {
+        callbacks.onResponseChunk?.({
+          requestId: request.requestId,
+          data: Buffer.from(
+            'event: response.created\ndata: {"type":"response.created","response":{"status":"in_progress","output":[]}}\n\n'
+            + 'event: response.failed\ndata: {"type":"response.failed","response":{"status":"failed","error":{"code":"server_is_overloaded"}}}\n\n',
+          ),
+          done: false,
+        })
+        await new Promise<void>((_resolve, reject) => {
+          options.signal?.addEventListener('abort', () => {
+            stallAbortReason = options.signal?.reason
+            reject(options.signal?.reason ?? new Error('aborted'))
+          }, { once: true })
+        })
+      }
+      const ok = Buffer.from(
+        'event: response.created\ndata: {"type":"response.created","response":{"status":"in_progress","output":[]}}\n\n'
+        + 'event: response.output_text.delta\ndata: {"type":"response.output_text.delta","delta":"grace fail fallback"}\n\n'
+        + 'event: response.completed\ndata: {"type":"response.completed","response":{"status":"completed","output":[{"type":"message","content":[{"type":"output_text","text":"grace fail fallback"}]}]}}\n\n',
+      )
+      callbacks.onResponseChunk?.({ requestId: request.requestId, data: ok, done: false })
+      callbacks.onResponseChunk?.({ requestId: request.requestId, data: new Uint8Array(), done: true })
+      return { requestId: request.requestId, statusCode: 200, headers, body: ok }
+    }
+
+    let done = false
+    const pending = invokeProxy(proxy, streamedResponsesRequest()).finally(() => { done = true })
+    for (let i = 0; i < 5; i += 1) await new Promise((r) => setImmediate(r))
+    t.mock.timers.tick(2_000)
+    for (let i = 0; i < 10 && !done; i += 1) await new Promise((r) => setImmediate(r))
+    const res = await pending
+    assert.equal(res.statusCode, 200)
+    assert.match(res.body, /grace fail fallback/)
+    assert.doesNotMatch(res.body, /response\.failed/)
+    assert.deepEqual(attempts, [cheap.peerId, pricier.peerId])
+    assert.ok(stallAbortReason instanceof Error && stallAbortReason.name !== 'AbortError')
+    assert.equal(healthOf(proxy, cheap)?.lastReason, 'seller-5xx', 'stalled after response.failed counts as seller-5xx')
+    assert.equal(sellerHealthOf(proxy, cheap, clock.now()).failures, 1, 'weight 1 (not timedOut 0.5)')
+    t.mock.timers.reset()
+  }
+
+  // 4. Client disconnects while held OR after failed state (before EOF) -> aborts upstream, returns 499, zero seller penalty, no retry
+  for (const [label, frame] of [
+    ['while holding', 'event: response.created\ndata: {"type":"response.created","response":{"status":"in_progress","output":[]}}\n\n'],
+    ['after response.failed before EOF', 'event: response.created\ndata: {"type":"response.created","response":{"status":"in_progress","output":[]}}\n\nevent: response.failed\ndata: {"type":"response.failed","response":{"status":"failed","error":{"code":"server_is_overloaded"}}}\n\n'],
+  ] as const) {
+    const clock = makeTestClock()
+    const cheap = makeResp('a', 1, 2)
+    const pricier = makeResp('b', 1, 2.4)
+    const proxy = makeBuyerProxyWithPeers([cheap, pricier], [cheap, pricier], permissiveRouter(), clock.now, priceAndTrustPreferences)
+    const attempts: string[] = []
+    const emitter = new EventEmitter()
+    const res = Object.assign(makeProxyResponse(), {
+      once: emitter.once.bind(emitter),
+      on: emitter.on.bind(emitter),
+    })
+    ;(proxy as any)._node.sendRequestStream = async (peer: PeerInfo, request: SerializedHttpRequest, callbacks: RequestStreamCallbacks, options: NodeRequestOptions) => {
+      attempts.push(peer.peerId)
+      const headers = { 'content-type': 'text/event-stream' }
+      callbacks.onResponseStart?.({ requestId: request.requestId, statusCode: 200, headers, body: new Uint8Array() }, { streaming: true })
+      callbacks.onResponseChunk?.({ requestId: request.requestId, data: Buffer.from(frame), done: false })
+      emitter.emit('close')
+      assert.equal(options.signal?.aborted, true, label)
+      throw new Error('Request aborted')
+    }
+    await (proxy as any)._handleRequest(streamedResponsesRequest(), res)
+    assert.equal(res.statusCode, 499, label)
+    assert.deepEqual(attempts, [cheap.peerId], label)
+    assert.equal(sellerHealthOf(proxy, cheap, clock.now())?.failures ?? 0, 0, label)
+    assert.equal(healthOf(proxy, cheap), undefined, label)
+  }
+})
+
+test('regression: unclosed SSE content, line-delimited content->error, request-caused in-stream errors (3 sellers), non-empty start body, and router usage skipping', async () => {
+  const makeResp = (seed: string, input: number, output: number): PeerInfo => {
+    const peer = makePeer(seed, ['openai'])
+    peer.reputationScore = 80
+    peer.providerPricing = { openai: { defaults: { inputUsdPerMillion: input, outputUsdPerMillion: output }, services: { 'gpt-5': { inputUsdPerMillion: input, outputUsdPerMillion: output } } } }
+    peer.providerServiceApiProtocols = { openai: { services: { 'gpt-5': ['openai-responses'] } } }
+    return peer
+  }
+
+  // 1. Unclosed trailing SSE content event (no trailing blank line) commits cleanly with NO false failover
+  {
+    const clock = makeTestClock()
+    const { cheap, pricier } = makeModelSellers()
+    const proxy = makeBuyerProxyWithPeers([cheap, pricier], [cheap, pricier], permissiveRouter(), clock.now, priceAndTrustPreferences)
+    const attempts: string[] = []
+    ;(proxy as any)._node.sendRequestStream = streamingSellers(attempts, () =>
+      'data: {"choices":[{"index":0,"delta":{"content":"unclosed hi"},"finish_reason":"stop"}]}\n')
+    const res = await invokeProxy(proxy, makeProxyRequest({
+      path: '/v1/chat/completions',
+      headers: { accept: 'text/event-stream' },
+      body: { model: 'gpt-5', stream: true, messages: [{ role: 'user', content: 'hi' }] },
+    }))
+    assert.equal(res.statusCode, 200)
+    assert.match(res.body, /unclosed hi/)
+    assert.deepEqual(attempts, [cheap.peerId], 'unclosed content must commit, never falsely fail over')
+  }
+
+  // 1b. Closed opening event followed by trailing content JSON at EOF with NO trailing newline/blank line must commit Seller 1 (no failover / no double payment)
+  {
+    const clock = makeTestClock()
+    const makeAnthropic = (seed: string, input: number, output: number): PeerInfo => {
+      const peer = makePeer(seed, ['anthropic'])
+      peer.reputationScore = 80
+      peer.providerPricing = { anthropic: { defaults: { inputUsdPerMillion: input, outputUsdPerMillion: output }, services: { 'claude-test': { inputUsdPerMillion: input, outputUsdPerMillion: output } } } }
+      peer.providerServiceApiProtocols = { anthropic: { services: { 'claude-test': ['anthropic-messages'] } } }
+      return peer
+    }
+    const s1 = makeAnthropic('a', 1, 2)
+    const s2 = makeAnthropic('b', 1, 2.4)
+    const proxy = makeBuyerProxyWithPeers([s1, s2], [s1, s2], permissiveRouter(), clock.now, priceAndTrustPreferences)
+    const attempts: string[] = []
+    ;(proxy as any)._node.sendRequestStream = streamingSellers(attempts, (peer) => (
+      peer.peerId === s1.peerId
+        ? 'event: message_start\ndata: {"type":"message_start","message":{"id":"msg_1","type":"message","role":"assistant","content":[]}}\n\n'
+          + 'event: content_block_delta\ndata: {"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"Hello"}}'
+        : 'event: message_start\ndata: {"type":"message_start","message":{"id":"msg_2","type":"message","role":"assistant","content":[]}}\n\n'
+          + 'event: content_block_delta\ndata: {"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"from seller 2"}}\n\n'
+          + 'event: message_stop\ndata: {"type":"message_stop"}\n\n'
+    ))
+    const res = await invokeProxy(proxy, makeProxyRequest({
+      path: '/v1/messages',
+      headers: { accept: 'text/event-stream' },
+      body: { model: 'claude-test', stream: true, messages: [{ role: 'user', content: 'hi' }] },
+    }))
+    assert.equal(res.statusCode, 200)
+    assert.match(res.body, /Hello/)
+    assert.doesNotMatch(res.body, /from seller 2/)
+    assert.deepEqual(attempts, [s1.peerId], 'trailing content JSON discovered at EOF must commit Seller 1 without failover')
+  }
+
+  // 2. Auto-routed line-delimited SSE with content followed by error commits (mid-stream failure, no pre-content failover)
+  {
+    const clock = makeTestClock()
+    const { cheap, pricier } = makeModelSellers()
+    const proxy = makeBuyerProxyWithPeers([cheap, pricier], [cheap, pricier], permissiveRouter(), clock.now, priceAndTrustPreferences)
+    const attempts: string[] = []
+    ;(proxy as any)._node.sendRequestStream = streamingSellers(attempts, () =>
+      'data: {"choices":[{"index":0,"delta":{"content":"hi"},"finish_reason":null}]}\n'
+      + 'data: {"error":{"message":"upstream dropped"}}\n\n')
+    const res = await invokeProxy(proxy, makeProxyRequest({
+      path: '/v1/chat/completions',
+      headers: { accept: 'text/event-stream' },
+      body: { model: 'gpt-5', stream: true, messages: [{ role: 'user', content: 'hi' }] },
+    }))
+    assert.equal(res.statusCode, 200)
+    assert.match(res.body, /"content":"hi"/)
+    assert.deepEqual(attempts, [cheap.peerId], 'content before error must not trigger pre-content failover')
+  }
+
+  // 3. Request-caused in-stream error (context_length_exceeded) with 3 sellers uses 1-extra-seller comparison, skips Seller 3, applies zero seller-5xx/health penalties, and emits neutral router feedback
+  {
+    const clock = makeTestClock()
+    const s1 = makeResp('a', 1, 2)
+    const s2 = makeResp('b', 1, 2.2)
+    const s3 = makeResp('c', 1, 2.4)
+    const routerResults: Array<{ peerId: string; success: boolean }> = []
+    const trackingRouter = {
+      ...permissiveRouter(),
+      onResult: (peer: PeerInfo, result: { success: boolean }) => { routerResults.push({ peerId: peer.peerId, success: result.success }) },
+    }
+    const proxy = makeBuyerProxyWithPeers([s1, s2, s3], [s1, s2, s3], trackingRouter as any, clock.now, priceAndTrustPreferences)
+    ;(proxy as any)._rememberSuccessfulPeer(s3.peerId)
+    const attempts: string[] = []
+    ;(proxy as any)._node.sendRequestStream = streamingSellers(attempts, () =>
+      'event: response.created\ndata: {"type":"response.created","response":{"status":"in_progress","output":[]}}\n\n'
+      + 'event: response.failed\ndata: {"type":"response.failed","response":{"status":"failed","error":{"code":"context_length_exceeded","message":"Prompt exceeds context window"}}}\n\n')
+    const res = await invokeProxy(proxy, streamedResponsesRequest())
+    assert.equal(res.statusCode, 200)
+    assert.match(res.body, /context_length_exceeded/)
+    assert.deepEqual(attempts, [s1.peerId, s2.peerId], 'only 2 sellers tried (1-extra-seller comparison); Seller 3 untouched')
+    assert.equal(sellerHealthOf(proxy, s1, clock.now())?.failures ?? 0, 0, 'request-caused error does not penalize Seller 1 when Seller 2 also fails')
+    assert.equal(sellerHealthOf(proxy, s2, clock.now())?.failures ?? 0, 0, 'request-caused error does not penalize comparison Seller 2 either')
+    assert.equal(healthOf(proxy, s1)?.failureStreak ?? 0, 0, 'no seller-5xx cooldown escalation for request-caused error')
+    assert.equal(healthOf(proxy, s2)?.failureStreak ?? 0, 0)
+    assert.deepEqual(routerResults, [], 'request-caused in-stream error must not emit negative router.onResult feedback')
+  }
+
+  // 3b. Request-caused in-stream error split across 2 chunks on Seller 2 (!extraAttempt): event: response.failed\n in chunk 1, data: {...context_length_exceeded...}\n\n in chunk 2 must flush full non-empty error payload
+  {
+    const clock = makeTestClock()
+    const s1 = makeResp('a', 1, 2)
+    const s2 = makeResp('b', 1, 2.2)
+    const s3 = makeResp('c', 1, 2.4)
+    const proxy = makeBuyerProxyWithPeers([s1, s2, s3], [s1, s2, s3], permissiveRouter(), clock.now, priceAndTrustPreferences)
+    const attempts: string[] = []
+    ;(proxy as any)._node.sendRequestStream = async (peer: PeerInfo, request: SerializedHttpRequest, callbacks: RequestStreamCallbacks) => {
+      attempts.push(peer.peerId)
+      const headers = { 'content-type': 'text/event-stream' }
+      callbacks.onResponseStart?.({ requestId: request.requestId, statusCode: 200, headers, body: new Uint8Array() }, { streaming: true })
+      const c1 = Buffer.from('event: response.created\ndata: {"type":"response.created","response":{"status":"in_progress","output":[]}}\n\nevent: response.failed\n')
+      const c2 = Buffer.from('data: {"type":"response.failed","response":{"status":"failed","error":{"code":"context_length_exceeded","message":"Prompt exceeds context window"}}}\n\n')
+      callbacks.onResponseChunk?.({ requestId: request.requestId, data: c1, done: false })
+      callbacks.onResponseChunk?.({ requestId: request.requestId, data: c2, done: false })
+      callbacks.onResponseChunk?.({ requestId: request.requestId, data: new Uint8Array(), done: true })
+      return { requestId: request.requestId, statusCode: 200, headers, body: Buffer.concat([c1, c2]) }
+    }
+    const res = await invokeProxy(proxy, streamedResponsesRequest())
+    assert.equal(res.statusCode, 200)
+    assert.match(res.body, /response\.created/, 'held opening frame preserved across split error chunks')
+    assert.match(res.body, /context_length_exceeded/, 'split chunk 2 error payload must reach client, never an empty 200 body')
+    assert.match(res.body, /Prompt exceeds context window/)
+    assert.deepEqual(attempts, [s1.peerId, s2.peerId])
+    assert.equal(sellerHealthOf(proxy, s1, clock.now())?.failures ?? 0, 0)
+    assert.equal(sellerHealthOf(proxy, s2, clock.now())?.failures ?? 0, 0)
+  }
+
+  // 3d. Split error header + >256 KiB error payload on Seller 2 (!extraAttempt) commits full prefix + oversized payload without silent truncation
+  {
+    const clock = makeTestClock()
+    const s1 = makeResp('a', 1, 2)
+    const s2 = makeResp('b', 1, 2.2)
+    const s3 = makeResp('c', 1, 2.4)
+    const proxy = makeBuyerProxyWithPeers([s1, s2, s3], [s1, s2, s3], permissiveRouter(), clock.now, priceAndTrustPreferences)
+    const bigDetail = 'X'.repeat(300 * 1024)
+    const attempts: string[] = []
+    ;(proxy as any)._node.sendRequestStream = async (peer: PeerInfo, request: SerializedHttpRequest, callbacks: RequestStreamCallbacks) => {
+      attempts.push(peer.peerId)
+      const headers = { 'content-type': 'text/event-stream' }
+      callbacks.onResponseStart?.({ requestId: request.requestId, statusCode: 200, headers, body: new Uint8Array() }, { streaming: true })
+      if (peer.peerId === s1.peerId) {
+        const body = Buffer.from(
+          'event: response.created\ndata: {"type":"response.created","response":{"status":"in_progress","output":[]}}\n\n'
+          + 'event: response.failed\ndata: {"type":"response.failed","response":{"status":"failed","error":{"code":"context_length_exceeded","message":"too long"}}}\n\n',
+        )
+        callbacks.onResponseChunk?.({ requestId: request.requestId, data: body, done: false })
+        callbacks.onResponseChunk?.({ requestId: request.requestId, data: new Uint8Array(), done: true })
+        return { requestId: request.requestId, statusCode: 200, headers, body }
+      }
+      const c1 = Buffer.from('event: response.created\ndata: {"type":"response.created","response":{"status":"in_progress","output":[]}}\n\nevent: response.failed\n')
+      const c2 = Buffer.from(`data: {"type":"response.failed","response":{"status":"failed","error":{"code":"context_length_exceeded","message":"${bigDetail}"}}}\n\n`)
+      callbacks.onResponseChunk?.({ requestId: request.requestId, data: c1, done: false })
+      callbacks.onResponseChunk?.({ requestId: request.requestId, data: c2, done: false })
+      callbacks.onResponseChunk?.({ requestId: request.requestId, data: new Uint8Array(), done: true })
+      return { requestId: request.requestId, statusCode: 200, headers, body: Buffer.concat([c1, c2]) }
+    }
+    const res = await invokeProxy(proxy, streamedResponsesRequest())
+    assert.equal(res.statusCode, 200)
+    assert.match(res.body, /response\.created/, 'buffered opening prefix preserved at 256 KiB cap')
+    assert.match(res.body, /context_length_exceeded/)
+    assert.ok(res.body.includes(bigDetail), 'oversized >256 KiB split error payload must not be silently truncated')
+    assert.deepEqual(attempts, [s1.peerId, s2.peerId])
+  }
+
+  // 3e. Empty 2xx stream with omitted content-type fails over to healthy Seller 2 (paired with buyer/seller isStreaming:true)
+  {
+    const clock = makeTestClock()
+    const s1 = makeResp('a', 1, 2)
+    const s2 = makeResp('b', 1, 2.4)
+    const proxy = makeBuyerProxyWithPeers([s1, s2], [s1, s2], permissiveRouter(), clock.now, priceAndTrustPreferences)
+    const attempts: string[] = []
+    ;(proxy as any)._node.sendRequestStream = async (peer: PeerInfo, request: SerializedHttpRequest, callbacks: RequestStreamCallbacks) => {
+      attempts.push(peer.peerId)
+      if (peer.peerId === s1.peerId) {
+        callbacks.onResponseStart?.({ requestId: request.requestId, statusCode: 200, headers: {}, body: new Uint8Array() }, { streaming: true })
+        callbacks.onResponseChunk?.({ requestId: request.requestId, data: new Uint8Array(), done: true })
+        return { requestId: request.requestId, statusCode: 200, headers: {}, body: new Uint8Array() }
+      }
+      const headers = { 'content-type': 'text/event-stream' }
+      const ok = Buffer.from(
+        'event: response.output_text.delta\ndata: {"type":"response.output_text.delta","delta":"empty failover ok"}\n\n'
+        + 'event: response.completed\ndata: {"type":"response.completed","response":{"status":"completed","output":[{"type":"message","content":[{"type":"output_text","text":"empty failover ok"}]}]}}\n\n',
+      )
+      callbacks.onResponseStart?.({ requestId: request.requestId, statusCode: 200, headers, body: new Uint8Array() }, { streaming: true })
+      callbacks.onResponseChunk?.({ requestId: request.requestId, data: ok, done: false })
+      callbacks.onResponseChunk?.({ requestId: request.requestId, data: new Uint8Array(), done: true })
+      return { requestId: request.requestId, statusCode: 200, headers, body: ok }
+    }
+    const res = await invokeProxy(proxy, streamedResponsesRequest())
+    assert.equal(res.statusCode, 200)
+    assert.match(res.body, /empty failover ok/)
+    assert.deepEqual(attempts, [s1.peerId, s2.peerId])
+  }
+
+  // 3f. Line-delimited [DONE] -> error commits Seller 1 (matches billing inspector); error -> [DONE] fails over to Seller 2
+  {
+    const clock = makeTestClock()
+    const { cheap, pricier } = makeModelSellers()
+    const proxy = makeBuyerProxyWithPeers([cheap, pricier], [cheap, pricier], permissiveRouter(), clock.now, priceAndTrustPreferences)
+    const attempts: string[] = []
+    ;(proxy as any)._node.sendRequestStream = streamingSellers(attempts, (peer) => (
+      peer.peerId === cheap.peerId
+        ? 'data: {"choices":[{"index":0,"delta":{"role":"assistant"},"finish_reason":null}]}\n\n'
+          + 'data: [DONE]\ndata: {"error":{"message":"late error"}}\n\n'
+        : 'data: {"choices":[{"index":0,"delta":{"content":"fallback"},"finish_reason":"stop"}]}\n\ndata: [DONE]\n\n'
+    ))
+    const res = await invokeProxy(proxy, makeProxyRequest({
+      path: '/v1/chat/completions',
+      headers: { accept: 'text/event-stream' },
+      body: { model: 'gpt-5', stream: true, messages: [{ role: 'user', content: 'hi' }] },
+    }))
+    assert.equal(res.statusCode, 200)
+    assert.deepEqual(attempts, [cheap.peerId], 'closed [DONE] before error must commit Seller 1 (no double-billed retry)')
+
+    const proxy2 = makeBuyerProxyWithPeers([cheap, pricier], [cheap, pricier], permissiveRouter(), clock.now, priceAndTrustPreferences)
+    const attempts2: string[] = []
+    ;(proxy2 as any)._node.sendRequestStream = streamingSellers(attempts2, (peer) => (
+      peer.peerId === cheap.peerId
+        ? 'data: {"choices":[{"index":0,"delta":{"role":"assistant"},"finish_reason":null}]}\n\n'
+          + 'data: {"error":{"message":"early error"}}\ndata: [DONE]\n\n'
+        : 'data: {"choices":[{"index":0,"delta":{"content":"fallback ok"},"finish_reason":"stop"}]}\n\ndata: [DONE]\n\n'
+    ))
+    const res2 = await invokeProxy(proxy2, makeProxyRequest({
+      path: '/v1/chat/completions',
+      headers: { accept: 'text/event-stream' },
+      body: { model: 'gpt-5', stream: true, messages: [{ role: 'user', content: 'hi' }] },
+    }))
+    assert.equal(res2.statusCode, 200)
+    assert.match(res2.body, /fallback ok/)
+    assert.deepEqual(attempts2, [cheap.peerId, pricier.peerId], 'error before [DONE] must fail over to Seller 2')
+
+    const proxy3 = makeBuyerProxyWithPeers([cheap, pricier], [cheap, pricier], permissiveRouter(), clock.now, priceAndTrustPreferences)
+    const attempts3: string[] = []
+    ;(proxy3 as any)._node.sendRequestStream = streamingSellers(attempts3, (peer) => (
+      peer.peerId === cheap.peerId
+        ? 'data: {"choices":[{"index":0,"delta":{"role":"assistant"},"finish_reason":null}]}\ndata: [DONE]\ndata: {"error":{"message":"late error"}}\n\n'
+        : 'data: {"choices":[{"index":0,"delta":{"content":"fallback"},"finish_reason":"stop"}]}\n\ndata: [DONE]\n\n'
+    ))
+    const res3 = await invokeProxy(proxy3, makeProxyRequest({
+      path: '/v1/chat/completions',
+      headers: { accept: 'text/event-stream' },
+      body: { model: 'gpt-5', stream: true, messages: [{ role: 'user', content: 'hi' }] },
+    }))
+    assert.equal(res3.statusCode, 200)
+    assert.deepEqual(attempts3, [cheap.peerId], '3-line closed opening -> [DONE] -> error must commit Seller 1 without failover')
+  }
+
+  // 3g. Opening -> error -> late content -> EOF on Seller 1 fails over cleanly to Seller 2 (never commits an empty 200 after dropping held chunks)
+  {
+    const clock = makeTestClock()
+    const s1 = makeResp('a', 1, 2)
+    const s2 = makeResp('b', 1, 2.4)
+    const proxy = makeBuyerProxyWithPeers([s1, s2], [s1, s2], permissiveRouter(), clock.now, priceAndTrustPreferences)
+    const attempts: string[] = []
+    ;(proxy as any)._node.sendRequestStream = async (peer: PeerInfo, request: SerializedHttpRequest, callbacks: RequestStreamCallbacks) => {
+      attempts.push(peer.peerId)
+      const headers = { 'content-type': 'text/event-stream' }
+      callbacks.onResponseStart?.({ requestId: request.requestId, statusCode: 200, headers, body: new Uint8Array() }, { streaming: true })
+      if (peer.peerId === s1.peerId) {
+        const c1 = Buffer.from(
+          'event: response.created\ndata: {"type":"response.created","response":{"status":"in_progress","output":[]}}\n\n'
+          + 'event: response.failed\ndata: {"type":"response.failed","response":{"status":"failed","error":{"code":"server_is_overloaded"}}}\n\n',
+        )
+        const c2 = Buffer.from('event: response.output_text.delta\ndata: {"type":"response.output_text.delta","delta":"stray late content"}\n\n')
+        callbacks.onResponseChunk?.({ requestId: request.requestId, data: c1, done: false })
+        callbacks.onResponseChunk?.({ requestId: request.requestId, data: c2, done: false })
+        callbacks.onResponseChunk?.({ requestId: request.requestId, data: new Uint8Array(), done: true })
+        return { requestId: request.requestId, statusCode: 200, headers, body: Buffer.concat([c1, c2]) }
+      }
+      const ok = Buffer.from(
+        'event: response.output_text.delta\ndata: {"type":"response.output_text.delta","delta":"clean failover after error-then-content"}\n\n'
+        + 'event: response.completed\ndata: {"type":"response.completed","response":{"status":"completed","output":[{"type":"message","content":[{"type":"output_text","text":"clean failover after error-then-content"}]}]}}\n\n',
+      )
+      callbacks.onResponseChunk?.({ requestId: request.requestId, data: ok, done: false })
+      callbacks.onResponseChunk?.({ requestId: request.requestId, data: new Uint8Array(), done: true })
+      return { requestId: request.requestId, statusCode: 200, headers, body: ok }
+    }
+    const res = await invokeProxy(proxy, streamedResponsesRequest())
+    assert.equal(res.statusCode, 200)
+    assert.match(res.body, /clean failover after error-then-content/)
+    assert.doesNotMatch(res.body, /stray late content/)
+    assert.deepEqual(attempts, [s1.peerId, s2.peerId])
+  }
+
+  // 3c. Synthesized Anthropic-shaped 400 error body when a request-caused pre-content failure is the final returned result
+  {
+    const clock = makeTestClock()
+    const makeAnthropic = (seed: string, input: number, output: number): PeerInfo => {
+      const peer = makePeer(seed, ['anthropic'])
+      peer.reputationScore = 80
+      peer.providerPricing = { anthropic: { defaults: { inputUsdPerMillion: input, outputUsdPerMillion: output }, services: { 'claude-test': { inputUsdPerMillion: input, outputUsdPerMillion: output } } } }
+      peer.providerServiceApiProtocols = { anthropic: { services: { 'claude-test': ['anthropic-messages'] } } }
+      return peer
+    }
+    const s1 = makeAnthropic('a', 1, 2)
+    const s2 = makeAnthropic('b', 1, 2.2)
+    const proxy = makeBuyerProxyWithPeers([s1, s2], [s1, s2], permissiveRouter(), clock.now, priceAndTrustPreferences)
+    ;(proxy as any)._verifier = { verify: async () => ({ ok: true }) }
+    ;(proxy as any)._verifyPeer = async (peer: PeerInfo) => (
+      peer.peerId === s1.peerId ? { ok: true } : { ok: false, reason: 'unavailable' }
+    )
+    const attempts: string[] = []
+    ;(proxy as any)._node.sendRequestStream = streamingSellers(attempts, () =>
+      'event: message_start\ndata: {"type":"message_start","message":{"id":"msg_1","type":"message","role":"assistant","content":[]}}\n\n'
+      + 'event: error\ndata: {"type":"error","error":{"type":"invalid_request_error","message":"Prompt exceeds limit"}}\n\n')
+    const res = await invokeProxy(proxy, makeProxyRequest({
+      path: '/v1/messages',
+      headers: { accept: 'text/event-stream' },
+      body: { model: 'claude-test', stream: true, messages: [{ role: 'user', content: 'hi' }] },
+    }))
+    assert.equal(res.statusCode, 400)
+    assert.deepEqual(JSON.parse(res.body), {
+      type: 'error',
+      error: { type: 'invalid_request_error', message: 'Prompt exceeds limit' },
+    })
+    assert.deepEqual(attempts, [s1.peerId])
+  }
+
+  // 4. Non-empty start-frame body: opening in startResponse.body + response.failed in chunk -> failover; content in startResponse.body -> commits immediately
+  {
+    const clock = makeTestClock()
+    const cheap = makeResp('a', 1, 2)
+    const pricier = makeResp('b', 1, 2.4)
+    const proxy = makeBuyerProxyWithPeers([cheap, pricier], [cheap, pricier], permissiveRouter(), clock.now, priceAndTrustPreferences)
+    const attempts: string[] = []
+    ;(proxy as any)._node.sendRequestStream = async (peer: PeerInfo, request: SerializedHttpRequest, callbacks: RequestStreamCallbacks) => {
+      attempts.push(peer.peerId)
+      const headers = { 'content-type': 'text/event-stream' }
+      if (peer.peerId === cheap.peerId) {
+        const startBody = Buffer.from('event: response.created\ndata: {"type":"response.created","response":{"status":"in_progress","output":[]}}\n\n')
+        const failBody = Buffer.from('event: response.failed\ndata: {"type":"response.failed","response":{"status":"failed","error":{"code":"server_is_overloaded"}}}\n\n')
+        callbacks.onResponseStart?.({ requestId: request.requestId, statusCode: 200, headers, body: startBody }, { streaming: true })
+        callbacks.onResponseChunk?.({ requestId: request.requestId, data: failBody, done: false })
+        callbacks.onResponseChunk?.({ requestId: request.requestId, data: new Uint8Array(), done: true })
+        return { requestId: request.requestId, statusCode: 200, headers, body: failBody }
+      }
+      const startContent = Buffer.from('event: response.output_text.delta\ndata: {"type":"response.output_text.delta","delta":"in start frame"}\n\n')
+      const endBody = Buffer.from('event: response.completed\ndata: {"type":"response.completed","response":{"status":"completed","output":[{"type":"message","content":[{"type":"output_text","text":"in start frame"}]}]}}\n\n')
+      callbacks.onResponseStart?.({ requestId: request.requestId, statusCode: 200, headers, body: startContent }, { streaming: true })
+      callbacks.onResponseChunk?.({ requestId: request.requestId, data: endBody, done: false })
+      callbacks.onResponseChunk?.({ requestId: request.requestId, data: new Uint8Array(), done: true })
+      return { requestId: request.requestId, statusCode: 200, headers, body: endBody }
+    }
+    const res = await invokeProxy(proxy, streamedResponsesRequest())
+    assert.equal(res.statusCode, 200)
+    assert.match(res.body, /in start frame/)
+    assert.doesNotMatch(res.body, /response\.failed/)
+    assert.deepEqual(attempts, [cheap.peerId, pricier.peerId])
+  }
 })

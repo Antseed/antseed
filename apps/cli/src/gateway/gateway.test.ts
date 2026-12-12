@@ -2,6 +2,8 @@ import assert from 'node:assert/strict'
 import * as http from 'node:http'
 import { test } from 'node:test'
 import { SPEND_ATTRIBUTION_HEADER, SpendAttributionFeed } from '../proxy/spend-attribution.js'
+import { BuyerProxy } from '../proxy/buyer-proxy.js'
+import type { PeerInfo, RequestStreamCallbacks, SerializedHttpRequest, SerializedHttpResponse } from '@antseed/node'
 import { GatewayAccounting, videoJobKey } from './accounting.js'
 import { generateApiKey } from './keys.js'
 import { keysUsage } from './key-savings.js'
@@ -2319,6 +2321,124 @@ test('a cap refusing a request and the buyer running out of credits are both tol
     await brokeGateway.stop()
     await capped.close()
     await broke.close()
+    cleanup()
+  }
+})
+
+test('gateway capped-key streaming failover records one ledger spend for Seller B and releases in-flight hold cleanly', async () => {
+  const { dir, store, cleanup } = tempDataDir()
+  const makeSeller = (seed: string, input: number, output: number): PeerInfo => ({
+    peerId: seed.repeat(40) as PeerInfo['peerId'],
+    lastSeen: Date.now(),
+    providers: ['openai'],
+    reputationScore: 80,
+    providerPricing: {
+      openai: {
+        defaults: { inputUsdPerMillion: input, outputUsdPerMillion: output },
+        services: { 'gpt-5': { inputUsdPerMillion: input, outputUsdPerMillion: output } },
+      },
+    },
+    providerServiceApiProtocols: { openai: { services: { 'gpt-5': ['openai-responses'] } } },
+  })
+  const sellerA = makeSeller('a', 1, 2)
+  const sellerB = makeSeller('b', 1, 2.4)
+  const attempts: Array<{ peerId: string; requestId: string }> = []
+  const proxy = new BuyerProxy({
+    adaptiveRouting: { spreadTolerance: 0, explorationRate: 0 },
+    port: 0,
+    dataDir: dir,
+    routingPreferences: {
+      preferFreePeers: false,
+      maxInputUsdPerMillion: 25,
+      minTrustScore: 60,
+      allowedPeerIds: [],
+      blockedPeerIds: [],
+    },
+    node: {
+      router: { allowsPeerForPolicy: () => true, onResult: () => {} },
+    } as any,
+  })
+  ;(proxy as any)._getPeers = async () => [sellerA, sellerB]
+  ;(proxy as any)._cacheLastUpdatedAtMs = Date.now()
+  ;(proxy as any)._node.sendRequestStream = async (
+    peer: PeerInfo,
+    req: SerializedHttpRequest,
+    callbacks: RequestStreamCallbacks,
+  ): Promise<SerializedHttpResponse> => {
+    attempts.push({ peerId: peer.peerId, requestId: req.requestId })
+    const headers = { 'content-type': 'text/event-stream' }
+    callbacks.onResponseStart?.({ requestId: req.requestId, statusCode: 200, headers, body: new Uint8Array() }, { streaming: true })
+    const bodyText = peer.peerId === sellerA.peerId
+      ? 'event: response.created\ndata: {"type":"response.created","response":{"id":"r_a","status":"in_progress","output":[]}}\n\n'
+        + 'event: response.failed\ndata: {"type":"response.failed","response":{"id":"r_a","status":"failed","output":[],"error":{"code":"server_is_overloaded","message":"overloaded"}}}\n\n'
+      : 'event: response.created\ndata: {"type":"response.created","response":{"id":"r_b","status":"in_progress","output":[]}}\n\n'
+        + 'event: response.output_text.delta\ndata: {"type":"response.output_text.delta","delta":"gateway fallback ok"}\n\n'
+        + 'event: response.completed\ndata: {"type":"response.completed","response":{"id":"r_b","status":"completed","output":[{"type":"message","content":[{"type":"output_text","text":"gateway fallback ok"}]}],"usage":{"input_tokens":100,"output_tokens":20}}}\n\n'
+    const body = Buffer.from(bodyText)
+    callbacks.onResponseChunk?.({ requestId: req.requestId, data: body, done: false })
+    callbacks.onResponseChunk?.({ requestId: req.requestId, data: new Uint8Array(), done: true })
+    if (peer.peerId === sellerB.peerId) {
+      ;(proxy as any)._spendAttribution.record({
+        sellerPeerId: sellerB.peerId,
+        requestId: req.requestId,
+        buyerIdentity: DEFAULT_BUYER_IDENTITY,
+        amountUsdc: '2500',
+        inputTokens: '100',
+        cachedInputTokens: '0',
+        outputTokens: '20',
+        outputImages: '0',
+      })
+    }
+    return { requestId: req.requestId, statusCode: 200, headers, body }
+  }
+
+  const proxyServer = http.createServer((req, res) => {
+    ;(proxy as any)._handleRequest(req, res)
+  })
+  const proxyPort = await listen(proxyServer)
+  const { key, secret } = store.createKey({
+    label: 'CappedStream',
+    buyerIdentity: DEFAULT_BUYER_IDENTITY,
+    limits: { daily: 1_000_000, monthly: null, total: null },
+    expiresAt: null,
+  })
+  const gateway = await startGateway(store, proxyPort, 300_000, null, 20)
+  try {
+    const res = await request(gateway.port, '/v1/responses', {
+      method: 'POST',
+      key: secret,
+      headers: { accept: 'text/event-stream' },
+      body: JSON.stringify({ model: 'gpt-5', stream: true, input: 'hello' }),
+    })
+    assert.equal(res.status, 200)
+    assert.match(res.body, /gateway fallback ok/)
+    assert.doesNotMatch(res.body, /response\.failed/)
+    assert.equal(res.headers['x-antseed-peer-id'], sellerB.peerId)
+    assert.deepEqual(attempts.map((a) => a.peerId), [sellerA.peerId, sellerB.peerId])
+    assert.notEqual(attempts[0]!.requestId, attempts[1]!.requestId)
+
+    await gateway.feed.pollOnce()
+    await waitFor(() => gateway.accounting.heldUsdc(key.id) === 0)
+    assert.equal(store.periodSpend(key.id).daily, 2_500)
+    const ledgerRows = (store as any)._db
+      .prepare("SELECT seller_peer_id, amount_usdc FROM ledger_entries WHERE key_id = ? AND kind = 'spend'")
+      .all(key.id) as Array<{ seller_peer_id: string | null; amount_usdc: number }>
+    assert.equal(ledgerRows.length, 1, 'exactly one ledger spend entry (for Seller B)')
+    assert.equal(ledgerRows[0]!.seller_peer_id, sellerB.peerId)
+    assert.equal(ledgerRows[0]!.amount_usdc, -2_500)
+    const requests = store.listRequests({ keyIds: null, keyId: key.id })
+    assert.equal(requests.length, 1)
+    assert.equal(requests[0]!.sellerPeerId, sellerB.peerId)
+    assert.equal(requests[0]!.spentUsdc, 2_500)
+    const reqRow = (store as any)._db
+      .prepare('SELECT buyer_request_id, seller_peer_id FROM gateway_requests WHERE tag = ?')
+      .get(requests[0]!.tag) as { buyer_request_id: string | null; seller_peer_id: string | null }
+    assert.equal(reqRow.seller_peer_id, sellerB.peerId)
+    assert.equal(reqRow.buyer_request_id, attempts[1]!.requestId)
+  } finally {
+    await gateway.stop()
+    await new Promise<void>((resolve) => proxyServer.close(() => resolve()))
+    ;(proxy as any)._spendAttribution.close()
     cleanup()
   }
 })

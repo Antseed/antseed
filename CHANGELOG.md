@@ -6,6 +6,11 @@ This project uses selective package publishing. Each release entry lists the pub
 
 ## Unreleased
 
+### Fixed
+
+- (`@antseed/cli`) Retry eligible automatically routed streams that fail before content, while preserving the failed seller's cooldown.
+- (`@antseed/api-adapter`, `@antseed/buyer-core`, `@antseed/node`) Waive charges on updated sellers for streams that fail before content, and cap settlement with legacy sellers using observed usage and separate request IDs.
+
 ## 2026-12-12 — CLI 0.1.280, Node 0.2.205, Desktop 0.2.112
 
 ### Packages

@@ -75,6 +75,21 @@ export {
 } from './utils.js';
 
 export {
+  classifyPreContentEvent,
+  createPreContentFailedAbortError,
+  createPreContentSseInspector,
+  extractStreamErrorDetails,
+  isEarlyFailedSseResponse,
+  isSseContentType,
+  PRE_CONTENT_FAILED_ABORT_ERROR_NAME,
+  type EarlyFailedSseOptions,
+  type PreContentEventKind,
+  type PreContentSseInspector,
+  type PreContentState,
+  type StreamErrorDetails,
+} from './pre-content-sse.js';
+
+export {
   type SerializedHttpRequest,
   type SerializedHttpResponse,
   type SerializedHttpResponseChunk,

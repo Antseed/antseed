@@ -9,8 +9,21 @@
  * A stream is read once, as it arrives, by `SseStreamTracker`, in memory that
  * does not grow with the stream: every check of a stream reads its summary.
  */
-import { isStreamError, isStreamErrorType, parseJsonObject, SseLineScanner } from '@antseed/api-adapter'
+import {
+  classifyPreContentEvent,
+  extractStreamErrorDetails,
+  isSseContentType,
+  isStreamError,
+  isStreamErrorType,
+  parseJsonObject,
+  SseLineScanner,
+  type PreContentEventKind,
+  type PreContentState,
+  type StreamErrorDetails,
+} from '@antseed/api-adapter'
 import type { FinishReason } from '../telemetry/buyer.js'
+
+export { isSseContentType, type PreContentState, type StreamErrorDetails }
 
 type Json = Record<string, unknown>
 
@@ -288,10 +301,6 @@ function finishReasonOfEvent(event: Json): FinishReason | null {
   return null
 }
 
-function isSseContentType(contentType: string | undefined): boolean {
-  return (contentType ?? '').toLowerCase().includes('text/event-stream')
-}
-
 /**
  * What a client got from an SSE stream, to tell a whole answer from one that
  * is not: `unfinished` (recognised, with or without content, but no complete
@@ -400,6 +409,16 @@ type LineReading = {
   error: boolean
   /** One of them was too large to buffer: unread content counts as present. */
   unread: boolean
+  /** One of them carried content-bearing model output. */
+  sawContent: boolean
+  /** One of them was a clean terminal non-error event. */
+  sawTerminal: boolean
+  /** One of them was an unrecognized JSON object (fail open). */
+  sawUnrecognized: boolean
+  /** First non-opening transition seen in line order so content before error commits cleanly. */
+  firstTransition: 'content' | 'terminal' | 'done' | 'unrecognized' | 'failed' | null
+  /** First structured error details seen on any line. */
+  errorDetails: StreamErrorDetails | null
   content: AnswerContent
   finishReason: FinishReason | null
 }
@@ -427,6 +446,9 @@ export class SseStreamTracker {
   private anthropicStream = false
   private ended = false
   private hasError = false
+  private _preContentState: PreContentState
+  private _sawContent = false
+  private _errorDetails: StreamErrorDetails | null = null
   private finishReason: FinishReason | null = null
   private sawResponsesToolCall = false
   private lineState: 'start' | 'event' | 'data' | 'ignore' = 'start'
@@ -446,6 +468,43 @@ export class SseStreamTracker {
 
   constructor(contentType: string | undefined) {
     this.sse = isSseContentType(contentType)
+    this._preContentState = this.sse ? 'holding' : 'commit'
+  }
+
+  get preContentState(): PreContentState {
+    return this._preContentState
+  }
+
+  get sawContent(): boolean {
+    return this._sawContent
+  }
+
+  get errorDetails(): StreamErrorDetails | null {
+    return this._errorDetails
+  }
+
+  private markPreContentCommit(fromContent: boolean): void {
+    if (this._preContentState === 'failed') return
+    if (fromContent) this._sawContent = true
+    if (this._preContentState === 'holding') this._preContentState = 'commit'
+  }
+
+  private markPreContentFailed(): void {
+    if (this._preContentState === 'holding') this._preContentState = 'failed'
+  }
+
+  private applyPreContentKind(kind: PreContentEventKind): void {
+    if (kind === 'failed') {
+      this.markPreContentFailed()
+      return
+    }
+    if (kind === 'content') {
+      this.markPreContentCommit(true)
+      return
+    }
+    if (kind === 'terminal' || kind === 'unrecognized') {
+      this.markPreContentCommit(false)
+    }
   }
 
   feed(chunk: Uint8Array): void {
@@ -461,8 +520,13 @@ export class SseStreamTracker {
     const rest = this.decoder.decode()
     if (rest.length > 0) this.feedText(rest)
     // A last event cut off before its blank line did not arrive whole, but what it carried did.
+    // A truncated trailing field name at EOF after a recognized SSE opening event stays held.
+    if (this.lineState === 'start' && this.fieldName !== '' && !this.sawEvent) this.markPreContentCommit(false)
     const name = this.eventName.trim()
-    if (isStreamErrorType(name)) this.hasError = true
+    if (isStreamErrorType(name)) {
+      this.hasError = true
+      this.markPreContentFailed()
+    }
     this.finishCurrentDataLine(false)
     this.consumePendingEvent(name, false)
     this.data.reset()
@@ -506,6 +570,7 @@ export class SseStreamTracker {
         this.fieldName += detachSlice(text, i, stop)
         if (this.fieldName.length > MAX_FIELD_NAME_CHARS) {
           this.lineState = 'ignore'
+          this.markPreContentCommit(false)
           return
         }
         if (stop === end) return
@@ -547,6 +612,11 @@ export class SseStreamTracker {
           sawDone: false,
           error: false,
           unread: false,
+          sawContent: false,
+          sawTerminal: false,
+          sawUnrecognized: false,
+          firstTransition: null,
+          errorDetails: null,
           content: new AnswerContent(),
           finishReason: null,
         }
@@ -559,16 +629,23 @@ export class SseStreamTracker {
       this.lineState = 'event'
       this.expectOptionalSpace = true
       this.eventName = ''
-    } else {
-      // A comment (`:` first), or a field this does not read.
+    } else if (this.fieldName === '' || this.fieldName === 'id' || this.fieldName === 'retry') {
+      // A comment (`:` first), or a standard SSE metadata field this does not read.
       this.lineState = 'ignore'
+    } else {
+      // Unknown field name: fail open so non-SSE or custom bodies are not held.
+      this.lineState = 'ignore'
+      this.markPreContentCommit(false)
     }
   }
 
   private endLine(): void {
     if (this.lineState === 'start' && this.fieldName === '') this.dispatch()
-    else if (this.lineState === 'event' && isStreamErrorType(this.eventName.trim())) this.hasError = true
-    else if (this.lineState === 'data') this.finishCurrentDataLine(true)
+    else if (this.lineState === 'start') this.markPreContentCommit(false)
+    else if (this.lineState === 'event' && isStreamErrorType(this.eventName.trim())) {
+      this.hasError = true
+      this.markPreContentFailed()
+    } else if (this.lineState === 'data') this.finishCurrentDataLine(true)
     this.lineState = 'start'
     this.fieldName = ''
     this.expectOptionalSpace = false
@@ -602,33 +679,74 @@ export class SseStreamTracker {
    * text presence, and finish reasons.
    */
   private consumePendingEvent(name: string, closed: boolean): void {
+    const isNamedError = isStreamErrorType(name)
+    if (isNamedError) {
+      this.hasError = true
+      this.markPreContentFailed()
+    }
     const pending = this.readPendingData()
     if (pending?.kind === 'json') {
-      if (isStreamError(pending.event)) this.hasError = true
+      const event = typedEvent(pending.event, name)
+      if (isStreamError(event) || isNamedError) {
+        this.hasError = true
+        this._errorDetails ??= extractStreamErrorDetails(event, name)
+        this.markPreContentFailed()
+      } else if (this._preContentState === 'holding' || !this._sawContent) {
+        this.applyPreContentKind(classifyPreContentEvent(event, name))
+      }
       if (closed) {
-        this.feedEvent(pending.event, name)
+        this.feedTypedEvent(event)
       } else {
-        const event = typedEvent(pending.event, name)
         this.loose.feed(event)
         this.finishReason = finishReasonOfEvent(event) ?? this.finishReason
       }
       return
     }
     if (pending?.kind === 'done') {
-      if (closed) this.ended = true
+      if (closed) {
+        this.ended = true
+        this.markPreContentCommit(false)
+      }
       return
     }
     if (this.linesStandAlone(pending, name)) {
       const lines = this.lines
-      if (!lines) return
-      if (lines.error) this.hasError = true
+      if (!lines) {
+        // Single non-JSON data line (e.g. `data: partial\n\n`): fail open unless this is a named error event
+        // or a truncated trailing line at EOF after a recognized SSE opening event.
+        if (this.dataLineCount > 0 && !this.hasError && !isNamedError && this.data.text.trim().length > 0 && (closed || !this.sawEvent)) {
+          this.markPreContentCommit(false)
+        }
+        return
+      }
+      if (lines.sawContent && this._preContentState !== 'failed') this._sawContent = true
+      if (lines.error) {
+        this.hasError = true
+        this._errorDetails ??= lines.errorDetails
+      }
       if (closed && lines.sawDone) this.ended = true
       this.loose.merge(lines.content)
       if (lines.unread) this.loose.answered = true
       this.finishReason = lines.finishReason ?? this.finishReason
+      // Apply pre-content state in arrival order: content/terminal/fail-open (or closed [DONE])
+      // before a later error line commits cleanly (mid-stream error, not pre-content failure).
+      if (lines.firstTransition === 'content') {
+        this.markPreContentCommit(true)
+      } else if (lines.firstTransition === 'terminal' || lines.firstTransition === 'unrecognized') {
+        this.markPreContentCommit(false)
+      } else if (lines.firstTransition === 'done' && closed) {
+        this.markPreContentCommit(false)
+      } else if (lines.firstTransition === 'failed' || lines.error || isNamedError) {
+        this.markPreContentFailed()
+      } else if (lines.sawContent || lines.unread) {
+        this.markPreContentCommit(lines.sawContent)
+      } else if (!this.hasError && ((closed && lines.sawDone) || lines.sawTerminal || lines.finishReason !== null || lines.sawUnrecognized || ((closed || !this.sawEvent) && !lines.parsedAny && !lines.sawDone))) {
+        this.markPreContentCommit(false)
+      }
       return
     }
     if (pending?.kind === 'overflow') {
+      if (!isNamedError) this.markPreContentCommit(false)
       if (closed) this.dispatchOverflow(name)
       else this.loose.answered = true
     }
@@ -667,7 +785,15 @@ export class SseStreamTracker {
       lines.unread = true
       return
     }
-    lines.firstLineStatus = this.readLine(line, false) ? 'parsed' : 'other'
+    const parsed = this.readLine(line, false)
+    lines.firstLineStatus = parsed ? 'parsed' : 'other'
+    // A second `data:` line started after a complete standalone JSON first line
+    // on an unnamed event: this is a line-delimited SSE stream, so apply its
+    // pre-content transition eagerly instead of waiting for a blank line.
+    if (parsed && typeFromEventName(this.eventName.trim()) === null && lines.firstTransition && lines.firstTransition !== 'done') {
+      if (lines.errorDetails) this._errorDetails ??= lines.errorDetails
+      this.applyPreContentKind(lines.firstTransition)
+    }
   }
 
   /**
@@ -687,6 +813,7 @@ export class SseStreamTracker {
     if (text === '') return false
     if (text === '[DONE]') {
       lines.sawDone = true
+      lines.firstTransition ??= 'done'
       return false
     }
     // Not a whole JSON object on its own: part of one event spread over lines.
@@ -696,15 +823,32 @@ export class SseStreamTracker {
       return false
     }
     lines.parsedAny = true
-    if (isStreamError(event)) lines.error = true
+    const kind = classifyPreContentEvent(event)
+    if (kind === 'failed') {
+      lines.error = true
+      lines.errorDetails ??= extractStreamErrorDetails(event)
+      lines.firstTransition ??= 'failed'
+    } else if (kind === 'content') {
+      lines.sawContent = true
+      lines.firstTransition ??= 'content'
+    } else if (kind === 'terminal') {
+      lines.sawTerminal = true
+      lines.firstTransition ??= 'terminal'
+    } else if (kind === 'unrecognized') {
+      lines.sawUnrecognized = true
+      lines.firstTransition ??= 'unrecognized'
+    }
+    if (lines.firstLineStatus === 'parsed' && typeFromEventName(this.eventName.trim()) === null && lines.firstTransition !== 'done') {
+      if (kind === 'failed' && lines.errorDetails) this._errorDetails ??= lines.errorDetails
+      if (kind !== 'opening') this.applyPreContentKind(kind)
+    }
     lines.content.feed(event)
     lines.finishReason = finishReasonOfEvent(event) ?? lines.finishReason
     return true
   }
 
-  /** One parsed event of the stream. */
-  private feedEvent(data: Json, eventName: string): void {
-    const event = typedEvent(data, eventName)
+  /** One parsed event of the stream, already typed with its `event:` name if needed. */
+  private feedTypedEvent(event: Json): void {
     this.sawEvent = true
     if (typeof event['type'] === 'string' && ANTHROPIC_STREAM_EVENTS.has(event['type'])) this.anthropicStream = true
     this.content.feed(event)

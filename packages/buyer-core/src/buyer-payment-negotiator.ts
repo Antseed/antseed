@@ -41,7 +41,11 @@ import { usageForBilling } from './estimated-usage.js';
 import { computeCostUsdc, estimateTokensFromBytesSampled, type ServicePricing } from './pricing.js';
 import { formatUsdc } from './usdc-utils.js';
 import { parseJsonObject, tryParseJsonObject } from '@antseed/protocol/json-codec';
-import { nativeVideoAcceptance, nativeVideoRoute } from '@antseed/api-adapter';
+import {
+  isEarlyFailedSseResponse,
+  nativeVideoAcceptance,
+  nativeVideoRoute,
+} from '@antseed/api-adapter';
 import type { UnitBillingModelV1, UnitBillingUsage } from '@antseed/protocol/billing';
 import type { ServiceApiProtocol } from '@antseed/protocol/service-api';
 import {
@@ -361,6 +365,7 @@ export class BuyerPaymentNegotiator {
     service: string,
     route: SelectedBillingRoute | null,
     maxVideoCostUsdc?: bigint,
+    sellerPeerId?: PeerId,
   ): bigint | undefined {
     if (route) {
       const isVideo = Boolean(nativeVideoRoute(request));
@@ -403,7 +408,7 @@ export class BuyerPaymentNegotiator {
       });
       return isVideo ? estimatedCost : undefined;
     } else {
-      this._bpm.trackRequestService(request.requestId, service);
+      this._bpm.trackRequestService(request.requestId, service, sellerPeerId);
       return undefined;
     }
   }
@@ -507,7 +512,7 @@ export class BuyerPaymentNegotiator {
     requestId: string,
     plan: OneOffChannelPlan,
   ): bigint {
-    const billing = this._bpm.getRequestBilling(requestId);
+    const billing = this._bpm.getRequestBilling(requestId, sellerPeerId);
     const facts = billing?.requestFacts;
     const videoCost = billing?.estimatedCostUsdc;
     if (!billing || facts?.kind !== 'video' || facts.video.action !== 'create' || billing.context.sellerPeerId !== sellerPeerId || !videoCost) {
@@ -1158,7 +1163,7 @@ export class BuyerPaymentNegotiator {
     partial: SerializedHttpResponse,
     service?: string,
   ): void {
-    const billingEntry = this._bpm.getRequestBilling(request.requestId);
+    const billingEntry = this._bpm.getRequestBilling(request.requestId, peer.peerId);
     const pricing = billingEntry?.tokenPricing
       ?? this._bpm.getSessionPricing(peer.peerId, service)
         ?? this._peerDefaultPricing(peer);
@@ -1179,10 +1184,12 @@ export class BuyerPaymentNegotiator {
     requestId?: string,
     /** The body the request was sent with: a chat answer with no usage figure is priced by the same estimate the seller bills. */
     requestBody?: Uint8Array,
+    /** True when the response arrived over the streaming transport (aligns empty omitted-content-type streams with the proxy). */
+    isStreaming?: boolean,
   ): void {
     // Post-response cost estimation feeds the next SpendingAuth. Token pricing
     // stays on computeCostUsdc; image unit billing is an optional surcharge.
-    const billingEntry = requestId ? this._bpm.getRequestBilling(requestId) : undefined;
+    const billingEntry = requestId ? this._bpm.getRequestBilling(requestId, peer.peerId) : undefined;
     const requestFacts = billingEntry?.requestFacts;
     // Prefer session pricing (from PaymentRequired negotiation, includes service-specific rates)
     // over peer-level defaults which may be different from the actual service pricing.
@@ -1219,7 +1226,7 @@ export class BuyerPaymentNegotiator {
       } catch (err) {
         const observed = extractUnitResponseUsage(billingEntry.context.serviceApiProtocol, response, requestFacts);
         if (requestId) {
-          this._bpm.recordObservedUnitUsage(requestId, observed.usage);
+          this._bpm.recordObservedUnitUsage(requestId, observed.usage, peer.peerId);
         }
         this._bpm.recordAndPersistTokens(
           peer.peerId,
@@ -1233,7 +1240,44 @@ export class BuyerPaymentNegotiator {
       }
     }
     if (unitBilling && requestId) {
-      this._bpm.recordObservedUnitUsage(requestId, unitBilling.usage);
+      this._bpm.recordObservedUnitUsage(requestId, unitBilling.usage, peer.peerId);
+    }
+    // A 2xx SSE stream that errored or hit EOF before delivering any content
+    // is not a delivered answer: never set _lastResponseCost or bump persisted
+    // token/request counts. If it reported zero billable usage, record no
+    // ledger entry so any positive NeedAuth is refused outright. If it reported
+    // input usage (e.g. Anthropic message_start -> error), record a `cutOff`
+    // cap so updated sellers billing 0 charge nothing (and catch-up/close never
+    // collects it), while older sellers still billing input tokens settle once
+    // under this attempt's own requestId instead of ghost-retiring the channel.
+    if (!unitBilling && isEarlyFailedSseResponse(response, { isStreaming })) {
+      const reportedUsage = requestBody
+        ? usageForBilling(requestBody, response).usage
+        : parseResponseUsage(response.body);
+      const pricing = billingEntry?.tokenPricing
+        ?? this._bpm.getSessionPricing(peer.peerId, service)
+        ?? this._peerDefaultPricing(peer);
+      const costUsdc = pricing
+        ? computeCostUsdc(reportedUsage.freshInputTokens, reportedUsage.outputTokens, pricing, reportedUsage.cachedInputTokens)
+        : 0n;
+      if (costUsdc > 0n && requestId && response.statusCode < 400) {
+        this._bpm.recordDeliveredResponse(peer.peerId, requestId, {
+          costUsdc,
+          service,
+          cutOff: true,
+          preContent: true,
+          usage: {
+            inputTokens: BigInt(reportedUsage.inputTokens),
+            cachedInputTokens: BigInt(reportedUsage.cachedInputTokens),
+            outputTokens: BigInt(reportedUsage.outputTokens),
+          },
+        });
+      }
+      debugLog(
+        `[BuyerNegotiator] Pre-content failed 2xx stream from ${peer.peerId.slice(0, 12)}... ` +
+        `(request=${requestId?.slice(0, 8) ?? 'none'}, cutOffCap=${costUsdc})`,
+      );
+      return;
     }
     const usage = unitBilling?.tokenUsage
       ?? (requestBody ? usageForBilling(requestBody, response).usage : parseResponseUsage(response.body));

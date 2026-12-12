@@ -23,7 +23,7 @@ export type CompletedPeerDispatch =
   | { done: true; outcome: 'completed' }
   | { done: true; outcome: 'empty' }
   | { done: true; outcome: 'incomplete-client-answer'; reason: 'empty' | 'unfinished' }
-  | { done: true; outcome: 'seller-interrupted'; reason: 'stream-error' | 'missing-end-signal' }
+  | { done: true; outcome: 'seller-interrupted'; reason: 'stream-error' | 'missing-end-signal'; requestCaused?: true }
   | { done: true; outcome: 'buyer-interrupted' | 'cancelled' }
 
 /** Whose side broke an answer that never completed; null for one that did. */
