@@ -215,9 +215,9 @@ final class LocalAPIServer {
 
     /// Pass the request to the engine and stream its reply back as it comes (chunked), so a
     /// streamed answer arrives token by token. A caller that hangs up cancels it in the engine.
+    /// Only a request the model takes counts as the owner using it: one refused because no model is
+    /// running never withdraws the Mac from the pool (nor holds back its offer once the model loads).
     private func forward(path: String, body: Data, on connection: NWConnection) async {
-        onStart()
-        defer { onEnd() }
         let engineTarget: Target
         do {
             guard let found = try await target() else { return reply(503, "No model is loaded yet", on: connection) }
@@ -225,6 +225,8 @@ final class LocalAPIServer {
         } catch {
             return reply(503, "The model is not running: \(error.localizedDescription)", on: connection)
         }
+        onStart()
+        defer { onEnd() }
         let started = Started()
         let work = Task { @MainActor in
             let engine = try await engineTarget.socket.send("POST", path, body: body)
