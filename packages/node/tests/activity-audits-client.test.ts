@@ -330,6 +330,19 @@ describe('usage and deposits reads for state audits', () => {
     expect(calls.map((entry) => entry.args)).toEqual([[getAddress(BUYER), 7n], [12n, getAddress(BUYER), 7n]]);
   });
 
+  it('reads total buyer-side points for one agent in an epoch', async () => {
+    const usage = new UsageAccountingClient({ rpcUrl: 'http://127.0.0.1:1', contractAddress: STORE });
+    const calls = stubProvider(usage, {
+      [STORE]: {
+        agentEpochBuyerUsage: () => [[20n, 18n]],
+      },
+    }, [
+      'function agentEpochBuyerUsage(uint256 epoch, uint256 agentId) external view returns (tuple(uint256 points, uint256 weightedPoints))',
+    ]);
+    await expect(usage.agentEpochBuyerUsage(12, 7)).resolves.toEqual({ points: 20n, weightedPoints: 18n });
+    expect(calls[0]?.args).toEqual([12n, 7n]);
+  });
+
   it('reads the buyer account record and distinct charged sellers', async () => {
     const deposits = new DepositsClient({ rpcUrl: 'http://127.0.0.1:1', contractAddress: STORE, usdcAddress: STATE });
     stubProvider(deposits, {

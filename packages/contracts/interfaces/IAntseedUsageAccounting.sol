@@ -74,6 +74,7 @@ interface IAntseedUsageAccounting {
         view
         returns (BuyerUsage memory);
     function agentEpochUsage(uint256 epoch, uint256 agentId) external view returns (SellerUsage memory);
+    function agentEpochBuyerUsage(uint256 epoch, uint256 agentId) external view returns (BuyerUsage memory);
     function totalBuyerPointsByEpoch(uint256 epoch) external view returns (uint256);
     function totalSellerPointsByEpoch(uint256 epoch) external view returns (uint256);
     function totalPoolPointsByEpoch(uint256 epoch) external view returns (uint256);

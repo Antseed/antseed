@@ -115,7 +115,7 @@ contract AntseedEstablishedBuyersAudits is AntseedStateAuditBase {
     /// @notice Turns the witness into a bonus. Reverts below `minShareBps`; stores the record when it
     ///         beats the epoch's earlier one.
     function finalizeAudit(bytes32 subId) external returns (EstablishedRecord memory record, bool recorded) {
-        (Submission storage sub, uint256 matched,) = _finalize(subId);
+        (Submission storage sub, uint256 matched) = _finalize(subId);
         EstablishedParams memory p = params;
         uint256 epoch = sub.epoch;
         uint256 agentId = sub.agentId;
@@ -180,10 +180,6 @@ contract AntseedEstablishedBuyersAudits is AntseedStateAuditBase {
         return params.minEpochPoints;
     }
 
-    function _usesWitness() internal pure override returns (bool) {
-        return false;
-    }
-
     function _scoreBuyer(
         bytes32 subId,
         Submission storage sub,
@@ -191,7 +187,7 @@ contract AntseedEstablishedBuyersAudits is AntseedStateAuditBase {
         uint256 firstChannelAt,
         uint256 epochStart,
         uint256[] calldata others
-    ) internal override returns (bool established, bool) {
+    ) internal override returns (bool established) {
         EstablishedParams memory p = params;
         established = firstChannelAt != 0 && firstChannelAt + p.minBuyerAgeSeconds <= epochStart
             && _spendsElsewhere(
@@ -204,7 +200,6 @@ contract AntseedEstablishedBuyersAudits is AntseedStateAuditBase {
                 p.minExternalBps,
                 p.minSecondSellerBps
             );
-        return (established, false);
     }
 
     function _store(EstablishedRecord memory record, uint256 epoch, uint256 agentId) private returns (bool) {

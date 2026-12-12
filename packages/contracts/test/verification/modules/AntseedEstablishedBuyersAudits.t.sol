@@ -9,6 +9,7 @@ import { MockVerificationEmissionsGate } from "../../mocks/MockVerificationEmiss
 import { MockVerificationModule } from "../../mocks/MockVerificationModule.sol";
 import { StateAuditTestBase } from "./StateAuditTestBase.sol";
 import { AntseedVerificationModuleBase } from "../../../verification/base/AntseedVerificationModuleBase.sol";
+import { AntseedVerificationRegistry } from "../../../verification/AntseedVerificationRegistry.sol";
 
 contract AntseedEstablishedBuyersAuditsTest is StateAuditTestBase {
     uint8 private constant SLOT = 3;
@@ -342,5 +343,100 @@ contract AntseedEstablishedBuyersAuditsTest is StateAuditTestBase {
         vm.prank(anyone);
         vm.expectRevert(abi.encodeWithSelector(AntseedEstablishedBuyersAudits.ThresholdNotMet.selector, 4_000));
         audits.finalizeAudit(subId);
+    }
+
+    // ── standing & witness list validation (AntseedStateAuditBase) ──
+
+    /// @dev Good standing: enough active stake, enough active epochs in the lookback, and no slot of
+    ///      the verification registry allowed to cost standing disqualifying the agent.
+    function test_standing() public {
+        assertFalse(audits.isInGoodStanding(NOW_EPOCH, 0));
+        assertFalse(audits.isInGoodStanding(NOW_EPOCH, AGENT), "no stake");
+        _makeGoodStanding(AGENT, NOW_EPOCH);
+        assertTrue(audits.isInGoodStanding(NOW_EPOCH, AGENT));
+        accounting.setAgentEpochPoints(NOW_EPOCH - 1, AGENT, 0);
+        accounting.setAgentEpochPoints(NOW_EPOCH - 2, AGENT, 0);
+        assertFalse(audits.isInGoodStanding(NOW_EPOCH, AGENT), "too few active epochs");
+        _makeGoodStanding(AGENT, NOW_EPOCH);
+
+        MockVerificationModule otherModule = new MockVerificationModule();
+        _registerModule(1, address(otherModule));
+        otherModule.setDisqualifies(true);
+        assertFalse(audits.isInGoodStanding(NOW_EPOCH, AGENT));
+        AntseedVerificationRegistry.ModuleGuardrails memory g = _openGuardrails();
+        g.canDisqualifyStanding = false;
+        verificationRegistry.setModule(1, address(otherModule), g);
+        assertTrue(audits.isInGoodStanding(NOW_EPOCH, AGENT), "only slots allowed to cost standing are asked");
+
+        pools.setReverts(true);
+        assertFalse(audits.isInGoodStanding(NOW_EPOCH, AGENT), "unreadable stake");
+    }
+
+    function test_standingParams() public {
+        assertEq(audits.minStandingStake(), 25_000e18);
+        assertEq(audits.standingLookbackEpochs(), 4);
+        assertEq(audits.standingMinActiveEpochs(), 3);
+        assertEq(audits.standingMinEpochPoints(), 100e6);
+
+        vm.expectRevert(AntseedVerificationModuleBase.InvalidValue.selector);
+        audits.setStandingParams(1, 0, 0, 1);
+        vm.expectRevert(AntseedVerificationModuleBase.InvalidValue.selector);
+        audits.setStandingParams(1, 17, 3, 1);
+        vm.expectRevert(AntseedVerificationModuleBase.InvalidValue.selector);
+        audits.setStandingParams(1, 4, 5, 1);
+        vm.expectRevert(AntseedVerificationModuleBase.InvalidValue.selector);
+        audits.setStandingParams(1, 4, 0, 1);
+        vm.prank(anyone);
+        vm.expectRevert();
+        audits.setStandingParams(1, 4, 3, 1);
+
+        _makeGoodStanding(AGENT, NOW_EPOCH);
+        vm.expectEmit(false, false, false, true, address(audits));
+        emit AntseedStateAuditBase.StandingParamsSet(50_000e18, 2, 1, 100e6);
+        audits.setStandingParams(50_000e18, 2, 1, 100e6);
+        assertFalse(audits.isInGoodStanding(NOW_EPOCH, AGENT), "below the new stake floor");
+        pools.setFlatStake(AGENT, 50_000e18);
+        accounting.setAgentEpochPoints(NOW_EPOCH - 1, AGENT, 0);
+        accounting.setAgentEpochPoints(NOW_EPOCH - 2, AGENT, 0);
+        assertTrue(audits.isInGoodStanding(NOW_EPOCH, AGENT), "one active epoch in a lookback of two");
+    }
+
+    function test_standingParamsInvalidateInFlightSubmission() public {
+        accounting.setAgentEpochPoints(AUDITED, AGENT, AGENT_POINTS);
+        address buyer = _established(AUDITED, 8_000e6);
+        uint256[][] memory others = new uint256[][](1);
+        others[0] = _othersAB();
+        vm.prank(anyone);
+        bytes32 subId = audits.stageAudit(AUDITED, AGENT);
+        uint32 version = audits.paramsVersion();
+        audits.setStandingParams(25_000e18, 4, 3, 100e6);
+        assertEq(audits.paramsVersion(), version + 1);
+        vm.prank(anyone);
+        vm.expectRevert(AntseedStateAuditBase.ConfigChanged.selector);
+        audits.addWitnessChunk(subId, _one(buyer), others);
+        vm.prank(anyone);
+        vm.expectRevert(AntseedStateAuditBase.ConfigChanged.selector);
+        audits.finalizeAudit(subId);
+    }
+
+    function test_otherAgentsListLimits() public {
+        accounting.setAgentEpochPoints(AUDITED, AGENT, AGENT_POINTS);
+        address buyer = _established(AUDITED, 8_000e6);
+        vm.startPrank(anyone);
+        bytes32 subId = audits.stageAudit(AUDITED, AGENT);
+        uint256[][] memory others = new uint256[][](1);
+        others[0] = new uint256[](9);
+        vm.expectRevert(AntseedStateAuditBase.LengthMismatch.selector);
+        audits.addWitnessChunk(subId, _one(buyer), others);
+        others[0] = new uint256[](2);
+        others[0][0] = OTHER_B;
+        others[0][1] = OTHER_A;
+        vm.expectRevert(AntseedStateAuditBase.OtherAgentsNotAscending.selector);
+        audits.addWitnessChunk(subId, _one(buyer), others);
+        others[0][0] = AGENT;
+        others[0][1] = OTHER_A;
+        vm.expectRevert(AntseedStateAuditBase.OtherAgentsNotAscending.selector);
+        audits.addWitnessChunk(subId, _one(buyer), others);
+        vm.stopPrank();
     }
 }

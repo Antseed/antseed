@@ -82,6 +82,7 @@ contract AntseedUsageAccounting is IAntseedUsageAccounting, Ownable2Step, Pausab
     mapping(address => mapping(uint256 => BuyerUsage)) private _buyerAgentUsageTotal;
     mapping(uint256 => mapping(address => BuyerUsage)) private _buyerEpochUsage;
     mapping(uint256 => mapping(address => mapping(uint256 => BuyerUsage))) private _buyerAgentEpochUsage;
+    mapping(uint256 => mapping(uint256 => BuyerUsage)) private _agentEpochBuyerUsage;
     mapping(uint256 => mapping(uint256 => SellerUsage)) private _agentEpochUsage;
     mapping(uint256 => mapping(address => uint256)) private _sellerAgentIdByEpoch;
 
@@ -359,6 +360,11 @@ contract AntseedUsageAccounting is IAntseedUsageAccounting, Ownable2Step, Pausab
             buyerAgentEpoch_.weightedPoints += buyerWeightedPoints;
         }
         {
+            BuyerUsage storage agentEpochBuyer_ = _agentEpochBuyerUsage[epoch][agentId];
+            agentEpochBuyer_.points += buyerPoints;
+            agentEpochBuyer_.weightedPoints += buyerWeightedPoints;
+        }
+        {
             SellerUsage storage agentEpoch_ = _agentEpochUsage[epoch][agentId];
             agentEpoch_.points += sellerPoints;
             agentEpoch_.weightedPoints += sellerWeightedPoints;
@@ -414,6 +420,10 @@ contract AntseedUsageAccounting is IAntseedUsageAccounting, Ownable2Step, Pausab
 
     function agentEpochUsage(uint256 epoch, uint256 agentId) external view returns (SellerUsage memory) {
         return _agentEpochUsage[epoch][agentId];
+    }
+
+    function agentEpochBuyerUsage(uint256 epoch, uint256 agentId) external view returns (BuyerUsage memory) {
+        return _agentEpochBuyerUsage[epoch][agentId];
     }
 
     function totalBuyerPointsByEpoch(uint256 epoch) external view returns (uint256) {

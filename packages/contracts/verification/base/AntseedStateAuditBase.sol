@@ -1,7 +1,6 @@
 // SPDX-License-Identifier: MIT
 pragma solidity ^0.8.24;
 
-import { IAntseedAuditorRegistry } from "../../interfaces/IAntseedAuditorRegistry.sol";
 import { IAntseedDepositsView } from "../../interfaces/IAntseedDepositsView.sol";
 import { IAntseedSellerPools } from "../../interfaces/IAntseedSellerPools.sol";
 import { IAntseedUsageAccounting } from "../../interfaces/IAntseedUsageAccounting.sol";
@@ -27,19 +26,18 @@ abstract contract AntseedStateAuditBase is AntseedVerificationModuleBase {
     uint8 public constant MAX_VALIDITY_EPOCHS = 52;
 
     /// @param matchedEpochPoints Points of buyers the module's rule matched.
-    /// @param freshEpochPoints Matched points of fresh buyers (captive base only).
+    /// @param agentEpochBuyerPoints All buyer-side points recorded for the agent in the epoch.
     struct Submission {
         address stager;
         uint64 epoch;
         bool finalized;
-        bool operatorMode;
         uint32 paramsVersion;
         uint32 buyerCount;
         address lastBuyer;
         uint256 agentId;
         uint256 agentEpochPoints;
+        uint256 agentEpochBuyerPoints;
         uint256 matchedEpochPoints;
-        uint256 freshEpochPoints;
         uint256 witnessedEpochPoints;
         address registryAtStage;
     }
@@ -55,7 +53,6 @@ abstract contract AntseedStateAuditBase is AntseedVerificationModuleBase {
     uint8 public standingMinActiveEpochs = 3;
     uint256 public minStandingStake = 25_000e18;
     uint256 public standingMinEpochPoints = 100e6;
-    uint32 internal immutable _roleWitness;
 
     mapping(bytes32 subId => Submission submission) internal _submissions;
     // Good-standing lookups cached per submission: 1 = good, 2 = not.
@@ -72,11 +69,11 @@ abstract contract AntseedStateAuditBase is AntseedVerificationModuleBase {
     error EpochNotFinished();
     error UnknownAgent();
     error BelowMinEpochPoints();
+    error NoBuyerEpochPoints();
     error UnknownSubmission();
     error NotStager();
     error AlreadyFinalized();
     error ConfigChanged();
-    error NotWitnessOperator();
     error LengthMismatch();
     error BuyersNotAscending();
     error BuyerNotActive(address buyer);
@@ -97,7 +94,6 @@ abstract contract AntseedStateAuditBase is AntseedVerificationModuleBase {
         usageAccounting = IAntseedUsageAccounting(usageAccounting_);
         sellerPools = IAntseedSellerPools(sellerPools_);
         deposits = IAntseedDepositsView(deposits_);
-        _roleWitness = IAntseedAuditorRegistry(auditorRegistry_).ROLE_STATE_WITNESS();
     }
 
     // ═══════════════════════════════════════════════════════════════════
@@ -150,25 +146,25 @@ abstract contract AntseedStateAuditBase is AntseedVerificationModuleBase {
 
     /// @notice Opens an audit of `agentId` for the finished `epoch`.
     function stageAudit(uint256 epoch, uint256 agentId) external returns (bytes32 subId) {
-        uint256 nowEpoch = currentEpoch();
-        if (epoch >= nowEpoch) revert EpochNotFinished();
+        if (epoch >= currentEpoch()) revert EpochNotFinished();
         if (agentId == 0) revert UnknownAgent();
         uint256 agentPoints = usageAccounting.agentEpochUsage(epoch, agentId).points;
         if (agentPoints == 0 || agentPoints < _minEpochPoints()) revert BelowMinEpochPoints();
+        uint256 agentBuyerPoints = usageAccounting.agentEpochBuyerUsage(epoch, agentId).points;
+        if (agentBuyerPoints == 0) revert NoBuyerEpochPoints();
 
         subId = keccak256(abi.encode(address(this), msg.sender, epoch, agentId, ++submissionNonce));
         _submissions[subId] = Submission({
             stager: msg.sender,
             epoch: uint64(epoch),
             finalized: false,
-            operatorMode: _usesWitness() && _isWitness(nowEpoch),
             paramsVersion: paramsVersion,
             buyerCount: 0,
             lastBuyer: address(0),
             agentId: agentId,
             agentEpochPoints: agentPoints,
+            agentEpochBuyerPoints: agentBuyerPoints,
             matchedEpochPoints: 0,
-            freshEpochPoints: 0,
             witnessedEpochPoints: 0,
             registryAtStage: address(verificationRegistry)
         });
@@ -187,7 +183,6 @@ abstract contract AntseedStateAuditBase is AntseedVerificationModuleBase {
         uint256 epochStart = verificationRegistry.epochStartTime(epoch);
         address last = sub.lastBuyer;
         uint256 matched;
-        uint256 fresh;
         uint256 witnessed;
         for (uint256 i; i < count; ++i) {
             address buyer = buyers[i];
@@ -198,17 +193,13 @@ abstract contract AntseedStateAuditBase is AntseedVerificationModuleBase {
             if (buyerPoints == 0) revert BuyerNotActive(buyer);
             witnessed += buyerPoints;
             (,,, uint256 firstChannelAt,,) = deposits.buyers(buyer);
-            (bool isMatched, bool isFresh) =
-                _scoreBuyer(subId, sub, buyer, firstChannelAt, epochStart, otherGoodAgents[i]);
-            if (isMatched) {
+            if (_scoreBuyer(subId, sub, buyer, firstChannelAt, epochStart, otherGoodAgents[i])) {
                 matched += buyerPoints;
-                if (isFresh) fresh += buyerPoints;
             }
         }
         sub.lastBuyer = last;
         sub.buyerCount += uint32(count);
         sub.matchedEpochPoints += matched;
-        sub.freshEpochPoints += fresh;
         sub.witnessedEpochPoints += witnessed;
         emit WitnessChunkAdded(subId, count, last);
     }
@@ -224,10 +215,7 @@ abstract contract AntseedStateAuditBase is AntseedVerificationModuleBase {
     /// @dev Seller points an agent needs in the epoch before it can be audited.
     function _minEpochPoints() internal view virtual returns (uint256);
 
-    /// @dev Whether a witness operator's `otherGoodAgents` lists get extra trust in this module.
-    function _usesWitness() internal pure virtual returns (bool);
-
-    /// @dev Whether the module's rule matches `buyer`, and whether it counts as fresh.
+    /// @dev Whether the module's rule matches `buyer`.
     function _scoreBuyer(
         bytes32 subId,
         Submission storage sub,
@@ -235,19 +223,18 @@ abstract contract AntseedStateAuditBase is AntseedVerificationModuleBase {
         uint256 firstChannelAt,
         uint256 epochStart,
         uint256[] calldata others
-    ) internal virtual returns (bool matched, bool fresh);
+    ) internal virtual returns (bool matched);
 
     // ═══════════════════════════════════════════════════════════════════
     //                        INTERNAL
     // ═══════════════════════════════════════════════════════════════════
 
-    /// @dev Opens the stager's submission for finalization and returns its matched share.
-    function _finalize(bytes32 subId) internal returns (Submission storage sub, uint256 matched, uint256 shareBps) {
+    /// @dev Opens the stager's submission for finalization and returns its matched points.
+    function _finalize(bytes32 subId) internal returns (Submission storage sub, uint256 matched) {
         sub = _open(subId);
         sub.finalized = true;
         uint256 points = sub.agentEpochPoints;
         matched = sub.matchedEpochPoints > points ? points : sub.matchedEpochPoints;
-        shareBps = (matched * BPS) / points;
     }
 
     function _bumpParams() internal {
@@ -295,16 +282,6 @@ abstract contract AntseedStateAuditBase is AntseedVerificationModuleBase {
         return true;
     }
 
-    /// @dev True when `buyer`'s spend at agents other than `agentId` is below `minExternalBps` of its
-    ///      lifetime points: captive from on-chain totals alone, whoever the witness is.
-    function _provablyCaptive(address buyer, uint256 agentId, uint256 minExternalBps) internal view returns (bool) {
-        uint256 total = usageAccounting.buyerUsageTotal(buyer).points;
-        if (total == 0) return true;
-        uint256 withAgent = usageAccounting.buyerAgentUsageTotal(buyer, agentId).points;
-        uint256 externalTotal = total > withAgent ? total - withAgent : 0;
-        return externalTotal * BPS < minExternalBps * total;
-    }
-
     function _goodStanding(bytes32 subId, uint256 epoch, uint256 agentId) private returns (bool) {
         uint8 cached = _standing[subId][agentId];
         if (cached != 0) return cached == 1;
@@ -313,8 +290,7 @@ abstract contract AntseedStateAuditBase is AntseedVerificationModuleBase {
         return good;
     }
 
-    /// @dev The stager's open submission, still under the current parameters and verification registry. An
-    ///      operator's witness is trusted only while the operator still holds the role.
+    /// @dev The stager's open submission, still under the current parameters and verification registry.
     function _open(bytes32 subId) private view returns (Submission storage sub) {
         sub = _submissions[subId];
         if (sub.stager == address(0)) revert UnknownSubmission();
@@ -323,10 +299,5 @@ abstract contract AntseedStateAuditBase is AntseedVerificationModuleBase {
         if (sub.paramsVersion != paramsVersion || sub.registryAtStage != address(verificationRegistry)) {
             revert ConfigChanged();
         }
-        if (sub.operatorMode && !_isWitness(currentEpoch())) revert NotWitnessOperator();
-    }
-
-    function _isWitness(uint256 epoch) private view returns (bool) {
-        return auditorRegistry.canActAt(msg.sender, epoch, _roleWitness);
     }
 }
