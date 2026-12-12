@@ -37,6 +37,7 @@ This project uses selective package publishing. Each release entry lists the pub
 
 ### Changed
 
+- Website: llms.txt now links the five Local AI docs pages (overview, Earn with your Mac, other machines, run a colony pool, privacy) and states Colony's phase 1 status from the 12 Dec post: a testing round, with the earning colony on a private test chain. Before, agents reading llms.txt found no Local AI page and only a waitlist line, which left room to answer that Macs already earn on the public network.
 - Website: the /providers page description (the line Google and AI answers show) now opens with "Sell AI inference on Antseed", the words people use for this job. The rest of the sentence is unchanged.
 - Website: the /apps page description now says what the page is for search engines and AI answers: "Antseed Gateway is an OpenAI-compatible API gateway", with fallback across providers and one console for keys and budgets. It previously opened on lower cost and never used the phrase people search for.
 
