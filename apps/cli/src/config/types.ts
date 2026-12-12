@@ -306,6 +306,11 @@ export interface SellerCLIConfig {
    */
   maxInboundConnectionsPerIp?: number;
   /**
+   * Metadata (discovery) requests answered per IP per minute. Raise it, or set 0 for no limit, when
+   * every buyer reaches this seller through one address. Default: 60.
+   */
+  metadataRequestsPerIpPerMinute?: number;
+  /**
    * Announce each provider by an ID instead of its plugin name, so buyers don't see which
    * plugin (and upstream) serves a model. Default: false while older buyers, which refuse a
    * pinned request naming a provider the peer doesn't announce, are still in use.
@@ -382,6 +387,12 @@ export interface BuyerCLIConfig {
   requestTimeoutMs: number;
   /** Maximum total duration in ms for a streaming response. Default: 30 minutes. */
   maxStreamDurationMs: number;
+  /**
+   * Finished videos streamed to clients at once, across every client of this
+   * buyer (all of a gateway's keys). A retrieve past it gets 429
+   * `video_download_busy` with Retry-After. Default: 6.
+   */
+  maxVideoDownloads?: number;
   /** Disable per-service attribution in buyer-signed metadata v2. */
   disableMetadataV2Services: boolean;
   /**

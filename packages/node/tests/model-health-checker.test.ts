@@ -6,7 +6,7 @@ import {
   supportsHealthProbe,
   type ModelHealthEvent,
 } from '../src/health/model-health-checker.js';
-import type { Provider, ServiceHealthStatus, UpstreamAccountStatus } from '../src/interfaces/seller-provider.js';
+import { PROVIDER_BUSY_HEADER, type Provider, type ServiceHealthStatus, type UpstreamAccountStatus } from '../src/interfaces/seller-provider.js';
 import type { SerializedHttpRequest, SerializedHttpResponse } from '../src/types/http.js';
 
 type ProbeHandler = (req: SerializedHttpRequest) => Promise<SerializedHttpResponse>;
@@ -236,6 +236,25 @@ describe('ModelHealthChecker', () => {
     expect(provider.serviceHealth?.['model-a']).toBeUndefined();
   });
 
+  it('does not count a probe the provider was too busy to run, whatever its status', async () => {
+    const provider = makeProvider({
+      onRequest: async (req) => ({ ...jsonResponse(req.requestId, 503, { error: { message: 'Every worker for model-a is busy' } }), headers: { 'content-type': 'application/json', [PROVIDER_BUSY_HEADER]: '1' } }),
+    });
+    const checker = new ModelHealthChecker({ targets: [{ provider }], failureThreshold: 2 });
+
+    for (let i = 0; i < 4; i += 1) {
+      await checker.runSweep();
+    }
+    expect(failingServices(provider)).toEqual([]);
+    expect(checker.getSnapshot().find((entry) => entry.service === 'model-a')?.consecutiveFailures).toBe(0);
+    // The same 503 without the marker is a failure.
+    const broken = makeProvider({ onRequest: async (req) => jsonResponse(req.requestId, 503) });
+    const brokenChecker = new ModelHealthChecker({ targets: [{ provider: broken }], failureThreshold: 2 });
+    await brokenChecker.runSweep();
+    await brokenChecker.runSweep();
+    expect(failingServices(broken)).toEqual(['model-a', 'model-b']);
+  });
+
   it('marks a service failing after three 429 responses and recovers after a 200', async () => {
     const provider = makeProvider({
       onRequest: statusSequence({
@@ -366,6 +385,18 @@ describe('ModelHealthChecker', () => {
     await checker.runSweep();
     expect(failingServices(advertised)).toEqual(['model-a']);
     expect(probeProvider.serviceHealth).toBeUndefined();
+  });
+
+  it('probes through the provider\'s own health-probe hook when it has one, never its buyer request path', async () => {
+    const provider = makeProvider({
+      services: ['model-a', 'model-b'],
+      onRequest: async () => { throw new Error('the buyer request path must not be probed'); },
+      handleHealthProbe: statusSequence({ 'model-a': [500], 'model-b': [200] }),
+    });
+    const checker = new ModelHealthChecker({ targets: [{ provider }], failureThreshold: 1 });
+
+    await checker.runSweep();
+    expect(failingServices(provider)).toEqual(['model-a']);
   });
 
   it('picks the probe shape from the service API protocol', async () => {

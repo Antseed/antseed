@@ -263,12 +263,21 @@ Every event, from every product, includes this envelope:
     (the client's prompt cache key alone), `prompt_prefix` (a hash of the
     conversation's opening, for a known client that sends neither) or `none`.
     The key itself never leaves the process.
-  - `turn_bucket` (`1`, `2_5`, `6_20`, `21_plus`, or `unknown` for a
-    conversation that began before the buyer started): which turn of its
-    conversation this is. Omitted without a conversation.
+  - `turn_bucket` (`1`, `2_5`, `6_20`, `21_plus`, or `unknown`): which turn of
+    its conversation this is. When telemetry has no count for the conversation
+    yet, the turn is `unknown` if the request carries earlier turns (an
+    assistant message or tool call followed by more, or a
+    `previous_response_id`) or the buyer remembers a seller that answered the
+    conversation, whether or not that answer was counted (telemetry may have
+    been off, or dropped the count since); otherwise counting starts at `1`. An
+    `unknown` turn stays `unknown` while telemetry keeps that count. A buyer
+    that restarts remembers no seller, so a client that sends only its latest
+    prompt counts from `1` again. Omitted without a conversation.
   - `seller_choice`: `first_turn`, `kept_previous` (the seller that answered the
-    conversation's last turn answered this one), `switched`, `no_conversation`
-    or `no_answer` (the request did not succeed).
+    conversation's last turn answered this one), `switched`, `unknown_previous`
+    (a successful turn with an `unknown` turn number and no seller the buyer
+    remembers from before), `no_conversation` or `no_answer` (the request did not
+    succeed, or its answer was empty).
   - `switch_reason`, only when `switched`: `previous_failed` (it was tried and
     failed), `previous_cooling_down`, `previous_unhealthy` (failing lately),
     `previous_unavailable` (no longer offering the model), `previous_excluded`
@@ -321,7 +330,9 @@ Every event, from every product, includes this envelope:
     attempt alone, plus `empty_answer` (the seller answered with no text or
     tool call and another seller was asked). `none` on success.
   - `http_status`: this attempt's status (100–599) when it failed with one.
-  - `empty_answer`: the answer had no text or tool call.
+  - `empty_answer`: the answer the client got had no text or tool call: none
+    in it, no body or stream event at all, or nothing left once translated to
+    the client's protocol.
   - `streamed`, `duration_ms` (this attempt, from sending it until it
     ended) and `seller_ttft_ms` (this seller's time to first byte, omitted
     when it sent no answer).
@@ -331,7 +342,13 @@ Every event, from every product, includes this envelope:
 
 The buyer remembers each conversation's turn count and last seller in memory
 only (at most 5,000 conversations, the least recent dropped first), so the
-counts start over when the buyer restarts.
+counts start over when the buyer restarts, and when telemetry is turned off or
+on: turns it did not see are never counted, and a request still running across
+that change is not reported. The seller a turn is compared with is the one
+whose whole answer the buyer last finished writing to the client in that
+conversation, whether or not telemetry was on then. An answer that failed, was
+empty, was cut off, ended without its protocol's end signal, or that the buyer
+never finished writing does not count, and its own turn reports `no_answer`.
 
 A gateway's buyer sends the same events, never with a key, member, workspace
 or end-user id, name or label.

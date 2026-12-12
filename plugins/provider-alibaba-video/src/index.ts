@@ -1,17 +1,26 @@
 import type { AntseedProviderPlugin, Provider, ProviderRequestRefusal, SerializedHttpRequest, ServiceCapabilities, UpstreamAccountStatus } from '@antseed/node';
-import { MAX_SERVICE_NAME_LENGTH, VIDEO_DOWNLOAD_STREAM_HEADER, VIDEO_DOWNLOAD_STREAM_VERSION, isContentFreeLogging } from '@antseed/node';
-import { nativeVideoRoute, parseJsonObject, requestService } from '@antseed/api-adapter';
+import { isContentFreeLogging } from '@antseed/node';
+import { nativeVideoRoute, parseJsonObject, requestService, videoDurationSeconds } from '@antseed/api-adapter';
 import {
-  parseCsv,
   parseServiceAliasMap,
   parseServiceCapabilitiesJson,
-  parseServiceUnitBillingModelsJson,
+  MAX_CONCURRENCY_CONFIG_FIELD,
+  parseMaxConcurrency,
+  parseRequiredUnitPricing,
+  UNIT_BILLING_MODELS_CONFIG_FIELD,
+  MAX_VIDEO_DOWNLOADS_CONFIG_FIELD,
   createVideoResponseStreamer,
+  videoFrames,
+  parseMaxVideoDownloads,
   readVideoJson as readJson,
+  retrieveVideo,
+  VideoFile,
   videoDownloadError as error,
-  videoDownloadSignal,
   videoJsonResponse as json,
   videoSubmitTimeoutMs,
+  videoProviderBaseUrl,
+  videoProviderServices,
+  videoUrlList,
 } from '@antseed/provider-core';
 
 /** Model Studio's Singapore endpoint. API keys belong to one region. */
@@ -25,7 +34,6 @@ const PROTOCOL = 'fal-video';
 const CREATE_PATH = '/api/v1/services/aigc/video-generation/video-synthesis';
 const TASKS_PATH = '/api/v1/tasks';
 const ACCOUNT_CHECK_PATH = '/compatible-mode/v1/models';
-const MAX_ACTIVE_DOWNLOADS = 2;
 const HEALTH_CHECK_TIMEOUT_MS = 15_000;
 
 /** Request fields the seller translates, announced to buyers unless the seller configured its own list. */
@@ -47,30 +55,21 @@ export function alibabaRequestProblem(input: Record<string, unknown>): string | 
   if (unsupported) return `${unsupported} is not supported by this seller`;
   // The buyer pays for `duration`, and Model Studio picks its own length without one.
   if (input.duration === undefined || input.duration === null) return 'duration is required: this service is paid by the second';
+  // A spelling billing can't read (such as "5.0") would be left out of the task, and Model Studio would pick its own length.
+  if (typeof videoDurationSeconds(input.duration) !== 'number') return 'duration must be a whole number of seconds';
   return null;
-}
-
-function firstString(input: Record<string, unknown>, fields: readonly string[]): string | undefined {
-  for (const field of fields) {
-    const value = input[field];
-    if (typeof value === 'string' && value.length > 0) return value;
-  }
-  return undefined;
 }
 
 /** Model Studio's task body for an Antseed create. */
 export function alibabaTaskBody(model: string, input: Record<string, unknown>): Record<string, unknown> {
-  const firstFrame = firstString(input, ['start_image_url', 'image_url']);
-  const lastFrame = firstString(input, ['end_image_url']);
-  const references = Array.isArray(input.reference_image_urls)
-    ? input.reference_image_urls.filter((url): url is string => typeof url === 'string' && url.length > 0)
-    : [];
+  const { first: firstFrame, last: lastFrame } = videoFrames(input);
+  const references = videoUrlList(input.reference_image_urls);
   const media = [
     ...(firstFrame ? [{ type: 'first_frame', url: firstFrame }] : []),
     ...(lastFrame ? [{ type: 'last_frame', url: lastFrame }] : []),
     ...references.map(url => ({ type: 'reference_image', url })),
   ];
-  const duration = typeof input.duration === 'string' ? Number(input.duration.trim().replace(/s$/, '')) : input.duration;
+  const duration = videoDurationSeconds(input.duration) ?? undefined;
   return {
     model,
     input: {
@@ -108,29 +107,21 @@ const plugin: AntseedProviderPlugin = {
     { key: 'ALIBABA_VIDEO_API_KEY', label: 'Model Studio API Key', type: 'secret', required: true },
     { key: 'ANTSEED_ALLOWED_SERVICES', label: 'Services', type: 'string[]', required: true },
     { key: 'ANTSEED_SERVICE_ALIAS_MAP_JSON', label: 'Service Aliases', type: 'string' },
-    { key: 'ANTSEED_SERVICE_UNIT_BILLING_MODELS_JSON', label: 'Unit Pricing', type: 'string', required: true },
+    UNIT_BILLING_MODELS_CONFIG_FIELD,
     { key: 'ANTSEED_SERVICE_CAPABILITIES_JSON', label: 'Capabilities', type: 'string' },
-    { key: 'ANTSEED_MAX_CONCURRENCY', label: 'Concurrency', type: 'number', default: 10 },
+    MAX_CONCURRENCY_CONFIG_FIELD,
+    MAX_VIDEO_DOWNLOADS_CONFIG_FIELD,
   ],
   createProvider(config): Provider {
     const apiKey = config['ALIBABA_VIDEO_API_KEY']?.trim();
     if (!apiKey) throw new Error('ALIBABA_VIDEO_API_KEY is required');
-    const baseUrl = (config['ALIBABA_VIDEO_BASE_URL']?.trim() || ALIBABA_DEFAULT_BASE_URL).replace(/\/+$/, '');
-    const url = new URL(baseUrl);
-    if (!['http:', 'https:'].includes(url.protocol) || url.username || url.password || url.search || url.hash) {
-      throw new Error('ALIBABA_VIDEO_BASE_URL must be an HTTP(S) URL without credentials, query, or fragment');
-    }
+    const baseUrl = videoProviderBaseUrl(config['ALIBABA_VIDEO_BASE_URL'], ALIBABA_DEFAULT_BASE_URL, 'ALIBABA_VIDEO_BASE_URL');
 
-    const services = parseCsv(config['ANTSEED_ALLOWED_SERVICES']);
-    if (services.length === 0) throw new Error('ANTSEED_ALLOWED_SERVICES is required');
-    const tooLong = services.find(service => service.length > MAX_SERVICE_NAME_LENGTH);
-    if (tooLong) throw new Error(`Service ID is longer than ${MAX_SERVICE_NAME_LENGTH} characters: ${tooLong}`);
+    const services = videoProviderServices(config['ANTSEED_ALLOWED_SERVICES']);
     const aliases = parseServiceAliasMap(config['ANTSEED_SERVICE_ALIAS_MAP_JSON']);
-    const serviceUnitBillingModels = parseServiceUnitBillingModelsJson(config['ANTSEED_SERVICE_UNIT_BILLING_MODELS_JSON']);
-    const missingPricing = services.find(service => !serviceUnitBillingModels?.[service]?.[PROTOCOL]);
-    if (missingPricing) throw new Error(`Missing ${PROTOCOL} unit pricing for ${missingPricing}`);
-    const maxConcurrency = Number(config['ANTSEED_MAX_CONCURRENCY'] ?? 10);
-    if (!Number.isSafeInteger(maxConcurrency) || maxConcurrency < 1) throw new Error('ANTSEED_MAX_CONCURRENCY must be a positive integer');
+    const serviceUnitBillingModels = parseRequiredUnitPricing(config, services, PROTOCOL);
+    const maxConcurrency = parseMaxConcurrency(config);
+    const maxDownloads = parseMaxVideoDownloads(config);
     const configuredCapabilities = parseServiceCapabilitiesJson(config['ANTSEED_SERVICE_CAPABILITIES_JSON']);
     const authorization = `Bearer ${apiKey}`;
 
@@ -190,7 +181,7 @@ const plugin: AntseedProviderPlugin = {
       }
     };
 
-    const streamUpstream = createVideoResponseStreamer(MAX_ACTIVE_DOWNLOADS);
+    const streamUpstream = createVideoResponseStreamer(maxDownloads);
 
     return {
       name: 'alibaba-video',
@@ -224,14 +215,9 @@ const plugin: AntseedProviderPlugin = {
         const { videoRoute, service } = route(request);
         if (videoRoute?.action !== 'retrieve') return handleRequest(request);
         if (!service || !videoRoute.resourceId) return error(request, 400, 'unsupported_video_request', 'Unsupported video service or request_id');
-        if (request.headers[VIDEO_DOWNLOAD_STREAM_HEADER] !== VIDEO_DOWNLOAD_STREAM_VERSION || !callbacks.signal) {
-          return error(request, 400, 'unsupported_video_download', 'A streaming video download is required');
-        }
-
-        const download = videoDownloadSignal(callbacks.signal);
-        let streaming = false;
-        try {
-          const response = await fetch(`${baseUrl}${TASKS_PATH}/${videoRoute.resourceId}`, { headers: { authorization }, redirect: 'error', signal: download.signal });
+        const taskId = videoRoute.resourceId;
+        return retrieveVideo(request, callbacks, streamUpstream, 'Model Studio', async (signal) => {
+          const response = await fetch(`${baseUrl}${TASKS_PATH}/${taskId}`, { headers: { authorization }, redirect: 'error', signal });
           const task = await readJson(response);
           // A temporary error must not end the job: FAILED releases its payment channel.
           if (!response.ok) {
@@ -252,7 +238,7 @@ const plugin: AntseedProviderPlugin = {
               // FAILED lets the seller release the job's one-off payment channel at once.
               const reason = alibabaErrorReason(output as Record<string, unknown>) ?? `Model Studio reports the job ${output.task_status}`;
               // A moderation reason can describe the buyer's prompt or media.
-              console.warn(`[alibaba-video] ${service} job ${videoRoute.resourceId} failed${isContentFreeLogging() ? '' : `: ${reason}`}`);
+              console.warn(`[alibaba-video] ${service} job ${taskId} failed${isContentFreeLogging() ? '' : `: ${reason}`}`);
               return json(request, 200, { status: 'FAILED', error: reason });
             }
             case 'SUCCEEDED':
@@ -264,15 +250,10 @@ const plugin: AntseedProviderPlugin = {
             return error(request, 502, 'video_download_unavailable', 'Model Studio result has no video');
           }
           // Result URLs are signed; never send the seller key to them.
-          const file = await fetch(output.video_url, { headers: { 'accept-encoding': 'identity' }, signal: download.signal });
-          streaming = true;
-          return await streamUpstream(request, file, callbacks, download);
-        } catch (cause) {
-          if (streaming) throw cause;
-          return error(request, download.signal.aborted ? 504 : 502, 'video_download_failed', 'Could not retrieve video from Model Studio');
-        } finally {
-          download.done();
-        }
+          // Model Studio's result links have been fetched following redirects; only https ones are followed.
+          // Fetched only once a download slot is free, so a busy seller never opens the file.
+          return VideoFile.at(output.video_url, signal, { followHttpsRedirects: true });
+        });
       },
     };
   },

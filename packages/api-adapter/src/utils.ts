@@ -1,13 +1,27 @@
 import { estimateTokenCount } from 'tokenx';
+import { sameCanonicalModel } from '@antseed/protocol';
 import type { SerializedHttpResponse, SerializedHttpResponseChunk } from './types.js';
 import { isSpeechAudio } from './speech-audio.js';
 
 const encoder = new TextEncoder();
 const decoder = new TextDecoder();
 
+export type StreamingResponseOutcome =
+  | 'completed'
+  | 'incomplete'
+  | 'no_answer'
+  | 'error'
+  | 'cut_off';
+
 export interface StreamingResponseAdapter {
   adaptStart(response: SerializedHttpResponse): SerializedHttpResponse;
   adaptChunk(chunk: SerializedHttpResponseChunk): SerializedHttpResponseChunk[];
+  /**
+   * Canonical terminal verdict of the translated stream, or `null` until the stream has ended.
+   * For a Responses client `'no_answer'` ends the stream as `response.failed`; Messages and
+   * Chat Completions clients still receive their normal closing frames.
+   */
+  outcome?(): StreamingResponseOutcome | null;
 }
 
 export interface ParsedSseEvent {
@@ -15,9 +29,9 @@ export interface ParsedSseEvent {
   data: string;
 }
 
-export function parseJsonObject(body: Uint8Array): Record<string, unknown> | null {
+export function parseJsonObject(body: Uint8Array | string): Record<string, unknown> | null {
   try {
-    const parsed = JSON.parse(decoder.decode(body)) as unknown;
+    const parsed = JSON.parse(typeof body === 'string' ? body : decoder.decode(body)) as unknown;
     if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
       return null;
     }
@@ -39,8 +53,129 @@ export function openAIResponsesMessageId(responseId: string): string {
   return `msg_${responseId}_1`;
 }
 
+/**
+ * Marks reasoning this adapter made from a chat model's reasoning: a Responses `reasoning` item's
+ * `encrypted_content` and a Messages `thinking` block's `signature`, which a client keeps and sends
+ * back unchanged. Both hold the marker and the model the request asked for (the seller's label only
+ * when the request named none): the reasoning goes back only to a request for that model.
+ */
+export const ADAPTER_REASONING_TAG = 'antseed.reasoning.v1:';
+
+/**
+ * The `signature` of a `thinking` block this adapter made: the tag, the model, and after a `#` the
+ * answer's id, so that no two blocks share one. Model ids hold `:` and `/`, so the id comes last.
+ * The `.`, `:` and `#` keep it from reading as base64, the form of a real Messages signature.
+ */
+export function adapterThinkingSignature(model: string, responseId: string): string {
+  return `${ADAPTER_REASONING_TAG}${model}#${responseId}`;
+}
+
+/**
+ * The thoughts of a Messages history `thinking` block, when this adapter made the block for a
+ * request for `model` (see `adapterThinkingSignature`). Any other block gives nothing: one with no
+ * signature or another provider's, thoughts for another model (by `sameCanonicalModel`, as for
+ * Responses items), sealed reasoning, and `redacted_thinking`. The model is what stands before the
+ * last `#`, so a response id that itself holds a `#` reads as another model: that block never goes back,
+ * and `withoutAdapterThinkingBlocks` still removes it.
+ */
+export function adapterThinkingTextFor(block: Record<string, unknown>, model: string | null): string {
+  if (block.type !== 'thinking' || typeof block.thinking !== 'string' || model === null) return '';
+  if (typeof block.signature !== 'string' || !block.signature.startsWith(ADAPTER_REASONING_TAG)) return '';
+  const tagged = block.signature.slice(ADAPTER_REASONING_TAG.length);
+  const idStart = tagged.lastIndexOf('#');
+  if (idStart <= 0 || !sameCanonicalModel(tagged.slice(0, idStart), model)) return '';
+  return isEncryptedReasoning(block, block.thinking) ? '' : block.thinking;
+}
+
+/**
+ * A chat model's reasoning as a Responses `reasoning` item: the text as `reasoning_text` content,
+ * which a Responses client keeps in its history and sends back, tagged with `model` (see the tag).
+ */
+export function openAIResponsesReasoningItem(responseId: string, text: string, model: string): Record<string, unknown> {
+  return {
+    type: 'reasoning',
+    id: `rs_${responseId}_0`,
+    summary: [],
+    content: [{ type: 'reasoning_text', text }],
+    encrypted_content: `${ADAPTER_REASONING_TAG}${model}`,
+  };
+}
+
+/** Whether a Responses input item is a reasoning item this adapter made (see `openAIResponsesReasoningItem`). */
+export function isAdapterReasoningItem(item: Record<string, unknown>): boolean {
+  return item.type === 'reasoning'
+    && typeof item.encrypted_content === 'string'
+    && item.encrypted_content.startsWith(ADAPTER_REASONING_TAG);
+}
+
+/**
+ * The reasoning text of a Responses input `reasoning` item, when this adapter made the item for a
+ * request for `model`. Reasoning for another model, and any item the adapter did not make (a
+ * summary, another provider's encrypted state), gives nothing: a model gets back only its own.
+ *
+ * "The same model" is the rule routing uses (`sameCanonicalModel`): sellers spell one model
+ * `kimi-k3.1-pro`, `kimi-k3-1-pro` or `moonshotai/Kimi-K3.1-Pro`, and a thread can move between them.
+ */
+export function responsesReasoningTextFor(item: Record<string, unknown>, model: string | null): string {
+  if (!isAdapterReasoningItem(item) || !Array.isArray(item.content) || model === null) return '';
+  const author = (item.encrypted_content as string).slice(ADAPTER_REASONING_TAG.length);
+  if (!sameCanonicalModel(author, model)) return '';
+  return item.content
+    .filter((part): part is Record<string, unknown> => Boolean(part) && typeof part === 'object')
+    .filter((part) => part.type === 'reasoning_text' && typeof part.text === 'string')
+    .map((part) => part.text as string)
+    .join('');
+}
+
 export function openAIResponsesFunctionCallId(callId: string): string {
   return callId.startsWith('fc_') ? callId : `fc_${callId}`;
+}
+
+/** Whether an SSE event type or name reports a failure: an Anthropic `error` or an OpenAI Responses `response.failed`. */
+export function isStreamErrorType(type: unknown): boolean {
+  return type === 'error' || type === 'response.failed';
+}
+
+/** Whether a parsed stream event reports a failure: an error event in the OpenAI chat, OpenAI Responses or Anthropic Messages stream. */
+export function isStreamError(event: Record<string, unknown>): boolean {
+  const error = event.error;
+  return isStreamErrorType(event.type) || (Boolean(error) && typeof error === 'object' && !Array.isArray(error));
+}
+
+/**
+ * Splits streamed SSE text into line fragments across chunk boundaries,
+ * handling LF (`\n`), bare CR (`\r`), and CRLF (`\r\n`) split across chunks.
+ * Calls `onFragment(start, end, endsLine)` for each slice `text.slice(start, end)`
+ * without its line terminator; `endsLine` is true when a line break ended it.
+ * Empty input is a no-op so an empty chunk between `\r` and `\n` keeps them one break.
+ */
+export class SseLineScanner {
+  private _pendingCr = false;
+
+  push(text: string, onFragment: (start: number, end: number, endsLine: boolean) => void): void {
+    if (text.length === 0) return;
+    let i = 0;
+    if (this._pendingCr) {
+      this._pendingCr = false;
+      if (text.charCodeAt(0) === 0x0a) i = 1;
+    }
+    while (i < text.length) {
+      let end = i;
+      while (end < text.length) {
+        const code = text.charCodeAt(end);
+        if (code === 0x0a || code === 0x0d) break;
+        end += 1;
+      }
+      const endsLine = end < text.length;
+      onFragment(i, end, endsLine);
+      if (!endsLine) return;
+      if (text.charCodeAt(end) === 0x0d) {
+        if (end + 1 === text.length) this._pendingCr = true;
+        else if (text.charCodeAt(end + 1) === 0x0a) end += 1;
+      }
+      i = end + 1;
+    }
+  }
 }
 
 export function parseJsonSafe(raw: string): unknown {
@@ -69,7 +204,66 @@ export interface TokenUsage {
   cachedInputTokens: number;
 }
 
-export const RESPONSES_FINAL_ANSWER_TOOL = 'final_answer';
+/**
+ * A reply's usage as translation carries it: the counts billing reads, plus how many of the output
+ * tokens were reasoning when the reply itemises that. Billing reads `TokenUsage` (`extractUsage`)
+ * and never this.
+ */
+export interface ReportedUsage extends TokenUsage {
+  /** Reasoning tokens, a part of `outputTokens`. A reported 0 is kept; absent when the reply itemises none. */
+  reasoningTokens?: number;
+}
+
+/** Where each API itemises reasoning inside its usage object: `[details, count]`. */
+const REASONING_TOKEN_FIELDS = {
+  'openai-chat-completions': ['completion_tokens_details', 'reasoning_tokens'],
+  'openai-responses': ['output_tokens_details', 'reasoning_tokens'],
+  'anthropic-messages': ['output_tokens_details', 'thinking_tokens'],
+} as const;
+
+/** The usage object of a reply or stream event, wherever its API puts it (see `extractUsage`). */
+function usageObjectOf(parsed: Record<string, unknown>): Record<string, unknown> {
+  for (const holder of [parsed, parsed.response, parsed.message]) {
+    if (!holder || typeof holder !== 'object') continue;
+    const usage = (holder as Record<string, unknown>).usage;
+    if (usage && typeof usage === 'object') return usage as Record<string, unknown>;
+  }
+  return {};
+}
+
+/** A protocol whose usage itemises reasoning. */
+export type ReasoningUsageProtocol = keyof typeof REASONING_TOKEN_FIELDS;
+
+/**
+ * `extractUsage`, with the reasoning token count when the reply itemises one where `protocol`,
+ * the reply's own, puts it. Another protocol's field in the same usage object is not read.
+ */
+export function extractReportedUsage(parsed: Record<string, unknown>, protocol: ReasoningUsageProtocol): ReportedUsage {
+  const [detailsField, countField] = REASONING_TOKEN_FIELDS[protocol];
+  const details = usageObjectOf(parsed)[detailsField];
+  const count = details && typeof details === 'object' ? (details as Record<string, unknown>)[countField] : undefined;
+  return typeof count === 'number' && Number.isFinite(count) && count >= 0
+    ? { ...extractUsage(parsed), reasoningTokens: Math.floor(count) }
+    : extractUsage(parsed);
+}
+
+/** The reasoning token count as `protocol` itemises it in a usage object; nothing when the reply reported none. */
+export function reasoningUsageFields(
+  usage: ReportedUsage,
+  protocol: ReasoningUsageProtocol,
+): Record<string, unknown> {
+  if (usage.reasoningTokens === undefined) return {};
+  const [detailsField, countField] = REASONING_TOKEN_FIELDS[protocol];
+  return { [detailsField]: { [countField]: usage.reasoningTokens } };
+}
+
+/**
+ * `end_turn` for a chat answer translated to Responses: the turn ends exactly when the answer
+ * makes no tool call. Whether text is a finished answer is the model's to say, not the adapter's.
+ */
+export function responsesEndTurn(toolCallCount: number): boolean {
+  return toolCallCount === 0;
+}
 
 /** Plain API-shape facts parsed from image generation requests. */
 export interface ImageRequestFacts {
@@ -310,7 +504,7 @@ export function isImageEditPath(path: string): boolean {
   return path.split('?')[0]?.toLowerCase() === '/v1/images/edits';
 }
 
-interface MultipartPart {
+export interface MultipartPart {
   name: string;
   /** Whether the part names a filename (a file part). */
   isFile: boolean;
@@ -320,7 +514,7 @@ interface MultipartPart {
 }
 
 /** Calls `visit` for each part of a multipart/form-data body; false when the content type names no boundary. */
-function forEachMultipartPart(
+export function forEachMultipartPart(
   body: Uint8Array,
   contentType: string | undefined,
   visit: (part: MultipartPart) => void,
@@ -442,7 +636,8 @@ export function isDeliveredImageOutput(value: unknown): boolean {
   return isNonEmptyString(item.b64_json) || isNonEmptyString(item.url);
 }
 
-function isNonEmptyString(value: unknown): boolean {
+/** Whether a value is a string that holds more than whitespace. */
+export function isNonEmptyString(value: unknown): value is string {
   return typeof value === 'string' && value.trim().length > 0;
 }
 
@@ -462,6 +657,45 @@ function toStringContentBlock(block: Record<string, unknown>): string {
   return '';
 }
 
+/** Whether reasoning has anything to show: whitespace alone makes no thinking block or reasoning item. */
+export function hasReasoningText(text: string): boolean {
+  return text.trim().length > 0;
+}
+
+/**
+ * The reasoning a Chat Completions message or stream delta carries. Kimi, DeepSeek and most
+ * OpenAI-compatible servers name it `reasoning_content`; some relays name it `reasoning`. A server
+ * that sends both sends the same text twice, so only one is read.
+ */
+export function chatReasoningText(message: Record<string, unknown>): string {
+  const field = chatReasoningField(message);
+  return isEncryptedReasoning(message, field) ? '' : field;
+}
+
+function chatReasoningField(message: Record<string, unknown>): string {
+  if (typeof message.reasoning_content === 'string' && message.reasoning_content.length > 0) return message.reasoning_content;
+  return typeof message.reasoning === 'string' ? message.reasoning : '';
+}
+
+/** How a relay marks an encrypted reasoning item it passes in a chat reasoning field. */
+const ENCRYPTED_REASONING_PREFIX = '__ENCRYPTED_REASONING__';
+
+/**
+ * Whether a chat message or delta's reasoning `field` holds an encrypted reasoning item instead of
+ * text: the relay marks it `reasoning_encrypted: true` or prefixes it `__ENCRYPTED_REASONING__`.
+ */
+export function isEncryptedReasoning(message: Record<string, unknown>, field: unknown): boolean {
+  return message.reasoning_encrypted === true || (typeof field === 'string' && field.includes(ENCRYPTED_REASONING_PREFIX));
+}
+
+/** How many characters at the end of `text` could be the start of the encrypted-reasoning marker. */
+function possibleMarkerStartLength(text: string): number {
+  for (let length = Math.min(text.length, ENCRYPTED_REASONING_PREFIX.length - 1); length > 0; length--) {
+    if (ENCRYPTED_REASONING_PREFIX.startsWith(text.slice(text.length - length))) return length;
+  }
+  return 0;
+}
+
 export function toStringContent(value: unknown): string {
   if (typeof value === 'string') return value;
   if (value === null || value === undefined) return '';
@@ -478,37 +712,189 @@ export function toStringContent(value: unknown): string {
   return String(value);
 }
 
+/** Canonical stop reason for an OpenAI Responses answer (streamed or buffered). */
+export function openAIResponsesStopReason(
+  response: Record<string, unknown>,
+  hasToolCalls: boolean,
+): string | null {
+  if (response.status === 'incomplete') {
+    const details = response.incomplete_details && typeof response.incomplete_details === 'object' && !Array.isArray(response.incomplete_details)
+      ? response.incomplete_details as Record<string, unknown>
+      : {};
+    if (details.reason === 'max_output_tokens') return 'length';
+    if (details.reason === 'content_filter') return 'content_filter';
+    return typeof details.reason === 'string' && details.reason.length > 0 ? details.reason : null;
+  }
+
+  return hasToolCalls ? 'tool_calls' : 'stop';
+}
+
+/** How a Responses answer reports a canonical finish reason: one cut at a limit is `incomplete`, with the reason. */
+export function openAIResponsesEnding(finishReason: string | null): {
+  status: 'completed' | 'incomplete';
+  incomplete_details?: { reason: string };
+} {
+  if (finishReason === 'length') return { status: 'incomplete', incomplete_details: { reason: 'max_output_tokens' } };
+  if (finishReason === 'content_filter') return { status: 'incomplete', incomplete_details: { reason: 'content_filter' } };
+  return { status: 'completed' };
+}
+
+/**
+ * The status of one item of a Responses answer, streamed or not. An answer cut at a limit was cut in the item it
+ * was writing (`writtenLast`), and in any tool call whose arguments stop mid-value or never arrived (`toolClosed`
+ * marks a closed no-argument Anthropic tool block whose empty streamed arguments are complete); the other items
+ * are whole.
+ */
+export function openAIResponsesItemStatus(
+  ending: { status: 'completed' | 'incomplete' },
+  writtenLast: boolean,
+  toolArguments?: unknown,
+  toolClosed = false,
+): 'completed' | 'incomplete' {
+  if (ending.status === 'completed') return 'completed';
+  return writtenLast || !toolArgumentsWhole(toolArguments, toolClosed) ? 'incomplete' : 'completed';
+}
+
+/** Whether a tool call's arguments end where they should: a structured object, a closed no-arg block, or one whole JSON value. */
+function toolArgumentsWhole(args: unknown, allowEmpty = false): boolean {
+  if (typeof args !== 'string') return true;
+  if (args.trim() === '') return allowEmpty;
+  try {
+    JSON.parse(args);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+export function anthropicStopReasonToCanonical(stopReason: unknown): string | null {
+  if (typeof stopReason !== 'string' || stopReason.length === 0) return null;
+  if (stopReason === 'end_turn') return 'stop';
+  if (stopReason === 'max_tokens' || stopReason === 'model_context_window_exceeded') return 'length';
+  if (stopReason === 'tool_use') return 'tool_calls';
+  return stopReason;
+}
+
+export function openAIResponsesUsage(usage: ReportedUsage): Record<string, unknown> {
+  return {
+    input_tokens: usage.inputTokens,
+    output_tokens: usage.outputTokens,
+    total_tokens: usage.inputTokens + usage.outputTokens,
+    ...(usage.cachedInputTokens > 0
+      ? { input_tokens_details: { cached_tokens: usage.cachedInputTokens } }
+      : {}),
+    ...reasoningUsageFields(usage, 'openai-responses'),
+  };
+}
+
+/** Extracts visible text and refusal text from a Responses message `content` array or string. */
+export function textFromResponsesContent(value: unknown): string {
+  if (typeof value === 'string') return value;
+  if (!Array.isArray(value)) return '';
+  return value
+    .filter((part): part is Record<string, unknown> => Boolean(part) && typeof part === 'object')
+    .map((part) => (
+      typeof part.text === 'string'
+        ? part.text
+        : typeof part.refusal === 'string'
+          ? part.refusal
+          : ''
+    ))
+    .filter((text) => text.length > 0)
+    .join('\n');
+}
+
+export function openAIChatFinishReason(
+  finishReason: string | null,
+  incomplete: boolean,
+  hasToolCalls = false,
+): string | null {
+  if (incomplete) return finishReason === 'length' || finishReason === 'content_filter' ? finishReason : null;
+  return finishReason ?? (hasToolCalls ? 'tool_calls' : 'stop');
+}
+
 export function mapFinishReasonToAnthropicStopReason(value: unknown): string | null {
   if (typeof value !== 'string' || value.length === 0) return null;
   if (value === 'stop') return 'end_turn';
   if (value === 'length') return 'max_tokens';
   if (value === 'tool_calls' || value === 'function_call') return 'tool_use';
+  if (value === 'content_filter') return 'refusal';
   return value;
 }
 
-export function parseSseBuffer(buffer: string): { events: ParsedSseEvent[]; remainder: string } {
-  const normalized = buffer.replace(/\r\n/g, '\n');
-  const blocks = normalized.split('\n\n');
-  const remainder = blocks.pop() ?? '';
-  const events: ParsedSseEvent[] = [];
+/**
+ * Splits decoded SSE text pushed chunk by chunk into complete blocks (LF line
+ * ends), supporting LF (`\n`) and CRLF (`\r\n`) line endings including CRLF
+ * split across chunk boundaries.
+ */
+export class SseBlockScanner {
+  private _partial = '';
+  private _block: string[] = [];
 
-  for (const block of blocks) {
-    const lines = block.split('\n');
-    let event: string | null = null;
-    const dataLines: string[] = [];
-    for (const line of lines) {
-      if (line.startsWith('event: ')) {
-        event = line.slice('event: '.length);
-      } else if (line.startsWith('data: ')) {
-        dataLines.push(line.slice('data: '.length));
+  push(text: string): string[] {
+    const blocks: string[] = [];
+    let start = 0;
+    for (;;) {
+      const nl = text.indexOf('\n', start);
+      if (nl === -1) break;
+      const raw = this._partial.length > 0 ? this._partial + text.slice(start, nl) : text.slice(start, nl);
+      this._partial = '';
+      const line = raw.endsWith('\r') ? raw.slice(0, -1) : raw;
+      if (line.length === 0) {
+        if (this._block.length > 0) {
+          blocks.push(this._block.join('\n'));
+          this._block = [];
+        }
+      } else {
+        this._block.push(line);
       }
+      start = nl + 1;
     }
-    if (dataLines.length > 0) {
-      events.push({ event, data: dataLines.join('\n') });
+    if (start < text.length) {
+      this._partial += text.slice(start);
     }
+    return blocks;
   }
 
-  return { events, remainder };
+  /** Returns any unfinished block at EOF (LF-joined, with no trailing line break), or null if empty. */
+  flush(): string | null {
+    if (this._partial.length > 0) {
+      this._block.push(this._partial);
+      this._partial = '';
+    }
+    if (this._block.length === 0) return null;
+    const block = this._block.join('\n');
+    this._block = [];
+    return block;
+  }
+}
+
+/** Reads one block's fields as the WHATWG standard defines them (LF or CRLF lines); null for a block with no data. */
+export function parseSseBlock(block: string): ParsedSseEvent | null {
+  let event: string | null = null;
+  const dataLines: string[] = [];
+  for (const rawLine of block.split('\n')) {
+    const line = rawLine.endsWith('\r') ? rawLine.slice(0, -1) : rawLine;
+    // The name ends at the first colon, and one space after the colon is not
+    // part of the value. A line with no colon is a name with an empty value.
+    // A comment has an empty name, so like `id` and `retry` it is not read.
+    const colon = line.indexOf(':');
+    const field = colon === -1 ? line : line.slice(0, colon);
+    const value = colon === -1 ? '' : line.slice(colon + 1).replace(/^ /, '');
+    if (field === 'event') {
+      event = value || null;
+    } else if (field === 'data') {
+      dataLines.push(value);
+    }
+  }
+  return dataLines.length > 0 ? { event, data: dataLines.join('\n') } : null;
+}
+
+/** Parses a complete SSE buffer into its events; `remainder` is any unfinished trailing block (LF-joined, not resumable across chunk boundaries). */
+export function parseSseBuffer(buffer: string): { events: ParsedSseEvent[]; remainder: string } {
+  const scanner = new SseBlockScanner();
+  const events = scanner.push(buffer).flatMap((block) => parseSseBlock(block) ?? []);
+  return { events, remainder: scanner.flush() ?? '' };
 }
 
 export function encodeSseEvents(events: Array<{ event?: string; data: unknown | string }>): Uint8Array {
@@ -521,6 +907,29 @@ export function encodeSseEvents(events: Array<{ event?: string; data: unknown | 
     chunks.push(`data: ${data}\n\n`);
   }
   return encoder.encode(chunks.join(''));
+}
+
+/** The message of an error body in any of the standards, or a generic one. */
+export function extractErrorMessage(parsed: Record<string, unknown>): string {
+  const error = parsed.error;
+  if (error && typeof error === 'object' && !Array.isArray(error)) {
+    const message = (error as Record<string, unknown>).message;
+    if (typeof message === 'string' && message.length > 0) return message;
+  }
+  if (typeof parsed.message === 'string' && parsed.message.length > 0) return parsed.message;
+  if (typeof error === 'string' && error.length > 0) return error;
+  return 'Upstream error';
+}
+
+/**
+ * Whether an SSE event reports a failure, in any of the standards: an `event: error` frame (a seller's
+ * relay sends plain text, a vendor JSON), an event of type `error`, or a chunk with an `error` field.
+ */
+export function isSseFailure(event: ParsedSseEvent, parsed: unknown): boolean {
+  if (event.event === 'error') return true;
+  if (!parsed || typeof parsed !== 'object') return false;
+  const { type, error } = parsed as Record<string, unknown>;
+  return type === 'error' || Boolean(error);
 }
 
 export function makeStreamingStartResponse(response: SerializedHttpResponse): SerializedHttpResponse {
@@ -587,16 +996,20 @@ export function parseChatCompletionResponse(
 export interface ChatStreamFinishInfo {
   id: string;
   model: string;
-  usage: TokenUsage;
+  usage: ReportedUsage;
   finishReason: string | null;
   toolCalls: Array<{ index: number; id: string; name: string; arguments: string }>;
 }
 
 export interface ChatStreamCallbacks {
   onText(delta: string): void;
+  onReasoning?(delta: string): void;
   onToolCallStart(index: number, id: string, name: string): void;
   onToolCallDelta(index: number, id: string, argumentsDelta: string): void;
+  /** The stream ended after saying so, with a `finish_reason` or `[DONE]`. */
   onFinish(info: ChatStreamFinishInfo): void;
+  /** The stream reported a failure before saying it finished. `failure` is the event's parsed data. */
+  onError(failure: unknown): void;
 }
 
 export interface ChatStreamParser {
@@ -609,12 +1022,13 @@ export function createChatStreamParser(
   callbacks: ChatStreamCallbacks,
   fallbacks?: { id?: string; model?: string },
 ): ChatStreamParser {
-  let rawBuffer = '';
+  const sseBlocks = new SseBlockScanner();
   const streamDecoder = new TextDecoder();
   let id = fallbacks?.id ?? '';
   let model = fallbacks?.model ?? 'unknown';
-  let usage: TokenUsage = { inputTokens: 0, outputTokens: 0, freshInputTokens: 0, cachedInputTokens: 0 };
+  let usage: ReportedUsage = { inputTokens: 0, outputTokens: 0, freshInputTokens: 0, cachedInputTokens: 0 };
   let finishReason: string | null = null;
+  let sawDoneMarker = false;
   const toolCalls = new Map<number, { id: string; name: string; arguments: string }>();
   // Upstream `index` -> our tool call slot. Some OpenAI-compatible upstreams
   // send parallel calls under one index (or none) and tell them apart only by
@@ -623,20 +1037,54 @@ export function createChatStreamParser(
   const slotByIndex = new Map<number, number>();
   const slotById = new Map<string, number>();
   let lastSlot: number | null = null;
+  // Once any reasoning is encrypted, the rest of this answer's reasoning is dropped: an encrypted
+  // item continues in later deltas without its marker. Text that may be the start of the marker
+  // (`__ENCRYPTED_` with `REASONING__…` in the next delta) is held back until the next delta decides.
+  let reasoningEncrypted = false;
+  let heldReasoning = '';
+  const flushHeldReasoning = () => {
+    if (heldReasoning.length > 0 && !reasoningEncrypted) callbacks.onReasoning?.(heldReasoning);
+    heldReasoning = '';
+  };
+  const onReasoningDelta = (deltaFields: Record<string, unknown>, reasoningDelta: string) => {
+    if (reasoningEncrypted) return;
+    if (deltaFields.reasoning_encrypted === true) {
+      reasoningEncrypted = true;
+      heldReasoning = '';
+      return;
+    }
+    const text = heldReasoning + reasoningDelta;
+    const marker = text.indexOf(ENCRYPTED_REASONING_PREFIX);
+    if (marker >= 0) {
+      reasoningEncrypted = true;
+      heldReasoning = '';
+      if (marker > 0) callbacks.onReasoning?.(text.slice(0, marker));
+      return;
+    }
+    const held = possibleMarkerStartLength(text);
+    heldReasoning = text.slice(text.length - held);
+    if (text.length > held) callbacks.onReasoning?.(text.slice(0, text.length - held));
+  };
 
   return {
     getId: () => id,
     getModel: () => model,
     feed(data, done) {
-      if (data.length > 0) {
-        rawBuffer += streamDecoder.decode(data, { stream: !done });
-      }
-      const { events, remainder } = parseSseBuffer(rawBuffer);
-      rawBuffer = remainder;
+      const decoded = data.length > 0 ? streamDecoder.decode(data, { stream: !done }) : '';
 
-      for (const event of events) {
-        if (event.data === '[DONE]') continue;
+      for (const block of sseBlocks.push(decoded)) {
+        const event = parseSseBlock(block);
+        if (!event) continue;
+        // [DONE] is the stream's last word: nothing after it is part of the answer.
+        if (sawDoneMarker || event.data === '[DONE]') {
+          sawDoneMarker = true;
+          continue;
+        }
         const parsed = parseJsonSafe(event.data);
+        if (isSseFailure(event, parsed)) {
+          if (finishReason === null) callbacks.onError(parsed);
+          continue;
+        }
         if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) continue;
         const p = parsed as Record<string, unknown>;
 
@@ -644,8 +1092,11 @@ export function createChatStreamParser(
         if (typeof p.model === 'string' && p.model.length > 0) model = p.model;
 
         if (p.usage && typeof p.usage === 'object') {
-          usage = extractUsage(p);
+          usage = extractReportedUsage(p, 'openai-chat-completions');
         }
+
+        // Once the first finish reason arrives, only trailing usage and [DONE] still matter.
+        if (finishReason !== null) continue;
 
         const choices = Array.isArray(p.choices) ? p.choices : [];
         const firstChoice = choices[0] && typeof choices[0] === 'object'
@@ -657,12 +1108,20 @@ export function createChatStreamParser(
           finishReason = firstChoice.finish_reason;
         }
 
-        const textDelta = typeof delta?.content === 'string' ? delta.content : '';
+        if (delta) {
+          const reasoningDelta = chatReasoningField(delta);
+          if (reasoningDelta.length > 0 || delta.reasoning_encrypted === true) onReasoningDelta(delta, reasoningDelta);
+        }
+
+        // A refusal is the model's answer: it is carried as text, as a refusal in a whole response is.
+        const textDelta = (typeof delta?.content === 'string' ? delta.content : '')
+          + (typeof delta?.refusal === 'string' ? delta.refusal : '');
+        const deltaToolCalls = Array.isArray(delta?.tool_calls) ? delta.tool_calls : [];
+        if (textDelta.length > 0 || deltaToolCalls.length > 0) flushHeldReasoning();
         if (textDelta.length > 0) {
           callbacks.onText(textDelta);
         }
 
-        const deltaToolCalls = Array.isArray(delta?.tool_calls) ? delta.tool_calls : [];
         for (const tcRaw of deltaToolCalls) {
           if (!tcRaw || typeof tcRaw !== 'object') continue;
           const tc = tcRaw as Record<string, unknown>;
@@ -705,11 +1164,27 @@ export function createChatStreamParser(
       }
 
       if (done) {
-        const sorted = [...toolCalls.entries()]
-          .sort((a, b) => a[0] - b[0])
-          .map(([index, tc]) => ({ index, ...tc }));
-        callbacks.onFinish({ id, model, usage, finishReason, toolCalls: sorted });
+        flushHeldReasoning();
+        if (finishReason !== null || sawDoneMarker) {
+          const sorted = [...toolCalls.entries()]
+            .sort((a, b) => a[0] - b[0])
+            .map(([index, tc]) => ({ index, ...tc }));
+          callbacks.onFinish({ id, model, usage, finishReason, toolCalls: sorted });
+        }
       }
     },
   };
+}
+
+/** The error a Responses `failed` carries when the model gave no answer. */
+export const NO_ANSWER_ERROR = { code: 'server_error', message: 'The upstream sent no answer' } as const;
+
+/**
+ * True when a model stopped normally (`stop`, `tool_calls` or no reason) with no tool call and no
+ * text but whitespace: nothing an agent can act on, though reasoning may have come before it. Any
+ * other stop (the output limit, a refusal, a content filter, a pause) is the model's own outcome.
+ */
+export function endedWithoutAnswer(hasText: boolean, hasToolCalls: boolean, finishReason: string | null): boolean {
+  return !hasText && !hasToolCalls
+    && (finishReason === null || finishReason === 'stop' || finishReason === 'tool_calls');
 }

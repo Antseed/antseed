@@ -2,7 +2,7 @@
   description = "AntSeed development environment and CLI package";
 
   inputs = {
-    nixpkgs.url = "github:NixOS/nixpkgs/nixos-unstable";
+    nixpkgs.url = "github:NixOS/nixpkgs/nixos-26.05";
   };
 
   outputs = { self, nixpkgs }:
@@ -57,6 +57,20 @@
         };
       };
 
+      # The pnpm that package.json pins. nixpkgs ships pnpm_12 at 12.9.0, which is in the range of
+      # GHSA-jg5c-8mvg-5wph, so build the pinned release with nixpkgs' own pnpm 12 recipe. That
+      # release builds with Rust 1.100 (its rust-toolchain.toml) and already carries the webpki
+      # updates nixpkgs patches into 12.9.0. Drop this when nixpkgs' pnpm_12 reaches the pin.
+      # The version comes from packageManager, so a pnpm bump that misses the hashes below fails
+      # the build on srcHash instead of building the old release.
+      pinnedPnpm = pkgs: pkgs.pnpm_12.override {
+        version = pkgs.lib.removePrefix "pnpm@" (builtins.fromJSON (builtins.readFile ./package.json)).packageManager;
+        srcHash = "sha256-2tfLwn9otsByuIEozksOVV9f7jcPhIkVveMd6CfkQdc=";
+        cargoHash = "sha256-VIwECY9es+86zTHN6nI+E8AakBn+1aB1+U0jbcV2H88=";
+        cargoPatches = [ ];
+        rustPackages_1_97 = pkgs.rustPackages_1_100;
+      };
+
       platformInfo = {
         x86_64-linux = { os = "linux"; cpu = "x64"; };
         aarch64-linux = { os = "linux"; cpu = "arm64"; };
@@ -78,7 +92,7 @@
               ninja
               nodejs_24
               pkg-config
-              pnpm_9
+              (pinnedPnpm pkgs)
               python311
             ] ++ lib.optionals stdenv.isLinux [
               libsecret
@@ -97,7 +111,7 @@
           inherit (pkgs) lib stdenv;
 
           nodejs = pkgs.nodejs_24;
-          pnpm = pkgs.pnpm_9;
+          pnpm = pinnedPnpm pkgs;
           inherit (nodejs) version;
 
           platform = platformInfo.${system};
@@ -143,16 +157,19 @@
             pnpmDeps = pkgs.fetchPnpmDeps {
               inherit (finalAttrs) pname version src;
               inherit pnpm;
-              fetcherVersion = 3;
+              fetcherVersion = 5;
               pnpmWorkspaces = [ "@antseed/cli..." ];
               # NIX-PNPM-HASH: this fixed-output hash goes stale on every
               # pnpm-lock.yaml change (the store no longer matches). After
               # touching the lockfile, regenerate it with:
               #   ./scripts/update-nix-hash.sh
-              hash = "sha256-2vYeAF/D1GejiGsyOHC2fzyAQx9GGoDgo/FVqHzzNpM=";
+              hash = "sha256-SnbZsEaXy7puHsc4x03vZkSjegCESjNcY00pqQ+ztSg=";
             };
 
             pnpmWorkspaces = [ "@antseed/cli..." ];
+
+            # Avoid the Darwin Bash locale crash in patchShebangs (nixpkgs#565511).
+            env = lib.optionalAttrs stdenv.isDarwin { LANG = "C"; };
 
             nativeBuildInputs = [
               nodejs

@@ -8,17 +8,29 @@ import {
   falErrorReason,
   falUpstreamAccountStatus,
   getHeader,
+  imageAnswer,
+  ImageRequestError as RequestError,
+  imageDataUrl as dataUrl,
+  imageRequestService,
   isFalEndpointId,
   openAiError,
   parseCsv,
   parseServiceAliasMap,
   parseServiceCapabilitiesJson,
-  parseServiceUnitBillingModelsJson,
+  MAX_CONCURRENCY_CONFIG_FIELD,
+  parseMaxConcurrency,
+  parseMinBalanceUsd,
+  parseRequiredUnitPricing,
+  UNIT_BILLING_MODELS_CONFIG_FIELD,
+  readBounded,
   readFalAccount,
   readFalModelStatuses,
+  readImageEditForm,
 } from '@antseed/provider-core';
 
 export const FAL_IMAGE_DEFAULT_BASE_URL = 'https://fal.run';
+/** Kept for importers of this package: the bounded body reader now lives in provider-core. */
+export { readBounded };
 
 const PROTOCOL = 'openai-images';
 const GENERATIONS_PATH = '/v1/images/generations';
@@ -44,8 +56,6 @@ const PASSTHROUGH_FIELDS = new Set([
   'aspect_ratio', 'background', 'enable_safety_checker', 'negative_prompt', 'output_compression',
   'output_format', 'safety_tolerance', 'seed',
 ]);
-/** OpenAI clients send several images as repeated `image[]` parts, one image as `image`. */
-const IMAGE_FIELDS = new Set(['image', 'image[]']);
 
 /** Input fields of a fal endpoint, from its OpenAPI schema. */
 export interface FalImageSchema {
@@ -62,12 +72,6 @@ export function falImageSchema(schema: Record<string, unknown> | null, endpointI
   const presets = [imageSize?.enum, ...(Array.isArray(imageSize?.anyOf) ? imageSize.anyOf.map(option => option?.enum) : [])]
     .flatMap(values => Array.isArray(values) ? values.filter((value: unknown): value is string => typeof value === 'string') : []);
   return { fields: new Set(Object.keys(properties)), sizePresets: presets };
-}
-
-class RequestError extends Error {
-  constructor(readonly statusCode: number, message: string, readonly param?: string) {
-    super(message);
-  }
 }
 
 /**
@@ -138,35 +142,6 @@ function resultImages(result: Record<string, unknown> | null): Array<{ url: stri
 }
 
 /**
- * A response's body, or null once it passes `maxBytes`: the body is read in
- * chunks and the read cancelled at the limit, whatever Content-Length says.
- */
-export async function readBounded(response: Response, maxBytes: number): Promise<Buffer | null> {
-  const length = Number(response.headers.get('content-length'));
-  if (!response.body || (Number.isFinite(length) && length > maxBytes)) {
-    await response.body?.cancel();
-    return response.body ? null : Buffer.alloc(0);
-  }
-  const reader = response.body.getReader();
-  const chunks: Uint8Array[] = [];
-  let total = 0;
-  try {
-    for (;;) {
-      const { done, value } = await reader.read();
-      if (done) return Buffer.concat(chunks, total);
-      total += value.byteLength;
-      if (total > maxBytes) {
-        await reader.cancel();
-        return null;
-      }
-      chunks.push(value);
-    }
-  } finally {
-    reader.releaseLock();
-  }
-}
-
-/**
  * Whether a URL is on fal's media CDN (`fal.media` and its subdomains, such as
  * `v3.fal.media`), the only place the seller downloads a result image from: a
  * result naming any other host is not fetched, so it can't point the seller at
@@ -199,48 +174,6 @@ async function openAiImage(image: { url: string }, responseFormat: 'b64_json' | 
   return { b64_json: bytes.toString('base64') };
 }
 
-/** An edit's images and text fields from its multipart form. */
-async function readEditForm(request: SerializedHttpRequest): Promise<{ fields: Record<string, string>; images: Blob[]; mask?: Blob }> {
-  const contentType = getHeader(request.headers, 'content-type');
-  if (!/^multipart\/form-data(?:\s*;|$)/i.test(contentType)) throw new RequestError(415, 'Image edits require multipart/form-data.');
-  let form: FormData;
-  try {
-    form = await new Request('http://localhost', { method: 'POST', headers: { 'content-type': contentType }, body: request.body }).formData();
-  } catch {
-    throw new RequestError(400, 'Invalid multipart image edit request.');
-  }
-  // The seller priced this request from its own reading of the text fields, which
-  // skips oversized ones and keeps the first of a name. Anything read differently
-  // (a padded quality, a repeated field) could buy a dearer edit than the one billed.
-  const billedForm = parseMultipartForm(request.body, contentType);
-  const billed = billedForm?.fields ?? {};
-  const fields: Record<string, string> = {};
-  const images: Blob[] = [];
-  let mask: Blob | undefined;
-  for (const [field, value] of form.entries()) {
-    if (IMAGE_FIELDS.has(field) || field === 'mask') {
-      if (typeof value === 'string') throw new RequestError(400, `"${field}" must be an image file.`, field);
-      if (field === 'mask') mask = value;
-      else images.push(value);
-    } else if (typeof value !== 'string' || billed[field] !== value) {
-      throw new RequestError(400, `The "${field}" field is too long, repeated or a file.`, field);
-    } else {
-      fields[field] = value;
-    }
-  }
-  if (images.length === 0) throw new RequestError(400, 'Image edits require one or more image files.', 'image');
-  // fal bills each image sent as input, and the seller priced the edit by its own count of them.
-  if (images.length + (mask ? 1 : 0) !== (billedForm?.imageEditFiles ?? 0)) {
-    throw new RequestError(400, 'The image files could not be read the way the edit was priced.', 'image');
-  }
-  return { fields, images, ...(mask ? { mask } : {}) };
-}
-
-async function dataUrl(file: Blob): Promise<string> {
-  const type = file.type && /^image\/[a-z0-9.+-]+$/i.test(file.type) ? file.type : 'image/png';
-  return `data:${type};base64,${Buffer.from(await file.arrayBuffer()).toString('base64')}`;
-}
-
 /** Startup notice when the seller key cannot read the fal balance. */
 export const FAL_IMAGE_BALANCE_CHECK_OFF =
   'fal balance check is off: FAL_IMAGE_API_KEY lacks the billing:usage:read permission. '
@@ -258,10 +191,10 @@ const plugin: AntseedProviderPlugin = {
     { key: 'FAL_IMAGE_API_KEY', label: 'fal API Key', type: 'secret', required: true },
     { key: 'ANTSEED_ALLOWED_SERVICES', label: 'Services', type: 'string[]', required: true },
     { key: 'ANTSEED_SERVICE_ALIAS_MAP_JSON', label: 'Service Aliases', type: 'string', description: 'JSON map of announced service → fal endpoint ID' },
-    { key: 'ANTSEED_SERVICE_UNIT_BILLING_MODELS_JSON', label: 'Unit Pricing', type: 'string', required: true },
+    UNIT_BILLING_MODELS_CONFIG_FIELD,
     { key: 'ANTSEED_SERVICE_IMAGE_EDIT_MODEL_MAP_JSON', label: 'Edit Endpoints', type: 'string', description: 'JSON map of service → fal edit endpoint ID' },
     { key: 'ANTSEED_SERVICE_CAPABILITIES_JSON', label: 'Capabilities', type: 'string' },
-    { key: 'ANTSEED_MAX_CONCURRENCY', label: 'Concurrency', type: 'number', default: 10 },
+    MAX_CONCURRENCY_CONFIG_FIELD,
     {
       key: 'FAL_IMAGE_MIN_BALANCE_USD',
       label: 'Minimum Balance (USD)',
@@ -288,9 +221,7 @@ const plugin: AntseedProviderPlugin = {
     const endpointOf = (service: string) => aliases?.[service.toLowerCase()] ?? service;
     const invalid = services.find(service => !isFalEndpointId(endpointOf(service)));
     if (invalid) throw new Error(`Invalid fal endpoint ID: ${endpointOf(invalid)}`);
-    const serviceUnitBillingModels = parseServiceUnitBillingModelsJson(config['ANTSEED_SERVICE_UNIT_BILLING_MODELS_JSON']);
-    const missingPricing = services.find(service => !serviceUnitBillingModels?.[service]?.[PROTOCOL]);
-    if (missingPricing) throw new Error(`Missing ${PROTOCOL} unit pricing for ${missingPricing}`);
+    const serviceUnitBillingModels = parseRequiredUnitPricing(config, services, PROTOCOL);
 
     const editEndpoints = new Map<string, string>();
     const editMap = parseJsonObject(Buffer.from(config['ANTSEED_SERVICE_IMAGE_EDIT_MODEL_MAP_JSON'] ?? '{}'));
@@ -303,10 +234,8 @@ const plugin: AntseedProviderPlugin = {
       editEndpoints.set(advertised, endpoint);
     }
 
-    const maxConcurrency = Number(config['ANTSEED_MAX_CONCURRENCY'] ?? 10);
-    if (!Number.isSafeInteger(maxConcurrency) || maxConcurrency < 1) throw new Error('ANTSEED_MAX_CONCURRENCY must be a positive integer');
-    const minBalanceUsd = Number(config['FAL_IMAGE_MIN_BALANCE_USD'] ?? 0);
-    if (!Number.isFinite(minBalanceUsd) || minBalanceUsd < 0) throw new Error('FAL_IMAGE_MIN_BALANCE_USD must be a non-negative number');
+    const maxConcurrency = parseMaxConcurrency(config);
+    const minBalanceUsd = parseMinBalanceUsd(config, 'FAL_IMAGE_MIN_BALANCE_USD');
     const configuredCapabilities = parseServiceCapabilitiesJson(config['ANTSEED_SERVICE_CAPABILITIES_JSON']);
     const authorization = `Key ${apiKey}`;
 
@@ -359,17 +288,10 @@ const plugin: AntseedProviderPlugin = {
       if (request.method.toUpperCase() !== 'POST' || (!edit && path !== GENERATIONS_PATH)) {
         throw new RequestError(404, `Unsupported image endpoint ${request.method} ${request.path}`);
       }
-      const form = edit ? await readEditForm(request) : null;
+      const form = edit ? await readImageEditForm(request, parseMultipartForm(request.body, getHeader(request.headers, 'content-type'))) : null;
       const fields: Record<string, unknown> | null = form ? form.fields : parseJsonObject(request.body);
       if (!fields) throw new RequestError(400, 'Image request must be a JSON object.');
-      // The service the seller priced this request by; a routing header must name the same one.
-      const named = typeof (fields.service ?? fields.model) === 'string' ? String(fields.service ?? fields.model).trim() : '';
-      const service = services.find(candidate => candidate.toLowerCase() === named.toLowerCase());
-      if (!service) throw new RequestError(400, `Unknown image model "${named}".`, 'model');
-      const headerService = getHeader(request.headers, 'x-antseed-service').trim();
-      if (headerService && headerService.toLowerCase() !== service.toLowerCase()) {
-        throw new RequestError(400, `x-antseed-service "${headerService}" does not match the requested model "${service}".`, 'model');
-      }
+      const service = imageRequestService(request, fields, services);
       const endpoint = edit ? editEndpoints.get(service) : endpointOf(service);
       if (!endpoint) throw new RequestError(400, `Model "${service}" does not support image edits.`, 'model');
       const schema = schemas.get(endpoint) ?? null;
@@ -404,12 +326,7 @@ const plugin: AntseedProviderPlugin = {
       if (!upstream.ok || images.length === 0) return openAiError(request.requestId, 502, 'fal returned no image');
       const responseFormat = fields.response_format === 'url' ? 'url' : 'b64_json';
       const data = await Promise.all(images.map(image => openAiImage(image, responseFormat, signal)));
-      return {
-        requestId: request.requestId,
-        statusCode: 200,
-        headers: { 'content-type': 'application/json' },
-        body: Buffer.from(JSON.stringify({ created: Math.floor(Date.now() / 1000), data })),
-      };
+      return imageAnswer(request.requestId, data);
     };
 
     const handleRequest: Provider['handleRequest'] = async (request) => {

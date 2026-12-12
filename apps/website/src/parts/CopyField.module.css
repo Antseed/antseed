@@ -1,0 +1,6 @@
+.field {
+  display: block; box-sizing: border-box; width: 100%; height: 36px; margin-top: 8px; padding: 0 10px;
+  border: 1px solid var(--site-tile-line); border-radius: var(--site-radius-control); background: var(--site-surface);
+  font: 400 13px/20px var(--site-font-ui); color: var(--site-text); text-align: center;
+}
+.field:focus-visible { outline: 2px solid var(--site-accent); outline-offset: 2px; }

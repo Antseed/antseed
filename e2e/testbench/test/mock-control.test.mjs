@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { describe, it } from 'node:test';
 import { controlClient, newToken, startControlServer } from '../lib/control.mjs';
-import { MOCK_USAGE, startMock } from '../lib/mock.mjs';
+import { longWriteFile, MAX_LONG_WRITE_TOKENS, MOCK_USAGE, startMock } from '../lib/mock.mjs';
 import { createTestbenchApi, parseSse } from '../lib/tb.mjs';
 
 describe('mock upstream', () => {
@@ -31,6 +31,54 @@ describe('mock upstream', () => {
       assert.equal(missing.status, 404);
       assert.equal((await missing.json()).error.code, 'model_not_found');
       assert.equal(mock.chatCount(), 3);
+    } finally {
+      await mock.stop();
+    }
+  });
+
+  it('lists reasoning levels only for the models given, and records the effort a chat asks for', async () => {
+    const plain = await startMock({ models: ['m1'] });
+    try {
+      const listed = await (await fetch(`${plain.url}/v1/models`)).json();
+      assert.deepEqual(listed.data, [{ id: 'm1', object: 'model', owned_by: 'antseed-testbench' }], 'no levels unless asked for');
+    } finally {
+      await plain.stop();
+    }
+    const mock = await startMock({ models: ['m1', 'm2'], reasoningEfforts: { m1: ['low', 'medium', 'high'] } });
+    try {
+      const listed = await (await fetch(`${mock.url}/v1/models`)).json();
+      assert.deepEqual(listed.data.find((entry) => entry.id === 'm1').capabilities, { reasoning_effort: ['low', 'medium', 'high'] });
+      assert.equal(listed.data.find((entry) => entry.id === 'm2').capabilities, undefined);
+      const post = (body) => fetch(`${mock.url}/v1/chat/completions`, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(body) });
+      assert.equal((await post({ model: 'm1', reasoning_effort: 'high', messages: [] })).status, 200);
+      assert.equal((await post({ model: 'm2', messages: [] })).status, 200);
+      const chats = mock.state.requests.filter((entry) => entry.path === '/v1/chat/completions');
+      assert.deepEqual(chats.map((entry) => [entry.model, entry.reasoningEffort]), [['m1', 'high'], ['m2', null]]);
+    } finally {
+      await mock.stop();
+    }
+  });
+
+  it('cuts a long write at max_tokens, making only what it sends, and ignores a marker over the maximum', async () => {
+    const mock = await startMock({ models: ['m'] });
+    try {
+      const write = (tokens) => fetch(`${mock.url}/v1/chat/completions`, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({
+          model: 'm', stream: true, max_tokens: 100,
+          tools: [{ type: 'function', function: { name: 'write', parameters: {} } }],
+          messages: [{ role: 'user', content: `[long-write:${tokens}] write it` }],
+        }),
+      });
+      const cut = parseSse(await (await write(MAX_LONG_WRITE_TOKENS)).text());
+      assert.equal(cut.toolArguments.length, 400);
+      assert.ok(cut.toolArguments.startsWith(`{"path":${JSON.stringify(longWriteFile(MAX_LONG_WRITE_TOKENS))},"content":"`), cut.toolArguments.slice(0, 80));
+      assert.equal(cut.finishReason, 'length');
+
+      const over = parseSse(await (await write(MAX_LONG_WRITE_TOKENS + 1)).text());
+      assert.equal(over.done, true);
+      assert.match(over.content, /m/);
     } finally {
       await mock.stop();
     }
@@ -144,6 +192,6 @@ describe('scenario api', () => {
 
   it('parses SSE text', () => {
     const text = 'data: {"choices":[{"delta":{"content":"he"}}]}\n\ndata: {"choices":[{"delta":{"content":"llo"}}]}\n\ndata: {"choices":[],"usage":{"total_tokens":3}}\n\ndata: [DONE]\n\n';
-    assert.deepEqual(parseSse(text), { content: 'hello', usage: { total_tokens: 3 }, done: true });
+    assert.deepEqual(parseSse(text), { content: 'hello', toolArguments: '', finishReason: null, usage: { total_tokens: 3 }, done: true });
   });
 });

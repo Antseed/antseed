@@ -323,6 +323,33 @@ it('keeps private-model download URLs on the seller and streams the file on retr
   expect(init.headers).not.toHaveProperty('authorization');
 });
 
+it('opens no private-model file while every download slot is taken', async () => {
+  let release!: () => void;
+  const gate = new Promise<void>((resolve) => { release = resolve; });
+  // The first retrieve streams an MP4 that holds the only slot until released.
+  const held = new ReadableStream<Uint8Array>({ async pull(controller) { await gate; controller.enqueue(new Uint8Array(10)); controller.close(); } });
+  const signedFetches: string[] = [];
+  let retrieves = 0;
+  vi.stubGlobal('fetch', vi.fn(async (url: string) => {
+    if (url.startsWith('https://files.venice.ai/')) {
+      signedFetches.push(url);
+      return new Response(new Uint8Array(10), { headers: { 'content-type': 'video/mp4' } });
+    }
+    if (url.endsWith('/video/queue')) return Response.json({ model: 'wan-2.5', queue_id: 'queue-1', download_url: 'https://files.venice.ai/v/queue-1?sig=abc' });
+    retrieves += 1;
+    return retrieves === 1 ? new Response(held, { headers: { 'content-type': 'video/mp4' } }) : Response.json({ status: 'COMPLETED' });
+  }));
+  const provider = plugin.createProvider({ ...config, ANTSEED_MAX_VIDEO_DOWNLOADS: '1' }) as Provider;
+  await provider.handleRequest(request('/api/v1/video/queue', { model: 'wan-2.5', prompt: 'cat' }));
+  const first = stream(provider, retrieve({ model: 'other', queue_id: 'queue-0' }));
+  await vi.waitFor(() => expect(retrieves).toBe(1));
+  const busy = await stream(provider);
+  expect(busy.statusCode).toBe(429);
+  expect(signedFetches).toEqual([]);
+  release();
+  await first;
+});
+
 it('keeps private-model download URLs across a seller restart', async () => {
   const dataDir = mkdtempSync(join(tmpdir(), 'venice-video-'));
   try {

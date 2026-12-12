@@ -1,4 +1,5 @@
 import { FetchRequest, JsonRpcProvider, ZeroAddress, type AbstractProvider, type AbstractSigner } from 'ethers';
+import { getChainConfig } from '@antseed/node';
 import { RotatingJsonRpcProvider } from './rpc-provider.js';
 import { createIndexer, type Indexer } from './indexer.js';
 import { invalidateNetwork } from './network.js';
@@ -20,6 +21,7 @@ import {
   UsageAccountingClient,
   UsageRewardsClient,
   WashTradingRegistryClient,
+  ColonyPoolClient,
   resolveLegacyContractAddresses,
 } from '@antseed/node/payments';
 import type { ProtocolPhase } from '../api-types.js';
@@ -53,9 +55,13 @@ export interface AntsChainConfig {
   pointsPolicyRegistryAddress?: string;
   /** AntseedVerificationPointsPolicy: scales points by the seller's model-verification verdicts. */
   verificationPointsPolicyAddress?: string;
+  /** Multicall3 for batching view calls; `null` turns batching off. Defaults to the built-in chain's. */
+  multicall3Address?: string | null;
   recognizedUsage?: { status: 'deployed' | 'active'; effectiveEpoch: number; deploymentBlock?: number };
   /** Explorer REST base (Antscan) for seller profiles; optional. */
   explorerApiUrl?: string;
+  /** AntseedColonyPool contracts whose worker payouts this dashboard shows (config.json payments.crypto). */
+  colonyPoolAddresses?: string[];
 }
 
 export interface ResolvedStack {
@@ -89,7 +95,17 @@ export interface AntsContextOptions {
    * ChainRpcProvider): every client reads through it and `selectRpc` is a no-op.
    */
   provider?: AbstractProvider;
+  /**
+   * Persists a colony pool linked in this dashboard (`add`) or forgotten here (`remove`), so a restart
+   * still shows the right ones. A change, not the whole list: another dashboard may share the saved list.
+   */
+  saveColonyPool?: (change: ColonyPoolChange) => Promise<void>;
+  /** Persists a Mac linked in this dashboard on `pool`, so its older ANTS stay claimable after a restart. */
+  saveColonyPoolWorker?: (pool: string, worker: string) => Promise<void>;
 }
+
+/** A linked colony pool to save (lowercase address), or one to drop from what is saved. */
+export type ColonyPoolChange = { add: string } | { remove: string };
 
 function sameAddress(a?: string | null, b?: string | null): boolean {
   return !!a && !!b && a.toLowerCase() === b.toLowerCase();
@@ -128,15 +144,25 @@ export class AntsContext {
   private readonly injectedProvider: AbstractProvider | null;
   private indexerClient: Indexer | null | undefined;
   private rpcOrder: string[] | null = null;
+  saveColonyPool: ((change: ColonyPoolChange) => Promise<void>) | undefined;
+  saveColonyPoolWorker: ((pool: string, worker: string) => Promise<void>) | undefined;
+  /** The Macs linked in this dashboard, per pool (lowercase). */
+  private readonly colonyWorkers = new Map<string, string[]>();
+  /** Pools named in the configuration: shown always, never forgotten from the dashboard. */
+  private readonly configuredColonyPools: ReadonlySet<string>;
 
   constructor(options: AntsContextOptions) {
-    this.chain = options.chain;
+    // Its own copy: the pools linked through this dashboard are its own, though callers may share one chain config.
+    this.chain = { ...options.chain, colonyPoolAddresses: [...(options.chain.colonyPoolAddresses ?? [])] };
+    this.configuredColonyPools = new Set((options.chain.colonyPoolAddresses ?? []).map((address) => address.toLowerCase()));
     this.address = options.address;
     this.buyerAddress = options.buyerAddress ?? options.address;
     this.signer = options.signer;
     this.stackTtlMs = options.stackTtlMs ?? 60_000;
     this.probeRpc = options.probeRpc ?? probeRpcEndpoint;
     this.injectedProvider = options.provider ?? null;
+    this.saveColonyPool = options.saveColonyPool;
+    this.saveColonyPoolWorker = options.saveColonyPoolWorker;
   }
 
   /**
@@ -211,7 +237,8 @@ export class AntsContext {
   provider(): AbstractProvider {
     if (this.injectedProvider) return this.injectedProvider;
     if (!this.sharedProvider) {
-      this.sharedProvider = new RotatingJsonRpcProvider(this.rpcOrder ?? [this.chain.rpcUrl, ...(this.chain.fallbackRpcUrls ?? [])], this.chain.evmChainId);
+      this.sharedProvider = new RotatingJsonRpcProvider(this.rpcOrder ?? [this.chain.rpcUrl, ...(this.chain.fallbackRpcUrls ?? [])], this.chain.evmChainId,
+        { multicall: multicall3Address(this.chain) });
     }
     return this.sharedProvider;
   }
@@ -267,6 +294,49 @@ export class AntsContext {
   }
   usageAccounting(): UsageAccountingClient | null {
     return this.optional('usageAccounting', this.chain.usageAccountingAddress, (address) => new UsageAccountingClient(this.base(address)));
+  }
+  /** Colony pools: the configured ones plus any linked through this dashboard. */
+  colonyPoolAddresses(): string[] {
+    return [...new Set((this.chain.colonyPoolAddresses ?? []).map((address) => address.toLowerCase()))];
+  }
+  /**
+   * Persist a linked pool through the host, then show it. Saved first, and saved even when it is
+   * shown already (the host's add is idempotent): another session sharing the file may have forgotten it.
+   */
+  async rememberColonyPool(address: string): Promise<void> {
+    await this.saveColonyPool?.({ add: address.toLowerCase() });
+    if (!this.colonyPoolAddresses().includes(address.toLowerCase())) {
+      this.chain.colonyPoolAddresses = [...(this.chain.colonyPoolAddresses ?? []), address];
+    }
+  }
+  /** The Macs linked to a wallet from this dashboard on `pool`. */
+  colonyPoolWorkers(pool: string): string[] {
+    return this.colonyWorkers.get(pool.toLowerCase()) ?? [];
+  }
+  /** Persist a Mac linked on `pool` through the host, then remember it (saved first, and always, like the pool). */
+  async rememberColonyPoolWorker(pool: string, worker: string): Promise<void> {
+    const key = pool.toLowerCase();
+    await this.saveColonyPoolWorker?.(key, worker.toLowerCase());
+    const workers = this.colonyPoolWorkers(key);
+    if (!workers.includes(worker.toLowerCase())) this.colonyWorkers.set(key, [...workers, worker.toLowerCase()]);
+  }
+  /** Whether a pool was linked through this dashboard rather than configured. */
+  isLinkedColonyPool(address: string): boolean {
+    const pool = address.toLowerCase();
+    return this.colonyPoolAddresses().includes(pool) && !this.configuredColonyPools.has(pool);
+  }
+  /**
+   * Persist that a pool linked through this dashboard is forgotten, then stop showing it. A failed
+   * save keeps it shown (and forgettable), so Forget can be retried.
+   */
+  async forgetColonyPool(address: string): Promise<void> {
+    if (!this.isLinkedColonyPool(address)) throw new Error('Only a colony pool linked from this dashboard can be forgotten here');
+    const pool = address.toLowerCase();
+    await this.saveColonyPool?.({ remove: pool });
+    this.chain.colonyPoolAddresses = (this.chain.colonyPoolAddresses ?? []).filter((entry) => entry.toLowerCase() !== pool);
+  }
+  colonyPool(address: string): ColonyPoolClient {
+    return this.required('colonyPool', 'colonyPool', address, (pool) => new ColonyPoolClient(this.base(pool)));
   }
   usageRewards(): UsageRewardsClient | null {
     return this.optional('usageRewards', this.chain.usageRewardsAddress, (address) => new UsageRewardsClient(this.base(address)));
@@ -433,6 +503,16 @@ export class AntsContext {
       : [];
     return { legacy, recognized };
   }
+}
+
+/**
+ * The configured Multicall3, else the built-in chain config's when this config is for that chain
+ * (hosts that list contract fields one by one may not pass it through).
+ */
+export function multicall3Address(chain: AntsChainConfig): string | undefined {
+  if (chain.multicall3Address !== undefined) return chain.multicall3Address ?? undefined;
+  const builtIn = getChainConfig(chain.chainId);
+  return builtIn.chainId === chain.chainId && builtIn.evmChainId === chain.evmChainId ? builtIn.multicall3Address : undefined;
 }
 
 const RPC_PROBE_TIMEOUT_MS = 4_000;

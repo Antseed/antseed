@@ -7,7 +7,7 @@
  * "Add funds" notice in the renderer). The context object below is the
  * complete set of engine state this run touches.
  */
-import { isReplyCutOff, REPLY_CUT_OFF_MESSAGE } from './stream-stop.js';
+import { classifyReplyEndCandidate, REPLY_CUT_OFF_MESSAGE } from './stream-stop.js';
 import { trackChatRun } from './served-peer.js';
 import { lastServingSeller } from './auto-seller.js';
 import { PendingRuns, registerActiveRun } from './pending-runs.js';
@@ -66,11 +66,14 @@ import { normalizeServiceId } from './normalize.js';
 import { asErrorMessage } from '../utils.js';
 import {
   GATEWAY_PROVIDER_ID,
+  chatTokenLimits,
   makeGatewayModel,
+  setChatModel,
   type ChatModel,
 } from './gateway-model.js';
 import { modelAcceptsImages, modelReasons, routeModeOf, splitPinnedModel } from '../../shared/pinned-model.js';
-import { registerGatewayAnthropic } from './anthropic-thinking.js';
+import { cutReplyGuard } from './cut-reply-guard.js';
+import { registerGatewayProvider } from './gateway-provider.js';
 import { createGatewayBashTool } from './gateway-bash-tool.js';
 import { grantShellGateway } from './gateway-shell-relay.js';
 import { resolveSystemPrompt } from './system-prompt.js';
@@ -113,7 +116,7 @@ import type { AiChatMessage, AiMessageMeta } from './conversation-types.js';
 import type { ActiveRun, ChatStreamErrorPayload } from './engine-types.js';
 import type { GatewayEndpoint } from '../gateway/service.js';
 import { passPrivacyGate, requiresPrivate, type PrivacyGate } from './privacy-gate.js';
-import type { OutgoingPrivacy } from '../../shared/chat-gateway-types.js';
+import type { ChatAiStreamDonePayload, OutgoingPrivacy, UnfinishedReplyReason } from '../../shared/chat-gateway-types.js';
 import { runEventEmitter, sendTagOf } from './send-options.js';
 
 /** What the engine knows about a gateway model, for one send. */
@@ -312,6 +315,7 @@ export function createStreamingRunner(ctx: StreamingRunContext) {
       );
     }
     const effectiveAttachmentImages = supportsImages ? attachmentImages : [];
+    const tokenLimits = chatTokenLimits(chatModel, serviceId);
     const gatewayModel = makeGatewayModel({
       modelId: serviceId,
       endpoint,
@@ -320,13 +324,13 @@ export function createStreamingRunner(ctx: StreamingRunContext) {
       reasoning,
       conversationId,
       preferredPeerId,
-      ...(chatModel?.contextWindow ? { contextWindow: chatModel.contextWindow } : {}),
+      ...tokenLimits,
     });
 
     const authStorage = AuthStorage.inMemory();
     authStorage.setRuntimeApiKey(GATEWAY_PROVIDER_ID, endpoint.apiKey);
     const modelRegistry = ModelRegistry.inMemory(authStorage);
-    if (protocol === 'anthropic-messages') registerGatewayAnthropic(modelRegistry, GATEWAY_PROVIDER_ID);
+    registerGatewayProvider(modelRegistry, gatewayModel.api);
 
     // Pass the system prompt via resourceLoader so it is applied on every turn.
     // (agent-session rebuilds _baseSystemPrompt from the loader each turn, so a
@@ -343,8 +347,15 @@ export function createStreamingRunner(ctx: StreamingRunContext) {
       );
     }
     const settingsManager = SettingsManager.create(chatWorkspaceDir, CHAT_AGENT_DIR);
+    const cutReplies = cutReplyGuard(gatewayModel.maxTokens);
     const toolApprovalExtension = (pi: ExtensionAPI) => {
+      pi.on('message_end', (event) => {
+        if (event.message.role === 'assistant') cutReplies.replyEnded(event.message.stopReason);
+      });
       pi.on('tool_call', async (event) => {
+        // Before approval: the user is never asked about a call whose arguments are cut off.
+        const cut = cutReplies.toolCall();
+        if (cut) return cut;
         if (!requiresToolApproval(permissionMode, event.toolName)) {
           return undefined;
         }
@@ -407,6 +418,8 @@ export function createStreamingRunner(ctx: StreamingRunContext) {
       cwd: chatWorkspaceDir,
       agentDir: CHAT_AGENT_DIR,
       sessionManager,
+      // The session's own settings, where `setChatModel` sets the compaction reserve.
+      settingsManager,
       authStorage,
       modelRegistry,
       model: gatewayModel,
@@ -432,7 +445,7 @@ export function createStreamingRunner(ctx: StreamingRunContext) {
       SHOW_MEDIA_TOOL_NAME, GET_CHAT_IMAGE_PATH_TOOL_NAME, GET_CHAT_VIDEO_PATH_TOOL_NAME,
     ]);
 
-    await session.setModel(gatewayModel);
+    await setChatModel(session, gatewayModel);
     session.agent.sessionId = conversationId;
 
     const firstUserMessageText = getMessageText(session.messages.find((message) => message.role === 'user')) || trimmedMessage;
@@ -442,7 +455,9 @@ export function createStreamingRunner(ctx: StreamingRunContext) {
     );
 
     let finalAssistantCreatedAt: number | undefined;
-    let replyCutOff = false;
+    // Why the last reply, which is kept, may not have finished (see `classifyReplyEndCandidate`). Set
+    // when it ends; a cut-off is only a candidate until the stream is checked after the run.
+    const replyEnd: { candidate?: UnfinishedReplyReason } = {};
     let servedPeer: { peerId: string; peerName?: string; servedModel?: string } | null = null;
     const sentUnder = protect ? 'private' : modeAtSend;
     const routeMeta = (): AiMessageMeta => ({ ...(servedPeer ?? {}), ...(sentUnder ? { privacy: sentUnder } : {}) });
@@ -736,7 +751,7 @@ export function createStreamingRunner(ctx: StreamingRunContext) {
 
           const assistantMessage = message as AssistantMessage & { meta?: AiMessageMeta };
           finalAssistantCreatedAt = assistantMessage.timestamp;
-          replyCutOff = isReplyCutOff(assistantMessage);
+          replyEnd.candidate = classifyReplyEndCandidate(assistantMessage);
           assistantMessage.meta = { ...parseAssistantMetaFromSessionEvent(message, undefined), ...routeMeta() };
           pendingAssistantMessage = mergeAssistantMessagesForUi(
             pendingAssistantMessage,
@@ -838,7 +853,8 @@ export function createStreamingRunner(ctx: StreamingRunContext) {
       }, () => session.prompt(promptText || ' ', { images: effectiveAttachmentImages.length > 0 ? effectiveAttachmentImages : undefined }));
       await chatRun.result;
       // No tokens counted is the sign, but some sellers never report them, so the stream decides.
-      if (replyCutOff) replyCutOff = !(await chatRun.lastStreamEnded());
+      const candidate = replyEnd.candidate;
+      const unfinished = candidate === 'cut_off' && await chatRun.lastStreamEnded() ? undefined : candidate;
 
       if (terminalStreamFailure !== null) {
         // Mutated inside the subscribe callback, which TypeScript can't see —
@@ -866,10 +882,14 @@ export function createStreamingRunner(ctx: StreamingRunContext) {
       }
       if (!streamDone) {
         streamDone = true;
-        emitRunEvent('chat:ai-stream-done', { conversationId });
+        // A cut-off reply, or one that reached the output limit, is kept but did not finish.
+        emitRunEvent('chat:ai-stream-done', {
+          conversationId,
+          ...(unfinished ? { unfinished } : {}),
+        } satisfies ChatAiStreamDonePayload);
       }
       // After done, which clears notes.
-      if (replyCutOff) {
+      if (unfinished === 'cut_off') {
         emitChatStreamError({
           conversationId,
           error: REPLY_CUT_OFF_MESSAGE,

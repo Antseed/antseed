@@ -1,9 +1,10 @@
-import { describe, expect, it, vi } from 'vitest';
-import { BuyerRequestHandler, selectBillingRoute, stripPeerControlledResponseHeaders } from './buyer-request-handler.js';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { BuyerRequestHandler, isRequestFreeByPrice, isRouteFreeByPrice, selectBillingRoute, stripPeerControlledResponseHeaders } from './buyer-request-handler.js';
 import { ConnectionState, toPeerId } from '@antseed/protocol';
 import type { BuyerPeerView, ResponseAuthContext, StoredResponseAuth } from './interfaces.js';
 import { hashRequest } from './response-auth.js';
 import { faultCodeOf } from './errors.js';
+import type { ProxyMux } from './proxy-mux.js';
 import { CONNECTION_CAPABILITY_RESPONSE_AUTH_V1 } from '@antseed/protocol/messages';
 import type { SerializedHttpRequest, SerializedHttpResponse } from '@antseed/protocol/http';
 
@@ -53,12 +54,13 @@ const PAYMENT_REQUIRED = response(402, {
 });
 const ACCEPTED = response(200, { queue_id: 'new-job' });
 
+type ProxyAnswer = Parameters<ProxyMux['sendProxyRequest']>[1];
+
 function makeHandler(responses: SerializedHttpResponse[], freeTierDelegationsHeader?: () => string | null, channelBinding: string | null = null) {
   const queue = [...responses];
-  const sendProxyRequest = vi.fn((
-    _request: SerializedHttpRequest,
-    onResponse: (value: SerializedHttpResponse, metadata: { streamingStart: boolean }) => void,
-  ) => onResponse(queue.shift() ?? responses.at(-1)!, { streamingStart: false }));
+  const sendProxyRequest = vi.fn((_request: SerializedHttpRequest, onResponse: ProxyAnswer) => {
+    onResponse(queue.shift() ?? responses.at(-1)!, { streamingStart: false });
+  });
   const handle402 = vi.fn(async () => ({ action: 'retry' as const }));
   const negotiator = {
     getOrCreatePaymentMux: vi.fn(() => ({})),
@@ -66,7 +68,7 @@ function makeHandler(responses: SerializedHttpResponse[], freeTierDelegationsHea
     trackFreeUsageRequestService: vi.fn(),
     prepareFreeUsageOpen: vi.fn(async () => {}),
     estimateCostFromResponse: vi.fn(),
-    bpm: { clearRequestBilling: vi.fn(), markRequestCovered: vi.fn(), releaseRequestCoverage: vi.fn(), beginPaidRequest: vi.fn(), endPaidRequest: vi.fn(), trackVideoRetrieve: vi.fn(() => true), videoJobDuration: vi.fn(() => undefined), videoDeliveryUnsaved: vi.fn(() => false), recordVideoDelivered: vi.fn(), recordVideoFailed: vi.fn(), getActiveSession: vi.fn(() => null), getResponseAuthChannelId: vi.fn(() => null) },
+    bpm: { clearRequestBilling: vi.fn(), markRequestCovered: vi.fn(), releaseRequestCoverage: vi.fn(), beginPaidRequest: vi.fn(), endPaidRequest: vi.fn(), trackVideoRetrieve: vi.fn(() => true), videoJobDuration: vi.fn(() => undefined), videoDeliveryUnsaved: vi.fn(() => false), recordVideoDelivered: vi.fn(), recordVideoFailed: vi.fn(), getActiveSession: vi.fn(() => null), getResponseAuthChannelId: vi.fn(() => null), isOpeningReservePending: vi.fn(() => false), isWorkerSeller: vi.fn(() => false) },
     handle402,
     applyExternalSpendingAuth: vi.fn(async () => {}),
   };
@@ -82,8 +84,21 @@ function makeHandler(responses: SerializedHttpResponse[], freeTierDelegationsHea
     registerPaymentMux: vi.fn(),
     ...(freeTierDelegationsHeader ? { freeTierDelegationsHeader } : {}),
   });
-  return { handler, handle402, sendProxyRequest, negotiator };
+  return { handler, handle402, sendProxyRequest, negotiator, connection };
 }
+
+const chatPeer = (pricing = { inputUsdPerMillion: 1, outputUsdPerMillion: 2 }): BuyerPeerView => ({
+  peerId: toPeerId('5'.repeat(40)),
+  providers: ['openai'],
+  providerPricing: { openai: { defaults: pricing } },
+} as BuyerPeerView);
+const chatRequest = (requestId = 'chat-request'): SerializedHttpRequest => ({
+  requestId,
+  method: 'POST',
+  path: '/v1/chat/completions',
+  headers: { 'content-type': 'application/json' },
+  body: Buffer.from(JSON.stringify({ model: 'k3', messages: [] })),
+});
 
 describe('BuyerRequestHandler TEE connection binding', () => {
   it('sends on the connection a TEE attestation was bound to', async () => {
@@ -172,7 +187,8 @@ describe('BuyerRequestHandler payment negotiation', () => {
       }, 5);
       await expect(pending).rejects.toThrow();
       expect(estimateCostFromPartialResponse, ending).toHaveBeenCalledTimes(ending === 'caller abort' ? 1 : 0);
-      expect(negotiator.bpm.endPaidRequest, ending).toHaveBeenCalledWith(makePeer().peerId, request.requestId, false);
+      // Sent, then ended with no answer.
+      expect(negotiator.bpm.endPaidRequest, ending).toHaveBeenCalledWith(makePeer().peerId, request.requestId, false, true);
     }
   });
 
@@ -193,9 +209,10 @@ describe('BuyerRequestHandler payment negotiation', () => {
     const abort = new AbortController();
     abort.abort();
     await expect(handler.sendRequest(makePeer(), makeRequest(), undefined, { signal: abort.signal })).rejects.toThrow(/aborted/);
-    // The seller never saw it, so it has nothing to bill.
+    // The seller never saw it, so it has nothing to bill, and a video create's fee is not reported.
     expect(sendProxyRequest).not.toHaveBeenCalled();
     expect(estimateCostFromPartialResponse).not.toHaveBeenCalled();
+    expect(negotiator.bpm.endPaidRequest).toHaveBeenCalledWith(makePeer().peerId, expect.any(String), false, false);
   });
 
   const catchUp = (required: string, accepted: string) => response(402, {
@@ -267,18 +284,6 @@ describe('BuyerRequestHandler payment negotiation', () => {
 });
 
 describe('BuyerRequestHandler free allowance on a priced service', () => {
-  const chatPeer = (): BuyerPeerView => ({
-    peerId: toPeerId('5'.repeat(40)),
-    providers: ['openai'],
-    providerPricing: { openai: { defaults: { inputUsdPerMillion: 1, outputUsdPerMillion: 2 } } },
-  } as BuyerPeerView);
-  const chatRequest = (): SerializedHttpRequest => ({
-    requestId: 'chat-request',
-    method: 'POST',
-    path: '/v1/chat/completions',
-    headers: { 'content-type': 'application/json' },
-    body: Buffer.from(JSON.stringify({ model: 'k3', messages: [] })),
-  });
 
   it('expects no charge for a response the seller covered from the allowance', async () => {
     const covered = { ...response(200, { ok: true }), headers: { 'content-type': 'application/json', 'X-Antseed-Free-Tier': 'covered' } };
@@ -514,4 +519,284 @@ describe('selectBillingRoute', () => {
     expect(route?.unitModel).toEqual(VIDEO_MODEL);
   });
 
+});
+
+describe('isRouteFreeByPrice and isRequestFreeByPrice', () => {
+  it('checks token pricing and protocol-scoped unit models independent of protocol order', () => {
+    const peer: BuyerPeerView = {
+      peerId: toPeerId('7'.repeat(40)),
+      providers: ['openai'],
+      providerPricing: {
+        openai: {
+          defaults: { inputUsdPerMillion: 0, outputUsdPerMillion: 0 },
+          services: {
+            'img-paid': { inputUsdPerMillion: 0, outputUsdPerMillion: 0 },
+            'org/img-paid': { inputUsdPerMillion: 0, outputUsdPerMillion: 0 },
+          },
+        },
+      },
+      providerServiceApiProtocols: {
+        openai: {
+          services: {
+            'multi-svc': ['openai-audio-speech', 'openai-chat-completions'],
+            'speech-no-unit': ['openai-audio-speech'],
+            'img-paid': ['openai-images'],
+            'org/img-paid': ['openai-images'],
+          },
+        },
+      },
+      providerServiceUnitBillingModels: {
+        openai: {
+          services: {
+            'multi-svc': { 'openai-audio-speech': { version: 1, components: [{ unit: 'input_characters', priceUsd: 0.00003 }] } },
+            'img-paid': { 'openai-images': { version: 1, components: [{ unit: 'output_images', priceUsd: 0.04 }] } },
+            'org/img-paid': { 'openai-images': { version: 1, components: [{ unit: 'output_images', priceUsd: 0 }] } },
+          },
+        },
+      },
+    };
+
+    expect(isRouteFreeByPrice(peer, 'openai', 'multi-svc', 'openai-chat-completions')).toBe(true);
+    expect(isRouteFreeByPrice(peer, 'openai', 'multi-svc', 'openai-audio-speech')).toBe(false);
+    expect(isRouteFreeByPrice(peer, 'openai', 'speech-no-unit', 'openai-audio-speech')).toBe(true);
+
+    // Multipart edit naming the paid alias stays classified as paid even if a free alias exists.
+    const boundary = '----antseed';
+    const multipartBody = Buffer.from(
+      `--${boundary}\r\nContent-Disposition: form-data; name="model"\r\n\r\nimg-paid\r\n--${boundary}--\r\n`,
+      'utf8',
+    );
+    expect(isRequestFreeByPrice(peer, {
+      requestId: 'mp-1',
+      method: 'POST',
+      path: '/v1/images/edits',
+      headers: { 'content-type': `multipart/form-data; boundary=${boundary}`, 'x-antseed-provider': 'openai' },
+      body: multipartBody,
+    })).toBe(false);
+
+    // Service-only JSON naming the paid alias stays classified as paid.
+    expect(isRequestFreeByPrice(peer, {
+      requestId: 'svc-1',
+      method: 'POST',
+      path: '/v1/images/generations',
+      headers: { 'content-type': 'application/json', 'x-antseed-provider': 'openai' },
+      body: Buffer.from(JSON.stringify({ service: 'img-paid', prompt: 'An ant' })),
+    })).toBe(false);
+
+    // External spending authorization is never free-by-price, even when the route itself is free.
+    expect(isRequestFreeByPrice(peer, {
+      requestId: 'ext-auth-1',
+      method: 'POST',
+      path: '/v1/chat/completions',
+      headers: {
+        'content-type': 'application/json',
+        'x-antseed-provider': 'openai',
+        'x-antseed-spending-auth': 'signed-auth-payload',
+      },
+      body: Buffer.from(JSON.stringify({ model: 'multi-svc', messages: [] })),
+    })).toBe(false);
+
+    // Missing token pricing on an image route is NOT free (buyer-core enters paid negotiation).
+    const unknownTokenImagePeer: BuyerPeerView = {
+      peerId: toPeerId('8'.repeat(40)),
+      providers: ['openai'],
+      providerServiceApiProtocols: { openai: { services: { 'img-free': ['openai-images'] } } },
+      providerServiceUnitBillingModels: {
+        openai: { services: { 'img-free': { 'openai-images': { version: 1, components: [{ unit: 'output_images', priceUsd: 0 }] } } } },
+      },
+    };
+    expect(isRouteFreeByPrice(unknownTokenImagePeer, 'openai', 'img-free', 'openai-images')).toBe(false);
+  });
+
+  it('prefers the exact advertised provider key and resolves case-insensitive lookups against providers advertising the service', () => {
+    const peer: BuyerPeerView = {
+      peerId: toPeerId('9'.repeat(40)),
+      providers: ['OpenAI', 'openai'],
+      providerPricing: {
+        OpenAI: { defaults: { inputUsdPerMillion: 5, outputUsdPerMillion: 5 } },
+        openai: { defaults: { inputUsdPerMillion: 0, outputUsdPerMillion: 0 } },
+      },
+      providerServiceApiProtocols: {
+        OpenAI: { services: { 'paid-model': ['openai-chat-completions'] } },
+        openai: { services: { 'free-model': ['openai-chat-completions'] } },
+      },
+    };
+    expect(isRouteFreeByPrice(peer, 'openai', 'free-model', 'openai-chat-completions')).toBe(true);
+    expect(isRouteFreeByPrice(peer, 'OPENAI', 'free-model', 'openai-chat-completions')).toBe(true);
+    expect(isRouteFreeByPrice(peer, 'OpenAI', 'paid-model', 'openai-chat-completions')).toBe(false);
+  });
+
+  it('requires an advertised unit billing model for free native-video routes', () => {
+    const peer: BuyerPeerView = {
+      peerId: toPeerId('a'.repeat(40)),
+      providers: ['venice'],
+      providerPricing: { venice: { defaults: { inputUsdPerMillion: 0, outputUsdPerMillion: 0 } } },
+      providerServiceApiProtocols: {
+        venice: { services: { 'video-no-unit': ['venice-video'], 'video-free': ['venice-video'] } },
+      },
+      providerServiceUnitBillingModels: {
+        venice: {
+          services: {
+            'video-free': { 'venice-video': { version: 1, components: [{ unit: 'video_generations', priceUsd: 0 }] } },
+          },
+        },
+      },
+    };
+    expect(isRouteFreeByPrice(peer, 'venice', 'video-no-unit', 'venice-video')).toBe(false);
+    expect(isRouteFreeByPrice(peer, 'venice', 'video-free', 'venice-video')).toBe(true);
+  });
+});
+
+describe('BuyerRequestHandler seller timing', () => {
+  // Time moves only when a test moves it, so each start time is exact.
+  beforeEach(() => { vi.useFakeTimers({ now: 10_000 }); });
+  afterEach(() => { vi.useRealTimers(); });
+
+  const ok = response(200, { ok: true });
+  const sellerWantsPayment = response(402, { error: 'payment_required', minBudgetPerRequest: '10000', suggestedAmount: '1000000' });
+  /** Answers after `ms`, as a seller that takes that long. */
+  const after = (ms: number, value: SerializedHttpResponse) => (_request: SerializedHttpRequest, onResponse: ProxyAnswer) => {
+    setTimeout(() => onResponse(value, { streamingStart: false }), ms);
+  };
+
+  async function send(handler: BuyerRequestHandler, peer: BuyerPeerView, request: SerializedHttpRequest, starts: Array<number | null>) {
+    const sent = handler.sendRequest(peer, request, undefined, { onSellerStart: (at) => starts.push(at) });
+    await vi.advanceTimersByTimeAsync(30_000);
+    return sent;
+  }
+
+  it('times a request that opens a channel from the attempt the seller answered, not from the 402 before it', async () => {
+    const { handler, handle402, sendProxyRequest } = makeHandler([]);
+    sendProxyRequest
+      .mockImplementationOnce(after(50, sellerWantsPayment))
+      .mockImplementationOnce(after(1_000, ok));
+    // Opening the channel: sign the reserve, then wait for the seller to lock it on-chain.
+    handle402.mockImplementation(() => new Promise((resolve) => setTimeout(() => resolve({ action: 'retry' }), 6_000)));
+    const starts: Array<number | null> = [];
+
+    expect((await send(handler, chatPeer(), chatRequest(), starts)).statusCode).toBe(200);
+
+    // Sent at 10 000; the 402 came back at 10 050 and the opening took 6 s.
+    expect(starts).toEqual([10_000, 16_050]);
+  });
+
+  it('times a request the buyer owes nothing for from its send', async () => {
+    const { handler, sendProxyRequest } = makeHandler([]);
+    sendProxyRequest.mockImplementation(after(1_000, ok));
+    const starts: Array<number | null> = [];
+
+    await send(handler, chatPeer(), chatRequest(), starts);
+    expect(starts).toEqual([10_000]);
+  });
+
+  it('does not time a request sent while the opening reserve is still pending, and times the next one', async () => {
+    const { handler, negotiator, sendProxyRequest } = makeHandler([]);
+    sendProxyRequest.mockImplementation(after(1_000, ok));
+    negotiator.bpm.isOpeningReservePending.mockReturnValueOnce(true);
+    const starts: Array<number | null> = [];
+
+    await send(handler, chatPeer(), chatRequest('first'), starts);
+    const secondSentAt = Date.now();
+    await send(handler, chatPeer(), chatRequest('second'), starts);
+
+    expect(starts).toEqual([null, secondSentAt]);
+    expect(negotiator.bpm.isOpeningReservePending).toHaveBeenCalledWith(chatPeer().peerId);
+  });
+
+  it('times a free seller from when the request went out, whatever the buyer owes others', async () => {
+    const free = chatPeer({ inputUsdPerMillion: 0, outputUsdPerMillion: 0 });
+    const { handler, negotiator, sendProxyRequest } = makeHandler([]);
+    sendProxyRequest.mockImplementation(after(1_000, ok));
+    negotiator.bpm.isOpeningReservePending.mockReturnValue(true);
+    // Setting up the free-usage channel before the request is not the seller's time either.
+    negotiator.prepareFreeUsageOpen.mockImplementation(() => new Promise<void>((resolve) => setTimeout(resolve, 2_000)));
+    const starts: Array<number | null> = [];
+
+    expect((await send(handler, free, chatRequest(), starts)).statusCode).toBe(200);
+    expect(starts).toEqual([12_000]);
+  });
+
+  it('tells the caller when it starts negotiating a 402, before the retry, and not for a plain answer', async () => {
+    const { handler, handle402, sendProxyRequest } = makeHandler([]);
+    sendProxyRequest
+      .mockImplementationOnce(after(50, sellerWantsPayment))
+      .mockImplementationOnce(after(1_000, ok));
+    handle402.mockImplementation(() => new Promise((resolve) => setTimeout(() => resolve({ action: 'retry' }), 6_000)));
+    const events: string[] = [];
+    const sent = handler.sendRequest(chatPeer(), chatRequest(), undefined, {
+      onSellerStart: (at) => events.push(`send ${at}`),
+      onPaymentWait: () => events.push(`payment ${Date.now()}`),
+    });
+    await vi.advanceTimersByTimeAsync(30_000);
+    expect((await sent).statusCode).toBe(200);
+    expect(events).toEqual(['send 10000', 'payment 10050', 'send 16050']);
+
+    const plain = makeHandler([]);
+    plain.sendProxyRequest.mockImplementation(after(1_000, ok));
+    const onPaymentWait = vi.fn();
+    const answered = plain.handler.sendRequest(chatPeer(), chatRequest('plain'), undefined, { onPaymentWait });
+    await vi.advanceTimersByTimeAsync(30_000);
+    expect((await answered).statusCode).toBe(200);
+    expect(onPaymentWait).not.toHaveBeenCalled();
+  });
+
+  it('negotiates nothing when the payment-wait callback aborts the request', async () => {
+    const { handler, handle402, sendProxyRequest } = makeHandler([]);
+    sendProxyRequest.mockImplementation(after(50, sellerWantsPayment));
+    const controller = new AbortController();
+    const failed = handler.sendRequest(chatPeer(), chatRequest(), undefined, {
+      signal: controller.signal,
+      onPaymentWait: () => controller.abort(),
+    }).catch((e: unknown) => e);
+    await vi.advanceTimersByTimeAsync(1_000);
+
+    expect(String(await failed)).toMatch(/aborted/);
+    expect(handle402).not.toHaveBeenCalled();
+    expect(sendProxyRequest).toHaveBeenCalledOnce();
+  });
+
+  it('still sends a request when reading the payment state for its timing throws, and does not time it', async () => {
+    const { handler, negotiator, sendProxyRequest } = makeHandler([]);
+    sendProxyRequest.mockImplementation(after(1_000, ok));
+    negotiator.bpm.isOpeningReservePending.mockImplementation(() => { throw new Error('store read failed'); });
+    const starts: Array<number | null> = [];
+
+    expect((await send(handler, chatPeer(), chatRequest(), starts)).statusCode).toBe(200);
+    expect(sendProxyRequest).toHaveBeenCalledOnce();
+    expect(starts).toEqual([null]);
+  });
+
+  it('sends nothing when the timing callback aborts the request', async () => {
+    const { handler, sendProxyRequest, connection } = makeHandler([]);
+    sendProxyRequest.mockImplementation(after(1_000, ok));
+    const controller = new AbortController();
+
+    const err = await handler.sendRequest(chatPeer(), chatRequest(), undefined, {
+      signal: controller.signal,
+      onSellerStart: () => controller.abort(),
+    }).catch((e: unknown) => e);
+
+    expect(String(err)).toMatch(/aborted/);
+    expect(sendProxyRequest).not.toHaveBeenCalled();
+    expect(vi.getTimerCount()).toBe(0);
+    expect(connection.off).toHaveBeenCalledWith('stateChange', expect.any(Function));
+  });
+
+  it('rejects with the error of a timing callback that throws, sends nothing and leaves no timer or listener', async () => {
+    const { handler, sendProxyRequest, connection } = makeHandler([]);
+    sendProxyRequest.mockImplementation(after(1_000, ok));
+    const controller = new AbortController();
+    const removeListener = vi.spyOn(controller.signal, 'removeEventListener');
+
+    const err = await handler.sendRequest(chatPeer(), chatRequest(), undefined, {
+      signal: controller.signal,
+      onSellerStart: () => { throw new Error('timing callback failed'); },
+    }).catch((e: unknown) => e);
+
+    expect((err as Error).message).toBe('timing callback failed');
+    expect(sendProxyRequest).not.toHaveBeenCalled();
+    expect(vi.getTimerCount()).toBe(0);
+    expect(removeListener).toHaveBeenCalledWith('abort', expect.any(Function));
+    expect(connection.off).toHaveBeenCalledWith('stateChange', expect.any(Function));
+  });
 });

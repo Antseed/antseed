@@ -3,6 +3,7 @@ import Database from 'better-sqlite3'
 import { randomBytes } from 'node:crypto'
 import { chmodSync, existsSync, mkdirSync } from 'node:fs'
 import { join } from 'node:path'
+import { performance } from 'node:perf_hooks'
 import { isRoutingPolicy, normalizePolicy, type RoutingPolicy } from '../routing-policy/policy.js'
 import { ADMIN_TOKEN_PREFIX, apiKeyHint, generateApiKey, hashApiKey, newKeyId } from './keys.js'
 import {
@@ -10,6 +11,7 @@ import {
   LIMIT_PERIODS,
   NO_BUDGET_LIMITS,
   fullLimits,
+  periodResetsAt,
   periodStart,
   type BudgetLimits,
   type BudgetPeriod,
@@ -18,7 +20,9 @@ import {
   type SpendLimits,
 } from './limits.js'
 import { splitPinnedModel } from './pinned-model.js'
+import { paidStatementSpendSql, statementRollupBackfillSql, statementServiceSql } from './statement-rollup-sql.js'
 import { MIGRATIONS } from './store-migrations.js'
+import { HOUR_MS as ROLLUP_HOUR_MS, USAGE_TOTALS, usageRollupLedgerBackfillSql, usageRollupRequestBackfillSql } from './usage-rollup-sql.js'
 import { parseServedSelection, type ServedSelection } from '../proxy/route-selection.js'
 import { requestVideoJob } from './video-jobs.js'
 
@@ -595,6 +599,32 @@ function median(values: number[]): number | null {
   return sorted[Math.floor((sorted.length - 1) / 2)]!
 }
 
+/** Whether `epochMs` is the first millisecond of a UTC month (the statement rollup's granularity). */
+function isMonthStart(epochMs: number): boolean {
+  return Number.isSafeInteger(epochMs) && periodStart('monthly', epochMs) === epochMs
+}
+
+/**
+ * Runs a rollup backfill one chunk at a time until `step` reports it done,
+ * yielding to the event loop between chunks like `pruneRequests`. Chunks are
+ * sized to take about `BACKFILL_CHUNK_MS` each unless `chunkSize` fixes them.
+ * Resolves true once done; false when `shouldStop` ended it early.
+ */
+async function runBackfillChunks(options: { chunkSize?: number; shouldStop?: () => boolean }, step: (size: number) => boolean): Promise<boolean> {
+  const fixed = options.chunkSize === undefined ? null : Math.max(1, options.chunkSize)
+  let chunkSize = fixed ?? BACKFILL_FIRST_CHUNK
+  for (;;) {
+    const startedAt = performance.now()
+    if (step(chunkSize)) return true
+    if (fixed === null) {
+      const took = Math.max(1, performance.now() - startedAt)
+      chunkSize = Math.min(BACKFILL_MAX_CHUNK, Math.max(BACKFILL_MIN_CHUNK, Math.round(chunkSize * Math.min(1.5, BACKFILL_CHUNK_MS / took))))
+    }
+    await new Promise<void>((resolve) => setImmediate(resolve))
+    if (options.shouldStop?.()) return false
+  }
+}
+
 /**
  * Durable state for the API-key gateway and its console: keys, request log,
  * the per-key ledger, and the organization around them (workspaces, members,
@@ -608,6 +638,14 @@ export class GatewayStore {
   private readonly _settings = new Map<string, { raw: string | null; at: number }>()
   private readonly _touched = new Map<string, number>()
   private _auditObserver: ((record: AuditRecord) => void) | null = null
+  /** Once true, stays true: every row recorded before the rollup existed has been rolled up. */
+  private _rollupReady = false
+  /** Tests compare the rollups with the log: true reads usage and statements from the log and the ledger, as before the rollups. */
+  private _skipRollups = false
+  /** Once true, stays true: every ledger row recorded before the statement rollup existed has been rolled up. */
+  private _statementRollupReady = false
+  /** Hours before this hold no rollup row that is all zeros (swept by `runMaintenance`). */
+  private _zeroRowsSweptBefore = 0
 
   constructor(dataDir: string, private readonly _now: () => number = () => Date.now()) {
     const dir = gatewayDir(dataDir)
@@ -1286,28 +1324,24 @@ export class GatewayStore {
   /**
    * Drops request-log rows started before `before`, `chunkSize` rows per
    * transaction so a large backlog never holds the write lock for long. Their
-   * request counts move into `request_rollups` (per hour, key, workspace,
-   * member, model, seller and end user) so usage reports keep counting them;
-   * spend and tokens live in the ledger, which is never pruned. Pruned
-   * periods are therefore counted at hour granularity. Yields to the event
-   * loop between chunks, so requests keep flowing while a backlog drains.
+   * usage stays in the hourly rollup (`usage_hourly`), which the triggers fed
+   * as they were written, so reports keep counting them by the hour (a
+   * partial hour at a report's edge counts what the log kept). Spend and tokens also live in the
+   * ledger, which is never pruned. Does nothing until the rollup has every
+   * older row (`backfillUsageRollup`): those counts would go with the rows.
+   * Yields to the event loop between chunks, so requests keep flowing while a
+   * backlog drains.
    */
   async pruneRequests(before: number, chunkSize = 5_000): Promise<number> {
+    if (!this.usageRollupReady()) return 0
     const select = this._stmt('SELECT rowid FROM gateway_requests WHERE started_at < ? ORDER BY started_at LIMIT ?').pluck()
-    const rollup = this._stmt(`
-      INSERT INTO request_rollups (hour_start, key_id, workspace_id, member_id, model, seller_peer_id, end_user, router_peer_id, requests, failed_requests)
-      SELECT (r.started_at / ${HOUR_MS}) * ${HOUR_MS}, r.key_id, r.workspace_id, r.member_id, r.model, r.seller_peer_id, r.end_user, r.router_peer_id,
-        COUNT(*), SUM(${FAILED_SQL})
-      FROM gateway_requests r WHERE r.rowid IN (SELECT value FROM json_each(?))
-      GROUP BY 1, 2, 3, 4, 5, 6, 7, 8
-    `)
     const remove = this._stmt('DELETE FROM gateway_requests WHERE rowid IN (SELECT value FROM json_each(?))')
+    const markPruned = this._stmt('UPDATE usage_rollup_state SET requests_pruned_before = MAX(requests_pruned_before, ?) WHERE id = 1')
     const pruneChunk = this._db.transaction(() => {
+      markPruned.run(before)
       const ids = select.all(before, chunkSize) as number[]
       if (ids.length === 0) return 0
-      const json = JSON.stringify(ids)
-      rollup.run(json)
-      remove.run(json)
+      remove.run(JSON.stringify(ids))
       return ids.length
     })
     let removed = 0
@@ -1317,6 +1351,198 @@ export class GatewayStore {
       if (count < chunkSize) return removed
       await new Promise<void>((resolve) => setImmediate(resolve))
     }
+  }
+
+  // ── Usage rollup ────────────────────────────────────────────────────────
+
+  /** Whether usage reads come from the hourly rollup: once every row recorded before it existed is in it. */
+  usageRollupReady(): boolean {
+    if (this._rollupReady) return true
+    const state = this._rollupState()
+    this._rollupReady = state.requests_cursor >= state.requests_from && state.ledger_cursor >= state.ledger_from
+    return this._rollupReady
+  }
+
+  private _rollupState(): { requests_from: number; requests_cursor: number; ledger_from: number; ledger_cursor: number; requests_pruned_before: number } {
+    return this._stmt('SELECT * FROM usage_rollup_state WHERE id = 1').get() as ReturnType<GatewayStore['_rollupState']>
+  }
+
+  private _readsRollup(): boolean {
+    return !this._skipRollups && this.usageRollupReady()
+  }
+
+  /** @internal Runs `read` with usage and statements read from the request log and the ledger (tests compare them with the rollups). */
+  withoutRollups<T>(read: () => T): T {
+    this._skipRollups = true
+    try {
+      return read()
+    } finally {
+      this._skipRollups = false
+    }
+  }
+
+  /**
+   * Rolls up the rows recorded before the rollup existed (its triggers keep
+   * every later one), one chunk per transaction (`runBackfillChunks`). Each chunk moves
+   * the backfill's cursor in the same transaction, so a row is never counted
+   * twice, also across restarts and several processes. Resolves true once
+   * done; false when `shouldStop` ended it early (the next run resumes there).
+   */
+  async backfillUsageRollup(options: { chunkSize?: number; shouldStop?: () => boolean } = {}): Promise<boolean> {
+    const rollRequests = this._stmt(usageRollupRequestBackfillSql())
+    const rollLedger = this._stmt(usageRollupLedgerBackfillSql())
+    const chunkEnd = this._stmt('SELECT started_at FROM gateway_requests WHERE started_at >= ? AND started_at < ? ORDER BY started_at LIMIT 1 OFFSET ?').pluck()
+    const step = this._db.transaction((chunkSize: number): boolean => {
+      const state = this._rollupState()
+      if (state.ledger_cursor < state.ledger_from) {
+        const end = Math.min(state.ledger_cursor + chunkSize, state.ledger_from)
+        rollLedger.run(state.ledger_cursor, end)
+        this._stmt('UPDATE usage_rollup_state SET ledger_cursor = ? WHERE id = 1').run(end)
+        return false
+      }
+      if (state.requests_cursor < state.requests_from) {
+        // Whole milliseconds per chunk: the triggers tell rolled-up rows by their start time.
+        const next = chunkEnd.get(state.requests_cursor, state.requests_from, chunkSize) as number | undefined
+        const end = next === undefined ? state.requests_from : Math.max(next, state.requests_cursor + 1)
+        rollRequests.run(state.requests_cursor, end)
+        this._stmt('UPDATE usage_rollup_state SET requests_cursor = ? WHERE id = 1').run(end)
+        return false
+      }
+      return true
+    })
+    const done = await runBackfillChunks(options, (chunkSize) => step.immediate(chunkSize))
+    if (done) this._rollupReady = true
+    return done
+  }
+
+  // ── Statement rollup ────────────────────────────────────────────────────
+
+  /** Whether statement reads come from the monthly rollup: once every ledger row recorded before it existed is in it. */
+  statementRollupReady(): boolean {
+    if (this._statementRollupReady) return true
+    const state = this._statementRollupState()
+    this._statementRollupReady = state.ledger_cursor >= state.ledger_from
+    return this._statementRollupReady
+  }
+
+  private _statementRollupState(): { ledger_from: number; ledger_cursor: number } {
+    return this._stmt('SELECT ledger_from, ledger_cursor FROM statement_rollup_state WHERE id = 1').get() as ReturnType<GatewayStore['_statementRollupState']>
+  }
+
+  private _readsStatementRollup(): boolean {
+    return !this._skipRollups && this.statementRollupReady()
+  }
+
+  /**
+   * Rolls up the ledger rows recorded before the statement rollup existed (its
+   * triggers keep every later one), like `backfillUsageRollup`: one chunk per
+   * transaction with the cursor moved in it (`runBackfillChunks`). Resolves
+   * true once done; false when `shouldStop` ended it early (the next run
+   * resumes there).
+   */
+  async backfillStatementRollup(options: { chunkSize?: number; shouldStop?: () => boolean } = {}): Promise<boolean> {
+    const roll = this._stmt(statementRollupBackfillSql())
+    const step = this._db.transaction((chunkSize: number): boolean => {
+      const state = this._statementRollupState()
+      if (state.ledger_cursor >= state.ledger_from) return true
+      const end = Math.min(state.ledger_cursor + chunkSize, state.ledger_from)
+      roll.run(state.ledger_cursor, end)
+      this._stmt('UPDATE statement_rollup_state SET ledger_cursor = ? WHERE id = 1').run(end)
+      return false
+    })
+    const done = await runBackfillChunks(options, (chunkSize) => step.immediate(chunkSize))
+    if (done) this._statementRollupReady = true
+    return done
+  }
+
+  /**
+   * Housekeeping the gateway runs at start and hourly: the query planner's
+   * statistics of the rollup (on a sample; they steer a report between its
+   * time order and its key or workspace index), and rollup rows that went all
+   * zeros when a request's attribution moved (a pinned seller replaced by the
+   * one that served it). Only the rollup is analyzed: statistics of the log
+   * and the ledger would take seconds and could change their queries' plans.
+   */
+  runMaintenance(): void {
+    this._db.pragma(`analysis_limit = ${ANALYSIS_LIMIT}`)
+    this._db.exec('ANALYZE usage_hourly')
+    const before = Math.floor(this._now() / HOUR_MS) * HOUR_MS
+    if (before <= this._zeroRowsSweptBefore) return
+    this._stmt(`DELETE FROM usage_hourly WHERE hour_start >= ? AND hour_start < ? AND ${HOURLY_TOTALS.map((column) => `${column} = 0`).join(' AND ')}`)
+      .run(this._zeroRowsSweptBefore, before)
+    this._zeroRowsSweptBefore = before
+  }
+
+  /** Runs `write` in one transaction (several writes, one commit). */
+  transaction<T>(write: () => T): T {
+    return this._db.transaction(write)()
+  }
+
+  /**
+   * How a usage read over `[from, to)` splits: whole hours from the rollup,
+   * and the partial hours at either end from the log and the ledger. A
+   * partial hour still reads from the rollup when that is exact: nothing was
+   * recorded in the rest of the hour, and none of it was pruned.
+   *
+   * Pruned hours keep the hour granularity reads had before the rollup: an
+   * hour a window starts in counts what the log kept from the start on, and
+   * an hour it ends in counts its pruned requests whole. That last one reads
+   * the hour from the rollup and takes away (`sign` -1) what the log and the
+   * ledger still have after the end, so spend stays exact (the ledger is
+   * never pruned).
+   */
+  private _usageWindow(from: number | null | undefined, to: number | null | undefined): { hours: { from: number | null; to: number | null } | null; raw: UsageRange[] } {
+    const lo = from ?? null
+    const hi = to ?? null
+    if (lo !== null && hi !== null && hi <= lo) return { hours: null, raw: [] }
+    const floor = (time: number) => Math.floor(time / HOUR_MS) * HOUR_MS
+    let hoursFrom = lo
+    let hoursTo = hi
+    const raw: UsageRange[] = []
+    if (lo !== null && lo !== floor(lo)) {
+      const hour = floor(lo)
+      if (hi !== null && hi <= hour + HOUR_MS) {
+        return this._hourReadsWhole(hour, [[hour, lo], [hi, hour + HOUR_MS]])
+          ? { hours: { from: hour, to: hour + HOUR_MS }, raw: [] }
+          : { hours: null, raw: [{ from: lo, to: hi, sign: 1 }] }
+      }
+      if (this._hourReadsWhole(hour, [[hour, lo]])) hoursFrom = hour
+      else {
+        raw.push({ from: lo, to: hour + HOUR_MS, sign: 1 })
+        hoursFrom = hour + HOUR_MS
+      }
+    }
+    if (hi !== null && hi !== floor(hi)) {
+      const hour = floor(hi)
+      if (this._hourPruned(hour)) {
+        raw.push({ from: hi, to: hour + HOUR_MS, sign: -1 })
+        hoursTo = hour + HOUR_MS
+      } else if (this._hourReadsWhole(hour, [[hi, hour + HOUR_MS]])) hoursTo = hour + HOUR_MS
+      else {
+        raw.push({ from: hour, to: hi, sign: 1 })
+        hoursTo = hour
+      }
+    }
+    const hours = hoursFrom !== null && hoursTo !== null && hoursTo <= hoursFrom ? null : { from: hoursFrom, to: hoursTo }
+    return { hours, raw }
+  }
+
+  /** Whether request-log rows of `hour` may have been pruned. */
+  private _hourPruned(hour: number): boolean {
+    return hour < this._rollupState().requests_pruned_before
+  }
+
+  /**
+   * Whether the rollup's rows for `hour` stand for it without the parts in
+   * `outside`. Never for a pruned hour: what the log no longer has might lie
+   * outside (its part inside is read from what the log kept, as before).
+   */
+  private _hourReadsWhole(hour: number, outside: Array<[number, number]>): boolean {
+    if (this._hourPruned(hour)) return false
+    return outside.every(([from, to]) => from >= to || !(this._stmt(`
+      SELECT EXISTS (SELECT 1 FROM gateway_requests WHERE started_at >= ? AND started_at < ?)
+        OR EXISTS (SELECT 1 FROM ledger_entries WHERE created_at >= ? AND created_at < ?) AS found
+    `).pluck().get(from, to, from, to) as number))
   }
 
   /** Who a request was attributed to when it started. */
@@ -1390,27 +1616,57 @@ export class GatewayStore {
     return row?.key_id ?? null
   }
 
-  /** Requests per seller since a time, with the medians of what this gateway measured. */
+  /**
+   * Requests per seller since a time, with the medians of what this gateway
+   * measured. The medians read the newest `PEER_STATS_SAMPLE` requests of the
+   * period, so a busy gateway never loads a day of its log at once.
+   */
   peerStats(sinceMs: number): Array<{ peerId: string; requests: number; latencyMsP50: number | null; firstTokenMsP50: number | null; tokensPerSecondP50: number | null }> {
-    const rows = this._stmt(`
+    const fromLog = !this._readsRollup()
+    const samples = this._stmt(`
       SELECT seller_peer_id AS peer, latency_ms AS latency, first_token_ms AS first_token, tokens_per_second AS speed FROM gateway_requests
-      WHERE started_at >= ? AND seller_peer_id IS NOT NULL
-    `).all(sinceMs) as Array<{ peer: string; latency: number | null; first_token: number | null; speed: number | null }>
+      WHERE started_at >= ? AND seller_peer_id IS NOT NULL ${fromLog ? '' : 'ORDER BY started_at DESC LIMIT ?'}
+    `).all(...(fromLog ? [sinceMs] : [sinceMs, PEER_STATS_SAMPLE])) as Array<{ peer: string; latency: number | null; first_token: number | null; speed: number | null }>
     const byPeer = new Map<string, { requests: number; latencies: number[]; firstTokens: number[]; speeds: number[] }>()
-    for (const row of rows) {
-      const entry = byPeer.get(row.peer) ?? { requests: 0, latencies: [], firstTokens: [], speeds: [] }
-      entry.requests += 1
-      if (row.latency !== null) entry.latencies.push(row.latency)
-      if (row.first_token !== null) entry.firstTokens.push(row.first_token)
-      if (row.speed !== null) entry.speeds.push(row.speed)
-      byPeer.set(row.peer, entry)
+    const entry = (peer: string) => {
+      let found = byPeer.get(peer)
+      if (!found) {
+        found = { requests: 0, latencies: [], firstTokens: [], speeds: [] }
+        byPeer.set(peer, found)
+      }
+      return found
     }
-    return [...byPeer].map(([peerId, entry]) => ({
+    for (const row of samples) {
+      const found = entry(row.peer)
+      if (fromLog) found.requests += 1
+      if (row.latency !== null) found.latencies.push(row.latency)
+      if (row.first_token !== null) found.firstTokens.push(row.first_token)
+      if (row.speed !== null) found.speeds.push(row.speed)
+    }
+    if (!fromLog) {
+      const window = this._usageWindow(sinceMs, null)
+      const counts: Array<{ peer: string; requests: number }> = []
+      if (window.hours) {
+        counts.push(...this._stmt(`
+          SELECT h.seller_peer_id AS peer, SUM(h.requests) AS requests FROM usage_hourly h
+          WHERE h.hour_start >= ? AND h.seller_peer_id <> '' GROUP BY h.seller_peer_id
+        `).all(window.hours.from ?? 0) as Array<{ peer: string; requests: number }>)
+      }
+      for (const range of window.raw) {
+        const rows = this._stmt(`
+          SELECT seller_peer_id AS peer, COUNT(*) AS requests FROM gateway_requests
+          WHERE started_at >= ? AND started_at < ? AND seller_peer_id IS NOT NULL GROUP BY seller_peer_id
+        `).all(range.from, range.to) as Array<{ peer: string; requests: number }>
+        counts.push(...rows.map((row) => ({ ...row, requests: row.requests * range.sign })))
+      }
+      for (const row of counts) entry(row.peer).requests += row.requests
+    }
+    return [...byPeer].filter(([, found]) => found.requests > 0).map(([peerId, found]) => ({
       peerId,
-      requests: entry.requests,
-      latencyMsP50: median(entry.latencies),
-      firstTokenMsP50: median(entry.firstTokens),
-      tokensPerSecondP50: median(entry.speeds),
+      requests: found.requests,
+      latencyMsP50: median(found.latencies),
+      firstTokenMsP50: median(found.firstTokens),
+      tokensPerSecondP50: median(found.speeds),
     }))
   }
 
@@ -1461,18 +1717,15 @@ export class GatewayStore {
           SUM(l.cached_input_tokens) AS cached_tokens, SUM(l.output_tokens) AS out_tokens,
           -SUM(CASE WHEN l.routing_fee = 1 THEN l.amount_usdc END) AS routing_spent, SUM(l.routing_fee = 0) AS inference_entries
         FROM ledger_entries l WHERE l.kind = 'spend' AND l.request_tag IN (SELECT tag FROM page) GROUP BY l.request_tag
-      ),
-      video_charge AS (
-        SELECT page.tag, -SUM(l.amount_usdc) AS charged
-        FROM page
-        JOIN gateway_requests d ON d.video_job_id = page.video_job_id AND d.key_id = page.key_id AND d.video_action = 'delivery'
-        JOIN ledger_entries l ON l.kind = 'spend' AND l.request_tag = d.tag
-        WHERE page.video_action = 'create' AND page.video_job_id IS NOT NULL
-        GROUP BY page.tag
       )
       SELECT page.*, spend.spent, spend.routing_spent, COALESCE(spend.inference_entries, 0) AS inference_entries, COALESCE(spend.in_tokens, 0) AS in_tokens, COALESCE(spend.cached_tokens, 0) AS cached_tokens,
-        COALESCE(spend.out_tokens, 0) AS out_tokens, video_charge.charged AS video_charged
-      FROM page LEFT JOIN spend ON spend.tag = page.tag LEFT JOIN video_charge ON video_charge.tag = page.tag
+        COALESCE(spend.out_tokens, 0) AS out_tokens,
+        (SELECT -SUM(l.amount_usdc)
+          FROM gateway_requests d
+          JOIN ledger_entries l ON l.kind = 'spend' AND l.request_tag = d.tag
+          WHERE page.video_action = 'create' AND page.video_job_id IS NOT NULL
+            AND d.video_job_id = page.video_job_id AND d.key_id = page.key_id AND d.video_action = 'delivery') AS video_charged
+      FROM page LEFT JOIN spend ON spend.tag = page.tag
       ORDER BY page.started_at DESC, page.tag DESC
     `).all(...params, limit) as Array<Record<string, unknown>>
     return rows.map((row) => {
@@ -1541,31 +1794,91 @@ export class GatewayStore {
   usageReport(filter: UsageFilter, groupBy: UsageGroupBy | null, splitBy: UsageGroupBy | null = null): { totals: UsageTotalsRow; groups: UsageGroupRow[] } {
     const select = (columns: ScopeColumns): string =>
       `${groupExpression(groupBy, columns)} AS g, ${splitBy ? groupExpression(splitBy, columns) : 'NULL'} AS s`
+    const requestRows: UsageRequestRow[] = []
+    const tokenRows: UsageTokenRow[] = []
+    let subtracted = false
+    if (!this._readsRollup()) {
+      this._usageRowsFromLog(filter, select, true, requestRows, tokenRows)
+    } else {
+      const window = this._usageWindow(filter.from, filter.to)
+      if (window.hours) {
+        const hourly = scopeSql({ ...filter, from: window.hours.from, to: window.hours.to }, HOURLY_FILTER_COLUMNS)
+        const rows = this._stmt(`
+          SELECT ${select(HOURLY_GROUP_COLUMNS)}, SUM(h.requests) AS requests, SUM(h.failed_requests) AS failed, SUM(h.spent_usdc) AS spent,
+            SUM(h.input_tokens) AS input_tokens, SUM(h.cached_input_tokens) AS cached_input_tokens, SUM(h.output_tokens) AS output_tokens
+          FROM usage_hourly h ${whereClause(hourly.where)} GROUP BY g, s HAVING ${HOURLY_TOTALS.map((column) => `SUM(h.${column}) <> 0`).join(' OR ')}
+        `).all(...hourly.params) as Array<UsageRequestRow & UsageTokenRow>
+        requestRows.push(...rows)
+        tokenRows.push(...rows)
+      }
+      for (const range of window.raw) {
+        subtracted ||= range.sign < 0
+        this._usageRowsFromLog({ ...filter, from: range.from, to: range.to }, select, false, requestRows, tokenRows, range.sign)
+      }
+    }
+    // What was taken away can leave a group (or split) with nothing in the window.
+    return this._mergeUsage(groupBy, splitBy, requestRows, tokenRows, subtracted)
+  }
+
+  /**
+   * Usage rows of a report read from the request log and the ledger:
+   * request counts (and, with `withPruned`, those of rows pruned before the
+   * rollup existed), spend and tokens, and the tokens of requests whose spend
+   * carries none (not reported yet, or never) from what their responses said.
+   * `sign` -1 adds them negated, to take them away from the rollup's rows.
+   */
+  private _usageRowsFromLog(
+    filter: UsageFilter,
+    select: (columns: ScopeColumns) => string,
+    withPruned: boolean,
+    requestRows: UsageRequestRow[],
+    tokenRows: UsageTokenRow[],
+    sign: 1 | -1 = 1,
+  ): void {
+    const requestsSigned = (rows: UsageRequestRow[]) => rows.map((row) => ({ ...row, requests: row.requests * sign, failed: row.failed * sign }))
+    const tokensSigned = (rows: UsageTokenRow[]) => rows.map((row) => ({
+      ...row,
+      spent: (row.spent ?? 0) * sign,
+      input_tokens: (row.input_tokens ?? 0) * sign,
+      cached_input_tokens: row.cached_input_tokens * sign,
+      output_tokens: row.output_tokens * sign,
+    }))
     const req = scopeSql(filter, REQUEST_COLUMNS)
-    const requestRows = this._stmt(`
+    requestRows.push(...requestsSigned(this._stmt(`
       SELECT ${select(REQUEST_COLUMNS)}, COUNT(*) AS requests, COALESCE(SUM(${FAILED_SQL}), 0) AS failed
       FROM gateway_requests r ${whereClause(req.where)} GROUP BY g, s
-    `).all(...req.params) as Array<{ g: string | null; s: string | null; requests: number; failed: number }>
-    const roll = scopeSql(filter, ROLLUP_COLUMNS)
-    const rollupRows = this._stmt(`
-      SELECT ${select(ROLLUP_COLUMNS)}, SUM(u.requests) AS requests, SUM(u.failed_requests) AS failed
-      FROM request_rollups u ${whereClause(roll.where)} GROUP BY g, s
-    `).all(...roll.params) as Array<{ g: string | null; s: string | null; requests: number; failed: number }>
+    `).all(...req.params) as UsageRequestRow[]))
+    if (withPruned) {
+      const roll = scopeSql(filter, ROLLUP_COLUMNS)
+      requestRows.push(...requestsSigned(this._stmt(`
+        SELECT ${select(ROLLUP_COLUMNS)}, SUM(u.requests) AS requests, SUM(u.failed_requests) AS failed
+        FROM request_rollups u ${whereClause(roll.where)} GROUP BY g, s
+      `).all(...roll.params) as UsageRequestRow[]))
+    }
     const led = scopeSql(filter, LEDGER_COLUMNS)
     led.where.push("l.kind = 'spend'")
-    const ledgerRows = this._stmt(`
+    tokenRows.push(...tokensSigned(this._stmt(`
       SELECT ${select(LEDGER_COLUMNS)}, COALESCE(-SUM(l.amount_usdc), 0) AS spent, COALESCE(SUM(l.input_tokens), 0) AS input_tokens,
         COALESCE(SUM(l.cached_input_tokens), 0) AS cached_input_tokens, COALESCE(SUM(l.output_tokens), 0) AS output_tokens
       FROM ledger_entries l ${whereClause(led.where)} GROUP BY g, s
-    `).all(...led.params) as Array<{ g: string | null; s: string | null; spent: number; input_tokens: number; cached_input_tokens: number; output_tokens: number }>
+    `).all(...led.params) as UsageTokenRow[]))
     const fallback = scopeSql(filter, REQUEST_COLUMNS)
     fallback.where.push(REPORTED_TOKENS_ONLY_SQL)
-    const responseRows = this._stmt(`
+    tokenRows.push(...tokensSigned(this._stmt(`
       SELECT ${select(REQUEST_COLUMNS)}, SUM(r.usage_input_tokens) AS input_tokens, COALESCE(SUM(r.usage_cached_input_tokens), 0) AS cached_input_tokens,
         COALESCE(SUM(r.usage_output_tokens), 0) AS output_tokens
       FROM gateway_requests r ${whereClause(fallback.where)} GROUP BY g, s
-    `).all(...fallback.params) as Array<{ g: string | null; s: string | null; input_tokens: number; cached_input_tokens: number; output_tokens: number }>
+    `).all(...fallback.params) as UsageTokenRow[]))
+  }
 
+  /** Totals plus one row per group (and split) from the rows of `usageReport`'s sources. */
+  private _mergeUsage(
+    groupBy: UsageGroupBy | null,
+    splitBy: UsageGroupBy | null,
+    requestRows: readonly UsageRequestRow[],
+    tokenRows: readonly UsageTokenRow[],
+    dropEmpty = false,
+  ): { totals: UsageTotalsRow; groups: UsageGroupRow[] } {
     const groups = new Map<string | null, { totals: UsageTotalsRow; splits: Map<string | null, UsageTotalsRow> }>()
     const entries = (group: string | null, split: string | null): UsageTotalsRow[] => {
       let found = groups.get(group)
@@ -1581,19 +1894,24 @@ export class GatewayStore {
       }
       return [found.totals, part]
     }
-    for (const row of [...requestRows, ...rollupRows]) {
+    for (const row of requestRows) {
       for (const target of entries(row.g, row.s)) {
         target.requests += row.requests
         target.failedRequests += row.failed
       }
     }
-    const tokenRows: Array<(typeof responseRows)[number] & { spent?: number }> = [...ledgerRows, ...responseRows]
     for (const row of tokenRows) {
       for (const target of entries(row.g, row.s)) {
         target.spentUsdc += row.spent ?? 0
-        target.inputTokens += row.input_tokens
+        target.inputTokens += row.input_tokens ?? 0
         target.cachedInputTokens += row.cached_input_tokens
         target.outputTokens += row.output_tokens
+      }
+    }
+    if (dropEmpty) {
+      for (const [group, entry] of groups) {
+        if (isEmptyUsage(entry.totals)) groups.delete(group)
+        else for (const [split, part] of entry.splits) if (isEmptyUsage(part)) entry.splits.delete(split)
       }
     }
     const totals = emptyUsageTotals()
@@ -1705,6 +2023,33 @@ export class GatewayStore {
   usageByModelForKeys(keyIds: readonly string[]): ModelUsage[] {
     if (keyIds.length === 0) return []
     const ids = JSON.stringify(keyIds)
+    const byModel = new Map<string, ModelUsage>()
+    const add = (model: string, row: Omit<ModelUsage, 'model'>) => {
+      const current = byModel.get(model) ?? { model, amountUsdc: 0, inputTokens: 0, cachedInputTokens: 0, outputTokens: 0, requests: 0 }
+      byModel.set(model, {
+        model,
+        amountUsdc: current.amountUsdc + row.amountUsdc,
+        inputTokens: current.inputTokens + row.inputTokens,
+        cachedInputTokens: current.cachedInputTokens + row.cachedInputTokens,
+        outputTokens: current.outputTokens + row.outputTokens,
+        requests: current.requests + row.requests,
+      })
+    }
+    if (this._readsRollup()) {
+      // Per key first, as below: a key's negative net spend on a model never cancels another key's.
+      const rows = this._stmt(`
+        SELECT COALESCE(NULLIF(h.served_model, ''), h.model) AS model, SUM(h.spent_usdc) AS amount, SUM(h.input_tokens) AS input_tokens,
+          SUM(h.cached_input_tokens) AS cached_input_tokens, SUM(h.output_tokens) AS output_tokens, SUM(h.billed_requests) AS requests
+        FROM usage_hourly h WHERE h.key_id IN (SELECT value FROM json_each(?)) AND (h.served_model <> '' OR h.model <> '')
+        GROUP BY h.key_id, 1
+      `).all(ids) as Array<{ model: string; amount: number; input_tokens: number; cached_input_tokens: number; output_tokens: number; requests: number }>
+      for (const row of rows) {
+        add(row.model, {
+          amountUsdc: Math.max(0, row.amount), inputTokens: row.input_tokens, cachedInputTokens: row.cached_input_tokens, outputTokens: row.output_tokens, requests: row.requests,
+        })
+      }
+      return [...byModel.values()].filter((usage) => usage.requests > 0 || usage.amountUsdc > 0 || usage.inputTokens + usage.cachedInputTokens + usage.outputTokens > 0)
+    }
     const ledger = this._stmt(`
       SELECT COALESCE(served_model, model) AS model, COALESCE(-SUM(amount_usdc), 0) AS amount, COALESCE(SUM(input_tokens), 0) AS input_tokens,
              COALESCE(SUM(cached_input_tokens), 0) AS cached_input_tokens, COALESCE(SUM(output_tokens), 0) AS output_tokens
@@ -1731,50 +2076,63 @@ export class GatewayStore {
         WHERE r.key_id IN (SELECT value FROM json_each(?)) AND COALESCE(r.served_model, r.model) IS NOT NULL AND ${REPORTED_TOKENS_ONLY_SQL}
       ) GROUP BY key_id, model
     `).all(ids, ids) as Array<{ model: string; requests: number }>
-    const requests = new Map<string, number>()
-    for (const row of counted) requests.set(row.model, (requests.get(row.model) ?? 0) + row.requests)
-    const byModel = new Map<string, ModelUsage>()
-    const add = (model: string, row: Omit<ModelUsage, 'model' | 'requests'>) => {
-      const current = byModel.get(model) ?? { model, amountUsdc: 0, inputTokens: 0, cachedInputTokens: 0, outputTokens: 0, requests: 0 }
-      byModel.set(model, {
-        model,
-        amountUsdc: current.amountUsdc + row.amountUsdc,
-        inputTokens: current.inputTokens + row.inputTokens,
-        cachedInputTokens: current.cachedInputTokens + row.cachedInputTokens,
-        outputTokens: current.outputTokens + row.outputTokens,
-        requests: 0,
-      })
-    }
-    for (const row of ledger) add(row.model, { amountUsdc: Math.max(0, row.amount), inputTokens: row.input_tokens, cachedInputTokens: row.cached_input_tokens, outputTokens: row.output_tokens })
-    for (const row of reported) add(row.model, { amountUsdc: 0, inputTokens: row.input_tokens, cachedInputTokens: row.cached_input_tokens, outputTokens: row.output_tokens })
-    return [...byModel.values()].map((usage) => ({ ...usage, requests: requests.get(usage.model) ?? 0 }))
+    const none = { amountUsdc: 0, inputTokens: 0, cachedInputTokens: 0, outputTokens: 0, requests: 0 }
+    for (const row of ledger) add(row.model, { ...none, amountUsdc: Math.max(0, row.amount), inputTokens: row.input_tokens, cachedInputTokens: row.cached_input_tokens, outputTokens: row.output_tokens })
+    for (const row of reported) add(row.model, { ...none, inputTokens: row.input_tokens, cachedInputTokens: row.cached_input_tokens, outputTokens: row.output_tokens })
+    for (const row of counted) add(row.model, { ...none, requests: row.requests })
+    return [...byModel.values()]
   }
 
   usageStats(keyId: string, since = 0): KeyUsageStats {
+    if (!this._readsRollup()) return this._keyUsageFromLog(keyId, since, null, true)
+    const window = this._usageWindow(since, null)
+    const usage: KeyUsageStats = { requests: 0, failedRequests: 0, spentUsdc: 0, creditedUsdc: 0, inputTokens: 0, cachedInputTokens: 0, outputTokens: 0 }
+    if (window.hours) {
+      const row = this._stmt(`
+        SELECT COALESCE(SUM(CASE WHEN h.model <> '' THEN h.requests ELSE 0 END), 0) AS requests,
+          COALESCE(SUM(CASE WHEN h.model <> '' THEN h.failed_requests ELSE 0 END), 0) AS failed,
+          COALESCE(SUM(h.spent_usdc), 0) AS spent, COALESCE(SUM(h.credited_usdc), 0) AS credited, COALESCE(SUM(h.input_tokens), 0) AS input_tokens,
+          COALESCE(SUM(h.cached_input_tokens), 0) AS cached_input_tokens, COALESCE(SUM(h.output_tokens), 0) AS output_tokens
+        FROM usage_hourly h WHERE h.key_id = ? AND h.hour_start >= ?
+      `).get(keyId, window.hours.from ?? 0) as { requests: number; failed: number; spent: number; credited: number; input_tokens: number; cached_input_tokens: number; output_tokens: number }
+      addKeyUsage(usage, {
+        requests: row.requests, failedRequests: row.failed, spentUsdc: row.spent, creditedUsdc: row.credited,
+        inputTokens: row.input_tokens, cachedInputTokens: row.cached_input_tokens, outputTokens: row.output_tokens,
+      })
+    }
+    for (const range of window.raw) addKeyUsage(usage, this._keyUsageFromLog(keyId, range.from, range.to, false), range.sign)
+    return usage
+  }
+
+  /** `usageStats` over `[from, to)` read from the request log and the ledger (with `withPruned`, also pruned request counts). */
+  private _keyUsageFromLog(keyId: string, from: number, to: number | null, withPruned: boolean): KeyUsageStats {
+    const until = to ?? Number.MAX_SAFE_INTEGER
     const requests = this._stmt(`
       SELECT COUNT(*) AS requests, COALESCE(SUM(${FAILED_SQL}), 0) AS failed
-      FROM gateway_requests r WHERE r.key_id = ? AND r.started_at >= ? AND ${MODEL_REQUEST_SQL}
-    `).get(keyId, since) as { requests: number; failed: number }
-    const rolled = this._stmt(`
-      SELECT COALESCE(SUM(requests), 0) AS requests, COALESCE(SUM(failed_requests), 0) AS failed
-      FROM request_rollups r WHERE key_id = ? AND hour_start >= ? AND ${MODEL_REQUEST_SQL}
-    `).get(keyId, since) as { requests: number; failed: number }
+      FROM gateway_requests r WHERE r.key_id = ? AND r.started_at >= ? AND r.started_at < ? AND ${MODEL_REQUEST_SQL}
+    `).get(keyId, from, until) as { requests: number; failed: number }
+    const rolled = withPruned
+      ? this._stmt(`
+        SELECT COALESCE(SUM(requests), 0) AS requests, COALESCE(SUM(failed_requests), 0) AS failed
+        FROM request_rollups r WHERE key_id = ? AND hour_start >= ? AND hour_start < ? AND ${MODEL_REQUEST_SQL}
+      `).get(keyId, from, until) as { requests: number; failed: number }
+      : { requests: 0, failed: 0 }
     const ledger = this._stmt(`
       SELECT COALESCE(-SUM(CASE WHEN kind = 'spend' THEN amount_usdc ELSE 0 END), 0) AS spent,
              COALESCE(SUM(CASE WHEN kind = 'credit' THEN amount_usdc ELSE 0 END), 0) AS credited,
              COALESCE(SUM(input_tokens), 0) AS input_tokens,
              COALESCE(SUM(cached_input_tokens), 0) AS cached_input_tokens,
              COALESCE(SUM(output_tokens), 0) AS output_tokens
-      FROM ledger_entries WHERE key_id = ? AND created_at >= ?
-    `).get(keyId, since) as { spent: number; credited: number; input_tokens: number; cached_input_tokens: number; output_tokens: number }
+      FROM ledger_entries WHERE key_id = ? AND created_at >= ? AND created_at < ?
+    `).get(keyId, from, until) as { spent: number; credited: number; input_tokens: number; cached_input_tokens: number; output_tokens: number }
     // As in the usage report, requests without metered tokens count the response's own.
     const reported = this._stmt(`
       SELECT COALESCE(SUM(r.usage_input_tokens), 0) AS input_tokens,
              COALESCE(SUM(r.usage_cached_input_tokens), 0) AS cached_input_tokens,
              COALESCE(SUM(r.usage_output_tokens), 0) AS output_tokens
       FROM gateway_requests r
-      WHERE r.key_id = ? AND r.started_at >= ? AND ${REPORTED_TOKENS_ONLY_SQL}
-    `).get(keyId, since) as { input_tokens: number; cached_input_tokens: number; output_tokens: number }
+      WHERE r.key_id = ? AND r.started_at >= ? AND r.started_at < ? AND ${REPORTED_TOKENS_ONLY_SQL}
+    `).get(keyId, from, until) as { input_tokens: number; cached_input_tokens: number; output_tokens: number }
     return {
       requests: requests.requests + rolled.requests,
       failedRequests: requests.failed + rolled.failed,
@@ -1802,6 +2160,32 @@ export class GatewayStore {
     const summaries = new Map<string, KeyUsageSummary>(keyIds.map((id) => [id, { requests: 0, spentUsdc: 0, spentSinceUsdc: 0 }]))
     if (keyIds.length === 0) return summaries
     const ids = JSON.stringify(keyIds)
+    if (this._readsRollup()) {
+      const window = this._usageWindow(since, null)
+      const rows = this._stmt(`
+        SELECT h.key_id, SUM(CASE WHEN h.model <> '' THEN h.requests ELSE 0 END) AS requests, SUM(h.spent_usdc) AS spent,
+          SUM(CASE WHEN h.hour_start >= ? THEN h.spent_usdc ELSE 0 END) AS spent_since
+        FROM usage_hourly h WHERE h.key_id IN (SELECT value FROM json_each(?)) GROUP BY h.key_id
+      `).all(window.hours?.from ?? 0, ids) as Array<{ key_id: string; requests: number; spent: number; spent_since: number }>
+      for (const row of rows) {
+        const summary = summaries.get(row.key_id)
+        if (!summary) continue
+        summary.requests = row.requests
+        summary.spentUsdc = row.spent
+        summary.spentSinceUsdc = window.hours ? row.spent_since : 0
+      }
+      for (const range of window.raw) {
+        const spent = this._stmt(`
+          SELECT key_id, -SUM(amount_usdc) AS spent FROM ledger_entries
+          WHERE key_id IN (SELECT value FROM json_each(?)) AND kind = 'spend' AND created_at >= ? AND created_at < ? GROUP BY key_id
+        `).all(ids, range.from, range.to) as Array<{ key_id: string; spent: number }>
+        for (const row of spent) {
+          const summary = summaries.get(row.key_id)
+          if (summary) summary.spentSinceUsdc += row.spent * range.sign
+        }
+      }
+      return summaries
+    }
     const requests = this._stmt(`
       SELECT key_id, COUNT(*) AS requests FROM gateway_requests r
       WHERE key_id IN (SELECT value FROM json_each(?)) AND ${MODEL_REQUEST_SQL} GROUP BY key_id
@@ -2152,33 +2536,49 @@ export class GatewayStore {
    * A workspace's paid spend in [from, to), per seller (the router, for a
    * routing fee), model and kind: the model the seller served, or for a
    * routing fee the routing service asked for. Requests are counted once however many
-   * charges they carried.
+   * charges they carried. A UTC month reads the monthly rollup once it is
+   * complete; other bounds read the ledger.
    */
   statementLines(workspaceId: string, from: number, to: number): StatementLineRow[] {
-    return (this._stmt(`
-      SELECT seller_peer_id, CASE WHEN routing_fee = 1 THEN model ELSE COALESCE(served_model, model) END AS service, routing_fee, COUNT(DISTINCT COALESCE(request_tag, external_ref)) AS requests,
-        SUM(input_tokens) AS input_tokens, SUM(cached_input_tokens) AS cached_input_tokens, SUM(output_tokens) AS output_tokens,
-        -SUM(amount_usdc) AS spent
-      FROM ledger_entries
-      WHERE kind = 'spend' AND workspace_id = ? AND created_at >= ? AND created_at < ? AND amount_usdc < 0
-      GROUP BY seller_peer_id, service, routing_fee
-    `).all(workspaceId, from, to) as Array<Record<string, unknown>>).map((row) => ({
-      sellerPeerId: row['seller_peer_id'] as string | null,
-      model: row['service'] as string | null,
-      routingFee: row['routing_fee'] === 1,
-      requests: row['requests'] as number,
-      inputTokens: row['input_tokens'] as number,
-      cachedInputTokens: row['cached_input_tokens'] as number,
-      outputTokens: row['output_tokens'] as number,
-      spentUsdc: row['spent'] as number,
+    const rows = (this._readsStatementRollup() && isMonthStart(from) && periodResetsAt('monthly', from) === to
+      ? this._stmt(`
+        SELECT NULLIF(seller_peer_id, '') AS seller_peer_id, NULLIF(service, '') AS service, routing_fee, SUM(requests) AS requests,
+          SUM(input_tokens) AS input_tokens, SUM(cached_input_tokens) AS cached_input_tokens, SUM(output_tokens) AS output_tokens,
+          SUM(spent_usdc) AS spent
+        FROM statement_monthly
+        WHERE workspace_id = ? AND month_start = ?
+        GROUP BY seller_peer_id, service, routing_fee
+        HAVING SUM(spent_usdc) > 0
+      `).all(workspaceId, from)
+      : this._stmt(`
+        SELECT l.seller_peer_id, ${statementServiceSql('l')} AS service, l.routing_fee, COUNT(DISTINCT COALESCE(l.request_tag, l.external_ref)) AS requests,
+          SUM(l.input_tokens) AS input_tokens, SUM(l.cached_input_tokens) AS cached_input_tokens, SUM(l.output_tokens) AS output_tokens,
+          -SUM(l.amount_usdc) AS spent
+        FROM ledger_entries l
+        WHERE ${paidStatementSpendSql('l')} AND l.workspace_id = ? AND l.created_at >= ? AND l.created_at < ?
+        GROUP BY l.seller_peer_id, service, l.routing_fee
+      `).all(workspaceId, from, to)) as StatementLineSqlRow[]
+    return rows.map((row) => ({
+      sellerPeerId: row.seller_peer_id,
+      model: row.service,
+      routingFee: row.routing_fee === 1,
+      requests: row.requests,
+      inputTokens: row.input_tokens,
+      cachedInputTokens: row.cached_input_tokens,
+      outputTokens: row.output_tokens,
+      spentUsdc: row.spent,
     }))
   }
 
-  /** Other workspaces that paid from `buyerIdentity`'s wallet in [from, to) (it can be shared). */
-  workspacesSpendingFrom(buyerIdentity: string, from: number, to: number): string[] {
-    return this._stmt(`SELECT DISTINCT workspace_id FROM ledger_entries
-      WHERE kind = 'spend' AND buyer_identity = ? AND created_at >= ? AND created_at < ? AND amount_usdc < 0 AND workspace_id IS NOT NULL`)
-      .pluck().all(buyerIdentity, from, to) as string[]
+  /** Workspaces that paid from `buyerIdentity`'s wallet (it can be shared) before `before`, a UTC month start. */
+  workspacesSpendingFrom(buyerIdentity: string, before: number): string[] {
+    if (this._readsStatementRollup() && isMonthStart(before)) {
+      return this._stmt(`SELECT DISTINCT workspace_id FROM statement_monthly
+        WHERE buyer_identity = ? AND month_start < ? AND spent_usdc > 0 AND workspace_id <> ''`).pluck().all(buyerIdentity, before) as string[]
+    }
+    return this._stmt(`SELECT DISTINCT l.workspace_id FROM ledger_entries l
+      WHERE ${paidStatementSpendSql('l')} AND l.buyer_identity = ? AND l.created_at < ? AND l.workspace_id IS NOT NULL`)
+      .pluck().all(buyerIdentity, before) as string[]
   }
 
   /** When the workspace first paid for anything; null when it never has. */
@@ -2202,6 +2602,122 @@ export class GatewayStore {
     this._stmt('INSERT INTO purchase_statements (workspace_id, period, issued_at, content) VALUES (?, ?, ?, ?) ON CONFLICT (workspace_id, period) DO NOTHING')
       .run(workspaceId, period, issuedAt, content)
     return this.getStatement(workspaceId, period)!
+  }
+
+  // ── Alerts ──────────────────────────────────────────────────────────────
+
+  /** A workspace's alert thresholds; every one off until an admin sets it. */
+  getAlertSettings(workspaceId: string): AlertSettingsRecord {
+    const row = this._stmt('SELECT * FROM alert_settings WHERE workspace_id = ?').get(workspaceId) as AlertSettingsRow | undefined
+    return row ? alertSettingsRecord(row) : { workspaceId, ...DEFAULT_ALERT_SETTINGS, updatedAt: null }
+  }
+
+  setAlertSettings(workspaceId: string, settings: Omit<AlertSettingsRecord, 'workspaceId' | 'updatedAt'>): AlertSettingsRecord {
+    this._stmt(`
+      INSERT INTO alert_settings (workspace_id, low_balance_usdc, topup_target_usdc, limit_warn_percent, repeat_minutes, updated_at)
+      VALUES (?, ?, ?, ?, ?, ?)
+      ON CONFLICT (workspace_id) DO UPDATE SET low_balance_usdc = excluded.low_balance_usdc, topup_target_usdc = excluded.topup_target_usdc,
+        limit_warn_percent = excluded.limit_warn_percent, repeat_minutes = excluded.repeat_minutes, updated_at = excluded.updated_at
+    `).run(workspaceId, settings.lowBalanceUsdc, settings.topupTargetUsdc, settings.limitWarnPercent, settings.repeatMinutes, this._now())
+    return this.getAlertSettings(workspaceId)
+  }
+
+  listAlertDestinations(workspaceId?: string): AlertDestinationRecord[] {
+    const rows = workspaceId === undefined
+      ? this._stmt('SELECT * FROM alert_destinations ORDER BY created_at').all()
+      : this._stmt('SELECT * FROM alert_destinations WHERE workspace_id = ? ORDER BY created_at').all(workspaceId)
+    return (rows as AlertDestinationRow[]).map(alertDestinationRecord)
+  }
+
+  getAlertDestination(id: string): AlertDestinationRecord | null {
+    const row = this._stmt('SELECT * FROM alert_destinations WHERE id = ?').get(id) as AlertDestinationRow | undefined
+    return row ? alertDestinationRecord(row) : null
+  }
+
+  countAlertDestinations(workspaceId: string): number {
+    return this._count('SELECT COUNT(*) AS count FROM alert_destinations WHERE workspace_id = ?', workspaceId)
+  }
+
+  createAlertDestination(input: Pick<AlertDestinationRecord, 'workspaceId' | 'kind' | 'label' | 'target' | 'secret' | 'events' | 'enabled'>): AlertDestinationRecord {
+    const id = newId('ad')
+    this._stmt(`
+      INSERT INTO alert_destinations (id, workspace_id, kind, label, target, secret, events, enabled, created_at)
+      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+    `).run(id, input.workspaceId, input.kind, input.label, input.target, input.secret, JSON.stringify(input.events), input.enabled ? 1 : 0, this._now())
+    return this.getAlertDestination(id)!
+  }
+
+  updateAlertDestination(id: string, patch: Partial<Pick<AlertDestinationRecord, 'label' | 'target' | 'secret' | 'events' | 'enabled'>>): AlertDestinationRecord {
+    const current = this.getAlertDestination(id)
+    if (!current) throw new Error(`Alert destination ${id} not found`)
+    const next = { ...current, ...Object.fromEntries(Object.entries(patch).filter(([, value]) => value !== undefined)) }
+    this._stmt('UPDATE alert_destinations SET label = ?, target = ?, secret = ?, events = ?, enabled = ? WHERE id = ?')
+      .run(next.label, next.target, next.secret, JSON.stringify(next.events), next.enabled ? 1 : 0, id)
+    return this.getAlertDestination(id)!
+  }
+
+  deleteAlertDestination(id: string): boolean {
+    return this._stmt('DELETE FROM alert_destinations WHERE id = ?').run(id).changes > 0
+  }
+
+  /** The outcome of the latest delivery to a destination, shown next to it. */
+  markAlertDestination(id: string, result: { ok: boolean; error: string | null }): void {
+    if (result.ok) this._stmt('UPDATE alert_destinations SET last_sent_at = ?, last_error = NULL WHERE id = ?').run(this._now(), id)
+    else this._stmt('UPDATE alert_destinations SET last_error = ? WHERE id = ?').run(result.error, id)
+  }
+
+  getAlertIncident(workspaceId: string, incident: string): AlertIncidentRecord | null {
+    const row = this._stmt('SELECT * FROM alert_incidents WHERE workspace_id = ? AND incident = ?').get(workspaceId, incident) as AlertIncidentRow | undefined
+    return row ? alertIncidentRecord(row) : null
+  }
+
+  /** Opens an incident (kept as it is when already open); true when it was not open. */
+  openAlertIncident(workspaceId: string, incident: string): boolean {
+    return this._stmt('INSERT INTO alert_incidents (workspace_id, incident, opened_at) VALUES (?, ?, ?) ON CONFLICT DO NOTHING')
+      .run(workspaceId, incident, this._now()).changes > 0
+  }
+
+  touchAlertIncident(workspaceId: string, incident: string): void {
+    this._stmt('UPDATE alert_incidents SET last_sent_at = ? WHERE workspace_id = ? AND incident = ?').run(this._now(), workspaceId, incident)
+  }
+
+  /** Closes an incident; the closed record, or null when it was not open. */
+  closeAlertIncident(workspaceId: string, incident: string): AlertIncidentRecord | null {
+    const open = this.getAlertIncident(workspaceId, incident)
+    if (open) this._stmt('DELETE FROM alert_incidents WHERE workspace_id = ? AND incident = ?').run(workspaceId, incident)
+    return open
+  }
+
+  listAlertIncidents(workspaceId: string): AlertIncidentRecord[] {
+    return (this._stmt('SELECT * FROM alert_incidents WHERE workspace_id = ?').all(workspaceId) as AlertIncidentRow[])
+      .map(alertIncidentRecord)
+  }
+
+  recordAlertDelivery(input: Omit<AlertDeliveryRecord, 'id' | 'at'>): void {
+    this._stmt(`
+      INSERT INTO alert_deliveries (workspace_id, destination_id, event_id, event_type, summary, ok, error, at)
+      VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+    `).run(input.workspaceId, input.destinationId, input.eventId, input.eventType, input.summary, input.ok ? 1 : 0, input.error, this._now())
+    // Only the latest deliveries are kept per workspace.
+    this._stmt(`
+      DELETE FROM alert_deliveries WHERE workspace_id = ? AND id NOT IN (
+        SELECT id FROM alert_deliveries WHERE workspace_id = ? ORDER BY id DESC LIMIT ?
+      )
+    `).run(input.workspaceId, input.workspaceId, ALERT_DELIVERIES_KEPT)
+  }
+
+  listAlertDeliveries(workspaceId: string, limit = 100): AlertDeliveryRecord[] {
+    return (this._stmt('SELECT * FROM alert_deliveries WHERE workspace_id = ? ORDER BY id DESC LIMIT ?').all(workspaceId, limit) as AlertDeliveryRow[]).map((row) => ({
+      id: row.id,
+      workspaceId: row.workspace_id,
+      destinationId: row.destination_id,
+      eventId: row.event_id,
+      eventType: row.event_type,
+      summary: row.summary,
+      ok: row.ok === 1,
+      error: row.error,
+      at: row.at,
+    }))
   }
 
   // ── Settings ────────────────────────────────────────────────────────────
@@ -2256,7 +2772,40 @@ const ROLLUP_COLUMNS: ScopeColumns = {
   key: 'u.key_id', workspace: 'u.workspace_id', member: 'u.member_id', model: 'u.model', peer: 'u.seller_peer_id', router: 'u.router_peer_id', user: 'u.end_user', time: 'u.hour_start',
 }
 
-const HOUR_MS = 60 * 60 * 1000
+const HOUR_MS = ROLLUP_HOUR_MS
+/** The backfill aims at chunks of this long, so it never holds the event loop for long. */
+const BACKFILL_CHUNK_MS = 50
+const BACKFILL_FIRST_CHUNK = 1_000
+const BACKFILL_MIN_CHUNK = 100
+const BACKFILL_MAX_CHUNK = 5_000
+/** Rows `ANALYZE` samples per index of the rollup. */
+const ANALYSIS_LIMIT = 1_000
+/** Requests `peerStats` reads its medians from, newest first. */
+const PEER_STATS_SAMPLE = 20_000
+/** `usage_hourly` columns for filters (plain, so its indexes apply; a filter never asks for none)… */
+const HOURLY_FILTER_COLUMNS: ScopeColumns = {
+  key: 'h.key_id', workspace: 'h.workspace_id', member: 'h.member_id', model: 'h.model', peer: 'h.seller_peer_id', router: 'h.router_peer_id', user: 'h.end_user', time: 'h.hour_start',
+}
+/**
+ * …and for groups, where `''` (none) reads as NULL like the log's own
+ * columns. `+h.key_id` keeps SQLite reading a period in time order: grouping
+ * through the key index instead looks up every row, at twice the cost.
+ */
+const HOURLY_GROUP_COLUMNS: ScopeColumns = {
+  key: '+h.key_id', workspace: "NULLIF(h.workspace_id, '')", member: "NULLIF(h.member_id, '')", model: "NULLIF(h.model, '')",
+  peer: "NULLIF(h.seller_peer_id, '')", router: "NULLIF(h.router_peer_id, '')", user: "NULLIF(h.end_user, '')", time: 'h.hour_start',
+}
+const HOURLY_TOTALS = USAGE_TOTALS
+
+type UsageRequestRow = { g: string | null; s: string | null; requests: number; failed: number }
+type UsageTokenRow = { g: string | null; s: string | null; spent?: number; input_tokens: number; cached_input_tokens: number; output_tokens: number }
+
+/** A partial hour a usage read takes from the log and the ledger: added, or (-1) taken away from the rollup's whole hour. */
+type UsageRange = { from: number; to: number; sign: 1 | -1 }
+
+function addKeyUsage(target: KeyUsageStats, add: KeyUsageStats, sign: 1 | -1 = 1): void {
+  for (const field of Object.keys(target) as Array<keyof KeyUsageStats>) target[field] += add[field] * sign
+}
 const TOUCH_INTERVAL_MS = 60 * 1000
 const MAX_TRACKED_TOUCHES = 10_000
 const SETTINGS_TTL_MS = 5_000
@@ -2325,6 +2874,10 @@ function capUserGroups<Row extends UsageSplitRow>(groupBy: UsageGroupBy, rows: R
     for (const field of Object.keys(emptyUsageTotals()) as Array<keyof UsageTotalsRow>) other[field] += row[field]
   }
   return [...rows.slice(0, MAX_USER_GROUPS), other as Row]
+}
+
+function isEmptyUsage(usage: UsageTotalsRow): boolean {
+  return Object.values(usage).every((value) => value === 0)
 }
 
 function emptyUsageTotals(): UsageTotalsRow {
@@ -2535,6 +3088,18 @@ export interface BillingProfileRecord {
   updatedAt: number
 }
 
+/** A statement line as both its queries return it (the monthly rollup's and the ledger's). */
+interface StatementLineSqlRow {
+  seller_peer_id: string | null
+  service: string | null
+  routing_fee: number
+  requests: number
+  input_tokens: number
+  cached_input_tokens: number
+  output_tokens: number
+  spent: number
+}
+
 interface BillingProfileRow {
   workspace_id: string
   company_name: string
@@ -2578,4 +3143,142 @@ function storedRouteSelection(value: unknown): ServedSelection | null {
   } catch {
     return null
   }
+}
+
+/** Deliveries kept per workspace in the alert log. */
+export const ALERT_DELIVERIES_KEPT = 500
+
+export type AlertDestinationKind = 'webhook' | 'telegram' | 'email'
+/** What a destination subscribes to: the workspace's balance, its spend limits, the gateway's spend tracking. */
+export type AlertEventGroup = 'balance' | 'limits' | 'gateway'
+
+/** A workspace's alert thresholds, in USDC base units; null turns one off. */
+export interface AlertSettingsRecord {
+  workspaceId: string
+  /** `balance.low` once the credits available drop below this. */
+  lowBalanceUsdc: number | null
+  /** The balance a top-up should bring the credits back to; the alert suggests the difference. */
+  topupTargetUsdc: number | null
+  /** `limit.near` once a cap is this percent spent. */
+  limitWarnPercent: number | null
+  /** Repeat an alert that stays open every this many minutes; null sends it once. */
+  repeatMinutes: number | null
+  updatedAt: number | null
+}
+
+export const DEFAULT_ALERT_SETTINGS: Readonly<Omit<AlertSettingsRecord, 'workspaceId' | 'updatedAt'>> = Object.freeze({
+  lowBalanceUsdc: null,
+  topupTargetUsdc: null,
+  limitWarnPercent: null,
+  repeatMinutes: null,
+})
+
+interface AlertSettingsRow {
+  workspace_id: string
+  low_balance_usdc: number | null
+  topup_target_usdc: number | null
+  limit_warn_percent: number | null
+  repeat_minutes: number | null
+  updated_at: number
+}
+
+function alertSettingsRecord(row: AlertSettingsRow): AlertSettingsRecord {
+  return {
+    workspaceId: row.workspace_id,
+    lowBalanceUsdc: row.low_balance_usdc,
+    topupTargetUsdc: row.topup_target_usdc,
+    limitWarnPercent: row.limit_warn_percent,
+    repeatMinutes: row.repeat_minutes,
+    updatedAt: row.updated_at,
+  }
+}
+
+/** Where a workspace's alerts go. */
+export interface AlertDestinationRecord {
+  id: string
+  workspaceId: string
+  kind: AlertDestinationKind
+  label: string
+  /** The webhook URL, the Telegram chat id, or the email addresses (comma-separated). */
+  target: string
+  /** The webhook's signing secret or the Telegram bot token; never sent to the console in full. */
+  secret: string | null
+  events: AlertEventGroup[]
+  enabled: boolean
+  createdAt: number
+  lastSentAt: number | null
+  lastError: string | null
+}
+
+interface AlertDestinationRow {
+  id: string
+  workspace_id: string
+  kind: AlertDestinationKind
+  label: string
+  target: string
+  secret: string | null
+  events: string
+  enabled: number
+  created_at: number
+  last_sent_at: number | null
+  last_error: string | null
+}
+
+function alertDestinationRecord(row: AlertDestinationRow): AlertDestinationRecord {
+  return {
+    id: row.id,
+    workspaceId: row.workspace_id,
+    kind: row.kind,
+    label: row.label,
+    target: row.target,
+    secret: row.secret,
+    events: parseJson<AlertEventGroup[]>(row.events, []),
+    enabled: row.enabled === 1,
+    createdAt: row.created_at,
+    lastSentAt: row.last_sent_at,
+    lastError: row.last_error,
+  }
+}
+
+/** An alert condition that is open: alerted once (and repeated per `repeatMinutes`) until it closes. */
+export interface AlertIncidentRecord {
+  workspaceId: string
+  incident: string
+  openedAt: number
+  lastSentAt: number | null
+}
+
+interface AlertIncidentRow {
+  workspace_id: string
+  incident: string
+  opened_at: number
+  last_sent_at: number | null
+}
+
+function alertIncidentRecord(row: AlertIncidentRow): AlertIncidentRecord {
+  return { workspaceId: row.workspace_id, incident: row.incident, openedAt: row.opened_at, lastSentAt: row.last_sent_at }
+}
+
+export interface AlertDeliveryRecord {
+  id: number
+  workspaceId: string
+  destinationId: string
+  eventId: string
+  eventType: string
+  summary: string
+  ok: boolean
+  error: string | null
+  at: number
+}
+
+interface AlertDeliveryRow {
+  id: number
+  workspace_id: string
+  destination_id: string
+  event_id: string
+  event_type: string
+  summary: string
+  ok: number
+  error: string | null
+  at: number
 }

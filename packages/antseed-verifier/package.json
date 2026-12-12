@@ -1,6 +1,6 @@
 {
   "name": "@antseed/antseed-verifier",
-  "version": "0.1.9",
+  "version": "0.1.14",
   "description": "Antseed capability-based attestation SDK: buyer verifier + seller prover. A menu of independent seller capabilities (seller-node-tee-genuine, seller-provider-tee-genuine, seller-bound, seller-provider-measured-image, seller-provider-gpu-cc), one claim each.",
   "license": "GPL-3.0-only",
   "type": "module",
@@ -31,7 +31,7 @@
   "dependencies": {
     "@noble/curves": "^2.2.0",
     "@noble/hashes": "^2.2.0",
-    "@phala/dcap-qvl": "^0.5.2",
+    "@phala/dcap-qvl": "^0.5.4",
     "@phala/dstack-verifier-wasm": "0.1.0",
     "@sigstore/bundle": "^4.0.0",
     "@sigstore/protobuf-specs": "^0.5.2",

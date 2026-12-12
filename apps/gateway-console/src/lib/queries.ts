@@ -31,6 +31,8 @@ export const qk = {
   deposits: (workspaceId: string) => ['deposits', workspaceId] as const,
   billingProfile: (workspaceId: string) => ['billing-profile', workspaceId] as const,
   statements: (workspaceId: string) => ['statements', workspaceId] as const,
+  alerts: (workspaceId: string) => ['alerts', workspaceId] as const,
+  alertDeliveries: (workspaceId: string) => ['alerts', workspaceId, 'deliveries'] as const,
   statement: (workspaceId: string, period: string) => ['statements', workspaceId, period] as const,
   channels: (workspaceId: string, all: boolean) => ['channels', workspaceId, all] as const,
   /** Authorized-wallet status of every workspace the viewer can open (markers). */
@@ -57,6 +59,7 @@ export const qk = {
   sellerStatus: ['seller', 'status'] as const,
   sellerEvents: ['seller', 'events'] as const,
   sellerUsage: (days: number) => ['seller', 'usage', days] as const,
+  sellerWorkers: ['seller', 'workers'] as const,
   sellerSettings: ['seller', 'settings'] as const,
   sellerMarket: ['seller', 'market'] as const,
   sellerReputation: ['seller', 'reputation'] as const,
@@ -225,6 +228,10 @@ export function useSellerEvents(enabled = true) {
 
 export function useSellerUsage(days: number, enabled = true) {
   return useQuery({ queryKey: qk.sellerUsage(days), queryFn: () => api.seller.usage(days), enabled, refetchInterval: 60_000 })
+}
+
+export function useSellerWorkers(enabled = true) {
+  return useQuery({ queryKey: qk.sellerWorkers, queryFn: api.seller.workers, enabled, refetchInterval: 15_000 })
 }
 
 export function useSellerSettings(enabled = true) {

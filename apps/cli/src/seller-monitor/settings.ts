@@ -7,10 +7,11 @@ import { resolveGasRefuelConfig } from '../config/gas-refuel.js'
 import { configFromObject, resolveConfigPath } from '../config/loader.js'
 import { isPricedSellerService } from '../config/effective.js'
 import type { AntseedConfig, SellerFreeTierCLIConfig, TokenPricingUsdPerMillion } from '../config/types.js'
-import { cachedPriceProblem } from '../config/validation.js'
+import { cachedPriceProblem, problemsAdded } from '../config/validation.js'
+import { sellerUnitPricingProblems, startProblemsAdded } from '../config/seller-start.js'
 import { ConsoleError } from '../console-error.js'
 import type { FreeTierProgramView, SellerUnitComponent, SellerAlertSettings, SellerAlertsPatch, SellerFreeTierProgramSettings, SellerSettings, SellerSettingsPatch } from '../gateway/console-api/types.js'
-import { configWritable, patchValidatedConfig } from '../config/patch.js'
+import { configWritable, patchValidatedConfig, validatedEdit, type ConfigEditCheck } from '../config/patch.js'
 import { applyMergePatch, configOverridesPath, overriddenSettings, patchConfigOverrides, readConfigOverridesSync, removeConfigOverrides } from '../config/overrides.js'
 import { readDaemonState, readSellerStatus } from './reader.js'
 import { serviceKind, unitPriceOf } from './unit-price.js'
@@ -78,21 +79,15 @@ export interface SellerConfigAccess {
   overridden: string[]
 }
 
-/** A validated seller config edit, saved where `sellerConfigAccess` says. */
-export async function patchSellerConfig(configPath: string, dataDir: string, mutate: (raw: JsonObject) => void): Promise<void> {
+/**
+ * A validated seller config edit, saved where `sellerConfigAccess` says; returns what `mutate` returned. `check` gets the
+ * config as the loader reads it before and after the edit, and `mutate`'s result, and refuses the edit by throwing.
+ */
+export async function patchSellerConfig<T = void>(configPath: string, dataDir: string, mutate: (raw: JsonObject) => T, check?: ConfigEditCheck<T>): Promise<T> {
   const access = await sellerConfigAccess(configPath, dataDir)
   if (!access.writable) throw new ConsoleError(409, 'config_read_only', access.reason!)
-  if (access.savesTo === 'config') return patchValidatedConfig(configPath, mutate)
-  const base = await readBaseRaw(configPath)
-  await patchConfigOverrides(dataDir, base, (raw) => {
-    loadMerged(raw)
-    mutate(raw)
-    try {
-      configFromObject(structuredClone(raw))
-    } catch (error) {
-      throw new ConsoleError(400, 'invalid_request', (error as Error).message.replace(/^Invalid config:\s*(- )?/i, '').replace(/\n- /g, '; '))
-    }
-  })
+  if (access.savesTo === 'config') return patchValidatedConfig(configPath, mutate, check)
+  return patchConfigOverrides(dataDir, await readBaseRaw(configPath), validatedEdit(mutate, check))
 }
 
 /** Drops every setting saved from the dashboard: the config file alone applies again (at the next restart). */
@@ -189,7 +184,7 @@ function settingsView(raw: JsonObject, config: AntseedConfig, configPath: string
     providers: Object.entries(seller.providers ?? {}).map(([name, entry]) => ({
       name,
       plugin: entry.plugin,
-      unitBilled: Object.values(entry.services ?? {}).some((service) => unitComponentsOf(service.unitBillingModels).length > 0),
+      unitBilled: unitBilledProvider(entry),
       singleService: singleServicePlugin(entry.plugin),
       services: Object.keys(entry.services ?? {}).length,
     })),
@@ -252,10 +247,34 @@ function child(parent: JsonObject, key: string): JsonObject {
 }
 
 /**
- * Applies the patch to the raw config in place; only the fields it names change. Returns the changed field names.
- * `startedProviders`: the providers the seller runs with (`--provider`), when known; a model must stay on among them.
+ * Whether a provider's models carry unit prices in the config. Those replace the seller environment's map at start, so a
+ * model added here without them would be unpriced: the dashboard adds none to such a provider, and its Add model form
+ * leaves it out. A provider priced only in the seller's environment takes added models, priced there.
  */
-export function applySellerSettingsPatch(raw: JsonObject, body: unknown, startedProviders: readonly string[] | null = null): string[] {
+export function unitBilledProvider(entry: { services?: Record<string, { unitBillingModels?: unknown }> }): boolean {
+  return Object.values(entry.services ?? {}).some((service) => service.unitBillingModels !== undefined)
+}
+
+/** The providers the seller starts: those `startedProviders` names that the config has, or all of them when it names none. */
+function startedProvidersOf<T>(providers: Record<string, T>, startedProviders: readonly string[] | null): Record<string, T> {
+  const started = startedProviders?.filter((name) => Object.hasOwn(providers, name)) ?? []
+  return started.length > 0 ? Object.fromEntries(started.map((name) => [name, providers[name]!])) : providers
+}
+
+/**
+ * A dashboard settings edit as it is saved: `mutate` applies the patch to the raw config in place (only the fields it
+ * names change) and returns the changed field names, and `check` checks the whole edit (`checkSellerSettingsEdit`) on
+ * the configs read before and after.
+ */
+export function sellerSettingsEdit(body: unknown, startedProviders: readonly string[] | null, sellerEnv: NodeJS.ProcessEnv | null): { mutate: (raw: JsonObject) => string[]; check: ConfigEditCheck<string[]> } {
+  return {
+    mutate: (raw) => applySellerSettingsChanges(raw, body),
+    check: (before, after, fields) => checkSellerSettingsEdit(before, after, fields, startedProviders, sellerEnv),
+  }
+}
+
+/** Applies the patch to the raw config in place, without the checks on the whole edit. Returns the changed field names. */
+function applySellerSettingsChanges(raw: JsonObject, body: unknown): string[] {
   const patch = obj(body ?? {}, 'The request body') as SellerSettingsPatch & JsonObject
   const known = new Set(['displayName', 'maxConcurrentBuyers', 'healthCheck', 'gasCheck', 'gasRefuel', 'freeTier', 'restrictedCountries', 'pricing', 'addServices', 'removeServices'])
   for (const key of Object.keys(patch)) if (!known.has(key)) bad(`Unknown setting: ${key}`)
@@ -439,8 +458,9 @@ export function applySellerSettingsPatch(raw: JsonObject, body: unknown, started
       if (!/^[A-Za-z0-9][A-Za-z0-9._:/@+-]{0,127}$/.test(id) || ['__proto__', 'constructor', 'prototype'].includes(id)) bad(`addServices: "${id}" is not a model id (letters, digits and . _ : / @ + -, up to 128)`)
       const services = (provider.services ??= {})
       if (Object.hasOwn(services, id)) bad(`addServices: ${id} is already offered under ${String(item.provider)}`)
-      if (Object.values(services).some((service) => service.unitBillingModels !== undefined)) bad(`addServices: ${String(item.provider)} bills per image or video; add its models in the config file, with their capabilities and unit prices`)
-      if (singleServicePlugin((provider as { plugin?: unknown }).plugin)) bad(`addServices: ${String(item.provider)} is a routing provider that offers exactly one service`)
+      const plugin = (provider as { plugin?: unknown }).plugin
+      if (unitBilledProvider({ services })) bad(`addServices: ${String(item.provider)} bills per image or video; add its models in the config file, with their capabilities and unit prices`)
+      if (singleServicePlugin(plugin)) bad(`addServices: ${String(item.provider)} is a routing provider that offers exactly one service`)
       const added: JsonObject = {}
       if (item.upstreamModel !== undefined && item.upstreamModel !== null && item.upstreamModel !== '') {
         if (typeof item.upstreamModel !== 'string' || item.upstreamModel.trim().length > 200) bad(`addServices: ${id} upstreamModel must be text`)
@@ -463,15 +483,33 @@ export function applySellerSettingsPatch(raw: JsonObject, body: unknown, started
     }
     fields.push('services')
   }
+  return fields
+}
+
+/**
+ * The checks on a whole seller settings edit, given the config as the loader reads it before and after (it drops a
+ * provider it can't start, such as one without a plugin). `startedProviders`: the providers the seller runs with
+ * (`--provider`), when known. A model stays on among them, and no edit turns on a model there that its plugin doesn't
+ * serve or without the unit pricing its plugin needs, as the CLI's config commands check; only problems the edit adds
+ * count. A dashboard in the seller's own process (`sellerEnv`) also checks what its environment supplies; one beside a
+ * seller started elsewhere can't read that environment, so those are left to the seller to check at start.
+ */
+export function checkSellerSettingsEdit(before: AntseedConfig, after: AntseedConfig, fields: readonly string[], startedProviders: readonly string[] | null, sellerEnv: NodeJS.ProcessEnv | null): void {
+  const loaded = after.seller.providers
+  const started = startedProvidersOf(loaded, startedProviders)
   if (fields.includes('services')) {
     // The seller does not start without a model to offer, and with it goes this dashboard: one stays on.
-    const providers = (seller().providers ?? {}) as Record<string, { services?: Record<string, JsonObject> }>
-    const started = startedProviders?.filter((name) => Object.hasOwn(providers, name)) ?? []
-    const counted = started.length > 0 ? started.map((name) => providers[name]!) : Object.values(providers)
-    const offered = counted.some((provider) => Object.values(provider.services ?? {}).some((service) => service.enabled !== false))
-    if (!offered) bad(`At least one model must stay offered${started.length > 0 ? ` by the providers this seller starts (${started.join(', ')})` : ''}: the seller does not start without one (and this dashboard with it)`)
+    const offered = Object.values(started).some((provider) => Object.values(provider.services ?? {}).some((service) => service.enabled !== false))
+    const named = started === loaded ? '' : ` by the providers this seller starts (${Object.keys(started).join(', ')})`
+    if (!offered) bad(`At least one model must stay offered${named}: the seller does not start without one (and this dashboard with it)`)
   }
-  return fields
+  const startedBefore = startedProvidersOf(before.seller.providers, startedProviders)
+  // What the seller would refuse to start on: a model its plugin doesn't serve, an ID it can't take, an insecure base URL,
+  // a video service two of its providers offer.
+  const unserved = startProblemsAdded(startedBefore, started, sellerEnv)
+  if (unserved.length > 0) bad(unserved.map((problem) => problem.text).join('; '))
+  const unpriced = problemsAdded((providers) => sellerUnitPricingProblems(providers, sellerEnv), startedBefore, started)
+  if (unpriced.length > 0) bad(`${unpriced.join('; ')}. Unit prices for a model are set in the config file; set them there, then turn the model on.`)
 }
 
 /** One free-tier program's edit, in place; deeper checks (limits needed, tier order, size) are the config validation's. */
@@ -504,15 +542,17 @@ function applyFreeTierPatch(out: JsonObject, input: JsonObject, field: string): 
 }
 
 /** Saves a settings patch (see `patchSellerConfig`); applies when the seller restarts. */
-export async function updateSellerSettings(configPath: string, dataDir: string, body: unknown): Promise<{ settings: SellerSettings; fields: string[] }> {
-  let fields: string[] = []
+export async function updateSellerSettings(configPath: string, dataDir: string, body: unknown, sellerEnv: NodeJS.ProcessEnv | null = null): Promise<{ settings: SellerSettings; fields: string[] }> {
   // The providers the seller starts with (its selection, from its state file), so a model stays on among them.
   const state = await readDaemonState(dataDir)
   const selected = state?.['selectedProviders']
   const pricing = state?.['providerPricing']
-  const started = Array.isArray(selected) ? selected.filter((name): name is string => typeof name === 'string')
+  // A seller started without --provider starts every configured provider next time, so every one counts.
+  const started = state?.['providersChosen'] === false ? null
+    : Array.isArray(selected) ? selected.filter((name): name is string => typeof name === 'string')
     : pricing && typeof pricing === 'object' ? Object.keys(pricing) : null
-  await patchSellerConfig(configPath, dataDir, (raw) => { fields = applySellerSettingsPatch(raw, body, started) })
+  const edit = sellerSettingsEdit(body, started, sellerEnv)
+  const fields = await patchSellerConfig(configPath, dataDir, edit.mutate, edit.check)
   return { settings: await readSellerSettings(configPath, dataDir), fields }
 }
 

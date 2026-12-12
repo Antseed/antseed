@@ -5,29 +5,38 @@ import { mkdtemp, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 
-test('native video runtime configuration maps each video seller endpoint to its credentials', () => {
-  for (const [plugin, prefix, protocol] of [['venice-video', 'VENICE_VIDEO', 'venice-video'], ['fal-video', 'FAL_VIDEO', 'fal-video'], ['alibaba-video', 'ALIBABA_VIDEO', 'fal-video']] as const) {
+test('media runtime configuration maps each seller endpoint to its credentials and unit pricing, under the plugin\'s prefix', () => {
+  for (const [plugin, prefix, protocol, unit] of [
+    ['venice-video', 'VENICE_VIDEO', 'venice-video', 'video_seconds'],
+    ['fal-video', 'FAL_VIDEO', 'fal-video', 'video_seconds'],
+    ['alibaba-video', 'ALIBABA_VIDEO', 'fal-video', 'video_seconds'],
+    ['runware-video', 'RUNWARE_VIDEO', 'fal-video', 'video_seconds'],
+    ['runware-image', 'RUNWARE_IMAGE', 'openai-images', 'output_images'],
+  ] as const) {
     const config = createDefaultConfig();
-    config.seller.providers = { video: { plugin, baseUrl: 'https://seller.example.test', apiKeyEnv: 'TEST_VIDEO_KEY', services: { model: { unitBillingModels: { [protocol]: { version: 1, components: [{ unit: 'video_seconds', priceUsd: 0.1 }] } } } } } };
-    const previous = process.env['TEST_VIDEO_KEY'];
-    process.env['TEST_VIDEO_KEY'] = 'seller-key';
+    config.seller.providers = { media: { plugin, baseUrl: 'https://seller.example.test', apiKeyEnv: 'TEST_MEDIA_KEY', services: { model: { unitBillingModels: { [protocol]: { version: 1, components: [{ unit, priceUsd: 0.1 }] } } } } } };
+    const previous = process.env['TEST_MEDIA_KEY'];
+    process.env['TEST_MEDIA_KEY'] = 'seller-key';
     try {
-      const env = buildSellerPluginRuntimeEnv(config.seller, 'video');
-      assert.equal(env[`${prefix}_BASE_URL`], 'https://seller.example.test');
-      assert.equal(env[`${prefix}_API_KEY`], 'seller-key');
-      assert.equal(JSON.parse(env['ANTSEED_SERVICE_UNIT_BILLING_MODELS_JSON']!).model[protocol].components[0].unit, 'video_seconds');
+      const env = buildSellerPluginRuntimeEnv(config.seller, 'media');
+      assert.equal(env[`${prefix}_BASE_URL`], 'https://seller.example.test', plugin);
+      assert.equal(env[`${prefix}_API_KEY`], 'seller-key', plugin);
+      assert.equal(JSON.parse(env['ANTSEED_SERVICE_UNIT_BILLING_MODELS_JSON']!).model[protocol].components[0].unit, unit, plugin);
     } finally {
-      if (previous === undefined) delete process.env['TEST_VIDEO_KEY'];
-      else process.env['TEST_VIDEO_KEY'] = previous;
+      if (previous === undefined) delete process.env['TEST_MEDIA_KEY'];
+      else process.env['TEST_MEDIA_KEY'] = previous;
     }
   }
 });
+import { DEFAULT_MIN_SETTLE_DELTA_STR } from '@antseed/node/payments';
+import { WORKER_E2E_CAPABILITY, workerE2EProviderCapability } from '@antseed/node/worker-e2e';
 import { createDefaultConfig } from '../../../config/defaults.js';
 import { resolveEffectiveSellerConfig } from '../../../config/effective.js';
-import { requireCryptoConfig, resolveBaseRpcUrlOverride } from '../../payment-utils.js';
+import { requireCryptoConfig, resolveBaseFallbackRpcUrls, resolveBaseRpcUrlOverride } from '../../payment-utils.js';
 import { createServer, type Server } from 'node:http';
 import type { AddressInfo } from 'node:net';
 import {
+  agentWrapProblem,
   announcedPricedServices,
   assertSellerPrerequisites,
   probeRpcUrls,
@@ -42,9 +51,20 @@ import {
   mergeSellerRuntimeEnv,
   parseOptionalNonNegativeIntegerEnv,
   parseOptionalPositiveIntegerEnv,
+  resolveMinSettleDelta,
   restartSupervisor,
   selectSellerProviderNames,
+  summarizeUnreachableRpc,
 } from './start.js';
+
+test('seller.agentDir refuses to wrap a provider whose requests buyers encrypt to its workers', () => {
+  const colony = { name: 'colony-pool', peerCapabilities: [WORKER_E2E_CAPABILITY, workerE2EProviderCapability('colony-pool')] };
+  const plain = { name: 'openai' };
+  assert.equal(agentWrapProblem([plain, { name: 'other', peerCapabilities: ['something-else'] }]), null);
+  const problem = agentWrapProblem([plain, colony]);
+  assert.match(problem ?? '', /seller\.agentDir can't be used with colony-pool/);
+  assert.doesNotMatch(problem ?? '', /openai/);
+});
 
 test('seller runtime passes extraProtocols per service without changing the default', () => {
   const config = createDefaultConfig();
@@ -478,6 +498,26 @@ test('parseOptionalNonNegativeIntegerEnv accepts 0 and positive integer env valu
   assert.equal(parseOptionalNonNegativeIntegerEnv('30m'), undefined);
 });
 
+test('resolveMinSettleDelta parses --min-settle-delta exactly and rejects amounts it cannot represent', () => {
+  assert.equal(resolveMinSettleDelta('0.002', undefined), '2000');
+  assert.equal(resolveMinSettleDelta(' 1.5 ', '9'), '1500000');
+  assert.equal(resolveMinSettleDelta('.5', undefined), '500000');
+  // Without the flag the config's base-unit string applies, then the node default.
+  assert.equal(resolveMinSettleDelta(undefined, '7000'), '7000');
+  assert.equal(resolveMinSettleDelta(undefined, undefined), DEFAULT_MIN_SETTLE_DELTA_STR);
+  // Excess precision is rejected rather than rounded, even below one base unit (rounded to 0, it
+  // would settle every delta); trailing text, a decimal comma and exponent notation were read as
+  // the number before them; a value that is not an amount fell back to the default without a word.
+  for (const amount of ['0.0000004', '0.0025005', '5abc', '0,5', '1e3', 'abc']) {
+    assert.throws(
+      () => resolveMinSettleDelta(amount, undefined),
+      /at most 6 decimals/,
+      `should reject ${JSON.stringify(amount)}`,
+    );
+  }
+  assert.throws(() => resolveMinSettleDelta('0', undefined), /^Error: Amount must be a positive number\.$/);
+});
+
 test('isPublicRpcUrl detects built-in public Base RPC endpoints', () => {
   assert.equal(isPublicRpcUrl('https://base.publicnode.com'), true);
   assert.equal(isPublicRpcUrl('https://base.drpc.org'), true);
@@ -555,6 +595,40 @@ test('requireCryptoConfig applies ANTSEED_BASE_RPC_URL over config rpcUrl', () =
   assert.equal(crypto.rpcUrl, 'https://env-rpc.example');
 });
 
+test('seller start prepends unique runtime RPC fallbacks', () => {
+  const primary = 'https://primary.example';
+  const shared = 'https://shared.example';
+  const configured = 'https://configured.example';
+  const secret = 'https://fallback.example/v2/example-key';
+  const chain = { rpcUrl: primary, fallbackRpcUrls: [shared, configured] };
+
+  const fallbacks = resolveBaseFallbackRpcUrls(chain, {
+    ANTSEED_BASE_FALLBACK_RPC_URLS: ` ${secret}, ${shared}, ${secret}, , ${primary} `,
+  });
+
+  assert.deepEqual(fallbacks, [secret, shared, configured]);
+  assert.deepEqual(chain.fallbackRpcUrls, [shared, configured]);
+});
+
+test('seller start rejects invalid runtime RPC fallbacks without echoing them', () => {
+  const chain = { rpcUrl: 'https://primary.example' };
+  assert.throws(() => resolveBaseFallbackRpcUrls(chain, {
+    ANTSEED_BASE_FALLBACK_RPC_URLS: 'invalid-example-key',
+  }), { message: 'ANTSEED_BASE_FALLBACK_RPC_URLS must be a valid http(s) URL' });
+});
+
+test('seller start allows HTTP runtime RPC fallbacks only on loopback', () => {
+  const chain = { rpcUrl: 'https://primary.example' };
+  assert.throws(() => resolveBaseFallbackRpcUrls(chain, {
+    ANTSEED_BASE_FALLBACK_RPC_URLS: 'http://fallback.example/v2/example-key',
+  }), { message: 'ANTSEED_BASE_FALLBACK_RPC_URLS must use HTTPS except on loopback' });
+
+  const loopback = ['http://localhost:8545', 'http://127.0.0.2:8545', 'http://[::1]:8545'];
+  assert.deepEqual(resolveBaseFallbackRpcUrls(chain, {
+    ANTSEED_BASE_FALLBACK_RPC_URLS: loopback.join(','),
+  }), loopback);
+});
+
 test('selectSellerProviderNames defaults to all configured providers', () => {
   const config = createDefaultConfig();
   config.seller.providers = {
@@ -566,6 +640,8 @@ test('selectSellerProviderNames defaults to all configured providers', () => {
 
   assert.deepEqual(selection.selected, ['anthropic', 'together']);
   assert.deepEqual(selection.unknown, []);
+  assert.equal(selection.chosen, false);
+  assert.equal(selectSellerProviderNames(config.seller, '  ').chosen, false);
 });
 
 test('selectSellerProviderNames parses comma-separated provider filters and reports unknown names', () => {
@@ -579,6 +655,7 @@ test('selectSellerProviderNames parses comma-separated provider filters and repo
 
   assert.deepEqual(selection.selected, ['together', 'missing']);
   assert.deepEqual(selection.unknown, ['missing']);
+  assert.equal(selection.chosen, true);
 });
 
 test('buildSellerPluginRuntimeEnv resolves fallback upstream keys and model names', () => {
@@ -787,7 +864,7 @@ test('assertSellerPrerequisites refuses a priced seller whose RPC did not answer
     paymentsEnabled: true,
     runtimePricingOverride: false,
     skipChainChecks: false,
-    unreachableRpc: { urls: ['http://10.255.255.1:8545'], pricedServiceIds: ['kimi-k2.6'] },
+    unreachableRpc: { ...summarizeUnreachableRpc(['http://10.255.255.1:8545']), pricedServiceIds: ['kimi-k2.6'] },
   };
   const errors: string[] = [];
   const originalError = console.error;
@@ -831,14 +908,39 @@ test('the unreachable-RPC prerequisite failure never prints the secret parts of 
     runtimePricingOverride: false,
     skipChainChecks: false,
     unreachableRpc: {
-      urls: ['https://lb.drpc.live/primary-secret-key', 'https://rpc-user-secret:rpc-pass-secret@fallback.example.test/?apikey=fallback-secret-key'],
+      ...summarizeUnreachableRpc(['https://lb.drpc.live/primary-secret-key', 'https://rpc-user-secret:rpc-pass-secret@fallback.example.test/?apikey=fallback-secret-key']),
       pricedServiceIds: ['kimi-k2.6'],
     },
   });
-  assert.match(output, /No answer from https:\/\/lb\.drpc\.live\/…, https:\/\/fallback\.example\.test\/… after/);
+  assert.match(output, /No answer from https:\/\/lb\.drpc\.live\/… and 1 fallback after/);
   for (const secret of ['primary-secret-key', 'rpc-user-secret', 'rpc-pass-secret', 'apikey', 'fallback-secret-key']) {
     assert.ok(!output.includes(secret), `${JSON.stringify(secret)} leaked in: ${output}`);
   }
+});
+
+test('seller startup omits fallback origins when all RPC probes fail', async (t) => {
+  const config = createDefaultConfig();
+  const pricedServiceIds = ['priced-model'];
+  const rpcUrls = [
+    'https://primary.example.test/v2/primary-key',
+    'https://private-fallback-a.example.test/v2/example-key',
+    'https://private-fallback-b.example.test/v2/example-key',
+  ];
+  const fetch = t.mock.method(globalThis, 'fetch', async () => new Response(null, { status: 503 }));
+  const decision = await resolveSellerPaymentsAfterRpcProbe({
+    paymentsEnabled: true, settlementEnv: null, rpcUrls, pricedServiceIds,
+    probe: (urls) => probeRpcUrls(urls, { attempts: 1 }),
+  });
+  assert.deepEqual(decision, { paymentsEnabled: true, rpcReachable: false });
+  assert.equal(fetch.mock.callCount(), rpcUrls.length);
+
+  const output = await capturePrerequisiteErrors({
+    dataDir: '/tmp/no-identity-here', config, effectiveSeller: config.seller, providerNames: [],
+    paymentsEnabled: decision.paymentsEnabled, runtimePricingOverride: false, skipChainChecks: false,
+    unreachableRpc: { ...summarizeUnreachableRpc(rpcUrls), pricedServiceIds },
+  });
+  assert.equal(output.includes('private-fallback-'), false);
+  assert.match(output, /No answer from https:\/\/primary\.example\.test\/… and 2 fallbacks after/);
 });
 
 test('the on-chain readiness failure never prints the secret parts of the RPC URLs in the chain error', async (t) => {
@@ -865,7 +967,7 @@ test('the on-chain readiness failure never prints the secret parts of the RPC UR
     paymentsEnabled: true,
     runtimePricingOverride: false,
     skipChainChecks: false,
-    baseRpcUrlOverride: `${origin}/v2/primary-secret-key?apikey=query-secret-key`,
+    rpcOverrides: { rpcUrl: `${origin}/v2/primary-secret-key?apikey=query-secret-key` },
   });
   assert.match(output, /On-chain readiness check failed[\s\S]*401 Unauthorized/);
   for (const secret of ['primary-secret-key', 'apikey', 'query-secret-key']) {
@@ -908,7 +1010,7 @@ test('a plugin unit price with zero token defaults and no config pricing keeps p
       paymentsEnabled: decision.paymentsEnabled,
       runtimePricingOverride: false,
       skipChainChecks: false,
-      unreachableRpc: { urls: rpcUrls, pricedServiceIds },
+      unreachableRpc: { ...summarizeUnreachableRpc(rpcUrls), pricedServiceIds },
     }), /seller prerequisites not met/);
   } finally {
     console.error = originalError;

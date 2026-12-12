@@ -83,7 +83,8 @@ describe('parseVerifications', () => {
 
 describe('AntscanIndexer.verifications', () => {
   afterEach(() => { vi.useRealTimers(); });
-  const body = () => new Response(JSON.stringify({ verifications: { providers: [{ agentId: '1', verifiedCount: 2, diffCount: 0, services: [] }] } }));
+  const providers = [{ agentId: '1', verifiedCount: 2, diffCount: 0, services: [] }];
+  const body = () => new Response(JSON.stringify({ providers }));
 
   it('reads once per TTL and survives wallet invalidation', async () => {
     vi.useFakeTimers();
@@ -93,7 +94,7 @@ describe('AntscanIndexer.verifications', () => {
     indexer.invalidate();
     await indexer.verifications();
     expect(request).toHaveBeenCalledTimes(1);
-    expect(String(request.mock.calls[0]![0])).toBe('https://scan/api/views/verifications');
+    expect(String(request.mock.calls[0]![0])).toBe('https://scan/api/verifications/verdicts');
     vi.advanceTimersByTime(VERIFICATIONS_TTL_MS);
     await indexer.verifications();
     expect(request).toHaveBeenCalledTimes(2);
@@ -101,13 +102,22 @@ describe('AntscanIndexer.verifications', () => {
 
   it('waits a minute before retrying a failed read', async () => {
     vi.useFakeTimers();
-    const request = vi.fn<typeof fetch>().mockResolvedValueOnce(new Response('', { status: 404 })).mockImplementation(async () => body());
+    const request = vi.fn<typeof fetch>().mockResolvedValueOnce(new Response('', { status: 400 })).mockImplementation(async () => body());
     const indexer = new AntscanIndexer('https://scan', request);
     await expect(indexer.verifications()).rejects.toThrow();
     await expect(indexer.verifications()).rejects.toThrow();
     expect(request).toHaveBeenCalledTimes(1);
     vi.advanceTimersByTime(60_000);
     expect((await indexer.verifications()).providers.get(1)?.sameCount).toBe(2);
+  });
+
+  it('falls back to the full verification view where Antscan has no verdicts endpoint', async () => {
+    const request = vi.fn<typeof fetch>()
+      .mockResolvedValueOnce(new Response('', { status: 404 }))
+      .mockResolvedValueOnce(new Response(JSON.stringify({ verifications: { providers } })));
+    const indexer = new AntscanIndexer('https://scan', request);
+    expect((await indexer.verifications()).providers.get(1)?.sameCount).toBe(2);
+    expect(request.mock.calls.map(([url]) => String(url))).toEqual(['https://scan/api/verifications/verdicts', 'https://scan/api/views/verifications']);
   });
 });
 

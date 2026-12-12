@@ -13,6 +13,7 @@ import { validateServiceMetadata } from './service-metadata.js';
 import { parseHostPort } from './public-address.js';
 import { appendVerifierConfigErrors } from '../verifier/config-schema.js';
 import { sellerAlertsErrors } from './seller-alerts.js';
+import { ALIAS_MAP_KEY, configUnitPricingProblems, environmentUnitPricing, startProblemsAdded, unpricedServices, type UnpricedService } from './seller-start.js';
 
 const BUYER_PEER_ID_PATTERN = /^(0x)?[0-9a-fA-F]{40}$/;
 
@@ -79,14 +80,57 @@ export function sellerCachedPriceProblems(providers: Record<string, SellerProvid
 }
 
 /**
- * Refuses a seller config edit that leaves a price buyers would skip. Only
- * problems the edit adds count, so a bad price saved earlier never blocks
- * changing something else.
+ * The problems `check` finds after a seller config edit that it did not find
+ * before. Only problems the edit adds count, so a bad price saved earlier never
+ * blocks changing something else.
  */
-export function assertNoNewCachedPriceProblems(before: Record<string, SellerProviderConfig>, after: Record<string, SellerProviderConfig>): void {
-  const existing = new Set(sellerCachedPriceProblems(before));
-  const added = sellerCachedPriceProblems(after).filter((problem) => !existing.has(problem));
-  if (added.length > 0) throw new Error(added.join('\n'));
+export function problemsAdded(
+  check: (providers: Record<string, SellerProviderConfig>) => string[],
+  before: Record<string, SellerProviderConfig>,
+  after: Record<string, SellerProviderConfig>,
+): string[] {
+  return addedEntries(check(before), check(after), (problem) => problem);
+}
+
+/** The entries of `after` whose key no entry of `before` has. */
+function addedEntries<T>(before: readonly T[], after: readonly T[], key: (entry: T) => string): T[] {
+  const existing = new Set(before.map(key));
+  return after.filter((entry) => !existing.has(key(entry)));
+}
+
+/**
+ * Refuses a CLI seller config edit that adds a price buyers would skip, a service the config itself leaves unpriced
+ * (its other services' prices replace the environment's), or anything else the seller would refuse to start on
+ * (`sellerStartProblems`).
+ * A service priced by neither the config nor this shell's environment may still be priced in the seller's own
+ * environment, and two providers sharing a video service may each be started alone (`--provider`), so those are only
+ * warnings; the returned lines are the warnings.
+ */
+export function assertNoNewSellerServiceProblems(before: Record<string, SellerProviderConfig>, after: Record<string, SellerProviderConfig>): string[] {
+  const unpriced = problemsAdded(configUnitPricingProblems, before, after);
+  const fromConfig = startProblemsAdded(before, after, null);
+  const unserved = fromConfig.filter((problem) => problem.kind !== 'shared-video').map((problem) => problem.text);
+  const lines = [
+    ...unserved,
+    ...problemsAdded(sellerCachedPriceProblems, before, after),
+    ...unpriced,
+    ...(unpriced.length > 0 ? ['Set it with `antseed config seller add-service --unit-billing-models`, or as `unitBillingModels` on the service.'] : []),
+  ];
+  if (lines.length > 0) throw new Error(lines.join('\n'));
+  // By protocol too: a service whose plugin now needs another protocol's pricing is a new gap.
+  const key = ({ provider, service, protocol }: UnpricedService) => `${provider}/${service}/${protocol}`;
+  const envPricing = environmentUnitPricing(process.env);
+  // A model this shell's alias map leaves unserved may still be mapped by the seller's own environment.
+  const seen = new Set(fromConfig.map((problem) => problem.text));
+  const unservedHere = startProblemsAdded(before, after, process.env)
+    .filter((problem) => !seen.has(problem.text))
+    .map(({ kind, text }) => kind === 'unserved-model' ? `${text}, unless the seller's own ${ALIAS_MAP_KEY} maps it to one` : `${text}, if the seller's own environment matches this shell's`);
+  return [
+    ...fromConfig.filter((problem) => problem.kind === 'shared-video').map((problem) => problem.text),
+    ...unservedHere,
+    ...addedEntries(unpricedServices(before, envPricing), unpricedServices(after, envPricing), key)
+      .map((entry) => `${entry.provider}/${entry.service} has no ${entry.protocol} unit pricing in the config; the seller starts only if its environment's ANTSEED_SERVICE_UNIT_BILLING_MODELS_JSON prices it`),
+  ];
 }
 
 function validateHierarchicalPricing(
@@ -450,6 +494,10 @@ export function validateConfig(config: AntseedConfig): string[] {
     errors.push('buyer.maxStreamDurationMs must be an integer >= 1');
   }
 
+  if (config.buyer.maxVideoDownloads !== undefined && (!Number.isInteger(config.buyer.maxVideoDownloads) || config.buyer.maxVideoDownloads < 1)) {
+    errors.push('buyer.maxVideoDownloads must be an integer >= 1');
+  }
+
   if (typeof config.buyer.disableMetadataV2Services !== 'boolean') {
     errors.push('buyer.disableMetadataV2Services must be a boolean');
   }
@@ -500,6 +548,13 @@ export function validateConfig(config: AntseedConfig): string[] {
     (!Number.isInteger(config.seller.maxInboundConnectionsPerIp) || config.seller.maxInboundConnectionsPerIp < 1)
   ) {
     errors.push('seller.maxInboundConnectionsPerIp must be an integer >= 1');
+  }
+
+  if (
+    config.seller.metadataRequestsPerIpPerMinute !== undefined &&
+    (!Number.isInteger(config.seller.metadataRequestsPerIpPerMinute) || config.seller.metadataRequestsPerIpPerMinute < 0)
+  ) {
+    errors.push('seller.metadataRequestsPerIpPerMinute must be an integer >= 0');
   }
 
   if (config.seller.announceProviderIds !== undefined && typeof config.seller.announceProviderIds !== 'boolean') {

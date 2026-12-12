@@ -2,6 +2,8 @@
 /* doc-like pages: the docs sidebar and TOC are laid out under a nav that stays put */
 .frame.sticky { position: sticky; top: 0; z-index: var(--ifm-z-index-fixed, 200); }
 .home { padding: 16px 16px 0; background: var(--site-bg-hero); }
+/* the bar is as wide as the room the nav has (the window's less a scrollbar and the homepage's frame): the narrow rows below go by it */
+.bar { container-type: inline-size; }
 
 /* .frame raises it over Infima's .navbar rules, which the same element carries */
 .frame .nav {
@@ -9,6 +11,8 @@
   width: 100%; height: var(--site-nav-height); margin: 0; padding: 0 16px;
   background: rgba(255, 255, 255, .78); backdrop-filter: blur(2.5px); -webkit-backdrop-filter: blur(2.5px); box-shadow: 0 20px 12px rgba(0, 0, 0, .02);
   color: var(--site-ink); font-family: var(--site-font);
+  /* the space between the bar's actions, and how far each one's touch area and the burger reach into it: half of it, where neighbours meet */
+  --nav-action-gap: 8px; --nav-action-reach: calc(var(--nav-action-gap) / -2);
 }
 :global(:root[data-theme='dark']) .frame .nav { background: rgba(24, 29, 27, .78); }
 /* on the homepage the nav is the hero frame's solid top edge */
@@ -21,7 +25,7 @@
 .link:focus-visible { outline: 2px solid #789f00; outline-offset: 3px; border-radius: 4px; }
 
 .social { display: inline-grid; place-items: center; width: 24px; height: 36px; }
-.actions { display: flex; align-items: center; gap: 8px; }
+.actions { display: flex; align-items: center; gap: var(--nav-action-gap); }
 .actions .themeSwitch { margin: 4px 8px 4px 0; }
 .search { display: flex; margin-right: 16px; }
 .search.searchHidden { display: none; }
@@ -33,14 +37,54 @@
 @media (max-width: 1079px) {
   .links { display: none; }
   .search { margin-right: 0; }
-}
-
-/* a touch screen: the switch, the only control left beside the burger, a 44 tall touch area */
-@media (max-width: 1079px) {
-  .themeSwitch::after { content: ''; position: absolute; inset: -8px -4px; }
+  /* a touch screen: the icons beside the burger get 44 tall touch areas, which meet in the gaps without overlapping */
+  .themeSwitch::after { content: ''; position: absolute; inset: -8px var(--nav-action-reach); }
+  .social { position: relative; }
+  .social::after { content: ''; position: absolute; inset: -4px var(--nav-action-reach); }
 }
 /* a phone: the marketing pages' nav on the sections' content line (the rail's edge + 20); the homepage's sits in the hero's frame */
 @media (max-width: 760px) {
-  .actions .barGateway { display: none; }
+  .frame .actions .themeSwitch { margin-right: 0; }   /* its margin parts it from the Gateway button, hidden here */
   .frame.page .nav { padding-inline: calc((100% - var(--site-rail)) / 2 + 20px); }
+}
+/* The narrow rows go by the bar's width. A browser without container queries goes by the window's instead, less the room a classic
+   scrollbar may take of it, up to 28px: each rule's fallback follows it, 28px wider. Its @supports sits inside the @media: the build
+   lifts an @media out of one */
+
+/* the blog index's and the integrations' row also carries the search: beside the three icons it only fits in the docs' gutter, until the rail
+   leaves it room in a 384px bar */
+@container (max-width: 383.9px) {
+  .frame.page.searchRow .nav { padding-inline: 16px; }
+}
+@media (max-width: 411.9px) {
+  @supports not (container-type: inline-size) {
+    .frame.page.searchRow .nav { padding-inline: 16px; }
+  }
+}
+/* a bar too narrow for its actions 8px apart keeps them 2px apart: under 347px with the docs search and the three icons */
+@container (max-width: 346.9px) {
+  .frame .nav { --nav-action-gap: 2px; }
+}
+@media (max-width: 374.9px) {
+  @supports not (container-type: inline-size) {
+    .frame .nav { --nav-action-gap: 2px; }
+  }
+}
+/* under 311px (a 320px window with a classic 17px scrollbar) they sit side by side, which fits down to a 298px bar: .bar makes that the
+   stronger rule */
+@container (max-width: 310.9px) {
+  .frame .bar .nav { --nav-action-gap: 0px; }
+}
+@media (max-width: 338.9px) {
+  @supports not (container-type: inline-size) {
+    .frame .bar .nav { --nav-action-gap: 0px; }
+  }
+}
+/* the homepage's row has no search: in its frame the actions stay 8px apart down to a 298px bar and 2px down to a 271px one. Under that
+   the rule above sets them side by side; without container queries the homepage goes by the rules above alone */
+@container (min-width: 298px) {
+  .frame.home .bar .nav { --nav-action-gap: 8px; }
+}
+@container (min-width: 271px) and (max-width: 297.9px) {
+  .frame.home .bar .nav { --nav-action-gap: 2px; }
 }

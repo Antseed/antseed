@@ -2,13 +2,15 @@ import { timingSafeEqual } from 'node:crypto'
 import * as http from 'node:http'
 import type { AddressInfo } from 'node:net'
 import { nativeVideoAcceptance, nativeVideoRoute, type NativeVideoRoute } from '@antseed/api-adapter'
-import { ANTSEED_BUYER_FAULT_ERROR_CODE, ANTSEED_REQUIRE_TEE_HEADER, DEFAULT_BUYER_IDENTITY, VIDEO_JOB_HOLD_CODES, VIDEO_JOB_RETIRED_HEADER, VIDEO_PRICE_HEADER } from '@antseed/node'
-import { SPEND_ATTRIBUTION_HEADER } from '../proxy/spend-attribution.js'
+import { ANTSEED_BUYER_FAULT_ERROR_CODE, ANTSEED_REQUIRE_TEE_HEADER, ANTSEED_SPENDING_AUTH_HEADER, DEFAULT_BUYER_IDENTITY, VIDEO_JOB_HOLD_CODES, VIDEO_JOB_RETIRED_HEADER, VIDEO_PRICE_HEADER } from '@antseed/node'
+import { FREE_ONLY_ROUTING_CAPABILITY, SPEND_ATTRIBUTION_HEADER, VIDEO_BUDGET_CAPABILITY } from '../proxy/spend-attribution.js'
 import { decodeServedSelection, ROUTE_SELECTION_HEADER, type ServedSelection } from '../proxy/route-selection.js'
 import { coveredByFreeAllowance, ROUTER_PEER_ID_HEADER, ROUTER_RANK_HEADER, ROUTER_SERVICE_HEADER } from '../proxy/telemetry.js'
 import { BUYER_IDENTITY_HEADER, MAX_VIDEO_COST_HEADER } from '../proxy/request-utils.js'
-import { GATEWAY_CONTROL_HEADER, ROUTING_POLICY_HEADER, encodePolicyHeader, meaningfulPolicy, narrowPolicy, policyAllowsModel, type RoutingPolicy } from '../routing-policy/policy.js'
+import { EXCLUDE_VIDEO_MODELS_HEADER, FREE_ONLY_PRICE_CAPS, GATEWAY_CONTROL_HEADER, ROUTING_POLICY_HEADER, encodePolicyHeader, isFreeOnlyPolicy, meaningfulPolicy, narrowPolicy, policyAllowsModel, withoutPriceCaps, type RoutingPolicy } from '../routing-policy/policy.js'
 import { effectiveKeyLimits, newRequestTag, videoJobKey, type AdmitOptions, type GatewayAccounting, type KeyContext } from './accounting.js'
+import { probeBuyerCapability } from './buyer-capability-probe.js'
+import { withDeadlineFallback } from './deadline.js'
 import { errorMessage } from './errors.js'
 import { isClientCredentialHeader } from '../proxy/credential-headers.js'
 import { isBrowserContextHeader } from '../proxy/local-request-guard.js'
@@ -107,6 +109,9 @@ const UNIT_PRICED_HEADER = 'x-antseed-unit-priced'
 const TOPUP_PATH = '/v1/key/topup'
 const KEY_REWARDS_PATH = '/v1/key/rewards'
 const KEY_SAVINGS_PATH = '/v1/key/savings'
+const MODELS_PATH = '/v1/models'
+/** `GET /v1/models/<id>`: one model of the catalog, logged and policed as `/v1/models`. */
+const MODEL_DETAIL_PREFIX = `${MODELS_PATH}/`
 
 /**
  * `paid` routes reach a seller; the others are answered by the buyer for
@@ -117,7 +122,7 @@ const ALLOWED_ROUTES: ReadonlyArray<{ method: string; prefix: string; paid: bool
   { method: 'POST', prefix: TOPUP_PATH, paid: false, local: true },
   { method: 'GET', prefix: KEY_REWARDS_PATH, paid: false, local: true },
   { method: 'GET', prefix: KEY_SAVINGS_PATH, paid: false, local: true },
-  { method: 'GET', prefix: '/v1/models', paid: false },
+  { method: 'GET', prefix: MODELS_PATH, paid: false },
   { method: 'POST', prefix: '/v1/messages', paid: true },
   { method: 'POST', prefix: '/v1/messages/count_tokens', paid: false },
   { method: 'POST', prefix: '/v1/chat/completions', paid: true },
@@ -161,14 +166,19 @@ interface ForwardedRequest {
   /** The routing policy and the secret that vouches for it; empty without a policy. */
   policyHeaders: Record<string, string>
   /**
-   * For `GET /v1/models` under a model allow list: the policy the listing is
-   * narrowed to here, since without a control secret the buyer never sees it.
+   * For `GET /v1/models` (or `/v1/models/<id>`) under a model allow list: the
+   * policy the answer is narrowed to here, since without a control secret the
+   * buyer never sees it.
    */
   modelListPolicy: RoutingPolicy | null
+  /** True for `GET /v1/models` under an effective `$0` spend limit, which refuses video creates. */
+  hideVideoModels: boolean
   /** A native video create or retrieve: only the retrieve that delivers the file is charged. */
   video: NativeVideoRoute | null
   /** Room left under the key's caps at admission (a video create's reserved allowance); null when nothing is capped. */
   remainingUsdc: number | null
+  /** Single-socket keep-alive agent already verified to belong to a capable buyer for this request. */
+  buyerAgent?: http.Agent
   /** Identifies a retry of this request (`streamFingerprint`); null when its stream is not kept for one. */
   resumeKey: string | null
 }
@@ -220,11 +230,11 @@ export interface GatewayServerOptions {
   spendFeedState: () => SpendFeedState
   refreshSpendFeed: () => Promise<void>
   /**
-   * Whether the buyer refuses a video priced above the room it is told about
-   * (older buyers ignore it). Without it, video creates of capped keys are
-   * refused: the price must be checked before a job starts.
+   * Whether the buyer, as last read on its spend feed, advertises a gateway
+   * capability (such as `video-budget` or `free-only-routing`). Without it,
+   * features that rely on buyer enforcement fail closed or keep normal caps.
    */
-  videoBudgetEnforced?: () => boolean
+  buyerHasCapability?: (capability: string) => boolean
   /** x402 top-ups into a key's buyer wallet; null disables `POST /v1/key/topup`. */
   topup?: GatewayTopupOptions | null
   listenPort?: number
@@ -252,6 +262,13 @@ export interface GatewayServerOptions {
    * its generation.
    */
   streamResume?: StreamResumeStore | null
+  /** Told when a cap refuses a request or the buyer runs out of credits, so workspace alerts go out at once. */
+  alerts?: GatewayRequestAlerts | null
+}
+
+export interface GatewayRequestAlerts {
+  limitRefused(key: ApiKeyRecord, breach: LimitBreach): void
+  outOfCredits(key: ApiKeyRecord): void
 }
 
 export interface GatewayTopupOptions {
@@ -272,6 +289,7 @@ export class GatewayServer {
   private _server: http.Server | null = null
   private _port = 0
   private _retentionTimer: ReturnType<typeof setInterval> | null = null
+  private _backfilling: Promise<void> | null = null
   private _pruning: Promise<number> | null = null
   private readonly _exporter: OtlpExporter
 
@@ -297,10 +315,56 @@ export class GatewayServer {
       this._server!.listen(this._options.listenPort ?? 0, this._options.listenHost ?? '127.0.0.1', () => resolve())
     })
     this._port = (this._server.address() as AddressInfo).port
+    this._maintain()
+    this._backfillRollups()
     void this.pruneRequestLog()
-    this._retentionTimer = setInterval(() => { void this.pruneRequestLog() }, RETENTION_SWEEP_MS)
+    this._retentionTimer = setInterval(() => {
+      this._maintain()
+      void this.pruneRequestLog()
+    }, RETENTION_SWEEP_MS)
     this._retentionTimer.unref?.()
     return this._port
+  }
+
+  /** The store's housekeeping (the rollup's planner statistics and empty rows); never fatal. */
+  private _maintain(): void {
+    try {
+      this._options.store.runMaintenance()
+    } catch (error) {
+      this._log(`gateway could not maintain its database: ${errorMessage(error)}`)
+    }
+  }
+
+  /**
+   * Rolls up usage and spend recorded before the hourly usage and monthly
+   * statement rollups existed, in the background, one chunk per event-loop
+   * turn; usage pages and statements read the request log and the ledger until
+   * each is done. Stops with the gateway (the next start resumes it), then
+   * applies the retention the usage rollup held back.
+   */
+  private _backfillRollups(): void {
+    const store = this._options.store
+    if (this._backfilling || (store.usageRollupReady() && store.statementRollupReady())) return
+    const shouldStop = () => this._server === null
+    this._backfilling = (async () => {
+      if (!store.usageRollupReady()) {
+        const startedAt = Date.now()
+        this._log('gateway is rolling up the usage recorded so far; usage pages read the request log until it is done')
+        if (!await store.backfillUsageRollup({ shouldStop })) return
+        this._log(`gateway rolled up the usage recorded so far in ${Math.round((Date.now() - startedAt) / 1000)} s`)
+        void this.pruneRequestLog()
+      }
+      if (!store.statementRollupReady()) {
+        const startedAt = Date.now()
+        this._log('gateway is rolling up the spend recorded so far for purchase statements; statements read the ledger until it is done')
+        if (!await store.backfillStatementRollup({ shouldStop })) return
+        this._log(`gateway rolled up the spend recorded so far for purchase statements in ${Math.round((Date.now() - startedAt) / 1000)} s`)
+      }
+    })()
+      .catch((error: unknown) => {
+        this._log(`gateway could not roll up usage and spend: ${errorMessage(error)}`)
+      })
+      .finally(() => { this._backfilling = null })
   }
 
   /**
@@ -330,6 +394,8 @@ export class GatewayServer {
     this._port = 0
     if (this._retentionTimer) clearInterval(this._retentionTimer)
     this._retentionTimer = null
+    // The backfill sees the gateway stopping and ends after its current chunk.
+    await this._backfilling
     // No retry can reach a stopping gateway: cancel the streams waiting for one. Streams a client is
     // reading finish through the drain below, like any other request in flight.
     const streamResume = this._options.streamResume ?? null
@@ -389,16 +455,9 @@ export class GatewayServer {
       else sendJson(res, 200, { data: await this._keyInfo(key, fresh) })
       return
     }
-
-    // Caps are only as good as the spend that reaches the ledger, so a key
-    // with caps fails closed while its buyer is not reporting spend.
-    if (route.paid && this._options.accounting.hasBudgets(key, context)) {
-      if (!await this._spendFeedReporting(res)) return
-      // Caps count accepted video jobs; refuse rather than admit against commitments that could be lost.
-      if (!this._options.accounting.videoCommitmentsReady()) {
-        sendError(res, 503, 'api_error', 'spend_tracking_unavailable', 'Spend limits cannot be applied right now: video jobs could not be stored. Try again shortly.')
-        return
-      }
+    if (ANTSEED_SPENDING_AUTH_HEADER in req.headers) {
+      sendError(res, 400, 'invalid_request_error', 'spending_auth_not_allowed', 'Client-supplied spending authorizations are not allowed on the API gateway')
+      return
     }
 
     let body = await readBody(req)
@@ -426,22 +485,23 @@ export class GatewayServer {
       model = preset.model
     }
 
-    const policy = this._routingPolicy(res, route, key, context, preset, model, requestedPolicy(firstHeader(req.headers[ANTSEED_REQUIRE_TEE_HEADER]) || undefined))
-    if (!policy.allowed) return
     const video = nativeVideoRoute({ method, path: route.prefix, body })
     const videoJob = video?.action === 'retrieve' && video.resourceId ? videoJobKey(video.protocol, video.resourceId) : undefined
+    if (video?.action === 'retrieve') {
+      // Retry any failed commitment load before ownership and policy checks so
+      // the first retrieve after a transient DB error still sees its commitment.
+      this._options.accounting.videoCommitmentsReady()
+    }
+    const committedVideoRetrieve = video?.action === 'retrieve' && videoJob !== undefined && this._options.accounting.hasCommittedVideo(key.id, videoJob)
+    const policy = this._routingPolicy(res, route, key, context, preset, model, requestedPolicy(firstHeader(req.headers[ANTSEED_REQUIRE_TEE_HEADER]) || undefined), committedVideoRetrieve)
+    if (!policy.allowed) return
     // Only the key that created a video job may retrieve it: its delivery is charged to the key that downloads it.
     if (video?.action === 'retrieve' && !this._ownsVideoJob(key, videoJob, video.resourceId)) {
       sendError(res, 404, 'invalid_request_error', 'video_route_not_found', 'Unknown video job')
       return
     }
-    // Read from the buyer now, not from the last poll: a buyer just replaced by an older one must not start the job.
-    if (video?.action === 'create' && route.paid && this._options.accounting.hasBudgets(key, context) && !await this._videoBudgetEnforced()) {
-      sendError(res, 503, 'api_error', 'buyer_upgrade_required', 'Videos cannot be started on a key with spend limits until the Antseed buyer is updated: this buyer cannot check a video\'s price against the limit before it starts.')
-      return
-    }
-    // A client that lost its connection mid-stream sends the same request again: it gets the answer
-    // already being generated, from the start, instead of a new (and newly paid) generation.
+    // A client that lost its connection mid-stream sends the same request again: replay the
+    // retained answer before probing the buyer or running admission, since replay starts no new work.
     const streamResume = this._options.streamResume ?? null
     const resumeKey = streamResume && route.paid && !video && method === 'POST'
       ? streamFingerprint(key.id, method, route.path, generationRequirements(req.headers, policy.headers), body)
@@ -452,49 +512,82 @@ export class GatewayServer {
       resumed.resume(res)
       return
     }
-    const admission = this._admit(res, route, key, context, { videoCreate: video?.action === 'create', ...(videoJob ? { videoJob } : {}) })
-    if (!admission) return
-    const { tag } = admission
-
-    const request: ForwardedRequest = {
-      tag,
-      key,
-      method,
-      path,
-      buyerPath: route.path,
-      requestPath: route.prefix,
-      model: model ? model.slice(0, 200) : null,
-      endUser: extractEndUser(parsed, firstHeader(req.headers[END_USER_HEADER]) || undefined),
-      startedAt: Date.now(),
-      body,
-      policyHeaders: policy.headers,
-      modelListPolicy: route.prefix === '/v1/models' && policy.policy.allowedModels ? policy.policy : null,
-      video,
-      remainingUsdc: admission.remainingUsdc,
-      resumeKey,
+    // Any request carrying a free-only policy (inference, video creates, or model discovery)
+    // must reach a buyer verified on the forwarding socket to advertise `free-only-routing`.
+    // Only non-video paid routes skip budget admission once bound; video stays accounted.
+    const needsFreeOnlyBuyer = (route.paid || route.prefix === MODELS_PATH)
+      && !committedVideoRetrieve
+      && isFreeOnlyPolicy(policy.policy)
+      && ROUTING_POLICY_HEADER in policy.headers
+    let buyerAgent: http.Agent | null = null
+    if (needsFreeOnlyBuyer) {
+      const bound = await this._bindCapableBuyerForResponse(res, FREE_ONLY_ROUTING_CAPABILITY)
+      if (bound === 'client-closed') return
+      buyerAgent = bound
+      if (!buyerAgent && (policy.explicitFreeOnly || !route.paid)) {
+        this._sendFreeOnlyUpgradeRequired(res)
+        return
+      }
     }
+    let handedOff = false
     try {
-      this._options.store.startRequest({
+      const skipBudgetAdmission = route.paid && !video && buyerAgent !== null
+      const needsBudgetAdmission = route.paid && !skipBudgetAdmission
+      const admission = await this._admit(res, needsBudgetAdmission, key, context, { videoCreate: video?.action === 'create', ...(videoJob ? { videoJob } : {}) })
+      if (!admission) return
+      if (needsFreeOnlyBuyer && !buyerAgent) {
+        // A $0 spend limit was raised while probing an unverified buyer; refuse rather than
+        // forwarding stale free-only headers to a buyer that has not proven it enforces them.
+        this._options.accounting.cancelAdmission(admission.tag)
+        this._sendFreeOnlyUpgradeRequired(res)
+        return
+      }
+      const { tag } = admission
+
+      const request: ForwardedRequest = {
         tag,
-        keyId: key.id,
-        buyerIdentity: key.buyerIdentity,
+        key,
         method,
-        path: request.requestPath,
-        model: request.model,
-        startedAt: request.startedAt,
-        workspaceId: key.workspaceId,
-        memberId: key.ownerMemberId,
-        endUser: request.endUser,
-        video: request.video && { action: request.video.action === 'create' ? 'create' : 'poll', jobId: request.video.resourceId ?? null },
-      })
-      this._options.store.touchKey(key.id)
-    } catch (error) {
-      // Nothing was sent; the hold (and a create's reservation) must not keep counting against the caps.
-      this._options.accounting.videoNotAccepted(tag)
-      this._options.accounting.release(tag)
-      throw error
+        path,
+        buyerPath: route.path,
+        requestPath: route.prefix,
+        model: model ? model.slice(0, 200) : null,
+        endUser: extractEndUser(parsed, firstHeader(req.headers[END_USER_HEADER]) || undefined),
+        startedAt: Date.now(),
+        body,
+        policyHeaders: policy.headers,
+        modelListPolicy: route.prefix === MODELS_PATH && policy.policy.allowedModels ? policy.policy : null,
+        hideVideoModels: route.prefix === MODELS_PATH && policy.hasZeroBudget,
+        video,
+        remainingUsdc: admission.remainingUsdc,
+        ...(buyerAgent ? { buyerAgent } : {}),
+        resumeKey,
+      }
+      try {
+        this._options.store.startRequest({
+          tag,
+          keyId: key.id,
+          buyerIdentity: key.buyerIdentity,
+          method,
+          path: request.requestPath,
+          model: request.model,
+          startedAt: request.startedAt,
+          workspaceId: key.workspaceId,
+          memberId: key.ownerMemberId,
+          endUser: request.endUser,
+          video: request.video && { action: request.video.action === 'create' ? 'create' : 'poll', jobId: request.video.resourceId ?? null },
+        })
+        this._options.store.touchKey(key.id)
+      } catch (error) {
+        // Nothing was sent; the hold (and a create's reservation) must not keep counting against the caps.
+        this._options.accounting.cancelAdmission(tag)
+        throw error
+      }
+      handedOff = true
+      this._forward(req, res, request)
+    } finally {
+      if (!handedOff) buyerAgent?.destroy()
     }
-    this._forward(req, res, request)
   }
 
   /** The request's active API key and who it is accounted to; answers 401 itself otherwise. */
@@ -576,10 +669,23 @@ export class GatewayServer {
     preset: PresetRecord | null,
     model: string | null,
     requested: RoutingPolicy | null = null,
-  ): { allowed: false } | { allowed: true; headers: Record<string, string>; policy: RoutingPolicy } {
+    committedVideoRetrieve = false,
+  ): { allowed: false } | { allowed: true; headers: Record<string, string>; policy: RoutingPolicy; explicitFreeOnly: boolean; hasZeroBudget: boolean } {
     const resolved = resolvePolicy(this._options.store, { key, preset, member: context.member, workspace: context.workspace }).policy
     // The request's own requirements only narrow its key's.
-    const policy = requested ? narrowPolicy(resolved, requested) : resolved
+    let policy = requested ? narrowPolicy(resolved, requested) : resolved
+    const explicitFreeOnly = !committedVideoRetrieve && isFreeOnlyPolicy(policy)
+    const hasZeroBudget = !committedVideoRetrieve && (route.paid || route.prefix === MODELS_PATH) && this._options.accounting.hasZeroBudget(key, context)
+    if (committedVideoRetrieve) {
+      // An already-committed video job's price was accepted when it was queued:
+      // suppress inferred $0 spend-limit caps, and grandfather an explicit switch
+      // to free-only routing while preserving ordinary non-zero configured price caps
+      // and all seller/access rules.
+      if (isFreeOnlyPolicy(policy)) policy = withoutPriceCaps(policy)
+    } else if (hasZeroBudget) {
+      // A $0 spend limit can never pay a seller: such a key may only discover and use free ones.
+      policy = narrowPolicy(policy, FREE_ONLY_PRICE_CAPS)
+    }
     if ((route.paid || model) && !policyAllowsModel(policy, model)) {
       sendError(res, 403, 'permission_error', 'model_not_allowed', model
         ? `Model "${model}" is not allowed for this API key`
@@ -587,7 +693,7 @@ export class GatewayServer {
       return { allowed: false }
     }
     const routed = meaningfulPolicy(policy)
-    if (isEmptyPolicy(routed)) return { allowed: true, headers: {}, policy }
+    if (isEmptyPolicy(routed)) return { allowed: true, headers: {}, policy, explicitFreeOnly, hasZeroBudget }
     const controlSecret = this._options.controlSecret ?? null
     const sellersRestricted = restrictsSellers(routed)
     if (!controlSecret && sellersRestricted) {
@@ -598,13 +704,39 @@ export class GatewayServer {
       sendError(res, 503, 'api_error', 'buyer_policy_unsupported', "The buyer does not apply this API key's routing policy; upgrade it or check the gateway control secret")
       return { allowed: false }
     }
-    if (!controlSecret) return { allowed: true, headers: {}, policy }
-    return { allowed: true, headers: { [ROUTING_POLICY_HEADER]: encodePolicyHeader(routed), [GATEWAY_CONTROL_HEADER]: controlSecret }, policy }
+    if (!controlSecret) return { allowed: true, headers: {}, policy, explicitFreeOnly, hasZeroBudget }
+    return {
+      allowed: true,
+      headers: {
+        [ROUTING_POLICY_HEADER]: encodePolicyHeader(routed),
+        [GATEWAY_CONTROL_HEADER]: controlSecret,
+        ...(route.prefix === MODELS_PATH && hasZeroBudget ? { [EXCLUDE_VIDEO_MODELS_HEADER]: '1' } : {}),
+      },
+      policy,
+      explicitFreeOnly,
+      hasZeroBudget,
+    }
   }
 
-  /** The request's tag; a paid request is admitted against its budgets first (402 answered here when one is spent). */
-  private _admit(res: http.ServerResponse, route: CanonicalRoute, key: ApiKeyRecord, context: KeyContext, video: AdmitOptions): { tag: string; remainingUsdc: number | null } | null {
-    if (!route.paid) return { tag: newRequestTag(), remainingUsdc: null }
+  /** The request's tag; a request needing budget admission runs preflight and checks its caps first (402 answered here when one is spent). */
+  private async _admit(res: http.ServerResponse, needsBudgetAdmission: boolean, key: ApiKeyRecord, context: KeyContext, video: AdmitOptions): Promise<{ tag: string; remainingUsdc: number | null } | null> {
+    if (!needsBudgetAdmission) return { tag: newRequestTag(), remainingUsdc: null }
+    const capped = this._options.accounting.hasBudgets(key, context)
+    // Caps are only as good as the spend that reaches the ledger, so a key
+    // with caps fails closed while its buyer is not reporting spend.
+    if (capped) {
+      if (!await this._spendFeedReporting(res)) return null
+      // Caps count accepted video jobs; refuse rather than admit against commitments that could be lost.
+      if (!this._options.accounting.videoCommitmentsReady()) {
+        sendError(res, 503, 'api_error', 'spend_tracking_unavailable', 'Spend limits cannot be applied right now: video jobs could not be stored. Try again shortly.')
+        return null
+      }
+      // Read from the buyer now, not from the last poll: a buyer just replaced by an older one must not start the job.
+      if (video.videoCreate && !await this._buyerSupports(VIDEO_BUDGET_CAPABILITY)) {
+        sendError(res, 503, 'api_error', 'buyer_upgrade_required', 'Videos cannot be started on a key with spend limits until the Antseed buyer is updated: this buyer cannot check a video\'s price against the limit before it starts.')
+        return null
+      }
+    }
     const admission = this._options.accounting.admit(key, context, video)
     if (admission.ok) return { tag: admission.tag, remainingUsdc: admission.remainingUsdc }
     if (admission.breach === null) {
@@ -618,17 +750,51 @@ export class GatewayServer {
     }
     this._log(`gateway spend limit reached: key=${key.id} level=${admission.breach.level ?? 'key'} period=${admission.breach.period}`)
     sendJson(res, 402, { error: spendLimitError(admission.breach) })
+    this._options.alerts?.limitRefused(key, admission.breach)
     return null
   }
 
-  private async _videoBudgetEnforced(): Promise<boolean> {
-    if (!this._options.videoBudgetEnforced) return false
+  /** Read from the buyer now, not from the last poll: a replacement buyer may predate `capability`. */
+  private async _buyerSupports(capability: string): Promise<boolean> {
+    if (!this._options.buyerHasCapability) return false
     try {
       await this._options.refreshSpendFeed()
     } catch {
       return false
     }
-    return this._options.videoBudgetEnforced()
+    return this._options.buyerHasCapability(capability)
+  }
+
+  /** Binds one live keep-alive connection to a buyer advertising `capability`, tied to `res`'s lifecycle. */
+  private async _bindCapableBuyerForResponse(res: http.ServerResponse, capability: string): Promise<http.Agent | null | 'client-closed'> {
+    if (res.destroyed || res.writableEnded) return 'client-closed'
+    if (!this._options.buyerHasCapability) return null
+    const probeAbort = new AbortController()
+    const onClientClose = (): void => {
+      if (!res.writableFinished) probeAbort.abort()
+    }
+    res.once('close', onClientClose)
+    let agent: http.Agent | null = null
+    try {
+      agent = await probeBuyerCapability({
+        port: this._options.buyerPort,
+        controlSecret: this._options.controlSecret,
+        capability,
+        signal: probeAbort.signal,
+      })
+    } finally {
+      res.removeListener('close', onClientClose)
+    }
+    if (probeAbort.signal.aborted || res.destroyed || res.writableEnded) {
+      agent?.destroy()
+      return 'client-closed'
+    }
+    return agent
+  }
+
+  private _sendFreeOnlyUpgradeRequired(res: http.ServerResponse): void {
+    sendError(res, 503, 'api_error', 'buyer_upgrade_required',
+      'Free-only routing policies require an updated Antseed buyer that enforces free-only routing.')
   }
 
   /** Whether `key` created the video job, as remembered by its commitment or, for older jobs, the request log. */
@@ -710,6 +876,7 @@ export class GatewayServer {
     // Any other 402 (a seller's own, say) passes through without a store read or an address lookup.
     const parsed = parseBuyerOutOfCredits(body)
     if (!parsed) return null
+    this._options.alerts?.outOfCredits(key)
     try {
       const workspace = this._options.store.getWorkspace(key.workspaceId)
       if (!workspace) return null
@@ -729,13 +896,7 @@ export class GatewayServer {
 
   /** The buyer's live address for an identity, or null when it fails or takes longer than `timeoutMs`. */
   private async _liveIdentityAddress(buyerIdentity: string, timeoutMs: number): Promise<string | null> {
-    let timer: ReturnType<typeof setTimeout> | null = null
-    const timeout = new Promise<null>((resolve) => { timer = setTimeout(() => resolve(null), timeoutMs) })
-    try {
-      return await Promise.race([this._options.identityAddress(buyerIdentity).catch(() => null), timeout])
-    } finally {
-      if (timer) clearTimeout(timer)
-    }
+    return withDeadlineFallback(() => this._options.identityAddress(buyerIdentity).catch(() => null), timeoutMs, null)
   }
 
   /**
@@ -810,8 +971,11 @@ export class GatewayServer {
         }
         try {
           const error = status >= 400 ? gatewayError ?? parseErrorBody(Buffer.concat(errorChunks), status) : null
-          store.finishRequest(tag, { status, buyerRequestId, error })
-          if (usage) store.recordResponseUsage(tag, usage)
+          // The outcome and its tokens in one commit.
+          store.transaction(() => {
+            store.finishRequest(tag, { status, buyerRequestId, error })
+            if (usage) store.recordResponseUsage(tag, usage)
+          })
           if (observability.logContent) store.recordRequestContent(tag, { requestBody: requestContent, responseBody: responseContent })
         } catch (error) {
           this._log(`gateway could not record request ${tag}: ${errorMessage(error)}`)
@@ -827,6 +991,7 @@ export class GatewayServer {
         const job = request.video?.resourceId ? videoJobKey(request.video.protocol, request.video.resourceId) : null
         if (request.video && (!videoDelivered || (job !== null && accounting.videoJobHeldUsdc(job) > 0))) accounting.release(tag)
         else accounting.finish(tag)
+        request.buyerAgent?.destroy()
         this._exporter.record({
           tag, method, path: request.requestPath, model: request.model, status, startedAt, finishedAt,
           keyId: key.id, workspaceId: key.workspaceId, memberId: key.ownerMemberId, endUser, sellerPeerId, latencyMs,
@@ -863,6 +1028,7 @@ export class GatewayServer {
           method,
           path: request.buyerPath,
           headers,
+          ...(request.buyerAgent ? { agent: request.buyerAgent } : {}),
         }, (upstreamRes) => {
           const status = upstreamRes.statusCode ?? 502
           const buyerRequestId = firstHeader(upstreamRes.headers['x-antseed-request-id']) || null
@@ -918,14 +1084,14 @@ export class GatewayServer {
           // A client that dropped while its answer is kept is not finished yet: the answer is still being generated.
           res.once('close', () => { if (!resumable?.waitingForRetry) finish!(status, buyerRequestId) })
           const modelListPolicy = request.modelListPolicy
-          if (modelListPolicy && status === 200) {
+          if ((modelListPolicy || request.hideVideoModels) && status === 200) {
             const chunks: Buffer[] = []
             upstreamRes.on('data', (chunk: Buffer) => chunks.push(chunk))
             upstreamRes.once('end', () => {
-              const listing = filterModelList(Buffer.concat(chunks), modelListPolicy)
-              res.writeHead(status, { ...responseHeaders, 'content-length': String(listing.length) })
-              res.end(listing)
-              finish!(status, buyerRequestId)
+              const answer = filterModelAnswer(Buffer.concat(chunks), modelListPolicy, request.hideVideoModels)
+              res.writeHead(answer.status, { ...responseHeaders, 'content-length': String(answer.body.length) })
+              res.end(answer.body)
+              finish!(answer.status, buyerRequestId)
             })
             return
           }
@@ -1023,9 +1189,9 @@ export class GatewayServer {
               refusedSince = Date.now()
               this._log(`gateway holding request until the buyer is back: key=${key.id}`)
             }
-            // A capped video create is not held: the buyer that comes back may be an older one, which would
-            // start the job without checking its price (see `_videoBudgetEnforced`).
-            if (!(request.video?.action === 'create' && request.remainingUsdc !== null) && this._holdForBuyer(refusedSince)) {
+            // A capped video create or a request bound to a verified buyer socket is not held across a
+            // buyer restart: the replacement buyer may predate the required price-enforcement capability.
+            if (!request.buyerAgent && !(request.video?.action === 'create' && request.remainingUsdc !== null) && this._holdForBuyer(refusedSince)) {
               retryTimer = setTimeout(send, BUYER_RETRY_INTERVAL_MS)
               return
             }
@@ -1077,6 +1243,7 @@ export class GatewayServer {
       send()
     } catch (error) {
       this._log(`gateway error after admission: ${errorMessage(error)}`)
+      request.buyerAgent?.destroy()
       if (finish) finish(500, null)
       else {
         try {
@@ -1561,10 +1728,12 @@ const STRIPPED_HEADERS = new Set([
   BUYER_IDENTITY_HEADER,
   MAX_VIDEO_COST_HEADER,
   ROUTING_POLICY_HEADER,
+  EXCLUDE_VIDEO_MODELS_HEADER,
   GATEWAY_CONTROL_HEADER,
   GATEWAY_INTERNAL_KEY_HEADER,
   END_USER_HEADER,
   ANTSEED_REQUIRE_TEE_HEADER,
+  ANTSEED_SPENDING_AUTH_HEADER,
   // Proxy-internal hooks for the local verifier; a key holder must not choose them.
   'x-antseed-request-id',
   'x-antseed-capture-response-auth-preimages',
@@ -1641,20 +1810,40 @@ function normalizeSource(value: string): string {
   return value.trim().toLowerCase().replace(/[^a-z0-9.]+/g, '-').replace(/^-+|-+$/g, '').slice(0, 64)
 }
 
-/** A `/v1/models` listing without the models the policy does not allow (matched by id or alias). */
-function filterModelList(body: Buffer, policy: RoutingPolicy): Buffer {
-  let listing: { data?: unknown }
+function modelEntryAllowed(
+  entry: { id?: unknown; aliases?: unknown; type?: unknown } | null | undefined,
+  policy: RoutingPolicy | null,
+  hideVideoModels = false,
+): boolean {
+  if (hideVideoModels && entry?.type === 'video') return false
+  if (!policy) return true
+  const names = [entry?.id, ...(Array.isArray(entry?.aliases) ? entry.aliases : [])]
+  return names.some((name) => typeof name === 'string' && policyAllowsModel(policy, name))
+}
+
+/**
+ * A `/v1/models` listing without the models the policy or `$0` video budget
+ * restriction does not allow, or for `/v1/models/<id>` a 404 when not allowed.
+ */
+function filterModelAnswer(body: Buffer, policy: RoutingPolicy | null, hideVideoModels = false): { status: number; body: Buffer } {
+  let answer: { data?: unknown; id?: unknown; aliases?: unknown; type?: unknown }
   try {
-    listing = JSON.parse(body.toString('utf8')) as { data?: unknown }
+    answer = JSON.parse(body.toString('utf8')) as typeof answer
   } catch {
-    return body
+    return { status: 200, body }
   }
-  if (!listing || !Array.isArray(listing.data)) return body
-  listing.data = listing.data.filter((entry: { id?: unknown; aliases?: unknown }) => {
-    const names = [entry?.id, ...(Array.isArray(entry?.aliases) ? entry.aliases : [])]
-    return names.some((name) => typeof name === 'string' && policyAllowsModel(policy, name))
-  })
-  return Buffer.from(JSON.stringify(listing), 'utf8')
+  if (answer && Array.isArray(answer.data)) {
+    answer.data = answer.data.filter((entry: { id?: unknown; aliases?: unknown; type?: unknown }) => modelEntryAllowed(entry, policy, hideVideoModels))
+    return { status: 200, body: Buffer.from(JSON.stringify(answer), 'utf8') }
+  }
+  if (answer && typeof answer.id === 'string' && !modelEntryAllowed(answer, policy, hideVideoModels)) {
+    // The same answer the buyer gives for a model it does not know, so the key learns nothing about it.
+    return {
+      status: 404,
+      body: Buffer.from(JSON.stringify({ error: { message: `Model "${answer.id}" was not found on the network.`, type: 'invalid_request_error', code: 'model_not_found' } }), 'utf8'),
+    }
+  }
+  return { status: 200, body }
 }
 
 function canonicalizeRoute(method: string, path: string): CanonicalRoute | null {
@@ -1669,5 +1858,16 @@ function canonicalizeRoute(method: string, path: string): CanonicalRoute | null 
   const route = ALLOWED_ROUTES.find((allowed) =>
     allowed.method === method && candidates.has(allowed.prefix),
   )
-  return route ? { path: `${route.prefix}${query}`, prefix: route.prefix, paid: route.paid, local: route.local ?? false } : null
+  if (route) return { path: `${route.prefix}${query}`, prefix: route.prefix, paid: route.paid, local: route.local ?? false }
+
+  if (method === 'GET') {
+    for (const candidate of candidates) {
+      if (!candidate.startsWith(MODEL_DETAIL_PREFIX) || candidate.length === MODEL_DETAIL_PREFIX.length) continue
+      // The id as the client sent it (ids are percent-encoded ASCII, so lowercasing kept its length); the buyer decodes and matches it.
+      const rawPathname = queryIndex === -1 ? path : path.slice(0, queryIndex)
+      const id = rawPathname.slice(rawPathname.length - (candidate.length - MODEL_DETAIL_PREFIX.length))
+      return { path: `${MODEL_DETAIL_PREFIX}${id}${query}`, prefix: MODELS_PATH, paid: false, local: false }
+    }
+  }
+  return null
 }

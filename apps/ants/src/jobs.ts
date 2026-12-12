@@ -1,9 +1,9 @@
 import { randomUUID } from 'node:crypto';
-import { mkdirSync, readFileSync, renameSync, writeFileSync } from 'node:fs';
-import { dirname } from 'node:path';
+import { readFileSync } from 'node:fs';
 import type { JobView, JobStep } from './api-types.js';
 import type { StepReporter } from './service/steps.js';
 import { poolRevertMessage } from './pool-errors.js';
+import { writePrivateJsonSync } from './private-state.js';
 
 const JOB_RETENTION_MS = 30 * 24 * 60 * 60 * 1000;
 
@@ -46,10 +46,7 @@ export class JobRunner {
 
   private persist(): void {
     if (!this.options.journalPath) return;
-    mkdirSync(dirname(this.options.journalPath), { recursive: true, mode: 0o700 });
-    const temporary = `${this.options.journalPath}.${randomUUID()}.tmp`;
-    writeFileSync(temporary, JSON.stringify([...this.jobs.values()]), { mode: 0o600 });
-    renameSync(temporary, this.options.journalPath);
+    writePrivateJsonSync(this.options.journalPath, [...this.jobs.values()]);
   }
 
   /** All jobs, or only those started for `owner` (case-insensitive address match). */
@@ -63,6 +60,12 @@ export class JobRunner {
   get(id: string): JobView | undefined {
     this.prune();
     return this.jobs.get(id);
+  }
+
+  /** The running job, if it belongs to `owner` (case-insensitive address match). */
+  runningFor(owner: string): JobView | undefined {
+    const job = this.active ? this.jobs.get(this.active) : undefined;
+    return job?.status === 'running' && job.owner?.toLowerCase() === owner.toLowerCase() ? job : undefined;
   }
 
   get busy(): boolean {
@@ -121,6 +124,23 @@ export class JobRunner {
       }
     })();
     return job;
+  }
+
+  /**
+   * Record a transaction the wallet sent after its request was cancelled. The job already failed and
+   * ran no later step; this keeps the confirmed transaction in Activity so it is not retried blindly.
+   */
+  recordLate(id: string, label: string, hash: string): void {
+    const job = this.jobs.get(id);
+    if (!job || job.steps.some(step => step.hash === hash)) return;
+    job.steps.push({ at: Date.now(), label, hash });
+    if (job.status === 'failed') job.error = 'You cancelled this wallet request, but your wallet sent it anyway and it confirmed on-chain. Later steps of this action were not run. Check your positions before retrying.';
+    try {
+      this.persist();
+    } catch {
+      // The confirmation is still shown for this session; only the saved copy is missing.
+      job.error = `${job.error ?? 'Your wallet sent this transaction after you cancelled.'} Activity could not be saved, so it is not kept after a restart.`;
+    }
   }
 
   private prune(): void {

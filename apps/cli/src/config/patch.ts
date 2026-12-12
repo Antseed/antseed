@@ -5,6 +5,7 @@ import { dirname } from 'node:path'
 import { withFileLock } from '@antseed/node'
 import { ConsoleError } from '../console-error.js'
 import { configFromObject, resolveConfigPath } from './loader.js'
+import type { AntseedConfig } from './types.js'
 
 /**
  * The one way Antseed edits a config file in place: the gateway console's
@@ -34,14 +35,14 @@ async function configTarget(path: string): Promise<string> {
  * payments page) by a lock file next to the config, and a symlinked config
  * is written through to its target.
  */
-export async function patchConfigFile(configPath: string, mutate: (config: JsonObject) => void, options: { backup?: boolean } = {}): Promise<void> {
+export async function patchConfigFile<T = void>(configPath: string, mutate: (config: JsonObject) => T, options: { backup?: boolean } = {}): Promise<T> {
   const target = await configTarget(resolveConfigPath(configPath))
   // The lock file lives next to the config, so a new config directory is made first.
   await mkdir(dirname(target), { recursive: true })
-  await withFileLock(target, () => patchConfigTarget(target, mutate, options.backup === true))
+  return withFileLock(target, () => patchConfigTarget(target, mutate, options.backup === true))
 }
 
-async function patchConfigTarget(path: string, mutate: (config: JsonObject) => void, backup: boolean): Promise<void> {
+async function patchConfigTarget<T>(path: string, mutate: (config: JsonObject) => T, backup: boolean): Promise<T> {
   let raw: string | null = null
   try {
     raw = await readFile(path, 'utf8')
@@ -61,12 +62,13 @@ async function patchConfigTarget(path: string, mutate: (config: JsonObject) => v
     }
     config = parsed as JsonObject
   }
-  mutate(config)
+  const result = mutate(config)
   const mode = raw === null ? 0o600 : (await stat(path)).mode & 0o777
   // The backup is the exact file this edit replaces, written only once the edit is accepted.
   // Both are replaced through a fresh file, so each always gets the config's current mode.
   if (backup && raw !== null) await replaceFile(`${path}.bak`, raw, mode)
   await replaceFile(path, `${JSON.stringify(config, null, 2)}\n`, mode)
+  return result
 }
 
 async function replaceFile(path: string, contents: string, mode: number): Promise<void> {
@@ -114,23 +116,42 @@ export async function configWritable(configPath: string): Promise<{ writable: bo
 /**
  * `patchConfigFile` for edits a person makes: refused (409 `config_read_only`)
  * when the file cannot be written, the previous file kept as `config.json.bak`,
- * and the result validated exactly as the node loads it (400 with the reason).
+ * and the result validated exactly as the node loads it (400 with the reason), then by `check` when given.
  * A file that is already invalid is refused (409 `config_invalid`).
  */
-export async function patchValidatedConfig(configPath: string, mutate: (raw: JsonObject) => void): Promise<void> {
+export async function patchValidatedConfig<T = void>(configPath: string, mutate: (raw: JsonObject) => T, check?: ConfigEditCheck<T>): Promise<T> {
   const access = await configWritable(configPath)
   if (!access.writable) throw new ConsoleError(409, 'config_read_only', access.reason!)
-  await patchConfigFile(configPath, (raw) => {
+  return patchConfigFile(configPath, validatedEdit(mutate, check), { backup: true })
+}
+
+/**
+ * An edit of a raw config, as both the config file and the dashboard's overrides save one: refused (409
+ * `config_invalid`) on a config the loader can't read, applied, then validated exactly as the node loads it (400 with
+ * the reason) and by `check` on the configs read before and after.
+ */
+export function validatedEdit<T>(mutate: (raw: JsonObject) => T, check?: ConfigEditCheck<T>): (raw: JsonObject) => T {
+  return (raw) => {
+    let before: AntseedConfig
     try {
-      configFromObject(structuredClone(raw))
+      before = configFromObject(structuredClone(raw))
     } catch (error) {
       throw new ConsoleError(409, 'config_invalid', `The config file is not valid (${(error as Error).message}); fix it before changing settings here`)
     }
-    mutate(raw)
+    const result = mutate(raw)
+    let after: AntseedConfig
     try {
-      configFromObject(structuredClone(raw))
+      after = configFromObject(structuredClone(raw))
     } catch (error) {
       throw new ConsoleError(400, 'invalid_request', (error as Error).message.replace(/^Invalid config:\s*(- )?/i, '').replace(/\n- /g, '; '))
     }
-  }, { backup: true })
+    check?.(before, after, result)
+    return result
+  }
 }
+
+/**
+ * A check on a whole config edit, given the config as the loader reads it before and after and what the edit returned;
+ * it refuses by throwing.
+ */
+export type ConfigEditCheck<T = void> = (before: AntseedConfig, after: AntseedConfig, result: T) => void

@@ -186,10 +186,21 @@ export function StatementsPanel({ workspaceId }: { workspaceId: string }) {
 
 /** Why a statement shows no settlements (`settlements: null`). */
 const UNLISTED_SETTLEMENTS = 'Settlements not available: the chain explorer has not listed this month\'s payments yet. They appear here once it has; each one can also be looked up by the workspace wallet on the network.'
+/** Why a draft shows no settlements yet: the explorer is still listing them (`settlementsPending`). */
+const LOADING_SETTLEMENTS = 'Loading this month\'s settlements from the chain explorer; they appear here in a moment.'
+
+/** Whether part of the statement is still being read (`settlementsPending`, `fundingPending`): it is shown, never saved. */
+function loading(statement: PurchaseStatement | undefined): boolean {
+  return Boolean(statement?.settlementsPending || statement?.fundingPending)
+}
+
+function unlistedSettlements(statement: PurchaseStatement): string {
+  return statement.settlementsPending ? LOADING_SETTLEMENTS : UNLISTED_SETTLEMENTS
+}
 
 /** "3 · 120.00 USDC": a provider's settlements this month, or why there are none to show. */
-function paidLabel(supplier: StatementSupplier): string {
-  if (supplier.settlements === null) return 'Not available'
+function paidLabel(supplier: StatementSupplier, statement: PurchaseStatement): string {
+  if (supplier.settlements === null) return statement.settlementsPending ? 'Loading…' : 'Not available'
   if (supplier.settlements.length === 0) return '—'
   const paid = supplier.settlements.reduce((sum, settlement) => sum + Number(settlement.amount), 0)
   return `${supplier.settlements.length} · ${usdc(paid.toFixed(6))} USDC`
@@ -212,7 +223,7 @@ function SupplierSummary({ statement, network }: { statement: PurchaseStatement;
                   <span><Mono>{supplier.peerId ? shortId(supplier.peerId, 8, 6) : '—'}</Mono>{supplier.verificationLinks.map((link) => ` · ${link.label}`).join('')}</span>
                 </td>
                 <td>{supplier.lines.length ? formatNumber(supplierUsage(supplier).requests) : '—'}</td>
-                <td>{paidLabel(supplier)}</td>
+                <td>{paidLabel(supplier, statement)}</td>
                 <td>{usdc(supplier.total)}</td>
               </tr>
             ))}
@@ -223,7 +234,7 @@ function SupplierSummary({ statement, network }: { statement: PurchaseStatement;
         Settlements are payments on {network} from the workspace's credits
         {statement.sharedWallet ? `, from a wallet shared with ${statement.sharedWallet} other workspace${statement.sharedWallet === 1 ? '' : 's'}, so they also pay for their purchases` : ''}.
         {' '}With model details on, each provider's models and settlement transactions are listed; the CSV export lists every settlement.
-        {statement.suppliers.some((supplier) => supplier.settlements === null) && ` ${UNLISTED_SETTLEMENTS}`}
+        {statement.suppliers.some((supplier) => supplier.settlements === null) && ` ${unlistedSettlements(statement)}`}
       </p>
     </>
   )
@@ -275,7 +286,7 @@ function Supplier({ supplier, index, statement, network, txLink }: { supplier: S
       )}
       <div className="gc-statement__proof">
         {supplier.settlements === null
-          ? <span className="gc-muted">{UNLISTED_SETTLEMENTS}</span>
+          ? <span className="gc-muted">{unlistedSettlements(statement)}</span>
           : settlements.length === 0
             ? <span className="gc-muted">No settlement on {network} this month: what was bought is settled with the provider's next settlement.</span>
             : (
@@ -304,7 +315,12 @@ function Supplier({ supplier, index, statement, network, txLink }: { supplier: S
  */
 export function StatementPage({ period }: { period: string }) {
   const { workspace } = useConsole()
-  const statement = useQuery({ queryKey: qk.statement(workspace.id, period), queryFn: () => api.wallet.statement(workspace.id, period) })
+  const statement = useQuery({
+    queryKey: qk.statement(workspace.id, period),
+    queryFn: () => api.wallet.statement(workspace.id, period),
+    // The gateway answers before the explorer has listed a large month's settlements, or before a deposit check ends; it keeps reading them.
+    refetchInterval: (query) => (loading(query.state.data) ? 3_000 : false),
+  })
   const chain = useChain()
   const status = useStatus()
   const [editing, setEditing] = useState(false)
@@ -386,7 +402,8 @@ export function StatementPage({ period }: { period: string }) {
 
               <h2 className="gc-statement__heading">Purchases by provider</h2>
               {doc.suppliers.length === 0
-                ? <p className="gc-muted">No paid requests this month.</p>
+                // Settlements paying earlier months add their providers here once read.
+                ? <p className="gc-muted">No paid requests this month.{doc.settlementsPending && ` ${LOADING_SETTLEMENTS}`}</p>
                 : details
                   ? doc.suppliers.map((supplier, index) => <Supplier key={supplier.peerId || index} supplier={supplier} index={index} statement={doc} network={network} txLink={txLink} />)
                   : <SupplierSummary statement={doc} network={network} />}
@@ -406,17 +423,17 @@ export function StatementPage({ period }: { period: string }) {
                 </section>
                 <section>
                   <h2 className="gc-statement__label">Money in this month</h2>
-                  {doc.funding.deposits.length === 0
-                    ? <p className="gc-muted">No deposits this month.</p>
-                    : (
-                      <ul className="gc-doc__sources">
-                        {doc.funding.deposits.map((deposit) => (
-                          <li key={deposit.txHash}>
-                            {utcDate(deposit.time)} · {usdc(deposit.amount)} USDC · <a className="gc-link" href={href(depositPath(deposit.txHash))} onClick={linkHandler(depositPath(deposit.txHash))}>{deposit.reference}</a><br />{txLink(deposit.txHash, shortId(deposit.txHash, 10, 8))}
-                          </li>
-                        ))}
-                      </ul>
-                    )}
+                  {doc.fundingPending && <p className="gc-muted">Checking the workspace's latest deposits; any from this month appear here in a moment.</p>}
+                  {!doc.fundingPending && doc.funding.deposits.length === 0 && <p className="gc-muted">No deposits this month.</p>}
+                  {doc.funding.deposits.length > 0 && (
+                    <ul className="gc-doc__sources">
+                      {doc.funding.deposits.map((deposit) => (
+                        <li key={deposit.txHash}>
+                          {utcDate(deposit.time)} · {usdc(deposit.amount)} USDC · <a className="gc-link" href={href(depositPath(deposit.txHash))} onClick={linkHandler(depositPath(deposit.txHash))}>{deposit.reference}</a><br />{txLink(deposit.txHash, shortId(deposit.txHash, 10, 8))}
+                        </li>
+                      ))}
+                    </ul>
+                  )}
                   <dl className="gc-statement__kv">
                     <dt>Deposited</dt><dd>{usdc(doc.funding.total)} USDC</dd>
                     <dt>Relay fees</dt><dd>{usdc(doc.funding.relayFees)} USDC</dd>
@@ -433,9 +450,11 @@ export function StatementPage({ period }: { period: string }) {
             </article>
             <div className="gc-inline gc-inline--wrap gc-no-print">
               <Switch checked={details} onChange={showDetails} label="Model details" />
-              <Button leadingIcon={<Icon.download size={14} />} onClick={() => window.print()}>Print or save as PDF</Button>
-              <Button variant="outline" leadingIcon={<Icon.download size={14} />} onClick={() => downloadCsv(doc, details)}>Download CSV</Button>
+              {/* A saved copy never updates: not while settlements or deposits are being read, or it would look like a month without them. */}
+              <Button leadingIcon={<Icon.download size={14} />} onClick={() => window.print()} disabled={loading(doc)}>Print or save as PDF</Button>
+              <Button variant="outline" leadingIcon={<Icon.download size={14} />} onClick={() => downloadCsv(doc, details)} disabled={loading(doc)}>Download CSV</Button>
               {doc.status === 'open' && <Button variant="outline" onClick={() => setEditing(true)}>Billing details</Button>}
+              {loading(doc) && <span className="gc-muted">The PDF and CSV are ready once the statement has loaded.</span>}
             </div>
           </>
         )}

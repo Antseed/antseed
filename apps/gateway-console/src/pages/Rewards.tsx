@@ -66,7 +66,11 @@ export default function Rewards() {
                     <RewardsClaim rewards={data} chain={info} onDone={() => {
                       toast('Rewards claimed')
                       setClaiming(false)
-                      void queryClient.invalidateQueries({ queryKey: qk.rewards(workspace.id) })
+                      // Cancel a plain read already in flight: it may predate the claim, and fetchQuery would join it.
+                      const queryKey = qk.rewards(workspace.id)
+                      void queryClient.cancelQueries({ queryKey, exact: true })
+                        .then(() => queryClient.fetchQuery({ queryKey, queryFn: () => api.wallet.rewards(workspace.id, true), staleTime: 0 }))
+                        .catch(() => undefined)
                     }} />
                   </Suspense>
                 )}

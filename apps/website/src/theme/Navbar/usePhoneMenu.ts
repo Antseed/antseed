@@ -4,8 +4,9 @@ import {useNavbarMobileSidebar, useNavbarSecondaryMenu} from '@docusaurus/theme-
 import {prefersReducedMotion} from '@site/src/lib/motion';
 import {useDismiss} from './useDismiss';
 
-/** Matches the width where the bar's links come back (the menu button's breakpoint in PhoneMenu.module.css). */
-const WIDE_QUERY = '(min-width: 1080px)';
+/** Matches where the bar's links come back: the exact opposite of the menu button's query in PhoneMenu.module.css, so no fractional
+ *  width between 1079px and 1080px leaves the sheet open without its button. */
+const WIDE_QUERY = 'not all and (max-width: 1079px)';
 /** The sheet's fade out (PhoneMenu.module.css `fadeOut`). */
 const CLOSE_MS = 140;
 /** The sheet's rows never start closer than this to the screen's edge. */

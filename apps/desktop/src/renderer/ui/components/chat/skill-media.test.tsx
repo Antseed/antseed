@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
 import { test } from 'vitest';
-import { isRunningVideoGenerationTool, toolMediaAttachmentBlock } from './ChatBubble';
+import { isRunningVideoGenerationTool } from './ChatBubble';
+import { toolMediaAttachmentBlock } from './chat-shared';
 
 test('show_media results become inline generated video blocks', () => {
   const block = toolMediaAttachmentBlock({

@@ -48,7 +48,7 @@ describe('provider-claude-code plugin', () => {
     });
 
     // The keychain is never read: the token comes from the mocked provider.
-    async function upstreamRequest(model: string): Promise<{ headers: Record<string, string>; body: Record<string, unknown> }> {
+    async function upstreamRequest(model: string, clientHeaders: Record<string, string> = {}): Promise<{ headers: Record<string, string>; body: Record<string, unknown> }> {
       vi.spyOn(ClaudeCodeTokenProvider.prototype, 'getToken').mockResolvedValue('test-access-token');
       vi.spyOn(console, 'warn').mockImplementation(() => undefined);
       const fetchMock = vi.fn().mockImplementation(async () => new Response('{}', { status: 200 }));
@@ -57,7 +57,7 @@ describe('provider-claude-code plugin', () => {
         requestId: 'req-1',
         method: 'POST',
         path: '/v1/messages',
-        headers: { 'content-type': 'application/json' },
+        headers: { 'content-type': 'application/json', ...clientHeaders },
         body: new TextEncoder().encode(JSON.stringify({ model, temperature: 0.7, top_p: 0.9, top_k: 5 })),
       });
       const [, init] = fetchMock.mock.calls[0] as [string, RequestInit];
@@ -71,6 +71,16 @@ describe('provider-claude-code plugin', () => {
       const { headers, body } = await upstreamRequest('claude-haiku-5-5');
       expect(headers['anthropic-version']).toBe('2023-06-01');
       expect(body).toEqual({ model: 'claude-haiku-5-5' });
+    });
+
+    it("sends the buyer's Claude Code user agent upstream, which Anthropic reads the version from", async () => {
+      const { headers } = await upstreamRequest('claude-haiku-4-5', { 'user-agent': 'claude-cli/1.0.0 (external, cli)' });
+      expect(new Headers(headers).get('user-agent')).toBe('claude-cli/1.0.0 (external, cli)');
+    });
+
+    it("drops the user agent of a buyer that is not Claude Code", async () => {
+      const { headers } = await upstreamRequest('claude-haiku-4-5', { 'user-agent': 'Python-urllib/3.12' });
+      expect(new Headers(headers).get('user-agent')).toBeNull();
     });
 
     it('keeps sampling fields for a model that accepts them', async () => {
@@ -137,5 +147,35 @@ describe('provider-claude-code plugin', () => {
     } finally {
       vi.unstubAllGlobals();
     }
+  });
+
+  describe('reasoning efforts from the Models API', () => {
+    afterEach(() => {
+      vi.unstubAllGlobals();
+      vi.restoreAllMocks();
+    });
+
+    it('fills the levels when the host asks, with the relay token and headers, and reads nothing before', async () => {
+      const fetchMock = vi.fn().mockImplementation(async () => new Response(JSON.stringify({
+        data: [{ id: 'claude-x', capabilities: { effort: { supported: true, low: { supported: true }, high: { supported: true }, max: { supported: false } }, thinking: { supported: true } } }],
+        has_more: false,
+      }), { status: 200, headers: { 'content-type': 'application/json' } }));
+      vi.stubGlobal('fetch', fetchMock);
+      const provider = plugin.createProvider({ ANTSEED_ALLOWED_SERVICES: 'claude-x' });
+      expect(fetchMock).not.toHaveBeenCalled();
+      await provider.fillCapabilities!();
+      expect(provider.serviceCapabilities?.['claude-x']).toEqual({ reasoning: true, reasoningEfforts: ['low', 'high'] });
+      const [url, init] = fetchMock.mock.calls[0] as [string, RequestInit];
+      expect(url.startsWith('https://api.anthropic.com/v1/models?')).toBe(true);
+      expect(init.headers).toEqual({ authorization: 'Bearer test-token', 'anthropic-beta': 'oauth-2025-04-20', 'anthropic-version': '2023-06-01' });
+    });
+
+    it('offers no fill when every list is configured', () => {
+      const provider = plugin.createProvider({
+        ANTSEED_ALLOWED_SERVICES: 'claude-x',
+        ANTSEED_SERVICE_CAPABILITIES_JSON: JSON.stringify({ 'claude-x': { reasoningEfforts: ['high'] } }),
+      });
+      expect(provider.fillCapabilities).toBeUndefined();
+    });
   });
 });

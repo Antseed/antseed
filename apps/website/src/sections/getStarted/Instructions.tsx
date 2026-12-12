@@ -1,14 +1,35 @@
-import type {JSX} from 'react';
+import {type JSX, type ReactNode} from 'react';
 import clsx from 'clsx';
 import {Button, Heading} from '../../components';
-import {useShare} from './useShare';
+import {isMobileDevice} from '../../lib/mobileDevice';
+import {useRoutesToGetStarted} from '../../lib/useMobileGetStarted';
+import {ALL_VERSIONS_URL} from '../../lib/useLatestDesktopDownload';
+import {GET_STARTED} from '../../lib/getStarted';
+import {useShare} from '../../lib/useShare';
+import {DownloadButton} from '../../parts/DownloadButton/DownloadButton';
+import {CopyField} from '../../parts/CopyField';
 import styles from './GetStarted.module.css';
 
-type Step = {image: string; alt: string; width: number; height: number; text: string; flush?: boolean; telegram?: boolean};
+/** `action`: the step's one button, if it has one. */
+type Step = {image: string; alt: string; width: number; height: number; text: string; flush?: boolean; action?: ReactNode};
+
+/**
+ * The last step's action. A computer that opened the shared link, in a window of any width, gets the download; anything else (a phone
+ * or tablet, or a computer the device check takes for one, such as a touch-only Linux laptop) a plain link to every installer. It only
+ * mounts in the browser (useStep opens on screen 1), so the device is known on its first render, and it follows the device check as
+ * the primary input changes (a convertible folded into a tablet) by the download button's own routing rule.
+ */
+function InstallAction(): JSX.Element {
+  const installers = useRoutesToGetStarted(true) ?? isMobileDevice();
+  return !installers
+    ? <DownloadButton label="os" className={styles.wide} direct />
+    : <a className={styles.installers} href={ALL_VERSIONS_URL} target="_blank" rel="noopener noreferrer">View desktop installers&nbsp;↗</a>;
+}
 
 const STEPS: readonly Step[] = [
   {
-    image: '/img/get-started/step-botfather.webp', width: 1930, height: 730, telegram: true,
+    image: '/img/get-started/step-botfather.webp', width: 1930, height: 730,
+    action: <Button href="https://t.me/BotFather" variant="ghost" className={styles.wide}>Open Telegram&nbsp;↗</Button>,
     alt: 'Telegram chat with @BotFather showing the /newbot command',
     text: 'In Telegram, message @BotFather, send /newbot, and pick any name.',
   },
@@ -18,7 +39,7 @@ const STEPS: readonly Step[] = [
     text: "You'll get a token back, keep it, you'll paste it into Antseed Desktop after installing.",
   },
   {
-    image: '/img/get-started/step-vpr.webp', width: 684, height: 400, flush: true,
+    image: '/img/get-started/step-vpr.webp', width: 684, height: 400, flush: true, action: <InstallAction />,
     alt: "Antseed Desktop's Telegram Bot settings with the token field",
     text: 'When you get to your computer, install Antseed Desktop and paste the token into it.',
   },
@@ -26,13 +47,14 @@ const STEPS: readonly Step[] = [
 
 /** Screen 2: create the bot now, paste its token into Antseed Desktop later. */
 export function Instructions({onBack}: {onBack: () => void}): JSX.Element {
-  const {share, copied} = useShare('Get started with Antseed', '/get-started/');
+  const {share, copied, manual} = useShare(GET_STARTED);
   return (
     <div className={styles.screen}>
       <header className={styles.bar}>
         <button type="button" className={styles.back} onClick={onBack}><span aria-hidden="true">←&nbsp;</span>Back</button>
         <button type="button" className={styles.share} onClick={share} aria-label="Share this page">{copied ? 'Copied' : 'Share'}</button>
       </header>
+      {manual && <CopyField value={manual} />}
       <Heading as="h1" title="Do this before you leave" className={styles.title} />
       <ol className={styles.steps}>
         {STEPS.map((s, i) => (
@@ -42,7 +64,7 @@ export function Instructions({onBack}: {onBack: () => void}): JSX.Element {
               <span className={styles.number}>{i + 1}</span>
               <p>{s.text}</p>
             </div>
-            {s.telegram && <Button href="https://t.me/BotFather" variant="ghost" className={styles.wide}>Open Telegram&nbsp;↗</Button>}
+            {s.action}
           </li>
         ))}
       </ol>

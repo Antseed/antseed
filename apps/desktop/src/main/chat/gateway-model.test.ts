@@ -1,7 +1,12 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import { mkdtempSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { AuthStorage, createAgentSession, ModelRegistry, SessionManager, SettingsManager } from '@mariozechner/pi-coding-agent';
 
-import { makeGatewayModel } from './gateway-model.js';
+import { chatCompaction, chatTokenLimits, GATEWAY_PROVIDER_ID, makeGatewayModel, setChatModel } from './gateway-model.js';
+import { registerGatewayProvider } from './gateway-provider.js';
 import type { AnthropicGatewayModel } from './anthropic-thinking.js';
 import { recommendAppModels, resolveEntryProtocol, toChatModel, toChatModels } from '../gateway/catalog.js';
 
@@ -73,6 +78,62 @@ test('Antseed entries carry name, type, vision and context window', () => {
   assert.equal(model.label, 'Qwen VL');
   assert.equal(model.supportsImages, true);
   assert.equal(model.contextWindow, 131072);
+});
+
+test('a chat reply may be as long as the seller announces, up to 32,000 tokens and half the context window, and 16,384 when none announces', () => {
+  // As the chat run builds it: the listing's context window and output limit.
+  const maxTokens = (entry: Parameters<typeof toChatModel>[0], serviceId = entry.id): number => {
+    const model = toChatModel(entry);
+    return makeGatewayModel({
+      modelId: serviceId,
+      endpoint: ENDPOINT,
+      protocol: 'openai-chat-completions',
+      supportsImages: false,
+      ...chatTokenLimits(model, serviceId),
+    }).maxTokens;
+  };
+  const [roomy, tight, quiet] = ['a', 'b', 'c'].map((digit) => digit.repeat(40));
+  const announcing = [
+    { peerId: `0x${roomy!.toUpperCase()}`, capabilities: { maxOutputTokens: 65_536 } },
+    { peerId: tight!, capabilities: { maxOutputTokens: 20_000 } },
+  ];
+  // Auto: the lowest limit any of the model's sellers announces, so whichever one answers accepts it.
+  assert.equal(maxTokens({ id: 'qwen3-coder', max_output_tokens: 20_000, peers: announcing }), 20_000);
+  // A seller that announces none counts as 16,384.
+  const mixed = { id: 'qwen3-coder', peers: [...announcing, { peerId: quiet! }] };
+  assert.equal(maxTokens(mixed), 16_384);
+  // Pinned: that seller's own limit, capped at 32,000; a seller that announces none gets 16,384.
+  assert.equal(maxTokens(mixed, `${roomy!}@qwen3-coder`), 32_000);
+  assert.equal(maxTokens(mixed, `${tight!}@qwen3-coder`), 20_000);
+  assert.equal(maxTokens(mixed, `${quiet!}@qwen3-coder`), 16_384);
+  // Above the ceiling: capped.
+  assert.equal(maxTokens({ id: 'big', max_output_tokens: 128_000, peers: [{ peerId: 'dd', capabilities: { maxOutputTokens: 128_000 } }] }), 32_000);
+  // A low limit is what Auto asks for, so the seller that announced it accepts the request too.
+  assert.equal(maxTokens({ id: 'small', max_output_tokens: 4_096, peers: [{ peerId: 'ee', capabilities: { maxOutputTokens: 4_096 } }, { peerId: 'ff', capabilities: { maxOutputTokens: 16_384 } }] }), 4_096);
+  assert.equal(maxTokens({ id: 'small-and-quiet', peers: [{ peerId: 'hh', capabilities: { maxOutputTokens: 4_096 } }, { peerId: 'ii' }] }), 4_096);
+  // None announced: the fallback, for a plain OpenAI-compatible gateway too.
+  assert.equal(maxTokens({ id: 'quiet', peers: [{ peerId: 'gg' }] }), 16_384);
+  assert.equal(maxTokens({ id: 'gpt-x' }), 16_384);
+  assert.deepEqual(chatTokenLimits(null, 'unlisted'), { maxTokens: 16_384 });
+  // Auto with one seller announcing 12,000 and one announcing none: the lower of the two.
+  assert.equal(maxTokens({ id: 'twelve-and-quiet', peers: [{ peerId: 'll', capabilities: { maxOutputTokens: 12_000 } }, { peerId: 'mm' }] }), 12_000);
+  assert.equal(makeGatewayModel({ modelId: 'm', endpoint: ENDPOINT, protocol: 'anthropic-messages', supportsImages: false }).maxTokens, 16_384);
+  // At most half the context window, so the prompt keeps the other half: a small model announcing its whole window.
+  assert.equal(maxTokens({ id: 'small-window', context_length: 32_768, max_output_tokens: 32_000, peers: [{ peerId: 'jj', capabilities: { maxOutputTokens: 32_000 } }] }), 16_384);
+  assert.equal(maxTokens({ id: 'tiny-window', context_length: 8_192, peers: [{ peerId: 'kk' }] }), 4_096);
+  // The window is the sellers' own: pinned, that seller's; in Auto, the smallest any seller announces.
+  const [wide, narrow] = ['d', 'e'].map((digit) => digit.repeat(40));
+  const windows = { id: 'windows', peers: [
+    { peerId: wide!, capabilities: { contextWindow: 65_536, maxOutputTokens: 32_000 } },
+    { peerId: narrow!, capabilities: { contextWindow: 16_384, maxOutputTokens: 32_000 } },
+  ] };
+  assert.equal(maxTokens(windows, `${wide!}@windows`), 32_000);
+  assert.equal(maxTokens(windows, `${narrow!}@windows`), 8_192);
+  assert.equal(maxTokens(windows), 8_192);
+  // A seller that announces its whole window as its output limit, beside one that announces no window.
+  const whole = { id: 'whole', peers: [{ peerId: wide!, capabilities: { contextWindow: 32_000, maxOutputTokens: 32_000 } }, { peerId: narrow! }] };
+  assert.equal(maxTokens(whole, `${wide!}@whole`), 16_000);
+  assert.equal(maxTokens(whole), 16_000);
 });
 
 test('vision needs every peer to accept images unless the gateway guarantees it', () => {
@@ -261,4 +322,46 @@ test('an Auto chat asks the gateway to prefer its expected seller; a chat withou
   assert.equal(preferring.headers?.['x-antseed-prefer-peer'], 'ab12');
   const plain = makeGatewayModel({ modelId: 'm', endpoint: ENDPOINT, protocol: 'openai-chat-completions', supportsImages: false, preferredPeerId: null });
   assert.equal(plain.headers?.['x-antseed-prefer-peer'], undefined);
+});
+
+test('a chat session compacts early enough for a full reply, after its model is set', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'chat-compaction-'));
+  try {
+    // A seller announcing 32,000 output tokens on a 131,072 window: pi must compact at 131,072 - 32,000, not - 16,384.
+    const model = makeGatewayModel({ modelId: 'm', endpoint: ENDPOINT, protocol: 'openai-chat-completions', supportsImages: false, contextWindow: 131_072, maxTokens: 32_000 });
+    // As the chat builds its session.
+    const session = async () => {
+      const authStorage = AuthStorage.inMemory();
+      authStorage.setRuntimeApiKey(GATEWAY_PROVIDER_ID, ENDPOINT.apiKey);
+      const modelRegistry = ModelRegistry.inMemory(authStorage);
+      registerGatewayProvider(modelRegistry, model.api);
+      const settingsManager = SettingsManager.inMemory();
+      return (await createAgentSession({ cwd: dir, agentDir: dir, sessionManager: SessionManager.inMemory(), settingsManager, authStorage, modelRegistry, model })).session;
+    };
+    const chat = await session();
+    await setChatModel(chat, model);
+    assert.deepEqual(chat.settingsManager.getCompactionSettings(), { enabled: true, reserveTokens: 32_000, keepRecentTokens: 20_000 });
+    // Why the order matters: pi's setModel saves, and a save drops settings applied before it.
+    const early = await session();
+    early.settingsManager.applyOverrides({ compaction: { reserveTokens: 32_000 } });
+    await early.setModel(model);
+    assert.equal(early.settingsManager.getCompactionSettings().reserveTokens, 16_384);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('after compaction, the kept history leaves room for the summary, the next message and a full reply', () => {
+  const PI_DEFAULTS = { reserveTokens: 16_384, keepRecentTokens: 20_000 };
+  // A medium window and a reply of half of it: the prompt gets 19,000, so pi's 20,000 of kept history alone would not fit.
+  const medium = chatCompaction({ contextWindow: 38_000, maxTokens: 19_000 }, PI_DEFAULTS);
+  assert.deepEqual(medium, { reserveTokens: 19_000, keepRecentTokens: 9_500 });
+  assert.ok(medium.keepRecentTokens * 2 <= 38_000 - 19_000);
+  // A large window keeps pi's own settings; a reply above pi's reserve raises it.
+  assert.deepEqual(chatCompaction({ contextWindow: 280_000, maxTokens: 16_384 }, PI_DEFAULTS), PI_DEFAULTS);
+  assert.deepEqual(chatCompaction({ contextWindow: 200_000, maxTokens: 32_000 }, PI_DEFAULTS), { reserveTokens: 32_000, keepRecentTokens: 20_000 });
+  // A small window: the reserve is at most half of it, so the prompt keeps the other half and compaction keeps history,
+  // rather than summarising everything after every run.
+  assert.deepEqual(chatCompaction({ contextWindow: 16_384, maxTokens: 8_192 }, PI_DEFAULTS), { reserveTokens: 8_192, keepRecentTokens: 4_096 });
+  assert.deepEqual(chatCompaction({ contextWindow: 8_192, maxTokens: 4_096 }, PI_DEFAULTS), { reserveTokens: 4_096, keepRecentTokens: 2_048 });
 });

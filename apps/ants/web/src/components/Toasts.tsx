@@ -1,7 +1,7 @@
 import { useJobs } from '../jobs';
 import { TxLink } from './Activity';
 import { CloseIcon, StatusIcon } from './icons';
-import { IconButton } from './ui';
+import { Button, IconButton } from './ui';
 
 /** Bottom-right stack of transaction notifications (confirmed steps, completion, failures). */
 export function Toasts() {
@@ -17,6 +17,7 @@ export function Toasts() {
             {toast.body ? <div className="toast-text">{toast.body}</div> : null}
             {toast.hash ? <TxLink hash={toast.hash} /> : null}
             {toast.link ? <a className="toast-link" href={toast.link.href}>{toast.link.label} →</a> : null}
+            {toast.action ? <Button variant="outline" size="sm" className="toast-action" onClick={toast.action.onClick}>{toast.action.label}</Button> : null}
           </div>
           <IconButton label="Dismiss" className="toast-close" onClick={() => dismissToast(toast.id)}>
             <CloseIcon />

@@ -1,10 +1,10 @@
 {
   "name": "@antseed/cli",
-  "version": "0.1.256",
+  "version": "0.1.279",
   "description": "Antseed Network CLI and Web Dashboard",
   "type": "module",
   "antseedVerifier": {
-    "compat": 4
+    "compat": 5
   },
   "files": [
     "dist"
@@ -25,7 +25,7 @@
     "start:connect": "node dist/cli/index.js connect",
     "typecheck": "tsc --noEmit",
     "test:verifier-anvil": "npm run build && ANTSEED_RUN_VERIFIER_ANVIL_E2E=1 node --test dist/verifier/audit-anvil.e2e.test.js",
-    "test": "npm run build && node --test --test-concurrency=4 dist/config/*.test.js dist/cli/*.test.js dist/cli/commands/*.test.js dist/cli/commands/**/*.test.js dist/verifier/*.test.js dist/proxy/*.test.js dist/plugins/*.test.js dist/system-proxy/*.test.js dist/gateway/*.test.js dist/gateway/*/*.test.js dist/gateway/*/*/*.test.js dist/routing-policy/*.test.js dist/buyer-identities/*.test.js dist/seller-monitor/*.test.js dist/discovery/*.test.js dist/update/*.test.js dist/telemetry/*.test.js"
+    "test": "npm run build && node --test --test-concurrency=4 dist/config/*.test.js dist/cli/*.test.js dist/cli/commands/*.test.js dist/cli/commands/**/*.test.js dist/verifier/*.test.js dist/verifier/*/*.test.js dist/verifier/*/*/*.test.js dist/proxy/*.test.js dist/plugins/*.test.js dist/system-proxy/*.test.js dist/gateway/*.test.js dist/gateway/*/*.test.js dist/gateway/*/*/*.test.js dist/routing-policy/*.test.js dist/buyer-identities/*.test.js dist/seller-monitor/*.test.js dist/discovery/*.test.js dist/update/*.test.js dist/telemetry/*.test.js"
   },
   "dependencies": {
     "@ai-sdk/openai-compatible": "^3",
@@ -54,6 +54,7 @@
     "ethers": "~6.16.0",
     "geoip-country": "^5",
     "jose": "^6.0.0",
+    "nodemailer": "10.5.0",
     "open": "^11.0.0",
     "ora": "^9.3.0",
     "qrcode": "^1.5.4",
@@ -65,6 +66,7 @@
     "@types/better-sqlite3": "^7.6.13",
     "@types/geoip-country": "^5",
     "@types/node": "^20.11.0",
+    "@types/nodemailer": "^8.0.2",
     "tsx": "^4.7.0",
     "typescript": "catalog:"
   }

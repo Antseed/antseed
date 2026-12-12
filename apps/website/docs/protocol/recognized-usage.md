@@ -93,7 +93,9 @@ The emissions gate uses weekly epochs, an initial emission of 5 million ANTS per
 - **20% usage rewards**, with dynamic buyer and seller/operator shares.
 - **15% team**.
 - **15% emissions reserve**.
-- **10% verification**.
+- **4% verification**.
+- **4% builders**.
+- **2% referrals**.
 
 These are not a promise that every bucket is fully paid to users. Reward
 eligibility, pool power, and utilization determine the allocation. Unallocated

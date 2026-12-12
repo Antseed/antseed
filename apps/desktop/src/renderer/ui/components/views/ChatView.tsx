@@ -24,6 +24,7 @@ import { ChatBubble } from '../chat/ChatBubble';
 import { isImageRequestPhase } from '../chat/chat-shared';
 import { hasSearchPhraseMatch, isToolResultOnlyMessage } from '../chat/chat-utils.js';
 import { WalkingAnt } from '../chat/WalkingAnt';
+import { SLOW_MESSAGE, SLOW_SHORT_MESSAGE, formatThinkingStatus, useProviderSlow } from '../chat/thinking-status';
 import { ImageGenerationPlaceholder } from '../chat/ImageGenerationPlaceholder';
 import { ToolApprovalCard } from '../chat/ToolApprovalCard';
 import { FundingStatusNotice } from './FundingStatusNotice';
@@ -156,8 +157,15 @@ function formatVoiceElapsed(ms: number): string {
   return `${minutes}:${String(seconds).padStart(2, '0')}`;
 }
 
+/** What the message is about, shown as a chip in the composer and sent ahead of the text. */
+export type ChatContext = { label: string; text: string; thumbnail?: string | null };
+
 type ChatViewProps = {
+  context?: ChatContext | null;
+  onClearContext?: () => void;
   onSelectView?: (view: import('../../types').ViewName) => void;
+  embedded?: boolean;
+  emptyHint?: string;
 };
 
 type PendingDraft = {
@@ -216,7 +224,7 @@ const chatViewCache: ChatViewCache = {
   hasNewActivityWhileScrolledUp: false,
 };
 
-export function ChatView({ onSelectView }: ChatViewProps) {
+export function ChatView({ onSelectView, embedded = false, emptyHint, context = null, onClearContext }: ChatViewProps) {
   const privateMode = usePrivateMode();
   const progress = useHomeProgress();
   // Counts the user's switches, so a dismissed privacy note can flash back.
@@ -256,6 +264,8 @@ export function ChatView({ onSelectView }: ChatViewProps) {
     chatStreamingMessage: state.chatStreamingMessage,
     chatThinkingPhase: state.chatThinkingPhase,
     chatThinkingStartedAt: state.chatThinkingStartedAt,
+    chatProviderWaitStartedAt: state.chatProviderWaitStartedAt,
+    chatReplyCompletionVersion: state.chatReplyCompletionVersion,
     chatToolApprovalRequests: state.chatToolApprovalRequests,
     chatWorkspaceDefaultPath: state.chatWorkspaceDefaultPath,
     chatWorkspaceLocked: state.chatWorkspaceLocked,
@@ -417,6 +427,7 @@ export function ChatView({ onSelectView }: ChatViewProps) {
   }, [closeMessageSearch, selectNextSearchResult, selectPreviousSearchResult]);
 
   useEffect(() => {
+    if (embedded) return undefined;
     const handleKeyDown = (event: globalThis.KeyboardEvent) => {
       if ((event.metaKey || event.ctrlKey) && event.key.toLowerCase() === 'f') {
         event.preventDefault();
@@ -430,7 +441,7 @@ export function ChatView({ onSelectView }: ChatViewProps) {
     };
     window.addEventListener('keydown', handleKeyDown);
     return () => window.removeEventListener('keydown', handleKeyDown);
-  }, [closeMessageSearch, messageSearchOpen, openMessageSearch]);
+  }, [closeMessageSearch, embedded, messageSearchOpen, openMessageSearch]);
 
   // A new note lands below the last message: bring it into view.
   const noteKey = [snap.chatError, snap.chatFundsNotice?.message, attachmentError, voiceError].filter(Boolean).join('|');
@@ -622,8 +633,11 @@ export function ChatView({ onSelectView }: ChatViewProps) {
   }, []);
 
   const handleSend = useCallback(() => {
-    const text = inputValue.trim();
-    if (!text && attachedFiles.length === 0) return;
+    const typed = inputValue.trim();
+    if (!typed && attachedFiles.length === 0) return;
+    // The selection travels with every message while its chip is shown.
+    // Once only, even when the typed text already starts with the selection (pasted from an earlier message).
+    const text = context && !imageMode && !typed.startsWith(context.text) ? `${context.text}\n${typed}` : typed;
     // A send during a privacy switch is held until the switch lands.
     if (noModelAvailable) return;
     // If the current turn is still streaming, park the draft as a pending
@@ -654,7 +668,7 @@ export function ChatView({ onSelectView }: ChatViewProps) {
       actions.sendMessage(text, filesToSend, options);
     }
     scrollChatToBottom('smooth');
-  }, [inputValue, attachedFiles, actions, snap.chatInputDisabled, snap.chatActiveConversation, resetComposer, noModelAvailable, imageMode, privateMode]);
+  }, [inputValue, attachedFiles, actions, snap.chatInputDisabled, snap.chatActiveConversation, resetComposer, noModelAvailable, imageMode, privateMode, context]);
 
   const handleRemovePending = useCallback((id: string) => {
     setPendingQueue((prev) => prev.filter((item) => item.id !== id));
@@ -929,24 +943,53 @@ export function ChatView({ onSelectView }: ChatViewProps) {
     activeConversationIsSending
   );
   const imageRequestInProgress = showThinkingIndicator && isImageRequestPhase(snap.chatThinkingPhase);
+  const obscuredByComposer = Boolean(attachmentWarning) || modelMenuOpen || sellerMenuOpen;
+  const boxAntHidden = Boolean(activeToolApprovalRequest) || obscuredByComposer;
+  // Studio has no walking ant, so its box ant announces the request's status:
+  // a real step, or the slow-provider note. A fresh step comes first, since
+  // the request is still on the buyer's side (paying) and the provider not yet
+  // to blame. An image request's placeholder already says what it is doing.
+  const usesBoxAntStatus = embedded && !imageRequestInProgress;
+  const studioPhase = usesBoxAntStatus ? snap.chatThinkingPhase : null;
+  const providerSlow = useProviderSlow(usesBoxAntStatus ? snap.chatProviderWaitStartedAt : null);
+  const showsSlowNote = providerSlow && studioPhase === null;
+  const antStatus = formatThinkingStatus(showsSlowNote, studioPhase);
+  // On screen, that status is one line just above the box, beside the ant and
+  // outside the messages, so it never covers them and stays in view while the
+  // user reads back. While the draft's warning or a menu covers the ant, the
+  // line still says the work goes on. An approval card already says what the
+  // agent waits on, so it gets no line.
+  const showStatusLine = usesBoxAntStatus && showThinkingIndicator && !activeToolApprovalRequest;
+  const statusLine = showStatusLine
+    ? antStatus ?? (obscuredByComposer ? formatThinkingStatus(false, 'Thinking') : null)
+    : null;
   const chatComposerDisabled = noModelAvailable;
   const chatSendDisabled = chatComposerDisabled
     || (imageMode ? snap.chatSendDisabled || inputValue.trim().length === 0 : snap.chatSendDisabled && attachedFiles.length === 0);
 
-  const workspacePath = snap.chatWorkspacePath || snap.chatWorkspaceDefaultPath;
+  const studioFolder = useMemo(() => {
+    const open = (snap.chatConversations as Array<{ id?: string; studioProjectId?: string; workspacePath?: string }>)
+      .find((conversation) => conversation.id === snap.chatActiveConversation);
+    return open?.studioProjectId ? open.workspacePath ?? null : null;
+  }, [snap.chatConversations, snap.chatActiveConversation]);
+  const workspacePath = studioFolder ?? (snap.chatWorkspacePath || snap.chatWorkspaceDefaultPath);
   const workspaceLabel = getPathEnding(workspacePath);
+  const Root = embedded ? 'div' : 'section';
 
   // Compute widths for split view
-  const chatStyle = previewOpen
+  const showPreview = previewOpen && !embedded;
+  // The Studio project chat has no room for the browser pane, so its messages offer no Preview button for one.
+  const openPreview = embedded ? undefined : handleOpenPreview;
+  const chatStyle = showPreview
     ? { flex: `0 0 ${(1 - previewFraction) * 100}%`, minWidth: CHAT_MIN_WIDTH }
     : undefined;
-  const previewStyle = previewOpen
+  const previewStyle = showPreview
     ? { flex: `0 0 ${previewFraction * 100}%`, minWidth: PREVIEW_MIN_WIDTH }
     : undefined;
 
   return (
-    <section className={`view view-chat`} role="tabpanel">
-      <div className={styles.pageHeader} data-glide-fade>
+    <Root className={embedded ? styles.chatEmbedded : 'view view-chat'} {...(embedded ? {} : { role: 'tabpanel' })}>
+      {embedded ? null : <div className={styles.pageHeader} data-glide-fade>
         <div className={styles.pageHeaderLeft}>
           {showWelcome ? null : <PrivacyToggle control={privacyControl} size="small" />}
         </div>
@@ -1024,16 +1067,16 @@ export function ChatView({ onSelectView }: ChatViewProps) {
             </>}
             <VprHeaderActions onSelectView={onSelectView} />
           </div>
-      </div>
+      </div>}
 
-      {progress.firstPromptAt !== null && !progress.chatNoteSeen && (
+      {!embedded && progress.firstPromptAt !== null && !progress.chatNoteSeen && (
         <div className={styles.chatHandoff} role="status">
           <span>Your chats live here now. Home keeps your setup, usage and balance.</span>
           <button type="button" className={styles.chatHandoffDismiss} onClick={homeProgress.markChatNoteSeen}>Got it</button>
         </div>
       )}
 
-      {showWelcome && (
+      {showWelcome && !embedded && (
         <button
           className={styles.chatExternalHint}
           onClick={() => onSelectView?.('tools')}
@@ -1045,7 +1088,7 @@ export function ChatView({ onSelectView }: ChatViewProps) {
 
       <div className={styles.chatContainer} ref={containerRef}>
         <div
-          className={`${styles.chatMain}${showWelcome ? ` ${styles.chatMainArt}` : ''}`}
+          className={`${styles.chatMain}${showWelcome && !embedded ? ` ${styles.chatMainArt}` : ''}`}
           style={chatStyle}
           onDragOver={handleFileDragOver}
           onDragLeave={handleFileDragLeave}
@@ -1061,7 +1104,13 @@ export function ChatView({ onSelectView }: ChatViewProps) {
             </div>
           )}
           <div className={styles.chatMessages} ref={scrollRef} data-chat-scroll data-glide-fade>
-            {showWelcome ? (
+            {showWelcome && embedded ? (
+              <div className={styles.chatWelcome}>
+                <div className={styles.chatWelcomeSubtitle}>
+                  {snap.chatModelsError && !snap.chatSelectedModelId ? snap.chatModelsError : emptyHint}
+                </div>
+              </div>
+            ) : showWelcome ? (
               <div className={styles.chatWelcome}>
                 <Logo height={32} />
                 <div className={styles.chatWelcomeSubtitle}>
@@ -1088,10 +1137,11 @@ export function ChatView({ onSelectView }: ChatViewProps) {
                   >
                     <ChatBubble
                       message={msg}
-                      onOpenPreview={handleOpenPreview}
+                      onOpenPreview={openPreview}
                       conversationId={snap.chatActiveConversation || undefined}
                       searchQuery={isSearchMatch ? messageSearchQuery : undefined}
                       searchActive={isActiveSearchMatch}
+                      quietWork={embedded}
                     />
                     {privacyLines.has(key) ? (
                       <PrivacyDivider
@@ -1109,13 +1159,15 @@ export function ChatView({ onSelectView }: ChatViewProps) {
                 key={`streaming:${snap.chatActiveConversation || 'new'}`}
                 message={snap.chatStreamingMessage as ChatMessage}
                 streaming
-                onOpenPreview={handleOpenPreview}
+                onOpenPreview={openPreview}
                 conversationId={snap.chatActiveConversation || undefined}
+                quietWork={embedded}
               />
             ) : null}
             {imageRequestInProgress ? (
               <ImageGenerationPlaceholder editing={snap.chatThinkingPhase === 'Editing image'} />
-            ) : showThinkingIndicator ? (
+            ) : showThinkingIndicator && !embedded ? (
+              // Studio's chat shows the work on the ant above the box instead (thinksUntilDone below).
               <WalkingAnt phaseLabel={snap.chatThinkingPhase} startedAt={snap.chatThinkingStartedAt} />
             ) : null}
             {snap.chatError && <ChatNote>{snap.chatError}</ChatNote>}
@@ -1263,6 +1315,21 @@ export function ChatView({ onSelectView }: ChatViewProps) {
               </div>
             )}
 
+            {statusLine ? (
+              // The ant tells screen readers the whole status, even while covered,
+              // so this line stays silent. It keeps to one line: a narrow pane
+              // shows the slow-provider note's first sentence, and the line's
+              // tooltip always holds the whole status.
+              <p className={styles.chatStatusLine} aria-hidden="true" title={statusLine}>
+                {showsSlowNote ? (
+                  <>
+                    <span className={styles.chatStatusFull}>{SLOW_MESSAGE}</span>
+                    <span className={styles.chatStatusShort}>{SLOW_SHORT_MESSAGE}</span>
+                  </>
+                ) : statusLine}
+              </p>
+            ) : null}
+
             <div className={styles.chatInputRow} data-composer>
               <ChatBoxAnt
                 typing={inputValue.length > 0}
@@ -1270,7 +1337,10 @@ export function ChatView({ onSelectView }: ChatViewProps) {
                 answering={Boolean(snap.chatStreamingMessage)}
                 error={snap.chatError ?? snap.chatFundsNotice?.message ?? null}
                 privateMode={privateMode}
-                hidden={Boolean(activeToolApprovalRequest) || Boolean(attachmentWarning) || modelMenuOpen || sellerMenuOpen}
+                hidden={boxAntHidden}
+                thinksUntilDone={embedded}
+                thinkingStatus={antStatus}
+                replyCompletionVersion={snap.chatReplyCompletionVersion}
               />
               <input
                 ref={fileInputRef}
@@ -1282,6 +1352,15 @@ export function ChatView({ onSelectView }: ChatViewProps) {
                 onChange={handleFileAttach}
                 disabled={chatComposerDisabled || imageMode}
               />
+              {context && !imageMode ? (
+                <div className={styles.chatContextChip} title={context.text}>
+                  {context.thumbnail ? <img className={styles.chatContextThumb} src={context.thumbnail} alt="" /> : null}
+                  <span className={styles.chatContextLabel}>{context.label}</span>
+                  {onClearContext ? (
+                    <button type="button" className={styles.chatContextRemove} onClick={onClearContext} aria-label={`Stop sending ${context.label} with the message`}>×</button>
+                  ) : null}
+                </div>
+              ) : null}
               <textarea
                 ref={inputRef}
                 className={styles.chatTextInput}
@@ -1435,20 +1514,24 @@ export function ChatView({ onSelectView }: ChatViewProps) {
                   ) : null}
                 </div>
               </div>
-              <button
-                type="button"
-                className={styles.workspaceButton}
-                onClick={() => void actions.chooseWorkspace()}
-                disabled={snap.chatWorkspaceLocked}
-                title={snap.chatWorkspaceLocked ? 'Available once your message is on its way' : workspacePath || 'Choose workspace'}
-              >
-                <HugeiconsIcon icon={Folder01Icon} size={14} strokeWidth={1.5} />
-                <span className={styles.workspaceLabel}>{workspaceLabel}</span>
-              </button>
+              {embedded ? null : (
+                <button
+                  type="button"
+                  className={styles.workspaceButton}
+                  onClick={() => void actions.chooseWorkspace()}
+                  disabled={snap.chatWorkspaceLocked || studioFolder !== null}
+                  title={studioFolder !== null
+                    ? `This chat works in its Studio project folder: ${studioFolder}`
+                    : snap.chatWorkspaceLocked ? 'Available once your message is on its way' : workspacePath || 'Choose workspace'}
+                >
+                  <HugeiconsIcon icon={Folder01Icon} size={14} strokeWidth={1.5} />
+                  <span className={styles.workspaceLabel}>{workspaceLabel}</span>
+                </button>
+              )}
             </div>
           </div>
         </div>
-        {previewOpen && (
+        {showPreview && (
           <>
             <div
               className={styles.divider}
@@ -1473,7 +1556,7 @@ export function ChatView({ onSelectView }: ChatViewProps) {
           onClose={() => setPreviewAttachment(null)}
         />
       )}
-    </section>
+    </Root>
   );
 }
 

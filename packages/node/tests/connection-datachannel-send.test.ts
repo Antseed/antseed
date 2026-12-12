@@ -2,17 +2,22 @@ import { describe, expect, it } from 'vitest';
 import { PeerConnection } from '../src/p2p/connection-manager.js';
 import { ConnectionState } from '../src/types/connection.js';
 
-/** A data channel whose send reports queued (false) while `buffered` bytes wait. */
+/**
+ * A data channel whose send reports queued (false) while `buffered` bytes wait;
+ * `deliver` hands it a message from the peer.
+ */
 function fakeChannel(buffered: () => number) {
   const sent: Uint8Array[] = [];
+  let deliver: (msg: string | Buffer) => void = () => {};
   const channel = {
-    onOpen: () => {}, onClosed: () => {}, onError: () => {}, onMessage: () => {},
+    onOpen: () => {}, onClosed: () => {}, onError: () => {},
+    onMessage: (handler: (msg: string | Buffer) => void) => { deliver = handler; },
     isOpen: () => true,
     sendMessageBinary: (data: Uint8Array) => { sent.push(data); return false; },
     bufferedAmount: buffered,
     close: () => {},
   };
-  return { channel, sent };
+  return { channel, sent, deliver: (msg: string | Buffer) => deliver(msg) };
 }
 
 function openConnection(channel: unknown): PeerConnection {
@@ -37,5 +42,15 @@ describe('data channel send', () => {
     conn.on('error', () => {});
     expect(() => conn.send(new Uint8Array(8))).toThrow(/not draining/);
     expect(conn.state).toBe(ConnectionState.Failed);
+  });
+});
+
+describe('data channel receive', () => {
+  it('counts the bytes of each message as received', () => {
+    const { channel, deliver } = fakeChannel(() => 0);
+    const conn = openConnection(channel);
+    deliver(Buffer.alloc(1_000));
+    deliver('ğ');
+    expect(conn.receivedBytes).toBe(1_002);
   });
 });

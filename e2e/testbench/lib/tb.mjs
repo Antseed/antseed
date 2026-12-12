@@ -13,9 +13,11 @@ import { analyzePayments, analyzeRecordedCosts, bootstrapCounts, BUYER_PATTERNS,
 
 const { keccak256, toUtf8Bytes, Wallet } = createRequire(import.meta.url)('ethers');
 
-/** Parses an OpenAI SSE stream into its text and the final usage chunk. */
+/** Parses an OpenAI SSE stream into its text, its tool calls' arguments, its finish reason and the final usage chunk. */
 export function parseSse(text) {
   let content = '';
+  let toolArguments = '';
+  let finishReason = null;
   let usage = null;
   let done = false;
   for (const line of text.split('\n')) {
@@ -23,10 +25,14 @@ export function parseSse(text) {
     const data = line.slice(6).trim();
     if (data === '[DONE]') { done = true; continue; }
     const chunk = JSON.parse(data);
-    for (const choice of chunk.choices ?? []) content += choice.delta?.content ?? '';
+    for (const choice of chunk.choices ?? []) {
+      content += choice.delta?.content ?? '';
+      for (const call of choice.delta?.tool_calls ?? []) toolArguments += call.function?.arguments ?? '';
+      if (choice.finish_reason) finishReason = choice.finish_reason;
+    }
     if (chunk.usage) usage = chunk.usage;
   }
-  return { content, usage, done };
+  return { content, toolArguments, finishReason, usage, done };
 }
 
 function percentile(values, p) {

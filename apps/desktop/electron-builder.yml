@@ -79,6 +79,8 @@ extraResources:
     to: skills/antseed-ask
   - from: ../../skills/antseed-decisions
     to: skills/antseed-decisions
+  - from: ../../skills/antseed-studio
+    to: skills/antseed-studio
   - from: cli-dist/
     to: cli-dist/
     filter:
@@ -148,7 +150,7 @@ mac:
       filter:
         - "bin/darwin-*/**"
   category: public.app-category.developer-tools
-  icon: assets/antseed-dock-icon.png
+  icon: assets/antseed-mac-icon.png
   extendInfo:
     NSMicrophoneUsageDescription: Antseed Desktop uses your microphone to record voice messages for local transcription.
   identity: "Shahaf Antwarg (H3M5BXXQR2)"

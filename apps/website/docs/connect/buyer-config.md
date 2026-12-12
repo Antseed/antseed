@@ -35,6 +35,7 @@ Settings resolve in this order: command-line flags, then environment variables, 
 | `buyer.metadataFetchTimeoutMs` | `1500` | Timeout for each peer metadata fetch during discovery |
 | `buyer.requestTimeoutMs` | `300000` (5 min) | Wait for a non-streaming response, or for a stream to start |
 | `buyer.maxStreamDurationMs` | `1800000` (30 min) | Longest a streamed response may run |
+| `buyer.maxVideoDownloads` | `6` | Finished videos the buyer downloads for its clients at once, shared by all of them (every key of a gateway). A retrieve past it gets `429 video_download_busy` with `Retry-After` |
 | `buyer.disableMetadataV2Services` | `false` | `true` keeps service ids and per-service totals out of the usage metadata you sign |
 | `buyer.autoSweep` | `true` | Move USDC that arrives in the buyer wallet into your deposits automatically |
 | `buyer.verifier` | verify, not required | Seller TEE verification; see [Verify a seller's TEE](/docs/verify-tee) |
@@ -44,7 +45,7 @@ Settings resolve in this order: command-line flags, then environment variables, 
 | `payments.maxVideoRequestUsdc` | `5000000` ($5.00) | Most one video may cost, in USDC base units |
 | `payments.maxReserveAmountUsdc` | `1000000` ($1.00) | Most the buyer reserves for one payment channel, in USDC base units |
 | `network.bootstrapNodes` | `[]` | Extra DHT bootstrap nodes. They are added to the built-in public nodes and can't replace them; see [Test your seller before going live](/docs/provide/test-locally) |
-| `network.noOfficialBootstrap` | `false` | Use only `network.bootstrapNodes`, for an isolated test network |
+| `network.noOfficialBootstrap` | `false` | Use only `network.bootstrapNodes`, for an isolated test network. The node then also skips the DHT nodes it saved on earlier runs and the public BitTorrent DHT routers it otherwise joins through when no bootstrap node answers |
 | `network.dhtPort` | OS-assigned | UDP port of the node's DHT socket |
 | `network.bindHost` | all interfaces | Local address the node's DHT socket binds to |
 
@@ -123,6 +124,18 @@ Sellers can also pass `--base-rpc-url` to `antseed seller start`. The order is: 
 ## Identity
 
 The buyer's identity key comes from `ANTSEED_IDENTITY_HEX` when set, otherwise from `identity.key` in the data directory, which is created on first run. The desktop app keeps its key in the operating system keychain. To encrypt the key file with a passphrase, see [Protecting wallet keys](/docs/gateway/wallet-keys).
+
+## Long-running buyers on Linux
+
+A buyer that runs for days on a Linux server or in a container should start with these variables in its environment. Without them glibc keeps memory the buyer has freed, so its memory climbs over time even when nothing leaks. The [server installer](/docs/gateway/server) sets them itself.
+
+```bash
+export MALLOC_ARENA_MAX=2
+export MALLOC_MMAP_THRESHOLD_=131072
+export MALLOC_TRIM_THRESHOLD_=131072
+```
+
+The buyer installs its router plugin into `~/.antseed/plugins` on first start, together with the `@antseed/node` version the CLI ships with. A container whose home directory starts empty installs the plugin again on every start. To keep a container's packages fixed, install the plugins when you build the image and set `ANTSEED_SKIP_PLUGIN_UPDATE_CHECK=1`.
 
 ## Environment variables
 
