@@ -120,9 +120,14 @@ export function sumSavings(list: ReadonlyArray<GatewaySavings | null>): GatewayS
   return makeSavings(retailUsd, paidUsd, present.reduce((sum, entry) => sum + entry.matchedRequests, 0));
 }
 
-/** The `savings` of `antseed buyer activity --direct-savings --json`, or null when none matched. */
-export function parseActivitySavings(payload: unknown): GatewaySavings | null {
-  const savings = record(record(payload)['savings']);
+/** A priced estimate, a successful lookup with no matches, or null when pricing was unavailable. */
+export type ActivitySavings = GatewaySavings | 'no-match' | null;
+
+/** The `savings` of `antseed buyer activity --direct-savings --json`. */
+export function parseActivitySavings(payload: unknown): ActivitySavings {
+  const value = record(payload)['savings'];
+  if (value === 'no-match') return value;
+  const savings = record(value);
   const retailUsd = finiteNumber(savings['baselineUsd']);
   const paidUsd = finiteNumber(savings['actualUsd']);
   if (retailUsd === null || paidUsd === null || retailUsd <= 0 || paidUsd < 0) return null;

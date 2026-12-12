@@ -6,7 +6,7 @@
  */
 import { DEFAULT_BUYER_IDENTITY } from '@antseed/node';
 import { PARENT_PID_ENV, STOP_ON_STDIN_CLOSE_ENV } from '@antseed/node/gateway-process';
-import { parseActivitySavings, parseGatewayKeyInfo, parseKeyRewards, parseKeySavings, parseRetiredUsage, parseWalletKeyUsage, sumSavings, withUsageOf, type KeyUsage } from './key-info.js';
+import { parseActivitySavings, parseGatewayKeyInfo, parseKeyRewards, parseKeySavings, parseRetiredUsage, parseWalletKeyUsage, sumSavings, withUsageOf, type ActivitySavings, type KeyUsage } from './key-info.js';
 import { BuyerHistory } from '../payments/buyer-history.js';
 import { readConfig } from '../runtime/config-io.js';
 import type { GatewayKeyInfo, GatewayPrivacy, GatewayRewardsSummary, GatewaySavings, GatewayStatus } from '../../shared/gateway-types.js';
@@ -517,7 +517,7 @@ async function readKeyInfo(origin: string, apiKey: string, fresh = false): Promi
 }
 
 /** The buyer's lifetime savings outside the local gateway. */
-async function readBuyerLifetimeSavings(): Promise<GatewaySavings | null> {
+async function readBuyerLifetimeSavings(): Promise<ActivitySavings> {
   return parseActivitySavings(await runLocalCliJson<unknown>(['buyer', 'activity', '--direct-savings']));
 }
 

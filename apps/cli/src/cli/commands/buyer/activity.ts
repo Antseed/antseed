@@ -242,8 +242,9 @@ export function usageOutsideGateway(
 }
 
 /** Home already prices its gateway keys. Price only the usage outside those keys' wallet totals. */
-async function directSavings(dataDir: string, services: DaemonServiceUsage[]): Promise<MeasuredSavings | null> {
-  if (services.length === 0 || !existsSync(join(gatewayDir(dataDir), 'gateway.db'))) return null
+async function directSavings(dataDir: string, services: DaemonServiceUsage[]): Promise<MeasuredSavings | 'no-match' | null> {
+  if (services.length === 0) return 'no-match'
+  if (!existsSync(join(gatewayDir(dataDir), 'gateway.db'))) return null
   const store = new GatewayStore(dataDir)
   let gateway: ModelUsage[]
   try {
@@ -258,7 +259,7 @@ async function directSavings(dataDir: string, services: DaemonServiceUsage[]): P
   ])
   if (!referenceMap) return null
   const direct = usageOutsideGateway(services, gateway, names)
-  return computeMeasuredSavings(direct, names, referenceMap)
+  return computeMeasuredSavings(direct, names, referenceMap) ?? 'no-match'
 }
 
 function computeMeasuredSavings(
@@ -422,7 +423,8 @@ export function registerBuyerActivityCommand(buyerCmd: Command): void {
       const proxyPort = config.buyer.proxyPort
       if (options.directSavings) {
         const body = await daemonJson(proxyPort, '/_antseed/buyer-usage')
-        const usage = normalizeUsageTotals(body?.['totals'])
+        const totals = body?.['totals'] as { services?: unknown } | undefined
+        const usage = Array.isArray(totals?.services) ? normalizeUsageTotals(totals) : null
         const savings = usage ? await directSavings(globalOpts.dataDir, usage.services) : null
         console.log(JSON.stringify({ savings }))
         return

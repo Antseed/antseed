@@ -91,6 +91,7 @@ test('direct savings are read from `buyer activity`, and none when it has none',
   const payload = { savings: { pct: 67, actualUsd: 3, baselineUsd: 9, matchedServices: 2 } };
   assert.deepEqual(parseActivitySavings(payload), { retailUsd: 9, paidUsd: 3, savedUsd: 6, matchedRequests: 0 });
   assert.deepEqual(parseActivitySavings({ savings: { actualUsd: 2, baselineUsd: 1 } }), { retailUsd: 1, paidUsd: 2, savedUsd: 0, matchedRequests: 0 });
+  assert.equal(parseActivitySavings({ savings: 'no-match' }), 'no-match');
   assert.equal(parseActivitySavings({ savings: null }), null);
   for (const garbage of [null, 'x', [], { savings: { actualUsd: '3', baselineUsd: '9' } }, { savings: { actualUsd: -1, baselineUsd: 9 } }, { savings: { actualUsd: 0, baselineUsd: 0 } }]) {
     assert.equal(parseActivitySavings(garbage), null);
@@ -100,6 +101,7 @@ test('direct savings are read from `buyer activity`, and none when it has none',
 test('Home keeps an old gateway model and a different model priced only on direct usage', () => {
   const gateway = parseKeySavings({ data: { retail_usd: 10, paid_usd: 1, matched_requests: 2 } });
   const direct = parseActivitySavings({ savings: { baselineUsd: 12, actualUsd: 11, matchedServices: 1 } });
+  assert.ok(direct && direct !== 'no-match');
   assert.deepEqual(sumSavings([gateway, direct]), { retailUsd: 22, paidUsd: 12, savedUsd: 10, matchedRequests: 2 });
   assert.deepEqual(sumSavings([gateway, null]), gateway);
   assert.deepEqual(sumSavings([null, direct]), direct);

@@ -1,6 +1,6 @@
 import { mkdirSync, readFileSync, renameSync, writeFileSync } from 'node:fs';
 import path from 'node:path';
-import type { KeyUsage } from '../gateway/key-info.js';
+import type { ActivitySavings, KeyUsage } from '../gateway/key-info.js';
 import type { GatewaySavings } from '../../shared/gateway-types.js';
 import { compareBuyerSigner, fetchBuyerJson, liveBuyerAddress } from '../gateway/buyer-signer.js';
 import { usdcFromMicros, usdcToMicros } from './usdc-decimal.js';
@@ -136,7 +136,7 @@ export class BuyerHistory {
     private readonly file: () => string | null,
     private readonly options: {
       refreshEveryMs?: number;
-      readLifetimeSavings?: () => Promise<GatewaySavings | null>;
+      readLifetimeSavings?: () => Promise<ActivitySavings>;
     } = {},
   ) {}
 
@@ -181,10 +181,7 @@ export class BuyerHistory {
     this.memory = next;
     if (changed) this.save(next);
     if (!this.options.readLifetimeSavings) return;
-    if (next.usage.requests === 0 && usdcToMicros(next.usage.spentUsd) <= 0n) {
-      this.lifetime = null;
-      return;
-    }
+    // A failed gateway request can offset a free direct request in the aggregate totals.
     if (this.lifetime?.wallet !== next.wallet) {
       this.lifetime = { wallet: next.wallet, savings: null, nextSavingsAt: -Infinity, pricing: false };
     }
@@ -194,8 +191,8 @@ export class BuyerHistory {
     // Pricing must not hold up usage refreshes or replace another wallet's result.
     void this.options.readLifetimeSavings().catch(() => null).then((savings) => {
       lifetime.pricing = false;
-      if (savings) lifetime.savings = savings;
-      lifetime.nextSavingsAt = Date.now() + (savings ? SAVINGS_EVERY_MS : SAVINGS_RETRY_MS);
+      if (savings !== null) lifetime.savings = savings === 'no-match' ? null : savings;
+      lifetime.nextSavingsAt = Date.now() + (savings !== null ? SAVINGS_EVERY_MS : SAVINGS_RETRY_MS);
     });
   }
 

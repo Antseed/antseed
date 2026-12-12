@@ -6,7 +6,7 @@ import { tmpdir } from 'node:os';
 import path from 'node:path';
 import test, { type TestContext } from 'node:test';
 import { BuyerHistory, buyerLifetimeUsage, usageBeforeGateway } from './buyer-history.js';
-import { parseWalletKeyUsage, withUsageOf, type KeyUsage } from '../gateway/key-info.js';
+import { parseActivitySavings, parseWalletKeyUsage, withUsageOf, type KeyUsage } from '../gateway/key-info.js';
 
 const WALLET = '0x00000000000000000000000000000000000000aa';
 const SWITCH = 1_000_000;
@@ -264,6 +264,25 @@ test('extra free buyer requests are priced when the gateway counted all spend', 
   assert.deepEqual(history.savings(WALLET), free);
 });
 
+test('a gateway failure that never reached the buyer cannot hide a free direct request', async (t) => {
+  const buyer = mockBuyer(t);
+  buyer.requests = 1;
+  buyer.signedMicros = '0';
+  const failed = parseWalletKeyUsage([
+    { identity: 'default', requests: 1, failedRequests: 1, spentUsd: { total: '0' } },
+  ], 'default');
+  const free = { retailUsd: 2, paidUsd: 0, savedUsd: 2, matchedRequests: 0 };
+  let runs = 0;
+  const history = new BuyerHistory(() => null, {
+    refreshEveryMs: 0,
+    readLifetimeSavings: async () => { runs += 1; return free; },
+  });
+  const usage = await readAndSettle(history, 12345, WALLET, async () => failed);
+  assert.deepEqual(usage, { requests: 0, spentUsd: '0' });
+  assert.equal(runs, 1);
+  assert.deepEqual(history.savings(WALLET), free);
+});
+
 test('requests and spend refresh while a single savings read is pending', async (t) => {
   t.mock.timers.enable({ apis: ['Date'], now: 0 });
   const buyer = mockBuyer(t);
@@ -317,20 +336,21 @@ test("Home's savings count usage that didn't go through the gateway", async (t) 
   assert.equal(history.savings('0x00000000000000000000000000000000000000cc'), null, 'another wallet');
 });
 
-test('no usage outside the gateway, or a buyer on another wallet, never runs the activity command', async (t) => {
+test('matching totals still run pricing, but a buyer on another wallet does not', async (t) => {
   const buyer = await fakeBuyer(WALLET);
   t.after(() => buyer.server.close());
   const other = await fakeBuyer('0x00000000000000000000000000000000000000bb');
   t.after(() => other.server.close());
   let runs = 0;
-  const lifetimeSavings = async () => { runs += 1; return LIFETIME_SAVINGS; };
+  const lifetimeSavings = async () => { runs += 1; return 'no-match' as const; };
 
   // The gateway counted all $3 the buyer signed.
   const history = new BuyerHistory(() => null, { refreshEveryMs: 0, readLifetimeSavings: lifetimeSavings });
   assert.deepEqual(await readAndSettle(history, buyer.port, WALLET, async () => ({ requests: 7, spentUsd: '3' })), { requests: 0, spentUsd: '0' });
-  await readAndSettle(new BuyerHistory(() => null, { refreshEveryMs: 0, readLifetimeSavings: lifetimeSavings }), other.port, WALLET, gatewayUsage);
-  assert.equal(runs, 0);
+  assert.equal(runs, 1);
   assert.equal(history.savings(WALLET), null);
+  await readAndSettle(new BuyerHistory(() => null, { refreshEveryMs: 0, readLifetimeSavings: lifetimeSavings }), other.port, WALLET, gatewayUsage);
+  assert.equal(runs, 1, 'another wallet never runs pricing');
 });
 
 test('the lifetime savings are priced at most every 10 minutes, and a failed pricing keeps the last one and is tried again after a minute', async (t) => {
@@ -338,7 +358,7 @@ test('the lifetime savings are priced at most every 10 minutes, and a failed pri
   const buyer = await fakeBuyer(WALLET);
   t.after(() => buyer.server.close());
   const later = { ...LIFETIME_SAVINGS, retailUsd: 9, savedUsd: 7 };
-  const answers = [LIFETIME_SAVINGS, null, later];
+  const answers = [LIFETIME_SAVINGS, parseActivitySavings({ savings: null }), later, parseActivitySavings({ savings: 'no-match' })];
   let runs = 0;
   const history = new BuyerHistory(() => null, { refreshEveryMs: 0, readLifetimeSavings: async () => answers[runs++] ?? null });
   const refreshAfter = async (ms: number) => {
@@ -357,4 +377,9 @@ test('the lifetime savings are priced at most every 10 minutes, and a failed pri
   await refreshAfter(30_000);
   assert.equal(runs, 3);
   assert.deepEqual(history.savings(WALLET), later);
+  await refreshAfter(10 * 60_000);
+  assert.equal(runs, 4);
+  assert.equal(history.savings(WALLET), null, 'a successful lookup with no matches clears the last estimate');
+  await refreshAfter(60_000);
+  assert.equal(runs, 4, 'no matches use the normal pricing cooldown');
 });
