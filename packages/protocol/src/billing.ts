@@ -144,17 +144,30 @@ export function isFreeUnitBillingModel(model: UnitBillingModelV1): boolean {
     || model.components.every((component) => Number.isFinite(component.priceUsd) && component.priceUsd <= 0);
 }
 
-export function evaluateUnitBilling(
+/** The buyer's price of some unit usage. */
+export interface EvaluatedUnitBilling {
+  /** The price in USDC base units. */
+  costUsdc: bigint;
+  /** Whether the usage meets a positive price, even if `costUsdc` rounds to `0n`. */
+  priced: boolean;
+}
+
+/**
+ * Price unit usage against a model, and say whether it met a positive price.
+ * Throws when the model is invalid or a used unit matches no component.
+ */
+export function evaluateUnitBillingDetails(
   model: UnitBillingModelV1,
   context: UnitBillingContext,
   usage: UnitBillingUsage,
-): bigint {
+): EvaluatedUnitBilling {
   const validationErrors = validateUnitBillingModelV1(model);
   if (validationErrors.length > 0) {
     throw new Error(`Invalid unit billing model: ${validationErrors.join('; ')}`);
   }
 
   let totalUsd = 0;
+  let priced = false;
   const matchedUnits = new Set<UnitBillingUnitV1>();
   for (const component of model.components) {
     const unitCount = normalizedUnitCount(usage, component.unit);
@@ -163,6 +176,8 @@ export function evaluateUnitBilling(
 
     matchedUnits.add(component.unit);
     totalUsd += unitCount * component.priceUsd;
+    // validateUnitBillingModelV1 guarantees a finite, non-negative price.
+    priced ||= component.priceUsd > 0;
   }
 
   if (model.components.length > 0) {
@@ -173,7 +188,15 @@ export function evaluateUnitBilling(
     }
   }
 
-  return usdToMicroUsdc(totalUsd);
+  return { costUsdc: usdToMicroUsdc(totalUsd), priced };
+}
+
+export function evaluateUnitBilling(
+  model: UnitBillingModelV1,
+  context: UnitBillingContext,
+  usage: UnitBillingUsage,
+): bigint {
+  return evaluateUnitBillingDetails(model, context, usage).costUsdc;
 }
 
 export function validateUnitBillingUsageReportV1(report: UnitBillingUsageReportV1): string[] {
@@ -209,14 +232,67 @@ export function unitUsageFromReport(report: UnitBillingUsageReportV1): UnitBilli
   return { units };
 }
 
-export function validateUnitBillingUsage(
+/** A 32-bit float's significand keeps 23 bits: its rounding gap is at most one part in 2^23. */
+const FLOAT32_ULP_DENOM = 1n << 23n;
+
+export interface MaxAcceptableClaimOptions {
+  /**
+   * The work met a positive rate on the buyer's own inputs, even if its
+   * `buyerCost` rounds to `0n`. Such a cost keeps one base unit of rounding.
+   */
+  pricedBeforeRounding?: boolean;
+}
+
+/**
+ * The most a seller may claim for work the buyer prices at `buyerCost` itself:
+ * that cost times `multiplier`, plus room for rounding. Announced prices travel
+ * as 32-bit floats and reach the buyer as the shortest decimal that maps back
+ * to the float, while a seller prices with the values it configured. The two
+ * prices can differ by up to one part in 2^23, so a positive cost allows
+ * `1 + ceil(buyerCost / 2^23)` base units above it. Nothing is acceptable for
+ * work the buyer prices at zero, unless `pricedBeforeRounding` says it met a
+ * positive rate: then the seller may still round it to one base unit. A
+ * negative cost, or a multiplier that is zero, negative or not finite, accepts
+ * nothing.
+ */
+export function maxAcceptableClaim(
+  buyerCost: bigint,
+  multiplier: number,
+  options?: MaxAcceptableClaimOptions,
+): bigint {
+  if (buyerCost < 0n || !Number.isFinite(multiplier) || multiplier <= 0) return 0n;
+  if (buyerCost === 0n) return options?.pricedBeforeRounding === true ? 1n : 0n;
+  const scaled = Math.ceil(Number(buyerCost) * multiplier);
+  // A finite but absurd multiplier can still overflow the product: fail closed.
+  if (!Number.isFinite(scaled)) return 0n;
+  const allowance = 1n + (buyerCost + FLOAT32_ULP_DENOM - 1n) / FLOAT32_ULP_DENOM;
+  return BigInt(scaled) + allowance;
+}
+
+/** What the buyer made of a seller's unit usage report that passed validation. */
+export interface ValidatedUnitBillingUsage {
+  /** The buyer's own price of the reported usage. */
+  costUsdc: bigint;
+  /** The reported usage, parsed. */
+  usage: UnitBillingUsage;
+  /** Whether the usage meets a positive price, even if `costUsdc` rounds to `0n`. */
+  priced: boolean;
+}
+
+/**
+ * Check a seller's unit usage report and claimed cost against the request
+ * and the buyer's own price for that usage. Throws when the report is invalid,
+ * exceeds the request's limits or what the buyer observed, or claims more than
+ * the buyer's price plus rounding.
+ */
+export function validateUnitBillingUsageDetails(
   model: UnitBillingModelV1,
   context: UnitBillingContext,
   report: UnitBillingUsageReportV1,
   sellerCost: bigint,
   costToleranceMultiplier: number,
   observedUsage?: UnitBillingUsage,
-): bigint {
+): ValidatedUnitBillingUsage {
   const errors = validateUnitBillingUsageReportV1(report);
   if (errors.length > 0) {
     throw new Error(errors.join('; '));
@@ -229,16 +305,35 @@ export function validateUnitBillingUsage(
   } else if (sellerCost > 0n) {
     throw new Error('Positive unit billing cost claimed before the buyer observed the delivered response');
   }
-  const buyerEstimate = evaluateUnitBilling(model, context, usage);
-  if (sellerCost > 0n && buyerEstimate <= 0n) {
+  const { costUsdc: buyerEstimate, priced: unitPriced } = evaluateUnitBillingDetails(model, context, usage);
+  if (sellerCost > 0n && buyerEstimate <= 0n && !unitPriced) {
     throw new Error('Positive unit billing cost recomputed to zero');
   }
 
-  const maxAcceptable = BigInt(Math.ceil(Number(buyerEstimate) * costToleranceMultiplier));
+  const maxAcceptable = maxAcceptableClaim(buyerEstimate, costToleranceMultiplier, { pricedBeforeRounding: unitPriced });
   if (sellerCost > maxAcceptable) {
     throw new Error(`Seller unit billing cost ${sellerCost} exceeds buyer estimate ${buyerEstimate}`);
   }
-  return buyerEstimate;
+  return { costUsdc: buyerEstimate, usage, priced: unitPriced };
+}
+
+/** `validateUnitBillingUsageDetails`, returning only the buyer's price of the usage. */
+export function validateUnitBillingUsage(
+  model: UnitBillingModelV1,
+  context: UnitBillingContext,
+  report: UnitBillingUsageReportV1,
+  sellerCost: bigint,
+  costToleranceMultiplier: number,
+  observedUsage?: UnitBillingUsage,
+): bigint {
+  return validateUnitBillingUsageDetails(
+    model,
+    context,
+    report,
+    sellerCost,
+    costToleranceMultiplier,
+    observedUsage,
+  ).costUsdc;
 }
 
 export function usdToMicroUsdc(value: number): bigint {

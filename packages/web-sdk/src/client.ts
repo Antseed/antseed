@@ -21,6 +21,7 @@ import {
   type BuyerConnection,
   type BuyerChannelStore,
   type BuyerIdentity,
+  type BuyerPaymentConfig,
   type BuyerPeerView,
   type BuyerSigner,
   type PaymentMux,
@@ -48,7 +49,7 @@ export interface SellerSummary extends BuyerPeerView {
   metadata?: PeerMetadata;
 }
 
-export interface WebPaymentConfig {
+export interface WebPaymentConfig extends Pick<BuyerPaymentConfig, 'costToleranceMultiplier'> {
   chainId: number;
   channelsContractAddress: string;
   depositsContractAddress: string;
@@ -59,7 +60,6 @@ export interface WebPaymentConfig {
   maxPerRequestUsdc?: bigint;
   maxReserveAmountUsdc?: bigint;
   defaultAuthDurationSecs?: number;
-  costToleranceMultiplier?: number;
 }
 
 export interface ClientOptions {

@@ -37,20 +37,46 @@ import {
 } from './channel-usage-accounting.js';
 import {
   estimateCostFromBytes,
-  computeCostUsdc,
   computeUsageCostUsdc,
+  freshInputTokens,
+  hasPricedTokens,
+  priceUsageUsdc,
   type ServicePricing,
 } from './pricing.js';
-import type { UnitBillingContext, UnitBillingModelV1, UnitBillingUnitV1, UnitBillingUsage } from '@antseed/protocol/billing';
+import type {
+  UnitBillingContext,
+  UnitBillingModelV1,
+  UnitBillingUnitV1,
+  UnitBillingUsage,
+  UnitBillingUsageReportV1,
+} from '@antseed/protocol/billing';
 import type { BillingRequestFacts } from './unit-billing.js';
-import { evaluateUnitBilling, unitUsageFromReport, validateUnitBillingUsage } from '@antseed/protocol/billing';
+import {
+  evaluateUnitBillingDetails,
+  maxAcceptableClaim,
+  unitUsageFromReport,
+  validateUnitBillingUsageDetails,
+} from '@antseed/protocol/billing';
 import { isUnitBilledProtocol, nativeVideoUnitUsage } from './unit-billing.js';
 import { buyerFault, faultCodeOf } from './errors.js';
 import type { WorkerPaymentProof, WorkerUsage } from './worker-e2e.js';
 import { WorkerDeliveryTracker, type WorkerDelivery } from './worker-delivery-tracker.js';
 
-/** Default tolerance: accept seller claims up to 1.4x buyer's estimate. */
-const DEFAULT_COST_TOLERANCE = 1.4;
+/**
+ * Default tolerance: a seller's claim counts up to the buyer's own cost plus
+ * rounding, and no more. Both sides price the same usage by the same function:
+ * the usage the response reported, or for a reply billed without a unit model
+ * that carried no token usage, the same estimate from the same request and
+ * answer bytes. An honest seller
+ * claims the buyer's cost.
+ */
+const DEFAULT_COST_TOLERANCE = 1;
+/**
+ * Tolerance for signPerRequestAuth called with no token counts at all, which
+ * estimates them from raw request and response bytes, including JSON and SSE
+ * framing a seller never bills (tokenizer and framing uncertainty is real).
+ */
+const BYTE_COUNT_FALLBACK_COST_TOLERANCE = 1.4;
 /** Remaining headroom that triggers the first top-up (35% of the initial reserve). */
 const INITIAL_TOPUP_HEADROOM_PERCENT = 35n;
 /** Fixed remaining headroom that triggers every later top-up ($0.50). */
@@ -80,20 +106,13 @@ const MAX_REQUEST_BILLING_ENTRIES = 512;
 const OBSERVED_UNIT_USAGE_WAIT_MS = 5_000;
 /** How long a NeedAuth for a colony-pool request waits for the buyer to verify the worker's sealed answer. */
 const WORKER_DELIVERY_WAIT_MS = 15_000;
+
 /**
  * Whole units of `unit` in `usage`, never negative. Speech billing reports no
  * `input_characters` for undelivered audio.
  */
 function countUnits(usage: UnitBillingUsage | undefined, unit: UnitBillingUnitV1): bigint {
   return BigInt(Math.max(0, Math.floor(usage?.units[unit] ?? 0)));
-}
-
-function validateUnitNormalizedCost(
-  model: UnitBillingModelV1,
-  context: UnitBillingContext,
-  usage: UnitBillingUsage,
-): bigint {
-  return evaluateUnitBilling(model, context, usage);
 }
 
 export interface BuyerPaymentConfig {
@@ -118,14 +137,13 @@ export interface BuyerPaymentConfig {
    * Default: 5000000 ($5.00).
    */
   maxVideoRequestUsdc?: bigint;
-  /** Max ratio of seller-claimed cost to buyer's bytes/4 estimate. Default: 1.4. */
+  /** Max ratio of a seller's claimed cost to the buyer's own cost of the response (before rounding). Default: 1 (1.4 only when signPerRequestAuth gets no token counts and estimates from raw bytes). Video usage validation always uses a multiplier of 1, and one-off videos sign the exact agreed price. */
   costToleranceMultiplier?: number;
   /** Disable per-service attribution in metadata v2. Default: false. */
   disableMetadataV2Services?: boolean;
   dataDir: string;
 }
 
-/** A wire cost that is a positive integer; malformed values are judged later, where they are caught. */
 /** Why a NeedAuth for a colony-pool request must not be signed, or null when it may be judged as usual. */
 function workerDeliveryProblem(
   delivery: WorkerDelivery,
@@ -143,12 +161,14 @@ function workerDeliveryProblem(
   const input = BigInt(payload.inputTokens ?? '0');
   const cached = BigInt(payload.cachedInputTokens ?? '0');
   const output = BigInt(payload.outputTokens ?? '0');
-  // The fresh count the cost checks below price, derived the same way they derive it.
-  const fresh = payload.freshInputTokens != null
-    ? BigInt(payload.freshInputTokens)
-    : cached > 0n ? (input > cached ? input - cached : 0n) : input;
+  // The fresh count the cost checks below price, derived by the same rule (freshInputTokens).
+  const fresh = freshInputTokens({
+    inputTokens: input,
+    cachedInputTokens: cached,
+    ...(payload.freshInputTokens != null ? { freshInputTokens: BigInt(payload.freshInputTokens) } : {}),
+  });
   // The worker's counts are read as the seller bills them, where fresh is the input less its cache hits.
-  const authenticatedFresh = usage.inputTokens > usage.cachedInputTokens ? usage.inputTokens - usage.cachedInputTokens : 0n;
+  const authenticatedFresh = freshInputTokens(usage);
   // Each priced component on its own: moving cached input to fresh (or
   // inflating either) would raise the price without raising the total.
   if (
@@ -169,6 +189,7 @@ function workerDeliveryProblem(
   return null;
 }
 
+/** A wire cost that is a positive integer; malformed values are judged later, where they are caught. */
 function hasPositiveCost(cost: string | undefined): boolean {
   try {
     return BigInt(cost ?? '0') > 0n;
@@ -215,6 +236,16 @@ export interface DeliveredResponse {
    * out, its connection closed, or the buyer cannot price it.
    */
   costUsdc: bigint;
+  /**
+   * The priced parts of `costUsdc`, by kind. A present key (`!== undefined`)
+   * says that part met a positive rate on the buyer's inputs, even when the
+   * announced decimal (quantized through 32-bit float metadata) rounds its
+   * buyer cost to `0n`: a seller pricing with higher-precision configured
+   * values may round it to one base unit.
+   * Set whenever at least one part (tokens, units or both) is priced; absent
+   * for a free, unpriced or cut-off response.
+   */
+  pricedParts?: { tokenUsdc?: bigint; unitUsdc?: bigint };
   /** The attempt ended after it was sent, with no answer. */
   cutOff?: boolean;
   /** Its cost is counted already (no claim can count it again); only its usage is still to be attributed. */
@@ -222,6 +253,40 @@ export interface DeliveredResponse {
   /** A received response's service and usage, attributed to it if the buyer's signing before a close pays it. */
   service?: string;
   usage?: { inputTokens: bigint; cachedInputTokens: bigint; outputTokens: bigint; unitUsage?: UnitBillingUsage };
+}
+
+/**
+ * The record's priced parts, when they are well formed: at least one part,
+ * none negative, adding up to the recorded cost. Undefined otherwise.
+ */
+function reconciledPricedParts(record: DeliveredResponse | undefined): DeliveredResponse['pricedParts'] {
+  const parts = record?.pricedParts;
+  if (!record || !parts) return undefined;
+  const { tokenUsdc, unitUsdc } = parts;
+  if (tokenUsdc === undefined && unitUsdc === undefined) return undefined;
+  if ((tokenUsdc !== undefined && tokenUsdc < 0n) || (unitUsdc !== undefined && unitUsdc < 0n)) return undefined;
+  return (tokenUsdc ?? 0n) + (unitUsdc ?? 0n) === record.costUsdc ? parts : undefined;
+}
+
+/**
+ * Maximum verified claim for a delivered response: its priced cost plus
+ * rounding. Each priced part that reconciles to the recorded total gets its own
+ * allowance, including a part the buyer rounds to zero; any other record gets
+ * one allowance on its total, and nothing at zero.
+ */
+function maxClaimForDeliveredResponse(record: DeliveredResponse | undefined, tolerance: number): bigint {
+  if (!record) return 0n;
+  const parts = reconciledPricedParts(record);
+  if (!parts) return maxAcceptableClaim(record.costUsdc, tolerance);
+  let total = 0n;
+  for (const partCost of [parts.tokenUsdc, parts.unitUsdc]) {
+    if (partCost === undefined) continue;
+    const partMax = maxAcceptableClaim(partCost, tolerance, { pricedBeforeRounding: true });
+    // Zero only for an invalid or overflowing tolerance: fail closed.
+    if (partMax === 0n) return 0n;
+    total += partMax;
+  }
+  return total;
 }
 
 /** Result of signPerRequestAuth — includes the payload and whether a reserve top-up is needed. */
@@ -644,17 +709,22 @@ export class BuyerPaymentManager {
     return this._depositsClient;
   }
 
-  private get _costTolerance(): number {
-    return this._config.costToleranceMultiplier ?? DEFAULT_COST_TOLERANCE;
-  }
-
   /**
-   * A video's price is fixed by the seller's advertised unit pricing, known
-   * before the job starts and reported to callers as its price: it is paid
-   * exactly, never with the tolerance that covers token estimates.
+   * How far above the buyer's own cost a seller's claim may go (before
+   * rounding, see maxAcceptableClaim). Video usage validation uses a
+   * multiplier of 1 (standard rounding still applies). One-off signing
+   * separately requires the claimed and cumulative amounts to equal the
+   * agreed price. Otherwise both sides price the same usage, so an honest
+   * claim matches the buyer's cost; only signPerRequestAuth's raw byte count
+   * (`byteCountFallback`, no token counts at all) gets a wider tolerance.
    */
-  private _costToleranceFor(billing: BuyerRequestBillingEntry | undefined | null): number {
-    return billing?.requestFacts?.kind === 'video' ? 1 : this._costTolerance;
+  private _costToleranceFor(
+    billing: BuyerRequestBillingEntry | undefined | null,
+    byteCountFallback = false,
+  ): number {
+    if (billing?.requestFacts?.kind === 'video') return 1;
+    if (this._config.costToleranceMultiplier !== undefined) return this._config.costToleranceMultiplier;
+    return byteCountFallback ? BYTE_COUNT_FALLBACK_COST_TOLERANCE : DEFAULT_COST_TOLERANCE;
   }
 
   private get _disableMetadataV2Services(): boolean {
@@ -710,6 +780,26 @@ export class BuyerPaymentManager {
       videoSeconds: countUnits(usage.unitUsage, 'video_seconds'),
       inputCharacters: countUnits(usage.unitUsage, 'input_characters'),
     });
+  }
+
+  /** Signed spend on this channel not yet attributed to any service. */
+  private _unattributedSigned(metadata: SpendingAuthMetadata | undefined, signedCumulative: bigint): bigint {
+    let attributed = 0n;
+    for (const service of this._sanitizeMetadata(metadata).services ?? []) {
+      attributed += service.cumulativeAmount;
+    }
+    return signedCumulative > attributed ? signedCumulative - attributed : 0n;
+  }
+
+  /** Cap a service's attributed amount so total service spend never exceeds `signedCumulative`. */
+  private _capServiceAttribution(
+    metadata: SpendingAuthMetadata | undefined,
+    signedCumulative: bigint,
+    desired: bigint,
+  ): bigint {
+    if (desired <= 0n) return 0n;
+    const unattributed = this._unattributedSigned(metadata, signedCumulative);
+    return desired < unattributed ? desired : unattributed;
   }
 
   /**
@@ -931,6 +1021,10 @@ export class BuyerPaymentManager {
       ? computeUsageCostUsdc(usage, pricing)
       : usage.inputTokens + usage.outputTokens + usage.cachedInputTokens > 0n ? record.costUsdc : 0n;
     record.costUsdc = authenticated < record.costUsdc ? authenticated : record.costUsdc;
+    // A verified worker answer's cost is bounded directly by the worker's authenticated usage
+    // (zero-priced worker answers owe nothing); clear pre-worker pricedParts so it cannot go
+    // stale or grant a rounding unit on a zero-priced worker answer.
+    delete record.pricedParts;
     record.usage = { inputTokens: usage.inputTokens, cachedInputTokens: usage.cachedInputTokens, outputTokens: usage.outputTokens };
   }
 
@@ -1141,7 +1235,9 @@ export class BuyerPaymentManager {
     const counted = reopened.counted.map(([id, record]) => [id, record.costUsdc] as const);
     let usageMeta = this._sanitizeMetadata(this._metadata.get(sellerPeerId));
     for (const [, { costUsdc, service, usage }] of reopened.counted) {
-      if (usage) usageMeta = this._advanceByResponse(usageMeta, service, usage, costUsdc);
+      if (!usage) continue;
+      const amount = this._capServiceAttribution(usageMeta, nextCumulative, costUsdc);
+      usageMeta = this._advanceByResponse(usageMeta, service, usage, amount);
     }
     const credit = this._creditWorkers(sellerPeerId, usageMeta, nextCumulative - currentCumulative, counted, nextCumulative);
     const spendingAuth = await this._commitUpdatedSpendingAuth(
@@ -1883,17 +1979,20 @@ export class BuyerPaymentManager {
   // ── Buyer-side cost verification ──────────────────────────────
 
   /**
-   * Estimate tokens and cost from response content without updating state.
+   * Estimate tokens and cost from response content without updating state,
+   * and whether the estimate meets a positive rate even if its cost rounds to
+   * zero. Null when the buyer has no pricing for the seller.
    */
   private _estimateResponseCost(
     sellerPeerId: string,
     inputBytes: Uint8Array,
     outputBytes: Uint8Array,
     service?: string,
-  ): { cost: bigint; inputTokens: number; outputTokens: number } | null {
+  ): { cost: bigint; inputTokens: number; outputTokens: number; priced: boolean } | null {
     const pricing = this.getSessionPricing(sellerPeerId, service);
     if (!pricing) return null;
-    return estimateCostFromBytes(inputBytes, outputBytes, pricing);
+    const estimate = estimateCostFromBytes(inputBytes, outputBytes, pricing);
+    return { ...estimate, priced: hasPricedTokens(estimate.inputTokens, estimate.outputTokens, pricing) };
   }
 
   /**
@@ -2029,7 +2128,12 @@ export class BuyerPaymentManager {
       }
     }
     // A worker request evicted unpaid is never paid: its late answer owes nothing.
-    ledger.set(requestId, this._workerDeliveries.isForgotten(sellerPeerId, requestId) ? { ...delivered, costUsdc: 0n } : { ...delivered });
+    ledger.set(
+      requestId,
+      this._workerDeliveries.isForgotten(sellerPeerId, requestId)
+        ? { ...delivered, costUsdc: 0n, pricedParts: undefined }
+        : { ...delivered },
+    );
     this._priceFromWorkerUsage(sellerPeerId, requestId);
   }
 
@@ -2081,10 +2185,18 @@ export class BuyerPaymentManager {
    * Sign an updated SpendingAuth after receiving a response.
    *
    * The buyer uses the seller's claimed cost to advance the cumulative amount,
-   * but validates it against the buyer's bytes/4 estimate. If the seller's claim
-   * exceeds the buyer's estimate by more than the configured tolerance, the buyer
-   * caps at tolerance * buyerEstimate. The cumulative is also capped at the
-   * overdraft limit (verifiedCost + maxPerRequestUsdc) and the reserve ceiling.
+   * but validates it against the buyer's own cost of the response: priced from
+   * the token counts passed in, or from a raw byte count when none are. A count
+   * passed as `0n` is a reported count: when the buyer has pricing for the
+   * seller, it prices to zero and never falls back to the byte count. For a
+   * claim without a request ID, when local pricing is available, the cap comes
+   * from `maxAcceptableClaim`: the estimate multiplied by the applicable
+   * tolerance and rounded up, plus its rounding allowance. An estimate that met
+   * a positive rate but rounds to zero (`pricedBeforeRounding`) still allows one
+   * base unit; free or empty usage allows nothing. With a request ID, this
+   * signing path uses the recorded response costs instead.
+   * The cumulative is also capped at the overdraft limit
+   * (verifiedCost + maxPerRequestUsdc) and the reserve ceiling.
    *
    * @param sellerPeerId Seller peer ID.
    * @param responseStats Byte counts from the last response and seller's claimed cost.
@@ -2137,18 +2249,27 @@ export class BuyerPaymentManager {
 
     // Prefer reported token counts (from seller headers or buyer's parsed response usage)
     // over byte-based estimation. Byte estimation inflates tokens due to JSON/SSE overhead.
-    // Also treat seller-claimed cost of 0 as authoritative — don't fall back to byte estimation.
-    // A worker's authenticated usage is the count, even when it is zero.
+    // Any reported count is the count, even when it is zero: when the buyer has
+    // pricing for the seller, explicit zero counts price to zero and never fall
+    // back to the bytes. So does a worker's authenticated usage, and a
+    // seller-claimed cost of 0 is authoritative too. Only a call that omits
+    // every count estimates from bytes.
     const workerUsage = workerDelivery?.usage;
-    const hasReportedTokens = workerUsage != null || (responseStats.reportedInputTokens != null && responseStats.reportedInputTokens > 0n) ||
-      (responseStats.reportedOutputTokens != null && responseStats.reportedOutputTokens > 0n) ||
-      (responseStats.sellerClaimedCost != null && responseStats.sellerClaimedCost === 0n);
+    const hasReportedTokens = workerUsage != null
+      || responseStats.reportedInputTokens != null
+      || responseStats.reportedOutputTokens != null
+      || responseStats.reportedCachedInputTokens != null
+      || (responseStats.sellerClaimedCost != null && responseStats.sellerClaimedCost === 0n);
 
     let estimatedInputTokens: bigint;
     let estimatedOutputTokens: bigint;
     let estimatedCachedInputTokens = 0n;
     let byteEstimatedTokens = false;
     let buyerEstimatedRequestCost: bigint;
+    // Whether the buyer priced the response itself, so the claim is capped by
+    // that price, and whether it met a positive rate even if it rounds to zero.
+    let hasLocalEstimate = false;
+    let pricedBeforeRounding = false;
 
     const requestBilling = responseStats.requestId != null
       ? this.getRequestBilling(responseStats.requestId)
@@ -2161,15 +2282,22 @@ export class BuyerPaymentManager {
       estimatedInputTokens = responseStats.reportedInputTokens ?? 0n;
       estimatedCachedInputTokens = responseStats.reportedCachedInputTokens ?? 0n;
       estimatedOutputTokens = responseStats.reportedOutputTokens ?? 0n;
-      const freshInputTokens = estimatedCachedInputTokens > 0n
-        ? BigInt(Math.max(0, Number(estimatedInputTokens) - Number(estimatedCachedInputTokens)))
-        : estimatedInputTokens;
       const pricing = requestBilling.tokenPricing ?? this.getSessionPricing(sellerPeerId, responseStats.service);
-      const tokenCost = pricing
-        ? computeCostUsdc(Number(freshInputTokens), Number(estimatedOutputTokens), pricing, Number(estimatedCachedInputTokens))
-        : 0n;
-      const unitCost = validateUnitNormalizedCost(unitBillingModel, requestBilling.context, responseStats.unitUsage);
+      const { costUsdc: tokenCost, priced: tokenPriced } = pricing
+        ? priceUsageUsdc({
+          inputTokens: estimatedInputTokens,
+          cachedInputTokens: estimatedCachedInputTokens,
+          outputTokens: estimatedOutputTokens,
+        }, pricing)
+        : { costUsdc: 0n, priced: false };
+      const { costUsdc: unitCost, priced: unitPriced } = evaluateUnitBillingDetails(
+        unitBillingModel,
+        requestBilling.context,
+        responseStats.unitUsage,
+      );
       buyerEstimatedRequestCost = tokenCost + unitCost;
+      hasLocalEstimate = true;
+      pricedBeforeRounding = tokenPriced || unitPriced;
       debugLog(
         `[BuyerPayment] Hybrid billing-estimated cost=${buyerEstimatedRequestCost} service=${responseStats.service ?? 'unknown'}`,
       );
@@ -2178,22 +2306,23 @@ export class BuyerPaymentManager {
       estimatedOutputTokens = responseStats.reportedOutputTokens ?? 0n;
       const cachedInputTokens = responseStats.reportedCachedInputTokens ?? 0n;
       estimatedCachedInputTokens = cachedInputTokens;
-      // For cost estimation, reportedInputTokens is normalized to total logical
-      // input tokens (fresh + cached), so split fresh by subtracting cached.
-      const freshInputTokens = cachedInputTokens > 0n
-        ? BigInt(Math.max(0, Number(estimatedInputTokens) - Number(cachedInputTokens)))
-        : estimatedInputTokens;
       // Compute cost from reported tokens using service-specific pricing
       // (a worker's at the request's own pricing, as NeedAuth checks it).
       const pricing = (workerUsage ? requestBilling?.tokenPricing : undefined)
         ?? this.getSessionPricing(sellerPeerId, responseStats.service);
       if (pricing) {
-        const cost = computeCostUsdc(Number(freshInputTokens), Number(estimatedOutputTokens), pricing, Number(cachedInputTokens));
-        buyerEstimatedRequestCost = cost;
+        const { costUsdc, priced } = priceUsageUsdc({
+          inputTokens: estimatedInputTokens,
+          cachedInputTokens,
+          outputTokens: estimatedOutputTokens,
+        }, pricing);
+        hasLocalEstimate = true;
+        buyerEstimatedRequestCost = costUsdc;
+        pricedBeforeRounding = priced;
       } else if (responseStats.sellerClaimedCost != null && responseStats.sellerClaimedCost > 0n) {
         // No local pricing available (e.g. after buyer restart before session pricing is restored).
         // Use seller's claimed cost for verifiedCost accumulation so _maxSignable can grow.
-        // The seller's claim is still validated against tolerance below.
+        // The seller's claim is still validated against tolerance below (and bounded by the reserve ceiling).
         buyerEstimatedRequestCost = responseStats.sellerClaimedCost;
       } else {
         buyerEstimatedRequestCost = 0n;
@@ -2205,9 +2334,17 @@ export class BuyerPaymentManager {
       // Fall back to byte-based estimation
       byteEstimatedTokens = true;
       const estimate = this._estimateResponseCost(sellerPeerId, responseStats.inputBytes, responseStats.outputBytes, responseStats.service);
-      estimatedInputTokens = estimate ? BigInt(estimate.inputTokens) : 0n;
-      estimatedOutputTokens = estimate ? BigInt(estimate.outputTokens) : 0n;
-      buyerEstimatedRequestCost = estimate ? estimate.cost : 0n;
+      if (estimate) {
+        hasLocalEstimate = true;
+        estimatedInputTokens = BigInt(estimate.inputTokens);
+        estimatedOutputTokens = BigInt(estimate.outputTokens);
+        buyerEstimatedRequestCost = estimate.cost;
+        pricedBeforeRounding = estimate.priced;
+      } else {
+        estimatedInputTokens = 0n;
+        estimatedOutputTokens = 0n;
+        buyerEstimatedRequestCost = 0n;
+      }
       debugLog(
         `[BuyerPayment] Byte-estimated tokens (no reported): in=${estimatedInputTokens} out=${estimatedOutputTokens} cost=${buyerEstimatedRequestCost}`,
       );
@@ -2234,28 +2371,20 @@ export class BuyerPaymentManager {
     }
 
     // Determine the accepted cost for this request:
-    // When the seller reports a cost within tolerance, accept the seller's claim so the
-    // buyer doesn't underpay due to minor parsing differences. Only cap when the seller's
-    // claim exceeds the tolerance threshold.
-    let acceptedCost: bigint;
-    if (responseStats.sellerClaimedCost != null && responseStats.sellerClaimedCost > 0n) {
-      if (buyerEstimatedRequestCost > 0n) {
-        const maxAcceptable = BigInt(Math.ceil(Number(buyerEstimatedRequestCost) * this._costToleranceFor(requestBilling)));
-        if (responseStats.sellerClaimedCost > maxAcceptable) {
-          debugWarn(
-            `[BuyerPayment] Seller claimed ${responseStats.sellerClaimedCost} exceeds ${this._costTolerance}x buyer estimate ${buyerEstimatedRequestCost} — capping at ${maxAcceptable}`,
-          );
-          acceptedCost = maxAcceptable;
-        } else {
-          // Seller's claim is within tolerance — accept it as-is
-          acceptedCost = responseStats.sellerClaimedCost;
-        }
-      } else {
-        // No buyer estimate available — accept seller's claim
-        acceptedCost = responseStats.sellerClaimedCost;
+    // A claim within rounding (and the tolerance) of the buyer's own estimate is
+    // accepted as it is, so the buyer never underpays by a rounding difference.
+    // Only a claim above that is capped.
+    const claim = responseStats.sellerClaimedCost ?? 0n;
+    let acceptedCost = claim > 0n ? claim : buyerEstimatedRequestCost;
+    if (claim > 0n && (hasLocalEstimate || buyerEstimatedRequestCost > 0n)) {
+      const tolerance = this._costToleranceFor(requestBilling, byteEstimatedTokens);
+      const maxAcceptable = maxAcceptableClaim(buyerEstimatedRequestCost, tolerance, { pricedBeforeRounding });
+      if (claim > maxAcceptable) {
+        debugWarn(
+          `[BuyerPayment] Seller claimed ${claim} exceeds ${tolerance}x buyer estimate ${buyerEstimatedRequestCost} (max ${maxAcceptable}) — capping at ${maxAcceptable}`,
+        );
+        acceptedCost = maxAcceptable;
       }
-    } else {
-      acceptedCost = buyerEstimatedRequestCost;
     }
     // If cost is 0, the cumulative amount stays the same — no spending auth needed
     // but we still sign one to keep the seller's session alive.
@@ -2295,9 +2424,15 @@ export class BuyerPaymentManager {
     let othersAmount = 0n;
     for (const [requestId, { costUsdc, service, usage }] of counted) {
       if (requestId === responseStats.requestId || !usage) continue;
-      otherMeta = this._advanceByResponse(otherMeta, service, usage, costUsdc);
+      const amount = this._capServiceAttribution(otherMeta, newAmount, costUsdc);
+      otherMeta = this._advanceByResponse(otherMeta, service, usage, amount);
       othersAmount += costUsdc;
     }
+    const thisRequestAmount = this._capServiceAttribution(
+      otherMeta,
+      newAmount,
+      (signedDelta > acceptedCost ? signedDelta : acceptedCost) - othersAmount,
+    );
     const usageMeta = this._advanceUsageMetadata(
       otherMeta,
       responseStats.service,
@@ -2314,8 +2449,9 @@ export class BuyerPaymentManager {
           inputCharacters: estimatedInputCharacters,
         }, { deliveredResponse: true, alreadyCounted }),
         // Any remainder of a NeedAuth-counted request is still this service's amount,
-        // as is a cost counted here that a seller prompt had already signed for.
-        amount: (signedDelta > acceptedCost ? signedDelta : acceptedCost) - othersAmount,
+        // as is a cost counted here that a seller prompt had already signed for,
+        // bounded by unattributed signed spend so service totals never exceed newAmount.
+        amount: thisRequestAmount,
       },
     );
     // The verified worker answers counted here are credited to their workers,
@@ -2413,6 +2549,75 @@ export class BuyerPaymentManager {
   }
 
   /**
+   * Check a NeedAuth's claimed total for a reply that carries a unit usage
+   * report: its token part at the buyer's prices for the request, and its unit
+   * part against the request's unit model and what the buyer observed of the
+   * delivery. Throws when the claim is malformed, unverifiable or above the
+   * buyer's own price plus rounding. Returns the claimed total and the
+   * accepted unit usage (absent for a zero claim without a unit model).
+   */
+  private _validateHybridNeedAuthClaim(
+    report: UnitBillingUsageReportV1,
+    rawTotalCost: string | undefined,
+    tokens: { rawExplicitFresh: string | undefined; input: bigint; cached: bigint; output: bigint },
+    requestBilling: BuyerRequestBillingEntry | undefined,
+    pricing: ServicePricing | null | undefined,
+    tolerance: number,
+  ): { claimedCost: bigint; unitUsage?: UnitBillingUsage } {
+    const sellerTotalCost = BigInt(rawTotalCost ?? '0');
+    const { costUsdc: tokenEstimate, priced: tokenPriced } = pricing
+      ? priceUsageUsdc({
+        inputTokens: tokens.input,
+        cachedInputTokens: tokens.cached,
+        outputTokens: tokens.output,
+        ...(tokens.rawExplicitFresh != null ? { freshInputTokens: BigInt(tokens.rawExplicitFresh) } : {}),
+      }, pricing)
+      : { costUsdc: 0n, priced: false };
+    const maxTokenAcceptable = tokenPriced
+      ? maxAcceptableClaim(tokenEstimate, tolerance, { pricedBeforeRounding: true })
+      : 0n;
+    const unitBillingModel = requestBilling?.unitModel;
+    let acceptedUnitCost = 0n;
+    let unitUsage: UnitBillingUsage | undefined;
+    if (!requestBilling || !unitBillingModel) {
+      if (sellerTotalCost > 0n) {
+        throw new Error(
+          "Positive unit billing cost is unverifiable without a unit billing model",
+        );
+      }
+      debugLog(`[BuyerPayment] NeedAuth zero unit billing accepted without unit model`);
+    } else {
+      // The seller's NeedAuth can legitimately race ahead of the buyer's own
+      // response processing (different muxes). _signForNeedAuth waits at its
+      // top for the response path to record what was actually delivered; a
+      // seller claiming delivery that never happens is rejected here.
+      const observedUnitUsage = requestBilling.observedUnitUsage;
+      // The seller rounds token and unit costs independently before adding
+      // them, so the token part can legitimately take up to maxTokenAcceptable.
+      // The unit validator caps max(sellerTotalCost - maxTokenAcceptable, 0),
+      // so a validated total cannot exceed the token cap plus the unit cap.
+      const claimedUnitCost = sellerTotalCost > maxTokenAcceptable
+        ? sellerTotalCost - maxTokenAcceptable
+        : 0n;
+      const validatedUnits = validateUnitBillingUsageDetails(
+        unitBillingModel,
+        requestBilling.context,
+        report,
+        claimedUnitCost,
+        tolerance,
+        observedUnitUsage,
+      );
+      acceptedUnitCost = validatedUnits.costUsdc;
+      unitUsage = validatedUnits.usage;
+    }
+
+    debugLog(
+      `[BuyerPayment] NeedAuth hybrid billing: token=${tokenEstimate} unit=${acceptedUnitCost} sellerTotal=${sellerTotalCost} — validated`,
+    );
+    return { claimedCost: sellerTotalCost, ...(unitUsage ? { unitUsage } : {}) };
+  }
+
+  /**
    * Validates a NeedAuth and signs the next cumulative authorization. Runs
    * under the seller lock, so it reads the latest signed amount and verified
    * cost. Returns whether a reserve top-up should follow.
@@ -2499,14 +2704,23 @@ export class BuyerPaymentManager {
     const ledger = this._requestLedgers.get(sellerPeerId);
     let record = payload.lastRequestCost != null && payload.requestId ? ledger?.get(payload.requestId) : undefined;
     if (record?.costCounted) record = undefined;
-    if (hasPositiveCost(payload.lastRequestCost) && !record) {
+    const sellerPositive = hasPositiveCost(payload.lastRequestCost);
+    if (sellerPositive && !record) {
       debugWarn(
         `[BuyerPayment] Refusing NeedAuth from ${sellerPeerId.slice(0, 12)}... claiming a cost for request ` +
         `${payload.requestId ?? '(none)'}: nothing is owed for it`,
       );
       return false;
     }
-    if (record && hasPositiveCost(payload.lastRequestCost) !== record.costUsdc > 0n) {
+    // A response whose priced parts all round to zero on the buyer still
+    // allows one base unit per priced part, so a positive claim for it is not
+    // a mismatch: the checks below judge it. A zero claim for it is no
+    // mismatch either: both sides priced it at zero, and it is retired below.
+    const buyerHasClaimableCost = record !== undefined && (
+      record.costUsdc > 0n
+      || (record.costUsdc === 0n && reconciledPricedParts(record) !== undefined)
+    );
+    if (record && (sellerPositive ? !buyerHasClaimableCost : record.costUsdc > 0n)) {
       // One side puts a cost on the request and the other none: the buyer cut
       // the attempt off with nothing it can price, or the frame is for an
       // earlier attempt (a retry keeps the request ID). Nothing counts as
@@ -2514,7 +2728,7 @@ export class BuyerPaymentManager {
       // signed only while it fits the overdraft window.
       payload = { ...payload, lastRequestCost: undefined, billingUsage: undefined };
       record = undefined;
-    } else if (record?.costUsdc === 0n) {
+    } else if (record?.costUsdc === 0n && !sellerPositive) {
       // Both sides put no cost on it: nothing is owed for it, and a worker
       // answer priced at zero is done (it holds no worker slot).
       ledger!.delete(payload.requestId!);
@@ -2545,81 +2759,47 @@ export class BuyerPaymentManager {
       );
       return false;
     }
-    let acceptedServiceCost = 0n;
     let acceptedOutputImages = 0n;
     let acceptedVideoGenerations = 0n;
     let acceptedVideoSeconds = 0n;
     let acceptedInputCharacters = 0n;
     let verifiedCostDelta = 0n;
+    // The seller's claim as sent, and what its own tokens price to at the
+    // buyer's prices for the request when that is lower: both go in the one
+    // warning below.
+    let claimedCost = 0n;
+    let tokenPricedCost: bigint | null = null;
     const reportedInputTokens = BigInt(payload.inputTokens ?? '0');
     const reportedCachedInputTokens = BigInt(payload.cachedInputTokens ?? '0');
     const reportedOutputTokens = BigInt(payload.outputTokens ?? '0');
 
     const unitBillingModel = requestBilling?.unitModel;
+    const tolerance = this._costToleranceFor(requestBilling);
 
     // Validate the seller's claimed cost if reported
     if (payload.billingUsage) {
       // Image billingUsage is surcharge evidence only. Token cost is still
-      // recomputed from the token fields and service pricing below.
+      // recomputed from the token fields and service pricing.
       try {
-        const sellerTotalCost = BigInt(payload.lastRequestCost ?? '0');
-        const sellerFreshExplicit = payload.freshInputTokens != null
-          ? BigInt(payload.freshInputTokens)
-          : null;
-        const freshIn = sellerFreshExplicit ?? (reportedCachedInputTokens > 0n
-          ? BigInt(Math.max(0, Number(reportedInputTokens) - Number(reportedCachedInputTokens)))
-          : reportedInputTokens);
-        const pricing = requestBilling?.tokenPricing ?? this.getSessionPricing(sellerPeerId, buyerService);
-        const tokenEstimate = pricing
-          ? computeCostUsdc(Number(freshIn), Number(reportedOutputTokens), pricing, Number(reportedCachedInputTokens))
-          : 0n;
-        let acceptedUnitCost = 0n;
-        if (!requestBilling || !unitBillingModel) {
-          if (sellerTotalCost > 0n) {
-            throw new Error(
-              "Positive unit billing cost is unverifiable without a unit billing model",
-            );
-          }
-          debugLog(`[BuyerPayment] NeedAuth zero unit billing accepted without unit model`);
-        } else {
-          // The seller's NeedAuth can legitimately race ahead of the buyer's
-          // own response processing (different muxes). Give the response path
-          // a moment to record what was actually delivered before judging the
-          // claim; a seller claiming delivery that never happens still gets
-          // rejected once the wait expires.
-          // Waited for at the top of _signForNeedAuth.
-          const observedUnitUsage = requestBilling.observedUnitUsage;
-          const claimedUnitCost = sellerTotalCost > tokenEstimate
-            ? sellerTotalCost - tokenEstimate
-            : 0n;
-          acceptedUnitCost = validateUnitBillingUsage(
-            unitBillingModel,
-            requestBilling.context,
-            payload.billingUsage,
-            claimedUnitCost,
-            this._costToleranceFor(requestBilling),
-            observedUnitUsage,
-          );
-          const acceptedUnitUsage = unitUsageFromReport(payload.billingUsage);
-          acceptedOutputImages = countUnits(acceptedUnitUsage, 'output_images');
-          acceptedVideoGenerations = countUnits(acceptedUnitUsage, 'video_generations');
-          acceptedVideoSeconds = countUnits(acceptedUnitUsage, 'video_seconds');
-          acceptedInputCharacters = countUnits(acceptedUnitUsage, 'input_characters');
-        }
-
-        const buyerEstimate = tokenEstimate + acceptedUnitCost;
-        if (sellerTotalCost > 0n && buyerEstimate <= 0n) {
-          throw new Error("Positive NeedAuth total cost recomputed to zero");
-        }
-        const maxAcceptable = BigInt(Math.ceil(Number(buyerEstimate) * this._costToleranceFor(requestBilling)));
-        if (sellerTotalCost > maxAcceptable) {
-          throw new Error(`Seller total cost ${sellerTotalCost} exceeds buyer estimate ${buyerEstimate}`);
-        }
-        acceptedServiceCost = sellerTotalCost;
-        verifiedCostDelta += acceptedServiceCost;
-        debugLog(
-          `[BuyerPayment] NeedAuth hybrid billing: token=${tokenEstimate} unit=${acceptedUnitCost} sellerTotal=${sellerTotalCost} — validated`,
+        const validated = this._validateHybridNeedAuthClaim(
+          payload.billingUsage,
+          payload.lastRequestCost,
+          {
+            rawExplicitFresh: payload.freshInputTokens,
+            input: reportedInputTokens,
+            cached: reportedCachedInputTokens,
+            output: reportedOutputTokens,
+          },
+          requestBilling,
+          requestBilling?.tokenPricing ?? this.getSessionPricing(sellerPeerId, buyerService),
+          tolerance,
         );
+        claimedCost = validated.claimedCost;
+        verifiedCostDelta = validated.claimedCost;
+        acceptedOutputImages = countUnits(validated.unitUsage, 'output_images');
+        acceptedVideoGenerations = countUnits(validated.unitUsage, 'video_generations');
+        acceptedVideoSeconds = countUnits(validated.unitUsage, 'video_seconds');
+        acceptedInputCharacters = countUnits(validated.unitUsage, 'input_characters');
       } catch (err) {
         debugWarn(`[BuyerPayment] NeedAuth billingUsage rejected: ${err instanceof Error ? err.message : err}`);
         return false;
@@ -2635,39 +2815,45 @@ export class BuyerPaymentManager {
       const sellerIn = reportedInputTokens;
       const sellerOut = reportedOutputTokens;
       const sellerCached = reportedCachedInputTokens;
-      acceptedServiceCost = sellerCost;
-      // Prefer seller-supplied freshInputTokens to avoid OpenAI-vs-Anthropic
-      // cached-semantics ambiguity (OpenAI: prompt_tokens includes cached;
-      // Anthropic: input_tokens excludes cached). Fall back to OpenAI-style
-      // subtraction for older sellers that don't emit the field.
-      const sellerFreshExplicit = payload.freshInputTokens != null
-        ? BigInt(payload.freshInputTokens)
-        : null;
-
+      // What of the claim counts as verified: the claim, or the most its own
+      // token counts price to at the buyer's prices for the request.
+      let countedCost = sellerCost;
+      claimedCost = sellerCost;
       // Use the buyer's own knowledge of which service it requested, not the seller's claim.
       // A malicious seller could set service to a more expensive model to inflate the ceiling.
       const pricing = requestBilling?.tokenPricing ?? this.getSessionPricing(sellerPeerId, buyerService);
       if (pricing && sellerCost > 0n) {
-        const freshIn = sellerFreshExplicit ?? (sellerCached > 0n
-          ? BigInt(Math.max(0, Number(sellerIn) - Number(sellerCached)))
-          : sellerIn);
-        const buyerEstimate = computeCostUsdc(Number(freshIn), Number(sellerOut), pricing, Number(sellerCached));
-        const maxAcceptable = BigInt(Math.ceil(Number(buyerEstimate) * this._costTolerance));
-        if (buyerEstimate <= 0n && sellerCost > 0n && isUnitBilledProtocol(buyerBillingContext?.serviceApiProtocol)) {
+        // Prefer seller-supplied freshInputTokens to avoid OpenAI-vs-Anthropic
+        // cached-semantics ambiguity (OpenAI: prompt_tokens includes cached;
+        // Anthropic: input_tokens excludes cached). Fall back to OpenAI-style
+        // subtraction via priceUsageUsdc for older sellers that don't emit the field.
+        const { costUsdc: buyerEstimate, priced: tokenPriced } = priceUsageUsdc({
+          inputTokens: sellerIn,
+          cachedInputTokens: sellerCached,
+          outputTokens: sellerOut,
+          ...(payload.freshInputTokens != null ? { freshInputTokens: BigInt(payload.freshInputTokens) } : {}),
+        }, pricing);
+        // Tokens that meet a positive rate but round to zero on the buyer keep
+        // one base unit of rounding.
+        const maxAcceptable = maxAcceptableClaim(buyerEstimate, tolerance, { pricedBeforeRounding: tokenPriced });
+        if (buyerEstimate <= 0n && !tokenPriced && sellerCost > 0n && isUnitBilledProtocol(buyerBillingContext?.serviceApiProtocol)) {
           debugWarn(
             `[BuyerPayment] NeedAuth rejected: positive unit cost recomputed to zero`,
           );
           return false;
         }
-        if (buyerEstimate > 0n && sellerCost > maxAcceptable) {
-          debugWarn(
-            `[BuyerPayment] NeedAuth: seller claimed cost ${sellerCost} exceeds ${this._costTolerance}x buyer estimate ${buyerEstimate} — rejecting`,
+        if ((buyerEstimate > 0n || tokenPriced) && sellerCost > maxAcceptable) {
+          // Not refused: a seller that raised its price mid-channel prices the
+          // same tokens higher than the buyer's prices for the request. Only
+          // the part its tokens price to counts as verified; the rest is
+          // signed only while it fits the overdraft window, like any prompt.
+          tokenPricedCost = buyerEstimate;
+          countedCost = maxAcceptable;
+        } else {
+          debugLog(
+            `[BuyerPayment] NeedAuth: seller cost=${sellerCost} buyer estimate=${buyerEstimate} (in=${sellerIn} cached=${sellerCached} out=${sellerOut}) — validated`,
           );
-          return false;
         }
-        debugLog(
-          `[BuyerPayment] NeedAuth: seller cost=${sellerCost} buyer estimate=${buyerEstimate} (in=${sellerIn} cached=${sellerCached} out=${sellerOut}) — validated`,
-        );
       } else {
         debugLog(
           `[BuyerPayment] NeedAuth: seller cost=${sellerCost} (no local pricing, accepting)`,
@@ -2675,23 +2861,30 @@ export class BuyerPaymentManager {
       }
 
       // Accumulate verified cost from the seller's report
-      verifiedCostDelta += sellerCost;
+      verifiedCostDelta = countedCost;
     }
 
-    // The most of the claim that counts as verified. A seller can honestly
-    // claim more than the response shows (an agent's internal tool turns, a
-    // different usage report), so the frame is not refused: the rest is signed
-    // only while it fits the overdraft window, like any prompt.
-    const verifiableCost = record
-      ? BigInt(Math.ceil(Number(record.costUsdc) * this._costToleranceFor(requestBilling)))
-      : 0n;
-    if (verifiedCostDelta > verifiableCost) {
-      debugWarn(
-        `[BuyerPayment] NeedAuth from ${sellerPeerId.slice(0, 12)}... claims ${verifiedCostDelta} for request ${payload.requestId}; ` +
-        `the buyer's own cost for it is ${record?.costUsdc ?? 0n}: counting ${verifiableCost}`,
-      );
+    // The most of the claim that counts as verified: the buyer's own cost of
+    // the response, plus rounding (one rounding allowance per priced token or
+    // unit part, even one the buyer rounds to zero). That holds for a reply
+    // billed without a unit model that carried no token usage too: the buyer
+    // priced it by the estimate a current seller bills by, from the same
+    // bytes. A seller can claim more than the
+    // response shows (an agent's internal tool turns, a different usage report
+    // or estimator, a price raised mid-channel), so a plain token frame is not
+    // refused: the rest is signed only while it fits the overdraft window,
+    // like any prompt.
+    const verifiableCost = maxClaimForDeliveredResponse(record, tolerance);
+    const recordCapped = verifiedCostDelta > verifiableCost;
+    if (recordCapped) {
       verifiedCostDelta = verifiableCost;
-      if (acceptedServiceCost > verifiableCost) acceptedServiceCost = verifiableCost;
+    }
+    if (recordCapped || tokenPricedCost !== null) {
+      debugWarn(
+        `[BuyerPayment] NeedAuth from ${sellerPeerId.slice(0, 12)}... claims ${claimedCost} for request ${payload.requestId ?? '(none)'}` +
+        (tokenPricedCost !== null ? `; its tokens price to ${tokenPricedCost} at the buyer's prices for the request` : '') +
+        `; the buyer's own cost for it is ${record?.costUsdc ?? 0n}: counting ${verifiedCostDelta}`,
+      );
     }
     // Cap at overdraft limit: verifiedCost + maxPerRequestUsdc, then at reserve ceiling.
     // This prevents a malicious seller from claiming a small cost but requesting the full reserve.
@@ -2733,7 +2926,12 @@ export class BuyerPaymentManager {
         outputTokens: reportedOutputTokens,
         ...(payload.billingUsage ? { unitUsage: unitUsageFromReport(payload.billingUsage) } : {}),
       };
-      const usageMeta = this._advanceByResponse(this._metadata.get(sellerPeerId), record.service ?? buyerService, usage, verifiedCostDelta);
+      const serviceAmount = this._capServiceAttribution(
+        this._metadata.get(sellerPeerId),
+        currentCumulative,
+        claimedCost,
+      );
+      const usageMeta = this._advanceByResponse(this._metadata.get(sellerPeerId), record.service ?? buyerService, usage, serviceAmount);
       const credit = this._creditWorkers(sellerPeerId, usageMeta, 0n, counted, currentCumulative);
       const workerCredit = { due: credit.due, verifiedCost: nextVerifiedCost };
       if (credit.metadata === usageMeta) {
@@ -2749,7 +2947,7 @@ export class BuyerPaymentManager {
           );
           if (!this._isLive(session!)) return;
         }
-        ledger!.set(payload.requestId!, { ...record, costUsdc: 0n, costCounted: true });
+        ledger!.set(payload.requestId!, { ...record, costUsdc: 0n, pricedParts: undefined, costCounted: true });
         this._verifiedCost.set(sellerPeerId, nextVerifiedCost);
         this._commitWorkerCredit(sellerPeerId, credit.due, counted);
         return;
@@ -2831,8 +3029,15 @@ export class BuyerPaymentManager {
     // channel authorization, but must not increment request or token usage.
     const deliveredResponse = payload.lastRequestCost != null || payload.billingUsage != null;
     const signedDelta = effectiveAmount - currentCumulative;
-    const serviceAmountDelta = acceptedServiceCost > 0n
-      ? (acceptedServiceCost < signedDelta ? acceptedServiceCost : signedDelta)
+    // Attribute the signed portion of this response's claim to its service
+    // (never unrelated catch-up or headroom, and never above effectiveAmount),
+    // while verifiedCostDelta stays capped for the overdraft window and worker attribution.
+    const serviceAmountDelta = deliveredResponse && claimedCost > 0n
+      ? this._capServiceAttribution(
+        this._metadata.get(sellerPeerId),
+        effectiveAmount,
+        claimedCost < signedDelta ? claimedCost : signedDelta,
+      )
       : 0n;
     // Attribution only — never cost; mirrors signPerRequestAuth.
     let attributedInputTokens = reportedInputTokens;
@@ -3334,8 +3539,15 @@ export class BuyerPaymentManager {
     let usage: UnitBillingUsage;
     try {
       const observed = billing.observedUnitUsage ?? await this._waitForObservedUnitUsage(requestId, OBSERVED_UNIT_USAGE_WAIT_MS);
-      validateUnitBillingUsage(billing.unitModel, billing.context, payload.billingUsage, state.price, this._costTolerance, observed);
-      usage = observed ?? unitUsageFromReport(payload.billingUsage);
+      const validated = validateUnitBillingUsageDetails(
+        billing.unitModel,
+        billing.context,
+        payload.billingUsage,
+        state.price,
+        this._costToleranceFor(billing),
+        observed,
+      );
+      usage = observed ?? validated.usage;
     } catch (err) {
       debugWarn(`[BuyerPayment] One-off NeedAuth billingUsage rejected: ${err instanceof Error ? err.message : err}`);
       return;

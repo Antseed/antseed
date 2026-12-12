@@ -468,9 +468,9 @@ describe('one-off video channel flow over the real buyer and seller stacks', () 
     await h.settle();
     expect(honest.map((payload) => [payload.requestId, payload.lastRequestCost])).toEqual([['chat-2', CHAT_DELIVERED.toString()]]);
 
-    // The buyer priced chat-2 from the response it received: that much, within
-    // the 1.4x cost tolerance, is verified. The rest of the claim is not.
-    const verified = CHAT_DELIVERED + CHAT_DELIVERED * 14n / 10n;
+    // The buyer priced chat-2 from the response it received: that much, plus two
+    // base units of rounding, is verified. The rest of the claim is not.
+    const verified = CHAT_DELIVERED + CHAT_DELIVERED + 2n;
     expect(h.buyer.getVerifiedCost(h.peer.peerId), 'verified a cost the response does not show').toBe(verified);
     // The seller asked for 6x a chat in total and got what is verified plus the overdraft window.
     expect(h.buyer.getCumulativeAmount(h.peer.peerId)).toBe(6n * CHAT_DELIVERED < verified + 500_000n ? 6n * CHAT_DELIVERED : verified + 500_000n);
@@ -1993,11 +1993,11 @@ describe('one-off video channel flow over the real buyer and seller stacks', () 
     await h.settle();
     expect(spentOnSession(h)).toBe(CHAT_DELIVERED + 700_000n);
     // The mock streams 7,000 output tokens for a request that allows 1,000. The buyer counts chat-2
-    // at the most the request allows within the 1.4x tolerance ($0.14) and signs the rest of the claim
-    // only inside the $0.20 overdraft window: $0.10 + $0.14 + $0.20.
+    // at the most the request allows ($0.10, and two base units of rounding) and signs the rest of the
+    // claim only inside the $0.20 overdraft window: $0.10 + $0.10 + $0.20.
     const firstChannel = h.sessionChannelId();
-    const signedOnFirst = 440_000n;
-    expect(h.buyer.getVerifiedCost(h.peer.peerId)).toBe(CHAT_DELIVERED + 140_000n);
+    const signedOnFirst = 400_002n;
+    expect(h.buyer.getVerifiedCost(h.peer.peerId)).toBe(CHAT_DELIVERED + 100_002n);
     expect(h.buyer.getCumulativeAmount(h.peer.peerId)).toBe(signedOnFirst);
 
     const startedAt = Date.now();
@@ -2025,7 +2025,7 @@ describe('one-off video channel flow over the real buyer and seller stacks', () 
 
   /**
    * The seller answers nothing for the chats in `only` until the test releases them (in the order they arrived),
-   * then bills 1,400 output tokens for a request that allows 1,000: the most the cost tolerance would let through.
+   * then bills 1,400 output tokens for a request that allows 1,000: 1.4 times what the request allows.
    */
   function stalledChats(only: string[]) {
     const gates: Array<() => void> = [];

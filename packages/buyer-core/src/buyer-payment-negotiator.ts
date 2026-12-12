@@ -38,7 +38,7 @@ import type { SellerAddressResolver } from './seller-address-resolver.js';
 import { SellerAuthorizationError } from './seller-address-resolver.js';
 import { parseResponseUsage } from './response-usage.js';
 import { usageForBilling } from './estimated-usage.js';
-import { computeCostUsdc, estimateTokensFromBytesSampled, type ServicePricing } from './pricing.js';
+import { computeCostUsdc, estimateTokensFromBytesSampled, priceUsageUsdc, type ServicePricing } from './pricing.js';
 import { formatUsdc } from './usdc-utils.js';
 import { parseJsonObject, tryParseJsonObject } from '@antseed/protocol/json-codec';
 import { nativeVideoAcceptance, nativeVideoRoute } from '@antseed/api-adapter';
@@ -46,10 +46,10 @@ import type { UnitBillingModelV1, UnitBillingUsage } from '@antseed/protocol/bil
 import type { ServiceApiProtocol } from '@antseed/protocol/service-api';
 import {
   captureUnitBillingContext,
-  computeFinalUnitBilling,
+  computeFinalUnitBillingDetails,
   estimateUnitRequestCost,
   extractUnitResponseUsage,
-  type FinalUnitBillingResult,
+  type FinalUnitBillingDetails,
 } from './unit-billing.js';
 import { AntseedRequestError, buyerFault, peerFault } from './errors.js';
 
@@ -1212,10 +1212,10 @@ export class BuyerPaymentNegotiator {
       }
       return;
     }
-    let unitBilling: FinalUnitBillingResult | null = null;
+    let unitBilling: FinalUnitBillingDetails | null = null;
     if (unitModel && billingEntry && requestFacts) {
       try {
-        unitBilling = computeFinalUnitBilling(unitModel, billingEntry.context, response, requestFacts);
+        unitBilling = computeFinalUnitBillingDetails(unitModel, billingEntry.context, response, requestFacts);
       } catch (err) {
         const observed = extractUnitResponseUsage(billingEntry.context.serviceApiProtocol, response, requestFacts);
         if (requestId) {
@@ -1240,18 +1240,27 @@ export class BuyerPaymentNegotiator {
     const pricing = billingEntry?.tokenPricing
       ?? this._bpm.getSessionPricing(peer.peerId, service)
         ?? this._peerDefaultPricing(peer);
-    const tokenCostUsdc = pricing
-      ? computeCostUsdc(usage.freshInputTokens, usage.outputTokens, pricing, usage.cachedInputTokens)
-      : 0n;
+    const { costUsdc: tokenCostUsdc, priced: tokenPriced } = pricing
+      ? priceUsageUsdc(usage, pricing)
+      : { costUsdc: 0n, priced: false };
     const unitCostUsdc = unitBilling?.costUsdc ?? 0n;
     const costUsdc = tokenCostUsdc + unitCostUsdc;
+    // A priced part keeps its own rounding allowance even when the buyer rounds it to zero.
+    const unitPriced = unitBilling?.priced ?? false;
     if (costUsdc <= 0n && !pricing && !unitBilling) return;
+    const pricedParts = tokenPriced || unitPriced
+      ? {
+        ...(tokenPriced ? { tokenUsdc: tokenCostUsdc } : {}),
+        ...(unitPriced ? { unitUsdc: unitCostUsdc } : {}),
+      }
+      : undefined;
 
     // What the seller may charge for this response, with its NeedAuth or
     // through the buyer's own signing before a close. An error answer is not a
     // delivered response: nothing is owed for it, either way.
     if (requestId && response.statusCode < 400) this._bpm.recordDeliveredResponse(peer.peerId, requestId, {
       costUsdc,
+      ...(pricedParts ? { pricedParts } : {}),
       service,
       usage: {
         inputTokens: BigInt(usage.inputTokens),
