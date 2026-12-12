@@ -8,9 +8,10 @@ import test, { type TestContext } from 'node:test'
 import type { PeerInfo, RequestStreamCallbacks } from '@antseed/node'
 import type { PostHogEvent } from '@antseed/telemetry'
 import { BuyerProxy } from '../proxy/buyer-proxy.js'
-import { streamingSellerStub } from '../proxy/proxy-test-support.js'
+import { repeatSseFrameBeyondInspectionLimit, streamingSellerStub } from '../proxy/proxy-test-support.js'
 import { BuyerTelemetry, ConversationMemory, MAX_ATTEMPT_EVENTS, RequestTrace, RetryMemory, attemptEventProperties, publicModelId, telemetryClientTool } from './buyer.js'
 import { finishReasonFromBody } from './finish-reason.js'
+import type { CompletedPeerDispatch } from '../proxy/dispatch-result.js'
 import { CLIENT_TOOLS, CLI_EVENT_CATALOG } from './catalog.js'
 import { sanitizeEventProperties } from '@antseed/telemetry'
 import { DEFAULT_APP_PROFILES } from '@antseed/connected-apps/defaults'
@@ -629,13 +630,13 @@ test('a stream that stops after some text, with no end signal, is no answer', as
   assert.equal(next['seller_choice'], 'kept_previous')
 })
 
-test('a refusal the protocol adapter leaves out is no answer for the client that asked', async (t) => {
-  // An Anthropic client, an OpenAI chat seller: the adapter carries text, not a refusal delta.
+test('a refusal the protocol adapter carries over is an answer for the client that asked', async (t) => {
+  // An Anthropic client, an OpenAI chat seller: the adapter carries the refusal delta as the answer's text.
   const refusal = chatEvent({ refusal: 'I cannot help with that.' }) + chatEvent({}, 'stop') + 'data: [DONE]\n\n'
   const { streamedTurn, next, bAttempt } = await streamedTurnBetweenAnswers(t, refusal, { path: '/v1/messages' })
-  assert.equal(bAttempt['empty_answer'], true)
-  assert.equal(streamedTurn['seller_choice'], 'no_answer')
-  assert.equal(next['seller_choice'], 'kept_previous')
+  assert.equal(bAttempt['empty_answer'], false)
+  assert.equal(streamedTurn['seller_choice'], 'switched')
+  assert.equal(next['seller_choice'], 'switched', 'A answers after B did')
 })
 
 /**
@@ -657,7 +658,7 @@ test('an end the adapter writes for a stream its seller never ended does not mak
   assert.equal(next['seller_choice'], 'kept_previous')
 })
 
-test('a stream without a content type changes neither the seller health nor the chat route of an automatically chosen seller', async (t) => {
+test('an empty stream sent without a content type is read as the SSE it is served as: an empty answer of an automatically chosen seller', async (t) => {
   const { proxy, telemetry } = await proxyWithTelemetry(t, {}, 200)
   const empty = chatEvent({ content: '' }) + chatEvent({}, 'stop') + 'data: [DONE]\n\n'
   streamingSeller(proxy, empty, {})
@@ -667,11 +668,10 @@ test('a stream without a content type changes neither the seller health nor the 
   const session = '5c0e8a3f-1d72-4b96-a4e8-9f3b2d7c6e10'
   await send(proxy, request({ model: 'gpt-5', stream: true, messages: [{ role: 'user', content: 'hi' }] }, { 'x-claude-code-session-id': session }), new FakeResponse('flushed'))
   await telemetry.close()
-  // As before this change: the seller's own header says nothing, so routing reads no empty answer.
-  assert.deepEqual(health, [`success ${SECRET_PEER}`])
+  // Every check reads the stream as the client gets it, SSE: it had nothing in it.
+  assert.deepEqual(health, [`failure ${SECRET_PEER}`])
   const store = (proxy as any)._conversations
-  assert.equal(store.get(`claude-code:${session}`)?.pinnedModel, `${SECRET_PEER}@gpt-5`)
-  // The client got the stream as SSE, with nothing in it: no answer for attribution.
+  assert.equal(store.get(`claude-code:${session}`)?.pinnedModel, null, 'an empty answer does not make the seller the chat\'s route')
   assert.equal(store.lastAnsweredBy(`claude-code:${session}`), null)
 })
 
@@ -970,6 +970,27 @@ test('finish reason: read from each protocol, streamed or whole', () => {
   assert.equal(finishReasonFromBody('application/json', json({ data: [] })), 'unknown')
 })
 
+test('finish reason: read from a stream longer than 4 MiB, to its end', () => {
+  const frame = (event: object) => `data: ${JSON.stringify(event)}\n\n`
+  const chat = repeatSseFrameBeyondInspectionLimit(frame({ choices: [{ delta: { content: 'x'.repeat(1000) } }] }))
+  assert.equal(finishReasonFromBody('text/event-stream', Buffer.from(chat + frame({ choices: [{ delta: {}, finish_reason: 'stop' }] }) + 'data: [DONE]\n\n')), 'stop')
+  // A >4 MiB Responses stream whose final event fits under the 4 MiB per-event cap reads every field natively.
+  const largeOutput = [{ type: 'message', content: [{ type: 'output_text', text: 'y'.repeat(100 * 1024) }] }]
+  const responses = (extra: string, last: object) => Buffer.from(
+    repeatSseFrameBeyondInspectionLimit(frame({ type: 'response.output_text.delta', delta: 'x'.repeat(1000) }))
+    + extra
+    + `event: ${(last as { type: string }).type}\n` + frame(last),
+  )
+  assert.equal(finishReasonFromBody('text/event-stream', responses('', { type: 'response.completed', response: { status: 'completed', output: largeOutput } })), 'stop')
+  assert.equal(finishReasonFromBody('text/event-stream', responses('', { type: 'response.incomplete', response: { status: 'incomplete', output: largeOutput, incomplete_details: { reason: 'max_output_tokens' } } })), 'length')
+  // When the single final event itself exceeds 4 MiB, its event name and previously streamed tool calls still set the finish reason.
+  const hugeOutput = [{ type: 'message', content: [{ type: 'output_text', text: 'y'.repeat(5 * 1024 * 1024) }] }]
+  const toolItem = { type: 'function_call', name: 'f', arguments: '{}' }
+  assert.equal(finishReasonFromBody('text/event-stream', responses('', { type: 'response.completed', response: { status: 'completed', output: hugeOutput } })), 'stop')
+  assert.equal(finishReasonFromBody('text/event-stream', responses(frame({ type: 'response.output_item.added', item: toolItem }), { type: 'response.completed', response: { status: 'completed', output: [...hugeOutput, toolItem] } })), 'tool_call')
+  assert.equal(finishReasonFromBody('text/event-stream', responses('', { type: 'response.incomplete', response: { status: 'incomplete', output: hugeOutput, incomplete_details: { reason: 'max_output_tokens' } } })), 'other')
+})
+
 test('retry memory: a repeat of a request that did not succeed is a retry; a repeat after success is not', () => {
   const memory = new RetryMemory(60_000)
   assert.equal(memory.seen('a', 0), false, 'first copy')
@@ -1023,7 +1044,7 @@ test('an error answered straight to the client keeps what its text says, on the 
     const trace = new RequestTrace(0, true)
     trace.noteAttempt(SECRET_PEER, 0)
     trace.noteAnswered(10, status, false, { body: Buffer.from(body), buyerFault })
-    trace.noteAttemptResult({ done: true }, status, 20)
+    trace.noteAttemptResult({ done: true, outcome: 'completed' }, status, 20)
     const props = trace.finish(status, false, 30)!
     assert.equal(props['failure_reason'], reason, `request: ${status} ${body}`)
     assert.equal(attemptEventProperties(trace)[0]!['failure_reason'], reason, `attempt: ${status} ${body}`)
@@ -1152,7 +1173,7 @@ test('buyer_seller_attempt: one per attempt, capped, and only catalog values', (
   }
   // The seller that finally answered, after more attempts than the cap.
   trace.noteAttempt('2'.repeat(40), 500)
-  trace.noteAttemptResult({ done: true }, 200, 520)
+  trace.noteAttemptResult({ done: true, outcome: 'completed' }, 200, 520)
   trace.finish(200, false, 600)
   const attempts = attemptEventProperties(trace)
   assert.equal(attempts.length, MAX_ATTEMPT_EVENTS)
@@ -1171,7 +1192,7 @@ test('buyer_seller_attempt: one per attempt, capped, and only catalog values', (
   empty.noteAttempt(SECRET_PEER, 0)
   empty.noteAttemptResult({ done: false, statusCode: 200, responseBody: Buffer.from('{}'), errorMessage: null, emptyAnswer: true }, 0, 10)
   empty.noteAttempt('2'.repeat(40), 10)
-  empty.noteAttemptResult({ done: true }, 200, 30)
+  empty.noteAttemptResult({ done: true, outcome: 'completed' }, 200, 30)
   empty.finish(200, false, 30)
   const [held, answered] = attemptEventProperties(empty)
   assert.equal(held!['failure_reason'], 'empty_answer')
@@ -1181,7 +1202,7 @@ test('buyer_seller_attempt: one per attempt, capped, and only catalog values', (
 
   const cancelled = new RequestTrace(0, true)
   cancelled.noteAttempt(SECRET_PEER, 0)
-  cancelled.noteAttemptResult({ done: true, interrupted: 'cancelled' }, 499, 10)
+  cancelled.noteAttemptResult({ done: true, outcome: 'cancelled' }, 499, 10)
   cancelled.finish(499, true, 10)
   assert.equal(attemptEventProperties(cancelled)[0]!['outcome'], 'cancelled')
   assert.equal(attemptEventProperties(new RequestTrace(0, true)).length, 0, 'no attempt, no event')
@@ -1430,4 +1451,46 @@ test('gateway_step: consent is read live, and a failing observer never breaks th
   const record = store.recordAudit({ actor: { kind: 'cli', id: null }, action: 'key.create' })
   assert.equal(record.action, 'key.create')
   assert.equal(store.listAudit().entries.length, 1)
+})
+
+test('buyer_seller_attempt: each way a dispatch finished is recorded as it was', () => {
+  const SELLER = '3'.repeat(40)
+  const cases: Array<{ result: CompletedPeerDispatch; status: number; firstByte?: boolean; outcome: string; failureReason: string; emptyAnswer: boolean; unfinished?: boolean; answered: boolean }> = [
+    { result: { done: true, outcome: 'completed' }, status: 200, outcome: 'success', failureReason: 'none', emptyAnswer: false, answered: true },
+    { result: { done: true, outcome: 'empty' }, status: 200, outcome: 'success', failureReason: 'none', emptyAnswer: true, answered: false },
+    { result: { done: true, outcome: 'incomplete-client-answer', reason: 'empty' }, status: 200, outcome: 'success', failureReason: 'none', emptyAnswer: true, answered: false },
+    { result: { done: true, outcome: 'incomplete-client-answer', reason: 'unfinished' }, status: 200, outcome: 'success', failureReason: 'none', emptyAnswer: false, unfinished: true, answered: false },
+    { result: { done: true, outcome: 'seller-interrupted', reason: 'stream-error' }, status: 200, firstByte: true, outcome: 'failed', failureReason: 'seller_dropped_mid_answer', emptyAnswer: false, answered: false },
+    { result: { done: true, outcome: 'seller-interrupted', reason: 'missing-end-signal' }, status: 200, outcome: 'failed', failureReason: 'seller_dropped_before_output', emptyAnswer: false, unfinished: true, answered: false },
+    { result: { done: true, outcome: 'buyer-interrupted' }, status: 200, outcome: 'failed', failureReason: 'local_error', emptyAnswer: false, answered: false },
+    { result: { done: true, outcome: 'cancelled' }, status: 499, outcome: 'cancelled', failureReason: 'none', emptyAnswer: false, answered: false },
+  ]
+  for (const { result, status, firstByte, outcome, failureReason, emptyAnswer, unfinished = false, answered } of cases) {
+    const label = JSON.stringify(result)
+    const trace = new RequestTrace(0, true)
+    trace.model = 'gpt-5'
+    trace.noteAttempt(SELLER, 0)
+    if (firstByte) trace.noteFirstByte(5)
+    trace.noteAttemptResult(result, status, 10)
+    const record = trace.attemptRecords()[0]!.result!
+    assert.equal(record.outcome, outcome, label)
+    assert.equal(record.failureReason, failureReason, label)
+    assert.equal(record.emptyAnswer, emptyAnswer, label)
+    assert.equal(record.unfinished === true, unfinished, label)
+    assert.equal(trace.answeringSeller('success'), answered ? SELLER : null, label)
+    trace.finish(status, false, 20)
+    const [attempt] = attemptEventProperties(trace)
+    assert.equal(attempt!['outcome'], outcome, label)
+    assert.equal(attempt!['failure_reason'], failureReason, label)
+    assert.equal(attempt!['empty_answer'], emptyAnswer, label)
+    assert.deepEqual(sanitizeEventProperties(CLI_EVENT_CATALOG, 'buyer_seller_attempt', attempt!), attempt, label)
+  }
+
+  // A video download marks its interruption on the trace and returns a completed dispatch.
+  const video = new RequestTrace(0, true)
+  video.noteAttempt(SELLER, 0)
+  video.noteFirstByte(5)
+  video.interrupted = 'seller'
+  video.noteAttemptResult({ done: true, outcome: 'completed' }, 200, 10)
+  assert.equal(video.attemptRecords()[0]!.result!.failureReason, 'seller_dropped_mid_answer')
 })

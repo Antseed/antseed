@@ -24,11 +24,12 @@ const IDLE_MS = 30 * 60_000
 const MAX_SESSIONS = 64
 const SWEEP_MS = 60_000
 
-/** Dashboard actions that start a wallet transaction; recorded in the audit log. */
+/** Dashboard actions that start a wallet transaction, or change which colony pools it shows; recorded in the audit log. */
 const ACTION_PATHS = new Set([
   'positions/stake', 'positions/move', 'positions/split', 'positions/merge', 'positions/extend', 'positions/max-lock', 'positions/withdraw',
   'rewards/claim', 'rewards/restake', 'rewards/stake-usage', 'rewards/compound',
   'verification/submit', 'seller/register', 'seller/claim-starter',
+  'colony-pools/claim', 'colony-pools/link', 'colony-pools/forget',
 ])
 
 interface Session {

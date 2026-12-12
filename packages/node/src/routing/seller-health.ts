@@ -54,6 +54,16 @@ export const MAX_REPORTED_SUCCESS_PRIOR = 0.95
 const SELLER_WIDE_WEIGHT = 0.5
 const DEFAULT_FIRST_TOKEN_MS = 4_000
 const DEFAULT_TOKENS_PER_SECOND = 50
+/** At least this share of an answer without a stream counts as the wait for its start... */
+const NON_STREAMED_MIN_START_SHARE = 0.1
+/** ...up to this much: a long answer is no sign of a long wait. */
+const NON_STREAMED_MAX_START_FLOOR_MS = 1_000
+/**
+ * One answer proves at most this many times the speed the buyer's record already counted for the seller (its
+ * measured speed, or the default while it has none, and what its answers proved), so a single answer that came
+ * back in no time (a cached or canned one) cannot make the seller look many times faster.
+ */
+const MAX_PROVEN_SPEED_STEP = 2
 const LATENCY_EMA_ALPHA = 0.3
 const MIN_THROUGHPUT_TOKENS = 20
 const MAX_ENTRIES = 2_048
@@ -69,8 +79,22 @@ export type SellerHealthStats = {
   decayedAt: number
   /** Typical time until the answer starts, in ms. */
   firstTokenMs: number | null
+  /**
+   * Typical time until a streamed answer starts, in ms. Kept separate from
+   * `firstTokenMs` so start times estimated for answers without a stream do
+   * not displace directly measured streaming latency.
+   */
+  streamFirstTokenMs?: number | null
   /** Typical output speed once the answer streams. */
   tokensPerSecond: number | null
+  /**
+   * Moving average of capped whole-answer throughput samples, including time
+   * spent waiting for the answer to start. This estimate can fall as slower
+   * samples arrive; route scoring uses it when it exceeds the otherwise
+   * selected speed, except that streaming requests keep directly measured
+   * streaming throughput when available.
+   */
+  provenTokensPerSecond?: number | null
   lastSuccessAt: number
   lastFailureAt: number
   lastFailureReason: string | null
@@ -97,7 +121,9 @@ function emptyStats(now: number): SellerHealthStats {
     failures: 0,
     decayedAt: now,
     firstTokenMs: null,
+    streamFirstTokenMs: null,
     tokensPerSecond: null,
+    provenTokensPerSecond: null,
     lastSuccessAt: 0,
     lastFailureAt: 0,
     lastFailureReason: null,
@@ -110,6 +136,10 @@ function ema(previous: number | null, sample: number): number {
 
 function finiteNonNegative(value: unknown): value is number {
   return typeof value === 'number' && Number.isFinite(value) && value >= 0
+}
+
+function positiveThroughputOrNull(value: unknown): number | null {
+  return finiteNonNegative(value) && value > 0 ? value : null
 }
 
 export function sellerHealthKey(peerId: string, serviceId: string | null | undefined): string {
@@ -144,18 +174,33 @@ export class SellerHealthBook {
     this._update(peerId, serviceId, now, (stats) => {
       const next = { ...stats, successes: stats.successes + 1, lastSuccessAt: now }
       if (!timing) return next
-      const outputTokens = timing.outputTokens ?? 0
-      const firstTokenMs = finiteNonNegative(timing.firstTokenMs) ? timing.firstTokenMs : null
+      const outputTokens = finiteNonNegative(timing.outputTokens) ? timing.outputTokens : 0
+      // Time to the first frame for a stream, or time to the full reply otherwise.
+      const initialResponseMs = finiteNonNegative(timing.firstTokenMs) ? timing.firstTokenMs : null
+      const streamMs = finiteNonNegative(timing.streamMs) ? timing.streamMs : null
+      // The answer's tokens over its whole time are a speed the seller at
+      // least reached, since part of that time was the wait for the start.
+      const wholeMs = timing.streamed
+        ? (initialResponseMs !== null && streamMs !== null ? initialResponseMs + streamMs : null)
+        : initialResponseMs
+      const provenSample = throughputSample(outputTokens, wholeMs)
+      if (provenSample !== null) {
+        const most = MAX_PROVEN_SPEED_STEP * wholeAnswerTokensPerSecond(stats)
+        next.provenTokensPerSecond = ema(stats.provenTokensPerSecond ?? null, Math.min(provenSample, most))
+      }
       if (timing.streamed) {
-        if (firstTokenMs !== null) next.firstTokenMs = ema(stats.firstTokenMs, firstTokenMs)
-        if (outputTokens >= MIN_THROUGHPUT_TOKENS && finiteNonNegative(timing.streamMs) && timing.streamMs > 0) {
-          next.tokensPerSecond = ema(stats.tokensPerSecond, outputTokens / (timing.streamMs / 1000))
+        if (initialResponseMs !== null) {
+          next.firstTokenMs = ema(stats.firstTokenMs, initialResponseMs)
+          next.streamFirstTokenMs = ema(stats.streamFirstTokenMs ?? null, initialResponseMs)
         }
-      } else if (firstTokenMs !== null) {
-        // Only the whole duration is known: take out the generation time at
-        // the speed seen so far to estimate when the answer would have started.
-        const tokensPerSecond = stats.tokensPerSecond ?? DEFAULT_TOKENS_PER_SECOND
-        next.firstTokenMs = ema(stats.firstTokenMs, Math.max(0, firstTokenMs - (outputTokens / tokensPerSecond) * 1000))
+        const measuredSample = throughputSample(outputTokens, streamMs)
+        if (measuredSample !== null) next.tokensPerSecond = ema(stats.tokensPerSecond, measuredSample)
+      } else if (wholeMs !== null) {
+        // Only the whole time is known: take out the generation time, at the speed this answer has just
+        // updated, to estimate when it started. Where that leaves nothing, a share of the answer counts.
+        const generationMs = estimateGenerationMs(outputTokens, wholeAnswerTokensPerSecond(next))
+        const leastStartMs = Math.min(wholeMs * NON_STREAMED_MIN_START_SHARE, NON_STREAMED_MAX_START_FLOOR_MS)
+        next.firstTokenMs = ema(stats.firstTokenMs, Math.max(leastStartMs, wholeMs - generationMs))
       }
       return next
     })
@@ -246,12 +291,22 @@ export class SellerHealthBook {
       const lastSuccessAt = finiteNonNegative(value.lastSuccessAt) ? Math.min(value.lastSuccessAt, now) : 0
       const lastFailureAt = finiteNonNegative(value.lastFailureAt) ? Math.min(value.lastFailureAt, now) : 0
       if (now - Math.max(lastSuccessAt, lastFailureAt) >= RETENTION_MS) continue
+      const firstTokenMs = finiteNonNegative(value.firstTokenMs) ? value.firstTokenMs : null
+      const tokensPerSecond = positiveThroughputOrNull(value.tokensPerSecond)
+      // A record saved before stream starts were kept apart holds them inside `firstTokenMs` only. A measured
+      // speed says the seller streamed, so its stream start goes on from that figure: the next stream then
+      // moves the timeout for a streamed answer a step, and does not replace it.
+      const streamFirstTokenMs = value.streamFirstTokenMs === undefined && tokensPerSecond !== null
+        ? firstTokenMs
+        : finiteNonNegative(value.streamFirstTokenMs) ? value.streamFirstTokenMs : null
       book._entries.set(item[0], {
         successes: finiteNonNegative(value.successes) ? Math.min(value.successes, 1e6) : 0,
         failures: finiteNonNegative(value.failures) ? Math.min(value.failures, 1e6) : 0,
         decayedAt,
-        firstTokenMs: finiteNonNegative(value.firstTokenMs) ? value.firstTokenMs : null,
-        tokensPerSecond: finiteNonNegative(value.tokensPerSecond) && value.tokensPerSecond > 0 ? value.tokensPerSecond : null,
+        firstTokenMs,
+        streamFirstTokenMs,
+        tokensPerSecond,
+        provenTokensPerSecond: positiveThroughputOrNull(value.provenTokensPerSecond),
         lastSuccessAt,
         lastFailureAt,
         lastFailureReason: typeof value.lastFailureReason === 'string' ? value.lastFailureReason.slice(0, 200) : null,
@@ -267,8 +322,8 @@ export function successProbability(stats: SellerHealthStats | null, prior = SELL
   return (successes + SELLER_HEALTH_PRIOR_WEIGHT * prior) / (successes + failures + SELLER_HEALTH_PRIOR_WEIGHT)
 }
 
-/** Size of the request being routed, for weighing price against time. */
-export type RouteRequestShape = { inputTokens: number; outputTokens: number }
+/** Size and delivery mode of the request being routed, for weighing price against time. */
+export type RouteRequestShape = { inputTokens: number; outputTokens: number; streamed?: boolean }
 
 export type AdaptiveRouteInput = {
   peerId: string
@@ -318,6 +373,12 @@ export type AdaptiveRouteScore = {
   /** Not observed within `SELLER_STALE_AFTER_MS`, or never. */
   stale: boolean
   stats: SellerHealthStats | null
+  /**
+   * The buyer's own figures that `expectedSeconds` counts for this request. Null where it counts the seller's
+   * reported figure or the network's typical one instead.
+   */
+  observedFirstTokenMs: number | null
+  observedTokensPerSecond: number | null
 }
 
 export type NetworkSpeed = { firstTokenMs: number; tokensPerSecond: number }
@@ -329,10 +390,43 @@ function median(values: number[]): number | null {
   return sorted.length % 2 ? sorted[middle]! : (sorted[middle - 1]! + sorted[middle]!) / 2
 }
 
+/** When the buyer saw the seller's answers start: for a streamed request, on its streams when it has any. */
+function observedFirstTokenMs(stats: SellerHealthStats | null, streamed = false): number | null {
+  return (streamed ? stats?.streamFirstTokenMs : null) ?? stats?.firstTokenMs ?? null
+}
+
+/**
+ * The buyer's own speed for a seller, or null where `fallback` (the speed it reports, or the network's typical
+ * one) counts instead. A streamed request counts the speed measured on the seller's streams. Any other request,
+ * and a seller with no streams yet, counts the speed its whole answers prove when that is higher than the
+ * measured speed, or than `fallback` while there is none: a lower one says nothing against either.
+ */
+function observedTokensPerSecond(stats: SellerHealthStats | null, streamed: boolean, fallback: number): number | null {
+  const measured = stats?.tokensPerSecond ?? null
+  if (streamed && measured !== null) return measured
+  const proven = stats?.provenTokensPerSecond ?? 0
+  return proven > (measured ?? fallback) ? proven : measured
+}
+
+/** The speed the buyer's own record gives a seller's whole answers: the default until it has measured or proved one. */
+function wholeAnswerTokensPerSecond(stats: SellerHealthStats): number {
+  return observedTokensPerSecond(stats, false, DEFAULT_TOKENS_PER_SECOND) ?? DEFAULT_TOKENS_PER_SECOND
+}
+
+/** Tokens a second over a time, for an answer long enough to tell; null otherwise. */
+function throughputSample(outputTokens: number, durationMs: number | null): number | null {
+  return outputTokens >= MIN_THROUGHPUT_TOKENS && durationMs !== null && durationMs > 0
+    ? outputTokens / (durationMs / 1000)
+    : null
+}
+
 /** Typical speed among sellers the buyer has measured, used for sellers it has not. */
-export function networkSpeed(stats: Array<SellerHealthStats | null>): NetworkSpeed {
+export function networkSpeed(stats: Array<SellerHealthStats | null>, streamed = false): NetworkSpeed {
   return {
-    firstTokenMs: median(stats.flatMap((entry) => entry?.firstTokenMs != null ? [entry.firstTokenMs] : [])) ?? DEFAULT_FIRST_TOKEN_MS,
+    firstTokenMs: median(stats.flatMap((entry) => {
+      const ms = observedFirstTokenMs(entry, streamed)
+      return ms != null ? [ms] : []
+    })) ?? DEFAULT_FIRST_TOKEN_MS,
     tokensPerSecond: median(stats.flatMap((entry) => entry?.tokensPerSecond != null ? [entry.tokensPerSecond] : [])) ?? DEFAULT_TOKENS_PER_SECOND,
   }
 }
@@ -346,8 +440,11 @@ export function scoreAdaptiveRoute(
   timeValueUsdPerSecond = DEFAULT_TIME_VALUE_USD_PER_SECOND,
 ): AdaptiveRouteScore {
   const probability = successProbability(stats, reportedSuccessPrior(input.reported) ?? SELLER_SUCCESS_PRIOR)
-  const firstTokenMs = stats?.firstTokenMs ?? input.reported?.firstTokenMsP50 ?? network.firstTokenMs
-  const tokensPerSecond = stats?.tokensPerSecond ?? input.reported?.tokensPerSecondP50 ?? network.tokensPerSecond
+  const ownFirstTokenMs = observedFirstTokenMs(stats, shape.streamed)
+  const firstTokenMs = ownFirstTokenMs ?? input.reported?.firstTokenMsP50 ?? network.firstTokenMs
+  const fallbackSpeed = input.reported?.tokensPerSecondP50 ?? network.tokensPerSecond
+  const ownTokensPerSecond = observedTokensPerSecond(stats, shape.streamed === true, fallbackSpeed)
+  const tokensPerSecond = ownTokensPerSecond ?? fallbackSpeed
   const expectedSeconds = firstTokenMs / 1000 + shape.outputTokens / Math.max(1, tokensPerSecond)
     + (input.channelOpen === false ? NEW_RESERVE_SECONDS : 0)
   const expectedPriceUsd = finiteNonNegative(input.requestUsd)
@@ -367,6 +464,8 @@ export function scoreAdaptiveRoute(
     unhealthy: probability < UNHEALTHY_SUCCESS_PROBABILITY,
     stale: now - lastObservedAt >= SELLER_STALE_AFTER_MS,
     stats,
+    observedFirstTokenMs: ownFirstTokenMs,
+    observedTokensPerSecond: ownTokensPerSecond,
   }
 }
 
@@ -418,7 +517,7 @@ export function orderAdaptiveRoutes<T>(
     const { peerId, serviceId } = inputs.get(candidate)!
     return [candidate, book.stats(peerId, serviceId, now)]
   }))
-  const network = networkSpeed([...stats.values()])
+  const network = networkSpeed([...stats.values()], shape.streamed)
   const scores = new Map(candidates.map((candidate) => [
     candidate,
     scoreAdaptiveRoute(inputs.get(candidate)!, stats.get(candidate)!, shape, network, now, options.timeValueUsdPerSecond),
@@ -517,7 +616,19 @@ function rendezvousPick<T>(pool: T[], weights: number[], peerId: (candidate: T) 
  * Null when the buyer has too little data on the seller to judge.
  */
 export function adaptiveFirstTokenTimeoutMs(stats: SellerHealthStats | null, expectedOutputTokens: number, streamed: boolean): number | null {
-  if (!stats || stats.firstTokenMs === null || stats.successes < 2) return null
-  const generationMs = streamed ? 0 : (expectedOutputTokens / (stats.tokensPerSecond ?? DEFAULT_TOKENS_PER_SECOND)) * 1000
-  return Math.round(Math.min(120_000, Math.max(30_000, 4 * (stats.firstTokenMs + generationMs))))
+  if (!stats || stats.successes < 2) return null
+  // A streamed answer is timed on the seller's stream starts alone, once it has any: its answers without a
+  // stream, fast or slow, say nothing about when a stream starts.
+  const firstTokenMs = observedFirstTokenMs(stats, streamed)
+  if (firstTokenMs === null) return null
+  // A timeout that is too short fails an answer that would have come, and the
+  // expected tokens are a guess: count only a speed measured on streams, not
+  // the higher one the seller's answers may prove.
+  const generationMs = streamed ? 0 : estimateGenerationMs(expectedOutputTokens, stats.tokensPerSecond ?? DEFAULT_TOKENS_PER_SECOND)
+  return Math.round(Math.min(120_000, Math.max(30_000, 4 * (firstTokenMs + generationMs))))
+}
+
+/** How long an answer's tokens take to generate at a speed. */
+function estimateGenerationMs(outputTokens: number, tokensPerSecond: number): number {
+  return (outputTokens / tokensPerSecond) * 1000
 }

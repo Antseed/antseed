@@ -1,10 +1,12 @@
 import type { PeerAnnouncer } from './discovery/announcer.js';
+import { WORKER_E2E_CAPABILITY } from './colony-pool/worker-crypto.js';
+import { envelopePayment, sealedResponseWorker } from './colony-pool/worker-payment.js';
 import type {
   Provider,
   ProviderRequestRefusal,
   ProviderStreamCallbacks,
 } from './interfaces/seller-provider.js';
-import { ANTSEED_ATTEST_PATH, ANTSEED_CHANNEL_BINDING_HEADER, type Prover } from './interfaces/plugin.js';
+import { ANTSEED_ATTEST_PATH, ANTSEED_CHANNEL_BINDING_HEADER, ANTSEED_PROVIDER_CONTROL_PATH, type Prover } from './interfaces/plugin.js';
 import type { SellerSessionTracker } from './metering/seller-session-tracker.js';
 import type { PaymentMux } from './p2p/payment-mux.js';
 import type { Identity } from './p2p/identity.js';
@@ -42,6 +44,7 @@ import type {
 } from './types/http.js';
 import {
   computeCostUsdc,
+  computeUsageCostUsdc,
   estimateTokensFromBytesSampled,
 } from './payments/pricing.js';
 import { debugLog, debugWarn, isContentFreeLogging } from './utils/debug.js';
@@ -81,6 +84,7 @@ import { ExposedSseStream, exposedJsonBody, type SellerCost } from './utils/resp
 import { usageForBilling } from '@antseed/buyer-core';
 import { isCanonicalRequestPath } from './proxy/request-path.js';
 import { SERVICE_REQUIRED, billedRequestBody, requestedMaxOutputTokens, type BilledRequestBody } from './requested-service.js';
+import { FreeRouteLimiter } from './free-route-limiter.js';
 import { buildSelfHealthErrorResponse, buildUpstreamRateLimitedResponse, buildUpstreamUnavailableResponse, describeUpstreamError, isUpstreamAccountError, isUpstreamFailureStatus, isVideoDownloadBusy, upstreamBotBlock } from './health/self-health-error.js';
 import type { ServicePerformanceTracker } from './health/service-performance.js';
 import { StreamOutcome } from './health/stream-outcome.js';
@@ -283,10 +287,10 @@ interface BuyerUsageHold {
 
 /** Output reserved against buyer limits for a running request that sets no output maximum. */
 const DEFAULT_OUTPUT_RESERVATION_TOKENS = 8_192;
-/** Per-buyer rate limit for the free attestation route. */
-const ATTEST_RATE_WINDOW_MS = 60_000;
+/** Per-buyer limit a minute for the free attestation route (its remote address gets ten buyers' worth). */
 const ATTEST_RATE_MAX_PER_WINDOW = 10;
-const ATTEST_RATE_MAX_TRACKED_PEERS = 1024;
+/** Per-buyer limit a minute for free provider control routes (its remote address gets ten buyers' worth). */
+const CONTROL_RATE_MAX_PER_WINDOW = 30;
 /**
  * Handles all seller-side request processing: provider matching, execution,
  * cost tracking, payment auth checks, and load management.
@@ -303,7 +307,8 @@ export class SellerRequestHandler {
   private readonly _requestedServices = new WeakMap<SerializedHttpRequest, RequestedService>();
   /** Per channel: the highest spend a catch-up NeedAuth was already sent for, so parked requests ask once. */
   private readonly _catchUpPrompted = new Map<string, bigint>();
-  private readonly _attestRateWindows = new Map<string, { start: number; count: number }>();
+  private readonly _attestLimiter = new FreeRouteLimiter({ maxPerPeer: ATTEST_RATE_MAX_PER_WINDOW });
+  private readonly _controlLimiter = new FreeRouteLimiter({ maxPerPeer: CONTROL_RATE_MAX_PER_WINDOW });
   /** The provider and service pairs already reported as sending no usage figure; each is reported once. */
   private readonly _usageMissingReported = new Set<string>();
   private _metadataRefreshTimer: ReturnType<typeof setTimeout> | null = null;
@@ -318,24 +323,31 @@ export class SellerRequestHandler {
     ));
   }
 
-  private _allowAttest(buyerPeerId: string): boolean {
-    const now = Date.now();
-    const win = this._attestRateWindows.get(buyerPeerId);
-    if (!win || now - win.start >= ATTEST_RATE_WINDOW_MS) {
-      if (this._attestRateWindows.size >= ATTEST_RATE_MAX_TRACKED_PEERS) {
-        for (const [peer, w] of this._attestRateWindows) {
-          if (now - w.start >= ATTEST_RATE_WINDOW_MS) this._attestRateWindows.delete(peer);
-        }
-        if (!this._attestRateWindows.has(buyerPeerId) && this._attestRateWindows.size >= ATTEST_RATE_MAX_TRACKED_PEERS) {
-          return false;
-        }
-      }
-      this._attestRateWindows.set(buyerPeerId, { start: now, count: 1 });
-      return true;
+  /** Free provider control routes: no payment or metering, rate limited per buyer and remote address. */
+  private async _handleProviderControl(request: SerializedHttpRequest, buyerPeerId: string, remoteAddress: string | null): Promise<SerializedHttpResponse> {
+    const problem = (statusCode: number, message: string, code: string): SerializedHttpResponse => ({
+      requestId: request.requestId,
+      statusCode,
+      headers: { 'content-type': 'application/json' },
+      body: new TextEncoder().encode(JSON.stringify({ error: { message, type: 'invalid_request_error', code } })),
+    });
+    const service = this._extractRequestedService(request);
+    // The provider the buyer routes the service to, when it names one (as for any request).
+    const requestedProvider = this._extractRequestedProvider(request);
+    const provider = service
+      ? this._deps.providers.find((p) => p.handleControlRequest && p.services.includes(service)
+        && (!requestedProvider || this._matchesRequestedProvider(p, requestedProvider)))
+      : undefined;
+    if (!provider?.handleControlRequest) return problem(404, `No provider offers control routes for ${service ?? 'this request'}.`, 'control_route_not_found');
+    if (!this._controlLimiter.allow(buyerPeerId, remoteAddress)) {
+      return problem(429, 'Control route rate limit exceeded.', 'rate_limited');
     }
-    if (win.count >= ATTEST_RATE_MAX_PER_WINDOW) return false;
-    win.count += 1;
-    return true;
+    try {
+      return { ...(await provider.handleControlRequest(request)), requestId: request.requestId };
+    } catch (err) {
+      debugWarn(`[SellerHandler] ${provider.name} control route failed: ${err instanceof Error ? err.message : err}`);
+      return problem(500, 'Control route failed.', 'control_route_failed');
+    }
   }
 
   /**
@@ -352,6 +364,17 @@ export class SellerRequestHandler {
       maxUploadBodyBytes: this._deps.maxUploadBodyBytes,
       sharedUploadBudget: this._inFlightRequestBytes,
     });
+    // Aborts when the buyer cancels the request or its connection ends: a colony pool then drops it, waiting or running.
+    let watchingConnection = false;
+    const isEnded = (state: ConnectionState): boolean => state === ConnectionState.Closed || state === ConnectionState.Failed;
+    const requestSignal = (requestId: string): AbortSignal | undefined => {
+      if (!watchingConnection) {
+        watchingConnection = true;
+        conn.on('stateChange', (state: ConnectionState) => { if (isEnded(state)) mux.abortRequests(); });
+      }
+      if (isEnded(conn.state)) mux.abortRequests();
+      return mux.requestSignal(requestId);
+    };
 
     /** A request's buyer-limit reservation, finished with the tokens it used however the request ends. */
     const handleProxyRequest = async (request: SerializedHttpRequest, usageHold: BuyerUsageHold): Promise<void> => {
@@ -385,6 +408,11 @@ export class SellerRequestHandler {
         return;
       }
 
+      if (pathOnly.startsWith(ANTSEED_PROVIDER_CONTROL_PATH + '/')) {
+        mux.sendProxyResponse(await this._handleProviderControl(request, buyerPeerId, conn.remoteAddress));
+        return;
+      }
+
       if (pathOnly.startsWith(ANTSEED_ATTEST_PATH + '/')) {
         let verifierId: string;
         try {
@@ -414,7 +442,7 @@ export class SellerRequestHandler {
         }
         // Rate-limit only the expensive path (quote generation); cheap 400/404
         // rejections above don't consume a buyer's attestation quota.
-        if (!this._allowAttest(buyerPeerId)) {
+        if (!this._attestLimiter.allow(buyerPeerId, conn.remoteAddress)) {
           mux.sendProxyResponse({
             requestId: request.requestId,
             statusCode: 429,
@@ -581,7 +609,11 @@ export class SellerRequestHandler {
       // covers for free; the rest are paid as usual, never refused. Videos are
       // paid through one-off channels and are not covered.
       let coveredByAllowance = false;
-      if (!isFreeService && !videoRoute && freeTierLimiter?.appliesTo(freeTierService, { paid: true })) {
+      // A colony pool's workers are paid only by the buyer's signed payments,
+      // which never pay for an answer an allowance covered: their answers are
+      // never covered, so each is paid as usual.
+      const colonyPoolRoute = provider.peerCapabilities?.includes(WORKER_E2E_CAPABILITY) === true;
+      if (!isFreeService && !videoRoute && !colonyPoolRoute && freeTierLimiter?.appliesTo(freeTierService, { paid: true })) {
         try {
           const outcome = await this._screenAndConsumeFreeTier(freeTierLimiter, {
             buyerPeerId, service: freeTierService, delegationsHeader, body: request.body, remoteAddress: conn.remoteAddress, paid: true,
@@ -1094,6 +1126,14 @@ export class SellerRequestHandler {
       let responseUsage: import('./utils/response-usage.js').ResponseUsage = { inputTokens: 0, outputTokens: 0, freshInputTokens: 0, cachedInputTokens: 0 };
       let billingUsageReport: UnitBillingUsageReportV1 | null = null;
       let unitCostUsdc = 0n;
+      // The provider returned an answer: it is told once whether the answer's end reached the buyer's connection.
+      let providerAnswered = false;
+      let deliveryReported = false;
+      const reportDelivery = (endSent: boolean): void => {
+        if (!providerAnswered || deliveryReported) return;
+        deliveryReported = true;
+        this._reportDelivery(provider, request, mux, endSent);
+      };
       // Hold the channel open for the whole billable span — provider call,
       // spend recording, and NeedAuth — so a buyer-requested close can't land
       // between serving the request and claiming its cost. The channel is fixed
@@ -1132,6 +1172,15 @@ export class SellerRequestHandler {
       if (isBillable) spm!.beginBillableRequest(buyerPeerId);
       this.adjustProviderLoad(provider.name, 1);
       try {
+        // A colony pool's worker serves on the payment the request carries: the
+        // auth this seller settles must pay that worker at least as much.
+        if (colonyPoolRoute && billedChannelId) {
+          const refused = await this._admitWorkerPayment(request, billedChannelId, buyerPeerId, paymentMux);
+          if (refused) {
+            this._sendJsonError(mux, request.requestId, 409, 'worker_payment_refused', refused);
+            return;
+          }
+        }
         try {
           // Token-priced services show the buyer the seller's own price in the body; a per-unit
           // charge (images, video) is settled on delivery, so no estimate is shown for those. A request
@@ -1139,7 +1188,8 @@ export class SellerRequestHandler {
           const sellerCost: SellerCost | undefined = unitBillingModel ? undefined
             : isServedFree ? () => 0 : (usage) => tokenCostUsd(usage, requestPricing);
           let response = await this._executeRequest(provider, request, sellerCost, {
-            signal: isDownload ? mux.downloadSignal(request.requestId) : undefined,
+            // A worker's slot is held only while its buyer can still take the answer.
+            signal: isDownload ? mux.downloadSignal(request.requestId) : colonyPoolRoute ? requestSignal(request.requestId) : undefined,
             onResponseStart: (streamResponseStart) => {
               markFreeAllowance(streamResponseStart.headers, coveredByAllowance);
               if (isDownload) downloadHash = createStreamingResponseHash(streamResponseStart);
@@ -1168,6 +1218,12 @@ export class SellerRequestHandler {
               return mux.whenWritable();
             },
           }, isDownload);
+          providerAnswered = true;
+          // Before the answer's end reaches the buyer, which may then credit its worker.
+          if (colonyPoolRoute && billedChannelId && response.statusCode < 400) {
+            const worker = sealedResponseWorker(response.body);
+            if (worker) spm!.recordWorkerAnswer(billedChannelId, worker);
+          }
           if (!streamedResponseStarted) {
             response = { ...response, headers: { ...response.headers } };
             markFreeAllowance(response.headers, coveredByAllowance);
@@ -1235,15 +1291,15 @@ export class SellerRequestHandler {
           }
           debugLog(`[SellerHandler] Raw provider usage: in=${responseUsage.inputTokens} fresh=${responseUsage.freshInputTokens} cached=${responseUsage.cachedInputTokens} out=${responseUsage.outputTokens}`);
           if (!streamedResponseStarted) {
-            mux.sendProxyResponse(response);
+            reportDelivery(mux.sendProxyResponse(response));
           } else if (heldDoneChunkData !== null) {
             // Streaming: send the held done chunk as-is (no trailer).
             // Cost data is sent via NeedAuth on the PaymentMux.
-            mux.sendProxyChunk({
+            reportDelivery(mux.sendProxyChunk({
               requestId: request.requestId,
               data: heldDoneChunkData,
               done: true,
-            });
+            }));
           }
         } catch (err) {
           const message = err instanceof Error ? err.message : "Internal error";
@@ -1321,6 +1377,7 @@ export class SellerRequestHandler {
         const latencyMs = finishedAt - startTime;
         // Video jobs are polled and downloaded on their own schedule: their timing says nothing about the model.
         if (!videoRoute && requestedModel !== 'unknown') {
+          streamOutcome.finish(finishedAt);
           const { firstTokenAt } = streamOutcome;
           this._deps.servicePerformance?.record(provider.name, requestedModel, {
             ok: failureMessage === null && !streamOutcome.failed && !isUpstreamFailureStatus(statusCode),
@@ -1350,12 +1407,8 @@ export class SellerRequestHandler {
         // The buyer validates the cost independently and responds with SpendingAuth.
         if (spm && isBillable) {
           const usage = responseUsage;
-          const tokenCostUsdc = computeCostUsdc(
-            usage.freshInputTokens,
-            usage.outputTokens,
-            requestPricing,
-            usage.cachedInputTokens,
-          );
+          // The same rule a buyer and a colony worker price an answer by.
+          const tokenCostUsdc = computeUsageCostUsdc(usage, requestPricing);
           const costUsdc = tokenCostUsdc + unitCostUsdc;
           // Only the channel that admitted this request, never one that replaced it.
           const current = spm.getChannelByPeer(buyerPeerId);
@@ -1366,6 +1419,20 @@ export class SellerRequestHandler {
             debugLog(`[SellerHandler] Not billed (connections closed during stop): buyer=${buyerPeerId.slice(0, 12)}... cost=${costUsdc}`);
           } else if (session) {
             spm.recordSpend(session.sessionId, costUsdc);
+            try {
+              provider.onRequestCharged?.({
+                requestId: request.requestId,
+                request,
+                ...(requestedModel !== 'unknown' ? { service: requestedModel } : {}),
+                costUsdc,
+                inputTokens: usage.inputTokens,
+                outputTokens: usage.outputTokens,
+                freshInputTokens: usage.freshInputTokens,
+                cachedInputTokens: usage.cachedInputTokens,
+              });
+            } catch (err) {
+              debugWarn(`[SellerHandler] ${provider.name} onRequestCharged failed: ${err instanceof Error ? err.message : err}`);
+            }
             const cumulativeSpend = spm.getCumulativeSpend(session.sessionId);
             debugLog(`[SellerHandler] Cost recorded: buyer=${buyerPeerId.slice(0, 12)}... cost=${costUsdc} cumulative=${cumulativeSpend} (in=${usage.inputTokens} cached=${usage.cachedInputTokens} out=${usage.outputTokens})`);
 
@@ -1419,6 +1486,8 @@ export class SellerRequestHandler {
           );
         }
       } finally {
+        // An answer whose end was never sent (the request failed after the provider returned) did not reach the buyer.
+        reportDelivery(false);
         this.adjustProviderLoad(provider.name, -1);
         if (isBillable) spm!.endBillableRequest(buyerPeerId);
         const reportedUsage = responseUsage.freshInputTokens + responseUsage.outputTokens;
@@ -1817,9 +1886,7 @@ export class SellerRequestHandler {
     const serving = providers.filter(matchesService);
     let provider: Provider | undefined;
     if (requestedProvider) {
-      // Buyers name the provider's ID (with announceProviderIds) or its own name; both are accepted.
-      provider = pick(serving.filter((candidate) =>
-        candidate.name.toLowerCase() === requestedProvider || this.announcedProviderId(candidate.name) === requestedProvider));
+      provider = pick(serving.filter((candidate) => this._matchesRequestedProvider(candidate, requestedProvider)));
     }
     if (!provider && !(videoRoute && requestedProvider)) {
       provider = pick(serving);
@@ -1851,6 +1918,11 @@ export class SellerRequestHandler {
   /** The name buyers see for a provider: its ID with `announceProviderIds`, else the provider's own name. */
   announcedProviderName(providerName: string): string {
     return this._deps.announceProviderIds === true ? this.announcedProviderId(providerName) : providerName;
+  }
+
+  /** Buyers name a provider by its announced ID (with announceProviderIds) or its own name; both are accepted. */
+  private _matchesRequestedProvider(provider: Provider, requestedProvider: string): boolean {
+    return provider.name.toLowerCase() === requestedProvider || this.announcedProviderId(provider.name) === requestedProvider;
   }
 
   /** The ID this seller announces for a provider with `announceProviderIds`. */
@@ -2145,6 +2217,48 @@ export class SellerRequestHandler {
     }
     const response = withHeaders(await provider.handleRequest(request));
     return isDownload ? response : withExposedBody(request, response, sellerCost);
+  }
+
+  /**
+   * Tell `provider` whether its answer to `request` reached the buyer's
+   * connection (Provider.onResponseDelivered): only an end the connection took,
+   * and then sent on with everything before it, did.
+   */
+  private _reportDelivery(provider: Provider, request: SerializedHttpRequest, mux: ProxyMux, endSent: boolean): void {
+    if (!provider.onResponseDelivered) return;
+    const report = (delivered: boolean): void => {
+      try {
+        provider.onResponseDelivered!(request, delivered);
+      } catch (err) {
+        debugWarn(`[SellerHandler] ${provider.name} onResponseDelivered failed: ${err instanceof Error ? err.message : err}`);
+      }
+    };
+    if (!endSent) {
+      report(false);
+      return;
+    }
+    void mux.whenFlushed().then(report, () => report(false));
+  }
+
+  /**
+   * Why a colony-pool request must not reach its worker, or null: the payment
+   * its envelope carries names a channel other than the one it is billed on,
+   * or credits a worker more than the auth this seller settles would
+   * (SellerPaymentManager.admitWorkerPayment).
+   */
+  private async _admitWorkerPayment(
+    request: SerializedHttpRequest,
+    channelId: string,
+    buyerPeerId: string,
+    paymentMux: PaymentMux,
+  ): Promise<string | null> {
+    // Not an envelope, or one without a payment: the pool refuses it.
+    const carried = envelopePayment(tryParseJsonObject(Buffer.from(request.body).toString('utf-8')));
+    if (!carried) return null;
+    if (carried.channel.toLowerCase() !== channelId.toLowerCase()) {
+      return 'The request carries a payment for another channel than the one it is billed on';
+    }
+    return this._deps.sellerPaymentManager!.admitWorkerPayment(buyerPeerId, channelId, carried.pay, paymentMux);
   }
 
   private _sendNeedAuthBestEffort(

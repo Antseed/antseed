@@ -479,6 +479,148 @@ test('ResponsesSseNormalizer: removes duplicate terminal text payloads', () => {
   assert.ok(output.includes('"item":{"type":"message","id":"agent-node:llm:0","content":[]}'))
 })
 
+test('ConversationSseAdapter: reads SSE lines with no space after the colon', () => {
+  const adapter = new ConversationSseAdapter({
+    conversationId: 'conv-1',
+    parentMessageId: 'parent-1',
+    userMessageId: 'user-1',
+    assistantMessageId: 'assistant-1',
+  })
+  const input = [
+    'data:{"id":"chatcmpl_1","choices":[{"delta":{"content":"hi"},"finish_reason":null}]}',
+    '',
+    'data:{"id":"chatcmpl_1","choices":[{"delta":{},"finish_reason":"stop"}]}',
+    '',
+    'data:[DONE]',
+    '',
+    '',
+  ].join('\n')
+
+  const output = adapter.feed(Buffer.from(input), true).map((chunk) => chunk.toString('utf8')).join('')
+  assert.ok(output.includes('"parts":["hi"]'), output)
+  assert.equal(output.split('"status":"finished_successfully"').length - 1, 1, output)
+})
+
+test('ResponsesSseNormalizer: rewrites events with no space after the colon', () => {
+  const normalizer = new ResponsesSseNormalizer({
+    kind: 'responses-sse',
+    stripDataType: true,
+    messageItemId: 'agent-node:llm:0',
+  })
+  const input = [
+    'event:response.output_item.added',
+    'data:{"type":"response.output_item.added","output_index":0,"item":{"type":"message","id":"msg_1","content":[]}}',
+    '',
+    '',
+  ].join('\n')
+
+  const output = normalizer.feed(Buffer.from(input), true).map((chunk) => chunk.toString('utf8')).join('')
+  assert.equal(
+    output,
+    'event: response.output_item.added\ndata: {"output_index":0,"item":{"type":"message","id":"agent-node:llm:0","content":[]}}\n\n',
+  )
+})
+
+test('ConversationSseAdapter: keeps a character split across chunks', () => {
+  const adapter = new ConversationSseAdapter({
+    conversationId: 'conv-1',
+    parentMessageId: 'parent-1',
+    userMessageId: 'user-1',
+    assistantMessageId: 'assistant-1',
+  })
+  const bytes = Buffer.from('data: {"choices":[{"delta":{"content":"✓"}}]}\n\n')
+  const inside = bytes.indexOf(0xe2) + 1
+
+  const output = [...adapter.feed(bytes.subarray(0, inside), false), ...adapter.feed(bytes.subarray(inside), true)]
+    .map((chunk) => chunk.toString('utf8'))
+    .join('')
+  assert.ok(output.includes('"parts":["✓"]'), output)
+})
+
+test('ConversationSseAdapter: skips a byte order mark at the start of the stream', () => {
+  const adapter = new ConversationSseAdapter({
+    conversationId: 'conv-1',
+    parentMessageId: 'parent-1',
+    userMessageId: 'user-1',
+    assistantMessageId: 'assistant-1',
+  })
+  const input = Buffer.concat([Buffer.from([0xef, 0xbb, 0xbf]), Buffer.from('data: {"choices":[{"delta":{"content":"hi"}}]}\n\n')])
+
+  const output = adapter.feed(input, true).map((chunk) => chunk.toString('utf8')).join('')
+  assert.ok(output.includes('"parts":["hi"]'), output)
+})
+
+test('ResponsesSseNormalizer: keeps a character split across chunks', () => {
+  const normalizer = new ResponsesSseNormalizer({ kind: 'responses-sse', stripDataType: true })
+  const bytes = Buffer.from('event: a\ndata: {"type":"a","delta":"✓"}\n\n')
+  const inside = bytes.indexOf(0xe2) + 1
+
+  const output = [...normalizer.feed(bytes.subarray(0, inside), false), ...normalizer.feed(bytes.subarray(inside), true)]
+    .map((chunk) => chunk.toString('utf8'))
+    .join('')
+  assert.equal(output, 'event: a\ndata: {"delta":"✓"}\n\n')
+})
+
+test('ConversationSseAdapter: finishes once at [DONE] with no space after the colon', () => {
+  const adapter = new ConversationSseAdapter({
+    conversationId: 'conv-1',
+    parentMessageId: 'parent-1',
+    userMessageId: 'user-1',
+    assistantMessageId: 'assistant-1',
+  })
+
+  const output = adapter
+    .feed(Buffer.from('data:{"choices":[{"delta":{"content":"hi"}}]}\n\ndata:[DONE]\n\n'), false)
+    .map((chunk) => chunk.toString('utf8'))
+    .join('')
+  assert.equal(output.split('"status":"finished_successfully"').length - 1, 1, output)
+})
+
+test('ResponsesSseNormalizer: passes a frame it cannot name through unchanged', () => {
+  const normalizer = new ResponsesSseNormalizer({ kind: 'responses-sse', stripDataType: true })
+  const input = ': keep-alive\n\ndata:{"type":"unnamed"}\n\ndata: [DONE]\n\n'
+
+  const output = normalizer.feed(Buffer.from(input), true).map((chunk) => chunk.toString('utf8')).join('')
+  assert.equal(output, input)
+})
+
+test('ResponsesSseNormalizer: keeps a passthrough frame clean after a CRLF blank line split across chunks', () => {
+  const normalizer = new ResponsesSseNormalizer({ kind: 'responses-sse', stripDataType: true })
+  const out = [
+    ...normalizer.feed(Buffer.from('event: a\r\ndata: {"type":"a","n":1}\r\n\r'), false),
+    ...normalizer.feed(Buffer.from('\ndata: [DONE]\r\n\r\n'), true),
+  ].map((chunk) => chunk.toString('utf8')).join('')
+  assert.equal(out, 'event: a\ndata: {"n":1}\n\ndata: [DONE]\n\n')
+})
+
+test('ResponsesSseNormalizer: flushes an unfinished passthrough block identically for LF and CRLF', () => {
+  for (const eol of ['\n', '\r\n']) {
+    const normalizer = new ResponsesSseNormalizer({ kind: 'responses-sse', stripDataType: true })
+    const out = normalizer.feed(Buffer.from(`: keep-alive${eol}`), true).map((chunk) => chunk.toString('utf8')).join('')
+    assert.equal(out, ': keep-alive\n\n', `eol=${JSON.stringify(eol)}`)
+  }
+})
+
+test('ResponsesSseNormalizer: trims padded event names before matching and re-emitting', () => {
+  const normalizer = new ResponsesSseNormalizer({
+    kind: 'responses-sse',
+    stripDataType: true,
+    emptyOutputItemDoneContent: true,
+  })
+  const input = [
+    'event: response.output_item.done ',
+    'data: {"type":"response.output_item.done","item":{"type":"message","id":"msg_1","content":[{"type":"output_text","text":"hi"}]}}',
+    '',
+    '',
+  ].join('\n')
+
+  const output = normalizer.feed(Buffer.from(input), true).map((chunk) => chunk.toString('utf8')).join('')
+  assert.equal(
+    output,
+    'event: response.output_item.done\ndata: {"item":{"type":"message","id":"msg_1","content":[]}}\n\n',
+  )
+})
+
 // ── Integration tests ─────────────────────────────────────────────────────────
 // Tests connect directly to the inner TLS server (innerTlsPort), bypassing the
 // CONNECT tunnel. This keeps tests reliable while covering the critical
