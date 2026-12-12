@@ -1,8 +1,8 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
 import { AbiCoder, getAddress } from 'ethers'
-import { encodeMetadata, getServiceMetadataId, serviceHash } from '@antseed/node/payments'
-import { decodeSettledServices, selectTopServices, serviceRevenueBySeller, type ChannelSettledLog } from './top-services.js'
+import { encodeMetadata, getServiceMetadataId } from '@antseed/node/payments'
+import { decodeSettledServices, serviceRevenueBySeller, type ChannelSettledLog } from './usage-share.js'
 
 const SELLER_A = '0x' + 'a1'.repeat(20)
 const SELLER_B = '0x' + 'b2'.repeat(20)
@@ -83,29 +83,4 @@ test('orders logs by block and log index before subtracting', () => {
     log('01', SELLER_A, v5([['model-a', 100n]]), 120, 1),
   ], { fromBlock: 100, toBlock: 200 })
   assert.equal(revenue.get(getAddress(SELLER_A))!.get(getServiceMetadataId('model-a').toLowerCase()), 300n)
-})
-
-test('picks the top services by revenue and names them by their exact (case-sensitive) metadata id', () => {
-  const ids = (name: string) => getServiceMetadataId(name).toLowerCase()
-  const revenue = new Map([
-    [ids('Model-Upper'), 500n],
-    [ids('model-low'), 900n],
-    [ids('model-gone'), 700n],
-    [ids('model-tiny'), 10n],
-    [ids('antseed:other-services'), 5_000n],
-  ])
-  const top = selectTopServices(revenue, ['Model-Upper', 'model-low', 'model-tiny'], 3)
-  assert.deepEqual(top.map((entry) => [entry.service, entry.revenue]), [['model-low', 900n], [null, 700n], ['Model-Upper', 500n]])
-  // The KBF hash is the lowercased one, so it differs from the metadata id of a mixed-case name.
-  assert.equal(top[2]!.serviceHash, serviceHash('model-upper'))
-  assert.notEqual(top[2]!.serviceId, serviceHash('Model-Upper').toLowerCase())
-  // A differently cased advertised name is another service in metadata.
-  assert.equal(selectTopServices(new Map([[ids('Model-Upper'), 1n]]), ['model-upper'])[0]!.service, null)
-})
-
-test('breaks revenue ties by service id so every auditor picks the same services', () => {
-  const ids = ['model-x', 'model-y', 'model-z'].map((name) => getServiceMetadataId(name).toLowerCase())
-  const revenue = new Map(ids.map((id) => [id, 100n] as const))
-  const expected = [...ids].sort()
-  assert.deepEqual(selectTopServices(revenue, [], 2).map((entry) => entry.serviceId), expected.slice(0, 2))
 })

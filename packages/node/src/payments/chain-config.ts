@@ -91,12 +91,6 @@ export interface ChainConfig {
   verificationResultsAddress?: string;
   /** Block when the KBF audits contract was deployed. Floor for verifier event scans. */
   verificationDeployBlock?: number;
-  /** `AntseedActivityStore`: seller activity verdicts, epoch start blocks and the claim gate. Not deployed yet. */
-  activityStoreAddress?: string;
-  /** `AntseedActivityStateAudits`: state audits of seller activity (captive base, established buyers). */
-  activityStateAuditsAddress?: string;
-  /** `AntseedActivityQuorumAudits`: auditor quorum observations of seller activity, credited on the results layer. */
-  activityQuorumAuditsAddress?: string;
   /** AntseedDepositRelay contract for gasless USDC sweeps from buyer hot wallets. */
   depositRelayAddress?: string;
   /** Where sellers swap USDC for ETH to refuel gas; absent on chains without a deep pool. */
@@ -258,9 +252,6 @@ export function resolveChainConfig(overrides?: {
   pointsPolicyRegistryAddress?: string;
   verificationPointsPolicyAddress?: string;
   depositRelayAddress?: string;
-  activityStoreAddress?: string;
-  activityStateAuditsAddress?: string;
-  activityQuorumAuditsAddress?: string;
 }): ChainConfig {
   const base = getChainConfig(overrides?.chainId);
   // If the caller overrode the primary rpcUrl without providing their own
@@ -311,9 +302,6 @@ export function resolveChainConfig(overrides?: {
     ...(overrides?.pointsPolicyRegistryAddress ? { pointsPolicyRegistryAddress: overrides.pointsPolicyRegistryAddress } : {}),
     ...(overrides?.verificationPointsPolicyAddress ? { verificationPointsPolicyAddress: overrides.verificationPointsPolicyAddress } : {}),
     ...(overrides?.depositRelayAddress ? { depositRelayAddress: overrides.depositRelayAddress } : {}),
-    ...(overrides?.activityStoreAddress ? { activityStoreAddress: overrides.activityStoreAddress } : {}),
-    ...(overrides?.activityStateAuditsAddress ? { activityStateAuditsAddress: overrides.activityStateAuditsAddress } : {}),
-    ...(overrides?.activityQuorumAuditsAddress ? { activityQuorumAuditsAddress: overrides.activityQuorumAuditsAddress } : {}),
   };
 }
 

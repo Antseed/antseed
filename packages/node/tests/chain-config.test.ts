@@ -54,25 +54,3 @@ describe('recognized-usage deployment configuration', () => {
     expect(getChainConfig('base-local').recognizedUsage).toBeUndefined();
   });
 });
-
-describe('activity audits configuration', () => {
-  it('has no activity contracts until they are deployed, and takes them as overrides', () => {
-    const base = resolveChainConfig({ chainId: 'base-mainnet' });
-    expect(base.activityStoreAddress).toBeUndefined();
-    expect(base.activityStateAuditsAddress).toBeUndefined();
-    expect(base.activityQuorumAuditsAddress).toBeUndefined();
-
-    const store = '0x' + '11'.repeat(20);
-    const state = '0x' + '22'.repeat(20);
-    const quorum = '0x' + '33'.repeat(20);
-    const config = resolveChainConfig({
-      chainId: 'base-mainnet',
-      activityStoreAddress: store,
-      activityStateAuditsAddress: state,
-      activityQuorumAuditsAddress: quorum,
-    });
-    expect(config.activityStoreAddress).toBe(store);
-    expect(config.activityStateAuditsAddress).toBe(state);
-    expect(config.activityQuorumAuditsAddress).toBe(quorum);
-  });
-});

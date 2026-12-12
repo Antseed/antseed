@@ -16,17 +16,6 @@ export interface BuyerBalanceInfo {
   lastActivityAt: bigint;
 }
 
-/** `AntseedDeposits.buyers(buyer)`: the raw account record. */
-export interface BuyerAccountInfo {
-  balance: bigint;
-  reserved: bigint;
-  lastActivityAt: bigint;
-  /** Unix seconds of the buyer's first channel; 0 before it opened one. */
-  firstChannelAt: bigint;
-  operator: string;
-  operatorNonce: bigint;
-}
-
 const DEPOSITS_ABI = [
   'function deposit(address buyer, uint256 amount) external',
   'function withdraw(address buyer, uint256 amount) external',
@@ -34,7 +23,6 @@ const DEPOSITS_ABI = [
   'function getBuyerCreditLimit(address buyer) external view returns (uint256)',
   'function MIN_BUYER_DEPOSIT() external view returns (uint256)',
   'function uniqueSellersCharged(address buyer) external view returns (uint256)',
-  'function buyers(address buyer) external view returns (uint256 balance, uint256 reserved, uint256 lastActivityAt, uint256 firstChannelAt, address operator, uint256 operatorNonce)',
   'function getOperator(address buyer) external view returns (address)',
   'function getOperatorNonce(address buyer) external view returns (uint256)',
   'function setOperator(address buyer, address operator, uint256 nonce, bytes buyerSig) external',
@@ -77,29 +65,6 @@ export class DepositsClient extends BaseEvmClient {
   async getBuyerCreditLimit(buyerAddr: string): Promise<bigint> {
     const contract = new Contract(this._contractAddress, DEPOSITS_ABI, this._provider);
     return contract.getFunction('getBuyerCreditLimit')(buyerAddr) as Promise<bigint>;
-  }
-
-  /** The buyer's account record, including when it opened its first channel. */
-  async getBuyerAccount(buyerAddr: string): Promise<BuyerAccountInfo> {
-    const contract = new Contract(this._contractAddress, DEPOSITS_ABI, this._provider);
-    const result = await contract.getFunction('buyers')(buyerAddr);
-    return {
-      balance: BigInt(result[0]),
-      reserved: BigInt(result[1]),
-      lastActivityAt: BigInt(result[2]),
-      firstChannelAt: BigInt(result[3]),
-      operator: String(result[4]),
-      operatorNonce: BigInt(result[5]),
-    };
-  }
-
-  /**
-   * Distinct sellers that have charged the buyer. Free-usage channels do not count, so a buyer
-   * can have spent with more sellers than this says.
-   */
-  async uniqueSellersCharged(buyerAddr: string): Promise<bigint> {
-    const contract = new Contract(this._contractAddress, DEPOSITS_ABI, this._provider);
-    return BigInt(await contract.getFunction('uniqueSellersCharged')(buyerAddr));
   }
 
   /** Smallest first deposit the contract accepts for a buyer with no balance (base units). */

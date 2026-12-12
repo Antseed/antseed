@@ -818,29 +818,6 @@ it; links must be `https://` or `ipfs://`). It signs like `verifier rewards
 --claim`, and only approved auditors can set one. `--auditor <address>` shows
 another auditor's profile.
 
-## Seller Activity Audits
-
-`antseed verifier activity` runs the second verification method: it checks that a seller's
-activity is real. Its contracts are not deployed yet; until they are, set
-`payments.crypto.activityStoreAddress`, `activityStateAuditsAddress` and
-`activityQuorumAuditsAddress` yourself.
-
-- `verifier activity assignment` shows the auditors assigned to each seller this epoch.
-- `verifier activity run` buys from each seller you may report on, through your running buyer and a
-  buyer identity kept for probes (`verifier.activity.buyerIdentity`, sent as
-  `x-antseed-buyer-identity`). It asks ordinary questions of the seller's top services by settled
-  revenue, closes the channel cooperatively, and keeps a GOOD proof (the identity signs the closed
-  channel) or, for a stub answer, the transcript as BAD evidence. An error or a wrong answer reports nothing.
-- `verifier activity submit` sends what `run` kept (a BAD transcript is pinned to IPFS with
-  `PINATA_JWT`, or pass `--evidence-uri` for one BAD at a time, picked with `--agents`). With `--state captive|established --agents <ids>` it
-  runs a state audit of those sellers' buyers for a finished epoch instead.
-- `verifier activity status` shows the modules and, per seller, its verdicts, probation and claim share.
-- `verifier rewards --audit quorum` (or `all`) shows and claims activity auditor rewards.
-
-`verifier.activity` settings (`buyerIdentity`, `buyerUrl`, `quorumModule`, `captiveModule`,
-`establishedModule`, `topServices`, `witnessChunkSize`, `maxProbeRequests`,
-`settlementLookbackBlocks`) never enter the KBF rules, so they do not split KBF auditors.
-
 ## Checking Other Endpoints
 
 `verifier check` reuses the latest published audit for a model to check any

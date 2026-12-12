@@ -1,5 +1,4 @@
 import type { Command } from 'commander'
-import { registerVerifierActivityCommands } from './activity.js'
 import { registerVerifierAssignmentCommand } from './assignment.js'
 import { registerVerifierCheckCommand } from './check.js'
 import { registerVerifierLogsCommand, startVerifierCommandLog } from './logs.js'
@@ -15,7 +14,7 @@ import { registerVerifierWatchCommand } from './watch.js'
 export function registerVerifierCommands(program: Command): void {
   const verifier = program
     .command('verifier')
-    .description('Run KBF model audits (one of the first of many Antseed verification methods) and seller activity audits, submit them, claim auditor rewards, manage your auditor profile, and check other endpoints')
+    .description('Run KBF model audits (one of the first of many Antseed verification methods), submit them, claim auditor rewards, manage your auditor profile, and check other endpoints')
   verifier.hook('preAction', (_command, actionCommand) => startVerifierCommandLog(program, actionCommand))
   registerVerifierRunCommand(verifier)
   registerVerifierAssignmentCommand(verifier)
@@ -28,5 +27,4 @@ export function registerVerifierCommands(program: Command): void {
   registerVerifierProfileCommand(verifier)
   registerVerifierCheckCommand(verifier)
   registerVerifierLogsCommand(verifier)
-  registerVerifierActivityCommands(verifier)
 }

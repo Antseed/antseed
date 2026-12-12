@@ -2,8 +2,8 @@ import { Contract, getAddress, type AbstractSigner } from 'ethers';
 import { BaseEvmClient } from './base-evm-client.js';
 
 /**
- * `AntseedVerificationResults`: verdicts and verification rewards, for every audit (KBF, activity
- * quorum audits). Every reward read and write takes the audit contract it is about.
+ * `AntseedVerificationResults` (M003): verdicts and verification rewards of the audits on it.
+ * Every reward read and write takes the audit contract it is about.
  */
 export const VERIFICATION_RESULTS_ABI = [
   'function serviceStatus(uint256 agentId,bytes32 serviceHash) external view returns ((bytes32 modelHash,uint8 verdict,uint64 updatedAt,uint64 epoch,address audit,uint64 validUntilEpoch))',
@@ -62,8 +62,8 @@ export interface AuditRewardSettings {
 const NO_READ_CACHE = { cacheTimeout: -1 } as const;
 
 /**
- * Reads and writes on `AntseedVerificationResults`. The KBF `VerifierClient` and the
- * `ActivityAuditsClient` both use it, each passing its own audit contract.
+ * Reads and writes on `AntseedVerificationResults`. The KBF `VerifierClient` uses it, passing
+ * its own audit contract.
  */
 export class VerificationResultsClient extends BaseEvmClient {
   constructor(config: VerificationResultsClientConfig) {

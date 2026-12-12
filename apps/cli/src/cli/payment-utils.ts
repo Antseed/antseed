@@ -27,7 +27,6 @@ import {
   CHANNEL_KIND,
   CHANNEL_ROLE,
   VerifierClient,
-  ActivityAuditsClient,
   ANTSTokenClient,
   SellerPoolsClient,
   SellerPoolsRewardsClient,
@@ -181,9 +180,6 @@ type ResolvedCryptoConfig = NonNullable<AntseedConfig['payments']['crypto']> & {
   channelsDeployBlock?: number;
   /** First block of the built-in usage accounting contract; undefined for a custom address. Floor for its event scans. */
   usageAccountingDeployBlock?: number;
-  activityStoreAddress?: string;
-  activityStateAuditsAddress?: string;
-  activityQuorumAuditsAddress?: string;
   legacyEmissionsContractAddress?: string;
   legacyStakingContractAddress?: string;
   legacyEmissionsV1ContractAddress?: string;
@@ -278,9 +274,6 @@ export function requireCryptoConfig(
     // As for the verification deploy block: a built-in block only floors scans of the built-in address.
     channelsDeployBlock: crypto.channelsContractAddress ? undefined : resolved.channelsDeployBlock,
     usageAccountingDeployBlock: crypto.usageAccountingAddress ? undefined : resolved.recognizedUsage?.deploymentBlock,
-    activityStoreAddress: crypto.activityStoreAddress || resolved.activityStoreAddress,
-    activityStateAuditsAddress: crypto.activityStateAuditsAddress || resolved.activityStateAuditsAddress,
-    activityQuorumAuditsAddress: crypto.activityQuorumAuditsAddress || resolved.activityQuorumAuditsAddress,
     evmChainId: resolved.evmChainId,
     explorerApiUrl: crypto.explorerApiUrl ?? resolved.explorerApiUrl,
   };
@@ -489,29 +482,6 @@ export function createVerifierClient(config: AntseedConfig, overrides?: CryptoCo
   });
   // stderr: commands such as `verifier check --json` print their result on stdout.
   return withEventCache(client, verifierEventCacheDataDir, (message) => console.error(chalk.dim(message)));
-}
-
-/**
- * The seller activity audit contracts (`verifier activity`). They are not deployed on any network yet,
- * so the addresses come from `payments.crypto.activity*Address` until a deployment adds them to the chain config.
- */
-export function createActivityAuditsClient(config: AntseedConfig, overrides?: CryptoConfigOverrides): ActivityAuditsClient {
-  const crypto = requireCryptoConfig(config, overrides);
-  if (!crypto.activityStoreAddress) {
-    throw new Error('No activity store address configured. Set payments.crypto.activityStoreAddress (and activityStateAuditsAddress / activityQuorumAuditsAddress) in your config file.');
-  }
-  return new ActivityAuditsClient({
-    rpcUrl: crypto.rpcUrl,
-    ...fallbackClientOpts(crypto),
-    evmChainId: crypto.evmChainId,
-    storeAddress: crypto.activityStoreAddress,
-    ...(crypto.activityStateAuditsAddress ? { stateAuditsAddress: crypto.activityStateAuditsAddress } : {}),
-    ...(crypto.activityQuorumAuditsAddress ? { quorumAuditsAddress: crypto.activityQuorumAuditsAddress } : {}),
-    ...(crypto.verificationResultsAddress ? { resultsAddress: crypto.verificationResultsAddress } : {}),
-    ...(crypto.activityDeployBlock !== undefined ? { deploymentBlock: crypto.activityDeployBlock } : {}),
-    logQueryChunkBlocks: config.verifier?.logQueryChunkBlocks ?? VERIFIER_LOG_QUERY_CHUNK_BLOCKS,
-    receiptWaitLimitMs: VERIFIER_RECEIPT_WAIT_LIMIT_MS,
-  });
 }
 
 /**

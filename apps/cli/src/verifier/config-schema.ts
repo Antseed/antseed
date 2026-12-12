@@ -169,37 +169,7 @@ export const VerifierReferenceEndpointSchema = strictObject({
 
 const ADDRESS_PATTERN = /^0x[0-9a-fA-F]{40}$/
 
-/**
- * Seller activity audits (`verifier activity`). Separate from the KBF settings: nothing here enters the
- * KBF rules fingerprint, so changing it never splits KBF auditors.
- */
-export const VerifierActivitySchema = strictObject({
-  /**
-   * Buyer identity (`antseed buyer identity`) the canary probes pay with, sent as `x-antseed-buyer-identity`.
-   * Keep it for probes only: its channels are the GOOD proofs, and a seller must not recognise it.
-   */
-  buyerIdentity: nonEmptyStringSchema.optional(),
-  /** Base URL of the running buyer the probes go through (default http://127.0.0.1:8377). */
-  buyerUrl: z.string().trim().url('must be a URL').optional(),
-  /** Store module index of the quorum (canary) audit. */
-  quorumModule: z.number().int().min(0).max(15).optional(),
-  /** Store module index of the captive-base state audit. */
-  captiveModule: z.number().int().min(0).max(15).optional(),
-  /** Store module index of the established-buyers state audit. */
-  establishedModule: z.number().int().min(0).max(15).optional(),
-  /** Services per seller the canary probes, highest settled revenue first (default 3). */
-  topServices: z.number().int().min(1).max(10).optional(),
-  /** Buyers per witness chunk transaction (default 40). */
-  witnessChunkSize: z.number().int().min(1).max(200).optional(),
-  /** Most probe requests one canary sends to reach the contract's minimum probe spend (default 8). */
-  maxProbeRequests: z.number().int().min(1).max(50).optional(),
-  /** Blocks one settlement scan looks back before the epoch, to find each channel's earlier cumulative (default 302,400: 7 days). */
-  settlementLookbackBlocks: positiveIntegerSchema.optional(),
-})
-
 export const VerifierConfigSchema = strictObject({
-  /** Seller activity audits; see `VerifierActivitySchema`. */
-  activity: VerifierActivitySchema.optional(),
   /** Auditor address used by `verifier run` for model assignment and by `submit`/`rewards`. */
   auditor: z.string().trim().regex(ADDRESS_PATTERN, 'must be a 0x-prefixed 20-byte address').optional(),
   /** Encrypted JSON keystore (e.g. a Foundry keystore) that signs `submit` and `rewards --claim`. */
@@ -451,7 +421,6 @@ export const VerifierConfigSchema = strictObject({
 })
 
 export type VerifierCLIConfig = z.infer<typeof VerifierConfigSchema>
-export type VerifierActivityConfig = z.infer<typeof VerifierActivitySchema>
 export type VerifierContrastSelectionConfig = z.infer<typeof VerifierContrastSelectionSchema>
 export type VerifierModelPricingConfig = z.infer<typeof VerifierModelPricingSchema>
 export type VerifierAntseedReferenceRouteConfig = z.infer<typeof VerifierAntseedReferenceRouteSchema>

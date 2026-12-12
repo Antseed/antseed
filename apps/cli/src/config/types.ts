@@ -506,14 +506,6 @@ export interface PaymentsCLIConfig {
     verificationResultsAddress?: string;
     /** Deployment block of the KBF audits contract; floor for verifier event scans */
     verificationDeployBlock?: number;
-    /** Deployed AntseedActivityStore (seller activity verdicts) */
-    activityStoreAddress?: string;
-    /** Deployed AntseedActivityStateAudits */
-    activityStateAuditsAddress?: string;
-    /** Deployed AntseedActivityQuorumAudits */
-    activityQuorumAuditsAddress?: string;
-    /** Deployment block of the activity audit contracts; floor for `verifier activity` event scans */
-    activityDeployBlock?: number;
     legacyEmissionsContractAddress?: string;
     legacyStakingContractAddress?: string;
     legacyEmissionsV1ContractAddress?: string;

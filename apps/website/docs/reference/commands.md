@@ -369,7 +369,7 @@ Browse sellers and run network infrastructure. Guides: [Routing and catalog](/do
 
 ## Verifier
 
-Run KBF audits of sellers' model claims (one of the first of many [verification methods](/docs/model-verification#one-method-among-many)) and seller activity audits, submit results on-chain and claim auditor rewards. Guides: [Become a verifier](/docs/verify), [How audits run](/docs/verify/audits).
+Run KBF audits of sellers' model claims (one of the first of many [verification methods](/docs/model-verification#one-method-among-many)), submit results on-chain and claim auditor rewards. Guides: [Become a verifier](/docs/verify), [How audits run](/docs/verify/audits).
 
 <CommandTable>
 
@@ -383,11 +383,7 @@ Run KBF audits of sellers' model claims (one of the first of many [verification 
 | `antseed verifier logs` | List this auditor's automatic daily logs (kept 14 days), or pack them, with secrets removed, into one `.log.gz` file to share | `--bundle`, `--days <n>` (7, newest daily logs to bundle), `--out <path>` |
 | `antseed verifier overview` | Write the seller × model overview page of an epoch from all its runs, with the reason for every inconclusive or skipped result | `--epoch <n>`, `--run <ids...>` |
 | `antseed verifier submit` | Publish evidence and submit one audit per model for the whole current epoch (approved auditors); only results not already on-chain are sent, and a model with nothing new is skipped | `--run-id <id>` (one run only), `--dry-run`, `--no-publish-ipfs`, `--publish-only`, `--auditor <address>`, `--keystore <path>`, `--yes`, `--rpc-url`, `--skip-version-check` |
-| `antseed verifier rewards` | Credits and pending ANTS per epoch; claim finished epochs. `--audit` picks KBF (default), activity quorum audits, or both | `--epochs <list>`, `--audit kbf\|quorum\|all`, `--claim`, `--yes`, `--auditor <address>`, `--rpc-url` |
-| `antseed verifier activity assignment` | Show which auditors are assigned to each seller this epoch for the activity canary (quorum) audit, and whether you may report | `--epoch <n>`, `--agents <ids>`, `--auditor <address>`, `--buyer-url <url>`, `--rpc-url` |
-| `antseed verifier activity run` | Probe each seller you may report on: buy from its top services by settled revenue with a buyer identity kept for probes, close the channel, and keep a GOOD proof or BAD evidence for `submit` | `--agents <ids>`, `--services <n>`, `--identity <name>`, `--buyer-url <url>`, `--auditor <address>`, `--dry-run`, `--rpc-url` |
-| `antseed verifier activity submit` | Submit the canary outcomes `run` saved for an epoch; with `--state`, run a state audit of the listed sellers' buyers for a finished epoch | `--epoch <n>`, `--state captive\|established`, `--agents <ids>`, `--no-publish-ipfs`, `--evidence-uri <uri>`, `--rpc-url` |
-| `antseed verifier activity status` | Show the activity modules and, per seller, its verdicts, probation, standing and claim share | `--epoch <n>`, `--agents <ids>`, `--rpc-url` |
+| `antseed verifier rewards` | Credits and pending ANTS per epoch; claim finished epochs | `--epochs <list>`, `--claim`, `--yes`, `--auditor <address>`, `--rpc-url` |
 | `antseed verifier check <model>` | Re-run the latest published audit against any endpoint. Exit code 0 `SAME`, 2 `DIFF`, 3 `UNDETERMINED` | `--base-url <url>`, `--target-model <id>`, `--protocol openai\|anthropic`, `--api-key-env` (`VERIFY_API_KEY`), `--audit <ipfs://cid>`, `--ipfs-gateway`, `--out <file>`, `--json` |
 
 </CommandTable>

@@ -2,17 +2,15 @@ import { createInterface } from 'node:readline/promises'
 import chalk from 'chalk'
 import Table from 'cli-table3'
 import type { Command } from 'commander'
-import { formatUnits, getAddress, type AbstractSigner } from 'ethers'
+import { formatUnits, getAddress } from 'ethers'
 import { VERIFICATION_REWARDS_OFF } from '@antseed/node/payments'
 import { loadConfig } from '../../../config/loader.js'
-import type { AntseedConfig } from '../../../config/types.js'
-import { createActivityAuditsClient, createVerifierClient, requireCryptoConfig } from '../../payment-utils.js'
+import { createVerifierClient } from '../../payment-utils.js'
 import { resolveAuditorAddress, resolveAuditorSigner } from './auditor-identity.js'
 import { getGlobalOptions } from '../types.js'
 
 interface RewardsOptions {
   epochs: string
-  audit?: string
   claim?: boolean
   yes?: boolean
   auditor?: string
@@ -40,72 +38,11 @@ export function parseEpochList(value: string): bigint[] {
   return [...epochs].sort((left, right) => (left < right ? -1 : left > right ? 1 : 0))
 }
 
-export type RewardsAudit = 'kbf' | 'quorum'
-
-/** `--audit kbf|quorum|all` (default kbf). */
-export function parseRewardsAudit(value: string | undefined): RewardsAudit[] {
-  const normalized = (value ?? 'kbf').trim().toLowerCase()
-  if (normalized === 'kbf') return ['kbf']
-  if (normalized === 'quorum' || normalized === 'activity') return ['quorum']
-  if (normalized === 'all') return ['kbf', 'quorum']
-  throw new Error(`--audit must be kbf, quorum or all, not ${value}`)
-}
-
-/** One audit contract's rewards on the results layer, as both audit clients expose them. */
-interface RewardsSource {
-  audit: RewardsAudit
-  label: string
-  auditAddress: string
-  resultsAddress(): Promise<string>
-  rewardSettings(): Promise<{ rewardsStartEpoch: bigint; shareBps: number; maxAuditorShareBps: number }>
-  pendingAuditorReward(auditor: string, epoch: bigint): Promise<bigint>
-  auditCredits(auditor: string, epoch: bigint): Promise<{ auditor: bigint; total: bigint }>
-  claimAuditorRewards(signer: AbstractSigner, epochs: readonly bigint[]): Promise<string[]>
-}
-
-/** Whether the activity store and quorum audits resolve, from config.json or the chain's built-in addresses. */
-export function activityQuorumConfigured(config: AntseedConfig, overrides: { rpcUrl?: string } = {}): boolean {
-  const resolved = requireCryptoConfig(config, overrides)
-  return Boolean(resolved.activityStoreAddress && resolved.activityQuorumAuditsAddress)
-}
-
-function rewardsSources(config: AntseedConfig, audits: readonly RewardsAudit[], overrides: { rpcUrl?: string }): RewardsSource[] {
-  const sources: RewardsSource[] = []
-  for (const audit of audits) {
-    if (audit === 'kbf') {
-      const client = createVerifierClient(config, overrides)
-      sources.push({
-        audit, label: 'KBF', auditAddress: getAddress(client.contractAddress),
-        resultsAddress: () => client.resultsAddress(),
-        rewardSettings: () => client.rewardSettings(),
-        pendingAuditorReward: (auditor, epoch) => client.pendingAuditorReward(auditor, epoch),
-        auditCredits: (auditor, epoch) => client.auditCredits(auditor, epoch),
-        claimAuditorRewards: (signer, epochs) => client.claimAuditorRewards(signer, epochs),
-      })
-      continue
-    }
-    // `all` skips activity audits that are not configured (in config or the chain's defaults);
-    // `quorum` alone asks for them.
-    if (audits.length > 1 && !activityQuorumConfigured(config, overrides)) continue
-    const client = createActivityAuditsClient(config, overrides)
-    sources.push({
-      audit, label: 'Activity quorum', auditAddress: client.quorumAuditsAddress,
-      resultsAddress: () => client.resultsAddress(),
-      rewardSettings: () => client.rewardSettings(),
-      pendingAuditorReward: (auditor, epoch) => client.pendingAuditorReward(auditor, epoch),
-      auditCredits: (auditor, epoch) => client.auditCredits(auditor, epoch),
-      claimAuditorRewards: (signer, epochs) => client.claimAuditorRewards(signer, epochs),
-    })
-  }
-  return sources
-}
-
 export function registerVerifierRewardsCommand(verifierCmd: Command): void {
   verifierCmd
     .command('rewards')
-    .description('Show auditor rewards (paid in proportion to audit credits) for KBF and activity quorum audits, and optionally claim them from the verification results contract')
+    .description('Show KBF auditor rewards (paid in proportion to audit credits) and optionally claim them from the verification results contract')
     .requiredOption('--epochs <list>', 'comma-separated epochs or ranges, e.g. 12,14-16')
-    .option('--audit <audit>', 'which audit\'s rewards: kbf, quorum (activity canary audits) or all', 'kbf')
     .option('--claim', 'claim the pending rewards for the listed epochs')
     .option('--yes', 'claim without an interactive confirmation prompt')
     .option('--auditor <address>', 'show rewards for this auditor address instead of verifier.auditor (read-only)')
@@ -114,7 +51,7 @@ export function registerVerifierRewardsCommand(verifierCmd: Command): void {
       const globalOptions = getGlobalOptions(command)
       const config = await loadConfig(globalOptions.config)
       const epochs = parseEpochList(options.epochs)
-      const sources = rewardsSources(config, parseRewardsAudit(options.audit), options.rpcUrl ? { rpcUrl: String(options.rpcUrl) } : {})
+      const verifierClient = createVerifierClient(config, options.rpcUrl ? { rpcUrl: String(options.rpcUrl) } : {})
       if (options.claim && options.auditor) throw new Error('--claim signs as your own auditor; drop --auditor')
       const signer = options.claim
         ? await resolveAuditorSigner({ config: config.verifier, dataDir: globalOptions.dataDir })
@@ -123,66 +60,55 @@ export function registerVerifierRewardsCommand(verifierCmd: Command): void {
         config: config.verifier, dataDir: globalOptions.dataDir, flag: options.auditor,
       })).address
 
-      const claims: Array<{ source: RewardsSource; epochs: bigint[]; total: bigint }> = []
-      for (const source of sources) {
-        const resultsAddress = await source.resultsAddress()
-        const settings = await source.rewardSettings()
-        const pending = await Promise.all(epochs.map(async (epoch) => {
-          const [amount, credits] = await Promise.all([
-            source.pendingAuditorReward(auditor, epoch),
-            source.auditCredits(auditor, epoch),
-          ])
-          return { epoch, amount, credits }
-        }))
-        const table = new Table({ head: ['Epoch', 'Credits', 'Share of credits', 'Pending ANTS'] })
-        for (const entry of pending) {
-          table.push([
-            entry.epoch.toString(),
-            `${entry.credits.auditor} / ${entry.credits.total}`,
-            formatShare(entry.credits.auditor, entry.credits.total),
-            formatUnits(entry.amount, ANTS_DECIMALS),
-          ])
-        }
-        const total = pending.reduce((sum, entry) => sum + entry.amount, 0n)
-        if (sources.length > 1) console.log(chalk.bold(`${source.label} audits`))
-        console.log(table.toString())
-        console.log(`Auditor: ${auditor}`)
-        console.log(`Audit: ${source.label} audits ${source.auditAddress}`)
-        console.log(`Verification results: ${resultsAddress}`)
-        console.log(`Total pending: ${formatUnits(total, ANTS_DECIMALS)} ANTS`)
-        console.log(describeRewardSettings(settings, source.label))
-        const claimable = pending.filter((entry) => entry.amount > 0n).map((entry) => entry.epoch)
-        if (claimable.length > 0) claims.push({ source, epochs: claimable, total })
+      const resultsAddress = await verifierClient.resultsAddress()
+      const kbf = getAddress(verifierClient.contractAddress)
+      const settings = await verifierClient.rewardSettings()
+      const pending = await Promise.all(epochs.map(async (epoch) => {
+        const [amount, credits] = await Promise.all([
+          verifierClient.pendingAuditorReward(auditor, epoch),
+          verifierClient.auditCredits(auditor, epoch),
+        ])
+        return { epoch, amount, credits }
+      }))
+      const table = new Table({ head: ['Epoch', 'Credits', 'Share of credits', 'Pending ANTS'] })
+      for (const entry of pending) {
+        table.push([
+          entry.epoch.toString(),
+          `${entry.credits.auditor} / ${entry.credits.total}`,
+          formatShare(entry.credits.auditor, entry.credits.total),
+          formatUnits(entry.amount, ANTS_DECIMALS),
+        ])
       }
+      const total = pending.reduce((sum, entry) => sum + entry.amount, 0n)
+      console.log(table.toString())
+      console.log(`Auditor: ${auditor}`)
+      console.log(`Audit: KBF audits ${kbf}`)
+      console.log(`Verification results: ${resultsAddress}`)
+      console.log(`Total pending: ${formatUnits(total, ANTS_DECIMALS)} ANTS`)
+      console.log(describeRewardSettings(settings))
       if (!options.claim) return
 
-      if (claims.length === 0) {
+      const claimable = pending.filter((entry) => entry.amount > 0n).map((entry) => entry.epoch)
+      if (claimable.length === 0) {
         console.log(chalk.dim('Nothing to claim.'))
         return
       }
-      const total = claims.reduce((sum, claim) => sum + claim.total, 0n)
-      const epochCount = claims.reduce((sum, claim) => sum + claim.epochs.length, 0)
-      if (!options.yes) await confirmClaim(epochCount, formatUnits(total, ANTS_DECIMALS))
-      for (const claim of claims) {
-        // The results contract claims one epoch of one audit per transaction.
-        const transactionHashes = await claim.source.claimAuditorRewards(signer!.wallet, claim.epochs)
-        console.log(chalk.green(
-          `Claimed ${claim.source.label} auditor rewards for epoch(s) ${claim.epochs.join(', ')} from ${await claim.source.resultsAddress()} `
-          + `(audit ${claim.source.auditAddress}) (${transactionHashes.join(', ')})`,
-        ))
-      }
+      if (!options.yes) await confirmClaim(claimable.length, formatUnits(total, ANTS_DECIMALS))
+      // The results contract claims one epoch per transaction.
+      const transactionHashes = await verifierClient.claimAuditorRewards(signer!.wallet, claimable)
+      console.log(chalk.green(
+        `Claimed KBF auditor rewards for epoch(s) ${claimable.join(', ')} from ${resultsAddress} `
+        + `(audit ${kbf}) (${transactionHashes.join(', ')})`,
+      ))
     })
 }
 
-/** One line on an audit's reward settings: whether it earns credits yet, its share, and the per-auditor cap. */
-export function describeRewardSettings(
-  settings: { rewardsStartEpoch: bigint; shareBps: number; maxAuditorShareBps: number },
-  label = 'KBF',
-): string {
+/** One line on KBF's reward settings: whether audits earn credits yet, its share, and the per-auditor cap. */
+export function describeRewardSettings(settings: { rewardsStartEpoch: bigint; shareBps: number; maxAuditorShareBps: number }): string {
   const start = settings.rewardsStartEpoch === VERIFICATION_REWARDS_OFF
-    ? `${label} rewards are off: audits earn no credits yet`
+    ? 'KBF rewards are off: audits earn no credits yet'
     : `audits earn credits from epoch ${settings.rewardsStartEpoch}`
-  return `Rewards: ${start}; ${label} share ${settings.shareBps / 100}% of the verification bucket (latest setting), `
+  return `Rewards: ${start}; KBF share ${settings.shareBps / 100}% of the verification bucket (latest setting), `
     + `at most ${settings.maxAuditorShareBps / 100}% of it per auditor and epoch; anything above goes to the emissions reserve.`
 }
 
