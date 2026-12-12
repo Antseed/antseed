@@ -26,16 +26,16 @@ import {
  */
 const FIXTURES = join(dirname(fileURLToPath(import.meta.url)), 'fixtures', 'verification-abis');
 
-const CLIENTS: Array<[string, readonly string[]]> = [
-  ['AntseedAuditorRegistry', AUDITOR_REGISTRY_ABI],
-  ['AntseedVerificationRegistry', VERIFICATION_REGISTRY_ABI],
-  ['AntseedVerificationPointsPolicyV2', VERIFICATION_POINTS_POLICY_V2_ABI],
-  ['AntseedVerificationRewards', VERIFICATION_REWARDS_ABI],
-  ['AntseedEpochBoundaries', EPOCH_BOUNDARIES_ABI],
-  ['AntseedKbfAuditsV2', KBF_AUDITS_V2_ABI],
-  ['AntseedBillingAudits', BILLING_AUDITS_ABI],
-  ['AntseedCaptiveBaseAudits', CAPTIVE_BASE_AUDITS_ABI],
-  ['AntseedTeeAttestationAudits', TEE_ATTESTATION_AUDITS_ABI],
+const CLIENTS: Array<[string, readonly string[], string]> = [
+  ['AntseedAuditorRegistry', AUDITOR_REGISTRY_ABI, 'auditor-registry-client.ts'],
+  ['AntseedVerificationRegistry', VERIFICATION_REGISTRY_ABI, 'verification-registry-client.ts'],
+  ['AntseedVerificationPointsPolicyV2', VERIFICATION_POINTS_POLICY_V2_ABI, 'verification-registry-client.ts'],
+  ['AntseedVerificationRewards', VERIFICATION_REWARDS_ABI, 'verification-rewards-client.ts'],
+  ['AntseedEpochBoundaries', EPOCH_BOUNDARIES_ABI, 'epoch-boundaries-client.ts'],
+  ['AntseedKbfAuditsV2', KBF_AUDITS_V2_ABI, 'kbf-audits-v2-client.ts'],
+  ['AntseedBillingAudits', BILLING_AUDITS_ABI, 'billing-audits-client.ts'],
+  ['AntseedCaptiveBaseAudits', CAPTIVE_BASE_AUDITS_ABI, 'captive-base-audits-client.ts'],
+  ['AntseedTeeAttestationAudits', TEE_ATTESTATION_AUDITS_ABI, 'tee-attestation-audits-client.ts'],
 ];
 
 function contractInterface(contract: string): Interface {
@@ -65,6 +65,28 @@ describe('V2 verification client ABIs match the contracts', () => {
       }
     });
   }
+
+  it('every contract method a client calls by name is in that client\'s ABI', () => {
+    // A method missing from the ABI strings fails only when it is called, on chain, at the worst time.
+    const sources = join(dirname(fileURLToPath(import.meta.url)), '..', 'src', 'payments', 'evm', 'verification');
+    const files = new Map<string, Set<string>>();
+    for (const [, abi, file] of CLIENTS) {
+      const names = files.get(file) ?? new Set<string>();
+      for (const fragment of new Interface(abi as unknown as string[]).fragments) {
+        if (fragment instanceof FunctionFragment) names.add(fragment.name);
+      }
+      files.set(file, names);
+    }
+    for (const [file, names] of files) {
+      const source = readFileSync(join(sources, file), 'utf8');
+      const called = [
+        ...source.matchAll(/this\.(?:readOne|read)(?:<[^>]*>)?\(\s*'(\w+)'/g),
+        ...source.matchAll(/this\.(?:write|simulate)\(\s*\w+,\s*'(\w+)'/g),
+      ].map((match) => match[1]!);
+      expect(called.length, file).toBeGreaterThan(0);
+      for (const name of called) expect(names.has(name), `${file} calls ${name}, which its ABI does not have`).toBe(true);
+    }
+  });
 
   it('the paid modules submit with the exact write signatures', () => {
     expect(new Interface(KBF_AUDITS_V2_ABI as unknown as string[]).getFunction('submitModelAudit')!.format('sighash'))

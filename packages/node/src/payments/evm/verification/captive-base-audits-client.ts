@@ -11,6 +11,7 @@ import { VerificationContractClient, big, type VerificationContractClientConfig,
  */
 export const CAPTIVE_BASE_AUDITS_ABI = [
   'function addWitnessChunk(bytes32 subId, address[] buyers, uint256[][] otherAgents)',
+  'function clearedVersion(uint256 epoch, uint256 agentId) view returns (uint32 version)',
   'function audit(uint256 epoch, uint256 agentId, address[] buyers, uint256[][] badAgents) returns ((bool captiveHit, uint8 tier, bool beforeClaimable, uint16 sellerCapBps, uint16 captiveShareBps, uint32 paramsVersion, uint64 auditedEpoch, uint64 validUntilEpoch) record, bool recorded)',
   'function auditorRegistry() view returns (address)',
   'function currentEpoch() view returns (uint256)',
