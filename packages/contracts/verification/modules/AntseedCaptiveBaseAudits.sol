@@ -11,8 +11,9 @@ import { VerificationLib } from "../lib/VerificationLib.sol";
 ///         standing data, and submit captive-hit reports for finished epochs.
 ///
 ///         Any auditor holding `ROLE_STATE_WITNESS` in `auditorRegistry` for `epoch` may submit a
-///         batch of captive-hit reports with an evidence hash and URI. Once `requiredReports`
-///         distinct auditors agree on `(epoch, agentId)` in the current round, a captive hit is
+///         batch of captive-hit reports with an evidence hash and URI. Each auditor votes at most
+///         once per `(epoch, agentId)` in a round; once `requiredReports` distinct auditors submit
+///         the exact same `(epoch, agentId, captiveShareBps)` in the current round, a captive hit is
 ///         confirmed. Any auditor role revocation (`revocationNonceAt`), parameter change
 ///         (`paramsVersion`), or owner clear (`clearRound`) starts a new round so pending reports
 ///         from an invalidated round cannot complete a quorum.
@@ -75,7 +76,8 @@ contract AntseedCaptiveBaseAudits is AntseedVerificationModuleBase {
     /// @notice Distinct reporters per report key; see `reportKey`.
     mapping(bytes32 key => uint256 reports) public reportCount;
     mapping(bytes32 key => bool isConfirmed) public confirmed;
-    mapping(bytes32 key => mapping(address auditor => bool reported)) private _reportedBy;
+    // Per position key (epoch, agent, paramsVersion, clearRound, revNonce): one vote per auditor.
+    mapping(bytes32 positionKey => mapping(address auditor => bool reported)) private _reportedBy;
 
     mapping(uint256 epoch => mapping(uint256 agentId => CaptiveRecord record)) private _records;
     mapping(uint256 agentId => CaptiveRecord record) private _latestPenalty;
@@ -142,9 +144,10 @@ contract AntseedCaptiveBaseAudits is AntseedVerificationModuleBase {
     //                        REPORTS
     // ═══════════════════════════════════════════════════════════════════
 
-    /// @notice Submits off-chain captive-hit reports for one finished `epoch`. Once `requiredReports`
-    ///         distinct approved auditors agree on `(epoch, agentId)` in the current round, the
-    ///         captive hit is evaluated and stored.
+    /// @notice Submits off-chain captive-hit reports for one finished `epoch`. Each auditor votes at
+    ///         most once per `(epoch, agentId)` in the current round; once `requiredReports` distinct
+    ///         approved auditors agree on `(epoch, agentId, captiveShareBps)`, the captive hit is
+    ///         evaluated and stored.
     function submitCaptiveAudit(
         uint256 epoch,
         bytes32 evidenceHash,
@@ -167,12 +170,14 @@ contract AntseedCaptiveBaseAudits is AntseedVerificationModuleBase {
             uint256 agentId = reports[i].agentId;
             uint16 shareBps = reports[i].captiveShareBps;
             if (agentId == 0) revert VerificationLib.UnknownAgent();
-            if (shareBps > BPS) revert InvalidValue();
+            if (shareBps == 0 || shareBps > BPS) revert InvalidValue();
 
-            bytes32 key = _reportKey(epoch, agentId, version, clearRound[epoch][agentId], revNonce);
-            if (_reportedBy[key][msg.sender]) revert AlreadyReported();
-            _reportedBy[key][msg.sender] = true;
+            uint256 round = clearRound[epoch][agentId];
+            bytes32 position = _positionKey(epoch, agentId, version, round, revNonce);
+            if (_reportedBy[position][msg.sender]) revert AlreadyReported();
+            _reportedBy[position][msg.sender] = true;
 
+            bytes32 key = _reportKey(position, shareBps);
             uint256 tally = ++reportCount[key];
             emit CaptiveReportSubmitted(epoch, agentId, msg.sender, shareBps, evidenceHash, evidenceUri, tally);
             if (tally < p.requiredReports || confirmed[key]) continue;
@@ -240,16 +245,20 @@ contract AntseedCaptiveBaseAudits is AntseedVerificationModuleBase {
     //                        VIEWS
     // ═══════════════════════════════════════════════════════════════════
 
-    /// @notice The current-round quorum key for `(epoch, agentId)`.
-    function reportKey(uint256 epoch, uint256 agentId) public view returns (bytes32) {
-        return _reportKey(
+    /// @notice The current-round quorum key for `(epoch, agentId, captiveShareBps)`.
+    function reportKey(uint256 epoch, uint256 agentId, uint16 captiveShareBps) public view returns (bytes32) {
+        bytes32 position = _positionKey(
             epoch, agentId, paramsVersion, clearRound[epoch][agentId], auditorRegistry.revocationNonceAt(epoch)
         );
+        return _reportKey(position, captiveShareBps);
     }
 
     /// @notice Whether `auditor` already reported `(epoch, agentId)` in the current round.
     function hasReported(uint256 epoch, uint256 agentId, address auditor) external view returns (bool) {
-        return _reportedBy[reportKey(epoch, agentId)][auditor];
+        bytes32 position = _positionKey(
+            epoch, agentId, paramsVersion, clearRound[epoch][agentId], auditorRegistry.revocationNonceAt(epoch)
+        );
+        return _reportedBy[position][auditor];
     }
 
     function recordAt(uint256 epoch, uint256 agentId) external view returns (CaptiveRecord memory) {
@@ -275,12 +284,16 @@ contract AntseedCaptiveBaseAudits is AntseedVerificationModuleBase {
     //                        INTERNAL
     // ═══════════════════════════════════════════════════════════════════
 
-    function _reportKey(uint256 epoch, uint256 agentId, uint32 version, uint256 round, uint256 revNonce)
+    function _positionKey(uint256 epoch, uint256 agentId, uint32 version, uint256 round, uint256 revNonce)
         private
         pure
         returns (bytes32)
     {
         return keccak256(abi.encode(epoch, agentId, version, round, revNonce));
+    }
+
+    function _reportKey(bytes32 position, uint16 captiveShareBps) private pure returns (bytes32) {
+        return keccak256(abi.encode(position, captiveShareBps));
     }
 
     function _evaluate(CaptiveParams memory p, uint256 epoch, uint256 agentId, uint16 shareBps)

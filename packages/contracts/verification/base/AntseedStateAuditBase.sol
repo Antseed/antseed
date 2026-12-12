@@ -26,7 +26,6 @@ abstract contract AntseedStateAuditBase is AntseedVerificationModuleBase {
     uint8 public constant MAX_VALIDITY_EPOCHS = 52;
 
     /// @param matchedEpochPoints Points of buyers the module's rule matched.
-    /// @param agentEpochBuyerPoints All buyer-side points recorded for the agent in the epoch.
     struct Submission {
         address stager;
         uint64 epoch;
@@ -36,7 +35,6 @@ abstract contract AntseedStateAuditBase is AntseedVerificationModuleBase {
         address lastBuyer;
         uint256 agentId;
         uint256 agentEpochPoints;
-        uint256 agentEpochBuyerPoints;
         uint256 matchedEpochPoints;
         uint256 witnessedEpochPoints;
         address registryAtStage;
@@ -69,7 +67,6 @@ abstract contract AntseedStateAuditBase is AntseedVerificationModuleBase {
     error EpochNotFinished();
     error UnknownAgent();
     error BelowMinEpochPoints();
-    error NoBuyerEpochPoints();
     error UnknownSubmission();
     error NotStager();
     error AlreadyFinalized();
@@ -150,8 +147,6 @@ abstract contract AntseedStateAuditBase is AntseedVerificationModuleBase {
         if (agentId == 0) revert UnknownAgent();
         uint256 agentPoints = usageAccounting.agentEpochUsage(epoch, agentId).points;
         if (agentPoints == 0 || agentPoints < _minEpochPoints()) revert BelowMinEpochPoints();
-        uint256 agentBuyerPoints = usageAccounting.agentEpochBuyerUsage(epoch, agentId).points;
-        if (agentBuyerPoints == 0) revert NoBuyerEpochPoints();
 
         subId = keccak256(abi.encode(address(this), msg.sender, epoch, agentId, ++submissionNonce));
         _submissions[subId] = Submission({
@@ -163,7 +158,6 @@ abstract contract AntseedStateAuditBase is AntseedVerificationModuleBase {
             lastBuyer: address(0),
             agentId: agentId,
             agentEpochPoints: agentPoints,
-            agentEpochBuyerPoints: agentBuyerPoints,
             matchedEpochPoints: 0,
             witnessedEpochPoints: 0,
             registryAtStage: address(verificationRegistry)

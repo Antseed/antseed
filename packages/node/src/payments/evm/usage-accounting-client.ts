@@ -26,7 +26,6 @@ const USAGE_ACCOUNTING_ABI = [
   'function buyerAgentUsageTotal(address buyer, uint256 agentId) external view returns (tuple(uint256 points, uint256 weightedPoints))',
   'function buyerAgentEpochUsage(uint256 epoch, address buyer, uint256 agentId) external view returns (tuple(uint256 points, uint256 weightedPoints))',
   'function agentEpochUsage(uint256 epoch, uint256 agentId) external view returns (tuple(uint256 points, uint256 weightedPoints))',
-  'function agentEpochBuyerUsage(uint256 epoch, uint256 agentId) external view returns (tuple(uint256 points, uint256 weightedPoints))',
   'function totalBuyerPointsByEpoch(uint256 epoch) external view returns (uint256)',
   'function totalSellerPointsByEpoch(uint256 epoch) external view returns (uint256)',
   'function totalPoolPointsByEpoch(uint256 epoch) external view returns (uint256)',
@@ -135,9 +134,6 @@ export class UsageAccountingClient extends BaseEvmClient {
     });
   }
   async agentEpochUsage(epoch: number, agentId: number): Promise<UsagePoints> { return toPoints(await this.contract().getFunction('agentEpochUsage')(epoch, agentId)); }
-  async agentEpochBuyerUsage(epoch: number | bigint, agentId: number | bigint): Promise<UsagePoints> {
-    return toPoints(await this.contract().getFunction('agentEpochBuyerUsage')(BigInt(epoch), BigInt(agentId)));
-  }
   totalBuyerPointsByEpoch(epoch: number): Promise<bigint> { return this.contract().getFunction('totalBuyerPointsByEpoch')(epoch); }
   totalSellerPointsByEpoch(epoch: number): Promise<bigint> { return this.contract().getFunction('totalSellerPointsByEpoch')(epoch); }
   totalPoolPointsByEpoch(epoch: number): Promise<bigint> { return this.contract().getFunction('totalPoolPointsByEpoch')(epoch); }

@@ -102,26 +102,37 @@ contract AntseedCaptiveBaseAuditsTest is ActivityTestBase {
 
     function test_singleReportWaitsForQuorum() public {
         _submit(auditorA, AUDITED, AGENT, 9_500);
-        bytes32 key = audits.reportKey(AUDITED, AGENT);
-        assertEq(audits.reportCount(key), 1);
-        assertFalse(audits.confirmed(key));
+        bytes32 key9500 = audits.reportKey(AUDITED, AGENT, 9_500);
+        assertEq(audits.reportCount(key9500), 1);
+        assertFalse(audits.confirmed(key9500));
         assertTrue(audits.hasReported(AUDITED, AGENT, auditorA));
         assertFalse(audits.hasReported(AUDITED, AGENT, auditorB));
         assertFalse(audits.recordAt(AUDITED, AGENT).captiveHit, "one auditor alone records nothing");
         assertEq(verificationRegistry.agentActiveMask(AGENT), 0);
 
-        // A second distinct auditor confirms even with a slightly different share observation.
+        // A different captiveShareBps does not reach consensus with auditorA.
         _submit(auditorB, AUDITED, AGENT, 9_400);
-        assertTrue(audits.confirmed(key));
+        bytes32 key9400 = audits.reportKey(AUDITED, AGENT, 9_400);
+        assertEq(audits.reportCount(key9400), 1);
+        assertFalse(audits.confirmed(key9500));
+        assertFalse(audits.confirmed(key9400));
+        assertFalse(audits.recordAt(AUDITED, AGENT).captiveHit, "disagreeing share numbers never reach quorum");
+
+        // A third distinct auditor matching auditorA's exact captiveShareBps confirms consensus.
+        _submit(auditorC, AUDITED, AGENT, 9_500);
+        assertTrue(audits.confirmed(key9500));
+        assertEq(audits.reportCount(key9500), 2);
         AntseedCaptiveBaseAudits.CaptiveRecord memory record = audits.recordAt(AUDITED, AGENT);
         assertTrue(record.captiveHit);
         assertFalse(record.penalized);
-        assertEq(record.captiveShareBps, 9_400);
+        assertEq(record.captiveShareBps, 9_500);
 
-        // A third auditor can still record its report without reverting or re-applying.
-        _submit(auditorC, AUDITED, AGENT, 9_600);
-        assertEq(audits.reportCount(key), 3);
-        assertEq(audits.recordAt(AUDITED, AGENT).captiveShareBps, 9_400);
+        // A fourth auditor matching the same number logs its report without reverting or re-applying.
+        address auditorD = address(0xA004);
+        _addAuditor(auditorD, registry.ROLE_STATE_WITNESS());
+        _submit(auditorD, AUDITED, AGENT, 9_500);
+        assertEq(audits.reportCount(key9500), 3);
+        assertEq(audits.recordAt(AUDITED, AGENT).captiveShareBps, 9_500);
     }
 
     function test_batchSubmissionCoversMultipleAgents() public {
@@ -142,12 +153,12 @@ contract AntseedCaptiveBaseAuditsTest is ActivityTestBase {
 
     function test_revokingAuditorDropsPendingReports() public {
         _submit(auditorA, AUDITED, AGENT, 9_500);
-        bytes32 oldKey = audits.reportKey(AUDITED, AGENT);
+        bytes32 oldKey = audits.reportKey(AUDITED, AGENT, 9_500);
         assertEq(audits.reportCount(oldKey), 1);
 
         // Revoking any role bumps the registry revocation nonce, starting a fresh round.
         registry.setAuditorRoles(auditorC, 0);
-        bytes32 newKey = audits.reportKey(AUDITED, AGENT);
+        bytes32 newKey = audits.reportKey(AUDITED, AGENT, 9_500);
         assertTrue(newKey != oldKey);
         assertEq(audits.reportCount(newKey), 0);
         assertFalse(audits.hasReported(AUDITED, AGENT, auditorA));
@@ -321,21 +332,23 @@ contract AntseedCaptiveBaseAuditsTest is ActivityTestBase {
         // Unknown agent (0).
         vm.expectRevert(VerificationLib.UnknownAgent.selector);
         audits.submitCaptiveAudit(AUDITED, EVIDENCE, "", _singleReport(0, 9_500));
-        // Share above 10,000 bps.
+        // Share must be in 1..10,000 bps.
+        vm.expectRevert(AntseedVerificationModuleBase.InvalidValue.selector);
+        audits.submitCaptiveAudit(AUDITED, EVIDENCE, "", _singleReport(AGENT, 0));
         vm.expectRevert(AntseedVerificationModuleBase.InvalidValue.selector);
         audits.submitCaptiveAudit(AUDITED, EVIDENCE, "", _singleReport(AGENT, 10_001));
 
         // Duplicate agent inside one batch.
         AntseedCaptiveBaseAudits.CaptiveReport[] memory dup = new AntseedCaptiveBaseAudits.CaptiveReport[](2);
         dup[0] = AntseedCaptiveBaseAudits.CaptiveReport(AGENT, 9_500);
-        dup[1] = AntseedCaptiveBaseAudits.CaptiveReport(AGENT, 9_500);
+        dup[1] = AntseedCaptiveBaseAudits.CaptiveReport(AGENT, 9_400);
         vm.expectRevert(AntseedCaptiveBaseAudits.AlreadyReported.selector);
         audits.submitCaptiveAudit(AUDITED, EVIDENCE, "", dup);
 
-        // Duplicate report in a second tx.
+        // Duplicate report in a second tx (even with a different shareBps).
         audits.submitCaptiveAudit(AUDITED, EVIDENCE, "", _singleReport(AGENT, 9_500));
         vm.expectRevert(AntseedCaptiveBaseAudits.AlreadyReported.selector);
-        audits.submitCaptiveAudit(AUDITED, EVIDENCE, "", _singleReport(AGENT, 9_500));
+        audits.submitCaptiveAudit(AUDITED, EVIDENCE, "", _singleReport(AGENT, 9_400));
         vm.stopPrank();
     }
 

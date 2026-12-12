@@ -1420,15 +1420,6 @@ contract AntseedEmissionsGateTest is Test {
         IAntseedUsageAccounting.SellerUsage memory sellerAgentUsage = usageAccounting.agentEpochUsage(5, sellerAgentId);
         assertEq(sellerAgentUsage.points, 70);
         assertEq(sellerAgentUsage.weightedPoints, usageAccounting.weightedPoolPointsByEpoch(5, sellerAgentId));
-        IAntseedUsageAccounting.BuyerUsage memory sellerAgentBuyerUsage =
-            usageAccounting.agentEpochBuyerUsage(5, sellerAgentId);
-        assertEq(sellerAgentBuyerUsage.points, 70);
-        IAntseedUsageAccounting.BuyerUsage memory secondBuyerSellerUsage =
-            usageAccounting.buyerAgentEpochUsage(5, secondBuyer, sellerAgentId);
-        assertEq(
-            sellerAgentBuyerUsage.weightedPoints,
-            buyerSellerUsage.weightedPoints + secondBuyerSellerUsage.weightedPoints
-        );
         assertEq(usageAccounting.sellerAgentIdByEpoch(5, seller), sellerAgentId);
 
         IAntseedUsageAccounting.UsageTotals memory epochUsage = usageAccounting.epochUsage(5);

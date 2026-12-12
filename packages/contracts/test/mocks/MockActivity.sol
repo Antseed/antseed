@@ -17,7 +17,6 @@ contract MockActivityAccounting {
     mapping(address buyer => mapping(uint256 agentId => uint256 weighted)) private _buyerAgentWeightedTotal;
     mapping(uint256 epoch => mapping(address buyer => mapping(uint256 agentId => uint256 points))) private
         _buyerAgentEpoch;
-    mapping(uint256 epoch => mapping(uint256 agentId => uint256 points)) private _agentEpochBuyerPoints;
 
     function setSellerPools(address pools) external {
         sellerPools = pools;
@@ -59,13 +58,7 @@ contract MockActivityAccounting {
     }
 
     function setBuyerEpochPoints(uint256 epoch, address buyer, uint256 agentId, uint256 points) external {
-        uint256 previous = _buyerAgentEpoch[epoch][buyer][agentId];
         _buyerAgentEpoch[epoch][buyer][agentId] = points;
-        _agentEpochBuyerPoints[epoch][agentId] = _agentEpochBuyerPoints[epoch][agentId] - previous + points;
-    }
-
-    function setAgentEpochBuyerPoints(uint256 epoch, uint256 agentId, uint256 points) external {
-        _agentEpochBuyerPoints[epoch][agentId] = points;
     }
 
     function agentEpochUsage(uint256 epoch, uint256 agentId)
@@ -75,15 +68,6 @@ contract MockActivityAccounting {
     {
         if (reverts) revert("accounting down");
         usage.points = _agentEpochPoints[epoch][agentId];
-        usage.weightedPoints = usage.points;
-    }
-
-    function agentEpochBuyerUsage(uint256 epoch, uint256 agentId)
-        external
-        view
-        returns (IAntseedUsageAccounting.BuyerUsage memory usage)
-    {
-        usage.points = _agentEpochBuyerPoints[epoch][agentId];
         usage.weightedPoints = usage.points;
     }
 
