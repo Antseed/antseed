@@ -303,7 +303,10 @@ export interface PoolWorkerOptions {
  * The body a pool check (no buyer binding) may run: its messages and stream
  * flag, one completion of 1 to 16 tokens. Every other field is dropped, so a
  * check cannot ask for more completions (`n`, `best_of`), tools or a larger
- * or negative budget.
+ * or negative budget. Thinking is turned off (`reasoning_effort: "none"` for
+ * Ollama and OpenAI-style servers, `chat_template_kwargs` for mlx_lm.server,
+ * vLLM and llama.cpp): a thinking model would spend the whole budget
+ * reasoning and answer nothing, failing a check it can pass.
  */
 export function checkRequestBody(body: Record<string, unknown>): Record<string, unknown> {
   if (!Array.isArray(body['messages'])) throw new Error('Check requests need messages');
@@ -315,6 +318,8 @@ export function checkRequestBody(body: Record<string, unknown>): Record<string, 
     messages: body['messages'],
     max_tokens: maxTokens,
     ...(body['stream'] === true ? { stream: true } : {}),
+    reasoning_effort: 'none',
+    chat_template_kwargs: { enable_thinking: false },
   };
 }
 

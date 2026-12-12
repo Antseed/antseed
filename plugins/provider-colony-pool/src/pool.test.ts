@@ -316,8 +316,11 @@ describe('colony pool', () => {
     startWorker();
     await waitFor(() => provider.services.includes(SERVICE));
     expect(changes).toBe(1);
-    // The check reached the worker's local model, capped as a check.
-    expect(upstream.requests[0]).toMatchObject({ path: '/v1/chat/completions', body: { model: LOCAL_MODEL, max_tokens: 16 } });
+    // The check reached the worker's local model, capped as a check and with thinking off.
+    expect(upstream.requests[0]).toMatchObject({
+      path: '/v1/chat/completions',
+      body: { model: LOCAL_MODEL, max_tokens: 16, reasoning_effort: 'none', chat_template_kwargs: { enable_thinking: false } },
+    });
   });
 
   it('does not route a service whose join check answers something other than "ready"', async () => {
