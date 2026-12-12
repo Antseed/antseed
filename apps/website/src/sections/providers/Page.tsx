@@ -12,7 +12,7 @@ export default function Page(): JSX.Element {
     <SitePage
       ctaProps={{titleBreak: true, subWrap: 'pretty'}}
       title="Become your own provider"
-      description="Offer open models on your GPUs, capacity you hold, a router you built, a specialized service or an agent.">
+      description="Sell AI inference on Antseed. Offer open models on your GPUs, capacity you hold, a router you built, a specialized service or an agent.">
       <Top />
       <Figures />
       <Running />
