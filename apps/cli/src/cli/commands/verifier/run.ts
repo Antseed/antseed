@@ -67,6 +67,7 @@ import { fetchIpfsText } from '@antseed/model-verifier'
 import { DIFF_HOLD_EPOCHS, diffHolds, type DiffHolds } from '../../../verifier/diff-hold.js'
 import { auditorRemovedMessage, createAuditorApprovalGate } from '../../../verifier/auditor-approval.js'
 import { asError, normalized } from '../../../verifier/utils.js'
+import { OfferCapture } from '../../../verifier/methods/excessive-price/excessive-price.js'
 import { AuditNotStarted } from '../../../verifier/audit-method.js'
 import { testsOfRun } from '../../../verifier/audit-screens.js'
 import { flipsMasterIn } from '../../../verifier/methods/flips/flips-run.js'
@@ -1073,6 +1074,8 @@ export async function runVerifierRound(
         const configBuyer = resolveEffectiveBuyerConfig({ config })
         const priceCapOf = (model: string) => priceCaps.caps.get(model)
           ?? [...priceCaps.caps].find(([name]) => normalized(name) === normalized(model))?.[1]
+        // The offers this run sees, captured for the excessive-price check before any price cap skips a seller.
+        const offerCapture = new OfferCapture()
         if (peerList) {
           await updateRetryGiveUps({
             evidenceDir, epoch, peers: peerList.peers, publishedCloseCalls, timing: testTiming,
@@ -1324,6 +1327,8 @@ export async function runVerifierRound(
           minReputation: buyerLimits.minPeerReputation,
           priceCap: priceCaps.caps.get(model)!,
           billingEnabled: config.verifier?.billing !== false,
+          // Every valid offer, before the cap can skip its seller: the excessive-price check judges them at submit.
+          observeOffer: (peer, service, offer) => offerCapture.observe(model, peer, service, offer, priceCaps.caps.get(model)!),
         })
         if (selectedPeerId && !resumeOnly) {
           const advertisedModels = runModels.filter((model) => {
@@ -2394,6 +2399,9 @@ export async function runVerifierRound(
             reasonCounts: status!.reasonCounts ?? {},
           } satisfies EpochAuditSummaryV1
           const epochSummaryPath = await writeEpochAuditSummary(evidenceDir, epoch, epochSummary)
+          await offerCapture.write(evidenceDir, runId, epoch).catch((error) => {
+            console.warn(chalk.yellow(`Could not write the offers this run saw (the excessive-price check reads them): ${asError(error).message}`))
+          })
           const manifestPath = await writeVerifierRunManifest(evidenceDir, {
             version: 1,
             kind: 'antseed-verifier-run-manifest',

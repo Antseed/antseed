@@ -1,0 +1,217 @@
+import { mkdir, readFile, writeFile } from 'node:fs/promises'
+import { dirname, join } from 'node:path'
+import { bytesToHex, type PeerInfo, type TokenPricingUsdPerMillion } from '@antseed/node'
+import { encodeMetadata as encodePeerMetadata } from '@antseed/node/discovery'
+import { serviceHash } from '@antseed/node/payments'
+import type { AuditPriceCap } from '../../audit-price.js'
+import type { ModelUsageShare } from '../../usage-share.js'
+
+/**
+ * The excessive-price check (billing bit 4, `CHECK_EXCESSIVE_PRICE`): a seller of a top-used model that advertises a
+ * price far above the model's reference. It sends the seller nothing ($0 probe cost); its whole evidence is public:
+ *
+ * - the offer: the seller's signed peer metadata as the auditor received it, so the price is the seller's word, not
+ *   the auditor's;
+ * - the usage share: the model's settled volume in the last finished epoch over the epoch's whole settled volume,
+ *   from `ChannelSettled` metadata on chain (`usage-share.ts`); the model is top-used only above 10%, exactly;
+ * - the reference: the model's reference price as the auditor resolved it (`resolveAuditPriceCap`), with its source.
+ *
+ * The seller flags when its input, output or cached-input price is above the reference times the ratio (default 1.5;
+ * cached input is held to the input reference). Prices are compared in integer micro-dollars and the ratio in bps,
+ * so two auditors with the same inputs reach the same outcome. The offer is captured before the audit's own price
+ * cap (`auditPriceRejection`) skips the seller: the sellers this check is about are exactly those.
+ */
+
+export const EXCESSIVE_PRICE_RULE_ID = 'excessive-price-v1' as const
+export const DEFAULT_EXCESSIVE_PRICE_RATIO = 1.5
+
+export type ExcessivePriceOutcome = 'flag' | 'pass' | 'inconclusive' | 'not-applicable'
+
+/** The seller's offer as signed in its peer metadata. */
+export interface SignedOfferV1 {
+  peerId: string
+  /** The service as the seller advertises it. */
+  service: string
+  pricing: TokenPricingUsdPerMillion
+  /** Hex of the signed metadata bytes (`encodeMetadata`: body and signature), verifiable against `peerId`. */
+  signedMetadata: string
+  metadataVersion: number
+  /** Unix ms the auditor received the metadata. */
+  receivedAt: number
+}
+
+export interface ExcessivePriceRecordV1 {
+  version: 1
+  kind: 'antseed-verifier-excessive-price'
+  rule: typeof EXCESSIVE_PRICE_RULE_ID
+  /** The epoch the record is made in; the usage share is of the epoch before it. */
+  epoch: string
+  model: string
+  agentId: string
+  service: string
+  /** `keccak256(lowercase(service.trim()))`, as the billing audits key it. */
+  serviceHash: string
+  offer: SignedOfferV1
+  reference: { model: string; source: AuditPriceCap['source']; pricing: TokenPricingUsdPerMillion }
+  /** The ratio, in bps (15,000 = 1.5). */
+  ratioBps: number
+  usage: { epoch: string; modelVolume: string; totalVolume: string; shareBps: string; topUsed: boolean; serviceIds: string[] }
+  outcome: ExcessivePriceOutcome
+  reason: string
+}
+
+/** USD per 1M tokens as integer micro-dollars (rounded to the nearest). */
+export function microUsd(value: number): bigint {
+  if (!Number.isFinite(value) || value < 0) throw new Error(`invalid price ${value}`)
+  return BigInt(Math.round(value * 1_000_000))
+}
+
+/** A ratio such as 1.5 as bps (15,000); at least 1. */
+export function ratioBps(ratio: number): number {
+  if (!Number.isFinite(ratio) || ratio < 1) throw new Error(`the excessive-price ratio must be at least 1, not ${ratio}`)
+  return Math.round(ratio * 10_000)
+}
+
+/** Whether `price` is above `reference × ratioBps / 10,000`, exactly. */
+export function aboveCap(price: number, reference: number, bps: number): boolean {
+  return microUsd(price) * 10_000n > microUsd(reference) * BigInt(bps)
+}
+
+/** The seller's signed offer for `service`, from its peer metadata; null without metadata or a price for it. */
+export function captureSignedOffer(peer: PeerInfo, service: string, pricing: TokenPricingUsdPerMillion, now = Date.now()): SignedOfferV1 | null {
+  const metadata = peer.metadata
+  if (!metadata?.signature) return null
+  let signed: string
+  try {
+    signed = bytesToHex(encodePeerMetadata(metadata))
+  } catch {
+    return null
+  }
+  return { peerId: peer.peerId, service, pricing: { ...pricing }, signedMetadata: signed, metadataVersion: metadata.version, receivedAt: now }
+}
+
+/** Judges one offer. */
+export function judgeExcessivePrice(input: {
+  epoch: bigint
+  model: string
+  agentId: bigint
+  offer: SignedOfferV1
+  cap: Pick<AuditPriceCap, 'model' | 'reference' | 'source'> | null
+  ratio: number
+  usage: ModelUsageShare & { epoch: bigint }
+}): ExcessivePriceRecordV1 {
+  const bps = ratioBps(input.ratio)
+  const usage = {
+    epoch: input.usage.epoch.toString(),
+    modelVolume: input.usage.modelVolume.toString(),
+    totalVolume: input.usage.totalVolume.toString(),
+    shareBps: input.usage.shareBps.toString(),
+    topUsed: input.usage.topUsed,
+    serviceIds: [...input.usage.serviceIds],
+  }
+  const base = {
+    version: 1 as const,
+    kind: 'antseed-verifier-excessive-price' as const,
+    rule: EXCESSIVE_PRICE_RULE_ID,
+    epoch: input.epoch.toString(),
+    model: input.model,
+    agentId: input.agentId.toString(),
+    service: input.offer.service,
+    serviceHash: serviceHash(input.offer.service),
+    offer: input.offer,
+    reference: input.cap
+      ? { model: input.cap.model, source: input.cap.source, pricing: { inputUsdPerMillion: input.cap.reference.inputUsdPerMillion, outputUsdPerMillion: input.cap.reference.outputUsdPerMillion } }
+      : { model: input.model, source: 'configured' as const, pricing: { inputUsdPerMillion: 0, outputUsdPerMillion: 0 } },
+    ratioBps: bps,
+    usage,
+  }
+  if (!input.usage.topUsed) {
+    return { ...base, outcome: 'not-applicable', reason: `${input.model} had ${usage.shareBps} bps of epoch ${usage.epoch}'s settled volume, not more than 10%` }
+  }
+  if (!input.cap) return { ...base, outcome: 'inconclusive', reason: `no reference price for ${input.model}` }
+  const reference = input.cap.reference
+  const offer = input.offer.pricing
+  const over: string[] = []
+  if (aboveCap(offer.inputUsdPerMillion, reference.inputUsdPerMillion, bps)) over.push(`input $${offer.inputUsdPerMillion} > $${reference.inputUsdPerMillion} × ${bps / 10_000}`)
+  if (aboveCap(offer.outputUsdPerMillion, reference.outputUsdPerMillion, bps)) over.push(`output $${offer.outputUsdPerMillion} > $${reference.outputUsdPerMillion} × ${bps / 10_000}`)
+  if (offer.cachedInputUsdPerMillion != null && aboveCap(offer.cachedInputUsdPerMillion, reference.inputUsdPerMillion, bps)) {
+    over.push(`cached input $${offer.cachedInputUsdPerMillion} > $${reference.inputUsdPerMillion} × ${bps / 10_000}`)
+  }
+  if (over.length > 0) return { ...base, outcome: 'flag', reason: `priced above the reference on a top-used model: ${over.join('; ')}` }
+  return { ...base, outcome: 'pass', reason: `priced within ${bps / 10_000}× the reference` }
+}
+
+/** The file one run's excessive-price records go in, beside its manifest. */
+export const EXCESSIVE_PRICE_FILE = 'excessive-price.json'
+
+export interface ExcessivePriceFileV1 {
+  version: 1
+  kind: 'antseed-verifier-excessive-price-records'
+  epoch: string
+  records: ExcessivePriceRecordV1[]
+}
+
+/** An offer a run saw, with the audited model and the reference cap the run priced it against. */
+export interface CapturedOfferV1 {
+  model: string
+  agentId: string | null
+  offer: SignedOfferV1
+  cap: Pick<AuditPriceCap, 'model' | 'reference' | 'source'>
+}
+
+export interface CapturedOffersFileV1 {
+  version: 1
+  kind: 'antseed-verifier-captured-offers'
+  runId: string
+  epoch: string
+  offers: CapturedOfferV1[]
+}
+
+/** Where a run's captured offers go: beside its manifest. */
+export function capturedOffersPath(evidenceDir: string, runId: string): string {
+  return join(evidenceDir, 'runs', `${runId}.offers.json`)
+}
+
+/** Collects one offer per (peer, service, model) during a run. */
+export class OfferCapture {
+  private readonly offers = new Map<string, CapturedOfferV1>()
+
+  observe(model: string, peer: PeerInfo, service: string, pricing: TokenPricingUsdPerMillion, cap: CapturedOfferV1['cap']): void {
+    const key = `${model}\u0000${peer.peerId.toLowerCase()}\u0000${service.trim().toLowerCase()}`
+    if (this.offers.has(key)) return
+    const offer = captureSignedOffer(peer, service, pricing)
+    if (!offer) return
+    const agentId = typeof peer.onChainAgentId === 'number' && peer.onChainAgentId > 0 ? String(peer.onChainAgentId) : null
+    this.offers.set(key, { model, agentId, offer, cap: { model: cap.model, reference: { ...cap.reference }, source: cap.source } })
+  }
+
+  get size(): number {
+    return this.offers.size
+  }
+
+  async write(evidenceDir: string, runId: string, epoch: string): Promise<string | null> {
+    if (this.offers.size === 0) return null
+    const path = capturedOffersPath(evidenceDir, runId)
+    await mkdir(dirname(path), { recursive: true })
+    const file: CapturedOffersFileV1 = { version: 1, kind: 'antseed-verifier-captured-offers', runId, epoch, offers: [...this.offers.values()] }
+    await writeFile(path, `${JSON.stringify(file, null, 2)}\n`)
+    return path
+  }
+}
+
+/** The offers the given runs captured; a run without a file captured none. */
+export async function readCapturedOffers(evidenceDir: string, runIds: readonly string[]): Promise<CapturedOfferV1[]> {
+  const out: CapturedOfferV1[] = []
+  for (const runId of runIds) {
+    let raw: string
+    try {
+      raw = await readFile(capturedOffersPath(evidenceDir, runId), 'utf8')
+    } catch {
+      continue
+    }
+    const file = JSON.parse(raw) as CapturedOffersFileV1
+    if (file.kind !== 'antseed-verifier-captured-offers' || !Array.isArray(file.offers)) continue
+    out.push(...file.offers)
+  }
+  return out
+}

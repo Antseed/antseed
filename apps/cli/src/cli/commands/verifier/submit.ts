@@ -41,11 +41,12 @@ import type { TestTimingConfig } from '../../../verifier/test-timing.js'
 import { verifierTestTiming } from './run.js'
 
 /** Where `submit` publishes a model audit's evidence: Pinata (public IPFS), or this machine for a dry run on a fork. */
-type PublicationTarget = { kind: 'pinata'; jwt: string } | { kind: 'local-test'; directory: string }
+export type PublicationTarget = { kind: 'pinata'; jwt: string } | { kind: 'local-test'; directory: string }
 import { retireEpochQuestionSet } from '../../../verifier/probe-bank.js'
 import { asError, normalized } from '../../../verifier/utils.js'
 import { DIFF_HOLD_EPOCHS, diffHolds } from '../../../verifier/diff-hold.js'
-import { createVerifierClient, requireCryptoConfig, useVerifierEventCache } from '../../payment-utils.js'
+import { createVerificationSuite, createVerifierClient, requireCryptoConfig, useVerifierEventCache } from '../../payment-utils.js'
+import { submitV2 } from './submit-v2.js'
 import { resolveAuditorAddress, resolveAuditorSigner } from './auditor-identity.js'
 import { writeEpochOverview } from '../../../verifier/epoch-overview.js'
 import { heldForConfirmationRecheck, loadEpochState, writeEpochSubmissionManifest } from '../../../verifier/epoch-plan.js'
@@ -173,6 +174,42 @@ export function registerVerifierSubmitCommand(verifierCmd: Command): void {
           return
         }
         process.once('exit', () => lock.releaseSync())
+      }
+      // The V2 contracts (M005), when this chain has them: model verdicts to KBF V2, billing flags to the billing audits.
+      const suite = createVerificationSuite(config, rpcOverride ? { rpcUrl: rpcOverride } : {})
+      if (suite) {
+        if (options.publishOnly) throw new Error('--publish-only is not supported by the V2 verification contracts; run a plain submit')
+        const { wallet: signer, address: self } = options.auditor
+          ? { wallet: null, address: getAddress(options.auditor) }
+          : await resolveAuditorSigner({ config: config.verifier, dataDir: globalOptions.dataDir, keystoreFlag: options.keystore })
+        if (options.auditor && !options.dryRun) throw new Error('--auditor is only valid with --dry-run')
+        const v2Publication = config.verifier?.testPublication
+          ? testPublicationFor(config.verifier.testPublication, requireCryptoConfig(config, rpcOverride ? { rpcUrl: rpcOverride } : {}).rpcUrl)
+          : null
+        const jwt = options.publishIpfs !== false && !v2Publication ? process.env['PINATA_JWT']?.trim() : undefined
+        if (options.publishIpfs !== false && !v2Publication && !jwt && !options.dryRun) {
+          throw new Error('PINATA_JWT is required to publish the audit evidence to IPFS; set it, or pass --no-publish-ipfs to submit without publishing')
+        }
+        const v2Target: PublicationTarget | null = options.publishIpfs === false
+          ? null
+          : v2Publication ? { kind: 'local-test', directory: v2Publication.directory } : { kind: 'pinata', jwt: jwt ?? '' }
+        if (!options.dryRun && !options.yes) await confirmSubmission(1)
+        const outcome = await submitV2({
+          config, suite, evidenceDir, banksDir, address: self, signer,
+          ...(rpcOverride ? { rpcUrl: rpcOverride } : {}),
+          testTiming, target: v2Target,
+          ...(v2Publication ? { testGatewayUrl: v2Publication.gatewayUrl } : {}),
+          dryRun: options.dryRun === true,
+          ...(options.runId ? { runId: options.runId } : {}),
+        })
+        const tallies = [outcome.kbf, ...outcome.billing].filter((tally): tally is SendLoopTally => tally !== null)
+        console.log(chalk.bold('V2 audit submission summary'))
+        console.log(`  Auditor: ${self}`)
+        if (outcome.kbf) console.log(`  KBF V2: submitted ${outcome.kbf.submitted}; recovered ${outcome.kbf.recovered}; failed ${outcome.kbf.failed}; held ${outcome.kbf.held}`)
+        for (const tally of outcome.billing) console.log(`  Billing: submitted ${tally.submitted}; recovered ${tally.recovered}; failed ${tally.failed}; held ${tally.held}`)
+        console.log(`  Excessive-price flags: ${outcome.excessivePrice}; rows left out: ${outcome.dropped.length}`)
+        if (tallies.some((tally) => tally.failed > 0 || tally.rerun > 0)) process.exitCode = 1
+        return
       }
       const verifierClient = createVerifierClient(config, options.rpcUrl ? { rpcUrl: String(options.rpcUrl) } : {})
       let manifest: VerifierRunManifestV1 | null
@@ -585,7 +622,7 @@ export function registerVerifierSubmitCommand(verifierCmd: Command): void {
  * The whole current epoch as one submission: for each model and seller, the latest result of any
  * run this epoch (see `writeEpochSubmissionManifest`).
  */
-async function epochSubmissionManifest(
+export async function epochSubmissionManifest(
   evidenceDir: string, epoch: bigint, testTiming: TestTimingConfig | null,
 ): Promise<{ manifest: VerifierRunManifestV1; runIds: string[]; held: string[] } | null> {
   const state = await loadEpochState(evidenceDir, epoch.toString(), testTiming)
@@ -975,7 +1012,7 @@ async function findSubmission(
   return events.find((event) => normalized(event.evidenceHash) === normalized(audit.evidenceHash)) ?? null
 }
 
-async function publish(
+export async function publish(
   evidenceDir: string,
   banksDir: string,
   manifest: Pick<VerifierRunManifestV1, 'runId' | 'epoch'>,
@@ -1052,14 +1089,14 @@ async function publish(
 }
 
 /** Why `publish` sent nothing: a `verifier run` holds the data dir's run lock. */
-class RunInProgressError extends Error {
+export class RunInProgressError extends Error {
   constructor(model: string) {
     super(`a \`verifier run\` is in progress, so nothing of ${model} is published now; submit again when it has finished`)
     this.name = 'RunInProgressError'
   }
 }
 
-function reusablePublication(previous: ModelAuditLedgerEntryV1 | null, evidenceHash: string): AuditPublicationV1 | undefined {
+export function reusablePublication(previous: ModelAuditLedgerEntryV1 | null, evidenceHash: string): AuditPublicationV1 | undefined {
   const publication = previous?.publication
   if (!publication || normalized(publication.evidenceHash) !== normalized(evidenceHash)) return undefined
   if (!publication.cid || publication.uri !== `ipfs://${publication.cid}`) return undefined

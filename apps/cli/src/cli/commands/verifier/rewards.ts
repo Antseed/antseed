@@ -5,7 +5,10 @@ import type { Command } from 'commander'
 import { formatUnits, getAddress } from 'ethers'
 import { VERIFICATION_REWARDS_OFF } from '@antseed/node/payments'
 import { loadConfig } from '../../../config/loader.js'
-import { createVerifierClient } from '../../payment-utils.js'
+import { createVerificationSuite, createVerifierClient } from '../../payment-utils.js'
+import type { AntseedConfig } from '../../../config/types.js'
+import type { VerificationV2Suite } from '@antseed/node/payments'
+import { auditorRewards, claimAuditorRewards, settleRewardsRemainder } from '../../../verifier/publish/rewards.js'
 import { resolveAuditorAddress, resolveAuditorSigner } from './auditor-identity.js'
 import { getGlobalOptions } from '../types.js'
 
@@ -15,6 +18,8 @@ interface RewardsOptions {
   yes?: boolean
   auditor?: string
   rpcUrl?: string
+  settle?: boolean
+  force?: boolean
 }
 
 /** Emission rewards are ANTS, an 18-decimal ERC-20. */
@@ -47,10 +52,17 @@ export function registerVerifierRewardsCommand(verifierCmd: Command): void {
     .option('--yes', 'claim without an interactive confirmation prompt')
     .option('--auditor <address>', 'show rewards for this auditor address instead of verifier.auditor (read-only)')
     .option('--rpc-url <url>', 'Base JSON-RPC URL override')
+    .option('--settle', 'V2: also settle each listed claimable epoch\'s unpaid remainder, when it is this auditor\'s turn')
+    .option('--force', 'V2: with --settle, settle without waiting for this auditor\'s turn')
     .action(async (options: RewardsOptions, command: Command) => {
       const globalOptions = getGlobalOptions(command)
       const config = await loadConfig(globalOptions.config)
       const epochs = parseEpochList(options.epochs)
+      const suite = createVerificationSuite(config, options.rpcUrl ? { rpcUrl: String(options.rpcUrl) } : {})
+      if (suite) {
+        await v2Rewards({ suite, config, dataDir: globalOptions.dataDir, epochs, options })
+        return
+      }
       const verifierClient = createVerifierClient(config, options.rpcUrl ? { rpcUrl: String(options.rpcUrl) } : {})
       if (options.claim && options.auditor) throw new Error('--claim signs as your own auditor; drop --auditor')
       const signer = options.claim
@@ -127,5 +139,38 @@ async function confirmClaim(epochCount: number, total: string): Promise<void> {
     if (!['y', 'yes'].includes(answer.trim().toLowerCase())) throw new Error('claim cancelled')
   } finally {
     prompt.close()
+  }
+}
+
+/** `verifier rewards` on the V2 contracts: KBF V2 and billing credits per epoch, paid to the payout address. */
+async function v2Rewards(input: { suite: VerificationV2Suite; config: AntseedConfig; dataDir: string; epochs: bigint[]; options: RewardsOptions }): Promise<void> {
+  const { suite, options } = input
+  if ((options.claim || options.settle) && options.auditor) throw new Error('--claim and --settle sign as your own auditor; drop --auditor')
+  const signer = options.claim || options.settle ? await resolveAuditorSigner({ config: input.config.verifier, dataDir: input.dataDir }) : null
+  const auditor = signer?.address ?? (await resolveAuditorAddress({ config: input.config.verifier, dataDir: input.dataDir, flag: options.auditor })).address
+  const rows = await auditorRewards({ suite, auditor, epochs: input.epochs })
+  const table = new Table({ head: ['Epoch', 'Audit', 'Credits', 'Pending ANTS', 'Claimable', 'Claimed', 'Paid to'] })
+  for (const row of rows) {
+    table.push([row.epoch.toString(), row.audit, `${row.credits} / ${row.totalCredits}`, formatUnits(row.reward, ANTS_DECIMALS),
+      row.claimable ? 'yes' : 'no', row.claimed ? 'yes' : 'no', row.recipient])
+  }
+  console.log(table.toString())
+  console.log(`Auditor: ${auditor}`)
+  console.log(`Verification rewards: ${getAddress(suite.addresses.verificationRewards)}`)
+  if (options.claim) {
+    const due = rows.filter((row) => row.claimable && !row.claimed && row.reward > 0n)
+    if (due.length > 0 && !options.yes) await confirmClaim(due.length, formatUnits(due.reduce((sum, row) => sum + row.reward, 0n), ANTS_DECIMALS))
+    for (const result of await claimAuditorRewards({ suite, signer: signer!.wallet, rows })) {
+      console.log(result.status === 'sent' ? chalk.green(`${result.reason} (${result.transactionHash})`) : chalk.dim(result.reason))
+      if (result.status === 'refused') process.exitCode = 1
+    }
+  }
+  if (options.settle) {
+    const now = (await suite.provider.getBlock('latest'))!.timestamp
+    for (const epoch of input.epochs) {
+      const result = await settleRewardsRemainder({ suite, signer: signer!.wallet, epoch, now, force: options.force === true })
+      console.log(result.status === 'sent' ? chalk.green(`${result.reason} (${result.transactionHash})`) : chalk.dim(result.reason))
+      if (result.status === 'refused') process.exitCode = 1
+    }
   }
 }

@@ -506,6 +506,21 @@ export interface PaymentsCLIConfig {
     verificationResultsAddress?: string;
     /** Deployment block of the KBF audits contract; floor for verifier event scans */
     verificationDeployBlock?: number;
+    /**
+     * The V2 verification deployment (M005). The nine addresses are one deployment: setting any of them replaces the
+     * built-in set, so set all nine. Without them the verifier submits to the KBF audits contract above (M003).
+     */
+    auditorRegistryAddress?: string;
+    verificationRegistryAddress?: string;
+    verificationRewardsAddress?: string;
+    epochBoundariesAddress?: string;
+    kbfAuditsV2Address?: string;
+    billingAuditsAddress?: string;
+    captiveBaseAuditsAddress?: string;
+    teeAttestationAuditsAddress?: string;
+    verificationPointsPolicyV2Address?: string;
+    /** Deployment block of the V2 verification contracts; floor for their event scans */
+    verificationV2DeployBlock?: number;
     legacyEmissionsContractAddress?: string;
     legacyStakingContractAddress?: string;
     legacyEmissionsV1ContractAddress?: string;

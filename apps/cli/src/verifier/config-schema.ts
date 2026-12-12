@@ -242,6 +242,12 @@ export const VerifierConfigSchema = strictObject({
    * (OpenRouter by default) times this ratio: 1 (default) is the reference price, 1.1 allows 10% more.
    */
   auditPriceRatio: z.number().finite().positive('must be a finite number > 0').optional(),
+  /**
+   * The excessive-price check (billing check bit 4): a seller of a model with more than 10% of the last finished
+   * epoch's settled volume is flagged when it advertises above the model's reference price times this ratio.
+   * Default 1.5; at least 1.
+   */
+  excessivePriceRatio: z.number().finite().min(1, 'must be at least 1').optional(),
   contrastSelection: VerifierContrastSelectionSchema.optional(),
   upstreams: z.record(z.string(), VerifierUpstreamSchema).optional(),
   referenceEndpoint: VerifierReferenceEndpointSchema.optional(),

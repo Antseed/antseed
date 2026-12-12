@@ -12,6 +12,7 @@ import {
   resolveChainConfig,
   resolveContractStack,
   resolveLegacyContractAddresses,
+  verificationV2Addresses,
   type ChainConfig,
   type ContractStackResolution,
   type LivePaymentSessions,
@@ -31,6 +32,7 @@ import {
   SellerPoolsClient,
   SellerPoolsRewardsClient,
   SellerRegistryClient,
+  VerificationV2Suite,
 } from '@antseed/node/payments';
 import { parseCsv } from '@antseed/provider-core';
 import type { Identity } from '@antseed/node';
@@ -482,6 +484,27 @@ export function createVerifierClient(config: AntseedConfig, overrides?: CryptoCo
   });
   // stderr: commands such as `verifier check --json` print their result on stdout.
   return withEventCache(client, verifierEventCacheDataDir, (message) => console.error(chalk.dim(message)));
+}
+
+/**
+ * The V2 verification contracts (M005) as one suite, or null when this chain has none configured (built in or in
+ * `payments.crypto`): the verifier then submits to the M003 KBF audits contract, unchanged. Throws when only some of
+ * the nine addresses are set.
+ */
+export function createVerificationSuite(config: AntseedConfig, overrides?: CryptoConfigOverrides): VerificationV2Suite | null {
+  const crypto = requireCryptoConfig(config, overrides);
+  const chain = resolveChainConfig({ ...config.payments!.crypto!, rpcUrl: crypto.rpcUrl });
+  const addresses = verificationV2Addresses(chain);
+  if (!addresses) return null;
+  return new VerificationV2Suite({
+    addresses,
+    rpcUrl: crypto.rpcUrl,
+    ...fallbackClientOpts(crypto),
+    evmChainId: crypto.evmChainId,
+    logQueryChunkBlocks: config.verifier?.logQueryChunkBlocks ?? VERIFIER_LOG_QUERY_CHUNK_BLOCKS,
+    receiptWaitLimitMs: VERIFIER_RECEIPT_WAIT_LIMIT_MS,
+    ...(chain.verificationV2DeployBlock !== undefined ? { deploymentBlock: chain.verificationV2DeployBlock } : {}),
+  });
 }
 
 /**

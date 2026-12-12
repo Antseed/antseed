@@ -536,6 +536,11 @@ export interface VerificationTargetPolicy {
    * native billing probe is sent, and an invalid or above-cap native offer does not keep the seller from the other checks.
    */
   billingEnabled?: boolean
+  /**
+   * Sees every valid advertised offer before the price cap can skip its seller: the excessive-price check
+   * (`methods/excessive-price/`) is about exactly the sellers the cap leaves out.
+   */
+  observeOffer?: (peer: PeerInfo, service: string, offer: TokenPricingUsdPerMillion) => void
 }
 
 export async function loadBuyerProxySnapshot(dataDir: string): Promise<BuyerProxySnapshot> {
@@ -621,6 +626,7 @@ export function classifyVerificationTarget(
     }
   }
   const offer = advertised.offer
+  policy.observeOffer?.(peer, service, offer)
 
   const priceRejection = auditPriceRejection(offer, policy.priceCap)
   if (priceRejection) {

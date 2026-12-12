@@ -50,10 +50,11 @@ import { confirmationReportKey } from './epoch-plan.js'
 import {
   ALL_TESTS_FORMAT, AUDIT_CHECK_IDS, NO_RECORD_REASON_LENGTH, auditVerdictReason, checksWith, earliestAuditorTime, inactiveChecks, readingsOfEvidence,
   readingsOfSummary, validateCheckRecordsAgainstSummary, validateNoRecord, verdictOf,
-  type AuditCheckId, type InactiveTest, type ReportOfAudit,
+  type AuditCheckId, type AuditVerdictValue, type CheckReading, type InactiveTest, type ReportOfAudit,
 } from './audit-checks.js'
 import { METHODS } from './methods/index.js'
 import { asError, normalized } from './utils.js'
+import type { ExcessivePriceRecordV1 } from './methods/excessive-price/excessive-price.js'
 
 /** Options every audit passes to verifyKbf (see verifyModelTarget). */
 export const KBF_VERIFY_OPTIONS = KBF_AUDIT_VERIFY_OPTIONS
@@ -230,6 +231,11 @@ export interface ModelAuditEvidenceV1 {
   results: ModelAuditSellerResultV1[]
   excluded: ExcludedSellerAuditV1[]
   /**
+   * The excessive-price check's records of the model's sellers (`methods/excessive-price/`), with each seller's signed
+   * offer, the usage share and the reference price. Only on evidence a V2 billing audit is sent with.
+   */
+  excessivePrice?: ExcessivePriceRecordV1[]
+  /**
    * A dry run's shortened waits (`verifier.testTiming`) from its run manifest, so a reader tells its timing from the
    * rules'. Absent on every run that waits as the rules say, and so on every audit recorded on Base.
    */
@@ -278,6 +284,20 @@ export interface PreparedModelAudit {
   auditedAt?: Record<string, number>
   /** Raw reference exchange files: where they are read from and where they go next to the evidence. */
   referenceEvidence: Array<{ sourcePath: string; path: string }>
+  /**
+   * Each result's readings, by `resultTimeKey`, for the V2 audits that take one subject each (`publish/projection.ts`):
+   * the model's verdict and the billing flags come from the same readings as the row's verdict. Not published.
+   */
+  readings?: Record<string, ResultReadings>
+}
+
+/** One result's readings and the billing record's finding codes, as `publish/projection.ts` reads them. */
+export interface ResultReadings {
+  readings: CheckReading[]
+  questions: AuditVerdictValue
+  confirming: AuditCheckId[] | null
+  /** The billing check's accusations (`judgement.diffFindings`) and every finding code it recorded. */
+  billing: { diffFindings: string[]; findings: string[] } | null
 }
 
 export type ModelAuditSubmissionStatus = 'pending' | 'submitted' | 'failed'
@@ -843,12 +863,20 @@ export async function prepareModelAudits(input: {
         })
       }
       const withoutRecord = await Promise.all(slice.map(({ result, evidence }) => testsWithoutRecord(result.evidencePath, evidence)))
+      const resultReadings: Record<string, ResultReadings> = {}
       const results: ModelAuditSellerResultV1[] = slice.map(({ agentId, result, evidence, extensionEvidence, extension2Evidence, confirmation }, index) => {
         // The tests' readings of this evidence once: the audit's verdict, and each list of the row, come from them.
         const questions = questionsVerdictOf(result)
         const readings = readingsOfEvidence(evidence, questions)
         const audit = verdictOf(readings, questions, evidence.confirming?.checks)
         const betweenBy = readings.filter((reading) => reading.between === true).map((reading) => reading.check)
+        const judgement = evidence.billing?.judgement ?? null
+        resultReadings[resultTimeKey(agentId, serviceHash(result.service))] = {
+          readings,
+          questions,
+          confirming: evidence.confirming ? [...evidence.confirming.checks] : null,
+          billing: judgement ? { diffFindings: [...judgement.diffFindings], findings: judgement.findings.map((finding) => finding.code) } : null,
+        }
         return {
         agentId: agentId.toString(),
         peerId: result.peerId,
@@ -927,6 +955,7 @@ export async function prepareModelAudits(input: {
           ...(result.extension2 ? [result.extension2.evidencePath] : []),
         ]),
         auditedAt: Object.fromEntries(slice.map((entry) => [resultTimeKey(entry.agentId, serviceHash(entry.result.service)), auditedAt(entry)])),
+        readings: resultReadings,
       })
     }
   }

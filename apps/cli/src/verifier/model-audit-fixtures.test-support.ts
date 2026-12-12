@@ -17,6 +17,9 @@ import {
 } from './methods/input-overhead/input-overhead.js'
 import { billingCost, createBillingScreen, measureBillingReference, summarizeBilling, type BillingV1 } from './methods/billing/billing.js'
 import { mockBuyerProxy, mockReferenceAsk, MOCK_PRICES, type MockSellerBehaviour } from './methods/billing/billing.test-support.js'
+import { fairUsageMicroUsd } from './methods/billing/billing-judge.js'
+import { readSignedBillingUsage } from './methods/billing/billing-usage.js'
+import type { RequestSpendReader } from './spend-reader.js'
 import type { AuditCheckId } from './audit-checks.js'
 import { createHash } from 'node:crypto'
 import { mkdir, writeFile } from 'node:fs/promises'
@@ -775,6 +778,11 @@ export async function signedBilling(input: {
   audit: FixtureAudit
   behaviour: MockSellerBehaviour
   backer?: boolean
+  /**
+   * The buyer's spend feed signed this many percent of each call's fair cost (the seller's signed usage at its prices):
+   * above 100 on every call is a PAID_ABOVE_USAGE finding, reported only.
+   */
+  paidPercent?: bigint
 }): Promise<BillingV1> {
   const { audit } = input
   const service = audit.routedService ?? audit.service
@@ -797,6 +805,7 @@ export async function signedBilling(input: {
     responseAuthReader: proxy.responseAuthReader,
     limiter: new ConcurrencyLimiter(4),
     fetchFn: proxy.fetchFn,
+    ...(input.paidPercent !== undefined ? { spendReader: overpayingSpend(proxy, service, input.paidPercent), spendTag: 'verifier-billing-fixture' } : {}),
   })
   return screen.check(
     { peerId, service, serviceAliases: [], protocols: input.behaviour.protocols, pricing: MOCK_PRICES },
@@ -1029,5 +1038,20 @@ function stampBuyerTimes(evidence: ProxyAuditEvidenceV1, at: number): void {
   for (const request of storedRequestsOf(evidence)) {
     const record = request.responseAuth?.record as { receivedAt?: number } | null | undefined
     if (record) record.receivedAt = at
+  }
+}
+
+/** A buyer spend feed that paid `percent` percent of each answered call's fair cost, as the buyer's payments would record it. */
+function overpayingSpend(proxy: ReturnType<typeof mockBuyerProxy>, service: string, percent: bigint): RequestSpendReader {
+  return {
+    async waitForSpend({ requestId, sellerPeerId }) {
+      const signed = await proxy.responseAuthReader.waitForVerified({ requestId, sellerPeerId, advertisedService: service })
+      const preimages = signed.responseAuth
+      if (!preimages?.requestPreimage || !preimages.responsePreimage) return null
+      const usage = readSignedBillingUsage(preimages.requestPreimage, preimages.responsePreimage)
+      if (!usage) return null
+      return (fairUsageMicroUsd(usage, MOCK_PRICES) * percent) / 100n
+    },
+    close() {},
   }
 }

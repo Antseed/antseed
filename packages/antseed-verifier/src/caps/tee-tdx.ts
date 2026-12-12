@@ -413,7 +413,7 @@ function verifyConfidentialSpaceNode(claim: string, input: CapabilityVerifyInput
   }
   const origins = recordSellerNode(input, checked)
   return [
-    { claim, ok: true, detail: `Intel TDX on Google Confidential Space (attested by Google); Antseed TEE seller image ${checked.image.version}, bound to this connection; bound to this round (${antseedRdV1.id})` },
+    { claim, ok: true, detail: `Intel TDX on Google Confidential Space (attested by Google); Antseed TEE seller image ${checked.image.version} (${checked.image.digest}), bound to this connection; bound to this round (${antseedRdV1.id})` },
     { claim: claimId(NODE_UPSTREAMS_CLAIM), ok: true, detail: origins.join(', ') },
   ]
 }
@@ -482,7 +482,7 @@ export function makeTdxCap(
         ? `bound to this round (${binding.scheme})`
         : 'freshness/instance binding NOT verified (no report_data scheme declared)'
       const scope = build
-        ? `Antseed TEE seller image ${build.image.version} on ${build.os.name}, bound to this connection`
+        ? `Antseed TEE seller image ${build.image.version} (${build.image.digest}) on ${build.os.name}, bound to this connection`
         : `MRTD ${hex(p.td.mrTd).slice(0, 16)}…`
       const result: ClaimResult = { claim, ok: true, detail: `genuine Intel TDX quote (TCB ${p.status}); ${scope}; ${freshness}` }
       if (!build) {

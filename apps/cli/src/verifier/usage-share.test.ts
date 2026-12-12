@@ -2,7 +2,7 @@ import assert from 'node:assert/strict'
 import test from 'node:test'
 import { AbiCoder, getAddress } from 'ethers'
 import { encodeMetadata, getServiceMetadataId } from '@antseed/node/payments'
-import { decodeSettledServices, serviceRevenueBySeller, type ChannelSettledLog } from './usage-share.js'
+import { channelPredecessors, decodeSettledServices, modelUsageShare, serviceRevenueBySeller, settledVolume, type ChannelSettledLog } from './usage-share.js'
 
 const SELLER_A = '0x' + 'a1'.repeat(20)
 const SELLER_B = '0x' + 'b2'.repeat(20)
@@ -83,4 +83,34 @@ test('orders logs by block and log index before subtracting', () => {
     log('01', SELLER_A, v5([['model-a', 100n]]), 120, 1),
   ], { fromBlock: 100, toBlock: 200 })
   assert.equal(revenue.get(getAddress(SELLER_A))!.get(getServiceMetadataId('model-a').toLowerCase()), 300n)
+})
+
+test('a channel\'s exact predecessor, read by id, sets its starting point however long ago it settled', async () => {
+  const window = { fromBlock: 1_000_000, toBlock: 1_000_100 }
+  const inWindow = [log('01', SELLER_A, v5([['model-a', 1_500n]]), 1_000_050)]
+  const history: Record<string, ChannelSettledLog[]> = {
+    ['0x' + '01'.repeat(32)]: [
+      log('01', SELLER_A, v5([['model-a', 400n]]), 10),
+      // A later settlement that left model-a out: its last amount still stands.
+      log('01', SELLER_A, v5([['model-b', 50n]]), 20),
+      log('01', SELLER_A, v5([['model-a', 1_000n]]), 500_000),
+    ],
+  }
+  const predecessors = await channelPredecessors(async (channel, toBlock) => (history[channel] ?? []).filter((entry) => entry.blockNumber <= toBlock), inWindow, window.fromBlock)
+  const revenue = serviceRevenueBySeller(inWindow, window, predecessors)
+  assert.equal(revenue.get(getAddress(SELLER_A))!.get(getServiceMetadataId('model-a').toLowerCase()), 500n)
+  // Without it the whole cumulative amount would count.
+  assert.equal(serviceRevenueBySeller(inWindow, window).get(getAddress(SELLER_A))!.get(getServiceMetadataId('model-a').toLowerCase()), 1_500n)
+})
+
+test('a model is top-used only above 10% of the volume, exactly', () => {
+  const volume = (modelAmount: bigint, other: bigint) => settledVolume(new Map([
+    [getAddress(SELLER_A), new Map([[getServiceMetadataId('Model-A').toLowerCase(), modelAmount]])],
+    [getAddress(SELLER_B), new Map([[getServiceMetadataId('other').toLowerCase(), other]])],
+  ]))
+  assert.equal(modelUsageShare(volume(100n, 900n), 'model-a', ['Model-A']).topUsed, false)
+  assert.equal(modelUsageShare(volume(101n, 900n), 'model-a', ['Model-A']).topUsed, true)
+  // Metadata ids are case-sensitive: a spelling the seller did not advertise counts nothing.
+  assert.equal(modelUsageShare(volume(500n, 500n), 'model-a', ['model-a']).modelVolume, 0n)
+  assert.equal(modelUsageShare(volume(0n, 0n), 'model-a', ['Model-A']).topUsed, false)
 })

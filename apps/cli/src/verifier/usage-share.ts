@@ -1,5 +1,5 @@
 import { AbiCoder, Contract, EventLog, getAddress, type Provider } from 'ethers'
-import { decodeSpendingAuthMetadata, queryInBlockChunks } from '@antseed/node/payments'
+import { decodeSpendingAuthMetadata, getServiceMetadataId, queryInBlockChunks } from '@antseed/node/payments'
 
 /**
  * Settled volume per seller and service, read from the SpendingAuth metadata each `ChannelSettled`
@@ -66,9 +66,13 @@ export interface ChannelSettledLog {
 export function serviceRevenueBySeller(
   logs: readonly ChannelSettledLog[],
   window: { fromBlock: number; toBlock: number },
+  /** Each channel's cumulative amounts at its last settlement before the window (`channelPredecessors`). */
+  predecessors?: ReadonlyMap<string, ReadonlyMap<string, bigint>>,
 ): Map<string, Map<string, bigint>> {
   const ordered = [...logs].sort((left, right) => left.blockNumber - right.blockNumber || left.logIndex - right.logIndex)
-  const lastByChannel = new Map<string, Map<string, bigint>>()
+  const lastByChannel = new Map<string, Map<string, bigint>>(
+    [...(predecessors ?? new Map())].map(([channel, amounts]) => [channel.toLowerCase(), new Map(amounts)]),
+  )
   const revenue = new Map<string, Map<string, bigint>>()
   for (const log of ordered) {
     if (log.blockNumber > window.toBlock) break
@@ -98,8 +102,6 @@ export const CHANNEL_SETTLED_ABI = [
   'event ChannelSettled(bytes32 indexed channelId, address indexed buyer, address indexed seller, uint128 cumulativeAmount, uint128 delta, uint128 totalSettled, uint256 platformFee, bytes metadata)',
 ] as const
 
-/** Base mines a block every 2 seconds; 7 days of blocks. */
-export const DEFAULT_SETTLEMENT_LOOKBACK_BLOCKS = 302_400
 
 /**
  * The first block whose timestamp is at or after `timestamp` (binary search, ~log2(head) reads).
@@ -180,4 +182,133 @@ export async function scanChannelSettlements(
       logIndex: log.index,
     }]
   })
+}
+
+/**
+ * Each channel's cumulative per-service amounts at its last settlement strictly before `fromBlock`: the exact
+ * predecessor of its first settlement in the window, whenever it happened. Read by channel id (`ChannelSettled`'s
+ * indexed topic), so no lookback can cut a long-lived channel short. A channel never settled before has none, and its
+ * first settlement in the window counts in full.
+ */
+export async function channelPredecessors(
+  readChannelHistory: (channelId: string, toBlock: number) => Promise<readonly ChannelSettledLog[]>,
+  windowLogs: readonly ChannelSettledLog[],
+  fromBlock: number,
+): Promise<Map<string, Map<string, bigint>>> {
+  const channels = [...new Set(windowLogs.filter((log) => log.blockNumber >= fromBlock).map((log) => log.channelId.toLowerCase()))]
+  const out = new Map<string, Map<string, bigint>>()
+  for (const channel of channels) {
+    if (fromBlock === 0) continue
+    const history = [...await readChannelHistory(channel, fromBlock - 1)]
+      .filter((log) => log.blockNumber < fromBlock)
+      .sort((left, right) => left.blockNumber - right.blockNumber || left.logIndex - right.logIndex)
+    // Cumulative amounts only grow, but a settlement may omit a service: carry the highest seen per service.
+    const amounts = new Map<string, bigint>()
+    for (const log of history) {
+      for (const service of decodeSettledServices(log.metadata) ?? []) {
+        const before = amounts.get(service.serviceId) ?? 0n
+        if (service.cumulativeAmount > before) amounts.set(service.serviceId, service.cumulativeAmount)
+      }
+    }
+    if (amounts.size > 0) out.set(channel, amounts)
+  }
+  return out
+}
+
+/** Settled volume per metadata service id over every seller, and the total, from per-seller revenue. */
+export function settledVolume(revenue: ReadonlyMap<string, ReadonlyMap<string, bigint>>): { byService: Map<string, bigint>; total: bigint } {
+  const byService = new Map<string, bigint>()
+  let total = 0n
+  for (const services of revenue.values()) {
+    for (const [serviceId, amount] of services) {
+      byService.set(serviceId, (byService.get(serviceId) ?? 0n) + amount)
+      total += amount
+    }
+  }
+  return { byService, total }
+}
+
+/** The usage share of one model: its services' settled volume over the epoch's whole settled volume. */
+export interface ModelUsageShare {
+  model: string
+  /** USDC base units settled for the model's services in the epoch. */
+  modelVolume: bigint
+  /** USDC base units settled in the epoch over every service. */
+  totalVolume: bigint
+  /** Floor of the share in bps (display only; `topUsed` decides). */
+  shareBps: bigint
+  /** Strictly more than 10% of the epoch's settled volume: `10 * modelVolume > totalVolume`, exact. */
+  topUsed: boolean
+  /** The metadata service ids counted for the model. */
+  serviceIds: string[]
+}
+
+/** The share above which a model is top-used: strictly more than 1/TOP_USED_DENOMINATOR of the volume. */
+export const TOP_USED_DENOMINATOR = 10n
+
+/**
+ * `model`'s share of the volume. A service counts for the model under each of its advertised names: metadata ids are
+ * case-sensitive (`keccak256(serviceId.trim())`), so every spelling a seller advertises is listed.
+ */
+export function modelUsageShare(
+  volume: { byService: ReadonlyMap<string, bigint>; total: bigint },
+  model: string,
+  serviceNames: readonly string[],
+): ModelUsageShare {
+  const serviceIds = [...new Set(serviceNames.map((name) => name.trim()).filter(Boolean).map((name) => getServiceMetadataId(name).toLowerCase()))].sort()
+  const modelVolume = serviceIds.reduce((sum, id) => sum + (volume.byService.get(id) ?? 0n), 0n)
+  const totalVolume = volume.total
+  return {
+    model,
+    modelVolume,
+    totalVolume,
+    shareBps: totalVolume === 0n ? 0n : (modelVolume * 10_000n) / totalVolume,
+    topUsed: totalVolume > 0n && TOP_USED_DENOMINATOR * modelVolume > totalVolume,
+    serviceIds,
+  }
+}
+
+/** `ChannelSettled` logs of one channel up to `toBlock`, from `fromBlock` (the channels contract's deployment). */
+export async function scanChannelHistory(
+  provider: Provider,
+  channelsAddress: string,
+  channelId: string,
+  fromBlock: number,
+  toBlock: number,
+  chunkBlocks?: number,
+): Promise<ChannelSettledLog[]> {
+  if (toBlock < fromBlock) return []
+  const channels = new Contract(channelsAddress, CHANNEL_SETTLED_ABI, provider)
+  const logs = await queryInBlockChunks(
+    fromBlock,
+    toBlock,
+    (start, end) => channels.queryFilter(channels.filters.ChannelSettled!(channelId), start, end),
+    chunkBlocks === undefined ? {} : { chunkBlocks },
+  )
+  return logs.flatMap((log) => (log instanceof EventLog
+    ? [{ channelId: String(log.args[0]), seller: String(log.args[2]), metadata: String(log.args[7]), blockNumber: log.blockNumber, logIndex: log.index }]
+    : []))
+}
+
+/**
+ * Each model's usage share in one finished epoch's blocks, on chain data alone: the epoch's settlements, each
+ * channel's exact predecessor, then the per-service deltas.
+ */
+export async function readModelUsageShares(input: {
+  provider: Provider
+  channelsAddress: string
+  channelsDeployBlock: number
+  blocks: { fromBlock: number; toBlock: number }
+  models: ReadonlyMap<string, readonly string[]>
+  chunkBlocks?: number
+}): Promise<Map<string, ModelUsageShare>> {
+  const { provider, channelsAddress, blocks } = input
+  const logs = await scanChannelSettlements(provider, channelsAddress, blocks.fromBlock, blocks.toBlock, input.chunkBlocks)
+  const predecessors = await channelPredecessors(
+    (channel, toBlock) => scanChannelHistory(provider, channelsAddress, channel, input.channelsDeployBlock, toBlock, input.chunkBlocks),
+    logs,
+    blocks.fromBlock,
+  )
+  const volume = settledVolume(serviceRevenueBySeller(logs, blocks, predecessors))
+  return new Map([...input.models].map(([model, names]) => [model, modelUsageShare(volume, model, names)]))
 }

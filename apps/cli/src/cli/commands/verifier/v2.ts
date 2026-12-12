@@ -1,0 +1,216 @@
+import { readFile } from 'node:fs/promises'
+import chalk from 'chalk'
+import type { Command } from 'commander'
+import { canonicalHashBytes32 } from '@antseed/fingerprints'
+import type { VerificationV2Suite } from '@antseed/node/payments'
+import { loadConfig } from '../../../config/loader.js'
+import type { AntseedConfig } from '../../../config/types.js'
+import { createUsageAccountingClient, createVerificationSuite, requireCryptoConfig } from '../../payment-utils.js'
+import { resolveAuditorSigner } from './auditor-identity.js'
+import { getGlobalOptions } from '../types.js'
+import { recordEpochBoundary } from '../../../verifier/publish/boundaries.js'
+import { runCaptiveAudits } from '../../../verifier/publish/captive.js'
+import { submitTeeAttestation, type TeeLevelVerdictLike } from '../../../verifier/publish/tee.js'
+import { settleRewardsRemainder } from '../../../verifier/publish/rewards.js'
+import { describeSeverities } from '../../../verifier/publish/billing.js'
+import type { PublishOutcome } from '../../../verifier/publish/outcome.js'
+
+/**
+ * The V2 verification duties beside the model and billing audits (`verifier submit`): epoch boundaries, captive-base
+ * audits, TEE attestations, settling unpaid reward remainders, and `verifier duties`, which `verifier watch` runs.
+ */
+
+interface ChainOptions { rpcUrl?: string; keystore?: string; force?: boolean }
+
+function requireSuite(config: AntseedConfig, options: ChainOptions): VerificationV2Suite {
+  const suite = createVerificationSuite(config, options.rpcUrl ? { rpcUrl: String(options.rpcUrl) } : {})
+  if (!suite) throw new Error('no V2 verification contracts are configured for this chain (payments.crypto: auditorRegistryAddress and the other eight)')
+  return suite
+}
+
+async function chainNow(suite: VerificationV2Suite): Promise<number> {
+  const block = await suite.provider.getBlock('latest')
+  if (!block) throw new Error('could not read the latest block')
+  return block.timestamp
+}
+
+function print(prefix: string, result: PublishOutcome): void {
+  const line = `${prefix}: ${result.reason}${result.transactionHash ? ` (${result.transactionHash})` : ''}`
+  if (result.status === 'sent') console.log(chalk.green(line))
+  else if (result.status === 'refused') console.warn(chalk.yellow(line))
+  else console.log(chalk.dim(line))
+}
+
+function parseEpoch(value: string | undefined): bigint | undefined {
+  if (value === undefined) return undefined
+  if (!/^\d+$/.test(value.trim())) throw new Error(`invalid epoch: ${value}`)
+  return BigInt(value.trim())
+}
+
+function parseAgents(value: string | undefined): bigint[] | undefined {
+  if (!value) return undefined
+  return value.split(',').map((part) => {
+    if (!/^\d+$/.test(part.trim())) throw new Error(`invalid agent id: ${part}`)
+    return BigInt(part.trim())
+  })
+}
+
+/** The duties one `verifier watch` tick runs: the boundary of this epoch, the captive audits of the last, remainders. */
+export async function runDuties(input: { config: AntseedConfig; suite: VerificationV2Suite; signer: Awaited<ReturnType<typeof resolveAuditorSigner>>['wallet']; force?: boolean }): Promise<PublishOutcome[]> {
+  const { suite, signer } = input
+  const results: PublishOutcome[] = []
+  const now = await chainNow(suite)
+  const current = await suite.registry.currentEpoch()
+  const boundary = await recordEpochBoundary({ suite, signer, now, force: input.force === true })
+  print('epoch boundary', boundary)
+  results.push(boundary)
+  if (current > 0n) {
+    const crypto = requireCryptoConfig(input.config)
+    const captive = await runCaptiveAudits({
+      suite, usage: createUsageAccountingClient(input.config), signer, epoch: current - 1n, now, force: input.force === true,
+      ...(crypto.usageAccountingDeployBlock !== undefined ? { usageDeployBlock: crypto.usageAccountingDeployBlock } : {}),
+    })
+    print(`captive epoch ${current - 1n}`, captive.duty)
+    for (const agent of captive.agents) print(`captive agent ${agent.agentId}`, agent)
+    results.push(captive.duty, ...captive.agents)
+  }
+  // Every claimable epoch since the rewards started whose remainder is still unsettled, oldest first, a few per tick.
+  const first = await suite.rewards.firstEpoch()
+  const delay = BigInt(await suite.registry.claimDelayEpochs())
+  for (let epoch = current > delay + 8n ? current - delay - 8n : first; epoch < current && epoch >= first; epoch += 1n) {
+    if (!await suite.rewards.isClaimable(epoch) || await suite.rewards.epochRemainderSettled(epoch)) continue
+    const settled = await settleRewardsRemainder({ suite, signer, epoch, now, force: input.force === true })
+    if (settled.status !== 'skipped') print(`rewards epoch ${epoch}`, settled)
+    results.push(settled)
+  }
+  return results
+}
+
+export function registerVerifierV2Commands(verifier: Command): void {
+  const epoch = verifier.command('epoch').description('V2: the epoch boundaries other audits read their blocks from')
+  epoch
+    .command('record')
+    .description('record this epoch\'s first block on the epoch boundaries contract, when it is this auditor\'s turn')
+    .option('--epoch <n>', 'the epoch to record (default: the current one)')
+    .option('--force', 'record without waiting for this auditor\'s turn')
+    .option('--keystore <path>', 'sign with this encrypted JSON keystore')
+    .option('--rpc-url <url>', 'Base JSON-RPC URL override')
+    .action(async (options: ChainOptions & { epoch?: string }, command: Command) => {
+      const globals = getGlobalOptions(command)
+      const config = await loadConfig(globals.config)
+      const suite = requireSuite(config, options)
+      const { wallet } = await resolveAuditorSigner({ config: config.verifier, dataDir: globals.dataDir, ...(options.keystore ? { keystoreFlag: options.keystore } : {}) })
+      const target = parseEpoch(options.epoch)
+      const result = await recordEpochBoundary({ suite, signer: wallet, now: await chainNow(suite), force: options.force === true, ...(target !== undefined ? { epoch: target } : {}) })
+      print('epoch boundary', result)
+      if (result.status === 'refused') process.exitCode = 1
+    })
+  epoch
+    .command('show')
+    .description('show an epoch\'s recorded first block and block period')
+    .option('--epoch <n>', 'the epoch (default: the current one)')
+    .option('--rpc-url <url>', 'Base JSON-RPC URL override')
+    .action(async (options: ChainOptions & { epoch?: string }, command: Command) => {
+      const config = await loadConfig(getGlobalOptions(command).config)
+      const suite = requireSuite(config, options)
+      const target = parseEpoch(options.epoch) ?? await suite.registry.currentEpoch()
+      const [start, block, hash] = await Promise.all([
+        suite.boundaries.epochStartTime(target), suite.boundaries.epochStartBlock(target), suite.boundaries.epochStartBlockHash(target),
+      ])
+      console.log(`Epoch ${target}: starts at ${new Date(Number(start) * 1000).toISOString()}`)
+      console.log(block === 0n ? 'First block: not recorded' : `First block: ${block} (${hash})`)
+      const period = await suite.boundaries.epochPeriod(target).catch(() => null)
+      console.log(period && period.startBlock !== 0n && period.endBlock !== 0n ? `Blocks: ${period.startBlock}..${period.endBlock}` : 'Blocks: not recorded (the next epoch\'s first block is needed)')
+    })
+
+  const captive = verifier.command('captive').description('V2: captive-base audits of a finished epoch')
+  for (const [name, dryRun] of [['scan', true], ['submit', false]] as const) {
+    captive
+      .command(name)
+      .description(dryRun ? 'find the sellers whose usage came from captive buyers in a finished epoch; sends nothing' : 'witness and finalize the captive-base audits of a finished epoch, when it is this auditor\'s turn')
+      .option('--epoch <n>', 'the finished epoch (default: the last one)')
+      .option('--agents <ids>', 'only these agent ids, comma-separated')
+      .option('--force', 'submit without waiting for this auditor\'s turn')
+      .option('--keystore <path>', 'sign with this encrypted JSON keystore')
+      .option('--rpc-url <url>', 'Base JSON-RPC URL override')
+      .action(async (options: ChainOptions & { epoch?: string; agents?: string }, command: Command) => {
+        const globals = getGlobalOptions(command)
+        const config = await loadConfig(globals.config)
+        const suite = requireSuite(config, options)
+        const { wallet } = await resolveAuditorSigner({ config: config.verifier, dataDir: globals.dataDir, ...(options.keystore ? { keystoreFlag: options.keystore } : {}) })
+        const current = await suite.registry.currentEpoch()
+        const target = parseEpoch(options.epoch) ?? (current > 0n ? current - 1n : 0n)
+        const agents = parseAgents(options.agents)
+        const crypto = requireCryptoConfig(config, options.rpcUrl ? { rpcUrl: String(options.rpcUrl) } : {})
+        const result = await runCaptiveAudits({
+          suite, usage: createUsageAccountingClient(config), signer: wallet, epoch: target, now: await chainNow(suite),
+          force: options.force === true, dryRun,
+          ...(agents ? { agents } : {}),
+          ...(crypto.usageAccountingDeployBlock !== undefined ? { usageDeployBlock: crypto.usageAccountingDeployBlock } : {}),
+        })
+        print(`captive epoch ${target}`, result.duty)
+        for (const agent of result.agents) print(`agent ${agent.agentId}`, agent)
+        if ([result.duty, ...result.agents].some((entry) => entry.status === 'refused')) process.exitCode = 1
+      })
+  }
+
+  verifier
+    .command('tee')
+    .description('V2: TEE attestations')
+    .command('attest')
+    .description('attest an agent\'s TEE level from a verification result (the antseed-verifier\'s teeLevelFromVerify output)')
+    .requiredOption('--agent <id>', 'the agent id')
+    .requiredOption('--result <file>', 'JSON with level (0 NONE, 1 NODE, 2 FULL_STACK), imageDigest and reason; its canonical hash is the evidence hash')
+    .option('--keystore <path>', 'sign with this encrypted JSON keystore')
+    .option('--rpc-url <url>', 'Base JSON-RPC URL override')
+    .action(async (options: ChainOptions & { agent: string; result: string }, command: Command) => {
+      const globals = getGlobalOptions(command)
+      const config = await loadConfig(globals.config)
+      const suite = requireSuite(config, options)
+      const { wallet } = await resolveAuditorSigner({ config: config.verifier, dataDir: globals.dataDir, ...(options.keystore ? { keystoreFlag: options.keystore } : {}) })
+      const [agentId] = parseAgents(options.agent) ?? []
+      const record = JSON.parse(await readFile(options.result, 'utf8')) as TeeLevelVerdictLike
+      if (typeof record.level !== 'number') throw new Error(`${options.result} has no numeric level`)
+      const result = await submitTeeAttestation({ suite, signer: wallet, agentId: agentId!, verdict: record, evidenceHash: canonicalHashBytes32(record) })
+      print(`agent ${agentId} TEE`, result)
+      if (result.status === 'refused') process.exitCode = 1
+    })
+
+  verifier
+    .command('duties')
+    .description('V2: run this auditor\'s turn-based duties once: record the epoch boundary, the last epoch\'s captive audits, and settle reward remainders')
+    .option('--force', 'act without waiting for this auditor\'s turn')
+    .option('--keystore <path>', 'sign with this encrypted JSON keystore')
+    .option('--rpc-url <url>', 'Base JSON-RPC URL override')
+    .option('--yes', 'accepted for `verifier watch`; duties never prompt')
+    .action(async (options: ChainOptions, command: Command) => {
+      const globals = getGlobalOptions(command)
+      const config = await loadConfig(globals.config)
+      const suite = requireSuite(config, options)
+      const { wallet } = await resolveAuditorSigner({ config: config.verifier, dataDir: globals.dataDir, ...(options.keystore ? { keystoreFlag: options.keystore } : {}) })
+      const results = await runDuties({ config, suite, signer: wallet, force: options.force === true })
+      if (results.some((entry) => entry.status === 'refused')) process.exitCode = 1
+    })
+
+  verifier
+    .command('v2-status')
+    .description('V2: this auditor\'s roles, the epoch, its audit window and the billing check severities')
+    .option('--auditor <address>', 'the auditor address (default: verifier.auditor or the data-dir identity)')
+    .option('--rpc-url <url>', 'Base JSON-RPC URL override')
+    .action(async (options: ChainOptions & { auditor?: string }, command: Command) => {
+      const globals = getGlobalOptions(command)
+      const config = await loadConfig(globals.config)
+      const suite = requireSuite(config, options)
+      const { resolveAuditorAddress } = await import('./auditor-identity.js')
+      const { address } = await resolveAuditorAddress({ config: config.verifier, dataDir: globals.dataDir, ...(options.auditor ? { flag: options.auditor } : {}) })
+      const current = await suite.registry.currentEpoch()
+      const [roles, payout, grace, previousOpen] = await Promise.all([
+        suite.auditorRegistry.rolesAt(address, current), suite.auditorRegistry.payoutOfAt(address, current),
+        suite.registry.graceSeconds(), current > 0n ? suite.registry.isAuditWindowOpen(current - 1n) : Promise.resolve(false),
+      ])
+      console.log(`Auditor: ${address} (payout ${payout})`)
+      console.log(`Epoch: ${current}; grace ${grace}s; epoch ${current - 1n} billing window ${previousOpen ? 'open' : 'closed'}`)
+      console.log(`Roles: ${roles}`)
+      for (const line of await describeSeverities(suite)) console.log(`Billing ${line}`)
+    })
+}
