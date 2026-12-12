@@ -41,7 +41,6 @@ import { registerAttachmentScheme, installAttachmentProtocol } from './chat/atta
 import { installStudioProtocol } from './studio/protocol.js';
 import { STUDIO_SCHEME } from '../shared/studio.js';
 import { registerStudioIpc } from './ipc/studio.js';
-import { initStudioPreview } from './studio/preview.js';
 import { disableSandboxIfAppImageCannotSandbox } from './linux-sandbox.js';
 import {
   APP_ICON_PATH,
@@ -61,6 +60,7 @@ import {
   type UpdateStatus,
 } from './app-context.js';
 import { MAC_UPDATE_CHANNEL } from './bundle-rename.js';
+import { applyMacDockIcon } from './dock-icon.js';
 import {
   initConnectedApps,
   reconnectAllApps,
@@ -365,7 +365,6 @@ const telegramBridge = createTelegramBridge({
 });
 
 registerTelegramIpc({ telegramBridge });
-initStudioPreview(path.join(app.getPath('userData'), 'studio-preview.json'));
 registerStudioIpc({ engine: piChatEngine });
 
 app.whenReady().then(async () => {
@@ -379,9 +378,7 @@ app.whenReady().then(async () => {
     version: app.getVersion(),
     iconPath: APP_ICON_PATH,
   });
-  if (process.platform === 'darwin' && APP_ICON_PATH && app.dock) {
-    app.dock.setIcon(APP_ICON_PATH);
-  }
+  applyMacDockIcon(app.dock, process.platform, app.isPackaged, APP_ICON_PATH);
   // Before anything reads an encrypted store under the new name.
   if (RENAMED_FROM_LEGACY) await migrateStoresAfterRename();
   const hadExistingIdentity = !isAttachOnly() && hasStoredIdentity();

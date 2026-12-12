@@ -10,6 +10,7 @@ import {
   DEFAULT_BUYER_REQUEST_TIMEOUT_MS,
 } from './defaults.js';
 import { configFromObject, loadConfig, saveConfig } from './loader.js';
+import type { SellerProviderConfig } from './types.js';
 import { createDefaultConfig } from './defaults.js';
 import { deriveDisplayNameFromPeerId, shouldDeriveDisplayName } from './identity-display-name.js';
 
@@ -1061,6 +1062,24 @@ test('loadConfig preserves seller blockedBuyers and rejects malformed ones', asy
   }
 });
 
+test('loadConfig keeps seller metadataRequestsPerIpPerMinute 0 and rejects malformed values', async () => {
+  await withTempConfig(
+    JSON.stringify({ seller: { metadataRequestsPerIpPerMinute: 0 } }),
+    async (configPath) => {
+      const config = await loadConfig(configPath);
+      assert.equal(config.seller.metadataRequestsPerIpPerMinute, 0);
+    }
+  );
+  for (const invalid of ['0', -1, 1.5, null]) {
+    await withTempConfig(
+      JSON.stringify({ seller: { metadataRequestsPerIpPerMinute: invalid } }),
+      async (configPath) => {
+        await assert.rejects(async () => loadConfig(configPath), /seller\.metadataRequestsPerIpPerMinute must be an integer >= 0/);
+      }
+    );
+  }
+});
+
 test('loadConfig rejects invalid seller maxInFlightRequestBytes setting', async () => {
   await withTempConfig(
     JSON.stringify({
@@ -1431,7 +1450,7 @@ test('loadConfig reads seller buyerLimits and rejects non-positive ones', async 
 });
 
 test('sellerCachedPriceProblems names each price buyers would skip, and an edit is refused only for one it adds', async () => {
-  const { assertNoNewCachedPriceProblems, sellerCachedPriceProblems } = await import('./validation.js');
+  const { assertNoNewSellerServiceProblems, sellerCachedPriceProblems } = await import('./validation.js');
   const providers = {
     openai: {
       plugin: 'openai',
@@ -1447,8 +1466,298 @@ test('sellerCachedPriceProblems names each price buyers would skip, and an edit 
   assert.equal(problems.length, 2);
   assert.match(problems[0]!, /^openai default prices: cached-input price \$3 per 1M tokens is above the input price \$1\. Buyers skip/);
   assert.match(problems[1]!, /^openai\/cheap: cached-input price \$50000/);
-  assert.doesNotThrow(() => assertNoNewCachedPriceProblems(providers, structuredClone(providers)));
+  assert.doesNotThrow(() => assertNoNewSellerServiceProblems(providers, structuredClone(providers)));
   const edited = structuredClone(providers);
   edited.openai.services.fine.pricing.inputUsdPerMillion = 0.5;
-  assert.throws(() => assertNoNewCachedPriceProblems(providers, edited), /openai\/fine: cached-input price \$1 per 1M tokens is above the input price \$0\.5/);
+  assert.throws(() => assertNoNewSellerServiceProblems(providers, edited), /openai\/fine: cached-input price \$1 per 1M tokens is above the input price \$0\.5/);
+});
+
+test('an edit is refused when it maps a service to an upstream model its plugin refuses at start', async () => {
+  const { assertNoNewSellerServiceProblems } = await import('./validation.js');
+  const { sellerStartProblems } = await import('./seller-start.js');
+  const perSecond = { version: 1 as const, components: [{ unit: 'video_seconds' as const, priceUsd: 0.27 }] };
+  const pricing = { unitBillingModels: { 'fal-video': perSecond } };
+  const providers: Record<string, SellerProviderConfig> = {
+    runware: { plugin: 'runware-video', services: { seedance: { ...pricing, upstreamModel: 'bytedance:seedance@2.5' }, old: { ...pricing, enabled: false } } },
+    fal: { plugin: 'fal-video', services: { 'bytedance/seedance-2.5/text-to-video': pricing } },
+  };
+  assert.deepEqual(sellerStartProblems(providers), []);
+  // The service id buyers know, with no upstream model, is not a Runware model.
+  const added = structuredClone(providers);
+  added.runware!.services['bytedance/seedance-2.5/text-to-video'] = pricing;
+  assert.throws(() => assertNoNewSellerServiceProblems(providers, added), /runware\/bytedance\/seedance-2\.5\/text-to-video maps to bytedance\/seedance-2\.5\/text-to-video, which its plugin does not serve[^]*bytedance:seedance@2\.5/);
+  const mapped = structuredClone(providers);
+  mapped.runware!.services['bytedance/seedance-2.5/text-to-video'] = { ...pricing, upstreamModel: 'bytedance:seedance@2.5' };
+  assert.deepEqual(assertNoNewSellerServiceProblems(providers, mapped), []);
+  // Changing a model's upstream, or turning on a disabled one, is checked too; a respelled plugin is not a new problem.
+  const changed = structuredClone(providers);
+  changed.runware!.services.seedance!.upstreamModel = 'seedance-3';
+  assert.throws(() => assertNoNewSellerServiceProblems(providers, changed), /runware\/seedance maps to seedance-3/);
+  const enabled = structuredClone(providers);
+  delete enabled.runware!.services.old!.enabled;
+  assert.throws(() => assertNoNewSellerServiceProblems(providers, enabled), /runware\/old maps to old/);
+  const respelled = structuredClone(enabled);
+  respelled.runware!.plugin = '@antseed/provider-runware-video';
+  assert.doesNotThrow(() => assertNoNewSellerServiceProblems(enabled, respelled));
+});
+
+test('an edit is refused when it maps a Runware image service to a model ID that is no Runware AIR', async () => {
+  const { assertNoNewSellerServiceProblems } = await import('./validation.js');
+  const { sellerStartProblems } = await import('./seller-start.js');
+  const pricing = { unitBillingModels: { 'openai-images': { version: 1 as const, components: [{ unit: 'output_images' as const, priceUsd: 0.006 }] } } };
+  const providers: Record<string, SellerProviderConfig> = { images: { plugin: 'runware-image', services: { 'qwen-image': { ...pricing, upstreamModel: 'runware:108@1' } } } };
+  assert.deepEqual(sellerStartProblems(providers), []);
+  // The service id buyers know, with no upstream model, is not a Runware model.
+  const added = structuredClone(providers);
+  added.images!.services['flux-2'] = pricing;
+  assert.throws(() => assertNoNewSellerServiceProblems(providers, added), /images\/flux-2 maps to flux-2, which its plugin does not serve[^]*a Runware model ID \(AIR\), such as runware:108@1/);
+  // A service named by its AIR would read as peer@service.
+  const pinned = structuredClone(providers);
+  pinned.images!.services['bfl:5@1'] = { ...pricing, upstreamModel: 'bfl:5@1' };
+  assert.throws(() => assertNoNewSellerServiceProblems(providers, pinned), /images\/bfl:5@1 contains "@", which buyers read as peer@service/);
+  // The seller's environment map, when it alone maps the services, is checked too.
+  const fromEnv: Record<string, SellerProviderConfig> = { images: { plugin: 'runware-image', services: { 'qwen-image': pricing } } };
+  assert.deepEqual(sellerStartProblems(fromEnv, { ANTSEED_SERVICE_ALIAS_MAP_JSON: JSON.stringify({ 'qwen-image': 'runware:108@1' }) }), []);
+  assert.match(sellerStartProblems(fromEnv, { ANTSEED_SERVICE_ALIAS_MAP_JSON: JSON.stringify({ 'qwen-image': 'qwen' }) })[0]?.text ?? '', /images\/qwen-image maps to qwen, which its plugin does not serve/);
+});
+
+test('the model check reads the alias map the seller starts with: the config\'s replaces the environment\'s', async () => {
+  const { assertNoNewSellerServiceProblems } = await import('./validation.js');
+  const { sellerStartProblems } = await import('./seller-start.js');
+  const perSecond = { version: 1 as const, components: [{ unit: 'video_seconds' as const, priceUsd: 0.27 }] };
+  // Seedance's Runware model comes from the seller's environment alone.
+  const providers: Record<string, SellerProviderConfig> = { runware: { plugin: 'runware-video', services: { seedance: { unitBillingModels: { 'fal-video': perSecond } } } } };
+  const env = { ANTSEED_SERVICE_ALIAS_MAP_JSON: JSON.stringify({ Seedance: 'bytedance:seedance@2.5' }) };
+  assert.deepEqual(sellerStartProblems(providers, env), []);
+  // Only the environment decides it, so the config alone confirms nothing.
+  assert.deepEqual(sellerStartProblems(providers), []);
+  assert.equal(sellerStartProblems(providers, {}).length, 1);
+  // A first alias in the config replaces the environment's map at start, and seedance would map to itself.
+  const edited = structuredClone(providers);
+  edited.runware!.services.kling = { upstreamModel: 'klingai:kling-video@3-standard', unitBillingModels: { 'fal-video': perSecond } };
+  assert.throws(() => assertNoNewSellerServiceProblems(providers, edited), /runware\/seedance maps to seedance, which its plugin does not serve/);
+  // A model only the seller's environment maps is a warning from the CLI, whose shell may not share it.
+  const previous = process.env['ANTSEED_SERVICE_ALIAS_MAP_JSON'];
+  delete process.env['ANTSEED_SERVICE_ALIAS_MAP_JSON'];
+  try {
+    const added = structuredClone(providers);
+    added.runware!.services['seedance-fast'] = { unitBillingModels: { 'fal-video': perSecond } };
+    assert.deepEqual(assertNoNewSellerServiceProblems(providers, added).filter((line) => line.includes('maps to')), [
+      "runware/seedance-fast maps to seedance-fast, which its plugin does not serve, so the seller refuses to start; set its upstream model to one of bytedance:seedance@2.5, bytedance:seedance@2.0, bytedance:seedance@2.0-fast, klingai:kling-video@3-standard, klingai:kling-video@3-pro, unless the seller's own ANTSEED_SERVICE_ALIAS_MAP_JSON maps it to one",
+    ]);
+  } finally {
+    if (previous !== undefined) process.env['ANTSEED_SERVICE_ALIAS_MAP_JSON'] = previous;
+  }
+});
+
+test('an edit that makes a provider read a malformed environment alias map is a problem, named without the value', async () => {
+  const { startProblemsAdded } = await import('./seller-start.js');
+  const perSecond = { version: 1 as const, components: [{ unit: 'video_seconds' as const, priceUsd: 0.27 }] };
+  // The inline alias masks the environment's map; turning its service off exposes it.
+  const providers: Record<string, SellerProviderConfig> = { runware: { plugin: 'runware-video', services: {
+    seedance: { upstreamModel: 'bytedance:seedance@2.5', unitBillingModels: { 'fal-video': perSecond } },
+    'klingai:kling-video@3-pro': { unitBillingModels: { 'fal-video': perSecond } },
+  } } };
+  const env = { ANTSEED_SERVICE_ALIAS_MAP_JSON: '{"secret-looking": ' };
+  const disabled = structuredClone(providers);
+  disabled.runware!.services.seedance!.enabled = false;
+  const added = startProblemsAdded(providers, disabled, env).map((problem) => problem.text);
+  assert.deepEqual(added, ["runware would read ANTSEED_SERVICE_ALIAS_MAP_JSON from the seller's environment, which is not a valid alias map, so the seller refuses to start; fix that variable or set each service's upstream model"]);
+  // Where the environment can't be read, nothing is claimed.
+  assert.deepEqual(startProblemsAdded(providers, disabled, null), []);
+});
+
+test('removing the only service with an alias is checked like any other edit', async () => {
+  const { assertNoNewSellerServiceProblems } = await import('./validation.js');
+  const perSecond = { version: 1 as const, components: [{ unit: 'video_seconds' as const, priceUsd: 0.27 }] };
+  const providers: Record<string, SellerProviderConfig> = { runware: { plugin: 'runware-video', services: {
+    seedance: { upstreamModel: 'bytedance:seedance@2.5', unitBillingModels: { 'fal-video': perSecond } },
+    'klingai:kling-video@3-pro': { unitBillingModels: { 'fal-video': perSecond } },
+  } } };
+  // With seedance's alias gone, the provider reads the environment's map, which here maps Kling to a stale model: a
+  // warning, since the seller's own environment may differ from this shell's.
+  const previous = process.env['ANTSEED_SERVICE_ALIAS_MAP_JSON'];
+  process.env['ANTSEED_SERVICE_ALIAS_MAP_JSON'] = JSON.stringify({ 'klingai:kling-video@3-pro': 'old-model' });
+  try {
+    const removed = structuredClone(providers);
+    delete removed.runware!.services.seedance;
+    assert.match(assertNoNewSellerServiceProblems(providers, removed).join('\n'), /runware\/klingai:kling-video@3-pro maps to old-model[^]*unless the seller's own ANTSEED_SERVICE_ALIAS_MAP_JSON maps it/);
+  } finally {
+    if (previous !== undefined) process.env['ANTSEED_SERVICE_ALIAS_MAP_JSON'] = previous;
+    else delete process.env['ANTSEED_SERVICE_ALIAS_MAP_JSON'];
+  }
+});
+
+test('an edit is refused when it adds what the seller would refuse at start beyond pricing', async () => {
+  const { assertNoNewSellerServiceProblems } = await import('./validation.js');
+  const perSecond = { version: 1 as const, components: [{ unit: 'video_seconds' as const, priceUsd: 0.27 }] };
+  const pricing = { unitBillingModels: { 'fal-video': perSecond } };
+  const providers: Record<string, SellerProviderConfig> = { runware: { plugin: 'runware-video', services: { demo: { ...pricing, upstreamModel: 'bytedance:seedance@2.5' } } } };
+  // A service differing only by case would share the first one's alias entry, and so its model.
+  const twin = structuredClone(providers);
+  twin.runware!.services.Demo = { ...pricing, upstreamModel: 'klingai:kling-video@3-pro' };
+  assert.throws(() => assertNoNewSellerServiceProblems(providers, twin), /runware\/demo and runware\/Demo differ only by case/);
+  // An ID longer than a seller announces.
+  const long = structuredClone(providers);
+  long.runware!.services['x'.repeat(65)] = { ...pricing, upstreamModel: 'bytedance:seedance@2.5' };
+  assert.throws(() => assertNoNewSellerServiceProblems(providers, long), /is longer than 64 characters/);
+  const atLimit = structuredClone(providers);
+  atLimit.runware!.services['x'.repeat(64)] = { ...pricing, upstreamModel: 'bytedance:seedance@2.5' };
+  assert.doesNotThrow(() => assertNoNewSellerServiceProblems(providers, atLimit));
+  // A base URL the plugin won't start on or send its key to; plain http only to this machine.
+  for (const [baseUrl, refused] of [
+    ['http://runware.example', true], ['https://runware.example?x=1', true], ['https://runware.example#a', true], ['https://user:pass@runware.example', true],
+    ['https://runware.example', false], ['https://runware.example/', false], ['http://localhost:8080', false],
+  ] as const) {
+    const edited = structuredClone(providers);
+    edited.runware!.baseUrl = baseUrl;
+    if (refused) assert.throws(() => assertNoNewSellerServiceProblems(providers, edited), /base URL must be https/, baseUrl);
+    else assert.doesNotThrow(() => assertNoNewSellerServiceProblems(providers, edited), baseUrl);
+  }
+  // An ID with a comma reaches the plugin as two services, whatever its alias and price.
+  const comma = structuredClone(providers);
+  comma.runware!.services['scene,fast'] = { ...pricing, upstreamModel: 'bytedance:seedance@2.0-fast' };
+  assert.throws(() => assertNoNewSellerServiceProblems(providers, comma), /runware\/scene,fast contains a comma/);
+  const openai: Record<string, SellerProviderConfig> = { openai: { plugin: 'openai', services: { chat: {} } } };
+  assert.throws(() => assertNoNewSellerServiceProblems(openai, { openai: { plugin: 'openai', services: { chat: {}, 'a,b': {} } } }), /openai\/a,b contains a comma/);
+});
+
+test('an edit that gives two providers of one video plugin the same video service is a warning, since --provider may start one', async () => {
+  const { assertNoNewSellerServiceProblems } = await import('./validation.js');
+  const perSecond = { version: 1 as const, components: [{ unit: 'video_seconds' as const, priceUsd: 0.27 }] };
+  const pricing = { unitBillingModels: { 'fal-video': perSecond } };
+  // The plugin named by its short and its package name runs under one name, which the seller keys video offers by.
+  const providers: Record<string, SellerProviderConfig> = {
+    runware: { plugin: 'runware-video', services: { seedance: { ...pricing, upstreamModel: 'bytedance:seedance@2.5' } } },
+    'runware-b': { plugin: '@antseed/provider-runware-video', services: { kling: { ...pricing, upstreamModel: 'klingai:kling-video@3-pro' }, seedance: { ...pricing, upstreamModel: 'bytedance:seedance@2.5', enabled: false } } },
+    fal: { plugin: 'fal-video', services: { seedance: pricing } },
+  };
+  assert.deepEqual(assertNoNewSellerServiceProblems(providers, structuredClone(providers)), []);
+  const enabled = structuredClone(providers);
+  delete enabled['runware-b']!.services.seedance!.enabled;
+  assert.deepEqual(assertNoNewSellerServiceProblems(providers, enabled).filter((line) => line.includes('both offer')), [
+    'runware/seedance and runware-b/seedance both offer the video service seedance through runware-video, and the seller refuses to start more than one of them, since a video job stays with the upstream that took it; start one of them (--provider) or offer it from one',
+  ]);
+  const added = structuredClone(providers);
+  added.runware!.services.kling = { ...pricing, upstreamModel: 'klingai:kling-video@3-pro' };
+  assert.match(assertNoNewSellerServiceProblems(providers, added).join('\n'), /runware\/kling and runware-b\/kling both offer the video service kling/);
+  // Another plugin's providers have another name; a text service may be shared on the same terms.
+  const otherPlugin = structuredClone(providers);
+  otherPlugin.fal!.services.kling = pricing;
+  assert.deepEqual(assertNoNewSellerServiceProblems(providers, otherPlugin), []);
+  const text: Record<string, SellerProviderConfig> = { a: { plugin: 'openai', services: { chat: {} } } };
+  assert.deepEqual(assertNoNewSellerServiceProblems(text, { ...text, b: { plugin: 'openai', services: { chat: {} } } }), []);
+});
+
+test('a padded upstream model that names the service itself is no alias, as the loader trims it', async () => {
+  const { assertNoNewSellerServiceProblems } = await import('./validation.js');
+  const perSecond = { version: 1 as const, components: [{ unit: 'video_seconds' as const, priceUsd: 0.27 }] };
+  const pricing = { unitBillingModels: { 'fal-video': perSecond } };
+  // Seedance's model comes from the seller's environment, which an alias in the config would replace.
+  const providers: Record<string, SellerProviderConfig> = { runware: { plugin: 'runware-video', services: {
+    seedance: { ...pricing },
+    'klingai:kling-video@3-pro': { ...pricing },
+  } } };
+  const previous = process.env['ANTSEED_SERVICE_ALIAS_MAP_JSON'];
+  process.env['ANTSEED_SERVICE_ALIAS_MAP_JSON'] = JSON.stringify({ seedance: 'bytedance:seedance@2.5' });
+  try {
+    const padded = structuredClone(providers);
+    padded.runware!.services['klingai:kling-video@3-pro']!.upstreamModel = ' klingai:kling-video@3-pro ';
+    assert.deepEqual(assertNoNewSellerServiceProblems(providers, padded), []);
+    // A real alias still replaces the environment's map.
+    const aliased = structuredClone(providers);
+    aliased.runware!.services['klingai:kling-video@3-pro']!.upstreamModel = 'klingai:kling-video@3-standard';
+    assert.throws(() => assertNoNewSellerServiceProblems(providers, aliased), /runware\/seedance maps to seedance/);
+  } finally {
+    if (previous !== undefined) process.env['ANTSEED_SERVICE_ALIAS_MAP_JSON'] = previous;
+    else delete process.env['ANTSEED_SERVICE_ALIAS_MAP_JSON'];
+  }
+});
+
+test('an edit that takes a service out of an existing case-collision group adds nothing, and one that grows it is refused', async () => {
+  const { assertNoNewSellerServiceProblems } = await import('./validation.js');
+  const perSecond = { version: 1 as const, components: [{ unit: 'video_seconds' as const, priceUsd: 0.27 }] };
+  const service = () => ({ upstreamModel: 'bytedance:seedance@2.5', unitBillingModels: { 'fal-video': perSecond } });
+  const providers: Record<string, SellerProviderConfig> = { runware: { plugin: 'runware-video', services: { demo: service(), Demo: service(), DEMO: service() } } };
+  const removed = structuredClone(providers);
+  delete removed.runware!.services.Demo;
+  assert.doesNotThrow(() => assertNoNewSellerServiceProblems(providers, removed));
+  const disabled = structuredClone(providers);
+  disabled.runware!.services.Demo!.enabled = false;
+  assert.doesNotThrow(() => assertNoNewSellerServiceProblems(providers, disabled));
+  const grown = structuredClone(providers);
+  grown.runware!.services.dEmo = service();
+  assert.throws(() => assertNoNewSellerServiceProblems(providers, grown), /runware\/demo, runware\/Demo, runware\/DEMO and runware\/dEmo differ only by case/);
+});
+
+test('an edit is refused when it adds a service ID the plugin would trim to another', async () => {
+  const { assertNoNewSellerServiceProblems } = await import('./validation.js');
+  const perSecond = { version: 1 as const, components: [{ unit: 'video_seconds' as const, priceUsd: 0.27 }] };
+  const pricing = { unitBillingModels: { 'fal-video': perSecond } };
+  const providers: Record<string, SellerProviderConfig> = { runware: { plugin: 'runware-video', services: { demo: { ...pricing, upstreamModel: 'bytedance:seedance@2.5' } } } };
+  // Priced and mapped under the padded ID, which the plugin, reading the trimmed one, would not find.
+  for (const id of ['scene ', ' scene', '\tscene', ' ']) {
+    const padded = structuredClone(providers);
+    padded.runware!.services[id] = { ...pricing, upstreamModel: 'bytedance:seedance@2.0' };
+    assert.throws(() => assertNoNewSellerServiceProblems(providers, padded), /is blank or has leading or trailing spaces/, JSON.stringify(id));
+  }
+  const openai: Record<string, SellerProviderConfig> = { openai: { plugin: 'openai', services: { chat: {} } } };
+  assert.throws(() => assertNoNewSellerServiceProblems(openai, { openai: { plugin: 'openai', services: { chat: {}, '': {} } } }), /is blank/);
+});
+
+test('an edit is refused when it leaves a service of a unit-priced plugin without pricing for its protocol', async () => {
+  const { assertNoNewSellerServiceProblems } = await import('./validation.js');
+  const { sellerUnitPricingProblems } = await import('./seller-start.js');
+  const perSecond = { version: 1 as const, components: [{ unit: 'video_seconds' as const, priceUsd: 0.27 }] };
+  const providers: Record<string, SellerProviderConfig> = {
+    runware: { plugin: 'runware-video', services: { seedance: { unitBillingModels: { 'fal-video': perSecond } } } },
+    alibaba: { plugin: '@antseed/provider-alibaba-video', services: {} },
+    openai: { plugin: 'openai', services: { chat: {} } },
+  };
+  assert.deepEqual(sellerUnitPricingProblems(providers), []);
+  const edited = structuredClone(providers);
+  edited.runware!.services.kling = { unitBillingModels: { 'venice-video': perSecond } };
+  edited.alibaba!.services.wan = {};
+  edited.alibaba!.services.happyhorse = { enabled: false };
+  assert.deepEqual(sellerUnitPricingProblems(edited), [
+    'runware/kling needs unit pricing for the fal-video protocol, or the seller refuses to start',
+    'alibaba/wan needs unit pricing for the fal-video protocol, or the seller refuses to start',
+  ]);
+  assert.throws(() => assertNoNewSellerServiceProblems(providers, edited), /runware\/kling needs unit pricing[^]*--unit-billing-models/);
+  // A problem saved earlier never blocks another edit, a respelled plugin included.
+  const respelled = structuredClone(edited);
+  respelled.runware!.plugin = '@antseed/provider-runware-video';
+  assert.doesNotThrow(() => assertNoNewSellerServiceProblems(edited, respelled));
+  // Without inline prices the plugin starts with the environment's map, as seller start passes it; inline prices replace that map.
+  const envPriced = { ANTSEED_SERVICE_UNIT_BILLING_MODELS_JSON: JSON.stringify({ wan: { 'fal-video': perSecond }, kling: { 'fal-video': perSecond } }) };
+  assert.deepEqual(sellerUnitPricingProblems({ alibaba: edited.alibaba! }, envPriced), []);
+  assert.deepEqual(sellerUnitPricingProblems({ runware: edited.runware! }, envPriced), [
+    'runware/kling needs unit pricing for the fal-video protocol, or the seller refuses to start',
+  ]);
+  assert.deepEqual(sellerUnitPricingProblems({ alibaba: edited.alibaba! }, { ANTSEED_SERVICE_UNIT_BILLING_MODELS_JSON: '{not json' }).length, 1);
+  // The environment's map is read as the plugin reads it: a model the plugin would refuse prices nothing.
+  assert.equal(sellerUnitPricingProblems({ alibaba: edited.alibaba! }, { ANTSEED_SERVICE_UNIT_BILLING_MODELS_JSON: JSON.stringify({ wan: { 'fal-video': true } }) }).length, 1);
+  // Where the seller's environment can't be read, only pricing the config itself decides is judged.
+  assert.deepEqual(sellerUnitPricingProblems({ alibaba: edited.alibaba! }, null), []);
+  assert.equal(sellerUnitPricingProblems({ runware: edited.runware! }, null).length, 1);
+  // A disabled service is dropped before start, so turning it on is the edit that adds the problem. With no prices of
+  // its own the provider's pricing would come from the seller's environment, which this shell may not share: a warning.
+  const previous = process.env['ANTSEED_SERVICE_UNIT_BILLING_MODELS_JSON'];
+  delete process.env['ANTSEED_SERVICE_UNIT_BILLING_MODELS_JSON'];
+  try {
+    const enabled = structuredClone(edited);
+    delete enabled.alibaba!.services.happyhorse!.enabled;
+    assert.deepEqual(assertNoNewSellerServiceProblems(edited, enabled), [
+      "alibaba/happyhorse has no fal-video unit pricing in the config; the seller starts only if its environment's ANTSEED_SERVICE_UNIT_BILLING_MODELS_JSON prices it",
+    ]);
+    // A plugin that needs another protocol's pricing is a new gap for every service; a respelled plugin is not.
+    const switched = structuredClone(edited);
+    switched.alibaba!.plugin = 'venice-video';
+    assert.deepEqual(assertNoNewSellerServiceProblems(edited, switched).map((line) => line.split(' has ')[0]), ['alibaba/wan']);
+    const alias = structuredClone(edited);
+    alias.alibaba!.plugin = 'alibaba-video';
+    assert.deepEqual(assertNoNewSellerServiceProblems(edited, alias), []);
+  } finally {
+    if (previous !== undefined) process.env['ANTSEED_SERVICE_UNIT_BILLING_MODELS_JSON'] = previous;
+  }
 });

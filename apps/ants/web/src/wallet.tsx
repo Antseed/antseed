@@ -4,14 +4,17 @@ import { getDefaultConfig, RainbowKitProvider, ConnectButton, darkTheme } from '
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
 import { defineChain, http } from 'viem';
 import { ANTSEED_RAINBOWKIT_DARK, ANTSEED_WALLETCONNECT_PROJECT_ID } from '@antseed/wallet-config';
-import { ApiError, request, type DashboardConfig } from './api';
+import { ApiError, post, request, type DashboardConfig } from './api';
+import { describeError } from './format';
 import { invalidateAll } from './data';
 import { useJobs } from './jobs';
 import { WalletReadinessContext, walletReadiness } from './wallet-readiness';
 import { walletFailure } from '../../src/wallet-errors';
 import { WalletPromptGate } from './wallet-prompt';
 import { WalletResultDelivery } from './wallet-result';
+import { ApprovalGuard } from './wallet-approval';
 import { host } from './host';
+import { Button } from './components/ui';
 import type { BrowserTransaction } from '../../src/browser-signer';
 import '@rainbow-me/rainbowkit/styles.css';
 
@@ -43,17 +46,32 @@ function WalletSession({ config, children }: { config: DashboardConfig; children
   return <WalletReadinessContext.Provider value={{ ...readiness, assertReady }}>{children}</WalletReadinessContext.Provider>;
 }
 
+/** Where a wallet request stands; one phase drives both the notice copy and its deduplication. */
+const PHASES = {
+  awaiting: { title: 'Awaiting wallet approval', body: 'No transaction has been submitted yet.' },
+  confirming: { title: 'Confirm in your wallet', body: 'If the wallet prompt closed or nothing happened, cancel this request and try again.' },
+  submitted: { title: 'Submitted', body: 'Waiting for on-chain confirmation.' },
+} as const;
+type Phase = keyof typeof PHASES;
+const phaseOf = (transaction: BrowserTransaction): Phase => transaction.submittedHash ? 'submitted' : transaction.approvalStarted ? 'confirming' : 'awaiting';
+/** Unreported late hashes retry every 3 s and an active job or request polls every second; idle tabs check every 30 s for actions from another tab. */
+function pollDelay(lateResults: boolean, active: boolean): number {
+  if (lateResults) return 3000;
+  if (active) return 1000;
+  return 30_000;
+}
+
 /** Sync wallet identity before enabling jobs. Every transaction has an explicit wallet approval. */
 export function WalletControls({ config }: { config: DashboardConfig }) {
   const account = useAccount();
-  const { jobs, running, locallyStartedJobIds, pushToast, titleForJob } = useJobs();
+  const { jobs, running, locallyStartedJobIds, pushToast, titleForJob, followJob } = useJobs();
   const { data: wallet } = useWalletClient();
   const [pending, setPending] = useState<BrowserTransaction | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
-  const processing = useRef(false);
+  const approval = useRef(new ApprovalGuard());
   const promptGate = useRef(new WalletPromptGate());
-  const announced = useRef(new Map<string, string>());
+  const announced = useRef(new Map<string, Phase>());
   const syncedIdentity = useRef<string | null>(null);
   const syncQueue = useRef<Promise<void>>(Promise.resolve());
   const delivery = useRef(new WalletResultDelivery(result => request('/api/wallet/result', { method: 'POST', body: result })));
@@ -91,7 +109,8 @@ export function WalletControls({ config }: { config: DashboardConfig }) {
           }
         } catch (e) {
           if (!stopped) {
-            setError(e instanceof Error ? e.message : String(e));
+            // 409: a wallet request is still open; its own notice offers the way out, so retry quietly.
+            if (!(e instanceof ApiError && e.status === 409)) setError(describeError(e));
             if (config.selectedAddress && e instanceof ApiError && e.status === 400) invalidateAll();
             else timer = setTimeout(() => sync(refresh), 1500);
           }
@@ -111,48 +130,86 @@ export function WalletControls({ config }: { config: DashboardConfig }) {
         const next = await request<BrowserTransaction | null>('/api/wallet/request');
         if (!stopped) {
           setPending(next);
+          // Gone without this tab's cancel (another tab cancelled it): stop waiting on a wallet call that
+          // may never settle, never prompt for it, and watch its job for a late transaction.
+          const held = approval.current.current;
+          if (held && next?.id !== held) {
+            approval.current.markCancelled(held);
+            const jobId = approval.current.currentJob;
+            if (jobId) followJob(jobId);
+            if (approval.current.release(held)) setBusy(false);
+          }
+          // Any queued result that is not the active request's (even after its guard was released) goes late.
+          delivery.current.retireInactive(next?.id ?? null);
           await delivery.current.deliver(next?.id ?? null);
+          await delivery.current.deliverCancelled();
         }
       }
       catch { /* Normal API surfaces handle server errors. */ }
       finally {
-        // Keep slow idle discovery for actions from another tab; active jobs poll promptly.
-        if (!stopped) timer = setTimeout(() => void poll(), running || pending !== null ? 1000 : 30_000);
+        if (!stopped) timer = setTimeout(() => void poll(), pollDelay(delivery.current.hasCancelledResults, running || pending !== null));
       }
     };
     void poll();
     return () => { stopped = true; clearTimeout(timer); };
-  }, [running, pending !== null]);
+  }, [running, pending !== null, followJob]);
+  /** Abandon a request that can no longer finish; this tab stops waiting on its wallet call. */
+  const cancel = useCallback(async (id: string, jobId?: string) => {
+    const outcome = await approval.current.cancel(id, () => post('/api/wallet/cancel', { id }));
+    if (!outcome.ok) { setError(describeError(outcome.error)); return; }
+    delivery.current.markCancelled(id);
+    // The wallet may still send it; refresh when the server records that, even with Activity closed.
+    if (jobId) followJob(jobId);
+    if (outcome.released) setBusy(false);
+  }, [followJob]);
   useEffect(() => {
     if (!pending?.jobId) return;
     const job = jobs.find(item => item.id === pending.jobId);
     if (!job || job.status !== 'running') return;
-    const stage = pending.submittedHash ? 'Submitted' : 'Awaiting wallet approval';
-    if (announced.current.get(pending.id) === stage) return;
-    if (announced.current.get(pending.id) === 'Submitted') return;
-    announced.current.set(pending.id, stage);
-    pushToast({ tone: 'info', jobId: pending.jobId, title: `${titleForJob(pending.jobId)} · ${stage}`, body: pending.submittedHash ? 'Waiting for on-chain confirmation.' : 'No transaction has been submitted yet.', hash: pending.submittedHash, sticky: true });
-  }, [pending, jobs, pushToast, titleForJob]);
+    const phase = phaseOf(pending);
+    const previous = announced.current.get(pending.id);
+    if (previous === phase || previous === 'submitted') return;
+    announced.current.set(pending.id, phase);
+    const id = pending.id;
+    // Until a hash is reported, the request can always be abandoned so a lost prompt never blocks the session.
+    const jobId = pending.jobId;
+    const action = phase === 'submitted' ? undefined : { label: 'Cancel request', onClick: () => void cancel(id, jobId) };
+    pushToast({ tone: 'info', jobId: pending.jobId, title: `${titleForJob(pending.jobId)} · ${PHASES[phase].title}`, body: PHASES[phase].body, hash: pending.submittedHash, sticky: true, ...(action ? { action } : {}) });
+  }, [pending, jobs, pushToast, titleForJob, cancel]);
   const approve = useCallback(async () => {
-    if (!pending || !wallet || processing.current || pending.submittedHash) return;
-    processing.current = true; setBusy(true); setError(null);
+    if (!pending || !wallet || pending.submittedHash) return;
+    const id = pending.id;
+    if (!approval.current.claim(id, pending.jobId)) return;
+    setBusy(true); setError(null);
     let startedHere = false;
     try {
       if (wallet.account.address.toLowerCase() !== pending.from.toLowerCase() || account.address?.toLowerCase() !== pending.from.toLowerCase() || account.chainId !== pending.chainId || wallet.chain.id !== pending.chainId || config.evmChainId !== pending.chainId) throw new Error('Connect the wallet and network shown in this request.');
-      await request('/api/wallet/begin', { method: 'POST', body: { id: pending.id } });
+      await post('/api/wallet/begin', { id });
       startedHere = true;
+      // A cancel racing `begin` settles first; then the server's own state decides whether the prompt opens.
+      const isLive = async () => {
+        const live = await request<BrowserTransaction | null>('/api/wallet/request');
+        return live?.id === id && !live.submittedHash;
+      };
+      if (!(await approval.current.readyToPrompt(id, isLive))) return;
       const hash = await wallet.sendTransaction({ account: wallet.account, chain: wallet.chain, to: pending.to as `0x${string}`, data: pending.data as `0x${string}`, value: BigInt(pending.value) });
-      delivery.current.enqueue({ id: pending.id, hash });
-      announced.current.set(pending.id, 'Submitted');
-      pushToast({ tone: 'info', jobId: pending.jobId, title: `${titleForJob(pending.jobId ?? '')} · Submitted`, body: 'Waiting for on-chain confirmation.', hash, sticky: true });
-      await delivery.current.deliver(pending.id);
+      delivery.current.enqueue({ id, hash });
+      announced.current.set(id, 'submitted');
+      // A cancelled request the wallet sent anyway is still reported, so the server can record it.
+      const late = approval.current.wasCancelled(id);
+      const notice = late ? { title: 'Sent after cancelling', body: 'Your wallet sent the cancelled request. It appears in Activity once it confirms.' } : PHASES.submitted;
+      pushToast({ tone: 'info', jobId: pending.jobId, title: `${titleForJob(pending.jobId ?? '')} · ${notice.title}`, body: notice.body, hash, sticky: !late });
+      if (late) {
+        delivery.current.markCancelled(id);
+        await delivery.current.deliverCancelled();
+      } else await delivery.current.deliver(id);
     } catch (e) {
       const message = walletFailure(e);
       if (startedHere) {
-        delivery.current.enqueue({ id: pending.id, error: message });
-        await delivery.current.deliver(pending.id);
+        delivery.current.enqueue({ id, error: message });
+        await delivery.current.deliver(id);
       } else setError(message);
-    } finally { processing.current = false; setBusy(false); }
+    } finally { if (approval.current.release(id)) setBusy(false); }
   }, [pending, wallet, account.address, account.chainId, config.evmChainId, pushToast, titleForJob]);
   const promptContext = useMemo(() => ({ transaction: pending, locallyStartedJobIds, accountAddress: account.address, accountChainId: account.chainId, walletAddress: wallet?.account.address, walletChainId: wallet?.chain.id, expectedChainId: config.evmChainId, busy, settling }), [pending, locallyStartedJobIds, account.address, account.chainId, wallet, config.evmChainId, busy, settling]);
   useEffect(() => {
@@ -161,6 +218,8 @@ export function WalletControls({ config }: { config: DashboardConfig }) {
   return <div className="browser-wallet">
     <ConnectButton accountStatus="address" chainStatus="icon" showBalance={false} />
     {wrongChain && <span className="hint">Switch to {config.chainId} to continue.</span>}
+    {/* Stays reachable after the approval notice is dismissed. */}
+    {pending && !pending.submittedHash && <Button variant="outline" size="sm" onClick={() => void cancel(pending.id, pending.jobId)}>Cancel wallet request</Button>}
   </div>;
 }
 

@@ -1,6 +1,6 @@
 import {useEffect, useState} from 'react';
 import ExecutionEnvironment from '@docusaurus/ExecutionEnvironment';
-import {isMobileGetStartedVisitor} from './useMobileGetStarted';
+import {isMobileDevice, observeDevice} from './mobileDevice';
 
 /**
  * Resolves the Antseed Desktop download URL for the visitor's OS + arch.
@@ -65,12 +65,13 @@ export function downloadUrlFor(platform: DesktopPlatform, arch: DesktopArch): st
   return `${DOWNLOAD_BASE_URL}/vpr/${platform}-${arch}`;
 }
 
-function detectPlatform(): DesktopPlatform {
+/** `mobile`: the device check's answer (isMobileDevice), when the caller has it already. */
+function detectPlatform(mobile = isMobileDevice()): DesktopPlatform {
   if (typeof navigator === 'undefined') return 'unknown';
   // Phones in "Desktop site" mode spoof a desktop UA (Samsung Internet
   // reports X11/Linux) — never resolve an installer for a device that can't
-  // run one; 'unknown' falls back to the releases page.
-  if (isMobileGetStartedVisitor()) return 'unknown';
+  // run one; 'unknown' falls back to the releases page. A narrow desktop window still resolves its installer.
+  if (mobile) return 'unknown';
   const ua = navigator.userAgent;
   if (/Windows/.test(ua)) return 'win';
   if (/Macintosh|Mac OS X/.test(ua)) return 'mac';
@@ -140,14 +141,19 @@ export function useLatestDesktopDownload(): DesktopDownload {
 
   useEffect(() => {
     if (!ExecutionEnvironment.canUseDOM) return;
-    const p = detectPlatform();
-    setPlatform(p);
-    setArch(defaultArchFor(p));
-    let cancelled = false;
-    detectArch(p).then(a => {
-      if (!cancelled) setArch(a);
+    // detected again when the primary input changes: a convertible that loaded as a tablet resolves its installer as a laptop. Only
+    // the latest detection's arch is kept, so an earlier one that resolves late can't overwrite it; 0 once unmounted
+    let latest = 0;
+    const stop = observeDevice((kind) => {
+      const run = ++latest;
+      const p = detectPlatform(kind !== 'computer');
+      setPlatform(p);
+      setArch(defaultArchFor(p));
+      detectArch(p).then(a => {
+        if (run === latest) setArch(a);
+      });
     });
-    return () => { cancelled = true; };
+    return () => { latest = 0; stop(); };
   }, []);
 
   const url = downloadUrlFor(platform, arch);

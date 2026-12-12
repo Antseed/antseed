@@ -86,16 +86,45 @@
 :global(:root[data-theme='dark']) .build i { color: #98c463; }
 .older { display: block; margin-top: 12px; text-align: center; color: var(--foot); text-decoration: none; font-size: 12.5px; }
 
-/* a touch screen: the tabs, the download button and All versions keep their look, each in a 44px tall touch area */
+/* a touch screen, a narrow one or a phone or tablet at any width (html[data-mobile-device], set by Root.tsx), turns the touch areas
+   on for the whole block; the versions dialog inherits them from it */
 @media (max-width: 1079px) {
-  .tabs button::after, .get::after, .foot button::after { content: ''; position: absolute; inset: -10px 0; }
-  .tabs button::after { inset: -8px 0; }
-  .get::after { inset: -4px 0; }
-  .get, .foot button { position: relative; }
-  /* the versions dialog: the 28px close and the one-line link to older builds, each in a 44px touch area */
-  .close, .older { position: relative; }
-  .close::after, .older::after { content: ''; position: absolute; inset: -8px; }
-  .older::after { inset: -12px 0 -14px; }
+  .install { --hit-content: ''; --hit-position: relative; }
 }
-/* no downloads on a phone: the block is left out, nothing in its place */
-@media (max-width: 760px) { .install { display: none; } }
+@media not all and (max-width: 1079px) {
+  :global(html[data-mobile-device]) .install { --hit-content: ''; --hit-position: relative; }
+}
+/* there the tabs, the download button, the line's buttons, and the versions dialog's 28px close and one-line link to older builds keep
+   their look, each in a 44px touch area (the tabs are positioned already) */
+.get, .foot button, .close, .older { position: var(--hit-position, static); }
+.tabs button::after, .get::after, .foot button::after, .close::after, .older::after { content: var(--hit-content, none); position: absolute; }
+.tabs button::after { inset: -8px 0; }
+.get::after { inset: -4px 0; }
+.foot button::after { inset: -10px 0; }
+.close::after { inset: -8px; }
+.older::after { inset: -12px 0 -14px; }
+/* a phone can run neither the app nor the gateway: each panel shows its phone face (PhoneFace), one full-width button into the way
+   to start there and the line under it. A narrow screen gets it, and a phone or tablet at any width (html[data-mobile-device], set by
+   Root.tsx: a phone in "Desktop site" mode can lay out wider than 760px) */
+.phone { display: block; margin-top: 12px; }
+.wide { display: none; }
+/* the complement of max-width: 760px, fractional widths included: a computer's wide screen */
+@media not all and (max-width: 760px) {
+  :global(html:not([data-mobile-device])) .phone { display: none; }
+  :global(html:not([data-mobile-device])) .wide { display: block; }
+}
+.phone .get { justify-content: center; height: 44px; padding: 0 14px; font-size: 15px; }
+.phone .foot { text-align: center; }
+/* the line's button in a 44px tall touch area, up to the touch area of the button above it */
+.phone .foot button::after { inset: -8px -8px -16px; }
+/* the computer's line under it reaches up only a little, so the two touch areas barely meet across the 12px between the lines */
+.phone .computer .foot button::after { inset: -2px -8px -10px; }
+/* the computer's own setup under it, wherever the device may be a computer: a computer's narrow window (once the device check has
+   run, so a phone's first paint doesn't show it), or touch-only hardware as the only sign of a phone (a touch-only Linux computer too) */
+.computer { display: none; }
+:global(html[data-device-checked]:not([data-mobile-device])) .computer, :global(html[data-touch-only]) .computer { display: block; }
+@media (max-width: 760px) {
+  .install { width: 420px; }
+  .tabs { width: auto; }
+  .tabs button { flex: 1; }
+}

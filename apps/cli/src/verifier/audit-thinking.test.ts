@@ -32,6 +32,9 @@ function bankWith(strategy: string, overrides: Record<string, unknown>, reasonin
 const FIXED: ThinkingSetting = { source: 'fixed', strategy: null, overrides: { reasoning: { enabled: false } } }
 const declared = (needs: TestThinking['needs']): TestThinking => ({ needs, fixed: () => FIXED, why: 'a test' })
 const bytes = (value: unknown): Uint8Array => new TextEncoder().encode(JSON.stringify(value))
+const CHAT = 'openai-chat-completions'
+const RESPONSES = 'openai-responses'
+const MESSAGES = 'anthropic-messages'
 
 test('a seller\'s own setting is its discovery\'s, as for its questions, for every strategy discovery can choose', () => {
   for (const strategy of [...THINKING_DISCOVERY_STRATEGIES, 'bare-expanded'] as const) {
@@ -93,22 +96,79 @@ test('a request carries a setting only with exactly its fields and its prefill',
   const none = strategySetting('reasoning-effort-none')
   const prefill = strategySetting('prefill')
   const chat = { model: 'm', messages: [{ role: 'user', content: 'q' }], max_tokens: 9 }
-  assert.equal(requestCarries({ ...chat, reasoning: { effort: 'none' } }, none), true)
-  assert.equal(requestCarries(chat, none), false)
-  assert.equal(requestCarries({ ...chat, reasoning: { effort: 'minimal' } }, none), false)
+  assert.equal(requestCarries({ ...chat, reasoning: { effort: 'none' } }, none, CHAT), true)
+  assert.equal(requestCarries(chat, none, CHAT), false)
+  assert.equal(requestCarries({ ...chat, reasoning: { effort: 'minimal' } }, none, CHAT), false)
   // Another thinking member beside the setting's is not the setting.
-  assert.equal(requestCarries({ ...chat, reasoning: { effort: 'none' }, thinking: { type: 'disabled' } }, none), false)
-  assert.equal(requestCarries({ ...chat, reasoning: { effort: 'none' } }, NO_THINKING_SETTING), false)
-  assert.equal(requestCarries(chat, NO_THINKING_SETTING), true)
+  assert.equal(requestCarries({ ...chat, reasoning: { effort: 'none' }, thinking: { type: 'disabled' } }, none, CHAT), false)
+  assert.equal(requestCarries({ ...chat, reasoning: { effort: 'none' } }, NO_THINKING_SETTING, CHAT), false)
+  assert.equal(requestCarries(chat, NO_THINKING_SETTING, CHAT), true)
   // The prefill is the last turn, in Chat and in the Responses shape the proxy may translate to.
   const prefilled = { ...chat, messages: [...chat.messages, { role: 'assistant', content: '<think></think>' }] }
-  assert.equal(requestCarries(prefilled, prefill), true)
-  assert.equal(requestCarries(prefilled, NO_THINKING_SETTING), false)
-  assert.equal(requestCarries(chat, prefill), false)
-  assert.equal(requestCarries({ model: 'm', input: [{ role: 'user', content: 'q' }, { role: 'assistant', content: [{ type: 'output_text', text: '<think></think>' }] }] }, prefill), true)
-  assert.doesNotThrow(() => assertRequestCarries(bytes({ ...chat, reasoning: { effort: 'none' } }), none, 'a request'))
-  assert.throws(() => assertRequestCarries(bytes(chat), none, 'a seller request'), /a seller request does not carry the thinking setting its record names/)
-  assert.throws(() => assertRequestCarries('not json', none, 'a request'), /does not carry/)
+  assert.equal(requestCarries(prefilled, prefill, CHAT), true)
+  assert.equal(requestCarries(prefilled, NO_THINKING_SETTING, CHAT), false)
+  assert.equal(requestCarries(chat, prefill, CHAT), false)
+  assert.equal(requestCarries({ model: 'm', input: [{ role: 'user', content: 'q' }, { role: 'assistant', content: [{ type: 'output_text', text: '<think></think>' }] }] }, prefill, RESPONSES), true)
+  assert.doesNotThrow(() => assertRequestCarries(bytes({ ...chat, reasoning: { effort: 'none' } }), none, CHAT, 'a request'))
+  assert.throws(() => assertRequestCarries(bytes(chat), none, CHAT, 'a seller request'), /a seller request does not carry the thinking setting its record names/)
+  assert.throws(() => assertRequestCarries('not json', none, CHAT, 'a request'), /does not carry/)
+})
+
+test('a level is carried in Anthropic Messages\' own field exactly as the buyer proxy writes it for a Messages seller, and only in a Messages request', () => {
+  const low = strategySetting('chat-reasoning-effort-low')
+  const minimal = strategySetting('chat-reasoning-effort-minimal')
+  const none = strategySetting('chat-reasoning-effort-none')
+  const messages = { model: 'm', system: 's', messages: [{ role: 'user', content: [{ type: 'text', text: 'q' }] }], max_tokens: 9, temperature: 0 }
+  // `low`, `minimal` (for which Messages has no word: its lowest, `low`), the OpenRouter field's levels too, and `none`
+  // as the thinking switch.
+  assert.equal(requestCarries({ ...messages, output_config: { effort: 'low' } }, low, MESSAGES), true)
+  assert.equal(requestCarries({ ...messages, output_config: { effort: 'low' } }, minimal, MESSAGES), true)
+  assert.equal(requestCarries({ ...messages, output_config: { effort: 'low' } }, strategySetting('reasoning-effort-minimal'), MESSAGES), true)
+  assert.equal(requestCarries({ ...messages, thinking: { type: 'disabled' } }, none, MESSAGES), true)
+  assert.equal(requestCarries({ ...messages, thinking: { type: 'disabled' } }, strategySetting('reasoning-effort-none'), MESSAGES), true)
+  assert.doesNotThrow(() => assertRequestCarries(bytes({ ...messages, output_config: { effort: 'low' } }), low, MESSAGES, 'a request'))
+  // Another level, a word the adapter never writes, other output settings, or two thinking fields at once.
+  const refused: Array<[string, Record<string, unknown>, ThinkingSetting]> = [
+    ['low for none', { ...messages, output_config: { effort: 'low' } }, none],
+    ['the thinking switch for low', { ...messages, thinking: { type: 'disabled' } }, low],
+    ['another effort', { ...messages, output_config: { effort: 'medium' } }, low],
+    ['minimal, which Messages has no word for', { ...messages, output_config: { effort: 'minimal' } }, minimal],
+    ['none as an effort', { ...messages, output_config: { effort: 'none' } }, none],
+    ['a response format beside the effort', { ...messages, output_config: { effort: 'low', format: { type: 'json_schema' } } }, low],
+    ['output_config and reasoning_effort', { ...messages, output_config: { effort: 'low' }, reasoning_effort: 'low' }, low],
+    ['output_config and reasoning', { ...messages, output_config: { effort: 'low' }, reasoning: { effort: 'low' } }, low],
+    ['output_config and the thinking switch', { ...messages, output_config: { effort: 'low' }, thinking: { type: 'disabled' } }, none],
+    ['an effort where the setting is none at all', { ...messages, output_config: { effort: 'low' } }, NO_THINKING_SETTING],
+    ['an effort beside a prefill setting', { ...messages, output_config: { effort: 'low' }, messages: [...messages.messages, { role: 'assistant', content: '<think></think>' }] }, strategySetting('prefill')],
+    // The OpenAI fields, which the buyer proxy never writes in a Messages request and Messages does not read.
+    ['Chat Completions\' field in a Messages request', { ...messages, reasoning_effort: 'low' }, low],
+    ['OpenRouter\'s field in a Messages request', { ...messages, reasoning: { effort: 'low' } }, low],
+  ]
+  for (const [what, body, setting] of refused) assert.equal(requestCarries(body, setting, MESSAGES), false, what)
+  // Messages' field counts only in a Messages request: an OpenAI request, or one whose path names no API, that holds it
+  // instead of its own field does not carry the level, nor does one that holds it beside its own.
+  for (const api of [CHAT, RESPONSES, null] as const) {
+    const openai = api === RESPONSES ? { model: 'm', instructions: 's', input: 'q' } : { model: 'm', messages: [{ role: 'system', content: 's' }, { role: 'user', content: 'q' }] }
+    const what = String(api)
+    assert.equal(requestCarries({ ...openai, output_config: { effort: 'low' } }, low, api), false, what)
+    assert.equal(requestCarries({ ...openai, output_config: { effort: 'low' } }, minimal, api), false, what)
+    assert.equal(requestCarries({ ...openai, thinking: { type: 'disabled' } }, none, api), false, what)
+    assert.equal(requestCarries({ ...openai, output_config: { effort: 'low' }, reasoning_effort: 'low' }, low, api), false, what)
+    assert.equal(requestCarries({ ...openai, reasoning_effort: 'low' }, low, api), true, what)
+    assert.equal(requestCarries({ ...openai, reasoning: { effort: 'low' } }, low, api), true, what)
+    assert.throws(() => assertRequestCarries(bytes({ ...openai, output_config: { effort: 'low' } }), low, api, 'a seller request'), /does not carry/, what)
+  }
+  // A question batch may carry what discovery's levels become in Messages, only in a Messages request, and nothing else
+  // in that field; a Messages request carries no OpenAI field.
+  assert.equal(isDiscoveryMember('output_config', { effort: 'low' }, MESSAGES), true)
+  assert.equal(isDiscoveryMember('thinking', { type: 'disabled' }, MESSAGES), true)
+  assert.equal(isDiscoveryMember('output_config', { effort: 'minimal' }, MESSAGES), false)
+  assert.equal(isDiscoveryMember('output_config', { effort: 'medium' }, MESSAGES), false)
+  assert.equal(isDiscoveryMember('output_config', { effort: 'low', format: { type: 'json_schema' } }, MESSAGES), false)
+  assert.equal(isDiscoveryMember('reasoning_effort', 'low', MESSAGES), false)
+  assert.equal(isDiscoveryMember('reasoning', { effort: 'none' }, MESSAGES), false)
+  assert.equal(isDiscoveryMember('enable_thinking', false, MESSAGES), false)
+  for (const api of [CHAT, RESPONSES, null] as const) assert.equal(isDiscoveryMember('output_config', { effort: 'low' }, api), false, String(api))
 })
 
 test('a stored setting is one its side may name, and nothing else', () => {
@@ -131,14 +191,14 @@ test('a stored setting is one its side may name, and nothing else', () => {
 
 test('a question batch may carry exactly the settings discovery chooses from, as before', () => {
   for (const strategy of THINKING_DISCOVERY_STRATEGIES) {
-    for (const [member, value] of Object.entries(thinkingStrategyRequest(strategy).overrides)) assert.equal(isDiscoveryMember(member, value), true, strategy)
+    for (const [member, value] of Object.entries(thinkingStrategyRequest(strategy).overrides)) assert.equal(isDiscoveryMember(member, value, CHAT), true, strategy)
   }
   // The nearest equivalent of the reference's "minimal" may be sent too; FLIPS's other eval switch never is.
-  assert.equal(isDiscoveryMember('reasoning', { effort: 'low' }), true)
+  assert.equal(isDiscoveryMember('reasoning', { effort: 'low' }, CHAT), true)
   assert.equal(isAllowedSetting(strategySetting('reasoning-effort-low'), { discovery: true }), true)
-  assert.equal(isDiscoveryMember('reasoning', { enabled: false }), false)
-  assert.equal(isDiscoveryMember('reasoning', { effort: 'medium' }), false)
-  assert.equal(isDiscoveryMember('tools', []), false)
+  assert.equal(isDiscoveryMember('reasoning', { enabled: false }, CHAT), false)
+  assert.equal(isDiscoveryMember('reasoning', { effort: 'medium' }, CHAT), false)
+  assert.equal(isDiscoveryMember('tools', [], CHAT), false)
 })
 
 test('the reference\'s setting a seller\'s discovery tries first is the strategy its bank\'s discovery chose, and every recheck accepts it', () => {
@@ -162,7 +222,7 @@ test('the reference\'s setting a seller\'s discovery tries first is the strategy
   // A seller's discovery that kept it: its questions carry it, and the signed-bytes check and the stored-setting check accept it.
   for (const strategy of THINKING_DISCOVERY_STRATEGIES.filter((name) => name !== 'bare')) {
     const setting = resolveThinking(QUESTIONS_CHECK.thinking, { model: MODEL, bank: minimal, discovery: { strategy } }).seller
-    for (const [member, value] of Object.entries(setting.overrides)) assert.equal(isDiscoveryMember(member, value), true, strategy)
+    for (const [member, value] of Object.entries(setting.overrides)) assert.equal(isDiscoveryMember(member, value, CHAT), true, strategy)
     assert.equal(isAllowedSetting(setting, { discovery: true }), true, strategy)
   }
   // The same request from discovery and from the bank is the same setting; another one is not.

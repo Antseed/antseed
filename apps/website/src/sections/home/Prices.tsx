@@ -7,6 +7,8 @@ import {MEDIA, type Medium} from './prices/models';
 import {useCarriers} from './prices/useCarriers';
 import {useLaneSwipe} from './prices/useLaneSwipe';
 import {usePricesMotion} from './prices/usePricesMotion';
+import StatsAnchor from '../../components/StatsAnchor';
+import {STATS_LINKS} from '../../lib/statsFallback';
 import styles from './prices/Prices.module.css';
 
 /** The model count the rest of the site states (hero figures, page descriptions), fixed so the two never disagree. */
@@ -53,7 +55,7 @@ export default function Prices(): JSX.Element {
           <ModelLanes key={build} medium={onShow} models={lanes[onShow]} carried={motion.carried} side={side} width={motion.width} />
         </div>
       </div>
-      <a className={styles.allModels} href="https://antseedstats.com/network" data-rv="">See all available models ↗</a>
+      <StatsAnchor className={styles.allModels} link={STATS_LINKS.livePrices} data-rv="">See all available models ↗</StatsAnchor>
     </Section>
   );
 }

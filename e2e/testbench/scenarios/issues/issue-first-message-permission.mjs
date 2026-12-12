@@ -25,17 +25,7 @@ export async function run(tb) {
   const { page } = ui;
   await ui.openChat();
 
-  const accessPicker = () => page.locator('button[aria-haspopup="menu"]').filter({ hasText: /Ask first|Full access/ });
-  /** Sets Agent access in the composer, as a user does, and returns what the picker shows after. */
-  const setAccess = async (label) => {
-    await accessPicker().click();
-    await page.getByRole('menuitemradio', { name: label }).click();
-    // Saved per model: give the save its moment before the first message, as a user would.
-    await page.waitForTimeout(1000);
-    return (await accessPicker().innerText()).trim();
-  };
-
-  const picker = await setAccess('Full access');
+  const picker = await ui.setAccess('Full access');
   await ui.screenshot('new-chat-full-access');
   tb.check('the new chat shows Full access before the first message', picker === 'Full access', picker);
 
@@ -73,7 +63,7 @@ export async function run(tb) {
   await ui.openChat();
   const leftover = (await ui.text()).includes('[req:first-message]');
   tb.check('the second new chat opens empty', !leftover, leftover ? 'the earlier chat is on screen' : 'empty');
-  const askPicker = await setAccess('Ask first');
+  const askPicker = await ui.setAccess('Ask first');
   await ui.screenshot('new-chat-ask-first');
   const askFirst = await send(`${SHELL_WRITE_MARKER} [req:ask-first-message] make a third file`);
   await ui.screenshot(`ask-first-message-${askFirst}`);

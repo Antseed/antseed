@@ -3,6 +3,7 @@
  * Append-only: never edit a migration that has shipped.
  */
 import { splitPinnedModelSql } from './pinned-model.js'
+import { statementRollupMigrationSql } from './statement-rollup-sql.js'
 import { usageRollupMigrationSql } from './usage-rollup-sql.js'
 
 export const MIGRATIONS: readonly string[] = [
@@ -494,4 +495,9 @@ export const MIGRATIONS: readonly string[] = [
   );
   CREATE INDEX alert_deliveries_workspace ON alert_deliveries(workspace_id, at);
   `,
+  // Purchase statements per month, workspace, wallet, seller and service, kept by triggers as spend is
+  // written, so a statement and the list of them never scan the ledger, however long it grows. Rows
+  // recorded before are rolled up in the background (see `backfillStatementRollup`); until that is
+  // done, statements read the ledger as before.
+  statementRollupMigrationSql(),
 ]

@@ -11,7 +11,8 @@ const left = (room: Room, {w, right}: {w: number; right: number}) => room.W - ri
 const DESK_1440: Room = {W: 1404, H: 757, title: {left: 330, top: 101, right: 1074, bottom: 271}, install: {left: 402, top: 297, right: 1002, bottom: 449}};
 const DESK_1280: Room = {W: 1248, H: 657, title: {left: 237, top: 97, right: 1010, bottom: 267}, install: {left: 324, top: 293, right: 924, bottom: 445}};
 const TABLET_820: Room = {W: 788, H: 1037, title: {left: 95, top: 162, right: 693, bottom: 332}, install: {left: 94, top: 358, right: 694, bottom: 510}};
-const PHONE_360: Room = {W: 328, H: 520, title: {left: 16, top: 90, right: 312, bottom: 264}, install: null};
+// The phone card includes the install tabs and action, with room below for the mascot.
+const PHONE_360: Room = {W: 328, H: 694, title: {left: 16, top: 90, right: 312, bottom: 264}, install: {left: 16, top: 290, right: 312, bottom: 438}};
 
 test('on a wide screen it keeps its full size beside the install block', () => {
   const f = fit({...DESK_1440, H: 900});
@@ -32,16 +33,26 @@ test('on a portrait tablet it sits under the text, near full size', () => {
   assert.ok(top(TABLET_820, f.w) >= TABLET_820.install!.bottom);
 });
 
-test('on a phone it shows under the title, at most 60% of the card wide', () => {
+test('on a phone it shows under the install block, close to 60% of the card wide', () => {
   const f = fit(PHONE_360);
   assert.ok(f.shows);
-  assert.ok(f.w <= PHONE_360.W * TUNING.narrowShare);
-  assert.ok(top(PHONE_360, f.w) >= PHONE_360.title.bottom);
+  assert.ok(f.w <= PHONE_360.W * TUNING.narrowShare && f.w > PHONE_360.W * TUNING.narrowShare * 0.99);
+  assert.ok(top(PHONE_360, f.w) >= PHONE_360.install!.bottom + 16 - 0.01, 'clear of the install block');
   assert.ok(left(PHONE_360, f) > 0);
 });
 
-test('with no room under a wide title it hides rather than shrink to a speck', () => {
-  assert.equal(fit({...PHONE_360, H: 300}).shows, false);
+test('while the install block has no box, it shows under the title', () => {
+  const room = {...PHONE_360, H: 520, install: null};
+  const f = fit(room);
+  assert.ok(f.shows);
+  assert.ok(f.w <= room.W * TUNING.narrowShare);
+  assert.ok(top(room, f.w) >= room.title.bottom);
+  assert.ok(left(room, f) > 0);
+});
+
+test('with no room under the text it hides rather than shrink to a speck', () => {
+  assert.equal(fit({...PHONE_360, H: 520}).shows, false);
+  assert.equal(fit({...PHONE_360, H: 300, install: null}).shows, false);
 });
 
 test('on a landscape tablet (1024 × 768) it shows, a third past the right edge beside the install block', () => {

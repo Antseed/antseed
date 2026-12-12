@@ -39,6 +39,7 @@ import {
   deriveSessionKeys,
   generateEphemeralKeyPair,
 } from "./secure-channel.js";
+import { RequestRateLimiter } from "./request-rate-limiter.js";
 
 let _nodeDatachannel: typeof import("node-datachannel") | null = null;
 
@@ -126,6 +127,13 @@ export interface ConnectionManagerOptions {
    * raise it for a seller every buyer reaches through one address (a TLS gateway or forwarder).
    */
   maxInboundConnectionsPerIp?: number;
+  /**
+   * `GET /metadata` requests answered per remote IP per minute; past it the
+   * request gets 429. Loopback clients are not limited. 0 turns the limit off;
+   * raise it for a seller every buyer reaches through one address.
+   * Default DEFAULT_METADATA_REQUESTS_PER_IP_PER_MINUTE.
+   */
+  metadataRequestsPerIpPerMinute?: number;
 }
 type InitialWireMessage =
   | {
@@ -201,6 +209,9 @@ export class PeerConnection extends EventEmitter {
   private _remoteAddress: string | null = null;
   private _failureReason: Error | null = null;
   private _backlog: Promise<void> | null = null;
+  private _receivedBytes = 0;
+  /** Bytes handed to the transport so far, in the units `bufferedBytes` counts. */
+  private _sentBytes = 0;
 
   constructor(config: ConnectionConfig) {
     super();
@@ -265,11 +276,9 @@ export class PeerConnection extends EventEmitter {
     });
 
     channel.onMessage((msg: string | Buffer) => {
-      if (typeof msg === "string") {
-        this.emit("message", new TextEncoder().encode(msg));
-      } else {
-        this.emit("message", new Uint8Array(msg));
-      }
+      const payload = typeof msg === "string" ? new TextEncoder().encode(msg) : new Uint8Array(msg);
+      this._receivedBytes += payload.length;
+      this.emit("message", payload);
     });
   }
 
@@ -317,6 +326,7 @@ export class PeerConnection extends EventEmitter {
     };
 
     socket.on("data", (chunk: Buffer) => {
+      this._receivedBytes += chunk.length;
       deliver(new Uint8Array(chunk));
     });
 
@@ -395,6 +405,7 @@ export class PeerConnection extends EventEmitter {
         this.fail(wrapped);
         throw wrapped;
       }
+      this._sentBytes += data.length;
       // false means the message was queued, not sent yet; it is still delivered.
       if (!ok) {
         const buffered = this._dataChannel.bufferedAmount();
@@ -433,8 +444,10 @@ export class PeerConnection extends EventEmitter {
         throw wrapped;
       }
       this._rawSocket.write(frame);
+      this._sentBytes += frame.length;
     } else {
       this._rawSocket.write(Buffer.from(data));
+      this._sentBytes += data.length;
     }
     if (this._rawSocket.writableLength > SEND_HIGH_WATER_BYTES) void this._watchBacklog();
   }
@@ -460,6 +473,14 @@ export class PeerConnection extends EventEmitter {
   }
 
   /**
+   * Bytes received from the peer so far, counted as they arrive: also partway
+   * through an encrypted record, which is delivered only once all of it is in.
+   */
+  get receivedBytes(): number {
+    return this._receivedBytes;
+  }
+
+  /**
    * For a sender that produces data in a loop: undefined when it may send more,
    * else a promise that resolves once the peer has read enough of what it was
    * sent. The promise never rejects; if the connection fails first, the next
@@ -467,6 +488,36 @@ export class PeerConnection extends EventEmitter {
    */
   whenWritable(): Promise<void> | undefined {
     return this.bufferedBytes > SEND_HIGH_WATER_BYTES ? this._watchBacklog() : undefined;
+  }
+
+  /**
+   * Resolves true once everything sent before this call has left this machine,
+   * false when the connection ends first or the peer reads nothing for
+   * SEND_STALL_TIMEOUT_MS. Never rejects. What is sent after the call does not
+   * hold it up: the transport sends in order, so the bytes sent before it are
+   * gone once fewer than those sent since remain buffered.
+   */
+  whenFlushed(): Promise<boolean> {
+    const open = (): boolean => this._state === ConnectionState.Open || this._state === ConnectionState.Authenticated;
+    if (!open()) return Promise.resolve(false);
+    const mark = this._sentBytes;
+    const left = (): number => this.bufferedBytes === 0 ? 0 : Math.max(0, mark - (this._sentBytes - this.bufferedBytes));
+    if (left() === 0) return Promise.resolve(true);
+    return new Promise<boolean>((resolve) => {
+      let remaining = left();
+      let progressAt = Date.now();
+      const timer = setInterval(() => {
+        const now = left();
+        if (now < remaining) progressAt = Date.now();
+        remaining = now;
+        const flushed = open() && now === 0;
+        if (flushed || !open() || Date.now() - progressAt >= SEND_STALL_TIMEOUT_MS) {
+          clearInterval(timer);
+          resolve(flushed);
+        }
+      }, SEND_DRAIN_POLL_MS);
+      timer.unref?.();
+    });
   }
 
   /**
@@ -583,6 +634,8 @@ export const DEFAULT_MAX_INBOUND_CONNECTIONS = 2048;
  * however many peers are connected.
  */
 const MAX_PENDING_INBOUND_SOCKETS = 256;
+/** Metadata requests one IP gets answered per minute by default; discovery fetches far less often. */
+export const DEFAULT_METADATA_REQUESTS_PER_IP_PER_MINUTE = 60;
 
 /** Manages all peer connections and optional inbound listening. */
 export class ConnectionManager extends EventEmitter {
@@ -595,6 +648,9 @@ export class ConnectionManager extends EventEmitter {
   private _server: net.Server | null = null;
   private _transportMode: TransportMode;
   private _metadataProvider: MetadataProvider | null = null;
+  /** The response body served for each signed metadata document, made once per signature instead of once per request. */
+  private _metadataBodies = new WeakMap<object, { signature: string; body: string; byteLength: number }>();
+  private _metadataRateLimiter: RequestRateLimiter;
   private _requireSecureTransport: boolean;
   private _acceptInboundAddress: ((remoteAddress: string) => boolean) | null;
   private _ipConnectionCounts = new Map<string, number>();
@@ -614,6 +670,9 @@ export class ConnectionManager extends EventEmitter {
     this._acceptInboundAddress = options?.acceptInboundAddress ?? null;
     this._maxInboundConnections = options?.maxInboundConnections ?? DEFAULT_MAX_INBOUND_CONNECTIONS;
     this._maxInboundConnectionsPerIp = options?.maxInboundConnectionsPerIp ?? DEFAULT_MAX_INBOUND_CONNECTIONS_PER_IP;
+    this._metadataRateLimiter = new RequestRateLimiter(
+      options?.metadataRequestsPerIpPerMinute ?? DEFAULT_METADATA_REQUESTS_PER_IP_PER_MINUTE,
+    );
   }
 
   static async init(iceConfig?: IceConfig, options?: ConnectionManagerOptions): Promise<ConnectionManager> {
@@ -650,6 +709,13 @@ export class ConnectionManager extends EventEmitter {
     return this._listenPort;
   }
 
+  /**
+   * Serves `GET /metadata`. The response body is cached per returned object
+   * and its `signature`: returning the same object with the same signature
+   * reuses the body, and re-signing an object (or returning a new one)
+   * serializes it again. An object without a signature is serialized on
+   * every request.
+   */
   setMetadataProvider(provider: MetadataProvider): void {
     this._metadataProvider = provider;
   }
@@ -1198,38 +1264,43 @@ export class ConnectionManager extends EventEmitter {
     requestedVersion: number | undefined,
   ): void {
     const url = requestLine.split(" ")[1] ?? "";
-    let statusLine: string;
-    let body: string;
+    if (refused) return writeJsonResponse(socket, "403 Forbidden", JSON.stringify({ error: INBOUND_REFUSED_MESSAGE }));
+    if (url !== "/metadata") return writeJsonResponse(socket, "404 Not Found", JSON.stringify({ error: "not found" }));
 
-    if (refused) {
-      statusLine = "403 Forbidden";
-      body = JSON.stringify({ error: INBOUND_REFUSED_MESSAGE });
-    } else if (url !== "/metadata") {
-      statusLine = "404 Not Found";
-      body = JSON.stringify({ error: "not found" });
-    } else if (!this._metadataProvider) {
-      statusLine = "503 Service Unavailable";
-      body = JSON.stringify({ error: "metadata not available" });
-    } else {
-      const metadata = this._metadataProvider(requestedVersion);
-      if (!metadata) {
-        statusLine = "503 Service Unavailable";
-        body = JSON.stringify({ error: "metadata not available" });
-      } else {
-        statusLine = "200 OK";
-        body = JSON.stringify(metadata);
-      }
+    // A 503 before the first signed document is ready does not count against the quota.
+    const metadata = this._metadataProvider?.(requestedVersion);
+    if (!metadata) {
+      return writeJsonResponse(socket, "503 Service Unavailable", JSON.stringify({ error: "metadata not available" }));
     }
 
-    socket.end(
-      `HTTP/1.1 ${statusLine}\r\n` +
-      `Content-Type: application/json\r\n` +
-      `Content-Length: ${Buffer.byteLength(body)}\r\n` +
-      `Date: ${new Date().toUTCString()}\r\n` +
-      `Connection: close\r\n` +
-      `\r\n` +
-      body,
-    );
+    const ip = socket.remoteAddress ?? "unknown";
+    const retryAfter = isLoopbackAddress(ip) ? null : this._metadataRateLimiter.hit(ip);
+    if (retryAfter !== null) {
+      return writeJsonResponse(
+        socket,
+        "429 Too Many Requests",
+        JSON.stringify({ error: "too many requests" }),
+        undefined,
+        `Retry-After: ${retryAfter}\r\n`,
+      );
+    }
+
+    const { body, byteLength } = this._getMetadataBody(metadata);
+    writeJsonResponse(socket, "200 OK", body, byteLength);
+  }
+
+  /** Serialized metadata, cached per signed document object; unsigned documents are never cached. */
+  private _getMetadataBody(metadata: object): { body: string; byteLength: number } {
+    const signature = (metadata as { signature?: unknown }).signature;
+    const cacheable = typeof signature === "string" && signature !== "";
+    if (cacheable) {
+      const cached = this._metadataBodies.get(metadata);
+      if (cached?.signature === signature) return cached;
+    }
+    const body = JSON.stringify(metadata);
+    const byteLength = Buffer.byteLength(body);
+    if (cacheable) this._metadataBodies.set(metadata, { signature, body, byteLength });
+    return { body, byteLength };
   }
 
   private _acceptEncryptedTcpInbound(
@@ -1584,4 +1655,28 @@ export class ConnectionManager extends EventEmitter {
       this.emit("error", err);
     }
   }
+}
+
+function isLoopbackAddress(ip: string): boolean {
+  return ip === "::1" || ip.startsWith("127.") || ip.startsWith("::ffff:127.");
+}
+
+/** Writes a complete JSON response to a raw HTTP socket and closes it. */
+function writeJsonResponse(
+  socket: Socket,
+  statusLine: string,
+  body: string,
+  byteLength = Buffer.byteLength(body),
+  extraHeaders = "",
+): void {
+  socket.end(
+    `HTTP/1.1 ${statusLine}\r\n` +
+    `Content-Type: application/json\r\n` +
+    `Content-Length: ${byteLength}\r\n` +
+    `Date: ${new Date().toUTCString()}\r\n` +
+    extraHeaders +
+    `Connection: close\r\n` +
+    `\r\n` +
+    body,
+  );
 }

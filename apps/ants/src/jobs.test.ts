@@ -7,6 +7,17 @@ import path from 'node:path';
 const tick = () => new Promise((resolve) => setTimeout(resolve, 5));
 
 describe('JobRunner', () => {
+  it('returns the running job only for its owner', async () => {
+    const runner = new JobRunner();
+    let finish!: () => void;
+    const job = runner.start('stake', () => new Promise<void>(resolve => { finish = resolve; }), '0xAbC');
+    expect(runner.runningFor('0xabc')?.id).toBe(job.id);
+    expect(runner.runningFor('0xdef')).toBeUndefined();
+    finish();
+    await vi.waitFor(() => expect(runner.busy).toBe(false));
+    expect(runner.runningFor('0xabc')).toBeUndefined();
+  });
+
   it('records refresh failures without invoking the callback twice or losing the result', async () => {
     let calls = 0;
     const runner = new JobRunner({ onFinish: () => { calls += 1; throw new Error('refresh failed'); } });

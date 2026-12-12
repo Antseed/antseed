@@ -56,6 +56,14 @@
   color: var(--site-accent);
 }
 .wide { width: 100%; }
+/* the intro's download for a computer that opened a link sent from a phone, under Continue */
+.onComputer { display: flex; flex-direction: column; gap: 12px; text-align: center; }
+.onComputer p { margin: 0; font: 400 14px/20px var(--site-font); color: var(--site-text-body); }
+/* the last step's way to every installer where the download button is left out: a quiet text link, in a 44px touch area as the
+   bar's links are */
+.installers { position: relative; align-self: center; font: 500 15px/22px var(--site-font); color: var(--site-accent); }
+.installers:hover { color: var(--site-text); text-decoration: none; }
+.installers::after { content: ''; position: absolute; inset: -11px -8px; }
 
 .steps { gap: 16px; }
 .step {

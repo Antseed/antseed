@@ -71,6 +71,16 @@ export interface StoredChannel {
    * channel pays for (JSON), so a restarted buyer can still sign its delivery.
    */
   oneOffVideoJob?: string | null;
+  /**
+   * Buyer side, colony pools: verified worker answers counted on this channel
+   * whose cost is not yet credited to their workers, with the verified cost
+   * they were counted against and the amount the SpendingAuth signed (JSON).
+   * Written with each SpendingAuth on a pool's channel, so a restarted buyer
+   * still credits them and uses the headroom it had signed ahead.
+   */
+  workerCreditDue?: string | null;
+  /** Seller side: the AntseedChannels contract the channel was reserved on. */
+  channelsAddress?: string | null;
   createdAt: number;
   updatedAt: number;
 }

@@ -1,5 +1,6 @@
 import { formatEther } from 'ethers';
 import { debugLog, debugWarn } from '../utils/debug.js';
+import { formatRpcErrorForLog } from '../payments/rpc-error-log.js';
 
 /** Default balance poll interval. Each poll is a single eth_getBalance call. */
 export const DEFAULT_GAS_CHECK_INTERVAL_MS = 60_000;
@@ -154,7 +155,7 @@ export class GasHealthMonitor {
       balanceWei = await this._getBalance(this._address);
     } catch (err) {
       // Can't tell anything from an unreachable RPC — keep the current state.
-      debugWarn(`[GasHealth] Balance check failed for ${this._address}: ${err instanceof Error ? err.message : err}`);
+      debugWarn(`[GasHealth] Balance check failed for ${this._address}: ${formatRpcErrorForLog(err)}`);
       return;
     }
     if (this._stopped) return;

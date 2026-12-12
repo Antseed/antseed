@@ -1,6 +1,7 @@
 import type {JSX, ReactNode} from 'react';
 import Link from '@docusaurus/Link';
 import clsx from 'clsx';
+import {useStatsDown} from '@site/src/lib/statsFallback';
 import {ThemedImg} from '../../components';
 import styles from './ListingCard.module.css';
 
@@ -9,6 +10,8 @@ const SHOT_HEIGHT = 600;
 
 type Props = {
   href: string;
+  /** Where the card goes instead while AntSeedStats is down. */
+  fallbackHref?: string;
   name: string;
   line: string;
   /** The card's picture: a screenshot (`shot`, with its night version when the page has one) or any panel (`panel`). */
@@ -17,7 +20,9 @@ type Props = {
 };
 
 /** A directory card: the whole card links to where it leads, its picture 4:3, then its name in ink and its line. */
-export default function ListingCard({href, name, line, shot, panel}: Props): JSX.Element {
+export default function ListingCard({href: own, fallbackHref, name, line, shot, panel}: Props): JSX.Element {
+  const statsDown = useStatsDown();
+  const href = statsDown && fallbackHref ? fallbackHref : own;
   const body = (
     <>
       {shot ? (

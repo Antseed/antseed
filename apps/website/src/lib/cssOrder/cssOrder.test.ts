@@ -84,3 +84,13 @@ test('an `all` reset is the only declaration in its rule', () => {
     .map(label);
   assert.deepEqual([...new Set(mixed)], []);
 });
+
+test('a complement query, `not all and (max-width: X)`, holds only above X', () => {
+  assert.equal(mediaCanOverlap('@media (max-width: 1079px)', '@media not all and (max-width: 1079px)'), false);
+  assert.equal(mediaCanOverlap('@media (min-width: 1080px)', '@media not all and (max-width: 1079px)'), true);
+  assert.equal(mediaCanOverlap('@media (max-width: 760px)', '@media not all and (min-width: 761px)'), true);
+  assert.equal(mediaCanOverlap('@media (min-width: 761px)', '@media not all and (min-width: 761px)'), false);
+  // a negation of more than one width condition, or of syntax the parser doesn't read, can overlap anything
+  assert.equal(mediaCanOverlap('@media (max-width: 400px)', '@media not all and (max-width: 1079px) and (width > 500px)'), true);
+  assert.equal(mediaCanOverlap('@media (max-width: 400px)', '@media not all and (width < 1080px)'), true);
+});

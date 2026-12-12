@@ -136,6 +136,21 @@ Venice answers with the image file; the seller returns it as an OpenAI images re
 
 Generation and edits share the service's `openai-images` price, and seller startup warns when a paired service has none. Venice can charge more for an edit than for a generation (for some models, also per extra input image or for `2K`/`4K` output), so set the price to cover the dearer case.
 
+### Runware image models
+
+The `runware-image` plugin sells Runware's image models through the OpenAI Images API. Name each service without `@` (buyers read `peer@service`), set `--upstream` to the Runware model ID (its AIR), and give every service `openai-images` pricing:
+
+```bash
+export RUNWARE_IMAGE_API_KEY='replace-with-your-runware-key'
+antseed config seller add-provider runware-images --plugin runware-image
+
+antseed config seller add-service runware-images qwen-image \
+  --upstream 'runware:108@1' \
+  --unit-billing-models '{"openai-images":{"version":1,"components":[{"unit":"output_images","priceUsd":0.006}]}}'
+```
+
+At startup the seller reads each model's request schema from Runware's docs and announces the fields it takes, and edits when the model takes input images. It maps `size`, `quality`, `resolution`, `n`, `background`, `output_format` and `response_format` to Runware's fields and refuses a priced option the model does not take, so the image made is the one billed. Runware's prices depend on the model (by pixels, by quality and size, or by resolution tier), so price each billed option at its dearest. Each health sweep reads the model's status and the Runware balance, both free calls. The [plugin README](https://github.com/Antseed/antseed/tree/main/plugins/provider-runware-image) lists every field.
+
 ### Edit input images
 
 Some upstreams bill each image an edit sends as input, on top of the output (some fal edit endpoints charge per input image, more for larger ones). An edit is priced with `input_images`, the number of image files it sends (`image`, `image[]` and `mask` parts, counted the same way by buyer and seller), and a generation has none. Components add up, so add one component per count you accept, worth that many input images at the upstream's dearest input price:
@@ -281,6 +296,27 @@ antseed config seller add-service alibaba-video wan3.0-video \
 ```
 
 API keys belong to one region. The plugin uses the Singapore endpoint unless you set `baseUrl`. Buyers must send `duration`, and video and audio inputs are refused before payment, because Model Studio bills an input video on top of the output. The plugin translates text, first and last frames, and reference images. Each health sweep checks the key only: Model Studio has no free per-model check for video or a balance API, so an account out of credit shows up as a rejected create.
+
+### Runware models
+
+The `runware-video` plugin relays Runware's Seedance 2.0, Seedance 2.0 Fast, Seedance 2.5 and Kling 3.0 models. It serves the `fal-video` protocol and takes fal's request fields for the same models, so buyers use it like any fal service, and every service needs `fal-video` pricing. Set `--upstream` to the Runware model (its AIR):
+
+```bash
+export RUNWARE_VIDEO_API_KEY='replace-with-your-runware-key'
+antseed config seller add-provider runware --plugin runware-video
+
+antseed config seller add-service runware bytedance/seedance-2.5/text-to-video \
+  --upstream 'bytedance:seedance@2.5' \
+  --unit-billing-models '{"fal-video":{"version":1,"components":[
+    {"unit":"video_seconds","priceUsd":0.13,"match":{"resolution":"480p"}},
+    {"unit":"video_seconds","priceUsd":0.27,"match":{"resolution":"720p"}}]}}'
+```
+
+**What buyers can send.** For Seedance the plugin translates resolutions up to 4K, aspect ratios, first and last frames, reference images, videos and audio, editing and extending a video (Seedance 2.5 only), draft previews and audio; for Kling, frames, elements, multi-shot prompts, the intelligent shot type and sound. A few fal fields with no Runware equivalent, such as Kling's `cfg_scale`, are not sent. Media can be public https URLs or inline: inline media goes inside the Runware task, so the plugin uploads nothing separately (what Runware keeps of a task's inputs is up to its retention policy). Buyers must send `duration`, and `resolution` spelled as priced (`720p`, `4k`) when the service is priced by resolution; an edit's source must be an inline MP4 as long as `duration`, and only MP4 output is offered, since only an MP4 counts as delivered.
+
+**Pricing.** Reference videos, edits and extensions are billed by Runware on the input's seconds too, so price them with a flat `video_generations` component matched on `"reference_video": "true"` for Runware's cap on reference video, in total (30 seconds on Seedance 2.5, 15.2 on Seedance 2.0 and 2.0 Fast), together with an unconditional `{"unit":"video_generations","priceUsd":0}` component (once any component prices `video_generations`, every create carries one, and a create without a reference video needs a price for it too). Kling costs more with sound, which is on unless the create turns it off, so price Kling at the with-sound rate. The [plugin README](https://github.com/Antseed/antseed/tree/main/plugins/provider-runware-video) lists every field and the pricing rules.
+
+**Jobs and health.** From 60 minutes after a job was accepted, no new retrieve is admitted: the job is reported failed, which releases its payment channel. A retrieve admitted before then may still finish polling and start or finish its download, and the job stays open until it is done. The plugin keeps almost no state: only the jobs it reported failed, in the seller's data directory. Finished videos are fetched only from Runware's own hosts. Each health sweep reads the Runware balance, a free call, and stops advertising the services when it falls to `RUNWARE_VIDEO_MIN_BALANCE_USD` (default 0).
 
 ### Video edit models
 

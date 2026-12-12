@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import { MAX_SERVICES_PER_PROVIDER } from '@antseed/node';
-import { isImageModelId, isSpeechModelId, parseFallbackUpstreamsJson, parseServiceCapabilitiesJson, parseServiceUnitBillingModelsJson } from './config-utils.js';
+import { isImageModelId, isSpeechModelId, parseFallbackUpstreamsJson, parseServiceCapabilitiesJson, parseServiceUnitBillingModelsJson, parseRequiredUnitPricing } from './config-utils.js';
 
 describe('isSpeechModelId', () => {
   it('matches OpenAI and Venice text-to-speech models only', () => {
@@ -126,6 +126,13 @@ describe('parseServiceUnitBillingModelsJson', () => {
 });
 
 describe('parseServiceCapabilitiesJson', () => {
+  it('preserves seller-defined effort choices and rejects malformed or contradictory values', () => {
+    const capabilities = { model: { reasoning: true, reasoningEfforts: ['adaptive', 'deep-analysis'] } };
+    expect(parseServiceCapabilitiesJson(JSON.stringify(capabilities))).toEqual(capabilities);
+    for (const caps of [{ reasoningEfforts: [''] }, { reasoningEfforts: ['high', 'high'] }, { reasoning: false, reasoningEfforts: ['high'] }]) {
+      expect(() => parseServiceCapabilitiesJson(JSON.stringify({ model: caps }))).toThrow('reasoningEfforts');
+    }
+  });
   it('returns undefined for empty input', () => {
     expect(parseServiceCapabilitiesJson(undefined)).toBeUndefined();
     expect(parseServiceCapabilitiesJson('{}')).toBeUndefined();
@@ -255,5 +262,17 @@ describe('parseFallbackUpstreamsJson', () => {
     ['[{"baseUrl":"https://x.example","serviceAliasMap":{"a":1}}]', '[0].serviceAliasMap must be an object of non-empty strings'],
   ])('rejects %s', (raw, message) => {
     expect(() => parseFallbackUpstreamsJson(raw)).toThrow(message);
+  });
+});
+
+describe('parseRequiredUnitPricing', () => {
+  const priced = { ANTSEED_SERVICE_UNIT_BILLING_MODELS_JSON: JSON.stringify({ a: { 'fal-video': { version: 1, components: [{ unit: 'video_seconds', priceUsd: 0.1 }] } } }) };
+  it('returns the pricing when every service has a model for the protocol', () => {
+    expect(Object.keys(parseRequiredUnitPricing(priced, ['a'], 'fal-video'))).toEqual(['a']);
+  });
+  it('names the first service without one', () => {
+    expect(() => parseRequiredUnitPricing(priced, ['a', 'b'], 'fal-video')).toThrow('Missing fal-video unit pricing for b');
+    expect(() => parseRequiredUnitPricing(priced, ['a'], 'venice-video')).toThrow('Missing venice-video unit pricing for a');
+    expect(() => parseRequiredUnitPricing({ ANTSEED_SERVICE_UNIT_BILLING_MODELS_JSON: undefined }, ['a'], 'fal-video')).toThrow('Missing fal-video unit pricing for a');
   });
 });

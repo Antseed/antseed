@@ -1,6 +1,6 @@
 import { createHash } from 'node:crypto'
 import type { ApprovedSellerImage } from './approved-seller-images.js'
-import { LITERAL_ENV, SECRET_ENV, check, checkHiddenSecrets, checkSellerConfig, isObj, parseJson, RuleError, type SellerUpstream } from './seller-config-rules.js'
+import { check, checkHiddenSecrets, checkSellerConfig, isLiteralEnvName, isObj, isSecretEnvName, parseJson, RuleError, type SellerUpstream } from './seller-config-rules.js'
 
 export type { SellerUpstream } from './seller-config-rules.js'
 
@@ -26,7 +26,7 @@ export type { SellerUpstream } from './seller-config-rules.js'
  *     service definition changes, and inline config content isn't part of it, so with any other
  *     name a config-only update could keep the old container running the old config while buyers
  *     read the new one.
- *   - environment: the literal settings LITERAL_ENV allows; secrets only as `NAME: ${NAME}` for
+ *   - environment: the literal settings isLiteralEnvName allows; secrets only as `NAME: ${NAME}` for
  *     the names checkHiddenSecrets allows, plus `ANTSEED_VERIFIER_SIGNING_KEY: ${ANTSEED_IDENTITY_HEX}`.
  *     No `$` anywhere else, because compose substitutes variables in every value, the inline
  *     config included.
@@ -72,10 +72,10 @@ function checkEnvironment(env: unknown): Set<string> {
     const ref = /^\$\{([A-Z][A-Z0-9_]*)\}$/.exec(value)?.[1]
     if (ref) {
       const signingKey = key === 'ANTSEED_VERIFIER_SIGNING_KEY' && ref === 'ANTSEED_IDENTITY_HEX'
-      check(SECRET_ENV.test(ref) && (ref === key || signingKey), `environment ${key} may not come from a hidden variable`)
+      check(isSecretEnvName(ref) && (ref === key || signingKey), `environment ${key} may not come from a hidden variable`)
       secrets.add(ref)
     } else {
-      check(LITERAL_ENV.test(key), `environment ${key} is not allowed`)
+      check(isLiteralEnvName(key), `environment ${key} is not allowed`)
       check(!value.includes('$'), `environment ${key} may not reference variables`)
     }
   }

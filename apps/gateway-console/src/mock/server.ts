@@ -23,7 +23,7 @@ import { combinePolicies, expandLists } from '../lib/policy-match'
 import { fakeAddress, mockNetworkModels, mockNetworkRouters, mockRouteSelection, seed } from './data'
 // The card renderer is the seller service's own (no copy in the console).
 import { sellerCardSvg } from '../../../cli/src/seller-monitor/card'
-import { mockCheckVerifications, mockResetSellerOverrides, mockRestartSeller, mockSaveVerifications, mockSellerEvents, mockSellerLogDetail, mockSellerLogs, mockSellerMarket, mockSellerPromote, mockSellerReputation, mockSellerSettingsState, mockSellerStatus, mockSellerUsage, mockTelegramChats, mockTestAlert, mockUpdateSellerAlerts, mockUpdateSellerSettings } from './seller'
+import { mockCheckVerifications, mockResetSellerOverrides, mockRestartSeller, mockSaveVerifications, mockSellerEvents, mockSellerLogDetail, mockSellerLogs, mockSellerMarket, mockSellerPromote, mockSellerReputation, mockSellerSettingsState, mockSellerStatus, mockSellerUsage, mockSellerWorkers, mockTelegramChats, mockTestAlert, mockUpdateSellerAlerts, mockUpdateSellerSettings } from './seller'
 import { mockAlertDeliveries, mockAlerts, mockCreateAlertDestination, mockDeleteAlertDestination, mockRotateAlertSecret, mockSaveAlertSettings, mockTestAlertDestination, mockUpdateAlertDestination } from './alerts'
 import { mockChatModels, mockChatStream, mockChatThread, mockChatThreads, mockDeleteChatThread } from './chat'
 import { mockOperatorState, OPERATOR_SCENARIOS, scenarioOperator, type OperatorScenario } from './operator'
@@ -732,6 +732,7 @@ const routes: Array<[string, string, Handler]> = [
   ['GET', '/seller/status', () => { requireOrgAdmin(); return mockSellerStatus() }],
   ['GET', '/seller/events', () => { requireOrgAdmin(); return mockSellerEvents() }],
   ['GET', '/seller/usage', ({ query }) => { requireOrgAdmin(); return mockSellerUsage(Number(query.get('days') ?? 14)) }],
+  ['GET', '/seller/workers', () => { requireOrgAdmin(); return mockSellerWorkers() }],
   ['GET', '/seller/settings', () => { requireOrgAdmin(); return mockSellerSettingsState() }],
   ['PATCH', '/seller/settings', ({ body }) => {
     requireOrgAdmin()
@@ -963,7 +964,14 @@ const routes: Array<[string, string, Handler]> = [
   ['GET', '/workspaces/:id/statements/:period', ({ params }) => {
     requireWorkspace(params['id']!, 'admin')
     if (!/^\d{4}-(0[1-9]|1[0-2])$/.test(params['period'] ?? '')) throw new MockError(400, 'invalid_period', 'period must be a month, e.g. 2026-10.')
-    return mockStatement(params['id']!, params['period']!)
+    const statement = mockStatement(params['id']!, params['period']!)
+    const search = new URLSearchParams(window.location.search)
+    const loaded = performance.now() > 8_000
+    // ?funding=pending: the deposit check ends 8 seconds after load; until then the funding is marked as loading.
+    const funding = search.get('funding') === 'pending' && !loaded ? { fundingPending: true } : {}
+    // ?settlements=pending: the explorer lists the settlements 8 seconds after load; until then the statement is a draft without them.
+    if (search.get('settlements') !== 'pending' || loaded) return { ...statement, ...funding }
+    return { ...statement, ...funding, status: 'open', issuedAt: null, settlementsPending: true, suppliers: statement.suppliers.map((supplier) => ({ ...supplier, settlements: null })) }
   }],
   ['GET', '/workspaces/:id/wallet', ({ params }) => {
     const { workspace: ws } = requireWorkspace(params['id']!, 'admin')

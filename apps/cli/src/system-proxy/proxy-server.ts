@@ -3,6 +3,7 @@ import * as https from 'node:https'
 import * as net from 'node:net'
 import * as tls from 'node:tls'
 import { randomUUID } from 'node:crypto'
+import { parseSseBlock, SseBlockScanner } from '@antseed/api-adapter'
 import { SYSTEM_PROXY_SOURCE_HEADER, SYSTEM_ROUTED_MODEL_HEADER } from '../proxy/request-utils.js'
 import type { CertCache } from './cert-cache.js'
 import type {
@@ -738,7 +739,8 @@ export function transformRequestBody(
 }
 
 export class ConversationSseAdapter {
-  private buffer = ''
+  private readonly scanner = new SseBlockScanner()
+  private readonly decoder = new TextDecoder()
   private text = ''
   private done = false
   private readonly createdAt: number
@@ -749,19 +751,10 @@ export class ConversationSseAdapter {
 
   feed(chunk: Buffer, done: boolean): Buffer[] {
     const out: Buffer[] = []
-    if (chunk.length > 0) {
-      this.buffer += chunk.toString('utf8')
-    }
-    const normalized = this.buffer.replace(/\r\n/g, '\n')
-    const blocks = normalized.split('\n\n')
-    this.buffer = blocks.pop() ?? ''
+    const text = this.decoder.decode(chunk, { stream: !done })
 
-    for (const block of blocks) {
-      const data = block
-        .split('\n')
-        .filter((line) => line.startsWith('data: '))
-        .map((line) => line.slice('data: '.length))
-        .join('\n')
+    for (const block of this.scanner.push(text)) {
+      const data = parseSseBlock(block)?.data
       if (!data) continue
       if (data === '[DONE]') {
         out.push(this.finish())
@@ -862,7 +855,8 @@ export class ConversationSseAdapter {
 }
 
 export class ResponsesSseNormalizer {
-  private buffer = ''
+  private readonly scanner = new SseBlockScanner()
+  private readonly decoder = new TextDecoder()
   private responseId: string | null = null
   private messageItemId: string | null = null
 
@@ -872,41 +866,30 @@ export class ResponsesSseNormalizer {
 
   feed(chunk: Buffer, done: boolean): Buffer[] {
     const out: Buffer[] = []
-    if (chunk.length > 0) {
-      this.buffer += chunk.toString('utf8')
-    }
+    const text = this.decoder.decode(chunk, { stream: !done })
 
-    const normalized = this.buffer.replace(/\r\n/g, '\n')
-    const blocks = normalized.split('\n\n')
-    this.buffer = blocks.pop() ?? ''
-
-    for (const block of blocks) {
+    for (const block of this.scanner.push(text)) {
       out.push(Buffer.from(this.normalizeBlock(block), 'utf8'))
     }
 
-    if (done && this.buffer.trim().length > 0) {
-      out.push(Buffer.from(this.normalizeBlock(this.buffer), 'utf8'))
-      this.buffer = ''
+    if (done) {
+      const trailing = this.scanner.flush()
+      if (trailing && trailing.trim().length > 0) {
+        out.push(Buffer.from(this.normalizeBlock(trailing), 'utf8'))
+      }
     }
 
     return out
   }
 
   private normalizeBlock(block: string): string {
-    const lines = block.split('\n')
-    const event = lines
-      .find((line) => line.startsWith('event: '))
-      ?.slice('event: '.length)
-      .trim()
-    const dataLines = lines
-      .filter((line) => line.startsWith('data: '))
-      .map((line) => line.slice('data: '.length))
-
-    if (!event || dataLines.length === 0) {
+    const frame = parseSseBlock(block)
+    const event = frame?.event?.trim()
+    if (!frame || !event) {
       return `${block}\n\n`
     }
 
-    const data = dataLines.join('\n')
+    const { data } = frame
     if (data === '[DONE]') {
       return `data: [DONE]\n\n`
     }

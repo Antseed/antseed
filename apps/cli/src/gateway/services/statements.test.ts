@@ -16,18 +16,20 @@ test('periods are UTC calendar months', () => {
 test('settlements are read page by page and merged per seller and transaction', async () => {
   const pages = [
     { items: [
-      { txHash: '0xAA', seller: '0xS1', channelId: '0xC1', deltaAmountUsdc: '100', timestamp: 10 },
-      { txHash: '0xaa', seller: '0xs1', deltaAmountUsdc: '50', timestamp: 10 }, // the same settlement, another service
+      { txHash: '0xAA', seller: '0xS1', channelId: '0xC1', amountUsdc: '100', timestamp: 10 },
+      { txHash: '0xaa', seller: '0xs1', channelId: '0xc2', amountUsdc: '50', timestamp: 10 }, // the same transaction settled another channel
     ], pageInfo: { hasNextPage: true, endCursor: 'c1' } },
-    { items: [{ txHash: '0xbb', seller: '0xs2', deltaAmountUsdc: '7', timestamp: 20 }], pageInfo: { hasNextPage: false, endCursor: null } },
+    { items: [{ txHash: '0xbb', seller: '0xs2', amountUsdc: '7', timestamp: 20 }], pageInfo: { hasNextPage: false, endCursor: null } },
   ]
   const asked: Array<Record<string, unknown>> = []
   const settlements = await fetchSettlements('https://explorer.test/', '0xBUYER', 1_000, 2_500, async (input, init) => {
     assert.equal(String(input), 'https://explorer.test/graphql')
-    const { variables } = JSON.parse(String(init?.body)) as { variables: Record<string, unknown> }
+    const { query, variables } = JSON.parse(String(init?.body)) as { query: string; variables: Record<string, unknown> }
+    assert.match(query, /settlements: settlementVolumes\(where: \{ buyer: \$buyer, timestamp_gte: \$from, timestamp_lt: \$to, deltaUsdc_gt: "0" \}/)
+    assert.match(query, /amountUsdc: deltaUsdc/)
     asked.push(variables)
     const meta = asked.length === 1 ? { _meta: { status: { base: { id: 8453, block: { number: 5, timestamp: 3 } } } } } : {}
-    return response({ data: { ...meta, settlementServices: pages[asked.length - 1] } })
+    return response({ data: { ...meta, settlements: pages[asked.length - 1] } })
   })
   assert.deepEqual(asked.map((variables) => [variables['buyer'], variables['from'], variables['to'], variables['after']]), [['0xbuyer', 1, 3, null], ['0xbuyer', 1, 3, 'c1']])
   assert.deepEqual(settlements, {
@@ -38,6 +40,44 @@ test('settlements are read page by page and merged per seller and transaction', 
     indexed: [{ chainId: 8453, at: 3_000 }],
   })
   await assert.rejects(fetchSettlements('https://explorer.test', '0xb', 0, 1, async () => response({ errors: [{ message: 'bad query' }] })), /bad query/)
+})
+
+test('an explorer from before settlement volumes is read from its per-service settlements', async () => {
+  // GraphQL servers answer a query they cannot validate with a 200 or a 400; either way, the older schema is asked.
+  for (const status of [200, 400]) {
+    const asked: string[] = []
+    const settlements = await fetchSettlements('https://explorer.test', '0xBUYER', 1_000, 2_500, async (_input, init) => {
+      const { query } = JSON.parse(String(init?.body)) as { query: string }
+      asked.push(query.includes('settlementVolumes') ? 'volumes' : 'services')
+      if (query.includes('settlementVolumes')) return response({ errors: [{ message: 'Cannot query field "settlementVolumes" on type "Query".' }] }, status)
+      assert.match(query, /settlements: settlementServices\(where: \{ buyer: \$buyer, timestamp_gte: \$from, timestamp_lt: \$to, deltaAmountUsdc_gt: "0" \}/)
+      assert.match(query, /amountUsdc: deltaAmountUsdc/)
+      return response({ data: {
+        _meta: { status: { base: { id: 8453, block: { number: 5, timestamp: 3 } } } },
+        settlements: { items: [
+          { txHash: '0xaa', seller: '0xs1', channelId: '0xc1', amountUsdc: '60', timestamp: 10 },
+          { txHash: '0xaa', seller: '0xs1', channelId: '0xc1', amountUsdc: '40', timestamp: 10 }, // the same settlement's other service
+        ], pageInfo: { hasNextPage: false, endCursor: null } },
+      } })
+    })
+    assert.deepEqual(asked, ['volumes', 'services'], `HTTP ${status}`)
+    assert.deepEqual(settlements.settlements, [{ seller: '0xs1', channelId: '0xc1', txHash: '0xaa', time: 10_000, amountUsdc: 100 }])
+  }
+  // Any other error is the explorer's answer, not a reason to ask the older schema.
+  for (const [status, body, error] of [
+    [200, { errors: [{ message: 'timeout reading settlementVolumes' }] }, /timeout/],
+    [400, { errors: [{ message: 'Variable "$buyer" got invalid value' }] }, /HTTP 400/],
+    // A failed answer is never a list, even with one in it.
+    [400, { data: { settlements: { items: [], pageInfo: { hasNextPage: false } } }, errors: [{ message: 'rate limited' }] }, /HTTP 400/],
+    [500, { errors: [{ message: 'Cannot query field "settlementVolumes" on type "Query".' }] }, /HTTP 500/],
+  ] as const) {
+    const asked: string[] = []
+    await assert.rejects(fetchSettlements('https://explorer.test', '0xb', 0, 1, async (_input, init) => {
+      asked.push(String(init?.body).includes('settlementVolumes') ? 'volumes' : 'services')
+      return response(body, status)
+    }), error)
+    assert.deepEqual(asked, ['volumes'], `HTTP ${status}`)
+  }
 })
 
 test('a seller paid this month for an earlier month\'s purchases is listed with its settlement and no purchases', () => {

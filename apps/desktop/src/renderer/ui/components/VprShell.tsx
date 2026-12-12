@@ -10,7 +10,6 @@ import { shouldNotifyAppsOnboarding } from '../../modules/app/apps-onboarding';
 import { homeProgress } from '../../modules/app/home-progress';
 import { gatewayResource, privacyResource, usePrivacySwitch } from '../../modules/app/vpr-resources';
 import { useCachedResource } from '../../modules/app/cached-resource';
-import { useStudioPreview } from '../../modules/studio/preview';
 import { navigationTurns, openConversationWhereItBelongs, openStudioProject } from '../../modules/studio/open-project';
 import { studioProjectsResource } from '../../modules/studio/resources';
 import { navViews, type NavView } from './viewRegistry';
@@ -92,13 +91,6 @@ export function VprShell({ activeView, onSelectView, onNavigateBack, children }:
   const gatewayStatus = gateway.data?.status;
   const privateMode = usePrivateMode();
 
-  // Studio is a preview: listed only while it is on in Settings, and left when it is turned off.
-  const studioOn = useStudioPreview();
-  const sectionNavEntries = studioOn ? otherNavEntries : otherNavEntries.filter(({ view }) => view !== 'studio');
-  useEffect(() => {
-    if (studioOn === false && activeView === 'studio') onSelectView('home');
-  }, [studioOn, activeView, onSelectView]);
-
   // The gateway's model list follows the mode, wherever the user has gone by
   // the time a switch lands.
   const { switching: privacySwitching } = usePrivacySwitch();
@@ -155,11 +147,6 @@ export function VprShell({ activeView, onSelectView, onNavigateBack, children }:
   // A Studio project's chat opens in its project, with the storyboard beside it.
   const openConversation = useCallback((id: string) => {
     const current = navigation.turn();
-    if (studioOn !== true) {
-      void actions.openConversation(id);
-      onSelectView('chat');
-      return;
-    }
     void openConversationWhereItBelongs(id, {
       known: studioProjectsResource.getSnapshot().data,
       reload: () => studioProjectsResource.reload(),
@@ -168,7 +155,7 @@ export function VprShell({ activeView, onSelectView, onNavigateBack, children }:
       openProject: openStudioProject,
       selectView: onSelectView,
     });
-  }, [actions, navigation, onSelectView, studioOn]);
+  }, [actions, navigation, onSelectView]);
   const goHome = useCallback(() => onSelectView('home'), [onSelectView]);
   // A remote gateway pays from its own wallet: Add funds opens its console's
   // Wallet page, never this computer's checkout.
@@ -243,7 +230,7 @@ export function VprShell({ activeView, onSelectView, onNavigateBack, children }:
           </button>
         </div>
         <div className={styles.navGroup}>
-          {sectionNavEntries.map((entry) => (
+          {otherNavEntries.map((entry) => (
             <SidebarNavItem
               key={entry.view}
               entry={entry}

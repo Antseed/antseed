@@ -97,7 +97,8 @@ export class HttpMetadataResolver implements MetadataResolver {
       });
 
       if (!response.ok) {
-        this.markEndpointFailure(endpointKey);
+        // 429 is a short-lived throttle, not a dead endpoint: skip it this round without a failure backoff.
+        if (response.status !== 429) this.markEndpointFailure(endpointKey);
         debugWarn(`[MetadataResolver] Failed to resolve ${url}: HTTP ${response.status}`);
         return null;
       }

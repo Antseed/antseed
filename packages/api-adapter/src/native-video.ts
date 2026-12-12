@@ -85,10 +85,7 @@ export function nativeVideoDelivered(response: SerializedHttpResponse, requested
 
 export function requestService(request: SerializedHttpRequest): string | undefined {
   const route = nativeVideoRoute(request);
-  if (route?.action === 'retrieve') {
-    const header = Object.entries(request.headers).find(([key]) => key.toLowerCase() === 'x-antseed-service')?.[1];
-    return header?.trim() || undefined;
-  }
+  if (route?.action === 'retrieve') return retrieveService(request);
   const body = extractRequestBodyFields(request.headers, request.body);
   if (route) {
     return typeof body?.model === 'string' && body.model.length > 0 ? body.model : undefined;
@@ -96,6 +93,11 @@ export function requestService(request: SerializedHttpRequest): string | undefin
   const service = body?.service ?? body?.model;
   if (typeof service === 'string' && service.trim()) return service.trim();
   return undefined;
+}
+
+/** The service a native video retrieve names, in its `x-antseed-service` header (its body names only the job). */
+export function retrieveService(request: SerializedHttpRequest): string | undefined {
+  return headerValue(request.headers, 'x-antseed-service').trim() || undefined;
 }
 
 export interface NativeVideoFacts {
@@ -179,7 +181,17 @@ export function referenceVideoPriceProblem(
     return null;
   }
   if (!video?.referenceVideo) return null;
-  const attributes = nativeVideoAttributes(service, video, options);
+  return referenceVideoAttributesPriceProblem(nativeVideoAttributes(service, video, options), components);
+}
+
+/**
+ * `referenceVideoPriceProblem` for a create whose billed attributes (`nativeVideoAttributes`) the caller already has.
+ */
+export function referenceVideoAttributesPriceProblem(
+  attributes: Partial<Record<UnitBillingMatchKeyV1, string>>,
+  components: readonly Pick<UnitBillingComponentV1, 'match'>[] | undefined,
+): string | null {
+  if (attributes.reference_video !== 'true') return null;
   const priced = components?.some((component) => component.match?.reference_video === 'true'
     && componentMatchesAttributes(component, attributes));
   return priced ? null : 'This service does not take reference videos at these options';
@@ -204,7 +216,7 @@ export function nativeVideoFacts(request: SerializedHttpRequest, parsedBody?: Re
   if (route.action === 'retrieve') return { protocol: route.protocol, action: route.action };
   const body = parsedBody === undefined ? parseJsonObject(request.body) : parsedBody;
   if (!body) throw new Error('Video submission requires a JSON object');
-  const duration = route.protocol === 'fal-video' ? falDuration(body.duration) : veniceDuration(body.duration);
+  const duration = route.protocol === 'fal-video' ? videoDurationSeconds(body.duration) : veniceDuration(body.duration);
   if (duration === null) throw new Error('Video duration must be a positive integer');
   // Billing reads only these plain types and prices any other value as absent, which a looser upstream might not.
   for (const name of ['audio', 'generate_audio']) {
@@ -213,7 +225,7 @@ export function nativeVideoFacts(request: SerializedHttpRequest, parsedBody?: Re
   for (const name of ['resolution', 'aspect_ratio']) {
     if (body[name] !== undefined && body[name] !== null && typeof body[name] !== 'string') throw new Error(`Video "${name}" must be text`);
   }
-  const audio = route.protocol === 'fal-video' ? body.generate_audio ?? body.audio : body.audio;
+  const audio = route.protocol === 'fal-video' ? falVideoAudio(body) : body.audio;
   return {
     protocol: route.protocol, action: route.action,
     ...(duration === undefined ? {} : { duration }),
@@ -246,8 +258,17 @@ function veniceDuration(value: unknown): number | undefined | null {
   return positiveInteger(typeof value === 'string' ? value.replace(/s$/, '') : value);
 }
 
-/** fal models take seconds as a number, `"5"` or `"5s"`. */
-function falDuration(value: unknown): number | undefined | null {
+/** A fal-video create's audio choice as billing reads it: the first of `generate_audio` and `audio` that is set, when a boolean. */
+export function falVideoAudio(body: Record<string, unknown>): boolean | undefined {
+  const audio = body.generate_audio ?? body.audio;
+  return typeof audio === 'boolean' ? audio : undefined;
+}
+
+/**
+ * A fal-style create's `duration` in whole seconds: fal models take a number, `"5"` or `"5s"`.
+ * Undefined when absent, null when it is not a positive whole number. Billing prices this value.
+ */
+export function videoDurationSeconds(value: unknown): number | undefined | null {
   return positiveInteger(typeof value === 'string' ? value.trim().replace(/s$/, '') : value);
 }
 
@@ -291,6 +312,7 @@ export function audioSourceLengthProblem(audioUrl: unknown, duration: unknown): 
 function sourceLengthProblem(seconds: number | null, duration: unknown, notMeasurable: string): string | null {
   if (seconds === null) return notMeasurable;
   const expected = Math.max(seconds, 1);
+  // Looser than billing on purpose: these published helpers have always taken a decimal-form string such as "5.0".
   const declared = typeof duration === 'string' ? Number(duration.trim().replace(/s$/, '')) : duration;
   return declared === expected ? null : `duration must be the source length in whole seconds, rounded down: ${expected}`;
 }

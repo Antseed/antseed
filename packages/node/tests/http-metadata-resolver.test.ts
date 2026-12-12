@@ -146,6 +146,20 @@ describe('HttpMetadataResolver', () => {
 
     await expect(resolver.resolve({ host: '1.1.1.1', port: 6882 })).resolves.toBeNull();
   });
+  it('does not put a throttled (429) endpoint into failure cooldown', async () => {
+    const fetchMock = vi.fn()
+      .mockResolvedValueOnce(new Response('{"error":"too many requests"}', { status: 429, headers: { 'Retry-After': '30' } }))
+      .mockResolvedValueOnce(new Response(JSON.stringify(buildMetadata()), { status: 200 }));
+    vi.stubGlobal('fetch', fetchMock);
+
+    const resolver = new HttpMetadataResolver({ timeoutMs: 100, failureCooldownMs: 60_000 });
+    const peer = { host: '84.228.226.179', port: 6882 };
+
+    expect(await resolver.resolve(peer)).toBeNull();
+    expect(await resolver.resolve(peer)).not.toBeNull();
+    expect(fetchMock).toHaveBeenCalledTimes(2);
+  });
+
   it('caches failed endpoints for the configured cooldown', async () => {
     const fetchMock = vi.fn().mockRejectedValue(new Error('network down'));
     vi.stubGlobal('fetch', fetchMock);

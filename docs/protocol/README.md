@@ -73,6 +73,8 @@ cd my-router && npm install && npm run verify
 - [@antseed/provider-fal-video](https://npmjs.com/package/@antseed/provider-fal-video) — fal.ai video models provider
 - [@antseed/provider-fal-image](https://npmjs.com/package/@antseed/provider-fal-image) — fal.ai image models provider (OpenAI Images API)
 - [@antseed/provider-alibaba-video](https://npmjs.com/package/@antseed/provider-alibaba-video) — Alibaba Cloud Model Studio video provider (Wan, HappyHorse)
+- [@antseed/provider-runware-video](https://npmjs.com/package/@antseed/provider-runware-video) — Runware video provider (Seedance, Kling)
+- [@antseed/provider-runware-image](https://npmjs.com/package/@antseed/provider-runware-image) — Runware image provider (OpenAI Images API)
 - [@antseed/provider-irp-router](https://npmjs.com/package/@antseed/provider-irp-router) — `irp-suggest` routing provider for any IRP router
 - [@antseed/provider-free-model-router](https://npmjs.com/package/@antseed/provider-free-model-router) — `irp-suggest` routing provider that ranks free models
 - [@antseed/router-local](https://npmjs.com/package/@antseed/router-local) — Local router (Claude Code, Codex)

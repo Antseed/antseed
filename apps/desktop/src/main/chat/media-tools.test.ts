@@ -6,7 +6,6 @@ import path from 'node:path';
 import { WORKSPACE_APPS_DIR } from '../paths.js';
 import {
   BUNDLED_CHAT_SKILL_NAMES,
-  chatSkillNames,
   createChatImagePathTool,
   createChatVideoPathTool,
   createShowMediaTool,
@@ -111,9 +110,4 @@ test('the installed app ships every bundled chat skill', async () => {
   for (const name of BUNDLED_CHAT_SKILL_NAMES) {
     assert.match(config, new RegExp(`- from: \\.\\./\\.\\./skills/${name}\\n\\s+to: skills/${name}\\n`), `${name} is not in extraResources`);
   }
-});
-
-test('chats load the Studio skill only while Studio is on', () => {
-  assert.deepEqual(chatSkillNames(false), ['antseed-images', 'antseed-videos', 'antseed-decisions']);
-  assert.deepEqual(chatSkillNames(true), [...BUNDLED_CHAT_SKILL_NAMES]);
 });

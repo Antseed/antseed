@@ -6,7 +6,7 @@
   gap: 8px;
   height: 36px;
   padding: 0 6px 0 10px;
-  margin: 0 4px;
+  margin: 0 calc(var(--nav-action-reach, -4px) * -1);
   border: 1px solid var(--site-hairline);
   border-radius: 999px;
   background: var(--site-tile);
@@ -53,11 +53,11 @@
     justify-content: center;
   }
 
-  /* a 44px tap target around the 36px icon, inside the margin and gap beside it */
+  /* a 44px tall tap target around the 36px icon. Sideways it fills the margin beside it, which narrows with the nav's action gap */
   .trigger::after {
     content: '';
     position: absolute;
-    inset: -4px;
+    inset: -4px var(--nav-action-reach, -4px);
   }
 
   .triggerKbd {

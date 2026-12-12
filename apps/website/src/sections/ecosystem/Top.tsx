@@ -2,10 +2,12 @@ import type {JSX} from 'react';
 import {Button} from '../../components';
 import {FirstScreen} from '../../parts/FirstScreen';
 import {painting} from '../../lib/paintings';
+import {STATS_LINKS, useStatsLink} from '../../lib/statsFallback';
 import styles from './Ecosystem.module.css';
 
 /** The offer beside the painted village of projects round the anthill. */
 export default function Top(): JSX.Element {
+  const livePrices = useStatsLink(STATS_LINKS.livePrices);
   return (
     <FirstScreen
       cmp="ecosystem/top"
@@ -17,7 +19,7 @@ export default function Top(): JSX.Element {
       subGap={24}
       subWidth={440}
       actions={<>
-        <Button href="https://antseedstats.com/network" size="page">Explore live network →</Button>
+        <Button href={livePrices.href} size="page">Explore live network →</Button>
         <Button href="/docs/" variant="ghost" size="page">Build on Antseed</Button>
       </>}
       fillActions

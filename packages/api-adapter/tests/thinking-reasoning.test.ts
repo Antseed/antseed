@@ -1008,6 +1008,26 @@ describe('the same answer streamed and buffered', () => {
     expect(completed.response!.output).toEqual(buffered.output);
   });
 
+  it('for a Responses client of a Messages seller that sends an empty text block before thinking and real text', () => {
+    const message: Json = {
+      id: 'msg_empty_prefix',
+      type: 'message',
+      role: 'assistant',
+      model: 'example-model',
+      content: [
+        { type: 'text', text: '' },
+        { type: 'thinking', thinking: 'Leading thought.', signature: 'sig' },
+        { type: 'text', text: 'Real answer.' },
+      ],
+      stop_reason: 'end_turn',
+      usage: { input_tokens: 10, output_tokens: 20 },
+    };
+    const buffered = translateBody(MESSAGES, RESPONSES, message) as ResponsesReply;
+    expect(buffered.output.map((item: Json) => item.type)).toEqual(['reasoning', 'message']);
+    expect(buffered.output[0]!.content).toEqual([{ type: 'reasoning_text', text: 'Leading thought.' }]);
+    expect(buffered.output_text).toBe('Real answer.');
+  });
+
   it('for a Messages client of a chat seller that thinks, writes and calls a tool', () => {
     const reply: Json = {
       id: 'chatcmpl-1',

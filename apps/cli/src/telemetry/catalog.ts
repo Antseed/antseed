@@ -27,7 +27,11 @@ export const ROUTE_MODES = set('auto', 'pinned', 'router')
 export const SELLER_TIERS = set('free', 'paid', 'unknown')
 export const CONVERSATION_KEY_SOURCES = set('tool_session', 'prompt_cache_key', 'prompt_prefix', 'none')
 export const TURN_BUCKETS = set('1', '2_5', '6_20', '21_plus', 'unknown')
-export const SELLER_CHOICES = set('first_turn', 'kept_previous', 'switched', 'no_conversation', 'no_answer')
+const SELLER_CHOICE_VALUES = [
+  'first_turn', 'kept_previous', 'switched', 'unknown_previous', 'no_conversation', 'no_answer',
+] as const
+export type SellerChoice = (typeof SELLER_CHOICE_VALUES)[number]
+export const SELLER_CHOICES = set(...SELLER_CHOICE_VALUES)
 export const SWITCH_REASONS = set(
   'previous_failed', 'previous_cooling_down', 'previous_unhealthy', 'previous_unavailable', 'previous_excluded',
   'needs_funds', 'policy_route', 'pinned_elsewhere', 'router_choice', 'other',

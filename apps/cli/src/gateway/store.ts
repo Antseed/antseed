@@ -11,6 +11,7 @@ import {
   LIMIT_PERIODS,
   NO_BUDGET_LIMITS,
   fullLimits,
+  periodResetsAt,
   periodStart,
   type BudgetLimits,
   type BudgetPeriod,
@@ -19,6 +20,7 @@ import {
   type SpendLimits,
 } from './limits.js'
 import { splitPinnedModel } from './pinned-model.js'
+import { paidStatementSpendSql, statementRollupBackfillSql, statementServiceSql } from './statement-rollup-sql.js'
 import { MIGRATIONS } from './store-migrations.js'
 import { HOUR_MS as ROLLUP_HOUR_MS, USAGE_TOTALS, usageRollupLedgerBackfillSql, usageRollupRequestBackfillSql } from './usage-rollup-sql.js'
 import { parseServedSelection, type ServedSelection } from '../proxy/route-selection.js'
@@ -597,6 +599,32 @@ function median(values: number[]): number | null {
   return sorted[Math.floor((sorted.length - 1) / 2)]!
 }
 
+/** Whether `epochMs` is the first millisecond of a UTC month (the statement rollup's granularity). */
+function isMonthStart(epochMs: number): boolean {
+  return Number.isSafeInteger(epochMs) && periodStart('monthly', epochMs) === epochMs
+}
+
+/**
+ * Runs a rollup backfill one chunk at a time until `step` reports it done,
+ * yielding to the event loop between chunks like `pruneRequests`. Chunks are
+ * sized to take about `BACKFILL_CHUNK_MS` each unless `chunkSize` fixes them.
+ * Resolves true once done; false when `shouldStop` ended it early.
+ */
+async function runBackfillChunks(options: { chunkSize?: number; shouldStop?: () => boolean }, step: (size: number) => boolean): Promise<boolean> {
+  const fixed = options.chunkSize === undefined ? null : Math.max(1, options.chunkSize)
+  let chunkSize = fixed ?? BACKFILL_FIRST_CHUNK
+  for (;;) {
+    const startedAt = performance.now()
+    if (step(chunkSize)) return true
+    if (fixed === null) {
+      const took = Math.max(1, performance.now() - startedAt)
+      chunkSize = Math.min(BACKFILL_MAX_CHUNK, Math.max(BACKFILL_MIN_CHUNK, Math.round(chunkSize * Math.min(1.5, BACKFILL_CHUNK_MS / took))))
+    }
+    await new Promise<void>((resolve) => setImmediate(resolve))
+    if (options.shouldStop?.()) return false
+  }
+}
+
 /**
  * Durable state for the API-key gateway and its console: keys, request log,
  * the per-key ledger, and the organization around them (workspaces, members,
@@ -612,8 +640,10 @@ export class GatewayStore {
   private _auditObserver: ((record: AuditRecord) => void) | null = null
   /** Once true, stays true: every row recorded before the rollup existed has been rolled up. */
   private _rollupReady = false
-  /** Tests compare the rollup with the log: true reads usage from the log and the ledger, as before the rollup. */
-  private _usageFromLog = false
+  /** Tests compare the rollups with the log: true reads usage and statements from the log and the ledger, as before the rollups. */
+  private _skipRollups = false
+  /** Once true, stays true: every ledger row recorded before the statement rollup existed has been rolled up. */
+  private _statementRollupReady = false
   /** Hours before this hold no rollup row that is all zeros (swept by `runMaintenance`). */
   private _zeroRowsSweptBefore = 0
 
@@ -1338,35 +1368,31 @@ export class GatewayStore {
   }
 
   private _readsRollup(): boolean {
-    return !this._usageFromLog && this.usageRollupReady()
+    return !this._skipRollups && this.usageRollupReady()
   }
 
-  /** @internal Runs `read` with usage read from the request log and the ledger (tests compare it with the rollup). */
-  usageFromLog<T>(read: () => T): T {
-    this._usageFromLog = true
+  /** @internal Runs `read` with usage and statements read from the request log and the ledger (tests compare them with the rollups). */
+  withoutRollups<T>(read: () => T): T {
+    this._skipRollups = true
     try {
       return read()
     } finally {
-      this._usageFromLog = false
+      this._skipRollups = false
     }
   }
 
   /**
    * Rolls up the rows recorded before the rollup existed (its triggers keep
-   * every later one), one chunk per transaction, yielding to the event loop
-   * between chunks like `pruneRequests`. Chunks are sized to take about
-   * `BACKFILL_CHUNK_MS` each unless `chunkSize` fixes them. Each chunk moves
+   * every later one), one chunk per transaction (`runBackfillChunks`). Each chunk moves
    * the backfill's cursor in the same transaction, so a row is never counted
    * twice, also across restarts and several processes. Resolves true once
    * done; false when `shouldStop` ended it early (the next run resumes there).
    */
   async backfillUsageRollup(options: { chunkSize?: number; shouldStop?: () => boolean } = {}): Promise<boolean> {
-    const fixed = options.chunkSize === undefined ? null : Math.max(1, options.chunkSize)
-    let chunkSize = fixed ?? BACKFILL_FIRST_CHUNK
     const rollRequests = this._stmt(usageRollupRequestBackfillSql())
     const rollLedger = this._stmt(usageRollupLedgerBackfillSql())
     const chunkEnd = this._stmt('SELECT started_at FROM gateway_requests WHERE started_at >= ? AND started_at < ? ORDER BY started_at LIMIT 1 OFFSET ?').pluck()
-    const step = this._db.transaction((): boolean => {
+    const step = this._db.transaction((chunkSize: number): boolean => {
       const state = this._rollupState()
       if (state.ledger_cursor < state.ledger_from) {
         const end = Math.min(state.ledger_cursor + chunkSize, state.ledger_from)
@@ -1384,19 +1410,49 @@ export class GatewayStore {
       }
       return true
     })
-    for (;;) {
-      const startedAt = performance.now()
-      if (step.immediate()) {
-        this._rollupReady = true
-        return true
-      }
-      if (fixed === null) {
-        const took = Math.max(1, performance.now() - startedAt)
-        chunkSize = Math.min(BACKFILL_MAX_CHUNK, Math.max(BACKFILL_MIN_CHUNK, Math.round(chunkSize * Math.min(1.5, BACKFILL_CHUNK_MS / took))))
-      }
-      await new Promise<void>((resolve) => setImmediate(resolve))
-      if (options.shouldStop?.()) return false
-    }
+    const done = await runBackfillChunks(options, (chunkSize) => step.immediate(chunkSize))
+    if (done) this._rollupReady = true
+    return done
+  }
+
+  // ── Statement rollup ────────────────────────────────────────────────────
+
+  /** Whether statement reads come from the monthly rollup: once every ledger row recorded before it existed is in it. */
+  statementRollupReady(): boolean {
+    if (this._statementRollupReady) return true
+    const state = this._statementRollupState()
+    this._statementRollupReady = state.ledger_cursor >= state.ledger_from
+    return this._statementRollupReady
+  }
+
+  private _statementRollupState(): { ledger_from: number; ledger_cursor: number } {
+    return this._stmt('SELECT ledger_from, ledger_cursor FROM statement_rollup_state WHERE id = 1').get() as ReturnType<GatewayStore['_statementRollupState']>
+  }
+
+  private _readsStatementRollup(): boolean {
+    return !this._skipRollups && this.statementRollupReady()
+  }
+
+  /**
+   * Rolls up the ledger rows recorded before the statement rollup existed (its
+   * triggers keep every later one), like `backfillUsageRollup`: one chunk per
+   * transaction with the cursor moved in it (`runBackfillChunks`). Resolves
+   * true once done; false when `shouldStop` ended it early (the next run
+   * resumes there).
+   */
+  async backfillStatementRollup(options: { chunkSize?: number; shouldStop?: () => boolean } = {}): Promise<boolean> {
+    const roll = this._stmt(statementRollupBackfillSql())
+    const step = this._db.transaction((chunkSize: number): boolean => {
+      const state = this._statementRollupState()
+      if (state.ledger_cursor >= state.ledger_from) return true
+      const end = Math.min(state.ledger_cursor + chunkSize, state.ledger_from)
+      roll.run(state.ledger_cursor, end)
+      this._stmt('UPDATE statement_rollup_state SET ledger_cursor = ? WHERE id = 1').run(end)
+      return false
+    })
+    const done = await runBackfillChunks(options, (chunkSize) => step.immediate(chunkSize))
+    if (done) this._statementRollupReady = true
+    return done
   }
 
   /**
@@ -2480,33 +2536,49 @@ export class GatewayStore {
    * A workspace's paid spend in [from, to), per seller (the router, for a
    * routing fee), model and kind: the model the seller served, or for a
    * routing fee the routing service asked for. Requests are counted once however many
-   * charges they carried.
+   * charges they carried. A UTC month reads the monthly rollup once it is
+   * complete; other bounds read the ledger.
    */
   statementLines(workspaceId: string, from: number, to: number): StatementLineRow[] {
-    return (this._stmt(`
-      SELECT seller_peer_id, CASE WHEN routing_fee = 1 THEN model ELSE COALESCE(served_model, model) END AS service, routing_fee, COUNT(DISTINCT COALESCE(request_tag, external_ref)) AS requests,
-        SUM(input_tokens) AS input_tokens, SUM(cached_input_tokens) AS cached_input_tokens, SUM(output_tokens) AS output_tokens,
-        -SUM(amount_usdc) AS spent
-      FROM ledger_entries
-      WHERE kind = 'spend' AND workspace_id = ? AND created_at >= ? AND created_at < ? AND amount_usdc < 0
-      GROUP BY seller_peer_id, service, routing_fee
-    `).all(workspaceId, from, to) as Array<Record<string, unknown>>).map((row) => ({
-      sellerPeerId: row['seller_peer_id'] as string | null,
-      model: row['service'] as string | null,
-      routingFee: row['routing_fee'] === 1,
-      requests: row['requests'] as number,
-      inputTokens: row['input_tokens'] as number,
-      cachedInputTokens: row['cached_input_tokens'] as number,
-      outputTokens: row['output_tokens'] as number,
-      spentUsdc: row['spent'] as number,
+    const rows = (this._readsStatementRollup() && isMonthStart(from) && periodResetsAt('monthly', from) === to
+      ? this._stmt(`
+        SELECT NULLIF(seller_peer_id, '') AS seller_peer_id, NULLIF(service, '') AS service, routing_fee, SUM(requests) AS requests,
+          SUM(input_tokens) AS input_tokens, SUM(cached_input_tokens) AS cached_input_tokens, SUM(output_tokens) AS output_tokens,
+          SUM(spent_usdc) AS spent
+        FROM statement_monthly
+        WHERE workspace_id = ? AND month_start = ?
+        GROUP BY seller_peer_id, service, routing_fee
+        HAVING SUM(spent_usdc) > 0
+      `).all(workspaceId, from)
+      : this._stmt(`
+        SELECT l.seller_peer_id, ${statementServiceSql('l')} AS service, l.routing_fee, COUNT(DISTINCT COALESCE(l.request_tag, l.external_ref)) AS requests,
+          SUM(l.input_tokens) AS input_tokens, SUM(l.cached_input_tokens) AS cached_input_tokens, SUM(l.output_tokens) AS output_tokens,
+          -SUM(l.amount_usdc) AS spent
+        FROM ledger_entries l
+        WHERE ${paidStatementSpendSql('l')} AND l.workspace_id = ? AND l.created_at >= ? AND l.created_at < ?
+        GROUP BY l.seller_peer_id, service, l.routing_fee
+      `).all(workspaceId, from, to)) as StatementLineSqlRow[]
+    return rows.map((row) => ({
+      sellerPeerId: row.seller_peer_id,
+      model: row.service,
+      routingFee: row.routing_fee === 1,
+      requests: row.requests,
+      inputTokens: row.input_tokens,
+      cachedInputTokens: row.cached_input_tokens,
+      outputTokens: row.output_tokens,
+      spentUsdc: row.spent,
     }))
   }
 
-  /** Other workspaces that paid from `buyerIdentity`'s wallet in [from, to) (it can be shared). */
-  workspacesSpendingFrom(buyerIdentity: string, from: number, to: number): string[] {
-    return this._stmt(`SELECT DISTINCT workspace_id FROM ledger_entries
-      WHERE kind = 'spend' AND buyer_identity = ? AND created_at >= ? AND created_at < ? AND amount_usdc < 0 AND workspace_id IS NOT NULL`)
-      .pluck().all(buyerIdentity, from, to) as string[]
+  /** Workspaces that paid from `buyerIdentity`'s wallet (it can be shared) before `before`, a UTC month start. */
+  workspacesSpendingFrom(buyerIdentity: string, before: number): string[] {
+    if (this._readsStatementRollup() && isMonthStart(before)) {
+      return this._stmt(`SELECT DISTINCT workspace_id FROM statement_monthly
+        WHERE buyer_identity = ? AND month_start < ? AND spent_usdc > 0 AND workspace_id <> ''`).pluck().all(buyerIdentity, before) as string[]
+    }
+    return this._stmt(`SELECT DISTINCT l.workspace_id FROM ledger_entries l
+      WHERE ${paidStatementSpendSql('l')} AND l.buyer_identity = ? AND l.created_at < ? AND l.workspace_id IS NOT NULL`)
+      .pluck().all(buyerIdentity, before) as string[]
   }
 
   /** When the workspace first paid for anything; null when it never has. */
@@ -3014,6 +3086,18 @@ export interface BillingProfileRecord {
   /** Anything else the buyer wants on its statements (a PO number, cost centre, contact). */
   notes: string | null
   updatedAt: number
+}
+
+/** A statement line as both its queries return it (the monthly rollup's and the ledger's). */
+interface StatementLineSqlRow {
+  seller_peer_id: string | null
+  service: string | null
+  routing_fee: number
+  requests: number
+  input_tokens: number
+  cached_input_tokens: number
+  output_tokens: number
+  spent: number
 }
 
 interface BillingProfileRow {

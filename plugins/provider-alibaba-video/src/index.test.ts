@@ -48,6 +48,11 @@ describe('alibabaRequestProblem', () => {
     expect(alibabaRequestProblem({ prompt: 'x' })).toContain('duration is required');
     expect(alibabaRequestProblem({ prompt: 'x', duration: null })).toContain('duration is required');
     expect(alibabaRequestProblem({ prompt: 'x', duration: 5 })).toBeNull();
+    expect(alibabaRequestProblem({ prompt: 'x', duration: '5s' })).toBeNull();
+  });
+
+  it.each(['5.0', 5.5, 'five', 0])('refuses a duration of %s it would otherwise leave out of the task', (duration) => {
+    expect(alibabaRequestProblem({ prompt: 'x', duration })).toBe('duration must be a whole number of seconds');
   });
 
   it.each(['video_url', 'audio_url', 'reference_video_urls'])('refuses %s', (field) => {
