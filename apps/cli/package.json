@@ -1,10 +1,10 @@
 {
   "name": "@antseed/cli",
-  "version": "0.1.278",
+  "version": "0.1.280",
   "description": "Antseed Network CLI and Web Dashboard",
   "type": "module",
   "antseedVerifier": {
-    "compat": 5
+    "compat": 6
   },
   "files": [
     "dist"

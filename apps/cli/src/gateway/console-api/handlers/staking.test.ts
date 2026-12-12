@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict'
-import { mkdtempSync, rmSync } from 'node:fs'
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { test } from 'node:test'
@@ -41,6 +41,7 @@ function fixture(options: { address?: string | null } = {}) {
   return {
     router,
     audits,
+    dataDir,
     created,
     advance: (ms: number) => { now += ms },
     cleanup: () => rmSync(dataDir, { recursive: true, force: true }),
@@ -115,6 +116,21 @@ test('staking passes dashboard errors through and audits only started actions', 
     assert.equal(wrongChain.status, 400)
     assert.match(wrongChain.body.error, /Switch your wallet/)
     assert.deepEqual(f.audits, [])
+  } finally {
+    f.cleanup()
+  }
+})
+
+test('staking audits the colony-pool actions', async () => {
+  const f = fixture()
+  try {
+    // A pool this member linked from the dashboard earlier, in the session's state file.
+    const linked = `0x${'0c'.repeat(20)}`
+    mkdirSync(join(f.dataDir, 'ants-activity'), { recursive: true })
+    writeFileSync(join(f.dataDir, 'ants-activity', '31337-console-m_owner-ws_team-colony-pools.json'), JSON.stringify([linked]))
+    const forgot = await call(f.router, 'POST', '/workspaces/ws_team/ants/colony-pools/forget', owner, { pool: linked }) as { status: number }
+    assert.equal(forgot.status, 200)
+    assert.deepEqual(f.audits.map((entry) => entry.action), ['staking.colony-pools.forget'])
   } finally {
     f.cleanup()
   }

@@ -1,7 +1,7 @@
 import { QueryClient } from '@tanstack/query-core'
 import { buildNetworkServiceOffers, effectiveModelReputationScore, hasLiveDiffVerdict, isModelRouteEligible, isRequestFreeByPrice, normalizedModelReputationScore, type AntseedNode, type RouterModelEntry, type ModelRoutingPreferences, type PeerInfo, type RouteCandidate, type RouteRecommendation, type SerializedHttpRequest } from '@antseed/node'
 import { detectRequestServiceApiProtocol } from './service-api-adapter.js'
-import { findExactAdvertisedServiceOffer, findMissingRouteParameters, getExplicitProviderOverride, narrowOfferToFreeProtocols, resolvePeerRoutePlan } from './routing.js'
+import { NATIVE_PROTOCOL_ONLY_HEADER, findExactAdvertisedServiceOffer, findMissingRouteParameters, getExplicitProviderOverride, narrowOfferToFreeProtocols, resolvePeerRoutePlan } from './routing.js'
 import { overrideRoutedModelInBody, withProviderHeader } from './request-utils.js'
 import type { RoutingSelection, RoutingServiceTarget } from '@antseed/node'
 import { candidatePricing, InvalidRouterOptionsError, RouterCannotRankError, routerModelResolver, routingClientAdapter, routingProtocolOfTarget, validateRouterOptions, type ModelRoutingClientApi } from '@antseed/router-core'
@@ -160,6 +160,8 @@ export function resolveRouterRecommendations(routes: readonly RouteRecommendatio
 /**
  * Turn one recommendation into an ordinary inference request: set the model, and pin
  * the seller/provider when the router chose them. The normal dispatch path does the rest.
+ * The native-only header is dropped: it is honoured only for a seller the caller pinned,
+ * never for one a routing service picked.
  */
 export function requestForRecommendation(request: SerializedHttpRequest, route: RouteRecommendation, requestId: string): SerializedHttpRequest {
   const rewritten = overrideRoutedModelInBody(request.body, request.headers, route.serviceId)
@@ -167,6 +169,7 @@ export function requestForRecommendation(request: SerializedHttpRequest, route: 
   const headers = { ...rewritten.headers }
   delete headers['x-antseed-pin-peer']
   delete headers['x-antseed-prefer-peer']
+  delete headers[NATIVE_PROTOCOL_ONLY_HEADER]
   if (route.peerId) headers['x-antseed-pin-peer'] = route.peerId
   // Keep the caller's provider restriction unless the router named an exact provider.
   if (route.provider) headers['x-antseed-provider'] = route.provider

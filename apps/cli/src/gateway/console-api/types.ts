@@ -876,9 +876,11 @@ export interface ServicePerformanceView {
 }
 
 /**
- * An on-chain auditor verdict on one seller's offer of one model: 'same' (serves the genuine
- * model) or 'diff' (very likely a different one; routing keeps 10% of its reputation), with the
- * explorer page of its audit history (null without an explorer or agent id).
+ * An on-chain auditor verdict on one seller's offer of one model: 'same' (the auditor's verdict
+ * that the seller serves the model; the audit says which checks ran and what they found) or 'diff'
+ * (a verifier check failed: a different model, input or output tokens billed above what the model
+ * counts, or cache reporting no cache can produce; the audit says which; routing keeps 10% of its
+ * reputation), with the explorer page of its audit history (null without an explorer or agent id).
  */
 export interface ModelCheckView {
   verdict: 'diff' | 'same'
@@ -936,8 +938,10 @@ export interface Peer {
   /** How the buyer built `trustScore`, part by part; absent when it has no breakdown. */
   trustBreakdown?: TrustBreakdownView
   /**
-   * Services with a live DIFF verdict on AntseedVerificationResults (lowercase names): auditors found
-   * they very likely serve a different model. Their routing reputation keeps 10%.
+   * Services with a live DIFF verdict on AntseedVerificationResults (lowercase names): a verifier check
+   * failed for them, because they very likely serve a different model, bill more input or output tokens
+   * than the model counts, or report cache use no cache can produce (the audit says which). Their
+   * routing reputation keeps 10%.
    */
   diffServices?: string[]
   /** Services with a live SAME verdict (lowercase names): auditors found they serve the genuine model. */
@@ -1129,9 +1133,12 @@ export interface RoutePreview {
     outputUsdPerMillion: number | null
     /** Cache reads; a seller charging only for these is not free. Null when the seller doesn't price them. */
     cachedInputUsdPerMillion: number | null
-    /** Trust for this model, as routing judges it: cut to 10% by a live DIFF model check. */
+    /** Trust for this model, as routing judges it: cut to 10% by a live DIFF verifier check. */
     trustScore: number | null
-    /** The seller's trust before that cut; present only when one applies. */
+    /**
+     * The seller's trust before that cut; present only when one applies. A DIFF is any failed verifier
+     * check: a different model, token inflation, or impossible cache reporting.
+     */
     trustScoreBeforeCut?: number
     /** Eligible sellers: the numbers automatic routing ranks them by. Null when ineligible. */
     selection: RouteSelection | null
@@ -1361,6 +1368,7 @@ export interface TelemetrySettings {
 // GET /seller/status            → SellerStatus  ({ available: false } when no seller is found)
 // GET /seller/events?limit=     → { events: SellerEventView[] }  (newest first, limit ≤ 500)
 // GET /seller/usage?days=       → SellerUsage   (UTC days, days ≤ 30)
+// GET /seller/workers           → SellerWorkers ({ available: false } when the seller runs no colony pool)
 
 export interface SellerModelHealth {
   provider: string
@@ -1464,6 +1472,40 @@ export interface SellerUsageDay {
   sessions: number
   revenueUsd: number
 }
+
+/** A worker (e.g. a Mac running Antseed Colony) serving this seller's colony pool, from the pool's ledger. */
+export interface SellerWorker {
+  address: string
+  /** The app and name it announced, e.g. `antseed-mac/0.1.0 (Studio)`. */
+  agent: string | null
+  connected: boolean
+  lastSeenAt: number | null
+  onlineHoursWeek: number
+  requestsWeek: number
+  outputTokensWeek: number
+  /** Average decode speed over the last 7 days; null until measured. */
+  tokensPerSecond: number | null
+  /** The worker's share after the protocol fee and the pool's cut; the pool contract pays it at settlement. */
+  earnedWeekUsdc: number
+  earnedTotalUsdc: number
+  /**
+   * Standing by the pool's routing score among its connected workers, across every model (1 = highest);
+   * null while offline, benched or excluded. Not one model's routing order: the pool ranks each model's
+   * buyers among the workers verified for that model.
+   */
+  rank: number | null
+  /** Share of buyer requests it answered, over 24 hours and 7 days; null without requests. */
+  successRateDay: number | null
+  successRateWeek: number | null
+  /** Median time to first byte over 7 days, ms. */
+  firstByteMsMedian: number | null
+  /** Not routed before this time (ms) after failing to answer; null when not benched. */
+  benchedUntil: number | null
+  /** The operator's weight (COLONY_POOL_WORKER_PRIORITY); 0 means the pool never routes to it. */
+  priority: number
+}
+
+export type SellerWorkers = { available: false } | { available: true; workers: SellerWorker[] }
 
 export interface SellerUsage {
   days: SellerUsageDay[]

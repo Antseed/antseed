@@ -2,8 +2,11 @@ import type { KbfReferenceV1 } from '@antseed/fingerprints'
 import type { ResolvedThinking, TestThinking } from './audit-thinking.js'
 import type { CountedTestId } from './audit-test-counts.js'
 import type { AuditTaskLimiter } from './audit-concurrency.js'
+import type { BillingCallPrices } from './methods/billing/billing-judge.js'
+import type { BillingScreen, BillingSummary, BillingV1 } from './methods/billing/billing.js'
 import type { FlipsScreen, FlipsSummary, FlipsV1 } from './methods/flips/flips.js'
 import type { FlipsRule } from './methods/flips/flips-score.js'
+import type { InputOverheadScreen, InputOverheadSummary, InputOverheadV1 } from './methods/input-overhead/input-overhead.js'
 import type { OutputCapScreen, OutputCapSummary, OutputCapV1 } from './methods/output-cap/output-cap.js'
 import type { OutputEchoScreen, OutputEchoSummary, OutputEchoV1 } from './methods/output-echo/output-echo.js'
 import type { SellerClock } from './methods/shared/seller-clock.js'
@@ -12,6 +15,7 @@ import type { TokenizerPrecheckScreen, TokenizerPrecheckSummary, TokenizerPreche
 import type { ReferenceRequestLimiter } from './model-reference.js'
 import type { PaidRequest, ProxyAuditEvidenceExchangeV1 } from './proxy-evidence.js'
 import type { ReferenceOracle } from './reference-oracle.js'
+import type { RequestSpendReader } from './spend-reader.js'
 
 /**
  * What a test of a seller's audit is, for its own description (`methods/<test>/method.ts`), the list of the
@@ -30,7 +34,7 @@ import type { ReferenceOracle } from './reference-oracle.js'
  * The checks of a seller audit that can end in DIFF, by the name a DIFF is attributed to. A DIFF is recorded on chain
  * only when a second auditor's check of the same name flags the seller too, on its own fresh material (`same-check.ts`).
  */
-export type AuditCheckId = 'tokens' | 'output-cap' | 'output-echo' | 'output-offset' | 'flips' | 'kbf'
+export type AuditCheckId = CountedTestId | 'kbf'
 
 /** What a check judges: which model answers, or how the seller bills. */
 export type CheckSubject = 'model' | 'billing'
@@ -64,6 +68,16 @@ export interface CheckRecords {
   outputEcho: OutputEchoV1
   /** The randomness check (FLIPS, `flips.ts`) that ran after the echo check; absent when none ran. */
   flips: FlipsV1
+  /**
+   * The input overhead check (`input-overhead.ts`), run right after the tokenizer pre-check; absent when none ran. On
+   * `inflated` the verdict is DIFF, and the questions and the later tests still run.
+   */
+  inputOverhead: InputOverheadV1
+  /**
+   * The billing check (`billing.ts`), run after the questions; absent when none ran. On a `flag` the verdict is DIFF;
+   * its cache recognition is report and routing evidence only.
+   */
+  billing: BillingV1
 }
 export type CheckSlot = keyof CheckRecords
 
@@ -86,6 +100,10 @@ export interface CheckSummaries {
   outputEcho: OutputEchoSummary
   /** The randomness check (FLIPS) this audit ran last before its verdict; absent when none ran. */
   flips: FlipsSummary
+  /** The input overhead check this audit ran after its pre-check; absent when none ran. On `inflated` the status is DIFF, with its numbers. */
+  inputOverhead: InputOverheadSummary
+  /** The billing check this audit ran after its questions; absent when none ran. On a `flag` the status is DIFF, with its findings. */
+  billing: BillingSummary
 }
 
 /**
@@ -112,6 +130,17 @@ export interface CheckScreens {
   outputEcho: Pick<OutputEchoScreen<KbfReferenceV1>, 'ready' | 'check'>
   /** The randomness check of this model's sellers (`flips.ts`); absent when it does not run. */
   flips: Pick<FlipsScreen<KbfReferenceV1>, 'check'> & Partial<Pick<FlipsScreen<KbfReferenceV1>, 'probing' | 'probeSettings' | 'warm' | 'ruleId' | 'referenceDecision'>>
+  /**
+   * When set, each first audit runs the input overhead check after its pre-check (`input-overhead.ts`): a seller that
+   * bills more input than the model counts, within the rule's line on no ask and over it on at least one, and held
+   * against the model's other sellers, is DIFF.
+   */
+  inputOverhead: Pick<InputOverheadScreen<KbfReferenceV1>, 'ready' | 'check'>
+  /**
+   * When set, each first audit runs the billing check after its questions (`billing.ts`): a seller that bills an agent
+   * conversation beyond what was sent and delivered, or reports impossible cache usage, is DIFF.
+   */
+  billing: Pick<BillingScreen<KbfReferenceV1>, 'ready' | 'check'>
 }
 
 /** A summary whose every member may be missing, and whose texts may be any text. */
@@ -209,6 +238,8 @@ export interface StoredRequest {
 export interface StoredAuditContext {
   /** The seller the evidence is about (`target.peerId`). */
   auditedPeerId: string
+  /** The service the seller was audited as (`target.service`). */
+  auditedService: string
   /** The other records of the same evidence file: the echo check reads the pre-check's outcome. */
   records: StoredCheckRecords
   /** Who reads the record: submit its own audit, or a confirmer the first auditor's (the texts say whose). */
@@ -310,7 +341,7 @@ export interface RecordCheckBody<Slot extends CheckSlot = CheckSlot> {
    * the value the compat number stands for: a run with the switch set away from it judges by other rules
    * (`verifierRuleOverrides`).
    */
-  toggle: { key: 'tokenizerPrecheck' | 'outputChecks' | 'flips'; pinned: boolean }
+  toggle: { key: 'tokenizerPrecheck' | 'outputChecks' | 'flips' | 'billing'; pinned: boolean }
   /**
    * The test's block of the rules fingerprint, held there under its slot's name: its rule, its limits and what its
    * judge gives for fixed sample inputs, which live with the test. Every test has one, so a rule of any test in the
@@ -381,11 +412,14 @@ export interface MethodEnv {
   model: string
   /**
    * The crowd: the model's sellers the buyer would audit in this run, whether or not the run audits them. One entry
-   * per peer. Listed when a test asks for it.
+   * per peer, with the APIs it advertises for the service when it announces any. Listed when a test asks for it.
    */
-  readonly sellers: ReadonlyArray<{ peerId: string; service: string }>
+  readonly sellers: ReadonlyArray<{ peerId: string; service: string; protocols?: readonly string[] }>
   /** How a request reaches a seller with its signed bytes captured (`sendSignedRequest`); the limiter is the questions'. */
-  seller: Required<Pick<SignedSellerRequestInput, 'proxyBaseUrl' | 'responseAuthReader' | 'limiter' | 'requestTimeoutMs'>>
+  seller: Required<Pick<SignedSellerRequestInput, 'proxyBaseUrl' | 'responseAuthReader' | 'limiter' | 'requestTimeoutMs'>> & {
+    /** The buyer's spend feed, read-only, when it can be opened: what the billing check compares payments with. */
+    spendReader?: RequestSpendReader | null
+  }
   /** The audited model itself, asked by the auditor. */
   reference: ReferenceOracle
   limiters: {
@@ -414,7 +448,15 @@ export type OwnScreenFor<Slot extends CheckSlot> = (env: MethodEnv) => OwnScreen
 /** What a test is told about one seller's audit before the seller is asked anything. */
 export interface SellerAuditStart {
   /** The audited seller, with every name its model is sold under. */
-  seller: { peerId: string; service: string; serviceAliases: readonly string[] }
+  seller: {
+    peerId: string
+    service: string
+    serviceAliases: readonly string[]
+    /** The APIs the seller advertises for the service; absent when unknown. */
+    protocols?: readonly string[]
+    /** The seller's advertised prices for the service; absent when unknown. */
+    pricing?: BillingCallPrices | null
+  }
   /** The audit's question set: a test asks its reference on the route this set was enrolled on. */
   bank: KbfReferenceV1
   /** The tests this audit repeats for another auditor's waiting DIFF; empty on a first look. */
@@ -466,6 +508,11 @@ export interface MethodScreen<Slot extends CheckSlot> {
   check(audit: SellerAudit): Promise<CheckRecords[Slot] | null>
   /** A checkpoint written for this record alone may fail without failing the audit: the record is a diagnostic. */
   bestEffortCheckpoint?: true
+  /**
+   * Asked even after the audit's time ran out: its record then says the audit stopped it, so a test cut short by the
+   * auditor's limit is seen in the evidence rather than read as one the run did not have.
+   */
+  recordWhenStopped?: true
 }
 
 /**

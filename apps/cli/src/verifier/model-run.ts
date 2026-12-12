@@ -46,6 +46,9 @@ import { AuditNotStarted, type MethodScreen, type SellerAudit, type SellerAuditS
 import { asSuppression, needsSellerDiscovery, referenceDiscoveryStrategy, requestApiOf, requestCarries, resolveThinking, type ThinkingSetting } from './audit-thinking.js'
 import { settleAuditVerdict } from './close-call.js'
 import { parsePersistedPeers } from '../proxy/buyer-proxy.js'
+import { findAdvertisedServiceProtocols, resolvePeerRoutePlan } from '../proxy/routing.js'
+import type { ServiceApiProtocol } from '../proxy/service-api-adapter.js'
+import { BILLING_NATIVE_PROTOCOLS, chooseBillingVariant, type BillingProbeVariant } from './methods/billing/billing-prompts.js'
 import { auditPriceRejection, type AuditPriceCap } from './audit-price.js'
 import { kbfAuditBatches } from './kbf-batching.js'
 import {
@@ -130,6 +133,9 @@ function exportedResponseAuthRecord(record: StoredResponseAuth): Omit<StoredResp
  * The idle clock runs only while a batch request is out to the seller. Time the auditor spends on its
  * own work between batches (writing the checkpoint, waiting for a slot in the run's shared batch
  * limiter) is not the seller's silence and does not count against it.
+ *
+ * The total clock runs from the first request on, except while the auditor waits on purpose (`offClock`, the
+ * billing check's pauses between calls) with no request out: a seller is never cut off for the auditor's own pauses.
  */
 class LazyAuditDeadline {
   readonly controller = new AbortController()
@@ -139,21 +145,25 @@ class LazyAuditDeadline {
   private inFlight = 0
   private idleLeftMs: number
   private idleRunningSince = 0
-  private maxStartedAt = 0
+  /** The total time left as of `maxRunningSince`, or as of now while the total clock is stopped. */
+  private maxLeftMs: number
+  private maxRunningSince: number | null = null
+  private maxStarted = false
+  private maxPauses = 0
+  private closed = false
 
   constructor(readonly idleMs: number, readonly maxMs: number) {
     this.idleLeftMs = idleMs
+    this.maxLeftMs = maxMs
   }
 
   /** A batch request goes out to the seller: the idle clock runs while any request is out. */
   start(): AbortSignal {
-    if (this.controller.signal.aborted) return this.controller.signal
-    if (!this.maxTimer) {
-      this.maxStartedAt = Date.now()
-      this.maxTimer = setTimeout(() => this.abort('max'), this.maxMs)
-    }
+    if (this.closed || this.controller.signal.aborted) return this.controller.signal
+    this.maxStarted = true
     this.inFlight += 1
     if (this.inFlight === 1) this.runIdle(this.idleLeftMs)
+    this.syncMaxTimer()
     return this.controller.signal
   }
 
@@ -171,6 +181,19 @@ class LazyAuditDeadline {
       clearTimeout(this.idleTimer)
       this.idleTimer = null
     }
+    this.syncMaxTimer()
+  }
+
+  /** Runs `fn`, a wait the auditor makes on purpose, with the total clock stopped while no request is out. */
+  async offClock<T>(fn: () => Promise<T>): Promise<T> {
+    this.maxPauses += 1
+    this.syncMaxTimer()
+    try {
+      return await fn()
+    } finally {
+      this.maxPauses = Math.max(0, this.maxPauses - 1)
+      this.syncMaxTimer()
+    }
   }
 
   /**
@@ -178,7 +201,7 @@ class LazyAuditDeadline {
    * `reserveMs` of the audit's total time is left, so that the questions keep it.
    */
   spare(reserveMs: number): AbortSignal {
-    const left = this.maxTimer ? this.maxMs - (Date.now() - this.maxStartedAt) : this.maxMs
+    const left = this.maxRunningSince === null ? this.maxLeftMs : this.maxLeftMs - (Date.now() - this.maxRunningSince)
     return AbortSignal.any([this.controller.signal, AbortSignal.timeout(Math.max(0, left - reserveMs))])
   }
 
@@ -189,12 +212,41 @@ class LazyAuditDeadline {
       : `${AUDIT_IDLE_TEXT} ${this.idleMs}ms`
   }
 
+  /** Ends the clock for good: no timer is armed after it. */
   close(): void {
+    this.closed = true
     if (this.idleTimer) clearTimeout(this.idleTimer)
     if (this.maxTimer) clearTimeout(this.maxTimer)
+    this.idleTimer = null
+    this.maxTimer = null
+  }
+
+  /**
+   * Runs the total clock once the first request went out, while a request is out or no wait of the auditor's is on,
+   * and stops it otherwise, keeping the time it had left.
+   */
+  private syncMaxTimer(): void {
+    if (this.closed) return
+    const run = this.maxStarted && !this.controller.signal.aborted && (this.inFlight > 0 || this.maxPauses === 0)
+    if (run && !this.maxTimer) {
+      if (this.maxLeftMs <= 0) {
+        this.abort('max')
+        return
+      }
+      this.maxRunningSince = Date.now()
+      this.maxTimer = setTimeout(() => this.abort('max'), this.maxLeftMs)
+    } else if (!run && this.maxTimer) {
+      clearTimeout(this.maxTimer)
+      this.maxTimer = null
+      if (this.maxRunningSince !== null) {
+        this.maxLeftMs = Math.max(0, this.maxLeftMs - (Date.now() - this.maxRunningSince))
+        this.maxRunningSince = null
+      }
+    }
   }
 
   private runIdle(ms: number): void {
+    if (this.closed) return
     if (this.idleTimer) clearTimeout(this.idleTimer)
     this.idleRunningSince = Date.now()
     this.idleTimer = setTimeout(() => this.abort('idle'), ms)
@@ -478,6 +530,12 @@ export interface VerificationTargetPolicy {
    * (`price_above_reference`) before any request is sent.
    */
   priceCap: AuditPriceCap
+  /**
+   * Whether the run's billing check is on (`verifier.billing`); on when left unset. The billing check pays the
+   * seller's native offer, so only then is that offer held to the cap and refused when invalid. When it is off no
+   * native billing probe is sent, and an invalid or above-cap native offer does not keep the seller from the other checks.
+   */
+  billingEnabled?: boolean
 }
 
 export async function loadBuyerProxySnapshot(dataDir: string): Promise<BuyerProxySnapshot> {
@@ -569,6 +627,27 @@ export function classifyVerificationTarget(
     return { eligible: false, code: 'price_above_reference', service, reason: priceRejection }
   }
 
+  // The billing check probes the seller in its own API, on the offer that route is dispatched to: the audit pays that
+  // offer's price, so it is held to the same cap, and an invalid one is refused as the buyer refuses it. With the
+  // billing check off that offer is never paid, so it is not read.
+  if (policy.billingEnabled !== false) {
+    const nativeAdvertised = resolveNativeBillingOffer(peer, match.service)
+    if (nativeAdvertised?.kind === 'invalid') {
+      return {
+        eligible: false,
+        code: 'policy_rejected',
+        service,
+        reason: `the advertised price of the native offer for ${service} is invalid (${nativeAdvertised.problem}), so the buyer refuses it · not audited`,
+      }
+    }
+    if (nativeAdvertised?.kind === 'valid') {
+      const nativeRejection = auditPriceRejection(nativeAdvertised.offer, policy.priceCap)
+      if (nativeRejection) {
+        return { eligible: false, code: 'price_above_reference', service, reason: `native offer: ${nativeRejection}` }
+      }
+    }
+  }
+
   return { eligible: true, service }
 }
 
@@ -597,19 +676,22 @@ export function classifyVerificationTargetServices(
  * a confirmation, a `--peer` run, and a run in which most sellers are finished, held or judged by another auditor
  * still have the model's other sellers to hold a wrong reference against. A peer the buyer would refuse (priced
  * above the reference, under the reputation floor, without ResponseAuth) is left out: a request to it could
- * only fail. One entry per peer.
+ * only fail. One entry per peer, with the APIs it advertises for the service when it announces any.
  */
 export function auditableSellers(
   peers: readonly PeerInfo[],
   services: readonly string[],
   policy: VerificationTargetPolicy,
-): TokenizerPrecheckSeller[] {
-  const sellers = new Map<string, TokenizerPrecheckSeller>()
+): Array<TokenizerPrecheckSeller & { protocols?: string[] }> {
+  const sellers = new Map<string, TokenizerPrecheckSeller & { protocols?: string[] }>()
   for (const peer of peers) {
     const key = peerComparisonKey(peer.peerId)
     if (sellers.has(key)) continue
     const eligibility = classifyVerificationTargetServices(peer, services, policy)
-    if (eligibility.eligible) sellers.set(key, { peerId: peer.peerId, service: eligibility.service })
+    if (!eligibility.eligible) continue
+    // The APIs it advertises for the service: a test that asks it in its own API reads them (the billing check's crowd).
+    const protocols = preferredBillingProtocols(peer, eligibility.service)
+    sellers.set(key, { peerId: peer.peerId, service: eligibility.service, ...(protocols.length > 0 ? { protocols } : {}) })
   }
   return [...sellers.values()]
 }
@@ -633,24 +715,48 @@ function resolveAdvertisedOffer(
   ].filter((provider, index, all) => provider.trim().length > 0 && all.indexOf(provider) === index)
 
   for (const provider of providers) {
-    const matrixEntry = Object.entries(peer.providerPricing ?? {})
-      .find(([name]) => name.toLowerCase() === provider.toLowerCase())?.[1]
-    const announcement = peer.metadata?.providers?.find(
-      (entry) => entry.provider.toLowerCase() === provider.toLowerCase(),
-    )
-    const matrixService = Object.entries(matrixEntry?.services ?? {})
-      .find(([service]) => service.trim().toLowerCase() === normalizedModel)?.[1]
-    const announcedService = announcement?.services
-      .some((service) => service.trim().toLowerCase() === normalizedModel) ?? false
-    const announcementServicePrice = Object.entries(announcement?.servicePricing ?? {})
-      .find(([service]) => service.trim().toLowerCase() === normalizedModel)?.[1]
-
-    if (!matrixService && !announcedService && !announcementServicePrice) continue
-    const offer = matrixService ?? announcementServicePrice ?? matrixEntry?.defaults ?? announcement?.defaultPricing
-    if (isValidOffer(offer)) return { kind: 'valid', offer }
-    if (offer) return { kind: 'invalid', problem: offerProblem(offer) }
+    const listed = providerOfferFor(peer, provider, normalizedModel)
+    if (!listed.listsService) continue
+    if (isValidOffer(listed.offer)) return { kind: 'valid', offer: listed.offer }
+    if (listed.offer) return { kind: 'invalid', problem: offerProblem(listed.offer) }
   }
 
+  return peerDefaultOffer(peer)
+}
+
+/**
+ * One provider's offer for a service, as the buyer's router reads it: its price for the service, else the provider's
+ * defaults. `listsService` says whether the provider names the service in its prices or its announcement.
+ */
+function providerOfferFor(
+  peer: PeerInfo,
+  provider: string,
+  normalizedModel: string,
+): { listsService: boolean; offer: TokenPricingUsdPerMillion | undefined } {
+  const matrixEntry = Object.entries(peer.providerPricing ?? {})
+    .find(([name]) => name.toLowerCase() === provider.toLowerCase())?.[1]
+  const announcement = peer.metadata?.providers?.find(
+    (entry) => entry.provider.toLowerCase() === provider.toLowerCase(),
+  )
+  const matrixService = Object.entries(matrixEntry?.services ?? {})
+    .find(([service]) => service.trim().toLowerCase() === normalizedModel)?.[1]
+  const announcedService = announcement?.services
+    .some((service) => service.trim().toLowerCase() === normalizedModel) ?? false
+  const announcementServicePrice = Object.entries(announcement?.servicePricing ?? {})
+    .find(([service]) => service.trim().toLowerCase() === normalizedModel)?.[1]
+  return {
+    listsService: !!matrixService || announcedService || !!announcementServicePrice,
+    offer: matrixService ?? announcementServicePrice ?? matrixEntry?.defaults ?? announcement?.defaultPricing,
+  }
+}
+
+/** The peer's default price, when it announces a complete one. */
+function peerDefaultOffer(
+  peer: PeerInfo,
+):
+  | { kind: 'valid'; offer: TokenPricingUsdPerMillion }
+  | { kind: 'invalid'; problem: string }
+  | null {
   if (
     isFiniteNonNegative(peer.defaultInputUsdPerMillion)
     && isFiniteNonNegative(peer.defaultOutputUsdPerMillion)
@@ -692,6 +798,75 @@ function isValidOffer(offer: TokenPricingUsdPerMillion | undefined): offer is To
 /** Every name the audited model currently goes by (empty for a model that is not audited). */
 function currentServiceNames(model: string): string[] {
   return auditedServiceNames(model)
+}
+
+/**
+ * The APIs a seller advertises for a service, as a test that asks it in its own API chooses from them: those of its
+ * healthy offers when one of them speaks an API the billing check probes natively, so a failing offer of the same model
+ * never displaces a healthy one; otherwise every offer's, failing ones included, since a failing offer is better than none.
+ */
+function preferredBillingProtocols(peer: PeerInfo, service: string): string[] {
+  const healthy = findAdvertisedServiceProtocols([peer], service, false)
+  const native: readonly string[] = BILLING_NATIVE_PROTOCOLS
+  if (healthy.some((protocol) => native.includes(protocol))) return healthy
+  return findAdvertisedServiceProtocols([peer], service, true)
+}
+
+/** The API a billing probe variant is sent in. */
+function billingProtocolOf(variant: BillingProbeVariant): ServiceApiProtocol {
+  switch (variant) {
+    case 'messages+cc': return 'anthropic-messages'
+    case 'responses+key': return 'openai-responses'
+    case 'chat+cc':
+    case 'chat': return 'openai-chat-completions'
+  }
+}
+
+/**
+ * The exact offer of one provider for one service, as the buyer's router prices a request it dispatches there: the
+ * provider's price for the service, else its defaults, else the peer's default price. An invalid one is refused, never
+ * replaced; null when there is none, or when the provider does not list the service (a route planned on its APIs alone).
+ */
+function resolveProviderOffer(
+  peer: PeerInfo,
+  provider: string,
+  serviceId: string,
+):
+  | { kind: 'valid'; offer: TokenPricingUsdPerMillion }
+  | { kind: 'invalid'; problem: string }
+  | null {
+  const { listsService, offer } = providerOfferFor(peer, provider, serviceId.trim().toLowerCase())
+  if (!listsService) return null
+  if (isValidOffer(offer)) return { kind: 'valid', offer }
+  if (offer) return { kind: 'invalid', problem: offerProblem(offer) }
+  return peerDefaultOffer(peer)
+}
+
+/**
+ * The offer the billing check's probes are dispatched to: the provider and service the buyer proxy plans for a pinned,
+ * native-only request in the API the check chooses for the seller. Null when no native route is planned.
+ */
+function resolveNativeBillingOffer(peer: PeerInfo, service: string): ReturnType<typeof resolveProviderOffer> {
+  const protocols = preferredBillingProtocols(peer, service)
+  const variant = chooseBillingVariant({ protocols, model: service })
+  const plan = resolvePeerRoutePlan(peer, billingProtocolOf(variant), service, null, { serviceFilterMode: 'lenient', nativeProtocolOnly: true })
+  if (!plan) return null
+  return resolveProviderOffer(peer, plan.provider, plan.serviceId ?? service)
+}
+
+/**
+ * The APIs a seller advertises for a service (`preferredBillingProtocols`) and the valid advertised prices of the offer
+ * its native billing probes are dispatched to, as a test that probes the seller in its own API reads them
+ * (`SellerAuditStart.seller`). Each is left out when the seller announces none, and the prices when that offer's are
+ * invalid, rather than read from another provider.
+ */
+export function sellerOfferTerms(peer: PeerInfo, service: string): { protocols?: string[]; pricing?: TokenPricingUsdPerMillion } {
+  const protocols = preferredBillingProtocols(peer, service)
+  const offer = resolveNativeBillingOffer(peer, service) ?? resolveAdvertisedOffer(peer, service.trim().toLowerCase())
+  return {
+    ...(protocols.length > 0 ? { protocols } : {}),
+    ...(offer?.kind === 'valid' ? { pricing: { ...offer.offer } } : {}),
+  }
 }
 
 function isFiniteNonNegative(value: number | undefined): value is number {
@@ -812,6 +987,8 @@ export async function verifyModelTarget(input: {
     peerId: input.target.peerId,
     service: input.service,
     serviceAliases: [...input.reference.serviceAliases, ...currentServiceNames(input.reference.referenceModel)],
+    // What the billing check probes natively and prices its calls at, when the seller announces them.
+    ...sellerOfferTerms(input.target, input.service),
   }
   const auditStart: SellerAuditStart = {
     seller: sellerTarget,
@@ -850,6 +1027,8 @@ export async function verifyModelTarget(input: {
     signal: deadline.controller.signal,
     start: () => deadline.start(),
     finish: (answered: boolean) => deadline.finish(answered),
+    offClock: <T>(fn: () => Promise<T>): Promise<T> => deadline.offClock(fn),
+    idleMs: deadline.idleMs,
   })
   /** The tests finished so far, as the checkpoint and the evidence store them. */
   const records = (): StoredCheckRecords => inRunOrder(found)
@@ -872,10 +1051,12 @@ export async function verifyModelTarget(input: {
     if (runsTests) {
       await Promise.all(tests.map(({ check, asking }) => (check.phase === 'after-questions' ? asking?.ready?.(auditStart) : undefined)))
     }
-    // A test before the questions waits for its own reference first: the wait is the auditor's, not the seller's.
+    // A test before the questions waits for its own reference first: the wait is the auditor's, not the seller's, so it
+    // is off the audit's total time, which an earlier test's requests may have started.
     for (const { check, asking } of tests) {
       if (check.phase !== 'before-questions' || !asking) continue
-      await asking.ready?.(auditStart)
+      const ready = asking.ready
+      if (ready) await deadline.offClock(async () => ready(auditStart))
       keep(check, await asking.check(sellerAudit(check, null)))
     }
     // Discovery runs whenever the seller is still to be asked something whose declaration needs its own setting: a
@@ -937,6 +1118,8 @@ export async function verifyModelTarget(input: {
     let skip: VerificationSkipSignal | null = null
     /** The questions ended in a seller failure (its first batch failed): no other test is started in this attempt. */
     let sellerFailed = false
+    /** The first batch failed because the audit's own time ran out, not because of the seller. */
+    let firstBatchDeadline = false
     try {
       // A test finished before the questions is kept, so an interrupted audit does not ask it again.
       if (tests.some(({ check, asking }) => check.phase === 'before-questions' && asking !== null && found[check.slot] != null)) await persistCheckpoint()
@@ -978,6 +1161,7 @@ export async function verifyModelTarget(input: {
     } catch (error) {
       if (error instanceof VerificationTerminalTransientSignal) {
         sellerFailed = true
+        firstBatchDeadline = error.exchange.outcomeReason?.code === 'deadline_exceeded' && deadline.controller.signal.aborted
         exchangeByBatch.set(error.exchange.batchIndex, error.exchange)
         for (const { probes, batchIndex } of pending) {
           if (!exchangeByBatch.has(batchIndex)) {
@@ -1001,13 +1185,16 @@ export async function verifyModelTarget(input: {
     }
     // The other output tests, after the questions, unless the seller was skipped (a flag stands through a skip: the
     // audit is a DIFF with its questions unfinished, and nothing more is asked of the seller), or the questions ended in
-    // a seller failure or on the time limit: a test started then could only find nothing, and a retry asks it again.
-    const timeIsUp = deadline.controller.signal.aborted
-    if (runsTests && !skip && !sellerFailed && !timeIsUp) {
-      // The time is checked before each test: one that starts after it ran out could only find nothing.
+    // a seller failure. Once the time limit is reached, a test started then could only find nothing, and a retry asks
+    // it again: it is left out, unless it records being stopped (`recordWhenStopped`), so its evidence says why it has
+    // no result. A first batch cut off by the audit's own time limit is that same stop, not a seller failure: only the
+    // tests that record being stopped run then.
+    if (runsTests && !skip && (!sellerFailed || firstBatchDeadline)) {
+      // The time is checked before each test.
       const timeLeft = (): boolean => !deadline.controller.signal.aborted
       for (const { check, asking } of tests) {
-        if (check.phase !== 'after-questions' || !asking || !timeLeft()) continue
+        if (check.phase !== 'after-questions' || !asking) continue
+        if ((firstBatchDeadline || !timeLeft()) && !asking.recordWhenStopped) continue
         if (keep(check, await asking.check(sellerAudit(check, discovery?.record ?? null)))) await persistCheckpoint(asking.bestEffortCheckpoint ? { bestEffort: true } : {})
       }
     }

@@ -4,6 +4,7 @@ import { basename, dirname, join, relative, sep } from 'node:path'
 import { canonicalJsonStringify } from '@antseed/fingerprints'
 import { readJsonIfExists, writeJsonAtomic, writeTextAtomic } from './atomic-files.js'
 import type { AuditCostSummaryV1 } from './proxy-evidence.js'
+import type { BillingSummary } from './methods/billing/billing.js'
 import type { VerificationOutcomeReasonV1 } from './outcome-reason.js'
 import type {
   ModelVerificationFailure,
@@ -158,6 +159,17 @@ interface SellerAuditReportRow {
   auditId?: string
   evidencePath?: string
   evidenceFiles?: ReportEvidenceFile[]
+  /** The billing check's cache recognition, when it measured one: report and routing evidence only. */
+  cache?: BillingCacheReportCells
+}
+
+/** The cells of one seller's line in the cache recognition table. */
+export interface BillingCacheReportCells {
+  protocol: string
+  recognition: string
+  editShare: string
+  branch: string
+  verdict: string
 }
 
 interface ReportEvidenceFile {
@@ -355,6 +367,7 @@ export async function renderModelAuditReports(
         auditId: result.auditId,
         evidencePath: result.evidencePath,
         evidenceFiles: await readReportEvidenceFiles(result.evidencePath),
+        ...(result.billing ? withBillingCache(result.billing) : {}),
       }
     }))
     for (const failure of modelSummary.failures ?? []) {
@@ -619,7 +632,59 @@ function renderModelReportSection(
         </tbody>
       </table>
     </div>
+    ${renderBillingCacheTable(rows)}
   </section>`
+}
+
+const shareOf = (value: number | null): string => (value === null ? '—' : `${(value * 100).toFixed(1)}%`)
+
+/**
+ * A seller's cache recognition as the billing check measured it (`BillingSummary.cache`), in the cells of the model
+ * report's cache table: the API it was asked in, `h` with its 95% interval, the share of the unchanged prompt served
+ * cached after an edit, and the returns to an unchanged branch that hit. Report and routing evidence only: it never changes a verdict or what a DIFF is attributed to.
+ */
+export function billingCacheCells(summary: BillingSummary): BillingCacheReportCells | null {
+  const cache = summary.cache
+  if (!cache) return null
+  const interval = cache.hLow !== null && cache.hHigh !== null ? ` [${shareOf(cache.hLow)}–${shareOf(cache.hHigh)}]` : ''
+  return {
+    protocol: `${summary.protocol} (${summary.path})${summary.breakpointsDropped ? ', breakpoints refused' : ''}`,
+    recognition: `${shareOf(cache.h)}${interval} over ${cache.warmCalls} warm calls`,
+    editShare: shareOf(cache.editShare),
+    branch: cache.branchCalls > 0 ? `${cache.branchHits}/${cache.branchCalls}` : '—',
+    verdict: cache.verdict,
+  }
+}
+
+const withBillingCache = (summary: BillingSummary): { cache?: BillingCacheReportCells } => {
+  const cells = billingCacheCells(summary)
+  return cells ? { cache: cells } : {}
+}
+
+/** The model's sellers whose billing check measured a cache, in the report's order; nothing when none did. */
+function renderBillingCacheTable(rows: readonly SellerAuditReportRow[]): string {
+  const measured = rows.filter((row): row is SellerAuditReportRow & { cache: BillingCacheReportCells } => Boolean(row.cache))
+  if (measured.length === 0) return ''
+  const body = measured.map((row) => `<tr>
+          <td>${escapeHtml(row.seller)}</td>
+          <td>${escapeHtml(row.cache.protocol)}</td>
+          <td class="numeric">${escapeHtml(row.cache.recognition)}</td>
+          <td class="numeric">${escapeHtml(row.cache.editShare)}</td>
+          <td class="numeric">${escapeHtml(row.cache.branch)}</td>
+          <td>${escapeHtml(row.cache.verdict)}</td>
+        </tr>`).join('\n        ')
+  return `<div class="probe-consensus">
+    <h3>Cache recognition (billing check)</h3>
+    <span class="evidence-description">Informational: how much of a repeated prompt each seller served from its cache. It is report and routing evidence only and never changes a verdict.</span>
+    <div class="table-wrap">
+      <table>
+        <thead><tr><th>Seller</th><th>API</th><th>Recognition (h, 95% interval)</th><th>Edit share</th><th>Branch hits</th><th>Cache verdict</th></tr></thead>
+        <tbody>
+        ${body}
+        </tbody>
+      </table>
+    </div>
+    </div>`
 }
 
 function renderProbeConsensus(

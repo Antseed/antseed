@@ -67,8 +67,9 @@ Custom bootstrap nodes can be supplied and are merged (deduplicated by `host:por
 **Source:** `packages/protocol/src/peer-metadata.ts`
 
 ```
-METADATA_VERSION = 19
+METADATA_VERSION = 20
 REASONING_EFFORTS_METADATA_VERSION = 19
+FREE_CACHED_INPUT_METADATA_VERSION = 20
 MIN_SUPPORTED_METADATA_VERSION = 10
 LEGACY_METADATA_VERSION = 12   // served to buyers that do not ask for a version
 METADATA_VERSION_HEADER = "x-antseed-metadata-version"
@@ -194,6 +195,13 @@ Per provider (repeated providerCount times):
     [inputUsdPerMillion       : 4 bytes  float32 big-endian ]
     [outputUsdPerMillion      : 4 bytes  float32 big-endian ]
     [cachedInputUsdPerMillion : 4 bytes  float32 big-endian ]   // v7+; defaults to inputUsdPerMillion
+  [defaultCachedInputFree : 1 byte uint8 ]                      // v20+; 1 = default cached input is exactly 0
+  [freeCachedInputServiceCount : 2 bytes uint16 ]               // v20+
+  Per free cached input service (code-unit sorted):
+    [serviceLen : 1 byte   uint8 ]
+    [service    : N bytes  UTF-8  ]   // a servicePricing entry whose cached input is exactly 0
+    A cached-input float32 of 0 means "none" (the input price) unless this block names it, so
+    "free" and "none" sign different bytes. Through v19 both sign as 0 and decode as none.
   [serviceCategoryCount : 1 byte uint8 through v11; 2 bytes uint16 in v12+ ]
   Per service category entry (repeated serviceCategoryCount times):
     [serviceLen : 1 byte   uint8 ]
@@ -336,6 +344,7 @@ Additional validation rules enforced by `validateMetadata()`:
 - `defaultPricing.cachedInputUsdPerMillion` (if present) must be non-negative. Defaults to `inputUsdPerMillion` when omitted.
 - Each `servicePricing[service].inputUsdPerMillion` and `servicePricing[service].outputUsdPerMillion` (if present) must be non-negative.
 - Each `servicePricing[service].cachedInputUsdPerMillion` (if present) must be non-negative. Defaults to the service's `inputUsdPerMillion` when omitted.
+- From v20, a cached-input price of exactly 0 is signed as free (see the free cached input block); through v19 it signs the same as an omitted one.
 - `serviceCategories` (if present) must reference services listed in `providers[].services`.
 - Each category must be lowercase alphanumeric or hyphen: `^[a-z0-9][a-z0-9-]*$`.
 - Categories must be non-empty, unique per service, and within per-service/per-tag limits above.

@@ -5,6 +5,18 @@ import { METHODS } from './methods/index.js'
 import { outputCapCost, summarizeOutputCap, type OutputCapV1 } from './methods/output-cap/output-cap.js'
 import { outputEchoCost, summarizeOutputEcho, type OutputEchoV1 } from './methods/output-echo/output-echo.js'
 import { flipsCost, summarizeFlips, type FlipsV1 } from './methods/flips/flips.js'
+import {
+  INPUT_OVERHEAD_RULE,
+  inputOverheadCost,
+  inputOverheadCrowd,
+  measureInputOverheadReference,
+  runInputOverhead,
+  summarizeInputOverhead,
+  type InputOverheadBackerV1,
+  type InputOverheadV1,
+} from './methods/input-overhead/input-overhead.js'
+import { billingCost, createBillingScreen, measureBillingReference, summarizeBilling, type BillingV1 } from './methods/billing/billing.js'
+import { mockBuyerProxy, mockReferenceAsk, MOCK_PRICES, type MockSellerBehaviour } from './methods/billing/billing.test-support.js'
 import type { AuditCheckId } from './audit-checks.js'
 import { createHash } from 'node:crypto'
 import { mkdir, writeFile } from 'node:fs/promises'
@@ -110,6 +122,16 @@ export interface FixtureAudit {
   outputEcho?: OutputEchoV1
   /** A FLIPS record (`flips.ts`), stored beside the questions as a run stores it. */
   flips?: FlipsV1
+  /**
+   * An input overhead check record (`input-overhead.ts`, `signedInputOverhead`), stored beside the questions as a run
+   * stores it. `inflated` makes the audit a DIFF.
+   */
+  inputOverhead?: InputOverheadV1
+  /**
+   * A billing check record (`billing.ts`, `signedBilling`), stored beside the questions as a run stores it. `flag` makes
+   * the audit a DIFF.
+   */
+  billing?: BillingV1
   /** The audit confirms another auditor's report: the tests it repeats and the report's chain time. */
   confirming?: { checks: AuditCheckId[]; reportedAt: number }
   /** Written as a CLI from before the all-tests format wrote it: the evidence names no `tests` format. */
@@ -357,6 +379,8 @@ export async function writeSignedAuditRun(input: {
         ...(evidence.outputCap ? { outputCap: summarizeOutputCap(evidence.outputCap) } : {}),
         ...(evidence.outputEcho ? { outputEcho: summarizeOutputEcho(evidence.outputEcho) } : {}),
         ...(evidence.flips ? { flips: summarizeFlips(evidence.flips) } : {}),
+        ...(evidence.inputOverhead ? { inputOverhead: summarizeInputOverhead(evidence.inputOverhead) } : {}),
+        ...(evidence.billing ? { billing: summarizeBilling(evidence.billing) } : {}),
         inactive: inactiveChecks(evidence),
       })
     }
@@ -688,6 +712,99 @@ async function signedTokenizerMatch(input: {
   return record
 }
 
+/**
+ * An input overhead check made by the real check (`runInputOverhead`) against a seller that genuinely signs `overhead`
+ * input tokens on top of the model's count of the long text, such as a prompt of its own it adds to every call. The
+ * model's other seller signs the model's count and backs the reference (`backer: false`: the model has none). Over the
+ * line on every ask with a backer it is `inflated`; within it, `clean`. With `offReference`, one more seller of the
+ * model signs the model's count plus that many tokens: a vote off the reference, stored with its signed request.
+ */
+export async function signedInputOverhead(input: {
+  audit: FixtureAudit
+  auditor: Wallet
+  overhead: number
+  backer?: boolean
+  offReference?: number
+}): Promise<InputOverheadV1> {
+  const { audit } = input
+  const modelTokens = (text: string): number => 5 + Math.ceil(text.length / 4)
+  const reference = await measureInputOverheadReference({
+    ask: async (contents) => ({
+      upstream: { name: 'referenceEndpoint', type: 'openai', model: audit.model },
+      results: contents.map((content) => ({ inputTokens: modelTokens(content), cachedInput: false, provider: 'Provider-A', failure: null })),
+    }),
+  })
+  const peerId = peerIdOf(audit.seller)
+  const target = signedTokenizerSeller({ ...input, peerId, signer: audit.signer ?? audit.seller, count: (text) => modelTokens(text) + input.overhead })
+  return runInputOverhead({
+    ...target,
+    reference: async () => reference,
+    // Without a backer the seller is the model's only one: within the line, clean on its own count.
+    requireCrowdForClean: input.backer !== false,
+    crowd: async (own, _measured, decision) => {
+      // A seller within the line is held only to the others: its own count is left out of the crowd.
+      const ownCounts = decision === 'over' ? [own.signedInputTokens] : []
+      if (input.backer === false) return inputOverheadCrowd(ownCounts, reference.count!, INPUT_OVERHEAD_RULE)
+      const signer = new Wallet(Wallet.createRandom().privateKey)
+      const backer = signedTokenizerSeller({ ...input, peerId: peerIdOf(signer), signer, count: modelTokens })
+      const asked = await runInputOverhead({ ...backer, reference: async () => reference })
+      const request = asked.seller[0]!
+      const others: InputOverheadBackerV1[] = []
+      if (input.offReference !== undefined) {
+        const otherSigner = new Wallet(Wallet.createRandom().privateKey)
+        const extra = input.offReference
+        const other = signedTokenizerSeller({ ...input, peerId: peerIdOf(otherSigner), signer: otherSigner, count: (text) => modelTokens(text) + extra })
+        const voted = await runInputOverhead({ ...other, reference: async () => reference })
+        others.push({ peerId: other.peerId, service: audit.service, request: voted.seller[0]! })
+      }
+      return inputOverheadCrowd(
+        [...ownCounts, request.signedInputTokens, ...others.map((other) => other.request.signedInputTokens)],
+        reference.count!, INPUT_OVERHEAD_RULE, [], [{ peerId: backer.peerId, service: audit.service, request }], others,
+      )
+    },
+  })
+}
+
+/**
+ * A billing check made by the real check (`createBillingScreen`) against the audit's seller behind a mock buyer proxy,
+ * signing with the audit's own seller key and billing as `behaviour` says (`billing.test-support.ts`). The model's other
+ * seller (`backer: false`: the model has none) bills honestly over plain Chat and backs the reference when an accusation
+ * rests on it. Every session's nonce is fresh, so a confirming auditor's record never repeats the first one's.
+ */
+export async function signedBilling(input: {
+  audit: FixtureAudit
+  behaviour: MockSellerBehaviour
+  backer?: boolean
+}): Promise<BillingV1> {
+  const { audit } = input
+  const service = audit.routedService ?? audit.service
+  const peerId = peerIdOf(audit.seller)
+  const wallet = { signer: audit.signer ?? audit.seller, peerId }
+  const backerSigner = new Wallet(Wallet.createRandom().privateKey)
+  const sellers = new Map([[peerId, { behaviour: input.behaviour, wallet, service }]])
+  if (input.backer !== false) {
+    sellers.set(peerIdOf(backerSigner), { behaviour: { protocols: ['openai-chat-completions'], cache: 'exact' }, wallet: { signer: backerSigner, peerId: peerIdOf(backerSigner) }, service })
+  }
+  const proxy = mockBuyerProxy(sellers)
+  const ask = mockReferenceAsk()
+  const screen = createBillingScreen<null>({
+    gapMs: () => 0,
+    pause: async () => {},
+    sellers: [...sellers.keys()].map((id) => ({ peerId: id, service })),
+    reference: async () => measureBillingReference({ ask }),
+    askAnswers: () => ask,
+    proxyBaseUrl: 'http://127.0.0.1:8377',
+    responseAuthReader: proxy.responseAuthReader,
+    limiter: new ConcurrencyLimiter(4),
+    fetchFn: proxy.fetchFn,
+  })
+  return screen.check(
+    { peerId, service, serviceAliases: [], protocols: input.behaviour.protocols, pricing: MOCK_PRICES },
+    null,
+    { suppression: null, unsuppressed: false },
+  )
+}
+
 /** A seller of `audit`'s model behind the buyer proxy that signs, with `signer`, the input tokens `count` gives. */
 function signedTokenizerSeller(input: {
   audit: FixtureAudit
@@ -803,6 +920,7 @@ async function writeFixtureEvidence(input: {
   // Every test runs and none ends the audit: the questions are asked beside a flag, and answer as
   // `questionsVerdict` says (by default SAME beside a flag, else as the audit's verdict).
   const flagged = Boolean(tokenizerPrecheck) || audit.outputCap?.outcome === 'flag' || audit.outputEcho?.outcome === 'flag'
+    || audit.inputOverhead?.outcome === 'inflated' || audit.billing?.outcome === 'flag'
   const questionsWanted = audit.questionsVerdict ?? (flagged ? 'SAME' : audit.verdict)
   const exchanges = signedExchanges({
     ...audit, verdict: questionsWanted, reference, auditor: input.auditor, runId: input.runId, wrongProbeIds, sentAt: Date.parse(timestamps.completedAt),
@@ -833,6 +951,8 @@ async function writeFixtureEvidence(input: {
     ...(audit.outputCap ? [outputCapCost(audit.outputCap)] : []),
     ...(audit.outputEcho ? [outputEchoCost(audit.outputEcho)] : []),
     ...(audit.flips ? [flipsCost(audit.flips)] : []),
+    ...(audit.inputOverhead ? [inputOverheadCost(audit.inputOverhead)] : []),
+    ...(audit.billing ? [billingCost(audit.billing)] : []),
   ]
   const cost = addAuditCostSummaries(summarizeAuditExchangeCosts(exchanges), ...testCost)
   const evidence: ProxyAuditEvidenceV1 = {
@@ -857,10 +977,13 @@ async function writeFixtureEvidence(input: {
     ...(audit.outputCap ? { outputCap: audit.outputCap } : {}),
     ...(audit.outputEcho ? { outputEcho: audit.outputEcho } : {}),
     ...(audit.flips ? { flips: audit.flips } : {}),
+    ...(audit.inputOverhead ? { inputOverhead: audit.inputOverhead } : {}),
+    ...(audit.billing ? { billing: audit.billing } : {}),
     ...(audit.confirming ? { confirming: { checks: [...audit.confirming.checks], reportedAt: audit.confirming.reportedAt } } : {}),
     ...(audit.beforeAllTests ? {} : { tests: ALL_TESTS_FORMAT }),
     ...fixtureNoRecord(audit, {
       tokenizerPrecheck: tokenizerPrecheck ?? precheckMatch ?? undefined, outputCap: audit.outputCap, outputEcho: audit.outputEcho, flips: audit.flips,
+      inputOverhead: audit.inputOverhead, billing: audit.billing,
     }),
     exchanges,
     result: {
@@ -900,7 +1023,7 @@ function fixtureNoRecord(audit: FixtureAudit, records: Record<string, unknown>):
  * record under several sellers.
  */
 function stampBuyerTimes(evidence: ProxyAuditEvidenceV1, at: number): void {
-  for (const slot of ['tokenizerPrecheck', 'outputCap', 'outputEcho'] as const) {
+  for (const slot of ['tokenizerPrecheck', 'outputCap', 'outputEcho', 'inputOverhead', 'billing'] as const) {
     if (evidence[slot]) (evidence as unknown as Record<string, unknown>)[slot] = structuredClone(evidence[slot])
   }
   for (const request of storedRequestsOf(evidence)) {

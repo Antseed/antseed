@@ -85,6 +85,30 @@ describe('PeerAnnouncer provider availability', () => {
     await announcer.refreshMetadata();
     expect(announcer.getLatestMetadata()?.providers.map((provider) => provider.provider)).toEqual(['openai']);
   });
+
+  it('keeps a provider that became available while an announce awaited its on-chain stats', async () => {
+    // A pool with no workers yet: not offered until its first worker joins.
+    const services: string[] = [];
+    let resolveStats!: (stats: { channelCount: number; ghostCount: number }) => void;
+    const announcer = new PeerAnnouncer({
+      ...makeBaseConfig(),
+      providers: [{ provider: 'colony-pool', services, maxConcurrency: 4, isAvailable: () => services.length > 0 }],
+      paymentsEnabled: true,
+      stakingClient: { getAgentId: async () => 7 } as unknown as AnnouncerConfig['stakingClient'],
+      channelsClient: { getAgentStats: () => new Promise((resolve) => { resolveStats = resolve; }) } as unknown as AnnouncerConfig['channelsClient'],
+    });
+    const slow = announcer.announce();
+    await vi.waitFor(() => expect(resolveStats).toBeDefined());
+    // The first worker joins while the reputation read is pending: the services listener refreshes.
+    services.push('qwen');
+    await announcer.refreshMetadata();
+    expect(announcer.getLatestMetadata()?.providers.map((provider) => provider.provider)).toEqual(['colony-pool']);
+    resolveStats({ channelCount: 3, ghostCount: 0 });
+    await slow;
+    const latest = announcer.getLatestMetadata();
+    expect(latest?.providers.map((provider) => provider.provider)).toEqual(['colony-pool']);
+    expect(latest?.onChainChannelCount).toBe(3);
+  });
 });
 
 describe('PeerAnnouncer sellerContract', () => {
@@ -135,6 +159,23 @@ describe('PeerAnnouncer capabilities', () => {
       CONNECTION_CAPABILITY_SIGNED_SDP_V1,
       CONNECTION_CAPABILITY_TCP_ENC_V1,
       CONNECTION_CAPABILITY_RELAYS_SWEEPS_V1,
+    ]);
+  });
+});
+
+describe('PeerAnnouncer configured capabilities', () => {
+  it('drops repeats and built-in duplicates instead of publishing invalid metadata', async () => {
+    const announcer = new PeerAnnouncer({
+      ...makeBaseConfig(),
+      capabilities: ['x-cap.v1', 'x-cap.v1', CONNECTION_CAPABILITY_TCP_ENC_V1],
+    });
+    await announcer.announce();
+    expect(announcer.getLatestMetadata()?.capabilities).toEqual([
+      CONNECTION_CAPABILITY_RESPONSE_AUTH_V1,
+      CONNECTION_CAPABILITY_COOPERATIVE_CLOSE_V1,
+      CONNECTION_CAPABILITY_SIGNED_SDP_V1,
+      CONNECTION_CAPABILITY_TCP_ENC_V1,
+      'x-cap.v1',
     ]);
   });
 });

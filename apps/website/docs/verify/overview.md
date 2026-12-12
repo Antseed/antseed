@@ -24,8 +24,10 @@ Audit requests are ordinary paid requests with no special label, and the seller 
 | Result | Meaning |
 |---|---|
 | **SAME** | The seller answered the way the genuine model does. This is strong evidence, not proof. |
-| **DIFF** | The seller missed far more often than the genuine model, so it is very likely serving a different model. Or it billed more output than the model wrote, or beyond the reply limit it was given. |
+| **DIFF** | The seller missed far more often than the genuine model, so it is very likely serving a different model. Or it billed more input tokens than the buyer sent, such as a hidden prompt of its own, or more output than the model wrote. Or, over an agent conversation, it billed more than was sent and delivered, or reported cache use no cache can produce. |
 | **UNDETERMINED** | There weren't enough usable answers to decide, usually because the seller returned errors, timed out or sent empty answers. |
+
+A seller that bills beyond the reply limit it was given is recorded in the audit's evidence, but this does not change the verdict.
 
 A few rules keep this fair:
 

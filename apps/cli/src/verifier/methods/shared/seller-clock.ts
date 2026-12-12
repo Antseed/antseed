@@ -10,4 +10,16 @@ export interface SellerClock {
   start(): AbortSignal
   /** That request came back; `answered` when the seller answered it. */
   finish(answered: boolean): void
+  /**
+   * Runs a wait the auditor makes on purpose (the billing check's pauses between calls) off the audit's total time as
+   * well: the total clock stops while it runs and no request to the seller is out.
+   */
+  offClock?<T>(fn: () => Promise<T>): Promise<T>
+  /** How long the seller may stay silent with a request out before the audit stops; absent when the clock has no such limit. */
+  readonly idleMs?: number
+}
+
+/** Runs `work` off the audit's total time when the clock can (`SellerClock.offClock`), else as it is. */
+export function runOffClock<T>(clock: SellerClock | undefined, work: () => Promise<T>): Promise<T> {
+  return clock?.offClock ? clock.offClock(work) : work()
 }

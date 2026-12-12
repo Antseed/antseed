@@ -123,3 +123,20 @@ test('the cost header is rounded to base units as the buyer signs', () => {
   const telemetry = computeResponseTelemetry(request, { statusCode: 200, headers: { 'content-type': 'application/json' }, body: oneToken }, cheap)
   assert.equal(attachAntseedTelemetryHeaders({}, cheap, telemetry, 'r1', 10)['x-antseed-estimated-cost-usd'], '0.000001')
 })
+
+test('only the buyer sets the pricing headers: a seller\'s copies are dropped in any case, and no cached rate is invented', () => {
+  // The offer has no cached-input rate, so the buyer charges cache hits at the fresh rate.
+  const fromSeller = {
+    'content-type': 'application/json',
+    'x-antseed-cached-input-usd-per-million': '0.01',
+    'X-Antseed-Cached-Input-Usd-Per-Million': '0.01',
+    'X-Antseed-Input-Usd-Per-Million': '0.02',
+    'X-Antseed-Output-Usd-Per-Million': '0.03',
+  }
+  const pricing = (headers: Record<string, string>) => Object.fromEntries(Object.entries(headers)
+    .filter(([name]) => /^x-antseed-(cached-input|input|output)-usd-per-million$/i.test(name)))
+  const telemetry = computeResponseTelemetry(request, { statusCode: 200, headers: fromSeller, body }, peer)
+  const buyerRates = { 'x-antseed-input-usd-per-million': '1', 'x-antseed-output-usd-per-million': '2' }
+  assert.deepEqual(pricing(attachAntseedTelemetryHeaders(fromSeller, peer, telemetry, 'r1', 10)), buyerRates)
+  assert.deepEqual(pricing(attachStreamingAntseedHeaders(fromSeller, peer, request)), buyerRates)
+})

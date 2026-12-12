@@ -3,6 +3,13 @@ import type { ServiceApiProtocol } from '../types/service-api.js';
 import type { ServiceUnitBillingModelsV1 } from '../types/billing.js';
 import type { ServiceCapabilities, ServiceHealth } from '../discovery/peer-metadata.js';
 
+/**
+ * Set to `1` on a health probe's answer when the provider could not run the
+ * probe only because it is busy (every upstream slot for the service taken):
+ * the checker takes it as inconclusive, never as the model failing.
+ */
+export const PROVIDER_BUSY_HEADER = 'x-antseed-provider-busy';
+
 export interface ProviderTokenPricingUsdPerMillion {
   inputUsdPerMillion: number;
   outputUsdPerMillion: number;
@@ -59,6 +66,9 @@ export interface Provider {
   /** Optional per-service model capability hints advertised via discovery metadata. */
   serviceCapabilities?: Record<string, ServiceCapabilities>;
 
+  /** Optional peer capabilities the seller advertises because of this provider (e.g. `colony-pool-e2e.v2`). */
+  peerCapabilities?: string[];
+
   /** Maximum concurrent requests this provider can handle */
   maxConcurrency: number;
 
@@ -66,6 +76,15 @@ export interface Provider {
    * Handle an incoming inference request and return the response.
    */
   handleRequest(req: SerializedHttpRequest): Promise<SerializedHttpResponse>;
+
+  /**
+   * Optional handler for the seller's own model health probes, when they must
+   * not take the buyer request path: only the in-process health checker calls
+   * it, so nothing a buyer sends (a request ID, a body) can select it. Without
+   * it the checker probes through `handleRequest`. A provider too busy to run
+   * the probe answers with PROVIDER_BUSY_HEADER.
+   */
+  handleHealthProbe?(req: SerializedHttpRequest): Promise<SerializedHttpResponse>;
 
   /**
    * Optional local check of a request the provider would refuse anyway,
@@ -89,8 +108,22 @@ export interface Provider {
     callbacks: ProviderStreamCallbacks,
   ): Promise<SerializedHttpResponse>;
 
+  /**
+   * Optional handler for free control routes under ANTSEED_PROVIDER_CONTROL_PATH
+   * (no payment, no metering, rate limited per buyer). Must not run inference.
+   */
+  handleControlRequest?(req: SerializedHttpRequest): Promise<SerializedHttpResponse>;
+
   /** Optional startup hook — validate credentials, warm caches, etc. */
   init?(): Promise<void>;
+
+  /**
+   * Optional shutdown hook: release what init() opened (listeners, files).
+   * AntseedNode.stop() calls it for every registered provider, including after
+   * a start() that failed partway; that node then refuses to start again, so a
+   * retry takes a new node with freshly initialized providers.
+   */
+  stop?(): Promise<void>;
 
   /**
    * Optional: fill, in place, `serviceCapabilities` the seller left unset from
@@ -122,6 +155,47 @@ export interface Provider {
    * service of this provider.
    */
   checkUpstreamAccount?(): Promise<UpstreamAccountStatus>;
+
+  /**
+   * Optional: called after a paid request is charged to the buyer's channel,
+   * with the amount charged. Free and allowance-covered requests are not
+   * reported. Lets a provider that fans requests out to several backends
+   * (e.g. a colony pool) attribute revenue to the backend that served it.
+   */
+  onRequestCharged?(charge: ProviderRequestCharge): void;
+
+  /**
+   * Optional: whether the answer this provider returned for `req` reached the
+   * buyer's connection whole. Called once for each request whose
+   * handleRequest(Stream) resolved, after the seller sent the answer's end:
+   * true once that end, and everything before it, left this machine; false
+   * when the buyer's connection closed first or the seller never sent the
+   * end (it failed the request instead).
+   */
+  onResponseDelivered?(req: SerializedHttpRequest, delivered: boolean): void;
+
+  /**
+   * Optional: the node registers a listener here once it announces. The
+   * provider calls it after changing `services` in place (e.g. a colony pool
+   * whose capacity comes and goes) so the seller re-signs its metadata.
+   */
+  setServicesChangedListener?(listener: () => void): void;
+}
+
+export interface ProviderRequestCharge {
+  requestId: string;
+  /**
+   * The request object passed to `handleRequest(Stream)`, so a provider can
+   * tell apart requests from different buyers that reuse a request ID.
+   */
+  request?: SerializedHttpRequest;
+  service?: string;
+  /** Amount charged, in USDC base units (6 decimals). */
+  costUsdc: bigint;
+  inputTokens: number;
+  outputTokens: number;
+  freshInputTokens: number;
+  cachedInputTokens: number;
 }
 
 /**
