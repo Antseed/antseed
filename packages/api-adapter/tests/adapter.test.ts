@@ -8,6 +8,7 @@ import {
   normalizeAnthropicMessagesRequestBody,
   renderCanonicalRequestToAnthropicMessagesBody,
   renderCanonicalRequestToOpenAIChatBody,
+  type CanonicalLlmRequest,
 } from '../src/canonical.js';
 import {
   detectRequestServiceApiProtocol,
@@ -495,6 +496,13 @@ describe('prompt cache breakpoints', () => {
       { from: 'anthropic-messages', to: 'openai-chat-completions', ...(chatCacheControl === undefined ? {} : { chatCacheControl }) },
     )!.request.body);
     const messagesOf = (body: Record<string, unknown>) => body.messages as Array<Record<string, unknown>>;
+    // An assistant turn with an image, then a tool call and more assistant text grouped into it.
+    const groupedAssistantInput = [
+      { type: 'message', role: 'user', content: [{ type: 'text', text: 'look' }] },
+      { type: 'message', role: 'assistant', content: [{ type: 'text', text: 'Seen.' }, { type: 'image', url: 'https://example.com/a.png' }] },
+      { type: 'function_call', id: 'call_1', name: 'read', arguments: '{}' },
+      { type: 'message', role: 'assistant', content: [{ type: 'text', text: 'Reading it.' }] },
+    ] satisfies CanonicalLlmRequest['input'];
 
     for (const chatCacheControl of [undefined, false]) {
       it(`sends no cache_control when chatCacheControl is omitted or false (chatCacheControl: ${chatCacheControl})`, () => {
@@ -541,17 +549,7 @@ describe('prompt cache breakpoints', () => {
     });
 
     it('renders a request with no breakpoints exactly as without chatCacheControl, whatever its content', () => {
-      // An assistant turn with an image, then a tool call and more assistant text grouped into it.
-      const request = {
-        model: 'claude-sonnet',
-        stream: false,
-        input: [
-          { type: 'message' as const, role: 'user' as const, content: [{ type: 'text' as const, text: 'look' }] },
-          { type: 'message' as const, role: 'assistant' as const, content: [{ type: 'text' as const, text: 'Seen.' }, { type: 'image' as const, url: 'https://example.com/a.png' }] },
-          { type: 'function_call' as const, id: 'call_1', name: 'read', arguments: '{}' },
-          { type: 'message' as const, role: 'assistant' as const, content: [{ type: 'text' as const, text: 'Reading it.' }] },
-        ],
-      };
+      const request = { model: 'claude-sonnet', stream: false, input: groupedAssistantInput };
       const options = { groupAssistantToolCallsWithPreviousMessage: true, reasoningContent: true };
       const rendered = renderCanonicalRequestToOpenAIChatBody(request, { ...options, cacheControl: true });
       expect(rendered).toEqual(renderCanonicalRequestToOpenAIChatBody(request, options));
@@ -724,12 +722,7 @@ describe('prompt cache breakpoints', () => {
     }
 
     it('leaves an assistant turn no breakpoint closes as it renders unmarked, when another turn has one', () => {
-      const input = [
-        { type: 'message' as const, role: 'user' as const, content: [{ type: 'text' as const, text: 'look' }] },
-        { type: 'message' as const, role: 'assistant' as const, content: [{ type: 'text' as const, text: 'Seen.' }, { type: 'image' as const, url: 'https://example.com/a.png' }] },
-        { type: 'function_call' as const, id: 'call_1', name: 'read', arguments: '{}' },
-        { type: 'message' as const, role: 'assistant' as const, content: [{ type: 'text' as const, text: 'Reading it.' }] },
-      ];
+      const input = groupedAssistantInput;
       const options = { groupAssistantToolCallsWithPreviousMessage: true, reasoningContent: true };
       const unmarked = renderCanonicalRequestToOpenAIChatBody({ model: 'claude-sonnet', stream: false, input }, options);
       const marked = renderCanonicalRequestToOpenAIChatBody({
