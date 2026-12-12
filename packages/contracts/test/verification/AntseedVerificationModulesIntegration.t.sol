@@ -52,6 +52,7 @@ contract AntseedVerificationModulesIntegrationTest is StateAuditTestBase {
     address[2] private teeAuditors = [address(0x7EE0), address(0x7EE1)];
     address[2] private kbfAuditors = [address(0xCBF0), address(0xCBF1)];
     address[2] private billingAuditors = [address(0xB111), address(0xB112)];
+    address[2] private captiveAuditors = [address(0xCA00), address(0xCA01)];
 
     function setUp() public {
         _setUpStateAudits();
@@ -63,9 +64,7 @@ contract AntseedVerificationModulesIntegrationTest is StateAuditTestBase {
         vm.stopPrank();
         pools.setSeller(seller, AGENT);
 
-        captive = new AntseedCaptiveBaseAudits(
-            address(registry), address(verificationRegistry), address(accounting), address(this)
-        );
+        captive = new AntseedCaptiveBaseAudits(address(registry), address(verificationRegistry), address(this));
         established = new AntseedEstablishedBuyersAudits(
             address(registry),
             address(verificationRegistry),
@@ -123,6 +122,7 @@ contract AntseedVerificationModulesIntegrationTest is StateAuditTestBase {
             _addAuditor(teeAuditors[i], registry.ROLE_TEE_ATTESTATION());
             _addAuditor(billingAuditors[i], registry.ROLE_BILLING());
             _addAuditor(kbfAuditors[i], registry.ROLE_KBF());
+            _addAuditor(captiveAuditors[i], registry.ROLE_STATE_WITNESS());
         }
     }
 
@@ -233,16 +233,13 @@ contract AntseedVerificationModulesIntegrationTest is StateAuditTestBase {
 
     /// @dev Two fully captive epochs ending with `last`: a captive-base penalty on `last`.
     function _captivePenaltyAt(uint256 last) private {
+        AntseedCaptiveBaseAudits.CaptiveReport[] memory list = new AntseedCaptiveBaseAudits.CaptiveReport[](1);
+        list[0] = AntseedCaptiveBaseAudits.CaptiveReport(AGENT, uint16(BPS));
         for (uint256 e = last - 1; e <= last; ++e) {
-            accounting.setAgentEpochPoints(e, AGENT, 1_200e6);
-            address[] memory buyers = new address[](2);
-            buyers[0] = _captiveBuyer(e, AGENT, 600e6, 0);
-            buyers[1] = _captiveBuyer(e, AGENT, 600e6, 0);
-            vm.startPrank(anyone);
-            bytes32 subId = captive.stageAudit(e, AGENT);
-            captive.addWitnessChunk(subId, buyers);
-            captive.finalizeAudit(subId);
-            vm.stopPrank();
+            for (uint256 i; i < captiveAuditors.length; ++i) {
+                vm.prank(captiveAuditors[i]);
+                captive.submitCaptiveAudit(e, keccak256("captive-evidence"), "ipfs://example", list);
+            }
         }
     }
 
