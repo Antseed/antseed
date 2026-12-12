@@ -40,6 +40,7 @@ import {
   ANTSEED_BASE_RPC_URL_ENV,
   createIdentityClient,
   createStakingClient,
+  parseUsdcToBaseUnits,
   requireCryptoConfig,
   resolveBaseFallbackRpcUrls,
   resolveBaseRpcUrlOverride,
@@ -57,6 +58,7 @@ import { sellerCachedPriceProblems } from '../../../config/validation.js'
 import { ALIAS_MAP_KEY, inlineServiceAliases, inlineUnitPricing } from '../../../config/seller-start.js'
 import { UNIT_BILLING_MODELS_CONFIG_FIELD } from '@antseed/provider-core'
 import { AntAgentProvider, loadAntAgent, type AntAgentDefinition } from '@antseed/ant-agent'
+import { WORKER_E2E_CAPABILITY } from '@antseed/node/worker-e2e'
 import { resolvePluginPackage } from '../../../plugins/registry.js'
 import { startupReachabilityWarning } from './reachability.js'
 import { fillProviders, initializeProvider } from './provider-init.js'
@@ -270,7 +272,7 @@ export async function assertSellerPrerequisites(input: {
     }
     console.error('')
   }
-  console.error(chalk.dim('Run `antseed seller setup` for a guided walkthrough, or pass --skip-prereq-check to bypass all checks (not recommended).'))
+  console.error(chalk.dim('Run `antseed seller setup` for a guided walkthrough, or pass --skip-prereq-check to skip the on-chain readiness checks (gas balance, registration, and stake; not recommended, service checks still apply).'))
   throw new Error('seller prerequisites not met')
 }
 
@@ -358,6 +360,16 @@ function toUSDCBaseUnits(value: string | undefined, fallbackBaseUnits: string): 
   return String(Math.round(parsed * 1_000_000))
 }
 
+/**
+ * Convert a positive --min-settle-delta value from decimal USDC to base units without rounding;
+ * reject values with more than six decimal places. If the flag is omitted, use the config's
+ * base-unit string or the node default.
+ */
+export function resolveMinSettleDelta(flag: string | undefined, configured: string | undefined): string {
+  if (flag === undefined) return configured ?? DEFAULT_MIN_SETTLE_DELTA_STR
+  return parseUsdcToBaseUnits(flag).toString()
+}
+
 /** A whole number from an env var, 0 included (it turns a setting off); undefined when unset or malformed. */
 export function parseOptionalNonNegativeIntegerEnv(value: string | undefined): number | undefined {
   if (value === undefined) return undefined
@@ -403,6 +415,7 @@ const PROVIDER_ENV_PREFIXES: Readonly<Record<string, string>> = {
   '@antseed/provider-runware-video': 'RUNWARE_VIDEO',
   '@antseed/provider-runware-image': 'RUNWARE_IMAGE',
   '@antseed/provider-irp-router': 'IRP_ROUTER',
+  '@antseed/provider-colony-pool': 'COLONY_POOL',
 }
 
 /**
@@ -522,6 +535,19 @@ export function buildSellerPluginRuntimeEnv(
   return runtimeEnv
 }
 
+/**
+ * Why `seller.agentDir` can't wrap these providers, or null when it can. An
+ * agent runs its loop on the plaintext prompt and announces only the wrapped
+ * provider's services, not its capabilities: a provider buyers encrypt to its
+ * workers (a Colony pool) would be announced without the capability that
+ * tells them to, so they would send their prompts in plaintext.
+ */
+export function agentWrapProblem(providers: readonly Pick<Provider, 'name' | 'peerCapabilities'>[]): string | null {
+  const sealed = providers.filter((provider) => provider.peerCapabilities?.includes(WORKER_E2E_CAPABILITY)).map((provider) => provider.name)
+  if (sealed.length === 0) return null
+  return `seller.agentDir can't be used with ${sealed.join(', ')}: buyers encrypt its requests to the pool's workers, which an ant agent can't read. Remove seller.agentDir, or seed that provider from a seller without one.`
+}
+
 export function getUnsupportedFallbackUpstreamsWarning(
   providerName: string,
   providerConfig: SellerProviderConfig,
@@ -597,7 +623,7 @@ export function registerSellerStartCommand(sellerCmd: Command): void {
     .option('--signaling-port <number>', 'TCP port for P2P signaling (default: 6882)', parseInt)
     .option('--min-settle-delta <usdc>', 'minimum unsettled delta (USDC decimal, e.g. 0.002) before idle settle submits a tx')
     .option('--base-rpc-url <url>', `runtime-only Base JSON-RPC URL override (also ${ANTSEED_BASE_RPC_URL_ENV})`)
-    .option('--skip-prereq-check', 'skip pre-flight checks (services configured, on-chain registration + stake). Use only for local testing.')
+    .option('--skip-prereq-check', 'skip on-chain readiness checks (gas balance, registration, and stake); service checks still apply. Use only for local testing.')
     .option('--no-dashboard', 'do not serve the local seller dashboard (on by default, 127.0.0.1 only)')
     .option('--dashboard-port <port>', `seller dashboard port (default: ${DEFAULT_SELLER_DASHBOARD_PORT}; another free port if taken)`, parseInt)
     .option('--verifiers <ids>', `comma-separated verifier SDK ids this seller supports (first is default; also ${ANTSEED_VERIFIER_SDKS_ENV})`)
@@ -631,6 +657,13 @@ export function registerSellerStartCommand(sellerCmd: Command): void {
         })
       } catch (err) {
         console.error(chalk.red(`Error: ${(err as Error).message}`))
+        process.exit(1)
+      }
+      let minSettleDelta: string
+      try {
+        minSettleDelta = resolveMinSettleDelta(options.minSettleDelta as string | undefined, config.payments.minSettleDelta)
+      } catch (err) {
+        console.error(chalk.red(`Error: --min-settle-delta: ${(err as Error).message}`))
         process.exit(1)
       }
 
@@ -895,11 +928,6 @@ export function registerSellerStartCommand(sellerCmd: Command): void {
       if (paymentConfig?.crypto?.rpcUrl) {
         for (const line of describeBaseRpc(paymentConfig.crypto.rpcUrl, baseRpcUrlOverride ? 'runtime override' : 'config/default')) console.log(line)
       }
-      // CLI flag (decimal USDC) overrides config JSON (base-unit string).
-      const minSettleDeltaFlag = options.minSettleDelta as string | undefined
-      const minSettleDelta = minSettleDeltaFlag !== undefined
-        ? toUSDCBaseUnits(minSettleDeltaFlag, DEFAULT_MIN_SETTLE_DELTA_STR)
-        : (config.payments.minSettleDelta ?? DEFAULT_MIN_SETTLE_DELTA_STR)
       console.log(chalk.dim(`  min settle delta: ${minSettleDelta} base units`))
       if (config.payments.serveWhileClosePending) {
         console.log(chalk.yellow('  Warning: serveWhileClosePending is enabled. Channels whose buyer already requested close on-chain will still be served, and their withdraw timer may already have matured — work served on them can become uncollectible.'))
@@ -1093,6 +1121,11 @@ export function registerSellerStartCommand(sellerCmd: Command): void {
 
       // Wrap provider with ant agent if configured
       if (effectiveSellerConfig.agentDir) {
+        const problem = agentWrapProblem(providers)
+        if (problem) {
+          console.error(chalk.red(problem))
+          process.exit(1)
+        }
         const baseDir = globalOpts.config ? dirname(resolve(globalOpts.config)) : process.cwd()
         const resolvePath = (p: string) => isAbsolute(p) ? p : resolve(baseDir, p)
 

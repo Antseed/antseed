@@ -3,6 +3,10 @@ pragma solidity ^0.8.24;
 
 import {IERC8004Registry} from "../../interfaces/IERC8004Registry.sol";
 
+interface IERC721ReceiverLike {
+    function onERC721Received(address operator, address from, uint256 tokenId, bytes calldata data) external returns (bytes4);
+}
+
 /**
  * @title MockERC8004Registry
  * @notice Minimal mock of the ERC-8004 IdentityRegistry for local testing.
@@ -61,6 +65,20 @@ contract MockERC8004Registry is IERC8004Registry {
         _balances[from]--;
         _balances[to]++;
         emit Transferred(agentId, from, to);
+    }
+
+    /// @dev The ERC-721 transfer of the real IdentityRegistry, with its receiver check.
+    function safeTransferFrom(address from, address to, uint256 agentId) external {
+        require(to != address(0), "Invalid recipient");
+        require(_owners[agentId] == from && from == msg.sender, "Not owner");
+        _owners[agentId] = to;
+        _balances[from]--;
+        _balances[to]++;
+        emit Transferred(agentId, from, to);
+        if (to.code.length > 0) {
+            bytes4 ret = IERC721ReceiverLike(to).onERC721Received(msg.sender, from, agentId, "");
+            require(ret == IERC721ReceiverLike.onERC721Received.selector, "Not a receiver");
+        }
     }
 
     function setOwner(uint256 agentId, address owner) external {

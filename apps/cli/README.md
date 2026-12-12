@@ -1,6 +1,6 @@
 # Antseed CLI + Dashboard
 
-Command-line interface and web dashboard for the Antseed Network — a P2P network for AI services.
+Command-line interface and web dashboard for Antseed, the open intelligence network.
 
 > **Important:** Antseed is designed for providers who build differentiated services on top of AI APIs — such as TEE-secured inference, domain-specific skills and agents, fine-tuned models, or managed product experiences. Simply reselling raw API access or subscription credentials is not the intended use and may violate your upstream provider's terms of service. Subscription-based plugins (`provider-claude-code`, `provider-claude-oauth`) are for testing and development only.
 

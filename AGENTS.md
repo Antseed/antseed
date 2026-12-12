@@ -149,6 +149,6 @@ Dependency direction: `protocol` and `api-adapter` ← `buyer-core` ← `node` �
 - **Commands.** `pnpm install`, then `pnpm run build`, `test`, `typecheck` and `clean`. `build` runs the tiers in `package.json` in dependency order.
 - **Toolchain.** Node 24 (`.nvmrc`, Volta), TypeScript strict, ES modules and pnpm workspaces. Libraries build with tsc, and web apps and the renderer with Vite. Tests use vitest or `node --test`, as each package's `test` script shows.
 - **Native modules.** better-sqlite3 and node-datachannel, in `packages/node`. The desktop rebuilds them for Electron's Node.
-- **Install scripts.** Only the dependencies in `pnpm.onlyBuiltDependencies` (root `package.json`) may run install scripts. A dependency that needs one is added there on purpose, in its own reviewed change.
+- **Install scripts.** Only dependencies set to `true` under `allowBuilds` in `pnpm-workspace.yaml` may run install scripts. A dependency that needs one is added there on purpose, in its own reviewed change.
 - **Contracts.** `cd packages/contracts && forge build && forge test`.
 - **Nix.** `nix develop` gives a dev shell, and `nix build .#` builds the CLI. Update the prebuild hashes in `flake.nix` when those native dependencies change in `pnpm-lock.yaml`.

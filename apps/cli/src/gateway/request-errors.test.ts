@@ -136,7 +136,7 @@ test('a capped video create does not wait for a restarting buyer, which may come
   const accounting = new GatewayAccounting(store, { holdUsdc: 1_000, settleGraceMs: 10 })
   const gateway = new GatewayServer({
     store, accounting, buyerPort: await closedPort(), buyerRestartHoldMs: 5_000, identityAddress: async () => null,
-    spendFeedState: () => 'reporting' as const, refreshSpendFeed: async () => {}, videoBudgetEnforced: () => true,
+    spendFeedState: () => 'reporting' as const, refreshSpendFeed: async () => {}, buyerHasCapability: () => true,
   })
   try {
     const { key, secret } = store.createKey({ label: 'k', limits: { daily: 1_000_000, monthly: null, total: null }, expiresAt: null })

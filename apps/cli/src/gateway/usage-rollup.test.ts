@@ -452,7 +452,7 @@ test('a gateway rolls up older usage in the background, then applies the retenti
     const accounting = new GatewayAccounting(store, { holdUsdc: 300_000, settleGraceMs: 50 })
     const server = new GatewayServer({
       store, accounting, buyerPort: 1, topup: null, identityAddress: async () => null,
-      spendFeedState: () => 'reporting', refreshSpendFeed: async () => {}, videoBudgetEnforced: () => true,
+      spendFeedState: () => 'reporting', refreshSpendFeed: async () => {}, buyerHasCapability: () => true,
       onLog: (message) => logs.push(message),
     })
     await server.start()

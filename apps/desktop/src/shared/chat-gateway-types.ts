@@ -134,3 +134,18 @@ export type OutgoingPrivacy = {
    */
   sendId?: number;
 };
+
+/**
+ * Why a reply that is kept did not finish: `cut_off`, the connection dropped
+ * (a network error follows); `length`, the model reached its output limit.
+ */
+export type UnfinishedReplyReason = 'cut_off' | 'length';
+
+/** The `chat:ai-stream-done` event: a reply's stream has ended. */
+export type ChatAiStreamDonePayload = {
+  conversationId: string;
+  /** The send it ends (see `OutgoingPrivacy.sendId`). */
+  sendId?: number;
+  /** Set when the reply is kept but did not finish. */
+  unfinished?: UnfinishedReplyReason;
+};

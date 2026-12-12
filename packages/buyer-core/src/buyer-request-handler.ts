@@ -27,7 +27,7 @@ import { isFreeUnitBillingModel } from '@antseed/protocol/billing';
 import { isServiceHealthFailing, providerServiceHealthFor } from '@antseed/protocol/peer-metadata';
 import { findRoutingService, routingProtocolForPath, routingWireProtocol } from '@antseed/protocol/routing';
 import { isUnitBilledProtocol } from './unit-billing.js';
-import type { ServiceApiProtocol } from '@antseed/protocol/service-api';
+import { isNativeVideoProtocol, type ServiceApiProtocol } from '@antseed/protocol/service-api';
 import {
   detectRequestServiceApiProtocol,
   extractRequestBodyFields,
@@ -36,6 +36,21 @@ import {
 import { CONNECTION_CAPABILITY_RESPONSE_AUTH_V1 } from '@antseed/protocol/messages';
 import { buyerFault, peerFault } from './errors.js';
 import { adaptPeerFaultErrorResponse } from './peer-error-response.js';
+import {
+  WORKER_ASSIGN_PATH,
+  WORKER_REASSIGN_HEADER,
+  WORKER_SLOTS_FULL_CODE,
+  isWorkerReassign,
+  isWorkerUnavailable,
+  peerAnnouncesWorkerE2E,
+  peerServiceUsesWorkerE2E,
+  isWorkerE2EProvider,
+  type SealedWorkerRequest,
+  type WorkerE2EClient,
+  type WorkerRecipientKey,
+  WorkerStreamEndHold,
+  workerStreamFailedEvent,
+} from './worker-e2e.js';
 
 export interface RequestStreamResponseMetadata {
   streaming: boolean;
@@ -133,6 +148,8 @@ export interface BuyerRequestHandlerDeps {
    * consent to count their stake for this buyer on sellers' staked free tiers.
    */
   freeTierDelegationsHeader?: () => string | null;
+  /** Encrypts requests routed to a colony-pool provider to the pool's workers (see peerServiceUsesWorkerE2E). */
+  workerE2E?: WorkerE2EClient | null;
 }
 
 export const FREE_TIER_DELEGATIONS_HEADER = 'x-antseed-free-tier-delegations';
@@ -185,6 +202,9 @@ export class BuyerRequestHandler {
     const mux = this._deps.getMux(peer.peerId, conn);
     const verificationMux = this._deps.getVerificationMux(peer.peerId, conn);
     const negotiator = options?.controlPlane ? null : this._deps.negotiator;
+    // Before any payment frame can arrive: a seller announcing colony-pool
+    // workers is paid only for requests this buyer sent it (see trackPoolSellerRequest).
+    if (peerAnnouncesWorkerE2E(peer)) this._deps.negotiator?.bpm?.markWorkerSeller(peer.peerId);
     if (negotiator) {
       this._deps.registerPaymentMux(peer.peerId, negotiator.getOrCreatePaymentMux(peer.peerId, conn));
       // A retry reuses the request ID: an earlier covered attempt must not refuse this one's charge.
@@ -216,8 +236,8 @@ export class BuyerRequestHandler {
     };
 
     // Track which service the buyer requested so auth validation uses buyer's own pricing.
-    const requestedService = options?.controlPlane ? undefined : extractRequestedService(peer, req);
     const requestProtocol = options?.controlPlane ? null : detectRequestServiceApiProtocol(req);
+    const { requestedService, routedService, billingRoute, videoRoute, freeByPrice } = resolveRequestBilling(peer, req, options?.controlPlane === true);
     // Set when a video create is priced; reported on its accepted response so the caller can reserve it until delivery.
     let videoPriceUsdc: bigint | undefined;
     const adaptPeerResponse = (response: SerializedHttpResponse): SerializedHttpResponse => {
@@ -226,7 +246,7 @@ export class BuyerRequestHandler {
       const headers = Object.fromEntries(Object.entries(adapted.headers).filter(([name]) => name.toLowerCase() !== VIDEO_PRICE_HEADER));
       return { ...adapted, headers: { ...headers, [VIDEO_PRICE_HEADER]: videoPriceUsdc.toString() } };
     };
-    const billingRoute = requestedService ? selectBillingRoute(peer, req, requestedService) : null;
+    const explicitProvider = extractRequestedProvider(req);
     // Name the provider the request is billed under, so the seller serves it
     // through the same upstream instead of choosing one by itself. This also
     // replaces a provider the peer does not announce (see selectProviderForService).
@@ -234,14 +254,38 @@ export class BuyerRequestHandler {
       const headers = Object.fromEntries(Object.entries(req.headers).filter(([name]) => name.toLowerCase() !== "x-antseed-provider"));
       req = { ...req, headers: { ...headers, "x-antseed-provider": billingRoute.provider } };
     }
+    // Colony pools: a request routed to a colony-pool provider is encrypted to
+    // its workers, or not sent at all. Decided by the provider the request is
+    // routed to, not by whether this client can encrypt: an ordinary provider
+    // may offer the same model, but a pool must never see a prompt in the clear.
+    const workerService = !options?.controlPlane ? routedService : undefined;
+    // A route that fell back to a provider not offering the service is no proof plaintext is safe.
+    const offeringProvider = billingRoute && providerOffersService(peer, billingRoute.provider, billingRoute.service)
+      ? billingRoute.provider
+      : null;
+    // Judged by the provider the request goes out under: an old pin was replaced above.
+    const needsWorkerE2E = Boolean(workerService) && peerServiceUsesWorkerE2E(peer, {
+      explicitProvider,
+      sentProvider: extractRequestedProvider(req),
+      routedProvider: offeringProvider,
+    });
+    if (needsWorkerE2E && !this._deps.workerE2E) {
+      throw buyerFault(
+        `Service "${workerService}" on ${peer.peerId.slice(0, 12)}... is served by a colony pool, which needs worker encryption this client does not support`,
+        'invalid-request',
+      );
+    }
+    // Any other request to a pool seller: its payment claims must name it. Also once the seller
+    // stops announcing its pool: the buyer still pays it only for requests it can name.
+    const poolBpm = this._deps.negotiator?.bpm;
+    if (!options?.controlPlane && !needsWorkerE2E && (peerAnnouncesWorkerE2E(peer) || poolBpm?.isWorkerSeller(peer.peerId))) {
+      poolBpm?.trackPoolSellerRequest(peer.peerId, req.requestId);
+    }
     // Decide free vs paid from the resolved route (provider + protocol), mirroring
     // the seller's per-request gate so both sides classify the request the same way.
-    const videoRoute = nativeVideoRoute(req);
     if (videoRoute && !billingRoute?.unitModel) throw new Error('Video requests require advertised unit pricing');
     // Free by its announced price. A video retrieve is also free to send, but its job is paid.
-    const isFreeByPrice = requestedService
-      ? (billingRoute ? isBillingRouteFree(billingRoute) : isPeerServiceFree(peer, requestedService))
-      : false;
+    const isFreeByPrice = freeByPrice;
     const isFreeService = videoRoute?.action === 'retrieve' || isFreeByPrice;
     // A free video costs nothing: say so, so a caller does not hold its whole budget for it.
     if (videoRoute?.action === 'create' && isFreeService) videoPriceUsdc = 0n;
@@ -290,6 +334,69 @@ export class BuyerRequestHandler {
       ? this._deps.negotiator?.bpm?.videoJobDuration(peer.peerId, videoRoute.protocol, videoJobId)
       : undefined;
 
+    // Colony pools: encrypt to a few of the seller's workers so the seller only
+    // routes ciphertext. Everything above read the plaintext request; the
+    // request sent and the raw response stay on hand for ResponseAuth, which
+    // signs wire bytes.
+    const workerE2E = needsWorkerE2E ? this._deps.workerE2E! : null;
+    const plainReq = req;
+    let sealed: SealedWorkerRequest | null = null;
+    // Workers the pool handed this request back for, unsent, because they were busy while another was free.
+    const handedBack = new Set<string>();
+    // Workers were chosen (and reserved) for this request, though sealing it may still fail.
+    let reserved = false;
+    let wireResponse: SerializedHttpResponse | null = null;
+    // Workers and keys the latest attempt was encrypted to: a retry (after a payment, say) stays with them.
+    let sealedFor: readonly WorkerRecipientKey[] | null = null;
+    /** Seal the request for this attempt; only with `newWorkers` (a handback or a failover) may it go to workers it was not sealed for. */
+    const sealForAttempt = async (newWorkers: boolean): Promise<void> => {
+      if (!workerE2E || !workerService) return;
+      const bpm = this._deps.negotiator?.bpm;
+      // A free request is bound to the zero channel and carries no payment, even beside a paid channel
+      // with this seller: workers serve it only for a model the pool prices at zero, and owe it nothing.
+      const channelId = isFreeService ? null : bpm?.getActiveSession(peer.peerId)?.sessionId ?? null;
+      // Pays the workers for their earlier answers on this channel; they serve only so far ahead of it.
+      const latest = channelId ? bpm?.latestSpendingAuth(peer.peerId) : null;
+      const payment = latest && latest.channelId === channelId
+        ? { cumulativeAmount: latest.cumulativeAmount, metadata: latest.metadata, signature: latest.signature }
+        : null;
+      // Only a worker the channel can credit may answer, and choosing reserves it: the request is
+      // recorded in the same step, so concurrent requests can't credit more workers than a channel holds.
+      const chooseRecipients = (assigned: string[], limit: number): string[] => {
+        const recipients = (isFreeService ? assigned : bpm?.creditableWorkers(peer.peerId, assigned) ?? assigned).slice(0, limit);
+        // Only a worker it is encrypted for can answer it; the one that does is credited.
+        if (recipients.length > 0) {
+          bpm?.recordWorkerAttribution(peer.peerId, plainReq.requestId, recipients, isFreeService);
+          reserved = true;
+        }
+        return recipients;
+      };
+      // The pool the request is for: the one it names, else the one it was routed to. A request
+      // that names an ordinary provider without that model is left to the seller to place.
+      const provider = [explicitProvider, billingRoute?.provider].find((name) => name && isWorkerE2EProvider(peer, name));
+      // The assign call may be shared with other requests: it runs on the client's signal, and this
+      // request's own only stops it waiting.
+      sealed = await workerE2E.seal(peer, plainReq, workerService, (body, signal) => this.sendRequest(peer, {
+        requestId: `${plainReq.requestId}-assign`,
+        method: 'POST',
+        path: WORKER_ASSIGN_PATH,
+        // Assigned by the pool the request goes to.
+        headers: { 'content-type': 'application/json', ...(provider ? { 'x-antseed-provider': provider } : {}) },
+        body,
+      }, undefined, { controlPlane: true, signal }), channelId, {
+        payment,
+        chooseRecipients,
+        avoid: handedBack,
+        ...(sealedFor && !newWorkers ? { pin: sealedFor } : {}),
+        ...(options?.signal ? { signal: options.signal } : {}),
+      });
+      sealedFor = sealed.recipientKeys;
+      // Without the buyer's consent to reassignment, the pool must not be told it may hand the request back.
+      req = workerE2E.reassign
+        ? sealed.request
+        : { ...sealed.request, headers: Object.fromEntries(Object.entries(sealed.request.headers).filter(([name]) => name.toLowerCase() !== WORKER_REASSIGN_HEADER)) };
+    };
+
     let startTime = Date.now();
     // Whether the latest attempt reached the wire: a create given up before it is sent was never the seller's to accept.
     let attemptSent = false;
@@ -297,6 +404,12 @@ export class BuyerRequestHandler {
     const bpm = isFreeService ? undefined : this._deps.negotiator?.bpm;
 
     const executeRequest = (): Promise<SerializedHttpResponse> => new Promise<SerializedHttpResponse>((resolve, reject) => {
+      const session = sealed;
+      const rawChunks: Uint8Array[] = [];
+      let rawBytes = 0;
+      // The worker session a sealed SSE stream is opened with; null for any other stream.
+      let streamSession: SealedWorkerRequest | null = null;
+      let streamEndHold: WorkerStreamEndHold | null = null;
       const timeoutMs = this._config.requestTimeoutMs ?? DEFAULT_REQUEST_TIMEOUT_MS;
       const maxStreamBufferBytes = Math.max(1, this._config.maxStreamBufferBytes ?? 16 * 1024 * 1024);
       const maxStreamDurationMs = Math.max(1, this._config.maxStreamDurationMs ?? DEFAULT_MAX_STREAM_DURATION_MS);
@@ -353,9 +466,10 @@ export class BuyerRequestHandler {
         cleanupConnectionListener();
         debugWarn(`[BuyerRequest] Request ${req.requestId.slice(0, 8)} aborted by caller`);
         mux.cancelProxyRequest(req.requestId);
-        // The seller is not told, so it may finish the generation and bill it: bound that by what the request
-        // allows. Only when the caller gave the request up (see RequestExecutionOptions.signal): a timeout or a
-        // closed connection is the seller's to cause, and counting it would pay a seller for answering nothing.
+        // An ordinary seller is not told, so it may finish the generation and bill it (a colony pool is told,
+        // but may have finished first): bound that by what the request allows. Only when the caller gave the
+        // request up (see RequestExecutionOptions.signal): a timeout or a closed connection is the seller's
+        // to cause, and counting it would pay a seller for answering nothing.
         const callerGaveUp = (abortSignal?.reason as { name?: unknown } | undefined)?.name === 'AbortError';
         if (requestSent && callerGaveUp && negotiator && !isFreeService) {
           const partial = { ...(streamStartResponse ?? { requestId: req.requestId, statusCode: 200, headers: {} }), body: concatChunks(streamChunks) };
@@ -396,13 +510,15 @@ export class BuyerRequestHandler {
 
       resetTimeout(streamInitialResponseTimeoutMs);
 
-      const finish = (response: SerializedHttpResponse): void => {
+      const finish = (response: SerializedHttpResponse, raw: SerializedHttpResponse = response): void => {
         if (settled) return;
         settled = true;
         if (activeTimeout) clearTimeout(activeTimeout);
         cleanupAbortListener();
         cleanupConnectionListener();
         const cleaned = stripPeerControlledResponseHeaders(stripStreamingHeader(response));
+        // The wire bytes differ only for a sealed worker answer; receipts otherwise use the cleaned response.
+        wireResponse = raw === response ? null : stripPeerControlledResponseHeaders(stripStreamingHeader(raw));
         debugLog(`[BuyerRequest] Response for ${req.requestId.slice(0, 8)}: status=${cleaned.statusCode} (${Date.now() - startTime}ms, ${cleaned.body.length}b)`);
         resolve(cleaned);
       };
@@ -414,6 +530,13 @@ export class BuyerRequestHandler {
         cleanupAbortListener();
         cleanupConnectionListener();
         reject(error);
+      };
+      // A worker stream the buyer rejects ends for the client with an error event, after the deltas it already had.
+      const failSealedStream = (message: string, before?: Uint8Array): void => {
+        if (forwardStreamToCallbacks) {
+          callbacks?.onResponseChunk?.({ requestId: req.requestId, data: concatChunks([before ?? new Uint8Array(0), workerStreamFailedEvent(message)]), done: false });
+        }
+        fail(peerFault(message, 'peer-protocol-violation'));
       };
 
       // A paid request can wait at the seller while an opening reserve lands on-chain. When it
@@ -466,6 +589,20 @@ export class BuyerRequestHandler {
             streamBufferedBytes = 0;
             streamStartResponse = stripPeerControlledResponseHeaders(stripStreamingHeader(response));
             forwardStreamToCallbacks = response.statusCode < 400;
+            streamSession = (response.headers['content-type'] ?? '').includes('text/event-stream') ? session : null;
+            streamEndHold = streamSession && forwardStreamToCallbacks ? new WorkerStreamEndHold() : null;
+            // A worker's successful answer streams only as sealed SSE; anything else would skip decryption and verification.
+            if (session && response.statusCode < 400 && !streamSession) {
+              mux.cancelProxyRequest(req.requestId);
+              fail(peerFault(`Worker stream for ${req.requestId} is not sealed SSE`, 'peer-protocol-violation'));
+              return;
+            }
+            // Its bytes arrive only as sealed chunks: a start-frame body would reach the client unauthenticated.
+            if (session && response.statusCode < 400 && response.body.length > 0) {
+              mux.cancelProxyRequest(req.requestId);
+              fail(peerFault(`Worker stream for ${req.requestId} started with an unsealed body`, 'peer-protocol-violation'));
+              return;
+            }
             debugLog(`[BuyerRequest] Stream started for ${req.requestId.slice(0, 8)}; idle-timeout=${streamIdleTimeoutMs}ms`);
             resetTimeout(streamIdleTimeoutMs);
             if (forwardStreamToCallbacks) {
@@ -474,13 +611,25 @@ export class BuyerRequestHandler {
             return;
           }
 
+          let plainResponse = response;
+          if (session) {
+            try {
+              plainResponse = { ...response, body: session.openBody(response.body, response.statusCode) };
+              // Only the pool's own errors may arrive unsealed.
+              if (response.statusCode < 400 && !session.verified) throw new Error('unsealed success');
+              if (!session.usageConsistent) throw new Error('usage mismatch');
+            } catch {
+              fail(peerFault(`Worker response for ${req.requestId} failed verification`, 'peer-protocol-violation'));
+              return;
+            }
+          }
           callbacks?.onResponseStart?.(
             adaptPeerResponse(
-              stripPeerControlledResponseHeaders(stripStreamingHeader(response)),
+              stripPeerControlledResponseHeaders(stripStreamingHeader(plainResponse)),
             ),
             { streaming: false },
           );
-          finish(response);
+          finish(plainResponse, response);
         },
         async (chunk) => {
           if (settled) return;
@@ -508,8 +657,37 @@ export class BuyerRequestHandler {
             return;
           }
 
+          if (streamSession) {
+            // The wire bytes are kept for the response receipt: bound them too, since events
+            // the opener ignores add wire bytes without any plaintext.
+            rawBytes += chunk.data.length;
+            if (rawBytes > maxStreamBufferBytes) {
+              mux.cancelProxyRequest(req.requestId);
+              fail(buyerFault(`Stream ${req.requestId} exceeded max buffered size (${maxStreamBufferBytes} bytes)`, 'buyer-stream-limit'));
+              return;
+            }
+            rawChunks.push(chunk.data);
+            try {
+              chunk = { ...chunk, data: streamSession.pushStream(chunk.data, streamStartResponse!.statusCode) };
+            } catch {
+              mux.cancelProxyRequest(req.requestId);
+              failSealedStream(`Worker stream for ${req.requestId} failed verification`);
+              return;
+            }
+            // A sealed stream counts only if the worker's end marker verified and the billed usage is the worker's.
+            if (chunk.done && streamStartResponse!.statusCode < 400 && (!streamSession.verified || !streamSession.usageConsistent)) {
+              failSealedStream(
+                `Worker stream for ${req.requestId} ${streamSession.verified ? 'billed usage that differs from its worker\'s' : 'ended without its end marker'}`,
+                streamEndHold?.push(chunk.data),
+              );
+              return;
+            }
+          }
+
           if (forwardStreamToCallbacks) {
-            callbacks?.onResponseChunk?.(chunk);
+            // A worker stream's end reaches the client only with its last chunk, once that verified.
+            const held = streamEndHold?.push(chunk.data);
+            callbacks?.onResponseChunk?.(!held ? chunk : { ...chunk, data: chunk.done ? concatChunks([held, streamEndHold!.release()]) : held });
           }
 
           if (chunk.data.length > 0) {
@@ -540,8 +718,10 @@ export class BuyerRequestHandler {
           finish({
             ...streamStartResponse,
             body: concatChunks(streamChunks),
-          });
+          }, streamSession ? { ...streamStartResponse, body: concatChunks(rawChunks) } : undefined);
         },
+        // A colony pool is told when its request is cancelled, so its worker stops and frees the slot.
+        session ? { cancelRemotely: true } : undefined,
       );
       // Only once the send returned: one that throws (a closed connection) never left.
       attemptSent = true;
@@ -559,14 +739,88 @@ export class BuyerRequestHandler {
       bpm?.beginPaidRequest(peer.peerId);
       let answered = false;
       attemptSent = false;
+      // Tell the payment manager whether the worker's sealed answer verified:
+      // a NeedAuth for the request waits for this before it is signed.
+      const delivered = (session: SealedWorkerRequest | null): void => {
+        if (!session) return;
+        const verified = session.verified && session.usageConsistent;
+        this._deps.negotiator?.bpm?.recordWorkerDelivery(peer.peerId, plainReq.requestId, verified ? session.usage : null, session.worker);
+      };
+      const attempt = async (newWorkers = false): Promise<{ answer: SerializedHttpResponse; session: SealedWorkerRequest | null }> => {
+        try {
+          await sealForAttempt(newWorkers);
+        } catch (error) {
+          // Its chosen workers are released even when sealing failed after choosing them.
+          if (sealed || reserved) this._deps.negotiator?.bpm?.recordWorkerDelivery(peer.peerId, plainReq.requestId, null);
+          throw error;
+        }
+        const session: SealedWorkerRequest | null = sealed;
+        // Whether this attempt, the latest, reaches the wire.
+        attemptSent = false;
+        try {
+          return { answer: await executeRequest(), session };
+        } catch (error) {
+          if (session) this._deps.negotiator?.bpm?.recordWorkerDelivery(peer.peerId, plainReq.requestId, null);
+          throw error;
+        }
+      };
       try {
-        const answer = await executeRequest();
+        let first: Awaited<ReturnType<typeof attempt>>;
+        try {
+          first = await attempt();
+        } catch (error) {
+          // The channel credits as many workers as one can, and the pool now assigns others: settle
+          // and close it (its workers are paid with it), then take them on a new channel.
+          if ((error as { code?: unknown })?.code !== WORKER_SLOTS_FULL_CODE || !negotiator) throw error;
+          const bpm = negotiator.bpm;
+          const channelId = bpm?.getActiveSession(peer.peerId)?.sessionId;
+          if (!channelId || !bpm?.workerSlotsFull(peer.peerId)) throw error;
+          debugLog(`[BuyerRequest] channel ${channelId.slice(0, 18)}... credits the most workers it can; closing it for a new one`);
+          // Retiring the channel drops its requests' billing, this one's too: the retry is metered at the
+          // route it was priced on, not the new session's pricing, which may hold another provider's rate.
+          const billing = bpm.getRequestBilling(plainReq.requestId);
+          await negotiator.requestChannelClose(peer.peerId, conn, { channelId });
+          if (billing && !bpm.getRequestBilling(plainReq.requestId)) {
+            const { context, requestFacts, unitModel, tokenPricing, estimatedCostUsdc } = billing;
+            bpm.trackRequestBilling(plainReq.requestId, {
+              context,
+              ...(requestFacts ? { requestFacts } : {}),
+              ...(unitModel ? { unitModel } : {}),
+              ...(tokenPricing ? { tokenPricing } : {}),
+              ...(estimatedCostUsdc !== undefined ? { estimatedCostUsdc } : {}),
+            });
+          }
+          first = await attempt();
+        }
+        let { answer, session } = first;
+        // Handed back unsent (its worker busy, another free): encrypted for another of the held
+        // workers and sent again (a pool assigns up to 3), only when the buyer opted into that:
+        // nothing but the pool's word says the first worker never read it.
+        for (let reassigned = 0; workerE2E?.reassign && session && isWorkerReassign(answer) && reassigned < 2; reassigned++) {
+          for (const worker of session.recipients) handedBack.add(worker.toLowerCase());
+          delivered(session);
+          ({ answer, session } = await attempt(true));
+        }
+        if (session && isWorkerUnavailable(answer)) {
+          // None of the assigned workers could take it (the pool already tried each).
+          workerE2E!.forget(peer.peerId, workerService!);
+          // Take new ones, once, only if the buyer already lets several workers read a request.
+          if (workerE2E!.failover) {
+            delivered(session);
+            ({ answer, session } = await attempt(true));
+          }
+        }
         answered = true;
-        // Price what arrived before anything else runs: the seller's NeedAuth
-        // for it is the next frame, travels on another mux, and is judged
-        // against this. A 402 the buyer retries leaves nothing to charge.
-        if (negotiator && !isFreeService && !startsPaymentNegotiation(answer)) {
-          this._estimatePaidCost(negotiator, peer, req, answer, requestedService);
+        try {
+          // Price what arrived before anything else runs: the seller's NeedAuth
+          // for it is the next frame, travels on another mux, and is judged
+          // against this. A 402 the buyer retries leaves nothing to charge.
+          if (negotiator && !isFreeService && !startsPaymentNegotiation(answer)) {
+            this._estimatePaidCost(negotiator, peer, plainReq, answer, requestedService);
+          }
+        } finally {
+          // Only after it is priced: a NeedAuth waiting on the verification must find what is owed for it.
+          delivered(session);
         }
         return answer;
       } finally {
@@ -605,13 +859,14 @@ export class BuyerRequestHandler {
       return adaptPeerResponse(freeRoutePaymentRefusedResponse(response));
     }
 
+    // The answer the caller gets: the first attempt's, or the retry's once a 402 is paid.
+    let finalResponse = response;
     if (negotiator && startsPaymentNegotiation(response)) {
       // Parallel requests can leave the seller's spend several requests ahead
       // of the signed cumulative. Keep catching up while the gap shrinks or
       // the seller accepts more: other requests finishing can widen the gap
       // even while the buyer is paying.
       let paymentResponse = response;
-      let retriedResponse: SerializedHttpResponse;
       for (let retry = 1; ; retry++) {
         if (options?.onPaymentWait) {
           // A throw rejects the request here, before anything is signed or reserved.
@@ -623,38 +878,31 @@ export class BuyerRequestHandler {
           return adaptPeerResponse(result.response);
         }
         startTime = Date.now();
-        retriedResponse = await executeCountedRequest();
+        const retriedResponse = await executeCountedRequest();
         const previous = catchUpState(paymentResponse);
         const current = catchUpState(retriedResponse);
-        if (current == null || previous == null) break;
+        if (current == null || previous == null) {
+          finalResponse = retriedResponse;
+          break;
+        }
         const progressing = current.gap < previous.gap || current.accepted > previous.accepted;
         if (!progressing || retry >= MAX_CATCH_UP_RETRIES) {
           return adaptPeerResponse(catchUpIncompleteResponse(retriedResponse));
         }
         paymentResponse = retriedResponse;
       }
-      const retriedDelivered = this._recordVideoDelivery(peer, retriedResponse, trackedVideoRetrieve, videoDuration, videoRoute, videoJobId, req.requestId);
-      this._recordResponseAuth(
-        peer,
-        req,
-        retriedResponse,
-        requestedService,
-        verificationMux,
-        options?.captureResponseAuthPreimages === true,
-      );
-      return withVideoDelivered(adaptPeerResponse(retriedResponse), retriedDelivered);
     }
 
-    const videoDelivered = this._recordVideoDelivery(peer, response, trackedVideoRetrieve, videoDuration, videoRoute, videoJobId, req.requestId);
+    const videoDelivered = this._recordVideoDelivery(peer, finalResponse, trackedVideoRetrieve, videoDuration, videoRoute, videoJobId, req.requestId);
     this._recordResponseAuth(
       peer,
       req,
-      response,
+      wireResponse ?? finalResponse,
       requestedService,
       verificationMux,
       options?.captureResponseAuthPreimages === true,
     );
-    return withVideoDelivered(adaptPeerResponse(response), videoDelivered);
+    return withVideoDelivered(adaptPeerResponse(finalResponse), videoDelivered);
   }
 
   /**
@@ -825,16 +1073,28 @@ export function selectBillingRoute(
   const provider = selectProviderForService(peer, service, extractRequestedProvider(request), request);
   if (!provider) return null;
   const serviceApiProtocol = selectProtocolForService(peer, provider, service, request);
-  const unitModel = peer.providerServiceUnitBillingModels?.[provider]?.services[service]?.[serviceApiProtocol];
-  const tokenPricing = selectTokenPricing(peer, provider, service);
+  const pricing = resolveRoutePricing(peer, provider, service, serviceApiProtocol);
   const videoOptions = peer.providerServiceCapabilities?.[provider]?.services[service]?.video;
   return {
     sellerPeerId: peer.peerId,
     provider,
     service,
     serviceApiProtocol,
-    ...(unitModel ? { unitModel } : {}),
+    ...pricing,
     ...(videoOptions ? { videoOptions } : {}),
+  };
+}
+
+function resolveRoutePricing(
+  peer: BuyerPeerView,
+  provider: string,
+  service: string,
+  protocol: ServiceApiProtocol,
+): Pick<SelectedBillingRoute, 'tokenPricing' | 'unitModel'> {
+  const unitModel = peer.providerServiceUnitBillingModels?.[provider]?.services[service]?.[protocol];
+  const tokenPricing = selectTokenPricing(peer, provider, service);
+  return {
+    ...(unitModel ? { unitModel } : {}),
     ...(tokenPricing ? { tokenPricing } : {}),
   };
 }
@@ -1082,9 +1342,89 @@ function shouldExpectResponseAuth(
  * resolved token pricing is zero AND the unit model resolved for the selected
  * protocol is absent or free.
  */
-function isBillingRouteFree(route: SelectedBillingRoute): boolean {
+function isBillingRouteFree(route: Pick<SelectedBillingRoute, 'tokenPricing' | 'unitModel'>): boolean {
   return isZeroTokenPricing(route.tokenPricing)
     && (!route.unitModel || isFreeUnitBillingModel(route.unitModel));
+}
+
+function isResolvedServiceFree(
+  peer: BuyerPeerView,
+  service: string,
+  billingRoute: SelectedBillingRoute | null,
+): boolean {
+  return billingRoute ? isBillingRouteFree(billingRoute) : isPeerServiceFree(peer, service);
+}
+
+function providerAdvertisesService(peer: BuyerPeerView, candidate: string, service: string): boolean {
+  return Boolean(
+    peer.providerServiceApiProtocols?.[candidate]?.services?.[service]
+    || peer.providerServiceUnitBillingModels?.[candidate]?.services?.[service]
+    || peer.providerPricing?.[candidate]?.services?.[service],
+  );
+}
+
+/**
+ * Free/paid gate for a known `(provider, service, protocol)` tuple on `peer`,
+ * matching `selectBillingRoute` + `isBillingRouteFree` in `BuyerRequestHandler.sendRequest`.
+ */
+export function isRouteFreeByPrice(
+  peer: BuyerPeerView,
+  provider: string,
+  service: string,
+  protocol: ServiceApiProtocol,
+): boolean {
+  const candidates = [...new Set([
+    ...(peer.providers ?? []),
+    ...Object.keys(peer.providerPricing ?? {}),
+    ...Object.keys(peer.providerServiceApiProtocols ?? {}),
+    ...Object.keys(peer.providerServiceUnitBillingModels ?? {}),
+  ])];
+  const wanted = provider.toLowerCase();
+  const matchedProvider = (candidates.includes(provider) ? provider : undefined)
+    ?? candidates.find((candidate) => candidate.toLowerCase() === wanted && providerAdvertisesService(peer, candidate, service))
+    ?? candidates.find((candidate) => candidate.toLowerCase() === wanted)
+    ?? provider;
+  const pricing = resolveRoutePricing(peer, matchedProvider, service, protocol);
+  if (isNativeVideoProtocol(protocol) && !pricing.unitModel) return false;
+  return isBillingRouteFree(pricing);
+}
+
+function resolveRequestBilling(
+  peer: BuyerPeerView,
+  request: SerializedHttpRequest,
+  controlPlane = false,
+): {
+  requestedService: string | undefined;
+  /** The service the request is routed by: the seller trims the model name, so it is trimmed here too. */
+  routedService: string | undefined;
+  billingRoute: SelectedBillingRoute | null;
+  videoRoute: ReturnType<typeof nativeVideoRoute>;
+  freeByPrice: boolean;
+} {
+  const requestedService = controlPlane ? undefined : extractRequestedService(peer, request);
+  // Untrimmed, a padded pool-only model would fall back to another provider and be sent in the clear.
+  const routedService = requestedService?.trim() || requestedService;
+  const billingRoute = routedService ? selectBillingRoute(peer, request, routedService) : null;
+  const videoRoute = nativeVideoRoute(request);
+  const freeByPrice = requestedService ? isResolvedServiceFree(peer, requestedService, billingRoute) : false;
+  return { requestedService, routedService, billingRoute, videoRoute, freeByPrice };
+}
+
+/**
+ * Free/paid gate for a final serialized request to `peer`, mirroring the exact
+ * service extraction, billing-route resolution, and free predicate used in
+ * `BuyerRequestHandler.sendRequest`.
+ */
+export function isRequestFreeByPrice(
+  peer: BuyerPeerView,
+  request: SerializedHttpRequest,
+): boolean {
+  if (Object.keys(request.headers).some((name) => name.toLowerCase() === ANTSEED_SPENDING_AUTH_HEADER)) {
+    return false;
+  }
+  const { billingRoute, videoRoute, freeByPrice } = resolveRequestBilling(peer, request);
+  if (videoRoute && !billingRoute?.unitModel) return false;
+  return freeByPrice;
 }
 
 /** Fallback gate when no billing route could be resolved for the service. */

@@ -1,8 +1,8 @@
 /**
  * Wallet constants and pure helpers shared by the Antseed browser apps
  * (gateway console, payments pages, ANTS dashboard, desktop renderer).
- * No runtime dependencies; contract ABIs (which need viem) live in
- * `@antseed/wallet-config/abis`.
+ * No runtime dependencies but @antseed/protocol's plain-data colony-pool
+ * module; contract ABIs (which need viem) live in `@antseed/wallet-config/abis`.
  */
 
 /** Public WalletConnect Cloud project shared by the Antseed web apps. */
@@ -22,6 +22,9 @@ export const BASE_PUBLIC_RPC_URLS: readonly string[] = [
 ]
 
 const USDC_DECIMALS = 6
+
+// AntseedColonyPool's per-call epoch limit and batching, the same as @antseed/node's colony-pool-client.
+export { MAX_EPOCHS_PER_CLAIM, epochBatches } from '@antseed/protocol/colony-pool'
 
 /**
  * A dollar amount as USDC base units (6 decimals), computed on the digits (no

@@ -111,6 +111,8 @@ describe('StreamOutcome', () => {
       'event: error\ndata: {"type":"error","error":{"type":"overloaded_error"}}\n\n',
       'data: {"error":{"message":"upstream overloaded"}}\n\n',
       'event: response.failed\ndata: {"type":"response.failed"}\n\n',
+      // Named only by its event line: the data carries no type.
+      'event: response.failed\ndata: {"response":{"status":"failed"}}\n\n',
       'event: error\ndata: socket hang up\n\n',
     ]) {
       const outcome = new StreamOutcome();
@@ -121,6 +123,166 @@ describe('StreamOutcome', () => {
     const fine = new StreamOutcome();
     fine.observe(sse('data: {"choices":[{"delta":{"content":"the word \\"error\\": is fine here"}}]}\n\n'), 1);
     expect(fine.failed).toBe(false);
+  });
+
+  it('reads lines ended by CR alone, and a CRLF split across chunks, as LF', () => {
+    const crOnly = new StreamOutcome();
+    crOnly.observe(sse('data: {"choices":[{"delta":{"content":"partial"}}]}\r\r'), 1);
+    crOnly.observe(sse('event: response.failed\rdata: {"response":{"status":"failed"}}\r\r'), 2);
+    expect(crOnly.firstTokenAt).toBe(1);
+    expect(crOnly.failed).toBe(true);
+
+    for (const chunks of [
+      ['event: response.failed\r', '\ndata: {"response":{"status":"failed"}}\r\n\r\n'],
+      ['event: custom\r', '\n', 'data: {"response":{"status":"failed"}}\r\n\r\n'],
+      ['data: {"choices":[{"delta":{"content":"x"}}]}\r', '\n\r', '\nevent: response.failed\r\ndata: {}\r\n\r\n'],
+    ]) {
+      const split = new StreamOutcome();
+      const whole = new StreamOutcome();
+      split.observe(sse('data: {"choices":[{"delta":{"content":"partial"}}]}\r\n\r\n'), 1);
+      whole.observe(sse('data: {"choices":[{"delta":{"content":"partial"}}]}\n\n'), 1);
+      for (const chunk of chunks) split.observe(sse(chunk), 2);
+      whole.observe(sse(chunks.join('').replace(/\r\n/g, '\n')), 2);
+      expect([split.failed, split.firstTokenAt], chunks.join('|')).toEqual([whole.failed, whole.firstTokenAt]);
+    }
+  });
+
+  it('joins multiline SSE data lines before classifying failures, while keeping standalone JSON lines', () => {
+    // Multiline response.failed split across data: lines and across chunks, with no event: line.
+    const multiline = new StreamOutcome();
+    multiline.observe(sse('data: {"choices":[{"delta":{"content":"partial"}}]}\n\n'), 1);
+    multiline.observe(sse('data: {\n'), 2);
+    multiline.observe(sse('data:   "type": "response.failed",\n'), 3);
+    multiline.observe(sse('data:   "response": {"status": "failed"}\n'), 4);
+    multiline.observe(sse('data: }\n\n'), 5);
+    expect(multiline.firstTokenAt).toBe(1);
+    expect(multiline.failed).toBe(true);
+
+    // A pretty-printed multiline object carrying a nested error-shaped line is not a top-level error.
+    const nested = new StreamOutcome();
+    nested.observe(sse(
+      'data: {"choices":[{"delta":{"content":"hi"}}],"items":[\n'
+      + 'data: {"error":{"message":"not top-level"}}\n'
+      + 'data: ]}\n\n',
+    ), 1);
+    expect(nested.firstTokenAt).toBe(1);
+    expect(nested.failed).toBe(false);
+
+    // A line-delimited stream without blank lines still reports standalone errors and TTFT on finish.
+    const lineDelimited = new StreamOutcome();
+    lineDelimited.observe(sse(
+      'data: {"choices":[{"delta":{"content":"partial"}}]}\n'
+      + 'data: {"error":{"message":"boom"}}\n',
+    ), 1);
+    lineDelimited.finish(2);
+    expect(lineDelimited.firstTokenAt).toBe(1);
+    expect(lineDelimited.failed).toBe(true);
+
+    // Single-line event without trailing blank line preserves arrival timestamp on finish().
+    const singleNoBlank = new StreamOutcome();
+    singleNoBlank.observe(sse('data: {"choices":[{"delta":{"content":"early"}}]}\n'), 100);
+    singleNoBlank.finish(5_000);
+    expect(singleNoBlank.firstTokenAt).toBe(100);
+    expect(singleNoBlank.failed).toBe(false);
+  });
+
+  it('handles >64 KiB errors and first-token events consistently whole or chunked', () => {
+    const big = 'x'.repeat(100 * 1024);
+    const bigToken = `data: {"choices":[{"delta":{"content":"${big}"}}]}\n\n`;
+    const bigError = `data: {"error":{"message":"${big}"}}\n\n`;
+    const lineDelimitedBigError = `data: {"choices":[{"delta":{"content":"ok"}}]}\ndata: {"error":{"message":"${big}"}}\n`;
+
+    for (const chunkSize of [undefined, 16 * 1024]) {
+      const feed = (text: string, now: number, outcome: StreamOutcome) => {
+        const bytes = sse(text);
+        const step = chunkSize ?? bytes.length;
+        for (let i = 0; i < bytes.length; i += step) {
+          outcome.observe(bytes.subarray(i, i + step), now);
+        }
+      };
+
+      const tokenOutcome = new StreamOutcome();
+      feed(bigToken, 42, tokenOutcome);
+      expect(tokenOutcome.firstTokenAt, `token chunkSize=${chunkSize}`).toBe(42);
+      expect(tokenOutcome.failed, `token chunkSize=${chunkSize}`).toBe(false);
+
+      const errorOutcome = new StreamOutcome();
+      feed(bigError, 42, errorOutcome);
+      expect(errorOutcome.failed, `error chunkSize=${chunkSize}`).toBe(true);
+
+      const ldOutcome = new StreamOutcome();
+      feed(lineDelimitedBigError, 42, ldOutcome);
+      ldOutcome.finish(99);
+      expect(ldOutcome.firstTokenAt, `ld chunkSize=${chunkSize}`).toBe(42);
+      expect(ldOutcome.failed, `ld chunkSize=${chunkSize}`).toBe(true);
+    }
+  });
+
+  it('stamps firstTokenAt from data arrival time even when the blank separator arrives later', () => {
+    const delayedBlank = new StreamOutcome();
+    delayedBlank.observe(sse('data: {"choices":[{"delta":{"content":"hi"}}]}\n'), 100);
+    delayedBlank.observe(sse('\n'), 900);
+    expect(delayedBlank.firstTokenAt).toBe(100);
+    expect(delayedBlank.failed).toBe(false);
+
+    const multilineDelayedBlank = new StreamOutcome();
+    multilineDelayedBlank.observe(sse('data: {\n'), 100);
+    multilineDelayedBlank.observe(sse('data: "choices":[{"delta":{"content":"hi"}}]\n'), 150);
+    multilineDelayedBlank.observe(sse('data: }\n'), 200);
+    multilineDelayedBlank.observe(sse('\n'), 900);
+    expect(multilineDelayedBlank.firstTokenAt).toBe(200);
+    expect(multilineDelayedBlank.failed).toBe(false);
+  });
+
+  it('preserves standalone tokens and errors across oversized lines without false positives on pretty-printed JSON', () => {
+    const huge = 'x'.repeat(4 * 1024 * 1024 + 100);
+    const tokenLine = 'data: {"choices":[{"delta":{"content":"hi"}}]}\n';
+    const hugeLine = `data: {"choices":[{"delta":{"content":"${huge}"}}]}\n`;
+    const errorLine = 'data: {"error":{"message":"boom"}}\n';
+
+    // Normal line 1, oversized line 2, small error line 3 (whole and chunked).
+    for (const step of [undefined, 64 * 1024]) {
+      const outcome = new StreamOutcome();
+      const feedChunked = (text: string, now: number) => {
+        const bytes = sse(text);
+        const size = step ?? bytes.length;
+        for (let i = 0; i < bytes.length; i += size) outcome.observe(bytes.subarray(i, i + size), now);
+      };
+      feedChunked(tokenLine, 100);
+      feedChunked(hugeLine, 200);
+      feedChunked(errorLine, 300);
+      outcome.finish(400);
+      expect(outcome.firstTokenAt, `step=${step}`).toBe(100);
+      expect(outcome.failed, `step=${step}`).toBe(true);
+    }
+
+    // Oversized line 1 followed by error line 2.
+    const hugeFirstErr = new StreamOutcome();
+    hugeFirstErr.observe(sse(hugeLine), 100);
+    hugeFirstErr.observe(sse(errorLine), 200);
+    hugeFirstErr.finish(300);
+    expect(hugeFirstErr.failed).toBe(true);
+
+    // Oversized line 1 followed by token line 2 and error line 3 (even with a truncated tail line).
+    const hugeFirstTokenErr = new StreamOutcome();
+    hugeFirstTokenErr.observe(sse(hugeLine), 100);
+    hugeFirstTokenErr.observe(sse(tokenLine), 200);
+    hugeFirstTokenErr.observe(sse(errorLine), 300);
+    hugeFirstTokenErr.observe(sse('data: {"choices":[{"delta":{"content":"cut'), 350);
+    hugeFirstTokenErr.finish(400);
+    expect(hugeFirstTokenErr.firstTokenAt).toBe(200);
+    expect(hugeFirstTokenErr.failed).toBe(true);
+
+    // Pretty-printed >4 MiB JSON with a nested error object does not falsely mark failed.
+    const prettyOpen = new StreamOutcome();
+    prettyOpen.observe(sse(`data: {\ndata: "content":"${huge}",\ndata: "items":[\ndata: {"error":{"message":"not top-level"}}\ndata: ]\ndata: }\n\n`), 100);
+    prettyOpen.finish(200);
+    expect(prettyOpen.failed).toBe(false);
+
+    const prettyHugeFirst = new StreamOutcome();
+    prettyHugeFirst.observe(sse(`data: {"content":"${huge}","items":[\ndata: {"error":{"message":"not top-level"}}\ndata: ]}\n\n`), 100);
+    prettyHugeFirst.finish(200);
+    expect(prettyHugeFirst.failed).toBe(false);
   });
 });
 

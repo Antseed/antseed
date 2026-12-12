@@ -15,7 +15,7 @@ export default function Top(): JSX.Element {
       eyebrow="OpenRouter alternative"
       title={['A permissionless, peer-to-peer', 'alternative to OpenRouter.']}
       titleSize="long"
-      sub="Same OpenAI-compatible API. Any provider can join. Pay per request in USDC. No central account, independent providers, open peer-to-peer routing."
+      sub="Same OpenAI-compatible API. Any provider can join. Pay per request by card or USDC. No central account, independent providers, open peer-to-peer routing."
       actions={<>
         <Button href="/docs/install/" size="page">Install Antseed&nbsp;→</Button>
         <Button href={livePrices.href} variant="ghost" size="page">Live pricing&nbsp;↗</Button>
