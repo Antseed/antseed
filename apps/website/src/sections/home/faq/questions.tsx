@@ -34,7 +34,7 @@ export const HOME_QUESTIONS: readonly FaqItem[] = [
   },
   {
     question: "Isn't this just like P2P file sharing? Netflix killed that.",
-    answer: "Netflix and Spotify won because humans are happy to pay a simple subscription for a clean UI. Agents don't care about UI. An agent just needs the service, the price, and the reliability, and on those axes an open P2P network with no middleman and no markup wins every time.",
+    answer: "Netflix and Spotify won because humans are happy to pay a simple subscription for a clean UI. Agents don't care about UI. An agent just needs the service, the price, and the reliability, and on those axes an open P2P network with no middleman wins every time. Buyers pay the provider's own price. The protocol fee today is 4%, taken out of the provider's payout.",
   },
   {
     question: 'Is Antseed built for agents specifically?',

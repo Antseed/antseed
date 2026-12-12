@@ -6,10 +6,28 @@ This project uses selective package publishing. Each release entry lists the pub
 
 ## Unreleased
 
+### Changed
+
+- Website: the /apps page description now says what the page is for search engines and AI answers: "Antseed Gateway is an OpenAI-compatible API gateway", with fallback across providers and one console for keys and budgets. It previously opened on lower cost and never used the phrase people search for.
+
 ### Fixed
 
 - Desktop: Home's savings count all your usage on this computer, as **Requests** and **Spent, all time** already do. Before, they priced only what went through the gateway's keys, so tools pointed straight at the local buyer proxy, or usage from before the gateway, could leave "<$0.01 saved" next to a large spend. A remote gateway shows its own figures, as before.
+- Antseed Colony: switching to another model no longer announces the new model while the previous one is still loaded. A reconnect in between offered the new service with the old checkpoint's attestation, which the pool refused, so the Mac kept rejoining without serving; it now offers nothing until the new model loads.
+- Website: the home FAQ answer to "Isn't this just like P2P file sharing?" no longer says the network has "no markup", which contradicted the 4% protocol fee shown on the same page. It now says buyers pay the provider's own price and the protocol fee today is 4%, taken out of the provider's payout.
+- Desktop Studio: the project chat shows the agent at work on the ant above the message box, instead of a second, small walking ant under the messages. The ant keeps its thinking face until the request ends, shows the request's current step beside it, and looks happy only when a reply has finished. The main chat keeps its walking ant.
 - Buyer proxy (`@antseed/api-adapter`, `@antseed/cli`): an Anthropic Messages request translated for an OpenAI Chat Completions seller keeps the prompt cache breakpoints its client declared — including request-level automatic caching (`cache_control`) and validated `ttl` (`'5m'` or `'1h'`) — as `cache_control: { type: 'ephemeral' }` on the exact system blocks, message parts, tool results and tool definitions the client marked, instead of dropping them. Multi-block system prompts and messages stay split around each breakpoint so unmarked suffixes remain unmarked; a marked tool call closes the prefix on the last non-blank text of its assistant message when there is any (and is omitted when no text precedes it), while images and empty or whitespace-only text are never marked and a marker on an image, blank text, or a discarded block or tool is omitted rather than moved onto unmarked content. Nothing is marked that the client did not mark. The adapter keeps them only when asked (`chatCacheControl`), which the buyer proxy does for this translation.
+- OpenAI-compatible provider: Venice's FLUX 3.1 image models (`flux-3-1-image`, `flux-3-1-image-fast`) are recognised as image models, so sellers can list them as image services (with an edit model) instead of failing to load the provider.
+
+## 2026-12-12 — provider-colony-pool 0.1.2
+
+### Packages
+
+- `@antseed/provider-colony-pool@0.1.2`
+
+### Fixed
+
+- Colony pools (`@antseed/provider-colony-pool`): the reference worker (`antseed-pool-worker`) passes the pool's join check with thinking models such as Qwen3.5 behind Ollama or mlx_lm.server. It now asks its local server for the check with thinking off (`reasoning_effort: "none"` and `chat_template_kwargs.enable_thinking: false`); before, the model spent the check's 16 tokens reasoning, answered nothing, and the pool never routed to it.
 
 ## 2026-12-12 — provider-colony-pool 0.1.1
 
