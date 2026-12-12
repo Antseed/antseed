@@ -800,3 +800,129 @@ describe('BuyerRequestHandler seller timing', () => {
     expect(connection.off).toHaveBeenCalledWith('stateChange', expect.any(Function));
   });
 });
+
+describe('BuyerRequestHandler on a connection that fails before the request goes out', () => {
+  type StateListener = (state: ConnectionState) => void;
+  /** A connection that, like PeerConnection, refuses to send once it is down and reports its state changes. */
+  function makeConnection(name: string) {
+    const listeners = new Set<StateListener>();
+    const connection = {
+      name,
+      state: ConnectionState.Open as ConnectionState,
+      channelBinding: null,
+      on: vi.fn((_event: string, listener: StateListener) => { listeners.add(listener); }),
+      off: vi.fn((_event: string, listener: StateListener) => { listeners.delete(listener); }),
+      send: vi.fn((_data: Uint8Array) => {
+        if (connection.state !== ConnectionState.Open) throw new Error(`Cannot send in state ${connection.state}`);
+      }),
+      fail(): void {
+        connection.state = ConnectionState.Failed;
+        for (const listener of [...listeners]) listener(ConnectionState.Failed);
+      },
+    };
+    return connection;
+  }
+  type FakeConnection = ReturnType<typeof makeConnection>;
+
+  /** Each getConnection hands out the next connection; each mux sends through its own connection, as ProxyMux does. */
+  function setup(connections: FakeConnection[], answers: Array<SerializedHttpResponse | null>) {
+    const { negotiator, handle402 } = makeHandler([]);
+    const queue = [...answers];
+    const sentOn: string[] = [];
+    const getConnection = vi.fn(async () => connections[Math.min(getConnection.mock.calls.length - 1, connections.length - 1)]! as never);
+    const handler = new BuyerRequestHandler({}, {
+      localPeerId: toPeerId('4'.repeat(40)),
+      negotiator: negotiator as never,
+      verificationStorage: null,
+      verificationSampler: null,
+      getConnection,
+      getMux: (_peerId, connection) => ({
+        sendProxyRequest: (_request: SerializedHttpRequest, onResponse: ProxyAnswer) => {
+          (connection as unknown as FakeConnection).send(new Uint8Array(1));
+          sentOn.push((connection as unknown as FakeConnection).name);
+          const answer = queue.shift();
+          // null: the seller has not answered yet.
+          if (answer) onResponse(answer, { streamingStart: false });
+        },
+        cancelProxyRequest: vi.fn(),
+        activeRequestCount: () => 1,
+      }) as never,
+      getVerificationMux: () => ({ waitForResponseAuth: vi.fn(() => new Promise(() => {})) }) as never,
+      registerPaymentMux: vi.fn(),
+    });
+    return { handler, negotiator, handle402, getConnection, sentOn };
+  }
+
+  it('sends the paid retry on a new connection when the connection failed while the 402 was paid', async () => {
+    const first = makeConnection('first');
+    const second = makeConnection('second');
+    const { handler, handle402, getConnection, negotiator, sentOn } = setup([first, second], [PAYMENT_REQUIRED, ACCEPTED]);
+    // The connection drops while the buyer signs and waits for the reserve.
+    handle402.mockImplementation(async () => {
+      first.fail();
+      return { action: 'retry' as const };
+    });
+
+    expect((await handler.sendRequest(makePeer(), makeRequest())).statusCode).toBe(200);
+    expect(sentOn).toEqual(['first', 'second']);
+    expect(getConnection).toHaveBeenCalledTimes(2);
+    // Payment frames for the retry go out on the new connection too.
+    expect(negotiator.getOrCreatePaymentMux).toHaveBeenLastCalledWith(makePeer().peerId, second);
+  });
+
+  it('sends on a new connection, set up again, when the connection failed while the request was prepared', async () => {
+    const first = makeConnection('first');
+    const second = makeConnection('second');
+    const { handler, negotiator, getConnection, sentOn } = setup([first, second], [response(200, { ok: true })]);
+    // A free request opens its free-usage channel first; the connection drops meanwhile.
+    negotiator.prepareFreeUsageOpen.mockImplementationOnce(async () => { first.fail(); });
+
+    const free = chatPeer({ inputUsdPerMillion: 0, outputUsdPerMillion: 0 });
+    expect((await handler.sendRequest(free, chatRequest())).statusCode).toBe(200);
+    expect(sentOn).toEqual(['second']);
+    expect(getConnection).toHaveBeenCalledTimes(2);
+    expect(negotiator.prepareFreeUsageOpen).toHaveBeenLastCalledWith(free, second, null);
+  });
+
+  it('sends once more on a new connection when the send finds the transport already gone', async () => {
+    const first = makeConnection('first');
+    const second = makeConnection('second');
+    // The socket died before the connection's state said so: the send fails the connection and throws.
+    first.send.mockImplementation(() => {
+      first.fail();
+      throw new Error('Cannot send to peer: no writable transport');
+    });
+    const { handler, getConnection, sentOn } = setup([first, second], [ACCEPTED]);
+
+    expect((await handler.sendRequest(makePeer(), makeRequest())).statusCode).toBe(200);
+    expect(sentOn).toEqual(['second']);
+    expect(getConnection).toHaveBeenCalledTimes(2);
+  });
+
+  it('does not send a request again when its connection failed after it was sent', async () => {
+    const first = makeConnection('first');
+    const { handler, getConnection, sentOn } = setup([first, makeConnection('second')], [null]);
+
+    const pending = handler.sendRequest(makePeer(), makeRequest());
+    await vi.waitFor(() => expect(sentOn).toEqual(['first']));
+    first.fail();
+
+    await expect(pending).rejects.toThrow(/failed during request/);
+    expect(getConnection).toHaveBeenCalledOnce();
+  });
+
+  it('ends with a connection error, not a raw send error, when every new connection is down too', async () => {
+    const down = (name: string) => {
+      const connection = makeConnection(name);
+      connection.state = ConnectionState.Failed;
+      return connection;
+    };
+    const { handler, getConnection, sentOn } = setup([down('first'), down('second'), down('third')], [ACCEPTED]);
+
+    const err = await handler.sendRequest(makePeer(), makeRequest()).catch((e: unknown) => e as Error);
+    expect(err.message).toMatch(/^Connection to \S+ failed before request video-request was sent$/);
+    expect(sentOn).toEqual([]);
+    // The first connection, a replacement, and one more after the send found it down.
+    expect(getConnection).toHaveBeenCalledTimes(3);
+  });
+});

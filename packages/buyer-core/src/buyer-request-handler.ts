@@ -133,6 +133,11 @@ const DEFAULT_REQUEST_TIMEOUT_MS = 5 * 60_000;
 const DEFAULT_MAX_STREAM_DURATION_MS = 30 * 60_000;
 const DEFAULT_RESPONSE_AUTH_GRACE_MS = 30_000;
 
+/** A connection in one of these states can no longer send. */
+function isConnectionDown(state: ConnectionState): boolean {
+  return state === ConnectionState.Closing || state === ConnectionState.Closed || state === ConnectionState.Failed;
+}
+
 export interface BuyerRequestHandlerDeps {
   localPeerId: PeerId;
   negotiator: BuyerPaymentNegotiator | null;
@@ -191,16 +196,20 @@ export class BuyerRequestHandler {
     const opName = callbacks ? "sendRequestStream" : "sendRequest";
     debugLog(`[BuyerRequest] ${opName} ${req.method} ${req.path} → peer ${peer.peerId.slice(0, 12)}... (reqId=${req.requestId.slice(0, 8)})`);
 
-    const conn = await this._deps.getConnection(peer);
+    // Replaced (with its muxes) when it fails before the request is sent: see reconnect.
+    let conn = await this._deps.getConnection(peer);
     debugLog(`[BuyerRequest] Connection to ${peer.peerId.slice(0, 12)}... state=${conn.state}`);
-    if (options?.channelBinding !== undefined && conn.channelBinding !== options.channelBinding) {
-      throw buyerFault(
-        `Connection to ${peer.peerId.slice(0, 12)}... is not the one its TEE attestation covered; verify the seller again`,
-        'buyer-tee-connection-changed',
-      );
-    }
-    const mux = this._deps.getMux(peer.peerId, conn);
-    const verificationMux = this._deps.getVerificationMux(peer.peerId, conn);
+    const checkChannelBinding = (connection: BuyerConnection): void => {
+      if (options?.channelBinding !== undefined && connection.channelBinding !== options.channelBinding) {
+        throw buyerFault(
+          `Connection to ${peer.peerId.slice(0, 12)}... is not the one its TEE attestation covered; verify the seller again`,
+          'buyer-tee-connection-changed',
+        );
+      }
+    };
+    checkChannelBinding(conn);
+    let mux = this._deps.getMux(peer.peerId, conn);
+    let verificationMux = this._deps.getVerificationMux(peer.peerId, conn);
     const negotiator = options?.controlPlane ? null : this._deps.negotiator;
     // Before any payment frame can arrive: a seller announcing colony-pool
     // workers is paid only for requests this buyer sent it (see trackPoolSellerRequest).
@@ -218,9 +227,15 @@ export class BuyerRequestHandler {
       req = { ...req, headers: cleanHeaders };
     }
 
+    // What this request sets up on its connection, done again on a replacement connection.
+    const connectionSetup: Array<(connection: BuyerConnection) => Promise<void> | void> = [];
     if (externalSpendingAuth && negotiator) {
-      debugLog(`[BuyerRequest] Applying external spending auth for ${peer.peerId.slice(0, 12)}...`);
-      await negotiator.applyExternalSpendingAuth(peer, conn, externalSpendingAuth);
+      const applyExternalAuth = (connection: BuyerConnection): Promise<void> => {
+        debugLog(`[BuyerRequest] Applying external spending auth for ${peer.peerId.slice(0, 12)}...`);
+        return negotiator.applyExternalSpendingAuth(peer, connection, externalSpendingAuth);
+      };
+      connectionSetup.push(applyExternalAuth);
+      await applyExternalAuth(conn);
     }
 
     // Only this node's own delegations reach the seller, never a client's copy.
@@ -292,11 +307,15 @@ export class BuyerRequestHandler {
     if (negotiator && requestedService) {
       if (isFreeService) {
         negotiator.trackFreeUsageRequestService(req.requestId, requestedService);
-        try {
-          await negotiator.prepareFreeUsageOpen(peer, conn, delegationsHeader);
-        } catch (err) {
-          debugWarn(`[BuyerRequest] Failed to prepare free usage channel for ${peer.peerId.slice(0, 12)}...: ${err instanceof Error ? err.message : err}`);
-        }
+        const prepareFreeUsage = async (connection: BuyerConnection): Promise<void> => {
+          try {
+            await negotiator.prepareFreeUsageOpen(peer, connection, delegationsHeader);
+          } catch (err) {
+            debugWarn(`[BuyerRequest] Failed to prepare free usage channel for ${peer.peerId.slice(0, 12)}...: ${err instanceof Error ? err.message : err}`);
+          }
+        };
+        connectionSetup.push(prepareFreeUsage);
+        await prepareFreeUsage(conn);
       } else {
         if (
           isUnitBilledProtocol(requestProtocol)
@@ -315,12 +334,33 @@ export class BuyerRequestHandler {
       }
     } else if (requestedService && isFreeService && this._deps.freeUsageManager) {
       this._deps.freeUsageManager.trackRequestService(req.requestId, requestedService);
-      try {
-        this._prepareDirectFreeUsageOpen(peer, conn, delegationsHeader);
-      } catch (err) {
-        debugWarn(`[BuyerRequest] Failed to prepare free usage channel for ${peer.peerId.slice(0, 12)}...: ${err instanceof Error ? err.message : err}`);
-      }
+      const prepareFreeUsage = (connection: BuyerConnection): void => {
+        try {
+          this._prepareDirectFreeUsageOpen(peer, connection, delegationsHeader);
+        } catch (err) {
+          debugWarn(`[BuyerRequest] Failed to prepare free usage channel for ${peer.peerId.slice(0, 12)}...: ${err instanceof Error ? err.message : err}`);
+        }
+      };
+      connectionSetup.push(prepareFreeUsage);
+      prepareFreeUsage(conn);
     }
+
+    /**
+     * The connection can fail while the request waits to go out: sealing it for a colony pool's
+     * workers (whose assign call may fail with it and fall back to a cached assignment), or a 402
+     * negotiation. Nothing of the attempt has reached the seller then, so it goes out on a new
+     * connection, as a new request would, instead of failing on the dead one. Called only once the
+     * connection is down: a live one must not cost the request an await (see sendOnLiveConnection).
+     */
+    const reconnect = async (): Promise<void> => {
+      debugWarn(`[BuyerRequest] Connection to ${peer.peerId.slice(0, 12)}... ${conn.state} before ${req.requestId.slice(0, 8)} was sent; reconnecting`);
+      conn = await this._deps.getConnection(peer);
+      checkChannelBinding(conn);
+      mux = this._deps.getMux(peer.peerId, conn);
+      verificationMux = this._deps.getVerificationMux(peer.peerId, conn);
+      if (negotiator) this._deps.registerPaymentMux(peer.peerId, negotiator.getOrCreatePaymentMux(peer.peerId, conn));
+      for (const setup of connectionSetup) await setup(conn);
+    };
 
     // A retrieve is free to send, but delivering the finished video triggers
     // the job's charge. Bind it to the accepted job so that charge is checked
@@ -404,6 +444,9 @@ export class BuyerRequestHandler {
     const bpm = isFreeService ? undefined : this._deps.negotiator?.bpm;
 
     const executeRequest = (): Promise<SerializedHttpResponse> => new Promise<SerializedHttpResponse>((resolve, reject) => {
+      // This attempt's own: a later attempt may go out on a replacement connection.
+      const connection = conn;
+      const requestMux = mux;
       const session = sealed;
       const rawChunks: Uint8Array[] = [];
       let rawBytes = 0;
@@ -431,8 +474,8 @@ export class BuyerRequestHandler {
       let abortListenerAttached = false;
       let connectionStateListenerAttached = false;
       const hasConnectionStateEvents =
-        typeof (conn as { on?: unknown }).on === "function"
-        && typeof (conn as { off?: unknown }).off === "function";
+        typeof (connection as { on?: unknown }).on === "function"
+        && typeof (connection as { off?: unknown }).off === "function";
 
       const cleanupAbortListener = (): void => {
         if (abortSignal && abortListenerAttached) {
@@ -442,7 +485,7 @@ export class BuyerRequestHandler {
       };
       const cleanupConnectionListener = (): void => {
         if (!connectionStateListenerAttached) return;
-        conn.off("stateChange", onConnectionStateChange);
+        connection.off("stateChange", onConnectionStateChange);
         connectionStateListenerAttached = false;
       };
       const onConnectionStateChange = (state: ConnectionState): void => {
@@ -454,7 +497,7 @@ export class BuyerRequestHandler {
         if (activeTimeout) clearTimeout(activeTimeout);
         cleanupAbortListener();
         cleanupConnectionListener();
-        mux.cancelProxyRequest(req.requestId);
+        requestMux.cancelProxyRequest(req.requestId);
         reject(new Error(`Connection to ${peer.peerId} ${state.toLowerCase()} during request ${req.requestId}`));
       };
 
@@ -465,7 +508,7 @@ export class BuyerRequestHandler {
         cleanupAbortListener();
         cleanupConnectionListener();
         debugWarn(`[BuyerRequest] Request ${req.requestId.slice(0, 8)} aborted by caller`);
-        mux.cancelProxyRequest(req.requestId);
+        requestMux.cancelProxyRequest(req.requestId);
         // An ordinary seller is not told, so it may finish the generation and bill it (a colony pool is told,
         // but may have finished first): bound that by what the request allows. Only when the caller gave the
         // request up (see RequestExecutionOptions.signal): a timeout or a closed connection is the seller's
@@ -487,7 +530,7 @@ export class BuyerRequestHandler {
         abortListenerAttached = true;
       }
       if (hasConnectionStateEvents) {
-        conn.on("stateChange", onConnectionStateChange);
+        connection.on("stateChange", onConnectionStateChange);
         connectionStateListenerAttached = true;
       }
 
@@ -503,7 +546,7 @@ export class BuyerRequestHandler {
             `[BuyerRequest] Request ${req.requestId.slice(0, 8)} timed out after ${Date.now() - startTime}ms `
             + `(timeout=${activeTimeoutMs}ms, stream=${callbacks ? "true" : "false"}, streamStarted=${streamStarted ? "true" : "false"}, buffered=${streamBufferedBytes}b)`,
           );
-          mux.cancelProxyRequest(req.requestId);
+          requestMux.cancelProxyRequest(req.requestId);
           reject(new Error(`Request ${req.requestId} timed out`));
         }, ms);
       };
@@ -561,8 +604,14 @@ export class BuyerRequestHandler {
         if (settled) return;
       }
 
+      // A connection that went down since the attempt began sends nothing: end the attempt here, with its timer
+      // and listeners, so the caller can send it on a new connection.
+      if (isConnectionDown(connection.state)) {
+        fail(new Error(`Connection to ${peer.peerId} ${connection.state} before request ${req.requestId} was sent`));
+        return;
+      }
       requestSent = true;
-      mux.sendProxyRequest(
+      requestMux.sendProxyRequest(
         req,
         (response: SerializedHttpResponse, metadata) => {
           if (settled) return;
@@ -579,7 +628,7 @@ export class BuyerRequestHandler {
                 if (streamStarted || !callbacks?.onResponseChunk || response.statusCode !== 200 || response.body.length || response.headers[VIDEO_DOWNLOAD_STREAM_HEADER] !== VIDEO_DOWNLOAD_STREAM_VERSION || response.headers['content-type'] !== 'video/mp4') throw new Error('Invalid video stream');
                 downloadHash = createStreamingResponseHash(stripPeerControlledResponseHeaders(response));
               } catch (error) {
-                mux.cancelProxyRequest(req.requestId);
+                requestMux.cancelProxyRequest(req.requestId);
                 fail(error as Error);
                 return;
               }
@@ -593,13 +642,13 @@ export class BuyerRequestHandler {
             streamEndHold = streamSession && forwardStreamToCallbacks ? new WorkerStreamEndHold() : null;
             // A worker's successful answer streams only as sealed SSE; anything else would skip decryption and verification.
             if (session && response.statusCode < 400 && !streamSession) {
-              mux.cancelProxyRequest(req.requestId);
+              requestMux.cancelProxyRequest(req.requestId);
               fail(peerFault(`Worker stream for ${req.requestId} is not sealed SSE`, 'peer-protocol-violation'));
               return;
             }
             // Its bytes arrive only as sealed chunks: a start-frame body would reach the client unauthenticated.
             if (session && response.statusCode < 400 && response.body.length > 0) {
-              mux.cancelProxyRequest(req.requestId);
+              requestMux.cancelProxyRequest(req.requestId);
               fail(peerFault(`Worker stream for ${req.requestId} started with an unsealed body`, 'peer-protocol-violation'));
               return;
             }
@@ -643,7 +692,7 @@ export class BuyerRequestHandler {
               await callbacks!.onResponseChunk!(chunk);
               if (chunk.done) finish({ ...streamStartResponse!, body: new Uint8Array(0), streamedBody: downloadHash.finish() });
             } catch (error) {
-              mux.cancelProxyRequest(req.requestId);
+              requestMux.cancelProxyRequest(req.requestId);
               fail(error as Error);
             }
             return;
@@ -652,7 +701,7 @@ export class BuyerRequestHandler {
           resetTimeout(streamIdleTimeoutMs);
 
           if (Date.now() - streamStartedAtMs > maxStreamDurationMs) {
-            mux.cancelProxyRequest(req.requestId);
+            requestMux.cancelProxyRequest(req.requestId);
             fail(new Error(`Stream ${req.requestId} exceeded max duration (${maxStreamDurationMs}ms)`));
             return;
           }
@@ -662,7 +711,7 @@ export class BuyerRequestHandler {
             // the opener ignores add wire bytes without any plaintext.
             rawBytes += chunk.data.length;
             if (rawBytes > maxStreamBufferBytes) {
-              mux.cancelProxyRequest(req.requestId);
+              requestMux.cancelProxyRequest(req.requestId);
               fail(buyerFault(`Stream ${req.requestId} exceeded max buffered size (${maxStreamBufferBytes} bytes)`, 'buyer-stream-limit'));
               return;
             }
@@ -670,7 +719,7 @@ export class BuyerRequestHandler {
             try {
               chunk = { ...chunk, data: streamSession.pushStream(chunk.data, streamStartResponse!.statusCode) };
             } catch {
-              mux.cancelProxyRequest(req.requestId);
+              requestMux.cancelProxyRequest(req.requestId);
               failSealedStream(`Worker stream for ${req.requestId} failed verification`);
               return;
             }
@@ -694,7 +743,7 @@ export class BuyerRequestHandler {
             const nextBufferedBytes = streamBufferedBytes + chunk.data.length;
             const enforceBufferLimit = !forwardStreamToCallbacks || !callbacks?.onResponseChunk;
             if (enforceBufferLimit && nextBufferedBytes > maxStreamBufferBytes) {
-              mux.cancelProxyRequest(req.requestId);
+              requestMux.cancelProxyRequest(req.requestId);
               fail(buyerFault(
                 `Stream ${req.requestId} exceeded max buffered size (${maxStreamBufferBytes} bytes)`,
                 'buyer-stream-limit',
@@ -727,6 +776,24 @@ export class BuyerRequestHandler {
       attemptSent = true;
     });
 
+    /**
+     * Send the attempt on a live connection. An attempt that never reached the wire because its
+     * connection was down (it went down meanwhile, or the send found the transport gone before the
+     * connection's state said so) goes out once more on a new connection. One whose connection fails
+     * after it was sent is not sent again: the seller may already be serving it. On a live connection
+     * the answer is the attempt's own promise, with no await added: a seller's cost frame can arrive
+     * in the same chunk as the answer, and the answer must be priced before that frame is judged.
+     */
+    const sendOnLiveConnection = (): Promise<SerializedHttpResponse> => {
+      const resend = (error: unknown): Promise<SerializedHttpResponse> => {
+        if (attemptSent || options?.signal?.aborted || !isConnectionDown(conn.state)) throw error;
+        return reconnect().then(executeRequest);
+      };
+      if (isConnectionDown(conn.state)) return reconnect().then(() => executeRequest().catch(resend));
+      const sent = executeRequest();
+      return attemptSent ? sent : sent.catch(resend);
+    };
+
     // A control-plane call is never charged, so it is not named to the payment manager.
     const paidRequestId = negotiator ? req.requestId : undefined;
     // Provider video APIs may use HTTP 402 for their own errors; only start
@@ -758,7 +825,7 @@ export class BuyerRequestHandler {
         // Whether this attempt, the latest, reaches the wire.
         attemptSent = false;
         try {
-          return { answer: await executeRequest(), session };
+          return { answer: await sendOnLiveConnection(), session };
         } catch (error) {
           if (session) this._deps.negotiator?.bpm?.recordWorkerDelivery(peer.peerId, plainReq.requestId, null);
           throw error;
@@ -779,6 +846,7 @@ export class BuyerRequestHandler {
           // Retiring the channel drops its requests' billing, this one's too: the retry is metered at the
           // route it was priced on, not the new session's pricing, which may hold another provider's rate.
           const billing = bpm.getRequestBilling(plainReq.requestId);
+          if (isConnectionDown(conn.state)) await reconnect();
           await negotiator.requestChannelClose(peer.peerId, conn, { channelId });
           if (billing && !bpm.getRequestBilling(plainReq.requestId)) {
             const { context, requestFacts, unitModel, tokenPricing, estimatedCostUsdc } = billing;
@@ -873,6 +941,8 @@ export class BuyerRequestHandler {
           options.onPaymentWait();
           if (options.signal?.aborted) throw new Error(`Request ${req.requestId} aborted`);
         }
+        // Its payment frames go out on the connection the retry is sent on.
+        if (isConnectionDown(conn.state)) await reconnect();
         const result = await negotiator.handle402(paymentResponse, peer, conn, req, mux.activeRequestCount() + 1);
         if (result.action === 'return') {
           return adaptPeerResponse(result.response);
