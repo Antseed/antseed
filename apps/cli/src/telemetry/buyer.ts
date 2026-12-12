@@ -150,7 +150,7 @@ export class RequestTrace {
   sellerTier: SellerTier = 'unknown'
   firstByteAtMs: number | null = null
   streamed = false
-  interrupted: 'seller' | 'buyer' | 'cancelled' | null = null
+  interrupted: 'seller' | 'request' | 'buyer' | 'cancelled' | null = null
   failureText = ''
   failureKind: 'http_error' | 'network_error' | 'timeout' = 'http_error'
   /** The running attempt's error answer was marked as the buyer's own fault. */
@@ -246,6 +246,8 @@ export class RequestTrace {
         outcome = 'cancelled'
       } else if (interrupted === 'seller') {
         failureReason = hadOutput ? 'seller_dropped_mid_answer' : 'seller_dropped_before_output'
+      } else if (interrupted === 'request') {
+        failureReason = 'request_rejected'
       } else if (interrupted === 'buyer') {
         failureReason = 'local_error'
       } else if (statusCode >= 400) {
@@ -361,7 +363,7 @@ export class RequestTrace {
     let httpStatus: number | undefined
     if (outcome === 'failed') {
       if (this.interrupted !== null && statusCode < 400) {
-        failureReason = this.interrupted === 'buyer' ? 'local_error' : 'seller_dropped_mid_answer'
+        failureReason = this.interrupted === 'buyer' ? 'local_error' : this.interrupted === 'request' ? 'request_rejected' : 'seller_dropped_mid_answer'
       } else {
         const signal = { kind: this.failureKind, statusCode }
         failureReason = this.buyerFaultAnswer ? 'local_error' : classifyFailureReason(signal, this.failureText, {

@@ -1335,6 +1335,7 @@ describe('BuyerPaymentNegotiator', () => {
       expect(bpm.recordObservedUnitUsage).toHaveBeenCalledWith(
         'req-image-unmatched',
         { units: { output_images: 1 } },
+        peer.peerId,
       );
       expect(bpm.recordAndPersistTokens).toHaveBeenCalledWith(peer.peerId, 100, 200);
       expect((negotiator as any)._lastResponseCost.has(peer.peerId)).toBe(false);

@@ -1,4 +1,5 @@
 import type { SellerStreamVerdict, StreamAnswerState } from './response-quality.js'
+import type { StreamFailurePolicy } from './stream-failure-policy.js'
 
 /**
  * A dispatch to one seller that finished: the buyer proxy's own result, also
@@ -15,7 +16,9 @@ import type { SellerStreamVerdict, StreamAnswerState } from './response-quality.
  * - `seller-interrupted`: the seller never completed the answer, so it is no
  *   proof it served the request: `stream-error` (its stream broke after its
  *   headers, or carried an error event) or `missing-end-signal` (its stream
- *   ended without its protocol's end signal).
+ *   ended without its protocol's end signal). `streamFailurePolicy` says whom
+ *   the failure counts against when the stream carried a structured upstream
+ *   error (`streamFailurePolicy` in `stream-failure-policy.ts`).
  * - `buyer-interrupted`: the buyer's own side broke the stream.
  * - `cancelled`: the client went away.
  */
@@ -23,13 +26,25 @@ export type CompletedPeerDispatch =
   | { done: true; outcome: 'completed' }
   | { done: true; outcome: 'empty' }
   | { done: true; outcome: 'incomplete-client-answer'; reason: 'empty' | 'unfinished' }
-  | { done: true; outcome: 'seller-interrupted'; reason: 'stream-error' | 'missing-end-signal' }
+  | {
+    done: true; outcome: 'seller-interrupted'; reason: 'stream-error' | 'missing-end-signal'
+    /**
+     * Set only when the failure is counted other than as the seller's broken stream: a rate
+     * limit, or an upstream error of request or unknown cause. Absent: the seller's, like a
+     * transport failure.
+     */
+    streamFailurePolicy?: StreamFailurePolicy
+  }
   | { done: true; outcome: 'buyer-interrupted' | 'cancelled' }
 
-/** Whose side broke an answer that never completed; null for one that did. */
-export function dispatchInterruption(result: CompletedPeerDispatch): 'seller' | 'buyer' | 'cancelled' | null {
+/**
+ * Whose side broke an answer that never completed; null for one that did.
+ * `request`: the seller's stream ended on an upstream error the request caused
+ * (`attribution: 'neutral'`), which is no seller's fault.
+ */
+export function dispatchInterruption(result: CompletedPeerDispatch): 'seller' | 'request' | 'buyer' | 'cancelled' | null {
   switch (result.outcome) {
-    case 'seller-interrupted': return 'seller'
+    case 'seller-interrupted': return result.streamFailurePolicy?.attribution === 'neutral' ? 'request' : 'seller'
     case 'buyer-interrupted': return 'buyer'
     case 'cancelled': return 'cancelled'
     case 'completed':

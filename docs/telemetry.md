@@ -122,7 +122,8 @@ Every event, from every product, includes this envelope:
   Reliability fields, all classified on device:
   - `failure_reason`: `none`, `out_of_credits`, `model_needs_paid` (balance
     is zero and no free seller serves the model), `seller_dropped_before_output`,
-    `seller_dropped_mid_answer`, `seller_5xx`, `request_rejected` (other 4xx),
+    `seller_dropped_mid_answer`, `seller_5xx`, `request_rejected` (other 4xx,
+    or a streamed `200` that ended on an error the request caused),
     `rate_limited`, `no_seller_available`, `no_seller_yet` (no peers were
     discovered yet), `seller_unreachable`, `timeout`, `local_error` (a buyer-side
     fault such as inactive payments) or `unknown`.

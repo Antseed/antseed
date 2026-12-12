@@ -461,6 +461,140 @@ describe('seller request handler', () => {
     expect(performance).toMatchObject({ requests: 2, successRate: 0.5 });
     expect(performance.firstTokenMsP50).toBeGreaterThanOrEqual(55);
   });
+
+  it('marks pre-content EOF 2xx SSE as failed in servicePerformance and finishes the buyer token limit hold with 0 tokens', async () => {
+    const tracker = new ServicePerformanceTracker();
+    const encoder = new TextEncoder();
+    const finishSpy = vi.fn();
+    const sellerBuyerLimiter = {
+      admit: vi.fn(() => ({ admitted: true as const, reservation: { finish: finishSpy } })),
+    };
+    const body = encoder.encode('event: message_start\ndata: {"type":"message_start","message":{"content":[],"usage":{"input_tokens":50000,"output_tokens":0}}}\n\n');
+    const handler = new SellerRequestHandler({
+      identity: identityFromPrivateKeyHex('11'.repeat(32)),
+      providers: [provider({
+        serviceApiProtocols: { 'test-model': ['anthropic-messages'] },
+        handleRequestStream: async (req, callbacks) => {
+          const headers = { 'content-type': 'text/event-stream' };
+          callbacks.onResponseStart({ requestId: req.requestId, statusCode: 200, headers, body: new Uint8Array(0) });
+          await callbacks.onResponseChunk({ requestId: req.requestId, data: body, done: false });
+          await callbacks.onResponseChunk({ requestId: req.requestId, data: new Uint8Array(0), done: true });
+          return { requestId: req.requestId, statusCode: 200, headers, body };
+        },
+      })],
+      sellerPaymentManager: null,
+      sessionTracker: null,
+      channelsClient: null,
+      announcer: null,
+      servicePerformance: tracker,
+      sellerBuyerLimiter: sellerBuyerLimiter as never,
+      emit: () => false,
+    });
+    const conn = { send: vi.fn(), hasRemoteCapability: vi.fn(() => false) };
+    const { mux } = handler.handleConnection(conn as any, '22'.repeat(20), { sendNeedAuth: vi.fn(), sendPaymentRequired: vi.fn() } as any, new VerificationMux(conn as any));
+    await mux.handleFrame({
+      type: MessageType.HttpRequest,
+      messageId: 1,
+      payload: encodeHttpRequest({
+        requestId: 'req-pre-eof', method: 'POST', path: '/v1/messages',
+        headers: { 'content-type': 'application/json' },
+        body: new TextEncoder().encode(JSON.stringify({ model: 'test-model', stream: true, messages: [{ role: 'user', content: 'hi' }] })),
+      }),
+    });
+
+    const performance = tracker.performance('openai', 'test-model')!;
+    expect(performance).toMatchObject({ requests: 1, successRate: 0 });
+    expect(finishSpy).toHaveBeenCalledTimes(1);
+    expect(finishSpy).toHaveBeenCalledWith(0);
+  });
+
+  it('distinguishes provider exception before content (hold=0) vs after content (hold=estimate) and flags empty omitted-content-type stream as failed', async () => {
+    const encoder = new TextEncoder();
+    const runWith = async (prov: Provider) => {
+      const tracker = new ServicePerformanceTracker();
+      const finishSpy = vi.fn();
+      const sellerBuyerLimiter = {
+        admit: vi.fn(() => ({ admitted: true as const, reservation: { finish: finishSpy } })),
+      };
+      const handler = new SellerRequestHandler({
+        identity: identityFromPrivateKeyHex('11'.repeat(32)),
+        providers: [prov],
+        sellerPaymentManager: null,
+        sessionTracker: null,
+        channelsClient: null,
+        announcer: null,
+        servicePerformance: tracker,
+        sellerBuyerLimiter: sellerBuyerLimiter as never,
+        emit: () => false,
+      });
+      const conn = { send: vi.fn(), hasRemoteCapability: vi.fn(() => false) };
+      const { mux } = handler.handleConnection(conn as any, '22'.repeat(20), { sendNeedAuth: vi.fn(), sendPaymentRequired: vi.fn() } as any, new VerificationMux(conn as any));
+      await mux.handleFrame({
+        type: MessageType.HttpRequest,
+        messageId: 1,
+        payload: encodeHttpRequest({
+          requestId: 'req-throw', method: 'POST', path: '/v1/messages',
+          headers: { 'content-type': 'application/json' },
+          body: encoder.encode(JSON.stringify({ model: 'test-model', stream: true, messages: [{ role: 'user', content: 'hello world '.repeat(20) }] })),
+        }),
+      });
+      return { performance: tracker.performance('openai', 'test-model')!, finishCalls: finishSpy.mock.calls };
+    };
+
+    // 1. Provider throws BEFORE any content -> earlyFailedStream=true, buyer-limit hold finishes at 0.
+    const beforeRes = await runWith(provider({
+      serviceApiProtocols: { 'test-model': ['anthropic-messages'] },
+      handleRequestStream: async (req, callbacks) => {
+        callbacks.onResponseStart({ requestId: req.requestId, statusCode: 200, headers: { 'content-type': 'text/event-stream' }, body: new Uint8Array(0) });
+        await callbacks.onResponseChunk({ requestId: req.requestId, data: encoder.encode('event: message_start\ndata: {"type":"message_start","message":{"content":[]}}\n\n'), done: false });
+        throw new Error('upstream reset before content');
+      },
+    }));
+    expect(beforeRes.performance).toMatchObject({ requests: 1, successRate: 0 });
+    expect(beforeRes.finishCalls).toEqual([[0]]);
+
+    // 2. Provider throws AFTER streaming text content -> earlyFailedStream=false, buyer-limit hold falls back to estimate (> 0).
+    const afterRes = await runWith(provider({
+      serviceApiProtocols: { 'test-model': ['anthropic-messages'] },
+      handleRequestStream: async (req, callbacks) => {
+        callbacks.onResponseStart({ requestId: req.requestId, statusCode: 200, headers: { 'content-type': 'text/event-stream' }, body: new Uint8Array(0) });
+        await callbacks.onResponseChunk({ requestId: req.requestId, data: encoder.encode('event: content_block_delta\ndata: {"type":"content_block_delta","delta":{"type":"text_delta","text":"partial answer"}}\n\n'), done: false });
+        throw new Error('upstream reset mid-stream');
+      },
+    }));
+    expect(afterRes.performance).toMatchObject({ requests: 1, successRate: 0 });
+    expect(afterRes.finishCalls).toHaveLength(1);
+    expect(afterRes.finishCalls[0]![0]).toBeGreaterThan(0);
+
+    // 3. Empty 2xx streaming response with omitted content-type -> earlyFailedStream=true, ok=false, hold=0.
+    const emptyRes = await runWith(provider({
+      serviceApiProtocols: { 'test-model': ['anthropic-messages'] },
+      handleRequestStream: async (req, callbacks) => {
+        callbacks.onResponseStart({ requestId: req.requestId, statusCode: 200, headers: {}, body: new Uint8Array(0) });
+        await callbacks.onResponseChunk({ requestId: req.requestId, data: new Uint8Array(0), done: true });
+        return { requestId: req.requestId, statusCode: 200, headers: {}, body: new Uint8Array(0) };
+      },
+    }));
+    expect(emptyRes.performance).toMatchObject({ requests: 1, successRate: 0 });
+    expect(emptyRes.finishCalls).toEqual([[0]]);
+
+    // 4. Content only in withheld done:true chunk before provider throws -> never forwarded, so earlyFailedStream=true and hold=0.
+    const heldDoneThrowRes = await runWith(provider({
+      serviceApiProtocols: { 'test-model': ['anthropic-messages'] },
+      handleRequestStream: async (req, callbacks) => {
+        callbacks.onResponseStart({ requestId: req.requestId, statusCode: 200, headers: { 'content-type': 'text/event-stream' }, body: new Uint8Array(0) });
+        await callbacks.onResponseChunk({ requestId: req.requestId, data: encoder.encode('event: message_start\ndata: {"type":"message_start","message":{"content":[]}}\n\n'), done: false });
+        await callbacks.onResponseChunk({
+          requestId: req.requestId,
+          data: encoder.encode('event: content_block_delta\ndata: {"type":"content_block_delta","delta":{"type":"text_delta","text":"never sent"}}\n\n'),
+          done: true,
+        });
+        throw new Error('provider failed before forwarding final chunk');
+      },
+    }));
+    expect(heldDoneThrowRes.performance).toMatchObject({ requests: 1, successRate: 0 });
+    expect(heldDoneThrowRes.finishCalls).toEqual([[0]]);
+  });
 });
 
 describe('SellerHealthBook samples without a first-token time', () => {

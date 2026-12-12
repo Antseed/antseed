@@ -2,6 +2,7 @@ import { describe, expect, it, vi } from 'vitest';
 import { Wallet } from 'ethers';
 import { makeChannelsDomain, signReserveAuth } from '@antseed/protocol/signatures';
 import { BuyerPaymentNegotiator } from './buyer-payment-negotiator.js';
+import { isEarlyFailedSseResponse } from '@antseed/api-adapter';
 import { BuyerPaymentManager } from './buyer-payment-manager.js';
 import type { BuyerConnection, BuyerPeerView } from './interfaces.js';
 import { ConnectionState, toPeerId } from '@antseed/protocol';
@@ -448,6 +449,94 @@ describe('BuyerPaymentNegotiator', () => {
       negotiator.trackRequestBillingContext(request, 'wan-2.5', route);
       expect(bpm.trackRequestBilling).toHaveBeenCalledTimes(2);
       expect(bpm.trackRequestBilling.mock.calls[0]![1]).toMatchObject({ estimatedCostUsdc: 800_000n });
+    });
+  });
+
+  describe('isEarlyFailedSseResponse', () => {
+    const enc = new TextEncoder();
+
+    it('detects pre-content stream errors and premature EOF with or without content-type: text/event-stream', () => {
+      // Responses response.failed with omitted content-type
+      expect(isEarlyFailedSseResponse({
+        statusCode: 200,
+        headers: {},
+        body: enc.encode(
+          'event: response.created\ndata: {"type":"response.created","response":{"status":"in_progress","output":[]}}\n\n' +
+          'event: response.failed\ndata: {"type":"response.failed","response":{"status":"failed","error":{"code":"server_is_overloaded"}}}\n\n',
+        ),
+      })).toBe(true);
+
+      // Anthropic message_start with input_tokens -> event: error
+      expect(isEarlyFailedSseResponse({
+        statusCode: 200,
+        headers: { 'content-type': 'text/event-stream' },
+        body: enc.encode(
+          'event: message_start\ndata: {"type":"message_start","message":{"content":[],"usage":{"input_tokens":50000,"output_tokens":0}}}\n\n' +
+          'event: error\ndata: {"type":"error","error":{"type":"overloaded_error"}}\n\n',
+        ),
+      })).toBe(true);
+
+      // Anthropic pre-content premature EOF (message_start only, no content, no message_stop)
+      expect(isEarlyFailedSseResponse({
+        statusCode: 200,
+        headers: { 'content-type': 'text/event-stream' },
+        body: enc.encode(
+          'event: message_start\ndata: {"type":"message_start","message":{"content":[],"usage":{"input_tokens":50000,"output_tokens":0}}}\n\n',
+        ),
+      })).toBe(true);
+
+      // Chat role-only opening followed by inline error
+      expect(isEarlyFailedSseResponse({
+        statusCode: 200,
+        headers: {},
+        body: enc.encode(
+          'data: {"choices":[{"index":0,"delta":{"role":"assistant"},"finish_reason":null}]}\n\n' +
+          'data: {"error":{"message":"overloaded"}}\n\n',
+        ),
+      })).toBe(true);
+
+      // Keepalive-only SSE stream
+      expect(isEarlyFailedSseResponse({
+        statusCode: 200,
+        headers: { 'content-type': 'text/event-stream' },
+        body: enc.encode(': keepalive\n\n'),
+      })).toBe(true);
+    });
+
+    it('returns false once content was delivered, on clean terminal streams, and on JSON/non-2xx bodies', () => {
+      // Mid-stream error AFTER content was delivered
+      expect(isEarlyFailedSseResponse({
+        statusCode: 200,
+        headers: { 'content-type': 'text/event-stream' },
+        body: enc.encode(
+          'data: {"choices":[{"index":0,"delta":{"content":"Seeds"}}]}\n\n' +
+          'event: error\ndata: upstream dropped\n\n',
+        ),
+      })).toBe(false);
+
+      // Clean response.incomplete (e.g. max_output_tokens)
+      expect(isEarlyFailedSseResponse({
+        statusCode: 200,
+        headers: { 'content-type': 'text/event-stream' },
+        body: enc.encode(
+          'event: response.created\ndata: {"type":"response.created","response":{"status":"in_progress","output":[]}}\n\n' +
+          'event: response.incomplete\ndata: {"type":"response.incomplete","response":{"status":"incomplete","incomplete_details":{"reason":"max_output_tokens"},"output":[]}}\n\n',
+        ),
+      })).toBe(false);
+
+      // Normal JSON body (even with error field)
+      expect(isEarlyFailedSseResponse({
+        statusCode: 200,
+        headers: { 'content-type': 'application/json' },
+        body: enc.encode(JSON.stringify({ id: 'resp_1', output: [] })),
+      })).toBe(false);
+
+      // Non-2xx status
+      expect(isEarlyFailedSseResponse({
+        statusCode: 500,
+        headers: { 'content-type': 'text/event-stream' },
+        body: enc.encode('event: error\ndata: boom\n\n'),
+      })).toBe(false);
     });
   });
 });

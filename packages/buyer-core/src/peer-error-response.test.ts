@@ -113,3 +113,90 @@ describe('video job holds', () => {
     expect(JSON.parse(new TextDecoder().decode(adapted.body)).error.antseed_fault).toBe('peer');
   });
 });
+
+describe('request errors shared with the stream classifier', () => {
+  const respond = (statusCode: number, body: unknown, headers: Record<string, string> = { 'content-type': 'application/json' }) => ({
+    requestId: 'r1',
+    statusCode,
+    headers,
+    body: new TextEncoder().encode(typeof body === 'string' ? body : JSON.stringify(body)),
+  });
+  /** True when the seller's own error reaches the client unwrapped, as one the user can act on. */
+  const passesThrough = (response: ReturnType<typeof respond>): boolean => {
+    const adapted = adaptPeerFaultErrorResponse(response, 'openai-chat-completions');
+    expect(adapted.headers['x-antseed-fault-attribution']).toBe('peer');
+    return new TextDecoder().decode(adapted.body) === new TextDecoder().decode(response.body);
+  };
+
+  it.each([
+    'context_length_exceeded',
+    'model_context_window_exceeded',
+    'invalid_prompt',
+    'string_above_max_length',
+    'invalid_value',
+    'missing_required_parameter',
+    'invalid_image_format',
+    'image_parse_error',
+  ])('passes a canonical request code %s through, like the stream classifier', (code) => {
+    expect(passesThrough(respond(400, { error: { code, message: 'bad input' } }))).toBe(true);
+  });
+
+  it('reads the code and the type separately: a canonical type decides when the code is private', () => {
+    expect(passesThrough(respond(400, { error: { code: 'vendor_custom_rule', type: 'invalid_request_error', message: 'Rejected' } }))).toBe(true);
+    expect(passesThrough(respond(400, { type: 'error', error: { type: 'invalid_request_error', message: 'Rejected' } }))).toBe(true);
+    expect(passesThrough(respond(400, { error: 'invalid_request' }))).toBe(true);
+  });
+
+  it('wraps unknown, seller-caused and contradictory errors as peer failures', () => {
+    expect(passesThrough(respond(400, { error: { code: 'vendor_custom_rule', message: 'Rejected' } }))).toBe(false);
+    expect(passesThrough(respond(503, { error: { type: 'overloaded_error', message: 'Overloaded' } }))).toBe(false);
+    expect(passesThrough(respond(400, { error: { code: 'context_length_exceeded', type: 'server_error', message: 'Mixed' } }))).toBe(false);
+    // A free-form message is never read.
+    expect(passesThrough(respond(500, { error: { message: 'invalid_request_error: prompt too long' } }))).toBe(false);
+  });
+
+  it.each([
+    [401, 'invalid_api_key'],
+    [401, 'authentication_error'],
+    [403, 'permission_error'],
+    [404, 'model_not_found'],
+  ] as const)("wraps the seller's own %s %s under invalid_request_error as a peer failure, never as the buyer's mistake", (status, code) => {
+    const response = respond(status, { error: { type: 'invalid_request_error', code, message: 'Upstream key rejected' } });
+    expect(passesThrough(response)).toBe(false);
+    const adapted = JSON.parse(new TextDecoder().decode(adaptPeerFaultErrorResponse(response, 'openai-chat-completions').body));
+    expect(adapted.error.antseed_fault).toBe('peer');
+    expect(adapted.error.peer_status).toBe(status);
+    expect(adapted.error.code).toBe(code);
+    // As a type, the same identifiers are the seller's too.
+    expect(passesThrough(respond(status, { error: { type: code, message: 'Upstream key rejected' } }))).toBe(false);
+  });
+
+  it('reads an integer HTTP status in the error code', () => {
+    expect(passesThrough(respond(400, { error: { code: 400, message: 'Bad input' } }))).toBe(true);
+    expect(passesThrough(respond(500, { error: { code: 422, message: 'Unprocessable' } }))).toBe(true);
+    for (const [status, code] of [[429, 429], [503, 503], [502, 500], [400, 404], [400, 418]] as const) {
+      expect(passesThrough(respond(status, { error: { code, message: 'Upstream said no' } })), `${status}/${code}`).toBe(false);
+    }
+    // Not an integer: no code at all.
+    expect(passesThrough(respond(500, { error: { code: 400.5, message: 'Odd' } }))).toBe(false);
+  });
+
+  it('keeps HTTP-only rules: 413 and 422, the upload timeout, video holds only on 409', () => {
+    expect(passesThrough(respond(413, { error: { code: 'vendor_custom_rule', message: 'Too large' } }))).toBe(true);
+    expect(passesThrough(respond(422, { error: { message: 'Unprocessable' } }))).toBe(true);
+    expect(passesThrough(respond(504, { error: { code: 'upstream_upload_timeout', message: 'Upload too slow' } }))).toBe(true);
+    // The upload timeout is HTTP-only: the stream classifier treats a timeout as the seller's.
+    expect(passesThrough(respond(504, { error: { code: 'timeout', message: 'Timed out' } }))).toBe(false);
+    expect(passesThrough(respond(409, { error: { code: 'video_jobs_uncollected', message: 'Hold' } }))).toBe(true);
+  });
+
+  it('keeps payment and free-tier handling ahead of the request classification', () => {
+    const payment = respond(402, { error: 'payment_required' });
+    expect(adaptPeerFaultErrorResponse(payment, 'openai-chat-completions')).toBe(payment);
+    const freeTier = adaptPeerFaultErrorResponse(respond(429, { error: { code: 'free_tier_exhausted', type: 'invalid_request_error' }, limit: 10, windowMs: 86_400_000 }), 'openai-chat-completions');
+    const body = JSON.parse(new TextDecoder().decode(freeTier.body));
+    expect(body.error.code).toBe('free_tier_exhausted');
+    expect(body.error.type).toBe('rate_limit_error');
+    expect(body.free_tier.limit).toBe(10);
+  });
+});

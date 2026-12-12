@@ -1,3 +1,4 @@
+import { classifyUpstreamError } from '@antseed/api-adapter';
 import {
   ANTSEED_FAULT_ATTRIBUTION_HEADER,
   type SerializedHttpResponse,
@@ -6,16 +7,13 @@ import type { ServiceApiProtocol } from '@antseed/protocol/service-api';
 import { VIDEO_JOB_HOLD_CODES } from '@antseed/protocol/messages';
 import { describeServiceHealth, parseServiceHealth, SELLER_SELF_HEALTH_FAILING_CODE } from '@antseed/protocol/peer-metadata';
 
-const USER_ACTIONABLE_PEER_ERROR_IDS = new Set([
-  'content_policy_violation',
-  'context_length_exceeded',
-  'invalid_request',
-  'invalid_request_error',
-  'max_tokens_exceeded',
-  'request_too_large',
-  'unsupported_parameter',
+/**
+ * HTTP-only error ids the buyer can act on beyond the canonical request errors
+ * of `classifyUpstreamError`: a seller's upload timeout means the request body
+ * was too slow to send, which says nothing about other timeouts.
+ */
+const HTTP_USER_ACTIONABLE_PEER_ERROR_IDS: ReadonlySet<string> = new Set([
   'upstream_upload_timeout',
-  'validation_error',
 ]);
 
 function responseHeader(response: SerializedHttpResponse, name: string): string | undefined {
@@ -27,9 +25,27 @@ function responseHeader(response: SerializedHttpResponse, name: string): string 
 type PeerErrorDetails = {
   body: Record<string, unknown> | null;
   error: Record<string, unknown> | null;
+  /** The first identifier found, for HTTP-specific rules (free tier, self-health, video holds). */
   id: string | null;
+  /** The structured code and type, read separately for the shared canonical classification. */
+  code: string | null;
+  type: string | null;
   message: string | null;
 };
+
+function firstNonEmptyString(values: unknown[]): string | null {
+  const found = values.find((value): value is string => typeof value === 'string' && value.trim().length > 0);
+  return found?.trim() ?? null;
+}
+
+/** The first error code: a non-empty string, or an integer (an HTTP status some upstreams use) as its decimal string. */
+function firstErrorCode(values: unknown[]): string | null {
+  for (const value of values) {
+    if (typeof value === 'string' && value.trim().length > 0) return value.trim();
+    if (typeof value === 'number' && Number.isInteger(value)) return String(value);
+  }
+  return null;
+}
 
 export interface AdaptPeerFaultErrorOptions {
   pinned?: boolean;
@@ -177,8 +193,7 @@ function parsePeerError(response: SerializedHttpResponse): PeerErrorDetails {
   const error = nested && typeof nested === 'object' && !Array.isArray(nested)
     ? nested as Record<string, unknown>
     : null;
-  const idCandidate = [error?.code, error?.type, body?.code, body?.type, body?.error]
-    .find((value): value is string => typeof value === 'string' && value.trim().length > 0);
+  const idCandidate = firstNonEmptyString([error?.code, error?.type, body?.code, body?.type, body?.error]);
   const messageCandidate = [error?.peer_message, error?.message, body?.message, body?.error]
     .find((value): value is string => typeof value === 'string' && value.trim().length > 0);
 
@@ -193,7 +208,9 @@ function parsePeerError(response: SerializedHttpResponse): PeerErrorDetails {
   return {
     body,
     error,
-    id: idCandidate?.trim() ?? null,
+    id: idCandidate,
+    code: firstErrorCode([error?.code, body?.code, body?.error]),
+    type: firstNonEmptyString([error?.type, body?.type]),
     message: message?.slice(0, 1_000) ?? null,
   };
 }
@@ -232,10 +249,12 @@ function describeErrorDetails(details: unknown): string | null {
 /** A seller's 409 for the buyer's own unsettled video jobs (see VIDEO_JOB_HOLD_CODES): the buyer can act on it. */
 const VIDEO_JOB_HOLD_IDS: ReadonlySet<string> = new Set(Object.values(VIDEO_JOB_HOLD_CODES));
 
-function isUserActionablePeerError(response: SerializedHttpResponse, errorId: string | null): boolean {
+function isUserActionablePeerError(response: SerializedHttpResponse, details: PeerErrorDetails): boolean {
   if (response.statusCode === 413 || response.statusCode === 422) return true;
-  if (response.statusCode === 409 && errorId !== null && VIDEO_JOB_HOLD_IDS.has(errorId.toLowerCase())) return true;
-  return errorId !== null && USER_ACTIONABLE_PEER_ERROR_IDS.has(errorId.toLowerCase());
+  const errorId = details.id?.toLowerCase() ?? null;
+  if (response.statusCode === 409 && errorId !== null && VIDEO_JOB_HOLD_IDS.has(errorId)) return true;
+  if (errorId !== null && HTTP_USER_ACTIONABLE_PEER_ERROR_IDS.has(errorId)) return true;
+  return classifyUpstreamError({ code: details.code, type: details.type }) === 'request';
 }
 
 /**
@@ -320,7 +339,7 @@ export function adaptPeerFaultErrorResponse(
       };
     }
   }
-  if (isUserActionablePeerError(response, details.id)) {
+  if (isUserActionablePeerError(response, details)) {
     return { ...response, headers };
   }
 
