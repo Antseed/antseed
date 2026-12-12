@@ -10,7 +10,7 @@ import {
 } from '../../../verifier/model-audit.js'
 import { createPublishedFlagReader, sameCheckFilter } from '../../../verifier/same-check.js'
 import type { TestTimingConfig } from '../../../verifier/test-timing.js'
-import { configuredVerifierModels, verifierModelServices } from '../../../verifier/model-config.js'
+import { auditedModels, findAuditedModelKey } from '../../../verifier/audited-models.js'
 import { readCapturedOffers } from '../../../verifier/methods/excessive-price/excessive-price.js'
 import { judgeCapturedOffers, previousEpochUsage, writeExcessivePriceFile } from '../../../verifier/methods/excessive-price/judge-epoch.js'
 import { prepareKbfV2, recheckKbfV2, sendKbfV2 } from '../../../verifier/publish/kbf-v2.js'
@@ -76,8 +76,8 @@ export async function submitV2(input: SubmitV2Input): Promise<SubmitV2Result> {
     if (offers.length > 0 && crypto.channelsContractAddress) {
       try {
         const models = new Map<string, string[]>()
-        for (const model of configuredVerifierModels(input.config.verifier)) {
-          const names = new Set(verifierModelServices(input.config.verifier, model))
+        for (const model of new Set(offers.map((offer) => offer.model))) {
+          const names = new Set(builtInModelNames(model))
           for (const offer of offers) if (normalized(offer.model) === normalized(model)) names.add(offer.offer.service)
           models.set(model, [...names])
         }
@@ -205,4 +205,14 @@ export async function submitV2(input: SubmitV2Input): Promise<SubmitV2Result> {
     }
   }
   return result
+}
+
+/**
+ * The service names a model is settled under: the built-in model's name and aliases, or the name alone. Only the
+ * models of captured offers need a usage share, so the configured model list is not read.
+ */
+function builtInModelNames(model: string): string[] {
+  const key = findAuditedModelKey(model)
+  const entry = key ? auditedModels()[key] : undefined
+  return key && entry ? [key, ...(entry.serviceAliases ?? [])] : [model.trim()]
 }
