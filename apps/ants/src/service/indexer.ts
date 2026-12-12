@@ -132,7 +132,17 @@ export interface IndexedParticipant { address: string; currentEpoch: number; sel
 export interface IndexedEpochMetric { epoch: number; volumeUsdc: string; requests: string; }
 
 export interface IndexedVerificationService { service: string; serviceHash: string; verdict: string; }
-export interface IndexedVerificationProvider { agentId: number; sameCount: number; diffCount: number; services: IndexedVerificationService[]; }
+export interface IndexedVerificationProvider {
+  agentId: number;
+  sameCount: number;
+  diffCount: number;
+  services: IndexedVerificationService[];
+  /** V2 fields, present when Antscan indexes the V2 modules. */
+  billing?: { faultCount: number; services: IndexedVerificationService[] };
+  tee?: { level: 'NODE' | 'FULL_STACK'; validUntilEpoch: number | null };
+  captive?: { tier: number; sellerCapBps: number; validUntilEpoch: number | null };
+  multipliers?: { sellerBps: number; buyerBps: number; anyFault: boolean };
+}
 /** Every provider's model-verification verdicts, keyed by agent id; `baseUrl` is the explorer they link to. */
 export interface IndexedVerifications { baseUrl: string; providers: Map<number, IndexedVerificationProvider>; }
 
@@ -293,9 +303,54 @@ export function parseVerifications(raw: unknown, baseUrl: string): IndexedVerifi
       .filter(service => service && typeof service['service'] === 'string' && /^0x[0-9a-fA-F]{64}$/.test(String(service['serviceHash'] ?? '')))
       .map(service => ({ service: service['service'] as string, serviceHash: (service['serviceHash'] as string).toLowerCase(), verdict: String(service['verdict'] ?? '').toUpperCase() }));
     const count = (value: unknown, verdict: string) => countOrNull(value) ?? services.filter(service => service.verdict === verdict).length;
-    providers.set(agentId, { agentId, sameCount: count(row['verifiedCount'], 'SAME'), diffCount: count(row['diffCount'], 'DIFF'), services });
+    const provider: IndexedVerificationProvider = { agentId, sameCount: count(row['verifiedCount'], 'SAME'), diffCount: count(row['diffCount'], 'DIFF'), services };
+    Object.assign(provider, parseV2Fields(row));
+    providers.set(agentId, provider);
   }
   return { baseUrl, providers };
+}
+
+function parseServices(value: unknown): IndexedVerificationService[] {
+  return (Array.isArray(value) ? value as Array<Record<string, unknown>> : [])
+    .filter(service => service && typeof service['service'] === 'string' && /^0x[0-9a-fA-F]{64}$/.test(String(service['serviceHash'] ?? '')))
+    .map(service => ({ service: service['service'] as string, serviceHash: (service['serviceHash'] as string).toLowerCase(), verdict: String(service['verdict'] ?? '').toUpperCase() }));
+}
+
+const bpsOrNull = (value: unknown): number | null => {
+  const n = countOrNull(value);
+  return n !== null && n <= 65_535 ? n : null;
+};
+const epochOrNull = (value: unknown): number | null => countOrNull(value);
+const TEE_LEVELS: Record<string, 'NODE' | 'FULL_STACK'> = { '1': 'NODE', NODE: 'NODE', '2': 'FULL_STACK', FULL_STACK: 'FULL_STACK' };
+
+/**
+ * The optional V2 fields of an Antscan provider row (`billing`, `tee`, `captive`, `multipliers`).
+ * A field that is absent or malformed is left out, never guessed.
+ */
+export function parseV2Fields(row: Record<string, unknown>): Partial<Pick<IndexedVerificationProvider, 'billing' | 'tee' | 'captive' | 'multipliers'>> {
+  const out: Partial<Pick<IndexedVerificationProvider, 'billing' | 'tee' | 'captive' | 'multipliers'>> = {};
+  const billing = row['billing'] as Record<string, unknown> | undefined;
+  if (billing && typeof billing === 'object') {
+    const services = parseServices(billing['services']);
+    const faultCount = countOrNull(billing['faultCount']) ?? services.filter(service => service.verdict === 'FAULT').length;
+    out.billing = { faultCount, services };
+  }
+  const tee = row['tee'] as Record<string, unknown> | undefined;
+  const level = tee && typeof tee === 'object' ? TEE_LEVELS[String(tee['level'] ?? '').toUpperCase()] : undefined;
+  if (level) out.tee = { level, validUntilEpoch: epochOrNull(tee!['validUntilEpoch']) };
+  const captive = row['captive'] as Record<string, unknown> | undefined;
+  if (captive && typeof captive === 'object') {
+    const tier = countOrNull(captive['tier']);
+    const cap = bpsOrNull(captive['sellerCapBps']);
+    if (tier !== null && tier > 0 && cap !== null) out.captive = { tier, sellerCapBps: cap, validUntilEpoch: epochOrNull(captive['validUntilEpoch']) };
+  }
+  const multipliers = row['multipliers'] as Record<string, unknown> | undefined;
+  if (multipliers && typeof multipliers === 'object') {
+    const sellerBps = bpsOrNull(multipliers['sellerBps']);
+    const buyerBps = bpsOrNull(multipliers['buyerBps']);
+    if (sellerBps !== null && buyerBps !== null) out.multipliers = { sellerBps, buyerBps, anyFault: multipliers['anyFault'] === true };
+  }
+  return out;
 }
 
 function parseStakeEligibility(raw: { readAt?: unknown; agents?: unknown }): IndexedStakeEligibility {

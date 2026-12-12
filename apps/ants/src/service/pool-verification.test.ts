@@ -150,3 +150,54 @@ describe('verification policy rates', () => {
     expect(verificationPolicyAddress(context({ ...chain, usageAccountingAddress: '0x00000000000000000000000000000000000000aa' }))).toBeNull();
   });
 });
+
+describe('V2 verification', () => {
+  const FAULT_HASH = `0x${'12'.repeat(32)}`;
+  const raw = { providers: [
+    {
+      agentId: '7', verifiedCount: 1, diffCount: 0,
+      services: [{ service: 'model-a', serviceHash: HASH, verdict: 'SAME' }],
+      billing: { services: [{ service: 'model-a', serviceHash: FAULT_HASH, verdict: 'FAULT' }, { service: 'model-b', serviceHash: HASH, verdict: 'CLEAN' }] },
+      tee: { level: 'NODE', validUntilEpoch: 33 },
+      captive: { tier: 1, sellerCapBps: 5_000, validUntilEpoch: 31 },
+      multipliers: { sellerBps: 5_000, buyerBps: 5_000, anyFault: true },
+    },
+    { agentId: '8', verifiedCount: 0, diffCount: 0, services: [], tee: { level: 'bogus' }, captive: { tier: 0, sellerCapBps: 10_000 }, multipliers: { sellerBps: -1 } },
+  ] };
+
+  it('parses the optional Antscan fields and drops malformed ones', () => {
+    const parsed = parseVerifications(raw, 'https://explorer.example');
+    expect(parsed.providers.get(7)).toMatchObject({
+      billing: { faultCount: 1 },
+      tee: { level: 'NODE', validUntilEpoch: 33 },
+      captive: { tier: 1, sellerCapBps: 5_000, validUntilEpoch: 31 },
+      multipliers: { sellerBps: 5_000, buyerBps: 5_000, anyFault: true },
+    });
+    const bare = parsed.providers.get(8)!;
+    expect(bare.tee).toBeUndefined();
+    expect(bare.captive).toBeUndefined();
+    expect(bare.multipliers).toBeUndefined();
+  });
+
+  it('keeps billing faults out of the DIFF list and takes the multiplier from the registry while the policy is active', () => {
+    const parsed = parseVerifications(raw, 'https://explorer.example');
+    const v2 = { policyActive: true, agents: new Map([[7, { sellerBps: 4_000, buyerBps: 4_000, anyFault: true }]]) };
+    const verification = poolVerification(7, parsed, live, v2)!;
+    expect(verification.diffServices).toEqual([]);
+    expect(verification.billingFaultServices).toEqual([{ service: 'model-a', url: verificationServiceUrl('https://explorer.example', 7, FAULT_HASH) }]);
+    expect(verification.pointsMultiplierBps).toBe(4_000);
+    expect(verification.multipliers).toEqual({ sellerBps: 4_000, buyerBps: 4_000, anyFault: true });
+    expect(verification.tee).toEqual({ level: 'NODE', validUntilEpoch: 33 });
+    expect(poolVerification(7, parsed, live, { ...v2, policyActive: false })!.pointsMultiplierBps).toBeNull();
+  });
+
+  it('shows a pool with only a non-neutral V2 multiplier, even without Antscan', () => {
+    const views = [{ agentId: 9 }, { agentId: 10 }] as PoolView[];
+    attachVerification(views, null, null, { policyActive: true, agents: new Map([
+      [9, { sellerBps: 11_000, buyerBps: 10_000, anyFault: false }],
+      [10, { sellerBps: 10_000, buyerBps: 10_000, anyFault: false }],
+    ]) });
+    expect(views[0]!.verification).toMatchObject({ sameCount: 0, diffCount: 0, pointsMultiplierBps: 11_000 });
+    expect(views[1]!.verification).toBeUndefined();
+  });
+});

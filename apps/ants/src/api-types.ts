@@ -213,6 +213,14 @@ export interface PoolVerification {
   pointsMultiplierBps: number | null;
   sameServices: VerificationServiceLink[];
   diffServices: VerificationServiceLink[];
+  /** V2: services with a live billing fault (kept apart from model DIFFs). */
+  billingFaultServices?: VerificationServiceLink[];
+  /** V2: the verification registry's combined multipliers of every module (10,000 = unchanged). */
+  multipliers?: { sellerBps: number; buyerBps: number; anyFault: boolean };
+  /** V2: a live TEE attestation. */
+  tee?: { level: 'NODE' | 'FULL_STACK'; validUntilEpoch: number | null };
+  /** V2: a live captive-base penalty. */
+  captive?: { tier: number; sellerCapBps: number; validUntilEpoch: number | null };
 }
 
 export interface PoolView {

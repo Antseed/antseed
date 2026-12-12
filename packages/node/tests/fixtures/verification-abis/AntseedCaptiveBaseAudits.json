@@ -1,0 +1,1713 @@
+{
+  "contract": "AntseedCaptiveBaseAudits",
+  "abi": [
+    {
+      "type": "constructor",
+      "inputs": [
+        {
+          "name": "auditorRegistry_",
+          "type": "address",
+          "internalType": "address"
+        },
+        {
+          "name": "verificationRegistry_",
+          "type": "address",
+          "internalType": "address"
+        },
+        {
+          "name": "usageAccounting_",
+          "type": "address",
+          "internalType": "address"
+        },
+        {
+          "name": "sellerPools_",
+          "type": "address",
+          "internalType": "address"
+        },
+        {
+          "name": "initialOwner",
+          "type": "address",
+          "internalType": "address"
+        }
+      ],
+      "stateMutability": "nonpayable"
+    },
+    {
+      "type": "function",
+      "name": "MAX_BAD_AGENTS",
+      "inputs": [],
+      "outputs": [
+        {
+          "name": "",
+          "type": "uint256",
+          "internalType": "uint256"
+        }
+      ],
+      "stateMutability": "view"
+    },
+    {
+      "type": "function",
+      "name": "MAX_CHUNK_BUYERS",
+      "inputs": [],
+      "outputs": [
+        {
+          "name": "",
+          "type": "uint256",
+          "internalType": "uint256"
+        }
+      ],
+      "stateMutability": "view"
+    },
+    {
+      "type": "function",
+      "name": "MAX_LOOKBACK_EPOCHS",
+      "inputs": [],
+      "outputs": [
+        {
+          "name": "",
+          "type": "uint8",
+          "internalType": "uint8"
+        }
+      ],
+      "stateMutability": "view"
+    },
+    {
+      "type": "function",
+      "name": "MAX_OTHER_AGENTS",
+      "inputs": [],
+      "outputs": [
+        {
+          "name": "",
+          "type": "uint256",
+          "internalType": "uint256"
+        }
+      ],
+      "stateMutability": "view"
+    },
+    {
+      "type": "function",
+      "name": "MAX_VALIDITY_EPOCHS",
+      "inputs": [],
+      "outputs": [
+        {
+          "name": "",
+          "type": "uint8",
+          "internalType": "uint8"
+        }
+      ],
+      "stateMutability": "view"
+    },
+    {
+      "type": "function",
+      "name": "MAX_WINDOW_EPOCHS",
+      "inputs": [],
+      "outputs": [
+        {
+          "name": "",
+          "type": "uint8",
+          "internalType": "uint8"
+        }
+      ],
+      "stateMutability": "view"
+    },
+    {
+      "type": "function",
+      "name": "acceptOwnership",
+      "inputs": [],
+      "outputs": [],
+      "stateMutability": "nonpayable"
+    },
+    {
+      "type": "function",
+      "name": "addWitnessChunk",
+      "inputs": [
+        {
+          "name": "subId",
+          "type": "bytes32",
+          "internalType": "bytes32"
+        },
+        {
+          "name": "buyers",
+          "type": "address[]",
+          "internalType": "address[]"
+        },
+        {
+          "name": "otherAgents",
+          "type": "uint256[][]",
+          "internalType": "uint256[][]"
+        }
+      ],
+      "outputs": [],
+      "stateMutability": "nonpayable"
+    },
+    {
+      "type": "function",
+      "name": "audit",
+      "inputs": [
+        {
+          "name": "epoch",
+          "type": "uint256",
+          "internalType": "uint256"
+        },
+        {
+          "name": "agentId",
+          "type": "uint256",
+          "internalType": "uint256"
+        },
+        {
+          "name": "buyers",
+          "type": "address[]",
+          "internalType": "address[]"
+        },
+        {
+          "name": "badAgents",
+          "type": "uint256[][]",
+          "internalType": "uint256[][]"
+        }
+      ],
+      "outputs": [
+        {
+          "name": "record",
+          "type": "tuple",
+          "internalType": "struct AntseedCaptiveBaseAudits.CaptiveRecord",
+          "components": [
+            {
+              "name": "captiveHit",
+              "type": "bool",
+              "internalType": "bool"
+            },
+            {
+              "name": "tier",
+              "type": "uint8",
+              "internalType": "uint8"
+            },
+            {
+              "name": "beforeClaimable",
+              "type": "bool",
+              "internalType": "bool"
+            },
+            {
+              "name": "sellerCapBps",
+              "type": "uint16",
+              "internalType": "uint16"
+            },
+            {
+              "name": "captiveShareBps",
+              "type": "uint16",
+              "internalType": "uint16"
+            },
+            {
+              "name": "paramsVersion",
+              "type": "uint32",
+              "internalType": "uint32"
+            },
+            {
+              "name": "auditedEpoch",
+              "type": "uint64",
+              "internalType": "uint64"
+            },
+            {
+              "name": "validUntilEpoch",
+              "type": "uint64",
+              "internalType": "uint64"
+            }
+          ]
+        },
+        {
+          "name": "recorded",
+          "type": "bool",
+          "internalType": "bool"
+        }
+      ],
+      "stateMutability": "nonpayable"
+    },
+    {
+      "type": "function",
+      "name": "auditorRegistry",
+      "inputs": [],
+      "outputs": [
+        {
+          "name": "",
+          "type": "address",
+          "internalType": "contract IAntseedAuditorRegistry"
+        }
+      ],
+      "stateMutability": "view"
+    },
+    {
+      "type": "function",
+      "name": "clearRecord",
+      "inputs": [
+        {
+          "name": "epoch",
+          "type": "uint256",
+          "internalType": "uint256"
+        },
+        {
+          "name": "agentId",
+          "type": "uint256",
+          "internalType": "uint256"
+        }
+      ],
+      "outputs": [],
+      "stateMutability": "nonpayable"
+    },
+    {
+      "type": "function",
+      "name": "clearedVersion",
+      "inputs": [
+        {
+          "name": "epoch",
+          "type": "uint256",
+          "internalType": "uint256"
+        },
+        {
+          "name": "agentId",
+          "type": "uint256",
+          "internalType": "uint256"
+        }
+      ],
+      "outputs": [
+        {
+          "name": "version",
+          "type": "uint32",
+          "internalType": "uint32"
+        }
+      ],
+      "stateMutability": "view"
+    },
+    {
+      "type": "function",
+      "name": "currentEpoch",
+      "inputs": [],
+      "outputs": [
+        {
+          "name": "",
+          "type": "uint256",
+          "internalType": "uint256"
+        }
+      ],
+      "stateMutability": "view"
+    },
+    {
+      "type": "function",
+      "name": "disqualifiesStandingAt",
+      "inputs": [
+        {
+          "name": "agentId",
+          "type": "uint256",
+          "internalType": "uint256"
+        },
+        {
+          "name": "epoch",
+          "type": "uint256",
+          "internalType": "uint256"
+        }
+      ],
+      "outputs": [
+        {
+          "name": "",
+          "type": "bool",
+          "internalType": "bool"
+        }
+      ],
+      "stateMutability": "view"
+    },
+    {
+      "type": "function",
+      "name": "emissionsGate",
+      "inputs": [],
+      "outputs": [
+        {
+          "name": "",
+          "type": "address",
+          "internalType": "address"
+        }
+      ],
+      "stateMutability": "view"
+    },
+    {
+      "type": "function",
+      "name": "epochEffect",
+      "inputs": [
+        {
+          "name": "agentId",
+          "type": "uint256",
+          "internalType": "uint256"
+        },
+        {
+          "name": "epoch",
+          "type": "uint256",
+          "internalType": "uint256"
+        }
+      ],
+      "outputs": [
+        {
+          "name": "",
+          "type": "tuple",
+          "internalType": "struct IVerificationModule.Effect",
+          "components": [
+            {
+              "name": "sellerCapBps",
+              "type": "uint16",
+              "internalType": "uint16"
+            },
+            {
+              "name": "buyerCapBps",
+              "type": "uint16",
+              "internalType": "uint16"
+            },
+            {
+              "name": "sellerBonusBps",
+              "type": "uint16",
+              "internalType": "uint16"
+            },
+            {
+              "name": "buyerBonusBps",
+              "type": "uint16",
+              "internalType": "uint16"
+            },
+            {
+              "name": "flags",
+              "type": "uint8",
+              "internalType": "uint8"
+            }
+          ]
+        }
+      ],
+      "stateMutability": "view"
+    },
+    {
+      "type": "function",
+      "name": "finalizeAudit",
+      "inputs": [
+        {
+          "name": "subId",
+          "type": "bytes32",
+          "internalType": "bytes32"
+        }
+      ],
+      "outputs": [
+        {
+          "name": "record",
+          "type": "tuple",
+          "internalType": "struct AntseedCaptiveBaseAudits.CaptiveRecord",
+          "components": [
+            {
+              "name": "captiveHit",
+              "type": "bool",
+              "internalType": "bool"
+            },
+            {
+              "name": "tier",
+              "type": "uint8",
+              "internalType": "uint8"
+            },
+            {
+              "name": "beforeClaimable",
+              "type": "bool",
+              "internalType": "bool"
+            },
+            {
+              "name": "sellerCapBps",
+              "type": "uint16",
+              "internalType": "uint16"
+            },
+            {
+              "name": "captiveShareBps",
+              "type": "uint16",
+              "internalType": "uint16"
+            },
+            {
+              "name": "paramsVersion",
+              "type": "uint32",
+              "internalType": "uint32"
+            },
+            {
+              "name": "auditedEpoch",
+              "type": "uint64",
+              "internalType": "uint64"
+            },
+            {
+              "name": "validUntilEpoch",
+              "type": "uint64",
+              "internalType": "uint64"
+            }
+          ]
+        },
+        {
+          "name": "recorded",
+          "type": "bool",
+          "internalType": "bool"
+        }
+      ],
+      "stateMutability": "nonpayable"
+    },
+    {
+      "type": "function",
+      "name": "hitsInWindow",
+      "inputs": [
+        {
+          "name": "endEpoch",
+          "type": "uint256",
+          "internalType": "uint256"
+        },
+        {
+          "name": "agentId",
+          "type": "uint256",
+          "internalType": "uint256"
+        },
+        {
+          "name": "window",
+          "type": "uint256",
+          "internalType": "uint256"
+        }
+      ],
+      "outputs": [
+        {
+          "name": "hits",
+          "type": "uint256",
+          "internalType": "uint256"
+        }
+      ],
+      "stateMutability": "view"
+    },
+    {
+      "type": "function",
+      "name": "isEstablishedSeller",
+      "inputs": [
+        {
+          "name": "epoch",
+          "type": "uint256",
+          "internalType": "uint256"
+        },
+        {
+          "name": "agentId",
+          "type": "uint256",
+          "internalType": "uint256"
+        }
+      ],
+      "outputs": [
+        {
+          "name": "",
+          "type": "bool",
+          "internalType": "bool"
+        }
+      ],
+      "stateMutability": "view"
+    },
+    {
+      "type": "function",
+      "name": "isInGoodStanding",
+      "inputs": [
+        {
+          "name": "epoch",
+          "type": "uint256",
+          "internalType": "uint256"
+        },
+        {
+          "name": "agentId",
+          "type": "uint256",
+          "internalType": "uint256"
+        }
+      ],
+      "outputs": [
+        {
+          "name": "",
+          "type": "bool",
+          "internalType": "bool"
+        }
+      ],
+      "stateMutability": "view"
+    },
+    {
+      "type": "function",
+      "name": "latestPenalty",
+      "inputs": [
+        {
+          "name": "agentId",
+          "type": "uint256",
+          "internalType": "uint256"
+        }
+      ],
+      "outputs": [
+        {
+          "name": "",
+          "type": "tuple",
+          "internalType": "struct AntseedCaptiveBaseAudits.CaptiveRecord",
+          "components": [
+            {
+              "name": "captiveHit",
+              "type": "bool",
+              "internalType": "bool"
+            },
+            {
+              "name": "tier",
+              "type": "uint8",
+              "internalType": "uint8"
+            },
+            {
+              "name": "beforeClaimable",
+              "type": "bool",
+              "internalType": "bool"
+            },
+            {
+              "name": "sellerCapBps",
+              "type": "uint16",
+              "internalType": "uint16"
+            },
+            {
+              "name": "captiveShareBps",
+              "type": "uint16",
+              "internalType": "uint16"
+            },
+            {
+              "name": "paramsVersion",
+              "type": "uint32",
+              "internalType": "uint32"
+            },
+            {
+              "name": "auditedEpoch",
+              "type": "uint64",
+              "internalType": "uint64"
+            },
+            {
+              "name": "validUntilEpoch",
+              "type": "uint64",
+              "internalType": "uint64"
+            }
+          ]
+        }
+      ],
+      "stateMutability": "view"
+    },
+    {
+      "type": "function",
+      "name": "liveEffect",
+      "inputs": [
+        {
+          "name": "agentId",
+          "type": "uint256",
+          "internalType": "uint256"
+        }
+      ],
+      "outputs": [
+        {
+          "name": "",
+          "type": "tuple",
+          "internalType": "struct IVerificationModule.Effect",
+          "components": [
+            {
+              "name": "sellerCapBps",
+              "type": "uint16",
+              "internalType": "uint16"
+            },
+            {
+              "name": "buyerCapBps",
+              "type": "uint16",
+              "internalType": "uint16"
+            },
+            {
+              "name": "sellerBonusBps",
+              "type": "uint16",
+              "internalType": "uint16"
+            },
+            {
+              "name": "buyerBonusBps",
+              "type": "uint16",
+              "internalType": "uint16"
+            },
+            {
+              "name": "flags",
+              "type": "uint8",
+              "internalType": "uint8"
+            }
+          ]
+        }
+      ],
+      "stateMutability": "view"
+    },
+    {
+      "type": "function",
+      "name": "minStandingStake",
+      "inputs": [],
+      "outputs": [
+        {
+          "name": "",
+          "type": "uint256",
+          "internalType": "uint256"
+        }
+      ],
+      "stateMutability": "view"
+    },
+    {
+      "type": "function",
+      "name": "owner",
+      "inputs": [],
+      "outputs": [
+        {
+          "name": "",
+          "type": "address",
+          "internalType": "address"
+        }
+      ],
+      "stateMutability": "view"
+    },
+    {
+      "type": "function",
+      "name": "params",
+      "inputs": [],
+      "outputs": [
+        {
+          "name": "windowEpochs",
+          "type": "uint8",
+          "internalType": "uint8"
+        },
+        {
+          "name": "validityEpochs",
+          "type": "uint8",
+          "internalType": "uint8"
+        },
+        {
+          "name": "severeValidityEpochs",
+          "type": "uint8",
+          "internalType": "uint8"
+        },
+        {
+          "name": "tier1Hits",
+          "type": "uint8",
+          "internalType": "uint8"
+        },
+        {
+          "name": "tier2Hits",
+          "type": "uint8",
+          "internalType": "uint8"
+        },
+        {
+          "name": "tier3Hits",
+          "type": "uint8",
+          "internalType": "uint8"
+        },
+        {
+          "name": "minExternalBps",
+          "type": "uint16",
+          "internalType": "uint16"
+        },
+        {
+          "name": "minCaptiveShareBps",
+          "type": "uint16",
+          "internalType": "uint16"
+        },
+        {
+          "name": "tier1CapBps",
+          "type": "uint16",
+          "internalType": "uint16"
+        },
+        {
+          "name": "tier2CapBps",
+          "type": "uint16",
+          "internalType": "uint16"
+        },
+        {
+          "name": "tier3CapBps",
+          "type": "uint16",
+          "internalType": "uint16"
+        },
+        {
+          "name": "minEpochPoints",
+          "type": "uint128",
+          "internalType": "uint128"
+        },
+        {
+          "name": "maxNonCaptivePoints",
+          "type": "uint128",
+          "internalType": "uint128"
+        }
+      ],
+      "stateMutability": "view"
+    },
+    {
+      "type": "function",
+      "name": "paramsVersion",
+      "inputs": [],
+      "outputs": [
+        {
+          "name": "",
+          "type": "uint32",
+          "internalType": "uint32"
+        }
+      ],
+      "stateMutability": "view"
+    },
+    {
+      "type": "function",
+      "name": "pendingOwner",
+      "inputs": [],
+      "outputs": [
+        {
+          "name": "",
+          "type": "address",
+          "internalType": "address"
+        }
+      ],
+      "stateMutability": "view"
+    },
+    {
+      "type": "function",
+      "name": "recordAt",
+      "inputs": [
+        {
+          "name": "epoch",
+          "type": "uint256",
+          "internalType": "uint256"
+        },
+        {
+          "name": "agentId",
+          "type": "uint256",
+          "internalType": "uint256"
+        }
+      ],
+      "outputs": [
+        {
+          "name": "",
+          "type": "tuple",
+          "internalType": "struct AntseedCaptiveBaseAudits.CaptiveRecord",
+          "components": [
+            {
+              "name": "captiveHit",
+              "type": "bool",
+              "internalType": "bool"
+            },
+            {
+              "name": "tier",
+              "type": "uint8",
+              "internalType": "uint8"
+            },
+            {
+              "name": "beforeClaimable",
+              "type": "bool",
+              "internalType": "bool"
+            },
+            {
+              "name": "sellerCapBps",
+              "type": "uint16",
+              "internalType": "uint16"
+            },
+            {
+              "name": "captiveShareBps",
+              "type": "uint16",
+              "internalType": "uint16"
+            },
+            {
+              "name": "paramsVersion",
+              "type": "uint32",
+              "internalType": "uint32"
+            },
+            {
+              "name": "auditedEpoch",
+              "type": "uint64",
+              "internalType": "uint64"
+            },
+            {
+              "name": "validUntilEpoch",
+              "type": "uint64",
+              "internalType": "uint64"
+            }
+          ]
+        }
+      ],
+      "stateMutability": "view"
+    },
+    {
+      "type": "function",
+      "name": "recordCleared",
+      "inputs": [
+        {
+          "name": "epoch",
+          "type": "uint256",
+          "internalType": "uint256"
+        },
+        {
+          "name": "agentId",
+          "type": "uint256",
+          "internalType": "uint256"
+        }
+      ],
+      "outputs": [
+        {
+          "name": "cleared",
+          "type": "bool",
+          "internalType": "bool"
+        }
+      ],
+      "stateMutability": "view"
+    },
+    {
+      "type": "function",
+      "name": "reevaluate",
+      "inputs": [
+        {
+          "name": "epoch",
+          "type": "uint256",
+          "internalType": "uint256"
+        },
+        {
+          "name": "agentId",
+          "type": "uint256",
+          "internalType": "uint256"
+        }
+      ],
+      "outputs": [
+        {
+          "name": "record",
+          "type": "tuple",
+          "internalType": "struct AntseedCaptiveBaseAudits.CaptiveRecord",
+          "components": [
+            {
+              "name": "captiveHit",
+              "type": "bool",
+              "internalType": "bool"
+            },
+            {
+              "name": "tier",
+              "type": "uint8",
+              "internalType": "uint8"
+            },
+            {
+              "name": "beforeClaimable",
+              "type": "bool",
+              "internalType": "bool"
+            },
+            {
+              "name": "sellerCapBps",
+              "type": "uint16",
+              "internalType": "uint16"
+            },
+            {
+              "name": "captiveShareBps",
+              "type": "uint16",
+              "internalType": "uint16"
+            },
+            {
+              "name": "paramsVersion",
+              "type": "uint32",
+              "internalType": "uint32"
+            },
+            {
+              "name": "auditedEpoch",
+              "type": "uint64",
+              "internalType": "uint64"
+            },
+            {
+              "name": "validUntilEpoch",
+              "type": "uint64",
+              "internalType": "uint64"
+            }
+          ]
+        },
+        {
+          "name": "recorded",
+          "type": "bool",
+          "internalType": "bool"
+        }
+      ],
+      "stateMutability": "nonpayable"
+    },
+    {
+      "type": "function",
+      "name": "renounceOwnership",
+      "inputs": [],
+      "outputs": [],
+      "stateMutability": "nonpayable"
+    },
+    {
+      "type": "function",
+      "name": "sellerPools",
+      "inputs": [],
+      "outputs": [
+        {
+          "name": "",
+          "type": "address",
+          "internalType": "contract IAntseedSellerPools"
+        }
+      ],
+      "stateMutability": "view"
+    },
+    {
+      "type": "function",
+      "name": "setParams",
+      "inputs": [
+        {
+          "name": "params_",
+          "type": "tuple",
+          "internalType": "struct AntseedCaptiveBaseAudits.CaptiveParams",
+          "components": [
+            {
+              "name": "windowEpochs",
+              "type": "uint8",
+              "internalType": "uint8"
+            },
+            {
+              "name": "validityEpochs",
+              "type": "uint8",
+              "internalType": "uint8"
+            },
+            {
+              "name": "severeValidityEpochs",
+              "type": "uint8",
+              "internalType": "uint8"
+            },
+            {
+              "name": "tier1Hits",
+              "type": "uint8",
+              "internalType": "uint8"
+            },
+            {
+              "name": "tier2Hits",
+              "type": "uint8",
+              "internalType": "uint8"
+            },
+            {
+              "name": "tier3Hits",
+              "type": "uint8",
+              "internalType": "uint8"
+            },
+            {
+              "name": "minExternalBps",
+              "type": "uint16",
+              "internalType": "uint16"
+            },
+            {
+              "name": "minCaptiveShareBps",
+              "type": "uint16",
+              "internalType": "uint16"
+            },
+            {
+              "name": "tier1CapBps",
+              "type": "uint16",
+              "internalType": "uint16"
+            },
+            {
+              "name": "tier2CapBps",
+              "type": "uint16",
+              "internalType": "uint16"
+            },
+            {
+              "name": "tier3CapBps",
+              "type": "uint16",
+              "internalType": "uint16"
+            },
+            {
+              "name": "minEpochPoints",
+              "type": "uint128",
+              "internalType": "uint128"
+            },
+            {
+              "name": "maxNonCaptivePoints",
+              "type": "uint128",
+              "internalType": "uint128"
+            }
+          ]
+        }
+      ],
+      "outputs": [],
+      "stateMutability": "nonpayable"
+    },
+    {
+      "type": "function",
+      "name": "setStandingParams",
+      "inputs": [
+        {
+          "name": "minStake",
+          "type": "uint256",
+          "internalType": "uint256"
+        },
+        {
+          "name": "lookback",
+          "type": "uint8",
+          "internalType": "uint8"
+        },
+        {
+          "name": "minActive",
+          "type": "uint8",
+          "internalType": "uint8"
+        },
+        {
+          "name": "minEpochPoints",
+          "type": "uint256",
+          "internalType": "uint256"
+        }
+      ],
+      "outputs": [],
+      "stateMutability": "nonpayable"
+    },
+    {
+      "type": "function",
+      "name": "setVerificationRegistry",
+      "inputs": [
+        {
+          "name": "newRegistry",
+          "type": "address",
+          "internalType": "address"
+        }
+      ],
+      "outputs": [],
+      "stateMutability": "nonpayable"
+    },
+    {
+      "type": "function",
+      "name": "stageAudit",
+      "inputs": [
+        {
+          "name": "epoch",
+          "type": "uint256",
+          "internalType": "uint256"
+        },
+        {
+          "name": "agentId",
+          "type": "uint256",
+          "internalType": "uint256"
+        }
+      ],
+      "outputs": [
+        {
+          "name": "subId",
+          "type": "bytes32",
+          "internalType": "bytes32"
+        }
+      ],
+      "stateMutability": "nonpayable"
+    },
+    {
+      "type": "function",
+      "name": "standingLookbackEpochs",
+      "inputs": [],
+      "outputs": [
+        {
+          "name": "",
+          "type": "uint8",
+          "internalType": "uint8"
+        }
+      ],
+      "stateMutability": "view"
+    },
+    {
+      "type": "function",
+      "name": "standingMinActiveEpochs",
+      "inputs": [],
+      "outputs": [
+        {
+          "name": "",
+          "type": "uint8",
+          "internalType": "uint8"
+        }
+      ],
+      "stateMutability": "view"
+    },
+    {
+      "type": "function",
+      "name": "standingMinEpochPoints",
+      "inputs": [],
+      "outputs": [
+        {
+          "name": "",
+          "type": "uint256",
+          "internalType": "uint256"
+        }
+      ],
+      "stateMutability": "view"
+    },
+    {
+      "type": "function",
+      "name": "submission",
+      "inputs": [
+        {
+          "name": "subId",
+          "type": "bytes32",
+          "internalType": "bytes32"
+        }
+      ],
+      "outputs": [
+        {
+          "name": "",
+          "type": "tuple",
+          "internalType": "struct AntseedStateAuditBase.Submission",
+          "components": [
+            {
+              "name": "stager",
+              "type": "address",
+              "internalType": "address"
+            },
+            {
+              "name": "epoch",
+              "type": "uint64",
+              "internalType": "uint64"
+            },
+            {
+              "name": "finalized",
+              "type": "bool",
+              "internalType": "bool"
+            },
+            {
+              "name": "paramsVersion",
+              "type": "uint32",
+              "internalType": "uint32"
+            },
+            {
+              "name": "buyerCount",
+              "type": "uint32",
+              "internalType": "uint32"
+            },
+            {
+              "name": "lastBuyer",
+              "type": "address",
+              "internalType": "address"
+            },
+            {
+              "name": "agentId",
+              "type": "uint256",
+              "internalType": "uint256"
+            },
+            {
+              "name": "agentEpochPoints",
+              "type": "uint256",
+              "internalType": "uint256"
+            },
+            {
+              "name": "matchedEpochPoints",
+              "type": "uint256",
+              "internalType": "uint256"
+            },
+            {
+              "name": "witnessedEpochPoints",
+              "type": "uint256",
+              "internalType": "uint256"
+            },
+            {
+              "name": "registryAtStage",
+              "type": "address",
+              "internalType": "address"
+            }
+          ]
+        }
+      ],
+      "stateMutability": "view"
+    },
+    {
+      "type": "function",
+      "name": "submissionNonce",
+      "inputs": [],
+      "outputs": [
+        {
+          "name": "",
+          "type": "uint256",
+          "internalType": "uint256"
+        }
+      ],
+      "stateMutability": "view"
+    },
+    {
+      "type": "function",
+      "name": "transferOwnership",
+      "inputs": [
+        {
+          "name": "newOwner",
+          "type": "address",
+          "internalType": "address"
+        }
+      ],
+      "outputs": [],
+      "stateMutability": "nonpayable"
+    },
+    {
+      "type": "function",
+      "name": "usageAccounting",
+      "inputs": [],
+      "outputs": [
+        {
+          "name": "",
+          "type": "address",
+          "internalType": "contract IAntseedUsageAccounting"
+        }
+      ],
+      "stateMutability": "view"
+    },
+    {
+      "type": "function",
+      "name": "verificationRegistry",
+      "inputs": [],
+      "outputs": [
+        {
+          "name": "",
+          "type": "address",
+          "internalType": "contract IAntseedVerificationRegistry"
+        }
+      ],
+      "stateMutability": "view"
+    },
+    {
+      "type": "event",
+      "name": "CaptiveAuditFinalized",
+      "inputs": [
+        {
+          "name": "subId",
+          "type": "bytes32",
+          "indexed": true,
+          "internalType": "bytes32"
+        },
+        {
+          "name": "epoch",
+          "type": "uint256",
+          "indexed": true,
+          "internalType": "uint256"
+        },
+        {
+          "name": "agentId",
+          "type": "uint256",
+          "indexed": true,
+          "internalType": "uint256"
+        },
+        {
+          "name": "record",
+          "type": "tuple",
+          "indexed": false,
+          "internalType": "struct AntseedCaptiveBaseAudits.CaptiveRecord",
+          "components": [
+            {
+              "name": "captiveHit",
+              "type": "bool",
+              "internalType": "bool"
+            },
+            {
+              "name": "tier",
+              "type": "uint8",
+              "internalType": "uint8"
+            },
+            {
+              "name": "beforeClaimable",
+              "type": "bool",
+              "internalType": "bool"
+            },
+            {
+              "name": "sellerCapBps",
+              "type": "uint16",
+              "internalType": "uint16"
+            },
+            {
+              "name": "captiveShareBps",
+              "type": "uint16",
+              "internalType": "uint16"
+            },
+            {
+              "name": "paramsVersion",
+              "type": "uint32",
+              "internalType": "uint32"
+            },
+            {
+              "name": "auditedEpoch",
+              "type": "uint64",
+              "internalType": "uint64"
+            },
+            {
+              "name": "validUntilEpoch",
+              "type": "uint64",
+              "internalType": "uint64"
+            }
+          ]
+        },
+        {
+          "name": "agentEpochPoints",
+          "type": "uint256",
+          "indexed": false,
+          "internalType": "uint256"
+        },
+        {
+          "name": "captiveEpochPoints",
+          "type": "uint256",
+          "indexed": false,
+          "internalType": "uint256"
+        },
+        {
+          "name": "witnessedEpochPoints",
+          "type": "uint256",
+          "indexed": false,
+          "internalType": "uint256"
+        },
+        {
+          "name": "recorded",
+          "type": "bool",
+          "indexed": false,
+          "internalType": "bool"
+        }
+      ],
+      "anonymous": false
+    },
+    {
+      "type": "event",
+      "name": "OwnershipTransferStarted",
+      "inputs": [
+        {
+          "name": "previousOwner",
+          "type": "address",
+          "indexed": true,
+          "internalType": "address"
+        },
+        {
+          "name": "newOwner",
+          "type": "address",
+          "indexed": true,
+          "internalType": "address"
+        }
+      ],
+      "anonymous": false
+    },
+    {
+      "type": "event",
+      "name": "OwnershipTransferred",
+      "inputs": [
+        {
+          "name": "previousOwner",
+          "type": "address",
+          "indexed": true,
+          "internalType": "address"
+        },
+        {
+          "name": "newOwner",
+          "type": "address",
+          "indexed": true,
+          "internalType": "address"
+        }
+      ],
+      "anonymous": false
+    },
+    {
+      "type": "event",
+      "name": "ParamsSet",
+      "inputs": [
+        {
+          "name": "params",
+          "type": "tuple",
+          "indexed": false,
+          "internalType": "struct AntseedCaptiveBaseAudits.CaptiveParams",
+          "components": [
+            {
+              "name": "windowEpochs",
+              "type": "uint8",
+              "internalType": "uint8"
+            },
+            {
+              "name": "validityEpochs",
+              "type": "uint8",
+              "internalType": "uint8"
+            },
+            {
+              "name": "severeValidityEpochs",
+              "type": "uint8",
+              "internalType": "uint8"
+            },
+            {
+              "name": "tier1Hits",
+              "type": "uint8",
+              "internalType": "uint8"
+            },
+            {
+              "name": "tier2Hits",
+              "type": "uint8",
+              "internalType": "uint8"
+            },
+            {
+              "name": "tier3Hits",
+              "type": "uint8",
+              "internalType": "uint8"
+            },
+            {
+              "name": "minExternalBps",
+              "type": "uint16",
+              "internalType": "uint16"
+            },
+            {
+              "name": "minCaptiveShareBps",
+              "type": "uint16",
+              "internalType": "uint16"
+            },
+            {
+              "name": "tier1CapBps",
+              "type": "uint16",
+              "internalType": "uint16"
+            },
+            {
+              "name": "tier2CapBps",
+              "type": "uint16",
+              "internalType": "uint16"
+            },
+            {
+              "name": "tier3CapBps",
+              "type": "uint16",
+              "internalType": "uint16"
+            },
+            {
+              "name": "minEpochPoints",
+              "type": "uint128",
+              "internalType": "uint128"
+            },
+            {
+              "name": "maxNonCaptivePoints",
+              "type": "uint128",
+              "internalType": "uint128"
+            }
+          ]
+        },
+        {
+          "name": "paramsVersion",
+          "type": "uint32",
+          "indexed": false,
+          "internalType": "uint32"
+        }
+      ],
+      "anonymous": false
+    },
+    {
+      "type": "event",
+      "name": "RecordCleared",
+      "inputs": [
+        {
+          "name": "epoch",
+          "type": "uint256",
+          "indexed": true,
+          "internalType": "uint256"
+        },
+        {
+          "name": "agentId",
+          "type": "uint256",
+          "indexed": true,
+          "internalType": "uint256"
+        },
+        {
+          "name": "historyCleared",
+          "type": "bool",
+          "indexed": false,
+          "internalType": "bool"
+        }
+      ],
+      "anonymous": false
+    },
+    {
+      "type": "event",
+      "name": "StandingParamsSet",
+      "inputs": [
+        {
+          "name": "minStandingStake",
+          "type": "uint256",
+          "indexed": false,
+          "internalType": "uint256"
+        },
+        {
+          "name": "lookbackEpochs",
+          "type": "uint8",
+          "indexed": false,
+          "internalType": "uint8"
+        },
+        {
+          "name": "minActiveEpochs",
+          "type": "uint8",
+          "indexed": false,
+          "internalType": "uint8"
+        },
+        {
+          "name": "minEpochPoints",
+          "type": "uint256",
+          "indexed": false,
+          "internalType": "uint256"
+        }
+      ],
+      "anonymous": false
+    },
+    {
+      "type": "event",
+      "name": "StateAuditStaged",
+      "inputs": [
+        {
+          "name": "subId",
+          "type": "bytes32",
+          "indexed": true,
+          "internalType": "bytes32"
+        },
+        {
+          "name": "epoch",
+          "type": "uint256",
+          "indexed": true,
+          "internalType": "uint256"
+        },
+        {
+          "name": "agentId",
+          "type": "uint256",
+          "indexed": true,
+          "internalType": "uint256"
+        },
+        {
+          "name": "stager",
+          "type": "address",
+          "indexed": false,
+          "internalType": "address"
+        }
+      ],
+      "anonymous": false
+    },
+    {
+      "type": "event",
+      "name": "VerificationRegistrySet",
+      "inputs": [
+        {
+          "name": "verificationRegistry",
+          "type": "address",
+          "indexed": true,
+          "internalType": "address"
+        }
+      ],
+      "anonymous": false
+    },
+    {
+      "type": "event",
+      "name": "WitnessChunkAdded",
+      "inputs": [
+        {
+          "name": "subId",
+          "type": "bytes32",
+          "indexed": true,
+          "internalType": "bytes32"
+        },
+        {
+          "name": "buyers",
+          "type": "uint256",
+          "indexed": false,
+          "internalType": "uint256"
+        },
+        {
+          "name": "lastBuyer",
+          "type": "address",
+          "indexed": false,
+          "internalType": "address"
+        }
+      ],
+      "anonymous": false
+    },
+    {
+      "type": "error",
+      "name": "AboveMaxNonCaptivePoints",
+      "inputs": []
+    },
+    {
+      "type": "error",
+      "name": "AlreadyFinalized",
+      "inputs": []
+    },
+    {
+      "type": "error",
+      "name": "BelowMinCaptiveShare",
+      "inputs": []
+    },
+    {
+      "type": "error",
+      "name": "BelowMinEpochPoints",
+      "inputs": []
+    },
+    {
+      "type": "error",
+      "name": "BuyerNotActive",
+      "inputs": [
+        {
+          "name": "buyer",
+          "type": "address",
+          "internalType": "address"
+        }
+      ]
+    },
+    {
+      "type": "error",
+      "name": "BuyersNotAscending",
+      "inputs": []
+    },
+    {
+      "type": "error",
+      "name": "ConfigChanged",
+      "inputs": []
+    },
+    {
+      "type": "error",
+      "name": "EpochNotFinished",
+      "inputs": []
+    },
+    {
+      "type": "error",
+      "name": "EpochTooOld",
+      "inputs": []
+    },
+    {
+      "type": "error",
+      "name": "GateMismatch",
+      "inputs": []
+    },
+    {
+      "type": "error",
+      "name": "InvalidAddress",
+      "inputs": []
+    },
+    {
+      "type": "error",
+      "name": "InvalidValue",
+      "inputs": []
+    },
+    {
+      "type": "error",
+      "name": "LengthMismatch",
+      "inputs": []
+    },
+    {
+      "type": "error",
+      "name": "NotStager",
+      "inputs": []
+    },
+    {
+      "type": "error",
+      "name": "OtherAgentsNotAscending",
+      "inputs": []
+    },
+    {
+      "type": "error",
+      "name": "OwnableInvalidOwner",
+      "inputs": [
+        {
+          "name": "owner",
+          "type": "address",
+          "internalType": "address"
+        }
+      ]
+    },
+    {
+      "type": "error",
+      "name": "OwnableUnauthorizedAccount",
+      "inputs": [
+        {
+          "name": "account",
+          "type": "address",
+          "internalType": "address"
+        }
+      ]
+    },
+    {
+      "type": "error",
+      "name": "RecordWasCleared",
+      "inputs": []
+    },
+    {
+      "type": "error",
+      "name": "UnknownAgent",
+      "inputs": []
+    },
+    {
+      "type": "error",
+      "name": "UnknownSubmission",
+      "inputs": []
+    }
+  ]
+}

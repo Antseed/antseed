@@ -56,6 +56,8 @@ export {
 } from './evm/verifier-client.js';
 export { VerificationResultsClient, VERIFICATION_RESULTS_ABI } from './evm/verification-results-client.js';
 export type { VerificationResultsClientConfig, AuditRewardSettings } from './evm/verification-results-client.js';
+// V2 verification contracts (M005): auditor and verification registries, rewards, epoch boundaries and the four modules
+export * from './evm/verification/index.js';
 // The verifier's tokenizer pre-check: which probe text counts are compared on, and the input tokens a seller signed
 export { isSafeProbe, PROBE_GUARD_RANGES } from './evm/tokenizer-probe-guard.js';
 export { promptTokensOfBody } from './evm/tokenizer-usage.js';

@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { getChainConfig, resolveChainConfig } from '../src/payments/chain-config.js';
+import { getChainConfig, resolveChainConfig, verificationV2Addresses } from '../src/payments/chain-config.js';
 import { DEPLOYED_CONTRACT_ADDRESSES } from '../src/payments/generated-contract-addresses.js';
 
 describe('recognized-usage deployment configuration', () => {
@@ -48,6 +48,42 @@ describe('recognized-usage deployment configuration', () => {
     expect(config.depositsContractAddress).toBe('0x1111111111111111111111111111111111111111');
     expect(config.channelsContractAddress).toBe('0x2222222222222222222222222222222222222222');
     expect(config.usdcContractAddress).toBe(getChainConfig('base-sepolia').usdcContractAddress);
+  });
+
+  it('treats the nine V2 verification addresses as one deployment', () => {
+    const addresses = {
+      auditorRegistryAddress: '0x0000000000000000000000000000000000000a01',
+      verificationRegistryAddress: '0x0000000000000000000000000000000000000a02',
+      verificationRewardsAddress: '0x0000000000000000000000000000000000000a03',
+      epochBoundariesAddress: '0x0000000000000000000000000000000000000a04',
+      kbfAuditsV2Address: '0x0000000000000000000000000000000000000a05',
+      billingAuditsAddress: '0x0000000000000000000000000000000000000a06',
+      captiveBaseAuditsAddress: '0x0000000000000000000000000000000000000a07',
+      teeAttestationAuditsAddress: '0x0000000000000000000000000000000000000a08',
+      verificationPointsPolicyV2Address: '0x0000000000000000000000000000000000000a09',
+    };
+    expect(verificationV2Addresses(getChainConfig('base-local'))).toBeNull();
+    const config = resolveChainConfig({ chainId: 'base-local', ...addresses, verificationV2DeployBlock: 7 });
+    expect(verificationV2Addresses(config)).toEqual({
+      auditorRegistry: addresses.auditorRegistryAddress,
+      verificationRegistry: addresses.verificationRegistryAddress,
+      verificationRewards: addresses.verificationRewardsAddress,
+      epochBoundaries: addresses.epochBoundariesAddress,
+      kbfAuditsV2: addresses.kbfAuditsV2Address,
+      billingAudits: addresses.billingAuditsAddress,
+      captiveBaseAudits: addresses.captiveBaseAuditsAddress,
+      teeAttestationAudits: addresses.teeAttestationAuditsAddress,
+      verificationPointsPolicyV2: addresses.verificationPointsPolicyV2Address,
+    });
+    expect(config.verificationV2DeployBlock).toBe(7);
+    expect(() => verificationV2Addresses({ auditorRegistryAddress: addresses.auditorRegistryAddress }))
+      .toThrow(/partly configured; missing verificationRegistryAddress/);
+  });
+
+  it('an override of one V2 address does not inherit the other eight', () => {
+    const config = resolveChainConfig({ chainId: 'base-local', kbfAuditsV2Address: '0x0000000000000000000000000000000000000a05' });
+    expect(config.auditorRegistryAddress).toBeUndefined();
+    expect(() => verificationV2Addresses(config)).toThrow(/partly configured/);
   });
 
   it('does not expose mainnet deployment metadata for local chains', () => {

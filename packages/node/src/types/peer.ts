@@ -138,7 +138,22 @@ export interface PeerInfo {
    * the points multiplier the verification policy gives it, in bps (null when the rates are
    * unread). A multiplier below 10,000 cuts the trust score by the same factor.
    */
-  onChainVerificationStatus?: { sameCount: number; diffCount: number; pointsMultiplierBps: number | null };
+  onChainVerificationStatus?: {
+    sameCount: number;
+    diffCount: number;
+    pointsMultiplierBps: number | null;
+    /** V2 only: the verification registry's combined multipliers. */
+    multipliers?: { sellerBps: number; buyerBps: number; anyFault: boolean };
+    /** V2 only: a live TEE attestation (level 1 node, 2 full stack). */
+    tee?: { level: number; validUntilEpoch: number };
+    /** V2 only: a live captive-base penalty. */
+    captive?: { tier: number; sellerCapBps: number; validUntilEpoch: number };
+  };
+  /**
+   * Advertised services with a live billing FAULT (V2), as trimmed lowercase service names. Kept apart
+   * from `onChainDiffServices`: a billing fault is not a model mismatch. Absent when unread.
+   */
+  onChainBillingFaultServices?: string[];
   /** Unix ms of the verification read behind `onChainDiffServices` and `onChainSameServices`. */
   onChainVerificationFetchedAt?: number;
   /**

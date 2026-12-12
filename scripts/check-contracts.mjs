@@ -23,6 +23,8 @@ function run(command, args, options = {}) {
 run('forge', ['test', '--gas-snapshot-check', 'true'], {
   cwd: path.join(repositoryRoot, 'packages/contracts'),
 });
+// The node's verification clients are checked against these ABI fixtures (verification-abi-parity.test.ts).
+run('node', ['scripts/export-verification-abis.mjs', '--check']);
 run('node', [
   '--test', 'scripts/deploy-contracts.test.mjs', 'scripts/verify-contract-bytecode.test.mjs',
   'scripts/generate-contract-chain-config.test.mjs',

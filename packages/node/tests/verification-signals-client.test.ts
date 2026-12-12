@@ -104,7 +104,7 @@ describe('VerificationSignalsClient', () => {
     const result = await client.readServiceVerdicts([
       { agentId: 7, services: ['gpt-6.1-sol', 'Claude-Opus-5.5', 'kimi-k3', 'grok-4.7'] },
     ]);
-    expect(result.get(7)).toEqual({ diff: ['gpt-6.1-sol'], same: ['claude-opus-5.5'], agent: { sameCount: 0, diffCount: 0, pointsMultiplierBps: null } });
+    expect(result.get(7)).toEqual({ diff: ['gpt-6.1-sol'], same: ['claude-opus-5.5'], billingFault: [], agent: { sameCount: 0, diffCount: 0, pointsMultiplierBps: null } });
     const calls = call.mock.calls.length;
     await client.readDiffServices([{ agentId: 7, services: ['gpt-6.1-sol'] }]);
     // readDiffServices is the same read: one status multicall and one epoch read, no extra calls.

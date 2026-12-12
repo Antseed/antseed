@@ -200,6 +200,16 @@ export const contractFields = {
   sellerPoolsRewards: 'sellerPoolsRewardsAddress',
   legacyEmissionsEscrow: 'legacyEmissionsEscrowAddress',
   verificationPointsPolicy: 'verificationPointsPolicyAddress',
+  // V2 verification (M005); absent until a network's deployment record names them.
+  auditorRegistry: 'auditorRegistryAddress',
+  verificationRegistry: 'verificationRegistryAddress',
+  verificationRewards: 'verificationRewardsAddress',
+  epochBoundaries: 'epochBoundariesAddress',
+  kbfAuditsV2: 'kbfAuditsV2Address',
+  billingAudits: 'billingAuditsAddress',
+  captiveBaseAudits: 'captiveBaseAuditsAddress',
+  teeAttestationAudits: 'teeAttestationAuditsAddress',
+  verificationPointsPolicyV2: 'verificationPointsPolicyV2Address',
 };
 
 async function readDeployment(network, root = deploymentsRoot) {
@@ -231,6 +241,9 @@ export function renderNetwork(record, recognizedUsageDeployment = null) {
   }
   if (record.contracts.kbfAudits?.deploymentBlock != null) {
     values.verificationDeployBlock = record.contracts.kbfAudits.deploymentBlock;
+  }
+  if (record.contracts.auditorRegistry?.deploymentBlock != null) {
+    values.verificationV2DeployBlock = record.contracts.auditorRegistry.deploymentBlock;
   }
   if (recognizedUsageDeployment) {
     const contracts = Object.fromEntries(Object.entries(recognizedUsageDeployment.contracts)

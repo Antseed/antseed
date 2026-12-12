@@ -91,6 +91,23 @@ export interface ChainConfig {
   verificationResultsAddress?: string;
   /** Block when the KBF audits contract was deployed. Floor for verifier event scans. */
   verificationDeployBlock?: number;
+  /**
+   * V2 verification (M005): the auditor and verification registries, auditor rewards, epoch
+   * boundaries, the four modules and the V2 points policy. All nine or none: readers and the
+   * verifier use the V2 contracts only when every address is set (`verificationV2Addresses`), and
+   * keep the M003 KBF contracts above otherwise.
+   */
+  auditorRegistryAddress?: string;
+  verificationRegistryAddress?: string;
+  verificationRewardsAddress?: string;
+  epochBoundariesAddress?: string;
+  kbfAuditsV2Address?: string;
+  billingAuditsAddress?: string;
+  captiveBaseAuditsAddress?: string;
+  teeAttestationAuditsAddress?: string;
+  verificationPointsPolicyV2Address?: string;
+  /** Block the V2 auditor registry was deployed at. Floor for V2 event scans. */
+  verificationV2DeployBlock?: number;
   /** AntseedDepositRelay contract for gasless USDC sweeps from buyer hot wallets. */
   depositRelayAddress?: string;
   /** Where sellers swap USDC for ETH to refuel gas; absent on chains without a deep pool. */
@@ -184,6 +201,20 @@ const CHAIN_CONFIGS: Record<ChainId, ChainConfig> = {
 
 const DEFAULT_CHAIN_ID: ChainId = 'base-mainnet';
 
+/** The chain-config fields of the nine V2 verification contracts, in `VerificationV2Addresses` order. */
+export const VERIFICATION_V2_ADDRESS_FIELDS = {
+  auditorRegistry: 'auditorRegistryAddress',
+  verificationRegistry: 'verificationRegistryAddress',
+  verificationRewards: 'verificationRewardsAddress',
+  epochBoundaries: 'epochBoundariesAddress',
+  kbfAuditsV2: 'kbfAuditsV2Address',
+  billingAudits: 'billingAuditsAddress',
+  captiveBaseAudits: 'captiveBaseAuditsAddress',
+  teeAttestationAudits: 'teeAttestationAuditsAddress',
+  verificationPointsPolicyV2: 'verificationPointsPolicyV2Address',
+} as const;
+export type VerificationV2AddressField = (typeof VERIFICATION_V2_ADDRESS_FIELDS)[keyof typeof VERIFICATION_V2_ADDRESS_FIELDS];
+
 /**
  * Get the chain config for a given chain ID.
  * Falls back to base-sepolia if not found.
@@ -252,7 +283,7 @@ export function resolveChainConfig(overrides?: {
   pointsPolicyRegistryAddress?: string;
   verificationPointsPolicyAddress?: string;
   depositRelayAddress?: string;
-}): ChainConfig {
+} & Partial<Record<VerificationV2AddressField, string>> & { verificationV2DeployBlock?: number }): ChainConfig {
   const base = getChainConfig(overrides?.chainId);
   // If the caller overrode the primary rpcUrl without providing their own
   // fallbacks, drop the defaults — they picked a specific endpoint, respect
@@ -266,6 +297,16 @@ export function resolveChainConfig(overrides?: {
   const kbfOverridden = !!overrides?.verificationContractAddress
     && overrides.verificationContractAddress.toLowerCase() !== base.verificationContractAddress?.toLowerCase();
   const { verificationResultsAddress: defaultResultsAddress, ...baseWithoutResults } = base;
+  // The nine V2 addresses are one deployment: overriding any of them replaces the whole set, so a
+  // local deployment never inherits a default module of another one.
+  const v2Fields = Object.values(VERIFICATION_V2_ADDRESS_FIELDS);
+  const v2Overridden = v2Fields.some((field) => overrides?.[field]);
+  const v2Overrides = v2Overridden
+    ? {
+        ...Object.fromEntries(v2Fields.map((field) => [field, overrides?.[field] || undefined])),
+        verificationV2DeployBlock: overrides?.verificationV2DeployBlock,
+      }
+    : {};
   const inheritedResults = kbfOverridden || !defaultResultsAddress ? {} : { verificationResultsAddress: defaultResultsAddress };
   return {
     ...baseWithoutResults,
@@ -302,7 +343,24 @@ export function resolveChainConfig(overrides?: {
     ...(overrides?.pointsPolicyRegistryAddress ? { pointsPolicyRegistryAddress: overrides.pointsPolicyRegistryAddress } : {}),
     ...(overrides?.verificationPointsPolicyAddress ? { verificationPointsPolicyAddress: overrides.verificationPointsPolicyAddress } : {}),
     ...(overrides?.depositRelayAddress ? { depositRelayAddress: overrides.depositRelayAddress } : {}),
+    ...v2Overrides,
   };
+}
+
+
+/**
+ * The V2 verification addresses of a chain config when all nine are set, else null. A partial set
+ * is an error: a half-configured V2 deployment would mix the modules of one with the registry of another.
+ */
+export function verificationV2Addresses(config: Partial<Record<VerificationV2AddressField, string>>): Record<keyof typeof VERIFICATION_V2_ADDRESS_FIELDS, string> | null {
+  const entries = Object.entries(VERIFICATION_V2_ADDRESS_FIELDS).map(([key, field]) => [key, config[field]] as const);
+  const present = entries.filter(([, value]) => Boolean(value));
+  if (present.length === 0) return null;
+  if (present.length !== entries.length) {
+    const missing = entries.filter(([, value]) => !value).map(([key]) => VERIFICATION_V2_ADDRESS_FIELDS[key as keyof typeof VERIFICATION_V2_ADDRESS_FIELDS]);
+    throw new Error(`V2 verification is partly configured; missing ${missing.join(', ')}`);
+  }
+  return Object.fromEntries(entries) as Record<keyof typeof VERIFICATION_V2_ADDRESS_FIELDS, string>;
 }
 
 export { DEFAULT_CHAIN_ID, CHAIN_CONFIGS };

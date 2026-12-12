@@ -4,7 +4,8 @@ import { join } from "node:path";
 import { IDENTITY_HISTORY_TTL_MS, IdentityHistoryCollector } from './reputation/identity-history.js';
 import { computeTrustScore } from './reputation/trust-score.js';
 import { TrustSignalsClient, type TrustSignals } from './payments/evm/trust-signals-client.js';
-import { VerificationSignalsClient, type ServiceVerdicts } from './payments/evm/verification-signals-client.js';
+import { VerificationSignalsClient, VerificationV2SignalsClient, type ServiceVerdicts, type VerificationSignalsReader } from './payments/evm/verification-signals-client.js';
+import type { VerificationV2Addresses } from './payments/evm/verification/suite.js';
 import { VERIFICATION_STATUS_STALE_MAX_MS, verificationServiceKey } from './reputation/model-reputation.js';
 
 import type { Identity, IdentityStore } from "./p2p/identity.js";
@@ -296,6 +297,11 @@ export interface NodePaymentsConfig {
   verificationResultsAddress?: string;
   /** AntseedVerificationPointsPolicy address (buyer trust: a seller's points multiplier below 100% cuts its trust). */
   verificationPointsPolicyAddress?: string;
+  /**
+   * The V2 verification contracts (M005). When set, buyer trust reads the V2 modules and the V2
+   * registry's multipliers instead of the M003 KBF contracts above.
+   */
+  verificationV2?: VerificationV2Addresses;
   /** Chain ID for EIP-712 domain. Default: 8453 (Base) */
   chainId?: number;
   /** Default maximum USDC per spending auth. Default: 500000 ($0.50) */
@@ -670,9 +676,9 @@ export class AntseedNode extends EventEmitter {
   /** Batched reader for the on-chain inputs of the buyer trust score. */
   private _trustSignalsClient: TrustSignalsClient | null = null;
   /** Batched reader for live DIFF verdicts on `AntseedVerificationResults`. */
-  private _verificationSignalsClient: VerificationSignalsClient | null = null;
+  private _verificationSignalsClient: VerificationSignalsReader | null = null;
   /** Last good verification read per agent id, keyed by the services it covered. */
-  private _verificationStatusCache = new Map<number, { services: string[]; diffServices: string[]; sameServices: string[]; agent?: ServiceVerdicts['agent']; fetchedAt: number }>();
+  private _verificationStatusCache = new Map<number, { services: string[]; diffServices: string[]; sameServices: string[]; billingFaultServices: string[]; agent?: ServiceVerdicts['agent']; fetchedAt: number }>();
   private _sellerAddressResolver: SellerAddressResolver | null = null;
   private _identityClient: IdentityClient | null = null;
   private _paymentMuxes = new Map<PeerId, PaymentMux>();
@@ -1497,9 +1503,10 @@ export class AntseedNode extends EventEmitter {
       targets.push({ peer, agentId, services });
     }
     if (targets.length === 0) return;
-    const apply = (peer: PeerInfo, services: readonly string[], entry: { diffServices: string[]; sameServices: string[]; agent?: ServiceVerdicts['agent']; fetchedAt: number }): void => {
+    const apply = (peer: PeerInfo, services: readonly string[], entry: { diffServices: string[]; sameServices: string[]; billingFaultServices: string[]; agent?: ServiceVerdicts['agent']; fetchedAt: number }): void => {
       peer.onChainDiffServices = entry.diffServices.filter((service) => services.includes(service));
       peer.onChainSameServices = entry.sameServices.filter((service) => services.includes(service));
+      peer.onChainBillingFaultServices = entry.billingFaultServices.filter((service) => services.includes(service));
       if (entry.agent) peer.onChainVerificationStatus = { ...entry.agent };
       else delete peer.onChainVerificationStatus;
       peer.onChainVerificationFetchedAt = entry.fetchedAt;
@@ -1542,7 +1549,7 @@ export class AntseedNode extends EventEmitter {
     for (const [agentId, services] of stale) {
       const verdicts = read.get(agentId);
       if (verdicts) {
-        this._verificationStatusCache.set(agentId, { services: [...services], diffServices: verdicts.diff, sameServices: verdicts.same, agent: verdicts.agent, fetchedAt });
+        this._verificationStatusCache.set(agentId, { services: [...services], diffServices: verdicts.diff, sameServices: verdicts.same, billingFaultServices: verdicts.billingFault ?? [], agent: verdicts.agent, fetchedAt });
       }
     }
     // The cache now holds this read where it succeeded and the last good read
@@ -1553,6 +1560,7 @@ export class AntseedNode extends EventEmitter {
       if (!entry || fetchedAt - entry.fetchedAt >= VERIFICATION_STATUS_STALE_MAX_MS) {
         delete target.peer.onChainDiffServices;
         delete target.peer.onChainSameServices;
+        delete target.peer.onChainBillingFaultServices;
         delete target.peer.onChainVerificationStatus;
         delete target.peer.onChainVerificationFetchedAt;
         applyTrust(target.peer);
@@ -2959,7 +2967,13 @@ export class AntseedNode extends EventEmitter {
       });
       debugLog(`[Node] TrustSignalsClient initialized (pools=${Boolean(payments.sellerPoolsAddress)} usage=${Boolean(payments.usageAccountingAddress)} wash=${Boolean(payments.washTradingRegistryAddress)})`);
     }
-    if (this._channelsClient && payments.verificationContractAddress) {
+    if (this._channelsClient && payments.verificationV2) {
+      this._verificationSignalsClient = new VerificationV2SignalsClient(
+        payments.readProvider ?? this._channelsClient.provider,
+        payments.verificationV2,
+      );
+      debugLog(`[Node] VerificationV2SignalsClient initialized (registry=${payments.verificationV2.verificationRegistry.slice(0, 10)}...)`);
+    } else if (this._channelsClient && payments.verificationContractAddress) {
       this._verificationSignalsClient = new VerificationSignalsClient(
         payments.readProvider ?? this._channelsClient.provider,
         payments.verificationContractAddress,

@@ -11,10 +11,12 @@ import { AntseedSellerPoolsRewards } from "../emissions/AntseedSellerPoolsReward
 import { AntseedUsageAccounting } from "../emissions/AntseedUsageAccounting.sol";
 import { AntseedWashTradingRegistry } from "../integrity/AntseedWashTradingRegistry.sol";
 import { AntseedPointsPolicyRegistry } from "../policies/AntseedPointsPolicyRegistry.sol";
+import { AntseedVerificationPointsPolicyV2 } from "../policies/AntseedVerificationPointsPolicyV2.sol";
 import { AntseedWashTradingPointsPolicy } from "../policies/AntseedWashTradingPointsPolicy.sol";
 import { AntseedPositionInit } from "../sellers/AntseedPositionInit.sol";
 import { AntseedSellerPools } from "../sellers/AntseedSellerPools.sol";
 import { AntseedSellerRegistry } from "../sellers/AntseedSellerRegistry.sol";
+import { AntseedVerificationRewards } from "../verification/AntseedVerificationRewards.sol";
 import {
     WashTradingDevelopmentBlockhashStore,
     WashTradingDevelopmentVerifier
@@ -66,6 +68,7 @@ interface ILocalLegacyEmissionsAdmin {
  */
 contract DeployLocalFull is Script {
     bytes32 public constant VERIFICATION_MINTER_ID = keccak256("antseed.emissions.verification.v1");
+    bytes32 public constant VERIFICATION_V2_MINTER_ID = keccak256("antseed.emissions.verification.v2");
     bytes32 public constant SELLER_POOLS_MINTER_ID = keccak256("antseed.emissions.seller-pools.v1");
     bytes32 public constant USAGE_MINTER_ID = keccak256("antseed.emissions.usage.v1");
     bytes32 public constant DEVELOPMENT_PROGRAM_VKEY = keccak256("antseed.local.wash-trading.vkey");
@@ -196,5 +199,93 @@ contract DeployLocalFull is Script {
         (controller,,) = gate.minters(VERIFICATION_MINTER_ID);
         require(controller == results, "verification bucket not on the results layer");
         require(pointsPolicyRegistry.isPolicyRegistered(policy), "verification points policy not registered");
+    }
+
+    /**
+     * @notice M005's manual owner steps (script/migrations/M005VerificationModules/README.md), not part of run():
+     *         a) the verification bucket moves to the V2 rewards contract under its own minter id: the V1 minter's
+     *            share drops to 0 (`removeMinter`, which keeps its controller so M003's earlier epochs stay
+     *            claimable) and the V2 rewards contract becomes minter `VERIFICATION_V2_MINTER_ID` with that
+     *            share. Both changes apply from the next epoch;
+     *         b) the points policy cutover: the V1 verification points policy is removed if registered,
+     *            PolicyV2 is registered and switched on, so the two are never registered together.
+     *         Idempotent: steps already in place are skipped.
+     *
+     * Env: DEPLOYER_PRIVATE_KEY (optional), EMISSIONS_GATE, POINTS_POLICY_REGISTRY, VERIFICATION_REWARDS (V2),
+     *      VERIFICATION_POINTS_POLICY_V2, VERIFICATION_POINTS_POLICY (V1, optional),
+     *      VERIFICATION_V2_MINTER_SHARE (optional, out of the gate's 100,000; default: the V1 minter's share).
+     */
+    function wireVerificationV2() external {
+        wireVerificationV2With(
+            WireVerificationV2({
+                deployerKey: vm.envOr("DEPLOYER_PRIVATE_KEY", ANVIL_ACCOUNT_0_KEY),
+                gate: vm.envAddress("EMISSIONS_GATE"),
+                pointsPolicyRegistry: vm.envAddress("POINTS_POLICY_REGISTRY"),
+                rewards: vm.envAddress("VERIFICATION_REWARDS"),
+                policyV2: vm.envAddress("VERIFICATION_POINTS_POLICY_V2"),
+                policyV1: vm.envOr("VERIFICATION_POINTS_POLICY", address(0)),
+                minterShare: vm.envOr("VERIFICATION_V2_MINTER_SHARE", uint256(0))
+            })
+        );
+    }
+
+    /// @notice What `wireVerificationV2()` reads from the environment. `policyV1` 0: none to remove;
+    ///         `minterShare` 0: the V1 verification minter's current share.
+    struct WireVerificationV2 {
+        uint256 deployerKey;
+        address gate;
+        address pointsPolicyRegistry;
+        address rewards;
+        address policyV2;
+        address policyV1;
+        uint256 minterShare;
+    }
+
+    /// @notice `wireVerificationV2()` with its settings passed in.
+    function wireVerificationV2With(WireVerificationV2 memory w) public {
+        require(block.chainid == 31337, "DeployLocalFull: local Anvil (31337) only");
+        uint256 key = w.deployerKey;
+        address deployer = vm.addr(key);
+        AntseedEmissionsGate gate = AntseedEmissionsGate(w.gate);
+        AntseedPointsPolicyRegistry pointsPolicyRegistry = AntseedPointsPolicyRegistry(w.pointsPolicyRegistry);
+        AntseedVerificationRewards rewards = AntseedVerificationRewards(w.rewards);
+        AntseedVerificationPointsPolicyV2 policyV2 = AntseedVerificationPointsPolicyV2(w.policyV2);
+        address policyV1 = w.policyV1;
+        require(address(rewards.emissionsGate()) == address(gate), "V2 rewards on another emissions gate");
+        require(rewards.minterId() == VERIFICATION_V2_MINTER_ID, "V2 rewards deployed for another minter id");
+        require(gate.owner() == deployer, "deployer must own the emissions gate");
+        require(pointsPolicyRegistry.owner() == deployer, "deployer must own the points policy registry");
+        require(policyV2.owner() == deployer, "deployer must own the V2 points policy");
+
+        (, uint32 v1Share,) = gate.minters(VERIFICATION_MINTER_ID);
+        (address v2Controller, uint32 v2Share,) = gate.minters(VERIFICATION_V2_MINTER_ID);
+        bool v2Wired = v2Controller == address(rewards) && v2Share != 0;
+        uint256 share = w.minterShare != 0 ? w.minterShare : v1Share;
+        require(v2Wired || (share != 0 && share <= type(uint32).max), "no share for the V2 verification minter");
+
+        vm.startBroadcast(key);
+        // The V1 share goes first: the gate's minter shares never sum above 100%.
+        if (v1Share != 0) gate.removeMinter(VERIFICATION_MINTER_ID);
+        if (!v2Wired) gate.setMinter(VERIFICATION_V2_MINTER_ID, address(rewards), uint32(share), true);
+        if (policyV1 != address(0) && pointsPolicyRegistry.isPolicyRegistered(policyV1)) {
+            pointsPolicyRegistry.removePolicy(policyV1);
+        }
+        if (!pointsPolicyRegistry.isPolicyRegistered(address(policyV2))) {
+            pointsPolicyRegistry.registerPolicy(address(policyV2));
+        }
+        if (!policyV2.policyActive()) policyV2.setPolicyActive(true);
+        vm.stopBroadcast();
+
+        (, v1Share,) = gate.minters(VERIFICATION_MINTER_ID);
+        (v2Controller, v2Share,) = gate.minters(VERIFICATION_V2_MINTER_ID);
+        require(v1Share == 0, "V1 verification minter still has a share");
+        require(v2Controller == address(rewards) && v2Share != 0, "verification bucket not on the V2 rewards");
+        require(rewards.minterIdMatches(), "gate does not pay the V2 rewards under its minter id");
+        require(pointsPolicyRegistry.isPolicyRegistered(address(policyV2)), "V2 points policy not registered");
+        require(policyV2.policyActive(), "V2 points policy not active");
+        require(
+            policyV1 == address(0) || !pointsPolicyRegistry.isPolicyRegistered(policyV1),
+            "V1 verification points policy still registered"
+        );
     }
 }

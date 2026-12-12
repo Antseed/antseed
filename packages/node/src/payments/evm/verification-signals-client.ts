@@ -3,6 +3,12 @@ import { createCachedMulticallReader, type MulticallRequest } from './multicall.
 import { KBF_AUDITS_ABI, VERIFICATION_RESULTS_ABI, VERIFIER_VERDICT, serviceHash } from './verifier-client.js';
 import { verificationServiceKey } from '../../reputation/model-reputation.js';
 import { verificationPointsMultiplierBps, type VerificationPointsRates } from '../../reputation/verification-points.js';
+import { BILLING_AUDITS_ABI, BILLING_VERDICT } from './verification/billing-audits-client.js';
+import { CAPTIVE_BASE_AUDITS_ABI } from './verification/captive-base-audits-client.js';
+import { KBF_AUDITS_V2_ABI, KBF_V2_VERDICT } from './verification/kbf-audits-v2-client.js';
+import type { VerificationV2Addresses } from './verification/suite.js';
+import { TEE_ATTESTATION_AUDITS_ABI } from './verification/tee-attestation-audits-client.js';
+import { VERIFICATION_POINTS_POLICY_V2_ABI, VERIFICATION_REGISTRY_ABI } from './verification/verification-registry-client.js';
 
 /**
  * Reads which advertised services of a batch of sellers have a live DIFF
@@ -37,13 +43,53 @@ const VERDICT_SAME = BigInt(VERIFIER_VERDICT.SAME);
 
 /** Live verdicts of one agent's advertised services, as verification keys. */
 export interface ServiceVerdicts {
+  /** Services with a live model DIFF. Billing faults never land here. */
   diff: string[];
   same: string[];
+  /** Services with a live billing FAULT (V2 only; empty on M003, and a reader that predates it may leave it out). */
+  billingFault?: string[];
   /**
    * The agent's whole on-chain status (every service with a live verdict, advertised or not)
    * and the points multiplier the verification policy gives it; absent when unread.
    */
-  agent?: { sameCount: number; diffCount: number; pointsMultiplierBps: number | null };
+  agent?: VerificationAgentStatus;
+}
+
+export interface VerificationAgentStatus {
+  sameCount: number;
+  diffCount: number;
+  /** The seller points multiplier; null when no active policy applies one. */
+  pointsMultiplierBps: number | null;
+  /** V2 only: the registry's combined multipliers of every enabled module. */
+  multipliers?: { sellerBps: number; buyerBps: number; anyFault: boolean };
+  /** V2 only: the latest confirmed TEE attestation, when live under the current owner. */
+  tee?: { level: number; validUntilEpoch: number };
+  /** V2 only: a live captive-base penalty. */
+  captive?: { tier: number; sellerCapBps: number; validUntilEpoch: number };
+}
+
+/** Reads live verification status for a batch of sellers (M003 results layer or the V2 modules). */
+export interface VerificationSignalsReader {
+  readServiceVerdicts(queries: readonly VerificationServiceQuery[]): Promise<Map<number, ServiceVerdicts>>;
+}
+
+/** Distinct verification keys per positive agent id. */
+function groupQueries(queries: readonly VerificationServiceQuery[]): Map<number, string[]> {
+  const agents = new Map<number, string[]>();
+  for (const query of queries) {
+    if (!Number.isSafeInteger(query.agentId) || query.agentId <= 0) continue;
+    const keys = agents.get(query.agentId) ?? [];
+    for (const service of query.services) {
+      const key = verificationServiceKey(service);
+      if (key.length > 0 && !keys.includes(key)) keys.push(key);
+    }
+    agents.set(query.agentId, keys);
+  }
+  return agents;
+}
+
+function toNumber(value: unknown): number | null {
+  return typeof value === 'bigint' || typeof value === 'number' ? Number(value) : null;
 }
 
 /** How long the policy's rates are reused; they change only by an owner transaction. */
@@ -58,7 +104,7 @@ function first(result: unknown[] | null | undefined): unknown {
   return result && result.length > 0 ? result[0] : undefined;
 }
 
-export class VerificationSignalsClient {
+export class VerificationSignalsClient implements VerificationSignalsReader {
   private readonly _read: (requests: MulticallRequest[]) => Promise<Array<unknown[] | null>>;
   private _emissionsGate: string | undefined;
   private _resultsAddress: string | undefined;
@@ -110,16 +156,7 @@ export class VerificationSignalsClient {
    */
   async readServiceVerdicts(queries: readonly VerificationServiceQuery[]): Promise<Map<number, ServiceVerdicts>> {
     const out = new Map<number, ServiceVerdicts>();
-    const agents = new Map<number, string[]>();
-    for (const query of queries) {
-      if (!Number.isSafeInteger(query.agentId) || query.agentId <= 0) continue;
-      const keys = agents.get(query.agentId) ?? [];
-      for (const service of query.services) {
-        const key = verificationServiceKey(service);
-        if (key.length > 0 && !keys.includes(key)) keys.push(key);
-      }
-      agents.set(query.agentId, keys);
-    }
+    const agents = groupQueries(queries);
     if (agents.size === 0) return out;
 
     const target = await this._results();
@@ -163,7 +200,7 @@ export class VerificationSignalsClient {
     if (typeof currentEpoch !== 'bigint') throw new Error('emissions gate currentEpoch read failed');
 
     const failed = new Set<number>();
-    for (const [agentId] of agents) out.set(agentId, { diff: [], same: [] });
+    for (const [agentId] of agents) out.set(agentId, { diff: [], same: [], billingFault: [] });
     for (const call of statusCalls) {
       const status = first(results[call.index]) as { verdict?: unknown; validUntilEpoch?: unknown; [index: number]: unknown } | undefined;
       if (!status) {
@@ -204,6 +241,140 @@ export class VerificationSignalsClient {
     for (const entry of out.values()) {
       entry.diff.sort();
       entry.same.sort();
+    }
+    return out;
+  }
+}
+
+const REGISTRY_IFACE = new Interface(VERIFICATION_REGISTRY_ABI);
+const POLICY_V2_IFACE = new Interface(VERIFICATION_POINTS_POLICY_V2_ABI);
+const KBF_V2_IFACE = new Interface(KBF_AUDITS_V2_ABI);
+const BILLING_IFACE = new Interface(BILLING_AUDITS_ABI);
+const TEE_IFACE = new Interface(TEE_ATTESTATION_AUDITS_ABI);
+const CAPTIVE_IFACE = new Interface(CAPTIVE_BASE_AUDITS_ABI);
+
+/** How long `policyActive` is reused; it changes only by an owner transaction. */
+export const VERIFICATION_POLICY_ACTIVE_TTL_MS = VERIFICATION_RATES_TTL_MS;
+
+/**
+ * The V2 reader: the same answers from the V2 modules, in one Multicall3 round trip per read.
+ *
+ *   per service: kbfV2.liveModelVerdict, billing.liveBillingVerdict (both apply expiry on chain)
+ *   per agent:   kbfV2.modelStatus, registry.agentMultipliers, tee.isTeeVerified,
+ *                tee.latestAttestation, captive.latestPenalty
+ *   once:        registry.currentEpoch, and policyV2.policyActive at most once an hour
+ *
+ * A model DIFF comes only from KBF V2 and a billing FAULT only from the billing module, so a billing
+ * fault never reads as a model DIFF. The points multiplier is the registry's seller multiplier
+ * while the V2 points policy is active, and null otherwise (the policy then leaves points as they are).
+ * An agent with any failed read is left out, as on the M003 path.
+ */
+export class VerificationV2SignalsClient implements VerificationSignalsReader {
+  private readonly _read: (requests: MulticallRequest[]) => Promise<Array<unknown[] | null>>;
+  private readonly _addresses: Pick<VerificationV2Addresses, 'verificationRegistry' | 'verificationPointsPolicyV2' | 'kbfAuditsV2' | 'billingAudits' | 'teeAttestationAudits' | 'captiveBaseAudits'>;
+  private _policyActive: { value: boolean; readAt: number } | undefined;
+
+  constructor(
+    provider: AbstractProvider,
+    addresses: VerificationV2Addresses,
+    private readonly _now: () => number = Date.now,
+  ) {
+    this._read = createCachedMulticallReader(provider);
+    this._addresses = {
+      verificationRegistry: getAddress(addresses.verificationRegistry),
+      verificationPointsPolicyV2: getAddress(addresses.verificationPointsPolicyV2),
+      kbfAuditsV2: getAddress(addresses.kbfAuditsV2),
+      billingAudits: getAddress(addresses.billingAudits),
+      teeAttestationAudits: getAddress(addresses.teeAttestationAudits),
+      captiveBaseAudits: getAddress(addresses.captiveBaseAudits),
+    };
+  }
+
+  async readServiceVerdicts(queries: readonly VerificationServiceQuery[]): Promise<Map<number, ServiceVerdicts>> {
+    const out = new Map<number, ServiceVerdicts & { billingFault: string[] }>();
+    const agents = groupQueries(queries);
+    if (agents.size === 0) return out;
+    const a = this._addresses;
+    const requests: MulticallRequest[] = [{ target: a.verificationRegistry, iface: REGISTRY_IFACE, method: 'currentEpoch' }];
+    const needsPolicy = this._policyActive === undefined || this._now() - this._policyActive.readAt >= VERIFICATION_POLICY_ACTIVE_TTL_MS;
+    const policyIndex = requests.length;
+    if (needsPolicy) requests.push({ target: a.verificationPointsPolicyV2, iface: POLICY_V2_IFACE, method: 'policyActive' });
+    const serviceCalls: Array<{ agentId: number; key: string; model: number; billing: number }> = [];
+    const agentCalls = new Map<number, number>();
+    for (const [agentId, keys] of agents) {
+      const id = BigInt(agentId);
+      for (const key of keys) {
+        const hash = serviceHash(key);
+        serviceCalls.push({ agentId, key, model: requests.length, billing: requests.length + 1 });
+        requests.push({ target: a.kbfAuditsV2, iface: KBF_V2_IFACE, method: 'liveModelVerdict', args: [id, hash] });
+        requests.push({ target: a.billingAudits, iface: BILLING_IFACE, method: 'liveBillingVerdict', args: [id, hash] });
+      }
+      agentCalls.set(agentId, requests.length);
+      requests.push({ target: a.kbfAuditsV2, iface: KBF_V2_IFACE, method: 'modelStatus', args: [id] });
+      requests.push({ target: a.verificationRegistry, iface: REGISTRY_IFACE, method: 'agentMultipliers', args: [id] });
+      requests.push({ target: a.teeAttestationAudits, iface: TEE_IFACE, method: 'isTeeVerified', args: [id] });
+      requests.push({ target: a.teeAttestationAudits, iface: TEE_IFACE, method: 'latestAttestation', args: [id] });
+      requests.push({ target: a.captiveBaseAudits, iface: CAPTIVE_IFACE, method: 'latestPenalty', args: [id] });
+    }
+    const results = await this._read(requests);
+    const currentEpoch = first(results[0]);
+    if (typeof currentEpoch !== 'bigint') throw new Error('verification registry currentEpoch read failed');
+    if (needsPolicy) {
+      const active = first(results[policyIndex]);
+      // A failed read keeps the last good answer.
+      if (typeof active === 'boolean') this._policyActive = { value: active, readAt: this._now() };
+    }
+
+    const failed = new Set<number>();
+    for (const [agentId] of agents) out.set(agentId, { diff: [], same: [], billingFault: [] });
+    for (const call of serviceCalls) {
+      const model = toNumber(first(results[call.model]));
+      const billing = toNumber(first(results[call.billing]));
+      if (model === null || billing === null) {
+        failed.add(call.agentId);
+        continue;
+      }
+      const entry = out.get(call.agentId)!;
+      if (model === KBF_V2_VERDICT.DIFF) entry.diff.push(call.key);
+      else if (model === KBF_V2_VERDICT.SAME) entry.same.push(call.key);
+      if (billing === BILLING_VERDICT.FAULT) entry.billingFault.push(call.key);
+    }
+    for (const [agentId, index] of agentCalls) {
+      const entry = out.get(agentId)!;
+      const model = results[index];
+      const multipliers = results[index + 1];
+      const teeVerified = first(results[index + 2]);
+      const tee = first(results[index + 3]) as unknown[] | undefined;
+      const captive = first(results[index + 4]) as unknown[] | undefined;
+      const sameCount = toNumber(model?.[0]);
+      const diffCount = toNumber(model?.[1]);
+      const sellerBps = toNumber(multipliers?.[0]);
+      const buyerBps = toNumber(multipliers?.[1]);
+      const anyFault = multipliers?.[2];
+      if (sameCount === null || diffCount === null || sellerBps === null || buyerBps === null || typeof anyFault !== 'boolean'
+        || typeof teeVerified !== 'boolean' || !tee || !captive) {
+        failed.add(agentId);
+        continue;
+      }
+      const status: VerificationAgentStatus = {
+        sameCount,
+        diffCount,
+        pointsMultiplierBps: this._policyActive?.value ? sellerBps : null,
+        multipliers: { sellerBps, buyerBps, anyFault },
+      };
+      if (teeVerified) status.tee = { level: Number(tee[1]), validUntilEpoch: Number(tee[3]) };
+      const captiveTier = Number(captive[1]);
+      const captiveUntil = BigInt(captive[7] as bigint);
+      if (captiveTier > 0 && currentEpoch < captiveUntil) {
+        status.captive = { tier: captiveTier, sellerCapBps: Number(captive[3]), validUntilEpoch: Number(captiveUntil) };
+      }
+      entry.agent = status;
+    }
+    for (const agentId of failed) out.delete(agentId);
+    for (const entry of out.values()) {
+      entry.diff.sort();
+      entry.same.sort();
+      entry.billingFault.sort();
     }
     return out;
   }

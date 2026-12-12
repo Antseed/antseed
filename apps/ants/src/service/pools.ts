@@ -13,7 +13,7 @@ import { displayData, type DisplayData } from './display-snapshot.js';
 import { liveWalletPositions } from './indexed-wallet.js';
 import type { LivePositions } from './position-feed.js';
 import { IndexerSyncingError } from '../read-state.js';
-import { attachVerification, claimVerificationRatesRead, verificationPolicyAddress, loadVerifications, verificationRates, VERIFICATION_POLICY_IFACE } from './pool-verification.js';
+import { attachVerification, claimVerificationRatesRead, verificationPolicyAddress, loadV2Multipliers, loadVerifications, verificationRates, VERIFICATION_POLICY_IFACE } from './pool-verification.js';
 
 const VOLUME_EPOCHS = 9;
 /** Epochs of per-pool history returned by the single-pool endpoint for charts. */
@@ -77,7 +77,8 @@ function addVerificationRateReads(ctx: AntsContext, batch: Batch): () => void {
 
 /** Seller verification on each view, from the Antscan read started with the view and the cached policy rates. */
 async function addVerification(ctx: AntsContext, views: PoolView[], verifications: Promise<IndexedVerifications | null>): Promise<void> {
-  attachVerification(views, await verifications, verificationRates(ctx));
+  const [indexed, v2] = await Promise.all([verifications, loadV2Multipliers(ctx, views.map(view => view.agentId))]);
+  attachVerification(views, indexed, verificationRates(ctx), v2);
 }
 
 const big = (read: () => unknown[] | null, index = 0): bigint => {
