@@ -6,6 +6,33 @@ This project uses selective package publishing. Each release entry lists the pub
 
 ## Unreleased
 
+## 2026-12-12 — CLI 0.1.280, Node 0.2.205
+
+### Packages
+
+- `@antseed/api-adapter@0.1.76`
+- `@antseed/buyer-core@0.1.66`
+- `@antseed/node@0.2.205`
+- `@antseed/provider-core@0.2.76`
+- `@antseed/web-sdk@0.1.60`
+- `@antseed/provider-alibaba-video@0.1.25`
+- `@antseed/provider-anthropic@0.1.70`
+- `@antseed/provider-claude-code@0.1.70`
+- `@antseed/provider-claude-oauth@0.1.76`
+- `@antseed/provider-colony-pool@0.1.3`
+- `@antseed/provider-fal-image@0.1.21`
+- `@antseed/provider-fal-video@0.1.37`
+- `@antseed/provider-local-llm@0.1.70`
+- `@antseed/provider-openai@0.2.69`
+- `@antseed/provider-openai-responses@0.1.65`
+- `@antseed/provider-runware-image@0.1.7`
+- `@antseed/provider-runware-video@0.1.6`
+- `@antseed/provider-typesafe@0.1.22`
+- `@antseed/provider-venice-video@0.1.38`
+- `@antseed/cli@0.1.280`
+- `@antseed/payments@0.1.132`
+- `@antseed/ants@0.1.91`
+
 ### Fixed
 
 - Buyer proxy (`@antseed/api-adapter`, `@antseed/cli`): an Anthropic Messages request translated for an OpenAI Chat Completions seller keeps the prompt cache breakpoints its client declared — including request-level automatic caching (`cache_control`) and validated `ttl` (`'5m'` or `'1h'`) — as `cache_control: { type: 'ephemeral' }` on the exact system blocks, message parts, tool results and tool definitions the client marked, instead of dropping them. Multi-block system prompts and messages stay split around each breakpoint so unmarked suffixes remain unmarked; a marked tool call closes the prefix on the last non-blank text of its assistant message when there is any (and is omitted when no text precedes it), while images and empty or whitespace-only text are never marked and a marker on an image, blank text, or a discarded block or tool is omitted rather than moved onto unmarked content. Nothing is marked that the client did not mark. The adapter keeps them only when asked (`chatCacheControl`), which the buyer proxy does for this translation.
