@@ -55,6 +55,10 @@ export function parseKeyRewards(payload: unknown): GatewayRewardsSummary | null 
   };
 }
 
+function makeSavings(retailUsd: number, paidUsd: number, matchedRequests: number): GatewaySavings {
+  return { retailUsd, paidUsd, savedUsd: Math.max(0, retailUsd - paidUsd), matchedRequests };
+}
+
 /** `GET /v1/key/savings`; null when the gateway has none (no retail prices, or nothing matched). */
 export function parseKeySavings(payload: unknown): GatewaySavings | null {
   const body = (payload as { data?: Record<string, unknown> | null } | null)?.data;
@@ -63,7 +67,7 @@ export function parseKeySavings(payload: unknown): GatewaySavings | null {
   const retailUsd = num(body['retail_usd']);
   const paidUsd = num(body['paid_usd']);
   if (retailUsd === null || paidUsd === null) return null;
-  return { retailUsd, paidUsd, savedUsd: Math.max(0, retailUsd - paidUsd), matchedRequests: num(body['matched_requests']) ?? 0 };
+  return makeSavings(retailUsd, paidUsd, num(body['matched_requests']) ?? 0);
 }
 
 /** What `withUsageOf` adds up from each other key: its requests and spend. */
@@ -107,28 +111,23 @@ export function parseWalletKeyUsage(payload: unknown, identity: string): KeyUsag
   return { requests, spentUsd: usdcFromMicros(spent) };
 }
 
-/** Savings over several keys (every key the desktop made), or null when none had any. */
+/** Savings over non-overlapping usage, or null when none had any. */
 export function sumSavings(list: ReadonlyArray<GatewaySavings | null>): GatewaySavings | null {
   const present = list.filter((entry): entry is GatewaySavings => entry !== null);
   if (present.length === 0) return null;
   const retailUsd = present.reduce((sum, entry) => sum + entry.retailUsd, 0);
   const paidUsd = present.reduce((sum, entry) => sum + entry.paidUsd, 0);
-  return { retailUsd, paidUsd, savedUsd: Math.max(0, retailUsd - paidUsd), matchedRequests: present.reduce((sum, entry) => sum + entry.matchedRequests, 0) };
+  return makeSavings(retailUsd, paidUsd, present.reduce((sum, entry) => sum + entry.matchedRequests, 0));
 }
 
-/** The `savings` of `antseed buyer activity --json`: the buyer's lifetime usage. Null when it has none. */
+/** The `savings` of `antseed buyer activity --direct-savings --json`, or null when none matched. */
 export function parseActivitySavings(payload: unknown): GatewaySavings | null {
   const savings = record(record(payload)['savings']);
   const retailUsd = finiteNumber(savings['baselineUsd']);
   const paidUsd = finiteNumber(savings['actualUsd']);
   if (retailUsd === null || paidUsd === null || retailUsd <= 0 || paidUsd < 0) return null;
-  return { retailUsd, paidUsd, savedUsd: Math.max(0, retailUsd - paidUsd), matchedRequests: 0 };
-}
-
-/** The savings over more usage, by retail value. Never a sum: the buyer's lifetime already includes what the gateway sent from its wallet. */
-export function largerSavings(gateway: GatewaySavings | null, buyer: GatewaySavings | null): GatewaySavings | null {
-  if (!gateway || !buyer) return gateway ?? buyer;
-  return buyer.retailUsd > gateway.retailUsd ? buyer : gateway;
+  // Buyer activity reports matched services, not matched requests.
+  return makeSavings(retailUsd, paidUsd, 0);
 }
 
 /**

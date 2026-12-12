@@ -4,7 +4,7 @@ import { createServer, type Server } from 'node:http';
 import type { AddressInfo } from 'node:net';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
-import test from 'node:test';
+import test, { type TestContext } from 'node:test';
 import { BuyerHistory, buyerLifetimeUsage, usageBeforeGateway } from './buyer-history.js';
 import { parseWalletKeyUsage, withUsageOf, type KeyUsage } from '../gateway/key-info.js';
 
@@ -132,7 +132,7 @@ async function readAndSettle(history: BuyerHistory, port: number, wallet: string
 test('history never makes Home wait: it is worked out in the background', async (t) => {
   const buyer = await fakeBuyer(WALLET);
   t.after(() => buyer.server.close());
-  const history = new BuyerHistory(() => null, 60_000);
+  const history = new BuyerHistory(() => null, { refreshEveryMs: 60_000 });
   assert.equal(history.read(buyer.port, WALLET, gatewayUsage), null, 'nothing yet');
   await history.settled();
   assert.deepEqual(history.read(buyer.port, WALLET.toUpperCase().replace('0X', '0x'), gatewayUsage), HISTORY);
@@ -146,7 +146,7 @@ test('a charge the gateway takes in late is corrected at the next refresh', asyn
   const file = savedFile(t);
   const buyer = await fakeBuyer(WALLET);
   t.after(() => buyer.server.close());
-  const history = new BuyerHistory(() => file, 0);
+  const history = new BuyerHistory(() => file, { refreshEveryMs: 0 });
 
   // The buyer signed a $0.50 charge ($3 in all) that the gateway hasn't taken in yet ($0.50 before it).
   assert.deepEqual(await readAndSettle(history, buyer.port, WALLET, async () => ({ requests: 3, spentUsd: '0.5' })), { requests: 4, spentUsd: '2.5' });
@@ -158,7 +158,7 @@ test('a charge the gateway takes in late is corrected at the next refresh', asyn
 test('a request still in flight is corrected once the buyer counts it', async (t) => {
   const buyer = await fakeBuyer(WALLET);
   t.after(() => buyer.server.close());
-  const history = new BuyerHistory(() => null, 0);
+  const history = new BuyerHistory(() => null, { refreshEveryMs: 0 });
   // 7 requests before the gateway; one gateway request has started but the buyer hasn't counted it yet.
   const gateway = async () => ({ requests: 1, spentUsd: '0' });
   assert.deepEqual(await readAndSettle(history, buyer.port, WALLET, gateway), { requests: 6, spentUsd: '3' });
@@ -170,7 +170,7 @@ test('a request still in flight is corrected once the buyer counts it', async (t
 test('a refresh that can\'t read both sides keeps the last result', async (t) => {
   const buyer = await fakeBuyer(WALLET);
   t.after(() => buyer.server.close());
-  const history = new BuyerHistory(() => null, 0);
+  const history = new BuyerHistory(() => null, { refreshEveryMs: 0 });
   buyer.failing.value = true;
   assert.equal(await readAndSettle(history, buyer.port, WALLET, gatewayUsage), null, 'none before a first result');
   buyer.failing.value = false;
@@ -188,11 +188,11 @@ test('a later launch shows the saved history straight away, before the buyer ans
   const file = savedFile(t);
   const buyer = await fakeBuyer(WALLET);
   t.after(() => buyer.server.close());
-  assert.deepEqual(await readAndSettle(new BuyerHistory(() => file, 0), buyer.port, WALLET, gatewayUsage), HISTORY);
+  assert.deepEqual(await readAndSettle(new BuyerHistory(() => file, { refreshEveryMs: 0 }), buyer.port, WALLET, gatewayUsage), HISTORY);
 
   // Next launch: the buyer is still starting.
   buyer.failing.value = true;
-  const next = new BuyerHistory(() => file, 0);
+  const next = new BuyerHistory(() => file, { refreshEveryMs: 0 });
   assert.deepEqual(next.read(buyer.port, WALLET, async () => null), HISTORY);
   await next.settled();
 });
@@ -201,21 +201,21 @@ test('saved history for another wallet, or a damaged file, is not shown', async 
   const file = savedFile(t);
   const buyer = await fakeBuyer(WALLET);
   t.after(() => buyer.server.close());
-  await readAndSettle(new BuyerHistory(() => file, 0), buyer.port, WALLET, gatewayUsage);
+  await readAndSettle(new BuyerHistory(() => file, { refreshEveryMs: 0 }), buyer.port, WALLET, gatewayUsage);
 
   buyer.failing.value = true;
-  const other = new BuyerHistory(() => file, 0);
+  const other = new BuyerHistory(() => file, { refreshEveryMs: 0 });
   assert.equal(other.read(buyer.port, '0x00000000000000000000000000000000000000cc', gatewayUsage), null, 'another wallet');
   await other.settled();
   for (const damaged of ['not json', JSON.stringify({ wallet: WALLET, usage: { requests: -1, spentUsd: '3' } }), JSON.stringify({ wallet: WALLET, usage: { requests: 4, spentUsd: '3e5' } })]) {
     writeFileSync(file, damaged);
-    const fresh = new BuyerHistory(() => file, 0);
+    const fresh = new BuyerHistory(() => file, { refreshEveryMs: 0 });
     assert.equal(fresh.read(buyer.port, WALLET, gatewayUsage), null, damaged);
     await fresh.settled();
   }
 
   buyer.failing.value = false;
-  assert.deepEqual(await readAndSettle(new BuyerHistory(() => file, 0), buyer.port, WALLET, gatewayUsage), HISTORY);
+  assert.deepEqual(await readAndSettle(new BuyerHistory(() => file, { refreshEveryMs: 0 }), buyer.port, WALLET, gatewayUsage), HISTORY);
   assert.deepEqual(JSON.parse(readFileSync(file, 'utf8')), { wallet: WALLET, usage: HISTORY }, 'a fresh result replaces it');
 });
 
@@ -223,25 +223,101 @@ test('a buyer paying from another wallet gives no history', async (t) => {
   const file = savedFile(t);
   const buyer = await fakeBuyer('0x00000000000000000000000000000000000000bb');
   t.after(() => buyer.server.close());
-  assert.equal(await readAndSettle(new BuyerHistory(() => file, 60_000), buyer.port, WALLET, gatewayUsage), null);
+  assert.equal(await readAndSettle(new BuyerHistory(() => file, { refreshEveryMs: 60_000 }), buyer.port, WALLET, gatewayUsage), null);
   assert.deepEqual(buyer.hits, ['/_antseed/buyer-identities'], 'its channels are never read');
   assert.throws(() => readFileSync(file), 'nothing is saved');
 });
 
-/** What `antseed buyer activity` prices the buyer's $3 at. */
-const LIFETIME_SAVINGS = { retailUsd: 9, paidUsd: 3, savedUsd: 6, matchedRequests: 0 };
+/** What `antseed buyer activity` prices the $2 outside the gateway at. */
+const LIFETIME_SAVINGS = { retailUsd: 8, paidUsd: 2, savedUsd: 6, matchedRequests: 0 };
+
+/** Buyer responses for savings tests without a listener or network access. */
+function mockBuyer(t: TestContext) {
+  const buyer = { address: WALLET, requests: 7, signedMicros: '3000000' };
+  t.mock.method(globalThis, 'fetch', async (input: string | URL | Request) => {
+    const url = new URL(input instanceof Request ? input.url : input);
+    if (url.pathname === '/_antseed/buyer-identities') {
+      return Response.json({ ok: true, identities: [{ name: 'default', address: buyer.address }] });
+    }
+    if (url.pathname === '/_antseed/channels') {
+      return Response.json({ ok: true, channels: [{ channelKind: 'paid', cumulativeSigned: buyer.signedMicros }] });
+    }
+    if (url.pathname === '/_antseed/buyer-usage') {
+      return Response.json({ ok: true, totals: { channels: [{ requestCount: buyer.requests }] } });
+    }
+    return new Response(null, { status: 404 });
+  });
+  return buyer;
+}
+
+test('extra free buyer requests are priced when the gateway counted all spend', async (t) => {
+  mockBuyer(t);
+  const free = { retailUsd: 2, paidUsd: 0, savedUsd: 2, matchedRequests: 0 };
+  let runs = 0;
+  const history = new BuyerHistory(() => null, {
+    refreshEveryMs: 0,
+    readLifetimeSavings: async () => { runs += 1; return free; },
+  });
+  const usage = await readAndSettle(history, 12345, WALLET, async () => ({ requests: 5, spentUsd: '3' }));
+  assert.deepEqual(usage, { requests: 2, spentUsd: '0' });
+  assert.equal(runs, 1);
+  assert.deepEqual(history.savings(WALLET), free);
+});
+
+test('requests and spend refresh while a single savings read is pending', async (t) => {
+  t.mock.timers.enable({ apis: ['Date'], now: 0 });
+  const buyer = mockBuyer(t);
+  let finish!: (savings: typeof LIFETIME_SAVINGS) => void;
+  const pending = new Promise<typeof LIFETIME_SAVINGS>((resolve) => { finish = resolve; });
+  let runs = 0;
+  const history = new BuyerHistory(() => null, {
+    readLifetimeSavings: () => { runs += 1; return pending; },
+  });
+  assert.deepEqual(await readAndSettle(history, 12345, WALLET, gatewayUsage), HISTORY);
+  assert.equal(history.savings(WALLET), null);
+  buyer.requests = 9;
+  buyer.signedMicros = '4000000';
+  t.mock.timers.tick(30_000);
+  assert.deepEqual(await readAndSettle(history, 12345, WALLET, gatewayUsage), { requests: 6, spentUsd: '3' });
+  t.mock.timers.tick(60_000);
+  await readAndSettle(history, 12345, WALLET, gatewayUsage);
+  assert.equal(runs, 1, 'no second pricing while the first is pending');
+  finish(LIFETIME_SAVINGS);
+  await readAndSettle(history, 12345, WALLET, gatewayUsage);
+  assert.deepEqual(history.savings(WALLET), LIFETIME_SAVINGS);
+});
+
+test('a newly verified wallet prices immediately during the previous wallet cooldown', async (t) => {
+  t.mock.timers.enable({ apis: ['Date'], now: 0 });
+  const buyer = mockBuyer(t);
+  const other = WALLET.replace(/aa$/, 'bb');
+  const later = { ...LIFETIME_SAVINGS, retailUsd: 9, savedUsd: 7 };
+  let runs = 0;
+  const history = new BuyerHistory(() => null, {
+    refreshEveryMs: 0,
+    readLifetimeSavings: async () => ++runs === 1 ? LIFETIME_SAVINGS : later,
+  });
+  await readAndSettle(history, 12345, WALLET, gatewayUsage);
+  assert.deepEqual(history.savings(WALLET), LIFETIME_SAVINGS);
+  t.mock.timers.tick(30_000);
+  buyer.address = other;
+  await readAndSettle(history, 12345, other, gatewayUsage);
+  assert.equal(runs, 2);
+  assert.deepEqual(history.savings(other), later);
+  assert.equal(history.savings(WALLET), null);
+});
 
 test("Home's savings count usage that didn't go through the gateway", async (t) => {
   const buyer = await fakeBuyer(WALLET);
   t.after(() => buyer.server.close());
   // The buyer signed $3; the gateway counted $1 of it, the rest went around it.
-  const history = new BuyerHistory(() => null, 0, async () => LIFETIME_SAVINGS);
+  const history = new BuyerHistory(() => null, { refreshEveryMs: 0, readLifetimeSavings: async () => LIFETIME_SAVINGS });
   await readAndSettle(history, buyer.port, WALLET, gatewayUsage);
   assert.deepEqual(history.savings(WALLET), LIFETIME_SAVINGS);
   assert.equal(history.savings('0x00000000000000000000000000000000000000cc'), null, 'another wallet');
 });
 
-test('no spend outside the gateway, or a buyer on another wallet, never runs the activity command', async (t) => {
+test('no usage outside the gateway, or a buyer on another wallet, never runs the activity command', async (t) => {
   const buyer = await fakeBuyer(WALLET);
   t.after(() => buyer.server.close());
   const other = await fakeBuyer('0x00000000000000000000000000000000000000bb');
@@ -250,9 +326,9 @@ test('no spend outside the gateway, or a buyer on another wallet, never runs the
   const lifetimeSavings = async () => { runs += 1; return LIFETIME_SAVINGS; };
 
   // The gateway counted all $3 the buyer signed.
-  const history = new BuyerHistory(() => null, 0, lifetimeSavings);
+  const history = new BuyerHistory(() => null, { refreshEveryMs: 0, readLifetimeSavings: lifetimeSavings });
   assert.deepEqual(await readAndSettle(history, buyer.port, WALLET, async () => ({ requests: 7, spentUsd: '3' })), { requests: 0, spentUsd: '0' });
-  await readAndSettle(new BuyerHistory(() => null, 0, lifetimeSavings), other.port, WALLET, gatewayUsage);
+  await readAndSettle(new BuyerHistory(() => null, { refreshEveryMs: 0, readLifetimeSavings: lifetimeSavings }), other.port, WALLET, gatewayUsage);
   assert.equal(runs, 0);
   assert.equal(history.savings(WALLET), null);
 });
@@ -261,10 +337,10 @@ test('the lifetime savings are priced at most every 10 minutes, and a failed pri
   t.mock.timers.enable({ apis: ['Date'], now: 0 });
   const buyer = await fakeBuyer(WALLET);
   t.after(() => buyer.server.close());
-  const later = { ...LIFETIME_SAVINGS, retailUsd: 10, savedUsd: 7 };
+  const later = { ...LIFETIME_SAVINGS, retailUsd: 9, savedUsd: 7 };
   const answers = [LIFETIME_SAVINGS, null, later];
   let runs = 0;
-  const history = new BuyerHistory(() => null, 0, async () => answers[runs++] ?? null);
+  const history = new BuyerHistory(() => null, { refreshEveryMs: 0, readLifetimeSavings: async () => answers[runs++] ?? null });
   const refreshAfter = async (ms: number) => {
     t.mock.timers.tick(ms);
     await readAndSettle(history, buyer.port, WALLET, gatewayUsage);
