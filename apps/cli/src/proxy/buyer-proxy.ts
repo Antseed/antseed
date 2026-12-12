@@ -4145,6 +4145,10 @@ export class BuyerProxy {
         sendJson(res, 200, { ok: true, capabilities: this._spendAttribution.capabilities() })
         return
       }
+      if (params.get('pendingOnly') === '1') {
+        sendJson(res, 200, { ok: true, ...this._spendAttribution.pendingPage() })
+        return
+      }
       const after = Number(params.get('after') ?? '0')
       sendJson(res, 200, { ok: true, ...this._spendAttribution.page(Number.isFinite(after) ? after : 0, { ack: hasSecret }) })
       return
