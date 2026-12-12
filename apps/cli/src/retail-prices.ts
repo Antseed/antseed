@@ -23,13 +23,22 @@ export function comparablePricesUrl(): string | null {
 }
 
 /** Retail reference prices for the savings comparison; null when off or unreadable. */
-export async function fetchComparableRetailPrices(): Promise<RetailPriceMap | null> {
+export async function fetchComparableRetailPrices(labels?: Set<string>): Promise<RetailPriceMap | null> {
   const url = comparablePricesUrl()
   if (!url) return null
   try {
     const res = await fetch(url, { signal: AbortSignal.timeout(COMPARABLE_PRICES_TIMEOUT_MS) })
     if (!res.ok) return null
-    return parseRetailPrices(await res.json())
+    const body = await res.json() as { data?: Array<{ id?: unknown; name?: unknown } | null> } | null
+    const prices = parseRetailPrices(body)
+    if (prices && labels && Array.isArray(body?.data)) {
+      for (const model of body.data) {
+        for (const label of [model?.id, model?.name]) {
+          if (typeof label === 'string' && label.trim()) labels.add(label)
+        }
+      }
+    }
+    return prices
   } catch {
     return null
   }

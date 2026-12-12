@@ -6,7 +6,7 @@
  */
 import { DEFAULT_BUYER_IDENTITY } from '@antseed/node';
 import { PARENT_PID_ENV, STOP_ON_STDIN_CLOSE_ENV } from '@antseed/node/gateway-process';
-import { parseGatewayKeyInfo, parseKeyRewards, parseKeySavings, parseRetiredUsage, parseWalletKeyUsage, sumSavings, withUsageOf, type KeyUsage } from './key-info.js';
+import { parseActivitySavings, parseGatewayKeyInfo, parseKeyRewards, parseKeySavings, parseRetiredUsage, parseWalletKeyUsage, sumSavings, withUsageOf, type ActivitySavings, type KeyUsage } from './key-info.js';
 import { BuyerHistory } from '../payments/buyer-history.js';
 import { readConfig } from '../runtime/config-io.js';
 import type { GatewayKeyInfo, GatewayPrivacy, GatewayRewardsSummary, GatewaySavings, GatewayStatus } from '../../shared/gateway-types.js';
@@ -315,17 +315,25 @@ export async function closeLocalGateway(): Promise<void> {
   await stopLocalGateway();
 }
 
-async function runGatewayCli(args: string[]): Promise<string> {
+async function runLocalCli(args: string[]): Promise<string> {
   const result = await deps().processManager.runCliCommand(
-    ['--config', ACTIVE_CONFIG_PATH, '--data-dir', resolveConnectDataDir(), 'gateway', ...args],
+    ['--config', ACTIVE_CONFIG_PATH, '--data-dir', resolveConnectDataDir(), ...args],
     'gateway',
     { logStdout: false },
   );
   return result.stdout;
 }
 
-async function runGatewayJson<T>(args: string[]): Promise<T> {
-  return JSON.parse(await runGatewayCli([...args, '--json'])) as T;
+async function runLocalCliJson<T>(args: string[]): Promise<T> {
+  return JSON.parse(await runLocalCli([...args, '--json'])) as T;
+}
+
+function runGatewayCli(args: string[]): Promise<string> {
+  return runLocalCli(['gateway', ...args]);
+}
+
+function runGatewayJson<T>(args: string[]): Promise<T> {
+  return runLocalCliJson<T>(['gateway', ...args]);
 }
 
 /** `key create` / `key rotate`: the new secret, and the key's id when the CLI gives one. */
@@ -508,8 +516,16 @@ async function readKeyInfo(origin: string, apiKey: string, fresh = false): Promi
   return read.missing ? null : parseGatewayKeyInfo(read.body);
 }
 
+/** The buyer's lifetime savings outside the local gateway. */
+async function readBuyerLifetimeSavings(): Promise<ActivitySavings> {
+  return parseActivitySavings(await runLocalCliJson<unknown>(['buyer', 'activity', '--direct-savings']));
+}
+
 /** Usage from before the local gateway, kept up to date and saved next to the desktop's gateway settings. */
-const buyerHistory = new BuyerHistory(() => path.join(resolveConnectDataDir(), 'desktop-usage-history.json'));
+const buyerHistory = new BuyerHistory(
+  () => path.join(resolveConnectDataDir(), 'desktop-usage-history.json'),
+  { readLifetimeSavings: readBuyerLifetimeSavings },
+);
 
 /** What the gateway has sent through the default wallet's buyer: every key paying from it, revoked ones included, read as the owner. */
 async function readWalletKeyUsage(): Promise<KeyUsage | null> {
@@ -573,8 +589,9 @@ export async function getGatewayKeyRewards(): Promise<GatewayRewardsSummary | nu
 /**
  * Retail vs paid from the gateway. On the local gateway it covers every key
  * the desktop made (the chat and apps with keys of their own), like Home's
- * request and spend tiles; on a remote one, the desktop's key. Null when the
- * gateway has none or predates `/v1/key/savings`.
+ * request and spend tiles, plus usage the buyer priced outside the gateway.
+ * On a remote gateway it covers only the desktop's key. Null when there
+ * are no savings.
  */
 export async function getGatewayKeySavings(): Promise<{ origin: string; savings: GatewaySavings | null }> {
   const { mode, origin, apiKey } = await getGatewayEndpoint();
@@ -584,7 +601,8 @@ export async function getGatewayKeySavings(): Promise<{ origin: string; savings:
       .then((read) => (read.missing ? null : parseKeySavings(read.body)), () => null))),
     mode === 'local' ? readRetiredUsage() : Promise.resolve(null),
   ]);
-  return { origin, savings: sumSavings([...answers, retired?.savings ?? null]) };
+  const wallet = mode === 'local' ? getSecureIdentity()?.wallet.address : null;
+  return { origin, savings: sumSavings([...answers, retired?.savings ?? null, wallet ? buyerHistory.savings(wallet) : null]) };
 }
 
 /**
