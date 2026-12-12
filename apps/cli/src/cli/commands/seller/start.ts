@@ -58,6 +58,7 @@ import { sellerCachedPriceProblems } from '../../../config/validation.js'
 import { ALIAS_MAP_KEY, inlineServiceAliases, inlineUnitPricing } from '../../../config/seller-start.js'
 import { UNIT_BILLING_MODELS_CONFIG_FIELD } from '@antseed/provider-core'
 import { AntAgentProvider, loadAntAgent, type AntAgentDefinition } from '@antseed/ant-agent'
+import { WORKER_E2E_CAPABILITY } from '@antseed/node/worker-e2e'
 import { resolvePluginPackage } from '../../../plugins/registry.js'
 import { startupReachabilityWarning } from './reachability.js'
 import { fillProviders, initializeProvider } from './provider-init.js'
@@ -414,6 +415,7 @@ const PROVIDER_ENV_PREFIXES: Readonly<Record<string, string>> = {
   '@antseed/provider-runware-video': 'RUNWARE_VIDEO',
   '@antseed/provider-runware-image': 'RUNWARE_IMAGE',
   '@antseed/provider-irp-router': 'IRP_ROUTER',
+  '@antseed/provider-colony-pool': 'COLONY_POOL',
 }
 
 /**
@@ -531,6 +533,19 @@ export function buildSellerPluginRuntimeEnv(
   }
 
   return runtimeEnv
+}
+
+/**
+ * Why `seller.agentDir` can't wrap these providers, or null when it can. An
+ * agent runs its loop on the plaintext prompt and announces only the wrapped
+ * provider's services, not its capabilities: a provider buyers encrypt to its
+ * workers (a Colony pool) would be announced without the capability that
+ * tells them to, so they would send their prompts in plaintext.
+ */
+export function agentWrapProblem(providers: readonly Pick<Provider, 'name' | 'peerCapabilities'>[]): string | null {
+  const sealed = providers.filter((provider) => provider.peerCapabilities?.includes(WORKER_E2E_CAPABILITY)).map((provider) => provider.name)
+  if (sealed.length === 0) return null
+  return `seller.agentDir can't be used with ${sealed.join(', ')}: buyers encrypt its requests to the pool's workers, which an ant agent can't read. Remove seller.agentDir, or seed that provider from a seller without one.`
 }
 
 export function getUnsupportedFallbackUpstreamsWarning(
@@ -1106,6 +1121,11 @@ export function registerSellerStartCommand(sellerCmd: Command): void {
 
       // Wrap provider with ant agent if configured
       if (effectiveSellerConfig.agentDir) {
+        const problem = agentWrapProblem(providers)
+        if (problem) {
+          console.error(chalk.red(problem))
+          process.exit(1)
+        }
         const baseDir = globalOpts.config ? dirname(resolve(globalOpts.config)) : process.cwd()
         const resolvePath = (p: string) => isAbsolute(p) ? p : resolve(baseDir, p)
 

@@ -13,7 +13,7 @@ const CASES: readonly Case[] = [
     items: [
       'You want to run inference without creating another SaaS account.',
       "You're building an agent that needs to pay for its own inference.",
-      'You want payments to settle per request, on-chain, with no platform holding funds.',
+      'You want payments to settle per request, onchain, with no platform holding funds.',
       <>You want to <Link to="/providers/">serve</Link> a model and get paid without applying to a platform.</>,
       'You need open peer-to-peer routing that does not rely on one hosted service.',
     ],
@@ -22,7 +22,6 @@ const CASES: readonly Case[] = [
     title: 'When OpenRouter might still fit',
     ours: false,
     items: [
-      'You prefer a credit-card-funded account over an on-chain wallet.',
       'You want a single vendor relationship with a support contact.',
       "You're fine with the platform routing every request through their servers.",
     ],
