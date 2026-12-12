@@ -6,6 +6,10 @@ This project uses selective package publishing. Each release entry lists the pub
 
 ## Unreleased
 
+### Added
+
+- Pool power cap policy (contracts): `AntseedPoolPowerCapPolicy` is an opt-in pool weight policy that counts a seller pool's power toward its reward weight up to a ceiling, `maxPoolStake` of position weight at the longest lock (104 epochs). Past the ceiling, more stake no longer raises the pool's reward weight, so for a given usage mix it no longer raises the pool's share of rewards for its seller, its buyers or its stakers: stakers still split the pool's share by their raw position power, so stake above the ceiling dilutes them. The staker budget still follows total active stake. The owner can change the ceiling; a change applies from the next epoch. A settlement costs about 5,800 more gas with it installed. USDC settlement does not change. This change does not deploy or install the policy.
+
 ### Changed
 
 - Website: llms.txt now links the five Local AI docs pages (overview, Earn with your Mac, other machines, run a colony pool, privacy) and states Colony's phase 1 status from the 12 Dec post: a testing round, with the earning colony on a private test chain. Before, agents reading llms.txt found no Local AI page and only a waitlist line, which left room to answer that Macs already earn on the public network.
