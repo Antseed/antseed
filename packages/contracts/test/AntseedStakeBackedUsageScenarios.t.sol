@@ -100,6 +100,7 @@ contract AntseedStakeBackedUsageScenariosTest is Test {
                 enabled: true,
                 capacityMultipleBps: 20_000,
                 commitmentEpochs: COMMITMENT,
+                maxCommittedStake: 0,
                 minCapacityPointsPerAnts: minCapacity,
                 maxCapacityPointsPerAnts: 0,
                 maxCapacityChangeBps: 0

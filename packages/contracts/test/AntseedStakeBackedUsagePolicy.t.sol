@@ -180,6 +180,7 @@ contract AntseedStakeBackedUsagePolicyTest is Test {
             enabled: true,
             capacityMultipleBps: 20_000,
             commitmentEpochs: 26,
+            maxCommittedStake: 0,
             minCapacityPointsPerAnts: 1,
             maxCapacityPointsPerAnts: 0,
             maxCapacityChangeBps: 0
@@ -501,6 +502,64 @@ contract AntseedStakeBackedUsagePolicyTest is Test {
     function test_ceiling_aboveTheNetworkFigureChangesNothing() public {
         _bounded(50_000, 0);
         assertEq(policy.capacityPointsPerAnts(EPOCH), 20_000);
+    }
+
+    // ─── max committed stake: an absolute bound per pool ─────────────
+
+    function _withMaxCommittedStake(uint128 maxStake) internal {
+        AntseedStakeBackedUsagePolicy.Config memory c = _config();
+        c.maxCommittedStake = maxStake;
+        _apply(c);
+    }
+
+    function test_maxCommittedStake_capsAPoolsLimit() public {
+        _withMaxCommittedStake(uint128(750_000 * ANTS));
+        pools.setPool(AGENT, EPOCH, 1_300_000 * ANTS, 104);
+        assertEq(policy.committedStake(AGENT, EPOCH), 750_000 * ANTS);
+        // 750,000 ANTS x $0.02, not 1.3M x $0.02.
+        assertEq(_limit(), 15_000 * USD);
+        (uint256 s, uint256 b) = _points(26_000 * USD, 26_000 * USD);
+        assertEq(s, 15_000 * USD);
+        assertEq(b, 15_000 * USD);
+    }
+
+    function test_maxCommittedStake_moreStakeAboveItAddsNothing() public {
+        _withMaxCommittedStake(uint128(750_000 * ANTS));
+        pools.setPool(AGENT, EPOCH, 800_000 * ANTS, 104);
+        uint256 limitBefore = _limit();
+        pools.addStake(AGENT, EPOCH, 2_000_000 * ANTS, 104);
+        assertEq(_limit(), limitBefore);
+    }
+
+    function test_maxCommittedStake_poolBelowItIsUntouched() public {
+        _withMaxCommittedStake(uint128(750_000 * ANTS));
+        pools.setPool(AGENT, EPOCH, 100_000 * ANTS, 104);
+        assertEq(policy.committedStake(AGENT, EPOCH), 100_000 * ANTS);
+        assertEq(_limit(), 2_000 * USD);
+    }
+
+    function test_maxCommittedStake_appliesToLockBackedStakeOnly() public {
+        // 1M active with only a short lock still counts for nothing; the ceiling cannot raise it.
+        _withMaxCommittedStake(uint128(750_000 * ANTS));
+        pools.setPool(AGENT, EPOCH, 1_000_000 * ANTS, 10);
+        assertEq(policy.committedStake(AGENT, EPOCH), 0);
+        assertEq(_limit(), 0);
+    }
+
+    function test_maxCommittedStake_zeroMeansNoCeiling() public {
+        _withMaxCommittedStake(0);
+        pools.setPool(AGENT, EPOCH, 1_300_000 * ANTS, 104);
+        assertEq(_limit(), 26_000 * USD);
+    }
+
+    function testFuzz_maxCommittedStake_limitIsMinOfStakeAndCeilingTimesCapacity(uint96 stakeAnts, uint96 ceilingAnts)
+        public
+    {
+        _withMaxCommittedStake(uint128(ceilingAnts));
+        pools.setPool(AGENT, EPOCH, stakeAnts, 104);
+        uint256 counted = ceilingAnts != 0 && stakeAnts > ceilingAnts ? ceilingAnts : stakeAnts;
+        assertEq(policy.committedStake(AGENT, EPOCH), counted);
+        assertEq(_limit(), counted * 20_000 / ANTS);
     }
 
     function test_changeBound_limitsARise() public {

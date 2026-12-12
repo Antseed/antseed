@@ -108,6 +108,11 @@ contract AntseedStakeBackedUsagePolicy is IAntseedPointsModifier, Ownable2Step {
         uint32 capacityMultipleBps;
         /// @dev Stake counts only if it stays locked at least this many epochs from now.
         uint16 commitmentEpochs;
+        /// @dev Most committed stake a single pool can count, in ANTS wei. 0 = no ceiling. With a
+        ///      ceiling, a pool's limit is at most `maxCommittedStake x capacity` however much is
+        ///      staked behind it: an absolute bound on the usage one pool is rewarded for. Kept in
+        ///      the first storage slot with the fields above, so it costs no extra read.
+        uint128 maxCommittedStake;
         /// @dev Lowest capacity, in points per whole committed ANTS per epoch (1 point = 1
         ///      micro-USDC settled). Bootstraps an empty network and keeps a large idle stake from
         ///      diluting the network ratio.
@@ -134,6 +139,7 @@ contract AntseedStakeBackedUsagePolicy is IAntseedPointsModifier, Ownable2Step {
         bool enabled,
         uint32 capacityMultipleBps,
         uint16 commitmentEpochs,
+        uint128 maxCommittedStake,
         uint256 minCapacityPointsPerAnts,
         uint256 maxCapacityPointsPerAnts,
         uint16 maxCapacityChangeBps
@@ -178,6 +184,7 @@ contract AntseedStakeBackedUsagePolicy is IAntseedPointsModifier, Ownable2Step {
             c.enabled,
             c.capacityMultipleBps,
             c.commitmentEpochs,
+            c.maxCommittedStake,
             c.minCapacityPointsPerAnts,
             c.maxCapacityPointsPerAnts,
             c.maxCapacityChangeBps
@@ -310,9 +317,13 @@ contract AntseedStakeBackedUsagePolicy is IAntseedPointsModifier, Ownable2Step {
         return _capacity(accounting, accounting.sellerPools(), epoch);
     }
 
-    /// @notice Committed stake of a pool in `epoch`, in ANTS wei.
+    /// @notice Committed stake a pool counts in `epoch`, in ANTS wei: its lock-backed stake, at most
+    ///         `maxCommittedStake` when that is set.
     function committedStake(uint256 agentId, uint256 epoch) external view returns (uint256) {
-        return _committedStake(usageAccounting.sellerPools(), agentId, epoch, _config.commitmentEpochs);
+        Config storage c = _config;
+        return _countedStake(
+            _committedStake(usageAccounting.sellerPools(), agentId, epoch, c.commitmentEpochs), c.maxCommittedStake
+        );
     }
 
     /// @notice Store the capacity for the epoch accounting books usage under, so settlements
@@ -346,11 +357,17 @@ contract AntseedStakeBackedUsagePolicy is IAntseedPointsModifier, Ownable2Step {
     {
         uint256 epoch = _epoch(accounting);
         used = accounting.agentPoolPointsByEpoch(epoch, agentId);
+        Config storage c = _config;
         limit = Math.mulDiv(
-            _committedStake(pools, agentId, epoch, _config.commitmentEpochs),
+            _countedStake(_committedStake(pools, agentId, epoch, c.commitmentEpochs), c.maxCommittedStake),
             _capacity(accounting, pools, epoch),
             ONE_ANTS
         );
+    }
+
+    /// @dev A pool's committed stake within `maxCommittedStake` (0 = no ceiling).
+    function _countedStake(uint256 stake, uint256 maxCommittedStake) private pure returns (uint256) {
+        return maxCommittedStake != 0 && stake > maxCommittedStake ? maxCommittedStake : stake;
     }
 
     /// @dev Whether another modifier in the registry is an enabled instance of this contract.
