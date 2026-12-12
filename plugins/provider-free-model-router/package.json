@@ -1,6 +1,6 @@
 {
   "name": "@antseed/provider-free-model-router",
-  "version": "0.1.0",
+  "version": "0.1.1",
   "description": "IRP routing provider for Antseed that ranks the best free models among a buyer's candidates by live Artificial Analysis scores",
   "type": "module",
   "files": [
