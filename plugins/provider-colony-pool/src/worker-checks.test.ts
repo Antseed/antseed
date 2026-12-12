@@ -4,13 +4,14 @@ import { generateWorkerEncryptionKey } from '@antseed/node/worker-e2e';
 import { checkRequestBody, poolSocketUrl, PoolWorker, queryWorkerStats } from './worker.js';
 
 const messages = [{ role: 'user', content: 'Reply with the single word: ready' }];
+const thinkingOff = { reasoning_effort: 'none', chat_template_kwargs: { enable_thinking: false } };
 
 describe('pool check budget', () => {
   it('runs one completion of at most 16 tokens', () => {
-    expect(checkRequestBody({ messages, max_tokens: 4096 })).toEqual({ messages, max_tokens: 16 });
-    expect(checkRequestBody({ messages, max_tokens: 8 })).toEqual({ messages, max_tokens: 8 });
-    expect(checkRequestBody({ messages })).toEqual({ messages, max_tokens: 16 });
-    expect(checkRequestBody({ messages, max_completion_tokens: 2000 })).toEqual({ messages, max_tokens: 16 });
+    expect(checkRequestBody({ messages, max_tokens: 4096 })).toEqual({ messages, max_tokens: 16, ...thinkingOff });
+    expect(checkRequestBody({ messages, max_tokens: 8 })).toEqual({ messages, max_tokens: 8, ...thinkingOff });
+    expect(checkRequestBody({ messages })).toEqual({ messages, max_tokens: 16, ...thinkingOff });
+    expect(checkRequestBody({ messages, max_completion_tokens: 2000 })).toEqual({ messages, max_tokens: 16, ...thinkingOff });
   });
 
   it('never keeps a zero, negative or non-numeric budget', () => {
@@ -27,7 +28,14 @@ describe('pool check budget', () => {
       messages, max_tokens: 16, stream: true, n: 64, best_of: 64, logprobs: true, top_logprobs: 20,
       tools: [{ type: 'function', function: { name: 'f' } }], tool_choice: 'required', response_format: { type: 'json_schema' },
     });
-    expect(body).toEqual({ messages, max_tokens: 16, stream: true });
+    expect(body).toEqual({ messages, max_tokens: 16, stream: true, ...thinkingOff });
+  });
+
+  it('turns thinking off, whatever the check asked for', () => {
+    const body = checkRequestBody({
+      messages, reasoning_effort: 'high', reasoning: { effort: 'high' }, chat_template_kwargs: { enable_thinking: true }, think: true,
+    });
+    expect(body).toEqual({ messages, max_tokens: 16, ...thinkingOff });
   });
 
   it('refuses a check without messages', () => {
