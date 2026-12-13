@@ -75,7 +75,7 @@ contract AntseedVerificationModulesIntegrationTest is StateAuditTestBase {
         // Production-shaped: seller-only, within the 1,000 bps captive-base headroom.
         g.maxSellerBonusBps = 1_000;
         g.maxBuyerBonusBps = 0;
-        _setModuleFromStart(TEE_SLOT, address(tee), g);
+        verificationRegistry.setModule(TEE_SLOT, address(tee), g);
 
         billingPools = new MockVerificationSellerPools();
         billingPools.setPower(AGENT, NOW_EPOCH, 1e18);
@@ -100,7 +100,7 @@ contract AntseedVerificationModulesIntegrationTest is StateAuditTestBase {
         AntseedVerificationRegistry.ModuleGuardrails memory b;
         b.enabled = true;
         b.canRevokeBonuses = true;
-        _setModuleFromStart(BILLING_SLOT, address(billing), b);
+        verificationRegistry.setModule(BILLING_SLOT, address(billing), b);
         pointsPolicy.setPolicyActive(true);
 
         chain = new AntseedPointsPolicyRegistry(address(this));
@@ -203,27 +203,24 @@ contract AntseedVerificationModulesIntegrationTest is StateAuditTestBase {
         (uint256 s, uint256 b) = _settle(otherBuyer);
         assertEq(s, (RAW * 9_600) / BPS, "one DIFF: 400 bps, no TEE bonus");
         assertEq(b, (RAW * 9_600) / BPS, "the buyer is cut with the seller");
-        assertEq(verificationRegistry.agentClaimBps(AGENT, NOW_EPOCH), 9_600);
     }
 
-    function test_captivePenaltyWipesTeeBonusAndCutsTheClaim() public {
+    function test_captivePenaltyWipesTeeBonus() public {
         _attestFullStack();
         _captiveHitAt(AUDITED);
         (uint256 s, uint256 b) = _settle(otherBuyer);
         assertEq(s, (RAW * 5_000) / BPS, "tier 1 (1/4): 50% cap, no TEE bonus");
         assertEq(b, (RAW * 5_000) / BPS, "the buyer shares the seller's cap");
-        assertEq(verificationRegistry.agentClaimBps(AGENT, AUDITED), 5_000, "the TEE slot never touches claims");
 
         _captiveHitAt(AUDITED - 1);
         captive.reevaluate(AUDITED, AGENT);
         (s, b) = _settle(otherBuyer);
         assertEq(s, (RAW * 2_500) / BPS, "tier 2 (2/4): 25% cap, no TEE bonus");
         assertEq(b, (RAW * 2_500) / BPS, "the buyer shares the tier 2 cap");
-        assertEq(verificationRegistry.agentClaimBps(AGENT, AUDITED), 2_500);
     }
 
     /// @dev Three captive hits in 4 epochs escalate to tier 3 (0% for 51 epochs), zeroing the seller,
-    ///      every buyer and the epoch claim.
+    ///      and every buyer.
     function test_severeCaptivePenaltyZeroesSellerAndBuyers() public {
         _attestFullStack();
         _captiveHitAt(AUDITED - 2);
@@ -234,7 +231,6 @@ contract AntseedVerificationModulesIntegrationTest is StateAuditTestBase {
         assertEq(b, 0, "the buyer is zeroed with the seller");
         (s, b) = _settle(_nextBuyer());
         assertEq(s + b, 0, "so is any other buyer");
-        assertEq(verificationRegistry.agentClaimBps(AGENT, AUDITED), 0);
     }
 
     /// @dev A captive-base penalty costs good standing, and clearing the record restores standing at
@@ -376,9 +372,9 @@ contract AntseedVerificationModulesIntegrationTest is StateAuditTestBase {
         assertEq(s, (RAW * 11_000) / BPS);
     }
 
-    /// @dev Billing slot: a confirmed billing fault wipes every bonus (model, TEE), cuts the seller,
-    ///      every buyer and the epoch claim, and never costs good standing.
-    function test_billingFaultWipesBonusesAndCutsClaimButNotStanding() public {
+    /// @dev Billing slot: a confirmed billing fault wipes every bonus (model, TEE), cuts the seller
+    ///      and every buyer, and never costs good standing.
+    function test_billingFaultWipesBonusesButNotStanding() public {
         _makeGoodStanding(AGENT, NOW_EPOCH);
         _attestFullStack();
         kbf.setEffectParams(500, 5_000, 400, 10_000);
@@ -396,53 +392,44 @@ contract AntseedVerificationModulesIntegrationTest is StateAuditTestBase {
         (s, b) = _settle(otherBuyer);
         assertEq(s, (RAW * 9_000) / BPS);
         assertEq(b, (RAW * 9_000) / BPS);
-        assertEq(verificationRegistry.agentClaimBps(AGENT, NOW_EPOCH), 9_000);
         assertTrue(captive.isInGoodStanding(NOW_EPOCH, AGENT), "billing faults never cost standing");
     }
 
-    /// @dev Billing slot categories: OBSERVE leaves bonuses and claims untouched; MINOR without
-    ///      `setsFaultFlag` cuts the cap while preserving TEE/KBF bonuses; SEVERE wipes bonuses and
-    ///      cuts both settlements and claims by 50%.
-    function test_billingCategoriesControlBonusesAndPenalties() public {
+    /// @dev Billing check penalties: an observe-only check leaves bonuses untouched; every confirmed
+    ///      fault wipes bonuses and cuts by its check's penalty, summed over the faulted services.
+    function test_billingCheckPenaltiesControlBonusesAndCuts() public {
         _attestFullStack();
         address buyerA = _nextBuyer();
 
-        // OBSERVE check on CLEAN: zero impact on settlements or claims.
+        // Observe-only check on CLEAN: zero impact on settlements.
         _billingAudit(
             bytes32(uint256(1)), AntseedBillingAudits.BillingVerdict.CLEAN, BillingCodes.FAULT_CLAIM_OVERCHARGE
         );
         (uint256 s, uint256 b) = _settle(buyerA);
-        assertEq(s, (RAW * 11_000) / BPS, "OBSERVE keeps TEE +10%");
+        assertEq(s, (RAW * 11_000) / BPS, "observe-only keeps TEE +10%");
         assertEq(b, RAW);
-        assertEq(verificationRegistry.agentClaimBps(AGENT, NOW_EPOCH), BPS);
 
-        // Soft MINOR (setsFaultFlag = false, cutsClaim = false): 10% cap, TEE bonus preserved.
-        billing.setCategoryConfig(
-            AntseedBillingAudits.Severity.MINOR, AntseedBillingAudits.CategoryConfig(2, 1_000, false, false)
-        );
+        // Input overbill (10%): wipes the TEE bonus and cuts seller and buyer by 10%.
         _billingAudit(bytes32(uint256(1)), AntseedBillingAudits.BillingVerdict.FAULT, BillingCodes.FAULT_INPUT_OVERBILL);
         (s, b) = _settle(buyerA);
-        assertEq(s, (RAW * 9_900) / BPS, "90% cap * 110% TEE bonus = 99%");
-        assertEq(b, (RAW * 9_000) / BPS, "buyer has 90% cap and 0% TEE bonus");
-        assertEq(verificationRegistry.agentClaimBps(AGENT, NOW_EPOCH), BPS, "cutsClaim=false leaves claim intact");
+        assertEq(s, (RAW * 9_000) / BPS, "90% cap, TEE bonus wiped");
+        assertEq(b, (RAW * 9_000) / BPS);
 
-        // SEVERE fault: wipes TEE bonus and cuts seller, buyer and epoch claim to 50%.
+        // Impossible cache (50%) on a second service: the penalties add up.
         _billingAudit(
             bytes32(uint256(2)), AntseedBillingAudits.BillingVerdict.FAULT, BillingCodes.FAULT_IMPOSSIBLE_CACHE
         );
         (s, b) = _settle(buyerA);
-        assertEq(s, (RAW * 4_000) / BPS, "10% MINOR + 50% SEVERE = 60% cut, TEE bonus wiped");
+        assertEq(s, (RAW * 4_000) / BPS, "10% + 50% = 60% cut");
         assertEq(b, (RAW * 4_000) / BPS);
-        assertEq(verificationRegistry.agentClaimBps(AGENT, NOW_EPOCH), 5_000, "only SEVERE cut the claim");
 
-        // CRITICAL excessive-price fault: zeroes seller, buyer and epoch claim on a single service.
+        // Excessive price (50%) on a third service: 110%, capped at a full cut.
         _billingAudit(
             bytes32(uint256(3)), AntseedBillingAudits.BillingVerdict.FAULT, BillingCodes.FAULT_EXCESSIVE_PRICE
         );
         (s, b) = _settle(buyerA);
-        assertEq(s, 0, "CRITICAL zeroes seller");
-        assertEq(b, 0, "CRITICAL zeroes buyer");
-        assertEq(verificationRegistry.agentClaimBps(AGENT, NOW_EPOCH), 0, "CRITICAL zeroes epoch claim");
+        assertEq(s, 0, "capped at a full cut for the seller");
+        assertEq(b, 0, "and the buyer");
     }
 
     /// @dev End-to-end against real `AntseedUsageAccounting`:
@@ -458,7 +445,7 @@ contract AntseedVerificationModulesIntegrationTest is StateAuditTestBase {
         AntseedCaptiveBaseAudits realCaptive = new AntseedCaptiveBaseAudits(
             address(registry), address(verificationRegistry), address(realAccounting), address(pools), address(this)
         );
-        _setModuleFromStart(CAPTIVE_SLOT, address(realCaptive), _openGuardrails());
+        verificationRegistry.setModule(CAPTIVE_SLOT, address(realCaptive), _openGuardrails());
 
         // 1. Full-stack TEE seller (+10% seller / 0% buyer) in AUDITED with $20k single captive buyer.
         _enterEpoch(AUDITED, 1_000);

@@ -3,9 +3,7 @@ pragma solidity ^0.8.24;
 
 import { Ownable } from "@openzeppelin/contracts/access/Ownable.sol";
 import { Ownable2Step } from "@openzeppelin/contracts/access/Ownable2Step.sol";
-import { Checkpoints } from "@openzeppelin/contracts/utils/structs/Checkpoints.sol";
 
-import { IAntseedEpochClaimGate } from "../interfaces/IAntseedEpochClaimGate.sol";
 import { IAntseedEpochSchedule } from "../interfaces/IAntseedEpochSchedule.sol";
 import { IAntseedVerificationRegistry } from "../interfaces/IAntseedVerificationRegistry.sol";
 import { IVerificationModule, VerificationEffects } from "../interfaces/IVerificationModule.sol";
@@ -13,9 +11,11 @@ import { IVerificationModule, VerificationEffects } from "../interfaces/IVerific
 /// @notice The hub of every verification method. It holds no verdicts: each method is an
 ///         `IVerificationModule` in one of 16 slots and owns its verdicts. This contract combines
 ///         their effects within per-slot guardrails into seller and buyer multipliers, says whether a
-///         module disqualifies an agent's standing (`isDisqualifiedAt`), and holds the epoch claim
-///         gate for reward controllers. It reads only the epoch clock and its modules, and never
-///         adjusts points itself: `AntseedVerificationPointsPolicyV2` reads `settlementMultipliers`.
+///         module disqualifies an agent's standing (`isDisqualifiedAt`), and runs the audit window
+///         every module shares. It reads only the epoch clock and its modules, and never adjusts
+///         points itself: `AntseedVerificationPointsPolicyV2` reads `settlementMultipliers`.
+///         Verdicts act only on settlements from the moment they land: points already recorded
+///         and rewards already earned never change.
 ///
 ///         Settlement: an agent no module ever marked costs one storage read of this contract and no
 ///         module call. Otherwise every enabled module that marked it is asked for its live effect
@@ -26,28 +26,19 @@ import { IVerificationModule, VerificationEffects } from "../interfaces/IVerific
 ///         gets `sellerCap * (1 + sellerBonus)` and the buyer `buyerCap * (1 + buyerBonus)`. Anyone
 ///         may clear a slot's mark once its module's live effect is neutral again (`pruneInactive`).
 ///
-///         Claim gate and audit window: by default (no grace, no delay) epoch `e` is audited only
-///         during `e` and is final (claimable) from the first second of `e + 1`. `graceSeconds` keeps
-///         `e` open for audits for that long into `e + 1` and holds its finality back until the
-///         window closes; `claimDelayEpochs` holds it back that many more epochs. Raising either never
-///         reopens a final epoch. Each slot's claim-cut configuration (module, enabled,
-///         `minSellerCapBps`) is kept per epoch and changes from the next epoch on, so a module
-///         change never moves `agentClaimBps` of the running epoch or of any earlier one. A slot whose
-///         historical module reverts can be voided for an epoch (`voidClaimSlot`), so its claims
-///         are not blocked for good.
+///         Audit window: by default (no grace) epoch `e` is audited only during `e` and is final
+///         (`claimableAt`) from the first second of `e + 1`, after which no module records anything
+///         about it. `graceSeconds` keeps `e` open for audits for that long into `e + 1` and holds its
+///         finality back until the window closes. Raising it never reopens a final epoch.
 contract AntseedVerificationRegistry is IAntseedVerificationRegistry, Ownable2Step {
-    using Checkpoints for Checkpoints.Trace208;
-
     uint256 public constant BPS = 10_000;
     uint8 public constant MAX_MODULES = 16;
     uint8 public constant MAX_VALIDITY_EPOCHS = 52;
-    uint8 public constant MAX_CLAIM_DELAY_EPOCHS = 8;
     uint16 public constant MAX_GOOD_BONUS_BPS = 5_000;
     uint32 public constant MIN_MODULE_CALL_GAS = 25_000;
     uint32 public constant MAX_MODULE_CALL_GAS = 1_000_000;
     /// @dev Bytes of an ABI-encoded `Effect`: five words.
     uint256 private constant EFFECT_BYTES = 160;
-    uint256 private constant CLAIM_ENABLED_BIT = 1 << 160;
 
     /// @notice The guardrails a slot's effects are clamped to.
     /// @param minSellerCapBps Floor on the seller cap (10,000: the module can never cut the seller).
@@ -92,29 +83,20 @@ contract AntseedVerificationRegistry is IAntseedVerificationRegistry, Ownable2St
 
     uint16 public maxTotalBonusBps = 5_000;
     uint32 public moduleCallGasLimit = 100_000;
-    uint8 public claimDelayEpochs;
     /// @notice How long into epoch `e + 1` audits of `e` may still land (0 to `epochDuration`).
     uint32 public override graceSeconds;
-    /// @dev Every slot ever configured, with its claim-cut history: (module, enabled,
-    ///      minSellerCapBps) packed per epoch. Removed slots stay, disabled.
-    uint16 private _claimSlots;
-    /// @notice Every epoch below this stays final, whatever `claimDelayEpochs` becomes.
+    /// @notice Every epoch below this stays final, whatever `graceSeconds` becomes.
     uint256 public highestFinalizedEpochPlusOne;
 
     ModuleSlot[16] private _slots;
     mapping(address module => uint8 slotPlusOne) public moduleSlotPlusOne;
     mapping(uint256 agentId => uint16 mask) private _agentActiveMask;
-    mapping(uint8 slotIdx => Checkpoints.Trace208 config) private _claimConfig;
-    /// @notice Slots whose module `agentClaimBps` skips for an epoch (`voidClaimSlot`).
-    mapping(uint256 epoch => uint16 slots) public voidedClaimSlots;
 
     event MaxTotalBonusBpsSet(uint16 maxTotalBonusBps);
     event ModuleCallGasLimitSet(uint32 gasLimit);
-    event ClaimDelayEpochsSet(uint8 claimDelayEpochs);
     event GraceSecondsSet(uint32 graceSeconds);
     event ModuleConfigured(uint8 indexed slotIdx, address indexed module, ModuleSlot slot);
     event ModuleRemoved(uint8 indexed slotIdx, address indexed module);
-    event ClaimSlotVoided(uint8 indexed slotIdx, uint256 indexed epoch);
     event AgentMarkedActive(uint256 indexed agentId, uint8 indexed slotIdx);
     event AgentPrunedInactive(uint256 indexed agentId, uint8 indexed slotIdx);
     event FinalizedEpochFloorSet(uint256 highestFinalizedEpochPlusOne);
@@ -152,17 +134,8 @@ contract AntseedVerificationRegistry is IAntseedVerificationRegistry, Ownable2St
         emit ModuleCallGasLimitSet(gasLimit);
     }
 
-    /// @notice Whole epochs of holdback after the audit window, 0 to 8. Raising it never reopens an
-    ///         epoch that is already final.
-    function setClaimDelayEpochs(uint8 epochs) external onlyOwner {
-        if (epochs > MAX_CLAIM_DELAY_EPOCHS) revert InvalidValue();
-        _raiseFinalizedFloor();
-        claimDelayEpochs = epochs;
-        emit ClaimDelayEpochsSet(epochs);
-    }
-
     /// @notice The audit window into the next epoch, 0 to `epochDuration` seconds. Raising it never
-    ///         reopens an epoch that is already final, for claims or for audits.
+    ///         reopens an epoch that is already final.
     function setGraceSeconds(uint32 seconds_) external onlyOwner {
         if (seconds_ > epochDuration) revert InvalidValue();
         _raiseFinalizedFloor();
@@ -174,7 +147,7 @@ contract AntseedVerificationRegistry is IAntseedVerificationRegistry, Ownable2St
     ///         Agents' active bits are kept per slot index, so a stateful module keeps its slot for
     ///         life: moving it means `removeModule`, `setModule` elsewhere and `syncActive` for every
     ///         agent it has a live effect on. A new module in a used slot may be asked about agents the
-    ///         old one marked; it returns neutral for them. Claim cuts follow from the next epoch.
+    ///         old one marked; it returns neutral for them.
     function setModule(uint8 slotIdx, address module, ModuleGuardrails calldata guardrails) external onlyOwner {
         if (slotIdx >= MAX_MODULES) revert InvalidSlot();
         if (module.code.length == 0) revert InvalidAddress();
@@ -196,33 +169,21 @@ contract AntseedVerificationRegistry is IAntseedVerificationRegistry, Ownable2St
         slot.maxBuyerBonusBps = guardrails.maxBuyerBonusBps;
         slot.canRevokeBonuses = guardrails.canRevokeBonuses;
         slot.canDisqualifyStanding = guardrails.canDisqualifyStanding;
-        _checkpointClaimConfig(slotIdx, slot);
         emit ModuleConfigured(slotIdx, module, slot);
     }
 
-    /// @notice Detaches the module in `slotIdx`. Its claim cuts stop from the next epoch on.
+    /// @notice Detaches the module in `slotIdx`.
     function removeModule(uint8 slotIdx) external onlyOwner {
-        ModuleSlot storage slot = _usedSlot(slotIdx);
-        address module = slot.module;
+        address module = _usedSlot(slotIdx).module;
         delete moduleSlotPlusOne[module];
         delete _slots[slotIdx];
-        _checkpointClaimConfig(slotIdx, slot);
         emit ModuleRemoved(slotIdx, module);
     }
 
     function setModuleEnabled(uint8 slotIdx, bool enabled) external onlyOwner {
         ModuleSlot storage slot = _usedSlot(slotIdx);
         slot.enabled = enabled;
-        _checkpointClaimConfig(slotIdx, slot);
         emit ModuleConfigured(slotIdx, slot.module, slot);
-    }
-
-    /// @notice Emergency escape hatch: `agentClaimBps` of `epoch` skips slot `slotIdx`, for a
-    ///         historical module whose `epochEffect` reverts and would block every claim of the epoch.
-    function voidClaimSlot(uint8 slotIdx, uint256 epoch) external onlyOwner {
-        if (slotIdx >= MAX_MODULES) revert InvalidSlot();
-        voidedClaimSlots[epoch] |= uint16(1) << slotIdx;
-        emit ClaimSlotVoided(slotIdx, epoch);
     }
 
     // ═══════════════════════════════════════════════════════════════════
@@ -327,25 +288,21 @@ contract AntseedVerificationRegistry is IAntseedVerificationRegistry, Ownable2St
 
     /// @inheritdoc IAntseedVerificationRegistry
     function isDisqualifiedAt(uint256 epoch, uint256 agentId) public view override returns (bool) {
-        uint256 slots = _claimSlots;
-        for (uint8 i; slots != 0; ++i) {
-            if (slots & 1 != 0) {
-                ModuleSlot storage slot = _slots[i];
-                if (
-                    slot.enabled && slot.canDisqualifyStanding
-                        && IVerificationModule(slot.module).disqualifiesStandingAt(agentId, epoch)
-                ) return true;
-            }
-            slots >>= 1;
+        for (uint256 i; i < MAX_MODULES; ++i) {
+            ModuleSlot storage slot = _slots[i];
+            if (
+                slot.enabled && slot.canDisqualifyStanding
+                    && IVerificationModule(slot.module).disqualifiesStandingAt(agentId, epoch)
+            ) return true;
         }
         return false;
     }
 
     // ═══════════════════════════════════════════════════════════════════
-    //                        CLAIM GATE
+    //                        AUDIT WINDOW
     // ═══════════════════════════════════════════════════════════════════
 
-    /// @inheritdoc IAntseedEpochClaimGate
+    /// @inheritdoc IAntseedVerificationRegistry
     function claimableAt(uint256 epoch) public view override returns (bool) {
         return epoch < _finalityBound();
     }
@@ -359,74 +316,29 @@ contract AntseedVerificationRegistry is IAntseedVerificationRegistry, Ownable2St
             && !claimableAt(auditedEpoch);
     }
 
-    /// @inheritdoc IAntseedEpochClaimGate
-    /// @dev Multiplies the clamped seller caps of every slot that was enabled and could cut the
-    ///      seller in `epoch`, as configured for that epoch, except slots voided for it. Module calls
-    ///      are not wrapped: a claim must never pass because a module call was starved of gas.
-    function agentClaimBps(uint256 agentId, uint256 epoch) external view override returns (uint16) {
-        uint256 bps = BPS;
-        uint256 slots = _claimSlots & ~uint256(voidedClaimSlots[epoch]);
-        uint48 key = _key(epoch);
-        for (uint8 i; slots != 0 && bps != 0; ++i) {
-            if (slots & 1 != 0) {
-                uint256 config = _claimConfig[i].upperLookupRecent(key);
-                uint256 minCap = config >> 161;
-                if (config & CLAIM_ENABLED_BIT != 0 && minCap < BPS) {
-                    IVerificationModule.Effect memory e =
-                        IVerificationModule(address(uint160(config))).epochEffect(agentId, epoch);
-                    bps = (bps * _clampCap(e.sellerCapBps, minCap)) / BPS;
-                }
-            }
-            slots >>= 1;
-        }
-        return uint16(bps);
-    }
-
-    /// @notice A slot's claim-cut configuration in `epoch`.
-    function claimConfigAt(uint8 slotIdx, uint256 epoch)
-        external
-        view
-        returns (address module, bool enabled, uint16 minSellerCapBps)
-    {
-        if (slotIdx >= MAX_MODULES) revert InvalidSlot();
-        uint256 config = _claimConfig[slotIdx].upperLookupRecent(_key(epoch));
-        return (address(uint160(config)), config & CLAIM_ENABLED_BIT != 0, uint16(config >> 161));
-    }
-
     // ═══════════════════════════════════════════════════════════════════
     //                        INTERNAL
     // ═══════════════════════════════════════════════════════════════════
 
     /// @dev The first epoch that is not final: the previous epoch stays open while its audit window
-    ///      runs, then `claimDelayEpochs` more; never below the recorded floor.
+    ///      runs; never below the recorded floor.
     function _finalityBound() private view returns (uint256) {
         uint256 nowEpoch = currentEpoch();
-        uint256 lag = claimDelayEpochs;
         uint256 grace = graceSeconds;
-        if (grace != 0 && block.timestamp < epochStartTime(nowEpoch) + grace) lag += 1;
-        uint256 bound = nowEpoch > lag ? nowEpoch - lag : 0;
+        uint256 bound = grace != 0 && nowEpoch != 0 && block.timestamp < epochStartTime(nowEpoch) + grace
+            ? nowEpoch - 1
+            : nowEpoch;
         uint256 floor = highestFinalizedEpochPlusOne;
         return floor > bound ? floor : bound;
     }
 
-    /// @dev Records what is final now, so a longer window or delay never reopens it.
+    /// @dev Records what is final now, so a longer window never reopens it.
     function _raiseFinalizedFloor() private {
         uint256 bound = _finalityBound();
         if (bound > highestFinalizedEpochPlusOne) {
             highestFinalizedEpochPlusOne = bound;
             emit FinalizedEpochFloorSet(bound);
         }
-    }
-
-    /// @dev Records the slot's claim-cut configuration from the next epoch on, so the running epoch
-    ///      and every earlier one keep theirs; the key never decreases, so the history stays ordered.
-    function _checkpointClaimConfig(uint8 slotIdx, ModuleSlot storage slot) private {
-        uint256 fromEpoch = currentEpoch() + 1;
-        if (fromEpoch > type(uint48).max) revert InvalidValue();
-        uint256 config = uint256(uint160(slot.module)) | (slot.enabled ? CLAIM_ENABLED_BIT : 0)
-            | (uint256(slot.minSellerCapBps) << 161);
-        _claimConfig[slotIdx].push(uint48(fromEpoch), uint208(config));
-        _claimSlots |= uint16(1) << slotIdx;
     }
 
     function _usedSlot(uint8 slotIdx) private view returns (ModuleSlot storage slot) {
@@ -513,9 +425,5 @@ contract AntseedVerificationRegistry is IAntseedVerificationRegistry, Ownable2St
 
     function _min(uint256 a, uint256 b) private pure returns (uint256) {
         return a < b ? a : b;
-    }
-
-    function _key(uint256 epoch) private pure returns (uint48) {
-        return epoch > type(uint48).max ? type(uint48).max : uint48(epoch);
     }
 }

@@ -11,7 +11,7 @@ import { AntseedAuditorRegistry } from "../../../verification/AntseedAuditorRegi
 import { AntseedEpochBoundaries } from "../../../verification/AntseedEpochBoundaries.sol";
 import { AntseedVerificationRegistry } from "../../../verification/AntseedVerificationRegistry.sol";
 import { AntseedVerificationRewards } from "../../../verification/AntseedVerificationRewards.sol";
-import { AntseedBillingAudits, BillingCodes } from "../../../verification/modules/AntseedBillingAudits.sol";
+import { AntseedBillingAudits } from "../../../verification/modules/AntseedBillingAudits.sol";
 import { AntseedCaptiveBaseAudits } from "../../../verification/modules/AntseedCaptiveBaseAudits.sol";
 import { AntseedKbfAuditsV2 } from "../../../verification/modules/AntseedKbfAuditsV2.sol";
 import { AntseedTeeAttestationAudits } from "../../../verification/modules/AntseedTeeAttestationAudits.sol";
@@ -35,13 +35,11 @@ interface IM005UsageAccounting {
 ///         N+8 `AntseedTeeAttestationAudits(auditorRegistry, verificationRegistry, identityRegistry, owner)`
 ///         then, in the same broadcast, the wiring the verification owner can do itself: module slots
 ///         0..3 on the verification registry, KBF and billing as `PRO_RATA` audits on the rewards
-///         contract with their shares, the billing excessive-price check severity, and the optional
-///         timing settings, rewards start epoch and auditor roles. Every setting is logged as set, in
+///         contract with their shares, and the optional timing settings, rewards start epoch and auditor roles. Every setting is logged as set, in
 ///         place or kept.
 ///         Resumable with the ORIGINAL N: deploys whose predicted address has code are skipped, and a
 ///         nonce just past an earlier M005 deployment is refused. The wiring only fills what is still
-///         unset (an empty slot, an unlisted audit, a zero share, billing severities never changed,
-///         timing at the contract default, an auditor with no roles), so a re-run never undoes what the
+///         unset (an empty slot, an unlisted audit, a zero share, timing at the contract default, an auditor with no roles), so a re-run never undoes what the
 ///         owner changed after the deployment. The emissions gate minter and the points policy
 ///         registry belong to other owners and stay manual; see README.
 contract M005DeployVerificationModules is Script {
@@ -89,10 +87,7 @@ contract M005DeployVerificationModules is Script {
         uint256 billingShareBps;
         /// @dev `UNSET` leaves KBF and billing rewards off.
         uint256 rewardsStartEpoch;
-        /// @dev Severity of billing check bit 4 (`CHECK_EXCESSIVE_PRICE`): `OBSERVE` or `CRITICAL`.
-        AntseedBillingAudits.Severity excessivePriceSeverity;
         uint256 registryGraceSeconds;
-        uint256 registryClaimDelayEpochs;
         uint256 rewardsGraceSeconds;
         uint256 rewardsClaimDelayEpochs;
         address[] auditors;
@@ -136,9 +131,7 @@ contract M005DeployVerificationModules is Script {
         config.kbfShareBps = vm.envOr("KBF_V2_SHARE_BPS", DEFAULT_KBF_SHARE_BPS);
         config.billingShareBps = vm.envOr("BILLING_SHARE_BPS", DEFAULT_BILLING_SHARE_BPS);
         config.rewardsStartEpoch = vm.envOr("V2_REWARDS_START_EPOCH", UNSET);
-        config.excessivePriceSeverity = parseSeverity(vm.envOr("BILLING_EXCESSIVE_PRICE_SEVERITY", string("OBSERVE")));
         config.registryGraceSeconds = vm.envOr("VERIFICATION_REGISTRY_GRACE_SECONDS", UNSET);
-        config.registryClaimDelayEpochs = vm.envOr("VERIFICATION_REGISTRY_CLAIM_DELAY_EPOCHS", UNSET);
         config.rewardsGraceSeconds = vm.envOr("VERIFICATION_REWARDS_GRACE_SECONDS", UNSET);
         config.rewardsClaimDelayEpochs = vm.envOr("VERIFICATION_REWARDS_CLAIM_DELAY_EPOCHS", UNSET);
         config.auditors = vm.envOr("V2_AUDITORS", ",", new address[](0));
@@ -162,14 +155,6 @@ contract M005DeployVerificationModules is Script {
         } else {
             revert("M005: unknown slot");
         }
-    }
-
-    /// @notice `OBSERVE` or `CRITICAL`; anything else reverts.
-    function parseSeverity(string memory value) public pure returns (AntseedBillingAudits.Severity) {
-        bytes32 h = keccak256(bytes(value));
-        if (h == keccak256("OBSERVE")) return AntseedBillingAudits.Severity.OBSERVE;
-        if (h == keccak256("CRITICAL")) return AntseedBillingAudits.Severity.CRITICAL;
-        revert("M005: BILLING_EXCESSIVE_PRICE_SEVERITY must be OBSERVE or CRITICAL");
     }
 
     /// @notice The nine CREATE addresses M005 deploys to, in deployment order.
@@ -266,7 +251,6 @@ contract M005DeployVerificationModules is Script {
 
         _wireSlots(config, d);
         _wireRewards(config, d);
-        _wireExcessivePrice(config, d);
         _wireTiming(config, d);
         _wireAuditors(config, d);
         vm.stopBroadcast();
@@ -377,26 +361,6 @@ contract M005DeployVerificationModules is Script {
         }
     }
 
-    /// @dev Only on a billing contract whose severities were never changed (`configRound` 0): its
-    ///      constructor sets bit 4 to `CRITICAL`, and every severity change moves `configRound`, which
-    ///      restarts open billing rounds.
-    function _wireExcessivePrice(Config memory config, Deployment memory d) private {
-        AntseedBillingAudits.Severity current = d.billing.checkSeverity(BillingCodes.CHECK_EXCESSIVE_PRICE);
-        string memory action;
-        if (d.billing.configRound() != 0) {
-            action = "kept (billing severities changed after the deployment)";
-        } else if (current != config.excessivePriceSeverity) {
-            d.billing.setCheckSeverity(BillingCodes.CHECK_EXCESSIVE_PRICE, config.excessivePriceSeverity);
-            current = config.excessivePriceSeverity;
-            action = "set";
-        } else {
-            action = "in place";
-        }
-        console2.log(
-            string.concat("M005 billing bit 4 (excessive price): ", _severityName(current), ", ", action)
-        );
-    }
-
     /// @dev When this run sets a grace (`_wireTiming` sets one only over the default 0), the rewards
     ///      grace it leaves must cover the registry grace: the registry takes last epoch's billing
     ///      reports during its grace, and a report after the rewards grace closed records its verdict
@@ -427,13 +391,6 @@ contract M005DeployVerificationModules is Script {
                 registry.setGraceSeconds(uint32(config.registryGraceSeconds));
             }
             _logTiming("registry grace seconds", current, registry.graceSeconds());
-        }
-        if (config.registryClaimDelayEpochs != UNSET) {
-            uint256 current = registry.claimDelayEpochs();
-            if (current == 0 && config.registryClaimDelayEpochs != 0) {
-                registry.setClaimDelayEpochs(uint8(config.registryClaimDelayEpochs));
-            }
-            _logTiming("registry claim delay epochs", current, registry.claimDelayEpochs());
         }
         if (config.rewardsGraceSeconds != UNSET) {
             uint256 current = rewards.graceSeconds();
@@ -660,14 +617,6 @@ contract M005DeployVerificationModules is Script {
         );
     }
 
-    function _severityName(AntseedBillingAudits.Severity severity) private pure returns (string memory) {
-        if (severity == AntseedBillingAudits.Severity.DISABLED) return "DISABLED";
-        if (severity == AntseedBillingAudits.Severity.OBSERVE) return "OBSERVE";
-        if (severity == AntseedBillingAudits.Severity.MINOR) return "MINOR";
-        if (severity == AntseedBillingAudits.Severity.SEVERE) return "SEVERE";
-        return "CRITICAL";
-    }
-
     function _expectNonce(Config memory config, uint256 offset) private view {
         require(vm.getNonce(config.owner) == config.deploymentNonce + offset, "M005: deployment nonce changed");
     }
@@ -710,11 +659,6 @@ contract M005DeployVerificationModules is Script {
         );
         require(config.kbfShareBps + config.billingShareBps <= BPS, "M005: audit shares above 100%");
         require(
-            config.excessivePriceSeverity == AntseedBillingAudits.Severity.OBSERVE
-                || config.excessivePriceSeverity == AntseedBillingAudits.Severity.CRITICAL,
-            "M005: excessive price severity must be OBSERVE or CRITICAL"
-        );
-        require(
             config.rewardsStartEpoch == UNSET || config.rewardsStartEpoch < type(uint64).max,
             "M005: rewards start epoch too large"
         );
@@ -726,10 +670,6 @@ contract M005DeployVerificationModules is Script {
         require(
             config.rewardsGraceSeconds == UNSET || config.rewardsGraceSeconds <= epochDuration,
             "M005: rewards grace above one epoch"
-        );
-        require(
-            config.registryClaimDelayEpochs == UNSET || config.registryClaimDelayEpochs <= MAX_CLAIM_DELAY_EPOCHS,
-            "M005: registry claim delay above 8 epochs"
         );
         require(
             config.rewardsClaimDelayEpochs == UNSET || config.rewardsClaimDelayEpochs <= MAX_CLAIM_DELAY_EPOCHS,

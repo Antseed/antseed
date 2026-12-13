@@ -1,12 +1,15 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
-import { BILLING_SEVERITY, BILLING_VERDICT, KBF_V2_VERDICT } from '@antseed/node/payments'
+import { BILLING_VERDICT, KBF_V2_VERDICT, type BillingCheckConfig } from '@antseed/node/payments'
 import type { CheckReading } from '../audit-checks.js'
 import { projectBilling, projectModel, raisedBillingBits } from './projection.js'
 
 const reading = (check: CheckReading['check'], subject: CheckReading['subject'], outcome: CheckReading['outcome']): CheckReading => ({ check, subject, outcome })
-const { DISABLED, OBSERVE, MINOR, SEVERE, CRITICAL } = BILLING_SEVERITY
-const DEFAULT = [MINOR, SEVERE, SEVERE, OBSERVE, CRITICAL]
+const OFF: BillingCheckConfig = { enabled: false, penaltyBps: 0 }
+const OBSERVE: BillingCheckConfig = { enabled: true, penaltyBps: 0 }
+const cut = (penaltyBps: number): BillingCheckConfig => ({ enabled: true, penaltyBps })
+/** The contract's defaults: 10%, 50%, 50%, observe-only, 50%. */
+const DEFAULT = [cut(1_000), cut(5_000), cut(5_000), OBSERVE, cut(5_000)]
 
 test('a billing flag never makes a model DIFF', () => {
   const readings = [reading('billing', 'billing', 'flag'), reading('output-echo', 'billing', 'flag'), reading('kbf', 'model', 'pass')]
@@ -19,7 +22,7 @@ test('a billing flag never makes a model DIFF', () => {
 test('a model finding makes the model DIFF and never reaches billing', () => {
   const readings = [reading('kbf', 'model', 'flag'), reading('billing', 'billing', 'pass'), reading('input-overhead', 'billing', 'pass')]
   assert.equal(projectModel({ readings, questions: 'DIFF', confirming: null }).value, KBF_V2_VERDICT.DIFF)
-  const billing = projectBilling({ readings, billing: { diffFindings: [], findings: [] }, severities: DEFAULT })
+  const billing = projectBilling({ readings, billing: { diffFindings: [], findings: [] }, checks: DEFAULT })
   assert.equal(billing.verdict, BILLING_VERDICT.CLEAN)
   assert.equal(billing.flags, 0)
 })
@@ -46,48 +49,48 @@ test('each billing finding raises its check bit', () => {
   assert.equal(raisedBillingBits({ readings: [reading('billing', 'billing', 'pass')], billing: { diffFindings: ['INFLATED_INPUT'], findings: [] } }), 0)
 })
 
-test('an OBSERVE-only finding rides on CLEAN, never a FAULT', () => {
+test('an observe-only finding rides on CLEAN, never a FAULT', () => {
   const readings = [reading('billing', 'billing', 'pass'), reading('input-overhead', 'billing', 'pass')]
-  const result = projectBilling({ readings, billing: { diffFindings: [], findings: ['PAID_ABOVE_USAGE'] }, severities: DEFAULT })
+  const result = projectBilling({ readings, billing: { diffFindings: [], findings: ['PAID_ABOVE_USAGE'] }, checks: DEFAULT })
   assert.equal(result.verdict, BILLING_VERDICT.CLEAN)
   assert.equal(result.flags, 1 << 3)
 })
 
-test('a FAULT carries every enabled raised bit and drops DISABLED ones', () => {
+test('a FAULT carries every enabled raised bit and drops disabled ones', () => {
   const readings = [reading('billing', 'billing', 'flag'), reading('input-overhead', 'billing', 'flag')]
   const billing = { diffFindings: ['OUTPUT_INFLATED'], findings: ['PAID_ABOVE_USAGE'] }
-  const result = projectBilling({ readings, billing, severities: [DISABLED, SEVERE, SEVERE, OBSERVE, CRITICAL] })
+  const result = projectBilling({ readings, billing, checks: [OFF, cut(5_000), cut(5_000), OBSERVE, cut(5_000)] })
   assert.equal(result.verdict, BILLING_VERDICT.FAULT)
   assert.equal(result.flags, (1 << 1) | (1 << 3))
   assert.equal(result.disabled, 1 << 0)
 })
 
-test('a flag whose only bits are DISABLED leaves UNDETERMINED with no flags', () => {
+test('a flag whose only bits are disabled leaves UNDETERMINED with no flags', () => {
   const readings = [reading('input-overhead', 'billing', 'flag'), reading('billing', 'billing', 'pass')]
-  const result = projectBilling({ readings, billing: { diffFindings: [], findings: [] }, severities: [DISABLED, SEVERE, SEVERE, OBSERVE, CRITICAL] })
+  const result = projectBilling({ readings, billing: { diffFindings: [], findings: [] }, checks: [OFF, cut(5_000), cut(5_000), OBSERVE, cut(5_000)] })
   assert.equal(result.verdict, BILLING_VERDICT.UNDETERMINED)
   assert.equal(result.flags, 0)
 })
 
 test('CLEAN needs both the billing and input-overhead tests passed', () => {
-  const result = projectBilling({ readings: [reading('billing', 'billing', 'pass'), reading('input-overhead', 'billing', 'not-run')], billing: null, severities: DEFAULT })
+  const result = projectBilling({ readings: [reading('billing', 'billing', 'pass'), reading('input-overhead', 'billing', 'not-run')], billing: null, checks: DEFAULT })
   assert.equal(result.verdict, BILLING_VERDICT.UNDETERMINED)
 })
 
 test('no verdict when no billing test ran', () => {
-  const result = projectBilling({ readings: [reading('kbf', 'model', 'pass'), reading('billing', 'billing', 'not-run')], severities: DEFAULT })
+  const result = projectBilling({ readings: [reading('kbf', 'model', 'pass'), reading('billing', 'billing', 'not-run')], checks: DEFAULT })
   assert.equal(result.verdict, null)
 })
 
-test('the excessive-price flag is a FAULT under CRITICAL and an observation under OBSERVE', () => {
+test('the excessive-price flag is a FAULT under a penalty and an observation when observe-only', () => {
   const excessive = { outcome: 'flag' as const, reason: 'priced above' }
-  const critical = projectBilling({ excessive, severities: DEFAULT })
-  assert.equal(critical.verdict, BILLING_VERDICT.FAULT)
-  assert.equal(critical.flags, 1 << 4)
-  const observe = projectBilling({ excessive, severities: [MINOR, SEVERE, SEVERE, OBSERVE, OBSERVE] })
+  const penalized = projectBilling({ excessive, checks: DEFAULT })
+  assert.equal(penalized.verdict, BILLING_VERDICT.FAULT)
+  assert.equal(penalized.flags, 1 << 4)
+  const observe = projectBilling({ excessive, checks: [cut(1_000), cut(5_000), cut(5_000), OBSERVE, OBSERVE] })
   assert.equal(observe.verdict, BILLING_VERDICT.UNDETERMINED)
   assert.equal(observe.flags, 1 << 4)
   // A pass on public data alone says nothing about the seller's billing: no verdict at all, so nothing is sent (a bare
   // UNDETERMINED would replace the seller's live CLEAN without any billing test behind it).
-  assert.equal(projectBilling({ excessive: { outcome: 'pass', reason: '' }, severities: DEFAULT }).verdict, null)
+  assert.equal(projectBilling({ excessive: { outcome: 'pass', reason: '' }, checks: DEFAULT }).verdict, null)
 })

@@ -124,29 +124,6 @@
     },
     {
       "type": "function",
-      "name": "clearEpochDiff",
-      "inputs": [
-        {
-          "name": "epoch",
-          "type": "uint256",
-          "internalType": "uint256"
-        },
-        {
-          "name": "agentId",
-          "type": "uint256",
-          "internalType": "uint256"
-        },
-        {
-          "name": "serviceHash",
-          "type": "bytes32",
-          "internalType": "bytes32"
-        }
-      ],
-      "outputs": [],
-      "stateMutability": "nonpayable"
-    },
-    {
-      "type": "function",
       "name": "clearModelServiceStatuses",
       "inputs": [
         {
@@ -283,98 +260,6 @@
           "name": "",
           "type": "address",
           "internalType": "address"
-        }
-      ],
-      "stateMutability": "view"
-    },
-    {
-      "type": "function",
-      "name": "epochDiff",
-      "inputs": [
-        {
-          "name": "epoch",
-          "type": "uint256",
-          "internalType": "uint256"
-        },
-        {
-          "name": "agentId",
-          "type": "uint256",
-          "internalType": "uint256"
-        }
-      ],
-      "outputs": [
-        {
-          "name": "",
-          "type": "tuple",
-          "internalType": "struct AntseedKbfAuditsV2.EpochDiff",
-          "components": [
-            {
-              "name": "count",
-              "type": "uint32",
-              "internalType": "uint32"
-            },
-            {
-              "name": "sellerCapBps",
-              "type": "uint16",
-              "internalType": "uint16"
-            },
-            {
-              "name": "buyerCapBps",
-              "type": "uint16",
-              "internalType": "uint16"
-            }
-          ]
-        }
-      ],
-      "stateMutability": "view"
-    },
-    {
-      "type": "function",
-      "name": "epochEffect",
-      "inputs": [
-        {
-          "name": "agentId",
-          "type": "uint256",
-          "internalType": "uint256"
-        },
-        {
-          "name": "epoch",
-          "type": "uint256",
-          "internalType": "uint256"
-        }
-      ],
-      "outputs": [
-        {
-          "name": "",
-          "type": "tuple",
-          "internalType": "struct IVerificationModule.Effect",
-          "components": [
-            {
-              "name": "sellerCapBps",
-              "type": "uint16",
-              "internalType": "uint16"
-            },
-            {
-              "name": "buyerCapBps",
-              "type": "uint16",
-              "internalType": "uint16"
-            },
-            {
-              "name": "sellerBonusBps",
-              "type": "uint16",
-              "internalType": "uint16"
-            },
-            {
-              "name": "buyerBonusBps",
-              "type": "uint16",
-              "internalType": "uint16"
-            },
-            {
-              "name": "flags",
-              "type": "uint8",
-              "internalType": "uint8"
-            }
-          ]
         }
       ],
       "stateMutability": "view"
@@ -1130,102 +1015,6 @@
     },
     {
       "type": "event",
-      "name": "EpochDiffCleared",
-      "inputs": [
-        {
-          "name": "epoch",
-          "type": "uint256",
-          "indexed": true,
-          "internalType": "uint256"
-        },
-        {
-          "name": "agentId",
-          "type": "uint256",
-          "indexed": true,
-          "internalType": "uint256"
-        },
-        {
-          "name": "serviceHash",
-          "type": "bytes32",
-          "indexed": true,
-          "internalType": "bytes32"
-        },
-        {
-          "name": "diff",
-          "type": "tuple",
-          "indexed": false,
-          "internalType": "struct AntseedKbfAuditsV2.EpochDiff",
-          "components": [
-            {
-              "name": "count",
-              "type": "uint32",
-              "internalType": "uint32"
-            },
-            {
-              "name": "sellerCapBps",
-              "type": "uint16",
-              "internalType": "uint16"
-            },
-            {
-              "name": "buyerCapBps",
-              "type": "uint16",
-              "internalType": "uint16"
-            }
-          ]
-        }
-      ],
-      "anonymous": false
-    },
-    {
-      "type": "event",
-      "name": "EpochDiffRecorded",
-      "inputs": [
-        {
-          "name": "epoch",
-          "type": "uint256",
-          "indexed": true,
-          "internalType": "uint256"
-        },
-        {
-          "name": "agentId",
-          "type": "uint256",
-          "indexed": true,
-          "internalType": "uint256"
-        },
-        {
-          "name": "serviceHash",
-          "type": "bytes32",
-          "indexed": true,
-          "internalType": "bytes32"
-        },
-        {
-          "name": "diff",
-          "type": "tuple",
-          "indexed": false,
-          "internalType": "struct AntseedKbfAuditsV2.EpochDiff",
-          "components": [
-            {
-              "name": "count",
-              "type": "uint32",
-              "internalType": "uint32"
-            },
-            {
-              "name": "sellerCapBps",
-              "type": "uint16",
-              "internalType": "uint16"
-            },
-            {
-              "name": "buyerCapBps",
-              "type": "uint16",
-              "internalType": "uint16"
-            }
-          ]
-        }
-      ],
-      "anonymous": false
-    },
-    {
-      "type": "event",
       "name": "MaxCreditsPerModelPerEpochSet",
       "inputs": [
         {
@@ -1564,11 +1353,6 @@
     {
       "type": "error",
       "name": "EpochChanged",
-      "inputs": []
-    },
-    {
-      "type": "error",
-      "name": "EpochFinal",
       "inputs": []
     },
     {

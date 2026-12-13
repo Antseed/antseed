@@ -162,7 +162,7 @@ import {
 } from '../../../verifier/audit-checks.js'
 import {
   confirmationTargetsByModel,
-  describeTallies,
+  describePending,
   dropSettledConfirmations,
   epochReports,
   loadBlockTimestamps,
@@ -175,6 +175,7 @@ import {
   waitingReportBlocks,
   type ConfirmationTarget,
 } from '../../../verifier/pending-confirmations.js'
+import { describeBits } from '../../../verifier/publish/projection.js'
 import { auditFinishedAt, resultTimeKey, sentAuditTimes } from '../../../verifier/model-audit.js'
 import { closeFinishedWindowsRecovering, recoveringFirstLooks } from '../../../verifier/first-look-recovery.js'
 import { ownReportFinishedAt } from '../../../verifier/submission-delta.js'
@@ -572,7 +573,7 @@ async function confirmationsFrom(client: ConfirmationSource, input: Parameters<t
       client.requiredDiffReports(),
     ])
     const revoked = await loadRevokedAuditors(input.config, input.dataDir, input.epochWindow)
-    const reports = epochReports(events)
+    const reports = epochReports(events, { observationRequired: required })
     if (required !== null && required > auditors.length) {
       console.warn(chalk.yellow(
         `A DIFF needs ${required} auditors but only ${auditors.length} ${auditors.length === 1 ? 'is' : 'are'} approved; no DIFF can be recorded.`,
@@ -600,7 +601,7 @@ async function confirmationsFrom(client: ConfirmationSource, input: Parameters<t
         const who = entry.mine ? 'for this auditor'
           : entry.disputed ? 'two auditors disagree, nobody else is asked'
             : entry.confirmer ? `confirmer ${entry.confirmer}` : 'every approved auditor has reported'
-        console.log(chalk.cyan(`  ${entry.model}: agent ${entry.agentId} ${describeTallies(entry.waiting)} (${who})`))
+        console.log(chalk.cyan(`  ${entry.model}: agent ${entry.agentId} ${describePending(entry, describeBits)} (${who})`))
       }
     }
     const targets = confirmationTargetsByModel(pending, (model) => verifierModelServices(input.config.verifier, model))

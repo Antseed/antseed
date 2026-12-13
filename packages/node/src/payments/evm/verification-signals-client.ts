@@ -368,9 +368,9 @@ export class VerificationV2SignalsClient implements VerificationSignalsReader {
       };
       if (teeVerified) status.tee = { level: Number(tee[1]), validUntilEpoch: Number(tee[3]) };
       const captiveTier = Number(captive[1]);
-      const captiveUntil = BigInt(captive[7] as bigint);
-      if (captiveTier > 0 && Number(captive[5]) === captiveVersion && currentEpoch < captiveUntil) {
-        status.captive = { tier: captiveTier, sellerCapBps: Number(captive[3]), validUntilEpoch: Number(captiveUntil) };
+      const captiveUntil = BigInt(captive[6] as bigint);
+      if (captiveTier > 0 && Number(captive[4]) === captiveVersion && currentEpoch < captiveUntil) {
+        status.captive = { tier: captiveTier, sellerCapBps: Number(captive[2]), validUntilEpoch: Number(captiveUntil) };
       }
       entry.agent = status;
     }

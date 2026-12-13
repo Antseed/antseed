@@ -13,7 +13,7 @@ import {
   type Log, type TransactionResponse,
 } from 'ethers'
 import {
-  AUDITOR_ROLE, BILLING_CHECK, BILLING_SEVERITY, VerificationV2Suite, computeChannelId, computeMetadataHash, encodeMetadata,
+  AUDITOR_ROLE, BILLING_CHECK, VerificationV2Suite, computeChannelId, computeMetadataHash, encodeMetadata,
   getServiceMetadataId, makeChannelsDomain, makeDepositsDomain, serviceHash, signReserveAuth, signSetOperator, signSpendingAuth,
   type SpendingAuthMetadata, type VerificationV2Addresses,
 } from '@antseed/node/payments'
@@ -63,7 +63,7 @@ const testSalt = (): string => keccak256(toUtf8Bytes(`antseed-verifier-v2-e2e:sa
 const SERVICE_BILLING_AUDITED = 'event ServiceBillingAudited(uint256 indexed agentId, bytes32 indexed serviceHash, address indexed auditor, bytes32 modelHash, uint8 verdict, uint16 faultFlags, uint256 round, uint256 reports, uint256 required)'
 const MODEL_AUDITED = 'event ModelAudited(bytes32 indexed modelHash, address indexed auditor, uint256 indexed epoch, bytes32 evidenceHash, string evidenceUri, uint256 resultCount)'
 const BILLING_MODEL_AUDITED = 'event BillingModelAudited(bytes32 indexed modelHash, address indexed auditor, uint256 indexed epoch, bytes32 evidenceHash, string evidenceUri, uint256 resultCount)'
-const CAPTIVE_FINALIZED = 'event CaptiveAuditFinalized(bytes32 indexed subId, uint256 indexed epoch, uint256 indexed agentId, (bool captiveHit, uint8 tier, bool beforeClaimable, uint16 sellerCapBps, uint16 captiveShareBps, uint32 paramsVersion, uint64 auditedEpoch, uint64 validUntilEpoch) record, uint256 agentEpochPoints, uint256 captiveEpochPoints, uint256 witnessedEpochPoints, bool recorded)'
+const CAPTIVE_FINALIZED = 'event CaptiveAuditFinalized(bytes32 indexed subId, uint256 indexed epoch, uint256 indexed agentId, (bool captiveHit, uint8 tier, uint16 sellerCapBps, uint16 captiveShareBps, uint32 paramsVersion, uint64 auditedEpoch, uint64 validUntilEpoch) record, uint256 agentEpochPoints, uint256 captiveEpochPoints, uint256 witnessedEpochPoints, bool recorded)'
 const BOUNDARY_RECORDED = 'event EpochStartBlockRecorded(uint256 indexed epoch, uint64 blockNumber, bytes32 blockHash, address recorder)'
 const STAGED = 'event StateAuditStaged(bytes32 indexed subId, uint256 indexed epoch, uint256 indexed agentId, address stager)'
 
@@ -165,7 +165,7 @@ test('V2 verification end to end: KBF V2, billing bits 0..4, grace, captive base
     await scenario('agents of the auditor or its payout address and disabled checks are left out, never a revert', async () => {
       await dropsScenario(world)
     })
-    await scenario('the excessive-price bit is only observed, then two auditors make it a CRITICAL fault: no incentives', async () => {
+    await scenario('the excessive-price bit is only observed, then two auditors make it a 100% fault: no incentives', async () => {
       await excessivePriceScenario(world)
     })
     await scenario('a top-used model with no audited seller still reports its excessive-price flags, on evidence of its own', async () => {
@@ -246,7 +246,6 @@ async function setUpWorld(input: {
     V2_AUDITOR_ROLE_MASK: String(AUDITOR_ROLES),
     V2_REWARDS_START_EPOCH: String(epoch),
     VERIFICATION_REGISTRY_GRACE_SECONDS: String(GRACE_SECONDS),
-    VERIFICATION_REGISTRY_CLAIM_DELAY_EPOCHS: '0',
     VERIFICATION_REWARDS_GRACE_SECONDS: String(GRACE_SECONDS),
     VERIFICATION_REWARDS_CLAIM_DELAY_EPOCHS: '0',
   })
@@ -421,11 +420,8 @@ async function kbfAndBillingScenario(world: World): Promise<void> {
     [BILLING_CLEAN, 0],
     [BILLING_CLEAN, 0],
   ])
-  assert.equal(Number(billing[4]!.observedFlags), 1 << BILLING_CHECK.CLAIM_OVERCHARGE, 'paid above usage is observed only')
-
-  // The claim of a seller with one MINOR fault (1,000 bps per fault squared) is cut to 90%; an honest one keeps it all.
-  assert.equal(Number(await suite.registry.agentClaimBps(sellers[1]!.agentId, epoch)), 9_000)
-  assert.equal(Number(await suite.registry.agentClaimBps(sellers[0]!.agentId, epoch)), 10_000)
+  assert.equal(Number(billing[4]!.observedFlags), 1 << BILLING_CHECK.CLAIM_OVERCHARGE, 'paid above usage is observed only, once two auditors report it')
+  assert.equal(Number(billing[1]!.penaltyBps), 1_000, 'the input-overbill check\'s penalty, frozen at confirmation')
 
   // Settlements carry the live multipliers into the points: an honest seller's, and a faulted one's below its raw points.
   const honest = await settleUsage(world, testWallet(), sellers[0]!.wallet, 400_000n, [MODEL])
@@ -447,7 +443,7 @@ async function kbfAndBillingScenario(world: World): Promise<void> {
  * without its disabled bit: no SelfAudit and no InvalidResults revert.
  */
 async function dropsScenario(world: World): Promise<void> {
-  const { suite, sellers, auditors, deployer, provider } = world
+  const { suite, sellers, auditors, provider } = world
   const [a1] = auditors as [Auditor]
   const payout = testWallet().address
   await send(new Contract(world.addresses.auditorRegistry, ['function setAuditorPayout(address auditor, address newPayout)'], a1.wallet).getFunction('setAuditorPayout')(a1.wallet.address, payout), provider)
@@ -459,7 +455,7 @@ async function dropsScenario(world: World): Promise<void> {
     new Contract(world.chain['identityRegistryAddress']!, ['function transferAgent(uint256 agentId, address to)'], seller.wallet).getFunction('transferAgent')(seller.agentId, to), provider)
   await transfer(sellers[0]!, a1.wallet.address)
   await transfer(sellers[4]!, payout)
-  await send(new Contract(world.addresses.billingAudits, ['function setCheckSeverity(uint8 checkBit, uint8 severity)'], deployer).getFunction('setCheckSeverity')(BILLING_CHECK.IMPOSSIBLE_CACHE, BILLING_SEVERITY.DISABLED), provider)
+  await setBillingCheck(world, BILLING_CHECK.IMPOSSIBLE_CACHE, false, 0)
 
   await writeRun(a1, `v2-drops-${epoch}`, epoch, await billingPlan(sellers, referenceFixture(MODEL, 20), a1), await chainTime(provider))
   const result = runCli(world, a1, ['submit', '--yes', '--skip-version-check'])
@@ -485,7 +481,7 @@ async function dropsScenario(world: World): Promise<void> {
 /**
  * The model is most of last epoch's settled volume, and the run audited none of its sellers (each was priced above the
  * audit's cap). The flag of the seller at ten times the reference still goes out, as a billing audit of its own whose
- * evidence names no seller result: an observation while bit 4 is OBSERVE. KBF V2 gets nothing.
+ * evidence names no seller result: a FAULT under bit 4's default 50% penalty. KBF V2 gets nothing.
  */
 async function standaloneExcessivePriceScenario(world: World): Promise<void> {
   const { suite, sellers, auditors, provider } = world
@@ -513,16 +509,17 @@ async function standaloneExcessivePriceScenario(world: World): Promise<void> {
   assert.equal((await eventsOf(world, world.addresses.kbfAuditsV2, MODEL_AUDITED)).length, 0, 'nothing for KBF V2')
   const rows = await eventsOf(world, world.addresses.billingAudits, SERVICE_BILLING_AUDITED)
   assert.deepEqual(rows.map((event) => [event.args['agentId'], Number(event.args['verdict']), Number(event.args['faultFlags'])]),
-    [[priced.agentId, BILLING_UNDETERMINED, 1 << BILLING_CHECK.EXCESSIVE_PRICE]])
+    [[priced.agentId, BILLING_FAULT, 1 << BILLING_CHECK.EXCESSIVE_PRICE]])
 }
 
 /**
  * The model was more than 10% of last epoch's settled volume. A seller that the audit skipped for its price, at ten
- * times the reference, is a price-only billing row: observed while bit 4 is OBSERVE (M005's default), then a CRITICAL
- * FAULT from two auditors once the owner promotes it, which takes every incentive and sets the fault flag.
+ * times the reference, is a price-only billing row: observed while the owner keeps bit 4 observe-only (its default is a
+ * 50% penalty), then a FAULT from two auditors once the owner sets a 100% penalty, which takes every incentive and sets
+ * the fault flag.
  */
 async function excessivePriceScenario(world: World): Promise<void> {
-  const { suite, sellers, auditors, deployer } = world
+  const { suite, sellers, auditors } = world
   const [a1, a2, a3] = auditors as [Auditor, Auditor, Auditor]
   // Last epoch: the model is most of the settled volume.
   await settleUsage(world, testWallet(), sellers[0]!.wallet, 900_000n, [MODEL])
@@ -531,7 +528,8 @@ async function excessivePriceScenario(world: World): Promise<void> {
   await warpTo(world.provider, Number(await suite.registry.epochStartTime(previous + 1n)) + 2 * GRACE_SECONDS)
   const epoch = await suite.registry.currentEpoch()
   assert.equal(epoch, previous + 1n)
-  assert.equal(Number(await suite.billing.checkSeverity(BILLING_CHECK.EXCESSIVE_PRICE)), BILLING_SEVERITY.OBSERVE)
+  assert.deepEqual(await suite.billing.checkConfig(BILLING_CHECK.EXCESSIVE_PRICE), { enabled: true, penaltyBps: 5_000 }, 'the default: a 50% cut')
+  await setBillingCheck(world, BILLING_CHECK.EXCESSIVE_PRICE, true, 0)
 
   const reference = referenceFixture(MODEL, 20)
   const priced = sellers[1]!
@@ -548,14 +546,15 @@ async function excessivePriceScenario(world: World): Promise<void> {
   assert.equal(observed.status, 0, observed.output)
   assert.match(observed.output, /Excessive-price check: 1 offer\(s\) judged, 1 flagged/)
   const svc = serviceHash(MODEL)
-  const watched = await eventsOf(world, world.addresses.billingAudits, 'event BillingCheckObserved(uint256 indexed epoch, uint256 indexed agentId, bytes32 indexed serviceHash, bytes32 modelHash, uint16 observedFlags)')
-  assert.deepEqual(watched.map((event) => [event.args['agentId'], Number(event.args['observedFlags'])]), [[priced.agentId, 1 << BILLING_CHECK.EXCESSIVE_PRICE]])
   const reported = await suite.billing.reportOf(await suite.billing.reportKey(epoch, priced.agentId, svc, modelHashOf(MODEL), await suite.billing.reportRoundAt(epoch, priced.agentId, svc)), a1.wallet.address)
-  assert.equal(Number(reported.verdict), BILLING_UNDETERMINED)
+  assert.deepEqual([Number(reported.verdict), Number(reported.faultFlags)], [BILLING_UNDETERMINED, 1 << BILLING_CHECK.EXCESSIVE_PRICE])
+  const observedEvent = 'event BillingCheckObserved(uint256 indexed epoch, uint256 indexed agentId, bytes32 indexed serviceHash, bytes32 modelHash, uint16 observedFlags)'
+  assert.equal((await eventsOf(world, world.addresses.billingAudits, observedEvent)).length, 0, 'an observation needs a second auditor too')
   assert.equal((await suite.registry.agentMultipliers(priced.agentId)).anyFault, false)
 
-  // The owner promotes the check; two other auditors report it.
-  await send(new Contract(world.addresses.billingAudits, ['function setCheckSeverity(uint8 checkBit, uint8 severity)'], deployer).getFunction('setCheckSeverity')(BILLING_CHECK.EXCESSIVE_PRICE, BILLING_SEVERITY.CRITICAL), world.provider)
+  // The owner sets a 100% penalty, which restarts the votes; two other auditors report it. (Two auditors confirming an
+  // observation is the first scenario's claim-overcharge bit.)
+  await setBillingCheck(world, BILLING_CHECK.EXCESSIVE_PRICE, true, 10_000)
   for (const [index, auditor] of [a2, a3].entries()) {
     await run(auditor, `v2-price-critical-${index}-${epoch}`, now)
     const result = runCli(world, auditor, ['submit', '--yes', '--skip-version-check'])
@@ -564,10 +563,9 @@ async function excessivePriceScenario(world: World): Promise<void> {
   const status = await suite.billing.serviceStatus(priced.agentId, svc)
   assert.equal(Number(status.verdict), BILLING_FAULT)
   assert.equal(Number(status.faultFlags), 1 << BILLING_CHECK.EXCESSIVE_PRICE)
-  assert.equal(Number(status.severity), BILLING_SEVERITY.CRITICAL)
+  assert.equal(Number(status.penaltyBps), 10_000)
   const multipliers = await suite.registry.agentMultipliers(priced.agentId)
   assert.deepEqual([Number(multipliers.sellerBps), Number(multipliers.buyerBps), multipliers.anyFault], [0, 0, true])
-  assert.equal(Number(await suite.registry.agentClaimBps(priced.agentId, epoch)), 0)
   // A settlement with the seller still pays it, but earns neither side any points: nothing is accrued.
   const usage = new Contract(world.chain['usageAccountingAddress']!, [
     'function buyerEpochUsage(uint256 epoch, address buyer) external view returns (tuple(uint256 points, uint256 weightedPoints))',
@@ -652,14 +650,13 @@ async function captiveScenario(world: World): Promise<void> {
   assert.equal((await eventsOf(world, world.addresses.captiveBaseAudits, CAPTIVE_FINALIZED)).length, 0)
   const result = runCli(world, auditors[0]!, ['captive', 'submit', '--epoch', String(epoch), '--force'])
   assert.equal(result.status, 0, result.output)
-  const finalized = await eventsOf(world, world.addresses.captiveBaseAudits, 'event CaptiveAuditFinalized(bytes32 indexed subId, uint256 indexed epoch, uint256 indexed agentId, (bool captiveHit, uint8 tier, bool beforeClaimable, uint16 sellerCapBps, uint16 captiveShareBps, uint32 paramsVersion, uint64 auditedEpoch, uint64 validUntilEpoch) record, uint256 agentEpochPoints, uint256 captiveEpochPoints, uint256 witnessedEpochPoints, bool recorded)')
+  const finalized = await eventsOf(world, world.addresses.captiveBaseAudits, 'event CaptiveAuditFinalized(bytes32 indexed subId, uint256 indexed epoch, uint256 indexed agentId, (bool captiveHit, uint8 tier, uint16 sellerCapBps, uint16 captiveShareBps, uint32 paramsVersion, uint64 auditedEpoch, uint64 validUntilEpoch) record, uint256 agentEpochPoints, uint256 captiveEpochPoints, uint256 witnessedEpochPoints, bool recorded)')
   const byAgent = new Map(finalized.map((event) => [event.args['agentId'] as bigint, event]))
   assert.deepEqual([...byAgent.keys()].sort(), [few.agentId, many.agentId].sort())
   for (const agent of [few, many]) {
     const record = await suite.captive.recordAt(epoch, agent.agentId)
     assert.equal(record.captiveHit, true)
     assert.equal(Number(record.tier), 1)
-    assert.equal(record.beforeClaimable, true)
   }
   const staged = await eventsOf(world, world.addresses.captiveBaseAudits, 'event StateAuditStaged(bytes32 indexed subId, uint256 indexed epoch, uint256 indexed agentId, address stager)')
   const chunks = await eventsOf(world, world.addresses.captiveBaseAudits, 'event WitnessChunkAdded(bytes32 indexed subId, uint256 buyers, address lastBuyer)')
@@ -671,12 +668,10 @@ async function captiveScenario(world: World): Promise<void> {
   assert.equal(txOf(few.agentId).size, 1, 'a few buyers: one transaction')
   assert.equal(txOf(many.agentId).size, 4, 'seventy buyers: stage, two chunks, finalize')
   assert.deepEqual(chunks.filter((event) => event.args['subId'] === byAgent.get(many.agentId)!.args['subId']).map((event) => Number(event.args['buyers'])), [64, 6])
-  // The penalty lands on the finished epoch's claim.
-  assert.equal(Number(await suite.registry.agentClaimBps(many.agentId, epoch)), 5_000)
 }
 
 /**
- * The registry's default clocks (no claim delay, no grace): a finished epoch is claimable the moment it ends. Its
+ * The registry's default clock (no grace): a finished epoch is claimable the moment it ends. Its
  * captive audits still record (the live cap and the tier ladder), as the epoch's primary sends them on its own turn.
  * One captive buyer also spent a little at an agent that is no established seller: that agent is its bad agent, proven
  * in the same transaction. A second run of the primary finds the hit recorded and sends nothing.
@@ -686,7 +681,6 @@ async function captiveDefaultClocksScenario(world: World): Promise<void> {
   await lowerCaptiveThresholds(world)
   await send(new Contract(world.addresses.verificationRegistry, ['function setGraceSeconds(uint32 seconds_)'], deployer).getFunction('setGraceSeconds')(0), provider)
   assert.equal(Number(await suite.registry.graceSeconds()), 0)
-  assert.equal(Number(await suite.registry.claimDelayEpochs()), 0)
   const epoch = await suite.registry.currentEpoch()
   const agent = sellers[0]!
   const elsewhere = sellers[5]!
@@ -709,8 +703,6 @@ async function captiveDefaultClocksScenario(world: World): Promise<void> {
   assert.ok(finalized, first.output)
   const record = await suite.captive.recordAt(epoch, agent.agentId)
   assert.equal(record.captiveHit, true)
-  assert.equal(record.beforeClaimable, false, 'recorded after the epoch turned claimable')
-  assert.equal(Number(await suite.registry.agentClaimBps(agent.agentId, epoch)), 10_000, 'a final epoch\'s claims never move')
   // The witness named the agent the mixed buyer also paid.
   const sent = await provider.getTransaction(finalized.transactionHash)
   const decoded = new Interface(['function audit(uint256 epoch, uint256 agentId, address[] buyers, uint256[][] badAgents)']).parseTransaction({ data: sent!.data })!
@@ -983,6 +975,12 @@ async function writeOffers(auditor: Auditor, runId: string, epoch: bigint, selle
   const path = capturedOffersPath(auditor.evidenceDir, runId)
   await mkdir(dirname(path), { recursive: true })
   await writeFile(path, `${JSON.stringify(file, null, 2)}\n`)
+}
+
+/** The owner sets one billing check: on or off, and its penalty in bps (0 observes only). */
+async function setBillingCheck(world: World, bit: number, enabled: boolean, penaltyBps: number): Promise<void> {
+  const billing = new Contract(world.addresses.billingAudits, ['function setCheck(uint8 checkBit, (bool enabled, uint16 penaltyBps) config)'], world.deployer)
+  await send(billing.getFunction('setCheck')(bit, { enabled, penaltyBps }), world.provider)
 }
 
 /** Captive-base parameters an E2E can reach: a handful of USDC is enough points to be audited. */

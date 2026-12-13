@@ -144,18 +144,17 @@ export async function boundaryWindow(suite: VerificationV2Suite, epoch: bigint):
 }
 
 /**
- * The captive-base duty for finished `epoch`: from the start of the next epoch until the epoch's claims turn final
- * (`claimDelayEpochs` and `graceSeconds` of the registry), capped at the end of the next epoch. The caller still reads
+ * The captive-base duty for finished `epoch`: from the start of the next epoch until the epoch's audit window closes
+ * (the registry's `graceSeconds` into the next epoch), capped at the end of the next epoch. The caller still reads
  * `claimableAt(epoch)` before sending: the estimate only places the turns.
  */
 export async function captiveWindow(suite: VerificationV2Suite, epoch: bigint): Promise<DutyWindow> {
-  const [next, afterNext, delay, grace] = await Promise.all([
+  const [next, afterNext, grace] = await Promise.all([
     suite.registry.epochStartTime(epoch + 1n),
     suite.registry.epochStartTime(epoch + 2n),
-    suite.registry.claimDelayEpochs(),
     suite.registry.graceSeconds(),
   ])
-  const final = (await suite.registry.epochStartTime(epoch + 1n + BigInt(delay))) + BigInt(grace)
+  const final = next + BigInt(grace)
   const end = final > next && final < afterNext ? final : afterNext
   return { start: Number(next), end: Number(end) }
 }

@@ -4,21 +4,22 @@ import { modelAuditedOf, sortByAgentAndService, type V2ModelAuditedEvent } from 
 
 /**
  * `AntseedBillingAudits`: billing audits (does the seller bill what it served at the price it signed).
- * One result per (agent, service) with a verdict and a mask of check bits. Each bit has a severity
- * (`checkSeverity`); a penalizing bit is confirmed once `categoryConfig(severity).requiredReports`
- * auditors flag that bit in the same round, an OBSERVE bit is recorded on one report and never
- * penalizes. Unlike KBF, an audited epoch may still be submitted during the registry's grace
+ * One result per (agent, service) with a verdict and a mask of check bits. Each bit has a config
+ * (`checkConfig`): whether it is enabled, and the penalty one confirmed fault of it costs; penalty 0
+ * makes it observe-only (recorded, never penalizing). Any bit, observe-only or not, is confirmed once
+ * `requiredFaultReports` auditors flag that same bit in the same round. A confirmed FAULT keeps the
+ * highest penalty among its confirmed bits, frozen; an agent's live cut is the sum over its faulted
+ * services, capped at 100%. Unlike KBF, an audited epoch may still be submitted during the registry's grace
  * (`isAuditWindowOpen`), and role, payout and revocation nonce are read at the audited epoch.
  *
  * Rules a batch must meet or it reverts whole (`InvalidResults`): a FAULT carries a non-zero mask of
- * enabled (non-DISABLED) bits; a CLEAN or UNDETERMINED carries only OBSERVE bits; results strictly
+ * enabled bits; a CLEAN or UNDETERMINED carries only observe-only bits; results strictly
  * ascending by (agentId, serviceHash), 1 to 256 of them.
  */
 export const BILLING_AUDITS_ABI = [
-  'function agentBillingStatus(uint256 agentId) view returns (uint32 cleanCount, uint32 minorFaultCount, uint32 severeFaultCount, uint32 criticalFaultCount)',
+  'function agentBillingStatus(uint256 agentId) view returns (uint32 cleanCount, uint32 faultCount, uint16 penaltyBps)',
   'function auditorRegistry() view returns (address)',
-  'function categoryConfig(uint8 category) view returns ((uint8 requiredReports, uint16 penaltyBpsPerFaultSq, bool cutsClaim, bool setsFaultFlag))',
-  'function checkSeverity(uint8 checkBit) view returns (uint8)',
+  'function checkConfig(uint8 checkBit) view returns ((bool enabled, uint16 penaltyBps))',
   'function configRound() view returns (uint64)',
   'function creditedAudits(uint256 epoch, address auditor, bytes32 modelHash) view returns (uint256 audits)',
   'function creditsFor(bytes32 modelHash) view returns (uint256)',
@@ -27,8 +28,6 @@ export const BILLING_AUDITS_ABI = [
   'function disqualifiesStandingAt(uint256, uint256) view returns (bool)',
   'function emissionsGate() view returns (address)',
   'function enabledChecks() view returns (uint16)',
-  'function epochEffect(uint256 agentId, uint256 epoch) view returns ((uint16 sellerCapBps, uint16 buyerCapBps, uint16 sellerBonusBps, uint16 buyerBonusBps, uint8 flags))',
-  'function epochFault(uint256 epoch, uint256 agentId) view returns ((uint32 minorCount, uint32 severeCount, uint32 criticalCount, uint16 sellerCapBps))',
   'function faultFlagCount(bytes32 key, uint8 checkBit) view returns (uint256)',
   'function faultReplacementReports() view returns (uint8)',
   'function identityRegistry() view returns (address)',
@@ -50,11 +49,12 @@ export const BILLING_AUDITS_ABI = [
   'function reportRound(uint256 agentId, bytes32 serviceHash) view returns (uint256)',
   'function reportRoundAt(uint256 epoch, uint256 agentId, bytes32 serviceHash) view returns (uint256)',
   'function requiredCleanReports() view returns (uint8)',
+  'function requiredFaultReports() view returns (uint8)',
   'function requiredRole() view returns (uint32)',
   'function requiredUndeterminedReports() view returns (uint8)',
   'function rewards() view returns (address)',
   'function sellerPools() view returns (address)',
-  'function serviceStatus(uint256 agentId, bytes32 serviceHash) view returns ((bytes32 modelHash, uint8 verdict, uint8 severity, uint16 faultFlags, uint16 observedFlags, uint64 epoch, uint64 validUntilEpoch, uint64 updatedAt))',
+  'function serviceStatus(uint256 agentId, bytes32 serviceHash) view returns ((bytes32 modelHash, uint8 verdict, uint16 penaltyBps, uint16 faultFlags, uint16 observedFlags, uint64 epoch, uint64 validUntilEpoch, uint64 updatedAt))',
   'function submitBillingAudit(uint256 auditedEpoch, bytes32 modelHash, bytes32 evidenceHash, string evidenceUri, (uint256 agentId, bytes32 serviceHash, uint8 verdict, uint16 faultFlags)[] serviceResults)',
   'function validityEpochs() view returns (uint8)',
   'function verificationRegistry() view returns (address)',
@@ -62,20 +62,16 @@ export const BILLING_AUDITS_ABI = [
   'event BillingCheckObserved(uint256 indexed epoch, uint256 indexed agentId, bytes32 indexed serviceHash, bytes32 modelHash, uint16 observedFlags)',
   'event BillingModelAudited(bytes32 indexed modelHash, address indexed auditor, uint256 indexed epoch, bytes32 evidenceHash, string evidenceUri, uint256 resultCount)',
   'event BillingServiceCleared(uint256 indexed agentId, bytes32 indexed serviceHash, uint256 epoch, uint256 roundNonce)',
-  'event BillingServiceStatusChanged(uint256 indexed agentId, bytes32 indexed serviceHash, bytes32 modelHash, uint8 verdict, uint8 previous, uint8 severity, uint16 faultFlags, uint64 validUntilEpoch)',
-  'event CategoryConfigSet(uint8 indexed category, (uint8 requiredReports, uint16 penaltyBpsPerFaultSq, bool cutsClaim, bool setsFaultFlag) config)',
-  'event CheckSeveritySet(uint8 indexed checkBit, uint8 severity, uint64 configRound)',
+  'event BillingServiceStatusChanged(uint256 indexed agentId, bytes32 indexed serviceHash, bytes32 modelHash, uint8 verdict, uint8 previous, uint16 penaltyBps, uint16 faultFlags, uint64 validUntilEpoch)',
+  'event CheckConfigSet(uint8 indexed checkBit, (bool enabled, uint16 penaltyBps) config, uint64 configRound)',
   'event CreditsPerAuditSet(uint32 credits)',
-  'event EpochFaultCleared(uint256 indexed epoch, uint256 indexed agentId, bytes32 indexed serviceHash, (uint32 minorCount, uint32 severeCount, uint32 criticalCount, uint16 sellerCapBps) fault)',
-  'event EpochFaultRecorded(uint256 indexed epoch, uint256 indexed agentId, bytes32 indexed serviceHash, uint8 severity, (uint32 minorCount, uint32 severeCount, uint32 criticalCount, uint16 sellerCapBps) fault)',
   'event MaxCreditsPerModelPerEpochSet(uint32 maxCredits)',
   'event ModelCreditsPerAuditSet(bytes32 indexed modelHash, uint32 credits)',
-  'event ReportParamsSet(uint8 requiredCleanReports, uint8 requiredUndeterminedReports, uint8 faultReplacementReports, uint8 validityEpochs)',
+  'event ReportParamsSet(uint8 requiredCleanReports, uint8 requiredUndeterminedReports, uint8 requiredFaultReports, uint8 faultReplacementReports, uint8 validityEpochs)',
   'event ServiceBillingAudited(uint256 indexed agentId, bytes32 indexed serviceHash, address indexed auditor, bytes32 modelHash, uint8 verdict, uint16 faultFlags, uint256 round, uint256 reports, uint256 required)',
   'event UnknownAgentSkipped(uint256 indexed agentId, bytes32 indexed modelHash)',
   'event VerificationRegistrySet(address indexed verificationRegistry)',
   'error EpochClosed()',
-  'error EpochFinal()',
   'error GateMismatch()',
   'error InvalidAddress()',
   'error InvalidResults()',
@@ -89,9 +85,6 @@ export const BILLING_AUDITS_ABI = [
 /** `AntseedBillingAudits.BillingVerdict`. */
 export const BILLING_VERDICT = { NONE: 0, CLEAN: 1, FAULT: 2, UNDETERMINED: 3 } as const;
 export type BillingVerdict = (typeof BILLING_VERDICT)[keyof typeof BILLING_VERDICT];
-/** `AntseedBillingAudits.Severity`. */
-export const BILLING_SEVERITY = { DISABLED: 0, OBSERVE: 1, MINOR: 2, SEVERE: 3, CRITICAL: 4 } as const;
-export type BillingSeverity = (typeof BILLING_SEVERITY)[keyof typeof BILLING_SEVERITY];
 /** `BillingCodes.CHECK_*`: the check bits; a fault flag is `1 << bit`. */
 export const BILLING_CHECK = {
   INPUT_OVERBILL: 0,
@@ -109,10 +102,25 @@ export function billingFlag(bit: BillingCheckBit): number {
   return 1 << bit;
 }
 
-export function billingSeverityName(severity: number): keyof typeof BILLING_SEVERITY {
-  const entry = Object.entries(BILLING_SEVERITY).find(([, value]) => value === severity);
-  if (!entry) throw new Error(`unknown billing severity ${severity}`);
-  return entry[0] as keyof typeof BILLING_SEVERITY;
+/** `AntseedBillingAudits.CheckConfig`: penalty 0 on an enabled check makes it observe-only. */
+export interface BillingCheckConfig {
+  enabled: boolean;
+  /** Cut one confirmed fault of this check costs while live, in basis points (0..10,000). */
+  penaltyBps: number;
+}
+
+/** What a check does on chain: not submittable, recorded only, or penalizing. */
+export type BillingCheckMode = 'disabled' | 'observe' | 'penalty';
+
+export function billingCheckMode(config: BillingCheckConfig | undefined): BillingCheckMode {
+  if (!config?.enabled) return 'disabled';
+  return config.penaltyBps === 0 ? 'observe' : 'penalty';
+}
+
+/** A check's config as one short word for logs: `disabled`, `observe` or the penalty (`50%`). */
+export function billingCheckLabel(config: BillingCheckConfig | undefined): string {
+  const mode = billingCheckMode(config);
+  return mode === 'penalty' ? `${config!.penaltyBps / 100}%` : mode;
 }
 
 export interface BillingServiceResult {
@@ -133,19 +141,13 @@ export interface BillingSubmitInput {
 export interface BillingServiceStatus {
   modelHash: string;
   verdict: BillingVerdict;
-  severity: BillingSeverity;
+  /** For a FAULT: the highest penalty among its confirmed checks, frozen when it was confirmed; 0 otherwise. */
+  penaltyBps: number;
   faultFlags: number;
   observedFlags: number;
   epoch: bigint;
   validUntilEpoch: bigint;
   updatedAt: bigint;
-}
-
-export interface BillingCategoryConfig {
-  requiredReports: number;
-  penaltyBpsPerFaultSq: number;
-  cutsClaim: boolean;
-  setsFaultFlag: boolean;
 }
 
 export interface ServiceBillingAuditedEvent {
@@ -179,16 +181,17 @@ export class BillingAuditsClient extends VerificationContractClient {
   async enabledChecks(): Promise<number> { return Number(await this.readOne('enabledChecks')); }
   async observeChecks(): Promise<number> { return Number(await this.readOne('observeChecks')); }
   async configRound(): Promise<bigint> { return this.readOne<bigint>('configRound'); }
-  async checkSeverity(bit: BillingCheckBit): Promise<BillingSeverity> { return Number(await this.readOne('checkSeverity', bit)) as BillingSeverity; }
-  /** Every check bit's severity, in bit order. */
-  async checkSeverities(): Promise<BillingSeverity[]> {
-    return Promise.all(BILLING_CHECK_BITS.map((bit) => this.checkSeverity(bit)));
+  async checkConfig(bit: BillingCheckBit): Promise<BillingCheckConfig> {
+    const [config] = await this.read('checkConfig', bit);
+    return { enabled: Boolean(config[0]), penaltyBps: Number(config[1]) };
   }
-  async categoryConfig(severity: BillingSeverity): Promise<BillingCategoryConfig> {
-    const [config] = await this.read('categoryConfig', severity);
-    return { requiredReports: Number(config[0]), penaltyBpsPerFaultSq: Number(config[1]), cutsClaim: Boolean(config[2]), setsFaultFlag: Boolean(config[3]) };
+  /** Every check bit's config, in bit order. */
+  async checkConfigs(): Promise<BillingCheckConfig[]> {
+    return Promise.all(BILLING_CHECK_BITS.map((bit) => this.checkConfig(bit)));
   }
   async requiredCleanReports(): Promise<number> { return Number(await this.readOne('requiredCleanReports')); }
+  /** Distinct auditors needed behind the same check bit, for every check. */
+  async requiredFaultReports(): Promise<number> { return Number(await this.readOne('requiredFaultReports')); }
   async requiredUndeterminedReports(): Promise<number> { return Number(await this.readOne('requiredUndeterminedReports')); }
   async faultReplacementReports(): Promise<number> { return Number(await this.readOne('faultReplacementReports')); }
   async validityEpochs(): Promise<number> { return Number(await this.readOne('validityEpochs')); }
@@ -211,7 +214,7 @@ export class BillingAuditsClient extends VerificationContractClient {
     return {
       modelHash: String(status[0]),
       verdict: Number(status[1]) as BillingVerdict,
-      severity: Number(status[2]) as BillingSeverity,
+      penaltyBps: Number(status[2]),
       faultFlags: Number(status[3]),
       observedFlags: Number(status[4]),
       epoch: BigInt(status[5]),
@@ -222,15 +225,12 @@ export class BillingAuditsClient extends VerificationContractClient {
   async liveBillingVerdict(agentId: number | bigint, serviceHash: string): Promise<BillingVerdict> {
     return Number(await this.readOne('liveBillingVerdict', big(agentId), serviceHash)) as BillingVerdict;
   }
-  async agentBillingStatus(agentId: number | bigint): Promise<{ cleanCount: number; minorFaultCount: number; severeFaultCount: number; criticalFaultCount: number }> {
-    const [clean, minor, severe, critical] = await this.read('agentBillingStatus', big(agentId));
-    return { cleanCount: Number(clean), minorFaultCount: Number(minor), severeFaultCount: Number(severe), criticalFaultCount: Number(critical) };
+  /** Live CLEAN and FAULT services, and the live cut: the sum of the faults' frozen penalties, capped at 10,000. */
+  async agentBillingStatus(agentId: number | bigint): Promise<{ cleanCount: number; faultCount: number; penaltyBps: number }> {
+    const [clean, faults, penalty] = await this.read('agentBillingStatus', big(agentId));
+    return { cleanCount: Number(clean), faultCount: Number(faults), penaltyBps: Number(penalty) };
   }
   async isBillingClean(agentId: number | bigint): Promise<boolean> { return Boolean(await this.readOne('isBillingClean', big(agentId))); }
-  async epochFault(epoch: number | bigint, agentId: number | bigint): Promise<{ minorCount: number; severeCount: number; criticalCount: number; sellerCapBps: number }> {
-    const [fault] = await this.read('epochFault', big(epoch), big(agentId));
-    return { minorCount: Number(fault[0]), severeCount: Number(fault[1]), criticalCount: Number(fault[2]), sellerCapBps: Number(fault[3]) };
-  }
   async creditsFor(modelHash: string): Promise<bigint> { return this.readOne<bigint>('creditsFor', modelHash); }
   async creditedAudits(epoch: number | bigint, auditor: string, modelHash: string): Promise<bigint> {
     return this.readOne<bigint>('creditedAudits', big(epoch), auditor, modelHash);

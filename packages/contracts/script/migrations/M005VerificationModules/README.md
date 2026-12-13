@@ -34,7 +34,7 @@ pnpm contracts:deploy -- M005 --network base-mainnet --broadcast --signer verifi
 
 The runner (`scripts/deployments/m005.mjs`) broadcasts only from a clean tree and after a typed
 confirmation. At its first run it pins N (the owner's pending nonce), the owner, the baseline
-addresses, the block hash store and the excessive-price severity in a checkpoint, and every later
+addresses, the block hash store and the rewards shares in a checkpoint, and every later
 run passes that N to the script. It compares each deployed contract's code with the local build,
 checks its constructor wiring and owner, and after the broadcast writes the history record
 `005-verification-modules`, adds the nine contracts to `current.json` and regenerates the node's
@@ -49,7 +49,7 @@ re-run with the then-current nonce never deploys a second set; if a contract is 
 has been used, the script stops instead of deploying at another address.
 
 The wiring only fills what is still unset, so a re-run never undoes what the owner changed after the
-deployment and never bumps billing's `configRound`:
+deployment. It never touches the billing checks, so billing's `configRound` stays 0:
 
 | Setting | Set only while |
 |---|---|
@@ -57,11 +57,10 @@ deployment and never bumps billing's `configRound`:
 | Audit on the rewards | the audit was never listed (a stopped audit stays stopped) |
 | Audit share | its share is 0, and the total stays within 100% |
 | Rewards start epoch | the audit's rewards are off |
-| Bit 4 severity | billing's severities were never changed (`configRound` 0) |
 | Timing | the value is still the contract's default (0) |
 | Auditor roles | the auditor has no roles |
 
-The script logs every setting as `set`, `in place` or `kept`, with the guardrails, shares, severity
+The script logs every setting as `set`, `in place` or `kept`, with the guardrails, shares
 and timing it found. After the broadcast it checks the gate, owners, pending ownership transfers and
 every constructor address.
 
@@ -84,20 +83,18 @@ In the same broadcast, from `VERIFICATION_OWNER`:
    `setRewardsStartEpoch(billing, epoch)`. Each audit's `maxAuditorShareBps` (2,000) and
    `maxCreditsPerAuditorPerEpoch` (100) stay at the contract's defaults. The captive-base and TEE
    modules earn no rewards.
-3. **Billing excessive-price check:** `billing.setCheckSeverity(4, severity)` for check bit 4
-   (`CHECK_EXCESSIVE_PRICE`). The contract's constructor sets it to `CRITICAL`; M005 sets `OBSERVE`
-   unless `BILLING_EXCESSIVE_PRICE_SEVERITY=CRITICAL`. `OBSERVE` records findings with no penalty.
-   The runner records the choice and refuses a re-run that names the other one: change it on the
-   billing contract instead.
-4. **Timing, only when set:** `verificationRegistry.setGraceSeconds`,
-   `verificationRegistry.setClaimDelayEpochs`, `rewards.setGraceSeconds`,
+3. **Timing, only when set:** `verificationRegistry.setGraceSeconds`, `rewards.setGraceSeconds`,
    `rewards.setClaimDelayEpochs`. Unset, the contracts keep their defaults (no grace, no delay).
    When the run sets a grace, the rewards grace must be at least the registry grace (each read from
    the contract when unset): the registry takes last epoch's billing reports for its grace, and one
    that arrives after the rewards grace closed records its verdict but earns no credit. The script
    stops otherwise.
-5. **Auditors, only when set:** each address in `V2_AUDITORS` gets
+4. **Auditors, only when set:** each address in `V2_AUDITORS` gets
    `auditorRegistry.setAuditorRoles(auditor, mask)`.
+
+The billing checks keep the contract's defaults: input overbilling cuts 10%, output overbilling and an
+impossible cache read 50% each, a claim above usage is observed only, and an excessive price cuts 50%.
+The owner changes a check later with `billing.setCheck(bit, (enabled, penaltyBps))`.
 
 ## Environment
 
@@ -130,9 +127,7 @@ Optional:
 | `KBF_V2_SHARE_BPS` | 5,000 | KBF's share of the V2 rewards budget |
 | `BILLING_SHARE_BPS` | 5,000 | Billing's share; the two together at most 10,000 |
 | `V2_REWARDS_START_EPOCH` | unset (rewards off) | First epoch KBF and billing credits count |
-| `BILLING_EXCESSIVE_PRICE_SEVERITY` | `OBSERVE` | `OBSERVE` or `CRITICAL`; anything else stops the script |
 | `VERIFICATION_REGISTRY_GRACE_SECONDS` | unset | Audit window into the next epoch, 0 to one epoch |
-| `VERIFICATION_REGISTRY_CLAIM_DELAY_EPOCHS` | unset | 0 to 8 |
 | `VERIFICATION_REWARDS_GRACE_SECONDS` | unset | Credit window into the next epoch, 0 to one epoch, at least the registry grace |
 | `VERIFICATION_REWARDS_CLAIM_DELAY_EPOCHS` | unset | 0 to 8 |
 | `V2_AUDITORS` | none | Comma-separated auditor addresses |
@@ -199,10 +194,10 @@ a cutover that stopped part way.
 
 - `rewards.firstEpoch` is the epoch after the one the rewards contract was deployed in. Nothing
   earlier is ever credited, awarded or settled by it.
-- A module slot set now cuts claims (`agentClaimBps`) only from the next epoch. Live multipliers
-  follow the slot at once.
+- Live multipliers follow a module slot at once. Verdicts act only on settlements from the
+  moment they land: points already recorded, and the usage rewards paid from them, never change.
 - The gate's minter shares are checkpointed from the next epoch: the V2 minter has no budget in the
   epoch it is added, and the V1 minter keeps its share for that epoch.
 
-So a local run must advance one epoch after the bootstrap before it can expect credits, a V2 budget
-or claim cuts.
+So a local run must advance one epoch after the bootstrap before it can expect credits or a V2
+budget.

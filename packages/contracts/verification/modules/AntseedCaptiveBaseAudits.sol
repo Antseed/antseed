@@ -36,14 +36,14 @@ import { AntseedStateAuditBase } from "../base/AntseedStateAuditBase.sol";
 ///         (`severeValidityEpochs`, 50 subsequent live epochs at default 51). By default: 1 of 4 ->
 ///         50% cap, 2 of 4 -> 25% cap, and 3 of 4 -> 0% cap. If `tier1Hits > 1`, hits below
 ///         `tier1Hits` are stored as warnings only. If earlier hits land out of order before `epoch`
-///         becomes claimable, anyone may call `reevaluate` to upgrade the stored record.
+///         is final (`verificationRegistry.claimableAt`), anyone may call `reevaluate` to upgrade the
+///         stored record; a stored record of a final epoch never changes.
 ///
-///         Every penalized tier costs good standing for its validity window and cuts the claim of
-///         the audited epoch while it is not claimable. Buyers always share the seller's cap
-///         (`buyerCapBps == sellerCapBps`). Owner `clearRecord` rebuilds the live penalty cache from
-///         any remaining active bans, blocks immediate re-submission under the same `paramsVersion`
-///         when pre-finality, and preserves finalized claim cuts while clearing live/standing/window
-///         effects. This module earns no auditor credits and has no rewards contract.
+///         Every penalized tier costs good standing for its validity window. Buyers always share the
+///         seller's cap (`buyerCapBps == sellerCapBps`). Owner `clearRecord` deletes a record,
+///         rebuilds the live penalty cache from any remaining active bans and blocks re-submission
+///         under the same `paramsVersion`. This module earns no auditor credits and has no rewards
+///         contract.
 contract AntseedCaptiveBaseAudits is AntseedStateAuditBase {
     uint8 public constant MAX_WINDOW_EPOCHS = 16;
     uint256 public constant MAX_BAD_AGENTS = 32;
@@ -64,12 +64,11 @@ contract AntseedCaptiveBaseAudits is AntseedStateAuditBase {
         uint128 maxNonCaptivePoints;
     }
 
-    /// @dev One slot. The cap is fixed when recorded, so a claim cut never moves afterwards.
+    /// @dev One slot. The cap is fixed when recorded.
     ///      `tier`: 0 = warning only (when `hits < tier1Hits`), 1 = tier 1, 2 = tier 2, 3 = tier 3.
     struct CaptiveRecord {
         bool captiveHit;
         uint8 tier;
-        bool beforeClaimable;
         uint16 sellerCapBps;
         uint16 captiveShareBps;
         uint32 paramsVersion;
@@ -83,9 +82,7 @@ contract AntseedCaptiveBaseAudits is AntseedStateAuditBase {
     mapping(uint256 agentId => CaptiveRecord record) private _latestPenalty;
     // Latest paramsVersion under which `agentId` ever stored a penalty; lets clean agents skip the standing loop.
     mapping(uint256 agentId => uint32 version) private _penalizedVersion;
-    /// @notice Records cleared after their epoch was final: kept for the claim cut, ignored otherwise.
-    mapping(uint256 epoch => mapping(uint256 agentId => bool cleared)) public recordCleared;
-    /// @notice `paramsVersion` under which a pre-finality record was cleared; blocks re-submission under that version.
+    /// @notice `paramsVersion` under which a record was cleared; blocks re-submission under that version.
     mapping(uint256 epoch => mapping(uint256 agentId => uint32 version)) public clearedVersion;
 
     event ParamsSet(CaptiveParams params, uint32 paramsVersion);
@@ -99,7 +96,7 @@ contract AntseedCaptiveBaseAudits is AntseedStateAuditBase {
         uint256 witnessedEpochPoints,
         bool recorded
     );
-    event RecordCleared(uint256 indexed epoch, uint256 indexed agentId, bool historyCleared);
+    event RecordCleared(uint256 indexed epoch, uint256 indexed agentId);
 
     error BelowMinCaptiveShare();
     error AboveMaxNonCaptivePoints();
@@ -140,23 +137,17 @@ contract AntseedCaptiveBaseAudits is AntseedStateAuditBase {
         _setParams(params_);
     }
 
-    /// @notice Emergency removal of a record. Its live effect, standing cost and window hit always
-    ///         go (with `_latestPenalty` rebuilt from any remaining active penalties). While `epoch`
-    ///         is not claimable, the record itself (and its claim cut) is deleted and re-submission is
-    ///         blocked under the current `paramsVersion`; after finality the claim cut stays frozen.
+    /// @notice Emergency removal of a record: the record, its live effect, standing cost and window
+    ///         hit go (with `_latestPenalty` rebuilt from any remaining active penalties), and
+    ///         re-submission is blocked under the current `paramsVersion`.
     function clearRecord(uint256 epoch, uint256 agentId) external onlyOwner {
-        bool historyCleared = !verificationRegistry.claimableAt(epoch);
         bool hadRecord = _records[epoch][agentId].captiveHit;
-        if (historyCleared) {
-            delete _records[epoch][agentId];
-            if (hadRecord) clearedVersion[epoch][agentId] = paramsVersion;
-        } else if (hadRecord) {
-            recordCleared[epoch][agentId] = true;
-        }
+        delete _records[epoch][agentId];
+        if (hadRecord) clearedVersion[epoch][agentId] = paramsVersion;
         if (_latestPenalty[agentId].auditedEpoch == epoch) {
             _rebuildLatestPenalty(agentId);
         }
-        emit RecordCleared(epoch, agentId, historyCleared);
+        emit RecordCleared(epoch, agentId);
     }
 
     // ═══════════════════════════════════════════════════════════════════
@@ -181,14 +172,13 @@ contract AntseedCaptiveBaseAudits is AntseedStateAuditBase {
         return _finalizeAudit(subId);
     }
 
-    /// @notice Re-evaluates a confirmed current-parameter captive hit while `epoch` is not claimable,
+    /// @notice Re-evaluates a confirmed current-parameter captive hit while `epoch` is not final,
     ///         so an earlier-epoch hit that landed afterwards can upgrade the stored tier. Anyone may
     ///         call it.
     function reevaluate(uint256 epoch, uint256 agentId) external returns (CaptiveRecord memory record, bool recorded) {
         CaptiveRecord memory existing = _records[epoch][agentId];
         if (
-            !existing.captiveHit || existing.paramsVersion != paramsVersion || recordCleared[epoch][agentId]
-                || verificationRegistry.claimableAt(epoch)
+            !existing.captiveHit || existing.paramsVersion != paramsVersion || verificationRegistry.claimableAt(epoch)
         ) return (existing, false);
 
         record = _evaluate(params, epoch, agentId, existing.captiveShareBps);
@@ -214,13 +204,6 @@ contract AntseedCaptiveBaseAudits is AntseedStateAuditBase {
     }
 
     /// @inheritdoc IVerificationModule
-    function epochEffect(uint256 agentId, uint256 epoch) external view override returns (Effect memory) {
-        CaptiveRecord memory record = _records[epoch][agentId];
-        if (record.tier == 0 || !record.beforeClaimable) return VerificationEffects.neutral();
-        return _effect(record);
-    }
-
-    /// @inheritdoc IVerificationModule
     /// @dev A current-parameter penalty about a prior epoch whose validity covers `epoch`.
     function disqualifiesStandingAt(uint256 agentId, uint256 epoch) external view override returns (bool) {
         if (epoch == 0) return false;
@@ -235,10 +218,7 @@ contract AntseedCaptiveBaseAudits is AntseedStateAuditBase {
         uint256 first = epoch >= validity ? epoch + 1 - validity : 0;
         for (uint256 e = first; e < epoch; ++e) {
             CaptiveRecord memory record = _records[e][agentId];
-            if (
-                record.tier != 0 && record.paramsVersion == version && epoch < record.validUntilEpoch
-                    && !recordCleared[e][agentId]
-            ) return true;
+            if (record.tier != 0 && record.paramsVersion == version && epoch < record.validUntilEpoch) return true;
         }
         return false;
     }
@@ -262,7 +242,7 @@ contract AntseedCaptiveBaseAudits is AntseedStateAuditBase {
         uint256 first = endEpoch + 1 >= window ? endEpoch + 1 - window : 0;
         for (uint256 e = first; e <= endEpoch; ++e) {
             CaptiveRecord memory record = _records[e][agentId];
-            if (record.captiveHit && record.paramsVersion == version && !recordCleared[e][agentId]) ++hits;
+            if (record.captiveHit && record.paramsVersion == version) ++hits;
         }
     }
 
@@ -361,9 +341,7 @@ contract AntseedCaptiveBaseAudits is AntseedStateAuditBase {
             record.validUntilEpoch = uint64(epoch + p.validityEpochs);
         } else {
             record.validUntilEpoch = uint64(epoch + p.validityEpochs);
-            return record;
         }
-        record.beforeClaimable = !verificationRegistry.claimableAt(epoch);
     }
 
     function _store(CaptiveRecord memory record, uint256 epoch, uint256 agentId) private returns (bool) {
@@ -373,13 +351,6 @@ contract AntseedCaptiveBaseAudits is AntseedStateAuditBase {
             if (verificationRegistry.claimableAt(epoch)) return false;
             // Under the same rules, only a stronger record replaces.
             if (existing.paramsVersion == record.paramsVersion && _strength(record) <= _strength(existing)) {
-                return false;
-            }
-            // Across a parameter bump, never weaken an existing pre-claimable claim cut.
-            if (
-                existing.paramsVersion != record.paramsVersion && existing.tier != 0 && existing.beforeClaimable
-                    && (record.tier == 0 || record.sellerCapBps > existing.sellerCapBps)
-            ) {
                 return false;
             }
         }
@@ -407,10 +378,7 @@ contract AntseedCaptiveBaseAudits is AntseedStateAuditBase {
         CaptiveRecord memory best;
         for (uint256 e = first; e < nowEp; ++e) {
             CaptiveRecord memory record = _records[e][agentId];
-            if (
-                record.tier == 0 || record.paramsVersion != version || nowEp >= record.validUntilEpoch
-                    || recordCleared[e][agentId]
-            ) continue;
+            if (record.tier == 0 || record.paramsVersion != version || nowEp >= record.validUntilEpoch) continue;
             if (_outranksLive(record, best, version, nowEp)) best = record;
         }
         if (best.tier != 0) _latestPenalty[agentId] = best;

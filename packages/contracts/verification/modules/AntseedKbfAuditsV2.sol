@@ -34,9 +34,6 @@ import { VerificationLib } from "../lib/VerificationLib.sol";
 ///         Effects: live DIFFs cut the seller by `min(10,000, diff^2 * penaltyBpsPerDiffSq)` and
 ///         buyers by `buyerPenaltyShareBps` of that (all of it by default), and flag a fault;
 ///         otherwise live SAMEs give the seller and buyers `min(same * bonusBpsPerSame, maxBonusBps)`.
-///         The first DIFF recorded for a service in an epoch also cuts the claim for that epoch of an
-///         agent with pool power; the cut is fixed when recorded and never moves once the epoch is
-///         claimable.
 contract AntseedKbfAuditsV2 is AntseedVerificationModuleBase {
     uint256 public constant MAX_RESULTS_PER_AUDIT = 256;
     uint256 public constant MAX_EVIDENCE_URI_BYTES = 256;
@@ -67,13 +64,6 @@ contract AntseedKbfAuditsV2 is AntseedVerificationModuleBase {
         uint256 agentId;
         bytes32 serviceHash;
         ModelVerdict verdict;
-    }
-
-    /// @notice DIFFs recorded for an agent in an epoch, and the caps they set on its claim then.
-    struct EpochDiff {
-        uint32 count;
-        uint16 sellerCapBps;
-        uint16 buyerCapBps;
     }
 
     struct ExpiryCounts {
@@ -115,9 +105,6 @@ contract AntseedKbfAuditsV2 is AntseedVerificationModuleBase {
     mapping(uint256 agentId => uint64 expiry) private _lastModelExpiry;
     mapping(uint256 agentId => mapping(bytes32 serviceHash => uint256 changes)) private _diffChanges;
     mapping(uint256 agentId => mapping(bytes32 serviceHash => uint256 clears)) private _serviceClears;
-    mapping(uint256 epoch => mapping(uint256 agentId => EpochDiff diff)) private _epochDiffs;
-    mapping(uint256 epoch => mapping(uint256 agentId => mapping(bytes32 serviceHash => bool recorded))) private
-        _epochDiffRecorded;
 
     event RequiredReportsSet(ModelVerdict indexed verdict, uint8 reports);
     event DiffReplacementReportsSet(uint8 reports);
@@ -164,15 +151,10 @@ contract AntseedKbfAuditsV2 is AntseedVerificationModuleBase {
     );
     event ModelStatusChanged(uint256 indexed agentId, uint32 sameCount, uint32 diffCount);
     event ModelServiceCleared(uint256 indexed agentId, bytes32 indexed serviceHash, uint256 epoch, uint256 clears);
-    event EpochDiffRecorded(
-        uint256 indexed epoch, uint256 indexed agentId, bytes32 indexed serviceHash, EpochDiff diff
-    );
-    event EpochDiffCleared(uint256 indexed epoch, uint256 indexed agentId, bytes32 indexed serviceHash, EpochDiff diff);
 
     error NotAuditor();
     error InvalidResults();
     error EpochChanged();
-    error EpochFinal();
 
     constructor(
         address auditorRegistry_,
@@ -238,7 +220,7 @@ contract AntseedKbfAuditsV2 is AntseedVerificationModuleBase {
         emit MaxCreditsPerModelPerEpochSet(maxCredits);
     }
 
-    /// @notice Applies to live effects at once; an epoch's claim cut stays what it was when recorded.
+    /// @notice Applies to live effects at once.
     function setEffectParams(
         uint16 bonusBpsPerSame_,
         uint16 maxBonusBps_,
@@ -257,8 +239,7 @@ contract AntseedKbfAuditsV2 is AntseedVerificationModuleBase {
     }
 
     /// @notice Remediation for wrong model verdicts: resets each listed service of `agentId` and moves
-    ///         its `reportRound`, so reports made before the clear stop counting. Claim cuts already
-    ///         recorded stay; `clearEpochDiff` removes those while the epoch is not claimable.
+    ///         its `reportRound`, so reports made before the clear stop counting.
     function clearModelServiceStatuses(uint256 agentId, bytes32[] calldata serviceHashes) external onlyOwner {
         uint256 count = serviceHashes.length;
         if (count == 0 || count > MAX_CLEARS_PER_CALL) revert InvalidValue();
@@ -270,16 +251,6 @@ contract AntseedKbfAuditsV2 is AntseedVerificationModuleBase {
             _resetService(agentId, serviceHash, _services[agentId][serviceHash], epoch);
             emit ModelServiceCleared(agentId, serviceHash, epoch, clears);
         }
-    }
-
-    /// @notice Removes a wrong DIFF from `epoch`'s claim cut; only while the epoch is not claimable.
-    function clearEpochDiff(uint256 epoch, uint256 agentId, bytes32 serviceHash) external onlyOwner {
-        if (verificationRegistry.claimableAt(epoch)) revert EpochFinal();
-        if (!_epochDiffRecorded[epoch][agentId][serviceHash]) revert InvalidValue();
-        _epochDiffRecorded[epoch][agentId][serviceHash] = false;
-        EpochDiff storage diff = _epochDiffs[epoch][agentId];
-        _setEpochDiff(diff, diff.count - 1);
-        emit EpochDiffCleared(epoch, agentId, serviceHash, diff);
     }
 
     // ═══════════════════════════════════════════════════════════════════
@@ -323,7 +294,7 @@ contract AntseedKbfAuditsV2 is AntseedVerificationModuleBase {
             }
             previousService = result.serviceHash;
             if (skipAgent) continue;
-            _report(result.agentId, result.serviceHash, modelHash, result.verdict, epoch, nonce, stakedAgent);
+            _report(result.agentId, result.serviceHash, modelHash, result.verdict, epoch, nonce);
         }
 
         emit ModelAudited(modelHash, msg.sender, epoch, evidenceHash, evidenceUri, count);
@@ -345,13 +316,6 @@ contract AntseedKbfAuditsV2 is AntseedVerificationModuleBase {
         uint256 bonus = uint256(same) * bonusBpsPerSame;
         uint256 maxBonus = maxBonusBps;
         return VerificationEffects.symmetricBonus(uint16(bonus > maxBonus ? maxBonus : bonus));
-    }
-
-    /// @inheritdoc IVerificationModule
-    function epochEffect(uint256 agentId, uint256 epoch) external view override returns (Effect memory) {
-        EpochDiff memory diff = _epochDiffs[epoch][agentId];
-        if (diff.count == 0) return VerificationEffects.neutral();
-        return VerificationEffects.fault(diff.sellerCapBps, diff.buyerCapBps, 0);
     }
 
     // ═══════════════════════════════════════════════════════════════════
@@ -404,10 +368,6 @@ contract AntseedKbfAuditsV2 is AntseedVerificationModuleBase {
         return same > 0 && diff == 0;
     }
 
-    function epochDiff(uint256 epoch, uint256 agentId) external view returns (EpochDiff memory) {
-        return _epochDiffs[epoch][agentId];
-    }
-
     // ═══════════════════════════════════════════════════════════════════
     //                        INTERNAL: REPORTS & CREDITS
     // ═══════════════════════════════════════════════════════════════════
@@ -436,8 +396,7 @@ contract AntseedKbfAuditsV2 is AntseedVerificationModuleBase {
         bytes32 modelHash,
         ModelVerdict verdict,
         uint256 epoch,
-        uint256 nonce,
-        bool stakedAgent
+        uint256 nonce
     ) private {
         uint256 round = _round(agentId, serviceHash, nonce);
         bytes32 key = reportKey(epoch, agentId, serviceHash, modelHash, round);
@@ -453,7 +412,7 @@ contract AntseedKbfAuditsV2 is AntseedVerificationModuleBase {
         emit ServiceAudited(agentId, serviceHash, msg.sender, modelHash, verdict, round, reports, required);
         if (reports < required || (!addsSupport && required != 1)) return;
 
-        _record(agentId, serviceHash, modelHash, verdict, epoch, stakedAgent);
+        _record(agentId, serviceHash, modelHash, verdict, epoch);
     }
 
     /// @dev Auditors `verdict` needs; replacing a live DIFF takes at least `diffReplacementReports`.
@@ -492,10 +451,8 @@ contract AntseedKbfAuditsV2 is AntseedVerificationModuleBase {
         bytes32 serviceHash,
         bytes32 modelHash,
         ModelVerdict verdict,
-        uint256 epoch,
-        bool stakedAgent
+        uint256 epoch
     ) private {
-        if (verdict == ModelVerdict.DIFF && stakedAgent) _recordEpochDiff(epoch, agentId, serviceHash);
         ModelServiceStatus storage service = _services[agentId][serviceHash];
         if (service.modelHash != modelHash) {
             if (service.modelHash != bytes32(0)) _resetService(agentId, serviceHash, service, epoch);
@@ -527,23 +484,6 @@ contract AntseedKbfAuditsV2 is AntseedVerificationModuleBase {
         if (verdict == ModelVerdict.SAME) counts.same += 1;
         else counts.diff += 1;
         verificationRegistry.markActive(agentId);
-    }
-
-    /// @dev The first DIFF recorded for a service in an epoch adds to the agent's claim cut for it,
-    ///      with the penalty parameters of that moment.
-    function _recordEpochDiff(uint256 epoch, uint256 agentId, bytes32 serviceHash) private {
-        if (_epochDiffRecorded[epoch][agentId][serviceHash] || verificationRegistry.claimableAt(epoch)) return;
-        _epochDiffRecorded[epoch][agentId][serviceHash] = true;
-        EpochDiff storage diff = _epochDiffs[epoch][agentId];
-        _setEpochDiff(diff, diff.count + 1);
-        emit EpochDiffRecorded(epoch, agentId, serviceHash, diff);
-    }
-
-    function _setEpochDiff(EpochDiff storage diff, uint32 count) private {
-        Effect memory e = _diffEffect(count);
-        diff.count = count;
-        diff.sellerCapBps = e.sellerCapBps;
-        diff.buyerCapBps = e.buyerCapBps;
     }
 
     function _diffEffect(uint32 diffs) private view returns (Effect memory) {

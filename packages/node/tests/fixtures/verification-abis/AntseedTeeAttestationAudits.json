@@ -189,57 +189,6 @@
     },
     {
       "type": "function",
-      "name": "epochEffect",
-      "inputs": [
-        {
-          "name": "",
-          "type": "uint256",
-          "internalType": "uint256"
-        },
-        {
-          "name": "",
-          "type": "uint256",
-          "internalType": "uint256"
-        }
-      ],
-      "outputs": [
-        {
-          "name": "",
-          "type": "tuple",
-          "internalType": "struct IVerificationModule.Effect",
-          "components": [
-            {
-              "name": "sellerCapBps",
-              "type": "uint16",
-              "internalType": "uint16"
-            },
-            {
-              "name": "buyerCapBps",
-              "type": "uint16",
-              "internalType": "uint16"
-            },
-            {
-              "name": "sellerBonusBps",
-              "type": "uint16",
-              "internalType": "uint16"
-            },
-            {
-              "name": "buyerBonusBps",
-              "type": "uint16",
-              "internalType": "uint16"
-            },
-            {
-              "name": "flags",
-              "type": "uint8",
-              "internalType": "uint8"
-            }
-          ]
-        }
-      ],
-      "stateMutability": "view"
-    },
-    {
-      "type": "function",
       "name": "fullStackSellerBonusBps",
       "inputs": [],
       "outputs": [

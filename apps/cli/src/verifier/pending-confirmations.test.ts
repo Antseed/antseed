@@ -5,13 +5,13 @@ import {
   VERIFIER_VERDICT,
   modelHash,
   serviceHash,
-  type ServiceAuditedEvent,
   type VerifierVerdict,
 } from '@antseed/node/payments'
 import { auditorRotationForModel, confirmationAssignments } from './audit-assignment.js'
 import {
   CONFIRMATION_WINDOW_SECONDS,
   confirmationTargetsByModel,
+  describePending,
   disputeKey,
   disputedSellers,
   dropSettledConfirmations,
@@ -24,7 +24,9 @@ import {
   reportKey,
   pendingConfirmations,
   verdictTallies,
+  waitingObservations,
   waitingReportBlocks,
+  type ReportEvent,
 } from './pending-confirmations.js'
 import { localConfirmationDecision } from './audit-checks.js'
 
@@ -52,9 +54,12 @@ function audited(input: {
   required?: number
   round?: number
   block?: number
-}): ServiceAuditedEvent {
+  /** Observe-only billing bits riding on the report. */
+  observed?: number
+}): ReportEvent {
   logIndex += 1
   return {
+    ...(input.observed !== undefined ? { observedFlags: input.observed } : {}),
     agentId: input.agentId ?? 1n,
     serviceHash: serviceHash(input.service ?? input.model ?? 'model-a'),
     auditor: input.auditor,
@@ -69,9 +74,9 @@ function audited(input: {
   }
 }
 
-function pendingFor(auditor: string, events: ServiceAuditedEvent[], options: { epoch?: number; now?: number; auditors?: string[] } = {}) {
+function pendingFor(auditor: string, events: ReportEvent[], options: { epoch?: number; now?: number; auditors?: string[]; observationRequired?: number } = {}) {
   return pendingConfirmations({
-    reports: epochReports(events),
+    reports: epochReports(events, { observationRequired: options.observationRequired ?? null }),
     epoch: options.epoch ?? 7,
     blockTimestamps: new Map([[REPORT_BLOCK, REPORTED_AT]]),
     now: options.now ?? EARLY,
@@ -560,4 +565,73 @@ test('a dry run\'s verifier.testTiming shortens a confirmer\'s turn and the fres
   assert.equal(localResultAnswersConfirmation(target, local), false, 'two minutes after the report is not fresh by the rules')
   assert.equal(localResultAnswersConfirmation(target, local, { confirmationMinDelaySeconds: 120 }), true)
   assert.equal(localResultAnswersConfirmation(target, local, { confirmationWindowSeconds: 120 }), false, 'only the delay it sets is shortened')
+})
+
+const CLAIM_OVERCHARGE = 1 << 3
+const EXCESSIVE_PRICE = 1 << 4
+
+test('an observe-only billing bit waits for a second auditor like a FAULT, and the next auditor confirms it', () => {
+  // B's CLEAN is recorded at one report, but the claim-overcharge bit riding on it needs two auditors.
+  const events = [audited({ auditor: B, verdict: VERIFIER_VERDICT.SAME, observed: CLAIM_OVERCHARGE })]
+  const [entry] = pendingFor(A, events, { observationRequired: 2 })
+  assert.ok(entry, 'the observation waits')
+  assert.deepEqual(entry.waiting, [], 'the CLEAN itself waits for nothing')
+  assert.equal(entry.observing, CLAIM_OVERCHARGE)
+  assert.equal(entry.confirmer, A)
+  assert.equal(entry.mine, true)
+  assert.equal(pendingFor(B, events, { observationRequired: 2 })[0]!.mine, false, 'never its own report')
+  // KBF has no observations: the same events wait for nothing there.
+  assert.deepEqual(pendingFor(A, events), [])
+})
+
+test('an observation stops waiting once enough auditors report the same bit, and each bit counts on its own', () => {
+  const confirmed = [
+    audited({ auditor: B, verdict: VERIFIER_VERDICT.SAME, observed: CLAIM_OVERCHARGE }),
+    audited({ auditor: A, verdict: VERIFIER_VERDICT.SAME, observed: CLAIM_OVERCHARGE }),
+  ]
+  assert.deepEqual(pendingFor(C, confirmed, { auditors: [A, B, C], observationRequired: 2 }), [])
+  // A saw another bit: each still has one auditor. The seller has had its two opinions, so nobody else is asked,
+  // as when two auditors disagree on a DIFF.
+  const split = [
+    audited({ auditor: B, verdict: VERIFIER_VERDICT.SAME, observed: CLAIM_OVERCHARGE }),
+    audited({ auditor: A, verdict: VERIFIER_VERDICT.SAME, observed: EXCESSIVE_PRICE }),
+  ]
+  const [entry] = pendingFor(C, split, { auditors: [A, B, C], observationRequired: 2 })
+  assert.equal(entry!.observing, CLAIM_OVERCHARGE | EXCESSIVE_PRICE)
+  assert.equal(entry!.confirmer, null)
+  assert.equal(entry!.mine, false)
+})
+
+test('an auditor\'s later report without the bit withdraws its observation, as the contract replaces it', () => {
+  const events = [
+    audited({ auditor: B, verdict: VERIFIER_VERDICT.SAME, observed: CLAIM_OVERCHARGE }),
+    audited({ auditor: B, verdict: VERIFIER_VERDICT.SAME }),
+  ]
+  const report = [...epochReports(events, { observationRequired: 2 }).values()][0]!
+  assert.equal(waitingObservations(report), 0)
+  assert.deepEqual(pendingFor(A, events, { observationRequired: 2 }), [])
+})
+
+test('a waiting observation counts its turn from its first report and is not dropped by a recorded CLEAN', async () => {
+  // B's first CLEAN had no bit; its later one carries the observation, which waits from that report on.
+  const events = [
+    audited({ auditor: B, verdict: VERIFIER_VERDICT.SAME, block: 5 }),
+    audited({ auditor: B, verdict: VERIFIER_VERDICT.SAME, observed: CLAIM_OVERCHARGE, block: 9 }),
+  ]
+  assert.deepEqual(waitingReportBlocks(epochReports(events, { observationRequired: 2 })), [9])
+  // The rotation of model-a in epoch 7 is B, C, A: C is first after the reporter.
+  const pending = pendingFor(C, events, { auditors: [A, B, C], observationRequired: 2 })
+  assert.equal(pending[0]!.mine, true)
+  const kept = await dropSettledConfirmations(pending, {
+    reportRound: async () => 0,
+    // The CLEAN is already the service's verdict this epoch; the observation still needs its second auditor.
+    serviceStatusByHash: async () => ({ verdict: VERIFIER_VERDICT.SAME, epoch: 7n }),
+  }, 7n)
+  assert.equal(kept.length, 1)
+})
+
+test('a waiting entry names its observed bits', () => {
+  const names = (flags: number) => (flags === CLAIM_OVERCHARGE ? 'claim overcharge' : String(flags))
+  assert.equal(describePending({ waiting: [], observing: CLAIM_OVERCHARGE }, names), 'observed claim overcharge waits for another auditor')
+  assert.equal(describePending({ waiting: [{ verdict: 'DIFF', reports: 1, required: 2 }], observing: 0 }, names), 'DIFF 1/2')
 })

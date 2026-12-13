@@ -41,7 +41,6 @@ contract AntseedVerificationRegistryTest is ActivityTestBase {
         AntseedVerificationRegistry fresh = new AntseedVerificationRegistry(address(gate), address(this));
         assertEq(fresh.maxTotalBonusBps(), 5_000);
         assertEq(fresh.moduleCallGasLimit(), 100_000);
-        assertEq(fresh.claimDelayEpochs(), 0);
         assertEq(fresh.graceSeconds(), 0);
         assertEq(fresh.emissionsGate(), address(gate));
         assertEq(fresh.epochStartTime(2), GENESIS + 2 * EPOCH_DURATION);
@@ -62,27 +61,21 @@ contract AntseedVerificationRegistryTest is ActivityTestBase {
         vm.expectRevert(AntseedVerificationRegistry.InvalidValue.selector);
         verificationRegistry.setModuleCallGasLimit(1_000_001);
         vm.expectRevert(AntseedVerificationRegistry.InvalidValue.selector);
-        verificationRegistry.setClaimDelayEpochs(9);
-        vm.expectRevert(AntseedVerificationRegistry.InvalidValue.selector);
         verificationRegistry.setGraceSeconds(uint32(EPOCH_DURATION + 1));
 
         vm.startPrank(address(0xBAD));
         vm.expectRevert();
         verificationRegistry.setModule(2, address(moduleA), _openGuardrails());
-        vm.expectRevert();
-        verificationRegistry.voidClaimSlot(0, EPOCH);
         vm.stopPrank();
-        vm.expectRevert(AntseedVerificationRegistry.InvalidSlot.selector);
-        verificationRegistry.voidClaimSlot(16, EPOCH);
     }
 
-    // ── audit window and claim gate ──────────────────────────────────
+    // ── audit window ─────────────────────────────────────────────────
 
     function _freshRegistry() private returns (AntseedVerificationRegistry fresh) {
         fresh = new AntseedVerificationRegistry(address(gate), address(this));
     }
 
-    /// @dev The defaults (no grace, no delay) match M003: epoch E is audited only during E and is
+    /// @dev The default (no grace) matches M003: epoch E is audited only during E and is
     ///      final from the first second of E + 1.
     function test_window_defaultsMatchM003() public {
         AntseedVerificationRegistry fresh = _freshRegistry();
@@ -123,48 +116,42 @@ contract AntseedVerificationRegistryTest is ActivityTestBase {
         assertFalse(fresh.claimableAt(EPOCH + 1));
     }
 
-    /// @dev A full-epoch grace and one epoch of holdback: E is audited through E + 1, held back
-    ///      through E + 2 and final at E + 3.
-    function test_window_fullEpochGraceAndHoldback() public {
+    /// @dev A full-epoch grace: E is audited through the last second of E + 1 and final at E + 2.
+    function test_window_fullEpochGrace() public {
         AntseedVerificationRegistry fresh = _freshRegistry();
         fresh.setGraceSeconds(uint32(EPOCH_DURATION));
-        fresh.setClaimDelayEpochs(1);
         vm.warp(fresh.epochStartTime(EPOCH + 2) - 1);
         gate.setCurrentEpoch(EPOCH + 1);
         assertTrue(fresh.isAuditWindowOpen(EPOCH), "the last second of E + 1");
+        assertFalse(fresh.claimableAt(EPOCH));
         _enterEpoch(EPOCH + 2, 0);
         assertFalse(fresh.isAuditWindowOpen(EPOCH));
-        assertFalse(fresh.claimableAt(EPOCH), "held back");
-        _enterEpoch(EPOCH + 2, 9_999);
-        assertFalse(fresh.claimableAt(EPOCH));
-        _enterEpoch(EPOCH + 3, 0);
-        assertTrue(fresh.claimableAt(EPOCH));
+        assertTrue(fresh.claimableAt(EPOCH), "final the second the window closes");
         assertFalse(fresh.claimableAt(EPOCH + 1));
     }
 
-    /// @dev Raising the grace or the delay never reopens a final epoch, for claims or audits.
+    /// @dev Raising the grace never reopens a final epoch to audits.
     function test_window_raisingNeverReopens() public {
         AntseedVerificationRegistry fresh = _freshRegistry();
         _enterEpoch(EPOCH + 1, 0);
         assertTrue(fresh.claimableAt(EPOCH));
+        vm.expectEmit(false, false, false, true, address(fresh));
+        emit AntseedVerificationRegistry.FinalizedEpochFloorSet(EPOCH + 1);
         fresh.setGraceSeconds(uint32(EPOCH_DURATION));
         assertEq(fresh.highestFinalizedEpochPlusOne(), EPOCH + 1);
         assertTrue(fresh.claimableAt(EPOCH), "stays final");
         assertFalse(fresh.isAuditWindowOpen(EPOCH), "and closed to audits");
-        fresh.setClaimDelayEpochs(8);
-        assertTrue(fresh.claimableAt(EPOCH));
-        assertFalse(fresh.isAuditWindowOpen(EPOCH));
         _enterEpoch(EPOCH + 2, 0);
         assertTrue(fresh.claimableAt(EPOCH));
-        assertFalse(fresh.claimableAt(EPOCH + 1), "later epochs follow the new settings");
+        assertFalse(fresh.claimableAt(EPOCH + 1), "later epochs follow the new setting");
         assertTrue(fresh.isAuditWindowOpen(EPOCH + 1));
 
         vm.prank(address(0xBAD));
         vm.expectRevert();
         fresh.setGraceSeconds(0);
         fresh.setGraceSeconds(0);
-        fresh.setClaimDelayEpochs(0);
-        assertTrue(fresh.claimableAt(EPOCH + 1), "lowering both opens later epochs");
+        assertTrue(fresh.claimableAt(EPOCH + 1), "lowering it closes later epochs");
+        assertFalse(fresh.isAuditWindowOpen(EPOCH + 1));
     }
 
     // ── module registry ──────────────────────────────────────────────
@@ -517,117 +504,16 @@ contract AntseedVerificationRegistryTest is ActivityTestBase {
         assertTrue(ok, "the view never demands the full stipend");
     }
 
-    // ── claim gate ───────────────────────────────────────────────────
-
-    function test_claimGate() public {
-        assertFalse(verificationRegistry.claimableAt(EPOCH - 1));
-        assertTrue(verificationRegistry.claimableAt(EPOCH - 2));
-        moduleA.setEpoch(6_400);
-        moduleB.setEpoch(5_000);
-        assertEq(verificationRegistry.agentClaimBps(AGENT, EPOCH - 1), 3_200, "caps multiply");
-
-        AntseedVerificationRegistry.ModuleGuardrails memory g = _openGuardrails();
-        g.minSellerCapBps = 10_000;
-        verificationRegistry.setModule(1, address(moduleB), g);
-        assertEq(verificationRegistry.agentClaimBps(AGENT, EPOCH), 3_200, "the running epoch keeps its config");
-        assertEq(
-            verificationRegistry.agentClaimBps(AGENT, EPOCH + 1), 6_400, "a slot that cannot cut sellers is skipped"
-        );
-        verificationRegistry.setModuleEnabled(0, false);
-        assertEq(verificationRegistry.agentClaimBps(AGENT, EPOCH + 1), BPS);
-        verificationRegistry.setModuleEnabled(0, true);
-        moduleA.setEpoch(0);
-        assertEq(verificationRegistry.agentClaimBps(AGENT, EPOCH + 1), 0);
-        assertEq(
-            verificationRegistry.agentClaimBps(AGENT, EPOCH - 1), 0, "a not yet claimable epoch follows the module"
-        );
-    }
-
-    /// @dev Option 3.5 (shadow enable): a module set or enabled in epoch E cuts claims from E + 1, so
-    ///      it never slashes E - 1 or E retroactively, whatever it reports about them.
-    function test_setModule_claimConfigFromNextEpoch() public {
-        MockVerificationModule shadow = new MockVerificationModule();
-        shadow.setEpoch(0);
-        AntseedVerificationRegistry.ModuleGuardrails memory g = _openGuardrails();
-        g.enabled = false;
-        verificationRegistry.setModule(2, address(shadow), g);
-        (address module, bool enabled,) = verificationRegistry.claimConfigAt(2, EPOCH + 1);
-        assertEq(module, address(shadow));
-        assertFalse(enabled, "shadow mode");
-        assertEq(verificationRegistry.agentClaimBps(AGENT, EPOCH + 1), BPS);
-
-        verificationRegistry.setModuleEnabled(2, true);
-        assertEq(verificationRegistry.agentClaimBps(AGENT, EPOCH - 1), BPS, "the epoch before is never slashed");
-        assertEq(verificationRegistry.agentClaimBps(AGENT, EPOCH), BPS, "nor the epoch it was enabled in");
-        (module, enabled,) = verificationRegistry.claimConfigAt(2, EPOCH);
-        assertEq(module, address(0));
-        (module, enabled,) = verificationRegistry.claimConfigAt(2, EPOCH + 1);
-        assertEq(module, address(shadow));
-        assertTrue(enabled);
-        assertEq(verificationRegistry.agentClaimBps(AGENT, EPOCH + 1), 0, "it cuts from the next epoch");
-        _enterEpoch(EPOCH + 1, 0);
-        assertEq(verificationRegistry.agentClaimBps(AGENT, EPOCH), BPS);
-        assertEq(verificationRegistry.agentClaimBps(AGENT, EPOCH + 1), 0);
-    }
-
     // ── hardening ────────────────────────────────────────────────────
-
-    /// @dev H-04: raising the claim delay never reopens a final epoch.
-    function test_h04_raisingClaimDelayNeverReopensFinalEpochs() public {
-        assertTrue(verificationRegistry.claimableAt(EPOCH - 2));
-        verificationRegistry.setClaimDelayEpochs(2);
-        assertEq(verificationRegistry.highestFinalizedEpochPlusOne(), EPOCH - 1);
-        assertTrue(verificationRegistry.claimableAt(EPOCH - 2), "stays final");
-        assertFalse(verificationRegistry.claimableAt(EPOCH - 1));
-        _enterEpoch(EPOCH + 2, 0);
-        assertFalse(verificationRegistry.claimableAt(EPOCH - 1));
-        _enterEpoch(EPOCH + 3, 0);
-        assertTrue(verificationRegistry.claimableAt(EPOCH - 1));
-        verificationRegistry.setClaimDelayEpochs(0);
-        assertTrue(verificationRegistry.claimableAt(EPOCH + 1));
-        assertFalse(verificationRegistry.claimableAt(EPOCH + 2));
-    }
 
     function test_h04_genesisEpochIsNotFinal() public {
         _enterEpoch(0, 0);
         assertFalse(verificationRegistry.claimableAt(0));
-        verificationRegistry.setClaimDelayEpochs(2);
+        verificationRegistry.setGraceSeconds(0);
         assertEq(verificationRegistry.highestFinalizedEpochPlusOne(), 0);
         assertFalse(verificationRegistry.claimableAt(0));
-    }
-
-    /// @dev H-04: enabling, disabling, re-guarding or removing a slot never moves a final epoch's claim.
-    function test_h04_moduleChangesNeverMoveFinalClaims() public {
-        moduleA.setEpoch(6_400);
-        _enterEpoch(EPOCH + 3, 0);
-        assertTrue(verificationRegistry.claimableAt(EPOCH));
-        assertEq(verificationRegistry.agentClaimBps(AGENT, EPOCH), 6_400);
-        assertEq(verificationRegistry.agentClaimBps(AGENT, EPOCH + 2), 6_400);
-
-        verificationRegistry.setModuleEnabled(0, false);
-        assertEq(verificationRegistry.agentClaimBps(AGENT, EPOCH), 6_400, "final epoch kept");
-        assertEq(verificationRegistry.agentClaimBps(AGENT, EPOCH + 3), 6_400, "the running epoch kept");
-        assertEq(verificationRegistry.agentClaimBps(AGENT, EPOCH + 4), BPS, "the next epoch follows");
-
-        verificationRegistry.setModuleEnabled(0, true);
-        AntseedVerificationRegistry.ModuleGuardrails memory g = _openGuardrails();
-        g.minSellerCapBps = 8_000;
-        verificationRegistry.setModule(0, address(moduleA), g);
-        assertEq(verificationRegistry.agentClaimBps(AGENT, EPOCH), 6_400);
-        assertEq(verificationRegistry.agentClaimBps(AGENT, EPOCH + 4), 8_000);
-
-        verificationRegistry.removeModule(0);
-        assertEq(verificationRegistry.agentClaimBps(AGENT, EPOCH), 6_400);
-        assertEq(verificationRegistry.agentClaimBps(AGENT, EPOCH + 3), 6_400);
-        assertEq(verificationRegistry.agentClaimBps(AGENT, EPOCH + 4), BPS);
-        (address module, bool enabled, uint16 minCap) = verificationRegistry.claimConfigAt(0, EPOCH);
-        assertEq(module, address(moduleA));
-        assertTrue(enabled);
-        assertEq(minCap, 0);
-        (module, enabled,) = verificationRegistry.claimConfigAt(0, EPOCH + 4);
-        assertEq(module, address(0));
-        assertFalse(enabled);
-        assertEq(verificationRegistry.agentClaimBps(AGENT, 0), BPS, "before any module");
+        _enterEpoch(1, 0);
+        assertTrue(verificationRegistry.claimableAt(0), "no grace: final at once");
     }
 
     function test_removeModule() public {
@@ -702,30 +588,6 @@ contract AntseedVerificationRegistryTest is ActivityTestBase {
         verificationRegistry.syncActive(2, AGENT);
         vm.expectRevert(AntseedVerificationRegistry.InvalidSlot.selector);
         verificationRegistry.syncActive(16, AGENT);
-    }
-
-    /// @dev N5: a historical module whose `epochEffect` reverts would block every claim of its
-    ///      epochs; the owner can void that slot for those epochs alone.
-    function test_n5_voidClaimSlotUnblocksRevertingHistoricalModule() public {
-        moduleA.setEpoch(6_400);
-        moduleB.setEpoch(5_000);
-        moduleA.setEpochReverts(true);
-        vm.expectRevert();
-        verificationRegistry.agentClaimBps(AGENT, EPOCH - 1);
-
-        vm.prank(address(0xBAD));
-        vm.expectRevert();
-        verificationRegistry.voidClaimSlot(0, EPOCH - 1);
-        vm.expectEmit(true, true, false, false, address(verificationRegistry));
-        emit AntseedVerificationRegistry.ClaimSlotVoided(0, EPOCH - 1);
-        verificationRegistry.voidClaimSlot(0, EPOCH - 1);
-        assertEq(verificationRegistry.voidedClaimSlots(EPOCH - 1), 1);
-        assertEq(verificationRegistry.agentClaimBps(AGENT, EPOCH - 1), 5_000, "the other slots still cut");
-        vm.expectRevert();
-        verificationRegistry.agentClaimBps(AGENT, EPOCH - 2);
-
-        moduleA.setEpochReverts(false);
-        assertEq(verificationRegistry.agentClaimBps(AGENT, EPOCH - 2), 3_200, "other epochs keep the slot");
     }
 
     /// @dev T1: whatever three slots report, under any guardrails, each side's points are exactly

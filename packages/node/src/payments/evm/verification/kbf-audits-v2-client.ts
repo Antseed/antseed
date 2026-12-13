@@ -19,8 +19,6 @@ export const KBF_AUDITS_V2_ABI = [
   'function diffReplacementReports() view returns (uint8)',
   'function disqualifiesStandingAt(uint256, uint256) view returns (bool)',
   'function emissionsGate() view returns (address)',
-  'function epochDiff(uint256 epoch, uint256 agentId) view returns ((uint32 count, uint16 sellerCapBps, uint16 buyerCapBps))',
-  'function epochEffect(uint256 agentId, uint256 epoch) view returns ((uint16 sellerCapBps, uint16 buyerCapBps, uint16 sellerBonusBps, uint16 buyerBonusBps, uint8 flags))',
   'function identityRegistry() view returns (address)',
   'function isModelVerified(uint256 agentId) view returns (bool)',
   'function liveEffect(uint256 agentId) view returns ((uint16 sellerCapBps, uint16 buyerCapBps, uint16 sellerBonusBps, uint16 buyerBonusBps, uint8 flags))',
@@ -49,8 +47,6 @@ export const KBF_AUDITS_V2_ABI = [
   'event CreditsPerAuditSet(uint32 credits)',
   'event DiffReplacementReportsSet(uint8 reports)',
   'event EffectParamsSet(uint16 bonusBpsPerSame, uint16 maxBonusBps, uint16 penaltyBpsPerDiffSq, uint16 buyerPenaltyShareBps)',
-  'event EpochDiffCleared(uint256 indexed epoch, uint256 indexed agentId, bytes32 indexed serviceHash, (uint32 count, uint16 sellerCapBps, uint16 buyerCapBps) diff)',
-  'event EpochDiffRecorded(uint256 indexed epoch, uint256 indexed agentId, bytes32 indexed serviceHash, (uint32 count, uint16 sellerCapBps, uint16 buyerCapBps) diff)',
   'event MaxCreditsPerModelPerEpochSet(uint32 maxCredits)',
   'event ModelAudited(bytes32 indexed modelHash, address indexed auditor, uint256 indexed epoch, bytes32 evidenceHash, string evidenceUri, uint256 resultCount)',
   'event ModelCreditsPerAuditSet(bytes32 indexed modelHash, uint32 credits)',
@@ -63,7 +59,6 @@ export const KBF_AUDITS_V2_ABI = [
   'event ValidityEpochsSet(uint8 validityEpochs)',
   'event VerificationRegistrySet(address indexed verificationRegistry)',
   'error EpochChanged()',
-  'error EpochFinal()',
   'error GateMismatch()',
   'error InvalidAddress()',
   'error InvalidResults()',
@@ -193,10 +188,6 @@ export class KbfAuditsV2Client extends VerificationContractClient {
     return { sameCount: Number(same), diffCount: Number(diff) };
   }
   async isModelVerified(agentId: number | bigint): Promise<boolean> { return Boolean(await this.readOne('isModelVerified', big(agentId))); }
-  async epochDiff(epoch: number | bigint, agentId: number | bigint): Promise<{ count: number; sellerCapBps: number; buyerCapBps: number }> {
-    const [diff] = await this.read('epochDiff', big(epoch), big(agentId));
-    return { count: Number(diff[0]), sellerCapBps: Number(diff[1]), buyerCapBps: Number(diff[2]) };
-  }
   async creditsFor(modelHash: string): Promise<bigint> { return this.readOne<bigint>('creditsFor', modelHash); }
   async creditedAudits(epoch: number | bigint, auditor: string, modelHash: string): Promise<bigint> {
     return this.readOne<bigint>('creditedAudits', big(epoch), auditor, modelHash);

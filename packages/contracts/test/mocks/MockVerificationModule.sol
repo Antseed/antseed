@@ -16,15 +16,12 @@ contract MockVerificationModule {
 
     Mode public mode;
     uint256[5] private _live;
-    uint256[5] private _epoch;
     bool public disqualifies;
     mapping(uint256 epoch => bool disqualified) public disqualifiedAt;
-    bool public epochReverts;
     uint256 public liveCalls;
 
     constructor() {
         _live = [uint256(10_000), 10_000, 0, 0, 0];
-        _epoch = [uint256(10_000), 10_000, 0, 0, 0];
     }
 
     function setMode(Mode mode_) external {
@@ -40,14 +37,6 @@ contract MockVerificationModule {
         external
     {
         _live = [sellerCap, buyerCap, sellerBonus, buyerBonus, flags];
-    }
-
-    function setEpoch(uint256 sellerCap) external {
-        _epoch[0] = sellerCap;
-    }
-
-    function setEpochReverts(bool value) external {
-        epochReverts = value;
     }
 
     function setDisqualifies(bool value) external {
@@ -90,11 +79,6 @@ contract MockVerificationModule {
             }
         }
         return (_live[0], _live[1], _live[2], _live[3], _live[4]);
-    }
-
-    function epochEffect(uint256, uint256) external view returns (uint256, uint256, uint256, uint256, uint256) {
-        if (epochReverts) revert("history down");
-        return (_epoch[0], _epoch[1], _epoch[2], _epoch[3], _epoch[4]);
     }
 
     function disqualifiesStandingAt(uint256, uint256 epoch) external view returns (bool) {

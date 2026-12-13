@@ -20,7 +20,7 @@ test('a duty that throws is refused alone: the duties after it still run', async
   const claimable: bigint[] = []
   const suite = {
     provider: { getBlock: async () => ({ timestamp: 1_000 }) },
-    registry: { currentEpoch: async () => 4n, claimDelayEpochs: async () => 1 },
+    registry: { currentEpoch: async () => 4n },
     // The boundary duty reads the boundaries contract: missing here, so it throws.
     rewards: {
       firstEpoch: async () => 0n,
@@ -36,13 +36,13 @@ test('a duty that throws is refused alone: the duties after it still run', async
   assert.deepEqual(claimable, [0n, 1n, 2n, 3n])
 })
 
-test('the remainder scan follows the rewards\' claim delay, not the registry\'s', async (t) => {
+test('the remainder scan follows the rewards\' claim delay', async (t) => {
   t.mock.method(console, 'log', () => undefined)
   const asked: bigint[] = []
-  // Registry delay 0, rewards delay 8: epoch 100 - 9 = 91 is the newest claimable one, and it must be scanned.
+  // Rewards delay 8: epoch 100 - 9 = 91 is the newest claimable one, and it must be scanned.
   const suite = {
     provider: { getBlock: async () => ({ timestamp: 1_000 }) },
-    registry: { currentEpoch: async () => 100n, claimDelayEpochs: async () => 0 },
+    registry: { currentEpoch: async () => 100n },
     rewards: {
       firstEpoch: async () => 0n,
       claimDelayEpochs: async () => 8,

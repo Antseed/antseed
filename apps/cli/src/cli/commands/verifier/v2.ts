@@ -14,7 +14,7 @@ import { runCaptiveAudits } from '../../../verifier/publish/captive.js'
 import { submitTeeAttestation, type TeeLevelVerdictLike } from '../../../verifier/publish/tee.js'
 import { attestTeeFromProxy } from '../../../verifier/publish/tee-live.js'
 import { settleRewardsRemainder } from '../../../verifier/publish/rewards.js'
-import { describeSeverities } from '../../../verifier/publish/billing.js'
+import { describeChecks } from '../../../verifier/publish/billing.js'
 import type { PublishOutcome } from '../../../verifier/publish/outcome.js'
 
 /**
@@ -254,7 +254,7 @@ export function registerVerifierV2Commands(verifier: Command): void {
 
   verifier
     .command('v2-status')
-    .description('V2: this auditor\'s roles, the epoch, its audit window and the billing check severities')
+    .description('V2: this auditor\'s roles, the epoch, its audit window and the billing check penalties')
     .option('--auditor <address>', 'the auditor address (default: verifier.auditor or the data-dir identity)')
     .option('--rpc-url <url>', 'Base JSON-RPC URL override')
     .action(async (options: ChainOptions & { auditor?: string }, command: Command) => {
@@ -271,6 +271,6 @@ export function registerVerifierV2Commands(verifier: Command): void {
       console.log(`Auditor: ${address} (payout ${payout})`)
       console.log(`Epoch: ${current}; grace ${grace}s; epoch ${current - 1n} billing window ${previousOpen ? 'open' : 'closed'}`)
       console.log(`Roles: ${roles}`)
-      for (const line of await describeSeverities(suite)) console.log(`Billing ${line}`)
+      for (const line of await describeChecks(suite)) console.log(`Billing ${line}`)
     })
 }

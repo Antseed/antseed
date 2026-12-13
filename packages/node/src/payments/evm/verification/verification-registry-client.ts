@@ -4,17 +4,15 @@ import { VerificationContractClient, big, type VerificationContractClientConfig,
 /**
  * `AntseedVerificationRegistry`: the module slots and what they add up to per agent. The live
  * settlement multipliers (`agentMultipliers`) come from every enabled module's live effect within its
- * slot's guardrails; `agentClaimBps` is the frozen claim share of a finished epoch. The registry also
- * owns the audit window (`isAuditWindowOpen`: the epoch itself plus `graceSeconds` of the next).
+ * slot's guardrails, from the moment a verdict lands. The registry also owns the audit window
+ * (`isAuditWindowOpen`: the epoch itself plus `graceSeconds` of the next); `claimableAt` turns true once
+ * an epoch's window has closed, so its verdicts are final.
  */
 export const VERIFICATION_REGISTRY_ABI = [
   'function agentActiveMask(uint256 agentId) view returns (uint16)',
-  'function agentClaimBps(uint256 agentId, uint256 epoch) view returns (uint16)',
   'function agentMultipliers(uint256 agentId) view returns (uint16 sellerBps, uint16 buyerBps, bool anyFault)',
   'function BPS() view returns (uint256)',
   'function claimableAt(uint256 epoch) view returns (bool)',
-  'function claimConfigAt(uint8 slotIdx, uint256 epoch) view returns (address module, bool enabled, uint16 minSellerCapBps)',
-  'function claimDelayEpochs() view returns (uint8)',
   'function currentEpoch() view returns (uint256)',
   'function emissionsGate() view returns (address)',
   'function epochDuration() view returns (uint256)',
@@ -24,7 +22,6 @@ export const VERIFICATION_REGISTRY_ABI = [
   'function highestFinalizedEpochPlusOne() view returns (uint256)',
   'function isAuditWindowOpen(uint256 auditedEpoch) view returns (bool)',
   'function isDisqualifiedAt(uint256 epoch, uint256 agentId) view returns (bool)',
-  'function MAX_CLAIM_DELAY_EPOCHS() view returns (uint8)',
   'function MAX_GOOD_BONUS_BPS() view returns (uint16)',
   'function MAX_MODULE_CALL_GAS() view returns (uint32)',
   'function MAX_MODULES() view returns (uint8)',
@@ -37,18 +34,14 @@ export const VERIFICATION_REGISTRY_ABI = [
   'function pruneInactive(uint8 slotIdx, uint256 agentId) returns (bool pruned)',
   'function settlementMultipliers(uint256 agentId) view returns (uint16, uint16)',
   'function syncActive(uint8 slotIdx, uint256 agentId) returns (bool marked)',
-  'function voidedClaimSlots(uint256 epoch) view returns (uint16 slots)',
   'event AgentMarkedActive(uint256 indexed agentId, uint8 indexed slotIdx)',
   'event AgentPrunedInactive(uint256 indexed agentId, uint8 indexed slotIdx)',
-  'event ClaimDelayEpochsSet(uint8 claimDelayEpochs)',
-  'event ClaimSlotVoided(uint8 indexed slotIdx, uint256 indexed epoch)',
   'event FinalizedEpochFloorSet(uint256 highestFinalizedEpochPlusOne)',
   'event GraceSecondsSet(uint32 graceSeconds)',
   'event MaxTotalBonusBpsSet(uint16 maxTotalBonusBps)',
   'event ModuleCallGasLimitSet(uint32 gasLimit)',
   'event ModuleConfigured(uint8 indexed slotIdx, address indexed module, (address module, bool enabled, uint16 minSellerCapBps, uint16 minBuyerCapBps, uint16 maxSellerBonusBps, uint16 maxBuyerBonusBps, bool canRevokeBonuses, bool canDisqualifyStanding) slot)',
   'event ModuleRemoved(uint8 indexed slotIdx, address indexed module)',
-  'error CheckpointUnorderedInsertion()',
   'error InsufficientGas()',
   'error InvalidAddress()',
   'error InvalidSlot()',
@@ -101,17 +94,12 @@ export class VerificationRegistryClient extends VerificationContractClient {
   async epochStartTime(epoch: number | bigint): Promise<bigint> { return this.readOne<bigint>('epochStartTime', big(epoch)); }
   async emissionsGate(): Promise<string> { return getAddress(await this.readOne<string>('emissionsGate')); }
   async graceSeconds(): Promise<number> { return Number(await this.readOne('graceSeconds')); }
-  async claimDelayEpochs(): Promise<number> { return Number(await this.readOne('claimDelayEpochs')); }
   /** Whether a module may still record results for `auditedEpoch` (the epoch, plus the grace of the next). */
   async isAuditWindowOpen(auditedEpoch: number | bigint): Promise<boolean> {
     return Boolean(await this.readOne('isAuditWindowOpen', big(auditedEpoch)));
   }
-  /** Whether `epoch`'s claim shares are final. */
+  /** Whether `epoch`'s audit window has closed, so no module records anything about it any more. */
   async claimableAt(epoch: number | bigint): Promise<boolean> { return Boolean(await this.readOne('claimableAt', big(epoch))); }
-  /** The agent's claim share of `epoch` in basis points, as the claim gate reads it. */
-  async agentClaimBps(agentId: number | bigint, epoch: number | bigint): Promise<number> {
-    return Number(await this.readOne('agentClaimBps', big(agentId), big(epoch)));
-  }
   async isDisqualifiedAt(epoch: number | bigint, agentId: number | bigint): Promise<boolean> {
     return Boolean(await this.readOne('isDisqualifiedAt', big(epoch), big(agentId)));
   }
@@ -144,7 +132,6 @@ export class VerificationRegistryClient extends VerificationContractClient {
     return plusOne === 0 ? null : plusOne - 1;
   }
   async maxModules(): Promise<number> { return Number(await this.readOne('MAX_MODULES')); }
-  async voidedClaimSlots(epoch: number | bigint): Promise<number> { return Number(await this.readOne('voidedClaimSlots', big(epoch))); }
   /** Every configured slot, in slot order. */
   async moduleSlots(): Promise<Array<ModuleSlot & { slot: number }>> {
     const count = await this.maxModules();

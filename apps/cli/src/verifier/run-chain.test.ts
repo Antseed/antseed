@@ -46,6 +46,7 @@ function fakeSuite(input: { kbf?: ReturnType<typeof event>[]; billing?: ReturnTy
       queryServiceBillingAudits: async () => input.billing ?? [],
       reportRoundAt: async (epoch: bigint) => { roundsAt.push(epoch); return 0n },
       serviceStatus: async () => ({ verdict: BILLING_VERDICT.FAULT, epoch: 9n }),
+      requiredFaultReports: async () => 2,
     },
   } as unknown as VerificationV2Suite
   return { suite, roundsAt }
@@ -68,7 +69,7 @@ test('a 1-of-2 KBF V2 DIFF and a 1-of-2 billing FAULT each wait for this auditor
   assert.equal(kbf!.label, 'KBF V2')
   assert.equal(billing!.label, 'billing')
   assert.equal(await kbf!.requiredDiffReports(), 2)
-  assert.equal(await billing!.requiredDiffReports(), null)
+  assert.equal(await billing!.requiredDiffReports(), 2, 'billing\'s requiredFaultReports, for a FAULT and an observation alike')
   for (const [source, agentId] of [[kbf!, 7n], [billing!, 8n]] as const) {
     const events = await source.queryServiceAudits(null, null, await source.firstBlockAtOrAfter(0), 'latest')
     // A billing FAULT reads as the DIFF the confirmation planner waits on (both 2).
@@ -85,4 +86,19 @@ test('a 1-of-2 KBF V2 DIFF and a 1-of-2 billing FAULT each wait for this auditor
   await billing!.reportRound(8n, serviceHash(MODEL))
   assert.deepEqual(roundsAt, [9n])
   assert.deepEqual(await billing!.serviceStatusByHash(8n, serviceHash(MODEL)), { verdict: 2, epoch: 9n })
+})
+
+test('the bits on a billing CLEAN or UNDETERMINED are observations that wait for a second auditor; a FAULT\'s are not', async () => {
+  const observed = { ...event(A, BILLING_VERDICT.CLEAN, 8n), faultFlags: 1 << 3, required: 1 }
+  const { suite } = fakeSuite({ billing: [observed, { ...event(C, BILLING_VERDICT.FAULT, 9n), faultFlags: 1 }] })
+  const [, billing] = v2ReportSources(suite, 9n)
+  const events = await billing!.queryServiceAudits(null, null, 0, 'latest')
+  assert.deepEqual(events.map((entry) => entry.observedFlags), [1 << 3, 0])
+  const pending = pendingConfirmations({
+    reports: epochReports(events, { observationRequired: await billing!.requiredDiffReports() }), epoch: 9n, now: 10_000,
+    auditor: B, auditors: [A, B, C], auditedModels: [MODEL], blockTimestamps: new Map([[10, 9_000]]),
+  })
+  const clean = pending.find((entry) => entry.agentId === 8n)
+  assert.ok(clean, 'the observation on the CLEAN waits')
+  assert.deepEqual([clean.waiting, clean.observing], [[], 1 << 3])
 })

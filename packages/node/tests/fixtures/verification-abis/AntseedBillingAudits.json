@@ -139,19 +139,14 @@
           "internalType": "uint32"
         },
         {
-          "name": "minorFaultCount",
+          "name": "faultCount",
           "type": "uint32",
           "internalType": "uint32"
         },
         {
-          "name": "severeFaultCount",
-          "type": "uint32",
-          "internalType": "uint32"
-        },
-        {
-          "name": "criticalFaultCount",
-          "type": "uint32",
-          "internalType": "uint32"
+          "name": "penaltyBps",
+          "type": "uint16",
+          "internalType": "uint16"
         }
       ],
       "stateMutability": "view"
@@ -171,48 +166,7 @@
     },
     {
       "type": "function",
-      "name": "categoryConfig",
-      "inputs": [
-        {
-          "name": "category",
-          "type": "uint8",
-          "internalType": "enum AntseedBillingAudits.Severity"
-        }
-      ],
-      "outputs": [
-        {
-          "name": "",
-          "type": "tuple",
-          "internalType": "struct AntseedBillingAudits.CategoryConfig",
-          "components": [
-            {
-              "name": "requiredReports",
-              "type": "uint8",
-              "internalType": "uint8"
-            },
-            {
-              "name": "penaltyBpsPerFaultSq",
-              "type": "uint16",
-              "internalType": "uint16"
-            },
-            {
-              "name": "cutsClaim",
-              "type": "bool",
-              "internalType": "bool"
-            },
-            {
-              "name": "setsFaultFlag",
-              "type": "bool",
-              "internalType": "bool"
-            }
-          ]
-        }
-      ],
-      "stateMutability": "view"
-    },
-    {
-      "type": "function",
-      "name": "checkSeverity",
+      "name": "checkConfig",
       "inputs": [
         {
           "name": "checkBit",
@@ -223,8 +177,20 @@
       "outputs": [
         {
           "name": "",
-          "type": "uint8",
-          "internalType": "enum AntseedBillingAudits.Severity"
+          "type": "tuple",
+          "internalType": "struct AntseedBillingAudits.CheckConfig",
+          "components": [
+            {
+              "name": "enabled",
+              "type": "bool",
+              "internalType": "bool"
+            },
+            {
+              "name": "penaltyBps",
+              "type": "uint16",
+              "internalType": "uint16"
+            }
+          ]
         }
       ],
       "stateMutability": "view"
@@ -242,29 +208,6 @@
           "name": "serviceHashes",
           "type": "bytes32[]",
           "internalType": "bytes32[]"
-        }
-      ],
-      "outputs": [],
-      "stateMutability": "nonpayable"
-    },
-    {
-      "type": "function",
-      "name": "clearEpochFault",
-      "inputs": [
-        {
-          "name": "epoch",
-          "type": "uint256",
-          "internalType": "uint256"
-        },
-        {
-          "name": "agentId",
-          "type": "uint256",
-          "internalType": "uint256"
-        },
-        {
-          "name": "serviceHash",
-          "type": "bytes32",
-          "internalType": "bytes32"
         }
       ],
       "outputs": [],
@@ -403,103 +346,6 @@
           "name": "",
           "type": "uint16",
           "internalType": "uint16"
-        }
-      ],
-      "stateMutability": "view"
-    },
-    {
-      "type": "function",
-      "name": "epochEffect",
-      "inputs": [
-        {
-          "name": "agentId",
-          "type": "uint256",
-          "internalType": "uint256"
-        },
-        {
-          "name": "epoch",
-          "type": "uint256",
-          "internalType": "uint256"
-        }
-      ],
-      "outputs": [
-        {
-          "name": "",
-          "type": "tuple",
-          "internalType": "struct IVerificationModule.Effect",
-          "components": [
-            {
-              "name": "sellerCapBps",
-              "type": "uint16",
-              "internalType": "uint16"
-            },
-            {
-              "name": "buyerCapBps",
-              "type": "uint16",
-              "internalType": "uint16"
-            },
-            {
-              "name": "sellerBonusBps",
-              "type": "uint16",
-              "internalType": "uint16"
-            },
-            {
-              "name": "buyerBonusBps",
-              "type": "uint16",
-              "internalType": "uint16"
-            },
-            {
-              "name": "flags",
-              "type": "uint8",
-              "internalType": "uint8"
-            }
-          ]
-        }
-      ],
-      "stateMutability": "view"
-    },
-    {
-      "type": "function",
-      "name": "epochFault",
-      "inputs": [
-        {
-          "name": "epoch",
-          "type": "uint256",
-          "internalType": "uint256"
-        },
-        {
-          "name": "agentId",
-          "type": "uint256",
-          "internalType": "uint256"
-        }
-      ],
-      "outputs": [
-        {
-          "name": "",
-          "type": "tuple",
-          "internalType": "struct AntseedBillingAudits.EpochFault",
-          "components": [
-            {
-              "name": "minorCount",
-              "type": "uint32",
-              "internalType": "uint32"
-            },
-            {
-              "name": "severeCount",
-              "type": "uint32",
-              "internalType": "uint32"
-            },
-            {
-              "name": "criticalCount",
-              "type": "uint32",
-              "internalType": "uint32"
-            },
-            {
-              "name": "sellerCapBps",
-              "type": "uint16",
-              "internalType": "uint16"
-            }
-          ]
         }
       ],
       "stateMutability": "view"
@@ -881,6 +727,19 @@
     },
     {
       "type": "function",
+      "name": "requiredFaultReports",
+      "inputs": [],
+      "outputs": [
+        {
+          "name": "",
+          "type": "uint8",
+          "internalType": "uint8"
+        }
+      ],
+      "stateMutability": "view"
+    },
+    {
+      "type": "function",
       "name": "requiredRole",
       "inputs": [],
       "outputs": [
@@ -963,9 +822,9 @@
               "internalType": "enum AntseedBillingAudits.BillingVerdict"
             },
             {
-              "name": "severity",
-              "type": "uint8",
-              "internalType": "enum AntseedBillingAudits.Severity"
+              "name": "penaltyBps",
+              "type": "uint16",
+              "internalType": "uint16"
             },
             {
               "name": "faultFlags",
@@ -999,37 +858,27 @@
     },
     {
       "type": "function",
-      "name": "setCategoryConfig",
+      "name": "setCheck",
       "inputs": [
         {
-          "name": "category",
+          "name": "checkBit",
           "type": "uint8",
-          "internalType": "enum AntseedBillingAudits.Severity"
+          "internalType": "uint8"
         },
         {
           "name": "config",
           "type": "tuple",
-          "internalType": "struct AntseedBillingAudits.CategoryConfig",
+          "internalType": "struct AntseedBillingAudits.CheckConfig",
           "components": [
             {
-              "name": "requiredReports",
-              "type": "uint8",
-              "internalType": "uint8"
+              "name": "enabled",
+              "type": "bool",
+              "internalType": "bool"
             },
             {
-              "name": "penaltyBpsPerFaultSq",
+              "name": "penaltyBps",
               "type": "uint16",
               "internalType": "uint16"
-            },
-            {
-              "name": "cutsClaim",
-              "type": "bool",
-              "internalType": "bool"
-            },
-            {
-              "name": "setsFaultFlag",
-              "type": "bool",
-              "internalType": "bool"
             }
           ]
         }
@@ -1039,7 +888,7 @@
     },
     {
       "type": "function",
-      "name": "setCheckSeverities",
+      "name": "setChecks",
       "inputs": [
         {
           "name": "checkBits",
@@ -1047,27 +896,21 @@
           "internalType": "uint8[]"
         },
         {
-          "name": "severities",
-          "type": "uint8[]",
-          "internalType": "enum AntseedBillingAudits.Severity[]"
-        }
-      ],
-      "outputs": [],
-      "stateMutability": "nonpayable"
-    },
-    {
-      "type": "function",
-      "name": "setCheckSeverity",
-      "inputs": [
-        {
-          "name": "checkBit",
-          "type": "uint8",
-          "internalType": "uint8"
-        },
-        {
-          "name": "severity",
-          "type": "uint8",
-          "internalType": "enum AntseedBillingAudits.Severity"
+          "name": "configs",
+          "type": "tuple[]",
+          "internalType": "struct AntseedBillingAudits.CheckConfig[]",
+          "components": [
+            {
+              "name": "enabled",
+              "type": "bool",
+              "internalType": "bool"
+            },
+            {
+              "name": "penaltyBps",
+              "type": "uint16",
+              "internalType": "uint16"
+            }
+          ]
         }
       ],
       "outputs": [],
@@ -1128,6 +971,11 @@
         },
         {
           "name": "requiredUndeterminedReports_",
+          "type": "uint8",
+          "internalType": "uint8"
+        },
+        {
+          "name": "requiredFaultReports_",
           "type": "uint8",
           "internalType": "uint8"
         },
@@ -1435,10 +1283,10 @@
           "internalType": "enum AntseedBillingAudits.BillingVerdict"
         },
         {
-          "name": "severity",
-          "type": "uint8",
+          "name": "penaltyBps",
+          "type": "uint16",
           "indexed": false,
-          "internalType": "enum AntseedBillingAudits.Severity"
+          "internalType": "uint16"
         },
         {
           "name": "faultFlags",
@@ -1457,48 +1305,7 @@
     },
     {
       "type": "event",
-      "name": "CategoryConfigSet",
-      "inputs": [
-        {
-          "name": "category",
-          "type": "uint8",
-          "indexed": true,
-          "internalType": "enum AntseedBillingAudits.Severity"
-        },
-        {
-          "name": "config",
-          "type": "tuple",
-          "indexed": false,
-          "internalType": "struct AntseedBillingAudits.CategoryConfig",
-          "components": [
-            {
-              "name": "requiredReports",
-              "type": "uint8",
-              "internalType": "uint8"
-            },
-            {
-              "name": "penaltyBpsPerFaultSq",
-              "type": "uint16",
-              "internalType": "uint16"
-            },
-            {
-              "name": "cutsClaim",
-              "type": "bool",
-              "internalType": "bool"
-            },
-            {
-              "name": "setsFaultFlag",
-              "type": "bool",
-              "internalType": "bool"
-            }
-          ]
-        }
-      ],
-      "anonymous": false
-    },
-    {
-      "type": "event",
-      "name": "CheckSeveritySet",
+      "name": "CheckConfigSet",
       "inputs": [
         {
           "name": "checkBit",
@@ -1507,10 +1314,22 @@
           "internalType": "uint8"
         },
         {
-          "name": "severity",
-          "type": "uint8",
+          "name": "config",
+          "type": "tuple",
           "indexed": false,
-          "internalType": "enum AntseedBillingAudits.Severity"
+          "internalType": "struct AntseedBillingAudits.CheckConfig",
+          "components": [
+            {
+              "name": "enabled",
+              "type": "bool",
+              "internalType": "bool"
+            },
+            {
+              "name": "penaltyBps",
+              "type": "uint16",
+              "internalType": "uint16"
+            }
+          ]
         },
         {
           "name": "configRound",
@@ -1530,118 +1349,6 @@
           "type": "uint32",
           "indexed": false,
           "internalType": "uint32"
-        }
-      ],
-      "anonymous": false
-    },
-    {
-      "type": "event",
-      "name": "EpochFaultCleared",
-      "inputs": [
-        {
-          "name": "epoch",
-          "type": "uint256",
-          "indexed": true,
-          "internalType": "uint256"
-        },
-        {
-          "name": "agentId",
-          "type": "uint256",
-          "indexed": true,
-          "internalType": "uint256"
-        },
-        {
-          "name": "serviceHash",
-          "type": "bytes32",
-          "indexed": true,
-          "internalType": "bytes32"
-        },
-        {
-          "name": "fault",
-          "type": "tuple",
-          "indexed": false,
-          "internalType": "struct AntseedBillingAudits.EpochFault",
-          "components": [
-            {
-              "name": "minorCount",
-              "type": "uint32",
-              "internalType": "uint32"
-            },
-            {
-              "name": "severeCount",
-              "type": "uint32",
-              "internalType": "uint32"
-            },
-            {
-              "name": "criticalCount",
-              "type": "uint32",
-              "internalType": "uint32"
-            },
-            {
-              "name": "sellerCapBps",
-              "type": "uint16",
-              "internalType": "uint16"
-            }
-          ]
-        }
-      ],
-      "anonymous": false
-    },
-    {
-      "type": "event",
-      "name": "EpochFaultRecorded",
-      "inputs": [
-        {
-          "name": "epoch",
-          "type": "uint256",
-          "indexed": true,
-          "internalType": "uint256"
-        },
-        {
-          "name": "agentId",
-          "type": "uint256",
-          "indexed": true,
-          "internalType": "uint256"
-        },
-        {
-          "name": "serviceHash",
-          "type": "bytes32",
-          "indexed": true,
-          "internalType": "bytes32"
-        },
-        {
-          "name": "severity",
-          "type": "uint8",
-          "indexed": false,
-          "internalType": "enum AntseedBillingAudits.Severity"
-        },
-        {
-          "name": "fault",
-          "type": "tuple",
-          "indexed": false,
-          "internalType": "struct AntseedBillingAudits.EpochFault",
-          "components": [
-            {
-              "name": "minorCount",
-              "type": "uint32",
-              "internalType": "uint32"
-            },
-            {
-              "name": "severeCount",
-              "type": "uint32",
-              "internalType": "uint32"
-            },
-            {
-              "name": "criticalCount",
-              "type": "uint32",
-              "internalType": "uint32"
-            },
-            {
-              "name": "sellerCapBps",
-              "type": "uint16",
-              "internalType": "uint16"
-            }
-          ]
         }
       ],
       "anonymous": false
@@ -1728,6 +1435,12 @@
         },
         {
           "name": "requiredUndeterminedReports",
+          "type": "uint8",
+          "indexed": false,
+          "internalType": "uint8"
+        },
+        {
+          "name": "requiredFaultReports",
           "type": "uint8",
           "indexed": false,
           "internalType": "uint8"
@@ -1843,11 +1556,6 @@
     {
       "type": "error",
       "name": "EpochClosed",
-      "inputs": []
-    },
-    {
-      "type": "error",
-      "name": "EpochFinal",
       "inputs": []
     },
     {

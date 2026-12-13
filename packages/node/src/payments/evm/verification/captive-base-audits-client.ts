@@ -12,17 +12,16 @@ import { VerificationContractClient, big, type VerificationContractClientConfig,
 export const CAPTIVE_BASE_AUDITS_ABI = [
   'function addWitnessChunk(bytes32 subId, address[] buyers, uint256[][] otherAgents)',
   'function clearedVersion(uint256 epoch, uint256 agentId) view returns (uint32 version)',
-  'function audit(uint256 epoch, uint256 agentId, address[] buyers, uint256[][] badAgents) returns ((bool captiveHit, uint8 tier, bool beforeClaimable, uint16 sellerCapBps, uint16 captiveShareBps, uint32 paramsVersion, uint64 auditedEpoch, uint64 validUntilEpoch) record, bool recorded)',
+  'function audit(uint256 epoch, uint256 agentId, address[] buyers, uint256[][] badAgents) returns ((bool captiveHit, uint8 tier, uint16 sellerCapBps, uint16 captiveShareBps, uint32 paramsVersion, uint64 auditedEpoch, uint64 validUntilEpoch) record, bool recorded)',
   'function auditorRegistry() view returns (address)',
   'function currentEpoch() view returns (uint256)',
   'function disqualifiesStandingAt(uint256 agentId, uint256 epoch) view returns (bool)',
   'function emissionsGate() view returns (address)',
-  'function epochEffect(uint256 agentId, uint256 epoch) view returns ((uint16 sellerCapBps, uint16 buyerCapBps, uint16 sellerBonusBps, uint16 buyerBonusBps, uint8 flags))',
-  'function finalizeAudit(bytes32 subId) returns ((bool captiveHit, uint8 tier, bool beforeClaimable, uint16 sellerCapBps, uint16 captiveShareBps, uint32 paramsVersion, uint64 auditedEpoch, uint64 validUntilEpoch) record, bool recorded)',
+  'function finalizeAudit(bytes32 subId) returns ((bool captiveHit, uint8 tier, uint16 sellerCapBps, uint16 captiveShareBps, uint32 paramsVersion, uint64 auditedEpoch, uint64 validUntilEpoch) record, bool recorded)',
   'function hitsInWindow(uint256 endEpoch, uint256 agentId, uint256 window) view returns (uint256 hits)',
   'function isEstablishedSeller(uint256 epoch, uint256 agentId) view returns (bool)',
   'function isInGoodStanding(uint256 epoch, uint256 agentId) view returns (bool)',
-  'function latestPenalty(uint256 agentId) view returns ((bool captiveHit, uint8 tier, bool beforeClaimable, uint16 sellerCapBps, uint16 captiveShareBps, uint32 paramsVersion, uint64 auditedEpoch, uint64 validUntilEpoch))',
+  'function latestPenalty(uint256 agentId) view returns ((bool captiveHit, uint8 tier, uint16 sellerCapBps, uint16 captiveShareBps, uint32 paramsVersion, uint64 auditedEpoch, uint64 validUntilEpoch))',
   'function liveEffect(uint256 agentId) view returns ((uint16 sellerCapBps, uint16 buyerCapBps, uint16 sellerBonusBps, uint16 buyerBonusBps, uint8 flags))',
   'function MAX_BAD_AGENTS() view returns (uint256)',
   'function MAX_CHUNK_BUYERS() view returns (uint256)',
@@ -33,9 +32,8 @@ export const CAPTIVE_BASE_AUDITS_ABI = [
   'function minStandingStake() view returns (uint256)',
   'function params() view returns (uint8 windowEpochs, uint8 validityEpochs, uint8 severeValidityEpochs, uint8 tier1Hits, uint8 tier2Hits, uint8 tier3Hits, uint16 minExternalBps, uint16 minCaptiveShareBps, uint16 tier1CapBps, uint16 tier2CapBps, uint16 tier3CapBps, uint128 minEpochPoints, uint128 maxNonCaptivePoints)',
   'function paramsVersion() view returns (uint32)',
-  'function recordAt(uint256 epoch, uint256 agentId) view returns ((bool captiveHit, uint8 tier, bool beforeClaimable, uint16 sellerCapBps, uint16 captiveShareBps, uint32 paramsVersion, uint64 auditedEpoch, uint64 validUntilEpoch))',
-  'function recordCleared(uint256 epoch, uint256 agentId) view returns (bool cleared)',
-  'function reevaluate(uint256 epoch, uint256 agentId) returns ((bool captiveHit, uint8 tier, bool beforeClaimable, uint16 sellerCapBps, uint16 captiveShareBps, uint32 paramsVersion, uint64 auditedEpoch, uint64 validUntilEpoch) record, bool recorded)',
+  'function recordAt(uint256 epoch, uint256 agentId) view returns ((bool captiveHit, uint8 tier, uint16 sellerCapBps, uint16 captiveShareBps, uint32 paramsVersion, uint64 auditedEpoch, uint64 validUntilEpoch))',
+  'function reevaluate(uint256 epoch, uint256 agentId) returns ((bool captiveHit, uint8 tier, uint16 sellerCapBps, uint16 captiveShareBps, uint32 paramsVersion, uint64 auditedEpoch, uint64 validUntilEpoch) record, bool recorded)',
   'function sellerPools() view returns (address)',
   'function stageAudit(uint256 epoch, uint256 agentId) returns (bytes32 subId)',
   'function standingLookbackEpochs() view returns (uint8)',
@@ -45,9 +43,9 @@ export const CAPTIVE_BASE_AUDITS_ABI = [
   'function submissionNonce() view returns (uint256)',
   'function usageAccounting() view returns (address)',
   'function verificationRegistry() view returns (address)',
-  'event CaptiveAuditFinalized(bytes32 indexed subId, uint256 indexed epoch, uint256 indexed agentId, (bool captiveHit, uint8 tier, bool beforeClaimable, uint16 sellerCapBps, uint16 captiveShareBps, uint32 paramsVersion, uint64 auditedEpoch, uint64 validUntilEpoch) record, uint256 agentEpochPoints, uint256 captiveEpochPoints, uint256 witnessedEpochPoints, bool recorded)',
+  'event CaptiveAuditFinalized(bytes32 indexed subId, uint256 indexed epoch, uint256 indexed agentId, (bool captiveHit, uint8 tier, uint16 sellerCapBps, uint16 captiveShareBps, uint32 paramsVersion, uint64 auditedEpoch, uint64 validUntilEpoch) record, uint256 agentEpochPoints, uint256 captiveEpochPoints, uint256 witnessedEpochPoints, bool recorded)',
   'event ParamsSet((uint8 windowEpochs, uint8 validityEpochs, uint8 severeValidityEpochs, uint8 tier1Hits, uint8 tier2Hits, uint8 tier3Hits, uint16 minExternalBps, uint16 minCaptiveShareBps, uint16 tier1CapBps, uint16 tier2CapBps, uint16 tier3CapBps, uint128 minEpochPoints, uint128 maxNonCaptivePoints) params, uint32 paramsVersion)',
-  'event RecordCleared(uint256 indexed epoch, uint256 indexed agentId, bool historyCleared)',
+  'event RecordCleared(uint256 indexed epoch, uint256 indexed agentId)',
   'event StandingParamsSet(uint256 minStandingStake, uint8 lookbackEpochs, uint8 minActiveEpochs, uint256 minEpochPoints)',
   'event StateAuditStaged(bytes32 indexed subId, uint256 indexed epoch, uint256 indexed agentId, address stager)',
   'event VerificationRegistrySet(address indexed verificationRegistry)',
@@ -96,7 +94,6 @@ export interface CaptiveRecord {
   captiveHit: boolean;
   /** 0 warning only, 1..3 the tier. */
   tier: number;
-  beforeClaimable: boolean;
   sellerCapBps: number;
   captiveShareBps: number;
   paramsVersion: number;
@@ -123,12 +120,11 @@ function record(value: Result | unknown[]): CaptiveRecord {
   return {
     captiveHit: Boolean(r[0]),
     tier: Number(r[1]),
-    beforeClaimable: Boolean(r[2]),
-    sellerCapBps: Number(r[3]),
-    captiveShareBps: Number(r[4]),
-    paramsVersion: Number(r[5]),
-    auditedEpoch: BigInt(r[6] as bigint),
-    validUntilEpoch: BigInt(r[7] as bigint),
+    sellerCapBps: Number(r[2]),
+    captiveShareBps: Number(r[3]),
+    paramsVersion: Number(r[4]),
+    auditedEpoch: BigInt(r[5] as bigint),
+    validUntilEpoch: BigInt(r[6] as bigint),
   };
 }
 
@@ -189,9 +185,6 @@ export class CaptiveBaseAuditsClient extends VerificationContractClient {
   }
   async hitsInWindow(endEpoch: number | bigint, agentId: number | bigint, window: number): Promise<number> {
     return Number(await this.readOne('hitsInWindow', big(endEpoch), big(agentId), window));
-  }
-  async recordCleared(epoch: number | bigint, agentId: number | bigint): Promise<boolean> {
-    return Boolean(await this.readOne('recordCleared', big(epoch), big(agentId)));
   }
   async clearedVersion(epoch: number | bigint, agentId: number | bigint): Promise<number> {
     return Number(await this.readOne('clearedVersion', big(epoch), big(agentId)));

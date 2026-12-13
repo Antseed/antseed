@@ -157,20 +157,9 @@ abstract contract ActivityTestBase is Test {
         g.canDisqualifyStanding = true;
     }
 
-    /// @notice Registers `module` in `slotIdx` with open guardrails, from the start (see `_setModuleFromStart`).
+    /// @notice Registers `module` in `slotIdx` with open guardrails.
     function _registerModule(uint8 slotIdx, address module) internal {
-        _setModuleFromStart(slotIdx, module, _openGuardrails());
-    }
-
-    /// @notice Sets a slot as if before epoch 1, so its claim config covers every epoch a test uses. A
-    ///         slot set now cuts claims only from the next epoch (`test_setModule_claimConfigFromNextEpoch`).
-    function _setModuleFromStart(uint8 slotIdx, address module, AntseedVerificationRegistry.ModuleGuardrails memory g)
-        internal
-    {
-        uint256 epoch = gate.currentEpoch();
-        gate.setCurrentEpoch(0);
-        verificationRegistry.setModule(slotIdx, module, g);
-        gate.setCurrentEpoch(epoch);
+        verificationRegistry.setModule(slotIdx, module, _openGuardrails());
     }
 
     /// @notice Records the boundary of `epoch` through the boundaries contract with headers whose

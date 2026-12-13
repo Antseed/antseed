@@ -56,7 +56,7 @@ contract AntseedTeeAttestationAuditsTest is ActivityTestBase {
         tee = new AntseedTeeAttestationAudits(
             address(registry), address(verificationRegistry), address(identity), address(this)
         );
-        _setModuleFromStart(SLOT, address(tee), _teeGuardrails());
+        verificationRegistry.setModule(SLOT, address(tee), _teeGuardrails());
         roleTee = registry.ROLE_TEE_ATTESTATION();
         _moreAuditors(4);
         vm.prank(sellerOwner);
@@ -697,7 +697,7 @@ contract AntseedTeeAttestationAuditsTest is ActivityTestBase {
         );
         AntseedVerificationRegistry.ModuleGuardrails memory g = _teeGuardrails();
         g.enabled = false;
-        _setModuleFromStart(SHADOW_SLOT, address(shadow), g);
+        verificationRegistry.setModule(SHADOW_SLOT, address(shadow), g);
 
         _attestOn(shadow, auditors[0], FULL, IMAGE, EVIDENCE);
         _attestOn(shadow, auditors[1], FULL, IMAGE, EVIDENCE);
@@ -744,7 +744,7 @@ contract AntseedTeeAttestationAuditsTest is ActivityTestBase {
         AntseedTeeAttestationAudits module = new AntseedTeeAttestationAudits(
             address(registry), address(verificationRegistry), identityRegistry, address(this)
         );
-        _setModuleFromStart(SHADOW_SLOT, address(module), _teeGuardrails());
+        verificationRegistry.setModule(SHADOW_SLOT, address(module), _teeGuardrails());
         _attestOn(module, auditors[0], FULL, IMAGE, EVIDENCE);
         _attestOn(module, auditors[1], FULL, IMAGE, EVIDENCE);
         uint32 stipend = verificationRegistry.MIN_MODULE_CALL_GAS();
@@ -941,13 +941,8 @@ contract AntseedTeeAttestationAuditsTest is ActivityTestBase {
         tee.setVerificationRegistry(address(next));
     }
 
-    function test_neverCutsClaimsOrStanding() public {
+    function test_neverCostsStanding() public {
         _confirm(FULL);
-        IVerificationModule.Effect memory e = tee.epochEffect(agentId, EPOCH);
-        assertEq(e.sellerCapBps, BPS);
-        assertEq(e.buyerCapBps, BPS);
-        assertEq(e.sellerBonusBps, 0);
-        assertEq(e.buyerBonusBps, 0);
         assertFalse(tee.disqualifiesStandingAt(agentId, EPOCH + 1));
     }
 

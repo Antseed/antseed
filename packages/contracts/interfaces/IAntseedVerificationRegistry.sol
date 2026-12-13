@@ -1,17 +1,18 @@
 // SPDX-License-Identifier: MIT
 pragma solidity ^0.8.24;
 
-import { IAntseedEpochClaimGate } from "./IAntseedEpochClaimGate.sol";
-
 /// @notice What verification modules and the verification points policy read from and write to
-///         `AntseedVerificationRegistry`: the epoch clock, the claim gate, the active mark,
+///         `AntseedVerificationRegistry`: the epoch clock, the audit window, the active mark,
 ///         standing disqualification and each agent's combined multipliers.
-interface IAntseedVerificationRegistry is IAntseedEpochClaimGate {
+interface IAntseedVerificationRegistry {
     function emissionsGate() external view returns (address);
     function currentEpoch() external view returns (uint256);
     function epochStartTime(uint256 epoch) external view returns (uint256);
     /// @notice How long into epoch `e + 1` audits of `e` may still land; 0 audits `e` only during `e`.
     function graceSeconds() external view returns (uint32);
+    /// @notice True once `epoch`'s audit window has closed: no module records anything about it
+    ///         from then on, so its verdicts are final. Never turns false again.
+    function claimableAt(uint256 epoch) external view returns (bool);
     /// @notice Whether audits of `auditedEpoch` may land now: during that epoch, or within
     ///         `graceSeconds` of the next one while it is not final.
     function isAuditWindowOpen(uint256 auditedEpoch) external view returns (bool);

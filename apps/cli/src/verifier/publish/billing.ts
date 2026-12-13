@@ -1,7 +1,7 @@
 import { getAddress, type AbstractSigner } from 'ethers'
 import { canonicalHashBytes32 } from '@antseed/fingerprints'
 import {
-  AUDITOR_ROLE, BILLING_CHECK, BILLING_CHECK_BITS, BILLING_MAX_RESULTS, BILLING_SEVERITY, BILLING_VERDICT, billingFlag, modelHash,
+  AUDITOR_ROLE, BILLING_CHECK, BILLING_CHECK_BITS, BILLING_MAX_RESULTS, BILLING_VERDICT, billingCheckLabel, billingCheckMode, billingFlag, modelHash,
   type BillingServiceResult, type VerificationV2Suite,
 } from '@antseed/node/payments'
 import { KBF_VERIFY_OPTIONS, modelAuditEvidencePath, resultTimeKey, type ModelAuditEvidenceV1, type PreparedModelAudit } from '../model-audit.js'
@@ -126,8 +126,8 @@ export async function prepareBilling(input: {
   const epoch = audit.expectedEpoch
   if (!await suite.registry.isAuditWindowOpen(epoch)) return none(`the billing audit window of epoch ${epoch} is closed`)
   if (!await suite.auditorRegistry.canActAt(self, epoch, AUDITOR_ROLE.BILLING)) return none(`${self} has no billing role in epoch ${epoch}`)
-  const [payout, severities] = await Promise.all([suite.auditorRegistry.payoutOfAt(self, epoch), suite.billing.checkSeverities()])
-  const excessiveSeverity = severities[BILLING_CHECK.EXCESSIVE_PRICE] ?? BILLING_SEVERITY.DISABLED
+  const [payout, checks] = await Promise.all([suite.auditorRegistry.payoutOfAt(self, epoch), suite.billing.checkConfigs()])
+  const excessiveMode = billingCheckMode(checks[BILLING_CHECK.EXCESSIVE_PRICE])
   // One row per audited seller, plus each excessive-price flag on a seller the audit skipped (priced above the cap).
   const rows = audit.evidence.results.map((row) => ({ row, agentId: BigInt(row.agentId), serviceHash: row.serviceHash }))
   const excessive = new Map((audit.evidence.excessivePrice ?? []).map((record) => [keyOf(record.agentId, record.serviceHash), record]))
@@ -139,7 +139,7 @@ export async function prepareBilling(input: {
   const reasons: Record<string, string> = {}
   const kept: Array<{ agentId: bigint; serviceHash: string; verdict: number; flags: number; candidate: SameCheckCandidate | null; priceOnly: ReturnType<typeof projectBilling> | null }> = []
   /**
-   * `observationOnly`: the row is an UNDETERMINED with nothing behind it but OBSERVE bits (no billing test ran). One
+   * `observationOnly`: the row is an UNDETERMINED with nothing behind it but observe-only bits (no billing test ran). One
    * report replaces a live CLEAN and two a live FAULT on chain, so such a row never goes out over either decisive
    * verdict: a seller must not be able to clear its fault by being skipped, nor lose its CLEAN to an observation.
    */
@@ -168,14 +168,14 @@ export async function prepareBilling(input: {
     const readings = audit.readings?.[keyOf(agentId, serviceHash)]
     if (!readings) { dropped.push({ agentId, serviceHash, reason: 'no readings for this result' }); continue }
     const record = excessive.get(keyOf(agentId, serviceHash)) ?? null
-    const projection = projectBilling({ readings: readings.readings, billing: readings.billing, excessive: record, severities })
+    const projection = projectBilling({ readings: readings.readings, billing: readings.billing, excessive: record, checks })
     const billingReadings = readings.readings.filter((reading) => reading.subject === 'billing' && reading.inactive === undefined)
     const testsRan = billingReadings.some((reading) => reading.outcome !== 'not-run')
     // The excessive-price bit is judged on public data (a signed offer, settlement events, a reference price), not on
     // fresh material of this auditor's: a FAULT that only bit 4 makes skips the same-check, and one the same-check
     // drops still goes out with bit 4 alone when that bit is a fault by itself.
     const priceFault = (projection.fault & excessiveBit) !== 0
-      ? projectBilling({ excessive: record, severities })
+      ? projectBilling({ excessive: record, checks })
       : null
     const testFault = (projection.fault & ~excessiveBit) !== 0
     const candidate = projection.verdict === null || (projection.verdict === BILLING_VERDICT.FAULT && !testFault) ? null : sameCheckCandidate(
@@ -188,17 +188,17 @@ export async function prepareBilling(input: {
   for (const record of unaudited) {
     const agentId = BigInt(record.agentId)
     // Nothing is sent for a seller the audit never asked, except an excessive-price flag the contract counts: a FAULT
-    // when bit 4 is above OBSERVE, else an observation (never over a live CLEAN or FAULT). A pass, or a disabled bit 4, sends
+    // when bit 4 has a penalty, else an observation (never over a live CLEAN or FAULT). A pass, or a disabled bit 4, sends
     // nothing: an UNDETERMINED on it would replace the seller's live verdict without any billing test behind it.
     if (record.outcome !== 'flag') {
       dropped.push({ agentId, serviceHash: record.serviceHash, reason: `not audited, and its excessive-price check is ${record.outcome}: nothing is sent` })
       continue
     }
-    if (excessiveSeverity === BILLING_SEVERITY.DISABLED) {
+    if (excessiveMode === 'disabled') {
       dropped.push({ agentId, serviceHash: record.serviceHash, reason: 'not audited, and the excessive-price check is disabled on chain' })
       continue
     }
-    const projection = projectBilling({ excessive: record, severities })
+    const projection = projectBilling({ excessive: record, checks })
     await consider(agentId, record.serviceHash, projection, null, { observationOnly: true, priceOnly: null })
   }
   if (input.sameCheck) {
@@ -295,8 +295,8 @@ export async function recheckBilling(suite: VerificationV2Suite, self: string, a
   return null
 }
 
-/** One line per bit of the contract's severities, for `verifier status`. */
-export async function describeSeverities(suite: VerificationV2Suite): Promise<string[]> {
-  const severities = await suite.billing.checkSeverities()
-  return BILLING_CHECK_BITS.map((bit) => `${describeBits(1 << bit)}: ${severities[bit]}`)
+/** One line per check bit of the contract: `disabled`, `observe` or its penalty, for `verifier v2-status`. */
+export async function describeChecks(suite: VerificationV2Suite): Promise<string[]> {
+  const checks = await suite.billing.checkConfigs()
+  return BILLING_CHECK_BITS.map((bit) => `${describeBits(1 << bit)}: ${billingCheckLabel(checks[bit])}`)
 }

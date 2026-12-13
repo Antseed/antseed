@@ -814,8 +814,8 @@ per audit are set by the KBF owner (one by default, optionally per model).
 
 With the V2 verification contracts (deployment `M005`) configured for the chain,
 `verifier run`, `verifier assignment` and `verifier submit` use them: the rotation
-is the epoch's roster of KBF and billing auditors, a KBF V2 `DIFF` and a billing
-`FAULT` each wait for a second auditor's confirmation, and `verifier rewards`
+is the epoch's roster of KBF and billing auditors, a KBF V2 `DIFF`, a billing
+`FAULT` and an observe-only billing flag each wait for a second auditor's confirmation, and `verifier rewards`
 shows and claims V2 credits (`--settle` also pays a claimable epoch's unpaid
 remainder on your turn; `--legacy` reads the earlier KBF audits contract). The
 turn-based duties run with `verifier duties` (and first in each `verifier watch`
@@ -826,7 +826,7 @@ seller's TEE now and publishes the level its claims support for the seller's
 agent (an inconclusive check publishes nothing; the record goes under
 `<evidenceDir>/tee`); `--agent <id> --result <file>` publishes one from a result
 file, and `verifier v2-status` shows your roles, the epoch, its audit window and
-the billing check severities. The excessive-price check reads the last finished
+each billing check: disabled, observe-only or its penalty. The excessive-price check reads the last finished
 epoch's settled volume once and caches it under `<evidenceDir>/chain-cache`;
 `verifier.predecessorLookbackBlocks` bounds how far before the epoch it looks for
 each channel's previous settlement (14 days by default).

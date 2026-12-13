@@ -353,14 +353,12 @@ contract AntseedKbfAuditsV2Test is ActivityTestBase {
         kbf.setModelCreditsPerAudit(bytes32(0), 1);
     }
 
-    function test_credits_unstakedAgentGetsVerdictButNoCreditAndNoClaimCut() public {
+    function test_credits_unstakedAgentGetsVerdictButNoCredit() public {
         vm.prank(sellerOwner);
         uint256 dummy = identity.register();
         _submit(auditorA, MODEL_A, _one(dummy, SERVICE_A, DIFF));
         _submit(auditorB, MODEL_A, _one(dummy, SERVICE_A, DIFF));
         assertEq(uint8(kbf.liveModelVerdict(dummy, SERVICE_A)), uint8(DIFF), "the live verdict still lands");
-        assertEq(kbf.epochDiff(EPOCH, dummy).count, 0);
-        assertEq(verificationRegistry.agentClaimBps(dummy, EPOCH), BPS);
         assertEq(_credits(auditorA), 0);
         assertEq(_credits(auditorB), 0);
     }
@@ -393,7 +391,6 @@ contract AntseedKbfAuditsV2Test is ActivityTestBase {
         _report(auditorB, DIFF);
         assertEq(uint8(_verdict()), uint8(DIFF));
         assertEq(verificationRegistry.agentActiveMask(agentId), uint16(1) << KBF_SLOT);
-        assertEq(kbf.epochDiff(EPOCH, agentId).count, 1);
     }
 
     // ── params ───────────────────────────────────────────────────────
@@ -550,46 +547,6 @@ contract AntseedKbfAuditsV2Test is ActivityTestBase {
         assertEq(kbf.maxBonusBps(), 5_000);
         assertEq(kbf.penaltyBpsPerDiffSq(), 400);
         assertEq(kbf.buyerPenaltyShareBps(), 10_000);
-    }
-
-    // ── epoch claim cut ──────────────────────────────────────────────
-
-    function test_f6_diffCutsTheEpochClaimOncePerService() public {
-        _report(auditorA, DIFF);
-        _report(auditorB, DIFF);
-        _report(auditorC, DIFF);
-        AntseedKbfAuditsV2.EpochDiff memory d = kbf.epochDiff(EPOCH, agentId);
-        assertEq(d.count, 1, "deduped per service");
-        assertEq(d.sellerCapBps, BPS - 400);
-        assertEq(kbf.epochEffect(agentId, EPOCH).sellerCapBps, BPS - 400);
-        assertEq(kbf.epochEffect(agentId, EPOCH - 1).sellerCapBps, BPS, "other epochs untouched");
-        assertEq(verificationRegistry.agentClaimBps(agentId, EPOCH), BPS - 400);
-    }
-
-    function test_f6_claimCutFrozenAfterParamChange() public {
-        _report(auditorA, DIFF);
-        _report(auditorB, DIFF);
-        kbf.setEffectParams(200, 5_000, 10_000, 0);
-        assertEq(kbf.epochEffect(agentId, EPOCH).sellerCapBps, BPS - 400, "fixed when recorded");
-        assertEq(_effect().sellerCapBps, 0, "the live effect follows the new parameters");
-    }
-
-    function test_f6_clearEpochDiffOnlyBeforeClaimable() public {
-        _report(auditorA, DIFF);
-        _report(auditorB, DIFF);
-        kbf.clearEpochDiff(EPOCH, agentId, SERVICE_A);
-        assertEq(kbf.epochDiff(EPOCH, agentId).count, 0);
-        assertEq(kbf.epochEffect(agentId, EPOCH).sellerCapBps, BPS);
-        vm.expectRevert(AntseedVerificationModuleBase.InvalidValue.selector);
-        kbf.clearEpochDiff(EPOCH, agentId, SERVICE_A);
-
-        _submit(auditorA, MODEL_A, _one(agentId, SERVICE_B, DIFF));
-        _submit(auditorB, MODEL_A, _one(agentId, SERVICE_B, DIFF));
-        _enterEpoch(EPOCH + 2, 0);
-        assertTrue(verificationRegistry.claimableAt(EPOCH));
-        vm.expectRevert(AntseedKbfAuditsV2.EpochFinal.selector);
-        kbf.clearEpochDiff(EPOCH, agentId, SERVICE_B);
-        assertEq(kbf.epochEffect(agentId, EPOCH).sellerCapBps, BPS - 400);
     }
 
     function test_neverDisqualifiesStanding() public {

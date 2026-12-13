@@ -56,7 +56,7 @@ import { renderNetwork } from './generate-contract-chain-config.mjs';
 import { keccak256, toUtf8Bytes } from 'ethers';
 import {
   activationRecords as m005ActivationRecords, DEPLOYMENTS as M005_DEPLOYMENTS, expectedConstructorArguments as m005ConstructorArguments,
-  migration as m005, parseSeverity as parseM005Severity, parseShares as parseM005Shares, RELEASE as M005_RELEASE, resolveBlockhashStore,
+  migration as m005, parseShares as parseM005Shares, RELEASE as M005_RELEASE, resolveBlockhashStore,
   V2_MINTER_ID, wired as m005Wired,
 } from './deployments/m005.mjs';
 import { activationRecords, DEPLOYMENTS, migration as m003, parseBonusBps, rejectAuditorList, RELEASE as M003_RELEASE, verificationOwner } from './deployments/m003.mjs';
@@ -2673,7 +2673,7 @@ function m005Checkpoint(overrides = {}) {
     registry: ADDRESS.registry, identityRegistry: ADDRESS.channels, sellerPools: ADDRESS.sellerRewardsPool,
     usageAccounting: ADDRESS.usageAccounting, pointsPolicyRegistry: ADDRESS.pointsPolicyRegistry, emissionsGate: M003.gate,
     owner: ADDRESS.ants, deploymentNonce: 40, ...M005_ADDRESSES,
-    blockhashStore: M005_STORE, allowNoBlockhashStore: false, excessivePriceSeverity: 'OBSERVE', ...overrides,
+    blockhashStore: M005_STORE, allowNoBlockhashStore: false, ...overrides,
   };
   const constructorArguments = m005ConstructorArguments(config);
   const contracts = Object.fromEntries(M005_DEPLOYMENTS.map(([key, field], index) => [key, {
@@ -2701,14 +2701,6 @@ test('M005 registers one deploy phase, rehearses after M001 and uses its own min
   assert.deepEqual(rehearsal.migrations.map((entry) => entry.id), ['M001', 'M005']);
   assert.equal(V2_MINTER_ID, keccak256(toUtf8Bytes('antseed.emissions.verification.v2')));
   assert.throws(() => m005.validateBaseline({ contracts: {} }), /M005 missing registry/);
-});
-
-test('M005 takes OBSERVE or CRITICAL for the excessive-price check, OBSERVE by default', () => {
-  assert.equal(parseM005Severity(undefined), 'OBSERVE');
-  assert.equal(parseM005Severity(''), 'OBSERVE');
-  assert.equal(parseM005Severity('CRITICAL'), 'CRITICAL');
-  assert.throws(() => parseM005Severity('SEVERE'), /OBSERVE or CRITICAL/);
-  assert.throws(() => parseM005Severity('observe'), /OBSERVE or CRITICAL/);
 });
 
 test('M005 never leaves Base mainnet without a block hash store by default', () => {
@@ -2757,8 +2749,8 @@ test('M005 activation records the nine contracts and renders them into chain con
   assert.ok(m005.recordErrors({ ...record, contracts: {} }).length);
 });
 
-test('M005 binds the deploy environment to the original nonce, store and severity', () => {
-  const checkpoint = m005Checkpoint({ excessivePriceSeverity: 'CRITICAL' });
+test('M005 binds the deploy environment to the original nonce, store and shares', () => {
+  const checkpoint = m005Checkpoint();
   const context = { forkTest: true, receiptDirectory: '/tmp/m005-test-receipts', canonical: { chainId: 8453 } };
   const observation = { state: 'ready', deployment: { checkpoint } };
   const environment = m005.environment(context, observation, { verificationOwner: checkpoint.owner }, {
@@ -2768,7 +2760,7 @@ test('M005 binds the deploy environment to the original nonce, store and severit
   assert.equal(environment.ANTSEED_REGISTRY, checkpoint.registry);
   assert.equal(environment.EPOCH_BOUNDARIES_BLOCKHASH_STORE, M005_STORE);
   assert.equal(environment.EPOCH_BOUNDARIES_ALLOW_NO_BLOCKHASH_STORE, 'false');
-  assert.equal(environment.BILLING_EXCESSIVE_PRICE_SEVERITY, 'CRITICAL');
+  assert.equal(environment.BILLING_EXCESSIVE_PRICE_SEVERITY, undefined, 'the billing checks keep their contract defaults');
   assert.deepEqual([environment.KBF_V2_SHARE_BPS, environment.BILLING_SHARE_BPS], ['5000', '5000'], 'a checkpoint without shares has the defaults');
   const shared = m005.environment(context, { state: 'ready', deployment: { checkpoint: { ...checkpoint, kbfShareBps: 7000, billingShareBps: 3000 } } },
     { verificationOwner: checkpoint.owner }, { KBF_V2_SHARE_BPS: '100' });
@@ -2782,7 +2774,7 @@ test('M005 binds the deploy environment to the original nonce, store and severit
     M005_DEPLOYMENTS.map(([key]) => `current.contracts.${key}`));
 });
 
-test('M005 refuses a changed severity, store or baseline before sending transactions', async (t) => {
+test('M005 refuses a changed store, owner, shares or baseline before sending transactions', async (t) => {
   const directory = await mkdtemp(path.join(tmpdir(), 'antseed-m005-'));
   t.after(() => rm(directory, { recursive: true, force: true }));
   const canonical = { chainId: 8453, contracts: {
@@ -2795,7 +2787,7 @@ test('M005 refuses a changed severity, store or baseline before sending transact
     checkpointFile: path.join(directory, 'checkpoint.json'), receiptDirectory: path.join(directory, 'receipts'), forkTest: true,
   };
   await writeJsonAtomic(context.checkpointFile, m005Checkpoint());
-  for (const name of ['BILLING_EXCESSIVE_PRICE_SEVERITY', 'EPOCH_BOUNDARIES_BLOCKHASH_STORE', 'VERIFICATION_OWNER', 'KBF_V2_SHARE_BPS', 'BILLING_SHARE_BPS']) {
+  for (const name of ['EPOCH_BOUNDARIES_BLOCKHASH_STORE', 'VERIFICATION_OWNER', 'KBF_V2_SHARE_BPS', 'BILLING_SHARE_BPS']) {
     const original = process.env[name];
     delete process.env[name];
     t.after(() => {
@@ -2815,9 +2807,6 @@ test('M005 refuses a changed severity, store or baseline before sending transact
     }
     assert.fail(`unexpected call ${args}`);
   });
-  process.env.BILLING_EXCESSIVE_PRICE_SEVERITY = 'CRITICAL';
-  await assert.rejects(m005.observe(context), /severity differs from the original deployment/);
-  delete process.env.BILLING_EXCESSIVE_PRICE_SEVERITY;
   process.env.EPOCH_BOUNDARIES_BLOCKHASH_STORE = ADDRESS.ants;
   await assert.rejects(m005.observe(context), /block hash store differs/);
   delete process.env.EPOCH_BOUNDARIES_BLOCKHASH_STORE;
@@ -2852,8 +2841,6 @@ test('M005 is active only once both audit shares are set: a broadcast stopped be
     }
     if (signature.startsWith('auditConfig')) return '(true, true, 1, 100, 18446744073709551615)';
     if (signature.startsWith('auditShareBps')) return String(args[0] === checkpoint.kbfAuditsV2Address ? shares[0] : shares[1]);
-    if (signature.startsWith('checkSeverity')) return '1';
-    if (signature.startsWith('configRound')) return '0';
     assert.fail(`unexpected read ${address} ${signature}`);
   };
   assert.equal(m005Wired('http://127.0.0.1:0', checkpoint, state([5000, 5000])), true);

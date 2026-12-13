@@ -106,7 +106,6 @@ contract AntseedCaptiveBaseAuditsTest is StateAuditTestBase {
         AntseedCaptiveBaseAudits.CaptiveRecord memory record = _confirmHit(AUDITED);
         assertTrue(record.captiveHit);
         assertEq(record.tier, 1);
-        assertTrue(record.beforeClaimable);
         assertEq(record.sellerCapBps, 5_000);
         assertEq(record.captiveShareBps, BPS);
         assertEq(record.validUntilEpoch, AUDITED + 2);
@@ -115,7 +114,6 @@ contract AntseedCaptiveBaseAuditsTest is StateAuditTestBase {
         assertEq(e.buyerCapBps, 5_000, "buyers always share the seller's cap");
         assertEq(e.flags, 3, "fault and no standing");
         assertEq(verificationRegistry.agentActiveMask(AGENT), uint16(1) << SLOT);
-        assertEq(verificationRegistry.agentClaimBps(AGENT, AUDITED), 5_000);
 
         _enterEpoch(NOW_EPOCH + 1, 0);
         assertEq(_effect().sellerCapBps, BPS, "tier 1 expires after validityEpochs");
@@ -139,7 +137,6 @@ contract AntseedCaptiveBaseAuditsTest is StateAuditTestBase {
         IVerificationModule.Effect memory e = _effect();
         assertEq(e.sellerCapBps, 0);
         assertEq(e.buyerCapBps, 0);
-        assertEq(verificationRegistry.agentClaimBps(AGENT, AUDITED), 0);
         assertEq(audits.hitsInWindow(AUDITED, AGENT, 4), 3);
 
         // Still zeroed and disqualified 50 epochs after AUDITED; expires cleanly at AUDITED + 51.
@@ -468,12 +465,11 @@ contract AntseedCaptiveBaseAuditsTest is StateAuditTestBase {
         assertEq(_effect().sellerCapBps, 0);
     }
 
-    // ── reevaluate, F6 claim finality, clearRecord & standing ────────
+    // ── reevaluate, finality, clearRecord & standing ─────────────────
 
-    function test_reevaluateUpgradesOutOfOrderHitsBeforeClaimable() public {
+    function test_reevaluateUpgradesOutOfOrderHitsBeforeFinal() public {
         _confirmHit(AUDITED);
         assertEq(audits.recordAt(AUDITED, AGENT).tier, 1);
-        assertEq(verificationRegistry.agentClaimBps(AGENT, AUDITED), 5_000);
 
         _confirmHit(AUDITED - 1);
         vm.prank(anyone);
@@ -481,7 +477,6 @@ contract AntseedCaptiveBaseAuditsTest is StateAuditTestBase {
         assertTrue(recorded);
         assertEq(upgraded.tier, 2);
         assertEq(upgraded.sellerCapBps, 2_500);
-        assertEq(verificationRegistry.agentClaimBps(AGENT, AUDITED), 2_500);
         assertEq(_effect().sellerCapBps, 2_500);
 
         _confirmHit(AUDITED - 2);
@@ -491,43 +486,39 @@ contract AntseedCaptiveBaseAuditsTest is StateAuditTestBase {
         assertEq(upgraded.tier, 3);
         assertEq(upgraded.sellerCapBps, 0);
         assertEq(upgraded.validUntilEpoch, AUDITED + 51);
-        assertEq(verificationRegistry.agentClaimBps(AGENT, AUDITED), 0);
         assertEq(_effect().sellerCapBps, 0);
 
         audits.clearRecord(AUDITED - 2, AGENT);
         vm.prank(anyone);
         (, recorded) = audits.reevaluate(AUDITED, AGENT);
         assertFalse(recorded, "a weaker evaluation never replaces");
-        assertEq(verificationRegistry.agentClaimBps(AGENT, AUDITED), 0);
+        assertEq(audits.recordAt(AUDITED, AGENT).tier, 3);
     }
 
-    function test_f6_penaltyOfAClaimableEpochNeverCutsItsClaim() public {
+    function test_expiredPenaltyOfAFinalEpochMarksNothing() public {
         _confirmHit(AUDITED - 2);
         AntseedCaptiveBaseAudits.CaptiveRecord memory record = _confirmHit(AUDITED - 1);
         assertTrue(verificationRegistry.claimableAt(AUDITED - 1));
         assertEq(record.tier, 2);
-        assertFalse(record.beforeClaimable);
-        assertEq(audits.epochEffect(AGENT, AUDITED - 1).sellerCapBps, BPS);
-        assertEq(verificationRegistry.agentClaimBps(AGENT, AUDITED - 1), BPS);
         assertEq(verificationRegistry.agentActiveMask(AGENT), 0, "expired historical penalty does not mark active");
     }
 
-    function test_f6_finalRecordNeverReplaced() public {
+    function test_finalRecordNeverReplaced() public {
         _confirmHit(AUDITED - 1);
         _confirmHit(AUDITED);
         _enterEpoch(NOW_EPOCH + 1, 0);
         _confirmHit(AUDITED - 2);
 
         (, bool recorded) = audits.reevaluate(AUDITED, AGENT);
-        assertFalse(recorded, "the epoch is claimable");
+        assertFalse(recorded, "the epoch is final");
 
-        // Even after a params bump, re-auditing a claimable epoch never replaces its record.
+        // Even after a params bump, re-auditing a final epoch never replaces its record.
         audits.setParams(_defaultParams());
         _confirmHit(AUDITED);
-        assertEq(audits.epochEffect(AGENT, AUDITED).sellerCapBps, 2_500);
+        assertEq(audits.recordAt(AUDITED, AGENT).sellerCapBps, 2_500);
     }
 
-    function test_clearRecordRespectsFinality() public {
+    function test_clearRecordDeletesAndBlocksResubmission() public {
         _confirmHit(AUDITED - 1);
         _confirmHit(AUDITED);
         assertEq(audits.recordAt(AUDITED, AGENT).tier, 2);
@@ -538,11 +529,10 @@ contract AntseedCaptiveBaseAuditsTest is StateAuditTestBase {
 
         audits.clearRecord(AUDITED, AGENT);
         assertEq(_effect().sellerCapBps, BPS);
-        assertEq(verificationRegistry.agentClaimBps(AGENT, AUDITED), BPS);
         assertFalse(audits.recordAt(AUDITED, AGENT).captiveHit);
         assertEq(audits.clearedVersion(AUDITED, AGENT), audits.paramsVersion());
 
-        // Pre-finality clear blocks both immediate re-submission and pre-staged finalization.
+        // A clear blocks both immediate re-submission and pre-staged finalization.
         vm.prank(anyone);
         vm.expectRevert(AntseedCaptiveBaseAudits.RecordWasCleared.selector);
         audits.audit(AUDITED, AGENT, _one(buyer), _noOthers(1));
@@ -550,7 +540,7 @@ contract AntseedCaptiveBaseAuditsTest is StateAuditTestBase {
         vm.expectRevert(AntseedCaptiveBaseAudits.RecordWasCleared.selector);
         audits.finalizeAudit(stagedBeforeClear);
 
-        // Clear after claimability keeps claim cut, drops live effect, hit and standing.
+        // A clear after finality works the same: record, live effect, hit and standing go.
         uint256 agentFinal = 11;
         accounting.setAgentEpochPoints(AUDITED - 1, agentFinal, DEFAULT_EPOCH_POINTS);
         address bPrev = _captiveBuyer(AUDITED - 1, agentFinal, DEFAULT_EPOCH_POINTS);
@@ -563,10 +553,10 @@ contract AntseedCaptiveBaseAuditsTest is StateAuditTestBase {
         assertTrue(audits.disqualifiesStandingAt(agentFinal, NOW_EPOCH));
 
         _enterEpoch(NOW_EPOCH + 1, 0);
+        assertTrue(verificationRegistry.claimableAt(AUDITED));
         audits.clearRecord(AUDITED, agentFinal);
-        assertTrue(audits.recordCleared(AUDITED, agentFinal));
-        assertEq(audits.recordAt(AUDITED, agentFinal).tier, 2, "kept for the claim cut");
-        assertEq(verificationRegistry.agentClaimBps(agentFinal, AUDITED), 2_500);
+        assertFalse(audits.recordAt(AUDITED, agentFinal).captiveHit);
+        assertEq(audits.clearedVersion(AUDITED, agentFinal), audits.paramsVersion());
         assertEq(audits.latestPenalty(agentFinal).tier, 0);
         assertFalse(audits.disqualifiesStandingAt(agentFinal, NOW_EPOCH));
         assertEq(audits.hitsInWindow(AUDITED, agentFinal, 4), 1);
@@ -601,25 +591,23 @@ contract AntseedCaptiveBaseAuditsTest is StateAuditTestBase {
         assertEq(_effect().sellerCapBps, BPS);
     }
 
-    function test_paramsBumpCannotSelfWeakenPreClaimableCut() public {
+    /// @dev A record under older parameters no longer counts, so a re-audit of a not yet final epoch
+    ///      under the new parameters replaces it, whatever its tier.
+    function test_paramsBumpReauditsUnderTheNewRules() public {
         _confirmHit(AUDITED - 2);
         _confirmHit(AUDITED - 1);
         AntseedCaptiveBaseAudits.CaptiveRecord memory r = _confirmHit(AUDITED);
         assertEq(r.tier, 3);
-        assertTrue(r.beforeClaimable);
-        assertEq(verificationRegistry.agentClaimBps(AGENT, AUDITED), 0);
 
-        // Owner bumps paramsVersion while AUDITED is still pre-claimable.
         audits.setStandingParams(25_000e18, 4, 3, 100e6);
+        assertEq(_effect().sellerCapBps, BPS, "the old-version record stops counting");
 
-        // Self-auditing AUDITED under the new paramsVersion yields only tier 1 (50%), which must not
-        // weaken the pre-claimable 0% cut.
         address buyer = _captiveBuyer(AUDITED, AGENT, DEFAULT_EPOCH_POINTS);
         vm.prank(anyone);
         (, bool recorded) = audits.audit(AUDITED, AGENT, _one(buyer), _noOthers(1));
-        assertFalse(recorded, "weaker new-version record must not replace pre-claimable cut");
-        assertEq(audits.recordAt(AUDITED, AGENT).sellerCapBps, 0);
-        assertEq(verificationRegistry.agentClaimBps(AGENT, AUDITED), 0);
+        assertTrue(recorded);
+        assertEq(audits.recordAt(AUDITED, AGENT).tier, 1, "one hit under the new rules");
+        assertEq(_effect().sellerCapBps, 5_000);
     }
 
     function test_weakerCapNeverOverwritesStrongerActiveLivePenalty() public {
@@ -652,7 +640,7 @@ contract AntseedCaptiveBaseAuditsTest is StateAuditTestBase {
     function test_clearRecordOnEmptyClaimableEpochDoesNotPoisonFutureAudit() public {
         assertTrue(verificationRegistry.claimableAt(AUDITED - 1));
         audits.clearRecord(AUDITED - 1, AGENT);
-        assertFalse(audits.recordCleared(AUDITED - 1, AGENT), "no record to clear");
+        assertEq(audits.clearedVersion(AUDITED - 1, AGENT), 0, "no record to clear");
         _confirmHit(AUDITED - 1);
         assertEq(audits.hitsInWindow(AUDITED - 1, AGENT, 4), 1);
     }
@@ -697,8 +685,7 @@ contract AntseedCaptiveBaseAuditsTest is StateAuditTestBase {
 
         assertEq(_effect().sellerCapBps, BPS, "a penalty under older rules stops counting");
         assertFalse(audits.disqualifiesStandingAt(AGENT, NOW_EPOCH));
-        assertEq(audits.epochEffect(AGENT, AUDITED).sellerCapBps, 2_500, "the claim cut stays as recorded");
-        assertEq(audits.epochEffect(AGENT, AUDITED).buyerCapBps, 2_500, "the buyer cap stays fixed with seller cap");
+        assertEq(audits.recordAt(AUDITED, AGENT).sellerCapBps, 2_500, "the record stays as recorded");
     }
 
     /// @dev Good standing (`AntseedStateAuditBase`): enough active stake, enough active epochs in the

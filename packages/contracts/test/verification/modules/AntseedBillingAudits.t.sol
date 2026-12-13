@@ -36,12 +36,6 @@ contract AntseedBillingAuditsTest is ActivityTestBase {
     AntseedBillingAudits.BillingVerdict private constant UNDETERMINED =
     AntseedBillingAudits.BillingVerdict.UNDETERMINED;
 
-    AntseedBillingAudits.Severity private constant DISABLED = AntseedBillingAudits.Severity.DISABLED;
-    AntseedBillingAudits.Severity private constant OBSERVE = AntseedBillingAudits.Severity.OBSERVE;
-    AntseedBillingAudits.Severity private constant MINOR = AntseedBillingAudits.Severity.MINOR;
-    AntseedBillingAudits.Severity private constant SEVERE = AntseedBillingAudits.Severity.SEVERE;
-    AntseedBillingAudits.Severity private constant CRITICAL = AntseedBillingAudits.Severity.CRITICAL;
-
     MockERC8004Registry private identity;
     MockVerificationSellerPools private billPools;
     AntseedBillingAudits private billing;
@@ -69,7 +63,7 @@ contract AntseedBillingAuditsTest is ActivityTestBase {
             address(identity),
             address(this)
         );
-        _setModuleFromStart(SLOT, address(billing), _guardrails());
+        verificationRegistry.setModule(SLOT, address(billing), _guardrails());
         rewards.setAudit(address(billing), true, IAntseedVerificationRewards.AuditMode.PRO_RATA);
         rewards.setAuditShareBps(address(billing), 4_000);
         rewards.setRewardsStartEpoch(address(billing), 0);
@@ -147,6 +141,14 @@ contract AntseedBillingAuditsTest is ActivityTestBase {
         return rewards.recipientCredits(address(billing), EPOCH, recipient);
     }
 
+    function _check(bool enabled, uint16 penaltyBps) private pure returns (AntseedBillingAudits.CheckConfig memory) {
+        return AntseedBillingAudits.CheckConfig(enabled, penaltyBps);
+    }
+
+    function _penalty(uint8 checkBit) private view returns (uint16) {
+        return billing.checkConfig(checkBit).penaltyBps;
+    }
+
     // ── wiring & params ──────────────────────────────────────────────
 
     function test_constructorChecksAndDefaults() public {
@@ -174,100 +176,101 @@ contract AntseedBillingAuditsTest is ActivityTestBase {
         assertEq(billing.requiredRole(), roleBilling);
         assertEq(billing.requiredCleanReports(), 1);
         assertEq(billing.requiredUndeterminedReports(), 1);
+        assertEq(billing.requiredFaultReports(), 2);
         assertEq(billing.faultReplacementReports(), 2);
         assertEq(billing.validityEpochs(), 2);
+        assertEq(billing.configRound(), 0);
         assertEq(billing.enabledChecks(), INPUT | OUTPUT | IMPOSSIBLE | CLAIM_OVERCHARGE | EXCESSIVE_PRICE);
         assertEq(billing.observeChecks(), CLAIM_OVERCHARGE);
-        assertEq(uint8(billing.checkSeverity(BillingCodes.CHECK_INPUT_OVERBILL)), uint8(MINOR));
-        assertEq(uint8(billing.checkSeverity(BillingCodes.CHECK_OUTPUT_OVERBILL)), uint8(SEVERE));
-        assertEq(uint8(billing.checkSeverity(BillingCodes.CHECK_IMPOSSIBLE_CACHE)), uint8(SEVERE));
-        assertEq(uint8(billing.checkSeverity(BillingCodes.CHECK_CLAIM_OVERCHARGE)), uint8(OBSERVE));
-        assertEq(uint8(billing.checkSeverity(BillingCodes.CHECK_EXCESSIVE_PRICE)), uint8(CRITICAL));
-        assertEq(uint8(billing.checkSeverity(5)), uint8(DISABLED));
-
-        AntseedBillingAudits.CategoryConfig memory obs = billing.categoryConfig(OBSERVE);
-        assertEq(obs.requiredReports, 1);
-        assertEq(obs.penaltyBpsPerFaultSq, 0);
-        assertFalse(obs.cutsClaim);
-        assertFalse(obs.setsFaultFlag);
-
-        AntseedBillingAudits.CategoryConfig memory minorCfg = billing.categoryConfig(MINOR);
-        assertEq(minorCfg.requiredReports, 2);
-        assertEq(minorCfg.penaltyBpsPerFaultSq, 1_000);
-        assertTrue(minorCfg.cutsClaim);
-        assertTrue(minorCfg.setsFaultFlag);
-
-        AntseedBillingAudits.CategoryConfig memory severeCfg = billing.categoryConfig(SEVERE);
-        assertEq(severeCfg.requiredReports, 2);
-        assertEq(severeCfg.penaltyBpsPerFaultSq, 5_000);
-        assertTrue(severeCfg.cutsClaim);
-        assertTrue(severeCfg.setsFaultFlag);
-
-        AntseedBillingAudits.CategoryConfig memory critCfg = billing.categoryConfig(CRITICAL);
-        assertEq(critCfg.requiredReports, 2);
-        assertEq(critCfg.penaltyBpsPerFaultSq, 10_000);
-        assertTrue(critCfg.cutsClaim);
-        assertTrue(critCfg.setsFaultFlag);
+        assertEq(_penalty(BillingCodes.CHECK_INPUT_OVERBILL), 1_000);
+        assertEq(_penalty(BillingCodes.CHECK_OUTPUT_OVERBILL), 5_000);
+        assertEq(_penalty(BillingCodes.CHECK_IMPOSSIBLE_CACHE), 5_000);
+        assertEq(_penalty(BillingCodes.CHECK_CLAIM_OVERCHARGE), 0);
+        assertEq(_penalty(BillingCodes.CHECK_EXCESSIVE_PRICE), 5_000);
+        assertTrue(billing.checkConfig(BillingCodes.CHECK_CLAIM_OVERCHARGE).enabled);
+        AntseedBillingAudits.CheckConfig memory unused = billing.checkConfig(5);
+        assertFalse(unused.enabled);
+        assertEq(unused.penaltyBps, 0);
     }
 
     function test_adminParamsValidation() public {
         vm.expectRevert(AntseedVerificationModuleBase.InvalidValue.selector);
-        billing.setReportParams(0, 1, 2, 2);
+        billing.setReportParams(0, 1, 2, 2, 2);
         vm.expectRevert(AntseedVerificationModuleBase.InvalidValue.selector);
-        billing.setReportParams(1, 6, 2, 2);
+        billing.setReportParams(1, 6, 2, 2, 2);
         vm.expectRevert(AntseedVerificationModuleBase.InvalidValue.selector);
-        billing.setReportParams(1, 1, 2, 1);
+        billing.setReportParams(1, 1, 0, 2, 2);
         vm.expectRevert(AntseedVerificationModuleBase.InvalidValue.selector);
-        billing.setReportParams(1, 1, 2, 5);
+        billing.setReportParams(1, 1, 6, 2, 2);
+        vm.expectRevert(AntseedVerificationModuleBase.InvalidValue.selector);
+        billing.setReportParams(1, 1, 2, 2, 1);
+        vm.expectRevert(AntseedVerificationModuleBase.InvalidValue.selector);
+        billing.setReportParams(1, 1, 2, 2, 5);
         vm.prank(address(0xBAD));
         vm.expectRevert();
-        billing.setReportParams(1, 1, 2, 2);
-        billing.setReportParams(2, 1, 3, 4);
+        billing.setReportParams(1, 1, 2, 2, 2);
+        vm.expectEmit(false, false, false, true, address(billing));
+        emit AntseedBillingAudits.ReportParamsSet(2, 1, 3, 4, 4);
+        billing.setReportParams(2, 1, 3, 4, 4);
         assertEq(billing.requiredCleanReports(), 2);
-        assertEq(billing.faultReplacementReports(), 3);
+        assertEq(billing.requiredFaultReports(), 3);
+        assertEq(billing.faultReplacementReports(), 4);
         assertEq(billing.validityEpochs(), 4);
 
-        // Category validation
+        // Check validation
         vm.expectRevert(AntseedVerificationModuleBase.InvalidValue.selector);
-        billing.setCategoryConfig(DISABLED, AntseedBillingAudits.CategoryConfig(1, 0, false, false));
+        billing.setCheck(16, _check(true, 1_000));
         vm.expectRevert(AntseedVerificationModuleBase.InvalidValue.selector);
-        billing.setCategoryConfig(OBSERVE, AntseedBillingAudits.CategoryConfig(1, 100, false, false));
+        billing.setCheck(5, _check(true, 10_001));
         vm.expectRevert(AntseedVerificationModuleBase.InvalidValue.selector);
-        billing.setCategoryConfig(OBSERVE, AntseedBillingAudits.CategoryConfig(1, 0, true, false));
+        billing.setCheck(5, _check(false, 1_000));
         vm.expectRevert(AntseedVerificationModuleBase.InvalidValue.selector);
-        billing.setCategoryConfig(OBSERVE, AntseedBillingAudits.CategoryConfig(1, 0, false, true));
-        vm.expectRevert(AntseedVerificationModuleBase.InvalidValue.selector);
-        billing.setCategoryConfig(MINOR, AntseedBillingAudits.CategoryConfig(0, 1_000, true, true));
-        vm.expectRevert(AntseedVerificationModuleBase.InvalidValue.selector);
-        billing.setCategoryConfig(SEVERE, AntseedBillingAudits.CategoryConfig(2, 10_001, true, true));
-        vm.expectRevert(AntseedVerificationModuleBase.InvalidValue.selector);
-        billing.setCategoryConfig(CRITICAL, AntseedBillingAudits.CategoryConfig(6, 10_000, true, true));
+        billing.checkConfig(16);
+        vm.prank(address(0xBAD));
+        vm.expectRevert();
+        billing.setCheck(5, _check(true, 0));
 
-        // Check severity validation
-        vm.expectRevert(AntseedVerificationModuleBase.InvalidValue.selector);
-        billing.setCheckSeverity(16, MINOR);
-        vm.expectRevert(AntseedVerificationModuleBase.InvalidValue.selector);
-        billing.checkSeverity(16);
         uint64 beforeRound = billing.configRound();
-        billing.setCheckSeverity(BillingCodes.CHECK_INPUT_OVERBILL, MINOR);
+        billing.setCheck(BillingCodes.CHECK_INPUT_OVERBILL, _check(true, 1_000));
         assertEq(billing.configRound(), beforeRound, "no-op does not bump configRound");
-        billing.setCheckSeverity(5, OBSERVE);
-        assertEq(billing.configRound(), beforeRound + 1);
-        assertEq(uint8(billing.checkSeverity(5)), uint8(OBSERVE));
-        assertTrue(billing.enabledChecks() & (uint16(1) << 5) != 0);
-        assertTrue(billing.observeChecks() & (uint16(1) << 5) != 0);
 
-        // Batch severity update bumps configRound once.
+        vm.expectEmit(true, false, false, true, address(billing));
+        emit AntseedBillingAudits.CheckConfigSet(5, _check(true, 0), beforeRound + 1);
+        billing.setCheck(5, _check(true, 0));
+        assertEq(billing.configRound(), beforeRound + 1);
+        assertTrue(billing.enabledChecks() & (uint16(1) << 5) != 0);
+        assertTrue(billing.observeChecks() & (uint16(1) << 5) != 0, "penalty 0 is observe-only");
+
+        billing.setCheck(5, _check(true, 2_500));
+        assertEq(billing.configRound(), beforeRound + 2, "a penalty change alone restarts the votes");
+        assertEq(_penalty(5), 2_500);
+        assertTrue(billing.observeChecks() & (uint16(1) << 5) == 0);
+
+        billing.setCheck(5, _check(false, 0));
+        assertEq(billing.configRound(), beforeRound + 3);
+        assertTrue(billing.enabledChecks() & (uint16(1) << 5) == 0);
+        assertTrue(billing.observeChecks() & (uint16(1) << 5) == 0);
+
+        // Batch update bumps configRound once; an unchanged batch bumps nothing.
         uint8[] memory bits = new uint8[](2);
-        AntseedBillingAudits.Severity[] memory sevs = new AntseedBillingAudits.Severity[](2);
+        AntseedBillingAudits.CheckConfig[] memory configs = new AntseedBillingAudits.CheckConfig[](2);
         bits[0] = 6;
         bits[1] = 7;
-        sevs[0] = MINOR;
-        sevs[1] = CRITICAL;
-        billing.setCheckSeverities(bits, sevs);
-        assertEq(billing.configRound(), beforeRound + 2);
-        assertEq(uint8(billing.checkSeverity(6)), uint8(MINOR));
-        assertEq(uint8(billing.checkSeverity(7)), uint8(CRITICAL));
+        configs[0] = _check(true, 1_000);
+        configs[1] = _check(true, 8_000);
+        billing.setChecks(bits, configs);
+        assertEq(billing.configRound(), beforeRound + 4);
+        assertEq(_penalty(6), 1_000);
+        assertEq(_penalty(7), 8_000);
+        billing.setChecks(bits, configs);
+        assertEq(billing.configRound(), beforeRound + 4);
+        vm.expectRevert(AntseedVerificationModuleBase.InvalidValue.selector);
+        billing.setChecks(new uint8[](0), new AntseedBillingAudits.CheckConfig[](0));
+        vm.expectRevert(AntseedVerificationModuleBase.InvalidValue.selector);
+        billing.setChecks(bits, new AntseedBillingAudits.CheckConfig[](1));
+        configs[1] = _check(false, 1);
+        vm.expectRevert(AntseedVerificationModuleBase.InvalidValue.selector);
+        billing.setChecks(bits, configs);
 
         // Credit params
         vm.expectRevert(AntseedVerificationModuleBase.InvalidValue.selector);
@@ -276,6 +279,13 @@ contract AntseedBillingAuditsTest is ActivityTestBase {
         billing.setMaxCreditsPerModelPerEpoch(0);
         vm.expectRevert(AntseedVerificationModuleBase.InvalidValue.selector);
         billing.setModelCreditsPerAudit(bytes32(0), 2);
+    }
+
+    function test_disabledCheckCannotBeSubmitted() public {
+        billing.setCheck(BillingCodes.CHECK_INPUT_OVERBILL, _check(false, 0));
+        vm.prank(auditorA);
+        vm.expectRevert(AntseedBillingAudits.InvalidResults.selector);
+        billing.submitBillingAudit(EPOCH, MODEL_A, EVIDENCE, EVIDENCE_URI, _list(_res(agentId, SERVICE_A, FAULT, INPUT)));
     }
 
     // ── admission & validation ───────────────────────────────────────
@@ -393,88 +403,82 @@ contract AntseedBillingAuditsTest is ActivityTestBase {
         assertEq(uint8(billing.liveBillingVerdict(agentId, SERVICE_A)), uint8(CLEAN));
     }
 
-    // ── verdicts, dynamic categories & CRITICAL excessive pricing ────
+    // ── verdicts, per-check penalties & observe-only checks ──────────
 
     function test_clean_oneReportRecordsAndMarksNothing() public {
         _clean(auditorA, SERVICE_A);
         AntseedBillingAudits.BillingServiceStatus memory s = _status(SERVICE_A);
         assertEq(uint8(s.verdict), uint8(CLEAN));
-        assertEq(uint8(s.severity), uint8(DISABLED));
+        assertEq(s.penaltyBps, 0);
         assertEq(s.modelHash, MODEL_A);
         assertEq(s.epoch, EPOCH);
         assertEq(s.validUntilEpoch, EPOCH + 2);
         assertTrue(billing.isBillingClean(agentId));
-        (uint32 clean, uint32 minor, uint32 severe, uint32 critical) = billing.agentBillingStatus(agentId);
+        (uint32 clean, uint32 faults, uint16 penalty) = billing.agentBillingStatus(agentId);
         assertEq(clean, 1);
-        assertEq(minor + severe + critical, 0);
+        assertEq(faults, 0);
+        assertEq(penalty, 0);
         assertEq(verificationRegistry.agentActiveMask(agentId), 0, "clean agent costs settlements nothing");
         assertEq(billing.liveEffect(agentId).sellerCapBps, BPS);
         assertFalse(billing.disqualifiesStandingAt(agentId, EPOCH + 1));
     }
 
-    function test_excessivePrice_criticalZeroesIncentivesAndNeedsTwoReports() public {
-        // Single auditor alone does not trigger CRITICAL.
+    function test_excessivePrice_halvesRewardsAndNeedsTwoReports() public {
+        // A single auditor alone confirms nothing.
         _fault(auditorA, SERVICE_A, EXCESSIVE_PRICE);
         assertEq(uint8(billing.liveBillingVerdict(agentId, SERVICE_A)), uint8(NONE));
         assertEq(billing.liveEffect(agentId).sellerCapBps, BPS);
-        assertEq(verificationRegistry.agentClaimBps(agentId, EPOCH), BPS);
 
-        // Second distinct auditor confirms FAULT_EXCESSIVE_PRICE -> 0% live + 0% claim + FLAG_FAULT.
+        // A second distinct auditor confirms FAULT_EXCESSIVE_PRICE -> 50% live cut + FLAG_FAULT.
         _fault(auditorB, SERVICE_A, EXCESSIVE_PRICE);
         AntseedBillingAudits.BillingServiceStatus memory s = _status(SERVICE_A);
         assertEq(uint8(s.verdict), uint8(FAULT));
-        assertEq(uint8(s.severity), uint8(CRITICAL));
+        assertEq(s.penaltyBps, 5_000);
         assertEq(s.faultFlags, EXCESSIVE_PRICE);
         assertFalse(billing.isBillingClean(agentId));
         assertEq(verificationRegistry.agentActiveMask(agentId), uint16(1) << SLOT);
 
         IVerificationModule.Effect memory live = billing.liveEffect(agentId);
-        assertEq(live.sellerCapBps, 0);
-        assertEq(live.buyerCapBps, 0);
+        assertEq(live.sellerCapBps, 5_000);
+        assertEq(live.buyerCapBps, 5_000);
         assertEq(live.flags & VerificationEffects.FLAG_FAULT, VerificationEffects.FLAG_FAULT);
 
-        IVerificationModule.Effect memory ep = billing.epochEffect(agentId, EPOCH);
-        assertEq(ep.sellerCapBps, 0);
-        assertEq(ep.buyerCapBps, 0);
-        assertEq(verificationRegistry.agentClaimBps(agentId, EPOCH), 0);
-        assertEq(billing.epochFault(EPOCH, agentId).criticalCount, 1);
         assertFalse(billing.disqualifiesStandingAt(agentId, EPOCH + 1));
 
-        // 1 CLEAN does not clear a live CRITICAL fault; 2 CLEANs restore 100% live (claim stays 0%).
+        // 1 CLEAN does not clear a live fault; 2 CLEANs restore 100% live.
         _clean(auditorC, SERVICE_A);
-        assertEq(billing.liveEffect(agentId).sellerCapBps, 0);
+        assertEq(billing.liveEffect(agentId).sellerCapBps, 5_000);
         _clean(auditorD, SERVICE_A);
         assertEq(uint8(billing.liveBillingVerdict(agentId, SERVICE_A)), uint8(CLEAN));
         assertEq(billing.liveEffect(agentId).sellerCapBps, BPS);
         assertEq(billing.liveEffect(agentId).buyerCapBps, BPS);
         assertEq(billing.liveEffect(agentId).flags, 0);
         assertTrue(billing.isBillingClean(agentId));
-        assertEq(verificationRegistry.agentClaimBps(agentId, EPOCH), 0, "epoch claim cut stays frozen");
     }
 
-    function test_excessivePrice_shadowObserveAndRestoreCritical() public {
-        // Dial CHECK_EXCESSIVE_PRICE down to OBSERVE (shadow mode).
-        billing.setCheckSeverity(BillingCodes.CHECK_EXCESSIVE_PRICE, OBSERVE);
+    function test_excessivePrice_observeOnlyThenPenalized() public {
+        billing.setCheck(BillingCodes.CHECK_EXCESSIVE_PRICE, _check(true, 0));
+        _submit(auditorA, _res(agentId, SERVICE_A, CLEAN, EXCESSIVE_PRICE));
+        assertEq(uint8(billing.liveBillingVerdict(agentId, SERVICE_A)), uint8(CLEAN), "CLEAN needs one report");
+        assertEq(_status(SERVICE_A).observedFlags, 0, "an observation needs a confirmation");
+
         vm.expectEmit(true, true, true, true, address(billing));
         emit AntseedBillingAudits.BillingCheckObserved(EPOCH, agentId, SERVICE_A, MODEL_A, EXCESSIVE_PRICE);
-        _submit(auditorA, _res(agentId, SERVICE_A, CLEAN, EXCESSIVE_PRICE));
+        _submit(auditorB, _res(agentId, SERVICE_A, CLEAN, EXCESSIVE_PRICE));
         assertEq(_status(SERVICE_A).observedFlags, EXCESSIVE_PRICE);
-        assertEq(uint8(billing.liveBillingVerdict(agentId, SERVICE_A)), uint8(CLEAN));
         assertEq(billing.liveEffect(agentId).sellerCapBps, BPS);
-        assertEq(verificationRegistry.agentClaimBps(agentId, EPOCH), BPS);
         assertEq(verificationRegistry.agentActiveMask(agentId), 0);
 
-        // Switching back to CRITICAL bumps configRound and requires 2 fresh reports -> 0% cut.
-        billing.setCheckSeverity(BillingCodes.CHECK_EXCESSIVE_PRICE, CRITICAL);
+        // A penalty again bumps configRound: 2 fresh reports are needed.
+        billing.setCheck(BillingCodes.CHECK_EXCESSIVE_PRICE, _check(true, 5_000));
         _fault(auditorA, SERVICE_A, EXCESSIVE_PRICE);
-        assertEq(billing.liveEffect(agentId).sellerCapBps, BPS, "prior OBSERVE vote does not count");
+        assertEq(billing.liveEffect(agentId).sellerCapBps, BPS, "votes from the earlier config do not count");
         _fault(auditorB, SERVICE_A, EXCESSIVE_PRICE);
-        assertEq(billing.liveEffect(agentId).sellerCapBps, 0);
-        assertEq(billing.liveEffect(agentId).buyerCapBps, 0);
-        assertEq(verificationRegistry.agentClaimBps(agentId, EPOCH), 0);
+        assertEq(billing.liveEffect(agentId).sellerCapBps, 5_000);
+        assertEq(billing.liveEffect(agentId).buyerCapBps, 5_000);
     }
 
-    function test_faultQuorum_sameCheckAndIntrospection() public {
+    function test_perCheckAgreement_differentChecksConfirmNothing() public {
         uint256 round0 = billing.reportRound(agentId, SERVICE_A);
         bytes32 key = billing.reportKey(EPOCH, agentId, SERVICE_A, MODEL_A, round0);
 
@@ -491,78 +495,125 @@ contract AntseedBillingAuditsTest is ActivityTestBase {
         _fault(auditorC, SERVICE_A, INPUT | OUTPUT);
         AntseedBillingAudits.BillingServiceStatus memory s = _status(SERVICE_A);
         assertEq(uint8(s.verdict), uint8(FAULT));
-        assertEq(uint8(s.severity), uint8(SEVERE), "highest confirmed severity wins");
+        assertEq(s.penaltyBps, 5_000, "highest confirmed check penalty, not the sum");
         assertEq(s.faultFlags, INPUT | OUTPUT);
         assertEq(verificationRegistry.agentActiveMask(agentId), uint16(1) << SLOT);
         IVerificationModule.Effect memory e = billing.liveEffect(agentId);
-        assertEq(e.sellerCapBps, 5_000, "1 SEVERE fault = 50% cut");
+        assertEq(e.sellerCapBps, 5_000);
         assertEq(e.buyerCapBps, 5_000);
         assertEq(e.flags & VerificationEffects.FLAG_FAULT, VerificationEffects.FLAG_FAULT);
-        assertEq(verificationRegistry.agentClaimBps(agentId, EPOCH), 5_000);
     }
 
-    function test_faultQuorum_mixedCategoryQuorumsAndEscalationThroughCritical() public {
-        // Require 3 auditors for SEVERE while MINOR and CRITICAL stay at 2.
-        billing.setCategoryConfig(SEVERE, AntseedBillingAudits.CategoryConfig(3, 5_000, true, true));
+    function test_partialAgreement_confirmsOnlyTheSharedCheckThenEscalates() public {
+        billing.setCheck(7, _check(true, 8_000));
+        uint16 harsh = uint16(1) << 7;
 
         _fault(auditorA, SERVICE_A, INPUT | OUTPUT);
-        _fault(auditorB, SERVICE_A, INPUT | OUTPUT);
+        _fault(auditorB, SERVICE_A, INPUT);
         AntseedBillingAudits.BillingServiceStatus memory s = _status(SERVICE_A);
-        assertEq(uint8(s.verdict), uint8(FAULT));
-        assertEq(uint8(s.severity), uint8(MINOR), "only INPUT reached its 2-auditor quorum");
-        assertEq(s.faultFlags, INPUT);
+        assertEq(s.faultFlags, INPUT, "only INPUT has two auditors");
+        assertEq(s.penaltyBps, 1_000);
         assertEq(billing.liveEffect(agentId).sellerCapBps, 9_000);
 
-        // Escalate MINOR -> SEVERE once 3 auditors back OUTPUT.
+        // The confirmation started a new round: two fresh OUTPUT votes escalate to its higher penalty.
         _fault(auditorA, SERVICE_A, OUTPUT);
-        _fault(auditorB, SERVICE_A, OUTPUT);
-        assertEq(uint8(_status(SERVICE_A).severity), uint8(MINOR), "2 of 3 on SEVERE not enough");
+        assertEq(_status(SERVICE_A).penaltyBps, 1_000, "the earlier round's OUTPUT vote no longer counts");
         _fault(auditorC, SERVICE_A, OUTPUT);
         s = _status(SERVICE_A);
-        assertEq(uint8(s.severity), uint8(SEVERE));
         assertEq(s.faultFlags, INPUT | OUTPUT, "flags merge within the epoch");
+        assertEq(s.penaltyBps, 5_000);
         assertEq(billing.liveEffect(agentId).sellerCapBps, 5_000);
 
-        // Escalate SEVERE -> CRITICAL once 2 auditors back EXCESSIVE_PRICE.
-        _fault(auditorA, SERVICE_A, EXCESSIVE_PRICE);
-        _fault(auditorB, SERVICE_A, EXCESSIVE_PRICE);
+        // A check with an equal penalty adds its flag but never adds to the service's penalty.
+        _fault(auditorA, SERVICE_A, IMPOSSIBLE);
+        _fault(auditorB, SERVICE_A, IMPOSSIBLE);
         s = _status(SERVICE_A);
-        assertEq(uint8(s.severity), uint8(CRITICAL));
-        assertEq(s.faultFlags, INPUT | OUTPUT | EXCESSIVE_PRICE);
-        assertEq(billing.liveEffect(agentId).sellerCapBps, 0);
+        assertEq(s.faultFlags, INPUT | OUTPUT | IMPOSSIBLE);
+        assertEq(s.penaltyBps, 5_000);
 
-        (, uint32 minor, uint32 severe, uint32 critical) = billing.agentBillingStatus(agentId);
-        assertEq(minor, 0);
-        assertEq(severe, 0);
-        assertEq(critical, 1, "one service counted once under CRITICAL");
+        _fault(auditorA, SERVICE_A, harsh);
+        _fault(auditorB, SERVICE_A, harsh);
+        s = _status(SERVICE_A);
+        assertEq(s.penaltyBps, 8_000);
+        assertEq(billing.liveEffect(agentId).sellerCapBps, 2_000);
 
-        AntseedBillingAudits.EpochFault memory ef = billing.epochFault(EPOCH, agentId);
-        assertEq(ef.minorCount, 0);
-        assertEq(ef.severeCount, 0);
-        assertEq(ef.criticalCount, 1);
-        assertEq(ef.sellerCapBps, 0);
+        (, uint32 faults, uint16 penalty) = billing.agentBillingStatus(agentId);
+        assertEq(faults, 1, "one service counted once");
+        assertEq(penalty, 8_000);
     }
 
-    function test_observeCategory_shadowRolloutAndPromotion() public {
-        vm.expectEmit(true, true, true, true, address(billing));
-        emit AntseedBillingAudits.BillingCheckObserved(EPOCH, agentId, SERVICE_A, MODEL_A, CLAIM_OVERCHARGE);
-        _submit(auditorA, _res(agentId, SERVICE_A, CLEAN, CLAIM_OVERCHARGE));
+    function test_linearPenalty_sumsFaultedServicesAndCapsAt100Percent() public {
+        // Three input overbills cost 3 x 10% = 30%.
+        _fault(auditorA, SERVICE_A, INPUT);
+        _fault(auditorB, SERVICE_A, INPUT);
+        _fault(auditorA, SERVICE_B, INPUT);
+        _fault(auditorB, SERVICE_B, INPUT);
+        _fault(auditorA, SERVICE_C, INPUT);
+        _fault(auditorB, SERVICE_C, INPUT);
+        assertEq(billing.liveEffect(agentId).sellerCapBps, 7_000);
+        (, uint32 faults, uint16 penalty) = billing.agentBillingStatus(agentId);
+        assertEq(faults, 3);
+        assertEq(penalty, 3_000);
 
+        // Input (10%) + impossible cache (50%) on two services = 60%.
+        _fault(auditorA, SERVICE_B, IMPOSSIBLE);
+        _fault(auditorB, SERVICE_B, IMPOSSIBLE);
+        assertEq(billing.liveEffect(agentId).sellerCapBps, 3_000, "10% + 50% + 10%");
+
+        // Output on the third service: 10% + 50% + 50% = 110%, capped at 100%.
+        _fault(auditorA, SERVICE_C, OUTPUT);
+        _fault(auditorB, SERVICE_C, OUTPUT);
+        assertEq(billing.liveEffect(agentId).sellerCapBps, 0, "saturates at 0");
+        assertEq(billing.liveEffect(agentId).buyerCapBps, 0);
+        (, faults, penalty) = billing.agentBillingStatus(agentId);
+        assertEq(faults, 3);
+        assertEq(penalty, BPS);
+    }
+
+    function test_penaltyFrozenAtConfirmation() public {
+        _fault(auditorA, SERVICE_A, INPUT);
+        _fault(auditorB, SERVICE_A, INPUT);
+        assertEq(_status(SERVICE_A).penaltyBps, 1_000);
+
+        // Raising the check's penalty never touches the recorded fault.
+        billing.setCheck(BillingCodes.CHECK_INPUT_OVERBILL, _check(true, 6_000));
+        assertEq(_status(SERVICE_A).penaltyBps, 1_000);
+        assertEq(billing.liveEffect(agentId).sellerCapBps, 9_000);
+
+        // A fault confirmed under the new config carries the new penalty.
+        _fault(auditorA, SERVICE_B, INPUT);
+        _fault(auditorB, SERVICE_B, INPUT);
+        assertEq(_status(SERVICE_B).penaltyBps, 6_000);
+        assertEq(billing.liveEffect(agentId).sellerCapBps, 3_000, "10% frozen + 60%");
+
+        // Lowering it, or turning the check observe-only, never lowers recorded faults either.
+        billing.setCheck(BillingCodes.CHECK_INPUT_OVERBILL, _check(true, 0));
+        assertEq(billing.liveEffect(agentId).sellerCapBps, 3_000);
+    }
+
+    function test_observeOnly_needsConfirmationAndNeverPenalizes() public {
+        _submit(auditorA, _res(agentId, SERVICE_A, CLEAN, CLAIM_OVERCHARGE));
         AntseedBillingAudits.BillingServiceStatus memory s = _status(SERVICE_A);
         assertEq(uint8(s.verdict), uint8(CLEAN));
+        assertEq(s.observedFlags, 0, "one report confirms the CLEAN, not the observation");
+
+        vm.expectEmit(true, true, true, true, address(billing));
+        emit AntseedBillingAudits.BillingCheckObserved(EPOCH, agentId, SERVICE_A, MODEL_A, CLAIM_OVERCHARGE);
+        _submit(auditorB, _res(agentId, SERVICE_A, CLEAN, CLAIM_OVERCHARGE));
+        s = _status(SERVICE_A);
         assertEq(s.observedFlags, CLAIM_OVERCHARGE);
         assertTrue(billing.isBillingClean(agentId));
-        assertEq(verificationRegistry.agentActiveMask(agentId), 0, "OBSERVE never marks active");
+        assertEq(verificationRegistry.agentActiveMask(agentId), 0, "observe-only never marks active");
         assertEq(billing.liveEffect(agentId).sellerCapBps, BPS);
-        assertEq(verificationRegistry.agentClaimBps(agentId, EPOCH), BPS);
 
-        // FAULT with OBSERVE-only flag never overwrites CLEAN or slashes.
-        _submit(auditorB, _res(agentId, SERVICE_A, FAULT, CLAIM_OVERCHARGE));
+        // A FAULT with an observe-only flag never overwrites CLEAN or cuts anything.
+        _submit(auditorC, _res(agentId, SERVICE_A, FAULT, CLAIM_OVERCHARGE));
+        _submit(auditorD, _res(agentId, SERVICE_A, FAULT, CLAIM_OVERCHARGE));
         assertEq(uint8(billing.liveBillingVerdict(agentId, SERVICE_A)), uint8(CLEAN));
         assertEq(billing.liveEffect(agentId).sellerCapBps, BPS);
 
-        // Promoting CLAIM_OVERCHARGE from OBSERVE -> SEVERE bumps configRound.
-        billing.setCheckSeverity(BillingCodes.CHECK_CLAIM_OVERCHARGE, SEVERE);
+        // Giving CLAIM_OVERCHARGE a penalty bumps configRound; it is no longer allowed on a CLEAN.
+        billing.setCheck(BillingCodes.CHECK_CLAIM_OVERCHARGE, _check(true, 2_000));
         vm.prank(auditorA);
         vm.expectRevert(AntseedBillingAudits.InvalidResults.selector);
         billing.submitBillingAudit(
@@ -570,11 +621,11 @@ contract AntseedBillingAuditsTest is ActivityTestBase {
         );
 
         _fault(auditorA, SERVICE_A, CLAIM_OVERCHARGE);
-        assertEq(uint8(billing.liveBillingVerdict(agentId, SERVICE_A)), uint8(CLEAN), "needs 2 fresh SEVERE votes");
+        assertEq(uint8(billing.liveBillingVerdict(agentId, SERVICE_A)), uint8(CLEAN), "needs 2 fresh votes");
         _fault(auditorB, SERVICE_A, CLAIM_OVERCHARGE);
         assertEq(uint8(billing.liveBillingVerdict(agentId, SERVICE_A)), uint8(FAULT));
-        assertEq(uint8(_status(SERVICE_A).severity), uint8(SEVERE));
-        assertEq(billing.liveEffect(agentId).sellerCapBps, 5_000);
+        assertEq(_status(SERVICE_A).penaltyBps, 2_000);
+        assertEq(billing.liveEffect(agentId).sellerCapBps, 8_000);
     }
 
     function test_dynamicNewCheckBit_noRedeployment() public {
@@ -587,67 +638,50 @@ contract AntseedBillingAuditsTest is ActivityTestBase {
             EPOCH, MODEL_A, EVIDENCE, EVIDENCE_URI, _list(_res(agentId, SERVICE_A, FAULT, newFlag))
         );
 
-        billing.setCheckSeverity(newBit, OBSERVE);
+        billing.setCheck(newBit, _check(true, 0));
         _submit(auditorA, _res(agentId, SERVICE_A, CLEAN, newFlag));
+        _submit(auditorB, _res(agentId, SERVICE_A, CLEAN, newFlag));
         assertEq(_status(SERVICE_A).observedFlags, newFlag);
         assertEq(billing.liveEffect(agentId).sellerCapBps, BPS);
 
-        billing.setCheckSeverity(newBit, MINOR);
+        billing.setCheck(newBit, _check(true, 1_500));
         _fault(auditorA, SERVICE_A, newFlag);
         _fault(auditorB, SERVICE_A, newFlag);
-        assertEq(uint8(_status(SERVICE_A).severity), uint8(MINOR));
-        assertEq(billing.liveEffect(agentId).sellerCapBps, 9_000);
+        assertEq(_status(SERVICE_A).penaltyBps, 1_500);
+        assertEq(billing.liveEffect(agentId).sellerCapBps, 8_500);
     }
 
-    function test_categoryFlags_softMinorNoFaultFlagNoClaimCut() public {
-        billing.setCategoryConfig(MINOR, AntseedBillingAudits.CategoryConfig(2, 1_500, false, false));
-
+    function test_configChangeAfterRecordNeverCorruptsExpiryCounts() public {
         _fault(auditorA, SERVICE_A, INPUT);
         _fault(auditorB, SERVICE_A, INPUT);
+        (, uint32 faults, uint16 penalty) = billing.agentBillingStatus(agentId);
+        assertEq(faults, 1);
+        assertEq(penalty, 1_000);
 
-        IVerificationModule.Effect memory e = billing.liveEffect(agentId);
-        assertEq(e.sellerCapBps, 8_500);
-        assertEq(e.buyerCapBps, 8_500);
-        assertEq(e.flags, 0, "does not set FLAG_FAULT");
-        assertEq(billing.epochFault(EPOCH, agentId).minorCount, 0, "no epoch claim cut");
-        assertEq(verificationRegistry.agentClaimBps(agentId, EPOCH), BPS);
-    }
-
-    function test_combinedPenaltyMath_liveFollowsConfigWhileClaimStaysFrozen() public {
-        // 1 MINOR (10%) + 1 SEVERE (50%) = 60% cut (4,000 cap).
-        _fault(auditorA, SERVICE_A, INPUT);
-        _fault(auditorB, SERVICE_A, INPUT);
-        _fault(auditorA, SERVICE_B, IMPOSSIBLE);
-        _fault(auditorB, SERVICE_B, IMPOSSIBLE);
-
-        assertEq(billing.liveEffect(agentId).sellerCapBps, 4_000);
-        AntseedBillingAudits.EpochFault memory ef = billing.epochFault(EPOCH, agentId);
-        assertEq(ef.minorCount, 1);
-        assertEq(ef.severeCount, 1);
-        assertEq(ef.criticalCount, 0);
-        assertEq(ef.sellerCapBps, 4_000);
-        assertEq(verificationRegistry.agentClaimBps(agentId, EPOCH), 4_000);
-
-        billing.setCategoryConfig(MINOR, AntseedBillingAudits.CategoryConfig(2, 6_000, true, true));
-        assertEq(billing.liveEffect(agentId).sellerCapBps, 0, "saturates at 0");
-        assertEq(billing.epochEffect(agentId, EPOCH).sellerCapBps, 4_000, "claim cut stays frozen");
-    }
-
-    function test_severityChangeAfterRecordNeverCorruptsExpiryCounts() public {
-        _fault(auditorA, SERVICE_A, INPUT);
-        _fault(auditorB, SERVICE_A, INPUT);
-        (, uint32 minor, uint32 severe, uint32 critical) = billing.agentBillingStatus(agentId);
-        assertEq(minor, 1);
-        assertEq(severe + critical, 0);
-
-        billing.setCheckSeverity(BillingCodes.CHECK_INPUT_OVERBILL, CRITICAL);
+        billing.setCheck(BillingCodes.CHECK_INPUT_OVERBILL, _check(true, 10_000));
 
         _clean(auditorC, SERVICE_A);
         _clean(auditorD, SERVICE_A);
         uint32 clean;
-        (clean, minor, severe, critical) = billing.agentBillingStatus(agentId);
+        (clean, faults, penalty) = billing.agentBillingStatus(agentId);
         assertEq(clean, 1);
-        assertEq(minor + severe + critical, 0);
+        assertEq(faults, 0);
+        assertEq(penalty, 0);
+    }
+
+    function test_requiredFaultReports_appliesToEveryCheck() public {
+        billing.setReportParams(1, 1, 3, 2, 2);
+        _fault(auditorA, SERVICE_A, EXCESSIVE_PRICE);
+        _fault(auditorB, SERVICE_A, EXCESSIVE_PRICE);
+        assertEq(uint8(billing.liveBillingVerdict(agentId, SERVICE_A)), uint8(NONE), "2 of 3");
+        _fault(auditorC, SERVICE_A, EXCESSIVE_PRICE);
+        assertEq(uint8(billing.liveBillingVerdict(agentId, SERVICE_A)), uint8(FAULT));
+
+        _submit(auditorA, _res(agentId, SERVICE_B, CLEAN, CLAIM_OVERCHARGE));
+        _submit(auditorB, _res(agentId, SERVICE_B, CLEAN, CLAIM_OVERCHARGE));
+        assertEq(billing.serviceStatus(agentId, SERVICE_B).observedFlags, 0, "observe-only too");
+        _submit(auditorC, _res(agentId, SERVICE_B, CLEAN, CLAIM_OVERCHARGE));
+        assertEq(billing.serviceStatus(agentId, SERVICE_B).observedFlags, CLAIM_OVERCHARGE);
     }
 
     // ── rounds, replacement & remediation ────────────────────────────
@@ -665,7 +699,6 @@ contract AntseedBillingAuditsTest is ActivityTestBase {
         _clean(auditorD, SERVICE_A);
         assertEq(uint8(billing.liveBillingVerdict(agentId, SERVICE_A)), uint8(CLEAN));
         assertEq(billing.liveEffect(agentId).sellerCapBps, BPS);
-        assertEq(verificationRegistry.agentClaimBps(agentId, EPOCH), 9_000, "epoch claim cut stays");
     }
 
     function test_suspensionStartsANewRound() public {
@@ -681,19 +714,16 @@ contract AntseedBillingAuditsTest is ActivityTestBase {
 
     function test_loweredQuorumConfirmsOnRepeatOnce() public {
         _fault(auditorA, SERVICE_A, INPUT);
-        billing.setCategoryConfig(MINOR, AntseedBillingAudits.CategoryConfig(1, 1_000, true, true));
+        billing.setReportParams(1, 1, 1, 2, 2);
         _fault(auditorA, SERVICE_A, INPUT);
         assertEq(uint8(billing.liveBillingVerdict(agentId, SERVICE_A)), uint8(FAULT));
-        assertEq(billing.epochFault(EPOCH, agentId).minorCount, 1);
     }
 
-    function test_graceEpoch_neverReplacesNewerStatusButStillCutsClaim() public {
+    function test_graceEpoch_neverReplacesNewerStatus() public {
         _enterEpoch(EPOCH + 1, 0);
         _clean(auditorC, SERVICE_A);
         _submitAt(auditorA, EPOCH, MODEL_A, _list(_res(agentId, SERVICE_A, FAULT, INPUT)));
         _submitAt(auditorB, EPOCH, MODEL_A, _list(_res(agentId, SERVICE_A, FAULT, INPUT)));
-        assertEq(billing.epochFault(EPOCH, agentId).minorCount, 1);
-        assertEq(verificationRegistry.agentClaimBps(agentId, EPOCH), 9_000);
         assertEq(uint8(billing.liveBillingVerdict(agentId, SERVICE_A)), uint8(CLEAN), "newer CLEAN stays");
         assertEq(_status(SERVICE_A).epoch, EPOCH + 1);
     }
@@ -717,34 +747,6 @@ contract AntseedBillingAuditsTest is ActivityTestBase {
 
         _submitAt(auditorD, EPOCH + 1, MODEL_A, _list(_res(agentId, SERVICE_A, CLEAN, 0)));
         assertEq(uint8(billing.liveBillingVerdict(agentId, SERVICE_A)), uint8(FAULT));
-    }
-
-    function test_clearEpochFault_neverWorsensCapAndStopsAtFinality() public {
-        _fault(auditorA, SERVICE_A, INPUT);
-        _fault(auditorB, SERVICE_A, INPUT);
-        _fault(auditorA, SERVICE_B, INPUT);
-        _fault(auditorB, SERVICE_B, INPUT);
-        assertEq(billing.epochFault(EPOCH, agentId).sellerCapBps, 6_000, "2^2 * 1,000");
-
-        billing.setCategoryConfig(MINOR, AntseedBillingAudits.CategoryConfig(2, 5_000, true, true));
-        billing.clearEpochFault(EPOCH, agentId, SERVICE_B);
-        AntseedBillingAudits.EpochFault memory ef = billing.epochFault(EPOCH, agentId);
-        assertEq(ef.minorCount, 1);
-        assertEq(ef.sellerCapBps, 6_000, "clearing a fault never lowers the cap below 6,000");
-
-        billing.clearEpochFault(EPOCH, agentId, SERVICE_A);
-        assertEq(billing.epochEffect(agentId, EPOCH).sellerCapBps, BPS);
-        vm.expectRevert(AntseedVerificationModuleBase.InvalidValue.selector);
-        billing.clearEpochFault(EPOCH, agentId, SERVICE_A);
-
-        // Clearing a CRITICAL fault restores full neutral; after finality it reverts.
-        _fault(auditorA, SERVICE_C, EXCESSIVE_PRICE);
-        _fault(auditorB, SERVICE_C, EXCESSIVE_PRICE);
-        assertEq(billing.epochEffect(agentId, EPOCH).sellerCapBps, 0);
-        _enterEpoch(EPOCH + 2, 0);
-        vm.expectRevert(AntseedBillingAudits.EpochFinal.selector);
-        billing.clearEpochFault(EPOCH, agentId, SERVICE_C);
-        assertEq(billing.epochEffect(agentId, EPOCH).sellerCapBps, 0);
     }
 
     function test_clearBillingServiceStatuses_bumpsRoundOnce() public {
@@ -776,8 +778,9 @@ contract AntseedBillingAuditsTest is ActivityTestBase {
         _enterEpoch(EPOCH + 2, 0);
         assertEq(billing.liveEffect(agentId).sellerCapBps, BPS);
         assertEq(uint8(billing.liveBillingVerdict(agentId, SERVICE_A)), uint8(NONE));
-        (uint32 c, uint32 m, uint32 s, uint32 cr) = billing.agentBillingStatus(agentId);
-        assertEq(c + m + s + cr, 0);
+        (uint32 c, uint32 f, uint16 p) = billing.agentBillingStatus(agentId);
+        assertEq(c + f, 0);
+        assertEq(p, 0);
     }
 
     // ── credits (KBF V2 model) ───────────────────────────────────────
@@ -805,13 +808,11 @@ contract AntseedBillingAuditsTest is ActivityTestBase {
         assertEq(_credits(coldA), 4);
     }
 
-    function test_unstakedAgent_verdictWithoutClaimCutOrCredits() public {
+    function test_unstakedAgent_verdictWithoutCredits() public {
         billPools.setPower(agentId2, EPOCH, 0);
         _submit(auditorA, _res(agentId2, SERVICE_A, FAULT, EXCESSIVE_PRICE));
         _submit(auditorB, _res(agentId2, SERVICE_A, FAULT, EXCESSIVE_PRICE));
         assertEq(uint8(billing.liveBillingVerdict(agentId2, SERVICE_A)), uint8(FAULT));
-        assertEq(billing.epochFault(EPOCH, agentId2).criticalCount, 0);
-        assertEq(verificationRegistry.agentClaimBps(agentId2, EPOCH), BPS);
         assertEq(_credits(auditorA) + _credits(auditorB), 0);
     }
 
@@ -848,13 +849,10 @@ contract AntseedBillingAuditsTest is ActivityTestBase {
         assertLt(before - gasleft(), 50_000);
     }
 
-    /// @dev Expiry counters never drift across arbitrary verdicts (including CRITICAL), severity
-    ///      mutations, clears, model changes and epoch advances.
+    /// @dev Expiry counters and penalty sums never drift across arbitrary verdicts, penalty changes,
+    ///      clears, model changes and epoch advances.
     function testFuzz_expiryCountsMatchServices(uint256 seed) public {
-        billing.setCategoryConfig(MINOR, AntseedBillingAudits.CategoryConfig(1, 1_000, true, true));
-        billing.setCategoryConfig(SEVERE, AntseedBillingAudits.CategoryConfig(1, 5_000, true, true));
-        billing.setCategoryConfig(CRITICAL, AntseedBillingAudits.CategoryConfig(1, 10_000, true, true));
-        billing.setReportParams(1, 1, 1, 2);
+        billing.setReportParams(1, 1, 1, 1, 2);
 
         address[3] memory auditors = [auditorA, auditorB, auditorC];
         for (uint256 step; step < 16; ++step) {
@@ -864,8 +862,8 @@ contract AntseedBillingAuditsTest is ActivityTestBase {
             }
             if (r % 9 == 0) {
                 uint256 pick = (r >> 4) % 3;
-                AntseedBillingAudits.Severity nextSev = pick == 0 ? MINOR : (pick == 1 ? SEVERE : CRITICAL);
-                billing.setCheckSeverity(BillingCodes.CHECK_INPUT_OVERBILL, nextSev);
+                uint16 nextPenalty = pick == 0 ? 1_000 : (pick == 1 ? 5_000 : 10_000);
+                billing.setCheck(BillingCodes.CHECK_INPUT_OVERBILL, _check(true, nextPenalty));
             }
             bytes32 service = bytes32(1 + (r >> 8) % 3);
             if (r % 11 == 0) {
@@ -887,22 +885,26 @@ contract AntseedBillingAuditsTest is ActivityTestBase {
         }
 
         uint256 clean;
-        uint256 minor;
-        uint256 severe;
-        uint256 critical;
+        uint256 faults;
+        uint256 penalty;
         uint256 nowEp = verificationRegistry.currentEpoch();
         for (uint256 i = 1; i <= 3; ++i) {
             AntseedBillingAudits.BillingServiceStatus memory s = _status(bytes32(i));
             if (nowEp >= s.validUntilEpoch) continue;
-            if (s.verdict == CLEAN) ++clean;
-            else if (s.verdict == FAULT && s.severity == MINOR) ++minor;
-            else if (s.verdict == FAULT && s.severity == SEVERE) ++severe;
-            else if (s.verdict == FAULT && s.severity == CRITICAL) ++critical;
+            if (s.verdict == CLEAN) {
+                ++clean;
+                assertEq(s.penaltyBps, 0);
+            } else if (s.verdict == FAULT) {
+                ++faults;
+                assertGt(s.penaltyBps, 0);
+                penalty += s.penaltyBps;
+            }
         }
-        (uint32 c, uint32 m, uint32 sv, uint32 cr) = billing.agentBillingStatus(agentId);
+        if (penalty > BPS) penalty = BPS;
+        (uint32 c, uint32 f, uint16 p) = billing.agentBillingStatus(agentId);
         assertEq(c, clean);
-        assertEq(m, minor);
-        assertEq(sv, severe);
-        assertEq(cr, critical);
+        assertEq(f, faults);
+        assertEq(p, penalty);
+        assertEq(billing.liveEffect(agentId).sellerCapBps, faults == 0 ? BPS : BPS - penalty);
     }
 }

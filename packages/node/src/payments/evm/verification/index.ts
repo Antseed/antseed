@@ -19,21 +19,21 @@ export {
   BillingAuditsClient,
   BILLING_AUDITS_ABI,
   BILLING_VERDICT,
-  BILLING_SEVERITY,
   BILLING_CHECK,
   BILLING_CHECK_BITS,
   BILLING_MAX_RESULTS,
   billingFlag,
-  billingSeverityName,
+  billingCheckMode,
+  billingCheckLabel,
 } from './billing-audits-client.js';
 export type {
   BillingVerdict,
-  BillingSeverity,
   BillingCheckBit,
+  BillingCheckConfig,
+  BillingCheckMode,
   BillingServiceResult,
   BillingSubmitInput,
   BillingServiceStatus,
-  BillingCategoryConfig,
   ServiceBillingAuditedEvent,
 } from './billing-audits-client.js';
 export {

@@ -19,20 +19,18 @@ import { verificationOwner } from './m003.mjs';
  * boundaries, PolicyV2 and the KBF, billing, captive-base and TEE modules), deployed from
  * `VERIFICATION_OWNER` at nonces N..N+8 and wired by their owner in the same broadcast.
  *
- * The checkpoint pins N, the owner, the baseline, the block hash store and the excessive-price
- * severity at the first run, so a resumed run always passes the ORIGINAL N to the script.
+ * The checkpoint pins N, the owner, the baseline, the block hash store and the rewards shares at
+ * the first run, so a resumed run always passes the ORIGINAL N to the script.
  */
 export const RELEASE = '005-verification-modules';
 export const POLICY_NOTE = 'M005 deploys the V2 verification contracts and wires what their owner can wire alone: module '
-  + 'slots 0 to 3, KBF and billing as pro-rata audits with their shares, and the billing excessive-price severity. It '
+  + 'slots 0 to 3 and KBF and billing as pro-rata audits with their shares (the billing checks keep their contract defaults). It '
   + 'does not give the V2 rewards a gate minter or cut the points policy over; the emissions gate and points policy '
   + 'registry owners do that separately (README), so V2 verdicts change no points and mint nothing until then.';
 export const V2_MINTER_ID = '0x373d23c5b7a37410ff35ec25d36776856cd9727a36f09154aec6d06617d23546';
 const ZERO = '0x0000000000000000000000000000000000000000';
 const ADDRESS = /^0x[0-9a-fA-F]{40}$/;
 const BASE_MAINNET = 8453;
-const SEVERITIES = { OBSERVE: 1, CRITICAL: 4 };
-const CHECK_EXCESSIVE_PRICE = 4;
 const TARGET = 'script/migrations/M005VerificationModules/Deploy.s.sol:M005DeployVerificationModules';
 
 /** Solidity contract name → ledger key, in deployment (nonce) order. */
@@ -56,13 +54,6 @@ const BASELINE = ['registry', 'identityRegistry', 'sellerPools', 'usageAccountin
 function receiptFile(context, simulated = false) {
   const file = (simulated ? simulationPath : broadcastPath)('Deploy.s.sol', context.canonical.chainId);
   return context.forkTest ? path.join(context.receiptDirectory, path.relative(CONTRACTS_ROOT, file)) : file;
-}
-
-/** `OBSERVE` (the default) or `CRITICAL`, as the script accepts it. */
-export function parseSeverity(value) {
-  if (value === undefined || value === '') return 'OBSERVE';
-  if (!Object.hasOwn(SEVERITIES, value)) throw new Error('BILLING_EXCESSIVE_PRICE_SEVERITY must be OBSERVE or CRITICAL');
-  return value;
 }
 
 /** The script's defaults for the KBF and billing rewards shares. */
@@ -156,7 +147,6 @@ export function recordErrors(record) {
   if (record.chainId === BASE_MAINNET && sameAddress(config.blockhashStore, ZERO) && config.allowNoBlockhashStore !== true) {
     errors.push('M005 Base mainnet needs a block hash store');
   }
-  if (!Object.hasOwn(SEVERITIES, config.excessivePriceSeverity)) errors.push('M005 invalid excessivePriceSeverity');
   if (!Number.isSafeInteger(config.deploymentNonce) || config.deploymentNonce < 0) errors.push('M005 invalid nonce');
   const expectedArguments = expectedConstructorArguments(config);
   for (const [key, field] of DEPLOYMENTS) {
@@ -244,8 +234,7 @@ async function checkDeployed(context, key, address, reads, artifacts) {
 }
 
 /**
- * Slots 0..3 hold the modules, KBF and billing are listed on the rewards with their shares, and bit 4 is as recorded or
- * the owner's. A share is in place when it is the recorded one, or any non-zero share (the script only ever sets a
+ * Slots 0..3 hold the modules, and KBF and billing are listed on the rewards with their shares. A share is in place when it is the recorded one, or any non-zero share (the script only ever sets a
  * zero share, so a different non-zero one is the owner's); a recorded share still at zero means the broadcast stopped
  * before `setAuditShareBps`, and the deployment is resumed rather than recorded.
  */
@@ -263,10 +252,7 @@ export function wired(rpcUrl, checkpoint, read = call) {
     const share = numberValue(read(rpcUrl, rewards, 'auditShareBps(address)(uint16)', [checkpoint[field]]));
     return share === expected || share !== 0;
   });
-  const billing = checkpoint.billingAuditsAddress;
-  const severity = numberValue(read(rpcUrl, billing, 'checkSeverity(uint8)(uint8)', [String(CHECK_EXCESSIVE_PRICE)]));
-  const changedByOwner = numberValue(read(rpcUrl, billing, 'configRound()(uint64)')) !== 0;
-  return slotsSet && listed && shared && (severity === SEVERITIES[checkpoint.excessivePriceSeverity] || changedByOwner);
+  return slotsSet && listed && shared;
 }
 
 async function observe(context) {
@@ -309,16 +295,11 @@ async function observe(context) {
     checkpoint = {
       ...expected, owner, deploymentNonce, ...predictAddresses(rpcUrl, owner, deploymentNonce),
       blockhashStore, allowNoBlockhashStore: sameAddress(blockhashStore, ZERO),
-      excessivePriceSeverity: parseSeverity(process.env.BILLING_EXCESSIVE_PRICE_SEVERITY),
       ...parseShares(),
       sourceCommit: sourceCommit(), contracts: {}, transactions: [],
     };
   } else {
     if (BASELINE.some((key) => !sameAddress(checkpoint[key], expected[key]))) throw new Error('M005 checkpoint baseline mismatch');
-    if (process.env.BILLING_EXCESSIVE_PRICE_SEVERITY !== undefined
-      && parseSeverity(process.env.BILLING_EXCESSIVE_PRICE_SEVERITY) !== checkpoint.excessivePriceSeverity) {
-      throw new Error('M005 excessive-price severity differs from the original deployment; change it on the billing contract instead');
-    }
     if (['KBF_V2_SHARE_BPS', 'BILLING_SHARE_BPS'].some((name) => process.env[name] !== undefined)) {
       const asked = parseShares();
       const recorded = sharesOf(checkpoint);
@@ -407,7 +388,6 @@ const deployPhase = {
       }])),
       'verificationRegistry.slots': { before: 'empty', after: 'KBF 0, captive 1, TEE 2, billing 3 (empty slots only)' },
       'verificationRewards.audits': { before: 'none', after: 'KBF and billing, pro rata (unlisted audits and zero shares only)' },
-      'billingAudits.checkSeverity(4)': { before: 'CRITICAL', after: observation.deployment.checkpoint.excessivePriceSeverity },
       'emissionsGate.minters': { before: 'unchanged', after: 'unchanged (the gate owner adds the V2 minter; README)' },
       'pointsPolicyRegistry.policies': { before: 'unchanged', after: 'unchanged (the registry owner cuts over; README)' },
     },
@@ -447,7 +427,7 @@ export const migration = {
   printStatus: (observation) => {
     const checkpoint = observation.deployment.checkpoint;
     console.log(`M005 state: ${observation.state}; owner ${checkpoint.owner}, deployment nonce N ${checkpoint.deploymentNonce}`);
-    console.log(`M005 block hash store: ${checkpoint.blockhashStore}; excessive-price severity: ${checkpoint.excessivePriceSeverity}`);
+    console.log(`M005 block hash store: ${checkpoint.blockhashStore}`);
   },
   expectedSigner: (_role, _context, observation) => observation.deployment.checkpoint.owner,
   environment(context, observation, signers, extra = {}) {
@@ -461,7 +441,6 @@ export const migration = {
       VERIFICATION_V2_DEPLOYMENT_NONCE: String(checkpoint.deploymentNonce),
       EPOCH_BOUNDARIES_BLOCKHASH_STORE: checkpoint.blockhashStore,
       EPOCH_BOUNDARIES_ALLOW_NO_BLOCKHASH_STORE: String(checkpoint.allowNoBlockhashStore === true),
-      BILLING_EXCESSIVE_PRICE_SEVERITY: checkpoint.excessivePriceSeverity,
       KBF_V2_SHARE_BPS: String(sharesOf(checkpoint).kbfShareBps),
       BILLING_SHARE_BPS: String(sharesOf(checkpoint).billingShareBps),
       ...(context.forkTest ? { FOUNDRY_BROADCAST: path.join(context.receiptDirectory, 'broadcast') } : {}),

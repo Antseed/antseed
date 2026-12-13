@@ -92,9 +92,9 @@ async function alreadyAnswered(suite: VerificationV2Suite, epoch: bigint, agentI
  * the owner, is skipped, read before building and again right before sending. After a new hit, later epochs that are
  * not claimable yet are re-evaluated, so the tier ladder counts it.
  *
- * The contract takes a hit for any epoch within its `windowEpochs`: before the epoch is claimable it also cuts the
- * epoch's claims; after, it still sets the live cap and counts on the tier ladder. So a claimable epoch is audited
- * too (with the registry's default clocks every finished epoch is claimable at once), and the outcome says which.
+ * The contract takes a hit for any epoch within its `windowEpochs`: it sets the live cap and counts on the tier ladder.
+ * Before the epoch is claimable its record can still be re-evaluated; after, it is final. So a claimable epoch is
+ * audited too (with the registry's default clocks every finished epoch is claimable at once), and the outcome says which.
  */
 export async function runCaptiveAudits(input: {
   suite: VerificationV2Suite
@@ -123,8 +123,8 @@ export async function runCaptiveAudits(input: {
   }
   const claimable = await suite.registry.claimableAt(epoch)
   const effect = claimable
-    ? `post-claimable: a hit sets the live cap and the tier ladder, not epoch ${epoch}'s claims`
-    : `before claimable: a hit also cuts epoch ${epoch}'s claims`
+    ? `post-claimable: a hit sets the live cap and the tier ladder, and epoch ${epoch}'s record is final`
+    : `before claimable: a hit sets the live cap and the tier ladder, and a later hit can still re-evaluate it`
   const fromBlock = await epochFirstBlock(suite, epoch, input.usageDeployBlock ?? 0)
   const toBlock = await epochLastBlock(suite, epoch, fromBlock)
   const reader = captiveChainReader({ suite, usage: input.usage, fromBlock, ...(toBlock !== undefined ? { toBlock } : {}), ...(input.chunkBlocks ? { chunkBlocks: input.chunkBlocks } : {}) })

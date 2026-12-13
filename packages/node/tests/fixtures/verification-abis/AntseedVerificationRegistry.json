@@ -32,19 +32,6 @@
     },
     {
       "type": "function",
-      "name": "MAX_CLAIM_DELAY_EPOCHS",
-      "inputs": [],
-      "outputs": [
-        {
-          "name": "",
-          "type": "uint8",
-          "internalType": "uint8"
-        }
-      ],
-      "stateMutability": "view"
-    },
-    {
-      "type": "function",
       "name": "MAX_GOOD_BONUS_BPS",
       "inputs": [],
       "outputs": [
@@ -136,30 +123,6 @@
     },
     {
       "type": "function",
-      "name": "agentClaimBps",
-      "inputs": [
-        {
-          "name": "agentId",
-          "type": "uint256",
-          "internalType": "uint256"
-        },
-        {
-          "name": "epoch",
-          "type": "uint256",
-          "internalType": "uint256"
-        }
-      ],
-      "outputs": [
-        {
-          "name": "",
-          "type": "uint16",
-          "internalType": "uint16"
-        }
-      ],
-      "stateMutability": "view"
-    },
-    {
-      "type": "function",
       "name": "agentMultipliers",
       "inputs": [
         {
@@ -183,53 +146,6 @@
           "name": "anyFault",
           "type": "bool",
           "internalType": "bool"
-        }
-      ],
-      "stateMutability": "view"
-    },
-    {
-      "type": "function",
-      "name": "claimConfigAt",
-      "inputs": [
-        {
-          "name": "slotIdx",
-          "type": "uint8",
-          "internalType": "uint8"
-        },
-        {
-          "name": "epoch",
-          "type": "uint256",
-          "internalType": "uint256"
-        }
-      ],
-      "outputs": [
-        {
-          "name": "module",
-          "type": "address",
-          "internalType": "address"
-        },
-        {
-          "name": "enabled",
-          "type": "bool",
-          "internalType": "bool"
-        },
-        {
-          "name": "minSellerCapBps",
-          "type": "uint16",
-          "internalType": "uint16"
-        }
-      ],
-      "stateMutability": "view"
-    },
-    {
-      "type": "function",
-      "name": "claimDelayEpochs",
-      "inputs": [],
-      "outputs": [
-        {
-          "name": "",
-          "type": "uint8",
-          "internalType": "uint8"
         }
       ],
       "stateMutability": "view"
@@ -584,19 +500,6 @@
     },
     {
       "type": "function",
-      "name": "setClaimDelayEpochs",
-      "inputs": [
-        {
-          "name": "epochs",
-          "type": "uint8",
-          "internalType": "uint8"
-        }
-      ],
-      "outputs": [],
-      "stateMutability": "nonpayable"
-    },
-    {
-      "type": "function",
       "name": "setGraceSeconds",
       "inputs": [
         {
@@ -774,43 +677,6 @@
       "stateMutability": "nonpayable"
     },
     {
-      "type": "function",
-      "name": "voidClaimSlot",
-      "inputs": [
-        {
-          "name": "slotIdx",
-          "type": "uint8",
-          "internalType": "uint8"
-        },
-        {
-          "name": "epoch",
-          "type": "uint256",
-          "internalType": "uint256"
-        }
-      ],
-      "outputs": [],
-      "stateMutability": "nonpayable"
-    },
-    {
-      "type": "function",
-      "name": "voidedClaimSlots",
-      "inputs": [
-        {
-          "name": "epoch",
-          "type": "uint256",
-          "internalType": "uint256"
-        }
-      ],
-      "outputs": [
-        {
-          "name": "slots",
-          "type": "uint16",
-          "internalType": "uint16"
-        }
-      ],
-      "stateMutability": "view"
-    },
-    {
       "type": "event",
       "name": "AgentMarkedActive",
       "inputs": [
@@ -844,38 +710,6 @@
           "type": "uint8",
           "indexed": true,
           "internalType": "uint8"
-        }
-      ],
-      "anonymous": false
-    },
-    {
-      "type": "event",
-      "name": "ClaimDelayEpochsSet",
-      "inputs": [
-        {
-          "name": "claimDelayEpochs",
-          "type": "uint8",
-          "indexed": false,
-          "internalType": "uint8"
-        }
-      ],
-      "anonymous": false
-    },
-    {
-      "type": "event",
-      "name": "ClaimSlotVoided",
-      "inputs": [
-        {
-          "name": "slotIdx",
-          "type": "uint8",
-          "indexed": true,
-          "internalType": "uint8"
-        },
-        {
-          "name": "epoch",
-          "type": "uint256",
-          "indexed": true,
-          "internalType": "uint256"
         }
       ],
       "anonymous": false
@@ -1055,11 +889,6 @@
         }
       ],
       "anonymous": false
-    },
-    {
-      "type": "error",
-      "name": "CheckpointUnorderedInsertion",
-      "inputs": []
     },
     {
       "type": "error",

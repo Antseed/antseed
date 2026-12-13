@@ -15,7 +15,6 @@ export const TEE_ATTESTATION_AUDITS_ABI = [
   'function currentRound(uint256 agentId) view returns (uint256)',
   'function disqualifiesStandingAt(uint256, uint256) view returns (bool)',
   'function emissionsGate() view returns (address)',
-  'function epochEffect(uint256, uint256) view returns ((uint16 sellerCapBps, uint16 buyerCapBps, uint16 sellerBonusBps, uint16 buyerBonusBps, uint8 flags))',
   'function fullStackSellerBonusBps() view returns (uint16)',
   'function hasReported(uint256 agentId, bool revoke, address reporter) view returns (bool)',
   'function identityRegistry() view returns (address)',

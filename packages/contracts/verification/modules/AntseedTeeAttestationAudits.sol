@@ -37,7 +37,7 @@ import { VerificationLib } from "../lib/VerificationLib.sol";
 ///         to restore the bit.
 ///
 ///         A confirmed level gives the seller `nodeSellerBonusBps` or `fullStackSellerBonusBps` for
-///         `validityEpochs` from the audited epoch, and buyers nothing. It never cuts points or claims
+///         `validityEpochs` from the audited epoch, and buyers nothing. It never cuts points
 ///         and never costs standing. Verifying an attestation costs no inference, so it earns no
 ///         auditor credits.
 ///

@@ -1,5 +1,6 @@
 import type { AbstractProvider } from 'ethers'
-import { KBF_V2_VERDICT, type ModelAuditedEvent, type ServiceAuditedEvent, type VerificationV2Suite, type VerifierVerdict } from '@antseed/node/payments'
+import { BILLING_VERDICT, KBF_V2_VERDICT, type ModelAuditedEvent, type VerificationV2Suite, type VerifierVerdict } from '@antseed/node/payments'
+import type { ReportEvent } from './pending-confirmations.js'
 import { readDutyRoster, readPaidRoster } from './publish/duty.js'
 import { asServiceAudited } from './publish/v2-common.js'
 
@@ -22,12 +23,12 @@ export interface V2ReportSource {
   deploymentBlock: number | undefined
   provider: AbstractProvider
   firstBlockAtOrAfter(timestamp: number, floor?: number): Promise<number>
-  queryServiceAudits(agentId: null, service: null, fromBlock?: number, toBlock?: number | 'latest'): Promise<ServiceAuditedEvent[]>
+  queryServiceAudits(agentId: null, service: null, fromBlock?: number, toBlock?: number | 'latest'): Promise<ReportEvent[]>
   queryModelAudits(filter: { model?: string | null; auditor?: string | null }, fromBlock?: number, toBlock?: number | 'latest'): Promise<ModelAuditedEvent[]>
   reportRound(agentId: bigint, serviceHash: string): Promise<number>
   /** The stored verdict and the epoch it was recorded in, with a billing FAULT as a DIFF (both 2). */
   serviceStatusByHash(agentId: bigint, serviceHash: string): Promise<{ verdict: VerifierVerdict; epoch: bigint }>
-  /** Reports a DIFF needs, when the contract has one number for it (KBF V2); null for billing (per severity). */
+  /** Reports a DIFF needs (KBF V2), or that a FAULT or observe-only check bit needs (billing's `requiredFaultReports`). */
   requiredDiffReports(): Promise<number | null>
 }
 
@@ -63,7 +64,10 @@ export function v2ReportSources(suite: VerificationV2Suite, epoch: bigint): V2Re
     deploymentBlock: suite.billing.deploymentBlock,
     provider,
     firstBlockAtOrAfter: (timestamp, floor) => firstBlock(suite, timestamp, floor),
-    queryServiceAudits: async (_agentId, _service, fromBlock, toBlock) => (await suite.billing.queryServiceBillingAudits({}, fromBlock, toBlock)).map(asServiceAudited),
+    // The bits on a CLEAN or UNDETERMINED are all observe-only (the contract refuses others); they wait for their own
+    // confirmation. A FAULT waits as a DIFF does.
+    queryServiceAudits: async (_agentId, _service, fromBlock, toBlock) => (await suite.billing.queryServiceBillingAudits({}, fromBlock, toBlock))
+      .map((event) => ({ ...asServiceAudited(event), observedFlags: event.verdict === BILLING_VERDICT.FAULT ? 0 : event.faultFlags })),
     queryModelAudits: (filter, fromBlock, toBlock) => suite.billing.queryBillingModelAudits({
       ...(filter.model ? { modelHash: filter.model } : {}), ...(filter.auditor ? { auditor: filter.auditor } : {}), epoch,
     }, fromBlock, toBlock),
@@ -72,7 +76,7 @@ export function v2ReportSources(suite: VerificationV2Suite, epoch: bigint): V2Re
       const status = await suite.billing.serviceStatus(agentId, serviceHash)
       return { verdict: status.verdict as VerifierVerdict, epoch: status.epoch }
     },
-    requiredDiffReports: async () => null,
+    requiredDiffReports: () => suite.billing.requiredFaultReports(),
   }
   return [kbf, billing]
 }

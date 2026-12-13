@@ -22,10 +22,6 @@ interface IVerificationModule {
     /// @notice The effect on settlements of `agentId` in the current epoch.
     function liveEffect(uint256 agentId) external view returns (Effect memory);
 
-    /// @notice The effect on `agentId`'s reward for `epoch`, from verdicts about `epoch` itself. It
-    ///         never changes once `verificationRegistry.claimableAt(epoch)` is true.
-    function epochEffect(uint256 agentId, uint256 epoch) external view returns (Effect memory);
-
     /// @notice Whether this module costs `agentId` good standing in `epoch`. Reads only verdicts
     ///         about epochs before `epoch`.
     function disqualifiesStandingAt(uint256 agentId, uint256 epoch) external view returns (bool);

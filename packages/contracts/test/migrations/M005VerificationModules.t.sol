@@ -89,9 +89,7 @@ contract M005VerificationModulesTest is Test {
         c.kbfShareBps = 5_000;
         c.billingShareBps = 5_000;
         c.rewardsStartEpoch = script.UNSET();
-        c.excessivePriceSeverity = AntseedBillingAudits.Severity.OBSERVE;
         c.registryGraceSeconds = script.UNSET();
-        c.registryClaimDelayEpochs = script.UNSET();
         c.rewardsGraceSeconds = script.UNSET();
         c.rewardsClaimDelayEpochs = script.UNSET();
     }
@@ -131,7 +129,7 @@ contract M005VerificationModulesTest is Test {
         assertEq(address(d.billing), vm.computeCreateAddress(owner, n + 6));
         assertEq(address(d.captive), vm.computeCreateAddress(owner, n + 7));
         assertEq(address(d.tee), vm.computeCreateAddress(owner, n + 8));
-        assertEq(vm.getNonce(owner), n + 9 + 4 + 2 + 2 + 1, "9 deploys, 4 slots, 2 audits, 2 shares, 1 severity");
+        assertEq(vm.getNonce(owner), n + 9 + 4 + 2 + 2, "9 deploys, 4 slots, 2 audits, 2 shares");
 
         // Clock and wiring.
         assertEq(address(d.auditorRegistry.emissionsGate()), address(gate));
@@ -179,10 +177,6 @@ contract M005VerificationModulesTest is Test {
         _assertSlot(vr, 1, address(d.captive), true, 0, 0, 0, 0);
         _assertSlot(vr, 2, address(d.tee), false, 10_000, 10_000, 1_000, 0);
         _assertSlot(vr, 3, address(d.billing), true, 0, 0, 0, 0);
-        (address claimModule,,) = vr.claimConfigAt(0, 3);
-        assertEq(claimModule, address(0), "a slot set now cuts claims only from the next epoch");
-        (claimModule,,) = vr.claimConfigAt(0, 4);
-        assertEq(claimModule, address(d.kbf));
 
         // Rewards: KBF and billing are pro-rata audits at 50% each, rewards off.
         for (uint256 i; i < 2; ++i) {
@@ -199,10 +193,10 @@ contract M005VerificationModulesTest is Test {
         assertFalse(d.rewards.isAudit(address(d.tee)));
         assertEq(d.rewards.totalShareBps(), 10_000);
 
-        assertEq(
-            uint8(d.billing.checkSeverity(BillingCodes.CHECK_EXCESSIVE_PRICE)),
-            uint8(AntseedBillingAudits.Severity.OBSERVE)
-        );
+        AntseedBillingAudits.CheckConfig memory excessive = d.billing.checkConfig(BillingCodes.CHECK_EXCESSIVE_PRICE);
+        assertTrue(excessive.enabled);
+        assertEq(excessive.penaltyBps, 5_000, "the constructor's 50%: M005 sends no check transaction");
+        assertEq(d.billing.configRound(), 0, "no check change, no new billing round");
         assertEq(d.auditorRegistry.auditorCount(), 0, "no auditors by default");
         assertEq(vr.graceSeconds(), 0);
         assertEq(d.rewards.claimDelayEpochs(), 0);
@@ -217,38 +211,9 @@ contract M005VerificationModulesTest is Test {
         assertEq(address(again.auditorRegistry), address(d.auditorRegistry));
     }
 
-    /// @dev Deployed `CRITICAL`, bit 4 needs no transaction: the billing constructor sets it.
-    function test_excessivePriceSeverityCritical() public {
-        M005DeployVerificationModules.Config memory settings = config();
-        settings.excessivePriceSeverity = AntseedBillingAudits.Severity.CRITICAL;
-        M005DeployVerificationModules.Deployment memory d = script.runWith(settings);
-        assertEq(
-            uint8(d.billing.checkSeverity(BillingCodes.CHECK_EXCESSIVE_PRICE)),
-            uint8(AntseedBillingAudits.Severity.CRITICAL)
-        );
-        assertEq(d.billing.configRound(), 0, "no severity change, no new billing round");
-        assertEq(vm.getNonce(owner), settings.deploymentNonce + 9 + 4 + 2 + 2, "no severity transaction");
-    }
-
-    function test_parseSeverity() public {
-        assertEq(uint8(script.parseSeverity("OBSERVE")), uint8(AntseedBillingAudits.Severity.OBSERVE));
-        assertEq(uint8(script.parseSeverity("CRITICAL")), uint8(AntseedBillingAudits.Severity.CRITICAL));
-        vm.expectRevert("M005: BILLING_EXCESSIVE_PRICE_SEVERITY must be OBSERVE or CRITICAL");
-        script.parseSeverity("observe");
-        vm.expectRevert("M005: BILLING_EXCESSIVE_PRICE_SEVERITY must be OBSERVE or CRITICAL");
-        script.parseSeverity("SEVERE");
-    }
-
-    function test_rejectsOtherSeverities() public {
-        M005DeployVerificationModules.Config memory settings = config();
-        settings.excessivePriceSeverity = AntseedBillingAudits.Severity.MINOR;
-        vm.expectRevert("M005: excessive price severity must be OBSERVE or CRITICAL");
-        script.runWith(settings);
-    }
-
-    /// @dev `run()` with only the required variables set: every optional setting takes its default (bit 4
-    ///      `OBSERVE`). Then the optional variables, read back through `withEnvOptions`. One test, because
-    ///      the environment is shared by every test that runs at the same time; the optional names are
+    /// @dev `run()` with only the required variables set: every optional setting takes its default.
+    ///      Then the optional variables, read back through `withEnvOptions`. One test, because the
+    ///      environment is shared by every test that runs at the same time; the optional names are
     ///      read by no other suite.
     function test_runReadsTheEnvironmentWithItsDefaults() public {
         vm.setEnv("EXPECTED_CHAIN_ID", vm.toString(block.chainid));
@@ -270,15 +235,9 @@ contract M005VerificationModulesTest is Test {
         assertEq(d.rewards.auditShareBps(address(d.billing)), 5_000);
         assertEq(d.rewards.auditConfig(address(d.kbf)).rewardsStartEpoch, d.rewards.REWARDS_OFF(), "rewards off");
         assertEq(d.rewards.auditConfig(address(d.billing)).rewardsStartEpoch, d.rewards.REWARDS_OFF());
-        assertEq(
-            uint8(d.billing.checkSeverity(BillingCodes.CHECK_EXCESSIVE_PRICE)),
-            uint8(AntseedBillingAudits.Severity.OBSERVE),
-            "bit 4 is only observed by default"
-        );
         assertEq(d.boundaries.blockhashStore(), address(0));
         assertEq(d.auditorRegistry.auditorCount(), 0);
         assertEq(vr.graceSeconds(), 0);
-        assertEq(vr.claimDelayEpochs(), 0);
         assertEq(d.rewards.graceSeconds(), 0);
         assertEq(d.rewards.claimDelayEpochs(), 0);
 
@@ -293,7 +252,6 @@ contract M005VerificationModulesTest is Test {
         vm.setEnv("VERIFICATION_REWARDS_CLAIM_DELAY_EPOCHS", "1");
         vm.setEnv("V2_AUDITORS", string.concat(vm.toString(auditor), ",", vm.toString(otherAuditor)));
         vm.setEnv("V2_AUDITOR_ROLE_MASK", "1");
-        vm.setEnv("BILLING_EXCESSIVE_PRICE_SEVERITY", "CRITICAL");
         vm.setEnv("EPOCH_BOUNDARIES_ALLOW_NO_BLOCKHASH_STORE", "true");
         M005DeployVerificationModules.Config memory c = script.withEnvOptions(config());
         assertEq(c.kbfSlot.maxSellerBonusBps, 1_500);
@@ -305,7 +263,6 @@ contract M005VerificationModulesTest is Test {
         assertEq(c.billingShareBps, 4_000);
         assertEq(c.rewardsStartEpoch, 9);
         assertEq(c.registryGraceSeconds, 3_600);
-        assertEq(c.registryClaimDelayEpochs, script.UNSET());
         assertEq(c.rewardsGraceSeconds, script.UNSET());
         assertEq(c.rewardsClaimDelayEpochs, 1);
         assertEq(c.auditors.length, 2);
@@ -313,20 +270,12 @@ contract M005VerificationModulesTest is Test {
         assertEq(c.auditorRoleMask, 1);
         assertEq(c.blockhashStore, address(0));
         assertTrue(c.allowNoBlockhashStore);
-        assertEq(uint8(c.excessivePriceSeverity), uint8(AntseedBillingAudits.Severity.CRITICAL));
-
-        vm.setEnv("BILLING_EXCESSIVE_PRICE_SEVERITY", "SEVERE");
-        M005DeployVerificationModules.Config memory base = config();
-        vm.expectRevert("M005: BILLING_EXCESSIVE_PRICE_SEVERITY must be OBSERVE or CRITICAL");
-        script.withEnvOptions(base);
-        vm.setEnv("BILLING_EXCESSIVE_PRICE_SEVERITY", "OBSERVE");
     }
 
     function test_optionalTimingRewardsAndAuditors() public {
         M005DeployVerificationModules.Config memory settings = config();
         settings.rewardsStartEpoch = 5;
         settings.registryGraceSeconds = 3_600;
-        settings.registryClaimDelayEpochs = 1;
         settings.rewardsGraceSeconds = 7_200;
         settings.rewardsClaimDelayEpochs = 2;
         settings.kbfShareBps = 7_000;
@@ -345,7 +294,6 @@ contract M005VerificationModulesTest is Test {
         assertEq(d.rewards.auditShareBps(address(d.kbf)), 7_000);
         assertEq(d.rewards.auditShareBps(address(d.billing)), 3_000);
         assertEq(d.verificationRegistry.graceSeconds(), 3_600);
-        assertEq(d.verificationRegistry.claimDelayEpochs(), 1);
         assertEq(d.rewards.graceSeconds(), 7_200);
         assertEq(d.rewards.claimDelayEpochs(), 2);
 
@@ -387,7 +335,7 @@ contract M005VerificationModulesTest is Test {
     }
 
     /// @dev What the owner changes after the deployment survives a re-run with the deployment's own
-    ///      settings: guardrails, a disabled slot, bit 4 promoted to `CRITICAL` (no new `configRound`),
+    ///      settings: guardrails, a disabled slot, bit 4's penalty raised to 100% (no new `configRound`),
     ///      shares, a stopped audit, timing and roles. The re-run sends nothing.
     function test_rerunKeepsWhatTheOwnerChanged() public {
         M005DeployVerificationModules.Config memory settings = config();
@@ -401,7 +349,7 @@ contract M005VerificationModulesTest is Test {
         vm.startPrank(owner);
         d.verificationRegistry.setModule(2, address(d.tee), g);
         d.verificationRegistry.setModuleEnabled(3, false);
-        d.billing.setCheckSeverity(BillingCodes.CHECK_EXCESSIVE_PRICE, AntseedBillingAudits.Severity.CRITICAL);
+        d.billing.setCheck(BillingCodes.CHECK_EXCESSIVE_PRICE, AntseedBillingAudits.CheckConfig(true, 10_000));
         d.rewards.setAuditShareBps(address(d.kbf), 2_000);
         d.rewards.setAuditShareBps(address(d.billing), 8_000);
         d.rewards.setAudit(address(d.kbf), false, IAntseedVerificationRewards.AuditMode.PRO_RATA);
@@ -418,9 +366,7 @@ contract M005VerificationModulesTest is Test {
         _assertSlot(d.verificationRegistry, 2, address(d.tee), false, 10_000, 10_000, 5_000, 0);
         assertFalse(d.verificationRegistry.moduleSlot(3).enabled, "the disabled slot stays disabled");
         assertEq(
-            uint8(d.billing.checkSeverity(BillingCodes.CHECK_EXCESSIVE_PRICE)),
-            uint8(AntseedBillingAudits.Severity.CRITICAL),
-            "the owner's CRITICAL stays"
+            d.billing.checkConfig(BillingCodes.CHECK_EXCESSIVE_PRICE).penaltyBps, 10_000, "the owner's 100% stays"
         );
         assertEq(d.billing.configRound(), round, "no new billing round");
         assertEq(d.rewards.auditShareBps(address(d.kbf)), 2_000);

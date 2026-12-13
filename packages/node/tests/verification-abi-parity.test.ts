@@ -100,7 +100,7 @@ describe('V2 verification client ABIs match the contracts', () => {
   it('BillingServiceStatusChanged carries verdict before previous, unlike the KBF event', () => {
     const billing = new Interface(contractInterface('AntseedBillingAudits').fragments);
     const event = billing.getEvent('BillingServiceStatusChanged')!;
-    expect(event.inputs.map((input) => input.name)).toEqual(['agentId', 'serviceHash', 'modelHash', 'verdict', 'previous', 'severity', 'faultFlags', 'validUntilEpoch']);
+    expect(event.inputs.map((input) => input.name)).toEqual(['agentId', 'serviceHash', 'modelHash', 'verdict', 'previous', 'penaltyBps', 'faultFlags', 'validUntilEpoch']);
     const kbf = contractInterface('AntseedKbfAuditsV2').getEvent('ModelServiceStatusChanged')!;
     expect(kbf.inputs.map((input) => input.name)).toEqual(['agentId', 'serviceHash', 'modelHash', 'previous', 'current', 'epoch', 'validUntilEpoch']);
   });

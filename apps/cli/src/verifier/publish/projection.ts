@@ -1,4 +1,4 @@
-import { BILLING_CHECK, BILLING_SEVERITY, BILLING_VERDICT, KBF_V2_VERDICT, billingFlag, type BillingCheckBit } from '@antseed/node/payments'
+import { BILLING_CHECK, BILLING_VERDICT, KBF_V2_VERDICT, billingCheckMode, billingFlag, type BillingCheckBit, type BillingCheckConfig } from '@antseed/node/payments'
 import { verdictOf, type AuditCheckId, type AuditVerdict, type CheckReading } from '../audit-checks.js'
 import type { ResultReadings } from '../model-audit.js'
 import { IMPOSSIBLE_CACHE_CODES } from '../methods/billing/billing-judge.js'
@@ -40,13 +40,13 @@ const OUTPUT_TESTS: readonly AuditCheckId[] = ['output-echo', 'output-offset']
 export interface BillingProjection {
   /** The billing audits' verdict value (`BILLING_VERDICT`), or null when nothing about the seller's billing was judged. */
   verdict: number | null
-  /** The bits sent with the verdict: on a FAULT every enabled raised bit, otherwise only OBSERVE bits. */
+  /** The bits sent with the verdict: on a FAULT every enabled raised bit, otherwise only observe-only bits. */
   flags: number
-  /** Every bit the tests raised, before the severities. */
+  /** Every bit the tests raised, before the check configs. */
   raised: number
-  /** The raised bits whose check is above OBSERVE: the ones that make the FAULT. */
+  /** The raised bits whose check has a penalty: the ones that make the FAULT. */
   fault: number
-  /** Raised bits dropped because their check is DISABLED on chain. */
+  /** Raised bits dropped because their check is disabled on chain. */
   disabled: number
   reason: string
 }
@@ -72,12 +72,12 @@ export function raisedBillingBits(input: { readings?: readonly CheckReading[]; b
 }
 
 /**
- * The billing verdict under the contract's current severities (`checkSeverity(0..4)`, indexed by bit):
- * - a DISABLED bit is dropped (the contract refuses it);
- * - FAULT when a raised bit is above OBSERVE, with every enabled raised bit;
+ * The billing verdict under the contract's current check configs (`checkConfig(0..4)`, indexed by bit):
+ * - a disabled bit is dropped (the contract refuses it);
+ * - FAULT when a raised bit's check has a penalty, with every enabled raised bit;
  * - otherwise CLEAN when the billing and input-overhead tests both ran and passed and no billing test flagged, with
- *   any OBSERVE bits riding on it; else UNDETERMINED with them. So an OBSERVE-only finding never sends a FAULT and a
- *   batch never reverts `InvalidResults`;
+ *   any observe-only bits (penalty 0) riding on it; else UNDETERMINED with them. So an observe-only finding never
+ *   sends a FAULT and a batch never reverts `InvalidResults`;
  * - no verdict when no billing test ran and no enabled bit was raised: an excessive-price `pass` alone says nothing
  *   about how the seller bills, and is never sent as a verdict.
  */
@@ -85,20 +85,20 @@ export function projectBilling(input: {
   readings?: readonly CheckReading[]
   billing?: ResultReadings['billing']
   excessive?: Pick<ExcessivePriceRecordV1, 'outcome' | 'reason'> | null
-  severities: readonly number[]
+  checks: readonly BillingCheckConfig[]
 }): BillingProjection {
   const readings = input.readings ?? []
   const raised = raisedBillingBits(input)
   let enabled = 0
   let fault = 0
   let observe = 0
-  for (let bit = 0; bit < input.severities.length; bit += 1) {
+  for (let bit = 0; bit < input.checks.length; bit += 1) {
     const flag = 1 << bit
     if ((raised & flag) === 0) continue
-    const severity = input.severities[bit] ?? BILLING_SEVERITY.DISABLED
-    if (severity === BILLING_SEVERITY.DISABLED) continue
+    const mode = billingCheckMode(input.checks[bit])
+    if (mode === 'disabled') continue
     enabled |= flag
-    if (severity === BILLING_SEVERITY.OBSERVE) observe |= flag
+    if (mode === 'observe') observe |= flag
     else fault |= flag
   }
   const disabled = raised & ~enabled
@@ -117,7 +117,7 @@ export function projectBilling(input: {
   if (clean) return { verdict: BILLING_VERDICT.CLEAN, flags: observe, raised, fault, disabled, reason: `billing and input overhead passed${note}${dropped}` }
   return {
     verdict: BILLING_VERDICT.UNDETERMINED, flags: observe, raised, fault, disabled,
-    reason: `${anyFlag ? 'a billing test flagged on a check below FAULT' : 'the billing tests did not both pass'}${note}${dropped}`,
+    reason: `${anyFlag ? 'a billing test flagged on an observe-only check' : 'the billing tests did not both pass'}${note}${dropped}`,
   }
 }
 

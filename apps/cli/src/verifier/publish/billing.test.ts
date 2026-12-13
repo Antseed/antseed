@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
 import { getAddress } from 'ethers'
-import { BILLING_MAX_RESULTS, BILLING_SEVERITY, BILLING_VERDICT, billingFlag, BILLING_CHECK, modelHash, type VerificationV2Suite } from '@antseed/node/payments'
+import { BILLING_MAX_RESULTS, BILLING_VERDICT, billingFlag, BILLING_CHECK, modelHash, type BillingCheckConfig, type VerificationV2Suite } from '@antseed/node/payments'
 import type { CheckReading } from '../audit-checks.js'
 import { resultTimeKey, type ModelAuditSellerResultV1, type PreparedModelAudit } from '../model-audit.js'
 import type { ExcessivePriceRecordV1 } from '../methods/excessive-price/excessive-price.js'
@@ -11,16 +11,18 @@ const SELF = getAddress('0x' + '1'.repeat(40))
 const SELLER_OWNER = getAddress('0x' + '9'.repeat(40))
 const MODEL = 'example-model'
 const SERVICE_HASH = '0x' + 'ab'.repeat(32)
-const { DISABLED, OBSERVE, MINOR, SEVERE, CRITICAL } = BILLING_SEVERITY
+const OFF: BillingCheckConfig = { enabled: false, penaltyBps: 0 }
+const OBSERVE: BillingCheckConfig = { enabled: true, penaltyBps: 0 }
+const cut = (penaltyBps: number): BillingCheckConfig => ({ enabled: true, penaltyBps })
 const PRICE_BIT = billingFlag(BILLING_CHECK.EXCESSIVE_PRICE)
 
-function fakeSuite(input: { severities: number[]; live?: Record<string, number> }) {
+function fakeSuite(input: { checks: BillingCheckConfig[]; live?: Record<string, number> }) {
   return {
     registry: { isAuditWindowOpen: async () => true },
     auditorRegistry: { canActAt: async () => true, payoutOfAt: async () => SELF },
     agentOwners: async (ids: readonly bigint[]) => ids.map(() => SELLER_OWNER),
     billing: {
-      checkSeverities: async () => input.severities,
+      checkConfigs: async () => input.checks,
       liveBillingVerdict: async (agentId: bigint) => input.live?.[agentId.toString()] ?? BILLING_VERDICT.NONE,
       reportRoundAt: async () => 0n,
       reportKey: async () => '0x' + '00'.repeat(32),
@@ -61,13 +63,14 @@ function audit(input: { rows?: string[]; part?: number; records?: ExcessivePrice
 }
 
 const reading = (check: CheckReading['check'], outcome: CheckReading['outcome']): CheckReading => ({ check, subject: 'billing', outcome })
-const DEFAULT = [MINOR, SEVERE, SEVERE, OBSERVE, CRITICAL]
+/** The contract's defaults: 10%, 50%, 50%, observe-only, 50%. */
+const DEFAULT = [cut(1_000), cut(5_000), cut(5_000), OBSERVE, cut(5_000)]
 
 test('a faulted seller that prices above the audit cap but under 1.5x cannot clear its fault by being skipped', async () => {
   // The audit skipped the seller (priced above its cap), and the price check passes (under 1.5x): nothing may go out,
   // since a bare UNDETERMINED or CLEAN would replace the live FAULT with no billing test behind it.
-  for (const severity of [OBSERVE, MINOR, CRITICAL]) {
-    const suite = fakeSuite({ severities: [MINOR, SEVERE, SEVERE, OBSERVE, severity], live: { '7': BILLING_VERDICT.FAULT } })
+  for (const excessive of [OBSERVE, cut(1_000), cut(10_000)]) {
+    const suite = fakeSuite({ checks: [cut(1_000), cut(5_000), cut(5_000), OBSERVE, excessive], live: { '7': BILLING_VERDICT.FAULT } })
     const prepared = await prepareBilling({ suite, self: SELF, audit: audit({ records: [record('7', 'pass')] }) })
     assert.equal(prepared.audit, null)
     assert.deepEqual(prepared.results, [])
@@ -77,26 +80,26 @@ test('a faulted seller that prices above the audit cap but under 1.5x cannot cle
 
 test('an unaudited seller gets a row only for a counted excessive-price flag', async () => {
   const records = [record('7', 'flag'), record('8', 'not-applicable'), record('9', 'inconclusive')]
-  const fault = await prepareBilling({ suite: fakeSuite({ severities: DEFAULT }), self: SELF, audit: audit({ records }) })
+  const fault = await prepareBilling({ suite: fakeSuite({ checks: DEFAULT }), self: SELF, audit: audit({ records }) })
   assert.deepEqual(fault.results, [{ agentId: 7n, serviceHash: SERVICE_HASH, verdict: BILLING_VERDICT.FAULT, faultFlags: PRICE_BIT }])
   assert.equal(fault.dropped.length, 2)
   // A disabled bit 4 sends nothing at all.
-  const disabled = await prepareBilling({ suite: fakeSuite({ severities: [MINOR, SEVERE, SEVERE, OBSERVE, DISABLED] }), self: SELF, audit: audit({ records }) })
+  const disabled = await prepareBilling({ suite: fakeSuite({ checks: [cut(1_000), cut(5_000), cut(5_000), OBSERVE, OFF] }), self: SELF, audit: audit({ records }) })
   assert.equal(disabled.audit, null)
-  // An OBSERVE bit 4 is an observation, which never goes out over a live FAULT.
-  const observe = [MINOR, SEVERE, SEVERE, OBSERVE, OBSERVE]
-  const clean = await prepareBilling({ suite: fakeSuite({ severities: observe }), self: SELF, audit: audit({ records: [record('7', 'flag')] }) })
+  // An observe-only bit 4 is an observation, which never goes out over a live FAULT.
+  const observe = [cut(1_000), cut(5_000), cut(5_000), OBSERVE, OBSERVE]
+  const clean = await prepareBilling({ suite: fakeSuite({ checks: observe }), self: SELF, audit: audit({ records: [record('7', 'flag')] }) })
   assert.deepEqual(clean.results, [{ agentId: 7n, serviceHash: SERVICE_HASH, verdict: BILLING_VERDICT.UNDETERMINED, faultFlags: PRICE_BIT }])
-  const faulted = await prepareBilling({ suite: fakeSuite({ severities: observe, live: { '7': BILLING_VERDICT.FAULT } }), self: SELF, audit: audit({ records: [record('7', 'flag')] }) })
+  const faulted = await prepareBilling({ suite: fakeSuite({ checks: observe, live: { '7': BILLING_VERDICT.FAULT } }), self: SELF, audit: audit({ records: [record('7', 'flag')] }) })
   assert.equal(faulted.audit, null)
   assert.match(faulted.dropped[0]!.reason, /live billing FAULT/)
 })
 
-test('an OBSERVE-only price row never replaces a live CLEAN or a live FAULT', async () => {
-  const observe = [MINOR, SEVERE, SEVERE, OBSERVE, OBSERVE]
+test('an observe-only price row never replaces a live CLEAN or a live FAULT', async () => {
+  const observe = [cut(1_000), cut(5_000), cut(5_000), OBSERVE, OBSERVE]
   const noTests = [{ ...reading('billing', 'flag'), inactive: 'not on this network' } as unknown as CheckReading]
   for (const [live, name] of [[BILLING_VERDICT.CLEAN, 'CLEAN'], [BILLING_VERDICT.FAULT, 'FAULT']] as const) {
-    const suite = fakeSuite({ severities: observe, live: { '7': live, '8': live } })
+    const suite = fakeSuite({ checks: observe, live: { '7': live, '8': live } })
     // Seller 7 was not audited; seller 8 was, but no billing test ran: each row would be an observation alone.
     const prepared = await prepareBilling({
       suite, self: SELF, audit: audit({ rows: ['8'], records: [record('7', 'flag'), record('8', 'flag')], readings: { '8': noTests } }),
@@ -108,15 +111,15 @@ test('an OBSERVE-only price row never replaces a live CLEAN or a live FAULT', as
       [7n, `an observation alone is not sent over the seller's live billing ${name}`],
     ])
   }
-  // A counted bit 4 (above OBSERVE) is a FAULT, not an observation: it still goes out over a live CLEAN.
-  const counted = await prepareBilling({ suite: fakeSuite({ severities: DEFAULT, live: { '7': BILLING_VERDICT.CLEAN } }), self: SELF, audit: audit({ records: [record('7', 'flag')] }) })
+  // A counted bit 4 (with a penalty) is a FAULT, not an observation: it still goes out over a live CLEAN.
+  const counted = await prepareBilling({ suite: fakeSuite({ checks: DEFAULT, live: { '7': BILLING_VERDICT.CLEAN } }), self: SELF, audit: audit({ records: [record('7', 'flag')] }) })
   assert.deepEqual(counted.results.map((result) => result.verdict), [BILLING_VERDICT.FAULT])
 })
 
 test('billing rows are cut at the contract\'s limit after the price flags join: 256 audited + 1 flag, and 257 flags alone', async () => {
   assert.equal(BILLING_MAX_RESULTS, 256)
   const ids = (from: number, count: number) => Array.from({ length: count }, (_, index) => String(from + index))
-  const suite = fakeSuite({ severities: DEFAULT })
+  const suite = fakeSuite({ checks: DEFAULT })
   const checkChunks = (chunks: ReturnType<typeof splitBillingAudit>, total: number) => {
     assert.deepEqual(chunks.map((chunk) => chunk.results.length), [256, total - 256])
     assert.deepEqual(chunks.map((chunk) => chunk.audit.results.length), [256, total - 256])
@@ -157,7 +160,7 @@ test('a FAULT from the price flag alone skips the same-check; a held test FAULT 
   const flagged = [reading('billing', 'pass'), reading('input-overhead', 'flag')]
   const asked: bigint[][] = []
   const prepared = await prepareBilling({
-    suite: fakeSuite({ severities: DEFAULT }), self: SELF,
+    suite: fakeSuite({ checks: DEFAULT }), self: SELF,
     audit: audit({ rows: ['7', '8'], records: [record('7', 'flag'), record('8', 'flag')], readings: { '7': passed, '8': flagged } }),
     // The same-check holds every test flag: the first auditor's evidence is not readable yet.
     sameCheck: async (_model, candidates) => {
@@ -175,7 +178,7 @@ test('a FAULT from the price flag alone skips the same-check; a held test FAULT 
 
 test('inactive readings never count as billing tests', async () => {
   const inactive = [{ ...reading('billing', 'flag'), inactive: 'not on this network' } as unknown as CheckReading]
-  const prepared = await prepareBilling({ suite: fakeSuite({ severities: DEFAULT }), self: SELF, audit: audit({ rows: ['7'], readings: { '7': inactive } }) })
+  const prepared = await prepareBilling({ suite: fakeSuite({ checks: DEFAULT }), self: SELF, audit: audit({ rows: ['7'], readings: { '7': inactive } }) })
   assert.equal(prepared.audit, null)
   assert.match(prepared.dropped[0]!.reason, /no billing test ran/)
 })

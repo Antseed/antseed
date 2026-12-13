@@ -74,7 +74,7 @@ function fakeProvider(chain: Chain) {
         }
         case 'latestPenalty': {
           const captive = chain.captive[agent];
-          return [[Boolean(captive), captive?.tier ?? 0, false, captive?.cap ?? 0, 0, captive?.version ?? 1, 1, captive?.until ?? 0]];
+          return [[Boolean(captive), captive?.tier ?? 0, captive?.cap ?? 0, 0, captive?.version ?? 1, 1, captive?.until ?? 0]];
         }
         case 'paramsVersion': return [chain.captiveVersion ?? 1];
         default: throw new Error(`unexpected ${parsed.name}`);
