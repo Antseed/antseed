@@ -276,19 +276,38 @@ export interface ValidatedUnitBillingUsage extends EvaluatedUnitBilling {
 }
 
 /**
- * Check a seller's unit usage report and claimed cost against the request
- * and the buyer's own price for that usage. Throws when the report is invalid,
- * exceeds the request's limits or what the buyer observed, or claims more than
- * the buyer's price plus rounding.
+ * Result of verifying a seller's unit usage evidence against the request limits,
+ * observed delivery, and the buyer's billing model without throwing solely on a
+ * price mismatch above `maxAcceptable`.
  */
-export function validateUnitBillingUsageDetails(
+export interface VerifiedUnitBillingUsage extends ValidatedUnitBillingUsage {
+  /** Maximum acceptable unit cost at the buyer's model and tolerance (`maxAcceptableClaim`). */
+  maxAcceptable: bigint;
+  /** True when valid, positively priced usage claimed more than `maxAcceptable`. */
+  priceExceeded: boolean;
+}
+
+/**
+ * Check a seller's unit usage evidence against the request limits, observed
+ * delivery, and the buyer's own price for that usage, separating invalid usage
+ * evidence from a price mismatch on valid usage. Throws when `sellerCost` is
+ * negative, the report or model is invalid, usage exceeds request limits or
+ * observed delivery, positive cost recomputes to zero on unpriced/zero units,
+ * or the tolerance fails closed (`maxAcceptable <= 0n` on a positive claim).
+ * Returns `priceExceeded: true` with `maxAcceptable` when the usage evidence is
+ * valid but `sellerCost > maxAcceptable`.
+ */
+export function verifyUnitBillingUsage(
   model: UnitBillingModelV1,
   context: UnitBillingContext,
   report: UnitBillingUsageReportV1,
   sellerCost: bigint,
   costToleranceMultiplier: number,
   observedUsage?: UnitBillingUsage,
-): ValidatedUnitBillingUsage {
+): VerifiedUnitBillingUsage {
+  if (sellerCost < 0n) {
+    throw new Error(`Seller unit billing cost ${sellerCost} must not be negative`);
+  }
   const errors = validateUnitBillingUsageReportV1(report);
   if (errors.length > 0) {
     throw new Error(errors.join('; '));
@@ -308,10 +327,43 @@ export function validateUnitBillingUsageDetails(
   }
 
   const maxAcceptable = maxAcceptableClaim(buyerEstimate, costToleranceMultiplier, { pricedBeforeRounding: unitPriced });
-  if (sellerCost > maxAcceptable) {
+  if (sellerCost > 0n && maxAcceptable <= 0n) {
     throw new Error(`Seller unit billing cost ${sellerCost} exceeds buyer estimate ${buyerEstimate}`);
   }
-  return { ...evaluated, usage };
+  return {
+    ...evaluated,
+    usage,
+    maxAcceptable,
+    priceExceeded: sellerCost > maxAcceptable,
+  };
+}
+
+/**
+ * Check a seller's unit usage report and claimed cost against the request
+ * and the buyer's own price for that usage. Throws when the report is invalid,
+ * exceeds the request's limits or what the buyer observed, or claims more than
+ * the buyer's price plus rounding.
+ */
+export function validateUnitBillingUsageDetails(
+  model: UnitBillingModelV1,
+  context: UnitBillingContext,
+  report: UnitBillingUsageReportV1,
+  sellerCost: bigint,
+  costToleranceMultiplier: number,
+  observedUsage?: UnitBillingUsage,
+): ValidatedUnitBillingUsage {
+  const verified = verifyUnitBillingUsage(
+    model,
+    context,
+    report,
+    sellerCost,
+    costToleranceMultiplier,
+    observedUsage,
+  );
+  if (verified.priceExceeded) {
+    throw new Error(`Seller unit billing cost ${sellerCost} exceeds buyer estimate ${verified.costUsdc}`);
+  }
+  return { costUsdc: verified.costUsdc, priced: verified.priced, usage: verified.usage };
 }
 
 /** `validateUnitBillingUsageDetails`, returning only the buyer's price of the usage. */

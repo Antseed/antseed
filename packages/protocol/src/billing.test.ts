@@ -6,6 +6,7 @@ import {
   maxAcceptableClaim,
   validateUnitBillingUsage,
   validateUnitBillingUsageDetails,
+  verifyUnitBillingUsage,
   type UnitBillingContext,
   type UnitBillingModelV1,
 } from './billing.js';
@@ -333,5 +334,73 @@ describe('validateUnitBillingUsageDetails', () => {
   it('agrees with validateUnitBillingUsage', () => {
     expect(validateUnitBillingUsage(modelAt(0.04), context, twoImages, 80_000n, 1, observed))
       .toBe(validateUnitBillingUsageDetails(modelAt(0.04), context, twoImages, 80_000n, 1, observed).costUsdc);
+  });
+});
+
+describe('verifyUnitBillingUsage', () => {
+  const context: UnitBillingContext = {
+    sellerPeerId: 'a'.repeat(40),
+    provider: 'openai',
+    service: 'image',
+    serviceApiProtocol: 'openai-images',
+    unitLimits: { output_images: 2 },
+  };
+  const modelAt = (priceUsd: number): UnitBillingModelV1 => ({
+    version: 1,
+    components: [{ unit: 'output_images', priceUsd }],
+  });
+  const oneImage = { version: 1 as const, units: { output_images: '1' } };
+  const observedOne = { units: { output_images: 1 } };
+
+  it('flags a price mismatch on valid usage without throwing, exposing maxAcceptable', () => {
+    expect(verifyUnitBillingUsage(modelAt(0.10), context, oneImage, 110_000n, 1, observedOne)).toEqual({
+      costUsdc: 100_000n,
+      priced: true,
+      usage: { units: { output_images: 1 } },
+      maxAcceptable: 100_002n,
+      priceExceeded: true,
+    });
+    expect(verifyUnitBillingUsage(modelAt(0.10), context, oneImage, 100_002n, 1, observedOne)).toEqual({
+      costUsdc: 100_000n,
+      priced: true,
+      usage: { units: { output_images: 1 } },
+      maxAcceptable: 100_002n,
+      priceExceeded: false,
+    });
+  });
+
+  it('still throws on invalid usage evidence, negative cost, free units, or invalid tolerance', () => {
+    expect(() => verifyUnitBillingUsage(modelAt(0.10), context, oneImage, -1n, 1, observedOne))
+      .toThrow('must not be negative');
+    expect(() => verifyUnitBillingUsage(
+      modelAt(0.10),
+      context,
+      { version: 1, units: { output_images: 'abc' } },
+      100_000n,
+      1,
+      observedOne,
+    )).toThrow('canonical non-negative integer decimal string');
+    expect(() => verifyUnitBillingUsage(
+      modelAt(0.10),
+      context,
+      { version: 1, units: { unsupported_unit: '1' } as never },
+      100_000n,
+      1,
+      observedOne,
+    )).toThrow('Unsupported billing unit');
+    expect(() => verifyUnitBillingUsage(
+      modelAt(0.10),
+      context,
+      { version: 1, units: { output_images: '2' } },
+      200_000n,
+      1,
+      observedOne,
+    )).toThrow('response delivered 1');
+    expect(() => verifyUnitBillingUsage(modelAt(0), context, oneImage, 1n, 1, observedOne))
+      .toThrow('Positive unit billing cost recomputed to zero');
+    for (const multiplier of [0, -1, Number.NaN, Number.POSITIVE_INFINITY, Number.MAX_VALUE]) {
+      expect(() => verifyUnitBillingUsage(modelAt(0.10), context, oneImage, 100_000n, multiplier, observedOne))
+        .toThrow('Seller unit billing cost 100000 exceeds buyer estimate 100000');
+    }
   });
 });

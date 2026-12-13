@@ -12,10 +12,18 @@ import { toPeerId } from '../src/types/peer.js';
 import { captureUnitBillingContext, computeCostUsdc, usageForBilling, type ServicePricing } from '@antseed/buyer-core';
 import { evaluateUnitBilling, maxAcceptableClaim, type UnitBillingModelV1 } from '@antseed/protocol/billing';
 import { BuyerPaymentNegotiator } from '../src/payments/buyer-payment-negotiator.js';
-import { computeOneOffChannelPlan, type NeedAuthPayload, type SpendingAuthPayload } from '@antseed/protocol/messages';
+import { computeOneOffChannelPlan, type NeedAuthPayload, type PaymentRequiredPayload, type SpendingAuthPayload } from '@antseed/protocol/messages';
+import { encodePaymentRequired } from '@antseed/protocol/payment-codec';
 import { decodeSpendingAuthMetadata, getServiceMetadataId, MAX_METADATA_SERVICES, OTHER_SERVICES_METADATA_ID } from '@antseed/protocol/signatures';
 import { decodeMetadata, encodeMetadata } from '../src/discovery/metadata-codec.js';
 import { METADATA_VERSION, type PeerMetadata } from '../src/discovery/peer-metadata.js';
+import { SellerRequestHandler } from '../src/seller-request-handler.js';
+import { decodeFrame } from '../src/p2p/message-protocol.js';
+import { decodeHttpResponse, encodeHttpRequest } from '../src/proxy/request-codec.js';
+import { MessageType } from '../src/types/protocol.js';
+import { VerificationMux } from '../src/verification/index.js';
+import type { Provider } from '../src/interfaces/seller-provider.js';
+import type { SerializedHttpRequest } from '../src/types/http.js';
 
 /** maxPerRequestUsdc: the most the buyer signs beyond cost it has verified ($0.05). */
 const WINDOW = 50_000n;
@@ -131,6 +139,7 @@ describe('BuyerPaymentManager: claimed cost against the buyer\'s own cost', () =
     cost: bigint,
     tokens: bigint = cost,
     billingUsage?: NeedAuthPayload['billingUsage'],
+    requiredCumulative: bigint = signed() + cost,
   ): Promise<void> => manager.handleNeedAuth(sellerPeerId, {
     channelId,
     requestId,
@@ -139,7 +148,7 @@ describe('BuyerPaymentManager: claimed cost against the buyer\'s own cost', () =
     freshInputTokens: tokens.toString(),
     cachedInputTokens: '0',
     outputTokens: '0',
-    requiredCumulativeAmount: (signed() + cost).toString(),
+    requiredCumulativeAmount: requiredCumulative.toString(),
     currentAcceptedCumulative: signed().toString(),
     deposit: reserve.toString(),
     ...(billingUsage ? { billingUsage } : {}),
@@ -255,8 +264,8 @@ describe('BuyerPaymentManager: claimed cost against the buyer\'s own cost', () =
     });
   });
 
-  describe('a NeedAuth whose cost is above what its own tokens price to (an upward reprice mid-channel)', () => {
-    it('a 1.25x claim is not refused: verified cost is capped at the buyer\'s cost and the rest signed inside the overdraft window', async () => {
+  describe('a NeedAuth whose cost is above the buyer\'s price (pure price mismatch vs record-capped overclaim)', () => {
+    it('caps verified cost, signed amount, and service attribution at buyer price plus rounding on a 1.25x pure price mismatch', async () => {
       vi.stubEnv('ANTSEED_DEBUG', '1');
       const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
       manager.trackRequestService('reprice', 'example-model');
@@ -264,21 +273,21 @@ describe('BuyerPaymentManager: claimed cost against the buyer\'s own cost', () =
       await sellerClaims('reprice', 125_000n, OWN_COST);
       expect(sent).toHaveLength(1);
       expect(manager.getVerifiedCost(sellerPeerId)).toBe(OWN_COST + ROUNDING);
-      expect(signed()).toBe(125_000n);
-      expect(BigInt(sent[0]!.cumulativeAmount)).toBe(125_000n);
+      expect(signed()).toBe(OWN_COST + ROUNDING);
+      expect(BigInt(sent[0]!.cumulativeAmount)).toBe(OWN_COST + ROUNDING);
 
       const serviceId = getServiceMetadataId('example-model');
       expect(store.getServiceTotals(channelId)).toEqual([
         expect.objectContaining({
           serviceId,
-          cumulativeAmount: '125000',
+          cumulativeAmount: (OWN_COST + ROUNDING).toString(),
           cumulativeRequestCount: '1',
         }),
       ]);
       expect(decodeSpendingAuthMetadata(sent[0]!.metadata).services).toEqual([
         expect.objectContaining({
           serviceId,
-          cumulativeAmount: 125_000n,
+          cumulativeAmount: OWN_COST + ROUNDING,
           cumulativeRequestCount: 1n,
         }),
       ]);
@@ -290,6 +299,276 @@ describe('BuyerPaymentManager: claimed cost against the buyer\'s own cost', () =
       expect(capLine).not.toContain(sellerPeerId);
       expect(capLine).toContain(String(OWN_COST + ROUNDING));
       expect(capLine).not.toMatch(/0x[0-9a-f]{64}/i);
+    });
+
+    it('caps verified and signed on repeated 1.5x pure price mismatches across real seller cumulatives, prompts, 402 catch-ups, and restarts', async () => {
+      // Frame 1: real seller records 150,000 for 100,000 tokens (pure price mismatch, excess = 49,998).
+      manager.trackRequestService('pure-1.5x-1', 'example-model');
+      deliver('pure-1.5x-1', OWN_COST);
+      await sellerClaims('pure-1.5x-1', 150_000n, OWN_COST, undefined, 150_000n);
+      expect(sent).toHaveLength(1);
+      expect(manager.getVerifiedCost(sellerPeerId)).toBe(OWN_COST + ROUNDING);
+      expect(signed()).toBe(OWN_COST + ROUNDING);
+      expect(BigInt(sent[0]!.cumulativeAmount)).toBe(OWN_COST + ROUNDING);
+
+      // Follow-on channel-level catch-up prompt carrying the seller's running 150,000 total
+      // (after the seller already accepted 100,002): stripped excess must NOT draw on overdraft.
+      sent.length = 0;
+      await manager.handleNeedAuth(sellerPeerId, {
+        channelId,
+        requiredCumulativeAmount: '150000',
+        currentAcceptedCumulative: String(OWN_COST + ROUNDING),
+        deposit: reserve.toString(),
+      }, mux);
+      expect(sent).toHaveLength(0);
+      expect(signed()).toBe(OWN_COST + ROUNDING);
+
+      // If the seller never received our 100,002 SpendingAuth (currentAcceptedCumulative: 0),
+      // the catch-up prompt resends the already-signed 100,002 without advancing into overdraft.
+      await manager.handleNeedAuth(sellerPeerId, {
+        channelId,
+        requiredCumulativeAmount: '150000',
+        currentAcceptedCumulative: '0',
+        deposit: reserve.toString(),
+      }, mux);
+      expect(sent).toHaveLength(1);
+      expect(BigInt(sent[0]!.cumulativeAmount)).toBe(OWN_COST + ROUNDING);
+      expect(signed()).toBe(OWN_COST + ROUNDING);
+
+      // 402 catch-up retry targeting the seller's running 150,000 makes no progress and triggers no top-up
+      // (letting BuyerPaymentNegotiator retire the channel for a new price agreement).
+      sent.length = 0;
+      await manager.extendCurrentSpendingAuth(sellerPeerId, 50_000n, mux, 150_000n);
+      expect(sent).toHaveLength(0);
+      expect(signed()).toBe(OWN_COST + ROUNDING);
+
+      // Frame 2: second 1.5x pure price mismatch with the real seller's cumulative (300,000 = 150,000 + 150,000).
+      manager.trackRequestService('pure-1.5x-2', 'example-model');
+      deliver('pure-1.5x-2', OWN_COST);
+      await sellerClaims('pure-1.5x-2', 150_000n, OWN_COST, undefined, 300_000n);
+      const afterTwo = 2n * (OWN_COST + ROUNDING);
+      expect(sent).toHaveLength(1);
+      expect(manager.getVerifiedCost(sellerPeerId)).toBe(afterTwo);
+      expect(signed()).toBe(afterTwo);
+      const serviceId = getServiceMetadataId('example-model');
+      expect(store.getServiceTotals(channelId)).toEqual([
+        expect.objectContaining({
+          serviceId,
+          cumulativeAmount: afterTwo.toString(),
+          cumulativeRequestCount: '2',
+        }),
+      ]);
+      expect(decodeSpendingAuthMetadata(sent[0]!.metadata).services).toEqual([
+        expect.objectContaining({
+          serviceId,
+          cumulativeAmount: afterTwo,
+          cumulativeRequestCount: 2n,
+        }),
+      ]);
+
+      // Frame 3: an honest 50,000 response on the same channel (seller cumulative 350,000) is paid in full
+      // while the earlier 99,996 stripped excess stays excluded.
+      sent.length = 0;
+      manager.trackRequestService('honest-3', 'example-model');
+      deliver('honest-3', 50_000n);
+      await sellerClaims('honest-3', 50_000n, 50_000n, undefined, 350_000n);
+      const afterThree = afterTwo + 50_000n;
+      expect(sent).toHaveLength(1);
+      expect(manager.getVerifiedCost(sellerPeerId)).toBe(afterThree);
+      expect(signed()).toBe(afterThree);
+
+      // Across a buyer restart, the persisted priceMismatchExcess checkpoint still blocks a 350,000 prompt.
+      store.close();
+      store = new ChannelStore(tempDir);
+      manager = createManager();
+      sent.length = 0;
+      await manager.handleNeedAuth(sellerPeerId, {
+        channelId,
+        requiredCumulativeAmount: '350000',
+        currentAcceptedCumulative: afterThree.toString(),
+        deposit: reserve.toString(),
+      }, mux);
+      expect(sent).toHaveLength(0);
+      expect(signed()).toBe(afterThree);
+    });
+
+    it('strips only the pure price-mismatch excess while signing prior unpaid verified catch-up', async () => {
+      await newManager({ maxPerRequestUsdc: WINDOW, maxReserveAmountUsdc: 20_000n });
+      let available = 0n;
+      vi.spyOn(manager, 'getBalance').mockImplementation(async () => ({ available, reserved: reserve }));
+      manager.setChannelDepositReader(async () => reserve);
+
+      // Prior honest response (40,000) reserve-capped at 20,000 (20,000 unpaid verified + 20,000 deferred).
+      manager.trackRequestService('prior-r1', 'model-a');
+      deliver('prior-r1', 40_000n, 'model-a');
+      await sellerClaims('prior-r1', 40_000n, 40_000n);
+      expect(signed()).toBe(20_000n);
+      expect(manager.getVerifiedCost(sellerPeerId)).toBe(40_000n);
+
+      // Top up reserve ceiling, then seller sends a 1.5x pure price mismatch for r2 (100,000 tokens, claims 150,000)
+      // with requiredCumulativeAmount = 40,000 + 150,000 = 190,000.
+      available = 1_000_000n;
+      reserve = 1_000_000n;
+      await manager.reconcileReserveAmount(sellerPeerId, reserve);
+      sent.length = 0;
+
+      manager.trackRequestService('pure-r2', 'model-b');
+      deliver('pure-r2', OWN_COST, 'model-b');
+      await manager.handleNeedAuth(sellerPeerId, {
+        channelId,
+        requestId: 'pure-r2',
+        lastRequestCost: '150000',
+        inputTokens: OWN_COST.toString(),
+        freshInputTokens: OWN_COST.toString(),
+        cachedInputTokens: '0',
+        outputTokens: '0',
+        requiredCumulativeAmount: '190000',
+        currentAcceptedCumulative: '20000',
+        deposit: reserve.toString(),
+      }, mux);
+
+      const expected = 40_000n + OWN_COST + ROUNDING;
+      expect(sent).toHaveLength(1);
+      expect(manager.getVerifiedCost(sellerPeerId)).toBe(expected);
+      expect(signed()).toBe(expected);
+      const services = new Map(
+        decodeSpendingAuthMetadata(sent[0]!.metadata).services.map((row) => [row.serviceId, row.cumulativeAmount]),
+      );
+      expect(services.get(getServiceMetadataId('model-a'))).toBe(40_000n);
+      expect(services.get(getServiceMetadataId('model-b'))).toBe(OWN_COST + ROUNDING);
+    });
+
+    it('handles reserve-ceiling and headroom-covered pure price mismatches without overpaying or triggering a spurious top-up', async () => {
+      // Reserve ceiling 120,000: pure price mismatch (100,000 tokens claiming 150,000) has signingTarget 100,002 <= 120,000,
+      // so it must sign 100,002 rather than jumping to the 120,000 ceiling.
+      await newManager({ maxPerRequestUsdc: WINDOW, maxReserveAmountUsdc: 120_000n });
+      let available = 0n;
+      vi.spyOn(manager, 'getBalance').mockImplementation(async () => ({ available, reserved: reserve }));
+      manager.setChannelDepositReader(async () => reserve);
+
+      manager.trackRequestService('ceil-pure', 'model-a');
+      deliver('ceil-pure', OWN_COST, 'model-a');
+      await sellerClaims('ceil-pure', 150_000n, OWN_COST, undefined, 150_000n);
+      expect(signed()).toBe(OWN_COST + ROUNDING);
+      expect(manager.getVerifiedCost(sellerPeerId)).toBe(OWN_COST + ROUNDING);
+
+      // With buyer balance available and minAdvance (150,002) above the 120,000 ceiling,
+      // a 402 targeting the seller's running 150,000 (already covered once 49,998 excess is stripped)
+      // must make no progress and send no spurious ReserveAuth top-up.
+      available = 1_000_000n;
+      sent.length = 0;
+      await manager.extendCurrentSpendingAuth(sellerPeerId, 50_000n, mux, 150_000n);
+      expect(sent).toHaveLength(0);
+      expect(manager.hasPendingReserveAuth(sellerPeerId)).toBe(false);
+      expect(signed()).toBe(OWN_COST + ROUNDING);
+
+      // Headroom-covered pure price mismatch: buyer already signed 50,000 headroom, response costs 30,000,
+      // seller claims 60,000 (required 60,000 > 50,000, but stripped signingTarget 30,002 <= 50,000).
+      // Must count 30,002 verified and defer attribution without advancing signed beyond 50,000.
+      await newManager({ maxPerRequestUsdc: WINDOW, maxReserveAmountUsdc: RESERVE });
+      await manager.handleNeedAuth(sellerPeerId, {
+        channelId,
+        requiredCumulativeAmount: '50000',
+        currentAcceptedCumulative: '0',
+        deposit: reserve.toString(),
+      }, mux);
+      expect(signed()).toBe(50_000n);
+      sent.length = 0;
+
+      manager.trackRequestService('headroom-pure', 'model-b');
+      deliver('headroom-pure', 30_000n, 'model-b');
+      await manager.handleNeedAuth(sellerPeerId, {
+        channelId,
+        requestId: 'headroom-pure',
+        lastRequestCost: '60000',
+        inputTokens: '30000',
+        freshInputTokens: '30000',
+        cachedInputTokens: '0',
+        outputTokens: '0',
+        requiredCumulativeAmount: '60000',
+        currentAcceptedCumulative: '50000',
+        deposit: reserve.toString(),
+      }, mux);
+      expect(sent).toHaveLength(0);
+      expect(signed()).toBe(50_000n);
+      expect(manager.getVerifiedCost(sellerPeerId)).toBe(30_002n);
+
+      const closeReq = await manager.buildCloseChannelRequest(sellerPeerId);
+      expect(closeReq.cumulativeAmount).toBe('50000');
+      expect(decodeSpendingAuthMetadata(closeReq.metadata!).services).toEqual([
+        expect.objectContaining({
+          serviceId: getServiceMetadataId('model-b'),
+          cumulativeAmount: 30_002n,
+        }),
+      ]);
+    });
+
+    it('floors 402 catch-up at verified cost plus payable open ledger records when a seller forgave earlier price-mismatch excess', async () => {
+      // Request 1: 1.5x pure price mismatch (100,000 buyer cost, 150,000 claim) -> signs 100,002, stores 49,998 excess.
+      manager.trackRequestService('forgive-1', 'model-a');
+      deliver('forgive-1', OWN_COST, 'model-a');
+      await sellerClaims('forgive-1', 150_000n, OWN_COST, undefined, 150_000n);
+      expect(signed()).toBe(OWN_COST + ROUNDING);
+      expect(manager.getVerifiedCost(sellerPeerId)).toBe(OWN_COST + ROUNDING);
+
+      // Request 2: honest 50,000 response delivered into the open ledger, whose NeedAuth was lost.
+      // A seller that forgave the 49,998 excess sends a 402 targeting 150,002 (100,002 + 50,000):
+      // flooring at verifiedCost + payableOpen (150,002) signs the full 150,002 instead of 100,004.
+      manager.trackRequestService('forgive-2', 'model-b');
+      deliver('forgive-2', 50_000n, 'model-b');
+      sent.length = 0;
+      await manager.extendCurrentSpendingAuth(sellerPeerId, 10_000n, mux, 150_002n);
+      expect(sent).toHaveLength(1);
+      expect(BigInt(sent[0]!.cumulativeAmount)).toBe(150_002n);
+      expect(signed()).toBe(150_002n);
+    });
+
+    it('keeps overdraft-window signing for record-capped claims whose reported tokens exceed the buyer record (1.25x and repeated 1.5x)', async () => {
+      manager.trackRequestService('record-cap-1', 'example-model');
+      deliver('record-cap-1', OWN_COST);
+      await sellerClaims('record-cap-1', 125_000n, 125_000n);
+      expect(sent).toHaveLength(1);
+      expect(manager.getVerifiedCost(sellerPeerId)).toBe(OWN_COST + ROUNDING);
+      expect(signed()).toBe(125_000n);
+      expect(decodeSpendingAuthMetadata(sent[0]!.metadata).services).toEqual([
+        expect.objectContaining({
+          serviceId: getServiceMetadataId('example-model'),
+          cumulativeAmount: 125_000n,
+          cumulativeRequestCount: 1n,
+        }),
+      ]);
+
+      // Fresh channel: two 1.5x record-capped claims (seller's reported tokens price to 150,000 > buyer's 100,000)
+      // verify 200,004 and sign 250,004 (bounded by one overdraft window).
+      await newManager();
+      manager.trackRequestService('first', 'example-model');
+      deliver('first', OWN_COST);
+      await sellerClaims('first', 150_000n, 150_000n);
+      expect(sent).toHaveLength(1);
+      expect(manager.getVerifiedCost(sellerPeerId)).toBe(OWN_COST + ROUNDING);
+      expect(signed()).toBe(150_000n);
+
+      manager.trackRequestService('second', 'example-model');
+      deliver('second', OWN_COST);
+      await sellerClaims('second', 150_000n, 150_000n);
+      const verified = manager.getVerifiedCost(sellerPeerId);
+      expect(verified).toBe(2n * (OWN_COST + ROUNDING));
+      expect(signed()).toBe(verified + WINDOW);
+      const serviceId = getServiceMetadataId('example-model');
+      expect(store.getServiceTotals(channelId)).toEqual([
+        expect.objectContaining({
+          serviceId,
+          cumulativeAmount: (verified + WINDOW).toString(),
+          cumulativeRequestCount: '2',
+        }),
+      ]);
+      expect(decodeSpendingAuthMetadata(sent[1]!.metadata).services).toEqual([
+        expect.objectContaining({
+          serviceId,
+          cumulativeAmount: verified + WINDOW,
+          cumulativeRequestCount: 2n,
+        }),
+      ]);
     });
 
     it('attributes only the response claim to its service when signedDelta includes unrelated catch-up or headroom', async () => {
@@ -312,15 +591,15 @@ describe('BuyerPaymentManager: claimed cost against the buyer\'s own cost', () =
       expect(signed()).toBe(30_000n);
       expect(manager.getVerifiedCost(sellerPeerId)).toBe(10_000n);
 
-      // Repriced response (buyer cost 10,000, seller claims 15,000) accompanied by 5,000 of extra catch-up/headroom (signedDelta = 20,000).
-      manager.trackRequestService('catchup-repriced', 'model-repriced');
-      deliver('catchup-repriced', 10_000n, 'model-repriced');
+      // Record-capped response (buyer cost 10,000, seller reports 15,000 tokens and claims 15,000) accompanied by 5,000 extra headroom (signedDelta = 20,000).
+      manager.trackRequestService('catchup-record-capped', 'model-record-capped');
+      deliver('catchup-record-capped', 10_000n, 'model-record-capped');
       await manager.handleNeedAuth(sellerPeerId, {
         channelId,
-        requestId: 'catchup-repriced',
+        requestId: 'catchup-record-capped',
         lastRequestCost: '15000',
-        inputTokens: '10000',
-        freshInputTokens: '10000',
+        inputTokens: '15000',
+        freshInputTokens: '15000',
         cachedInputTokens: '0',
         outputTokens: '0',
         requiredCumulativeAmount: '50000',
@@ -331,8 +610,29 @@ describe('BuyerPaymentManager: claimed cost against the buyer\'s own cost', () =
       expect(signed()).toBe(50_000n);
       expect(manager.getVerifiedCost(sellerPeerId)).toBe(20_002n);
 
-      // Mismatch-stripped frame (buyer recorded a zero-cost cut-off attempt, seller claims 10,000):
-      // signed inside overdraft as a prompt, but attributes 0 spend and 0 requests to its service.
+      // Pure price-mismatch response (buyer cost 10,000, seller reports 10,000 tokens and claims 15,000)
+      // accompanied by 5,000 extra headroom (required 70,000 -> stripped by 4,998 to 65,002; service gets 10,002).
+      manager.trackRequestService('catchup-pure-mismatch', 'model-pure-mismatch');
+      deliver('catchup-pure-mismatch', 10_000n, 'model-pure-mismatch');
+      await manager.handleNeedAuth(sellerPeerId, {
+        channelId,
+        requestId: 'catchup-pure-mismatch',
+        lastRequestCost: '15000',
+        inputTokens: '10000',
+        freshInputTokens: '10000',
+        cachedInputTokens: '0',
+        outputTokens: '0',
+        requiredCumulativeAmount: '70000',
+        currentAcceptedCumulative: '50000',
+        deposit: reserve.toString(),
+      }, mux);
+      expect(sent).toHaveLength(3);
+      expect(signed()).toBe(65_002n);
+      expect(manager.getVerifiedCost(sellerPeerId)).toBe(30_004n);
+
+      // Mismatch-stripped frame (buyer recorded a zero-cost cut-off attempt, seller claims 10,000 on top of its 70,000 running total):
+      // stripping the prior 4,998 pure price-mismatch excess leaves 75,002, signed inside overdraft as a prompt,
+      // while attributing 0 spend and 0 requests to its service.
       manager.trackRequestService('mismatch-cutoff', 'model-cutoff');
       manager.recordDeliveredResponse(sellerPeerId, 'mismatch-cutoff', { costUsdc: 0n, cutOff: true, service: 'model-cutoff' });
       await manager.handleNeedAuth(sellerPeerId, {
@@ -343,24 +643,29 @@ describe('BuyerPaymentManager: claimed cost against the buyer\'s own cost', () =
         freshInputTokens: '10000',
         cachedInputTokens: '0',
         outputTokens: '0',
-        requiredCumulativeAmount: '60000',
-        currentAcceptedCumulative: '50000',
+        requiredCumulativeAmount: '80000',
+        currentAcceptedCumulative: '65002',
         deposit: reserve.toString(),
       }, mux);
-      expect(sent).toHaveLength(3);
-      expect(signed()).toBe(60_000n);
-      expect(manager.getVerifiedCost(sellerPeerId)).toBe(20_002n);
+      expect(sent).toHaveLength(4);
+      expect(signed()).toBe(75_002n);
+      expect(manager.getVerifiedCost(sellerPeerId)).toBe(30_004n);
 
       const honestId = getServiceMetadataId('model-honest');
-      const repricedId = getServiceMetadataId('model-repriced');
+      const recordCappedId = getServiceMetadataId('model-record-capped');
+      const pureMismatchId = getServiceMetadataId('model-pure-mismatch');
       const cutoffId = getServiceMetadataId('model-cutoff');
       const storedById = new Map(store.getServiceTotals(channelId).map((row) => [row.serviceId, row]));
       expect(storedById.get(honestId)).toEqual(expect.objectContaining({
         cumulativeAmount: '10000',
         cumulativeRequestCount: '1',
       }));
-      expect(storedById.get(repricedId)).toEqual(expect.objectContaining({
+      expect(storedById.get(recordCappedId)).toEqual(expect.objectContaining({
         cumulativeAmount: '15000',
+        cumulativeRequestCount: '1',
+      }));
+      expect(storedById.get(pureMismatchId)).toEqual(expect.objectContaining({
+        cumulativeAmount: '10002',
         cumulativeRequestCount: '1',
       }));
       expect(storedById.get(cutoffId)).toEqual(expect.objectContaining({
@@ -371,47 +676,16 @@ describe('BuyerPaymentManager: claimed cost against the buyer\'s own cost', () =
         decodeSpendingAuthMetadata(sent[sent.length - 1]!.metadata).services.map((row) => [row.serviceId, row]),
       );
       expect(metadataById.get(honestId)?.cumulativeAmount).toBe(10_000n);
-      expect(metadataById.get(repricedId)?.cumulativeAmount).toBe(15_000n);
+      expect(metadataById.get(recordCappedId)?.cumulativeAmount).toBe(15_000n);
+      expect(metadataById.get(pureMismatchId)?.cumulativeAmount).toBe(10_002n);
       expect(metadataById.get(cutoffId)?.cumulativeAmount).toBe(0n);
     });
 
-    it('a 1.5x claim is not refused, and a second one stays bounded by the overdraft window', async () => {
-      manager.trackRequestService('first', 'example-model');
-      deliver('first', OWN_COST);
-      await sellerClaims('first', 150_000n, OWN_COST);
-      expect(sent).toHaveLength(1);
-      expect(manager.getVerifiedCost(sellerPeerId)).toBe(OWN_COST + ROUNDING);
-      expect(signed()).toBe(150_000n);
-
-      manager.trackRequestService('second', 'example-model');
-      deliver('second', OWN_COST);
-      await sellerClaims('second', 150_000n, OWN_COST);
-      const verified = manager.getVerifiedCost(sellerPeerId);
-      expect(verified).toBe(2n * (OWN_COST + ROUNDING));
-      expect(signed()).toBe(verified + WINDOW);
-      // Only the signed portion (150,000 + 100,004 = 250,004) is attributed — never the unsigned part of the second claim.
-      const serviceId = getServiceMetadataId('example-model');
-      expect(store.getServiceTotals(channelId)).toEqual([
-        expect.objectContaining({
-          serviceId,
-          cumulativeAmount: (verified + WINDOW).toString(),
-          cumulativeRequestCount: '2',
-        }),
-      ]);
-      expect(decodeSpendingAuthMetadata(sent[1]!.metadata).services).toEqual([
-        expect.objectContaining({
-          serviceId,
-          cumulativeAmount: verified + WINDOW,
-          cumulativeRequestCount: 2n,
-        }),
-      ]);
-    });
-
-    it('keeps total attributed service spend at or below signed cumulative when post-response signing counts a response after a repriced NeedAuth', async () => {
-      // 1. Repriced NeedAuth signs 125,000 (verified 100,002) and attributes all 125,000 to model-a.
+    it('keeps total attributed service spend at or below signed cumulative when post-response signing counts a response after a record-capped NeedAuth', async () => {
+      // 1. Record-capped NeedAuth signs 125,000 (verified 100,002) and attributes all 125,000 to model-a.
       manager.trackRequestService('reprice-a', 'model-a');
       deliver('reprice-a', OWN_COST, 'model-a');
-      await sellerClaims('reprice-a', 125_000n, OWN_COST);
+      await sellerClaims('reprice-a', 125_000n, 125_000n);
       expect(signed()).toBe(125_000n);
       expect(manager.getVerifiedCost(sellerPeerId)).toBe(OWN_COST + ROUNDING);
 
@@ -444,12 +718,12 @@ describe('BuyerPaymentManager: claimed cost against the buyer\'s own cost', () =
       expect(metadataSum).toBe(140_002n);
     });
 
-    it('keeps total attributed service spend at or below signed cumulative when catch-up extension reopens a response after a repriced NeedAuth', async () => {
-      // 1. Repriced NeedAuth signs 150,002 (exhausting the overdraft window: verified 100,002, maxSignable 150,002)
+    it('keeps total attributed service spend at or below signed cumulative when catch-up extension reopens a response after a record-capped NeedAuth', async () => {
+      // 1. Record-capped NeedAuth signs 150,002 (exhausting the overdraft window: verified 100,002, maxSignable 150,002)
       //    and attributes all 150,002 to model-a.
       manager.trackRequestService('reprice-a', 'model-a');
       deliver('reprice-a', OWN_COST, 'model-a');
-      await sellerClaims('reprice-a', OWN_COST + ROUNDING + WINDOW, OWN_COST);
+      await sellerClaims('reprice-a', OWN_COST + ROUNDING + WINDOW, OWN_COST + ROUNDING + WINDOW);
       expect(signed()).toBe(150_002n);
 
       // 2. Response on model-b (cost 40,000) is missed; with the overdraft window collapsed, a 402 catch-up
@@ -688,7 +962,45 @@ describe('BuyerPaymentManager: claimed cost against the buyer\'s own cost', () =
       expect(manager.getVerifiedCost(sellerPeerId)).toBe(0n);
     });
 
-    it('refuses a unit-billed image claim above the buyer\'s price plus rounding, and pays the buyer\'s price at its own signing', async () => {
+    it('refuses invalid unit usage evidence (unparseable, unsupported, negative, overflow, or over-observed counts, or negative cost)', async () => {
+      const invalidCases: Array<{
+        id: string;
+        lastRequestCost: string;
+        requiredCumulativeAmount: string;
+        billingUsage: NeedAuthPayload['billingUsage'];
+      }> = [
+        { id: 'img-unparseable', lastRequestCost: '40000', requiredCumulativeAmount: '40000', billingUsage: { version: 1, units: { output_images: 'abc' } } },
+        { id: 'img-unsupported', lastRequestCost: '40000', requiredCumulativeAmount: '40000', billingUsage: { version: 1, units: { bogus_units: '1' } as never } },
+        { id: 'img-negative-count', lastRequestCost: '40000', requiredCumulativeAmount: '40000', billingUsage: { version: 1, units: { output_images: '-1' } } },
+        { id: 'img-overflow-count', lastRequestCost: '40000', requiredCumulativeAmount: '40000', billingUsage: { version: 1, units: { output_images: '9007199254740993' } } },
+        { id: 'img-over-observed', lastRequestCost: '80000', requiredCumulativeAmount: '80000', billingUsage: { version: 1, units: { output_images: '2' } } },
+        { id: 'img-negative-cost', lastRequestCost: '-100', requiredCumulativeAmount: '40000', billingUsage: { version: 1, units: { output_images: '1' } } },
+        { id: 'img-malformed-cost', lastRequestCost: 'not-a-number', requiredCumulativeAmount: '40000', billingUsage: { version: 1, units: { output_images: '1' } } },
+      ];
+      for (const c of invalidCases) {
+        trackImage(c.id);
+        manager.recordObservedUnitUsage(c.id, { units: { output_images: 1 } });
+        manager.recordDeliveredResponse(sellerPeerId, c.id, { costUsdc: 40_000n });
+        await manager.handleNeedAuth(sellerPeerId, {
+          channelId,
+          requestId: c.id,
+          requiredCumulativeAmount: c.requiredCumulativeAmount,
+          currentAcceptedCumulative: '0',
+          deposit: RESERVE.toString(),
+          lastRequestCost: c.lastRequestCost,
+          inputTokens: '0',
+          outputTokens: '0',
+          billingUsage: c.billingUsage,
+        }, mux);
+      }
+      expect(sent).toHaveLength(0);
+      expect(manager.getVerifiedCost(sellerPeerId)).toBe(0n);
+      expect(signed()).toBe(0n);
+    });
+
+    it('authorizes the buyer\'s snapshot price plus rounding on a valid unit-billed image price mismatch without signing the excess', async () => {
+      vi.stubEnv('ANTSEED_DEBUG', '1');
+      const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
       trackImage('image-over');
       manager.recordObservedUnitUsage('image-over', { units: { output_images: 1 } });
       manager.recordDeliveredResponse(sellerPeerId, 'image-over', { costUsdc: 40_000n });
@@ -704,9 +1016,13 @@ describe('BuyerPaymentManager: claimed cost against the buyer\'s own cost', () =
         outputTokens: '0',
         billingUsage: { version: 1, units: { output_images: '1' } },
       }, mux);
-      expect(sent).toHaveLength(0);
-      expect(manager.getVerifiedCost(sellerPeerId)).toBe(0n);
+      expect(sent).toHaveLength(1);
+      expect(manager.getVerifiedCost(sellerPeerId)).toBe(40_002n);
+      expect(signed()).toBe(40_002n);
+      expect(BigInt(sent[0]!.cumulativeAmount)).toBe(40_002n);
+      expect(warn).toHaveBeenCalled();
 
+      // Post-response signing afterward does not double-count the already-paid image.
       const { payload } = await manager.signPerRequestAuth(sellerPeerId, {
         requestId: 'image-over',
         inputBytes: new Uint8Array(0),
@@ -718,10 +1034,10 @@ describe('BuyerPaymentManager: claimed cost against the buyer\'s own cost', () =
         unitUsage: { units: { output_images: 1 } },
         service: 'example-image',
       });
-      expect(BigInt(payload.cumulativeAmount)).toBe(40_000n);
+      expect(BigInt(payload.cumulativeAmount)).toBe(40_002n);
     });
 
-    it('refuses a one-off video NeedAuth whose reported seconds price below the video\'s price, and signs the honest report', async () => {
+    it('refuses a one-off video NeedAuth whose reported seconds price below the video\'s price or whose price differs, and signs the exact honest report', async () => {
       const unitModel = { version: 1 as const, components: [{ unit: 'video_seconds' as const, priceUsd: 0.1 }] };
       const captured = captureUnitBillingContext({
         sellerPeerId,
@@ -744,13 +1060,13 @@ describe('BuyerPaymentManager: claimed cost against the buyer\'s own cost', () =
       manager.trackVideoRetrieve(sellerPeerId, 'venice-video', 'job-1', 'video-retrieve');
       manager.recordVideoDelivered(sellerPeerId, 'venice-video', 'job-1', 'video-retrieve');
       sent.length = 0;
-      const needAuth = (seconds: string): NeedAuthPayload => ({
+      const needAuth = (seconds: string, price = '800000'): NeedAuthPayload => ({
         channelId: oneOff,
         requestId: 'video-retrieve',
-        requiredCumulativeAmount: '800000',
+        requiredCumulativeAmount: price,
         currentAcceptedCumulative: '0',
         deposit: '800000',
-        lastRequestCost: '800000',
+        lastRequestCost: price,
         inputTokens: '0',
         outputTokens: '0',
         billingUsage: { version: 1, units: { video_seconds: seconds } },
@@ -760,62 +1076,36 @@ describe('BuyerPaymentManager: claimed cost against the buyer\'s own cost', () =
       await manager.handleNeedAuth(sellerPeerId, needAuth('6'), mux);
       expect(sent, 'signed a video charge its own report prices lower').toHaveLength(0);
 
+      // Even with all 8 seconds reported, a one-off video price above the agreed $0.80 is refused strictly.
+      await manager.handleNeedAuth(sellerPeerId, needAuth('8', '880000'), mux);
+      expect(sent, 'signed a one-off video charge above its exact advertised price').toHaveLength(0);
+
       await manager.handleNeedAuth(sellerPeerId, needAuth('8'), mux);
       expect(sent).toHaveLength(1);
       expect(sent[0]!.cumulativeAmount).toBe('800000');
     });
 
-    it('accepts an honest hybrid token+unit claim when float32 metadata quantization rounds both components up by one base unit, and refuses one base unit above both rounding allowances', async () => {
+    it('caps a pure-unit image overclaim at the images\' rounding allowance alone, and bounds a fabricated token+unit split on a pure-unit answer by overdraft', async () => {
       vi.stubEnv('ANTSEED_DEBUG', '1');
       const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
-
-      // Both configured prices exceed float32 precision so announcedPrice(f32) drops
-      // each component just below a half base unit: 300 tokens (2,004 vs 2,003) and
-      // 6 images (40,003 vs 40,002).
-      const { seller, buyer } = announceImageService({ inputUsdPerMillion: 6.678333334, outputUsdPerMillion: 0 }, 0.00666708334);
-      const context = imageContext();
-      const sellerTokenCost = computeCostUsdc(300, 0, seller.tokenPricing, 0);
-      const sellerUnitCost = evaluateUnitBilling(seller.unitModel, context, { units: { output_images: 6 } });
-      const buyerTokenCost = computeCostUsdc(300, 0, buyer.tokenPricing, 0);
-      const buyerUnitCost = evaluateUnitBilling(buyer.unitModel, context, { units: { output_images: 6 } });
-      expect(sellerTokenCost).toBe(2_004n);
-      expect(buyerTokenCost).toBe(2_003n);
-      expect(sellerUnitCost).toBe(40_003n);
-      expect(buyerUnitCost).toBe(40_002n);
-
-      const sellerTotalCost = sellerTokenCost + sellerUnitCost;
-      expect(sellerTotalCost).toBe(42_007n);
-
+      const { buyer } = announceImageService({ inputUsdPerMillion: 6.678333334, outputUsdPerMillion: 0 }, 0.00666708334);
       const deliverImage = imageDeliverer(buyer.tokenPricing, buyer.unitModel);
-      const imageResponseBody = imageBody(6, { input_tokens: 300, output_tokens: 0 });
 
-      // Honest hybrid claim (42,007 = 2,004 + 40,003 vs buyer's 42,005 = 2,003 + 40,002).
-      deliverImage('hybrid-honest', imageResponseBody);
-      await sellerClaims('hybrid-honest', sellerTotalCost, 300n, SIX_IMAGES);
-      expect(sent).toHaveLength(1);
-      expect(manager.getVerifiedCost(sellerPeerId)).toBe(42_007n);
-      expect(signed()).toBe(42_007n);
-      expect(warn).not.toHaveBeenCalled();
-
-      // One base unit above both components' rounding allowances (2,005 + 40,004 = 42,009) is refused.
-      sent.length = 0;
-      deliverImage('hybrid-over', imageResponseBody);
-      await sellerClaims('hybrid-over', 42_010n, 300n, SIX_IMAGES);
-      expect(sent).toHaveLength(0);
-      expect(manager.getVerifiedCost(sellerPeerId)).toBe(42_007n);
-
-      // A pure unit charge (0 tokens) gets only the images' rounding allowance (40,004): 40,005 is refused.
+      // A pure unit charge (0 tokens) gets only the images' rounding allowance (40,004): 40,005 caps at 40,004 with a warning.
       deliverImage('unit-only-over', imageBody(6));
       await sellerClaims('unit-only-over', 40_005n, 0n, SIX_IMAGES);
-      expect(sent).toHaveLength(0);
-      expect(manager.getVerifiedCost(sellerPeerId)).toBe(42_007n);
+      expect(sent).toHaveLength(1);
+      expect(manager.getVerifiedCost(sellerPeerId)).toBe(40_004n);
+      expect(signed()).toBe(40_004n);
+      expect(warn).toHaveBeenCalled();
 
       // A seller cannot fabricate a token+unit split to gain a second rounding allowance of verified cost
-      // on a pure-unit response: verified cost is capped at 80,002 while the 2 excess units draw from the overdraft window.
+      // on a pure-unit response: verified cost is capped at 80,002 while the 2 excess units draw from the overdraft window
+      // (seller running cumulative is 40,005 + 80,004 = 120,009; stripping the prior 1 base unit leaves 120,008).
       deliverImage('two-images-fake-split', imageBody(2), PRICING, IMAGE_MODEL);
-      await sellerClaims('two-images-fake-split', 80_004n, 40_000n, ONE_IMAGE);
-      expect(manager.getVerifiedCost(sellerPeerId)).toBe(42_007n + 80_002n);
-      expect(signed()).toBe(42_007n + 80_004n);
+      await sellerClaims('two-images-fake-split', 80_004n, 40_000n, ONE_IMAGE, 40_005n + 80_004n);
+      expect(manager.getVerifiedCost(sellerPeerId)).toBe(40_004n + 80_002n);
+      expect(signed()).toBe(40_004n + 80_004n);
     });
 
     // A priced part that float32 metadata quantization rounds to zero on the
@@ -826,6 +1116,19 @@ describe('BuyerPaymentManager: claimed cost against the buyer\'s own cost', () =
     // seller's configured price rounds them up to 1, the buyer's announced
     // decimal down to 0.
     it.each([
+      {
+        name: 'neither part rounds to zero',
+        tokenPricing: { inputUsdPerMillion: 6.678333334, outputUsdPerMillion: 0 },
+        imagePriceUsd: 0.00666708334,
+        tokens: 300,
+        sellerTokenCost: 2_004n,
+        buyerTokenCost: 2_003n,
+        sellerUnitCost: 40_003n,
+        buyerUnitCost: 40_002n,
+        honestClaim: 42_007n,
+        // 2,003 + 2 for the tokens, 40,002 + 2 for the images.
+        maxAllowed: 42_009n,
+      },
       {
         name: 'tokens round down to zero',
         tokenPricing: { inputUsdPerMillion: 0.01428571429, outputUsdPerMillion: 0 },
@@ -865,7 +1168,7 @@ describe('BuyerPaymentManager: claimed cost against the buyer\'s own cost', () =
         // 0 + 1 for each part.
         maxAllowed: 2n,
       },
-    ])('counts and signs an honest hybrid claim in full when $name on the buyer, and refuses one base unit above both rounding allowances', async ({
+    ])('counts and signs an honest hybrid claim in full when $name on the buyer, and caps one base unit above both rounding allowances', async ({
       tokenPricing,
       imagePriceUsd,
       tokens,
@@ -911,13 +1214,14 @@ describe('BuyerPaymentManager: claimed cost against the buyer\'s own cost', () =
         verified += maxAllowed;
       }
 
-      // One base unit above both components' rounding allowances is refused.
+      // One base unit above both components' rounding allowances is capped at maxAllowed (verified and signed), with a warning.
       sent.length = 0;
       deliverImage('over', body);
       await sellerClaims('over', maxAllowed + 1n, BigInt(tokens), SIX_IMAGES);
-      expect(sent).toHaveLength(0);
-      expect(manager.getVerifiedCost(sellerPeerId)).toBe(verified);
-      expect(signed()).toBe(verified);
+      expect(sent).toHaveLength(1);
+      expect(manager.getVerifiedCost(sellerPeerId)).toBe(verified + maxAllowed);
+      expect(signed()).toBe(verified + maxAllowed);
+      expect(warn).toHaveBeenCalled();
     });
 
     it('closes cooperatively at an honest hybrid claim whose token part rounds to zero on the buyer', async () => {
@@ -935,39 +1239,52 @@ describe('BuyerPaymentManager: claimed cost against the buyer\'s own cost', () =
 
     it('gives no rounding unit to free tokens, free input tokens, no tokens, or tokens the delivered answer did not carry', async () => {
       vi.stubEnv('ANTSEED_DEBUG', '1');
-      vi.spyOn(console, 'warn').mockImplementation(() => {});
+      const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
       const { buyer } = announceImageService({ inputUsdPerMillion: 0.01428571429, outputUsdPerMillion: 0 }, 0.00666708334);
       const deliverImage = imageDeliverer(buyer.tokenPricing, buyer.unitModel);
       const thirtyFiveTokensBody = imageBody(6, { input_tokens: 35, output_tokens: 0 });
 
       // Free tokens price to zero on both sides: the images keep their rounding
-      // allowance (40,002 + 2) and the tokens get none, so 40,005 is refused.
-      const verifiedBefore = manager.getVerifiedCost(sellerPeerId);
+      // allowance (40,002 + 2 = 40,004) and the tokens get none, so 40,005 caps at 40,004 (never 40,005).
+      let expectedTotal = 0n;
+      let sellerTotal = 0n;
       deliverImage('free-tokens', thirtyFiveTokensBody, { inputUsdPerMillion: 0, outputUsdPerMillion: 0 });
-      await sellerClaims('free-tokens', 40_005n, 35n, SIX_IMAGES);
-      expect(sent).toHaveLength(0);
-      expect(manager.getVerifiedCost(sellerPeerId)).toBe(verifiedBefore);
+      sellerTotal += 40_005n;
+      await sellerClaims('free-tokens', 40_005n, 35n, SIX_IMAGES, sellerTotal);
+      expectedTotal += 40_004n;
+      expect(sent).toHaveLength(1);
+      expect(manager.getVerifiedCost(sellerPeerId)).toBe(expectedTotal);
+      expect(signed()).toBe(expectedTotal);
 
       // A paid output rate does not make free input tokens a priced component when no output tokens were reported.
       deliverImage('free-input-tokens', thirtyFiveTokensBody, { inputUsdPerMillion: 0, outputUsdPerMillion: 10 });
-      await sellerClaims('free-input-tokens', 40_005n, 35n, SIX_IMAGES);
-      expect(sent).toHaveLength(0);
-      expect(manager.getVerifiedCost(sellerPeerId)).toBe(verifiedBefore);
+      sellerTotal += 40_005n;
+      await sellerClaims('free-input-tokens', 40_005n, 35n, SIX_IMAGES, sellerTotal);
+      expectedTotal += 40_004n;
+      expect(sent).toHaveLength(2);
+      expect(manager.getVerifiedCost(sellerPeerId)).toBe(expectedTotal);
+      expect(signed()).toBe(expectedTotal);
 
       // A positive token rate gives no allowance for zero tokens.
       deliverImage('no-tokens', imageBody(6, { input_tokens: 0, output_tokens: 0 }));
-      await sellerClaims('no-tokens', 40_005n, 0n, SIX_IMAGES);
-      expect(sent).toHaveLength(0);
-      expect(manager.getVerifiedCost(sellerPeerId)).toBe(verifiedBefore);
+      sellerTotal += 40_005n;
+      await sellerClaims('no-tokens', 40_005n, 0n, SIX_IMAGES, sellerTotal);
+      expectedTotal += 40_004n;
+      expect(sent).toHaveLength(3);
+      expect(manager.getVerifiedCost(sellerPeerId)).toBe(expectedTotal);
+      expect(signed()).toBe(expectedTotal);
+      expect(warn).toHaveBeenCalledTimes(3);
 
       // A seller cannot fabricate 35 tokens on an answer that carried none to
       // gain a second rounding unit of verified cost: the buyer's own cost of
       // the delivered answer caps it at 40,004, and the 1 excess unit draws
       // from the overdraft window.
+      const verifiedBefore = manager.getVerifiedCost(sellerPeerId);
       const signedBefore = signed();
       deliverImage('fabricated-tokens', imageBody(6));
-      await sellerClaims('fabricated-tokens', 40_005n, 35n, SIX_IMAGES);
-      expect(sent).toHaveLength(1);
+      sellerTotal += 40_005n;
+      await sellerClaims('fabricated-tokens', 40_005n, 35n, SIX_IMAGES, sellerTotal);
+      expect(sent).toHaveLength(4);
       expect(
         manager.getVerifiedCost(sellerPeerId) - verifiedBefore,
         'verified a rounding unit for tokens the delivered answer did not carry',
@@ -987,6 +1304,227 @@ describe('BuyerPaymentManager: claimed cost against the buyer\'s own cost', () =
       expect(sent).toHaveLength(0);
       expect(manager.getVerifiedCost(sellerPeerId)).toBe(0n);
     });
+
+    it('authorizes the buyer\'s snapshot price plus rounding when seller unit pricing rises between discovery and delivery ($0.10 to $0.11 per image)', async () => {
+      const sellerIdentity = identityFromPrivateKeyHex('11'.repeat(32));
+      sellerPeerId = sellerIdentity.peerId;
+      await newManager();
+
+      const discoveredModel: UnitBillingModelV1 = {
+        version: 1,
+        components: [{ unit: 'output_images', priceUsd: 0.10, match: { size: '1024x1024' } }],
+      };
+      const updatedSellerModel: UnitBillingModelV1 = {
+        version: 1,
+        components: [{ unit: 'output_images', priceUsd: 0.11, match: { size: '1024x1024' } }],
+      };
+      const zeroTokens: ServicePricing = { inputUsdPerMillion: 0, outputUsdPerMillion: 0 };
+
+      const provider: Provider = {
+        name: 'openai',
+        services: ['example-image'],
+        pricing: { defaults: zeroTokens, services: { 'example-image': zeroTokens } },
+        serviceApiProtocols: { 'example-image': ['openai-images'] },
+        serviceUnitBillingModels: { 'example-image': { 'openai-images': discoveredModel } },
+        maxConcurrency: 4,
+        getCapacity: () => ({ current: 0, max: 4 }),
+        handleRequest: vi.fn(async (req: SerializedHttpRequest) => ({
+          requestId: req.requestId,
+          statusCode: 200,
+          headers: { 'content-type': 'application/json' },
+          body: imageBody(1),
+        })),
+      };
+
+      let sellerSpent = 0n;
+      let sellerAccepted = 0n;
+      const sellerPaymentManager = {
+        hasSession: () => true,
+        hasClosingChannel: () => false,
+        getChannelByPeer: () => ({ sessionId: channelId, authMax: reserve.toString() }),
+        waitForPendingAuths: async () => {},
+        getAcceptedCumulative: () => sellerAccepted,
+        getCumulativeSpend: () => sellerSpent,
+        getEffectiveReserveMax: () => reserve,
+        getInFlightReserveCost: () => 0n,
+        isChannelBlocked: () => false,
+        beginBillableRequest: () => {},
+        endBillableRequest: () => {},
+        recordSpend: (_ch: string, amount: bigint) => { sellerSpent += amount; },
+        awaitAcceptedAtLeast: async (_ch: string, required: bigint) => sellerAccepted >= required,
+        getPaymentRequirements: () => ({
+          minBudgetPerRequest: '10000',
+          suggestedAmount: '100000',
+          requestId: 'img-reprice-2',
+          sellerEvmAddress: sellerIdentity.wallet.address,
+          pricing: { defaults: zeroTokens, services: { 'example-image': zeroTokens } },
+        }),
+      };
+
+      const handler = new SellerRequestHandler({
+        identity: sellerIdentity,
+        providers: [provider],
+        sellerPaymentManager: sellerPaymentManager as never,
+        sessionTracker: null,
+        channelsClient: {} as never,
+        announcer: null,
+        emit: () => false,
+      });
+
+      const channelsClient = {
+        getSession: vi.fn(async () => ({
+          buyer: identity.wallet.address,
+          seller: sellerIdentity.wallet.address,
+          deposit: reserve,
+          settled: 0n,
+          metadataHash: '0x' + '00'.repeat(32),
+          deadline: 0n,
+          settledAt: 0n,
+          closeRequestedAt: 0n,
+          status: 1,
+        })),
+      };
+      const negotiator = new BuyerPaymentNegotiator(
+        identity, manager, null, channelsClient as never, store, {}, { emit: vi.fn() },
+      );
+
+      const reqBody = new TextEncoder().encode(JSON.stringify({
+        model: 'example-image',
+        prompt: 'An ant carrying a seed',
+        size: '1024x1024',
+        n: 1,
+      }));
+      const serializedReq: SerializedHttpRequest = {
+        requestId: 'img-reprice-1',
+        method: 'POST',
+        path: '/v1/images/generations',
+        headers: { 'content-type': 'application/json' },
+        body: reqBody,
+      };
+
+      // 1. Buyer tracks the request against the discovered $0.10/image snapshot.
+      negotiator.trackRequestBillingContext(serializedReq, 'example-image', {
+        sellerPeerId,
+        provider: 'openai',
+        service: 'example-image',
+        serviceApiProtocol: 'openai-images',
+        unitModel: discoveredModel,
+        tokenPricing: zeroTokens,
+      });
+      manager.beginPaidRequest(sellerPeerId);
+
+      // 2. Seller raises its live unit price to $0.11/image before the request arrives.
+      provider.serviceUnitBillingModels = { 'example-image': { 'openai-images': updatedSellerModel } };
+
+      const conn = { send: vi.fn(), hasRemoteCapability: vi.fn(() => false) };
+      const sellerNeedAuths: NeedAuthPayload[] = [];
+      const sellerPaymentRequired: PaymentRequiredPayload[] = [];
+      const sellerPayMux = {
+        sendNeedAuth: (payload: NeedAuthPayload) => { sellerNeedAuths.push(payload); },
+        sendPaymentRequired: (payload: PaymentRequiredPayload) => { sellerPaymentRequired.push(payload); },
+      };
+      const { mux: sellerProxyMux } = handler.handleConnection(
+        conn as never,
+        identity.peerId,
+        sellerPayMux as never,
+        new VerificationMux(conn as never),
+      );
+      await sellerProxyMux.handleFrame({
+        type: MessageType.HttpRequest,
+        messageId: 1,
+        payload: encodeHttpRequest(serializedReq),
+      });
+
+      const responseFrame = conn.send.mock.calls
+        .map(([raw]) => decodeFrame(raw)!.message)
+        .find((msg) => msg.type === MessageType.HttpResponse)!;
+      const deliveredHttp = decodeHttpResponse(responseFrame.payload);
+
+      // 3. Buyer observes the delivered image and processes the seller's real $0.11 NeedAuth.
+      negotiator.estimateCostFromResponse(
+        { peerId: toPeerId(sellerPeerId) },
+        deliveredHttp,
+        'example-image',
+        'img-reprice-1',
+        reqBody,
+      );
+      manager.endPaidRequest(sellerPeerId, 'img-reprice-1', true);
+
+      expect(sellerNeedAuths).toHaveLength(1);
+      expect(sellerNeedAuths[0]!.lastRequestCost).toBe('110000');
+      expect(sellerNeedAuths[0]!.billingUsage).toEqual({ version: 1, units: { output_images: '1' } });
+
+      await manager.handleNeedAuth(sellerPeerId, sellerNeedAuths[0]!, mux);
+
+      // Buyer authorizes $0.10 + rounding (100,002) — never $0 and never signing the $0.01 excess.
+      expect(sent).toHaveLength(1);
+      expect(manager.getVerifiedCost(sellerPeerId)).toBe(100_002n);
+      expect(signed()).toBe(100_002n);
+      expect(BigInt(sent[0]!.cumulativeAmount)).toBe(100_002n);
+      expect(decodeSpendingAuthMetadata(sent[0]!.metadata).services).toEqual([
+        expect.objectContaining({
+          serviceId: getServiceMetadataId('example-image'),
+          cumulativeAmount: 100_002n,
+          cumulativeOutputImages: 1n,
+          cumulativeRequestCount: 1n,
+        }),
+      ]);
+
+      // 4. Seller accepts the buyer's 100,002 SpendingAuth, then receives a second request with
+      //    spent (110,000) > accepted (100,002): the seller emits a catch-up prompt and 402 at 110,000.
+      //    The buyer must NOT sign the stripped $0.01 excess on either the prompt or the 402 retry.
+      sellerAccepted = BigInt(sent[0]!.cumulativeAmount);
+      sent.length = 0;
+      const serializedReq2: SerializedHttpRequest = {
+        ...serializedReq,
+        requestId: 'img-reprice-2',
+      };
+      await sellerProxyMux.handleFrame({
+        type: MessageType.HttpRequest,
+        messageId: 2,
+        payload: encodeHttpRequest(serializedReq2),
+      });
+
+      expect(sellerNeedAuths.length).toBeGreaterThanOrEqual(2);
+      for (const followOnPrompt of sellerNeedAuths.slice(1)) {
+        expect(followOnPrompt.lastRequestCost).toBeUndefined();
+        expect(followOnPrompt.requiredCumulativeAmount).toBe('110000');
+        expect(followOnPrompt.currentAcceptedCumulative).toBe('100002');
+        await manager.handleNeedAuth(sellerPeerId, followOnPrompt, mux);
+      }
+      expect(sent).toHaveLength(0);
+      expect(signed()).toBe(100_002n);
+
+      expect(sellerPaymentRequired).toHaveLength(1);
+      expect(sellerPaymentRequired[0]!.requiredCumulativeAmount).toBe('110000');
+      const http402Frame = conn.send.mock.calls
+        .map(([raw]) => decodeFrame(raw)!.message)
+        .filter((msg) => msg.type === MessageType.HttpResponse)
+        .map((msg) => decodeHttpResponse(msg.payload))
+        .find((res) => res.requestId === 'img-reprice-2' && res.statusCode === 402)!;
+      expect(http402Frame).toBeDefined();
+
+      // Feed the seller's real PaymentRequired + HTTP 402 into BuyerPaymentNegotiator.handle402:
+      // extendCurrentSpendingAuth makes no progress and triggers no top-up, so the negotiator
+      // retires the channel as ghost rather than signing the stripped $0.01 excess.
+      const buyerConn = { send: vi.fn(), hasRemoteCapability: vi.fn(() => false) };
+      const buyerPayMux = negotiator.getOrCreatePaymentMux(toPeerId(sellerPeerId), buyerConn as never);
+      buyerPayMux.handleFrame({
+        type: MessageType.PaymentRequired,
+        messageId: 1,
+        payload: encodePaymentRequired(sellerPaymentRequired[0]!),
+      });
+      await negotiator.handle402(
+        http402Frame,
+        { peerId: toPeerId(sellerPeerId) },
+        buyerConn as never,
+        serializedReq2,
+      );
+      expect(buyerConn.send).not.toHaveBeenCalled();
+      expect(store.getChannel(channelId)?.authMax).toBe('100002');
+      expect(store.getChannel(channelId)?.status).toBe(CHANNEL_STATUS.GHOST);
+      expect(manager.getActiveSession(sellerPeerId)).toBeNull();
+    });
   });
 
   /**
@@ -1000,7 +1538,7 @@ describe('BuyerPaymentManager: claimed cost against the buyer\'s own cost', () =
       await newManager({ maxReserveAmountUsdc: 300_000_000n, maxPerRequestUsdc: 0n });
     });
 
-    it('counts and signs an honest claim at the seller\'s configured price in full, without a warning, and refuses one above the rounding allowance', async () => {
+    it('counts and signs an honest claim at the seller\'s configured price in full, without a warning, and caps one above the rounding allowance', async () => {
       vi.stubEnv('ANTSEED_DEBUG', '1');
       const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
       const oneImage = { units: { output_images: 1 } };
@@ -1028,13 +1566,16 @@ describe('BuyerPaymentManager: claimed cost against the buyer\'s own cost', () =
       expect(signed()).toBe(65_778_088n + 65_778_089n);
       expect(warn).not.toHaveBeenCalled();
 
-      // One base unit more is refused.
+      // One base unit more is capped at the rounding allowance (65,778,089) with a warning, without signing the excess.
       sent.length = 0;
       deliverImage('large-over', imageBody(1));
       await sellerClaims('large-over', 65_778_090n, 0n, ONE_IMAGE);
-      expect(sent).toHaveLength(0);
-      expect(manager.getVerifiedCost(sellerPeerId)).toBe(65_778_088n + 65_778_089n);
-      expect(signed()).toBe(65_778_088n + 65_778_089n);
+      const spendingAuths = sent.filter((p) => p.reserveMaxAmount === undefined);
+      expect(spendingAuths).toHaveLength(1);
+      expect(BigInt(spendingAuths[0]!.cumulativeAmount)).toBe(65_778_088n + 2n * 65_778_089n);
+      expect(manager.getVerifiedCost(sellerPeerId)).toBe(65_778_088n + 2n * 65_778_089n);
+      expect(signed()).toBe(65_778_088n + 2n * 65_778_089n);
+      expect(warn).toHaveBeenCalled();
     });
   });
 
@@ -1083,7 +1624,7 @@ describe('BuyerPaymentManager: claimed cost against the buyer\'s own cost', () =
       vi.stubEnv('ANTSEED_DEBUG', '1');
     });
 
-    it('counts and signs an honest one-unit claim for a priced image with no tokens, without a warning, and refuses two', async () => {
+    it('counts and signs an honest one-unit claim for a priced image with no tokens, without a warning, and caps two at one', async () => {
       const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
       const { seller, buyer } = halfUnitImage();
       expect(evaluateUnitBilling(seller.unitModel, imageContext(), sixImages)).toBe(1n);
@@ -1102,9 +1643,10 @@ describe('BuyerPaymentManager: claimed cost against the buyer\'s own cost', () =
       sent.length = 0;
       deliverImage('unit-over', imageBody(6));
       await sellerClaims('unit-over', 2n, 0n, SIX_IMAGES);
-      expect(sent).toHaveLength(0);
-      expect(manager.getVerifiedCost(sellerPeerId)).toBe(1n);
-      expect(signed()).toBe(1n);
+      expect(sent).toHaveLength(1);
+      expect(manager.getVerifiedCost(sellerPeerId)).toBe(2n);
+      expect(signed()).toBe(2n);
+      expect(warn).toHaveBeenCalled();
     });
 
     it('retires a priced image the seller also prices at zero, so a second positive claim for it is refused', async () => {
@@ -1359,8 +1901,8 @@ describe('BuyerPaymentManager: claimed cost against the buyer\'s own cost', () =
       expect(storedServiceMap(channelId).get(idB)).toEqual({ amount: 20_000n, requests: 1n, inputTokens: 40_000n });
       assertServicesWithinSigned(channelId, lastNonReserveSpendingAuth().metadata, 160_000n);
 
-      // Simulate a buyer restart before the top-up settles and verify the deferred 20,000 survives on disk
-      // without changing how verifiedCost hydrates (verifiedCost hydrates to authMax = 160,000).
+      // Simulate a buyer restart before the top-up settles and verify both the deferred 20,000
+      // and the verified-cost checkpoint (180,000) survive on disk and drain cleanly after top-up.
       store.close();
       store = new ChannelStore(tempDir);
       reserve = 320_000n;
@@ -1372,7 +1914,7 @@ describe('BuyerPaymentManager: claimed cost against the buyer\'s own cost', () =
 
       await manager.extendCurrentSpendingAuth(sellerPeerId, 10_000n, mux, 180_000n);
       expect(signed()).toBe(180_000n);
-      expect(manager.getVerifiedCost(sellerPeerId)).toBe(160_000n);
+      expect(manager.getVerifiedCost(sellerPeerId)).toBe(180_000n);
 
       const restartedAuth = lastNonReserveSpendingAuth();
       expect(storedServiceMap(channelId).get(id0)).toEqual({ amount: 100_000n, requests: 1n, inputTokens: 100_000n });
@@ -1529,9 +2071,9 @@ describe('BuyerPaymentManager: claimed cost against the buyer\'s own cost', () =
       expect(signed()).toBe(60_000n);
       expect(manager.getVerifiedCost(sellerPeerId)).toBe(65_000n);
 
-      // Raise ceiling to 90,000. An overclaiming NeedAuth on model-c (buyer cost 10,000, seller claims 30,000,
-      // requiring 95,000) signs +30,000 to 90,000: model-b drains 5,000, model-c takes the remaining 25,000,
-      // and the unverified 5,000 overclaim must NOT be queued.
+      // Raise ceiling to 90,000. A record-capped overclaiming NeedAuth on model-c (buyer cost 10,000, seller reports
+      // 30,000 tokens and claims 30,000, requiring 95,000) signs +30,000 to 90,000: model-b drains 5,000, model-c
+      // takes the remaining 25,000, and the unverified 5,000 overclaim must NOT be queued.
       await chain.topUpTo(90_000n);
       chain.setAvailable(0n);
       manager.trackRequestService('r3', 'model-c');
@@ -1541,8 +2083,8 @@ describe('BuyerPaymentManager: claimed cost against the buyer\'s own cost', () =
         channelId,
         requestId: 'r3',
         lastRequestCost: '30000',
-        inputTokens: '10000',
-        freshInputTokens: '10000',
+        inputTokens: '30000',
+        freshInputTokens: '30000',
         cachedInputTokens: '0',
         outputTokens: '0',
         requiredCumulativeAmount: '95000',
@@ -1554,7 +2096,7 @@ describe('BuyerPaymentManager: claimed cost against the buyer\'s own cost', () =
       const idC = getServiceMetadataId('model-c');
       expect(signed()).toBe(90_000n);
       expect(storedServiceMap(channelId).get(idB)).toEqual({ amount: 15_000n, requests: 1n, inputTokens: 15_000n });
-      expect(storedServiceMap(channelId).get(idC)).toEqual({ amount: 25_000n, requests: 1n, inputTokens: 10_000n });
+      expect(storedServiceMap(channelId).get(idC)).toEqual({ amount: 25_000n, requests: 1n, inputTokens: 30_000n });
       assertServicesWithinSigned(channelId, lastNonReserveSpendingAuth().metadata, 90_000n);
       expect(store.getChannel(channelId)?.deferredServiceAttribution ?? null).toBeNull();
     });
@@ -1702,7 +2244,7 @@ describe('BuyerPaymentManager: claimed cost against the buyer\'s own cost', () =
       expect(store.getChannel(channelId)?.deferredServiceAttribution ?? null).toBeNull();
     });
 
-    it('leaves no deferred attribution when disableMetadataV2Services is true', async () => {
+    it('leaves no deferred attribution entries when disableMetadataV2Services is true while keeping the verified-cost checkpoint until paid', async () => {
       const chain = await openTightChannel({
         maxPerRequestUsdc: 50_000n,
         maxReserveAmountUsdc: 60_000n,
@@ -1714,7 +2256,12 @@ describe('BuyerPaymentManager: claimed cost against the buyer\'s own cost', () =
       await manager.extendCurrentSpendingAuth(sellerPeerId, 10_000n, mux, 80_000n);
       expect(signed()).toBe(60_000n);
       expect(store.getServiceTotals(channelId)).toEqual([]);
-      expect(store.getChannel(channelId)?.deferredServiceAttribution ?? null).toBeNull();
+      const checkpoint = JSON.parse(store.getChannel(channelId)!.deferredServiceAttribution!) as {
+        cumulative: string;
+        verifiedCost?: string;
+        entries: unknown[];
+      };
+      expect(checkpoint).toEqual({ cumulative: '60000', verifiedCost: '80000', entries: [] });
 
       await chain.topUpTo(120_000n);
       await manager.extendCurrentSpendingAuth(sellerPeerId, 10_000n, mux, 80_000n);
@@ -1741,15 +2288,24 @@ describe('BuyerPaymentManager: claimed cost against the buyer\'s own cost', () =
       expect(storedServiceMap(channelId).get(leakedId)?.amount).toBe(60_000n);
 
       // While in-memory deferred state is non-empty, adoptPersistedAuthorization resets it via _dropRequestRecords
-      // and ignores a persisted blob whose cumulative does not match the adopted row's authMax.
+      // and ignores a persisted blob whose cumulative does not match the adopted row's authMax (including its verifiedCost).
       const adopted = store.getChannel(channelId)!;
-      const staleBlob = JSON.stringify({ cumulative: '10000', entries: [['model-stale', '20000']] });
+      const staleBlob = JSON.stringify({ cumulative: '10000', verifiedCost: '999999', entries: [['model-stale', '20000']] });
       manager.adoptPersistedAuthorization({ ...adopted, deferredServiceAttribution: staleBlob });
+      expect(manager.getVerifiedCost(sellerPeerId)).toBe(60_000n);
       await chain.topUpTo(120_000n);
       await sellerPrompt(80_000n, 60_000n);
       expect(signed()).toBe(80_000n);
       expect(storedServiceMap(channelId).get(leakedId)?.amount).toBe(60_000n);
       expect(storedServiceMap(channelId).get(getServiceMetadataId('model-stale'))).toBeUndefined();
+
+      // Backward compatibility: a persisted blob without verifiedCost still restores its deferred entries cleanly.
+      const legacyBlob = JSON.stringify({ cumulative: '80000', entries: [['model-legacy', '10000']] });
+      manager.adoptPersistedAuthorization({ ...store.getChannel(channelId)!, deferredServiceAttribution: legacyBlob });
+      expect(manager.getVerifiedCost(sellerPeerId)).toBe(80_000n);
+      await sellerPrompt(90_000n, 80_000n);
+      expect(signed()).toBe(90_000n);
+      expect(storedServiceMap(channelId).get(getServiceMetadataId('model-legacy'))?.amount).toBe(10_000n);
 
       // Re-queue deferred attribution, retire on the SAME manager (calls cleanupSession), and open a fresh channel
       // on that same manager: neither the old session nor the fresh channel may inherit queued entries.
@@ -1778,33 +2334,62 @@ describe('BuyerPaymentManager: claimed cost against the buyer\'s own cost', () =
       expect(store.getServiceTotals(channelId)).toEqual([]);
     });
 
-    it('bounds deferred service attribution entries to MAX_METADATA_SERVICES when alternating services clip at a stuck ceiling', async () => {
-      const chain = await openTightChannel({ maxPerRequestUsdc: 50_000n, maxReserveAmountUsdc: 60_000n });
+    it('merges adjacent same-service deferred entries while preserving strict FIFO on partial drain of 32+ alternating services and folding tail overflow into OTHER_SERVICES_METADATA_ID', async () => {
+      let chain = await openTightChannel({ maxPerRequestUsdc: 50_000n, maxReserveAmountUsdc: 60_000n });
       manager.trackRequestService('fill', 'model-fill');
       deliver('fill', 60_000n, 'model-fill');
       await sellerClaims('fill', 60_000n, 60_000n);
       expect(signed()).toBe(60_000n);
 
-      // 40 alternating ceiling-full responses across two services must compact instead of growing unboundedly.
+      // Adjacent same-service entries (A, A -> A) merge in place without consuming extra FIFO slots.
+      for (const reqId of ['adj-1', 'adj-2']) {
+        manager.trackRequestService(reqId, 'model-adj');
+        deliver(reqId, 500n, 'model-adj');
+        await sellerClaims(reqId, 500n, 500n);
+      }
+      const afterAdj = JSON.parse(store.getChannel(channelId)!.deferredServiceAttribution!) as { entries: Array<[string | null, string]> };
+      expect(afterAdj.entries).toEqual([['model-adj', '1000']]);
+
+      // Start fresh to verify 40 alternating A, B, A, B, ... entries of 1,000 each.
+      chain = await openTightChannel({ maxPerRequestUsdc: 50_000n, maxReserveAmountUsdc: 60_000n });
+      manager.trackRequestService('fill-2', 'model-fill');
+      deliver('fill-2', 60_000n, 'model-fill');
+      await sellerClaims('fill-2', 60_000n, 60_000n);
+      expect(signed()).toBe(60_000n);
+
       for (let i = 0; i < 40; i += 1) {
         const svc = i % 2 === 0 ? 'model-alt-a' : 'model-alt-b';
-        const reqId = `alt-${i}`;
+        const reqId = `fifo-alt-${i}`;
         manager.trackRequestService(reqId, svc);
         deliver(reqId, 1_000n, svc);
         await sellerClaims(reqId, 1_000n, 1_000n);
       }
+
       const raw = store.getChannel(channelId)?.deferredServiceAttribution;
       expect(raw).toBeTypeOf('string');
-      const parsed = JSON.parse(raw!) as { entries: Array<[string, string]> };
-      expect(parsed.entries.length).toBeLessThanOrEqual(MAX_METADATA_SERVICES);
+      const parsed = JSON.parse(raw!) as { entries: Array<[string | null, string]> };
+      expect(parsed.entries).toHaveLength(MAX_METADATA_SERVICES);
+      expect(parsed.entries[0]).toEqual(['model-alt-a', '1000']);
+      expect(parsed.entries[1]).toEqual(['model-alt-b', '1000']);
+      expect(parsed.entries[MAX_METADATA_SERVICES - 1]).toEqual([null, '9000']);
 
-      // After top-up, all 40,000 drains cleanly: 20,000 each for model-alt-a and model-alt-b.
+      // Partial drain of 2,000 must attribute 1,000 to A and 1,000 to B (strict FIFO), never 2,000 to A and 0 to B.
       await chain.topUpTo(200_000n);
       sent.length = 0;
-      await sellerPrompt(100_000n, 60_000n);
+      await sellerPrompt(62_000n, 60_000n);
+      expect(signed()).toBe(62_000n);
+      expect(storedServiceMap(channelId).get(getServiceMetadataId('model-alt-a'))?.amount).toBe(1_000n);
+      expect(storedServiceMap(channelId).get(getServiceMetadataId('model-alt-b'))?.amount).toBe(1_000n);
+      expect(storedServiceMap(channelId).get(OTHER_SERVICES_METADATA_ID)).toBeUndefined();
+      assertServicesWithinSigned(channelId, lastNonReserveSpendingAuth().metadata, 62_000n);
+
+      // Full drain: 31-entry FIFO prefix gives 16,000 to A and 15,000 to B; remaining 9,000 lands in OTHER_SERVICES_METADATA_ID.
+      sent.length = 0;
+      await sellerPrompt(100_000n, 62_000n);
       expect(signed()).toBe(100_000n);
-      expect(storedServiceMap(channelId).get(getServiceMetadataId('model-alt-a'))?.amount).toBe(20_000n);
-      expect(storedServiceMap(channelId).get(getServiceMetadataId('model-alt-b'))?.amount).toBe(20_000n);
+      expect(storedServiceMap(channelId).get(getServiceMetadataId('model-alt-a'))?.amount).toBe(16_000n);
+      expect(storedServiceMap(channelId).get(getServiceMetadataId('model-alt-b'))?.amount).toBe(15_000n);
+      expect(storedServiceMap(channelId).get(OTHER_SERVICES_METADATA_ID)?.amount).toBe(9_000n);
       assertServicesWithinSigned(channelId, lastNonReserveSpendingAuth().metadata, 100_000n);
       expect(store.getChannel(channelId)?.deferredServiceAttribution ?? null).toBeNull();
     });
@@ -1931,6 +2516,84 @@ describe('BuyerPaymentManager: claimed cost against the buyer\'s own cost', () =
       expect(storedServiceMap(channelId).get(OTHER_SERVICES_METADATA_ID)?.amount).toBe(14_000n);
       expect(decodeSpendingAuthMetadata(closeReq.metadata!).services).toHaveLength(MAX_METADATA_SERVICES);
       assertServicesWithinSigned(channelId, closeReq.metadata!, 60_000n);
+      expect(store.getChannel(channelId)?.deferredServiceAttribution ?? null).toBeNull();
+    });
+
+    it('restores verifiedCost with deferred spend across restart when maxPerRequestUsdc is 0n', async () => {
+      await openTightChannel({ maxPerRequestUsdc: 0n, maxReserveAmountUsdc: 60_000n });
+      manager.trackRequestService('z1', 'model-a');
+      deliver('z1', 60_000n, 'model-a');
+      await sellerClaims('z1', 60_000n, 60_000n);
+      expect(signed()).toBe(60_000n);
+      expect(manager.getVerifiedCost(sellerPeerId)).toBe(60_000n);
+
+      manager.trackRequestService('z2', 'model-c');
+      deliver('z2', 25_000n, 'model-c');
+      await sellerClaims('z2', 25_000n, 25_000n);
+      expect(signed()).toBe(60_000n);
+      expect(manager.getVerifiedCost(sellerPeerId)).toBe(85_000n);
+      expect(store.getChannel(channelId)?.deferredServiceAttribution ?? null).not.toBeNull();
+
+      // Restart with zero overdraft window (maxPerRequestUsdc: 0n).
+      store.close();
+      store = new ChannelStore(tempDir);
+      reserve = 120_000n;
+      manager = createManager({ maxPerRequestUsdc: 0n, maxReserveAmountUsdc: 60_000n });
+      vi.spyOn(manager, 'getBalance').mockImplementation(async () => ({ available: 1_000_000n, reserved: reserve }));
+      manager.setChannelDepositReader(async () => reserve);
+      await manager.reconcileReserveAmount(sellerPeerId, reserve);
+      sent.length = 0;
+
+      expect(manager.getVerifiedCost(sellerPeerId)).toBe(85_000n);
+      await sellerPrompt(85_000n, 60_000n);
+      expect(signed()).toBe(85_000n);
+      expect(storedServiceMap(channelId).get(getServiceMetadataId('model-c'))?.amount).toBe(25_000n);
+      assertServicesWithinSigned(channelId, lastNonReserveSpendingAuth().metadata, 85_000n);
+      expect(store.getChannel(channelId)?.deferredServiceAttribution ?? null).toBeNull();
+    });
+
+    it('restores verifiedCost across restart when disableMetadataV2Services is true and maxPerRequestUsdc is 0n', async () => {
+      await openTightChannel({
+        maxPerRequestUsdc: 0n,
+        maxReserveAmountUsdc: 60_000n,
+        disableMetadataV2Services: true,
+      });
+      manager.trackRequestService('d1', 'model-a');
+      deliver('d1', 60_000n, 'model-a');
+      await sellerClaims('d1', 60_000n, 60_000n);
+      expect(signed()).toBe(60_000n);
+      expect(manager.getVerifiedCost(sellerPeerId)).toBe(60_000n);
+
+      manager.trackRequestService('d2', 'model-b');
+      deliver('d2', 25_000n, 'model-b');
+      await sellerClaims('d2', 25_000n, 25_000n);
+      expect(signed()).toBe(60_000n);
+      expect(manager.getVerifiedCost(sellerPeerId)).toBe(85_000n);
+      expect(store.getServiceTotals(channelId)).toEqual([]);
+      expect(JSON.parse(store.getChannel(channelId)!.deferredServiceAttribution!)).toEqual({
+        cumulative: '60000',
+        verifiedCost: '85000',
+        entries: [],
+      });
+
+      // Restart with disableMetadataV2Services: true and zero overdraft window.
+      store.close();
+      store = new ChannelStore(tempDir);
+      reserve = 120_000n;
+      manager = createManager({
+        maxPerRequestUsdc: 0n,
+        maxReserveAmountUsdc: 60_000n,
+        disableMetadataV2Services: true,
+      });
+      vi.spyOn(manager, 'getBalance').mockImplementation(async () => ({ available: 1_000_000n, reserved: reserve }));
+      manager.setChannelDepositReader(async () => reserve);
+      await manager.reconcileReserveAmount(sellerPeerId, reserve);
+      sent.length = 0;
+
+      expect(manager.getVerifiedCost(sellerPeerId)).toBe(85_000n);
+      await sellerPrompt(85_000n, 60_000n);
+      expect(signed()).toBe(85_000n);
+      expect(store.getServiceTotals(channelId)).toEqual([]);
       expect(store.getChannel(channelId)?.deferredServiceAttribution ?? null).toBeNull();
     });
   });

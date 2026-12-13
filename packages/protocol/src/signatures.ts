@@ -422,6 +422,30 @@ export function withServiceMetadata<T extends { services?: SpendingAuthServiceMe
   return { ...metadata, services: sortServices(byServiceId.values()) };
 }
 
+/**
+ * Add `amount` (with zero token, request, and unit deltas) directly to the
+ * `OTHER_SERVICES_METADATA_ID` overflow entry in `metadata.services`, keeping
+ * entries sorted and bounded to `MAX_METADATA_SERVICES`.
+ */
+export function withOtherServicesAmount<T extends { services?: SpendingAuthServiceMetadata[] }>(
+  metadata: T,
+  amount: bigint,
+): T {
+  if (amount <= 0n) return metadata;
+  const bounded = boundServiceMetadata(metadata);
+  const services = (bounded.services ?? []).map((entry) => ({ ...entry }));
+  const existing = services.find((entry) => entry.serviceId === OTHER_SERVICES_METADATA_ID);
+  if (existing) {
+    existing.cumulativeAmount += amount;
+  } else {
+    services.push({
+      ...emptyServiceTotals(OTHER_SERVICES_METADATA_ID),
+      cumulativeAmount: amount,
+    });
+  }
+  return boundServiceMetadata({ ...bounded, services: sortServices(services) });
+}
+
 export function computeMetadataHash(metadata: SpendingAuthMetadata): string {
   return keccak256(encodeMetadata(metadata));
 }

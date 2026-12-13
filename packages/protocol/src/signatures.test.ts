@@ -20,9 +20,13 @@ import {
   METADATA_VERSION,
   getServiceMetadataId,
   makeChannelsDomain,
+  MAX_METADATA_SERVICES,
+  OTHER_SERVICES_METADATA_ID,
   signSpendingAuth,
   signReserveAuth,
+  withOtherServicesAmount,
   type DecodedSpendingAuthMetadata,
+  type SpendingAuthMetadata,
 } from './signatures.js';
 import type { WorkerAttribution } from './worker-attribution.js';
 import { buildConnectionAuthPayload } from './connection-auth.js';
@@ -215,6 +219,67 @@ describe('SpendingAuth metadata versions', () => {
   it('refuses versions it does not know', () => {
     const v3 = AbiCoder.defaultAbiCoder().encode(['uint256', 'uint256', 'uint256', 'uint256'], [3n, 1n, 1n, 1n]);
     expect(() => decodeSpendingAuthMetadata(v3)).toThrow('Unsupported SpendingAuth metadata version 3');
+  });
+});
+
+describe('withOtherServicesAmount', () => {
+  const base: SpendingAuthMetadata = {
+    cumulativeInputTokens: 0n,
+    cumulativeOutputTokens: 0n,
+    cumulativeRequestCount: 0n,
+    services: [],
+  };
+
+  it('ignores non-positive amounts', () => {
+    expect(withOtherServicesAmount(base, 0n)).toBe(base);
+    expect(withOtherServicesAmount(base, -5n)).toBe(base);
+  });
+
+  it('adds and increments the OTHER_SERVICES_METADATA_ID overflow entry without hashing it', () => {
+    const first = withOtherServicesAmount(base, 5_000n);
+    expect(first.services).toEqual([{
+      serviceId: OTHER_SERVICES_METADATA_ID,
+      cumulativeAmount: 5_000n,
+      cumulativeInputTokens: 0n,
+      cumulativeCachedInputTokens: 0n,
+      cumulativeOutputTokens: 0n,
+      cumulativeRequestCount: 0n,
+      cumulativeOutputImages: 0n,
+      cumulativeVideoGenerations: 0n,
+      cumulativeVideoSeconds: 0n,
+      cumulativeInputCharacters: 0n,
+    }]);
+    const second = withOtherServicesAmount(first, 2_500n);
+    expect(second.services).toEqual([{
+      ...first.services![0]!,
+      cumulativeAmount: 7_500n,
+    }]);
+  });
+
+  it('keeps entries sorted and bounded to MAX_METADATA_SERVICES when 32 explicit services already exist', () => {
+    const explicit = Array.from({ length: MAX_METADATA_SERVICES }, (_, i) => ({
+      serviceId: getServiceMetadataId(`svc-${i}`),
+      cumulativeAmount: BigInt((i + 1) * 1_000),
+      cumulativeInputTokens: 10n,
+      cumulativeCachedInputTokens: 0n,
+      cumulativeOutputTokens: 5n,
+      cumulativeRequestCount: 1n,
+      cumulativeOutputImages: 0n,
+      cumulativeVideoGenerations: 0n,
+      cumulativeVideoSeconds: 0n,
+      cumulativeInputCharacters: 0n,
+    }));
+    const updated = withOtherServicesAmount({ ...base, services: explicit }, 500n);
+    expect(updated.services).toHaveLength(MAX_METADATA_SERVICES);
+    const ids = updated.services!.map((entry) => entry.serviceId);
+    expect(ids).toEqual([...ids].sort());
+    // Smallest explicit service (svc-0, amount 1,000) folded into OTHER_SERVICES_METADATA_ID alongside the added 500.
+    const other = updated.services!.find((entry) => entry.serviceId === OTHER_SERVICES_METADATA_ID);
+    expect(other).toEqual(expect.objectContaining({
+      cumulativeAmount: 1_500n,
+      cumulativeRequestCount: 1n,
+    }));
+    expect(updated.services!.find((entry) => entry.serviceId === getServiceMetadataId('svc-0'))).toBeUndefined();
   });
 });
 

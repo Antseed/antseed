@@ -82,9 +82,11 @@ export interface StoredChannel {
   /**
    * Buyer side: per-service spend amounts clipped when counted responses
    * exceeded the signed cumulative (e.g. at a reserve ceiling), stored FIFO
-   * as local-only JSON with the signed cumulative so a restarted buyer still
-   * drains them when later authorizations create room. Never placed in signed
-   * SpendingAuthMetadata or sent on the wire.
+   * as local-only JSON with the signed cumulative, verified-cost checkpoint,
+   * and cumulative stripped pure price-mismatch excess so a restarted buyer
+   * still restores its verified cost, refuses to pay earlier stripped excess,
+   * and drains deferred service spend when later authorizations create room.
+   * Never placed in signed SpendingAuthMetadata or sent on the wire.
    */
   deferredServiceAttribution?: string | null;
   /** Seller side: the AntseedChannels contract the channel was reserved on. */

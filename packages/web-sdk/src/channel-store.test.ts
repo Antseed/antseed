@@ -292,8 +292,8 @@ describe('IndexedDbChannelStore', () => {
     const replayMux = paymentMux();
     await recoveredManager.extendCurrentSpendingAuth(sellerPeerId, 10_000n, replayMux, 80_000n);
     expect(recoveredManager.getCumulativeAmount(sellerPeerId)).toBe(80_000n);
-    // Draining deferred attribution adds only service spend and leaves hydrated verifiedCost unchanged.
-    expect(recoveredManager.getVerifiedCost(sellerPeerId)).toBe(60_000n);
+    // Restart restores the verified-cost checkpoint (80,000) with deferred spend, and draining adds only service spend.
+    expect(recoveredManager.getVerifiedCost(sellerPeerId)).toBe(80_000n);
     expect(restored.getChannelMetadata(restored.getChannel(channelId)!).services).toEqual([
       expect.objectContaining({ cumulativeAmount: 80_000n, cumulativeRequestCount: 1n }),
     ]);

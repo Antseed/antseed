@@ -2028,8 +2028,9 @@ describe('BuyerPaymentManager', () => {
         const { sellerPeerId, answered } = await setup('seller-pool-per-req-worker-bump', cachedPricing);
         const channelId = manager.getActiveSession(sellerPeerId)!.sessionId;
 
-        // Repriced ordinary response on other-model: buyer cost 6,000, seller claims 15,000 ->
-        // verifiedCost = 6,002, signed = 15,000, attributed(other-model) = 15,000, worker headroom = 8,998.
+        // Record-capped ordinary response on other-model: buyer cost 6,000, seller reports 5,000 tokens
+        // (pricing to 15,000) and claims 15,000 -> verifiedCost = 6,002, signed = 15,000,
+        // attributed(other-model) = 15,000, worker headroom = 8,998.
         manager.trackPoolSellerRequest(sellerPeerId, 'req-reprice');
         manager.trackRequestService('req-reprice', 'other-model');
         manager.recordDeliveredResponse(sellerPeerId, 'req-reprice', {
@@ -2040,8 +2041,8 @@ describe('BuyerPaymentManager', () => {
         await manager.handleNeedAuth(sellerPeerId, {
           channelId,
           requestId: 'req-reprice',
-          inputTokens: '2000',
-          freshInputTokens: '2000',
+          inputTokens: '5000',
+          freshInputTokens: '5000',
           cachedInputTokens: '0',
           outputTokens: '0',
           lastRequestCost: '15000',
@@ -3109,21 +3110,21 @@ describe('BuyerPaymentManager', () => {
     const channelId = await manager.authorizeSpending(sellerPeerId, mux, 10_000n, TEST_PRICING);
     manager.handleAuthAck(sellerPeerId, { channelId });
 
-    // The seller's NeedAuth for the chat arrives first and is paid.
-    manager.recordDeliveredResponse(sellerPeerId, 'chat-1', { costUsdc: 20_000n });
+    // The seller's NeedAuth for the chat arrives first and is paid (1000 * 3 + 1200 * 15 = 21,000).
+    manager.recordDeliveredResponse(sellerPeerId, 'chat-1', { costUsdc: 21_000n });
     await manager.handleNeedAuth(sellerPeerId, {
-      channelId, requestId: 'chat-1', requiredCumulativeAmount: '20000', currentAcceptedCumulative: '0',
-      deposit: '1000000', lastRequestCost: '20000', inputTokens: '1000', outputTokens: '1133',
+      channelId, requestId: 'chat-1', requiredCumulativeAmount: '21000', currentAcceptedCumulative: '0',
+      deposit: '1000000', lastRequestCost: '21000', inputTokens: '1000', outputTokens: '1200',
     }, mux);
-    expect(manager.getCumulativeAmount(sellerPeerId)).toBe(20_000n);
+    expect(manager.getCumulativeAmount(sellerPeerId)).toBe(21_000n);
 
     // The post-response auth for the same chat (e.g. flushed before a close) must not add its cost again.
     const { payload } = await manager.signPerRequestAuth(sellerPeerId, {
       requestId: 'chat-1', inputBytes: new Uint8Array(), outputBytes: new Uint8Array(),
-      sellerClaimedCost: 20_000n, reportedInputTokens: 1000n, reportedOutputTokens: 1133n,
+      sellerClaimedCost: 21_000n, reportedInputTokens: 1000n, reportedOutputTokens: 1200n,
     });
-    expect(BigInt(payload.cumulativeAmount)).toBe(20_000n);
-    expect(manager.getCumulativeAmount(sellerPeerId)).toBe(20_000n);
+    expect(BigInt(payload.cumulativeAmount)).toBe(21_000n);
+    expect(manager.getCumulativeAmount(sellerPeerId)).toBe(21_000n);
   });
 
   it('signPerRequestAuth signs the remainder of a request NeedAuth capped at the reserve ceiling', async () => {
