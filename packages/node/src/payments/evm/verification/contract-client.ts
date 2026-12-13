@@ -86,6 +86,11 @@ export abstract class VerificationContractClient extends BaseEvmClient {
     return this._instance;
   }
 
+  /** The chain head's block number on this client's RPC. */
+  async latestBlockNumber(): Promise<bigint> {
+    return BigInt(await this._provider.getBlockNumber());
+  }
+
   /** A view call's decoded result. */
   protected async read(method: string, ...args: unknown[]): Promise<Result> {
     const data = await this._provider.call({ to: this._contractAddress, data: this.iface.encodeFunctionData(method, args) });

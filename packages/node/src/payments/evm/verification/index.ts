@@ -11,7 +11,7 @@ export {
 export type { ModuleSlot, AgentMultipliers } from './verification-registry-client.js';
 export { VerificationRewardsClient, VERIFICATION_REWARDS_ABI, REWARDS_AUDIT_MODE, V2_REWARDS_OFF } from './verification-rewards-client.js';
 export type { AuditRewardsConfig, PendingAuditorReward } from './verification-rewards-client.js';
-export { EpochBoundariesClient, EPOCH_BOUNDARIES_ABI, encodeBlockHeader, fetchBlockHeader } from './epoch-boundaries-client.js';
+export { EpochBoundariesClient, EPOCH_BOUNDARIES_ABI, encodeBlockHeader, fetchBlockHeader, sendRawRpc } from './epoch-boundaries-client.js';
 export type { RpcBlockHeader, EpochBoundaryProof } from './epoch-boundaries-client.js';
 export { KbfAuditsV2Client, KBF_AUDITS_V2_ABI, KBF_V2_VERDICT, KBF_V2_MAX_RESULTS, sortByAgentAndService, modelAuditedOf } from './kbf-audits-v2-client.js';
 export type { KbfV2Verdict, KbfV2ServiceResult, KbfV2SubmitInput, KbfV2ServiceStatus, KbfV2ServiceAuditedEvent, V2ModelAuditedEvent } from './kbf-audits-v2-client.js';

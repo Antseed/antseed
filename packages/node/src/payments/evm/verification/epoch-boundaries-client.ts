@@ -1,4 +1,4 @@
-import { encodeRlp, getAddress, keccak256, toBeArray, type AbstractSigner } from 'ethers';
+import { encodeRlp, FallbackProvider, getAddress, keccak256, toBeArray, type AbstractProvider, type AbstractSigner } from 'ethers';
 import { VerificationContractClient, big, type VerificationContractClientConfig, type VerificationWriteResult } from './contract-client.js';
 
 /**
@@ -104,12 +104,40 @@ export function encodeBlockHeader(block: RpcBlockHeader): string {
   return encoded;
 }
 
-/** Reads a block's header fields with `eth_getBlockByNumber`. */
+interface RawRpcSender { send(method: string, params: unknown[]): Promise<unknown> }
+
+function canSend(provider: unknown): provider is RawRpcSender {
+  return typeof (provider as Partial<RawRpcSender> | null)?.send === 'function';
+}
+
+/**
+ * A raw JSON-RPC request. A `JsonRpcProvider` sends it itself; a `FallbackProvider` (several RPC URLs) has
+ * no `send`, so its backends are asked in priority order, and a backend that fails or does not have the
+ * answer yet (null, a lagging node) passes the request to the next one.
+ */
+export async function sendRawRpc(provider: AbstractProvider | RawRpcSender, method: string, params: unknown[]): Promise<unknown> {
+  if (canSend(provider)) return provider.send(method, params);
+  if (!(provider instanceof FallbackProvider)) throw new Error(`the RPC provider cannot send ${method}`);
+  const backends = [...provider.providerConfigs].sort((left, right) => left.priority - right.priority);
+  let firstError: unknown;
+  for (const { provider: backend } of backends) {
+    try {
+      const result = await sendRawRpc(backend, method, params);
+      if (result !== null && result !== undefined) return result;
+    } catch (error) {
+      firstError ??= error;
+    }
+  }
+  if (firstError !== undefined) throw firstError;
+  return null;
+}
+
+/** Reads a block's header fields with `eth_getBlockByNumber`, through any provider (`sendRawRpc`). */
 export async function fetchBlockHeader(
-  provider: { send(method: string, params: unknown[]): Promise<unknown> },
+  provider: AbstractProvider | RawRpcSender,
   blockNumber: number | bigint,
 ): Promise<RpcBlockHeader> {
-  const block = await provider.send('eth_getBlockByNumber', [`0x${BigInt(blockNumber).toString(16)}`, false]) as RpcBlockHeader | null;
+  const block = await sendRawRpc(provider, 'eth_getBlockByNumber', [`0x${BigInt(blockNumber).toString(16)}`, false]) as RpcBlockHeader | null;
   if (!block) throw new Error(`block ${blockNumber} is unavailable`);
   return block;
 }
@@ -166,8 +194,7 @@ export class EpochBoundariesClient extends VerificationContractClient {
     const start = await this.epochStartTime(epoch);
     const first = await this.firstBlockAtOrAfter(start);
     if (first === null || first === 0n) return null;
-    const send = (method: string, params: unknown[]) => (this._provider as unknown as { send(m: string, p: unknown[]): Promise<unknown> }).send(method, params);
-    const [firstBlock, previousBlock] = await Promise.all([fetchBlockHeader({ send }, first), fetchBlockHeader({ send }, first - 1n)]);
+    const [firstBlock, previousBlock] = await Promise.all([fetchBlockHeader(this._provider, first), fetchBlockHeader(this._provider, first - 1n)]);
     if (BigInt(previousBlock.timestamp) >= start) throw new Error(`block ${first - 1n} is not before the start of epoch ${epoch}`);
     if (firstBlock.parentHash.toLowerCase() !== previousBlock.hash.toLowerCase()) throw new Error(`block ${first}'s parent is not block ${first - 1n} on this RPC`);
     return {

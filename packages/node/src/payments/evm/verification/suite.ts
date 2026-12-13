@@ -86,8 +86,26 @@ export class VerificationV2Suite {
 
   /** The owner of an agent in the identity registry KBF V2 resolves owners with. */
   async agentOwner(agentId: number | bigint): Promise<string> {
+    const [owner] = await this.agentOwners([agentId]);
+    if (owner instanceof Error) throw owner;
+    return owner!;
+  }
+
+  /**
+   * The owners of several agents, with the identity registry read once: each entry is the owner's address, or the
+   * error its read failed with (an unknown agent reverts), in the order of `agentIds`.
+   */
+  async agentOwners(agentIds: readonly (number | bigint)[]): Promise<Array<string | Error>> {
+    if (agentIds.length === 0) return [];
     const identity = new Contract(await this.kbf.identityRegistry(), IDENTITY_ABI, this.provider);
-    return getAddress(String(await identity.getFunction('ownerOf')(BigInt(agentId))));
+    const ownerOf = identity.getFunction('ownerOf');
+    return Promise.all(agentIds.map(async (agentId) => {
+      try {
+        return getAddress(String(await ownerOf(BigInt(agentId))));
+      } catch (error) {
+        return error instanceof Error ? error : new Error(String(error));
+      }
+    }));
   }
 
   /**
@@ -123,6 +141,16 @@ export class VerificationV2Suite {
       expect('kbf.rewards()', this.kbf.rewards(), a.verificationRewards, mismatches),
       expect('billing.rewards()', this.billing.rewards(), a.verificationRewards, mismatches),
     ]);
+    // The modules that name agents read one identity registry (the self-audit filter reads KBF's), and the ones that
+    // read seller stakes one seller pools contract.
+    const [identity, billingIdentity, teeIdentity, pools, billingPools, captivePools] = await Promise.all([
+      this.kbf.identityRegistry(), this.billing.identityRegistry(), this.tee.identityRegistry(),
+      this.kbf.sellerPools(), this.billing.sellerPools(), this.captive.sellerPools(),
+    ]);
+    if (billingIdentity.toLowerCase() !== identity.toLowerCase()) mismatches.push(`billing.identityRegistry() is ${billingIdentity}, expected ${identity} (kbf's)`);
+    if (teeIdentity.toLowerCase() !== identity.toLowerCase()) mismatches.push(`tee.identityRegistry() is ${teeIdentity}, expected ${identity} (kbf's)`);
+    if (billingPools.toLowerCase() !== pools.toLowerCase()) mismatches.push(`billing.sellerPools() is ${billingPools}, expected ${pools} (kbf's)`);
+    if (captivePools.toLowerCase() !== pools.toLowerCase()) mismatches.push(`captive.sellerPools() is ${captivePools}, expected ${pools} (kbf's)`);
     const slots = await Promise.all([a.kbfAuditsV2, a.billingAudits, a.captiveBaseAudits, a.teeAttestationAudits].map((module) => this.registry.slotOf(module)));
     ['kbfAuditsV2', 'billingAudits', 'captiveBaseAudits', 'teeAttestationAudits'].forEach((name, index) => {
       if (slots[index] === null) mismatches.push(`${name} is in no verification registry slot`);

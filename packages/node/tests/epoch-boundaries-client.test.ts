@@ -1,6 +1,8 @@
-import { describe, expect, it } from 'vitest';
-import { decodeRlp, encodeRlp, keccak256, toBeArray } from 'ethers';
-import { encodeBlockHeader, type RpcBlockHeader } from '../src/payments/evm/verification/index.js';
+import { createServer, type Server } from 'node:http';
+import type { AddressInfo } from 'node:net';
+import { afterEach, describe, expect, it, vi } from 'vitest';
+import { decodeRlp, encodeRlp, FallbackProvider, keccak256, toBeArray } from 'ethers';
+import { EpochBoundariesClient, encodeBlockHeader, type RpcBlockHeader } from '../src/payments/evm/verification/index.js';
 
 const word = (byte: string) => '0x' + byte.repeat(32);
 const base: Omit<RpcBlockHeader, 'hash'> = {
@@ -57,5 +59,81 @@ describe('encodeBlockHeader', () => {
 
   it('refuses a header whose encoding does not hash to the block hash', () => {
     expect(() => encodeBlockHeader({ ...base, hash: word('ff') })).toThrow(/does not hash to the block hash/);
+  });
+});
+
+/** Blocks 0..3, two seconds apart from t=100, chained by parent hash, each hashing to its own header. */
+function chain(): Array<RpcBlockHeader & { transactions: string[] }> {
+  const blocks: Array<RpcBlockHeader & { transactions: string[] }> = [];
+  for (let number = 0; number < 4; number += 1) {
+    const fields = {
+      ...base,
+      parentHash: number === 0 ? word('00') : blocks[number - 1]!.hash,
+      number: `0x${number.toString(16)}`,
+      timestamp: `0x${(100 + 2 * number).toString(16)}`,
+    };
+    blocks.push({ ...fields, hash: keccak256(expected(fields, 5)), transactions: [] });
+  }
+  return blocks;
+}
+
+/** A JSON-RPC endpoint on chain 31337 that knows `blocks`, or one that fails every request. */
+async function rpcServer(blocks: ReturnType<typeof chain> | 'down'): Promise<{ url: string; server: Server; methods: string[] }> {
+  const methods: string[] = [];
+  const server = createServer((request, response) => {
+    let body = '';
+    request.on('data', (chunk) => { body += chunk; });
+    request.on('end', () => {
+      const { id, method, params } = JSON.parse(body) as { id: number; method: string; params: unknown[] };
+      methods.push(method);
+      if (blocks === 'down') {
+        response.writeHead(503).end('unavailable');
+        return;
+      }
+      const result = method === 'eth_chainId' ? '0x7a69'
+        : method === 'eth_blockNumber' ? `0x${(blocks.length - 1).toString(16)}`
+        : method === 'eth_getBlockByNumber' ? blocks[Number(BigInt(params[0] as string))] ?? null
+        : undefined;
+      response.writeHead(200, { 'content-type': 'application/json' });
+      response.end(JSON.stringify(result === undefined
+        ? { jsonrpc: '2.0', id, error: { code: -32601, message: `${method} not served` } }
+        : { jsonrpc: '2.0', id, result }));
+    });
+  });
+  await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
+  return { url: `http://127.0.0.1:${(server.address() as AddressInfo).port}`, server, methods };
+}
+
+describe('EpochBoundariesClient.buildBoundaryProof', () => {
+  const servers: Server[] = [];
+  afterEach(async () => {
+    await Promise.all(servers.splice(0).map((server) => new Promise((resolve) => server.close(resolve))));
+  });
+
+  it('builds the proof through a multi-RPC fallback provider, which has no send()', async () => {
+    const blocks = chain();
+    const down = await rpcServer('down');
+    const up = await rpcServer(blocks);
+    servers.push(down.server, up.server);
+    const client = new EpochBoundariesClient({
+      rpcUrl: down.url,
+      fallbackRpcUrls: [up.url],
+      contractAddress: '0x' + '0a'.repeat(20),
+      evmChainId: 31337,
+    });
+    const provider = (client as unknown as { _provider: unknown })._provider;
+    expect(provider).toBeInstanceOf(FallbackProvider);
+    expect(typeof (provider as { send?: unknown }).send).toBe('undefined');
+    // The epoch starts at t=103: block 2 (t=104) is its first block, block 1 (t=102) the one before.
+    vi.spyOn(client, 'epochStartTime').mockResolvedValue(103n);
+
+    const proof = await client.buildBoundaryProof(7n);
+
+    expect(proof).toMatchObject({ epoch: 7n, blockNumber: 2n, blockHash: blocks[2]!.hash });
+    expect(keccak256(proof!.firstHeader)).toBe(blocks[2]!.hash);
+    expect(keccak256(proof!.previousHeader)).toBe(blocks[1]!.hash);
+    // The headers came from the backend that answers, after the one that is down refused.
+    expect(down.methods).toContain('eth_getBlockByNumber');
+    expect(up.methods).toContain('eth_getBlockByNumber');
   });
 });

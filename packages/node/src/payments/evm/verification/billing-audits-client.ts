@@ -174,6 +174,7 @@ export class BillingAuditsClient extends VerificationContractClient {
   async verificationRegistry(): Promise<string> { return getAddress(await this.readOne<string>('verificationRegistry')); }
   async rewards(): Promise<string> { return getAddress(await this.readOne<string>('rewards')); }
   async identityRegistry(): Promise<string> { return getAddress(await this.readOne<string>('identityRegistry')); }
+  async sellerPools(): Promise<string> { return getAddress(await this.readOne<string>('sellerPools')); }
   async requiredRole(): Promise<number> { return Number(await this.readOne('requiredRole')); }
   async enabledChecks(): Promise<number> { return Number(await this.readOne('enabledChecks')); }
   async observeChecks(): Promise<number> { return Number(await this.readOne('observeChecks')); }

@@ -44,7 +44,8 @@ interface Chain {
   modelStatus: Record<number, [number, number]>;
   multipliers: Record<number, [number, number, boolean]>;
   tee: Record<number, { level: number; until: number; verified: boolean }>;
-  captive: Record<number, { tier: number; cap: number; until: number }>;
+  captive: Record<number, { tier: number; cap: number; until: number; version?: number }>;
+  captiveVersion?: number;
   revert?: Set<string>;
 }
 
@@ -73,8 +74,9 @@ function fakeProvider(chain: Chain) {
         }
         case 'latestPenalty': {
           const captive = chain.captive[agent];
-          return [[Boolean(captive), captive?.tier ?? 0, false, captive?.cap ?? 0, 0, 1, 1, captive?.until ?? 0]];
+          return [[Boolean(captive), captive?.tier ?? 0, false, captive?.cap ?? 0, 0, captive?.version ?? 1, 1, captive?.until ?? 0]];
         }
+        case 'paramsVersion': return [chain.captiveVersion ?? 1];
         default: throw new Error(`unexpected ${parsed.name}`);
       }
     })();
@@ -137,6 +139,19 @@ describe('VerificationV2SignalsClient', () => {
     expect(result.get(4)!.agent!.captive).toEqual({ tier: 1, sellerCapBps: 5_000, validUntilEpoch: 31 });
     expect(result.get(5)!.agent!.tee).toBeUndefined();
     expect(result.get(5)!.agent!.captive).toBeUndefined();
+  });
+
+  it('ignores a captive penalty recorded under older parameters, as the contract\'s live effect does', async () => {
+    const { provider } = fakeProvider(chain({
+      captiveVersion: 2,
+      captive: { 4: { tier: 2, cap: 2_500, until: 33, version: 1 }, 5: { tier: 1, cap: 5_000, until: 33, version: 2 } },
+    }));
+    const result = await new VerificationV2SignalsClient(provider, ADDRESSES).readServiceVerdicts([
+      { agentId: 4, services: ['m'] },
+      { agentId: 5, services: ['m'] },
+    ]);
+    expect(result.get(4)!.agent!.captive).toBeUndefined();
+    expect(result.get(5)!.agent!.captive).toEqual({ tier: 1, sellerCapBps: 5_000, validUntilEpoch: 33 });
   });
 
   it('leaves out an agent with a failed read, so the caller keeps its last good answer', async () => {
