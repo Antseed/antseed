@@ -21,7 +21,6 @@ export const VERIFICATION_REGISTRY_ABI = [
   'function graceSeconds() view returns (uint32)',
   'function highestFinalizedEpochPlusOne() view returns (uint256)',
   'function isAuditWindowOpen(uint256 auditedEpoch) view returns (bool)',
-  'function isDisqualifiedAt(uint256 epoch, uint256 agentId) view returns (bool)',
   'function MAX_GOOD_BONUS_BPS() view returns (uint16)',
   'function MAX_MODULE_CALL_GAS() view returns (uint32)',
   'function MAX_MODULES() view returns (uint8)',
@@ -29,7 +28,7 @@ export const VERIFICATION_REGISTRY_ABI = [
   'function maxTotalBonusBps() view returns (uint16)',
   'function MIN_MODULE_CALL_GAS() view returns (uint32)',
   'function moduleCallGasLimit() view returns (uint32)',
-  'function moduleSlot(uint8 slotIdx) view returns ((address module, bool enabled, uint16 minSellerCapBps, uint16 minBuyerCapBps, uint16 maxSellerBonusBps, uint16 maxBuyerBonusBps, bool canRevokeBonuses, bool canDisqualifyStanding))',
+  'function moduleSlot(uint8 slotIdx) view returns ((address module, bool enabled, uint16 minSellerCapBps, uint16 minBuyerCapBps, uint16 maxSellerBonusBps, uint16 maxBuyerBonusBps, bool canRevokeBonuses))',
   'function moduleSlotPlusOne(address module) view returns (uint8 slotPlusOne)',
   'function pruneInactive(uint8 slotIdx, uint256 agentId) returns (bool pruned)',
   'function settlementMultipliers(uint256 agentId) view returns (uint16, uint16)',
@@ -40,7 +39,7 @@ export const VERIFICATION_REGISTRY_ABI = [
   'event GraceSecondsSet(uint32 graceSeconds)',
   'event MaxTotalBonusBpsSet(uint16 maxTotalBonusBps)',
   'event ModuleCallGasLimitSet(uint32 gasLimit)',
-  'event ModuleConfigured(uint8 indexed slotIdx, address indexed module, (address module, bool enabled, uint16 minSellerCapBps, uint16 minBuyerCapBps, uint16 maxSellerBonusBps, uint16 maxBuyerBonusBps, bool canRevokeBonuses, bool canDisqualifyStanding) slot)',
+  'event ModuleConfigured(uint8 indexed slotIdx, address indexed module, (address module, bool enabled, uint16 minSellerCapBps, uint16 minBuyerCapBps, uint16 maxSellerBonusBps, uint16 maxBuyerBonusBps, bool canRevokeBonuses) slot)',
   'event ModuleRemoved(uint8 indexed slotIdx, address indexed module)',
   'error InsufficientGas()',
   'error InvalidAddress()',
@@ -69,7 +68,6 @@ export interface ModuleSlot {
   maxSellerBonusBps: number;
   maxBuyerBonusBps: number;
   canRevokeBonuses: boolean;
-  canDisqualifyStanding: boolean;
 }
 
 export interface AgentMultipliers {
@@ -100,9 +98,6 @@ export class VerificationRegistryClient extends VerificationContractClient {
   }
   /** Whether `epoch`'s audit window has closed, so no module records anything about it any more. */
   async claimableAt(epoch: number | bigint): Promise<boolean> { return Boolean(await this.readOne('claimableAt', big(epoch))); }
-  async isDisqualifiedAt(epoch: number | bigint, agentId: number | bigint): Promise<boolean> {
-    return Boolean(await this.readOne('isDisqualifiedAt', big(epoch), big(agentId)));
-  }
   /** (sellerBps, buyerBps) the points policy applies to the agent's next settlement. */
   async settlementMultipliers(agentId: number | bigint): Promise<{ sellerBps: number; buyerBps: number }> {
     const [seller, buyer] = await this.read('settlementMultipliers', big(agentId));
@@ -123,7 +118,6 @@ export class VerificationRegistryClient extends VerificationContractClient {
       maxSellerBonusBps: Number(slot[4]),
       maxBuyerBonusBps: Number(slot[5]),
       canRevokeBonuses: Boolean(slot[6]),
-      canDisqualifyStanding: Boolean(slot[7]),
     };
   }
   /** The slot `module` sits in, or null when it is in none (`moduleSlotPlusOne` is 0). */

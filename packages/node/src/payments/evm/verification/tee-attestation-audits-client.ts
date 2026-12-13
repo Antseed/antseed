@@ -13,7 +13,6 @@ export const TEE_ATTESTATION_AUDITS_ABI = [
   'function confirmed(bytes32 reportKey) view returns (bool confirmed)',
   'function currentEpoch() view returns (uint256)',
   'function currentRound(uint256 agentId) view returns (uint256)',
-  'function disqualifiesStandingAt(uint256, uint256) view returns (bool)',
   'function emissionsGate() view returns (address)',
   'function fullStackSellerBonusBps() view returns (uint16)',
   'function hasReported(uint256 agentId, bool revoke, address reporter) view returns (bool)',

@@ -4,7 +4,7 @@ pragma solidity ^0.8.24;
 import { AntseedStateAuditBase } from "../../../verification/base/AntseedStateAuditBase.sol";
 import { ActivityTestBase } from "./ActivityTestBase.sol";
 
-/// @notice Fixtures for state audits: three other agents in good standing, buyers that spend only
+/// @notice Fixtures for state audits: three other established agents, buyers that spend only
 ///         at the audited agent or also at those others, and a staged, chunked, witnessed audit run.
 abstract contract StateAuditTestBase is ActivityTestBase {
     uint256 internal constant NOW_EPOCH = 20;

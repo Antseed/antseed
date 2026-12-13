@@ -113,7 +113,6 @@ contract M005VerificationModulesTest is Test {
         assertEq(s.minBuyerCapBps, minBuyerCap, "minBuyerCapBps");
         assertEq(s.maxSellerBonusBps, maxSellerBonus, "maxSellerBonusBps");
         assertEq(s.maxBuyerBonusBps, maxBuyerBonus, "maxBuyerBonusBps");
-        assertFalse(s.canDisqualifyStanding, "canDisqualifyStanding");
     }
 
     function test_deploysWiresAndRepeatsAsANoOp() public {

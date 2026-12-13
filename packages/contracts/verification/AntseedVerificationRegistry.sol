@@ -10,9 +10,8 @@ import { IVerificationModule, VerificationEffects } from "../interfaces/IVerific
 
 /// @notice The hub of every verification method. It holds no verdicts: each method is an
 ///         `IVerificationModule` in one of 16 slots and owns its verdicts. This contract combines
-///         their effects within per-slot guardrails into seller and buyer multipliers, says whether a
-///         module disqualifies an agent's standing (`isDisqualifiedAt`), and runs the audit window
-///         every module shares. It reads only the epoch clock and its modules, and never adjusts
+///         their effects within per-slot guardrails into seller and buyer multipliers and runs the
+///         audit window every module shares. It reads only the epoch clock and its modules, and never adjusts
 ///         points itself: `AntseedVerificationPointsPolicyV2` reads `settlementMultipliers`.
 ///         Verdicts act only on settlements from the moment they land: points already recorded
 ///         and rewards already earned never change.
@@ -45,7 +44,6 @@ contract AntseedVerificationRegistry is IAntseedVerificationRegistry, Ownable2St
     /// @param minBuyerCapBps Floor on the buyer cap (10,000: the module can never cut the buyer).
     /// @param maxSellerBonusBps, maxBuyerBonusBps Ceilings on each bonus (0..5,000).
     /// @param canRevokeBonuses Whether the module's fault flag revokes every module's bonuses (caps still apply).
-    /// @param canDisqualifyStanding Whether `isDisqualifiedAt` asks the module.
     struct ModuleGuardrails {
         bool enabled;
         uint16 minSellerCapBps;
@@ -53,7 +51,6 @@ contract AntseedVerificationRegistry is IAntseedVerificationRegistry, Ownable2St
         uint16 maxSellerBonusBps;
         uint16 maxBuyerBonusBps;
         bool canRevokeBonuses;
-        bool canDisqualifyStanding;
     }
 
     /// @dev One storage slot (31 bytes): everything the settlement path reads of a slot.
@@ -65,7 +62,6 @@ contract AntseedVerificationRegistry is IAntseedVerificationRegistry, Ownable2St
         uint16 maxSellerBonusBps;
         uint16 maxBuyerBonusBps;
         bool canRevokeBonuses;
-        bool canDisqualifyStanding;
     }
 
     /// @dev The combined live effect of an agent's modules.
@@ -168,7 +164,6 @@ contract AntseedVerificationRegistry is IAntseedVerificationRegistry, Ownable2St
         slot.maxSellerBonusBps = guardrails.maxSellerBonusBps;
         slot.maxBuyerBonusBps = guardrails.maxBuyerBonusBps;
         slot.canRevokeBonuses = guardrails.canRevokeBonuses;
-        slot.canDisqualifyStanding = guardrails.canDisqualifyStanding;
         emit ModuleConfigured(slotIdx, module, slot);
     }
 
@@ -284,18 +279,6 @@ contract AntseedVerificationRegistry is IAntseedVerificationRegistry, Ownable2St
         _agentActiveMask[agentId] = mask & ~bit;
         emit AgentPrunedInactive(agentId, slotIdx);
         return true;
-    }
-
-    /// @inheritdoc IAntseedVerificationRegistry
-    function isDisqualifiedAt(uint256 epoch, uint256 agentId) public view override returns (bool) {
-        for (uint256 i; i < MAX_MODULES; ++i) {
-            ModuleSlot storage slot = _slots[i];
-            if (
-                slot.enabled && slot.canDisqualifyStanding
-                    && IVerificationModule(slot.module).disqualifiesStandingAt(agentId, epoch)
-            ) return true;
-        }
-        return false;
     }
 
     // ═══════════════════════════════════════════════════════════════════

@@ -233,22 +233,6 @@ contract AntseedVerificationModulesIntegrationTest is StateAuditTestBase {
         assertEq(s + b, 0, "so is any other buyer");
     }
 
-    /// @dev A captive-base penalty costs good standing, and clearing the record restores standing at
-    ///      once.
-    function test_captivePenaltyCostsGoodStandingUntilCleared() public {
-        _makeGoodStanding(AGENT, NOW_EPOCH);
-        assertTrue(captive.isInGoodStanding(NOW_EPOCH, AGENT));
-        accounting.setAgentEpochPoints(AUDITED, AGENT, 5_000e6);
-
-        _captiveHitAt(AUDITED);
-        assertTrue(verificationRegistry.isDisqualifiedAt(NOW_EPOCH, AGENT));
-        assertFalse(captive.isInGoodStanding(NOW_EPOCH, AGENT), "captive penalty disqualifies standing");
-
-        captive.clearRecord(AUDITED, AGENT);
-        assertFalse(verificationRegistry.isDisqualifiedAt(NOW_EPOCH, AGENT));
-        assertTrue(captive.isInGoodStanding(NOW_EPOCH, AGENT), "clearing restores standing at once");
-    }
-
     /// @dev A live swap to a new auditor registry across an epoch boundary, with a one-day grace:
     ///      reports about the epoch before the swap keep authenticating, deduplicating and rounding
     ///      on the built-in roster during the grace, while reports about the new epoch use the
@@ -372,10 +356,9 @@ contract AntseedVerificationModulesIntegrationTest is StateAuditTestBase {
         assertEq(s, (RAW * 11_000) / BPS);
     }
 
-    /// @dev Billing slot: a confirmed billing fault wipes every bonus (model, TEE), cuts the seller
-    ///      and every buyer, and never costs good standing.
-    function test_billingFaultWipesBonusesButNotStanding() public {
-        _makeGoodStanding(AGENT, NOW_EPOCH);
+    /// @dev Billing slot: a confirmed billing fault wipes every bonus (model, TEE) and cuts the
+    ///      seller and every buyer.
+    function test_billingFaultWipesBonuses() public {
         _attestFullStack();
         kbf.setEffectParams(500, 5_000, 400, 10_000);
         _kbfAudit(AntseedKbfAuditsV2.ModelVerdict.SAME);
@@ -383,7 +366,6 @@ contract AntseedVerificationModulesIntegrationTest is StateAuditTestBase {
         (uint256 s, uint256 b) = _settle(buyerA);
         assertEq(s, (RAW * 11_500) / BPS, "model +5%, TEE +10%");
         assertEq(b, (RAW * 10_500) / BPS, "model +5%");
-        assertTrue(captive.isInGoodStanding(NOW_EPOCH, AGENT));
 
         _billingFault();
         (s, b) = _settle(buyerA);
@@ -392,7 +374,6 @@ contract AntseedVerificationModulesIntegrationTest is StateAuditTestBase {
         (s, b) = _settle(otherBuyer);
         assertEq(s, (RAW * 9_000) / BPS);
         assertEq(b, (RAW * 9_000) / BPS);
-        assertTrue(captive.isInGoodStanding(NOW_EPOCH, AGENT), "billing faults never cost standing");
     }
 
     /// @dev Billing check penalties: an observe-only check leaves bonuses untouched; every confirmed

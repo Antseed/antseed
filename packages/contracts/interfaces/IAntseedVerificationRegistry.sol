@@ -2,8 +2,8 @@
 pragma solidity ^0.8.24;
 
 /// @notice What verification modules and the verification points policy read from and write to
-///         `AntseedVerificationRegistry`: the epoch clock, the audit window, the active mark,
-///         standing disqualification and each agent's combined multipliers.
+///         `AntseedVerificationRegistry`: the epoch clock, the audit window, the active mark and
+///         each agent's combined multipliers.
 interface IAntseedVerificationRegistry {
     function emissionsGate() external view returns (address);
     function currentEpoch() external view returns (uint256);
@@ -20,11 +20,6 @@ interface IAntseedVerificationRegistry {
     /// @notice Called by a registered module when it holds a verdict about `agentId`, so settlements
     ///         of the agent start asking the module for its live effect.
     function markActive(uint256 agentId) external;
-
-    /// @notice Whether an enabled module that may cost standing disqualifies `agentId` in `epoch`
-    ///         (from its verdicts about earlier epochs); state audits make it the last check of good
-    ///         standing.
-    function isDisqualifiedAt(uint256 epoch, uint256 agentId) external view returns (bool);
 
     /// @notice The seller and buyer multipliers for a settlement of `agentId` now, in bps (10,000
     ///         neutral, at most 15,000). An agent no module marked costs one storage read. Reverts

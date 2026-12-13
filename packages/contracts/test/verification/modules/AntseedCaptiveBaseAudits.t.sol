@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: MIT
 pragma solidity ^0.8.24;
 
-import { IVerificationModule } from "../../../interfaces/IVerificationModule.sol";
+import { IVerificationModule, VerificationEffects } from "../../../interfaces/IVerificationModule.sol";
 import { AntseedAuditorRegistry } from "../../../verification/AntseedAuditorRegistry.sol";
 import { AntseedVerificationRegistry } from "../../../verification/AntseedVerificationRegistry.sol";
 import { AntseedStateAuditBase } from "../../../verification/base/AntseedStateAuditBase.sol";
@@ -112,7 +112,7 @@ contract AntseedCaptiveBaseAuditsTest is StateAuditTestBase {
         IVerificationModule.Effect memory e = _effect();
         assertEq(e.sellerCapBps, 5_000);
         assertEq(e.buyerCapBps, 5_000, "buyers always share the seller's cap");
-        assertEq(e.flags, 3, "fault and no standing");
+        assertEq(e.flags, VerificationEffects.FLAG_FAULT, "fault");
         assertEq(verificationRegistry.agentActiveMask(AGENT), uint16(1) << SLOT);
 
         _enterEpoch(NOW_EPOCH + 1, 0);
@@ -139,15 +139,13 @@ contract AntseedCaptiveBaseAuditsTest is StateAuditTestBase {
         assertEq(e.buyerCapBps, 0);
         assertEq(audits.hitsInWindow(AUDITED, AGENT, 4), 3);
 
-        // Still zeroed and disqualified 50 epochs after AUDITED; expires cleanly at AUDITED + 51.
+        // Still zeroed 50 epochs after AUDITED; expires cleanly at AUDITED + 51.
         _enterEpoch(AUDITED + 50, 0);
         assertEq(_effect().sellerCapBps, 0);
         assertEq(_effect().buyerCapBps, 0);
-        assertTrue(audits.disqualifiesStandingAt(AGENT, AUDITED + 50));
 
         _enterEpoch(AUDITED + 51, 0);
         assertEq(_effect().sellerCapBps, BPS, "tier 3 expires at auditedEpoch + severeValidityEpochs");
-        assertFalse(audits.disqualifiesStandingAt(AGENT, AUDITED + 51));
     }
 
     function test_hitsOutsideWindowDontEscalate() public {
@@ -180,10 +178,9 @@ contract AntseedCaptiveBaseAuditsTest is StateAuditTestBase {
         accounting.setBuyerEpochPoints(AUDITED, buyer, AGENT, 8_000e6);
         accounting.setBuyerEpochPoints(AUDITED, buyer, FAKE_AGENT, 2_000e6); // 20% at unstaked fake seller
 
-        // Retroactive staking in NOW_EPOCH does not give FAKE_AGENT standing in AUDITED.
+        // Retroactive staking in NOW_EPOCH does not make FAKE_AGENT established in AUDITED.
         pools.setStake(FAKE_AGENT, NOW_EPOCH, 50_000e18);
         assertFalse(audits.isEstablishedSeller(AUDITED, FAKE_AGENT));
-        assertFalse(audits.isInGoodStanding(AUDITED, FAKE_AGENT));
 
         // Without naming FAKE_AGENT, the contract conservatively assumes the 20% went to established sellers.
         vm.prank(anyone);
@@ -200,17 +197,17 @@ contract AntseedCaptiveBaseAuditsTest is StateAuditTestBase {
         assertEq(record.sellerCapBps, 5_000);
     }
 
-    /// @dev `badAgents` uses frozen stake + activity (`isEstablishedSeller`), not dynamic
-    ///      `isDisqualifiedAt`, so a penalty on one established seller cannot cascade across other
-    ///      established sellers that share buyers with it.
+    /// @dev `badAgents` uses frozen stake + activity (`isEstablishedSeller`), not penalties, so a
+    ///      penalty on one established seller cannot cascade across other established sellers that
+    ///      share buyers with it.
     function test_noSelfCascadeBetweenTwoEstablishedSellers() public {
         // FAKE_AGENT has full stake and activity, then gets penalized in AUDITED - 1.
-        _makeGoodStanding(FAKE_AGENT, NOW_EPOCH);
+        _makeEstablishedSeller(FAKE_AGENT, NOW_EPOCH);
         accounting.setAgentEpochPoints(AUDITED - 1, FAKE_AGENT, DEFAULT_EPOCH_POINTS);
         address fakeCaptive = _captiveBuyer(AUDITED - 1, FAKE_AGENT, DEFAULT_EPOCH_POINTS);
         vm.prank(anyone);
         audits.audit(AUDITED - 1, FAKE_AGENT, _one(fakeCaptive), _noOthers(1));
-        assertFalse(audits.isInGoodStanding(AUDITED, FAKE_AGENT), "penalized in AUDITED - 1 => disqualified in AUDITED");
+        assertEq(audits.recordAt(AUDITED - 1, FAKE_AGENT).tier, 1, "penalized in AUDITED - 1");
         assertTrue(audits.isEstablishedSeller(AUDITED, FAKE_AGENT), "stake + activity in AUDITED remain frozen");
 
         // AGENT's buyer spent 20% at FAKE_AGENT in AUDITED: FAKE_AGENT still counts as established,
@@ -254,19 +251,19 @@ contract AntseedCaptiveBaseAuditsTest is StateAuditTestBase {
         audits.audit(AUDITED, honestAgent, _one(honestInAudited), _noOthers(1));
     }
 
-    /// @dev An honest buyer with >= 10% spend at a good-standing seller (OTHER_A) can never be framed:
+    /// @dev An honest buyer with >= 10% spend at an established seller (OTHER_A) can never be framed:
     ///      empty lists, listing OTHER_A, listing unrelated bad sellers, or invalid bad-agent lists all fail.
     function test_honestDiversifiedBuyerCannotBeFramed() public {
         accounting.setAgentEpochPoints(AUDITED, AGENT, DEFAULT_EPOCH_POINTS);
         address buyer = _diversifiedBuyer(AUDITED, AGENT, DEFAULT_EPOCH_POINTS, 8_000e6, 2_000e6, 0);
-        assertTrue(audits.isInGoodStanding(AUDITED, OTHER_A));
+        assertTrue(audits.isEstablishedSeller(AUDITED, OTHER_A));
 
         vm.startPrank(anyone);
         // Empty badAgents => not captive.
         vm.expectRevert(AntseedCaptiveBaseAudits.BelowMinCaptiveShare.selector);
         audits.audit(AUDITED, AGENT, _one(buyer), _noOthers(1));
 
-        // Passing good-standing OTHER_A => skipped, still not captive!
+        // Passing established OTHER_A => skipped, still not captive!
         vm.expectRevert(AntseedCaptiveBaseAudits.BelowMinCaptiveShare.selector);
         audits.audit(AUDITED, AGENT, _one(buyer), _singleBad(OTHER_A));
 
@@ -465,7 +462,7 @@ contract AntseedCaptiveBaseAuditsTest is StateAuditTestBase {
         assertEq(_effect().sellerCapBps, 0);
     }
 
-    // ── reevaluate, finality, clearRecord & standing ─────────────────
+    // ── reevaluate, finality & clearRecord ────────────────────────────
 
     function test_reevaluateUpgradesOutOfOrderHitsBeforeFinal() public {
         _confirmHit(AUDITED);
@@ -540,7 +537,7 @@ contract AntseedCaptiveBaseAuditsTest is StateAuditTestBase {
         vm.expectRevert(AntseedCaptiveBaseAudits.RecordWasCleared.selector);
         audits.finalizeAudit(stagedBeforeClear);
 
-        // A clear after finality works the same: record, live effect, hit and standing go.
+        // A clear after finality works the same: record, live effect and hit go.
         uint256 agentFinal = 11;
         accounting.setAgentEpochPoints(AUDITED - 1, agentFinal, DEFAULT_EPOCH_POINTS);
         address bPrev = _captiveBuyer(AUDITED - 1, agentFinal, DEFAULT_EPOCH_POINTS);
@@ -550,7 +547,7 @@ contract AntseedCaptiveBaseAuditsTest is StateAuditTestBase {
         address bCurr = _captiveBuyer(AUDITED, agentFinal, DEFAULT_EPOCH_POINTS);
         vm.prank(anyone);
         audits.audit(AUDITED, agentFinal, _one(bCurr), _noOthers(1));
-        assertTrue(audits.disqualifiesStandingAt(agentFinal, NOW_EPOCH));
+        assertEq(audits.latestPenalty(agentFinal).tier, 2);
 
         _enterEpoch(NOW_EPOCH + 1, 0);
         assertTrue(verificationRegistry.claimableAt(AUDITED));
@@ -558,7 +555,6 @@ contract AntseedCaptiveBaseAuditsTest is StateAuditTestBase {
         assertFalse(audits.recordAt(AUDITED, agentFinal).captiveHit);
         assertEq(audits.clearedVersion(AUDITED, agentFinal), audits.paramsVersion());
         assertEq(audits.latestPenalty(agentFinal).tier, 0);
-        assertFalse(audits.disqualifiesStandingAt(agentFinal, NOW_EPOCH));
         assertEq(audits.hitsInWindow(AUDITED, agentFinal, 4), 1);
 
         vm.prank(anyone);
@@ -645,28 +641,6 @@ contract AntseedCaptiveBaseAuditsTest is StateAuditTestBase {
         assertEq(audits.hitsInWindow(AUDITED - 1, AGENT, 4), 1);
     }
 
-    function test_penaltyCostsStanding() public {
-        assertFalse(audits.disqualifiesStandingAt(AGENT, NOW_EPOCH), "clean agent fast-paths false");
-        _confirmHit(AUDITED);
-        assertTrue(audits.disqualifiesStandingAt(AGENT, NOW_EPOCH));
-        assertTrue(verificationRegistry.isDisqualifiedAt(NOW_EPOCH, AGENT));
-        assertFalse(audits.disqualifiesStandingAt(AGENT, AUDITED), "never the audited epoch itself");
-        assertFalse(audits.disqualifiesStandingAt(AGENT, NOW_EPOCH + 1), "expired after validityEpochs");
-
-        // Clearing a later penalty still respects an earlier uncleared tier-3 ban in standing fallback.
-        _enterEpoch(NOW_EPOCH + 1, 0);
-        assertEq(_confirmHit(NOW_EPOCH).tier, 2);
-        _enterEpoch(NOW_EPOCH + 2, 0);
-        assertEq(_confirmHit(NOW_EPOCH + 1).tier, 3);
-        _enterEpoch(NOW_EPOCH + 3, 0);
-        assertEq(_confirmHit(NOW_EPOCH + 2).tier, 3);
-        audits.clearRecord(NOW_EPOCH + 2, AGENT);
-        assertTrue(
-            audits.disqualifiesStandingAt(AGENT, NOW_EPOCH + 20),
-            "earlier uncleared 51-epoch tier-3 penalty still disqualifies standing"
-        );
-    }
-
     // ── params & config invalidation ─────────────────────────────────
 
     function test_paramsAndStandingChangesInvalidateOpenSubmissionsAndLivePenalties() public {
@@ -684,39 +658,25 @@ contract AntseedCaptiveBaseAuditsTest is StateAuditTestBase {
         audits.finalizeAudit(subId);
 
         assertEq(_effect().sellerCapBps, BPS, "a penalty under older rules stops counting");
-        assertFalse(audits.disqualifiesStandingAt(AGENT, NOW_EPOCH));
         assertEq(audits.recordAt(AUDITED, AGENT).sellerCapBps, 2_500, "the record stays as recorded");
     }
 
-    /// @dev Good standing (`AntseedStateAuditBase`): enough active stake, enough active epochs in the
-    ///      lookback, and no slot of the verification registry allowed to cost standing disqualifying
-    ///      the agent.
-    function test_standing() public {
-        assertFalse(audits.isInGoodStanding(NOW_EPOCH, 0));
-        assertFalse(audits.isInGoodStanding(NOW_EPOCH, AGENT), "no stake");
-        _makeGoodStanding(AGENT, NOW_EPOCH);
-        assertTrue(audits.isInGoodStanding(NOW_EPOCH, AGENT));
+    /// @dev Established seller (`AntseedStateAuditBase`): enough active stake and enough active
+    ///      epochs in the lookback.
+    function test_establishedSeller() public {
+        assertFalse(audits.isEstablishedSeller(NOW_EPOCH, 0));
+        assertFalse(audits.isEstablishedSeller(NOW_EPOCH, AGENT), "no stake");
+        _makeEstablishedSeller(AGENT, NOW_EPOCH);
+        assertTrue(audits.isEstablishedSeller(NOW_EPOCH, AGENT));
         accounting.setAgentEpochPoints(NOW_EPOCH - 1, AGENT, 0);
         accounting.setAgentEpochPoints(NOW_EPOCH - 2, AGENT, 0);
-        assertFalse(audits.isInGoodStanding(NOW_EPOCH, AGENT), "too few active epochs");
-        _makeGoodStanding(AGENT, NOW_EPOCH);
-
-        MockVerificationModule otherModule = new MockVerificationModule();
-        _registerModule(1, address(otherModule));
-        otherModule.setDisqualifies(true);
-        assertFalse(audits.isInGoodStanding(NOW_EPOCH, AGENT));
-        assertTrue(audits.isEstablishedSeller(NOW_EPOCH, AGENT), "established check ignores dynamic disqualification");
-        AntseedVerificationRegistry.ModuleGuardrails memory g = _openGuardrails();
-        g.canDisqualifyStanding = false;
-        verificationRegistry.setModule(1, address(otherModule), g);
-        assertTrue(audits.isInGoodStanding(NOW_EPOCH, AGENT), "only slots allowed to cost standing are asked");
+        assertFalse(audits.isEstablishedSeller(NOW_EPOCH, AGENT), "too few active epochs");
+        _makeEstablishedSeller(AGENT, NOW_EPOCH);
 
         // Unreadable stake reverts (fail-closed) rather than proving an agent is non-established.
         pools.setReverts(true);
         vm.expectRevert("pools down");
         audits.isEstablishedSeller(NOW_EPOCH, AGENT);
-        vm.expectRevert("pools down");
-        audits.isInGoodStanding(NOW_EPOCH, AGENT);
 
         accounting.setAgentEpochPoints(AUDITED, AGENT, 8_000e6);
         address buyer = _nextBuyer();
@@ -745,15 +705,15 @@ contract AntseedCaptiveBaseAuditsTest is StateAuditTestBase {
         vm.expectRevert();
         audits.setStandingParams(1, 4, 3, 1);
 
-        _makeGoodStanding(AGENT, NOW_EPOCH);
+        _makeEstablishedSeller(AGENT, NOW_EPOCH);
         vm.expectEmit(false, false, false, true, address(audits));
         emit AntseedStateAuditBase.StandingParamsSet(50_000e18, 2, 1, 100e6);
         audits.setStandingParams(50_000e18, 2, 1, 100e6);
-        assertFalse(audits.isInGoodStanding(NOW_EPOCH, AGENT), "below the new stake floor");
+        assertFalse(audits.isEstablishedSeller(NOW_EPOCH, AGENT), "below the new stake floor");
         pools.setFlatStake(AGENT, 50_000e18);
         accounting.setAgentEpochPoints(NOW_EPOCH - 1, AGENT, 0);
         accounting.setAgentEpochPoints(NOW_EPOCH - 2, AGENT, 0);
-        assertTrue(audits.isInGoodStanding(NOW_EPOCH, AGENT), "one active epoch in a lookback of two");
+        assertTrue(audits.isEstablishedSeller(NOW_EPOCH, AGENT), "one active epoch in a lookback of two");
     }
 
     function test_paramsValidation() public {

@@ -513,8 +513,7 @@ contract M005DeployVerificationModules is Script {
         AntseedVerificationRegistry.ModuleSlot memory s = registry.moduleSlot(slot);
         return s.module == module && s.enabled == g.enabled && s.minSellerCapBps == g.minSellerCapBps
             && s.minBuyerCapBps == g.minBuyerCapBps && s.maxSellerBonusBps == g.maxSellerBonusBps
-            && s.maxBuyerBonusBps == g.maxBuyerBonusBps && s.canRevokeBonuses == g.canRevokeBonuses
-            && s.canDisqualifyStanding == g.canDisqualifyStanding;
+            && s.maxBuyerBonusBps == g.maxBuyerBonusBps && s.canRevokeBonuses == g.canRevokeBonuses;
     }
 
     /// @dev A nonce that lands just after an earlier M005 deployment from the same owner (the operator
@@ -598,9 +597,7 @@ contract M005DeployVerificationModules is Script {
                 "; enabled=",
                 vm.toString(s.enabled),
                 " canRevokeBonuses=",
-                vm.toString(s.canRevokeBonuses),
-                " canDisqualifyStanding=",
-                vm.toString(s.canDisqualifyStanding)
+                vm.toString(s.canRevokeBonuses)
             )
         );
         console2.log(
@@ -704,7 +701,6 @@ contract M005DeployVerificationModules is Script {
         g.minBuyerCapBps = _envBps(string.concat(p, "MIN_BUYER_CAP_BPS"), g.minBuyerCapBps);
         g.maxSellerBonusBps = _envBps(string.concat(p, "MAX_SELLER_BONUS_BPS"), g.maxSellerBonusBps);
         g.maxBuyerBonusBps = _envBps(string.concat(p, "MAX_BUYER_BONUS_BPS"), g.maxBuyerBonusBps);
-        g.canDisqualifyStanding = vm.envOr(string.concat(p, "CAN_DISQUALIFY_STANDING"), g.canDisqualifyStanding);
         return g;
     }
 

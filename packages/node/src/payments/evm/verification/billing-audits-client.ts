@@ -25,7 +25,6 @@ export const BILLING_AUDITS_ABI = [
   'function creditsFor(bytes32 modelHash) view returns (uint256)',
   'function creditsPerAudit() view returns (uint32)',
   'function currentEpoch() view returns (uint256)',
-  'function disqualifiesStandingAt(uint256, uint256) view returns (bool)',
   'function emissionsGate() view returns (address)',
   'function enabledChecks() view returns (uint16)',
   'function faultFlagCount(bytes32 key, uint8 checkBit) view returns (uint256)',

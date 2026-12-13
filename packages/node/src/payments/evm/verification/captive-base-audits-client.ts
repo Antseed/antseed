@@ -15,12 +15,10 @@ export const CAPTIVE_BASE_AUDITS_ABI = [
   'function audit(uint256 epoch, uint256 agentId, address[] buyers, uint256[][] badAgents) returns ((bool captiveHit, uint8 tier, uint16 sellerCapBps, uint16 captiveShareBps, uint32 paramsVersion, uint64 auditedEpoch, uint64 validUntilEpoch) record, bool recorded)',
   'function auditorRegistry() view returns (address)',
   'function currentEpoch() view returns (uint256)',
-  'function disqualifiesStandingAt(uint256 agentId, uint256 epoch) view returns (bool)',
   'function emissionsGate() view returns (address)',
   'function finalizeAudit(bytes32 subId) returns ((bool captiveHit, uint8 tier, uint16 sellerCapBps, uint16 captiveShareBps, uint32 paramsVersion, uint64 auditedEpoch, uint64 validUntilEpoch) record, bool recorded)',
   'function hitsInWindow(uint256 endEpoch, uint256 agentId, uint256 window) view returns (uint256 hits)',
   'function isEstablishedSeller(uint256 epoch, uint256 agentId) view returns (bool)',
-  'function isInGoodStanding(uint256 epoch, uint256 agentId) view returns (bool)',
   'function latestPenalty(uint256 agentId) view returns ((bool captiveHit, uint8 tier, uint16 sellerCapBps, uint16 captiveShareBps, uint32 paramsVersion, uint64 auditedEpoch, uint64 validUntilEpoch))',
   'function liveEffect(uint256 agentId) view returns ((uint16 sellerCapBps, uint16 buyerCapBps, uint16 sellerBonusBps, uint16 buyerBonusBps, uint8 flags))',
   'function MAX_BAD_AGENTS() view returns (uint256)',
@@ -191,9 +189,6 @@ export class CaptiveBaseAuditsClient extends VerificationContractClient {
   }
   async isEstablishedSeller(epoch: number | bigint, agentId: number | bigint): Promise<boolean> {
     return Boolean(await this.readOne('isEstablishedSeller', big(epoch), big(agentId)));
-  }
-  async isInGoodStanding(epoch: number | bigint, agentId: number | bigint): Promise<boolean> {
-    return Boolean(await this.readOne('isInGoodStanding', big(epoch), big(agentId)));
   }
   async submission(subId: string): Promise<CaptiveSubmission> {
     const [s] = await this.read('submission', subId);

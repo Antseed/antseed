@@ -11,7 +11,7 @@ import { IAntseedVerificationRegistry } from "../../interfaces/IAntseedVerificat
 import { IVerificationModule } from "../../interfaces/IVerificationModule.sol";
 
 /// @notice What every verification module shares: its owner, the auditor registry and verification registry on one
-///         epoch clock, and the default of a module that never costs standing.
+///         epoch clock.
 abstract contract AntseedVerificationModuleBase is IVerificationModule, Ownable2Step {
     uint256 internal constant BPS = 10_000;
 
@@ -47,12 +47,6 @@ abstract contract AntseedVerificationModuleBase is IVerificationModule, Ownable2
 
     function currentEpoch() public view returns (uint256) {
         return IAntseedEpochSchedule(emissionsGate).currentEpoch();
-    }
-
-    /// @inheritdoc IVerificationModule
-    /// @dev Default: never costs standing.
-    function disqualifiesStandingAt(uint256, uint256) external view virtual override returns (bool) {
-        return false;
     }
 
     /// @dev Reverts unless `source` runs on this module's epoch clock.

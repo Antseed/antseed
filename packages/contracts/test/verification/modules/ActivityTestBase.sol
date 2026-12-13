@@ -154,7 +154,6 @@ abstract contract ActivityTestBase is Test {
         g.maxSellerBonusBps = 5_000;
         g.maxBuyerBonusBps = 5_000;
         g.canRevokeBonuses = true;
-        g.canDisqualifyStanding = true;
     }
 
     /// @notice Registers `module` in `slotIdx` with open guardrails.
@@ -175,8 +174,8 @@ abstract contract ActivityTestBase is Test {
         boundaries.recordEpochStartBlock(epoch, first, previous);
     }
 
-    /// @notice Makes `agentId` pass `isInGoodStanding` for epochs up to `epoch`.
-    function _makeGoodStanding(uint256 agentId, uint256 epoch) internal {
+    /// @notice Makes `agentId` pass `isEstablishedSeller` for epochs up to `epoch`.
+    function _makeEstablishedSeller(uint256 agentId, uint256 epoch) internal {
         pools.setFlatStake(agentId, 25_000e18);
         uint256 first = epoch >= 3 ? epoch - 3 : 0;
         for (uint256 e = first; e <= epoch; ++e) {

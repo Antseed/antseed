@@ -70,12 +70,12 @@ In the same broadcast, from `VERIFICATION_OWNER`:
 
 1. **Module slots** on the verification registry, `setModule(slot, module, guardrails)`:
 
-   | Slot | Module | enabled | canRevokeBonuses | minSellerCapBps | minBuyerCapBps | maxSellerBonusBps | maxBuyerBonusBps | canDisqualifyStanding |
-   |---|---|---|---|---|---|---|---|---|
-   | 0 | `AntseedKbfAuditsV2` | true | true | 0 | 0 | 2,000 | 2,000 | false |
-   | 1 | `AntseedCaptiveBaseAudits` | true | true | 0 | 0 | 0 | 0 | false |
-   | 2 | `AntseedTeeAttestationAudits` | true | false | 10,000 | 10,000 | 1,000 | 0 | false |
-   | 3 | `AntseedBillingAudits` | true | true | 0 | 0 | 0 | 0 | false |
+   | Slot | Module | enabled | canRevokeBonuses | minSellerCapBps | minBuyerCapBps | maxSellerBonusBps | maxBuyerBonusBps |
+   |---|---|---|---|---|---|---|---|
+   | 0 | `AntseedKbfAuditsV2` | true | true | 0 | 0 | 2,000 | 2,000 |
+   | 1 | `AntseedCaptiveBaseAudits` | true | true | 0 | 0 | 0 | 0 |
+   | 2 | `AntseedTeeAttestationAudits` | true | false | 10,000 | 10,000 | 1,000 | 0 |
+   | 3 | `AntseedBillingAudits` | true | true | 0 | 0 | 0 | 0 |
 
 2. **Rewards:** `rewards.setAudit(kbf, true, PRO_RATA)` and `rewards.setAudit(billing, true,
    PRO_RATA)`, then `setAuditShareBps` for each (5,000 and 5,000 by default). Rewards stay off
@@ -123,7 +123,6 @@ Optional:
 | `<MODULE>_SLOT_MIN_BUYER_CAP_BPS` | per slot table | 0 to 10,000 |
 | `<MODULE>_SLOT_MAX_SELLER_BONUS_BPS` | per slot table | 0 to 5,000 (the registry's cap) |
 | `<MODULE>_SLOT_MAX_BUYER_BONUS_BPS` | per slot table | 0 to 5,000 |
-| `<MODULE>_SLOT_CAN_DISQUALIFY_STANDING` | `false` | |
 | `KBF_V2_SHARE_BPS` | 5,000 | KBF's share of the V2 rewards budget |
 | `BILLING_SHARE_BPS` | 5,000 | Billing's share; the two together at most 10,000 |
 | `V2_REWARDS_START_EPOCH` | unset (rewards off) | First epoch KBF and billing credits count |

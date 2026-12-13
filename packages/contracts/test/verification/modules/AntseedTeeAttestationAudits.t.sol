@@ -941,11 +941,6 @@ contract AntseedTeeAttestationAuditsTest is ActivityTestBase {
         tee.setVerificationRegistry(address(next));
     }
 
-    function test_neverCostsStanding() public {
-        _confirm(FULL);
-        assertFalse(tee.disqualifiesStandingAt(agentId, EPOCH + 1));
-    }
-
     function test_constructorChecks() public {
         MockVerificationEmissionsGate otherGate = new MockVerificationEmissionsGate();
         AntseedAuditorRegistry otherRegistry = new AntseedAuditorRegistry(address(otherGate), address(this));

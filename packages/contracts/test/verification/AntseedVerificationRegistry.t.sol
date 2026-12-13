@@ -215,30 +215,6 @@ contract AntseedVerificationRegistryTest is ActivityTestBase {
         assertEq(verificationRegistry.agentActiveMask(8), 1);
     }
 
-    // ── standing disqualification ────────────────────────────────────
-
-    /// @dev `isDisqualifiedAt` asks every enabled slot allowed to cost standing, for that epoch only,
-    ///      and reads live (nothing stored).
-    function test_isDisqualifiedAt() public {
-        assertFalse(verificationRegistry.isDisqualifiedAt(EPOCH, AGENT));
-        moduleB.setDisqualifiedAt(EPOCH - 1, true);
-        assertTrue(verificationRegistry.isDisqualifiedAt(EPOCH - 1, AGENT));
-        assertFalse(verificationRegistry.isDisqualifiedAt(EPOCH, AGENT), "per epoch");
-
-        verificationRegistry.setModuleEnabled(1, false);
-        assertFalse(verificationRegistry.isDisqualifiedAt(EPOCH - 1, AGENT), "a disabled slot is not asked");
-        verificationRegistry.setModuleEnabled(1, true);
-        AntseedVerificationRegistry.ModuleGuardrails memory g = _openGuardrails();
-        g.canDisqualifyStanding = false;
-        verificationRegistry.setModule(1, address(moduleB), g);
-        assertFalse(verificationRegistry.isDisqualifiedAt(EPOCH - 1, AGENT), "nor one that cannot cost standing");
-        verificationRegistry.setModule(1, address(moduleB), _openGuardrails());
-        moduleB.setDisqualifiedAt(EPOCH - 1, false);
-        assertFalse(verificationRegistry.isDisqualifiedAt(EPOCH - 1, AGENT), "cleared at once");
-        moduleA.setDisqualifies(true);
-        assertTrue(verificationRegistry.isDisqualifiedAt(EPOCH, AGENT), "any enabled slot");
-    }
-
     // ── settlement path ──────────────────────────────────────────────
 
     function test_shadowModeLeavesPointsButShowsMultipliers() public {
@@ -562,7 +538,7 @@ contract AntseedVerificationRegistryTest is ActivityTestBase {
         emit AntseedVerificationRegistry.AgentPrunedInactive(AGENT, 0);
         vm.prank(address(0xA11CE));
         assertTrue(
-            verificationRegistry.pruneInactive(0, AGENT), "neutral caps and bonus; a standing flag alone is no effect"
+            verificationRegistry.pruneInactive(0, AGENT), "neutral caps and bonus; a non-fault flag alone is no effect"
         );
         assertEq(verificationRegistry.agentActiveMask(AGENT), 2);
 

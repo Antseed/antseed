@@ -39,8 +39,7 @@ import { AntseedStateAuditBase } from "../base/AntseedStateAuditBase.sol";
 ///         is final (`verificationRegistry.claimableAt`), anyone may call `reevaluate` to upgrade the
 ///         stored record; a stored record of a final epoch never changes.
 ///
-///         Every penalized tier costs good standing for its validity window. Buyers always share the
-///         seller's cap (`buyerCapBps == sellerCapBps`). Owner `clearRecord` deletes a record,
+///         Buyers always share the seller's cap (`buyerCapBps == sellerCapBps`). Owner `clearRecord` deletes a record,
 ///         rebuilds the live penalty cache from any remaining active bans and blocks re-submission
 ///         under the same `paramsVersion`. This module earns no auditor credits and has no rewards
 ///         contract.
@@ -80,8 +79,6 @@ contract AntseedCaptiveBaseAudits is AntseedStateAuditBase {
 
     mapping(uint256 epoch => mapping(uint256 agentId => CaptiveRecord record)) private _records;
     mapping(uint256 agentId => CaptiveRecord record) private _latestPenalty;
-    // Latest paramsVersion under which `agentId` ever stored a penalty; lets clean agents skip the standing loop.
-    mapping(uint256 agentId => uint32 version) private _penalizedVersion;
     /// @notice `paramsVersion` under which a record was cleared; blocks re-submission under that version.
     mapping(uint256 epoch => mapping(uint256 agentId => uint32 version)) public clearedVersion;
 
@@ -137,8 +134,7 @@ contract AntseedCaptiveBaseAudits is AntseedStateAuditBase {
         _setParams(params_);
     }
 
-    /// @notice Emergency removal of a record: the record, its live effect, standing cost and window
-    ///         hit go (with `_latestPenalty` rebuilt from any remaining active penalties), and
+    /// @notice Emergency removal of a record: the record, its live effect and window hit go (with `_latestPenalty` rebuilt from any remaining active penalties), and
     ///         re-submission is blocked under the current `paramsVersion`.
     function clearRecord(uint256 epoch, uint256 agentId) external onlyOwner {
         bool hadRecord = _records[epoch][agentId].captiveHit;
@@ -201,26 +197,6 @@ contract AntseedCaptiveBaseAudits is AntseedStateAuditBase {
             return VerificationEffects.neutral();
         }
         return _effect(latest);
-    }
-
-    /// @inheritdoc IVerificationModule
-    /// @dev A current-parameter penalty about a prior epoch whose validity covers `epoch`.
-    function disqualifiesStandingAt(uint256 agentId, uint256 epoch) external view override returns (bool) {
-        if (epoch == 0) return false;
-        uint32 version = paramsVersion;
-        if (_penalizedVersion[agentId] != version) return false;
-        CaptiveRecord memory latest = _latestPenalty[agentId];
-        if (
-            latest.tier != 0 && latest.paramsVersion == version && latest.auditedEpoch < epoch
-                && epoch < latest.validUntilEpoch
-        ) return true;
-        uint256 validity = params.severeValidityEpochs;
-        uint256 first = epoch >= validity ? epoch + 1 - validity : 0;
-        for (uint256 e = first; e < epoch; ++e) {
-            CaptiveRecord memory record = _records[e][agentId];
-            if (record.tier != 0 && record.paramsVersion == version && epoch < record.validUntilEpoch) return true;
-        }
-        return false;
     }
 
     // ═══════════════════════════════════════════════════════════════════
@@ -356,7 +332,6 @@ contract AntseedCaptiveBaseAudits is AntseedStateAuditBase {
         }
         _records[epoch][agentId] = record;
         if (record.tier == 0) return true;
-        _penalizedVersion[agentId] = record.paramsVersion;
         uint256 nowEp = currentEpoch();
         if (nowEp >= record.validUntilEpoch) return true;
 
@@ -406,7 +381,7 @@ contract AntseedCaptiveBaseAudits is AntseedStateAuditBase {
     }
 
     function _effect(CaptiveRecord memory record) private pure returns (Effect memory) {
-        return VerificationEffects.fault(record.sellerCapBps, record.sellerCapBps, VerificationEffects.FLAG_NO_STANDING);
+        return VerificationEffects.fault(record.sellerCapBps, record.sellerCapBps, 0);
     }
 
     function _setParams(CaptiveParams memory p) private {

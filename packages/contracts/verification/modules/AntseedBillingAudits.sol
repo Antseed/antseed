@@ -62,7 +62,7 @@ library BillingCodes {
 ///         buyer symmetrically by the sum of the agent's faulted services' penalties, capped at
 ///         10,000 (matching the verification registry's `buyer <= seller` invariant), and set
 ///         `FLAG_FAULT`. Clean or observe-only agents are never marked active and cost settlements
-///         nothing. Billing faults never cost good standing.
+///         nothing.
 ///
 ///         Credits follow `AntseedKbfAuditsV2`: a submission covering at least one staked agent
 ///         (`poolWeightAtEpoch != 0`) earns `creditsFor(modelHash)` through `rewards.credit` for the

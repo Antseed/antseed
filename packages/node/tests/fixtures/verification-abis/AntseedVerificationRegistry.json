@@ -287,30 +287,6 @@
     },
     {
       "type": "function",
-      "name": "isDisqualifiedAt",
-      "inputs": [
-        {
-          "name": "epoch",
-          "type": "uint256",
-          "internalType": "uint256"
-        },
-        {
-          "name": "agentId",
-          "type": "uint256",
-          "internalType": "uint256"
-        }
-      ],
-      "outputs": [
-        {
-          "name": "",
-          "type": "bool",
-          "internalType": "bool"
-        }
-      ],
-      "stateMutability": "view"
-    },
-    {
-      "type": "function",
       "name": "markActive",
       "inputs": [
         {
@@ -396,11 +372,6 @@
             },
             {
               "name": "canRevokeBonuses",
-              "type": "bool",
-              "internalType": "bool"
-            },
-            {
-              "name": "canDisqualifyStanding",
               "type": "bool",
               "internalType": "bool"
             }
@@ -570,11 +541,6 @@
             },
             {
               "name": "canRevokeBonuses",
-              "type": "bool",
-              "internalType": "bool"
-            },
-            {
-              "name": "canDisqualifyStanding",
               "type": "bool",
               "internalType": "bool"
             }
@@ -820,11 +786,6 @@
             },
             {
               "name": "canRevokeBonuses",
-              "type": "bool",
-              "internalType": "bool"
-            },
-            {
-              "name": "canDisqualifyStanding",
               "type": "bool",
               "internalType": "bool"
             }

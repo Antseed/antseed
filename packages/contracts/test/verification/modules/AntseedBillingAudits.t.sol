@@ -88,7 +88,7 @@ contract AntseedBillingAuditsTest is ActivityTestBase {
 
     // ── helpers ──────────────────────────────────────────────────────
 
-    /// @dev Penalty-only billing slot: may cut sellers and buyers and set faults, never standing or bonuses.
+    /// @dev Penalty-only billing slot: may cut sellers and buyers and set faults, never bonuses.
     function _guardrails() private pure returns (AntseedVerificationRegistry.ModuleGuardrails memory g) {
         g.enabled = true;
         g.canRevokeBonuses = true;
@@ -420,7 +420,6 @@ contract AntseedBillingAuditsTest is ActivityTestBase {
         assertEq(penalty, 0);
         assertEq(verificationRegistry.agentActiveMask(agentId), 0, "clean agent costs settlements nothing");
         assertEq(billing.liveEffect(agentId).sellerCapBps, BPS);
-        assertFalse(billing.disqualifiesStandingAt(agentId, EPOCH + 1));
     }
 
     function test_excessivePrice_halvesRewardsAndNeedsTwoReports() public {
@@ -442,8 +441,6 @@ contract AntseedBillingAuditsTest is ActivityTestBase {
         assertEq(live.sellerCapBps, 5_000);
         assertEq(live.buyerCapBps, 5_000);
         assertEq(live.flags & VerificationEffects.FLAG_FAULT, VerificationEffects.FLAG_FAULT);
-
-        assertFalse(billing.disqualifiesStandingAt(agentId, EPOCH + 1));
 
         // 1 CLEAN does not clear a live fault; 2 CLEANs restore 100% live.
         _clean(auditorC, SERVICE_A);

@@ -497,7 +497,6 @@ contract AntseedKbfAuditsV2Test is ActivityTestBase {
         assertEq(e.sellerCapBps, BPS);
         assertEq(e.sellerBonusBps, 0);
         assertEq(e.flags, 0);
-        assertFalse(kbf.disqualifiesStandingAt(agentId, EPOCH));
     }
 
     function test_effect_sameBonusScalesAndCaps() public {
@@ -547,11 +546,5 @@ contract AntseedKbfAuditsV2Test is ActivityTestBase {
         assertEq(kbf.maxBonusBps(), 5_000);
         assertEq(kbf.penaltyBpsPerDiffSq(), 400);
         assertEq(kbf.buyerPenaltyShareBps(), 10_000);
-    }
-
-    function test_neverDisqualifiesStanding() public {
-        _report(auditorA, DIFF);
-        _report(auditorB, DIFF);
-        assertFalse(kbf.disqualifiesStandingAt(agentId, EPOCH + 1));
     }
 }

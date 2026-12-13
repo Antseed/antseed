@@ -17,7 +17,6 @@ export const KBF_AUDITS_V2_ABI = [
   'function creditsPerAudit() view returns (uint32)',
   'function currentEpoch() view returns (uint256)',
   'function diffReplacementReports() view returns (uint8)',
-  'function disqualifiesStandingAt(uint256, uint256) view returns (bool)',
   'function emissionsGate() view returns (address)',
   'function identityRegistry() view returns (address)',
   'function isModelVerified(uint256 agentId) view returns (bool)',

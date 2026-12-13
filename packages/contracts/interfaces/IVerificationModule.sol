@@ -9,8 +9,7 @@ interface IVerificationModule {
     /// @param buyerCapBps Buyer multiplier, 10,000 neutral, 0 zeroes the buyer.
     /// @param sellerBonusBps Seller bonus, added across modules.
     /// @param buyerBonusBps Buyer bonus, added across modules.
-    /// @param flags `VerificationEffects.FLAG_FAULT` turns off every module's bonus;
-    ///        `FLAG_NO_STANDING` says the verdict also costs good standing (informational).
+    /// @param flags `VerificationEffects.FLAG_FAULT` turns off every module's bonus.
     struct Effect {
         uint16 sellerCapBps;
         uint16 buyerCapBps;
@@ -20,18 +19,18 @@ interface IVerificationModule {
     }
 
     /// @notice The effect on settlements of `agentId` in the current epoch.
+    /// @dev Settlements ask a module only about agents whose active bit it holds, and anyone may
+    ///      clear that bit (`pruneInactive`) while this returns neutral. So once a module's effect on
+    ///      an agent is neutral it must stay neutral until the module calls `markActive(agentId)`
+    ///      again. An effect that turns non-neutral later on its own (a penalty with a delayed
+    ///      start, say) is skipped by settlements until someone calls `syncActive`.
     function liveEffect(uint256 agentId) external view returns (Effect memory);
-
-    /// @notice Whether this module costs `agentId` good standing in `epoch`. Reads only verdicts
-    ///         about epochs before `epoch`.
-    function disqualifiesStandingAt(uint256 agentId, uint256 epoch) external view returns (bool);
 }
 
 /// @notice Constants and constructors every verification module uses for its effects.
 library VerificationEffects {
     uint16 internal constant BPS = 10_000;
     uint8 internal constant FLAG_FAULT = 1 << 0;
-    uint8 internal constant FLAG_NO_STANDING = 1 << 1;
 
     function neutral() internal pure returns (IVerificationModule.Effect memory) {
         return IVerificationModule.Effect(BPS, BPS, 0, 0, 0);

@@ -43,7 +43,7 @@ abstract contract AntseedStateAuditBase is AntseedVerificationModuleBase {
     IAntseedUsageAccounting public immutable usageAccounting;
     IAntseedSellerPools public immutable sellerPools;
 
-    // ── good standing (see `isInGoodStanding`) ──
+    // ── established sellers (see `isEstablishedSeller`) ──
     uint8 public standingLookbackEpochs = 4;
     uint8 public standingMinActiveEpochs = 3;
     uint256 public minStandingStake = 25_000e18;
@@ -89,10 +89,10 @@ abstract contract AntseedStateAuditBase is AntseedVerificationModuleBase {
     }
 
     // ═══════════════════════════════════════════════════════════════════
-    //                        STANDING
+    //                        ESTABLISHED SELLERS
     // ═══════════════════════════════════════════════════════════════════
 
-    /// @notice The good-standing rules `isInGoodStanding` applies. Bumps `paramsVersion`, so an
+    /// @notice The established-seller floors `isEstablishedSeller` applies. Bumps `paramsVersion`, so an
     ///         audit staged under the old rules cannot finish under the new ones.
     function setStandingParams(uint256 minStake, uint8 lookback, uint8 minActive, uint256 minEpochPoints)
         external
@@ -113,7 +113,7 @@ abstract contract AntseedStateAuditBase is AntseedVerificationModuleBase {
     ///         `minStandingStake` of active pool weight in `epoch` and at least
     ///         `standingMinActiveEpochs` epochs with `standingMinEpochPoints` in the last
     ///         `standingLookbackEpochs` (this one included). Reverts if the pool lookup fails so
-    ///         unreadable state is never treated as proof of bad standing.
+    ///         unreadable state is never treated as proof of anything.
     function isEstablishedSeller(uint256 epoch, uint256 agentId) public view returns (bool) {
         if (agentId == 0) return false;
         if (sellerPools.poolActiveStakeAtEpoch(agentId, epoch) < minStandingStake) return false;
@@ -126,13 +126,6 @@ abstract contract AntseedStateAuditBase is AntseedVerificationModuleBase {
             if (usageAccounting.agentEpochUsage(e, agentId).points >= minPoints) ++active;
         }
         return active >= needed;
-    }
-
-    /// @notice Good standing in `epoch`: `isEstablishedSeller(epoch, agentId)` and no module of the
-    ///         verification registry disqualifying the agent (`isDisqualifiedAt`).
-    function isInGoodStanding(uint256 epoch, uint256 agentId) public view returns (bool) {
-        if (!isEstablishedSeller(epoch, agentId)) return false;
-        return !verificationRegistry.isDisqualifiedAt(epoch, agentId);
     }
 
     // ═══════════════════════════════════════════════════════════════════

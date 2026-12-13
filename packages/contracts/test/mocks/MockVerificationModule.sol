@@ -16,8 +16,6 @@ contract MockVerificationModule {
 
     Mode public mode;
     uint256[5] private _live;
-    bool public disqualifies;
-    mapping(uint256 epoch => bool disqualified) public disqualifiedAt;
     uint256 public liveCalls;
 
     constructor() {
@@ -39,17 +37,8 @@ contract MockVerificationModule {
         _live = [sellerCap, buyerCap, sellerBonus, buyerBonus, flags];
     }
 
-    function setDisqualifies(bool value) external {
-        disqualifies = value;
-    }
-
     function mark(IAntseedVerificationRegistry verificationRegistry, uint256 agentId) external {
         verificationRegistry.markActive(agentId);
-    }
-
-    /// @notice Disqualifies standing in `epoch` only (for every agent).
-    function setDisqualifiedAt(uint256 epoch, bool value) external {
-        disqualifiedAt[epoch] = value;
     }
 
     function liveEffect(uint256) external view returns (uint256, uint256, uint256, uint256, uint256) {
@@ -79,9 +68,5 @@ contract MockVerificationModule {
             }
         }
         return (_live[0], _live[1], _live[2], _live[3], _live[4]);
-    }
-
-    function disqualifiesStandingAt(uint256, uint256 epoch) external view returns (bool) {
-        return disqualifies || disqualifiedAt[epoch];
     }
 }
