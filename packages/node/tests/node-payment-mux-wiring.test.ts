@@ -48,6 +48,7 @@ describe('BuyerRequestHandler payment mux wiring', () => {
         localPeerId: 'a'.repeat(40) as PeerId,
         negotiator: {
           getOrCreatePaymentMux,
+          syncPeerMetadata: vi.fn(),
           preparePreRequestAuth: vi.fn(),
           sendPostResponseAuth: vi.fn(),
           estimateCostFromResponse,
@@ -76,6 +77,7 @@ describe('BuyerRequestHandler payment mux wiring', () => {
       undefined,
       'req-payment-mux',
       request.body,
+      'openai-chat-completions',
     );
     expect(
       getOrCreatePaymentMux.mock.invocationCallOrder[0],
@@ -177,8 +179,9 @@ describe('BuyerRequestHandler payment mux wiring', () => {
       {
         localPeerId: 'a'.repeat(40) as PeerId,
         negotiator: {
-          bpm: { trackRequestService, releaseRequestCoverage: vi.fn(), isWorkerSeller: vi.fn(() => false) },
+          bpm: { trackRequestService, getRequestBilling: vi.fn(() => undefined), releaseRequestCoverage: vi.fn(), isWorkerSeller: vi.fn(() => false) },
           getOrCreatePaymentMux: vi.fn().mockReturnValue({}),
+          syncPeerMetadata: vi.fn(),
           prepareFreeUsageOpen,
           trackFreeUsageRequestService,
           preparePreRequestAuth: vi.fn(),
@@ -247,8 +250,9 @@ describe('BuyerRequestHandler payment mux wiring', () => {
       {
         localPeerId: 'a'.repeat(40) as PeerId,
         negotiator: {
-          bpm: { trackRequestService: vi.fn(), releaseRequestCoverage: vi.fn(), isWorkerSeller: vi.fn(() => false) },
+          bpm: { trackRequestService: vi.fn(), getRequestBilling: vi.fn(() => undefined), releaseRequestCoverage: vi.fn(), isWorkerSeller: vi.fn(() => false) },
           getOrCreatePaymentMux: vi.fn().mockReturnValue({}),
+          syncPeerMetadata: vi.fn(),
           prepareFreeUsageOpen,
           trackFreeUsageRequestService: vi.fn(),
           preparePreRequestAuth: vi.fn(),
@@ -387,6 +391,7 @@ describe('BuyerRequestHandler payment mux wiring', () => {
         localPeerId: 'a'.repeat(40) as PeerId,
         negotiator: {
           getOrCreatePaymentMux: vi.fn().mockReturnValue({}),
+          syncPeerMetadata: vi.fn(),
           preparePreRequestAuth: vi.fn(),
           handle402,
           estimateCostFromResponse,
@@ -417,6 +422,7 @@ describe('BuyerRequestHandler payment mux wiring', () => {
       undefined,
       'req-relock',
       request.body,
+      'openai-chat-completions',
     );
   });
 });

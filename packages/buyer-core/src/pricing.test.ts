@@ -2,11 +2,16 @@ import { describe, it, expect } from 'vitest';
 import {
   announcedPrice,
   announcedServicePricing,
+  clampPricingToCeiling,
   computeCostUsdc,
   computeUsageCostUsdc,
   freshInputTokens,
   hasPricedTokens,
+  isPricingWithinCeiling,
+  isValidTokenRate,
+  MAX_SAFE_TOKEN_COUNT,
   priceUsageUsdc,
+  sameEffectiveServicePricing,
 } from './pricing.js';
 import { formatUsdc, parseUsdc } from './usdc-utils.js';
 
@@ -68,7 +73,7 @@ describe('freshInputTokens and priceUsageUsdc', () => {
   it('derives fresh tokens from input minus cached when explicit freshInputTokens is absent', () => {
     const usage = { inputTokens: 300_000n, cachedInputTokens: 50_000n, outputTokens: 20_000n };
     expect(freshInputTokens(usage)).toBe(250_000n);
-    expect(priceUsageUsdc(usage, pricing)).toEqual({ costUsdc: 1_065_000n, priced: true });
+    expect(priceUsageUsdc(usage, pricing)).toEqual({ valid: true, costUsdc: 1_065_000n, priced: true });
     expect(computeUsageCostUsdc(usage, pricing)).toBe(1_065_000n);
   });
 
@@ -76,6 +81,7 @@ describe('freshInputTokens and priceUsageUsdc', () => {
     const usage = { inputTokens: 1_000n, cachedInputTokens: 900n, freshInputTokens: 400n, outputTokens: 100n };
     expect(freshInputTokens(usage)).toBe(400n);
     expect(priceUsageUsdc(usage, pricing)).toEqual({
+      valid: true,
       costUsdc: computeCostUsdc(400, 100, pricing, 900),
       priced: true,
     });
@@ -86,6 +92,7 @@ describe('freshInputTokens and priceUsageUsdc', () => {
     const usage = { inputTokens: 100n, cachedInputTokens: 500n, outputTokens: 0n };
     expect(freshInputTokens(usage)).toBe(0n);
     expect(priceUsageUsdc(usage, pricing)).toEqual({
+      valid: true,
       costUsdc: computeCostUsdc(0, 0, pricing, 500),
       priced: true,
     });
@@ -96,43 +103,106 @@ describe('freshInputTokens and priceUsageUsdc', () => {
     expect(freshInputTokens({ inputTokens: base + 123n, cachedInputTokens: base })).toBe(123n);
   });
 
-  it('clamps negative counts to zero so they neither inflate fresh nor reduce cost', () => {
+  it('rejects negative, non-finite, non-integer, or inconsistent counts in priceUsageUsdc while freshInputTokens clamps', () => {
     // Negative cached input must not inflate fresh = input - cached.
     expect(freshInputTokens({ inputTokens: 1_000n, cachedInputTokens: -500n })).toBe(1_000n);
     expect(priceUsageUsdc({ inputTokens: 1_000n, cachedInputTokens: -500n, outputTokens: 0n }, pricing)).toEqual({
-      costUsdc: computeCostUsdc(1_000, 0, pricing, 0),
-      priced: true,
+      valid: false,
+      reason: 'invalid_count',
+      costUsdc: 0n,
+      priced: false,
     });
     // Negative input must not offset positive output.
     expect(freshInputTokens({ inputTokens: -100n, cachedInputTokens: 0n })).toBe(0n);
     expect(priceUsageUsdc({ inputTokens: -100n, cachedInputTokens: 0n, outputTokens: 100n }, pricing)).toEqual({
-      costUsdc: computeCostUsdc(0, 100, pricing, 0),
-      priced: true,
+      valid: false,
+      reason: 'invalid_count',
+      costUsdc: 0n,
+      priced: false,
     });
-    // Negative explicit fresh and negative output clamp to zero.
+    // Negative explicit fresh and negative output clamp in freshInputTokens and are rejected by priceUsageUsdc.
     expect(freshInputTokens({ inputTokens: 1_000n, cachedInputTokens: 0n, freshInputTokens: -50n })).toBe(0n);
+    expect(priceUsageUsdc({ inputTokens: 1_000n, cachedInputTokens: 0n, freshInputTokens: -50n, outputTokens: 0n }, pricing)).toEqual({
+      valid: false,
+      reason: 'invalid_count',
+      costUsdc: 0n,
+      priced: false,
+    });
     expect(priceUsageUsdc({ inputTokens: 0n, cachedInputTokens: 0n, outputTokens: -100n }, pricing)).toEqual({
+      valid: false,
+      reason: 'invalid_count',
+      costUsdc: 0n,
+      priced: false,
+    });
+    // Explicit freshInputTokens exceeding inputTokens is invalid.
+    expect(priceUsageUsdc({ inputTokens: 100n, cachedInputTokens: 0n, freshInputTokens: 101n, outputTokens: 0n }, pricing)).toEqual({
+      valid: false,
+      reason: 'invalid_count',
+      costUsdc: 0n,
+      priced: false,
+    });
+    // Fractional counts are invalid.
+    expect(priceUsageUsdc({ inputTokens: 10.5, cachedInputTokens: 0, outputTokens: 0 }, pricing)).toEqual({
+      valid: false,
+      reason: 'invalid_count',
       costUsdc: 0n,
       priced: false,
     });
   });
 
-  it('clamps non-finite number counts to zero', () => {
+  it('rejects non-finite number counts and invalid pricing rates distinctly from free usage', () => {
     expect(freshInputTokens({ inputTokens: Number.NaN, cachedInputTokens: Number.POSITIVE_INFINITY })).toBe(0n);
     expect(priceUsageUsdc({ inputTokens: Number.NaN, cachedInputTokens: Number.NEGATIVE_INFINITY, outputTokens: Number.POSITIVE_INFINITY }, pricing)).toEqual({
+      valid: false,
+      reason: 'invalid_count',
+      costUsdc: 0n,
+      priced: false,
+    });
+    expect(priceUsageUsdc({ inputTokens: 100n, cachedInputTokens: 0n, outputTokens: 0n }, { inputUsdPerMillion: -1, outputUsdPerMillion: 1 })).toEqual({
+      valid: false,
+      reason: 'invalid_pricing',
+      costUsdc: 0n,
+      priced: false,
+    });
+    expect(priceUsageUsdc({ inputTokens: 100n, cachedInputTokens: 0n, outputTokens: 0n }, { inputUsdPerMillion: Number.POSITIVE_INFINITY, outputUsdPerMillion: 1 })).toEqual({
+      valid: false,
+      reason: 'invalid_pricing',
       costUsdc: 0n,
       priced: false,
     });
   });
 
-  it('fails closed to zero without throwing when counts or cost products overflow IEEE-754 range', () => {
+  it('reports overflow distinctly instead of valid free usage when counts or cost products exceed safe range', () => {
     const huge = 1n << 1024n;
     expect(priceUsageUsdc({ inputTokens: huge, cachedInputTokens: 0n, outputTokens: 0n }, pricing)).toEqual({
+      valid: false,
+      reason: 'overflow',
+      costUsdc: 0n,
+      priced: false,
+    });
+    expect(priceUsageUsdc({ inputTokens: MAX_SAFE_TOKEN_COUNT + 1n, cachedInputTokens: 0n, outputTokens: 0n }, pricing)).toEqual({
+      valid: false,
+      reason: 'overflow',
+      costUsdc: 0n,
+      priced: false,
+    });
+    expect(priceUsageUsdc({ inputTokens: 100n, cachedInputTokens: 0n, freshInputTokens: huge, outputTokens: 0n }, pricing)).toEqual({
+      valid: false,
+      reason: 'overflow',
+      costUsdc: 0n,
+      priced: false,
+    });
+    // Safe count multiplied by rate producing a subtotal above MAX_SAFE_INTEGER overflows.
+    expect(priceUsageUsdc({ inputTokens: MAX_SAFE_TOKEN_COUNT, cachedInputTokens: 0n, outputTokens: 0n }, { inputUsdPerMillion: 10, outputUsdPerMillion: 10 })).toEqual({
+      valid: false,
+      reason: 'overflow',
       costUsdc: 0n,
       priced: false,
     });
     expect(computeUsageCostUsdc({ inputTokens: huge, cachedInputTokens: 0n, outputTokens: 0n }, pricing)).toBe(0n);
     expect(priceUsageUsdc({ inputTokens: 1e308, cachedInputTokens: 0, outputTokens: 0 }, pricing)).toEqual({
+      valid: false,
+      reason: 'overflow',
       costUsdc: 0n,
       priced: false,
     });
@@ -142,10 +212,12 @@ describe('freshInputTokens and priceUsageUsdc', () => {
   it('reports priced=true when positive tokens round to zero and priced=false when free or empty', () => {
     const subHalfUnit = { inputUsdPerMillion: 0.014285714, outputUsdPerMillion: 0 };
     expect(priceUsageUsdc({ inputTokens: 35n, cachedInputTokens: 0n, outputTokens: 0n }, subHalfUnit)).toEqual({
+      valid: true,
       costUsdc: 0n,
       priced: true,
     });
     expect(priceUsageUsdc({ inputTokens: 35n, cachedInputTokens: 0n, outputTokens: 0n }, { inputUsdPerMillion: 0, outputUsdPerMillion: 0 })).toEqual({
+      valid: true,
       costUsdc: 0n,
       priced: false,
     });
@@ -168,6 +240,53 @@ describe('announcedPrice', () => {
   it('keeps an unset cached-input price unset', () => {
     expect(announcedServicePricing({ inputUsdPerMillion: 0.30000001, outputUsdPerMillion: 1 })).toEqual({ inputUsdPerMillion: 0.3, outputUsdPerMillion: 1 });
     expect(announcedServicePricing({ inputUsdPerMillion: 1, outputUsdPerMillion: 1, cachedInputUsdPerMillion: 0 }).cachedInputUsdPerMillion).toBe(0);
+  });
+});
+
+describe('isPricingWithinCeiling / clampPricingToCeiling', () => {
+  it('validates rates and accepts only quotes at or below announced ceilings on every component', () => {
+    expect(isValidTokenRate(0)).toBe(true);
+    expect(isValidTokenRate(2.5)).toBe(true);
+    expect(isValidTokenRate(-0.01)).toBe(false);
+    expect(isValidTokenRate(Number.NaN)).toBe(false);
+    expect(isValidTokenRate(Number.POSITIVE_INFINITY)).toBe(false);
+
+    const ceiling = { inputUsdPerMillion: 2, outputUsdPerMillion: 6, cachedInputUsdPerMillion: 0.5 };
+    expect(isPricingWithinCeiling({ inputUsdPerMillion: 2, outputUsdPerMillion: 6, cachedInputUsdPerMillion: 0.5 }, ceiling)).toBe(true);
+    expect(isPricingWithinCeiling({ inputUsdPerMillion: 1, outputUsdPerMillion: 3, cachedInputUsdPerMillion: 0.25 }, ceiling)).toBe(true);
+    // Omitting cachedInputUsdPerMillion defaults cached to input (1 > 0.5 ceiling): rejected.
+    expect(isPricingWithinCeiling({ inputUsdPerMillion: 1, outputUsdPerMillion: 3 }, ceiling)).toBe(false);
+    // Any single component above ceiling is rejected.
+    expect(isPricingWithinCeiling({ inputUsdPerMillion: 2.01, outputUsdPerMillion: 1, cachedInputUsdPerMillion: 0.5 }, ceiling)).toBe(false);
+    expect(isPricingWithinCeiling({ inputUsdPerMillion: 1, outputUsdPerMillion: 6.01, cachedInputUsdPerMillion: 0.5 }, ceiling)).toBe(false);
+    expect(isPricingWithinCeiling({ inputUsdPerMillion: 1, outputUsdPerMillion: 3, cachedInputUsdPerMillion: 0.6 }, ceiling)).toBe(false);
+  });
+
+  it('clamps each rate component to ceiling without inflating cached input or adding unnecessary cached fields', () => {
+    expect(clampPricingToCeiling(
+      { inputUsdPerMillion: 100, outputUsdPerMillion: 100 },
+      { inputUsdPerMillion: 1, outputUsdPerMillion: 1 },
+    )).toEqual({ inputUsdPerMillion: 1, outputUsdPerMillion: 1 });
+
+    expect(clampPricingToCeiling(
+      { inputUsdPerMillion: 1, outputUsdPerMillion: 1 },
+      { inputUsdPerMillion: 2, outputUsdPerMillion: 2, cachedInputUsdPerMillion: 0.5 },
+    )).toEqual({ inputUsdPerMillion: 1, outputUsdPerMillion: 1, cachedInputUsdPerMillion: 0.5 });
+
+    expect(clampPricingToCeiling(
+      { inputUsdPerMillion: 2, outputUsdPerMillion: 2, cachedInputUsdPerMillion: 0.5 },
+      { inputUsdPerMillion: 2, outputUsdPerMillion: 2 },
+    )).toEqual({ inputUsdPerMillion: 2, outputUsdPerMillion: 2, cachedInputUsdPerMillion: 0.5 });
+
+    // Explicit cached rate equal to input rate is effectively identical to unset cached rate.
+    expect(sameEffectiveServicePricing(
+      { inputUsdPerMillion: 2, outputUsdPerMillion: 2, cachedInputUsdPerMillion: 2 },
+      { inputUsdPerMillion: 2, outputUsdPerMillion: 2 },
+    )).toBe(true);
+    expect(sameEffectiveServicePricing(
+      { inputUsdPerMillion: 2, outputUsdPerMillion: 2, cachedInputUsdPerMillion: 1 },
+      { inputUsdPerMillion: 2, outputUsdPerMillion: 2 },
+    )).toBe(false);
   });
 });
 

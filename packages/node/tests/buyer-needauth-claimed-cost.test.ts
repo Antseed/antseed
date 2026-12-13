@@ -2,37 +2,43 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { mkdtempSync, rmSync } from 'node:fs';
 import { join } from 'node:path';
 import { tmpdir } from 'node:os';
-import { randomBytes } from 'node:crypto';
 import { BuyerPaymentManager, type BuyerPaymentConfig } from '../src/payments/buyer-payment-manager.js';
 import { ChannelStore, CHANNEL_STATUS } from '../src/payments/channel-store.js';
 import { estimateCostFromBytes } from '../src/payments/pricing.js';
-import type { PaymentMux } from '../src/p2p/payment-mux.js';
+import { PaymentMux } from '../src/p2p/payment-mux.js';
+import { ProxyMux } from '../src/proxy/proxy-mux.js';
 import { identityFromPrivateKeyHex, type Identity } from '../src/p2p/identity.js';
-import { toPeerId } from '../src/types/peer.js';
-import { captureUnitBillingContext, computeCostUsdc, usageForBilling, type ServicePricing } from '@antseed/buyer-core';
+import { toPeerId, type PeerInfo } from '../src/types/peer.js';
+import { BuyerRequestHandler, captureUnitBillingContext, computeCostUsdc, usageForBilling, type ServicePricing } from '@antseed/buyer-core';
 import { evaluateUnitBilling, maxAcceptableClaim, type UnitBillingModelV1 } from '@antseed/protocol/billing';
 import { BuyerPaymentNegotiator } from '../src/payments/buyer-payment-negotiator.js';
-import { computeOneOffChannelPlan, type NeedAuthPayload, type PaymentRequiredPayload, type SpendingAuthPayload } from '@antseed/protocol/messages';
+import { computeOneOffChannelPlan, type CloseChannelRequestPayload, type NeedAuthPayload, type PaymentRequiredPayload, type SpendingAuthPayload } from '@antseed/protocol/messages';
 import { encodePaymentRequired } from '@antseed/protocol/payment-codec';
-import { decodeSpendingAuthMetadata, getServiceMetadataId, MAX_METADATA_SERVICES, OTHER_SERVICES_METADATA_ID } from '@antseed/protocol/signatures';
+import { decodeSpendingAuthMetadata, getServiceMetadataId } from '@antseed/protocol/signatures';
 import { decodeMetadata, encodeMetadata } from '../src/discovery/metadata-codec.js';
 import { METADATA_VERSION, type PeerMetadata } from '../src/discovery/peer-metadata.js';
 import { SellerRequestHandler } from '../src/seller-request-handler.js';
+import { SellerPaymentManager } from '../src/payments/seller-payment-manager.js';
+import { ResourceOwnershipStore } from '../src/resources/resource-ownership-store.js';
+import { fakeChannelChain } from './helpers/fake-channel-chain.js';
 import { decodeFrame } from '../src/p2p/message-protocol.js';
 import { decodeHttpResponse, encodeHttpRequest } from '../src/proxy/request-codec.js';
 import { MessageType } from '../src/types/protocol.js';
 import { VerificationMux } from '../src/verification/index.js';
 import type { Provider } from '../src/interfaces/seller-provider.js';
 import type { SerializedHttpRequest } from '../src/types/http.js';
+import { connectionPair, wireFrames } from './helpers/framed-connection.js';
+import {
+  CLAIMED_COST_PRICING as PRICING,
+  CLAIMED_COST_RESERVE as RESERVE,
+  CLAIMED_COST_WINDOW as WINDOW,
+  claimedCostPeerId as peerId,
+  createClaimedCostManager,
+  deliverClaimedCostResponse,
+  openClaimedCostSession,
+  sendClaimedCostNeedAuth,
+} from './helpers/buyer-claimed-cost-fixture.js';
 
-/** maxPerRequestUsdc: the most the buyer signs beyond cost it has verified ($0.05). */
-const WINDOW = 50_000n;
-/** maxReserveAmountUsdc: one reserve step ($1.00), large enough that no top-up runs. */
-const RESERVE = 1_000_000n;
-/** The buyer's whole deposit ($10.00). */
-const DEPOSIT = 10_000_000n;
-/** $1 per million tokens: N tokens price to exactly N base units. */
-const PRICING = { inputUsdPerMillion: 1, outputUsdPerMillion: 1 };
 /** The buyer's own cost of each response, from the usage in the response body ($0.10). */
 const OWN_COST = 100_000n;
 /** What a cheating seller claims for it: just under 1.4x the buyer's own cost. */
@@ -43,8 +49,6 @@ const INFLATED = 139_000n;
  * rounds to zero on the buyer keeps one base unit instead.)
  */
 const ROUNDING = 2n;
-
-const peerId = (name: string): string => Buffer.from(name).toString('hex').padEnd(40, '0').slice(0, 40);
 
 /**
  * How far a seller's claimed cost is believed. A response whose body carried
@@ -70,35 +74,21 @@ describe('BuyerPaymentManager: claimed cost against the buyer\'s own cost', () =
   let reserve: bigint;
 
   const createManager = (overrides: Partial<BuyerPaymentConfig> = {}): BuyerPaymentManager =>
-    new BuyerPaymentManager(identity, {
-      rpcUrl: 'http://127.0.0.1:8545',
-      depositsContractAddress: '0x' + 'dd'.repeat(20),
-      channelsContractAddress: '0x' + 'cc'.repeat(20),
-      usdcAddress: '0x' + 'ee'.repeat(20),
-      identityRegistryAddress: '0x' + 'ff'.repeat(20),
-      chainId: 31337,
-      defaultAuthDurationSecs: 3600,
-      maxPerRequestUsdc: WINDOW,
-      maxReserveAmountUsdc: RESERVE,
-      dataDir: tempDir,
-      ...overrides,
-    }, store);
+    createClaimedCostManager(identity, store, tempDir, overrides);
 
   const newManager = async (overrides: Partial<BuyerPaymentConfig> = {}): Promise<void> => {
-    // The seller asks for a per-request budget of $0.01, or the whole window when it is smaller.
-    const window = overrides.maxPerRequestUsdc ?? WINDOW;
-    const minBudget = window < 10_000n ? window : 10_000n;
-    reserve = overrides.maxReserveAmountUsdc ?? RESERVE;
-    // The deposit keeps its ratio to the reserve: $10.00 beside the default $1.00.
-    const deposit = reserve * (DEPOSIT / RESERVE);
-    identity = identityFromPrivateKeyHex(randomBytes(32).toString('hex'));
-    manager = createManager(overrides);
-    vi.spyOn(manager, 'getBalance').mockImplementation(async () => ({ available: deposit - reserve, reserved: reserve }));
-    manager.setChannelDepositReader(async () => reserve);
-    channelId = await manager.authorizeSpending(sellerPeerId, mux, minBudget, reserve, PRICING);
-    expect(channelId).not.toBe('');
-    await manager.handleAuthAck(sellerPeerId, { channelId });
-    sent.length = 0;
+    const opened = await openClaimedCostSession({
+      store,
+      dataDir: tempDir,
+      sellerPeerId,
+      mux,
+      sent,
+      overrides,
+    });
+    identity = opened.identity;
+    manager = opened.manager;
+    channelId = opened.channelId;
+    reserve = opened.reserve;
   };
 
   beforeEach(async () => {
@@ -121,13 +111,7 @@ describe('BuyerPaymentManager: claimed cost against the buyer\'s own cost', () =
 
   /** The buyer sent a paid request and priced its response at `cost` from the usage in its body. */
   const deliver = (requestId: string, cost: bigint, service = 'example-model'): void => {
-    manager.beginPaidRequest(sellerPeerId);
-    manager.recordDeliveredResponse(sellerPeerId, requestId, {
-      costUsdc: cost,
-      service,
-      usage: { inputTokens: cost, cachedInputTokens: 0n, outputTokens: 0n },
-    });
-    manager.endPaidRequest(sellerPeerId, requestId, true);
+    deliverClaimedCostResponse(manager, sellerPeerId, requestId, cost, service);
   };
 
   /**
@@ -140,19 +124,18 @@ describe('BuyerPaymentManager: claimed cost against the buyer\'s own cost', () =
     tokens: bigint = cost,
     billingUsage?: NeedAuthPayload['billingUsage'],
     requiredCumulative: bigint = signed() + cost,
-  ): Promise<void> => manager.handleNeedAuth(sellerPeerId, {
+  ): Promise<void> => sendClaimedCostNeedAuth({
+    manager,
+    sellerPeerId,
     channelId,
+    reserve,
+    mux,
     requestId,
-    lastRequestCost: cost.toString(),
-    inputTokens: tokens.toString(),
-    freshInputTokens: tokens.toString(),
-    cachedInputTokens: '0',
-    outputTokens: '0',
-    requiredCumulativeAmount: requiredCumulative.toString(),
-    currentAcceptedCumulative: signed().toString(),
-    deposit: reserve.toString(),
-    ...(billingUsage ? { billingUsage } : {}),
-  } satisfies NeedAuthPayload, mux);
+    cost,
+    tokens,
+    billingUsage,
+    requiredCumulative,
+  });
 
   describe('a response whose body carried usage', () => {
     it('counts only the buyer\'s own cost of the response, not a claim 1.39x above it', async () => {
@@ -521,6 +504,66 @@ describe('BuyerPaymentManager: claimed cost against the buyer\'s own cost', () =
       expect(sent).toHaveLength(1);
       expect(BigInt(sent[0]!.cumulativeAmount)).toBe(150_002n);
       expect(signed()).toBe(150_002n);
+    });
+
+    it('keeps the combined verified plus open-payable catch-up floor unchanged when reopening counts a subset of open ledger records', async () => {
+      // Fill the 50,000 overdraft window with a record-capped claim, then record a pure price mismatch.
+      manager.trackRequestService('cq1-window', 'model-a');
+      deliver('cq1-window', 10_000n, 'model-a');
+      await sellerClaims('cq1-window', 60_002n, 60_002n);
+      expect(manager.getVerifiedCost(sellerPeerId)).toBe(10_002n);
+      expect(signed()).toBe(60_002n);
+
+      manager.trackRequestService('cq1-mismatch', 'model-a');
+      deliver('cq1-mismatch', 20_000n, 'model-a');
+      await sellerClaims('cq1-mismatch', 50_000n, 20_000n, undefined, 110_002n);
+      expect(manager.getVerifiedCost(sellerPeerId)).toBe(30_004n);
+      expect(signed()).toBe(80_004n); // overdraft window still full (30,004 + 50,000)
+
+      // Subcase A: two payable open records (80,000 + 40,000) + one unpayable cut-off record (50,000).
+      // Reopening for target 105,000 counts only the first payable record (30,004 + 80,000 = 110,004 >= 105,000),
+      // leaving the second open; combined verified + open-payable stays 150,004 and target stays 105,000.
+      manager.trackRequestService('cq1-open-1', 'model-a');
+      deliver('cq1-open-1', 80_000n, 'model-a');
+      manager.trackRequestService('cq1-open-2', 'model-b');
+      deliver('cq1-open-2', 40_000n, 'model-b');
+      manager.recordDeliveredResponse(sellerPeerId, 'cq1-cutoff', { costUsdc: 50_000n, cutOff: true });
+      sent.length = 0;
+
+      await manager.extendCurrentSpendingAuth(sellerPeerId, 10_000n, mux, 105_000n);
+      expect(sent).toHaveLength(1);
+      expect(BigInt(sent[0]!.cumulativeAmount)).toBe(105_000n);
+      expect(manager.getVerifiedCost(sellerPeerId)).toBe(110_004n);
+      expect(signed()).toBe(105_000n);
+
+      // The second open record (40,000) remained uncounted and is still payable on the next catch-up.
+      sent.length = 0;
+      await manager.extendCurrentSpendingAuth(sellerPeerId, 10_000n, mux, 150_004n);
+      expect(sent).toHaveLength(1);
+      expect(BigInt(sent[0]!.cumulativeAmount)).toBe(150_004n);
+      expect(signed()).toBe(150_004n);
+
+      // Subcase B: fresh channel where the verified + open-payable floor (100,004) sits strictly between
+      // stripped target (120,000 - 29,998 = 90,002) and seller target (120,000), with a cut-off record ignored.
+      await newManager();
+      manager.trackRequestService('cq1b-window', 'model-a');
+      deliver('cq1b-window', 10_000n, 'model-a');
+      await sellerClaims('cq1b-window', 60_002n, 60_002n);
+      manager.trackRequestService('cq1b-mismatch', 'model-a');
+      deliver('cq1b-mismatch', 20_000n, 'model-a');
+      await sellerClaims('cq1b-mismatch', 50_000n, 20_000n, undefined, 110_002n);
+      manager.trackRequestService('cq1b-open-1', 'model-a');
+      deliver('cq1b-open-1', 30_000n, 'model-a');
+      manager.trackRequestService('cq1b-open-2', 'model-b');
+      deliver('cq1b-open-2', 40_000n, 'model-b');
+      manager.recordDeliveredResponse(sellerPeerId, 'cq1b-cutoff', { costUsdc: 50_000n, cutOff: true });
+      sent.length = 0;
+
+      await manager.extendCurrentSpendingAuth(sellerPeerId, 10_000n, mux, 120_000n);
+      expect(sent).toHaveLength(1);
+      expect(BigInt(sent[0]!.cumulativeAmount)).toBe(100_004n);
+      expect(manager.getVerifiedCost(sellerPeerId)).toBe(100_004n);
+      expect(signed()).toBe(100_004n);
     });
 
     it('keeps overdraft-window signing for record-capped claims whose reported tokens exceed the buyer record (1.25x and repeated 1.5x)', async () => {
@@ -1506,9 +1549,17 @@ describe('BuyerPaymentManager: claimed cost against the buyer\'s own cost', () =
 
       // Feed the seller's real PaymentRequired + HTTP 402 into BuyerPaymentNegotiator.handle402:
       // extendCurrentSpendingAuth makes no progress and triggers no top-up, so the negotiator
-      // retires the channel as ghost rather than signing the stripped $0.01 excess.
-      const buyerConn = { send: vi.fn(), hasRemoteCapability: vi.fn(() => false) };
-      const buyerPayMux = negotiator.getOrCreatePaymentMux(toPeerId(sellerPeerId), buyerConn as never);
+      // ghosts the old channel (for replacement ReserveAuth / _closeSupersededChannel) without
+      // requesting a cooperative close or signing the stripped $0.01 excess.
+      const { buyerSide: buyerConn, sellerSide: sellerCloseSide } = connectionPair();
+      const buyerPayMux = negotiator.getOrCreatePaymentMux(toPeerId(sellerPeerId), buyerConn);
+      wireFrames(buyerConn, { payment: buyerPayMux });
+      const sellerCloseMux = new PaymentMux(sellerCloseSide);
+      wireFrames(sellerCloseSide, { payment: sellerCloseMux });
+      const closeRequests: CloseChannelRequestPayload[] = [];
+      const extraSpendingAuths: SpendingAuthPayload[] = [];
+      sellerCloseMux.onSpendingAuth((payload) => { extraSpendingAuths.push(payload); });
+      sellerCloseMux.onCloseChannelRequest((payload) => { closeRequests.push(payload); });
       buyerPayMux.handleFrame({
         type: MessageType.PaymentRequired,
         messageId: 1,
@@ -1517,13 +1568,2232 @@ describe('BuyerPaymentManager: claimed cost against the buyer\'s own cost', () =
       await negotiator.handle402(
         http402Frame,
         { peerId: toPeerId(sellerPeerId) },
-        buyerConn as never,
+        buyerConn,
         serializedReq2,
       );
-      expect(buyerConn.send).not.toHaveBeenCalled();
+      expect(extraSpendingAuths).toHaveLength(0);
+      expect(closeRequests).toHaveLength(0);
       expect(store.getChannel(channelId)?.authMax).toBe('100002');
       expect(store.getChannel(channelId)?.status).toBe(CHANNEL_STATUS.GHOST);
       expect(manager.getActiveSession(sellerPeerId)).toBeNull();
+    });
+
+    it('recaptures unit billing context across channel replacement against real SellerPaymentManager and verifies the retried image NeedAuth at buyer price plus rounding', async () => {
+      const sellerIdentity = identityFromPrivateKeyHex('21'.repeat(32));
+      sellerPeerId = sellerIdentity.peerId;
+      store.close();
+      const subDir = mkdtempSync(join(tempDir, 'p1-1a-'));
+      store = new ChannelStore(subDir);
+      manager = createManager({ maxPerRequestUsdc: WINDOW, maxReserveAmountUsdc: 500_000n, dataDir: subDir });
+
+      const discoveredModel: UnitBillingModelV1 = {
+        version: 1,
+        components: [{ unit: 'output_images', priceUsd: 0.10, match: { size: '1024x1024' } }],
+      };
+      const updatedSellerModel: UnitBillingModelV1 = {
+        version: 1,
+        components: [{ unit: 'output_images', priceUsd: 0.11, match: { size: '1024x1024' } }],
+      };
+      const zeroTokens: ServicePricing = { inputUsdPerMillion: 0, outputUsdPerMillion: 0 };
+
+      const sellerStore = new ChannelStore(join(subDir, 'seller'));
+      const ownership = new ResourceOwnershipStore(join(subDir, 'metering.db'));
+      const seller = new SellerPaymentManager(sellerIdentity, {
+        rpcUrl: 'http://127.0.0.1:1',
+        chainId: 31337,
+        channelsContractAddress: '0x' + 'cc'.repeat(20),
+        dataDir: join(subDir, 'seller'),
+        minBudgetPerRequest: '10000',
+        suggestedReserveAmount: '500000',
+      }, sellerStore);
+      const { chain, close: chainClose } = fakeChannelChain(seller.channelsClient, {
+        buyerAddress: identity.wallet.address,
+        sellerAddress: sellerIdentity.wallet.address,
+        firstSignCap: 1_000_000n,
+      });
+
+      const provider: Provider = {
+        name: 'openai',
+        services: ['example-image'],
+        pricing: { defaults: zeroTokens, services: { 'example-image': zeroTokens } },
+        serviceApiProtocols: { 'example-image': ['openai-images'] },
+        serviceUnitBillingModels: { 'example-image': { 'openai-images': updatedSellerModel } },
+        maxConcurrency: 4,
+        getCapacity: () => ({ current: 0, max: 4 }),
+        handleRequest: vi.fn(async (req: SerializedHttpRequest) => ({
+          requestId: req.requestId,
+          statusCode: 200,
+          headers: { 'content-type': 'application/json' },
+          body: imageBody(1),
+        })),
+      };
+
+      const { buyerSide, sellerSide } = connectionPair();
+      const sellerPayment = new PaymentMux(sellerSide);
+      const sellerVerification = new VerificationMux(sellerSide);
+      sellerPayment.onSpendingAuth((payload) => { void seller.handleSpendingAuth(identity.peerId, payload, sellerPayment); });
+      sellerPayment.onCloseChannelRequest((payload) => {
+        void seller.handleCloseChannelRequest(identity.peerId, payload, sellerPayment)
+          .then((result) => sellerPayment.sendCloseChannelResult(result));
+      });
+      const sellerHandler = new SellerRequestHandler({
+        identity: sellerIdentity,
+        providers: [provider],
+        sellerPaymentManager: seller,
+        sessionTracker: null,
+        channelsClient: seller.channelsClient,
+        announcer: null,
+        emit: () => false,
+        resourceOwnershipStore: ownership,
+      });
+      const { mux: sellerProxy } = sellerHandler.handleConnection(sellerSide, identity.peerId, sellerPayment, sellerVerification);
+      wireFrames(sellerSide, { proxy: sellerProxy, payment: sellerPayment, verification: sellerVerification });
+
+      const depositsClient = {
+        getBuyerBalance: vi.fn(async () => ({ available: 5_000_000n, reserved: 0n, lastActivityAt: 0n })),
+      };
+      const negotiator = new BuyerPaymentNegotiator(
+        identity, manager, depositsClient as never, seller.channelsClient, store, {}, { emit: vi.fn() },
+      );
+      const buyerPayment = negotiator.getOrCreatePaymentMux(toPeerId(sellerPeerId), buyerSide);
+      const buyerSentAuths: SpendingAuthPayload[] = [];
+      const origSend = buyerPayment.sendSpendingAuth.bind(buyerPayment);
+      buyerPayment.sendSpendingAuth = (payload: SpendingAuthPayload) => {
+        buyerSentAuths.push(payload);
+        origSend(payload);
+      };
+      const buyerProxy = new ProxyMux(buyerSide);
+      const buyerVerification = new VerificationMux(buyerSide);
+      wireFrames(buyerSide, { proxy: buyerProxy, payment: buyerPayment, verification: buyerVerification });
+
+      const buyerHandler = new BuyerRequestHandler({ requestTimeoutMs: 60_000 }, {
+        localPeerId: identity.peerId,
+        negotiator,
+        verificationStorage: null,
+        verificationSampler: null,
+        getConnection: async () => buyerSide,
+        getMux: () => buyerProxy,
+        getVerificationMux: () => buyerVerification,
+        registerPaymentMux: () => {},
+      });
+
+      const peerView: PeerInfo = {
+        peerId: toPeerId(sellerPeerId),
+        lastSeen: Date.now(),
+        providers: ['openai'],
+        providerPricing: { openai: { defaults: zeroTokens, services: { 'example-image': zeroTokens } } },
+        providerServiceApiProtocols: { openai: { services: { 'example-image': ['openai-images'] } } },
+        providerServiceUnitBillingModels: { openai: { services: { 'example-image': { 'openai-images': discoveredModel } } } },
+      };
+
+      const makeImageReq = (requestId: string): SerializedHttpRequest => ({
+        requestId,
+        method: 'POST',
+        path: '/v1/images/generations',
+        headers: { 'content-type': 'application/json', 'x-antseed-provider': 'openai' },
+        body: new TextEncoder().encode(JSON.stringify({
+          model: 'example-image',
+          prompt: 'An ant carrying a seed',
+          size: '1024x1024',
+          n: 1,
+        })),
+      });
+
+      const settleAsync = async (): Promise<void> => {
+        for (let i = 0; i < 6; i += 1) {
+          await negotiator.drainPendingNeedAuth();
+          await new Promise((r) => setTimeout(r, 15));
+        }
+      };
+
+      try {
+        // Request 1: opens channel 1, delivers image, seller claims $0.11 -> buyer caps at $0.10 + rounding (100,002).
+        const res1 = await buyerHandler.sendRequest(peerView, makeImageReq('e2e-img-1'));
+        expect(res1.statusCode).toBe(200);
+        await settleAsync();
+        const ch1Id = manager.getActiveSession(sellerPeerId)!.sessionId;
+        expect(manager.getVerifiedCost(sellerPeerId)).toBe(100_002n);
+        expect(manager.getCumulativeAmount(sellerPeerId)).toBe(100_002n);
+
+        // Request 2: hits 402 at 110,000 -> real SellerPaymentManager._closeSupersededChannel closes ch1 at 100,002
+        // and opens ch2 -> retries image -> NeedAuth on channel 2.
+        const res2 = await buyerHandler.sendRequest(peerView, makeImageReq('e2e-img-2'));
+        expect(res2.statusCode).toBe(200);
+        await settleAsync();
+
+        const ch2Id = manager.getActiveSession(sellerPeerId)!.sessionId;
+        expect(ch2Id).not.toBe(ch1Id);
+        expect(chainClose).toHaveBeenCalledTimes(1);
+        expect(chain.get(ch1Id)).toEqual({ deposit: 500_000n, settled: 100_002n, status: 2 });
+        // Retried image on channel 2 MUST verify and sign buyer price + rounding (100,002), NOT overdraft (50,000) or 0.
+        expect(manager.getVerifiedCost(sellerPeerId)).toBe(100_002n);
+        expect(manager.getCumulativeAmount(sellerPeerId)).toBe(100_002n);
+        const ch2Spending = buyerSentAuths.filter((a) => a.channelId === ch2Id && a.reserveMaxAmount === undefined);
+        expect(ch2Spending).toHaveLength(1);
+        expect(BigInt(ch2Spending[0]!.cumulativeAmount)).toBe(100_002n);
+        expect(decodeSpendingAuthMetadata(ch2Spending[0]!.metadata).services).toEqual([
+          expect.objectContaining({
+            serviceId: getServiceMetadataId('example-image'),
+            cumulativeAmount: 100_002n,
+            cumulativeOutputImages: 1n,
+            cumulativeRequestCount: 1n,
+          }),
+        ]);
+      } finally {
+        negotiator.cleanup();
+        sellerStore.close();
+        ownership.close();
+      }
+    }, 30_000);
+
+    it('re-tracks missing unit billing context before sending when a parallel request retired the channel first', async () => {
+      const sellerIdentity = identityFromPrivateKeyHex('2a'.repeat(32));
+      sellerPeerId = sellerIdentity.peerId;
+      store.close();
+      const subDir = mkdtempSync(join(tempDir, 'p2-5-parallel-'));
+      store = new ChannelStore(subDir);
+      manager = createManager({ maxPerRequestUsdc: WINDOW, maxReserveAmountUsdc: 1_000_000n, dataDir: subDir });
+
+      const discoveredModel: UnitBillingModelV1 = {
+        version: 1,
+        components: [{ unit: 'output_images', priceUsd: 0.10, match: { size: '1024x1024' } }],
+      };
+      const zeroTokens: ServicePricing = { inputUsdPerMillion: 0, outputUsdPerMillion: 0 };
+
+      const sellerStore = new ChannelStore(join(subDir, 'seller'));
+      const ownership = new ResourceOwnershipStore(join(subDir, 'metering.db'));
+      const seller = new SellerPaymentManager(sellerIdentity, {
+        rpcUrl: 'http://127.0.0.1:1',
+        chainId: 31337,
+        channelsContractAddress: '0x' + 'cc'.repeat(20),
+        dataDir: join(subDir, 'seller'),
+        minBudgetPerRequest: '10000',
+        suggestedReserveAmount: '1000000',
+      }, sellerStore);
+      fakeChannelChain(seller.channelsClient, {
+        buyerAddress: identity.wallet.address,
+        sellerAddress: sellerIdentity.wallet.address,
+        firstSignCap: 1_000_000n,
+      });
+
+      const provider: Provider = {
+        name: 'openai',
+        services: ['example-image'],
+        pricing: { defaults: zeroTokens, services: { 'example-image': zeroTokens } },
+        serviceApiProtocols: { 'example-image': ['openai-images'] },
+        serviceUnitBillingModels: { 'example-image': { 'openai-images': discoveredModel } },
+        maxConcurrency: 4,
+        getCapacity: () => ({ current: 0, max: 4 }),
+        handleRequest: vi.fn(async (req: SerializedHttpRequest) => ({
+          requestId: req.requestId,
+          statusCode: 200,
+          headers: { 'content-type': 'application/json' },
+          body: imageBody(1),
+        })),
+      };
+
+      const { buyerSide, sellerSide } = connectionPair();
+      const sellerPayment = new PaymentMux(sellerSide);
+      const sellerVerification = new VerificationMux(sellerSide);
+      sellerPayment.onSpendingAuth((payload) => { void seller.handleSpendingAuth(identity.peerId, payload, sellerPayment); });
+      const sellerHandler = new SellerRequestHandler({
+        identity: sellerIdentity,
+        providers: [provider],
+        sellerPaymentManager: seller,
+        sessionTracker: null,
+        channelsClient: seller.channelsClient,
+        announcer: null,
+        emit: () => false,
+        resourceOwnershipStore: ownership,
+      });
+      const { mux: sellerProxy } = sellerHandler.handleConnection(sellerSide, identity.peerId, sellerPayment, sellerVerification);
+      wireFrames(sellerSide, { proxy: sellerProxy, payment: sellerPayment, verification: sellerVerification });
+
+      const depositsClient = {
+        getBuyerBalance: vi.fn(async () => ({ available: 5_000_000n, reserved: 0n, lastActivityAt: 0n })),
+      };
+      const negotiator = new BuyerPaymentNegotiator(
+        identity, manager, depositsClient as never, seller.channelsClient, store, {}, { emit: vi.fn() },
+      );
+      const buyerPayment = negotiator.getOrCreatePaymentMux(toPeerId(sellerPeerId), buyerSide);
+      const buyerProxy = new ProxyMux(buyerSide);
+      const buyerVerification = new VerificationMux(buyerSide);
+      wireFrames(buyerSide, { proxy: buyerProxy, payment: buyerPayment, verification: buyerVerification });
+
+      // Intercept sendProxyRequest on the second request to simulate a parallel request
+      // retiring the channel AFTER initial trackRequestBillingContext but BEFORE attempt() sends!
+      let wipedOnce = false;
+      const origTrack = negotiator.trackRequestBillingContext.bind(negotiator);
+      vi.spyOn(negotiator, 'trackRequestBillingContext').mockImplementation((req, svc, route, maxVideo) => {
+        const result = origTrack(req, svc, route, maxVideo);
+        if (req.requestId === 'par-img-2' && !wipedOnce) {
+          wipedOnce = true;
+          // Simulate a parallel request's cleanupSession wiping all request billing entries.
+          manager.clearRequestBilling('par-img-2');
+        }
+        return result;
+      });
+
+      const buyerHandler = new BuyerRequestHandler({ requestTimeoutMs: 60_000 }, {
+        localPeerId: identity.peerId,
+        negotiator,
+        verificationStorage: null,
+        verificationSampler: null,
+        getConnection: async () => buyerSide,
+        getMux: () => buyerProxy,
+        getVerificationMux: () => buyerVerification,
+        registerPaymentMux: () => {},
+      });
+
+      const peerView: PeerInfo = {
+        peerId: toPeerId(sellerPeerId),
+        lastSeen: Date.now(),
+        providers: ['openai'],
+        providerPricing: { openai: { defaults: zeroTokens, services: { 'example-image': zeroTokens } } },
+        providerServiceApiProtocols: { openai: { services: { 'example-image': ['openai-images'] } } },
+        providerServiceUnitBillingModels: { openai: { services: { 'example-image': { 'openai-images': discoveredModel } } } },
+      };
+      const makeImageReq = (requestId: string): SerializedHttpRequest => ({
+        requestId,
+        method: 'POST',
+        path: '/v1/images/generations',
+        headers: { 'content-type': 'application/json', 'x-antseed-provider': 'openai' },
+        body: new TextEncoder().encode(JSON.stringify({
+          model: 'example-image',
+          prompt: 'An ant carrying a seed',
+          size: '1024x1024',
+          n: 1,
+        })),
+      });
+      const settleAsync = async (): Promise<void> => {
+        for (let i = 0; i < 6; i += 1) {
+          await negotiator.drainPendingNeedAuth();
+          await new Promise((r) => setTimeout(r, 15));
+        }
+      };
+
+      try {
+        // Open channel first with request 1.
+        const r1 = await buyerHandler.sendRequest(peerView, makeImageReq('par-img-1'));
+        expect(r1.statusCode).toBe(200);
+        await settleAsync();
+        expect(manager.getVerifiedCost(sellerPeerId)).toBe(100_000n);
+
+        // Request 2 has its billing entry cleared right after initial capture; attempt() MUST re-track it
+        // before sending so its NeedAuth verifies cleanly instead of being refused by the backstop!
+        const r2 = await buyerHandler.sendRequest(peerView, makeImageReq('par-img-2'));
+        expect(r2.statusCode).toBe(200);
+        await settleAsync();
+        expect(wipedOnce).toBe(true);
+        expect(manager.getVerifiedCost(sellerPeerId)).toBe(200_000n);
+        expect(manager.getCumulativeAmount(sellerPeerId)).toBe(200_000n);
+      } finally {
+        negotiator.cleanup();
+        sellerStore.close();
+        ownership.close();
+      }
+    });
+
+    it('refuses a positive NeedAuth on a unit-billed protocol when no request billing entry exists instead of drawing on overdraft', async () => {
+      const zeroTokens: ServicePricing = { inputUsdPerMillion: 0, outputUsdPerMillion: 0 };
+      const imageMetadata: PeerMetadata = {
+        peerId: toPeerId(sellerPeerId),
+        version: METADATA_VERSION,
+        providers: [{
+          provider: 'openai',
+          services: ['example-image'],
+          defaultPricing: zeroTokens,
+          servicePricing: { 'example-image': zeroTokens },
+          serviceApiProtocols: { 'example-image': ['openai-images'] },
+          serviceUnitBillingModels: { 'example-image': { 'openai-images': IMAGE_MODEL } },
+          maxConcurrency: 4,
+        }],
+        region: 'us',
+        timestamp: Date.now(),
+        signature: '00',
+      };
+      // Open channel with unit-billed service metadata and a positive overdraft window.
+      store.close();
+      store = new ChannelStore(tempDir);
+      manager = createManager({ maxPerRequestUsdc: WINDOW, maxReserveAmountUsdc: RESERVE });
+      channelId = await manager.authorizeSpending(
+        sellerPeerId,
+        mux,
+        10_000n,
+        RESERVE,
+        zeroTokens,
+        { defaults: zeroTokens, services: { 'example-image': zeroTokens } },
+        imageMetadata,
+      );
+      await manager.handleAuthAck(sellerPeerId, { channelId });
+      sent.length = 0;
+
+      // Record a zero-cost delivery (as happens when unit metering is skipped without a billing entry),
+      // with NO requestBilling entry tracked.
+      manager.trackRequestService('img-no-billing-1', 'example-image');
+      manager.recordDeliveredResponse(sellerPeerId, 'img-no-billing-1', { costUsdc: 0n, service: 'example-image' });
+      expect(manager.getRequestBilling('img-no-billing-1')).toBeUndefined();
+
+      await manager.handleNeedAuth(sellerPeerId, {
+        channelId,
+        requestId: 'img-no-billing-1',
+        requiredCumulativeAmount: '110000',
+        currentAcceptedCumulative: '0',
+        deposit: RESERVE.toString(),
+        lastRequestCost: '110000',
+        inputTokens: '0',
+        outputTokens: '0',
+        billingUsage: { version: 1, units: { output_images: '1' } },
+      }, mux);
+      expect(sent).toHaveLength(0);
+      expect(signed()).toBe(0n);
+      expect(manager.getVerifiedCost(sellerPeerId)).toBe(0n);
+
+      // Even if the seller omits billingUsage on that unit-billed service, still refuse rather than drawing on overdraft.
+      manager.trackRequestService('img-no-billing-2', 'example-image');
+      manager.recordDeliveredResponse(sellerPeerId, 'img-no-billing-2', { costUsdc: 0n, service: 'example-image' });
+      await manager.handleNeedAuth(sellerPeerId, {
+        channelId,
+        requestId: 'img-no-billing-2',
+        requiredCumulativeAmount: '110000',
+        currentAcceptedCumulative: '0',
+        deposit: RESERVE.toString(),
+        lastRequestCost: '110000',
+        inputTokens: '0',
+        outputTokens: '0',
+      }, mux);
+      expect(sent).toHaveLength(0);
+      expect(signed()).toBe(0n);
+      expect(manager.getVerifiedCost(sellerPeerId)).toBe(0n);
+    });
+
+    it('binds a downward live 402 token quote strictly to the triggering provider+service, keeps unrelated services untouched, ignores older/timestamp-less peer views, and lets fresh discovery metadata supersede it', async () => {
+      const sellerIdentity = identityFromPrivateKeyHex('22'.repeat(32));
+      sellerPeerId = sellerIdentity.peerId;
+      store.close();
+      const subDir = mkdtempSync(join(tempDir, 'p1-2a-'));
+      store = new ChannelStore(subDir);
+      manager = createManager({ maxPerRequestUsdc: WINDOW, maxReserveAmountUsdc: RESERVE, dataDir: subDir });
+
+      const announcedA: ServicePricing = { inputUsdPerMillion: 2, outputUsdPerMillion: 2 };
+      const downwardA: ServicePricing = { inputUsdPerMillion: 1, outputUsdPerMillion: 1 };
+      const refreshedA: ServicePricing = { inputUsdPerMillion: 3, outputUsdPerMillion: 3 };
+      const olderA: ServicePricing = { inputUsdPerMillion: 4, outputUsdPerMillion: 4 };
+      const serviceB: ServicePricing = { inputUsdPerMillion: 5, outputUsdPerMillion: 5 };
+
+      const sellerStore = new ChannelStore(join(subDir, 'seller'));
+      const ownership = new ResourceOwnershipStore(join(subDir, 'metering.db'));
+      const seller = new SellerPaymentManager(sellerIdentity, {
+        rpcUrl: 'http://127.0.0.1:1',
+        chainId: 31337,
+        channelsContractAddress: '0x' + 'cc'.repeat(20),
+        dataDir: join(subDir, 'seller'),
+        minBudgetPerRequest: '10000',
+        suggestedReserveAmount: '1000000',
+      }, sellerStore);
+      fakeChannelChain(seller.channelsClient, {
+        buyerAddress: identity.wallet.address,
+        sellerAddress: sellerIdentity.wallet.address,
+        firstSignCap: RESERVE,
+      });
+
+      const provider: Provider = {
+        name: 'example-provider',
+        services: ['chat-a', 'chat-b'],
+        pricing: {
+          defaults: announcedA,
+          services: {
+            'chat-a': downwardA,
+            'chat-b': serviceB,
+          },
+        },
+        serviceApiProtocols: {
+          'chat-a': ['openai-chat-completions'],
+          'chat-b': ['openai-chat-completions'],
+        },
+        maxConcurrency: 4,
+        getCapacity: () => ({ current: 0, max: 4 }),
+        handleRequest: vi.fn(async (req: SerializedHttpRequest) => {
+          const parsed = JSON.parse(new TextDecoder().decode(req.body)) as { model: string };
+          const promptTokens = parsed.model === 'chat-b' ? 10_000 : 100_000;
+          return {
+            requestId: req.requestId,
+            statusCode: 200,
+            headers: { 'content-type': 'application/json' },
+            body: new TextEncoder().encode(JSON.stringify({
+              id: req.requestId,
+              object: 'chat.completion',
+              choices: [{ index: 0, message: { role: 'assistant', content: 'ok' }, finish_reason: 'stop' }],
+              usage: { prompt_tokens: promptTokens, completion_tokens: 0, total_tokens: promptTokens },
+            })),
+          };
+        }),
+      };
+
+      const { buyerSide, sellerSide } = connectionPair();
+      const sellerPayment = new PaymentMux(sellerSide);
+      const sellerVerification = new VerificationMux(sellerSide);
+      sellerPayment.onSpendingAuth((payload) => { void seller.handleSpendingAuth(identity.peerId, payload, sellerPayment); });
+      const sellerHandler = new SellerRequestHandler({
+        identity: sellerIdentity,
+        providers: [provider],
+        sellerPaymentManager: seller,
+        sessionTracker: null,
+        channelsClient: seller.channelsClient,
+        announcer: null,
+        emit: () => false,
+        resourceOwnershipStore: ownership,
+      });
+      const { mux: sellerProxy } = sellerHandler.handleConnection(sellerSide, identity.peerId, sellerPayment, sellerVerification);
+      wireFrames(sellerSide, { proxy: sellerProxy, payment: sellerPayment, verification: sellerVerification });
+
+      const depositsClient = {
+        getBuyerBalance: vi.fn(async () => ({ available: 5_000_000n, reserved: 0n, lastActivityAt: 0n })),
+      };
+      const negotiator = new BuyerPaymentNegotiator(
+        identity, manager, depositsClient as never, seller.channelsClient, store, {}, { emit: vi.fn() },
+      );
+      const buyerPayment = negotiator.getOrCreatePaymentMux(toPeerId(sellerPeerId), buyerSide);
+      const buyerProxy = new ProxyMux(buyerSide);
+      const buyerVerification = new VerificationMux(buyerSide);
+      wireFrames(buyerSide, { proxy: buyerProxy, payment: buyerPayment, verification: buyerVerification });
+
+      const buyerHandler = new BuyerRequestHandler({ requestTimeoutMs: 60_000 }, {
+        localPeerId: identity.peerId,
+        negotiator,
+        verificationStorage: null,
+        verificationSampler: null,
+        getConnection: async () => buyerSide,
+        getMux: () => buyerProxy,
+        getVerificationMux: () => buyerVerification,
+        registerPaymentMux: () => {},
+      });
+
+      const makePeerView = (timestamp: number | null, chatAPricing: ServicePricing): PeerInfo => ({
+        peerId: toPeerId(sellerPeerId),
+        lastSeen: timestamp ?? 1_000,
+        providers: ['example-provider'],
+        defaultInputUsdPerMillion: announcedA.inputUsdPerMillion,
+        defaultOutputUsdPerMillion: announcedA.outputUsdPerMillion,
+        providerPricing: {
+          'example-provider': {
+            defaults: announcedA,
+            services: {
+              'chat-a': chatAPricing,
+              'chat-b': serviceB,
+            },
+          },
+        },
+        providerServiceApiProtocols: {
+          'example-provider': {
+            services: {
+              'chat-a': ['openai-chat-completions'],
+              'chat-b': ['openai-chat-completions'],
+            },
+          },
+        },
+        ...(timestamp !== null ? {
+          metadata: {
+            peerId: toPeerId(sellerPeerId),
+            version: METADATA_VERSION,
+            providers: [{
+              provider: 'example-provider',
+              services: ['chat-a', 'chat-b'],
+              defaultPricing: announcedA,
+              servicePricing: { 'chat-a': chatAPricing, 'chat-b': serviceB },
+              serviceApiProtocols: {
+                'chat-a': ['openai-chat-completions'],
+                'chat-b': ['openai-chat-completions'],
+              },
+              maxConcurrency: 4,
+            }],
+            region: 'us',
+            timestamp,
+            signature: '00',
+          },
+        } : {}),
+      });
+
+      const makeChatReq = (requestId: string, model: string): SerializedHttpRequest => ({
+        requestId,
+        method: 'POST',
+        path: '/v1/chat/completions',
+        headers: { 'content-type': 'application/json', 'x-antseed-provider': 'example-provider' },
+        body: new TextEncoder().encode(JSON.stringify({
+          model,
+          messages: [{ role: 'user', content: 'hi' }],
+        })),
+      });
+
+      const settleAsync = async (): Promise<void> => {
+        for (let i = 0; i < 6; i += 1) {
+          await negotiator.drainPendingNeedAuth();
+          await new Promise((r) => setTimeout(r, 15));
+        }
+      };
+
+      try {
+        const stalePeer = makePeerView(1_000, announcedA);
+
+        // Request 1 hits 402 with downward $1/M quote vs announced $2/M: binds strictly to (example-provider, chat-a).
+        const r1 = await buyerHandler.sendRequest(stalePeer, makeChatReq('p12-down-1', 'chat-a'));
+        expect(r1.statusCode).toBe(200);
+        await settleAsync();
+        expect(manager.getLiveTokenQuote(sellerPeerId, 'example-provider', 'chat-a')).toEqual(downwardA);
+        expect(manager.getSessionPricing(sellerPeerId, 'chat-a', 'example-provider')).toEqual(downwardA);
+        expect(manager.getVerifiedCost(sellerPeerId)).toBe(100_000n);
+        expect(manager.getCumulativeAmount(sellerPeerId)).toBe(100_000n);
+
+        // Unrelated service chat-b MUST keep its $5/M rate untouched (10k tokens -> 50,000).
+        expect(manager.getSessionPricing(sellerPeerId, 'chat-b', 'example-provider')).toEqual(serviceB);
+        const rOther = await buyerHandler.sendRequest(stalePeer, makeChatReq('p12-other', 'chat-b'));
+        expect(rOther.statusCode).toBe(200);
+        await settleAsync();
+        expect(manager.getVerifiedCost(sellerPeerId)).toBe(150_000n);
+        expect(manager.getCumulativeAmount(sellerPeerId)).toBe(150_000n);
+
+        // Older peer view (timestamp 500) and timestamp-less peer view MUST NOT revert pricing or clear the binding.
+        negotiator.syncPeerMetadata(makePeerView(500, olderA));
+        negotiator.syncPeerMetadata(makePeerView(null, olderA));
+        expect(manager.getLiveTokenQuote(sellerPeerId, 'example-provider', 'chat-a')).toEqual(downwardA);
+        expect(manager.getSessionPricing(sellerPeerId, 'chat-a', 'example-provider')).toEqual(downwardA);
+
+        // Subsequent request with stalePeer keeps using the bound downward $1/M quote (caps a higher claim at $1/M + rounding).
+        provider.pricing.services!['chat-a'] = announcedA;
+        const r2 = await buyerHandler.sendRequest(stalePeer, makeChatReq('p12-down-2', 'chat-a'));
+        expect(r2.statusCode).toBe(200);
+        await settleAsync();
+        expect(manager.getVerifiedCost(sellerPeerId)).toBe(250_002n);
+        expect(manager.getCumulativeAmount(sellerPeerId)).toBe(250_002n);
+
+        // Fresh discovery metadata (newer timestamp 2,000 with $3/M) supersedes the live 402 binding!
+        provider.pricing.services!['chat-a'] = refreshedA;
+        const freshPeer = makePeerView(2_000, refreshedA);
+        const rRefreshed = await buyerHandler.sendRequest(freshPeer, makeChatReq('p12-refreshed', 'chat-a'));
+        expect(rRefreshed.statusCode).toBe(200);
+        await settleAsync();
+        expect(manager.getLiveTokenQuote(sellerPeerId, 'example-provider', 'chat-a')).toBeNull();
+        expect(manager.getSessionPricing(sellerPeerId, 'chat-a', 'example-provider')).toEqual(refreshedA);
+        // Channel was replaced (because r2 stripped excess) and rRefreshed verified full $3/M (300,000) on the new channel!
+        expect(manager.getVerifiedCost(sellerPeerId)).toBe(300_000n);
+        expect(manager.getCumulativeAmount(sellerPeerId)).toBe(300_000n);
+      } finally {
+        negotiator.cleanup();
+        sellerStore.close();
+        ownership.close();
+      }
+    }, 30_000);
+
+    it('still refuses a 402 when minBudgetPerRequest exceeds maxPerRequestUsdc, on a free route, or with invalid token rates', async () => {
+      const sellerIdentity = identityFromPrivateKeyHex('23'.repeat(32));
+      sellerPeerId = sellerIdentity.peerId;
+      store.close();
+      const subDir = mkdtempSync(join(tempDir, 'p1-2b-'));
+      store = new ChannelStore(subDir);
+      manager = createManager({ maxPerRequestUsdc: 50_000n, maxReserveAmountUsdc: RESERVE, dataDir: subDir });
+      const depositsClient = {
+        getBuyerBalance: vi.fn(async () => ({ available: 5_000_000n, reserved: 0n, lastActivityAt: 0n })),
+      };
+      const negotiator = new BuyerPaymentNegotiator(
+        identity, manager, depositsClient as never, null, store, {}, { emit: vi.fn() },
+      );
+      const { buyerSide, sellerSide } = connectionPair();
+      const sellerPayment = new PaymentMux(sellerSide);
+      wireFrames(sellerSide, { proxy: { handleFrame: async () => {} }, payment: sellerPayment, verification: new VerificationMux(sellerSide) });
+      // Auto-ack any ReserveAuth so a buggy acceptance fails immediately instead of timing out.
+      sellerPayment.onSpendingAuth((payload: SpendingAuthPayload) => {
+        if (payload.reserveMaxAmount != null) sellerPayment.sendAuthAck({ channelId: payload.channelId });
+      });
+      const buyerPayment = negotiator.getOrCreatePaymentMux(toPeerId(sellerPeerId), buyerSide);
+      wireFrames(buyerSide, { proxy: { handleFrame: async () => {} }, payment: buyerPayment, verification: new VerificationMux(buyerSide) });
+      const peerView: PeerInfo = {
+        peerId: toPeerId(sellerPeerId),
+        lastSeen: 1_000,
+        providers: ['example-provider'],
+        providerPricing: {
+          'example-provider': {
+            defaults: { inputUsdPerMillion: 1, outputUsdPerMillion: 1 },
+            services: { 'chat-a': { inputUsdPerMillion: 1, outputUsdPerMillion: 1 } },
+          },
+        },
+      };
+      const chatReq: SerializedHttpRequest = {
+        requestId: 'p12-limit',
+        method: 'POST',
+        path: '/v1/chat/completions',
+        headers: { 'content-type': 'application/json', 'x-antseed-provider': 'example-provider' },
+        body: new TextEncoder().encode(JSON.stringify({ model: 'chat-a', messages: [] })),
+      };
+      const make402 = (body: Record<string, unknown>) => ({
+        requestId: chatReq.requestId,
+        statusCode: 402,
+        headers: { 'content-type': 'application/json' },
+        body: new TextEncoder().encode(JSON.stringify({ error: 'payment_required', ...body })),
+      });
+
+      // 1. Live 402 quote with minBudgetPerRequest exceeding buyer maxPerRequestUsdc -> STILL refused.
+      await expect(negotiator.handle402(
+        make402({ minBudgetPerRequest: '200000', suggestedAmount: '500000', inputUsdPerMillion: 2, outputUsdPerMillion: 2 }),
+        peerView,
+        buyerSide,
+        chatReq,
+      )).rejects.toMatchObject({ code: 'buyer-budget-too-low' });
+      expect(manager.getActiveSession(sellerPeerId)).toBeNull();
+      expect(manager.getSessionPricing(sellerPeerId, 'chat-a')).toBeNull();
+
+      // 2. Live 402 quote with negative/non-finite rate -> refused as protocol violation, never bound.
+      await expect(negotiator.handle402(
+        make402({ minBudgetPerRequest: '10000', suggestedAmount: '500000', inputUsdPerMillion: -5, outputUsdPerMillion: 2 }),
+        peerView,
+        buyerSide,
+        chatReq,
+      )).rejects.toMatchObject({ code: 'peer-protocol-violation' });
+      expect(manager.getActiveSession(sellerPeerId)).toBeNull();
+      expect(manager.getSessionPricing(sellerPeerId, 'chat-a')).toBeNull();
+
+      // 3. Live 402 quote on a route announced as free -> refused by BuyerRequestHandler with 409 price_mismatch, never bound.
+      const freePeerView: PeerInfo = {
+        peerId: toPeerId(sellerPeerId),
+        lastSeen: 1_000,
+        providers: ['example-provider'],
+        defaultInputUsdPerMillion: 0,
+        defaultOutputUsdPerMillion: 0,
+        providerPricing: {
+          'example-provider': {
+            defaults: { inputUsdPerMillion: 0, outputUsdPerMillion: 0 },
+            services: { 'free-chat': { inputUsdPerMillion: 0, outputUsdPerMillion: 0 } },
+          },
+        },
+        providerServiceApiProtocols: {
+          'example-provider': {
+            services: { 'free-chat': ['openai-chat-completions'] },
+          },
+        },
+      };
+      const freeReq: SerializedHttpRequest = {
+        requestId: 'p12-free-route',
+        method: 'POST',
+        path: '/v1/chat/completions',
+        headers: { 'content-type': 'application/json', 'x-antseed-provider': 'example-provider' },
+        body: new TextEncoder().encode(JSON.stringify({ model: 'free-chat', messages: [] })),
+      };
+      const fakeProxyMux = {
+        sendProxyRequest: (_req: SerializedHttpRequest, onResponse: (res: unknown, meta: { streamingStart: boolean }) => void) => {
+          onResponse({
+            requestId: freeReq.requestId,
+            statusCode: 402,
+            headers: { 'content-type': 'application/json' },
+            body: new TextEncoder().encode(JSON.stringify({
+              error: 'payment_required',
+              minBudgetPerRequest: '10000',
+              suggestedAmount: '500000',
+              inputUsdPerMillion: 2,
+              outputUsdPerMillion: 2,
+            })),
+          }, { streamingStart: false });
+        },
+        cancelProxyRequest: vi.fn(),
+        activeRequestCount: () => 0,
+      };
+      const buyerHandler = new BuyerRequestHandler({ requestTimeoutMs: 5_000 }, {
+        localPeerId: identity.peerId,
+        negotiator,
+        verificationStorage: null,
+        verificationSampler: null,
+        getConnection: async () => buyerSide,
+        getMux: () => fakeProxyMux as never,
+        getVerificationMux: () => new VerificationMux(buyerSide),
+        registerPaymentMux: () => {},
+      });
+      const freeAnswer = await buyerHandler.sendRequest(freePeerView, freeReq);
+      expect(freeAnswer.statusCode).toBe(409);
+      expect(JSON.parse(new TextDecoder().decode(freeAnswer.body))).toMatchObject({
+        error: {
+          type: 'payment_negotiation_failed',
+          peer_status: 409,
+        },
+      });
+      expect(manager.getActiveSession(sellerPeerId)).toBeNull();
+      expect(manager.getLiveTokenQuote(sellerPeerId, 'example-provider', 'free-chat')).toBeNull();
+    });
+
+    it('refuses a NeedAuth with an out-of-range explicit freshInputTokens count instead of treating it as free usage', async () => {
+      deliver('overflow-fresh-1', OWN_COST);
+      await manager.handleNeedAuth(sellerPeerId, {
+        channelId,
+        requestId: 'overflow-fresh-1',
+        lastRequestCost: '150000',
+        inputTokens: '100000',
+        freshInputTokens: (1n << 1024n).toString(),
+        cachedInputTokens: '0',
+        outputTokens: '0',
+        requiredCumulativeAmount: '150000',
+        currentAcceptedCumulative: '0',
+        deposit: RESERVE.toString(),
+      }, mux);
+      expect(sent).toHaveLength(0);
+      expect(signed()).toBe(0n);
+      expect(manager.getVerifiedCost(sellerPeerId)).toBe(0n);
+
+      // Also refuse safe-integer overflow (MAX_SAFE_INTEGER + 1) and freshInputTokens > inputTokens.
+      for (const badFresh of [(BigInt(Number.MAX_SAFE_INTEGER) + 1n).toString(), '100001']) {
+        await manager.handleNeedAuth(sellerPeerId, {
+          channelId,
+          requestId: 'overflow-fresh-1',
+          lastRequestCost: '150000',
+          inputTokens: '100000',
+          freshInputTokens: badFresh,
+          cachedInputTokens: '0',
+          outputTokens: '0',
+          requiredCumulativeAmount: '150000',
+          currentAcceptedCumulative: '0',
+          deposit: RESERVE.toString(),
+        }, mux);
+      }
+      expect(sent).toHaveLength(0);
+      expect(signed()).toBe(0n);
+      expect(manager.getVerifiedCost(sellerPeerId)).toBe(0n);
+    });
+
+    it('refuses a NeedAuth whose token pricing subtotal overflows instead of treating it as free usage', async () => {
+      store.close();
+      store = new ChannelStore(tempDir);
+      manager = createManager({ maxPerRequestUsdc: WINDOW, maxReserveAmountUsdc: RESERVE });
+      channelId = await manager.authorizeSpending(
+        sellerPeerId,
+        mux,
+        10_000n,
+        RESERVE,
+        { inputUsdPerMillion: 1e300, outputUsdPerMillion: 1 },
+      );
+      await manager.handleAuthAck(sellerPeerId, { channelId });
+      sent.length = 0;
+
+      deliver('overflow-subtotal', OWN_COST);
+      await manager.handleNeedAuth(sellerPeerId, {
+        channelId,
+        requestId: 'overflow-subtotal',
+        lastRequestCost: '150000',
+        inputTokens: '9007199254740991',
+        freshInputTokens: '9007199254740991',
+        cachedInputTokens: '0',
+        outputTokens: '0',
+        requiredCumulativeAmount: '150000',
+        currentAcceptedCumulative: '0',
+        deposit: RESERVE.toString(),
+      }, mux);
+      expect(sent).toHaveLength(0);
+      expect(signed()).toBe(0n);
+      expect(manager.getVerifiedCost(sellerPeerId)).toBe(0n);
+    });
+
+    it('returns 402 insufficient_deposits on genuine shortfall (available + releasable < requestedReserve) and zero-balance control', async () => {
+      const sellerIdentity = identityFromPrivateKeyHex('24'.repeat(32));
+      sellerPeerId = sellerIdentity.peerId;
+      store.close();
+      const subDir = mkdtempSync(join(tempDir, 'd2a-shortfall-'));
+      store = new ChannelStore(subDir);
+      manager = createManager({ maxPerRequestUsdc: WINDOW, maxReserveAmountUsdc: 500_000n, dataDir: subDir });
+
+      const discoveredModel: UnitBillingModelV1 = {
+        version: 1,
+        components: [{ unit: 'output_images', priceUsd: 0.10, match: { size: '1024x1024' } }],
+      };
+      const updatedSellerModel: UnitBillingModelV1 = {
+        version: 1,
+        components: [{ unit: 'output_images', priceUsd: 0.11, match: { size: '1024x1024' } }],
+      };
+      const zeroTokens: ServicePricing = { inputUsdPerMillion: 0, outputUsdPerMillion: 0 };
+
+      const sellerStore = new ChannelStore(join(subDir, 'seller'));
+      const ownership = new ResourceOwnershipStore(join(subDir, 'metering.db'));
+      const seller = new SellerPaymentManager(sellerIdentity, {
+        rpcUrl: 'http://127.0.0.1:1',
+        chainId: 31337,
+        channelsContractAddress: '0x' + 'cc'.repeat(20),
+        dataDir: join(subDir, 'seller'),
+        minBudgetPerRequest: '10000',
+        suggestedReserveAmount: '500000',
+      }, sellerStore);
+
+      // Total deposits = 500,000; ch1 locks all 500,000 (available = 0). After paying 100,002,
+      // releasable = 399,998 < replacement requestedReserve (500,000) -> genuine shortfall!
+      const ledger = { available: 500_000n, reserved: 0n };
+      const fake = fakeChannelChain(seller.channelsClient, {
+        buyerAddress: identity.wallet.address,
+        sellerAddress: sellerIdentity.wallet.address,
+        firstSignCap: 1_000_000n,
+      });
+      const baseReserve = fake.reserve.getMockImplementation()!;
+      fake.reserve.mockImplementation(async (signer, buyerAddr, salt, maxAmount, deadline, sig) => {
+        if (maxAmount > ledger.available) throw new Error('execution reverted: InsufficientBalance');
+        const tx = await baseReserve(signer, buyerAddr, salt, maxAmount, deadline, sig);
+        ledger.available -= maxAmount;
+        ledger.reserved += maxAmount;
+        return tx;
+      });
+      const baseClose = fake.close.getMockImplementation()!;
+      fake.close.mockImplementation(async (signer, chId, finalAmount, metadata, sig) => {
+        const ch = fake.chain.get(chId);
+        const tx = await baseClose(signer, chId, finalAmount, metadata, sig);
+        if (ch) {
+          ledger.reserved -= ch.deposit;
+          ledger.available += ch.deposit > finalAmount ? ch.deposit - finalAmount : 0n;
+        }
+        return tx;
+      });
+
+      const provider: Provider = {
+        name: 'openai',
+        services: ['example-image'],
+        pricing: { defaults: zeroTokens, services: { 'example-image': zeroTokens } },
+        serviceApiProtocols: { 'example-image': ['openai-images'] },
+        serviceUnitBillingModels: { 'example-image': { 'openai-images': updatedSellerModel } },
+        maxConcurrency: 4,
+        getCapacity: () => ({ current: 0, max: 4 }),
+        handleRequest: vi.fn(async (req: SerializedHttpRequest) => ({
+          requestId: req.requestId,
+          statusCode: 200,
+          headers: { 'content-type': 'application/json' },
+          body: imageBody(1),
+        })),
+      };
+
+      const { buyerSide, sellerSide } = connectionPair();
+      const sellerPayment = new PaymentMux(sellerSide);
+      const sellerVerification = new VerificationMux(sellerSide);
+      sellerPayment.onSpendingAuth((payload) => { void seller.handleSpendingAuth(identity.peerId, payload, sellerPayment); });
+      const sellerHandler = new SellerRequestHandler({
+        identity: sellerIdentity,
+        providers: [provider],
+        sellerPaymentManager: seller,
+        sessionTracker: null,
+        channelsClient: seller.channelsClient,
+        announcer: null,
+        emit: () => false,
+        resourceOwnershipStore: ownership,
+      });
+      const { mux: sellerProxy } = sellerHandler.handleConnection(sellerSide, identity.peerId, sellerPayment, sellerVerification);
+      wireFrames(sellerSide, { proxy: sellerProxy, payment: sellerPayment, verification: sellerVerification });
+
+      const depositsClient = {
+        getBuyerBalance: vi.fn(async () => ({ available: ledger.available, reserved: ledger.reserved, lastActivityAt: 0n })),
+      };
+      const negotiator = new BuyerPaymentNegotiator(
+        identity, manager, depositsClient as never, seller.channelsClient, store, {}, { emit: vi.fn() },
+      );
+      const buyerPayment = negotiator.getOrCreatePaymentMux(toPeerId(sellerPeerId), buyerSide);
+      const buyerProxy = new ProxyMux(buyerSide);
+      const buyerVerification = new VerificationMux(buyerSide);
+      wireFrames(buyerSide, { proxy: buyerProxy, payment: buyerPayment, verification: buyerVerification });
+      const buyerHandler = new BuyerRequestHandler({ requestTimeoutMs: 60_000 }, {
+        localPeerId: identity.peerId,
+        negotiator,
+        verificationStorage: null,
+        verificationSampler: null,
+        getConnection: async () => buyerSide,
+        getMux: () => buyerProxy,
+        getVerificationMux: () => buyerVerification,
+        registerPaymentMux: () => {},
+      });
+
+      const peerView: PeerInfo = {
+        peerId: toPeerId(sellerPeerId),
+        lastSeen: Date.now(),
+        providers: ['openai'],
+        providerPricing: { openai: { defaults: zeroTokens, services: { 'example-image': zeroTokens } } },
+        providerServiceApiProtocols: { openai: { services: { 'example-image': ['openai-images'] } } },
+        providerServiceUnitBillingModels: { openai: { services: { 'example-image': { 'openai-images': discoveredModel } } } },
+      };
+      const makeImageReq = (requestId: string): SerializedHttpRequest => ({
+        requestId,
+        method: 'POST',
+        path: '/v1/images/generations',
+        headers: { 'content-type': 'application/json', 'x-antseed-provider': 'openai' },
+        body: new TextEncoder().encode(JSON.stringify({
+          model: 'example-image',
+          prompt: 'An ant carrying a seed',
+          size: '1024x1024',
+          n: 1,
+        })),
+      });
+      const settleAsync = async (): Promise<void> => {
+        for (let i = 0; i < 6; i += 1) {
+          await negotiator.drainPendingNeedAuth();
+          await new Promise((r) => setTimeout(r, 15));
+        }
+      };
+
+      try {
+        const res1 = await buyerHandler.sendRequest(peerView, makeImageReq('d2a-short-1'));
+        expect(res1.statusCode).toBe(200);
+        await settleAsync();
+        expect(ledger.available).toBe(0n);
+        expect(manager.getCumulativeAmount(sellerPeerId)).toBe(100_002n);
+
+        // Replacement needs 500,000, but available (0) + releasable (399,998) < 500,000 -> 402 insufficient_deposits!
+        const res2 = await buyerHandler.sendRequest(peerView, makeImageReq('d2a-short-2'));
+        expect(res2.statusCode).toBe(402);
+        const body2 = JSON.parse(new TextDecoder().decode(res2.body)) as { error: string; code: string };
+        expect(body2.error).toBe('payment_required');
+        expect(body2.code).toBe('insufficient_deposits');
+      } finally {
+        negotiator.cleanup();
+        sellerStore.close();
+        ownership.close();
+      }
+    }, 30_000);
+
+    it('does not credit Seller A\'s releasable reserve toward a different Seller B\'s replacement reserve', async () => {
+      const sellerAIdentity = identityFromPrivateKeyHex('25'.repeat(32));
+      const sellerBIdentity = identityFromPrivateKeyHex('26'.repeat(32));
+      store.close();
+      const subDir = mkdtempSync(join(tempDir, 'd2a-diff-seller-'));
+      store = new ChannelStore(subDir);
+      manager = createManager({ maxPerRequestUsdc: WINDOW, maxReserveAmountUsdc: 1_000_000n, dataDir: subDir });
+
+      const discoveredModel: UnitBillingModelV1 = {
+        version: 1,
+        components: [{ unit: 'output_images', priceUsd: 0.10, match: { size: '1024x1024' } }],
+      };
+      const updatedSellerModel: UnitBillingModelV1 = {
+        version: 1,
+        components: [{ unit: 'output_images', priceUsd: 0.11, match: { size: '1024x1024' } }],
+      };
+      const zeroTokens: ServicePricing = { inputUsdPerMillion: 0, outputUsdPerMillion: 0 };
+
+      const sellerAStore = new ChannelStore(join(subDir, 'sellerA'));
+      const sellerBStore = new ChannelStore(join(subDir, 'sellerB'));
+      const ownershipA = new ResourceOwnershipStore(join(subDir, 'meteringA.db'));
+      const ownershipB = new ResourceOwnershipStore(join(subDir, 'meteringB.db'));
+      const sellerA = new SellerPaymentManager(sellerAIdentity, {
+        rpcUrl: 'http://127.0.0.1:1',
+        chainId: 31337,
+        channelsContractAddress: '0x' + 'cc'.repeat(20),
+        dataDir: join(subDir, 'sellerA'),
+        minBudgetPerRequest: '10000',
+        suggestedReserveAmount: '1000000',
+      }, sellerAStore);
+      const sellerB = new SellerPaymentManager(sellerBIdentity, {
+        rpcUrl: 'http://127.0.0.1:1',
+        chainId: 31337,
+        channelsContractAddress: '0x' + 'cc'.repeat(20),
+        dataDir: join(subDir, 'sellerB'),
+        minBudgetPerRequest: '10000',
+        suggestedReserveAmount: '500000',
+      }, sellerBStore);
+
+      const ledger = { available: 1_000_000n, reserved: 0n };
+      const chainA = fakeChannelChain(sellerA.channelsClient, {
+        buyerAddress: identity.wallet.address,
+        sellerAddress: sellerAIdentity.wallet.address,
+        firstSignCap: 1_000_000n,
+      });
+      const chainB = fakeChannelChain(sellerB.channelsClient, {
+        buyerAddress: identity.wallet.address,
+        sellerAddress: sellerBIdentity.wallet.address,
+        firstSignCap: 1_000_000n,
+      });
+      const baseReserveA = chainA.reserve.getMockImplementation()!;
+      chainA.reserve.mockImplementation(async (signer, buyerAddr, salt, maxAmount, deadline, sig) => {
+        if (maxAmount > ledger.available) throw new Error('execution reverted: InsufficientBalance');
+        const tx = await baseReserveA(signer, buyerAddr, salt, maxAmount, deadline, sig);
+        ledger.available -= maxAmount;
+        ledger.reserved += maxAmount;
+        return tx;
+      });
+      const baseReserveB = chainB.reserve.getMockImplementation()!;
+      chainB.reserve.mockImplementation(async (signer, buyerAddr, salt, maxAmount, deadline, sig) => {
+        if (maxAmount > ledger.available) throw new Error('execution reverted: InsufficientBalance');
+        return baseReserveB(signer, buyerAddr, salt, maxAmount, deadline, sig);
+      });
+
+      const makeProvider = (model: UnitBillingModelV1): Provider => ({
+        name: 'openai',
+        services: ['example-image'],
+        pricing: { defaults: zeroTokens, services: { 'example-image': zeroTokens } },
+        serviceApiProtocols: { 'example-image': ['openai-images'] },
+        serviceUnitBillingModels: { 'example-image': { 'openai-images': model } },
+        maxConcurrency: 4,
+        getCapacity: () => ({ current: 0, max: 4 }),
+        handleRequest: vi.fn(async (req: SerializedHttpRequest) => ({
+          requestId: req.requestId,
+          statusCode: 200,
+          headers: { 'content-type': 'application/json' },
+          body: imageBody(1),
+        })),
+      });
+
+      const pairA = connectionPair();
+      const sellerAPay = new PaymentMux(pairA.sellerSide);
+      const sellerAVer = new VerificationMux(pairA.sellerSide);
+      sellerAPay.onSpendingAuth((payload) => { void sellerA.handleSpendingAuth(identity.peerId, payload, sellerAPay); });
+      const sellerAHandler = new SellerRequestHandler({
+        identity: sellerAIdentity,
+        providers: [makeProvider(updatedSellerModel)],
+        sellerPaymentManager: sellerA,
+        sessionTracker: null,
+        channelsClient: sellerA.channelsClient,
+        announcer: null,
+        emit: () => false,
+        resourceOwnershipStore: ownershipA,
+      });
+      const { mux: sellerAProxy } = sellerAHandler.handleConnection(pairA.sellerSide, identity.peerId, sellerAPay, sellerAVer);
+      wireFrames(pairA.sellerSide, { proxy: sellerAProxy, payment: sellerAPay, verification: sellerAVer });
+
+      const pairB = connectionPair();
+      const sellerBPay = new PaymentMux(pairB.sellerSide);
+      const sellerBVer = new VerificationMux(pairB.sellerSide);
+      sellerBPay.onSpendingAuth((payload) => { void sellerB.handleSpendingAuth(identity.peerId, payload, sellerBPay); });
+      const sellerBHandler = new SellerRequestHandler({
+        identity: sellerBIdentity,
+        providers: [makeProvider(discoveredModel)],
+        sellerPaymentManager: sellerB,
+        sessionTracker: null,
+        channelsClient: sellerB.channelsClient,
+        announcer: null,
+        emit: () => false,
+        resourceOwnershipStore: ownershipB,
+      });
+      const { mux: sellerBProxy } = sellerBHandler.handleConnection(pairB.sellerSide, identity.peerId, sellerBPay, sellerBVer);
+      wireFrames(pairB.sellerSide, { proxy: sellerBProxy, payment: sellerBPay, verification: sellerBVer });
+
+      const depositsClient = {
+        getBuyerBalance: vi.fn(async () => ({ available: ledger.available, reserved: ledger.reserved, lastActivityAt: 0n })),
+      };
+      const negotiator = new BuyerPaymentNegotiator(
+        identity, manager, depositsClient as never, sellerA.channelsClient, store, {}, { emit: vi.fn() },
+      );
+      const buyerAPay = negotiator.getOrCreatePaymentMux(toPeerId(sellerAIdentity.peerId), pairA.buyerSide);
+      const buyerAProxy = new ProxyMux(pairA.buyerSide);
+      const buyerAVer = new VerificationMux(pairA.buyerSide);
+      wireFrames(pairA.buyerSide, { proxy: buyerAProxy, payment: buyerAPay, verification: buyerAVer });
+
+      const buyerBPay = negotiator.getOrCreatePaymentMux(toPeerId(sellerBIdentity.peerId), pairB.buyerSide);
+      const buyerBProxy = new ProxyMux(pairB.buyerSide);
+      const buyerBVer = new VerificationMux(pairB.buyerSide);
+      wireFrames(pairB.buyerSide, { proxy: buyerBProxy, payment: buyerBPay, verification: buyerBVer });
+
+      const buyerHandler = new BuyerRequestHandler({ requestTimeoutMs: 60_000 }, {
+        localPeerId: identity.peerId,
+        negotiator,
+        verificationStorage: null,
+        verificationSampler: null,
+        getConnection: async (peer) => (peer.peerId === sellerAIdentity.peerId ? pairA.buyerSide : pairB.buyerSide),
+        getMux: (pid) => (pid === sellerAIdentity.peerId ? buyerAProxy : buyerBProxy),
+        getVerificationMux: (pid) => (pid === sellerAIdentity.peerId ? buyerAVer : buyerBVer),
+        registerPaymentMux: () => {},
+      });
+
+      const makePeerView = (pid: string): PeerInfo => ({
+        peerId: toPeerId(pid),
+        lastSeen: Date.now(),
+        providers: ['openai'],
+        providerPricing: { openai: { defaults: zeroTokens, services: { 'example-image': zeroTokens } } },
+        providerServiceApiProtocols: { openai: { services: { 'example-image': ['openai-images'] } } },
+        providerServiceUnitBillingModels: { openai: { services: { 'example-image': { 'openai-images': discoveredModel } } } },
+      });
+      const makeImageReq = (requestId: string): SerializedHttpRequest => ({
+        requestId,
+        method: 'POST',
+        path: '/v1/images/generations',
+        headers: { 'content-type': 'application/json', 'x-antseed-provider': 'openai' },
+        body: new TextEncoder().encode(JSON.stringify({
+          model: 'example-image',
+          prompt: 'An ant carrying a seed',
+          size: '1024x1024',
+          n: 1,
+        })),
+      });
+      const settleAsync = async (): Promise<void> => {
+        for (let i = 0; i < 6; i += 1) {
+          await negotiator.drainPendingNeedAuth();
+          await new Promise((r) => setTimeout(r, 15));
+        }
+      };
+
+      try {
+        // Seller A locks all 1,000,000 deposits -> available = 0, releasable on Seller A = 899,998.
+        const resA = await buyerHandler.sendRequest(makePeerView(sellerAIdentity.peerId), makeImageReq('d2a-seller-a'));
+        expect(resA.statusCode).toBe(200);
+        await settleAsync();
+        expect(ledger.available).toBe(0n);
+        expect(chainA.chain.size).toBe(1);
+
+        // Request to different Seller B MUST NOT get Seller A's releasable-reserve credit -> 402 insufficient_deposits!
+        const resB = await buyerHandler.sendRequest(makePeerView(sellerBIdentity.peerId), makeImageReq('d2a-seller-b'));
+        expect(resB.statusCode).toBe(402);
+        const bodyB = JSON.parse(new TextDecoder().decode(resB.body)) as { error: string; code: string };
+        expect(bodyB.error).toBe('payment_required');
+        expect(bodyB.code).toBe('insufficient_deposits');
+        expect(sellerB.channelsClient.reserve).not.toHaveBeenCalled();
+      } finally {
+        negotiator.cleanup();
+        sellerAStore.close();
+        sellerBStore.close();
+        ownershipA.close();
+        ownershipB.close();
+      }
+    }, 30_000);
+
+    it('returns retryable 503 instead of insufficient_deposits when real SellerPaymentManager rejects replacement ReserveAuth, and succeeds on retry once clear', async () => {
+      const sellerIdentity = identityFromPrivateKeyHex('2b'.repeat(32));
+      sellerPeerId = sellerIdentity.peerId;
+      store.close();
+      const subDir = mkdtempSync(join(tempDir, 'd2a-rejected-'));
+      store = new ChannelStore(subDir);
+      manager = createManager({ maxPerRequestUsdc: WINDOW, maxReserveAmountUsdc: 1_000_000n, dataDir: subDir });
+
+      const discoveredModel: UnitBillingModelV1 = {
+        version: 1,
+        components: [{ unit: 'output_images', priceUsd: 0.10, match: { size: '1024x1024' } }],
+      };
+      const updatedSellerModel: UnitBillingModelV1 = {
+        version: 1,
+        components: [{ unit: 'output_images', priceUsd: 0.11, match: { size: '1024x1024' } }],
+      };
+      const zeroTokens: ServicePricing = { inputUsdPerMillion: 0, outputUsdPerMillion: 0 };
+
+      const sellerStore = new ChannelStore(join(subDir, 'seller'));
+      const ownership = new ResourceOwnershipStore(join(subDir, 'metering.db'));
+      let suggestedReserve = '1000000';
+      const seller = new SellerPaymentManager(sellerIdentity, {
+        rpcUrl: 'http://127.0.0.1:1',
+        chainId: 31337,
+        channelsContractAddress: '0x' + 'cc'.repeat(20),
+        dataDir: join(subDir, 'seller'),
+        minBudgetPerRequest: '10000',
+        suggestedReserveAmount: '1000000',
+      }, sellerStore);
+      const origGetReqs = seller.getPaymentRequirements.bind(seller);
+      vi.spyOn(seller, 'getPaymentRequirements').mockImplementation((requestId, buyerId, pricing) => ({
+        ...origGetReqs(requestId, buyerId, pricing),
+        suggestedAmount: suggestedReserve,
+      }));
+
+      const ledger = { available: 1_000_000n, reserved: 0n };
+      const fake = fakeChannelChain(seller.channelsClient, {
+        buyerAddress: identity.wallet.address,
+        sellerAddress: sellerIdentity.wallet.address,
+        firstSignCap: 1_000_000n,
+      });
+      const { chain, close: chainClose } = fake;
+      const baseReserve = fake.reserve.getMockImplementation()!;
+      fake.reserve.mockImplementation(async (signer, buyerAddr, salt, maxAmount, deadline, sig) => {
+        if (maxAmount > ledger.available) throw new Error('execution reverted: InsufficientBalance');
+        const tx = await baseReserve(signer, buyerAddr, salt, maxAmount, deadline, sig);
+        ledger.available -= maxAmount;
+        ledger.reserved += maxAmount;
+        return tx;
+      });
+      const baseClose = fake.close.getMockImplementation()!;
+      fake.close.mockImplementation(async (signer, chId, finalAmount, metadata, sig) => {
+        const ch = chain.get(chId);
+        const tx = await baseClose(signer, chId, finalAmount, metadata, sig);
+        if (ch) {
+          ledger.reserved -= ch.deposit;
+          ledger.available += ch.deposit > finalAmount ? ch.deposit - finalAmount : 0n;
+        }
+        return tx;
+      });
+
+      const provider: Provider = {
+        name: 'openai',
+        services: ['example-image'],
+        pricing: { defaults: zeroTokens, services: { 'example-image': zeroTokens } },
+        serviceApiProtocols: { 'example-image': ['openai-images'] },
+        serviceUnitBillingModels: { 'example-image': { 'openai-images': updatedSellerModel } },
+        maxConcurrency: 4,
+        getCapacity: () => ({ current: 0, max: 4 }),
+        handleRequest: vi.fn(async (req: SerializedHttpRequest) => ({
+          requestId: req.requestId,
+          statusCode: 200,
+          headers: { 'content-type': 'application/json' },
+          body: imageBody(1),
+        })),
+      };
+
+      const { buyerSide, sellerSide } = connectionPair();
+      const sellerPayment = new PaymentMux(sellerSide);
+      const sellerVerification = new VerificationMux(sellerSide);
+      const authOutcomes: string[] = [];
+      sellerPayment.onSpendingAuth((payload) => {
+        void seller.handleSpendingAuth(identity.peerId, payload, sellerPayment).then((outcome) => {
+          authOutcomes.push(outcome);
+        });
+      });
+      const sellerHandler = new SellerRequestHandler({
+        identity: sellerIdentity,
+        providers: [provider],
+        sellerPaymentManager: seller,
+        sessionTracker: null,
+        channelsClient: seller.channelsClient,
+        announcer: null,
+        emit: () => false,
+        resourceOwnershipStore: ownership,
+      });
+      const { mux: sellerProxy } = sellerHandler.handleConnection(sellerSide, identity.peerId, sellerPayment, sellerVerification);
+      wireFrames(sellerSide, { proxy: sellerProxy, payment: sellerPayment, verification: sellerVerification });
+
+      const depositsClient = {
+        getBuyerBalance: vi.fn(async () => ({ available: ledger.available, reserved: ledger.reserved, lastActivityAt: 0n })),
+      };
+      const negotiator = new BuyerPaymentNegotiator(
+        identity, manager, depositsClient as never, seller.channelsClient, store, {}, { emit: vi.fn() },
+      );
+      const buyerPayment = negotiator.getOrCreatePaymentMux(toPeerId(sellerPeerId), buyerSide);
+      const buyerProxy = new ProxyMux(buyerSide);
+      const buyerVerification = new VerificationMux(buyerSide);
+      wireFrames(buyerSide, { proxy: buyerProxy, payment: buyerPayment, verification: buyerVerification });
+      const buyerHandler = new BuyerRequestHandler({ requestTimeoutMs: 60_000 }, {
+        localPeerId: identity.peerId,
+        negotiator,
+        verificationStorage: null,
+        verificationSampler: null,
+        getConnection: async () => buyerSide,
+        getMux: () => buyerProxy,
+        getVerificationMux: () => buyerVerification,
+        registerPaymentMux: () => {},
+      });
+
+      const peerView: PeerInfo = {
+        peerId: toPeerId(sellerPeerId),
+        lastSeen: Date.now(),
+        providers: ['openai'],
+        providerPricing: { openai: { defaults: zeroTokens, services: { 'example-image': zeroTokens } } },
+        providerServiceApiProtocols: { openai: { services: { 'example-image': ['openai-images'] } } },
+        providerServiceUnitBillingModels: { openai: { services: { 'example-image': { 'openai-images': discoveredModel } } } },
+      };
+      const makeImageReq = (requestId: string): SerializedHttpRequest => ({
+        requestId,
+        method: 'POST',
+        path: '/v1/images/generations',
+        headers: { 'content-type': 'application/json', 'x-antseed-provider': 'openai' },
+        body: new TextEncoder().encode(JSON.stringify({
+          model: 'example-image',
+          prompt: 'An ant carrying a seed',
+          size: '1024x1024',
+          n: 1,
+        })),
+      });
+      const settleAsync = async (): Promise<void> => {
+        for (let i = 0; i < 6; i += 1) {
+          await negotiator.drainPendingNeedAuth();
+          await new Promise((r) => setTimeout(r, 15));
+        }
+      };
+
+      try {
+        const res1 = await buyerHandler.sendRequest(peerView, makeImageReq('d2a-rej-1'));
+        expect(res1.statusCode).toBe(200);
+        await settleAsync();
+        const ch1Id = manager.getActiveSession(sellerPeerId)!.sessionId;
+        expect(ledger.available).toBe(0n);
+
+        // Simulate a concurrent in-flight billable request on the real seller: _closeSupersededChannel
+        // returns false and handleSpendingAuth returns 'rejected' with no AuthAck — wait out the real
+        // 30s lock timeout via fake timers (matching production without synthetic markRejected).
+        suggestedReserve = '500000';
+        seller.beginBillableRequest(identity.peerId);
+        vi.useFakeTimers();
+        const res2Promise = buyerHandler.sendRequest(peerView, makeImageReq('d2a-rej-2'));
+        await vi.advanceTimersByTimeAsync(6_000);
+        await vi.advanceTimersByTimeAsync(31_000);
+        const res2 = await res2Promise;
+        vi.useRealTimers();
+        expect(res2.statusCode).toBe(503);
+        const body2 = JSON.parse(new TextDecoder().decode(res2.body)) as { error: { type?: string; code?: string; peer_status?: number } };
+        expect(body2.error.type).toBe('payment_negotiation_failed');
+        expect(body2.error.code).not.toBe('insufficient_deposits');
+        expect(authOutcomes).toContain('rejected');
+        expect(chainClose).not.toHaveBeenCalled();
+
+        // Once the concurrent request finishes, retrying succeeds: ch1 closes at 100,002 and ch2 opens!
+        seller.endBillableRequest(identity.peerId);
+        const res3 = await buyerHandler.sendRequest(peerView, makeImageReq('d2a-rej-3'));
+        expect(res3.statusCode).toBe(200);
+        await settleAsync();
+        const ch2Id = manager.getActiveSession(sellerPeerId)!.sessionId;
+        expect(ch2Id).not.toBe(ch1Id);
+        expect(chainClose).toHaveBeenCalledTimes(1);
+        expect(chain.get(ch1Id)).toEqual({ deposit: 1_000_000n, settled: 100_002n, status: 2 });
+        expect(manager.getVerifiedCost(sellerPeerId)).toBe(100_002n);
+        expect(manager.getCumulativeAmount(sellerPeerId)).toBe(100_002n);
+      } finally {
+        vi.useRealTimers();
+        negotiator.cleanup();
+        sellerStore.close();
+        ownership.close();
+      }
+    }, 30_000);
+
+    it('retains the same-seller releasable-reserve credit when the first replacement attempt throws a non-lock error after ghosting', async () => {
+      const sellerIdentity = identityFromPrivateKeyHex('2c'.repeat(32));
+      sellerPeerId = sellerIdentity.peerId;
+      store.close();
+      const subDir = mkdtempSync(join(tempDir, 'd2a-nonlock-'));
+      store = new ChannelStore(subDir);
+      manager = createManager({ maxPerRequestUsdc: WINDOW, maxReserveAmountUsdc: 1_000_000n, dataDir: subDir });
+
+      const discoveredModel: UnitBillingModelV1 = {
+        version: 1,
+        components: [{ unit: 'output_images', priceUsd: 0.10, match: { size: '1024x1024' } }],
+      };
+      const updatedSellerModel: UnitBillingModelV1 = {
+        version: 1,
+        components: [{ unit: 'output_images', priceUsd: 0.11, match: { size: '1024x1024' } }],
+      };
+      const zeroTokens: ServicePricing = { inputUsdPerMillion: 0, outputUsdPerMillion: 0 };
+
+      const sellerStore = new ChannelStore(join(subDir, 'seller'));
+      const ownership = new ResourceOwnershipStore(join(subDir, 'metering.db'));
+      let suggestedReserve = '1000000';
+      const seller = new SellerPaymentManager(sellerIdentity, {
+        rpcUrl: 'http://127.0.0.1:1',
+        chainId: 31337,
+        channelsContractAddress: '0x' + 'cc'.repeat(20),
+        dataDir: join(subDir, 'seller'),
+        minBudgetPerRequest: '10000',
+        suggestedReserveAmount: '1000000',
+      }, sellerStore);
+      const origGetReqs = seller.getPaymentRequirements.bind(seller);
+      vi.spyOn(seller, 'getPaymentRequirements').mockImplementation((requestId, buyerId, pricing) => ({
+        ...origGetReqs(requestId, buyerId, pricing),
+        suggestedAmount: suggestedReserve,
+      }));
+
+      const ledger = { available: 1_000_000n, reserved: 0n };
+      const fake = fakeChannelChain(seller.channelsClient, {
+        buyerAddress: identity.wallet.address,
+        sellerAddress: sellerIdentity.wallet.address,
+        firstSignCap: 1_000_000n,
+      });
+      const { chain, close: chainClose } = fake;
+      const baseReserve = fake.reserve.getMockImplementation()!;
+      fake.reserve.mockImplementation(async (signer, buyerAddr, salt, maxAmount, deadline, sig) => {
+        if (maxAmount > ledger.available) throw new Error('execution reverted: InsufficientBalance');
+        const tx = await baseReserve(signer, buyerAddr, salt, maxAmount, deadline, sig);
+        ledger.available -= maxAmount;
+        ledger.reserved += maxAmount;
+        return tx;
+      });
+      const baseClose = fake.close.getMockImplementation()!;
+      fake.close.mockImplementation(async (signer, chId, finalAmount, metadata, sig) => {
+        const ch = chain.get(chId);
+        const tx = await baseClose(signer, chId, finalAmount, metadata, sig);
+        if (ch) {
+          ledger.reserved -= ch.deposit;
+          ledger.available += ch.deposit > finalAmount ? ch.deposit - finalAmount : 0n;
+        }
+        return tx;
+      });
+
+      const provider: Provider = {
+        name: 'openai',
+        services: ['example-image'],
+        pricing: { defaults: zeroTokens, services: { 'example-image': zeroTokens } },
+        serviceApiProtocols: { 'example-image': ['openai-images'] },
+        serviceUnitBillingModels: { 'example-image': { 'openai-images': updatedSellerModel } },
+        maxConcurrency: 4,
+        getCapacity: () => ({ current: 0, max: 4 }),
+        handleRequest: vi.fn(async (req: SerializedHttpRequest) => ({
+          requestId: req.requestId,
+          statusCode: 200,
+          headers: { 'content-type': 'application/json' },
+          body: imageBody(1),
+        })),
+      };
+
+      const { buyerSide, sellerSide } = connectionPair();
+      const sellerPayment = new PaymentMux(sellerSide);
+      const sellerVerification = new VerificationMux(sellerSide);
+      sellerPayment.onSpendingAuth((payload) => { void seller.handleSpendingAuth(identity.peerId, payload, sellerPayment); });
+      const sellerHandler = new SellerRequestHandler({
+        identity: sellerIdentity,
+        providers: [provider],
+        sellerPaymentManager: seller,
+        sessionTracker: null,
+        channelsClient: seller.channelsClient,
+        announcer: null,
+        emit: () => false,
+        resourceOwnershipStore: ownership,
+      });
+      const { mux: sellerProxy } = sellerHandler.handleConnection(sellerSide, identity.peerId, sellerPayment, sellerVerification);
+      wireFrames(sellerSide, { proxy: sellerProxy, payment: sellerPayment, verification: sellerVerification });
+
+      const depositsClient = {
+        getBuyerBalance: vi.fn(async () => ({ available: ledger.available, reserved: ledger.reserved, lastActivityAt: 0n })),
+      };
+      const negotiator = new BuyerPaymentNegotiator(
+        identity, manager, depositsClient as never, seller.channelsClient, store, {}, { emit: vi.fn() },
+      );
+      const buyerPayment = negotiator.getOrCreatePaymentMux(toPeerId(sellerPeerId), buyerSide);
+      const buyerProxy = new ProxyMux(buyerSide);
+      const buyerVerification = new VerificationMux(buyerSide);
+      wireFrames(buyerSide, { proxy: buyerProxy, payment: buyerPayment, verification: buyerVerification });
+      const buyerHandler = new BuyerRequestHandler({ requestTimeoutMs: 30_000 }, {
+        localPeerId: identity.peerId,
+        negotiator,
+        verificationStorage: null,
+        verificationSampler: null,
+        getConnection: async () => buyerSide,
+        getMux: () => buyerProxy,
+        getVerificationMux: () => buyerVerification,
+        registerPaymentMux: () => {},
+      });
+
+      const peerView: PeerInfo = {
+        peerId: toPeerId(sellerPeerId),
+        lastSeen: Date.now(),
+        providers: ['openai'],
+        providerPricing: { openai: { defaults: zeroTokens, services: { 'example-image': zeroTokens } } },
+        providerServiceApiProtocols: { openai: { services: { 'example-image': ['openai-images'] } } },
+        providerServiceUnitBillingModels: { openai: { services: { 'example-image': { 'openai-images': discoveredModel } } } },
+      };
+      const makeImageReq = (requestId: string): SerializedHttpRequest => ({
+        requestId,
+        method: 'POST',
+        path: '/v1/images/generations',
+        headers: { 'content-type': 'application/json', 'x-antseed-provider': 'openai' },
+        body: new TextEncoder().encode(JSON.stringify({
+          model: 'example-image',
+          prompt: 'An ant carrying a seed',
+          size: '1024x1024',
+          n: 1,
+        })),
+      });
+      const settleAsync = async (): Promise<void> => {
+        for (let i = 0; i < 6; i += 1) {
+          await negotiator.drainPendingNeedAuth();
+          await new Promise((r) => setTimeout(r, 15));
+        }
+      };
+
+      try {
+        const res1 = await buyerHandler.sendRequest(peerView, makeImageReq('d2a-nonlock-1'));
+        expect(res1.statusCode).toBe(200);
+        await settleAsync();
+        const ch1Id = manager.getActiveSession(sellerPeerId)!.sessionId;
+        expect(ledger.available).toBe(0n);
+
+        // Fail the first replacement authorizeSpending with a non-lock error (e.g. transient store/send failure)
+        // AFTER ch1 was ghosted.
+        suggestedReserve = '500000';
+        vi.spyOn(manager, 'authorizeSpending').mockRejectedValueOnce(new Error('transient store write failure'));
+        await expect(buyerHandler.sendRequest(peerView, makeImageReq('d2a-nonlock-2'))).rejects.toThrow('transient store write failure');
+        expect(manager.getActiveSession(sellerPeerId)).toBeNull();
+        expect(chainClose).not.toHaveBeenCalled();
+
+        // Retry: buyer has no active local session, but MUST still re-verify ch1 on-chain, credit its
+        // releasable reserve, and succeed instead of returning 402 insufficient_deposits!
+        const res3 = await buyerHandler.sendRequest(peerView, makeImageReq('d2a-nonlock-3'));
+        expect(res3.statusCode).toBe(200);
+        await settleAsync();
+        const ch2Id = manager.getActiveSession(sellerPeerId)!.sessionId;
+        expect(ch2Id).not.toBe(ch1Id);
+        expect(chainClose).toHaveBeenCalledTimes(1);
+        expect(chain.get(ch1Id)).toEqual({ deposit: 1_000_000n, settled: 100_002n, status: 2 });
+        expect(manager.getVerifiedCost(sellerPeerId)).toBe(100_002n);
+        expect(manager.getCumulativeAmount(sellerPeerId)).toBe(100_002n);
+      } finally {
+        negotiator.cleanup();
+        sellerStore.close();
+        ownership.close();
+      }
+    }, 30_000);
+
+    it('still returns insufficient_deposits when buyer balance is genuinely zero with no blocking reserve', async () => {
+      const sellerIdentity = identityFromPrivateKeyHex('26'.repeat(32));
+      sellerPeerId = sellerIdentity.peerId;
+      store.close();
+      const subDir = mkdtempSync(join(tempDir, 'p1-4c-'));
+      store = new ChannelStore(subDir);
+      manager = createManager({ maxPerRequestUsdc: WINDOW, maxReserveAmountUsdc: RESERVE, dataDir: subDir });
+
+      const depositsClient = {
+        getBuyerBalance: vi.fn(async () => ({ available: 0n, reserved: 0n, lastActivityAt: 0n })),
+      };
+      const negotiator = new BuyerPaymentNegotiator(
+        identity, manager, depositsClient as never, null, store, {}, { emit: vi.fn() },
+      );
+      const conn = { send: vi.fn(), hasRemoteCapability: vi.fn(() => false), state: 'open', on: vi.fn(), off: vi.fn() };
+      const http402 = {
+        requestId: 'p14c-r1',
+        statusCode: 402,
+        headers: { 'content-type': 'application/json' },
+        body: new TextEncoder().encode(JSON.stringify({
+          error: 'payment_required',
+          minBudgetPerRequest: '10000',
+          suggestedAmount: '500000',
+        })),
+      };
+      const req1: SerializedHttpRequest = {
+        requestId: 'p14c-r1',
+        method: 'POST',
+        path: '/v1/chat/completions',
+        headers: { 'content-type': 'application/json' },
+        body: new TextEncoder().encode(JSON.stringify({ model: 'example-model', messages: [] })),
+      };
+
+      const res = await negotiator.handle402(http402, { peerId: toPeerId(sellerPeerId) }, conn as never, req1);
+      expect(res.action).toBe('return');
+      if (res.action === 'return') {
+        expect(res.response.statusCode).toBe(402);
+        const body = JSON.parse(new TextDecoder().decode(res.response.body)) as { error: string; code: string };
+        expect(body.error).toBe('payment_required');
+        expect(body.code).toBe('insufficient_deposits');
+      }
+    });
+
+    it('clamps an inflated first-402 token quote to announced session defaults ($1/M announced vs $100/M quoted)', async () => {
+      const sellerIdentity = identityFromPrivateKeyHex('27'.repeat(32));
+      sellerPeerId = sellerIdentity.peerId;
+      store.close();
+      const subDir = mkdtempSync(join(tempDir, 'd1a-defaults-'));
+      store = new ChannelStore(subDir);
+      manager = createManager({ maxPerRequestUsdc: WINDOW, maxReserveAmountUsdc: 20_000_000n, dataDir: subDir });
+
+      const depositsClient = {
+        getBuyerBalance: vi.fn(async () => ({ available: 50_000_000n, reserved: 0n, lastActivityAt: 0n })),
+      };
+      const negotiator = new BuyerPaymentNegotiator(
+        identity, manager, depositsClient as never, null, store, {}, { emit: vi.fn() },
+      );
+      const { buyerSide, sellerSide } = connectionPair();
+      const sellerPayment = new PaymentMux(sellerSide);
+      wireFrames(sellerSide, { proxy: { handleFrame: async () => {} }, payment: sellerPayment, verification: new VerificationMux(sellerSide) });
+      sellerPayment.onSpendingAuth((payload: SpendingAuthPayload) => {
+        if (payload.reserveMaxAmount != null) sellerPayment.sendAuthAck({ channelId: payload.channelId });
+      });
+      const buyerPayment = negotiator.getOrCreatePaymentMux(toPeerId(sellerPeerId), buyerSide);
+      wireFrames(buyerSide, { proxy: { handleFrame: async () => {} }, payment: buyerPayment, verification: new VerificationMux(buyerSide) });
+
+      // Seller announces $1/M defaults ONLY (no per-service override), then quotes $100/M in the first 402.
+      const peerView: PeerInfo = {
+        peerId: toPeerId(sellerPeerId),
+        lastSeen: 1_000,
+        defaultInputUsdPerMillion: 1,
+        defaultOutputUsdPerMillion: 1,
+      };
+      const req: SerializedHttpRequest = {
+        requestId: 'd1a-defaults-r1',
+        method: 'POST',
+        path: '/v1/chat/completions',
+        headers: { 'content-type': 'application/json' },
+        body: new TextEncoder().encode(JSON.stringify({ messages: [{ role: 'user', content: 'hi' }] })),
+      };
+      const http402 = {
+        requestId: req.requestId,
+        statusCode: 402,
+        headers: { 'content-type': 'application/json' },
+        body: new TextEncoder().encode(JSON.stringify({
+          error: 'payment_required',
+          minBudgetPerRequest: '10000',
+          suggestedAmount: '20000000',
+          inputUsdPerMillion: 100,
+          outputUsdPerMillion: 100,
+        })),
+      };
+
+      const res = await negotiator.handle402(http402, peerView, buyerSide, req);
+      expect(res).toEqual({ action: 'retry' });
+      expect(manager.getSessionPricing(sellerPeerId, 'unlisted-model')).toEqual({
+        inputUsdPerMillion: 1,
+        outputUsdPerMillion: 1,
+      });
+
+      const activeId = manager.getActiveSession(sellerPeerId)!.sessionId;
+      // 100,000 input tokens at announced $1/M = $0.10 (100,000); seller bills $10.00 (10,000,000) at its $100/M quote.
+      manager.recordDeliveredResponse(sellerPeerId, req.requestId, {
+        costUsdc: 100_000n,
+        pricedParts: { tokenUsdc: 100_000n },
+        service: 'unlisted-model',
+        serviceApiProtocol: 'openai-chat-completions',
+        usage: { inputTokens: 100_000n, cachedInputTokens: 0n, outputTokens: 0n },
+      });
+      await manager.handleNeedAuth(sellerPeerId, {
+        channelId: activeId,
+        requestId: req.requestId,
+        lastRequestCost: '10000000',
+        inputTokens: '100000',
+        freshInputTokens: '100000',
+        cachedInputTokens: '0',
+        outputTokens: '0',
+        requiredCumulativeAmount: '10000000',
+        currentAcceptedCumulative: '0',
+        deposit: '20000000',
+      }, buyerPayment);
+      expect(manager.getVerifiedCost(sellerPeerId)).toBe(100_002n);
+      expect(manager.getCumulativeAmount(sellerPeerId)).toBe(100_002n);
+    });
+
+    it('rejects a 10x live 402 token quote on both the first 402 and channel replacement until discovery metadata refreshes', async () => {
+      const sellerIdentity = identityFromPrivateKeyHex('28'.repeat(32));
+      sellerPeerId = sellerIdentity.peerId;
+      store.close();
+      const subDir = mkdtempSync(join(tempDir, 'd1a-10x-'));
+      store = new ChannelStore(subDir);
+      manager = createManager({ maxPerRequestUsdc: WINDOW, maxReserveAmountUsdc: 5_000_000n, dataDir: subDir });
+
+      const announcedA: ServicePricing = { inputUsdPerMillion: 1, outputUsdPerMillion: 1 };
+      const inflated10x: ServicePricing = { inputUsdPerMillion: 10, outputUsdPerMillion: 10 };
+      const sellerStore = new ChannelStore(join(subDir, 'seller'));
+      const ownership = new ResourceOwnershipStore(join(subDir, 'metering.db'));
+      const seller = new SellerPaymentManager(sellerIdentity, {
+        rpcUrl: 'http://127.0.0.1:1',
+        chainId: 31337,
+        channelsContractAddress: '0x' + 'cc'.repeat(20),
+        dataDir: join(subDir, 'seller'),
+        minBudgetPerRequest: '10000',
+        suggestedReserveAmount: '1000000',
+      }, sellerStore);
+      fakeChannelChain(seller.channelsClient, {
+        buyerAddress: identity.wallet.address,
+        sellerAddress: sellerIdentity.wallet.address,
+        firstSignCap: 5_000_000n,
+      });
+      const provider: Provider = {
+        name: 'example-provider',
+        services: ['chat-a'],
+        pricing: { defaults: announcedA, services: { 'chat-a': inflated10x } },
+        serviceApiProtocols: { 'chat-a': ['openai-chat-completions'] },
+        maxConcurrency: 4,
+        getCapacity: () => ({ current: 0, max: 4 }),
+        handleRequest: vi.fn(async (req: SerializedHttpRequest) => ({
+          requestId: req.requestId,
+          statusCode: 200,
+          headers: { 'content-type': 'application/json' },
+          body: new TextEncoder().encode(JSON.stringify({
+            id: req.requestId,
+            object: 'chat.completion',
+            choices: [{ index: 0, message: { role: 'assistant', content: 'ok' }, finish_reason: 'stop' }],
+            usage: { prompt_tokens: 100_000, completion_tokens: 0, total_tokens: 100_000 },
+          })),
+        })),
+      };
+      const { buyerSide, sellerSide } = connectionPair();
+      const sellerPayment = new PaymentMux(sellerSide);
+      const sellerVerification = new VerificationMux(sellerSide);
+      sellerPayment.onSpendingAuth((payload) => { void seller.handleSpendingAuth(identity.peerId, payload, sellerPayment); });
+      const sellerHandler = new SellerRequestHandler({
+        identity: sellerIdentity,
+        providers: [provider],
+        sellerPaymentManager: seller,
+        sessionTracker: null,
+        channelsClient: seller.channelsClient,
+        announcer: null,
+        emit: () => false,
+        resourceOwnershipStore: ownership,
+      });
+      const { mux: sellerProxy } = sellerHandler.handleConnection(sellerSide, identity.peerId, sellerPayment, sellerVerification);
+      wireFrames(sellerSide, { proxy: sellerProxy, payment: sellerPayment, verification: sellerVerification });
+
+      const depositsClient = {
+        getBuyerBalance: vi.fn(async () => ({ available: 50_000_000n, reserved: 0n, lastActivityAt: 0n })),
+      };
+      const negotiator = new BuyerPaymentNegotiator(
+        identity, manager, depositsClient as never, seller.channelsClient, store, {}, { emit: vi.fn() },
+      );
+      const buyerPayment = negotiator.getOrCreatePaymentMux(toPeerId(sellerPeerId), buyerSide);
+      const buyerProxy = new ProxyMux(buyerSide);
+      const buyerVerification = new VerificationMux(buyerSide);
+      wireFrames(buyerSide, { proxy: buyerProxy, payment: buyerPayment, verification: buyerVerification });
+      const buyerHandler = new BuyerRequestHandler({ requestTimeoutMs: 60_000 }, {
+        localPeerId: identity.peerId,
+        negotiator,
+        verificationStorage: null,
+        verificationSampler: null,
+        getConnection: async () => buyerSide,
+        getMux: () => buyerProxy,
+        getVerificationMux: () => buyerVerification,
+        registerPaymentMux: () => {},
+      });
+
+      const makePeer = (timestamp: number, chatA: ServicePricing): PeerInfo => ({
+        peerId: toPeerId(sellerPeerId),
+        lastSeen: timestamp,
+        providers: ['example-provider'],
+        defaultInputUsdPerMillion: announcedA.inputUsdPerMillion,
+        defaultOutputUsdPerMillion: announcedA.outputUsdPerMillion,
+        providerPricing: { 'example-provider': { defaults: announcedA, services: { 'chat-a': chatA } } },
+        providerServiceApiProtocols: { 'example-provider': { services: { 'chat-a': ['openai-chat-completions'] } } },
+        metadata: {
+          peerId: toPeerId(sellerPeerId),
+          version: METADATA_VERSION,
+          providers: [{
+            provider: 'example-provider',
+            services: ['chat-a'],
+            defaultPricing: announcedA,
+            servicePricing: { 'chat-a': chatA },
+            serviceApiProtocols: { 'chat-a': ['openai-chat-completions'] },
+            maxConcurrency: 4,
+          }],
+          region: 'us',
+          timestamp,
+          signature: '00',
+        },
+      });
+      const makeChatReq = (requestId: string): SerializedHttpRequest => ({
+        requestId,
+        method: 'POST',
+        path: '/v1/chat/completions',
+        headers: { 'content-type': 'application/json', 'x-antseed-provider': 'example-provider' },
+        body: new TextEncoder().encode(JSON.stringify({ model: 'chat-a', messages: [{ role: 'user', content: 'hi' }] })),
+      });
+      const settleAsync = async (): Promise<void> => {
+        for (let i = 0; i < 6; i += 1) {
+          await negotiator.drainPendingNeedAuth();
+          await new Promise((r) => setTimeout(r, 15));
+        }
+      };
+
+      try {
+        const stalePeer = makePeer(1_000, announcedA);
+        // First 402 quotes $10/M (10x announced $1/M): MUST stay capped at $1/M + rounding (100,002), NOT 1,000,000!
+        const res1 = await buyerHandler.sendRequest(stalePeer, makeChatReq('d1a-10x-r1'));
+        expect(res1.statusCode).toBe(200);
+        await settleAsync();
+        const ch1Id = manager.getActiveSession(sellerPeerId)!.sessionId;
+        expect(manager.getLiveTokenQuote(sellerPeerId, 'example-provider', 'chat-a')).toBeNull();
+        expect(manager.getVerifiedCost(sellerPeerId)).toBe(100_002n);
+        expect(manager.getCumulativeAmount(sellerPeerId)).toBe(100_002n);
+
+        // Request 2 hits 402 and replaces channel with another 10x quote: MUST STILL stay capped at $1/M + rounding!
+        const res2 = await buyerHandler.sendRequest(stalePeer, makeChatReq('d1a-10x-r2'));
+        expect(res2.statusCode).toBe(200);
+        await settleAsync();
+        const ch2Id = manager.getActiveSession(sellerPeerId)!.sessionId;
+        expect(ch2Id).not.toBe(ch1Id);
+        expect(manager.getLiveTokenQuote(sellerPeerId, 'example-provider', 'chat-a')).toBeNull();
+        expect(manager.getVerifiedCost(sellerPeerId)).toBe(100_002n);
+        expect(manager.getCumulativeAmount(sellerPeerId)).toBe(100_002n);
+
+        // Once fresh discovery metadata announces the $10/M rate, the next request verifies at $10/M!
+        const freshPeer = makePeer(2_000, inflated10x);
+        const res3 = await buyerHandler.sendRequest(freshPeer, makeChatReq('d1a-10x-r3'));
+        expect(res3.statusCode).toBe(200);
+        await settleAsync();
+        expect(manager.getVerifiedCost(sellerPeerId)).toBe(1_000_000n);
+        expect(manager.getCumulativeAmount(sellerPeerId)).toBe(1_000_000n);
+      } finally {
+        negotiator.cleanup();
+        sellerStore.close();
+        ownership.close();
+      }
+    }, 30_000);
+
+    it('credits same-seller releasable reserve via real SellerPaymentManager._closeSupersededChannel when old reserve holds all available funds', async () => {
+      const sellerIdentity = identityFromPrivateKeyHex('29'.repeat(32));
+      sellerPeerId = sellerIdentity.peerId;
+      store.close();
+      const subDir = mkdtempSync(join(tempDir, 'd2a-real-seller-'));
+      store = new ChannelStore(subDir);
+      manager = createManager({ maxPerRequestUsdc: WINDOW, maxReserveAmountUsdc: 1_000_000n, dataDir: subDir });
+
+      const discoveredModel: UnitBillingModelV1 = {
+        version: 1,
+        components: [{ unit: 'output_images', priceUsd: 0.10, match: { size: '1024x1024' } }],
+      };
+      const updatedSellerModel: UnitBillingModelV1 = {
+        version: 1,
+        components: [{ unit: 'output_images', priceUsd: 0.11, match: { size: '1024x1024' } }],
+      };
+      const zeroTokens: ServicePricing = { inputUsdPerMillion: 0, outputUsdPerMillion: 0 };
+
+      const sellerStore = new ChannelStore(join(subDir, 'seller'));
+      const ownership = new ResourceOwnershipStore(join(subDir, 'metering.db'));
+      let suggestedReserve = '1000000';
+      const seller = new SellerPaymentManager(sellerIdentity, {
+        rpcUrl: 'http://127.0.0.1:1',
+        chainId: 31337,
+        channelsContractAddress: '0x' + 'cc'.repeat(20),
+        dataDir: join(subDir, 'seller'),
+        minBudgetPerRequest: '10000',
+        suggestedReserveAmount: '1000000',
+      }, sellerStore);
+      const origGetReqs = seller.getPaymentRequirements.bind(seller);
+      vi.spyOn(seller, 'getPaymentRequirements').mockImplementation((requestId, buyerId, pricing) => ({
+        ...origGetReqs(requestId, buyerId, pricing),
+        suggestedAmount: suggestedReserve,
+      }));
+
+      // Enforce REAL on-chain deposits accounting: reserve() reverts on InsufficientBalance unless
+      // _closeSupersededChannel closes the old channel and refunds (deposit - accepted) first!
+      const ledger = { available: 1_000_000n, reserved: 0n };
+      const fake = fakeChannelChain(seller.channelsClient, {
+        buyerAddress: identity.wallet.address,
+        sellerAddress: sellerIdentity.wallet.address,
+        firstSignCap: 1_000_000n,
+      });
+      const { chain, close: chainClose } = fake;
+      const baseReserve = fake.reserve.getMockImplementation()!;
+      fake.reserve.mockImplementation(async (signer, buyerAddr, salt, maxAmount, deadline, sig) => {
+        if (maxAmount > ledger.available) {
+          throw new Error('execution reverted: InsufficientBalance');
+        }
+        const tx = await baseReserve(signer, buyerAddr, salt, maxAmount, deadline, sig);
+        ledger.available -= maxAmount;
+        ledger.reserved += maxAmount;
+        return tx;
+      });
+      const baseClose = fake.close.getMockImplementation()!;
+      fake.close.mockImplementation(async (signer, chId, finalAmount, metadata, sig) => {
+        const ch = chain.get(chId);
+        const tx = await baseClose(signer, chId, finalAmount, metadata, sig);
+        if (ch) {
+          ledger.reserved -= ch.deposit;
+          ledger.available += ch.deposit > finalAmount ? ch.deposit - finalAmount : 0n;
+        }
+        return tx;
+      });
+
+      const provider: Provider = {
+        name: 'openai',
+        services: ['example-image'],
+        pricing: { defaults: zeroTokens, services: { 'example-image': zeroTokens } },
+        serviceApiProtocols: { 'example-image': ['openai-images'] },
+        serviceUnitBillingModels: { 'example-image': { 'openai-images': updatedSellerModel } },
+        maxConcurrency: 4,
+        getCapacity: () => ({ current: 0, max: 4 }),
+        handleRequest: vi.fn(async (req: SerializedHttpRequest) => ({
+          requestId: req.requestId,
+          statusCode: 200,
+          headers: { 'content-type': 'application/json' },
+          body: imageBody(1),
+        })),
+      };
+
+      const { buyerSide, sellerSide } = connectionPair();
+      const sellerPayment = new PaymentMux(sellerSide);
+      const sellerVerification = new VerificationMux(sellerSide);
+      sellerPayment.onSpendingAuth((payload) => { void seller.handleSpendingAuth(identity.peerId, payload, sellerPayment); });
+      sellerPayment.onCloseChannelRequest((payload) => {
+        void seller.handleCloseChannelRequest(identity.peerId, payload, sellerPayment)
+          .then((result) => sellerPayment.sendCloseChannelResult(result));
+      });
+      const sellerHandler = new SellerRequestHandler({
+        identity: sellerIdentity,
+        providers: [provider],
+        sellerPaymentManager: seller,
+        sessionTracker: null,
+        channelsClient: seller.channelsClient,
+        announcer: null,
+        emit: () => false,
+        resourceOwnershipStore: ownership,
+      });
+      const { mux: sellerProxy } = sellerHandler.handleConnection(sellerSide, identity.peerId, sellerPayment, sellerVerification);
+      wireFrames(sellerSide, { proxy: sellerProxy, payment: sellerPayment, verification: sellerVerification });
+
+      const depositsClient = {
+        getBuyerBalance: vi.fn(async () => ({ available: ledger.available, reserved: ledger.reserved, lastActivityAt: 0n })),
+      };
+      const negotiator = new BuyerPaymentNegotiator(
+        identity, manager, depositsClient as never, seller.channelsClient, store, {}, { emit: vi.fn() },
+      );
+      const buyerPayment = negotiator.getOrCreatePaymentMux(toPeerId(sellerPeerId), buyerSide);
+      const buyerProxy = new ProxyMux(buyerSide);
+      const buyerVerification = new VerificationMux(buyerSide);
+      wireFrames(buyerSide, { proxy: buyerProxy, payment: buyerPayment, verification: buyerVerification });
+      const buyerHandler = new BuyerRequestHandler({ requestTimeoutMs: 60_000 }, {
+        localPeerId: identity.peerId,
+        negotiator,
+        verificationStorage: null,
+        verificationSampler: null,
+        getConnection: async () => buyerSide,
+        getMux: () => buyerProxy,
+        getVerificationMux: () => buyerVerification,
+        registerPaymentMux: () => {},
+      });
+
+      const peerView: PeerInfo = {
+        peerId: toPeerId(sellerPeerId),
+        lastSeen: Date.now(),
+        providers: ['openai'],
+        providerPricing: { openai: { defaults: zeroTokens, services: { 'example-image': zeroTokens } } },
+        providerServiceApiProtocols: { openai: { services: { 'example-image': ['openai-images'] } } },
+        providerServiceUnitBillingModels: { openai: { services: { 'example-image': { 'openai-images': discoveredModel } } } },
+      };
+      const makeImageReq = (requestId: string): SerializedHttpRequest => ({
+        requestId,
+        method: 'POST',
+        path: '/v1/images/generations',
+        headers: { 'content-type': 'application/json', 'x-antseed-provider': 'openai' },
+        body: new TextEncoder().encode(JSON.stringify({
+          model: 'example-image',
+          prompt: 'An ant carrying a seed',
+          size: '1024x1024',
+          n: 1,
+        })),
+      });
+      const settleAsync = async (): Promise<void> => {
+        for (let i = 0; i < 6; i += 1) {
+          await negotiator.drainPendingNeedAuth();
+          await new Promise((r) => setTimeout(r, 15));
+        }
+      };
+
+      try {
+        // Request 1 locks ALL 1,000,000 deposits -> availableDeposits drops to 0n!
+        const res1 = await buyerHandler.sendRequest(peerView, makeImageReq('d2a-img-1'));
+        expect(res1.statusCode).toBe(200);
+        await settleAsync();
+        const ch1Id = manager.getActiveSession(sellerPeerId)!.sessionId;
+        expect(ledger.available).toBe(0n);
+        expect(ledger.reserved).toBe(1_000_000n);
+        expect(manager.getCumulativeAmount(sellerPeerId)).toBe(100_002n);
+
+        // Request 2 hits 402 with replacement reserve 500,000 (covered by 899,998 releasable from ch1):
+        // real SellerPaymentManager._closeSupersededChannel MUST close ch1 at 100,002 before locking ch2!
+        suggestedReserve = '500000';
+        const res2 = await buyerHandler.sendRequest(peerView, makeImageReq('d2a-img-2'));
+        expect(res2.statusCode).toBe(200);
+        await settleAsync();
+        const ch2Id = manager.getActiveSession(sellerPeerId)!.sessionId;
+        expect(ch2Id).not.toBe(ch1Id);
+        expect(chainClose).toHaveBeenCalledTimes(1);
+        expect(chain.get(ch1Id)).toEqual({ deposit: 1_000_000n, settled: 100_002n, status: 2 });
+        expect(chain.get(ch2Id)).toEqual({ deposit: 500_000n, settled: 0n, status: 1 });
+        expect(ledger.available).toBe(899_998n - 500_000n);
+        expect(manager.getVerifiedCost(sellerPeerId)).toBe(100_002n);
+        expect(manager.getCumulativeAmount(sellerPeerId)).toBe(100_002n);
+      } finally {
+        negotiator.cleanup();
+        sellerStore.close();
+        ownership.close();
+      }
+    }, 30_000);
+
+    it('trusts record.serviceApiProtocol in the unit-billed backstop when a service shares its name with chat and clears unit-billed services when metadata removes them', async () => {
+      const chatPricing: ServicePricing = { inputUsdPerMillion: 1, outputUsdPerMillion: 1 };
+      const dualMetadata: PeerMetadata = {
+        peerId: toPeerId(sellerPeerId),
+        version: METADATA_VERSION,
+        providers: [{
+          provider: 'openai',
+          services: ['dual-service'],
+          defaultPricing: chatPricing,
+          servicePricing: { 'dual-service': chatPricing },
+          serviceApiProtocols: { 'dual-service': ['openai-chat-completions', 'openai-images'] },
+          serviceUnitBillingModels: { 'dual-service': { 'openai-images': IMAGE_MODEL } },
+          maxConcurrency: 4,
+        }],
+        region: 'us',
+        timestamp: 1_000,
+        signature: '00',
+      };
+      store.close();
+      store = new ChannelStore(tempDir);
+      manager = createManager({ maxPerRequestUsdc: WINDOW, maxReserveAmountUsdc: RESERVE });
+      channelId = await manager.authorizeSpending(
+        sellerPeerId,
+        mux,
+        10_000n,
+        RESERVE,
+        chatPricing,
+        { defaults: chatPricing, services: { 'dual-service': chatPricing }, unitBilledServices: ['dual-service'] },
+        dualMetadata,
+      );
+      await manager.handleAuthAck(sellerPeerId, { channelId });
+      sent.length = 0;
+
+      // Chat request on 'dual-service' whose requestBilling expired (TTL), while delivered record carries
+      // serviceApiProtocol = 'openai-chat-completions': MUST NOT be refused by the unit-billed name backstop!
+      manager.trackRequestService('dual-chat-1', 'dual-service');
+      manager.recordDeliveredResponse(sellerPeerId, 'dual-chat-1', {
+        costUsdc: OWN_COST,
+        pricedParts: { tokenUsdc: OWN_COST },
+        service: 'dual-service',
+        serviceApiProtocol: 'openai-chat-completions',
+        usage: { inputTokens: 100_000n, cachedInputTokens: 0n, outputTokens: 0n },
+      });
+      await manager.handleNeedAuth(sellerPeerId, {
+        channelId,
+        requestId: 'dual-chat-1',
+        lastRequestCost: '100000',
+        inputTokens: '100000',
+        freshInputTokens: '100000',
+        cachedInputTokens: '0',
+        outputTokens: '0',
+        requiredCumulativeAmount: '100000',
+        currentAcceptedCumulative: '0',
+        deposit: RESERVE.toString(),
+      }, mux);
+      expect(sent).toHaveLength(1);
+      expect(signed()).toBe(100_000n);
+      expect(manager.getVerifiedCost(sellerPeerId)).toBe(100_000n);
+
+      // Syncing newer metadata with NO unit-billed services clears _sessionUnitBilledServices.
+      const chatOnlyMetadata: PeerMetadata = {
+        ...dualMetadata,
+        providers: [{
+          provider: 'openai',
+          services: ['dual-service'],
+          defaultPricing: chatPricing,
+          servicePricing: { 'dual-service': chatPricing },
+          serviceApiProtocols: { 'dual-service': ['openai-chat-completions'] },
+          maxConcurrency: 4,
+        }],
+        timestamp: 2_000,
+      };
+      manager.syncPeerMetadataPricing(
+        sellerPeerId,
+        { defaults: chatPricing, services: { 'dual-service': chatPricing } },
+        2_000,
+        chatOnlyMetadata,
+      );
+      sent.length = 0;
+      manager.trackRequestService('dual-chat-2', 'dual-service');
+      manager.recordDeliveredResponse(sellerPeerId, 'dual-chat-2', {
+        costUsdc: OWN_COST,
+        pricedParts: { tokenUsdc: OWN_COST },
+        service: 'dual-service',
+        usage: { inputTokens: 100_000n, cachedInputTokens: 0n, outputTokens: 0n },
+      });
+      await manager.handleNeedAuth(sellerPeerId, {
+        channelId,
+        requestId: 'dual-chat-2',
+        lastRequestCost: '100000',
+        inputTokens: '100000',
+        freshInputTokens: '100000',
+        cachedInputTokens: '0',
+        outputTokens: '0',
+        requiredCumulativeAmount: '200000',
+        currentAcceptedCumulative: '100000',
+        deposit: RESERVE.toString(),
+      }, mux);
+      expect(sent).toHaveLength(1);
+      expect(signed()).toBe(200_000n);
+    });
+
+    it('skips recordDeliveredResponse when response body carries overflowing token usage so a follow-on positive NeedAuth cannot draw on overdraft', async () => {
+      const negotiator = new BuyerPaymentNegotiator(
+        identity, manager, null, null, store, {}, { emit: vi.fn() },
+      );
+      const overflowBody = new TextEncoder().encode(JSON.stringify({
+        id: 'overflow-resp',
+        object: 'chat.completion',
+        choices: [{ index: 0, message: { role: 'assistant', content: 'ok' }, finish_reason: 'stop' }],
+        usage: { prompt_tokens: 1e308, completion_tokens: 0, total_tokens: 1e308 },
+      }));
+      negotiator.estimateCostFromResponse(
+        { peerId: toPeerId(sellerPeerId), defaultInputUsdPerMillion: 1, defaultOutputUsdPerMillion: 1 },
+        {
+          requestId: 'resp-overflow-1',
+          statusCode: 200,
+          headers: { 'content-type': 'application/json' },
+          body: overflowBody,
+        },
+        'example-model',
+        'resp-overflow-1',
+        undefined,
+        'openai-chat-completions',
+      );
+      manager.endPaidRequest(sellerPeerId, 'resp-overflow-1', true);
+
+      // Because estimateCostFromResponse skipped recordDeliveredResponse, a positive NeedAuth MUST be
+      // refused outright (0 signed, 0 verified) instead of drawing on the overdraft window!
+      await manager.handleNeedAuth(sellerPeerId, {
+        channelId,
+        requestId: 'resp-overflow-1',
+        lastRequestCost: '25000',
+        inputTokens: '25000',
+        freshInputTokens: '25000',
+        cachedInputTokens: '0',
+        outputTokens: '0',
+        requiredCumulativeAmount: '25000',
+        currentAcceptedCumulative: '0',
+        deposit: RESERVE.toString(),
+      }, mux);
+      expect(sent).toHaveLength(0);
+      expect(signed()).toBe(0n);
+      expect(manager.getVerifiedCost(sellerPeerId)).toBe(0n);
+    });
+
+    it('preserves downward-clamped session defaults across unchanged timestamp-less metadata syncs', async () => {
+      const announcedDefaults: ServicePricing = { inputUsdPerMillion: 2, outputUsdPerMillion: 2 };
+      const downwardDefaults: ServicePricing = { inputUsdPerMillion: 1, outputUsdPerMillion: 1 };
+      store.close();
+      store = new ChannelStore(tempDir);
+      manager = createManager({ maxPerRequestUsdc: WINDOW, maxReserveAmountUsdc: RESERVE });
+      channelId = await manager.authorizeSpending(
+        sellerPeerId,
+        mux,
+        10_000n,
+        RESERVE,
+        downwardDefaults,
+        { defaults: announcedDefaults, services: {} },
+      );
+      await manager.handleAuthAck(sellerPeerId, { channelId });
+      expect(manager.getSessionPricing(sellerPeerId)).toEqual(downwardDefaults);
+
+      // Re-syncing the exact same timestamp-less announced pricing map MUST NOT wipe the downward defaults.
+      manager.syncPeerMetadataPricing(
+        sellerPeerId,
+        { defaults: announcedDefaults, services: {} },
+        null,
+      );
+      expect(manager.getSessionPricing(sellerPeerId)).toEqual(downwardDefaults);
+
+      // Changing the announced pricing map updates session defaults to the new announced pricing.
+      const updatedDefaults: ServicePricing = { inputUsdPerMillion: 3, outputUsdPerMillion: 3 };
+      manager.syncPeerMetadataPricing(
+        sellerPeerId,
+        { defaults: updatedDefaults, services: {} },
+        null,
+      );
+      expect(manager.getSessionPricing(sellerPeerId)).toEqual(updatedDefaults);
+    });
+
+    it('caps signPerRequestAuth at zero on invalid or overflowing token counts in both token-only and hybrid paths', async () => {
+      const overflowingTokens = BigInt(Number.MAX_SAFE_INTEGER) + 1n;
+
+      // 1. Token-only path (ID-less): overflowing reportedInputTokens MUST cap claim at 0n (no verified/signed advance).
+      const tokenResult = await manager.signPerRequestAuth(sellerPeerId, {
+        inputBytes: new Uint8Array(0),
+        outputBytes: new Uint8Array(0),
+        reportedInputTokens: overflowingTokens,
+        reportedOutputTokens: 0n,
+        sellerClaimedCost: 150_000n,
+        service: 'example-model',
+      });
+      expect(BigInt(tokenResult.payload.cumulativeAmount)).toBe(0n);
+      expect(manager.getVerifiedCost(sellerPeerId)).toBe(0n);
+      expect(manager.getCumulativeAmount(sellerPeerId)).toBe(0n);
+
+      // 2. Hybrid path: overflowing reportedInputTokens on a unit-billed request MUST also cap at 0n.
+      const imageReq: SerializedHttpRequest = {
+        requestId: 'spr-hybrid-overflow',
+        method: 'POST',
+        path: '/v1/images/generations',
+        headers: { 'content-type': 'application/json' },
+        body: new TextEncoder().encode(JSON.stringify({ model: 'example-image', size: '1024x1024', n: 1 })),
+      };
+      const captured = captureUnitBillingContext({
+        sellerPeerId,
+        provider: 'openai',
+        service: 'example-image',
+        serviceApiProtocol: 'openai-images',
+        request: imageReq,
+      });
+      manager.trackRequestBilling('spr-hybrid-overflow', {
+        context: captured.context,
+        requestFacts: captured.requestFacts,
+        unitModel: IMAGE_MODEL,
+        tokenPricing: PRICING,
+      });
+      const hybridResult = await manager.signPerRequestAuth(sellerPeerId, {
+        requestId: 'spr-hybrid-overflow',
+        inputBytes: new Uint8Array(0),
+        outputBytes: new Uint8Array(0),
+        reportedInputTokens: overflowingTokens,
+        reportedOutputTokens: 0n,
+        unitUsage: { units: { output_images: 1 } },
+        sellerClaimedCost: 150_000n,
+        service: 'example-image',
+      });
+      expect(BigInt(hybridResult.payload.cumulativeAmount)).toBe(0n);
+      expect(manager.getVerifiedCost(sellerPeerId)).toBe(0n);
+      expect(manager.getCumulativeAmount(sellerPeerId)).toBe(0n);
     });
   });
 
@@ -1770,831 +4040,6 @@ describe('BuyerPaymentManager: claimed cost against the buyer\'s own cost', () =
       expect(sent).toHaveLength(0);
       expect(manager.getVerifiedCost(sellerPeerId)).toBe(0n);
       expect(signed()).toBe(0n);
-    });
-  });
-
-  describe('deferred per-service attribution after capped signing', () => {
-    const storedServiceMap = (id: string): Map<string, { amount: bigint; requests: bigint; inputTokens: bigint }> =>
-      new Map(store.getServiceTotals(id).map((row) => [
-        row.serviceId,
-        {
-          amount: BigInt(row.cumulativeAmount),
-          requests: BigInt(row.cumulativeRequestCount),
-          inputTokens: BigInt(row.cumulativeInputTokens),
-        },
-      ]));
-
-    const assertServicesWithinSigned = (id: string, metadataHex: string, expectedSigned: bigint): void => {
-      const storedSum = store.getServiceTotals(id).reduce((sum, row) => sum + BigInt(row.cumulativeAmount), 0n);
-      expect(storedSum).toBeLessThanOrEqual(expectedSigned);
-      const metadataSum = decodeSpendingAuthMetadata(metadataHex).services
-        .reduce((sum, row) => sum + row.cumulativeAmount, 0n);
-      expect(metadataSum).toBeLessThanOrEqual(expectedSigned);
-      expect(storedSum).toBe(metadataSum);
-    };
-
-    const lastNonReserveSpendingAuth = (): SpendingAuthPayload => {
-      const auth = [...sent].reverse().find((item) => item.reserveMaxAmount === undefined);
-      expect(auth).toBeDefined();
-      return auth!;
-    };
-
-    const sellerPrompt = (required: bigint, accepted: bigint = signed()): Promise<void> =>
-      manager.handleNeedAuth(sellerPeerId, {
-        channelId,
-        requiredCumulativeAmount: required.toString(),
-        currentAcceptedCumulative: accepted.toString(),
-        deposit: reserve.toString(),
-      }, mux);
-
-    const openTightChannel = async (overrides: Partial<BuyerPaymentConfig>, initialAvailable = 0n): Promise<{
-      setAvailable: (amount: bigint) => void;
-      topUpTo: (newReserve: bigint) => Promise<void>;
-    }> => {
-      await newManager(overrides);
-      let available = initialAvailable;
-      vi.spyOn(manager, 'getBalance').mockImplementation(async () => ({ available, reserved: reserve }));
-      manager.setChannelDepositReader(async () => reserve);
-      return {
-        setAvailable: (amount: bigint) => { available = amount; },
-        topUpTo: async (newReserve: bigint) => {
-          available = newReserve;
-          reserve = newReserve;
-          await manager.reconcileReserveAmount(sellerPeerId, newReserve);
-        },
-      };
-    };
-
-    it('retains and drains deferred service attribution for a single response counted at a reserve-limited catch-up', async () => {
-      const chain = await openTightChannel({ maxPerRequestUsdc: 50_000n, maxReserveAmountUsdc: 60_000n });
-      // Exhaust the 50,000 overdraft window with a seller prompt so catch-up must reopen the response.
-      await sellerPrompt(50_000n, 0n);
-      expect(signed()).toBe(50_000n);
-      expect(manager.getVerifiedCost(sellerPeerId)).toBe(0n);
-      sent.length = 0;
-
-      // Single 80,000 response on model-a; reserve ceiling caps catch-up signing at 60,000.
-      manager.trackRequestService('r1', 'model-a');
-      deliver('r1', 80_000n, 'model-a');
-      await manager.extendCurrentSpendingAuth(sellerPeerId, 10_000n, mux, 80_000n);
-      expect(signed()).toBe(60_000n);
-      expect(manager.getVerifiedCost(sellerPeerId)).toBe(80_000n);
-
-      const modelAId = getServiceMetadataId('model-a');
-      const cappedAuth = lastNonReserveSpendingAuth();
-      expect(storedServiceMap(channelId).get(modelAId)).toEqual({
-        amount: 60_000n,
-        requests: 1n,
-        inputTokens: 80_000n,
-      });
-      assertServicesWithinSigned(channelId, cappedAuth.metadata, 60_000n);
-
-      // Reserve top-up lands; completing the same 80,000 target drains the remaining 20,000 without double-counting.
-      await chain.topUpTo(120_000n);
-      sent.length = 0;
-      await manager.extendCurrentSpendingAuth(sellerPeerId, 10_000n, mux, 80_000n);
-      expect(signed()).toBe(80_000n);
-      expect(manager.getVerifiedCost(sellerPeerId)).toBe(80_000n);
-
-      const completedAuth = lastNonReserveSpendingAuth();
-      expect(storedServiceMap(channelId).get(modelAId)).toEqual({
-        amount: 80_000n,
-        requests: 1n,
-        inputTokens: 80_000n,
-      });
-      expect(decodeSpendingAuthMetadata(completedAuth.metadata).services).toEqual([
-        expect.objectContaining({
-          serviceId: modelAId,
-          cumulativeAmount: 80_000n,
-          cumulativeRequestCount: 1n,
-          cumulativeInputTokens: 80_000n,
-        }),
-      ]);
-      assertServicesWithinSigned(channelId, completedAuth.metadata, 80_000n);
-    });
-
-    it('retains deferred attribution across a 100k + 2x40k reserve-limited catch-up and drains it after a buyer restart', async () => {
-      await openTightChannel({ maxPerRequestUsdc: 50_000n, maxReserveAmountUsdc: 160_000n });
-      // 100,000 verified and attributed to model-0, then 50,000 headroom prompt fills the overdraft window (signed=150,000).
-      manager.trackRequestService('r0', 'model-0');
-      deliver('r0', 100_000n, 'model-0');
-      await sellerClaims('r0', 100_000n, 100_000n);
-      await sellerPrompt(150_000n, 100_000n);
-      expect(manager.getVerifiedCost(sellerPeerId)).toBe(100_000n);
-      expect(signed()).toBe(150_000n);
-      sent.length = 0;
-
-      // Two 40,000 responses pending; catch-up target 180,000 is reserve-capped at 160,000 (room = 60,000).
-      manager.trackRequestService('r1', 'model-a');
-      deliver('r1', 40_000n, 'model-a');
-      manager.trackRequestService('r2', 'model-b');
-      deliver('r2', 40_000n, 'model-b');
-      await manager.extendCurrentSpendingAuth(sellerPeerId, 10_000n, mux, 180_000n);
-      expect(signed()).toBe(160_000n);
-      expect(manager.getVerifiedCost(sellerPeerId)).toBe(180_000n);
-
-      const id0 = getServiceMetadataId('model-0');
-      const idA = getServiceMetadataId('model-a');
-      const idB = getServiceMetadataId('model-b');
-      expect(storedServiceMap(channelId).get(id0)).toEqual({ amount: 100_000n, requests: 1n, inputTokens: 100_000n });
-      expect(storedServiceMap(channelId).get(idA)).toEqual({ amount: 40_000n, requests: 1n, inputTokens: 40_000n });
-      expect(storedServiceMap(channelId).get(idB)).toEqual({ amount: 20_000n, requests: 1n, inputTokens: 40_000n });
-      assertServicesWithinSigned(channelId, lastNonReserveSpendingAuth().metadata, 160_000n);
-
-      // Simulate a buyer restart before the top-up settles and verify both the deferred 20,000
-      // and the verified-cost checkpoint (180,000) survive on disk and drain cleanly after top-up.
-      store.close();
-      store = new ChannelStore(tempDir);
-      reserve = 320_000n;
-      manager = createManager({ maxPerRequestUsdc: 50_000n, maxReserveAmountUsdc: 160_000n });
-      vi.spyOn(manager, 'getBalance').mockImplementation(async () => ({ available: 1_000_000n, reserved: reserve }));
-      manager.setChannelDepositReader(async () => reserve);
-      await manager.reconcileReserveAmount(sellerPeerId, reserve);
-      sent.length = 0;
-
-      await manager.extendCurrentSpendingAuth(sellerPeerId, 10_000n, mux, 180_000n);
-      expect(signed()).toBe(180_000n);
-      expect(manager.getVerifiedCost(sellerPeerId)).toBe(180_000n);
-
-      const restartedAuth = lastNonReserveSpendingAuth();
-      expect(storedServiceMap(channelId).get(id0)).toEqual({ amount: 100_000n, requests: 1n, inputTokens: 100_000n });
-      expect(storedServiceMap(channelId).get(idA)).toEqual({ amount: 40_000n, requests: 1n, inputTokens: 40_000n });
-      expect(storedServiceMap(channelId).get(idB)).toEqual({ amount: 40_000n, requests: 1n, inputTokens: 40_000n });
-      assertServicesWithinSigned(channelId, restartedAuth.metadata, 180_000n);
-      expect(store.getChannel(channelId)?.deferredServiceAttribution ?? null).toBeNull();
-    });
-
-    it('drains multi-service deferred attribution in FIFO order while keeping sum(services) <= signed cumulative at every step', async () => {
-      const chain = await openTightChannel({ maxPerRequestUsdc: 50_000n, maxReserveAmountUsdc: 70_000n });
-      await sellerPrompt(50_000n, 0n);
-      sent.length = 0;
-
-      manager.trackRequestService('r1', 'model-a');
-      deliver('r1', 40_000n, 'model-a');
-      manager.trackRequestService('r2', 'model-b');
-      deliver('r2', 50_000n, 'model-b');
-      manager.trackRequestService('r3', 'model-c');
-      deliver('r3', 30_000n, 'model-c');
-
-      // Step 1: catch-up to 120,000 capped at ceiling 70,000 -> model-a gets 40k, model-b gets 30k (20k deferred), model-c gets 0 (30k deferred).
-      await manager.extendCurrentSpendingAuth(sellerPeerId, 10_000n, mux, 120_000n);
-      expect(signed()).toBe(70_000n);
-      expect(manager.getVerifiedCost(sellerPeerId)).toBe(120_000n);
-
-      const idA = getServiceMetadataId('model-a');
-      const idB = getServiceMetadataId('model-b');
-      const idC = getServiceMetadataId('model-c');
-      expect(storedServiceMap(channelId).get(idA)).toEqual({ amount: 40_000n, requests: 1n, inputTokens: 40_000n });
-      expect(storedServiceMap(channelId).get(idB)).toEqual({ amount: 30_000n, requests: 1n, inputTokens: 50_000n });
-      expect(storedServiceMap(channelId).get(idC)).toEqual({ amount: 0n, requests: 1n, inputTokens: 30_000n });
-      assertServicesWithinSigned(channelId, lastNonReserveSpendingAuth().metadata, 70_000n);
-
-      // Step 2: partial reserve growth to 100,000 (+30,000 room) drains model-b's 20,000 first, then 10,000 of model-c.
-      await chain.topUpTo(100_000n);
-      chain.setAvailable(0n);
-      sent.length = 0;
-      await manager.extendCurrentSpendingAuth(sellerPeerId, 10_000n, mux, 100_000n);
-      expect(signed()).toBe(100_000n);
-      expect(storedServiceMap(channelId).get(idA)).toEqual({ amount: 40_000n, requests: 1n, inputTokens: 40_000n });
-      expect(storedServiceMap(channelId).get(idB)).toEqual({ amount: 50_000n, requests: 1n, inputTokens: 50_000n });
-      expect(storedServiceMap(channelId).get(idC)).toEqual({ amount: 10_000n, requests: 1n, inputTokens: 30_000n });
-      assertServicesWithinSigned(channelId, lastNonReserveSpendingAuth().metadata, 100_000n);
-
-      // Step 3: full reserve growth to 200,000 (+20,000 room) drains the remaining 20,000 of model-c.
-      await chain.topUpTo(200_000n);
-      sent.length = 0;
-      await manager.extendCurrentSpendingAuth(sellerPeerId, 10_000n, mux, 120_000n);
-      expect(signed()).toBe(120_000n);
-      expect(manager.getVerifiedCost(sellerPeerId)).toBe(120_000n);
-      expect(storedServiceMap(channelId).get(idA)).toEqual({ amount: 40_000n, requests: 1n, inputTokens: 40_000n });
-      expect(storedServiceMap(channelId).get(idB)).toEqual({ amount: 50_000n, requests: 1n, inputTokens: 50_000n });
-      expect(storedServiceMap(channelId).get(idC)).toEqual({ amount: 30_000n, requests: 1n, inputTokens: 30_000n });
-      assertServicesWithinSigned(channelId, lastNonReserveSpendingAuth().metadata, 120_000n);
-    });
-
-    it('does not mutate or drop deferred attribution when commitAuthorization fails, and retries cleanly', async () => {
-      const chain = await openTightChannel({ maxPerRequestUsdc: 50_000n, maxReserveAmountUsdc: 60_000n });
-      await sellerPrompt(50_000n, 0n);
-      sent.length = 0;
-
-      manager.trackRequestService('r1', 'model-a');
-      deliver('r1', 80_000n, 'model-a');
-
-      // Failure during the initial capped signing leaves ledger, verifiedCost, metadata, and deferred untouched.
-      const commitSpy = vi.spyOn(store, 'commitAuthorization');
-      commitSpy.mockImplementationOnce(() => {
-        throw new Error('simulated initial commit failure');
-      });
-      await expect(manager.extendCurrentSpendingAuth(sellerPeerId, 10_000n, mux, 80_000n)).rejects.toThrow('simulated initial commit failure');
-      expect(signed()).toBe(50_000n);
-      expect(manager.getVerifiedCost(sellerPeerId)).toBe(0n);
-      expect(store.getServiceTotals(channelId)).toEqual([]);
-      expect(store.getChannel(channelId)?.deferredServiceAttribution ?? null).toBeNull();
-
-      // Retry succeeds: 60,000 signed and 20,000 deferred.
-      await manager.extendCurrentSpendingAuth(sellerPeerId, 10_000n, mux, 80_000n);
-      expect(signed()).toBe(60_000n);
-      expect(manager.getVerifiedCost(sellerPeerId)).toBe(80_000n);
-      const queuedAfterCap = store.getChannel(channelId)?.deferredServiceAttribution ?? null;
-      expect(queuedAfterCap).not.toBeNull();
-
-      await chain.topUpTo(120_000n);
-      sent.length = 0;
-
-      // Failure during the top-up drain signing must NOT drop or mutate the queued 20,000.
-      commitSpy.mockImplementationOnce(() => {
-        throw new Error('simulated drain commit failure');
-      });
-      await expect(manager.extendCurrentSpendingAuth(sellerPeerId, 10_000n, mux, 80_000n)).rejects.toThrow('simulated drain commit failure');
-      const modelAId = getServiceMetadataId('model-a');
-      expect(signed()).toBe(60_000n);
-      expect(storedServiceMap(channelId).get(modelAId)).toEqual({ amount: 60_000n, requests: 1n, inputTokens: 80_000n });
-      expect(store.getChannel(channelId)?.deferredServiceAttribution ?? null).toBe(queuedAfterCap);
-
-      // Retrying drains the full 20,000 exactly once and leaves no phantom deferred entry behind.
-      await manager.extendCurrentSpendingAuth(sellerPeerId, 10_000n, mux, 80_000n);
-      expect(signed()).toBe(80_000n);
-      expect(manager.getVerifiedCost(sellerPeerId)).toBe(80_000n);
-      expect(storedServiceMap(channelId).get(modelAId)).toEqual({ amount: 80_000n, requests: 1n, inputTokens: 80_000n });
-      assertServicesWithinSigned(channelId, lastNonReserveSpendingAuth().metadata, 80_000n);
-      expect(store.getChannel(channelId)?.deferredServiceAttribution ?? null).toBeNull();
-    });
-
-    it('retains deferred attribution on a reserve-capped NeedAuth without double-counting on post-response signing', async () => {
-      const chain = await openTightChannel({ maxPerRequestUsdc: 50_000n, maxReserveAmountUsdc: 60_000n });
-      manager.trackRequestService('r1', 'model-a');
-      deliver('r1', 50_000n, 'model-a');
-      await sellerClaims('r1', 50_000n, 50_000n);
-      expect(signed()).toBe(50_000n);
-
-      manager.trackRequestService('r2', 'model-b');
-      deliver('r2', 15_000n, 'model-b');
-      sent.length = 0;
-      await sellerClaims('r2', 15_000n, 15_000n);
-      expect(signed()).toBe(60_000n);
-      expect(manager.getVerifiedCost(sellerPeerId)).toBe(65_000n);
-      const idB = getServiceMetadataId('model-b');
-      expect(storedServiceMap(channelId).get(idB)).toEqual({ amount: 10_000n, requests: 1n, inputTokens: 15_000n });
-      assertServicesWithinSigned(channelId, lastNonReserveSpendingAuth().metadata, 60_000n);
-
-      await chain.topUpTo(120_000n);
-      sent.length = 0;
-      await sellerPrompt(65_000n, 60_000n);
-      expect(signed()).toBe(65_000n);
-      expect(storedServiceMap(channelId).get(idB)).toEqual({ amount: 15_000n, requests: 1n, inputTokens: 15_000n });
-      assertServicesWithinSigned(channelId, lastNonReserveSpendingAuth().metadata, 65_000n);
-      expect(store.getChannel(channelId)?.deferredServiceAttribution ?? null).toBeNull();
-
-      // Post-response signing for r2 afterward does not double-count amount or usage.
-      const { payload: closeR2 } = await manager.signPerRequestAuth(sellerPeerId, {
-        requestId: 'r2',
-        inputBytes: new Uint8Array(),
-        outputBytes: new Uint8Array(),
-        reportedInputTokens: 15_000n,
-        reportedOutputTokens: 0n,
-        service: 'model-b',
-      });
-      expect(storedServiceMap(channelId).get(idB)).toEqual({ amount: 15_000n, requests: 1n, inputTokens: 15_000n });
-      assertServicesWithinSigned(channelId, closeR2.metadata, 65_000n);
-    });
-
-    it('does not defer unverified overclaim excess behind drained entries on a reserve-capped NeedAuth', async () => {
-      const chain = await openTightChannel({ maxPerRequestUsdc: 50_000n, maxReserveAmountUsdc: 60_000n });
-      manager.trackRequestService('r1', 'model-a');
-      deliver('r1', 50_000n, 'model-a');
-      await sellerClaims('r1', 50_000n, 50_000n);
-
-      // Reserve-capped honest NeedAuth queues 5,000 for model-b.
-      manager.trackRequestService('r2', 'model-b');
-      deliver('r2', 15_000n, 'model-b');
-      await sellerClaims('r2', 15_000n, 15_000n);
-      expect(signed()).toBe(60_000n);
-      expect(manager.getVerifiedCost(sellerPeerId)).toBe(65_000n);
-
-      // Raise ceiling to 90,000. A record-capped overclaiming NeedAuth on model-c (buyer cost 10,000, seller reports
-      // 30,000 tokens and claims 30,000, requiring 95,000) signs +30,000 to 90,000: model-b drains 5,000, model-c
-      // takes the remaining 25,000, and the unverified 5,000 overclaim must NOT be queued.
-      await chain.topUpTo(90_000n);
-      chain.setAvailable(0n);
-      manager.trackRequestService('r3', 'model-c');
-      deliver('r3', 10_000n, 'model-c');
-      sent.length = 0;
-      await manager.handleNeedAuth(sellerPeerId, {
-        channelId,
-        requestId: 'r3',
-        lastRequestCost: '30000',
-        inputTokens: '30000',
-        freshInputTokens: '30000',
-        cachedInputTokens: '0',
-        outputTokens: '0',
-        requiredCumulativeAmount: '95000',
-        currentAcceptedCumulative: '60000',
-        deposit: '90000',
-      }, mux);
-
-      const idB = getServiceMetadataId('model-b');
-      const idC = getServiceMetadataId('model-c');
-      expect(signed()).toBe(90_000n);
-      expect(storedServiceMap(channelId).get(idB)).toEqual({ amount: 15_000n, requests: 1n, inputTokens: 15_000n });
-      expect(storedServiceMap(channelId).get(idC)).toEqual({ amount: 25_000n, requests: 1n, inputTokens: 30_000n });
-      assertServicesWithinSigned(channelId, lastNonReserveSpendingAuth().metadata, 90_000n);
-      expect(store.getChannel(channelId)?.deferredServiceAttribution ?? null).toBeNull();
-    });
-
-    it('retains deferred attribution on a ceiling-full NeedAuth across prompt, post-response signing, and buyer restart', async () => {
-      const chain = await openTightChannel({ maxPerRequestUsdc: 50_000n, maxReserveAmountUsdc: 60_000n });
-      manager.trackRequestService('f1', 'model-a');
-      deliver('f1', 60_000n, 'model-a');
-      await sellerClaims('f1', 60_000n, 60_000n);
-      expect(signed()).toBe(60_000n);
-
-      manager.trackRequestService('f2', 'model-c');
-      deliver('f2', 25_000n, 'model-c');
-      await sellerClaims('f2', 25_000n, 25_000n);
-      expect(signed()).toBe(60_000n);
-      expect(manager.getVerifiedCost(sellerPeerId)).toBe(85_000n);
-      expect(store.getChannel(channelId)?.deferredServiceAttribution ?? null).not.toBeNull();
-
-      await chain.topUpTo(120_000n);
-      sent.length = 0;
-      await sellerPrompt(85_000n, 60_000n);
-      expect(signed()).toBe(85_000n);
-      const idC = getServiceMetadataId('model-c');
-      expect(storedServiceMap(channelId).get(idC)?.amount).toBe(25_000n);
-      assertServicesWithinSigned(channelId, lastNonReserveSpendingAuth().metadata, 85_000n);
-
-      // Subsequent signPerRequestAuth for f2 attributes its tokens/request once with 0 extra amount.
-      const { payload: closeF2 } = await manager.signPerRequestAuth(sellerPeerId, {
-        requestId: 'f2',
-        inputBytes: new Uint8Array(),
-        outputBytes: new Uint8Array(),
-        reportedInputTokens: 25_000n,
-        reportedOutputTokens: 0n,
-        service: 'model-c',
-      });
-      expect(storedServiceMap(channelId).get(idC)).toEqual({ amount: 25_000n, requests: 1n, inputTokens: 25_000n });
-      assertServicesWithinSigned(channelId, closeF2.metadata, 85_000n);
-
-      // Restart persistence after a ceiling-full NeedAuth (no signing occurred before restart).
-      await openTightChannel({ maxPerRequestUsdc: 50_000n, maxReserveAmountUsdc: 60_000n });
-      manager.trackRequestService('fr1', 'model-a');
-      deliver('fr1', 60_000n, 'model-a');
-      await sellerClaims('fr1', 60_000n, 60_000n);
-      manager.trackRequestService('fr2', 'model-restart');
-      deliver('fr2', 25_000n, 'model-restart');
-      await sellerClaims('fr2', 25_000n, 25_000n);
-      expect(signed()).toBe(60_000n);
-      expect(store.getChannel(channelId)?.deferredServiceAttribution ?? null).not.toBeNull();
-
-      store.close();
-      store = new ChannelStore(tempDir);
-      reserve = 120_000n;
-      manager = createManager({ maxPerRequestUsdc: 50_000n, maxReserveAmountUsdc: 60_000n });
-      vi.spyOn(manager, 'getBalance').mockImplementation(async () => ({ available: 1_000_000n, reserved: reserve }));
-      manager.setChannelDepositReader(async () => reserve);
-      await manager.reconcileReserveAmount(sellerPeerId, reserve);
-      sent.length = 0;
-
-      await sellerPrompt(85_000n, 60_000n);
-      expect(signed()).toBe(85_000n);
-      expect(storedServiceMap(channelId).get(getServiceMetadataId('model-restart'))?.amount).toBe(25_000n);
-      assertServicesWithinSigned(channelId, lastNonReserveSpendingAuth().metadata, 85_000n);
-      expect(store.getChannel(channelId)?.deferredServiceAttribution ?? null).toBeNull();
-    });
-
-    it('retains deferred attribution on a reserve-capped signPerRequestAuth and drains it after top-up', async () => {
-      const chain = await openTightChannel({ maxPerRequestUsdc: 50_000n, maxReserveAmountUsdc: 60_000n });
-      manager.trackRequestService('p1', 'model-a');
-      deliver('p1', 50_000n, 'model-a');
-      await sellerClaims('p1', 50_000n, 50_000n);
-      manager.trackRequestService('p2', 'model-d');
-      deliver('p2', 25_000n, 'model-d');
-      const { payload: cappedPost } = await manager.signPerRequestAuth(sellerPeerId, {
-        requestId: 'p2',
-        inputBytes: new Uint8Array(),
-        outputBytes: new Uint8Array(),
-        reportedInputTokens: 25_000n,
-        reportedOutputTokens: 0n,
-        service: 'model-d',
-      });
-      expect(BigInt(cappedPost.cumulativeAmount)).toBe(60_000n);
-      const idD = getServiceMetadataId('model-d');
-      expect(storedServiceMap(channelId).get(idD)).toEqual({ amount: 10_000n, requests: 1n, inputTokens: 25_000n });
-      assertServicesWithinSigned(channelId, cappedPost.metadata, 60_000n);
-
-      await chain.topUpTo(120_000n);
-      sent.length = 0;
-      await sellerPrompt(75_000n, 60_000n);
-      expect(signed()).toBe(75_000n);
-      expect(storedServiceMap(channelId).get(idD)).toEqual({ amount: 25_000n, requests: 1n, inputTokens: 25_000n });
-      assertServicesWithinSigned(channelId, lastNonReserveSpendingAuth().metadata, 75_000n);
-      expect(store.getChannel(channelId)?.deferredServiceAttribution ?? null).toBeNull();
-    });
-
-    it('drains deferred attribution on uncapped close from unattributed headroom, leaves capped close untouched, and rolls back on commit failure', async () => {
-      await openTightChannel({ maxPerRequestUsdc: 50_000n, maxReserveAmountUsdc: 60_000n });
-      // Pre-sign 60,000 up to the reserve ceiling: 30,000 attributed to model-a, 30,000 unattributed headroom.
-      manager.trackRequestService('c1', 'model-a');
-      deliver('c1', 30_000n, 'model-a');
-      await manager.handleNeedAuth(sellerPeerId, {
-        channelId,
-        requestId: 'c1',
-        lastRequestCost: '30000',
-        inputTokens: '30000',
-        freshInputTokens: '30000',
-        cachedInputTokens: '0',
-        outputTokens: '0',
-        requiredCumulativeAmount: '60000',
-        currentAcceptedCumulative: '0',
-        deposit: '60000',
-      }, mux);
-      expect(signed()).toBe(60_000n);
-
-      // Ceiling-full NeedAuth queues 20,000 for model-b without signing.
-      manager.trackRequestService('c2', 'model-b');
-      deliver('c2', 20_000n, 'model-b');
-      await sellerClaims('c2', 20_000n, 20_000n);
-      const queuedBeforeClose = store.getChannel(channelId)?.deferredServiceAttribution ?? null;
-      expect(queuedBeforeClose).not.toBeNull();
-      const idA = getServiceMetadataId('model-a');
-      const idB = getServiceMetadataId('model-b');
-
-      // 1. Capped close (maxCumulative < signedCumulative) must leave queue, metadata, and persisted row untouched.
-      const cappedClose = await manager.buildCloseChannelRequest(sellerPeerId, { maxCumulative: 50_000n });
-      expect(cappedClose.cumulativeAmount).toBe('50000');
-      expect(storedServiceMap(channelId).get(idA)?.amount).toBe(30_000n);
-      expect(storedServiceMap(channelId).get(idB)).toBeUndefined();
-      expect(store.getChannel(channelId)?.deferredServiceAttribution ?? null).toBe(queuedBeforeClose);
-
-      // 2. Failed commit on uncapped close leaves queue and service totals intact.
-      const commitSpy = vi.spyOn(store, 'commitAuthorization');
-      commitSpy.mockImplementationOnce(() => {
-        throw new Error('simulated close commit failure');
-      });
-      await expect(manager.buildCloseChannelRequest(sellerPeerId)).rejects.toThrow('simulated close commit failure');
-      expect(storedServiceMap(channelId).get(idB)).toBeUndefined();
-      expect(store.getChannel(channelId)?.deferredServiceAttribution ?? null).toBe(queuedBeforeClose);
-
-      // 3. Uncapped close drains the queued 20,000 into the 30,000 unattributed headroom and clears the persisted blob.
-      const uncappedClose = await manager.buildCloseChannelRequest(sellerPeerId);
-      expect(uncappedClose.cumulativeAmount).toBe('60000');
-      expect(storedServiceMap(channelId).get(idA)?.amount).toBe(30_000n);
-      expect(storedServiceMap(channelId).get(idB)?.amount).toBe(20_000n);
-      assertServicesWithinSigned(channelId, uncappedClose.metadata!, 60_000n);
-      expect(store.getChannel(channelId)?.deferredServiceAttribution ?? null).toBeNull();
-    });
-
-    it('leaves no deferred attribution entries when disableMetadataV2Services is true while keeping the verified-cost checkpoint until paid', async () => {
-      const chain = await openTightChannel({
-        maxPerRequestUsdc: 50_000n,
-        maxReserveAmountUsdc: 60_000n,
-        disableMetadataV2Services: true,
-      });
-      await sellerPrompt(50_000n, 0n);
-      manager.trackRequestService('r1', 'model-a');
-      deliver('r1', 80_000n, 'model-a');
-      await manager.extendCurrentSpendingAuth(sellerPeerId, 10_000n, mux, 80_000n);
-      expect(signed()).toBe(60_000n);
-      expect(store.getServiceTotals(channelId)).toEqual([]);
-      const checkpoint = JSON.parse(store.getChannel(channelId)!.deferredServiceAttribution!) as {
-        cumulative: string;
-        verifiedCost?: string;
-        entries: unknown[];
-      };
-      expect(checkpoint).toEqual({ cumulative: '60000', verifiedCost: '80000', entries: [] });
-
-      await chain.topUpTo(120_000n);
-      await manager.extendCurrentSpendingAuth(sellerPeerId, 10_000n, mux, 80_000n);
-      expect(signed()).toBe(80_000n);
-      expect(store.getServiceTotals(channelId)).toEqual([]);
-      expect(store.getChannel(channelId)?.deferredServiceAttribution ?? null).toBeNull();
-    });
-
-    it('clears deferred attribution on retireSession/cleanupSession on the same manager and ignores stale blobs on adoptPersistedAuthorization', async () => {
-      const chain = await openTightChannel({ maxPerRequestUsdc: 50_000n, maxReserveAmountUsdc: 60_000n });
-      manager.trackRequestService('p1', 'model-leaked');
-      deliver('p1', 80_000n, 'model-leaked');
-      await manager.signPerRequestAuth(sellerPeerId, {
-        requestId: 'p1',
-        inputBytes: new Uint8Array(),
-        outputBytes: new Uint8Array(),
-        reportedInputTokens: 80_000n,
-        reportedOutputTokens: 0n,
-        service: 'model-leaked',
-      });
-      expect(signed()).toBe(60_000n);
-      expect(store.getChannel(channelId)?.deferredServiceAttribution ?? null).not.toBeNull();
-      const leakedId = getServiceMetadataId('model-leaked');
-      expect(storedServiceMap(channelId).get(leakedId)?.amount).toBe(60_000n);
-
-      // While in-memory deferred state is non-empty, adoptPersistedAuthorization resets it via _dropRequestRecords
-      // and ignores a persisted blob whose cumulative does not match the adopted row's authMax (including its verifiedCost).
-      const adopted = store.getChannel(channelId)!;
-      const staleBlob = JSON.stringify({ cumulative: '10000', verifiedCost: '999999', entries: [['model-stale', '20000']] });
-      manager.adoptPersistedAuthorization({ ...adopted, deferredServiceAttribution: staleBlob });
-      expect(manager.getVerifiedCost(sellerPeerId)).toBe(60_000n);
-      await chain.topUpTo(120_000n);
-      await sellerPrompt(80_000n, 60_000n);
-      expect(signed()).toBe(80_000n);
-      expect(storedServiceMap(channelId).get(leakedId)?.amount).toBe(60_000n);
-      expect(storedServiceMap(channelId).get(getServiceMetadataId('model-stale'))).toBeUndefined();
-
-      // Backward compatibility: a persisted blob without verifiedCost still restores its deferred entries cleanly.
-      const legacyBlob = JSON.stringify({ cumulative: '80000', entries: [['model-legacy', '10000']] });
-      manager.adoptPersistedAuthorization({ ...store.getChannel(channelId)!, deferredServiceAttribution: legacyBlob });
-      expect(manager.getVerifiedCost(sellerPeerId)).toBe(80_000n);
-      await sellerPrompt(90_000n, 80_000n);
-      expect(signed()).toBe(90_000n);
-      expect(storedServiceMap(channelId).get(getServiceMetadataId('model-legacy'))?.amount).toBe(10_000n);
-
-      // Re-queue deferred attribution, retire on the SAME manager (calls cleanupSession), and open a fresh channel
-      // on that same manager: neither the old session nor the fresh channel may inherit queued entries.
-      await openTightChannel({ maxPerRequestUsdc: 50_000n, maxReserveAmountUsdc: 60_000n });
-      manager.trackRequestService('p2', 'model-leaked');
-      deliver('p2', 80_000n, 'model-leaked');
-      await manager.signPerRequestAuth(sellerPeerId, {
-        requestId: 'p2',
-        inputBytes: new Uint8Array(),
-        outputBytes: new Uint8Array(),
-        reportedInputTokens: 80_000n,
-        reportedOutputTokens: 0n,
-        service: 'model-leaked',
-      });
-      expect(signed()).toBe(60_000n);
-      manager.retireSession(sellerPeerId, CHANNEL_STATUS.SETTLED, 60_000n);
-      reserve = 120_000n;
-      const freshChannelId = await manager.authorizeSpending(sellerPeerId, mux, 10_000n, reserve, PRICING);
-      expect(freshChannelId).not.toBe(channelId);
-      channelId = freshChannelId;
-      await manager.handleAuthAck(sellerPeerId, { channelId });
-      sent.length = 0;
-
-      await sellerPrompt(30_000n, 0n);
-      expect(signed()).toBe(30_000n);
-      expect(store.getServiceTotals(channelId)).toEqual([]);
-    });
-
-    it('merges adjacent same-service deferred entries while preserving strict FIFO on partial drain of 32+ alternating services and folding tail overflow into OTHER_SERVICES_METADATA_ID', async () => {
-      let chain = await openTightChannel({ maxPerRequestUsdc: 50_000n, maxReserveAmountUsdc: 60_000n });
-      manager.trackRequestService('fill', 'model-fill');
-      deliver('fill', 60_000n, 'model-fill');
-      await sellerClaims('fill', 60_000n, 60_000n);
-      expect(signed()).toBe(60_000n);
-
-      // Adjacent same-service entries (A, A -> A) merge in place without consuming extra FIFO slots.
-      for (const reqId of ['adj-1', 'adj-2']) {
-        manager.trackRequestService(reqId, 'model-adj');
-        deliver(reqId, 500n, 'model-adj');
-        await sellerClaims(reqId, 500n, 500n);
-      }
-      const afterAdj = JSON.parse(store.getChannel(channelId)!.deferredServiceAttribution!) as { entries: Array<[string | null, string]> };
-      expect(afterAdj.entries).toEqual([['model-adj', '1000']]);
-
-      // Start fresh to verify 40 alternating A, B, A, B, ... entries of 1,000 each.
-      chain = await openTightChannel({ maxPerRequestUsdc: 50_000n, maxReserveAmountUsdc: 60_000n });
-      manager.trackRequestService('fill-2', 'model-fill');
-      deliver('fill-2', 60_000n, 'model-fill');
-      await sellerClaims('fill-2', 60_000n, 60_000n);
-      expect(signed()).toBe(60_000n);
-
-      for (let i = 0; i < 40; i += 1) {
-        const svc = i % 2 === 0 ? 'model-alt-a' : 'model-alt-b';
-        const reqId = `fifo-alt-${i}`;
-        manager.trackRequestService(reqId, svc);
-        deliver(reqId, 1_000n, svc);
-        await sellerClaims(reqId, 1_000n, 1_000n);
-      }
-
-      const raw = store.getChannel(channelId)?.deferredServiceAttribution;
-      expect(raw).toBeTypeOf('string');
-      const parsed = JSON.parse(raw!) as { entries: Array<[string | null, string]> };
-      expect(parsed.entries).toHaveLength(MAX_METADATA_SERVICES);
-      expect(parsed.entries[0]).toEqual(['model-alt-a', '1000']);
-      expect(parsed.entries[1]).toEqual(['model-alt-b', '1000']);
-      expect(parsed.entries[MAX_METADATA_SERVICES - 1]).toEqual([null, '9000']);
-
-      // Partial drain of 2,000 must attribute 1,000 to A and 1,000 to B (strict FIFO), never 2,000 to A and 0 to B.
-      await chain.topUpTo(200_000n);
-      sent.length = 0;
-      await sellerPrompt(62_000n, 60_000n);
-      expect(signed()).toBe(62_000n);
-      expect(storedServiceMap(channelId).get(getServiceMetadataId('model-alt-a'))?.amount).toBe(1_000n);
-      expect(storedServiceMap(channelId).get(getServiceMetadataId('model-alt-b'))?.amount).toBe(1_000n);
-      expect(storedServiceMap(channelId).get(OTHER_SERVICES_METADATA_ID)).toBeUndefined();
-      assertServicesWithinSigned(channelId, lastNonReserveSpendingAuth().metadata, 62_000n);
-
-      // Full drain: 31-entry FIFO prefix gives 16,000 to A and 15,000 to B; remaining 9,000 lands in OTHER_SERVICES_METADATA_ID.
-      sent.length = 0;
-      await sellerPrompt(100_000n, 62_000n);
-      expect(signed()).toBe(100_000n);
-      expect(storedServiceMap(channelId).get(getServiceMetadataId('model-alt-a'))?.amount).toBe(16_000n);
-      expect(storedServiceMap(channelId).get(getServiceMetadataId('model-alt-b'))?.amount).toBe(15_000n);
-      expect(storedServiceMap(channelId).get(OTHER_SERVICES_METADATA_ID)?.amount).toBe(9_000n);
-      assertServicesWithinSigned(channelId, lastNonReserveSpendingAuth().metadata, 100_000n);
-      expect(store.getChannel(channelId)?.deferredServiceAttribution ?? null).toBeNull();
-    });
-
-    it('folds overflow beyond MAX_METADATA_SERVICES - 1 distinct clipped services into OTHER_SERVICES_METADATA_ID instead of a named service, across restart', async () => {
-      await openTightChannel({ maxPerRequestUsdc: 50_000n, maxReserveAmountUsdc: 60_000n });
-      // Fill the ceiling with model-fill so model-fill is already an explicit service in metadata.services.
-      manager.trackRequestService('fill', 'model-fill');
-      deliver('fill', 60_000n, 'model-fill');
-      await sellerClaims('fill', 60_000n, 60_000n);
-      expect(signed()).toBe(60_000n);
-
-      // Clip 34 distinct services at the stuck ceiling:
-      // - 31 distinct services (svc-01..svc-31) at 1,000 each
-      // - model-fill (32nd distinct queued service, already explicit in metadata.services) at 2,000
-      // - svc-overflow-1 (33rd) at 5,000 and svc-overflow-2 (34th) at 7,000
-      const namedLimit = MAX_METADATA_SERVICES - 1;
-      for (let i = 1; i <= namedLimit; i += 1) {
-        const svc = `svc-${String(i).padStart(2, '0')}`;
-        const reqId = `clip-${i}`;
-        manager.trackRequestService(reqId, svc);
-        deliver(reqId, 1_000n, svc);
-        await sellerClaims(reqId, 1_000n, 1_000n);
-      }
-      for (const [reqId, svc, cost] of [
-        ['clip-32', 'model-fill', 2_000n],
-        ['clip-33', 'svc-overflow-1', 5_000n],
-        ['clip-34', 'svc-overflow-2', 7_000n],
-      ] as const) {
-        manager.trackRequestService(reqId, svc);
-        deliver(reqId, cost, svc);
-        await sellerClaims(reqId, cost, cost);
-      }
-      expect(signed()).toBe(60_000n);
-
-      const rawBeforeRestart = store.getChannel(channelId)?.deferredServiceAttribution;
-      expect(rawBeforeRestart).toBeTypeOf('string');
-      const parsedBeforeRestart = JSON.parse(rawBeforeRestart!) as { entries: Array<[string | null, string]> };
-      expect(parsedBeforeRestart.entries.length).toBeLessThanOrEqual(MAX_METADATA_SERVICES);
-
-      // Restart buyer so the persisted overflow entry round-trips through encode/decode.
-      store.close();
-      store = new ChannelStore(tempDir);
-      reserve = 200_000n;
-      manager = createManager({ maxPerRequestUsdc: 50_000n, maxReserveAmountUsdc: 60_000n });
-      vi.spyOn(manager, 'getBalance').mockImplementation(async () => ({ available: 1_000_000n, reserved: reserve }));
-      manager.setChannelDepositReader(async () => reserve);
-      await manager.reconcileReserveAmount(sellerPeerId, reserve);
-      sent.length = 0;
-
-      // Step 1: +40,000 room drains svc-01..svc-31 (31,000) and 9,000 of the 14,000 overflow, leaving 5,000.
-      await sellerPrompt(100_000n, 60_000n);
-      expect(signed()).toBe(100_000n);
-      const modelFillId = getServiceMetadataId('model-fill');
-      expect(
-        storedServiceMap(channelId).get(modelFillId)?.amount,
-        '32nd deferred service must not receive overflow spend',
-      ).toBe(60_000n);
-      expect(storedServiceMap(channelId).get(OTHER_SERVICES_METADATA_ID)?.amount).toBe(10_000n);
-      const rawPartial = store.getChannel(channelId)?.deferredServiceAttribution;
-      expect(rawPartial).toBeTypeOf('string');
-      expect((JSON.parse(rawPartial!) as { entries: Array<[string | null, string]> }).entries).toEqual([[null, '5000']]);
-      assertServicesWithinSigned(channelId, lastNonReserveSpendingAuth().metadata, 100_000n);
-
-      // Step 2: +5,000 room finishes draining the dedicated overflow entry into OTHER_SERVICES_METADATA_ID.
-      sent.length = 0;
-      await sellerPrompt(105_000n, 100_000n);
-      expect(signed()).toBe(105_000n);
-      expect(storedServiceMap(channelId).get(modelFillId)?.amount).toBe(60_000n);
-      for (let i = 1; i <= namedLimit - 1; i += 1) {
-        const svcId = getServiceMetadataId(`svc-${String(i).padStart(2, '0')}`);
-        expect(storedServiceMap(channelId).get(svcId)?.amount).toBe(1_000n);
-      }
-      expect(storedServiceMap(channelId).get(getServiceMetadataId(`svc-${namedLimit}`))).toBeUndefined();
-      expect(storedServiceMap(channelId).get(getServiceMetadataId('svc-overflow-1'))).toBeUndefined();
-      expect(storedServiceMap(channelId).get(getServiceMetadataId('svc-overflow-2'))).toBeUndefined();
-      expect(storedServiceMap(channelId).get(OTHER_SERVICES_METADATA_ID)?.amount).toBe(15_000n);
-      expect(parsedBeforeRestart.entries).toHaveLength(MAX_METADATA_SERVICES);
-      expect(parsedBeforeRestart.entries[MAX_METADATA_SERVICES - 1]).toEqual([null, '14000']);
-      expect(decodeSpendingAuthMetadata(lastNonReserveSpendingAuth().metadata).services).toHaveLength(MAX_METADATA_SERVICES);
-      assertServicesWithinSigned(channelId, lastNonReserveSpendingAuth().metadata, 105_000n);
-      expect(store.getChannel(channelId)?.deferredServiceAttribution ?? null).toBeNull();
-
-      // Fresh channel with zero pre-existing services: 1st..31st (including a real service literally named 'null')
-      // each keep only their own spend while services 32..34 land in OTHER_SERVICES_METADATA_ID across restart.
-      await openTightChannel({ maxPerRequestUsdc: 60_000n, maxReserveAmountUsdc: 60_000n });
-      await sellerPrompt(60_000n, 0n);
-      expect(signed()).toBe(60_000n);
-      for (let i = 1; i <= namedLimit; i += 1) {
-        const svc = i === 1 ? 'null' : `fresh-${String(i).padStart(2, '0')}`;
-        const reqId = `fresh-${i}`;
-        manager.trackRequestService(reqId, svc);
-        deliver(reqId, 1_000n, svc);
-        await sellerClaims(reqId, 1_000n, 1_000n);
-      }
-      for (const [reqId, svc, cost] of [
-        ['fresh-32', 'fresh-32', 2_000n],
-        ['fresh-33', 'fresh-33', 5_000n],
-        ['fresh-34', 'fresh-34', 7_000n],
-      ] as const) {
-        manager.trackRequestService(reqId, svc);
-        deliver(reqId, cost, svc);
-        await sellerClaims(reqId, cost, cost);
-      }
-
-      store.close();
-      store = new ChannelStore(tempDir);
-      reserve = 60_000n;
-      manager = createManager({ maxPerRequestUsdc: 60_000n, maxReserveAmountUsdc: 60_000n });
-      vi.spyOn(manager, 'getBalance').mockImplementation(async () => ({ available: 1_000_000n, reserved: reserve }));
-      manager.setChannelDepositReader(async () => reserve);
-      await manager.reconcileReserveAmount(sellerPeerId, reserve);
-
-      const closeReq = await manager.buildCloseChannelRequest(sellerPeerId);
-      expect(closeReq.cumulativeAmount).toBe('60000');
-      expect(storedServiceMap(channelId).get(getServiceMetadataId('null'))?.amount).toBe(1_000n);
-      for (let i = 2; i <= namedLimit; i += 1) {
-        const svcId = getServiceMetadataId(`fresh-${String(i).padStart(2, '0')}`);
-        expect(storedServiceMap(channelId).get(svcId)?.amount).toBe(1_000n);
-      }
-      for (const overflowSvc of ['fresh-32', 'fresh-33', 'fresh-34']) {
-        expect(storedServiceMap(channelId).get(getServiceMetadataId(overflowSvc))).toBeUndefined();
-      }
-      expect(storedServiceMap(channelId).get(OTHER_SERVICES_METADATA_ID)?.amount).toBe(14_000n);
-      expect(decodeSpendingAuthMetadata(closeReq.metadata!).services).toHaveLength(MAX_METADATA_SERVICES);
-      assertServicesWithinSigned(channelId, closeReq.metadata!, 60_000n);
-      expect(store.getChannel(channelId)?.deferredServiceAttribution ?? null).toBeNull();
-    });
-
-    it('restores verifiedCost with deferred spend across restart when maxPerRequestUsdc is 0n', async () => {
-      await openTightChannel({ maxPerRequestUsdc: 0n, maxReserveAmountUsdc: 60_000n });
-      manager.trackRequestService('z1', 'model-a');
-      deliver('z1', 60_000n, 'model-a');
-      await sellerClaims('z1', 60_000n, 60_000n);
-      expect(signed()).toBe(60_000n);
-      expect(manager.getVerifiedCost(sellerPeerId)).toBe(60_000n);
-
-      manager.trackRequestService('z2', 'model-c');
-      deliver('z2', 25_000n, 'model-c');
-      await sellerClaims('z2', 25_000n, 25_000n);
-      expect(signed()).toBe(60_000n);
-      expect(manager.getVerifiedCost(sellerPeerId)).toBe(85_000n);
-      expect(store.getChannel(channelId)?.deferredServiceAttribution ?? null).not.toBeNull();
-
-      // Restart with zero overdraft window (maxPerRequestUsdc: 0n).
-      store.close();
-      store = new ChannelStore(tempDir);
-      reserve = 120_000n;
-      manager = createManager({ maxPerRequestUsdc: 0n, maxReserveAmountUsdc: 60_000n });
-      vi.spyOn(manager, 'getBalance').mockImplementation(async () => ({ available: 1_000_000n, reserved: reserve }));
-      manager.setChannelDepositReader(async () => reserve);
-      await manager.reconcileReserveAmount(sellerPeerId, reserve);
-      sent.length = 0;
-
-      expect(manager.getVerifiedCost(sellerPeerId)).toBe(85_000n);
-      await sellerPrompt(85_000n, 60_000n);
-      expect(signed()).toBe(85_000n);
-      expect(storedServiceMap(channelId).get(getServiceMetadataId('model-c'))?.amount).toBe(25_000n);
-      assertServicesWithinSigned(channelId, lastNonReserveSpendingAuth().metadata, 85_000n);
-      expect(store.getChannel(channelId)?.deferredServiceAttribution ?? null).toBeNull();
-    });
-
-    it('restores verifiedCost across restart when disableMetadataV2Services is true and maxPerRequestUsdc is 0n', async () => {
-      await openTightChannel({
-        maxPerRequestUsdc: 0n,
-        maxReserveAmountUsdc: 60_000n,
-        disableMetadataV2Services: true,
-      });
-      manager.trackRequestService('d1', 'model-a');
-      deliver('d1', 60_000n, 'model-a');
-      await sellerClaims('d1', 60_000n, 60_000n);
-      expect(signed()).toBe(60_000n);
-      expect(manager.getVerifiedCost(sellerPeerId)).toBe(60_000n);
-
-      manager.trackRequestService('d2', 'model-b');
-      deliver('d2', 25_000n, 'model-b');
-      await sellerClaims('d2', 25_000n, 25_000n);
-      expect(signed()).toBe(60_000n);
-      expect(manager.getVerifiedCost(sellerPeerId)).toBe(85_000n);
-      expect(store.getServiceTotals(channelId)).toEqual([]);
-      expect(JSON.parse(store.getChannel(channelId)!.deferredServiceAttribution!)).toEqual({
-        cumulative: '60000',
-        verifiedCost: '85000',
-        entries: [],
-      });
-
-      // Restart with disableMetadataV2Services: true and zero overdraft window.
-      store.close();
-      store = new ChannelStore(tempDir);
-      reserve = 120_000n;
-      manager = createManager({
-        maxPerRequestUsdc: 0n,
-        maxReserveAmountUsdc: 60_000n,
-        disableMetadataV2Services: true,
-      });
-      vi.spyOn(manager, 'getBalance').mockImplementation(async () => ({ available: 1_000_000n, reserved: reserve }));
-      manager.setChannelDepositReader(async () => reserve);
-      await manager.reconcileReserveAmount(sellerPeerId, reserve);
-      sent.length = 0;
-
-      expect(manager.getVerifiedCost(sellerPeerId)).toBe(85_000n);
-      await sellerPrompt(85_000n, 60_000n);
-      expect(signed()).toBe(85_000n);
-      expect(store.getServiceTotals(channelId)).toEqual([]);
-      expect(store.getChannel(channelId)?.deferredServiceAttribution ?? null).toBeNull();
     });
   });
 });

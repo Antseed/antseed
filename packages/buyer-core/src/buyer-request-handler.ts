@@ -15,7 +15,7 @@ import type { BuyerConnection } from './interfaces.js';
 import type { ProxyMux } from './proxy-mux.js';
 import { PaymentMux } from './payment-mux.js';
 import { ConnectionState } from '@antseed/protocol/connection-state';
-import type { BuyerPaymentNegotiator, SelectedBillingRoute } from './buyer-payment-negotiator.js';
+import { extractRequestedProvider, type BuyerPaymentNegotiator, type SelectedBillingRoute } from './buyer-payment-negotiator.js';
 import { debugLog, debugWarn } from './debug.js';
 import type { VerificationMux } from './verification-mux.js';
 import type { ResponseAuthSink } from './interfaces.js';
@@ -207,6 +207,9 @@ export class BuyerRequestHandler {
     if (peerAnnouncesWorkerE2E(peer)) this._deps.negotiator?.bpm?.markWorkerSeller(peer.peerId);
     if (negotiator) {
       this._deps.registerPaymentMux(peer.peerId, negotiator.getOrCreatePaymentMux(peer.peerId, conn));
+      // Sync peer metadata before capturing billing so fresh discovery metadata
+      // supersedes any stale live 402 token quote.
+      negotiator.syncPeerMetadata(peer);
       // A retry reuses the request ID: an earlier covered attempt must not refuse this one's charge.
       negotiator.bpm?.releaseRequestCoverage(peer.peerId, req.requestId);
     }
@@ -289,6 +292,11 @@ export class BuyerRequestHandler {
     const isFreeService = videoRoute?.action === 'retrieve' || isFreeByPrice;
     // A free video costs nothing: say so, so a caller does not hold its whole budget for it.
     if (videoRoute?.action === 'create' && isFreeService) videoPriceUsdc = 0n;
+    const captureBillingContext = (targetReq: SerializedHttpRequest): void => {
+      if (!negotiator || !requestedService || isFreeService) return;
+      const price = negotiator.trackRequestBillingContext(targetReq, requestedService, billingRoute, options?.maxVideoCostUsdc);
+      if (videoRoute?.action === 'create') videoPriceUsdc = price;
+    };
     if (negotiator && requestedService) {
       if (isFreeService) {
         negotiator.trackFreeUsageRequestService(req.requestId, requestedService);
@@ -310,8 +318,7 @@ export class BuyerRequestHandler {
             `Cannot send paid ${requestProtocol} request for service "${requestedService}" without service unit billing metadata`,
           );
         }
-        const price = negotiator.trackRequestBillingContext(req, requestedService, billingRoute, options?.maxVideoCostUsdc);
-        if (videoRoute?.action === 'create') videoPriceUsdc = price;
+        captureBillingContext(req);
       }
     } else if (requestedService && isFreeService && this._deps.freeUsageManager) {
       this._deps.freeUsageManager.trackRequestService(req.requestId, requestedService);
@@ -755,6 +762,12 @@ export class BuyerRequestHandler {
           throw error;
         }
         const session: SealedWorkerRequest | null = sealed;
+        // A parallel request retiring the channel clears every pending billing
+        // entry for this seller; re-track before sending so NeedAuth validation
+        // always has this request's billing context on the live channel.
+        if (negotiator && requestedService && !isFreeService && bpm && !bpm.getRequestBilling(plainReq.requestId)) {
+          captureBillingContext(plainReq);
+        }
         // Whether this attempt, the latest, reaches the wire.
         attemptSent = false;
         try {
@@ -816,7 +829,7 @@ export class BuyerRequestHandler {
           // for it is the next frame, travels on another mux, and is judged
           // against this. A 402 the buyer retries leaves nothing to charge.
           if (negotiator && !isFreeService && !startsPaymentNegotiation(answer)) {
-            this._estimatePaidCost(negotiator, peer, plainReq, answer, requestedService);
+            this._estimatePaidCost(negotiator, peer, plainReq, answer, requestedService, requestProtocol ?? undefined);
           }
         } finally {
           // Only after it is priced: a NeedAuth waiting on the verification must find what is owed for it.
@@ -873,10 +886,14 @@ export class BuyerRequestHandler {
           options.onPaymentWait();
           if (options.signal?.aborted) throw new Error(`Request ${req.requestId} aborted`);
         }
-        const result = await negotiator.handle402(paymentResponse, peer, conn, req, mux.activeRequestCount() + 1);
+        const result = await negotiator.handle402(paymentResponse, peer, conn, plainReq, mux.activeRequestCount() + 1);
         if (result.action === 'return') {
           return adaptPeerResponse(result.response);
         }
+        // Recapture fresh billing context on the replacement channel (from the
+        // current pricing snapshot, including any active downward live 402 token
+        // quote) without carrying over any observed/delivered usage from the old attempt.
+        captureBillingContext(plainReq);
         startTime = Date.now();
         const retriedResponse = await executeCountedRequest();
         const previous = catchUpState(paymentResponse);
@@ -947,6 +964,7 @@ export class BuyerRequestHandler {
     request: SerializedHttpRequest,
     response: SerializedHttpResponse,
     service: string | undefined,
+    serviceApiProtocol?: string,
   ): void {
     const { requestId } = request;
     if (isCoveredByFreeAllowance(response)) {
@@ -954,7 +972,7 @@ export class BuyerRequestHandler {
       negotiator.bpm.markRequestCovered(peer.peerId, requestId);
       return;
     }
-    negotiator.estimateCostFromResponse(peer, response, service, requestId, request.body);
+    negotiator.estimateCostFromResponse(peer, response, service, requestId, request.body, serviceApiProtocol);
   }
 
   private _prepareDirectFreeUsageOpen(peer: BuyerPeerView, conn: BuyerConnection, freeTierDelegations: string | null): void {
@@ -1190,15 +1208,6 @@ function isZeroTokenPricing(pricing: SelectedBillingRoute["tokenPricing"]): bool
     && pricing.outputUsdPerMillion === 0
     && (pricing.cachedInputUsdPerMillion == null || pricing.cachedInputUsdPerMillion === 0),
   );
-}
-
-function extractRequestedProvider(request: SerializedHttpRequest): string | null {
-  const providers = Object.entries(request.headers)
-    .filter(([header]) => header.toLowerCase() === "x-antseed-provider")
-    .map(([, value]) => value.trim().toLowerCase())
-    .filter((value) => value.length > 0);
-
-  return providers[0] ?? null;
 }
 
 function stripStreamingHeader(response: SerializedHttpResponse): SerializedHttpResponse {

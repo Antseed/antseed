@@ -1,0 +1,862 @@
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import type { BuyerPaymentConfig } from '../src/payments/buyer-payment-manager.js';
+import { ChannelStore, CHANNEL_STATUS } from '../src/payments/channel-store.js';
+import type { SpendingAuthPayload } from '@antseed/protocol/messages';
+import {
+  decodeSpendingAuthMetadata,
+  getServiceMetadataId,
+  MAX_METADATA_SERVICES,
+  OTHER_SERVICES_METADATA_ID,
+} from '@antseed/protocol/signatures';
+import {
+  CLAIMED_COST_PRICING as PRICING,
+  createBuyerClaimedCostFixture,
+  type BuyerClaimedCostFixture,
+} from './helpers/buyer-claimed-cost-fixture.js';
+
+describe('deferred per-service attribution after capped signing', () => {
+  let fixture: BuyerClaimedCostFixture;
+
+  beforeEach(async () => {
+    fixture = createBuyerClaimedCostFixture({ tempDirPrefix: 'buyer-deferred-service-attribution-' });
+    await fixture.newManager();
+  });
+
+  afterEach(() => {
+    vi.unstubAllEnvs();
+    vi.restoreAllMocks();
+    fixture.dispose();
+  });
+
+  const signed = (): bigint => fixture.signed();
+  const deliver = (requestId: string, cost: bigint, service = 'example-model'): void =>
+    fixture.deliver(requestId, cost, service);
+  const sellerClaims = (
+    requestId: string,
+    cost: bigint,
+    tokens: bigint = cost,
+  ): Promise<void> => fixture.sellerClaims(requestId, cost, tokens);
+
+  const storedServiceMap = (id: string): Map<string, { amount: bigint; requests: bigint; inputTokens: bigint }> =>
+    new Map(fixture.store.getServiceTotals(id).map((row) => [
+      row.serviceId,
+      {
+        amount: BigInt(row.cumulativeAmount),
+        requests: BigInt(row.cumulativeRequestCount),
+        inputTokens: BigInt(row.cumulativeInputTokens),
+      },
+    ]));
+
+  const assertServicesWithinSigned = (id: string, metadataHex: string, expectedSigned: bigint): void => {
+    const storedSum = fixture.store.getServiceTotals(id).reduce((sum, row) => sum + BigInt(row.cumulativeAmount), 0n);
+    expect(storedSum).toBeLessThanOrEqual(expectedSigned);
+    const metadataSum = decodeSpendingAuthMetadata(metadataHex).services
+      .reduce((sum, row) => sum + row.cumulativeAmount, 0n);
+    expect(metadataSum).toBeLessThanOrEqual(expectedSigned);
+    expect(storedSum).toBe(metadataSum);
+  };
+
+  const lastNonReserveSpendingAuth = (): SpendingAuthPayload => {
+    const auth = [...fixture.sent].reverse().find((item) => item.reserveMaxAmount === undefined);
+    expect(auth).toBeDefined();
+    return auth!;
+  };
+
+  const sellerPrompt = (required: bigint, accepted: bigint = signed()): Promise<void> =>
+    fixture.manager.handleNeedAuth(fixture.sellerPeerId, {
+      channelId: fixture.channelId,
+      requiredCumulativeAmount: required.toString(),
+      currentAcceptedCumulative: accepted.toString(),
+      deposit: fixture.reserve.toString(),
+    }, fixture.mux);
+
+  const openTightChannel = async (overrides: Partial<BuyerPaymentConfig>, initialAvailable = 0n): Promise<{
+    setAvailable: (amount: bigint) => void;
+    topUpTo: (newReserve: bigint) => Promise<void>;
+  }> => {
+    await fixture.newManager(overrides);
+    let available = initialAvailable;
+    vi.spyOn(fixture.manager, 'getBalance').mockImplementation(async () => ({ available, reserved: fixture.reserve }));
+    fixture.manager.setChannelDepositReader(async () => fixture.reserve);
+    return {
+      setAvailable: (amount: bigint) => { available = amount; },
+      topUpTo: async (newReserve: bigint) => {
+        available = newReserve;
+        fixture.reserve = newReserve;
+        await fixture.manager.reconcileReserveAmount(fixture.sellerPeerId, newReserve);
+      },
+    };
+  };
+
+  it('retains and drains deferred service attribution for a single response counted at a reserve-limited catch-up', async () => {
+    const chain = await openTightChannel({ maxPerRequestUsdc: 50_000n, maxReserveAmountUsdc: 60_000n });
+    // Exhaust the 50,000 overdraft window with a seller prompt so catch-up must reopen the response.
+    await sellerPrompt(50_000n, 0n);
+    expect(signed()).toBe(50_000n);
+    expect(fixture.manager.getVerifiedCost(fixture.sellerPeerId)).toBe(0n);
+    fixture.sent.length = 0;
+
+    // Single 80,000 response on model-a; reserve ceiling caps catch-up signing at 60,000.
+    fixture.manager.trackRequestService('r1', 'model-a');
+    deliver('r1', 80_000n, 'model-a');
+    await fixture.manager.extendCurrentSpendingAuth(fixture.sellerPeerId, 10_000n, fixture.mux, 80_000n);
+    expect(signed()).toBe(60_000n);
+    expect(fixture.manager.getVerifiedCost(fixture.sellerPeerId)).toBe(80_000n);
+
+    const modelAId = getServiceMetadataId('model-a');
+    const cappedAuth = lastNonReserveSpendingAuth();
+    expect(storedServiceMap(fixture.channelId).get(modelAId)).toEqual({
+      amount: 60_000n,
+      requests: 1n,
+      inputTokens: 80_000n,
+    });
+    assertServicesWithinSigned(fixture.channelId, cappedAuth.metadata, 60_000n);
+
+    // Reserve top-up lands; completing the same 80,000 target drains the remaining 20,000 without double-counting.
+    await chain.topUpTo(120_000n);
+    fixture.sent.length = 0;
+    await fixture.manager.extendCurrentSpendingAuth(fixture.sellerPeerId, 10_000n, fixture.mux, 80_000n);
+    expect(signed()).toBe(80_000n);
+    expect(fixture.manager.getVerifiedCost(fixture.sellerPeerId)).toBe(80_000n);
+
+    const completedAuth = lastNonReserveSpendingAuth();
+    expect(storedServiceMap(fixture.channelId).get(modelAId)).toEqual({
+      amount: 80_000n,
+      requests: 1n,
+      inputTokens: 80_000n,
+    });
+    expect(decodeSpendingAuthMetadata(completedAuth.metadata).services).toEqual([
+      expect.objectContaining({
+        serviceId: modelAId,
+        cumulativeAmount: 80_000n,
+        cumulativeRequestCount: 1n,
+        cumulativeInputTokens: 80_000n,
+      }),
+    ]);
+    assertServicesWithinSigned(fixture.channelId, completedAuth.metadata, 80_000n);
+  });
+
+  it('retains deferred attribution across a 100k + 2x40k reserve-limited catch-up and drains it after a buyer restart', async () => {
+    await openTightChannel({ maxPerRequestUsdc: 50_000n, maxReserveAmountUsdc: 160_000n });
+    // 100,000 verified and attributed to model-0, then 50,000 headroom prompt fills the overdraft window (signed=150,000).
+    fixture.manager.trackRequestService('r0', 'model-0');
+    deliver('r0', 100_000n, 'model-0');
+    await sellerClaims('r0', 100_000n, 100_000n);
+    await sellerPrompt(150_000n, 100_000n);
+    expect(fixture.manager.getVerifiedCost(fixture.sellerPeerId)).toBe(100_000n);
+    expect(signed()).toBe(150_000n);
+    fixture.sent.length = 0;
+
+    // Two 40,000 responses pending; catch-up target 180,000 is reserve-capped at 160,000 (room = 60,000).
+    fixture.manager.trackRequestService('r1', 'model-a');
+    deliver('r1', 40_000n, 'model-a');
+    fixture.manager.trackRequestService('r2', 'model-b');
+    deliver('r2', 40_000n, 'model-b');
+    await fixture.manager.extendCurrentSpendingAuth(fixture.sellerPeerId, 10_000n, fixture.mux, 180_000n);
+    expect(signed()).toBe(160_000n);
+    expect(fixture.manager.getVerifiedCost(fixture.sellerPeerId)).toBe(180_000n);
+
+    const id0 = getServiceMetadataId('model-0');
+    const idA = getServiceMetadataId('model-a');
+    const idB = getServiceMetadataId('model-b');
+    expect(storedServiceMap(fixture.channelId).get(id0)).toEqual({ amount: 100_000n, requests: 1n, inputTokens: 100_000n });
+    expect(storedServiceMap(fixture.channelId).get(idA)).toEqual({ amount: 40_000n, requests: 1n, inputTokens: 40_000n });
+    expect(storedServiceMap(fixture.channelId).get(idB)).toEqual({ amount: 20_000n, requests: 1n, inputTokens: 40_000n });
+    assertServicesWithinSigned(fixture.channelId, lastNonReserveSpendingAuth().metadata, 160_000n);
+
+    // Simulate a buyer restart before the top-up settles and verify both the deferred 20,000
+    // and the verified-cost checkpoint (180,000) survive on disk and drain cleanly after top-up.
+    fixture.store.close();
+    fixture.store = new ChannelStore(fixture.tempDir);
+    fixture.reserve = 320_000n;
+    fixture.manager = fixture.createManager({ maxPerRequestUsdc: 50_000n, maxReserveAmountUsdc: 160_000n });
+    vi.spyOn(fixture.manager, 'getBalance').mockImplementation(async () => ({ available: 1_000_000n, reserved: fixture.reserve }));
+    fixture.manager.setChannelDepositReader(async () => fixture.reserve);
+    await fixture.manager.reconcileReserveAmount(fixture.sellerPeerId, fixture.reserve);
+    fixture.sent.length = 0;
+
+    await fixture.manager.extendCurrentSpendingAuth(fixture.sellerPeerId, 10_000n, fixture.mux, 180_000n);
+    expect(signed()).toBe(180_000n);
+    expect(fixture.manager.getVerifiedCost(fixture.sellerPeerId)).toBe(180_000n);
+
+    const restartedAuth = lastNonReserveSpendingAuth();
+    expect(storedServiceMap(fixture.channelId).get(id0)).toEqual({ amount: 100_000n, requests: 1n, inputTokens: 100_000n });
+    expect(storedServiceMap(fixture.channelId).get(idA)).toEqual({ amount: 40_000n, requests: 1n, inputTokens: 40_000n });
+    expect(storedServiceMap(fixture.channelId).get(idB)).toEqual({ amount: 40_000n, requests: 1n, inputTokens: 40_000n });
+    assertServicesWithinSigned(fixture.channelId, restartedAuth.metadata, 180_000n);
+    expect(fixture.store.getChannel(fixture.channelId)?.deferredServiceAttribution ?? null).toBeNull();
+  });
+
+  it('drains multi-service deferred attribution in FIFO order while keeping sum(services) <= signed cumulative at every step', async () => {
+    const chain = await openTightChannel({ maxPerRequestUsdc: 50_000n, maxReserveAmountUsdc: 70_000n });
+    await sellerPrompt(50_000n, 0n);
+    fixture.sent.length = 0;
+
+    fixture.manager.trackRequestService('r1', 'model-a');
+    deliver('r1', 40_000n, 'model-a');
+    fixture.manager.trackRequestService('r2', 'model-b');
+    deliver('r2', 50_000n, 'model-b');
+    fixture.manager.trackRequestService('r3', 'model-c');
+    deliver('r3', 30_000n, 'model-c');
+
+    // Step 1: catch-up to 120,000 capped at ceiling 70,000 -> model-a gets 40k, model-b gets 30k (20k deferred), model-c gets 0 (30k deferred).
+    await fixture.manager.extendCurrentSpendingAuth(fixture.sellerPeerId, 10_000n, fixture.mux, 120_000n);
+    expect(signed()).toBe(70_000n);
+    expect(fixture.manager.getVerifiedCost(fixture.sellerPeerId)).toBe(120_000n);
+
+    const idA = getServiceMetadataId('model-a');
+    const idB = getServiceMetadataId('model-b');
+    const idC = getServiceMetadataId('model-c');
+    expect(storedServiceMap(fixture.channelId).get(idA)).toEqual({ amount: 40_000n, requests: 1n, inputTokens: 40_000n });
+    expect(storedServiceMap(fixture.channelId).get(idB)).toEqual({ amount: 30_000n, requests: 1n, inputTokens: 50_000n });
+    expect(storedServiceMap(fixture.channelId).get(idC)).toEqual({ amount: 0n, requests: 1n, inputTokens: 30_000n });
+    assertServicesWithinSigned(fixture.channelId, lastNonReserveSpendingAuth().metadata, 70_000n);
+
+    // Step 2: partial reserve growth to 100,000 (+30,000 room) drains model-b's 20,000 first, then 10,000 of model-c.
+    await chain.topUpTo(100_000n);
+    chain.setAvailable(0n);
+    fixture.sent.length = 0;
+    await fixture.manager.extendCurrentSpendingAuth(fixture.sellerPeerId, 10_000n, fixture.mux, 100_000n);
+    expect(signed()).toBe(100_000n);
+    expect(storedServiceMap(fixture.channelId).get(idA)).toEqual({ amount: 40_000n, requests: 1n, inputTokens: 40_000n });
+    expect(storedServiceMap(fixture.channelId).get(idB)).toEqual({ amount: 50_000n, requests: 1n, inputTokens: 50_000n });
+    expect(storedServiceMap(fixture.channelId).get(idC)).toEqual({ amount: 10_000n, requests: 1n, inputTokens: 30_000n });
+    assertServicesWithinSigned(fixture.channelId, lastNonReserveSpendingAuth().metadata, 100_000n);
+
+    // Step 3: full reserve growth to 200,000 (+20,000 room) drains the remaining 20,000 of model-c.
+    await chain.topUpTo(200_000n);
+    fixture.sent.length = 0;
+    await fixture.manager.extendCurrentSpendingAuth(fixture.sellerPeerId, 10_000n, fixture.mux, 120_000n);
+    expect(signed()).toBe(120_000n);
+    expect(fixture.manager.getVerifiedCost(fixture.sellerPeerId)).toBe(120_000n);
+    expect(storedServiceMap(fixture.channelId).get(idA)).toEqual({ amount: 40_000n, requests: 1n, inputTokens: 40_000n });
+    expect(storedServiceMap(fixture.channelId).get(idB)).toEqual({ amount: 50_000n, requests: 1n, inputTokens: 50_000n });
+    expect(storedServiceMap(fixture.channelId).get(idC)).toEqual({ amount: 30_000n, requests: 1n, inputTokens: 30_000n });
+    assertServicesWithinSigned(fixture.channelId, lastNonReserveSpendingAuth().metadata, 120_000n);
+  });
+
+  it('does not mutate or drop deferred attribution when commitAuthorization fails, and retries cleanly', async () => {
+    const chain = await openTightChannel({ maxPerRequestUsdc: 50_000n, maxReserveAmountUsdc: 60_000n });
+    await sellerPrompt(50_000n, 0n);
+    fixture.sent.length = 0;
+
+    fixture.manager.trackRequestService('r1', 'model-a');
+    deliver('r1', 80_000n, 'model-a');
+
+    // Failure during the initial capped signing leaves ledger, verifiedCost, metadata, and deferred untouched.
+    const commitSpy = vi.spyOn(fixture.store, 'commitAuthorization');
+    commitSpy.mockImplementationOnce(() => {
+      throw new Error('simulated initial commit failure');
+    });
+    await expect(fixture.manager.extendCurrentSpendingAuth(fixture.sellerPeerId, 10_000n, fixture.mux, 80_000n)).rejects.toThrow('simulated initial commit failure');
+    expect(signed()).toBe(50_000n);
+    expect(fixture.manager.getVerifiedCost(fixture.sellerPeerId)).toBe(0n);
+    expect(fixture.store.getServiceTotals(fixture.channelId)).toEqual([]);
+    expect(fixture.store.getChannel(fixture.channelId)?.deferredServiceAttribution ?? null).toBeNull();
+
+    // Retry succeeds: 60,000 signed and 20,000 deferred.
+    await fixture.manager.extendCurrentSpendingAuth(fixture.sellerPeerId, 10_000n, fixture.mux, 80_000n);
+    expect(signed()).toBe(60_000n);
+    expect(fixture.manager.getVerifiedCost(fixture.sellerPeerId)).toBe(80_000n);
+    const queuedAfterCap = fixture.store.getChannel(fixture.channelId)?.deferredServiceAttribution ?? null;
+    expect(queuedAfterCap).not.toBeNull();
+
+    await chain.topUpTo(120_000n);
+    fixture.sent.length = 0;
+
+    // Failure during the top-up drain signing must NOT drop or mutate the queued 20,000.
+    commitSpy.mockImplementationOnce(() => {
+      throw new Error('simulated drain commit failure');
+    });
+    await expect(fixture.manager.extendCurrentSpendingAuth(fixture.sellerPeerId, 10_000n, fixture.mux, 80_000n)).rejects.toThrow('simulated drain commit failure');
+    const modelAId = getServiceMetadataId('model-a');
+    expect(signed()).toBe(60_000n);
+    expect(storedServiceMap(fixture.channelId).get(modelAId)).toEqual({ amount: 60_000n, requests: 1n, inputTokens: 80_000n });
+    expect(fixture.store.getChannel(fixture.channelId)?.deferredServiceAttribution ?? null).toBe(queuedAfterCap);
+
+    // Retrying drains the full 20,000 exactly once and leaves no phantom deferred entry behind.
+    await fixture.manager.extendCurrentSpendingAuth(fixture.sellerPeerId, 10_000n, fixture.mux, 80_000n);
+    expect(signed()).toBe(80_000n);
+    expect(fixture.manager.getVerifiedCost(fixture.sellerPeerId)).toBe(80_000n);
+    expect(storedServiceMap(fixture.channelId).get(modelAId)).toEqual({ amount: 80_000n, requests: 1n, inputTokens: 80_000n });
+    assertServicesWithinSigned(fixture.channelId, lastNonReserveSpendingAuth().metadata, 80_000n);
+    expect(fixture.store.getChannel(fixture.channelId)?.deferredServiceAttribution ?? null).toBeNull();
+  });
+
+  it('retains deferred attribution on a reserve-capped NeedAuth without double-counting on post-response signing', async () => {
+    const chain = await openTightChannel({ maxPerRequestUsdc: 50_000n, maxReserveAmountUsdc: 60_000n });
+    fixture.manager.trackRequestService('r1', 'model-a');
+    deliver('r1', 50_000n, 'model-a');
+    await sellerClaims('r1', 50_000n, 50_000n);
+    expect(signed()).toBe(50_000n);
+
+    fixture.manager.trackRequestService('r2', 'model-b');
+    deliver('r2', 15_000n, 'model-b');
+    fixture.sent.length = 0;
+    await sellerClaims('r2', 15_000n, 15_000n);
+    expect(signed()).toBe(60_000n);
+    expect(fixture.manager.getVerifiedCost(fixture.sellerPeerId)).toBe(65_000n);
+    const idB = getServiceMetadataId('model-b');
+    expect(storedServiceMap(fixture.channelId).get(idB)).toEqual({ amount: 10_000n, requests: 1n, inputTokens: 15_000n });
+    assertServicesWithinSigned(fixture.channelId, lastNonReserveSpendingAuth().metadata, 60_000n);
+
+    await chain.topUpTo(120_000n);
+    fixture.sent.length = 0;
+    await sellerPrompt(65_000n, 60_000n);
+    expect(signed()).toBe(65_000n);
+    expect(storedServiceMap(fixture.channelId).get(idB)).toEqual({ amount: 15_000n, requests: 1n, inputTokens: 15_000n });
+    assertServicesWithinSigned(fixture.channelId, lastNonReserveSpendingAuth().metadata, 65_000n);
+    expect(fixture.store.getChannel(fixture.channelId)?.deferredServiceAttribution ?? null).toBeNull();
+
+    // Post-response signing for r2 afterward does not double-count amount or usage.
+    const { payload: closeR2 } = await fixture.manager.signPerRequestAuth(fixture.sellerPeerId, {
+      requestId: 'r2',
+      inputBytes: new Uint8Array(),
+      outputBytes: new Uint8Array(),
+      reportedInputTokens: 15_000n,
+      reportedOutputTokens: 0n,
+      service: 'model-b',
+    });
+    expect(storedServiceMap(fixture.channelId).get(idB)).toEqual({ amount: 15_000n, requests: 1n, inputTokens: 15_000n });
+    assertServicesWithinSigned(fixture.channelId, closeR2.metadata, 65_000n);
+  });
+
+  it('does not defer unverified overclaim excess behind drained entries on a reserve-capped NeedAuth', async () => {
+    const chain = await openTightChannel({ maxPerRequestUsdc: 50_000n, maxReserveAmountUsdc: 60_000n });
+    fixture.manager.trackRequestService('r1', 'model-a');
+    deliver('r1', 50_000n, 'model-a');
+    await sellerClaims('r1', 50_000n, 50_000n);
+
+    // Reserve-capped honest NeedAuth queues 5,000 for model-b.
+    fixture.manager.trackRequestService('r2', 'model-b');
+    deliver('r2', 15_000n, 'model-b');
+    await sellerClaims('r2', 15_000n, 15_000n);
+    expect(signed()).toBe(60_000n);
+    expect(fixture.manager.getVerifiedCost(fixture.sellerPeerId)).toBe(65_000n);
+
+    // Raise ceiling to 90,000. A record-capped overclaiming NeedAuth on model-c (buyer cost 10,000, seller reports
+    // 30,000 tokens and claims 30,000, requiring 95,000) signs +30,000 to 90,000: model-b drains 5,000, model-c
+    // takes the remaining 25,000, and the unverified 5,000 overclaim must NOT be queued.
+    await chain.topUpTo(90_000n);
+    chain.setAvailable(0n);
+    fixture.manager.trackRequestService('r3', 'model-c');
+    deliver('r3', 10_000n, 'model-c');
+    fixture.sent.length = 0;
+    await fixture.manager.handleNeedAuth(fixture.sellerPeerId, {
+      channelId: fixture.channelId,
+      requestId: 'r3',
+      lastRequestCost: '30000',
+      inputTokens: '30000',
+      freshInputTokens: '30000',
+      cachedInputTokens: '0',
+      outputTokens: '0',
+      requiredCumulativeAmount: '95000',
+      currentAcceptedCumulative: '60000',
+      deposit: '90000',
+    }, fixture.mux);
+
+    const idB = getServiceMetadataId('model-b');
+    const idC = getServiceMetadataId('model-c');
+    expect(signed()).toBe(90_000n);
+    expect(storedServiceMap(fixture.channelId).get(idB)).toEqual({ amount: 15_000n, requests: 1n, inputTokens: 15_000n });
+    expect(storedServiceMap(fixture.channelId).get(idC)).toEqual({ amount: 25_000n, requests: 1n, inputTokens: 30_000n });
+    assertServicesWithinSigned(fixture.channelId, lastNonReserveSpendingAuth().metadata, 90_000n);
+    expect(fixture.store.getChannel(fixture.channelId)?.deferredServiceAttribution ?? null).toBeNull();
+  });
+
+  it('retains deferred attribution on a ceiling-full NeedAuth across prompt, post-response signing, and buyer restart', async () => {
+    const chain = await openTightChannel({ maxPerRequestUsdc: 50_000n, maxReserveAmountUsdc: 60_000n });
+    fixture.manager.trackRequestService('f1', 'model-a');
+    deliver('f1', 60_000n, 'model-a');
+    await sellerClaims('f1', 60_000n, 60_000n);
+    expect(signed()).toBe(60_000n);
+
+    fixture.manager.trackRequestService('f2', 'model-c');
+    deliver('f2', 25_000n, 'model-c');
+    await sellerClaims('f2', 25_000n, 25_000n);
+    expect(signed()).toBe(60_000n);
+    expect(fixture.manager.getVerifiedCost(fixture.sellerPeerId)).toBe(85_000n);
+    expect(fixture.store.getChannel(fixture.channelId)?.deferredServiceAttribution ?? null).not.toBeNull();
+
+    await chain.topUpTo(120_000n);
+    fixture.sent.length = 0;
+    await sellerPrompt(85_000n, 60_000n);
+    expect(signed()).toBe(85_000n);
+    const idC = getServiceMetadataId('model-c');
+    expect(storedServiceMap(fixture.channelId).get(idC)?.amount).toBe(25_000n);
+    assertServicesWithinSigned(fixture.channelId, lastNonReserveSpendingAuth().metadata, 85_000n);
+
+    // Subsequent signPerRequestAuth for f2 attributes its tokens/request once with 0 extra amount.
+    const { payload: closeF2 } = await fixture.manager.signPerRequestAuth(fixture.sellerPeerId, {
+      requestId: 'f2',
+      inputBytes: new Uint8Array(),
+      outputBytes: new Uint8Array(),
+      reportedInputTokens: 25_000n,
+      reportedOutputTokens: 0n,
+      service: 'model-c',
+    });
+    expect(storedServiceMap(fixture.channelId).get(idC)).toEqual({ amount: 25_000n, requests: 1n, inputTokens: 25_000n });
+    assertServicesWithinSigned(fixture.channelId, closeF2.metadata, 85_000n);
+
+    // Restart persistence after a ceiling-full NeedAuth (no signing occurred before restart).
+    await openTightChannel({ maxPerRequestUsdc: 50_000n, maxReserveAmountUsdc: 60_000n });
+    fixture.manager.trackRequestService('fr1', 'model-a');
+    deliver('fr1', 60_000n, 'model-a');
+    await sellerClaims('fr1', 60_000n, 60_000n);
+    fixture.manager.trackRequestService('fr2', 'model-restart');
+    deliver('fr2', 25_000n, 'model-restart');
+    await sellerClaims('fr2', 25_000n, 25_000n);
+    expect(signed()).toBe(60_000n);
+    expect(fixture.store.getChannel(fixture.channelId)?.deferredServiceAttribution ?? null).not.toBeNull();
+
+    fixture.store.close();
+    fixture.store = new ChannelStore(fixture.tempDir);
+    fixture.reserve = 120_000n;
+    fixture.manager = fixture.createManager({ maxPerRequestUsdc: 50_000n, maxReserveAmountUsdc: 60_000n });
+    vi.spyOn(fixture.manager, 'getBalance').mockImplementation(async () => ({ available: 1_000_000n, reserved: fixture.reserve }));
+    fixture.manager.setChannelDepositReader(async () => fixture.reserve);
+    await fixture.manager.reconcileReserveAmount(fixture.sellerPeerId, fixture.reserve);
+    fixture.sent.length = 0;
+
+    await sellerPrompt(85_000n, 60_000n);
+    expect(signed()).toBe(85_000n);
+    expect(storedServiceMap(fixture.channelId).get(getServiceMetadataId('model-restart'))?.amount).toBe(25_000n);
+    assertServicesWithinSigned(fixture.channelId, lastNonReserveSpendingAuth().metadata, 85_000n);
+    expect(fixture.store.getChannel(fixture.channelId)?.deferredServiceAttribution ?? null).toBeNull();
+  });
+
+  it('retains deferred attribution on a reserve-capped signPerRequestAuth and drains it after top-up', async () => {
+    const chain = await openTightChannel({ maxPerRequestUsdc: 50_000n, maxReserveAmountUsdc: 60_000n });
+    fixture.manager.trackRequestService('p1', 'model-a');
+    deliver('p1', 50_000n, 'model-a');
+    await sellerClaims('p1', 50_000n, 50_000n);
+    fixture.manager.trackRequestService('p2', 'model-d');
+    deliver('p2', 25_000n, 'model-d');
+    const { payload: cappedPost } = await fixture.manager.signPerRequestAuth(fixture.sellerPeerId, {
+      requestId: 'p2',
+      inputBytes: new Uint8Array(),
+      outputBytes: new Uint8Array(),
+      reportedInputTokens: 25_000n,
+      reportedOutputTokens: 0n,
+      service: 'model-d',
+    });
+    expect(BigInt(cappedPost.cumulativeAmount)).toBe(60_000n);
+    const idD = getServiceMetadataId('model-d');
+    expect(storedServiceMap(fixture.channelId).get(idD)).toEqual({ amount: 10_000n, requests: 1n, inputTokens: 25_000n });
+    assertServicesWithinSigned(fixture.channelId, cappedPost.metadata, 60_000n);
+
+    await chain.topUpTo(120_000n);
+    fixture.sent.length = 0;
+    await sellerPrompt(75_000n, 60_000n);
+    expect(signed()).toBe(75_000n);
+    expect(storedServiceMap(fixture.channelId).get(idD)).toEqual({ amount: 25_000n, requests: 1n, inputTokens: 25_000n });
+    assertServicesWithinSigned(fixture.channelId, lastNonReserveSpendingAuth().metadata, 75_000n);
+    expect(fixture.store.getChannel(fixture.channelId)?.deferredServiceAttribution ?? null).toBeNull();
+  });
+
+  it('drains deferred attribution on uncapped close from unattributed headroom, leaves capped close untouched, and rolls back on commit failure', async () => {
+    await openTightChannel({ maxPerRequestUsdc: 50_000n, maxReserveAmountUsdc: 60_000n });
+    // Pre-sign 60,000 up to the reserve ceiling: 30,000 attributed to model-a, 30,000 unattributed headroom.
+    fixture.manager.trackRequestService('c1', 'model-a');
+    deliver('c1', 30_000n, 'model-a');
+    await fixture.manager.handleNeedAuth(fixture.sellerPeerId, {
+      channelId: fixture.channelId,
+      requestId: 'c1',
+      lastRequestCost: '30000',
+      inputTokens: '30000',
+      freshInputTokens: '30000',
+      cachedInputTokens: '0',
+      outputTokens: '0',
+      requiredCumulativeAmount: '60000',
+      currentAcceptedCumulative: '0',
+      deposit: '60000',
+    }, fixture.mux);
+    expect(signed()).toBe(60_000n);
+
+    // Ceiling-full NeedAuth queues 20,000 for model-b without signing.
+    fixture.manager.trackRequestService('c2', 'model-b');
+    deliver('c2', 20_000n, 'model-b');
+    await sellerClaims('c2', 20_000n, 20_000n);
+    const queuedBeforeClose = fixture.store.getChannel(fixture.channelId)?.deferredServiceAttribution ?? null;
+    expect(queuedBeforeClose).not.toBeNull();
+    const idA = getServiceMetadataId('model-a');
+    const idB = getServiceMetadataId('model-b');
+
+    // 1. Capped close (maxCumulative < signedCumulative) must leave queue, metadata, and persisted row untouched.
+    const cappedClose = await fixture.manager.buildCloseChannelRequest(fixture.sellerPeerId, { maxCumulative: 50_000n });
+    expect(cappedClose.cumulativeAmount).toBe('50000');
+    expect(storedServiceMap(fixture.channelId).get(idA)?.amount).toBe(30_000n);
+    expect(storedServiceMap(fixture.channelId).get(idB)).toBeUndefined();
+    expect(fixture.store.getChannel(fixture.channelId)?.deferredServiceAttribution ?? null).toBe(queuedBeforeClose);
+
+    // 2. Failed commit on uncapped close leaves queue and service totals intact.
+    const commitSpy = vi.spyOn(fixture.store, 'commitAuthorization');
+    commitSpy.mockImplementationOnce(() => {
+      throw new Error('simulated close commit failure');
+    });
+    await expect(fixture.manager.buildCloseChannelRequest(fixture.sellerPeerId)).rejects.toThrow('simulated close commit failure');
+    expect(storedServiceMap(fixture.channelId).get(idB)).toBeUndefined();
+    expect(fixture.store.getChannel(fixture.channelId)?.deferredServiceAttribution ?? null).toBe(queuedBeforeClose);
+
+    // 3. Uncapped close drains the queued 20,000 into the 30,000 unattributed headroom and clears the persisted blob.
+    const uncappedClose = await fixture.manager.buildCloseChannelRequest(fixture.sellerPeerId);
+    expect(uncappedClose.cumulativeAmount).toBe('60000');
+    expect(storedServiceMap(fixture.channelId).get(idA)?.amount).toBe(30_000n);
+    expect(storedServiceMap(fixture.channelId).get(idB)?.amount).toBe(20_000n);
+    assertServicesWithinSigned(fixture.channelId, uncappedClose.metadata!, 60_000n);
+    expect(fixture.store.getChannel(fixture.channelId)?.deferredServiceAttribution ?? null).toBeNull();
+  });
+
+  it('leaves no deferred attribution entries when disableMetadataV2Services is true while keeping the verified-cost checkpoint until paid', async () => {
+    const chain = await openTightChannel({
+      maxPerRequestUsdc: 50_000n,
+      maxReserveAmountUsdc: 60_000n,
+      disableMetadataV2Services: true,
+    });
+    await sellerPrompt(50_000n, 0n);
+    fixture.manager.trackRequestService('r1', 'model-a');
+    deliver('r1', 80_000n, 'model-a');
+    await fixture.manager.extendCurrentSpendingAuth(fixture.sellerPeerId, 10_000n, fixture.mux, 80_000n);
+    expect(signed()).toBe(60_000n);
+    expect(fixture.store.getServiceTotals(fixture.channelId)).toEqual([]);
+    const checkpoint = JSON.parse(fixture.store.getChannel(fixture.channelId)!.deferredServiceAttribution!) as {
+      cumulative: string;
+      verifiedCost?: string;
+      entries: unknown[];
+    };
+    expect(checkpoint).toEqual({ cumulative: '60000', verifiedCost: '80000', entries: [] });
+
+    await chain.topUpTo(120_000n);
+    await fixture.manager.extendCurrentSpendingAuth(fixture.sellerPeerId, 10_000n, fixture.mux, 80_000n);
+    expect(signed()).toBe(80_000n);
+    expect(fixture.store.getServiceTotals(fixture.channelId)).toEqual([]);
+    expect(fixture.store.getChannel(fixture.channelId)?.deferredServiceAttribution ?? null).toBeNull();
+  });
+
+  it('clears deferred attribution on retireSession/cleanupSession on the same manager and ignores stale blobs on adoptPersistedAuthorization', async () => {
+    const chain = await openTightChannel({ maxPerRequestUsdc: 50_000n, maxReserveAmountUsdc: 60_000n });
+    fixture.manager.trackRequestService('p1', 'model-leaked');
+    deliver('p1', 80_000n, 'model-leaked');
+    await fixture.manager.signPerRequestAuth(fixture.sellerPeerId, {
+      requestId: 'p1',
+      inputBytes: new Uint8Array(),
+      outputBytes: new Uint8Array(),
+      reportedInputTokens: 80_000n,
+      reportedOutputTokens: 0n,
+      service: 'model-leaked',
+    });
+    expect(signed()).toBe(60_000n);
+    expect(fixture.store.getChannel(fixture.channelId)?.deferredServiceAttribution ?? null).not.toBeNull();
+    const leakedId = getServiceMetadataId('model-leaked');
+    expect(storedServiceMap(fixture.channelId).get(leakedId)?.amount).toBe(60_000n);
+
+    // While in-memory deferred state is non-empty, adoptPersistedAuthorization resets it via _dropRequestRecords
+    // and ignores a persisted blob whose cumulative does not match the adopted row's authMax (including its verifiedCost).
+    const adopted = fixture.store.getChannel(fixture.channelId)!;
+    const staleBlob = JSON.stringify({ cumulative: '10000', verifiedCost: '999999', entries: [['model-stale', '20000']] });
+    fixture.manager.adoptPersistedAuthorization({ ...adopted, deferredServiceAttribution: staleBlob });
+    expect(fixture.manager.getVerifiedCost(fixture.sellerPeerId)).toBe(60_000n);
+    await chain.topUpTo(120_000n);
+    await sellerPrompt(80_000n, 60_000n);
+    expect(signed()).toBe(80_000n);
+    expect(storedServiceMap(fixture.channelId).get(leakedId)?.amount).toBe(60_000n);
+    expect(storedServiceMap(fixture.channelId).get(getServiceMetadataId('model-stale'))).toBeUndefined();
+
+    // Backward compatibility: a persisted blob without verifiedCost still restores its deferred entries cleanly.
+    const legacyBlob = JSON.stringify({ cumulative: '80000', entries: [['model-legacy', '10000']] });
+    fixture.manager.adoptPersistedAuthorization({ ...fixture.store.getChannel(fixture.channelId)!, deferredServiceAttribution: legacyBlob });
+    expect(fixture.manager.getVerifiedCost(fixture.sellerPeerId)).toBe(80_000n);
+    await sellerPrompt(90_000n, 80_000n);
+    expect(signed()).toBe(90_000n);
+    expect(storedServiceMap(fixture.channelId).get(getServiceMetadataId('model-legacy'))?.amount).toBe(10_000n);
+
+    // Re-queue deferred attribution, retire on the SAME manager (calls cleanupSession), and open a fresh channel
+    // on that same manager: neither the old session nor the fresh channel may inherit queued entries.
+    await openTightChannel({ maxPerRequestUsdc: 50_000n, maxReserveAmountUsdc: 60_000n });
+    fixture.manager.trackRequestService('p2', 'model-leaked');
+    deliver('p2', 80_000n, 'model-leaked');
+    await fixture.manager.signPerRequestAuth(fixture.sellerPeerId, {
+      requestId: 'p2',
+      inputBytes: new Uint8Array(),
+      outputBytes: new Uint8Array(),
+      reportedInputTokens: 80_000n,
+      reportedOutputTokens: 0n,
+      service: 'model-leaked',
+    });
+    expect(signed()).toBe(60_000n);
+    fixture.manager.retireSession(fixture.sellerPeerId, CHANNEL_STATUS.SETTLED, 60_000n);
+    fixture.reserve = 120_000n;
+    const freshChannelId = await fixture.manager.authorizeSpending(fixture.sellerPeerId, fixture.mux, 10_000n, fixture.reserve, PRICING);
+    expect(freshChannelId).not.toBe(fixture.channelId);
+    fixture.channelId = freshChannelId;
+    await fixture.manager.handleAuthAck(fixture.sellerPeerId, { channelId: fixture.channelId });
+    fixture.sent.length = 0;
+
+    await sellerPrompt(30_000n, 0n);
+    expect(signed()).toBe(30_000n);
+    expect(fixture.store.getServiceTotals(fixture.channelId)).toEqual([]);
+  });
+
+  it('merges adjacent same-service deferred entries while preserving strict FIFO on partial drain of 32+ alternating services and folding tail overflow into OTHER_SERVICES_METADATA_ID', async () => {
+    let chain = await openTightChannel({ maxPerRequestUsdc: 50_000n, maxReserveAmountUsdc: 60_000n });
+    fixture.manager.trackRequestService('fill', 'model-fill');
+    deliver('fill', 60_000n, 'model-fill');
+    await sellerClaims('fill', 60_000n, 60_000n);
+    expect(signed()).toBe(60_000n);
+
+    // Adjacent same-service entries (A, A -> A) merge in place without consuming extra FIFO slots.
+    for (const reqId of ['adj-1', 'adj-2']) {
+      fixture.manager.trackRequestService(reqId, 'model-adj');
+      deliver(reqId, 500n, 'model-adj');
+      await sellerClaims(reqId, 500n, 500n);
+    }
+    const afterAdj = JSON.parse(fixture.store.getChannel(fixture.channelId)!.deferredServiceAttribution!) as { entries: Array<[string | null, string]> };
+    expect(afterAdj.entries).toEqual([['model-adj', '1000']]);
+
+    // Start fresh to verify 40 alternating A, B, A, B, ... entries of 1,000 each.
+    chain = await openTightChannel({ maxPerRequestUsdc: 50_000n, maxReserveAmountUsdc: 60_000n });
+    fixture.manager.trackRequestService('fill-2', 'model-fill');
+    deliver('fill-2', 60_000n, 'model-fill');
+    await sellerClaims('fill-2', 60_000n, 60_000n);
+    expect(signed()).toBe(60_000n);
+
+    for (let i = 0; i < 40; i += 1) {
+      const svc = i % 2 === 0 ? 'model-alt-a' : 'model-alt-b';
+      const reqId = `fifo-alt-${i}`;
+      fixture.manager.trackRequestService(reqId, svc);
+      deliver(reqId, 1_000n, svc);
+      await sellerClaims(reqId, 1_000n, 1_000n);
+    }
+
+    const raw = fixture.store.getChannel(fixture.channelId)?.deferredServiceAttribution;
+    expect(raw).toBeTypeOf('string');
+    const parsed = JSON.parse(raw!) as { entries: Array<[string | null, string]> };
+    expect(parsed.entries).toHaveLength(MAX_METADATA_SERVICES);
+    expect(parsed.entries[0]).toEqual(['model-alt-a', '1000']);
+    expect(parsed.entries[1]).toEqual(['model-alt-b', '1000']);
+    expect(parsed.entries[MAX_METADATA_SERVICES - 1]).toEqual([null, '9000']);
+
+    // Partial drain of 2,000 must attribute 1,000 to A and 1,000 to B (strict FIFO), never 2,000 to A and 0 to B.
+    await chain.topUpTo(200_000n);
+    fixture.sent.length = 0;
+    await sellerPrompt(62_000n, 60_000n);
+    expect(signed()).toBe(62_000n);
+    expect(storedServiceMap(fixture.channelId).get(getServiceMetadataId('model-alt-a'))?.amount).toBe(1_000n);
+    expect(storedServiceMap(fixture.channelId).get(getServiceMetadataId('model-alt-b'))?.amount).toBe(1_000n);
+    expect(storedServiceMap(fixture.channelId).get(OTHER_SERVICES_METADATA_ID)).toBeUndefined();
+    assertServicesWithinSigned(fixture.channelId, lastNonReserveSpendingAuth().metadata, 62_000n);
+
+    // Full drain: 31-entry FIFO prefix gives 16,000 to A and 15,000 to B; remaining 9,000 lands in OTHER_SERVICES_METADATA_ID.
+    fixture.sent.length = 0;
+    await sellerPrompt(100_000n, 62_000n);
+    expect(signed()).toBe(100_000n);
+    expect(storedServiceMap(fixture.channelId).get(getServiceMetadataId('model-alt-a'))?.amount).toBe(16_000n);
+    expect(storedServiceMap(fixture.channelId).get(getServiceMetadataId('model-alt-b'))?.amount).toBe(15_000n);
+    expect(storedServiceMap(fixture.channelId).get(OTHER_SERVICES_METADATA_ID)?.amount).toBe(9_000n);
+    assertServicesWithinSigned(fixture.channelId, lastNonReserveSpendingAuth().metadata, 100_000n);
+    expect(fixture.store.getChannel(fixture.channelId)?.deferredServiceAttribution ?? null).toBeNull();
+  });
+
+  it('folds overflow beyond MAX_METADATA_SERVICES - 1 distinct clipped services into OTHER_SERVICES_METADATA_ID instead of a named service, across restart', async () => {
+    await openTightChannel({ maxPerRequestUsdc: 50_000n, maxReserveAmountUsdc: 60_000n });
+    // Fill the ceiling with model-fill so model-fill is already an explicit service in metadata.services.
+    fixture.manager.trackRequestService('fill', 'model-fill');
+    deliver('fill', 60_000n, 'model-fill');
+    await sellerClaims('fill', 60_000n, 60_000n);
+    expect(signed()).toBe(60_000n);
+
+    // Clip 34 distinct services at the stuck ceiling:
+    // - 31 distinct services (svc-01..svc-31) at 1,000 each
+    // - model-fill (32nd distinct queued service, already explicit in metadata.services) at 2,000
+    // - svc-overflow-1 (33rd) at 5,000 and svc-overflow-2 (34th) at 7,000
+    const namedLimit = MAX_METADATA_SERVICES - 1;
+    for (let i = 1; i <= namedLimit; i += 1) {
+      const svc = `svc-${String(i).padStart(2, '0')}`;
+      const reqId = `clip-${i}`;
+      fixture.manager.trackRequestService(reqId, svc);
+      deliver(reqId, 1_000n, svc);
+      await sellerClaims(reqId, 1_000n, 1_000n);
+    }
+    for (const [reqId, svc, cost] of [
+      ['clip-32', 'model-fill', 2_000n],
+      ['clip-33', 'svc-overflow-1', 5_000n],
+      ['clip-34', 'svc-overflow-2', 7_000n],
+    ] as const) {
+      fixture.manager.trackRequestService(reqId, svc);
+      deliver(reqId, cost, svc);
+      await sellerClaims(reqId, cost, cost);
+    }
+    expect(signed()).toBe(60_000n);
+
+    const rawBeforeRestart = fixture.store.getChannel(fixture.channelId)?.deferredServiceAttribution;
+    expect(rawBeforeRestart).toBeTypeOf('string');
+    const parsedBeforeRestart = JSON.parse(rawBeforeRestart!) as { entries: Array<[string | null, string]> };
+    expect(parsedBeforeRestart.entries.length).toBeLessThanOrEqual(MAX_METADATA_SERVICES);
+
+    // Restart buyer so the persisted overflow entry round-trips through encode/decode.
+    fixture.store.close();
+    fixture.store = new ChannelStore(fixture.tempDir);
+    fixture.reserve = 200_000n;
+    fixture.manager = fixture.createManager({ maxPerRequestUsdc: 50_000n, maxReserveAmountUsdc: 60_000n });
+    vi.spyOn(fixture.manager, 'getBalance').mockImplementation(async () => ({ available: 1_000_000n, reserved: fixture.reserve }));
+    fixture.manager.setChannelDepositReader(async () => fixture.reserve);
+    await fixture.manager.reconcileReserveAmount(fixture.sellerPeerId, fixture.reserve);
+    fixture.sent.length = 0;
+
+    // Step 1: +40,000 room drains svc-01..svc-31 (31,000) and 9,000 of the 14,000 overflow, leaving 5,000.
+    await sellerPrompt(100_000n, 60_000n);
+    expect(signed()).toBe(100_000n);
+    const modelFillId = getServiceMetadataId('model-fill');
+    expect(
+      storedServiceMap(fixture.channelId).get(modelFillId)?.amount,
+      '32nd deferred service must not receive overflow spend',
+    ).toBe(60_000n);
+    expect(storedServiceMap(fixture.channelId).get(OTHER_SERVICES_METADATA_ID)?.amount).toBe(10_000n);
+    const rawPartial = fixture.store.getChannel(fixture.channelId)?.deferredServiceAttribution;
+    expect(rawPartial).toBeTypeOf('string');
+    expect((JSON.parse(rawPartial!) as { entries: Array<[string | null, string]> }).entries).toEqual([[null, '5000']]);
+    assertServicesWithinSigned(fixture.channelId, lastNonReserveSpendingAuth().metadata, 100_000n);
+
+    // Step 2: +5,000 room finishes draining the dedicated overflow entry into OTHER_SERVICES_METADATA_ID.
+    fixture.sent.length = 0;
+    await sellerPrompt(105_000n, 100_000n);
+    expect(signed()).toBe(105_000n);
+    expect(storedServiceMap(fixture.channelId).get(modelFillId)?.amount).toBe(60_000n);
+    for (let i = 1; i <= namedLimit - 1; i += 1) {
+      const svcId = getServiceMetadataId(`svc-${String(i).padStart(2, '0')}`);
+      expect(storedServiceMap(fixture.channelId).get(svcId)?.amount).toBe(1_000n);
+    }
+    expect(storedServiceMap(fixture.channelId).get(getServiceMetadataId(`svc-${namedLimit}`))).toBeUndefined();
+    expect(storedServiceMap(fixture.channelId).get(getServiceMetadataId('svc-overflow-1'))).toBeUndefined();
+    expect(storedServiceMap(fixture.channelId).get(getServiceMetadataId('svc-overflow-2'))).toBeUndefined();
+    expect(storedServiceMap(fixture.channelId).get(OTHER_SERVICES_METADATA_ID)?.amount).toBe(15_000n);
+    expect(parsedBeforeRestart.entries).toHaveLength(MAX_METADATA_SERVICES);
+    expect(parsedBeforeRestart.entries[MAX_METADATA_SERVICES - 1]).toEqual([null, '14000']);
+    expect(decodeSpendingAuthMetadata(lastNonReserveSpendingAuth().metadata).services).toHaveLength(MAX_METADATA_SERVICES);
+    assertServicesWithinSigned(fixture.channelId, lastNonReserveSpendingAuth().metadata, 105_000n);
+    expect(fixture.store.getChannel(fixture.channelId)?.deferredServiceAttribution ?? null).toBeNull();
+
+    // Fresh channel with zero pre-existing services: 1st..31st (including a real service literally named 'null')
+    // each keep only their own spend while services 32..34 land in OTHER_SERVICES_METADATA_ID across restart.
+    await openTightChannel({ maxPerRequestUsdc: 60_000n, maxReserveAmountUsdc: 60_000n });
+    await sellerPrompt(60_000n, 0n);
+    expect(signed()).toBe(60_000n);
+    for (let i = 1; i <= namedLimit; i += 1) {
+      const svc = i === 1 ? 'null' : `fresh-${String(i).padStart(2, '0')}`;
+      const reqId = `fresh-${i}`;
+      fixture.manager.trackRequestService(reqId, svc);
+      deliver(reqId, 1_000n, svc);
+      await sellerClaims(reqId, 1_000n, 1_000n);
+    }
+    for (const [reqId, svc, cost] of [
+      ['fresh-32', 'fresh-32', 2_000n],
+      ['fresh-33', 'fresh-33', 5_000n],
+      ['fresh-34', 'fresh-34', 7_000n],
+    ] as const) {
+      fixture.manager.trackRequestService(reqId, svc);
+      deliver(reqId, cost, svc);
+      await sellerClaims(reqId, cost, cost);
+    }
+
+    fixture.store.close();
+    fixture.store = new ChannelStore(fixture.tempDir);
+    fixture.reserve = 60_000n;
+    fixture.manager = fixture.createManager({ maxPerRequestUsdc: 60_000n, maxReserveAmountUsdc: 60_000n });
+    vi.spyOn(fixture.manager, 'getBalance').mockImplementation(async () => ({ available: 1_000_000n, reserved: fixture.reserve }));
+    fixture.manager.setChannelDepositReader(async () => fixture.reserve);
+    await fixture.manager.reconcileReserveAmount(fixture.sellerPeerId, fixture.reserve);
+
+    const closeReq = await fixture.manager.buildCloseChannelRequest(fixture.sellerPeerId);
+    expect(closeReq.cumulativeAmount).toBe('60000');
+    expect(storedServiceMap(fixture.channelId).get(getServiceMetadataId('null'))?.amount).toBe(1_000n);
+    for (let i = 2; i <= namedLimit; i += 1) {
+      const svcId = getServiceMetadataId(`fresh-${String(i).padStart(2, '0')}`);
+      expect(storedServiceMap(fixture.channelId).get(svcId)?.amount).toBe(1_000n);
+    }
+    for (const overflowSvc of ['fresh-32', 'fresh-33', 'fresh-34']) {
+      expect(storedServiceMap(fixture.channelId).get(getServiceMetadataId(overflowSvc))).toBeUndefined();
+    }
+    expect(storedServiceMap(fixture.channelId).get(OTHER_SERVICES_METADATA_ID)?.amount).toBe(14_000n);
+    expect(decodeSpendingAuthMetadata(closeReq.metadata!).services).toHaveLength(MAX_METADATA_SERVICES);
+    assertServicesWithinSigned(fixture.channelId, closeReq.metadata!, 60_000n);
+    expect(fixture.store.getChannel(fixture.channelId)?.deferredServiceAttribution ?? null).toBeNull();
+  });
+
+  it('restores verifiedCost with deferred spend across restart when maxPerRequestUsdc is 0n', async () => {
+    await openTightChannel({ maxPerRequestUsdc: 0n, maxReserveAmountUsdc: 60_000n });
+    fixture.manager.trackRequestService('z1', 'model-a');
+    deliver('z1', 60_000n, 'model-a');
+    await sellerClaims('z1', 60_000n, 60_000n);
+    expect(signed()).toBe(60_000n);
+    expect(fixture.manager.getVerifiedCost(fixture.sellerPeerId)).toBe(60_000n);
+
+    fixture.manager.trackRequestService('z2', 'model-c');
+    deliver('z2', 25_000n, 'model-c');
+    await sellerClaims('z2', 25_000n, 25_000n);
+    expect(signed()).toBe(60_000n);
+    expect(fixture.manager.getVerifiedCost(fixture.sellerPeerId)).toBe(85_000n);
+    expect(fixture.store.getChannel(fixture.channelId)?.deferredServiceAttribution ?? null).not.toBeNull();
+
+    // Restart with zero overdraft window (maxPerRequestUsdc: 0n).
+    fixture.store.close();
+    fixture.store = new ChannelStore(fixture.tempDir);
+    fixture.reserve = 120_000n;
+    fixture.manager = fixture.createManager({ maxPerRequestUsdc: 0n, maxReserveAmountUsdc: 60_000n });
+    vi.spyOn(fixture.manager, 'getBalance').mockImplementation(async () => ({ available: 1_000_000n, reserved: fixture.reserve }));
+    fixture.manager.setChannelDepositReader(async () => fixture.reserve);
+    await fixture.manager.reconcileReserveAmount(fixture.sellerPeerId, fixture.reserve);
+    fixture.sent.length = 0;
+
+    expect(fixture.manager.getVerifiedCost(fixture.sellerPeerId)).toBe(85_000n);
+    await sellerPrompt(85_000n, 60_000n);
+    expect(signed()).toBe(85_000n);
+    expect(storedServiceMap(fixture.channelId).get(getServiceMetadataId('model-c'))?.amount).toBe(25_000n);
+    assertServicesWithinSigned(fixture.channelId, lastNonReserveSpendingAuth().metadata, 85_000n);
+    expect(fixture.store.getChannel(fixture.channelId)?.deferredServiceAttribution ?? null).toBeNull();
+  });
+
+  it('restores verifiedCost across restart when disableMetadataV2Services is true and maxPerRequestUsdc is 0n', async () => {
+    await openTightChannel({
+      maxPerRequestUsdc: 0n,
+      maxReserveAmountUsdc: 60_000n,
+      disableMetadataV2Services: true,
+    });
+    fixture.manager.trackRequestService('d1', 'model-a');
+    deliver('d1', 60_000n, 'model-a');
+    await sellerClaims('d1', 60_000n, 60_000n);
+    expect(signed()).toBe(60_000n);
+    expect(fixture.manager.getVerifiedCost(fixture.sellerPeerId)).toBe(60_000n);
+
+    fixture.manager.trackRequestService('d2', 'model-b');
+    deliver('d2', 25_000n, 'model-b');
+    await sellerClaims('d2', 25_000n, 25_000n);
+    expect(signed()).toBe(60_000n);
+    expect(fixture.manager.getVerifiedCost(fixture.sellerPeerId)).toBe(85_000n);
+    expect(fixture.store.getServiceTotals(fixture.channelId)).toEqual([]);
+    expect(JSON.parse(fixture.store.getChannel(fixture.channelId)!.deferredServiceAttribution!)).toEqual({
+      cumulative: '60000',
+      verifiedCost: '85000',
+      entries: [],
+    });
+
+    // Restart with disableMetadataV2Services: true and zero overdraft window.
+    fixture.store.close();
+    fixture.store = new ChannelStore(fixture.tempDir);
+    fixture.reserve = 120_000n;
+    fixture.manager = fixture.createManager({
+      maxPerRequestUsdc: 0n,
+      maxReserveAmountUsdc: 60_000n,
+      disableMetadataV2Services: true,
+    });
+    vi.spyOn(fixture.manager, 'getBalance').mockImplementation(async () => ({ available: 1_000_000n, reserved: fixture.reserve }));
+    fixture.manager.setChannelDepositReader(async () => fixture.reserve);
+    await fixture.manager.reconcileReserveAmount(fixture.sellerPeerId, fixture.reserve);
+    fixture.sent.length = 0;
+
+    expect(fixture.manager.getVerifiedCost(fixture.sellerPeerId)).toBe(85_000n);
+    await sellerPrompt(85_000n, 60_000n);
+    expect(signed()).toBe(85_000n);
+    expect(fixture.store.getServiceTotals(fixture.channelId)).toEqual([]);
+    expect(fixture.store.getChannel(fixture.channelId)?.deferredServiceAttribution ?? null).toBeNull();
+  });
+});

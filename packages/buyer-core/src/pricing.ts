@@ -93,7 +93,7 @@ export function computeCostUsdc(
   pricing: ServicePricing,
   cachedInputTokens = 0,
 ): bigint {
-  return roundTokenSubtotal(sumTokenCosts(freshInputTokens, outputTokens, pricing, cachedInputTokens));
+  return roundTokenSubtotal(sumTokenCosts(freshInputTokens, outputTokens, pricing, cachedInputTokens)) ?? 0n;
 }
 
 /** The token terms' sum in USD times one million (rates are per million tokens), before rounding. */
@@ -110,12 +110,17 @@ function sumTokenCosts(
   return freshCost + cachedCost + outputCost;
 }
 
-/** Round a `sumTokenCosts` subtotal to USDC base units; a non-finite result is `0n`. */
-function roundTokenSubtotal(subtotal: number): bigint {
+/**
+ * Round a `sumTokenCosts` subtotal to USDC base units; returns `null` when the
+ * subtotal or rounded base-unit count is negative, non-finite, or exceeds safe
+ * JavaScript integer precision.
+ */
+function roundTokenSubtotal(subtotal: number): bigint | null {
+  if (!Number.isFinite(subtotal) || subtotal < 0) return null;
   const costUsd = subtotal / 1_000_000;
-  const costBaseUnits = Math.max(0, Math.round(costUsd * 1_000_000));
-  if (!Number.isFinite(costBaseUnits)) return 0n;
-  return BigInt(costBaseUnits);
+  const costBaseUnits = Math.round(costUsd * 1_000_000);
+  if (!Number.isFinite(costBaseUnits) || !Number.isSafeInteger(costBaseUnits)) return null;
+  return BigInt(Math.max(0, costBaseUnits));
 }
 
 /** Token counts as `parseResponseUsage` reads them: the input count includes its cached tokens. */
@@ -127,11 +132,20 @@ export interface UsageCounts {
   freshInputTokens?: bigint | number;
 }
 
-/** Priced token usage: its USDC cost in base units, and whether any count met a positive rate. */
-export interface PricedUsage {
-  costUsdc: bigint;
-  priced: boolean;
-}
+/** Maximum token count safely representable as an exact JavaScript integer. */
+export const MAX_SAFE_TOKEN_COUNT = BigInt(Number.MAX_SAFE_INTEGER);
+
+/** Reason why `priceUsageUsdc` rejected token counts or pricing arithmetic. */
+export type PricedUsageInvalidReason = 'invalid_count' | 'invalid_pricing' | 'overflow';
+
+/**
+ * Priced token usage: either valid (with USDC cost in base units and whether
+ * any count met a positive rate), or invalid/overflowed (`valid: false`) so
+ * callers never mistake overflow or out-of-range counts for valid free usage.
+ */
+export type PricedUsage =
+  | { valid: true; costUsdc: bigint; priced: boolean }
+  | { valid: false; reason: PricedUsageInvalidReason; costUsdc: 0n; priced: false };
 
 /** Clamp a token count to a non-negative integer BigInt; non-finite or non-positive numbers become 0n. */
 function nonNegativeTokenCount(value: bigint | number): bigint {
@@ -157,33 +171,141 @@ export function freshInputTokens(
   return input > cached ? input - cached : 0n;
 }
 
-/** Convert a non-negative BigInt count to a finite Number, returning null on IEEE-754 overflow. */
-function finiteTokenNumber(count: bigint): number | null {
-  const num = Number(count);
-  return Number.isFinite(num) ? num : null;
+/** Validate a token count as a non-negative safe integer, distinguishing invalid values from overflow. */
+function validateSafeTokenCount(
+  value: bigint | number,
+): { ok: true; value: number } | { ok: false; reason: 'invalid_count' | 'overflow' } {
+  if (typeof value === 'bigint') {
+    if (value < 0n) return { ok: false, reason: 'invalid_count' };
+    if (value > MAX_SAFE_TOKEN_COUNT) return { ok: false, reason: 'overflow' };
+    return { ok: true, value: Number(value) };
+  }
+  if (!Number.isFinite(value) || value < 0 || !Number.isInteger(value)) {
+    return { ok: false, reason: 'invalid_count' };
+  }
+  if (!Number.isSafeInteger(value)) {
+    return { ok: false, reason: 'overflow' };
+  }
+  return { ok: true, value };
+}
+
+export function isValidTokenRate(rate: number): boolean {
+  return Number.isFinite(rate) && rate >= 0;
+}
+
+/** Whether two `ServicePricing` snapshots carry identical token rate fields. */
+export function sameServicePricing(a: ServicePricing | null | undefined, b: ServicePricing | null | undefined): boolean {
+  if (!a && !b) return true;
+  if (!a || !b) return false;
+  return a.inputUsdPerMillion === b.inputUsdPerMillion
+    && a.outputUsdPerMillion === b.outputUsdPerMillion
+    && a.cachedInputUsdPerMillion === b.cachedInputUsdPerMillion;
+}
+
+/** Whether two `ServicePricing` snapshots carry identical effective rates (treating unset cached rate as input rate). */
+export function sameEffectiveServicePricing(a: ServicePricing | null | undefined, b: ServicePricing | null | undefined): boolean {
+  if (!a && !b) return true;
+  if (!a || !b) return false;
+  const aCached = a.cachedInputUsdPerMillion ?? a.inputUsdPerMillion;
+  const bCached = b.cachedInputUsdPerMillion ?? b.inputUsdPerMillion;
+  return a.inputUsdPerMillion === b.inputUsdPerMillion
+    && a.outputUsdPerMillion === b.outputUsdPerMillion
+    && aCached === bCached;
+}
+
+/**
+ * Whether every token rate component of `quote` (input, output, and effective
+ * cached input) is valid and at or below `ceiling`. Used to ensure a live 402
+ * token quote can match or lower an announced rate, never raise it.
+ */
+export function isPricingWithinCeiling(quote: ServicePricing, ceiling: ServicePricing): boolean {
+  const quoteCached = quote.cachedInputUsdPerMillion ?? quote.inputUsdPerMillion;
+  const ceilingCached = ceiling.cachedInputUsdPerMillion ?? ceiling.inputUsdPerMillion;
+  if (
+    !isValidTokenRate(quote.inputUsdPerMillion)
+    || !isValidTokenRate(quote.outputUsdPerMillion)
+    || !isValidTokenRate(quoteCached)
+    || !isValidTokenRate(ceiling.inputUsdPerMillion)
+    || !isValidTokenRate(ceiling.outputUsdPerMillion)
+    || !isValidTokenRate(ceilingCached)
+  ) {
+    return false;
+  }
+  return quote.inputUsdPerMillion <= ceiling.inputUsdPerMillion
+    && quote.outputUsdPerMillion <= ceiling.outputUsdPerMillion
+    && quoteCached <= ceilingCached;
+}
+
+/**
+ * Clamp each token rate component of `quote` (input, output, and effective
+ * cached input) to at most `ceiling`. Non-finite or negative quote components
+ * fall back to `ceiling`.
+ */
+export function clampPricingToCeiling(quote: ServicePricing, ceiling: ServicePricing): ServicePricing {
+  const input = isValidTokenRate(quote.inputUsdPerMillion)
+    ? Math.min(quote.inputUsdPerMillion, ceiling.inputUsdPerMillion)
+    : ceiling.inputUsdPerMillion;
+  const output = isValidTokenRate(quote.outputUsdPerMillion)
+    ? Math.min(quote.outputUsdPerMillion, ceiling.outputUsdPerMillion)
+    : ceiling.outputUsdPerMillion;
+  const ceilingCached = ceiling.cachedInputUsdPerMillion ?? ceiling.inputUsdPerMillion;
+  const quoteCached = quote.cachedInputUsdPerMillion ?? quote.inputUsdPerMillion;
+  const cached = isValidTokenRate(quoteCached)
+    ? Math.min(quoteCached, ceilingCached)
+    : ceilingCached;
+  const preserveCached = ceiling.cachedInputUsdPerMillion !== undefined || cached !== input;
+  return {
+    inputUsdPerMillion: input,
+    outputUsdPerMillion: output,
+    ...(preserveCached ? { cachedInputUsdPerMillion: cached } : {}),
+  };
 }
 
 /**
  * Price token usage as `parseResponseUsage` (`UsageTally`) reads it, cached input at the
  * service's cached price, and say whether any token count met a positive rate (even if
- * `costUsdc` rounds to `0n`). A negative or non-finite count is priced as 0, fractional
- * number counts are truncated toward zero, and a count or cost product beyond IEEE-754
- * finite range fails closed and prices the whole usage at `{ costUsdc: 0n, priced: false }`.
+ * `costUsdc` rounds to `0n`). Negative, non-finite, non-integer, or inconsistent
+ * (`freshInputTokens > inputTokens`) counts return `{ valid: false, reason: 'invalid_count', ... }`;
+ * invalid rates return `{ valid: false, reason: 'invalid_pricing', ... }`; and counts or
+ * rounded subtotals exceeding safe JavaScript integer precision return
+ * `{ valid: false, reason: 'overflow', ... }` — never indistinguishable from valid free usage.
  */
 export function priceUsageUsdc(usage: UsageCounts, pricing: ServicePricing): PricedUsage {
-  const fresh = finiteTokenNumber(freshInputTokens(usage));
-  const cached = finiteTokenNumber(nonNegativeTokenCount(usage.cachedInputTokens));
-  const output = finiteTokenNumber(nonNegativeTokenCount(usage.outputTokens));
-  if (fresh === null || cached === null || output === null) {
-    return { costUsdc: 0n, priced: false };
+  const cachedPrice = pricing.cachedInputUsdPerMillion ?? pricing.inputUsdPerMillion;
+  if (
+    !isValidTokenRate(pricing.inputUsdPerMillion)
+    || !isValidTokenRate(pricing.outputUsdPerMillion)
+    || !isValidTokenRate(cachedPrice)
+  ) {
+    return { valid: false, reason: 'invalid_pricing', costUsdc: 0n, priced: false };
   }
-  const subtotal = sumTokenCosts(fresh, output, pricing, cached);
-  if (!Number.isFinite(subtotal)) {
-    return { costUsdc: 0n, priced: false };
+  const inputRes = validateSafeTokenCount(usage.inputTokens);
+  if (!inputRes.ok) return { valid: false, reason: inputRes.reason, costUsdc: 0n, priced: false };
+  const cachedRes = validateSafeTokenCount(usage.cachedInputTokens);
+  if (!cachedRes.ok) return { valid: false, reason: cachedRes.reason, costUsdc: 0n, priced: false };
+  const outputRes = validateSafeTokenCount(usage.outputTokens);
+  if (!outputRes.ok) return { valid: false, reason: outputRes.reason, costUsdc: 0n, priced: false };
+
+  let fresh: number;
+  if (usage.freshInputTokens !== undefined) {
+    const freshRes = validateSafeTokenCount(usage.freshInputTokens);
+    if (!freshRes.ok) return { valid: false, reason: freshRes.reason, costUsdc: 0n, priced: false };
+    if (freshRes.value > inputRes.value) {
+      return { valid: false, reason: 'invalid_count', costUsdc: 0n, priced: false };
+    }
+    fresh = freshRes.value;
+  } else {
+    fresh = inputRes.value > cachedRes.value ? inputRes.value - cachedRes.value : 0;
+  }
+
+  const costUsdc = roundTokenSubtotal(sumTokenCosts(fresh, outputRes.value, pricing, cachedRes.value));
+  if (costUsdc === null) {
+    return { valid: false, reason: 'overflow', costUsdc: 0n, priced: false };
   }
   return {
-    costUsdc: roundTokenSubtotal(subtotal),
-    priced: hasPricedTokens(fresh, output, pricing, cached),
+    valid: true,
+    costUsdc,
+    priced: hasPricedTokens(fresh, outputRes.value, pricing, cachedRes.value),
   };
 }
 
@@ -194,7 +316,8 @@ export function priceUsageUsdc(usage: UsageCounts, pricing: ServicePricing): Pri
  * fresh = input − cached, so a worker's counts, which carry no fresh figure, price the same.
  */
 export function computeUsageCostUsdc(usage: UsageCounts, pricing: ServicePricing): bigint {
-  return priceUsageUsdc(usage, pricing).costUsdc;
+  const priced = priceUsageUsdc(usage, pricing);
+  return priced.valid ? priced.costUsdc : 0n;
 }
 
 /**
