@@ -19,6 +19,12 @@ export interface BlockRangeOptions {
    * is resolved by the node at query time.
    */
   openEnded?: boolean;
+  /**
+   * Maximum number of windows in flight at once after the first window calibrates
+   * the RPC's accepted width (default 1 = sequential). Results are still passed to
+   * `onChunk` / concatenated in strict ascending block order.
+   */
+  concurrency?: number;
 }
 
 /**
@@ -111,12 +117,92 @@ function narrowerWindow(error: unknown, width: number): number | null {
 }
 
 /**
- * Run `query` over `[fromBlock, toBlock]` in sequential windows of at most
- * `chunkBlocks` blocks and concatenate the results in block order. A window
- * the RPC refuses as too wide (`isLogRangeLimitError`) is retried narrower, at
- * the RPC's named limit or half the width, down to a single block; later
- * windows keep the narrower width. Any other error, or a one-block window
- * refused, is thrown.
+ * Stream `query` over `[fromBlock, toBlock]` in ascending windows of at most
+ * `chunkBlocks` blocks, passing each window's results to `onChunk` without
+ * retaining earlier windows in memory. A window the RPC refuses as too wide
+ * (`isLogRangeLimitError`) is retried narrower, at the RPC's named limit or
+ * half the width, down to a single block; later windows keep the narrower width.
+ * When `concurrency > 1`, the first window calibrates `width` sequentially and
+ * subsequent waves run up to `concurrency` windows in flight while still
+ * delivering `onChunk` strictly in ascending block order. Any other error, or a
+ * one-block window refused, is thrown.
+ */
+export async function forEachBlockChunk<T>(
+  fromBlock: number,
+  toBlock: number,
+  query: (fromBlock: number, toBlock: number | 'latest') => Promise<readonly T[]>,
+  onChunk: (found: readonly T[], fromBlock: number, toBlock: number | 'latest') => void | Promise<void>,
+  options: BlockRangeOptions = {},
+): Promise<void> {
+  const chunkBlocks = options.chunkBlocks ?? DEFAULT_LOG_QUERY_CHUNK_BLOCKS;
+  const concurrency = options.concurrency ?? 1;
+  assertBlockNumber(fromBlock, 'fromBlock');
+  assertBlockNumber(toBlock, 'toBlock');
+  if (!Number.isSafeInteger(chunkBlocks) || chunkBlocks < 1) {
+    throw new Error(`chunkBlocks must be a positive integer, got ${chunkBlocks}`);
+  }
+  if (!Number.isSafeInteger(concurrency) || concurrency < 1) {
+    throw new Error(`concurrency must be a positive integer, got ${concurrency}`);
+  }
+  if (fromBlock > toBlock) {
+    // A head snapshot below the floor may simply be stale; let the node decide.
+    if (options.openEnded) {
+      await onChunk(await query(fromBlock, 'latest'), fromBlock, 'latest');
+    }
+    return;
+  }
+  let width = chunkBlocks;
+  let calibrated = false;
+  for (let start = fromBlock; start <= toBlock;) {
+    const waveSize = calibrated ? concurrency : 1;
+    if (waveSize === 1) {
+      const end = Math.min(start + width - 1, toBlock);
+      const endTag: number | 'latest' = end === toBlock && options.openEnded ? 'latest' : end;
+      let found: readonly T[];
+      try {
+        found = await query(start, endTag);
+      } catch (error) {
+        const narrower = narrowerWindow(error, end - start + 1);
+        if (narrower === null) throw error;
+        width = narrower;
+        continue;
+      }
+      calibrated = true;
+      await onChunk(found, start, endTag);
+      start = end + 1;
+      continue;
+    }
+
+    const wave: Array<{ start: number; end: number; endTag: number | 'latest' }> = [];
+    for (let cursor = start; cursor <= toBlock && wave.length < waveSize;) {
+      const end = Math.min(cursor + width - 1, toBlock);
+      const endTag: number | 'latest' = end === toBlock && options.openEnded ? 'latest' : end;
+      wave.push({ start: cursor, end, endTag });
+      cursor = end + 1;
+    }
+    const settled = await Promise.allSettled(wave.map((w) => query(w.start, w.endTag)));
+    for (let i = 0; i < wave.length; i += 1) {
+      const w = wave[i]!;
+      const outcome = settled[i]!;
+      if (outcome.status === 'fulfilled') {
+        await onChunk(outcome.value, w.start, w.endTag);
+        start = w.end + 1;
+        continue;
+      }
+      const narrower = narrowerWindow(outcome.reason, w.end - w.start + 1);
+      if (narrower === null) throw outcome.reason;
+      width = Math.min(width, narrower);
+      break;
+    }
+  }
+}
+
+/**
+ * Run `query` over `[fromBlock, toBlock]` in windows of at most `chunkBlocks`
+ * blocks and concatenate the results in block order. A window the RPC refuses
+ * as too wide (`isLogRangeLimitError`) is retried narrower, at the RPC's named
+ * limit or half the width, down to a single block; later windows keep the
+ * narrower width. Any other error, or a one-block window refused, is thrown.
  */
 export async function queryInBlockChunks<T>(
   fromBlock: number,
@@ -124,33 +210,16 @@ export async function queryInBlockChunks<T>(
   query: (fromBlock: number, toBlock: number | 'latest') => Promise<readonly T[]>,
   options: BlockRangeOptions = {},
 ): Promise<T[]> {
-  const chunkBlocks = options.chunkBlocks ?? DEFAULT_LOG_QUERY_CHUNK_BLOCKS;
-  assertBlockNumber(fromBlock, 'fromBlock');
-  assertBlockNumber(toBlock, 'toBlock');
-  if (!Number.isSafeInteger(chunkBlocks) || chunkBlocks < 1) {
-    throw new Error(`chunkBlocks must be a positive integer, got ${chunkBlocks}`);
-  }
   const results: T[] = [];
-  if (fromBlock > toBlock) {
-    // A head snapshot below the floor may simply be stale; let the node decide.
-    return options.openEnded ? [...await query(fromBlock, 'latest')] : results;
-  }
-  let width = chunkBlocks;
-  for (let start = fromBlock; start <= toBlock;) {
-    const end = Math.min(start + width - 1, toBlock);
-    const isLast = end === toBlock;
-    let found: readonly T[];
-    try {
-      found = await query(start, isLast && options.openEnded ? 'latest' : end);
-    } catch (error) {
-      const narrower = narrowerWindow(error, end - start + 1);
-      if (narrower === null) throw error;
-      width = narrower;
-      continue;
-    }
-    results.push(...found);
-    start = end + 1;
-  }
+  await forEachBlockChunk(
+    fromBlock,
+    toBlock,
+    query,
+    (found) => {
+      results.push(...found);
+    },
+    options,
+  );
   return results;
 }
 

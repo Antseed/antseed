@@ -1,5 +1,5 @@
-import { AbiCoder, Contract, EventLog, getAddress, type Provider } from 'ethers'
-import { decodeSpendingAuthMetadata, getServiceMetadataId, queryInBlockChunks } from '@antseed/node/payments'
+import { AbiCoder, Contract, EventLog, Interface, getAddress, type Provider } from 'ethers'
+import { decodeSpendingAuthMetadata, forEachBlockChunk, getServiceMetadataId, queryInBlockChunks } from '@antseed/node/payments'
 
 /**
  * Settled volume per seller and service, read from the SpendingAuth metadata each `ChannelSettled`
@@ -115,6 +115,10 @@ export function serviceRevenueBySeller(
 export const CHANNEL_SETTLED_ABI = [
   'event ChannelSettled(bytes32 indexed channelId, address indexed buyer, address indexed seller, uint128 cumulativeAmount, uint128 delta, uint128 totalSettled, uint256 platformFee, bytes metadata)',
 ] as const
+
+const CHANNEL_SETTLED_INTERFACE = new Interface(CHANNEL_SETTLED_ABI)
+const CHANNEL_SETTLED_TOPIC = CHANNEL_SETTLED_INTERFACE.getEvent('ChannelSettled')!.topicHash
+const SETTLED_SCAN_CONCURRENCY = 6
 
 
 /**
@@ -316,15 +320,116 @@ export async function readSettledVolume(input: {
   blocks: { fromBlock: number; toBlock: number }
   lookbackFromBlock: number
   chunkBlocks?: number
-  /** The `ChannelSettled` scan of a block range (tests); `scanChannelSettlements` by default. */
+  /** The `ChannelSettled` scan of a block range (tests); streaming `provider.getLogs` by default. */
   scan?: (fromBlock: number, toBlock: number) => Promise<ChannelSettledLog[]>
 }): Promise<SettledVolume> {
   const { provider, channelsAddress, blocks } = input
-  const scan = input.scan ?? ((from: number, to: number) => scanChannelSettlements(provider, channelsAddress, from, to, input.chunkBlocks))
-  const logs = await scan(blocks.fromBlock, blocks.toBlock)
+  if (input.scan) {
+    const logs = await input.scan(blocks.fromBlock, blocks.toBlock)
+    const sweepFrom = Math.max(input.channelsDeployBlock, input.lookbackFromBlock)
+    const lookback = logs.length === 0 || sweepFrom >= blocks.fromBlock ? [] : await input.scan(sweepFrom, blocks.fromBlock - 1)
+    return settledVolume(serviceRevenueBySeller(logs, blocks, channelPredecessors(lookback, logs, blocks.fromBlock)), settledTotal(logs, blocks))
+  }
+
+  // Stream `ChannelSettled` chunks instead of holding tens of thousands of raw ethers EventLog objects in RAM.
+  interface DecodedWindowSettlement {
+    channel: string
+    seller: string
+    services: SettledServiceAmount[]
+    delta: bigint
+    blockNumber: number
+    logIndex: number
+  }
+  const windowEvents: DecodedWindowSettlement[] = []
+  const windowChannels = new Set<string>()
+  let total = 0n
+  const chunkOpts = {
+    ...(input.chunkBlocks !== undefined ? { chunkBlocks: input.chunkBlocks } : {}),
+    concurrency: SETTLED_SCAN_CONCURRENCY,
+  }
+
+  await forEachBlockChunk(
+    blocks.fromBlock,
+    blocks.toBlock,
+    (start, end) => provider.getLogs({ address: channelsAddress, topics: [CHANNEL_SETTLED_TOPIC], fromBlock: start, toBlock: end }),
+    (rawLogs) => {
+      for (const log of rawLogs) {
+        if (log.blockNumber < blocks.fromBlock || log.blockNumber > blocks.toBlock) continue
+        const parsed = CHANNEL_SETTLED_INTERFACE.parseLog({ topics: [...log.topics], data: log.data })
+        if (!parsed) continue
+        const delta = BigInt(parsed.args[4])
+        total += delta
+        const services = decodeSettledServices(String(parsed.args[7]))
+        if (!services || services.length === 0) continue
+        const channel = String(parsed.args[0]).toLowerCase()
+        windowChannels.add(channel)
+        windowEvents.push({
+          channel,
+          seller: getAddress(String(parsed.args[2])),
+          services,
+          delta,
+          blockNumber: log.blockNumber,
+          logIndex: log.index,
+        })
+      }
+    },
+    chunkOpts,
+  )
+
+  const predecessors = new Map<string, Map<string, bigint>>()
   const sweepFrom = Math.max(input.channelsDeployBlock, input.lookbackFromBlock)
-  const lookback = logs.length === 0 || sweepFrom >= blocks.fromBlock ? [] : await scan(sweepFrom, blocks.fromBlock - 1)
-  return settledVolume(serviceRevenueBySeller(logs, blocks, channelPredecessors(lookback, logs, blocks.fromBlock)), settledTotal(logs, blocks))
+  if (windowChannels.size > 0 && sweepFrom < blocks.fromBlock) {
+    await forEachBlockChunk(
+      sweepFrom,
+      blocks.fromBlock - 1,
+      (start, end) => provider.getLogs({ address: channelsAddress, topics: [CHANNEL_SETTLED_TOPIC], fromBlock: start, toBlock: end }),
+      (rawLogs) => {
+        for (const log of rawLogs) {
+          if (log.blockNumber >= blocks.fromBlock) continue
+          const topicChannel = log.topics[1]?.toLowerCase()
+          if (!topicChannel || !windowChannels.has(topicChannel)) continue
+          const parsed = CHANNEL_SETTLED_INTERFACE.parseLog({ topics: [...log.topics], data: log.data })
+          if (!parsed) continue
+          const services = decodeSettledServices(String(parsed.args[7]))
+          if (!services || services.length === 0) continue
+          let amounts = predecessors.get(topicChannel)
+          if (!amounts) predecessors.set(topicChannel, amounts = new Map())
+          for (const service of services) {
+            const before = amounts.get(service.serviceId) ?? 0n
+            if (service.cumulativeAmount > before) amounts.set(service.serviceId, service.cumulativeAmount)
+          }
+        }
+      },
+      chunkOpts,
+    )
+  }
+
+  windowEvents.sort((left, right) => left.blockNumber - right.blockNumber || left.logIndex - right.logIndex)
+  const lastByChannel = new Map<string, Map<string, bigint>>(
+    [...predecessors].map(([channel, amounts]) => [channel, new Map(amounts)]),
+  )
+  const revenue = new Map<string, Map<string, bigint>>()
+  for (const event of windowEvents) {
+    const previous = lastByChannel.get(event.channel) ?? new Map<string, bigint>()
+    const current = new Map(previous)
+    const growth = new Map<string, bigint>()
+    for (const service of event.services) {
+      const before = previous.get(service.serviceId) ?? 0n
+      current.set(service.serviceId, service.cumulativeAmount > before ? service.cumulativeAmount : before)
+      const grew = service.cumulativeAmount - before
+      if (grew > 0n) growth.set(service.serviceId, (growth.get(service.serviceId) ?? 0n) + grew)
+    }
+    lastByChannel.set(event.channel, current)
+    const grewInAll = [...growth.values()].reduce((sum, grew) => sum + grew, 0n)
+    for (const [serviceId, grew] of growth) {
+      const earned = grewInAll <= event.delta ? grew : event.delta - (grewInAll - grew)
+      if (earned <= 0n) continue
+      let bySeller = revenue.get(event.seller)
+      if (!bySeller) revenue.set(event.seller, bySeller = new Map())
+      bySeller.set(serviceId, (bySeller.get(serviceId) ?? 0n) + earned)
+    }
+  }
+  return settledVolume(revenue, total)
 }
 
 /** Each model's usage share in one finished epoch (`readSettledVolume`). */

@@ -1,8 +1,8 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
-import { AbiCoder, getAddress } from 'ethers'
+import { AbiCoder, Interface, getAddress } from 'ethers'
 import { encodeMetadata, getServiceMetadataId } from '@antseed/node/payments'
-import { channelPredecessors, decodeSettledServices, modelUsageShare, readSettledVolume, serviceRevenueBySeller, settledTotal, settledVolume, type ChannelSettledLog } from './usage-share.js'
+import { CHANNEL_SETTLED_ABI, channelPredecessors, decodeSettledServices, modelUsageShare, readSettledVolume, serviceRevenueBySeller, settledTotal, settledVolume, type ChannelSettledLog } from './usage-share.js'
 
 const SELLER_A = '0x' + 'a1'.repeat(20)
 const SELLER_B = '0x' + 'b2'.repeat(20)
@@ -196,4 +196,53 @@ test('a model is top-used only above 10% of the volume, exactly', () => {
   // Metadata ids are case-sensitive: a spelling the seller did not advertise counts nothing.
   assert.equal(modelUsageShare(volume(500n, 500n), 'model-a', ['model-a']).modelVolume, 0n)
   assert.equal(modelUsageShare(volume(0n, 0n), 'model-a', ['Model-A']).topUsed, false)
+})
+
+test('streaming readSettledVolume over provider.getLogs matches serviceRevenueBySeller and skips non-window lookback channels', async () => {
+  const iface = new Interface(CHANNEL_SETTLED_ABI)
+  const ev = iface.getEvent('ChannelSettled')!
+  const buyer = '0x' + '11'.repeat(20)
+  const makeRaw = (entry: ChannelSettledLog) => {
+    const encoded = iface.encodeEventLog(ev, [entry.channelId, buyer, entry.seller, 0n, entry.delta, 0n, 0n, entry.metadata])
+    return { topics: encoded.topics, data: encoded.data, blockNumber: entry.blockNumber, index: entry.logIndex }
+  }
+  const allEntries: ChannelSettledLog[] = [
+    // Unrelated old channel in lookback with malformed metadata: must be skipped by topic filter before decoding.
+    log('99', SELLER_B, '0xdeadbeef', 150, 0, 500n),
+    // Predecessor of channel 01 before the window.
+    log('01', SELLER_A, v5([['Model-A', 100n]]), 160, 0, 100n),
+    // Window settlements: channel 01 grows by 250, channel 02 has unattributed delta 50.
+    log('01', SELLER_A, v5([['Model-A', 350n]]), 210, 1, 250n),
+    log('02', SELLER_B, '0x', 220, 0, 50n),
+  ]
+  const rawLogs = allEntries.map(makeRaw)
+  const queried: Array<[number, number]> = []
+  const provider = {
+    async getLogs(filter: { fromBlock: number; toBlock: number }) {
+      queried.push([filter.fromBlock, filter.toBlock])
+      return rawLogs.filter((l) => l.blockNumber >= filter.fromBlock && l.blockNumber <= filter.toBlock)
+    },
+  }
+  const window = { fromBlock: 200, toBlock: 299 }
+  const streamed = await readSettledVolume({
+    provider: provider as never,
+    channelsAddress: '0x' + '0c'.repeat(20),
+    channelsDeployBlock: 100,
+    blocks: window,
+    lookbackFromBlock: 120,
+    chunkBlocks: 40,
+  })
+  const reference = settledVolume(
+    serviceRevenueBySeller(
+      allEntries.filter((e) => e.blockNumber >= window.fromBlock),
+      window,
+      channelPredecessors(allEntries.filter((e) => e.blockNumber < window.fromBlock), allEntries.filter((e) => e.blockNumber >= window.fromBlock), window.fromBlock),
+    ),
+    settledTotal(allEntries.filter((e) => e.blockNumber >= window.fromBlock), window),
+  )
+  assert.equal(streamed.total, reference.total)
+  assert.deepEqual([...streamed.byService], [...reference.byService])
+  assert.equal(streamed.byService.get(getServiceMetadataId('Model-A').toLowerCase()), 250n)
+  assert.equal(streamed.total, 300n)
+  assert.ok(queried.length >= 4)
 })

@@ -2,6 +2,7 @@ import { describe, expect, it, vi } from 'vitest';
 import { JsonRpcProvider } from 'ethers';
 import {
   DEFAULT_LOG_QUERY_CHUNK_BLOCKS,
+  forEachBlockChunk,
   isLogRangeLimitError,
   logRangeLimitHint,
   queryInBlockChunks,
@@ -83,6 +84,43 @@ describe('log scans against a range-limited RPC', () => {
     // 4,996 → 1,000 → 500 → … → 1, then the one-block window's refusal is thrown.
     expect(always.mock.calls.at(-1)).toEqual([5, 5]);
     expect(always.mock.calls.length).toBeLessThan(15);
+  });
+  it('streams chunks with bounded concurrency in strict ascending block order and shrinks mid-wave without skipping blocks', async () => {
+    const emitted: Array<[number, number]> = [];
+    let maxInFlight = 0;
+    let inFlight = 0;
+    const query = async (from: number, to: number | 'latest') => {
+      const end = to === 'latest' ? from : to;
+      const span = end - from + 1;
+      inFlight += 1;
+      if (inFlight > maxInFlight) maxInFlight = inFlight;
+      await new Promise((r) => setTimeout(r, 1));
+      inFlight -= 1;
+      // Initial cap 1,000, then tighter 500 cap on blocks >= 2,500 (e.g. dense logs).
+      if (span > 1_000) throw new Error('Block range too large: maximum 1000 blocks');
+      if (end >= 2_500 && span > 500) throw new Error('query returned more than 10000 results');
+      return [`${from}-${end}`];
+    };
+    const seen: string[] = [];
+    await forEachBlockChunk(
+      0,
+      3_999,
+      query,
+      (chunk, from, to) => {
+        emitted.push([from, to as number]);
+        seen.push(...chunk);
+      },
+      { chunkBlocks: 10_000, concurrency: 3 },
+    );
+    expect(maxInFlight).toBeGreaterThan(1);
+    expect(maxInFlight).toBeLessThanOrEqual(3);
+    // Strict contiguous ascending coverage of [0, 3999] with zero gaps or duplicates.
+    expect(emitted[0]![0]).toBe(0);
+    expect(emitted.at(-1)![1]).toBe(3_999);
+    for (let i = 1; i < emitted.length; i += 1) {
+      expect(emitted[i]![0]).toBe(emitted[i - 1]![1] + 1);
+    }
+    expect(seen.length).toBe(emitted.length);
   });
 });
 
