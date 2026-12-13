@@ -6,6 +6,8 @@ import type { VerificationV2Suite } from '@antseed/node/payments'
 import type { AntseedConfig } from '../../../config/types.js'
 import { readAuditWindow } from '../../../verifier/audit-window.js'
 import { readVerifierRunManifest, type VerifierRunManifestV1 } from '../../../verifier/audit-artifacts.js'
+import { loadEpochState } from '../../../verifier/epoch-plan.js'
+import { closeFinishedWindowsRecovering } from '../../../verifier/first-look-recovery.js'
 import {
   modelAuditLedgerPath, prepareModelAudits, readModelAuditLedger, writeModelAuditEvidence, writeModelAuditLedger,
   type AuditPublicationV1, type PreparedModelAudit,
@@ -136,12 +138,36 @@ export async function submitV2(input: SubmitV2Input): Promise<SubmitV2Result> {
     const auditedFirstBlock = audited === epoch ? firstBlock
       : Number(await suite.boundaries.firstBlockAtOrAfter(await suite.registry.epochStartTime(audited), deployBlock) ?? deployBlock)
 
-    const { audits: prepared } = await prepareModelAudits({
+    // Close audit windows whose sellers are all finished (or that the end of the epoch closes), matching M003 submit.
+    if (!input.dryRun) {
+      const [auditedEndsAt, latestBlock] = await Promise.all([
+        suite.registry.epochStartTime(audited + 1n),
+        suite.provider.getBlock('latest'),
+      ])
+      const chainTime = latestBlock ? Number(latestBlock.timestamp) : Math.floor(Date.now() / 1000)
+      const secondsLeftInEpoch = Number(auditedEndsAt) - chainTime
+      const epochState = await loadEpochState(evidenceDir, manifest.epoch, input.testTiming)
+      for (const closed of await closeFinishedWindowsRecovering({
+        evidenceDir, epoch: manifest.epoch, state: epochState, secondsLeftInEpoch, timing: input.testTiming,
+      })) console.log(chalk.green(`${closed.model}: audit window closed (${closed.closeReason})`))
+    }
+
+    const { audits: prepared, excluded } = await prepareModelAudits({
       evidenceDir, banksDir, manifest, auditor: address,
       resolveAgentOwner: (agentId) => suite.agentOwner(agentId),
       config: input.config.verifier,
       auditWindow: (model) => readAuditWindow(evidenceDir, manifest.epoch, model),
     })
+    if (excluded.length > 0) {
+      const byReason = new Map<string, number>()
+      for (const entry of excluded) {
+        const key = `${entry.model}: ${entry.reason}`
+        byReason.set(key, (byReason.get(key) ?? 0) + 1)
+      }
+      for (const [key, count] of byReason) {
+        console.log(chalk.dim(`Held back ${count} seller(s) — ${key}`))
+      }
+    }
 
     const signer = input.dryRun ? null : input.signer
     if (!input.dryRun && !signer) throw new Error('a signer is required to submit')
