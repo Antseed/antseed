@@ -46,6 +46,8 @@ import {
   reportedSuccessPrior,
   adaptiveFirstTokenTimeoutMs,
   sanitizePeerDisplayName,
+  bytesToHex,
+  hexToBytes,
   speechOfferUsdPerCharacter,
   speechVoiceProblem,
   type AntseedNode,
@@ -76,6 +78,7 @@ import {
 } from '@antseed/node'
 import { encodeServedSelection, ROUTE_SELECTION_HEADER, type RouteSelection, type ServedSelection } from './route-selection.js'
 import { canonicalModelKey } from '@antseed/node/model-identity'
+import { decodeMetadata, encodeMetadata } from '@antseed/node/discovery'
 import {
   createStreamingAdapter,
   detectRequestServiceApiProtocol,
@@ -1190,6 +1193,114 @@ const PROTOCOL_TRANSFORMS: Record<string, ProtocolTransformStrategy> = {
 }
 
 /**
+ * The hex of `metadata` as signed (`encodeMetadata`: body and signature), or null when it is unsigned or does not
+ * encode, such as the partial metadata an older state file rebuilt.
+ */
+function signedMetadataHex(metadata: PeerMetadata | undefined): string | null {
+  if (!metadata?.signature) return null
+  try {
+    return bytesToHex(encodeMetadata(metadata))
+  } catch {
+    return null
+  }
+}
+
+/**
+ * The `discoveredPeers` rows of buyer.state.json: what the dashboard, the hosts and verifier runs read without their
+ * own DHT node. parsePersistedPeers reads them back. Exported for unit testing.
+ */
+export function buildPersistedPeers(peers: readonly PeerInfo[]): Array<Record<string, unknown>> {
+  return peers.map((p) => {
+    // Extract service names from providerPricing entries.
+    const services: string[] = []
+    if (p.providerPricing) {
+      for (const entry of Object.values(p.providerPricing)) {
+        if (entry.services) {
+          services.push(...Object.keys(entry.services))
+        }
+      }
+    }
+    return {
+      peerId: p.peerId,
+      displayName: p.displayName ?? null,
+      publicAddress: p.publicAddress ?? null,
+      providers: p.providers,
+      capabilities: p.capabilities ?? p.metadata?.capabilities ?? [],
+      services,
+      providerPricing: p.providerPricing ?? null,
+      providerServiceCategories: p.providerServiceCategories ?? null,
+      providerServiceApiProtocols: p.providerServiceApiProtocols ?? null,
+      providerServiceUnitBillingModels: p.providerServiceUnitBillingModels ?? null,
+      providerServiceCapabilities: p.providerServiceCapabilities ?? null,
+      providerServiceHealth: p.providerServiceHealth ?? null,
+      providerServicePerformance: p.providerServicePerformance ?? null,
+      defaultInputUsdPerMillion: p.defaultInputUsdPerMillion ?? 0,
+      defaultOutputUsdPerMillion: p.defaultOutputUsdPerMillion ?? 0,
+      defaultCachedInputUsdPerMillion: p.defaultCachedInputUsdPerMillion ?? null,
+      maxConcurrency: p.maxConcurrency ?? 0,
+      currentLoad: p.currentLoad ?? null,
+      // On-chain stats read authoritatively by the buyer from AntseedChannels,
+      // the seller pools, usage accounting and the wash-trading registry.
+      // Persisted so CLI/desktop surfaces can render richer UI without their
+      // own duplicate RPC and trust-score implementations. The node already
+      // scored the peer; `onChainReputationScore` is the trust score and
+      // `trust` its breakdown.
+      onChainAgentId: p.onChainAgentId ?? null,
+      onChainChannelCount: p.onChainChannelCount ?? null,
+      onChainGhostCount: p.onChainGhostCount ?? null,
+      onChainTotalVolumeUsdcMicros: p.onChainTotalVolumeUsdcMicros ?? null,
+      onChainLastSettledAtSec: p.onChainLastSettledAtSec ?? null,
+      onChainStakedAtSec: p.onChainStakedAtSec ?? null,
+      onChainUsageEpoch: p.onChainUsageEpoch ?? null,
+      onChainUsageShareBps: p.onChainUsageShareBps ?? null,
+      onChainUsageLastEpochUsdcMicros: p.onChainUsageLastEpochUsdcMicros ?? null,
+      onChainPoolStakeAnts: p.onChainPoolStakeAnts ?? null,
+      onChainPoolPowerShareBps: p.onChainPoolPowerShareBps ?? null,
+      onChainWashFlagged: p.onChainWashFlagged ?? null,
+      onChainWashShareBps: p.onChainWashShareBps ?? null,
+      onChainReputationScore: p.onChainReputationScore ?? null,
+      trust: p.trust ?? null,
+      onChainSybilRisk: p.onChainSybilRisk ?? null,
+      onChainSybilFlags: p.onChainSybilFlags ?? null,
+      onChainStatsFetchedAt: p.onChainStatsFetchedAt ?? null,
+      // Services with a live DIFF verdict on AntseedVerificationResults; their
+      // effective reputation keeps 10%.
+      onChainDiffServices: p.onChainDiffServices ?? null,
+      onChainSameServices: p.onChainSameServices ?? null,
+      onChainBillingFaultServices: p.onChainBillingFaultServices ?? null,
+      onChainVerificationStatus: p.onChainVerificationStatus ?? null,
+      onChainVerificationFetchedAt: p.onChainVerificationFetchedAt ?? null,
+      // Persisted so cold-started buyers can still resolve the facade address
+      // for channelId derivation. See parsePersistedPeers for the round-trip.
+      sellerContract: p.metadata?.sellerContract ?? null,
+      // External ownership claims and buyer-computed proof results. Claim
+      // verification runs asynchronously after discovery, so this may be
+      // null on first sighting and filled by a later peers:discovered update.
+      verifications: p.metadata?.verifications ?? null,
+      verificationResults: p.verificationResults ?? null,
+      // The seller's signed metadata, body and signature, as hex: a verifier run
+      // reads its peers from this file, and the excessive-price check's evidence
+      // is these exact bytes (`captureSignedOffer`). parsePersistedPeers restores
+      // `metadata` from it.
+      signedMetadata: signedMetadataHex(p.metadata),
+      lastSeen: p.lastSeen,
+      lastReachedAt: p.lastReachedAt ?? null,
+    }
+  })
+}
+
+/** Persisted signed metadata hex decoded, or null when absent, malformed or another peer's. */
+function parseSignedMetadata(value: unknown, peerId: string): PeerMetadata | null {
+  if (typeof value !== 'string' || !/^(0x)?(?:[0-9a-fA-F]{2})+$/.test(value)) return null
+  try {
+    const metadata = decodeMetadata(hexToBytes(value.replace(/^0x/, '')))
+    return metadata.peerId.toLowerCase().replace(/^0x/, '') === peerId && metadata.signature ? metadata : null
+  } catch {
+    return null
+  }
+}
+
+/**
  * Parses a buyer.state.json blob into PeerInfo[], dropping entries with
  * missing/invalid peerIds, non-array providers, or lastSeen timestamps older
  * than the carry-forward window. Exported for unit testing.
@@ -1321,7 +1432,7 @@ export function parsePersistedPeers(
     if (typeof entry.onChainStatsFetchedAt === 'number' && Number.isFinite(entry.onChainStatsFetchedAt)) {
       peer.onChainStatsFetchedAt = entry.onChainStatsFetchedAt
     }
-    for (const key of ['onChainDiffServices', 'onChainSameServices'] as const) {
+    for (const key of ['onChainDiffServices', 'onChainSameServices', 'onChainBillingFaultServices'] as const) {
       const services = entry[key]
       if (!Array.isArray(services)) continue
       peer[key] = [...new Set(services
@@ -1334,19 +1445,26 @@ export function parsePersistedPeers(
     if (typeof entry.onChainVerificationFetchedAt === 'number' && Number.isFinite(entry.onChainVerificationFetchedAt)) {
       peer.onChainVerificationFetchedAt = entry.onChainVerificationFetchedAt
     }
+    // The seller's signed metadata, whole: its sellerContract, capabilities and
+    // verifications are signed fields of it, so nothing is added on top, which
+    // would change the bytes its signature covers. A row without it (an older
+    // file) or whose bytes do not decode to this peer gets the partial
+    // metadata below.
+    const signed = parseSignedMetadata(entry.signedMetadata, peerId)
+    if (signed) peer.metadata = signed
     // Carry sellerContract through the persistence layer so the buyer's
     // SellerAddressResolver can return the facade address for facade-fronted
     // peers (e.g. DiemStakingProxy). Without this, the resolver falls back to
     // peerIdToAddress(peerId), the buyer signs channelId derived from the peer
     // wallet, and `reserve()` reverts on-chain with InvalidSignature() because
     // the contract derives channelId from msg.sender (the facade).
-    if (typeof entry.sellerContract === 'string' && entry.sellerContract.length > 0) {
+    if (!signed && typeof entry.sellerContract === 'string' && entry.sellerContract.length > 0) {
       peer.metadata = { ...(peer.metadata ?? {}), sellerContract: entry.sellerContract } as PeerMetadata
     }
-    if (peer.capabilities && peer.capabilities.length > 0) {
+    if (!signed && peer.capabilities && peer.capabilities.length > 0) {
       peer.metadata = { ...(peer.metadata ?? {}), capabilities: [...peer.capabilities] } as PeerMetadata
     }
-    if (entry.verifications && typeof entry.verifications === 'object') {
+    if (!signed && entry.verifications && typeof entry.verifications === 'object') {
       peer.metadata = { ...(peer.metadata ?? {}), verifications: entry.verifications as PeerMetadata['verifications'] } as PeerMetadata
     }
     if (entry.verificationResults && typeof entry.verificationResults === 'object') {
@@ -3194,9 +3312,13 @@ export class BuyerProxy {
     const merged: PeerInfo[] = incoming.map((peer) => {
       const prev = prevById.get(peer.peerId)
       if (!prev) return peer
-      const metadata = peer.metadata || prev.metadata
-        ? { ...(prev.metadata ?? {}), ...(peer.metadata ?? {}) } as PeerMetadata
-        : undefined
+      // A newly signed document replaces the cached one whole: a field the seller
+      // dropped must not carry over onto bytes its new signature does not cover.
+      const metadata = peer.metadata?.signature
+        ? peer.metadata
+        : peer.metadata || prev.metadata
+          ? { ...(prev.metadata ?? {}), ...(peer.metadata ?? {}) } as PeerMetadata
+          : undefined
       const mergedPeer: PeerInfo = {
         ...prev,
         ...peer,
@@ -3245,77 +3367,7 @@ export class BuyerProxy {
   private _peersStatePatch(): Record<string, unknown> {
     // Write discovered peers to buyer.state.json so the dashboard can read them
     // without running its own DHT node.
-    const peers = this._cachedPeers.map((p) => {
-      // Extract service names from providerPricing entries.
-      const services: string[] = []
-      if (p.providerPricing) {
-        for (const entry of Object.values(p.providerPricing)) {
-          if (entry.services) {
-            services.push(...Object.keys(entry.services))
-          }
-        }
-      }
-      return {
-        peerId: p.peerId,
-        displayName: p.displayName ?? null,
-        publicAddress: p.publicAddress ?? null,
-        providers: p.providers,
-        capabilities: p.capabilities ?? p.metadata?.capabilities ?? [],
-        services,
-        providerPricing: p.providerPricing ?? null,
-        providerServiceCategories: p.providerServiceCategories ?? null,
-        providerServiceApiProtocols: p.providerServiceApiProtocols ?? null,
-        providerServiceUnitBillingModels: p.providerServiceUnitBillingModels ?? null,
-        providerServiceCapabilities: p.providerServiceCapabilities ?? null,
-        providerServiceHealth: p.providerServiceHealth ?? null,
-        providerServicePerformance: p.providerServicePerformance ?? null,
-        defaultInputUsdPerMillion: p.defaultInputUsdPerMillion ?? 0,
-        defaultOutputUsdPerMillion: p.defaultOutputUsdPerMillion ?? 0,
-        defaultCachedInputUsdPerMillion: p.defaultCachedInputUsdPerMillion ?? null,
-        maxConcurrency: p.maxConcurrency ?? 0,
-        currentLoad: p.currentLoad ?? null,
-        // On-chain stats read authoritatively by the buyer from AntseedChannels,
-        // the seller pools, usage accounting and the wash-trading registry.
-        // Persisted so CLI/desktop surfaces can render richer UI without their
-        // own duplicate RPC and trust-score implementations. The node already
-        // scored the peer; `onChainReputationScore` is the trust score and
-        // `trust` its breakdown.
-        onChainAgentId: p.onChainAgentId ?? null,
-        onChainChannelCount: p.onChainChannelCount ?? null,
-        onChainGhostCount: p.onChainGhostCount ?? null,
-        onChainTotalVolumeUsdcMicros: p.onChainTotalVolumeUsdcMicros ?? null,
-        onChainLastSettledAtSec: p.onChainLastSettledAtSec ?? null,
-        onChainStakedAtSec: p.onChainStakedAtSec ?? null,
-        onChainUsageEpoch: p.onChainUsageEpoch ?? null,
-        onChainUsageShareBps: p.onChainUsageShareBps ?? null,
-        onChainUsageLastEpochUsdcMicros: p.onChainUsageLastEpochUsdcMicros ?? null,
-        onChainPoolStakeAnts: p.onChainPoolStakeAnts ?? null,
-        onChainPoolPowerShareBps: p.onChainPoolPowerShareBps ?? null,
-        onChainWashFlagged: p.onChainWashFlagged ?? null,
-        onChainWashShareBps: p.onChainWashShareBps ?? null,
-        onChainReputationScore: p.onChainReputationScore ?? null,
-        trust: p.trust ?? null,
-        onChainSybilRisk: p.onChainSybilRisk ?? null,
-        onChainSybilFlags: p.onChainSybilFlags ?? null,
-        onChainStatsFetchedAt: p.onChainStatsFetchedAt ?? null,
-        // Services with a live DIFF verdict on AntseedVerificationResults; their
-        // effective reputation keeps 10%.
-        onChainDiffServices: p.onChainDiffServices ?? null,
-        onChainSameServices: p.onChainSameServices ?? null,
-        onChainVerificationStatus: p.onChainVerificationStatus ?? null,
-        onChainVerificationFetchedAt: p.onChainVerificationFetchedAt ?? null,
-        // Persisted so cold-started buyers can still resolve the facade address
-        // for channelId derivation. See parsePersistedPeers for the round-trip.
-        sellerContract: p.metadata?.sellerContract ?? null,
-        // External ownership claims and buyer-computed proof results. Claim
-        // verification runs asynchronously after discovery, so this may be
-        // null on first sighting and filled by a later peers:discovered update.
-        verifications: p.metadata?.verifications ?? null,
-        verificationResults: p.verificationResults ?? null,
-        lastSeen: p.lastSeen,
-        lastReachedAt: p.lastReachedAt ?? null,
-      }
-    })
+    const peers = buildPersistedPeers(this._cachedPeers)
     const onChainRefreshedAt = this._cachedPeers
       .map((p) => p.onChainStatsFetchedAt ?? 0)
       .reduce((max, v) => (v > max ? v : max), 0)

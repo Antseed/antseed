@@ -31,6 +31,9 @@ import {
   type SellerSuccessSample,
 } from '@antseed/node'
 import { parseRetailPrices } from '@antseed/node/retail-prices'
+import { METADATA_VERSION, encodeMetadataForSigning, type PeerMetadata } from '@antseed/node/discovery'
+import { bytesToHex, identityFromPrivateKeyHex, signData } from '@antseed/node'
+import { captureSignedOffer, signedOfferProblem } from '../verifier/methods/excessive-price/excessive-price.js'
 
 import { DEFAULT_BUYER_PEER_REFRESH_INTERVAL_MS } from '../config/defaults.js'
 import { TeeVerification } from './tee-verification.js'
@@ -46,6 +49,7 @@ import {
   makeVerifierReach,
   mergeJsonStateFile,
   parsePeerPinnedService,
+  buildPersistedPeers,
   parsePersistedPeers,
   rewritePeerPinnedServiceInBody,
   sanitizePeerBuyerFaultMarker,
@@ -5807,6 +5811,87 @@ test('parsePersistedPeers leaves metadata undefined when sellerContract is absen
   )
   assert.ok(peer)
   assert.equal(peer!.metadata, undefined)
+})
+
+/** A peer as discovery hands it over: metadata signed with a test key, not a real seller's. */
+function signedPeer(displayName?: string): PeerInfo {
+  const identity = identityFromPrivateKeyHex('11'.repeat(32))
+  const pricing = { inputUsdPerMillion: 2, outputUsdPerMillion: 20 }
+  const unsigned: PeerMetadata = {
+    peerId: identity.peerId,
+    version: METADATA_VERSION,
+    providers: [{ provider: 'example', services: ['Example-Model'], defaultPricing: { ...pricing }, maxConcurrency: 4, currentLoad: 0 }],
+    region: 'test',
+    timestamp: NOW - 5_000,
+    signature: '',
+    sellerContract: 'cd'.repeat(20),
+    ...(displayName ? { displayName } : {}),
+  }
+  const metadata: PeerMetadata = { ...unsigned, signature: bytesToHex(signData(identity.wallet, encodeMetadataForSigning(unsigned))) }
+  return {
+    peerId: identity.peerId,
+    lastSeen: NOW - 1_000,
+    providers: ['example'],
+    capabilities: ['example-capability'],
+    providerPricing: { example: { defaults: { ...pricing }, services: { 'Example-Model': { ...pricing } } } },
+    metadata,
+  }
+}
+
+test("a peer's signed metadata survives buyer.state.json, so a verifier run can capture its offer", () => {
+  const live = signedPeer()
+  const pricing = { inputUsdPerMillion: 2, outputUsdPerMillion: 20 }
+  assert.equal(signedOfferProblem(captureSignedOffer(live, 'Example-Model', pricing, NOW)!), null)
+  const file = JSON.parse(JSON.stringify({ discoveredPeers: buildPersistedPeers([live]) })) as unknown
+  const [restored] = parsePersistedPeers(file, NOW)
+  assert.ok(restored)
+  assert.deepEqual(restored.metadata, live.metadata)
+  // The fields the partial rebuild used to add are the signed document's own.
+  assert.equal(restored.metadata?.sellerContract, live.metadata?.sellerContract)
+  const offer = captureSignedOffer(restored, 'Example-Model', pricing, NOW)
+  assert.ok(offer, 'a restored peer yields a signed offer')
+  assert.equal(signedOfferProblem(offer), null)
+  assert.equal(offer.signedMetadata, captureSignedOffer(live, 'Example-Model', pricing, NOW)!.signedMetadata)
+})
+
+test('parsePersistedPeers falls back to partial metadata when the signed metadata is absent, junk or another peer\'s', () => {
+  const [row] = buildPersistedPeers([signedPeer()])
+  for (const entry of [
+    { ...row, signedMetadata: null },
+    { ...row, signedMetadata: 'zz' },
+    { ...row, signedMetadata: '0x' + '00'.repeat(8) },
+    // Another peer's genuine bytes on this row.
+    { ...row, peerId: validPeerId },
+  ]) {
+    const [peer] = parsePersistedPeers({ discoveredPeers: [entry] }, NOW)
+    assert.ok(peer)
+    assert.equal(peer.metadata?.signature, undefined)
+    assert.equal(peer.metadata?.sellerContract, 'cd'.repeat(20))
+    assert.equal(captureSignedOffer(peer, 'Example-Model', { inputUsdPerMillion: 2, outputUsdPerMillion: 20 }, NOW), null)
+  }
+  // An unsigned peer is saved without bytes.
+  const unsigned = signedPeer()
+  unsigned.metadata = { ...unsigned.metadata!, signature: '' }
+  assert.equal(buildPersistedPeers([unsigned])[0]!.signedMetadata, null)
+})
+
+test('parsePersistedPeers carries live billing FAULT services through buyer state', () => {
+  const peer = { ...signedPeer(), onChainBillingFaultServices: ['example-model'] }
+  const file = JSON.parse(JSON.stringify({ discoveredPeers: buildPersistedPeers([peer]) })) as unknown
+  assert.deepEqual(parsePersistedPeers(file, NOW)[0]?.onChainBillingFaultServices, ['example-model'])
+  const [junk] = parsePersistedPeers({ discoveredPeers: [{ peerId: validPeerId, providers: [], lastSeen: NOW, onChainBillingFaultServices: [' Example-Model ', 7] }] }, NOW)
+  assert.deepEqual(junk?.onChainBillingFaultServices, ['example-model'])
+})
+
+test('a newly signed metadata document replaces the cached one whole', () => {
+  const proxy = makeBuyerProxyWithPeers([])
+  ;(proxy as any)._replacePeers([signedPeer('Example Seller')])
+  const renamed = signedPeer()
+  ;(proxy as any)._replacePeers([renamed])
+  const [cached] = (proxy as any)._cachedPeers as PeerInfo[]
+  // The dropped display name does not carry onto bytes the new signature does not cover.
+  assert.equal(cached!.metadata?.displayName, undefined)
+  assert.equal(signedOfferProblem(captureSignedOffer(cached!, 'Example-Model', { inputUsdPerMillion: 2, outputUsdPerMillion: 20 }, NOW)!), null)
 })
 
 test('parsePersistedPeers filters non-string entries out of providers', () => {
