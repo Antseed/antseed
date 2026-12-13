@@ -4262,8 +4262,9 @@ export class BuyerProxy {
                 code: 'price_mismatch' as const,
                 reason:
                   `The seller charges above the buyer's price for its responses, so this channel cannot close cooperatively. `
-                  + `The authorized operator must submit on-chain request-close, then withdraw after the 15-minute wait (operator pays gas): `
-                  + `use the buyer wallet when it is itself authorized, or submit both transactions from your separate operator wallet.`,
+                  + `The authorized operator must submit on-chain request-close, then withdraw after the 15-minute wait only if the channel is still active `
+                  + `(if the seller settles and releases the reserve first, no further transaction is needed; operator pays gas): `
+                  + `use the buyer wallet when it is itself authorized, or submit from your separate operator wallet.`,
               }
             })()
           : rawResult

@@ -425,6 +425,16 @@ describe('IndexedDbChannelStore', () => {
       sellerEvmAddr: `0x${'88'.repeat(20)}`,
       buyerEvmAddr: wallet.address,
       authMax: '100002',
+      latestMetadata: '0x',
+      reserveMaxAmount: '1000000',
+      confirmedReserveAmount: '1000000',
+      reserveAuthPending: false,
+      deferredServiceAttribution: JSON.stringify({
+        cumulative: '100002',
+        verifiedCost: '100002',
+        priceMismatchExcess: '99998',
+        entries: [],
+      }),
       supersededCommittedFloor: '100002',
     };
     first.upsertChannel(oldChannel);
@@ -468,8 +478,10 @@ describe('IndexedDbChannelStore', () => {
       headers: { 'content-type': 'application/json' },
       body: new TextEncoder().encode(JSON.stringify({
         error: 'payment_required',
+        channelId: oldChannel.sessionId,
         minBudgetPerRequest: '10000',
         suggestedAmount: '500000',
+        requiredCumulativeAmount: '200000',
       })),
     };
 
@@ -489,7 +501,13 @@ describe('IndexedDbChannelStore', () => {
         }),
       ]);
 
+      // Startup hydration repairs a ghosted row without a reserved replacement back to ACTIVE
+      // and clears the stale supersededCommittedFloor checkpoint.
       const recoveredManager = new BuyerPaymentManager(identity, paymentConfig(), restored);
+      expect(restored.getChannel(oldChannel.sessionId)).toMatchObject({
+        status: CHANNEL_STATUS.ACTIVE,
+        supersededCommittedFloor: null,
+      });
       negotiator = new BuyerPaymentNegotiator(
         identity,
         recoveredManager,
@@ -507,13 +525,15 @@ describe('IndexedDbChannelStore', () => {
         return replacementId;
       });
 
-      // Available deposits are 0, so handle402 can only succeed if it hydrated the
-      // persisted superseded link from IndexedDB and re-read on-chain ACTIVE status.
+      // Available deposits are 0, so handle402 succeeds by re-reading on-chain ACTIVE status
+      // on the repaired row, crediting its releasable reserve, opening the replacement, and
+      // marking the old channel GHOST only after replacement succeeds.
       const decision = await negotiator.handle402(resp402, peer, conn, req);
       expect(decision).toEqual({ action: 'retry' });
       expect(channelsClient.getSession).toHaveBeenCalledWith(oldChannel.sessionId);
       expect(authSpy).toHaveBeenCalledTimes(1);
       await restored.flush();
+      expect(restored.getChannel(oldChannel.sessionId)?.status).toBe(CHANNEL_STATUS.GHOST);
       expect(restored.getChannel(oldChannel.sessionId)?.supersededCommittedFloor ?? null).toBeNull();
     } finally {
       negotiator?.cleanup();
@@ -549,10 +569,21 @@ describe('IndexedDbChannelStore', () => {
       { emit: vi.fn() },
     );
     try {
-      const decision = await negotiatorClosed.handle402(resp402, peer, conn, req);
+      const closedResp402 = {
+        ...resp402,
+        body: new TextEncoder().encode(JSON.stringify({
+          error: 'payment_required',
+          channelId: closedChannel.sessionId,
+          minBudgetPerRequest: '10000',
+          suggestedAmount: '500000',
+          requiredCumulativeAmount: '200000',
+        })),
+      };
+      const decision = await negotiatorClosed.handle402(closedResp402, peer, conn, req);
       expect(decision.action).toBe('return');
       expect(channelsClient.getSession).toHaveBeenCalledWith(closedChannel.sessionId);
       await reloadedClosed.flush();
+      expect(reloadedClosed.getChannel(closedChannel.sessionId)?.status).toBe(CHANNEL_STATUS.SETTLED);
       expect(reloadedClosed.getChannel(closedChannel.sessionId)?.supersededCommittedFloor ?? null).toBeNull();
     } finally {
       negotiatorClosed.cleanup();

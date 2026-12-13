@@ -364,6 +364,108 @@ describe('AntseedWebClient.create', () => {
     expect(channelsClient.requestClose).toHaveBeenCalledWith(operator, newerChannelId);
     await client.close();
   });
+
+  it('keeps an open channel listed and eligible for operator request-close and withdraw after a failed price-mismatch replacement', async () => {
+    const wallet = Wallet.createRandom();
+    const peerId = '74'.repeat(20);
+    const channelId = `0x${'74'.repeat(32)}`;
+    const now = Date.now();
+    const store = new MemoryChannelStore();
+    store.upsertChannel({
+      sessionId: channelId,
+      peerId,
+      role: CHANNEL_ROLE.BUYER,
+      sellerEvmAddr: `0x${peerId}`,
+      buyerEvmAddr: wallet.address,
+      nonce: 0,
+      authMax: '100002',
+      deadline: Math.floor(now / 1000) + 3600,
+      previousSessionId: `0x${'00'.repeat(64)}`,
+      previousConsumption: '0',
+      tokensDelivered: '100000',
+      requestCount: 1,
+      reservedAt: now,
+      settledAt: null,
+      settledAmount: null,
+      status: CHANNEL_STATUS.ACTIVE,
+      latestBuyerSig: '0x01',
+      latestSpendingAuthSig: '0x01',
+      latestMetadata: '0x',
+      reserveMaxAmount: '500000',
+      confirmedReserveAmount: '500000',
+      reserveAuthPending: false,
+      deferredServiceAttribution: JSON.stringify({
+        cumulative: '100002',
+        verifiedCost: '100002',
+        priceMismatchExcess: '99998',
+        entries: [],
+      }),
+      createdAt: now,
+      updatedAt: now,
+    });
+    const channelsClient = {
+      getSession: vi.fn(async () => ({
+        buyer: wallet.address,
+        seller: `0x${peerId}`,
+        deposit: 500_000n,
+        settled: 0n,
+        metadataHash: `0x${'00'.repeat(32)}`,
+        deadline: BigInt(Math.floor(now / 1000) + 3600),
+        settledAt: 0n,
+        closeRequestedAt: 0n,
+        status: 1,
+      })),
+      requestClose: vi.fn(async () => '0xrequest-close'),
+      withdraw: vi.fn(async () => '0xwithdraw'),
+    };
+    const depositsClient = {
+      getBuyerBalance: vi.fn(async () => ({ available: 0n, reserved: 500_000n, lastActivityAt: 0n })),
+    };
+    const client = AntseedWebClient.ephemeral({
+      relayUrl: 'http://relay.invalid',
+      wallet,
+      payment: { rpcUrl: '' },
+      channelStore: store,
+      channelsClient: channelsClient as never,
+      depositsClient: depositsClient as never,
+      env: {
+        RTCPeerConnection: class {} as unknown as typeof RTCPeerConnection,
+        WebSocket: class {} as never,
+      },
+    });
+    const conn = mockConnection(true).connection;
+    const resp402 = {
+      requestId: 'web-mismatch-fail-1',
+      statusCode: 402,
+      headers: { 'content-type': 'application/json' },
+      body: new TextEncoder().encode(JSON.stringify({
+        error: 'payment_required',
+        channelId,
+        minBudgetPerRequest: '10000',
+        suggestedAmount: '500000',
+        requiredCumulativeAmount: '200000',
+      })),
+    };
+    const req = {
+      requestId: 'web-mismatch-fail-1',
+      method: 'POST',
+      path: '/v1/chat/completions',
+      headers: { 'content-type': 'application/json' },
+      body: new Uint8Array(),
+    };
+    const decision = await client.negotiator.handle402(resp402, { peerId }, conn, req);
+    expect(decision.action).toBe('return');
+    expect(JSON.parse(new TextDecoder().decode(decision.response.body)).code).toBe('insufficient_deposits');
+
+    // Old channel stays ACTIVE in listActiveChannels() and can be closed and withdrawn by ID!
+    expect(client.listActiveChannels().map((c) => c.sessionId)).toContain(channelId);
+    const operator = Wallet.createRandom();
+    await expect(client.requestOnChainClose(channelId, operator)).resolves.toBe('0xrequest-close');
+    await expect(client.withdrawTimedOutChannel(channelId, operator)).resolves.toBe('0xwithdraw');
+    expect(channelsClient.requestClose).toHaveBeenCalledWith(operator, channelId);
+    expect(channelsClient.withdraw).toHaveBeenCalledWith(operator, channelId);
+    await client.close();
+  });
 });
 
 describe('sellerSummaryFromMetadata', () => {

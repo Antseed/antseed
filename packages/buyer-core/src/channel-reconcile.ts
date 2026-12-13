@@ -192,7 +192,7 @@ export function closedOnChain(state: OnChainChannelState): Extract<ChannelClosur
  * buyer never signed a SpendingAuth on it: nothing was ever spent there, so
  * even a wrong read hides nothing the buyer would have to recover.
  */
-function reserveCanNeverLand(row: StoredChannel, readAtSec: number): boolean {
+export function reserveCanNeverLand(row: StoredChannel, readAtSec: number): boolean {
   const lastDeadline = Math.max(row.deadline, row.latestReserveDeadline ?? 0);
   if (readAtSec <= lastDeadline + RESERVE_LANDING_GRACE_SECS) return false;
   if (row.reserveAuthPending === undefined) return BigInt(row.authMax || '0') === 0n;

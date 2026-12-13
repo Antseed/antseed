@@ -144,7 +144,13 @@ export class MemoryChannelStore implements BuyerChannelStore {
     let latest: StoredChannel | null = null;
     for (const channel of this.channels.values()) {
       if (!predicate(channel)) continue;
-      if (!latest || channel.createdAt > latest.createdAt) latest = channel;
+      if (
+        !latest
+        || channel.createdAt > latest.createdAt
+        || (channel.createdAt === latest.createdAt && channel.updatedAt >= latest.updatedAt)
+      ) {
+        latest = channel;
+      }
     }
     return latest ? cloneChannel(latest) : null;
   }

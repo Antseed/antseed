@@ -1,7 +1,17 @@
 import assert from 'node:assert/strict'
+import { mkdtempSync, rmSync } from 'node:fs'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
 import { after, before, test } from 'node:test'
 import { Wallet, verifyMessage, verifyTypedData } from 'ethers'
-import { makeDepositsDomain, SET_OPERATOR_TYPES } from '@antseed/node'
+import { identityFromPrivateKeyHex, makeDepositsDomain, SET_OPERATOR_TYPES, toPeerId } from '@antseed/node'
+import {
+  BuyerPaymentManager,
+  BuyerPaymentNegotiator,
+  CHANNEL_ROLE,
+  CHANNEL_STATUS,
+  ChannelStore,
+} from '@antseed/node/payments'
 import type { AntsChainConfig, RewardsView } from '@antseed/ants'
 import { ConsoleError, ConsoleRouter, type Principal } from '../router.js'
 import type { Channel, ChainInfo, DepositWatch, Rewards, Wallet as ConsoleWallet } from '../types.js'
@@ -737,4 +747,163 @@ test('signing is refused with wallet_mismatch when the key here is not the buyer
   // A key that matches the buyer still signs.
   const ok = await call(router, 'POST', '/workspaces/ws_team/wallet/operator-auth', owner, { operator: OPERATOR }) as { buyer: string }
   assert.equal(ok.buyer, TEAM_WALLET.address)
+})
+
+test('GET channels keeps a mismatched channel active and chain-reconciled in both default and history modes after failed replacement', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'antseed-wallet-failed-replacement-'))
+  const channelStore = new ChannelStore(dir)
+  try {
+    const buyerIdentity = identityFromPrivateKeyHex('22'.repeat(32))
+    const sellerPeerId = toPeerId(PEER_A)
+    const channelId = `0x${'c9'.repeat(32)}`
+    const now = Date.now()
+    channelStore.upsertChannel({
+      sessionId: channelId,
+      peerId: sellerPeerId,
+      role: CHANNEL_ROLE.BUYER,
+      sellerEvmAddr: `0x${PEER_A}`,
+      buyerEvmAddr: buyerIdentity.wallet.address,
+      nonce: 0,
+      authMax: '100002',
+      deadline: Math.floor(now / 1000) + 3600,
+      previousSessionId: `0x${'00'.repeat(64)}`,
+      previousConsumption: '0',
+      tokensDelivered: '100000',
+      requestCount: 1,
+      reservedAt: now,
+      settledAt: null,
+      settledAmount: null,
+      status: CHANNEL_STATUS.ACTIVE,
+      latestBuyerSig: '0x01',
+      latestSpendingAuthSig: '0x01',
+      latestMetadata: '0x',
+      reserveMaxAmount: '500000',
+      confirmedReserveAmount: '500000',
+      reserveAuthPending: false,
+      deferredServiceAttribution: JSON.stringify({
+        cumulative: '100002',
+        verifiedCost: '100002',
+        priceMismatchExcess: '99998',
+        entries: [],
+      }),
+      createdAt: now,
+      updatedAt: now,
+    })
+
+    const manager = new BuyerPaymentManager(buyerIdentity, {
+      rpcUrl: 'http://127.0.0.1:1',
+      depositsContractAddress: `0x${'dd'.repeat(20)}`,
+      channelsContractAddress: `0x${'cc'.repeat(20)}`,
+      usdcAddress: `0x${'ee'.repeat(20)}`,
+      identityRegistryAddress: `0x${'ff'.repeat(20)}`,
+      chainId: 31337,
+      defaultAuthDurationSecs: 3600,
+      maxPerRequestUsdc: 100_000n,
+      maxReserveAmountUsdc: 500_000n,
+      dataDir: dir,
+    }, channelStore)
+    const channelsClient = {
+      getSession: async () => ({
+        buyer: buyerIdentity.wallet.address,
+        seller: `0x${PEER_A}`,
+        deposit: 500_000n,
+        settled: 0n,
+        metadataHash: `0x${'00'.repeat(32)}`,
+        deadline: BigInt(Math.floor(now / 1000) + 3600),
+        settledAt: 0n,
+        closeRequestedAt: 0n,
+        status: 1,
+      }),
+    }
+    const depositsClient = {
+      getBuyerBalance: async () => ({ available: 0n, reserved: 500_000n, lastActivityAt: 0n }),
+    }
+    const negotiator = new BuyerPaymentNegotiator(
+      buyerIdentity,
+      manager,
+      depositsClient as never,
+      channelsClient as never,
+      channelStore,
+      {},
+      { emit: () => false },
+    )
+    try {
+      const decision = await negotiator.handle402(
+        {
+          requestId: 'wallet-repl-fail-1',
+          statusCode: 402,
+          headers: { 'content-type': 'application/json' },
+          body: new TextEncoder().encode(JSON.stringify({
+            error: 'payment_required',
+            channelId,
+            minBudgetPerRequest: '10000',
+            suggestedAmount: '500000',
+            requiredCumulativeAmount: '200000',
+          })),
+        },
+        { peerId: sellerPeerId },
+        { send: () => {}, state: 'open' as never } as never,
+        {
+          requestId: 'wallet-repl-fail-1',
+          method: 'POST',
+          path: '/v1/chat/completions',
+          headers: { 'content-type': 'application/json' },
+          body: new Uint8Array(),
+        },
+      )
+      assert.equal(decision.action, 'return')
+      assert.equal(JSON.parse(new TextDecoder().decode(decision.response.body)).code, 'insufficient_deposits')
+
+      // Daemon channel-list projection mirrors AntseedNode.getActiveBuyerChannels / getAllBuyerChannels.
+      const toSummary = (c: NonNullable<ReturnType<typeof channelStore.getChannel>>) => ({
+        channelId: c.sessionId,
+        peerId: c.peerId,
+        seller: c.sellerEvmAddr,
+        reserveCeiling: c.status === CHANNEL_STATUS.ACTIVE ? manager.getReserveCeiling(c.peerId).toString() : null,
+        cumulativeSigned: c.authMax,
+        reservedAt: c.reservedAt,
+        deadline: c.deadline,
+        status: c.status,
+        live: c.status === CHANNEL_STATUS.ACTIVE && manager.getActiveSession(c.peerId)?.sessionId === c.sessionId,
+        cooperativeCloseSupported: true,
+      })
+      const daemonActive = channelStore
+        .getBuyerPaymentChannelsByStatus(buyerIdentity.wallet.address, CHANNEL_STATUS.ACTIVE)
+        .map(toSummary)
+      const daemonAll = channelStore
+        .getBuyerPaymentChannels(buyerIdentity.wallet.address)
+        .map(toSummary)
+      assert.deepEqual(daemonActive.map((c) => c.channelId), [channelId])
+
+      const reconciledIds: string[][] = []
+      const router = setup({
+        buyer: async (path) => new Response(JSON.stringify({
+          ok: true,
+          channels: /[?&]all=1/.test(path) ? daemonAll : daemonActive,
+        }), { status: 200, headers: { 'content-type': 'application/json' } }),
+        readChannelStates: async (_chain, ids) => {
+          reconciledIds.push(ids)
+          return new Map([[channelId, { status: 1, deposit: 500_000n, settled: 0n, closeRequestedAt: 0n }]])
+        },
+      })
+
+      const defaultRows = await call(router, 'GET', '/workspaces/ws_team/channels?fresh=1', member) as Channel[]
+      assert.equal(defaultRows.length, 1)
+      assert.equal(defaultRows[0]?.channelId, channelId)
+      assert.equal(defaultRows[0]?.status, 'active')
+      assert.equal(defaultRows[0]?.reserved, '0.500000')
+
+      const historyRows = await call(router, 'GET', '/workspaces/ws_team/channels?all=1&fresh=1', member) as Channel[]
+      assert.equal(historyRows.length, 1)
+      assert.equal(historyRows[0]?.channelId, channelId)
+      assert.equal(historyRows[0]?.status, 'active')
+      assert.equal(historyRows[0]?.reserved, '0.500000')
+      assert.deepEqual(reconciledIds, [[channelId], [channelId]])
+    } finally {
+      negotiator.cleanup()
+    }
+  } finally {
+    channelStore.close()
+    rmSync(dir, { recursive: true, force: true })
+  }
 })

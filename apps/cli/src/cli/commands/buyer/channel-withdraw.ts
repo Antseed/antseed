@@ -200,15 +200,16 @@ export function registerBuyerChannelWithdrawCommands(channelsCmd: Command, buyer
         );
         console.log(
           chalk.dim(
-            'The authorized operator must submit on-chain request-close and then withdraw after the 15-minute wait (operator pays gas).',
+            'The authorized operator must submit on-chain request-close, then withdraw after the 15-minute wait only if the channel is still active (if the seller settles and releases the reserve first, no further transaction is needed; operator pays gas).',
           ),
         );
         console.log(chalk.dim('If this buyer wallet is itself authorized:'));
         console.log(chalk.cyan(`  antseed buyer channels request-close ${localChannel.sessionId}`));
+        console.log(chalk.dim('  # After 15 minutes, only if the channel is still active:'));
         console.log(chalk.cyan(`  antseed buyer channels withdraw ${localChannel.sessionId}`));
         console.log(
           chalk.dim(
-            'If a separate authorized operator manages this buyer, submit request-close and withdraw from that operator wallet instead.',
+            'If a separate authorized operator manages this buyer, submit request-close (and withdraw after 15 minutes only if still active) from that operator wallet instead.',
           ),
         );
       } else {

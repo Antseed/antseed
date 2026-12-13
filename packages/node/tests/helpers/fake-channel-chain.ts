@@ -6,7 +6,7 @@
  * authorized amount and needs 8500 bps of the old deposit settled first.
  */
 import { vi } from 'vitest';
-import { keccak256 } from 'ethers';
+import { keccak256, ZeroAddress } from 'ethers';
 import { computeChannelId } from '@antseed/protocol/signatures';
 import type { ChannelsClient } from '../../src/payments/evm/channels-client.js';
 
@@ -60,9 +60,13 @@ export function fakeChannelChain(client: ChannelsClient, options: {
   const topUp = vi.spyOn(client, 'topUp').mockImplementation(async (_signer, channelId, cumulative, meta, _sig, newMax) => {
     await options.beforeTopUp?.();
     const channel = channelOf(channelId);
+    if (channel.status !== 1) throw new Error('execution reverted: ChannelNotActive');
+    if (newMax <= channel.deposit) throw new Error('execution reverted: TopUpAmountTooLow');
     if (cumulative > channel.deposit) throw new Error('execution reverted: InvalidAmount');
+    const proposedSettled = cumulative > channel.settled ? cumulative : channel.settled;
+    const threshold = (channel.deposit * 8_500n) / 10_000n;
+    if (proposedSettled < threshold) throw new Error('execution reverted: TopUpThresholdNotMet');
     if (cumulative > channel.settled) settleSpend(channelId, channel, cumulative, meta);
-    if (channel.settled * 10_000n < channel.deposit * 8_500n) throw new Error('execution reverted: TopUpThresholdNotMet');
     channel.deposit = newMax;
     return '0xtopup';
   });
@@ -86,7 +90,15 @@ export function fakeChannelChain(client: ChannelsClient, options: {
     return '0xsettle';
   });
   vi.spyOn(client, 'getSession').mockImplementation(async (channelId) => {
-    const channel = chain.get(channelId) ?? { deposit: 0n, settled: 0n, status: 0 };
+    const channel = chain.get(channelId);
+    if (!channel) {
+      return {
+        buyer: ZeroAddress, seller: ZeroAddress,
+        deposit: 0n, settled: 0n,
+        metadataHash: ZERO_BYTES32,
+        deadline: 0n, settledAt: 0n, closeRequestedAt: 0n, status: 0,
+      };
+    }
     return {
       buyer: options.buyerAddress, seller: options.sellerAddress,
       deposit: channel.deposit, settled: channel.settled,

@@ -58,39 +58,38 @@ export interface DecodedDeferredServiceAttribution {
 /** Matches `boundServiceMetadata` / `withServiceMetadata`: 31 FIFO prefix entries + 1 overflow entry. */
 export const MAX_DEFERRED_NAMED_SERVICES = MAX_METADATA_SERVICES - 1;
 
+const ZERO_USAGE = {
+  requests: 0n,
+  inputTokens: 0n,
+  cachedInputTokens: 0n,
+  outputTokens: 0n,
+  outputImages: 0n,
+  videoGenerations: 0n,
+  videoSeconds: 0n,
+  inputCharacters: 0n,
+} as const satisfies DeferredUsageDelta;
+
+type UsageCounterKey = keyof DeferredUsageDelta;
+const USAGE_KEYS = Object.keys(ZERO_USAGE) as UsageCounterKey[];
+
 function hasPositiveUsage(delta: DeferredUsageDelta): boolean {
-  return delta.requests > 0n
-    || delta.inputTokens > 0n
-    || delta.cachedInputTokens > 0n
-    || delta.outputTokens > 0n
-    || delta.outputImages > 0n
-    || delta.videoGenerations > 0n
-    || delta.videoSeconds > 0n
-    || delta.inputCharacters > 0n;
+  return USAGE_KEYS.some((key) => delta[key] > 0n);
 }
 
 function addUsageDeltas(target: DeferredUsageDelta, delta: DeferredUsageDelta): void {
-  target.inputTokens += delta.inputTokens;
-  target.cachedInputTokens += delta.cachedInputTokens;
-  target.outputTokens += delta.outputTokens;
-  target.requests += delta.requests;
-  target.outputImages += delta.outputImages;
-  target.videoGenerations += delta.videoGenerations;
-  target.videoSeconds += delta.videoSeconds;
-  target.inputCharacters += delta.inputCharacters;
+  for (const key of USAGE_KEYS) {
+    target[key] += delta[key];
+  }
 }
 
 function zeroUsageDelta(): DeferredUsageDelta {
-  return {
-    inputTokens: 0n,
-    cachedInputTokens: 0n,
-    outputTokens: 0n,
-    requests: 0n,
-    outputImages: 0n,
-    videoGenerations: 0n,
-    videoSeconds: 0n,
-    inputCharacters: 0n,
-  };
+  return { ...ZERO_USAGE };
+}
+
+function copyUsageDelta(delta: DeferredUsageDelta): DeferredUsageDelta {
+  const copy = zeroUsageDelta();
+  addUsageDeltas(copy, delta);
+  return copy;
 }
 
 /**
@@ -122,14 +121,7 @@ export function compactDeferredPendingUsage(queue: DeferredPendingUsageQueue): v
     } else if (named.size < MAX_DEFERRED_NAMED_SERVICES) {
       named.set(entry.service, {
         service: entry.service,
-        inputTokens: entry.inputTokens,
-        cachedInputTokens: entry.cachedInputTokens,
-        outputTokens: entry.outputTokens,
-        requests: entry.requests,
-        outputImages: entry.outputImages,
-        videoGenerations: entry.videoGenerations,
-        videoSeconds: entry.videoSeconds,
-        inputCharacters: entry.inputCharacters,
+        ...copyUsageDelta(entry),
       });
     } else {
       if (!overflow) overflow = { service: null, overflow: true, ...zeroUsageDelta() };
@@ -216,18 +208,16 @@ export function encodeDeferredServiceAttribution(
     entries: queue.map(({ service, amount }) => [service, amount.toString()]),
     ...(hasPendingUsage
       ? {
-          pendingUsage: pendingUsage.map((entry) => ({
-            service: entry.service,
-            ...(entry.service === null && entry.overflow ? { overflow: true } : {}),
-            requests: entry.requests.toString(),
-            inputTokens: entry.inputTokens.toString(),
-            cachedInputTokens: entry.cachedInputTokens.toString(),
-            outputTokens: entry.outputTokens.toString(),
-            outputImages: entry.outputImages.toString(),
-            videoGenerations: entry.videoGenerations.toString(),
-            videoSeconds: entry.videoSeconds.toString(),
-            inputCharacters: entry.inputCharacters.toString(),
-          })),
+          pendingUsage: pendingUsage.map((entry) => {
+            const serialized: Record<string, unknown> = {
+              service: entry.service,
+              ...(entry.service === null && entry.overflow ? { overflow: true } : {}),
+            };
+            for (const key of USAGE_KEYS) {
+              serialized[key] = entry[key].toString();
+            }
+            return serialized;
+          }),
         }
       : {}),
   });
@@ -293,31 +283,21 @@ export function decodeDeferredServiceAttribution(
         } else {
           continue;
         }
-        const requests = parseNonNegativeBigIntString(item.requests);
-        const inputTokens = parseNonNegativeBigIntString(item.inputTokens);
-        const cachedInputTokens = parseNonNegativeBigIntString(item.cachedInputTokens);
-        const outputTokens = parseNonNegativeBigIntString(item.outputTokens);
-        const outputImages = parseNonNegativeBigIntString(item.outputImages);
-        const videoGenerations = parseNonNegativeBigIntString(item.videoGenerations);
-        const videoSeconds = parseNonNegativeBigIntString(item.videoSeconds);
-        const inputCharacters = parseNonNegativeBigIntString(item.inputCharacters);
-        if (
-          requests === null || inputTokens === null || cachedInputTokens === null || outputTokens === null
-          || outputImages === null || videoGenerations === null || videoSeconds === null || inputCharacters === null
-        ) {
-          continue;
+        const parsedDelta = zeroUsageDelta();
+        let valid = true;
+        for (const key of USAGE_KEYS) {
+          const parsedValue = parseNonNegativeBigIntString(item[key]);
+          if (parsedValue === null) {
+            valid = false;
+            break;
+          }
+          parsedDelta[key] = parsedValue;
         }
+        if (!valid) continue;
         const entry: DeferredServiceUsageEntry = {
           service: normalizedService,
           ...(normalizedService === null && item.overflow === true ? { overflow: true } : {}),
-          requests,
-          inputTokens,
-          cachedInputTokens,
-          outputTokens,
-          outputImages,
-          videoGenerations,
-          videoSeconds,
-          inputCharacters,
+          ...parsedDelta,
         };
         if (hasPositiveUsage(entry)) pendingUsage.push(entry);
       }

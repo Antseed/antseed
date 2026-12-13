@@ -1027,7 +1027,7 @@ describe('deferred per-service attribution after capped signing', () => {
       }
     });
 
-    it('ignores same-amount close auths that regress any counter, lower or drop a service, regress worker credit, duplicate serviceId, downgrade version, only bump counters, or exceed cumulativeAmount', async () => {
+    it('ignores same-amount close auths that regress any counter, lower or drop a service, regress worker credit, duplicate serviceId, downgrade version, make no counter advance, or exceed cumulativeAmount', async () => {
       const sellerReserve = 60_000n;
       const workerAddr = identityFromPrivateKeyHex('44'.repeat(32)).wallet.address;
       const zeroWorkerAddr = identityFromPrivateKeyHex('45'.repeat(32)).wallet.address;
@@ -1165,8 +1165,8 @@ describe('deferred per-service attribution after capped signing', () => {
             },
           },
           {
-            name: 'only grows counters with no service cumulativeAmount rising',
-            mutate: (m: SpendingAuthMetadata) => { m.cumulativeInputTokens = 200n; m.services![0]!.cumulativeInputTokens = 160n; },
+            name: 'leaves all counters unchanged (no strict advance)',
+            mutate: () => {},
           },
           {
             name: 'exceeds cumulativeAmount in service total sum',
@@ -1286,7 +1286,7 @@ describe('deferred per-service attribution after capped signing', () => {
           sellerStore.close();
         }
       }
-    });
+    }, 15_000);
 
     it('ignores an older same-amount close signature replayed after a newer service-attribution update', async () => {
       const sellerReserve = 60_000n;
@@ -1821,6 +1821,177 @@ describe('deferred per-service attribution after capped signing', () => {
         expect(settledMeta3.services).toHaveLength(2);
       } finally {
         neg3.sellerStore.close();
+      }
+    });
+
+    it('adopts a reloaded buyer same-amount close auth that advances only zero-priced pendingUsage counters and settles them on-chain', async () => {
+      const sellerReserve = 60_000n;
+      const sellerKeyHex = '42'.repeat(32);
+      const sellerIdentity = identityFromPrivateKeyHex(sellerKeyHex);
+      fixture.sellerPeerId = sellerIdentity.peerId;
+      const cachedZeroPricing = {
+        inputUsdPerMillion: 10,
+        cachedInputUsdPerMillion: 0,
+        outputUsdPerMillion: 20,
+      };
+      await fixture.newManager({ maxPerRequestUsdc: 60_000n, maxReserveAmountUsdc: sellerReserve });
+      // Replace channel pricing with explicit cachedInputUsdPerMillion: 0 so cached-only usage is validly priced at 0n.
+      fixture.manager.retireSession(fixture.sellerPeerId, CHANNEL_STATUS.GHOST);
+      fixture.sent.length = 0;
+      fixture.channelId = await fixture.manager.authorizeSpending(
+        fixture.sellerPeerId,
+        fixture.mux,
+        10_000n,
+        sellerReserve,
+        cachedZeroPricing,
+        { defaults: cachedZeroPricing, services: { 'cached-zero-model': cachedZeroPricing } },
+      );
+      await fixture.manager.handleAuthAck(fixture.sellerPeerId, { channelId: fixture.channelId });
+
+      const { sellerStore, seller, chain, sellerMux } = createSeller(
+        join(fixture.tempDir, 'seller-usage-only-close'),
+        sellerKeyHex,
+        fixture.identity.wallet.address,
+        sellerReserve,
+      );
+      try {
+        const stored = fixture.store.getChannel(fixture.channelId)!;
+        const emptyMeta: SpendingAuthMetadata = {
+          cumulativeInputTokens: 0n,
+          cumulativeOutputTokens: 0n,
+          cumulativeRequestCount: 0n,
+          services: [],
+        };
+        await expect(seller.handleSpendingAuth(fixture.identity.peerId, {
+          channelId: fixture.channelId,
+          cumulativeAmount: '0',
+          metadataHash: computeMetadataHash(emptyMeta),
+          metadata: encodeMetadata(emptyMeta),
+          spendingAuthSig: stored.latestReserveAuthSig!,
+          reserveSalt: stored.reserveSalt!,
+          reserveMaxAmount: sellerReserve.toString(),
+          reserveDeadline: stored.latestReserveDeadline!,
+        }, sellerMux)).resolves.toBe('reserved');
+
+        // Pre-sign 60,000 unsettled headroom with zero usage and empty services.
+        await sellerPrompt(60_000n, 0n);
+        const originalAuth = lastNonReserveSpendingAuth();
+        await expect(seller.handleSpendingAuth(fixture.identity.peerId, originalAuth, sellerMux)).resolves.toBe('accepted');
+
+        // Deliver a completed zero-priced response (cached-only tokens -> costUsdc: 0n, pricedZero: true)
+        // where seller sends a positive repricing claim inside headroom -> verifiedCostDelta = 0n (no deferred service spend!),
+        // only pendingUsage counters are saved!
+        fixture.manager.trackRequestService('zero-usage-r1', 'cached-zero-model');
+        fixture.manager.recordDeliveredResponse(fixture.sellerPeerId, 'zero-usage-r1', {
+          costUsdc: 0n,
+          pricedZero: true,
+          service: 'cached-zero-model',
+          usage: { inputTokens: 1_000n, cachedInputTokens: 1_000n, outputTokens: 0n },
+        });
+        await fixture.manager.handleNeedAuth(fixture.sellerPeerId, {
+          channelId: fixture.channelId,
+          requestId: 'zero-usage-r1',
+          lastRequestCost: '5000',
+          inputTokens: '1000',
+          cachedInputTokens: '1000',
+          freshInputTokens: '0',
+          outputTokens: '0',
+          requiredCumulativeAmount: '5000',
+          currentAcceptedCumulative: '60000',
+          deposit: sellerReserve.toString(),
+        }, fixture.mux);
+        expect(signed()).toBe(60_000n);
+        const rawCheckpoint = JSON.parse(fixture.store.getChannel(fixture.channelId)!.deferredServiceAttribution!) as {
+          entries: unknown[];
+          pendingUsage?: unknown[];
+        };
+        expect(rawCheckpoint.entries).toEqual([]);
+        expect(rawCheckpoint.pendingUsage).toHaveLength(1);
+
+        // Reload buyer from SQLite and build same-amount close authorization draining only pendingUsage.
+        fixture.store.close();
+        fixture.store = new ChannelStore(fixture.tempDir);
+        fixture.reserve = sellerReserve;
+        fixture.manager = fixture.createManager({ maxPerRequestUsdc: 60_000n, maxReserveAmountUsdc: sellerReserve });
+        vi.spyOn(fixture.manager, 'getBalance').mockImplementation(async () => ({ available: 1_000_000n, reserved: sellerReserve }));
+        fixture.manager.setChannelDepositReader(async () => sellerReserve);
+        await fixture.manager.reconcileReserveAmount(fixture.sellerPeerId, sellerReserve);
+
+        const closeReq = await fixture.manager.buildCloseChannelRequest(fixture.sellerPeerId);
+        expect(closeReq.cumulativeAmount).toBe('60000');
+
+        const closeResult = await seller.handleCloseChannelRequest(fixture.identity.peerId, closeReq, sellerMux);
+        expect(closeResult.status).toBe('closed');
+        const settledMeta = decodeSpendingAuthMetadata(chain.close.mock.calls[0]![3] as string);
+        expect(settledMeta.cumulativeRequestCount).toBe(1n);
+        expect(settledMeta.cumulativeInputTokens).toBe(1_000n);
+        const svc = settledMeta.services.find((s) => s.serviceId === getServiceMetadataId('cached-zero-model'));
+        expect(svc).toMatchObject({
+          cumulativeAmount: 0n,
+          cumulativeRequestCount: 1n,
+          cumulativeInputTokens: 1_000n,
+          cumulativeCachedInputTokens: 1_000n,
+          cumulativeOutputTokens: 0n,
+        });
+        const onChainAfter = await seller.channelsClient.getSession(fixture.channelId);
+        expect(onChainAfter.metadataHash.toLowerCase()).toBe(closeReq.metadataHash!.toLowerCase());
+      } finally {
+        sellerStore.close();
+      }
+    });
+
+    it('leaves settled amount, metadataHash, and deposit unchanged when fakeChannelChain topUp rejects below threshold', async () => {
+      const sellerReserve = 100_000n;
+      const sellerKeyHex = '43'.repeat(32);
+      const sellerIdentity = identityFromPrivateKeyHex(sellerKeyHex);
+      const { sellerStore, seller, chain } = createSeller(
+        join(fixture.tempDir, 'fake-topup-revert'),
+        sellerKeyHex,
+        fixture.identity.wallet.address,
+        sellerReserve,
+      );
+      try {
+        const salt = '0x' + '11'.repeat(32);
+        await seller.channelsClient.reserve(
+          sellerIdentity.wallet,
+          fixture.identity.wallet.address,
+          salt,
+          sellerReserve,
+          BigInt(Math.floor(Date.now() / 1000) + 3600),
+          '0x00',
+        );
+        const [chId] = [...chain.chain.keys()];
+        const before = await seller.channelsClient.getSession(chId!);
+        expect(before.settled).toBe(0n);
+        expect(before.deposit).toBe(sellerReserve);
+        const beforeHash = before.metadataHash;
+
+        // 50,000 is above previous settled (0) but below 85% threshold (85,000) -> topUp must reject atomically.
+        const rejectedMeta = encodeMetadata({
+          cumulativeInputTokens: 500n,
+          cumulativeOutputTokens: 100n,
+          cumulativeRequestCount: 1n,
+          services: [],
+        });
+        await expect(
+          seller.channelsClient.topUp(
+            sellerIdentity.wallet,
+            chId!,
+            50_000n,
+            rejectedMeta,
+            '0x00',
+            200_000n,
+            BigInt(Math.floor(Date.now() / 1000) + 3600),
+            '0x00',
+          ),
+        ).rejects.toThrow(/TopUpThresholdNotMet/);
+
+        const after = await seller.channelsClient.getSession(chId!);
+        expect(after.settled).toBe(0n);
+        expect(after.metadataHash).toBe(beforeHash);
+        expect(after.deposit).toBe(sellerReserve);
+      } finally {
+        sellerStore.close();
       }
     });
   });

@@ -307,10 +307,49 @@ function workerTailGrows(latest: string | undefined, next: string): boolean {
   return nextTail.some((entry) => entry.cumulativeAmount > (before.get(entry.worker.toLowerCase()) ?? 0n));
 }
 
+type TopLevelMetadataCounterKey = Exclude<
+  keyof DecodedSpendingAuthMetadata,
+  'version' | 'services' | 'workers'
+>;
+
+const TOP_LEVEL_METADATA_COUNTERS = {
+  cumulativeInputTokens: true,
+  cumulativeOutputTokens: true,
+  cumulativeRequestCount: true,
+  cumulativeOutputImages: true,
+  cumulativeVideoGenerations: true,
+  cumulativeVideoSeconds: true,
+  cumulativeInputCharacters: true,
+} as const satisfies Record<TopLevelMetadataCounterKey, true>;
+
+const TOP_LEVEL_METADATA_COUNTER_KEYS = Object.keys(
+  TOP_LEVEL_METADATA_COUNTERS,
+) as TopLevelMetadataCounterKey[];
+
+type ServiceCounterKey = Exclude<
+  keyof DecodedSpendingAuthMetadata['services'][number],
+  'serviceId'
+>;
+
+const SERVICE_COUNTERS = {
+  cumulativeAmount: true,
+  cumulativeInputTokens: true,
+  cumulativeCachedInputTokens: true,
+  cumulativeOutputTokens: true,
+  cumulativeRequestCount: true,
+  cumulativeOutputImages: true,
+  cumulativeVideoGenerations: true,
+  cumulativeVideoSeconds: true,
+  cumulativeInputCharacters: true,
+} as const satisfies Record<ServiceCounterKey, true>;
+
+const SERVICE_COUNTER_KEYS = Object.keys(SERVICE_COUNTERS) as ServiceCounterKey[];
+
 /**
  * Whether `next` is a valid same-amount SpendingAuth metadata update that
- * advances per-service attribution relative to `latest` (for example draining
- * deferred service spend into already-signed headroom at close) without
+ * strictly advances at least one top-level or per-service counter relative to
+ * `latest` (for example draining deferred service spend or zero-priced pending
+ * usage into already-signed headroom at close or replacement) without
  * regressing any metadata counter, existing service entry, or worker credit,
  * and with total attributed service spend within `cumulativeAmount`.
  */
@@ -329,17 +368,12 @@ function serviceAttributionAdvances(
     return false;
   }
 
-  if (
-    nextMeta.version < latestMeta.version
-    || nextMeta.cumulativeInputTokens < latestMeta.cumulativeInputTokens
-    || nextMeta.cumulativeOutputTokens < latestMeta.cumulativeOutputTokens
-    || nextMeta.cumulativeRequestCount < latestMeta.cumulativeRequestCount
-    || nextMeta.cumulativeOutputImages < latestMeta.cumulativeOutputImages
-    || nextMeta.cumulativeVideoGenerations < latestMeta.cumulativeVideoGenerations
-    || nextMeta.cumulativeVideoSeconds < latestMeta.cumulativeVideoSeconds
-    || nextMeta.cumulativeInputCharacters < latestMeta.cumulativeInputCharacters
-  ) {
-    return false;
+  if (nextMeta.version < latestMeta.version) return false;
+
+  let anyAdvanced = false;
+  for (const key of TOP_LEVEL_METADATA_COUNTER_KEYS) {
+    if (nextMeta[key] < latestMeta[key]) return false;
+    if (nextMeta[key] > latestMeta[key]) anyAdvanced = true;
   }
 
   const nextWorkers = new Map<string, bigint>();
@@ -380,18 +414,12 @@ function serviceAttributionAdvances(
   // Legacy metadata persisted before the overflow reservation existed may carry
   // >= MAX_METADATA_SERVICES explicit entries. Consolidating excess explicit
   // entries into OTHER_SERVICES_METADATA_ID is allowed ONLY when EVERY vanished
-  // explicit entry's 9 counters are fully and monotonically reconciled into
+  // explicit entry's counters are fully and monotonically reconciled into
   // OTHER_SERVICES_METADATA_ID (and OTHER itself never disappears).
   const allowLegacyFold = latestExplicitCount >= MAX_METADATA_SERVICES;
-  let vanishedAmount = 0n;
-  let vanishedInputTokens = 0n;
-  let vanishedCachedInputTokens = 0n;
-  let vanishedOutputTokens = 0n;
-  let vanishedRequestCount = 0n;
-  let vanishedOutputImages = 0n;
-  let vanishedVideoGenerations = 0n;
-  let vanishedVideoSeconds = 0n;
-  let vanishedInputCharacters = 0n;
+  const vanished = Object.fromEntries(
+    SERVICE_COUNTER_KEYS.map((key) => [key, 0n]),
+  ) as Record<ServiceCounterKey, bigint>;
   let hasVanished = false;
 
   for (const [id, prev] of latestServices) {
@@ -399,28 +427,12 @@ function serviceAttributionAdvances(
     if (!updated) {
       if (!allowLegacyFold || id === otherId) return false;
       hasVanished = true;
-      vanishedAmount += prev.cumulativeAmount;
-      vanishedInputTokens += prev.cumulativeInputTokens;
-      vanishedCachedInputTokens += prev.cumulativeCachedInputTokens;
-      vanishedOutputTokens += prev.cumulativeOutputTokens;
-      vanishedRequestCount += prev.cumulativeRequestCount;
-      vanishedOutputImages += prev.cumulativeOutputImages;
-      vanishedVideoGenerations += prev.cumulativeVideoGenerations;
-      vanishedVideoSeconds += prev.cumulativeVideoSeconds;
-      vanishedInputCharacters += prev.cumulativeInputCharacters;
+      for (const key of SERVICE_COUNTER_KEYS) {
+        vanished[key] += prev[key];
+      }
       continue;
     }
-    if (
-      updated.cumulativeAmount < prev.cumulativeAmount
-      || updated.cumulativeInputTokens < prev.cumulativeInputTokens
-      || updated.cumulativeCachedInputTokens < prev.cumulativeCachedInputTokens
-      || updated.cumulativeOutputTokens < prev.cumulativeOutputTokens
-      || updated.cumulativeRequestCount < prev.cumulativeRequestCount
-      || updated.cumulativeOutputImages < prev.cumulativeOutputImages
-      || updated.cumulativeVideoGenerations < prev.cumulativeVideoGenerations
-      || updated.cumulativeVideoSeconds < prev.cumulativeVideoSeconds
-      || updated.cumulativeInputCharacters < prev.cumulativeInputCharacters
-    ) {
+    if (SERVICE_COUNTER_KEYS.some((key) => updated[key] < prev[key])) {
       return false;
     }
   }
@@ -429,26 +441,20 @@ function serviceAttributionAdvances(
   const nextOther = nextServices.get(otherId);
   if (hasVanished) {
     if (!nextOther) return false;
-    if (
-      nextOther.cumulativeAmount < (prevOther?.cumulativeAmount ?? 0n) + vanishedAmount
-      || nextOther.cumulativeInputTokens < (prevOther?.cumulativeInputTokens ?? 0n) + vanishedInputTokens
-      || nextOther.cumulativeCachedInputTokens < (prevOther?.cumulativeCachedInputTokens ?? 0n) + vanishedCachedInputTokens
-      || nextOther.cumulativeOutputTokens < (prevOther?.cumulativeOutputTokens ?? 0n) + vanishedOutputTokens
-      || nextOther.cumulativeRequestCount < (prevOther?.cumulativeRequestCount ?? 0n) + vanishedRequestCount
-      || nextOther.cumulativeOutputImages < (prevOther?.cumulativeOutputImages ?? 0n) + vanishedOutputImages
-      || nextOther.cumulativeVideoGenerations < (prevOther?.cumulativeVideoGenerations ?? 0n) + vanishedVideoGenerations
-      || nextOther.cumulativeVideoSeconds < (prevOther?.cumulativeVideoSeconds ?? 0n) + vanishedVideoSeconds
-      || nextOther.cumulativeInputCharacters < (prevOther?.cumulativeInputCharacters ?? 0n) + vanishedInputCharacters
-    ) {
+    if (SERVICE_COUNTER_KEYS.some((key) => nextOther[key] < (prevOther?.[key] ?? 0n) + vanished[key])) {
       return false;
     }
   }
 
+  if (anyAdvanced) return true;
   for (const [id, updated] of nextServices) {
-    const baseAmount = id === otherId
-      ? (prevOther?.cumulativeAmount ?? 0n) + vanishedAmount
-      : (latestServices.get(id)?.cumulativeAmount ?? 0n);
-    if (updated.cumulativeAmount > baseAmount) return true;
+    const prev = latestServices.get(id);
+    for (const key of SERVICE_COUNTER_KEYS) {
+      const baseline = id === otherId
+        ? (prevOther?.[key] ?? 0n) + vanished[key]
+        : (prev?.[key] ?? 0n);
+      if (updated[key] > baseline) return true;
+    }
   }
   return false;
 }
@@ -1360,8 +1366,15 @@ export class SellerPaymentManager {
               debugWarn(`[SellerPayment] Rejecting SpendingAuth re-signed at cumulative=${cumulativeAmount}: ${problem} channel=${channelId.slice(0, 18)}...`);
               return 'rejected';
             }
-            this._retainAuth(channelId, cumulativeAmount, payload);
-            debugLog(`[SellerPayment] SpendingAuth re-signed at cumulative=${cumulativeAmount} with new metadata — retained`);
+            const advances = retained.spendingAuthSig.length === 0
+              || workerTailGrows(retained.metadata, payload.metadata)
+              || serviceAttributionAdvances(retained.metadata, payload.metadata, cumulativeAmount);
+            if (advances) {
+              this._retainAuth(channelId, cumulativeAmount, payload);
+              debugLog(`[SellerPayment] SpendingAuth re-signed at cumulative=${cumulativeAmount} with new metadata — retained`);
+            } else {
+              debugLog(`[SellerPayment] Ignoring non-advancing same-amount SpendingAuth at cumulative=${cumulativeAmount} channel=${channelId.slice(0, 18)}...`);
+            }
           } else {
             debugLog(`[SellerPayment] Idempotent SpendingAuth (same cumulative=${cumulativeAmount}) — accepted`);
           }

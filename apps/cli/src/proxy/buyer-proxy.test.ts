@@ -9648,6 +9648,8 @@ test('POST /_antseed/channels/close maps pending_auth to price_mismatch guidance
   assert.match(String(parsed.result.reason), /request-close/i)
   assert.match(String(parsed.result.reason), /withdraw/i)
   assert.match(String(parsed.result.reason), /15-minute/i)
+  assert.match(String(parsed.result.reason), /only if the channel is still active/i)
+  assert.match(String(parsed.result.reason), /no further transaction is needed/i)
   assert.match(String(parsed.result.reason), /operator pays gas/i)
   assert.match(String(parsed.result.reason), /separate operator wallet/i)
   assert.doesNotMatch(String(parsed.result.reason), /antseed buyer channels/)

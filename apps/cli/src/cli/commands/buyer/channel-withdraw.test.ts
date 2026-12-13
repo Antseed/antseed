@@ -342,6 +342,8 @@ test('channels close prints on-chain request-close guidance (not retry-shortly) 
   assert.match(combined, /separate authorized operator/i);
   assert.match(combined, /operator wallet/i);
   assert.match(combined, /15-minute/i);
+  assert.match(combined, /only if the channel is still active/i);
+  assert.match(combined, /no further transaction is needed/i);
   assert.match(combined, /operator pays gas/i);
   assert.doesNotMatch(combined, /catch-up authorization was just requested/i);
 });

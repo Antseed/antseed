@@ -75,6 +75,8 @@ describe('BuyerPaymentNegotiator', () => {
         _waitForLockConfirmation: async () => {},
         _lockedPeers: new Set(),
         _paymentWork: new Map(),
+        _supersededChannels: new Map(),
+        _failedPriceMismatchReplacements: new Map(),
         _emit: { emit: vi.fn() },
       });
       return { negotiator, sendSpendingAuth };
@@ -252,6 +254,7 @@ describe('BuyerPaymentNegotiator', () => {
         _paymentWork: new Map(),
         _oneOffLocks: new Map(),
         _supersededChannels: new Map(),
+        _failedPriceMismatchReplacements: new Map(),
         _topUpThresholdBps: null,
         _firstSignCapValue: null,
         getOrCreatePaymentMux: () => ({}),

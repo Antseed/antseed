@@ -4,35 +4,37 @@ import { join } from 'node:path';
 import { tmpdir } from 'node:os';
 import { randomBytes } from 'node:crypto';
 import { AntAgentProvider } from '../../ant-agent/src/provider.js';
+import { BuyerRequestHandler } from '@antseed/buyer-core';
 import { parseResponseUsage } from '../src/utils/response-usage.js';
 import { computeCostUsdc } from '../src/payments/pricing.js';
 import { BuyerPaymentManager } from '../src/payments/buyer-payment-manager.js';
 import { BuyerPaymentNegotiator } from '../src/payments/buyer-payment-negotiator.js';
 import { SellerPaymentManager } from '../src/payments/seller-payment-manager.js';
 import { SellerRequestHandler } from '../src/seller-request-handler.js';
-import type { SellerCost } from '../src/utils/response-body.js';
 import { ChannelStore } from '../src/payments/channel-store.js';
-import { ZERO_METADATA_HASH } from '../src/payments/evm/signatures.js';
-import type { PaymentMux } from '../src/p2p/payment-mux.js';
-import type { PeerConnection } from '../src/p2p/connection-manager.js';
+import { ResourceOwnershipStore } from '../src/resources/resource-ownership-store.js';
+import { PaymentMux } from '../src/p2p/payment-mux.js';
 import { ProxyMux } from '../src/proxy/proxy-mux.js';
+import { VerificationMux } from '../src/verification/index.js';
 import { identityFromPrivateKeyHex, type Identity } from '../src/p2p/identity.js';
-import { FrameDecoder } from '@antseed/protocol/framing';
-import type { NeedAuthPayload, SpendingAuthPayload } from '@antseed/protocol/messages';
+import { toPeerId, type PeerInfo } from '../src/types/peer.js';
+import { METADATA_VERSION } from '../src/discovery/peer-metadata.js';
+import type { NeedAuthPayload } from '@antseed/protocol/messages';
 import type { Provider, ProviderStreamCallbacks } from '../src/interfaces/seller-provider.js';
 import {
   ANTSEED_STREAMING_RESPONSE_HEADER,
   type SerializedHttpRequest,
   type SerializedHttpResponse,
 } from '../src/types/http.js';
+import { connectionPair, wireFrames } from './helpers/framed-connection.js';
+import { fakeChannelChain } from './helpers/fake-channel-chain.js';
 
 /**
  * Review probe: what an ant-agent seller bills for a multi-turn Anthropic
  * request with an internal tool turn, against what the buyer receives through
- * ProxyMux and prices from the delivered body. Runs through the real
- * SellerRequestHandler._executeRequest path for both text/event-stream (via
- * ExposedSseStream, which bills concatBytes(sent)) and held application/json
- * (where the seller holds start/chunks and sends and bills response.body whole).
+ * production BuyerRequestHandler.sendRequest and SellerRequestHandler.handleConnection
+ * over the framed-connection fixture for both text/event-stream and held
+ * application/json responses.
  */
 
 const PRICING = { inputUsdPerMillion: 3, outputUsdPerMillion: 15 };
@@ -104,9 +106,10 @@ function streamingUpstream(turns: Uint8Array[][]): Provider {
     return { ...start, body: Buffer.concat(chunks) };
   };
   return {
-    name: 'mock',
+    name: 'anthropic',
     services: ['claude'],
-    pricing: { defaults: PRICING },
+    pricing: { defaults: PRICING, services: { claude: PRICING } },
+    serviceApiProtocols: { claude: ['anthropic-messages'] },
     maxConcurrency: 4,
     getCapacity: () => ({ current: 0, max: 4 }),
     handleRequest: (request) => run(request),
@@ -131,16 +134,17 @@ function heldJsonUpstream(turns: Uint8Array[]): Provider {
     };
     if (isFirstTurn) {
       // Simulate an upstream supplying a non-empty JSON start frame for the
-      // internal tool turn; SellerRequestHandler._executeRequest holds JSON
-      // starts/chunks and sends only the final response body whole.
+      // internal tool turn; SellerRequestHandler holds JSON starts/chunks and
+      // sends only the final response body whole.
       callbacks?.onResponseStart(response);
     }
     return response;
   };
   return {
-    name: 'mock',
+    name: 'anthropic',
     services: ['claude'],
-    pricing: { defaults: PRICING },
+    pricing: { defaults: PRICING, services: { claude: PRICING } },
+    serviceApiProtocols: { claude: ['anthropic-messages'] },
     maxConcurrency: 4,
     getCapacity: () => ({ current: 0, max: 4 }),
     handleRequest: (request) => run(request),
@@ -153,27 +157,14 @@ const cost = (body: Uint8Array): bigint => {
   return computeCostUsdc(usage.freshInputTokens, usage.outputTokens, PRICING, usage.cachedInputTokens);
 };
 
-const executeOnSeller = (
-  provider: Provider,
-  request: SerializedHttpRequest,
-  callbacks: ProviderStreamCallbacks,
-): Promise<SerializedHttpResponse> =>
-  (Object.create(SellerRequestHandler.prototype) as {
-    _executeRequest: (p: Provider, r: SerializedHttpRequest, c?: SellerCost, s?: ProviderStreamCallbacks) => Promise<SerializedHttpResponse>;
-  })._executeRequest(
-    provider,
-    request,
-    (usage) => (usage.freshInputTokens * PRICING.inputUsdPerMillion + usage.outputTokens * PRICING.outputUsdPerMillion) / 1_000_000,
-    callbacks,
-  );
-
 type AgentSettlementMode = 'text/event-stream' | 'application/json';
 
 async function runRepeatedAgentSettlement(mode: AgentSettlementMode): Promise<{
   closeStatus: string;
   closeCode: string | undefined;
   closeFinalAmount: string | undefined;
-  totalSellerCost: bigint;
+  needAuthCount: number;
+  needAuthCostSum: bigint;
   totalBuyerCost: bigint;
   buyerVerified: bigint;
   buyerSigned: bigint;
@@ -183,18 +174,96 @@ async function runRepeatedAgentSettlement(mode: AgentSettlementMode): Promise<{
   const tempDir = mkdtempSync(join(tmpdir(), 'ant-agent-settlement-'));
   const buyerStore = new ChannelStore(join(tempDir, 'buyer'));
   const sellerStore = new ChannelStore(join(tempDir, 'seller'));
+  const ownership = new ResourceOwnershipStore(join(tempDir, 'ownership'));
+  const makeIdentity = (): Identity => identityFromPrivateKeyHex(randomBytes(32).toString('hex'));
+  const buyer = makeIdentity();
+  const seller = makeIdentity();
+  const chainId = 31337;
+  const channelsContractAddress = '0x' + 'cc'.repeat(20);
+  const reserve = 1_000_000n;
+  const deposit = 10_000_000n;
+  const overdraftWindow = 10_000n;
+  const expectStreaming = mode === 'text/event-stream';
+
+  let negotiator: BuyerPaymentNegotiator | null = null;
   try {
-    const makeIdentity = (): Identity => identityFromPrivateKeyHex(randomBytes(32).toString('hex'));
-    const buyer = makeIdentity();
-    const seller = makeIdentity();
-    const chainId = 31337;
-    const channelsContractAddress = '0x' + 'cc'.repeat(20);
-    const reserve = 1_000_000n;
-    const deposit = 10_000_000n;
-    const overdraftWindow = 10_000n;
+    const sellerManager = new SellerPaymentManager(seller, {
+      rpcUrl: 'http://127.0.0.1:1',
+      channelsContractAddress,
+      chainId,
+      dataDir: join(tempDir, 'seller'),
+      minBudgetPerRequest: '10000',
+      suggestedReserveAmount: reserve.toString(),
+    }, sellerStore);
+    fakeChannelChain(sellerManager.channelsClient, {
+      buyerAddress: buyer.wallet.address,
+      sellerAddress: seller.wallet.address,
+      firstSignCap: reserve,
+    });
+
+    // Each request runs a fresh AntAgentProvider (multi-turn internal tool call
+    // followed by final answer) behind production SellerRequestHandler.
+    let agentCallIndex = 0;
+    const makeAgentForRequest = (): AntAgentProvider => {
+      const i = agentCallIndex++;
+      const turns: AnthropicTurn[] = [
+        { inputTokens: 2_000, outputTokens: 40, toolUse: { id: `toolu_${i}`, name: 'antseed_load_knowledge', input: { name: 'playbook' } } },
+        { inputTokens: 3_000, outputTokens: 300, text: `Answer ${i}.` },
+      ];
+      const upstream = expectStreaming
+        ? streamingUpstream(turns.map(anthropicTurn))
+        : heldJsonUpstream(turns.map(anthropicJsonTurn));
+      return new AntAgentProvider(upstream, {
+        name: 'advisor',
+        persona: 'You are an advisor.',
+        guardrails: [],
+        knowledge: [{ name: 'playbook', description: 'The playbook', content: 'x'.repeat(4_000) }],
+      });
+    };
+    const provider: Provider = {
+      name: 'anthropic',
+      services: ['claude'],
+      pricing: { defaults: PRICING, services: { claude: PRICING } },
+      serviceApiProtocols: { claude: ['anthropic-messages'] },
+      maxConcurrency: 4,
+      getCapacity: () => ({ current: 0, max: 4 }),
+      handleRequest: (req) => makeAgentForRequest().handleRequest(req),
+      handleRequestStream: (req, callbacks) => makeAgentForRequest().handleRequestStream!(req, callbacks),
+    };
+
+    const { buyerSide, sellerSide } = connectionPair();
+    const sellerPay = new PaymentMux(sellerSide);
+    const sellerVer = new VerificationMux(sellerSide);
+    const sentNeedAuths: NeedAuthPayload[] = [];
+    const origSendNeedAuth = sellerPay.sendNeedAuth.bind(sellerPay);
+    vi.spyOn(sellerPay, 'sendNeedAuth').mockImplementation((payload: NeedAuthPayload) => {
+      sentNeedAuths.push(payload);
+      origSendNeedAuth(payload);
+    });
+    sellerPay.onSpendingAuth((payload) => {
+      void sellerManager.handleSpendingAuth(buyer.peerId, payload, sellerPay);
+    });
+    sellerPay.onCloseChannelRequest((payload) => {
+      void sellerManager.handleCloseChannelRequest(buyer.peerId, payload, sellerPay).then((result) => {
+        sellerPay.sendCloseChannelResult(result);
+      });
+    });
+
+    const sellerHandler = new SellerRequestHandler({
+      identity: seller,
+      providers: [provider],
+      sellerPaymentManager: sellerManager,
+      sessionTracker: null,
+      channelsClient: sellerManager.channelsClient,
+      announcer: null,
+      emit: () => false,
+      resourceOwnershipStore: ownership,
+    });
+    const { mux: sellerProxy } = sellerHandler.handleConnection(sellerSide, buyer.peerId, sellerPay, sellerVer);
+    wireFrames(sellerSide, { proxy: sellerProxy, payment: sellerPay, verification: sellerVer });
 
     const buyerManager = new BuyerPaymentManager(buyer, {
-      rpcUrl: 'http://127.0.0.1:8545',
+      rpcUrl: 'http://127.0.0.1:1',
       depositsContractAddress: '0x' + 'dd'.repeat(20),
       channelsContractAddress,
       usdcAddress: '0x' + 'ee'.repeat(20),
@@ -205,89 +274,71 @@ async function runRepeatedAgentSettlement(mode: AgentSettlementMode): Promise<{
       maxReserveAmountUsdc: reserve,
       dataDir: join(tempDir, 'buyer'),
     }, buyerStore);
-    vi.spyOn(buyerManager, 'getBalance').mockImplementation(async () => ({ available: deposit - reserve, reserved: reserve }));
-    buyerManager.setChannelDepositReader(async () => reserve);
-
-    const negotiator = new BuyerPaymentNegotiator(
-      buyer, buyerManager, null, null, buyerStore, {}, { emit: vi.fn() },
+    const depositsClient = {
+      getBuyerBalance: vi.fn(async () => ({ available: deposit - reserve, reserved: reserve, lastActivityAt: 0n })),
+    };
+    negotiator = new BuyerPaymentNegotiator(
+      buyer,
+      buyerManager,
+      depositsClient as never,
+      sellerManager.channelsClient,
+      buyerStore,
+      {},
+      { emit: vi.fn() },
     );
+    const buyerPay = negotiator.getOrCreatePaymentMux(toPeerId(seller.peerId), buyerSide);
+    const buyerProxy = new ProxyMux(buyerSide);
+    const buyerVer = new VerificationMux(buyerSide);
+    wireFrames(buyerSide, { proxy: buyerProxy, payment: buyerPay, verification: buyerVer });
 
-    const sellerManager = new SellerPaymentManager(seller, {
-      rpcUrl: 'http://127.0.0.1:8545',
-      channelsContractAddress,
-      chainId,
-      dataDir: join(tempDir, 'seller'),
-    }, sellerStore);
-    vi.spyOn(sellerManager.channelsClient, 'reserve').mockResolvedValue('0xreserve');
-    vi.spyOn(sellerManager.channelsClient, 'settle').mockResolvedValue('0xsettle');
-    vi.spyOn(sellerManager.channelsClient, 'close').mockResolvedValue('0xclosetx');
-    vi.spyOn(sellerManager.channelsClient, 'getSession').mockResolvedValue({
-      buyer: buyer.wallet.address,
-      seller: seller.wallet.address,
-      deposit: reserve,
-      settled: 0n,
-      metadataHash: ZERO_METADATA_HASH,
-      deadline: BigInt(Math.floor(Date.now() / 1000) + 3600),
-      settledAt: 0n,
-      closeRequestedAt: 0n,
-      status: 1,
+    const buyerHandler = new BuyerRequestHandler({ requestTimeoutMs: 60_000 }, {
+      localPeerId: buyer.peerId,
+      negotiator,
+      verificationStorage: null,
+      verificationSampler: null,
+      getConnection: async () => buyerSide,
+      getMux: () => buyerProxy,
+      getVerificationMux: () => buyerVer,
+      registerPaymentMux: () => {},
     });
 
-    let authDelivery: Promise<void> = Promise.resolve();
-    const buyerMux = {
-      sendSpendingAuth: (payload: SpendingAuthPayload) => {
-        authDelivery = authDelivery.then(async () => {
-          await sellerManager.handleSpendingAuth(buyer.peerId, payload, sellerMux);
-        });
+    const peerView: PeerInfo = {
+      peerId: toPeerId(seller.peerId),
+      lastSeen: Date.now(),
+      providers: ['anthropic'],
+      defaultInputUsdPerMillion: PRICING.inputUsdPerMillion,
+      defaultOutputUsdPerMillion: PRICING.outputUsdPerMillion,
+      providerPricing: { anthropic: { defaults: PRICING, services: { claude: PRICING } } },
+      providerServiceApiProtocols: { anthropic: { services: { claude: ['anthropic-messages'] } } },
+      metadata: {
+        peerId: toPeerId(seller.peerId),
+        version: METADATA_VERSION,
+        providers: [{
+          provider: 'anthropic',
+          services: ['claude'],
+          defaultPricing: PRICING,
+          servicePricing: { claude: PRICING },
+          serviceApiProtocols: { claude: ['anthropic-messages'] },
+          maxConcurrency: 4,
+        }],
+        region: 'us',
+        timestamp: Date.now(),
+        signature: '00',
       },
-    } as unknown as PaymentMux;
-    const sellerMux = {
-      sendAuthAck: () => {},
-      sendNeedAuth: (payload: NeedAuthPayload) => {
-        void buyerManager.handleNeedAuth(seller.peerId, payload, buyerMux);
-      },
-      sendPaymentRequired: () => {},
-      sendCloseChannelResult: () => {},
-    } as unknown as PaymentMux;
+    };
 
-    const buyerDecoder = new FrameDecoder();
-    let wireDelivery: Promise<void> = Promise.resolve();
-    let buyerProxyMux!: ProxyMux;
-    const sellerProxyMux = new ProxyMux({
-      send: (raw: Uint8Array) => {
-        for (const frame of buyerDecoder.feed(raw)) {
-          wireDelivery = wireDelivery.then(() => buyerProxyMux.handleFrame(frame));
-        }
-      },
-    } as unknown as PeerConnection);
-    buyerProxyMux = new ProxyMux({
-      send: () => {},
-    } as unknown as PeerConnection);
-
-    const channelId = await buyerManager.authorizeSpending(seller.peerId, buyerMux, 10_000n, reserve, PRICING);
-    await authDelivery;
-    await buyerManager.handleAuthAck(seller.peerId, { channelId });
+    const settleAsync = async (): Promise<void> => {
+      for (let i = 0; i < 6; i += 1) {
+        await negotiator!.drainPendingNeedAuth();
+        await sellerManager.waitForPendingAuths(buyer.peerId);
+        await new Promise((r) => setTimeout(r, 15));
+      }
+    };
 
     const requestCount = 5;
-    const expectStreaming = mode === 'text/event-stream';
-    let totalSellerCost = 0n;
     let totalBuyerCost = 0n;
     let lastWireText = '';
     for (let i = 0; i < requestCount; i += 1) {
-      const turns: AnthropicTurn[] = [
-        { inputTokens: 2_000, outputTokens: 40, toolUse: { id: `toolu_${i}`, name: 'antseed_load_knowledge', input: { name: 'playbook' } } },
-        { inputTokens: 3_000, outputTokens: 300, text: `Answer ${i}.` },
-      ];
-      const upstream = expectStreaming
-        ? streamingUpstream(turns.map(anthropicTurn))
-        : heldJsonUpstream(turns.map(anthropicJsonTurn));
-      const agent = new AntAgentProvider(upstream, {
-        name: 'advisor',
-        persona: 'You are an advisor.',
-        guardrails: [],
-        knowledge: [{ name: 'playbook', description: 'The playbook', content: 'x'.repeat(4_000) }],
-      });
-
       const requestId = `agent-req-${i}`;
       const requestBody = encoder.encode(JSON.stringify({
         model: 'claude',
@@ -298,75 +349,26 @@ async function runRepeatedAgentSettlement(mode: AgentSettlementMode): Promise<{
         requestId,
         method: 'POST',
         path: '/v1/messages',
-        headers: {},
+        headers: { 'content-type': 'application/json', 'x-antseed-provider': 'anthropic' },
         body: requestBody,
       };
 
-      let seenStreamingStart: boolean | undefined;
       let receivedChunks = 0;
-      let streamStartResponse: SerializedHttpResponse | null = null;
-      const streamChunks: Uint8Array[] = [];
-      let deliveredResponse: SerializedHttpResponse | undefined;
-
-      // Register real buyer ProxyMux handlers (mirrors BuyerRequestHandler stream assembly).
-      buyerProxyMux.sendProxyRequest(
-        request,
-        (res, metadata) => {
-          seenStreamingStart = metadata.streamingStart;
-          if (metadata.streamingStart) {
-            const { [ANTSEED_STREAMING_RESPONSE_HEADER]: _marker, ...cleanHeaders } = res.headers;
-            streamStartResponse = { ...res, headers: cleanHeaders };
-            return;
-          }
-          deliveredResponse = res;
-        },
-        (chunk) => {
-          receivedChunks += 1;
-          if (chunk.data.length > 0) streamChunks.push(chunk.data);
-          if (chunk.done) {
-            deliveredResponse = {
-              ...streamStartResponse!,
-              body: Buffer.concat(streamChunks),
-            };
-          }
-        },
-      );
-
-      // Forward start, chunks, or whole response over sellerProxyMux (mirrors SellerRequestHandler).
-      let streamedResponseStarted = false;
-      let heldDoneChunkData: Uint8Array | null = null;
-      const sellerResponse = await executeOnSeller(agent, request, {
-        onResponseStart: (start) => {
-          streamedResponseStarted = true;
-          sellerProxyMux.sendProxyResponse(start);
-        },
-        onResponseChunk: (chunk) => {
-          if (!streamedResponseStarted) return;
-          if (chunk.done) {
-            heldDoneChunkData = chunk.data;
-            return;
-          }
-          sellerProxyMux.sendProxyChunk(chunk);
-        },
+      let sawStart = false;
+      const buyerResponse = await buyerHandler.sendRequest(peerView, request, {
+        onResponseStart: () => { sawStart = true; },
+        onResponseChunk: () => { receivedChunks += 1; },
       });
-      if (!streamedResponseStarted) {
-        sellerProxyMux.sendProxyResponse(sellerResponse);
-      } else if (heldDoneChunkData !== null) {
-        sellerProxyMux.sendProxyChunk({ requestId, data: heldDoneChunkData, done: true });
-      }
+      await settleAsync();
 
-      await wireDelivery;
-      expect(deliveredResponse, 'buyer ProxyMux did not deliver a complete response').toBeDefined();
-      const buyerResponse = deliveredResponse!;
-
-      expect(seenStreamingStart).toBe(expectStreaming);
-      expect(buyerProxyMux.activeRequestCount()).toBe(0);
+      expect(buyerResponse.statusCode).toBe(200);
+      expect(buyerProxy.activeRequestCount()).toBe(0);
       expect(buyerResponse.body.length).toBeGreaterThan(0);
-      expect(Buffer.from(buyerResponse.body).equals(Buffer.from(sellerResponse.body))).toBe(true);
       lastWireText = new TextDecoder().decode(buyerResponse.body);
       expect(lastWireText).toContain(`Answer ${i}.`);
       expect(lastWireText).not.toContain('antseed_load_knowledge');
       if (expectStreaming) {
+        expect(sawStart).toBe(true);
         expect(receivedChunks).toBeGreaterThan(0);
         expect((lastWireText.match(/event:\s*message_start/g) ?? []).length).toBe(1);
       } else {
@@ -375,64 +377,41 @@ async function runRepeatedAgentSettlement(mode: AgentSettlementMode): Promise<{
       }
 
       const buyerUsage = parseResponseUsage(buyerResponse.body);
-      const sellerUsage = parseResponseUsage(sellerResponse.body);
-      expect(buyerUsage).toEqual(sellerUsage);
-      totalBuyerCost += computeCostUsdc(buyerUsage.freshInputTokens, buyerUsage.outputTokens, PRICING, buyerUsage.cachedInputTokens);
-
-      // Buyer prices the exact response delivered by ProxyMux.
-      buyerManager.beginPaidRequest(seller.peerId);
-      negotiator.estimateCostFromResponse(
-        { peerId: seller.peerId },
-        buyerResponse,
-        'claude',
-        requestId,
-        requestBody,
+      totalBuyerCost += computeCostUsdc(
+        buyerUsage.freshInputTokens,
+        buyerUsage.outputTokens,
+        PRICING,
+        buyerUsage.cachedInputTokens,
       );
-      buyerManager.endPaidRequest(seller.peerId, requestId, true);
-
-      // Seller prices the response body returned by _executeRequest and sends NeedAuth.
-      const sellerCost = computeCostUsdc(sellerUsage.freshInputTokens, sellerUsage.outputTokens, PRICING, sellerUsage.cachedInputTokens);
-      totalSellerCost += sellerCost;
-      sellerManager.recordSpend(channelId, sellerCost);
-      const cumulativeSpend = sellerManager.getCumulativeSpend(channelId);
-      const accepted = sellerManager.getAcceptedCumulative(channelId);
-      await buyerManager.handleNeedAuth(seller.peerId, {
-        channelId,
-        requestId,
-        requiredCumulativeAmount: cumulativeSpend.toString(),
-        currentAcceptedCumulative: accepted.toString(),
-        deposit: reserve.toString(),
-        lastRequestCost: sellerCost.toString(),
-        inputTokens: String(sellerUsage.inputTokens),
-        outputTokens: String(sellerUsage.outputTokens),
-        cachedInputTokens: String(sellerUsage.cachedInputTokens),
-        freshInputTokens: String(sellerUsage.freshInputTokens),
-        service: 'claude',
-      }, buyerMux);
-      await authDelivery;
     }
 
-    const sellerAcceptedBeforeClose = sellerManager.getAcceptedCumulative(channelId);
-    const closeResult = await sellerManager.handleCloseChannelRequest(
-      buyer.peerId,
-      { version: 1, channelId },
-      sellerMux,
-    );
+    const activeChannelId = buyerManager.getActiveSession(seller.peerId)!.sessionId;
+    const buyerVerified = buyerManager.getVerifiedCost(seller.peerId);
+    const buyerSigned = buyerManager.getCumulativeAmount(seller.peerId);
+    const sellerAcceptedBeforeClose = sellerManager.getAcceptedCumulative(activeChannelId);
+    const closeResult = await negotiator.requestChannelClose(toPeerId(seller.peerId), buyerSide);
+
+    const deliveryNeedAuths = sentNeedAuths.filter((frame) => frame.lastRequestCost != null);
+    const needAuthCostSum = deliveryNeedAuths.reduce((sum, frame) => sum + BigInt(frame.lastRequestCost!), 0n);
+
     return {
       closeStatus: closeResult.status,
       closeCode: closeResult.code,
       closeFinalAmount: closeResult.finalAmount,
-      totalSellerCost,
+      needAuthCount: deliveryNeedAuths.length,
+      needAuthCostSum,
       totalBuyerCost,
-      buyerVerified: buyerManager.getVerifiedCost(seller.peerId),
-      buyerSigned: buyerManager.getCumulativeAmount(seller.peerId),
+      buyerVerified,
+      buyerSigned,
       sellerAcceptedBeforeClose,
       lastWireText,
     };
   } finally {
+    negotiator?.cleanup();
     vi.restoreAllMocks();
     buyerStore.close();
     sellerStore.close();
+    ownership.close();
     rmSync(tempDir, { recursive: true, force: true });
   }
 }
@@ -450,19 +429,20 @@ describe('review probe: ant-agent seller billing against what the buyer can pric
       expectedEstimatedCost: '"estimated_cost":0.0135',
     },
   ])(
-    'repeated multi-turn Anthropic agent requests settle cleanly over $mode through SellerRequestHandler._executeRequest and buyer ProxyMux',
+    'repeated multi-turn Anthropic agent requests settle cleanly over $mode through production SellerRequestHandler and BuyerRequestHandler',
     async ({ mode, expectedTotal, expectedEstimatedCost }) => {
       const result = await runRepeatedAgentSettlement(mode);
       expect.soft(result.closeStatus, `close failed with code=${result.closeCode ?? 'none'}`).toBe('closed');
       expect.soft(result.closeFinalAmount).toBe(expectedTotal.toString());
-      expect.soft(result.totalSellerCost).toBe(expectedTotal);
+      expect.soft(result.needAuthCount).toBe(5);
+      expect.soft(result.needAuthCostSum).toBe(expectedTotal);
       expect.soft(result.totalBuyerCost).toBe(expectedTotal);
       expect.soft(result.buyerVerified).toBe(expectedTotal);
       expect.soft(result.buyerSigned).toBe(expectedTotal);
       expect.soft(result.sellerAcceptedBeforeClose).toBe(expectedTotal);
       expect.soft(result.lastWireText).toContain(expectedEstimatedCost);
     },
-    10_000,
+    30_000,
   );
 
   it('an OpenAI chat stream with an internal tool turn prices the same on both sides', async () => {

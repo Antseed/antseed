@@ -248,33 +248,17 @@ export class BuyerRequestHandler {
       videoRoute,
       freeByPrice: rawFreeByPrice,
     } = resolveRequestBilling(peer, req, options?.controlPlane === true);
-    const acceptedRoutePricing = rawBillingRoute
-      ? (negotiator?.bpm?.getAcceptedAnnouncedRoutePricing?.(
-          peer.peerId,
-          metadataTimestampOf(peer.metadata),
-          rawBillingRoute.provider,
-          rawBillingRoute.service,
-          rawBillingRoute.serviceApiProtocol,
-        ) ?? null)
+    const resolvedRoute = rawBillingRoute && negotiator?.resolveAnnouncedBillingRoute
+      ? negotiator.resolveAnnouncedBillingRoute(rawBillingRoute)
       : null;
-    let billingRoute = rawBillingRoute;
-    if (rawBillingRoute && acceptedRoutePricing) {
-      const { unitModel: _staleUnitModel, ...routeWithoutUnitModel } = rawBillingRoute;
-      billingRoute = {
-        ...routeWithoutUnitModel,
-        tokenPricing: acceptedRoutePricing.tokenPricing,
-        ...(acceptedRoutePricing.unitModel ? { unitModel: acceptedRoutePricing.unitModel } : {}),
-        ...(acceptedRoutePricing.metadataTimestamp !== null
-          ? { metadataTimestamp: acceptedRoutePricing.metadataTimestamp }
-          : {}),
-      };
-    }
+    const billingRoute = resolvedRoute ? resolvedRoute.route : rawBillingRoute;
+    const usedAcceptedSnapshot = resolvedRoute?.usedAcceptedSnapshot === true;
     // Never downgrade a view-free route to paid: external free-only gates
     // (`isRequestFreeByPrice` / `isRouteFreeByPrice`) inspect only `peer`, so
     // keeping `rawFreeByPrice` true guarantees a free-only request never
     // negotiates or pays when a newer paid snapshot outlives a prior session.
     const freeByPrice = rawFreeByPrice
-      || (billingRoute && acceptedRoutePricing ? isBillingRouteFree(billingRoute) : false);
+      || (billingRoute && usedAcceptedSnapshot ? isBillingRouteFree(billingRoute) : false);
     // Set when a video create is priced; reported on its accepted response so the caller can reserve it until delivery.
     let videoPriceUsdc: bigint | undefined;
     const adaptPeerResponse = (response: SerializedHttpResponse): SerializedHttpResponse => {
