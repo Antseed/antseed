@@ -23,3 +23,63 @@ export interface SellerClock {
 export function runOffClock<T>(clock: SellerClock | undefined, work: () => Promise<T>): Promise<T> {
   return clock?.offClock ? clock.offClock(work) : work()
 }
+
+/**
+ * The idle budget of a seller clock, shared by the audit's clock (`LazyAuditDeadline` in `model-run.ts`) and the long
+ * probe's (`boundedProbeClock`): it runs only while a request to the seller is out. The first request out arms it; an
+ * answer gives the seller its whole `idleMs` again, and a request that came back unanswered uses up the time it ran.
+ * Once no request is out it stops, keeping the time left. `onExpire` fires when the time left runs out with a request
+ * out; never after `close`.
+ */
+export interface IdleBudgetTracker {
+  /** How many requests to the seller are out. */
+  readonly inFlight: number
+  /** A request to the seller goes out. */
+  start(): void
+  /** That request came back; `answered` when the seller answered it. */
+  finish(answered: boolean): void
+  /** Ends the budget for good: no timer is armed after it. */
+  close(): void
+}
+
+export function createIdleBudgetTracker(idleMs: number, onExpire: () => void): IdleBudgetTracker {
+  let inFlight = 0
+  let idleLeftMs = idleMs
+  let runningSince = 0
+  let timer: ReturnType<typeof setTimeout> | null = null
+  let closed = false
+  const clear = (): void => {
+    if (timer) clearTimeout(timer)
+    timer = null
+  }
+  const arm = (): void => {
+    clear()
+    if (closed) return
+    runningSince = performance.now()
+    timer = setTimeout(() => {
+      timer = null
+      if (!closed) onExpire()
+    }, idleLeftMs)
+  }
+  return {
+    get inFlight() {
+      return inFlight
+    },
+    start() {
+      inFlight += 1
+      if (inFlight === 1) arm()
+    },
+    finish(answered) {
+      if (inFlight === 0) return
+      inFlight -= 1
+      if (answered) idleLeftMs = idleMs
+      else idleLeftMs = Math.max(0, idleLeftMs - Math.max(0, performance.now() - runningSince))
+      if (inFlight > 0) arm()
+      else clear()
+    },
+    close() {
+      closed = true
+      clear()
+    },
+  }
+}

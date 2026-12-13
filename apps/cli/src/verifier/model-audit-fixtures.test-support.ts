@@ -799,7 +799,7 @@ export async function signedBilling(input: {
     gapMs: () => 0,
     pause: async () => {},
     sellers: [...sellers.keys()].map((id) => ({ peerId: id, service })),
-    reference: async () => measureBillingReference({ ask }),
+    reference: async (_settings, sanitizeProvider) => measureBillingReference({ ask, sanitizeProvider }),
     askAnswers: () => ask,
     proxyBaseUrl: 'http://127.0.0.1:8377',
     responseAuthReader: proxy.responseAuthReader,

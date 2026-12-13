@@ -12,14 +12,14 @@ export function totalClock(): Required<Omit<SellerClock, 'idleMs'>> & { offClock
   let timer: ReturnType<typeof setTimeout> | null = null
   const run = (): void => {
     if (left === null || off > 0 || timer || stop.signal.aborted) return
-    since = Date.now()
+    since = performance.now()
     timer = setTimeout(() => stop.abort(new Error('the audit\'s longest time is up')), left)
   }
   const hold = (): void => {
     if (!timer) return
     clearTimeout(timer)
     timer = null
-    left = Math.max(0, left! - (Date.now() - since))
+    left = Math.max(0, left! - Math.max(0, performance.now() - since))
   }
   const clock = {
     signal: stop.signal,

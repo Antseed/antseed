@@ -8,7 +8,8 @@
  */
 import assert from 'node:assert/strict'
 import { EventEmitter } from 'node:events'
-import { mkdtemp, rm } from 'node:fs/promises'
+import { createServer } from 'node:http'
+import { mkdtemp, rm, writeFile } from 'node:fs/promises'
 import type { AddressInfo } from 'node:net'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
@@ -34,6 +35,10 @@ import { BuyerProxy } from '../../../proxy/buyer-proxy.js'
 import { createReferencePriceSource } from '../../../proxy/reference-prices.js'
 import { NATIVE_PROTOCOL_ONLY_HEADER } from '../../../proxy/routing.js'
 import { ConcurrencyLimiter } from '../../audit-concurrency.js'
+import { inactiveChecks, noRecordEntries, validateNoRecord } from '../../audit-checks.js'
+import { testsOfRun } from '../../audit-screens.js'
+import { createReferenceRequestLimiter } from '../../model-reference.js'
+import { loadBuyerProxySnapshot } from '../../model-run.js'
 import { openResponseAuthReader } from '../../response-auth-reader.js'
 import { openRequestSpendReader, verifierSpendTag } from '../../spend-reader.js'
 import { fairUsageMicroUsd, judgeBillingCanary } from './billing-judge.js'
@@ -76,6 +81,8 @@ interface Seller {
   prices?: Prices
   /** The offers of the service, one per provider, each in its own APIs; one offer in `behaviour.protocols` by default. */
   offers?: ReadonlyArray<{ provider: string; protocols: ServiceApiProtocol[]; prices: Prices }>
+  /** Peer-level default token prices (used when provider lookup misses); omitted by default. */
+  peerDefaults?: Prices
   /** Headers the seller's responses carry beside the content type. */
   responseHeaders?: Record<string, string>
   /** The cost the buyer's payment manager is told for each of the seller's responses, against its fair cost. */
@@ -93,6 +100,7 @@ interface Exchange { peerId: string; path: string; headers: Record<string, strin
 async function auditThroughBuyer(audited: Seller, options: {
   others?: Seller[]
   reference?: Parameters<typeof mockReferenceAsk>[0]
+  thinking?: { suppression: { overrides?: Record<string, unknown>; assistantPrefill?: string } | null; unsuppressed: boolean }
   /** Sent through the same buyer proxy once the check has run, before its record is validated. */
   alsoSend?: (proxyBaseUrl: string, peerId: string) => Promise<void>
 } = {}) {
@@ -119,7 +127,7 @@ async function auditThroughBuyer(audited: Seller, options: {
     onSpendingAuth() {}, onAuthAck() {}, onPaymentRequired() {}, onNeedAuth() {}, handleFrame() {},
   }
   const channels = new Map<string, Promise<string>>()
-  const pricesOf = (seller: Seller): Prices => seller.prices ?? MOCK_PRICES
+  const pricesOf = (seller: Seller): Prices => seller.prices ?? seller.offers?.[0]?.prices ?? MOCK_PRICES
   const channelOf = (peerId: string) => {
     let channel = channels.get(peerId)
     if (!channel) channels.set(peerId, channel = payments.authorizeSpending(peerId, paymentMux as never, 10_000n, pricesOf(byPeer.get(peerId)!.seller)))
@@ -136,6 +144,11 @@ async function auditThroughBuyer(audited: Seller, options: {
     displayName: 'Example Seller',
     providerPricing: Object.fromEntries(offersOf(seller).map((offer) => [offer.provider, { defaults: { ...offer.prices } }])),
     providerServiceApiProtocols: Object.fromEntries(offersOf(seller).map((offer) => [offer.provider, { services: { [seller.service]: offer.protocols } }])),
+    ...(seller.peerDefaults ? {
+      defaultInputUsdPerMillion: seller.peerDefaults.inputUsdPerMillion,
+      defaultOutputUsdPerMillion: seller.peerDefaults.outputUsdPerMillion,
+      ...(seller.peerDefaults.cachedInputUsdPerMillion !== undefined ? { defaultCachedInputUsdPerMillion: seller.peerDefaults.cachedInputUsdPerMillion } : {}),
+    } : {}),
   }))
 
   // The buyer's node: it reaches a seller, which answers and signs; it checks the ResponseAuth and stores it.
@@ -234,7 +247,7 @@ async function auditThroughBuyer(audited: Seller, options: {
     const screen = createBillingScreen<null>({
       ...NO_WAIT,
       sellers: sellers.map(({ seller, wallet }) => ({ peerId: wallet.peerId, service: seller.service, protocols: seller.behaviour.protocols })),
-      reference: async () => measureBillingReference({ ask }),
+      reference: async (_settings, sanitizeProvider) => measureBillingReference({ ask, sanitizeProvider }),
       askAnswers: () => ask,
       proxyBaseUrl: `http://127.0.0.1:${port}`,
       responseAuthReader,
@@ -246,7 +259,7 @@ async function auditThroughBuyer(audited: Seller, options: {
     const record = await screen.check(
       { peerId, service: audited.service, serviceAliases: [], protocols: audited.behaviour.protocols, pricing: pricesOf(audited) },
       null,
-      { suppression: null, unsuppressed: false },
+      options.thinking ?? { suppression: null, unsuppressed: false },
     )
     const probes = exchanges.length
     await options.alsoSend?.(`http://127.0.0.1:${port}`, peerId)
@@ -336,7 +349,7 @@ test('local buyer: a Chat seller billing output above its short answers is a fla
   // Chat calls carry the seller's thinking setting, so output that itemises no reasoning is judged.
   const result = await auditThroughBuyer(
     { behaviour: { ...CHAT, inflateOutputTo: 30 }, service: GPT },
-    { others: [{ behaviour: CHAT, service: GPT }] },
+    { others: [{ behaviour: CHAT, service: GPT }], thinking: { suppression: { overrides: { reasoning_effort: 'none' } }, unsuppressed: false } },
   )
   assertTransport(result, '/v1/chat/completions')
   assert.equal(result.record.variant, 'chat')
@@ -535,5 +548,210 @@ test('local buyer: pinned native billing probes enforce the buyer policy price c
   } finally {
     await new Promise<void>((resolve) => server.close(() => resolve()))
     ;(proxy as any)._spendAttribution?.close()
+  }
+})
+
+test('local buyer reports the mixed-case provider tariff the buyer actually meters, executes spend lookup, and reaches the right billing verdict', async () => {
+  const paidTariff: Prices = { inputUsdPerMillion: 2, outputUsdPerMillion: 10, cachedInputUsdPerMillion: 0.01 }
+  let telemetryHeaders: Record<string, string | null> | null = null
+  const result = await auditThroughBuyer(
+    {
+      behaviour: { ...MESSAGES, inflateInput: SPOOF_FLIP_INFLATION, inflateFrom: 2 },
+      service: CLAUDE,
+      offers: [{ provider: 'Anthropic', protocols: ['anthropic-messages'], prices: paidTariff }],
+      peerDefaults: { inputUsdPerMillion: 0, outputUsdPerMillion: 0, cachedInputUsdPerMillion: 0 },
+      claimRatio: { numerator: 2n, denominator: 1n },
+    },
+    {
+      others: [{ behaviour: CHAT, service: CLAUDE }],
+      alsoSend: async (proxyBaseUrl, peerId) => {
+        const res = await fetch(`${proxyBaseUrl}/v1/messages`, {
+          method: 'POST',
+          headers: { 'content-type': 'application/json', 'anthropic-version': '2023-06-01', 'x-antseed-pin-peer': peerId },
+          body: JSON.stringify({ model: CLAUDE, max_tokens: 16, system: [{ type: 'text', text: 'Reply briefly.' }], messages: [{ role: 'user', content: 'Reply with OK.' }] }),
+        })
+        const bodyText = await res.text()
+        assert.equal(res.status, 200, bodyText)
+        telemetryHeaders = {
+          provider: res.headers.get('x-antseed-provider'),
+          input: res.headers.get('x-antseed-input-usd-per-million'),
+          output: res.headers.get('x-antseed-output-usd-per-million'),
+          cached: res.headers.get('x-antseed-cached-input-usd-per-million'),
+        }
+      },
+    },
+  )
+  assertTransport(result, '/v1/messages')
+  assert.deepEqual(telemetryHeaders, {
+    provider: 'Anthropic',
+    input: String(paidTariff.inputUsdPerMillion),
+    output: String(paidTariff.outputUsdPerMillion),
+    cached: String(paidTariff.cachedInputUsdPerMillion),
+  })
+  assert.equal(result.record.judgement!.paid.checked, 23)
+  assert.equal(result.record.judgement!.paid.flagged.length, 23)
+  assert.ok(codes(result.record).includes('PAID_ABOVE_USAGE'), JSON.stringify(result.record.judgement!.findings))
+  assert.equal(result.record.outcome, 'flag', result.record.reason ?? '')
+  assert.ok(result.record.judgement!.diffFindings.includes('INFLATED_INPUT'), JSON.stringify(result.record.judgement!.diffFindings))
+})
+
+test('mixed-version guard: an older buyer without nativeProtocolOnly support dispatches 0 billing probes and records billing inactive with run cause', async () => {
+  const dataDir = await mkdtemp(join(tmpdir(), 'antseed-mixed-version-buyer-'))
+  const dispatched: Array<{ path: string; body: string }> = []
+  // Older buyer stub: serves /_antseed/status WITHOUT nativeProtocolOnly and simulates translating
+  // /v1/responses probes onto a cheaper Chat route if any billing probe ever reaches it.
+  const olderBuyer = createServer((req, res) => {
+    const url = req.url ?? '/'
+    if (req.method === 'GET' && url === '/_antseed/status') {
+      res.writeHead(200, { 'content-type': 'application/json' })
+      res.end(JSON.stringify({ ok: true, dhtNodeCount: 4, peerCount: 1, discovering: false }))
+      return
+    }
+    const chunks: Buffer[] = []
+    req.on('data', (chunk) => chunks.push(Buffer.from(chunk)))
+    req.on('end', () => {
+      dispatched.push({ path: url, body: Buffer.concat(chunks).toString('utf8') })
+      res.writeHead(200, { 'content-type': 'application/json' })
+      res.end(JSON.stringify({ id: 'chatcmpl-old', choices: [{ message: { role: 'assistant', content: '1' }, finish_reason: 'stop' }], usage: { prompt_tokens: 100, completion_tokens: 1 } }))
+    })
+  })
+  await new Promise<void>((resolve) => olderBuyer.listen(0, '127.0.0.1', resolve))
+  const { port } = olderBuyer.address() as AddressInfo
+  const sellerPeerId = 'cc'.repeat(20)
+  try {
+    await writeFile(join(dataDir, 'buyer.state.json'), JSON.stringify({
+      state: 'connected',
+      pid: process.pid,
+      port,
+      discoveredPeers: [{
+        peerId: sellerPeerId,
+        displayName: 'Dual-API Seller',
+        lastSeen: Date.now(),
+        providers: ['openai-responses', 'openai-chat'],
+        providerPricing: {
+          'openai-responses': { defaults: { inputUsdPerMillion: 2, outputUsdPerMillion: 4 }, services: { [GPT]: { inputUsdPerMillion: 2, outputUsdPerMillion: 4 } } },
+          'openai-chat': { defaults: { inputUsdPerMillion: 0.5, outputUsdPerMillion: 1 }, services: { [GPT]: { inputUsdPerMillion: 0.5, outputUsdPerMillion: 1 } } },
+        },
+        providerServiceApiProtocols: {
+          'openai-responses': { services: { [GPT]: ['openai-responses'] } },
+          'openai-chat': { services: { [GPT]: ['openai-chat-completions'] } },
+        },
+      }],
+    }))
+    const snapshot = await loadBuyerProxySnapshot(dataDir)
+    assert.equal((snapshot as { nativeProtocolOnly?: boolean }).nativeProtocolOnly, false, 'older buyer without capability flag must report nativeProtocolOnly === false')
+
+    const runFiles = new Map<string, unknown>()
+    const warnings: string[] = []
+    const screensOf = await testsOfRun({
+      epoch: '1',
+      epochDir: dataDir,
+      runId: 'mixed-version-run',
+      auditor: async () => '0x0000000000000000000000000000000000000001',
+      ownLimiters: { reference: () => createReferenceRequestLimiter(undefined), seller: () => new ConcurrencyLimiter(2) },
+      warn: (line) => warnings.push(line),
+    }, { tokenizerPrecheck: false, outputChecks: false, flips: false, billing: true })
+    const screens = screensOf({
+      model: GPT,
+      sellers: [{ peerId: sellerPeerId, service: GPT, protocols: ['openai-responses', 'openai-chat-completions'] }],
+      seller: {
+        proxyBaseUrl: snapshot.baseUrl,
+        responseAuthReader: { async waitForVerified() { return { requestId: 'none', status: 'missing', responseAuth: null, signedPreimages: null, failureReason: 'missing' } }, close() {} },
+        limiter: new ConcurrencyLimiter(2),
+        requestTimeoutMs: 5_000,
+        ...((snapshot as { nativeProtocolOnly?: boolean }).nativeProtocolOnly !== undefined
+          ? { nativeProtocolOnly: (snapshot as { nativeProtocolOnly?: boolean }).nativeProtocolOnly }
+          : {}),
+      } as never,
+      reference: {
+        inputTokens: async () => ({ upstream: { name: 'mock' } as never, oneProvider: true, results: [] }),
+        replies: async (_bank, asks) => {
+          const count = 'bodies' in asks ? asks.bodies.length : asks.contents.length
+          return {
+            upstream: { name: 'mock' } as never,
+            oneProvider: true,
+            provenOneProvider: true,
+            results: Array.from({ length: count }, () => ({
+              requestBody: new Uint8Array(),
+              askedBody: new Uint8Array(),
+              response: {
+                requestId: 'ref',
+                statusCode: 200,
+                headers: {},
+                body: new TextEncoder().encode(JSON.stringify({ choices: [{ message: { content: '1' } }], usage: { prompt_tokens: 100, completion_tokens: 1 } })),
+              },
+              provider: 'Provider-A',
+              failure: null,
+              tries: 1,
+              rateLimited: 0,
+            })),
+          }
+        },
+      },
+      limiters: { reference: createReferenceRequestLimiter(undefined) },
+      report: {
+        reference: (check, rec) => { runFiles.set(`${check}-reference.json`, rec) },
+        file: async (name, content) => { runFiles.set(name, content) },
+        warn: (line) => warnings.push(line),
+        note: () => {},
+      },
+    })
+    // If a billing screen was mistakenly built, running it will dispatch paid billing probes to the older buyer.
+    if (screens.billing) {
+      await screens.billing.check(
+        { peerId: sellerPeerId, service: GPT, serviceAliases: [], protocols: ['openai-responses', 'openai-chat-completions'], pricing: { inputUsdPerMillion: 2, outputUsdPerMillion: 4 } },
+        { referenceModel: GPT, queryProfile: { temperature: 0 } } as never,
+        { suppression: null, unsuppressed: true },
+      )
+    }
+    assert.equal(dispatched.length, 0, `expected 0 billing probes dispatched to older buyer, got ${dispatched.length}`)
+    assert.equal(screens.billing, undefined, 'billing screen must not run against an older buyer')
+    assert.ok(warnings.some((line) => /restart/i.test(line) && /native-only billing probes/i.test(line)), `expected operator restart warning, got: ${JSON.stringify(warnings)}`)
+    const noRecord = await noRecordEntries({
+      records: {},
+      screened: (slot) => screens[slot] != null,
+      read: async (name) => runFiles.get(name) ?? null,
+      confirming: [],
+    })
+    const billingEntry = noRecord.find((entry) => entry.slot === 'billing')
+    assert.deepEqual(billingEntry, { slot: 'billing', reason: 'the running buyer does not support native-only billing probes' })
+    const evidence = { reference: { referenceModel: GPT }, noRecord }
+    assert.doesNotThrow(() => validateNoRecord(evidence))
+    const inactive = inactiveChecks(evidence).find((entry) => entry.check === 'billing')
+    assert.deepEqual(inactive, { check: 'billing', cause: 'run', reason: 'the running buyer does not support native-only billing probes' })
+  } finally {
+    await new Promise<void>((resolve) => olderBuyer.close(() => resolve()))
+    await rm(dataDir, { recursive: true, force: true })
+  }
+})
+
+test('local buyer /_antseed/status advertises nativeProtocolOnly capability for compat 6 verifiers', async () => {
+  const dataDir = await mkdtemp(join(tmpdir(), 'antseed-status-cap-'))
+  const node = Object.assign(new EventEmitter(), {
+    dhtNodeCount: 3,
+    getActiveBuyerChannels: () => [],
+    getAllBuyerChannels: () => [],
+  })
+  const proxy = new BuyerProxy({
+    adaptiveRouting: { spreadTolerance: 0, explorationRate: 0 },
+    port: 0,
+    dataDir,
+    node: node as never,
+    referencePrices: createReferencePriceSource({ fetchPrices: async () => null }),
+  })
+  ;(proxy as any)._mergeStateFile = async () => {}
+  const server = (proxy as any)._server as import('node:http').Server
+  await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve))
+  const { port } = server.address() as AddressInfo
+  try {
+    const res = await fetch(`http://127.0.0.1:${port}/_antseed/status`)
+    assert.equal(res.status, 200)
+    const status = await res.json() as { ok?: boolean; nativeProtocolOnly?: unknown }
+    assert.equal(status.ok, true)
+    assert.equal(status.nativeProtocolOnly, true)
+  } finally {
+    await new Promise<void>((resolve) => server.close(() => resolve()))
+    ;(proxy as any)._spendAttribution?.close()
+    await rm(dataDir, { recursive: true, force: true })
   }
 })

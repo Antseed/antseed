@@ -54,6 +54,7 @@ import {
   type FaultAttribution,
   type BuyerSpendEvent,
   type ServiceHealth,
+  type ServicePricing,
   type ResponseAuthEvent,
   type AdaptiveRouteScore,
   type SellerSuccessSample,
@@ -144,6 +145,7 @@ import {
 } from './routing.js'
 import {
   computeResponseTelemetry,
+  resolveTelemetryService,
   type ResponseTelemetry,
   attachAntseedTelemetryHeaders,
   ROUTER_PEER_ID_HEADER,
@@ -3734,6 +3736,20 @@ export class BuyerProxy {
     return this._refreshPeersNow()
   }
 
+  private _activeSessionPricing(
+    selectedPeer: PeerInfo,
+    request: SerializedHttpRequest,
+    buyerIdentity?: string,
+  ): ServicePricing | null {
+    // Only the default buyer identity's payment manager is exposed on AntseedNode; non-default
+    // identities leave paid fallback pricing unknown rather than reconstructing discovery rates.
+    if (buyerIdentity !== undefined && buyerIdentity !== DEFAULT_BUYER_IDENTITY) return null
+    const paymentManager = this._node.buyerPaymentManager
+    if (!paymentManager || typeof paymentManager.getSessionPricing !== 'function') return null
+    const service = resolveTelemetryService(selectedPeer, request)
+    return paymentManager.getSessionPricing(selectedPeer.peerId, service) ?? null
+  }
+
   private _formatPeerSelectionDiagnostics(peers: PeerInfo[]): string {
     if (peers.length === 0) {
       return 'No peers discovered.'
@@ -3802,6 +3818,7 @@ export class BuyerProxy {
         startedAt: this._startedAtMs,
         uptimeMs: this._startedAtMs > 0 ? Date.now() - this._startedAtMs : 0,
         discovering: this._initialDiscoveryRunning(),
+        nativeProtocolOnly: true,
       }))
       return
     }
@@ -6523,6 +6540,7 @@ export class BuyerProxy {
     }
     const sellerKey = selectedPeer.peerId.toLowerCase()
     this._inFlightBySeller.set(sellerKey, (this._inFlightBySeller.get(sellerKey) ?? 0) + 1)
+    const activeSessionPricing = () => this._activeSessionPricing(selectedPeer, requestForPeer, buyerIdentity)
     try {
       if (wantsStreaming) {
         // Set once the seller starts streaming: when the first frame arrived, its body, and its tracker.
@@ -6546,6 +6564,7 @@ export class BuyerProxy {
               selectedPeer,
               requestForPeer,
               at - startTime,
+              activeSessionPricing(),
             )
             // Ensure content-type is set for SSE — some upstream APIs (e.g. Codex)
             // omit it, which can cause the client's fetch body reader to not
@@ -6592,7 +6611,8 @@ export class BuyerProxy {
           log(`${prefix}: ${summarizeErrorResponse(responseForClient)}`)
         }
 
-        const telemetry = computeResponseTelemetry(requestForPeer, response, selectedPeer)
+        const sessionPricing = activeSessionPricing()
+        const telemetry = computeResponseTelemetry(requestForPeer, response, selectedPeer, sessionPricing)
         // All the seller sent: a stream's first frame comes apart from the rest.
         let wholeBody: Uint8Array | undefined
         const fullBody = (): Uint8Array => (wholeBody ??= started && started.body.length > 0
@@ -6612,7 +6632,7 @@ export class BuyerProxy {
           // A stream's first frame (Anthropic's message_start) can carry the
           // input and cache counts, so its usage is read from the whole body.
           const fullTelemetry = started && started.body.length > 0
-            ? computeResponseTelemetry(requestForPeer, { ...response, body: fullBody() }, selectedPeer)
+            ? computeResponseTelemetry(requestForPeer, { ...response, body: fullBody() }, selectedPeer, sessionPricing)
             : telemetry
           usageTrace.noteUsage(fullTelemetry.usage)
           usageTrace.noteAnswerDetails({
@@ -6742,7 +6762,7 @@ export class BuyerProxy {
           log(`${prefix}: ${summarizeErrorResponse(response)}`)
         }
 
-        const telemetry = computeResponseTelemetry(requestForPeer, upstreamResponse, selectedPeer)
+        const telemetry = computeResponseTelemetry(requestForPeer, upstreamResponse, selectedPeer, activeSessionPricing())
         const answerTrace = response.statusCode < 400 ? traceFor(res) : undefined
         if (answerTrace) {
           answerTrace.noteUsage(telemetry.usage)

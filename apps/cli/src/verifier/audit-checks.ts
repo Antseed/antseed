@@ -9,7 +9,7 @@ import { METHODS } from './methods/index.js'
 import { isAuditedModelService } from './methods/shared/audited-model.js'
 import type { ProxyAuditEvidenceV1 } from './proxy-evidence.js'
 import { matchesEnrolledService } from './response-auth-reader.js'
-import { AUDIT_TEST_COUNTS, notCountedReason, testBlocksSame, testCounts } from './audit-test-counts.js'
+import { AUDIT_TEST_COUNTS, notCountedReason, testBlocksSame, testClearsOnlyByOwnPass, testCounts } from './audit-test-counts.js'
 import { sanitizeOutcomeSummary } from './outcome-reason.js'
 import { sellerSignatureProblem } from './seller-signature.js'
 
@@ -496,7 +496,9 @@ export function validateStoredChecks(
   for (const { check, record } of recordsOf(evidence)) {
     if (record == null || !countsTowardVerdict(check, record)) continue
     check.validate(record, context)
-    assertBoundToSeller(check.requests(record), seller, check.texts.name)
+    assertBoundToSeller(check.requests(record), seller, check.texts.name, {
+      requireAuditedModel: check.slot === 'inputOverhead' || check.slot === 'billing',
+    })
   }
 }
 
@@ -620,12 +622,19 @@ const peerKey = peerComparisonKey
  * Every verified reply a check stored is the one asked of the seller it is stored for: signed by that seller (the
  * audited one, or the backer or crowd seller named beside it), for a request this record sent (the signed request ID
  * is the one beside it and among the record's tries), and for the service it was asked as (the audited service, or
- * the one stored with a backer; the model's other names count as the same). When the audited model is known, every
- * reply, a backer's and a crowd vote's too, is also signed for that model or one of its names, whatever service is
- * stored beside it: a genuine answer for another model is no vote about this one. A reply that is not verified is left
- * to the check, which does not count it.
+ * the one stored with a backer; the model's other names count as the same). When `requireAuditedModel` is set
+ * (`input-overhead` and `billing`, whose live witness selection enforces `isReplayWitnessService`) and the audited
+ * model is known, every reply must also match the audited model or a built-in alias of it, whatever service is stored
+ * beside it. Tokenizer pre-check backers keep exact-asked-service binding so configured aliases remain valid at replay.
+ * A reply that is not verified is left to the check, which does not count it.
  */
-export function assertBoundToSeller(requests: readonly StoredRequest[], seller: SellerBinding, what: string): void {
+export function assertBoundToSeller(
+  requests: readonly StoredRequest[],
+  seller: SellerBinding,
+  what: string,
+  options: { requireAuditedModel?: boolean } = {},
+): void {
+  const requireAuditedModel = options.requireAuditedModel === true
   for (const request of requests) {
     const auth = request.responseAuth
     if (auth?.status !== 'verified') continue
@@ -638,14 +647,14 @@ export function assertBoundToSeller(requests: readonly StoredRequest[], seller: 
     if (record.requestId !== auth.requestId || !request.requestIds.includes(record.requestId)) {
       throw new Error(`${what}: a signed reply answers another request than the one stored with it`)
     }
-    // One rule for the audited seller, a backer and a crowd vote alike: the service asked, or, with the audited model
-    // known, a name of that model by the rule the checks hold votes to (`isAuditedModelService`), so a voter asked under
-    // its own spelling binds although the evidence stores no service for it.
+    // The service asked (preserving configured aliases stored on tokenizer backers), or any built-in name of the
+    // audited model. For `input-overhead` and `billing` (`requireAuditedModel`), every witness must also match the
+    // audited model or its built-in names (`isReplayWitnessService`).
     const service = request.signer === 'audited' ? seller.service : request.signer.service ?? seller.service
     const signed = record.advertisedService
     const ofModel = seller.model ? isAuditedModelService(signed, { model: seller.model, service: seller.service, serviceAliases: seller.serviceAliases }) : false
     const signedAs = (asked: string): boolean => typeof signed === 'string' && (matchesEnrolledService(asked, signed, seller.serviceAliases) || ofModel)
-    if (!signedAs(service) || (seller.model && !signedAs(seller.service))) {
+    if (!signedAs(service) || (requireAuditedModel && seller.model && !signedAs(seller.service))) {
       throw new Error(`${what}: a reply is signed for another service than the one asked`)
     }
   }
@@ -681,7 +690,9 @@ export function validateCheckRecordsAgainstSummary(
     }
     if (record != null) {
       check.validate(record, context)
-      assertBoundToSeller(check.requests(record), seller, check.texts.name)
+      assertBoundToSeller(check.requests(record), seller, check.texts.name, {
+        requireAuditedModel: check.slot === 'inputOverhead' || check.slot === 'billing',
+      })
     }
     const stored = record == null ? null : check.summarize(record)
     if (canonicalJsonStringify(stored) !== canonicalJsonStringify(result[check.slot] ?? null)) throw new Error(check.texts.summaryMismatch)
@@ -769,7 +780,8 @@ export interface AuditVerdict {
  * 2. every repeated test passed (or, for FLIPS, scored between its bars where that clears): SAME, which clears the
  *    waiting DIFF, whatever another test found here (its flag is asked again at the seller's next audit, where it goes
  *    the usual two-auditor way);
- * 3. the questions say SAME and no counting test flagged: SAME too;
+ * 3. the questions say SAME and no counting test flagged (except when an `input-overhead` confirmation is still open,
+ *    which clears only on a corroborated `input-overhead` pass);
  * 4. otherwise (another counting test flagged while the repeat did not pass, or nothing decided): UNDETERMINED. It is
  *    an undecided confirmation (`undecidedConfirmation`): asked again within its attempts, and its last attempt is
  *    sent, so the waiting DIFF is answered. Another test's flag is never sent as a DIFF that answers this report: the
@@ -804,8 +816,11 @@ export function verdictOf(
       return { verdict: 'UNDETERMINED', flaggedBy, passedBy, undecidedConfirmation: null }
     }
     const open = confirming.filter((check) => !passedBy.includes(check) && !clearsBetween.includes(check))
-    // 2. Every repeated test passed; 3. the questions say SAME and nothing that counts flagged.
-    if (open.length === 0 || (questions === 'SAME' && flaggedBy.length === 0)) return { verdict: 'SAME', flaggedBy, passedBy, undecidedConfirmation: null }
+    // 2. Every repeated test passed; 3. the questions say SAME and nothing that counts flagged (except any open
+    // confirmation whose table rule requires its own passing repeat to clear).
+    if (open.length === 0 || (questions === 'SAME' && flaggedBy.length === 0 && !open.some(testClearsOnlyByOwnPass))) {
+      return { verdict: 'SAME', flaggedBy, passedBy, undecidedConfirmation: null }
+    }
     // 4. Nothing decided, or another test flagged while the repeat did not pass.
     return { verdict: 'UNDETERMINED', flaggedBy, passedBy, undecidedConfirmation: open }
   }

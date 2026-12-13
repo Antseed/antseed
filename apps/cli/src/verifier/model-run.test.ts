@@ -35,13 +35,16 @@ import { mockBuyerProxy, mockReferenceAsk, sellerWallet } from './methods/billin
 import { INPUT_OVERHEAD_RULE, createInputOverheadScreen, measureInputOverheadReference } from './methods/input-overhead/input-overhead.js'
 import { waitUnlessStopped } from './methods/shared/signed-seller-request.js'
 import { INPUT_OVERHEAD_CHECK, boundedProbeClock } from './methods/input-overhead/method.js'
+import { createIdleBudgetTracker } from './methods/shared/seller-clock.js'
 import type { SellerAudit } from './audit-method.js'
 import { writeJsonAtomic } from './atomic-files.js'
 import { kbfAuditBatches } from './kbf-batching.js'
 import {
+  auditableSellerOffers,
   classifyVerificationTarget,
   classifyVerificationTargetServices,
   loadBuyerProxySnapshot,
+  nativeBillingWork,
   readModelAuditCheckpoints,
   auditableSellers,
   sellerOfferTerms,
@@ -52,7 +55,8 @@ import {
 import type { ProxyAuditEvidenceV1, ProxyAuditSkipEvidenceV1 } from './proxy-evidence.js'
 import { createResponseAuthReader, type ResponseAuthReader } from './response-auth-reader.js'
 import { referenceFixture } from './model-audit-fixtures.test-support.js'
-import { referenceAsk } from './seller-audit.test-support.js'
+import { MODEL_TOKENIZER, OTHER_TOKENIZER, measuredReference, referenceAsk, signedRecord, signedRequestBase64 } from './seller-audit.test-support.js'
+import { createTokenizerPrecheckScreen } from './methods/tokens/tokenizer-precheck.js'
 import type { SellerClock } from './methods/shared/seller-clock.js'
 
 function peer(overrides: Partial<PeerInfo> = {}): PeerInfo {
@@ -1617,7 +1621,9 @@ async function auditWithBilling(t: TestContext, options: {
   resume?: ModelVerificationResumeInput
   auditId?: string
 }) {
-  t.mock.timers.enable({ apis: ['setTimeout', 'Date'], now: Date.parse('2026-12-01T00:00:00.000Z') })
+  const baseNow = Date.parse('2026-12-01T00:00:00.000Z')
+  t.mock.timers.enable({ apis: ['setTimeout', 'Date'], now: baseNow })
+  t.mock.method(performance, 'now', () => Date.now() - baseNow)
   const directory = await mkdtemp(join(tmpdir(), 'antseed-verifier-billing-clock-'))
   try {
     const service = 'GPT-5.6-SOL'
@@ -1886,7 +1892,9 @@ test('sellerOfferTerms and auditableSellers prefer healthy native billing protoc
 })
 
 test('a slow input overhead reference after the tokenizer pre-check\'s requests leaves a fast seller its question batches', async (t) => {
-  t.mock.timers.enable({ apis: ['setTimeout', 'Date'], now: Date.parse('2026-12-01T00:00:00.000Z') })
+  const baseNow = Date.parse('2026-12-01T00:00:00.000Z')
+  t.mock.timers.enable({ apis: ['setTimeout', 'Date'], now: baseNow })
+  t.mock.method(performance, 'now', () => Date.now() - baseNow)
   const directory = await mkdtemp(join(tmpdir(), 'antseed-verifier-overhead-clock-'))
   try {
     const auditMaxTimeoutMs = 10 * 60_000
@@ -1993,7 +2001,9 @@ test('classifyVerificationTarget, auditableSellers, and sellerOfferTerms enforce
   const classified = classifyVerificationTarget(mixed, model, policy)
   assert.equal(classified.eligible, false, JSON.stringify(classified))
   assert.equal((classified as { code?: string }).code, 'price_above_reference')
-  assert.deepEqual(auditableSellers([mixed], [model], policy), [])
+  // Left out of the billing crowd, whose probes would pay that offer, and kept in the Chat crowd, asked within the cap.
+  assert.deepEqual(auditableSellers([mixed], [model], policy, 'billing'), [])
+  assert.deepEqual(auditableSellers([mixed], [model], policy).map((entry) => entry.peerId), [id('f1')])
   assert.deepEqual(sellerOfferTerms(mixed, model).pricing, { inputUsdPerMillion: 5, outputUsdPerMillion: 20 })
 
   // Both offers within the cap: audited, and the billing check reads the Messages offer's prices.
@@ -2005,9 +2015,9 @@ test('classifyVerificationTarget, auditableSellers, and sellerOfferTerms enforce
 test('the native billing offer gates a seller only when the billing check is on', () => {
   const id = (byte: string) => byte.repeat(20) as PeerId
   const model = 'claude-sonnet-5'
-  const offer = (input: number, output: number) => ({
-    defaults: { inputUsdPerMillion: input, outputUsdPerMillion: output },
-    services: { [model]: { inputUsdPerMillion: input, outputUsdPerMillion: output } },
+  const offer = (input: number, output: number, cachedInput?: number) => ({
+    defaults: { inputUsdPerMillion: input, outputUsdPerMillion: output, ...(cachedInput !== undefined ? { cachedInputUsdPerMillion: cachedInput } : {}) },
+    services: { [model]: { inputUsdPerMillion: input, outputUsdPerMillion: output, ...(cachedInput !== undefined ? { cachedInputUsdPerMillion: cachedInput } : {}) } },
   })
   const capped = { ...targetPolicy.priceCap, model, reference: { inputUsdPerMillion: 2, outputUsdPerMillion: 4 } }
   const twoOffers = (peerId: PeerId, messages: ReturnType<typeof offer>) => peer({
@@ -2020,11 +2030,15 @@ test('the native billing offer gates a seller only when the billing check is on'
     },
     reputationScore: 90,
   } as Partial<PeerInfo>)
-  // Both sellers' Chat offers are within the cap; one's native Messages offer is dearer, the other's is invalid.
+  // Both sellers' Chat offers ($1/$2, combined $3) win Chat dispatch and are within the cap;
+  // one's native Messages offer is dearer ($5/$20), the other's is invalid ($5/$20 with cached $10 > input $5).
   const sellers = [
     { seller: twoOffers(id('f3'), offer(5, 20)), code: 'price_above_reference' },
-    { seller: twoOffers(id('f4'), offer(-1, 2)), code: 'policy_rejected' },
+    { seller: twoOffers(id('f4'), offer(5, 20, 10)), code: 'policy_rejected' },
   ]
+  // By contrast, a negative-priced Messages offer (-$1/$2, combined $1 < $3) wins Chat dispatch via route planning,
+  // so it is refused even when billing is off.
+  assert.equal(classifyVerificationTarget(twoOffers(id('f7'), offer(-1, 2)), model, { minReputation: 50, priceCap: capped, billingEnabled: false }).eligible, false)
 
   // With the billing check off no native probe is sent, so the native offer blocks none of the other checks.
   const off = { minReputation: 50, priceCap: capped, billingEnabled: false }
@@ -2046,8 +2060,44 @@ test('the native billing offer gates a seller only when the billing check is on'
       const byServices = classifyVerificationTargetServices(seller, [model], on)
       assert.equal((byServices as { code?: string }).code, code)
     }
-    assert.deepEqual(auditableSellers(sellers.map(({ seller }) => seller), [model], on), [])
+    assert.deepEqual(auditableSellers(sellers.map(({ seller }) => seller), [model], on, 'billing'), [])
+    // The Chat crowd is asked on the Chat offers alone, within the cap: both sellers stay in it.
+    assert.deepEqual(auditableSellers(sellers.map(({ seller }) => seller), [model], on).map((entry) => entry.peerId), [id('f3'), id('f4')])
   }
+})
+
+test('a question-only extension is not held to the native billing cap, while the offer its questions are asked on still is', () => {
+  const id = (byte: string) => byte.repeat(20) as PeerId
+  const model = 'claude-sonnet-5'
+  const offer = (input: number, output: number, cachedInput?: number) => ({
+    defaults: { inputUsdPerMillion: input, outputUsdPerMillion: output, ...(cachedInput !== undefined ? { cachedInputUsdPerMillion: cachedInput } : {}) },
+    services: { [model]: { inputUsdPerMillion: input, outputUsdPerMillion: output, ...(cachedInput !== undefined ? { cachedInputUsdPerMillion: cachedInput } : {}) } },
+  })
+  const priceCap = { ...targetPolicy.priceCap, model, reference: { inputUsdPerMillion: 2, outputUsdPerMillion: 4 } }
+  const twoOffers = (peerId: PeerId, chat: ReturnType<typeof offer>, messages: ReturnType<typeof offer>) => peer({
+    peerId,
+    providers: ['openai-compat', 'anthropic'],
+    providerPricing: { 'openai-compat': chat, anthropic: messages },
+    providerServiceApiProtocols: {
+      'openai-compat': { services: { [model]: ['openai-chat-completions'] } },
+      anthropic: { services: { [model]: ['anthropic-messages'] } },
+    },
+    reputationScore: 90,
+  } as Partial<PeerInfo>)
+  const policy = { minReputation: 50, priceCap }
+  // Only the native Messages offer is above the cap ($5/$20), or invalid ($5/$20 with cached $10 > input $5);
+  // Chat ($1/$2, combined $3) wins Chat dispatch.
+  for (const messages of [offer(5, 20), offer(5, 20, 10)]) {
+    const seller = twoOffers(id('f5'), offer(1, 2), messages)
+    assert.deepEqual(classifyVerificationTarget(seller, model, { ...policy, work: 'extension' }), { eligible: true, service: model })
+    assert.deepEqual(classifyVerificationTargetServices(seller, [model], { ...policy, work: 'extension' }), { eligible: true, service: model })
+    for (const full of [{ ...policy, work: 'full' as const }, policy]) assert.equal(classifyVerificationTarget(seller, model, full).eligible, false)
+  }
+  // The offer the questions are dispatched to ($3/$1, combined $4 < $5) exceeds the $2 input cap: refused for an extension too.
+  const dear = twoOffers(id('f6'), offer(3, 1), offer(2, 3))
+  const extension = classifyVerificationTarget(dear, model, { ...policy, work: 'extension' })
+  assert.equal(extension.eligible, false, JSON.stringify(extension))
+  assert.equal((extension as { code?: string }).code, 'price_above_reference')
 })
 
 test('a billing check stopped when the first question batch hits the audit deadline is recorded as stopped without sending any billing call', async (t) => {
@@ -2189,4 +2239,762 @@ test('the long input-overhead probe still ends at once when the audit itself is 
   assert.equal(quiet.signal.aborted, false, 'the audit is not stopped by the probe\'s limit')
   bounded.finish(false)
   bounded.close()
+})
+
+test('native billing preflight checks the price of the exact case-distinct service selected by the route plan', () => {
+  const id = (byte: string) => byte.repeat(20) as PeerId
+  const model = 'claude-sonnet-5'
+  const cased = 'Claude-Sonnet-5'
+  const policy = {
+    minReputation: 50,
+    priceCap: { ...targetPolicy.priceCap, model, reference: { inputUsdPerMillion: 2, outputUsdPerMillion: 4 } },
+  }
+  const protocols = { gateway: { services: { [model]: ['openai-chat-completions'], [cased]: ['anthropic-messages'] } } }
+  // One provider lists the model twice, spelled apart: the Chat listing within the cap first, the Messages listing above it.
+  const mixedCase = peer({
+    peerId: id('d1'),
+    providers: ['gateway'],
+    providerPricing: { gateway: {
+      defaults: { inputUsdPerMillion: 1, outputUsdPerMillion: 2 },
+      services: {
+        [model]: { inputUsdPerMillion: 1, outputUsdPerMillion: 2 },
+        [cased]: { inputUsdPerMillion: 5, outputUsdPerMillion: 20 },
+      },
+    } },
+    providerServiceApiProtocols: protocols,
+    reputationScore: 90,
+  } as Partial<PeerInfo>)
+  const classified = classifyVerificationTarget(mixedCase, model, policy)
+  assert.equal(classified.eligible, false, JSON.stringify(classified))
+  assert.equal((classified as { code?: string }).code, 'price_above_reference')
+  assert.deepEqual(sellerOfferTerms(mixedCase, model).pricing, { inputUsdPerMillion: 5, outputUsdPerMillion: 20 })
+
+  // The Messages listing has no price of its own: the buyer prices it at the provider's defaults, above the cap.
+  const defaulted = peer({
+    peerId: id('d2'),
+    providers: ['gateway'],
+    providerPricing: { gateway: {
+      defaults: { inputUsdPerMillion: 5, outputUsdPerMillion: 20 },
+      services: { [model]: { inputUsdPerMillion: 1, outputUsdPerMillion: 2 } },
+    } },
+    providerServiceApiProtocols: protocols,
+    metadata: { providers: [{ provider: 'gateway', services: [model, cased] }] } as unknown as PeerInfo['metadata'],
+    reputationScore: 90,
+  } as Partial<PeerInfo>)
+  const fallback = classifyVerificationTarget(defaulted, model, policy)
+  assert.equal(fallback.eligible, false, JSON.stringify(fallback))
+  assert.equal((fallback as { code?: string }).code, 'price_above_reference')
+  assert.deepEqual(sellerOfferTerms(defaulted, model).pricing, { inputUsdPerMillion: 5, outputUsdPerMillion: 20 })
+})
+
+test('native billing preflight prices the provider the buyer dispatches to when two provider names differ only in case', () => {
+  const id = (byte: string) => byte.repeat(20) as PeerId
+  const model = 'claude-sonnet-5'
+  const policy = {
+    minReputation: 50,
+    priceCap: { ...targetPolicy.priceCap, model, reference: { inputUsdPerMillion: 2, outputUsdPerMillion: 4 } },
+  }
+  const offer = (input: number, output: number) => ({
+    defaults: { inputUsdPerMillion: input, outputUsdPerMillion: output },
+    services: { [model]: { inputUsdPerMillion: input, outputUsdPerMillion: output } },
+  })
+  // The buyer dispatches a Messages request to the first provider whose name matches in any case: the dearer one,
+  // listed before its lowercase twin within the cap. Chat ($0.5/$1) beats both on combined price so Chat stays in cap.
+  const twins = peer({
+    peerId: id('d3'),
+    providers: ['openai-compat', 'Anthropic', 'anthropic'],
+    providerPricing: { 'openai-compat': offer(0.5, 1), Anthropic: offer(5, 20), anthropic: offer(1, 2) },
+    providerServiceApiProtocols: {
+      'openai-compat': { services: { [model]: ['openai-chat-completions'] } },
+      Anthropic: { services: { [model]: ['anthropic-messages'] } },
+      anthropic: { services: { [model]: ['anthropic-messages'] } },
+    },
+    reputationScore: 90,
+  } as Partial<PeerInfo>)
+  const classified = classifyVerificationTarget(twins, model, policy)
+  assert.equal(classified.eligible, false, JSON.stringify(classified))
+  assert.equal((classified as { code?: string }).code, 'price_above_reference')
+  assert.deepEqual(auditableSellers([twins], [model], policy, 'billing'), [])
+  assert.deepEqual(auditableSellers([twins], [model], policy).map((entry) => entry.peerId), [id('d3')])
+  assert.deepEqual(sellerOfferTerms(twins, model).pricing, { inputUsdPerMillion: 5, outputUsdPerMillion: 20 })
+  // When Chat ties with the lowercase twin ($1/$2), route planning breaks the tie alphabetically to `anthropic`,
+  // which buyer-core prices at `Anthropic` ($5/$20, above cap), so the Chat crowd excludes it too.
+  const tiedTwins = { ...twins, providerPricing: { ...twins.providerPricing, 'openai-compat': offer(1, 2) } } as PeerInfo
+  assert.deepEqual(auditableSellers([tiedTwins], [model], policy), [])
+
+  // A single provider listed in mixed case is still priced at its own offer.
+  const single = peer({
+    peerId: id('d4'),
+    providers: ['openai-compat', 'Anthropic'],
+    providerPricing: { 'openai-compat': offer(1, 2), Anthropic: offer(5, 20) },
+    providerServiceApiProtocols: {
+      'openai-compat': { services: { [model]: ['openai-chat-completions'] } },
+      Anthropic: { services: { [model]: ['anthropic-messages'] } },
+    },
+    reputationScore: 90,
+  } as Partial<PeerInfo>)
+  const singleClassified = classifyVerificationTarget(single, model, policy)
+  assert.equal(singleClassified.eligible, false, JSON.stringify(singleClassified))
+  assert.equal((singleClassified as { code?: string }).code, 'price_above_reference')
+  assert.deepEqual(sellerOfferTerms(single, model).pricing, { inputUsdPerMillion: 5, outputUsdPerMillion: 20 })
+})
+
+test('native billing preflight holds the buyer-billed price to the cap when the first provider twin omits the model or the model is described only in the API map', () => {
+  const id = (byte: string) => byte.repeat(20) as PeerId
+  const model = 'claude-sonnet-5'
+  const policy = {
+    minReputation: 50,
+    priceCap: { ...targetPolicy.priceCap, model, reference: { inputUsdPerMillion: 2, outputUsdPerMillion: 4 } },
+  }
+  const offer = (input: number, output: number, serviceName = model) => ({
+    defaults: { inputUsdPerMillion: input, outputUsdPerMillion: output },
+    services: { [serviceName]: { inputUsdPerMillion: input, outputUsdPerMillion: output } },
+  })
+  // Layout 1: two case-variant providers where the first lists only another model and the second lists the audited model
+  // on Messages above the cap. Buyer-core has no route price and falls back to its session map ($5/$20 from the last
+  // provider listing the model), so preflight must reject it and leave it out of the billing crowd while keeping Chat.
+  const omittedFirstTwin = peer({
+    peerId: id('d5'),
+    providers: ['openai-compat', 'Anthropic', 'anthropic'],
+    providerPricing: {
+      'openai-compat': offer(1, 2),
+      Anthropic: offer(1, 2, 'other-model'),
+      anthropic: offer(5, 20),
+    },
+    providerServiceApiProtocols: {
+      'openai-compat': { services: { [model]: ['openai-chat-completions'] } },
+      Anthropic: { services: { 'other-model': ['anthropic-messages'] } },
+      anthropic: { services: { [model]: ['anthropic-messages'] } },
+    },
+    reputationScore: 90,
+  } as Partial<PeerInfo>)
+  const twinClassified = classifyVerificationTarget(omittedFirstTwin, model, policy)
+  assert.equal(twinClassified.eligible, false, JSON.stringify(twinClassified))
+  assert.equal((twinClassified as { code?: string }).code, 'price_above_reference')
+  assert.deepEqual(auditableSellers([omittedFirstTwin], [model], policy, 'billing'), [])
+  assert.deepEqual(auditableSellers([omittedFirstTwin], [model], policy).map((entry) => entry.peerId), [id('d5')])
+  assert.deepEqual(sellerOfferTerms(omittedFirstTwin, model).pricing, { inputUsdPerMillion: 5, outputUsdPerMillion: 20 })
+
+  // Layout 2: the Messages provider describes the model only in its API map (no per-service price entry), so buyer-core
+  // prices the route at the provider's defaults ($5/$20).
+  const apiMapOnly = peer({
+    peerId: id('d6'),
+    providers: ['openai-compat', 'anthropic'],
+    providerPricing: {
+      'openai-compat': offer(1, 2),
+      anthropic: { defaults: { inputUsdPerMillion: 5, outputUsdPerMillion: 20 }, services: {} },
+    },
+    providerServiceApiProtocols: {
+      'openai-compat': { services: { [model]: ['openai-chat-completions'] } },
+      anthropic: { services: { [model]: ['anthropic-messages'] } },
+    },
+    reputationScore: 90,
+  } as Partial<PeerInfo>)
+  const apiClassified = classifyVerificationTarget(apiMapOnly, model, policy)
+  assert.equal(apiClassified.eligible, false, JSON.stringify(apiClassified))
+  assert.equal((apiClassified as { code?: string }).code, 'price_above_reference')
+  assert.deepEqual(auditableSellers([apiMapOnly], [model], policy, 'billing'), [])
+  assert.deepEqual(auditableSellers([apiMapOnly], [model], policy).map((entry) => entry.peerId), [id('d6')])
+  assert.deepEqual(sellerOfferTerms(apiMapOnly, model).pricing, { inputUsdPerMillion: 5, outputUsdPerMillion: 20 })
+})
+
+test('a slow long input-overhead probe stays off the parent audit total clock so the first question batch still has its time', async (t) => {
+  const baseNow = Date.parse('2026-12-01T00:00:00.000Z')
+  t.mock.timers.enable({ apis: ['setTimeout', 'Date'], now: baseNow })
+  t.mock.method(performance, 'now', () => Date.now() - baseNow)
+  const directory = await mkdtemp(join(tmpdir(), 'antseed-verifier-overhead-total-'))
+  try {
+    const auditTimeoutMs = 5 * 60_000
+    const auditMaxTimeoutMs = 6 * 60_000
+    const service = 'GPT-5.6-SOL'
+    const target = peer()
+    const count = 40
+    const base = verifiedReader()
+    // The long-text asks' signed usage and bytes, by request ID; every other request is read as the plain reader reads it.
+    const signedLong = new Map<string, { tokens: number; body: Uint8Array }>()
+    const reader: ResponseAuthReader = {
+      async waitForVerified(input) {
+        const answer = await base.waitForVerified(input)
+        const long = signedLong.get(input.requestId)
+        if (!long || !answer.signedPreimages) return answer
+        return {
+          ...answer,
+          responseAuth: signedRecord(input),
+          signedPreimages: {
+            ...answer.signedPreimages,
+            requestBase64: signedRequestBase64(input.requestId, long.body),
+            responseBase64: Buffer.from(encodeHttpResponse({
+              requestId: input.requestId, statusCode: 200, headers: {},
+              body: new TextEncoder().encode(JSON.stringify({ usage: { prompt_tokens: long.tokens } })),
+            })).toString('base64'),
+          },
+        }
+      },
+      close() {},
+    }
+    const costHeaders = {
+      'x-antseed-input-tokens': '100', 'x-antseed-output-tokens': '20', 'x-antseed-total-tokens': '120',
+      'x-antseed-input-usd-per-million': '1', 'x-antseed-output-usd-per-million': '2',
+      'x-antseed-estimated-cost-usd': '0.00014', 'x-antseed-token-source': 'usage',
+      'x-antseed-provider': 'test', 'x-antseed-service': service,
+    }
+    let longAsks = 0
+    const fetchFn: typeof fetch = async (_url, init) => {
+      const raw = init!.body as Uint8Array
+      const body = JSON.parse(new TextDecoder().decode(raw)) as Record<string, unknown>
+      const content = (body.messages as Array<{ content: string }>).at(-1)!.content
+      const requestId = new Headers(init?.headers).get('x-antseed-request-id')!
+      if (content.length >= INPUT_OVERHEAD_RULE.textChars) {
+        // Each ask takes 4 minutes, within the probe's 5-minute idle limit; the two together (8m) outlast the 6m audit total clock.
+        longAsks += 1
+        const ask = longAsks
+        t.mock.timers.tick(4 * 60_000)
+        if (init?.signal?.aborted) throw new DOMException('aborted', 'AbortError')
+        // The first ask is over the line, so the seller is asked again; the second is within it.
+        signedLong.set(requestId, { tokens: 7 + MODEL_TOKENIZER(content) + (ask === 1 ? 500 : 0), body: raw })
+        return Response.json({ choices: [{ message: { content: 'ok' }, finish_reason: 'stop' }] }, { headers: { 'x-antseed-request-id': requestId, ...costHeaders } })
+      }
+      return Response.json({
+        choices: [{ message: { content: correctAnswers(body) }, finish_reason: 'stop' }],
+        usage: { completion_tokens: 20, completion_tokens_details: { reasoning_tokens: 0 } },
+      }, { headers: { 'x-antseed-request-id': requestId, ...costHeaders } })
+    }
+    // The pre-check runs first on the audit's clock: its first request starts the audit's total clock.
+    const tokenizerPrecheck = {
+      ready: async () => null,
+      check: async (_seller: unknown, _bank: unknown, clock: SellerClock) => {
+        clock.start()
+        clock.finish(true)
+        return null
+      },
+    }
+    const measured = await measureInputOverheadReference({ ask: referenceAsk() })
+    const inputOverhead = createInputOverheadScreen({
+      sellers: [{ peerId: target.peerId, service }],
+      reference: async () => measured,
+      proxyBaseUrl: 'http://127.0.0.1:8377',
+      responseAuthReader: reader,
+      limiter: new ConcurrencyLimiter(2),
+      requestTimeoutMs: 10 * 60_000,
+      fetchFn,
+    })
+    const result = await verifyModelTarget({
+      context: {
+        proxy: { baseUrl: 'http://127.0.0.1:8377', statePath: join(directory, 'buyer.state.json'), pid: process.pid, peers: [target] },
+        evidenceDir: directory,
+        requestTimeoutMs: 10 * 60_000,
+        auditTimeoutMs,
+        auditMaxTimeoutMs,
+        responseAuthReader: reader,
+        batchConcurrency: 1,
+        batchConcurrencyPromotionLatencyMs: 30_000,
+        batchLimiter: new ConcurrencyLimiter(1),
+        fetchFn,
+        sleepFn: async () => undefined,
+        tokenizerPrecheck: tokenizerPrecheck as never,
+        inputOverhead,
+      },
+      target,
+      service,
+      reference: reference(count),
+    })
+    assert.equal(longAsks, 2, 'the seller was asked the long text twice')
+    if (result.status === 'SKIPPED') throw new Error(`unexpected skip: ${result.reason}`)
+    const evidence = JSON.parse(await readFile(result.evidencePath, 'utf8')) as ProxyAuditEvidenceV1
+    assert.equal(evidence.inputOverhead?.outcome, 'clean', JSON.stringify(evidence.inputOverhead?.reason ?? null))
+    assert.equal(evidence.exchanges.length, 4)
+    assert.deepEqual(evidence.exchanges.map((exchange) => exchange.status), ['succeeded', 'succeeded', 'succeeded', 'succeeded'])
+    assert.equal(result.parsedProbeCount, count)
+    assert.equal(result.questionsStatus, 'SAME')
+    assert.equal(result.status, 'SAME')
+  } finally {
+    await rm(directory, { recursive: true, force: true })
+  }
+})
+
+test('tokenizer crowd keeps a peer with an in-cap Chat offer and an above-cap native Messages offer so a mismatch is corroborated', async () => {
+  const id = (byte: string) => byte.repeat(20) as PeerId
+  const model = 'claude-sonnet-5'
+  const offer = (input: number, output: number) => ({
+    defaults: { inputUsdPerMillion: input, outputUsdPerMillion: output },
+    services: { [model]: { inputUsdPerMillion: input, outputUsdPerMillion: output } },
+  })
+  const policy = {
+    minReputation: 50,
+    priceCap: { ...targetPolicy.priceCap, model, reference: { inputUsdPerMillion: 2, outputUsdPerMillion: 4 } },
+  }
+  const twoOffers = (peerId: PeerId, chat: ReturnType<typeof offer>, messages: ReturnType<typeof offer>) => peer({
+    peerId,
+    providers: ['openai-compat', 'anthropic'],
+    providerPricing: { 'openai-compat': chat, anthropic: messages },
+    providerServiceApiProtocols: {
+      'openai-compat': { services: { [model]: ['openai-chat-completions'] } },
+      anthropic: { services: { [model]: ['anthropic-messages'] } },
+    },
+    reputationScore: 90,
+  } as Partial<PeerInfo>)
+  const audited = twoOffers(id('e5'), offer(1, 2), offer(1.5, 3))
+  // The backer's Chat offer, where the pre-check asks it, is within the cap; only its native Messages offer is above it.
+  const backer = twoOffers(id('e6'), offer(1, 2), offer(5, 20))
+  const crowdSellers = auditableSellers([audited, backer], [model], policy)
+  assert.ok(crowdSellers.map((entry) => entry.peerId).includes(backer.peerId), JSON.stringify(crowdSellers))
+
+  // The audited seller counts with another tokenizer; the backer counts as the reference does.
+  const counts = new Map<string, (content: string) => number>([[audited.peerId, OTHER_TOKENIZER], [backer.peerId, MODEL_TOKENIZER]])
+  const signed = new Map<string, number>()
+  const bodies = new Map<string, Uint8Array>()
+  const fetchFn: typeof fetch = async (_url, init) => {
+    const headers = new Headers(init?.headers)
+    const requestId = headers.get('x-antseed-request-id')!
+    const raw = init!.body as Uint8Array
+    bodies.set(requestId, raw)
+    const content = (JSON.parse(new TextDecoder().decode(raw)) as { messages: Array<{ content: string }> }).messages[0]!.content
+    signed.set(requestId, counts.get(headers.get('x-antseed-pin-peer')!)!(content))
+    return Response.json({}, {
+      headers: {
+        'x-antseed-request-id': requestId,
+        'x-antseed-input-tokens': '100', 'x-antseed-output-tokens': '10', 'x-antseed-total-tokens': '110',
+        'x-antseed-input-usd-per-million': '1', 'x-antseed-output-usd-per-million': '2', 'x-antseed-estimated-cost-usd': '0.00012',
+      },
+    })
+  }
+  const responseAuthReader: ResponseAuthReader = {
+    async waitForVerified(input) {
+      return {
+        requestId: input.requestId,
+        status: 'verified',
+        responseAuth: signedRecord(input),
+        signedPreimages: {
+          encoding: 'antseed-http-codec-v1',
+          signatureEncoding: 'antseed-response-auth-signing-v1',
+          requestBase64: signedRequestBase64(input.requestId, bodies.get(input.requestId)),
+          responseBase64: Buffer.from(encodeHttpResponse({
+            requestId: input.requestId, statusCode: 200, headers: {},
+            body: new TextEncoder().encode(JSON.stringify({ usage: { prompt_tokens: signed.get(input.requestId) } })),
+          })).toString('base64'),
+          responseAuthSigningBase64: 'AA==',
+          requestHash: `0x${'44'.repeat(32)}`,
+          responseHash: `0x${'55'.repeat(32)}`,
+        },
+        failureReason: null,
+      }
+    },
+    close() {},
+  }
+  const screen = createTokenizerPrecheckScreen<null>({
+    sellers: crowdSellers,
+    reference: async () => measuredReference(),
+    proxyBaseUrl: 'http://127.0.0.1:8390',
+    responseAuthReader,
+    limiter: new ConcurrencyLimiter(4),
+    fetchFn,
+  })
+  const record = await screen.check({ peerId: audited.peerId, service: model }, null)
+  assert.equal(record.outcome, 'mismatch', record.reason ?? '')
+  assert.equal(record.crowd?.corroborated, true)
+  assert.equal(record.crowd?.backers.some((entry) => entry.peerId === backer.peerId), true)
+})
+
+test('audit preflight applies the price cap to the Chat offer the proxy actually dispatches', () => {
+  const id = (byte: string) => byte.repeat(20) as PeerId
+  const model = 'claude-sonnet-5'
+  const policy = {
+    minReputation: 50,
+    priceCap: { ...targetPolicy.priceCap, model, reference: { inputUsdPerMillion: 2, outputUsdPerMillion: 4 } },
+  }
+  // Offer 1 ($1/$4, combined $5) is within the $2/$4 cap; Offer 2 ($3/$1, combined $4) has the lower combined price
+  // so the buyer proxy dispatches Offer 2 for Chat, which exceeds the $2 input cap.
+  const cheaperCombinedOverInputCap = peer({
+    peerId: id('f1'),
+    providers: ['chat-first', 'chat-dispatched', 'messages-in-cap'],
+    providerPricing: {
+      'chat-first': { defaults: { inputUsdPerMillion: 1, outputUsdPerMillion: 4 }, services: { [model]: { inputUsdPerMillion: 1, outputUsdPerMillion: 4 } } },
+      'chat-dispatched': { defaults: { inputUsdPerMillion: 3, outputUsdPerMillion: 1 }, services: { [model]: { inputUsdPerMillion: 3, outputUsdPerMillion: 1 } } },
+      'messages-in-cap': { defaults: { inputUsdPerMillion: 2, outputUsdPerMillion: 3 }, services: { [model]: { inputUsdPerMillion: 2, outputUsdPerMillion: 3 } } },
+    },
+    providerServiceApiProtocols: {
+      'chat-first': { services: { [model]: ['openai-chat-completions'] } },
+      'chat-dispatched': { services: { [model]: ['openai-chat-completions'] } },
+      'messages-in-cap': { services: { [model]: ['anthropic-messages'] } },
+    },
+    reputationScore: 90,
+  } as Partial<PeerInfo>)
+
+  // Rejected by full target audit (even though native Messages is in cap and the first Chat offer is in cap),
+  // rejected when billing is disabled, and excluded from the Chat crowd.
+  const verdict = classifyVerificationTarget(cheaperCombinedOverInputCap, model, policy)
+  assert.equal(verdict.eligible, false, JSON.stringify(verdict))
+  assert.equal(verdict.code, 'price_above_reference')
+  const chatOnlyVerdict = classifyVerificationTarget(cheaperCombinedOverInputCap, model, { ...policy, billingEnabled: false })
+  assert.equal(chatOnlyVerdict.eligible, false, JSON.stringify(chatOnlyVerdict))
+  assert.equal(chatOnlyVerdict.code, 'price_above_reference')
+  assert.deepEqual(auditableSellers([cheaperCombinedOverInputCap], [model], policy), [])
+})
+
+test('billing witness selection gates only on the planned native route price, ignoring an unrelated above-cap Chat offer', () => {
+  const id = (byte: string) => byte.repeat(20) as PeerId
+  const model = 'claude-sonnet-5'
+  const policy = {
+    minReputation: 50,
+    priceCap: { ...targetPolicy.priceCap, model, reference: { inputUsdPerMillion: 2, outputUsdPerMillion: 4 } },
+  }
+  // Chat offer ($3/$1, combined $4) wins Chat dispatch and exceeds the $2 input cap;
+  // native Messages offer ($2/$3, combined $5) is within the $2/$4 cap.
+  const aboveCapChatInCapMessages = peer({
+    peerId: id('f2'),
+    providers: ['openai-compat', 'anthropic'],
+    providerPricing: {
+      'openai-compat': { defaults: { inputUsdPerMillion: 3, outputUsdPerMillion: 1 }, services: { [model]: { inputUsdPerMillion: 3, outputUsdPerMillion: 1 } } },
+      anthropic: { defaults: { inputUsdPerMillion: 2, outputUsdPerMillion: 3 }, services: { [model]: { inputUsdPerMillion: 2, outputUsdPerMillion: 3 } } },
+    },
+    providerServiceApiProtocols: {
+      'openai-compat': { services: { [model]: ['openai-chat-completions'] } },
+      anthropic: { services: { [model]: ['anthropic-messages'] } },
+    },
+    reputationScore: 90,
+  } as Partial<PeerInfo>)
+  // Converse: in-cap Chat + above-cap native Messages is NOT a billing witness.
+  const inCapChatAboveCapMessages = peer({
+    peerId: id('f3'),
+    providers: ['openai-compat', 'anthropic'],
+    providerPricing: {
+      'openai-compat': { defaults: { inputUsdPerMillion: 1, outputUsdPerMillion: 2 }, services: { [model]: { inputUsdPerMillion: 1, outputUsdPerMillion: 2 } } },
+      anthropic: { defaults: { inputUsdPerMillion: 5, outputUsdPerMillion: 20 }, services: { [model]: { inputUsdPerMillion: 5, outputUsdPerMillion: 20 } } },
+    },
+    providerServiceApiProtocols: {
+      'openai-compat': { services: { [model]: ['openai-chat-completions'] } },
+      anthropic: { services: { [model]: ['anthropic-messages'] } },
+    },
+    reputationScore: 90,
+  } as Partial<PeerInfo>)
+
+  // A peer announcing a native protocol whose native offer price cannot be read is excluded as a billing witness.
+  const unpricedNativePeer = peer({
+    peerId: id('f4'),
+    providers: ['anthropic'],
+    providerPricing: {},
+    providerServiceApiProtocols: {
+      anthropic: { services: { [model]: ['anthropic-messages'] } },
+    },
+    defaultInputUsdPerMillion: undefined,
+    defaultOutputUsdPerMillion: undefined,
+    reputationScore: 90,
+  } as Partial<PeerInfo>)
+
+  // Full target audit and Chat crowd reject the above-cap-Chat peer.
+  assert.equal(classifyVerificationTarget(aboveCapChatInCapMessages, model, policy).eligible, false)
+  assert.deepEqual(auditableSellers([aboveCapChatInCapMessages], [model], policy), [])
+  // Billing witness selection includes the peer whose native Messages route is in cap, and excludes the converse and unpriced native peer.
+  assert.deepEqual(
+    auditableSellers([aboveCapChatInCapMessages, inCapChatAboveCapMessages, unpricedNativePeer], [model], policy, 'billing').map((entry) => entry.peerId),
+    [aboveCapChatInCapMessages.peerId],
+  )
+})
+
+test('createIdleBudgetTracker measures elapsed idle time monotonically even when the wall clock steps backward', async () => {
+  const realDateNow = Date.now
+  let wallOffsetMs = 0
+  Date.now = () => realDateNow() + wallOffsetMs
+  let expiredAt: number | null = null
+  const tracker = createIdleBudgetTracker(120, () => { expiredAt = performance.now() })
+  try {
+    tracker.start()
+    await new Promise((resolve) => setTimeout(resolve, 60))
+    // Step the wall clock backward by 60 seconds during an unanswered try.
+    wallOffsetMs = -60_000
+    tracker.finish(false)
+    // The next try must receive only the ~60ms remaining idle budget, not 60,060ms.
+    const restartAt = performance.now()
+    tracker.start()
+    await new Promise((resolve) => setTimeout(resolve, 180))
+    assert.ok(expiredAt !== null, 'idle budget tracker must expire within the remaining monotonic budget after a backward wall-clock jump')
+    assert.ok(expiredAt - restartAt < 180, `expired too late: ${expiredAt - restartAt}ms`)
+  } finally {
+    tracker.close()
+    Date.now = realDateNow
+  }
+})
+
+test('LazyAuditDeadline measures elapsed total audit time monotonically even when the wall clock steps backward', async (t) => {
+  const baseNow = Date.parse('2026-12-01T00:00:00.000Z')
+  let wallOffsetMs = 0
+  let monotonicMs = 0
+  t.mock.timers.enable({ apis: ['setTimeout', 'Date'], now: baseNow })
+  t.mock.method(Date, 'now', () => baseNow + monotonicMs + wallOffsetMs)
+  t.mock.method(performance, 'now', () => monotonicMs)
+  const advance = (ms: number) => {
+    monotonicMs += ms
+    t.mock.timers.tick(ms)
+  }
+  const directory = await mkdtemp(join(tmpdir(), 'antseed-verifier-max-monotonic-'))
+  try {
+    const service = 'GPT-5.6-SOL'
+    const target = peer()
+    let calls = 0
+    // Start the total clock with a 6-minute pre-check ask (within 10-minute idle), step the wall clock backward
+    // by 30 minutes, finish the ask (resetting idle to 10 minutes), then pause off-clock for 1 minute:
+    // the total clock must subtract monotonic elapsed time (6m, leaving 6m of the 12m total budget) rather than
+    // inflating `maxLeftMs` from the backward wall-clock jump, so the 7-minute question batch aborts on max time.
+    const tokenizerPrecheck = {
+      ready: async () => null,
+      check: async (_seller: unknown, _bank: unknown, clock: SellerClock) => {
+        clock.start()
+        advance(6 * 60_000)
+        wallOffsetMs = -30 * 60_000
+        clock.finish(true)
+        await clock.offClock!(async () => {
+          advance(60_000)
+        })
+        return null
+      },
+    }
+    const fetchFn: typeof fetch = async (_url, init) => {
+      calls += 1
+      advance(7 * 60_000)
+      if (init?.signal?.aborted) throw new DOMException('aborted', 'AbortError')
+      const body = JSON.parse(new TextDecoder().decode(init!.body as Uint8Array)) as Record<string, unknown>
+      const requestId = new Headers(init?.headers).get('x-antseed-request-id')!
+      return Response.json({
+        choices: [{ message: { content: correctAnswers(body) }, finish_reason: 'stop' }],
+        usage: { completion_tokens: 20, completion_tokens_details: { reasoning_tokens: 0 } },
+      }, { headers: { 'x-antseed-request-id': requestId } })
+    }
+    const result = await verifyModelTarget({
+      context: {
+        proxy: { baseUrl: 'http://127.0.0.1:8377', statePath: join(directory, 'buyer.state.json'), pid: process.pid, peers: [target] },
+        evidenceDir: directory,
+        requestTimeoutMs: 2 * 60 * 60_000,
+        auditTimeoutMs: 10 * 60_000,
+        auditMaxTimeoutMs: 12 * 60_000,
+        responseAuthReader: verifiedReader(),
+        batchConcurrency: 1,
+        batchConcurrencyPromotionLatencyMs: 30_000,
+        batchLimiter: new ConcurrencyLimiter(1),
+        fetchFn,
+        sleepFn: async () => undefined,
+        tokenizerPrecheck: tokenizerPrecheck as never,
+      },
+      target,
+      service,
+      reference: reference(10),
+    })
+    if (result.status === 'SKIPPED') throw new Error(`unexpected skip: ${result.reason}`)
+    assert.equal(result.status, 'UNDETERMINED')
+    assert.match(result.outcomeReason?.summary ?? '', /seller audit reached its time limit of/)
+    assert.equal(calls, 1)
+  } finally {
+    t.mock.timers.reset()
+    await rm(directory, { recursive: true, force: true })
+  }
+})
+
+test('nativeBillingWork gates native price check on buyer capability and auditableSellerOffers preserves replayable offers per peer', () => {
+  const id = (byte: string) => byte.repeat(20) as PeerId
+  const model = 'claude-opus-5.5'
+  const configuredAlias = 'custom-opus-alias'
+  const priceCap = { ...targetPolicy.priceCap, model, reference: { inputUsdPerMillion: 2, outputUsdPerMillion: 4 } }
+  const offer = (input: number, output: number, service: string) => ({
+    defaults: { inputUsdPerMillion: input, outputUsdPerMillion: output },
+    services: { [service]: { inputUsdPerMillion: input, outputUsdPerMillion: output } },
+  })
+  assert.equal(nativeBillingWork(true, true), true)
+  assert.equal(nativeBillingWork(undefined, true), true)
+  assert.equal(nativeBillingWork(false, true), false)
+  assert.equal(nativeBillingWork(true, false), false)
+  assert.equal(nativeBillingWork(true, undefined), false)
+
+  const seller = peer({
+    peerId: id('e1'),
+    providers: ['openai-compat', 'anthropic'],
+    providerPricing: {
+      'openai-compat': offer(1, 2, model),
+      anthropic: offer(5, 20, model),
+    },
+    providerServiceApiProtocols: {
+      'openai-compat': { services: { [model]: ['openai-chat-completions'] } },
+      anthropic: { services: { [model]: ['anthropic-messages'] } },
+    },
+    reputationScore: 90,
+  } as Partial<PeerInfo>)
+  assert.equal(classifyVerificationTarget(seller, model, { minReputation: 50, priceCap, billingEnabled: true, buyerSupportsNativeOnly: false }).eligible, true)
+  assert.equal(classifyVerificationTarget(seller, model, { minReputation: 50, priceCap, billingEnabled: true, buyerSupportsNativeOnly: true }).eligible, false)
+
+  // Peer advertising both a configured alias (listed first in services) and a built-in alias: auditableSellerOffers
+  // preserves BOTH eligible offers on both Chat and billing routes so checks can apply replay admission per peer.
+  const dualAliasPeer = peer({
+    peerId: id('e2'),
+    providers: ['openai-compat', 'anthropic'],
+    providerPricing: {
+      'openai-compat': {
+        defaults: { inputUsdPerMillion: 1, outputUsdPerMillion: 2 },
+        services: {
+          [configuredAlias]: { inputUsdPerMillion: 1, outputUsdPerMillion: 2 },
+          [model]: { inputUsdPerMillion: 1, outputUsdPerMillion: 2 },
+        },
+      },
+      anthropic: {
+        defaults: { inputUsdPerMillion: 1, outputUsdPerMillion: 2 },
+        services: {
+          [configuredAlias]: { inputUsdPerMillion: 1, outputUsdPerMillion: 2 },
+          [model]: { inputUsdPerMillion: 1, outputUsdPerMillion: 2 },
+        },
+      },
+    },
+    providerServiceApiProtocols: {
+      'openai-compat': { services: { [configuredAlias]: ['openai-chat-completions'], [model]: ['openai-chat-completions'] } },
+      anthropic: { services: { [configuredAlias]: ['anthropic-messages'], [model]: ['anthropic-messages'] } },
+    },
+    reputationScore: 90,
+  } as Partial<PeerInfo>)
+  const policy = { minReputation: 50, priceCap, billingEnabled: true, buyerSupportsNativeOnly: true }
+  assert.deepEqual(
+    auditableSellerOffers([dualAliasPeer], [configuredAlias, model], policy, 'chat').map((entry) => entry.service),
+    [configuredAlias, model],
+  )
+  assert.deepEqual(
+    auditableSellerOffers([dualAliasPeer], [configuredAlias, model], policy, 'billing').map((entry) => entry.service),
+    [configuredAlias, model],
+  )
+})
+
+test('native billing price gate honors buyer-core isRequestFreeByPrice before session-map fallback for free case-variant providers while rejecting paid fallbacks', () => {
+  const id = (byte: string) => byte.repeat(20) as PeerId
+  const model = 'claude-sonnet-5'
+  const policy = {
+    minReputation: 50,
+    priceCap: { ...targetPolicy.priceCap, model, reference: { inputUsdPerMillion: 2, outputUsdPerMillion: 4 } },
+    billingEnabled: true,
+    buyerSupportsNativeOnly: true,
+  }
+  // Free case-variant fixture matching telemetry.test.ts:
+  // - 'chat-in-cap' offers an in-cap native Chat route ($0/$0, so Chat selects it directly and passes the Chat gate)
+  // - 'Mock' has $0/$0 defaults without listing the model
+  // - 'mock' offers free native Messages ($0/$0) for the model (the native billing route)
+  // - 'paid-provider' lists the model above the cap ($5/$20) later in providerPricing
+  // buyer-core treats the pinned native 'mock' route as free via isRequestFreeByPrice (first per-service entry is $0/$0),
+  // whereas last-provider-wins session-map fallback would apply 'paid-provider' ($5/$20) and fail the native gate.
+  const freeCaseVariantPeer = peer({
+    peerId: id('c1'),
+    providers: ['chat-in-cap', 'Mock', 'mock', 'paid-provider'],
+    providerPricing: {
+      'chat-in-cap': { defaults: { inputUsdPerMillion: 0, outputUsdPerMillion: 0 }, services: { [model]: { inputUsdPerMillion: 0, outputUsdPerMillion: 0 } } },
+      Mock: { defaults: { inputUsdPerMillion: 0, outputUsdPerMillion: 0 } },
+      mock: { defaults: { inputUsdPerMillion: 0, outputUsdPerMillion: 0 }, services: { [model]: { inputUsdPerMillion: 0, outputUsdPerMillion: 0 } } },
+      'paid-provider': { defaults: { inputUsdPerMillion: 5, outputUsdPerMillion: 20 }, services: { [model]: { inputUsdPerMillion: 5, outputUsdPerMillion: 20, cachedInputUsdPerMillion: 0.5 } } },
+    },
+    providerServiceApiProtocols: {
+      'chat-in-cap': { services: { [model]: ['openai-chat-completions'] } },
+      mock: { services: { [model]: ['anthropic-messages'] } },
+      'paid-provider': { services: { [model]: ['anthropic-messages'] } },
+    },
+    reputationScore: 90,
+  } as Partial<PeerInfo>)
+
+  const verdict = classifyVerificationTarget(freeCaseVariantPeer, model, policy)
+  assert.deepEqual(verdict, { eligible: true, service: model }, JSON.stringify(verdict))
+  assert.deepEqual(
+    auditableSellers([freeCaseVariantPeer], [model], policy, 'billing').map((entry) => entry.peerId),
+    [freeCaseVariantPeer.peerId],
+  )
+  assert.deepEqual(sellerOfferTerms(freeCaseVariantPeer, model).pricing, { inputUsdPerMillion: 0, outputUsdPerMillion: 0 })
+
+  // Also verify with a paid in-cap Chat offer ($1/$2) when the free case-variant 'mock' entry comes first in providerPricing.
+  const freeNativePaidChatPeer = peer({
+    peerId: id('c3'),
+    providers: ['Mock', 'mock', 'chat-in-cap', 'paid-provider'],
+    providerPricing: {
+      Mock: { defaults: { inputUsdPerMillion: 0, outputUsdPerMillion: 0 } },
+      mock: { defaults: { inputUsdPerMillion: 0, outputUsdPerMillion: 0 }, services: { [model]: { inputUsdPerMillion: 0, outputUsdPerMillion: 0 } } },
+      'chat-in-cap': { defaults: { inputUsdPerMillion: 1, outputUsdPerMillion: 2 }, services: { [model]: { inputUsdPerMillion: 1, outputUsdPerMillion: 2 } } },
+      'paid-provider': { defaults: { inputUsdPerMillion: 5, outputUsdPerMillion: 20 }, services: { [model]: { inputUsdPerMillion: 5, outputUsdPerMillion: 20, cachedInputUsdPerMillion: 0.5 } } },
+    },
+    providerServiceApiProtocols: {
+      mock: { services: { [model]: ['anthropic-messages'] } },
+      'chat-in-cap': { services: { [model]: ['openai-chat-completions'] } },
+      'paid-provider': { services: { [model]: ['anthropic-messages'] } },
+    },
+    reputationScore: 90,
+  } as Partial<PeerInfo>)
+  assert.deepEqual(classifyVerificationTarget(freeNativePaidChatPeer, model, policy), { eligible: true, service: model })
+  assert.deepEqual(
+    auditableSellers([freeNativePaidChatPeer], [model], policy, 'billing').map((entry) => entry.peerId),
+    [freeNativePaidChatPeer.peerId],
+  )
+
+  // Genuinely paid case-variant fallback (first per-service entry is paid and last-provider-wins session map is above cap) is still rejected.
+  const paidFallbackPeer = peer({
+    peerId: id('c2'),
+    providers: ['chat-in-cap', 'Mock', 'mock'],
+    providerPricing: {
+      'chat-in-cap': { defaults: { inputUsdPerMillion: 1, outputUsdPerMillion: 2 }, services: { [model]: { inputUsdPerMillion: 1, outputUsdPerMillion: 2 } } },
+      Mock: { defaults: { inputUsdPerMillion: 0, outputUsdPerMillion: 0 } },
+      mock: { defaults: { inputUsdPerMillion: 5, outputUsdPerMillion: 20 }, services: { [model]: { inputUsdPerMillion: 5, outputUsdPerMillion: 20 } } },
+    },
+    providerServiceApiProtocols: {
+      'chat-in-cap': { services: { [model]: ['openai-chat-completions'] } },
+      mock: { services: { [model]: ['anthropic-messages'] } },
+    },
+    reputationScore: 90,
+  } as Partial<PeerInfo>)
+  const paidVerdict = classifyVerificationTarget(paidFallbackPeer, model, policy)
+  assert.equal(paidVerdict.eligible, false)
+  assert.equal(paidVerdict.code, 'price_above_reference')
+  assert.deepEqual(auditableSellers([paidFallbackPeer], [model], policy, 'billing'), [])
+})
+
+test('loadBuyerProxySnapshot reuses nativeProtocolOnly only while PID and baseUrl match, and re-probes when either changes', async () => {
+  const directory = await mkdtemp(join(tmpdir(), 'antseed-verifier-proxy-reuse-'))
+  try {
+    await writeFile(join(directory, 'buyer.state.json'), JSON.stringify({
+      state: 'connected',
+      pid: process.pid,
+      port: 8377,
+      discoveredPeers: [peer()],
+    }))
+    let probes = 0
+    const statusFetch = (nativeProtocolOnly: boolean): typeof fetch => (async () => {
+      probes += 1
+      return new Response(JSON.stringify({ nativeProtocolOnly }), {
+        status: 200,
+        headers: { 'content-type': 'application/json' },
+      })
+    }) as typeof fetch
+
+    const initial = await loadBuyerProxySnapshot(directory, { fetchFn: statusFetch(true) })
+    assert.equal(initial.nativeProtocolOnly, true)
+    assert.equal(probes, 1)
+
+    // Same PID + same port: reuses initial capability without probing again.
+    const sameBuyer = await loadBuyerProxySnapshot(directory, {
+      fetchFn: statusFetch(false),
+      reuseCapabilityFrom: initial,
+    })
+    assert.equal(sameBuyer.nativeProtocolOnly, true)
+    assert.equal(probes, 1)
+
+    // Changed port (URL): re-probes the replacement buyer.
+    await writeFile(join(directory, 'buyer.state.json'), JSON.stringify({
+      state: 'connected',
+      pid: process.pid,
+      port: 8378,
+      discoveredPeers: [peer()],
+    }))
+    const changedUrl = await loadBuyerProxySnapshot(directory, {
+      fetchFn: statusFetch(false),
+      reuseCapabilityFrom: initial,
+    })
+    assert.equal(changedUrl.baseUrl, 'http://127.0.0.1:8378')
+    assert.equal(changedUrl.nativeProtocolOnly, false)
+    assert.equal(probes, 2)
+
+    // Changed PID with same URL: re-probes the replacement buyer.
+    const changedPid = await loadBuyerProxySnapshot(directory, {
+      fetchFn: statusFetch(true),
+      reuseCapabilityFrom: { pid: process.pid + 999, baseUrl: 'http://127.0.0.1:8378', nativeProtocolOnly: false },
+    })
+    assert.equal(changedPid.nativeProtocolOnly, true)
+    assert.equal(probes, 3)
+  } finally {
+    await rm(directory, { recursive: true, force: true })
+  }
 })

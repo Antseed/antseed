@@ -1,5 +1,5 @@
 import { randomUUID } from 'node:crypto'
-import { decodeHttpRequest, decodeHttpResponse } from '@antseed/node'
+import { ANTSEED_FAULT_ATTRIBUTION_HEADER, decodeHttpRequest, decodeHttpResponse } from '@antseed/node'
 import type { AuditTaskLimiter } from '../../audit-concurrency.js'
 import { sanitizeOutcomeSummary } from '../../outcome-reason.js'
 import {
@@ -26,9 +26,9 @@ export interface SignedSellerRequestV1 {
 }
 
 /** The buyer proxy paths a verifier probe is posted to: the three inference APIs the verifier speaks natively. */
-export type VerifierProbePath = '/v1/chat/completions' | '/v1/messages' | '/v1/responses'
+export const VERIFIER_PROBE_PATHS = Object.freeze(['/v1/chat/completions', '/v1/messages', '/v1/responses'] as const)
 
-export const VERIFIER_PROBE_PATHS: readonly VerifierProbePath[] = Object.freeze(['/v1/chat/completions', '/v1/messages', '/v1/responses'] as const)
+export type VerifierProbePath = (typeof VERIFIER_PROBE_PATHS)[number]
 
 export interface SignedSellerRequestInput {
   proxyBaseUrl: string
@@ -138,6 +138,22 @@ export interface SignedRequestHooks<SellerRequest extends SignedSellerRequestV1>
   inspect?: (record: SellerRequest, responseHeaders: Readonly<Record<string, string>>) => string | null
 }
 
+/** Error reason used by a probe-local idle clock (`boundedProbeClock`) when it aborts without stopping the audit. */
+export class ProbeIdleTimeoutError extends Error {
+  constructor(message: string) {
+    super(message)
+    this.name = 'ProbeIdleTimeoutError'
+  }
+}
+
+function abortFailureReason(signal: AbortSignal | undefined): string {
+  const reason = signal?.reason
+  if (reason instanceof ProbeIdleTimeoutError) {
+    return `request failed: ${reason.message}`.slice(0, 300)
+  }
+  return 'the audit was stopped'
+}
+
 /**
  * The one way an audit request reaches the seller: through the buyer proxy, pinned to the seller, with the bytes it
  * signed captured, tried up to `SIGNED_REQUEST_TRIES` times. It runs the seller's clock only while a try is out, from
@@ -172,7 +188,7 @@ export async function sendSignedRequest<SellerRequest extends SignedSellerReques
       if (input.clock?.signal.aborted && !input.signal?.aborted) break
     }
     if (input.signal?.aborted) {
-      record.failureReason = 'the audit was stopped'
+      record.failureReason = abortFailureReason(input.signal)
       break
     }
     const requestId = input.requestIdForAttempt ? input.requestIdForAttempt(attempt) : randomUUID()
@@ -216,10 +232,16 @@ export async function sendSignedRequest<SellerRequest extends SignedSellerReques
       if (cost) record.attemptCosts.push(cost)
       // Paid for and counted, but read as nothing: the check was stopped while it was out.
       if (input.signal?.aborted) {
-        record.failureReason = 'the audit was stopped'
+        record.failureReason = abortFailureReason(input.signal)
         break
       }
       if (response.status !== 200) {
+        // A response carrying this request's ID without buyer-fault attribution came back from the seller,
+        // so it resets the seller's silence budget even when its HTTP status triggers a retry.
+        if (response.headers.get('x-antseed-request-id') === requestId
+          && response.headers.get(ANTSEED_FAULT_ATTRIBUTION_HEADER)?.toLowerCase() !== 'buyer') {
+          answered = true
+        }
         const detail = sanitizeOutcomeSummary(text).slice(0, 160)
         record.failureReason = `the seller answered HTTP ${response.status}${detail ? `: ${detail}` : ''}`
         // Any other 4xx is the seller refusing the request; asking again gives the same answer.

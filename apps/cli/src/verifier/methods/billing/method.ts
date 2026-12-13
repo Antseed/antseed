@@ -1,7 +1,9 @@
 import type { KbfReferenceV1 } from '@antseed/fingerprints'
-import { outcome, stored, type RecordCheck } from '../../audit-method.js'
+import { outcome, stored, storedCrowdRequests, type RecordCheck } from '../../audit-method.js'
 import { asSuppression, bankSetting, settingLevel, type ThinkingSetting } from '../../audit-thinking.js'
 import { verifierSpendTag } from '../../spend-reader.js'
+import { debugFailureDetail } from '../shared/stored-failure.js'
+import { screenSettingsKey } from '../shared/audited-model.js'
 import { readSignedUsageCounts } from './billing-usage.js'
 import {
   STOPPED_BEFORE_BILLING,
@@ -16,7 +18,34 @@ import {
   summarizeBilling,
   validateBilling,
   type BillingReferenceAsk,
+  type BillingV1,
 } from './billing.js'
+
+/** Run-cause inactivity reason recorded when the running buyer does not report native-only routing support. */
+export const BUYER_NATIVE_PROTOCOL_UNSUPPORTED_REASON = 'the running buyer does not support native-only billing probes'
+const BILLING_INACTIVE_FILE = 'billing-inactive.json'
+
+/**
+ * Shared predicate for whether native billing probes can run: requires both the billing check toggle
+ * (`billingEnabled !== false`) and a running buyer verified to support native-only routing
+ * (`buyerSupportsNativeOnly === true`). Used across retry give-up, planning, enrollment, target
+ * classification, and screen creation so an unsupported or unknown buyer never applies the native price gate.
+ */
+export function nativeBillingWork(
+  billingEnabled: boolean | undefined,
+  buyerSupportsNativeOnly: boolean | undefined,
+): boolean {
+  return billingEnabled !== false && buyerSupportsNativeOnly === true
+}
+
+/**
+ * Whether a carried billing record is kept on resume/retry rather than re-probed:
+ * a record stopped before its first call asked the seller nothing, so a resume/retry asks it;
+ * any other carried record (clean, flag, or stopped while running) is kept.
+ */
+export function keepsCarriedBillingRecord(carried: BillingV1): boolean {
+  return !(carried.sessions.length === 0 && carried.reason === STOPPED_BEFORE_BILLING)
+}
 
 /**
  * The billing check as the list of tests holds it (`../index.ts`): how its record is read, and how a run and an audit
@@ -56,7 +85,7 @@ export const BILLING_CHECK: RecordCheck<'billing'> = {
     ...billingSellerRequests(record).map((request) => stored('audited', request)),
     // Every vote that can change the tally: the backers and the sellers off the reference alike, each bound to the
     // audited model whatever service is stored beside it.
-    ...[...(record.crowd?.backers ?? []), ...(record.crowd?.others ?? [])].map((voter) => stored({ peerId: voter.peerId }, voter.request)),
+    ...storedCrowdRequests(record.crowd),
   ],
   paid: billingPaidRequests,
   describeFlag: describeBillingFlag,
@@ -70,14 +99,14 @@ export const BILLING_CHECK: RecordCheck<'billing'> = {
   phase: 'after-questions',
   thinking: {
     needs: { seller: 'own', reference: 'bank', crowd: 'bare' },
-    why: 'the multi-turn billing check sends the seller\'s own discovered suppression on its Chat calls, so output billing is judged without hidden reasoning; output that itemises no reasoning is not judged where reasoning stays on (Messages and Responses calls carry no setting; a level other than none on a model that always thinks; a setting that could not turn it off; the seller\'s own calls showing reasoning), as such reasoning cannot be told apart from padding; a reasoning count above 0 is still taken off and the rest judged, and a count of 0 is judged only while none of the seller\'s own calls shows reasoning (some hosts report 0 on a call whose reasoning they stripped); the reference counts input only',
+    why: 'the multi-turn billing check sends the seller\'s own discovered suppression on its Chat calls, so output billing is judged without hidden reasoning; output that itemises no reasoning is not judged where reasoning stays on (Messages and Responses calls carry no setting; bare Chat requests carry no suppression; a level other than none on a model that always thinks; a setting that could not turn it off; the seller\'s own calls showing reasoning), as such reasoning cannot be told apart from padding; a reasoning count above 0 is still taken off and the rest judged, and a count of 0 is judged only while none of the seller\'s own calls shows reasoning (some hosts report 0 on a call whose reasoning they stripped); the reference counts input only',
   },
   screen: (own) => ({
     // A check the audit's time limit stops is stored as stopped, never left out as one the run did not have.
     recordWhenStopped: true,
     // A check stopped before its first call asked the seller nothing: a resume asks it, as a scheduled retry does. One
     // stopped while running is kept, so the calls it paid for stay in the audit's cost.
-    keeps: (carried) => !(carried.sessions.length === 0 && carried.reason === STOPPED_BEFORE_BILLING),
+    keeps: keepsCarriedBillingRecord,
     ready: (audit) => own.ready(audit.bank),
     check: (audit) => own.check(
       { ...audit.seller, protocols: audit.seller.protocols ?? [], pricing: audit.seller.pricing ?? null },
@@ -88,9 +117,23 @@ export const BILLING_CHECK: RecordCheck<'billing'> = {
   }),
   toggle: { key: 'billing', pinned: true },
   fingerprint: billingFingerprint,
+  whyNoRecord: async (read) => {
+    const stored = await read(BILLING_INACTIVE_FILE)
+    if (stored && typeof stored === 'object' && typeof (stored as { reason?: unknown }).reason === 'string') {
+      return (stored as { reason: string }).reason
+    }
+    return null
+  },
   // The billing check of this model's sellers (`createBillingScreen`): the skeleton is written and measured on the
-  // reference once, and its crowd is every seller of the model the buyer would audit.
-  forRun: (run) => ({ model, sellers, seller, reference, limiters, report }) => {
+  // reference once, and its crowd is every seller of the model the buyer would audit with its native offer within the
+  // cap (`MethodEnv.billingSellers`), since the crowd is asked in its own API too.
+  forRun: (run) => (env) => {
+    const { model, seller, reference, limiters, report } = env
+    if (!nativeBillingWork(true, seller.nativeProtocolOnly)) {
+      void report.file(BILLING_INACTIVE_FILE, { model, reason: BUYER_NATIVE_PROTOCOL_UNSUPPORTED_REASON }).catch(() => undefined)
+      report.warn(`${model}: ${BUYER_NATIVE_PROTOCOL_UNSUPPORTED_REASON}; restart the buyer to run the billing check`)
+      return null
+    }
     const ask = (bank: KbfReferenceV1): BillingReferenceAsk => {
       // The bank's own thinking fields go before each ask's own, so a reasoning model answers within the reply limit.
       // Never its prefill: an assistant turn is input the reference would count.
@@ -114,18 +157,28 @@ export const BILLING_CHECK: RecordCheck<'billing'> = {
         }
       }
     }
-    const { spendReader, ...sellerInput } = seller
+    const { spendReader, nativeProtocolOnly: _nativeProtocolOnly, ...sellerInput } = seller
     return createBillingScreen<KbfReferenceV1>({
-      sellers,
+      model,
+      sellers: env.billingSellers ?? env.sellers,
+      settingsKey: screenSettingsKey,
       ...sellerInput,
       spendReader: spendReader ?? null,
       spendTag: verifierSpendTag(run.runId),
       askAnswers: ask,
+      onFailure: (summary) => report.warn(`${model}: billing: ${summary}`),
+      onDebugFailure: (detail) => debugFailureDetail(`${model}: billing`, detail),
       onUnbacked: (_crowd, count) => report.warn(`${model}: a seller's billing accusation rests on the reference's count of ${count} input tokens for the `
-        + 'billing canary\'s first call, which no other seller of the model backs; such a seller is judged on the other tests.'),
-      reference: async (bank) => {
-        const measured = await measureBillingReference({ ask: ask(bank) })
-        report.reference('billing', measured)
+        + 'billing canary\'s first call, which the model\'s other sellers do not decisively back; such a seller is judged on the other tests.'),
+      reference: async (bank, sanitizeProvider) => {
+        let upstream: unknown = null
+        const measured = await measureBillingReference({
+          ask: ask(bank),
+          sanitizeProvider,
+          onUpstream: (value) => { upstream = value },
+          onDebugFailure: (detail) => debugFailureDetail(`${model}: billing`, detail),
+        })
+        report.reference('billing', { ...measured, upstream })
         if (measured.count === null) {
           report.warn(`${model}: the billing check has no reference this run (${measured.failure}); its sellers are judged on the other tests`)
         }
@@ -136,12 +189,18 @@ export const BILLING_CHECK: RecordCheck<'billing'> = {
 }
 
 /**
- * Whether the seller's reasoning is not suppressed: no setting at all, discovery fell back (`bare-expanded`, or no
- * strategy), or the setting asks for a thinking level other than `none` (`low` or `minimal`: the model always
- * thinks). `bare` is a strategy that reached zero reasoning tokens, so it counts as suppressed.
+ * Whether the seller's reasoning is not suppressed: no setting at all, discovery sent no suppression (`bare`,
+ * `bare-expanded`, no strategy, or empty overrides without a prefill), or the setting asks for a thinking level
+ * other than `none` (`low` or `minimal`: the model always thinks). `bare` sends no suppression on the wire and
+ * can still be chosen when reasoning tokens are positive, so it counts as unsuppressed.
  */
 function reasoningUnsuppressed(setting: ThinkingSetting): boolean {
   const strategy = setting.strategy as string | null
   const level = settingLevel(setting)
-  return setting.source === 'none' || strategy === null || strategy === 'bare-expanded' || (level !== null && level !== 'none')
+  return setting.source === 'none'
+    || strategy === null
+    || strategy === 'bare'
+    || strategy === 'bare-expanded'
+    || asSuppression(setting) === null
+    || (level !== null && level !== 'none')
 }

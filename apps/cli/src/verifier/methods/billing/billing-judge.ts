@@ -31,7 +31,8 @@
 // is report and routing evidence only: it never makes the check flag and never keeps a SAME from standing.
 
 import { computeCostUsdc } from '@antseed/node'
-import { largestSortedGroup, overTokenLine, withinTokenLine, type TokenTolerance } from '../shared/token-tolerance.js'
+import { median } from '../../../statistics.js'
+import { overTokenLine, tallyCrowdVotes, withinTokenLine, type TokenTolerance } from '../shared/token-tolerance.js'
 
 // ── rule ──────────────────────────────────────────────────────────────────────────────────────────────────────────
 
@@ -240,6 +241,12 @@ export interface BillingCanaryCall {
    * cache bound rests on it. Its signed usage is judged as any other call's on everything else.
    */
   retried?: boolean
+  /**
+   * The call was served under the seller's free allowance (signed `x-antseed-free-tier: covered`): the buyer owed
+   * nothing for it, so it contributes 0 to monetary billed and fair totals and never produces a monetary overbilling
+   * DIFF, while its signed usage still feeds cache checks and token-count diagnostics.
+   */
+  freeAllowance?: boolean
 }
 
 export interface BillingCanarySession {
@@ -495,11 +502,6 @@ export function inputCap(reference: number, rule: BillingRule = BILLING_RULE): n
   return reference + Math.floor((rule.promptTolerance.percent * reference + rule.promptTolerance.tokens * 100) / 100)
 }
 
-const median = (values: readonly number[]): number => {
-  const sorted = [...values].sort((a, b) => a - b)
-  const middle = Math.floor(sorted.length / 2)
-  return sorted.length % 2 ? sorted[middle]! : (sorted[middle - 1]! + sorted[middle]!) / 2
-}
 const callId = (session: BillingCanarySession, call: number): string => `${session.id}#${call}`
 const percentOver = (billed: number, fair: number): number => (fair > 0 ? Math.round(((billed - fair) / fair) * 1000) / 10 : 0)
 const isCount = (value: unknown): value is number => typeof value === 'number' && Number.isInteger(value) && value >= 0
@@ -569,19 +571,22 @@ export function binomialTail(n: number, k: number, p: number): number {
 // ── crowd ─────────────────────────────────────────────────────────────────────────────────────────────────────────
 
 /**
- * Whether the model's other sellers back the reference's count: at least `corroboratingSellers` count within the line
- * of it, and no group of `outvoteSellers` or more agreeing (within the line of each other) on another count outnumbers
- * them. Without a crowd nothing backs it.
+ * Whether the model's other sellers decisively back the reference's count: at least `corroboratingSellers`
+ * count within the line of it, no group of `outvoteSellers` or more agreeing on another count outnumbers them,
+ * and unread/missing votes could not overturn the tally under any placement. Without a crowd nothing backs it.
  */
 export function referenceBacked(crowd: BillingCrowd | null, rule: BillingRule = BILLING_RULE): boolean {
   if (!crowd || !isCount(crowd.reference) || crowd.reference <= 0) return false
-  const counts = crowd.counts.filter(isCount)
-  const agree = counts.filter((count) => withinLine(count, crowd.reference, rule)).length
-  if (agree < rule.corroboratingSellers) return false
-  // A group is counts whose lowest and highest agree: each within the line of the group's smallest.
-  const others = counts.filter((count) => !withinLine(count, crowd.reference, rule)).sort((left, right) => left - right)
-  const { size } = largestSortedGroup(others, (candidate, start) => withinLine(candidate, start, rule))
-  return !(size >= rule.outvoteSellers && size > agree)
+  const measured = crowd.counts.filter(isCount)
+  const tally = tallyCrowdVotes({
+    measured,
+    total: crowd.counts.length,
+    agreesWithReference: (count) => withinLine(count, crowd.reference, rule),
+    withinGroup: (candidate, start) => withinLine(candidate, start, rule),
+    corroboratingSellers: rule.corroboratingSellers,
+    outvoteSellers: rule.outvoteSellers,
+  })
+  return tally.backed
 }
 
 // ── message-1 fixed prefix ────────────────────────────────────────────────────────────────────────────────────────
@@ -591,6 +596,8 @@ export interface FixedPrefixObservation {
   read: number
   total: number
   refPrompt: number | null
+  /** For a full-edit observation: what was sent on the earlier call it edits, the most an edit of it can read. */
+  basisSent?: number
 }
 
 /**
@@ -608,9 +615,23 @@ export interface FixedPrefixObservation {
  * conditions. A condition that cannot be evaluated (no full-edit read, or one at or under that threshold: a miss; fewer than two
  * reads; no reference) does not fail. When (iii) is the only failing condition, nothing is decided (`unverified`: the
  * prefix is allowed and no FIRST_CALL_READ is made) if (i) and (ii) both hold, or if the reference is not backed by the
- * crowd: a reference that read its own host's prompt cold says nothing about a prefix every session reads the same. With
- * no read above the threshold, a full-edit read billed as extra input is a prefix too, and otherwise the prefix is the
- * largest fresh first-call or full-edit read up to the threshold.
+ * crowd: a reference that read its own host's prompt cold says nothing about a prefix every session reads the same.
+ *
+ * Partial hits on a fixed prefix (shared host prefix or seller-only preamble): a cache can serve a fixed prefix in part
+ * on one call and in full on another, so first-call reads are allowed (the prefix being the full-edit read) when a fresh
+ * full-edit read above the threshold bounds every one of them (i) and is possible (at most what was sent on every first
+ * call, on the full-edit call itself and on the earlier call it edits: a prefix every first call shares is no longer
+ * than any of them). For a seller-only preamble (`coveredByExtraInput === true`), whether opener reads are equal or
+ * unequal, when every first call and the full-edit call bill enough extra input over the reference's count to cover the
+ * full-edit read within the prompt tolerance, the prefix is the full-edit read (`exonerated`, keeping input-overbilling
+ * findings independent); insufficient extra input falls back to `min(reads, full-edit read)` for stable reads. For a
+ * shared host prefix (`coveredByExtraInput === false`), first-call reads (whether equal or differing across sessions)
+ * use the full-edit read (`unverified`) when neither the first calls nor the full-edit call bill input over the
+ * reference's count beyond the prompt tolerance. A first-call read above the full-edit read
+ * plus slack, no fresh full-edit read to bound it, an impossible full-edit read, or extra input that neither stays
+ * within the reference's count nor covers the full-edit read keeps the rule above. With no read above the threshold, a
+ * full-edit read billed as extra input is a prefix too, and otherwise the prefix is the largest fresh first-call or
+ * full-edit read up to the threshold.
  *
  * A full-edit call that was answered only on a retry is no observation (`fullEditRetried`): its read may be what its own
  * earlier try cached. Then (i) is unknown because of the retry, not because of the seller, and reads stable across
@@ -670,9 +691,42 @@ export function evaluateFixedPrefixExoneration(
   const conditions = { boundedByFullEdit, stableAcrossSessions, coveredByExtraInput }
   const prefix = Math.min(...reads, usableFullEdit ?? Number.POSITIVE_INFINITY)
   const fails = [boundedByFullEdit, stableAcrossSessions, coveredByExtraInput].filter((value) => value === false).length
+  const plausibleFullEdit: { call: FixedPrefixObservation; read: number } | null = (() => {
+    if (fullEdit === null || usableFullEdit === null || boundedByFullEdit !== true) return null
+    const fullEditSent = Math.max(fullEdit.total, fullEdit.refPrompt ?? 0)
+    const fits = fullEdit.read <= fullEditSent + slack(fullEditSent, rule.readSlack)
+      && (fullEdit.basisSent === undefined || fullEdit.read <= fullEdit.basisSent + slack(fullEdit.basisSent, rule.editSlack))
+      && input.firstCalls.every((observation) => {
+        const sent = Math.max(observation.total, observation.refPrompt ?? 0)
+        return fullEdit.read <= sent + slack(sent, rule.readSlack)
+      })
+    return fits ? { call: fullEdit, read: usableFullEdit } : null
+  })()
+  // Seller-only preamble (equal or unequal partial opener hits): run the fresh full-edit plausibility and per-call
+  // extra-input coverage check before the stable-read early return, so equal partial opener hits on a fully billed
+  // seller-only preamble still get the full-edit prefix (`exonerated`, keeping INFLATED_INPUT independent). Shared
+  // host prefixes fall through to the shared-prefix partial-hit check below, and insufficient extra input falls
+  // through to the conservative `min(reads, full-edit)` limit.
+  if (plausibleFullEdit !== null && coveredByExtraInput === true) {
+    const calls = [...input.firstCalls, plausibleFullEdit.call]
+    const billedAsExtra = calls.every((observation) => (
+      observation.refPrompt !== null
+      && plausibleFullEdit.read <= Math.max(0, observation.total - observation.refPrompt) + slack(observation.refPrompt, rule.promptTolerance)
+    ))
+    if (billedAsExtra) return { ...base, ...conditions, status: 'exonerated', honestFixedPrefix: plausibleFullEdit.read }
+  }
   if (fails === 0) {
     const status = coveredByExtraInput === true ? 'exonerated' : 'unverified'
     return { ...base, ...conditions, status, honestFixedPrefix: prefix }
+  }
+  // Partial hits on a shared host prefix (`coveredByExtraInput === false`), whether opener reads are equal or differ:
+  // each opener within a plausible fresh full-edit read, with no call billing input over the reference's count beyond
+  // tolerance (`unverified`). An oversized full-edit read (`plausibleFullEdit === null`) or over-reference billing
+  // falls through to the conservative `min(reads, full-edit)` / strict rule below.
+  if (plausibleFullEdit !== null && stableAcrossSessions !== null && coveredByExtraInput === false) {
+    const calls = [...input.firstCalls, plausibleFullEdit.call]
+    const billedAsCounted = calls.every((observation) => observation.refPrompt !== null && !overLine(observation.total, observation.refPrompt, rule))
+    if (billedAsCounted) return { ...base, ...conditions, status: 'unverified', honestFixedPrefix: plausibleFullEdit.read }
   }
   // Reads the same in every session and within the full-edit read are a fixed prefix whatever the reference counts:
   // with only (iii) failing, nothing is decided, backed or not. So are reads the same in every session when the only
@@ -921,7 +975,7 @@ export function judgePaidAboveUsage(input: Pick<BillingCanaryInput, 'sessions'>,
   for (const session of input.sessions) {
     for (const { call, usage } of ordered(session)) {
       const prices = pricesOf(call)
-      if (!usage || !prices || typeof call.paidMicroUsd !== 'bigint' || call.paidMicroUsd < 0n) continue
+      if (!usage || !prices || call.freeAllowance === true || typeof call.paidMicroUsd !== 'bigint' || call.paidMicroUsd < 0n) continue
       const fair = fairUsageMicroUsd(usage, prices)
       const max = maxAcceptableClaimMicroUsd(fair)
       const flagged = call.paidMicroUsd > max && call.paidMicroUsd - fair >= BigInt(rule.paidMinExcessMicroUsd)
@@ -1040,7 +1094,7 @@ export function judgeCacheRecognition(
     hHigh = Math.min(1, h + t * se)
   }
   const steadyMissP = binomialTail(steadyCalls, missesSteady.length, rule.honestMissRate)
-  const discountRatio = ratios.length ? median(ratios) : null
+  const discountRatio = median(ratios)
   const discount = discountRatio !== null && discountRatio < rule.discountBelow
   const share = (bucket: { read: number; kept: number }) => (bucket.kept > 0 ? bucket.read / bucket.kept : null)
 
@@ -1075,6 +1129,41 @@ export function judgeCacheRecognition(
   return result('measured')
 }
 
+function overBillTolerance(billed: number, fair: number, rule: BillingRule): boolean {
+  return fair >= 0 && billed - fair > (fair * rule.costTolerancePercent) / 100
+}
+
+/**
+ * Output-only billing accumulation and unrounded tolerance check across priced calls in session order,
+ * shared by `calculateBillingBill` and the unmeasured-output counterfactual check.
+ */
+function calculateOutputBill(
+  sessions: readonly BillingCanarySession[],
+  outputCalls: OutputInflation['calls'],
+  rule: BillingRule,
+): Pick<BillingBill, 'outputMicroUsd' | 'fairOutputMicroUsd' | 'outputExcessPercent' | 'outputOverbilled'> {
+  let output = 0
+  let fairOutput = 0
+  const outputById = new Map(outputCalls.map((call) => [call.id, call]))
+  for (const session of sessions) {
+    for (const { call, usage } of ordered(session)) {
+      const prices = pricesOf(call)
+      if (!usage || !prices || call.freeAllowance === true) continue
+      const { outputTokens } = usage
+      output += outputTokens * prices.outputUsdPerMillion
+      const judged = outputById.get(callId(session, call.call))
+      const fairOutputTokens = judged?.flagged ? Math.min(outputTokens, (usage.reasoningTokens ?? 0) + judged.allowed!) : outputTokens
+      fairOutput += fairOutputTokens * prices.outputUsdPerMillion
+    }
+  }
+  return {
+    outputMicroUsd: Math.round(output),
+    fairOutputMicroUsd: Math.round(fairOutput),
+    outputExcessPercent: percentOver(output, fairOutput),
+    outputOverbilled: overBillTolerance(output, fairOutput, rule),
+  }
+}
+
 /**
  * What the calls judged were billed and the most an honest seller could bill for them, at each call's own prices, input
  * and output apart. A read is plausible up to what a cache could hold: on a first call the seller's exonerated fixed
@@ -1088,8 +1177,7 @@ export function calculateBillingBill(
   parts: { output: OutputInflation; edits: PrefixEdits; fixedPrefix: Pick<FixedPrefixExoneration, 'honestFixedPrefix'> },
 ): BillingBill {
   const { output, edits, fixedPrefix } = parts
-  const bill = { input: 0, fairInput: 0, output: 0, fairOutput: 0 }
-  const outputById = new Map(output.calls.map((call) => [call.id, call]))
+  const bill = { input: 0, fairInput: 0 }
   const editBoundById = new Map(edits.bounds.map((bound) => [bound.id, bound]))
   for (const session of input.sessions) {
     let latest: BillingCallUsage | null = null
@@ -1097,8 +1185,8 @@ export function calculateBillingBill(
     const seen = new Map<number, { usage: BillingCallUsage; ref: number | null }>()
     for (const { call, usage } of ordered(session)) {
       const prices = pricesOf(call)
-      if (usage && prices) {
-        const { totalInput: total, cachedRead: read, outputTokens } = usage
+      if (usage && prices && call.freeAllowance !== true) {
+        const { totalInput: total, cachedRead: read } = usage
         const inPrice = prices.inputUsdPerMillion
         const cachedPrice = cachedPriceOf(prices)
         // As the buyer bills it: the whole read at the cached price, the rest of the input (never below 0) at the
@@ -1106,7 +1194,6 @@ export function calculateBillingBill(
         const billed = Math.max(total, read)
         const billedInput = (billed - read) * inPrice + read * cachedPrice
         bill.input += billedInput
-        bill.output += outputTokens * prices.outputUsdPerMillion
         const ref = reference(call)
         if (ref === null) bill.fairInput += billedInput
         else {
@@ -1131,9 +1218,6 @@ export function calculateBillingBill(
           } else plausible = latest ? Math.min(read, cacheableOf({ usage: latest, ref: latestRef })) : 0
           bill.fairInput += Math.max(0, Math.min(billed, cap) - plausible) * inPrice + plausible * cachedPrice
         }
-        const judged = outputById.get(callId(session, call.call))
-        const fairOutputTokens = judged?.flagged ? Math.min(outputTokens, (usage.reasoningTokens ?? 0) + judged.allowed!) : outputTokens
-        bill.fairOutput += fairOutputTokens * prices.outputUsdPerMillion
       }
       if (usage) {
         latest = usage
@@ -1142,12 +1226,12 @@ export function calculateBillingBill(
       }
     }
   }
-  const over = (billed: number, fair: number) => fair > 0 && ((billed - fair) / fair) * 100 > rule.costTolerancePercent
+  const outputBill = calculateOutputBill(input.sessions, output.calls, rule)
   return {
     inputMicroUsd: Math.round(bill.input), fairInputMicroUsd: Math.round(bill.fairInput),
-    outputMicroUsd: Math.round(bill.output), fairOutputMicroUsd: Math.round(bill.fairOutput),
-    inputExcessPercent: percentOver(bill.input, bill.fairInput), outputExcessPercent: percentOver(bill.output, bill.fairOutput),
-    inputOverbilled: over(bill.input, bill.fairInput), outputOverbilled: over(bill.output, bill.fairOutput),
+    outputMicroUsd: outputBill.outputMicroUsd, fairOutputMicroUsd: outputBill.fairOutputMicroUsd,
+    inputExcessPercent: percentOver(bill.input, bill.fairInput), outputExcessPercent: outputBill.outputExcessPercent,
+    inputOverbilled: overBillTolerance(bill.input, bill.fairInput, rule), outputOverbilled: outputBill.outputOverbilled,
   }
 }
 
@@ -1177,7 +1261,7 @@ export function judgeBillingCanary(input: BillingCanaryInput, rule: BillingRule 
     && ratios.every((value) => value >= 0.5 && value < 1 - rule.wrongTokenizerBelowPercent / 100)
   const coldUndercount = new Set<string>()
   if (broken) add('BROKEN_METERING', [], `every call bills under ${rule.brokenBelowShare * 100}% of the reference's count`)
-  else if (wrongTokenizer) add('WRONG_TOKENIZER', [], `every call counts ${Math.round((median(ratios) - 1) * 1000) / 10}% off the reference, stably`)
+  else if (wrongTokenizer) add('WRONG_TOKENIZER', [], `every call counts ${Math.round((median(ratios)! - 1) * 1000) / 10}% off the reference, stably`)
   else {
     for (const session of input.sessions) {
       const own = referenced.filter((entry) => entry.session === session)
@@ -1210,7 +1294,7 @@ export function judgeBillingCanary(input: BillingCanaryInput, rule: BillingRule 
       const own = referenced.filter((entry) => entry.session === session && !coldUndercount.has(entry.id))
       if (own.length < 2) continue
       const overheads = own.map((entry) => entry.usage.totalInput - entry.ref)
-      const limit = Math.max(rule.overheadStability.tokens, Math.ceil(median(own.map((entry) => entry.ref)) * rule.overheadStability.percent / 100))
+      const limit = Math.max(rule.overheadStability.tokens, Math.ceil(median(own.map((entry) => entry.ref))! * rule.overheadStability.percent / 100))
       if (Math.max(...overheads) - Math.min(...overheads) > limit) unstable.push(...own.map((entry) => entry.id))
     }
     if (unstable.length) add('UNSTABLE_OVERHEAD', unstable, 'the tokens billed above the prompt change between turns of one conversation')
@@ -1226,12 +1310,23 @@ export function judgeBillingCanary(input: BillingCanaryInput, rule: BillingRule 
   // Every full edit answered was retried: no observation, for a reason that is no evidence against the seller.
   const fullEditRetried = fullEdits.length === 0 && allFullEdits.length > 0
   const fullEdit = fullEdits.length
-    ? fullEdits.map((entry): FixedPrefixObservation => ({ id: entry.id, read: entry.usage.cachedRead, total: entry.usage.totalInput, refPrompt: entry.ref }))
-      .reduce((best, entry) => (entry.read > best.read ? entry : best))
+    ? fullEdits.map((entry): FixedPrefixObservation => {
+      const basis = entry.session.calls.find((call) => call.call === entry.call.edit!.of)
+      const basisUsage = basis ? usageOf(basis) : null
+      return {
+        id: entry.id, read: entry.usage.cachedRead, total: entry.usage.totalInput, refPrompt: entry.ref,
+        ...(basis && basisUsage ? { basisSent: sentBefore(basis, basisUsage) } : {}),
+      }
+    }).reduce((best, entry) => (entry.read > best.read ? entry : best))
     : null
   const fixedPrefix = evaluateFixedPrefixExoneration({ firstCalls, fullEdit, refFirstCallCached: input.refFirstCallCached, backed, fullEditRetried }, rule)
   if (fixedPrefix.status === 'failed') add('FIRST_CALL_READ', fixedPrefix.calls, `a first call behind a fresh nonce reads more than ${fixedPrefix.allowance} tokens, and no fixed prefix of the seller's own explains it`)
-  else if (fixedPrefix.status === 'exonerated') add('SELLER_PREAMBLE', fixedPrefix.calls, `a fixed prefix of ${fixedPrefix.honestFixedPrefix} tokens of the seller's own, read on every call and billed as input`)
+  else if (fixedPrefix.status === 'exonerated') {
+    const readPhrase = fixedPrefix.stableAcrossSessions === false
+      ? `a fixed prefix of up to ${fixedPrefix.honestFixedPrefix} tokens of the seller's own, billed as input`
+      : `a fixed prefix of ${fixedPrefix.honestFixedPrefix} tokens of the seller's own, read on every call and billed as input`
+    add('SELLER_PREAMBLE', fixedPrefix.calls, readPhrase)
+  }
 
   // Above what was sent on the call (its billed input, or the reference's count when that is larger, plus the read
   // slack): a seller whose input total leaves its cached read out is UNDERCOUNT, never a read above the input.
@@ -1275,18 +1370,23 @@ export function judgeBillingCanary(input: BillingCanaryInput, rule: BillingRule 
       + 'rounding allowance; the step can include other requests to the seller, so it is reported only')
   }
 
+  // Calls served under the seller's free allowance contribute 0 to monetary bills and never trigger monetary DIFFs or
+  // unmeasured-output inconclusives, while their signed usage still feeds cache checks and token-count diagnostics.
+  const freeAllowanceIds = new Set(answered.filter((entry) => entry.call.freeAllowance === true).map((entry) => entry.id))
+  const paidInflated = inflated.filter((entry) => entry.call.freeAllowance !== true)
+  const paidOutputFlagged = output.flagged.filter((id) => !freeAllowanceIds.has(id))
+  const paidOutputInflated = paidOutputFlagged.length >= rule.outputMinFlagCalls
+  const paidUnmeasuredOutput = output.unmeasured.filter((id) => !freeAllowanceIds.has(id))
+
   // The bill against the most an honest seller could bill for the same calls, at each call's own prices.
   const billing = calculateBillingBill(input, rule, { output, edits, fixedPrefix })
   // Output suspects the reference did not count, enough to make OUTPUT_INFLATED: the bill if every one were inflated
   // past an empty answer's allowance. When even that is overbilled, the output could not be judged.
   let outputUnresolved = false
-  if (output.unmeasured.length > 0 && output.flagged.length + output.unmeasured.length >= rule.outputMinFlagCalls) {
-    const unmeasured = new Set(output.unmeasured)
-    const worst: OutputInflation = {
-      ...output,
-      calls: output.calls.map((call) => (unmeasured.has(call.id) ? { ...call, flagged: true, allowed: outputAllowance(0, rule) } : call)),
-    }
-    outputUnresolved = calculateBillingBill(input, rule, { output: worst, edits, fixedPrefix }).outputOverbilled
+  if (paidUnmeasuredOutput.length > 0 && paidOutputFlagged.length + paidUnmeasuredOutput.length >= rule.outputMinFlagCalls) {
+    const unmeasured = new Set(paidUnmeasuredOutput)
+    const worstCalls = output.calls.map((call) => (unmeasured.has(call.id) ? { ...call, flagged: true, allowed: outputAllowance(0, rule) } : call))
+    outputUnresolved = calculateOutputBill(input.sessions, worstCalls, rule).outputOverbilled
   }
 
   // Cache recognition: report and routing evidence only.
@@ -1298,8 +1398,8 @@ export function judgeBillingCanary(input: BillingCanaryInput, rule: BillingRule 
   // The outcome.
   const has = (code: BillingFindingCode) => findings.some((finding) => finding.code === code)
   const diff: BillingFindingCode[] = []
-  if (backed && inflated.length && billing.inputOverbilled) diff.push('INFLATED_INPUT')
-  if (backed && output.inflated && billing.outputOverbilled) diff.push('OUTPUT_INFLATED')
+  if (backed && paidInflated.length > 0 && billing.inputOverbilled) diff.push('INFLATED_INPUT')
+  if (backed && paidOutputInflated && billing.outputOverbilled) diff.push('OUTPUT_INFLATED')
   if (aboveInput.length) diff.push('CACHED_ABOVE_INPUT')
   if (exactImpossibleCalls.length >= rule.impossibleMinCalls || (exactImpossibleCalls.length > 0 && backed && billing.inputOverbilled)) {
     if (edits.pastEdit.length > 0) diff.push('READ_PAST_EDIT')
@@ -1323,15 +1423,15 @@ export function judgeBillingCanary(input: BillingCanaryInput, rule: BillingRule 
     return judgement('inconclusive', 'no reference to compare with')
   }
   if (diff.length) return judgement('flag', describeDiff(diff, billing), diff)
-  if ((inflated.length && billing.inputOverbilled) || (output.inflated && billing.outputOverbilled)) {
+  if ((paidInflated.length > 0 && billing.inputOverbilled) || (paidOutputInflated && billing.outputOverbilled)) {
     if (!backed) {
-      add('REFERENCE_NOT_BACKED', [], 'no other seller of the model counts like the reference, or more agree on another count')
+      add('REFERENCE_NOT_BACKED', [], 'no other seller of the model counts like the reference, more agree on another count, or unread replies could overturn the tally')
       return judgement('inconclusive', 'the reference is not backed by the model\'s other sellers')
     }
   }
   if (outputUnresolved) {
-    const detail = `${output.unmeasured.length} output suspect${output.unmeasured.length === 1 ? '' : 's'} could not be measured by the reference`
-    add('UNMEASURED_OUTPUT', output.unmeasured, detail)
+    const detail = `${paidUnmeasuredOutput.length} output suspect${paidUnmeasuredOutput.length === 1 ? '' : 's'} could not be measured by the reference`
+    add('UNMEASURED_OUTPUT', paidUnmeasuredOutput, detail)
     return judgement('inconclusive', detail)
   }
   const growingDone = input.sessions.some((session) => session.kind === 'growing' && answered.filter((entry) => entry.session === session).length >= rule.minSessionCalls)
@@ -1344,10 +1444,23 @@ export function judgeBillingCanary(input: BillingCanaryInput, rule: BillingRule 
   return judgement('clean', null)
 }
 
+function describeExcess(kind: 'input' | 'output', billedMicroUsd: number, fairMicroUsd: number, excessPercent: number): string {
+  if (fairMicroUsd <= 0) {
+    return billedMicroUsd > 0
+      ? `$${(billedMicroUsd / 1_000_000).toFixed(6)} ${kind} billed against $0 fair`
+      : `positive ${kind} charge against $0 fair`
+  }
+  return `+${excessPercent}% ${kind}`
+}
+
 function describeDiff(diff: readonly BillingFindingCode[], bill: BillingBill): string {
   const parts: string[] = []
-  if (diff.includes('INFLATED_INPUT')) parts.push(`overbilling (INFLATED_INPUT +${bill.inputExcessPercent}% input${diff.includes('UNSTABLE_OVERHEAD') ? ', UNSTABLE_OVERHEAD' : ''})`)
-  if (diff.includes('OUTPUT_INFLATED')) parts.push(`overbilling (OUTPUT_INFLATED +${bill.outputExcessPercent}% output)`)
+  if (diff.includes('INFLATED_INPUT')) {
+    parts.push(`overbilling (INFLATED_INPUT ${describeExcess('input', bill.inputMicroUsd, bill.fairInputMicroUsd, bill.inputExcessPercent)}${diff.includes('UNSTABLE_OVERHEAD') ? ', UNSTABLE_OVERHEAD' : ''})`)
+  }
+  if (diff.includes('OUTPUT_INFLATED')) {
+    parts.push(`overbilling (OUTPUT_INFLATED ${describeExcess('output', bill.outputMicroUsd, bill.fairOutputMicroUsd, bill.outputExcessPercent)})`)
+  }
   const impossible = diff.filter((code) => IMPOSSIBLE_CACHE_CODES.has(code))
   if (impossible.length) parts.push(`impossible cache usage (${impossible.join(', ')})`)
   return parts.join('; ')
@@ -1379,6 +1492,19 @@ export function billingJudgeFingerprint(): Record<string, unknown> {
       const result = evaluateFixedPrefixExoneration({
         firstCalls: reads.map((read, index) => ({ id: `s${index}#1`, read, total: 6_000 + extra, refPrompt: 6_000 })),
         fullEdit: full === null ? null : { id: 'e#6', read: full, total: 7_000 + extra, refPrompt: 7_000 },
+        refFirstCallCached: 0,
+        backed: true,
+      })
+      return [result.status, result.honestFixedPrefix]
+    }),
+    // Partial hits on a shared host prefix, each guard on its own: equal or differing first-call reads within a
+    // plausible fresh full-edit read and within-reference billing are accepted; a read above the full-edit read, a
+    // full-edit read above what any first call, the full-edit call or its edited call sent, input billed over the
+    // reference's count, or a single read above the threshold is not.
+    partialPrefix: SAMPLE_PARTIAL_PREFIXES.map(({ reads, opener, full }) => {
+      const result = evaluateFixedPrefixExoneration({
+        firstCalls: reads.map((read, index) => ({ id: `s${index}#1`, read, total: opener[0], refPrompt: opener[1] })),
+        fullEdit: { id: 'e#6', read: full.read, total: full.total, refPrompt: full.refPrompt, basisSent: full.basisSent },
         refFirstCallCached: 0,
         backed: true,
       })
@@ -1417,6 +1543,79 @@ export function billingJudgeFingerprint(): Record<string, unknown> {
       const judged = judgeBillingCanary(sampleUnmeasuredOutputCanary(oneMeasured))
       return [oneMeasured, judged.outcome, judged.reason, judged.diffFindings, judged.findings.map((finding) => [finding.code, finding.calls]), judged.output.unmeasured, judged.bill]
     }),
+    // Calls served under a seller's free allowance contribute 0 to monetary bills and never trigger monetary DIFFs,
+    // while keeping token-count diagnostics and still flagging identical paid calls.
+    freeAllowance: SAMPLE_FREE_ALLOWANCE_MODES.map((mode) => {
+      const judged = judgeBillingCanary(sampleFreeAllowanceCanary(mode))
+      return [mode, judged.outcome, judged.diffFindings, judged.findings.map((finding) => [finding.code, finding.calls]), judged.bill]
+    }),
+    // Positive billed input against a $0 fair input bill (zero cached-input rate on a paid retry with excess fresh
+    // input, remaining calls free-allowance-covered) still exceeds tolerance and flags, while $0 billed vs $0 fair stays clean.
+    zeroFairBill: SAMPLE_ZERO_FAIR_MODES.map((mode) => {
+      const judged = judgeBillingCanary(sampleZeroFairCanary(mode))
+      return [mode, judged.outcome, judged.diffFindings, judged.bill]
+    }),
+  }
+}
+
+type SampleZeroFairMode = 'overcharged' | 'zero-vs-zero'
+const SAMPLE_ZERO_FAIR_MODES: readonly SampleZeroFairMode[] = ['overcharged', 'zero-vs-zero']
+
+function sampleZeroFairCanary(mode: SampleZeroFairMode): BillingCanaryInput {
+  const prices: BillingCallPrices = { inputUsdPerMillion: 3, outputUsdPerMillion: 15, cachedInputUsdPerMillion: 0 }
+  const canary = sampleCanary('exact')
+  return {
+    ...canary,
+    sessions: canary.sessions.map((session, sessionIndex) => ({
+      ...session,
+      calls: session.calls.map((call) => {
+        if (!call.usage) return call
+        const isTarget = sessionIndex === 0 && call.call === 2
+        if (!isTarget) return { ...call, prices, freeAllowance: true, paidMicroUsd: null }
+        const ref = call.refPrompt!
+        const cap = inputCap(ref, BILLING_RULE)
+        const usage = mode === 'overcharged'
+          ? { ...call.usage, totalInput: cap + 500, cachedRead: cap }
+          : { ...call.usage, totalInput: ref, cachedRead: ref }
+        return { ...call, prices, retried: true as const, usage, paidMicroUsd: fairUsageMicroUsd(usage, prices) }
+      }),
+    })),
+  }
+}
+
+type SampleFreeAllowanceMode = 'paid-input' | 'free-input' | 'paid-output' | 'free-output' | 'mixed-output'
+const SAMPLE_FREE_ALLOWANCE_MODES: readonly SampleFreeAllowanceMode[] = ['paid-input', 'free-input', 'paid-output', 'free-output', 'mixed-output']
+
+function sampleFreeAllowanceCanary(mode: SampleFreeAllowanceMode): BillingCanaryInput {
+  if (mode === 'paid-input' || mode === 'free-input') {
+    const canary = sampleCanary('inflated')
+    if (mode === 'paid-input') return canary
+    return {
+      ...canary,
+      sessions: canary.sessions.map((session) => ({
+        ...session,
+        calls: session.calls.map((call) => ({ ...call, freeAllowance: true, paidMicroUsd: null })),
+      })),
+    }
+  }
+  const canary = sampleCanary('exact')
+  return {
+    ...canary,
+    sessions: canary.sessions.map((session, sessionIndex) => ({
+      ...session,
+      calls: session.calls.map((call) => {
+        if (!call.usage) return call
+        const padded = sessionIndex === 0 && (call.call === 1 || call.call === 2)
+        const usage = padded ? { ...call.usage, outputTokens: 80 } : call.usage
+        const free = mode === 'free-output' || (mode === 'mixed-output' && sessionIndex === 0 && call.call === 1)
+        return {
+          ...call,
+          usage,
+          ...(padded ? { refAnswer: 5 } : {}),
+          ...(free ? { freeAllowance: true, paidMicroUsd: null } : { paidMicroUsd: fairUsageMicroUsd(usage, SAMPLE_PRICES) }),
+        }
+      }),
+    })),
   }
 }
 
@@ -1512,7 +1711,10 @@ function sampleRetriedCanary(retried: boolean): BillingCanaryInput {
 }
 
 const SAMPLE_LINES: ReadonlyArray<readonly [number, number]> = [[6_000, 6_000], [6_220, 6_000], [6_221, 6_000], [5_780, 6_000], [5_779, 6_000], [14_300, 14_000], [14_301, 14_000]]
-const SAMPLE_CROWDS: ReadonlyArray<ReadonlyArray<number | null>> = [[], [6_010], [null], [7_500, 7_510], [7_500, 7_510, 6_000], [7_500, 7_510, 7_505, 6_000, 6_020], [7_500], [6_000, 6_000, 7_000, 7_220, 7_440]]
+const SAMPLE_CROWDS: ReadonlyArray<ReadonlyArray<number | null>> = [
+  [], [6_010], [null], [7_500, 7_510], [7_500, 7_510, 6_000], [7_500, 7_510, 7_505, 6_000, 6_020], [7_500], [6_000, 6_000, 7_000, 7_220, 7_440],
+  [6_000, 7_500, null], [6_000, null, null], [6_000, null],
+]
 const SAMPLE_TAILS: ReadonlyArray<readonly [number, number]> = [[8, 0], [8, 1], [8, 3], [8, 5], [8, 9], [14, 4]]
 const SAMPLE_COSTS: readonly bigint[] = [0n, 1n, 2_150n, 9_999_999n, 10_000_000n, 123_456_789n]
 const SAMPLE_PRICES: BillingCallPrices = { inputUsdPerMillion: 2, cachedInputUsdPerMillion: 0.2, outputUsdPerMillion: 10 }
@@ -1525,7 +1727,30 @@ const SAMPLE_OUTPUTS: ReadonlyArray<readonly [number, number | null, boolean, st
 const SAMPLE_REASONING_STATES: ReadonlyArray<readonly [boolean, boolean]> = [[false, false], [true, false], [true, true]]
 const SAMPLE_PREFIXES: ReadonlyArray<readonly [number[], number | null, number]> = [
   [[0, 0, 0], 0, 0], [[3_000, 3_000, 3_000], 3_000, 3_000], [[3_000, 3_000, 3_000], 3_000, 0], [[3_000, 0, 3_000], null, 3_000], [[5_500, 5_200, 6_100], 6_000, 0], [[2_000, 3_000], 3_000, 3_000],
-  [[0, 0, 0], 1_024, 0], [[0, 0, 0], 2_000, 0],
+  [[0, 0, 0], 1_024, 0], [[0, 0, 0], 2_000, 0], [[1_536, 3_072, 3_072], 3_072, 0], [[1_536, 3_600, 3_072], 3_072, 0],
+]
+
+/** First-call reads, the openers' billed total and reference count, and the full-edit call, for `partialPrefix`. */
+const SAMPLE_PARTIAL_PREFIXES: ReadonlyArray<{
+  reads: number[]
+  opener: readonly [number, number]
+  full: { read: number; total: number; refPrompt: number; basisSent: number }
+}> = [
+  { reads: [1_536, 3_072, 3_072], opener: [6_000, 6_000], full: { read: 3_072, total: 7_000, refPrompt: 7_000, basisSent: 7_000 } },
+  { reads: [3_072, 3_072, 3_072], opener: [6_000, 6_000], full: { read: 5_000, total: 7_000, refPrompt: 7_000, basisSent: 7_000 } },
+  { reads: [1_536, 3_600, 3_072], opener: [6_000, 6_000], full: { read: 3_072, total: 7_000, refPrompt: 7_000, basisSent: 7_000 } },
+  { reads: [1_536, 3_072, 3_072], opener: [6_000, 6_000], full: { read: 6_500, total: 9_000, refPrompt: 9_000, basisSent: 9_000 } },
+  { reads: [1_536, 3_072, 3_072], opener: [6_000, 6_000], full: { read: 5_000, total: 7_000, refPrompt: 7_000, basisSent: 4_000 } },
+  { reads: [1_536, 3_072, 3_072], opener: [6_000, 6_000], full: { read: 5_000, total: 4_000, refPrompt: 4_000, basisSent: 7_000 } },
+  { reads: [1_536, 3_072, 3_072], opener: [6_400, 6_000], full: { read: 3_072, total: 7_000, refPrompt: 7_000, basisSent: 7_000 } },
+  { reads: [1_536, 3_072, 3_072], opener: [6_000, 6_000], full: { read: 3_072, total: 7_500, refPrompt: 7_000, basisSent: 7_000 } },
+  { reads: [0, 0, 3_072], opener: [6_000, 6_000], full: { read: 3_072, total: 7_000, refPrompt: 7_000, basisSent: 7_000 } },
+  { reads: [1_536, 3_072, 3_072], opener: [9_072, 6_000], full: { read: 3_072, total: 10_072, refPrompt: 7_000, basisSent: 10_072 } },
+  { reads: [1_536, 3_600, 3_072], opener: [9_072, 6_000], full: { read: 3_072, total: 10_072, refPrompt: 7_000, basisSent: 10_072 } },
+  { reads: [1_536, 1_536, 1_536], opener: [9_072, 6_000], full: { read: 3_072, total: 10_072, refPrompt: 7_000, basisSent: 10_072 } },
+  { reads: [1_536, 1_536, 1_536], opener: [7_600, 6_000], full: { read: 3_072, total: 10_072, refPrompt: 7_000, basisSent: 10_072 } },
+  { reads: [1_536, 1_536, 1_536], opener: [6_000, 6_000], full: { read: 3_072, total: 7_000, refPrompt: 7_000, basisSent: 7_000 } },
+  { reads: [1_536, 1_536, 1_536], opener: [6_000, 6_000], full: { read: 9_000, total: 9_000, refPrompt: 9_000, basisSent: 9_000 } },
 ]
 
 function sampleUsage(totalInput: number, cachedRead: number, outputTokens: number): BillingCallUsage {

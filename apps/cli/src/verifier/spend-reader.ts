@@ -3,7 +3,6 @@ import { join } from 'node:path'
 import Database from 'better-sqlite3'
 import { SPEND_ATTRIBUTION_DB_FILE } from '../proxy/spend-attribution.js'
 import { waitUnlessStopped } from './methods/shared/signed-seller-request.js'
-import { sleep } from './utils.js'
 
 /** How long `waitForSpend` waits for a request's spend by default: the buyer signs it right after the answer. */
 export const DEFAULT_SPEND_WAIT_TIMEOUT_MS = 10_000
@@ -45,16 +44,14 @@ export interface SpendRow {
 export type SpendRangeRow = SpendRow & { seq: number; requestId: string; sellerPeerId: string }
 
 /**
- * Where the reader looks a request's spend events up: by request ID and seller. A lookup with both range reads
- * (`seqBounds`, `spendRowsInRange`) lets every wait of a reader share one bounded poll of the feed
- * (`createRequestSpendReader`); one with `spendRows` only is polled per request.
+ * Where the reader looks spend events up: in bounded ranges of the feed by request ID, so every wait of a reader
+ * shares one poll of the feed (`createRequestSpendReader`).
  */
 export interface SpendLookup {
-  spendRows(requestId: string, sellerPeerId: string): SpendRow[]
   /** The lowest and highest `seq` of the feed; 0 and 0 when it is empty. */
-  seqBounds?: () => { minSeq: number; maxSeq: number }
+  seqBounds(): { minSeq: number; maxSeq: number }
   /** The rows with `afterSeq < seq <= upToSeq` of any of `requestIds`, in `seq` order, whatever their seller. */
-  spendRowsInRange?: (afterSeq: number, upToSeq: number, requestIds: readonly string[]) => SpendRangeRow[]
+  spendRowsInRange(afterSeq: number, upToSeq: number, requestIds: readonly string[]): SpendRangeRow[]
   close?: () => void
 }
 
@@ -106,10 +103,6 @@ export function openSpendLookup(path: string): SpendLookup | null {
     }
     // A feed from before routing purchases has no purpose column: all its spend was inference.
     const purpose = columns.has('purpose') ? 'purpose' : 'NULL'
-    const select = db.prepare(`
-      SELECT amount_usdc AS amountUsdc, input_tokens AS inputTokens, output_tokens AS outputTokens, ${purpose} AS purpose
-      FROM spend_events WHERE request_id = ? AND seller_peer_id = ? ORDER BY seq
-    `)
     // Two single-aggregate subqueries so SQLite answers each with a primary-key lookup instead of scanning an index.
     const bounds = db.prepare(SPEND_SEQ_BOUNDS_SQL)
     // One statement per count of request IDs: a range of the integer primary key, so a read costs at most its range.
@@ -127,10 +120,6 @@ export function openSpendLookup(path: string): SpendLookup | null {
       return statement
     }
     return {
-      spendRows(requestId, sellerPeerId) {
-        if (!db.open) return []
-        return select.all(requestId, sellerPeerId) as SpendRow[]
-      },
       seqBounds() {
         if (!db.open) return { minSeq: 0, maxSeq: 0 }
         return bounds.get() as { minSeq: number; maxSeq: number }
@@ -159,7 +148,7 @@ export function openSpendLookup(path: string): SpendLookup | null {
  * tokens above zero; null when there is none. A row whose amount or counts are not whole non-negative numbers makes
  * the spend unreadable (null): it is never guessed.
  */
-export function inferenceSpendOf(rows: readonly SpendRow[]): bigint | null {
+export function inferenceSpendOf(rows: Iterable<SpendRow>): bigint | null {
   let total = 0n
   let found = false
   for (const row of rows) {
@@ -175,58 +164,15 @@ export function inferenceSpendOf(rows: readonly SpendRow[]): bigint | null {
   return found ? total : null
 }
 
-/**
- * A reader over `lookup`. With range reads (`seqBounds` and `spendRowsInRange`), every wait shares one poll of the feed
- * (`sharedSpendReader`); otherwise each wait polls its own request.
- */
+/** A reader over `lookup`: every wait shares one poll of the feed (`sharedSpendReader`). */
 export function createRequestSpendReader(
   lookup: SpendLookup,
   defaultTimeoutMs = DEFAULT_SPEND_WAIT_TIMEOUT_MS,
-  sleepFn: (delayMs: number) => Promise<void> = sleep,
+  sleepFn?: (delayMs: number) => Promise<void>,
 ): RequestSpendReader {
   // The default wait ends as soon as the caller's signal fires: a reader given up on returns at once.
-  const pause = (ms: number, signal: AbortSignal | undefined): Promise<void> => (sleepFn === sleep ? waitUnlessStopped(ms, signal) : sleepFn(ms))
-  if (lookup.seqBounds && lookup.spendRowsInRange) {
-    return sharedSpendReader({ ...lookup, seqBounds: lookup.seqBounds, spendRowsInRange: lookup.spendRowsInRange }, defaultTimeoutMs, pause)
-  }
-  return {
-    async waitForSpend(input) {
-      const timeoutMs = input.timeoutMs ?? defaultTimeoutMs
-      const deadline = Date.now() + timeoutMs
-      const lower = input.sellerPeerId.toLowerCase()
-      // The first round always reads, so a timeout of 0 still reads once; every query after it needs time left.
-      let first = true
-      const mayQuery = (): boolean => !input.signal?.aborted && (first || deadline - Date.now() > 0)
-      for (;;) {
-        if (!mayQuery()) return null
-        let rows: SpendRow[] | null = null
-        try {
-          rows = lookup.spendRows(input.requestId, lower)
-          if (rows.length === 0 && input.sellerPeerId !== lower) {
-            if (!mayQuery()) return null
-            rows = lookup.spendRows(input.requestId, input.sellerPeerId)
-          }
-        } catch (error) {
-          // A feed the buyer is writing is busy for a moment: read again within the time. Any other failure is no spend.
-          if (!isBusyError(error)) return null
-          rows = null
-        }
-        first = false
-        const spend = rows === null ? null : inferenceSpendOf(rows)
-        if (spend !== null) return spend
-        const remaining = deadline - Date.now()
-        if (remaining <= 0 || input.signal?.aborted) return null
-        await pause(Math.min(SPEND_POLL_INTERVAL_MS, remaining), input.signal)
-      }
-    },
-    close() {
-      try {
-        lookup.close?.()
-      } catch {
-        // Closing a reader never fails an audit.
-      }
-    },
-  }
+  const pause = sleepFn ? (ms: number) => sleepFn(ms) : waitUnlessStopped
+  return sharedSpendReader(lookup, defaultTimeoutMs, pause)
 }
 
 /** One wait of a shared reader: its request, the rows found for it by `seq`, and how it ends. */
@@ -259,7 +205,7 @@ interface SpendBacklog {
  * timers and request completions run while a populated feed is read.
  */
 function sharedSpendReader(
-  lookup: SpendLookup & Required<Pick<SpendLookup, 'seqBounds' | 'spendRowsInRange'>>,
+  lookup: SpendLookup,
   defaultTimeoutMs: number,
   pause: (ms: number, signal: AbortSignal | undefined) => Promise<void>,
 ): RequestSpendReader {
@@ -297,7 +243,7 @@ function sharedSpendReader(
       const seller = typeof row.sellerPeerId === 'string' ? row.sellerPeerId.toLowerCase() : ''
       for (const waiter of byRequestId.get(row.requestId) ?? []) {
         if (waiter.seller === seller) {
-          waiter.rows.set(row.seq, { amountUsdc: row.amountUsdc, inputTokens: row.inputTokens, outputTokens: row.outputTokens, purpose: row.purpose })
+          waiter.rows.set(row.seq, row)
         }
       }
     }
@@ -310,7 +256,7 @@ function sharedSpendReader(
   const resolveReady = (): void => {
     for (const waiter of [...waiters]) {
       if (!isReady(waiter)) continue
-      const spend = inferenceSpendOf([...waiter.rows.values()])
+      const spend = inferenceSpendOf(waiter.rows.values())
       if (spend !== null || waiter.expired) settle(waiter, spend)
     }
   }
@@ -411,7 +357,7 @@ function sharedSpendReader(
         if (timeoutMs > 0) {
           timer = setTimeout(() => {
             waiter.expired = true
-            settle(waiter, isReady(waiter) ? inferenceSpendOf([...waiter.rows.values()]) : null)
+            settle(waiter, isReady(waiter) ? inferenceSpendOf(waiter.rows.values()) : null)
           }, timeoutMs)
         }
         wake.abort()

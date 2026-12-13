@@ -28,10 +28,14 @@ import {
 } from '@antseed/fingerprints'
 import {
   CONNECTION_CAPABILITY_RESPONSE_AUTH_V1,
+  advertisedPeerDefaultPricing,
   decodeHttpRequest,
   decodeHttpResponse,
+  isRequestFreeByPrice,
+  resolveAdvertisedSessionPricing,
   trustScore,
   type PeerInfo,
+  type SerializedHttpRequest,
   type StoredResponseAuth,
   type TokenPricingUsdPerMillion,
 } from '@antseed/node'
@@ -46,9 +50,12 @@ import { AuditNotStarted, type MethodScreen, type SellerAudit, type SellerAuditS
 import { asSuppression, needsSellerDiscovery, referenceDiscoveryStrategy, requestApiOf, requestCarries, resolveThinking, type ThinkingSetting } from './audit-thinking.js'
 import { settleAuditVerdict } from './close-call.js'
 import { parsePersistedPeers } from '../proxy/buyer-proxy.js'
+import { detectRequestServiceApiProtocol } from '@antseed/api-adapter'
 import { findAdvertisedServiceProtocols, resolvePeerRoutePlan } from '../proxy/routing.js'
-import type { ServiceApiProtocol } from '../proxy/service-api-adapter.js'
-import { BILLING_NATIVE_PROTOCOLS, chooseBillingVariant, type BillingProbeVariant } from './methods/billing/billing-prompts.js'
+import { BILLING_NATIVE_PROTOCOLS, billingPathOf, chooseBillingVariant } from './methods/billing/billing-prompts.js'
+import { keepsCarriedBillingRecord, nativeBillingWork } from './methods/billing/method.js'
+export { nativeBillingWork }
+import { createIdleBudgetTracker, type IdleBudgetTracker } from './methods/shared/seller-clock.js'
 import { auditPriceRejection, type AuditPriceCap } from './audit-price.js'
 import { kbfAuditBatches } from './kbf-batching.js'
 import {
@@ -139,12 +146,9 @@ function exportedResponseAuthRecord(record: StoredResponseAuth): Omit<StoredResp
  */
 class LazyAuditDeadline {
   readonly controller = new AbortController()
-  private idleTimer: ReturnType<typeof setTimeout> | null = null
+  private readonly idle: IdleBudgetTracker
   private maxTimer: ReturnType<typeof setTimeout> | null = null
   private cause: 'idle' | 'max' | null = null
-  private inFlight = 0
-  private idleLeftMs: number
-  private idleRunningSince = 0
   /** The total time left as of `maxRunningSince`, or as of now while the total clock is stopped. */
   private maxLeftMs: number
   private maxRunningSince: number | null = null
@@ -153,7 +157,7 @@ class LazyAuditDeadline {
   private closed = false
 
   constructor(readonly idleMs: number, readonly maxMs: number) {
-    this.idleLeftMs = idleMs
+    this.idle = createIdleBudgetTracker(idleMs, () => this.abort('idle'))
     this.maxLeftMs = maxMs
   }
 
@@ -161,8 +165,7 @@ class LazyAuditDeadline {
   start(): AbortSignal {
     if (this.closed || this.controller.signal.aborted) return this.controller.signal
     this.maxStarted = true
-    this.inFlight += 1
-    if (this.inFlight === 1) this.runIdle(this.idleLeftMs)
+    this.idle.start()
     this.syncMaxTimer()
     return this.controller.signal
   }
@@ -172,15 +175,8 @@ class LazyAuditDeadline {
    * once no request is out the idle clock pauses until the next one goes out.
    */
   finish(answered: boolean): void {
-    if (this.inFlight === 0 || this.controller.signal.aborted) return
-    this.inFlight -= 1
-    if (answered) this.idleLeftMs = this.idleMs
-    else this.idleLeftMs = Math.max(0, this.idleLeftMs - (Date.now() - this.idleRunningSince))
-    if (this.inFlight > 0) this.runIdle(this.idleLeftMs)
-    else if (this.idleTimer) {
-      clearTimeout(this.idleTimer)
-      this.idleTimer = null
-    }
+    if (this.idle.inFlight === 0 || this.controller.signal.aborted) return
+    this.idle.finish(answered)
     this.syncMaxTimer()
   }
 
@@ -201,8 +197,8 @@ class LazyAuditDeadline {
    * `reserveMs` of the audit's total time is left, so that the questions keep it.
    */
   spare(reserveMs: number): AbortSignal {
-    const left = this.maxRunningSince === null ? this.maxLeftMs : this.maxLeftMs - (Date.now() - this.maxRunningSince)
-    return AbortSignal.any([this.controller.signal, AbortSignal.timeout(Math.max(0, left - reserveMs))])
+    const left = this.maxRunningSince === null ? this.maxLeftMs : this.maxLeftMs - Math.max(0, performance.now() - this.maxRunningSince)
+    return AbortSignal.any([this.controller.signal, AbortSignal.timeout(Math.floor(Math.max(0, left - reserveMs)))])
   }
 
   /** Why the audit stopped, for its outcome reason. */
@@ -215,9 +211,8 @@ class LazyAuditDeadline {
   /** Ends the clock for good: no timer is armed after it. */
   close(): void {
     this.closed = true
-    if (this.idleTimer) clearTimeout(this.idleTimer)
+    this.idle.close()
     if (this.maxTimer) clearTimeout(this.maxTimer)
-    this.idleTimer = null
     this.maxTimer = null
   }
 
@@ -227,29 +222,22 @@ class LazyAuditDeadline {
    */
   private syncMaxTimer(): void {
     if (this.closed) return
-    const run = this.maxStarted && !this.controller.signal.aborted && (this.inFlight > 0 || this.maxPauses === 0)
+    const run = this.maxStarted && !this.controller.signal.aborted && (this.idle.inFlight > 0 || this.maxPauses === 0)
     if (run && !this.maxTimer) {
       if (this.maxLeftMs <= 0) {
         this.abort('max')
         return
       }
-      this.maxRunningSince = Date.now()
+      this.maxRunningSince = performance.now()
       this.maxTimer = setTimeout(() => this.abort('max'), this.maxLeftMs)
     } else if (!run && this.maxTimer) {
       clearTimeout(this.maxTimer)
       this.maxTimer = null
       if (this.maxRunningSince !== null) {
-        this.maxLeftMs = Math.max(0, this.maxLeftMs - (Date.now() - this.maxRunningSince))
+        this.maxLeftMs = Math.max(0, this.maxLeftMs - Math.max(0, performance.now() - this.maxRunningSince))
         this.maxRunningSince = null
       }
     }
-  }
-
-  private runIdle(ms: number): void {
-    if (this.closed) return
-    if (this.idleTimer) clearTimeout(this.idleTimer)
-    this.idleRunningSince = Date.now()
-    this.idleTimer = setTimeout(() => this.abort('idle'), ms)
   }
 
   private abort(cause: 'idle' | 'max'): void {
@@ -274,6 +262,8 @@ export interface BuyerProxySnapshot {
   peers: PeerInfo[]
   /** The limits the running buyer enforces; null when it did not record them (an older build). */
   settings?: RunningBuyerSettings | null
+  /** Whether the running buyer's `/_antseed/status` endpoint reports native-only routing support. */
+  nativeProtocolOnly?: boolean
 }
 
 /**
@@ -523,6 +513,13 @@ export interface ModelVerificationSkip {
   confirmingReportedAt?: number
 }
 
+/**
+ * What an attempt on a target sends: `full` the questions and every test (the billing check's native probes among
+ * them), `extension` only the extra questions of a pending close call, or `no-billing` a repair whose billing record
+ * is already retained and kept, neither of which sends any native billing probe.
+ */
+export type VerificationTargetWork = 'full' | 'extension' | 'no-billing'
+
 export interface VerificationTargetPolicy {
   minReputation: number
   /**
@@ -541,9 +538,54 @@ export interface VerificationTargetPolicy {
    * (`methods/excessive-price/`) is about exactly the sellers the cap leaves out.
    */
   observeOffer?: (peer: PeerInfo, service: string, offer: TokenPricingUsdPerMillion) => void
+  /**
+   * Whether the running buyer supports `x-antseed-native-protocol-only`. When explicitly provided (every `run.ts`
+   * caller passes a boolean derived from the run's once-per-run capability probe), the native billing price gate
+   * runs only when `nativeBillingWork(billingEnabled, buyerSupportsNativeOnly)` is true; when omitted in direct
+   * unit-level policy calls, `billingEnabled !== false` governs. The Chat price gate is always unconditional.
+   */
+  buyerSupportsNativeOnly?: boolean
+  /**
+   * What the attempt sends; `full` when left unset. A question-only `extension` or a `no-billing` repair that already
+   * retains a kept billing record sends no billing probe, so its native offer is not read either, while the offer its
+   * questions are asked on is held to the cap as always.
+   */
+  work?: VerificationTargetWork
 }
 
-export async function loadBuyerProxySnapshot(dataDir: string): Promise<BuyerProxySnapshot> {
+/**
+ * Probes the running buyer's `/_antseed/status` endpoint to verify it honours
+ * `x-antseed-native-protocol-only` on pinned billing requests. Returns false when
+ * the capability flag is absent, false, or the status endpoint cannot be read.
+ */
+export async function buyerSupportsNativeProtocolOnly(
+  baseUrl: string,
+  options: { fetchFn?: typeof fetch; timeoutMs?: number } = {},
+): Promise<boolean> {
+  const fetchFn = options.fetchFn ?? fetch
+  const timeoutMs = options.timeoutMs ?? 2_000
+  try {
+    const response = await fetchFn(`${baseUrl.replace(/\/+$/, '')}/_antseed/status`, {
+      method: 'GET',
+      signal: AbortSignal.timeout(timeoutMs),
+    })
+    if (!response.ok) return false
+    const body = await response.json() as { nativeProtocolOnly?: unknown } | null
+    return body?.nativeProtocolOnly === true
+  } catch {
+    return false
+  }
+}
+
+export async function loadBuyerProxySnapshot(
+  dataDir: string,
+  options?: {
+    fetchFn?: typeof fetch
+    statusTimeoutMs?: number
+    probeNativeProtocolOnly?: boolean
+    reuseCapabilityFrom?: Pick<BuyerProxySnapshot, 'pid' | 'baseUrl' | 'nativeProtocolOnly'>
+  },
+): Promise<BuyerProxySnapshot> {
   const statePath = join(dataDir, 'buyer.state.json')
   let parsed: {
     state?: unknown
@@ -569,27 +611,54 @@ export async function loadBuyerProxySnapshot(dataDir: string): Promise<BuyerProx
   }
   const peers = parsePersistedPeers(parsed)
   if (peers.length === 0) throw new Error('buyer proxy has no live discovered peers')
+  const pid = Number(parsed.pid)
+  const baseUrl = `http://127.0.0.1:${String(parsed.port)}`
+  const reused = options?.reuseCapabilityFrom
+  const canReuseCapability = reused !== undefined
+    && reused.nativeProtocolOnly !== undefined
+    && reused.pid === pid
+    && reused.baseUrl === baseUrl
+  const nativeProtocolOnly = options?.probeNativeProtocolOnly === false
+    ? undefined
+    : canReuseCapability
+      ? reused.nativeProtocolOnly
+      : await buyerSupportsNativeProtocolOnly(baseUrl, {
+        ...(options?.fetchFn ? { fetchFn: options.fetchFn } : {}),
+        ...(options?.statusTimeoutMs !== undefined ? { timeoutMs: options.statusTimeoutMs } : {}),
+      })
   return {
-    baseUrl: `http://127.0.0.1:${String(parsed.port)}`,
+    baseUrl,
     statePath,
-    pid: Number(parsed.pid),
+    pid,
     peers,
     settings: parseRunningBuyerSettings(parsed.settings),
+    ...(nativeProtocolOnly !== undefined ? { nativeProtocolOnly } : {}),
   }
 }
 
-export function classifyVerificationTarget(
-  peer: PeerInfo,
-  normalizedModel: string,
-  policy: VerificationTargetPolicy,
-): { eligible: true; service: string }
+type TargetEligibility =
+  | { eligible: true; service: string }
   | { eligible: false; code: 'model_not_advertised'; service: null; reason: string }
   | {
     eligible: false
     code: 'missing_response_auth' | 'reputation_below_minimum' | 'price_above_reference' | 'policy_rejected'
     service: string
     reason: string
-  } {
+  }
+
+type SharedEligibility =
+  | { eligible: true; service: string; matchedService: string }
+  | Extract<TargetEligibility, { eligible: false }>
+
+/**
+ * Shared target eligibility independent of route pricing: model advertisement,
+ * ResponseAuth capability, and buyer trust/reputation floor.
+ */
+function checkSharedTargetEligibility(
+  peer: PeerInfo,
+  normalizedModel: string,
+  policy: VerificationTargetPolicy,
+): SharedEligibility {
   const match = findAdvertisedService(peer, normalizedModel)
   if (!match) {
     return { eligible: false, code: 'model_not_advertised', service: null, reason: 'model not advertised' }
@@ -614,54 +683,120 @@ export function classifyVerificationTarget(
     }
   }
 
-  const advertised = resolveAdvertisedOffer(peer, match.service)
-  if (!advertised || advertised.kind === 'invalid') {
+  return { eligible: true, service, matchedService: match.service }
+}
+
+/**
+ * Shared validation of a resolved advertised offer against the audit price cap: rejects missing
+ * or invalid advertised prices with `policy_rejected` and over-cap prices with `price_above_reference`.
+ */
+function rejectAdvertisedPrice(
+  offer: ResolvedOffer,
+  service: string,
+  cap: AuditPriceCap,
+): Extract<TargetEligibility, { eligible: false }> | null {
+  if (!offer || offer.kind === 'invalid') {
     return {
       eligible: false,
       code: 'policy_rejected',
       service,
-      reason: advertised?.kind === 'invalid'
-        ? `the advertised price for ${service} is invalid (${advertised.problem}), so the buyer refuses it · not audited`
+      reason: offer?.kind === 'invalid'
+        ? `the advertised price for ${service} is invalid (${offer.problem}), so the buyer refuses it · not audited`
         : `could not read a valid advertised price for ${service}`,
     }
   }
-  const offer = advertised.offer
-  policy.observeOffer?.(peer, service, offer)
-
-  const priceRejection = auditPriceRejection(offer, policy.priceCap)
-  if (priceRejection) {
-    return { eligible: false, code: 'price_above_reference', service, reason: priceRejection }
-  }
-
-  // The billing check probes the seller in its own API, on the offer that route is dispatched to: the audit pays that
-  // offer's price, so it is held to the same cap, and an invalid one is refused as the buyer refuses it. With the
-  // billing check off that offer is never paid, so it is not read.
-  if (policy.billingEnabled !== false) {
-    const nativeAdvertised = resolveNativeBillingOffer(peer, match.service)
-    if (nativeAdvertised?.kind === 'invalid') {
-      return {
-        eligible: false,
-        code: 'policy_rejected',
-        service,
-        reason: `the advertised price of the native offer for ${service} is invalid (${nativeAdvertised.problem}), so the buyer refuses it · not audited`,
-      }
-    }
-    if (nativeAdvertised?.kind === 'valid') {
-      const nativeRejection = auditPriceRejection(nativeAdvertised.offer, policy.priceCap)
-      if (nativeRejection) {
-        return { eligible: false, code: 'price_above_reference', service, reason: `native offer: ${nativeRejection}` }
-      }
-    }
-  }
-
-  return { eligible: true, service }
+  const priceRejection = auditPriceRejection(offer.offer, cap)
+  return priceRejection ? { eligible: false, code: 'price_above_reference', service, reason: priceRejection } : null
 }
 
-export function classifyVerificationTargetServices(
+/**
+ * Price gate for pinned native billing probes (the billing check and its witnesses):
+ * resolves the exact native offer the buyer proxy dispatches via `resolvePeerRoutePlan`
+ * with `nativeProtocolOnly: true` and holds it to the audit cap. When `witnessOnly` is
+ * true, a peer announcing protocols without a resolvable native route is refused; minimal
+ * protocol-less fixtures fall back to their advertised offer.
+ */
+function checkNativeBillingRoutePriceGate(
+  peer: PeerInfo,
+  service: string,
+  matchedService: string,
+  policy: VerificationTargetPolicy,
+  witnessOnly = false,
+): Extract<TargetEligibility, { eligible: false }> | null {
+  const protocols = preferredBillingProtocols(peer, service)
+  const { plan, offer: nativeAdvertised } = resolveNativeBillingOffer(peer, service, protocols)
+  if (nativeAdvertised?.kind === 'invalid') {
+    return {
+      eligible: false,
+      code: 'policy_rejected',
+      service,
+      reason: `the advertised price of the native offer for ${service} is invalid (${nativeAdvertised.problem}), so the buyer refuses it · not audited`,
+    }
+  }
+  if (nativeAdvertised?.kind === 'valid') {
+    const nativeRejection = auditPriceRejection(nativeAdvertised.offer, policy.priceCap)
+    if (nativeRejection) {
+      return { eligible: false, code: 'price_above_reference', service, reason: `native offer: ${nativeRejection}` }
+    }
+    return null
+  }
+  if (!witnessOnly) return null
+  if (plan?.serviceId || protocols.length > 0) {
+    return {
+      eligible: false,
+      code: 'policy_rejected',
+      service,
+      reason: `could not read a valid native offer price for ${service}`,
+    }
+  }
+  return rejectAdvertisedPrice(resolveAdvertisedOffer(peer, matchedService), service, policy.priceCap)
+}
+
+function classifyBillingWitness(
+  peer: PeerInfo,
+  normalizedModel: string,
+  policy: VerificationTargetPolicy,
+): TargetEligibility {
+  const shared = checkSharedTargetEligibility(peer, normalizedModel, policy)
+  if (!shared.eligible) return shared
+  const nativeRejection = checkNativeBillingRoutePriceGate(peer, shared.service, shared.matchedService, policy, true)
+  return nativeRejection ?? { eligible: true, service: shared.service }
+}
+
+export function classifyVerificationTarget(
+  peer: PeerInfo,
+  normalizedModel: string,
+  policy: VerificationTargetPolicy,
+): TargetEligibility {
+  const shared = checkSharedTargetEligibility(peer, normalizedModel, policy)
+  if (!shared.eligible) return shared
+
+  const chatOffer = resolvePlannedChatOffer(peer, shared.service, shared.matchedService)
+  // Every valid offer is seen before the cap can skip its seller: the excessive-price check is about exactly those sellers.
+  if (chatOffer?.kind === 'valid') policy.observeOffer?.(peer, shared.service, chatOffer.offer)
+  const chatRejection = rejectAdvertisedPrice(chatOffer, shared.service, policy.priceCap)
+  if (chatRejection) return chatRejection
+
+  // The billing check probes the seller in its own API, on the offer that route is dispatched to: the audit pays that
+  // offer's price, so it is held to the same cap, and an invalid one is refused as the buyer refuses it. When billing
+  // cannot run (toggle off or buyer without native-only routing support), on a question-only extension, or on a repair
+  // retaining a kept billing record, that offer is never paid, so it is not read.
+  const nativeBillingRuns = policy.buyerSupportsNativeOnly === undefined
+    ? policy.billingEnabled !== false
+    : nativeBillingWork(policy.billingEnabled, policy.buyerSupportsNativeOnly)
+  if (nativeBillingRuns && policy.work !== 'extension' && policy.work !== 'no-billing') {
+    const nativeRejection = checkNativeBillingRoutePriceGate(peer, shared.service, shared.matchedService, policy, false)
+    if (nativeRejection) return nativeRejection
+  }
+
+  return { eligible: true, service: shared.service }
+}
+
+function classifyPeerServices(
   peer: PeerInfo,
   services: readonly string[],
-  policy: VerificationTargetPolicy,
-): ReturnType<typeof classifyVerificationTarget> {
+  classify: (service: string) => TargetEligibility,
+): TargetEligibility {
   const names = services
     .map((service) => service.trim().toLowerCase())
     .filter((service, index, all) => service.length > 0 && all.indexOf(service) === index)
@@ -669,37 +804,152 @@ export function classifyVerificationTargetServices(
   // order of the names: only if the peer lists none of them is a canonical spelling matched.
   const advertised = advertisedServices(peer)
   const exact = names.filter((name) => advertised.has(name))
-  const candidates = (exact.length > 0 ? exact : names).map((service) => classifyVerificationTarget(peer, service, policy))
-  return candidates.find((candidate) => candidate.eligible)
-    ?? candidates.find((candidate) => !candidate.eligible && candidate.code !== 'model_not_advertised')
-    ?? { eligible: false, code: 'model_not_advertised', service: null, reason: 'model not advertised' }
+  let firstRejection: Extract<TargetEligibility, { eligible: false }> | null = null
+  for (const name of exact.length > 0 ? exact : names) {
+    const candidate = classify(name)
+    if (candidate.eligible) return candidate
+    if (firstRejection === null && candidate.code !== 'model_not_advertised') {
+      firstRejection = candidate
+    }
+  }
+  return firstRejection ?? { eligible: false, code: 'model_not_advertised', service: null, reason: 'model not advertised' }
+}
+
+export function classifyVerificationTargetServices(
+  peer: PeerInfo,
+  services: readonly string[],
+  policy: VerificationTargetPolicy,
+): TargetEligibility {
+  return classifyPeerServices(peer, services, (service) => classifyVerificationTarget(peer, service, policy))
 }
 
 /**
- * The model's sellers this run would audit, the crowd of the tests that ask a model's other sellers (the tokenizer
- * pre-check and the echo check, `MethodEnv.sellers`): every peer the buyer sees that it
- * would audit for the model under the model's own service names, whether or not this run audits it. So a retry,
- * a confirmation, a `--peer` run, and a run in which most sellers are finished, held or judged by another auditor
- * still have the model's other sellers to hold a wrong reference against. A peer the buyer would refuse (priced
- * above the reference, under the reputation floor, without ResponseAuth) is left out: a request to it could
- * only fail. One entry per peer, with the APIs it advertises for the service when it announces any.
+ * Whether `records` (already filtered through `resumeMaterialFor` for confirmation identity and
+ * freshness) retain a billing record that `verifyModelTarget` will keep without dispatching any
+ * new billing probes.
+ */
+export function retainsBillingRecord(records: StoredCheckRecords | undefined): boolean {
+  if (!records) return false
+  const kept = withoutOrphans(records)
+  return kept.billing != null && keepsCarriedBillingRecord(kept.billing)
+}
+
+/**
+ * Checks whether an exact-service target may continue without running new billing probes
+ * (a usable close-call extension or a repair retaining a kept billing record): classifies only
+ * `[service]` with `{ ...policy, work }` and returns the match only when it resolves to that
+ * exact service (ignoring unrelated canonical aliases).
+ */
+export function eligibleExtension(
+  peer: PeerInfo,
+  service: string | null | undefined,
+  policy: VerificationTargetPolicy,
+  work: Exclude<VerificationTargetWork, 'full'> = 'extension',
+): { eligible: true; service: string } | null {
+  if (!service) return null
+  const match = classifyVerificationTargetServices(peer, [service], { ...policy, work })
+  return match.eligible && match.service.toLowerCase() === service.toLowerCase() ? match : null
+}
+
+/**
+ * Classifies a scheduled target: an eligible exact-service close-call extension or retained-billing
+ * repair (neither of which dispatches native billing probes) takes precedence over a full audit.
+ * `fullServices` is evaluated only when no eligible no-billing target applies.
+ */
+export function classifyScheduledTarget(
+  peer: PeerInfo,
+  chatOnlyService: string | null | undefined,
+  fullServices: () => readonly string[],
+  policy: VerificationTargetPolicy,
+  chatOnlyWork: Exclude<VerificationTargetWork, 'full'> = 'extension',
+): TargetEligibility {
+  return eligibleExtension(peer, chatOnlyService, policy, chatOnlyWork)
+    ?? classifyVerificationTargetServices(peer, fullServices(), { ...policy, work: 'full' })
+}
+
+/**
+ * The model's sellers this run would ask on one route, the crowd of the tests that ask a model's other sellers: every
+ * peer the buyer sees that it would audit for the model under the model's own service names, whether or not this run
+ * audits it. So a retry, a confirmation, a `--peer` run, and a run in which most sellers are finished, held or judged by
+ * another auditor still have the model's other sellers to hold a wrong reference against. A peer the buyer would refuse
+ * on that route (priced above the reference, under the reputation floor, without ResponseAuth) is left out: a request
+ * to it could only fail. The `chat` crowd (`MethodEnv.sellers`: the tokenizer pre-check, input overhead and echo)
+ * gates on shared seller eligibility plus the planned Chat route price; the `billing` crowd (`MethodEnv.billingSellers`)
+ * gates on shared seller eligibility plus the planned native route price only (ignoring unrelated Chat offers). One
+ * entry per peer, with the APIs it advertises for the service when it announces any.
  */
 export function auditableSellers(
   peers: readonly PeerInfo[],
   services: readonly string[],
   policy: VerificationTargetPolicy,
+  route: 'chat' | 'billing' = 'chat',
 ): Array<TokenizerPrecheckSeller & { protocols?: string[] }> {
   const sellers = new Map<string, TokenizerPrecheckSeller & { protocols?: string[] }>()
+  const chatPolicy: VerificationTargetPolicy = { ...policy, billingEnabled: false }
   for (const peer of peers) {
     const key = peerComparisonKey(peer.peerId)
     if (sellers.has(key)) continue
-    const eligibility = classifyVerificationTargetServices(peer, services, policy)
+    const eligibility = route === 'billing'
+      ? classifyPeerServices(peer, services, (service) => classifyBillingWitness(peer, service, policy))
+      : classifyVerificationTargetServices(peer, services, chatPolicy)
     if (!eligibility.eligible) continue
     // The APIs it advertises for the service: a test that asks it in its own API reads them (the billing check's crowd).
     const protocols = preferredBillingProtocols(peer, eligibility.service)
     sellers.set(key, { peerId: peer.peerId, service: eligibility.service, ...(protocols.length > 0 ? { protocols } : {}) })
   }
   return [...sellers.values()]
+}
+
+/**
+ * Every eligible offer of the model's sellers on one route before deduplicating by peer: preserves all eligible
+ * exact-named and canonical-named offers per peer so checks that enforce replay witness admission (`input-overhead`
+ * and `billing`) can choose an in-cap replay-recognized offer even when an operator-configured alias appears earlier
+ * in `services`. Deduplicated by `(peer, lowercased service)` while preserving exact-first order.
+ */
+export function auditableSellerOffers(
+  peers: readonly PeerInfo[],
+  services: readonly string[],
+  policy: VerificationTargetPolicy,
+  route: 'chat' | 'billing' = 'chat',
+): Array<TokenizerPrecheckSeller & { protocols?: string[] }> {
+  const names = services
+    .map((service) => service.trim().toLowerCase())
+    .filter((service, index, all) => service.length > 0 && all.indexOf(service) === index)
+  const offers: Array<TokenizerPrecheckSeller & { protocols?: string[] }> = []
+  const seen = new Set<string>()
+  const chatPolicy: VerificationTargetPolicy = { ...policy, billingEnabled: false }
+  const classify = (peer: PeerInfo, service: string): TargetEligibility => (
+    route === 'billing'
+      ? classifyBillingWitness(peer, service, policy)
+      : classifyVerificationTarget(peer, service, chatPolicy)
+  )
+  for (const peer of peers) {
+    const peerKey = peerComparisonKey(peer.peerId)
+    const advertised = advertisedServices(peer)
+    const exact = names.filter((name) => advertised.has(name))
+    const rest = names.filter((name) => !advertised.has(name))
+    for (const candidate of [...exact, ...rest]) {
+      const eligibility = classify(peer, candidate)
+      if (!eligibility.eligible) continue
+      const offerKey = `${peerKey}\u0000${eligibility.service.trim().toLowerCase()}`
+      if (seen.has(offerKey)) continue
+      seen.add(offerKey)
+      const protocols = preferredBillingProtocols(peer, eligibility.service)
+      offers.push({ peerId: peer.peerId, service: eligibility.service, ...(protocols.length > 0 ? { protocols } : {}) })
+    }
+  }
+  return offers
+}
+
+type ResolvedOffer =
+  | { kind: 'valid'; offer: TokenPricingUsdPerMillion }
+  | { kind: 'invalid'; problem: string }
+  | null
+
+/** Classifies an advertised price offer: `null` permits fallback, while `invalid` stops fallback. */
+function classifyOffer(offer: TokenPricingUsdPerMillion | undefined | null): ResolvedOffer {
+  if (!offer) return null
+  return isValidOffer(offer) ? { kind: 'valid', offer } : { kind: 'invalid', problem: offerProblem(offer) }
 }
 
 /**
@@ -710,10 +960,7 @@ export function auditableSellers(
 function resolveAdvertisedOffer(
   peer: PeerInfo,
   normalizedModel: string,
-):
-  | { kind: 'valid'; offer: TokenPricingUsdPerMillion }
-  | { kind: 'invalid'; problem: string }
-  | null {
+): ResolvedOffer {
   const providers = [
     ...peer.providers,
     ...(peer.metadata?.providers ?? []).map((entry) => entry.provider),
@@ -723,8 +970,8 @@ function resolveAdvertisedOffer(
   for (const provider of providers) {
     const listed = providerOfferFor(peer, provider, normalizedModel)
     if (!listed.listsService) continue
-    if (isValidOffer(listed.offer)) return { kind: 'valid', offer: listed.offer }
-    if (listed.offer) return { kind: 'invalid', problem: offerProblem(listed.offer) }
+    const classified = classifyOffer(listed.offer)
+    if (classified) return classified
   }
 
   return peerDefaultOffer(peer)
@@ -757,12 +1004,7 @@ function providerOfferFor(
 }
 
 /** The peer's default price, when it announces a complete one. */
-function peerDefaultOffer(
-  peer: PeerInfo,
-):
-  | { kind: 'valid'; offer: TokenPricingUsdPerMillion }
-  | { kind: 'invalid'; problem: string }
-  | null {
+function peerDefaultOffer(peer: PeerInfo): ResolvedOffer {
   if (
     isFiniteNonNegative(peer.defaultInputUsdPerMillion)
     && isFiniteNonNegative(peer.defaultOutputUsdPerMillion)
@@ -774,7 +1016,7 @@ function peerDefaultOffer(
         ? { cachedInputUsdPerMillion: peer.defaultCachedInputUsdPerMillion }
         : {}),
     }
-    return isValidOffer(offer) ? { kind: 'valid', offer } : { kind: 'invalid', problem: offerProblem(offer) }
+    return classifyOffer(offer)
   }
 
   return null
@@ -818,46 +1060,175 @@ function preferredBillingProtocols(peer: PeerInfo, service: string): string[] {
   return findAdvertisedServiceProtocols([peer], service, true)
 }
 
-/** The API a billing probe variant is sent in. */
-function billingProtocolOf(variant: BillingProbeVariant): ServiceApiProtocol {
-  switch (variant) {
-    case 'messages+cc': return 'anthropic-messages'
-    case 'responses+key': return 'openai-responses'
-    case 'chat+cc':
-    case 'chat': return 'openai-chat-completions'
-  }
+/** Own-property lookup on an optional record, never reading prototype keys. */
+function ownValue<T>(record: Record<string, T> | undefined, key: string): T | undefined {
+  return record && Object.hasOwn(record, key) ? record[key] : undefined
 }
 
 /**
- * The exact offer of one provider for one service, as the buyer's router prices a request it dispatches there: the
- * provider's price for the service, else its defaults, else the peer's default price. An invalid one is refused, never
- * replaced; null when there is none, or when the provider does not list the service (a route planned on its APIs alone).
+ * Whether `provider` (exact key) offers `serviceId` (exact key) as buyer-core's `providerOffersService` checks it.
+ * Metadata announcements are read only when none of the buyer lookup matrices are present (minimal fixtures).
  */
-function resolveProviderOffer(
+function providerOffersExactService(peer: PeerInfo, provider: string, serviceId: string): boolean {
+  if (ownValue(ownValue(peer.providerPricing, provider)?.services, serviceId) !== undefined) return true
+  if (ownValue(ownValue(peer.providerServiceUnitBillingModels, provider)?.services, serviceId) !== undefined) return true
+  if (ownValue(ownValue(peer.providerServiceApiProtocols, provider)?.services, serviceId) !== undefined) return true
+  if (ownValue(ownValue(peer.providerServiceCategories, provider)?.services, serviceId) !== undefined) return true
+  if (peer.providerPricing || peer.providerServiceUnitBillingModels || peer.providerServiceApiProtocols || peer.providerServiceCategories) {
+    return false
+  }
+  const announcement = (peer.metadata?.providers ?? []).find((entry) => entry.provider === provider)
+  return Boolean(announcement?.services.includes(serviceId) || ownValue(announcement?.servicePricing, serviceId) !== undefined)
+}
+
+/**
+ * The buyer's peer-level default price, derived via buyer-core's shared advertised-pricing helper
+ * (`advertisedPeerDefaultPricing`) and validated as an offer.
+ */
+function buyerPeerDefaultOffer(peer: PeerInfo): ResolvedOffer {
+  return classifyOffer(advertisedPeerDefaultPricing(peer))
+}
+
+/**
+ * The buyer's session-map price for `serviceId` when `selectBillingRoute` has no route or leaves `tokenPricing` unset:
+ * derived via buyer-core's shared `resolveAdvertisedSessionPricing` (last-provider-wins `providerPricing`, else peer
+ * defaults) and validated as an offer.
+ */
+function resolveSessionMapOffer(peer: PeerInfo, serviceId: string): ResolvedOffer {
+  return classifyOffer(resolveAdvertisedSessionPricing(peer, serviceId))
+}
+
+/**
+ * Applies the four-tier offer fallback order (matrix service price, announcement service price,
+ * matrix defaults, announcement defaults) and classifies the first defined price. An invalid
+ * price returns `{ kind: 'invalid' }` rather than falling through.
+ */
+function offerFromSources(
+  matrixEntry: NonNullable<PeerInfo['providerPricing']>[string] | undefined,
+  announcement: NonNullable<PeerInfo['metadata']>['providers'][number] | undefined,
+  serviceId: string,
+): ResolvedOffer {
+  const matrixService = ownValue(matrixEntry?.services, serviceId)
+  const announcementServicePrice = ownValue(announcement?.servicePricing, serviceId)
+  return classifyOffer(matrixService ?? announcementServicePrice ?? matrixEntry?.defaults ?? announcement?.defaultPricing)
+}
+
+/**
+ * Mirrors buyer-core's free-by-price check (`isRequestFreeByPrice`) on the planned request's
+ * wire path, provider header, and routed service before falling back to session-map pricing.
+ */
+function isPlannedRequestFreeByPrice(
   peer: PeerInfo,
   provider: string,
   serviceId: string,
-):
-  | { kind: 'valid'; offer: TokenPricingUsdPerMillion }
-  | { kind: 'invalid'; problem: string }
-  | null {
-  const { listsService, offer } = providerOfferFor(peer, provider, serviceId.trim().toLowerCase())
-  if (!listsService) return null
-  if (isValidOffer(offer)) return { kind: 'valid', offer }
-  if (offer) return { kind: 'invalid', problem: offerProblem(offer) }
-  return peerDefaultOffer(peer)
+  path: string,
+): boolean {
+  const plannedRequest: SerializedHttpRequest = {
+    requestId: 'verifier-price-gate',
+    method: 'POST',
+    path,
+    headers: {
+      'content-type': 'application/json',
+      'x-antseed-provider': provider,
+      'x-antseed-service': serviceId,
+    },
+    body: new TextEncoder().encode(JSON.stringify({ model: serviceId })),
+  }
+  return isRequestFreeByPrice(peer, plannedRequest)
+}
+
+const FREE_OFFER: ResolvedOffer = { kind: 'valid', offer: { inputUsdPerMillion: 0, outputUsdPerMillion: 0 } }
+
+/**
+ * The exact offer the buyer prices a routed request at for `(provider, serviceId)`. The route planner
+ * lowercases `provider`, so it is resolved as buyer-core's `selectProviderForService` selects it: to the first name in
+ * `peer.providers` that matches in any case. When that provider offers `serviceId` (in pricing, unit billing, APIs or
+ * categories), the price is its exact per-service price, else its defaults, else the peer's default price (checking
+ * buyer-core's free-by-price gate before falling back to the buyer's session pricing map when unset). When that
+ * provider does not offer `serviceId` (for instance, case-twin providers where the first twin omits the service),
+ * buyer-core has no route price and first checks `isRequestFreeByPrice` before falling back to the session pricing map
+ * (`resolveSessionMapOffer`), so the same price is held to the cap. An invalid offer is refused, never replaced.
+ */
+function resolveProviderOffer(peer: PeerInfo, provider: string, serviceId: string, path: string): ResolvedOffer {
+  const pricing = peer.providerPricing ?? {}
+  const named = peer.providers.find((candidate) => candidate.toLowerCase() === provider.toLowerCase())
+  if (named !== undefined) {
+    if (!providerOffersExactService(peer, named, serviceId)) {
+      if (isPlannedRequestFreeByPrice(peer, provider, serviceId, path)) return FREE_OFFER
+      return resolveSessionMapOffer(peer, serviceId)
+    }
+    const matrixEntry = ownValue(pricing, named)
+    const announcement = peer.providerPricing
+      ? undefined
+      : (peer.metadata?.providers ?? []).find((entry) => entry.provider === named)
+    const direct = offerFromSources(matrixEntry, announcement, serviceId)
+      ?? buyerPeerDefaultOffer(peer)
+    if (direct) return direct
+    if (isPlannedRequestFreeByPrice(peer, provider, serviceId, path)) return FREE_OFFER
+    return resolveSessionMapOffer(peer, serviceId)
+  }
+  const matrixEntry = ownValue(pricing, provider)
+    ?? Object.entries(pricing).find(([name]) => name.toLowerCase() === provider.toLowerCase())?.[1]
+  const announcements = peer.metadata?.providers ?? []
+  const announcement = announcements.find((entry) => entry.provider === provider)
+    ?? announcements.find((entry) => entry.provider.toLowerCase() === provider.toLowerCase())
+  const matrixService = ownValue(matrixEntry?.services, serviceId)
+  const announcedService = announcement?.services.includes(serviceId) ?? false
+  const announcementServicePrice = ownValue(announcement?.servicePricing, serviceId)
+  if (!matrixService && !announcedService && !announcementServicePrice) return null
+  return offerFromSources(matrixEntry, announcement, serviceId) ?? buyerPeerDefaultOffer(peer)
 }
 
 /**
- * The offer the billing check's probes are dispatched to: the provider and service the buyer proxy plans for a pinned,
- * native-only request in the API the check chooses for the seller. Null when no native route is planned.
+ * The offer a pinned Chat Completions request is dispatched to: resolved via the same route
+ * planner the buyer proxy uses (`resolvePeerRoutePlan` with `serviceFilterMode: 'lenient'`),
+ * falling back to `resolveAdvertisedOffer` only when no protocol-level plan can be built
+ * (for example, protocol-less legacy peer records).
  */
-function resolveNativeBillingOffer(peer: PeerInfo, service: string): ReturnType<typeof resolveProviderOffer> {
-  const protocols = preferredBillingProtocols(peer, service)
+function resolvePlannedChatOffer(peer: PeerInfo, service: string, matchedService: string): ResolvedOffer {
+  const plan = resolvePeerRoutePlan(peer, 'openai-chat-completions', service, null, { serviceFilterMode: 'lenient' })
+  if (plan) {
+    const targetProtocol = plan.selection?.targetProtocol
+    const path = targetProtocol === 'anthropic-messages'
+      ? '/v1/messages'
+      : targetProtocol === 'openai-responses'
+        ? '/v1/responses'
+        : '/v1/chat/completions'
+    return resolveProviderOffer(peer, plan.provider, plan.serviceId ?? service, path)
+  }
+  return resolveAdvertisedOffer(peer, matchedService)
+}
+
+/** Plans the native route the buyer proxy dispatches for a pinned native-only billing probe. */
+function planNativeBillingRoute(
+  peer: PeerInfo,
+  service: string,
+  protocols: readonly string[] = preferredBillingProtocols(peer, service),
+) {
   const variant = chooseBillingVariant({ protocols, model: service })
-  const plan = resolvePeerRoutePlan(peer, billingProtocolOf(variant), service, null, { serviceFilterMode: 'lenient', nativeProtocolOnly: true })
-  if (!plan) return null
-  return resolveProviderOffer(peer, plan.provider, plan.serviceId ?? service)
+  const protocol = detectRequestServiceApiProtocol({ path: billingPathOf(variant), headers: {} })
+  if (protocol === null) return null
+  return resolvePeerRoutePlan(peer, protocol, service, null, { serviceFilterMode: 'lenient', nativeProtocolOnly: true })
+}
+
+/**
+ * The route and offer the billing check's probes are dispatched to: the provider and service the buyer proxy plans for
+ * a pinned, native-only request in the API the check chooses for the seller, read from the path the probes are sent
+ * on, together with that route's exact provider offer (null when no native route for an advertised service is planned).
+ * `protocols` are the APIs the seller advertises for the service, when already read.
+ */
+function resolveNativeBillingOffer(
+  peer: PeerInfo,
+  service: string,
+  protocols: readonly string[] = preferredBillingProtocols(peer, service),
+): {
+  plan: ReturnType<typeof planNativeBillingRoute>
+  offer: ResolvedOffer
+} {
+  const variant = chooseBillingVariant({ protocols, model: service })
+  const plan = planNativeBillingRoute(peer, service, protocols)
+  const offer = plan?.serviceId ? resolveProviderOffer(peer, plan.provider, plan.serviceId, billingPathOf(variant)) : null
+  return { plan, offer }
 }
 
 /**
@@ -868,7 +1239,8 @@ function resolveNativeBillingOffer(peer: PeerInfo, service: string): ReturnType<
  */
 export function sellerOfferTerms(peer: PeerInfo, service: string): { protocols?: string[]; pricing?: TokenPricingUsdPerMillion } {
   const protocols = preferredBillingProtocols(peer, service)
-  const offer = resolveNativeBillingOffer(peer, service) ?? resolveAdvertisedOffer(peer, service.trim().toLowerCase())
+  const offer = resolveNativeBillingOffer(peer, service, protocols).offer
+    ?? resolvePlannedChatOffer(peer, service, service.trim().toLowerCase())
   return {
     ...(protocols.length > 0 ? { protocols } : {}),
     ...(offer?.kind === 'valid' ? { pricing: { ...offer.offer } } : {}),

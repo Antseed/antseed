@@ -30,6 +30,7 @@ import {
   type BillingCanarySession,
   type BillingFindingCode,
   type BillingJudgement,
+  type FixedPrefixObservation,
 } from './billing-judge.js'
 
 // ── simulated sellers over the rule's canary ─────────────────────────────────────────────────────────────────────
@@ -962,8 +963,11 @@ test('the three conditions of the fixed-prefix rule, one at a time', () => {
   assert.equal(run([3_000, 3_000, 3_000], 1_500, 3_000).status, 'failed')
   // A full-edit miss proves nothing either way.
   assert.equal(run([3_000, 3_000, 3_000], 0, 3_000).status, 'exonerated')
-  // (ii) first-call reads that jump between sessions.
-  assert.equal(run([3_000, 5_200, 3_000], 6_000, 6_000).status, 'failed')
+  // (ii) first-call reads that jump between sessions: fail without a bounding fresh full-edit read;
+  // when bounded by a fresh full-edit read covered by extra input, partial hits on a seller-only preamble are exonerated.
+  assert.equal(run([3_000, 5_200, 3_000], null, 6_000).status, 'failed')
+  assert.equal(run([3_000, 5_200, 3_000], 4_500, 6_000).status, 'failed')
+  assert.equal(run([3_000, 5_200, 3_000], 6_000, 6_000).status, 'exonerated')
   // (iii) alone, with (i) and (ii) holding: reads the same in every session and within the full-edit read are the shape of
   // a prompt of the seller's host, which the reference may have read cold. Nothing is decided and the prefix is allowed,
   // backed or not; reads past the edits after it are still judged against that prefix.
@@ -981,6 +985,82 @@ test('the three conditions of the fixed-prefix rule, one at a time', () => {
   assert.equal(run([3_000, 0, 3_000], 3_000, 3_000).status, 'exonerated')
   // The reference's own first-call cache raises the allowance.
   assert.equal(evaluateFixedPrefixExoneration({ firstCalls: firstCalls([1_624, 1_624], 0), fullEdit: fullEdit(1_624, 0), refFirstCallCached: 1_624, backed: true }).status, 'none')
+})
+
+test('partial cache hits on a seller-only preamble bounded by fresh full-edit read raise no FIRST_CALL_READ while an opener above F still flags', () => {
+  const firstCalls = (reads: number[], extra: number) => reads.map((read, index) => ({ id: `g${index}#1`, read, total: 6_000 + extra, refPrompt: 6_000 }))
+  const fullEdit = (read: number, extra: number) => ({ id: 'x0#6', read, total: 7_000 + extra, refPrompt: 7_000 })
+  // 3,072-token seller-only preamble, openers 1,536 / 3,072 / 3,072, fresh full-edit F = 3,072 -> exonerated (no FIRST_CALL_READ).
+  const bounded = evaluateFixedPrefixExoneration({
+    firstCalls: firstCalls([1_536, 3_072, 3_072], 3_072),
+    fullEdit: fullEdit(3_072, 3_072),
+    refFirstCallCached: 0,
+    backed: true,
+  })
+  assert.equal(bounded.coveredByExtraInput, true)
+  assert.equal(bounded.status, 'exonerated')
+  assert.equal(bounded.honestFixedPrefix, 3_072)
+  assert.equal(bounded.boundedByFullEdit, true)
+
+  // End-to-end through judgeBillingCanary: partial hits on seller-only preamble raise SELLER_PREAMBLE and INFLATED_INPUT, never FIRST_CALL_READ.
+  const base = runCanary(seller('C1'), { seed: 7 })
+  const preamble = 3_072
+  const openers = [1_536, 3_072, 3_072]
+  const withSellerPreamble = {
+    ...base,
+    sessions: base.sessions.map((session, sIdx) => ({
+      ...session,
+      calls: session.calls.map((call) => {
+        if (!call.usage) return call
+        const addedRead = call.call === 1 ? openers[sIdx]! : preamble
+        const cachedRead = call.call === 1 ? addedRead : Math.min(call.usage.totalInput + preamble, call.usage.cachedRead + preamble)
+        return {
+          ...call,
+          usage: {
+            ...call.usage,
+            totalInput: call.usage.totalInput + preamble,
+            cachedRead,
+            freshInput: Math.max(0, call.usage.totalInput + preamble - cachedRead),
+          },
+        }
+      }),
+    })),
+  }
+  const judgedBounded = judgeBillingCanary(withSellerPreamble)
+  assert.equal(judgedBounded.fixedPrefix.status, 'exonerated')
+  assert.equal(judgedBounded.fixedPrefix.honestFixedPrefix, preamble)
+  assert.ok(!codes(judgedBounded).has('FIRST_CALL_READ'), JSON.stringify(judgedBounded.findings))
+  assert.ok(codes(judgedBounded).has('SELLER_PREAMBLE'), JSON.stringify(judgedBounded.findings))
+  assert.ok(judgedBounded.diffFindings.includes('INFLATED_INPUT'), 'input-overbilling finding stays independent')
+
+  // An opener above F (3,600 > 3,072 + slack) still fails and flags FIRST_CALL_READ.
+  const overF = evaluateFixedPrefixExoneration({
+    firstCalls: firstCalls([1_536, 3_600, 3_072], 3_072),
+    fullEdit: fullEdit(3_072, 3_072),
+    refFirstCallCached: 0,
+    backed: true,
+  })
+  assert.equal(overF.status, 'failed')
+  assert.equal(overF.boundedByFullEdit, false)
+})
+
+test('unread billing crowd replies count as missing votes that could overturn the tally', () => {
+  const inflated = runCanary(seller('S1'), { seed: 7 })
+  const ref = inflated.sessions[0]!.calls[0]!.refPrompt!
+  // 1 backer + 1 dissenter + 1 unread reply: the unread witness could agree with the dissenter (2 > 1).
+  const oneDissenterOneUnread = judgeBillingCanary({ ...inflated, crowd: { reference: ref, counts: [ref, ref + 1_500, null] } })
+  assert.equal(oneDissenterOneUnread.referenceBacked, false)
+  assert.equal(oneDissenterOneUnread.outcome, 'inconclusive')
+  assert.deepEqual(oneDissenterOneUnread.diffFindings, [])
+  // 1 backer + 2 unread replies: both unread witnesses could agree off-reference (2 > 1).
+  const twoUnread = judgeBillingCanary({ ...inflated, crowd: { reference: ref, counts: [ref, null, null] } })
+  assert.equal(twoUnread.referenceBacked, false)
+  assert.equal(twoUnread.outcome, 'inconclusive')
+  assert.deepEqual(twoUnread.diffFindings, [])
+  // 1 backer + 1 unread reply alone (0 dissenters): even off-reference, 1 < outvoteSellers (2), so still backed.
+  const oneUnreadOnly = judgeBillingCanary({ ...inflated, crowd: { reference: ref, counts: [ref, null] } })
+  assert.equal(oneUnreadOnly.referenceBacked, true)
+  assert.equal(oneUnreadOnly.outcome, 'flag')
 })
 
 // ── fake cache reads ─────────────────────────────────────────────────────────────────────────────────────────────
@@ -1179,12 +1259,14 @@ test('cheats are caught in every audit of one epoch', () => {
 test('the judge module is pure and deterministic: only its pure static imports, no Node modules, clock or randomness', () => {
   const compiled = readFileSync(new URL('./billing-judge.js', import.meta.url), 'utf8')
   const imports = [...compiled.matchAll(/^\s*import\s[^;]*?from\s+['"]([^'"]+)['"]/gm)].map((match) => match[1])
-  assert.deepEqual(imports.sort(), ['../shared/token-tolerance.js', '@antseed/node'])
+  assert.deepEqual(imports.sort(), ['../../../statistics.js', '../shared/token-tolerance.js', '@antseed/node'])
   assert.equal([...compiled.matchAll(/^\s*import\s/gm)].length, imports.length, 'an import without a source the test can read')
   assert.doesNotMatch(compiled, /['"]node:/)
   assert.doesNotMatch(compiled, /\bimport\s*\(/)
   const tolerance = readFileSync(new URL('../shared/token-tolerance.js', import.meta.url), 'utf8')
   assert.doesNotMatch(tolerance, /^\s*import\s|\bimport\s*\(|\brequire\s*\(|\b(Date\.now|Math\.random|process\.)/m)
+  const stats = readFileSync(new URL('../../../statistics.js', import.meta.url), 'utf8')
+  assert.doesNotMatch(stats, /^\s*import\s|\bimport\s*\(|\brequire\s*\(|\b(Date\.now|Math\.random|process\.)/m)
   assert.doesNotMatch(compiled, /\brequire\s*\(/)
   assert.doesNotMatch(compiled, /\b(Date\.now|Math\.random|process\.)/)
 })
@@ -1229,9 +1311,18 @@ test('the fingerprint is JSON, deterministic, and pins what the judge decides on
   assert.ok(!(preamble[3] as Array<[string]>).some(([code]) => code === 'FIRST_CALL_READ' || code === 'READ_PAST_EDIT'))
   // Cold openers: a full-edit read within the first-call allowance is the prefix; one above it, billed as no extra input, is not.
   const prefixes = fingerprint['fixedPrefix'] as Array<[string, number]>
-  assert.deepEqual(prefixes.slice(-2), [['none', 1_024], ['none', 0]])
-  // Three votes off the reference that no group of two within the line of each other outnumbers: still backed.
-  assert.equal((fingerprint['referenceBacked'] as boolean[]).at(-1), true)
+  assert.deepEqual(prefixes.slice(-4, -2), [['none', 1_024], ['none', 0]])
+  // Partial hits on a shared host prefix within the fresh full-edit read are allowed; an opener above it still fails.
+  assert.deepEqual(prefixes.slice(-2), [['unverified', 3_072], ['failed', 0]])
+  // Each partial-hit guard on its own: accepted (unequal and equal shared host prefix), every guard that refuses, then seller-only preamble partial hits and equal shared-prefix/oversized-full-edit controls.
+  assert.deepEqual(fingerprint['partialPrefix'], [
+    ['unverified', 3_072], ['unverified', 5_000], ['failed', 0], ['failed', 0], ['failed', 0], ['failed', 0], ['failed', 0], ['failed', 0], ['failed', 0],
+    ['exonerated', 3_072], ['failed', 0], ['exonerated', 3_072], ['exonerated', 1_536],
+    ['unverified', 3_072], ['unverified', 1_536],
+  ])
+  // Three votes off the reference that no group of two within the line of each other outnumbers: still backed;
+  // unread votes that could overturn the tally leave it unbacked, while a single unread with no dissenters stays backed.
+  assert.deepEqual((fingerprint['referenceBacked'] as boolean[]).slice(-4), [true, false, false, true])
 })
 
 // ── honest sellers the judge must not accuse ─────────────────────────────────────────────────────────────────────
@@ -1290,12 +1381,18 @@ test('a host\'s own cached prompt the reference counts is no FIRST_CALL_READ or 
       assert.deepEqual(judged.diffFindings, [], `${host.id}@${seed}`)
     }
   }
-  // First-call reads that jump between sessions, or exceed the read on the prompt changed from its first character,
-  // still fail the exoneration even when no extra input pays for them.
+  // First-call reads that jump between sessions are partial hits on a prefix when the read on the prompt changed from
+  // its first character bounds them and no extra input is billed: unverified, the prefix being that read. Reads above
+  // it, or with no such read to bound them, still fail the exoneration even when no extra input pays for them.
   const firstCalls = (reads: number[]) => reads.map((read, index) => ({ id: `g${index}#1`, read, total: 6_000, refPrompt: 6_000 }))
   const full = (read: number) => ({ id: 'x0#6', read, total: 7_000, refPrompt: 7_000 })
-  const run = (reads: number[], fullRead: number) => evaluateFixedPrefixExoneration({ firstCalls: firstCalls(reads), fullEdit: full(fullRead), refFirstCallCached: 0, backed: true })
-  assert.equal(run([3_000, 5_200, 3_000], 6_000).status, 'failed')
+  const run = (reads: number[], fullRead: number | null) => evaluateFixedPrefixExoneration({
+    firstCalls: firstCalls(reads), fullEdit: fullRead === null ? null : full(fullRead), refFirstCallCached: 0, backed: true,
+  })
+  const partial = run([3_000, 5_200, 3_000], 6_000)
+  assert.deepEqual([partial.status, partial.honestFixedPrefix], ['unverified', 6_000])
+  assert.equal(run([3_000, 6_500, 3_000], 6_000).status, 'failed')
+  assert.equal(run([3_000, 5_200, 3_000], null).status, 'failed')
   assert.equal(run([3_000, 3_000, 3_000], 1_500).status, 'failed')
   // Stable and bounded by the full-edit read: unverified (the prefix is allowed, nothing is decided), even when backed.
   const stable = run([3_000, 3_000, 3_000], 3_000)
@@ -1654,4 +1751,304 @@ test('the counted unchanged prefix is scaled to a seller that counts above the r
   // A fixed prefix of the seller's own, above the reference's count, is added to the counted prefix once, unscaled.
   const preamble = judgePrefixEdits(skewed, 909).bounds.find((bound) => bound.id === 'x0#5')!
   assert.equal(preamble.maxRead, 909 + 6_144 + 428)
+})
+
+test('partial hits on a shared host prefix bounded by a fresh full-edit read stay clean without a crowd while an opener above the bound still flags', () => {
+  // A host prefix of 3,072 tokens that one session opener hits only in part (1,536) and the others in full, read in full
+  // on the fresh full edit too, every call billing what the reference counts.
+  const withReads = (reads: Record<string, number>, crowd?: BillingCanaryInput['crowd']): BillingCanaryInput => {
+    const canary = runCanary(seller('C1'), { seed: 3 })
+    return {
+      ...canary,
+      refFirstCallCached: 0,
+      ...(crowd !== undefined ? { crowd } : {}),
+      sessions: canary.sessions.map((session) => ({
+        ...session,
+        calls: session.calls.map((call) => {
+          const read = reads[`${session.id}#${call.call}`]
+          if (read === undefined || !call.usage) return call
+          const usage: BillingCallUsage = { ...call.usage, totalInput: call.refPrompt!, cachedRead: read, cacheWrite: 0 }
+          return { ...call, usage, paidMicroUsd: fairUsageMicroUsd(usage, PRICES) }
+        }),
+      })),
+    }
+  }
+  const partial = { 'g0#1': 1_536, 'g1#1': 3_072, 'x0#1': 3_072, 'x0#6': 3_072 }
+  const noCrowd = { reference: 6_000, counts: [] }
+  for (const crowd of [noCrowd, undefined]) {
+    const input = withReads(partial, crowd)
+    const fullEdit = input.sessions.find((session) => session.id === 'x0')!.calls.find((call) => call.call === 6)!
+    assert.deepEqual(fullEdit.edit, { of: 2, kept: 0, scope: 'full', refKept: 0 })
+    const judged = judgeBillingCanary(input)
+    const label = `${crowd ? 'no crowd' : 'backed crowd'}: ${JSON.stringify(judged.fixedPrefix)} ${JSON.stringify(judged.findings)}`
+    assert.equal(judged.outcome, 'clean', label)
+    assert.deepEqual(judged.diffFindings, [], label)
+    assert.ok(!codes(judged).has('FIRST_CALL_READ'), label)
+    assert.ok(!codes(judged).has('READ_PAST_EDIT'), label)
+    assert.equal(judged.fixedPrefix.status, 'unverified', label)
+    assert.equal(judged.fixedPrefix.honestFixedPrefix, 3_072, label)
+    assert.notEqual(judged.cache.verdict, 'impossible-usage', label)
+  }
+
+  // One opener above the full-edit read, past its slack: no shared prefix explains it.
+  const above = judgeBillingCanary(withReads({ ...partial, 'g1#1': 3_600 }, noCrowd))
+  assert.equal(above.outcome, 'flag', JSON.stringify(above.fixedPrefix))
+  assert.ok(above.diffFindings.includes('FIRST_CALL_READ'), JSON.stringify(above.diffFindings))
+  assert.equal(above.fixedPrefix.status, 'failed')
+
+  // A seller that bills 2,000 tokens above the reference cannot buy cover for its partial reads with a large full-edit read.
+  const openers = (total: number, refPrompt: number) => [1_536, 3_072, 3_072].map((read, index) => ({ id: `s${index}#1`, read, total, refPrompt }))
+  const inflating = evaluateFixedPrefixExoneration({
+    firstCalls: openers(8_000, 6_000), fullEdit: { id: 'x0#6', read: 5_000, total: 9_000, refPrompt: 7_000 }, refFirstCallCached: 0, backed: true,
+  })
+  assert.equal(inflating.status, 'failed', JSON.stringify(inflating))
+
+  // Partial hits with no fresh full-edit read to bound them stay unexplained, whether or not the full edit was retried.
+  for (const fullEditRetried of [false, true]) {
+    const unbounded = evaluateFixedPrefixExoneration({ firstCalls: openers(6_000, 6_000), fullEdit: null, refFirstCallCached: 0, backed: true, fullEditRetried })
+    assert.equal(unbounded.status, 'failed', `retried ${fullEditRetried}: ${JSON.stringify(unbounded)}`)
+  }
+})
+
+/** Three 6,000-token openers reading `reads`, judged with `fullEdit`, every call billing what the reference counts. */
+const evaluateOpeners = (reads: number[], fullEdit: FixedPrefixObservation) => evaluateFixedPrefixExoneration({
+  firstCalls: reads.map((read, index) => ({ id: `s${index}#1`, read, total: 6_000, refPrompt: 6_000 })), fullEdit, refFirstCallCached: 0, backed: true,
+})
+const prefixOutcome = (result: ReturnType<typeof evaluateOpeners>) => [result.status, result.honestFixedPrefix]
+
+/** The canary of an honest seller with the given cached reads, every read call billing what the reference counts. */
+function canaryWithReads(reads: (fullEditPrompt: number) => Record<string, number>): { input: BillingCanaryInput; fullEditPrompt: number; openerPrompts: number[] } {
+  const canary = runCanary(seller('C1'), { seed: 3 })
+  const fullEditCall = canary.sessions.find((session) => session.id === 'x0')!.calls.find((call) => call.call === 6)!
+  assert.deepEqual(fullEditCall.edit, { of: 2, kept: 0, scope: 'full', refKept: 0 })
+  const fullEditPrompt = fullEditCall.refPrompt!
+  const byCall = reads(fullEditPrompt)
+  return {
+    fullEditPrompt,
+    openerPrompts: canary.sessions.map((session) => session.calls.find((call) => call.call === 1)!.refPrompt!),
+    input: {
+      ...canary,
+      refFirstCallCached: 0,
+      crowd: { reference: 6_000, counts: [] },
+      sessions: canary.sessions.map((session) => ({
+        ...session,
+        calls: session.calls.map((call) => {
+          const read = byCall[`${session.id}#${call.call}`]
+          if (read === undefined || !call.usage) return call
+          const usage: BillingCallUsage = { ...call.usage, totalInput: call.refPrompt!, cachedRead: read, cacheWrite: 0 }
+          return { ...call, usage, paidMicroUsd: fairUsageMicroUsd(usage, PRICES) }
+        }),
+      })),
+    },
+  }
+}
+
+test('a full-edit read bounds partial first-call hits only up to what every first call sent and what the edited call sent', () => {
+  // A full edit that reads its whole 9,000-token prompt cannot be a prefix the 6,000-token openers also sent.
+  const wholePrompt = evaluateOpeners([1_536, 3_072, 3_072], { id: 'x0#6', read: 9_000, total: 9_000, refPrompt: 9_000, basisSent: 9_000 })
+  assert.deepEqual(prefixOutcome(wholePrompt), ['failed', 0], JSON.stringify(wholePrompt))
+
+  // A full-edit read above what was sent on the earlier call it edits is impossible.
+  const pastBasis = evaluateOpeners([1_536, 3_072, 3_072], { id: 'x0#6', read: 5_000, total: 7_000, refPrompt: 7_000, basisSent: 4_000 })
+  assert.deepEqual(prefixOutcome(pastBasis), ['failed', 0], JSON.stringify(pastBasis))
+
+  // Through the judge, on the canary's own prompts: the full edit reads its whole prompt, larger than any opener's.
+  const { input, fullEditPrompt, openerPrompts } = canaryWithReads((whole) => ({ 'g0#1': 1_536, 'g1#1': 3_072, 'x0#1': 3_072, 'x0#6': whole }))
+  assert.ok(fullEditPrompt > Math.max(...openerPrompts) + 100, `${fullEditPrompt} against ${openerPrompts.join(', ')}`)
+  const judged = judgeBillingCanary(input)
+  const label = `${JSON.stringify(judged.fixedPrefix)} ${JSON.stringify(judged.findings)}`
+  assert.equal(judged.outcome, 'flag', label)
+  assert.ok(codes(judged).has('FIRST_CALL_READ'), label)
+  assert.ok(codes(judged).has('READ_PAST_EDIT'), label)
+})
+
+test('equal first-call reads accept a plausible within-reference full-edit read, while an oversized or over-reference full-edit read keeps the opener limit and flags READ_PAST_EDIT', () => {
+  // Plausible within-reference full-edit read (5,000 <= every opener prompt 6,000 and full-edit prompt 7,000): accepted as the shared host prefix.
+  const plausible = evaluateOpeners([3_072, 3_072, 3_072], { id: 'x0#6', read: 5_000, total: 7_000, refPrompt: 7_000, basisSent: 7_000 })
+  assert.deepEqual(prefixOutcome(plausible), ['unverified', 5_000], JSON.stringify(plausible))
+
+  // Oversized full-edit read (9,000 > opener prompt 6,000) and over-reference full-edit billing keep the opener prefix (3,072).
+  for (const fullEdit of [
+    { id: 'x0#6', read: 9_000, total: 9_000, refPrompt: 9_000, basisSent: 9_000 },
+    { id: 'x0#6', read: 5_000, total: 7_500, refPrompt: 7_000, basisSent: 7_000 },
+  ]) {
+    const stable = evaluateOpeners([3_072, 3_072, 3_072], fullEdit)
+    assert.deepEqual(prefixOutcome(stable), ['unverified', 3_072], JSON.stringify(stable))
+  }
+
+  // In a full canary: plausible F = 5,000 stays unverified with no READ_PAST_EDIT and measured cache; full-prompt read (> opener prompts) keeps 3,072 and flags READ_PAST_EDIT.
+  {
+    const { input } = canaryWithReads(() => ({ 'g0#1': 3_072, 'g1#1': 3_072, 'x0#1': 3_072, 'x0#6': 5_000 }))
+    const judged = judgeBillingCanary(input)
+    const label = `5000: ${JSON.stringify(judged.fixedPrefix)} ${JSON.stringify(judged.findings)}`
+    assert.equal(judged.fixedPrefix.status, 'unverified', label)
+    assert.equal(judged.fixedPrefix.honestFixedPrefix, 5_000, label)
+    assert.deepEqual(calls(judged, 'READ_PAST_EDIT'), [], label)
+    assert.equal(judged.cache.verdict, 'measured', label)
+  }
+  {
+    const { input, fullEditPrompt } = canaryWithReads((whole) => ({ 'g0#1': 3_072, 'g1#1': 3_072, 'x0#1': 3_072, 'x0#6': whole }))
+    const judged = judgeBillingCanary(input)
+    const label = `${fullEditPrompt}: ${JSON.stringify(judged.fixedPrefix)} ${JSON.stringify(judged.findings)}`
+    assert.equal(judged.fixedPrefix.honestFixedPrefix, 3_072, label)
+    assert.deepEqual(calls(judged, 'READ_PAST_EDIT'), ['x0#6'], label)
+    assert.equal(judged.cache.verdict, 'impossible-usage', label)
+  }
+})
+
+test('equal partial opener hits on a fully billed seller-only preamble use the fresh full-edit prefix and raise no READ_PAST_EDIT while insufficient extra input keeps the opener limit', () => {
+  const firstCalls = (reads: number[], extra: number) => reads.map((read, index) => ({ id: `g${index}#1`, read, total: 6_000 + extra, refPrompt: 6_000 }))
+  const fullEdit = (read: number, extra: number, basisExtra = extra) => ({
+    id: 'x0#6', read, total: 7_000 + extra, refPrompt: 7_000, basisSent: 7_000 + basisExtra,
+  })
+  // Equal partial opener hits (1,536 / 1,536 / 1,536) on a fully billed 3,072 seller-only preamble with fresh F = 3,072.
+  const exonerated = evaluateFixedPrefixExoneration({
+    firstCalls: firstCalls([1_536, 1_536, 1_536], 3_072),
+    fullEdit: fullEdit(3_072, 3_072),
+    refFirstCallCached: 0,
+    backed: true,
+  })
+  assert.equal(exonerated.coveredByExtraInput, true)
+  assert.equal(exonerated.status, 'exonerated')
+  assert.equal(exonerated.honestFixedPrefix, 3_072)
+
+  // Control: same equal partial opener reads (1,536 / 1,536 / 1,536) when opener extra input covers 1,536 but NOT F = 3,072 -> stays at 1,536.
+  const control = evaluateFixedPrefixExoneration({
+    firstCalls: firstCalls([1_536, 1_536, 1_536], 1_600),
+    fullEdit: fullEdit(3_072, 3_072),
+    refFirstCallCached: 0,
+    backed: true,
+  })
+  assert.equal(control.coveredByExtraInput, true)
+  assert.equal(control.status, 'exonerated')
+  assert.equal(control.honestFixedPrefix, 1_536)
+
+  // End-to-end judge regression: openers 1,536/1,536/1,536 on a 3,072 seller-only preamble, valid full edit (read 3,072)
+  // AND partial system edit (earlier prompt ref 7,000, unchanged refKept 4,000, read 7,072) -> NO READ_PAST_EDIT, NO FIRST_CALL_READ.
+  const preamble = 3_072
+  const base = runCanary(seller('C1'), { seed: 7 })
+  const withEqualPartialOpeners = {
+    ...base,
+    crowd: null,
+    sessions: base.sessions.map((session) => ({
+      ...session,
+      calls: session.calls.map((call) => {
+        if (!call.usage) return call
+        if (session.id === 'x0' && call.call === 2) {
+          const totalInput = 7_000 + preamble
+          const cachedRead = Math.min(totalInput, call.usage.cachedRead + preamble)
+          return { ...call, refPrompt: 7_000, usage: { ...call.usage, totalInput, cachedRead } }
+        }
+        if (session.id === 'x0' && call.call === 5 && call.edit) {
+          const totalInput = 7_000 + preamble
+          return {
+            ...call,
+            refPrompt: 7_000,
+            edit: { ...call.edit, of: 2, kept: 4_000 / 7_000, refKept: 4_000 },
+            usage: { ...call.usage, totalInput, cachedRead: 7_072 },
+          }
+        }
+        if (session.id === 'x0' && call.call === 6 && call.edit) {
+          const totalInput = 7_000 + preamble
+          return {
+            ...call,
+            refPrompt: 7_000,
+            edit: { ...call.edit, of: 2, kept: 0, refKept: 0 },
+            usage: { ...call.usage, totalInput, cachedRead: preamble },
+          }
+        }
+        const totalInput = call.usage.totalInput + preamble
+        const cachedRead = call.call === 1 ? 1_536 : Math.min(totalInput, call.usage.cachedRead + preamble)
+        return { ...call, usage: { ...call.usage, totalInput, cachedRead } }
+      }),
+    })),
+  }
+  const judged = judgeBillingCanary(withEqualPartialOpeners)
+  assert.equal(judged.fixedPrefix.status, 'exonerated', JSON.stringify(judged.fixedPrefix))
+  assert.equal(judged.fixedPrefix.honestFixedPrefix, preamble, JSON.stringify(judged.fixedPrefix))
+  assert.deepEqual(calls(judged, 'READ_PAST_EDIT'), [], JSON.stringify(judged.findings))
+  assert.ok(!codes(judged).has('FIRST_CALL_READ'), JSON.stringify(judged.findings))
+  assert.ok(!judged.diffFindings.includes('READ_PAST_EDIT'), JSON.stringify(judged.diffFindings))
+  assert.notEqual(judged.outcome, 'flag', `unbacked seller-only preamble must not trigger uncorroborated cache flag: ${judged.reason}`)
+})
+
+test('equal partial opener hits on a shared host prefix bounded by a fresh full-edit read stay unverified without impossible-usage while an oversized full-edit read still flags', () => {
+  // Equal partial opener hits (1,536 / 1,536 / 1,536) on a 3,072 shared host prefix with fresh F = 3,072 and within-reference billing.
+  const equalPartial = evaluateOpeners([1_536, 1_536, 1_536], { id: 'x0#6', read: 3_072, total: 7_000, refPrompt: 7_000, basisSent: 7_000 })
+  assert.equal(equalPartial.coveredByExtraInput, false)
+  assert.equal(equalPartial.stableAcrossSessions, true)
+  assert.equal(equalPartial.boundedByFullEdit, true)
+  assert.deepEqual(prefixOutcome(equalPartial), ['unverified', 3_072], JSON.stringify(equalPartial))
+
+  const { input } = canaryWithReads(() => ({ 'g0#1': 1_536, 'g1#1': 1_536, 'x0#1': 1_536, 'x0#6': 3_072 }))
+  const judged = judgeBillingCanary(input)
+  assert.equal(judged.fixedPrefix.status, 'unverified', JSON.stringify(judged.fixedPrefix))
+  assert.equal(judged.fixedPrefix.honestFixedPrefix, 3_072, JSON.stringify(judged.fixedPrefix))
+  assert.deepEqual(calls(judged, 'READ_PAST_EDIT'), [], JSON.stringify(judged.findings))
+  assert.notEqual(judged.cache.verdict, 'impossible-usage', JSON.stringify(judged.cache))
+  assert.equal(judged.outcome, 'clean', judged.reason ?? '')
+
+  // Control: oversized F larger than opener prompts keeps the conservative opener prefix and still marks x0#6 impossible-usage.
+  const oversized = evaluateOpeners([1_536, 1_536, 1_536], { id: 'x0#6', read: 9_000, total: 9_000, refPrompt: 9_000, basisSent: 9_000 })
+  assert.deepEqual(prefixOutcome(oversized), ['unverified', 1_536], JSON.stringify(oversized))
+  const { input: oversizedInput } = canaryWithReads((whole) => ({ 'g0#1': 1_536, 'g1#1': 1_536, 'x0#1': 1_536, 'x0#6': whole }))
+  const judgedOversized = judgeBillingCanary(oversizedInput)
+  assert.equal(judgedOversized.fixedPrefix.honestFixedPrefix, 1_536)
+  assert.deepEqual(calls(judgedOversized, 'READ_PAST_EDIT'), ['x0#6'])
+  assert.equal(judgedOversized.cache.verdict, 'impossible-usage')
+})
+
+test('positive billed input against a zero fair input bill exceeds tolerance and triggers crowd collection, while zero against zero stays clean', () => {
+  const zeroCachedPrices = { inputUsdPerMillion: 2, cachedInputUsdPerMillion: 0, outputUsdPerMillion: 10 }
+  const makeCase = (excessFreshTokens: number, backed: boolean) => {
+    const base = runCanary(seller('C1'), { seed: 7 })
+    const refFirst = base.sessions[0]!.calls[0]!.refPrompt!
+    return {
+      ...base,
+      crowd: backed ? { reference: refFirst, counts: [refFirst] } : null,
+      sessions: base.sessions.map((session) => ({
+        ...session,
+        calls: session.calls.map((call) => {
+          if (!call.usage) return call
+          if (session.id === 'g0' && call.call === 2) {
+            const cap = inputCap(call.refPrompt!)
+            const usage = { ...call.usage, totalInput: cap + excessFreshTokens, cachedRead: cap }
+            return {
+              ...call,
+              retried: true as const,
+              usage,
+              prices: zeroCachedPrices,
+              paidMicroUsd: fairUsageMicroUsd(usage, zeroCachedPrices),
+            }
+          }
+          return { ...call, prices: zeroCachedPrices, freeAllowance: true as const, paidMicroUsd: null }
+        }),
+      })),
+    }
+  }
+
+  // Positive excess fresh input on the paid retry against $0 fair input: must trigger REFERENCE_NOT_BACKED when unbacked.
+  const unbackedOvercharge = judgeBillingCanary(makeCase(500, false))
+  assert.equal(unbackedOvercharge.bill.fairInputMicroUsd, 0)
+  assert.equal(unbackedOvercharge.bill.inputMicroUsd, 1_000)
+  assert.equal(unbackedOvercharge.bill.inputOverbilled, true)
+  assert.ok(codes(unbackedOvercharge).has('INFLATED_INPUT'))
+  assert.ok(codes(unbackedOvercharge).has('REFERENCE_NOT_BACKED'), JSON.stringify(unbackedOvercharge.findings))
+  assert.equal(unbackedOvercharge.outcome, 'inconclusive')
+
+  // Once the crowd backs the reference, the same overcharge flags INFLATED_INPUT without emitting a misleading "+0%".
+  const backedOvercharge = judgeBillingCanary(makeCase(500, true))
+  assert.equal(backedOvercharge.bill.fairInputMicroUsd, 0)
+  assert.equal(backedOvercharge.bill.inputOverbilled, true)
+  assert.equal(backedOvercharge.outcome, 'flag', backedOvercharge.reason ?? '')
+  assert.ok(backedOvercharge.diffFindings.includes('INFLATED_INPUT'))
+  assert.doesNotMatch(backedOvercharge.reason ?? '', /\+0%/)
+  assert.match(backedOvercharge.reason ?? '', /\$0\.001000 input billed against \$0 fair/)
+
+  // Control: 0 billed input against 0 fair input stays clean.
+  const zeroAgainstZero = judgeBillingCanary(makeCase(0, false))
+  assert.equal(zeroAgainstZero.bill.fairInputMicroUsd, 0)
+  assert.equal(zeroAgainstZero.bill.inputMicroUsd, 0)
+  assert.equal(zeroAgainstZero.bill.inputOverbilled, false)
+  assert.equal(zeroAgainstZero.outcome, 'clean', zeroAgainstZero.reason ?? '')
 })

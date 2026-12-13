@@ -114,6 +114,7 @@ function envFor(model: string) {
       responseAuthReader: { waitForVerified: async () => { throw new Error('no seller is asked here') }, close() {} } as ResponseAuthReader,
       limiter: questions,
       requestTimeoutMs: 1_000,
+      nativeProtocolOnly: true,
     },
     reference,
     limiters: { reference: shared },
@@ -204,6 +205,52 @@ test('the crowd is listed once for each test that asks for it, and not at all wh
     const none = envFor(PLAIN)
     ;(await testsOfRun(run, { tokenizerPrecheck: false, outputChecks: false, billing: false }))(none.env)
     assert.equal(none.crowdListed(), 0)
+    await settled()
+  })
+})
+
+test('the billing check lists the billing crowd, and the pre-check, the input overhead check and the echo check the Chat crowd', async () => {
+  await withRun(async ({ run }) => {
+    // A run that lists the two crowds apart, each counted on its own.
+    const listed = (apart = true) => {
+      const made = envFor(PLAIN)
+      let chat = 0
+      let billing = 0
+      const { sellers: _sellers, ...rest } = made.env
+      const env = Object.defineProperty(rest, 'sellers', {
+        get() {
+          chat += 1
+          return [{ peerId: 'a1'.repeat(20), service: PLAIN }]
+        },
+        enumerable: true,
+      }) as MethodEnv
+      // Defined as a getter, not spread, so it is read only when a test lists it.
+      if (apart) {
+        Object.defineProperty(env, 'billingSellers', {
+          get() {
+            billing += 1
+            return [{ peerId: 'b2'.repeat(20), service: PLAIN, protocols: ['anthropic-messages'] }]
+          },
+          enumerable: true,
+        })
+      }
+      return { env, counts: () => [chat, billing] }
+    }
+    const off = { tokenizerPrecheck: false, outputChecks: false, flips: false, billing: false }
+    const cases: Array<[string, MethodSwitches, [number, number]]> = [
+      ['the billing check', { ...off, billing: true }, [0, 1]],
+      ['the pre-check and the input overhead check', { ...off, tokenizerPrecheck: true }, [2, 0]],
+      ['the echo check', { ...off, outputChecks: true }, [1, 0]],
+    ]
+    for (const [name, switches, expected] of cases) {
+      const crowds = listed()
+      ;(await testsOfRun(run, switches))(crowds.env)
+      assert.deepEqual(crowds.counts(), expected, name)
+    }
+    // A run that lists no billing crowd of its own: the billing check takes the Chat crowd.
+    const fallback = listed(false)
+    ;(await testsOfRun(run, { ...off, billing: true }))(fallback.env)
+    assert.deepEqual(fallback.counts(), [1, 0])
     await settled()
   })
 })

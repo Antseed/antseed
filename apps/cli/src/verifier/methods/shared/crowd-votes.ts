@@ -1,4 +1,5 @@
 import { untilAbortedOr } from '../../utils.js'
+import { isReplayWitnessReply, isReplayWitnessService, type ReplayAuditedModel } from './audited-model.js'
 
 /**
  * The votes of a model's sellers that a check's crowds share in one run, measured or still in flight: each seller's own
@@ -73,4 +74,56 @@ export function createCrowdDeadline(timeLimitMs: number, stop?: AbortSignal): Cr
     },
     timedOut: () => pending,
   }
+}
+
+/** Cache key for one witness peer/service offer in a bank-scoped crowd vote cache. */
+export function witnessVoteKey(peer: string, service: string): string {
+  return `${peer}\u0000${service.trim().toLowerCase()}`
+}
+
+/**
+ * Resolves a single replay-admissible witness vote for `peer`: prefers a tracked vote for
+ * `selectedOffer`, otherwise checks already-tracked replayable alias offers in order (stopping
+ * on deadline timeout), then falls back to `cache.resolve` and verifies replay admission on the
+ * returned reply. Returns `null` when the deadline expires or the reply is not replay-admissible,
+ * letting the caller build its own unanswered vote record.
+ */
+export async function resolveReplayWitnessVote<Offer extends { service: string }, Vote>(input: {
+  cache: CrowdVoteCache<Vote>
+  peer: string
+  selectedOffer: Offer
+  peerOffers: readonly Offer[]
+  audited: ReplayAuditedModel
+  waitForVote: (pending: Promise<Vote>) => Promise<Vote | null>
+  askAfresh: (cacheKey: string, offer: Offer) => Promise<Vote>
+  isMeasured: (vote: Vote) => boolean
+  hasReply: (vote: Vote) => boolean
+  askedService: (vote: Vote) => string
+  signedService: (vote: Vote) => string | undefined
+}): Promise<Vote | null> {
+  const { cache, peer, selectedOffer, peerOffers, audited, waitForVote, askAfresh, isMeasured, hasReply, askedService, signedService } = input
+  const selectedKey = witnessVoteKey(peer, selectedOffer.service)
+  // Reuse an already-tracked replayable alias vote for this peer (when not yet tracked under `selectedOffer.service`).
+  if (!cache.get(selectedKey)) {
+    for (const candidate of peerOffers) {
+      if (!isReplayWitnessService(candidate.service, audited)) continue
+      const candidateKey = witnessVoteKey(peer, candidate.service)
+      if (candidateKey === selectedKey) continue
+      const existing = cache.get(candidateKey)
+      if (!existing) continue
+      const cached = await waitForVote(existing)
+      if (cached === null) return null
+      if (isMeasured(cached) && isReplayWitnessReply(askedService(cached), signedService(cached), audited)) {
+        return cached
+      }
+    }
+  }
+  // A shared vote that ended without a measure is asked again, once, under the selected replayable offer.
+  const resolved = await cache.resolve(selectedKey, waitForVote, () => askAfresh(selectedKey, selectedOffer))
+  if (resolved === null) return null
+  // A cached reply asked or signed under an operator-configured alias replay will not recognize cannot vote.
+  if (hasReply(resolved) && !isReplayWitnessReply(askedService(resolved), signedService(resolved), audited)) {
+    return null
+  }
+  return resolved
 }

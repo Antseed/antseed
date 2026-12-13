@@ -53,7 +53,7 @@ import {
 } from './audit-checks.js'
 import { OUTPUT_ECHO_RULE } from './methods/output-echo/output-echo.js'
 import { TOKENIZER_PRECHECK_RULE } from './methods/tokens/tokenizer-precheck.js'
-import { INPUT_OVERHEAD_RULE } from './methods/input-overhead/input-overhead.js'
+import { INPUT_OVERHEAD_RULE, inputOverheadCrowd } from './methods/input-overhead/input-overhead.js'
 import { BILLING_RULE } from './methods/billing/billing-judge.js'
 import { AUDIT_TEST_COUNTS, testBlocksSame, type AuditTestRule, type CountedTestId } from './audit-test-counts.js'
 import { METHODS } from './methods/index.js'
@@ -388,7 +388,10 @@ const SAMPLE_CONFIRMATION_IDENTITIES: ReadonlyArray<readonly [ConfirmationIdenti
   [{ checks: ['output-cap'] }, { checks: ['output-cap'] }],
 ]
 
-const sampleInputOverhead = (outcome: string) => ({ rule: INPUT_OVERHEAD_RULE, outcome, reason: null, reference: { count: 5_000 }, seller: [] })
+const sampleInputOverhead = (outcome: string, corroborated = false) => ({
+  rule: INPUT_OVERHEAD_RULE, outcome, reason: null, reference: { count: 5_000 }, seller: [],
+  ...(corroborated ? { crowd: inputOverheadCrowd([5_000], 5_000) } : {}),
+})
 const sampleBilling = (outcome: string, count: number | null = 6_000) => ({
   rule: BILLING_RULE, outcome, reason: null, service: 'sample-model', protocols: ['anthropic-messages'], variant: 'messages+cc', pricing: null,
   thinking: null, reasoningUnsuppressed: false, reference: { seed: '0123456789abcdef', asks: [], count }, sessions: [], answers: [], judgement: null,
@@ -399,6 +402,8 @@ const SAMPLE_CARRIES = [
   { tokenizerPrecheck: { outcome: 'inconclusive' }, outputEcho: { outcome: 'pass', growth: { outcome: 'pass' }, fixedAmount: { outcome: 'pass' } } },
   { tokenizerPrecheck: { outcome: 'match' }, outputEcho: { outcome: 'pass', growth: { outcome: 'pass' }, fixedAmount: { outcome: 'pass' } } },
   // With the record's shape (`isInputOverheadRecord`), or the carry drops it as damaged before the rule is read.
+  // A corroborated clean record is carried as a pass; a crowdless lone-seller clean record is not a clearing pass.
+  { tokenizerPrecheck: { outcome: 'match' }, inputOverhead: sampleInputOverhead('clean', true) },
   { tokenizerPrecheck: { outcome: 'match' }, inputOverhead: sampleInputOverhead('clean') },
   { tokenizerPrecheck: { outcome: 'match' }, inputOverhead: sampleInputOverhead('inflated') },
   { tokenizerPrecheck: { outcome: 'match' }, inputOverhead: sampleInputOverhead('inconclusive') },
@@ -480,10 +485,11 @@ const SAMPLE_VERDICTS: ReadonlyArray<readonly [
   // The input overhead check is flag-only: its flag is a DIFF, its no result never blocks a SAME.
   [[['tokens', 'pass'], ['input-overhead', 'flag'], ['kbf', 'pass']], 'SAME', null, false, []],
   [[['tokens', 'pass'], ['input-overhead', 'inconclusive'], ['kbf', 'pass']], 'SAME', null, false, []],
-  // A confirmation of it: flagged again is a DIFF, passed a SAME, and undecided beside questions that did not decide or
-  // another test's flag is UNDETERMINED.
+  // A confirmation of it: flagged again is a DIFF, corroborated pass is a SAME, and undecided (including a crowdless
+  // clean repeat beside SAME questions) is UNDETERMINED rather than falling back to questions-only SAME.
   [[['tokens', 'pass'], ['input-overhead', 'flag'], ['kbf', 'pass']], 'SAME', ['input-overhead'], false, []],
   [[['tokens', 'pass'], ['input-overhead', 'pass'], ['kbf', 'pass']], 'SAME', ['input-overhead'], false, []],
+  [[['tokens', 'pass'], ['input-overhead', 'inconclusive'], ['kbf', 'pass']], 'SAME', ['input-overhead'], false, []],
   [[['tokens', 'pass'], ['input-overhead', 'inconclusive'], ['kbf', 'inconclusive']], 'UNDETERMINED', ['input-overhead'], false, []],
   [[['tokens', 'flag'], ['input-overhead', 'inconclusive'], ['kbf', 'pass']], 'SAME', ['input-overhead'], false, []],
   // The billing check is flag-only too: its flag is a DIFF, its no result never blocks a SAME, and a confirmation of it

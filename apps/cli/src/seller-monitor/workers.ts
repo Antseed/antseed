@@ -4,7 +4,7 @@ import Database from 'better-sqlite3'
 import { COLONY_POOL_LEDGER_FILE, COLONY_POOL_LEDGER_POINTER_FILE, rankWorkers } from '@antseed/provider-core'
 import type { SellerWorkers } from '../gateway/console-api/types.js'
 import { SELLER_STALE_MS } from './reader.js'
-import { median } from './statistics.js'
+import { median } from '../statistics.js'
 
 const DAY_MS = 86_400_000
 const MICRO_USDC = 1_000_000
