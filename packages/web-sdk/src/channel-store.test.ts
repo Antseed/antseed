@@ -3,9 +3,12 @@ import { indexedDB } from 'fake-indexeddb';
 import { Wallet } from 'ethers';
 import {
   BuyerPaymentManager,
+  BuyerPaymentNegotiator,
   CHANNEL_ROLE,
   CHANNEL_STATUS,
+  type BuyerConnection,
   type BuyerPaymentConfig,
+  type BuyerPeerView,
   type PaymentMux,
   type StoredChannel,
 } from '@antseed/buyer-core';
@@ -299,6 +302,156 @@ describe('IndexedDbChannelStore', () => {
     ]);
     expect(restored.getChannel(channelId)!.deferredServiceAttribution ?? null).toBeNull();
     await restored.close();
+  });
+
+  it('persists the superseded-channel link across an IndexedDB reload, re-verifies on-chain before crediting, and clears it on replacement', async () => {
+    const databaseName = `antseed-test-${crypto.randomUUID()}`;
+    databases.push(databaseName);
+    const wallet = Wallet.createRandom();
+    const identity = { wallet, peerId: toPeerId(wallet.address.slice(2).toLowerCase()) };
+    const sellerPeerId = toPeerId('88'.repeat(20));
+
+    const first = await IndexedDbChannelStore.open({ databaseName, indexedDB });
+    const oldChannel: StoredChannel = {
+      ...sampleChannel(),
+      sessionId: `0x${'ab'.repeat(32)}`,
+      peerId: sellerPeerId,
+      sellerEvmAddr: `0x${'88'.repeat(20)}`,
+      buyerEvmAddr: wallet.address,
+      authMax: '100002',
+      supersededCommittedFloor: '100002',
+    };
+    first.upsertChannel(oldChannel);
+    await first.flush();
+    first.updateChannelStatus(oldChannel.sessionId, CHANNEL_STATUS.GHOST);
+    await first.close();
+
+    let onChainStatus = 1; // ACTIVE
+    const channelsClient = {
+      getSession: vi.fn(async () => ({
+        buyer: wallet.address,
+        seller: oldChannel.sellerEvmAddr,
+        deposit: 1_000_000n,
+        settled: 100_002n,
+        metadataHash: `0x${'00'.repeat(32)}`,
+        deadline: BigInt(Math.floor(Date.now() / 1000) + 3600),
+        settledAt: 0n,
+        closeRequestedAt: 0n,
+        status: onChainStatus,
+      })),
+    };
+    const depositsClient = {
+      getBuyerBalance: vi.fn(async () => ({ available: 0n, reserved: 1_000_000n, lastActivityAt: 0n })),
+    };
+    const peer: BuyerPeerView = {
+      peerId: sellerPeerId,
+      defaultInputUsdPerMillion: 1,
+      defaultOutputUsdPerMillion: 1,
+    };
+    const conn: BuyerConnection = { send: vi.fn(), state: 'open' as BuyerConnection['state'] };
+    const req = {
+      requestId: 'idb-superseded-1',
+      method: 'POST',
+      path: '/v1/chat/completions',
+      headers: { 'content-type': 'application/json' },
+      body: new Uint8Array(),
+    };
+    const resp402 = {
+      requestId: 'idb-superseded-1',
+      statusCode: 402,
+      headers: { 'content-type': 'application/json' },
+      body: new TextEncoder().encode(JSON.stringify({
+        error: 'payment_required',
+        minBudgetPerRequest: '10000',
+        suggestedAmount: '500000',
+      })),
+    };
+
+    // Reload IndexedDB into a fresh store, manager, and negotiator.
+    const restored = await IndexedDbChannelStore.open({ databaseName, indexedDB });
+    let negotiator: BuyerPaymentNegotiator | null = null;
+    try {
+      expect(restored.getChannel(oldChannel.sessionId)).toMatchObject({
+        status: CHANNEL_STATUS.GHOST,
+        supersededCommittedFloor: '100002',
+      });
+      expect(restored.getAllChannelsByBuyer(CHANNEL_ROLE.BUYER, wallet.address)).toEqual([
+        expect.objectContaining({
+          sessionId: oldChannel.sessionId,
+          status: CHANNEL_STATUS.GHOST,
+          supersededCommittedFloor: '100002',
+        }),
+      ]);
+
+      const recoveredManager = new BuyerPaymentManager(identity, paymentConfig(), restored);
+      negotiator = new BuyerPaymentNegotiator(
+        identity,
+        recoveredManager,
+        depositsClient as never,
+        channelsClient as never,
+        restored,
+        {},
+        { emit: vi.fn() },
+      );
+
+      const origAuth = recoveredManager.authorizeSpending.bind(recoveredManager);
+      const authSpy = vi.spyOn(recoveredManager, 'authorizeSpending').mockImplementation(async (...args) => {
+        const replacementId = await origAuth(...args);
+        await recoveredManager.handleAuthAck(args[0], { channelId: replacementId });
+        return replacementId;
+      });
+
+      // Available deposits are 0, so handle402 can only succeed if it hydrated the
+      // persisted superseded link from IndexedDB and re-read on-chain ACTIVE status.
+      const decision = await negotiator.handle402(resp402, peer, conn, req);
+      expect(decision).toEqual({ action: 'retry' });
+      expect(channelsClient.getSession).toHaveBeenCalledWith(oldChannel.sessionId);
+      expect(authSpy).toHaveBeenCalledTimes(1);
+      await restored.flush();
+      expect(restored.getChannel(oldChannel.sessionId)?.supersededCommittedFloor ?? null).toBeNull();
+    } finally {
+      negotiator?.cleanup();
+      await restored.close();
+    }
+
+    // Reopen once more to verify the cleared superseded link persisted in IndexedDB.
+    const afterClear = await IndexedDbChannelStore.open({ databaseName, indexedDB });
+    expect(afterClear.getChannel(oldChannel.sessionId)?.supersededCommittedFloor ?? null).toBeNull();
+
+    // Also verify clearing when the chain shows a persisted superseded channel is already closed.
+    const closedChannel: StoredChannel = {
+      ...oldChannel,
+      sessionId: `0x${'ef'.repeat(32)}`,
+      createdAt: oldChannel.createdAt + 1_000,
+      updatedAt: oldChannel.updatedAt + 1_000,
+      status: CHANNEL_STATUS.GHOST,
+      supersededCommittedFloor: '100002',
+    };
+    afterClear.upsertChannel(closedChannel);
+    await afterClear.close();
+
+    onChainStatus = 2; // SETTLED on-chain
+    const reloadedClosed = await IndexedDbChannelStore.open({ databaseName, indexedDB });
+    const managerClosed = new BuyerPaymentManager(identity, paymentConfig(), reloadedClosed);
+    const negotiatorClosed = new BuyerPaymentNegotiator(
+      identity,
+      managerClosed,
+      depositsClient as never,
+      channelsClient as never,
+      reloadedClosed,
+      {},
+      { emit: vi.fn() },
+    );
+    try {
+      const decision = await negotiatorClosed.handle402(resp402, peer, conn, req);
+      expect(decision.action).toBe('return');
+      expect(channelsClient.getSession).toHaveBeenCalledWith(closedChannel.sessionId);
+      await reloadedClosed.flush();
+      expect(reloadedClosed.getChannel(closedChannel.sessionId)?.supersededCommittedFloor ?? null).toBeNull();
+    } finally {
+      negotiatorClosed.cleanup();
+      await reloadedClosed.close();
+    }
   });
 });
 

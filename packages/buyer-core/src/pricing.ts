@@ -242,17 +242,13 @@ export function isPricingWithinCeiling(quote: ServicePricing, ceiling: ServicePr
  * fall back to `ceiling`.
  */
 export function clampPricingToCeiling(quote: ServicePricing, ceiling: ServicePricing): ServicePricing {
-  const input = isValidTokenRate(quote.inputUsdPerMillion)
-    ? Math.min(quote.inputUsdPerMillion, ceiling.inputUsdPerMillion)
-    : ceiling.inputUsdPerMillion;
-  const output = isValidTokenRate(quote.outputUsdPerMillion)
-    ? Math.min(quote.outputUsdPerMillion, ceiling.outputUsdPerMillion)
-    : ceiling.outputUsdPerMillion;
+  const clampRate = (rate: number, limit: number): number =>
+    (isValidTokenRate(rate) ? Math.min(rate, limit) : limit);
+  const input = clampRate(quote.inputUsdPerMillion, ceiling.inputUsdPerMillion);
+  const output = clampRate(quote.outputUsdPerMillion, ceiling.outputUsdPerMillion);
   const ceilingCached = ceiling.cachedInputUsdPerMillion ?? ceiling.inputUsdPerMillion;
   const quoteCached = quote.cachedInputUsdPerMillion ?? quote.inputUsdPerMillion;
-  const cached = isValidTokenRate(quoteCached)
-    ? Math.min(quoteCached, ceilingCached)
-    : ceilingCached;
+  const cached = clampRate(quoteCached, ceilingCached);
   const preserveCached = ceiling.cachedInputUsdPerMillion !== undefined || cached !== input;
   return {
     inputUsdPerMillion: input,

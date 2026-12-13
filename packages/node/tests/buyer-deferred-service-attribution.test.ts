@@ -336,7 +336,8 @@ describe('deferred per-service attribution after capped signing', () => {
 
     // Raise ceiling to 90,000. A record-capped overclaiming NeedAuth on model-c (buyer cost 10,000, seller reports
     // 30,000 tokens and claims 30,000, requiring 95,000) signs +30,000 to 90,000: model-b drains 5,000, model-c
-    // takes the remaining 25,000, and the unverified 5,000 overclaim must NOT be queued.
+    // takes at most its verifiedCostDelta (10,002), extra signed overdraft headroom stays unattributed (14,998),
+    // and the unverified overclaim excess must NOT be attributed or deferred.
     await chain.topUpTo(90_000n);
     chain.setAvailable(0n);
     fixture.manager.trackRequestService('r3', 'model-c');
@@ -358,9 +359,12 @@ describe('deferred per-service attribution after capped signing', () => {
     const idB = getServiceMetadataId('model-b');
     const idC = getServiceMetadataId('model-c');
     expect(signed()).toBe(90_000n);
+    expect(fixture.manager.getVerifiedCost(fixture.sellerPeerId)).toBe(75_002n);
     expect(storedServiceMap(fixture.channelId).get(idB)).toEqual({ amount: 15_000n, requests: 1n, inputTokens: 15_000n });
-    expect(storedServiceMap(fixture.channelId).get(idC)).toEqual({ amount: 25_000n, requests: 1n, inputTokens: 30_000n });
+    expect(storedServiceMap(fixture.channelId).get(idC)).toEqual({ amount: 10_002n, requests: 1n, inputTokens: 30_000n });
     assertServicesWithinSigned(fixture.channelId, lastNonReserveSpendingAuth().metadata, 90_000n);
+    const totalAttributed = [...storedServiceMap(fixture.channelId).values()].reduce((sum, entry) => sum + entry.amount, 0n);
+    expect(totalAttributed).toBe(75_002n);
     expect(fixture.store.getChannel(fixture.channelId)?.deferredServiceAttribution ?? null).toBeNull();
   });
 

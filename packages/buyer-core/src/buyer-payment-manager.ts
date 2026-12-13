@@ -179,13 +179,8 @@ function workerDeliveryProblem(
     return `billed ${parsedTokens.reason}`;
   }
   const { inputTokens: input, cachedInputTokens: cached, outputTokens: output } = parsedTokens.tokens;
-  const { explicitFresh } = parsedTokens;
   // The fresh count the cost checks below price, derived by the same rule (freshInputTokens).
-  const fresh = freshInputTokens({
-    inputTokens: input,
-    cachedInputTokens: cached,
-    ...(explicitFresh !== undefined ? { freshInputTokens: explicitFresh } : {}),
-  });
+  const fresh = freshInputTokens(parsedTokens.tokens);
   // The worker's counts are read as the seller bills them, where fresh is the input less its cache hits.
   const authenticatedFresh = freshInputTokens(usage);
   // Each priced component on its own: moving cached input to fresh (or
@@ -458,15 +453,16 @@ function encodeWorkerCredit({ due, verifiedCost }: WorkerCreditState, cumulative
   });
 }
 
-/** Required token count fields carried by a NeedAuth frame. */
+/** Validated token count fields carried by a NeedAuth frame. */
 type NeedAuthTokenCounts = {
   inputTokens: bigint;
   cachedInputTokens: bigint;
   outputTokens: bigint;
+  freshInputTokens?: bigint;
 };
 
 type ParsedNeedAuthTokensResult =
-  | { ok: true; tokens: NeedAuthTokenCounts; explicitFresh: bigint | undefined }
+  | { ok: true; tokens: NeedAuthTokenCounts }
   | { ok: false; reason: string };
 
 /**
@@ -511,7 +507,10 @@ function parseValidatedNeedAuthTokens(payload: NeedAuthPayload): ParsedNeedAuthT
       reason: `freshInputTokens (${explicitFresh}) exceeds inputTokens (${tokens.inputTokens})`,
     };
   }
-  return { ok: true, tokens, explicitFresh };
+  if (explicitFresh !== undefined) {
+    tokens.freshInputTokens = explicitFresh;
+  }
+  return { ok: true, tokens };
 }
 
 /**
@@ -521,14 +520,10 @@ function parseValidatedNeedAuthTokens(payload: NeedAuthPayload): ParsedNeedAuthT
  */
 function priceNeedAuthTokens(
   counts: NeedAuthTokenCounts,
-  explicitFresh: bigint | undefined,
   pricing: ServicePricing | null | undefined,
 ): { costUsdc: bigint; priced: boolean } {
   if (!pricing) return { costUsdc: 0n, priced: false };
-  const priced = priceUsageUsdc({
-    ...counts,
-    ...(explicitFresh !== undefined ? { freshInputTokens: explicitFresh } : {}),
-  }, pricing);
+  const priced = priceUsageUsdc(counts, pricing);
   if (!priced.valid) {
     throw new Error(`Invalid or overflowing token pricing (${priced.reason})`);
   }
@@ -684,10 +679,12 @@ export class BuyerPaymentManager {
 
   /** sellerPeerId -> full pricing map (defaults + per-service/provider overrides from peer metadata / 402) */
   private readonly _sessionPricing = new Map<string, SessionPricingMap>();
-  /** sellerPeerId -> unmerged announced pricing map last installed for this session (for timestamp-less refresh detection) */
+  /** sellerPeerId -> latest accepted announced pricing map (outlives session retirement for replacement ordering) */
   private readonly _announcedSessionPricing = new Map<string, SessionPricingMap>();
-  /** sellerPeerId -> metadata timestamp of the installed pricing map, or null when timestamp-less */
+  /** sellerPeerId -> metadata timestamp of the latest accepted pricing map, or null when timestamp-less */
   private readonly _sessionPricingTimestamp = new Map<string, number | null>();
+  /** sellerPeerId -> unit-billed services from the latest accepted metadata snapshot */
+  private readonly _announcedUnitBilledServices = new Map<string, Set<string>>();
   /** sellerPeerId -> accepted downward live 402 token quote binding until discovery refreshes or session ends */
   private readonly _liveTokenQuotes = new Map<string, LiveTokenQuoteBinding>();
   /** sellerPeerId -> service names announced on a unit-billed protocol or with a unit billing model */
@@ -819,10 +816,11 @@ export class BuyerPaymentManager {
     // headroom signed ahead then still covers the next worker answer, instead
     // of reading as used (the signed amount stays the floor of what is signed).
     const credit = decodeWorkerCredit(channel.workerCreditDue);
+    let restoredVerifiedCost: bigint | undefined;
     if (credit) {
       if (credit.due.size > 0) this._workerCreditDue.set(peerId, credit.due);
       if (credit.cumulative === persistedCumulative || credit.verifiedCost > persistedCumulative) {
-        this._verifiedCost.set(peerId, credit.verifiedCost);
+        restoredVerifiedCost = credit.verifiedCost;
       }
     }
     const deferred = decodeDeferredServiceAttribution(channel.deferredServiceAttribution);
@@ -831,14 +829,16 @@ export class BuyerPaymentManager {
         this._deferredServiceAttribution.set(peerId, deferred.entries);
       }
       if (deferred.verifiedCost !== undefined) {
-        const currentVerified = this._verifiedCost.get(peerId) ?? 0n;
-        if (deferred.verifiedCost > currentVerified) {
-          this._verifiedCost.set(peerId, deferred.verifiedCost);
-        }
+        restoredVerifiedCost = restoredVerifiedCost !== undefined
+          ? (deferred.verifiedCost > restoredVerifiedCost ? deferred.verifiedCost : restoredVerifiedCost)
+          : deferred.verifiedCost;
       }
       if (deferred.priceMismatchExcess !== undefined && deferred.priceMismatchExcess > 0n) {
         this._priceMismatchExcess.set(peerId, deferred.priceMismatchExcess);
       }
+    }
+    if (restoredVerifiedCost !== undefined) {
+      this._verifiedCost.set(peerId, restoredVerifiedCost);
     }
     // Stores predating browser recovery (including the current sqlite node
     // store) omit these optional fields. Preserve their historical default
@@ -952,7 +952,7 @@ export class BuyerPaymentManager {
   /**
    * Cap `desiredAmount` to remaining unattributed room under `signedCumulative`
    * and, when `deferred` is supplied, enqueue any clipped remainder
-   * (`deferUpTo - amount`, defaulting to `desiredAmount - amount`) FIFO.
+   * (`desiredAmount - amount`) FIFO.
    */
   private _capAndDeferServiceAmount(
     metadata: SpendingAuthMetadata | undefined,
@@ -960,11 +960,10 @@ export class BuyerPaymentManager {
     signedCumulative: bigint,
     desiredAmount: bigint,
     deferred?: DeferredServiceAttributionQueue,
-    deferUpTo: bigint = desiredAmount,
   ): bigint {
     const amount = this._capServiceAttribution(metadata, signedCumulative, desiredAmount);
-    if (deferred && deferUpTo > amount) {
-      this._appendDeferredServiceAttribution(deferred, service, deferUpTo - amount);
+    if (deferred && desiredAmount > amount) {
+      this._appendDeferredServiceAttribution(deferred, service, desiredAmount - amount);
     }
     return amount;
   }
@@ -972,10 +971,9 @@ export class BuyerPaymentManager {
   /**
    * `metadata` with one counted response's service and usage, capping its
    * attributed amount to remaining unattributed room under `signedCumulative`.
-   * When `deferred` is provided, any clipped remainder (`deferUpTo - amount`,
-   * defaulting to `desiredAmount - amount`) is appended FIFO so a later
-   * authorization that opens signed room can attribute it without double-counting
-   * usage or verified cost.
+   * When `deferred` is provided, any clipped remainder (`desiredAmount - amount`)
+   * is appended FIFO so a later authorization that opens signed room can
+   * attribute it without double-counting usage or verified cost.
    */
   private _advanceByResponse(
     metadata: SpendingAuthMetadata | undefined,
@@ -984,7 +982,6 @@ export class BuyerPaymentManager {
     desiredAmount: bigint,
     signedCumulative: bigint,
     deferred?: DeferredServiceAttributionQueue,
-    deferUpTo: bigint = desiredAmount,
   ): SpendingAuthMetadata {
     const amount = this._capAndDeferServiceAmount(
       metadata,
@@ -992,7 +989,6 @@ export class BuyerPaymentManager {
       signedCumulative,
       desiredAmount,
       deferred,
-      deferUpTo,
     );
     const images = countUnits(usage.unitUsage, 'output_images');
     return this._advanceUsageMetadata(metadata, service, {
@@ -1371,7 +1367,7 @@ export class BuyerPaymentManager {
     return pending ? pending.confirmedAmount : this._getCeiling(sellerPeerId);
   }
 
-  /** Clean up all in-memory state for a seller when the session ends. */
+  /** Clean up all per-session in-memory state for a seller when the session ends. */
   cleanupSession(sellerPeerId: string): void {
     this._cumulativeAmount.delete(sellerPeerId);
     this._sellerAccepted.delete(sellerPeerId);
@@ -1379,8 +1375,6 @@ export class BuyerPaymentManager {
     this._verifiedCost.delete(sellerPeerId);
     this._dropRequestRecords(sellerPeerId);
     this._sessionPricing.delete(sellerPeerId);
-    this._announcedSessionPricing.delete(sellerPeerId);
-    this._sessionPricingTimestamp.delete(sellerPeerId);
     this._liveTokenQuotes.delete(sellerPeerId);
     this._sessionUnitBilledServices.delete(sellerPeerId);
     this._currentReserveCeiling.delete(sellerPeerId);
@@ -1391,9 +1385,10 @@ export class BuyerPaymentManager {
     this._rejectedPeers.delete(sellerPeerId);
     this._responseTokenTotals.delete(sellerPeerId);
     this._clearRequestBillingForSeller(sellerPeerId);
-    // Worker delivery state outlives the session: a NeedAuth names a request,
-    // and a forgotten worker request must stay refused on the next channel too.
-    // Answered ones lost their records above, so they free their worker slots.
+    // Accepted discovery metadata (_announcedSessionPricing, _sessionPricingTimestamp,
+    // _announcedUnitBilledServices) and worker delivery state outlive the session so
+    // channel replacement cannot downgrade pricing from a retained older peer view
+    // and forgotten worker requests stay refused on the next channel too.
     this._workerDeliveries.retireAnswered(sellerPeerId);
   }
 
@@ -1725,11 +1720,11 @@ export class BuyerPaymentManager {
         latestBuyerSig: spendingAuthSig,
         latestSpendingAuthSig: spendingAuthSig,
         latestMetadata: encodedMetadata,
-        workerCreditDue: this._encodeWorkerCredit(sellerPeerId, { due: credit.due, verifiedCost }, cumulativeAmount),
-        deferredServiceAttribution: encodeDeferredServiceAttribution(
-          { queue: drained.queue, verifiedCost, priceMismatchExcess },
-          cumulativeAmount,
-        ),
+        ...this._checkpointFields(sellerPeerId, cumulativeAmount, {
+          verifiedCost,
+          workerDue: credit.due,
+          deferred: { queue: drained.queue, priceMismatchExcess },
+        }),
         updatedAt: Date.now(),
       }, currentMeta) === 'committed';
     if (!live) throw writeDropped(sellerPeerId);
@@ -2076,6 +2071,38 @@ export class BuyerPaymentManager {
   }
 
   /**
+   * Encode supplied checkpoint sections (`workerDue`, `deferred`) against one
+   * shared `verifiedCost` and `cumulative`. Omitted sections remain absent from
+   * the returned patch, while supplied sections preserve an encoder's `null`
+   * result when clearing persisted state.
+   */
+  private _checkpointFields(
+    peerId: string,
+    cumulative: bigint,
+    checkpoint?: SpendingAuthCheckpoint,
+  ): Pick<StoredChannel, 'workerCreditDue' | 'deferredServiceAttribution'> {
+    return {
+      ...(checkpoint?.workerDue !== undefined
+        ? {
+            workerCreditDue: this._encodeWorkerCredit(
+              peerId,
+              { due: checkpoint.workerDue, verifiedCost: checkpoint.verifiedCost },
+              cumulative,
+            ),
+          }
+        : {}),
+      ...(checkpoint?.deferred !== undefined
+        ? {
+            deferredServiceAttribution: encodeDeferredServiceAttribution(
+              { ...checkpoint.deferred, verifiedCost: checkpoint.verifiedCost },
+              cumulative,
+            ),
+          }
+        : {}),
+    };
+  }
+
+  /**
    * See `_commitLive` for a dropped commit. `checkpoint`, when supplied, stores
    * updated worker-credit and/or deferred-attribution state in the same write
    * as the authorization against one shared `verifiedCost`.
@@ -2101,23 +2128,7 @@ export class BuyerPaymentManager {
       latestBuyerSig: spendingAuthSig,
       latestSpendingAuthSig: spendingAuthSig,
       latestMetadata: encodedMetadata,
-      ...(checkpoint?.workerDue !== undefined
-        ? {
-            workerCreditDue: this._encodeWorkerCredit(
-              channel.peerId,
-              { due: checkpoint.workerDue, verifiedCost: checkpoint.verifiedCost },
-              cumulativeAmount,
-            ),
-          }
-        : {}),
-      ...(checkpoint?.deferred !== undefined
-        ? {
-            deferredServiceAttribution: encodeDeferredServiceAttribution(
-              { ...checkpoint.deferred, verifiedCost: checkpoint.verifiedCost },
-              cumulativeAmount,
-            ),
-          }
-        : {}),
+      ...this._checkpointFields(channel.peerId, cumulativeAmount, checkpoint),
       updatedAt: Date.now(),
     }, sanitizedMetadata);
     if (outcome !== 'committed') return outcome;
@@ -2187,11 +2198,20 @@ export class BuyerPaymentManager {
     // route-scoped quotes bind strictly to that provider + service, and the
     // unbound defaults merge is clamped to at most the announced defaults.
     this._liveTokenQuotes.delete(sellerPeerId);
-    const metadataTimestamp = metadataTimestampOf(metadataArg);
+    const incomingTimestamp = metadataTimestampOf(metadataArg);
+    const installedTimestamp = this._sessionPricingTimestamp.get(sellerPeerId) ?? null;
+    const preserveInstalledMetadata = isOlderMetadataTimestamp(incomingTimestamp, installedTimestamp);
+    const effectiveTimestamp = preserveInstalledMetadata ? installedTimestamp : incomingTimestamp;
     if (pricingMap) {
+      const installedAnnounced = preserveInstalledMetadata
+        ? this._announcedSessionPricing.get(sellerPeerId)
+        : undefined;
+      const announcedMap = cloneSessionPricingMap(installedAnnounced ?? pricingMap);
       const liveQuote = pricingMap.liveQuote;
       const liveQuoteCeiling = liveQuote
-        ? (liveQuote.announcedSnapshot ?? announcedPricingFor(pricingMap, liveQuote.provider, liveQuote.service))
+        ? (preserveInstalledMetadata
+          ? announcedPricingFor(announcedMap, liveQuote.provider, liveQuote.service)
+          : (liveQuote.announcedSnapshot ?? announcedPricingFor(announcedMap, liveQuote.provider, liveQuote.service)))
         : null;
       const validLiveQuote = liveQuote
         && liveQuoteCeiling
@@ -2199,7 +2219,6 @@ export class BuyerPaymentManager {
         && !sameEffectiveServicePricing(liveQuote.pricing, liveQuoteCeiling)
         ? liveQuote
         : undefined;
-      const announcedMap = cloneSessionPricingMap(pricingMap);
       const defaults = (!validLiveQuote && pricing)
         ? clampPricingToCeiling({ ...announcedMap.defaults, ...pricing }, announcedMap.defaults)
         : announcedMap.defaults;
@@ -2208,13 +2227,13 @@ export class BuyerPaymentManager {
         defaults,
       });
       this._announcedSessionPricing.set(sellerPeerId, cloneSessionPricingMap(announcedMap));
-      this._sessionPricingTimestamp.set(sellerPeerId, metadataTimestamp);
+      this._sessionPricingTimestamp.set(sellerPeerId, effectiveTimestamp);
       if (validLiveQuote) {
         this._liveTokenQuotes.set(sellerPeerId, {
           ...(validLiveQuote.provider ? { provider: normalizeProvider(validLiveQuote.provider) } : {}),
           service: validLiveQuote.service,
           pricing: { ...validLiveQuote.pricing },
-          metadataTimestamp: validLiveQuote.metadataTimestamp,
+          metadataTimestamp: preserveInstalledMetadata ? effectiveTimestamp : validLiveQuote.metadataTimestamp,
           announcedSnapshot: liveQuoteCeiling ? { ...liveQuoteCeiling } : null,
         });
       }
@@ -2229,12 +2248,17 @@ export class BuyerPaymentManager {
       });
       this._announcedSessionPricing.delete(sellerPeerId);
       this._sessionPricingTimestamp.delete(sellerPeerId);
+      this._announcedUnitBilledServices.delete(sellerPeerId);
     }
-    const unitBilledServices = collectUnitBilledServices(pricingMap, metadataArg);
+    const unitBilledServices = preserveInstalledMetadata && this._announcedSessionPricing.has(sellerPeerId)
+      ? new Set(this._announcedUnitBilledServices.get(sellerPeerId) ?? [])
+      : collectUnitBilledServices(pricingMap, metadataArg);
     if (unitBilledServices.size > 0) {
       this._sessionUnitBilledServices.set(sellerPeerId, unitBilledServices);
+      if (pricingMap) this._announcedUnitBilledServices.set(sellerPeerId, new Set(unitBilledServices));
     } else {
       this._sessionUnitBilledServices.delete(sellerPeerId);
+      if (pricingMap && !preserveInstalledMetadata) this._announcedUnitBilledServices.delete(sellerPeerId);
     }
 
     const { channelId, salt, deadline } = terms;
@@ -2993,15 +3017,14 @@ export class BuyerPaymentManager {
       latestBuyerSig: spendingAuthSig,
       latestSpendingAuthSig: spendingAuthSig,
       latestMetadata: encodedMetadata,
-      workerCreditDue: this._encodeWorkerCredit(sellerPeerId, { due: credit.due, verifiedCost: nextVerifiedCost }, newAmount),
-      deferredServiceAttribution: encodeDeferredServiceAttribution(
-        {
+      ...this._checkpointFields(sellerPeerId, newAmount, {
+        verifiedCost: nextVerifiedCost,
+        workerDue: credit.due,
+        deferred: {
           queue: deferredQueue,
-          verifiedCost: nextVerifiedCost,
           priceMismatchExcess: this._priceMismatchExcess.get(sellerPeerId) ?? 0n,
         },
-        newAmount,
-      ),
+      }),
       updatedAt: Date.now(),
     }, newMeta);
     if (outcome !== 'committed') throw writeDropped(sellerPeerId);
@@ -3078,7 +3101,6 @@ export class BuyerPaymentManager {
     report: UnitBillingUsageReportV1,
     sellerTotalCost: bigint,
     counts: NeedAuthTokenCounts,
-    explicitFresh: bigint | undefined,
     requestBilling: BuyerRequestBillingEntry | undefined,
     pricing: ServicePricing | null | undefined,
     tolerance: number,
@@ -3091,7 +3113,7 @@ export class BuyerPaymentManager {
     if (sellerTotalCost < 0n) {
       throw new Error(`Seller unit billing cost ${sellerTotalCost} must not be negative`);
     }
-    const { costUsdc: tokenEstimate, priced: tokenPriced } = priceNeedAuthTokens(counts, explicitFresh, pricing);
+    const { costUsdc: tokenEstimate, priced: tokenPriced } = priceNeedAuthTokens(counts, pricing);
     const maxTokenAcceptable = tokenPriced
       ? maxAcceptableClaim(tokenEstimate, tolerance, { pricedBeforeRounding: true })
       : 0n;
@@ -3184,7 +3206,7 @@ export class BuyerPaymentManager {
       debugWarn(`[BuyerPayment] NeedAuth rejected: ${parsedTokens.reason}`);
       return null;
     }
-    const { tokens, explicitFresh } = parsedTokens;
+    const { tokens } = parsedTokens;
 
     const unitBillingModel = requestBilling?.unitModel;
     const buyerBillingContext = requestBilling?.context;
@@ -3204,7 +3226,6 @@ export class BuyerPaymentManager {
           payload.billingUsage,
           parsedLastRequestCost ?? 0n,
           tokens,
-          explicitFresh,
           requestBilling,
           requestBilling?.tokenPricing ?? this.getSessionPricing(sellerPeerId, buyerService, buyerBillingContext?.provider),
           tolerance,
@@ -3241,7 +3262,7 @@ export class BuyerPaymentManager {
         // subtraction via priceUsageUsdc for older sellers that don't emit the field.
         let tokenPricedUsage: { costUsdc: bigint; priced: boolean };
         try {
-          tokenPricedUsage = priceNeedAuthTokens(tokens, explicitFresh, pricing);
+          tokenPricedUsage = priceNeedAuthTokens(tokens, pricing);
         } catch (err) {
           debugWarn(`[BuyerPayment] NeedAuth rejected: invalid or overflowing token pricing: ${err instanceof Error ? err.message : err}`);
           return null;
@@ -3461,10 +3482,17 @@ export class BuyerPaymentManager {
       record = undefined;
     }
 
-    // A verified worker answer whose cost the buyer already signed ahead of
-    // (headroom from a seller prompt or a top-up): nothing new to sign, but it
-    // is counted below and its worker credited from that headroom.
-    const coveredByHeadroom = requiredCumulativeAmount <= currentCumulative && record !== undefined && workerDelivery !== undefined;
+    // A fresh claim with an open, uncounted delivery record whose raw cumulative
+    // target is already covered by signed headroom: nothing new to sign, but it
+    // must still be validated and accounted once (verifiedCost, priceMismatchExcess,
+    // deferred service attribution, and any worker credit) so skipped price
+    // mismatches cannot leak into later cumulative authorizations. A non-worker
+    // frame whose cumulative target is below lastRequestCost itself cannot
+    // include that response and stays a stale no-op (leaving the record and
+    // request service mapping intact for the real claim).
+    const coveredByHeadroom = requiredCumulativeAmount <= currentCumulative
+      && record !== undefined
+      && (workerDelivery !== undefined || requiredCumulativeAmount >= (parsedLastRequestCost ?? 0n));
     // Reject stale/lower NeedAuth (monotonicity guard)
     if (requiredCumulativeAmount <= currentCumulative && !coveredByHeadroom) {
       // A catch-up prompt (no response cost) for what is already signed but
@@ -3575,7 +3603,6 @@ export class BuyerPaymentManager {
       };
       const baseMeta = this._sanitizeMetadata(this._metadata.get(sellerPeerId));
       const workerCheck = this._creditWorkers(sellerPeerId, baseMeta, 0n, counted, currentCumulative);
-      const workerCredit = { due: workerCheck.due, verifiedCost: nextVerifiedCost };
       if (workerCheck.metadata === baseMeta) {
         // No worker to credit now: nothing is signed, and the record stays, counted at no cost, for
         // its usage. Any verified spend for its service is deferred (so a later catch-up or prompt
@@ -3594,19 +3621,13 @@ export class BuyerPaymentManager {
           await this._commitAuthorization(
             {
               ...stored,
-              ...(persistWorker ? { workerCreditDue: this._encodeWorkerCredit(sellerPeerId, workerCredit, storedAuthMax) } : {}),
-              ...(persistDeferred
-                ? {
-                    deferredServiceAttribution: encodeDeferredServiceAttribution(
-                      {
-                        queue: deferredQueue,
-                        verifiedCost: nextVerifiedCost,
-                        priceMismatchExcess: nextPriceMismatchExcess,
-                      },
-                      storedAuthMax,
-                    ),
-                  }
-                : {}),
+              ...this._checkpointFields(sellerPeerId, storedAuthMax, {
+                verifiedCost: nextVerifiedCost,
+                workerDue: persistWorker ? workerCheck.due : undefined,
+                deferred: persistDeferred
+                  ? { queue: deferredQueue, priceMismatchExcess: nextPriceMismatchExcess }
+                  : undefined,
+              }),
               updatedAt: Date.now(),
             },
             baseMeta,
@@ -3631,10 +3652,9 @@ export class BuyerPaymentManager {
         drained.metadata,
         service,
         usage,
-        effectiveClaimedCost,
+        verifiedCostDelta,
         signedAmount,
         deferredQueue,
-        verifiedCostDelta,
       );
       const creditMeta: SpendingAuthMetadata = workerCheck.metadata.workers === usageMeta.workers
         ? usageMeta
@@ -3736,18 +3756,14 @@ export class BuyerPaymentManager {
       effectiveAmount,
     );
     const deferredQueue = drained.queue;
-    // Attribute the response's claim (capped at priceCappedCost when pure price
-    // mismatch stripped the excess) up to max(verifiedCostDelta, remainingDelta)
-    // where remainingDelta is signedDelta after draining older FIFO entries
-    // (never unrelated catch-up or headroom, never unverified overdraft excess,
-    // and never above effectiveAmount). Any clipped remainder of that desired
-    // amount (e.g. at a reserve ceiling or behind older FIFO deferred entries)
-    // is deferred so a later SpendingAuth drains it once signed room opens.
-    const remainingDelta = signedDelta > drained.drained ? signedDelta - drained.drained : 0n;
-    const desiredBound = verifiedCostDelta > remainingDelta ? verifiedCostDelta : remainingDelta;
-    const desiredServiceAmount = deliveredResponse && effectiveClaimedCost > 0n
-      ? (effectiveClaimedCost < desiredBound ? effectiveClaimedCost : desiredBound)
-      : 0n;
+    // Cap named-service attribution AND deferral for a response at
+    // verifiedCostDelta (including record-capped and reserve-capped paths).
+    // Extra signed headroom (e.g. overdraft window or catch-up advance) never
+    // goes to a named service and stays unattributed. Any clipped portion of
+    // verifiedCostDelta (e.g. at a reserve ceiling or behind older FIFO
+    // deferred entries) is deferred so a later SpendingAuth drains it once
+    // signed room opens.
+    const desiredServiceAmount = deliveredResponse ? verifiedCostDelta : 0n;
     const serviceAmountDelta = this._capAndDeferServiceAmount(
       drained.metadata,
       buyerService,
@@ -4668,6 +4684,28 @@ export class BuyerPaymentManager {
   }
 
   /**
+   * Return the latest accepted announced pricing snapshot for `sellerPeerId`
+   * when `incomingTimestamp` is strictly older than what is already installed
+   * (same timestamp ordering as `syncPeerMetadataPricing`). Returns `null` when
+   * the incoming peer view has an equal or newer timestamp or nothing is
+   * installed yet.
+   */
+  getAcceptedAnnouncedPricing(
+    sellerPeerId: string,
+    incomingTimestamp: number | null,
+  ): { pricingMap: SessionPricingMap; metadataTimestamp: number | null } | null {
+    const installedAnnounced = this._announcedSessionPricing.get(sellerPeerId);
+    const installedTimestamp = this._sessionPricingTimestamp.get(sellerPeerId) ?? null;
+    if (!installedAnnounced || !isOlderMetadataTimestamp(incomingTimestamp, installedTimestamp)) {
+      return null;
+    }
+    return {
+      pricingMap: cloneSessionPricingMap(installedAnnounced),
+      metadataTimestamp: installedTimestamp,
+    };
+  }
+
+  /**
    * Synchronize freshly discovered peer metadata pricing for a seller.
    * Ignores stale or non-newer peer views before cloning, clears any live 402
    * token quote superseded by fresh discovery metadata (newer
@@ -4685,7 +4723,8 @@ export class BuyerPaymentManager {
     const hasSessionState = this._sessionPricing.has(sellerPeerId)
       || this._liveTokenQuotes.has(sellerPeerId)
       || this.getActiveSession(sellerPeerId) != null;
-    if (!hasSessionState) return;
+    const hasAcceptedSnapshot = this._announcedSessionPricing.has(sellerPeerId);
+    if (!hasSessionState && !hasAcceptedSnapshot) return;
 
     const installedTimestamp = this._sessionPricingTimestamp.get(sellerPeerId) ?? null;
     if (metadataTimestamp != null) {
@@ -4700,7 +4739,9 @@ export class BuyerPaymentManager {
     const nextMap = cloneSessionPricingMap(pricingMap);
     if (metadataTimestamp == null) {
       const installedAnnounced = this._announcedSessionPricing.get(sellerPeerId);
-      const installedUnitBilled = this._sessionUnitBilledServices.get(sellerPeerId);
+      const installedUnitBilled = hasSessionState
+        ? this._sessionUnitBilledServices.get(sellerPeerId)
+        : this._announcedUnitBilledServices.get(sellerPeerId);
       if (
         installedAnnounced != null
         && sameSessionPricingMap(installedAnnounced, nextMap)
@@ -4726,13 +4767,20 @@ export class BuyerPaymentManager {
       }
     }
 
-    this._sessionPricing.set(sellerPeerId, nextMap);
     this._announcedSessionPricing.set(sellerPeerId, cloneSessionPricingMap(nextMap));
     this._sessionPricingTimestamp.set(sellerPeerId, metadataTimestamp);
     if (nextUnitBilledServices.size > 0) {
-      this._sessionUnitBilledServices.set(sellerPeerId, nextUnitBilledServices);
+      this._announcedUnitBilledServices.set(sellerPeerId, new Set(nextUnitBilledServices));
     } else {
-      this._sessionUnitBilledServices.delete(sellerPeerId);
+      this._announcedUnitBilledServices.delete(sellerPeerId);
+    }
+    if (hasSessionState) {
+      this._sessionPricing.set(sellerPeerId, nextMap);
+      if (nextUnitBilledServices.size > 0) {
+        this._sessionUnitBilledServices.set(sellerPeerId, nextUnitBilledServices);
+      } else {
+        this._sessionUnitBilledServices.delete(sellerPeerId);
+      }
     }
   }
 
@@ -4750,21 +4798,7 @@ export class BuyerPaymentManager {
     const liveQuote = this.getLiveTokenQuote(sellerPeerId, provider, service);
     if (liveQuote) return liveQuote;
     const map = this._sessionPricing.get(sellerPeerId);
-    if (!map) return null;
-    if (provider) {
-      const normalizedProvider = normalizeProvider(provider);
-      if (service) {
-        const scoped = map.providerServices?.[normalizedProvider]?.[service];
-        if (scoped) return scoped;
-      }
-      const providerDefault = map.providerDefaults?.[normalizedProvider];
-      if (providerDefault) return providerDefault;
-    }
-    if (service) {
-      const servicePricing = map.services[service];
-      if (servicePricing) return servicePricing;
-    }
-    return map.defaults;
+    return map ? announcedPricingFor(map, provider, service || undefined) : null;
   }
 
   /** Check if a session has been confirmed via AuthAck. */
@@ -4888,19 +4922,38 @@ function cloneSessionPricingMap(pricingMap: SessionPricingMap): SessionPricingMa
   };
 }
 
+/**
+ * Whether an incoming peer view timestamp is strictly older than an already
+ * accepted metadata timestamp (a timestamp-less view is older than a
+ * timestamped snapshot; equal or newer timestamps are not older).
+ */
+function isOlderMetadataTimestamp(
+  incomingTimestamp: number | null,
+  installedTimestamp: number | null,
+): boolean {
+  if (installedTimestamp === null) return false;
+  return incomingTimestamp === null || incomingTimestamp < installedTimestamp;
+}
+
 export function announcedPricingFor(
   pricingMap: SessionPricingMap,
   provider: string | undefined,
-  service: string,
+  service: string | undefined,
 ): ServicePricing {
   if (provider) {
     const normalized = normalizeProvider(provider);
-    const scoped = pricingMap.providerServices?.[normalized]?.[service];
-    if (scoped) return scoped;
+    if (service !== undefined) {
+      const scoped = pricingMap.providerServices?.[normalized]?.[service];
+      if (scoped) return scoped;
+    }
     const providerDefault = pricingMap.providerDefaults?.[normalized];
     if (providerDefault) return providerDefault;
   }
-  return pricingMap.services[service] ?? pricingMap.defaults;
+  if (service !== undefined) {
+    const servicePricing = pricingMap.services[service];
+    if (servicePricing) return servicePricing;
+  }
+  return pricingMap.defaults;
 }
 
 function sameServicePricingRecord(

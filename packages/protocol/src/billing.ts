@@ -234,6 +234,38 @@ export function unitUsageFromReport(report: UnitBillingUsageReportV1): UnitBilli
 
 /** A 32-bit float's significand keeps 23 bits: its rounding gap is at most one part in 2^23. */
 const FLOAT32_ULP_DENOM = 1n << 23n;
+const FLOAT64_VIEW = new DataView(new ArrayBuffer(8));
+const FLOAT64_EXP_BIAS = 1023;
+const FLOAT64_FRAC_BITS = 52;
+const FLOAT64_MANTISSA_MASK = (1n << 52n) - 1n;
+const FLOAT64_IMPLICIT_BIT = 1n << 52n;
+const MAX_UINT256 = (1n << 256n) - 1n;
+
+/**
+ * Scale a positive bigint `buyerCost` by a finite positive IEEE-754 double
+ * `multiplier` using exact rational decomposition (`numerator * 2^shift`) and
+ * bigint ceiling division, with zero float conversion of `buyerCost`.
+ * Returns `null` when the product would overflow `uint256`.
+ */
+function scaleCostCeil(buyerCost: bigint, multiplier: number): bigint | null {
+  if (multiplier === 1) return buyerCost <= MAX_UINT256 ? buyerCost : null;
+  FLOAT64_VIEW.setFloat64(0, multiplier, false);
+  const bits = FLOAT64_VIEW.getBigUint64(0, false);
+  const biasedExp = Number((bits >> 52n) & 0x7ffn);
+  const frac = bits & FLOAT64_MANTISSA_MASK;
+  const numerator = biasedExp === 0 ? frac : (FLOAT64_IMPLICIT_BIT | frac);
+  const shift = (biasedExp === 0 ? 1 : biasedExp) - FLOAT64_EXP_BIAS - FLOAT64_FRAC_BITS;
+  if (shift >= 0) {
+    // Reject huge positive exponents before shifting so absurd multipliers like
+    // Number.MAX_VALUE fail closed immediately without allocating huge bigints.
+    if (shift > 256) return null;
+    const scaled = (buyerCost * numerator) << BigInt(shift);
+    return scaled <= MAX_UINT256 ? scaled : null;
+  }
+  const denomShift = BigInt(-shift);
+  const scaled = (buyerCost * numerator + (1n << denomShift) - 1n) >> denomShift;
+  return scaled <= MAX_UINT256 ? scaled : null;
+}
 
 export interface MaxAcceptableClaimOptions {
   /**
@@ -252,8 +284,8 @@ export interface MaxAcceptableClaimOptions {
  * `1 + ceil(buyerCost / 2^23)` base units above it. Nothing is acceptable for
  * work the buyer prices at zero, unless `pricedBeforeRounding` says it met a
  * positive rate: then the seller may still round it to one base unit. A
- * negative cost, or a multiplier that is zero, negative or not finite, accepts
- * nothing.
+ * negative cost, or a multiplier that is zero, negative, not finite, or
+ * overflows `uint256`, accepts nothing.
  */
 export function maxAcceptableClaim(
   buyerCost: bigint,
@@ -262,11 +294,11 @@ export function maxAcceptableClaim(
 ): bigint {
   if (buyerCost < 0n || !Number.isFinite(multiplier) || multiplier <= 0) return 0n;
   if (buyerCost === 0n) return options?.pricedBeforeRounding === true ? 1n : 0n;
-  const scaled = Math.ceil(Number(buyerCost) * multiplier);
-  // A finite but absurd multiplier can still overflow the product: fail closed.
-  if (!Number.isFinite(scaled)) return 0n;
+  const scaled = scaleCostCeil(buyerCost, multiplier);
+  if (scaled === null) return 0n;
   const allowance = 1n + (buyerCost + FLOAT32_ULP_DENOM - 1n) / FLOAT32_ULP_DENOM;
-  return BigInt(scaled) + allowance;
+  const total = scaled + allowance;
+  return total <= MAX_UINT256 ? total : 0n;
 }
 
 /** What the buyer made of a seller's unit usage report that passed validation. */

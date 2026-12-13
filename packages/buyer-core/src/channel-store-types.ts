@@ -89,6 +89,16 @@ export interface StoredChannel {
    * Never placed in signed SpendingAuthMetadata or sent on the wire.
    */
   deferredServiceAttribution?: string | null;
+  /**
+   * Buyer side: local-only committed floor (`max(signedCumulative, onChainSettled)`,
+   * bigint as decimal string) persisted on a channel right before retiring it as
+   * `ghost` for a same-seller stripped-excess replacement. Lets a restarted buyer
+   * rebuild the superseded-channel link (`{ channelId: sessionId, committedFloor }`),
+   * re-verify the channel on-chain before crediting its releasable reserve, and
+   * clear it (`null`) once replacement succeeds or the chain shows it closed.
+   * Never placed in signed SpendingAuthMetadata or sent on the wire.
+   */
+  supersededCommittedFloor?: string | null;
   /** Seller side: the AntseedChannels contract the channel was reserved on. */
   channelsAddress?: string | null;
   createdAt: number;
@@ -135,6 +145,12 @@ export interface BuyerChannelStore {
     channelKind?: ChannelKind,
   ): StoredChannel | null;
   getActiveChannelsByBuyer(
+    role: ChannelRole,
+    buyerEvmAddr: string,
+    channelKind?: ChannelKind,
+  ): StoredChannel[];
+  /** All channels for a given buyer (any status), newest first. Optional for custom stores. */
+  getAllChannelsByBuyer?(
     role: ChannelRole,
     buyerEvmAddr: string,
     channelKind?: ChannelKind,

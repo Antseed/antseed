@@ -103,6 +103,15 @@ describe('maxAcceptableClaim', () => {
   it('accepts nothing when a finite multiplier overflows the scaled cost', () => {
     expect(maxAcceptableClaim(100_000n, Number.MAX_VALUE)).toBe(0n);
   });
+
+  it('keeps scaling in exact bigint arithmetic above Number.MAX_SAFE_INTEGER', () => {
+    // 9007199254740995n = 2^53 + 3; Number(cost) rounds up to 9007199254740996.
+    // allowance = 1 + ceil((2^53 + 3) / 2^23) = 1 + (2^30 + 1) = 1073741826n.
+    expect(maxAcceptableClaim(9007199254740995n, 1)).toBe(9007200328482821n);
+    // 1.5x exact ceil: ceil(9007199254740995 * 3 / 2) = 13510798882111493n;
+    // + allowance 1073741826n = 13510799955853319n (float path rounds to ...3320n).
+    expect(maxAcceptableClaim(9007199254740995n, 1.5)).toBe(13510799955853319n);
+  });
 });
 
 describe('maxAcceptableClaim with pricedBeforeRounding', () => {

@@ -68,6 +68,22 @@ export class MemoryChannelStore implements BuyerChannelStore {
       .map(cloneChannel);
   }
 
+  getAllChannelsByBuyer(
+    role: ChannelRole,
+    buyerEvmAddr: string,
+    channelKind: ChannelKind = CHANNEL_KIND.PAID,
+  ): StoredChannel[] {
+    return [...this.channels.values()]
+      .filter(
+        (c) =>
+          c.role === role &&
+          sameAddress(c.buyerEvmAddr, buyerEvmAddr) &&
+          (c.channelKind ?? CHANNEL_KIND.PAID) === channelKind,
+      )
+      .sort((a, b) => (b.createdAt - a.createdAt) || (b.updatedAt - a.updatedAt))
+      .map(cloneChannel);
+  }
+
   getOneOffChannelByRequest(peerId: string, role: ChannelRole, requestId: string): StoredChannel | null {
     return this.latestMatching(
       (c) =>

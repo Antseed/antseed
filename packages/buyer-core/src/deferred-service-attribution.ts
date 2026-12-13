@@ -80,9 +80,7 @@ export function encodeDeferredServiceAttribution(
   if (queue.length === 0 && !hasVerifiedCheckpoint && !hasPriceMismatchExcess) return null;
   return JSON.stringify({
     cumulative: cumulative.toString(),
-    ...(hasVerifiedCheckpoint || queue.length > 0
-      ? { verifiedCost: verifiedCost.toString() }
-      : {}),
+    verifiedCost: verifiedCost.toString(),
     ...(hasPriceMismatchExcess ? { priceMismatchExcess: priceMismatchExcess.toString() } : {}),
     entries: queue.map(({ service, amount }) => [service, amount.toString()]),
   });

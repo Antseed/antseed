@@ -1932,8 +1932,8 @@ describe('BuyerPaymentManager', () => {
         // _priceFromWorkerUsage keeps min(6570, 5000) = 5000.
         answered(cachedUsage, 5000n);
         // workerDeliveryProblem allows 6570 (exact authenticated cost), and
-        // maxClaimForDeliveredResponse still caps verified cost and worker credit at 5002 (5000 + 2 rounding),
-        // while per-service attribution records the full 6570 claim covered by the 10,000 signed headroom.
+        // maxClaimForDeliveredResponse still caps verified cost, worker credit, and named-service attribution
+        // at 5002 (5000 + 2 rounding), leaving extra signed headroom unattributed.
         await needAuth({
           inputTokens: '1000', cachedInputTokens: '900', freshInputTokens: '100', outputTokens: '400',
           lastRequestCost: '6570', requiredCumulativeAmount: '6570',
@@ -1945,10 +1945,10 @@ describe('BuyerPaymentManager', () => {
         expect(BigInt(sent.cumulativeAmount)).toBe(10_001n);
         expect(decodeWorkerTail(sent.metadata)).toEqual([{ worker, cumulativeAmount: 5002n }]);
         expect(decodeMetadataServices(sent.metadata)).toEqual([
-          expect.objectContaining({ serviceId: id('qwen'), cumulativeAmount: 6570n, cumulativeRequestCount: 1n }),
+          expect.objectContaining({ serviceId: id('qwen'), cumulativeAmount: 5002n, cumulativeRequestCount: 1n }),
         ]);
         expect(store.getServiceTotals(channelId)).toEqual([
-          expect.objectContaining({ serviceId: id('qwen'), cumulativeAmount: '6570', cumulativeRequestCount: '1' }),
+          expect.objectContaining({ serviceId: id('qwen'), cumulativeAmount: '5002', cumulativeRequestCount: '1' }),
         ]);
       });
 
@@ -2028,28 +2028,36 @@ describe('BuyerPaymentManager', () => {
         const { sellerPeerId, answered } = await setup('seller-pool-per-req-worker-bump', cachedPricing);
         const channelId = manager.getActiveSession(sellerPeerId)!.sessionId;
 
-        // Record-capped ordinary response on other-model: buyer cost 6,000, seller reports 5,000 tokens
-        // (pricing to 15,000) and claims 15,000 -> verifiedCost = 6,002, signed = 15,000,
-        // attributed(other-model) = 15,000, worker headroom = 8,998.
-        manager.trackPoolSellerRequest(sellerPeerId, 'req-reprice');
-        manager.trackRequestService('req-reprice', 'other-model');
-        manager.recordDeliveredResponse(sellerPeerId, 'req-reprice', {
-          costUsdc: 6_000n,
-          service: 'other-model',
-          usage: { inputTokens: 2_000n, cachedInputTokens: 0n, outputTokens: 0n },
-        });
-        await manager.handleNeedAuth(sellerPeerId, {
-          channelId,
-          requestId: 'req-reprice',
-          inputTokens: '5000',
-          freshInputTokens: '5000',
-          cachedInputTokens: '0',
-          outputTokens: '0',
-          lastRequestCost: '15000',
-          requiredCumulativeAmount: '15000',
-          currentAcceptedCumulative: '0',
-          deposit: '100000',
-        }, mux);
+        // Hydrate a legacy persisted channel whose stored service totals already fill all 15,000 signed
+        // (while verifiedCost = 6,002 in workerCreditDue, leaving 8,998 worker headroom and 0 unattributed room).
+        const existing = store.getChannel(channelId)!;
+        await store.commitAuthorization(
+          {
+            ...existing,
+            authMax: '15000',
+            tokensDelivered: '2000',
+            previousConsumption: '0',
+            requestCount: 1,
+            workerCreditDue: JSON.stringify({ verifiedCost: '6002', cumulative: '15000', due: [] }),
+            updatedAt: Date.now(),
+          },
+          [{
+            serviceId: id('other-model'),
+            cumulativeAmount: 15_000n,
+            cumulativeInputTokens: 2_000n,
+            cumulativeCachedInputTokens: 0n,
+            cumulativeOutputTokens: 0n,
+            cumulativeRequestCount: 1n,
+            cumulativeOutputImages: 0n,
+            cumulativeVideoGenerations: 0n,
+            cumulativeVideoSeconds: 0n,
+            cumulativeInputCharacters: 0n,
+          }],
+        );
+        reopenManager({ maxPerRequestUsdc: 20_000n, maxReserveAmountUsdc: 100_000n });
+        manager.markWorkerSeller(sellerPeerId);
+        manager.syncPeerMetadataPricing(sellerPeerId, { defaults: cachedPricing, services: {} }, null);
+        manager.recordWorkerAttribution(sellerPeerId, 'req-pool', worker);
         expect(manager.getCumulativeAmount(sellerPeerId)).toBe(15_000n);
         expect(manager.getVerifiedCost(sellerPeerId)).toBe(6_002n);
 
