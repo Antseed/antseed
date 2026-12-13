@@ -40,3 +40,21 @@ test('an auditor off the roster is never on duty unless forced', () => {
   assert.equal(dutyTurn({ epoch: 0n, roster: [A, B], self: outsider, window, now: 3_000 }).onDuty, false)
   assert.equal(dutyTurn({ epoch: 0n, roster: [A, B], self: outsider, window, now: 3_000, force: true }).onDuty, true)
 })
+
+test('the captive window is the whole next epoch under the default clocks (no delay, no grace)', async () => {
+  const { captiveWindow } = await import('./duty.js')
+  const suiteWith = (delay: number, grace: number) => ({
+    registry: {
+      epochStartTime: async (epoch: bigint) => 10_000n + epoch * 3_600n,
+      claimDelayEpochs: async () => delay,
+      graceSeconds: async () => BigInt(grace),
+    },
+  }) as unknown as Parameters<typeof captiveWindow>[0]
+  // Epoch 5 ends at 10_000 + 6 * 3_600; with no delay and no grace it is claimable at once, and the audits that
+  // matter (`beforeClaimable` ones) can no longer be sent, but a late hit still records: the window stays open.
+  assert.deepEqual(await captiveWindow(suiteWith(0, 0), 5n), { start: 10_000 + 6 * 3_600, end: 10_000 + 7 * 3_600 })
+  // A grace inside the next epoch ends the window there.
+  assert.deepEqual(await captiveWindow(suiteWith(0, 600), 5n), { start: 10_000 + 6 * 3_600, end: 10_000 + 6 * 3_600 + 600 })
+  // A finality past the next epoch is capped at its end.
+  assert.deepEqual(await captiveWindow(suiteWith(2, 0), 5n), { start: 10_000 + 6 * 3_600, end: 10_000 + 7 * 3_600 })
+})

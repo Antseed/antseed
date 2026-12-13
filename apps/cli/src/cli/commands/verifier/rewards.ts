@@ -20,6 +20,7 @@ interface RewardsOptions {
   rpcUrl?: string
   settle?: boolean
   force?: boolean
+  legacy?: boolean
 }
 
 /** Emission rewards are ANTS, an 18-decimal ERC-20. */
@@ -54,11 +55,14 @@ export function registerVerifierRewardsCommand(verifierCmd: Command): void {
     .option('--rpc-url <url>', 'Base JSON-RPC URL override')
     .option('--settle', 'V2: also settle each listed claimable epoch\'s unpaid remainder, when it is this auditor\'s turn')
     .option('--force', 'V2: with --settle, settle without waiting for this auditor\'s turn')
+    .option('--legacy', 'show (and with --claim, claim) the M003 KBF audits contract\'s rewards on a network with the V2 contracts')
     .action(async (options: RewardsOptions, command: Command) => {
       const globalOptions = getGlobalOptions(command)
       const config = await loadConfig(globalOptions.config)
       const epochs = parseEpochList(options.epochs)
-      const suite = createVerificationSuite(config, options.rpcUrl ? { rpcUrl: String(options.rpcUrl) } : {})
+      if (options.legacy && (options.settle || options.force)) throw new Error('--settle and --force are V2 only; drop --legacy')
+      // M003 rewards stay claimable after V2 is deployed: --legacy reads them instead of V2's.
+      const suite = options.legacy ? null : createVerificationSuite(config, options.rpcUrl ? { rpcUrl: String(options.rpcUrl) } : {})
       if (suite) {
         await v2Rewards({ suite, config, dataDir: globalOptions.dataDir, epochs, options })
         return

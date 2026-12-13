@@ -248,8 +248,8 @@ test('watch --no-submit refuses --keystore without --auditor instead of unlockin
   }
 })
 
-test('a submitting watch ends each tick with the V2 duties only when V2 is configured', () => {
+test('a submitting watch starts each tick with the V2 duties only when V2 is configured', () => {
   assert.deepEqual(watchSteps({}, false), ['run', 'submit'])
-  assert.deepEqual(watchSteps({}, true), ['run', 'submit', 'duties'])
+  assert.deepEqual(watchSteps({}, true), ['duties', 'run', 'submit'])
   assert.deepEqual(watchSteps({ submit: false }, true), ['run'])
 })

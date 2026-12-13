@@ -1,7 +1,7 @@
 import { mkdir, readFile, writeFile } from 'node:fs/promises'
 import { dirname, join } from 'node:path'
-import { bytesToHex, type PeerInfo, type TokenPricingUsdPerMillion } from '@antseed/node'
-import { encodeMetadata as encodePeerMetadata } from '@antseed/node/discovery'
+import { bytesToHex, hexToBytes, verifySignature, type PeerInfo, type TokenPricingUsdPerMillion } from '@antseed/node'
+import { decodeMetadata, encodeMetadata as encodePeerMetadata, encodeMetadataForSigning } from '@antseed/node/discovery'
 import { serviceHash } from '@antseed/node/payments'
 import type { AuditPriceCap } from '../../audit-price.js'
 import type { ModelUsageShare } from '../../usage-share.js'
@@ -90,6 +90,44 @@ export function captureSignedOffer(peer: PeerInfo, service: string, pricing: Tok
   return { peerId: peer.peerId, service, pricing: { ...pricing }, signedMetadata: signed, metadataVersion: metadata.version, receivedAt: now }
 }
 
+const samePrice = (left: number | null | undefined, right: number | null | undefined) => (left ?? null) === (right ?? null)
+
+/**
+ * Why a captured offer is not the seller's word, or null when it is: its signed metadata decodes, is signed by the
+ * offer's peer (either service order a seller may sign in), announces the offer's service, and prices it as the offer
+ * says. A record on any other offer is `inconclusive`, never a flag: the evidence must not be the auditor's word.
+ */
+export function signedOfferProblem(offer: Pick<SignedOfferV1, 'peerId' | 'service' | 'pricing' | 'signedMetadata'>): string | null {
+  let metadata: ReturnType<typeof decodeMetadata>
+  try {
+    metadata = decodeMetadata(hexToBytes(offer.signedMetadata.replace(/^0x/, '')))
+  } catch (error) {
+    return `its signed metadata does not decode (${error instanceof Error ? error.message : String(error)})`
+  }
+  const bare = (peerId: string) => peerId.toLowerCase().replace(/^0x/, '')
+  if (bare(metadata.peerId) !== bare(offer.peerId)) return 'its signed metadata is another peer\'s'
+  if (!metadata.signature) return 'its metadata is not signed'
+  let signature: Uint8Array
+  try {
+    signature = hexToBytes(metadata.signature)
+  } catch {
+    return 'its metadata signature is not hex'
+  }
+  const signed = verifySignature(metadata.peerId, signature, encodeMetadataForSigning(metadata))
+    || verifySignature(metadata.peerId, signature, encodeMetadataForSigning(metadata, { serviceOrder: 'code-unit' }))
+  if (!signed) return 'its metadata signature is not the peer\'s'
+  const service = offer.service.trim()
+  const provider = metadata.providers.find((entry) => entry.services.some((name) => name.trim() === service))
+  if (!provider) return `its signed metadata does not announce ${service}`
+  const pricing = provider.servicePricing?.[service] ?? provider.defaultPricing
+  if (!samePrice(pricing.inputUsdPerMillion, offer.pricing.inputUsdPerMillion)
+    || !samePrice(pricing.outputUsdPerMillion, offer.pricing.outputUsdPerMillion)
+    || !samePrice(pricing.cachedInputUsdPerMillion, offer.pricing.cachedInputUsdPerMillion)) {
+    return `its signed metadata prices ${service} otherwise than the offer`
+  }
+  return null
+}
+
 /** Judges one offer. */
 export function judgeExcessivePrice(input: {
   epoch: bigint
@@ -129,6 +167,8 @@ export function judgeExcessivePrice(input: {
     return { ...base, outcome: 'not-applicable', reason: `${input.model} had ${usage.shareBps} bps of epoch ${usage.epoch}'s settled volume, not more than 10%` }
   }
   if (!input.cap) return { ...base, outcome: 'inconclusive', reason: `no reference price for ${input.model}` }
+  const unsigned = signedOfferProblem(input.offer)
+  if (unsigned) return { ...base, outcome: 'inconclusive', reason: `the offer is not verifiable: ${unsigned}` }
   const reference = input.cap.reference
   const offer = input.offer.pricing
   const over: string[] = []
@@ -172,7 +212,10 @@ export function capturedOffersPath(evidenceDir: string, runId: string): string {
   return join(evidenceDir, 'runs', `${runId}.offers.json`)
 }
 
-/** Collects one offer per (peer, service, model) during a run. */
+/**
+ * Collects one offer per (peer, service, model) during a run. Bounded by what the buyer sees: one signed metadata
+ * blob per seller, service and audited model (a few KB each), so a run's file stays small whatever it audits.
+ */
 export class OfferCapture {
   private readonly offers = new Map<string, CapturedOfferV1>()
 

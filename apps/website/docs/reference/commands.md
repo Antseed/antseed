@@ -383,7 +383,14 @@ Run KBF audits of sellers' model claims (one of the first of many [verification 
 | `antseed verifier logs` | List this auditor's automatic daily logs (kept 14 days), or pack them, with secrets removed, into one `.log.gz` file to share | `--bundle`, `--days <n>` (7, newest daily logs to bundle), `--out <path>` |
 | `antseed verifier overview` | Write the seller × model overview page of an epoch from all its runs, with the reason for every inconclusive or skipped result | `--epoch <n>`, `--run <ids...>` |
 | `antseed verifier submit` | Publish evidence and submit one audit per model for the whole current epoch (approved auditors); only results not already on-chain are sent, and a model with nothing new is skipped | `--run-id <id>` (one run only), `--dry-run`, `--no-publish-ipfs`, `--publish-only`, `--auditor <address>`, `--keystore <path>`, `--yes`, `--rpc-url`, `--skip-version-check` |
-| `antseed verifier rewards` | Credits and pending ANTS per epoch; claim finished epochs | `--epochs <list>`, `--claim`, `--yes`, `--auditor <address>`, `--rpc-url` |
+| `antseed verifier rewards` | Credits and pending ANTS per epoch; claim finished epochs. With the V2 verification contracts it reads their rewards, and `--settle` also pays a claimable epoch's unpaid remainder on your turn; `--legacy` reads the earlier KBF audits contract's rewards instead | `--epochs <list>`, `--claim`, `--yes`, `--auditor <address>`, `--rpc-url`, `--settle`, `--force`, `--legacy` |
+| `antseed verifier epoch record` | V2: record this epoch's first block on the epoch boundaries contract, when it is your turn | `--epoch <n>`, `--force`, `--keystore <path>`, `--rpc-url` |
+| `antseed verifier epoch show` | V2: an epoch's recorded first block and block period | `--epoch <n>`, `--rpc-url` |
+| `antseed verifier captive scan` | V2: find the sellers whose usage came from captive buyers in a finished epoch; sends nothing | `--epoch <n>`, `--agents <ids>`, `--keystore <path>`, `--rpc-url` |
+| `antseed verifier captive submit` | V2: witness and finalize the captive-base audits of a finished epoch, when it is your turn | `--epoch <n>`, `--agents <ids>`, `--force`, `--keystore <path>`, `--rpc-url` |
+| `antseed verifier tee attest` | V2: attest an agent's TEE level from a verification result; refused when you own the agent or its payout | `--agent <id>`, `--result <file>`, `--keystore <path>`, `--rpc-url` |
+| `antseed verifier duties` | V2: the turn-based duties (epoch boundary, captive audits, reward remainders); `verifier watch` runs them first each tick | `--force`, `--keystore <path>`, `--rpc-url`, `--yes`, `--skip-version-check` |
+| `antseed verifier v2-status` | V2: your roles, the epoch, its audit window and the billing check severities | `--auditor <address>`, `--rpc-url` |
 | `antseed verifier check <model>` | Re-run the latest published audit against any endpoint. Exit code 0 `SAME`, 2 `DIFF`, 3 `UNDETERMINED` | `--base-url <url>`, `--target-model <id>`, `--protocol openai\|anthropic`, `--api-key-env` (`VERIFY_API_KEY`), `--audit <ipfs://cid>`, `--ipfs-gateway`, `--out <file>`, `--json` |
 
 </CommandTable>

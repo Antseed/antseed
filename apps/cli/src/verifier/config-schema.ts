@@ -248,6 +248,12 @@ export const VerifierConfigSchema = strictObject({
    * Default 1.5; at least 1.
    */
   excessivePriceRatio: z.number().finite().min(1, 'must be at least 1').optional(),
+  /**
+   * How many blocks before an epoch the excessive-price check reads settlements, for each channel's last settlement
+   * before the epoch (default: two weeks of blocks). A channel idle for longer counts its first settlement in the
+   * epoch in full. The epoch's volume is read once and kept in the evidence dir's `chain-cache/settled-volume/`.
+   */
+  predecessorLookbackBlocks: positiveIntegerSchema.optional(),
   contrastSelection: VerifierContrastSelectionSchema.optional(),
   upstreams: z.record(z.string(), VerifierUpstreamSchema).optional(),
   referenceEndpoint: VerifierReferenceEndpointSchema.optional(),

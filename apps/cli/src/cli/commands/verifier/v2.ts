@@ -55,34 +55,76 @@ function parseAgents(value: string | undefined): bigint[] | undefined {
   })
 }
 
+/** How many epochs back `verifier duties` looks for an unsettled reward remainder, past the claim delay. */
+export const REMAINDER_LOOKBACK_EPOCHS = 8n
+
+/** The epochs whose remainders a duties tick checks, oldest first: from the rewards' first epoch, at most the lookback. */
+export function remainderEpochs(input: { current: bigint; first: bigint; delay: bigint }): bigint[] {
+  const back = input.delay + REMAINDER_LOOKBACK_EPOCHS
+  const from = input.current > back && input.current - back > input.first ? input.current - back : input.first
+  const epochs: bigint[] = []
+  for (let epoch = from; epoch < input.current; epoch += 1n) epochs.push(epoch)
+  return epochs
+}
+
+/**
+ * One duty, on its own: a duty that throws is printed and reported as refused, and the duties after it still run (a
+ * failing boundary read must not cost the tick its captive audits or remainders).
+ */
+async function isolated(name: string, work: () => Promise<PublishOutcome[]>): Promise<PublishOutcome[]> {
+  try {
+    return await work()
+  } catch (error) {
+    const failed: PublishOutcome = { status: 'refused', reason: `failed: ${error instanceof Error ? error.message : String(error)}` }
+    print(name, failed)
+    return [failed]
+  }
+}
+
 /** The duties one `verifier watch` tick runs: the boundary of this epoch, the captive audits of the last, remainders. */
-export async function runDuties(input: { config: AntseedConfig; suite: VerificationV2Suite; signer: Awaited<ReturnType<typeof resolveAuditorSigner>>['wallet']; force?: boolean }): Promise<PublishOutcome[]> {
+export async function runDuties(input: {
+  config: AntseedConfig
+  suite: VerificationV2Suite
+  signer: Awaited<ReturnType<typeof resolveAuditorSigner>>['wallet']
+  force?: boolean
+  /** `--rpc-url`: the usage-accounting reads go to the same RPC as the suite. */
+  rpcUrl?: string
+}): Promise<PublishOutcome[]> {
   const { suite, signer } = input
-  const results: PublishOutcome[] = []
+  const force = input.force === true
   const now = await chainNow(suite)
   const current = await suite.registry.currentEpoch()
-  const boundary = await recordEpochBoundary({ suite, signer, now, force: input.force === true })
-  print('epoch boundary', boundary)
-  results.push(boundary)
+  const results: PublishOutcome[] = []
+  results.push(...await isolated('epoch boundary', async () => {
+    const boundary = await recordEpochBoundary({ suite, signer, now, force })
+    print('epoch boundary', boundary)
+    return [boundary]
+  }))
   if (current > 0n) {
-    const crypto = requireCryptoConfig(input.config)
-    const captive = await runCaptiveAudits({
-      suite, usage: createUsageAccountingClient(input.config), signer, epoch: current - 1n, now, force: input.force === true,
-      ...(crypto.usageAccountingDeployBlock !== undefined ? { usageDeployBlock: crypto.usageAccountingDeployBlock } : {}),
-    })
-    print(`captive epoch ${current - 1n}`, captive.duty)
-    for (const agent of captive.agents) print(`captive agent ${agent.agentId}`, agent)
-    results.push(captive.duty, ...captive.agents)
+    results.push(...await isolated(`captive epoch ${current - 1n}`, async () => {
+      const crypto = requireCryptoConfig(input.config, input.rpcUrl ? { rpcUrl: input.rpcUrl } : {})
+      const captive = await runCaptiveAudits({
+        suite, usage: createUsageAccountingClient(input.config, input.rpcUrl), signer, epoch: current - 1n, now, force,
+        ...(crypto.usageAccountingDeployBlock !== undefined ? { usageDeployBlock: crypto.usageAccountingDeployBlock } : {}),
+        ...(input.config.verifier?.logQueryChunkBlocks ? { chunkBlocks: input.config.verifier.logQueryChunkBlocks } : {}),
+      })
+      print(`captive epoch ${current - 1n}`, captive.duty)
+      for (const agent of captive.agents) print(`captive agent ${agent.agentId}`, agent)
+      return [captive.duty, ...captive.agents]
+    }))
   }
-  // Every claimable epoch since the rewards started whose remainder is still unsettled, oldest first, a few per tick.
-  const first = await suite.rewards.firstEpoch()
-  const delay = BigInt(await suite.registry.claimDelayEpochs())
-  for (let epoch = current > delay + 8n ? current - delay - 8n : first; epoch < current && epoch >= first; epoch += 1n) {
-    if (!await suite.rewards.isClaimable(epoch) || await suite.rewards.epochRemainderSettled(epoch)) continue
-    const settled = await settleRewardsRemainder({ suite, signer, epoch, now, force: input.force === true })
-    if (settled.status !== 'skipped') print(`rewards epoch ${epoch}`, settled)
-    results.push(settled)
-  }
+  // Every claimable epoch since the rewards started whose remainder is still unsettled, oldest first.
+  results.push(...await isolated('rewards remainders', async () => {
+    const [first, delay] = await Promise.all([suite.rewards.firstEpoch(), suite.registry.claimDelayEpochs()])
+    const settledNow: PublishOutcome[] = []
+    for (const epoch of remainderEpochs({ current, first, delay: BigInt(delay) })) {
+      if (!await suite.rewards.isClaimable(epoch) || await suite.rewards.epochRemainderSettled(epoch)) continue
+      const settled = await settleRewardsRemainder({ suite, signer, epoch, now, force })
+      if (settled.status !== 'skipped') print(`rewards epoch ${epoch}`, settled)
+      settledNow.push(settled)
+    }
+    return settledNow
+  }))
   return results
 }
 
@@ -143,10 +185,11 @@ export function registerVerifierV2Commands(verifier: Command): void {
         const agents = parseAgents(options.agents)
         const crypto = requireCryptoConfig(config, options.rpcUrl ? { rpcUrl: String(options.rpcUrl) } : {})
         const result = await runCaptiveAudits({
-          suite, usage: createUsageAccountingClient(config), signer: wallet, epoch: target, now: await chainNow(suite),
+          suite, usage: createUsageAccountingClient(config, options.rpcUrl ? String(options.rpcUrl) : undefined), signer: wallet, epoch: target, now: await chainNow(suite),
           force: options.force === true, dryRun,
           ...(agents ? { agents } : {}),
           ...(crypto.usageAccountingDeployBlock !== undefined ? { usageDeployBlock: crypto.usageAccountingDeployBlock } : {}),
+          ...(config.verifier?.logQueryChunkBlocks ? { chunkBlocks: config.verifier.logQueryChunkBlocks } : {}),
         })
         print(`captive epoch ${target}`, result.duty)
         for (const agent of result.agents) print(`agent ${agent.agentId}`, agent)
@@ -183,12 +226,13 @@ export function registerVerifierV2Commands(verifier: Command): void {
     .option('--keystore <path>', 'sign with this encrypted JSON keystore')
     .option('--rpc-url <url>', 'Base JSON-RPC URL override')
     .option('--yes', 'accepted for `verifier watch`; duties never prompt')
+    .option('--skip-version-check', 'accepted for `verifier watch`; the duties follow the contracts, not the audit rules, so there is no release check')
     .action(async (options: ChainOptions, command: Command) => {
       const globals = getGlobalOptions(command)
       const config = await loadConfig(globals.config)
       const suite = requireSuite(config, options)
       const { wallet } = await resolveAuditorSigner({ config: config.verifier, dataDir: globals.dataDir, ...(options.keystore ? { keystoreFlag: options.keystore } : {}) })
-      const results = await runDuties({ config, suite, signer: wallet, force: options.force === true })
+      const results = await runDuties({ config, suite, signer: wallet, force: options.force === true, ...(options.rpcUrl ? { rpcUrl: String(options.rpcUrl) } : {}) })
       if (results.some((entry) => entry.status === 'refused')) process.exitCode = 1
     })
 

@@ -2,7 +2,7 @@ import assert from 'node:assert/strict'
 import test from 'node:test'
 import { AbiCoder, getAddress } from 'ethers'
 import { encodeMetadata, getServiceMetadataId } from '@antseed/node/payments'
-import { channelPredecessors, decodeSettledServices, modelUsageShare, serviceRevenueBySeller, settledVolume, type ChannelSettledLog } from './usage-share.js'
+import { channelPredecessors, decodeSettledServices, modelUsageShare, readSettledVolume, serviceRevenueBySeller, settledVolume, type ChannelSettledLog } from './usage-share.js'
 
 const SELLER_A = '0x' + 'a1'.repeat(20)
 const SELLER_B = '0x' + 'b2'.repeat(20)
@@ -85,22 +85,50 @@ test('orders logs by block and log index before subtracting', () => {
   assert.equal(revenue.get(getAddress(SELLER_A))!.get(getServiceMetadataId('model-a').toLowerCase()), 300n)
 })
 
-test('a channel\'s exact predecessor, read by id, sets its starting point however long ago it settled', async () => {
+test('one sweep before the window sets each window channel\'s starting point', () => {
   const window = { fromBlock: 1_000_000, toBlock: 1_000_100 }
   const inWindow = [log('01', SELLER_A, v5([['model-a', 1_500n]]), 1_000_050)]
-  const history: Record<string, ChannelSettledLog[]> = {
-    ['0x' + '01'.repeat(32)]: [
-      log('01', SELLER_A, v5([['model-a', 400n]]), 10),
-      // A later settlement that left model-a out: its last amount still stands.
-      log('01', SELLER_A, v5([['model-b', 50n]]), 20),
-      log('01', SELLER_A, v5([['model-a', 1_000n]]), 500_000),
-    ],
-  }
-  const predecessors = await channelPredecessors(async (channel, toBlock) => (history[channel] ?? []).filter((entry) => entry.blockNumber <= toBlock), inWindow, window.fromBlock)
+  const lookback = [
+    log('01', SELLER_A, v5([['model-a', 400n]]), 900_010),
+    // A later settlement that left model-a out: its last amount still stands.
+    log('01', SELLER_A, v5([['model-b', 50n]]), 900_020),
+    log('01', SELLER_A, v5([['model-a', 1_000n]]), 950_000),
+    // Another channel that does not settle in the window is not a predecessor of anything.
+    log('02', SELLER_B, v5([['model-a', 9_000n]]), 950_001),
+  ]
+  const predecessors = channelPredecessors(lookback, inWindow, window.fromBlock)
+  assert.deepEqual([...predecessors.keys()], ['0x' + '01'.repeat(32)])
   const revenue = serviceRevenueBySeller(inWindow, window, predecessors)
   assert.equal(revenue.get(getAddress(SELLER_A))!.get(getServiceMetadataId('model-a').toLowerCase()), 500n)
-  // Without it the whole cumulative amount would count.
+  // A channel idle for longer than the sweep counts its whole cumulative amount (an over-count, never an under-count).
   assert.equal(serviceRevenueBySeller(inWindow, window).get(getAddress(SELLER_A))!.get(getServiceMetadataId('model-a').toLowerCase()), 1_500n)
+})
+
+test('the settled volume is read in two bounded scans, however many channels settled', async () => {
+  const window = { fromBlock: 2_000, toBlock: 2_999 }
+  const channels = Array.from({ length: 300 }, (_, index) => index.toString(16).padStart(2, '0').slice(-2) + index.toString(16).padStart(4, '0'))
+  const inWindow = channels.map((channel, index) => ({ ...log('00', SELLER_A, v5([['model-a', 300n]]), 2_000 + index), channelId: `0x${channel.padEnd(64, '0')}` }))
+  const before = channels.map((channel, index) => ({ ...log('00', SELLER_A, v5([['model-a', 100n]]), 1_500 + index), channelId: `0x${channel.padEnd(64, '0')}` }))
+  const scans: Array<[number, number]> = []
+  const read = (deploy: number, lookbackFrom: number, window: { fromBlock: number; toBlock: number }, settled: typeof inWindow) => readSettledVolume({
+    provider: {} as never, channelsAddress: '0x' + '0c'.repeat(20), channelsDeployBlock: deploy, blocks: window, lookbackFromBlock: lookbackFrom,
+    scan: async (from, to) => {
+      scans.push([from, to])
+      return [...settled, ...before].filter((entry) => entry.blockNumber >= from && entry.blockNumber <= to)
+    },
+  })
+  const volume = await read(1_000, 1_200, window, inWindow)
+  // The window, then one sweep from the lookback start to the block before it: never one read per channel.
+  assert.deepEqual(scans, [[2_000, 2_999], [1_200, 1_999]])
+  assert.equal(volume.total, 300n * 200n)
+  // The sweep never starts before the channels contract was deployed.
+  scans.length = 0
+  await read(1_700, 0, window, inWindow)
+  assert.deepEqual(scans, [[2_000, 2_999], [1_700, 1_999]])
+  // An epoch without settlements needs no sweep.
+  scans.length = 0
+  assert.equal((await read(0, 0, { fromBlock: 5_000, toBlock: 5_999 }, [])).total, 0n)
+  assert.deepEqual(scans, [[5_000, 5_999]])
 })
 
 test('a model is top-used only above 10% of the volume, exactly', () => {

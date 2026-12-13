@@ -86,6 +86,7 @@ test('the excessive-price flag is a FAULT under CRITICAL and an observation unde
   const observe = projectBilling({ excessive, severities: [MINOR, SEVERE, SEVERE, OBSERVE, OBSERVE] })
   assert.equal(observe.verdict, BILLING_VERDICT.UNDETERMINED)
   assert.equal(observe.flags, 1 << 4)
-  // A pass on public data alone says nothing about the seller's billing: UNDETERMINED, no flags.
-  assert.equal(projectBilling({ excessive: { outcome: 'pass', reason: '' }, severities: DEFAULT }).verdict, BILLING_VERDICT.UNDETERMINED)
+  // A pass on public data alone says nothing about the seller's billing: no verdict at all, so nothing is sent (a bare
+  // UNDETERMINED would replace the seller's live CLEAN without any billing test behind it).
+  assert.equal(projectBilling({ excessive: { outcome: 'pass', reason: '' }, severities: DEFAULT }).verdict, null)
 })

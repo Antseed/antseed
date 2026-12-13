@@ -1,9 +1,10 @@
-import type { AbstractSigner } from 'ethers'
+import { getAddress, type AbstractSigner } from 'ethers'
 import { canonicalHashBytes32 } from '@antseed/fingerprints'
 import {
-  AUDITOR_ROLE, BILLING_CHECK_BITS, BILLING_VERDICT, type BillingServiceResult, type VerificationV2Suite,
+  AUDITOR_ROLE, BILLING_CHECK, BILLING_CHECK_BITS, BILLING_SEVERITY, BILLING_VERDICT, billingFlag, modelHash,
+  type BillingServiceResult, type VerificationV2Suite,
 } from '@antseed/node/payments'
-import { resultTimeKey, type PreparedModelAudit } from '../model-audit.js'
+import { KBF_VERIFY_OPTIONS, modelAuditEvidencePath, resultTimeKey, type ModelAuditEvidenceV1, type PreparedModelAudit } from '../model-audit.js'
 import type { SameCheckCandidate, SameCheckDecision } from '../same-check.js'
 import type { ExcessivePriceRecordV1 } from '../methods/excessive-price/excessive-price.js'
 import { projectBilling, describeBits } from './projection.js'
@@ -24,20 +25,94 @@ export interface BillingPrepared {
   reason: string | null
 }
 
+const keyOf = (agentId: string | bigint, serviceHash: string) => resultTimeKey(BigInt(agentId), serviceHash)
+const sameModel = (left: string, right: string) => left.trim().toLowerCase() === right.trim().toLowerCase()
+
 /**
- * The audit with the model's excessive-price records in its evidence, and the evidence hash again. Only records of
- * this model and epoch whose outcome decided something (flag or pass) are attached; an audit without any is returned
- * unchanged, so its hash stays the one M003 would send.
+ * Every prepared audit with its model's excessive-price records in its evidence, and its evidence hash again. A record
+ * goes with the part that audited its seller (so the seller's billing row carries bit 4 from that part's report); a
+ * flag on a seller no part audited goes with the model's first part only, so no part sends a price-only row for a seller
+ * another part reports. Only records of the audit's epoch whose outcome decided something are attached (a seller with
+ * no audit gets its flags only); an audit without any is returned unchanged, so its hash stays the one KBF V2 names.
  */
-export function attachExcessivePrice(audit: PreparedModelAudit, records: readonly ExcessivePriceRecordV1[]): PreparedModelAudit {
-  const own = records.filter((record) => record.model.trim().toLowerCase() === audit.model.trim().toLowerCase()
-    && record.epoch === audit.evidence.epoch && (record.outcome === 'flag' || record.outcome === 'pass'))
-  if (own.length === 0 || audit.evidence.part !== 1) return audit
-  const sorted = [...own].sort((a, b) => (BigInt(a.agentId) === BigInt(b.agentId)
+export function attachExcessivePrice(audits: readonly PreparedModelAudit[], records: readonly ExcessivePriceRecordV1[]): PreparedModelAudit[] {
+  const auditedByModel = new Map<string, Set<string>>()
+  const firstPart = new Map<string, number>()
+  for (const audit of audits) {
+    const model = audit.model.trim().toLowerCase()
+    const keys = auditedByModel.get(model) ?? new Set<string>()
+    for (const row of audit.evidence.results) keys.add(keyOf(row.agentId, row.serviceHash))
+    auditedByModel.set(model, keys)
+    firstPart.set(model, Math.min(firstPart.get(model) ?? Number.POSITIVE_INFINITY, audit.evidence.part))
+  }
+  return audits.map((audit) => {
+    const model = audit.model.trim().toLowerCase()
+    const inPart = new Set(audit.evidence.results.map((row) => keyOf(row.agentId, row.serviceHash)))
+    const auditedAnywhere = auditedByModel.get(model) ?? new Set<string>()
+    const own = records.filter((record) => {
+      if (!sameModel(record.model, audit.model) || record.epoch !== audit.evidence.epoch) return false
+      const key = keyOf(record.agentId, record.serviceHash)
+      if (inPart.has(key)) return record.outcome === 'flag' || record.outcome === 'pass'
+      return record.outcome === 'flag' && !auditedAnywhere.has(key) && audit.evidence.part === firstPart.get(model)
+    })
+    return own.length === 0 ? audit : withExcessivePrice(audit, own)
+  })
+}
+
+function withExcessivePrice(audit: PreparedModelAudit, records: readonly ExcessivePriceRecordV1[]): PreparedModelAudit {
+  const sorted = [...records].sort((a, b) => (BigInt(a.agentId) === BigInt(b.agentId)
     ? a.serviceHash.localeCompare(b.serviceHash)
     : BigInt(a.agentId) < BigInt(b.agentId) ? -1 : 1))
   const evidence = { ...audit.evidence, excessivePrice: sorted }
   return { ...audit, evidence, evidenceHash: canonicalHashBytes32(evidence) }
+}
+
+/**
+ * A billing audit of the excessive-price flags alone, for a top-used model none of whose sellers was audited this
+ * epoch (every one priced above the audit's own cap, say), so its flags are never silent: an evidence document with no
+ * seller results and the model's flags, written where the model audits' evidence goes. Null without flags.
+ */
+export function excessivePriceOnlyAudit(input: {
+  evidenceDir: string
+  runId: string
+  epoch: string
+  auditor: string
+  model: string
+  records: readonly ExcessivePriceRecordV1[]
+}): PreparedModelAudit | null {
+  const flags = input.records.filter((record) => sameModel(record.model, input.model) && record.epoch === input.epoch && record.outcome === 'flag')
+  if (flags.length === 0) return null
+  const key = `${input.model} excessive-price`
+  const hash = modelHash(input.model)
+  const evidence: ModelAuditEvidenceV1 = {
+    version: 1,
+    kind: 'antseed-verifier-model-audit-evidence',
+    runId: input.runId,
+    epoch: input.epoch,
+    auditor: getAddress(input.auditor),
+    model: input.model,
+    modelHash: hash,
+    part: 1,
+    partCount: 1,
+    references: [],
+    kbfOptions: KBF_VERIFY_OPTIONS,
+    results: [],
+    excluded: [],
+  }
+  return withExcessivePrice({
+    key,
+    model: input.model,
+    modelHash: hash,
+    expectedEpoch: BigInt(input.epoch),
+    evidence,
+    evidenceHash: canonicalHashBytes32(evidence),
+    evidencePath: modelAuditEvidencePath(input.evidenceDir, input.runId, key),
+    results: [],
+    references: [],
+    auditEvidencePaths: [],
+    referenceEvidence: [],
+    readings: {},
+  }, flags)
 }
 
 export async function prepareBilling(input: {
@@ -52,44 +127,77 @@ export async function prepareBilling(input: {
   if (!await suite.registry.isAuditWindowOpen(epoch)) return none(`the billing audit window of epoch ${epoch} is closed`)
   if (!await suite.auditorRegistry.canActAt(self, epoch, AUDITOR_ROLE.BILLING)) return none(`${self} has no billing role in epoch ${epoch}`)
   const [payout, severities] = await Promise.all([suite.auditorRegistry.payoutOfAt(self, epoch), suite.billing.checkSeverities()])
-  // One row per audited seller, plus each excessive-price record of a seller the audit skipped (priced above the cap).
+  const excessiveSeverity = severities[BILLING_CHECK.EXCESSIVE_PRICE] ?? BILLING_SEVERITY.DISABLED
+  // One row per audited seller, plus each excessive-price flag on a seller the audit skipped (priced above the cap).
   const rows = audit.evidence.results.map((row) => ({ row, agentId: BigInt(row.agentId), serviceHash: row.serviceHash }))
-  const excessive = new Map((audit.evidence.excessivePrice ?? []).map((record) => [resultTimeKey(record.agentId, record.serviceHash), record]))
-  const audited = new Set(rows.map((entry) => resultTimeKey(entry.agentId, entry.serviceHash)))
-  const priceOnly = [...excessive.values()].filter((record) => !audited.has(resultTimeKey(record.agentId, record.serviceHash)))
-  const own = await selfOwnedAgents(suite, [...rows.map((entry) => entry.agentId), ...priceOnly.map((record) => BigInt(record.agentId))], self, payout)
+  const excessive = new Map((audit.evidence.excessivePrice ?? []).map((record) => [keyOf(record.agentId, record.serviceHash), record]))
+  const audited = new Set(rows.map((entry) => keyOf(entry.agentId, entry.serviceHash)))
+  const unaudited = [...excessive.values()].filter((record) => !audited.has(keyOf(record.agentId, record.serviceHash)))
+  const own = await selfOwnedAgents(suite, [...rows.map((entry) => entry.agentId), ...unaudited.map((record) => BigInt(record.agentId))], self, payout)
 
   const dropped: DroppedRow[] = []
   const reasons: Record<string, string> = {}
-  const kept: Array<{ agentId: bigint; serviceHash: string; verdict: number; flags: number; candidate: SameCheckCandidate | null }> = []
-  const consider = async (agentId: bigint, serviceHash: string, projection: ReturnType<typeof projectBilling>, candidate: SameCheckCandidate | null) => {
+  const kept: Array<{ agentId: bigint; serviceHash: string; verdict: number; flags: number; candidate: SameCheckCandidate | null; priceOnly: ReturnType<typeof projectBilling> | null }> = []
+  /**
+   * `observationOnly`: the row is an UNDETERMINED with nothing behind it but OBSERVE bits (no billing test ran). One
+   * report replaces a live CLEAN and two a live FAULT on chain, so such a row never goes out over a live FAULT: a seller
+   * must not be able to clear its fault by being skipped.
+   */
+  const consider = async (
+    agentId: bigint, serviceHash: string, projection: ReturnType<typeof projectBilling>, candidate: SameCheckCandidate | null,
+    options: { observationOnly: boolean; priceOnly: ReturnType<typeof projectBilling> | null },
+  ) => {
     const drop = (reason: string) => dropped.push({ agentId, serviceHash, reason })
     if (own.has(agentId)) return drop('the agent is owned by this auditor or its payout address')
     if (projection.verdict === null) return drop(projection.reason)
+    if (options.observationOnly && projection.verdict === BILLING_VERDICT.UNDETERMINED
+      && await suite.billing.liveBillingVerdict(agentId, serviceHash) === BILLING_VERDICT.FAULT) {
+      return drop('an observation alone is not sent over the seller\'s live billing FAULT')
+    }
     const round = await suite.billing.reportRoundAt(epoch, agentId, serviceHash)
     const key = await suite.billing.reportKey(epoch, agentId, serviceHash, audit.modelHash, round)
     const previous = await suite.billing.reportOf(key, self)
     if (previous.verdict === projection.verdict && previous.faultFlags === projection.flags) return drop('already reported this round')
-    reasons[resultTimeKey(agentId, serviceHash)] = projection.reason
-    kept.push({ agentId, serviceHash, verdict: projection.verdict, flags: projection.flags, candidate })
+    reasons[keyOf(agentId, serviceHash)] = projection.reason
+    kept.push({ agentId, serviceHash, verdict: projection.verdict, flags: projection.flags, candidate, priceOnly: options.priceOnly })
   }
+  const excessiveBit = billingFlag(BILLING_CHECK.EXCESSIVE_PRICE)
   for (const { row, agentId, serviceHash } of rows) {
-    const readings = audit.readings?.[resultTimeKey(agentId, serviceHash)]
+    const readings = audit.readings?.[keyOf(agentId, serviceHash)]
     if (!readings) { dropped.push({ agentId, serviceHash, reason: 'no readings for this result' }); continue }
-    const projection = projectBilling({
-      readings: readings.readings, billing: readings.billing, excessive: excessive.get(resultTimeKey(agentId, serviceHash)) ?? null, severities,
-    })
-    const billingReadings = readings.readings.filter((reading) => reading.subject === 'billing')
-    const candidate = projection.verdict === null ? null : sameCheckCandidate(
+    const record = excessive.get(keyOf(agentId, serviceHash)) ?? null
+    const projection = projectBilling({ readings: readings.readings, billing: readings.billing, excessive: record, severities })
+    const billingReadings = readings.readings.filter((reading) => reading.subject === 'billing' && reading.inactive === undefined)
+    const testsRan = billingReadings.some((reading) => reading.outcome !== 'not-run')
+    // The excessive-price bit is judged on public data (a signed offer, settlement events, a reference price), not on
+    // fresh material of this auditor's: a FAULT that only bit 4 makes skips the same-check, and one the same-check
+    // drops still goes out with bit 4 alone when that bit is a fault by itself.
+    const priceFault = (projection.fault & excessiveBit) !== 0
+      ? projectBilling({ excessive: record, severities })
+      : null
+    const testFault = (projection.fault & ~excessiveBit) !== 0
+    const candidate = projection.verdict === null || (projection.verdict === BILLING_VERDICT.FAULT && !testFault) ? null : sameCheckCandidate(
       row, projection.verdict === BILLING_VERDICT.FAULT ? 2 : projection.verdict,
       billingReadings.filter((reading) => reading.outcome === 'flag').map((reading) => reading.check),
       billingReadings.filter((reading) => reading.outcome === 'pass').map((reading) => reading.check),
     )
-    await consider(agentId, serviceHash, projection, candidate)
+    await consider(agentId, serviceHash, projection, candidate, { observationOnly: !testsRan, priceOnly: priceFault })
   }
-  for (const record of priceOnly) {
-    // Judged on public data alone (a signed offer, settlement events, a reference price): nothing for a same-check.
-    await consider(BigInt(record.agentId), record.serviceHash, projectBilling({ excessive: record, severities }), null)
+  for (const record of unaudited) {
+    const agentId = BigInt(record.agentId)
+    // Nothing is sent for a seller the audit never asked, except an excessive-price flag the contract counts: a FAULT
+    // when bit 4 is above OBSERVE, else an observation (never over a live FAULT). A pass, or a disabled bit 4, sends
+    // nothing: an UNDETERMINED on it would replace the seller's live verdict without any billing test behind it.
+    if (record.outcome !== 'flag') {
+      dropped.push({ agentId, serviceHash: record.serviceHash, reason: `not audited, and its excessive-price check is ${record.outcome}: nothing is sent` })
+      continue
+    }
+    if (excessiveSeverity === BILLING_SEVERITY.DISABLED) {
+      dropped.push({ agentId, serviceHash: record.serviceHash, reason: 'not audited, and the excessive-price check is disabled on chain' })
+      continue
+    }
+    const projection = projectBilling({ excessive: record, severities })
+    await consider(agentId, record.serviceHash, projection, null, { observationOnly: true, priceOnly: null })
   }
   if (input.sameCheck) {
     const checked = kept.filter((entry) => entry.candidate !== null && entry.flags !== 0 && entry.verdict === BILLING_VERDICT.FAULT)
@@ -98,6 +206,13 @@ export async function prepareBilling(input: {
       checked.forEach((entry, index) => {
         const reason = sameCheckDrop(decisions[index])
         if (!reason) return
+        if (entry.priceOnly?.verdict === BILLING_VERDICT.FAULT) {
+          // The tests' flags wait for the same-check; the price flag does not.
+          entry.verdict = entry.priceOnly.verdict
+          entry.flags = entry.priceOnly.flags
+          reasons[keyOf(entry.agentId, entry.serviceHash)] = `${entry.priceOnly.reason} (the tests' flags are held: ${reason})`
+          return
+        }
         dropped.push({ agentId: entry.agentId, serviceHash: entry.serviceHash, reason })
         kept.splice(kept.indexOf(entry), 1)
       })

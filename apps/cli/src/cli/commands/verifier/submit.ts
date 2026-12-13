@@ -1020,6 +1020,8 @@ export async function publish(
   target: PublicationTarget,
   /** The chain's current epoch, read again right before the retire. */
   readEpoch: () => Promise<bigint>,
+  /** `false` for evidence that holds no question set (an excessive-price-only billing audit): nothing is retired. */
+  options: { retireQuestions?: boolean } = {},
 ): Promise<AuditPublicationV1> {
   // No upload while a `verifier run` of this data dir is going on: its audits may still be asking this
   // epoch's questions and its builds adding to them. The run lock is held from the retire until the
@@ -1060,7 +1062,7 @@ export async function publish(
     // The upload makes its references and the bank exchange files it lists public: the questions and
     // answers of this epoch's set and pool when they are in it, so those are retired first. An upload
     // that then fails costs a rebuild, never a public set still in use.
-    const { retired } = await retireEpochQuestionSet({
+    const { retired } = options.retireQuestions === false ? { retired: false } : await retireEpochQuestionSet({
       banksDir, model: audit.model, epoch: manifest.epoch, runId: manifest.runId,
       published: {
         referenceIds: audit.evidence.references.map((reference) => reference.referenceId),

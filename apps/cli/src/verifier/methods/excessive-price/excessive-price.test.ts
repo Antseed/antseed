@@ -1,11 +1,14 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
-import { aboveCap, judgeExcessivePrice, ratioBps, type SignedOfferV1 } from './excessive-price.js'
+import { aboveCap, judgeExcessivePrice, ratioBps, signedOfferProblem, type SignedOfferV1 } from './excessive-price.js'
 import { judgeCapturedOffers } from './judge-epoch.js'
+import { signedOfferFixture } from './signed-offer.test-support.js'
 
-const offer = (pricing: SignedOfferV1['pricing'], receivedAt = 1): SignedOfferV1 => ({
-  peerId: '<peerId>', service: 'Example-Model', pricing, signedMetadata: '0x00', metadataVersion: 1, receivedAt,
-})
+/** A test key, not a real seller's. */
+const SELLER_KEY = '11'.repeat(32)
+const offer = (pricing: SignedOfferV1['pricing'], receivedAt = 1, tamper?: 'offer-price' | 'signature'): SignedOfferV1 => (
+  signedOfferFixture({ privateKeyHex: SELLER_KEY, service: 'Example-Model', pricing, receivedAt, ...(tamper ? { tamper } : {}) })
+)
 const cap = { model: 'example-model', reference: { inputUsdPerMillion: 2, outputUsdPerMillion: 8 }, source: 'configured' as const }
 const usage = (topUsed: boolean) => ({ model: 'example-model', modelVolume: topUsed ? 200n : 50n, totalVolume: 1_000n, shareBps: topUsed ? 2_000n : 500n, topUsed, serviceIds: [], epoch: 4n })
 
@@ -22,7 +25,28 @@ test("a top-used model's seller above the cap flags, with its evidence", () => {
   assert.match(record.reason, /output \$20 > \$8 × 1.5/)
   assert.equal(record.usage.epoch, '4')
   assert.equal(record.ratioBps, 15_000)
-  assert.equal(record.offer.signedMetadata, '0x00')
+  assert.equal(signedOfferProblem(record.offer), null)
+})
+
+test('an offer its signed metadata does not back is inconclusive, never a flag', () => {
+  const judge = (tamper: 'offer-price' | 'signature') => judgeExcessivePrice({
+    epoch: 5n, model: 'example-model', agentId: 7n, offer: offer({ inputUsdPerMillion: 2, outputUsdPerMillion: 20 }, 1, tamper), cap, ratio: 1.5, usage: usage(true),
+  })
+  const repriced = judge('offer-price')
+  assert.equal(repriced.outcome, 'inconclusive')
+  assert.match(repriced.reason, /prices Example-Model otherwise than the offer/)
+  const forged = judge('signature')
+  assert.equal(forged.outcome, 'inconclusive')
+  assert.match(forged.reason, /signature is not the peer's/)
+  const unsigned = judgeExcessivePrice({
+    epoch: 5n, model: 'example-model', agentId: 7n, cap, ratio: 1.5, usage: usage(true),
+    offer: { ...offer({ inputUsdPerMillion: 2, outputUsdPerMillion: 20 }), signedMetadata: '0x00' },
+  })
+  assert.equal(unsigned.outcome, 'inconclusive')
+  assert.match(unsigned.reason, /does not decode/)
+  // Another peer's genuine metadata does not back this peer's offer.
+  const other = signedOfferFixture({ privateKeyHex: '22'.repeat(32), service: 'Example-Model', pricing: { inputUsdPerMillion: 2, outputUsdPerMillion: 20 } })
+  assert.match(signedOfferProblem({ ...offer({ inputUsdPerMillion: 2, outputUsdPerMillion: 20 }), signedMetadata: other.signedMetadata }) ?? '', /another peer's/)
 })
 
 test('cached input is held to the input reference', () => {

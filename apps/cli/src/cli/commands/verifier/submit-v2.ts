@@ -1,3 +1,4 @@
+import { join } from 'node:path'
 import chalk from 'chalk'
 import { getAddress, type AbstractSigner } from 'ethers'
 import { fetchIpfsText } from '@antseed/model-verifier'
@@ -11,19 +12,22 @@ import {
 import { createPublishedFlagReader, sameCheckFilter } from '../../../verifier/same-check.js'
 import type { TestTimingConfig } from '../../../verifier/test-timing.js'
 import { auditedModels, findAuditedModelKey } from '../../../verifier/audited-models.js'
-import { readCapturedOffers } from '../../../verifier/methods/excessive-price/excessive-price.js'
-import { judgeCapturedOffers, previousEpochUsage, writeExcessivePriceFile } from '../../../verifier/methods/excessive-price/judge-epoch.js'
+import { readCapturedOffers, type ExcessivePriceRecordV1 } from '../../../verifier/methods/excessive-price/excessive-price.js'
+import { judgeCapturedOffers, previousEpochVolume, usageShares, writeExcessivePriceFile } from '../../../verifier/methods/excessive-price/judge-epoch.js'
 import { prepareKbfV2, recheckKbfV2, sendKbfV2 } from '../../../verifier/publish/kbf-v2.js'
-import { attachExcessivePrice, prepareBilling, recheckBilling, sendBilling } from '../../../verifier/publish/billing.js'
+import { attachExcessivePrice, excessivePriceOnlyAudit, prepareBilling, recheckBilling, sendBilling } from '../../../verifier/publish/billing.js'
 import { asServiceAudited, v2FlagChain, type DroppedRow } from '../../../verifier/publish/v2-common.js'
 import { asError, normalized } from '../../../verifier/utils.js'
 import { requireCryptoConfig } from '../../payment-utils.js'
 import { epochSubmissionManifest, publish, sendModelAudits, type PublicationTarget, type SendLoopTally } from './submit.js'
 
 /**
- * `verifier submit` against the V2 contracts (M005), when they are configured. Each model audit goes out twice from
- * one evidence document: its model verdicts to the KBF V2 audits (this epoch only) and its billing flags to the billing
- * audits (this epoch, or the last one during its grace window). Each has its own ledger, so one never hides the other.
+ * `verifier submit` against the V2 contracts (M005), when they are configured. Each model audit goes out twice: its
+ * model verdicts to the KBF V2 audits (this epoch only, sent first: KBF has no grace window) and its billing flags to
+ * the billing audits (this epoch, or the last one during its grace window). Both name one evidence document, except
+ * when the excessive-price check judged sellers of the model: the billing audit's evidence is then that document with
+ * the price records added (`attachExcessivePrice`), so the check's chain reads never hold up the KBF V2 send. Each
+ * audit has its own ledger, so one never hides the other.
  */
 export interface SubmitV2Input {
   config: AntseedConfig
@@ -68,47 +72,9 @@ export async function submitV2(input: SubmitV2Input): Promise<SubmitV2Result> {
     const merged = await epochSubmissionManifest(evidenceDir, audited, input.testTiming)
     if (!merged) continue
     const { manifest, runIds } = merged
-    const crypto = requireCryptoConfig(input.config, input.rpcUrl ? { rpcUrl: input.rpcUrl } : {})
-
-    // The excessive-price check: the offers the runs captured, judged against the last finished epoch's usage share.
-    let excessive: Awaited<ReturnType<typeof judgeCapturedOffers>> = []
-    const offers = await readCapturedOffers(evidenceDir, runIds)
-    if (offers.length > 0 && crypto.channelsContractAddress) {
-      try {
-        const models = new Map<string, string[]>()
-        for (const model of new Set(offers.map((offer) => offer.model))) {
-          const names = new Set(builtInModelNames(model))
-          for (const offer of offers) if (normalized(offer.model) === normalized(model)) names.add(offer.offer.service)
-          models.set(model, [...names])
-        }
-        const usage = await previousEpochUsage({
-          suite, provider: suite.provider, epoch: audited, channelsAddress: crypto.channelsContractAddress,
-          channelsDeployBlock: crypto.channelsDeployBlock ?? 0, models,
-          ...(input.config.verifier?.logQueryChunkBlocks ? { chunkBlocks: input.config.verifier.logQueryChunkBlocks } : {}),
-        })
-        excessive = judgeCapturedOffers({ epoch: audited, offers, usage, ...(input.config.verifier?.excessivePriceRatio ? { ratio: input.config.verifier.excessivePriceRatio } : {}) })
-        const path = await writeExcessivePriceFile(evidenceDir, manifest.epoch, excessive)
-        result.excessivePrice += excessive.filter((record) => record.outcome === 'flag').length
-        console.log(chalk.dim(`Excessive-price check: ${excessive.length} offer(s) judged, ${excessive.filter((r) => r.outcome === 'flag').length} flagged (${path})`))
-      } catch (error) {
-        console.warn(chalk.yellow(`The excessive-price check could not run: ${asError(error).message}; billing results go out without it`))
-      }
-    }
-
-    const kbfFlags = createPublishedFlagReader(v2FlagChain({
-      provider: suite.provider,
-      modelAudits: (filter, from) => suite.kbf.queryModelAudits({ modelHash: filter.modelHash, auditor: filter.auditor }, from),
-      reportRound: (agentId, service) => suite.kbf.reportRound(agentId, service),
-    }), fetchText)
-    const billingFlags = createPublishedFlagReader(v2FlagChain({
-      provider: suite.provider,
-      modelAudits: (filter, from) => suite.billing.queryBillingModelAudits({ modelHash: filter.modelHash, auditor: filter.auditor }, from),
-      reportRound: (agentId, service) => suite.billing.reportRoundAt(audited, agentId, service),
-    }), fetchText)
-    const kbfEvents = kbf ? (await suite.kbf.queryServiceAudits({}, firstBlock)).map(asServiceAudited) : []
+    const dropped: SubmitV2Result['dropped'] = []
     const auditedFirstBlock = audited === epoch ? firstBlock
       : Number(await suite.boundaries.firstBlockAtOrAfter(await suite.registry.epochStartTime(audited), deployBlock) ?? deployBlock)
-    const billingEvents = (await suite.billing.queryServiceBillingAudits({}, auditedFirstBlock)).map(asServiceAudited)
 
     const { audits: prepared } = await prepareModelAudits({
       evidenceDir, banksDir, manifest, auditor: address,
@@ -116,48 +82,17 @@ export async function submitV2(input: SubmitV2Input): Promise<SubmitV2Result> {
       config: input.config.verifier,
       auditWindow: (model) => readAuditWindow(evidenceDir, manifest.epoch, model),
     })
-    // A model with excessive-price records but no audited seller this epoch has no evidence to carry them.
-    for (const model of new Set(excessive.filter((record) => record.outcome === 'flag').map((record) => record.model))) {
-      if (!prepared.some((audit) => normalized(audit.model) === normalized(model))) {
-        console.warn(chalk.yellow(`${model}: excessive-price flag(s) not sent: no seller of the model was audited in epoch ${manifest.epoch}, so no evidence carries them`))
-      }
-    }
-    const audits = prepared.map((audit) => attachExcessivePrice(audit, excessive))
 
-    const kbfItems: Array<{ audit: PreparedModelAudit }> = []
-    const billingItems: Array<{ audit: PreparedModelAudit; results: Awaited<ReturnType<typeof prepareBilling>>['results'] }> = []
-    for (const audit of audits) {
-      if (kbf) {
-        const prepared = await prepareKbfV2({
-          suite, self: address, audit,
-          sameCheck: sameCheckFilter({ events: kbfEvents, auditor: address, reader: kbfFlags, timing: input.testTiming }),
-        })
-        result.dropped.push(...prepared.dropped.map((row) => ({ ...row, audit: 'kbf' as const, model: audit.model })))
-        if (prepared.audit) kbfItems.push({ audit: prepared.audit })
-        else console.log(chalk.dim(`${audit.key}: KBF V2: ${prepared.reason}`))
-      }
-      const billing = await prepareBilling({
-        suite, self: address, audit,
-        sameCheck: sameCheckFilter({ events: billingEvents, auditor: address, reader: billingFlags, timing: input.testTiming }),
-      })
-      result.dropped.push(...billing.dropped.map((row) => ({ ...row, audit: 'billing' as const, model: audit.model })))
-      if (billing.audit) billingItems.push({ audit: billing.audit, results: billing.results })
-      else console.log(chalk.dim(`${audit.key}: billing: ${billing.reason}`))
-    }
-    for (const drop of result.dropped) console.log(chalk.dim(`${drop.model} agent ${drop.agentId} (${drop.audit}): left out: ${drop.reason}`))
-    if (input.dryRun) {
-      for (const { audit } of kbfItems) console.log(`${audit.key}: KBF V2: ${audit.results.length} result(s)`)
-      for (const { audit, results } of billingItems) console.log(`${audit.key}: billing epoch ${audit.expectedEpoch}: ${results.map((r) => `${r.agentId}=${r.verdict}/${r.faultFlags}`).join(' ')}`)
-      continue
-    }
-    if (!input.signer) throw new Error('a signer is required to submit')
-    const signer = input.signer
+    const signer = input.dryRun ? null : input.signer
+    if (!input.dryRun && !signer) throw new Error('a signer is required to submit')
     const readEpoch = async () => audited
     const publishOnce = input.target
       ? (audit: PreparedModelAudit) => {
         let pending = published.get(audit.evidenceHash)
         if (!pending) {
-          pending = publish(evidenceDir, banksDir, manifest, audit, input.target!, readEpoch)
+          // An excessive-price-only audit holds no question set, so nothing is retired with it.
+          const retireQuestions = audit.evidence.references.length > 0
+          pending = publish(evidenceDir, banksDir, manifest, audit, input.target!, readEpoch, { retireQuestions })
           published.set(audit.evidenceHash, pending)
           pending.catch(() => published.delete(audit.evidenceHash))
         }
@@ -174,23 +109,88 @@ export async function submitV2(input: SubmitV2Input): Promise<SubmitV2Result> {
       log: (kind: 'recovered' | 'submitted', line: string) => console.log(kind === 'recovered' ? chalk.dim(line) : chalk.green(`${contract}: ${line}`)),
       submitAgain,
     })
-    const ownEvent = async (events: Promise<Array<{ evidenceHash: string; transactionHash: string; blockNumber: number; evidenceUri: string; epoch: bigint }>>, audit: { evidenceHash: string }) => {
-      try {
-        return (await events).find((event) => normalized(event.evidenceHash) === normalized(audit.evidenceHash) && event.epoch === audited) ?? null
-      } catch (error) {
-        throw new Error(`could not check whether this audit is already on-chain, so it is not sent (${asError(error).message})`)
+    // This auditor's own model audits of the epoch, read once per contract and pass (every model's lookup filters them).
+    const ownEvents = (read: () => Promise<Array<{ modelHash: string; evidenceHash: string; transactionHash: string; blockNumber: number; evidenceUri: string; epoch: bigint }>>) => {
+      let events: ReturnType<typeof read> | null = null
+      return async (audit: { modelHash: string; evidenceHash: string }) => {
+        events ??= read()
+        try {
+          return (await events).find((event) => normalized(event.modelHash) === normalized(audit.modelHash)
+            && normalized(event.evidenceHash) === normalized(audit.evidenceHash) && event.epoch === audited) ?? null
+        } catch (error) {
+          events = null
+          throw new Error(`could not check whether this audit is already on-chain, so it is not sent (${asError(error).message})`)
+        }
       }
     }
 
-    if (kbfItems.length > 0) {
-      const contract = getAddress(suite.addresses.kbfAuditsV2)
-      const ledgerPath = modelAuditLedgerPath(evidenceDir, manifest.runId, chainId, contract)
-      const ledger = await readModelAuditLedger(ledgerPath, { runId: manifest.runId, epoch: manifest.epoch, auditor: address, chainId, contract })
-      result.kbf = await sendModelAudits(kbfItems.map(({ audit }) => ({ audit, previous: ledger.models[audit.key] ?? null })), ledger, {
-        ...deps('KBF V2', ledgerPath, (audit) => ownEvent(suite.kbf.queryModelAudits({ modelHash: audit.modelHash, auditor: address }, firstBlock), audit)),
-        recheckBeforeSend: (audit) => recheckKbfV2(suite, address, audit),
-        submit: (audit, evidenceUri) => sendKbfV2({ suite, signer, audit, evidenceUri }),
+    // KBF V2 first: it has no grace window, so nothing it sends waits on the billing side's reads.
+    if (kbf) {
+      const kbfFlags = createPublishedFlagReader(v2FlagChain({
+        provider: suite.provider,
+        modelAudits: memoized((filter, from) => suite.kbf.queryModelAudits({ modelHash: filter.modelHash, auditor: filter.auditor }, from)),
+        reportRound: (agentId, service) => suite.kbf.reportRound(agentId, service),
+      }), fetchText)
+      const kbfEvents = (await suite.kbf.queryServiceAudits({}, firstBlock)).map(asServiceAudited)
+      const kbfItems: Array<{ audit: PreparedModelAudit }> = []
+      for (const audit of prepared) {
+        const kbfPrepared = await prepareKbfV2({
+          suite, self: address, audit,
+          sameCheck: sameCheckFilter({ events: kbfEvents, auditor: address, reader: kbfFlags, timing: input.testTiming }),
+        })
+        dropped.push(...kbfPrepared.dropped.map((row) => ({ ...row, audit: 'kbf' as const, model: audit.model })))
+        if (kbfPrepared.audit) kbfItems.push({ audit: kbfPrepared.audit })
+        else console.log(chalk.dim(`${audit.key}: KBF V2: ${kbfPrepared.reason}`))
+      }
+      if (input.dryRun) {
+        for (const { audit } of kbfItems) console.log(`${audit.key}: KBF V2: ${audit.results.length} result(s)`)
+      } else if (kbfItems.length > 0) {
+        const contract = getAddress(suite.addresses.kbfAuditsV2)
+        const ledgerPath = modelAuditLedgerPath(evidenceDir, manifest.runId, chainId, contract)
+        const ledger = await readModelAuditLedger(ledgerPath, { runId: manifest.runId, epoch: manifest.epoch, auditor: address, chainId, contract })
+        result.kbf = await sendModelAudits(kbfItems.map(({ audit }) => ({ audit, previous: ledger.models[audit.key] ?? null })), ledger, {
+          ...deps('KBF V2', ledgerPath, ownEvents(() => suite.kbf.queryModelAudits({ auditor: address }, firstBlock))),
+          recheckBeforeSend: (audit) => recheckKbfV2(suite, address, audit),
+          submit: (audit, evidenceUri) => sendKbfV2({ suite, signer: signer!, audit, evidenceUri }),
+        })
+      }
+    }
+
+    // Then billing, with the excessive-price check: read only now, and only when the runs captured offers.
+    const excessive = await excessivePriceRecords({ ...input, audited, runIds, chainId })
+    result.excessivePrice += excessive.filter((record) => record.outcome === 'flag').length
+    const billingAudits = attachExcessivePrice(prepared, excessive)
+    // A top-used model with flags and no audited seller gets a billing audit of its own, so its flags are never silent.
+    for (const model of new Set(excessive.filter((record) => record.outcome === 'flag').map((record) => record.model))) {
+      if (prepared.some((audit) => normalized(audit.model) === normalized(model))) continue
+      const standalone = excessivePriceOnlyAudit({ evidenceDir, runId: manifest.runId, epoch: manifest.epoch, auditor: address, model, records: excessive })
+      if (standalone) {
+        console.log(chalk.dim(`${model}: no seller of the model was audited in epoch ${manifest.epoch}; its excessive-price flags go out on their own evidence`))
+        billingAudits.push(standalone)
+      }
+    }
+    const billingFlags = createPublishedFlagReader(v2FlagChain({
+      provider: suite.provider,
+      modelAudits: memoized((filter, from) => suite.billing.queryBillingModelAudits({ modelHash: filter.modelHash, auditor: filter.auditor }, from)),
+      reportRound: (agentId, service) => suite.billing.reportRoundAt(audited, agentId, service),
+    }), fetchText)
+    const billingEvents = (await suite.billing.queryServiceBillingAudits({}, auditedFirstBlock)).map(asServiceAudited)
+    const billingItems: Array<{ audit: PreparedModelAudit; results: Awaited<ReturnType<typeof prepareBilling>>['results'] }> = []
+    for (const audit of billingAudits) {
+      const billing = await prepareBilling({
+        suite, self: address, audit,
+        sameCheck: sameCheckFilter({ events: billingEvents, auditor: address, reader: billingFlags, timing: input.testTiming }),
       })
+      dropped.push(...billing.dropped.map((row) => ({ ...row, audit: 'billing' as const, model: audit.model })))
+      if (billing.audit) billingItems.push({ audit: billing.audit, results: billing.results })
+      else console.log(chalk.dim(`${audit.key}: billing: ${billing.reason}`))
+    }
+    // This epoch's drops, once.
+    for (const drop of dropped) console.log(chalk.dim(`${drop.model} agent ${drop.agentId} (${drop.audit}): left out: ${drop.reason}`))
+    result.dropped.push(...dropped)
+    if (input.dryRun) {
+      for (const { audit, results } of billingItems) console.log(`${audit.key}: billing epoch ${audit.expectedEpoch}: ${results.map((r) => `${r.agentId}=${r.verdict}/${r.faultFlags}`).join(' ')}`)
+      continue
     }
     if (billingItems.length > 0) {
       const contract = getAddress(suite.addresses.billingAudits)
@@ -198,13 +198,67 @@ export async function submitV2(input: SubmitV2Input): Promise<SubmitV2Result> {
       const ledger = await readModelAuditLedger(ledgerPath, { runId: manifest.runId, epoch: manifest.epoch, auditor: address, chainId, contract })
       const resultsOf = new Map(billingItems.map(({ audit, results }) => [audit.key, results]))
       result.billing.push(await sendModelAudits(billingItems.map(({ audit }) => ({ audit, previous: ledger.models[audit.key] ?? null })), ledger, {
-        ...deps('billing', ledgerPath, (audit) => ownEvent(suite.billing.queryBillingModelAudits({ modelHash: audit.modelHash, auditor: address }, auditedFirstBlock), audit)),
+        ...deps('billing', ledgerPath, ownEvents(() => suite.billing.queryBillingModelAudits({ auditor: address }, auditedFirstBlock))),
         recheckBeforeSend: (audit) => recheckBilling(suite, address, audit),
-        submit: (audit, evidenceUri) => sendBilling({ suite, signer, audit, results: resultsOf.get(audit.key)!, evidenceUri }),
+        submit: (audit, evidenceUri) => sendBilling({ suite, signer: signer!, audit, results: resultsOf.get(audit.key)!, evidenceUri }),
       }))
     }
   }
   return result
+}
+
+/** A log query answered once per arguments for the rest of the pass (one submit reads one epoch's logs many times). */
+function memoized<A extends { modelHash: string; auditor: string }, T>(query: (filter: A, from: number) => Promise<T>): (filter: A, from: number) => Promise<T> {
+  const answers = new Map<string, Promise<T>>()
+  return (filter, from) => {
+    const key = `${normalized(filter.modelHash)}:${normalized(filter.auditor)}:${from}`
+    let answer = answers.get(key)
+    if (!answer) {
+      answer = query(filter, from)
+      answers.set(key, answer)
+      answer.catch(() => answers.delete(key))
+    }
+    return answer
+  }
+}
+
+/**
+ * The excessive-price check of one audited epoch: the offers its runs captured, judged against the last finished
+ * epoch's usage share (cached on disk once read: `previousEpochVolume`). Empty when the runs captured no offer, and when
+ * the check cannot run (said, and billing goes out without it).
+ */
+async function excessivePriceRecords(input: SubmitV2Input & { audited: bigint; runIds: readonly string[]; chainId: bigint }): Promise<ExcessivePriceRecordV1[]> {
+  const offers = await readCapturedOffers(input.evidenceDir, input.runIds)
+  if (offers.length === 0) return []
+  const crypto = requireCryptoConfig(input.config, input.rpcUrl ? { rpcUrl: input.rpcUrl } : {})
+  if (!crypto.channelsContractAddress) {
+    console.warn(chalk.yellow('The excessive-price check could not run: no channels contract is configured'))
+    return []
+  }
+  try {
+    const models = new Map<string, string[]>()
+    for (const model of new Set(offers.map((offer) => offer.model))) {
+      const names = new Set(builtInModelNames(model))
+      for (const offer of offers) if (normalized(offer.model) === normalized(model)) names.add(offer.offer.service)
+      models.set(model, [...names])
+    }
+    const verifier = input.config.verifier
+    const read = await previousEpochVolume({
+      suite: input.suite, provider: input.suite.provider, epoch: input.audited, chainId: input.chainId,
+      channelsAddress: crypto.channelsContractAddress, channelsDeployBlock: crypto.channelsDeployBlock ?? 0,
+      cacheDir: join(input.evidenceDir, 'chain-cache'),
+      ...(verifier?.predecessorLookbackBlocks ? { lookbackBlocks: verifier.predecessorLookbackBlocks } : {}),
+      ...(verifier?.logQueryChunkBlocks ? { chunkBlocks: verifier.logQueryChunkBlocks } : {}),
+    })
+    if (!read) return []
+    const records = judgeCapturedOffers({ epoch: input.audited, offers, usage: usageShares(read, models), ...(verifier?.excessivePriceRatio ? { ratio: verifier.excessivePriceRatio } : {}) })
+    const path = await writeExcessivePriceFile(input.evidenceDir, input.audited.toString(), records)
+    console.log(chalk.dim(`Excessive-price check: ${records.length} offer(s) judged, ${records.filter((r) => r.outcome === 'flag').length} flagged, epoch ${read.epoch}'s volume ${read.cached ? 'from the cache' : 'read from the chain'} (${path})`))
+    return records
+  } catch (error) {
+    console.warn(chalk.yellow(`The excessive-price check could not run: ${asError(error).message}; billing results go out without it`))
+    return []
+  }
 }
 
 /**

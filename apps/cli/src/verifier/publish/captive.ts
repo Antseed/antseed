@@ -6,18 +6,38 @@ import { scanCaptiveEpoch, type CaptiveCandidate, type CaptiveReader } from '../
 import { captiveWindow, dutyTurn, readDutyRoster } from './duty.js'
 import { outcome, revertReason, type PublishOutcome } from './outcome.js'
 
-/** Blocks per `eth_getLogs` window of the accrual scan. */
-const LOG_WINDOW_BLOCKS = 10_000
+/** Blocks per `eth_getLogs` window of the accrual scan, unless the caller passes its own. */
+export const CAPTIVE_LOG_WINDOW_BLOCKS = 10_000
 
-/** The scan's reads from the usage-accounting and captive-audit contracts; logs from `fromBlock` on. */
-export function captiveChainReader(input: { suite: VerificationV2Suite; usage: UsageAccountingClient; fromBlock: number }): CaptiveReader {
+/**
+ * The scan's reads from the usage-accounting and captive-audit contracts: accrual logs in `[fromBlock, toBlock]` (the
+ * epoch's blocks), each epoch's read once per reader.
+ */
+export function captiveChainReader(input: {
+  suite: VerificationV2Suite
+  usage: UsageAccountingClient
+  fromBlock: number
+  /** The epoch's last block (`epochLastBlock`); the head when unset. */
+  toBlock?: number
+  chunkBlocks?: number
+}): CaptiveReader {
   const { suite, usage } = input
+  const window = input.chunkBlocks ?? CAPTIVE_LOG_WINDOW_BLOCKS
+  const read = new Map<bigint, ReturnType<CaptiveReader['accruals']>>()
   return {
-    async accruals(epoch) {
-      const head = await suite.provider.getBlockNumber()
-      const logs = []
-      for (let from = input.fromBlock; from <= head; from += LOG_WINDOW_BLOCKS) {
-        logs.push(...await usage.queryUsagePointsAccrued(from, Math.min(head, from + LOG_WINDOW_BLOCKS - 1), { epoch }))
+    accruals(epoch) {
+      let logs = read.get(epoch)
+      if (!logs) {
+        logs = (async () => {
+          const last = input.toBlock ?? await suite.provider.getBlockNumber()
+          const out = []
+          for (let from = input.fromBlock; from <= last; from += window) {
+            out.push(...await usage.queryUsagePointsAccrued(from, Math.min(last, from + window - 1), { epoch }))
+          }
+          return out
+        })()
+        read.set(epoch, logs)
+        logs.catch(() => read.delete(epoch))
       }
       return logs
     },
@@ -36,6 +56,17 @@ export async function epochFirstBlock(suite: VerificationV2Suite, epoch: bigint,
   return first === null ? floor : Number(first)
 }
 
+/**
+ * The last block to read an epoch's accruals to: the block before the next epoch's recorded boundary, else the block
+ * before the first block at the next epoch's start; the head while that block does not exist yet.
+ */
+export async function epochLastBlock(suite: VerificationV2Suite, epoch: bigint, floor = 0): Promise<number | undefined> {
+  const recorded = await suite.boundaries.epochStartBlock(epoch + 1n)
+  if (recorded > 0n) return Number(recorded) - 1
+  const next = await suite.boundaries.firstBlockAtOrAfter(await suite.registry.epochStartTime(epoch + 1n), floor)
+  return next === null ? undefined : Math.max(floor, Number(next) - 1)
+}
+
 export interface CaptiveAgentOutcome extends PublishOutcome {
   agentId: bigint
   candidate?: CaptiveCandidate
@@ -44,15 +75,16 @@ export interface CaptiveAgentOutcome extends PublishOutcome {
   transactions: string[]
 }
 
-/** Why the chain already answers an agent's audit for the epoch, or null. */
+/**
+ * Why the chain already answers an agent's audit for the epoch, or null, as the contract decides: a new audit is
+ * refused while the owner's clear holds for the current parameters (`clearedVersion`), and records nothing over a hit
+ * under the same parameters, or over any hit once the epoch is claimable (a final epoch never moves).
+ */
 async function alreadyAnswered(suite: VerificationV2Suite, epoch: bigint, agentId: bigint, paramsVersion: number): Promise<string | null> {
-  const [record, cleared, clearedVersion] = await Promise.all([
-    suite.captive.recordAt(epoch, agentId),
-    suite.captive.recordCleared(epoch, agentId),
-    suite.captive.clearedVersion(epoch, agentId),
-  ])
+  const [record, clearedVersion] = await Promise.all([suite.captive.recordAt(epoch, agentId), suite.captive.clearedVersion(epoch, agentId)])
+  if (clearedVersion === paramsVersion) return `the owner cleared agent ${agentId}'s record for epoch ${epoch} under the current parameters`
   if (record.captiveHit && record.paramsVersion === paramsVersion) return `a captive hit for epoch ${epoch} is already recorded (tier ${record.tier})`
-  if (cleared || (clearedVersion !== 0 && clearedVersion === paramsVersion)) return `the owner cleared agent ${agentId}'s record for epoch ${epoch}`
+  if (record.captiveHit && await suite.registry.claimableAt(epoch)) return `epoch ${epoch} is final and already has a captive hit (tier ${record.tier})`
   return null
 }
 
@@ -62,6 +94,10 @@ async function alreadyAnswered(suite: VerificationV2Suite, epoch: bigint, agentI
  * `finalizeAudit`, each step simulated first. An agent already recorded under the current parameters, or cleared by
  * the owner, is skipped, read before building and again right before sending. After a new hit, later epochs that are
  * not claimable yet are re-evaluated, so the tier ladder counts it.
+ *
+ * The contract takes a hit for any epoch within its `windowEpochs`: before the epoch is claimable it also cuts the
+ * epoch's claims; after, it still sets the live cap and counts on the tier ladder. So a claimable epoch is audited
+ * too (with the registry's default clocks every finished epoch is claimable at once), and the outcome says which.
  */
 export async function runCaptiveAudits(input: {
   suite: VerificationV2Suite
@@ -75,6 +111,8 @@ export async function runCaptiveAudits(input: {
   force?: boolean
   /** Scan only: decide, send nothing. */
   dryRun?: boolean
+  /** Blocks per accrual log request (`verifier.logQueryChunkBlocks`). */
+  chunkBlocks?: number
 }): Promise<{ duty: PublishOutcome; agents: CaptiveAgentOutcome[] }> {
   const { suite, epoch } = input
   const self = await input.signer.getAddress()
@@ -85,12 +123,14 @@ export async function runCaptiveAudits(input: {
     const [window, { roster, active }] = await Promise.all([captiveWindow(suite, epoch), readDutyRoster(suite, current)])
     const turn = dutyTurn({ epoch: current, roster, self, window, now: input.now, active, force: input.force === true })
     if (!turn.onDuty) return { duty: outcome('not-on-duty', turn.reason), agents: [] }
-    if (!input.force && await suite.registry.claimableAt(epoch)) {
-      return { duty: outcome('skipped', `epoch ${epoch} is claimable: a hit would no longer cut its claims`), agents: [] }
-    }
   }
+  const claimable = await suite.registry.claimableAt(epoch)
+  const effect = claimable
+    ? `post-claimable: a hit sets the live cap and the tier ladder, not epoch ${epoch}'s claims`
+    : `before claimable: a hit also cuts epoch ${epoch}'s claims`
   const fromBlock = await epochFirstBlock(suite, epoch, input.usageDeployBlock ?? 0)
-  const reader = captiveChainReader({ suite, usage: input.usage, fromBlock })
+  const toBlock = await epochLastBlock(suite, epoch, fromBlock)
+  const reader = captiveChainReader({ suite, usage: input.usage, fromBlock, ...(toBlock !== undefined ? { toBlock } : {}), ...(input.chunkBlocks ? { chunkBlocks: input.chunkBlocks } : {}) })
   const candidates = await scanCaptiveEpoch({ reader, epoch, params, ...(input.agents ? { agents: input.agents } : {}) })
   const results: CaptiveAgentOutcome[] = []
   for (const candidate of candidates) {
@@ -111,14 +151,26 @@ export async function runCaptiveAudits(input: {
     results.push(await sendCaptiveAudit({ suite, signer: input.signer, self, candidate, paramsVersion }))
   }
   // A new hit may move the tier of later epochs still open: re-evaluate them.
-  if (!input.dryRun && results.some((result) => result.status === 'sent')) {
+  const notes: string[] = []
+  const sent = results.filter((entry) => entry.status === 'sent')
+  if (!input.dryRun && sent.length > 0) {
     for (const later of laterEpochs(epoch, current)) {
-      for (const result of results.filter((entry) => entry.status === 'sent')) {
-        await reevaluateIfMoved(suite, input.signer, self, later, result.agentId).catch(() => undefined)
+      for (const result of sent) {
+        try {
+          await reevaluateIfMoved(suite, input.signer, self, later, result.agentId)
+        } catch (error) {
+          notes.push(`re-evaluating agent ${result.agentId} in epoch ${later} failed: ${revertReason(error, (e) => suite.captive.errorName(e))}`)
+        }
       }
     }
   }
-  return { duty: outcome('sent', `${results.filter((r) => r.status === 'sent').length} agent(s) audited for epoch ${epoch}`), agents: results }
+  const tail = [effect, ...notes].join('; ')
+  return {
+    duty: sent.length > 0
+      ? outcome('sent', `${sent.length} agent(s) audited for epoch ${epoch} (${tail})`)
+      : outcome('skipped', `no agent sent for epoch ${epoch} (${tail})`),
+    agents: results,
+  }
 }
 
 function laterEpochs(epoch: bigint, current: bigint): bigint[] {

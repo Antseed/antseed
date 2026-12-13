@@ -9,7 +9,8 @@ import { configuredVerifierModels } from '../../../verifier/model-config.js'
 import { getGlobalOptions } from '../types.js'
 import { approvedAuditorsAt, loadAuditorSetEvents, revokedSinceEpochStart } from '../../../verifier/auditor-set.js'
 import { createVerifierClient, useVerifierEventCache } from '../../payment-utils.js'
-import { auditEpochReader } from './run.js'
+import { auditEpochReader, modelReportReader, runV2Suite } from './run.js'
+import { v2RevokedAuditors, v2Roster } from '../../../verifier/run-chain.js'
 import { auditHandovers, loadEpochModelAudits, type AuditHandover } from '../../../verifier/audit-handover.js'
 import { chainNow } from '../../../verifier/chain-clock.js'
 
@@ -58,8 +59,17 @@ export function registerVerifierAssignmentCommand(verifier: Command): void {
       if (options.epoch !== undefined && !/^\d+$/.test(options.epoch.trim())) throw new Error('--epoch must be a non-negative integer')
       const first = options.epoch === undefined ? BigInt(resolved.window.epoch) : BigInt(options.epoch.trim())
       const availableModels = configuredVerifierModels(config.verifier)
-      const client = createVerifierClient(config)
-      const events = await loadAuditorSetEvents(client, globalOptions.dataDir, (message) => console.error(chalk.dim(message)))
+      // On V2 the rotation is each epoch's roster of paid auditors (`rosterAt`), as `verifier run` and the duties read it.
+      const suite = runV2Suite(config)
+      const client = modelReportReader(config, resolved.window)
+      const events = suite ? [] : await loadAuditorSetEvents(createVerifierClient(config), globalOptions.dataDir, (message) => console.error(chalk.dim(message)))
+      const rosters = new Map<string, { auditors: string[]; revoked: Set<string> }>()
+      for (let index = 0; index < count; index++) {
+        const window = shiftEpochWindow(resolved.window, first + BigInt(index))
+        rosters.set(window.epoch, suite
+          ? { auditors: await v2Roster(suite, BigInt(window.epoch)), revoked: await v2RevokedAuditors(suite, BigInt(window.epoch)) }
+          : { auditors: epochAuditors(events, window, resolved.window).auditors, revoked: revokedSinceEpochStart(events, window.startedAt) })
+      }
       // Stand-ins exist only in the current epoch: they follow this epoch's audits and how far it has come.
       const [now, audits] = await Promise.all([
         chainNow(client.provider),
@@ -72,7 +82,8 @@ export function registerVerifierAssignmentCommand(verifier: Command): void {
       ])
       const epochs = Array.from({ length: count }, (_, index) => {
         const window = shiftEpochWindow(resolved.window, first + BigInt(index))
-        const { auditors, preview } = epochAuditors(events, window, resolved.window)
+        const { auditors, revoked } = rosters.get(window.epoch)!
+        const preview = BigInt(window.epoch) > BigInt(resolved.window.epoch)
         const handovers: AuditHandover[] = auditors.length === 0 || window.epoch !== resolved.window.epoch
           ? []
           : auditHandovers({
@@ -80,7 +91,7 @@ export function registerVerifierAssignmentCommand(verifier: Command): void {
             epoch: window.epoch,
             availableModels,
             audits,
-            revoked: revokedSinceEpochStart(events, window.startedAt),
+            revoked,
             epochStartedAt: window.startedAt,
             epochEndsAt: window.endsAt,
             now,

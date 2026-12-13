@@ -391,8 +391,9 @@ function contractClientConfig(crypto: ReturnType<typeof requireCryptoConfig>, co
   };
 }
 
-export function createUsageAccountingClient(config: AntseedConfig): UsageAccountingClient {
-  const crypto = requireCryptoConfig(config);
+/** `rpcUrlOverride` (`--rpc-url`) makes the reads go where the command's other clients read. */
+export function createUsageAccountingClient(config: AntseedConfig, rpcUrlOverride?: string): UsageAccountingClient {
+  const crypto = requireCryptoConfig(config, rpcUrlOverride ? { rpcUrl: rpcUrlOverride } : {});
   return new UsageAccountingClient(contractClientConfig(crypto, requireContractAddress(crypto, 'usageAccountingAddress', 'usageAccounting')));
 }
 

@@ -28,6 +28,12 @@ export async function recordEpochBoundary(input: {
   if (!turn.onDuty) return { epoch, ...outcome('not-on-duty', turn.reason) }
   const proof = await suite.boundaries.buildBoundaryProof(epoch)
   if (!proof) return { epoch, ...outcome('skipped', `no block of epoch ${epoch} exists yet`) }
+  // The contract proves the first block through blockhash(), which is zero for the block a call runs in: until a
+  // later block is mined (the epoch's first seconds) the proof reverts NonCanonicalBlock, so wait for the next tick.
+  const latest = await suite.boundaries.latestBlockNumber()
+  if (proof.blockNumber >= latest) {
+    return { epoch, ...outcome('skipped', `block ${proof.blockNumber}, epoch ${epoch}'s first, is the chain head; it is provable once the next block is mined`) }
+  }
   // The last reads before sending: another auditor may have recorded it meanwhile.
   if (await done()) return { epoch, ...outcome('already', `epoch ${epoch}'s first block was recorded meanwhile`) }
   try {

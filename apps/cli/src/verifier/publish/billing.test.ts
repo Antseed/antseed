@@ -1,0 +1,142 @@
+import assert from 'node:assert/strict'
+import test from 'node:test'
+import { getAddress } from 'ethers'
+import { BILLING_SEVERITY, BILLING_VERDICT, billingFlag, BILLING_CHECK, modelHash, type VerificationV2Suite } from '@antseed/node/payments'
+import type { CheckReading } from '../audit-checks.js'
+import { resultTimeKey, type ModelAuditSellerResultV1, type PreparedModelAudit } from '../model-audit.js'
+import type { ExcessivePriceRecordV1 } from '../methods/excessive-price/excessive-price.js'
+import { attachExcessivePrice, excessivePriceOnlyAudit, prepareBilling } from './billing.js'
+
+const SELF = getAddress('0x' + '1'.repeat(40))
+const SELLER_OWNER = getAddress('0x' + '9'.repeat(40))
+const MODEL = 'example-model'
+const SERVICE_HASH = '0x' + 'ab'.repeat(32)
+const { DISABLED, OBSERVE, MINOR, SEVERE, CRITICAL } = BILLING_SEVERITY
+const PRICE_BIT = billingFlag(BILLING_CHECK.EXCESSIVE_PRICE)
+
+function fakeSuite(input: { severities: number[]; live?: Record<string, number> }) {
+  return {
+    registry: { isAuditWindowOpen: async () => true },
+    auditorRegistry: { canActAt: async () => true, payoutOfAt: async () => SELF },
+    agentOwners: async (ids: readonly bigint[]) => ids.map(() => SELLER_OWNER),
+    billing: {
+      checkSeverities: async () => input.severities,
+      liveBillingVerdict: async (agentId: bigint) => input.live?.[agentId.toString()] ?? BILLING_VERDICT.NONE,
+      reportRoundAt: async () => 0n,
+      reportKey: async () => '0x' + '00'.repeat(32),
+      reportOf: async () => ({ verdict: BILLING_VERDICT.NONE, faultFlags: 0 }),
+    },
+  } as unknown as VerificationV2Suite
+}
+
+function record(agentId: string, outcome: ExcessivePriceRecordV1['outcome'], overrides: Partial<ExcessivePriceRecordV1> = {}): ExcessivePriceRecordV1 {
+  return {
+    version: 1, kind: 'antseed-verifier-excessive-price', rule: 'excessive-price-v1' as ExcessivePriceRecordV1['rule'],
+    epoch: '12', model: MODEL, agentId, service: MODEL, serviceHash: SERVICE_HASH,
+    offer: {} as ExcessivePriceRecordV1['offer'], reference: {} as ExcessivePriceRecordV1['reference'],
+    ratioBps: outcome === 'flag' ? 20_000 : 12_000,
+    usage: { epoch: '11', modelVolume: '50', totalVolume: '100', shareBps: '5000', topUsed: true, serviceIds: [] },
+    outcome, reason: outcome, ...overrides,
+  }
+}
+
+function row(agentId: string): ModelAuditSellerResultV1 {
+  return { agentId, peerId: '0x' + '2'.repeat(40), serviceHash: SERVICE_HASH, service: MODEL, auditedAt: 100 } as unknown as ModelAuditSellerResultV1
+}
+
+function audit(input: { rows?: string[]; part?: number; records?: ExcessivePriceRecordV1[]; readings?: Record<string, CheckReading[]> } = {}): PreparedModelAudit {
+  const rows = (input.rows ?? []).map(row)
+  return {
+    key: MODEL, model: MODEL, modelHash: modelHash(MODEL), expectedEpoch: 12n,
+    evidence: {
+      version: 1, kind: 'antseed-verifier-model-audit-evidence', runId: 'run', epoch: '12', auditor: SELF, model: MODEL,
+      modelHash: modelHash(MODEL), part: input.part ?? 1, partCount: 2, references: [], results: rows, excluded: [],
+      ...(input.records ? { excessivePrice: input.records } : {}),
+    } as unknown as PreparedModelAudit['evidence'],
+    evidenceHash: '0x' + '00'.repeat(32), evidencePath: '/evidence/x.json', results: [], references: [], auditEvidencePaths: [], referenceEvidence: [],
+    readings: Object.fromEntries(Object.entries(input.readings ?? {}).map(([agentId, readings]) => [
+      resultTimeKey(BigInt(agentId), SERVICE_HASH), { readings, questions: 'SAME', confirming: null, billing: { diffFindings: [], findings: [] } },
+    ])) as PreparedModelAudit['readings'],
+  }
+}
+
+const reading = (check: CheckReading['check'], outcome: CheckReading['outcome']): CheckReading => ({ check, subject: 'billing', outcome })
+const DEFAULT = [MINOR, SEVERE, SEVERE, OBSERVE, CRITICAL]
+
+test('a faulted seller that prices above the audit cap but under 1.5x cannot clear its fault by being skipped', async () => {
+  // The audit skipped the seller (priced above its cap), and the price check passes (under 1.5x): nothing may go out,
+  // since a bare UNDETERMINED or CLEAN would replace the live FAULT with no billing test behind it.
+  for (const severity of [OBSERVE, MINOR, CRITICAL]) {
+    const suite = fakeSuite({ severities: [MINOR, SEVERE, SEVERE, OBSERVE, severity], live: { '7': BILLING_VERDICT.FAULT } })
+    const prepared = await prepareBilling({ suite, self: SELF, audit: audit({ records: [record('7', 'pass')] }) })
+    assert.equal(prepared.audit, null)
+    assert.deepEqual(prepared.results, [])
+    assert.match(prepared.dropped[0]!.reason, /not audited, and its excessive-price check is pass/)
+  }
+})
+
+test('an unaudited seller gets a row only for a counted excessive-price flag', async () => {
+  const records = [record('7', 'flag'), record('8', 'not-applicable'), record('9', 'inconclusive')]
+  const fault = await prepareBilling({ suite: fakeSuite({ severities: DEFAULT }), self: SELF, audit: audit({ records }) })
+  assert.deepEqual(fault.results, [{ agentId: 7n, serviceHash: SERVICE_HASH, verdict: BILLING_VERDICT.FAULT, faultFlags: PRICE_BIT }])
+  assert.equal(fault.dropped.length, 2)
+  // A disabled bit 4 sends nothing at all.
+  const disabled = await prepareBilling({ suite: fakeSuite({ severities: [MINOR, SEVERE, SEVERE, OBSERVE, DISABLED] }), self: SELF, audit: audit({ records }) })
+  assert.equal(disabled.audit, null)
+  // An OBSERVE bit 4 is an observation, which never goes out over a live FAULT.
+  const observe = [MINOR, SEVERE, SEVERE, OBSERVE, OBSERVE]
+  const clean = await prepareBilling({ suite: fakeSuite({ severities: observe }), self: SELF, audit: audit({ records: [record('7', 'flag')] }) })
+  assert.deepEqual(clean.results, [{ agentId: 7n, serviceHash: SERVICE_HASH, verdict: BILLING_VERDICT.UNDETERMINED, faultFlags: PRICE_BIT }])
+  const faulted = await prepareBilling({ suite: fakeSuite({ severities: observe, live: { '7': BILLING_VERDICT.FAULT } }), self: SELF, audit: audit({ records: [record('7', 'flag')] }) })
+  assert.equal(faulted.audit, null)
+  assert.match(faulted.dropped[0]!.reason, /live billing FAULT/)
+})
+
+test('a FAULT from the price flag alone skips the same-check; a held test FAULT still sends the price flag', async () => {
+  const passed = [reading('billing', 'pass'), reading('input-overhead', 'pass')]
+  const flagged = [reading('billing', 'pass'), reading('input-overhead', 'flag')]
+  const asked: bigint[][] = []
+  const prepared = await prepareBilling({
+    suite: fakeSuite({ severities: DEFAULT }), self: SELF,
+    audit: audit({ rows: ['7', '8'], records: [record('7', 'flag'), record('8', 'flag')], readings: { '7': passed, '8': flagged } }),
+    // The same-check holds every test flag: the first auditor's evidence is not readable yet.
+    sameCheck: async (_model, candidates) => {
+      asked.push(candidates.map((candidate) => candidate.agentId))
+      return candidates.map(() => ({ kind: 'hold', reason: 'the first report is too fresh' }) as never)
+    },
+  })
+  // Seller 7's FAULT is bit 4 alone: public data, so the same-check is not asked about it.
+  assert.deepEqual(asked, [[8n]])
+  const byAgent = new Map(prepared.results.map((result) => [result.agentId, result]))
+  assert.deepEqual(byAgent.get(7n), { agentId: 7n, serviceHash: SERVICE_HASH, verdict: BILLING_VERDICT.FAULT, faultFlags: PRICE_BIT })
+  // Seller 8's test flag is held; its price flag goes out alone.
+  assert.deepEqual(byAgent.get(8n), { agentId: 8n, serviceHash: SERVICE_HASH, verdict: BILLING_VERDICT.FAULT, faultFlags: PRICE_BIT })
+})
+
+test('inactive readings never count as billing tests', async () => {
+  const inactive = [{ ...reading('billing', 'flag'), inactive: 'not on this network' } as unknown as CheckReading]
+  const prepared = await prepareBilling({ suite: fakeSuite({ severities: DEFAULT }), self: SELF, audit: audit({ rows: ['7'], readings: { '7': inactive } }) })
+  assert.equal(prepared.audit, null)
+  assert.match(prepared.dropped[0]!.reason, /no billing test ran/)
+})
+
+test('a price flag goes with the part that audited the seller, or only the first part when none did', () => {
+  const parts = [audit({ rows: ['7'], part: 1 }), audit({ rows: ['8'], part: 2 })]
+  const records = [record('8', 'flag'), record('9', 'flag'), record('7', 'pass'), record('10', 'pass')]
+  const [first, second] = attachExcessivePrice(parts, records)
+  assert.deepEqual(first!.evidence.excessivePrice!.map((entry) => entry.agentId), ['7', '9'])
+  assert.deepEqual(second!.evidence.excessivePrice!.map((entry) => entry.agentId), ['8'])
+  // A part with nothing attached keeps its evidence hash: the one KBF V2 names.
+  const untouched = attachExcessivePrice([audit({ rows: ['7'] })], [record('7', 'inconclusive')])
+  assert.equal(untouched[0]!.evidenceHash, '0x' + '00'.repeat(32))
+})
+
+test('a top-used model none of whose sellers was audited still reports its flags', () => {
+  const standalone = excessivePriceOnlyAudit({
+    evidenceDir: '/evidence', runId: 'run', epoch: '12', auditor: SELF, model: MODEL, records: [record('7', 'flag'), record('8', 'pass')],
+  })!
+  assert.deepEqual(standalone.evidence.results, [])
+  assert.deepEqual(standalone.evidence.excessivePrice!.map((entry) => entry.agentId), ['7'])
+  assert.equal(standalone.expectedEpoch, 12n)
+  assert.equal(excessivePriceOnlyAudit({ evidenceDir: '/evidence', runId: 'run', epoch: '12', auditor: SELF, model: MODEL, records: [record('8', 'pass')] }), null)
+})

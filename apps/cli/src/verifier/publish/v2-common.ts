@@ -25,10 +25,13 @@ export function sortRows<T extends { agentId: bigint; serviceHash: string }>(row
 export async function selfOwnedAgents(suite: VerificationV2Suite, agentIds: readonly bigint[], self: string, payout: string): Promise<Set<bigint>> {
   const own = new Set<bigint>()
   const mine = new Set([getAddress(self), getAddress(payout)])
-  for (const agentId of new Set(agentIds)) {
-    const owner = await suite.agentOwner(agentId).catch(() => null)
-    if (owner && mine.has(getAddress(owner))) own.add(agentId)
-  }
+  const ids = [...new Set(agentIds)]
+  // The identity registry is read once for the batch; an owner that cannot be read is an Error here.
+  const owners = await suite.agentOwners(ids)
+  ids.forEach((agentId, index) => {
+    const owner = owners[index]
+    if (typeof owner === 'string' && mine.has(getAddress(owner))) own.add(agentId)
+  })
   return own
 }
 

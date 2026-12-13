@@ -59,7 +59,7 @@ test('verifier submit and rewards expose the auditor controls', () => {
   const options = (name: string) => verifier.commands.find((entry) => entry.name() === name)!
     .options.map((option) => option.long)
   assert.deepEqual(options('submit'), ['--run-id', '--no-publish-ipfs', '--dry-run', '--publish-only', '--auditor', '--yes', '--rpc-url', '--keystore', '--skip-version-check'])
-  assert.deepEqual(options('rewards'), ['--epochs', '--claim', '--yes', '--auditor', '--rpc-url', '--settle', '--force'])
+  assert.deepEqual(options('rewards'), ['--epochs', '--claim', '--yes', '--auditor', '--rpc-url', '--settle', '--force', '--legacy'])
 })
 
 test('verifier run accepts one model, all configured models, or an auditor assignment', () => {

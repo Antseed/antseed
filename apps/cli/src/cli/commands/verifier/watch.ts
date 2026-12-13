@@ -34,11 +34,12 @@ export type WatchStep = 'run' | 'submit' | 'duties'
 
 /**
  * The steps of every tick: `run`, then `submit`, or only `run` with `--no-submit`. With the V2 verification contracts
- * configured, a submitting tick ends with `duties` (epoch boundary, captive audits, reward remainders).
+ * configured, a submitting tick starts with `duties` (epoch boundary, captive audits, reward remainders): their turns
+ * last minutes (the boundary's 13/20/27), and an audit run can take longer than a turn.
  */
 export function watchSteps(options: Pick<WatchOptions, 'submit'>, v2 = false): readonly WatchStep[] {
   if (options.submit === false) return ['run']
-  return v2 ? ['run', 'submit', 'duties'] : ['run', 'submit']
+  return v2 ? ['duties', 'run', 'submit'] : ['run', 'submit']
 }
 
 /**

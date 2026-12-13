@@ -31,6 +31,11 @@ export const BILLING_BIT_SOURCES: Readonly<Record<BillingCheckBit, string>> = {
   [BILLING_CHECK.EXCESSIVE_PRICE]: 'excessive-price flag',
 }
 
+/**
+ * The output tests behind bit 1. `output-cap` (does a seller bill beyond the reply limit it was given?) is mapped to
+ * bit 1 too, and is inert today: `AUDIT_TEST_COUNTS` does not count it, so its reading is always inactive and never
+ * flags. It becomes a bit 1 flag the day the table counts it, with no change here.
+ */
 const OUTPUT_TESTS: readonly AuditCheckId[] = ['output-echo', 'output-offset', 'output-cap']
 
 export interface BillingProjection {
@@ -40,6 +45,8 @@ export interface BillingProjection {
   flags: number
   /** Every bit the tests raised, before the severities. */
   raised: number
+  /** The raised bits whose check is above OBSERVE: the ones that make the FAULT. */
+  fault: number
   /** Raised bits dropped because their check is DISABLED on chain. */
   disabled: number
   reason: string
@@ -72,7 +79,8 @@ export function raisedBillingBits(input: { readings?: readonly CheckReading[]; b
  * - otherwise CLEAN when the billing and input-overhead tests both ran and passed and no billing test flagged, with
  *   any OBSERVE bits riding on it; else UNDETERMINED with them. So an OBSERVE-only finding never sends a FAULT and a
  *   batch never reverts `InvalidResults`;
- * - no verdict when no billing test ran and no excessive-price record judged the seller.
+ * - no verdict when no billing test ran and no enabled bit was raised: an excessive-price `pass` alone says nothing
+ *   about how the seller bills, and is never sent as a verdict.
  */
 export function projectBilling(input: {
   readings?: readonly CheckReading[]
@@ -96,21 +104,20 @@ export function projectBilling(input: {
   }
   const disabled = raised & ~enabled
   const billingTests = readings.filter((reading) => reading.subject === 'billing' && reading.inactive === undefined && reading.outcome !== 'not-run')
-  const excessiveJudged = input.excessive != null && input.excessive.outcome !== 'not-applicable'
-  if (billingTests.length === 0 && !excessiveJudged && raised === 0) {
-    return { verdict: null, flags: 0, raised, disabled, reason: 'no billing test ran for this seller' }
+  if (billingTests.length === 0 && enabled === 0) {
+    return { verdict: null, flags: 0, raised, fault, disabled, reason: 'no billing test ran for this seller' }
   }
   if (fault !== 0) {
-    return { verdict: BILLING_VERDICT.FAULT, flags: enabled, raised, disabled, reason: `raised ${describeBits(fault)}` }
+    return { verdict: BILLING_VERDICT.FAULT, flags: enabled, raised, fault, disabled, reason: `raised ${describeBits(fault)}` }
   }
   const passed = (check: AuditCheckId) => readingOf(readings, check)?.outcome === 'pass'
   const anyFlag = billingTests.some((reading) => reading.outcome === 'flag')
   const clean = passed('billing') && passed('input-overhead') && !anyFlag
   const note = observe !== 0 ? `, observed ${describeBits(observe)}` : ''
   const dropped = disabled !== 0 ? `, ${describeBits(disabled)} disabled on chain` : ''
-  if (clean) return { verdict: BILLING_VERDICT.CLEAN, flags: observe, raised, disabled, reason: `billing and input overhead passed${note}${dropped}` }
+  if (clean) return { verdict: BILLING_VERDICT.CLEAN, flags: observe, raised, fault, disabled, reason: `billing and input overhead passed${note}${dropped}` }
   return {
-    verdict: BILLING_VERDICT.UNDETERMINED, flags: observe, raised, disabled,
+    verdict: BILLING_VERDICT.UNDETERMINED, flags: observe, raised, fault, disabled,
     reason: `${anyFlag ? 'a billing test flagged on a check below FAULT' : 'the billing tests did not both pass'}${note}${dropped}`,
   }
 }

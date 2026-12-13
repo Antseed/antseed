@@ -185,30 +185,28 @@ export async function scanChannelSettlements(
 }
 
 /**
- * Each channel's cumulative per-service amounts at its last settlement strictly before `fromBlock`: the exact
- * predecessor of its first settlement in the window, whenever it happened. Read by channel id (`ChannelSettled`'s
- * indexed topic), so no lookback can cut a long-lived channel short. A channel never settled before has none, and its
- * first settlement in the window counts in full.
+ * Each channel's cumulative per-service amounts at its last settlement strictly before `fromBlock`, from one sweep of
+ * the settlements before the window (`lookbackLogs`): the predecessor of each window channel's first settlement. A
+ * channel whose last earlier settlement is older than the sweep has none, and its first settlement in the window counts
+ * in full (a slight over-count for a channel idle that long, never an under-count).
  */
-export async function channelPredecessors(
-  readChannelHistory: (channelId: string, toBlock: number) => Promise<readonly ChannelSettledLog[]>,
+export function channelPredecessors(
+  lookbackLogs: readonly ChannelSettledLog[],
   windowLogs: readonly ChannelSettledLog[],
   fromBlock: number,
-): Promise<Map<string, Map<string, bigint>>> {
-  const channels = [...new Set(windowLogs.filter((log) => log.blockNumber >= fromBlock).map((log) => log.channelId.toLowerCase()))]
+): Map<string, Map<string, bigint>> {
+  const channels = new Set(windowLogs.filter((log) => log.blockNumber >= fromBlock).map((log) => log.channelId.toLowerCase()))
   const out = new Map<string, Map<string, bigint>>()
-  for (const channel of channels) {
-    if (fromBlock === 0) continue
-    const history = [...await readChannelHistory(channel, fromBlock - 1)]
-      .filter((log) => log.blockNumber < fromBlock)
-      .sort((left, right) => left.blockNumber - right.blockNumber || left.logIndex - right.logIndex)
+  const ordered = lookbackLogs
+    .filter((log) => log.blockNumber < fromBlock && channels.has(log.channelId.toLowerCase()))
+    .sort((left, right) => left.blockNumber - right.blockNumber || left.logIndex - right.logIndex)
+  for (const log of ordered) {
+    const channel = log.channelId.toLowerCase()
+    const amounts = out.get(channel) ?? new Map<string, bigint>()
     // Cumulative amounts only grow, but a settlement may omit a service: carry the highest seen per service.
-    const amounts = new Map<string, bigint>()
-    for (const log of history) {
-      for (const service of decodeSettledServices(log.metadata) ?? []) {
-        const before = amounts.get(service.serviceId) ?? 0n
-        if (service.cumulativeAmount > before) amounts.set(service.serviceId, service.cumulativeAmount)
-      }
+    for (const service of decodeSettledServices(log.metadata) ?? []) {
+      const before = amounts.get(service.serviceId) ?? 0n
+      if (service.cumulativeAmount > before) amounts.set(service.serviceId, service.cumulativeAmount)
     }
     if (amounts.size > 0) out.set(channel, amounts)
   }
@@ -268,47 +266,42 @@ export function modelUsageShare(
   }
 }
 
-/** `ChannelSettled` logs of one channel up to `toBlock`, from `fromBlock` (the channels contract's deployment). */
-export async function scanChannelHistory(
-  provider: Provider,
-  channelsAddress: string,
-  channelId: string,
-  fromBlock: number,
-  toBlock: number,
-  chunkBlocks?: number,
-): Promise<ChannelSettledLog[]> {
-  if (toBlock < fromBlock) return []
-  const channels = new Contract(channelsAddress, CHANNEL_SETTLED_ABI, provider)
-  const logs = await queryInBlockChunks(
-    fromBlock,
-    toBlock,
-    (start, end) => channels.queryFilter(channels.filters.ChannelSettled!(channelId), start, end),
-    chunkBlocks === undefined ? {} : { chunkBlocks },
-  )
-  return logs.flatMap((log) => (log instanceof EventLog
-    ? [{ channelId: String(log.args[0]), seller: String(log.args[2]), metadata: String(log.args[7]), blockNumber: log.blockNumber, logIndex: log.index }]
-    : []))
+/** How far before an epoch the predecessor sweep reads by default: two weeks of blocks. */
+export const PREDECESSOR_LOOKBACK_SECONDS = 14 * 24 * 60 * 60
+
+/** An epoch's settled volume per metadata service id, and in all. */
+export interface SettledVolume {
+  byService: Map<string, bigint>
+  total: bigint
 }
 
 /**
- * Each model's usage share in one finished epoch's blocks, on chain data alone: the epoch's settlements, each
- * channel's exact predecessor, then the per-service deltas.
+ * One finished epoch's settled volume, on chain data alone: the epoch's settlements, then one sweep of the settlements
+ * in `[lookbackFromBlock, blocks.fromBlock)` for each channel's predecessor (never earlier than the channels
+ * contract's deployment), then the per-service deltas. Two bounded log scans, whatever the number of channels.
  */
-export async function readModelUsageShares(input: {
+export async function readSettledVolume(input: {
   provider: Provider
   channelsAddress: string
   channelsDeployBlock: number
   blocks: { fromBlock: number; toBlock: number }
-  models: ReadonlyMap<string, readonly string[]>
+  lookbackFromBlock: number
   chunkBlocks?: number
-}): Promise<Map<string, ModelUsageShare>> {
+  /** The `ChannelSettled` scan of a block range (tests); `scanChannelSettlements` by default. */
+  scan?: (fromBlock: number, toBlock: number) => Promise<ChannelSettledLog[]>
+}): Promise<SettledVolume> {
   const { provider, channelsAddress, blocks } = input
-  const logs = await scanChannelSettlements(provider, channelsAddress, blocks.fromBlock, blocks.toBlock, input.chunkBlocks)
-  const predecessors = await channelPredecessors(
-    (channel, toBlock) => scanChannelHistory(provider, channelsAddress, channel, input.channelsDeployBlock, toBlock, input.chunkBlocks),
-    logs,
-    blocks.fromBlock,
-  )
-  const volume = settledVolume(serviceRevenueBySeller(logs, blocks, predecessors))
+  const scan = input.scan ?? ((from: number, to: number) => scanChannelSettlements(provider, channelsAddress, from, to, input.chunkBlocks))
+  const logs = await scan(blocks.fromBlock, blocks.toBlock)
+  const sweepFrom = Math.max(input.channelsDeployBlock, input.lookbackFromBlock)
+  const lookback = logs.length === 0 || sweepFrom >= blocks.fromBlock ? [] : await scan(sweepFrom, blocks.fromBlock - 1)
+  return settledVolume(serviceRevenueBySeller(logs, blocks, channelPredecessors(lookback, logs, blocks.fromBlock)))
+}
+
+/** Each model's usage share in one finished epoch (`readSettledVolume`). */
+export async function readModelUsageShares(input: Parameters<typeof readSettledVolume>[0] & {
+  models: ReadonlyMap<string, readonly string[]>
+}): Promise<Map<string, ModelUsageShare>> {
+  const volume = await readSettledVolume(input)
   return new Map([...input.models].map(([model, names]) => [model, modelUsageShare(volume, model, names)]))
 }
